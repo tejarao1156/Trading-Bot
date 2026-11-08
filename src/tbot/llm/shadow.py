@@ -50,6 +50,7 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import fcntl
+import json
 import logging
 import os
 import stat
@@ -61,13 +62,15 @@ from typing import TYPE_CHECKING
 
 from tbot.agents.schemas import YesNo
 from tbot.compute.timeto import market_date as market_date_of
-from tbot.llm import hours
+from tbot.llm import council_client, hours, param_council_board
 from tbot.llm.breaker import HostBreaker
 from tbot.llm.budget import LlmSettings, compute_plan, model_enabled
+from tbot.llm.catalog import ModelCatalog
+from tbot.llm.client import extract_json, redact
 from tbot.llm.decision import DecisionClient
-from tbot.llm.gate import LiveGate, resolve_shadow_key
+from tbot.llm.gate import Disposition, LiveGate, SettleInfo, resolve_shadow_key
 from tbot.llm.hours import Phase
-from tbot.llm.jev_board import BOARD_FILENAME, write_board
+from tbot.llm.jev_board import BOARD_FILENAME, write_atomic, write_board
 from tbot.llm.jev_grade import GradeState, grade
 from tbot.llm.jev_inputs import (
     DRIVE_LOG_FILENAME,
@@ -90,12 +93,24 @@ from tbot.llm.jev_view import (
     drive_subject,
     news_subject,
 )
+from tbot.llm.param_council import (
+    AggregateVerdict,
+    ParamCouncilAnswer,
+    aggregate,
+    build_prompt,
+    parse_reply,
+)
+from tbot.llm.param_council_inputs import ProposalDoor, ProposedRow
+from tbot.llm.quota import QuotaLedger
+from tbot.llm.router import DEFAULT_QUOTAS, FreeFirstRouter, ModelSpec
 from tbot.llm.shadow_views import ViewStatus, outcome_of
 from tbot.llm.spend import SpendLedger
 from tbot.market_calendar import ET, Session, session_for
 
 __all__ = [
     "ASKS_PER_PASS",
+    "COUNCIL_SIZE",
+    "COUNCIL_STATE_FILENAME",
     "ENV_FILENAME",
     "KILL_FILENAME",
     "LOCK_FILENAME",
@@ -142,6 +157,44 @@ DRIVE_LEAD_MIN = 5.0
 PLAN_FROM = dt.time(3, 55)
 SESSION_INTERVAL_S = 30.0
 IDLE_INTERVAL_S = 60.0
+
+COUNCIL_STATE_FILENAME = "council_nightly.json"
+"""Gates ``_ask_council`` to one real attempt a trading day. The exact atomic-
+write style of ``tbot.llm.jev_board.write_atomic`` (temp file in the same
+directory, ``fsync``, ``os.replace``), reused directly rather than reimplemented:
+``tbot.learning.parameter_tuner.NIGHTLY_STATE_FILENAME`` (the file this was asked
+to mirror) does not exist anywhere in this worktree at the time this was written
+-- a parallel build's module, landing by a separate merge -- so there was nothing
+of its own to read; this is this module's equivalent, built on an atomic-write
+helper this package already has and already tests."""
+COUNCIL_SIZE = 4
+"""The panel size: the top this many usable free models by the catalogue's own
+measured ranking (``tbot.llm.router.FreeFirstRouter.candidates``), fewer if fewer
+are healthy tonight -- never a hard-coded model name."""
+COUNCIL_CALL_TIMEOUT_S = 10.0
+"""Per call, no retry, no fail-over: the same default the old chat client used,
+measured against the four free models that answered inside ten seconds on
+2026-09-08 (``tbot.llm.router``)."""
+COUNCIL_MAX_OUT_TOKENS = 300
+"""The same default the old chat client used for its completion budget: enough
+room for a short JSON verdict and some hidden reasoning before the budget runs
+out with nothing to show for it (the same failure ``tbot.llm.client`` documents
+for the old free-model path)."""
+PRIMARY_MODELS_ENV = "TBOT_LLM_COUNCIL_PRIMARY_MODELS"
+BACKUP_MODELS_ENV = "TBOT_LLM_COUNCIL_BACKUP_MODELS"
+"""Comma-separated OpenRouter model ids, read from the process environment
+(:meth:`Shadow._council_configured_models`) -- never a settings-table row, since
+this process is the sidecar, not the main bot, and has no settings table of its
+own to read. Unset (the shipped default) means every call below behaves exactly
+as it did before these existed: the catalogue's own top :data:`COUNCIL_SIZE`,
+tried once, no second tier. Set, the primary list is tried first; the backup
+list is tried, once, ONLY when the primary panel came back empty or
+``AggregateVerdict.INSUFFICIENT_PANEL`` for that one proposal -- never for a
+proposal the primary panel already answered on. Neither list bypasses a
+model's own breaker/quota checks: both are filtered through the SAME
+``FreeFirstRouter.candidates`` ranking every other call already goes through,
+so a configured model that is unhealthy tonight is skipped exactly as an
+auto-picked one would be."""
 
 
 # ------------------------------------------------------------------ the secrets
@@ -194,6 +247,38 @@ def load_key(path: Path, environ: Mapping[str, str] | None = None
             return "", secrets, f"{KEY_NAME} is the bot's own key; refusing to share it"
         return "", secrets, f"no {KEY_NAME} in {path.name}"
     return key, secrets, ""
+
+
+# ------------------------------------------------------------- the council state
+def _read_council_state(path: Path) -> dt.date | None:
+    """The trading day the council last ran on, or ``None`` for "never" and for
+    anything unreadable (a missing file, bad JSON, a non-date string): read as
+    "not due yet is unproven", which means ``_ask_council`` tries again rather
+    than silently skipping a day it never actually ran on."""
+    try:
+        text = path.read_text()
+    except OSError:
+        return None
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    raw = doc.get("last_nightly_run_date")
+    if not isinstance(raw, str):
+        return None
+    try:
+        return dt.date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def _write_council_state(path: Path, day: dt.date) -> None:
+    """Atomically, via ``jev_board.write_atomic`` -- the same helper, the same
+    temp-file-plus-``fsync``-plus-``os.replace`` pattern already used and tested
+    for the Jev board."""
+    write_atomic(path, json.dumps({"schema": 1, "last_nightly_run_date": day.isoformat()}) + "\n")
 
 
 class SidecarLock:
@@ -280,6 +365,15 @@ class Shadow:
         self.loop_n = 0
         self._plan_day: dt.date | None = None
         self.last_error = ""
+        # The parameter-tuning council (TRADE-LEARNING-LOOP, CLAUDE.md section 5):
+        # a rotating free-model roster, re-ranked on its own catalogue cadence, so
+        # neither is built fresh every pass. ``council_door`` reads the SAME
+        # trading ledger ``self.ledger`` already points at: ``strategy_parameter_
+        # proposal`` is a table in it, not a separate file.
+        self.catalog = ModelCatalog(api_key=self.key)
+        self.council_door = ProposalDoor(ledger_path)
+        self._council_quota_ledger_inst: QuotaLedger | None = None
+        self._council_egress: council_client.Egress | None = None
 
     # ------------------------------------------------------------- lifecycle
     def start(self) -> str:
@@ -316,12 +410,21 @@ class Shadow:
                     api_key=self.key, gate=gate,
                     timeout_s=float(self.settings_fn().call_timeout_s),
                     secrets=tuple({*self.secrets, self.key}), _client=self._http)
+                # A council pass is once a trading day, not every pass in session,
+                # so it gets its own Egress (its own worker pool and timeout) over
+                # the SAME gate and the SAME transport client -- never a pinned
+                # call's four workers held by a slow free model.
+                self._council_egress = council_client.build_egress(
+                    gate, self.key, client=self._http, timeout_s=COUNCIL_CALL_TIMEOUT_S)
             return ""
         except Exception as exc:               # a start that cannot finish says why
             self.close()                       # whatever opened, and the lock
             return f"could not start: {type(exc).__name__}"
 
     def close(self) -> None:
+        if self._council_egress is not None:
+            self._council_egress.close()
+            self._council_egress = None
         if self.client is not None:
             self.client.close()
             self.client = None
@@ -331,6 +434,9 @@ class Shadow:
         if self.spend is not None:
             self.spend.close()
             self.spend = None
+        if self._council_quota_ledger_inst is not None:
+            self._council_quota_ledger_inst.close()
+            self._council_quota_ledger_inst = None
         self.lock.release()
 
     # ------------------------------------------------------------------ pass
@@ -357,6 +463,7 @@ class Shadow:
             elif session is not None:
                 drive = read_drive_log(self.drive_log_path, day)
             self._grade(report, now)
+            self._ask_council(report, now)
         except Exception as exc:               # a cycle never raises
             self.last_error = f"{type(exc).__name__}"
             report.errors.append(self.last_error)
@@ -622,6 +729,161 @@ class Shadow:
                     exit_spot=result.exit_spot, ret_bp=result.ret_bp, scored=result.scored,
                     graded_at=now)
                 report.graded += 1
+
+    # --------------------------------------------------------------- council
+    def _council_quota_ledger(self) -> QuotaLedger:
+        """Built once, lazily, on first use: the free-tier request quota the
+        council's panel calls are booked against (``tbot.llm.quota``), on its own
+        file so it is never confused with the old in-bot layer's own ledger."""
+        if self._council_quota_ledger_inst is None:
+            self._council_quota_ledger_inst = QuotaLedger(
+                self.data_dir / "llm_council_quota.sqlite3", quotas=dict(DEFAULT_QUOTAS))
+        return self._council_quota_ledger_inst
+
+    def _ask_council(self, report: PassReport, now: dt.datetime) -> None:
+        """Once a trading day: ask a panel of free models for concrete objections
+        to every pending parameter-tuning proposal.
+
+        Never applies or acts on a reply (CLAUDE.md section 3): the only thing
+        this leaves behind is the council's own board
+        (:mod:`tbot.llm.param_council_board`), read by nothing on the trading
+        path. Never raises: a failure is recorded on ``report`` and the day is
+        marked done regardless, exactly like a successful run -- one real
+        attempt a day, not a retry loop that could burn the whole free-tier
+        allowance on a persistent failure.
+        """
+        try:
+            day = market_date_of(now)
+        except Exception:
+            return
+        state_path = self.data_dir / COUNCIL_STATE_FILENAME
+        if _read_council_state(state_path) == day:
+            return                              # not due yet; the common case
+        if self.client is None or not self.key:
+            return                              # no credential tonight; try again next pass
+        gate = self.client.gate
+        admission = gate.admit_council_call()
+        if not admission.ok or admission.ticket is None:
+            report.errors.append(f"council: {admission.refusal}")
+            return                               # try again later this same day
+        ticket = admission.ticket
+        try:
+            self._run_council(report, now, day)
+        except Exception as exc:
+            report.errors.append(f"council failed: {type(exc).__name__}")
+            log.error("the council pass failed", exc_info=True)
+        finally:
+            gate.settle(ticket, SettleInfo(Disposition.RELEASED))
+            _write_council_state(state_path, day)
+
+    def _council_configured_models(self, env_name: str) -> tuple[str, ...]:
+        """The operator's own ordered model-id list for ``env_name``, or ``()`` when
+        unset -- the shipped default, which leaves every behaviour below exactly as
+        it was before this existed. ``PRIMARY_MODELS_ENV``/``BACKUP_MODELS_ENV`` are
+        plain comma-separated OpenRouter model ids (not secrets, so read directly
+        from the process environment, never through :func:`load_key`'s stricter,
+        secret-file checks); blank entries and surrounding whitespace are dropped."""
+        raw = os.environ.get(env_name, "")
+        return tuple(m.strip() for m in raw.split(",") if m.strip())
+
+    def _council_resolve_panel(self, router: FreeFirstRouter, now: dt.datetime,
+                               model_ids: tuple[str, ...]) -> list[ModelSpec]:
+        """Usable models from ``router.candidates(now)`` (so a configured model
+        still has to clear the SAME breaker/quota checks every other one does),
+        restricted to ``model_ids`` when given, in the router's own measured
+        order -- never the operator's list order, so "best measured first" still
+        holds even among a hand-picked subset. ``model_ids`` empty (the shipped
+        default) falls back to the catalogue's own top :data:`COUNCIL_SIZE`."""
+        usable = router.candidates(now)
+        if not model_ids:
+            return usable[:COUNCIL_SIZE]
+        wanted = set(model_ids)
+        return [m for m in usable if m.model_id in wanted][:COUNCIL_SIZE]
+
+    def _run_council(self, report: PassReport, now: dt.datetime, day: dt.date) -> None:
+        if self._council_egress is None:
+            report.errors.append("council: no egress (no credential)")
+            return
+        self.catalog.refresh(now)
+        router = FreeFirstRouter(ledger=self._council_quota_ledger(),
+                                 models=list(self.catalog.models))
+        primary_panel = self._council_resolve_panel(
+            router, now, self._council_configured_models(PRIMARY_MODELS_ENV))
+        backup_panel = self._council_resolve_panel(
+            router, now, self._council_configured_models(BACKUP_MODELS_ENV))
+        if not primary_panel and not backup_panel:
+            report.errors.append("council: no usable free model tonight")
+            return
+        rows = self.council_door.proposed(as_of=now)
+        if isinstance(rows, Unreadable):
+            report.errors.append(f"council: {rows.reason}")
+            return
+        if not rows:
+            return                               # nothing pending tonight
+        board_path = self.data_dir / param_council_board.BOARD_FILENAME
+        prior = param_council_board.read_board(board_path) or []
+        prior_by_key = {(e.get("strategy"), e.get("key")): e for e in prior
+                        if isinstance(e, dict)}
+        entries: list[dict] = []
+        for row in rows:
+            existing = prior_by_key.get((row.strategy, row.key))
+            if existing is not None and param_council_board.matches_reviewed_proposal(
+                    existing, current_value=row.current_value,
+                    proposed_value=row.proposed_value):
+                entries.append(existing)          # unchanged since it was last reviewed
+                continue
+            entries.append(self._review_one(primary_panel, backup_panel, row, now, day))
+        param_council_board.write_board(board_path, entries, now=now)
+
+    def _review_one(self, primary_panel: list[ModelSpec], backup_panel: list[ModelSpec],
+                    row: ProposedRow, now: dt.datetime, day: dt.date) -> dict:
+        """Ask the primary panel once, independently, no retry and no fail-over; only
+        if THAT panel was empty or came back :attr:`AggregateVerdict.
+        INSUFFICIENT_PANEL` is the backup panel tried, the same way, once. Whichever
+        panel's result is used, it is reported whole -- never a mix of both panels'
+        answers under one verdict, so a reader can always tell which panel actually
+        answered. Returns one board entry (never partially written)."""
+        asked, answers, verdict = self._council_ask_panel(primary_panel, row, now, day)
+        if verdict is AggregateVerdict.INSUFFICIENT_PANEL and backup_panel:
+            asked, answers, verdict = self._council_ask_panel(backup_panel, row, now, day)
+        return param_council_board.council_entry(
+            review_id=f"{row.strategy}/{row.key}/{day.isoformat()}", strategy=row.strategy,
+            key=row.key, current_value=row.current_value, proposed_value=row.proposed_value,
+            proposed_at=row.proposed_at, verdict=verdict, panel_asked=asked,
+            all_answers=answers, reviewed_at=now)
+
+    def _council_ask_panel(self, panel: list[ModelSpec], row: ProposedRow, now: dt.datetime,
+                           day: dt.date) -> tuple[int, list[tuple[str, ParamCouncilAnswer]],
+                                                  AggregateVerdict]:
+        """One panel, asked once each, aggregated. ``(how many were asked, every
+        answer received, the aggregate verdict)``."""
+        prompt = build_prompt(row.strategy, row.key, row.current_value, row.proposed_value)
+        all_answers: list[tuple[str, ParamCouncilAnswer]] = []
+        if prompt is not None:
+            for model in panel:
+                status, content = self._post_council(model, prompt, row, day)
+                self._council_quota_ledger().record(model.provider, now, tokens=0,
+                                                     spend_usd=0.0)
+                if status != 200 or not content:
+                    continue                      # no reply: does not count as answered
+                payload = extract_json(content)
+                all_answers.append((model.model_id, parse_reply(payload if payload else {})))
+        return len(panel), all_answers, aggregate(row.strategy, all_answers)
+
+    def _post_council(self, model: ModelSpec, prompt: str, row: ProposedRow,
+                      day: dt.date) -> tuple[int, str]:
+        """One call through the one socket (:mod:`tbot.llm.council_client`,
+        which sends through :mod:`tbot.llm.egress` -- the only module ``src``
+        permits to open this socket, ``tests/test_llm_gate_hours.py``'s own
+        ``test_a_decision_call_reached_the_wire_without_the_gate``). No retry,
+        no fail-over: a failure is simply "did not answer", never worked
+        around."""
+        assert self._council_egress is not None
+        text = redact(prompt, (self.key,) if self.key else ())
+        call_key = f"council|{row.strategy}|{row.key}|{model.model_id}|{day.isoformat()}"
+        return council_client.post_council(
+            self._council_egress, model, text, call_key=call_key,
+            max_out_tokens=COUNCIL_MAX_OUT_TOKENS)
 
     # ----------------------------------------------------------------- board
     def _write_board(self, report: PassReport, day: dt.date | None,

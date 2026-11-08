@@ -21,27 +21,34 @@ essay.
 
 ## Right now — live per-task status (refreshed every 5 min, or on any real state change)
 
-Updated 2026-11-08 16:58 ET. All 6 groups reported back; Phase 0 and Groups
-1-4 and 6 are merged, committed and pushed to `origin/base_tsla` (see the
-commit named below). Two full-suite runs were discarded as contaminated
-(I was editing tracked files in the same working tree while they ran, which
-is on me, not a real bug — fixed by waiting for a run to fully finish before
-touching anything again). The THIRD, clean run passed with exactly one
-failure, the already-known pre-existing flake
-(`test_the_trend_log_line_never_raises_when_the_reading_is_malformed`) —
-accepted per standing guidance. Along the way this session's own UI/schema
-changes surfaced and fixed 8 real issues, none of them flakes: a forbidden
-`<input>` search box on the new LLM Council tab (CLAUDE.md section 7 —
-replaced with browser-native Ctrl+F guidance), a second scripted click
-handler the same rule forbids (replaced with a native `<details>`
+Updated 2026-11-08 18:22 ET. **All 6 groups merged, committed and pushed to
+`origin/base_tsla`.** Three full-suite runs total: two discarded as
+contaminated (editing tracked files in the same working tree while they ran
+— on me, not a real bug; fixed by waiting for a run to fully finish before
+touching anything again), the third and a fourth (Group 5's own, separate
+run) both passed with exactly one failure each time, the same already-known
+pre-existing flake (`test_the_trend_log_line_never_raises_when_the_reading_
+is_malformed`) — accepted per standing guidance. Along the way this
+session's own changes surfaced and fixed 9 real issues, none of them flakes:
+a forbidden `<input>` search box on the new LLM Council tab (CLAUDE.md
+section 7 — replaced with browser-native Ctrl+F guidance), a second scripted
+click handler the same rule forbids (replaced with a native `<details>`
 disclosure), several hardcoded 2-tab assumptions across test files that
 broke once the dashboard grew to 4 tabs (including a regex that silently
 couldn't see a hyphenated tab name at all), two stale table/row-count
-assertions after the new `strategy_parameter_candidate` table, and two
+assertions after the new `strategy_parameter_candidate` table, two
 "new symbol/reader needs classifying" guards for the long_term port
 (`quote_age_for`'s exit-vs-entry classifier, the shadow_prediction reader
-list). Group 5 (LLM council backend) is reviewed in full and sound but not
-yet merged.
+list), and one that Group 5's own diff introduced by accident (its stale
+worktree's version of `test_model_layer_import_boundary.py` deleted the
+exception that lets the vendored Kronos package keep its own legitimate
+relative imports — restored). Group 5 also now carries the operator's
+primary/backup model fallback: `TBOT_LLM_COUNCIL_PRIMARY_MODELS` /
+`TBOT_LLM_COUNCIL_BACKUP_MODELS`, comma-separated OpenRouter model ids, both
+empty by default (today's behaviour, unchanged, until filled in); the
+backup panel is tried, once, only when the primary panel came back empty or
+`INSUFFICIENT_PANEL` for that one proposal. The bot was restarted and
+live-verified after each push (new endpoints, new tabs, no console errors).
 
 | # | Task | State | ETA |
 |---|---|---|---|
@@ -50,8 +57,15 @@ yet merged.
 | 2 | `macd_rsi` handler | 🟢 Ported onto Group 1's canonical framework (own copy discarded), 13 tests incl. a same-side dedup case + mutation-tested, merged and pushed | Done |
 | 3 | `strategy_space` handler (+ one read-only accessor) | 🟢 Ported onto the canonical framework, 13+8 tests + mutation-tested, merged and pushed | Done |
 | 4 | `long_term` handler (sandbox test only) | 🟢 Ported onto the canonical framework (entry+exit side), 22 tests + mutation-tested, merged and pushed. Exit-side context wiring into the live cycle is a stated, documented gap — not done by this build, see the module's own "Wiring" note | Done |
-| 5 | AI council backend (sidecar extension) | 🟠 Fully reviewed (every new file plus the gate.py/egress.py/shadow.py diffs) — sound, well-isolated, new COUNCIL_KEY breaker, never touches the spend ledger, dispatches through the one audited socket. Not yet merged; next up, plus the primary/backup model fallback mechanism (exact model lists deferred to this evening) | ~45-60 min incl. its own full suite |
+| 5 | AI council backend (sidecar extension) | 🟢 Merged, including the primary/backup model fallback mechanism (model ids still to be filled in — deferred by the operator to this evening), clean full suite, committed and pushed | Done |
 | 6 | "LLM Council" tab + Data tab (`index.html`, one worktree) | 🟢 Manually integrated (its worktree was stale), panel-coverage guard fixed (hyphenated-tab-name regex gap), forbidden search `<input>` replaced, merged and pushed | Done |
+
+**Left for a separate, unhurried session (operator's own call, not urgent
+tonight):** the actual `TBOT_LLM_COUNCIL_PRIMARY_MODELS`/
+`TBOT_LLM_COUNCIL_BACKUP_MODELS` model ids; a Robinhood/live-money
+discussion, explicitly deferred to next week; Phase 3 (shadow
+auto-promotion) and Phase 4 (the paper pop-up), which were never part of
+tonight's push and still wait on `long_term`'s real candidate results.
 
 Correction from the earlier version of this table: groups 1-6 did NOT need
 to wait for Phase 0 to merge first (no real code dependency — they build

@@ -45,7 +45,8 @@ SIDECAR = ("tbot.ops.llm_service",)
 
 # Types that exist for the model layer alone.
 MODEL_ONLY_NAMES = {"NewsView2", "DriveView", "Subject", "DecisionAnswer", "ParseOutcome",
-                    "ChatReply", "DecisionReply", "ChatRequest", "DecisionRequest"}
+                    "ChatReply", "DecisionReply", "ChatRequest", "DecisionRequest",
+                    "ParamCouncilAnswer"}
 MODELISH = ("llm", "model", "mimo", "jev", "openrouter", "agent")
 
 # Vendored third-party code kept byte-identical to its upstream source
