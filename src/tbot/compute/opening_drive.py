@@ -2,7 +2,8 @@
 
 From 09:31 Eastern (``opening_drive_first_entry_min``, default 1.0 minutes after
 the **official** session open; 16.0 restores the old 09:46) to the window's end
-(09:58 in prod, 15:00 on paper), if TSLA has moved at least ``opening_drive_move_threshold``
+(``opening_drive_end_min``, 09:58 in prod, 15:30 on paper), if TSLA has moved at
+least ``opening_drive_move_threshold``
 from the official open (+/-0.15% on paper since 13 Oct 2026, +/-0.30% on a prod profile and
 before that), buy the nearest expiry inside the days-to-expiry cap in the
 direction of the move, once a day, and let the existing exit rules manage it
@@ -99,8 +100,9 @@ the -2% to -6% above.
    like that is the gate working, not the strategy breaking.
 
 **Why the state is on disk.** An in-memory flag re-fires after a restart, and
-this bot restarted six times in four days -- inside a twelve-minute window, a
-restart is not a remote possibility, it is the expected case. The record is
+this bot restarted six times in four days -- inside the narrow window this
+section's own history describes below, a restart is not a remote
+possibility, it is the expected case. The record is
 keyed on the Eastern trading date, which is the deterministic natural key, so a
 retried cycle cannot write a second row. A file that exists but cannot be parsed
 is treated as **already fired**: the bot does not know whether it holds a drive
@@ -122,13 +124,20 @@ decided by well under one bar of movement, and the entry price depends on which
 minute of the window the bot happened to be alive for. That is a property of the
 strategy, not a defect in it, and it is a further reason the position is capped.
 
-**Why the window is twelve minutes and not one.** Measured on a live start
-2026-09-08: the capability ladder begins at L0_HALTED and needs two consecutive
-confirmations, so the first three cycles of any process declare L0 and the
-engine does not call the proposer at all. At a 60-second cadence a restart
-therefore costs the first two or three minutes of whatever window it lands in.
-A single-instant trigger would be lost outright by that; twelve minutes is wide
-enough that the ordinary case survives it.
+**Why the window was not a single instant (audit 2026-11-07 section 3.3: this
+section described the window as fixed at "twelve minutes," which stopped being
+true once ``opening_drive_end_min`` moved to its current paper default of
+360.0 -- the live window today runs from minute 1 to minute 360 of the
+session, roughly 09:31-15:30 ET, not twelve minutes).** Measured on a live
+start 2026-09-08, when the window genuinely was ``opening_drive_first_entry_min``
+16.0 to ``opening_drive_end_min`` 28.0 (09:46-09:58, twelve minutes): the
+capability ladder begins at L0_HALTED and needs two consecutive confirmations,
+so the first three cycles of any process declare L0 and the engine does not
+call the proposer at all. At a 60-second cadence a restart therefore costs the
+first two or three minutes of whatever window it lands in. A single-instant
+trigger would be lost outright by that -- the reason a window exists at all --
+whatever its current width, which is a separate, later decision (DRIVE-TRIGGER
+and the widenings since) not revisited here.
 
 **What is deliberately not claimed.** Nothing here predicts profit. The exit is
 the existing ``should_exit`` ladder, unchanged, which on this universe closes on

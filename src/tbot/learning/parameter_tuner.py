@@ -25,12 +25,20 @@ equivalent yet -- see the module docstring's "What this module does NOT do yet" 
 
 **What this module does NOT do yet, stated plainly rather than faked.** Computing a
 genuinely principled ``measured_target`` -- "what should this value actually become" --
-needs data this repository does not currently record. The entry-side knobs
-(``macd_rsi_rsi_low``/``_high``, ``macd_rsi_adx_flat``, ``opening_drive_move_threshold``,
-``strategy_space_bound_z``) would need the RAW feature value at the moment each trade
-fired (the actual RSI reading, the actual ADX reading, the actual move percentage) --
-``tbot.storage.shadow.PredictionRow`` stores only a derived ``confidence`` scalar, never
-the raw reading itself. The exit-side fraction knobs (``long_term_stop_fraction``,
+needs data this repository does not currently record, for two DIFFERENT reasons that
+audit 2026-11-07 section 3.6 found this docstring conflating. The entry-side knobs
+(``macd_rsi_rsi_low``/``_high``, ``macd_rsi_adx_flat``, ``opening_drive_move_threshold``)
+would need the RAW feature value at the moment each trade fired (the actual RSI reading,
+the actual ADX reading, the actual move percentage) -- ``tbot.storage.shadow.
+PredictionRow`` stores only a derived ``confidence`` scalar, never the raw reading itself.
+That is a missing-feature gap: those strategies already have real, resolved rows in
+the shadow record; they are just missing one column of it, which the raw-feature-
+capture work closes incrementally, strategy by strategy. ``strategy_space_bound_z`` is
+not the same kind of gap: ``strategy_space`` tracks its fires in its own separate store
+(``tbot.strategy_space``) and has never written a single row to the shadow record --
+its sample is STRUCTURALLY zero, not merely small, and will stay zero after raw-feature
+capture ships, because that work only adds columns to rows this strategy never writes in
+the first place. The exit-side fraction knobs (``long_term_stop_fraction``,
 ``long_term_take_profit_fraction``) have a subtler problem: the realised ``pnl_pct`` of a
 LOSS row is already shaped by the CURRENT stop fraction (that is what cut it there), so
 simply averaging realised losses mostly just measures the existing setting back at itself,

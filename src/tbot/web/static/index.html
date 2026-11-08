@@ -4865,9 +4865,18 @@ function parameterProposalsHtml(d){
   const demotions=d.demotions||{};
   const demoRows=Object.keys(demotions).sort().map(name=>{
     const row=demotions[name];
+    // Audit 2026-11-07 section 3.6: strategy_space's 0 here is a different fact
+    // from opening_drive's 24 or macd_rsi's 1 -- it never writes a row to
+    // shadow_prediction at all (its own separate store), so its sample stays
+    // structurally zero rather than merely small and growing. Said once, inline,
+    // rather than leaving the two kinds of "insufficient sample" to read as one.
+    const structuralCaveat=name==="strategy_space"
+      ?' <span class="muted" style="font-style:italic">(structural: tracked in its own store, never shadow_prediction -- not a small sample still growing)</span>'
+      :"";
     return `<div class="muted" style="font-size:10.5px">${esc(name)}: ${verdictTag(row.verdict)} `
       +`<span class="muted">(${row.independent_n} independent trade(s))</span>`
-      +(row.reasons&&row.reasons.length?` -- ${esc(row.reasons.join("; "))}`:"")+`</div>`;
+      +(row.reasons&&row.reasons.length?` -- ${esc(row.reasons.join("; "))}`:"")
+      +structuralCaveat+`</div>`;
   }).join("");
   const proposals=d.proposals||[];
   const propRows=proposals.length
