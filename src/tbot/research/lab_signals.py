@@ -374,6 +374,50 @@ def negative_gamma(view: MarketView) -> ConfidenceReading | None:
     return momentum(view)
 
 
+_WALL_AVOID_FLOOR = 0.005
+"""The minimum distance-from-flip treated as "clear of the wall", as a fraction of spot.
+
+Stated rather than fit: :attr:`RegimeRead.uncertainty` (the flip estimate's own width as a
+fraction of spot) is the natural scale -- when the flip's own measurement band is wide, "near"
+should be wide too -- but on a day the band collapses to near zero this floor keeps "near" from
+also collapsing to a razor's edge no real fill could respect. 0.5% of spot on a ~$350 book is
+about $1.75, the same order of magnitude as the bid-ask on a round lot of TSLA shares; nothing
+about this number came from grading candidate values against this book's own results.
+"""
+
+
+def momentum_wall_avoid(view: MarketView) -> ConfidenceReading | None:
+    """:func:`momentum`'s own reading, refused whenever spot sits close to the gamma flip.
+
+    AUDIT-2026-11-07 (professional-practice comparison): this repo's own gamma machinery
+    (``compute/gex.py``) is computed every cycle and fed into :func:`negative_gamma`, which uses
+    it to try to *predict direction* -- and that use already measured weak (``T05``, 3% credence,
+    this book's own sibling `G_neggamma` exists to keep testing it). Using the SAME data to *avoid*
+    trading near a gamma wall or flip point, as a pure risk control rather than a direction call,
+    has never been tried here. This book is that test: it reads :func:`momentum` exactly as
+    `D_momentum` does, and additionally refuses whenever the current spot-to-flip distance is
+    inside the flip's own measured uncertainty band (or :data:`_WALL_AVOID_FLOOR`, whichever is
+    wider) -- the premise being that price action gets less predictable, not more, right at the
+    level where dealer hedging flow is about to flip sign.
+
+    Refuses outright (returns ``None``, never a guess) when the gamma read carries no flip level
+    at all -- an unlocatable wall cannot be avoided, and "assume clear" would silently turn this
+    into plain `momentum` on exactly the cycles this book exists to tell apart from it.
+
+    **Not claimed: that avoiding the wall helps.** This is a stated hypothesis the leaderboard will
+    grade like every other book here, not a result -- paired with no mirror of its own, since
+    inverting a risk-avoidance filter (trading only NEAR the wall) is a different, specific claim
+    this book was not asked to test.
+    """
+    gamma = view.gamma
+    if gamma is None or gamma.flip is None or gamma.distance is None:
+        return None
+    near = max(gamma.uncertainty or 0.0, _WALL_AVOID_FLOOR)
+    if abs(gamma.distance) <= near:
+        return None
+    return momentum(view)
+
+
 CLOCK_READING = 0.50
 """What a clock-triggered book puts in the confidence field, and it is not one.
 
@@ -456,6 +500,7 @@ Strategy Lab alone belongs in :data:`LAB_ONLY_SIGNALS` instead.
 
 LAB_ONLY_SIGNALS = {
     "rsi_macd_loose": rsi_macd_loose,
+    "momentum_wall_avoid": momentum_wall_avoid,
 }
 """Direction generators Strategy Lab may use that the live desk never sees.
 

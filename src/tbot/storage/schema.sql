@@ -688,6 +688,46 @@ CREATE TABLE IF NOT EXISTS shadow_decision_features (
 CREATE INDEX IF NOT EXISTS ix_shadow_features_signal_date
     ON shadow_decision_features(signal, market_date);
 
+-- MEASUREMENT ONLY, changes no order: what a volatility-aware position size WOULD have been for
+-- a candidate the desk already sized with a fixed integer (VOL-SIZING-OVERLAY, 8 Nov 2026,
+-- docs/AUDIT-2026-11-07-full-system-review.md professional-practice comparison -- "every live
+-- strategy sizes with a fixed integer... never by volatility"). A SIBLING of shadow_prediction,
+-- same pattern and same (cycle_at, occ_symbol) key as shadow_prediction_context and
+-- shadow_decision_features, written by the SAME function and under the SAME lock, only when the
+-- prediction itself was written.
+--
+-- `shadow_prediction.quantity` already holds the actual size the desk used; this table holds
+-- ONLY the hypothetical alternative, so a reader comparing the two always joins back to the
+-- prediction row for the real number rather than this table duplicating it.
+--
+-- `iv_used` is the contract's own already-fetched implied volatility (the same `OptionQuote.iv`
+-- `shadow_prediction.iv` stores, read again here rather than re-fetched) -- NOT trailing realised
+-- volatility of the underlying, which is not available at this write site without new plumbing
+-- `view.realised_vol` never reaches `record_forward_cycle`'s call site today. Stated here, not
+-- hidden, same as every other scope limit this repository's sibling tables record. `basis`
+-- names which formula produced `vol_aware_quantity`, so a later change to the formula does not
+-- retroactively relabel an old row's number.
+--
+-- Unknown is not zero: a row with no readable IV writes NULL to `vol_aware_quantity` and
+-- `iv_used`, never a 0 or a copy of the actual quantity.
+--
+-- WRITE-ONLY INFRASTRUCTURE as of 8 Nov 2026: nothing reads this table into any decision, and
+-- nothing it computes ever changes a real or paper order's actual size. Local disk only, like
+-- the sibling tables above it; not on the Postgres mirror list.
+CREATE TABLE IF NOT EXISTS shadow_sizing_overlay (
+    cycle_at            TEXT NOT NULL,          -- the prediction's cycle_at, UTC ISO, verbatim
+    occ_symbol          TEXT NOT NULL,
+    signal              TEXT NOT NULL,          -- the prediction's signal (a row of another signal is not overwritten)
+    market_date         TEXT NOT NULL,          -- Eastern trading date
+    iv_used             REAL,                   -- the contract's own OptionQuote.iv at this cycle
+    vol_aware_quantity  REAL,                    -- the hypothetical size; NULL when iv_used is NULL
+    basis               TEXT NOT NULL,          -- which formula produced vol_aware_quantity
+    recorded_at         TEXT NOT NULL,
+    PRIMARY KEY (cycle_at, occ_symbol)
+);
+CREATE INDEX IF NOT EXISTS ix_shadow_sizing_signal_date
+    ON shadow_sizing_overlay(signal, market_date);
+
 -- One graded observation per ARM per SESSION per direction (LEARN-RICH-SHADOW 2).
 --
 -- An arm is the contract the opening drive WOULD have taken on the cycle it first fired, with

@@ -58,6 +58,7 @@ __all__ = [
     "load_context",
     "load_decision_features",
     "load_shadow_predictions",
+    "load_sizing_overlay",
     "normalise_prediction_timestamps",
     "pending_predictions",
     "record_shadow_candidate",
@@ -202,7 +203,8 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
                             resolve_after: dt.datetime,
                             context: Mapping[str, object] | None = None,
                             arm_context: Mapping[str, object] | None = None,
-                            features: Mapping[str, object] | None = None) -> bool:
+                            features: Mapping[str, object] | None = None,
+                            sizing_overlay: Mapping[str, object] | None = None) -> bool:
     """Write one ranked candidate. Idempotent on ``(cycle_at, occ_symbol)``.
 
     ``False`` when the key is already held by a DIFFERENT ``signal``: the
@@ -223,6 +225,12 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
     ``_write_decision_features`` reads -- written to the sibling ``shadow_decision_features``
     the same way ``context`` is: same lock, same condition, same "annotation, not evidence"
     rule on a write failure.
+
+    ``sizing_overlay`` (VOL-SIZING-OVERLAY, 8 Nov 2026) is the hypothetical volatility-aware
+    quantity for this same candidate -- the ``iv_used``/``vol_aware_quantity``/``basis`` keys
+    ``_write_sizing_overlay`` reads -- written to the sibling ``shadow_sizing_overlay``, same
+    lock, same condition, same annotation rule. It changes no order and no quantity anywhere;
+    it is a measurement recorded beside the real decision, never a substitute for it.
 
     ``arm_context`` (LEARN-RICH-SHADOW 2) marks an ARM row and is the opposite: the session
     slot in ``shadow_arm_session`` -- unique on ``(market_date, signal, right)`` -- is claimed
@@ -330,6 +338,10 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
                 _write_decision_features(conn, cycle_at=cycle_at, occ_symbol=occ_symbol,
                                          signal=signal, market_date=market_date,
                                          features=features, now=now)
+            if sizing_overlay is not None:
+                _write_sizing_overlay(conn, cycle_at=cycle_at, occ_symbol=occ_symbol,
+                                      signal=signal, market_date=market_date,
+                                      overlay=sizing_overlay, now=now)
         return True
     except sqlite3.Error as exc:
         log.warning("shadow prediction not recorded: %s", exc)
@@ -518,6 +530,59 @@ def _write_decision_features(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
         )
     except sqlite3.Error as exc:
         log.warning("shadow decision features for %s not recorded: %s", occ_symbol, exc)
+
+
+_SIZING_COLUMNS = ("iv_used", "vol_aware_quantity")
+"""The numeric ``shadow_sizing_overlay`` columns :func:`_write_sizing_overlay` writes beside
+``basis`` (text, written separately since :func:`_number` would reject it)."""
+
+
+def _write_sizing_overlay(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
+                          occ_symbol: str, signal: str | None, market_date: dt.date,
+                          overlay: Mapping[str, object], now: str) -> None:
+    """Annotate the prediction just written with its hypothetical volatility-aware size.
+
+    VOL-SIZING-OVERLAY, 8 Nov 2026. Never raises; called under the write lock, the same pattern
+    as :func:`_write_decision_features`. Changes no order and no quantity -- this writes a
+    measurement beside the real decision, never a value anything downstream acts on.
+    """
+    try:
+        conn.execute(
+            """INSERT INTO shadow_sizing_overlay
+                 (cycle_at, occ_symbol, signal, market_date, iv_used, vol_aware_quantity,
+                  basis, recorded_at)
+               VALUES (?,?,?,?,?,?,?,?)
+               ON CONFLICT(cycle_at, occ_symbol) DO UPDATE SET
+                 iv_used=excluded.iv_used, vol_aware_quantity=excluded.vol_aware_quantity,
+                 basis=excluded.basis
+               WHERE shadow_sizing_overlay.signal IS excluded.signal""",
+            (cycle_at.isoformat(), occ_symbol, signal or "", market_date.isoformat(),
+             _number(overlay.get("iv_used")), _number(overlay.get("vol_aware_quantity")),
+             str(overlay.get("basis") or ""), now),
+        )
+    except sqlite3.Error as exc:
+        log.warning("shadow sizing overlay for %s not recorded: %s", occ_symbol, exc)
+
+
+def load_sizing_overlay(conn: sqlite3.Connection,
+                        signal: str | None = None) -> dict[tuple[str, str], dict]:
+    """``{(cycle_at, occ_symbol): overlay}`` for the rows ``shadow_sizing_overlay`` holds.
+
+    DISPLAY/ANALYSIS READ -- never feeds a decision. ``{}``, not an error, on a ledger without
+    this table yet, same as :func:`load_decision_features`.
+    """
+    sql = ("SELECT cycle_at, occ_symbol, signal, market_date, iv_used, vol_aware_quantity, "
+           "basis FROM shadow_sizing_overlay")
+    params: tuple = ()
+    if signal is not None:
+        sql += " WHERE signal = ?"
+        params = (signal,)
+    try:
+        rows = conn.execute(sql, params).fetchall()
+    except sqlite3.Error:
+        return {}
+    return {(r[0], r[1]): {"signal": r[2], "market_date": r[3], "iv_used": r[4],
+                           "vol_aware_quantity": r[5], "basis": r[6]} for r in rows}
 
 
 def candidate_columns(q, asof: dt.date) -> dict[str, object]:

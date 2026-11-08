@@ -2349,7 +2349,7 @@ def test_the_report_states_how_many_instants_the_scheduled_books_share(lab):
     # was right while there was one profile and wrong the moment there were two:
     # "24 books EXPLORING on the 'explore' profile" for a roster where half of
     # them run 'scheduled'.
-    assert "15 book(s) EXPLORING on the 'explore' profile" in text
+    assert "17 book(s) EXPLORING on the 'explore' profile" in text
     assert "24 book(s) EXPLORING" not in text
 
 
@@ -2369,8 +2369,9 @@ def test_every_scheduled_configuration_is_counted_as_its_own_trial(tmp_path):
                             registry=registry, now=NOW)
     # FREQUENCY-SCALING (6 Nov 2026): SIGNAL_BOOKS grew from 12 to 15
     # (H_lowbar, J_rsimacd_loose, J_rsimacd_loose_inv), so the roster total
-    # grew from 24 to 27.
-    assert registry.n == len(BOOKS) == 27
+    # grew from 24 to 27. GAMMA-WALL-AVOID (8 Nov 2026) added K_wallavoid and
+    # K_wallavoid_inv, so the roster total grew again, 27 to 29.
+    assert registry.n == len(BOOKS) == 29
     keys = [s.trial_key() for s in BOOKS]
     assert len(set(keys)) == len(keys), "two books register as one configuration"
     for spec in _scheduled_specs():

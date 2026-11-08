@@ -280,6 +280,11 @@ _SIGNAL_RULES: dict[str, tuple[Category, str]] = {
         "cross agreeing in direction -- the live macd_rsi rule's own logic, "
         "loosened from its 30/70 band, and without its ADX-flatness filter "
         "(Regime carries no ADX value)"),
+    "momentum_wall_avoid": (
+        Category.GAMMA,
+        "D_momentum's own chart direction, refused whenever spot sits inside "
+        "the gamma flip's own measured uncertainty band -- using the gamma "
+        "level to avoid a wall rather than to call a direction"),
 }
 """Each signal's Arena category and the sentence that describes what it reads.
 
@@ -1195,6 +1200,41 @@ SIGNAL_BOOKS: tuple[BookSpec, ...] = (
         max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
         signal="rsi_macd_loose", invert=True,
         hypothesis="fade the loosened-band RSI+MACD agreement rule instead of joining it",
+    ),
+    # -----------------------------------------------------------------------
+    # GAMMA-WALL-AVOID (8 Nov 2026; docs/AUDIT-2026-11-07-full-system-review.md,
+    # professional-practice comparison). `negative_gamma`/G_neggamma already
+    # tests using the gamma flip to call a DIRECTION, and that measured weak
+    # (T05, 3% credence). Nothing in this repo has tried the other use: AVOIDING
+    # entries close to the flip as a pure risk control, regardless of which way
+    # price is pointed. K_wallavoid is D_momentum with exactly that refusal
+    # added, so the pair measures whether the avoidance is worth anything the
+    # same way every other filtered/unfiltered pair in this roster does.
+    # -----------------------------------------------------------------------
+    BookSpec(
+        book_id="K_wallavoid",
+        gates=LAB_GATES,
+        name="Chart momentum, refused near the gamma wall",
+        dte_min=8, dte_max=21, max_cost_per_contract=700.0,
+        max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
+        signal="momentum_wall_avoid",
+        hypothesis=("D_momentum's own rule, refused whenever spot sits inside "
+                    "the gamma flip's own measured uncertainty band (or 0.5% "
+                    "of spot, whichever is wider). The audit's professional-"
+                    "practice comparison found this gamma data computed every "
+                    "cycle and never used for anything but direction, which "
+                    "already measured weak; this tests the other use -- "
+                    "avoiding a level where price action is plausibly less "
+                    "predictable, not calling which way it breaks"),
+    ),
+    BookSpec(
+        book_id="K_wallavoid_inv",
+        gates=LAB_GATES,
+        name="Chart momentum, refused near the gamma wall, inverted",
+        dte_min=8, dte_max=21, max_cost_per_contract=700.0,
+        max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
+        signal="momentum_wall_avoid", invert=True,
+        hypothesis="fade the move the wall-avoiding filter still let through",
     ),
 )
 """The roster. Book A is the control; B and C vary tenor, hold and target together.

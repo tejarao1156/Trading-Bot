@@ -254,7 +254,7 @@ again only when its content differs from what was last sent. On the live ledger
 2026-09-23 that is 19 contracts, 49 fills and 10,096 refusals, so the refusals
 are re-read in full every 21 cycles and the rest every cycle."""
 
-STAGE_BUDGET_S = 15.0
+STAGE_BUDGET_S = 17.0
 """The most one mirror stage (``mirror_local``, then ``drain``) may spend.
 
 ``statement_timeout_s`` bounds one statement, and the stage is many: after a
@@ -266,11 +266,17 @@ deadline (25 s at the defaults). The budget was 12 s when the schema was 43
 statements (a whole reconnect took about 9.5 s at the slowest statement measured
 from here, 0.17 s). On 19 Oct 2026 the schema was about 100 statements: a healthy
 reconnect took 11.73 s, and two new tables (``host_gap``, ``macd_rsi_bar``) took it
-to 12.07 s, so a healthy mirror was deferred. 15 s gives about 2.9 s of room;
-``test_two_new_tables_pushed_a_healthy_reconnect_past_its_stage_budget`` fails
-when less than 1.0 s is left. Work left over resumes next cycle, from where it
-stopped, rather than starting again. Running out is counted
-(``stage_overruns``), not reported as an error: it is the bound working."""
+to 12.07 s, so a healthy mirror was deferred; the budget widened to 15 s, about
+2.9 s of room. By 8 Nov 2026 two more sibling learning-capture tables added 7-8
+Nov (both local-only, never row-mirrored, but ``apply_schema`` still applies
+every ``CREATE`` in the file on reconnect -- see ``schema.sql``'s own comments
+for their names) had used most of that room: a healthy reconnect measured
+14.28 s, leaving 0.72 s, under
+``test_two_new_tables_pushed_a_healthy_reconnect_past_its_stage_budget``'s 1.0 s
+floor. Widened to 17 s, about 2.7 s of room at that same measurement. Work left
+over resumes next cycle, from where it stopped, rather than starting again.
+Running out is counted (``stage_overruns``), not reported as an error: it is the
+bound working."""
 
 _IDENTITY: dict[str, tuple[str, ...]] = {
     "option_contract": ("occ_symbol",),
