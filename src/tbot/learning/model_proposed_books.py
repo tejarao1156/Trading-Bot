@@ -30,12 +30,14 @@ threshold/cap, or the sample floor. ``tbot.engine`` and ``tbot.compute.long_term
 import this module, and ``tests/test_model_proposed_books_cannot_reach_the_live_desk.py``
 fails the build if that ever changes.
 
-**Not yet wired into the live grading loop.** ``active_books`` is a reader; nothing calls
-it yet. ``src/tbot/app.py:10343``'s ``StrategyLab.build(config, ...)`` would need
-``specs=BOOKS + active_books(conn)`` added to actually grade a model-proposed book
-alongside the 24 existing ones -- a one-line change to the live bot's main entry point,
-deliberately left undone here rather than made by a one-shot change to a file this big
-and this central. See the plan's item #5 follow-up note.
+**Wired into the live grading loop (6 Nov 2026).** ``src/tbot/app.py``'s own
+``StrategyLab.build(config, specs=BOOKS + active_books(conn), ...)`` call grades a
+model-proposed book alongside the 24 hand-authored ones the moment one validates.
+``active_books`` re-validates every stored row on every read, so a row written under
+looser rules before a tightening restart cannot silently survive. Ships zero live books
+today, because the sidecar that would propose one has no credential on this host (see
+plan item #7) -- this sentence describes the wiring, not a claim that anything is
+currently graded under it.
 """
 from __future__ import annotations
 
@@ -144,7 +146,7 @@ def validate_proposal(proposal: BookProposal) -> BookSpec | RejectedProposal:
             max_cost_per_contract=proposal.max_cost_per_contract,
             max_hold_hours=proposal.max_hold_hours,
             target_fraction=proposal.target_fraction, signal=proposal.signal,
-            hypothesis=proposal.hypothesis)
+            hypothesis=proposal.hypothesis, origin="model")
     except ValueError as exc:
         return RejectedProposal(proposal.book_id, str(exc))
 

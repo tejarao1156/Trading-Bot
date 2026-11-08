@@ -175,6 +175,9 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
                      for name in ("opening_drive", "macd_rsi", "signal_desk",
                                   "long_term", "strategy_space")},
     }
+    # Audit 2026-11-07 section 3.7: model-proposed Strategy Lab books, active and
+    # rejected alike -- synthetic but shaped exactly as the real endpoint serves it.
+    r["/api/model_proposed_books"] = {"available": True, "proposals": []}
     # MC-1: the money-confidence banner's read (synthetic numbers, as_of a
     # moment ago so the banner is not drawn stale).
     r["/api/money_confidence"] = {

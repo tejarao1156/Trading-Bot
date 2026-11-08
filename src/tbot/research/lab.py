@@ -414,6 +414,19 @@ class BookSpec:
     max_hold_hours: float
     target_fraction: float
     hypothesis: str
+    origin: str = "hand"
+    """``"hand"`` for the 24 books this module declares directly, ``"model"``
+    for one that reached the registry through
+    ``tbot.learning.model_proposed_books.validate_proposal`` (audit
+    2026-11-07 section 3.8). A description, like ``hypothesis`` and ``name``
+    -- not in ``_IDENTITY`` -- because a model-proposed book that keeps the
+    same rules is the same experiment whichever way it was authored; only
+    *which rules* is part of the key. CLAUDE.md section 3 singles out
+    model-authored books for extra scrutiny, and until this field existed a
+    reader of the leaderboard could not tell a model-proposed book from a
+    hand-authored one without cross-referencing book IDs against a separate,
+    unexposed dump.
+    """
     capital: float = BOOK_CAPITAL
     gates: str = "live"
     """Which entry-gate profile this book runs on, by name. See `lab_gates`.

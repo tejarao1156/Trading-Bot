@@ -48,6 +48,21 @@ def test_a_valid_proposal_becomes_a_real_book_spec():
     assert result.gates == "live"
 
 
+def test_a_validated_proposal_is_marked_model_origin_not_hand():
+    """Audit 2026-11-07 section 3.8: a model-proposed book must be tellable apart
+    from a hand-authored one on the leaderboard that watches it."""
+    result = validate_proposal(_proposal())
+    assert isinstance(result, BookSpec)
+    assert result.origin == "model"
+
+
+def test_a_hand_authored_book_defaults_to_hand_origin():
+    spec = BookSpec(book_id="x", name="x", dte_min=1, dte_max=10,
+                     max_cost_per_contract=500.0, max_hold_hours=2.0,
+                     target_fraction=0.3, hypothesis="h")
+    assert spec.origin == "hand"
+
+
 @pytest.mark.parametrize("field,value", [
     ("dte_min", 0), ("dte_min", 23), ("dte_max", 6), ("dte_max", 46),
     ("max_cost_per_contract", 399.0), ("max_cost_per_contract", 1000.01),

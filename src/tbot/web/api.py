@@ -9611,6 +9611,44 @@ def create_app(state: DashboardState) -> FastAPI:
                     "note": f"the parameter proposals could not be read: "
                             f"{type(exc).__name__}"}
 
+    @app.get("/api/model_proposed_books")
+    def model_proposed_books() -> dict[str, Any]:
+        """Every stored model-proposed Strategy Lab book, active and rejected alike
+        (audit 2026-11-07 section 3.7).
+
+        `tbot.learning.model_proposed_books.proposal_rows` already returns both --
+        nothing was ever wired to read a rejected row's reason anywhere, which is moot
+        today (zero live proposals, no sidecar credential) but was silently wired to go
+        dark the moment that changes. Read-only, like every other panel here; an empty
+        list is the correct, current state, never a bug to chase.
+        """
+        try:
+            if state.conn is None:
+                return {"available": False, "note": "no ledger attached"}
+            # Aliased: this module's own call-graph checker flattens every import in a
+            # file to one name -> symbol map regardless of function scope (by design,
+            # scripts/validate_requirements.py's own CallGraph._scan_imports docstring),
+            # so a bare `proposal_rows` here would shadow `/api/parameter_proposals`'s
+            # `from tbot.learning.parameter_tuner import ... proposal_rows` above and make
+            # that one read as dead -- confirmed live by
+            # tests/test_a_guard_with_no_caller_did_not_fail_the_build.py.
+            from tbot.learning.model_proposed_books import (
+                proposal_rows as model_proposed_book_rows,
+            )
+
+            def read(ro) -> dict[str, Any]:
+                return {"proposals": [dict(r) for r in model_proposed_book_rows(ro)]}
+
+            ok, result = _ro_read(state, read)
+            if not ok:
+                return {"available": False, "note": result}
+            return {"available": True, **result}
+        except Exception as exc:                    # a panel never raises
+            log.exception("model-proposed books not readable")
+            return {"available": False,
+                    "note": f"the model-proposed books could not be read: "
+                            f"{type(exc).__name__}"}
+
     @app.get("/api/trades")
     def trades(limit: Limit = 100) -> dict[str, Any]:
         """Every closed round trip, newest first, with both halves of the why.
@@ -11693,6 +11731,14 @@ def create_app(state: DashboardState) -> FastAPI:
                     "net": round(s.metrics.total_pnl, 2),
                     "equity": round(s.equity, 2),
                     "open_positions": s.open_positions,
+                    # "hand" for the 24 books this repo declares directly, "model" for
+                    # one that reached the registry through
+                    # tbot.learning.model_proposed_books.validate_proposal -- CLAUDE.md
+                    # section 3 singles out a model-authored book for extra scrutiny, and
+                    # until this existed a reader could not tell one apart on the one
+                    # leaderboard built to watch it (audit 2026-11-07 section 3.8). Not
+                    # the same thing as "provenance" below, which is price-data lineage.
+                    "origin": s.spec.origin,
                     "provenance": s.metrics.provenance,
                     # Provenance is not only the price tier. A book acting at a
                     # lower bar than the desk is different evidence at the same

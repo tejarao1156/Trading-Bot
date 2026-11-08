@@ -899,6 +899,7 @@
         <tbody id="lab"></tbody></table>
     </div>
     <div class="muted" style="font-size:10px;margin-top:6px" id="labgate"></div>
+    <div class="muted" style="font-size:10px;margin-top:4px" id="rejectedbooks"></div>
   </section>
 
   <section class="s8">
@@ -5244,13 +5245,27 @@ function ctxCaption(id, ct, extra){
   el.textContent=text; el.className=cls;
 }
 
-function renderLab(d){
+// Rejected model-proposed books, with their stated reason (audit 2026-11-07 section
+// 3.7): `proposal_rows` already returns these, nothing read them anywhere before this.
+// Empty today -- no sidecar credential has ever proposed one -- which is the correct,
+// current state, not a bug.
+function rejectedBooksHtml(mpb){
+  const rows=(mpb&&mpb.proposals)||[];
+  const rejected=rows.filter(r=>r.status==="rejected");
+  if(!rejected.length) return "";
+  return "Rejected model-proposed books: "+rejected.map(r=>
+    `${esc(r.book_id)} (${esc(r.rejection_reason||"no reason stored")})`).join("; ");
+}
+
+function renderLab(d,mpb){
   const tb=$("lab"); if(!tb) return;
   const books=(d&&d.books)||null;
   if(!books||!books.length){
     tb.innerHTML='<tr><td colspan="8" class="empty">the lab is not running</td></tr>';
     $("t-lab").textContent=""; $("labnote").textContent=""; return;
   }
+  const rb=$("rejectedbooks");
+  if(rb) rb.textContent=rejectedBooksHtml(mpb);
   const traded=books.filter(b=>b.trades>0).length;
   // `d.cycles` is now the whole run, recovered from the journal's heartbeat,
   // not this process's counter. It read "2 cycles" on a session that had run
@@ -5297,7 +5312,12 @@ function renderLab(d){
       ? `<span class="muted" title="acts at ${b.act_threshold}; `
         +`${b.cleared_live_bar||0} of ${b.trades} trades also cleared the live `
         +`bar">explore ${b.act_threshold}</span>` : "";
-    return `<tr><td>${b.book}${bar?" "+bar:""}</td><td class="muted">${sig}</td>`
+    // CLAUDE.md section 3 singles out a model-proposed book for extra
+    // scrutiny, so it is marked on the one leaderboard that watches it
+    // (audit 2026-11-07 section 3.8) -- every book today is "hand".
+    const origin=b.origin==="model"
+      ? '<span style="color:var(--warn)" title="proposed by a model, validated through tbot.learning.model_proposed_books">model</span>' : "";
+    return `<tr><td>${b.book}${bar?" "+bar:""}${origin?" "+origin:""}</td><td class="muted">${sig}</td>`
       +`<td>${b.trades}</td>`
       +`<td style="color:${col}">${net>=0?"+":""}$${Math.abs(net).toFixed(2)}</td>`
       +`<td>${b.open_positions}</td><td>${money(b.equity||0)}</td>`
@@ -7695,6 +7715,10 @@ async function refresh(){
   // Parameter-tuning proposals + demotion verdicts (TRADE-LEARNING-LOOP, 7 Nov 2026),
   // drawn only on the Shadow/Learning pane.
   D.pp=await get("/api/parameter_proposals");
+  // Model-proposed Strategy Lab books, active and rejected alike (audit
+  // 2026-11-07 section 3.7), drawn only on the Shadow/Learning pane beside
+  // the lab table.
+  D.mpb=await get("/api/model_proposed_books");
   lastD=D;
   paint(D);
 }
@@ -7743,7 +7767,7 @@ function paint(D){
   dr("shadow","sp-now",()=>renderSpNow(D.sp));
   dr("shadow","sp-rank",()=>renderSpRank(D.sp),"row");
   dr("shadow","sp-boxes",()=>renderSpBoxes(D));
-  dr("shadow","lab",()=>renderLab(lb),"row"); draw("days",()=>renderPnl(pl),"row");
+  dr("shadow","lab",()=>renderLab(lb,D.mpb),"row"); draw("days",()=>renderPnl(pl),"row");
   dr("paper","trades",()=>renderTrades(tr,pl),"row");
   dr("paper","positions",()=>renderPositions(pos,acct,mk,fr,st),"row");
   draw("c-ext",()=>renderQuote(qt));
