@@ -34,7 +34,7 @@ def ledger(tmp_path):
 
 
 def _predict(conn, *, at, occ="TSLA261120C00400000", signal="opening_drive",
-             hold_h=2.0, resolution="WIN", pnl=40.0):
+             hold_h=2.0, resolution="WIN", pnl=40.0, features=None):
     due = at + dt.timedelta(hours=hold_h)
     record_shadow_candidate(
         conn, cycle_at=at, market_date=at.astimezone(ET).date(), rank=1,
@@ -43,7 +43,7 @@ def _predict(conn, *, at, occ="TSLA261120C00400000", signal="opening_drive",
         ask=1.30, mid=1.20, delta=0.3, gamma=0.01, theta=-0.5, vega=0.1,
         iv=0.5, spot=400.0, spot_source="t", signal=signal, confidence=0.55,
         hold_hours=hold_h, risk_allowed=True, refusing_rule=None, quantity=1,
-        resolve_after=due)
+        resolve_after=due, features=features)
     if resolution is None:
         return
     row = conn.execute(
@@ -167,7 +167,7 @@ def test_long_term_box_filters_round_trips_by_strategy_and_shows_open_positions(
     assert len(box["all"]["wins"]) == 1
     assert box["all"]["wins"][0]["occ_symbol"] == "TSLA261120C00400000"
     assert box["open"] == [{"occ_symbol": "TSLA261127C00380000",
-                            "opened_at": BASE.isoformat()}]
+                            "opened_at": BASE.isoformat(), "features": None}]
 
 
 def test_signal_desk_potential_is_the_signals_endpoints_own_desk_entries(ledger, monkeypatch):
@@ -374,3 +374,89 @@ def test_the_endpoint_serves_a_trend_summary_on_every_box_type(ledger, monkeypat
     paper_trend = body["paper"]["long_term"]["trend"]
     assert set(paper_trend.keys()) == {"day", "week", "two_weeks", "four_weeks"}
     assert paper_trend["day"]["wins"] == 1
+
+
+# ------------------------------------------- per-trade parameter readout (8 Nov 2026)
+
+
+def test_an_opening_drive_trade_shows_its_own_captured_feature_readout(ledger, monkeypatch):
+    _predict(ledger, at=BASE, signal="opening_drive", resolution="WIN", pnl=10.0,
+            features={"od_move": 0.004, "od_rsi": 61.0, "od_adx": 23.4,
+                      "volume": 321.0, "open_interest": 4567.0})
+    monkeypatch.setattr(api, "read_round_trips", lambda conn: ([], []))
+    client = TestClient(create_app(DashboardState(conn=ledger)))
+    with freeze_time(BASE.astimezone(dt.UTC)):
+        body = client.get("/api/strategy_boxes").json()
+    box = body["shadow"]["opening_drive"]
+    (entry,) = box["all"]["wins"]
+    assert entry["features"]["od_move"] == pytest.approx(0.004)
+    assert entry["features"]["od_rsi"] == pytest.approx(61.0)
+    assert entry["features"]["od_adx"] == pytest.approx(23.4)
+    assert entry["features"]["volume"] == pytest.approx(321.0)
+    assert entry["features"]["open_interest"] == pytest.approx(4567.0)
+    # macd_rsi columns never leak into an opening_drive readout
+    assert "mr_rsi" not in entry["features"]
+    assert box["features_note"] is None
+
+
+def test_a_macd_rsi_trade_with_no_captured_row_shows_a_null_readout_not_a_fabricated_one(
+        ledger, monkeypatch):
+    _predict(ledger, at=BASE, signal="macd_rsi", resolution="WIN", pnl=10.0)
+    monkeypatch.setattr(api, "read_round_trips", lambda conn: ([], []))
+    client = TestClient(create_app(DashboardState(conn=ledger)))
+    with freeze_time(BASE.astimezone(dt.UTC)):
+        body = client.get("/api/strategy_boxes").json()
+    box = body["shadow"]["macd_rsi"]
+    (entry,) = box["all"]["wins"]
+    assert entry["features"] is None
+
+
+def test_signal_desk_and_strategy_space_state_plainly_that_nothing_is_captured(
+        ledger, monkeypatch):
+    _predict(ledger, at=BASE, signal="strategy_space", resolution="WIN", pnl=5.0,
+            occ="TSLA261106C00400000")
+    monkeypatch.setattr(api, "read_round_trips", lambda conn: ([], []))
+    client = TestClient(create_app(DashboardState(conn=ledger)))
+    with freeze_time(BASE.astimezone(dt.UTC)):
+        body = client.get("/api/strategy_boxes").json()
+    for name in ("signal_desk", "strategy_space"):
+        box = body["shadow"][name]
+        assert box["features_note"] is not None
+        assert "does not capture" in box["features_note"]
+    (entry,) = body["shadow"]["strategy_space"]["all"]["wins"]
+    assert entry["features"] is None
+
+
+def test_a_long_term_trade_reads_its_od_feature_readout_from_its_own_why_bought(
+        ledger, monkeypatch):
+    trip = RoundTrip(
+        occ_symbol="TSLA261120C00400000", quantity=1, entry_price=1.0, exit_price=2.0,
+        entry_fees=0.07, exit_fees=0.07, opened_at=BASE,
+        closed_at=BASE + dt.timedelta(hours=1),
+        why_bought={"strategy": "long_term",
+                   "drive": {"move": 0.006, "chart": {"rsi": 58.0}, "trend": {"adx": 19.0}}},
+        entry_venue="webull", exit_venue="webull")
+    monkeypatch.setattr(api, "read_round_trips", lambda conn: ([trip], []))
+    client = TestClient(create_app(DashboardState(config={"symbol": "TSLA"}, conn=ledger)))
+    with freeze_time(BASE.astimezone(dt.UTC)):
+        body = client.get("/api/strategy_boxes").json()
+    box = body["paper"]["long_term"]
+    (entry,) = box["all"]["wins"]
+    assert entry["features"]["od_move"] == pytest.approx(0.006)
+    assert entry["features"]["od_rsi"] == pytest.approx(58.0)
+    assert entry["features"]["od_adx"] == pytest.approx(19.0)
+    # not available through why_bought -- None, never a fabricated zero
+    assert entry["features"]["volume"] is None
+    assert entry["features"]["open_interest"] is None
+
+
+def test_a_long_term_trade_with_no_drive_in_why_bought_shows_a_null_readout(
+        ledger, monkeypatch):
+    trip = _trip(occ="TSLA261120C00400000", strategy="long_term", won=True)
+    monkeypatch.setattr(api, "read_round_trips", lambda conn: ([trip], []))
+    client = TestClient(create_app(DashboardState(config={"symbol": "TSLA"}, conn=ledger)))
+    with freeze_time(BASE.astimezone(dt.UTC)):
+        body = client.get("/api/strategy_boxes").json()
+    box = body["paper"]["long_term"]
+    (entry,) = box["all"]["wins"]
+    assert entry["features"] is None

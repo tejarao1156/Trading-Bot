@@ -4705,13 +4705,38 @@ function renderMacdRsiRows(d){
 // computed server-side (CLAUDE.md section 7: read-only, no second scoring
 // pass here). `which` is "paper" (long_term only) or "shadow" (every other
 // strategy, plus the lab books) -- the two never share a box.
+// Raw decision-time parameters captured per trade (RAW-FEATURE-CAPTURE-DISPLAY, 8 Nov 2026,
+// the operator's own ask: show each trade's actual parameters, not just store them). `e.features`
+// is null when nothing was captured for this trade (opening_drive/macd_rsi/long_term only, and
+// only from 7 Nov 2026 forward) -- never shown as a zero or omitted silently; a strategy this
+// table does not cover at all says so once, at the box level (`box.features_note`), not per row.
+const FEATURE_LABELS=[["od_move","move"],["od_rsi","RSI"],["od_macd_hist","MACD hist"],
+  ["od_ema","EMA"],["od_adx","ADX"],["od_bars","bars"],["od_session_open","session open"],
+  ["od_last","last"],["od_close","close"],
+  ["mr_rsi","RSI"],["mr_rsi_prev","RSI prev"],["mr_macd","MACD"],["mr_signal","signal"],
+  ["mr_hist","hist"],["mr_hist_prev","hist prev"],["mr_hist_prev2","hist prev2"],
+  ["mr_adx","ADX"],["mr_move_pct","move %"],["mr_move_mult","move x"],
+  ["volume","volume"],["open_interest","open interest"]];
+function fmtFeatureValue(v){
+  if(typeof v!=="number") return esc(String(v));
+  if(Number.isInteger(v)) return String(v);
+  return Math.abs(v)<10?v.toFixed(3):v.toFixed(2);
+}
+function featureReadoutHtml(f){
+  if(!f) return "";
+  const parts=FEATURE_LABELS.filter(([k])=>f[k]!=null).map(([k,label])=>`${esc(label)} ${fmtFeatureValue(f[k])}`);
+  if(!parts.length) return "";
+  return `<details style="display:inline"><summary class="muted" `
+    +`style="font-size:9.5px;cursor:pointer;display:inline">params</summary>`
+    +`<span class="muted" style="font-size:9.5px"> ${parts.join(" · ")}</span></details>`;
+}
 function tradeEntryLine(e){
   if(!e) return "";
   const when=e.closed_at?etStamp(e.closed_at):(e.opened_at?etStamp(e.opened_at)+" (open)":"—");
   const pnl=e.pnl_dollars==null?"—":money(e.pnl_dollars);
   return `<div class="muted" style="font-size:10.5px">${esc(e.occ_symbol||"—")} `
     +`<span class="${e.pnl_dollars>0?"pos":e.pnl_dollars<0?"neg":""}">${pnl}</span> `
-    +`<span class="muted">${when}</span></div>`;
+    +`<span class="muted">${when}</span> ${featureReadoutHtml(e.features)}</div>`;
 }
 // Both columns are already sorted newest-first by the server and already
 // windowed to the last 30 days (TRADE-HISTORY-WINDOW, 7 Nov 2026); this only
@@ -4768,11 +4793,12 @@ function strategyBoxHtml(name,box){
     +`<span class="muted" style="font-size:10px">last trade `
     +`${box.last_trade_at?etStamp(box.last_trade_at):"none yet"}</span></div>`
     +trendLineHtml(box.trend)
+    +(box.features_note?`<div class="muted" style="font-size:9.5px">${esc(box.features_note)}</div>`:"")
     +`<div style="margin-top:4px"><b>Potential</b> ${potentialLineHtml(box.potential)}</div>`
     +`<div style="margin-top:4px"><b>Open (${openCount})</b> `
     +(openCount?(`<div style="max-height:${TRADE_LIST_MAX_HEIGHT};overflow-y:auto">`
       +box.open.map(o=>`<div class="muted" style="font-size:10.5px">`
-      +`${esc(o.occ_symbol)} opened ${etStamp(o.opened_at)}</div>`).join("")+`</div>`)
+      +`${esc(o.occ_symbol)} opened ${etStamp(o.opened_at)} ${featureReadoutHtml(o.features)}</div>`).join("")+`</div>`)
       :'<span class="muted">none</span>')+`</div>`
     +`<div style="margin-top:4px"><b>Closed (last 30 days)</b> ${tradeListHtml(box.closed)}</div>`
     +`<div style="margin-top:4px"><b>All trades (last 30 days)</b> ${tradeListHtml(box.all)}</div>`

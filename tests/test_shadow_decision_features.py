@@ -16,6 +16,7 @@ from __future__ import annotations
 import ast
 import datetime as dt
 import pathlib
+import sqlite3
 
 import pytest
 
@@ -164,12 +165,26 @@ def test_decision_features_flattens_meta_directly():
     assert out["open_interest"] == q.open_interest
 
 
-# --------------------------------------------------------------- nothing reads this table yet
+# ----------------------------------------------------- only a reviewed display reader exists
 NEEDLE = "shadow_decision_features"
 WRITERS = {"src/tbot/storage/shadow.py", "src/tbot/learning/shadow.py"}
-"""The only two files allowed to mention the table: the low-level writer
-(`_write_decision_features`, `_FEATURE_COLUMNS`) and the one caller that builds the
-`features` mapping (`_decision_features`, called from `record_forward_cycle`)."""
+"""The low-level writer (`_write_decision_features`, `_FEATURE_COLUMNS`), the one caller that
+builds the `features` mapping (`_decision_features`, called from `record_forward_cycle`), and
+-- same file -- the display reader `load_decision_features` (RAW-FEATURE-CAPTURE-DISPLAY,
+8 Nov 2026)."""
+
+DISPLAY_READERS = {"src/tbot/web/api.py"}
+"""Read-only dashboard display code that joins `load_decision_features`'s output onto a trade
+entry for `GET /api/strategy_boxes` (`_feature_readout`, `_shadow_strategy_box`). This is a
+per-trade READOUT for a human to look at, never an input to any decision -- CLAUDE.md section 7
+(the dashboard cannot act) already guards the direction this could go wrong in."""
+
+DECISION_PATH_FILES = (
+    "src/tbot/engine.py", "src/tbot/compute/long_term.py",
+    "src/tbot/compute/opening_drive.py", "src/tbot/compute/macd_rsi.py",
+)
+"""The modules that actually decide something. None of these may mention the table -- a decision
+reader is the thing this test exists to catch, named explicitly rather than only by exclusion."""
 
 
 def test_nothing_reads_the_raw_feature_table_into_a_decision_yet():
@@ -178,13 +193,54 @@ def test_nothing_reads_the_raw_feature_table_into_a_decision_yet():
         for p in base.rglob("*.py"):
             if NEEDLE in p.read_text():
                 found.add(str(p.relative_to(ROOT)))
-    extra = found - WRITERS
+    allowed = WRITERS | DISPLAY_READERS
+    extra = found - allowed
     assert not extra, (
         f"a new reader of shadow_decision_features decided something about it, with no "
-        f"review: {sorted(extra)}. This table is write-only infrastructure until "
-        f"parameter_tuner.register_measured_target grows a real per-key method off it "
-        f"(CLAUDE.md section 5, TRADE-LEARNING-LOOP) -- update this test deliberately when "
-        f"that happens, don't let it drift in unreviewed.")
+        f"review: {sorted(extra)}. This table may only be read for display "
+        f"(`DISPLAY_READERS`) until parameter_tuner.register_measured_target grows a real "
+        f"per-key method off it (CLAUDE.md section 5, TRADE-LEARNING-LOOP) -- update this "
+        f"test deliberately when that happens, don't let it drift in unreviewed.")
+    for path in DECISION_PATH_FILES:
+        full = ROOT / path
+        if full.exists():
+            assert NEEDLE not in full.read_text(), (
+                f"{path} is a decision path and must never read shadow_decision_features")
+
+
+def test_load_decision_features_reads_back_exactly_what_was_written(conn):
+    from tbot.storage.shadow import load_decision_features
+
+    meta = {"strategy": "opening_drive",
+           "drive": {"move": 0.004, "chart": {"rsi": 61.0}, "trend": {"adx": 23.4}}}
+    row = _candidate_row(conn, meta=meta)
+    out = load_decision_features(conn)
+    key = (row["cycle_at"], row["occ_symbol"])
+    assert key in out
+    assert out[key]["signal"] == "opening_drive"
+    assert out[key]["od_move"] == pytest.approx(0.004)
+    assert out[key]["od_rsi"] == pytest.approx(61.0)
+    assert out[key]["od_adx"] == pytest.approx(23.4)
+    assert out[key]["mr_rsi"] is None
+
+
+def test_load_decision_features_filters_by_signal(conn):
+    from tbot.storage.shadow import load_decision_features
+
+    _candidate_row(conn, meta={"strategy": "opening_drive"})
+    _candidate_row(conn, meta={"strategy": "macd_rsi"},
+                   quote=_quote(occ_symbol="TSLA261113C00410000"))
+    assert len(load_decision_features(conn)) == 2
+    only_mr = load_decision_features(conn, signal="macd_rsi")
+    assert len(only_mr) == 1
+    assert next(iter(only_mr.values()))["signal"] == "macd_rsi"
+
+
+def test_load_decision_features_is_empty_not_an_error_on_an_unmigrated_ledger():
+    from tbot.storage.shadow import load_decision_features
+
+    bare = sqlite3.connect(":memory:")
+    assert load_decision_features(bare) == {}
 
 
 def test_the_flattener_is_not_itself_dead_code():

@@ -6041,6 +6041,63 @@ def _trade_count_trend(entries: list[dict[str, Any]], now: dt.datetime) -> dict[
     return out
 
 
+_OD_FEATURE_FIELDS = ("od_move", "od_session_open", "od_last", "od_macd_hist", "od_ema",
+                     "od_rsi", "od_close", "od_bars", "od_adx")
+_MR_FEATURE_FIELDS = ("mr_rsi", "mr_rsi_prev", "mr_macd", "mr_signal", "mr_hist",
+                     "mr_hist_prev", "mr_hist_prev2", "mr_adx", "mr_move_pct", "mr_move_mult")
+_SHADOW_FEATURE_FIELDS = {"opening_drive": _OD_FEATURE_FIELDS, "macd_rsi": _MR_FEATURE_FIELDS}
+"""Which `shadow_decision_features` columns a shadow strategy's own trade entries may show
+(RAW-FEATURE-CAPTURE-DISPLAY, 8 Nov 2026, the operator's own ask: show each trade's actual
+parameters, not just store them). `signal_desk`/`strategy_space` are deliberately absent --
+that table does not capture their raw readings at all yet, stated plainly via
+`_shadow_strategy_box`'s own `features_note`, never a silently blank field that would read as
+"checked and found nothing" (CLAUDE.md sections 2 and 8)."""
+
+
+def _feature_readout(features: dict, strategy: str, *,
+                     cycle_at_iso: str | None, occ_symbol: str) -> dict[str, Any] | None:
+    """One trade's own captured decision-time reading, or `None` if nothing is captured for
+    it -- either because this strategy isn't in `_SHADOW_FEATURE_FIELDS`, or because the trade
+    predates `shadow_decision_features` (added 7 Nov 2026) or this specific cycle's write
+    failed. Every value is passed through exactly as stored; a missing column is `None`, never
+    a fabricated zero (CLAUDE.md section 2)."""
+    fields = _SHADOW_FEATURE_FIELDS.get(strategy)
+    if fields is None or cycle_at_iso is None:
+        return None
+    row = features.get((cycle_at_iso, occ_symbol))
+    if row is None:
+        return None
+    out = {f: row.get(f) for f in fields}
+    out["volume"] = row.get("volume")
+    out["open_interest"] = row.get("open_interest")
+    return out
+
+
+def _od_readout_from_drive(drive: dict | None) -> dict[str, Any] | None:
+    """A `long_term` trade's own od_* readout, flattened straight from its real order's
+    recorded `why_bought['drive']` -- the exact sub-dict `_decision_features`
+    (`tbot.learning.shadow`) flattens for `opening_drive`, which `long_term` shares.
+
+    Deliberately NOT a join against `shadow_decision_features` by `(cycle_at, occ_symbol)`:
+    a `long_term` round trip's `opened_at` is its FILL time (`roundtrips.py`'s own words,
+    "the lot's fill time"), not the decision cycle's `cycle_at` -- the two are not guaranteed
+    to be the same instant, so a key-equality join here could silently match nothing, or
+    worse, drift. The order's own recorded belief carries no such risk. `volume`/
+    `open_interest` are not available through this path -- `None`, not a fabricated zero.
+    """
+    if not drive:
+        return None
+    chart = drive.get("chart") or {}
+    trend = drive.get("trend") or {}
+    return {
+        "od_move": drive.get("move"), "od_session_open": drive.get("session_open"),
+        "od_last": drive.get("last"), "od_macd_hist": chart.get("macd_hist"),
+        "od_ema": chart.get("ema"), "od_rsi": chart.get("rsi"),
+        "od_close": chart.get("close"), "od_bars": chart.get("bars"),
+        "od_adx": trend.get("adx"), "volume": None, "open_interest": None,
+    }
+
+
 def _shadow_trade_entry(r) -> dict[str, Any] | None:
     """One graded `shadow_prediction` row as a trade entry: its own dollar
     P&L and its own open/close timestamps, never a second computation
@@ -6055,7 +6112,8 @@ def _shadow_trade_entry(r) -> dict[str, Any] | None:
     }
 
 
-def _shadow_strategy_box(conn, tags: tuple[str, ...], now: dt.datetime) -> dict[str, Any]:
+def _shadow_strategy_box(conn, tags: tuple[str, ...], now: dt.datetime, *,
+                         strategy: str, features: dict) -> dict[str, Any]:
     """One shadow-tier strategy's potential/open/closed/all boxes, read
     straight from `shadow_prediction` for every signal tag this strategy
     owns (`tbot.learning.tier_promotion.STRATEGY_TAGS`). `potential` is
@@ -6066,6 +6124,12 @@ def _shadow_strategy_box(conn, tags: tuple[str, ...], now: dt.datetime) -> dict[
     so, not look identical to one quiet for 2). `trend` is the
     day/week/2-week/4-week win-loss summary (`_trade_count_trend`), read
     from the full history, not the 30-day slice.
+
+    `features` is `shadow_decision_features`'s own `(cycle_at, occ_symbol) -> row` map
+    (`tbot.storage.shadow.load_decision_features`, read once by the caller), joined onto
+    every trade entry here by its OWN `cycle_at` (RAW-FEATURE-CAPTURE-DISPLAY, 8 Nov 2026) --
+    exact, because `shadow_prediction.cycle_at` round-trips through `PredictionRow.cycle_at`
+    back to the identical ISO string the feature row was written under.
     """
     from tbot.storage.shadow import load_shadow_predictions
 
@@ -6074,13 +6138,19 @@ def _shadow_strategy_box(conn, tags: tuple[str, ...], now: dt.datetime) -> dict[
     graded = [e for r in rows if r.resolved
              for e in [_shadow_trade_entry(r)] if e is not None]
     graded.sort(key=lambda e: e["opened_at"], reverse=True)
+    for e in graded:
+        e["features"] = _feature_readout(features, strategy,
+                                         cycle_at_iso=e["opened_at"], occ_symbol=e["occ_symbol"])
     last_at = graded[0]["closed_at"] or graded[0]["opened_at"] if graded else None
     trend = _trade_count_trend(graded, now)
     recent = _within_the_trade_history_window(
         graded, now, key="closed_at", fallback_key="opened_at")
     open_entries = [
         {"occ_symbol": r.occ_symbol, "opened_at": r.cycle_at.isoformat(),
-         "resolve_after": r.resolve_after.isoformat()}
+         "resolve_after": r.resolve_after.isoformat(),
+         "features": _feature_readout(features, strategy,
+                                      cycle_at_iso=r.cycle_at.isoformat(),
+                                      occ_symbol=r.occ_symbol)}
         for r in sorted(open_rows, key=lambda r: r.cycle_at, reverse=True)]
     return {
         "potential": None,
@@ -6089,6 +6159,9 @@ def _shadow_strategy_box(conn, tags: tuple[str, ...], now: dt.datetime) -> dict[
         "all": _split_wins_losses(recent),
         "last_trade_at": last_at,
         "trend": trend,
+        "features_note": (None if strategy in _SHADOW_FEATURE_FIELDS else
+                          "shadow_decision_features does not capture this strategy's raw "
+                          "decision-time readings yet"),
     }
 
 
@@ -6103,13 +6176,14 @@ def _long_term_box(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
         return {"potential": None, "open": None,
                 "closed": {"wins": [], "losses": []},
                 "all": {"wins": [], "losses": []}, "last_trade_at": None,
-                "trend": _trade_count_trend([], now)}
+                "trend": _trade_count_trend([], now), "features_note": None}
     read = read_round_trips(state.conn)
     trips = [] if read is None else [
         t for t in read[0] if (t.why_bought or {}).get("strategy") == "long_term"]
     entries = [
         {"occ_symbol": t.occ_symbol, "opened_at": t.opened_at.isoformat(),
-         "closed_at": t.closed_at.isoformat(), "pnl_dollars": t.net, "won": t.won}
+         "closed_at": t.closed_at.isoformat(), "pnl_dollars": t.net, "won": t.won,
+         "features": _od_readout_from_drive((t.why_bought or {}).get("drive"))}
         for t in sorted(trips, key=lambda t: t.closed_at, reverse=True)]
     last_at = entries[0]["closed_at"] if entries else None
     trend = _trade_count_trend(entries, now)
@@ -6122,7 +6196,10 @@ def _long_term_box(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
     open_rows = state.portfolio.positions.values() if state.portfolio else []
     open_entries = [
         {"occ_symbol": p.occ_symbol,
-         "opened_at": p.opened_at.isoformat() if p.opened_at else None}
+         "opened_at": p.opened_at.isoformat() if p.opened_at else None,
+         # A live `Position` carries no order meta, so no `drive` reading is available for
+         # it this way -- `None`, not a fabricated readout (CLAUDE.md section 2).
+         "features": None}
         for p in open_rows if p.quantity]
     return {
         "potential": None,
@@ -6131,6 +6208,7 @@ def _long_term_box(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
         "all": _split_wins_losses(recent),
         "last_trade_at": last_at,
         "trend": trend,
+        "features_note": None,
     }
 
 
@@ -6196,11 +6274,14 @@ def _strategy_boxes_payload(
     tiers = promoted_strategies(state.config or {})
 
     def read(ro) -> dict[str, Any]:
+        from tbot.storage.shadow import load_decision_features
+
+        features = load_decision_features(ro)
         shadow: dict[str, Any] = {}
         for name, tags in STRATEGY_TAGS.items():
             if name == "long_term":
                 continue
-            box = _shadow_strategy_box(ro, tags, now)
+            box = _shadow_strategy_box(ro, tags, now, strategy=name, features=features)
             if name == "signal_desk":
                 desk = (signals_payload or {}).get("desk") or {}
                 box["potential"] = desk.get("entries")

@@ -56,6 +56,7 @@ __all__ = [
     "has_prediction",
     "load_arm_sessions",
     "load_context",
+    "load_decision_features",
     "load_shadow_predictions",
     "normalise_prediction_timestamps",
     "pending_predictions",
@@ -606,6 +607,35 @@ def load_context(conn: sqlite3.Connection,
     return {(r[0], r[1]): {"signal": r[2], "market_date": r[3], "rich_premium": r[4],
                            "rich_band": r[5], "richness": r[6], "limit_basis": r[7],
                            "limit_shift": r[8]} for r in rows}
+
+
+def load_decision_features(conn: sqlite3.Connection,
+                           signal: str | None = None) -> dict[tuple[str, str], dict]:
+    """``{(cycle_at, occ_symbol): features}`` for the rows ``shadow_decision_features`` holds.
+
+    DISPLAY READ, added for the per-trade parameter readout in ``/api/strategy_boxes``
+    (RAW-FEATURE-CAPTURE-DISPLAY, 8 Nov 2026) -- this never feeds a decision; it only lets the
+    dashboard show what a trade's own ``opening_drive``/``macd_rsi``/``long_term`` reading was.
+    Every value is returned exactly as stored, ``None`` where the column is ``NULL`` (unknown is
+    not zero); the caller decides which subset of columns to show for a given signal.
+
+    ``{}`` -- not an error -- on a ledger that has no such table yet, same as :func:`load_context`.
+    """
+    sql = (f"SELECT cycle_at, occ_symbol, signal, market_date, {','.join(_FEATURE_COLUMNS)} "
+           f"FROM shadow_decision_features")
+    params: tuple = ()
+    if signal is not None:
+        sql += " WHERE signal = ?"
+        params = (signal,)
+    try:
+        rows = conn.execute(sql, params).fetchall()
+    except sqlite3.Error:
+        return {}
+    out: dict[tuple[str, str], dict] = {}
+    for r in rows:
+        values = {col: r[4 + i] for i, col in enumerate(_FEATURE_COLUMNS)}
+        out[(r[0], r[1])] = {"signal": r[2], "market_date": r[3], **values}
+    return out
 
 
 def pending_predictions(conn: sqlite3.Connection, now: dt.datetime,
