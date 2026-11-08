@@ -69,11 +69,16 @@ order path -- enforced structurally, not by convention, by
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import json
 import logging
+import os
 import sqlite3
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
 from tbot.learning.shadow import independent_rows
 from tbot.learning.tier_promotion import (
@@ -82,6 +87,7 @@ from tbot.learning.tier_promotion import (
     TUNABLE_KEYS,
     strategy_outcomes_since_version,
 )
+from tbot.market_calendar import ET, session_for
 from tbot.research.metrics import TradeResult, compute_metrics
 from tbot.research.strategy import Verdict, eliminate
 from tbot.storage.config_table import BOUNDS
@@ -93,15 +99,19 @@ log = logging.getLogger(__name__)
 __all__ = [
     "DEAD_ZONE_FRACTION",
     "MIN_TRADES_TO_PROPOSE",
+    "NIGHTLY_STATE_FILENAME",
     "STRATEGY_OF_TUNABLE_KEY",
     "TUNABLE_KEYS",
     "Insufficient",
     "Proposal",
     "demotion_verdict",
+    "last_nightly_run_date",
+    "maybe_run_nightly",
     "proposal_rows",
     "propose_nudge",
     "record_proposal",
     "register_measured_target",
+    "run_nightly_proposals",
 ]
 
 MIN_TRADES_TO_PROPOSE = 20
@@ -316,3 +326,120 @@ def demotion_verdict(conn: sqlite3.Connection, strategy: str) -> tuple[Verdict, 
     metrics = compute_metrics(_to_trade_results(independent))
     verdict, reasons = eliminate(metrics)
     return verdict, reasons, len(independent)
+
+
+# --------------------------------------------------------- TRADE-LEARNING-LOOP Phase 3
+# A scheduled caller for propose_nudge/record_proposal (7 Nov 2026's "not yet built"
+# list, in this module's own docstring). Everything below is still "propose, never
+# apply": it decides WHEN to call the two functions above, never what they compute, and
+# writes nothing this module did not already write. Jev as a second, non-blocking opinion
+# on a computed nudge is the other half of Phase 3 and is NOT built here -- there is no
+# sidecar credential on this host to call it with (the same gap `model_proposed_books`
+# and `strategy_space` already ship around), so adding a call site for it now would be
+# wiring without anything on the other end. When that credential exists, the right seam
+# is inside `run_nightly_proposals`, after a `Proposal` is computed and before
+# `record_proposal` writes it -- Jev would see the computed nudge and could only ever
+# narrow or flag it, never originate the number.
+
+NIGHTLY_STATE_FILENAME = "parameter_tuner_nightly.json"
+"""Lives beside `opening_drive.json` in `config['data_dir']` -- same directory, same
+one-file-per-feature convention, not merged into that file (a different feature's state
+has no reason to share a name with the drive's own fire log)."""
+
+
+def _nightly_state_path(data_dir: str | Path) -> Path:
+    return Path(data_dir) / NIGHTLY_STATE_FILENAME
+
+
+def last_nightly_run_date(data_dir: str | Path) -> dt.date | None:
+    """The trading date the nightly pass last completed on, or ``None``.
+
+    ``None`` for an absent OR an unreadable file -- unlike `opening_drive`'s `FiredLog`,
+    which fails closed (unreadable means "held off for the day") because a duplicate
+    *trade* is the risk there. Here a duplicate run is harmless: `record_proposal` is
+    idempotent on `(strategy, key)`, so failing open (treat unreadable as "not yet run
+    today") costs at most one redundant pass, never a double-counted trade.
+    """
+    path = _nightly_state_path(data_dir)
+    if not path.exists():
+        return None
+    try:
+        raw = json.loads(path.read_text())
+        return dt.date.fromisoformat(raw["last_run_date"])
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        log.warning("parameter-tuner nightly state at %s unreadable (%s); "
+                   "treating as not yet run today", path, exc)
+        return None
+
+
+def _mark_nightly_run(data_dir: str | Path, day: dt.date) -> None:
+    """Atomic write: a temp file in the same directory, then a rename (the same
+    durability `opening_drive`'s own `FiredLog.save` and the other nightly runner's
+    own digest writer both use)."""
+    path = _nightly_state_path(data_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump({"last_run_date": day.isoformat()}, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def run_nightly_proposals(conn: sqlite3.Connection, config: dict, *,
+                          now: dt.datetime) -> list[Proposal | Insufficient]:
+    """Call :func:`propose_nudge` then :func:`record_proposal` for every whitelisted
+    ``(strategy, key)`` pair in :data:`TUNABLE_KEYS`, unconditionally.
+
+    ``current_value`` for each key is read from ``config`` -- the same settings-table-
+    aware, merged configuration every other reader of a tunable key already uses, never
+    re-derived. Does not decide WHETHER to run; see :func:`maybe_run_nightly` for the
+    once-a-day gate. A key whose value is missing or not a number is recorded as
+    :class:`Insufficient` with that reason, the same as any other refusal this module
+    makes -- never skipped silently.
+    """
+    outcomes: list[Proposal | Insufficient] = []
+    for strategy, keys in TUNABLE_KEYS.items():
+        for key in keys:
+            raw = config.get(key)
+            try:
+                current_value = float(raw)
+            except (TypeError, ValueError):
+                outcome = Insufficient(strategy, key, 0,
+                                       f"current value {raw!r} for {key!r} is not a number")
+            else:
+                outcome = propose_nudge(conn, strategy, key, current_value=current_value)
+            record_proposal(conn, outcome, now=now)
+            outcomes.append(outcome)
+    return outcomes
+
+
+def maybe_run_nightly(conn: sqlite3.Connection, config: dict, *,
+                      now: dt.datetime) -> list[Proposal | Insufficient] | None:
+    """Run :func:`run_nightly_proposals` at most once per trading day, after that day's
+    session has closed. Returns the outcomes on a run, ``None`` otherwise -- including on
+    a non-trading day (weekend, holiday) or before today's close, which are not failures,
+    just not yet time.
+
+    Called every cycle, the same way `opening_drive`'s own daily state is checked every
+    cycle rather than on a separate timer: the cheapest correct design is "ask on every
+    tick, do nothing most of them," not a second scheduler this bot would need to keep
+    alive across a restart.
+    """
+    if now.tzinfo is None:
+        raise ValueError("maybe_run_nightly: now must be timezone-aware")
+    local = now.astimezone(ET)
+    session = session_for(local.date())
+    if session is None or now < session.close:
+        return None
+    data_dir = config.get("data_dir") or str(Path.home() / ".trading-bot")
+    if last_nightly_run_date(data_dir) == local.date():
+        return None
+    outcomes = run_nightly_proposals(conn, config, now=now)
+    _mark_nightly_run(data_dir, local.date())
+    return outcomes

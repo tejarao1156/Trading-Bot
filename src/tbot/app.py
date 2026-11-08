@@ -186,6 +186,7 @@ from tbot.learning import shadow as shadow_loop
 from tbot.learning.earned import earned_confidence
 from tbot.learning.loop import LearningLoop
 from tbot.learning.model_proposed_books import active_books
+from tbot.learning.parameter_tuner import maybe_run_nightly as _maybe_run_tuner_nightly
 from tbot.learning.precedent import PrecedentBook
 from tbot.learning.premarket import PremarketRecorder
 from tbot.learning.premarket import boot_line as premarket_boot_line
@@ -1798,6 +1799,19 @@ class Application:
             self._learn(at, result)
         except Exception:
             log.exception("learning failed; trading unaffected")
+
+        # TRADE-LEARNING-LOOP Phase 3 (8 Nov 2026): the scheduled caller
+        # `propose_nudge`/`record_proposal` were missing (CLAUDE.md section 5's own
+        # "not yet built" list). Checked every cycle, like `opening_drive`'s own daily
+        # state, rather than on a separate timer this bot would need to keep alive
+        # across a restart; a no-op on every cycle except the first one after close.
+        # Writes only `strategy_parameter_proposal` (a parameter_tuner.Proposal is never
+        # applied) and its own tiny nightly-state file -- nothing a trading decision reads.
+        try:
+            self._run_parameter_tuner_nightly(at)
+        except Exception:
+            log.exception("parameter-tuner nightly pass failed; trading unaffected")
+
         if self.dashboard is not None:
             # The dashboard observes; it is never in the decision path, and a
             # failure to update it must not affect the cycle that just ran.
@@ -2673,6 +2687,25 @@ class Application:
         # name, and says that which one the caller holds is not its business.
         self.lab.run_cycle(view, now=now,
                            capability_level=self.engine.ladder.level)
+
+    def _run_parameter_tuner_nightly(self, now: dt.datetime) -> None:
+        """TRADE-LEARNING-LOOP Phase 3: once a trading day, after the close, propose a
+        bounded nudge for every strategy's own whitelisted settings key.
+
+        A thin wrapper: `maybe_run_nightly` owns the once-a-day gate and the whole pass,
+        this method only supplies this process's own connection and config and logs the
+        result. Writes nothing this process did not already have write access to --
+        `strategy_parameter_proposal` only, through the same `write_lock()` every other
+        writer here holds, since this runs on the main cycle thread like `_run_lab`.
+        """
+        if self.conn is None:
+            return
+        outcomes = _maybe_run_tuner_nightly(self.conn, self.config, now=now)
+        if outcomes is None:
+            return
+        proposed = sum(1 for o in outcomes if type(o).__name__ == "Proposal")
+        log.info("parameter-tuner nightly pass: %d key(s) checked, %d proposal(s), "
+                 "%d insufficient", len(outcomes), proposed, len(outcomes) - proposed)
 
     def _record_history(self, result: CycleResult | None = None) -> None:
         """Write the cycle to local disk, then copy what is new to Postgres.
