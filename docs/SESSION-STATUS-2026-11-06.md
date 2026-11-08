@@ -22,14 +22,14 @@ two status buckets above stay a clean list, not a mix of status and essay.
 
 ```
 +----------------------------------------------------------------------------+
-| Done: item #2, Group A (A2+A3+A4), Group B (S2+S3; S1 declined). Pushed   |
-| (72d224b6, 2b3e8ea0, 9e6c0704, 5ae72bee). Market closed (Sunday), bot     |
-| restarted (launchctl kickstart, old PID 77496 -> new PID 52470), boot log |
-| clean, live-verified: A3's measured 7.0s gap logs correctly without       |
-| swapping into the threshold; 29-book Lab roster and shadow_sizing_overlay |
-| both confirmed in tbot.sqlite3; /api/strategy_boxes shows the features    |
-| readout live (null on pre-capture trades, as expected) and the correct   |
-| features_note on signal_desk/strategy_space. Next: queue item #3.        |
+| Done: item #2, item #3, Group A (A2+A3+A4), Group B (S2+S3; S1 declined). |
+| Pushed (72d224b6, 2b3e8ea0, 9e6c0704, 5ae72bee, c7863873, 08eeee10).      |
+| Market closed (Sunday), bot restarted again after #3 (launchctl          |
+| kickstart), boot log clean, live-verified: /api/parameter_proposals      |
+| returns the correct empty-today shape and the new "Changes" column       |
+| renders in strategy-boxes-shadow (18187 chars, no JS errors, verify_ui).  |
+| Next: A1/A5/A6 (now unblocked, both held only on #2/#3) and queue item   |
+| #4 (TRADE-LEARNING-LOOP Phase 3).                                         |
 +----------------------------------------------------------------------------+
 ```
 
@@ -63,6 +63,21 @@ isn't the decision `cycle_at`, so a table join would miss it).
 plainly they aren't captured yet. Rendered in `index.html` as a collapsed
 `<details>` "params" disclosure under each row, only when a reading exists.
 Display-only — nothing here feeds a decision. Commit `72d224b6`.
+
+### Queue item #3 — per-strategy "Changes" column (done 8 Nov)
+
+🟢 Every strategy box now has a right-side "Changes" column listing what the
+parameter tuner has proposed or refused for that strategy (key, old value,
+proposed value, date, status) — read straight from the existing
+`/api/parameter_proposals` endpoint, no backend change needed. Empty for
+every strategy today: `propose_nudge` has no measured-target method yet for
+any whitelisted key, stated plainly in the column ("none yet") rather than
+hidden. Targeted tests green (34/34), full suite clean apart from the one
+known pre-existing flake
+(`test_the_trend_log_line_never_raises_when_the_reading_is_malformed`).
+Commit `08eeee10`, pushed, bot restarted (market closed, Sunday),
+live-verified via `/api/parameter_proposals` and a real-browser
+`verify_ui.py` pass (strategy-boxes-shadow rendered, no JS errors).
 
 ### Audit-driven fixes — Group A (A2+A3+A4) and Group B (S2+S3), done 8 Nov
 
@@ -131,7 +146,7 @@ fix commit, since its findings are what A2/A3/A4/S1/S2/S3 are built from.
 | # | Item | Size | Status |
 |---|---|---|---|
 | 2 | Show each trade's actual parameters in the UI (RSI/MACD/ADX/move/volume/OI), read from item #1's table. Covers `opening_drive`/`macd_rsi`/`long_term` only — `signal_desk`/`strategy_space` aren't captured yet, stated up front | Medium | 🟢 Done (see above), commit `72d224b6` |
-| 3 | Right-side panel on every strategy box: win/loss counts plus a column named **"Changes"** — every value the parameter tuner has proposed or corrected for that strategy (key, old value, proposed value, date, review status). Reads `/api/parameter_proposals`, which already exists. An empty column for a strategy with zero proposals is correct, not a bug | Small-medium | 🔴 Auto-starts now that #2 is done and pushed (same file, `index.html` — kept sequential on purpose) |
+| 3 | Right-side panel on every strategy box: win/loss counts plus a column named **"Changes"** — every value the parameter tuner has proposed or corrected for that strategy (key, old value, proposed value, date, review status). Reads `/api/parameter_proposals`, which already exists. An empty column for a strategy with zero proposals is correct, not a bug | Small-medium | 🟢 Done (see above), commit `08eeee10` |
 | 4 | TRADE-LEARNING-LOOP Phase 3 — scheduled nightly caller for `propose_nudge`/`record_proposal`; Jev as a second opinion | Small | 🔴 Auto-starts after #3 |
 | 5 | TRADE-LEARNING-LOOP Phase 4 — `LongTermLab` (Paper Trading gets the tuner too) | Large | 🔴 Auto-starts after #4 |
 | 6 | Data tab — GEX + graphs + full options-chain detail | Medium | 🔴 Auto-starts after #5 |
@@ -146,12 +161,12 @@ fix commit, since its findings are what A2/A3/A4/S1/S2/S3 are built from.
 
 | # | Finding | Fix | Files | Status |
 |---|---|---|---|---|
-| A1 | `net_dollars` overcounted ~20x (audit 3.4) — sums every graded row, including a still-open position re-scored every cycle, instead of deduplicating like `effective_n` already does | Sum over `independent_rows(graded)` instead of the raw list in `shadow.py`; `/api/shadow_pnl` picks up the fix automatically | `src/tbot/storage/shadow.py:1324`, `src/tbot/web/api.py:5867-5886` | 🔴 Queued — touches `api.py`, held until #2/#3 finish |
+| A1 | `net_dollars` overcounted ~20x (audit 3.4) — sums every graded row, including a still-open position re-scored every cycle, instead of deduplicating like `effective_n` already does | Sum over `independent_rows(graded)` instead of the raw list in `shadow.py`; `/api/shadow_pnl` picks up the fix automatically | `src/tbot/storage/shadow.py:1324`, `src/tbot/web/api.py:5867-5886` | 🔴 Unblocked (#2/#3 both done) — next up |
 | A2 | A demoted strategy keeps placing paper orders until someone restarts the bot (audit 3.1) — config is only loaded at boot, never re-read live | `Engine.refresh_promoted_strategies`, wired from `app.py`'s own boot settings-read/overlay logic | `src/tbot/engine.py:7470-7482`, `src/tbot/app.py:9288-9289,10594` | 🟢 Done, commit `2b3e8ea0` |
 | A3 | `WEBULL_CHAIN_EXPECTED_GAP_S` is still the placeholder `60.0` (audit 3.9) — 6,143 real measured rows (p50=5s, p90=8s) already sit in the DB unused | `_measured_webull_chain_gap_s` computes the real p90 (confirmed 7.0s live) and logs it loudly at boot. **Not** swapped into the live `expected_gap_s` threshold — needs your sensitivity call first | `src/tbot/app.py:4544-4561,4625-4627` | 🟢 Measured + logged, commit `2b3e8ea0` — swap-in still needs your decision |
 | A4 | Promoting a tuned parameter never resets the learning window (audit 3.5) — `bump_parameter_version` has zero callers | Called from inside `config_sync.py`'s promote step; `TUNABLE_KEYS`/`STRATEGY_OF_TUNABLE_KEY` moved to `tier_promotion.py` to respect the model-layer import-boundary test | `src/tbot/learning/tier_promotion.py:229`, `src/tbot/storage/config_sync.py` | 🟢 Done, commit `2b3e8ea0` |
-| A5 | A rejected model-proposed book's reason is never shown; no field marks a book as model-written (audit 3.7, 3.8) | Provenance field on `BookSpec`/API response; a read path for rejected rows | `src/tbot/learning/model_proposed_books.py:191,207`, `schema.sql:1309`, `api.py:11582` | 🔴 Queued — touches `api.py`, held until #2/#3 finish |
-| A6 | Stale "twelve minute" docstring in `opening_drive.py`; dashboard caveat conflates `strategy_space`'s structural zero-sample gap with the other strategies' missing-feature gap (audit 3.3 docstring half, 3.6) | Fix the docstring; one caveat sentence on the parameter-proposals panel | `src/tbot/compute/opening_drive.py`, `api.py:9510-9521` | 🔴 Queued — touches the dashboard panel, held until #2/#3 finish |
+| A5 | A rejected model-proposed book's reason is never shown; no field marks a book as model-written (audit 3.7, 3.8) | Provenance field on `BookSpec`/API response; a read path for rejected rows | `src/tbot/learning/model_proposed_books.py:191,207`, `schema.sql:1309`, `api.py:11582` | 🔴 Unblocked (#2/#3 both done) — next up |
+| A6 | Stale "twelve minute" docstring in `opening_drive.py`; dashboard caveat conflates `strategy_space`'s structural zero-sample gap with the other strategies' missing-feature gap (audit 3.3 docstring half, 3.6) | Fix the docstring; one caveat sentence on the parameter-proposals panel | `src/tbot/compute/opening_drive.py`, `api.py:9510-9521` | 🔴 Unblocked (#2/#3 both done) — next up |
 
 **Group B — strategy-direction items, shadow-learning only** (per the 6 Nov standing principle: every new idea is built shadow-only, as its own isolated candidate; promotion is per-candidate, never bundled, and still needs your explicit go-ahead plus the 30-trade floor):
 
