@@ -23,16 +23,16 @@ two status buckets above stay a clean list, not a mix of status and essay.
 ```
 +----------------------------------------------------------------------------+
 | Done: item #2, item #3, Group A (A2+A3+A4), Group B (S2+S3; S1 declined), |
-| A1, A5, A6. Pushed (72d224b6, 2b3e8ea0, 9e6c0704, 5ae72bee, c7863873,     |
-| 08eeee10, 8467e7e2, ba5fa22b, 1ac4c5f1, 07460a41). Market closed          |
-| (Sunday), bot restarted again after A1/A5/A6, boot log clean. Live-       |
-| verified: opening_drive's net_dollars now reads -$500 (was heading       |
-| toward -$9,181 pre-fix; matches the independently-hand-verified -$497    |
-| from the 6 Nov research note); /api/model_proposed_books live, correct  |
-| empty shape; /api/lab's 29 books all show origin:"hand"; the parameter-  |
-| proposals panel's strategy_space row carries the structural caveat.      |
-| verify_ui.py clean, no JS errors. Next: queue item #4 (TRADE-LEARNING-   |
-| LOOP Phase 3).                                                            |
+| A1, A5, A6, item #4. Pushed (72d224b6 ... 07460a41, 828f8df9). Market     |
+| closed (Sunday), bot restarted after item #4, boot log clean,            |
+| /api/parameter_proposals still correctly shaped. Item #4's nightly pass  |
+| is code- and test-verified (10 unit tests + a real-cycle integration     |
+| test, hand mutation-tested) but cannot be observed actually FIRING in    |
+| production until a real session close -- today is Sunday, no session.   |
+| Next real trading-day close: Mon 9 Nov 2026 16:00 ET; check the boot/    |
+| cycle log for "parameter-tuner nightly pass" after that and confirm      |
+| /api/parameter_proposals shows 9 rows (one per TUNABLE_KEYS key).        |
+| Next: queue item #6 (Data tab).                                          |
 +----------------------------------------------------------------------------+
 ```
 
@@ -81,6 +81,34 @@ known pre-existing flake
 Commit `08eeee10`, pushed, bot restarted (market closed, Sunday),
 live-verified via `/api/parameter_proposals` and a real-browser
 `verify_ui.py` pass (strategy-boxes-shadow rendered, no JS errors).
+
+### Queue item #4 — TRADE-LEARNING-LOOP Phase 3, the scheduled nightly caller (done 8 Nov)
+
+🟢 `parameter_tuner.run_nightly_proposals` calls `propose_nudge` + `record_proposal`
+for every `TUNABLE_KEYS` strategy/key pair, reading each key's live config
+value. `maybe_run_nightly` gates it to once per trading day, after that
+day's session closes, with state in a tiny JSON file under
+`config['data_dir']` (same atomic-write pattern as `opening_drive.json`'s
+`FiredLog`, but fail-open on an unreadable file since a duplicate pass is
+harmless — `record_proposal` is idempotent). Wired into `app.py`'s main
+cycle via a new `_run_parameter_tuner_nightly` method, called right after
+`_learn` and guarded the same way every cycle stage is (try/except, never
+raises out of the cycle) — no new scheduler to keep alive across a
+restart. `strategy_parameter_proposal`'s `dead_tables_baseline.txt` entry
+is removed: its own text named this exact build as the reason it had no
+reachable writer, and that reason is gone now. **The "Jev as a second
+opinion" half is not built** — no sidecar credential on this host, the
+same gap `model_proposed_books`/`strategy_space` already ship around;
+documented inline where that seam would go. 10 unit tests plus a
+real-cycle integration test in `test_app.py`, both mutation-tested by hand
+(confirmed to fail with the once-a-day gate disabled). Two real issues
+caught and fixed before merge: a stale `dead_tables_baseline.txt` line, and
+a literal `"nightly_learning.py"` substring in a docstring comment that
+false-positived an unrelated script's "who calls this" guard. Full suite
+clean apart from the two known pre-existing flakes. Commit `828f8df9`,
+pushed, bot restarted (market closed, Sunday). **Not yet observed firing in
+production** — today is Sunday, no session to close; first real
+observation is after Mon 9 Nov 2026's 16:00 ET close.
 
 ### Audit-driven fixes — Group A (A2+A3+A4) and Group B (S2+S3), done 8 Nov
 
@@ -150,7 +178,7 @@ fix commit, since its findings are what A2/A3/A4/S1/S2/S3 are built from.
 |---|---|---|---|
 | 2 | Show each trade's actual parameters in the UI (RSI/MACD/ADX/move/volume/OI), read from item #1's table. Covers `opening_drive`/`macd_rsi`/`long_term` only — `signal_desk`/`strategy_space` aren't captured yet, stated up front | Medium | 🟢 Done (see above), commit `72d224b6` |
 | 3 | Right-side panel on every strategy box: win/loss counts plus a column named **"Changes"** — every value the parameter tuner has proposed or corrected for that strategy (key, old value, proposed value, date, review status). Reads `/api/parameter_proposals`, which already exists. An empty column for a strategy with zero proposals is correct, not a bug | Small-medium | 🟢 Done (see above), commit `08eeee10` |
-| 4 | TRADE-LEARNING-LOOP Phase 3 — scheduled nightly caller for `propose_nudge`/`record_proposal`; Jev as a second opinion | Small | 🔴 Auto-starts after #3 |
+| 4 | TRADE-LEARNING-LOOP Phase 3 — scheduled nightly caller for `propose_nudge`/`record_proposal`; Jev as a second opinion | Small | 🟢 Scheduled caller done, commit `828f8df9` — once per trading day after close, wired into `app.py`'s cycle; Jev's second-opinion half not built (no sidecar credential); live firing unobserved until the next real close (Mon 9 Nov) |
 | 5 | TRADE-LEARNING-LOOP Phase 4 — `LongTermLab` (Paper Trading gets the tuner too) | Large | 🔴 Auto-starts after #4 |
 | 6 | Data tab — GEX + graphs + full options-chain detail | Medium | 🔴 Auto-starts after #5 |
 | 7 | Promotion-readiness popup (5 days / 30+ trades / 80% win rate → alert → your confirm → manual promotion) | Small-medium | 🔴 Auto-starts after #6 |
