@@ -553,3 +553,148 @@ writes to `shadow_prediction` at all (confirmed by grep — zero hits), unlike
 live trade shown to the operator this morning (`TSLA261127C00380000`) had an
 empty `"greeks": {}` in its own record. Not fixed yet — a real gap, not
 investigated further than this diagnosis.
+
+**Update, same day, post-close:** fixed. See "Post-close merge pass" below —
+the real cause of the `shadow_prediction` silence was different from the
+"crowded out" theory above, and `webull_chain`'s flapping turned out to
+persist all afternoon, not just at the open; both corrected below.
+
+## Post-close merge pass, 9 Nov, 16:05-16:45 ET
+
+**Merged, one at a time, each with its own review (not just trusting the
+builder's report) — full suite run between merges:**
+
+- **`bing_news` dedup fix** (commit `c1837455`, cherry-picked from
+  `worktree-agent-afe52d65d4c60f727`'s `3b9ae45e`). Reviewed the actual diff:
+  a new `_link_is_redirector_wrapped` guard decides whether `<guid>` or the
+  stable unwrapped link wins, rather than blindly preferring one — confirmed
+  by its own test that a genuine `<guid>` on a non-redirector feed still wins.
+- **Daily council review opens into a real discussion** (merge commit,
+  branch `daily-review-expand-2026-11-09`, commits `a8569a40` + `fdd3c992`).
+  Reviewed the actual diff before merging, found and fixed one real issue:
+  `ClosedTradeNote`'s own docstring claimed `tbot.llm.client.redact()`
+  scrubs OCC-shaped strings from a prompt — empirically false (tested
+  directly: `redact("...TSLA261127C00395000...")` leaves it untouched). The
+  ACTUAL safety mechanism is that `daily_review_discussion.py` decomposes an
+  OCC symbol into expiry/right/strike before any prompt text is built, with
+  `leaks_account_state()` (which DOES catch an OCC symbol's shape) as a live
+  backstop right before send, refuse-never-scrub — already correctly
+  implemented and already tested
+  (`test_redact_itself_does_not_catch_an_occ_symbol_this_is_why_decomposition_matters`).
+  Corrected the misleading docstring comment to name the real mechanism;
+  no functional change, no new risk — the code was already safe, the
+  comment just explained it wrong.
+- **`opening_drive`/`long_term` shadow-recording fix** (commit `77fe2689`,
+  branch `worktree-agent-a7c1dfdd81b3c5d10`) — ready to merge once the
+  post-bing_news/B1 full suite passes (held for "one at a time").
+
+**Pruned:** the 6 confirmed-superseded worktrees
+(`agent-a1544c204f6163f54`, `agent-a1aa5b17a1a4f3b08`,
+`agent-aaeccd85193563fb6`, `agent-a8453511d57d36c47`,
+`agent-addff4f211aa29887`, `agent-a9634d06b9cfbeced`). Verified three ways
+before removing, not just a diff skim: each branch tip is a strict git
+ancestor of `base_tsla` HEAD; every uncommitted draft file sitting in each
+worktree already exists, committed, under the same path in HEAD (14 of 15
+test files matched exactly by name); the one exception
+(`test_parameter_candidates_long_term_cannot_reach_the_live_desk.py`,
+worktree-only) is subsumed by the already-committed, consolidated
+`test_parameter_candidates_cannot_reach_the_live_desk.py`, which already
+covers `tbot.compute.long_term` in its own `LIVE_ORDER_PATH` check. All 6
+were locked; unlocked and force-removed (safe — the uncommitted content was
+confirmed stale, not unique).
+
+### `webull_chain` — the real picture, not just "at the open"
+
+Earlier diagnosis (above) only looked at the first ~20 minutes after the
+09:30 open. Checked the full day's log post-close: the 90%-floor warning
+fired **3,189 times today**, continuously from the open through at least
+15:38 ET — not a brief opening-bell spike, moderate-to-severe degradation
+(42-86% coverage) for most of the trading session. No commit ever reverted
+`SNAPSHOT_REQUESTS_PER_60S`/`LISTING_REQUESTS_PER_60S` from 60 back to 48,
+and the operator never answered either time he was asked. Decision on
+whether to revert is still his — see the main status file.
+
+### LLM sidecar was running stale code all day — found, fixed, retested live
+
+While reviewing the daily-review build, traced why `/api/daily_review` and
+`/api/llm_council` both still said "nothing has produced one on this host
+yet" hours after close, and why `llm.sqlite3`'s `llm_call` table and
+`llm_council_quota.sqlite3`'s `quota` table had **zero** council/review rows
+ever, on any day — despite Jev's own, separate advisory call succeeding fine
+today (confirmed: catalog refresh, credential, and 12 free models all
+healthy in isolation). Root cause: `scripts/llm_shadow.py --serve` (the LLM
+sidecar, a separate process from the main bot, not launchd-managed) had been
+running continuously since **Nov 8 23:40** — before today's and tonight's
+entire LLM-layer build history. Python doesn't hot-reload; it was running
+yesterday's code the whole time.
+
+**Fixed:** stopped the stale process (PID 48050, graceful SIGTERM — its own
+handler closes the lock cleanly) and started a fresh one (PID 7757) from
+current code, with the operator's explicit go-ahead first (the harness
+blocked the kill as a sensitive action without it).
+
+**Confirmed live, immediately after restart:** the daily review and the new
+open discussion both fired for the real first time ever on this host, with
+real data (2 real `long_term` trades, 175 `long_term` shadow-fires today,
+correctly zero for the other three strategies) and real API spend (28 calls,
+2,202 input / 3,700 output tokens, confirmed in `llm_daily_review_board.json`
+and `llm_daily_discussion_board.json`, both written 16:24:37 ET). The
+mechanism is wired correctly end to end.
+
+**But:** every single question came back `INSUFFICIENT_PANEL` — 0 of 4 free
+models answered usably, across all 32 attempts tonight. Matches a reliability
+problem CLAUDE.md's own COUNCIL-9NOV entry already documented once before
+("0 usable answers out of 8 free-model attempts"). Not a bug in tonight's
+build — the free-tier catalogue itself just isn't answering tonight.
+
+Separately, the parameter-tuning council had ALSO already used its one
+daily attempt — before the restart, under the stale code — and produced no
+board at all. With the operator's go-ahead, cleared its gate
+(`rm ~/.trading-bot/council_nightly.json` — confirmed safe: a missing file
+reads as "never ran," the documented reset path, not a workaround) and let
+it retry on fresh code. The retry ran (state file reappeared) but still
+wrote no board — checked why: `/api/parameter_proposals` shows every single
+proposal tonight as `insufficient` (too few independent trades, or "no
+measured-target method" for `opening_drive`), so there was nothing pending
+for the council to grade — correct behaviour, not a second bug.
+
+### New follow-up requested live, build dispatched (B4)
+
+Reviewing the live run with the operator surfaced three more concrete asks,
+all queued as background build B4 (see main status file for current state):
+raw Greeks per trade (gamma specifically was found live to be tracked in
+`shadow_prediction` — 1,795 of 1,802 rows have real values — but never
+reaches `postmortem.py`'s own `Leg`/`explain()`, which tracks only
+delta/theta/vega/iv, so it never reaches the discussion prompt either); the
+review's trigger moved from "immediately after close" to close+15 minutes;
+and a paid-model (deepseek/glm/minimax) fallback for the daily review when
+the free panel answers nothing, on its own dedicated spend ledger mirroring
+`council_paid_spend.py`'s existing isolation pattern — confirmed accepted by
+the operator, cost described as "a few cents a day at most."
+
+### Two research passes, done 9 Nov, feeding the LLM-council data work above
+
+- **Data storage completeness** — full write-up:
+  `docs/audit/research/data-storage-completeness-2026-11-09.md`. Biggest
+  live-confirmed finding was the `bing_news` dedup bug above; also found
+  `flow_interval`/by-strike GEX have zero historical rows before last
+  night's `MarketDetailLog`, `signal_desk`/`long_term` have zero raw-feature
+  capture, no stored per-strategy rollup exists anywhere, and no FK chain
+  links decision → prediction → fill → postmortem (matched by convention
+  across 4 tables instead). Confirmed already done well: entry/exit Greeks
+  + IV in the postmortem are real and honestly refused when unreadable.
+- **LLM council/daily-review feedback loop** — full write-up:
+  `docs/audit/research/llm-council-feedback-loop-2026-11-09.md`. Results
+  ARE stored (3 of 4 boards retain real history) but nothing reads a
+  board's own past verdict back in — confirmed the model boundary stays
+  intact end to end (a council "objects" verdict has zero effect on
+  `shadow_auto_promotion` today). Surfaced that Jev's own board keeps only
+  1 day / 48 entries by design — operator decision needed, carried to the
+  main status file.
+- **OCC-redaction check against the existing (pre-tonight) code** —
+  confirmed clean by construction, not by luck: `jev_trade_view.py` never
+  puts `occ_symbol`/strike/spot in model-facing text, and
+  `daily_review*.py`/`param_council_inputs.py` had zero `occ_symbol`
+  references at all before tonight's build touched them (see the daily-
+  review merge review above for what tonight's build itself got right and
+  wrong on this exact question).
