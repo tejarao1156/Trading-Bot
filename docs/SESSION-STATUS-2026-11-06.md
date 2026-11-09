@@ -88,7 +88,7 @@ confirmed choice, not a guess.
 | # | Item | Status |
 |---|---|---|
 | 1 | Tweak values tonight from prior trades | 🔴 Answered, not buildable — checked the real numbers, every strategy's own real function returns nothing to promote tonight (zero usable wins, not a floor problem) |
-| 2 | Phase 3, shadow auto-promotion, end-of-day, 5-trade floor | 🟢 Merged to `batch3-work` — long_term structurally excluded 3 independent ways (AST import-closure + a runtime assertion proven to fire + the literal-string allowlist), writes through the exact human `config_sync --set` path, logged loudly (log.warning + permanent dashboard row), one-row rollback, dated CLAUDE.md entry in place. Full suite running before push |
+| 2 | Phase 3, shadow auto-promotion, end-of-day, 5-trade floor | 🟢 Pushed to `origin/base_tsla`, restarted, live-verified — long_term structurally excluded 3 independent ways (AST import-closure + a runtime assertion proven to fire + the literal-string allowlist), writes through the exact human `config_sync --set` path, logged loudly (log.warning + permanent dashboard row), one-row rollback, dated CLAUDE.md entry in place. `/api/shadow_auto_promotions` responds `{"available":true,"promotions":[]}` on the restarted process — correctly empty, nothing has cleared 5 trades yet |
 | 3 | Daily, end-of-day, per-strategy council review (why it traded or didn't, vs GEX/funnel data), token tracking | 🟢 Merged to `batch3-work` — found and fixed one real bug during verification: the new `/api/daily_review` poll had no fixture entry in `tests/ui7_routes.py`, so it 404'd on every real-browser page load and failed the entire UI-7/UI-3/UI-4 browser suite (not a product bug, a test-fixture gap) |
 | 4 | Store day-to-day data (trades/params already in UI — confirming what's real; GEX etc every ~30s going forward) | 🟢 Merged to `batch3-work` — `MarketDetailLog` records GEX-by-strike/flow-top/near-the-money-chain once per cycle from the snapshot `/api/market` already has, no second fetch, no reader yet (honest write-only state, same precedent as RAW-FEATURE-CAPTURE) |
 | 5 | Paper = pop-up + reasoning, shadow = automatic, keep reviewing below the floor, just don't auto-act below it | 🟢 Confirmed, already the design — no new build |
@@ -112,7 +112,7 @@ synthetic candidate, a real network call, a real pinned-model answer
 board, on temp files that touched nothing live. Council validation with a
 real free model is next, same method.
 
-## Merge status, 04:30 ET — everything landed on `batch3-work`, not yet pushed
+## Merge status, 06:40 ET — pushed, restarted, live-verified
 
 Three independently-built pieces merged onto one local branch
 (`batch3-work`, based on the pushed tip `5a8d8f6e`), each verified with its
@@ -138,9 +138,41 @@ same list, nothing contradictory):
    written — the agent had already found and fixed this on disk; amended
    the commit to capture it).
 
-A full suite run on the fully-combined branch is in progress now
-(`/tmp/batch3work_full_suite.log`). Push to `origin/base_tsla`, restart,
-and live-verify once it's clean.
+Two full suite runs on the fully-combined branch both came back clean
+except for the one already-known, already-accepted pre-existing flake
+(`tests/test_trend_strength_reading.py::test_the_trend_log_line_never_raises_when_the_reading_is_malformed`
+— a `caplog` timing flake unrelated to tonight's work, confirmed by
+reading `_log_trend_reading` directly, not a regression). One more bug
+was found and fixed between the two runs: the new "Daily review rows"
+panel had no entry in `scripts/verify_ui.py`'s panel-coverage list, so
+the reverse-direction guard test failed (commit `980282ff`).
+
+**Pushed** `batch3-work` → `origin/base_tsla` as a clean fast-forward
+(`5a8d8f6e..980282ff`, 7 commits, no reconciliation needed — the remote
+tip hadn't moved). **Restarted** the live bot via `launchctl kickstart`
+at 06:36 ET (market still closed, pre-open; the one open position,
+`TSLA261127C00380000`, is `long_term`'s known multi-week hold, same as
+every prior restart tonight — not a flatten blocker). Boot log is clean:
+no errors, all dials logged with their source, settings-table overrides
+named. **Live-verified** on the restarted process (PID 63660):
+- `/api/health` — 28 sources reporting.
+- `/api/positions` — 1 open, reconciled correctly against the venue.
+- `/api/shadow_auto_promotions` — `{"available":true,"promotions":[]}`.
+- `/api/daily_review` — honestly `"not_produced"` (writes once a day,
+  after close; nothing has run yet).
+- `/api/llm_council` — honestly `"not_produced"` (same reason).
+- `/api/parameter_proposals` — responds with real per-strategy sample
+  counts (`opening_drive` 24, `macd_rsi` 1, `long_term` 4,
+  `strategy_space` 0 — all still below the 30-trade floor).
+- Dashboard HTML (`GET /`) — 200, and the new panel ids
+  (`pane-llm-council`, `llm-rows`, `dr-rows`) are present in the served
+  page.
+- `market_detail_log`'s JSONL file has not appeared yet under
+  `~/.trading-bot/market_detail/` — checked its own `record()` contract
+  directly: it declines to write when `snap is None`, and pre-open with
+  `webull_chain` cold (0 rows this cycle, confirmed in the boot log) that
+  is exactly the documented no-op, not a bug. It should start writing
+  once the chain has real rows after 09:30 ET.
 
 **Not part of tonight's build — found during cleanup, needs your decision,
 nothing deleted:** a triage of all 146 `docs/audit/research/*.md` files
