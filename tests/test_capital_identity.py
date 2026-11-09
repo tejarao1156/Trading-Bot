@@ -64,6 +64,7 @@ def config() -> dict:
     from tbot.config import load_config
     from tests.legacy_caps import LEGACY_CAPS
     from tests.legacy_cost_gate import LEGACY_COST_GATE
+    from tests.legacy_friday import LEGACY_FRIDAY
 
     # The golden was produced by the code as it stood at the merge base, whose R6 was ten times
     # friction. The claim under test is that capital events move nothing, not what R6 says, so the
@@ -74,7 +75,11 @@ def config() -> dict:
     # (``affordable_cap`` 233.73 on a $934.92 float, 172.27 on $689.08), and the shipped share
     # became 0.40 on 13 Oct 2026, paper only. tests/legacy_caps.py;
     # tests/test_the_operator_caps.py covers what ships.
-    cfg = load_config(env={}) | LEGACY_COST_GATE | LEGACY_CAPS
+    #
+    # And at the $250 per-contract cap, the 15-trade day and the 45-day window it was made under:
+    # R2's per-position cap is in the golden too, and FRIDAY-MODE (19 Oct 2026) took the paper cap
+    # to $1,500. tests/legacy_friday.py; tests/test_friday_mode_capital.py covers what ships.
+    cfg = load_config(env={}) | LEGACY_COST_GATE | LEGACY_CAPS | LEGACY_FRIDAY
     cfg["capital"] = 1000.0
     return cfg
 
@@ -162,8 +167,16 @@ def rule_grid(pf, table: list[str]) -> dict:
             # The eighteen rules this golden was recorded with. Rule 19 (the model
             # may only lower, LLM-JEV) is switched off by default and is a different
             # question -- whether capital events move a decision -- so it is not part
-            # of this identity; it has its own tests (tests/test_jev_hook.py).
-            eighteen = [r for r in RULES if getattr(r, "rule_code", None) != "R19"]
+            # of this identity; it has its own tests (tests/test_jev_hook.py). R20 and
+            # R21 (LONG-TERM, 27-28 Oct 2026) are the long-term strategy's own daily-fire
+            # cap and capital envelope: a no-op for every intent in this grid (none
+            # carries meta["strategy"] == LONG_TERM), a different question again, and
+            # the golden predates both -- including them would move every case's
+            # verdict list for a reason that has nothing to do with capital events.
+            _excluded_names = ("r20_long_term_daily_limits", "r21_long_term_capital_envelope")
+            eighteen = [r for r in RULES
+                        if getattr(r, "rule_code", None) != "R19"
+                        and r.__name__ not in _excluded_names]
             decision = evaluate(intent, ctx, rules=eighteen)
             assert len(decision.verdicts) == len(eighteen) == 18
             ids = []

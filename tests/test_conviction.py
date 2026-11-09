@@ -333,15 +333,19 @@ def test_the_chart_cap_sat_above_the_act_threshold_and_could_open_a_position_alo
     shipped = load_config(env={})
     cap, bar = decision_levels({**shipped, "dry_run": False})
     # 0.40 since 2026-09-17 (operator: act at 40-50% during learning so the
-    # readiness gate actually receives observations). The property under test
-    # is unchanged: the cap must stay strictly below whatever bar is in
-    # force, so a chart-only cycle cannot open a position by itself.
+    # readiness gate actually receives observations); 0.33 since 2026-11-02
+    # (SENSITIVITY-1102, a further bounded ~0.07 step -- see config.py; not
+    # 0.30, which would sit exactly on config_table.BOUNDS's own floor for
+    # this key and on lab_gates.EXPLORE's bar). The property under test is
+    # unchanged: the cap must stay strictly below whatever bar is in force,
+    # so a chart-only cycle cannot open a position by itself.
     # The cap is DERIVED from the bar (min(chart_cap, 0.80 * bar)), so moving
-    # the threshold to 0.40 moved the cap to 0.32 on its own -- the mechanism
-    # working, not a regression. Asserting the literal 0.35 pinned a number
-    # that is downstream of another number, which is how this test would break
-    # every time the bar moves while the property it guards holds fine.
-    assert bar == 0.40
+    # the threshold moves the cap on its own -- 0.40 -> 0.32, now 0.33 ->
+    # 0.264 -- the mechanism working, not a regression. Asserting the literal
+    # 0.35 pinned a number that is downstream of another number, which is how
+    # this test would break every time the bar moves while the property it
+    # guards holds fine.
+    assert bar == 0.33
     assert cap < bar, "the chart alone can clear the bar"
     assert cap == pytest.approx(min(0.35, 0.80 * bar))
     assert cap < bar
@@ -349,7 +353,7 @@ def test_the_chart_cap_sat_above_the_act_threshold_and_could_open_a_position_alo
     # And learning mode keeps its other effects. With no money at risk the cap
     # is lifted, because collecting the thirty graded outcomes the readiness
     # gate needs is the entire point of running uncapped.
-    assert decision_levels({**shipped, "dry_run": True}) == (1.0, 0.40)
+    assert decision_levels({**shipped, "dry_run": True}) == (1.0, 0.33)
 
 
 def test_under_the_live_cap_the_chart_cannot_act_alone_at_the_learning_threshold():

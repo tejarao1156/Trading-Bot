@@ -36,6 +36,7 @@ from tests._capital_support import (
     stored_event,
 )
 from tests.legacy_caps import LEGACY_CAPS
+from tests.legacy_friday import LEGACY_FRIDAY
 from tests.test_closed_trades_panel import OCC, _pair
 
 UTC = dt.UTC
@@ -65,7 +66,9 @@ def served(tmp_path: Path, *, events=(), fixture: bool = True, open_position: bo
     # At the position share the file's dollar figures ($172.27 on $689.08, "25% of the $1,000.01
     # trading base") were written at; the shipped share became 0.40 on 13 Oct 2026, paper only.
     # tests/legacy_caps.py; tests/test_the_operator_caps.py covers what ships.
-    cfg = {**load_config({}), **LEGACY_CAPS, "capital": 1000.0, **(config or {})}
+    # And at the $250 per-contract cap the sentence "at most $250.00" names (FRIDAY-MODE, 19 Oct
+    # 2026, took the paper cap to $1,500). tests/legacy_friday.py.
+    cfg = {**load_config({}), **LEGACY_CAPS, **LEGACY_FRIDAY, "capital": 1000.0, **(config or {})}
     # What the boot does: with the switch off the table is not read, so the book has no events.
     replay = {} if cfg.get("capital_events_enabled", True) else {"capital_events": []}
     pf = rebuild_portfolio(conn, 1000.0, **replay) if portfolio else None

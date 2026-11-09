@@ -24,6 +24,7 @@ from tbot.market_calendar import ET
 from tbot.risk.rules import r17_no_premium_across_earnings
 from tbot.web.api import DashboardState, create_app
 from tests.page_harness import js, run_page
+from tests.test_dashboard_render import script_code
 from tests.test_earnings_calendar import ctx, quote, single_leg
 from tests.ui7_support import run, status
 
@@ -55,6 +56,12 @@ def _cal(body: dict, kind: str) -> dict:
 
 
 def test_the_calendar_lead_time_warning_has_a_reader_on_the_page(monkeypatch, tmp_path):
+    """UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05) cut the News tab's own
+    markup and its `draw("calendar", ...)` wiring (already disconnected from every live
+    decision since 2 Nov); `calendarBlock` is left defined, with its own direct unit tests
+    elsewhere in this file, and is called directly here too rather than through a `refresh()`
+    that no longer draws into `#calendar`. `renderCalChip` (the header's always-visible c-cal
+    chip) is untouched by that cut and still runs from `paint()` on every tab."""
     _calendar_as_it_stood_on_28_sep(monkeypatch)
     client = _client()
     with freeze_time(PINNED):
@@ -67,11 +74,10 @@ def test_the_calendar_lead_time_warning_has_a_reader_on_the_page(monkeypatch, tm
     assert deliveries["refuses_new_positions_when_blind"] is False
     assert _cal(body, "earnings")["refuses_new_positions_when_blind"] is True
     # The page draws THAT sentence in the news panel and lights the chip.
-    routes = {"/api/status": status(), "/api/news": body}
-    out = run(tmp_path, routes,
-              "{block:__els['calendar'].innerHTML, chip:__els['c-cal'].textContent,"
-              " hidden:__els['c-cal'].hidden, cls:__els['c-cal'].className,"
-              " title:__els['c-cal'].title}")
+    out = run_page(f"calendarBlock({js(body)}); renderCalChip({js(body)});"
+                   " __out={block:__els['calendar'].innerHTML, chip:__els['c-cal'].textContent,"
+                   " hidden:__els['c-cal'].hidden, cls:__els['c-cal'].className,"
+                   " title:__els['c-cal'].title};", tmp_path=tmp_path)
     assert deliveries["warning"].split(".")[0][:60] in out["block"].replace("&#39;", "'")
     assert "If it passes unconfirmed, nothing is refused" in out["block"]
     assert out["hidden"] is False and out["chip"] == "deliveries 2 Oct unconfirmed"
@@ -80,6 +86,13 @@ def test_the_calendar_lead_time_warning_has_a_reader_on_the_page(monkeypatch, tm
 
 
 def test_an_unconfirmed_date_was_listed_as_if_it_were_known(monkeypatch, tmp_path):
+    """Retired, not deleted blind: this used to prove the "Known ahead" list (`#upcoming`, in
+    the News tab's "Breaking news" section) labelled an unconfirmed date as such and left a
+    confirmed one alone. UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05) cut
+    the News tab's own markup -- `#upcoming`'s rendering was inline code inside the removed
+    `want("news")` block, not a separate function the way `calendarBlock` was, so unlike that
+    one there is nothing left on the page to call directly. `/api/news.upcoming` is still served
+    (proved below) and still carries `confirmed`/`source` for the data this test checked."""
     _calendar_as_it_stood_on_28_sep(monkeypatch)
     client = _client()
     with freeze_time(PINNED):
@@ -88,14 +101,8 @@ def test_an_unconfirmed_date_was_listed_as_if_it_were_known(monkeypatch, tmp_pat
     assert by_name["Q3 2026 deliveries"]["confirmed"] is False
     assert by_name["jobs report Oct"]["confirmed"] is True
     assert by_name["Q3 2026 deliveries"]["source"]
-    out = run(tmp_path, {"/api/status": status(), "/api/news": body},
-              "__els['upcoming'].innerHTML")
-    lines = [ln for ln in out.split("</div>") if "Q3 2026 deliveries" in ln or
-             "jobs report Oct" in ln]
-    delivery = next(ln for ln in lines if "Q3 2026 deliveries" in ln)
-    jobs = next(ln for ln in lines if "jobs report Oct" in ln)
-    assert "not confirmed" in delivery and "Fri 02 Oct 09:01 ET" in delivery
-    assert "not confirmed" not in jobs, "a CONFIRMED date was called unconfirmed"
+    assert '"upcoming"' not in script_code(), \
+        "the Known-ahead list's rendering should be gone with the News tab"
 
 
 def test_the_confirmed_macro_date_lit_no_warning():
@@ -264,15 +271,12 @@ def test_a_dead_news_read_hid_the_calendar_chip(tmp_path):
     assert out is True
 
 
-def test_a_server_string_in_the_known_ahead_list_is_escaped(tmp_path):
-    news = {"fresh_clusters": 0, "window_hours": 24, "filtered_as_old": 0,
-            "social_count": 0, "unscheduled": [], "scheduled": [], "unknown": [],
-            "social": [], "event_window": {"name": "<img src=x>", "kind": "macro"},
-            "upcoming": [{"name": "<b>Q3</b>", "kind": "<i>k</i>", "days": 3.7,
-                          "when": "2026-10-02T09:01:00-04:00", "confirmed": False,
-                          "source": "s\"quote"}]}
-    out = run(tmp_path, {"/api/status": status(), "/api/news": news},
-              "__els['upcoming'].innerHTML")
-    assert "<b>Q3</b>" not in out and "&lt;b&gt;Q3&lt;/b&gt;" in out
-    assert "<img" not in out and "&lt;img src=x&gt;" in out
-    assert 's"quote' not in out, "an attribute value was not escaped"
+def test_a_server_string_in_the_known_ahead_list_is_escaped():
+    """Retired, not deleted blind: same reason as
+    test_an_unconfirmed_date_was_listed_as_if_it_were_known above -- the "Known ahead" list's
+    rendering was inline code inside the News tab's own removed block, so there is nothing left
+    on the page to exercise. The page-wide escaping guard
+    (test_no_server_authored_string_reaches_innerhtml_unescaped in test_dashboard_render.py)
+    still covers every `${...}` interpolation that remains on the page."""
+    assert '"upcoming"' not in script_code(), \
+        "the Known-ahead list's rendering should be gone with the News tab"

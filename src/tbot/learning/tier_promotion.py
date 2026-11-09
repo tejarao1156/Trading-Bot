@@ -1,0 +1,454 @@
+"""The shadow-to-paper promotion gate: is a strategy eligible, computed, never flipped.
+
+Dashboard/shadow-learning redesign (5 Nov 2026, docs/audit/research/dashboard-and-shadow-
+learning-redesign-2026-11-05.md section 6). Deliberately **not**
+``tbot.learning.promotion``, which already exists and means something unrelated: the
+real-money-switch project's ``PROMOTED_PATHS``/``PromotionBook`` (30+ independent REAL trades
+at ONE real venue, gating ``TBOT_MONEY=real``). This module never imports from, or writes to,
+that one, and nothing in that module reads this one. Confirmed before this was written: the
+only hit for "promotion" in ``src`` outside that module is this docstring.
+
+**What this module does, and does not, do.** It answers one question --
+:func:`compute_eligibility` -- from the strategy's own recorded shadow history: has it cleared
+5 trading days AND 30 graded shadow trades (whichever takes longer), an 80% win rate, and an
+average P&L of at least $0, all measured over every graded trade since its CURRENT parameter
+version started. It never writes a strategy's tier, never calls a broker, and never ranks one
+strategy's bid for a human's attention against another's -- those are the confirm-click/
+notification/ranking pieces of the redesign (section 6, build steps 3-4), explicitly a LATER,
+separate build. Calling :func:`compute_eligibility` is free of side effects; the only write in
+this module is :func:`bump_parameter_version`, an explicit, auditable action -- never inferred
+from a config diff -- that a human or a build script calls when a strategy's own dials change.
+
+**Data source, and its one known gap.** Every number comes from the EXISTING
+``shadow_prediction`` table (``tbot.storage.shadow``) -- no new table for the trade data itself,
+per the redesign doc. ``opening_drive``, ``macd_rsi``, ``long_term`` and ``signal_desk``'s five
+sub-signals all flow through the engine's one shared candidate-evaluation loop every cycle
+(confirmed by reading ``engine.py``'s per-candidate loop and ``app.py``'s proposer wiring, not
+assumed), so every one of their fires -- traded or not -- lands in ``shadow_prediction``,
+tagged by ``meta["strategy"]``. **strategy_space does not.** Its shadow mode
+(``tbot.strategy_space.live``) refuses its own ``intents()`` call before the engine's loop ever
+sees it, and tracks its shadow fires in its OWN store (``shadow.jsonl`` via
+``tbot.strategy_space.shadow.ShadowBook``), never in ``shadow_prediction``. This module, exactly
+as directed, queries ``shadow_prediction`` only -- so :func:`compute_eligibility("strategy_space")`
+is honestly correct (it will report 0 trades there, which happens to match strategy_space's own
+real state: 0/36 eligible per its own last backtest) but it is NOT yet reading strategy_space's
+live shadow book. Reconciling the two stores -- so one gate genuinely governs every shadow
+strategy uniformly, as section 11 says it should -- is real, scoped work this module does not
+do; flagged here rather than silently assumed solved.
+
+**signal_desk is one indivisible unit.** Its five sub-signals (``conviction``, ``momentum``,
+``mean_reversion``, ``macd_cross``, ``negative_gamma``) share one scoring loop with no
+code-level separation (the architecture audit's finding #7), so they are graded TOGETHER here:
+every row tagged with any of :data:`tbot.compute.signal_desk.LIVE_SIGNALS` counts toward
+``signal_desk``'s one eligibility number, never five separate ones.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import datetime as dt
+import sqlite3
+from collections.abc import Mapping
+
+from tbot.compute.signal_desk import LIVE_SIGNALS
+from tbot.compute.timeto import market_date
+from tbot.market_calendar import is_trading_day
+from tbot.storage.shadow import PredictionRow, all_degraded_windows, load_shadow_predictions
+
+__all__ = [
+    "MIN_AVG_PNL_DOLLARS",
+    "MIN_TRADES",
+    "MIN_TRADING_DAYS",
+    "MIN_WIN_RATE",
+    "STRATEGIES",
+    "STRATEGY_MODE_KEYS",
+    "STRATEGY_OF_TUNABLE_KEY",
+    "STRATEGY_TAGS",
+    "TUNABLE_KEYS",
+    "EligibilitySnapshot",
+    "bump_parameter_version",
+    "compute_eligibility",
+    "current_parameter_version",
+    "promoted_strategies",
+    "strategy_group_of",
+    "strategy_outcomes_since_version",
+    "tier_from_mode",
+]
+
+# ---------------------------------------------------------------------- strategy groups
+
+STRATEGY_TAGS: dict[str, tuple[str, ...]] = {
+    # The literal string each proposer stamps into `OrderIntent.meta["strategy"]` and
+    # therefore into `shadow_prediction.signal` -- read directly from the source
+    # (`compute.opening_drive.STRATEGY`, `compute.macd_rsi.STRATEGY`,
+    # `compute.long_term.LONG_TERM`, `strategy_space.live.STRATEGY`), not retyped from memory,
+    # except that those four constants are not imported here: each is a one-word literal
+    # identical to the dict key itself, and importing four whole proposer modules (one of
+    # them, strategy_space, a multi-file package with backtest/evidence dependencies) just to
+    # re-read a string this module already names would be the heavier, not the safer, choice.
+    # `LIVE_SIGNALS` is different -- five names that could change -- so that one IS imported,
+    # never hand-typed, the same discipline `tbot.learning.promotion.ALL_PATHS` documents for
+    # its own, unrelated, list of paths.
+    "opening_drive": ("opening_drive",),
+    "macd_rsi": ("macd_rsi",),
+    "long_term": ("long_term",),
+    "strategy_space": ("strategy_space",),
+    "signal_desk": tuple(LIVE_SIGNALS),
+}
+"""Every strategy this gate knows, and which `shadow_prediction.signal` value(s) belong to it.
+
+`test_strategy_tags_is_the_only_place_a_shadow_signal_is_mapped_to_a_strategy_group` is the
+guard that nothing else in this codebase re-derives this mapping by hand.
+"""
+
+STRATEGIES: tuple[str, ...] = tuple(STRATEGY_TAGS)
+
+_TAG_TO_STRATEGY: dict[str, str] = {
+    tag: strategy for strategy, tags in STRATEGY_TAGS.items() for tag in tags
+}
+
+TUNABLE_KEYS: dict[str, tuple[str, ...]] = {
+    "opening_drive": ("opening_drive_move_threshold",),
+    "macd_rsi": ("macd_rsi_rsi_low", "macd_rsi_rsi_high", "macd_rsi_adx_flat"),
+    "strategy_space": ("strategy_space_bound_z", "strategy_space_min_fold_fraction"),
+    "long_term": ("long_term_stop_fraction", "long_term_take_profit_fraction",
+                  "long_term_target_dte"),
+}
+"""Which single knob(s) each strategy may ever receive a parameter-tuner proposal for.
+
+Lives here, not in ``tbot.learning.parameter_tuner`` where it originated (7 Nov 2026), because
+``tbot.storage.config_sync`` -- a module reachable from the live/paper order path through
+``tbot.capital`` (A4, 8 Nov 2026; audit 2026-11-07 section 3.5) -- needs to know which settings
+keys these are, and ``parameter_tuner`` itself must stay structurally unreachable from that
+path (``tests/test_parameter_tuner_cannot_reach_the_live_desk.py``). ``tier_promotion`` is
+already imported from the live order path (``tbot.engine``) and imports nothing back from
+``parameter_tuner``, so this is the one place both sides can read it from without creating
+that edge. ``parameter_tuner`` re-exports this name unchanged, so nothing that already reads
+``parameter_tuner.TUNABLE_KEYS`` needs to change.
+
+Never a key outside this list, and never a key in ``lab_gates.NEVER_LOOSENED``'s category (the
+cost gate, the fill model, the fee schedule, R6, the sample floor, the kill switch) for ANY
+strategy, by construction: none of those keys appear here. Every key here already has an
+operator-reviewed bound in ``tbot.storage.config_table.BOUNDS`` -- checked by
+``test_every_tunable_key_has_a_bound``, not assumed. ``signal_desk`` is deliberately absent:
+its five sub-signals share one scoring loop with no code-level separation (this module's own
+docstring, finding #7), so there is no single knob a per-strategy nudge could attach to yet.
+"""
+
+STRATEGY_OF_TUNABLE_KEY: dict[str, str] = {
+    key: strategy for strategy, keys in TUNABLE_KEYS.items() for key in keys
+}
+"""The reverse of :data:`TUNABLE_KEYS`: which strategy a settings key belongs to, or absent
+if the key is not one of these strategies' own tunable knobs. Used by
+``tbot.storage.config_sync`` to decide, when a settings row is actually written, whether that
+key's strategy needs :func:`bump_parameter_version` called."""
+
+
+def strategy_group_of(tag: str | None) -> str | None:
+    """Which strategy group a raw `shadow_prediction.signal` / `OrderIntent.meta["strategy"]`
+    tag belongs to, or ``None`` for a tag this gate does not recognise.
+
+    The one function that knows signal_desk's five sub-signal tags all mean "signal_desk" --
+    every other reader of this fact (the engine's real-order gate included) calls this rather
+    than re-deriving it, which is what makes signal_desk's indivisibility a structural property
+    instead of a convention five different call sites could drift apart on.
+    """
+    return _TAG_TO_STRATEGY.get(tag) if tag else None
+
+
+# ---------------------------------------------------------------------- the shared tier mechanism
+#
+# Section 10 finding #8: ONE mechanism, not two. The tier (shadow/paper) a strategy is in lives
+# nowhere but the settings-row config system every other dial in this project already uses --
+# `opening_drive_mode`, `macd_rsi_mode`, `signal_desk_mode`, `long_term_mode`
+# (`config.PROPOSER_TIER_MODES`, new, TIER-PROMOTION) and `strategy_space_mode` (existing,
+# STRATEGY-SPACE). There is no second table recording "which strategy is promoted": reading
+# `config` fresh IS reading the tier fresh, because `config` itself is rebuilt from the
+# settings table, the environment and the built-in defaults at every boot
+# (`tbot.config.load_config`) -- never cached in memory across a restart, which is exactly
+# what `Engine.promoted_strategies` (`engine.py`) needs and gets for free by calling
+# :func:`promoted_strategies` below rather than holding a dict of its own.
+
+STRATEGY_MODE_KEYS: dict[str, str] = {
+    "opening_drive": "opening_drive_mode",
+    "macd_rsi": "macd_rsi_mode",
+    "signal_desk": "signal_desk_mode",
+    "long_term": "long_term_mode",
+    "strategy_space": "strategy_space_mode",
+}
+"""Every strategy's own config key for its act/shadow mode. One key each, `signal_desk`
+included -- its five sub-signals share this ONE key, never five, which is what makes "one
+sub-signal places real orders while the others stay shadow" structurally impossible rather
+than merely undocumented."""
+
+
+def tier_from_mode(mode: object) -> str:
+    """``"paper"`` for the mode that may place a real order, ``"shadow"`` for everything else.
+
+    Mirrors every mode-reading pattern already in this codebase (`strategy_space_mode`,
+    `exit_trend_mode`, ...): an unreadable value is never read as the nearest permissive one.
+    Only the exact string ``"act"`` reads as ``"paper"``; anything else -- ``"shadow"``, a typo,
+    ``None``, a number -- reads as ``"shadow"``, the reading that cannot order.
+    """
+    return "paper" if mode == "act" else "shadow"
+
+
+def promoted_strategies(config: Mapping[str, object]) -> dict[str, str]:
+    """Every strategy's current tier (``"shadow"`` or ``"paper"``), read fresh from ``config``.
+
+    The one function `Engine.promoted_strategies` calls. Takes the config dict directly rather
+    than a connection, because the tier lives in settings rows / `TBOT_*` lines / built-in
+    defaults -- the same config system every other dial in this project reads -- not in a
+    database this module would otherwise need to be handed.
+    """
+    return {strategy: tier_from_mode(config.get(key))
+            for strategy, key in STRATEGY_MODE_KEYS.items()}
+
+
+# ---------------------------------------------------------------------- the gate's own numbers
+
+MIN_TRADING_DAYS = 5
+"""CLAUDE.md section 5's point-in-time floor meets the operator's own "5 trading days" --
+whichever of this and :data:`MIN_TRADES` takes longer binds (redesign doc section 6)."""
+
+MIN_TRADES = 30
+"""CLAUDE.md section 5: "nothing adapts below its sample floor. Thirty observations minimum.\""""
+
+MIN_WIN_RATE = 0.80
+"""The operator's own number, stated three times (redesign doc section 6)."""
+
+MIN_AVG_PNL_DOLLARS = 0.0
+"""The builder's safety floor under the win-rate rule (redesign doc section 6): an 80% win rate
+whose losers are catastrophic is not promoted on the win rate alone. Resolved by this build's own
+brief at exactly $0.00, not a fuzzy "strongly negative" -- a strategy breaking even or better,
+on average, over its whole graded window."""
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class EligibilitySnapshot:
+    """One strategy's promotion eligibility, computed fresh -- never stored, never cached."""
+
+    strategy: str
+    parameter_version: int
+    window_started_at: dt.datetime | None
+    """The instant the current window's clock starts counting from. ``None`` only when the
+    strategy has never had a single graded shadow fire yet -- there is no clock to read."""
+    trading_days: int
+    trades: int
+    wins: int
+    losses: int
+    unknown: int
+    win_rate: float | None
+    avg_pnl_dollars: float | None
+    eligible: bool
+    reasons: tuple[str, ...]
+    """Why NOT eligible, one sentence per unmet criterion. Empty when eligible."""
+
+
+def current_parameter_version(conn: sqlite3.Connection, strategy: str
+                              ) -> tuple[int, dt.datetime | None]:
+    """The strategy's current (version, started_at), or ``(1, None)`` if never bumped.
+
+    Version 1 with no ``started_at`` means "every graded row this strategy has ever produced
+    counts" -- there is no sibling row yet to cut the window at.
+    """
+    row = conn.execute(
+        "SELECT version, started_at FROM strategy_parameter_version "
+        "WHERE strategy = ? ORDER BY version DESC LIMIT 1",
+        (strategy,),
+    ).fetchone()
+    if row is None:
+        return 1, None
+    version, started_at_raw = row[0], row[1]
+    started_at = _parse_iso(started_at_raw)
+    return int(version), started_at
+
+
+def bump_parameter_version(conn: sqlite3.Connection, strategy: str, *,
+                           now: dt.datetime, reason: str | None = None) -> int:
+    """Record a new parameter version for ``strategy``, starting its eligibility window over.
+
+    CLAUDE.md section 1: ``now`` must be tz-aware -- a naive datetime is an error, not a
+    default-to-UTC. Returns the new version number. Idempotent in effect, not in call count:
+    calling this twice records two version bumps (two real parameter changes an operator meant
+    to make), never collapses into one -- a caller that only wants "bump once for this change"
+    is responsible for not calling it twice, the same discipline every other write path in this
+    project leaves to its one caller rather than guessing at from here.
+    """
+    if strategy not in STRATEGY_TAGS:
+        raise ValueError(f"{strategy!r} is not a known strategy ({sorted(STRATEGY_TAGS)})")
+    if now.tzinfo is None:
+        raise ValueError("bump_parameter_version: now must be tz-aware")
+    current, _ = current_parameter_version(conn, strategy)
+    new_version = current + 1
+    conn.execute(
+        "INSERT INTO strategy_parameter_version "
+        "(strategy, version, started_at, reason, recorded_at) VALUES (?, ?, ?, ?, ?)",
+        (strategy, new_version, now.isoformat(), reason,
+         dt.datetime.now(dt.UTC).isoformat()),
+    )
+    conn.commit()
+    return new_version
+
+
+def _parse_iso(raw: str | None) -> dt.datetime | None:
+    if not raw:
+        return None
+    try:
+        value = dt.datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return value if value.tzinfo is not None else None
+
+
+def strategy_outcomes_since_version(conn: sqlite3.Connection,
+                                     strategy: str) -> list[PredictionRow]:
+    """Every row counted toward ``strategy``'s CURRENT parameter version's own evidence --
+    point-in-time-gated at that version's ``started_at``, degraded periods excluded, fires
+    that could never have been bought for real excluded. The exact same cut
+    :func:`compute_eligibility` uses, exposed publicly (TRADE-LEARNING-LOOP, 7 Nov 2026) so a
+    second reader -- ``tbot.learning.parameter_tuner`` -- reuses it rather than re-deriving
+    point-in-time gating a second time, which CLAUDE.md section 5 treats as the one rule a
+    second implementation is most likely to get subtly wrong.
+    """
+    if strategy not in STRATEGY_TAGS:
+        raise ValueError(f"{strategy!r} is not a known strategy ({sorted(STRATEGY_TAGS)})")
+    _, started_at = current_parameter_version(conn, strategy)
+    return _graded_rows(conn, strategy, window_start=started_at)
+
+
+def _graded_rows(conn: sqlite3.Connection, strategy: str, *,
+                 window_start: dt.datetime | None) -> list[PredictionRow]:
+    """Every row counted toward ``strategy``'s eligibility: this strategy's own tag(s), inside
+    the current parameter window, cleared the same entry gates a real order would, resolved,
+    and not inside a period CLAUDE.md section 5 says is excluded (an outage is not a market
+    condition).
+
+    Pre-filtered at the SQL/date layer by ``load_shadow_predictions(start=...)`` for the common
+    case (a window spanning many days), then cut exactly at ``window_start``'s own instant here
+    -- the date-level pre-filter alone would admit a few hours of the cutoff day BEFORE the
+    parameter change, which is exactly the leak CLAUDE.md section 5's point-in-time rule exists
+    to stop.
+    """
+    tags = STRATEGY_TAGS[strategy]
+    # One calendar day EARLIER than the window's own Eastern market date, never the UTC
+    # instant's bare `.date()` -- `load_shadow_predictions`'s `start` filters on the Eastern
+    # `market_date` column, and a UTC cutoff near midnight Eastern can read a day early or
+    # late. This is only ever a coarse, SAFE pre-filter: erring a day early can only admit a
+    # few extra rows, which the exact `row.cycle_at < window_start` check below still removes;
+    # erring a day late could silently drop real ones, which is the mistake this margin exists
+    # to rule out.
+    start_date = (market_date(window_start) - dt.timedelta(days=1)
+                  if window_start is not None else None)
+    rows = load_shadow_predictions(conn, start=start_date)
+    windows = all_degraded_windows(conn)
+    kept: list[PredictionRow] = []
+    for row in rows:
+        if row.signal not in tags:
+            continue
+        if not row.risk_allowed:
+            # Finding #10: a fire that could never have been bought for real is not a graded
+            # trade for promotion purposes, win or lose.
+            continue
+        if not row.resolved:
+            # Excluded, never counted as a loss and never left pending (finding #5's intent for
+            # this gate specifically): an unresolved row simply is not in `kept` yet.
+            continue
+        if window_start is not None and row.cycle_at < window_start:
+            continue
+        when = row.outcome_at
+        if when is not None and when.tzinfo is not None and any(w.covers(when) for w in windows):
+            # An outage is not a market condition (CLAUDE.md section 5).
+            continue
+        kept.append(row)
+    return kept
+
+
+def _trading_days_elapsed(window_start_date: dt.date, today: dt.date) -> int:
+    """Distinct exchange trading days from ``window_start_date`` through ``today``, inclusive.
+
+    From the exchange calendar (`tbot.market_calendar.is_trading_day`), never a hard-coded
+    list (CLAUDE.md section 1) -- a quiet day with no fire still advances this clock; only a
+    graded trade advances :data:`EligibilitySnapshot.trades`.
+    """
+    if today < window_start_date:
+        return 0
+    count = 0
+    day = window_start_date
+    one_day = dt.timedelta(days=1)
+    while day <= today:
+        if is_trading_day(day):
+            count += 1
+        day += one_day
+    return count
+
+
+def compute_eligibility(conn: sqlite3.Connection, strategy: str, *,
+                        now: dt.datetime) -> EligibilitySnapshot:
+    """Is ``strategy`` eligible for promotion right now, computed fresh from its shadow record.
+
+    Re-run this every cycle (section 11: "the eligibility check re-runs every cycle, not once")
+    -- it is a pure read, no state of its own, so calling it again costs a query and nothing
+    else. ``now`` must be tz-aware.
+    """
+    if strategy not in STRATEGY_TAGS:
+        raise ValueError(f"{strategy!r} is not a known strategy ({sorted(STRATEGY_TAGS)})")
+    if now.tzinfo is None:
+        raise ValueError("compute_eligibility: now must be tz-aware")
+
+    version, bumped_at = current_parameter_version(conn, strategy)
+
+    # The window starts at the LATER of the current parameter version's own start and the
+    # strategy's first-ever graded fire -- a version never bumped has no cutoff of its own, so
+    # the clock starts at the first graded row this strategy has, not at "registration"
+    # (section 11). Found from the SAME filtered set `_graded_rows` otherwise returns, for one
+    # self-consistent definition of "this strategy's activity has begun" rather than two that
+    # could disagree.
+    probe_start = bumped_at
+    probe_rows = _graded_rows(conn, strategy, window_start=probe_start)
+    if not probe_rows and probe_start is None:
+        window_start = None
+    elif probe_start is not None:
+        window_start = probe_start
+    else:
+        window_start = min(r.cycle_at for r in probe_rows)
+        probe_rows = _graded_rows(conn, strategy, window_start=window_start)
+
+    if window_start is None:
+        return EligibilitySnapshot(
+            strategy=strategy, parameter_version=version, window_started_at=None,
+            trading_days=0, trades=0, wins=0, losses=0, unknown=0, win_rate=None,
+            avg_pnl_dollars=None, eligible=False,
+            reasons=("no graded shadow fire has been recorded for this strategy yet",))
+
+    graded = [r for r in probe_rows if r.resolution in ("WIN", "LOSS")]
+    unknown = len(probe_rows) - len(graded)
+    wins = sum(1 for r in graded if r.resolution == "WIN")
+    losses = len(graded) - wins
+    trades = len(graded)
+    win_rate = (wins / trades) if trades else None
+    pnl_values = [r.pnl_dollars if r.pnl_dollars is not None else 0.0 for r in graded]
+    avg_pnl = (sum(pnl_values) / len(pnl_values)) if pnl_values else None
+
+    today = market_date(now)
+    trading_days = _trading_days_elapsed(window_start.date(), today)
+
+    reasons: list[str] = []
+    if trading_days < MIN_TRADING_DAYS:
+        reasons.append(f"only {trading_days} of {MIN_TRADING_DAYS} trading days since this "
+                       "window started")
+    if trades < MIN_TRADES:
+        reasons.append(f"only {trades} of {MIN_TRADES} graded shadow trades")
+    if win_rate is None or win_rate < MIN_WIN_RATE:
+        rate_text = "no graded trades" if win_rate is None else f"{win_rate:.1%}"
+        reasons.append(f"win rate {rate_text} is below the {MIN_WIN_RATE:.0%} bar")
+    if avg_pnl is None or avg_pnl < MIN_AVG_PNL_DOLLARS:
+        avg_text = "no graded trades" if avg_pnl is None else f"${avg_pnl:,.2f}"
+        reasons.append(f"average P&L {avg_text} is below the "
+                       f"${MIN_AVG_PNL_DOLLARS:,.2f} floor")
+
+    return EligibilitySnapshot(
+        strategy=strategy, parameter_version=version, window_started_at=window_start,
+        trading_days=trading_days, trades=trades, wins=wins, losses=losses, unknown=unknown,
+        win_rate=win_rate, avg_pnl_dollars=avg_pnl, eligible=not reasons,
+        reasons=tuple(reasons))

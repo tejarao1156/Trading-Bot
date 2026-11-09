@@ -83,4 +83,5 @@ def test_all_paths_agrees_with_promotions_own_composite_derivation():
         producible.add(name)
         producible.add(f"{name}_inverted")
     producible |= p._composite_names()
+    producible.add(p.STRATEGY_SPACE)        # the strategy space stamps its own orders (STRATEGY-SPACE)
     assert frozenset(producible) == p.ALL_PATHS

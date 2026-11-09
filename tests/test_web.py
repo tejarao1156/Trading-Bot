@@ -280,6 +280,9 @@ def test_the_lab_endpoint_carries_the_verdict_beside_every_row(client, state):
         assert "NOT READY" in row["readiness"]
         assert row["provenance"] == "M"     # modelled; nobody crossed these spreads
         assert row["score"] is None         # nothing is ranked below the floor
+        # Audit 2026-11-07 section 3.8: every one of the 24 hand-authored books
+        # must say so, distinct from "provenance" above (price-data lineage).
+        assert row["origin"] == "hand"
 
 
 def test_the_lab_endpoint_says_which_strategy_each_book_runs():

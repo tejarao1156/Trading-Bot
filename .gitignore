@@ -30,6 +30,7 @@ webull_*.log
 __pycache__/
 *.py[cod]
 .venv
+.venv-kronos
 venv/
 .pytest_cache/
 .ruff_cache/

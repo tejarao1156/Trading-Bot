@@ -1575,7 +1575,7 @@ class Portfolio:
     # and let restart tests prove a method no process ran.
 
 
-def per_contract_ceiling(config: dict) -> float:
+def per_contract_ceiling(config: dict, *, key: str = "max_cost_per_contract") -> float:
     """The operator's dollar ceiling on one contract AND on one position, or ``inf``.
 
     ``max_cost_per_contract`` (the operator's "max $250"). **Zero, absent and
@@ -1588,9 +1588,16 @@ def per_contract_ceiling(config: dict) -> float:
 
     One definition for the three places that apply it: R2's per-position cap,
     the proposer's ``affordable_cap`` and the candidate filter that mirrors R2.
+
+    ``key`` (4 Nov 2026, R2-LONG-TERM-CAP): R2 calls this with
+    ``key="long_term_max_cost_per_contract"`` for a long-term intent, the
+    operator's own dollar figure for that strategy (LONG-TERM, 27 Oct 2026:
+    "$2,000 at place... maximum of $1,000" per contract), rather than the
+    general key every other proposer's contracts are small enough to clear.
+    Same zero/absent/non-finite-means-no-ceiling semantics either way.
     """
     try:
-        value = float(config.get("max_cost_per_contract"))
+        value = float(config.get(key))
     except (TypeError, ValueError):
         return math.inf
     return value if math.isfinite(value) and value > 0 else math.inf

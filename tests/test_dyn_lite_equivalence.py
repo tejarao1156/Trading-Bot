@@ -52,8 +52,12 @@ ROLLBACK_ENV = {"TBOT_GIVEBACK_ENABLED": "false", "TBOT_STOP_FRACTION": "0.5",
                 "TBOT_EXIT_FIRST_CONCESSION_TICKS": "0", "TBOT_EXIT_RETRY_MAX_IN_CYCLE": "0",
                 # MACD-RSI (18 Oct 2026): the strategy's indicator exit is a field of the rules the
                 # build constructs, ON on paper by the operator's decision; its way back is one row.
-                "TBOT_MACD_RSI_ENABLED": "false"}
-"""PROFIT-TURN's documented way back, plus EXIT-FILL's, as environment lines."""
+                "TBOT_MACD_RSI_ENABLED": "false",
+                # FRIDAY-MODE (19 Oct 2026): the take-profit scales with the price paid on paper, a
+                # field of the rules the build constructs; its way back is one row, and with it at
+                # zero the ladder is decision-for-decision the old one on the recorded paths.
+                "TBOT_QUICK_PROFIT_FRACTION": "0"}
+"""PROFIT-TURN's documented way back, plus EXIT-FILL's and FRIDAY-MODE's, as environment lines."""
 
 
 def _built_rules(env=None):

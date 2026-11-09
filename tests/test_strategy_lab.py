@@ -25,6 +25,7 @@ from tbot.research.lab import (
 )
 from tbot.research.lab_journal import LabJournal
 from tbot.research.trials import TrialRegistry
+from tests.legacy_friday import LEGACY_FRIDAY
 
 # Mid-session Eastern on a full trading day, so R13 admits an order and the
 # session-end flatten is still hours away.
@@ -114,7 +115,11 @@ def view(chain):
 
 @pytest.fixture()
 def lab(tmp_path, view):
-    cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
+    # The desk these books are graded against is the $250 contract cap, one position per cycle and
+    # the fifteen-trade day the fixtures were measured on; FRIDAY-MODE (19 Oct 2026) took the paper
+    # settings to $1,500 and one trade a day, and the lab's own tests are about the lab, not those
+    # nine (tests/legacy_friday.py).
+    cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)}) | LEGACY_FRIDAY
     registry = TrialRegistry(path=tmp_path / "trials.json")
     return StrategyLab.build(cfg, journal_path=tmp_path / "lab.jsonl",
                              registry=registry, now=NOW)
@@ -778,10 +783,11 @@ def test_every_book_names_a_signal_that_exists(lab):
     the leaderboard for a strategy that was never run, which is the one failure
     a comparison cannot survive.
     """
-    from tbot.research.lab_signals import SIGNALS
+    from tbot.research.lab_signals import LAB_ONLY_SIGNALS, SIGNALS
 
     for book in lab.books:
-        assert book.spec.signal in SIGNALS, book.spec.book_id
+        assert book.spec.signal in SIGNALS or book.spec.signal in LAB_ONLY_SIGNALS, (
+            book.spec.book_id)
 
 
 def test_an_unknown_signal_raises_rather_than_defaulting(view):
@@ -899,6 +905,12 @@ def test_every_strategy_book_differs_from_the_control_in_one_place():
                  "act_threshold", "dte_aware")
     for book in SIGNAL_BOOKS:
         if book.book_id in ("A_short", "B_long", "C_middle"):
+            continue
+        if book.book_id == "H_lowbar":
+            # FREQUENCY-SCALING (6 Nov 2026): its own deliberate axis -- it
+            # shares every C_middle economic value except `act_threshold`,
+            # which is the one thing it exists to test. Excluded here the
+            # same way A_short/B_long are excluded for the tenor axis.
             continue
         for attr in economics:
             assert getattr(book, attr) == getattr(control, attr), (
@@ -1638,7 +1650,7 @@ def test_the_live_desk_thresholds_are_untouched_by_the_lab(lab):
             assert out[key] == base[key] == DEFAULTS[key], (
                 f"the lab moved {key}, which belongs to the live desk")
     # And the shipped defaults themselves are where the operator left them.
-    assert DEFAULTS["learning_act_threshold"] == 0.40   # 0.44 -> 0.40, 2026-09-17 (operator: act at 40-50% while learning)
+    assert DEFAULTS["learning_act_threshold"] == 0.33   # 0.44 -> 0.40 (2026-09-17) -> 0.33 (2026-11-02, SENSITIVITY-1102)
     assert DEFAULTS["chart_cap"] == 0.35
     assert DEFAULTS["capital"] == 1000.0
 
@@ -2231,13 +2243,21 @@ def test_the_live_desk_settings_are_untouched_by_the_scheduled_books():
     from tbot.config import DEFAULTS
     from tbot.research.lab_gates import LIVE
 
-    assert DEFAULTS["learning_act_threshold"] == 0.40   # 0.44 -> 0.40, 2026-09-17 (operator: act at 40-50% while learning)
+    assert DEFAULTS["learning_act_threshold"] == 0.33   # 0.44 -> 0.40 (2026-09-17) -> 0.33 (2026-11-02, SENSITIVITY-1102)
     assert DEFAULTS["chart_cap"] == 0.35
     assert DEFAULTS["capital"] == 1000.0
     assert DEFAULTS["drawdown_halt_fraction"] == 0.80
     assert DEFAULTS["kill_switch_daily_loss_fraction"] == 0.50
     assert DEFAULTS["consecutive_loss_days"] == 2
-    assert LIVE.act_threshold == 0.40   # tracks the desk; see config.py
+    # Updated to 0.33 here (2026-11-02, SENSITIVITY-1102), tracking the desk's
+    # own 0.40 -> 0.33 move in `config.py` -- not to 0.30, which is this
+    # file's own `EXPLORE.act_threshold` (documented there as "the lowest bar
+    # this project will let an operator set on the desk"); landing the desk
+    # exactly on that floor would have erased the strict inequality
+    # `test_the_lab_never_loosens_execution` asserts at
+    # `EXPLORE.act_threshold < LIVE.act_threshold`. 0.33 keeps real margin
+    # (0.30 < 0.33), so that test passes cleanly rather than at a boundary.
+    assert LIVE.act_threshold == 0.33   # tracks the desk; see config.py
     assert LIVE.max_concurrent_positions == 5   # 1 -> 5, 2026-09-17
 
     base = load_config({})
@@ -2329,7 +2349,7 @@ def test_the_report_states_how_many_instants_the_scheduled_books_share(lab):
     # was right while there was one profile and wrong the moment there were two:
     # "24 books EXPLORING on the 'explore' profile" for a roster where half of
     # them run 'scheduled'.
-    assert "12 book(s) EXPLORING on the 'explore' profile" in text
+    assert "17 book(s) EXPLORING on the 'explore' profile" in text
     assert "24 book(s) EXPLORING" not in text
 
 
@@ -2347,7 +2367,11 @@ def test_every_scheduled_configuration_is_counted_as_its_own_trial(tmp_path):
     cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
     lab = StrategyLab.build(cfg, journal_path=tmp_path / "lab.jsonl",
                             registry=registry, now=NOW)
-    assert registry.n == len(BOOKS) == 24
+    # FREQUENCY-SCALING (6 Nov 2026): SIGNAL_BOOKS grew from 12 to 15
+    # (H_lowbar, J_rsimacd_loose, J_rsimacd_loose_inv), so the roster total
+    # grew from 24 to 27. GAMMA-WALL-AVOID (8 Nov 2026) added K_wallavoid and
+    # K_wallavoid_inv, so the roster total grew again, 27 to 29.
+    assert registry.n == len(BOOKS) == 29
     keys = [s.trial_key() for s in BOOKS]
     assert len(set(keys)) == len(keys), "two books register as one configuration"
     for spec in _scheduled_specs():
@@ -2724,7 +2748,7 @@ def test_a_book_the_desk_could_not_fund_cannot_be_ready():
     """
     from tbot.research.lab import LabBook
 
-    live = load_config()
+    live = load_config() | LEGACY_FRIDAY
     fundable = LabBook.build(_live_spec(max_cost_per_contract=250.0,
                                         capital=live["capital"]))
     fundable.trades = _winning_trades("X_test")

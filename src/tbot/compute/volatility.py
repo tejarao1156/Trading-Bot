@@ -98,11 +98,13 @@ from tbot.data.chain import ChainSnapshot
 __all__ = [
     "BUYER_NEAR_SPOT",
     "CHEAP_FACTOR",
+    "DEFAULT_READING_DTE",
     "NEAR_SPOT",
     "RICH_FLOOR",
     "Richness",
     "VolReading",
     "assess_volatility",
+    "reading_dte",
     "realised_vol",
 ]
 
@@ -347,6 +349,32 @@ def realised_vol(closes: list[float], window: int = 21) -> float | None:
     return st.pstdev(rets) * math.sqrt(TRADING_DAYS)
 
 
+DEFAULT_READING_DTE = 45
+"""How many days out :func:`assess_volatility` reads an expiry when the caller says nothing.
+
+It was the only window the surface ever had, and the market view and R10 called the function
+without the configured ``max_dte``. With the traded window at 90 days (FRIDAY-MODE, 19 Oct
+2026) an expiry past 45 days had NO reading, and the drive's rich-expiry skip read an absent
+reading as "not rich": an expiry nobody measured passed as fair
+(``test_an_expiry_past_45_days_had_no_volatility_reading_and_passed_as_not_rich``).
+"""
+
+
+def reading_dte(max_dte: object) -> int:
+    """The window the surface must be read to, given the configured ``max_dte``.
+
+    **Never narrower than 45.** The desk's ``apply_volatility``, R10's curve and the
+    front-expiry test have always read a surface to 45 days; a ``max_dte`` of 14 must not
+    shrink what they see. Wider when the traded window is wider, so every expiry the drive may
+    buy has a reading. A value that is not a finite number is the default: the function that
+    asks never raises, and "no opinion" is the old window, not a narrower one.
+    """
+    if (isinstance(max_dte, bool) or not isinstance(max_dte, (int, float))
+            or not math.isfinite(max_dte)):
+        return DEFAULT_READING_DTE
+    return max(DEFAULT_READING_DTE, int(max_dte))
+
+
 def assess_volatility(
     snap: ChainSnapshot,
     asof: dt.date,
@@ -355,7 +383,7 @@ def assess_volatility(
     window: int = 21,
     near_spot: float = NEAR_SPOT,
     buyer_near_spot: float = BUYER_NEAR_SPOT,
-    max_dte: int = 45,
+    max_dte: int = DEFAULT_READING_DTE,
 ) -> dict[dt.date, VolReading]:
     """Implied against realised, per expiry, on two bands rather than one.
 

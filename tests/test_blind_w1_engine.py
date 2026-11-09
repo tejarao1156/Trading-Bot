@@ -18,6 +18,7 @@ from tbot.ops.health import CapabilityLadder, Level, SourceRegistry
 from tbot.risk.exits import ExitRules
 from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.risk.portfolio import Portfolio
+from tests.legacy_friday import LEGACY_FRIDAY
 from tests.test_risk_rules import quote
 
 # Friday 2026-09-04: the bell, and the last closed cycle before it.
@@ -72,7 +73,7 @@ def engine(ladder, snap, *, pf=None, broker=None, propose=None, dry_run=False,
         ladder=ladder,
         portfolio=pf or Portfolio(starting_cash=2000.0),
         broker=broker or SimulatedBroker(clock=now),
-        config=load_config(env={}),
+        config=load_config(env={}) | LEGACY_FRIDAY,
         fetch_news=lambda _now: [],
         fetch_chain=lambda _now: snap,
         propose=propose or (lambda *_: []),
@@ -473,7 +474,7 @@ def test_switching_protection_off_let_an_exit_go_out_beside_the_stop_it_left_res
     """
     snap, pf = _stopped_position()
     broker = Resting(True, clock=MIDDAY)
-    cfg = {**load_config(env={}), PROTECTIVE_ORDERS_KEY: False}
+    cfg = {**load_config(env={}), **LEGACY_FRIDAY, PROTECTIVE_ORDERS_KEY: False}
     eng = engine(ladder_confirmed_up(MIDDAY), snap, pf=pf, broker=broker,
                  config=cfg, marks=lambda: {OCC: 0.61})
 
@@ -495,7 +496,7 @@ def test_with_the_switch_off_an_exit_on_a_clear_or_unreadable_lot_still_goes():
     for answer in (False, None, RuntimeError("list_order_open timed out")):
         snap, pf = _stopped_position()
         broker = Resting(answer, clock=MIDDAY)
-        cfg = {**load_config(env={}), PROTECTIVE_ORDERS_KEY: False}
+        cfg = {**load_config(env={}), **LEGACY_FRIDAY, PROTECTIVE_ORDERS_KEY: False}
         eng = engine(ladder_confirmed_up(MIDDAY), snap, pf=pf, broker=broker,
                      config=cfg, marks=lambda: {OCC: 0.61})
         r = eng.tick(MIDDAY)

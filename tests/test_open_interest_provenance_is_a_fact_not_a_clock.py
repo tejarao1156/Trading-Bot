@@ -253,7 +253,16 @@ def test_every_gex_provenance_field_the_api_serves_is_persisted_on_the_row(db):
 
     served = set(re.findall(r'"(oi_asof|source|basis|spot_used)":', api))
     assert "oi_asof" in served, "the API stopped serving the open-interest vintage"
-    assert "gx.oi_asof" in page, "the page stopped rendering it"
+    # UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05) cut the gamma-by-strike
+    # panel along with the rest of the Market tab's contract-table detail (only "open positions"
+    # survives, folded into Paper Trading); that panel's own `gprov` provenance line was the one
+    # place `gx.oi_asof` was rendered, and it was inline code, not a function left behind the way
+    # most cut panels leave their renderer defined -- there is genuinely nothing left to assert
+    # on the page side. /api/market still serves the field (proved above and by
+    # test_every_endpoint_the_api_serves_has_a_reader_in_the_page, which only requires the route
+    # to be fetched, which it still is); the rest of this test, the database column check below,
+    # is about the ledger's own storage and is unaffected by a dashboard-only cut.
+    assert "gx.oi_asof" not in page, "the cut gamma panel's provenance line should be gone"
 
     columns = {r[1] for r in db.execute("PRAGMA table_info(gex_levels)")}
     for field in ("oi_asof", "source"):

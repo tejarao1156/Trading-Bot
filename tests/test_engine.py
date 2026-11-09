@@ -14,6 +14,7 @@ from tbot.market_calendar import ET
 from tbot.ops.health import CapabilityLadder, Level, SourceRegistry
 from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.risk.portfolio import Portfolio
+from tests.legacy_friday import LEGACY_FRIDAY
 from tests.test_risk_rules import quote
 
 OPEN = dt.datetime(2026, 9, 3, 11, 0, tzinfo=ET)
@@ -79,7 +80,7 @@ def a_config_without_the_position_ceiling() -> dict:
     position before the path they are about is reached; lifting the ceiling
     here keeps each test measuring its own defect.
     """
-    return {**load_config(env={}), "max_cost_per_contract": 1000.0}
+    return {**load_config(env={}), **LEGACY_FRIDAY, "max_cost_per_contract": 1000.0}
 
 
 def the_live_september_configuration() -> dict:
@@ -94,7 +95,7 @@ def the_live_september_configuration() -> dict:
 
     A regression against a particular day belongs with that day's settings.
     """
-    return {**load_config(env={}), "capital": 5000.0,
+    return {**load_config(env={}), **LEGACY_FRIDAY, "capital": 5000.0,
             "max_cost_per_contract": 800.0, "daily_trading_budget": 1600.0,
             "max_concurrent_positions": 3}
 
@@ -362,8 +363,12 @@ def test_two_candidates_in_one_cycle_describing_the_same_decision_do_not_double_
         return [_replace(intent, meta={"strategy": "news"}),
                _replace(intent, meta={"strategy": "conviction"})]
 
-    eng = make_engine(ladder, snapshot, propose=two_identical, dry_run=False,
-                      config=a_config_without_the_position_ceiling())
+    # LEGACY_REAL_TIER (TIER-PROMOTION, 5 Nov 2026): this collision is specifically between the
+    # news path and signal_desk's own `conviction`, by design (see the docstring above) --
+    # `signal_desk_mode` defaults to "shadow" now, so it is set back to "act" here rather than
+    # changing which strategies the test deliberately collides.
+    cfg = {**a_config_without_the_position_ceiling(), "signal_desk_mode": "act"}
+    eng = make_engine(ladder, snapshot, propose=two_identical, dry_run=False, config=cfg)
     result = eng.tick(OPEN)
     entries = [o for o in result.orders if not (o.intent.meta or {}).get("exit")]
     assert len(entries) == 1, (

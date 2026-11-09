@@ -28,6 +28,7 @@ from tbot.market_calendar import ET, session_for
 from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.legacy_drive_trigger import LEGACY_DRIVE_TRIGGER
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
+from tests.legacy_friday import LEGACY_FRIDAY
 
 # A normal Tuesday. 09:30-16:00 Eastern.
 DAY = dt.date(2026, 9, 8)
@@ -74,7 +75,7 @@ def config():
     would have turned every boundary assertion into a test of nothing. The
     numbers are stated rather than inherited; `paper_config` is the other half.
     """
-    return load_config({}) | {"opening_drive_max_fires_per_day": 1,
+    return load_config({}) | LEGACY_FRIDAY | {"opening_drive_max_fires_per_day": 1,
                               "opening_drive_end_min": 28.0,
                               # Pinned to the half-size geometry these tests
                               # were measured on, ON PURPOSE (2026-10-01). The
@@ -463,13 +464,34 @@ def test_the_lab_budget_cannot_exceed_the_desks_cap(config, paper_config):
     assert config["opening_drive_budget_share"] <= 1.0
     for share in (1.0, 1.5, 3.0, 1e9):
         assert lab_budget({**config, "opening_drive_budget_share": share}) <= desk
-    assert lab_budget(paper_config) <= desk
+    # the shipped paper configuration has its own desk cap (FRIDAY-MODE: $1,500 a contract, so on
+    # the declared $1,000 float the 40% fraction is what binds)
+    paper_desk = min(paper_config["capital"] * paper_config["max_position_fraction"],
+                     paper_config["max_cost_per_contract"])
+    assert lab_budget(paper_config) <= paper_desk
+    # and with a deposit on the book (the float in force), the desk is taken of that float
+    desk_at_float = min(5520.25 * paper_config["max_position_fraction"],
+                        paper_config["max_cost_per_contract"])
+    for share in (1.0, 1.5, 3.0, 1e9):
+        assert lab_budget({**paper_config, "opening_drive_budget_share": share},
+                          5520.25) <= desk_at_float
 
 
 def test_the_shipped_share_is_the_whole_desk_cap(paper_config):
-    """250 on the declared $1,000 float: equal to R2's cap, not above it."""
+    """The whole of the desk cap, never above it.
+
+    Formerly "250 on the declared $1,000 float". FRIDAY-MODE (19 Oct 2026) moved the contract cap
+    to $1,500 on paper, so on the declared $1,000 float the fraction binds ($400, 0.40 of it) and,
+    once a deposit is on the book, the cap does ($1,500 at a float of $5,520.25). A prod profile
+    keeps the $250 the test used to state.
+    """
     assert paper_config["opening_drive_budget_share"] == 1.0
-    assert lab_budget(paper_config) == pytest.approx(250.0)
+    assert lab_budget(paper_config) == pytest.approx(400.0)
+    assert lab_budget(paper_config, 5520.25) == pytest.approx(1500.0)
+    prod = load_config({"TBOT_PROFILE": "prod"})
+    assert prod["opening_drive_budget_share"] == 1.0
+    assert lab_budget(prod) == pytest.approx(250.0)
+    assert lab_budget(prod, 5520.25) == pytest.approx(250.0)
 
 
 # -------------------------------------------------------- contract selection
@@ -668,6 +690,10 @@ def _application(tmp_path, chain, series, *, ticks=(9, 43), env=None):
     app = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "false",
                  "TBOT_OPENING_DRIVE_MAX_FIRES_PER_DAY": "1",
                  "TBOT_OPENING_DRIVE_END_MIN": "28.0",
+                 # LEGACY_REAL_TIER (TIER-PROMOTION, 5 Nov 2026): these end-to-end tests are
+                 # about the drive reaching the venue, which needs it in the "act" tier;
+                 # opening_drive_mode defaults to "shadow" now. See tests/legacy_real_tier.py.
+                 "TBOT_OPENING_DRIVE_MODE": "act",
                  **(env or {})})
     app.engine.fetch_chain = lambda now: chain
     app.engine.fetch_news = lambda now: []
@@ -717,7 +743,12 @@ class _DriveView:
 
         self.accuracy = DataAccuracy(score=score, staleness_s=60.0,
                                      greek_coverage=0.9, quotable_share=0.9)
-        self.vols = dict(vols or {})
+        # A real ``MarketView`` carries a reading for every expiry the chain has an at-the-money
+        # quote in. FRIDAY-MODE (19 Oct 2026): an expiry with NO reading is refused by name, so
+        # the stand-in's default is a FAIR reading for the chain's expiry (implied 0.42 against
+        # realised 0.40, +2 points, under the band) and not an empty surface. ``vols=`` still
+        # replaces it whole, including ``{}`` for a surface with nothing in it.
+        self.vols = ({EXPIRY: _vol(EXPIRY, implied=0.42)} if vols is None else dict(vols))
 
     def mark(self, occ):
         return None
@@ -1094,18 +1125,27 @@ def test_the_drive_proposes_nothing_when_every_expiry_is_rich(config):
                            config=config, vols=vols) is None
 
 
-def test_an_expiry_with_no_volatility_reading_is_not_treated_as_rich(config):
-    """Unknown is not rich, and `VolReading.buyer_factor` already says so: it
-    returns the neutral 1.0 for UNKNOWN because an absent reading is not
-    evidence against the trade. Refusing here instead would stop the strategy on
-    every session the surface is thin, which is not a measurement."""
+def test_an_expiry_with_no_volatility_baseline_is_not_treated_as_rich(config):
+    """A reading with no realised baseline is UNKNOWN richness, not rich, and
+    `VolReading.buyer_factor` says so: it returns the neutral 1.0 for UNKNOWN
+    because a missing baseline is not evidence against the trade.
+
+    **Formerly also asserted that an expiry with NO reading at all was bought** (``vols={}``). That
+    premise was the blind spot of FRIDAY-MODE item 6 (19 Oct 2026): an expiry nobody measured
+    passed the rich-expiry skip, and past 45 days that was every expiry. It is now the opposite
+    and is pinned in ``tests/test_friday_mode_blind_spot.py``
+    (``test_an_expiry_with_no_volatility_reading_was_a_pass_not_a_refusal``). What stays true here
+    is the narrower thing: a missing BASELINE (the daily closes) is a property of the stock's
+    history, not of the expiry, and refusing it would stop the strategy at every start before the
+    daily bars load."""
     near = DAY + dt.timedelta(days=2)
     quote = _quote(402.0, "C", near, delta=0.45, **_at(0.6, config))
-    assert select_contract(_snapshot([quote]), _reading(), asof=DAY,
-                           config=config, vols={}) is not None
     unknown = {near: _vol(near, implied=0.83, realised=None)}
     assert select_contract(_snapshot([quote]), _reading(), asof=DAY,
                            config=config, vols=unknown) is not None
+    # and the surface that holds nothing for the expiry is refused, not bought
+    assert select_contract(_snapshot([quote]), _reading(), asof=DAY,
+                           config=config, vols={}) is None
 
 
 def test_a_rich_front_makes_the_drive_one_sided_rather_than_buying_the_put(config):
@@ -1371,7 +1411,8 @@ def test_the_drive_path_hands_the_surface_to_the_selector(tmp_path, drive_chain)
         drive_chain, ok, config=load_config({}), state=state,
         drive_log=OpeningDriveLog(path=tmp_path / "drive-ok.json"),
         surface=_drive_surface(drive_chain), asof=DAY,
-        view=_DriveView(vols={})), f"the control proposed nothing; {ok.errors}"
+        view=_DriveView(vols={EXPIRY: _vol(EXPIRY, implied=0.42)})
+    ), f"the control proposed nothing; {ok.errors}"
 
 
 def test_the_drive_bought_the_fastest_decaying_contract_on_the_board(config):
@@ -1648,9 +1689,9 @@ def test_prod_keeps_one_entry_in_a_twelve_minute_window():
 
     paper = load_config({})
     # 8 until the operator's 13 Oct 2026 "Max trades per day make it 15": the drive's own count
-    # is set to the day's ceiling. The 30-minute re-fire gap allowed 12 fires at most, so this
-    # was a cap the clock never reached (the gap is one minute on paper since 13 Oct 2026, so
-    # the cap and the move change are what bound it now); prod is still clamped to one.
+    # was set to the day's ceiling (15). FRIDAY-MODE (19 Oct 2026, "max 1 new trade per day")
+    # took both to 1; the operator's 27 Oct 2026 decision reverted it back to 15 ("try multiple
+    # different strategies at a time"); prod was, and still is, clamped to one all along.
     assert paper["opening_drive_max_fires_per_day"] == 15
     # 360.0 (15:30 ET), ten minutes inside the 15:40 flatten. It was 240 (13:30)
     # so the last entry could complete a full 2-hour hold -- the clean boundary

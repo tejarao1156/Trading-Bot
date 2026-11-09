@@ -262,10 +262,114 @@ def record_forward_cycle(conn: sqlite3.Connection, result: CycleResult, *,
                           if not decision.allowed else None),
             quantity=int(intent.quantity),
             resolve_after=resolve_after,
+            features=_decision_features(meta, q),
+            sizing_overlay=_sizing_overlay(q, int(intent.quantity)),
         )
         if ok:
             written += 1
     return written
+
+
+_SIZING_REFERENCE_IV = 0.50
+"""The implied-volatility level :func:`_sizing_overlay` treats as "ordinary", so the fixed
+actual quantity is neither scaled up nor down at exactly this reading.
+
+VOL-SIZING-OVERLAY, 8 Nov 2026. Stated rather than fit: not derived from this strategy's own
+contracts' historical IV distribution (that would be tuning the reference to the data the
+overlay is meant to grade against), and not the underlying's trailing realised volatility
+either -- :class:`tbot.compute.marketview.MarketView`'s own ``realised_vol`` field is computed
+upstream of this write site and does not reach it without new plumbing, which this measurement-
+only overlay does not add. 0.50 sits inside the broad range TSLA options have actually priced at
+on this chain; it is a first, honestly-arbitrary anchor, not a measured one.
+"""
+
+_SIZING_MAX_RATIO = 5.0
+"""Caps how far :func:`_sizing_overlay` may scale the actual quantity in either direction.
+
+Without a cap, a near-zero IV reading (data noise, not a real quiet market) would imply an
+enormous hypothetical size, and the overlay exists to measure a sizing RULE, not to amplify a
+single bad reading into a number nobody would actually size a trade at.
+"""
+
+
+def _sizing_overlay(q: OptionQuote, actual_quantity: int) -> dict[str, object]:
+    """What a simple IV-inverse sizing rule would have sized this candidate at.
+
+    VOL-SIZING-OVERLAY, 8 Nov 2026 (docs/AUDIT-2026-11-07-full-system-review.md,
+    professional-practice comparison: "every live strategy sizes with a fixed integer... never
+    by volatility"). This changes no live or paper quantity anywhere -- it is a measurement
+    recorded beside the real decision, logged for every candidate regardless of which proposer
+    fired, the same way ``volume``/``open_interest`` already are in :func:`_decision_features`.
+
+    Uses the candidate's own contract-level implied volatility (``q.iv``, already fetched for
+    this exact candidate -- the same number ``shadow_prediction.iv`` stores), scaled inversely
+    against :data:`_SIZING_REFERENCE_IV`: a richer-than-reference IV implies a smaller
+    hypothetical size, a cheaper one a larger one, clamped to
+    :data:`_SIZING_MAX_RATIO` either way. ``vol_aware_quantity`` is ``None`` -- never a
+    fabricated number -- whenever ``q.iv_known`` is false, exactly as ``shadow_prediction.iv``
+    itself stores ``None`` for an unsolved contract.
+    """
+    if not q.iv_known or q.iv is None or q.iv <= 0.0:
+        return {"iv_used": None, "vol_aware_quantity": None, "basis": "iv_inverse_v1"}
+    ratio = _SIZING_REFERENCE_IV / q.iv
+    ratio = max(1.0 / _SIZING_MAX_RATIO, min(ratio, _SIZING_MAX_RATIO))
+    return {
+        "iv_used": q.iv,
+        "vol_aware_quantity": max(1.0, actual_quantity * ratio),
+        "basis": "iv_inverse_v1",
+    }
+
+
+def _decision_features(meta: dict, q: OptionQuote) -> dict[str, object]:
+    """Flatten ``intent.meta``'s ``drive``/``macd_rsi``/``strategy_space`` sub-dicts into
+    :mod:`tbot.storage.shadow`'s flat ``shadow_decision_features`` column names
+    (RAW-FEATURE-CAPTURE, 7 Nov 2026; ``ss_*`` added RAW-FEATURE-CAPTURE-SS, 8 Nov 2026).
+
+    Always returns a dict, even for a signal that is none of the three -- ``volume``/
+    ``open_interest`` are read for every candidate regardless of which proposer fired, and the
+    ``od_*``/``mr_*``/``ss_*`` keys are simply absent (``None``) rather than this function being
+    skipped, so the one pair every candidate quote carries is never lost to a signal this table
+    does not yet describe.
+
+    ``ss_*`` reads ``meta["strategy_space"]`` exactly as ``live._build_intent`` already builds
+    it (``strength`` from the firing ``Fire``, ``bound``/``mean``/``sd``/``n``/``score`` from the
+    ``SideEvidence`` that earned the pick) -- never re-derived, the same rule ``od_*``/``mr_*``
+    already follow.
+    """
+    drive = meta.get("drive") or {}
+    chart = drive.get("chart") or {}
+    trend = drive.get("trend") or {}
+    mr = meta.get("macd_rsi") or {}
+    ss = meta.get("strategy_space") or {}
+    return {
+        "od_move": drive.get("move"),
+        "od_session_open": drive.get("session_open"),
+        "od_last": drive.get("last"),
+        "od_macd_hist": chart.get("macd_hist"),
+        "od_ema": chart.get("ema"),
+        "od_rsi": chart.get("rsi"),
+        "od_close": chart.get("close"),
+        "od_bars": chart.get("bars"),
+        "od_adx": trend.get("adx"),
+        "mr_rsi": mr.get("rsi"),
+        "mr_rsi_prev": mr.get("rsi_prev"),
+        "mr_macd": mr.get("macd"),
+        "mr_signal": mr.get("macd_signal"),
+        "mr_hist": mr.get("hist"),
+        "mr_hist_prev": mr.get("hist_prev"),
+        "mr_hist_prev2": mr.get("hist_prev2"),
+        "mr_adx": mr.get("adx"),
+        "mr_move_pct": mr.get("move_pct"),
+        "mr_move_mult": mr.get("move_mult"),
+        "ss_strength": ss.get("strength"),
+        "ss_bound": ss.get("bound"),
+        "ss_mean": ss.get("mean"),
+        "ss_sd": ss.get("sd"),
+        "ss_n": ss.get("n"),
+        "ss_score": ss.get("score"),
+        "volume": q.volume if q.volume_known else None,
+        "open_interest": q.open_interest if q.open_interest_known else None,
+    }
 
 
 # =========================================================================

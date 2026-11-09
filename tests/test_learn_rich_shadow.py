@@ -754,6 +754,50 @@ KNOWN_READERS = {
     "src/tbot/storage/db.py": "the timestamp migration: signal-agnostic, restamps to UTC",
     "src/tbot/web/api.py": "/api/shadow: by_signal, counts, newest -- LIFTED excluded by name",
     "scripts/shadow_report.py": "the report: per signal, the block is its own",
+    "src/tbot/learning/tier_promotion.py": (
+        "the promotion gate: filters on the EXACT real strategy tags "
+        "(opening_drive/macd_rsi/long_term/strategy_space/the five signal_desk sub-signals) -- "
+        "RICH_LIFTED_SIGNAL ('opening_drive_rich_lifted') and the arm rows "
+        "('opening_drive_arm_N0'/'_L1'/'_L2') carry different signal strings and never match, "
+        "so they are excluded by construction, never counted toward a strategy's eligibility"),
+    "src/tbot/learning/parameter_tuner.py": (
+        "does not read shadow_prediction directly -- the one match is a docstring mention, "
+        "not a query. Its only data path is tier_promotion.strategy_outcomes_since_version, "
+        "which calls the SAME _graded_rows the promotion gate above does, filtered on the "
+        "SAME exact STRATEGY_TAGS; RICH_LIFTED_SIGNAL and the arm rows are excluded by that "
+        "filter already, not re-decided here"),
+    "src/tbot/learning/parameter_candidates.py": (
+        "does not read shadow_prediction at all -- the one match is a module-docstring "
+        "mention (candidate_verdict grades strategy_parameter_candidate's own resolved rows, "
+        "completely apart from shadow_prediction), not a query"),
+    "src/tbot/llm/jev_trade_inputs.py": (
+        "the trade-advisory sidecar's own read-only door (TRADE-ADVISORY, 8 Nov 2026): "
+        "filters on rank = 1 AND signal IN KNOWN_STRATEGIES (the exact four real-proposer "
+        "tags, mirroring tier_promotion.STRATEGY_TAGS), so RICH_LIFTED_SIGNAL "
+        "('opening_drive_rich_lifted') and the arm rows carry a different signal string "
+        "and never match -- excluded by the same exact-tag construction tier_promotion.py "
+        "already uses, never re-decided here"),
+    "src/tbot/llm/shadow.py": (
+        "does not read shadow_prediction directly -- the one match is a module-docstring "
+        "mention of the table jev_trade_inputs.py actually queries (JevTradeDoor, listed "
+        "above); shadow.py's own send/log step takes that reader's already-filtered rows"),
+    "src/tbot/llm/param_council_inputs.py": (
+        "the council's own evidence-span context (added 8 Nov 2026, the five-question build): "
+        "reads shadow_prediction directly (it may not import tbot.learning.tier_promotion, the "
+        "model-layer import boundary), filtered on signal = the proposal's own EXACT strategy "
+        "name -- the same STRATEGY_TAGS one-for-one mapping tier_promotion's own filter uses for "
+        "these four tunable strategies. RICH_LIFTED_SIGNAL ('opening_drive_rich_lifted') and the "
+        "arm rows ('opening_drive_arm_N0'/'_L1'/'_L2') carry different signal strings and never "
+        "match an exact strategy name, so they are excluded by construction here too, never "
+        "counted toward trading_days_spanned"),
+    "src/tbot/llm/daily_review_inputs.py": (
+        "the daily review's own funnel reader (added 9 Nov 2026): reads shadow_prediction "
+        "filtered on signal = FUNNEL_SIGNAL_TAGS[strategy], the exact opening_drive/macd_rsi/ "
+        "long_term tags, mirroring tier_promotion.STRATEGY_TAGS's own mapping for the same "
+        "three (a parity test holds this equal and fails on drift). strategy_space is "
+        "deliberately absent from FUNNEL_SIGNAL_TAGS -- its shadow mode never writes "
+        "shadow_prediction at all -- so its funnel is never read from this table, never guessed "
+        "at via a different strategy's rows"),
 }
 
 
@@ -771,9 +815,15 @@ def test_a_new_reader_of_shadow_prediction_decided_nothing_about_the_lifted_rows
                 found.add(str(p.relative_to(ROOT)))
     extra = found - set(KNOWN_READERS)
     assert not extra, f"a new reader of the shadow record decided nothing: {sorted(extra)}"
-    # none of the learning that ADAPTS reads the table: calibration, lessons, learned rates
+    # none of the learning that ADAPTS reads the table: calibration, lessons, learned rates.
+    # tier_promotion.py is the SECOND deliberate exception (TIER-PROMOTION, 5 Nov 2026): it never
+    # adapts a learned weight or bucket, it computes a stateless, point-in-time eligibility
+    # snapshot (CLAUDE.md section 5) that needs an EXACT cycle_at cutoff at a parameter-version
+    # boundary -- graded_by_signal's own start/end are Eastern market DATES, coarser than the
+    # instant a version bump may land on, so the precise filter has to sit beside
+    # load_shadow_predictions directly, the same reason shadow.py itself is exempt.
     for p in (SRC / "learning").rglob("*.py"):
-        if p.name == "shadow.py":
+        if p.name in ("shadow.py", "tier_promotion.py"):
             continue
         assert "shadow_prediction" not in p.read_text(), p
         assert "load_shadow_predictions" not in p.read_text(), p

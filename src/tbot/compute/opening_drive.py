@@ -2,7 +2,8 @@
 
 From 09:31 Eastern (``opening_drive_first_entry_min``, default 1.0 minutes after
 the **official** session open; 16.0 restores the old 09:46) to the window's end
-(09:58 in prod, 15:00 on paper), if TSLA has moved at least ``opening_drive_move_threshold``
+(``opening_drive_end_min``, 09:58 in prod, 15:30 on paper), if TSLA has moved at
+least ``opening_drive_move_threshold``
 from the official open (+/-0.15% on paper since 13 Oct 2026, +/-0.30% on a prod profile and
 before that), buy the nearest expiry inside the days-to-expiry cap in the
 direction of the move, once a day, and let the existing exit rules manage it
@@ -99,8 +100,9 @@ the -2% to -6% above.
    like that is the gate working, not the strategy breaking.
 
 **Why the state is on disk.** An in-memory flag re-fires after a restart, and
-this bot restarted six times in four days -- inside a twelve-minute window, a
-restart is not a remote possibility, it is the expected case. The record is
+this bot restarted six times in four days -- inside the narrow window this
+section's own history describes below, a restart is not a remote
+possibility, it is the expected case. The record is
 keyed on the Eastern trading date, which is the deterministic natural key, so a
 retried cycle cannot write a second row. A file that exists but cannot be parsed
 is treated as **already fired**: the bot does not know whether it holds a drive
@@ -122,13 +124,20 @@ decided by well under one bar of movement, and the entry price depends on which
 minute of the window the bot happened to be alive for. That is a property of the
 strategy, not a defect in it, and it is a further reason the position is capped.
 
-**Why the window is twelve minutes and not one.** Measured on a live start
-2026-09-08: the capability ladder begins at L0_HALTED and needs two consecutive
-confirmations, so the first three cycles of any process declare L0 and the
-engine does not call the proposer at all. At a 60-second cadence a restart
-therefore costs the first two or three minutes of whatever window it lands in.
-A single-instant trigger would be lost outright by that; twelve minutes is wide
-enough that the ordinary case survives it.
+**Why the window was not a single instant (audit 2026-11-07 section 3.3: this
+section described the window as fixed at "twelve minutes," which stopped being
+true once ``opening_drive_end_min`` moved to its current paper default of
+360.0 -- the live window today runs from minute 1 to minute 360 of the
+session, roughly 09:31-15:30 ET, not twelve minutes).** Measured on a live
+start 2026-09-08, when the window genuinely was ``opening_drive_first_entry_min``
+16.0 to ``opening_drive_end_min`` 28.0 (09:46-09:58, twelve minutes): the
+capability ladder begins at L0_HALTED and needs two consecutive confirmations,
+so the first three cycles of any process declare L0 and the engine does not
+call the proposer at all. At a 60-second cadence a restart therefore costs the
+first two or three minutes of whatever window it lands in. A single-instant
+trigger would be lost outright by that -- the reason a window exists at all --
+whatever its current width, which is a separate, later decision (DRIVE-TRIGGER
+and the widenings since) not revisited here.
 
 **What is deliberately not claimed.** Nothing here predicts profit. The exit is
 the existing ``should_exit`` ladder, unchanged, which on this universe closes on
@@ -154,6 +163,8 @@ from pathlib import Path
 
 from tbot.compute.drive_next_best import drive_rich_band
 from tbot.compute.indicators import ema, macd, rsi
+from tbot.compute.macd_rsi import ADX_PERIOD
+from tbot.compute.macd_rsi import adx as _adx
 from tbot.compute.regime import MAX_MISSED_BARS, MIN_BARS
 from tbot.compute.volatility import FAIR_BAND, Richness, VolReading
 from tbot.config import CHART_GATE_MODES, CHART_GATE_RANGES, DEFAULTS, PROD
@@ -230,6 +241,7 @@ __all__ = [
     "RULE_OF",
     "STAGES",
     "STRATEGY",
+    "TREND_ENABLED_KEY",
     "ArmCandidate",
     "ArmPick",
     "ArmResult",
@@ -240,6 +252,7 @@ __all__ = [
     "DriveReading",
     "FunnelStage",
     "OpeningDriveLog",
+    "TrendStrengthReading",
     "arm_picks",
     "book_captured_at",
     "book_refusal",
@@ -254,6 +267,7 @@ __all__ = [
     "rank_like_the_drive",
     "read_drive",
     "select_contract",
+    "trend_strength_reading",
 ]
 
 STRATEGY = "opening_drive"
@@ -318,6 +332,9 @@ DIRECTIONAL_KEY = "drive_refire_directional"
 _RSI_CEILING_KEY = "chart_gate_rsi_ceiling"
 _RSI_FLOOR_KEY = "chart_gate_rsi_floor"
 _EMA_PERIOD_KEY = "chart_gate_ema_period"
+TREND_ENABLED_KEY = "trend_strength_enabled"
+"""TREND-STRENGTH (29 Oct 2026): the record-only ADX(14) reading's own switch. Gates no fire and
+chooses no direction -- see :func:`trend_strength_reading`."""
 
 CHART_INTERVAL = "5m"
 CHART_BAR_S = 300.0
@@ -654,6 +671,84 @@ def chart_agreement(series: BarSeries | None, direction: str, *, now: dt.datetim
         state=CHART_VETO, why=f"{lead} ({read}): " + "; ".join(said), **numbers)
 
 
+# ----------------------------------------------------------------------- trend strength (record only)
+@dataclass(frozen=True, slots=True)
+class TrendStrengthReading:
+    """ADX(14), off the SAME five-minute bars the chart gate just read -- record-only.
+
+    TREND-STRENGTH (29 Oct 2026, docs/audit/research/integration-design-volume-adx-2026-10-29.md):
+    the operator's own standing rule (CLAUDE.md section 3) applies here as much as anywhere --
+    this reading gates no fire and chooses no direction. It exists only so a future pre-registered
+    test can ask whether a flat, range-bound day distinguishes a drive fire worth taking from one
+    that is not; nothing live reads this field as of 29 Oct 2026. A prior test (ledger row M1)
+    found ADX added nothing to a DIFFERENT, extreme-value-triggered rule, because that rule rarely
+    fires on a flat day to begin with; the opening drive fires on a bare percentage move with no
+    such built-in overlap, which is why this is recorded rather than assumed either way.
+    """
+
+    adx: float
+    period: int
+    bars: int
+    newest_ts: dt.datetime
+
+    def describe(self) -> str:
+        return f"ADX({self.period})={self.adx:.1f} off {self.bars} closed five-minute bars"
+
+
+def trend_strength_reading(series: BarSeries | None, *, now: dt.datetime,
+                           config: dict) -> TrendStrengthReading | None:
+    """ADX(14) off the closed, regular-session five-minute bars, or ``None`` when it cannot be
+    read -- never a number invented to fill a gap.
+
+    Deliberately mirrors :func:`chart_agreement`'s own validation (closed bars, regular session,
+    not past :data:`MAX_MISSED_BARS`), so the two readings describe the same window -- but reads
+    RAW high/low/close, never :func:`BarSeries.gap_adjusted`'s adjusted closes: Wilder's ADX is a
+    true-range (high-low) construction, and gap adjustment exists for MACD/RSI's recursive price
+    LEVELS, which this is not. ``None`` when :data:`TREND_ENABLED_KEY` is off, the series is
+    missing, too short for ``2 * ADX_PERIOD`` bars, stale, holed, out of order, carries a naive
+    timestamp, or any bar's high/low/close is not a finite, sane number -- the same "unknown is
+    not zero" discipline every other reading in this module holds to.
+
+    Raises ``ValueError`` on a naive ``now``, matching :func:`chart_agreement`'s own contract:
+    both are called from :func:`read_drive`, which has already refused a naive clock before
+    either is reached, so this is a programmer-error guard, not a data-missing case.
+    """
+    if now.tzinfo is None:
+        raise ValueError("timestamp must be timezone-aware")
+    if config.get(TREND_ENABLED_KEY, True) is not True:
+        return None
+    if series is None or not getattr(series, "bars", None):
+        return None
+    bars = list(series.bars)
+    if any(getattr(b.ts, "tzinfo", None) is None for b in bars):
+        return None
+    if series.interval_s() != CHART_BAR_S:
+        return None
+    if any(b.ts <= a.ts for a, b in itertools.pairwise(bars)):
+        return None
+    regular = series.regular_session().closed_only(now)
+    if not regular.bars:
+        return None
+    missed = regular.missed_bars(now)
+    if missed > MAX_MISSED_BARS:
+        return None
+    usable = regular.bars
+    if len(usable) < 2 * ADX_PERIOD:
+        return None
+    if any(not (math.isfinite(b.high) and math.isfinite(b.low) and math.isfinite(b.close))
+           or b.high < b.low or b.close <= 0 for b in usable):
+        return None
+    highs = [b.high for b in usable]
+    lows = [b.low for b in usable]
+    closes = [b.close for b in usable]
+    values = _adx(highs, lows, closes, ADX_PERIOD)
+    latest = values[-1] if values else None
+    if latest is None or not math.isfinite(latest):
+        return None
+    return TrendStrengthReading(adx=float(latest), period=ADX_PERIOD, bars=len(usable),
+                                newest_ts=usable[-1].ts)
+
+
 @dataclass(frozen=True, slots=True)
 class DriveReading:
     """What the clock and the tape said this cycle, and why it did or did not fire."""
@@ -679,6 +774,10 @@ class DriveReading:
     was off or the move did not clear the threshold so the chart was never asked. Carried on the
     reading so ``state.opening_drive`` and the order's meta hold the numbers, not only the words
     in ``why``."""
+    trend: TrendStrengthReading | None = None
+    """ADX(14) off the same five-minute bars (TREND-STRENGTH, record-only, 29 Oct 2026), or
+    ``None`` under the same conditions ``chart`` is -- computed alongside it, from the same
+    series, and read by nothing live. See :func:`trend_strength_reading`."""
 
     def describe(self) -> str:
         if self.move is None:
@@ -1000,8 +1099,33 @@ def _budget_share(config: dict) -> float:
     return min(1.0, float(config.get(BUDGET_SHARE_KEY, DEFAULT_BUDGET_SHARE)))
 
 
-def lab_budget(config: dict) -> float:
+def _sizing_capital(config: dict, float_in_force: float | None) -> float:
+    """The capital the drive's declared desk cap is taken of: the larger of the configured
+    ``capital`` and the float in force.
+
+    **Never lower than the configured capital**, and a float that is not a finite positive number
+    is no float: a drawn-down book is the live cap's business (``affordable_cap``, R2's own number,
+    which :func:`drive_budget` takes the smaller of), not a second, lower declared budget. FRIDAY-
+    MODE item 4 (19 Oct 2026): the drive and MACD/RSI sized from the CONFIGURED capital, so a
+    deposit that put R2's cap at $1,500 left their budget at 0.40 x $1,000 = $400
+    (``test_a_deposit_raised_r2s_cap_and_left_the_drives_budget_at_the_declared_float``).
+    """
+    capital = float(config["capital"])
+    if (float_in_force is not None and not isinstance(float_in_force, bool)
+            and isinstance(float_in_force, (int, float)) and math.isfinite(float_in_force)
+            and float_in_force > capital):
+        return float(float_in_force)
+    return capital
+
+
+def lab_budget(config: dict, float_in_force: float | None = None) -> float:
     """The most the drive may spend on one contract.
+
+    ``float_in_force`` is the mandate the book is running on (``Portfolio.float_amount``: the
+    configured capital plus the capital ledger's events). Given, the declared desk cap is taken of
+    the larger of it and ``capital`` (:func:`_sizing_capital`); ``None`` is the declared capital
+    alone, byte for byte what this returned before the argument existed. The live call sites pass it
+    (FRIDAY-MODE item 4); research tools that replay a recorded day do not, on purpose.
 
     ``opening_drive_budget_share`` of the desk's per-contract cap: **100% by
     default** (operator-approved 2026-09-30), so $250 on the declared $1,000
@@ -1013,12 +1137,13 @@ def lab_budget(config: dict) -> float:
     loosened.** R2 still refuses any order above 25% of the float, and
     :func:`_budget_share` never lets the share exceed 1.0.
     """
-    desk = min(float(config["capital"]) * float(config["max_position_fraction"]),
+    desk = min(_sizing_capital(config, float_in_force) * float(config["max_position_fraction"]),
                float(config.get("max_cost_per_contract", 1e9)))
     return desk * _budget_share(config)
 
 
-def drive_budget(config: dict, live_cap: float | None = None) -> float:
+def drive_budget(config: dict, live_cap: float | None = None,
+                 float_in_force: float | None = None) -> float:
     """The drive's budget against what THIS account can pay: the same share.
 
     ``live_cap`` is the desk's per-contract cap measured on live float equity
@@ -1042,7 +1167,7 @@ def drive_budget(config: dict, live_cap: float | None = None) -> float:
     less, and nothing is strictly less than NaN. At the declared float the two
     agree and this is ``lab_budget`` exactly.
     """
-    lab = lab_budget(config)
+    lab = lab_budget(config, float_in_force)
     if live_cap is None:
         return lab
     return min(lab, float(live_cap) * _budget_share(config))
@@ -1242,11 +1367,12 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     def no(why: str, *, in_window: bool = False, move: float | None = None,
            session_open: float | None = None, last: float | None = None,
            bar_age_s: float | None = None,
-           verdict: ChartVerdict | None = None) -> DriveReading:
+           verdict: ChartVerdict | None = None,
+           trend: TrendStrengthReading | None = None) -> DriveReading:
         return DriveReading(at=local, fires=False, in_window=in_window,
                             direction="none", move=move,
                             session_open=session_open, last=last, why=why,
-                            bar_age_s=bar_age_s, chart=verdict)
+                            bar_age_s=bar_age_s, chart=verdict, trend=trend)
 
     # Read off `config`, which `load_config`/`enforce_profile` set from the
     # environment on every construction -- never passed in, so no caller can
@@ -1341,6 +1467,7 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     # move, the old thirty otherwise. Off, none of this runs and the path below is the one
     # that has always run (`test_a_decision_changed_when_the_chart_gate_was_added`).
     verdict: ChartVerdict | None = None
+    trend: TrendStrengthReading | None = None
     refire_gap: float | None = None
     refire_change: float | None = None
     gate_mode = chart_gate_mode(config)
@@ -1352,6 +1479,12 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
             verdict = chart_agreement(
                 asked.series, "up" if move > 0 else "down", now=now, config=config,
                 source=asked.source or source, missing=asked.missing, mode=gate_mode)
+            # TREND-STRENGTH (record-only, 29 Oct 2026): the same chart input, read for one more
+            # number alongside the verdict -- gates no fire and chooses no direction. Computed
+            # only when the chart gate itself is on and the move has cleared, because it reuses
+            # `asked.series` the chart gate already fetched; a deliberate reuse, not a hidden
+            # coupling to the chart gate's own switch (see TREND_ENABLED_KEY's own docstring).
+            trend = trend_strength_reading(asked.series, now=now, config=config)
             if verdict.passed:
                 # Never LONGER than the gap and the change the drive already needed: the gate
                 # shortens a wait for a chart that agrees, it does not lengthen one.
@@ -1375,7 +1508,7 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
             directional=config.get(DIRECTIONAL_KEY, False) is True)
         if blocked is not None:
             return no(blocked, in_window=True, move=move, session_open=open_px,
-                      last=last, bar_age_s=bar_age, verdict=verdict)
+                      last=last, bar_age_s=bar_age, verdict=verdict, trend=trend)
     threshold = _trigger(config)
     if abs(move) + _MOVE_EPS < threshold:
         return no(f"{move:+.2%} is inside the +/-{threshold:.2%} threshold",
@@ -1387,7 +1520,7 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     # removes it, and in `record` mode it does not even do that.
     if verdict is not None and not verdict.passed and verdict.enforced:
         return no(verdict.why, in_window=True, move=move, session_open=open_px,
-                  last=last, bar_age_s=bar_age, verdict=verdict)
+                  last=last, bar_age_s=bar_age, verdict=verdict, trend=trend)
 
     direction = "up" if move > 0 else "down"
     why = (f"{move:+.2%} from the {open_px:.2f} open clears "
@@ -1398,19 +1531,38 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     return DriveReading(
         at=local, fires=True, in_window=True, direction=direction, move=move,
         session_open=open_px, last=last, bar_age_s=bar_age, why=why, chart=verdict,
+        trend=trend,
     )
+
+
+def _is_unmeasured(vols: dict[dt.date, VolReading] | None, expiry: dt.date) -> bool:
+    """Is there a surface, and does it hold NO reading for this expiry?
+
+    ``vols`` is ``None`` when the caller supplied no surface at all (a replay or a research
+    tool, which ask for no volatility judgement); that is not unmeasured. A mapping, ``{}``
+    included, is the live cycle's surface: an expiry missing from it was not measured.
+
+    **Unknown is not zero** (CLAUDE.md section 2). Until FRIDAY-MODE (19 Oct 2026) the
+    answer to "is this expiry rich" for an expiry with no reading was No, so an expiry past
+    the surface's 45-day window passed the skip *because nobody had measured it*, not because
+    it was fair (``test_an_expiry_past_45_days_had_no_volatility_reading_and_passed_as_not_rich``).
+    The surface is now read to the traded window (``volatility.reading_dte``), so the readings
+    exist; the expiry that still has none is refused, by name.
+    """
+    return vols is not None and expiry not in vols
 
 
 def _is_rich(vols: dict[dt.date, VolReading] | None, expiry: dt.date,
              band: float = FAIR_BAND) -> bool:
     """Does the surface say this expiry is priced above how the stock moves?
 
-    ``False`` for an expiry with no reading, and that is the same answer
-    :attr:`VolReading.buyer_factor` gives: ``UNKNOWN`` returns the neutral 1.0
-    "because an absent reading is not evidence against the trade". Refusing on
-    an absent reading would stop this strategy on every session the surface is
-    thin -- which is a property of the book, not a measurement of the option --
-    and the whole point of a clock-fired path is that it fires on a clock.
+    ``False`` for an expiry with no reading: this function answers only "is a measured expiry
+    rich", and :attr:`VolReading.buyer_factor` answers an ``UNKNOWN`` reading the same way (the
+    neutral 1.0, "because an absent reading is not evidence against the trade"). **Whether an
+    expiry with no reading may be bought is not decided here.** It used to be, by this False,
+    and a far expiry passed unmeasured; :func:`_is_unmeasured` and :meth:`DriveFilter.not_rich`
+    now refuse it by name. A reading that exists but has no realised baseline is still UNKNOWN
+    richness and is still not refused: that is a missing baseline, not a missing expiry.
 
     ``band`` is the drive's own line (:func:`tbot.compute.drive_next_best.drive_rich_band`,
     DRIVE-NEXT-BEST): the premium, in fractions of volatility, above which THIS path skips an
@@ -1673,8 +1825,13 @@ class DriveFilter:
               vols: dict[dt.date, VolReading] | None, budget: float | None,
               offered: Callable[[OptionQuote], float | None] | None,
               held: Collection[str] | None = None,
-              cooled_off: Mapping[str, object] | None = None) -> DriveFilter:
+              cooled_off: Mapping[str, object] | None = None,
+              float_in_force: float | None = None) -> DriveFilter:
         """The constants of one selection. ``reading`` must be a firing reading.
+
+        ``float_in_force`` (FRIDAY-MODE item 4) is the book's mandate, handed to
+        :func:`lab_budget` so the budget the caller computed with it
+        (:func:`drive_budget`) is not clamped back to the declared capital here.
 
         ``cooled_off`` is the engine's ``{occ: CoolOff}`` for this cycle; ``None`` and empty are
         the selection as before the argument existed.
@@ -1687,8 +1844,8 @@ class DriveFilter:
         # `lab_budget` FIRST: `min` keeps its first argument unless a later one is
         # strictly less, so a NaN from a broken equity read falls back to the lab
         # budget rather than admitting every ask (`ask * 100 > nan` is False).
-        budget = (lab_budget(config) if budget is None
-                  else min(lab_budget(config), float(budget)))
+        budget = (lab_budget(config, float_in_force) if budget is None
+                  else min(lab_budget(config, float_in_force), float(budget)))
 
         # The decay ceiling the desk path already enforces, derived from the exit
         # ladder rather than chosen: a position held the full `max_hold_hours`
@@ -1739,6 +1896,9 @@ class DriveFilter:
         return MIN_DTE <= (q.expiry - self.asof).days <= self.max_dte
 
     def not_rich(self, q: OptionQuote) -> bool:
+        # An expiry the surface has no reading for is refused, by name (FRIDAY-MODE item 6).
+        if _is_unmeasured(self.vols, q.expiry):
+            return False
         # The drive's own band, NOT the shared FAIR_BAND the desk and the page read: at its
         # default the two are the same number and this is `richness is RICH` exactly.
         return not _is_rich(self.vols, q.expiry, self.rich_band)
@@ -1903,8 +2063,13 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
                     offered: Callable[[OptionQuote], float | None] | None = None,
                     held: Collection[str] | None = None,
                     cooled_off: Mapping[str, object] | None = None,
+                    float_in_force: float | None = None,
                     ) -> OptionQuote | None:
     """The one contract the lab may buy on this drive, or ``None``.
+
+    ``float_in_force`` (FRIDAY-MODE item 4) is the book's mandate; see :func:`lab_budget`. The
+    funnel and the arms take the same argument, so the sentence the operator reads is the
+    decision's own arithmetic. ``None`` is the declared capital, as before.
 
     ``held`` (DRIVE-NEXT-BEST) is the OCC symbols the book already holds. A held contract is
     not a candidate for a second lot: it is removed from the candidate set before the highest
@@ -2033,7 +2198,8 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
         log.info("opening drive: no contract selected, %s", stale)
         return None
     flt = DriveFilter.build(reading, asof=asof, config=config, vols=vols,
-                            budget=budget, offered=offered, held=held, cooled_off=cooled_off)
+                            budget=budget, offered=offered, held=held, cooled_off=cooled_off,
+                            float_in_force=float_in_force)
 
     affordable: dict[dt.date, list[OptionQuote]] = {}
     for q in snapshot.quotes:
@@ -2275,14 +2441,24 @@ def _nearest_miss(flt: DriveFilter, stage: str, group: list[OptionQuote]) -> str
         rated = [(flt.vols[q.expiry].premium, q.expiry) for q in group
                  if flt.vols and q.expiry in flt.vols
                  and _finite(flt.vols[q.expiry].premium)]
+        # An expiry the surface has NO reading for is refused by this stage too (FRIDAY-MODE
+        # item 6), and it is said by name and apart from the rich ones: "no volatility reading
+        # for 18 Dec" is a thin surface, not a price over the band, and the operator must be able
+        # to tell the two apart.
+        unmeasured = sorted({q.expiry for q in group if _is_unmeasured(flt.vols, q.expiry)})
+        unread = (f"no volatility reading for "
+                  f"{', '.join(f'{e:%d %b}' for e in unmeasured[:3])}"
+                  + (f" and {len(unmeasured) - 3} more" if len(unmeasured) > 3 else "")
+                  if unmeasured else None)
         if not rated:
-            return None
+            return unread
         premium, expiry = min(rated, key=lambda t: (t[0], t[1]))
         expiries = {e for _, e in rated}
         band = f"{flt.rich_band * 100:g}"
         head = "least rich: " if len(expiries) > 1 else ""
-        return (f"{head}{expiry:%d %b} is +{premium * 100:.1f} pts over realised, "
-                f"the band is +{band}")
+        sentence = (f"{head}{expiry:%d %b} is +{premium * 100:.1f} pts over realised, "
+                    f"the band is +{band}")
+        return f"{sentence}; {unread}" if unread else sentence
     if stage == "held":
         occs = sorted({q.occ_symbol for q in group})
         if not occs:
@@ -2417,6 +2593,7 @@ def drive_funnel(snapshot: ChainSnapshot, reading: DriveReading, *,
                  offered: Callable[[OptionQuote], float | None] | None = None,
                  held: Collection[str] | None = None,
                  cooled_off: Mapping[str, object] | None = None,
+                 float_in_force: float | None = None,
                  ) -> DriveFunnel | None:
     """Why :func:`select_contract` found nothing on this book: its own stages, counted.
 
@@ -2439,7 +2616,8 @@ def drive_funnel(snapshot: ChainSnapshot, reading: DriveReading, *,
     if book_refusal(snapshot, reading) is not None:
         return None
     flt = DriveFilter.build(reading, asof=asof, config=config, vols=vols,
-                            budget=budget, offered=offered, held=held, cooled_off=cooled_off)
+                            budget=budget, offered=offered, held=held, cooled_off=cooled_off,
+                            float_in_force=float_in_force)
 
     removed: dict[str, list[OptionQuote]] = {s: [] for s in STAGES}
     alone: dict[str, list[OptionQuote]] = {s: [] for s in STAGES}
@@ -2556,7 +2734,8 @@ def arm_picks(snapshot: ChainSnapshot, reading: DriveReading, *, asof: dt.date, 
               budget: float | None = None,
               priced: Callable[[OptionQuote], float | None] | None = None,
               held: Collection[str] | None = None,
-              cooled_off: Mapping[str, object] | None = None) -> ArmResult | None:
+              cooled_off: Mapping[str, object] | None = None,
+              float_in_force: float | None = None) -> ArmResult | None:
     """The contract each arm would take on this book, with the cost gate, the spread rule and
     the rich-expiry skip LIFTED and every other stage kept.
 
@@ -2581,7 +2760,8 @@ def arm_picks(snapshot: ChainSnapshot, reading: DriveReading, *, asof: dt.date, 
     if book_refusal(snapshot, reading) is not None:
         return None
     flt = DriveFilter.build(reading, asof=asof, config=config, vols=vols, budget=budget,
-                            offered=priced, held=held, cooled_off=cooled_off)
+                            offered=priced, held=held, cooled_off=cooled_off,
+                            float_in_force=float_in_force)
     spread_lifted = {**config, "max_spread_fraction": math.inf}
     found: list[ArmCandidate] = []
     unpriced = unreadable = 0

@@ -185,7 +185,7 @@ def test_the_watch_took_the_scan_s_request_budget(tmp_path: Path):
 
     The scan's request count, cycle by cycle, must be EXACTLY what it was with no watch, the
     shared window must never pass the cap, and the watch's own share must be the arithmetic
-    ``min(12, 48 - K - 8)`` of the scan's own count.
+    ``min(12, 60 - K - 8)`` of the scan's own count.
     """
     for name, shape in (("tight", TIGHT), ("roomy", ROOMY)):
         base = _run(tmp_path / f"{name}-base", shape, watch=False)
@@ -201,20 +201,28 @@ def test_the_watch_took_the_scan_s_request_budget(tmp_path: Path):
                 f"{name}: {r.watch_in_window} watch requests in a window against a share of "
                 f"{r.share} (scan K={r.k_last})")
             # THE headline rule, written out here and not read from the code under test:
-            # share = max(0, min(12, 48 - K - 8)) for the K the scan itself asked.
+            # share = max(0, min(12, 60 - K - 8)) for the K the scan itself asked.
             assert r.k_last is not None
-            assert r.share == max(0, min(12, 48 - r.k_last - 8)), (
+            assert r.share == max(0, min(12, 60 - r.k_last - 8)), (
                 f"{name}: share {r.share} for a scan of {r.k_last} (want "
-                f"{max(0, min(12, 48 - r.k_last - 8))})")
+                f"{max(0, min(12, 60 - r.k_last - 8))})")
 
-    # The documented table, at the shipped numbers (ceiling 12, cap 48, reserve 8): the share
-    # follows the scan's own count down to nothing. 41 and up is zero by THIS rule, not only by
+    # The documented table, at the shipped numbers (ceiling 12, cap 60, reserve 8): the share
+    # follows the scan's own count down to nothing. 52 and up is zero by THIS rule, not only by
     # the shared window's.
-    for k, want in ((21, 12), (27, 12), (29, 11), (34, 6), (41, 0), (44, 0), (48, 0)):
-        assert watch_share(k, 12, 48, 8) == want, (k, want, watch_share(k, 12, 48, 8))
-    assert watch_share(10, 12, 48, 8) == 12, "the ceiling is the watch's own"
-    assert watch_share(10, 6, 48, 8) == 6
-    assert watch_share(40, 12, 48, 0) == 8, "the reserve is part of the share"
+    # share = max(0, min(12, 60 - k - 8)) = max(0, min(12, 52 - k)):
+    #   21 -> min(12, 31) = 12   27 -> min(12, 25) = 12   29 -> min(12, 23) = 12
+    #   34 -> min(12, 18) = 12   41 -> min(12, 11) = 11   44 -> min(12, 8) = 8
+    #   48 -> min(12, 4) = 4
+    for k, want in ((21, 12), (27, 12), (29, 12), (34, 12), (41, 11), (44, 8), (48, 4)):
+        assert watch_share(k, 12, 60, 8) == want, (k, want, watch_share(k, 12, 60, 8))
+    assert watch_share(10, 12, 60, 8) == 12, "the ceiling is the watch's own"
+    assert watch_share(10, 6, 60, 8) == 6
+    # At K=40 the ceiling alone now binds under cap=60 (60-40-0=20 and 60-40-8=12 both clamp to
+    # 12), so that K no longer isolates the reserve term. Shifted by the same +12 the cap moved
+    # by, so the cap-minus-reserve term binds instead of the ceiling, exactly as it did at K=40
+    # under cap=48: share = max(0, min(12, 60 - 52 - 0)) = max(0, min(12, 8)) = 8.
+    assert watch_share(52, 12, 60, 0) == 8, "the reserve is part of the share"
     # The scan is what sets it, on a real run: the roomy book's scan asks 21 and leaves the whole
     # ceiling; every share the tight book's scan leaves is the formula's (checked per result
     # above), and in steady state it is nothing.
@@ -230,10 +238,16 @@ def test_the_watch_took_the_scan_s_request_budget(tmp_path: Path):
     assert _max_in_any_window(stock_at) <= 12, (
         f"{_max_in_any_window(stock_at)} stock prints in a minute against a ceiling of 12")
 
-    # The tight scan (41 of 48) leaves the watch NOTHING in steady state, and it says why.
+    # The tight scan settles at K=41 in steady state (unchanged by the cap: the scan's own size is
+    # not rate-derived). Under cap=48 that zeroed the watch (48 - 41 - 8 < 0). Under cap=60 it no
+    # longer does: share = max(0, min(12, 60 - 41 - 8)) = 11, so the watch asks nearly every tick.
+    # NOTE: raising the cap 48->60 without rescaling the ceiling/reserve weakens the "a busy scan
+    # starves the watch to zero" protection this test used to prove outright; see the final
+    # report for the TIGHT-vs-ROOMY margin this leaves (11 against 12 -- barely distinguishable).
     steady = _run(tmp_path / "t2", TIGHT, cycles=6)["results"][-8:]
-    assert steady and all(r.option_requests == 0 and r.skipped for r in steady)
-    # The roomy scan (21 of 48) leaves it 12, and it uses them.
+    assert steady and all(r.k_last == 41 and r.share == 11 for r in steady)
+    assert all(r.option_requests in (0, 1) and r.watch_in_window <= r.share for r in steady)
+    # The roomy scan (21 of 60) leaves it the full ceiling, and it uses them.
     roomy = _run(tmp_path / "r2", ROOMY, cycles=6)
     assert len(roomy["reader"].watch_at) >= 30
     assert max(r.share for r in roomy["results"] if r.share is not None) == 12
@@ -241,22 +255,36 @@ def test_the_watch_took_the_scan_s_request_budget(tmp_path: Path):
 
 def test_the_watch_took_a_batch_from_a_scan_that_needed_all_forty_four(tmp_path: Path):
     """The verifier's M01 (the scan's own count ignored): behind a 90 s period the previous scan
-    has aged out of the window, so only the share term (``48 - K - 8`` is negative at K=44) stands
-    between the watch and the 44 requests the next scan is about to need. The scan must send
-    every one of them, every cycle, with the watch running, and the watch must send none."""
+    has aged out of the window, so only the share term stands between the watch and the 44
+    requests the next scan is about to need. The scan must send every one of them, every cycle,
+    with the watch running, whatever the watch's own share comes out to be.
+
+    FINDING (not a bug in this test, a consequence of the cap raise, flagged in the report): at
+    cap=48 the share term (``48 - K - 8``) was negative at K=44, so the watch sent none -- the
+    premise this test was written to pin ("the watch must send none beside the heaviest measured
+    scan"). At cap=60 the same term is ``max(0, min(12, 60 - 44 - 8)) = 8``, not zero: raising the
+    cap without rescaling the ceiling or the reserve means even BIG's K=44 now leaves the watch a
+    real share. What still holds, and is what this test now proves: the scan's own count is
+    untouched by the watch, the watch's share is exactly the formula's at every K, and the watch
+    never asks more than its own share -- so the shared window is still never over-spent.
+    """
     base = _run(tmp_path / "base", BIG, cycles=8, watch=False, period_s=90.0)
     full = _run(tmp_path / "watch", BIG, cycles=8, period_s=90.0)
     assert base["scan_counts"][-4:] == [44] * 4, base["scan_counts"]    # the premise: K = 44
     assert full["scan_counts"] == base["scan_counts"], (
         f"the watch took part of the scan's window: {full['scan_counts']}")
-    # Once the scan has asked 41 or more the watch has no share at all: the cold cycles (38, 43)
-    # leave it 2 and then 0, which is the rule working, so the premise is "from K >= 41 on".
+    # The scan's own count still sets the share exactly by the formula at every K it reaches.
     big = [r for r in full["results"] if r.k_last is not None and r.k_last >= 41]
     assert len(big) >= 30, "the premise: most of the gaps were behind a scan of 41 or more"
-    assert all(r.share == 0 and r.option_requests == 0 for r in big), (
-        "the watch asked beside a scan that wanted 44 of 48")
-    steady_from = 2 * 90.0
-    assert [t for t in full["reader"].watch_at if t >= steady_from] == []
+    assert all(r.share == watch_share(r.k_last, 12, SNAPSHOT_REQUESTS_PER_60S, 8) for r in big)
+    # At the steady K=44: share = max(0, min(12, 60 - 44 - 8)) = 8, not zero under the new cap.
+    steady = [r for r in big if r.k_last == 44]
+    assert steady and all(r.share == 8 for r in steady)
+    assert all(r.option_requests == 0 or r.watch_in_window <= 8 for r in steady), (
+        "the watch asked more than its own share beside a scan that wanted 44 of 60")
+    # The shared window itself -- scan and watch together -- is still never crossed.
+    seen = full["reader"].snapshot_at + full["reader"].watch_at
+    assert _max_in_any_window(seen) <= SNAPSHOT_REQUESTS_PER_60S
 
 
 def test_the_watch_read_tsla_every_tick_beside_a_ceiling_of_twelve(tmp_path: Path):
@@ -284,6 +312,47 @@ def test_the_warm_sweep_yielded_nothing_to_the_watch_while_a_lot_was_held(tmp_pa
     assert flat["scan_counts"] == [34], "a flat book lost its warm sweep"
     assert gone["builder"].last_cycle_stats["warm_asked"] == 0
     assert kept["builder"].last_cycle_stats["warm_asked"] == 120
+
+
+def test_the_warm_sweep_resumed_while_only_a_long_term_lot_was_held(tmp_path: Path):
+    """LONG-TERM-WARM (4 Nov 2026): ``warm_suspend_held_provider`` decides suspension
+    separately from ``held_provider``. app.py passes a set that excludes a long-term-only lot,
+    so the warm sweep -- and so long-term's own search for a second candidate -- keeps running
+    while nothing but a long-term lot is held, even though that lot still gets the unconditional
+    hot-tier guarantee `held_provider` gives every held position (CLAUDE.md "a contract already
+    owned must never go unquoted").
+
+    Before this fix the two providers did not exist separately: `warm_suspend_held` fell back to
+    the full `held` set, so a long-term-only lot suspended warm exactly like a short-dated one --
+    the regression tonight's hot-band narrowing (21 DTE) exposed, since long-term's own target
+    (28 DTE) now lives in the warm tier it would have been starved of.
+    """
+    rows, quotes = _book(**TIGHT)
+    held_syms = sorted(quotes)[100:103]
+
+    def _fetch_once(*, warm_suspend_held):
+        tl = Timeline()
+        reader = WatchReader(tl, quotes, rows)
+        builder = WebullChainBuilder(
+            reader, tmp_path / f"case-{len(warm_suspend_held)}", budget_s=600.0,
+            clock=tl, wall_clock=tl.wall,
+            rate_ledger_dir=tmp_path / f"case-{len(warm_suspend_held)}" / "rate",
+            held_provider=lambda: held_syms,
+            warm_suspend_held_provider=lambda: warm_suspend_held,
+            suspend_warm_while_held=True)
+        assert builder.fetch(tl.wall()) is not None, builder.last_refusal
+        return builder
+
+    # A long-term-only lot: app.py's provider excludes it, so warm_suspend_held is empty even
+    # though held_syms (the hot-tier guarantee) is not.
+    long_term_only = _fetch_once(warm_suspend_held=())
+    assert long_term_only.last_cycle_stats["warm_asked"] == 120, (
+        "a long-term-only lot suspended the warm sweep")
+
+    # A short-dated lot: app.py's provider keeps it, reproducing the pre-fix behaviour exactly.
+    short_dated = _fetch_once(warm_suspend_held=frozenset(held_syms))
+    assert short_dated.last_cycle_stats["warm_asked"] == 0, (
+        "a short-dated lot no longer suspended the warm sweep")
 
 
 def test_the_watch_spent_more_than_its_own_ceiling_beside_a_scan_that_left_room(tmp_path: Path):
@@ -378,9 +447,11 @@ def test_the_watch_spent_what_another_process_on_the_key_had_left_it(tmp_path: P
     reader = WatchReader(tl, quotes, rows)
     builder = _builder(tmp_path / "a", reader, tl, held, rate=shared)
     assert builder.fetch(tl.wall()) is not None            # K = 21: share would be 12
-    foreign = _RollingRequestLimiter(48, shared / "option_snapshot.json")
+    foreign = _RollingRequestLimiter(SNAPSHOT_REQUESTS_PER_60S, shared / "option_snapshot.json")
     tl.t = 3.0
-    for i in range(25):                                    # another process: 25 more in the window
+    # Enough foreign load to leave only 2 of the 60-request window free (as 25 left 2 of 48
+    # free): 60 - 21 (the real scan) - 37 = 2, under the 1 + reserve (9) the watch needs.
+    for i in range(37):                                    # another process: 37 more in the window
         foreign.record(tl.wall() + dt.timedelta(milliseconds=i))
     r = builder.refresh(held, tl.wall())
     assert r.option_requests == 0, "the watch spent the room another process had already used"
@@ -407,8 +478,9 @@ def test_one_short_scan_opened_the_door_to_the_watch(tmp_path: Path):
     assert full >= 34
     # A cycle where another process had spent most of the window: the scan asks only a few.
     tl.t = 3 * CYCLE_S + 1.0                               # the last real scan has aged out
-    foreign = _RollingRequestLimiter(48, shared / "option_snapshot.json")
-    for i in range(44):
+    foreign = _RollingRequestLimiter(SNAPSHOT_REQUESTS_PER_60S, shared / "option_snapshot.json")
+    # 56 of the 60-request window leaves 4 free (as 44 of 48 left 4 free before the cap raise).
+    for i in range(56):
         foreign.record(tl.wall() - dt.timedelta(milliseconds=500 - i))
     builder.fetch(tl.wall())
     assert 0 < builder._cycle_option_requests <= 5, builder._cycle_option_requests
@@ -438,8 +510,13 @@ def test_the_stock_print_spent_more_than_its_own_window(tmp_path: Path):
 # ===================================================== a refusal is not a wait
 def test_the_watch_waited_for_a_budget_that_was_spent(tmp_path: Path):
     """Honour a limit by not asking, never by waiting: a tick the rule refuses returns at once
-    with its reason, sends nothing, and the next tick tries."""
-    out = _run(tmp_path, TIGHT, cycles=5)
+    with its reason, sends nothing, and the next tick tries.
+
+    At the shipped 5 s tick the TIGHT book's own share (10 at its steady K=42 under cap=60, where
+    it was 0 under cap=48) is wide enough that the window rarely fills, so a 2 s tick is used here
+    to exhaust it within one rolling minute and hold the refusal for several ticks running --
+    the same "spent, not waited on" behaviour the 5 s cadence no longer forces into the open."""
+    out = _run(tmp_path, TIGHT, cycles=5, tick_s=2.0)
     refused = out["results"][-6:]
     assert refused and all(r.option_requests == 0 for r in refused)
     assert all("reserve" in r.skipped or "window" in r.skipped for r in refused)

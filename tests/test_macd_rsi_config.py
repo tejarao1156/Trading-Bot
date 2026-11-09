@@ -51,11 +51,15 @@ SRC = ROOT / "src" / "tbot"
 PROD = {"TBOT_PROFILE": "prod"}
 
 SWITCHES = ("macd_rsi_enabled", "macd_rsi_indicator_exit_enabled")
+# TIER-PROMOTION (5 Nov 2026): the strategy's own act/shadow mode, added to this prefix group
+# the same way `macd_rsi_enabled` was -- a text key, not a number, so it is excluded from
+# NUMERIC below exactly as the two SWITCHES booleans are.
+MODES = ("macd_rsi_mode",)
 # The record-only watcher's keys (MACD/RSI pages, docs/macd-rsi-pages.md) share the prefix and have
-# their own tests (tests/test_macd_rsi_watch_config.py); this file covers the strategy's twelve.
+# their own tests (tests/test_macd_rsi_watch_config.py); this file covers the strategy's thirteen.
 KEYS = sorted(k for k in DEFAULTS if k.startswith("macd_rsi_")
               and not k.startswith(("macd_rsi_watch_", "macd_rsi_spy_", "macd_rsi_qqq_")))
-NUMERIC = sorted(k for k in KEYS if not isinstance(DEFAULTS[k], bool))
+NUMERIC = sorted(k for k in KEYS if not isinstance(DEFAULTS[k], (bool, str)))
 INTEGERS = ("macd_rsi_max_fires_per_day", "macd_rsi_min_dte")
 """The two whole-number keys: an environment line for one of them is an integer, or it is refused
 loudly (``ConfigError``) like every other count in the configuration."""
@@ -82,15 +86,20 @@ def test_the_keys_this_change_declared_are_the_ones_the_tests_below_cover():
     assert sorted([
         "macd_rsi_adx_flat", "macd_rsi_cooloff_min", "macd_rsi_enabled",
         "macd_rsi_first_signal_min", "macd_rsi_indicator_exit_enabled", "macd_rsi_last_signal_min",
-        "macd_rsi_max_fires_per_day", "macd_rsi_min_dte", "macd_rsi_rsi_exit", "macd_rsi_rsi_high",
-        "macd_rsi_rsi_low", "macd_rsi_take_profit_dollars"]) == KEYS, KEYS
+        "macd_rsi_max_fires_per_day", "macd_rsi_min_dte", "macd_rsi_mode", "macd_rsi_rsi_exit",
+        "macd_rsi_rsi_high", "macd_rsi_rsi_low", "macd_rsi_take_profit_dollars"]) == KEYS, KEYS
     assert [k for k in KEYS if isinstance(DEFAULTS[k], bool)] == sorted(SWITCHES)
     assert all(DEFAULTS[k] is True for k in SWITCHES)
+    assert [k for k in KEYS if isinstance(DEFAULTS[k], str)] == sorted(MODES)
+    from tbot.config import PROPOSER_TIER_MODES
+    assert DEFAULTS["macd_rsi_mode"] in PROPOSER_TIER_MODES
     for key in INTEGERS:
         assert type(DEFAULTS[key]) is int, key
     for key in NUMERIC:
         if key not in INTEGERS:
             assert type(DEFAULTS[key]) is float, key
+    # FRIDAY-MODE (19 Oct 2026, "max 1 new trade per day") moved this to 1; the operator's 27 Oct
+    # 2026 decision reverted it back to 10 ("try multiple different strategies at a time").
     assert DEFAULTS["macd_rsi_max_fires_per_day"] == 10 and DEFAULTS["macd_rsi_min_dte"] == 5
 
 
@@ -223,7 +232,8 @@ def test_an_unreadable_macd_rsi_fire_count_loaded_ten_entries_not_zero(monkeypat
     * Unreadable, so 0 entries: -3 (negative), NaN, +inf, -inf (not finite), 2.5 (not whole),
       ``True`` and ``False`` (a bool is not a count), ``"10"`` and ``""`` (text), ``None``, a list.
     * Readable: 0 stays 0, 7 stays 7, 3.0 is 3, 15 stays 15, 16 and 10**9 are held at 15.
-    * The key absent from the mapping is NOT unreadable: it is the shipped ten.
+    * The key absent from the mapping is NOT unreadable: it is the shipped count (ten; FRIDAY-MODE
+      of 19 Oct 2026 moved it to one, the operator's 27 Oct 2026 decision moved it back).
     """
     key = "macd_rsi_max_fires_per_day"
     assert rule._FIRES_BOUND == BOUNDS[key][1] == 15, "the reader's ceiling and the row bound differ"

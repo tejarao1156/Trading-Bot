@@ -374,8 +374,8 @@ def test_the_macd_rsi_panel_had_no_reader_in_the_page(tmp_path):
     refresh = code.split("async function refresh(")[1].split("function paint(")[0]
     assert 'get("/api/macd_rsi")' in refresh and "D.mr=mr" in refresh
     paint = code.split("function paint(")[1]
-    assert 'dr("home","macdrsi",()=>renderMacdRsi(D.mr))' in paint
-    assert 'dr("home","macdrsi-rows",()=>renderMacdRsiRows(D.mr),"row")' in paint
+    assert 'dr("paper","macdrsi",()=>renderMacdRsi(D.mr))' in paint
+    assert 'dr("paper","macdrsi-rows",()=>renderMacdRsiRows(D.mr),"row")' in paint
     html = INDEX.read_text(encoding="utf-8")
     section = re.search(r'<section class="s12" id="macdrsi-sec">.*?</section>', html, re.S)
     assert section, "the panel's section is not on the page"

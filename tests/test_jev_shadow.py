@@ -13,7 +13,6 @@ import datetime as dt
 import importlib.util
 import json
 import logging
-import os
 import pathlib
 import sqlite3
 import sys
@@ -101,37 +100,38 @@ def test_the_sidecar_asked_without_a_key(tmp_path, monkeypatch, provider):
     rig = build_rig(tmp_path, monkeypatch, key=None)
     seed(rig, 3)
     report = rig.shadow.run_pass()
-    assert report.state == "NO_KEY" and "no llm.env" in report.reason
+    assert report.state == "NO_KEY" and "OPENROUTER_SHADOW_KEY" in report.reason
     assert provider.call_count == 0
     assert rig.board()["state"] == "NO_KEY", "no key: the sidecar idles and SAYS so"
     assert views(rig) == []
 
 
-@pytest.mark.parametrize("mode", [0o644, 0o640, 0o604])
-def test_a_shadow_key_in_a_readable_file_was_used(tmp_path, monkeypatch, provider, mode):
-    rig = build_rig(tmp_path, monkeypatch, mode=mode)
-    seed(rig, 2)
-    report = rig.shadow.run_pass()
-    assert report.state == "NO_KEY" and "mode 600" in report.reason
-    assert provider.call_count == 0
+def test_a_distinct_shadow_key_is_preferred_over_the_bots_own():
+    key, problem = load_key(environ={"OPENROUTER_SHADOW_KEY": "or-same-value-123456",
+                                     "OPENROUTER_API_KEY": "or-other"})
+    assert key == "or-same-value-123456" and problem == ""
 
 
-def test_the_shadow_key_was_the_bots_own_key(tmp_path):
-    path = tmp_path / "llm.env"
-    path.write_text("OPENROUTER_SHADOW_KEY=or-same-value-123456\n")
-    os.chmod(path, 0o600)
-    key, _, problem = load_key(path, environ={"OPENROUTER_API_KEY": "or-same-value-123456"})
-    assert key == "" and "bot's own key" in problem
-    key, secrets, problem = load_key(path, environ={"OPENROUTER_API_KEY": "or-other"})
-    assert key == "or-same-value-123456" and problem == "" and secrets == (key,)
+def test_the_sidecar_fell_back_to_the_bots_key_when_its_own_was_missing():
+    """Operator's own choice, 8 Nov 2026, made after hearing the tradeoff: no distinct
+    shadow key -> use the bot's own, never refuse."""
+    key, problem = load_key(environ={"OPENROUTER_API_KEY": "or-bots-key-123456",
+                                     "TYPESAFE_API_KEY": "ts-123456"})
+    assert key == "or-bots-key-123456" and problem == ""
 
 
-def test_the_sidecar_fell_back_to_the_bots_key_when_its_own_was_missing(tmp_path):
-    path = tmp_path / "llm.env"
-    path.write_text("OPENROUTER_API_KEY=or-bots-key-123456\nTYPESAFE_API_KEY=ts-123456\n")
-    os.chmod(path, 0o600)
-    key, _, problem = load_key(path, environ={"OPENROUTER_API_KEY": "or-bots-key-123456"})
-    assert key == "" and "OPENROUTER_SHADOW_KEY" in problem
+def test_the_sidecar_fell_back_to_the_bots_key_when_its_own_equalled_it():
+    """Same fallback, reached the other way: a shadow key IS set but it equals the
+    bot's own -- resolve_shadow_key refuses it exactly as before, and THIS function
+    still falls back to the bot's key rather than refusing outright."""
+    key, problem = load_key(environ={"OPENROUTER_SHADOW_KEY": "or-same-value-123456",
+                                     "OPENROUTER_API_KEY": "or-same-value-123456"})
+    assert key == "or-same-value-123456" and problem == ""
+
+
+def test_neither_key_present_is_refused():
+    key, problem = load_key(environ={})
+    assert key == "" and "OPENROUTER_SHADOW_KEY" in problem and "OPENROUTER_API_KEY" in problem
 
 
 def test_the_sidecar_read_a_dotenv_or_wrote_the_environment():
@@ -171,8 +171,6 @@ def test_the_key_was_printed_or_stored(tmp_path, monkeypatch, provider, caplog):
     haystack = "\n".join(r.getMessage() for r in caplog.records)
     assert KEY not in haystack and "or-test-shadow" not in haystack
     for path in rig.data_dir.iterdir():
-        if path.name == "llm.env":
-            continue
         assert KEY.encode() not in path.read_bytes(), f"{path.name} holds the key"
     for line in (rig.data_dir / "llm.sqlite3-wal",):
         if line.exists():

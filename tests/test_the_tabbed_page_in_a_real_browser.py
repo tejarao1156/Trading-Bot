@@ -19,8 +19,8 @@ from tests.ui7_support import position
 
 sync_api = pytest.importorskip("playwright.sync_api")
 
-TABS = ("home", "trades", "graphs", "news", "market", "mwtsla", "mwspy", "mwqqq", "learning",
-        "system")
+# UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05): twelve tabs down to two.
+TABS = ("paper", "shadow")
 
 
 @pytest.fixture(scope="module")
@@ -46,7 +46,7 @@ def routes_for_the_tabs(**over):
     return r
 
 
-def open_page(browser, width=1440, height=900, routes=None, tab="home", *, block_storage=False):
+def open_page(browser, width=1440, height=900, routes=None, tab="paper", *, block_storage=False):
     routes = routes if routes is not None else routes_for_the_tabs()
     page = browser.new_page(viewport={"width": width, "height": height})
     errors: list[str] = []
@@ -94,6 +94,13 @@ def test_each_tab_opens_alone_and_its_panels_render(browser, tab):
     on = page.evaluate("() => [...document.querySelectorAll('a.tab.on')].map(a => a.dataset.tab)")
     assert on == [tab]
     assert page.evaluate("() => document.querySelector('a.tab[aria-current=page]').dataset.tab") == tab
+    # UI-8 step 1 (2026-11-05): the strategy_space grid sits inside a <details> collapsed by
+    # default on purpose (the redesign plan's explicit "collapsed-by-default drill-down"); the
+    # trust strip's own <details> is open by default (CLAUDE.md section 7, stale data must stay
+    # visibly stale with no click needed). Force every <details> open before the per-panel
+    # visibility checks below, which are about content correctness, not the operator's default
+    # view.
+    page.evaluate("() => document.querySelectorAll('details').forEach(d => d.open = true)")
     where = page.evaluate("""() => { const o = {}; for (const el of document.querySelectorAll('[id]')) {
         const p = el.closest('.pane'); o[el.id] = p ? p.dataset.pane : 'header'; } return o; }""")
     checked = 0
@@ -107,32 +114,32 @@ def test_each_tab_opens_alone_and_its_panels_render(browser, tab):
             assert (el.inner_text() or "").strip(), f"{label} (#{eid}) is blank on {tab}"
         checked += 1
     assert checked > 0
-    if tab == "graphs":
-        figs = page.evaluate("""() => [...document.querySelectorAll('#pane-graphs figure.chart')].map(f => ({
+    if tab == "paper":
+        # Only two charts survive the ex-Graphs-tab cut (equity, TSLA intraday), folded in here
+        # at full size; the ex-Home minicharts trio is gone.
+        figs = page.evaluate("""() => [...document.querySelectorAll('#pane-paper figure.chart')].map(f => ({
             svg: !!f.querySelector('svg'), why: !!f.querySelector('.chempty'),
             asof: !!f.querySelector('.chasof')}))""")
-        assert len(figs) >= 8 and all(f["asof"] and (f["svg"] or f["why"]) for f in figs)
-        assert sum(f["svg"] for f in figs) >= 7
-    if tab == "home":
-        assert page.evaluate("() => document.querySelectorAll('#pane-home figure.chart svg').length") == 3
+        assert len(figs) == 2 and all(f["asof"] and (f["svg"] or f["why"]) for f in figs)
+        assert sum(f["svg"] for f in figs) >= 1
     page.close()
     assert not errors, errors
 
 
 def test_a_tab_link_did_not_survive_a_reload(browser):
     for blocked in (False, True):
-        page, errors, _ = open_page(browser, tab="news", block_storage=blocked)
-        assert visible_pane(page) == ["news"]
+        page, errors, _ = open_page(browser, tab="shadow", block_storage=blocked)
+        assert visible_pane(page) == ["shadow"]
         page.reload()
         page.wait_for_function(
             "() => /ET$/.test((document.getElementById('c-updated')||{}).textContent||'')", timeout=30_000)
-        assert visible_pane(page) == ["news"], f"the tab was lost on reload (storage blocked: {blocked})"
-        assert page.evaluate("() => window.location.hash") == "#news"
+        assert visible_pane(page) == ["shadow"], f"the tab was lost on reload (storage blocked: {blocked})"
+        assert page.evaluate("() => window.location.hash") == "#shadow"
         page.close()
         assert not errors, errors
-    # No hash at all: Home; and the page writes it into the URL so it can be linked.
+    # No hash at all: Paper Trading; and the page writes it into the URL so it can be linked.
     page, errors, _ = open_page(browser, tab=None, block_storage=True)
-    assert visible_pane(page) == ["home"] and page.evaluate("() => window.location.hash") == "#home"
+    assert visible_pane(page) == ["paper"] and page.evaluate("() => window.location.hash") == "#paper"
     page.close()
     assert not errors, errors
 
@@ -140,11 +147,11 @@ def test_a_tab_link_did_not_survive_a_reload(browser):
 def test_the_navigation_changed_more_than_visibility(browser):
     """Following a tab link sends nothing and changes nothing: no request, no
     figure moves, only which pane is showing."""
-    page, errors, requests = open_page(browser, tab="home")
+    page, errors, requests = open_page(browser, tab="paper")
     page.wait_for_function("() => refreshing === false")
     figs_before = page.evaluate("() => document.getElementById('home-today').innerHTML")
     start = len(requests)
-    for tab in (*TABS[1:], "home"):
+    for tab in (*TABS[1:], "paper"):
         page.click(f"a.tab[data-tab={tab}]")
         page.wait_for_timeout(120)
         assert visible_pane(page) == [tab]
@@ -211,13 +218,13 @@ def _rgb(css):
 def test_a_chart_was_unreadable_in_one_theme(browser):
     """In the page as it renders: chart text and marks read against their panel
     (WCAG 4.5:1 for text), measured from the computed colours."""
-    page, errors, _ = open_page(browser, tab="graphs")
+    page, errors, _ = open_page(browser, tab="paper")
     got = page.evaluate("""() => { const pick = (sel) => { const e = document.querySelector(sel);
         return e ? getComputedStyle(e) : null; };
       const panel = getComputedStyle(document.querySelector('#gr-equity-sec')).backgroundColor;
       const o = {panel};
-      for (const [k, sel] of Object.entries({tick: '#pane-graphs .ch-ytick', x: '#pane-graphs .ch-xtick',
-            asof: '#pane-graphs .chasof', empty: '#pane-graphs .chnote', last: '#pane-graphs .ch-vlabel'})) {
+      for (const [k, sel] of Object.entries({tick: '#pane-paper .ch-ytick', x: '#pane-paper .ch-xtick',
+            asof: '#pane-paper .chasof', empty: '#pane-paper .chnote', last: '#pane-paper .ch-vlabel'})) {
         const c = pick(sel); o[k] = c ? (c.fill && c.fill !== 'none' && sel.includes('.ch-') ? c.fill : c.color) : null; }
       return o; }""")
     panel = _rgb(got["panel"])

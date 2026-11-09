@@ -243,10 +243,15 @@ CLASSIFIED: dict[tuple[str, str], str] = {
     ("src/tbot/research/lab.py", "StrategyLab._run_exits"): EXIT,
     ("src/tbot/app.py", "_opening_drive_intents"): ENTRY,
     ("src/tbot/app.py", "_macd_rsi_intents"): ENTRY,
+    ("src/tbot/app.py", "_long_term_intents"): ENTRY,
+    ("src/tbot/app.py", "_strategy_space_exit_context"): EXIT,
+    ("src/tbot/strategy_space/live.py", "StrategySpaceRuntime._select"): ENTRY,
     ("src/tbot/app.py", "_make_proposer.propose"): ENTRY,
     ("src/tbot/compute/signal_desk.py", "_best_intent"): ENTRY,
     ("src/tbot/research/lab.py", "StrategyLab._run_entries"): ENTRY,
     ("scripts/measure_quote_overlay_effect.py", "_r9_refusals"): ENTRY,
+    ("src/tbot/learning/parameter_candidates.py",
+     "_resolve_long_term_candidates"): EXIT,
 }
 
 #: Functions that only an exit ladder calls. A site inside a function that calls

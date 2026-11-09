@@ -254,7 +254,7 @@ again only when its content differs from what was last sent. On the live ledger
 2026-09-23 that is 19 contracts, 49 fills and 10,096 refusals, so the refusals
 are re-read in full every 21 cycles and the rest every cycle."""
 
-STAGE_BUDGET_S = 15.0
+STAGE_BUDGET_S = 17.0
 """The most one mirror stage (``mirror_local``, then ``drain``) may spend.
 
 ``statement_timeout_s`` bounds one statement, and the stage is many: after a
@@ -266,11 +266,17 @@ deadline (25 s at the defaults). The budget was 12 s when the schema was 43
 statements (a whole reconnect took about 9.5 s at the slowest statement measured
 from here, 0.17 s). On 19 Oct 2026 the schema was about 100 statements: a healthy
 reconnect took 11.73 s, and two new tables (``host_gap``, ``macd_rsi_bar``) took it
-to 12.07 s, so a healthy mirror was deferred. 15 s gives about 2.9 s of room;
-``test_two_new_tables_pushed_a_healthy_reconnect_past_its_stage_budget`` fails
-when less than 1.0 s is left. Work left over resumes next cycle, from where it
-stopped, rather than starting again. Running out is counted
-(``stage_overruns``), not reported as an error: it is the bound working."""
+to 12.07 s, so a healthy mirror was deferred; the budget widened to 15 s, about
+2.9 s of room. By 8 Nov 2026 two more sibling learning-capture tables added 7-8
+Nov (both local-only, never row-mirrored, but ``apply_schema`` still applies
+every ``CREATE`` in the file on reconnect -- see ``schema.sql``'s own comments
+for their names) had used most of that room: a healthy reconnect measured
+14.28 s, leaving 0.72 s, under
+``test_two_new_tables_pushed_a_healthy_reconnect_past_its_stage_budget``'s 1.0 s
+floor. Widened to 17 s, about 2.7 s of room at that same measurement. Work left
+over resumes next cycle, from where it stopped, rather than starting again.
+Running out is counted (``stage_overruns``), not reported as an error: it is the
+bound working."""
 
 _IDENTITY: dict[str, tuple[str, ...]] = {
     "option_contract": ("occ_symbol",),
@@ -558,10 +564,205 @@ def load_dotenv(path: str | Path = ".env") -> int:
     return loaded
 
 
-# Column names that are reserved words in Postgres but not in SQLite. The
-# schema uses `right` for the option right, which Postgres parses as the RIGHT
-# join keyword unless quoted -- so it is quoted, everywhere, rather than renamed.
-_RESERVED = ("right", "end", "order", "user", "check", "window")
+POSTGRES_RESERVED = frozenset({
+    "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric", "both", "case",
+    "cast", "check", "collate", "column", "constraint", "create", "current_catalog", "current_date",
+    "current_role", "current_time", "current_timestamp", "current_user", "default", "deferrable",
+    "desc", "distinct", "do", "else", "end", "except", "false", "fetch", "for", "foreign", "from",
+    "grant", "group", "having", "in", "initially", "intersect", "into", "lateral", "leading",
+    "limit", "localtime", "localtimestamp", "not", "null", "offset", "on", "only", "or", "order",
+    "placing", "primary", "references", "returning", "select", "session_user", "some", "symmetric",
+    "system_user", "table", "then", "to", "trailing", "true", "union", "unique", "user", "using",
+    "variadic", "when", "where", "window", "with", "authorization", "binary", "collation",
+    "concurrently", "cross", "current_schema", "freeze", "full", "ilike", "inner", "is", "isnull",
+    "join", "left", "like", "natural", "notnull", "outer", "overlaps", "right", "similar",
+    "tablesample", "verbose",
+})
+"""Words Postgres will not take as a column name unless they are quoted. SQLite takes every one
+of them bare, and the local ledger is the primary store, so the column keeps its name and the
+mirror quotes it (the schema uses `right` for the option right, which Postgres reads as the
+RIGHT join keyword).
+
+From the PostgreSQL manual, appendix "SQL Key Words": the categories "reserved" and "reserved
+(can be function or type)". Written from the manual and checked only against the keyword table
+that ships with Pygments; NOT checked against a live server. Listing too many is harmless (a
+quoted lower-case name is the same name); listing too few is the defect this list exists for.
+It was six words until 19 Oct 2026."""
+
+_EXPRESSION_KEYWORDS = frozenset({
+    "all", "and", "any", "as", "asc", "cast", "check", "collate", "constraint", "create", "default",
+    "desc", "distinct", "else", "end", "false", "foreign", "from", "in", "is", "isnull", "like",
+    "ilike", "not", "notnull", "null", "on", "or", "primary", "references", "select", "some",
+    "table", "then", "to", "true", "unique", "using", "when", "where", "with",
+})
+"""Reserved words the DDL itself uses as keywords inside a CHECK or a WHERE. A column with one of
+these names is quoted where it is DEFINED and where it is LISTED, never inside an expression:
+there `end` may be the end of a CASE. The test suite fails if the real schema declares one."""
+
+_SQL_TOKEN = re.compile(
+    r"(?P<comment>--[^\n]*)"
+    r"|(?P<string>'(?:[^']|'')*')"
+    r'|(?P<ident>"(?:[^"]|"")*")'
+    r"|(?P<word>[A-Za-z_][A-Za-z0-9_$]*)"
+    r"|(?P<space>\s+)"
+    r"|(?P<other>.)", re.DOTALL)
+
+_NOT_A_COLUMN_LIST = frozenset({
+    "ALTER", "BEGIN", "COMMENT", "COMMIT", "DELETE", "DROP", "EXPLAIN", "GRANT", "INSERT",
+    "PRAGMA", "SELECT", "SET", "TRUNCATE", "UPDATE", "VACUUM", "WITH"})
+"""A statement that starts with one of these is left alone. Any other statement that is not a
+CREATE TABLE or a CREATE INDEX is read as a piece of a column list (a test hands the
+translator a single column line)."""
+
+
+def _quote_reserved(sql: str) -> str:
+    """Quote every column name that Postgres reserves, in every place the DDL names a column.
+
+    A walk over tokens, not a pattern over lines. The pattern this replaced quoted a reserved
+    word only when a type name or ``IN`` followed it, so ``right TEXT`` and ``CHECK (right IN
+    ...)`` were quoted and ``PRIMARY KEY (market_date, signal, right)`` was not. The places:
+
+    * the name that starts a column definition in a ``CREATE TABLE``;
+    * the column list of ``PRIMARY KEY``, ``UNIQUE`` and ``FOREIGN KEY``, and of ``REFERENCES
+      table (...)``, in the table body or inside a column definition;
+    * the column list of ``CREATE [UNIQUE] INDEX ... ON table (...)``;
+    * an expression (``CHECK (...)``, an index's ``WHERE``, an index on an expression): a bare
+      word that is a reserved column NAMED SOMEWHERE IN THE SCRIPT, is not followed by ``(``
+      (that is a function call: ``right(x, 1)``) and is not a keyword the DDL uses. A reserved
+      word that names no column (``CURRENT_USER``) is a keyword there, and stays as written.
+
+    Comments, strings and names already in quotes are never touched. A reserved name is folded
+    to lower case when it is quoted, because the mirror's INSERT quotes the name as the local
+    ledger spells it, and a quoted name keeps its case. Never raises: text it cannot read as
+    DDL comes back as it came in. The DDL forms the schema uses are covered; ``ALTER TABLE`` is
+    not (the mirror builds its own, quoted).
+    """
+    toks = [[m.lastgroup, m.group()] for m in _SQL_TOKEN.finditer(sql)]
+    sig = [i for i, t in enumerate(toks) if t[0] not in ("space", "comment")]
+    n = len(sig)
+
+    def text(p: int) -> str:
+        return toks[sig[p]][1] if 0 <= p < n else ""
+
+    def word(p: int) -> str:
+        return text(p).upper() if 0 <= p < n and toks[sig[p]][0] == "word" else ""
+
+    def close_of(p: int, stop: int) -> int:
+        """The position of the ``)`` that closes the ``(`` at ``p``; ``stop`` when it does not."""
+        depth = 0
+        for q in range(p, stop):
+            if text(q) == "(" and toks[sig[q]][0] == "other":
+                depth += 1
+            elif text(q) == ")" and toks[sig[q]][0] == "other":
+                depth -= 1
+                if depth == 0:
+                    return q
+        return stop
+
+    def split(a: int, b: int) -> list[tuple[int, int]]:
+        """``[a, b)`` cut at the commas that are not inside a bracket."""
+        out, start, depth = [], a, 0
+        for q in range(a, b):
+            if toks[sig[q]][0] != "other":
+                continue
+            if text(q) == "(":
+                depth += 1
+            elif text(q) == ")":
+                depth -= 1
+            elif text(q) == "," and depth == 0:
+                out.append((start, q))
+                start = q + 1
+        out.append((start, b))
+        return [(s, e) for s, e in out if e > s]
+
+    statements, start = [], 0
+    for q in range(n):
+        if toks[sig[q]][0] == "other" and text(q) == ";":
+            statements.append((start, q))
+            start = q + 1
+    statements.append((start, n))
+
+    def table_items(a: int, b: int) -> list[tuple[int, int]] | None:
+        lead = word(a)
+        if lead == "CREATE":
+            if "TABLE" not in {word(a + 1), word(a + 2)}:
+                return None
+            opened = next((q for q in range(a, b) if text(q) == "("), None)
+            if opened is None:
+                return []
+            return split(opened + 1, close_of(opened, b))
+        if lead in _NOT_A_COLUMN_LIST:
+            return None
+        return split(a, b)
+
+    def is_constraint(a: int, b: int) -> bool:
+        lead = word(a)
+        return ((lead in ("PRIMARY", "FOREIGN") and word(a + 1) == "KEY")
+                or (lead in ("CHECK", "UNIQUE") and a + 1 < b and text(a + 1) == "(")
+                or lead == "CONSTRAINT")
+
+    declared: set[str] = set()
+    for a, b in statements:
+        for ia, ib in table_items(a, b) or []:
+            if not is_constraint(ia, ib) and toks[sig[ia]][0] in ("word", "ident"):
+                declared.add(text(ia).strip('"').lower())
+    reserved_columns = declared & POSTGRES_RESERVED
+
+    def quote(p: int) -> None:
+        toks[sig[p]][:] = ["ident", '"' + text(p).lower() + '"']
+
+    def is_call(p: int, stop: int) -> bool:
+        return p + 1 < stop and text(p + 1) == "("
+
+    def quote_expression(a: int, b: int) -> None:
+        for q in range(a, b):
+            lw = text(q).lower()
+            if (toks[sig[q]][0] == "word" and lw in reserved_columns
+                    and lw not in _EXPRESSION_KEYWORDS and not is_call(q, b)):
+                quote(q)
+
+    def quote_columns(opened: int, stop: int) -> int:
+        """Quote the names in the bracket that opens at ``opened``; return where it closes."""
+        closed = close_of(opened, stop)
+        for ea, eb in split(opened + 1, closed):
+            if toks[sig[ea]][0] != "word" or is_call(ea, eb):
+                quote_expression(ea, eb)              # an index on an expression
+            elif text(ea).lower() in POSTGRES_RESERVED:
+                quote(ea)                             # a name; ASC, DESC, NULLS follow it
+        return closed
+
+    for a, b in statements:
+        items = table_items(a, b)
+        if items is not None:
+            for ia, ib in items:
+                if (not is_constraint(ia, ib) and toks[sig[ia]][0] == "word"
+                        and text(ia).lower() in POSTGRES_RESERVED):
+                    quote(ia)
+                for q in range(ia, ib):
+                    lead = word(q)
+                    if lead in ("PRIMARY", "FOREIGN") and word(q + 1) == "KEY" \
+                            and q + 2 < ib and text(q + 2) == "(":
+                        quote_columns(q + 2, ib)
+                    elif lead == "UNIQUE" and q + 1 < ib and text(q + 1) == "(":
+                        quote_columns(q + 1, ib)
+                    elif lead == "CHECK" and q + 1 < ib and text(q + 1) == "(":
+                        quote_expression(q + 1, close_of(q + 1, ib))
+                    elif lead == "REFERENCES":
+                        r = q + 2
+                        while r + 1 < ib and text(r) == ".":      # schema.table
+                            r += 2
+                        if r < ib and text(r) == "(":
+                            quote_columns(r, ib)
+            continue
+        if word(a) == "CREATE" and "INDEX" in {word(a + 1), word(a + 2)}:
+            on = next((q for q in range(a, b) if word(q) == "ON"), None)
+            opened = None if on is None else next(
+                (q for q in range(on + 1, b) if text(q) == "("), None)
+            if opened is not None:
+                closed = quote_columns(opened, b)
+                if word(closed + 1) == "WHERE":
+                    quote_expression(closed + 2, b)
+    return "".join(t[1] for t in toks)
 
 
 def to_postgres_schema(sqlite_sql: str) -> str:
@@ -582,7 +783,12 @@ def to_postgres_schema(sqlite_sql: str) -> str:
       the local store, and converting them to ``TIMESTAMPTZ`` here would make
       the mirror disagree with its source about what was recorded.
     * ``right`` is a reserved word in Postgres and an ordinary identifier in
-      SQLite.
+      SQLite. So are about ninety others (:data:`POSTGRES_RESERVED`). A column
+      with such a name is quoted wherever the DDL names it (:func:`_quote_reserved`);
+      it is never renamed, because the local ledger is the primary store. Quoting
+      it in one place and not another is a statement Postgres refuses: for five
+      days (14 to 19 Oct 2026) the opening-drive arm-session table was never
+      created in the mirror because its primary key listed ``right`` bare.
     """
     out = []
     for line in sqlite_sql.splitlines():
@@ -593,12 +799,14 @@ def to_postgres_schema(sqlite_sql: str) -> str:
         # Word-boundary so `spread_fraction REAL` is caught and a column named
         # `realised_pnl` is not.
         line = re.sub(r"\bREAL\b", "DOUBLE PRECISION", line)
-        for word in _RESERVED:
-            line = re.sub(rf"(?<![\"\w])({word})(?=\s+(TEXT|INTEGER|DOUBLE|"
-                          rf"BIGSERIAL|BOOLEAN|IN\b))", r'"\1"', line,
-                          flags=re.IGNORECASE)
         out.append(line)
-    return "\n".join(out)
+    script = "\n".join(out)
+    try:
+        return _quote_reserved(script)
+    except Exception:       # the boot path calls this: a raise here is a boot that never ends
+        log.exception("mirror schema: quoting reserved column names failed; the script is "
+                      "sent as translated, and Postgres will name the statement it refuses")
+        return script
 
 
 @dataclass

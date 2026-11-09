@@ -39,6 +39,7 @@ __all__ = [
     "DRIVE_TRIGGER_RANGES",
     "DRIVE_TRIGGER_ROLLBACK",
     "DYN_LITE_RANGES",
+    "EARNINGS_BLACKOUT_MODES",
     "ENTRY_DECAY_PROD_HOURS",
     "ENTRY_DECAY_RANGES",
     "ENTRY_DECAY_ROLLBACK",
@@ -51,6 +52,9 @@ __all__ = [
     "HELD_WATCH_MODES",
     "HELD_WATCH_RANGES",
     "HELD_WATCH_ROLLBACK",
+    "LONG_TERM_PINNED",
+    "LONG_TERM_RANGES",
+    "LONG_TERM_ROLLBACK",
     "MACD_RSI_PINNED",
     "MACD_RSI_RANGES",
     "MACD_RSI_ROLLBACK",
@@ -68,9 +72,18 @@ __all__ = [
     "PROD_HELD_WATCH",
     "PROD_PINNED",
     "PROFIT_TURN_ROLLBACK",
+    "PROPOSER_TIER_MODES",
     "QUICK_PROFIT_RANGES",
     "QUICK_PROFIT_ROLLBACK",
+    "R17_PINNED",
+    "R17_ROLLBACK",
     "REAL_MONEY_VENUES",
+    "SHADOW_AUTO_PROMOTION_PINNED",
+    "SHADOW_AUTO_PROMOTION_ROLLBACK",
+    "STRATEGY_SPACE_MODES",
+    "STRATEGY_SPACE_PINNED",
+    "STRATEGY_SPACE_RANGES",
+    "STRATEGY_SPACE_ROLLBACK",
     "TREND_MODES",
     "TREND_ROLLBACK",
     "ZERO_MEANS_TSLA_DIAL",
@@ -234,7 +247,14 @@ DEFAULTS: dict[str, Any] = {
     # $450 x 5% = $22.50 against a $25.00 friction budget: 11% of headroom,
     # which is the same ratio the $1,000 book had ($45 against $50). $500 would
     # make the two exactly equal, which is the contradiction itself.
-    "daily_trading_budget": 900.0,
+    # FRIDAY-MODE (the operator, 19 Oct 2026, paper money): 900 -> 1500, to match the per-contract
+    # cap below -- one $1,500 contract would otherwise exhaust a $900 day in R16 ("would spend
+    # $1,500 today, over the $900"), and a test fails if the budget is ever below the cap. One new
+    # trade a day (`max_trades_per_day` 1) means no more is needed, and the budget is the only
+    # dollar cap on a day's total, so it is NOT raised above the cap. A prod profile keeps 900
+    # (`PROD_CEILINGS`, from `PRE_FRIDAY`). A settings row of 900 outranks this value: the boot
+    # names it (`tbot.risk.cost_gate.FRIDAY_KEYS`); docs/friday-mode.md has the deployment order.
+    "daily_trading_budget": 1500.0,
     # Operator, 2026-09-17: "Max 20 trades." Previously 500, which was no
     # practical limit at all -- nothing in this bot's history has come close to
     # it, so it never refused anything. R16 (risk/rules.py) is the enforcement:
@@ -260,6 +280,17 @@ DEFAULTS: dict[str, Any] = {
     # `ConfigTable.seed` writes rows ON CONFLICT DO NOTHING, so the live table almost
     # certainly holds it. The boot names it (`tbot.risk.cost_gate.CAP_KEYS`);
     # deployment order is in CLAUDE.md section 4 and docs/gaps.md section 13.
+    # FRIDAY-MODE (the operator, 19 Oct 2026): "max 1 new trade per day". 15 -> 1, the whole bot:
+    # R16 is the one account-wide counter (it counts FILLED entries, is re-seeded from the ledger
+    # after a restart, and never counts an exit), so the drive, MACD/RSI, the signal desk and the
+    # news path shared the one trade. REVERTED, the operator, 27 Oct 2026: "if you make $10 trades
+    # per day, we'll make $120"; "try multiple different strategies at a time". A whole-bot cap of
+    # one trade a day directly contradicted that, so 1 -> 15, back to the 13 Oct 2026 value, and
+    # this key leaves `PRE_FRIDAY` (it is CURRENT again, not a thing to roll back to). The two
+    # fire caps below move with it, for the same reason they were coupled on 19 Oct ("a fire cap
+    # above the day's trade cap is unreachable, so they drop it together"). A stale row seeded at
+    # 1 is now the thing to clear; `tbot.risk.cost_gate.CAP_KEYS` names a row of the OLDER default
+    # (20) as before, unchanged by this revert.
     "max_trades_per_day": 15,
     # $250: the per-position limit exactly, so the cap and the fraction agree
     # rather than one quietly making the other unreachable.
@@ -272,7 +303,15 @@ DEFAULTS: dict[str, Any] = {
     # cap. The measured universe is therefore unchanged too: 101 affordable
     # contracts through the liquidity gate and 47 in the delta band on the live
     # chain 2026-09-14, with the highest reachable |delta| 0.356.
-    "max_cost_per_contract": 250.0,
+    # FRIDAY-MODE (the operator, 19 Oct 2026, paper money): 250 -> 1500, "per-trade limit up to
+    # $1,500". **Not a capability on its own, and said so:** R6 refused every contract above
+    # about $500 at a flat $12 tier (0 of 350,573 recorded Webull rows), so this number only
+    # means something together with `quick_profit_fraction` below, which scales the gate. R2's cap
+    # is `min(base x max_position_fraction, this)`: at the declared $1,000 capital the drive's
+    # budget is 0.40 x 1,000 = $400 until the deposit is on the book (`lab_budget` reads the float
+    # in force, FRIDAY-MODE item 4). A prod profile keeps 250 (`PROD_CEILINGS`). A row of 250
+    # outranks this; the boot names it. Rollback: set `max_cost_per_contract` 250.
+    "max_cost_per_contract": 1500.0,
     # 2026-10-13, operator: "you can increase the buying cap". 0.25 -> 0.40, on
     # PAPER money only: `PROD_CEILINGS` holds a prod profile (and any real-money
     # venue's credentials, which force prod) at the previous 0.25, so the real
@@ -388,7 +427,19 @@ DEFAULTS: dict[str, Any] = {
     # already reading it. ENV_OVERRIDES is built from these keys, so while the
     # key was missing TBOT_MAX_DTE mapped to nothing and was dropped without a
     # word, which left 45 as a ceiling no operator could move.
-    "max_dte": 45,
+    # FRIDAY-MODE (the operator, 19 Oct 2026, paper money): "expiries up to 90 days", 45 -> 90.
+    # Three more things move with it and are NOT the same key: the chain fetch's warm band
+    # (`chain_warm_max_dte`; the hot band stays 45), the recorder's band (`option_book_max_dte`)
+    # and the volatility surface's window (`volatility.reading_dte`, which now follows this value;
+    # until 19 Oct an expiry past 45 days had no reading and passed the rich-expiry skip as "not
+    # rich"). A prod profile keeps 45 (`PROD_CEILINGS`). Rollback: set `max_dte` 45.
+    "max_dte": 90,
+    # The chain builder's WARM band, in days to expiry (FRIDAY-MODE item 5). Until 19 Oct 2026 it
+    # was a literal 60 in `SelectionBand` and `app.py` passed no band, so `max_dte` never moved
+    # the fetch. The HOT band stays 45 (a hot request is one of the ~24 a cycle; warm-only to 90
+    # adds none, and the live scan is already near its 9.0 s budget). Warm rows are minutes old
+    # (median 183 s on 19 Oct). Paper 90; prod keeps 60 (`PROD_CEILINGS`). Rollback: set 60.
+    "chain_warm_max_dte": 90,
     # --- profit target and cost budget (PRD 7.2 R6/R7) ---
     #
     # QUICK-PROFIT: the operator's override of the cost gate and the exit ladder,
@@ -438,6 +489,18 @@ DEFAULTS: dict[str, Any] = {
     "target_friction_multiple": 4.0,
     "quick_profit_enabled": True,
     "quick_profit_dollars": 12.0,
+    # FRIDAY-MODE (the operator, 19 Oct 2026, paper money): "Take-profit scales with price". A
+    # lot's take-profit is `max(quick_profit_dollars, quick_profit_fraction x price paid x 100)`
+    # dollars a contract (`tbot.risk.exits.quick_profit_target`): a $1,500 contract sells at +$60,
+    # a contract under $300 keeps the $12. The exit ladder AND the cost gate call that one
+    # function, so R6 compares the figure the exit sells at. At 0.04 the gate's friction ceiling
+    # for a $15.00 contract is $60 / 4 = $15.00, against $3.00 at the flat tier. **A hypothesis
+    # acted on by decision, not a finding:** the 49-trade record that chose $12 was on cheap
+    # contracts; the hit rate of a 4% target on a $1,500 contract is unmeasured, and the
+    # repository's evidence on long-dated contracts is negative (M5, credence 0.5%). Bounds 0 to
+    # 0.10; 0 is the pre-Friday tier. A prod profile is pinned to 0 (`PROD_PINNED`). Rollback: set
+    # `quick_profit_fraction` 0.
+    "quick_profit_fraction": 0.04,
     "max_hold_hours": 1.0,
     # A contract sold for a quick profit is not bought straight back for this many trading
     # minutes (QUICK-PROFIT-2, F10). A loss has had a cooling-off since the first week; a
@@ -1008,7 +1071,46 @@ DEFAULTS: dict[str, Any] = {
     # Confidence itself is no longer a constant per strategy either --
     # see `tbot.learning.earned`, which lets a path's own graded record move
     # what it acts on, upward only through a Wilson lower bound.
-    "learning_act_threshold": 0.40,
+    #
+    # **0.33 since 2026-11-02 (SENSITIVITY-1102)**, a further bounded step
+    # down from 0.40 -- about 0.07, smaller than the 0.44 -> 0.40 (0.10) step
+    # above. Deliberately NOT 0.30: 0.30 is `config_table.BOUNDS`'s own floor
+    # for this key (see below) and also `lab_gates.EXPLORE.act_threshold`,
+    # the Strategy Lab's own "lowest bar this project will let an operator
+    # set" -- landing the live desk exactly on either is sitting ON a fence,
+    # not clearing it, and `test_strategy_lab.py`'s
+    # `EXPLORE.act_threshold < LIVE.act_threshold` invariant needs real
+    # margin, not an equality. 0.33 is a real step down and clears both
+    # fences with margin. Instructed as an operator-authorized step, citing
+    # the opening drive making zero trades the morning of Mon 2 Nov 2026 with
+    # its own computed score around 0.19 -- well under the 0.40 floor then in
+    # force -- and an authorisation recorded in docs/BUILD-STATUS.md's
+    # "In-session authorisations" table, row "Mon 2 Nov 10:1x ET"
+    # (commit `9c3bb56` on `base_tsla`, 2026-11-02; the row existed only as
+    # an uncommitted edit in the main checkout when this branch was first
+    # built, so the branch's own history does not contain that commit --
+    # reconciled at merge, not rewritten here).
+    #
+    # Same character as every step before it: a data-collection setting, not
+    # a claim that 0.33 of conviction is a tradeable edge. It is the opposite
+    # of what tightens calibration -- it makes strategies act on weaker
+    # evidence, not stronger -- and no trade-frequency, win-rate or
+    # expectancy claim is made for it. All eighteen rules still run
+    # afterwards and every other cap in this file is unchanged by this step.
+    #
+    # Not paper-pinned, and this step does not change that: this key carries
+    # no `PROD_CEILINGS` or `PROD_PINNED` entry, exactly as the 0.40 comment
+    # above already notes, so an unpinned prod host would act at 0.33 too --
+    # that exposure already existed at 0.40 and is inherited, not introduced,
+    # here.
+    #
+    # `config_table.BOUNDS["learning_act_threshold"]` is `(0.30, 0.99)`
+    # (`storage/config_table.py`), checked inclusively (`lo <= value <= hi`);
+    # 0.33 clears that floor by 0.03, not zero. `lab_gates.LIVE.act_threshold`
+    # is updated to 0.33 alongside this (see that file), which is how
+    # `EXPLORE.act_threshold` (0.30) stays strictly below it with margin
+    # rather than exactly at it.
+    "learning_act_threshold": 0.33,
     # The chart path's ceiling once real money is at risk, and it is read
     # against `dry_run` rather than `learning_mode`. Those two were conflated:
     # the cap was lifted to 1.0 whenever learning_mode was on, learning stays on
@@ -1119,6 +1221,15 @@ DEFAULTS: dict[str, Any] = {
     # observations on days when the news path (about 33% of cycles against a 75%
     # bar) collects none.
     "opening_drive_enabled": True,
+    # TREND-STRENGTH (29 Oct 2026), record-only. ADX(14) off the same five-minute chart the
+    # chart gate reads, attached to the drive's own reading and nothing else -- it gates no
+    # fire and chooses no direction, exactly the discipline `shock.py`'s own detector uses.
+    # Why it needs no prod pin of its own: `read_drive` already refuses outright on a prod
+    # profile (line ~1316, "the opening drive ... does not run where the operator's own money
+    # can move") before any code that reads this key is reached, so there is nothing for a pin
+    # to protect that the drive's own prod refusal does not already cover. Research:
+    # docs/audit/research/integration-design-volume-adx-2026-10-29.md.
+    "trend_strength_enabled": True,
     # --- R17 for Tesla deliveries releases ---
     # True (the default, approved by the operator 30 Sep 2026): a deliveries
     # release refuses a new position only in an INTRADAY window from the
@@ -1129,6 +1240,21 @@ DEFAULTS: dict[str, Any] = {
     # their own day window whatever this says, and so do macro releases. Read
     # by `risk/rules.py` (R17) and `app.py`'s event-window readers.
     "deliveries_blackout_intraday": True,
+    # --- R17-SAME-DAY (19 Oct 2026): R17's EARNINGS blackout, opened for same-day trades ---
+    # "same_day" (the paper default): inside the earnings window (three days before the report
+    # to one day after) R17 allows a new position EXCEPT on the report's own Eastern trading day
+    # from 14:00 ET until the report time; and because the session-end flatten closes every lot
+    # the same day (15:40, 15:30 on the two days before a release), the "contract lives through
+    # the report" half of R17 is lifted for those entries too. "full": today's R17 -- every new
+    # position inside the window refused, and the spanning half applies. Deliveries and macro
+    # windows are untouched by either. The operator, 19 Oct 2026: "Open R17 on paper, same-day
+    # only". Paper only and enforced: a prod profile, or any real-money venue's credentials,
+    # runs "full" whatever a row or a line says (`R17_PINNED`). Rollback needs no deploy: SET the
+    # row `earnings_blackout_mode` "full" (or `TBOT_EARNINGS_BLACKOUT_MODE=full`) and restart;
+    # `standing_rollback_rows` keeps that row from a bare `config_sync --apply`. The key is NEW,
+    # so no old default can have seeded a stale row. Read by `tbot.data.events.
+    # earnings_blackout_mode`, the one reader. NOT a measured edge: docs/r17-same-day.md.
+    "earnings_blackout_mode": "same_day",
     # When the drive may first enter, in minutes after the OFFICIAL session
     # open, not a wall clock: 09:31 on a normal day (the first final one-minute
     # bar closes then), and unchanged on a 13:00 half day because the open does
@@ -1321,6 +1447,12 @@ DEFAULTS: dict[str, Any] = {
     # limits that actually bind, which is the right way round. It equals the
     # day's trade ceiling so the drive is never the thing that stops a day the
     # other guards still allow. A stale row of 8 outranks it (see the key above).
+    # FRIDAY-MODE (19 Oct 2026): 15 -> 1, with `max_trades_per_day`. A fire cap above the day's
+    # trade cap is a number nothing can reach (`tests/test_the_operator_caps.py`), and "fires 0
+    # of 1" keeps the page honest. Prod was already 1. REVERTED, the operator, 27 Oct 2026 (with
+    # `max_trades_per_day`, the same coupling that moved them together on 19 Oct, now undone
+    # together): 1 -> 15, back to the 13 Oct 2026 value. Prod is unaffected either way: it is
+    # clamped to 1 by `PROD_CEILINGS` directly, not through this default.
     "opening_drive_max_fires_per_day": 15,
     # 30 minutes. It was 120 -- deliberately equal to `max_hold_hours` -- so the
     # previous position had closed and its outcome was a separate fact before
@@ -1507,6 +1639,13 @@ DEFAULTS: dict[str, Any] = {
     # paper (the operator's decision, 18 Oct 2026; the row-door bound is 1 to 15). The day's
     # other caps (R16's trades a day, concurrent exposure, buying power) still apply, and they
     # bind first: this is a ceiling the clock and those caps may never reach, not a target.
+    # FRIDAY-MODE (19 Oct 2026): 10 -> 1, with `max_trades_per_day` (the same guard as the drive's
+    # fire cap). The strategy is pinned off on prod. REVERTED, the operator, 27 Oct 2026 (with
+    # `max_trades_per_day` and `opening_drive_max_fires_per_day`, the same three-way coupling,
+    # undone together): 1 -> 10, back to the 18 Oct 2026 value. Not part of the 13 Oct
+    # `CAP_KEYS`/`PREVIOUS_CAPS` mechanism (that one only ever named the drive's two and the
+    # position fraction) and never part of FRIDAY-MODE's old-default stale-row story either: the
+    # live bot never ran FRIDAY-MODE's code, so no settings row was ever seeded at 1 for this key.
     "macd_rsi_max_fires_per_day": 10,
     # Minutes before a contract this strategy has just sold may be bought again; zero is inside
     # the range and means no cool-off. Entry-side only.
@@ -1527,6 +1666,167 @@ DEFAULTS: dict[str, Any] = {
     # its own and is moot there. Not a measured edge; longer-dated contracts cost more premium
     # for the same delta, so fewer clear the cost gate and the budget, which is the trade made.
     "macd_rsi_min_dte": 5,
+    # --- the long-term strategy (LONG-TERM, 27 Oct 2026) --- docs/long-term.md.
+    # The operator, 27 Oct 2026 (quoted in full in docs/long-term.md section 9): "looks like the
+    # strategies which we're using is not working. Let's go for long-term strategy where you can
+    # buy max, you can use per contract as $1,000 and we can have 2,000 dollars at place. So what
+    # you can do is you can buy maximum of $1,000 try to minimize short term, go with the long
+    # term, something like 1 month, from 2 weeks to 1 month, or more, whatever it is, and make
+    # sure that once you make profit of 10 or 20% profit from there, you can sell it to make a
+    # profit. Again, you can buy puts, calls, whatever it is. So can you try all the different
+    # things?"
+    #
+    # What is built: an isolated proposer beside the drive and MACD/RSI, its own exit function
+    # (never `should_exit`, which must stay unconditional about overnight flatten for every
+    # other strategy), its own R20 daily cap (decoupled from R16's one-trade-a-day), its own
+    # record and read-only panel.
+    #
+    # **NOT A MEASURED EDGE.** `docs/audit/research/long-term-strategy.md` Part A: on 21 real
+    # sessions (below the 30-session floor, one trending month), every real (non-oracle) variant
+    # of this rule lost money at both bid and mid pricing. Credence 5% (3-10%); INSUFFICIENT,
+    # not a finding. Direction source: the opening drive's own short-horizon read, reused --
+    # UNPROVEN at this (multi-week) horizon; a dedicated test (5-day momentum vs the next 10-20
+    # days, n=100-167, `docs/audit/research/long-term-signal-audit.md`) found a clean null. No
+    # backtest of this strategy's real multi-week economics is possible from data on this
+    # machine (`docs/audit/research/long-term-data-availability.md`); it is measured going
+    # forward from when it starts trading, never validated by replay. It runs because the
+    # operator decided to run it on paper money, the same precedent as MACD/RSI and Friday-mode.
+    #
+    # **Paper only, and enforced**: `LONG_TERM_PINNED` holds a prod profile (or any real-money
+    # venue's credentials) at OFF, whatever a row or a line says. All eleven `long_term_*` keys
+    # are NEW, so no stale settings row seeded from an old default can outrank them. Rollback needs no deploy
+    # and is four rows to SET, not clear: `long_term_enabled` false, `long_term_capital_dollars`
+    # 0, `long_term_max_cost_per_contract` 10 and `long_term_max_fires_per_day` 1
+    # (`LONG_TERM_ROLLBACK`); `standing_rollback_rows` keeps them from a bare
+    # `config_sync --apply`, because the shipped defaults ARE the decision.
+    "long_term_enabled": True,
+    # The strategy's overall capital envelope, in dollars (the operator's "$2,000 dollars at
+    # place"): a DECLARED sizing ceiling for the picker, not a reservation of money -- the
+    # actual protection against spending the same float twice is R2/R15/R7, evaluated fresh
+    # against the live book for every candidate (CLAUDE.md section 4). Bounds: `LONG_TERM_RANGES`.
+    "long_term_capital_dollars": 2000.0,
+    # The most one contract may cost, in dollars (the operator's "per contract as $1,000"):
+    # checked before any ranking (CLAUDE.md: "rank only what you can buy").
+    "long_term_max_cost_per_contract": 1000.0,
+    # The contract selection's expiry band, in calendar days to expiry: a minimum (the operator's
+    # "2 weeks"), the expiry the picker prefers among survivors (the middle of "2 weeks to a
+    # month"), and a maximum (the Friday-mode chain band ceiling -- no history exists past 60 DTE
+    # today, A1 of the research note, so this is a forward ceiling, not a tested one).
+    "long_term_min_dte": 14,
+    "long_term_target_dte": 28,
+    "long_term_max_dte": 90,
+    # The operator's own "10 or 20% profit", as a tunable fraction, default at the middle (15%).
+    # Bounds 5% to 30%.
+    "long_term_take_profit_fraction": 0.15,
+    # The builder's OWN addition, not the operator's literal instruction (he named no stop for
+    # this strategy). CLAUDE.md section 4's risk culture never ships a position with no stop.
+    # The builder's first guess was 25% (the operator's own PROFIT-TURN words, 13 Oct 2026: "stop
+    # loss for minus 20%... not 50%, but 20% or 25%"). A dedicated parameter sweep (27 Oct 2026,
+    # docs/audit/research/long-term-parameter-sweep.md, 1,800 cells) tested this exact dial
+    # against 25%/30%/15%/none and recommended 20% as part of the least-contaminated real cell
+    # closest to the operator's own stated preferences -- not because it is shown to profit (it
+    # is not), but because it rests on more evidence than the builder's first guess. Bounds
+    # 10-50%.
+    "long_term_stop_fraction": 0.20,
+    # The builder's OWN addition: "2 weeks to a month, or more, whatever it is" is not infinite.
+    # 45 calendar days gives genuine room past "a month" without an open-ended position the
+    # account can never close of its own accord. Bounds 14-90.
+    "long_term_max_hold_days": 45,
+    # This strategy's OWN daily-fire cap (an int, 1-10 since LONG-TERM-FIRES-10, 5 Nov 2026;
+    # 1-5 before that), decoupled from R16's `max_trades_per_day` (which Friday-mode set to 1
+    # for the OTHER proposers): a long-term fill must not compete with the drive's or MACD/RSI's
+    # one trade a day for the same slot, in either direction.
+    "long_term_max_fires_per_day": 10,
+    # How many calendar days before a known Tesla earnings or deliveries date this strategy
+    # flattens, WITHOUT the same-day-close exemption R17-SAME-DAY gives other proposers: a
+    # multi-week hold cannot promise to be flat the same day a risk is identified. Bounds 1-10.
+    "long_term_event_flatten_lead_days": 3,
+    # --- the strategy space (STRATEGY-SPACE, 3 Nov 2026) --- docs/strategy-space.md.
+    # The operator, 3 Nov 2026 (this is part of one message; the messages are copied whole into
+    # docs/strategy-space.md section 11): "I want you to
+    # do something like depending upon all the strategies you have to check each and every second
+    # on how each strategy is good, depending upon which strategy works you need to buy that
+    # particular strategies, and once you make money sell it, then you again parallelly check on
+    # other strategies which all will be working, which will be working good, rate the best, and
+    # you again you buy one." What is built: 18 entry signals ported from the quantjourney-bt
+    # example gallery run on TSLA's closed bars, each side validated on past data (the backtest
+    # file) and shadow-tracked live; a selector buys ONE contract for the best side that has
+    # EARNED it, sells it through the bot's own exit ladder, then ranks again.
+    #
+    # **NOT A MEASURED EDGE, and nothing here claims one.** These are textbook rules written for
+    # ETFs; the repository's own record is random entries losing about $4.58 a trade. The gate
+    # (30 trades, a Bonferroni-corrected lower bound above zero, stability across folds) exists
+    # so the bot does not pay again to learn that, and it is expected to refuse most or all
+    # sides on day one. A decision to run it on paper, not a finding.
+    #
+    # **Paper only, and enforced**: `STRATEGY_SPACE_PINNED` holds a prod profile (or any
+    # real-money venue's credentials) at OFF, whatever a row or a line says, and OFF means the
+    # strategy space reads, tracks and orders nothing. All seven keys are NEW, so no stale
+    # settings row can outrank them. Rollback needs no deploy and is ONE row to SET, not clear:
+    # `strategy_space_enabled` false (or `TBOT_STRATEGY_SPACE_ENABLED=false`), then a restart;
+    # `standing_rollback_rows` keeps it (and a `strategy_space_mode` row at `shadow`) from a bare
+    # `config_sync --apply`. Bounds: `STRATEGY_SPACE_RANGES` and `config_table.BOUNDS`.
+    "strategy_space_enabled": True,
+    # `act` places the orders; `shadow` evaluates and shadow-tracks every signal and never
+    # orders. An unreadable value is read as `shadow`, the reading that cannot order.
+    "strategy_space_mode": "act",
+    # Strategy-space entries per Eastern day (0 to 15; an int, in `_CEILINGS` so a sign typo
+    # refuses rather than loosens). The bot's own caps (R16's trades a day and the day's
+    # budget) still apply to these orders and bind first when they are tighter.
+    "strategy_space_max_fires_per_day": 6,
+    # One strategy-space position at a time. A constant by design (bounds 1 to 1, which the
+    # settings table cannot state as a range): the reader holds it at 1 and says so when a row
+    # or a line asks for more.
+    "strategy_space_max_open_positions": 1,
+    # The gate's sample floor (docs/strategy-space.md section 5; CLAUDE.md section 5): at
+    # least 30 closed trades or fires before a side may be bought. Bounds 30 to 500: it cannot
+    # go below the repository's floor.
+    "strategy_space_min_trades": 30,
+    # The gate's one-sided bound, z = 2.77: a Bonferroni correction over 36 hypotheses (18
+    # strategies x 2 sides) at a 10% family-wise error rate. Bounds 1.64 to 4.0. Pre-registered
+    # before any backtest ran; nothing was fitted to TSLA.
+    "strategy_space_bound_z": 2.77,
+    # Underlying tier only: the share of folds holding five or more fires in which the mean must
+    # be positive (stability across time). Bounds 0.5 to 1.0.
+    "strategy_space_min_fold_fraction": 0.6,
+    # --- TIER-PROMOTION (5 Nov 2026) --- docs/audit/research/dashboard-and-shadow-learning-
+    # redesign-2026-11-05.md section 6. The operator: "right now one thing is working good
+    # [long_term], so you'll be having that in the ... paper money, apart from it, everything
+    # will be in a strategy [shadow]." `opening_drive`'s real record (63 trades, -$758.20, a
+    # 23.8% win rate) is what the demotion removes from real paper money the moment this ships.
+    #
+    # Each key is this strategy's own `act`/`shadow` branch, structurally the same as
+    # `strategy_space_mode` (`STRATEGY_SPACE_MODES`): `act` lets the strategy's candidates reach
+    # the engine's real-order submission; `shadow` lets it keep firing and keep being graded in
+    # the shadow record exactly as today, but the engine never calls `broker.submit` for it. An
+    # unreadable value is read as `shadow`, the reading that cannot order -- never as `act`, which
+    # would place the order the line was meant to stop. `tbot.engine.Engine.promoted_strategies`
+    # is the ONE place that reads these four keys (and `strategy_space_mode`) and turns `act`/
+    # `shadow` into the tier vocabulary (`paper`/`shadow`) the promotion gate
+    # (`tbot.learning.tier_promotion`) and the dashboard use -- not a second, parallel table of
+    # "which strategy is promoted": the settings row IS the record, read fresh every time (never
+    # cached across a restart).
+    #
+    # `signal_desk`'s five sub-signals (conviction, momentum, mean_reversion, macd_cross,
+    # negative_gamma) share this ONE key, not five -- they share one scoring loop with no
+    # code-level separation between them (the architecture audit's finding #7), so there is no
+    # key, here or anywhere, that could let one sub-signal place real orders while another stays
+    # shadow; see tests/test_signal_desk_tier_is_one_indivisible_unit.py.
+    #
+    # `long_term_mode` is not something the operator asked for by name (he asked that long_term
+    # STAY real) -- it is the builder's own addition, named plainly rather than built silently,
+    # so `long_term` sits in the SAME mechanism as the other four instead of being a special case
+    # nothing here can see. Its default, `act`, changes nothing: `long_term` keeps placing real
+    # paper orders exactly as before this key existed.
+    #
+    # **Paper only in effect, not yet pinned by profile**: nothing in this redesign has armed a
+    # real-money venue, so there is no `PROD_PINNED`-style clamp on these four keys yet, unlike
+    # `STRATEGY_SPACE_PINNED`. If a prod profile is armed before a real per-strategy promotion
+    # process exists, this is the gap to close first.
+    "opening_drive_mode": "shadow",
+    "macd_rsi_mode": "shadow",
+    "signal_desk_mode": "shadow",
+    "long_term_mode": "act",
     # --- the MACD/RSI pages and the SPY/QQQ watcher (19 Oct 2026) --- docs/macd-rsi-pages.md.
     # The operator, 19 Oct 2026: "for each Tesla uh, QQQ and that, just create a page with these
     # things. And what all trades they are doing, just like the Tesla doing"; "just have a basic
@@ -1684,7 +1984,15 @@ DEFAULTS: dict[str, Any] = {
     # nobody computed.
     "option_book_min_abs_delta": 0.02,
     "option_book_max_abs_delta": 0.70,
-    "option_book_max_dte": 60,
+    # FRIDAY-MODE (19 Oct 2026): 60 -> 105 so the recorder keeps the expiries the bot may now buy
+    # (`max_dte` 90) AND surrounds them by the same 15 days the 45 / 60 pair always had. The brief
+    # said 90; 90 would sit ON the traded window, which this repository's own guard refuses ("a record
+    # that stops where the rules stop cannot question the rules":
+    # `test_the_recorded_band_contains_the_band_the_engine_can_trade`, a strict `>`). The data
+    # recorded for every expiry the bot may buy is identical either way. The cost is a few percent
+    # of the 7 to 8 MB a day. It is a recording band, not a trading limit, but a prod profile keeps 60
+    # (`PROD_CEILINGS`): prod's files are what they were.
+    "option_book_max_dte": 105,
     # Part files merged into one. Half an hour at the 60-second cadence, and 1
     # means never merge. One file per cycle is 390 files a session and 97,500 a
     # year, and the contract identifiers are byte-identical across every
@@ -1881,6 +2189,37 @@ DEFAULTS: dict[str, Any] = {
     # A NEW key on purpose: a settings-table row outranks a changed default (the
     # R17D-A lesson), and a key nobody has seen has no stale row.
     "news_widened_direction_enabled": False,
+    # --- whether the news-cluster path is even tried (SENSITIVITY-1102) ---
+    # Mon 2 Nov 2026, operator-authorized (recorded in docs/BUILD-STATUS.md's
+    # "In-session authorisations" table, same row group as the
+    # `learning_act_threshold` step above). His words: "Can you remove that
+    # news and just work on just the graphs? ... we can ignore news for now."
+    #
+    # `build_view` (`tbot.compute.marketview`) resolves direction through
+    # three paths in order -- a corroborated story, then a structural thesis,
+    # then the chart alone. This key decides WHICH is tried first, not the
+    # fallback logic itself: `False` skips the news-scoring loop entirely, so
+    # `best`/`best_cluster` start and stay `None` and execution falls
+    # straight through to `structural_reading` and then
+    # `chart_only_reading`, exactly as an empty cluster list already does.
+    # The blackout and the capability ceiling still reach every path, not
+    # just news, unchanged by this key.
+    #
+    # Deliberately leaves room for a possible future "sudden news" override
+    # (a real-time news event that overrides a chart-only read) -- the
+    # operator explicitly said not to build that yet, so nothing here does.
+    #
+    # **True by default, so this ships with no behaviour change.** The
+    # operator's "ignore news" request is carried out by a settings row or a
+    # `TBOT_*` line setting this `False`, not by moving the default.
+    #
+    # **Paper only, and enforced:** a prod profile, or any real-money venue's
+    # credentials, runs this `True` whatever a row or a line says
+    # (`PROD_PINNED`, same mechanism as `giveback_enabled` and the rest of
+    # section 4's paper-only switches). Closed the same night this key
+    # shipped, rather than left as the gap an earlier version of this comment
+    # named.
+    "news_cluster_enabled": True,
     # --- sources (each independently switchable; PRD 4.2) ---
     "source_alpaca_enabled": True,
     "source_x_syndication_enabled": True,
@@ -1981,6 +2320,33 @@ DEFAULTS: dict[str, Any] = {
     "llm_call_timeout_s": 30.0,
     # An outer bound on a chat reply. Each use also carries its own, smaller cap.
     "llm_max_completion_tokens": 64,
+    # --- shadow auto-promotion (SHADOW-AUTO-PROMOTE, 9 Nov 2026) --- CLAUDE.md section 5.
+    # The operator, asked whether shadow auto-promotion should wait for the originally-
+    # designed 20-trade floor or react faster: "we can do the end of the day for shadow for
+    # now. So whatever trade it has done, you can do it so that it can improve on it. Don't
+    # wait on 20-30 trades for now." Offered a structured choice ("no floor at all" / "a low
+    # floor like 5" / "keep the original 20"), he chose "Low floor, e.g. 5 trades." Scope
+    # confirmed explicitly: shadow only (never `long_term`, which places real paper orders),
+    # once a day at the end of the trading session, never real-time or per-trade; paper
+    # trading's own promotion stays a human pop-up regardless of trade count, untouched here.
+    #
+    # The one switch: once a day, after the nightly tuning pass, a tested candidate
+    # (`tbot.learning.parameter_candidates`'s own counterfactual test of a
+    # `tbot.learning.parameter_tuner` proposal) that has cleared 5 independent trades with a
+    # genuinely positive verdict (the SAME `eliminate` pipeline `tier_promotion.
+    # demotion_verdict` and `parameter_candidates.candidate_verdict` already use, at this
+    # lower floor) is written to this settings table automatically, for `opening_drive`/
+    # `macd_rsi`/`strategy_space` only, logged loudly both ways. **NOT CLAIMED: any edge.**
+    # 5 independent trades is far noisier than the 20 used to propose a nudge be tested at
+    # all, or the 30 used everywhere else in this file to promote a result -- a dated,
+    # explicit operator decision, not a validated finding.
+    #
+    # **Paper only, and enforced**: `SHADOW_AUTO_PROMOTION_PINNED` holds a prod profile (or
+    # any real-money venue's credentials) at OFF, whatever a row or a line says. The key is
+    # NEW, so no stale settings row seeded from an old default can outrank it. Rollback needs
+    # no deploy and is one row to SET, not clear: `shadow_auto_promotion_enabled` false, then
+    # a restart.
+    "shadow_auto_promotion_enabled": True,
 }
 
 # Environment variable -> config key. Adding a row is the only step needed to
@@ -2005,6 +2371,55 @@ one of these (``tbot.risk.cost_gate``: the row outranks the new default and, bei
 rows to these values, then restart. Not a rollback the sync tool protects: a row equal to one of
 these cannot be told from a stale seeded one, so naming it for clearing is the right thing, and
 the way back is to set them again after clearing.
+"""
+
+PRE_FRIDAY: dict[str, Any] = {
+    "max_cost_per_contract": 250.0,
+    "daily_trading_budget": 900.0,
+    "max_dte": 45,
+    "chain_warm_max_dte": 60,
+    "option_book_max_dte": 60,
+    "quick_profit_fraction": 0.0,
+}
+"""The six values as they stood before the operator's FRIDAY-MODE of 19 Oct 2026.
+
+Declared ONCE, as literals (a pin must not move if a shipped default one day does), for the four
+things that need it: the prod ceilings and the prod pin (the mode is PAPER money, so prod keeps
+exactly these at every door: the environment, a settings row, a credential and the defaults), the
+boot's report of a row that still holds one (:data:`tbot.risk.cost_gate.FRIDAY_KEYS`: a row outranks
+the new default and, being seeded ``ON CONFLICT DO NOTHING``, almost certainly does), the documented
+rollback (:data:`FRIDAY_ROLLBACK`: SET these rows, then restart) and the Switches page. **Not**
+added to :data:`PREVIOUS_CAPS`, whose three keys feed the 13 Oct report and are pinned by a test:
+this is a second, dated record, not an edit of the first.
+
+**``max_trades_per_day``, ``opening_drive_max_fires_per_day`` and ``macd_rsi_max_fires_per_day``
+were here until the operator's 27 Oct 2026 reversal of FRIDAY-MODE's one-trade-a-day cap** ("if
+you make $10 trades per day, we'll make $120"; "try multiple different strategies at a time"):
+``DEFAULTS`` moved those three straight back to 15, 15 and 10, so they are CURRENT again, not a
+value to roll back to, and they leave this dict (and, since :data:`tbot.risk.cost_gate.FRIDAY_KEYS`
+is ``tuple(PRE_FRIDAY)``, the FRIDAY-MODE stale-row reading). The first two rejoin
+:data:`PREVIOUS_CAPS`'s own stale-row story (``CAP_KEYS``, unchanged by this revert: it already
+named a row seeded at the OLDER default, 20 and 8, as the certain relic). The third,
+``macd_rsi_max_fires_per_day``, was never part of :data:`PREVIOUS_CAPS` and has no stale-row
+detection of its own after this revert; the live bot never ran FRIDAY-MODE's code, so no settings
+row was ever seeded at its 1, and none needs to be assumed stale.
+"""
+
+FRIDAY_NEW_KEYS: frozenset[str] = frozenset({"quick_profit_fraction", "chain_warm_max_dte"})
+"""The FRIDAY-MODE keys that did not exist before it. No earlier boot can have seeded a stale copy
+of the rollback value, so a row at it is always the operator going back (the entry decay horizon's
+rule); every other key in :data:`PRE_FRIDAY` is OLD and every table seeded before 19 Oct 2026
+holds its old value (the DRIVE-TRIGGER ambiguity)."""
+
+FRIDAY_ROLLBACK: dict[str, Any] = {k: v for k, v in PRE_FRIDAY.items()
+                                   if k != "option_book_max_dte"}
+"""The five rows that put the bot back as it was on 18 Oct 2026 (FRIDAY-MODE): SET them, restart.
+
+**Rows to keep, not rows to clear:** the built-in defaults ARE the mode, so deleting a rollback row
+re-seeds it and silently undoes the rollback. :func:`standing_rollback_rows` names them so
+:mod:`tbot.storage.config_sync` leaves them through a bare ``--apply``. The recorder's band
+(``option_book_max_dte``) is not here: it records and decides nothing, and a stale 60 should be
+cleared. A prod profile runs :data:`PRE_FRIDAY` regardless (:data:`PROD_CEILINGS`, :data:`PROD_PINNED`).
 """
 
 HELD_WATCH_MODES: tuple[str, ...] = ("off", "publish")
@@ -2102,6 +2517,15 @@ PROD_CEILINGS: dict[str, float] = {
     # The operator's 13 Oct 2026 "buying cap" increase (0.25 -> 0.40) is paper money. The prod
     # ceiling is the value it had, taken from PREVIOUS_CAPS so the two cannot differ.
     "max_position_fraction": PREVIOUS_CAPS["max_position_fraction"],
+    # FRIDAY-MODE (19 Oct 2026): the bigger contract, the bigger day, the longer expiries and the
+    # wider chain fetch are PAPER money. Prod keeps the values it had, from the one constant
+    # (`PRE_FRIDAY`). For all five a LOWER number is the safer one: a smaller contract, a smaller
+    # day, a shorter window, a narrower fetch, a shorter record.
+    "max_cost_per_contract": PRE_FRIDAY["max_cost_per_contract"],
+    "daily_trading_budget": PRE_FRIDAY["daily_trading_budget"],
+    "max_dte": PRE_FRIDAY["max_dte"],
+    "chain_warm_max_dte": PRE_FRIDAY["chain_warm_max_dte"],
+    "option_book_max_dte": PRE_FRIDAY["option_book_max_dte"],
 }
 """The most a prod day or a prod drawdown may ever be allowed to lose.
 
@@ -2166,6 +2590,22 @@ all, so ``TBOT_QUICK_PROFIT_DOLLARS=0.5`` -- a take-profit that nets under the r
 -- and ``TBOT_MAX_HOLD_HOURS=99`` loaded without a word while the same values in a row were
 refused (``test_an_environment_value_outside_the_bounds_was_accepted``). The reasons for each
 end are written where the row's bound is, in ``config_table``.
+"""
+
+FRIDAY_RANGES: dict[str, tuple[float, float]] = {
+    "quick_profit_fraction": (0.0, 0.10),
+    "chain_warm_max_dte": (45, 120),
+}
+"""The closed range each of FRIDAY-MODE's two new numbers may take, from ANY source.
+
+Declared once and read by both doors, as :data:`QUICK_PROFIT_RANGES` is: ``config_table.BOUNDS`` (a
+shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` variable). ``quick_profit_fraction`` 0
+to 0.10: zero is the pre-Friday tier (the rollback and what prod runs) and must be inside; above
+a tenth of the premium the take-profit is a slow target on every contract (the +50% ladder rung
+is the ceiling), and 0.04 is inside. ``chain_warm_max_dte`` 45 to 120: the floor is the hot band (a
+warm band under it would be a subset of the hot one and fetch nothing new), the ceiling is where
+the warm sweep list (6 requests a cycle) would take longer than the quotes live; 60 (the rollback,
+and prod) and 90 are inside.
 """
 
 DYN_LITE_RANGES: dict[str, tuple[float, float]] = {
@@ -2486,6 +2926,153 @@ MANUAL_CLOSE_ROLLBACK: dict[str, Any] = {"manual_close_enabled": False}
 (:func:`standing_rollback_rows`). The key is NEW, so a row at this value is always the operator
 going back. Then restart."""
 
+LONG_TERM_RANGES: dict[str, tuple[float, float]] = {
+    "long_term_capital_dollars": (0.0, 5000.0),
+    "long_term_max_cost_per_contract": (10.0, 5000.0),
+    "long_term_min_dte": (1.0, 120.0),
+    "long_term_target_dte": (14.0, 90.0),
+    "long_term_max_dte": (14.0, 120.0),
+    "long_term_take_profit_fraction": (0.05, 0.30),
+    "long_term_stop_fraction": (0.10, 0.50),
+    "long_term_max_hold_days": (14.0, 90.0),
+    "long_term_event_flatten_lead_days": (1.0, 10.0),
+}
+"""The closed range each long-term dial may take, from ANY source (LONG-TERM, 27 Oct 2026).
+
+Declared once, here, and read by both doors exactly as :data:`MACD_RSI_RANGES` is:
+``config_table.BOUNDS`` (a shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` line); also
+``compute.long_term._RANGES``, the reader's own lock, which a test holds equal to this.
+``long_term_max_fires_per_day`` is deliberately NOT here: like ``macd_rsi_max_fires_per_day`` and
+``opening_drive_max_fires_per_day`` it has no :data:`ENV_RANGES` entry (a ``_CEILINGS`` count,
+where a sign typo refuses rather than loosens) and its settings-row bound lives in
+``config_table.BOUNDS`` directly.
+"""
+
+LONG_TERM_PINNED: dict[str, Any] = {"long_term_enabled": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (LONG-TERM).
+
+The strategy is the paper account's own decision (the operator's, 27 Oct 2026) and has shown no
+edge in this repository's own evidence (Part A of ``docs/audit/research/long-term-strategy.md``:
+every real variant lost money on 21 sessions), so a prod profile -- or any real-money venue's
+credentials, which force it -- runs it OFF at every door (a ``TBOT_*`` line, a settings row and
+the boot's own path). A separate dict from :data:`PROD_PINNED` on purpose, as
+:data:`CHART_GATE_PINNED` is: that one is held to an exact equality by
+``test_the_prod_pins_and_floors_come_from_the_documented_rollback``. :func:`enforce_profile`
+applies it after the environment AND after the settings table, judged with ``is not`` so a ``0``
+or a string does not slip by.
+"""
+
+LONG_TERM_ROLLBACK: dict[str, Any] = {
+    "long_term_enabled": False,
+    "long_term_capital_dollars": 0.0,
+    "long_term_max_cost_per_contract": 10.0,
+    "long_term_max_fires_per_day": 1,
+}
+"""The rows that put the bot back as it was (LONG-TERM): the entry off, its capital at zero, its
+per-contract cap at the floor (moot once disabled) and its daily cap at the floor.
+
+Rows to **keep**, not to clear, for the reason :data:`MACD_RSI_ROLLBACK`'s are: the built-in
+defaults (ON, $2,000, $1,000, 2) ARE the paper decision, so deleting a row re-seeds it and
+silently undoes the rollback. All four keys are NEW, so no old default can have seeded a stale
+copy and a row at this value is always the operator going back. :func:`standing_rollback_rows`
+names them so :mod:`tbot.storage.config_sync` leaves them. The one row that stops a new entry is
+``long_term_enabled`` false, then a restart.
+"""
+
+STRATEGY_SPACE_MODES: tuple[str, ...] = ("act", "shadow")
+"""What ``strategy_space_mode`` may hold, from ANY source (STRATEGY-SPACE, 3 Nov 2026). Declared
+once: the settings table's format check, the environment's meaningless-value check and the one
+reader (``tbot.strategy_space.live.settings_from_config``) all read it. ``act`` places the orders;
+``shadow`` evaluates and shadow-tracks every signal and never orders. The values are exact
+lower-case words, and a reader that finds anything else runs ``shadow``."""
+
+PROPOSER_TIER_MODES: tuple[str, ...] = ("act", "shadow")
+"""What ``opening_drive_mode``, ``macd_rsi_mode``, ``signal_desk_mode`` and ``long_term_mode``
+may hold, from ANY source (TIER-PROMOTION, 5 Nov 2026). The identical two words
+:data:`STRATEGY_SPACE_MODES` already uses, declared again under its own name rather than
+reused by import, because the two features shipped independently and a change meant for one
+mode's legal values must not silently reach the other's. ``act`` lets the strategy's candidates
+reach the engine's real-order submission; ``shadow`` lets it keep firing and keep being graded,
+never ordered. A reader that finds anything else runs ``shadow``."""
+
+STRATEGY_SPACE_RANGES: dict[str, tuple[float, float]] = {
+    "strategy_space_min_trades": (30, 500),
+    "strategy_space_bound_z": (1.64, 4.0),
+    "strategy_space_min_fold_fraction": (0.5, 1.0),
+}
+"""The closed range each strategy-space number may take, from ANY source (STRATEGY-SPACE).
+
+Declared once, here, and read by both doors exactly as :data:`MACD_RSI_RANGES` is:
+``config_table.BOUNDS`` (a shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` line); the
+reader's own lock (``tbot.strategy_space.live``) holds the same numbers, and a test holds the two
+equal. The sample floor cannot go below 30 (CLAUDE.md section 5); the bound ``z`` runs from the
+one-sided 5% line (1.64) to 4.0; the fold fraction from a bare majority (0.5) to all folds (1.0).
+
+Two keys are deliberately NOT here. ``strategy_space_max_fires_per_day`` is a count in
+:data:`_CEILINGS` (a sign typo refuses rather than loosens) with its settings-row bound in
+``config_table.BOUNDS`` directly, as ``macd_rsi_max_fires_per_day`` is.
+``strategy_space_max_open_positions`` is a constant by design (one position at a time, bounds
+1 to 1): the settings table refuses a degenerate range (``test_every_bound_admits_a_whole_range_
+and_not_a_single_point``), so the reader holds it at 1 and says so when a source asks for more.
+"""
+
+STRATEGY_SPACE_PINNED: dict[str, Any] = {"strategy_space_enabled": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (STRATEGY-SPACE).
+
+The strategy space is the paper account's own decision (the operator's, 3 Nov 2026) and rests on
+no measured edge, so a prod profile -- or any real-money venue's credentials, which force it --
+runs it OFF at every door (a ``TBOT_*`` line, a settings row and the boot's own path), and OFF
+means it reads, tracks and orders nothing. A separate dict from :data:`PROD_PINNED` on purpose, as
+:data:`MACD_RSI_PINNED` is: that one is held to an exact equality by
+``test_the_prod_pins_and_floors_come_from_the_documented_rollback``. :func:`enforce_profile`
+applies it after the environment AND after the settings table, judged with ``is not`` so a ``0``
+or a string does not slip by.
+"""
+
+STRATEGY_SPACE_ROLLBACK: dict[str, Any] = {"strategy_space_enabled": False,
+                                           "strategy_space_mode": "shadow"}
+"""The rows that put the bot back as it was (STRATEGY-SPACE): the switch off, or the mode at
+``shadow`` (still reads and tracks, never orders).
+
+Rows to **keep**, not to clear, for the reason :data:`MACD_RSI_ROLLBACK`'s are: the built-in
+defaults (ON, ``act``) ARE the paper decision, so deleting a row re-seeds them and silently undoes
+the rollback -- and an undone ``shadow`` row is the dangerous direction, an order placed that the
+operator had stopped. Both keys are NEW, so no old default can have seeded a stale copy and a row
+at one of these values is always the operator going back. :func:`standing_rollback_rows` names
+them (judged by exact type and value) so :mod:`tbot.storage.config_sync` leaves them. The one row
+that stops a new entry is ``strategy_space_enabled`` false, then a restart.
+"""
+
+EARNINGS_BLACKOUT_MODES: tuple[str, ...] = ("full", "same_day")
+"""What ``earnings_blackout_mode`` may hold, from ANY source (R17-SAME-DAY, 19 Oct 2026). Declared
+once: the settings table's format check, the environment's meaningless-value check and the one
+reader (``tbot.data.events.earnings_blackout_mode``) all read it. ``full`` is R17 as it was;
+``same_day`` is the paper decision. The values are exact lower-case words: ``Full`` and
+``same-day`` are not modes, and a reader that finds anything else runs ``full``."""
+
+R17_PINNED: dict[str, Any] = {"earnings_blackout_mode": "full"}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (R17-SAME-DAY).
+
+Opening R17's earnings blackout to same-day trades is the paper account's own decision (the
+operator's, 19 Oct 2026) and rests on no measurement, so a prod profile -- or any real-money
+venue's credentials, which force it -- runs the full blackout at every door (a ``TBOT_*`` line, a
+settings row and the boot's own path). A separate dict from :data:`PROD_PINNED` on purpose, as
+:data:`MACD_RSI_PINNED` is: that one is held to an exact equality by
+``test_the_prod_pins_and_floors_come_from_the_documented_rollback``. :func:`enforce_profile`
+applies it after the environment AND after the settings table, and a value that is not the exact
+string ``full`` (of any type) is replaced.
+"""
+
+R17_ROLLBACK: dict[str, Any] = {"earnings_blackout_mode": "full"}
+"""The one row that puts R17 back as it was (R17-SAME-DAY): ``earnings_blackout_mode`` ``full``.
+
+A row to **keep**, not to clear, for the reason :data:`MACD_RSI_ROLLBACK`'s are: the built-in
+default (``same_day``) IS the paper decision, so deleting the ``full`` row re-seeds it and
+silently undoes the rollback. The key is NEW, so no old default can have seeded a stale ``full``
+and a row at this value is always the operator going back. :func:`standing_rollback_rows` names it
+so :mod:`tbot.storage.config_sync` leaves it. Then restart.
+"""
+
 EXIT_FILL_RANGES: dict[str, tuple[int, int]] = {
     "exit_first_concession_ticks": (0, 10),
     "exit_retry_max_in_cycle": (0, 2),
@@ -2584,6 +3171,23 @@ nothing to clear": the boot names it every start with the command that clears it
 :func:`tbot.storage.config_sync.describe` says the same. Naming it on the command line clears it.
 """
 
+OLD_KEY_ROLLBACKS: dict[str, Any] = {
+    **DRIVE_TRIGGER_ROLLBACK,
+    **{k: v for k, v in FRIDAY_ROLLBACK.items() if k not in FRIDAY_NEW_KEYS},
+}
+"""Every rollback row whose KEY is old, so a row at the rollback value is also what an earlier
+seeding wrote and a value cannot say which (the DRIVE-TRIGGER ambiguity): the drive's two and
+FRIDAY-MODE's six old keys. :mod:`tbot.storage.config_sync` keeps them through a bare ``--apply``
+and never calls them "kept on purpose, nothing to clear"; the boot names them with the command that
+clears them by name."""
+
+OLD_KEY_SINCE: dict[str, str] = {
+    **dict.fromkeys(DRIVE_TRIGGER_ROLLBACK, "13 Oct 2026"),
+    **dict.fromkeys((k for k in FRIDAY_ROLLBACK if k not in FRIDAY_NEW_KEYS), "19 Oct 2026"),
+}
+"""The date each key in :data:`OLD_KEY_ROLLBACKS` last changed, for the sentence that says the row
+holds "the value from before" it."""
+
 PROD_FLOORS: dict[str, float] = {
     "target_friction_multiple": QUICK_PROFIT_ROLLBACK["target_friction_multiple"],
 }
@@ -2594,6 +3198,37 @@ is the only one: a prod account refuses a trade whose friction exceeds a tenth o
 and the operator's paper override (multiple 4) is for paper money only. ``enforce_profile``
 applies it with ``max`` after the environment AND after the settings table, so neither a
 ``TBOT_`` line nor a shared row can lower it.
+"""
+
+SHADOW_AUTO_PROMOTION_PINNED: dict[str, Any] = {"shadow_auto_promotion_enabled": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says
+(SHADOW-AUTO-PROMOTE, 9 Nov 2026).
+
+Shadow auto-promotion is the paper account's own decision (the operator's, 9 Nov 2026) and is
+the ONE mechanism in this codebase that may write a live settings row with no human approval
+step -- at a 5-trade floor far noisier than this file's usual bars. A prod profile, or any
+real-money venue's credentials, runs it OFF at every door (a ``TBOT_*`` line, a settings row
+and the boot's own path), and OFF means :func:`tbot.learning.shadow_auto_promotion.
+maybe_run_nightly` returns ``None`` without touching the database at all. A separate dict
+from :data:`PROD_PINNED` on purpose, as :data:`MACD_RSI_PINNED` is: that one is held to an
+exact equality by ``test_the_prod_pins_and_floors_come_from_the_documented_rollback``.
+:func:`enforce_profile` applies it after the environment AND after the settings table, judged
+with ``is not`` so a ``0`` or a string does not slip by.
+"""
+
+SHADOW_AUTO_PROMOTION_ROLLBACK: dict[str, Any] = {"shadow_auto_promotion_enabled": False}
+"""The one row that puts shadow auto-promotion back off (SHADOW-AUTO-PROMOTE): the switch
+false.
+
+A row to **keep**, not to clear, for the reason :data:`MACD_RSI_ROLLBACK`'s are: the built-in
+default (``True``) IS the paper decision, so deleting the ``False`` row re-seeds ``True`` and
+silently undoes the rollback. The key is NEW, so no old default can have seeded a stale
+``False`` and a row at this value is always the operator going back.
+:func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it. Turning
+the switch off stops FUTURE automatic writes only -- it is not itself an undo of a settings
+row this mechanism already wrote; a value it already applied stands until a human changes it
+again, the same "the switch is the off switch, not a time machine" property every other
+override in this file already has.
 """
 
 PROD_PINNED: dict[str, Any] = {
@@ -2620,6 +3255,19 @@ PROD_PINNED: dict[str, Any] = {
     # admits the contracts the drive was measured to lose on). Prod keeps the two hours the
     # filters were derived for, whatever a row or a line says.
     "entry_decay_horizon_hours": ENTRY_DECAY_PROD_HOURS,
+    # FRIDAY-MODE (19 Oct 2026): a take-profit that scales with the price paid is the paper
+    # account's own decision ("Prod unchanged"). Prod keeps the flat tier (and the tier is off
+    # there anyway): zero, whatever a row or a line says. The size and window dials are CEILINGS
+    # (`PROD_CEILINGS`), because for those a lower number is the safe direction.
+    "quick_profit_fraction": PRE_FRIDAY["quick_profit_fraction"],
+    # SENSITIVITY-1102-NEWS (2 Nov 2026): running on the chart alone, with the news path
+    # skipped, is the paper account's own experiment ("we can ignore news for now"). Unlike
+    # every pin above, this one holds `True` rather than a conservative `False`/old value --
+    # the pre-override behaviour (every path tried, news first) IS the `True` state, so pinning
+    # prod to `True` is pinning it to what it already ran, not to a new restriction. A settings
+    # row or a `TBOT_NEWS_CLUSTER_ENABLED=false` line reaching a prod profile, or any real-money
+    # venue's credentials, is refused the same way the give-back rung and the loser cut are.
+    "news_cluster_enabled": True,
 }
 """Keys a PROD profile runs at exactly the pre-override value, whatever any source says.
 
@@ -2644,6 +3292,12 @@ give-back rung and a 25% stop (the loser cut stays off, as it was), prod keeps t
 measured on -- no give-back and the ladder's own 0.50 stop, and the cut off above -- whatever a
 row or a line says, at every door (``test_a_prod_host_ran_the_papers_ladder_through_the_environment``,
 ``..._through_a_settings_row`` and ``test_a_prod_host_booted_with_the_papers_ladder``).
+
+``news_cluster_enabled`` joined on 2 Nov 2026 (SENSITIVITY-1102-NEWS): running on the chart
+alone, with the news path skipped, is the paper account's own experiment ("we can ignore news
+for now"). Prod keeps every path tried, news first -- the pre-override behaviour, which is why
+this is the one pin held to ``True`` rather than a conservative ``False`` or an old literal --
+whatever a row or a line says (``test_a_prod_host_kept_the_news_path_on``).
 """
 
 _PROD_BRAKES = frozenset({"drawdown_halt_fraction",
@@ -2666,6 +3320,17 @@ caught here; :func:`_refuse_meaningless` is what keeps an explicit zero
 elsewhere in the file from being confused with one that arrived by typo.
 """
 
+_PROD_ZERO_IS_NO_LIMIT = frozenset({"max_cost_per_contract", "daily_trading_budget"})
+"""The prod ceilings where ZERO means no limit rather than a tight one (FRIDAY-MODE, 19 Oct 2026).
+
+R16 reads ``if max_contract`` and ``if budget``, so ``0`` on either is *no* limit (see
+:data:`_POSITIVE_ONLY`'s docstring), and an environment line may hold it (a settings row cannot: its
+bound floors at 10). The plain clamp (``asked > ceiling``) keeps a zero, because zero is arithmetically
+less than the ceiling -- so a prod host with ``TBOT_MAX_COST_PER_CONTRACT=0`` would have run with NO
+per-contract limit under a ceiling that exists to hold it at $250. Zero is loose here, as a negative
+is on the two brakes (:data:`_PROD_BRAKES`). A negative stays tight: it refuses every trade.
+"""
+
 _BOOL_TRUE = frozenset({"true", "1", "yes", "on"})
 _BOOL_FALSE = frozenset({"false", "0", "no", "off"})
 
@@ -2673,6 +3338,7 @@ _BOOL_FALSE = frozenset({"false", "0", "no", "off"})
 ENV_RANGES: dict[str, tuple[float, float]] = {
     "drawdown_halt_fraction": (0.0, 1.0),
     **QUICK_PROFIT_RANGES,
+    **FRIDAY_RANGES,
     **DYN_LITE_RANGES,
     **GIVEBACK_RANGES,
     **ENTRY_DECAY_RANGES,
@@ -2718,7 +3384,12 @@ ENV_RANGES.update(MACD_RSI_RANGES)
 """MACD-RSI's eight numbers bound a ``TBOT_*`` line exactly as they bound a settings row."""
 
 ENV_RANGES.update(MACD_RSI_WATCH_RANGES)
+ENV_RANGES.update(LONG_TERM_RANGES)
+"""LONG-TERM's nine dials bound a ``TBOT_*`` line exactly as they bound a settings row."""
 """The MACD/RSI watcher's numbers bound a ``TBOT_*`` line exactly as they bound a settings row."""
+
+ENV_RANGES.update(STRATEGY_SPACE_RANGES)
+"""STRATEGY-SPACE's three numbers bound a ``TBOT_*`` line exactly as they bound a settings row."""
 
 
 def _in_range(env_name: str, key: str, value: Any) -> Any:
@@ -2855,6 +3526,7 @@ _CEILINGS = frozenset({
     "opening_drive_budget_share",
     "opening_drive_max_fires_per_day",
     "macd_rsi_max_fires_per_day",
+    "strategy_space_max_fires_per_day",
     "opening_drive_end_min",
     "opening_drive_max_bar_age_s",
     "max_dte",
@@ -2992,6 +3664,33 @@ def _refuse_meaningless(env_name: str, key: str, value: Any) -> Any:
         why = f"is not one of {list(TREND_MODES)}"
         # The reading that can only SELL less: an unreadable mode is the rung switched off.
         replacement = "off"
+    elif key == "earnings_blackout_mode":
+        # R17-SAME-DAY: an unreadable mode is NEVER read as the nearest real one. It is refused at
+        # ERROR and the FULL blackout stands -- the reading that can only refuse more, never
+        # open a window the operator did not mean (`Same-Day` and `sameday` are not `same_day`).
+        normal = str(value).strip().lower()
+        if normal in EARNINGS_BLACKOUT_MODES:
+            return normal
+        why = f"is not one of {list(EARNINGS_BLACKOUT_MODES)}"
+        replacement = R17_PINNED["earnings_blackout_mode"]
+    elif key == "strategy_space_mode":
+        # STRATEGY-SPACE: an unreadable mode is NEVER read as the nearest real one. It is refused
+        # at ERROR and read as `shadow`, the reading that tracks every signal and cannot order --
+        # not as the shipped `act`, which would place the orders the line was meant to stop.
+        normal = str(value).strip().lower()
+        if normal in STRATEGY_SPACE_MODES:
+            return normal
+        why = f"is not one of {list(STRATEGY_SPACE_MODES)}"
+        replacement = "shadow"
+    elif key in ("opening_drive_mode", "macd_rsi_mode", "signal_desk_mode", "long_term_mode"):
+        # TIER-PROMOTION: an unreadable mode is NEVER read as the nearest real one. It is refused
+        # at ERROR and read as `shadow`, the reading that tracks and grades but cannot order --
+        # not as `act`, which would place the order the line was meant to stop.
+        normal = str(value).strip().lower()
+        if normal in PROPOSER_TIER_MODES:
+            return normal
+        why = f"is not one of {list(PROPOSER_TIER_MODES)}"
+        replacement = "shadow"
     elif key == "chart_gate_mode":
         # An unreadable mode is NEVER read as the nearest real one (CHART-GATE): it is refused at
         # ERROR and the shipped default stands. (A prod profile pins `veto` after this.)
@@ -3077,12 +3776,38 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # Manual close (OPERATOR-MANUAL-CLOSE, 9 Nov 2026): the same reasoning, one row, a NEW key.
     kept |= frozenset(k for k, v in MANUAL_CLOSE_ROLLBACK.items()
                       if k in rows and rows[k] is v)
+    # LONG-TERM (27 Oct 2026): the way back is four rows (`long_term_enabled` false; its
+    # capital, per-contract cap and daily cap at their floors), deliberate in either state of
+    # every switch above for the chart gate's reason: all four keys are NEW, no old default can
+    # have seeded a stale copy, and a bare `--apply` would delete them and re-seed the
+    # operator's decision.
+    kept |= frozenset(k for k, v in LONG_TERM_ROLLBACK.items()
+                      if k in rows and rows[k] == v)
+    # STRATEGY-SPACE (3 Nov 2026): the way back is one row (`strategy_space_enabled` false), or a
+    # `strategy_space_mode` row at `shadow` (still reads and tracks, never orders). Both keys are
+    # NEW, so no old default can have seeded a stale copy, and a bare `--apply` would delete the
+    # row and re-seed ON / `act` -- an order placed that the operator had stopped. Judged by exact
+    # type and value (a bool with `is`, the mode as the exact string), so a 0 is not a rollback.
+    kept |= frozenset(k for k, v in STRATEGY_SPACE_ROLLBACK.items()
+                      if k in rows and type(rows[k]) is type(v) and rows[k] == v)
+    # R17-SAME-DAY (19 Oct 2026): the way back is one row (`earnings_blackout_mode` full), a NEW
+    # key with no stale seeded copy; a bare `--apply` would delete it and re-seed `same_day`.
+    kept |= frozenset(k for k, v in R17_ROLLBACK.items()
+                      if k in rows and type(rows[k]) is str and rows[k] == v)
     # DRIVE-TRIGGER (13 Oct 2026): the trigger's and the re-entry gap's way back is one row each.
     # Kept through a bare `--apply` like the others, but these two keys are OLD, so a row at the
     # value is also what an earlier seeding wrote: see :data:`DRIVE_TRIGGER_ROLLBACK`. It is kept,
     # and `config_sync.describe` and the boot line never call it "kept on purpose".
     kept |= frozenset(k for k, v in DRIVE_TRIGGER_ROLLBACK.items()
                       if k in rows and rows[k] == v)
+    # FRIDAY-MODE (19 Oct 2026): the way back is five rows, deliberate in either state of every
+    # switch above (the three trade/fire counts left this set on 27 Oct 2026, reverted to current
+    # defaults instead of rolled back). The two NEW keys' rollback values cannot have been seeded
+    # by an old default; the three OLD keys' can (`OLD_KEY_ROLLBACKS`), and are kept all the same:
+    # a bare `--apply` must never undo a rollback, and the boot and `config_sync.describe` say
+    # they may be stale.
+    kept |= frozenset(k for k, v in FRIDAY_ROLLBACK.items()
+                      if k in rows and type(rows[k]) is type(v) and rows[k] == v)
     master = next(k for k, v in QUICK_PROFIT_ROLLBACK.items() if isinstance(v, bool))
     switch = rows.get(master, config.get(master))
     if switch is QUICK_PROFIT_ROLLBACK[master]:
@@ -3100,6 +3825,11 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # operator's rollback. An int only: `False == 0` is not the operator going back.
     exit_fill = frozenset(k for k, v in EXIT_FILL_ROLLBACK.items()
                           if k in rows and type(rows[k]) is int and rows[k] == v)
+    # SHADOW-AUTO-PROMOTE (9 Nov 2026): the way back is one row (the switch false), a NEW key
+    # with no stale seeded copy; a bare `--apply` would delete it and re-seed the paper
+    # default (True) under the operator's rollback. A bool only, judged with `is`.
+    kept |= frozenset(k for k, v in SHADOW_AUTO_PROMOTION_ROLLBACK.items()
+                      if k in rows and rows[k] is v)
     return kept | watch | exit_fill
 
 
@@ -3305,7 +4035,8 @@ def enforce_profile(cfg: dict[str, Any],
             # overlay that never passed through that layer, so the checks stay
             # here too.)
             loose = (not math.isfinite(asked) or asked > ceiling
-                     or (key in _PROD_BRAKES and asked < 0))
+                     or (key in _PROD_BRAKES and asked < 0)
+                     or (key in _PROD_ZERO_IS_NO_LIMIT and asked == 0))
             if loose:
                 log.warning(
                     "prod: %s=%s is looser than the %s ceiling; using %s. Prod "
@@ -3329,7 +4060,8 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r is the paper override; using %r. The quick-profit "
                     "tier, the one-hour hold, the loser cut, the give-back rung, the "
-                    "25%% stop and the one-hour entry decay horizon are paper-only",
+                    "25%% stop, the one-hour entry decay horizon and running on the "
+                    "chart alone with news skipped are paper-only",
                     key, cfg[key], pinned)
                 cfg[key] = pinned
         # CHART-GATE (13 Oct 2026): the gate is the paper account's own decision and the
@@ -3365,6 +4097,38 @@ def enforce_profile(cfg: dict[str, Any],
                     "prod: %s=%r is the paper account's manual-close CLI; using %r. Manual "
                     "close runs on paper only", key, cfg[key], pinned)
                 cfg[key] = pinned
+        # LONG-TERM (27 Oct 2026): the operator's long-term strategy is the paper account's own
+        # decision and has shown no edge (every real variant lost money on 21 sessions, Part A
+        # of docs/audit/research/long-term-strategy.md). A prod profile (or any real-money
+        # venue's credentials) runs it OFF at every door. Judged with `is not`, so a `0` or a
+        # string does not slip by.
+        for key, pinned in LONG_TERM_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r is the paper account's long-term strategy; using %r. The "
+                    "operator's long-term rule runs on paper only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # STRATEGY-SPACE (3 Nov 2026): the operator's strategy space is the paper account's own
+        # decision and rests on no measured edge. A prod profile (or any real-money venue's
+        # credentials) runs it OFF at every door, and OFF reads, tracks and orders nothing. Judged
+        # with `is not`, so a `0` or a string does not slip by.
+        for key, pinned in STRATEGY_SPACE_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r is the paper account's strategy space; using %r. The strategy "
+                    "space runs on paper only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # R17-SAME-DAY (19 Oct 2026): opening R17's earnings blackout to same-day trades is the
+        # paper account's own decision and rests on no measurement. A prod profile (or any
+        # real-money venue's credentials) runs the FULL blackout at every door. Judged by exact
+        # equality with the pinned string, so a `True`, a number or `Full` does not slip by.
+        for key, pinned in R17_PINNED.items():
+            if key in cfg and not (type(cfg[key]) is str and cfg[key] == pinned):
+                log.warning(
+                    "prod: %s=%r is the paper account's R17 same-day mode; using %r. Opening "
+                    "the earnings blackout to same-day trades is paper-only", key, cfg[key],
+                    pinned)
+                cfg[key] = pinned
         # EXIT-FILL (13 Oct 2026): the exit's tick concession and its in-cycle retry are the
         # paper account's own decision. A prod profile offers every exit once, at the printed
         # bid, whatever a line or a row says -- a value that is not the pin, of any type, is
@@ -3375,6 +4139,18 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r is the paper account's exit-fill dial; using %r. The exit's "
                     "tick concession and its in-cycle retry are paper-only", key, cfg[key],
+                    pinned)
+                cfg[key] = pinned
+        # SHADOW-AUTO-PROMOTE (9 Nov 2026): automatically writing a settings row with no human
+        # approval step is the paper account's own decision and rests on a 5-trade floor far
+        # noisier than this file's usual bars. A prod profile (or any real-money venue's
+        # credentials) runs it OFF at every door. Judged with `is not`, so a `0` or a string
+        # does not slip by.
+        for key, pinned in SHADOW_AUTO_PROMOTION_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r is the paper account's shadow auto-promotion; using %r. "
+                    "Automatic, unapproved settings writes run on paper only", key, cfg[key],
                     pinned)
                 cfg[key] = pinned
         # DRIVE-TRIGGER (13 Oct 2026): the earlier trigger and the one-minute re-entry gap are the

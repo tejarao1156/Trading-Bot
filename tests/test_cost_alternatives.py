@@ -988,10 +988,15 @@ def test_nothing_in_the_bot_imports_the_cost_alternatives_recorder():
     # it. It is off the trading path by its own test (nothing under src imports it).
     # The FLIP-A reversal shadow is a third such tool; it prices through this module's chain view
     # and pricing, and tests/test_flip_shadow.py pins that nothing under src imports it.
+    # STRATEGY-SPACE's own offline backtest (3 Nov 2026) is a fourth: it reuses this module's
+    # leg/chain/quote construction (``leg_from_book``, ``chain_view``, ``option_quote``) instead of
+    # duplicating it, reads every store read-only, places no order, and nothing under src imports it
+    # either (only scripts/strategy_space_backtest.py does, a read-only CLI).
     peers = {ROOT / "src" / "tbot" / "research" / "entry_arms.py",
              ROOT / "scripts" / "replay_entry_arms.py",
              ROOT / "src" / "tbot" / "research" / "flip_shadow.py",
-             ROOT / "scripts" / "replay_flip_shadow.py"}
+             ROOT / "scripts" / "replay_flip_shadow.py",
+             ROOT / "src" / "tbot" / "strategy_space" / "backtest.py"}
     for path in (ROOT / "src" / "tbot").rglob("*.py"):
         if path == MODULE or path in peers:
             continue

@@ -28,7 +28,7 @@ from tbot.app import (
 )
 from tbot.broker.base import Fill
 from tbot.data.chain import OptionQuote
-from tbot.data.webull_chain import StockPrint, WatchRefresh
+from tbot.data.webull_chain import SNAPSHOT_REQUESTS_PER_60S, StockPrint, WatchRefresh
 from tbot.engine import CycleResult
 from tbot.market_calendar import ET
 from tbot.ops.health import Level
@@ -769,7 +769,7 @@ def test_the_watch_published_the_marks_it_read_between_two_cycles(tmp_path: Path
         assert reading.marks[sym] == pytest.approx(
             (quotes[sym].bid + quotes[sym].ask) / 2.0)
     assert reading.spot == 350.0
-    assert reading.window_cap == 48 and reading.window_used >= 1
+    assert reading.window_cap == SNAPSHOT_REQUESTS_PER_60S and reading.window_used >= 1
     assert len(reader.watch_at) == reading.ticks
     day_rows = rec.ticks(tl.wall().astimezone(ET).date())
     assert len(day_rows) == reading.ticks

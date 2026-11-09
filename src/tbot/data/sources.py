@@ -43,6 +43,7 @@ from tbot.data.fetch import (
     FetchResult,
 )
 from tbot.data.news import (
+    _REDIRECTOR_HOSTS,
     NewsItem,
     TimestampKind,
     TimestampPrecision,
@@ -328,6 +329,32 @@ def _stable_link_id(link: str | None) -> str | None:
     return urlunsplit(parts)
 
 
+def _link_is_redirector_wrapped(link: str | None) -> bool:
+    """Whether ``link``'s own host is a known redirector (bing/msn/google).
+
+    ``_stable_link_id`` returns non-``None`` for almost any parseable link --
+    ``_publisher_link`` falls through to ``return host, parts`` unchanged for
+    a host it does not recognise as a redirector, which is a trivial identity,
+    not a real unwrap. A caller deciding whether to trust that identity over a
+    feed's own ``<guid>`` needs to know which case it is: only a link that
+    actually came wrapped in a known redirector is unstable *because of* that
+    wrapping, which is the one case a ``<guid>`` cannot be trusted to fix --
+    see ``parse_rss``'s own ``guid = _stable_link_id(link) or ...`` ordering
+    and its comment.
+    """
+    if not link:
+        return False
+    try:
+        parts = urlsplit(link.strip())
+    except ValueError:
+        return False
+    host = parts.netloc.lower().split("@")[-1].split(":")[0].removeprefix("www.")
+    if "." not in host:
+        return False
+    registrable = ".".join(host.rsplit(".", 2)[-2:])
+    return registrable in _REDIRECTOR_HOSTS
+
+
 def parse_rss(body: bytes, source: str) -> list[NewsItem]:
     """Parse RSS or Atom into news items.
 
@@ -366,7 +393,30 @@ def parse_rss(body: bytes, source: str) -> list[NewsItem]:
         # apiclick.aspx carries a per-request `tid` token) to the real article
         # URL underneath, which does not change between polls. See its
         # docstring and `tests/test_a_bing_click_token_minted_a_new_story_every_poll.py`.
-        guid = node.findtext("guid") or _stable_link_id(link) or link or title
+        #
+        # Tried BEFORE `<guid>` when `link` itself is redirector-wrapped, not
+        # after -- confirmed live against the running store, 2026-11-09:
+        # bing_news now emits a `<guid>` on at least some polls, and that
+        # `<guid>` is itself just the wrapped `link` restated, `tid` and all
+        # (e.g. same story, consecutive one-minute polls,
+        # `tid=6ab4680381bf4d7ea4d059c143c7d584` then
+        # `tid=6ab4683fbf344c6fb8c021531a297650`, 19,005 post-Sept-24 `bing_news`
+        # rows collapsing to only 1,047 distinct titles -- averaging 18.2 rows
+        # per real story, not the ~1 the Sept 24 fix intended). The old
+        # `node.findtext("guid") or ...` order let that unstable `<guid>` win
+        # before `_stable_link_id` ever ran, silently reopening the exact
+        # defect the Sept 24 fix closed.
+        #
+        # Guarded by `_link_is_redirector_wrapped`, not a bare
+        # `_stable_link_id(link) is not None` check: `_stable_link_id` returns
+        # non-None for almost ANY parseable link (`_publisher_link` falls
+        # through to the link's own identity unchanged for a host it does not
+        # recognise as a redirector), so that bare check would make it win
+        # over every feed's legitimate `<guid>`, not just bing_news's unstable
+        # one -- caught by this file's own
+        # `test_a_genuine_guid_on_a_non_redirector_link_still_wins`.
+        guid = ((_stable_link_id(link) if _link_is_redirector_wrapped(link) else None)
+                or node.findtext("guid") or link or title)
         src_node = node.find("source")
         # A feed that states who wrote the story is better evidence than the
         # domain it happens to link to, so it still wins where it exists.

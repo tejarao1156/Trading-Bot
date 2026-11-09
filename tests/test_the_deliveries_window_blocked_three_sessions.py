@@ -127,11 +127,14 @@ def test_the_earnings_blackout_was_loosened_with_the_deliveries_window(monkeypat
     monkeypatch.setattr(events, "TSLA_SCHEDULE", [
         e for e in TSLA_SCHEDULE if e.kind == "deliveries"] + [confirmed, nxt])
 
+    full = {**ctx().config, "earnings_blackout_mode": "full"}      # the window as it stood
+
     def r17(now):
         # Expires the next day: only the window decides, not the spanning half.
         intent = single_leg(quote=quote(expiry=now.date() + dt.timedelta(days=1)),
                             submitted_at=now)
-        return r17_no_premium_across_earnings(intent, ctx(now=now, asof=now.date()))
+        return r17_no_premium_across_earnings(
+            intent, ctx(now=now, asof=now.date(), config=full))
 
     refused = (_et(10, 18, 16, 6),    # three days before, just inside
                _et(10, 19, 10, 0), _et(10, 20, 10, 0),
@@ -213,7 +216,10 @@ SWITCH = "deliveries_blackout_intraday"
 
 
 def _r17_with(now: dt.datetime, **config):
-    cfg = {**ctx().config, **config}
+    # `full`: these tests are about the DELIVERIES switch and the unchanged EARNINGS window. The
+    # paper default is now `same_day` (R17-SAME-DAY, 19 Oct 2026), which opens the earnings
+    # window to a position the flatten closes the same day; tests/test_r17_same_day.py holds it.
+    cfg = {**ctx().config, "earnings_blackout_mode": "full", **config}
     intent = single_leg(quote=quote(expiry=EXPIRY), submitted_at=now)
     return r17_no_premium_across_earnings(
         intent, ctx(now=now, asof=now.date(), config=cfg))

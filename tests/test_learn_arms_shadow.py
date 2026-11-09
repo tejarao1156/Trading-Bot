@@ -58,6 +58,7 @@ from tbot.web.api import DashboardState, create_app
 from tests._recorded_drive_chains import BASE, recorded_chains
 from tests.legacy_chart_gate import LEGACY_NO_CHART_GATE
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
+from tests.legacy_friday import LEGACY_FRIDAY
 from tests.page_harness import js, run_page
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -288,6 +289,9 @@ def app(tmp_path):
     a.config["opening_drive_budget_share"] = 0.5
     a.config.update(LEGACY_ENTRY_HORIZON)
     a.config.update(LEGACY_NO_CHART_GATE)
+    # five firing cycles in a row need the fifteen fires a day this was written under; FRIDAY-MODE
+    # (19 Oct 2026) took the drive to one. The subject is "once per session", not the cap.
+    a.config.update(LEGACY_FRIDAY)
     yield a
     a.close()
 

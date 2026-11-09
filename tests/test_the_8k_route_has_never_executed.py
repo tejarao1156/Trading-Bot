@@ -330,3 +330,52 @@ def test_the_same_items_under_an_unscheduled_class_do_act(snapshot, event_class)
     view = _decided(snapshot, [cluster])
     assert view.carried_by == "news" and view.cluster is cluster
     assert view.reading.is_actionable, view.reading.blockers
+
+
+# ------------------------------------- the news-cluster switch (SENSITIVITY-1102)
+def test_news_cluster_enabled_false_skips_news_and_falls_to_structural_or_chart(
+        snapshot):
+    """The operator's "ignore news for now" switch, `news_cluster_enabled`.
+
+    Same cluster as the control two tests up -- an UNCLASSIFIED story with a
+    clear direction, scoring well above the 0.40 floor, which that control
+    proves actually carries the view by default -- and the same chart and
+    daily closes `test_the_structural_reading_ignored_the_ceiling_it_was_built_under`
+    (test_conviction.py) uses to reach a structural reading with no cluster at
+    all. With the switch at its default (``True``) this cluster still carries
+    the view. With it ``False`` the news-scoring loop must be skipped
+    entirely -- not merely outscored -- so `best`/`best_cluster` start and stay
+    `None`, and the very same inputs fall straight through to the structural
+    reading the rest of `build_view` was already going to reach given an empty
+    cluster list. Everything else -- the blackout, the capability ceiling, the
+    structural and chart-only functions themselves -- is untouched by the
+    switch and is proved so by both calls sharing every other argument.
+    """
+    from test_conviction import _hot_chart
+
+    from tbot.compute.marketview import build_view
+
+    at = snapshot.ingest_ts
+    filing = _filing(at, age=dt.timedelta(minutes=10))
+    cluster = _with_a_directional_wire(filing, at, EventClass.UNCLASSIFIED)
+
+    closes = [300.0]
+    for i in range(29):
+        closes.append(closes[-1] * (1.06 if i % 2 else 1 / 1.06))
+
+    with_news = build_view(snapshot, [cluster], now=at, chart=_hot_chart(),
+                           sources_agreeing=2, daily_closes=closes)
+    assert with_news.carried_by == "news" and with_news.cluster is cluster, (
+        "the control: this cluster must actually carry the view by default, "
+        "or the test below proves nothing about the switch")
+
+    switched_off = build_view(snapshot, [cluster], now=at, chart=_hot_chart(),
+                              sources_agreeing=2, daily_closes=closes,
+                              news_cluster_enabled=False)
+    assert switched_off.carried_by != "news"
+    assert switched_off.cluster is None, (
+        "the news loop ran anyway: best_cluster must never be set while the "
+        "switch is off")
+    assert switched_off.carried_by == "structure", (
+        "same chart and closes as the proven structural-reading test; the "
+        "switch changed which path wins, not what the fallback produces")

@@ -45,8 +45,19 @@ SIDECAR = ("tbot.ops.llm_service",)
 
 # Types that exist for the model layer alone.
 MODEL_ONLY_NAMES = {"NewsView2", "DriveView", "Subject", "DecisionAnswer", "ParseOutcome",
-                    "ChatReply", "DecisionReply", "ChatRequest", "DecisionRequest"}
+                    "ChatReply", "DecisionReply", "ChatRequest", "DecisionRequest",
+                    "ParamCouncilAnswer"}
 MODELISH = ("llm", "model", "mimo", "jev", "openrouter", "agent")
+
+# Vendored third-party code kept byte-identical to its upstream source
+# (src/tbot/research/kronos_vendor/NOTICE.md: github.com/shiyu-coder/Kronos,
+# commit 67b630e67f6a18c9e9be918d9b4337c960db1e9a, MIT, sha256-checked). Its
+# own internal relative import (``model/__init__.py``'s ``from .kronos import
+# ...``) is the correct, unmodified upstream style, not a modularity boundary
+# question this scanner exists to police -- and the file is not edited to
+# satisfy this scanner, which would break the byte-identical-to-upstream
+# guarantee the vendoring depends on.
+VENDORED_DIR = SRC / "research" / "kronos_vendor"
 
 
 def _module_name(path: pathlib.Path) -> str:
@@ -60,14 +71,21 @@ def _under(name: str, prefix: str) -> bool:
     return name == prefix or name.startswith(prefix + ".")
 
 
+def _is_vendored_path(path: pathlib.Path) -> bool:
+    return VENDORED_DIR in path.parents
+
+
 def _imports(path: pathlib.Path) -> list[tuple[str, set[str], int]]:
     """``(module, names taken from it, line)`` for every import in a file."""
     out: list[tuple[str, set[str], int]] = []
+    vendored = _is_vendored_path(path)
     for node in ast.walk(ast.parse(path.read_text())):
         if isinstance(node, ast.Import):
             out.extend((alias.name, set(), node.lineno) for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
-            assert node.level == 0, f"{path}: a relative import"
+            if node.level != 0:
+                assert vendored, f"{path}: a relative import"
+                continue
             if node.module:
                 out.append((node.module, {a.name for a in node.names}, node.lineno))
     return out

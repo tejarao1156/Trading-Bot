@@ -45,6 +45,11 @@ from tests.test_config_sync import _Rows, _Table
 NOW = dt.datetime(2026, 10, 13, 12, 0, tzinfo=dt.UTC)
 PROD = {"TBOT_PROFILE": "prod"}
 
+# The three as they ship. 15 and 15 from 13 Oct 2026; FRIDAY-MODE of 19 Oct 2026 moved the two
+# counts to 1 ("max 1 new trade per day"); the operator's 27 Oct 2026 decision ("try multiple
+# different strategies at a time") reverted FRIDAY-MODE's one-trade cap back to 15, so both
+# counts are 15 again and judged by THIS file's one reading (CAP_KEYS), as before 19 Oct 2026.
+# The position fraction is unaffected and stays the 13 Oct 0.40.
 OPERATOR_CAPS = {"max_trades_per_day": 15, "opening_drive_max_fires_per_day": 15,
                  "max_position_fraction": 0.40}
 OLD_ROWS = {"max_trades_per_day": 20, "opening_drive_max_fires_per_day": 8,
@@ -61,7 +66,12 @@ def _no_tbot_environment(monkeypatch):
 
 # ------------------------------------------------------------------- the defaults
 def test_the_trade_cap_default_was_not_the_operators_fifteen():
-    """The reproduction: the defaults said 20 trades and 8 drive fires. The operator said 15."""
+    """The reproduction: the defaults said 20 trades and 8 drive fires. The operator said 15 (13
+    Oct 2026). FRIDAY-MODE (19 Oct 2026, "max 1 new trade per day") moved both to 1; the
+    operator's 27 Oct 2026 decision reverted that back to 15, matching the pre-19-Oct cadence
+    exactly. The test still guards the SAME mistake -- a default that is not the operator's
+    number -- at the restored number, and the rule that a fire cap is never above the day's
+    trade cap."""
     cfg = load_config(env={})
     assert cfg["max_trades_per_day"] == 15
     assert cfg["opening_drive_max_fires_per_day"] == 15
@@ -126,7 +136,11 @@ def test_the_per_position_fraction_and_the_contract_cap_were_forced_to_agree_on_
     $250). On paper the operator's 40% makes the fraction the looser of the two at the configured
     float, and R2 takes the lesser of them; prod keeps the identity."""
     paper = load_config(env={})
-    assert paper["capital"] * paper["max_position_fraction"] >= paper["max_cost_per_contract"]
+    # FRIDAY-MODE (19 Oct 2026): the paper contract cap is $1,500, above 40% of the declared
+    # $1,000 float, by decision; it is reached once the deposit is on the ledger. Asked of the
+    # $5,000 float the operator named.
+    assert 5000.0 * paper["max_position_fraction"] >= paper["max_cost_per_contract"]
+    assert paper["capital"] * paper["max_position_fraction"] < paper["max_cost_per_contract"]
     prod = load_config(env=dict(PROD))
     assert prod["capital"] * prod["max_position_fraction"] == prod["max_cost_per_contract"]
 
@@ -146,7 +160,12 @@ def test_the_drive_and_r2_were_sized_on_the_old_quarter_when_the_cap_moved():
     cap = affordable_cap(cfg, Portfolio(starting_cash=base))
     assert cap == pytest.approx(0.40 * base, abs=0.005)           # $137.95
     assert drive_budget(cfg, cap) == pytest.approx(cap)
-    assert affordable_cap(cfg, Portfolio(starting_cash=1000.0)) == pytest.approx(250.0)
+    # At the declared $1,000 the 40% fraction binds ($400); the $250 contract ceiling was what
+    # bound here until FRIDAY-MODE (19 Oct 2026). With $5,000 on the book the $1,500 cap does.
+    assert affordable_cap(cfg, Portfolio(starting_cash=1000.0)) == pytest.approx(400.0)
+    assert affordable_cap(cfg, Portfolio(starting_cash=5000.0)) == pytest.approx(1500.0)
+    assert affordable_cap(load_config(env=dict(PROD)),
+                          Portfolio(starting_cash=1000.0)) == pytest.approx(250.0)
 
     def r2(limit):
         intent = single_leg(limit_price=limit)
