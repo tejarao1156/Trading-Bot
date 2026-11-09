@@ -277,6 +277,7 @@ def test_the_page_makes_forty_five_reads_per_refresh(tmp_path):
               "/api/parameter_proposals": {"available": True, "proposals": {},
                                            "demotions": {}},
               "/api/model_proposed_books": {"available": True, "proposals": {}},
+              "/api/shadow_auto_promotions": {"available": True, "promotions": {}},
               "/api/llm_council": {"available": True, "entries": []}}
     fetches = run_page(f"""
 __responses={js(routes)};
@@ -301,16 +302,20 @@ __out=made;""", tmp_path=tmp_path)
     # demotion verdicts, drawn on the Shadow/Learning tab from this one read) +
     # /api/model_proposed_books (audit 2026-11-07 section 3.7: model-proposed Strategy Lab
     # books, active and rejected alike, drawn on the Shadow/Learning tab beside the lab table) +
+    # /api/shadow_auto_promotions (SHADOW-AUTO-PROMOTE, 9 Nov 2026: every automatic settings
+    # switch-over, drawn on the Shadow/Learning tab beside the parameter proposals it is the
+    # automatic half of) +
     # /api/llm_council (the new LLM Council tab: the nightly parameter-council review, one
     # read, drawn only on that tab; the new Data tab adds no fetch of its own -- it reuses the
     # /api/market read already in the first batch).
     # Navigation adds none: every tab draws from these same reads.
-    assert sum(fetches.values()) == 50, sorted(fetches.items())
+    assert sum(fetches.values()) == 51, sorted(fetches.items())
     for path in ("/api/exit_arms", "/api/cost_alternatives", "/api/switches",
                  "/api/event_study", "/api/premarket", "/api/research_daily", "/api/macd_rsi",
                  "/api/watch_macd_rsi", "/api/long_term", "/api/strategy_status",
                  "/api/strategies", "/api/shadow_pnl", "/api/strategy_boxes",
-                 "/api/parameter_proposals", "/api/model_proposed_books", "/api/llm_council"):
+                 "/api/parameter_proposals", "/api/model_proposed_books",
+                 "/api/shadow_auto_promotions", "/api/llm_council"):
         assert fetches[path] == 1, path
     assert fetches["/api/intraday"] == 1
     assert fetches["/api/money_confidence"] == 1

@@ -90,8 +90,9 @@ from tbot.storage.db import connect_configured, migrate, utcnow_iso
 
 log = logging.getLogger(__name__)
 
-__all__ = ["REMEDY", "Cleared", "apply_overlay", "clear_rows", "describe",
-           "drift", "main", "refresh_overlay", "remedy_for", "value_sources"]
+__all__ = ["REMEDY", "AppliedRow", "Cleared", "apply_overlay", "apply_tuned_row",
+           "clear_rows", "describe", "drift", "main", "refresh_overlay", "remedy_for",
+           "value_sources"]
 
 REMEDY = "python -m tbot.storage.config_sync --apply"
 """How an operator makes the built-in value stand again.
@@ -922,6 +923,86 @@ def _bump_versions_for_tuned_keys(rows: Mapping[str, Any]) -> bool:
               f"until this is fixed by hand. Check the local database.")
         return True
     return False
+
+
+@dataclass(frozen=True, slots=True)
+class AppliedRow:
+    """The result of :func:`apply_tuned_row`: never partial. ``written`` is true only when
+    the row passed every check this file's own ``--set`` path runs, was committed in one
+    transaction, and was read back unchanged; ``problems`` explains a refusal, or carries a
+    cache-mirroring complaint on an otherwise-written row (the one case ``written`` is true
+    and ``problems`` is non-empty: the row IS in the settings table, but the local
+    last-known-good copy could not be updated to match, so the first Postgres outage after
+    this runs the old value until that is fixed by hand)."""
+
+    written: bool
+    problems: tuple[str, ...]
+
+
+def apply_tuned_row(table: Any, key: str, value: Any, *, note: str,
+                    now: str | None = None) -> AppliedRow:
+    """Write ONE settings row the exact way ``--set`` does: validated against the built-in
+    defaults, judged against the whole table for an ordering a lone key cannot express,
+    committed in one transaction, read back, and mirrored into the local last-known-good
+    cache -- callable directly by a narrowly-scoped automated caller, rather than only
+    through the CLI's own ``argparse`` surface.
+
+    This file names no config key besides ``data_dir`` (module docstring, and
+    ``tests/test_config_sync.py`` holds it to that), so this function is as generic as every
+    other function here: it writes whatever single ``key``/``value`` pair it is given, after
+    the same checks every pair given to ``--set`` already passes through. It is for ONE
+    caller today -- a mechanism that is itself the sole, narrowly-scoped exception to "a
+    settings change needs a human" (see that caller's own module for which one, and why) --
+    and nothing about this function makes it a second, looser path for anything else: every
+    refusal ``--set`` would print is a refusal here too, returned rather than printed.
+
+    Never bumps a parameter version itself; the caller decides that, exactly as ``_set_rows``
+    decides it below by calling :func:`_bump_versions_for_tuned_keys` on the rows it wrote.
+    """
+    pairs = {key: value}
+    rows, complaints = _validate_pairs(pairs)
+    if complaints:
+        return AppliedRow(False, tuple(complaints))
+
+    why = _reach(table)
+    if why:
+        return AppliedRow(False, (why,))
+
+    try:
+        raw = _read_rows(table)
+    except Exception as exc:
+        return AppliedRow(
+            False, (f"could not read the settings table ({type(exc).__name__})",))
+    standing, _unreadable = _parse_rows(raw)
+
+    refused = _judge_whole_table(standing, rows)
+    if refused:
+        return AppliedRow(False, tuple(refused))
+
+    when = now or utcnow_iso()
+    try:
+        _upsert(table, rows, note=note, now=when)
+    except Exception as exc:
+        return AppliedRow(
+            False, (f"the write did not complete ({type(exc).__name__}); a failure before "
+                    f"the commit kept no row, a failure at the commit may have kept it, and "
+                    f"this function cannot tell which",))
+
+    try:
+        missing = _not_held(table, rows)
+    except Exception as exc:
+        return AppliedRow(
+            False, (f"the row was written but could not be read back "
+                    f"({type(exc).__name__})",))
+    if missing:
+        return AppliedRow(
+            False, (f"the settings table does not hold what was written for: "
+                    f"{', '.join(missing)}",))
+
+    _cached, complaint = _cache_set(getattr(table, "cache_path", None), rows)
+    if complaint:
+        return AppliedRow(True, (complaint,))
+    return AppliedRow(True, ())
 
 
 # ---------------------------------------------------------------------- CLI
