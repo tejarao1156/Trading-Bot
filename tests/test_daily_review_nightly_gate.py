@@ -18,11 +18,14 @@ from _llm_gate_support import MON, et
 
 from tbot.llm.budget import LlmSettings
 from tbot.llm.daily_review_board import read_review_state, write_review_state
-from tbot.llm.shadow import PassReport, Shadow, load_key
+from tbot.llm.shadow import DAILY_REVIEW_DELAY_AFTER_CLOSE, PassReport, Shadow, load_key
+from tbot.market_calendar import session_for
 
 TUE = MON + dt.timedelta(days=1)
-# MON 2026-10-05 is a Monday; a regular session closes 16:00 ET.
-AFTER_CLOSE = et(16, 1)
+# MON 2026-10-05 is a Monday; a regular session closes 16:00 ET. The gate now
+# waits DAILY_REVIEW_DELAY_AFTER_CLOSE (15 minutes, DAILY-REVIEW-GAPS) past
+# that, so "after close" here means after 16:15, not merely after 16:00.
+AFTER_CLOSE = et(16, 16)
 BEFORE_CLOSE = et(15, 0)
 
 
@@ -55,7 +58,13 @@ def test_ask_daily_review_is_not_due_before_the_sessions_own_close(tmp_path, mon
     state_path = rig.data_dir / "daily_review_nightly.json"
     assert not state_path.exists()
 
-    rig.at(16, 1)
+    # Still inside the close's own 15-minute delay -- must not run yet either.
+    rig.at(16, 10)
+    rig.shadow._ask_daily_review(PassReport(at=rig.clock.now), rig.clock.now)
+    assert calls == []
+    assert not state_path.exists()
+
+    rig.at(16, 16)
     rig.shadow._ask_daily_review(PassReport(at=rig.clock.now), rig.clock.now)
     assert calls == [MON]
 
@@ -67,7 +76,7 @@ def test_ask_daily_review_is_due_again_on_a_later_trading_day(tmp_path, monkeypa
                         lambda self, report, now, day: calls.append(day))
 
     rig.shadow._ask_daily_review(PassReport(at=rig.clock.now), rig.clock.now)
-    rig.at(16, 1, day=TUE)
+    rig.at(16, 16, day=TUE)
     rig.shadow._ask_daily_review(PassReport(at=rig.clock.now), rig.clock.now)
     assert calls == [MON, TUE]
 
@@ -124,6 +133,30 @@ def test_ask_daily_review_does_not_run_on_a_weekend_and_marks_nothing_done(
     assert calls == []
     state_path = rig.data_dir / "daily_review_nightly.json"
     assert not state_path.exists()
+
+
+def test_ask_daily_review_waits_the_full_15_minutes_past_the_close(tmp_path, monkeypatch):
+    """DAILY-REVIEW-GAPS (9 Nov 2026): the operator's own words, "it has to run
+    automatically once the market closes, 15 minutes after market closes." A pass
+    at close + 10 minutes must not fire; a pass at close + 15 minutes (or later)
+    must. Computed directly from :data:`DAILY_REVIEW_DELAY_AFTER_CLOSE` and the
+    real session close, not from a hand-typed clock time, so this test would catch
+    the constant itself silently changing."""
+    assert dt.timedelta(minutes=15) == DAILY_REVIEW_DELAY_AFTER_CLOSE
+    close = session_for(MON).close
+    rig = build_rig(tmp_path, monkeypatch, now=close + dt.timedelta(minutes=10))
+    calls: list[dt.date] = []
+    monkeypatch.setattr(Shadow, "_run_daily_review",
+                        lambda self, report, now, day: calls.append(day))
+
+    rig.shadow._ask_daily_review(PassReport(at=rig.clock.now), rig.clock.now)
+    assert calls == [], "close + 10 minutes is still inside the 15-minute delay"
+    state_path = rig.data_dir / "daily_review_nightly.json"
+    assert not state_path.exists()
+
+    rig.clock.set(close + DAILY_REVIEW_DELAY_AFTER_CLOSE)
+    rig.shadow._ask_daily_review(PassReport(at=rig.clock.now), rig.clock.now)
+    assert calls == [MON], "close + 15 minutes is due"
 
 
 def test_nightly_state_round_trips_and_an_unreadable_file_reads_as_never_run(tmp_path):

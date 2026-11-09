@@ -77,6 +77,7 @@ from tbot.llm import (
     council_paid_spend,
     daily_review_board,
     daily_review_discussion_board,
+    daily_review_paid_spend,
     hours,
     jev_trade_board,
     jev_trade_view,
@@ -165,6 +166,7 @@ __all__ = [
     "ASKS_PER_PASS",
     "COUNCIL_SIZE",
     "COUNCIL_STATE_FILENAME",
+    "DAILY_REVIEW_DELAY_AFTER_CLOSE",
     "KILL_FILENAME",
     "LOCK_FILENAME",
     "NEWS_TRIGGER_CONFIDENCE",
@@ -290,6 +292,17 @@ model's own breaker/quota checks: both are filtered through the SAME
 ``FreeFirstRouter.candidates`` ranking every other call already goes through,
 so a configured model that is unhealthy tonight is skipped exactly as an
 auto-picked one would be."""
+
+DAILY_REVIEW_DELAY_AFTER_CLOSE = dt.timedelta(minutes=15)
+"""``_ask_daily_review`` waits this long past the session's own close before its
+first real attempt each day (DAILY-REVIEW-GAPS, 9 Nov 2026, the operator's own
+words: "it has to run automatically once the market closes, 15 minutes after
+market closes"). Almost certainly so the day's own end-of-day fills and
+reconciliation have settled before the review reads them --
+:mod:`tbot.llm.daily_review_inputs`'s own closed-trade and shadow-fire readers
+read whatever the ledger holds at the instant the review runs, and that table
+is still being written for a minute or more after the bell. A plain literal
+minutes value, not a bare number inline at the call site."""
 
 
 def load_key(environ: Mapping[str, str] | None = None) -> tuple[str, str]:
@@ -471,6 +484,11 @@ class Shadow:
         # for a different, free-only roster). See tbot.llm.council_paid_spend's
         # module docstring for why these three must stay apart.
         self._council_paid_spend_inst: SpendLedger | None = None
+        # The daily review's own paid fallback (DAILY-REVIEW-GAPS, 9 Nov 2026): a
+        # THIRD dedicated spend file, on purpose -- never llm.sqlite3 and never
+        # the council's own council_paid_spend file (tbot.llm.
+        # daily_review_paid_spend's module docstring).
+        self._daily_review_paid_spend_inst: SpendLedger | None = None
         # TRADE-ADVISORY-PANEL, 9 Nov 2026: reads the SAME trading ledger through
         # its own read-only door, exactly the pattern `council_door` above already
         # uses. `_trade_panel_egress` is a THIRD, dedicated Egress -- not shared
@@ -560,6 +578,9 @@ class Shadow:
         if self._council_paid_spend_inst is not None:
             self._council_paid_spend_inst.close()
             self._council_paid_spend_inst = None
+        if self._daily_review_paid_spend_inst is not None:
+            self._daily_review_paid_spend_inst.close()
+            self._daily_review_paid_spend_inst = None
         self.lock.release()
 
     # ------------------------------------------------------------------ pass
@@ -1008,6 +1029,17 @@ class Shadow:
                 council_paid_spend.paid_ledger_path(self.data_dir))
         return self._council_paid_spend_inst
 
+    def _daily_review_paid_spend(self) -> SpendLedger:
+        """Built once, lazily, on first use: the real dollar ledger the daily
+        review's own paid fallback reserves and settles against (:mod:`tbot.llm.
+        daily_review_paid_spend`), on its own file -- never ``llm.sqlite3`` and
+        never :data:`tbot.llm.council_paid_spend.FILENAME` (see that module's
+        own docstring for why the three stay apart)."""
+        if self._daily_review_paid_spend_inst is None:
+            self._daily_review_paid_spend_inst = SpendLedger(
+                daily_review_paid_spend.paid_ledger_path(self.data_dir))
+        return self._daily_review_paid_spend_inst
+
     def _ask_council(self, report: PassReport, now: dt.datetime) -> None:
         """Once a trading day: ask a panel of free models for concrete objections
         to every pending parameter-tuning proposal.
@@ -1264,10 +1296,11 @@ class Shadow:
 
     # ------------------------------------------------------------- daily review
     def _ask_daily_review(self, report: PassReport, now: dt.datetime) -> None:
-        """Once a trading day, after that day's own close: for each real strategy,
-        ask a small panel of free models two closed questions about today only
-        (CLAUDE.md section 3; the operator's own words, 9 Nov 2026, in
-        :mod:`tbot.llm.daily_review`'s module docstring).
+        """Once a trading day, :data:`DAILY_REVIEW_DELAY_AFTER_CLOSE` after that
+        day's own close: for each real strategy, ask a small panel of free models
+        two closed questions about today only (CLAUDE.md section 3; the
+        operator's own words, 9 Nov 2026, in :mod:`tbot.llm.daily_review`'s
+        module docstring).
 
         Never applies or acts on a reply: the only thing this leaves behind is
         :mod:`tbot.llm.daily_review_board`'s own board, read by nothing on the
@@ -1284,8 +1317,8 @@ class Shadow:
         session = session_for(day)
         if session is None:
             return                              # not a trading day; nothing to review
-        if now < session.close:
-            return                              # not due until after the close
+        if now < session.close + DAILY_REVIEW_DELAY_AFTER_CLOSE:
+            return                              # not due until 15 minutes after the close
         if self.client is None or not self.key:
             return                              # no credential tonight; try again next pass
         gate = self.client.gate
@@ -1489,7 +1522,21 @@ class Shadow:
         ``max_out_tokens`` defaults to the two closed questions' own
         :data:`REVIEW_MAX_OUT_TOKENS`; the open discussion passes its own, larger
         :data:`~tbot.llm.daily_review_discussion.MAX_DISCUSSION_OUT_TOKENS` (prose,
-        not one short JSON object)."""
+        not one short JSON object).
+
+        **Paid fallback (DAILY-REVIEW-GAPS, 9 Nov 2026).** The operator's own
+        words, asked directly: "Yes, fall back to paid models when free ones
+        fail" -- confirmed, cost accepted ("a few cents a day at most"). When the
+        free ``panel`` above answers with zero usable replies for THIS question,
+        it is retried, once, against the council's own proven paid three
+        (:func:`tbot.llm.council_paid_models.resolve_paid_panel`), through the
+        exact same metered path the parameter council's own paid panel already
+        uses (:meth:`_post_daily_review_paid`), booking real cost on this
+        review's own dedicated ledger (:mod:`tbot.llm.daily_review_paid_spend`),
+        never on ``llm.sqlite3`` or on the council's own paid-panel file. Never
+        retried when the free panel already returned at least one usable
+        answer -- the fallback exists for a silent panel, not a second opinion
+        on an answer it already has."""
         text = redact(prompt, (self.key,) if self.key else ())
         answers: list[tuple[str, str]] = []
         total_in = total_out = 0
@@ -1502,7 +1549,65 @@ class Shadow:
             total_out += reply.output_tokens or 0
             if reply.status == 200 and reply.content:
                 answers.append((model.model_id, reply.content))
-        return answers, (total_in, total_out, len(panel))
+        calls = len(panel)
+        if not answers and self._council_egress is not None:
+            for model in council_paid_models.resolve_paid_panel():
+                call_key = (f"daily_review_paid|{strategy}|{question}|"
+                           f"{model.model_id}|{day.isoformat()}")
+                status, content, in_tok, out_tok = self._post_daily_review_paid(
+                    model, text, call_key, day, max_out_tokens)
+                calls += 1
+                total_in += in_tok or 0
+                total_out += out_tok or 0
+                if status == 200 and content:
+                    answers.append((model.model_id, content))
+        return answers, (total_in, total_out, calls)
+
+    def _post_daily_review_paid(self, model: ModelSpec, prompt: str, call_key: str,
+                                day: dt.date, max_out_tokens: int
+                                ) -> tuple[int, str, int | None, int | None]:
+        """One paid call for the daily review's own fallback: reserved before it
+        is sent and settled from the real usage the provider reports, against
+        this review's own dedicated ledger (:mod:`tbot.llm.
+        daily_review_paid_spend`) -- never ``llm.sqlite3`` and never the
+        council's own paid-panel file. Mirrors :meth:`_post_council_paid`
+        exactly, except it also returns the real ``(prompt_tokens,
+        completion_tokens)`` the provider reported, so the daily review's own
+        token accounting (the operator's own "keep a track of the tokens")
+        covers a paid fallback call the same way it already covers a free one.
+
+        A reservation refused by either dollar ceiling or backstop means this
+        call is simply not sent, exactly like any other "did not answer" in
+        this module -- ``(0, "", None, None)``.
+        """
+        assert self._council_egress is not None
+        now = hours.wall_now()
+        ledger = self._daily_review_paid_spend()
+        est_prompt_tokens = estimate_tokens(prompt)
+        reserved = daily_review_paid_spend.reserve_call(
+            ledger, model=model, call_key=call_key, market_date=day.isoformat(),
+            requested_at=now, prompt_sha256=hashlib.sha256(prompt.encode(
+                "utf-8", "replace")).hexdigest(), prompt_chars=len(prompt),
+            est_prompt_tokens=est_prompt_tokens, max_out_tokens=max_out_tokens)
+        if not reserved.ok:
+            log.warning(
+                "daily_review: paid fallback model %s refused by its own spend "
+                "ledger (%s: %s)", model.model_id, reserved.refusal, reserved.detail)
+            return 0, "", None, None
+        status, content, info = council_client.post_council_metered(
+            self._council_egress, model, prompt, call_key=call_key,
+            max_out_tokens=max_out_tokens)
+        if info is not None:
+            daily_review_paid_spend.settle_call(
+                ledger, call_key, disposition=info.disposition.value,
+                http_status=info.http_status, outcome=info.outcome,
+                prompt_tokens=info.prompt_tokens, completion_tokens=info.completion_tokens,
+                reported_micro_usd=info.reported_micro_usd,
+                served_model=info.served_model, latency_ms=info.latency_ms)
+            return status, content, info.prompt_tokens, info.completion_tokens
+        daily_review_paid_spend.settle_call(
+            ledger, call_key, disposition="RELEASED", http_status=None, outcome="NOT_SENT")
+        return status, content, None, None
 
     # ----------------------------------------------------------------- board
     def _write_board(self, report: PassReport, day: dt.date | None,

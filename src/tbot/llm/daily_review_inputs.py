@@ -108,7 +108,13 @@ POSTMORTEM_TABLE = "trade_postmortem"
 POSTMORTEM_REQUIRED_COLUMNS = frozenset({
     "market_date", "strategy", "occ_symbol", "opened_at", "net", "move_usd",
     "volatility_usd", "decay_usd", "spread_usd", "venue_fill_usd", "unexplained_usd",
-    "status"})
+    "status", "delta_in", "gamma_in", "theta_in", "vega_in", "iv_in"})
+"""``delta_in``/``gamma_in``/``theta_in``/``vega_in``/``iv_in`` (RAW-GREEKS-DAILY-
+REVIEW, 9 Nov 2026): the entry-time raw Greek reading `tbot.storage.db`'s own
+``_migrate_v12`` added (four of the five) and `iv_in` already had -- read here for
+the first time so :class:`ClosedTradeNote` can carry it. Required, not optional:
+once this ships, a store that has not migrated yet is honestly ``Unreadable``
+rather than silently always reading these five as ``None``."""
 
 SHADOW_FEATURES_TABLE = "shadow_decision_features"
 SHADOW_FEATURES_REQUIRED_COLUMNS = frozenset({"cycle_at", "occ_symbol", "signal"})
@@ -240,6 +246,22 @@ class ClosedTradeNote:
     behind it. Empty when no matching :data:`SHADOW_FEATURES_TABLE` row exists (a
     trade placed before RAW-FEATURE-CAPTURE shipped, or a strategy this module has no
     column mapping for) -- never a fabricated reading."""
+    delta: float | None = None
+    gamma: float | None = None
+    theta: float | None = None
+    vega: float | None = None
+    iv: float | None = None
+    """The RAW option-Greek reading at entry (RAW-GREEKS-DAILY-REVIEW, 9 Nov 2026),
+    read straight off ``trade_postmortem``'s own ``delta_in``/``gamma_in``/
+    ``theta_in``/``vega_in``/``iv_in`` -- the same five numbers
+    ``tbot.learning.postmortem.explain`` already computed from the recorded option
+    book and the ledger previously discarded for four of the five. Distinct from
+    :attr:`move_usd`/:attr:`volatility_usd`/:attr:`decay_usd` above, which are
+    DOLLAR legs attributed to a Greek's own change over the whole hold; these are
+    the plain Greek VALUE at the moment of entry, so the discussion prompt can ask
+    "does this reading itself look right", not just "did the move it caused pay
+    off". ``None`` exactly when the stored row has no reading for it (unknown is
+    not zero) -- never a fabricated 0.0."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -629,7 +651,8 @@ class ReviewInputsDoor:
                     return Unreadable(problem)
                 rows = conn.execute(
                     f"SELECT occ_symbol, opened_at, net, move_usd, volatility_usd, decay_usd, "
-                    f"spread_usd, venue_fill_usd, unexplained_usd, status "
+                    f"spread_usd, venue_fill_usd, unexplained_usd, status, "
+                    f"delta_in, gamma_in, theta_in, vega_in, iv_in "
                     f"FROM {POSTMORTEM_TABLE} WHERE market_date = ? AND strategy = ? "
                     f"ORDER BY id ASC", (day.isoformat(), strategy)).fetchall()
                 features_problem = (
@@ -638,7 +661,7 @@ class ReviewInputsDoor:
                                   SHADOW_FEATURES_REQUIRED_COLUMNS | frozenset(feature_cols)))
                 out: list[ClosedTradeNote] = []
                 for (occ, opened_at, net, move, vol, decay, spread, venue_fill, unexplained,
-                     status) in rows:
+                     status, delta_in, gamma_in, theta_in, vega_in, iv_in) in rows:
                     if not isinstance(occ, str) or not occ or not isinstance(status, str):
                         continue
                     entry: tuple[tuple[str, float], ...] = ()
@@ -659,7 +682,9 @@ class ReviewInputsDoor:
                         volatility_usd=_finite(vol), decay_usd=_finite(decay),
                         spread_usd=_finite(spread), venue_fill_usd=_finite(venue_fill),
                         unexplained_usd=_finite(unexplained), status=status,
-                        entry_features=entry))
+                        entry_features=entry,
+                        delta=_finite(delta_in), gamma=_finite(gamma_in),
+                        theta=_finite(theta_in), vega=_finite(vega_in), iv=_finite(iv_in)))
         except sqlite3.Error as exc:
             return Unreadable(f"POSTMORTEM_UNREADABLE {type(exc).__name__}")
         return out

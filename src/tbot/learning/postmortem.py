@@ -137,6 +137,7 @@ class BookRow:
     mid: float | None = None
     iv: float | None = None
     delta: float | None = None
+    gamma: float | None = None
     theta: float | None = None
     vega: float | None = None
     underlying_last: float | None = None
@@ -179,6 +180,18 @@ class PostMortem:
     spot_out: float | None = None
     iv_in: float | None = None
     iv_out: float | None = None
+    delta_in: float | None = None
+    gamma_in: float | None = None
+    theta_in: float | None = None
+    vega_in: float | None = None
+    """The entry-time raw Greek reading (RAW-GREEKS-DAILY-REVIEW, 9 Nov 2026) --
+    never estimated, never spread like a leg: ``None`` exactly when the entry
+    book row did not carry it, the same ``_num``-is-None-safe pattern ``iv_in``
+    above already uses. Display only, like every other field here: nothing that
+    trades reads this value. Exit-side companions (``delta_out``/``gamma_out``/
+    ``theta_out``/``vega_out``) are deliberately not added: the one caller that
+    reads these (the daily review's open discussion) only ever asks for the
+    reading AT ENTRY ("what made this fire"), never a mid-trip or exit Greek."""
     mid_in: float | None = None
     mid_out: float | None = None
     elapsed_book_s: float | None = None
@@ -323,6 +336,7 @@ def explain(*, quantity: int, entry: Fill, exit: Fill, e: BookRow | None,
     t_in, t_out = _num(e.theta), _num(x.theta)
     v_in, v_out = _num(e.vega), _num(x.vega)
     i_in, i_out = _num(e.iv), _num(x.iv)
+    g_in = _num(e.gamma)       # entry-only (RAW-GREEKS-DAILY-REVIEW): no exit leg uses it
 
     move = decay = vol = None
     if s_in is None or s_out is None:
@@ -367,6 +381,7 @@ def explain(*, quantity: int, entry: Fill, exit: Fill, e: BookRow | None,
         move_usd=move, volatility_usd=vol, decay_usd=decay, spread_usd=spread,
         venue_fill_usd=venue_fill, unexplained_usd=unexplained, identity_error=identity,
         d_mid=d_mid, spot_in=s_in, spot_out=s_out, iv_in=i_in, iv_out=i_out,
+        delta_in=d_in, gamma_in=g_in, theta_in=t_in, vega_in=v_in,
         mid_in=e_mid, mid_out=x_mid, elapsed_book_s=elapsed_s,
         entry_gap_s=entry_gap, exit_gap_s=exit_gap,
         entry_snapshot_ts=e.snapshot_ts, exit_snapshot_ts=x.snapshot_ts,

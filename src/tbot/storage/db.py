@@ -40,7 +40,7 @@ __all__ = [
     "write_lock",
 ]
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 
@@ -1068,6 +1068,30 @@ def _migrate_v11(conn: sqlite3.Connection) -> None:
     _add_column(conn, "fill", "fee_basis", "TEXT")
 
 
+def _migrate_v12(conn: sqlite3.Connection) -> None:
+    """Four nullable columns: ``trade_postmortem.delta_in``/``gamma_in``/``theta_in``/
+    ``vega_in`` (RAW-GREEKS-DAILY-REVIEW, 9 Nov 2026).
+
+    The daily LLM council review's open discussion (``tbot.llm.daily_review_discussion``)
+    asks "what made this trade fire, and does that look right" per closed trade, but
+    ``trade_postmortem`` carried only ``iv_in``/``iv_out`` of the five Greeks the recorded
+    option book (``tbot.storage.option_book``) has always written per row -- delta, gamma,
+    theta and vega at entry were computed in ``tbot.learning.postmortem.explain`` and
+    immediately discarded. This adds the entry-time reading of each (never the exit-time
+    one: nothing downstream asks for it).
+
+    **Additive and defaultless**, like every migration here since v4: existing rows read
+    NULL on all four -- they were post-mortemed before these columns existed, and a default
+    would assert a Greek reading nobody actually recorded for them. This migration does not
+    backfill. The mirror needs nothing: ``declared_columns(schema.sql)`` makes it ALTER the
+    column onto Postgres the next time it connects.
+    """
+    _add_column(conn, "trade_postmortem", "delta_in", "REAL")
+    _add_column(conn, "trade_postmortem", "gamma_in", "REAL")
+    _add_column(conn, "trade_postmortem", "theta_in", "REAL")
+    _add_column(conn, "trade_postmortem", "vega_in", "REAL")
+
+
 def _capital_event_is_append_only(conn: sqlite3.Connection) -> None:
     """Two triggers that make the capital ledger append-only (CAPITAL-CORE, red team).
 
@@ -1117,6 +1141,7 @@ def migrate(conn: sqlite3.Connection, *,
     _migrate_v9(conn)
     _migrate_v10(conn)
     _migrate_v11(conn)
+    _migrate_v12(conn)
     _capital_event_is_append_only(conn)
     # Every version that has been applied is recorded, not just the first. The
     # previous form only ever inserted into an empty table, so a store carrying

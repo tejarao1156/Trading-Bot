@@ -1263,6 +1263,10 @@ CREATE TABLE IF NOT EXISTS trade_postmortem (
     spot_out          REAL,
     iv_in             REAL,
     iv_out            REAL,
+    delta_in          REAL,     -- entry-time raw Greek (RAW-GREEKS-DAILY-REVIEW); no exit column
+    gamma_in          REAL,     -- entry-time raw Greek; was recorded in option_book, never read here
+    theta_in          REAL,     -- entry-time raw Greek
+    vega_in           REAL,     -- entry-time raw Greek
     mid_in            REAL,
     mid_out           REAL,
     elapsed_book_s    REAL,
