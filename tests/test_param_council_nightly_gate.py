@@ -13,12 +13,11 @@ from __future__ import annotations
 
 import datetime as dt
 
-from _jev_support import build_rig
+from _jev_support import KEY, build_rig
 from _llm_gate_support import MON, et
 
 from tbot.llm.budget import LlmSettings
 from tbot.llm.shadow import (
-    ENV_FILENAME,
     PassReport,
     Shadow,
     _read_council_state,
@@ -75,10 +74,10 @@ def test_the_nightly_state_survives_a_restart(tmp_path, monkeypatch):
     rig.shadow.close()
 
     rig.clock.set(et(9, 0))
-    key, secrets, problem = load_key(rig.data_dir / ENV_FILENAME, environ={})
+    key, problem = load_key(environ={"OPENROUTER_SHADOW_KEY": KEY})
     shadow2 = Shadow(data_dir=rig.data_dir, ledger_path=rig.ledger_path,
                      settings_fn=lambda: LlmSettings.from_config(rig.cfg), key=key,
-                     secrets=secrets, key_problem=problem)
+                     key_problem=problem)
     assert shadow2.start() == ""
     try:
         monkeypatch.setattr(Shadow, "_run_council",
@@ -91,7 +90,7 @@ def test_the_nightly_state_survives_a_restart(tmp_path, monkeypatch):
 
 def test_ask_council_never_runs_or_marks_the_day_done_without_a_credential(
         tmp_path, monkeypatch):
-    rig = build_rig(tmp_path, monkeypatch, now=et(8, 0), key=None)   # no llm.env written
+    rig = build_rig(tmp_path, monkeypatch, now=et(8, 0), key=None)   # no shadow key in environ
     calls: list[dt.date] = []
     monkeypatch.setattr(Shadow, "_run_council",
                         lambda self, report, now, day: calls.append(day))

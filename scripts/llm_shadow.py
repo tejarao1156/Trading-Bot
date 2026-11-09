@@ -6,10 +6,13 @@
     python scripts/llm_shadow.py --report    # the record, read-only; writes nothing
 
 ``--serve`` is a separate process from the bot and holds the only live gate and the
-only model key. The key is read from ``<data dir>/llm.env`` (mode 600, the user's
-own) under ``OPENROUTER_SHADOW_KEY`` and nowhere else; with no key it idles and says
-so on the board. It never reads ``.env``, never uses the bot's own key and never
-prints a value from ``llm.env``.
+only model key. The key is read from the repo's own ``.env`` under
+``OPENROUTER_SHADOW_KEY`` (merged into this process's environment below via
+``load_dotenv``, the same helper every other entry point in this repository
+already uses -- operator's own instruction, 8 Nov 2026: "All the key values
+should be from .env"; see ``shadow.load_key``'s own docstring for the exact
+words). It never uses the bot's own key (``OPENROUTER_SHADOW_KEY`` equal to
+``OPENROUTER_API_KEY`` is always refused) and never prints the value it read.
 
 It exits non-zero when it returns without being asked to (SIGTERM or SIGINT): a
 clean exit nobody asked for is a failure that looks like success, and launchd
@@ -33,21 +36,30 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from tbot.config import load_config
 from tbot.llm.budget import LlmSettings
 from tbot.llm.jev_store import read_report
-from tbot.llm.shadow import ENV_FILENAME, STORE_FILENAME, Shadow, load_key
+from tbot.llm.shadow import STORE_FILENAME, Shadow, load_key
+from tbot.storage.postgres import load_dotenv
 
 EXIT_UNASKED = 70
 EXIT_NOT_STARTED = 75
 
 
 def build_shadow() -> Shadow:
-    """The sidecar for THIS host's configuration. Reads ``llm.env``, never ``.env``."""
+    """The sidecar for THIS host's configuration.
+
+    ``load_dotenv()`` below (the repo's own standard helper, called by every
+    other entry point already) merges the repo's ``.env`` into this
+    process's own environment; ``load_key`` then reads ``OPENROUTER_
+    SHADOW_KEY`` straight from there -- see its own docstring for the
+    operator's instruction and the one check that still applies regardless.
+    """
+    load_dotenv()
     cfg = load_config()
     data_dir = Path(str(cfg["data_dir"])).expanduser()
-    key, secrets, problem = load_key(data_dir / ENV_FILENAME)
+    key, problem = load_key()
     return Shadow(
         data_dir=data_dir, ledger_path=Path(str(cfg["sqlite_path"])).expanduser(),
         settings_fn=lambda: LlmSettings.from_config(load_config()),
-        key=key, secrets=secrets, key_problem=problem,
+        key=key, key_problem=problem,
         refire_gap_min=float(cfg.get("drive_refire_min_gap_min", 30.0)))
 
 

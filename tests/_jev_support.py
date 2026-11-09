@@ -4,15 +4,16 @@ Nothing here talks to a network or reads a credential. A test that wants the who
 sidecar builds a :class:`Rig`: a REAL ``Shadow`` with the REAL ``LiveGate`` over a
 real ``SpendLedger`` on a temporary file, the wall clock replaced by a settable
 fake, a temporary trading ledger built from the repository's own schema, and a
-``llm.env`` written at mode 0600. ``respx`` stands in for the one host, so a test
-can see what would have been sent and prove what was not.
+plain ``environ`` mapping handed straight to ``load_key`` (8 Nov 2026: the
+dedicated ``llm.env`` file is gone -- see ``shadow.load_key``'s own docstring).
+``respx`` stands in for the one host, so a test can see what would have been
+sent and prove what was not.
 """
 from __future__ import annotations
 
 import datetime as dt
 import hashlib
 import json
-import os
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,7 +23,7 @@ from _llm_gate_support import JEV, MON, Clock, et
 from tbot.config import load_config
 from tbot.llm import hours
 from tbot.llm.budget import LlmSettings
-from tbot.llm.shadow import ENV_FILENAME, Shadow, load_key
+from tbot.llm.shadow import Shadow, load_key
 from tbot.market_calendar import ET
 from tbot.storage.db import connect, migrate
 
@@ -123,23 +124,21 @@ class Rig:
 
 
 def build_rig(tmp_path: Path, monkeypatch, *, now: dt.datetime | None = None,
-              key: str | None = KEY, mode: int = 0o600, start: bool = True, **cfg) -> Rig:
-    """A real sidecar on temporary files. ``key=None`` writes no ``llm.env``."""
+              key: str | None = KEY, start: bool = True, **cfg) -> Rig:
+    """A real sidecar on temporary files. ``key=None`` builds one with no shadow key
+    in the environment at all (the ``load_key`` call below sees an empty mapping)."""
     clock = Clock(now or et(8, 0))
     monkeypatch.setattr(hours, "wall_now", clock)
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     ledger_path = make_ledger(tmp_path)
-    env_path = data_dir / ENV_FILENAME
-    if key is not None:
-        env_path.write_text(f"# the sidecar's own key\nOPENROUTER_SHADOW_KEY={key}\n")
-        os.chmod(env_path, mode)
     config = {**load_config(env={}), "data_dir": str(data_dir),
               "sqlite_path": str(ledger_path), **cfg}
-    got_key, secrets, problem = load_key(env_path, environ={})
+    environ = {} if key is None else {"OPENROUTER_SHADOW_KEY": key}
+    got_key, problem = load_key(environ=environ)
     shadow = Shadow(
         data_dir=data_dir, ledger_path=ledger_path,
-        settings_fn=lambda: LlmSettings.from_config(config), key=got_key, secrets=secrets,
+        settings_fn=lambda: LlmSettings.from_config(config), key=got_key,
         key_problem=problem)
     if start:
         assert shadow.start() == ""

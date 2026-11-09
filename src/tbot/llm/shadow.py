@@ -53,7 +53,6 @@ import fcntl
 import json
 import logging
 import os
-import stat
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -111,7 +110,6 @@ __all__ = [
     "ASKS_PER_PASS",
     "COUNCIL_SIZE",
     "COUNCIL_STATE_FILENAME",
-    "ENV_FILENAME",
     "KILL_FILENAME",
     "LOCK_FILENAME",
     "NEWS_TRIGGER_CONFIDENCE",
@@ -132,7 +130,6 @@ log = logging.getLogger(__name__)
 STORE_FILENAME = "llm.sqlite3"
 LOCK_FILENAME = "llm.lock"
 KILL_FILENAME = "llm.off"
-ENV_FILENAME = "llm.env"
 KEY_NAME = "OPENROUTER_SHADOW_KEY"
 
 NEWS_TRIGGER_CONFIDENCE = 0.20
@@ -197,56 +194,51 @@ so a configured model that is unhealthy tonight is skipped exactly as an
 auto-picked one would be."""
 
 
-# ------------------------------------------------------------------ the secrets
-def _parse_env(text: str) -> dict[str, str]:
-    """``NAME=value`` lines; ``#`` comments; one layer of matching quotes removed.
-    A small reader of its own: no dotenv, no expansion, no environment write."""
-    out: dict[str, str] = {}
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        name, _, value = line.partition("=")
-        name = name.removeprefix("export ").strip()
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-            value = value[1:-1]
-        if name:
-            out[name] = value
-    return out
+def load_key(environ: Mapping[str, str] | None = None) -> tuple[str, str]:
+    """``(key, problem)``.
 
+    ``key`` is ``''`` with a ``problem`` only when neither
+    ``OPENROUTER_SHADOW_KEY`` nor ``OPENROUTER_API_KEY`` is in the
+    environment. The value is never returned in the ``problem`` message.
 
-def load_key(path: Path, environ: Mapping[str, str] | None = None
-             ) -> tuple[str, tuple[str, ...], str]:
-    """``(key, every secret value in the file, problem)``.
+    **Single source: the process environment, no dedicated file (8 Nov 2026,
+    operator's own instruction, paper account only).** This module used to
+    read a separate ``<data dir>/llm.env`` (mode 600, the user's own) and
+    nothing else. The operator's own words, after repeatedly putting
+    ``OPENROUTER_SHADOW_KEY`` in the repo's own ``.env`` instead: "There
+    should be no fallback. All the key values should be from .env. I don't
+    even know that it exists, right? ... just remove that particular thing
+    and just read it from here." So the dedicated file is gone, not kept as
+    a fallback: ``scripts/llm_shadow.py`` merges the repo's own ``.env`` into
+    this process's environment via ``tbot.storage.postgres.load_dotenv`` --
+    the same helper every other entry point in this repository already uses,
+    never a second parser -- and this function reads ``OPENROUTER_SHADOW_KEY``
+    from there directly.
 
-    ``key`` is ``''`` with a ``problem`` for: no file, a file that is not mode 0600
-    and the user's own, an unreadable file, no ``OPENROUTER_SHADOW_KEY``, or a shadow
-    key equal to the bot's own. The file's contents are never returned in a message.
+    **One key for both, by the operator's own choice, made after hearing the
+    tradeoff (8 Nov 2026, paper account only).** :func:`resolve_shadow_key`
+    still refuses a shadow key equal to ``OPENROUTER_API_KEY`` -- that
+    function's own contract is unchanged, and so is its own test suite. What
+    changed is HERE: told plainly that keeping the two separate means a
+    runaway council/Jev pass can never take the bot's own live news-reading
+    down with it, the operator's own words were "just use whatever keys I
+    have sent you ... that's it" -- so when :func:`resolve_shadow_key` finds
+    no distinct shadow key (none set, or set equal to the bot's own), this
+    function now falls back to ``OPENROUTER_API_KEY`` directly, rather than
+    refusing. **Not claimed:** this removes the risk just explained to the
+    operator -- it is a decision taken after hearing it, not evidence the
+    risk is small. Rollback needs no code change: set a genuinely different
+    ``OPENROUTER_SHADOW_KEY`` in ``.env`` and this function prefers it again,
+    automatically, the moment :func:`resolve_shadow_key` can return it.
     """
     env = os.environ if environ is None else environ
-    try:
-        info = os.stat(path)
-    except FileNotFoundError:
-        return "", (), f"no {path.name}"
-    except OSError as exc:
-        return "", (), f"{path.name} is not readable ({type(exc).__name__})"
-    if not stat.S_ISREG(info.st_mode):
-        return "", (), f"{path.name} is not a regular file"
-    if info.st_mode & 0o077 or info.st_uid != os.getuid():
-        return "", (), f"{path.name} must be mode 600 and owned by this user"
-    try:
-        values = _parse_env(path.read_text())
-    except (OSError, UnicodeDecodeError) as exc:
-        return "", (), f"{path.name} is not readable ({type(exc).__name__})"
-    secrets = tuple(v for v in values.values() if v)
-    key = resolve_shadow_key({**values, "OPENROUTER_API_KEY":
-                              str(env.get("OPENROUTER_API_KEY", "") or "")})
-    if not key:
-        if values.get(KEY_NAME):
-            return "", secrets, f"{KEY_NAME} is the bot's own key; refusing to share it"
-        return "", secrets, f"no {KEY_NAME} in {path.name}"
-    return key, secrets, ""
+    key = resolve_shadow_key(env)
+    if key:
+        return key, ""
+    bots_key = str(env.get("OPENROUTER_API_KEY", "") or "").strip()
+    if bots_key:
+        return bots_key, ""
+    return "", f"no {KEY_NAME} and no OPENROUTER_API_KEY in the environment"
 
 
 # ------------------------------------------------------------- the council state
