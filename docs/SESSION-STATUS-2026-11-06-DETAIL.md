@@ -366,3 +366,190 @@ were touching shared files. 5 mutation tests, one of which (the frontend
 null-guard) needed a second, more realistic mutation after the first
 attempt didn't catch anything — reported honestly rather than claimed as
 a clean pass on the first try.
+
+---
+
+## Backlog push #2 (8-9 Nov): the full account
+
+**One infra problem found and worked around:** several new agent worktrees
+got silently rooted on a commit from 19 Oct (3 weeks, ~175 commits stale)
+instead of the real current code — not a mistake by any agent, an
+environment one. Caught it, and every relaunch since fast-forwards itself
+onto the real tip before doing anything. RF-1 and RF-2's agents each burned
+one extra cycle on this before landing clean.
+
+**Batch 1 (credential-fix + RF-3 + UI-8): merged.** Committed as 4 commits
+(`551ef94c`, `53bba351`, `2ff6a7af`, `0780205b`), pushed to `origin/base_tsla`.
+Bot confirmed flat (0 open trades, the one held contract is `long_term`'s own
+multi-week hold, not a flatten failure), restarted 23:38 ET, live-verified:
+`/api/parameter_proposals` responds with real per-strategy demotion verdicts,
+`/api/market`'s new `chain` field is populated (16 rows, 3 DTE). LLM sidecar
+started 23:40 ET, holds its lock, reached `IDLE`/"no session today" — which
+requires the credential check to have already passed, since the gate checks
+the key before it checks for a session — so the fallback resolved correctly.
+
+**Batch 2 (RF-1 + RF-2 + S4): merged.** All three reviewed individually, then
+dry-run merged together in a disposable scratch worktree first — found and
+resolved one real conflict (RF-2 and S4 both add an import line next to the
+same `strategy_space.live` import, close enough that git's context matching
+couldn't reconcile them automatically; fixed by hand, confirmed with a full
+targeted regression in the scratch copy before touching the real tree).
+
+| # | Task | What happened |
+|---|---|---|
+| RF-1 | Trace raw features into `shadow_decision_features` | `macd_rsi` was already fully wired (verified before building, no wasted work); built `strategy_space`'s own gap (`ss_strength`/`ss_bound`/`ss_mean`/`ss_sd`/`ss_n`/`ss_score`) |
+| RF-2 | `strategy_space` never wrote into the shared shadow record | `record_resolved_shadow_prediction`, `resolved=1` baked into the SQL literal so it's never observable mid-grade; 10 tests against a real `ShadowBook`. `/api/strategy_boxes` already reads this signal tag — a previously-empty dashboard section went live on this merge. Confirmed live on HEAD 9 Nov: `record_resolved_shadow_prediction` is wired into `app.py`'s nightly grading path. |
+| S4 | Standing shadow arm for volatility-selling | The VRP study CLAUDE.md cites was searched for and genuinely isn't in this repo; built a labeled reconstruction, not a fake replica. AST-proven isolated both directions. Confirmed live on HEAD: `src/tbot/research/vrp_shadow.py` exists. |
+| Jev-ADV | Jev gives an advisory opinion on a trade candidate, logged, never gating | Read-only door into `shadow_prediction` (point-in-time gated on `cycle_at`), two closed questions reusing existing vocabulary, redaction verified by field inspection not docstring trust, runs only in the sidecar's own process so it is structurally incapable of touching the main engine. Confirmed live on HEAD: `src/tbot/llm/jev_trade_view.py` exists. |
+| Council-Q | Extend the daily council from 1 debate question to 5 | Built on the 3rd attempt after two worktree-infra failures. Confirmed live on HEAD 9 Nov. |
+
+**Suite #4 found 2 real regressions** (plus the known trend-strength flake):
+`tests/test_jev_trade_advisory_wiring.py`'s own restart test imported
+`ENV_FILENAME` from `tbot.llm.shadow` — removed by the credential-fix commit
+earlier that night, before Jev-ADV's agent even started; it mirrored an old
+test pattern without checking the current signature. Fixed: updated to the
+real 2-tuple `load_key(environ=...)` signature. Separately, S4's own
+`leg_to_dict`/`load_structures` tripped the dead-code guard — both genuinely
+unwired yet, honestly documented in their own docstrings as "a future reader,
+not built yet". Fixed: added to `scripts/dead_symbols_baseline.txt` with a
+"pending S4" tag, not forced into a fake caller.
+
+**Correction, 9 Nov:** an earlier version of the main status file had RF-2
+listed as "investigated, not built" in its Backlog table — stale; the table
+above and a direct HEAD check both confirm it shipped the same night as RF-1.
+
+## Backlog push #3 — 8 items confirmed by the operator, 9 Nov ~00:50 ET: the full account
+
+Full detail and the operator's own words for each: `docs/TEJAS-REVIEW.md`.
+One blocking question (how low the shadow-auto-promotion floor should go) was
+asked and answered before any code was written: **5 trades**, his own
+confirmed choice, not a guess.
+
+| # | Item | What happened |
+|---|---|---|
+| 1 | Tweak values tonight from prior trades | Answered, not buildable — checked the real numbers, every strategy's own real function returns nothing to promote tonight (zero usable wins, not a floor problem) |
+| 2 | Phase 3, shadow auto-promotion, end-of-day, 5-trade floor | Pushed to `origin/base_tsla`, restarted, live-verified — `long_term` structurally excluded 3 independent ways (AST import-closure + a runtime assertion proven to fire + the literal-string allowlist), writes through the exact human `config_sync --set` path, logged loudly (log.warning + permanent dashboard row), one-row rollback, dated CLAUDE.md entry in place. `/api/shadow_auto_promotions` responded `{"available":true,"promotions":[]}` on the restarted process — correctly empty, nothing had cleared 5 trades yet |
+| 3 | Daily, end-of-day, per-strategy council review (why it traded or didn't, vs GEX/funnel data), token tracking | Merged — found and fixed one real bug during verification: the new `/api/daily_review` poll had no fixture entry in `tests/ui7_routes.py`, so it 404'd on every real-browser page load and failed the entire UI-7/UI-3/UI-4 browser suite (not a product bug, a test-fixture gap) |
+| 4 | Store day-to-day data (trades/params already in UI — confirming what's real; GEX etc every ~30s going forward) | Merged — `MarketDetailLog` records GEX-by-strike/flow-top/near-the-money-chain once per cycle from the snapshot `/api/market` already has, no second fetch, no reader yet (honest write-only state, same precedent as RAW-FEATURE-CAPTURE) |
+| 5 | Paper = pop-up + reasoning, shadow = automatic, keep reviewing below the floor, just don't auto-act below it | Confirmed, already the design — no new build |
+| 6 | Per-trade advisory panel size | 4 free models, majority-vote aggregation |
+| 7 | Two more debate angles: why so few/no trades, how to enhance | Folded into item 3's daily review, not a separate build |
+| 8 | Research write-up of tonight's whole conversation | `docs/audit/research/session-2026-11-09-overnight-findings.md` (local-only, gitignored) plus this status file and `docs/TEJAS-REVIEW.md` |
+
+**Also built, not in the original 8**: the council's 3 real paid models
+(deepseek-v4.1-flash-1017, glm-5.3-flash, minimax-m3.1-flash), replacing the
+free catalogue as primary after that night's 0/8 free-model finding.
+Reviewed in full — respects the existing locked test that `gate.settle()`
+must stay a no-op for council tickets (books real cost on its own separate
+ledger instead), real spend ceiling computed from real pricing ($0.02/day,
+$0.50/month, ~4x headroom over worst case), JSON mode enabled on evidence
+from that night's own validation runs.
+
+Also done, not part of the 8 but directly asked for: **real (non-mocked)
+validation** of the Jev per-trade advisory feature — a synthetic candidate, a
+real network call, a real pinned-model answer (`verdict: unclear 0.24`,
+`conviction: medium 0.79`), written to a real board, on temp files that
+touched nothing live.
+
+## Push, restart, and live verification, 06:40 ET (9 Nov): the full account
+
+Three independently-built pieces merged onto one local branch (`batch3-work`,
+based on the pushed tip `5a8d8f6e`), each verified with its own targeted
+tests + ruff before merging the next, conflicts resolved by hand (all purely
+additive — two features adding their own line to the same list, nothing
+contradictory):
+
+1. Council-Q + council paid panel + Jev-advisory panel + daily review
+   (commit `b5fb6c03`).
+2. Shadow auto-promotion, Phase 3 (commit `7b97cee0`) — merge conflicts in
+   `app.py` (two independent nightly-task hooks), a schema table-count
+   assertion (46→47→**48**, both S4's and this one's new table), and a
+   fetch-count assertion (both sides had independently computed **51** by
+   adding one endpoint each on top of a shared 49-fetch baseline that already
+   counted `/api/llm_council`; with all three new endpoints present together
+   the real count is **52** — fixed).
+3. Durable market-detail recorder (commit `a262e197`) — clean merge, no
+   conflicts. One real bug caught before merging: a `git commit` in that
+   worktree ran without `git add -A` first, capturing a stale staged version
+   and missing a real on-disk test fix (the test asserted on
+   `volume_known=False`, but `compute_flow` *drops* an unknown-volume row
+   entirely rather than nulling it, so the test could never pass as written —
+   the agent had already found and fixed this on disk; amended the commit to
+   capture it).
+
+Two full suite runs on the fully-combined branch both came back clean except
+for the one already-known, already-accepted pre-existing flake
+(`tests/test_trend_strength_reading.py::test_the_trend_log_line_never_raises_when_the_reading_is_malformed`
+— a `caplog` timing flake unrelated to this work, confirmed by reading
+`_log_trend_reading` directly, not a regression). One more bug was found and
+fixed between the two runs: the new "Daily review rows" panel had no entry in
+`scripts/verify_ui.py`'s panel-coverage list, so the reverse-direction guard
+test failed (commit `980282ff`).
+
+**Pushed** `batch3-work` → `origin/base_tsla` as a clean fast-forward
+(`5a8d8f6e..980282ff`, 7 commits, no reconciliation needed — the remote tip
+hadn't moved). **Restarted** the live bot via `launchctl kickstart` at 06:36
+ET (market still closed, pre-open; the one open position,
+`TSLA261127C00380000`, was `long_term`'s known multi-week hold, same as every
+prior restart that night — not a flatten blocker). Boot log was clean: no
+errors, all dials logged with their source, settings-table overrides named.
+**Live-verified** on the restarted process (PID 63660):
+- `/api/health` — 28 sources reporting.
+- `/api/positions` — 1 open, reconciled correctly against the venue.
+- `/api/shadow_auto_promotions` — `{"available":true,"promotions":[]}`.
+- `/api/daily_review` / `/api/llm_council` — both honestly `"not_produced"`.
+- `/api/parameter_proposals` — real per-strategy sample counts (`opening_drive`
+  24, `macd_rsi` 1, `long_term` 4, `strategy_space` 0 — all below the
+  30-trade floor).
+- Dashboard HTML (`GET /`) — 200, new panel ids present.
+- `market_detail_log`'s JSONL file hadn't appeared yet — checked its own
+  `record()` contract directly: it declines to write when `snap is None`,
+  and pre-open with `webull_chain` cold that is the documented no-op, not a
+  bug.
+
+**Found during cleanup, not part of the build, needed the operator's
+decision, nothing deleted:** a triage of all 146 `docs/audit/research/*.md`
+files found 21 (~564 KB) safe to delete (mostly 13-Oct blind-audit/postmortem
+notes whose conclusions already live in CLAUDE.md), 125 to keep, 5 unclear.
+Full list: `docs/audit/research/cleanup-triage-2026-11-08.md`. Still
+unresolved as of mid-morning 9 Nov — tracked on the main status file.
+
+## Market-open incident, 9 Nov: `webull_chain` coverage flapping
+
+Starting 09:30:51 ET (the open), `webull_chain`'s hot-coverage dispatch
+oscillated between 24% and 89% against its 90% floor for roughly 20+ minutes,
+tripping "critical source down" at 09:32:54 and again at 09:42:56. No new
+positions could open while impaired; the one held position was correctly
+protected from being marked/sold off stale quotes (900+ seconds old) during
+the gap. Diagnosed as very likely caused by `SNAPSHOT_REQUESTS_PER_60S` /
+`LISTING_REQUESTS_PER_60S` both sitting at 60 (the margin-free value from the
+operator's 27/28 Oct instruction, CLAUDE.md §2) colliding with opening-bell
+peak chain demand — CLAUDE.md's own entry for that change predicted exactly
+this risk. The pre-written rollback (set both back to 48 in
+`src/tbot/data/webull_chain.py`, restart) was not applied — the operator was
+asked twice and had not answered as of ~10:30 ET. Separately, a real trade
+closed clean during the same window: `long_term`'s `TSLA261127C00380000`
+(bought $9.20, Nov 6) sold at 09:35:01 ET at $11.45 for +$224.86 net, hitting
+its own 15% take-profit target exactly as designed, and a new `long_term`
+position (`TSLA261127C00395000` @ $9.00) opened once coverage recovered
+enough. Zero real exceptions/tracebacks in the log all morning — every
+"cycle error" line was an intentional, informative refusal.
+
+## Greeks storage — researched 9 Nov, in response to the operator's question
+
+`shadow_prediction` (the hot-path signal table) has its own `delta`/`gamma`/
+`theta`/`vega`/`iv` columns, populated at decision time from the candidate's
+own `OptionQuote`. Separately, every trade's own `why_bought`/postmortem meta
+carries a `greeks` dict built the same way (`{"delta": quote.delta, "theta":
+quote.theta, ...}`), confirmed built in `app.py` (3 call sites),
+`signal_desk.py`, and `strategy_space/live.py`.
+
+**Gap found:** `long_term` is the one proposer that does NOT build this dict.
+Its own code (`src/tbot/compute/long_term.py:293`) reads `q.delta` only as a
+filter (the entry delta-band check), never packages it — or gamma/theta/vega
+— into the dict that flows into the trade record. `long_term` also never
+writes to `shadow_prediction` at all (confirmed by grep — zero hits), unlike
+`opening_drive`/`macd_rsi`/`strategy_space`/`signal_desk`. This is why the
+live trade shown to the operator this morning (`TSLA261127C00380000`) had an
+empty `"greeks": {}` in its own record. Not fixed yet — a real gap, not
+investigated further than this diagnosis.
