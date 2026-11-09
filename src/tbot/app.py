@@ -294,6 +294,7 @@ from tbot.storage.host_gap import (
 )
 from tbot.storage.long_term_log import LongTermLog
 from tbot.storage.macd_rsi_log import MacdRsiLog
+from tbot.storage.market_detail_log import MarketDetailLog
 from tbot.storage.option_book import OptionBookRecorder
 from tbot.storage.option_book import inventory as option_book_inventory
 from tbot.storage.postgres import PostgresMirror, load_dotenv, to_postgres_schema
@@ -1330,6 +1331,19 @@ class Application:
     """The recorder's five providers (:class:`_PremarketFeed`), bound to objects the
     loop already holds. ``run_once`` tells it the cycle's start before the recorder
     runs, which is what makes a quote older than this cycle not an input."""
+    market_detail_log: object | None = None
+    """The GEX-by-strike/flow-top/near-the-money-chain recorder (``MarketDetailLog``,
+    MARKET-DETAIL-LOG, 9 Nov 2026 -- the operator's own words, "store all the
+    day-to-day data... all the GEX values and everything... so that in the future we
+    can use it"). Built unconditionally in :func:`build` (always on, like
+    ``chain_summary``/``gex_levels``'s own recorder; there is no switch to read, and
+    nothing here can place or size an order). Written from :meth:`_record_history`,
+    once per engine cycle, from the SAME snapshot ``record_snapshot`` already derives
+    ``chain_summary``/``gex_levels`` from -- never a second fetch. ``None`` only in a
+    hand-built ``Application`` that never passed one (most unit tests), in which case
+    the write is a single ``is None`` check and the cycle is unaffected, the same
+    discipline every other optional recorder on this class already follows.
+    """
     _quote_read_s: float | None = None
     """How long this cycle's ``quote_reader()`` took to answer, in seconds, or ``None``
     when it raised or has not run. ``StockAnalysisQuoteClient.fetch`` stamps
@@ -2779,6 +2793,17 @@ class Application:
             # to do with sqlite and must not be switched off by the absence of
             # a database it does not use.
             self._record_option_book(snap, asof)
+            # MARKET-DETAIL-LOG: the GEX-by-strike/flow-top/near-the-money-chain
+            # detail `/api/market` computes from this SAME `snap` and serves over
+            # HTTP, now also recorded durably (see that module's own docstring).
+            # `prior` is the dashboard's own previous-cycle snapshot, read here
+            # BEFORE `publish_cycle` (later in `run_once`) overwrites it -- the
+            # identical pairing `/api/market`'s own interval-flow logic reads one
+            # HTTP request later as `state.prior_snapshot`. No fetch: both
+            # snapshots are already in hand, never a new network call.
+            if self.market_detail_log is not None:
+                prior = self.dashboard.snapshot if self.dashboard is not None else None
+                self.market_detail_log.record(snap, prior, asof)
         # The forward shadow loop. Its own `conn is None` guard, because unlike
         # the option book it is a SQLite table, not a Parquet file -- the
         # local primary store, not the Postgres mirror -- so it needs the
@@ -10938,6 +10963,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     option_book = OptionBookRecorder.from_config(config)
     log.info("%s", option_book.describe())
 
+    # MARKET-DETAIL-LOG (9 Nov 2026): the GEX-by-strike/flow-top/near-the-money-chain
+    # detail `/api/market` already computes and serves every request, durably
+    # recorded for the first time. Always on, no switch to read -- the same posture
+    # as `record_snapshot`'s own `chain_summary`/`gex_levels` writer just above it in
+    # `_record_history`. Built here, called once per cycle from `_record_history`;
+    # see that module's own docstring for why a day-keyed JSONL file, not a table.
+    market_detail_log = MarketDetailLog(config["data_dir"])
+
     # The watch-only pre-market call (PM-C). Built from objects held above; the quote
     # reader is the very one the loop calls every cycle, so the recorder adds no request.
     # Off by default and in a read-only build; the boot lines are logged either way.
@@ -10972,6 +11005,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         bar_stage=bar_stage, cadence=cadence,
         checkpoint=ckpt, learning=learning, lab=lab, conn=conn, mirror=mirror,
         option_book=option_book,
+        market_detail_log=market_detail_log,
         macd_rsi=macd_runtime,
         strategy_space=strategy_space_runtime,
         premarket=premarket, _premarket_feed=premarket_feed,
