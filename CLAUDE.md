@@ -144,6 +144,69 @@ request conflicts with one, say so before building.
   (new table), `src/tbot/app.py` (the wiring above), `tests/
   test_model_proposed_books.py`, `tests/
   test_model_proposed_books_cannot_reach_the_live_desk.py`.
+- **LLM council backlog, 9 Nov 2026 (COUNCIL-9NOV), paper account only.** Four related
+  changes, all from the operator's own confirmed 8-item backlog that night
+  (`docs/TEJAS-REVIEW.md` has his words for each): the nightly parameter council now
+  debates 5 angles per proposal (evidence strength, overfitting risk, cross-rule
+  conflict, magnitude-vs-evidence, plus the original question) instead of 1
+  (`tbot.llm.param_council`); its primary panel is 3 real, individually-confirmed-
+  working paid models (`deepseek/deepseek-v4.1-flash-1017`, `z-ai/glm-5.3-flash`,
+  `minimax/minimax-m3.1-flash` -- `tbot.llm.council_paid_models`), replacing the free
+  catalogue as primary after a real validation run returned 0 usable answers out of 8
+  free-model attempts that night (free models stay as backup, unchanged); the per-trade
+  Jev advisory (CLAUDE.md's own earlier entry, which already states this never gates a
+  trade) is a 4-model majority-aggregated panel instead of 1 opinion
+  (`tbot.llm.jev_trade_view.aggregate_panel`, `TRADE_PANEL_SIZE`); and a new, separate
+  once-a-day pass (`tbot.llm.daily_review`), after that day's own close, asks a small
+  free-model panel two closed questions per real strategy -- were today's trades
+  reasonable given the funnel, was the funnel too strict -- logged to its own board,
+  read by `GET /api/daily_review` and a dashboard panel, with running input/output
+  token totals (today and the trailing 7 trading days) per the operator's own words,
+  "keep a track of the tokens... use that less number." **Every one of these four stays
+  inside this section's own model boundary exactly as the existing Jev/council
+  mechanisms already do**: no numeric field exists anywhere a model's reply could
+  originate a price, size, or threshold (`tests/test_param_council_cannot_originate_a_
+  value.py`), the paid panel books real cost on its own dedicated ledger
+  (`llm_council_paid.sqlite3`, via `tbot.llm.council_paid_spend`, separate from Jev's
+  own ceiling so neither silently shrinks the other's budget; `$0.02`/day,
+  `$0.50`/month, roughly 4x headroom over the computed worst case), and the daily
+  review never applies or acts on anything it reads -- the only thing any of these four
+  writes is its own board file, read by nothing on the trading path
+  (`tests/test_daily_review_cannot_reach_the_live_desk.py`, mirroring
+  `tests/test_parameter_tuner_cannot_reach_the_live_desk.py`'s own AST import-closure
+  pattern). The paid models' own `:batch` variant (`z-ai/glm-5.3-flash:batch`, the
+  operator's own first-named id) is structurally rejected (`council_paid_models.
+  reject_batch`, checked in two independent places) after a direct API test found it
+  404s on the chat/completions endpoint; the plain `z-ai/glm-5.3-flash` tested clean
+  and cheaper. **Not claimed: any of this is good advice.** Every paid and free model
+  here was validated as reachable and returning well-formed JSON that night, never as
+  giving a correct or useful opinion -- that needs real sessions to accumulate, and
+  none has yet: the credential fix that makes any of this reachable landed the same
+  night, so no council review, no daily review and no Jev-panel verdict had actually
+  run against a live session as of this entry. **Paper only, and enforced**: none of
+  these four reads or writes anything a prod profile's `enforce_profile` does not
+  already leave untouched (the LLM layer has never been reachable from a live/paper
+  credential path; unchanged by this entry). Rollback needs no deploy: the council's
+  5-question and paid-panel changes are code, not settings rows -- reverting means
+  reverting the commit; the daily review and the Jev-panel size have no settings-row
+  dial either, by design, matching this section's existing LLM mechanisms. Files:
+  `src/tbot/llm/param_council.py`, `src/tbot/llm/param_council_inputs.py`,
+  `src/tbot/llm/param_council_board.py`, `src/tbot/llm/council_client.py`
+  (`post_council_metered`), `src/tbot/llm/council_paid_models.py` (new),
+  `src/tbot/llm/council_paid_spend.py` (new), `src/tbot/llm/jev_trade_view.py`
+  (`aggregate_panel`), `src/tbot/llm/jev_trade_board.py`, `src/tbot/llm/daily_review.py`
+  (new), `src/tbot/llm/daily_review_inputs.py` (new), `src/tbot/llm/daily_review_board.py`
+  (new), `src/tbot/llm/daily_review_client.py` (new), `src/tbot/llm/shadow.py` (every
+  call site), `src/tbot/web/api.py` (`GET /api/llm_council`, `GET /api/daily_review`),
+  `src/tbot/web/static/index.html` (the LLM Council tab and its panels). Tests:
+  `tests/test_param_council_five_questions.py`, `tests/test_param_council_inputs.py`,
+  `tests/test_council_paid_models.py`, `tests/test_council_paid_spend.py`,
+  `tests/test_shadow_council_paid_panel.py`, `tests/test_jev_trade_panel_resolution.py`,
+  `tests/test_daily_review.py`, `tests/test_daily_review_board.py`,
+  `tests/test_daily_review_client.py`, `tests/test_daily_review_inputs.py`,
+  `tests/test_daily_review_nightly_gate.py`, `tests/test_daily_review_redaction.py`,
+  `tests/test_daily_review_tokens.py`,
+  `tests/test_daily_review_cannot_reach_the_live_desk.py`.
 
 ## 4. Risk and money
 

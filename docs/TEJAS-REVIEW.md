@@ -12,14 +12,17 @@ to any row. We will go through it together once tonight's builds settle.
 
 ## Needs your decision
 
-These two items are not yet settled. Everything else below is either done,
-in progress, or already answered.
+Item 1 below is now built (update since this file was first written);
+item 2 is still open. Everything else below is either done, in progress,
+or already answered.
 
-1. **Phase 3 — shadow auto-promotion.** This is designed but not built. It
-   is the actual piece that would let a shadow strategy improve itself
-   day to day, without you. Right now nothing does that yet — every
-   proposal just sits on a dashboard for a human to read. Do you want this
-   built next, ahead of the rest of the backlog?
+1. **Phase 3 — shadow auto-promotion.** *(Update, 04:30 ET: built and
+   merged, not just designed.)* It is the piece that lets a shadow
+   strategy improve itself day to day, without you, at a 5-trade floor
+   (your own confirmed choice). Nothing has actually fired yet tonight --
+   every real strategy's own numbers still come back "not enough data" --
+   so there is nothing to undo, but the mechanism itself is live as of
+   this merge, pending the final full-suite check and your restart.
 
 2. **The model boundary.** You asked twice for the LLM to read all past
    trades and suggest the fix itself. I held the line both times: code
@@ -154,13 +157,13 @@ what you asked, what we landed on, status.
 | # | What you asked | What we landed on | Status |
 |---|---|---|---|
 | 1 | Before market opens: send prior trades to the council, get a real tweak out of it tonight | Checked the real numbers. Nothing can tweak tonight -- not a floor problem, a data problem: even `opening_drive` (24 trades, above any floor) has zero winning trades with a readable raw feature to compute from. This does not change once item 2 ships. | Answered, not buildable tonight -- explained, not worked around |
-| 2 | Shadow auto-promotion: end of day (not real-time), don't wait on 20-30 trades | End of day, confirmed. Floor: **5 trades** for shadow only (your own confirmed choice) -- a sane minimum, not zero, far below the original 20. Paper is untouched -- still needs your yes via pop-up regardless of trade count. | Building now |
-| 3 | Every day, end of day: per strategy, council reviews why it traded or didn't, compares against GEX/that day's data, says what's wrong, improves. Track token spend, keep it low | Confirmed as asked | Building now |
-| 4 | Store everything day-to-day going forward -- trades + parameters in the UI, GEX and whatever else, every ~30s or however often makes sense, so it's reusable later | Confirmed as asked | Building now |
+| 2 | Shadow auto-promotion: end of day (not real-time), don't wait on 20-30 trades | End of day, confirmed. Floor: **5 trades** for shadow only (your own confirmed choice) -- a sane minimum, not zero, far below the original 20. Paper is untouched -- still needs your yes via pop-up regardless of trade count. | Built, merged, full suite running |
+| 3 | Every day, end of day: per strategy, council reviews why it traded or didn't, compares against GEX/that day's data, says what's wrong, improves. Track token spend, keep it low | Confirmed as asked | Built, merged, full suite running |
+| 4 | Store everything day-to-day going forward -- trades + parameters in the UI, GEX and whatever else, every ~30s or however often makes sense, so it's reusable later | Confirmed as asked | Built, merged, full suite running |
 | 5 | Paper: pop-up, yes/no, with reasoning. Shadow: automatic. Keep sending to the council even under the floor, just don't auto-act below it | Confirmed as asked, already how it's designed | No new build needed |
-| 6 | Panel size for the per-trade advisory check | **3-4 models** (revised down from your earlier "5 or 6") | Building now |
-| 7 | Two more debate angles: why so few/no trades, how to enhance given that | Confirmed as asked | Folding into Council-Q (building) or as its own follow-up right after it lands |
-| 8 | Detailed research write-up of everything discussed tonight, due tomorrow morning | Confirmed | Starting now |
+| 6 | Panel size for the per-trade advisory check | **3-4 models** (revised down from your earlier "5 or 6") | Built, merged, full suite running |
+| 7 | Two more debate angles: why so few/no trades, how to enhance given that | Confirmed as asked | Folded into the daily review above |
+| 8 | Detailed research write-up of everything discussed tonight, due tomorrow morning | Confirmed | This file + `docs/SESSION-STATUS-2026-11-06.md`, updated 04:30 ET |
 
 Also asked and done tonight: validated the Jev per-trade advisory feature
 for real (not mocked) -- a genuine network call, a genuine answer, see the
@@ -181,10 +184,11 @@ used with the chat/completions endpoint" -- swapped for the plain
 version, confirmed working), `minimax/minimax-m3.1-flash`. A 4th
 candidate (`qwen/qwen3.8-omni-flash`) worked but needed a reasoning-
 disable workaround to avoid a 7.6x cost blowup from hidden reasoning
-tokens; you said 3 is enough, so it's dropped. Being wired into the
-council now with real cost tracking (today it assumes every panel call
-is free) and a real spend ceiling, computed from each model's actual
-confirmed pricing, not a guess.
+tokens; you said 3 is enough, so it's dropped. *(Update, 04:30 ET: built,
+merged.)* Each paid call now books its real cost on its own dedicated
+ledger (never Jev's own), with a real spend ceiling computed from each
+model's actual confirmed pricing ($0.02/day, $0.50/month -- about 4x
+headroom over the worst-case 9-proposal night).
 
 ## What this file is not
 

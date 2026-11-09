@@ -1,8 +1,8 @@
-# Status — 6-8 Nov 2026
+# Status — 6-9 Nov 2026
 
 🟢 Done · 🟠 Running now · 🔴 Not started/not done
 
-**Updated 2026-11-09 00:50 ET.** One line per item, status only. The full
+**Updated 2026-11-09 04:30 ET.** One line per item, status only. The full
 write-up for every 🟢 row below — what it was, why it was built that way, the
 exact commits — lives in
 [`docs/SESSION-STATUS-2026-11-06-DETAIL.md`](SESSION-STATUS-2026-11-06-DETAIL.md),
@@ -88,13 +88,13 @@ confirmed choice, not a guess.
 | # | Item | Status |
 |---|---|---|
 | 1 | Tweak values tonight from prior trades | 🔴 Answered, not buildable — checked the real numbers, every strategy's own real function returns nothing to promote tonight (zero usable wins, not a floor problem) |
-| 2 | Phase 3, shadow auto-promotion, end-of-day, 5-trade floor | 🟠 Building — the only thing in this system allowed to write a setting with no human approval; long_term structurally excluded, logged loudly, one-row rollback, dated CLAUDE.md entry required |
-| 3 | Daily, end-of-day, per-strategy council review (why it traded or didn't, vs GEX/funnel data), token tracking | 🟢 Reviewed, approved, one real fix made — the funnel question now also fires at 2 trades, not just 0-1 (your own "one or two trades" example named 2 explicitly; the agent's first cut stopped at 1). 86/86 new tests, honest about a self-inflicted fork mishap it caught and fixed itself. Queued to apply |
-| 4 | Store day-to-day data (trades/params already in UI — confirming what's real; GEX etc every ~30s going forward) | 🟠 Building — Part 1 confirms what already exists before Part 2 adds the new recorder |
+| 2 | Phase 3, shadow auto-promotion, end-of-day, 5-trade floor | 🟢 Merged to `batch3-work` — long_term structurally excluded 3 independent ways (AST import-closure + a runtime assertion proven to fire + the literal-string allowlist), writes through the exact human `config_sync --set` path, logged loudly (log.warning + permanent dashboard row), one-row rollback, dated CLAUDE.md entry in place. Full suite running before push |
+| 3 | Daily, end-of-day, per-strategy council review (why it traded or didn't, vs GEX/funnel data), token tracking | 🟢 Merged to `batch3-work` — found and fixed one real bug during verification: the new `/api/daily_review` poll had no fixture entry in `tests/ui7_routes.py`, so it 404'd on every real-browser page load and failed the entire UI-7/UI-3/UI-4 browser suite (not a product bug, a test-fixture gap) |
+| 4 | Store day-to-day data (trades/params already in UI — confirming what's real; GEX etc every ~30s going forward) | 🟢 Merged to `batch3-work` — `MarketDetailLog` records GEX-by-strike/flow-top/near-the-money-chain once per cycle from the snapshot `/api/market` already has, no second fetch, no reader yet (honest write-only state, same precedent as RAW-FEATURE-CAPTURE) |
 | 5 | Paper = pop-up + reasoning, shadow = automatic, keep reviewing below the floor, just don't auto-act below it | 🟢 Confirmed, already the design — no new build |
-| 6 | Per-trade advisory panel size | 🟢 Reviewed, approved — 4 free models (within the "3 or 4" range), majority-vote aggregation verified by hand, a real `Conviction.NONE` parsing bug self-caught before it shipped. Queued to apply after the single-opinion version commits |
+| 6 | Per-trade advisory panel size | 🟢 Merged to `batch3-work` — 4 free models, majority-vote aggregation |
 | 7 | Two more debate angles: why so few/no trades, how to enhance | 🟢 Done — folded into item 3's daily review above, not a separate build |
-| 8 | Research write-up of tonight's whole conversation, due tomorrow morning | 🟠 Starting now |
+| 8 | Research write-up of tonight's whole conversation, due tomorrow morning | 🟠 Writing now — this file plus `docs/TEJAS-REVIEW.md` |
 
 **Also built tonight, not in the original 8**: the council's 3 real paid
 models (deepseek-v4.1-flash-1017, glm-5.3-flash, minimax-m3.1-flash),
@@ -103,7 +103,7 @@ finding. Reviewed in full — respects the existing locked test that
 `gate.settle()` must stay a no-op for council tickets (books real cost on
 its own separate ledger instead), real spend ceiling computed from real
 pricing ($0.02/day, $0.50/month, ~4x headroom over worst case), JSON mode
-enabled on evidence from tonight's own validation runs. Queued to apply.
+enabled on evidence from tonight's own validation runs. 🟢 Merged.
 
 Also done tonight, not part of the 8 but directly asked for: **real
 (non-mocked) validation** of the Jev per-trade advisory feature — a
@@ -112,6 +112,44 @@ synthetic candidate, a real network call, a real pinned-model answer
 board, on temp files that touched nothing live. Council validation with a
 real free model is next, same method.
 
+## Merge status, 04:30 ET — everything landed on `batch3-work`, not yet pushed
+
+Three independently-built pieces merged onto one local branch
+(`batch3-work`, based on the pushed tip `5a8d8f6e`), each verified with its
+own targeted tests + ruff before merging the next, conflicts resolved by
+hand (all purely additive — two features adding their own line to the
+same list, nothing contradictory):
+
+1. Council-Q + council paid panel + Jev-advisory panel + daily review
+   (commit `b5fb6c03`).
+2. Shadow auto-promotion, Phase 3 (commit `7b97cee0`) — merge conflicts in
+   `app.py` (two independent nightly-task hooks), a schema table-count
+   assertion (46→47→**48**, both S4's and this one's new table), and a
+   fetch-count assertion (both sides had independently computed **51** by
+   adding one endpoint each on top of a shared 49-fetch baseline that
+   already counted `/api/llm_council`; with all three new endpoints
+   present together the real count is **52** — fixed).
+3. Durable market-detail recorder (commit `a262e197`) — clean merge, no
+   conflicts. One real bug caught before merging: my own `git commit` in
+   that worktree ran without `git add -A` first, capturing a stale staged
+   version and missing a real on-disk test fix (the test asserted on
+   `volume_known=False`, but `compute_flow` *drops* an unknown-volume row
+   entirely rather than nulling it, so the test could never pass as
+   written — the agent had already found and fixed this on disk; amended
+   the commit to capture it).
+
+A full suite run on the fully-combined branch is in progress now
+(`/tmp/batch3work_full_suite.log`). Push to `origin/base_tsla`, restart,
+and live-verify once it's clean.
+
+**Not part of tonight's build — found during cleanup, needs your decision,
+nothing deleted:** a triage of all 146 `docs/audit/research/*.md` files
+found 21 (~564 KB) safe to delete (mostly 13-Oct blind-audit/postmortem
+notes whose conclusions already live in CLAUDE.md), 125 to keep (many
+cited by name as permanent evidence in `LEDGER-what-has-been-tried.md`/
+`docs/BACKLOG.md`), and 5 unclear. Full list:
+`docs/audit/research/cleanup-triage-2026-11-08.md`.
+
 ## Approved plan — AI-reviewed, self-testing parameter tuning
 
 | Phase | Item | Status |
@@ -119,7 +157,7 @@ real free model is next, same method.
 | 0 | Real measured-target method, `opening_drive` | 🟢 Done (= task #0 above) |
 | 1 | AI council | 🟢 Done (= task #5 above) |
 | 2 | Safe testing, all 4 strategies | 🟢 Done (= tasks #1-4 above) |
-| 3 | Shadow auto-promotes itself | 🟠 Building now — floor is **5 trades** (operator's own 9 Nov choice, down from the original 20), see backlog push #3 above |
+| 3 | Shadow auto-promotes itself | 🟢 Merged to `batch3-work` — floor is **5 trades** (operator's own 9 Nov choice, down from the original 20), see backlog push #3 above |
 | 4 | Paper-trading promotion pop-up | 🔴 Designed, not started — waits on Phase 2's real `long_term` results |
 
 ## Backlog
