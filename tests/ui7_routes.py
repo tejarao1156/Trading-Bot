@@ -181,6 +181,13 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
     # The LLM Council tab (8 Nov 2026): the nightly parameter-council review -- synthetic
     # but shaped exactly as the real endpoint serves it. Empty is correct and current today.
     r["/api/llm_council"] = {"available": True, "status": "not_produced", "entries": None}
+    # The daily review panel (9 Nov 2026): the once-a-day, end-of-session per-strategy
+    # read-back -- synthetic but shaped exactly as the real endpoint serves it
+    # (``_daily_review_unavailable``'s own "not_produced" shape). Nothing has been
+    # written yet in-session, which is the honest, current state.
+    r["/api/daily_review"] = {"available": False, "status": "not_produced",
+                              "note": "no board has been written yet", "written_at": None,
+                              "days": None, "tokens": None}
     # MC-1: the money-confidence banner's read (synthetic numbers, as_of a
     # moment ago so the banner is not drawn stale).
     r["/api/money_confidence"] = {

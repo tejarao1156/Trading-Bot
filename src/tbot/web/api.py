@@ -7510,6 +7510,191 @@ def _llm_council_payload(state: DashboardState, now: dt.datetime) -> dict[str, A
     }
 
 
+# ---- daily review: the once-a-day, end-of-session per-strategy read-back ----
+#
+# ``tbot.llm.daily_review_board`` writes ``llm_daily_review_board.json`` in the data
+# directory once a trading day, after that day's own close: for each real strategy
+# (opening_drive, macd_rsi, long_term, strategy_space), a redacted summary of that day
+# and a small free-model panel's closed read on it, logged only -- nothing here is
+# applied to any setting. This is the reader, following the exact same tolerant,
+# never-raise, "read fresh on every call" pattern ``_llm_council_payload`` already
+# uses for the parameter-tuning council's own board a few hundred lines above.
+
+DAILY_REVIEW_BOARD_FILE = "llm_daily_review_board.json"
+
+
+def _daily_review_unavailable(note: str, status: str) -> dict[str, Any]:
+    return {"available": False, "status": status, "note": note, "written_at": None,
+            "days": None, "tokens": None}
+
+
+def _daily_review_answer(raw: object) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    model_id = raw.get("model_id")
+    if not isinstance(model_id, str) or not model_id:
+        return None
+    return {"model_id": model_id, "verdict": raw.get("verdict"),
+            "category": raw.get("category"), "severity": raw.get("severity"),
+            "reason": raw.get("reason")}
+
+
+def _daily_review_question(raw: object) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {"asked": False, "verdict": None, "panel_asked": 0, "panel_answered": 0,
+                "all_answers": []}
+    answers_raw = raw.get("all_answers")
+    answers = ([a for a in (_daily_review_answer(r) for r in answers_raw) if a is not None]
+              if isinstance(answers_raw, list) else [])
+    return {
+        "asked": bool(raw.get("asked")),
+        "verdict": raw.get("verdict"),
+        "panel_asked": raw.get("panel_asked") if isinstance(raw.get("panel_asked"), int) else 0,
+        "panel_answered": (raw.get("panel_answered")
+                           if isinstance(raw.get("panel_answered"), int) else len(answers)),
+        "all_answers": answers,
+    }
+
+
+def _daily_review_strategy_row(raw: object) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    strategy = raw.get("strategy")
+    if not isinstance(strategy, str) or not strategy:
+        return None
+    return {
+        "strategy": strategy,
+        "trades_today": (raw.get("trades_today")
+                         if isinstance(raw.get("trades_today"), int) else None),
+        "trades_question": _daily_review_question(raw.get("trades_question")),
+        "funnel_question": _daily_review_question(raw.get("funnel_question")),
+    }
+
+
+def _daily_review_day(raw: object) -> dict[str, Any] | None:
+    """One day entry, sanitised, or ``None`` when it does not even carry a usable
+    ``market_date`` -- never half a day drawn as though it were whole."""
+    if not isinstance(raw, dict):
+        return None
+    market_date = raw.get("market_date")
+    if not isinstance(market_date, str) or not market_date:
+        return None
+    strategies_raw = raw.get("strategies")
+    strategies = ([s for s in (_daily_review_strategy_row(r) for r in strategies_raw)
+                  if s is not None] if isinstance(strategies_raw, list) else [])
+    tokens = raw.get("tokens") if isinstance(raw.get("tokens"), dict) else {}
+    in_tok = tokens.get("input_tokens")
+    out_tok = tokens.get("output_tokens")
+    calls = tokens.get("calls")
+    return {
+        "market_date": market_date,
+        "reviewed_at": raw.get("reviewed_at"),
+        "strategies": strategies,
+        "tokens": {
+            "input_tokens": in_tok if isinstance(in_tok, int) else None,
+            "output_tokens": out_tok if isinstance(out_tok, int) else None,
+            "calls": calls if isinstance(calls, int) else None,
+        },
+    }
+
+
+def _daily_review_day_token_total(days: list, market_date_iso: str) -> tuple[int, int] | None:
+    """Mirrors ``tbot.llm.daily_review_board.day_token_total`` exactly (same reading:
+    ``None``, never ``(0, 0)``, for a day with no entry or a malformed token block) --
+    a mirror, not an import, for the same reason the LLM-council reader above builds
+    its own board-shape reading rather than importing ``tbot.llm.param_council_board``:
+    ``tests/test_model_layer_import_boundary.py``'s own ``ALLOWED_IMPORTERS`` permits
+    ``tbot.web.api`` to take only ``tbot.agents.panel`` from the model layer, never any
+    ``tbot.llm`` module."""
+    for entry in days:
+        if not isinstance(entry, dict) or entry.get("market_date") != market_date_iso:
+            continue
+        tokens = entry.get("tokens")
+        if not isinstance(tokens, dict):
+            return None
+        in_tok, out_tok = tokens.get("input_tokens"), tokens.get("output_tokens")
+        if isinstance(in_tok, int) and isinstance(out_tok, int):
+            return in_tok, out_tok
+        return None
+    return None
+
+
+def _daily_review_rolling_token_total(days: list, *, as_of_iso: str,
+                                      trading_days: int = 7) -> tuple[int, int]:
+    """Mirrors ``tbot.llm.daily_review_board.rolling_token_total`` exactly, for the
+    same reason :func:`_daily_review_day_token_total` is a mirror and not an import."""
+    eligible = [d for d in days if isinstance(d, dict) and isinstance(d.get("market_date"), str)
+               and d["market_date"] <= as_of_iso]
+    eligible.sort(key=lambda d: d["market_date"])
+    window = eligible[-trading_days:] if trading_days > 0 else eligible
+    total_in = total_out = 0
+    for entry in window:
+        tokens = entry.get("tokens")
+        if not isinstance(tokens, dict):
+            continue
+        in_tok, out_tok = tokens.get("input_tokens"), tokens.get("output_tokens")
+        if isinstance(in_tok, int):
+            total_in += in_tok
+        if isinstance(out_tok, int):
+            total_out += out_tok
+    return total_in, total_out
+
+
+def _daily_review_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
+    """The body of ``GET /api/daily_review``. Never raises.
+
+    Reads ``llm_daily_review_board.json`` fresh on every call -- nothing here caches
+    it. Three honest states: ``not_produced`` (no file), ``unreadable`` (a file that
+    is not this shape) and ``ok``. A malformed individual day is dropped, not drawn
+    as a healthy one with blanks. ``tokens`` surfaces today's and the trailing week's
+    running total (the operator's own instruction, 9 Nov 2026: "keep a track of the
+    tokens... use that less number"), computed by
+    :func:`_daily_review_day_token_total`/:func:`_daily_review_rolling_token_total`
+    (mirrors of ``tbot.llm.daily_review_board``'s own functions -- see their
+    docstrings for why this reader cannot import that module directly).
+    """
+    import json
+
+    data_dir = (state.config or {}).get("data_dir") or str(Path.home() / ".trading-bot")
+    path = Path(str(data_dir)).expanduser() / DAILY_REVIEW_BOARD_FILE
+    if not path.exists():
+        return _daily_review_unavailable(
+            "no board has been written: the daily review writes this file once a "
+            "trading day, after that day's own close, and nothing has produced one "
+            "on this host yet", "not_produced")
+    try:
+        doc = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        return _daily_review_unavailable(
+            f"the file could not be opened or parsed ({type(exc).__name__})", "unreadable")
+    raw_days = doc.get("days") if isinstance(doc, dict) else None
+    if not isinstance(raw_days, list):
+        return _daily_review_unavailable(
+            "the file is not a daily-review-board document (no 'days' list)", "unreadable")
+    days = [row for raw in raw_days if (row := _daily_review_day(raw)) is not None]
+    written_at = doc.get("written_at") if isinstance(doc.get("written_at"), str) else None
+    written = _parse_instant(written_at) if written_at else None
+    today_iso = market_date(now).isoformat()
+    today_tokens = _daily_review_day_token_total(raw_days, today_iso)
+    week_in, week_out = _daily_review_rolling_token_total(raw_days, as_of_iso=today_iso)
+    return {
+        "available": True, "status": "ok", "note": None, "path": path.name,
+        "schema": doc.get("schema"),
+        "written_at": written_at,
+        "written_age_s": (round(max(0.0, (now - written).total_seconds()), 1)
+                          if written else None),
+        "count": len(days),
+        "skipped": len(raw_days) - len(days),
+        "days": days,
+        "tokens": {
+            "today_input_tokens": today_tokens[0] if today_tokens else None,
+            "today_output_tokens": today_tokens[1] if today_tokens else None,
+            "trailing_7_day_input_tokens": week_in,
+            "trailing_7_day_output_tokens": week_out,
+        },
+    }
+
+
 # ---- switches: every on/off setting, read from the live configuration ----
 #
 # UI-2b. The Feature status table was typed in: it still named a chain source
@@ -11803,6 +11988,27 @@ def create_app(state: DashboardState) -> FastAPI:
             log.exception("llm council board not readable")
             return {"available": False, "status": "unreadable", "entries": None,
                     "note": f"the llm council board could not be read: {type(exc).__name__}"}
+
+    @app.get("/api/daily_review")
+    def daily_review() -> dict[str, Any]:
+        """The once-a-day, end-of-session read-back for each real strategy
+        (opening_drive, macd_rsi, long_term, strategy_space): a redacted summary of
+        that day and a small free-model panel's closed read on it
+        (``tbot.llm.daily_review_board``), plus the running input/output token total
+        for today and the trailing week (the operator's own instruction, 9 Nov 2026:
+        "keep a track of the tokens... use that less number").
+
+        Read-only, like ``/api/llm_council`` a few lines above and following the
+        identical pattern: a missing file is ``not_produced``, a broken one
+        ``unreadable``, read fresh on every call. This panel decides nothing and
+        applies nothing -- every verdict shown is the panel's own, logged only.
+        """
+        try:
+            return _daily_review_payload(state, dt.datetime.now(dt.UTC))
+        except Exception as exc:                    # a panel never raises
+            log.exception("daily review board not readable")
+            return {"available": False, "status": "unreadable", "days": None, "tokens": None,
+                    "note": f"the daily review board could not be read: {type(exc).__name__}"}
 
     @app.get("/api/switches")
     def switches() -> dict[str, Any]:

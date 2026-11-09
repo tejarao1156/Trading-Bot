@@ -1034,6 +1034,25 @@
       advisory: nothing on this page, or in the proposer it reviews, can change a live
       setting.</div>
   </section>
+
+  <!-- Daily review (/api/daily_review), read only. Once a trading day, after that day's own
+       close, for each real strategy (opening_drive, macd_rsi, long_term, strategy_space): a
+       redacted summary of that day and a small free-model panel's closed read on it. Logged
+       only -- nothing here is applied to any setting. A small panel, not a new tab, per the
+       operator's own 9 Nov 2026 instruction to keep this visible without a whole page. -->
+  <section class="s12">
+    <h2>Daily review <span class="tag">end-of-session, per strategy, advisory only</span></h2>
+    <div class="cap" id="dr-note">No reading yet</div>
+    <div class="muted" style="font-size:10.5px;margin:2px 0 10px" id="dr-asof"></div>
+    <div class="muted" style="font-size:10.5px;margin-bottom:8px" id="dr-tokens"></div>
+    <div class="scroll" style="max-height:420px">
+      <table><thead><tr><th>Day</th><th>Strategy</th><th>Trades</th>
+        <th>Trades reasonable?</th><th>Entry too strict?</th></tr></thead>
+        <tbody id="dr-rows"></tbody></table>
+    </div>
+    <div class="muted" style="font-size:10px;margin-top:6px">Read-only. Every verdict shown is
+      the panel's own; nothing here decided what the strategies above actually traded.</div>
+  </section>
   </div>
 
   <!-- Data: the GEX totals, the per-contract option-flow detail and (8 Nov 2026) the
@@ -7743,13 +7762,27 @@ function llmRowHtml(e){
   // reaching innerHTML unescaped) matches by FIELD NAME -- `detail` is itself one
   // of the names it watches for elsewhere on the page, which this would collide
   // with on a false positive were it reused here.
+  // Five questions per model: question 1 (verdict/category/severity/reason) drives the
+  // row's own LLM Council decision badge above and is shown the same way it always was;
+  // questions 2-5 (evidence/overfit/conflict/magnitude, each a choice + confidence +
+  // reason) are purely informational -- CLAUDE.md section 3 -- and are shown beneath it,
+  // never folded into the badge.
+  const llmSub=(label,choice,confidence,reason)=>!choice?"":`<div style="margin-top:3px">`
+      +`<span class="muted">${esc(label)}:</span> ${esc(choice)}`
+      +(confidence?` <span class="muted">(${esc(confidence)} confidence)</span>`:"")
+      +(reason?`<div class="muted" style="font-size:10px">${esc(reason)}</div>`:"")+`</div>`;
   const answersHtml=answers.length
     ?answers.map(a=>`<div style="padding:6px 0;border-top:1px solid var(--line)">`
         +`<b>${esc(a.model_id||"unknown model")}</b> `
         +`<span class="${llmBadgeClass(a.verdict)}">${esc(llmBadgeText(a.verdict))}</span>`
         +(a.category?` <span class="muted">${esc(a.category)}</span>`:"")
         +(a.severity?` <span class="muted">· ${esc(a.severity)}</span>`:"")
-        +`<div>${esc(a.reason||"")}</div></div>`).join("")
+        +`<div>${esc(a.reason||"")}</div>`
+        +llmSub("Evidence strength",a.evidence_strength,a.evidence_confidence,a.evidence_reason)
+        +llmSub("Overfitting risk",a.overfit_risk,a.overfit_confidence,a.overfit_reason)
+        +llmSub("Conflict check",a.conflict_check,a.conflict_confidence,a.conflict_reason)
+        +llmSub("Magnitude vs. evidence",a.magnitude_check,a.magnitude_confidence,a.magnitude_reason)
+        +`</div>`).join("")
     :'<div class="muted">no per-model answers recorded on the board</div>';
   return `<tr class="llmrow">`
     +`<td><code>${esc(e.review_id)}</code></td>`
@@ -7787,6 +7820,72 @@ function renderLlmCouncil(d){
     ? ("board written "+etStamp(d.written_at)+" ("+ago(d.written_age_s)+" ago)")
     : "";
   drawLlmRows();
+}
+
+// ---- Daily review: the once-a-day, end-of-session per-strategy read-back
+// (/api/daily_review). Read only: the verdict shown is a small free-model panel's
+// own closed read on that day's own redacted summary, and nothing here can change
+// a setting or what the strategies above actually traded (CLAUDE.md section 3).
+let dailyReviewData=null;
+function drBadgeClass(v){
+  return (v==="NO_OBJECTION"||v==="no")?"up":(v==="OBJECTS"||v==="yes")?"down":"muted";
+}
+function drBadgeText(v){
+  if(v==null) return "not asked";
+  if(v==="NO_OBJECTION") return "No objection";
+  if(v==="OBJECTS") return "Objects";
+  if(v==="INSUFFICIENT_PANEL") return "Insufficient panel";
+  if(v==="yes") return "Yes, too strict";
+  if(v==="no") return "No";
+  if(v==="unclear") return "Unclear";
+  return String(v);
+}
+function drQuestionHtml(q){
+  if(!q||!q.asked) return '<span class="muted">not asked</span>';
+  return `<span class="${drBadgeClass(q.verdict)}"><b>${esc(drBadgeText(q.verdict))}</b></span>`
+    +`<div class="muted" style="font-size:10px">${Number(q.panel_answered||0)}/${Number(q.panel_asked||0)} answered</div>`;
+}
+function drRowHtml(dayIso,s){
+  return `<tr><td class="muted" style="font-size:10px">${esc(dayIso)}</td>`
+    +`<td>${esc(s.strategy||"—")}</td>`
+    +`<td>${s.trades_today==null?"—":Number(s.trades_today)}</td>`
+    +`<td>${drQuestionHtml(s.trades_question)}</td>`
+    +`<td>${drQuestionHtml(s.funnel_question)}</td></tr>`;
+}
+function drawDrRows(){
+  const tb=$("dr-rows"); if(!tb) return;
+  const d=dailyReviewData;
+  const days=(d&&d.available&&Array.isArray(d.days))?d.days:[];
+  const rows=[];
+  days.slice().reverse().forEach(day=>{
+    (Array.isArray(day.strategies)?day.strategies:[]).forEach(
+      s=>rows.push(drRowHtml(day.market_date,s)));
+  });
+  tb.innerHTML = rows.length ? rows.join("")
+    : '<tr><td colspan="5" class="empty">no reviews on the board</td></tr>';
+}
+function renderDailyReview(d){
+  dailyReviewData=d;
+  const note=$("dr-note"), asof=$("dr-asof"), tokens=$("dr-tokens");
+  if(note){
+    note.textContent = !d ? "/api/daily_review did not answer — nothing here is current."
+      : !d.available ? ("Could not be read — "+(d.note||"no reason was given")+".")
+      : "Once-a-day, end-of-session review of each strategy's own trades and funnel. "
+        +"Advisory only: it recommends and applies nothing.";
+    note.className = "cap"+((!d||!d.available)?" warn":"");
+  }
+  if(asof) asof.textContent = (d&&d.available&&d.written_at)
+    ? ("board written "+etStamp(d.written_at)+" ("+ago(d.written_age_s)+" ago)")
+    : "";
+  if(tokens){
+    const t=(d&&d.available&&d.tokens)?d.tokens:null;
+    tokens.textContent = !t ? "" : "Tokens — today: "
+      +(t.today_input_tokens==null?"—":Number(t.today_input_tokens))+" in / "
+      +(t.today_output_tokens==null?"—":Number(t.today_output_tokens))+" out; trailing 7 days: "
+      +Number(t.trailing_7_day_input_tokens||0)+" in / "
+      +Number(t.trailing_7_day_output_tokens||0)+" out.";
+  }
+  drawDrRows();
 }
 
 // ---- Data: the GEX totals, the per-contract option-flow detail and (8 Nov 2026) the
@@ -7965,6 +8064,9 @@ async function refresh(){
   D.mpb=await get("/api/model_proposed_books");
   // The LLM Council tab: the nightly parameter-council review, drawn only on that tab.
   D.llm=await get("/api/llm_council");
+  // The daily review's own small panel on the same tab: the once-a-day,
+  // end-of-session per-strategy read-back (/api/daily_review).
+  D.drv=await get("/api/daily_review");
   lastD=D;
   paint(D);
 }
@@ -8015,6 +8117,7 @@ function paint(D){
   dr("shadow","sp-boxes",()=>renderSpBoxes(D));
   dr("shadow","lab",()=>renderLab(lb,D.mpb),"row"); draw("days",()=>renderPnl(pl),"row");
   dr("llm-council","llm-rows",()=>renderLlmCouncil(D.llm),"row");
+  dr("llm-council","dr-rows",()=>renderDailyReview(D.drv),"row");
   dr("data","data-gex",()=>renderDataTab(mk));
   dr("paper","trades",()=>renderTrades(tr,pl),"row");
   dr("paper","positions",()=>renderPositions(pos,acct,mk,fr,st),"row");

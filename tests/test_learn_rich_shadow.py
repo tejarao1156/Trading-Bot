@@ -781,6 +781,23 @@ KNOWN_READERS = {
         "does not read shadow_prediction directly -- the one match is a module-docstring "
         "mention of the table jev_trade_inputs.py actually queries (JevTradeDoor, listed "
         "above); shadow.py's own send/log step takes that reader's already-filtered rows"),
+    "src/tbot/llm/param_council_inputs.py": (
+        "the council's own evidence-span context (added 8 Nov 2026, the five-question build): "
+        "reads shadow_prediction directly (it may not import tbot.learning.tier_promotion, the "
+        "model-layer import boundary), filtered on signal = the proposal's own EXACT strategy "
+        "name -- the same STRATEGY_TAGS one-for-one mapping tier_promotion's own filter uses for "
+        "these four tunable strategies. RICH_LIFTED_SIGNAL ('opening_drive_rich_lifted') and the "
+        "arm rows ('opening_drive_arm_N0'/'_L1'/'_L2') carry different signal strings and never "
+        "match an exact strategy name, so they are excluded by construction here too, never "
+        "counted toward trading_days_spanned"),
+    "src/tbot/llm/daily_review_inputs.py": (
+        "the daily review's own funnel reader (added 9 Nov 2026): reads shadow_prediction "
+        "filtered on signal = FUNNEL_SIGNAL_TAGS[strategy], the exact opening_drive/macd_rsi/ "
+        "long_term tags, mirroring tier_promotion.STRATEGY_TAGS's own mapping for the same "
+        "three (a parity test holds this equal and fails on drift). strategy_space is "
+        "deliberately absent from FUNNEL_SIGNAL_TAGS -- its shadow mode never writes "
+        "shadow_prediction at all -- so its funnel is never read from this table, never guessed "
+        "at via a different strategy's rows"),
 }
 
 

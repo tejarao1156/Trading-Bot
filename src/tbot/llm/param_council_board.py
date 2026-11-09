@@ -58,9 +58,32 @@ MAX_ENTRIES = 500
 
 
 def _answer_row(model_id: str, answer: ParamCouncilAnswer) -> dict:
+    """One model's whole reply, all five questions, as plain JSON-safe values.
+
+    ``verdict``/``category``/``severity``/``reason`` are question 1, unchanged
+    since this board's first build. ``evidence_*``/``overfit_*``/``conflict_*``/
+    ``magnitude_*`` (added 8 Nov 2026) are questions 2 through 5 -- each an
+    enum's ``.value`` (a plain string), a :class:`~tbot.llm.param_council.
+    Confidence`'s ``.value`` and a capped reason string, never anything else:
+    the same "plain ``str``/``int``/``float``/``bool``/``None`` only" rule this
+    board already holds question 1 to (``tests/
+    test_param_council_board_is_plain_values.py``).
+    """
     return {"model_id": str(model_id), "verdict": answer.verdict.value,
             "category": answer.category.value, "severity": answer.severity.value,
-            "reason": answer.reason}
+            "reason": answer.reason,
+            "evidence_strength": answer.evidence.choice.value,
+            "evidence_confidence": answer.evidence.confidence.value,
+            "evidence_reason": answer.evidence.reason,
+            "overfit_risk": answer.overfit.choice.value,
+            "overfit_confidence": answer.overfit.confidence.value,
+            "overfit_reason": answer.overfit.reason,
+            "conflict_check": answer.conflict.choice.value,
+            "conflict_confidence": answer.conflict.confidence.value,
+            "conflict_reason": answer.conflict.reason,
+            "magnitude_check": answer.magnitude.choice.value,
+            "magnitude_confidence": answer.magnitude.confidence.value,
+            "magnitude_reason": answer.magnitude.reason}
 
 
 def council_entry(*, review_id: str, strategy: str, key: str, current_value: float,

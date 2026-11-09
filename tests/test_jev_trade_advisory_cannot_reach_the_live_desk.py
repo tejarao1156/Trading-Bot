@@ -141,3 +141,26 @@ def test_the_candidate_type_has_no_field_for_a_price_a_size_or_a_contract():
     from tbot.llm.jev_trade_view import TradeCandidateIn
 
     assert tradeable_field_names(TradeCandidateIn) == ()
+
+
+def test_the_panel_answer_type_has_no_field_for_a_price_a_size_or_a_contract():
+    """TRADE-ADVISORY-PANEL, 9 Nov 2026: the panel path's own per-model answer
+    type (``PanelAnswer`` -- verdict and conviction, both closed enums) gets
+    the exact same introspection check as the single-opinion version's
+    ``TradeCandidateIn`` above, rather than being trusted because it lives in
+    an already-covered module."""
+    from tbot.learning.reading_prior import tradeable_field_names
+    from tbot.llm.jev_trade_view import PanelAnswer
+
+    assert tradeable_field_names(PanelAnswer) == ()
+
+
+def test_the_panel_aggregate_verdict_is_never_a_live_order_module_import():
+    """``PanelVerdict`` (the panel's own aggregate state) is defined in one of
+    the three covered modules, so the transitive-closure check above already
+    covers it; this names that fact explicitly rather than leaving it
+    implicit, the same way the candidate-type test above does for
+    ``TradeCandidateIn``."""
+    from tbot.llm.jev_trade_view import PanelVerdict
+
+    assert PanelVerdict.__module__ == "tbot.llm.jev_trade_view"

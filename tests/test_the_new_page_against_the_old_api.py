@@ -277,7 +277,8 @@ def test_the_page_makes_forty_five_reads_per_refresh(tmp_path):
               "/api/parameter_proposals": {"available": True, "proposals": {},
                                            "demotions": {}},
               "/api/model_proposed_books": {"available": True, "proposals": {}},
-              "/api/llm_council": {"available": True, "entries": []}}
+              "/api/llm_council": {"available": True, "entries": []},
+              "/api/daily_review": {"available": True, "days": [], "tokens": None}}
     fetches = run_page(f"""
 __responses={js(routes)};
 const before=Object.assign({{}}, __fetches);     // the load-time bootstrap's own reads
@@ -302,10 +303,12 @@ __out=made;""", tmp_path=tmp_path)
     # /api/model_proposed_books (audit 2026-11-07 section 3.7: model-proposed Strategy Lab
     # books, active and rejected alike, drawn on the Shadow/Learning tab beside the lab table) +
     # /api/llm_council (the new LLM Council tab: the nightly parameter-council review, one
-    # read, drawn only on that tab; the new Data tab adds no fetch of its own -- it reuses the
-    # /api/market read already in the first batch).
+    # read, drawn only on that tab) + /api/daily_review (DAILY-REVIEW, 9 Nov 2026: the
+    # once-a-day, end-of-session per-strategy read-back, drawn in its own panel on the same
+    # LLM Council tab, one read); the new Data tab adds no fetch of its own -- it reuses the
+    # /api/market read already in the first batch.
     # Navigation adds none: every tab draws from these same reads.
-    assert sum(fetches.values()) == 50, sorted(fetches.items())
+    assert sum(fetches.values()) == 51, sorted(fetches.items())
     for path in ("/api/exit_arms", "/api/cost_alternatives", "/api/switches",
                  "/api/event_study", "/api/premarket", "/api/research_daily", "/api/macd_rsi",
                  "/api/watch_macd_rsi", "/api/long_term", "/api/strategy_status",
