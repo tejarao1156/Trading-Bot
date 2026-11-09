@@ -874,9 +874,17 @@ BASE_DIGESTS: dict[str, str] = {
     # carries `rsi_prev`, `macd`, `macd_signal` and `hist_prev2` -- the remaining `BarReading`
     # fields a new sibling table (`shadow_decision_features`) needed and this dict was discarding.
     # No decision changes either way; only new, additive meta keys. Both digests updated here.
-    "_opening_drive_intents": "0dee3311e5c03791322e3eb79181e42db40ace79078342218653f2f9160a135f",
+    # OPENING-DRIVE-SHADOW-GAP (9 Nov 2026) edited `_opening_drive_intents` on purpose: the
+    # confidence gate now stages a record-only counterfactual before its own `return []` (the
+    # 11-day gap this fixed: the gate refusing every cycle with nothing ever reaching
+    # `shadow_prediction`). LONG-TERM-GREEKS (9 Nov 2026) edited `_long_term_intents` on
+    # purpose: its own order `meta` now carries a `"greeks"` entry, the same
+    # `vega_known`/`iv_known`-guarded shape every other proposer's order meta already has --
+    # this strategy's trade record carried none before. No decision changes either way; both
+    # digests updated here.
+    "_opening_drive_intents": "1a64f2c2b1ef9e755f59ddb1d7fd16fcc1e23fbdb0d613e2d2047160d3a6da93",
     "_macd_rsi_intents": "4c5e5afacffebf1fd3239b05a5cfd54784e30b5a0afabbc89f57b5ca67b6e8b0",
-    "_long_term_intents": "ca6e8f5011d267b1e2266e8c6ebf87524985668726ae15baf14cc4576a5a8f36",
+    "_long_term_intents": "de8fdedd724999d7fd0fd1f321b9da4e73078a062f840ecc8399dda99a9624c6",
     "_macd_rsi_read": "92034bf4f20dbc7d020c405da030d9a8714e2512f7769c323e4a9a4064914c51",
     "_note_macd_rsi": "2806871edfe55b17118050be216ea1f4c2935b1912804ff56d4c26e9895cb4f8",
     "_note_long_term": "ebbdcaf8c8e52535fc84d5e1900c6d882dd57566d423df197a75f56942749fa4",

@@ -31,6 +31,8 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "ARM_SIGNALS",
+    "CONFIDENCE_REFUSAL_RULE",
+    "CONFIDENCE_REFUSAL_SIGNAL",
     "COUNTERFACTUAL_SIGNALS",
     "DEGRADED_JOIN_S",
     "DESK_BLOCKED_MARKERS",
@@ -83,13 +85,30 @@ RICH_SKIP_RULE = "RICH_SKIP"
 ``tbot.risk`` can emit it, so a row carrying it can never be mistaken for a candidate a risk rule
 refused."""
 
+CONFIDENCE_REFUSAL_SIGNAL = "opening_drive_confidence_refused"
+"""The ``signal`` of a counterfactual row: the contract the opening drive would have proposed
+had its ``earned_confidence`` cleared the acting threshold (OPENING-DRIVE-SHADOW-GAP, 9 Nov
+2026). ``_opening_drive_intents`` returns ``[]`` the instant this gate refuses -- before
+``select_contract`` ever runs -- so on a cycle (or, as confirmed live 9 Nov, every cycle for 11
+straight days) where this is the reason nothing was proposed, the forward shadow loop recorded
+nothing at all: `shadow_prediction` and `shadow_decision_features` went dark for a reason that
+was never a data problem, just an unrecorded one. Its own signal name, never ``opening_drive``,
+for the same reason :data:`RICH_LIFTED_SIGNAL` is one: so every per-signal reader of this table
+keeps the real strategy's record apart from this counterfactual by construction."""
+
+CONFIDENCE_REFUSAL_RULE = "CONFIDENCE_BELOW_THRESHOLD"
+"""The ``refusing_rule`` of a :data:`CONFIDENCE_REFUSAL_SIGNAL` row. Not a risk rule's code --
+nothing in ``tbot.risk`` can emit it -- so a row carrying it can never be mistaken for a
+candidate a risk rule refused; it was refused one stage earlier, by the proposer's own
+calibrated confidence, before a risk decision was ever evaluated."""
+
 ARM_SIGNALS = ("opening_drive_arm_N0", "opening_drive_arm_L1", "opening_drive_arm_L2")
 """The ``signal`` of an ARM row (LEARN-RICH-SHADOW 2): the contract the opening drive WOULD have
 taken, on the cycle it first fired in a session, with the cost gate, the spread rule and the
 rich-expiry skip lifted. One row per arm per session per direction. Never ``opening_drive``;
 every reader that must not see them excludes them by these names."""
 
-COUNTERFACTUAL_SIGNALS = (RICH_LIFTED_SIGNAL, *ARM_SIGNALS)
+COUNTERFACTUAL_SIGNALS = (RICH_LIFTED_SIGNAL, *ARM_SIGNALS, CONFIDENCE_REFUSAL_SIGNAL)
 """Every signal that is a counterfactual: written, graded and read apart from the bot's own
 record. A reader of ``shadow_prediction`` that computes a statement about what the bot proposed
 excludes exactly these."""

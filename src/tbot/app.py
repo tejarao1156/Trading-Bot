@@ -3806,6 +3806,26 @@ class Application:
                               result.at)
         except Exception:
             log.exception("shadow loop: arm recording failed; cycle unaffected")
+        # OPENING-DRIVE-SHADOW-GAP (9 Nov 2026): the confidence-refusal counterfactual staged
+        # on THIS cycle. After the real candidates and the rich-lifted/arm rows; its own guard
+        # so a failure cannot silence the resolution below.
+        try:
+            dash = getattr(self, "dashboard", None)
+            refused = getattr(dash, "confidence_refused", None)
+            if (result is not None and refused is not None
+                    and refused.cycle_at == result.at):
+                refused_stats = getattr(dash, "confidence_refused_stats", None)
+                if refused_stats is None:
+                    refused_stats = shadow_loop.ConfidenceRefusalStats()
+                    with contextlib.suppress(Exception):
+                        dash.confidence_refused_stats = refused_stats
+                written = shadow_loop.record_confidence_refusal(
+                    self.conn, refused, config=config, stats=refused_stats)
+                if written:
+                    log.debug("shadow loop: confidence-refusal candidate recorded for %s",
+                              result.at)
+        except Exception:
+            log.exception("shadow loop: confidence-refusal recording failed; cycle unaffected")
         try:
             root = config.get("parquet_dir") or ""
             if root:
@@ -5885,6 +5905,102 @@ def _stage_arms(
                     exc_info=True)
 
 
+def _drive_meta(reading) -> dict:
+    """The ``drive`` sub-dict a real opening-drive intent's own ``meta`` carries, built from a
+    :class:`DriveReading` alone -- shared by the real intent (built further down in
+    :func:`_opening_drive_intents`) and by :func:`_stage_confidence_refusal`'s own counterfactual
+    (OPENING-DRIVE-SHADOW-GAP, 9 Nov 2026), so a refused cycle's record and a bought cycle's
+    record are flattened by ``tbot.learning.shadow.decision_features`` identically -- one shape,
+    not two that can drift apart.
+    """
+    return {"direction": reading.direction, "move": reading.move,
+            "session_open": reading.session_open,
+            "last": reading.last,
+            # The chart the entry was made against (CHART-GATE): the numbers, the
+            # bars' source and the newest bar's stamp, so a pass can be audited and
+            # a veto compared with it. Absent -- not None -- with the gate off, so a
+            # gate-off order's meta is the meta it always was.
+            **({"chart": reading.chart.record()}
+               if reading.chart is not None else {}),
+            # ADX(14), off the same bars the chart gate just read (TREND-STRENGTH,
+            # 29 Oct 2026, record-only -- gates no fire, chooses no direction).
+            # Carried into meta (RAW-FEATURE-CAPTURE, 7 Nov 2026) so the learning
+            # loop's raw-feature capture stops discarding it; previously it reached
+            # only the trend_strength log line. Absent, not None, when the trend
+            # reading itself is None (same conditions as chart: the gate was off, or
+            # the series could not be read).
+            **({"trend": {"adx": reading.trend.adx}}
+               if reading.trend is not None else {})}
+
+
+def _stage_confidence_refusal(
+    state: DashboardState, *, reading, snapshot: ChainSnapshot, result: CycleResult,
+    config: dict, confidence: float, act_threshold: float, earned_reason: str | None,
+    asof: dt.date, view, surface,
+) -> None:
+    """RECORD-ONLY: stage the one contract the drive would have proposed had
+    ``earned_confidence`` cleared the acting threshold (OPENING-DRIVE-SHADOW-GAP, 9 Nov 2026).
+
+    Called right before the confidence gate's own ``return []`` -- never after, and it changes
+    nothing about that return. The real decision is already made by the time this runs; this
+    duplicates a SMALL, cheap, side-effect-free slice of what the code below would compute next
+    (``vols``, ``budget``, ``held``, ``cooled_off``, one ``select_contract`` call) purely to
+    find what contract that path would have reached, had it gotten there. It builds no
+    ``OrderIntent``, returns nothing the proposer reads, and never raises: the only thing it
+    touches is the one record-only attribute it sets, exactly as :func:`_stage_rich_lifted` and
+    :func:`_stage_arms` already do for their own counterfactuals.
+
+    The pricing function is deliberately simpler than the real path's own ``_offered``: plain
+    ``reprice`` then ``entry_limit`` under the drive's budget, with no held/cooled exclusion and
+    no funnel tracking (there's no ranked list here to need one). Stated plainly rather than
+    silently claimed identical: this is a reasonable, not exact, stand-in for what the real
+    path would have offered, good enough for a record of WHY the gate refused and WHAT it was
+    refusing, not a replica of the real pricing step.
+    """
+    try:
+        if not bool(config.get(shadow_loop.CONFIDENCE_REFUSAL_ENABLED_KEY, True)):
+            return
+        vols = view.vols if view is not None else None
+        budget = drive_budget(config, affordable_cap(
+            config, getattr(state, "portfolio", None), getattr(state, "marks", None)),
+            _float_in_force(state))
+        held = held_contracts(getattr(state, "portfolio", None))
+        cooled = dict(getattr(result, "cooled_off", None) or {})
+
+        def _price_of(q: OptionQuote):
+            """The drive's own final pricing step (`reprice` then `entry_limit`), returning the
+            `EntryLimit` itself -- what :func:`tbot.learning.shadow.stage_confidence_refusal`
+            wants, the same shape :func:`_stage_rich_lifted`'s own `price_of` returns."""
+            rp = reprice(q, surface=surface, live_spot=snapshot.spot, asof=asof,
+                         staleness_s=snapshot.data_age_s, now=result.at)
+            if rp is None:
+                return None
+            return entry_limit(rp, view.mark(q.occ_symbol) if view is not None else None,
+                               max_cost=budget)
+
+        def _offered_price(q: OptionQuote) -> float | None:
+            """`select_contract`'s own `offered` contract: a plain price or `None`, never the
+            `EntryLimit` object -- the same unwrapping `_opening_drive_intents`'s own
+            `_offered_price` does a few lines below this gate."""
+            el = _price_of(q)
+            return None if el is None else el.price
+
+        quote = select_contract(snapshot, reading, asof=asof, config=config,
+                                vols=vols, budget=budget, offered=_offered_price,
+                                held=held, cooled_off=cooled,
+                                float_in_force=_float_in_force(state))
+        if quote is None:
+            return
+        state.confidence_refused = shadow_loop.stage_confidence_refusal(
+            quote, price_of=_price_of, cycle_at=result.at, confidence=confidence,
+            act_threshold=act_threshold, earned_reason=earned_reason,
+            drive_meta=_drive_meta(reading), spot=snapshot.spot,
+            spot_source=snapshot.source)
+    except Exception:
+        log.warning("shadow loop: could not stage the confidence-refusal candidate; the "
+                    "cycle is unaffected", exc_info=True)
+
+
 def _opening_drive_intents(
     snapshot: ChainSnapshot, result: CycleResult, *, config: dict,
     state: DashboardState, drive_log: OpeningDriveLog, surface, asof: dt.date,
@@ -5965,6 +6081,7 @@ def _opening_drive_intents(
     # the writer also refuses a batch whose `cycle_at` is not this cycle's clock.
     state.rich_lifted = None
     state.arms = None
+    state.confidence_refused = None
     if reading.chart is not None:
         _log_chart_verdict(reading)
     if reading.trend is not None:
@@ -6083,6 +6200,15 @@ def _opening_drive_intents(
             f"{reading.describe()}, and the opening drive's {confidence:.2f} is "
             f"below the {act_threshold:.2f} threshold this desk is acting at "
             f"({earned.reason})")
+        # OPENING-DRIVE-SHADOW-GAP (9 Nov 2026): this is the dominant reason no
+        # `OrderIntent` is ever built on this path, confirmed live -- 11 days of zero
+        # `shadow_prediction` rows for this strategy despite it being evaluated every cycle.
+        # Stages a record-only counterfactual of what WOULD have been proposed; never affects,
+        # and runs after, the `return []` immediately below.
+        _stage_confidence_refusal(
+            state, reading=reading, snapshot=snapshot, result=result, config=config,
+            confidence=confidence, act_threshold=act_threshold, earned_reason=earned.reason,
+            asof=asof, view=view, surface=surface)
         return []
 
     # The volatility the view already computed, which nothing on this path had
@@ -6335,24 +6461,7 @@ def _opening_drive_intents(
               "greeks": {"delta": quote.delta, "theta": quote.theta,
                          "vega": quote.vega if quote.vega_known else None,
                          "iv": quote.iv if quote.iv_known else None},
-              "drive": {"direction": reading.direction, "move": reading.move,
-                        "session_open": reading.session_open,
-                        "last": reading.last,
-                        # The chart the entry was made against (CHART-GATE): the numbers, the
-                        # bars' source and the newest bar's stamp, so a pass can be audited and
-                        # a veto compared with it. Absent -- not None -- with the gate off, so a
-                        # gate-off order's meta is the meta it always was.
-                        **({"chart": reading.chart.record()}
-                           if reading.chart is not None else {}),
-                        # ADX(14), off the same bars the chart gate just read (TREND-STRENGTH,
-                        # 29 Oct 2026, record-only -- gates no fire, chooses no direction).
-                        # Carried into meta (RAW-FEATURE-CAPTURE, 7 Nov 2026) so the learning
-                        # loop's raw-feature capture stops discarding it; previously it reached
-                        # only the trend_strength log line. Absent, not None, when the trend
-                        # reading itself is None (same conditions as chart: the gate was off, or
-                        # the series could not be read).
-                        **({"trend": {"adx": reading.trend.adx}}
-                           if reading.trend is not None else {})},
+              "drive": _drive_meta(reading),
               "factors": {"opening_drive": confidence}},
     )]
 
@@ -6902,6 +7011,15 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
               "direction": direction,
               "headline": f"long-term {'call' if direction == 'up' else 'put'}: "
                          f"{quote.occ_symbol}",
+              # Unknown is not zero (CLAUDE.md section 2), same guard the opening drive and
+              # MACD/RSI already apply to their own `greeks`: `vega_known`/`iv_known`, never a
+              # bare `quote.vega`/`quote.iv`, so an unsolved book is never attributed as a
+              # confident zero volatility move. Added LONG-TERM-GREEKS (9 Nov 2026) -- this
+              # strategy's own trade record carried no greeks at all before this, confirmed by
+              # grep against the pattern every other proposer already follows.
+              "greeks": {"delta": quote.delta, "theta": quote.theta,
+                         "vega": quote.vega if quote.vega_known else None,
+                         "iv": quote.iv if quote.iv_known else None},
               "factors": {LONG_TERM: 1.0}},
     )
     say(f"proposed {quote.occ_symbol} at ${quote.ask:.2f} (direction {direction}, cost "

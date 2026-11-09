@@ -21,7 +21,7 @@ import sqlite3
 import pytest
 
 from tbot.data.chain import OptionQuote
-from tbot.learning.shadow import _decision_features, record_forward_cycle
+from tbot.learning.shadow import decision_features, record_forward_cycle
 from tbot.market_calendar import ET
 from tbot.ops.health import Level
 from tbot.risk.order import Leg, OrderIntent, Side
@@ -202,7 +202,7 @@ def test_decision_features_flattens_meta_directly():
            "strategy_space": {"strength": 0.8, "bound": 0.12, "mean": 0.25, "sd": 0.18,
                               "n": 45, "score": 1.1}}
     q = _quote()
-    out = _decision_features(meta, q)
+    out = decision_features(meta, q)
     assert out["od_move"] == 0.01
     assert out["od_rsi"] == 70.0
     assert out["od_adx"] == 30.0
@@ -220,10 +220,11 @@ def test_decision_features_flattens_meta_directly():
 # ----------------------------------------------------- only a reviewed display reader exists
 NEEDLE = "shadow_decision_features"
 WRITERS = {"src/tbot/storage/shadow.py", "src/tbot/learning/shadow.py"}
-"""The low-level writer (`_write_decision_features`, `_FEATURE_COLUMNS`), the one caller that
-builds the `features` mapping (`_decision_features`, called from `record_forward_cycle`), and
--- same file -- the display reader `load_decision_features` (RAW-FEATURE-CAPTURE-DISPLAY,
-8 Nov 2026)."""
+"""The low-level writer (`_write_decision_features`, `_FEATURE_COLUMNS`), the public flattener
+that builds the `features` mapping (`decision_features`, called from `record_forward_cycle` and,
+since OPENING-DRIVE-SHADOW-GAP (9 Nov 2026), from `record_confidence_refusal` too -- made public,
+no longer `_decision_features`, for exactly that second caller), and -- same file -- the display
+reader `load_decision_features` (RAW-FEATURE-CAPTURE-DISPLAY, 8 Nov 2026)."""
 
 DISPLAY_READERS = {"src/tbot/web/api.py"}
 """Read-only dashboard display code that joins `load_decision_features`'s output onto a trade
@@ -306,9 +307,10 @@ def test_load_decision_features_is_empty_not_an_error_on_an_unmigrated_ledger():
 
 
 def test_the_flattener_is_not_itself_dead_code():
-    """`_decision_features` has exactly the one real caller `record_forward_cycle` -- confirmed
-    by AST, not by the function simply existing with passing unit tests above it."""
+    """`decision_features` has real callers (`record_forward_cycle`, and since
+    OPENING-DRIVE-SHADOW-GAP `record_confidence_refusal`) -- confirmed by AST, not by the
+    function simply existing with passing unit tests above it."""
     tree = ast.parse((SRC / "learning" / "shadow.py").read_text())
     calls = [n.func.id for n in ast.walk(tree)
             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
-    assert calls.count("_decision_features") >= 1
+    assert calls.count("decision_features") >= 1

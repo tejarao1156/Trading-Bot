@@ -483,12 +483,15 @@ def test_the_held_set_was_read_from_a_different_book_than_r2s():
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
              and isinstance(n.func, ast.Name) and n.func.id == "held_contracts"]
     # Once for the drive, once for the MACD/RSI strategy's own proposer (MACD-RSI, 18 Oct 2026),
-    # and once for the long-term strategy's own proposer (LONG-TERM, 27 Oct 2026), each from the
-    # portfolio it was handed, each once per cycle; nothing else may read it.
+    # once for the long-term strategy's own proposer (LONG-TERM, 27 Oct 2026), each from the
+    # portfolio it was handed, each once per cycle, and once more for the drive's own
+    # confidence-refusal counterfactual (OPENING-DRIVE-SHADOW-GAP, 9 Nov 2026) -- a fourth,
+    # record-only reader, not a second live reading by the drive itself.
     owners = sorted(fn.name for fn in ast.walk(tree) if isinstance(fn, ast.FunctionDef)
                     for c in ast.walk(fn) if c in calls)
-    assert len(calls) == 3 and set(owners) == {
-        "_opening_drive_intents", "_macd_rsi_intents", "_long_term_intents"}, (
+    assert len(calls) == 4 and set(owners) == {
+        "_opening_drive_intents", "_macd_rsi_intents", "_long_term_intents",
+        "_stage_confidence_refusal"}, (
         f"each proposer must read the held set exactly once per cycle: {owners}")
 
 
