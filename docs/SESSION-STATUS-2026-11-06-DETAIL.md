@@ -301,3 +301,68 @@ it.
 - Schema precedent: `shadow_prediction_context` — a sibling table on the
   same `(cycle_at, occ_symbol)` key, written optionally, same pattern this
   build followed for `shadow_decision_features`.
+
+### Credential simplification for the LLM sidecar (8 Nov 2026 evening)
+
+Two rounds of operator simplification, each applied immediately rather than
+argued against. Round 1: "There should be no fallback. All the key values
+should be from .env... just remove that particular thing and just read it
+from here" — removed the dedicated `llm.env` file mechanism entirely;
+`load_key()` now reads only the process environment, populated by the
+repo's own `load_dotenv()` (`scripts/llm_shadow.py`, not `shadow.py`
+itself — kept outside the AST-scanned module list on purpose). Round 2,
+after hearing the one real tradeoff (a runaway council/Jev pass could in
+principle affect the main bot's own key if they ever shared a rate limit):
+"just use whatever keys I have sent you... that's it" — `load_key()` now
+falls back to the bot's own `OPENROUTER_API_KEY` whenever no distinct
+shadow key is usable (absent, or identical to the bot's own), while
+`gate.resolve_shadow_key`'s own stricter contract (refuses an identical
+key) stays completely untouched — the one safety check that survived
+both rounds. Four tests rewritten to match (`test_jev_shadow.py`), the
+nightly-gate restart test updated to the new `environ=` signature.
+
+### RF-3 — eight more measured-target methods (8 Nov 2026 night)
+
+Four of the remaining eight tunable keys got a real, data-backed
+`propose_nudge` method, mirroring `opening_drive_move_threshold`'s own
+pattern exactly (median of one raw feature among independent WINS only,
+never a fitted separator): `macd_rsi_rsi_low`/`_high` (split call/put sides
+by the bounds' own disjoint ranges, no stored `side` column needed),
+`macd_rsi_adx_flat`, and `long_term_target_dte` (reads `PredictionRow.dte`
+directly — no raw-feature lookup needed, since DTE was always a plain
+column). The other four stay `Insufficient`, each for a checked, specific
+reason rather than a guess: `strategy_space_bound_z`/`_min_fold_fraction`
+are blocked twice over — a structural-zero sample (strategy_space has
+never written a row into the shared shadow record) and, independently, the
+two keys ARE the pre-registered Bonferroni correction itself, so nudging
+either toward what would have passed more past hypotheses is p-hacking,
+not a measured target. `long_term_stop_fraction`/`take_profit_fraction`
+are blocked by causal circularity: a LOSS's realized `pnl_pct` is already
+shaped by the current stop (that's what cut it there), and no
+maximum-favorable/adverse-excursion data exists anywhere reachable to
+break that circularity. 39 tests (17 new), full relevant regression 176
+passed. One collision found during integration, not by the build itself:
+the docstring's own prose contained the literal substring
+`shadow_prediction`, tripping `test_learn_rich_shadow.py`'s structural
+guard against a new, undeclared reader of the shared shadow record — fixed
+by rewording to "the shared shadow record" in three places, meaning
+unchanged, never by touching the guard test.
+
+### UI-8 — near-the-money options-chain table on the Data tab (8 Nov 2026 night)
+
+A third panel on the existing Data tab: strike in the middle, calls on the
+left (OI, volume, IV, delta), puts on the right, for the nearest tradeable
+expiry, filtered to the same 8% near-the-money band `gex["by_strike"]`
+already uses. Reuses the SAME `/api/market` read already serving the GEX
+and flow panels — no second fetch, ever, on this tab. Unknown fields
+(`open_interest`/`volume`/`iv`) publish `None`, never `0`, mirroring the
+exact idiom `flow["top"]` already used. An open-interest bar reuses the
+page's existing `.bar`/`<i style="width:...">` CSS pattern, scaled from the
+rows already in hand — a static visual, no new control, no new fetch. A
+dedicated IV-skew chart was deliberately skipped: the table already
+carries IV per strike per side directly, and a new chart subsystem was
+judged materially more risk than value on a night several other groups
+were touching shared files. 5 mutation tests, one of which (the frontend
+null-guard) needed a second, more realistic mutation after the first
+attempt didn't catch anything — reported honestly rather than claimed as
+a clean pass on the first try.
