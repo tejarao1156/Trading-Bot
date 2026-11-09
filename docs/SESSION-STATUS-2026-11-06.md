@@ -97,17 +97,17 @@ trading) always waits for your explicit yes, via a dashboard pop-up.
 
 | Phase | What | Size | Status |
 |---|---|---|---|
-| 0 | A real measured-target method for `opening_drive_move_threshold` (the pipe was empty — every key returned "insufficient" every night) | Small | 🟠 Building now, see "Right now" above |
-| 1 | The AI council — extends the existing `tbot.llm.shadow` sidecar, 3-4 live-free-verified OpenRouter models via `ModelCatalog`, closed yes/no/why reply only, never a number | Medium | 🔴 Designed in full, not started |
-| 2 | Safe testing, one strategy at a time — a parallel, zero-risk copy of a strategy's own already-pure decision function tries the proposed value on real cycle data; `opening_drive` first, then `macd_rsi`, `strategy_space`, `long_term` last | Large (4 strategies) | 🔴 Designed in full, not started |
-| 3 | Shadow auto-promotes itself at 20 independent trades, structurally unable to ever fire for `long_term`; needs a new dated CLAUDE.md section 5 entry | Medium | 🔴 Designed in full, not started |
-| 4 | The paper-trading pop-up — reuses `tier_promotion.compute_eligibility` (built, tested, zero callers today); nothing applies without your yes | Medium | 🔴 Designed in full, not started |
+| 0 | A real measured-target method for `opening_drive_move_threshold` (the pipe was empty — every key returned "insufficient" every night) | Small | 🟢 Done — see "Right now" above (task #0) |
+| 1 | The AI council — extends the existing `tbot.llm.shadow` sidecar, 3-4 live-free-verified OpenRouter models via `ModelCatalog`, closed yes/no/why reply only, never a number | Medium | 🟢 Done — "Right now" task #5 (AI council backend); primary/backup model ids still to be filled in |
+| 2 | Safe testing, one strategy at a time — a parallel, zero-risk copy of a strategy's own already-pure decision function tries the proposed value on real cycle data; `opening_drive` first, then `macd_rsi`, `strategy_space`, `long_term` last | Large (4 strategies) | 🟢 Done — "Right now" tasks #1-4; `long_term`'s exit-side live-cycle wiring is a stated, documented gap |
+| 3 | Shadow auto-promotes itself at 20 independent trades, structurally unable to ever fire for `long_term`; needs a new dated CLAUDE.md section 5 entry | Medium | 🔴 Designed in full, not started — deliberately held back for its own unhurried session |
+| 4 | The paper-trading pop-up — reuses `tier_promotion.compute_eligibility` (built, tested, zero callers today); nothing applies without your yes | Medium | 🔴 Designed in full, not started — waits on Phase 2's `long_term` candidates earning real results first |
 
 ### UI build queue (in order; each starts once the one before it is done and verified)
 
 | # | Item | Size | Status |
 |---|---|---|---|
-| 6 | Data tab — GEX + graphs + full options-chain detail | Medium | 🔴 Next in this lane |
+| 6 | Data tab — GEX + option-flow detail | Medium | 🟢 Done — "Right now" task #6. Full options-chain detail / graphs beyond GEX and the busiest-contracts table was not part of tonight's build |
 | 7 | Promotion-readiness popup (5 days / 30+ trades / 80% win rate → alert → your confirm → manual promotion) — now the same thing as Phase 4 above, folded together | Small-medium | 🔴 Folded into the plan's Phase 4 |
 | 8 | LLM sidecar actually running live | Blocked | 🔴 Needs you to supply `OPENROUTER_SHADOW_KEY` |
 | 9 | Standing shadow research loop (model proposes its own book variants) | Blocked | 🔴 Depends on #8 |
