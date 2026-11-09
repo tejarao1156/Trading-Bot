@@ -49,7 +49,7 @@ from tbot.compute.polarity import direction_for_cluster
 from tbot.compute.timeto import market_date
 from tbot.compute.watchlist import MIN_SAMPLE, Trigger
 from tbot.config import DEFAULTS, PAPER
-from tbot.data.chain import ChainSnapshot
+from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.events import (
     Timing,
     classify_timing,
@@ -10113,6 +10113,47 @@ def create_app(state: DashboardState) -> FastAPI:
             except ValueError:
                 pass  # sources/ordering/date mismatch: keep the fallback
         age = _chain_age_fields(state, snap, dt.datetime.now(dt.UTC))
+        # UI-8, Data tab expansion (8 Nov 2026): the strike-by-strike detail
+        # `gex["by_strike"]` and `flow["top"]` never carried -- a reader cannot
+        # look up a strike's own open interest, volume or implied volatility in
+        # either of those. Reuses `snap`, the SAME chain snapshot already read
+        # above for `gex`/`flow`: no second fetch, no second source. ONE expiry
+        # (the nearest tradeable one, never a past one), within the same 8%
+        # near-the-money band `gex["by_strike"]` already filters to -- quoting
+        # every expiry's every strike is not "detail", it is the 400-plus-row
+        # noise that band already exists to cut. CLAUDE.md section 2: unknown
+        # is never zero, so a side a parser did not publish volume/open
+        # interest/IV for reports `None` on that field, exactly as
+        # `flow["top"]` already does above.
+        chain_band = 0.08
+        chain_expiries = [e for e in snap.expiries() if e >= asof]
+        chain_expiry = chain_expiries[0] if chain_expiries else None
+        chain_rows: list[dict[str, Any]] = []
+        if chain_expiry is not None:
+            by_strike_side: dict[tuple[float, str], OptionQuote] = {}
+            for q in snap.quotes:
+                if (q.expiry == chain_expiry
+                        and abs(q.strike - snap.spot) / snap.spot <= chain_band):
+                    by_strike_side[(q.strike, q.right)] = q
+
+            def _leg(q: OptionQuote | None) -> dict[str, Any] | None:
+                if q is None:
+                    return None
+                return {
+                    "open_interest": (q.open_interest
+                                      if getattr(q, "open_interest_known", True)
+                                      else None),
+                    "volume": q.volume if getattr(q, "volume_known", True) else None,
+                    "iv": q.iv if getattr(q, "iv_known", True) else None,
+                    "delta": q.delta,
+                }
+
+            for strike in sorted({k[0] for k in by_strike_side}):
+                chain_rows.append({
+                    "strike": strike,
+                    "call": _leg(by_strike_side.get((strike, "C"))),
+                    "put": _leg(by_strike_side.get((strike, "P"))),
+                })
         return {
             "available": True,
             "source": snap.source,
@@ -10212,6 +10253,12 @@ def create_app(state: DashboardState) -> FastAPI:
                      "vol_oi": r.vol_oi, "premium": r.premium, "unusual": r.unusual}
                     for r in f.top_by_premium(12)
                 ],
+            },
+            "chain": {
+                "expiry": chain_expiry.isoformat() if chain_expiry else None,
+                "dte": (chain_expiry - asof).days if chain_expiry else None,
+                "band": chain_band,
+                "rows": chain_rows,
             },
         }
 

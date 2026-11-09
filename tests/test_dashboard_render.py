@@ -916,6 +916,134 @@ def test_the_api_publishes_every_provenance_field_the_gamma_map_computes(snapsho
         "the one assumption nobody can verify must travel with the number")
 
 
+# ----------------------------------------------- the Data tab's chain table
+def test_the_api_publishes_a_near_the_money_option_chain_table(snapshot):
+    """UI-8 (8 Nov 2026): `/api/market` already carries `gex.by_strike` (dollars
+    of gamma per strike) and `flow.top` (the busiest 12 contracts) -- neither is
+    a chain a reader can actually look up a strike in. `chain` adds the
+    strike-by-strike detail itself: open interest, volume, implied volatility
+    and delta, both sides, for the nearest expiry on or after the chain's own
+    market date, within the SAME 8% near-the-money band `gex["by_strike"]`
+    already uses. Answered against the real fixture, not by grepping the route.
+    """
+    from fastapi.testclient import TestClient
+
+    from tbot.web.api import DashboardState, create_app
+
+    body = TestClient(create_app(DashboardState(snapshot=snapshot))).get(
+        "/api/market").json()
+    chain = body["chain"]
+    assert chain["expiry"] == "2026-09-04"
+    assert chain["dte"] == 1
+    assert chain["band"] == pytest.approx(0.08)
+    rows = chain["rows"]
+    assert rows, "the real fixture has strikes inside the band; this must not be empty"
+    strikes = [r["strike"] for r in rows]
+    assert strikes == sorted(strikes), "the table must read top to bottom in strike order"
+    assert len(strikes) == len(set(strikes)), "one row per strike, not one per contract"
+    spot = body["spot"]
+    assert all(abs(s - spot) / spot <= 0.08 + 1e-9 for s in strikes), (
+        "a row outside the same band gex['by_strike'] already uses")
+    row = next(r for r in rows if r["strike"] == 372.5)
+    for side in ("call", "put"):
+        leg = row[side]
+        assert leg is not None
+        for field in ("open_interest", "volume", "iv", "delta"):
+            assert field in leg, f"{field} is on OptionQuote and never published"
+            assert leg[field] is not None
+
+
+def test_the_chain_table_omits_strikes_outside_the_near_money_band(snapshot):
+    """The far wings of a 22-expiry, hundreds-of-strike chain are not "detail",
+    they are noise -- the same reasoning the existing `gex["by_strike"]` filter
+    already applies. A table with no filter at all would have failed this.
+    """
+    from fastapi.testclient import TestClient
+
+    from tbot.web.api import DashboardState, create_app
+
+    body = TestClient(create_app(DashboardState(snapshot=snapshot))).get(
+        "/api/market").json()
+    spot = body["spot"]
+    far_strikes = {q.strike for q in snapshot.quotes
+                   if q.expiry.isoformat() == body["chain"]["expiry"]
+                   and abs(q.strike - spot) / spot > 0.08}
+    assert far_strikes, "premise: the fixture has strikes outside the band"
+    rows_strikes = {r["strike"] for r in body["chain"]["rows"]}
+    assert not (far_strikes & rows_strikes), "a far-dated-strike row leaked past the band"
+
+
+def test_unknown_chain_fields_are_never_rendered_as_zero():
+    """CLAUDE.md section 2: unknown is not zero. A source that does not publish
+    volume, open interest or implied volatility must read `None` on this table,
+    never the ``0``/``0.0`` a careless default would produce -- indistinguishable
+    on the page from "zero contracts traded" or "no position open".
+    """
+    import datetime as dt
+
+    from fastapi.testclient import TestClient
+
+    from tbot.data.chain import ChainSnapshot, OptionQuote
+    from tbot.web.api import DashboardState, create_app
+
+    expiry = dt.date(2026, 9, 4)
+    call = OptionQuote(
+        occ_symbol="TSLA260904C00372500", root="TSLA", expiry=expiry, right="C",
+        strike=372.5, bid=5.0, ask=5.2, bid_size=None, ask_size=None, last=5.1,
+        volume=0.0, open_interest=0.0, iv=0.0, delta=0.5, gamma=0.01, theta=-0.2,
+        vega=0.3, volume_known=False, open_interest_known=False, iv_known=False,
+    )
+    put = OptionQuote(
+        occ_symbol="TSLA260904P00372500", root="TSLA", expiry=expiry, right="P",
+        strike=372.5, bid=4.0, ask=4.2, bid_size=None, ask_size=None, last=4.1,
+        volume=12.0, open_interest=400.0, iv=0.5, delta=-0.5, gamma=0.01,
+        theta=-0.2, vega=0.3,
+    )
+    ts = dt.datetime(2026, 9, 3, 15, 0, tzinfo=dt.UTC)
+    snap = ChainSnapshot(source="nasdaq_chain", snapshot_ts=ts, ingest_ts=ts,
+                         spot=372.805, quotes=[call, put])
+
+    body = TestClient(create_app(DashboardState(snapshot=snap))).get(
+        "/api/market").json()
+    row = next(r for r in body["chain"]["rows"] if r["strike"] == 372.5)
+    assert row["call"]["volume"] is None, "unknown volume rendered as a number"
+    assert row["call"]["open_interest"] is None, "unknown open interest rendered as a number"
+    assert row["call"]["iv"] is None, "unknown IV rendered as a number"
+    assert row["call"]["delta"] == pytest.approx(0.5), "delta has no known/unknown flag on OptionQuote"
+    assert row["put"]["volume"] == pytest.approx(12.0)
+    assert row["put"]["open_interest"] == pytest.approx(400.0)
+    assert row["put"]["iv"] == pytest.approx(0.5)
+
+
+def test_the_chain_table_says_so_rather_than_erroring_with_no_future_expiry():
+    """Every expiry in the book has already expired (a snapshot that arrived
+    stale, or a clock skewed ahead of it) -- `chain.expiry` is `None` and `rows`
+    is empty, not a `KeyError` or `IndexError` from indexing an empty list.
+    """
+    import datetime as dt
+
+    from fastapi.testclient import TestClient
+
+    from tbot.data.chain import ChainSnapshot, OptionQuote
+    from tbot.web.api import DashboardState, create_app
+
+    expired = dt.date(2026, 8, 1)
+    quote = OptionQuote(
+        occ_symbol="TSLA260801C00370000", root="TSLA", expiry=expired, right="C",
+        strike=370.0, bid=1.0, ask=1.2, bid_size=None, ask_size=None, last=1.1,
+        volume=5.0, open_interest=10.0, iv=0.4, delta=0.5, gamma=0.01,
+        theta=-0.1, vega=0.1,
+    )
+    ts = dt.datetime(2026, 9, 3, 15, 0, tzinfo=dt.UTC)
+    snap = ChainSnapshot(source="nasdaq_chain", snapshot_ts=ts, ingest_ts=ts,
+                         spot=372.805, quotes=[quote])
+
+    body = TestClient(create_app(DashboardState(snapshot=snap))).get(
+        "/api/market").json()
+    assert body["chain"]["expiry"] is None
+    assert body["chain"]["rows"] == []
+
+
 # ------------------------------------------------------------- the half day
 def test_a_half_day_is_distinguishable_from_a_full_session():
     """`/api/status` has always shipped `session.early_close`. Nothing read it.

@@ -192,6 +192,14 @@ PANELS = [
     # traded contracts this cycle".
     ("Data: GEX",           "data-gex",      True),
     ("Data: flow rows",     "data-flow-rows", False),
+    # Data tab, chain table (8 Nov 2026): the strike-by-strike chain (open interest, volume, IV,
+    # delta, both sides) for the nearest tradeable expiry, near the money -- still `/api/market`,
+    # no second fetch. Never blank: the note always states the expiry read, or in words why there
+    # is none ("no chain block served this cycle" / "no tradeable expiry left" / "no strikes in
+    # the near-the-money band"), and the table always writes a row, real strikes or that same
+    # explanation.
+    ("Data: chain note",    "data-chain-note", False),
+    ("Data: chain rows",    "data-chain-rows", False),
 ]
 
 # UI-3. Every figure the Paper Trading tab shows and every container a chart is

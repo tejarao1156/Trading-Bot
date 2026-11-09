@@ -1036,9 +1036,10 @@
   </section>
   </div>
 
-  <!-- Data: the GEX totals and the per-contract option-flow detail /api/market already
-       serves (``gex`` and ``flow``) but no panel drew. Reuses the same /api/market read the
-       Market tab's gamma-by-strike chart is drawn from -- no second fetch. -->
+  <!-- Data: the GEX totals, the per-contract option-flow detail and (8 Nov 2026) the
+       strike-by-strike chain table /api/market already serves (``gex``, ``flow`` and
+       ``chain``) but no panel drew. All three reuse the SAME /api/market read -- no second
+       fetch, ever, on this tab. -->
   <div class="pane" id="pane-data" data-pane="data" role="region" aria-label="Data">
   <section class="s12">
     <h2>Gamma exposure, the book total <span class="tag">from the live chain snapshot</span></h2>
@@ -1054,6 +1055,22 @@
     <table><thead><tr><th>Strike</th><th>Type</th><th>Volume</th><th>Open interest</th>
       <th>Vol/OI</th><th>Premium</th><th>Unusual</th></tr></thead>
       <tbody id="data-flow-rows"></tbody></table>
+  </section>
+  <!-- UI-8 (8 Nov 2026): the full strike-by-strike chain neither panel above carries -- `gex`
+       is dollars of gamma per strike and `flow` is the busiest 12 contracts by premium, not a
+       chain a reader can look up a strike in. Still the SAME /api/market read (`mk.chain`); no
+       second fetch. One expiry (the nearest tradeable one) and the same near-the-money band the
+       GEX panel's own by-strike map already uses. The bar under an open-interest figure is the
+       same CSS `.bar`/`<i style="width:...">` pattern used elsewhere on this page (the drawdown
+       and friction bars); it is a static visual scaled from the rows already in hand, nothing
+       the operator can touch, and a row whose bar it cannot compute leaves it empty. -->
+  <section class="s12">
+    <h2>Near-the-money option chain <span class="tag" id="data-chain-tag"></span></h2>
+    <div class="cap" id="data-chain-note">No reading yet</div>
+    <table><thead><tr><th colspan="4">Calls</th><th></th><th colspan="4">Puts</th></tr>
+      <tr><th>Open interest</th><th>Volume</th><th>IV</th><th>Delta</th><th>Strike</th>
+        <th>Delta</th><th>IV</th><th>Volume</th><th>Open interest</th></tr></thead>
+      <tbody id="data-chain-rows"></tbody></table>
   </section>
   </div>
 </main>
@@ -7772,13 +7789,14 @@ function renderLlmCouncil(d){
   drawLlmRows();
 }
 
-// ---- Data: the GEX totals and per-contract option-flow detail /api/market already
-// serves but no panel drew. Reuses the SAME /api/market read the Market tab's
-// gamma-by-strike chart is drawn from (the `mk` passed in here) -- no second fetch.
+// ---- Data: the GEX totals, the per-contract option-flow detail and (8 Nov 2026) the
+// strike-by-strike chain table /api/market already serves but no panel drew. All three
+// reuse the SAME /api/market read (the `mk` passed in here) -- no second fetch.
 function renderDataTab(mk){
   const gexNote=$("data-gex-note"), gexDl=$("data-gex");
   const flowNote=$("data-flow-note"), flowTag=$("data-flow-tag"), flowDl=$("data-flow");
   const flowRows=$("data-flow-rows");
+  const chainNote=$("data-chain-note"), chainTag=$("data-chain-tag"), chainRows=$("data-chain-rows");
   const kv=(label,val)=>`<dt>${esc(label)}</dt><dd>${val}</dd>`;
   if(!mk||!mk.available){
     if(gexNote){
@@ -7791,6 +7809,13 @@ function renderDataTab(mk){
     if(flowTag) flowTag.textContent="";
     if(flowDl) flowDl.innerHTML="";
     if(flowRows) flowRows.innerHTML='<tr><td colspan="7" class="empty">no reading</td></tr>';
+    if(chainNote){
+      chainNote.textContent = mk?"no chain snapshot this cycle"
+        :"/api/market did not answer — nothing here is current";
+      chainNote.className="cap warn";
+    }
+    if(chainTag) chainTag.textContent="";
+    if(chainRows) chainRows.innerHTML='<tr><td colspan="9" class="empty">no reading</td></tr>';
     return;
   }
   if(gexNote){
@@ -7826,6 +7851,51 @@ function renderDataTab(mk){
         +`<td>${r.vol_oi==null?"—":r.vol_oi.toFixed(1)}</td><td>${money(r.premium)}</td>`
         +`<td>${r.unusual?'<span style="color:var(--accent)">•</span>':"—"}</td></tr>`).join("")
     : '<tr><td colspan="7" class="empty">no traded contracts this cycle</td></tr>';
+
+  // The chain table: one expiry, near the money, both sides. `ch.rows` is
+  // always an array (possibly empty) and `ch.expiry` is `null` when the book
+  // has no tradeable expiry left -- both are said in words, never a blank
+  // table. The open-interest bar under each figure is scaled from the ROWS
+  // DRAWN HERE, nothing fetched separately, so it moves only when this table
+  // does.
+  const ch=mk.chain||null;
+  if(chainTag) chainTag.textContent = ch&&ch.expiry
+    ? (ch.expiry+" ("+ch.dte+"d), within "+pct(ch.band)+" of spot")
+    : "";
+  const chRows=(ch&&Array.isArray(ch.rows))?ch.rows:[];
+  if(chainNote){
+    chainNote.textContent = !ch ? "no chain block served this cycle"
+      : !ch.expiry ? "no tradeable expiry left in this chain"
+      : !chRows.length ? "no strikes in the near-the-money band this cycle"
+      : "Open interest, volume, implied volatility and delta for the nearest "
+        +"tradeable expiry, both sides, from the same chain snapshot as the "
+        +"panels above.";
+    chainNote.className = "cap"+((!ch||!ch.expiry)?" warn":"");
+  }
+  const maxOi=chRows.reduce((m,r)=>{
+    const a=r.call&&r.call.open_interest, b=r.put&&r.put.open_interest;
+    return Math.max(m, a==null?0:a, b==null?0:b);
+  },0);
+  const oiCell=(leg,colour)=>{
+    if(!leg) return "—";
+    const oi=leg.open_interest;
+    const bar=(maxOi>0&&oi!=null)
+      ? `<div class="bar" style="margin-top:2px"><i style="width:`
+        +`${Math.max(2,Math.round(oi/maxOi*100))}%;background:var(${colour})"></i></div>`
+      : "";
+    return k(oi)+bar;
+  };
+  const leg=(l,field)=>!l||l[field]==null?"—"
+    :field==="iv"?pct(l[field]):field==="delta"?l[field].toFixed(2):k(l[field]);
+  chainRows.innerHTML = chRows.length
+    ? chRows.map(r=>`<tr><td>${oiCell(r.call,"--good")}</td>`
+        +`<td>${leg(r.call,"volume")}</td><td>${leg(r.call,"iv")}</td>`
+        +`<td>${leg(r.call,"delta")}</td><td>${n(r.strike,1)}</td>`
+        +`<td>${leg(r.put,"delta")}</td><td>${leg(r.put,"iv")}</td>`
+        +`<td>${leg(r.put,"volume")}</td><td>${oiCell(r.put,"--bad")}</td></tr>`).join("")
+    : `<tr><td colspan="9" class="empty">${
+        !ch||!ch.expiry?"no tradeable expiry left":"no strikes in the near-the-money band"
+      }</td></tr>`;
 }
 
 async function refresh(){
