@@ -210,11 +210,17 @@ class GexSeriesNote:
 class ClosedTradeNote:
     """One trade this strategy closed today, with its postmortem's own dollar legs.
 
-    ``occ_symbol`` travels into a prompt exactly like every other field here --
-    :func:`tbot.llm.client.redact` already scrubs any OCC-shaped string from the
-    final prompt text before it is sent (the same pattern the per-trade advisory's
-    own candidate symbols already rely on), so this module does not have to parse
-    or truncate the symbol itself to keep the boundary.
+    ``occ_symbol`` is carried here in full so a downstream caller has the real
+    contract to work with -- it is this dataclass's consumer
+    (:mod:`tbot.llm.daily_review_discussion`), not :func:`tbot.llm.client.redact`,
+    that keeps it out of a prompt: that module decomposes it into expiry/right/
+    strike before any prompt text is built. ``redact`` does NOT catch an OCC
+    symbol's shape at all (confirmed by
+    ``tests.test_daily_review_discussion_redaction.
+    test_redact_itself_does_not_catch_an_occ_symbol_this_is_why_decomposition_matters``);
+    the live backstop if decomposition were ever skipped is
+    :func:`tbot.llm.client.leaks_account_state`, checked right before send in
+    :meth:`tbot.llm.shadow.Shadow._run_daily_review` (refuse, never scrub).
     """
 
     occ_symbol: str
