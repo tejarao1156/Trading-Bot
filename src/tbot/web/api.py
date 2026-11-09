@@ -9941,6 +9941,35 @@ def create_app(state: DashboardState) -> FastAPI:
                     "note": f"the parameter proposals could not be read: "
                             f"{type(exc).__name__}"}
 
+    @app.get("/api/shadow_auto_promotions")
+    def shadow_auto_promotions() -> dict[str, Any]:
+        """Every automatic settings switch-over `tbot.learning.shadow_auto_promotion` has
+        ever made (SHADOW-AUTO-PROMOTE, 9 Nov 2026), newest first.
+
+        Read-only, like every other panel here. Empty is the correct, honest state until
+        the first candidate clears the operator's 5-trade floor with a genuinely positive
+        verdict -- never a bug to chase. This is the "never silent" half CLAUDE.md section 5
+        requires for this mechanism: a log line fires at the moment of each switch-over, and
+        this row is how anyone looking at the dashboard later still sees it.
+        """
+        try:
+            if state.conn is None:
+                return {"available": False, "note": "no ledger attached"}
+            from tbot.learning.shadow_auto_promotion import auto_promotion_rows
+
+            def read(ro) -> dict[str, Any]:
+                return {"promotions": [dict(r) for r in auto_promotion_rows(ro)]}
+
+            ok, result = _ro_read(state, read)
+            if not ok:
+                return {"available": False, "note": result}
+            return {"available": True, **result}
+        except Exception as exc:                    # a panel never raises
+            log.exception("shadow auto-promotions not readable")
+            return {"available": False,
+                    "note": f"the shadow auto-promotions could not be read: "
+                            f"{type(exc).__name__}"}
+
     @app.get("/api/model_proposed_books")
     def model_proposed_books() -> dict[str, Any]:
         """Every stored model-proposed Strategy Lab book, active and rejected alike

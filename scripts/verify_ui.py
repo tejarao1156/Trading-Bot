@@ -121,6 +121,10 @@ PANELS = [
     # from /api/parameter_proposals. `parameterProposalsHtml` always writes a
     # sentence even when the endpoint did not answer or proposals is empty.
     ("Parameter proposals",     "parameter-proposals",   False),
+    # SHADOW-AUTO-PROMOTE (9 Nov 2026): every automatic settings switch-over, from
+    # /api/shadow_auto_promotions. `shadowAutoPromotionsHtml` always writes a sentence even
+    # when the endpoint did not answer or nothing has been auto-applied yet.
+    ("Shadow auto-promotion",   "shadow-auto-promotions", False),
     # Header chips drawn through `draw()`. Their text is set unconditionally (chip()), so a
     # blank one is the chip failing. c-ext, c-cal, c-view and the global strip are hidden
     # by design and are excused in the guard with their reasons instead.

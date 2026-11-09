@@ -82,9 +82,12 @@ def test_the_real_schema_translates_without_leftovers():
     # (not in LEDGER_TABLES), but its own CREATE TABLE still translates like every
     # other table's, and `strategy_parameter_candidate` (TRADE-LEARNING-LOOP candidate
     # framework, 8 Nov 2026), a parallel, zero-risk test of a parameter-tuner proposal --
+    # local disk only, never mirrored, but its own CREATE TABLE still translates too, and
+    # `strategy_parameter_auto_promotion` (SHADOW-AUTO-PROMOTE, 9 Nov 2026), the audit trail
+    # of the one mechanism that may write a live settings row with no human approval step --
     # local disk only, never mirrored, but its own CREATE TABLE still translates too.
-    # Twenty in all.
-    assert out.count("BIGSERIAL") == 20
+    # Twenty-one in all.
+    assert out.count("BIGSERIAL") == 21
     assert "PRAGMA" not in out and "AUTOINCREMENT" not in out
     assert not [ln for ln in out.splitlines()
                 if " REAL " in ln or ln.rstrip().endswith(" REAL")]

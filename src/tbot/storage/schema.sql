@@ -1523,3 +1523,38 @@ CREATE INDEX IF NOT EXISTS ix_strategy_parameter_candidate_open
     ON strategy_parameter_candidate(strategy, status);
 CREATE INDEX IF NOT EXISTS ix_strategy_parameter_candidate_grading
     ON strategy_parameter_candidate(strategy, key, proposed_value, status);
+
+-- The audit trail of the ONE mechanism in this codebase that may write a live settings row
+-- with no human approval step first (CLAUDE.md section 5, SHADOW-AUTO-PROMOTE, 9 Nov 2026,
+-- see tbot.learning.shadow_auto_promotion). A SIBLING of strategy_parameter_proposal and
+-- strategy_parameter_candidate, never a column on either -- this table only grows when a
+-- write actually happens; a day with nothing eligible writes NO row here, which is itself
+-- the complete, honest answer to "what changed today", not a gap to fill with a negative
+-- row. Never written by anything that can place an order, and never read by anything that
+-- does either -- read-only, by GET /api/shadow_auto_promotions and the dashboard panel of
+-- the same name.
+-- `reasons` is the `eliminate` verdict's own reasons list, JSON-encoded; empty ('[]') on
+-- every real row today, since only a Verdict.KEEP (no reasons) is ever applied. `note` is
+-- the exact text written to the settings row's own `note` column, so the settings table and
+-- this audit trail can always be read back as the same event.
+-- Local disk only, like its two siblings; not on the Postgres mirror list
+-- (tbot.storage.postgres.LEDGER_TABLES) -- this audit trail lives in SQLite even though the
+-- settings row it describes was written to Postgres by a completely different path
+-- (tbot.storage.config_sync.apply_tuned_row, the SAME path `config_sync --set` itself uses).
+-- The UNIQUE index is a second, structural backstop for the idempotency
+-- tbot.learning.shadow_auto_promotion._already_applied already checks before writing: the
+-- exact same (strategy, key, new_value) can never be recorded twice.
+CREATE TABLE IF NOT EXISTS strategy_parameter_auto_promotion (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    strategy        TEXT NOT NULL,
+    key             TEXT NOT NULL,
+    old_value       REAL NOT NULL,
+    new_value       REAL NOT NULL,
+    independent_n   INTEGER NOT NULL,
+    reasons         TEXT NOT NULL,             -- JSON list; '[]' on every real row today
+    note            TEXT NOT NULL,             -- the exact note written to the settings row
+    applied_at      TEXT NOT NULL,             -- ISO, UTC: the engine's clock this fired on
+    recorded_at     TEXT NOT NULL              -- UTC ISO-8601: when this row was written
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_strategy_parameter_auto_promotion_value
+    ON strategy_parameter_auto_promotion(strategy, key, new_value);

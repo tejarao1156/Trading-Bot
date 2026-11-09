@@ -76,6 +76,8 @@ __all__ = [
     "R17_PINNED",
     "R17_ROLLBACK",
     "REAL_MONEY_VENUES",
+    "SHADOW_AUTO_PROMOTION_PINNED",
+    "SHADOW_AUTO_PROMOTION_ROLLBACK",
     "STRATEGY_SPACE_MODES",
     "STRATEGY_SPACE_PINNED",
     "STRATEGY_SPACE_RANGES",
@@ -2295,6 +2297,33 @@ DEFAULTS: dict[str, Any] = {
     "llm_call_timeout_s": 30.0,
     # An outer bound on a chat reply. Each use also carries its own, smaller cap.
     "llm_max_completion_tokens": 64,
+    # --- shadow auto-promotion (SHADOW-AUTO-PROMOTE, 9 Nov 2026) --- CLAUDE.md section 5.
+    # The operator, asked whether shadow auto-promotion should wait for the originally-
+    # designed 20-trade floor or react faster: "we can do the end of the day for shadow for
+    # now. So whatever trade it has done, you can do it so that it can improve on it. Don't
+    # wait on 20-30 trades for now." Offered a structured choice ("no floor at all" / "a low
+    # floor like 5" / "keep the original 20"), he chose "Low floor, e.g. 5 trades." Scope
+    # confirmed explicitly: shadow only (never `long_term`, which places real paper orders),
+    # once a day at the end of the trading session, never real-time or per-trade; paper
+    # trading's own promotion stays a human pop-up regardless of trade count, untouched here.
+    #
+    # The one switch: once a day, after the nightly tuning pass, a tested candidate
+    # (`tbot.learning.parameter_candidates`'s own counterfactual test of a
+    # `tbot.learning.parameter_tuner` proposal) that has cleared 5 independent trades with a
+    # genuinely positive verdict (the SAME `eliminate` pipeline `tier_promotion.
+    # demotion_verdict` and `parameter_candidates.candidate_verdict` already use, at this
+    # lower floor) is written to this settings table automatically, for `opening_drive`/
+    # `macd_rsi`/`strategy_space` only, logged loudly both ways. **NOT CLAIMED: any edge.**
+    # 5 independent trades is far noisier than the 20 used to propose a nudge be tested at
+    # all, or the 30 used everywhere else in this file to promote a result -- a dated,
+    # explicit operator decision, not a validated finding.
+    #
+    # **Paper only, and enforced**: `SHADOW_AUTO_PROMOTION_PINNED` holds a prod profile (or
+    # any real-money venue's credentials) at OFF, whatever a row or a line says. The key is
+    # NEW, so no stale settings row seeded from an old default can outrank it. Rollback needs
+    # no deploy and is one row to SET, not clear: `shadow_auto_promotion_enabled` false, then
+    # a restart.
+    "shadow_auto_promotion_enabled": True,
 }
 
 # Environment variable -> config key. Adding a row is the only step needed to
@@ -3131,6 +3160,37 @@ applies it with ``max`` after the environment AND after the settings table, so n
 ``TBOT_`` line nor a shared row can lower it.
 """
 
+SHADOW_AUTO_PROMOTION_PINNED: dict[str, Any] = {"shadow_auto_promotion_enabled": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says
+(SHADOW-AUTO-PROMOTE, 9 Nov 2026).
+
+Shadow auto-promotion is the paper account's own decision (the operator's, 9 Nov 2026) and is
+the ONE mechanism in this codebase that may write a live settings row with no human approval
+step -- at a 5-trade floor far noisier than this file's usual bars. A prod profile, or any
+real-money venue's credentials, runs it OFF at every door (a ``TBOT_*`` line, a settings row
+and the boot's own path), and OFF means :func:`tbot.learning.shadow_auto_promotion.
+maybe_run_nightly` returns ``None`` without touching the database at all. A separate dict
+from :data:`PROD_PINNED` on purpose, as :data:`MACD_RSI_PINNED` is: that one is held to an
+exact equality by ``test_the_prod_pins_and_floors_come_from_the_documented_rollback``.
+:func:`enforce_profile` applies it after the environment AND after the settings table, judged
+with ``is not`` so a ``0`` or a string does not slip by.
+"""
+
+SHADOW_AUTO_PROMOTION_ROLLBACK: dict[str, Any] = {"shadow_auto_promotion_enabled": False}
+"""The one row that puts shadow auto-promotion back off (SHADOW-AUTO-PROMOTE): the switch
+false.
+
+A row to **keep**, not to clear, for the reason :data:`MACD_RSI_ROLLBACK`'s are: the built-in
+default (``True``) IS the paper decision, so deleting the ``False`` row re-seeds ``True`` and
+silently undoes the rollback. The key is NEW, so no old default can have seeded a stale
+``False`` and a row at this value is always the operator going back.
+:func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it. Turning
+the switch off stops FUTURE automatic writes only -- it is not itself an undo of a settings
+row this mechanism already wrote; a value it already applied stands until a human changes it
+again, the same "the switch is the off switch, not a time machine" property every other
+override in this file already has.
+"""
+
 PROD_PINNED: dict[str, Any] = {
     "quick_profit_enabled": QUICK_PROFIT_ROLLBACK["quick_profit_enabled"],
     "max_hold_hours": QUICK_PROFIT_ROLLBACK["max_hold_hours"],
@@ -3722,6 +3782,11 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # operator's rollback. An int only: `False == 0` is not the operator going back.
     exit_fill = frozenset(k for k, v in EXIT_FILL_ROLLBACK.items()
                           if k in rows and type(rows[k]) is int and rows[k] == v)
+    # SHADOW-AUTO-PROMOTE (9 Nov 2026): the way back is one row (the switch false), a NEW key
+    # with no stale seeded copy; a bare `--apply` would delete it and re-seed the paper
+    # default (True) under the operator's rollback. A bool only, judged with `is`.
+    kept |= frozenset(k for k, v in SHADOW_AUTO_PROMOTION_ROLLBACK.items()
+                      if k in rows and rows[k] is v)
     return kept | watch | exit_fill
 
 
@@ -4023,6 +4088,18 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r is the paper account's exit-fill dial; using %r. The exit's "
                     "tick concession and its in-cycle retry are paper-only", key, cfg[key],
+                    pinned)
+                cfg[key] = pinned
+        # SHADOW-AUTO-PROMOTE (9 Nov 2026): automatically writing a settings row with no human
+        # approval step is the paper account's own decision and rests on a 5-trade floor far
+        # noisier than this file's usual bars. A prod profile (or any real-money venue's
+        # credentials) runs it OFF at every door. Judged with `is not`, so a `0` or a string
+        # does not slip by.
+        for key, pinned in SHADOW_AUTO_PROMOTION_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r is the paper account's shadow auto-promotion; using %r. "
+                    "Automatic, unapproved settings writes run on paper only", key, cfg[key],
                     pinned)
                 cfg[key] = pinned
         # DRIVE-TRIGGER (13 Oct 2026): the earlier trigger and the one-minute re-entry gap are the

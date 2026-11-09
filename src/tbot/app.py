@@ -191,6 +191,9 @@ from tbot.learning.parameter_tuner import maybe_run_nightly as _maybe_run_tuner_
 from tbot.learning.precedent import PrecedentBook
 from tbot.learning.premarket import PremarketRecorder
 from tbot.learning.premarket import boot_line as premarket_boot_line
+from tbot.learning.shadow_auto_promotion import (
+    maybe_run_nightly as _maybe_run_shadow_auto_promotion,
+)
 from tbot.learning.tier_promotion import STRATEGY_MODE_KEYS, promoted_strategies
 from tbot.llm.catalog import ModelCatalog
 from tbot.llm.client import OpenRouterClient
@@ -273,7 +276,13 @@ from tbot.storage.capital import (
     judge,
     load_capital_events,
 )
-from tbot.storage.config_sync import apply_overlay, refresh_overlay, remedy_for, value_sources
+from tbot.storage.config_sync import (
+    apply_overlay,
+    apply_tuned_row,
+    refresh_overlay,
+    remedy_for,
+    value_sources,
+)
 from tbot.storage.config_table import ConfigTable
 from tbot.storage.db import (
     connect,
@@ -1279,6 +1288,18 @@ class Application:
     """Postgres mirror. Optional by design -- the bot runs indefinitely without
     it, and a write that cannot reach Supabase is queued on local disk."""
 
+    apply_shadow_auto_promotion_row: Callable[[str, Any, str], Any] | None = None
+    """SHADOW-AUTO-PROMOTE (9 Nov 2026): the ONE closure in this codebase that may write a
+    live settings row with no human approval step first. Built in :func:`build` over the
+    SAME ``settings``/``ConfigTable`` instance the boot sequence already built, calling the
+    SAME write path ``python -m tbot.storage.config_sync --set`` itself uses
+    (:func:`tbot.storage.config_sync.apply_tuned_row`) -- never a second, divergent write
+    path -- the identical shape ``Engine.refresh_promoted_strategies`` already uses for READ
+    access to the same table. ``None`` for a hand-built ``Application`` (every test that does
+    not explicitly wire this up): :meth:`_run_shadow_auto_promotion` then does nothing, the
+    same "no callback, no action" discipline ``Engine.refresh_promoted_strategies`` already
+    has."""
+
     option_book: object | None = None
     macd_rsi: MacdRsiRuntime | None = None
     """The MACD/RSI strategy's wiring (:class:`MacdRsiRuntime`), or ``None`` for a hand-built
@@ -1855,6 +1876,17 @@ class Application:
             self._run_vrp_shadow(at)
         except Exception:
             log.exception("VRP shadow arm failed; trading unaffected")
+
+        # SHADOW-AUTO-PROMOTE (9 Nov 2026): the ONE mechanism that may write a live settings
+        # row with no human approval step, right after the pass above so it always sees
+        # today's freshly-computed proposals. Shadow strategies only, never `long_term`
+        # (structurally -- see `tbot.learning.shadow_auto_promotion`'s own module
+        # docstring), paper only (`SHADOW_AUTO_PROMOTION_PINNED`), and never silent: every
+        # switch-over is a `log.warning` plus a permanent, dashboard-visible row.
+        try:
+            self._run_shadow_auto_promotion(at)
+        except Exception:
+            log.exception("shadow-auto-promotion nightly pass failed; trading unaffected")
 
         if self.dashboard is not None:
             # The dashboard observes; it is never in the decision path, and a
@@ -2873,6 +2905,35 @@ class Application:
             else:
                 _update_vrp_mark(self.conn, market_date_=market_date_s, structure=name,
                                  plan=plan, snapshot=snapshot, priced_at=at)
+
+    def _run_shadow_auto_promotion(self, now: dt.datetime) -> None:
+        """SHADOW-AUTO-PROMOTE (9 Nov 2026): once a trading day, right after the parameter-
+        tuner's own nightly pass above (same cycle, called just after it, so this pass
+        always sees today's freshly-computed proposals before they are a day old), auto-
+        apply a tested candidate that has cleared the operator's 5-trade floor with a
+        genuinely positive verdict -- `opening_drive`/`macd_rsi`/`strategy_space` only, never
+        `long_term`.
+
+        A thin wrapper, the same shape as `_run_parameter_tuner_nightly`:
+        `shadow_auto_promotion.maybe_run_nightly` owns the once-a-day gate, the paper-only
+        check, the floor, the verdict and the settings write; this method only supplies this
+        process's own connection, config and the settings-write closure `build()` constructed,
+        and logs a summary. A hand-built `Application` with no `apply_shadow_auto_promotion_row`
+        closure does nothing here -- the same "no callback, no action" discipline
+        `Engine.refresh_promoted_strategies` already uses. Every ACTUAL switch-over is already
+        logged loudly, at WARNING, from inside `evaluate_candidates` itself (so it is testable
+        directly, without going through this wrapper); this method's own log line is a quieter
+        per-pass summary, never a duplicate of that warning.
+        """
+        if self.conn is None or self.apply_shadow_auto_promotion_row is None:
+            return
+        outcomes = _maybe_run_shadow_auto_promotion(
+            self.conn, self.config, now=now, apply_row=self.apply_shadow_auto_promotion_row)
+        if outcomes is None:
+            return
+        applied = sum(1 for o in outcomes if type(o).__name__ == "Applied")
+        log.info("shadow-auto-promote nightly pass: %d candidate(s) checked, %d applied, "
+                 "%d not applied", len(outcomes), applied, len(outcomes) - applied)
 
     def _record_history(self, result: CycleResult | None = None) -> None:
         """Write the cycle to local disk, then copy what is new to Postgres.
@@ -10978,6 +11039,17 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         """
         merged = refresh_overlay(settings, _built_in, env=env)
         return promoted_strategies(merged)
+
+    def _apply_shadow_auto_promotion_row(key: str, value: Any, note: str) -> Any:
+        """SHADOW-AUTO-PROMOTE (9 Nov 2026): the ONE write closure this process builds that
+        may change a live settings row with no human approval step, built over the SAME
+        ``settings``/``ConfigTable`` instance the boot sequence above already built and the
+        SAME write path ``python -m tbot.storage.config_sync --set`` itself uses
+        (:func:`apply_tuned_row`). Passed into :class:`Application` as
+        ``apply_shadow_auto_promotion_row``; see that field's own docstring.
+        """
+        return apply_tuned_row(settings, key, value, note=note)
+
     engine = Engine(
         ladder=CapabilityLadder(registry),
         portfolio=portfolio,
@@ -11166,6 +11238,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         webull_chain_armed=webull_chain_armed,
         bar_stage=bar_stage, cadence=cadence,
         checkpoint=ckpt, learning=learning, lab=lab, conn=conn, mirror=mirror,
+        apply_shadow_auto_promotion_row=_apply_shadow_auto_promotion_row,
         option_book=option_book,
         macd_rsi=macd_runtime,
         strategy_space=strategy_space_runtime,

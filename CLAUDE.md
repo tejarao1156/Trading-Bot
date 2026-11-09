@@ -667,6 +667,106 @@ request conflicts with one, say so before building.
   panel). Tests: `tests/test_parameter_tuner.py`,
   `tests/test_parameter_tuner_cannot_reach_the_live_desk.py`,
   `tests/test_parameter_proposals_endpoint.py`.
+- **Shadow auto-promotion -- the ONE mechanism that may write a live settings row with no
+  human approval step (SHADOW-AUTO-PROMOTE, 9 Nov 2026, paper account only).** The
+  operator's own words, asked whether shadow auto-promotion (the "Approved plan" Phase 3
+  in `docs/SESSION-STATUS-2026-11-06.md`, designed 7-8 Nov but not started) should wait for
+  its originally-designed 20-trade floor or react faster: "we can do the end of the day for
+  shadow for now. So whatever trade it has done, you can do it so that it can improve on
+  it. Don't wait on 20-30 trades for now." Offered a structured choice between "no floor at
+  all," "a low floor like 5," and "keep the original 20," he chose **"Low floor, e.g. 5
+  trades."** Scope confirmed explicitly: shadow only, end-of-day cadence (never real-time,
+  never per-trade), and Paper Trading's own promotion (`long_term`, which places real paper
+  orders) stays a human pop-up regardless of trade count -- a separate, not-yet-built
+  backlog item this mechanism never touches.
+
+  **What changes.** Once a trading day, after that day's shadow/learning pipeline has
+  already run (`tbot.learning.parameter_tuner`'s nightly proposal pass, called first in the
+  same cycle), `tbot.learning.shadow_auto_promotion` looks at every currently
+  `status='proposed'` row for `opening_drive`/`macd_rsi`/`strategy_space` -- never
+  `long_term` -- and, when that EXACT proposed value has been tested as a candidate
+  (`tbot.learning.parameter_candidates`'s own live, every-cycle counterfactual test) and
+  cleared **5 independent trades** with a genuinely positive verdict, it writes the new
+  value to the real settings table through the SAME validated, one-transaction,
+  read-back-and-verified path `python -m tbot.storage.config_sync --set` itself uses
+  (`tbot.storage.config_sync.apply_tuned_row`, new -- never a second, divergent write
+  path), bumps the strategy's own parameter version (the A4 fix, 8 Nov 2026, every human
+  promotion through `--set` already gets, so this cannot reintroduce "promoting a tuned
+  parameter never reset the learning window"), and logs the change loudly: a `log.warning`
+  line naming the strategy, the key, the old and new values and the trade count, plus a
+  permanent row in `strategy_parameter_auto_promotion`, read by
+  `GET /api/shadow_auto_promotions` and a new dashboard panel of the same name. "Genuinely
+  positive" is not a new statistic invented for this: it is the EXACT `independent_rows` ->
+  `compute_metrics` -> `eliminate` pipeline `tier_promotion.demotion_verdict` and
+  `parameter_candidates.candidate_verdict` already use for "is this a clear loser, or not
+  enough evidence yet," called at `min_sample=5` instead of their own 30
+  (`candidate_auto_promotion_verdict`, re-implemented rather than imported from
+  `parameter_candidates` -- see below).
+
+  **The floor is 5, not the 20 `parameter_tuner` uses to propose a nudge be tested at all,
+  and not the 30 used everywhere else in this file to promote a result.** A dated, explicit
+  operator decision, stated plainly rather than dressed up as a finding: 5 independent
+  trades is genuinely noisy evidence (this file's own TRADE-LEARNING-LOOP entry computes
+  roughly a 22-point noise band at 20 trades for a true coin-flip strategy, and about 31
+  points at 10 -- 5 is noisier still). **Not claimed: any edge, or that 5 trades is enough
+  to trust a change.** It is the operator's own choice, made once, dated, and reversible by
+  one settings row.
+
+  **Why this is a SECOND module, not a call into `parameter_candidates.candidate_verdict`
+  at a lower floor.** `tbot.learning.parameter_candidates` imports `tbot.compute.long_term`
+  directly, at module level, to build `long_term`'s own counterfactual candidate fire -- so
+  importing that module for ANY reason pulls `tbot.compute.long_term` into this mechanism's
+  transitive import closure, which is exactly the property a module that can write a live
+  settings row must never have. `tbot.learning.shadow_auto_promotion` instead reads
+  `strategy_parameter_candidate` with the identical query and re-runs the identical grading
+  primitives (`tbot.learning.shadow.independent_rows`, `tbot.research.metrics.
+  compute_metrics`, `tbot.research.strategy.eliminate`) `candidate_verdict` itself is built
+  from, confirmed clean of `tbot.compute.long_term` by walking the transitive import graph.
+
+  **The `long_term` exclusion, three ways, none alone.** (1) `SHADOW_STRATEGIES` is
+  `frozenset(tier_promotion.TUNABLE_KEYS) - {"long_term"}` -- the literal string, never an
+  import from `tbot.compute.long_term` -- so the evaluation loop never once considers it.
+  (2) A runtime `AssertionError` immediately before any settings write, checking the exact
+  strategy name, so a future edit that widened the loop by mistake fails loudly. (3) This
+  module's own source -- not just its claim about itself -- never imports anything under
+  `tbot.compute.long_term`, `tbot.risk.long_term_exits`, `tbot.storage.long_term_log` or
+  `tbot.web.long_term_view`, directly or transitively, checked by an AST import-closure walk
+  (`tests/test_shadow_auto_promotion_cannot_reach_long_term.py`), the same pattern
+  `tests/test_parameter_tuner_cannot_reach_the_live_desk.py` already uses, run in the
+  opposite direction (this file asks "does the new module reach `long_term`," not "does
+  anything reach the new module").
+
+  **Two more safety checks, beyond the floor and the verdict.** A proposal's own
+  `current_value` (what the live setting read when the nudge was computed) must still match
+  what the live config reads for that key right now -- a mismatch means something, very
+  possibly a human, has already changed the key since, and auto-applying over that would
+  silently clobber an unrelated change, so it is refused and stated instead, never applied
+  anyway. And the exact same `(strategy, key, new_value)` is never auto-applied twice
+  (`strategy_parameter_auto_promotion`'s own unique index is the structural backstop; the
+  function itself checks first).
+
+  **Paper only, and enforced.** `shadow_auto_promotion_enabled` (default `True` on paper) is
+  pinned `False` on a prod profile, or on any real-money venue's credentials, by
+  `SHADOW_AUTO_PROMOTION_PINNED`, applied in `enforce_profile` the same way
+  `LONG_TERM_PINNED` already is, and checked again, defensively, inside the module's own
+  `maybe_run_nightly` gate. Rollback needs no deploy and is one row to **set**, not clear:
+  `shadow_auto_promotion_enabled` false (or `TBOT_SHADOW_AUTO_PROMOTION_ENABLED=false`), then
+  a restart; `standing_rollback_rows` keeps it through a bare `config_sync --apply`. The key
+  is new, so no stale settings row from an old default can outrank it. Turning the switch
+  off stops FUTURE automatic writes only -- it is not itself an undo of a row this mechanism
+  already wrote; that value stands until a human changes it again, the same "the switch is
+  the off switch, not a time machine" property every other override here already has.
+
+  Files: `src/tbot/learning/shadow_auto_promotion.py` (new); `src/tbot/storage/
+  config_sync.py` (`apply_tuned_row`/`AppliedRow`, new); `src/tbot/storage/schema.sql`
+  (`strategy_parameter_auto_promotion`, new table); `src/tbot/config.py`
+  (`shadow_auto_promotion_enabled`, `SHADOW_AUTO_PROMOTION_PINNED`,
+  `SHADOW_AUTO_PROMOTION_ROLLBACK`); `src/tbot/app.py` (the nightly wiring, right after
+  `_run_parameter_tuner_nightly`, and the settings-write closure built in `build()`);
+  `src/tbot/web/api.py` (`GET /api/shadow_auto_promotions`); `src/tbot/web/static/
+  index.html` (the panel). Tests: `tests/test_shadow_auto_promotion.py`,
+  `tests/test_shadow_auto_promotion_cannot_reach_long_term.py`,
+  `tests/test_config_sync_apply_tuned_row.py`, `tests/test_shadow_auto_promotions_endpoint.py`.
 
 ## 6. Failure and resilience
 

@@ -845,6 +845,18 @@
     <div id="parameter-proposals"></div>
   </section>
 
+  <!-- Shadow auto-promotion audit trail (SHADOW-AUTO-PROMOTE, 9 Nov 2026): every automatic
+       settings switch-over tbot.learning.shadow_auto_promotion has ever made, read from
+       /api/shadow_auto_promotions. The ONE mechanism in this codebase that may write a live
+       settings row with no human approval step -- shadow-only (opening_drive/macd_rsi/
+       strategy_space, never long_term), at a 5-trade floor, paper only. Empty is the correct,
+       honest state until a candidate first clears that floor with a genuinely positive
+       verdict -- never a bug to chase. Read-only, like every other panel here. -->
+  <section class="s12" id="shadow-auto-promotions-sec">
+    <h2 class="big">Shadow auto-promotion: automatic settings changes <span class="tag" id="t-shadow-auto-promotions"></span></h2>
+    <div id="shadow-auto-promotions"></div>
+  </section>
+
   <section>
     <h2>What it has learned</h2>
     <div id="learning"></div>
@@ -4974,6 +4986,24 @@ function parameterProposalsHtml(d){
   return `<div><b>Demotion verdicts, live</b>${demoRows?`<div style="margin-top:4px">${demoRows}</div>`:""}</div>`
     +`<div style="margin-top:8px"><b>Parameter proposals</b><div style="margin-top:4px">${propRows}</div></div>`;
 }
+// Shadow auto-promotion audit trail (SHADOW-AUTO-PROMOTE, 9 Nov 2026): read straight from
+// /api/shadow_auto_promotions, nothing computed here. Empty is the correct, honest state
+// until a candidate first clears the operator's 5-trade floor with a genuinely positive
+// verdict -- never a bug to chase. The ONE mechanism in this codebase that may write a live
+// settings row with no human approval step first; this panel is how that stays visible.
+function shadowAutoPromotionsHtml(d){
+  if(!d) return '<div class="muted" style="font-size:10px">/api/shadow_auto_promotions did not answer</div>';
+  if(d.available===false) return `<div class="empty">${esc(d.note||"shadow auto-promotions unavailable")}</div>`;
+  const rows=d.promotions||[];
+  if(!rows.length) return '<span class="muted">none yet -- no candidate has cleared the 5-trade floor with a '
+    +'genuinely positive verdict</span>';
+  return `<div style="max-height:${TRADE_LIST_MAX_HEIGHT};overflow-y:auto">`
+    +rows.map(p=>`<div class="muted" style="font-size:10.5px;margin-bottom:3px">`
+      +`${p.applied_at?etStamp(p.applied_at):"—"} &middot; ${esc(p.strategy)}/${esc(p.key)}: `
+      +`${p.old_value} &rarr; <b>${p.new_value}</b> `
+      +`<span class="muted">(${p.independent_n} independent trade(s), no human approved this write)</span>`
+      +`</div>`).join("")+`</div>`;
+}
 function renderLongTerm(d){
   // Read only (LONG-TERM, 27 Oct 2026): this block shows data served by /api/long_term and
   // nothing else. It has no button and no field that could reach a trade.
@@ -8058,6 +8088,9 @@ async function refresh(){
   // Parameter-tuning proposals + demotion verdicts (TRADE-LEARNING-LOOP, 7 Nov 2026),
   // drawn only on the Shadow/Learning pane.
   D.pp=await get("/api/parameter_proposals");
+  // Shadow auto-promotion audit trail (SHADOW-AUTO-PROMOTE, 9 Nov 2026), drawn only on the
+  // Shadow/Learning pane, beside the parameter proposals it is the automatic half of.
+  D.sap=await get("/api/shadow_auto_promotions");
   // Model-proposed Strategy Lab books, active and rejected alike (audit
   // 2026-11-07 section 3.7), drawn only on the Shadow/Learning pane beside
   // the lab table.
@@ -8106,6 +8139,9 @@ function paint(D){
   });
   dr("shadow","parameter-proposals",()=>{
     $("parameter-proposals").innerHTML=parameterProposalsHtml(D.pp);
+  });
+  dr("shadow","shadow-auto-promotions",()=>{
+    $("shadow-auto-promotions").innerHTML=shadowAutoPromotionsHtml(D.sap);
   });
   dr("paper","macdrsi",()=>renderMacdRsi(D.mr));
   dr("paper","macdrsi-rows",()=>renderMacdRsiRows(D.mr),"row");
