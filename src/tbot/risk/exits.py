@@ -229,6 +229,7 @@ class ExitReason(StrEnum):
     TRAIL = "trail"                   # the volatility-scaled trailing stop was reached
     TREND = "trend"                   # a profitable position's trend turned adverse
     LOSER_CUT = "loser_cut"           # a long lot under its price paid that never got into profit
+    OPERATOR_MANUAL = "operator_manual"  # the operator asked for this exact lot to close, now
     THETA = "theta"                   # decay is outrunning the remaining upside
     TIME = "time"                     # the holding window expired
     SESSION_END = "session_end"       # never hold this universe overnight

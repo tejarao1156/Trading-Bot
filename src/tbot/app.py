@@ -267,8 +267,16 @@ from tbot.storage.host_gap import (
     record_host_gap,
 )
 from tbot.storage.macd_rsi_log import MacdRsiLog
+from tbot.storage.manual_close import find_closing_fill as find_manual_close_fill
+from tbot.storage.manual_close import (
+    mark_applied as mark_manual_close_applied,
+)
+from tbot.storage.manual_close import (
+    pending_by_symbol as manual_close_pending_by_symbol,
+)
 from tbot.storage.option_book import OptionBookRecorder
 from tbot.storage.option_book import inventory as option_book_inventory
+from tbot.storage.post_exit_trace import insert_sample as insert_post_exit_sample
 from tbot.storage.postgres import PostgresMirror, load_dotenv, to_postgres_schema
 from tbot.storage.postmortem import RETRY_AFTER_S as POSTMORTEM_RETRY_S
 from tbot.storage.postmortem import settle_postmortems
@@ -289,6 +297,13 @@ from tbot.web.api import DashboardState, VenueStatus, WatchedQuote, WatchReading
 __all__ = ["Application", "build", "main"]
 
 log = logging.getLogger("tbot")
+
+POST_EXIT_TRACE_WINDOW = dt.timedelta(hours=2)
+"""How long :meth:`Application._record_post_exit_trace` keeps sampling a closed contract's
+book (OPERATOR-MANUAL-CLOSE part B). A judgment call, stated plainly rather than measured: no
+evidence sets this bound. Two hours (or the session's own close, whichever is sooner) is picked
+to be long enough to see whether a sale looked good in hindsight without tracking a closed
+contract indefinitely."""
 
 
 class _CapturingNewsPoller(NewsPoller):
@@ -1363,6 +1378,16 @@ class Application:
     that keeps failing) is logged once per process, not every 60-second cycle --
     the 56,669-warnings pattern CLAUDE.md records. In memory only: a restart says
     it again once, which is the same cadence the boot replay uses."""
+    _post_exit_tracked: dict = field(default_factory=dict, repr=False)
+    """OCC symbol -> ``{"closed_at": datetime, "exit_price": float | None, "exit_reason": str |
+    None, "cutoff": datetime}`` for a position closed recently enough that
+    :meth:`_record_post_exit_trace` is still sampling its book (OPERATOR-MANUAL-CLOSE part B).
+
+    In memory only, on purpose, exactly like :attr:`_postmortem_ran`: a restart loses whatever
+    remainder of a window was still open, and the rows this process already wrote stay on disk
+    and are still readable -- a shorter trace after a restart, never a corrupted one. Dropped
+    once ``cutoff`` passes; see that method's own docstring for what sets it and why the bound
+    is a judgment call, not a measured value."""
     _capability_key: object | None = None
     """``(held level, target level, live reason)`` as last written to
     ``capability_event`` by this process, or ``None`` before the first write.
@@ -1628,6 +1653,13 @@ class Application:
         # new base. Never raises; with no new row it is one indexed SELECT.
         self._apply_capital_events(at)
 
+        # A manual-close request the operator wrote since the last cycle, BEFORE the tick, so
+        # the exit stage this cycle already has it (OPERATOR-MANUAL-CLOSE). Never raises; with
+        # no pending row it is one indexed SELECT. `held_before` is captured on the SAME clock,
+        # for the post-tick diff below -- what left the book this cycle, whatever closed it.
+        self._apply_manual_close_requests(at)
+        held_before = {p.occ_symbol for p in self.engine.portfolio.open_positions}
+
         result = self.engine.tick(at)
         log.info(result.summary())
         for err in result.errors:
@@ -1638,6 +1670,21 @@ class Application:
             routine = any(note in str(err) for note in ROUTINE_CYCLE_NOTES)
             log.log(logging.DEBUG if routine else logging.WARNING,
                     "cycle error: %s", err)
+
+        # What left the book this cycle, whatever rung closed it (OPERATOR-MANUAL-CLOSE).
+        # Computed once, on the same clock as `held_before`, and read by two independent
+        # stages below: resolving a pending manual-close request, and starting (or
+        # continuing) the bounded post-exit price trace for EVERY close, manual or not.
+        held_after = {p.occ_symbol for p in self.engine.portfolio.open_positions}
+        closed_now = held_before - held_after
+        try:
+            self._resolve_manual_close_requests(at, closed_now)
+        except Exception:
+            log.exception("manual-close resolution failed; cycle unaffected")
+        try:
+            self._record_post_exit_trace(at, closed_now)
+        except Exception:
+            log.exception("post-exit trace failed; cycle unaffected")
 
         # Market-structure history. Without this there is nothing to ever ask
         # whether gamma or flow predicted anything, because there is no record.
@@ -2766,6 +2813,152 @@ class Application:
             config.pop("capital_record_unknown", None)
             log.warning("the capital record is readable again and has been applied; "
                         "entries are sized on it from this cycle")
+
+    # ---------------------------------------------------------- manual close
+    def _apply_manual_close_requests(self, at: dt.datetime) -> None:
+        """Pick up pending manual-close requests, BEFORE the tick. Never raises.
+
+        OPERATOR-MANUAL-CLOSE. ``python -m tbot.ops.manual_close`` writes a row from another
+        process; the running bot picks it up here, once, on its next cycle -- the same shape
+        :meth:`_apply_capital_events` already uses for ``python -m tbot.capital``. ``Engine``
+        holds no DB connection of its own (``self.conn`` lives here), so this is the ONE place
+        that turns a settings-table-adjacent row into something the exit stage can act on:
+        ``Engine.manual_close_requested`` is set WHOLE, never mutated in place, so a cycle that
+        reads it mid-iteration never sees a half-built set.
+
+        **Off means off.** With ``manual_close_enabled`` false (the prod pin,
+        ``MANUAL_CLOSE_PINNED``, or an operator's own row) this returns before reading
+        anything, and the engine's set is left exactly as it was -- which is empty unless a
+        previous cycle, while the switch was on, left it non-empty; see the loosening note
+        below.
+
+        Skipped in a reporting process (``read_only`` holds no instance lock and must not act
+        as though it owns the book) and when there is no ledger connection at all.
+        """
+        if self.read_only or self.conn is None:
+            return
+        config = getattr(self, "config", None) or {}
+        if not bool(config.get("manual_close_enabled", True)):
+            # The loosening direction: a switch turned off while a request is mid-flight leaves
+            # whatever the engine already holds. That is the SAME "off stops future writes, not
+            # a time machine for ones already made" property every other override in this file
+            # carries, and the request itself stays `pending` on disk either way -- turning the
+            # switch back on picks it up again rather than losing it silently.
+            return
+        try:
+            pending = manual_close_pending_by_symbol(self.conn, strict=True)
+        except Exception as exc:
+            log.warning("manual-close requests could not be read this cycle (%s); none "
+                        "applied, and the next cycle tries again",
+                        f"{type(exc).__name__}: {exc}")
+            return
+        self.engine.manual_close_requested = frozenset(pending)
+        if pending:
+            log.warning("manual close: %d pending request(s) handed to the exit stage this "
+                        "cycle: %s", len(pending), ", ".join(sorted(pending)))
+
+    def _resolve_manual_close_requests(self, at: dt.datetime, closed_now: set[str]) -> None:
+        """Mark a pending request ``applied`` once its contract has actually left the book.
+
+        Called AFTER ``engine.tick``, with ``closed_now`` the set of OCC symbols that were
+        held going into this cycle and are not held coming out of it -- whatever rung actually
+        closed them, manual or not. A symbol with no pending row is a no-op here (every OTHER
+        exit reason closes positions constantly and must not touch this table).
+
+        The real closing price is READ from the ledger's own fill record
+        (:func:`tbot.storage.manual_close.find_closing_fill`), never recomputed or modelled.
+        ``None`` for either column when no matching fill is found yet -- the broker may not
+        have confirmed the fill this cycle -- and the request stays ``pending`` (unknown is not
+        zero; it is resolved again on a later cycle, not guessed now).
+        """
+        if self.read_only or self.conn is None or not closed_now:
+            return
+        try:
+            pending = manual_close_pending_by_symbol(self.conn, strict=True)
+        except Exception:
+            log.warning("manual-close requests could not be read while resolving closed "
+                        "positions this cycle", exc_info=True)
+            return
+        for occ in sorted(closed_now & set(pending)):
+            request = pending[occ]
+            since = request.instant or at
+            found = find_manual_close_fill(self.conn, occ_symbol=occ, since=since)
+            price, fill_id = found if found is not None else (None, None)
+            try:
+                applied = mark_manual_close_applied(
+                    self.conn, request_id=request.id, applied_at=at,
+                    applied_price=price, fill_id=fill_id)
+            except Exception:
+                log.exception("could not resolve manual-close request for %s; it stays "
+                              "pending and is tried again next cycle", occ)
+                continue
+            if applied:
+                log.warning(
+                    "manual close: %s resolved (requested %s, applied %s)", occ,
+                    request.requested_at,
+                    f"at {price:.2f}" if price is not None else
+                    "with no matching fill found -- the price is unknown, not zero")
+
+    # -------------------------------------------------------- post-exit trace
+    def _record_post_exit_trace(self, at: dt.datetime, closed_now: set[str]) -> None:
+        """Keep sampling a closed position's book for a BOUNDED window after it left it.
+
+        OPERATOR-MANUAL-CLOSE part B. Applies to every closed position, not only a manual
+        close: the question "was selling there a good call, in hindsight" is the same one
+        whatever rung actually fired. Reads the SAME chain snapshot this cycle already
+        fetched (``Engine.last_snapshot``) -- no new request, no new source -- at the same
+        ~60-second cadence the live book already runs on.
+
+        **The window is two hours, or until the session the position closed in ends,
+        whichever is sooner.** Stated plainly rather than measured: no evidence sets this
+        bound, it is a judgment call, picked to be long enough to see whether a sale looked
+        good in hindsight without tracking a closed contract indefinitely. ``closed_now``
+        (OCC symbols held going into this cycle and not held coming out of it, from the SAME
+        diff :meth:`_resolve_manual_close_requests` uses) seeds a new window; every symbol
+        already being tracked is sampled again here until its own cutoff passes.
+
+        Never raises into the cycle: a failure sampling one symbol is logged and the rest of
+        the loop continues, matching "a cycle never raises" and "a failing stage is recorded".
+        """
+        if self.read_only or self.conn is None:
+            return
+        for occ in closed_now:
+            reason, _detail = self.engine.last_exit_look.get(occ, (None, None))
+            found = find_manual_close_fill(self.conn, occ_symbol=occ, since=at)
+            exit_price = found[0] if found is not None else None
+            session = session_for(market_date(at))
+            cutoff = at + POST_EXIT_TRACE_WINDOW
+            if session is not None and session.close < cutoff:
+                cutoff = session.close
+            self._post_exit_tracked[occ] = {
+                "closed_at": at, "exit_price": exit_price, "exit_reason": reason,
+                "cutoff": cutoff,
+            }
+        if not self._post_exit_tracked:
+            return
+        snapshot = self.engine.last_snapshot
+        by_symbol = ({q.occ_symbol: q for q in snapshot.quotes}
+                    if snapshot is not None else {})
+        done = []
+        for occ, state in self._post_exit_tracked.items():
+            if at >= state["cutoff"]:
+                done.append(occ)
+                continue
+            quote = by_symbol.get(occ)
+            bid = getattr(quote, "bid", None) if quote is not None else None
+            ask = getattr(quote, "ask", None) if quote is not None else None
+            mark = quote.mid if quote is not None else None
+            minutes = (at - state["closed_at"]).total_seconds() / 60.0
+            try:
+                insert_post_exit_sample(
+                    self.conn, occ_symbol=occ, sampled_at=at, closed_at=state["closed_at"],
+                    minutes_since_exit=minutes, bid=bid, ask=ask, mark=mark,
+                    exit_price=state["exit_price"], exit_reason=state["exit_reason"])
+            except Exception:
+                log.exception("post-exit trace sample failed for %s; the window continues "
+                              "next cycle", occ)
+        for occ in done:
+            self._post_exit_tracked.pop(occ, None)
 
     def _record_observability(self, now: dt.datetime) -> None:
         """Write the two tables that had a schema and no writer.

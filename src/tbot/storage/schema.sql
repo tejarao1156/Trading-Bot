@@ -1139,3 +1139,71 @@ CREATE TABLE IF NOT EXISTS macd_rsi_bar (
     PRIMARY KEY (day, bar_ts)
 );
 CREATE INDEX IF NOT EXISTS ix_macd_rsi_bar_ungraded ON macd_rsi_bar(side, grade_60m);
+
+-- ----------------------------------------------------------------------------
+-- OPERATOR-MANUAL-CLOSE (9 Nov 2026, paper account only, docs/CLAUDE.md section 4).
+--
+-- A one-step manual trigger -- `python -m tbot.ops.manual_close` -- asks this exact
+-- held lot to be closed right now. Never the dashboard, which stays read-only
+-- (CLAUDE.md section 7): this is a separate process the operator runs, the same
+-- pattern `capital_event` already uses for `python -m tbot.capital`. The natural
+-- key is `occ_symbol`, and the unique partial index below refuses a SECOND pending
+-- request for the same contract (SQLite has no partial-unique-by-expression
+-- shortcut here, so it is a plain unique index on `occ_symbol` for 'pending' rows
+-- only, enforced by filtering: see `tbot.storage.manual_close.insert_request`,
+-- which checks first and relies on this index as the structural backstop against
+-- a race between two writers). A resolved request (`applied`/`cancelled`/`expired`)
+-- leaves no row behind at this key, so the SAME contract can be asked again later --
+-- a new lot of it is a new request, never blocked by an old one's history.
+--
+-- Read by `Application`, once a cycle, BEFORE the exit stage runs
+-- (`Engine.manual_close_requested`). Local disk only, like `shadow_prediction` and
+-- `macd_rsi_bar`; not on the Postgres mirror list -- a request this short-lived
+-- gains nothing from a mirror and the mirror queue must never become a second path
+-- that could resubmit one.
+CREATE TABLE IF NOT EXISTS manual_close_request (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    occ_symbol     TEXT NOT NULL,
+    requested_at   TEXT NOT NULL,        -- ISO-8601 WITH offset (UTC); a naive stamp is refused
+    reason         TEXT,                 -- the operator's own free text, optional
+    status         TEXT NOT NULL CHECK (status IN ('pending', 'applied', 'cancelled', 'expired')),
+    applied_at     TEXT,                 -- ISO-8601 UTC, set once resolved; NULL until then
+    applied_price  REAL,                 -- the real fill/postmortem price, when a matching record
+                                          -- was found; NULL (never invented) when it was not
+    fill_id        TEXT,                 -- the order/fill this request resolved against, when known
+    source         TEXT NOT NULL         -- 'cli' | 'test'; never a user name (outbound identity rule)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_manual_close_pending_symbol
+    ON manual_close_request(occ_symbol) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_manual_close_requested ON manual_close_request(requested_at);
+
+-- ----------------------------------------------------------------------------
+-- Post-exit price trace (OPERATOR-MANUAL-CLOSE part B, 9 Nov 2026, record-only).
+--
+-- Bookkeeping for EVERY closed position, not only a manual close: did the price
+-- keep going the way the sale bet it would, or against it, in the minutes after?
+-- Samples the SAME bid/ask/mark the live book already prints, at roughly the same
+-- ~60s cadence, for a BOUNDED window after the position left the book -- never an
+-- open-ended watch, and never a reason to re-quote or re-request anything the exit
+-- stage would not already be asking for. The exact bound (two hours, or session end,
+-- whichever is sooner) is a judgment call, stated plainly rather than measured; see
+-- `tbot.app._record_post_exit_trace`'s own docstring.
+--
+-- Natural key is (occ_symbol, sampled_at): a retried cycle or a restart that reads
+-- the same quote at the same stamp writes the same row, never a second. `minutes_
+-- since_exit` is derived and stored rather than recomputed at read time, so a page
+-- that reads this later needs no second join against the (possibly since-rotated)
+-- close record to label its own x-axis.
+CREATE TABLE IF NOT EXISTS post_exit_price_trace (
+    occ_symbol         TEXT NOT NULL,
+    sampled_at          TEXT NOT NULL,    -- ISO-8601 UTC
+    closed_at           TEXT NOT NULL,    -- ISO-8601 UTC: when the position left the book
+    minutes_since_exit  REAL NOT NULL,
+    bid                 REAL,             -- NULL when the book had none this sample: never invented
+    ask                 REAL,
+    mark                REAL,
+    exit_price          REAL,             -- the price the position was actually sold at (copied, not re-derived)
+    exit_reason         TEXT,             -- the ExitReason that closed it, for display beside the trace
+    PRIMARY KEY (occ_symbol, closed_at, sampled_at)
+);
+CREATE INDEX IF NOT EXISTS idx_post_exit_trace_closed ON post_exit_price_trace(occ_symbol, closed_at);

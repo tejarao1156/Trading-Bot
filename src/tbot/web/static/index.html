@@ -1188,6 +1188,16 @@ function mcAllChip(){
   return mcChipHtml(d.all,"all strategies'",d.bar,mcIsStale(d,Date.now(),pageCycleS),
     "this position's own strategy is not on /api/positions");
 }
+// OPERATOR-MANUAL-CLOSE: read-only badge. `true` once an operator has run
+// `python -m tbot.ops.manual_close` for this position and the bot has not yet picked the
+// request up and resolved it. This page never writes the request; it only shows one the
+// operator already wrote from a separate process.
+function manualClosePendingChip(pending){
+  if(!pending) return "";
+  return ' <span class="mcchip" style="color:var(--warn)" '
+    +'title="a manual close was requested for this contract via the CLI; the bot picks it '
+    +'up on its next cycle">close requested</span>';
+}
 function renderMoneyConfidence(d,nowMs,cycleS){
   const el=$("mcbanner"); if(!el) return;
   const head='<b>Money confidence</b> <span class="muted">— the chance each strategy\'s true average profit per trading day is above zero, after fees, from closed real-venue trades, one Eastern day = one observation. A reading, not a promise; nothing here is armed.</span>';
@@ -2431,6 +2441,7 @@ const EXIT_REASON_LABELS={
   giveback:"gain given back (the price turned after it had been up)",
   macd_rsi_exit:"MACD/RSI exit (the indicators read as topping, sold in profit)",
   loser_cut:"loser cut (under its price, never got into profit)",
+  operator_manual:"operator requested this close",
   theta:"time decay",
   time:"hold-time limit",
   session_end:"session-end flatten",
@@ -2495,6 +2506,24 @@ function pmProof(pm){
   return `${esc(p.source||"unknown source")} (method ${esc(pm.method||"unknown")}) · entry quote ${gap(p.entry_gap_s)} before the fill `
     +`(snapshot ${at(p.entry_snapshot_at)}) · exit quote ${gap(p.exit_gap_s)} before the fill `
     +`(snapshot ${at(p.exit_snapshot_at)})`;
+}
+// OPERATOR-MANUAL-CLOSE part B: was selling there a good call, in hindsight. Pure read of
+// `t.post_exit_trace` (the server's own bounded window of bid/ask/mark samples after the
+// close) — nothing here fetches, polls or acts; it only formats what `/api/trades` already
+// served on the one GET this page makes. `null` when the field is absent (an API that
+// predates this), `[]` when nothing was recorded yet (no bound reached, or the window has
+// already run out) — the two read differently so an older process is never shown as "no
+// drift".
+function postExitTraceText(trace){
+  if(trace==null) return null;
+  if(!Array.isArray(trace)||!trace.length) return '<span class="muted">nothing recorded yet</span>';
+  return trace.map(s=>{
+    const mins=Number(s.minutes_since_exit);
+    const label=Number.isFinite(mins)?`+${mins.toFixed(0)}m`:"—";
+    const mk=s.mark==null?"no quote":money(s.mark);
+    const spread=(s.bid==null||s.ask==null)?"":` (bid ${money(s.bid)} / ask ${money(s.ask)})`;
+    return `<span class="muted">${esc(label)}</span> ${esc(mk)}${esc(spread)}`;
+  }).join(" · ");
 }
 
 // ---- The running balance and the capital rows (the capital ledger). ----
@@ -2672,6 +2701,10 @@ function renderTrades(d, pl){
             : null)],
       ["entered under", pmEntry(t.postmortem)],
       ["explained from", pmProof(t.postmortem)],
+      // OPERATOR-MANUAL-CLOSE part B: did the price keep going the way the sale bet it
+      // would, in the bounded window after. Served by the SAME GET this row already came
+      // from; nothing here is a second fetch.
+      ["after the sale", postExitTraceText(t.post_exit_trace)],
     ]);
     // A round trip is two executions. `t.venue` is the one venue when both
     // halves agree and "entry->exit" when they do not, because naming one of
@@ -3808,7 +3841,7 @@ function renderPositions(pos, acct, mk, fr, st){
     // written before the venue column existed: it reads "unknown", never
     // "simulator", because a label nobody recorded is not evidence that the
     // paper venue filled it.
-    return `<tr class="bs-HELD"><td title="${esc(p.symbol)}">${cname}${mcAllChip()}<br>${expiryCell(p.symbol, p.dte)}</td>`
+    return `<tr class="bs-HELD"><td title="${esc(p.symbol)}">${cname}${mcAllChip()}${manualClosePendingChip(p.manual_close_pending)}<br>${expiryCell(p.symbol, p.dte)}</td>`
       +`<td>${p.quantity}</td>`
       +`<td title="cost basis ${money(p.cost_basis)} for ${p.quantity} contract${p.quantity===1?"":"s"}">${money(p.bought_at)}</td>`
       +`<td title="${esc(p.mark_source==="watch"&&p.mark_basis?p.mark_basis:markTitle)}">${p.mark==null?'<span style="color:var(--warn)">no price</span>':money(p.mark)}${wAge}</td>`

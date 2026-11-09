@@ -109,6 +109,7 @@ from tbot.storage.ledger_join import (
     join_round_trips,
     tier_of,
 )
+from tbot.storage.post_exit_trace import trace_for as post_exit_trace_for
 from tbot.storage.postmortem import read_postmortems
 from tbot.storage.roundtrips import order_details, pnl_summary, read_round_trips
 from tbot.storage.trades import fill_residuals, residual_summary
@@ -5266,6 +5267,53 @@ def _read_postmortems_or_fail(ro: sqlite3.Connection) -> dict[str, dict]:
     return rows
 
 
+def _manual_close_pending_symbols(state: DashboardState) -> frozenset[str]:
+    """OCC symbols with a ``pending`` ``manual_close_request`` row, for the read-only badge
+    ``/api/positions`` serves (OPERATOR-MANUAL-CLOSE). Read on the dashboard's own private
+    read-only connection (:func:`_ro_read`), never the shared one; ``frozenset()`` on a read
+    that fails, so an unreadable table shows no badge rather than crashing the request.
+    """
+    def read(ro: sqlite3.Connection) -> frozenset[str]:
+        from tbot.storage.manual_close import pending_by_symbol
+
+        return frozenset(pending_by_symbol(ro, strict=True))
+
+    ok, result = _ro_read(state, read)
+    return result if ok else frozenset()
+
+
+def _post_exit_traces_for(state: DashboardState, trips: Sequence) -> dict:
+    """``{(occ_symbol, closed_at ISO): [sample, ...]}`` for every trip in ``trips``
+    (OPERATOR-MANUAL-CLOSE part B): did the price keep going the way the sale bet it would, or
+    against it, in the bounded window after. Read-only, display-only -- nothing that trades
+    reads this -- on the dashboard's own private read-only ledger connection
+    (:func:`_ro_read`), never the shared one the trading loop writes through, and never a
+    control: there is no write path from this page anywhere in this module.
+
+    One pass over ``trips`` per request, not one lock acquisition per trade. ``{}`` on a read
+    that fails (an unreadable table, a missing file): absence of data must read as "nothing
+    recorded yet" on the page, never crash the whole ``/api/trades`` response a dozen other
+    fields still answer.
+    """
+    def read(ro: sqlite3.Connection) -> dict:
+        out: dict = {}
+        for t in trips:
+            try:
+                samples = post_exit_trace_for(ro, occ_symbol=t.occ_symbol,
+                                              closed_at=t.closed_at, strict=True)
+            except Exception:
+                continue
+            if samples:
+                out[(t.occ_symbol, t.closed_at.isoformat())] = [
+                    {"sampled_at": s.sampled_at, "minutes_since_exit": s.minutes_since_exit,
+                     "bid": s.bid, "ask": s.ask, "mark": s.mark}
+                    for s in samples]
+        return out
+
+    ok, result = _ro_read(state, read)
+    return result if ok else {}
+
+
 def _et_text(raw: object) -> str | None:
     when = _parse_instant(raw)
     return when.astimezone(ET).isoformat() if when is not None else None
@@ -8244,6 +8292,14 @@ def create_app(state: DashboardState) -> FastAPI:
         # that raised because an engine had not ticked yet would be a dashboard
         # that dies exactly when the bot is starting up.
         looks = state.exit_looks or {}
+        # OPERATOR-MANUAL-CLOSE: read-only badge, from the SAME table
+        # ``python -m tbot.ops.manual_close`` writes to. Display only -- this is a READ of a
+        # request the operator already wrote from a separate process; the page itself cannot
+        # write one (CLAUDE.md section 7, enforced by
+        # ``tests/test_no_control_exists_anywhere_on_the_page.py``). ``{}`` on a read that
+        # fails, so a pending request a reader could not confirm reads as "no badge", never
+        # as a crash of the whole positions list.
+        manual_close_pending = _manual_close_pending_symbols(state)
         for pos in pf.open_positions:
             look = looks.get(pos.occ_symbol)
             mark = marks.get(pos.occ_symbol)
@@ -8369,6 +8425,10 @@ def create_app(state: DashboardState) -> FastAPI:
                 # max_hold_hours and nothing says that was a decision.
                 "exit_reason": look[0] if look else None,
                 "exit_detail": look[1] if look else None,
+                # OPERATOR-MANUAL-CLOSE: read-only -- true once an operator has run
+                # ``python -m tbot.ops.manual_close`` for this symbol and the bot has not yet
+                # picked it up and resolved it. Never set or cleared by this page.
+                "manual_close_pending": pos.occ_symbol in manual_close_pending,
             }
             if wmeta is not None:
                 # `marked_at`, `mark_age_s`, `mark_source`, `mark_stale`, `mark_basis`: only
@@ -8759,12 +8819,18 @@ def create_app(state: DashboardState) -> FastAPI:
         # trip, before the limit cuts the list. Every key a row already carried is
         # untouched; `balance_after` and `counted` are appended after them.
         capital = _trades_capital(state, ordered, limit)
+        # OPERATOR-MANUAL-CLOSE part B: did the price keep going the way the sale bet it
+        # would, or against it, in the bounded window after. Read once for every trip about
+        # to be served, keyed by the SAME (occ_symbol, closed_at) natural key the table itself
+        # uses, so a contract closed twice never mixes the two traces.
+        traces = _post_exit_traces_for(state, ordered[:limit])
         for i, t in enumerate(ordered[:limit]):
             row = t.as_row(max_hold_hours=hold_limit)
             row["postmortem"] = (_served_postmortem(t, stored.get(keys[id(t)]), now, stage)
                                  if pm_ok else None)
             row["balance_after"] = capital["rows"][i]["balance_after"]
             row["counted"] = capital["rows"][i]["counted"]
+            row["post_exit_trace"] = traces.get((t.occ_symbol, t.closed_at.isoformat()), [])
             out_rows.append(row)
         out: dict[str, Any] = {"available": True, "trades": out_rows,
                                "count": len(trips), "unmatched_sells": orphans,
