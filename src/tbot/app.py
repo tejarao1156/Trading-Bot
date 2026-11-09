@@ -129,7 +129,7 @@ from tbot.data.bars import (
     StockAnalysisIntradayClient,
     YahooBarClient,
 )
-from tbot.data.chain import ChainSnapshot, OptionQuote
+from tbot.data.chain import ChainSnapshot, OptionQuote, parse_occ_symbol
 from tbot.data.chain_router import ChainRouter
 from tbot.data.events import (
     MACRO_SCHEDULE,
@@ -213,6 +213,10 @@ from tbot.ops.supervisor import Checkpoint, Restart, Supervisor, Watchdog
 from tbot.research.lab import BOOKS, StrategyLab
 from tbot.research.macd_rsi_watcher import MacdRsiWatcher, watcher_allowed
 from tbot.research.trials import TrialRegistry
+from tbot.research.vrp_shadow import STRUCTURES as VRP_SHADOW_STRUCTURES
+from tbot.research.vrp_shadow import StructurePlan as VrpStructurePlan
+from tbot.research.vrp_shadow import build_structures as _build_vrp_structures
+from tbot.research.vrp_shadow import flatten_reached as _vrp_flatten_reached
 from tbot.risk.cost_gate import (
     CAP_KEYS,
     COST_GATE_KEYS,
@@ -259,6 +263,7 @@ from tbot.storage import macd_rsi as macd_rsi_store
 from tbot.storage import news_store, signal_reading
 from tbot.storage import premarket_call as premarket_store
 from tbot.storage import premarket_volume_flag as premarket_volume_flag_store
+from tbot.storage import shadow as shadow_db
 from tbot.storage.bar_book import BarBook
 from tbot.storage.capital import (
     CapitalEvent,
@@ -311,7 +316,12 @@ from tbot.storage.trades import (
     record_order,
     record_rejection,
 )
+from tbot.storage.vrp_shadow import load_open_structure as _load_vrp_structure
+from tbot.storage.vrp_shadow import open_structure as _open_vrp_structure
+from tbot.storage.vrp_shadow import resolve_structure as _resolve_vrp_structure
+from tbot.storage.vrp_shadow import update_mark as _update_vrp_mark
 from tbot.strategy_space.live import DAILY_CLOSE_TOLERANCE as STRATEGY_SPACE_CLOSE_TOLERANCE
+from tbot.strategy_space.live import STRATEGY as STRATEGY_SPACE_SIGNAL
 from tbot.strategy_space.live import StageContext as StrategySpaceContext
 from tbot.strategy_space.live import StrategySpaceRuntime
 from tbot.strategy_space.live import settings_from_config as strategy_space_settings
@@ -1723,6 +1733,18 @@ class Application:
         except Exception:
             log.exception("strategy space stage failed; cycle unaffected")
 
+        # RESOLVED-SHADOW-BRIDGE (8 Nov 2026): the strategy space's own shadow book closes
+        # trades inside `_record_strategy_space` above (its `after()` runs `step()` before
+        # `open_for`); this makes every trade it has already closed visible to the SHARED
+        # `shadow_prediction` record every other proposer's own learning/grading machinery reads
+        # (`tbot.learning.tier_promotion`, `tbot.learning.parameter_tuner`) -- previously a
+        # known, deferred gap. Write-only, display/learning side: nothing here can reach a real
+        # or paper order. Its own try.
+        try:
+            self._record_strategy_space_shadow_predictions()
+        except Exception:
+            log.exception("strategy-space shadow prediction bridge failed; cycle unaffected")
+
         # Market-structure history. Without this there is nothing to ever ask
         # whether gamma or flow predicted anything, because there is no record.
         try:
@@ -1824,6 +1846,15 @@ class Application:
             self._run_parameter_tuner_nightly(at)
         except Exception:
             log.exception("parameter-tuner nightly pass failed; trading unaffected")
+
+        # S4 (8 Nov 2026 backlog): the standing VRP shadow arm. Record-only, like the lab and
+        # the parameter-candidate tester above -- it must never be able to delay or fail a
+        # trading decision, and it builds no OrderIntent anywhere in its own module (enforced
+        # by tests/test_vrp_shadow_cannot_reach_the_live_desk.py).
+        try:
+            self._run_vrp_shadow(at)
+        except Exception:
+            log.exception("VRP shadow arm failed; trading unaffected")
 
         if self.dashboard is not None:
             # The dashboard observes; it is never in the decision path, and a
@@ -1937,6 +1968,52 @@ class Application:
                         config=self.config,
                         confidence_ceiling=self.engine.ladder.level.confidence_ceiling)
         rt.after(self._strategy_space_context(result=result, snapshot=snapshot, view=view))
+
+    def _record_strategy_space_shadow_predictions(self) -> None:
+        """RESOLVED-SHADOW-BRIDGE (8 Nov 2026): make every strategy-space shadow trade this
+        book has already CLOSED visible to the SHARED ``shadow_prediction`` record every other
+        proposer's own learning/grading machinery reads (``tbot.learning.tier_promotion``,
+        ``tbot.learning.parameter_tuner``) -- a known, deferred gap ``tier_promotion``'s own
+        docstring already flagged.
+
+        A thin wrapper, the same shape as :meth:`_run_parameter_candidates`: it reads state this
+        cycle has ALREADY computed (``self.strategy_space.shadow``, populated by
+        :meth:`_record_strategy_space`'s own ``rt.after()`` call just above this one in the
+        cycle) and hands each closed trade's field mapping
+        (:func:`_strategy_space_shadow_prediction_fields`) to
+        ``tbot.storage.shadow.record_resolved_shadow_prediction``, which owns the single
+        already-resolved ``INSERT`` and never raises. This method never opens, steps or closes a
+        trade itself -- ``ShadowBook.closed_trades()`` is a pure read of what ``rt.after()``
+        already decided -- and fetches nothing of its own.
+
+        Idempotent on top of the storage function's own ``ON CONFLICT DO NOTHING``:
+        ``has_prediction`` is checked first so a trade already on disk (``closed_trades()``
+        returns every trade this book has EVER closed, not only this cycle's) is skipped without
+        even attempting a write. Each trade is wrapped in its own ``try``/``except`` so one bad
+        trade cannot stop the rest from being recorded, and nothing here ever raises out of the
+        cycle.
+
+        **Write-only, display/learning side.** ``self.strategy_space`` is the live lab's own
+        shadow book; this method only ever calls a ``tbot.storage.shadow`` writer that inserts
+        an already-resolved row. Nothing here can influence a real or paper order.
+        """
+        rt = self.strategy_space
+        if rt is None or self.conn is None:
+            return
+        for trade in rt.shadow.closed_trades():
+            try:
+                if shadow_db.has_prediction(self.conn, cycle_at=trade.entry_at,
+                                            occ_symbol=trade.contract,
+                                            signal=STRATEGY_SPACE_SIGNAL):
+                    continue
+                fields = _strategy_space_shadow_prediction_fields(trade)
+                if fields is None:
+                    continue
+                shadow_db.record_resolved_shadow_prediction(self.conn, **fields)
+            except Exception:
+                log.exception("strategy-space shadow prediction bridge failed for %s %s at "
+                              "%s; this trade's row is not recorded this cycle",
+                              trade.strategy_id, trade.side, trade.bar_end.isoformat())
 
     # ------------------------------------------------------------- MACD/RSI (paper)
     def _run_macd_rsi_watcher(self, at: dt.datetime) -> None:
@@ -2750,6 +2827,52 @@ class Application:
         proposed = sum(1 for o in outcomes if type(o).__name__ == "Proposal")
         log.info("parameter-tuner nightly pass: %d key(s) checked, %d proposal(s), "
                  "%d insufficient", len(outcomes), proposed, len(outcomes) - proposed)
+
+    def _run_vrp_shadow(self, at: dt.datetime) -> None:
+        """S4 (8 Nov 2026 backlog, docs/AUDIT-2026-11-07-full-system-review.md): a STANDING,
+        record-only shadow arm for selling option premium -- the opposite of every live
+        proposer here, which only ever buys. Reuses THIS cycle's own already-fetched chain
+        snapshot (CLAUDE.md section 2: never a second fetch) to build eight hypothetical
+        multi-leg structures (`tbot.research.vrp_shadow.STRUCTURES`), mark them to market
+        every cycle, and resolve them at this session's own flatten cutoff -- the same
+        same-day-only constraint every other strategy here already has, which is the exact
+        mechanism the one-off VRP study the 7 Nov audit describes attributed its own 0-of-8
+        result to ("mainly from giving up the overnight premium"). See
+        `tbot.research.vrp_shadow`'s own docstring for what is NOT claimed here and what of
+        the original study could not be found and was therefore reconstructed rather than
+        replicated.
+
+        A thin wrapper, the same shape as `_run_lab`/`_run_parameter_candidates`: it never
+        fetches anything of its own, it can never delay or fail a trading decision, and a
+        failure here never stops the bot trading -- guarded by the caller exactly like every
+        other post-trade stage.
+        """
+        if self.conn is None:
+            return
+        snapshot = self.engine.last_snapshot
+        if snapshot is None:
+            return
+        asof = market_date(at)
+        market_date_s = asof.isoformat()
+        reached = bool(_vrp_flatten_reached(at))
+        fresh: dict[str, VrpStructurePlan | str] | None = None
+        for name in VRP_SHADOW_STRUCTURES:
+            plan = _load_vrp_structure(self.conn, market_date_=market_date_s, structure=name)
+            if plan is None:
+                if fresh is None:
+                    fresh = _build_vrp_structures(snapshot, asof)
+                candidate = fresh.get(name)
+                if not isinstance(candidate, VrpStructurePlan):
+                    continue  # could not be built this cycle; try again next cycle
+                _open_vrp_structure(self.conn, market_date_=market_date_s, plan=candidate,
+                                    opened_at=at)
+                plan = candidate
+            if reached:
+                _resolve_vrp_structure(self.conn, market_date_=market_date_s, structure=name,
+                                       plan=plan, snapshot=snapshot, resolved_at=at)
+            else:
+                _update_vrp_mark(self.conn, market_date_=market_date_s, structure=name,
+                                 plan=plan, snapshot=snapshot, priced_at=at)
 
     def _record_history(self, result: CycleResult | None = None) -> None:
         """Write the cycle to local disk, then copy what is new to Postgres.
@@ -7024,6 +7147,78 @@ def _strategy_space_exit_context(engine, quote, snapshot, at: dt.datetime):
     return ExitContext(quote_age_s=age, spot=getattr(snapshot, "spot", None), sigma_1m=sigma,
                        sigma_1m_samples=samples, trend=engine.spot_trail.trend(at),
                        closes=closes)
+
+
+def _strategy_space_shadow_prediction_fields(trade) -> dict | None:
+    """One CLOSED strategy-space shadow trade (``tbot.strategy_space.types.ShadowTrade``) as the
+    keyword arguments ``tbot.storage.shadow.record_resolved_shadow_prediction`` wants, or
+    ``None`` when the trade's own contract cannot be read as an OCC symbol.
+
+    RESOLVED-SHADOW-BRIDGE (8 Nov 2026). ``ShadowBook.open_for`` already refuses to open a trade
+    whose contract fails :func:`tbot.data.chain.parse_occ_symbol` or does not match the fire's
+    own side, so a closed trade reaching here should always parse; the guard exists so a future
+    change to that guarantee fails safe here (skipped and logged) rather than taking the whole
+    stage down with it.
+
+    Every value this trade genuinely does not carry -- the entry quote's bid/ask/mid, its
+    greeks, spot, confidence, a fixed ``hold_hours`` (this trade's hold was dynamic, decided by
+    the real exit ladder cycle by cycle, never scheduled to one instant the way
+    ``record_shadow_candidate``'s own ``hold_hours`` is) -- is written as ``None`` (CLAUDE.md
+    section 2: unknown is not zero, never invented).
+
+    ``rank`` has no meaning for a strategy-space fire -- it is not ranked against other
+    candidates the way the opening drive's or MACD/RSI's own candidates are in one cycle's list
+    -- but the column is ``NOT NULL``; ``1`` is written as this trade's position in the one-row
+    list it is its own description of, never a fabricated ranking read back by anything (no
+    reader of ``PredictionRow.rank`` exists outside the writers themselves).
+
+    ``quantity`` is ``1``: every shadow trade here is exactly one contract, the same assumption
+    ``tbot.strategy_space.shadow._fees`` makes computing ``trade.pnl_dollars``.
+
+    ``resolve_after`` is ``exit_at``, the trade's own realised close instant -- the same
+    convention ``tbot.learning.parameter_candidates._resolved_candidate_rows`` uses for its own
+    non-fixed-horizon rows (there, ``resolve_after`` is read back as the row's own
+    ``resolved_at``): there was never a single scheduled instant this dynamic hold was due.
+
+    ``pnl_pct`` is computed here as ``exit_bid / entry_ask - 1.0``, the exact formula
+    ``tbot.learning.shadow.resolve_due`` uses for every other signal's own ``pnl_pct`` from the
+    same two prices -- both of which this trade DOES carry, so this is a derived fact from known
+    data, not an invented one; leaving the column NULL for every strategy-space row while every
+    other proposer's rows carry it would make the table's own per-signal statistics silently
+    uneven. ``pnl_dollars`` is ``trade.pnl_dollars`` unchanged -- it already includes the
+    simulator's own fee model, which is MORE conservative than ``resolve_due``'s fee-free number,
+    never less.
+
+    ``risk_allowed``/``refusing_rule`` read ``trade.would_be_blocked_by``: exactly the rule
+    ``tier_promotion._graded_rows`` already applies to every other signal ("a fire that could
+    never have been bought for real is not a graded trade for promotion purposes, win or lose").
+    """
+    if not trade.closed:
+        return None
+    try:
+        root, expiry, right, strike = parse_occ_symbol(trade.contract)
+    except (ValueError, TypeError, AttributeError):
+        log.error("strategy-space shadow bridge: closed trade %s %s at %s carries an "
+                 "unparseable contract %r; no shadow_prediction row written",
+                 trade.strategy_id, trade.side, trade.bar_end.isoformat(), trade.contract)
+        return None
+    entry_date = market_date(trade.entry_at)
+    pnl_dollars = trade.pnl_dollars
+    resolution = "WIN" if (pnl_dollars or 0.0) > 0 else "LOSS"
+    pnl_pct = None if trade.exit_bid is None else (trade.exit_bid / trade.entry_ask - 1.0)
+    return dict(
+        cycle_at=trade.entry_at, market_date=entry_date, rank=1, occ_symbol=trade.contract,
+        root=root, right=right, strike=strike, expiry=expiry,
+        dte=(expiry - entry_date).days,
+        entry_price=trade.entry_ask,
+        bid=None, ask=None, mid=None, delta=None, gamma=None, theta=None, vega=None, iv=None,
+        spot=None, spot_source=None,
+        signal=STRATEGY_SPACE_SIGNAL, confidence=None, hold_hours=None,
+        risk_allowed=trade.would_be_blocked_by is None, refusing_rule=trade.would_be_blocked_by,
+        quantity=1,
+        resolve_after=trade.exit_at, exit_at=trade.exit_at, exit_price=trade.exit_bid,
+        exit_source=None, pnl_dollars=pnl_dollars, pnl_pct=pnl_pct, resolution=resolution,
+    )
 
 
 def _report_strategy_space(config: dict, built_in: dict, rows: dict, env, *,

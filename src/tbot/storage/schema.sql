@@ -641,11 +641,15 @@ CREATE INDEX IF NOT EXISTS ix_shadow_context_signal_date
 --
 -- `od_*` columns are the opening drive's own reading (`DriveReading`/`ChartVerdict`/
 -- `TrendStrengthReading`); `mr_*` columns are `macd_rsi`'s own reading (`BarReading`, read as
--- `r` at its call site). A row carries ONLY the columns its own signal actually has -- an
--- opening_drive row's `mr_*` columns are NULL, a macd_rsi row's `od_*` columns are NULL, and a
--- row from any other signal (signal_desk, strategy_space, long_term) is both, because neither
--- proposer supplies the raw numbers this table exists to hold. `volume`/`open_interest` are
--- the one pair every signal's candidate quote already carries, win or lose which proposer fired.
+-- `r` at its call site); `ss_*` columns are `strategy_space`'s own evidence for the firing side
+-- (`Fire.strength`, `SideEvidence.bound`/`mean`/`sd`/`n`/`score` -- `bound`/`score` are exactly
+-- what `strategy_space_bound_z` feeds into `mean - z*sd/sqrt(n)`/`mean/sd - z/sqrt(n)`;
+-- RAW-FEATURE-CAPTURE-SS, 8 Nov 2026). A row carries ONLY the columns its own signal actually
+-- has -- an opening_drive row's `mr_*`/`ss_*` columns are NULL, a macd_rsi row's `od_*`/`ss_*`
+-- columns are NULL, a strategy_space row's `od_*`/`mr_*` columns are NULL, and a row from any
+-- other signal (signal_desk, long_term) carries none of the three, because that proposer
+-- supplies no raw numbers this table exists to hold. `volume`/`open_interest` are the one pair
+-- every signal's candidate quote already carries, win or lose which proposer fired.
 --
 -- Unknown is not zero, same as every other table in this file: a column is NULL when the
 -- upstream reading itself was never computed (the chart/trend gate was off, the series could
@@ -680,6 +684,12 @@ CREATE TABLE IF NOT EXISTS shadow_decision_features (
     mr_adx              REAL,
     mr_move_pct         REAL,
     mr_move_mult        REAL,
+    ss_strength         REAL,                  -- strategy_space: the firing Fire's own trigger reading
+    ss_bound            REAL,                  -- strategy_space: SideEvidence.bound, mean - z*sd/sqrt(n)
+    ss_mean             REAL,                  -- strategy_space: SideEvidence.mean
+    ss_sd               REAL,                  -- strategy_space: SideEvidence.sd
+    ss_n                INTEGER,               -- strategy_space: SideEvidence.n backing mean/sd/bound
+    ss_score            REAL,                  -- strategy_space: SideEvidence.score, mean/sd - z/sqrt(n)
     volume              REAL,                  -- the candidate quote's own OptionQuote.volume
     open_interest       REAL,
     recorded_at     TEXT NOT NULL,
@@ -768,6 +778,78 @@ CREATE TABLE IF NOT EXISTS shadow_arm_session (
 );
 CREATE INDEX IF NOT EXISTS ix_shadow_arm_session_arm
     ON shadow_arm_session(arm, market_date);
+
+-- A STANDING shadow arm for selling option premium, hypothetically, continuously (S4, 8 Nov
+-- 2026 backlog item, docs/AUDIT-2026-11-07-full-system-review.md section 5/6: "every live
+-- strategy only buys... the team's own VRP study tested [selling volatility] directly (8
+-- structures, 33 real sessions) and found 0 survived -- mainly from giving up the overnight
+-- premium"). That one-off study's exact structure list and pricing/resolution rule are NOT
+-- found anywhere else in this repository (checked: `git log --all -S` for "VRP", "33
+-- sessions", "8 structures" and "volatility risk premium" across every branch matches only
+-- the audit document itself and the status file copied from it -- no commit, module, test or
+-- research note ever built or ran it). `tbot.research.vrp_shadow` states this plainly and
+-- reconstructs eight STANDARD short-premium structures by name rather than inventing a
+-- replica of an unfound original; see that module's own docstring for exactly which eight and
+-- why. NOT CLAIMED: any edge -- the prior study (as described) found 0 of 8 worked, and this
+-- arm exists to keep measuring the same hypothesis forward, not to act on it.
+--
+-- NOT a sibling of `shadow_prediction` -- there is no per-candidate prediction here to join
+-- against; a structure is not any proposer's candidate, it is built independently off the
+-- cycle's own chain snapshot. The shape instead extends `shadow_arm_session` immediately
+-- above: ONE independent observation per STRUCTURE per SESSION, so the natural key is
+-- `(market_date, structure)` -- the primary key is the idempotency guard that a restart, or a
+-- loop that ticks this cycle hundreds of times, opens the structure once, not once per tick.
+-- Unlike `shadow_arm_session`, a row here is touched on EVERY cycle it is open, not written
+-- once: the legs are fixed at `opened_at` and never rewritten after that (so a later cycle's
+-- differently-selected strikes can never overwrite what was actually opened), while
+-- `last_debit_to_close`/`last_mtm_pnl`/`last_priced_at` are updated every cycle the structure
+-- stays open, continuously marking the hypothetical position to the live book exactly as the
+-- cycle that opened it saw it. `resolved`/`resolution`/`realized_*` are written exactly once,
+-- at this session's own flatten cutoff (the same same-day-only constraint every live strategy
+-- here already has -- never held overnight -- which is the literal mechanism the prior study
+-- attributed its own result to) or `UNRESOLVABLE` when a leg's contract can no longer be
+-- priced at all before that cutoff arrives.
+--
+-- Every price is pessimistic by construction, like the paper simulator: opening a SELL leg is
+-- priced at that leg's own `bid` (the worst a seller crossing the spread would receive) and a
+-- BUY leg at its own `ask`; closing reverses both. Unknown is not zero: `credit_received`,
+-- `last_debit_to_close`, `last_mtm_pnl`, `realized_debit_to_close` and `realized_pnl` are NULL
+-- whenever a leg cannot be priced that cycle, never a fabricated number, and `resolution`
+-- names `UNRESOLVABLE` rather than guessing a result. `legs` is a JSON array of
+-- `{occ_symbol, right, strike, action}`, one entry per leg, written once at open and read back
+-- (never re-derived) by every later cycle's repricing. `pricing_basis` names the one function
+-- version that produced every dollar figure in the row, so a later change to the pricing
+-- convention never retroactively relabels an old row's numbers.
+--
+-- WRITE-ONLY INFRASTRUCTURE as of 8 Nov 2026: nothing reads this table into any decision, and
+-- nothing it computes can ever build an `OrderIntent` or reach a real or paper order --
+-- `tbot.research.vrp_shadow` imports no part of `tbot.engine`/`tbot.risk`/`tbot.broker`/
+-- `tbot.capital`/`tbot.money`/`tbot.app`/any proposer, enforced by
+-- `tests/test_vrp_shadow_cannot_reach_the_live_desk.py`. Local disk only, like every sibling
+-- table above it; not on the Postgres mirror list.
+CREATE TABLE IF NOT EXISTS vrp_shadow_structure (
+    market_date             TEXT NOT NULL,        -- Eastern trading date of the session
+    structure               TEXT NOT NULL,        -- short_straddle | short_strangle_16d | ...
+    expiry                  TEXT NOT NULL,        -- the expiry chosen when opened, YYYY-MM-DD
+    dte_at_open             INTEGER NOT NULL,
+    opened_at               TEXT NOT NULL,        -- UTC ISO, the cycle that first built this
+    spot_at_open            REAL NOT NULL,
+    legs                    TEXT NOT NULL,         -- JSON [{occ_symbol, right, strike, action}]
+    credit_received         REAL,                  -- dollars, pessimistic open; NULL = unpriceable
+    pricing_basis           TEXT NOT NULL,         -- which formula priced every figure in this row
+    last_priced_at          TEXT,                  -- UTC ISO of the most recent mark
+    last_debit_to_close     REAL,                   -- dollars to close right now; NULL = unpriceable
+    last_mtm_pnl            REAL,                   -- credit_received - last_debit_to_close
+    resolved                INTEGER NOT NULL DEFAULT 0,
+    resolved_at             TEXT,
+    resolution              TEXT,                   -- FLATTEN | UNRESOLVABLE
+    realized_debit_to_close REAL,
+    realized_pnl            REAL,
+    recorded_at             TEXT NOT NULL,          -- this row's own last write time
+    PRIMARY KEY (market_date, structure)
+);
+CREATE INDEX IF NOT EXISTS ix_vrp_shadow_structure_resolved
+    ON vrp_shadow_structure(resolved, market_date);
 
 -- ----------------------------------------------------- exits v2: trend shadow
 -- What the trend exit (`risk.exits.should_exit(trend=...)`) WOULD have sold,

@@ -82,6 +82,7 @@ def test_the_table_exists_with_every_column_the_writer_uses(conn):
         "od_close", "od_bars", "od_adx",
         "mr_rsi", "mr_rsi_prev", "mr_macd", "mr_signal", "mr_hist", "mr_hist_prev",
         "mr_hist_prev2", "mr_adx", "mr_move_pct", "mr_move_mult",
+        "ss_strength", "ss_bound", "ss_mean", "ss_sd", "ss_n", "ss_score",
         "volume", "open_interest", "recorded_at",
     }
     assert expected <= cols, f"missing columns: {expected - cols}"
@@ -106,7 +107,8 @@ def test_an_opening_drive_candidate_populates_od_and_leaves_mr_null(conn):
     assert row["od_bars"] == 14
     assert row["od_adx"] == pytest.approx(23.4)
     for col in ("mr_rsi", "mr_rsi_prev", "mr_macd", "mr_signal", "mr_hist",
-                "mr_hist_prev", "mr_hist_prev2", "mr_adx", "mr_move_pct", "mr_move_mult"):
+                "mr_hist_prev", "mr_hist_prev2", "mr_adx", "mr_move_pct", "mr_move_mult",
+                "ss_strength", "ss_bound", "ss_mean", "ss_sd", "ss_n", "ss_score"):
         assert row[col] is None, f"{col} should be NULL for an opening_drive row"
 
 
@@ -129,8 +131,49 @@ def test_a_macd_rsi_candidate_populates_mr_and_leaves_od_null(conn):
     assert row["mr_move_pct"] == pytest.approx(1.2)
     assert row["mr_move_mult"] == pytest.approx(2.1)
     for col in ("od_move", "od_session_open", "od_last", "od_macd_hist", "od_ema",
-                "od_rsi", "od_close", "od_bars", "od_adx"):
+                "od_rsi", "od_close", "od_bars", "od_adx",
+                "ss_strength", "ss_bound", "ss_mean", "ss_sd", "ss_n", "ss_score"):
         assert row[col] is None, f"{col} should be NULL for a macd_rsi row"
+
+
+def test_a_strategy_space_candidate_populates_ss_and_leaves_od_and_mr_null(conn):
+    meta = {
+        "strategy": "strategy_space",
+        "strategy_space": {"strategy_id": "S-RSI30M5", "side": "call", "tier": "underlying",
+                           "n": 60, "score": 1.4, "signal_key": "S-RSI30M5:call",
+                           "strength": 0.9, "bound": 0.15, "mean": 0.3, "sd": 0.2},
+    }
+    row = _candidate_row(conn, meta=meta)
+    assert row["ss_strength"] == pytest.approx(0.9)
+    assert row["ss_bound"] == pytest.approx(0.15)
+    assert row["ss_mean"] == pytest.approx(0.3)
+    assert row["ss_sd"] == pytest.approx(0.2)
+    assert row["ss_n"] == 60
+    assert row["ss_score"] == pytest.approx(1.4)
+    for col in ("od_move", "od_session_open", "od_last", "od_macd_hist", "od_ema",
+                "od_rsi", "od_close", "od_bars", "od_adx",
+                "mr_rsi", "mr_rsi_prev", "mr_macd", "mr_signal", "mr_hist",
+                "mr_hist_prev", "mr_hist_prev2", "mr_adx", "mr_move_pct", "mr_move_mult"):
+        assert row[col] is None, f"{col} should be NULL for a strategy_space row"
+
+
+def test_strategy_space_with_no_raw_reading_is_null_not_zero(conn):
+    """Data honesty (CLAUDE.md section 2): a strategy_space candidate whose evidence carried no
+    finite bound/mean/sd (e.g. an upstream reading that could not be computed) writes NULL, never
+    a fabricated 0.0 -- the same rule `_number` already enforces for every other column here."""
+    meta = {
+        "strategy": "strategy_space",
+        "strategy_space": {"strategy_id": "S-RSI30M5", "side": "call", "n": 60,
+                           "score": 1.4, "strength": None, "bound": None, "mean": None,
+                           "sd": None},
+    }
+    row = _candidate_row(conn, meta=meta)
+    assert row["ss_strength"] is None
+    assert row["ss_bound"] is None
+    assert row["ss_mean"] is None
+    assert row["ss_sd"] is None
+    assert row["ss_n"] == 60
+    assert row["ss_score"] == pytest.approx(1.4)
 
 
 def test_volume_and_open_interest_populate_for_every_signal(conn):
@@ -138,10 +181,11 @@ def test_volume_and_open_interest_populate_for_every_signal(conn):
     row = _candidate_row(conn, meta={"strategy": "signal_desk"}, quote=q)
     assert row["volume"] == pytest.approx(777.0)
     assert row["open_interest"] == pytest.approx(8888.0)
-    # No raw drive/macd_rsi reading -- neither sub-dict is in meta -- so both sides are NULL,
-    # not a fabricated zero.
+    # No raw drive/macd_rsi/strategy_space reading -- none of the three sub-dicts is in meta --
+    # so all three sides are NULL, not a fabricated zero.
     assert row["od_move"] is None
     assert row["mr_rsi"] is None
+    assert row["ss_strength"] is None
 
 
 def test_unknown_volume_or_open_interest_is_null_not_zero(conn):
@@ -154,13 +198,21 @@ def test_unknown_volume_or_open_interest_is_null_not_zero(conn):
 def test_decision_features_flattens_meta_directly():
     """Unit-level check of the flattening helper itself, independent of the DB round trip."""
     meta = {"drive": {"move": 0.01, "chart": {"rsi": 70.0}, "trend": {"adx": 30.0}},
-           "macd_rsi": {"rsi": 40.0}}
+           "macd_rsi": {"rsi": 40.0},
+           "strategy_space": {"strength": 0.8, "bound": 0.12, "mean": 0.25, "sd": 0.18,
+                              "n": 45, "score": 1.1}}
     q = _quote()
     out = _decision_features(meta, q)
     assert out["od_move"] == 0.01
     assert out["od_rsi"] == 70.0
     assert out["od_adx"] == 30.0
     assert out["mr_rsi"] == 40.0
+    assert out["ss_strength"] == 0.8
+    assert out["ss_bound"] == 0.12
+    assert out["ss_mean"] == 0.25
+    assert out["ss_sd"] == 0.18
+    assert out["ss_n"] == 45
+    assert out["ss_score"] == 1.1
     assert out["volume"] == q.volume
     assert out["open_interest"] == q.open_interest
 

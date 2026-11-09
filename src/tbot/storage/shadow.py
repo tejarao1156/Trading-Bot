@@ -61,6 +61,7 @@ __all__ = [
     "load_sizing_overlay",
     "normalise_prediction_timestamps",
     "pending_predictions",
+    "record_resolved_shadow_prediction",
     "record_shadow_candidate",
     "resolve_prediction",
     "rows_by_market_date",
@@ -497,6 +498,7 @@ _FEATURE_COLUMNS = (
     "od_close", "od_bars", "od_adx",
     "mr_rsi", "mr_rsi_prev", "mr_macd", "mr_signal", "mr_hist", "mr_hist_prev",
     "mr_hist_prev2", "mr_adx", "mr_move_pct", "mr_move_mult",
+    "ss_strength", "ss_bound", "ss_mean", "ss_sd", "ss_n", "ss_score",
     "volume", "open_interest",
 )
 """The ``shadow_decision_features`` columns :func:`_write_decision_features` writes, in the
@@ -799,6 +801,130 @@ def resolve_prediction(conn: sqlite3.Connection, prediction_id: int, *,
         return True
     except sqlite3.Error as exc:
         log.warning("shadow prediction %s not resolved: %s", prediction_id, exc)
+        return False
+
+
+_RESOLVED_INSERT_COLUMNS = (
+    "cycle_at", "market_date", "rank", "occ_symbol", "root", "right", "strike",
+    "expiry", "dte", "entry_price", "bid", "ask", "mid", "delta", "gamma",
+    "theta", "vega", "iv", "spot", "spot_source", "signal", "confidence",
+    "hold_hours", "risk_allowed", "refusing_rule", "quantity", "resolve_after",
+    "resolved", "resolution", "exit_at", "exit_price", "exit_source",
+    "pnl_dollars", "pnl_pct", "recorded_at",
+)
+"""Every column :func:`record_resolved_shadow_prediction` writes, in the exact order its
+``INSERT`` lists them -- the same self-checking pattern :data:`_FEATURE_COLUMNS` uses, so a
+column added to the schema and forgotten here fails loudly instead of silently staying NULL.
+``resolved`` is never bound: it is always the literal ``1``, built into the statement text by
+:func:`record_resolved_shadow_prediction` itself rather than passed as a parameter, so this row
+can never be observable at ``resolved = 0`` even for an instant."""
+
+
+def record_resolved_shadow_prediction(conn: sqlite3.Connection, *,
+                                      cycle_at: dt.datetime, market_date: dt.date,
+                                      rank: int, occ_symbol: str, root: str | None,
+                                      right: str, strike: float, expiry: dt.date,
+                                      dte: int | None, entry_price: float | None,
+                                      bid: float | None, ask: float | None,
+                                      mid: float | None, delta: float | None,
+                                      gamma: float | None, theta: float | None,
+                                      vega: float | None, iv: float | None,
+                                      spot: float | None, spot_source: str | None,
+                                      signal: str | None, confidence: float | None,
+                                      hold_hours: float | None, risk_allowed: bool,
+                                      refusing_rule: str | None, quantity: int,
+                                      resolve_after: dt.datetime,
+                                      exit_at: dt.datetime, exit_price: float | None,
+                                      exit_source: str | None,
+                                      pnl_dollars: float | None, pnl_pct: float | None,
+                                      resolution: str) -> bool:
+    """Write one prediction that is ALREADY CLOSED, ``resolved = 1`` from the very first instant
+    it exists on disk -- never written at ``resolved = 0`` and then updated.
+
+    Built for a strategy (``tbot.strategy_space``) whose own shadow book
+    (``tbot.strategy_space.shadow.ShadowBook``) simulates a DYNAMIC hold, cycle by cycle, against
+    the real exit ladder, and can close a trade anywhere from minutes to its hold ceiling -- the
+    opposite of the FIXED-HORIZON model every other signal uses here
+    (:func:`record_shadow_candidate` writes the open row, :func:`pending_predictions` finds it
+    due at exactly ``cycle_at + hold_hours``, and :func:`resolve_prediction` -- or
+    ``tbot.learning.shadow.resolve_due`` -- grades it against one snapshot taken at that instant).
+
+    Writing a strategy's own already-open dynamic trade into this table the fixed-horizon way
+    would race ``resolve_due``'s generic sweep (``WHERE resolved = 0 AND resolve_after <= now``):
+    if that sweep found the row before the dynamic book itself closed the trade, it would grade a
+    trade still being actively managed, with a contradictory fixed-horizon number, and the two
+    writers would then fight over the same row. This function avoids that race structurally rather
+    than by ordering or locking: it is called only once a trade's own ladder has ALREADY decided to
+    close it, and the single ``INSERT`` below bakes ``resolved = 1`` into the statement's literal
+    text (never a separate ``UPDATE`` after an initial ``resolved = 0`` row), so the row is never
+    observable, even for one query, in the state ``resolve_due`` watches for. ``resolve_after`` is
+    still written -- the column is ``NOT NULL`` -- but it no longer schedules anything: for a
+    dynamically-closed trade there was never a single instant this hold was due, so it is set to
+    ``exit_at``, the realised resolution instant, the same convention
+    ``tbot.learning.parameter_candidates._resolved_candidate_rows`` uses for its own
+    non-fixed-horizon rows (there, ``resolve_after`` is read back as the row's own ``resolved_at``).
+
+    ``ON CONFLICT(cycle_at, occ_symbol) DO NOTHING``, deliberately NOT the ``DO UPDATE`` pattern
+    :func:`record_shadow_candidate` uses: a resolved row is evidence, already final, and this
+    function's own contract is that it is never overwritten by a retry, a restart replaying the
+    same closed trade, or (should the natural key ever collide) a different signal's row. ``False``
+    on a conflict, the same as a database error -- the caller counts it as "not newly recorded" and
+    nothing else.
+
+    Every argument is typed exactly like :func:`record_shadow_candidate`'s own, because this
+    writes to the same columns; the difference is only that the five columns a dynamic close
+    ADDS (``exit_at``, ``exit_price``, ``exit_source``, ``pnl_dollars``, ``pnl_pct``) and
+    ``resolution`` are required here, up front, rather than supplied later by
+    :func:`resolve_prediction`. A field the caller genuinely does not have (CLAUDE.md section 2:
+    unknown is not zero) is passed as ``None``; this function invents nothing and only transcribes.
+
+    ``cycle_at``, ``resolve_after`` and ``exit_at`` must all be timezone-aware, the same rule
+    :func:`record_shadow_candidate` and :func:`resolve_prediction` each enforce on their own
+    stamps -- a naive datetime is an error, not a default-to-UTC (CLAUDE.md section 1). ``resolution``
+    must be ``WIN``, ``LOSS`` or ``UNKNOWN`` -- the three values this column has ever held -- or the
+    row is refused rather than silently stamped with whatever text was handed in. Every failure
+    mode here is logged and returns ``False``; this function never raises.
+    """
+    if cycle_at.tzinfo is None or resolve_after.tzinfo is None or exit_at.tzinfo is None:
+        log.warning("resolved shadow prediction %s not recorded: a naive timestamp "
+                    "(cycle_at=%s, resolve_after=%s, exit_at=%s) has no zone to place "
+                    "it in", occ_symbol, cycle_at.isoformat(), resolve_after.isoformat(),
+                    exit_at.isoformat())
+        return False
+    if resolution not in ("WIN", "LOSS", "UNKNOWN"):
+        log.warning("resolved shadow prediction %s not recorded: resolution %r is not "
+                    "WIN, LOSS or UNKNOWN", occ_symbol, resolution)
+        return False
+    cycle_at = cycle_at.astimezone(dt.UTC)
+    resolve_after = resolve_after.astimezone(dt.UTC)
+    exit_at = exit_at.astimezone(dt.UTC)
+    now = utcnow_iso()
+    values = (
+        cycle_at.isoformat(), market_date.isoformat(), rank, occ_symbol, root, right,
+        strike, expiry.isoformat(), dte, entry_price, bid, ask, mid, delta, gamma,
+        theta, vega, iv, spot, spot_source, signal, confidence, hold_hours,
+        int(bool(risk_allowed)), refusing_rule, quantity, resolve_after.isoformat(),
+        resolution, exit_at.isoformat(), exit_price, exit_source, pnl_dollars, pnl_pct,
+        now,
+    )
+    placeholders = ",".join(
+        "1" if column == "resolved" else "?" for column in _RESOLVED_INSERT_COLUMNS)
+    try:
+        with write_lock():
+            cur = conn.execute(
+                f"""INSERT INTO shadow_prediction ({",".join(_RESOLVED_INSERT_COLUMNS)})
+                   VALUES ({placeholders})
+                   ON CONFLICT(cycle_at, occ_symbol) DO NOTHING""",
+                values,
+            )
+        if cur.rowcount == 0:
+            log.info("resolved shadow prediction %s at %s not recorded: already on "
+                     "disk for this (cycle_at, occ_symbol)", occ_symbol,
+                     cycle_at.isoformat())
+            return False
+        return True
+    except sqlite3.Error as exc:
+        log.warning("resolved shadow prediction not recorded: %s", exc)
         return False
 
 

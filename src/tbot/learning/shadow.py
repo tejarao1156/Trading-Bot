@@ -321,19 +321,26 @@ def _sizing_overlay(q: OptionQuote, actual_quantity: int) -> dict[str, object]:
 
 
 def _decision_features(meta: dict, q: OptionQuote) -> dict[str, object]:
-    """Flatten ``intent.meta``'s ``drive``/``macd_rsi`` sub-dicts into
+    """Flatten ``intent.meta``'s ``drive``/``macd_rsi``/``strategy_space`` sub-dicts into
     :mod:`tbot.storage.shadow`'s flat ``shadow_decision_features`` column names
-    (RAW-FEATURE-CAPTURE, 7 Nov 2026).
+    (RAW-FEATURE-CAPTURE, 7 Nov 2026; ``ss_*`` added RAW-FEATURE-CAPTURE-SS, 8 Nov 2026).
 
-    Always returns a dict, even for a signal that is neither -- ``volume``/``open_interest``
-    are read for every candidate regardless of which proposer fired, and the ``od_*``/``mr_*``
-    keys are simply absent (``None``) rather than this function being skipped, so the one pair
-    every candidate quote carries is never lost to a signal this table does not yet describe.
+    Always returns a dict, even for a signal that is none of the three -- ``volume``/
+    ``open_interest`` are read for every candidate regardless of which proposer fired, and the
+    ``od_*``/``mr_*``/``ss_*`` keys are simply absent (``None``) rather than this function being
+    skipped, so the one pair every candidate quote carries is never lost to a signal this table
+    does not yet describe.
+
+    ``ss_*`` reads ``meta["strategy_space"]`` exactly as ``live._build_intent`` already builds
+    it (``strength`` from the firing ``Fire``, ``bound``/``mean``/``sd``/``n``/``score`` from the
+    ``SideEvidence`` that earned the pick) -- never re-derived, the same rule ``od_*``/``mr_*``
+    already follow.
     """
     drive = meta.get("drive") or {}
     chart = drive.get("chart") or {}
     trend = drive.get("trend") or {}
     mr = meta.get("macd_rsi") or {}
+    ss = meta.get("strategy_space") or {}
     return {
         "od_move": drive.get("move"),
         "od_session_open": drive.get("session_open"),
@@ -354,6 +361,12 @@ def _decision_features(meta: dict, q: OptionQuote) -> dict[str, object]:
         "mr_adx": mr.get("adx"),
         "mr_move_pct": mr.get("move_pct"),
         "mr_move_mult": mr.get("move_mult"),
+        "ss_strength": ss.get("strength"),
+        "ss_bound": ss.get("bound"),
+        "ss_mean": ss.get("mean"),
+        "ss_sd": ss.get("sd"),
+        "ss_n": ss.get("n"),
+        "ss_score": ss.get("score"),
         "volume": q.volume if q.volume_known else None,
         "open_interest": q.open_interest if q.open_interest_known else None,
     }

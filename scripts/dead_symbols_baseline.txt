@@ -299,6 +299,7 @@ tbot.research.option_book_replay:replay_round_trip
 tbot.research.option_book_replay:store_census
 tbot.research.strategy:StrategySpec.is_testable
 tbot.research.strategy:StrategySpec.params_hash
+tbot.research.vrp_shadow:leg_to_dict  # pending S4 (8 Nov 2026): the inverse of StructureLeg(**leg_to_dict(leg)), for a future JSON reader of vrp_shadow_structure's own `legs` column -- same unwired-future-reader status as load_structures below
 tbot.risk.portfolio:Book.friction_committed
 tbot.risk.portfolio:Book.friction_reserved
 tbot.risk.portfolio:Portfolio.fees_on
@@ -381,3 +382,4 @@ tbot.learning.parameter_tuner:register_measured_target  # pending TRADE-LEARNING
 tbot.learning.parameter_tuner:propose_nudge  # pending TRADE-LEARNING-LOOP: computes a bounded nudge for one strategy/key once >=20 independent trades exist and a measured-target method is registered; called only by record_proposal and by tests until register_measured_target has a real caller
 tbot.learning.parameter_tuner:record_proposal  # pending TRADE-LEARNING-LOOP: validates and stores a parameter_tuner proposal (strategy_parameter_proposal table, see scripts/dead_tables_baseline.txt); no caller because nothing invokes propose_nudge on a schedule yet -- the scheduled caller is a separate, later build (Phase 3)
 tbot.storage.shadow:load_sizing_overlay  # pending VOL-SIZING-OVERLAY (8 Nov 2026, docs/AUDIT-2026-11-07-full-system-review.md): reads the shadow_sizing_overlay table _write_sizing_overlay populates every cycle; this is write-only measurement infrastructure as of this commit (same pattern as load_decision_features was before its own display reader existed) -- no dashboard or analysis reader has been built yet, so nothing calls it
+tbot.storage.vrp_shadow:load_structures  # pending S4 (8 Nov 2026): reads vrp_shadow_structure, which _run_vrp_shadow populates every cycle; own docstring states plainly "not wired into any dashboard or decision yet -- a plain reader for a future one", the same write-only-infrastructure status load_sizing_overlay is in above

@@ -1431,7 +1431,17 @@ class StrategySpaceRuntime:
             "realised": vr.realised, "premium": vr.premium}
         info = {"strategy_id": fire.strategy_id, "side": fire.side,
                 "bar_end": _iso(fire.bar_end), "tier": getattr(evidence, "tier", None),
-                "n": getattr(evidence, "n", None), "score": score, "signal_key": key}
+                "n": getattr(evidence, "n", None), "score": score, "signal_key": key,
+                # RAW-FEATURE-CAPTURE-SS, 8 Nov 2026: the raw reading behind this pick, for the
+                # learning loop's own flattener (`tbot.learning.shadow._decision_features`) to
+                # record as its own sibling table's ss_* columns -- never re-derived here, read
+                # straight off the same `fire`/`evidence` this function already has. `n`/`score`
+                # above already supply the raw `SideEvidence` fields that flattener reads for
+                # its own ss_n/ss_score; only `strength`/`bound`/`mean`/`sd` are new in this dict.
+                "strength": _finite(getattr(fire, "strength", None)),
+                "bound": _finite(getattr(evidence, "bound", None)),
+                "mean": _finite(getattr(evidence, "mean", None)),
+                "sd": _finite(getattr(evidence, "sd", None))}
         intent = OrderIntent(
             legs=[Leg(quote=quote, side=Side.BUY)],
             quantity=qty,

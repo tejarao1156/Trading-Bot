@@ -762,6 +762,12 @@ def test_the_intent_had_no_strategy_space_tag(tmp_path):
     assert info["tier"] == "underlying" and info["n"] == 60
     assert info["bar_end"] == bar_end.isoformat()
     assert info["score"] > 0.0 and meta["factors"] == {"strategy_space": info["score"]}
+    # RAW-FEATURE-CAPTURE-SS, 8 Nov 2026: the raw Fire/SideEvidence reading this pick was earned
+    # by, for tbot.learning.shadow._decision_features to flatten into shadow_decision_features'
+    # ss_* columns -- read straight off `fire`/`evidence`, never re-derived.
+    assert info["strength"] == pytest.approx(1.0), "rig.fire()'s default Fire.strength"
+    assert isinstance(info["bound"], float) and isinstance(info["mean"], float) \
+        and isinstance(info["sd"], float), "SideEvidence's own bound/mean/sd must survive, not just score/n"
     assert meta["confidence"] == pytest.approx(0.55) and meta["confidence"] <= \
         ctx.result.level.confidence_ceiling
     assert intent.legs[0].quote.right == "C" and intent.quantity == 1
