@@ -16,7 +16,6 @@ from tbot.storage.manual_close import (
     insert_request,
     load_requests,
     mark_applied,
-    mark_resolved,
     pending_by_symbol,
     table_present,
 )
@@ -95,13 +94,6 @@ def test_an_unresolved_fill_leaves_the_price_unknown_not_zero(tmp_path):
     assert stored.status == "applied"
     assert stored.applied_price is None
     assert stored.fill_id is None
-
-
-def test_mark_resolved_refuses_applied_as_a_terminal_status(tmp_path):
-    conn = _ledger(tmp_path)
-    row = insert_request(conn, occ_symbol=OCC, requested_at=NOW)
-    with pytest.raises(ValueError):
-        mark_resolved(conn, request_id=row.id, status="applied", at=NOW)
 
 
 def test_find_closing_fill_reads_only_sell_fills_at_or_after_since(tmp_path):

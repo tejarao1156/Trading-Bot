@@ -46,7 +46,6 @@ __all__ = [
     "insert_request",
     "load_requests",
     "mark_applied",
-    "mark_resolved",
     "pending_by_symbol",
     "table_present",
 ]
@@ -234,14 +233,3 @@ def find_closing_fill(conn: sqlite3.Connection, *, occ_symbol: str,
     return None
 
 
-def mark_resolved(conn: sqlite3.Connection, *, request_id: int, status: str,
-                  at: dt.datetime) -> bool:
-    """Resolve one ``pending`` row as ``cancelled`` or ``expired`` (no price to record)."""
-    if status not in ("cancelled", "expired"):
-        raise ValueError(f"not a terminal non-applied status: {status!r}")
-    if at.tzinfo is None:
-        raise ValueError("at must be timezone-aware")
-    cur = conn.execute(
-        "UPDATE manual_close_request SET status=?, applied_at=? WHERE id=? AND status='pending'",
-        (status, at.astimezone(dt.UTC).isoformat(), request_id))
-    return cur.rowcount > 0

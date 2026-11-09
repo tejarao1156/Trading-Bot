@@ -192,6 +192,9 @@ tbot.money:load_live_credentials  # RM-A, as above -- called from app.py by RM-H
 tbot.money:money_mode  # RM-A, as above -- read once at app.py import by RM-H (design section 2.2); T3 in RM-J then guards that it stays the only call site
 tbot.money:sessions_seen  # RM-A, as above -- called from app.py by RM-H to feed first_sessions_clamp (design section 4.4)
 tbot.ops.health:SourceRegistry.dead
+tbot.ops.manual_close:Refused  # operator CLI `python -m tbot.ops.manual_close`: raised and caught inside the command's own main, like tbot.capital:Refused
+tbot.ops.manual_close:effective_config  # operator CLI `python -m tbot.ops.manual_close`: composes the bot's configuration for the command, like tbot.capital:effective_config
+tbot.ops.manual_close:main  # operator CLI `python -m tbot.ops.manual_close` (OPERATOR-MANUAL-CLOSE): the `__main__` entry, like tbot.capital:main
 tbot.research.backtest:BacktestResult
 tbot.research.backtest:Backtester
 tbot.research.backtest:LookAheadError
@@ -319,6 +322,8 @@ tbot.storage.exit_shadow:count_resolved_exit_shadows  # pending G-C: EXV-2 stora
 tbot.storage.kronos_log:KronosLog  # KRONOS-SHADOW: the watcher's own JSON-lines record; written only by the (unwired) KronosWatcher -- docs/kronos-shadow.md
 tbot.storage.kronos_log:clean_symbol  # KRONOS-SHADOW: same unwired-watcher chain -- docs/kronos-shadow.md
 tbot.storage.kronos_log:json_safe  # KRONOS-SHADOW: same unwired-watcher chain -- docs/kronos-shadow.md
+tbot.storage.manual_close:AlreadyPending  # operator CLI `python -m tbot.ops.manual_close`: raised by insert_request, caught by the command
+tbot.storage.manual_close:insert_request  # operator CLI `python -m tbot.ops.manual_close`: the only writer of manual_close_request, deliberately not reachable from tbot.app (the dashboard stays read-only, CLAUDE.md section 7)
 tbot.storage.option_book:book_files
 tbot.storage.option_book:column_coverage
 tbot.storage.promotion:PromotionRecord  # RM-B (DESIGN-real-money-switch.md section 6.2): promotion.py's storage row, built ahead of RM-H, which persists a verdict per (market_date, path, fingerprint) at boot and on the first cycle of each Eastern market date
