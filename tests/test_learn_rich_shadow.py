@@ -770,6 +770,17 @@ KNOWN_READERS = {
         "does not read shadow_prediction at all -- the one match is a module-docstring "
         "mention (candidate_verdict grades strategy_parameter_candidate's own resolved rows, "
         "completely apart from shadow_prediction), not a query"),
+    "src/tbot/llm/jev_trade_inputs.py": (
+        "the trade-advisory sidecar's own read-only door (TRADE-ADVISORY, 8 Nov 2026): "
+        "filters on rank = 1 AND signal IN KNOWN_STRATEGIES (the exact four real-proposer "
+        "tags, mirroring tier_promotion.STRATEGY_TAGS), so RICH_LIFTED_SIGNAL "
+        "('opening_drive_rich_lifted') and the arm rows carry a different signal string "
+        "and never match -- excluded by the same exact-tag construction tier_promotion.py "
+        "already uses, never re-decided here"),
+    "src/tbot/llm/shadow.py": (
+        "does not read shadow_prediction directly -- the one match is a module-docstring "
+        "mention of the table jev_trade_inputs.py actually queries (JevTradeDoor, listed "
+        "above); shadow.py's own send/log step takes that reader's already-filtered rows"),
 }
 
 

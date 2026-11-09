@@ -25,6 +25,15 @@ What one pass does, in order, and what each step refuses to do:
 6. **Grade.** Every answered, ungraded view, in code, from recorded prices.
 7. **The board and the heartbeat.** Written atomically at the end of every pass.
 
+Also, inside the same ``ARMED`` branch as step 5, a trade-advisory step
+(``_ask_trade_advisory``, TRADE-ADVISORY, 8 Nov 2026) asks Jev's opinion of the
+newest un-opined candidate each real proposer (opening drive, MACD/RSI,
+strategy space, long term) already produced that cycle, from the ledger's own
+``shadow_prediction`` table (:mod:`tbot.llm.jev_trade_inputs`). Logged only, to
+its own board (:mod:`tbot.llm.jev_trade_board`), read by nothing on the
+trading path: see that module's docstring for the full design and the
+honest statement of what it does not (and cannot) guarantee about timing.
+
 Every send goes through ``DecisionClient`` and so through ``LiveGate`` (hours
 window, plan, pinned id and price, per-host breaker, reservation under the
 $0.10 day ceiling, kill file, owner check). There is no second path to a socket
@@ -61,12 +70,12 @@ from typing import TYPE_CHECKING
 
 from tbot.agents.schemas import YesNo
 from tbot.compute.timeto import market_date as market_date_of
-from tbot.llm import council_client, hours, param_council_board
+from tbot.llm import council_client, hours, jev_trade_board, jev_trade_view, param_council_board
 from tbot.llm.breaker import HostBreaker
 from tbot.llm.budget import LlmSettings, compute_plan, model_enabled
 from tbot.llm.catalog import ModelCatalog
 from tbot.llm.client import extract_json, redact
-from tbot.llm.decision import DecisionClient
+from tbot.llm.decision import DecisionClient, DecisionStatus
 from tbot.llm.gate import Disposition, LiveGate, SettleInfo, resolve_shadow_key
 from tbot.llm.hours import Phase
 from tbot.llm.jev_board import BOARD_FILENAME, write_atomic, write_board
@@ -83,6 +92,7 @@ from tbot.llm.jev_inputs import (
     tape_for,
 )
 from tbot.llm.jev_store import JevStore, StoreBusy, parse_et
+from tbot.llm.jev_trade_inputs import JevTradeDoor
 from tbot.llm.jev_view import (
     JEV_MODEL_ID,
     Kind,
@@ -116,6 +126,7 @@ __all__ = [
     "PREOPEN_ASK_FROM",
     "PREOPEN_TOP_N",
     "STORE_FILENAME",
+    "TRADE_ASKS_PER_PASS",
     "PassReport",
     "Shadow",
     "SidecarLock",
@@ -144,6 +155,13 @@ SESSION_STORY_MAX_AGE_MIN = 120
 ASKS_PER_PASS = 4
 """A pass sends at most this many requests, so one slow provider cannot starve the
 heartbeat: the board is rewritten after every answer and at the end of the pass."""
+
+TRADE_ASKS_PER_PASS = 4
+"""The trade-advisory step's own budget per pass (TRADE-ADVISORY, 8 Nov 2026): at
+most one new candidate per known strategy (``tbot.llm.jev_trade_inputs.
+KNOWN_STRATEGIES`` has four members), so a pass with several fresh candidates still
+cannot grow unbounded. Separate from ``ASKS_PER_PASS`` -- the news/drive budget --
+because this step runs after, and independently of, that one."""
 
 DRIVE_MAX_ORDINAL = 8
 """The most views asked for one date; ``opening_drive_max_fires_per_day`` is 8."""
@@ -337,6 +355,7 @@ class Shadow:
                  refire_gap_min: float = 30.0) -> None:
         self.data_dir = Path(data_dir)
         self.board_path = self.data_dir / BOARD_FILENAME
+        self.trade_board_path = self.data_dir / jev_trade_board.BOARD_FILENAME
         self.drive_log_path = self.data_dir / DRIVE_LOG_FILENAME
         self.kill_path = self.data_dir / KILL_FILENAME
         self.ledger = Ledger(ledger_path)
@@ -366,6 +385,9 @@ class Shadow:
         self.council_door = ProposalDoor(ledger_path)
         self._council_quota_ledger_inst: QuotaLedger | None = None
         self._council_egress: council_client.Egress | None = None
+        # TRADE-ADVISORY, 8 Nov 2026: reads the SAME trading ledger through its own
+        # read-only door, exactly the pattern `council_door` above already uses.
+        self.trade_door = JevTradeDoor(ledger_path)
 
     # ------------------------------------------------------------- lifecycle
     def start(self) -> str:
@@ -452,6 +474,7 @@ class Shadow:
                 self._write_plan(settings, session, now)
             if state == "ARMED" and session is not None and self.client is not None:
                 drive = self._asks(report, settings, session, day, now)
+                self._ask_trade_advisory(report, now)
             elif session is not None:
                 drive = read_drive_log(self.drive_log_path, day)
             self._grade(report, now)
@@ -682,6 +705,78 @@ class Shadow:
                               served_model=outcome.served_model)
             report.missed += 1
         return True
+
+    # ------------------------------------------------------------ trade advisory
+    def _ask_trade_advisory(self, report: PassReport, now: dt.datetime) -> None:
+        """Jev's opinion of the newest un-opined candidate from each real
+        proposer (TRADE-ADVISORY, 8 Nov 2026 -- see
+        :mod:`tbot.llm.jev_trade_inputs`'s docstring for the operator's own
+        words). **Logged only: nothing here can delay, block or alter a real
+        order.** The only thing this can ever change is the trade-advisory
+        board (:mod:`tbot.llm.jev_trade_board`), read by nothing on the
+        trading path (``tests/
+        test_jev_trade_advisory_cannot_reach_the_live_desk.py``).
+
+        A read failure, a parse failure or no credential leaves the real
+        proposer's own cycle completely untouched and simply means nothing is
+        logged this pass -- never a retry loop, never a wait, never an
+        exception (mirrors every other step in this pass: a failing stage is
+        recorded on ``report`` and the loop goes on).
+        """
+        if self.client is None or not self.key or self.store is None:
+            return
+        try:
+            prior = jev_trade_board.read_board(self.trade_board_path) or []
+        except Exception:
+            prior = []
+        seen = {e.get("subject") for e in prior if isinstance(e, dict)}
+        rows = self.trade_door.candidates(as_of=now, limit=50)
+        if isinstance(rows, Unreadable):
+            report.errors.append(f"trade advisory: {rows.reason}")
+            return
+        entries = list(prior)
+        asked = 0
+        for row in rows:
+            if asked >= TRADE_ASKS_PER_PASS:
+                break
+            subject = jev_trade_view.subject_for(row.strategy, row.occ_symbol, row.cycle_at)
+            if subject in seen:
+                continue
+            candidate = jev_trade_view.TradeCandidateIn(
+                strategy=row.strategy, right=row.right, dte=row.dte,
+                confidence_pct=jev_trade_view.confidence_pct_for(row.confidence),
+                moneyness_bp=jev_trade_view.moneyness_bp_for(row.right, row.strike, row.spot))
+            state = jev_trade_view.build_state(candidate)
+            request = jev_trade_view.build_request(subject, state)
+            reply = self.client.send(request)
+            # The extraction happens HERE, by name, because this file (its own name
+            # starts with "shadow") is the one place besides tbot.llm.decision itself
+            # that `tests/test_llm_decision_client.py` allows to read a model answer's
+            # `choice`/`claimed_confidence` by name; jev_trade_board.entry_for takes
+            # only the plain values that extraction produces.
+            answered = reply.status is DecisionStatus.ANSWERED
+            verdict = reply.answers.get(jev_trade_view.VERDICT_KEY) if answered else None
+            conviction = (reply.answers.get(jev_trade_view.CONVICTION_KEY)
+                         if answered else None)
+            entries.append(jev_trade_board.entry_for(
+                subject=subject, strategy=row.strategy, occ_symbol=row.occ_symbol,
+                right=row.right, dte=row.dte, cycle_at=row.cycle_at,
+                status=reply.status.value,
+                review=reply.review.value if reply.review is not None else None,
+                verdict_choice=verdict.choice if verdict is not None else None,
+                verdict_confidence=verdict.claimed_confidence if verdict is not None else None,
+                conviction_choice=conviction.choice if conviction is not None else None,
+                conviction_confidence=(conviction.claimed_confidence
+                                       if conviction is not None else None),
+                asked_at=now))
+            seen.add(subject)
+            asked += 1
+        if asked == 0:
+            return                               # nothing new; the board is unchanged
+        try:
+            jev_trade_board.write_board(self.trade_board_path, entries, now=now)
+        except Exception as exc:
+            report.errors.append(f"trade advisory board not written: {type(exc).__name__}")
 
     # ----------------------------------------------------------------- grade
     def _grade(self, report: PassReport, now: dt.datetime) -> None:
