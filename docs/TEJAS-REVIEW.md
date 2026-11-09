@@ -146,6 +146,46 @@ So the order is:
 4. Only after that do you give me the specific models you want in
    `.env`. Nothing before that point needs anything from you.
 
+## Backlog added 9 Nov 2026, confirmed by you, building now
+
+Eight items you gave me late on 8/9 Nov, confirmed one by one. Each row:
+what you asked, what we landed on, status.
+
+| # | What you asked | What we landed on | Status |
+|---|---|---|---|
+| 1 | Before market opens: send prior trades to the council, get a real tweak out of it tonight | Checked the real numbers. Nothing can tweak tonight -- not a floor problem, a data problem: even `opening_drive` (24 trades, above any floor) has zero winning trades with a readable raw feature to compute from. This does not change once item 2 ships. | Answered, not buildable tonight -- explained, not worked around |
+| 2 | Shadow auto-promotion: end of day (not real-time), don't wait on 20-30 trades | End of day, confirmed. Floor: **5 trades** for shadow only (your own confirmed choice) -- a sane minimum, not zero, far below the original 20. Paper is untouched -- still needs your yes via pop-up regardless of trade count. | Building now |
+| 3 | Every day, end of day: per strategy, council reviews why it traded or didn't, compares against GEX/that day's data, says what's wrong, improves. Track token spend, keep it low | Confirmed as asked | Building now |
+| 4 | Store everything day-to-day going forward -- trades + parameters in the UI, GEX and whatever else, every ~30s or however often makes sense, so it's reusable later | Confirmed as asked | Building now |
+| 5 | Paper: pop-up, yes/no, with reasoning. Shadow: automatic. Keep sending to the council even under the floor, just don't auto-act below it | Confirmed as asked, already how it's designed | No new build needed |
+| 6 | Panel size for the per-trade advisory check | **3-4 models** (revised down from your earlier "5 or 6") | Building now |
+| 7 | Two more debate angles: why so few/no trades, how to enhance given that | Confirmed as asked | Folding into Council-Q (building) or as its own follow-up right after it lands |
+| 8 | Detailed research write-up of everything discussed tonight, due tomorrow morning | Confirmed | Starting now |
+
+Also asked and done tonight: validated the Jev per-trade advisory feature
+for real (not mocked) -- a genuine network call, a genuine answer, see the
+chat log.
+
+**Real finding from validating the council the same way**: 8 different
+real free models, 0 usable answers (a mix of 404s, 429s, and 200-OK-but-
+empty). Not a bug -- the code degraded exactly as designed
+(`INSUFFICIENT_PANEL`, no crash, no fabricated answer) -- but it confirms
+the free tier is genuinely unreliable for this task right now, with real
+numbers, not an assumption.
+
+**Your fix: 3 real, low-cost paid models**, each individually validated
+tonight against the real API with the real key before being accepted:
+`deepseek/deepseek-v4.1-flash-1017`, `z-ai/glm-5.3-flash` (you named the
+`:batch` variant, which turned out API-incompatible -- 404, "cannot be
+used with the chat/completions endpoint" -- swapped for the plain
+version, confirmed working), `minimax/minimax-m3.1-flash`. A 4th
+candidate (`qwen/qwen3.8-omni-flash`) worked but needed a reasoning-
+disable workaround to avoid a 7.6x cost blowup from hidden reasoning
+tokens; you said 3 is enough, so it's dropped. Being wired into the
+council now with real cost tracking (today it assumes every panel call
+is free) and a real spend ceiling, computed from each model's actual
+confirmed pricing, not a guess.
+
 ## What this file is not
 
 This is not the full project status (that is
