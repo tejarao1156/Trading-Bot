@@ -11,10 +11,15 @@ import pytest
 
 from tbot.llm.daily_review_inputs import (
     UNREADABLE_FIRES,
+    ClosedTradeNote,
+    GexSeriesNote,
+    MarketDetailSummary,
     ReviewInputsDoor,
+    ShadowFireNote,
     gex_regime_of,
     long_term_fires_on,
     macd_rsi_fires_on,
+    market_detail_summary,
     move_bucket_of,
     opening_drive_fires_on,
     strategy_space_fires_on,
@@ -23,6 +28,39 @@ from tbot.llm.daily_review_inputs import (
 from tbot.llm.jev_inputs import Unreadable
 
 DAY = dt.date(2026, 11, 9)
+
+
+def _insert_postmortem(path, *, strategy: str, occ_symbol: str, opened_at: str,
+                       market_date: str = "2026-11-09", net: float = 100.0,
+                       status: str = "complete"):
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            "INSERT INTO trade_postmortem (trip_key, method_version, entry_order_id, "
+            "exit_order_id, occ_symbol, quantity, venue, strategy, market_date, opened_at, "
+            "closed_at, status, net, move_usd, volatility_usd, decay_usd, spread_usd, "
+            "venue_fill_usd, unexplained_usd, computed_at) VALUES "
+            "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (f"trip-{occ_symbol}", "pm1", "e1", "x1", occ_symbol, 1, "webull", strategy,
+             market_date, opened_at, opened_at, status, net, net, 0.0, 0.0, 0.0, 0.0, 0.0,
+             opened_at))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _insert_shadow_features(path, *, cycle_at: str, occ_symbol: str, signal: str,
+                            market_date: str = "2026-11-09", **cols):
+    conn = sqlite3.connect(path)
+    try:
+        names = ["cycle_at", "occ_symbol", "signal", "market_date", "recorded_at", *cols]
+        placeholders = ",".join("?" for _ in names)
+        conn.execute(
+            f"INSERT INTO shadow_decision_features ({','.join(names)}) VALUES ({placeholders})",
+            (cycle_at, occ_symbol, signal, market_date, cycle_at, *cols.values()))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _ledger(tmp_path):
@@ -205,3 +243,158 @@ def test_trades_today_for_dispatches_to_the_right_strategys_reader(tmp_path):
 def test_trades_today_for_an_unknown_strategy_raises():
     with pytest.raises(KeyError):
         trades_today_for("not_a_real_strategy", "/tmp/doesnotmatter", DAY)
+
+
+# -------------------------------------------------------------------- gex_series
+def test_gex_series_reads_open_high_low_close_and_zero_gamma(tmp_path):
+    path = _ledger(tmp_path)
+    _insert_gex(path, snapshot_ts="2026-11-09T14:30:00+00:00", total_gex=-1000.0)
+    _insert_gex(path, snapshot_ts="2026-11-09T18:00:00+00:00", total_gex=5000.0)
+    _insert_gex(path, snapshot_ts="2026-11-09T20:55:00+00:00", total_gex=2000.0)
+    note = ReviewInputsDoor(path).gex_series(DAY)
+    assert isinstance(note, GexSeriesNote)
+    assert note.open_total_gex == -1000.0
+    assert note.close_total_gex == 2000.0
+    assert note.high_total_gex == 5000.0
+    assert note.low_total_gex == -1000.0
+    assert note.rows_today == 3
+
+
+def test_gex_series_is_unreadable_with_no_rows_today(tmp_path):
+    path = _ledger(tmp_path)
+    note = ReviewInputsDoor(path).gex_series(DAY)
+    assert isinstance(note, Unreadable)
+
+
+# ----------------------------------------------------------------- closed_trades
+def test_closed_trades_reads_the_days_postmortem_rows_for_one_strategy(tmp_path):
+    path = _ledger(tmp_path)
+    _insert_postmortem(path, strategy="long_term", occ_symbol="TSLA261127C00380000",
+                       opened_at="2026-11-09T14:00:00+00:00", net=224.86)
+    _insert_postmortem(path, strategy="opening_drive", occ_symbol="TSLA261106C00390000",
+                       opened_at="2026-11-09T09:05:00+00:00", net=-50.0)
+    trades = ReviewInputsDoor(path).closed_trades(DAY, "long_term")
+    assert isinstance(trades, list) and len(trades) == 1
+    assert isinstance(trades[0], ClosedTradeNote)
+    assert trades[0].occ_symbol == "TSLA261127C00380000"
+    assert trades[0].net == 224.86
+
+
+def test_closed_trades_on_a_day_with_none_is_an_empty_list_not_unreadable(tmp_path):
+    path = _ledger(tmp_path)
+    trades = ReviewInputsDoor(path).closed_trades(DAY, "long_term")
+    assert trades == []
+
+
+def test_closed_trades_joins_the_entry_feature_reading_for_a_mapped_strategy(tmp_path):
+    path = _ledger(tmp_path)
+    _insert_postmortem(path, strategy="opening_drive", occ_symbol="TSLA261106C00390000",
+                       opened_at="2026-11-09T09:05:00+00:00")
+    _insert_shadow_features(path, cycle_at="2026-11-09T09:00:00+00:00",
+                           occ_symbol="TSLA261106C00390000", signal="opening_drive",
+                           od_move=0.015, od_rsi=60.0, od_adx=18.0, od_macd_hist=-0.05)
+    # a LATER reading (after the trade opened) must never be picked
+    _insert_shadow_features(path, cycle_at="2026-11-09T09:10:00+00:00",
+                           occ_symbol="TSLA261106C00390000", signal="opening_drive",
+                           od_move=0.9, od_rsi=1.0, od_adx=1.0, od_macd_hist=1.0)
+    trades = ReviewInputsDoor(path).closed_trades(DAY, "opening_drive")
+    assert len(trades) == 1
+    features = dict(trades[0].entry_features)
+    assert features == {"od_move": 0.015, "od_rsi": 60.0, "od_adx": 18.0, "od_macd_hist": -0.05}
+
+
+def test_closed_trades_has_no_entry_features_for_an_unmapped_strategy(tmp_path):
+    path = _ledger(tmp_path)
+    _insert_postmortem(path, strategy="long_term", occ_symbol="TSLA261127C00380000",
+                       opened_at="2026-11-09T14:00:00+00:00")
+    trades = ReviewInputsDoor(path).closed_trades(DAY, "long_term")
+    assert trades[0].entry_features == ()
+
+
+def test_closed_trades_has_no_entry_features_when_no_matching_row_exists(tmp_path):
+    path = _ledger(tmp_path)
+    _insert_postmortem(path, strategy="opening_drive", occ_symbol="TSLA261106C00390000",
+                       opened_at="2026-11-09T09:05:00+00:00")
+    trades = ReviewInputsDoor(path).closed_trades(DAY, "opening_drive")
+    assert trades[0].entry_features == ()
+
+
+# ------------------------------------------------------------------ shadow_fires
+def test_shadow_fires_returns_rows_not_just_counts(tmp_path):
+    path = _ledger(tmp_path)
+    _insert_shadow_prediction(path, cycle_at="2026-11-09T14:31:00+00:00",
+                              market_date="2026-11-09", signal="macd_rsi",
+                              risk_allowed=0, refusing_rule="R6")
+    fires = ReviewInputsDoor(path).shadow_fires(DAY, "macd_rsi")
+    assert len(fires) == 1
+    assert isinstance(fires[0], ShadowFireNote)
+    assert fires[0].refusing_rule == "R6"
+    assert fires[0].right == "C"
+
+
+def test_shadow_fires_raises_for_strategy_space(tmp_path):
+    path = _ledger(tmp_path)
+    with pytest.raises(KeyError):
+        ReviewInputsDoor(path).shadow_fires(DAY, "strategy_space")
+
+
+# ------------------------------------------------------------ market_detail_summary
+def test_market_detail_summary_reads_the_last_rows_top_strikes_and_flow(tmp_path):
+    root = tmp_path / "market_detail"
+    root.mkdir()
+    row = {
+        "key": "k1", "snapshot_ts": "2026-11-09T20:00:00+00:00", "source": "webull_chain",
+        "spot": 361.7, "market_date": "2026-11-09", "gex_band": 0.08,
+        "gex_by_strike": [{"strike": 360.0, "call": 500.0, "put": -200.0, "net": 300.0},
+                          {"strike": 365.0, "call": 100.0, "put": -900.0, "net": -800.0}],
+        "flow_kind": "cumulative",
+        "flow_top": [{"strike": 365.0, "right": "C", "volume": 5000, "open_interest": 1000,
+                     "vol_oi": 5.0, "premium": 9.2, "unusual": True}],
+        "chain_band": 0.15, "chain_expiry": "2026-11-27", "chain_dte": 18, "chain_rows": [],
+    }
+    (root / f"{DAY.isoformat()}.jsonl").write_text(json.dumps(row) + "\n")
+    summary = market_detail_summary(tmp_path, DAY)
+    assert isinstance(summary, MarketDetailSummary)
+    assert summary.rows_today == 1
+    assert summary.last_spot == 361.7
+    assert summary.last_chain_dte == 18
+    assert summary.top_gex_strikes[0] == (365.0, -800.0)
+    assert summary.top_flow_contracts[0] == (365.0, "C", 5000.0)
+
+
+def test_market_detail_summary_is_unreadable_with_no_file(tmp_path):
+    summary = market_detail_summary(tmp_path, DAY)
+    assert isinstance(summary, Unreadable)
+
+
+def test_market_detail_summary_is_unreadable_with_an_empty_file(tmp_path):
+    root = tmp_path / "market_detail"
+    root.mkdir()
+    (root / f"{DAY.isoformat()}.jsonl").write_text("")
+    summary = market_detail_summary(tmp_path, DAY)
+    assert isinstance(summary, Unreadable)
+
+
+def test_market_detail_summary_skips_a_torn_last_line(tmp_path):
+    root = tmp_path / "market_detail"
+    root.mkdir()
+    good = {"key": "k1", "spot": 361.7, "gex_by_strike": [], "flow_top": []}
+    torn = '{"key": "k2", "spot": 36'  # deliberately cut off mid-write
+    (root / f"{DAY.isoformat()}.jsonl").write_text(
+        json.dumps(good) + "\n" + torn)
+    summary = market_detail_summary(tmp_path, DAY)
+    assert isinstance(summary, MarketDetailSummary)
+    assert summary.rows_today == 1
+    assert summary.last_spot == 361.7
+
+
+def test_market_detail_summary_top_n_is_bounded(tmp_path):
+    root = tmp_path / "market_detail"
+    root.mkdir()
+    row = {"key": "k1", "spot": 100.0,
+          "gex_by_strike": [{"strike": float(i), "net": float(i)} for i in range(10)],
+          "flow_top": []}
+    (root / f"{DAY.isoformat()}.jsonl").write_text(json.dumps(row) + "\n")
+    summary = market_detail_summary(tmp_path, DAY, top_n=3)
+    assert len(summary.top_gex_strikes) == 3
+    assert summary.top_gex_strikes[0][0] == 9.0  # largest magnitude first

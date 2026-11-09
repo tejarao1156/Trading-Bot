@@ -52,14 +52,22 @@ __all__ = [
     "FUNNEL_SIGNAL_TABLE",
     "FUNNEL_SIGNAL_TAGS",
     "GEX_REQUIRED_COLUMNS",
+    "MARKET_DETAIL_TOP_N",
+    "POSTMORTEM_REQUIRED_COLUMNS",
+    "SHADOW_FIRE_REQUIRED_COLUMNS",
     "SNAPSHOT_BUDGET_S",
     "STRATEGY_SPACE_FIRES_SCHEMA",
     "UNREADABLE_FIRES",
     "ChainHealthNote",
+    "ClosedTradeNote",
     "FunnelNote",
+    "GexSeriesNote",
+    "MarketDetailSummary",
     "ReviewInputsDoor",
+    "ShadowFireNote",
     "Unreadable",
     "gex_regime_of",
+    "market_detail_summary",
     "move_bucket_of",
     "opening_drive_fires_on",
     "strategy_space_fires_on",
@@ -95,6 +103,39 @@ FUNNEL_SIGNAL_TAGS: dict[str, str] = {
     "macd_rsi": "macd_rsi",
     "long_term": "long_term",
 }
+
+POSTMORTEM_TABLE = "trade_postmortem"
+POSTMORTEM_REQUIRED_COLUMNS = frozenset({
+    "market_date", "strategy", "occ_symbol", "opened_at", "net", "move_usd",
+    "volatility_usd", "decay_usd", "spread_usd", "venue_fill_usd", "unexplained_usd",
+    "status"})
+
+SHADOW_FEATURES_TABLE = "shadow_decision_features"
+SHADOW_FEATURES_REQUIRED_COLUMNS = frozenset({"cycle_at", "occ_symbol", "signal"})
+# Which of that table's own columns are this strategy's raw reading -- never all of
+# them for every strategy: an opening_drive row's own mr_*/ss_* columns are NULL by
+# that table's own design (one proposer's reading per row), so asking for them here
+# would just be asking for a column of nulls. Picked to match what `parameter_tuner`'s
+# own `register_measured_target` functions already tune for each strategy (od_move,
+# mr_rsi/mr_adx, ss_bound/ss_score), not an arbitrary subset.
+ENTRY_FEATURE_COLUMNS: dict[str, tuple[str, ...]] = {
+    "opening_drive": ("od_move", "od_rsi", "od_adx", "od_macd_hist"),
+    "macd_rsi": ("mr_rsi", "mr_rsi_prev", "mr_macd", "mr_hist", "mr_adx", "mr_move_pct"),
+    "strategy_space": ("ss_strength", "ss_bound", "ss_mean", "ss_sd", "ss_n", "ss_score"),
+}
+
+SHADOW_FIRE_REQUIRED_COLUMNS = frozenset({
+    "cycle_at", "market_date", "signal", "occ_symbol", "right", "strike", "dte",
+    "risk_allowed", "refusing_rule", "resolved", "resolution"})
+
+MARKET_DETAIL_TOP_N = 3
+"""How many strikes/contracts :func:`market_detail_summary` keeps from the day's own
+LAST recorded cycle for its "where things stand now" lists -- bounded on purpose. The
+JSONL file this reads can hold hundreds of cycles a day, each with dozens of strikes;
+sending all of it would be the raw-dump CLAUDE.md section 3's "every prompt is public"
+rule is a reason to keep small, not a reason this module has to pay for in cost or in
+context the panel cannot usefully read anyway. Three is enough to show magnitude and
+direction without being a data export."""
 
 UNREADABLE_FIRES = 1 << 30
 """Mirrors `tbot.storage.macd_rsi_log._UNCOUNTABLE` / `tbot.storage.long_term_log.
@@ -147,6 +188,92 @@ class FunnelNote:
     top_refusing_rule: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class GexSeriesNote:
+    """Today's own ``total_gex`` as a real series, not a sign-only bucket.
+
+    The operator's own words, this session: "all the GEX values... how it is going
+    up and down." :class:`ChainHealthNote` already answers a DIFFERENT, narrower
+    question (today's net sign, for the closed trades-reasonable question); this is
+    the real numbers for the open discussion, read from the same ``gex_levels`` rows.
+    """
+
+    open_total_gex: float | None
+    close_total_gex: float | None
+    high_total_gex: float | None
+    low_total_gex: float | None
+    close_zero_gamma_level: float | None
+    rows_today: int
+
+
+@dataclass(frozen=True, slots=True)
+class ClosedTradeNote:
+    """One trade this strategy closed today, with its postmortem's own dollar legs.
+
+    ``occ_symbol`` travels into a prompt exactly like every other field here --
+    :func:`tbot.llm.client.redact` already scrubs any OCC-shaped string from the
+    final prompt text before it is sent (the same pattern the per-trade advisory's
+    own candidate symbols already rely on), so this module does not have to parse
+    or truncate the symbol itself to keep the boundary.
+    """
+
+    occ_symbol: str
+    net: float | None
+    move_usd: float | None
+    volatility_usd: float | None
+    decay_usd: float | None
+    spread_usd: float | None
+    venue_fill_usd: float | None
+    unexplained_usd: float | None
+    status: str
+    entry_features: tuple[tuple[str, float], ...]
+    """The strategy's own raw decision-time reading at entry (RSI/MACD/ADX/move for
+    opening_drive and macd_rsi, the SideEvidence stats for strategy_space) -- added so
+    the discussion prompt can ask a causal question per trade ("what made this fire,
+    and does that look right"), not just report a dollar outcome with no reading
+    behind it. Empty when no matching :data:`SHADOW_FEATURES_TABLE` row exists (a
+    trade placed before RAW-FEATURE-CAPTURE shipped, or a strategy this module has no
+    column mapping for) -- never a fabricated reading."""
+
+
+@dataclass(frozen=True, slots=True)
+class ShadowFireNote:
+    """One candidate this strategy's own proposer evaluated today, traded or not --
+    the funnel's own detail rows, not just :class:`FunnelNote`'s counts. ``occ_symbol``
+    is redacted the same way as :class:`ClosedTradeNote`'s own."""
+
+    occ_symbol: str
+    right: str
+    strike: float | None
+    dte: int | None
+    risk_allowed: bool
+    refusing_rule: str | None
+    resolved: bool
+    resolution: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class MarketDetailSummary:
+    """A bounded same-day summary of :mod:`tbot.storage.market_detail_log`'s own
+    JSONL file -- its first reader (the module's own docstring states this plainly:
+    "Reader / visible. Nothing reads this file today"). Built from the day's LAST
+    recorded cycle only, never every row: see :data:`MARKET_DETAIL_TOP_N`.
+
+    ``top_gex_strikes`` is ``(strike, net_gex)`` pairs ranked by ``|net_gex|``.
+    ``top_flow_contracts`` is ``(strike, right, volume)`` triples ranked by volume --
+    neither carries an OCC symbol (``market_detail_log``'s own ``gex_by_strike``/
+    ``flow_top`` rows never did; they are already strike+right, not a contract
+    string), so nothing here needs :func:`tbot.llm.client.redact`'s OCC pattern to
+    stay safe.
+    """
+
+    rows_today: int
+    last_spot: float | None
+    last_chain_dte: int | None
+    top_gex_strikes: tuple[tuple[float, float], ...]
+    top_flow_contracts: tuple[tuple[float, str, float], ...]
+
+
 def move_bucket_of(spot_open: float | None, spot_last: float | None) -> str:
     """``"flat"``, ``"small"``, ``"moderate"`` or ``"large"``, from the day's own percent
     move -- never the spot prices themselves, which are not part of this function's
@@ -172,6 +299,85 @@ def gex_regime_of(total_gex: float | None) -> str:
     if total_gex < 0:
         return "net_negative"
     return "flat"
+
+
+def _market_detail_rows(path: Path) -> list[dict] | None:
+    """Every parseable line of one day's ``market_detail`` JSONL file, oldest first,
+    or ``None`` for a missing file (never a crash, never a guessed empty day --
+    the caller tells those two apart itself). A torn or malformed line is skipped,
+    mirroring :class:`tbot.storage.market_detail_log.MarketDetailLog`'s own
+    tolerance for a half-written last line, read here by hand rather than by
+    importing that class (the model-layer import boundary)."""
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return None
+    rows: list[dict] = []
+    for line in raw.decode("utf-8", errors="replace").split("\n"):
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict):
+            rows.append(rec)
+    return rows
+
+
+def market_detail_summary(data_dir: str | Path, day: dt.date,
+                          *, top_n: int = MARKET_DETAIL_TOP_N
+                          ) -> MarketDetailSummary | Unreadable:
+    """A bounded summary of ``market_detail/<day>.jsonl`` -- the GEX-by-strike,
+    flow-top and near-the-money-chain detail the live cycle already writes once a
+    cycle (:mod:`tbot.storage.market_detail_log`) and that nothing has read until
+    this function. :class:`Unreadable` when the file does not exist yet (that
+    recorder's own ``record()`` declines to write with no chain snapshot, e.g.
+    before the open) or holds no parseable rows -- never a fabricated empty summary
+    presented as a real reading of a day that had data.
+    """
+    path = Path(data_dir) / "market_detail" / f"{day.isoformat()}.jsonl"
+    rows = _market_detail_rows(path)
+    if rows is None:
+        return Unreadable("NO_MARKET_DETAIL_FILE")
+    if not rows:
+        return Unreadable("MARKET_DETAIL_FILE_EMPTY")
+    last = rows[-1]
+    spot = _finite(last.get("spot"))
+    chain_dte = last.get("chain_dte")
+    chain_dte = chain_dte if isinstance(chain_dte, int) and not isinstance(chain_dte, bool) else None
+
+    gex_rows = last.get("gex_by_strike")
+    strikes: list[tuple[float, float]] = []
+    if isinstance(gex_rows, list):
+        for row in gex_rows:
+            if not isinstance(row, dict):
+                continue
+            strike = _finite(row.get("strike"))
+            net = _finite(row.get("net"))
+            if strike is not None and net is not None:
+                strikes.append((strike, net))
+    strikes.sort(key=lambda pair: abs(pair[1]), reverse=True)
+
+    flow_rows = last.get("flow_top")
+    contracts: list[tuple[float, str, float]] = []
+    if isinstance(flow_rows, list):
+        for row in flow_rows:
+            if not isinstance(row, dict):
+                continue
+            strike = _finite(row.get("strike"))
+            right = row.get("right")
+            volume = _finite(row.get("volume"))
+            if (strike is not None and isinstance(right, str) and right
+                    and volume is not None):
+                contracts.append((strike, right, volume))
+    contracts.sort(key=lambda triple: triple[2], reverse=True)
+
+    return MarketDetailSummary(
+        rows_today=len(rows), last_spot=spot, last_chain_dte=chain_dte,
+        top_gex_strikes=tuple(strikes[:top_n]), top_flow_contracts=tuple(contracts[:top_n]))
 
 
 def opening_drive_fires_on(data_dir: str | Path, day: dt.date) -> int:
@@ -367,3 +573,124 @@ class ReviewInputsDoor:
                 refusals[rule] = refusals.get(rule, 0) + 1
         top_rule = max(refusals, key=refusals.get) if refusals else None
         return FunnelNote(candidates_seen=seen, risk_passed=passed, top_refusing_rule=top_rule)
+
+    def gex_series(self, day: dt.date) -> GexSeriesNote | Unreadable:
+        """Today's real ``total_gex`` series (open/high/low/close) and the close's
+        own zero-gamma level -- the real numbers behind :class:`ChainHealthNote`'s
+        own sign-only bucket, for the open discussion the operator asked for by
+        name ("all the GEX values... how it is going up and down")."""
+        start = day.isoformat()
+        end = (day + dt.timedelta(days=1)).isoformat()
+        try:
+            with self._snapshot() as conn:
+                problem = self._missing(conn, GEX_LEVELS_TABLE, GEX_REQUIRED_COLUMNS)
+                if problem:
+                    return Unreadable(problem)
+                rows = conn.execute(
+                    f"SELECT total_gex, zero_gamma_level FROM {GEX_LEVELS_TABLE} "
+                    f"WHERE snapshot_ts >= ? AND snapshot_ts < ? ORDER BY snapshot_ts ASC",
+                    (start, end)).fetchall()
+        except sqlite3.Error as exc:
+            return Unreadable(f"GEX_UNREADABLE {type(exc).__name__}")
+        if not rows:
+            return Unreadable("NO_GEX_ROWS_TODAY")
+        totals = [_finite(r[0]) for r in rows]
+        known = [t for t in totals if t is not None]
+        if not known:
+            return Unreadable("NO_READABLE_GEX_TOTAL_TODAY")
+        open_total = next(t for t in totals if t is not None)
+        close_total = next(t for t in reversed(totals) if t is not None)
+        close_zero_gamma = _finite(rows[-1][1])
+        return GexSeriesNote(
+            open_total_gex=open_total, close_total_gex=close_total,
+            high_total_gex=max(known), low_total_gex=min(known),
+            close_zero_gamma_level=close_zero_gamma, rows_today=len(rows))
+
+    def closed_trades(self, day: dt.date, strategy: str) -> list[ClosedTradeNote] | Unreadable:
+        """Every trade ``strategy`` closed on ``day``, with its postmortem's own
+        dollar legs -- ``trade_postmortem.market_date`` is the Eastern date of the
+        CLOSE (its own schema comment), the correct date semantics for "what did
+        this strategy's trading look like today", which is why this reads that
+        table directly rather than approximating from a fire log the way
+        :func:`trades_today_for` deliberately does for a different question (a
+        still-open multi-week `long_term` position must not vanish from THIS
+        read just because it has not closed yet)."""
+        feature_cols = ENTRY_FEATURE_COLUMNS.get(strategy, ())
+        try:
+            with self._snapshot() as conn:
+                problem = self._missing(conn, POSTMORTEM_TABLE, POSTMORTEM_REQUIRED_COLUMNS)
+                if problem:
+                    return Unreadable(problem)
+                rows = conn.execute(
+                    f"SELECT occ_symbol, opened_at, net, move_usd, volatility_usd, decay_usd, "
+                    f"spread_usd, venue_fill_usd, unexplained_usd, status "
+                    f"FROM {POSTMORTEM_TABLE} WHERE market_date = ? AND strategy = ? "
+                    f"ORDER BY id ASC", (day.isoformat(), strategy)).fetchall()
+                features_problem = (
+                    None if not feature_cols else
+                    self._missing(conn, SHADOW_FEATURES_TABLE,
+                                  SHADOW_FEATURES_REQUIRED_COLUMNS | frozenset(feature_cols)))
+                out: list[ClosedTradeNote] = []
+                for (occ, opened_at, net, move, vol, decay, spread, venue_fill, unexplained,
+                     status) in rows:
+                    if not isinstance(occ, str) or not occ or not isinstance(status, str):
+                        continue
+                    entry: tuple[tuple[str, float], ...] = ()
+                    if feature_cols and not features_problem and isinstance(opened_at, str):
+                        cols_sql = ", ".join(feature_cols)
+                        feat_row = conn.execute(
+                            f"SELECT {cols_sql} FROM {SHADOW_FEATURES_TABLE} "
+                            f"WHERE occ_symbol = ? AND signal = ? AND cycle_at <= ? "
+                            f"ORDER BY cycle_at DESC LIMIT 1",
+                            (occ, strategy, opened_at)).fetchone()
+                        if feat_row is not None:
+                            entry = tuple(
+                                (name, value) for name, raw in
+                                zip(feature_cols, feat_row, strict=True)
+                                if (value := _finite(raw)) is not None)
+                    out.append(ClosedTradeNote(
+                        occ_symbol=occ, net=_finite(net), move_usd=_finite(move),
+                        volatility_usd=_finite(vol), decay_usd=_finite(decay),
+                        spread_usd=_finite(spread), venue_fill_usd=_finite(venue_fill),
+                        unexplained_usd=_finite(unexplained), status=status,
+                        entry_features=entry))
+        except sqlite3.Error as exc:
+            return Unreadable(f"POSTMORTEM_UNREADABLE {type(exc).__name__}")
+        return out
+
+    def shadow_fires(self, day: dt.date, strategy: str) -> list[ShadowFireNote] | Unreadable:
+        """Every candidate ``strategy``'s own proposer evaluated on ``day``, traded
+        or not -- :class:`FunnelNote`'s own counts, broken back out into rows, so a
+        zero-trade day still shows WHAT was looked at and WHY each one was refused.
+
+        Raises :class:`KeyError` for ``strategy_space``, exactly like :meth:`funnel`
+        and for the same reason (its shadow fires live in its own shadow book, never
+        in ``shadow_prediction``) -- a caller must already special-case it the same
+        way it already special-cases :meth:`funnel`.
+        """
+        signal = FUNNEL_SIGNAL_TAGS[strategy]
+        market_date = day.isoformat()
+        try:
+            with self._snapshot() as conn:
+                problem = self._missing(conn, FUNNEL_SIGNAL_TABLE, SHADOW_FIRE_REQUIRED_COLUMNS)
+                if problem:
+                    return Unreadable(problem)
+                rows = conn.execute(
+                    f"SELECT occ_symbol, right, strike, dte, risk_allowed, refusing_rule, "
+                    f"resolved, resolution FROM {FUNNEL_SIGNAL_TABLE} "
+                    f"WHERE market_date = ? AND signal = ? ORDER BY cycle_at ASC",
+                    (market_date, signal)).fetchall()
+        except sqlite3.Error as exc:
+            return Unreadable(f"SHADOW_FIRES_UNREADABLE {type(exc).__name__}")
+        out: list[ShadowFireNote] = []
+        for occ, right, strike, dte, allowed, rule, resolved, resolution in rows:
+            if not isinstance(occ, str) or not occ or not isinstance(right, str):
+                continue
+            out.append(ShadowFireNote(
+                occ_symbol=occ, right=right, strike=_finite(strike),
+                dte=dte if isinstance(dte, int) and not isinstance(dte, bool) else None,
+                risk_allowed=bool(allowed),
+                refusing_rule=rule if isinstance(rule, str) and rule else None,
+                resolved=bool(resolved),
+                resolution=resolution if isinstance(resolution, str) and resolution else None))
+        return out

@@ -241,6 +241,17 @@ and never applied by this module (CLAUDE.md section 3; `tests/
 test_parameter_tuner_cannot_reach_the_live_desk.py` proves no live-order-path module can
 ever reach it)."""
 
+ADVISORY_READERS = {"src/tbot/llm/daily_review_inputs.py"}
+"""`ReviewInputsDoor.closed_trades` (COUNCIL-DISCUSSION, 9 Nov 2026) joins each closed
+trade to its own entry-decision reading here -- the operator's own explicit ask, to
+discuss "what made this fire, and does that look right" per trade, not just a dollar
+outcome with no reading behind it. Same non-decision guarantee as `DISPLAY_READERS`,
+for an LLM-advisory prompt instead of a dashboard panel: the reading only ever reaches
+a free-text, logged-only model reply (`tbot.llm.daily_review_discussion`), never a
+settings row or a decision input -- proven the same way `DISPLAY_READERS`' own claim is
+proven, by `tests/test_daily_review_discussion_cannot_reach_the_live_desk.py`'s AST
+import-closure check rather than by this docstring alone."""
+
 DECISION_PATH_FILES = (
     "src/tbot/engine.py", "src/tbot/compute/long_term.py",
     "src/tbot/compute/opening_drive.py", "src/tbot/compute/macd_rsi.py",
@@ -255,14 +266,15 @@ def test_nothing_reads_the_raw_feature_table_into_a_decision_yet():
         for p in base.rglob("*.py"):
             if NEEDLE in p.read_text():
                 found.add(str(p.relative_to(ROOT)))
-    allowed = WRITERS | DISPLAY_READERS | TUNER_READERS
+    allowed = WRITERS | DISPLAY_READERS | TUNER_READERS | ADVISORY_READERS
     extra = found - allowed
     assert not extra, (
         f"a new reader of shadow_decision_features decided something about it, with no "
         f"review: {sorted(extra)}. This table may only be read for display "
-        f"(`DISPLAY_READERS`) or by a reviewed parameter_tuner measured-target method "
-        f"(`TUNER_READERS`) -- update this test deliberately when a new one lands, don't "
-        f"let it drift in unreviewed.")
+        f"(`DISPLAY_READERS`), by a reviewed parameter_tuner measured-target method "
+        f"(`TUNER_READERS`), or by a reviewed LLM-advisory prompt builder "
+        f"(`ADVISORY_READERS`) -- update this test deliberately when a new one lands, "
+        f"don't let it drift in unreviewed.")
     for path in DECISION_PATH_FILES:
         full = ROOT / path
         if full.exists():

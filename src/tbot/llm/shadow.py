@@ -76,6 +76,7 @@ from tbot.llm import (
     council_paid_models,
     council_paid_spend,
     daily_review_board,
+    daily_review_discussion_board,
     hours,
     jev_trade_board,
     jev_trade_view,
@@ -84,7 +85,7 @@ from tbot.llm import (
 from tbot.llm.breaker import HostBreaker
 from tbot.llm.budget import LlmSettings, compute_plan, model_enabled
 from tbot.llm.catalog import ModelCatalog
-from tbot.llm.client import extract_json, redact
+from tbot.llm.client import extract_json, leaks_account_state, redact
 from tbot.llm.daily_review import (
     REVIEW_MAX_OUT_TOKENS,
     REVIEW_PANEL_SIZE,
@@ -102,11 +103,19 @@ from tbot.llm.daily_review import (
     parse_trades_reply as daily_review_parse_trades_reply,
 )
 from tbot.llm.daily_review_client import post_review
+from tbot.llm.daily_review_discussion import (
+    MAX_DISCUSSION_OUT_TOKENS,
+    build_discussion_prompt,
+    clean_reply,
+)
 from tbot.llm.daily_review_inputs import (
     UNREADABLE_FIRES,
     ChainHealthNote,
     FunnelNote,
+    GexSeriesNote,
+    MarketDetailSummary,
     ReviewInputsDoor,
+    market_detail_summary,
     trades_today_for,
 )
 from tbot.llm.decision import DecisionClient
@@ -1309,7 +1318,17 @@ class Shadow:
         chain = door.chain_health(day)
         move_bucket = chain.move_bucket if isinstance(chain, ChainHealthNote) else "unknown"
         gex_regime = chain.gex_regime if isinstance(chain, ChainHealthNote) else "unknown"
+        # The open discussion's own real-number inputs (COUNCIL-DISCUSSION, 9 Nov 2026):
+        # one GEX series and one market-detail summary for the whole day, shared by
+        # every strategy's own prompt below -- not per-strategy, the same way `chain`
+        # above already is not.
+        gex_series_note = door.gex_series(day)
+        market_detail_note = market_detail_summary(self.data_dir, day)
+        discussion_board_path = self.data_dir / daily_review_discussion_board.BOARD_FILENAME
+        prior_discussion_days = daily_review_discussion_board.read_board(
+            discussion_board_path) or []
         rows: list[dict] = []
+        discussion_rows: list[dict] = []
         total_in = total_out = total_calls = 0
         for strategy in ("opening_drive", "macd_rsi", "long_term", "strategy_space"):
             trades = trades_today_for(strategy, self.data_dir, day)
@@ -1381,6 +1400,57 @@ class Shadow:
                 funnel_verdict=funnel_verdict, funnel_panel_asked=funnel_panel_asked,
                 funnel_all_answers=funnel_all))
 
+            # The open discussion (COUNCIL-DISCUSSION, 9 Nov 2026): the operator's own
+            # words, "send all the trades... all the gex values... let them discuss...
+            # wanted this to be done every day." Runs regardless of `trades` -- a
+            # zero-trade day is exactly the case the operator asked to see discussed
+            # ("if it doesn't do trades... send everything"), not a case to skip.
+            closed_trades = door.closed_trades(day, strategy)
+            trades_for_prompt = closed_trades if isinstance(closed_trades, list) else ()
+            fires_for_prompt = None
+            if strategy != "strategy_space":
+                fires = door.shadow_fires(day, strategy)
+                fires_for_prompt = fires if isinstance(fires, list) else ()
+            prior_note = daily_review_discussion_board.prior_note_for(
+                prior_discussion_days, strategy, before=day)
+            discussion_prompt = build_discussion_prompt(
+                strategy, day.isoformat(), trades=trades_for_prompt, fires=fires_for_prompt,
+                gex=gex_series_note if isinstance(gex_series_note, GexSeriesNote) else None,
+                market_detail=(market_detail_note
+                               if isinstance(market_detail_note, MarketDetailSummary) else None),
+                prior_note=prior_note)
+            discussion_replies: list = []
+            discussion_panel_asked = 0
+            if discussion_prompt is not None and not leaks_account_state(discussion_prompt):
+                discussion_panel_asked = len(panel)
+                answers, (ci, co, cc) = self._ask_review_panel(
+                    panel, strategy, "discussion", discussion_prompt, day, now,
+                    max_out_tokens=MAX_DISCUSSION_OUT_TOKENS)
+                total_in += ci or 0
+                total_out += co or 0
+                total_calls += cc
+                for model_id, content in answers:
+                    reply = clean_reply(model_id, content)
+                    if reply is not None:
+                        discussion_replies.append(reply)
+            elif discussion_prompt is not None:
+                # Refused rather than scrubbed, the same choice `leaks_account_state`'s
+                # own docstring states for every other caller of it in this package --
+                # never logged with the matched text itself.
+                report.errors.append(f"daily_review discussion: {strategy} prompt "
+                                     f"refused by the account-state leak gate")
+            discussion_rows.append(daily_review_discussion_board.strategy_entry(
+                strategy=strategy, trades_today=trades,
+                fires_today=(len(fires_for_prompt) if fires_for_prompt is not None else None),
+                panel_asked=discussion_panel_asked, replies=discussion_replies))
+
+        daily_review_discussion_board.write_board(
+            discussion_board_path,
+            [*[d for d in prior_discussion_days if d.get("market_date") != day.isoformat()],
+             daily_review_discussion_board.day_entry(
+                 market_date=day, reviewed_at=now, strategies=discussion_rows)],
+            now=now)
+
         board_path = self.data_dir / daily_review_board.BOARD_FILENAME
         prior_days = daily_review_board.read_board(board_path) or []
         prior_days = [d for d in prior_days if d.get("market_date") != day.isoformat()]
@@ -1405,7 +1475,8 @@ class Shadow:
             today_tokens[1] if today_tokens else 0, total_calls, week_in, week_out)
 
     def _ask_review_panel(self, panel: list[ModelSpec], strategy: str, question: str,
-                          prompt: str, day: dt.date, now: dt.datetime
+                          prompt: str, day: dt.date, now: dt.datetime,
+                          max_out_tokens: int = REVIEW_MAX_OUT_TOKENS
                           ) -> tuple[list[tuple[str, str]], tuple[int, int, int]]:
         """One panel, asked once each, for one question. ``(every (model_id, content)
         that answered with a usable 200, (summed input tokens, summed output tokens,
@@ -1413,14 +1484,19 @@ class Shadow:
         running accumulator's identity element; a call that reported no usable count
         contributes 0 to the sum, which is why the running total is a SUM over calls,
         never a single call's own count read back (CLAUDE.md section 2 applies to one
-        call's own reported figure, not to an accumulator that must start somewhere)."""
+        call's own reported figure, not to an accumulator that must start somewhere).
+
+        ``max_out_tokens`` defaults to the two closed questions' own
+        :data:`REVIEW_MAX_OUT_TOKENS`; the open discussion passes its own, larger
+        :data:`~tbot.llm.daily_review_discussion.MAX_DISCUSSION_OUT_TOKENS` (prose,
+        not one short JSON object)."""
         text = redact(prompt, (self.key,) if self.key else ())
         answers: list[tuple[str, str]] = []
         total_in = total_out = 0
         for model in panel:
             call_key = f"daily_review|{strategy}|{question}|{model.model_id}|{day.isoformat()}"
             reply = post_review(self._council_egress, model, text, call_key=call_key,
-                                max_out_tokens=REVIEW_MAX_OUT_TOKENS)
+                                max_out_tokens=max_out_tokens)
             self._council_quota_ledger().record(model.provider, now, tokens=0, spend_usd=0.0)
             total_in += reply.input_tokens or 0
             total_out += reply.output_tokens or 0
