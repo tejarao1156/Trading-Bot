@@ -698,3 +698,54 @@ the operator, cost described as "a few cents a day at most."
   references at all before tonight's build touched them (see the daily-
   review merge review above for what tonight's build itself got right and
   wrong on this exact question).
+
+### B4 merged: real Greeks, the 15-minute delay, the paid fallback
+
+Three follow-ups confirmed live after watching tonight's first real daily-review
+run (0 of 32 free-model attempts answered). Built in isolated worktree
+`agent-a0f305bf90454e9c5`, commit `0e479cd7`, merged into `base_tsla`.
+
+**Gamma/raw Greeks reach the discussion prompt, entry-time only.** The recorded
+option book (`tbot.storage.option_book`) had always written gamma per cycle;
+nothing ever read it into the trade record. `trade_postmortem` gains
+`delta_in`/`gamma_in`/`theta_in`/`vega_in` (schema v11→v12, additive,
+defaultless — existing rows read NULL, never backfilled, never guessed).
+Deliberately entry-only: the one caller (the discussion's "what made this
+fire" question) never asks for an exit-time Greek. `_trade_line()` now appends
+e.g. `"entry greeks: delta=0.35 theta=-0.42 gamma=0.02 vega=0.21 iv=0.47"`,
+omitting any reading that's `None` rather than showing a fabricated zero.
+
+**The review now waits 15 minutes past the close**
+(`DAILY_REVIEW_DELAY_AFTER_CLOSE`, a named constant), not the instant the bell
+rings — so the day's own fills and reconciliation have settled before the
+review reads them. Tested directly: a pass at close+10min does not fire, one
+at close+15min does.
+
+**Paid-model fallback, own dedicated ledger.** When the free panel answers
+zero usable replies for a question, it's retried once against the same 3 paid
+models the parameter council already uses, through the same metered path,
+booking cost on a THIRD dedicated spend file (`daily_review_paid_spend.py`,
+`llm_daily_review_paid.sqlite3`) — never `llm.sqlite3`, never the council's
+own paid ledger, matching the exact isolation reasoning `council_paid_spend.py`
+already documents for keeping three features' spend apart. Ceiling arithmetic,
+shown rather than asserted: worst case ~2000 prompt + 700 completion tokens
+per question across the 3 paid models ≈ $0.0012/question; 4 strategies × up to
+3 questions ≈ $0.0145/day structural worst case; shipped at `DAY_CEILING_USD
+= $0.06` (~4x margin, under Jev's own $0.10) and `MONTH_CEILING_USD = $1.50`
+(same 25:1 day:month ratio as the council's own ledger). Never retried when
+the free panel already answered.
+
+**Reviewed before merge, not just trusted.** Confirmed the worktree was only
+2 commits behind current `base_tsla` (not stale); read the real diff for
+schema/db/postmortem/shadow.py; re-ran its 90 new/touched tests directly
+against its own worktree source (confirmed via `tbot.__file__` under
+pytest's own `pythonpath` convention — the exact colon-in-repo-path trap this
+project has hit before; a bare `python -c "import tbot"` outside pytest
+printed the main checkout's path, but the actual test run did not); ruff
+clean. Its own full-suite run (run once, to completion, ~70 minutes) found 3
+failures: the already-known accepted `test_trend_strength_reading` flake; the
+postmortem `ADVISORY_READERS` guard — already fixed on `base_tsla` by commit
+`7c23dcf3`, which this worktree predated, so not a new problem; and one real
+regression it caused itself (a migration test hard-coded `schema_version = 11`
+as a literal), which it found and fixed by reading the version dynamically,
+matching the file's own existing pattern.
