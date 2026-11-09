@@ -180,7 +180,13 @@ def _trade_line(trade: ClosedTradeNote) -> str:
     if trade.entry_features:
         readings = ", ".join(f"{name}={value:g}" for name, value in trade.entry_features)
         features_text = f"; its own entry reading was {readings}"
-    return f"- {contract}, status {trade.status}, {net}{legs_text}{features_text}"
+    greeks = []
+    for label, value in (("delta", trade.delta), ("theta", trade.theta),
+                         ("gamma", trade.gamma), ("vega", trade.vega), ("iv", trade.iv)):
+        if value is not None:
+            greeks.append(f"{label}={value:g}")
+    greeks_text = f"; entry greeks: {' '.join(greeks)}" if greeks else ""
+    return f"- {contract}, status {trade.status}, {net}{legs_text}{features_text}{greeks_text}"
 
 
 def _fire_line(fire: ShadowFireNote) -> str:

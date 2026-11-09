@@ -1,12 +1,24 @@
 """The daily review must never reach a real order (CLAUDE.md section 3, 9 Nov 2026).
 
 The design is "log, never apply": no function in ``tbot.llm.daily_review``,
-``tbot.llm.daily_review_inputs``, ``tbot.llm.daily_review_board`` or
-``tbot.llm.daily_review_client`` writes a live settings row, and nothing in the
-real/paper order path may import any of them. Structural, in the exact pattern of
+``tbot.llm.daily_review_inputs``, ``tbot.llm.daily_review_board``,
+``tbot.llm.daily_review_client`` or ``tbot.llm.daily_review_paid_spend`` writes a
+live settings row, and nothing in the real/paper order path may import any of them.
+Structural, in the exact pattern of
 ``tests/test_parameter_tuner_cannot_reach_the_live_desk.py`` (itself mirroring
 ``tests/test_model_proposed_books_cannot_reach_the_live_desk.py``): checked by reading
 imports, not by trusting a docstring.
+
+``tbot.llm.daily_review_paid_spend`` (DAILY-REVIEW-GAPS, 9 Nov 2026) is the daily
+review's own paid-model fallback ledger, added to this file's own list rather than
+a new, separate test file: it is one more module in the SAME daily-review family
+this file already guards, booking real dollars exactly like
+``tbot.llm.council_paid_spend`` does for the parameter council -- not a reason for
+a parallel import-closure test, the same judgement
+``test_daily_review_discussion_cannot_reach_the_live_desk.py``'s own docstring
+explains for why THAT feature got a separate file instead (a different, larger
+family of new modules landing the same night, picked for lower collision risk
+during a file-disjoint parallel build -- not applicable here).
 """
 from __future__ import annotations
 
@@ -21,6 +33,7 @@ NEW_MODULES = (
     "tbot.llm.daily_review_inputs",
     "tbot.llm.daily_review_board",
     "tbot.llm.daily_review_client",
+    "tbot.llm.daily_review_paid_spend",
 )
 
 # The real/paper order path. A module here reaching a daily-review module would mean

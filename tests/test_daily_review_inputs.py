@@ -319,6 +319,50 @@ def test_closed_trades_has_no_entry_features_when_no_matching_row_exists(tmp_pat
     assert trades[0].entry_features == ()
 
 
+def test_closed_trades_carries_the_entry_time_raw_greeks(tmp_path):
+    """RAW-GREEKS-DAILY-REVIEW (9 Nov 2026): the entry-time delta/gamma/theta/
+    vega/iv reading on ``trade_postmortem`` must reach :class:`ClosedTradeNote`
+    as plain Greek fields, distinct from the dollar legs."""
+    path = _ledger(tmp_path)
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            "INSERT INTO trade_postmortem (trip_key, method_version, entry_order_id, "
+            "exit_order_id, occ_symbol, quantity, venue, strategy, market_date, opened_at, "
+            "closed_at, status, net, delta_in, gamma_in, theta_in, vega_in, iv_in, "
+            "computed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("trip-greeks", "pm1", "e1", "x1", "TSLA261127C00380000", 1, "webull",
+             "macd_rsi", "2026-11-09", "2026-11-09T14:00:00+00:00",
+             "2026-11-09T14:00:00+00:00", "complete", 224.86,
+             0.35, 0.02, -0.42, 0.21, 0.47, "2026-11-09T14:00:00+00:00"))
+        conn.commit()
+    finally:
+        conn.close()
+    trades = ReviewInputsDoor(path).closed_trades(DAY, "macd_rsi")
+    assert len(trades) == 1
+    assert trades[0].delta == 0.35
+    assert trades[0].gamma == 0.02
+    assert trades[0].theta == -0.42
+    assert trades[0].vega == 0.21
+    assert trades[0].iv == 0.47
+
+
+def test_closed_trades_reads_a_missing_entry_greek_as_none_not_zero(tmp_path):
+    """A row written before RAW-GREEKS-DAILY-REVIEW (or by the existing
+    ``_insert_postmortem`` helper, which never sets these columns) reads NULL --
+    the ``ClosedTradeNote`` must carry ``None``, never a fabricated ``0.0``."""
+    path = _ledger(tmp_path)
+    _insert_postmortem(path, strategy="long_term", occ_symbol="TSLA261127C00380000",
+                       opened_at="2026-11-09T14:00:00+00:00")
+    trades = ReviewInputsDoor(path).closed_trades(DAY, "long_term")
+    assert len(trades) == 1
+    assert trades[0].delta is None
+    assert trades[0].gamma is None
+    assert trades[0].theta is None
+    assert trades[0].vega is None
+    assert trades[0].iv is None
+
+
 # ------------------------------------------------------------------ shadow_fires
 def test_shadow_fires_returns_rows_not_just_counts(tmp_path):
     path = _ledger(tmp_path)

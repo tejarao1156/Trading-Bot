@@ -69,7 +69,7 @@ def shifted(stamp: str, seconds: float) -> str:
 
 # ------------------------------------------------------------------ a recorded book on disk
 _BOOK_COLUMNS = ["snapshot_key", "recorded_at", "occ_symbol", "snapshot_ts", "quoted_at",
-                 "ingest_ts", "bid", "ask", "mid", "iv", "delta", "theta", "vega",
+                 "ingest_ts", "bid", "ask", "mid", "iv", "delta", "gamma", "theta", "vega",
                  "underlying_last", "source", "iv_known", "vega_known"]
 
 

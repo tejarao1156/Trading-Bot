@@ -104,6 +104,50 @@ def test_the_discussion_prompt_does_not_trip_the_account_state_leak_gate():
     assert leaks_account_state(prompt) == ""
 
 
+def test_entry_greeks_appear_in_the_prompt_and_never_trip_the_leak_gate():
+    """RAW-GREEKS-DAILY-REVIEW (9 Nov 2026): the entry-time delta/gamma/theta/vega/iv
+    reading must reach the prompt text, and a prompt carrying it must still clear
+    `leaks_account_state` -- none of `ACCOUNT_PATTERNS` matches a bare Greek letter
+    name, confirmed directly here rather than assumed from reading the pattern table."""
+    trade = ClosedTradeNote(occ_symbol="TSLA261127C00380000", net=224.86, move_usd=None,
+                            volatility_usd=None, decay_usd=None, spread_usd=None,
+                            venue_fill_usd=None, unexplained_usd=None, status="complete",
+                            entry_features=(), delta=0.35, theta=-0.42, gamma=0.02,
+                            vega=0.21, iv=0.47)
+    prompt = build_discussion_prompt("macd_rsi", "2026-11-09", trades=[trade])
+    assert prompt is not None
+    assert "delta=0.35" in prompt
+    assert "theta=-0.42" in prompt
+    assert "gamma=0.02" in prompt
+    assert "vega=0.21" in prompt
+    assert "iv=0.47" in prompt
+    assert leaks_account_state(prompt) == ""
+    assert redact(prompt) == prompt
+
+
+def test_a_missing_entry_greek_is_omitted_never_shown_as_a_fabricated_zero():
+    """Unknown is not zero (CLAUDE.md section 2): a trade with no readable Greek at
+    all must not print a greeks clause, and one with only SOME readable must print
+    only those, never backfilling the rest with 0."""
+    trade_none = ClosedTradeNote(occ_symbol="TSLA261127C00380000", net=1.0, move_usd=None,
+                                 volatility_usd=None, decay_usd=None, spread_usd=None,
+                                 venue_fill_usd=None, unexplained_usd=None, status="complete",
+                                 entry_features=())
+    prompt = build_discussion_prompt("macd_rsi", "2026-11-09", trades=[trade_none])
+    assert prompt is not None
+    assert "entry greeks" not in prompt
+
+    trade_partial = ClosedTradeNote(occ_symbol="TSLA261127C00380000", net=1.0, move_usd=None,
+                                    volatility_usd=None, decay_usd=None, spread_usd=None,
+                                    venue_fill_usd=None, unexplained_usd=None, status="complete",
+                                    entry_features=(), delta=0.5)
+    prompt2 = build_discussion_prompt("macd_rsi", "2026-11-09", trades=[trade_partial])
+    assert prompt2 is not None
+    assert "delta=0.5" in prompt2
+    assert "theta=" not in prompt2
+    assert "gamma=" not in prompt2
+
+
 def test_the_discussion_prompt_passes_through_redact_unchanged_when_already_clean():
     """Confirms the discussion prompt is sent down the SAME redaction path the
     other two daily-review questions already use, not a parallel unredacted one:
