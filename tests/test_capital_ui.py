@@ -100,8 +100,9 @@ def test_the_trades_contract_broke_the_page_it_was_built_against(tmp_path):
     """Every key the page already read is still there, in its place, with its value.
 
     The new fields are APPENDED: a row keeps its old keys byte for byte, in order, and gains
-    ``balance_after`` and ``counted`` after ``postmortem``; the answer gains ``running`` and
-    ``timeline``. No route was added: the page still reads the same two endpoints.
+    ``balance_after`` and ``counted`` after ``postmortem``, then ``post_exit_trace``
+    (OPERATOR-MANUAL-CLOSE part B) last; the answer gains ``running`` and ``timeline``. No route
+    was added: the page still reads the same two endpoints.
     """
     conn = small_ledger(tmp_path)
     client, _pf, _state = small_client(conn)
@@ -114,7 +115,8 @@ def test_the_trades_contract_broke_the_page_it_was_built_against(tmp_path):
         assert key in body, f"/api/trades lost or never gained {key!r}"
     for row, old in zip(body["trades"], expected, strict=True):
         keys = list(row)
-        assert keys[-3:] == ["postmortem", "balance_after", "counted"], keys[-4:]
+        assert keys[-4:] == ["postmortem", "balance_after", "counted", "post_exit_trace"], (
+            keys[-5:])
         for k, v in old.items():
             if k == "clock_note":
                 continue                        # depends on the exit rules the state carries
