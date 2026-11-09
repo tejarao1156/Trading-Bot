@@ -189,6 +189,10 @@ PANELS = [
     # proposal an OpenRouter model panel has reviewed, from /api/llm_council. Never blank: the
     # table always writes a row, either real reviews or "no reviews on the board".
     ("LLM Council rows",    "llm-rows",     False),
+    # LLM Council tab, daily review (9 Nov 2026): once-a-day, end-of-session per-strategy
+    # read-back, from /api/daily_review. Never blank: the table always writes a row, either
+    # real reviews or "no reviews on the board" (drawDrRows), mirroring LLM Council rows above.
+    ("Daily review rows",   "dr-rows",      False),
     # Data tab (8 Nov 2026): GEX totals and option-flow detail /api/market already serves but no
     # panel drew before this. The GEX block may legitimately be empty when /api/market itself did
     # not answer or served no chain snapshot this cycle -- the sibling note says why. The flow
