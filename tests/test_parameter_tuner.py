@@ -335,3 +335,248 @@ def test_opening_drive_move_threshold_is_really_registered_at_import_time():
          "is pt._opening_drive_move_threshold_target)"],
         capture_output=True, text=True, check=True, timeout=30)
     assert out.stdout.splitlines() == ["True", "True"], out.stdout + out.stderr
+
+
+# ------------------------------------- macd_rsi's three real methods (8 Nov 2026) and
+# ------------------------------------- long_term_target_dte's (8 Nov 2026)
+
+
+def _predict_macd_rsi(conn, *, at, occ, resolution, mr_rsi=None, mr_adx=None, pnl=10.0):
+    """Like `_predict_with_move`, but for `macd_rsi` -- writes whichever of `mr_rsi`/`mr_adx`
+    is given into `shadow_decision_features`, the two readings the macd_rsi real methods need."""
+    due = at + dt.timedelta(hours=1.0)
+    features = {}
+    if mr_rsi is not None:
+        features["mr_rsi"] = mr_rsi
+    if mr_adx is not None:
+        features["mr_adx"] = mr_adx
+    record_shadow_candidate(
+        conn, cycle_at=at, market_date=at.astimezone(ET).date(), rank=1,
+        occ_symbol=occ, root="TSLA", right="C", strike=400.0,
+        expiry=dt.date(2026, 11, 20), dte=18, entry_price=1.20, bid=1.10,
+        ask=1.30, mid=1.20, delta=0.3, gamma=0.01, theta=-0.5, vega=0.1,
+        iv=0.5, spot=400.0, spot_source="t", signal="macd_rsi", confidence=0.55,
+        hold_hours=1.0, risk_allowed=True, refusing_rule=None, quantity=1,
+        resolve_after=due, features=features)
+    row = conn.execute(
+        "SELECT id FROM shadow_prediction WHERE cycle_at = ? AND occ_symbol = ?",
+        (at.astimezone(dt.UTC).isoformat(), occ)).fetchone()
+    resolve_prediction(conn, int(row["id"]), exit_at=due, exit_price=1.0,
+                       exit_source="book", pnl_dollars=pnl, pnl_pct=0.25,
+                       resolution=resolution)
+
+
+def _predict_long_term(conn, *, at, occ, resolution, dte, pnl=10.0):
+    """Like `_predict`, but with a configurable `dte` -- the one field
+    `_long_term_target_dte_target` reads, straight off `PredictionRow` itself."""
+    due = at + dt.timedelta(hours=1.0)
+    record_shadow_candidate(
+        conn, cycle_at=at, market_date=at.astimezone(ET).date(), rank=1,
+        occ_symbol=occ, root="TSLA", right="C", strike=400.0,
+        expiry=dt.date(2026, 11, 20), dte=dte, entry_price=1.20, bid=1.10,
+        ask=1.30, mid=1.20, delta=0.3, gamma=0.01, theta=-0.5, vega=0.1,
+        iv=0.5, spot=400.0, spot_source="t", signal="long_term", confidence=0.55,
+        hold_hours=1.0, risk_allowed=True, refusing_rule=None, quantity=1,
+        resolve_after=due)
+    row = conn.execute(
+        "SELECT id FROM shadow_prediction WHERE cycle_at = ? AND occ_symbol = ?",
+        (at.astimezone(dt.UTC).isoformat(), occ)).fetchone()
+    resolve_prediction(conn, int(row["id"]), exit_at=due, exit_price=1.0,
+                       exit_source="book", pnl_dollars=pnl, pnl_pct=0.25,
+                       resolution=resolution)
+
+
+def _independent_graded(conn, strategy):
+    rows = pt.strategy_outcomes_since_version(conn, strategy)
+    return [r for r in rows if r.resolution in ("WIN", "LOSS")]
+
+
+def test_macd_rsi_rsi_low_target_is_the_median_rsi_among_winning_calls(ledger):
+    """3 winning CALLS at RSI 20/30/40, a LOSS at RSI 25 that must be ignored, and a
+    winning PUT at RSI 70 that must be excluded (not this key's side)."""
+    _predict_macd_rsi(ledger, at=BASE, occ="TSLA261120C05001", resolution="WIN", mr_rsi=20.0)
+    _predict_macd_rsi(ledger, at=BASE + dt.timedelta(hours=2), occ="TSLA261120C05002",
+                      resolution="WIN", mr_rsi=30.0)
+    _predict_macd_rsi(ledger, at=BASE + dt.timedelta(hours=4), occ="TSLA261120C05003",
+                      resolution="WIN", mr_rsi=40.0)
+    _predict_macd_rsi(ledger, at=BASE + dt.timedelta(hours=6), occ="TSLA261120C05004",
+                      resolution="LOSS", mr_rsi=25.0, pnl=-10.0)
+    _predict_macd_rsi(ledger, at=BASE + dt.timedelta(hours=8), occ="TSLA261120C05005",
+                      resolution="WIN", mr_rsi=70.0)
+    graded = _independent_graded(ledger, "macd_rsi")
+    target = pt._macd_rsi_rsi_low_target(ledger, graded)
+    assert target == pytest.approx(30.0)
+
+
+def test_macd_rsi_rsi_low_target_is_none_with_zero_wins(ledger):
+    _predict_macd_rsi(ledger, at=BASE, occ="TSLA261120C05006", resolution="LOSS",
+                      mr_rsi=22.0, pnl=-10.0)
+    graded = _independent_graded(ledger, "macd_rsi")
+    assert pt._macd_rsi_rsi_low_target(ledger, graded) is None
+
+
+def test_macd_rsi_rsi_low_target_skips_a_win_with_no_recorded_feature_row(ledger):
+    """A row from before raw-feature-capture shipped (no `shadow_decision_features` row at
+    all) must be skipped, never treated as a move of zero."""
+    _predict(ledger, at=BASE, occ="TSLA261120C05007", signal="macd_rsi",
+            resolution="WIN")   # no features=
+    _predict_macd_rsi(ledger, at=BASE + dt.timedelta(hours=2), occ="TSLA261120C05008",
+                      resolution="WIN", mr_rsi=35.0)
+    graded = _independent_graded(ledger, "macd_rsi")
+    target = pt._macd_rsi_rsi_low_target(ledger, graded)
+    assert target == pytest.approx(35.0)
+
+
+def test_macd_rsi_rsi_high_target_is_the_median_rsi_among_winning_puts(ledger):
+    """The mirror: 3 winning PUTS at RSI 60/70/80, a LOSS at RSI 65 ignored, a winning CALL
+    at RSI 20 excluded."""
+    _predict_macd_rsi(ledger, at=BASE, occ="TSLA261120P05101", resolution="WIN", mr_rsi=60.0)
+    _predict_macd_rsi(ledger, at=BASE + dt.timedelta(hours=2), occ="TSLA261120P05102",
+                      resolution="WIN", mr_rsi=70.0)
+    _predict_macd_rsi(ledger, at=BASE + dt.timedelta(hours=4), occ="TSLA261120P05103",
+                      resolution="WIN", mr_rsi=80.0)
+    _predict_macd_rsi(ledger, at=BASE + dt.timedelta(hours=6), occ="TSLA261120P05104",
+                      resolution="LOSS", mr_rsi=65.0, pnl=-10.0)
+    _predict_macd_rsi(ledger, at=BASE + dt.timedelta(hours=8), occ="TSLA261120P05105",
+                      resolution="WIN", mr_rsi=20.0)
+    graded = _independent_graded(ledger, "macd_rsi")
+    target = pt._macd_rsi_rsi_high_target(ledger, graded)
+    assert target == pytest.approx(70.0)
+
+
+def test_macd_rsi_rsi_high_target_is_none_with_zero_wins(ledger):
+    _predict_macd_rsi(ledger, at=BASE, occ="TSLA261120P05106", resolution="LOSS",
+                      mr_rsi=62.0, pnl=-10.0)
+    graded = _independent_graded(ledger, "macd_rsi")
+    assert pt._macd_rsi_rsi_high_target(ledger, graded) is None
+
+
+def test_macd_rsi_rsi_high_target_skips_a_win_with_no_recorded_feature_row(ledger):
+    _predict(ledger, at=BASE, occ="TSLA261120P05107", signal="macd_rsi",
+            resolution="WIN")   # no features=
+    _predict_macd_rsi(ledger, at=BASE + dt.timedelta(hours=2), occ="TSLA261120P05108",
+                      resolution="WIN", mr_rsi=75.0)
+    graded = _independent_graded(ledger, "macd_rsi")
+    target = pt._macd_rsi_rsi_high_target(ledger, graded)
+    assert target == pytest.approx(75.0)
+
+
+def test_macd_rsi_adx_flat_target_is_the_median_adx_among_wins_either_side(ledger):
+    """3 wins at ADX 10/20/30 (one CALL, one PUT, one high-RSI PUT -- side is irrelevant to
+    this key), a LOSS at ADX 25 that must be ignored."""
+    _predict_macd_rsi(ledger, at=BASE, occ="TSLA261120C05201", resolution="WIN", mr_adx=10.0)
+    _predict_macd_rsi(ledger, at=BASE + dt.timedelta(hours=2), occ="TSLA261120P05202",
+                      resolution="WIN", mr_adx=20.0)
+    _predict_macd_rsi(ledger, at=BASE + dt.timedelta(hours=4), occ="TSLA261120P05203",
+                      resolution="WIN", mr_adx=30.0)
+    _predict_macd_rsi(ledger, at=BASE + dt.timedelta(hours=6), occ="TSLA261120C05204",
+                      resolution="LOSS", mr_adx=25.0, pnl=-10.0)
+    graded = _independent_graded(ledger, "macd_rsi")
+    target = pt._macd_rsi_adx_flat_target(ledger, graded)
+    assert target == pytest.approx(20.0)
+
+
+def test_macd_rsi_adx_flat_target_is_none_with_zero_wins(ledger):
+    _predict_macd_rsi(ledger, at=BASE, occ="TSLA261120C05205", resolution="LOSS",
+                      mr_adx=18.0, pnl=-10.0)
+    graded = _independent_graded(ledger, "macd_rsi")
+    assert pt._macd_rsi_adx_flat_target(ledger, graded) is None
+
+
+def test_macd_rsi_adx_flat_target_skips_a_win_with_no_recorded_feature_row(ledger):
+    _predict(ledger, at=BASE, occ="TSLA261120C05206", signal="macd_rsi",
+            resolution="WIN")   # no features=
+    _predict_macd_rsi(ledger, at=BASE + dt.timedelta(hours=2), occ="TSLA261120C05207",
+                      resolution="WIN", mr_adx=28.0)
+    graded = _independent_graded(ledger, "macd_rsi")
+    target = pt._macd_rsi_adx_flat_target(ledger, graded)
+    assert target == pytest.approx(28.0)
+
+
+def test_long_term_target_dte_is_the_median_dte_among_wins(ledger):
+    """3 wins at DTE 20/28/35, a LOSS at DTE 90 that must be ignored -- a loss says nothing
+    about where the target should sit."""
+    _predict_long_term(ledger, at=BASE, occ="TSLA261128C05301", resolution="WIN", dte=20)
+    _predict_long_term(ledger, at=BASE + dt.timedelta(hours=2), occ="TSLA261205C05302",
+                       resolution="WIN", dte=28)
+    _predict_long_term(ledger, at=BASE + dt.timedelta(hours=4), occ="TSLA261212C05303",
+                       resolution="WIN", dte=35)
+    _predict_long_term(ledger, at=BASE + dt.timedelta(hours=6), occ="TSLA270207C05304",
+                       resolution="LOSS", dte=90, pnl=-10.0)
+    graded = _independent_graded(ledger, "long_term")
+    target = pt._long_term_target_dte_target(ledger, graded)
+    assert target == pytest.approx(28.0)
+
+
+def test_long_term_target_dte_is_none_with_zero_wins(ledger):
+    _predict_long_term(ledger, at=BASE, occ="TSLA261128C05305", resolution="LOSS",
+                       dte=30, pnl=-10.0)
+    graded = _independent_graded(ledger, "long_term")
+    assert pt._long_term_target_dte_target(ledger, graded) is None
+
+
+def test_long_term_target_dte_skips_a_win_with_no_readable_dte(ledger):
+    """`dte=None` (unknown) is skipped, never treated as zero -- CLAUDE.md section 2."""
+    _predict_long_term(ledger, at=BASE, occ="TSLA261128C05306", resolution="WIN", dte=None)
+    _predict_long_term(ledger, at=BASE + dt.timedelta(hours=2), occ="TSLA261205C05307",
+                       resolution="WIN", dte=42)
+    graded = _independent_graded(ledger, "long_term")
+    target = pt._long_term_target_dte_target(ledger, graded)
+    assert target == pytest.approx(42.0)
+
+
+@pytest.mark.parametrize(("strategy", "key", "fn_name"), [
+    ("macd_rsi", "macd_rsi_rsi_low", "_macd_rsi_rsi_low_target"),
+    ("macd_rsi", "macd_rsi_rsi_high", "_macd_rsi_rsi_high_target"),
+    ("macd_rsi", "macd_rsi_adx_flat", "_macd_rsi_adx_flat_target"),
+    ("long_term", "long_term_target_dte", "_long_term_target_dte_target"),
+])
+def test_each_newly_built_key_is_registered_for_real_through_propose_nudge(
+        ledger, strategy, key, fn_name):
+    """Unlike the eight keys that still say "no measured-target method", these four must
+    produce an actual `Proposal` through the full `propose_nudge` path once the real
+    function (not a test double) is registered back for just this test -- mirrors
+    `test_opening_drive_move_threshold_is_registered_for_real`."""
+    fn = getattr(pt, fn_name)
+    pt.register_measured_target(key, fn)
+    if strategy == "macd_rsi":
+        if key == "macd_rsi_rsi_low":
+            mr_rsi, mr_adx = 20.0, None
+        elif key == "macd_rsi_rsi_high":
+            mr_rsi, mr_adx = 70.0, None
+        else:
+            mr_rsi, mr_adx = None, 15.0
+        for i in range(pt.MIN_TRADES_TO_PROPOSE):
+            _predict_macd_rsi(ledger, at=BASE + dt.timedelta(hours=2 * i),
+                              occ=f"TSLA261120C053{i:02d}", resolution="WIN",
+                              mr_rsi=mr_rsi, mr_adx=mr_adx)
+    else:
+        for i in range(pt.MIN_TRADES_TO_PROPOSE):
+            _predict_long_term(ledger, at=BASE + dt.timedelta(hours=2 * i),
+                               occ=f"TSLA261205C054{i:02d}", resolution="WIN", dte=28)
+    current = BOUNDS[key][0]
+    out = pt.propose_nudge(ledger, strategy, key, current_value=current)
+    assert isinstance(out, pt.Proposal), out
+    assert out.independent_n == pt.MIN_TRADES_TO_PROPOSE
+
+
+def test_the_newly_built_and_the_still_unbuilt_keys_are_correct_at_import_time():
+    """The real module-level registry (a fresh process, bypassing the per-test autouse
+    clear): the four keys built tonight must be registered, and the four keys reasoned
+    out of scope (structural-zero sample / a pre-registered statistical correction /
+    exit-side circularity -- see the module docstring) must NOT be, so nobody mistakes an
+    import-time no-op for a real method later."""
+    import subprocess
+    import sys
+
+    out = subprocess.run(
+        [sys.executable, "-c",
+         "import tbot.learning.parameter_tuner as pt; "
+         "built = ['macd_rsi_rsi_low', 'macd_rsi_rsi_high', 'macd_rsi_adx_flat', "
+         "'long_term_target_dte']; "
+         "print(all(k in pt._MEASURED_TARGET_FNS for k in built)); "
+         "not_built = ['strategy_space_bound_z', 'strategy_space_min_fold_fraction', "
+         "'long_term_stop_fraction', 'long_term_take_profit_fraction']; "
+         "print(all(k not in pt._MEASURED_TARGET_FNS for k in not_built))"],
+        capture_output=True, text=True, check=True, timeout=30)
+    assert out.stdout.splitlines() == ["True", "True"], out.stdout + out.stderr

@@ -25,46 +25,134 @@ equivalent yet -- see the module docstring's "What this module does NOT do yet" 
 
 **What this module does NOT do yet, stated plainly rather than faked.** Computing a
 genuinely principled ``measured_target`` -- "what should this value actually become" --
-needs data this repository does not currently record, for two DIFFERENT reasons that
-audit 2026-11-07 section 3.6 found this docstring conflating. The entry-side knobs
-(``macd_rsi_rsi_low``/``_high``, ``macd_rsi_adx_flat``, ``opening_drive_move_threshold``)
-would need the RAW feature value at the moment each trade fired (the actual RSI reading,
-the actual ADX reading, the actual move percentage) -- ``tbot.storage.shadow.
-PredictionRow`` stores only a derived ``confidence`` scalar, never the raw reading itself.
-That is a missing-feature gap: those strategies already have real, resolved rows in
-the shadow record; they are just missing one column of it, which the raw-feature-
-capture work closes incrementally, strategy by strategy. ``strategy_space_bound_z`` is
-not the same kind of gap: ``strategy_space`` tracks its fires in its own separate store
-(``tbot.strategy_space``) and has never written a single row to the shadow record --
-its sample is STRUCTURALLY zero, not merely small, and will stay zero after raw-feature
-capture ships, because that work only adds columns to rows this strategy never writes in
-the first place. The exit-side fraction knobs (``long_term_stop_fraction``,
-``long_term_take_profit_fraction``) have a subtler problem: the realised ``pnl_pct`` of a
-LOSS row is already shaped by the CURRENT stop fraction (that is what cut it there), so
-simply averaging realised losses mostly just measures the existing setting back at itself,
-not a better one -- a genuinely principled answer needs the position's maximum favourable/
-adverse excursion along the way, which is not stored either. **So :func:`propose_nudge`
-honestly returns :class:`Insufficient` with a stated reason for eight of the nine
-whitelisted keys today** -- not a placeholder number, not a proxy computed from the wrong
-data. This mirrors ``tbot.learning.model_proposed_books`` shipping with zero live proposals
-because its sidecar has no credential: real, tested infrastructure that currently produces
-nothing actionable for most of its keys, because what they need is not ready, is an
-established, honest pattern in this repository, not a half-built feature.
-:func:`register_measured_target` is how a real method gets added, per key, once the data it
-needs is logged -- see that function's own docstring for exactly what each key would need.
+needs data this repository does not currently record, or runs into a statistical problem
+that no amount of data fixes, for THREE different reasons across the nine whitelisted keys
+(audit 2026-11-07 section 3.6 first found two of these being conflated; investigated fully,
+key by key, 8 Nov 2026).
 
-**``opening_drive_move_threshold`` is the one exception (8 Nov 2026).** Its own raw
-decision-time reading -- the actual move percentage that fired it, ``od_move`` in
-``shadow_decision_features`` -- has been captured since the raw-feature-capture work
-landed (commit ``488cf785``, 7 Nov). :func:`_opening_drive_move_threshold_target`, below,
-reads it: the median absolute move among this strategy's own independent WINNING trades.
-Chosen over a more elaborate separator (e.g. a logistic boundary between winners and
-losers) because the sample is still thin -- a median is the simplest statistic that does
-not pretend more precision than ~20-30 points actually support, and it is stated here as a
-decision, not a validated finding: nothing has measured whether a threshold set this way
-would have changed this strategy's real expectancy. ``None`` when there are zero winning
-trades with a readable ``od_move`` -- never a guessed number. The other eight keys are
-unaffected and still return ``Insufficient`` exactly as before.
+1. **A missing-feature gap, now closed for every entry-side knob it applied to.** The
+   entry-side knobs (``macd_rsi_rsi_low``/``_high``, ``macd_rsi_adx_flat``,
+   ``opening_drive_move_threshold``) each need the RAW feature value at the moment a trade
+   fired (the actual RSI reading, the actual ADX reading, the actual move percentage) --
+   ``tbot.storage.shadow.PredictionRow`` stores only a derived ``confidence`` scalar, never
+   the raw reading itself. ``opening_drive_move_threshold`` closed this gap first (8 Nov
+   2026, see below); ``macd_rsi_rsi_low``, ``macd_rsi_rsi_high`` and ``macd_rsi_adx_flat``
+   close it the same night, below, reading ``mr_rsi``/``mr_adx`` from
+   ``shadow_decision_features`` (RAW-FEATURE-CAPTURE, 7 Nov 2026, commit ``488cf785``) the
+   same way. ``long_term_target_dte`` never had this gap at all: a candidate's
+   days-to-expiry is a column ``record_shadow_candidate`` has always written for every
+   signal (``dte=q.dte(asof)``, ``tbot.storage.shadow.candidate_columns``), so
+   :func:`_long_term_target_dte_target`, below, reads ``PredictionRow.dte`` directly, no
+   ``shadow_decision_features`` lookup needed. **Four of the nine keys now have a real
+   method; see "the four built tonight" below.**
+
+2. **A structural-zero sample, which no feature column can fix.**
+   ``strategy_space_bound_z`` and ``strategy_space_min_fold_fraction`` are not a
+   missing-feature gap: ``strategy_space`` tracks its fires in its own separate store
+   (``tbot.strategy_space.shadow.ShadowBook``, a JSONL file) and has never written a single
+   row to the shadow record (confirmed by reading ``tbot.learning.tier_promotion``'s own
+   module docstring and ``_graded_rows``, which filters on ``row.signal in
+   STRATEGY_TAGS["strategy_space"]`` against the shared shadow record and finds nothing) --
+   its sample is STRUCTURALLY zero, not merely small, and stays zero after any amount of
+   raw-feature-capture work, because that work only adds columns to rows this strategy
+   never writes in the first place. Concretely: :func:`propose_nudge` computes
+   ``strategy_outcomes_since_version(conn, "strategy_space")`` and checks it against
+   :data:`MIN_TRADES_TO_PROPOSE` *before* it ever looks a key up in the measured-target
+   registry, so ``n`` is always ``0`` for this strategy and the floor check refuses the
+   nudge before a registered function could ever run -- registering one here would be
+   exactly the "built, tested and never called" component CLAUDE.md's working-practice
+   section names as a defect, not a feature, so none is registered. (Reconciling
+   ``strategy_space``'s own store with the shared shadow record so one gate genuinely covers
+   every shadow strategy is real, separately scoped work -- ``tier_promotion``'s own
+   docstring already flags it as not done -- and is a bigger change than this module's own
+   remit of registering functions against the existing floor.) **A second, independent
+   reason also rules these two out even setting the sample question aside.**
+   ``strategy_space_bound_z`` and ``strategy_space_min_fold_fraction`` are not "where do
+   past winners cluster" features the way an RSI level or a move threshold is -- they are
+   the pre-registered statistical gate itself (``tbot.strategy_space.evidence.gate``,
+   ``docs/strategy-space.md`` section 5): ``z=2.77`` is a Bonferroni correction for 36
+   simultaneous hypotheses at a 10% family-wise error rate (CLAUDE.md section 4), and
+   ``min_fold_fraction`` is a cross-validation robustness check on top of it. "Nudge ``z``
+   toward whatever boundary would have passed more past sides" is not a measured target in
+   the sense this module's other keys use the word -- it is adjusting a multiple-testing
+   correction based on which correction would have validated more of one's own hypotheses
+   in hindsight, which is the exact overfitting the correction exists to prevent. Even if
+   the structural-zero sample problem above were fixed, a "measured target" for either key
+   would be p-hacking dressed as a statistic, not a legitimate instance of this module's
+   own pattern -- so none is registered for a second, independent reason.
+
+3. **A causal-circularity problem that a bigger sample does not fix either.** The exit-side
+   fraction knobs (``long_term_stop_fraction``, ``long_term_take_profit_fraction``) have a
+   subtler problem: the realised ``pnl_pct`` of a LOSS row is already shaped by the CURRENT
+   stop fraction (that is what cut it there), and a WIN row's ``pnl_pct`` is symmetrically
+   capped near the current take-profit fraction (that is what closed it there), so simply
+   averaging realised outcomes mostly just measures the existing setting back at itself, not
+   a better one -- a genuinely principled answer needs the position's maximum
+   favourable/adverse excursion along the way, which this module confirmed (8 Nov 2026) is
+   STILL not stored anywhere reachable for the shadow sample these keys would be judged on.
+   Two candidate tables were checked and neither closes the gap: ``position_price_snapshot``
+   records a per-cycle bid/ask/mark for a position, but only for REAL held lots inside
+   ``Engine._run_exits``'s own loop (never for a shadow candidate that was never bought, so
+   it cannot cover the point-in-time-gated independent sample :func:`propose_nudge` actually
+   counts), and it is deliberately read by nothing today
+   (``tests/test_nothing_reads_the_position_price_snapshot.py``) -- wiring a reader here
+   would be the bigger, separately-scoped work of lifting that invariant, not a part of
+   registering a measured-target function. ``exit_shadow`` tracks a different thing
+   entirely: one hypothetical alternative-exit-rule observation per named chart rule per
+   bar, keyed on ``rule`` (e.g. ``"TR-DON(10)"``), not on an arbitrary stop/take-profit
+   fraction, and it is not joined to ``strategy_outcomes_since_version``'s own window
+   either. **So :func:`propose_nudge` honestly returns :class:`Insufficient` with a stated
+   reason for these two keys** -- not a placeholder number, not a proxy computed from the
+   wrong data. This mirrors ``tbot.learning.model_proposed_books`` shipping with zero live
+   proposals because its sidecar has no credential: real, tested infrastructure that
+   currently produces nothing actionable for these two keys, because what they need is not
+   ready, is an established, honest pattern in this repository, not a half-built feature.
+   :func:`register_measured_target` is how a real method gets added, once the position's own
+   excursion along its hold is logged somewhere the independent shadow sample can read it --
+   see that function's own docstring for exactly what each key would need.
+
+**``opening_drive_move_threshold`` was the first (8 Nov 2026), and three more keys join it
+the same night.** Its own raw decision-time reading -- the actual move percentage that
+fired it, ``od_move`` in ``shadow_decision_features`` -- has been captured since the
+raw-feature-capture work landed (commit ``488cf785``, 7 Nov).
+:func:`_opening_drive_move_threshold_target`, below, reads it: the median absolute move
+among this strategy's own independent WINNING trades. Chosen over a more elaborate
+separator (e.g. a logistic boundary between winners and losers) because the sample is
+still thin -- a median is the simplest statistic that does not pretend more precision than
+~20-30 points actually support, and it is stated here as a decision, not a validated
+finding: nothing has measured whether a threshold set this way would have changed this
+strategy's real expectancy. ``None`` when there are zero winning trades with a readable
+``od_move`` -- never a guessed number.
+
+**The four built tonight (8 Nov 2026), all mirroring that exact pattern -- median of one
+raw feature among independent WINS, never a fancier separator, stated as a decision rather
+than a validated finding:**
+
+* :func:`_macd_rsi_rsi_low_target` -- the median ``mr_rsi`` among ``macd_rsi``'s own
+  independent WINNING **CALL** trades (``mr_rsi <= BOUNDS["macd_rsi_rsi_low"][1]``, which
+  separates the call side from the put side exactly, from the bound itself, because
+  ``BOUNDS["macd_rsi_rsi_low"]`` (10-45) and ``BOUNDS["macd_rsi_rsi_high"]`` (55-90) are
+  disjoint with a gap between them and a CALL can only ever fire with ``mr_rsi <= rsi_low``
+  -- no ``side`` column exists in ``shadow_decision_features``, and none is needed).
+* :func:`_macd_rsi_rsi_high_target` -- the mirror, the median ``mr_rsi`` among independent
+  WINNING **PUT** trades (``mr_rsi >= BOUNDS["macd_rsi_rsi_high"][0]``).
+* :func:`_macd_rsi_adx_flat_target` -- the median ``mr_adx`` among independent WINNING
+  trades, either side (``adx_flat`` is one shared floor, not a per-side threshold).
+* :func:`_long_term_target_dte_target` -- the median ``dte`` (``PredictionRow.dte`` itself,
+  no feature-table lookup) among ``long_term``'s own independent WINNING trades. Unlike the
+  two exit-side fraction knobs in reason 3 above, this one is NOT subject to the
+  current-setting-measures-itself circularity: a lot's DTE is fixed at entry, before any
+  exit rule ever runs, so a WIN's ``dte`` is not mechanically shaped by
+  ``long_term_target_dte`` the way a LOSS's ``pnl_pct`` is shaped by the current stop
+  fraction. The contract picker (``compute.long_term``'s own sort) chooses the AVAILABLE
+  survivor whose DTE sits closest to the target within ``[long_term_min_dte,
+  long_term_max_dte]``, so a WIN's recorded ``dte`` is the nearest the market actually
+  offered, not an exact copy of the target itself.
+
+The remaining four keys (``strategy_space_bound_z``, ``strategy_space_min_fold_fraction``,
+``long_term_stop_fraction``, ``long_term_take_profit_fraction``) are unaffected by tonight's
+work and still return ``Insufficient`` exactly as before, for the reasons stated in full
+above.
 
 **What IS real and fully working today:** the floor gate, the bounds check, the dead zone,
 the isolate-never-apply proposal table, and the shadow-tier demotion check
@@ -180,10 +268,13 @@ connection is handed over fresh on every call rather than captured at registrati
 because `register_measured_target` runs once at import, long before any real connection
 exists."""
 
-# Registry of per-key measured-target functions. Empty today -- see the module docstring's
-# "What this module does NOT do yet" section for exactly why, key by key. A key not in this
-# dict is not a bug to fix by guessing; it is an honest statement that no method has been
-# found yet that computes a real answer from data this repository actually records.
+# Registry of per-key measured-target functions. Five of nine registered as of 8 Nov 2026
+# -- see the module docstring's "What this module does NOT do yet" section for exactly why
+# the other four are not, key by key. A key not in this dict is not a bug to fix by
+# guessing; it is an honest statement that no method has been found yet that computes a
+# real answer from data this repository actually records (or, for two of the four, that
+# the "real answer" the key's own name suggests would be p-hacking a pre-registered
+# statistical correction, not a measured target at all -- see reason 2 above).
 _MEASURED_TARGET_FNS: dict[str, MeasuredTargetFn] = {}
 
 
@@ -240,6 +331,175 @@ def _opening_drive_move_threshold_target(
 
 
 register_measured_target("opening_drive_move_threshold", _opening_drive_move_threshold_target)
+
+
+def _macd_rsi_rsi_low_target(
+        conn: sqlite3.Connection, independent_rows_list: list[PredictionRow]) -> float | None:
+    """The median ``mr_rsi`` among ``macd_rsi``'s own independent WINNING **CALL** trades.
+
+    Reads each row's own ``mr_rsi`` from ``shadow_decision_features`` (RAW-FEATURE-CAPTURE,
+    7 Nov 2026, commit ``488cf785``) -- the actual RSI(14) reading on the bar that fired this
+    specific trade, never re-derived from ``PredictionRow`` itself, which does not carry it.
+
+    ``mr_rsi`` is the one shared feature column for both ``macd_rsi`` thresholds
+    (``macd_rsi_rsi_low`` fires a CALL, ``macd_rsi_rsi_high`` fires a PUT -- see
+    ``compute.macd_rsi.evaluate``'s own ``call``/``put`` conditions), and
+    ``shadow_decision_features`` has no stored ``side`` column. None is needed: a CALL can
+    only ever fire with ``mr_rsi <= profile.rsi_low``, and ``BOUNDS["macd_rsi_rsi_low"]`` caps
+    ``rsi_low`` itself at 45, while ``BOUNDS["macd_rsi_rsi_high"]`` floors ``rsi_high`` at 55 --
+    the two ranges are disjoint with a gap between them for any configuration the bounds allow.
+    So filtering on ``mr_rsi <= BOUNDS["macd_rsi_rsi_low"][1]`` (45) separates every CALL-side
+    reading from every PUT-side one exactly, derived from the bound itself rather than a
+    hand-picked number.
+
+    A LOSS row says nothing about where the threshold should sit, the same reasoning as
+    :func:`_opening_drive_move_threshold_target`: only WINS are read, and the median -- not a
+    mean or a fitted boundary -- because at the sample sizes this floor admits (20-30
+    independent trades) a median is the simplest statistic that does not claim more precision
+    than the data can support. A decision, not a validated finding: nothing here has measured
+    whether moving this threshold this way would improve this strategy's real expectancy.
+
+    ``None`` -- never a guessed number -- when there are zero winning CALL trades with a
+    readable ``mr_rsi``.
+    """
+    features = load_decision_features(conn, signal="macd_rsi")
+    _, call_ceiling = BOUNDS["macd_rsi_rsi_low"]
+    values = []
+    for row in independent_rows_list:
+        if row.resolution != "WIN" or row.cycle_at is None:
+            continue
+        feature_row = features.get((row.cycle_at.isoformat(), row.occ_symbol))
+        if feature_row is None:
+            continue
+        rsi = feature_row.get("mr_rsi")
+        if rsi is None or rsi > call_ceiling:
+            continue
+        values.append(rsi)
+    if not values:
+        return None
+    return statistics.median(values)
+
+
+register_measured_target("macd_rsi_rsi_low", _macd_rsi_rsi_low_target)
+
+
+def _macd_rsi_rsi_high_target(
+        conn: sqlite3.Connection, independent_rows_list: list[PredictionRow]) -> float | None:
+    """The mirror of :func:`_macd_rsi_rsi_low_target`: the median ``mr_rsi`` among
+    ``macd_rsi``'s own independent WINNING **PUT** trades.
+
+    A PUT can only ever fire with ``mr_rsi >= profile.rsi_high``, and
+    ``BOUNDS["macd_rsi_rsi_high"]`` floors ``rsi_high`` at 55, so filtering on
+    ``mr_rsi >= BOUNDS["macd_rsi_rsi_high"][0]`` (55) separates every PUT-side reading from
+    every CALL-side one exactly -- see :func:`_macd_rsi_rsi_low_target`'s own docstring for why
+    this split needs no stored ``side`` column. Every other reason (WINS only, median not a
+    fitted boundary, a decision rather than a validated finding) is identical to that function
+    and is not repeated here.
+
+    ``None`` -- never a guessed number -- when there are zero winning PUT trades with a
+    readable ``mr_rsi``.
+    """
+    features = load_decision_features(conn, signal="macd_rsi")
+    put_floor, _ = BOUNDS["macd_rsi_rsi_high"]
+    values = []
+    for row in independent_rows_list:
+        if row.resolution != "WIN" or row.cycle_at is None:
+            continue
+        feature_row = features.get((row.cycle_at.isoformat(), row.occ_symbol))
+        if feature_row is None:
+            continue
+        rsi = feature_row.get("mr_rsi")
+        if rsi is None or rsi < put_floor:
+            continue
+        values.append(rsi)
+    if not values:
+        return None
+    return statistics.median(values)
+
+
+register_measured_target("macd_rsi_rsi_high", _macd_rsi_rsi_high_target)
+
+
+def _macd_rsi_adx_flat_target(
+        conn: sqlite3.Connection, independent_rows_list: list[PredictionRow]) -> float | None:
+    """The median ``mr_adx`` among ``macd_rsi``'s own independent WINNING trades, either side.
+
+    Reads each row's own ``mr_adx`` from ``shadow_decision_features`` -- the actual ADX(14)
+    reading on the bar that fired this specific trade. Unlike ``rsi_low``/``rsi_high``,
+    ``adx_flat`` is ONE shared floor for both a CALL and a PUT (a signal of either side is
+    ``flat-ignored`` when ``r.adx < profile.adx_flat``, see ``compute.macd_rsi.evaluate``), so
+    no side split is needed or applied here: every winning trade's ``mr_adx`` counts.
+
+    A LOSS row says nothing about where the floor should sit, the same reasoning as every
+    other function in this file: only WINS are read, and the median rather than a fitted
+    boundary, for the same thin-sample reason. A decision, not a validated finding: nothing
+    here has measured whether moving this floor this way would improve this strategy's real
+    expectancy.
+
+    ``None`` -- never a guessed number -- when there are zero winning trades with a readable
+    ``mr_adx``.
+    """
+    features = load_decision_features(conn, signal="macd_rsi")
+    values = []
+    for row in independent_rows_list:
+        if row.resolution != "WIN" or row.cycle_at is None:
+            continue
+        feature_row = features.get((row.cycle_at.isoformat(), row.occ_symbol))
+        if feature_row is None:
+            continue
+        adx = feature_row.get("mr_adx")
+        if adx is None:
+            continue
+        values.append(adx)
+    if not values:
+        return None
+    return statistics.median(values)
+
+
+register_measured_target("macd_rsi_adx_flat", _macd_rsi_adx_flat_target)
+
+
+def _long_term_target_dte_target(
+        conn: sqlite3.Connection, independent_rows_list: list[PredictionRow]) -> float | None:
+    """The median ``dte`` among ``long_term``'s own independent WINNING trades.
+
+    Unlike every other function in this file, this reads ``PredictionRow.dte`` directly --
+    never a ``shadow_decision_features`` lookup -- because a candidate's days-to-expiry has
+    always been a plain column on the shared shadow record itself
+    (``tbot.storage.shadow.candidate_columns``'s own ``dte=q.dte(asof)``, written for every
+    signal, not just ``long_term``), so there is no missing-feature gap to close here the way
+    there was for ``opening_drive``/``macd_rsi``. ``conn`` is accepted and unused, only to match
+    :data:`MeasuredTargetFn`'s shared signature.
+
+    **Why this one key, and not ``long_term_stop_fraction``/``long_term_take_profit_fraction``,
+    escapes the exit-side circularity the module docstring describes (reason 3):** a lot's DTE
+    is fixed the instant it is opened, before any exit rule has run, so a WIN's ``dte`` is not
+    mechanically shaped by the CURRENT ``long_term_target_dte`` the way a LOSS's ``pnl_pct`` is
+    shaped by the current stop fraction (which is what cuts it there). The contract picker
+    (``compute.long_term``'s own sort, closest ``dte`` to the target then closest |delta| to
+    0.35) chooses whichever AVAILABLE expiry sits nearest the configured target within
+    ``[long_term_min_dte, long_term_max_dte]``, so a WIN's recorded ``dte`` is the nearest the
+    market actually offered at entry, not an exact copy of the target itself -- informative
+    about where winners actually sat, not a tautology.
+
+    A LOSS row says nothing about where the target should sit, the same reasoning as every
+    other function in this file: only WINS are read, and the median rather than a fitted
+    boundary, for the same thin-sample reason. A decision, not a validated finding: nothing
+    here has measured whether moving this target this way would improve this strategy's real
+    expectancy (CLAUDE.md section 4's ``long_term`` entry: every real variant tested lost money
+    on 21 sessions, below the 30-session floor -- this key's own method does not change that).
+
+    ``None`` -- never a guessed number -- when there are zero winning trades with a readable
+    ``dte``.
+    """
+    values = [row.dte for row in independent_rows_list
+              if row.resolution == "WIN" and row.dte is not None]
+    if not values:
+        return None
+    return statistics.median(values)
+
+
+register_measured_target("long_term_target_dte", _long_term_target_dte_target)
 
 
 def _dead_zone_floor(key: str) -> float:
