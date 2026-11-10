@@ -269,7 +269,13 @@ def test_the_live_call_sites_gave_the_drive_no_float():
     """The reader is the app: both live sites (the opening drive and MACD/RSI) hand
     ``portfolio.float_amount`` to ``drive_budget``, ``select_contract``, the funnel and the arms.
     A function that takes the float and a caller that never passes it is the shape of 'a component
-    that is built, tested and never called'."""
+    that is built, tested and never called'.
+
+    A third caller of ``drive_budget``/``select_contract`` (OPENING-DRIVE-SHADOW-GAP, 9 Nov
+    2026): ``_stage_confidence_refusal`` re-derives the budget and the contract the drive would
+    have picked, solely to record the counterfactual the confidence gate refused -- same float,
+    same guard, never a third live site. ``drive_funnel`` stays at 2: that recorder never calls
+    it."""
     import ast
 
     tree = ast.parse(Path(app_mod.__file__).read_text())
@@ -285,8 +291,8 @@ def test_the_live_call_sites_gave_the_drive_no_float():
                     k.arg == "float_in_force" for k in node.keywords)
             elif any(k.arg == "float_in_force" for k in node.keywords):
                 given[node.func.id] += 1
-    assert seen["drive_budget"] == 2 and given["drive_budget"] == 2, (seen, given)
-    assert seen["select_contract"] == 2 and given["select_contract"] == 2, (seen, given)
+    assert seen["drive_budget"] == 3 and given["drive_budget"] == 3, (seen, given)
+    assert seen["select_contract"] == 3 and given["select_contract"] == 3, (seen, given)
     assert seen["drive_funnel"] == 2 and given["drive_funnel"] == 2, (seen, given)
 
 

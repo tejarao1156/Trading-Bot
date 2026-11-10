@@ -1139,6 +1139,22 @@ class DashboardState:
     """The arm recorder's in-process counters (:class:`tbot.learning.shadow.ArmStats`), served
     on ``/api/shadow``; reset by a restart, and said so there."""
 
+    confidence_refused: object | None = None
+    """This cycle's :class:`tbot.learning.shadow.ConfidenceRefusalBatch`, or ``None``
+    (OPENING-DRIVE-SHADOW-GAP, 9 Nov 2026).
+
+    Written by the drive path (``app._stage_confidence_refusal``) on a cycle where
+    ``earned_confidence`` fell below the acting threshold -- the gate that, measured live 9 Nov
+    2026, had refused every single cycle for 11 days while leaving no record anywhere, because
+    `_opening_drive_intents` returns before any `OrderIntent` exists on that path. Read by
+    ``Application._record_shadow_loop``, which writes the row after the tick, same as
+    `rich_lifted`/`arms`. Record-only: nothing that trades reads it, and it is cleared at the
+    top of every drive read."""
+
+    confidence_refused_stats: object | None = None
+    """The confidence-refusal recorder's in-process counters
+    (:class:`tbot.learning.shadow.ConfidenceRefusalStats`); reset by a restart."""
+
     arm_sessions_done: set = field(default_factory=set)
     """``{(market_date, right)}`` this process has already taken its look at: the drive fires
     every cycle, and one session is one observation. Process-local; the table's own primary

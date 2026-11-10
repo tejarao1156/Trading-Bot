@@ -1212,6 +1212,63 @@ def test_the_drive_confidence_is_compared_to_the_acting_threshold(
         app.close()
 
 
+def test_a_confidence_refusal_still_leaves_a_shadow_prediction_row(
+        tmp_path, drive_chain):
+    """OPENING-DRIVE-SHADOW-GAP (9 Nov 2026). `_opening_drive_intents` returns `[]` the instant
+    this gate refuses -- before `select_contract` ever runs -- so without the fix below,
+    nothing reaches `result.priced_candidates` and the forward shadow loop records nothing at
+    all. Measured live: the real desk's `shadow_prediction` went dark for 11 days for exactly
+    this reason, while still visibly evaluating every cycle. This is the regression test named
+    after that mechanism: mutation-test it by reverting the `_stage_confidence_refusal` call in
+    `_opening_drive_intents` and confirming this fails.
+    """
+    from tbot.storage.shadow import CONFIDENCE_REFUSAL_RULE, CONFIDENCE_REFUSAL_SIGNAL
+
+    series = _series(DAY, open_px=400.0, last_px=402.40)
+    app = _application(tmp_path, drive_chain, series,
+                       env={"TBOT_LEARNING_ACT_THRESHOLD": "0.60"})
+    try:
+        result = app.run_once(WINDOW)
+        assert not _drive_orders(result)
+        assert any("0.60" in e for e in result.errors)
+
+        rows = app.conn.execute(
+            "SELECT occ_symbol, risk_allowed, refusing_rule, confidence, signal "
+            "FROM shadow_prediction WHERE signal = ?", (CONFIDENCE_REFUSAL_SIGNAL,)).fetchall()
+        assert rows, "the confidence refusal left no shadow_prediction row at all"
+        occ, risk_allowed, refusing_rule, confidence, signal = rows[0]
+        assert risk_allowed == 0
+        assert refusing_rule == CONFIDENCE_REFUSAL_RULE
+        assert confidence is not None and confidence < 0.60
+        assert signal == CONFIDENCE_REFUSAL_SIGNAL
+
+        feature = app.conn.execute(
+            "SELECT od_move, od_session_open FROM shadow_decision_features "
+            "WHERE occ_symbol = ?", (occ,)).fetchone()
+        assert feature is not None, "no shadow_decision_features row for the refused candidate"
+        assert feature[0] is not None, "od_move was not carried into the counterfactual record"
+    finally:
+        app.close()
+
+
+def test_a_cleared_confidence_never_also_writes_a_refusal_row(tmp_path, drive_chain):
+    """The counterfactual must never shadow a real fire: a cycle that clears the threshold
+    writes the real candidate (whatever downstream refuses or allows it), never the
+    confidence-refusal signal too."""
+    from tbot.storage.shadow import CONFIDENCE_REFUSAL_SIGNAL
+
+    series = _series(DAY, open_px=400.0, last_px=402.40)
+    app = _application(tmp_path, drive_chain, series)
+    try:
+        app.run_once(WINDOW)
+        rows = app.conn.execute(
+            "SELECT count(*) FROM shadow_prediction WHERE signal = ?",
+            (CONFIDENCE_REFUSAL_SIGNAL,)).fetchone()
+        assert rows[0] == 0
+    finally:
+        app.close()
+
+
 def test_the_earned_reason_reaches_result_errors_not_just_earneds_own_field(
         tmp_path, drive_chain):
     """review-REST3-11.json MAJOR.

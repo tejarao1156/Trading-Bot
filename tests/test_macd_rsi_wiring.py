@@ -473,11 +473,16 @@ BASE_DIGESTS: dict[str, str] = {
     # `"trend"` key, absent rather than None when `reading.trend` is None, same convention as
     # `"chart"` beside it), so the raw-feature sibling table stops discarding it. No decision
     # changes; only a new, additive meta key. Every other function above still matches.
+    # OPENING-DRIVE-SHADOW-GAP (9 Nov 2026) edited `_opening_drive_intents` on purpose: the
+    # confidence gate now stages a record-only counterfactual (`_stage_confidence_refusal`)
+    # before its own `return []`, so the 11-day gap this fixed (the gate refusing every cycle
+    # with nothing ever reaching `shadow_prediction`) cannot reopen silently. No decision
+    # changes; the real `return []` is untouched. Every other function above still matches.
     "select_contract": "751e1a7af8a1c2fe3ae83d4fd89dc77b9438d54af9b1a862d6cdea71d7ec5f90",
     "read_drive": "300f6759cfd62c92bdea96adde1793169c440993fc47672862d3547c8e0ae6b5",
     "DriveFilter": "fdf118a46b65aec72c8caed75d68b0fdb0f18e6639f8edf46dac8c9c6f6d16b4",
     "propose_signal_desk": "4f0b81b5360d4f7aa47bb1d9d2d4a520efce4bc5347b6c60bc33446bfe8e1663",
-    "_opening_drive_intents": "119354e23991752b6324cf3db67afe487adbc92bd865b22903285bca16ccb51f",
+    "_opening_drive_intents": "b4121edeaf3ee80b30db9d55074ab1bd07eec873fe1a8c973af026c64ca44cee",
 }
 
 

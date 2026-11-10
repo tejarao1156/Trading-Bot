@@ -390,8 +390,9 @@ def test_the_volatility_leg_is_unmeasured_when_nobody_computed_vega():
                 f"{path.name}:{value.lineno} hands the learning loop a bare "
                 f"vega ({rendered}); an unknown one is attributed as $0.00")
             sites += 1
-    # The drive, the news path, the signal desk, and the MACD/RSI strategy's own order meta.
-    assert sites == 4, f"expected the four known greeks dicts, found {sites}"
+    # The drive, the news path, the signal desk, the MACD/RSI strategy's own order meta, and
+    # (LONG-TERM-GREEKS, 9 Nov 2026) the long-term strategy's own order meta.
+    assert sites == 5, f"expected the five known greeks dicts, found {sites}"
 
 
 def _bare_vega_handoffs(path: pathlib.Path) -> list[tuple[int, str]]:
