@@ -1570,6 +1570,26 @@ class Engine:
     here can change which contract is held or what price it sells at.
     """
 
+    _long_term_giveback_shadow: dict[str, object] | None = field(default=None, repr=False)
+    """LONG-TERM-GIVEBACK-SHADOW (10 Nov 2026): the real give-back reading
+    (:func:`tbot.risk.exit_arms.giveback_step`, via :meth:`_giveback_reading`) THIS cycle
+    already computed for the one ``long_term`` lot it processed, if any --
+    ``occ_symbol``/``opened_at``/``venue``/``price_paid``/``quantity``/``reading`` (a
+    :class:`tbot.risk.exits.GivebackReading`). Re-established every cycle (reset to ``None``
+    at the top of :meth:`tick`, set only inside the ``is_long_term`` branch of
+    :meth:`_run_exits`), never accumulated across cycles -- the identical pattern
+    :attr:`_long_term_exit_snapshot` already established.
+
+    Before this existed, :meth:`_giveback_reading`'s own return value was computed (it has no
+    strategy check; ``giveback_enabled`` is position-generic) and then discarded for a
+    ``long_term`` lot, because ``long_term_exits.decide`` never reads it -- confirmed live:
+    two real calls on 9 Nov 2026 peaked at +$40/+$35 and closed at -$110/-$100 with nothing
+    selling them. :meth:`long_term_giveback_shadow` is the one reader, read once per cycle by
+    ``Application``, which persists it as evidence via
+    ``tbot.learning.long_term_giveback_shadow.record_giveback_shadow_reading`` -- never fed
+    back into this or any other decision.
+    """
+
     _no_bid_cycles: dict[str, int] = field(default_factory=dict)
     """Consecutive open-session cycles a held contract has had no bid.
 
@@ -1656,6 +1676,9 @@ class Engine:
         # snapshot" is always the honest default; `_run_exits` resets it again at its own
         # top, which is harmless and keeps that function correct standing alone.
         self._long_term_exit_snapshot = None
+        # LONG-TERM-GIVEBACK-SHADOW: the same reset, for the same reason -- a cycle where
+        # `_run_exits` does not run (market closed) must not keep serving a stale reading.
+        self._long_term_giveback_shadow = None
         # This cycle's two stopwatches (OPS-D1). Claimed here, from the loop,
         # where the clock it holds was made: see `tbot.ops.hostclock` for why a
         # monotonic budget cannot see the host sleep and the wall clock can.
@@ -3729,6 +3752,21 @@ class Engine:
         """
         return self._long_term_exit_snapshot
 
+    def long_term_giveback_shadow(self) -> dict[str, object] | None:
+        """The real give-back reading (:class:`tbot.risk.exits.GivebackReading`, already
+        computed by :meth:`_giveback_reading`) THIS cycle held for the one ``long_term`` lot
+        it processed, or ``None`` when there was none this cycle -- the switch off, nothing
+        held, the lot's reading itself unreadable... no: an unreadable reading is still
+        returned (``fired=None`` inside it); ``None`` here means no ``long_term`` lot was
+        processed at all. See :attr:`_long_term_giveback_shadow`'s own docstring.
+
+        The ONE public reader (LONG-TERM-GIVEBACK-SHADOW, 10 Nov 2026) -- a plain accessor,
+        never a mutation. Called from ``Application``, which persists the result via
+        ``tbot.learning.long_term_giveback_shadow.record_giveback_shadow_reading`` -- never
+        fed back into any decision.
+        """
+        return self._long_term_giveback_shadow
+
     @staticmethod
     def _next_tesla_event_date(now: dt.datetime) -> dt.date | None:
         """The next known Tesla earnings or deliveries date on or after ``now``, or ``None``.
@@ -4257,6 +4295,7 @@ class Engine:
         # long_term lot (or never reaches the is_long_term branch below) must report "no
         # exit-side context this cycle", never a stale position's data.
         self._long_term_exit_snapshot = None
+        self._long_term_giveback_shadow = None
         closed: list[str] = []
         # A held contract this cycle's source does not quote is still a held
         # contract, and it is the one most in need of an exit.
@@ -4573,6 +4612,23 @@ class Engine:
                             "next_event_date": self._next_tesla_event_date(now),
                             "real_exit_reason": str(decision.reason),
                         }
+                        # LONG-TERM-GIVEBACK-SHADOW (10 Nov 2026): `giveback_reading` above was
+                        # already computed by `_giveback_reading` (it has no strategy check)
+                        # and was about to be discarded, since `decision` came from
+                        # `long_term_exits.decide` and never reads it. Captured here, read back
+                        # once per cycle by `Application` via `long_term_giveback_shadow()`, and
+                        # persisted as evidence only -- never fed into `decision` above or any
+                        # other real choice. `None` when the switch is off (nothing read,
+                        # kept or written -- same as `_giveback_reading` itself).
+                        if giveback_reading is not None:
+                            self._long_term_giveback_shadow = {
+                                "occ_symbol": pos.occ_symbol,
+                                "opened_at": pos.opened_at,
+                                "venue": pos.venue or VENUE_UNKNOWN,
+                                "price_paid": pos.avg_cost,
+                                "quantity": pos.quantity,
+                                "reading": giveback_reading,
+                            }
                     else:
                         decision = should_exit(
                         now=now,

@@ -184,6 +184,7 @@ from tbot.engine import (
 )
 from tbot.learning import shadow as shadow_loop
 from tbot.learning.earned import earned_confidence
+from tbot.learning.long_term_giveback_shadow import record_giveback_shadow_reading
 from tbot.learning.loop import LearningLoop
 from tbot.learning.model_proposed_books import active_books
 from tbot.learning.parameter_candidates import LongTermCandidateContext
@@ -1910,6 +1911,16 @@ class Application:
         except Exception:
             log.exception("parameter-candidate test failed; trading unaffected")
 
+        # LONG-TERM-GIVEBACK-SHADOW (10 Nov 2026): the real give-back reading `_run_exits`
+        # already computed this cycle for the one `long_term` lot it processed, if any,
+        # persisted as evidence only -- never fed back into `long_term`'s own exit decision,
+        # which was already made before this runs. Right after the candidate test for the
+        # same reason: it must never be able to delay or fail a trading decision.
+        try:
+            self._record_long_term_giveback_shadow(at)
+        except Exception:
+            log.exception("long_term giveback shadow recording failed; trading unaffected")
+
         # Learning runs after the cycle and can never affect it. A failure to
         # learn must not stop the bot trading, and a failure to trade must not
         # stop it learning, so this is guarded and separate.
@@ -2986,6 +2997,29 @@ class Application:
             "long_term_context": long_term_context,
         }
         _run_tuner_candidates(self.conn, self.config, now, context=context)
+
+    def _record_long_term_giveback_shadow(self, now: dt.datetime) -> None:
+        """LONG-TERM-GIVEBACK-SHADOW (10 Nov 2026): persist the real give-back reading
+        ``Engine._run_exits`` already computed this cycle for the one ``long_term`` lot it
+        processed, if any. Reads :meth:`tbot.engine.Engine.long_term_giveback_shadow`, never
+        recomputes anything, and writes only ``long_term_giveback_shadow`` -- a reading is
+        never a trade and never reaches ``long_term``'s own real exit decision, which this
+        cycle already made before this method runs.
+
+        A no-op when there is no connection yet, no ``long_term`` lot this cycle, or the
+        held reading's own ``fired`` is unreadable for a reason that still has a bid to
+        record (handled by the recorder itself, not here) -- the only case skipped here is
+        "nothing to record at all".
+        """
+        if self.conn is None:
+            return
+        snapshot = self.engine.long_term_giveback_shadow()
+        if snapshot is None:
+            return
+        record_giveback_shadow_reading(
+            self.conn, occ_symbol=snapshot["occ_symbol"], opened_at=snapshot["opened_at"],
+            venue=snapshot["venue"], price_paid=snapshot["price_paid"],
+            quantity=snapshot["quantity"], reading=snapshot["reading"], now=now)
 
     def _run_parameter_tuner_nightly(self, now: dt.datetime) -> None:
         """TRADE-LEARNING-LOOP Phase 3: once a trading day, after the close, propose a
@@ -7541,6 +7575,54 @@ def _report_manual_close(config: dict, built_in: dict, rows: dict, env) -> str:
         return line
     except Exception:
         log.exception("could not report manual close; trading is unaffected")
+
+
+SHADOW_AUTO_PROMOTION_BOOT_KEYS: tuple[str, ...] = ("shadow_auto_promotion_enabled",)
+"""The one key this feature is made of (SHADOW-AUTO-PROMOTE, CLAUDE.md section 5). Found
+missing a boot line during the Opus end-to-end integration audit, 10 Nov 2026 -- the same
+gap `_report_manual_close` closed for its own single-key feature; mirrors it exactly."""
+
+
+def _report_shadow_auto_promotion(config: dict, built_in: dict, rows: dict, env) -> str:
+    """Say, at every boot, whether shadow strategies may auto-apply a cleared parameter
+    nudge with no human approval step, and where that answer came from.
+
+    Mirrors :func:`_report_manual_close`'s own shape for a single-key feature. Never
+    raises: this runs in ``build``.
+    """
+    try:
+        sources = value_sources(SHADOW_AUTO_PROMOTION_BOOT_KEYS, built_in, rows, env=env)
+        for key in SHADOW_AUTO_PROMOTION_BOOT_KEYS:
+            asked = built_in.get(key)
+            if str(sources[key]).startswith("settings row"):
+                asked = rows[key]
+            elif sources[key] == "environment":
+                raw = (env or {}).get(f"TBOT_{key.upper()}")
+                asked = str(raw).strip().lower() in ("1", "true", "yes", "on")
+            if key in config and asked is not None and config[key] != asked:
+                sources[key] = (f"{sources[key]}, asked {asked!r}, pinned to {config[key]!r} "
+                                f"by the {config.get('profile', '?')} profile")
+        on = config.get("shadow_auto_promotion_enabled") is True
+        values = "; ".join(
+            f"{k}={config.get(k)!r} [{sources[k]}]" for k in SHADOW_AUTO_PROMOTION_BOOT_KEYS)
+        if on:
+            text = ("ON. opening_drive/macd_rsi/strategy_space (never long_term) may have a "
+                    "cleared parameter-tuner proposal written to a live settings row with no "
+                    "human approval step, once it clears 5 independent trades with a "
+                    "genuinely positive counterfactual verdict. Every such write is logged "
+                    "loudly and recorded in strategy_parameter_auto_promotion "
+                    "(GET /api/shadow_auto_promotions). A prod profile keeps this off. "
+                    "To stop it, set shadow_auto_promotion_enabled to false and restart")
+        else:
+            text = ("OFF. No parameter proposal is ever auto-applied; every strategy's "
+                    "settings stay exactly as last set by a human. A prod profile keeps "
+                    "this off. To start it, set shadow_auto_promotion_enabled to true and "
+                    "restart")
+        line = f"shadow_auto_promotion {text}. Values and sources: {values}"
+        log.info("%s", line)
+        return line
+    except Exception:
+        log.exception("could not report shadow auto-promotion; trading is unaffected")
         return ""
 
 
@@ -7882,8 +7964,11 @@ def _report_tier_promotion(config: dict, built_in: dict, rows: dict, env) -> Non
         real_order_strategies = sorted(s for s, t in tiers.items() if t == "paper")
         log.info(
             "tier_promotion: %s may place real paper orders right now; every other listed "
-            "strategy still fires and is still graded into shadow_prediction, never ordered. "
-            "%s", ", ".join(real_order_strategies) or "no strategy", detail)
+            "strategy is shadow-tier (never ordered) -- graded into shadow_prediction ONLY "
+            "while its own handler still produces an intent to grade; a strategy whose own "
+            "confidence gate has demoted it (opening_drive's own gate can do this) may "
+            "produce none and so record nothing under its tag until that is revisited. %s",
+            ", ".join(real_order_strategies) or "no strategy", detail)
     except Exception:
         log.exception("tier_promotion: could not report the strategy tiers; trading is "
                       "unaffected")
@@ -11494,6 +11579,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     _report_macd_rsi(config, _built_in, _settings_rows, _merged_env,
                      bar_stage_mode=bar_stage.mode)
     _report_manual_close(config, _built_in, _settings_rows, _merged_env)
+    _report_shadow_auto_promotion(config, _built_in, _settings_rows, _merged_env)
     _report_strategy_space(config, _built_in, _settings_rows, _merged_env,
                            runtime=strategy_space_runtime, bar_stage_mode=bar_stage.mode)
     _report_tier_promotion(config, _built_in, _settings_rows, _merged_env)

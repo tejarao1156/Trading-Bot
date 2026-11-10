@@ -1637,3 +1637,36 @@ CREATE TABLE IF NOT EXISTS strategy_parameter_auto_promotion (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_strategy_parameter_auto_promotion_value
     ON strategy_parameter_auto_promotion(strategy, key, new_value);
+
+-- Shadow evidence of the real give-back rung on long_term's real lots (LONG-TERM-GIVEBACK-
+-- SHADOW, 10 Nov 2026, see tbot.learning.long_term_giveback_shadow). long_term's own exit
+-- function has no profit-protection rung at all; tbot.risk.exit_arms.giveback_step is
+-- already computed every cycle for long_term's lots too (Engine._giveback_reading has no
+-- strategy check) but the reading was discarded because long_term_exits.decide never reads
+-- it. This table is the missing record of that already-computed reading -- never fed back
+-- into the real decision, never applied, read-only evidence collection below the 30-trade
+-- floor. One row per lot (occ_symbol, opened_at), upserted every cycle for last_bid/peak_bid/
+-- armed; fired_at/fired_bid/counterfactual_pnl_dollars latch on the FIRST cycle the rung
+-- would have fired and are never overwritten after.
+-- counterfactual_pnl_dollars is the raw bid-to-bid gain, never net of the real round-trip
+-- friction ($15-46/contract measured elsewhere) -- stated plainly so it is never mistaken
+-- for a net result.
+-- Local disk only, like its siblings above; not on the Postgres mirror list
+-- (tbot.storage.postgres.LEDGER_TABLES).
+CREATE TABLE IF NOT EXISTS long_term_giveback_shadow (
+    occ_symbol                   TEXT NOT NULL,
+    opened_at                    TEXT NOT NULL,   -- ISO, UTC: the lot's own fill time
+    venue                        TEXT NOT NULL,
+    price_paid                   REAL NOT NULL,
+    quantity                     REAL NOT NULL,
+    first_seen_at                TEXT NOT NULL,   -- UTC ISO-8601: first cycle this lot was seen
+    last_seen_at                 TEXT NOT NULL,   -- UTC ISO-8601: most recent cycle seen
+    last_bid                     REAL,            -- this cycle's fresh printed bid, or NULL
+    peak_bid                     REAL,            -- the highest readable bid since the fill
+    armed                        INTEGER NOT NULL DEFAULT 0,  -- 0/1: has the give-back gate latched
+    fired_at                     TEXT,            -- UTC ISO-8601: first cycle the rung would
+                                                   -- have sold, or NULL if never
+    fired_bid                    REAL,            -- the bid that cycle, or NULL
+    counterfactual_pnl_dollars   REAL,            -- raw bid-to-bid gain at fired_bid, or NULL
+    PRIMARY KEY (occ_symbol, opened_at)
+);

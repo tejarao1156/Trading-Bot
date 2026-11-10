@@ -11,6 +11,11 @@ a documented no-op"). This file proves the snapshot itself: populated correctly 
 and never populated for a lot another strategy opened.
 
 Reuses ``tests/test_long_term_exit_isolation.py``'s own ``engine_for`` fixture shape exactly.
+
+Also covers ``Engine.long_term_giveback_shadow`` (LONG-TERM-GIVEBACK-SHADOW, 10 Nov 2026),
+the sibling snapshot carrying the real give-back reading `_giveback_reading` already
+computes for a ``long_term`` lot every cycle and `long_term_exits.decide` never reads --
+reusing this exact fixture, since it is reset and populated at the identical two points.
 """
 import datetime as dt
 
@@ -160,3 +165,88 @@ def test_the_snapshot_does_not_survive_a_cycle_where_run_exits_is_skipped():
     after_close = OPEN.replace(hour=21, minute=0)
     eng.tick(after_close)
     assert eng.long_term_exit_snapshot() is None
+
+
+# -------------------------------------------------------- long_term_giveback_shadow
+def test_no_long_term_lot_held_reads_as_none_for_the_giveback_shadow_too():
+    occ = "TSLA261030C00400000"
+    q = quote(occ_symbol=occ, expiry=dt.date(2026, 10, 30), strike=400.0,
+             bid=10.00, ask=10.10, last=10.05, delta=0.35, open_interest=500)
+    snap = snapshot_of(q)
+    pf = Portfolio(starting_cash=5000.0)
+    eng = engine_for(pf, snap, marks=lambda: {})
+    eng.tick(OPEN)
+    assert eng.long_term_giveback_shadow() is None
+
+
+def test_a_held_long_term_lot_populates_the_giveback_shadow_this_cycle():
+    """The real give-back reading `_giveback_reading` already computes for this lot --
+    `long_term_exits.decide` never reads it; this is the capture `Application` persists as
+    shadow evidence."""
+    occ = "TSLA261030C00400000"
+    q = quote(occ_symbol=occ, expiry=dt.date(2026, 10, 30), strike=400.0,
+             bid=10.00, ask=10.10, last=10.05, delta=0.35, open_interest=500)
+    snap = snapshot_of(q)
+    pf = Portfolio(starting_cash=5000.0)
+    opened = OPEN - dt.timedelta(days=5)
+    bought(pf, occ, 9.00, opened)
+
+    ltlog = LongTermLog(path=None)
+    ltlog.note_entry(opened.date(), occ=occ, filled_at=opened, side="call", qty=1)
+
+    eng = engine_for(pf, snap, marks=lambda: {occ: 10.05},
+                     long_term_lot=lambda pos: ltlog.lot_side(pos) is not None,
+                     exit_rules=ExitRules(giveback_enabled=True, giveback_gate_dollars=5.0,
+                                          giveback_fraction=0.25),
+                     process_started_at=opened)
+    eng.tick(OPEN)
+
+    shadow = eng.long_term_giveback_shadow()
+    assert shadow is not None
+    assert shadow["occ_symbol"] == occ
+    assert shadow["opened_at"] == opened
+    assert shadow["price_paid"] == 9.00
+    assert shadow["quantity"] == 1
+    reading = shadow["reading"]
+    assert reading.peak_bid == 10.00
+    assert reading.armed, "a $100/contract gain is well past the $5 gate"
+    assert reading.fired is False, "the peak and the current bid are the same reading"
+
+
+def test_a_lot_another_strategy_opened_never_populates_the_giveback_shadow():
+    occ = "TSLA261030C00400000"
+    q = quote(occ_symbol=occ, expiry=dt.date(2026, 10, 30), strike=400.0,
+             bid=10.00, ask=10.10, last=10.05, delta=0.35, open_interest=500)
+    snap = snapshot_of(q)
+    pf = Portfolio(starting_cash=5000.0)
+    opened = OPEN - dt.timedelta(minutes=30)
+    bought(pf, occ, 9.00, opened)
+
+    eng = engine_for(pf, snap, marks=lambda: {occ: 10.05})
+    eng.tick(OPEN)
+    assert eng.long_term_giveback_shadow() is None
+
+
+def test_the_giveback_shadow_does_not_survive_a_cycle_where_run_exits_is_skipped():
+    """Mirrors ``test_the_snapshot_does_not_survive_a_cycle_where_run_exits_is_skipped``
+    exactly, for the sibling snapshot: both are reset at the same two points."""
+    occ = "TSLA261030C00400000"
+    q = quote(occ_symbol=occ, expiry=dt.date(2026, 10, 30), strike=400.0,
+             bid=10.00, ask=10.10, last=10.05, delta=0.35, open_interest=500)
+    pf = Portfolio(starting_cash=5000.0)
+    opened = OPEN - dt.timedelta(days=5)
+    bought(pf, occ, 9.00, opened)
+    ltlog = LongTermLog(path=None)
+    ltlog.note_entry(opened.date(), occ=occ, filled_at=opened, side="call", qty=1)
+
+    eng = engine_for(pf, snapshot_of(q), marks=lambda: {occ: 10.05},
+                     long_term_lot=lambda pos: ltlog.lot_side(pos) is not None,
+                     exit_rules=ExitRules(giveback_enabled=True, giveback_gate_dollars=5.0,
+                                          giveback_fraction=0.25),
+                     process_started_at=opened)
+    eng.tick(OPEN)
+    assert eng.long_term_giveback_shadow() is not None
+
+    after_close = OPEN.replace(hour=21, minute=0)
+    eng.tick(after_close)
+    assert eng.long_term_giveback_shadow() is None
