@@ -62,6 +62,7 @@ __all__ = [
     "BUY",
     "FLATTEN_BEFORE_CLOSE_MIN",
     "MAX_DTE",
+    "MAX_SNAPSHOT_AGE_S",
     "MIN_DTE",
     "MIN_QUOTABLE_IN_EXPIRY",
     "PRICING_BASIS",
@@ -116,6 +117,17 @@ day) -- restated rather than imported because this module must stay outside ``tb
 entirely (see the module docstring's structural-isolation paragraph). A live change to that
 default does not automatically follow here; that is a stated limitation of keeping the import
 wall intact, not an oversight.
+"""
+
+MAX_SNAPSHOT_AGE_S = 1200.0
+"""The oldest a ``ChainSnapshot`` may be and still be treated as fresh enough to open a
+structure on. Restates (does not import) ``tbot.config.DEFAULTS["max_chain_staleness_s"]``
+(1200.0 -- 20 minutes), the exact ceiling ``tbot.risk.rules.r9_quote_freshness`` already gates
+every live proposer's entry on, read against :attr:`ChainSnapshot.data_age_s`. Restated rather
+than imported, the same choice ``FLATTEN_BEFORE_CLOSE_MIN`` above already makes and for the
+same reason: this module must stay outside ``tbot.risk`` and ``tbot.config`` entirely (see the
+module docstring's structural-isolation paragraph), so a live change to that default does not
+automatically follow here.
 """
 
 STRUCTURES = (
@@ -361,11 +373,59 @@ def reprice(plan: StructurePlan, snapshot: ChainSnapshot) -> float | None:
     return total
 
 
-def flatten_reached(now: dt.datetime) -> bool | None:
+def _safe_to_open_structure(now: dt.datetime, snapshot: ChainSnapshot, *,
+                            max_snapshot_age_s: float = MAX_SNAPSHOT_AGE_S) -> bool:
+    """Whether a NEW structure may be opened this cycle -- the predicate a future live caller
+    must run before :func:`build_structures`, not wired into that caller yet (see the module
+    docstring; nothing in :mod:`tbot.app` calls this today).
+
+    Refuses (returns ``False``) when any one of three things is true, and otherwise allows:
+
+    1. ``now`` is not inside today's regular trading session -- before the open, at or after
+       the close, checked the same way ``tbot.compute.opening_drive`` and
+       ``tbot.risk.exits`` already do (``session_for(...)`` then ``Session.contains``). This
+       is the real bug this function exists to close: this arm's first live day opened all 8
+       of its structures at 02:40 ET -- hours before the open, on what amounts to a 0-DTE
+       basis for that session -- and every one resolved UNRESOLVABLE at 15:40 ET with no P&L,
+       because nothing had ever checked whether the cycle opening them was inside a session.
+    2. ``snapshot`` is not fresh enough for this cycle: its own ``data_age_s`` exceeds
+       ``max_snapshot_age_s`` (:data:`MAX_SNAPSHOT_AGE_S`, restated from the exact ceiling
+       ``tbot.risk.rules.r9_quote_freshness`` already gates every live proposer's entry on --
+       see that constant's own docstring for why restated rather than imported).
+    3. today is not a real trading day at all (a weekend or an exchange holiday) --
+       ``session_for`` reads this from the exchange calendar, never a hand-rolled weekday
+       check (CLAUDE.md section 1). In practice this is the same ``session is None`` branch
+       that refuses case 1 on any non-trading day; it is named separately here only because
+       the caller asked for it as its own condition.
+
+    Pure: reads only its own arguments, mutates nothing, makes no I/O call. ``now`` must be
+    timezone-aware (CLAUDE.md section 1: a naive datetime is an error, never a default-to-UTC).
+    """
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    local = now.astimezone(ET)
+    session = session_for(local.date())
+    if session is None or not session.contains(local):
+        return False
+    return snapshot.data_age_s <= max_snapshot_age_s
+
+
+def flatten_reached(now: dt.datetime) -> bool:
     """Whether this session's flatten cutoff (``FLATTEN_BEFORE_CLOSE_MIN`` before the
     exchange-calendar close) has arrived.
 
-    ``None`` when ``now``'s Eastern date is not a trading day at all (nothing to flatten).
+    ``True`` when ``now``'s Eastern date is not a trading day at all (a weekend or an
+    exchange holiday). There is no session today for a cutoff to be measured against, and a
+    structure still open on a day with no session is unambiguously overdue to resolve, not
+    merely unanswerable -- the honest, definite reading, not an estimate. Returning ``None``
+    here used to collapse, at this function's one live caller (``app.py``'s
+    ``reached = bool(_vrp_flatten_reached(at))``), into ``False`` ("not reached yet"): a
+    structure still open going into a weekend or a holiday was therefore never flattened and
+    stayed open forever, resolved by nothing, because the caller never asks again in a way
+    that produces a different verdict. ``True`` makes the same caller resolve it instead, the
+    same outcome every other non-pricing condition in this module already produces when a
+    position cannot honestly be left open.
+
     ``now`` must be timezone-aware (CLAUDE.md section 1: a naive datetime is an error, never a
     default-to-UTC).
     """
@@ -374,7 +434,7 @@ def flatten_reached(now: dt.datetime) -> bool | None:
     local = now.astimezone(ET)
     session = session_for(local.date())
     if session is None:
-        return None
+        return True
     cutoff = session.close - dt.timedelta(minutes=FLATTEN_BEFORE_CLOSE_MIN)
     return local >= cutoff
 

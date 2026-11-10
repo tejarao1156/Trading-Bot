@@ -15,9 +15,11 @@ import pytest
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.market_calendar import ET
 from tbot.research.vrp_shadow import (
+    MAX_SNAPSHOT_AGE_S,
     MIN_QUOTABLE_IN_EXPIRY,
     STRUCTURES,
     StructurePlan,
+    _safe_to_open_structure,
     build_structures,
     flatten_reached,
     front_expiry,
@@ -275,11 +277,76 @@ def test_flatten_not_yet_one_minute_before_the_cutoff():
     assert flatten_reached(at) is False
 
 
-def test_flatten_reached_is_none_on_a_weekend():
+def test_flatten_reached_is_true_on_a_weekend_so_an_open_structure_is_not_stuck_forever():
+    # S4-FLATTEN-WEEKEND, 10 Nov 2026: `flatten_reached` used to return `None` on a
+    # non-trading day. The one live caller, `app.py`'s own
+    # `reached = bool(_vrp_flatten_reached(at))`, collapses `None` into `False` -- "not
+    # reached yet" -- so a structure still open going into a weekend was never flattened and
+    # stayed open forever, resolved by nothing. `True` is the honest, definite answer: there
+    # is no session today to measure a cutoff against, and a structure still open on a day
+    # with no session is overdue, not merely unanswerable.
     saturday = dt.datetime(2026, 11, 7, 12, 0, tzinfo=ET)
-    assert flatten_reached(saturday) is None
+    assert flatten_reached(saturday) is True
+    # Mirrors app.py's own call site exactly, to prove the "stuck open forever" symptom is
+    # actually gone at the one place it was ever observed, not just at this function's own
+    # return value.
+    assert bool(flatten_reached(saturday)) is True
+
+
+def test_flatten_reached_is_true_on_an_exchange_holiday_too():
+    # Not just a weekend: any day the exchange calendar says has no session (CLAUDE.md
+    # section 1 -- holidays come from the calendar, never a hand-rolled weekday check).
+    # Thanksgiving 2026 is Thursday 26 November, a full NYSE closure.
+    thanksgiving = dt.datetime(2026, 11, 26, 12, 0, tzinfo=ET)
+    assert flatten_reached(thanksgiving) is True
 
 
 def test_flatten_reached_refuses_a_naive_datetime():
     with pytest.raises(ValueError):
         flatten_reached(dt.datetime(2026, 11, 9, 11, 0))
+
+
+# --------------------------------------------------------------------- _safe_to_open_structure
+
+# A weekday the market is genuinely open, used by every "allow"/isolation case below so only
+# the one condition under test is ever the reason for a refusal.
+_IN_SESSION = dt.datetime(2026, 11, 9, 10, 0, tzinfo=ET)     # 10:00 ET, a normal Monday
+
+
+def test_safe_to_open_structure_refuses_outside_market_hours():
+    # Reproduces the real bug exactly: this arm's first live day opened all 8 of its
+    # structures at 02:40 ET -- hours before the open -- on an otherwise ordinary trading
+    # Monday. The snapshot itself is perfectly fresh, so only the session check can be why
+    # this refuses.
+    before_open = dt.datetime(2026, 11, 9, 2, 40, tzinfo=ET)
+    snap = _full_chain()
+    assert snap.data_age_s <= MAX_SNAPSHOT_AGE_S
+    assert _safe_to_open_structure(before_open, snap) is False
+
+
+def test_safe_to_open_structure_refuses_a_stale_snapshot():
+    # In session, on a real trading day -- but the book is older than MAX_SNAPSHOT_AGE_S
+    # (restated from R9's own max_chain_staleness_s ceiling, 1200s/20 minutes).
+    fresh = _full_chain()
+    stale = dataclasses.replace(
+        fresh, ingest_ts=fresh.ingest_ts + dt.timedelta(seconds=MAX_SNAPSHOT_AGE_S + 1.0))
+    assert stale.data_age_s > MAX_SNAPSHOT_AGE_S
+    assert _safe_to_open_structure(_IN_SESSION, stale) is False
+
+
+def test_safe_to_open_structure_refuses_a_non_trading_day():
+    saturday = dt.datetime(2026, 11, 7, 10, 0, tzinfo=ET)
+    snap = _full_chain()
+    assert snap.data_age_s <= MAX_SNAPSHOT_AGE_S
+    assert _safe_to_open_structure(saturday, snap) is False
+
+
+def test_safe_to_open_structure_allows_when_in_session_fresh_and_a_trading_day():
+    snap = _full_chain()
+    assert snap.data_age_s <= MAX_SNAPSHOT_AGE_S
+    assert _safe_to_open_structure(_IN_SESSION, snap) is True
+
+
+def test_safe_to_open_structure_refuses_a_naive_datetime():
+    with pytest.raises(ValueError):
+        _safe_to_open_structure(dt.datetime(2026, 11, 9, 10, 0), _full_chain())
