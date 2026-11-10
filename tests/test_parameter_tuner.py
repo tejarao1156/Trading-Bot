@@ -140,7 +140,8 @@ def test_propose_nudge_is_honest_about_every_key_having_no_method_yet(ledger):
 
 
 def test_propose_nudge_moves_part_way_toward_the_measured_target(ledger):
-    pt.register_measured_target("long_term_stop_fraction", lambda conn, rows: 0.35)
+    pt.register_measured_target("long_term_stop_fraction",
+                                lambda conn, rows: (0.35, pt.MIN_TRADES_TO_PROPOSE))
     _independent_batch(ledger, "long_term", pt.MIN_TRADES_TO_PROPOSE)
     out = pt.propose_nudge(ledger, "long_term", "long_term_stop_fraction",
                            current_value=0.20)
@@ -153,7 +154,8 @@ def test_propose_nudge_moves_part_way_toward_the_measured_target(ledger):
 
 def test_propose_nudge_clamps_to_the_bound_even_after_the_partial_move(ledger):
     lo, hi = BOUNDS["long_term_stop_fraction"]
-    pt.register_measured_target("long_term_stop_fraction", lambda conn, rows: hi + 10.0)
+    pt.register_measured_target("long_term_stop_fraction",
+                                lambda conn, rows: (hi + 10.0, pt.MIN_TRADES_TO_PROPOSE))
     _independent_batch(ledger, "long_term", pt.MIN_TRADES_TO_PROPOSE)
     out = pt.propose_nudge(ledger, "long_term", "long_term_stop_fraction",
                            current_value=hi - 0.01)
@@ -162,7 +164,8 @@ def test_propose_nudge_clamps_to_the_bound_even_after_the_partial_move(ledger):
 
 
 def test_propose_nudge_respects_the_dead_zone(ledger):
-    pt.register_measured_target("long_term_stop_fraction", lambda conn, rows: 0.2001)
+    pt.register_measured_target("long_term_stop_fraction",
+                                lambda conn, rows: (0.2001, pt.MIN_TRADES_TO_PROPOSE))
     _independent_batch(ledger, "long_term", pt.MIN_TRADES_TO_PROPOSE)
     out = pt.propose_nudge(ledger, "long_term", "long_term_stop_fraction",
                            current_value=0.20)
@@ -205,6 +208,76 @@ def test_record_proposal_is_idempotent_on_strategy_and_key(ledger):
     rows = pt.proposal_rows(ledger)
     assert len(rows) == 1
     assert rows[0]["status"] == "proposed"       # the later write replaced the row
+
+
+def test_a_rejection_never_overwrites_a_still_live_proposed_row(ledger):
+    """INTEGRATION-AUDIT-9NOV: without this guard, the nightly measured pass's own
+    `Insufficient` (e.g. a key with no measured-target method -- exactly the keys a
+    model-sourced nudge exists to help with) would silently erase a still-untested
+    proposed row the same night, before candidate testing or shadow auto-promotion ever
+    sees it."""
+    proposed = pt.Proposal(strategy="long_term", key="long_term_stop_fraction",
+                           current_value=0.20, proposed_value=0.25,
+                           measured_target=0.35, independent_n=24)
+    pt.record_proposal(ledger, proposed, now=BASE, source="model")
+    rejection = pt.Insufficient("long_term", "long_term_stop_fraction", 0,
+                               "no measured-target method registered for this key")
+    pt.record_proposal(ledger, rejection, now=BASE + dt.timedelta(hours=1))
+    (row,) = pt.proposal_rows(ledger)
+    assert row["status"] == "proposed"
+    assert row["proposed_value"] == 0.25
+    assert row["source"] == "model"              # untouched -- the rejection never landed
+
+
+def test_a_new_proposal_still_replaces_an_older_proposed_row(ledger):
+    """The other half of the same guard: a REJECTION is held back, but a newer, concrete
+    `Proposal` still replaces an older one unconditionally, whatever either one's source --
+    "a later cycle's answer must land" still holds for two real answers, only a rejection is
+    special-cased."""
+    first = pt.Proposal(strategy="long_term", key="long_term_stop_fraction",
+                        current_value=0.20, proposed_value=0.25,
+                        measured_target=0.35, independent_n=24)
+    pt.record_proposal(ledger, first, now=BASE, source="model")
+    second = pt.Proposal(strategy="long_term", key="long_term_stop_fraction",
+                         current_value=0.20, proposed_value=0.22,
+                         measured_target=0.22, independent_n=30)
+    pt.record_proposal(ledger, second, now=BASE + dt.timedelta(hours=1))
+    (row,) = pt.proposal_rows(ledger)
+    assert row["proposed_value"] == 0.22
+    assert row["source"] == "measured"
+
+
+def test_a_rejection_overwrites_a_prior_rejection_as_before(ledger):
+    """The guard only holds back a rejection when a PROPOSED row is standing; two
+    rejections in a row must still behave exactly as `test_record_proposal_is_idempotent_
+    on_strategy_and_key` already proves for the proposed/insufficient case."""
+    first = pt.Insufficient("long_term", "long_term_stop_fraction", 3, "only 3")
+    pt.record_proposal(ledger, first, now=BASE)
+    second = pt.Insufficient("long_term", "long_term_stop_fraction", 7, "only 7")
+    pt.record_proposal(ledger, second, now=BASE + dt.timedelta(hours=1))
+    (row,) = pt.proposal_rows(ledger)
+    assert row["independent_n"] == 7
+    assert row["reason"] == "only 7"
+
+
+def test_propose_nudge_is_insufficient_when_most_wins_have_no_feature_row(ledger):
+    """INTEGRATION-AUDIT-9NOV (found 9 Nov 2026), the exact real repro: 24 independent
+    trades clear `MIN_TRADES_TO_PROPOSE` (20), but only 1 win has a readable `od_move`
+    feature row (23 predate raw-feature-capture). Without the second floor check, this
+    would return a `Proposal` reporting `independent_n=24` while `measured_target` was
+    actually computed from a single data point."""
+    pt.register_measured_target(
+        "opening_drive_move_threshold", pt._opening_drive_move_threshold_target)
+    for i in range(23):
+        _predict(ledger, at=BASE + dt.timedelta(hours=2 * i),
+                occ=f"TSLA26112{i % 9}C0500{i:02d}000", resolution="WIN")   # no features
+    _predict_with_move(ledger, at=BASE + dt.timedelta(hours=100), occ="TSLA261120C0599000",
+                       resolution="WIN", od_move=0.25)
+    out = pt.propose_nudge(ledger, "opening_drive", "opening_drive_move_threshold",
+                           current_value=0.0015)
+    assert isinstance(out, pt.Insufficient)
+    assert out.independent_n == 1
+    assert "1 of 24" in out.reason
 
 
 def test_record_proposal_requires_a_tz_aware_now(ledger):
@@ -281,8 +354,9 @@ def test_opening_drive_target_is_the_median_absolute_move_among_wins(ledger):
                        resolution="LOSS", od_move=0.90, pnl=-10.0)
     rows = pt.strategy_outcomes_since_version(ledger, "opening_drive")
     graded = [r for r in rows if r.resolution in ("WIN", "LOSS")]
-    target = pt._opening_drive_move_threshold_target(ledger, graded)
+    target, n = pt._opening_drive_move_threshold_target(ledger, graded)
     assert target == pytest.approx(0.20)
+    assert n == 3
 
 
 def test_opening_drive_target_is_none_with_zero_wins(ledger):
@@ -301,8 +375,9 @@ def test_opening_drive_target_skips_a_win_with_no_recorded_feature_row(ledger):
                        resolution="WIN", od_move=0.40)
     rows = pt.strategy_outcomes_since_version(ledger, "opening_drive")
     graded = [r for r in rows if r.resolution in ("WIN", "LOSS")]
-    target = pt._opening_drive_move_threshold_target(ledger, graded)
+    target, n = pt._opening_drive_move_threshold_target(ledger, graded)
     assert target == pytest.approx(0.40)
+    assert n == 1
 
 
 def test_opening_drive_move_threshold_is_registered_for_real(ledger):
@@ -404,8 +479,9 @@ def test_macd_rsi_rsi_low_target_is_the_median_rsi_among_winning_calls(ledger):
     _predict_macd_rsi(ledger, at=BASE + dt.timedelta(hours=8), occ="TSLA261120C05005",
                       resolution="WIN", mr_rsi=70.0)
     graded = _independent_graded(ledger, "macd_rsi")
-    target = pt._macd_rsi_rsi_low_target(ledger, graded)
+    target, n = pt._macd_rsi_rsi_low_target(ledger, graded)
     assert target == pytest.approx(30.0)
+    assert n == 3
 
 
 def test_macd_rsi_rsi_low_target_is_none_with_zero_wins(ledger):
@@ -423,8 +499,9 @@ def test_macd_rsi_rsi_low_target_skips_a_win_with_no_recorded_feature_row(ledger
     _predict_macd_rsi(ledger, at=BASE + dt.timedelta(hours=2), occ="TSLA261120C05008",
                       resolution="WIN", mr_rsi=35.0)
     graded = _independent_graded(ledger, "macd_rsi")
-    target = pt._macd_rsi_rsi_low_target(ledger, graded)
+    target, n = pt._macd_rsi_rsi_low_target(ledger, graded)
     assert target == pytest.approx(35.0)
+    assert n == 1
 
 
 def test_macd_rsi_rsi_high_target_is_the_median_rsi_among_winning_puts(ledger):
@@ -440,8 +517,9 @@ def test_macd_rsi_rsi_high_target_is_the_median_rsi_among_winning_puts(ledger):
     _predict_macd_rsi(ledger, at=BASE + dt.timedelta(hours=8), occ="TSLA261120P05105",
                       resolution="WIN", mr_rsi=20.0)
     graded = _independent_graded(ledger, "macd_rsi")
-    target = pt._macd_rsi_rsi_high_target(ledger, graded)
+    target, n = pt._macd_rsi_rsi_high_target(ledger, graded)
     assert target == pytest.approx(70.0)
+    assert n == 3
 
 
 def test_macd_rsi_rsi_high_target_is_none_with_zero_wins(ledger):
@@ -457,8 +535,9 @@ def test_macd_rsi_rsi_high_target_skips_a_win_with_no_recorded_feature_row(ledge
     _predict_macd_rsi(ledger, at=BASE + dt.timedelta(hours=2), occ="TSLA261120P05108",
                       resolution="WIN", mr_rsi=75.0)
     graded = _independent_graded(ledger, "macd_rsi")
-    target = pt._macd_rsi_rsi_high_target(ledger, graded)
+    target, n = pt._macd_rsi_rsi_high_target(ledger, graded)
     assert target == pytest.approx(75.0)
+    assert n == 1
 
 
 def test_macd_rsi_adx_flat_target_is_the_median_adx_among_wins_either_side(ledger):
@@ -472,8 +551,9 @@ def test_macd_rsi_adx_flat_target_is_the_median_adx_among_wins_either_side(ledge
     _predict_macd_rsi(ledger, at=BASE + dt.timedelta(hours=6), occ="TSLA261120C05204",
                       resolution="LOSS", mr_adx=25.0, pnl=-10.0)
     graded = _independent_graded(ledger, "macd_rsi")
-    target = pt._macd_rsi_adx_flat_target(ledger, graded)
+    target, n = pt._macd_rsi_adx_flat_target(ledger, graded)
     assert target == pytest.approx(20.0)
+    assert n == 3
 
 
 def test_macd_rsi_adx_flat_target_is_none_with_zero_wins(ledger):
@@ -489,8 +569,9 @@ def test_macd_rsi_adx_flat_target_skips_a_win_with_no_recorded_feature_row(ledge
     _predict_macd_rsi(ledger, at=BASE + dt.timedelta(hours=2), occ="TSLA261120C05207",
                       resolution="WIN", mr_adx=28.0)
     graded = _independent_graded(ledger, "macd_rsi")
-    target = pt._macd_rsi_adx_flat_target(ledger, graded)
+    target, n = pt._macd_rsi_adx_flat_target(ledger, graded)
     assert target == pytest.approx(28.0)
+    assert n == 1
 
 
 def test_long_term_target_dte_is_the_median_dte_among_wins(ledger):
@@ -504,8 +585,9 @@ def test_long_term_target_dte_is_the_median_dte_among_wins(ledger):
     _predict_long_term(ledger, at=BASE + dt.timedelta(hours=6), occ="TSLA270207C05304",
                        resolution="LOSS", dte=90, pnl=-10.0)
     graded = _independent_graded(ledger, "long_term")
-    target = pt._long_term_target_dte_target(ledger, graded)
+    target, n = pt._long_term_target_dte_target(ledger, graded)
     assert target == pytest.approx(28.0)
+    assert n == 3
 
 
 def test_long_term_target_dte_is_none_with_zero_wins(ledger):
@@ -521,8 +603,9 @@ def test_long_term_target_dte_skips_a_win_with_no_readable_dte(ledger):
     _predict_long_term(ledger, at=BASE + dt.timedelta(hours=2), occ="TSLA261205C05307",
                        resolution="WIN", dte=42)
     graded = _independent_graded(ledger, "long_term")
-    target = pt._long_term_target_dte_target(ledger, graded)
+    target, n = pt._long_term_target_dte_target(ledger, graded)
     assert target == pytest.approx(42.0)
+    assert n == 1
 
 
 @pytest.mark.parametrize(("strategy", "key", "fn_name"), [

@@ -1539,6 +1539,12 @@ CREATE INDEX IF NOT EXISTS ix_model_proposed_book_status
 -- revised proposal lands rather than being silently swallowed (CLAUDE.md section 6).
 -- Local disk only; not on the Postgres mirror list, for the same reason model_proposed_book
 -- is not: a handful of rows, read only by this dashboard panel.
+-- `source` (MODEL-SOURCED-NUDGE, 9 Nov 2026): 'measured' for a parameter_tuner.propose_nudge
+-- statistical nudge, 'model' for a tbot.learning.model_proposed_nudges proposal -- the only way
+-- a reader can tell the two apart, mirroring model_proposed_book's own `origin` field exactly.
+-- NULL on a row written before this column existed (additive and defaultless, like every
+-- migration here since v4); every reader of this column treats NULL as 'measured', since
+-- parameter_tuner.propose_nudge was the only writer of this table before this column existed.
 CREATE TABLE IF NOT EXISTS strategy_parameter_proposal (
     strategy                 TEXT NOT NULL,
     key                      TEXT NOT NULL,
@@ -1551,6 +1557,7 @@ CREATE TABLE IF NOT EXISTS strategy_parameter_proposal (
     reason                   TEXT,            -- set iff status='insufficient', else NULL
     proposed_at              TEXT NOT NULL,   -- UTC ISO-8601: when this was computed
     recorded_at              TEXT NOT NULL,   -- UTC ISO-8601: when this row was written
+    source                   TEXT,            -- 'measured' | 'model'; NULL reads as 'measured'
     PRIMARY KEY (strategy, key)
 );
 CREATE INDEX IF NOT EXISTS ix_strategy_parameter_proposal_status

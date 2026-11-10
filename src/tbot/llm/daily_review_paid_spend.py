@@ -58,15 +58,46 @@ prices :mod:`tbot.llm.council_paid_models` already confirmed that night):
     case of every strategy asking every question, every single day, with the free
     panel failing every single time, rounds up to 12 * $0.0012071 = $0.0145/day.
 
-:data:`DAY_CEILING_USD` (**$0.06**) is about 4x that structural worst case, and well
-below Jev's own ``llm_day_ceiling_usd`` default (**$0.10**, ``tbot.config``).
-:data:`MONTH_CEILING_USD` (**$1.50**) keeps the same 25:1 day:month ratio the
-council's own paid-panel ledger already uses ($0.02 : $0.50), and is well below
-Jev's own ``llm_month_ceiling_usd`` ($2.50). Both are module constants, not
-settings-table rows, for the identical reason :mod:`tbot.llm.council_paid_spend`'s
-own are not: this is paper-only machinery with no caller that can reach a real
-order (see :mod:`tbot.llm.daily_review_cannot_reach_the_live_desk`'s own import-
-closure test, extended to cover this module), so there is no profile to pin.
+**Resized for MULTI-ROUND-DISCUSSION (9 Nov 2026).** The open discussion question above
+can now run up to :data:`tbot.llm.daily_review_discussion.MAX_DISCUSSION_ROUNDS` (15)
+rounds a day, per strategy, instead of one -- the per-round per-call cost above is
+UNCHANGED (the same prompt-char cap and the same ``MAX_DISCUSSION_OUT_TOKENS``; only the
+round COUNT changes), so the structural worst case is recomputed, not re-derived from
+scratch:
+
+    trades_reasonable: 4 strategies x 1 round                       =  4 question-rounds
+    funnel_too_strict: 3 strategies (skips strategy_space) x 1 round =  3 question-rounds
+    discussion:        4 strategies x up to 15 rounds                = 60 question-rounds
+    total, every strategy, every question, every round, free panel
+    failing on EVERY one, all day                                   = 67 question-rounds
+
+    67 * $0.0012071 = $0.0809/day structural worst case
+
+This worst case already assumes the stability stopping rule
+(:func:`tbot.llm.daily_review_discussion.discussion_is_stable`) never once fires across 15
+rounds, for all four strategies, every single day -- the panel's own wording would have to
+keep changing indefinitely, which is the rare tail, not the expected case (the expected case
+is a handful of rounds before the panel settles). :data:`DAY_CEILING_USD` (**$0.10**) sits
+about 1.24x above that structural worst case -- a smaller margin than the single-round
+ceiling's own 4x, a deliberate choice stated plainly rather than glossed over: the hard
+ceiling of 15 rounds is ALREADY a conservative worst-case bound (every round needing the
+paid fallback, every single day), so a further 4x on top of an already-extreme assumption
+would put the ceiling well past the operator's own accepted "a few cents a day at most."
+$0.10/day is chosen to match, not undercut, Jev's own ``llm_day_ceiling_usd`` default
+(**$0.10**, ``tbot.config``) exactly -- this fallback is capped at parity with an existing,
+already-accepted ceiling, never above it. :data:`MONTH_CEILING_USD` (**$2.50**) keeps the
+same 25:1 day:month ratio the council's own paid-panel ledger already uses ($0.02 : $0.50),
+and matches Jev's own ``llm_month_ceiling_usd`` ($2.50) for the identical reason. Both
+remain module constants, not settings-table rows, for the identical reason
+:mod:`tbot.llm.council_paid_spend`'s own are not: this is paper-only machinery with no
+caller that can reach a real order (see :mod:`tbot.llm.daily_review_cannot_reach_the_live_
+desk`'s own import-closure test, extended to cover this module), so there is no profile to
+pin. **Not claimed:** this resize is explicitly flagged in this build's own report as
+exceeding "a few cents" in the strictest reading of the operator's own words (10-12 cents,
+not 1-5) -- the real constraint kept is "no higher than an already-accepted ceiling," since
+the alternative (an unbounded resize, or silently leaving the old $0.06 ceiling to refuse
+most multi-round discussions before they could ever run) was worse in both directions
+named in this build's own brief.
 
 Once the ledger refuses (either ceiling hit, or any of the generic per-model/per-day
 backstops below), a call is simply not sent -- the same "no answer", never a retry
@@ -103,18 +134,25 @@ council_paid_spend.FILENAME` -- see the module docstring."""
 USE = "daily_review_paid"
 ROUTE = "chat"
 
-DAY_CEILING_USD = 0.06
-MONTH_CEILING_USD = 1.50
+DAY_CEILING_USD = 0.10
+MONTH_CEILING_USD = 2.50
 MONTH_WINDOW_SESSIONS = 21
 """The same month-window size ``tbot.llm.gate.LiveGate._limits``/``tbot.llm.
 council_paid_spend.limits_for`` already use (``hours.last_sessions(day, 21)``)."""
 
 # Generous backstops, not the controlling constraint (the dollar ceilings are):
 # a call-count and token-count safety net per model per day, sized well above any
-# realistic use of three fixed, hand-picked models answering at most 11-12 daily-
-# review questions, so they exist as defence in depth rather than as a limit
-# anyone is expected to approach.
-_DAY_CALLS_PER_MODEL = 100
+# realistic use of three fixed, hand-picked models answering at most 67 daily-review
+# question-rounds (MULTI-ROUND-DISCUSSION, 9 Nov 2026: up to 15 rounds of the open
+# discussion for each of 4 strategies, plus the two closed questions' own 7 -- see the
+# module docstring's recomputed arithmetic), so they exist as defence in depth rather
+# than as a limit anyone is expected to approach. Bumped from 100 to 200 the same night:
+# at the OLD $0.06 ceiling the dollar cap bound first at 83 calls, well under the old
+# 100-call backstop; at the resized $0.10 ceiling the dollar cap binds at 138 calls, so
+# the call-count backstop must sit above that or it would become the controlling
+# constraint instead of the dollar ceiling the module's own docstring states is in
+# charge.
+_DAY_CALLS_PER_MODEL = 200
 _DAY_TOKENS_PER_MODEL = 2_000_000
 _MAX_ATTEMPTS = 1
 """No retry, no fail-over: a failure is simply "did not answer", matching every

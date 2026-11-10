@@ -286,6 +286,49 @@ def test_exit_candidate_fires_when_a_tighter_stop_would_have_sold_today(conn):
     assert row["direction"] is None
 
 
+def test_exit_candidate_fires_at_most_once_per_held_lot(conn):
+    """INTEGRATION-AUDIT-9NOV (found 9 Nov 2026): without this guard, the same held lot,
+    ticked every cycle while a tighter hypothetical stop stays breached, wrote a brand new
+    `resolved` row every single cycle (`cycle_at` was part of its own idempotency key) -- one
+    held lot could clear the whole 30-trade Phase 4 floor in about 30 minutes, never 30 real,
+    separate trades. A second cycle on the SAME lot, same key, same value must not fire
+    again."""
+    real_decision = _real_exit_decision()
+    kwargs = dict(asof=ASOF, config=CFG, occ_symbol="TSLA261124C00400000", entry_price=9.00,
+                 quantity=1, mark=8.00, sellable=8.00, opened_at=OPENED_AT, expiry=EXPIRY,
+                 printed_bid=8.00, quote_age_s=5.0, next_event_date=None,
+                 real_exit_reason=str(real_decision.reason))
+    _call(conn, "long_term_stop_fraction", 0.10, now=NOW, **kwargs)
+    assert len(_rows(conn, key="long_term_stop_fraction")) == 1
+
+    # A later cycle, same lot still held, same hypothetical breach still true.
+    later = NOW + dt.timedelta(minutes=1)
+    _call(conn, "long_term_stop_fraction", 0.10, now=later, **kwargs)
+    assert len(_rows(conn, key="long_term_stop_fraction")) == 1, (
+        "the same held lot must not record a second independent trade for the same "
+        "scenario")
+
+
+def test_exit_candidate_fires_again_for_a_genuinely_different_lot(conn):
+    """The guard is scoped to `occ_symbol`, not just `(key, proposed_value)`: a later,
+    different lot must still get its own fresh chance to fire."""
+    real_decision = _real_exit_decision()
+    kwargs = dict(asof=ASOF, config=CFG, entry_price=9.00, quantity=1, mark=8.00,
+                 sellable=8.00, opened_at=OPENED_AT, expiry=EXPIRY, printed_bid=8.00,
+                 quote_age_s=5.0, next_event_date=None, real_exit_reason=str(real_decision.reason))
+    _call(conn, "long_term_stop_fraction", 0.10, now=NOW,
+         occ_symbol="TSLA261124C00400000", **kwargs)
+    assert len(_rows(conn, key="long_term_stop_fraction")) == 1
+
+    later = NOW + dt.timedelta(days=3)
+    _call(conn, "long_term_stop_fraction", 0.10, now=later,
+         occ_symbol="TSLA270101C00400000", **kwargs)
+    rows = _rows(conn, key="long_term_stop_fraction")
+    assert len(rows) == 2
+    assert {r["occ_symbol"] for r in rows} == {
+        "TSLA261124C00400000", "TSLA270101C00400000"}
+
+
 def test_exit_candidate_does_not_fire_on_an_identical_verdict(conn):
     real_decision = _real_exit_decision()
     # 0.20 is the real, shipped stop_fraction (DEFAULTS["long_term_stop_fraction"]) -- proposing

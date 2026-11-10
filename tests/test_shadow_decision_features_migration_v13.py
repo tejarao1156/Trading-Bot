@@ -15,7 +15,12 @@ SS_COLUMNS = ("ss_strength", "ss_bound", "ss_mean", "ss_sd", "ss_n", "ss_score")
 
 
 def test_schema_version_moved_to_13():
-    assert SCHEMA_VERSION == 13
+    """Pinned to >= 13, not == 13: a later migration (v14, MODEL-SOURCED-NUDGE, 9 Nov 2026 --
+    `strategy_parameter_proposal.source`) legitimately moved SCHEMA_VERSION further the same
+    night; this test only needs v13's own six columns to exist, which they still do regardless
+    of the current version -- the same convention `test_entry_greek_columns_migration_v12.py`
+    already uses for v12."""
+    assert SCHEMA_VERSION >= 13
 
 
 def test_a_fresh_store_has_all_six_columns(tmp_path):

@@ -171,10 +171,13 @@ def test_the_count_reaches_both_prompts_the_daily_review_sends(tmp_path, monkeyp
 
     by = {(s, q): p for s, q, p in sent}
     funnel = by[("opening_drive", "funnel_too_strict")]
-    discussion = by[("opening_drive", "discussion")]
+    # MULTI-ROUND-DISCUSSION (9 Nov 2026): the discussion question is tagged per round
+    # (f"discussion_r{round_number}"), never a bare "discussion" -- this fixture's
+    # capture() returns no answers, so run_discussion_rounds stops at round 1.
+    discussion = by[("opening_drive", "discussion_r1")]
     assert any(line.endswith(f": {REFUSALS}") for line in funnel.splitlines()
                if "confidence gate" in line), funnel
     assert f"refused at least {REFUSALS} check(s)" in discussion
     assert "evaluated no candidates at all today" not in discussion
-    for question in ("funnel_too_strict", "discussion"):
+    for question in ("funnel_too_strict", "discussion_r1"):
         assert "confidence gate" not in by[("macd_rsi", question)], question

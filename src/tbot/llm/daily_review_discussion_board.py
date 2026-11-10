@@ -61,11 +61,17 @@ def _reply_row(reply: DiscussionReply) -> dict:
 
 
 def strategy_entry(*, strategy: str, trades_today: int, fires_today: int | None,
-                   panel_asked: int, replies: Sequence[DiscussionReply]) -> dict:
+                   panel_asked: int, replies: Sequence[DiscussionReply],
+                   rounds_run: int = 1) -> dict:
     """One strategy's row in one day's discussion entry. ``fires_today`` is
     ``None`` for a strategy whose funnel this package cannot read (strategy_space,
     read from its own shadow book by a caller of this module) -- never a guessed
-    zero."""
+    zero.
+
+    ``rounds_run`` (MULTI-ROUND-DISCUSSION, 9 Nov 2026): how many rounds
+    :func:`tbot.llm.daily_review_discussion.run_discussion_rounds` actually ran for this
+    strategy today -- ``1`` by default, the correct value for a caller that never runs more
+    than one round (unchanged behaviour for any such caller)."""
     return {
         "strategy": str(strategy),
         "trades_today": int(trades_today),
@@ -73,6 +79,7 @@ def strategy_entry(*, strategy: str, trades_today: int, fires_today: int | None,
         "panel_asked": int(panel_asked),
         "panel_answered": len(replies),
         "replies": [_reply_row(r) for r in replies],
+        "rounds_run": int(rounds_run),
     }
 
 

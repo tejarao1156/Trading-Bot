@@ -40,7 +40,7 @@ __all__ = [
     "write_lock",
 ]
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 
@@ -1123,6 +1123,29 @@ def _migrate_v13(conn: sqlite3.Connection) -> None:
     _add_column(conn, "shadow_decision_features", "ss_n", "INTEGER")
 
 
+def _migrate_v14(conn: sqlite3.Connection) -> None:
+    """One nullable column: ``strategy_parameter_proposal.source`` (MODEL-SOURCED-NUDGE,
+    9 Nov 2026).
+
+    ``tbot.learning.model_proposed_nudges`` lets a model propose a bounded nudge for an
+    already-whitelisted tunable key, through the exact same ``strategy_parameter_proposal``
+    table ``tbot.learning.parameter_tuner``'s own statistical nudge already writes to -- the
+    only way a reader (a human at ``GET /api/parameter_proposals``, or code) can tell a
+    model-sourced row from a measured one is this column.
+
+    **Additive and defaultless**, like every migration here since v4: a row written before
+    this column existed reads NULL. Every reader treats NULL as ``'measured'`` -- the only
+    writer of this table before this migration was ``parameter_tuner.propose_nudge``'s own
+    statistical method, so that reading is not a guess, but the column itself still carries
+    no SQL-level ``DEFAULT``: a default would assert a provenance value at the schema layer
+    that only application code, not the schema, actually knows. The mirror needs nothing:
+    ``declared_columns(schema.sql)`` makes it ALTER the column onto Postgres the next time it
+    connects -- though this table is local-disk only and not on the Postgres mirror list, so
+    in practice nothing mirrors it either way.
+    """
+    _add_column(conn, "strategy_parameter_proposal", "source", "TEXT")
+
+
 def _capital_event_is_append_only(conn: sqlite3.Connection) -> None:
     """Two triggers that make the capital ledger append-only (CAPITAL-CORE, red team).
 
@@ -1174,6 +1197,7 @@ def migrate(conn: sqlite3.Connection, *,
     _migrate_v11(conn)
     _migrate_v12(conn)
     _migrate_v13(conn)
+    _migrate_v14(conn)
     _capital_event_is_append_only(conn)
     # Every version that has been applied is recorded, not just the first. The
     # previous form only ever inserted into an empty table, so a store carrying

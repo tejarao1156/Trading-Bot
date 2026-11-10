@@ -186,6 +186,7 @@ from tbot.learning import shadow as shadow_loop
 from tbot.learning.earned import earned_confidence
 from tbot.learning.loop import LearningLoop
 from tbot.learning.model_proposed_books import active_books
+from tbot.learning.parameter_candidates import LongTermCandidateContext
 from tbot.learning.parameter_candidates import run_tuner_candidates as _run_tuner_candidates
 from tbot.learning.parameter_tuner import maybe_run_nightly as _maybe_run_tuner_nightly
 from tbot.learning.precedent import PrecedentBook
@@ -2871,6 +2872,79 @@ class Application:
         self.lab.run_cycle(view, now=now,
                            capability_level=self.engine.ladder.level)
 
+    def _build_long_term_candidate_context(
+            self, now: dt.datetime, result: CycleResult) -> LongTermCandidateContext | None:
+        """The real inputs ``long_term``'s own candidate handler
+        (``tbot.learning.parameter_candidates._long_term_candidate_handler``) needs, built
+        from state THIS cycle already computed -- the wiring gap the research that preceded
+        this build named as the real blocker to TRADE-LEARNING-LOOP Phase 4 (``long_term``'s
+        candidate handler was a documented no-op because nothing built this context).
+
+        ``None`` when the strategy is off, when the market is not open this cycle, or when
+        this cycle has no chain snapshot to test against -- the same "no inputs, no action"
+        discipline every other candidate handler here already follows; the caller simply
+        does not pass a ``long_term_context`` and the handler itself treats an absent one as
+        a no-op.
+
+        **The market-open check is a real gate, not a formality** (INTEGRATION-AUDIT-9NOV,
+        found 9 Nov 2026): ``self.engine.last_snapshot`` is deliberately the LAST snapshot on
+        a cycle with no fresh fetch (``tick()``'s own "the market is shut and the book cannot
+        have moved" comment) -- correct for keeping the dashboard showing something, wrong
+        for testing a hypothetical entry pick against a chain that is not this cycle's own.
+        Without this check, a post-close cycle could re-test the same stale chain against
+        every tunable key, manufacturing candidate "evidence" from cycles where nothing
+        actually happened.
+
+        Entry-side fields (``snapshot``/``direction``/``held``/``cooled_off``/
+        ``real_entry_occ_symbol``) are computed fresh here, the same way
+        ``_long_term_intents`` computes them for the REAL decision -- including a second,
+        read-only call to :func:`tbot.compute.long_term.pick_contract` with the real
+        (unmodified) config, solely to learn what the real cycle would have picked, never a
+        second fetch and never anything that could itself place an order. Exit-side fields
+        come from :meth:`tbot.engine.Engine.long_term_exit_snapshot`, the real inputs
+        ``Engine._run_exits`` already computed this cycle for the one ``long_term`` lot it
+        processed, if any -- ``None`` fields when the book holds no ``long_term`` lot this
+        cycle, never guessed.
+        """
+        if not getattr(result, "market_open", False):
+            return None
+        if self.config.get("long_term_enabled", False) is not True:
+            return None
+        snapshot = self.engine.last_snapshot
+        if snapshot is None:
+            return None
+        asof = market_date(now)
+        direction = long_term_direction(getattr(self.dashboard, "opening_drive", None))
+        held = held_contracts(getattr(self.dashboard, "portfolio", None))
+        cooled = dict(getattr(result, "cooled_off", None) or {})
+        real_entry_occ_symbol = None
+        if direction in ("up", "down"):
+            try:
+                profile = long_term_profile(self.config)
+                real_quote = long_term_pick_contract(
+                    snapshot.quotes, direction, asof=asof, config=self.config,
+                    profile=profile, held=held, cooled_off=cooled)
+            except Exception:
+                log.exception("long_term candidate context: could not re-derive the real "
+                              "entry pick; the candidate handler proceeds with no comparison "
+                              "value for this cycle")
+                real_quote = None
+            real_entry_occ_symbol = getattr(real_quote, "occ_symbol", None)
+
+        exit_snapshot = self.engine.long_term_exit_snapshot() or {}
+        return LongTermCandidateContext(
+            now=now, asof=asof, config=self.config, snapshot=snapshot, direction=direction,
+            held=held, cooled_off=cooled, real_entry_occ_symbol=real_entry_occ_symbol,
+            occ_symbol=exit_snapshot.get("occ_symbol"),
+            entry_price=exit_snapshot.get("entry_price"),
+            quantity=exit_snapshot.get("quantity", 1) or 1,
+            mark=exit_snapshot.get("mark"), sellable=exit_snapshot.get("sellable"),
+            opened_at=exit_snapshot.get("opened_at"), expiry=exit_snapshot.get("expiry"),
+            printed_bid=exit_snapshot.get("printed_bid"),
+            quote_age_s=exit_snapshot.get("quote_age_s"),
+            next_event_date=exit_snapshot.get("next_event_date"),
+            real_exit_reason=exit_snapshot.get("real_exit_reason"))
+
     def _run_parameter_candidates(self, now: dt.datetime, result: CycleResult) -> None:
         """TRADE-LEARNING-LOOP Phase 4: test every ``status='proposed'`` parameter-tuner
         proposal against real market data, zero-risk, before anyone considers promoting it.
@@ -2882,6 +2956,10 @@ class Application:
         per-cycle hook here takes it -- so a later handler can read what THIS cycle decided
         (``self.dashboard.opening_drive``, the real reading) -- even though this method itself
         does not read any of its fields directly.
+
+        ``context["long_term_context"]`` (9 Nov 2026 wiring fix): built by
+        :meth:`_build_long_term_candidate_context`, the real context ``long_term``'s own
+        candidate handler needs -- the gap that previously left it a documented no-op.
         """
         if self.conn is None or self.dashboard is None:
             return
@@ -2890,6 +2968,12 @@ class Application:
             macd_rsi_rt.cycle.decision
             if (macd_rsi_rt is not None and macd_rsi_rt.cycle is not None
                 and macd_rsi_rt.cycle.at == now) else None)
+        try:
+            long_term_context = self._build_long_term_candidate_context(now, result)
+        except Exception:
+            log.exception("long_term candidate context build failed; its candidate handler "
+                          "is a no-op this cycle, every other strategy's test is unaffected")
+            long_term_context = None
         context = {
             "state": self.dashboard,
             "snapshot": self.engine.last_snapshot,
@@ -2899,6 +2983,7 @@ class Application:
             "marks": self.engine.marks(),
             "macd_rsi_real_decision": macd_rsi_real_decision,
             "strategy_space_runtime": self.strategy_space,
+            "long_term_context": long_term_context,
         }
         _run_tuner_candidates(self.conn, self.config, now, context=context)
 

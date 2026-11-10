@@ -974,6 +974,27 @@ def _resolve_long_term_candidates(conn: sqlite3.Connection,
             conn.commit()
 
 
+def _long_term_exit_already_fired(conn: sqlite3.Connection, *, key: str,
+                                  proposed_value: float, occ_symbol: str) -> bool:
+    """Has a hypothetical exit already been recorded for THIS held lot, at this key and
+    value, on any earlier cycle?
+
+    INTEGRATION-AUDIT-9NOV (found 9 Nov 2026): without this check,
+    :func:`_long_term_exit_candidate` resolved immediately on every cycle the hypothetical
+    exit condition held, with ``cycle_at`` (unique per cycle) as part of its idempotency key --
+    so one lot held across 30 consecutive cycles where a tighter hypothetical stop stayed
+    breached wrote 30 separate ``resolved`` rows, each counted as its own independent trade.
+    The 30-trade Phase 4 floor would then be cleared by ONE held lot in about 30 minutes,
+    never by 30 real, separate trades. Scoped to ``occ_symbol``, not just ``(key,
+    proposed_value)``: a genuinely later, different lot must still get its own fresh chance
+    to fire -- this only suppresses repeats of the SAME lot's own scenario."""
+    row = conn.execute(
+        "SELECT 1 FROM strategy_parameter_candidate WHERE strategy = ? AND key = ? "
+        "AND proposed_value = ? AND occ_symbol = ? AND status = 'resolved' LIMIT 1",
+        (LONG_TERM, key, float(proposed_value), occ_symbol)).fetchone()
+    return row is not None
+
+
 def _long_term_exit_candidate(conn: sqlite3.Connection, key: str, proposed_value: float,
                               context: LongTermCandidateContext) -> None:
     """Would a different ``long_term_stop_fraction``/``long_term_take_profit_fraction`` have
@@ -984,8 +1005,15 @@ def _long_term_exit_candidate(conn: sqlite3.Connection, key: str, proposed_value
     price is already this cycle's own fresh printed bid -- there is nothing a later cycle could
     add. A hypothetical verdict that would also HOLD is not recorded: there is no hypothetical
     fill to price, so nothing is independently testable about it yet.
+
+    Fires AT MOST ONCE per held lot per (key, proposed_value) -- see
+    :func:`_long_term_exit_already_fired`. The condition staying true for as long as the lot
+    is held is the SAME scenario playing out again, not 30 independent trades.
     """
     if context.occ_symbol is None or context.entry_price is None:
+        return
+    if _long_term_exit_already_fired(conn, key=key, proposed_value=proposed_value,
+                                     occ_symbol=context.occ_symbol):
         return
     hypothetical_config = dict(context.config)
     hypothetical_config[key] = proposed_value

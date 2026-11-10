@@ -1549,6 +1549,27 @@ class Engine:
     is appended on each cycle the book is short and drained on each read.
     """
 
+    _long_term_exit_snapshot: dict[str, object] | None = field(default=None, repr=False)
+    """TRADE-LEARNING-LOOP Phase 4 wiring fix (9 Nov 2026): the real exit-side inputs
+    :meth:`_run_exits` already computed THIS cycle for the one ``long_term`` lot it
+    processed, if any -- ``occ_symbol``/``entry_price``/``quantity``/``mark``/``sellable``/
+    ``opened_at``/``expiry``/``printed_bid``/``quote_age_s``/``next_event_date``/
+    ``real_exit_reason`` -- re-established every cycle (reset to ``None`` at the top of
+    :meth:`_run_exits`, set only inside the ``is_long_term`` branch), never accumulated
+    across cycles.
+
+    Before this existed, these were local variables inside :meth:`_run_exits`'s own
+    per-position loop, read by nothing outside it: ``Application._run_parameter_candidates``
+    had no way to hand the ``long_term`` candidate handler (``tbot.learning.
+    parameter_candidates._long_term_candidate_handler``) real exit-side context, so that
+    handler's exit-side test (``_long_term_exit_candidate``) was a documented no-op (see that
+    module's own comment, "Wiring (not done by this build, stated plainly rather than
+    rushed)"). :meth:`long_term_exit_snapshot` is the one reader -- a plain accessor, read
+    once per cycle by ``Application._build_long_term_candidate_context``, never written to
+    from outside this class. Read-only data about a decision ALREADY MADE this cycle; nothing
+    here can change which contract is held or what price it sells at.
+    """
+
     _no_bid_cycles: dict[str, int] = field(default_factory=dict)
     """Consecutive open-session cycles a held contract has had no bid.
 
@@ -1626,6 +1647,15 @@ class Engine:
 
         result = CycleResult(at=local, level=self.ladder.level, market_open=market_open)
         self.cycles += 1
+        # Re-established every cycle, not just inside `_run_exits` (INTEGRATION-AUDIT-9NOV,
+        # found 9 Nov 2026): `_run_exits` only runs `if acting.may_close`, so a cycle where
+        # that gate is False -- the real repro was 21:00 ET, well after the close -- would
+        # otherwise keep serving a STALE snapshot from whenever `_run_exits` last actually
+        # ran, through `long_term_exit_snapshot()`, to anything that reads it (the parameter-
+        # candidate handler). Reset here, unconditionally, so "this cycle has no fresh
+        # snapshot" is always the honest default; `_run_exits` resets it again at its own
+        # top, which is harmless and keeps that function correct standing alone.
+        self._long_term_exit_snapshot = None
         # This cycle's two stopwatches (OPS-D1). Claimed here, from the loop,
         # where the clock it holds was made: see `tbot.ops.hostclock` for why a
         # monotonic budget cannot see the host sleep and the wall clock can.
@@ -3685,6 +3715,20 @@ class Engine:
                           "exit ladder this cycle", getattr(pos, "occ_symbol", "?"))
             return False
 
+    def long_term_exit_snapshot(self) -> dict[str, object] | None:
+        """The real exit-side inputs :meth:`_run_exits` computed THIS cycle for the one
+        ``long_term`` lot it processed, or ``None`` when no ``long_term`` lot was processed
+        this cycle (the strategy off, nothing held, or ``_run_exits`` itself never ran --
+        see :attr:`_long_term_exit_snapshot`'s own docstring).
+
+        The ONE public reader of :attr:`_long_term_exit_snapshot` (TRADE-LEARNING-LOOP Phase
+        4 wiring fix, 9 Nov 2026) -- a plain accessor, never a mutation. Called from
+        ``Application._build_long_term_candidate_context``, which hands the result to
+        ``tbot.learning.parameter_candidates``'s ``long_term`` candidate handler through
+        ``context["long_term_context"]``.
+        """
+        return self._long_term_exit_snapshot
+
     @staticmethod
     def _next_tesla_event_date(now: dt.datetime) -> dt.date | None:
         """The next known Tesla earnings or deliveries date on or after ``now``, or ``None``.
@@ -4208,6 +4252,11 @@ class Engine:
         """
         if self.exit_rules is None:
             return []
+        # TRADE-LEARNING-LOOP Phase 4 wiring fix: re-established every cycle this method
+        # actually runs, never carried over from a prior one -- a cycle that holds no
+        # long_term lot (or never reaches the is_long_term branch below) must report "no
+        # exit-side context this cycle", never a stale position's data.
+        self._long_term_exit_snapshot = None
         closed: list[str] = []
         # A held contract this cycle's source does not quote is still a held
         # contract, and it is the one most in need of an exit.
@@ -4500,6 +4549,30 @@ class Engine:
                             printed_bid=(None if quote is None else getattr(quote, "bid", None)),
                             quote_age_s=quote_age_s,
                         )
+                        # TRADE-LEARNING-LOOP Phase 4 wiring fix (9 Nov 2026): the real
+                        # exit-side inputs the decision above was just computed from, kept
+                        # for `Application._build_long_term_candidate_context` to read back
+                        # this same cycle -- see `_long_term_exit_snapshot`'s own docstring.
+                        # At most one long_term lot is ever open at a time (R20/the capital
+                        # envelope); a second one in the same cycle would overwrite this,
+                        # which is the same "one row, the schema's own shape" limitation
+                        # `parameter_candidates._pick_strategy_space_flip` already states for
+                        # an analogous case.
+                        self._long_term_exit_snapshot = {
+                            "occ_symbol": pos.occ_symbol,
+                            "entry_price": pos.avg_cost,
+                            "quantity": pos.quantity,
+                            "mark": mark,
+                            "sellable": sellable,
+                            "opened_at": pos.opened_at,
+                            "expiry": quote.expiry if quote else _expiry_from_occ(
+                                pos.occ_symbol),
+                            "printed_bid": (None if quote is None
+                                           else getattr(quote, "bid", None)),
+                            "quote_age_s": quote_age_s,
+                            "next_event_date": self._next_tesla_event_date(now),
+                            "real_exit_reason": str(decision.reason),
+                        }
                     else:
                         decision = should_exit(
                         now=now,

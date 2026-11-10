@@ -106,8 +106,10 @@ from tbot.llm.daily_review import (
 from tbot.llm.daily_review_client import post_review
 from tbot.llm.daily_review_discussion import (
     MAX_DISCUSSION_OUT_TOKENS,
+    DiscussionReply,
     build_discussion_prompt,
     clean_reply,
+    run_discussion_rounds,
 )
 from tbot.llm.daily_review_inputs import (
     UNREADABLE_FIRES,
@@ -1454,36 +1456,76 @@ class Shadow:
                 fires_for_prompt = fires if isinstance(fires, list) else ()
             prior_note = daily_review_discussion_board.prior_note_for(
                 prior_discussion_days, strategy, before=day)
-            discussion_prompt = build_discussion_prompt(
-                strategy, day.isoformat(), trades=trades_for_prompt, fires=fires_for_prompt,
-                gex=gex_series_note if isinstance(gex_series_note, GexSeriesNote) else None,
-                market_detail=(market_detail_note
-                               if isinstance(market_detail_note, MarketDetailSummary) else None),
-                prior_note=prior_note, refused_by_confidence=refused_by_confidence)
-            discussion_replies: list = []
+
+            # MULTI-ROUND-DISCUSSION (9 Nov 2026): the operator's own words, "10 or 15
+            # turns, but intelligent turns... it has to intelligently stop." `ask_round`
+            # is this strategy's own closure over the panel and the fixed prompt inputs;
+            # `run_discussion_rounds` owns the stopping rule (verdict -- here, reply --
+            # stability after at least two rounds, else the hard ceiling), never how a
+            # round is asked or what it costs. `nonlocal` because these three accumulate
+            # across every strategy and every question in this whole pass, not just this
+            # strategy's own discussion.
             discussion_panel_asked = 0
-            if discussion_prompt is not None and not leaks_account_state(discussion_prompt):
+            discussion_prompt_refused = False
+
+            def ask_round(round_number: int,
+                         previous_round_replies: tuple[DiscussionReply, ...], *,
+                         _strategy: str = strategy, _trades: tuple = tuple(trades_for_prompt),
+                         _fires: tuple | None = (
+                             tuple(fires_for_prompt) if fires_for_prompt is not None else None),
+                         _prior_note: str | None = prior_note,
+                         _refused_by_confidence: int | None = refused_by_confidence
+                         ) -> dict[str, str]:
+                # Every loop-scoped value this closure needs is bound as a default
+                # argument, evaluated once per strategy when `ask_round` is DEFINED, never
+                # read fresh off the enclosing `for strategy in (...)` loop at CALL time --
+                # `ruff`'s B023 exists for exactly the bug this would otherwise risk (every
+                # round of every strategy silently reading the LAST strategy's own inputs),
+                # even though `run_discussion_rounds` below is in fact called synchronously,
+                # within this same iteration, before the loop ever advances.
+                nonlocal total_in, total_out, total_calls, discussion_panel_asked
+                nonlocal discussion_prompt_refused
+                prompt = build_discussion_prompt(
+                    _strategy, day.isoformat(), trades=_trades, fires=_fires,
+                    gex=gex_series_note if isinstance(gex_series_note, GexSeriesNote) else None,
+                    market_detail=(market_detail_note if isinstance(
+                        market_detail_note, MarketDetailSummary) else None),
+                    prior_note=_prior_note, refused_by_confidence=_refused_by_confidence,
+                    round_number=round_number,
+                    previous_round_replies=previous_round_replies)
+                if prompt is None:
+                    return {}
+                if leaks_account_state(prompt):
+                    # Refused rather than scrubbed, the same choice `leaks_account_state`'s
+                    # own docstring states for every other caller of it in this package --
+                    # never logged with the matched text itself.
+                    discussion_prompt_refused = True
+                    return {}
                 discussion_panel_asked = len(panel)
                 answers, (ci, co, cc) = self._ask_review_panel(
-                    panel, strategy, "discussion", discussion_prompt, day, now,
+                    panel, _strategy, f"discussion_r{round_number}", prompt, day, now,
                     max_out_tokens=MAX_DISCUSSION_OUT_TOKENS)
                 total_in += ci or 0
                 total_out += co or 0
                 total_calls += cc
+                out: dict[str, str] = {}
                 for model_id, content in answers:
                     reply = clean_reply(model_id, content)
                     if reply is not None:
-                        discussion_replies.append(reply)
-            elif discussion_prompt is not None:
-                # Refused rather than scrubbed, the same choice `leaks_account_state`'s
-                # own docstring states for every other caller of it in this package --
-                # never logged with the matched text itself.
+                        out[model_id] = reply.text
+                return out
+
+            final_replies_by_model, rounds_run = run_discussion_rounds(ask_round)
+            discussion_replies = [DiscussionReply(m, t)
+                                  for m, t in final_replies_by_model.items()]
+            if discussion_prompt_refused:
                 report.errors.append(f"daily_review discussion: {strategy} prompt "
                                      f"refused by the account-state leak gate")
             discussion_rows.append(daily_review_discussion_board.strategy_entry(
                 strategy=strategy, trades_today=trades,
                 fires_today=(len(fires_for_prompt) if fires_for_prompt is not None else None),
-                panel_asked=discussion_panel_asked, replies=discussion_replies))
+                panel_asked=discussion_panel_asked, replies=discussion_replies,
+                rounds_run=rounds_run))
 
         daily_review_discussion_board.write_board(
             discussion_board_path,

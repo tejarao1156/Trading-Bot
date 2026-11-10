@@ -259,7 +259,7 @@ class Insufficient:
     reason: str
 
 
-MeasuredTargetFn = Callable[[sqlite3.Connection, list[PredictionRow]], float | None]
+MeasuredTargetFn = Callable[[sqlite3.Connection, list[PredictionRow]], tuple[float, int] | None]
 """Takes the live connection too, not just the rows: a real method needs to join each row
 against its own raw decision-time reading (`shadow_decision_features`, keyed on
 `(cycle_at, occ_symbol)`) -- a reading `PredictionRow` itself never carried, by design, since
@@ -281,9 +281,17 @@ _MEASURED_TARGET_FNS: dict[str, MeasuredTargetFn] = {}
 def register_measured_target(key: str, fn: MeasuredTargetFn) -> None:
     """Register a real ``measured_target`` method for ``key``, once one exists.
 
-    ``fn(conn, independent_rows: list[PredictionRow]) -> float | None`` -- return ``None``
-    when the rows on hand still do not support an answer (e.g. zero losses to measure a stop
-    fraction against), never a guessed number. Adding one here is the actual next research
+    ``fn(conn, independent_rows: list[PredictionRow]) -> (target, n_used) | None`` -- return
+    ``None`` when the rows on hand still do not support an answer (e.g. zero losses to measure
+    a stop fraction against), never a guessed number. ``n_used`` (INTEGRATION-AUDIT-9NOV, found
+    9 Nov 2026) is how many of ``independent_rows`` actually had the feature data this specific
+    measurement needs -- NOT the same as ``len(independent_rows)``: `propose_nudge`'s own floor
+    check runs on the full independent-trade count before this function is even called, but a
+    row missing its `shadow_decision_features` entry (e.g. every row before 7 Nov, or the week
+    this table's own insert was silently broken -- see `6a0bf096`) is invisible to the actual
+    statistic, so a `Proposal` built from the broader count would overstate its own evidence.
+    `propose_nudge` applies the SAME floor to ``n_used`` and reports it, never the broader
+    count, as the `Proposal`'s own `independent_n`. Adding one here is the actual next research
     step for each entry-side knob (needs the raw feature reading logged per trade, not just
     the derived ``confidence`` scalar) and each exit-side fraction (needs the position's own
     maximum favourable/adverse excursion along its hold, not just its final realised P&L).
@@ -327,7 +335,7 @@ def _opening_drive_move_threshold_target(
         moves.append(abs(move))
     if not moves:
         return None
-    return statistics.median(moves)
+    return statistics.median(moves), len(moves)
 
 
 register_measured_target("opening_drive_move_threshold", _opening_drive_move_threshold_target)
@@ -377,7 +385,7 @@ def _macd_rsi_rsi_low_target(
         values.append(rsi)
     if not values:
         return None
-    return statistics.median(values)
+    return statistics.median(values), len(values)
 
 
 register_measured_target("macd_rsi_rsi_low", _macd_rsi_rsi_low_target)
@@ -414,7 +422,7 @@ def _macd_rsi_rsi_high_target(
         values.append(rsi)
     if not values:
         return None
-    return statistics.median(values)
+    return statistics.median(values), len(values)
 
 
 register_measured_target("macd_rsi_rsi_high", _macd_rsi_rsi_high_target)
@@ -453,7 +461,7 @@ def _macd_rsi_adx_flat_target(
         values.append(adx)
     if not values:
         return None
-    return statistics.median(values)
+    return statistics.median(values), len(values)
 
 
 register_measured_target("macd_rsi_adx_flat", _macd_rsi_adx_flat_target)
@@ -496,7 +504,7 @@ def _long_term_target_dte_target(
               if row.resolution == "WIN" and row.dte is not None]
     if not values:
         return None
-    return statistics.median(values)
+    return statistics.median(values), len(values)
 
 
 register_measured_target("long_term_target_dte", _long_term_target_dte_target)
@@ -518,6 +526,17 @@ def propose_nudge(conn: sqlite3.Connection, strategy: str, key: str, *,
     or with a nudge inside the dead zone: :class:`Insufficient`, with the reason stated.
     Never clamps a missing answer into a guess and never applies anything -- the caller
     decides what, if anything, to do with a returned :class:`Proposal`.
+
+    **The floor is checked twice, on two different counts** (INTEGRATION-AUDIT-9NOV, found
+    9 Nov 2026): once on every independent, resolved trade (``n``, below), and again on
+    however many of those a registered measured-target function ACTUALLY used
+    (``n_used``) -- these differ whenever a trade is missing the raw feature row its own
+    statistic needs (e.g. every trade before 7 Nov's raw-feature capture, or the week
+    ``shadow_decision_features``'s own insert was silently broken, fixed in ``6a0bf096``).
+    Without the second check, a ``Proposal`` could report ``independent_n=24`` while its
+    ``measured_target`` was actually computed from one data point -- a real sample size
+    reported as a much larger one. ``Proposal.independent_n`` is always ``n_used``, never
+    the broader ``n``, once a measured-target function has actually run.
     """
     if strategy not in TUNABLE_KEYS:
         raise ValueError(f"{strategy!r} has no tunable keys registered")
@@ -540,34 +559,60 @@ def propose_nudge(conn: sqlite3.Connection, strategy: str, key: str, *,
                             "no measured-target method is implemented for this key yet -- "
                             "see parameter_tuner's module docstring for what data it needs")
 
-    target = fn(conn, independent)
-    if target is None:
+    measured = fn(conn, independent)
+    if measured is None:
         return Insufficient(strategy, key, n,
                             "the measured-target method found nothing to measure in "
                             "this sample (e.g. no losses to measure a stop against)")
+    target, n_used = measured
+    if n_used < MIN_TRADES_TO_PROPOSE:
+        return Insufficient(
+            strategy, key, n_used,
+            f"only {n_used} of {n} independent trade(s) had the feature data this "
+            f"measurement needs; needs {MIN_TRADES_TO_PROPOSE}")
 
     lo, hi = BOUNDS[key]
     nudged = current_value + (target - current_value) / 3.0
     nudged = max(lo, min(hi, nudged))
 
     if abs(nudged - current_value) < _dead_zone_floor(key):
-        return Insufficient(strategy, key, n,
+        return Insufficient(strategy, key, n_used,
                             f"the nudge ({nudged - current_value:+.4f}) is smaller than "
                             f"the dead zone ({_dead_zone_floor(key):.4f}); not proposing "
                             f"a change too small to matter")
 
     return Proposal(strategy=strategy, key=key, current_value=current_value,
-                    proposed_value=nudged, measured_target=target, independent_n=n)
+                    proposed_value=nudged, measured_target=target, independent_n=n_used)
 
 
 def record_proposal(conn: sqlite3.Connection, outcome: Proposal | Insufficient, *,
-                     now: dt.datetime) -> None:
+                     now: dt.datetime, source: str = "measured") -> None:
     """Write ``outcome`` to ``strategy_parameter_proposal``, idempotent on (strategy, key).
 
     A resubmission REPLACES the row (``ON CONFLICT ... DO UPDATE``), the same reason
     ``model_proposed_books.record_proposal`` does -- a later cycle's answer must land, never
     pile up beside a stale one. Never applies anything; this is the full extent of what this
     module writes anywhere.
+
+    ``source`` (MODEL-SOURCED-NUDGE, 9 Nov 2026) is ``'measured'`` by default -- this
+    function's own caller, :func:`run_nightly_proposals`, never passes anything else.
+    ``tbot.learning.model_proposed_nudges`` is the one other caller, passing ``'model'`` for
+    a nudge it validated: it calls THIS function rather than writing its own row, so a
+    model-sourced proposal lands in the identical shape a measured one does and flows through
+    candidate testing and shadow auto-promotion completely unchanged. Not validated here --
+    the caller is trusted to pass one of the two values the column's own comment states.
+
+    **A rejection never overwrites a still-live proposed row** (INTEGRATION-AUDIT-9NOV, found
+    9 Nov 2026): `run_nightly_proposals` calls this unconditionally for every tunable key
+    every night, regardless of source. Without this guard, the measured pass's own
+    `Insufficient` for a key with no measured-target method -- exactly the keys a model
+    nudge exists to help with -- would silently erase a model-sourced proposal the SAME
+    night, before candidate testing or shadow auto-promotion ever sees it: the whole point
+    of a model-sourced nudge would then be unreachable by construction. A new, concrete
+    `Proposal` still replaces an existing one unconditionally (a newer real answer outranks
+    an older one, whatever either one's source), matching this function's documented
+    "a later cycle's answer must land" contract -- only a *rejection* is held back, and only
+    when something proposed is already standing.
     """
     if now.tzinfo is None:
         raise ValueError("record_proposal: now must be tz-aware")
@@ -584,17 +629,27 @@ def record_proposal(conn: sqlite3.Connection, outcome: Proposal | Insufficient, 
         strategy, key, n = outcome.strategy, outcome.key, outcome.independent_n
         current_value = None
     with write_lock():
+        if status == "insufficient":
+            existing = conn.execute(
+                "SELECT status FROM strategy_parameter_proposal WHERE strategy = ? "
+                "AND key = ?", (strategy, key)).fetchone()
+            if existing is not None and existing["status"] == "proposed":
+                log.debug(
+                    "record_proposal: %s.%s already has a proposed row; not overwriting "
+                    "it with this cycle's insufficient result (%s)", strategy, key, reason)
+                return
         conn.execute(
             "INSERT INTO strategy_parameter_proposal (strategy, key, current_value, "
             "proposed_value, measured_target, independent_n, status, reason, "
-            "proposed_at, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "proposed_at, recorded_at, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(strategy, key) DO UPDATE SET "
             "current_value=excluded.current_value, proposed_value=excluded.proposed_value, "
             "measured_target=excluded.measured_target, independent_n=excluded.independent_n, "
             "status=excluded.status, reason=excluded.reason, "
-            "proposed_at=excluded.proposed_at, recorded_at=excluded.recorded_at",
+            "proposed_at=excluded.proposed_at, recorded_at=excluded.recorded_at, "
+            "source=excluded.source",
             (strategy, key, current_value, proposed_value, measured_target, n,
-             status, reason, proposed_at, recorded_at))
+             status, reason, proposed_at, recorded_at, source))
         conn.commit()
 
 

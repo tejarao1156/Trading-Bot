@@ -89,14 +89,18 @@ def test_a_refused_call_is_released_never_settled_at_a_cost(tmp_path):
 # --------------------------------------------------------------- the ceilings
 def test_limits_for_carries_the_stated_day_and_month_ceilings():
     limits = limits_for(MON)
-    assert limits.day_usd_micro == DAY_CEILING_USD_MICRO == 60_000         # $0.06
-    assert limits.month_usd_micro == MONTH_CEILING_USD_MICRO == 1_500_000  # $1.50
+    assert limits.day_usd_micro == DAY_CEILING_USD_MICRO == 100_000        # $0.10
+    assert limits.month_usd_micro == MONTH_CEILING_USD_MICRO == 2_500_000  # $2.50
 
 
-def test_the_ceilings_stay_well_under_jevs_own():
+def test_the_ceilings_never_exceed_jevs_own():
+    """MULTI-ROUND-DISCUSSION (9 Nov 2026) resized both ceilings to match -- not stay
+    under -- Jev's own existing ceiling exactly, a deliberate choice stated in the
+    module's own docstring: capped at parity with an already-accepted ceiling, never
+    above it."""
     from tbot.config import DEFAULTS
-    assert DEFAULTS["llm_day_ceiling_usd"] * 1_000_000 > DAY_CEILING_USD_MICRO
-    assert DEFAULTS["llm_month_ceiling_usd"] * 1_000_000 > MONTH_CEILING_USD_MICRO
+    assert DEFAULTS["llm_day_ceiling_usd"] * 1_000_000 >= DAY_CEILING_USD_MICRO
+    assert DEFAULTS["llm_month_ceiling_usd"] * 1_000_000 >= MONTH_CEILING_USD_MICRO
 
 
 def test_the_ceilings_are_isolated_from_the_councils_own():
@@ -110,12 +114,12 @@ def test_the_ceilings_are_isolated_from_the_councils_own():
 
 def test_the_day_dollar_ceiling_refuses_once_it_is_reached(tmp_path):
     """minimax is the panel's most expensive model: 720 micro-dollars per
-    worst-case call. $0.06 / 720 micro = 83.3, so the 84th reservation on the
+    worst-case call. $0.10 / 720 micro = 138.8, so the 139th reservation on the
     same market date must be refused."""
     ledger = _ledger(tmp_path)
     oks = 0
     last = None
-    for i in range(100):
+    for i in range(200):
         last = reserve_call(
             ledger, model=MINIMAX, call_key=f"day-{i}", market_date=MON.isoformat(),
             requested_at=_requested_at(MON), prompt_sha256=f"{i:064d}", prompt_chars=50,
@@ -126,12 +130,12 @@ def test_the_day_dollar_ceiling_refuses_once_it_is_reached(tmp_path):
             break
     assert not last.ok
     assert last.refusal == "DAY_USD"
-    assert oks == 83                             # floor(60_000 / 720) = 83
+    assert oks == 138                            # floor(100_000 / 720) = 138
 
 
 def test_a_refusal_on_one_market_date_does_not_follow_to_the_next(tmp_path):
     ledger = _ledger(tmp_path)
-    for i in range(83):
+    for i in range(138):
         reserve_call(
             ledger, model=MINIMAX, call_key=f"d1-{i}", market_date=MON.isoformat(),
             requested_at=_requested_at(MON), prompt_sha256=f"{i:064d}", prompt_chars=50,

@@ -58,7 +58,7 @@ only thing a caller does with a :class:`DiscussionReply` is write it to
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from tbot.llm.daily_review_inputs import (
@@ -70,14 +70,20 @@ from tbot.llm.daily_review_inputs import (
 
 __all__ = [
     "MAX_DISCUSSION_OUT_TOKENS",
+    "MAX_DISCUSSION_ROUNDS",
     "MAX_FIRES_SHOWN",
     "MAX_PROMPT_CHARS",
     "MAX_TRADES_SHOWN",
+    "MIN_ROUNDS_BEFORE_STABILITY_CHECK",
+    "PREVIOUS_ROUND_CHARS_PER_MODEL",
     "PRIOR_NOTE_MAX_CHARS",
     "REPLY_MAX_CHARS",
     "DiscussionReply",
+    "RoundAsker",
     "build_discussion_prompt",
     "clean_reply",
+    "discussion_is_stable",
+    "run_discussion_rounds",
 ]
 
 MAX_PROMPT_CHARS = 4000
@@ -98,6 +104,26 @@ is one day's note, never an accumulated history."""
 MAX_DISCUSSION_OUT_TOKENS = 700
 """Larger than :data:`tbot.llm.daily_review.REVIEW_MAX_OUT_TOKENS` (300): an open
 discussion reply is prose, not one JSON object with three short fields."""
+
+MAX_DISCUSSION_ROUNDS = 15
+"""The hard ceiling on how many rounds one strategy's own discussion may run in one day
+(MULTI-ROUND-DISCUSSION, 9 Nov 2026). The operator's own words, asked for "intelligent"
+turns rather than a fixed count: "10 or 15 turns, but intelligent turns... it has to
+intelligently stop" -- the upper end of his own stated 10-15 range, a backstop that matters
+only when :func:`discussion_is_stable` never fires (the panel keeps changing its wording
+round after round); the expected case is that it fires well before this. ALWAYS active,
+regardless of whether the stability check below ever fires -- CLAUDE.md section 6: a
+loop must have a bound a flip-flopping panel cannot defeat."""
+
+MIN_ROUNDS_BEFORE_STABILITY_CHECK = 2
+"""At least this many rounds must run before :func:`discussion_is_stable` is even
+consulted, so a single, trivial round can never read as "the panel converged" -- there is
+nothing to compare it against yet."""
+
+PREVIOUS_ROUND_CHARS_PER_MODEL = 400
+"""How much of each model's own PREVIOUS round reply is shown back to the panel in round 2
+and later -- capped, the same discipline :data:`PRIOR_NOTE_MAX_CHARS` already applies to a
+PRIOR DAY's note, applied here to a prior ROUND of the same day's own discussion."""
 
 MAX_TRADES_SHOWN = 8
 MAX_FIRES_SHOWN = 10
@@ -207,7 +233,10 @@ def build_discussion_prompt(strategy: str, day_iso: str, *,
                             gex: GexSeriesNote | None = None,
                             market_detail: MarketDetailSummary | None = None,
                             prior_note: str | None = None,
-                            refused_by_confidence: int | None = None) -> str | None:
+                            refused_by_confidence: int | None = None,
+                            round_number: int = 1,
+                            previous_round_replies: Sequence[DiscussionReply] = ()
+                            ) -> str | None:
     """The redacted-by-construction prompt for the open discussion, or ``None`` when
     ``strategy``/``day_iso`` are not plain strings. Unlike
     :func:`tbot.llm.daily_review.build_trades_prompt`, this one DOES carry real
@@ -224,6 +253,15 @@ def build_discussion_prompt(strategy: str, day_iso: str, *,
     day the gate refused ~100 checks read "evaluated no candidates at all today". ``None``
     (a strategy with no such count) leaves the prompt exactly as it was; a value that is not
     a non-negative integer is treated as ``None``.
+
+    ``round_number``/``previous_round_replies`` (MULTI-ROUND-DISCUSSION, 9 Nov 2026): when
+    this is round 2 or later of the SAME day's own discussion, ``previous_round_replies``
+    carries each model's own PREVIOUS round reply (text only, capped at
+    :data:`PREVIOUS_ROUND_CHARS_PER_MODEL`), so the panel can actually discuss across rounds
+    -- react to what others said, or restate its own answer unchanged when it still agrees.
+    ``round_number == 1`` or an empty ``previous_round_replies`` adds nothing extra, so a
+    single-round caller (or round 1 of a multi-round one) produces the identical prompt this
+    function already produced before this parameter existed.
     """
     if not isinstance(strategy, str) or not strategy:
         return None
@@ -301,6 +339,17 @@ def build_discussion_prompt(strategy: str, day_iso: str, *,
         lines.append(f"\nYesterday's own discussion for {strategy} noted: "
                      f"{prior_note[:PRIOR_NOTE_MAX_CHARS]}")
 
+    if round_number > 1 and previous_round_replies:
+        lines.append(f"\nThis is round {round_number} of today's own discussion. Here is "
+                     f"what each model said last round:")
+        for reply in previous_round_replies:
+            lines.append(f"- {reply.model_id}: "
+                         f"{reply.text[:PREVIOUS_ROUND_CHARS_PER_MODEL]}")
+        lines.append(
+            "If you still agree with your own prior answer above, restate it as before; "
+            "otherwise refine it in light of what the panel said. The discussion ends once "
+            "nobody's answer changes.")
+
     lines.append(
         "\nDiscuss: what does today's data say is working well for this strategy, what "
         "looks wrong or worth questioning, and do any of today's own specific readings "
@@ -310,3 +359,81 @@ def build_discussion_prompt(strategy: str, day_iso: str, *,
         "discussion for a human to read, not a decision.")
 
     return "\n".join(lines)[:MAX_PROMPT_CHARS]
+
+
+# --------------------------------------------------------------- MULTI-ROUND-DISCUSSION
+
+
+def discussion_is_stable(previous: Mapping[str, str], current: Mapping[str, str]) -> bool:
+    """The primary, free stopping signal (MULTI-ROUND-DISCUSSION, 9 Nov 2026): did this
+    round add anything new, judged on data this call already has rather than one more model
+    call.
+
+    ``True`` only when every model that answered in ``current`` answered in ``previous``
+    too, and gave the IDENTICAL text (after stripping incidental leading/trailing
+    whitespace) both times -- the cheapest honest reading of "nobody's wording moved,
+    so the round added nothing." A model answering in one round but not the other counts as
+    a change, never a silent drop. ``False`` for an empty ``current`` (nothing to call
+    stable) and for an empty ``previous`` (there is nothing yet to compare against -- the
+    caller is also expected to gate this with :data:`MIN_ROUNDS_BEFORE_STABILITY_CHECK`, but
+    this function is defensive on its own rather than trusting that alone).
+
+    This is NOT the same "verdict stability" the research that preceded this build
+    described for a CLOSED-vocabulary review (a per-proposal verdict/category pair) --
+    the open discussion this function serves has no verdict field at all, by design (module
+    docstring: "the absence of a parser is the safety property"). This is the free-text
+    analogue of the same idea: stable wording, not a stable closed answer, because a closed
+    answer does not exist here to compare.
+    """
+    if not current or not previous:
+        return False
+    if set(current) != set(previous):
+        return False
+    return all(current[m].strip() == previous[m].strip() for m in current)
+
+
+RoundAsker = Callable[[int, tuple[DiscussionReply, ...]], Mapping[str, str]]
+"""``fn(round_number, previous_round_replies) -> {model_id: text}`` for ONE round: the
+caller's own closure over the panel, the prompt inputs and whatever books tokens/cost --
+:func:`run_discussion_rounds` owns only the stopping rule, never how a round is actually
+asked or what it costs."""
+
+
+def run_discussion_rounds(ask_round: RoundAsker, *,
+                          max_rounds: int = MAX_DISCUSSION_ROUNDS,
+                          min_rounds_before_stability_check: int = (
+                              MIN_ROUNDS_BEFORE_STABILITY_CHECK)
+                          ) -> tuple[dict[str, str], int]:
+    """Run ``ask_round`` for successive rounds of the SAME discussion, stopping as soon as
+    :func:`discussion_is_stable` says the panel's own wording stopped moving (never before
+    ``min_rounds_before_stability_check`` rounds have run), or at ``max_rounds``, whichever
+    comes first -- the operator's own "intelligent" stop (module docstring,
+    :data:`MAX_DISCUSSION_ROUNDS`).
+
+    Returns ``(the LAST NON-EMPTY round's {model_id: text}, how many rounds actually ran)``.
+    A round whose ``ask_round`` returns an empty mapping (every reply refused, or the prompt
+    itself could not be built) stops the loop immediately -- there is no reply to feed into a
+    next round, and repeating an empty round would only burn more calls for the same nothing.
+
+    **An empty round never discards a prior round's real replies** (INTEGRATION-AUDIT-9NOV,
+    found 9 Nov 2026): the first version of this function returned that empty round's own
+    ``current`` unconditionally, so a transient refusal on round 3 of an otherwise-healthy
+    5-round discussion threw away rounds 1 and 2's real text, leaving the board with nothing
+    to store for that strategy at all. ``rounds_run`` still counts the failed round as having
+    run -- it was attempted, and costs whatever it cost -- but the returned text is the last
+    round that actually produced one.
+    """
+    previous: dict[str, str] = {}
+    current: dict[str, str] = {}
+    rounds_run = 0
+    for round_number in range(1, max_rounds + 1):
+        prior_tuple = tuple(DiscussionReply(m, t) for m, t in previous.items())
+        current = dict(ask_round(round_number, prior_tuple))
+        rounds_run = round_number
+        if not current:
+            return previous, rounds_run
+        if (round_number >= min_rounds_before_stability_check
+                and discussion_is_stable(previous, current)):
+            break
+        previous = current
+    return current, rounds_run

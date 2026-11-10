@@ -8,9 +8,10 @@ from tbot.storage.db import SCHEMA_VERSION, connect, has_column, migrate
 
 
 def test_schema_version_moved_to_12():
-    """Pinned to >= 12, not == 12: a later migration (v13, STRATEGY-SPACE-FEATURES-MIGRATION)
-    legitimately moved SCHEMA_VERSION further; this test only needs v12's own four columns
-    to exist, which they still do regardless of the current version."""
+    """Pinned to >= 12, not == 12: two later migrations (v13, STRATEGY-SPACE-FEATURES-MIGRATION;
+    v14, MODEL-SOURCED-NUDGE, 9 Nov 2026 -- `strategy_parameter_proposal.source`) legitimately
+    moved SCHEMA_VERSION further the same night; this test only needs v12's own four columns to
+    exist, which they still do regardless of the current version."""
     assert SCHEMA_VERSION >= 12
 
 
