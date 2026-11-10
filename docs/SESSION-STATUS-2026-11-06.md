@@ -460,6 +460,14 @@ third write — left for the daily review or a future query) and a dashboard pan
 is written and tested but has no caller yet, listed in `scripts/dead_symbols_baseline.txt`
 honestly rather than silently unreachable — surfacing it is a quick follow-up, not blocking).
 
+**Morning restart confirmed, 07:07 ET.** The daily scheduled restart actually fires at
+06:00 ET, not 07:00 (corrects an earlier note) -- confirmed clean: process stopped with
+"stop requested" (not a crash), came back up on the exact committed state (`67acde19`),
+both new boot lines present, zero exceptions in its log since, and the same 2 `long_term`
+lots (TSLA 395C/400C) unchanged on `/api/positions`. Checked again at 07:07 ET: same
+process (PID unchanged since 06:00), still clean, working tree still clean. Nothing further
+builds tonight -- this closes out the session.
+
 **Final status, 05:48 ET.** Committed `5888f1f6` (bundled with the two small fixes below),
 fast-forward on `base_tsla`, pushed to `origin/base_tsla`. The real final full-suite run (a
 fresh colon-free export, the `webull` extra installed) found exactly 2 failures, both
