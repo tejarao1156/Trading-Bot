@@ -176,7 +176,7 @@ to put on any of tonight's floor-gated numbers.
 
 ---
 
-## Decisions still waiting on you
+## Decisions still waiting on you — 🔴
 
 - **`webull_chain` rate-limit revert (60→48)?** Today's full log: the
   90%-floor warning fired 3,189 times, continuously from the 09:30 open
@@ -193,28 +193,29 @@ to put on any of tonight's floor-gated numbers.
 
 ---
 
-## Not started, no urgency
+## Not started, no urgency — 🔴 (4 now dispatched in parallel as research — see below)
 
 - **Show the actual LLM conversation** (real prompt + real reply text, not
   just a verdict). The reply text is already kept internally for the
   discussion board; nothing renders it, and the prompt itself is never
-  saved anywhere today. Needs both halves built.
+  saved anywhere today. Needs both halves built. 🟠 Design research running now.
 - **Phase 4 — paper-trading promotion pop-up for `long_term`.** Designed;
-  waits on the candidate-handler fix the tuning build above is making.
+  waits on the candidate-handler fix the tuning build above is making. 🟠
+  (blocked on the build in progress, not idle)
 - **`market_detail_log` has no reader.** Honest write-only state, not a
-  bug.
-- **`globe_newswire` dead (403).** Looks like a host-side block, non-critical.
+  bug. 🟠 Design research running now.
+- **`globe_newswire` dead (403).** Looks like a host-side block, non-critical. 🔴
 - **`long_term`'s dashboard shows "giveback: armed..." but has no give-back
   rule at all.** Display-only text, doesn't affect the real decision, but
-  misleading. Minor fix.
+  misleading. Minor fix. 🔴 (holding — touches the same files as the in-flight build)
 - **`shadow_decision_features` has zero rows, ever, for any strategy.**
   Confirmed live tonight — bigger than "sparse," possibly never actually
-  wired into the live cycle. Needs tracing.
+  wired into the live cycle. Needs tracing. 🟠 Research running now.
 - **Bigger deferred research gaps**: no stored per-strategy rollup, no
   event-linkage on trade rows, no independent NBBO cross-check, `signal_desk`
   still has no raw-feature capture. Full ranked lists in
   `docs/audit/research/data-storage-completeness-2026-11-09.md` and
-  `llm-council-feedback-loop-2026-11-09.md`.
+  `llm-council-feedback-loop-2026-11-09.md`. 🟠 Prioritization research running now.
 
 ---
 
