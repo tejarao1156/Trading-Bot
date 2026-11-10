@@ -143,6 +143,39 @@ changes.
 
 ---
 
+## Tonight's integration-gaps audit — 🟢 Done, one fixed, one queued
+
+`docs/audit/research/tonight-integration-gaps-2026-11-09.md`. Specifically
+looked for whether the 5 separately-reviewed pieces merged tonight actually
+fit together, not just whether each is correct alone. 4 of 6 checks came
+back clean (migration order, `post_exit_price_trace` vs
+`position_price_snapshot`, B2's confidence-refusal recording vs B3's
+manual-close short-circuit, the `_apply_manual_close_requests` wiring).
+Two real, low-severity gaps found:
+
+1. **`manual_close_enabled` had no boot-time log line**, unlike every
+   other tunable in this project. **Fixed tonight** (commit `01075672`,
+   mirrors `_report_macd_rsi`'s own shape, mutation-tested).
+2. **`post_exit_price_trace` (B3) is never read by the daily-review
+   discussion (B1/B4)** — B3 built exactly the "was the exit well-timed"
+   data you kept asking about tonight, but the two were built in separate
+   worktrees and nothing wires them together yet. Low urgency (the table
+   has 0 rows right now), queued for after the current build lands to
+   avoid touching the same files mid-build.
+
+**One structural finding beyond scope, worth knowing**: the 5/20/30-trade
+evidence floors used everywhere tonight are computed entirely from
+`shadow_prediction`'s own parallel, fixed-horizon simulation — never from
+what a real, dynamically-managed position actually did. Confirmed this
+doesn't let a manual close contaminate anything. But it also means a
+"proposal" number never reflects real trade management (the give-back
+research's own $255 real-tick swing, for example, wouldn't show up in any
+of tonight's evidence floors at all) — a structural fact about how this
+bot measures itself, not a bug, but relevant context for how much weight
+to put on any of tonight's floor-gated numbers.
+
+---
+
 ## Decisions still waiting on you
 
 - **`webull_chain` rate-limit revert (60→48)?** Today's full log: the
