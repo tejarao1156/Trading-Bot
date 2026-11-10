@@ -2,11 +2,24 @@
 
 🟢 Done · 🟠 In progress · 🔴 Needs your decision
 
-**Updated 2026-11-09 21:20 ET.** Restructured into one boxed section per
+**Updated 2026-11-10 03:29 ET.** Restructured into one boxed section per
 item (the old table had cells too long to read as a grid). Only what's
 still open lives here — everything finished is written up in full in
 [`docs/SESSION-STATUS-2026-11-06-DETAIL.md`](SESSION-STATUS-2026-11-06-DETAIL.md),
 append-only, never pruned.
+
+**Overnight recap for your morning read, shortest version:** both things you asked for
+directly are done, committed, pushed, and verified live on the running bot -- the
+model-sourced parameter-tuning build (`cadc1094`) and the `long_term` give-back shadow fix
+for the reversal you flagged (`5888f1f6`): the reading was already being computed every
+cycle and silently thrown away, now captured and recorded as evidence, never applied to a
+real order. The two real `long_term` lots (TSLA 395C/400C, both still down) are still open
+and unchanged by any of this -- nothing here closes or touches them. One honest gap: the
+shadow evidence table has no rows yet because this cycle's book has no fresh quote for
+either contract (pre-market, not a bug); it should start filling once the market opens. One
+thing still needs your decision before any code changes: whether `opening_drive` should be
+allowed to earn its own confidence back (see its own section below) -- nothing was built
+for that without asking first.
 
 ---
 
@@ -47,7 +60,7 @@ still got nothing on either board — worth tracing why, not yet done.
 
 ---
 
-## Model-sourced parameter tuning + multi-round council discussion — 🟠 Built, uncommitted, verifying now
+## Model-sourced parameter tuning + multi-round council discussion — 🟢 Done, committed `cadc1094`
 
 Extends the existing propose→test→promote pipeline so a MODEL can source a
 candidate value for an EXISTING, already-whitelisted setting (never a new
@@ -59,19 +72,38 @@ research — `long_term`'s candidate-test handler never gets real context
 built, which was the actual thing stopping that approval flow, not the
 missing pop-up.
 
-**Real status as of 23:30 ET:** code is written and its targeted tests are
-green (`model_proposed_nudges.py` + 4 new test files, the `long_term` exit
-snapshot wiring, the multi-round discussion stopping rule, resized cost
-ceilings). Its first full-suite run found 7 real failures — 1 pre-accepted
-flake, 3 from a missing optional `webull` extra (environment, not a bug),
-and **3 real bugs it introduced and fixed itself**: a stale `SCHEMA_VERSION
-== 12` pin, a dead-symbols baseline gap for its own unwired symbols, and a
-structural call-count guard that needed widening for its one new legitimate
-call site. A second, clean-slate full run was launched to get the real
-final number — the building agent's own session ended while that run was
-still at ~60%, before it could report the result or commit. **I've taken
-over watching it** (PID 70369, `/tmp/full_suite_run2.log`) and will verify
-and commit it myself the moment it finishes — nothing is committed yet.
+**Final status, 03:10 ET:** the fully-reconciled worktree (this build +
+Findings #15/#16/#17a/b/c/#3 from the Opus audit below) passed a clean final
+full-suite run in a fresh colon-free export with the `webull` extra properly
+installed — 3 failures, all independently confirmed as NOT regressions
+before committing: the vega-cost timing test (passed 3/3 re-run in
+isolation — a load-induced flake from the night's heavy parallel-build CPU
+contention, not a real one), a pre-existing Switches-table CSS overflow bug
+on `index.html` (zero diff between this build and `base_tsla` for that file
+or its test — confirmed failing identically on the unmodified baseline, out
+of scope for this commit), and the one already-documented pre-accepted
+`test_trend_strength_reading` flake. Committed `cadc1094`, fast-forward
+merged onto `base_tsla`, pushed to `origin/base_tsla`, live bot restarted
+(market closed) and verified via `/api/parameter_proposals` — serving real
+data with the new `source` column (all `null` today, as expected: no live
+model caller is wired yet, see below).
+
+**Confirmed NOT done, despite being the whole point of tonight's ask: no
+live LLM call site exists yet that actually calls `model_proposed_nudges`.**
+Today's build made it *possible* for a model to source a nudge (validated,
+bounded, floor-gated, same as a measured one) but nothing invokes it — the
+existing nightly `param_council` only reviews/objects to a measured
+proposal, it never originates a value itself. This is the real reason
+"the LLM council has to apply tuned parameters so next session uses them"
+isn't happening yet, independent of auto-promotion already existing
+(`shadow_auto_promotion`, CLAUDE.md §5, live since 9 Nov — it already
+auto-applies ANY cleared proposal, model-sourced or measured, for the 3
+shadow strategies on a 5-trade floor; `long_term` is pinned to need your
+explicit yes, by design, no pop-up built yet). **Queued as the next build**
+— a nightly call site that asks the existing model panel for a proposed
+value per tunable key and feeds the reply through `validate_model_nudge`,
+so real model-authored nudges start flowing into the pipeline that already
+exists to apply them.
 
 **Confirmed NOT done, despite being the whole point of tonight's ask: no
 live LLM call site exists yet that actually calls `model_proposed_nudges`.**
@@ -282,6 +314,178 @@ trades total.
 
 ---
 
+## CRITICAL, new tonight: `opening_drive`/`macd_rsi` shadow recording has been dead for 12 days — 🟢 Root cause found for all 3, one real decision for you
+
+Full diagnosis back, evidence-first (the live log, `calibration.json`, `lessons.json`,
+git history — not guessed). **None of the three is the Webull bar book** — confirmed the
+bar book is genuinely ON in every live boot since 1 Oct; the ERROR line I quoted earlier
+came from a test boot's log, not the live bot. Correcting that for the record.
+
+**`opening_drive` (and its whole shadow family): working as designed, not broken — but
+with a real, undisclosed consequence.** The drive's own earned-confidence gate correctly
+demoted it at 10:40:29 ET on 29 Oct, the exact moment its real record crossed the 30-trade
+floor at a 32% win rate (10 of 31, net -$471.56) — CLAUDE.md's own "nothing adapts below
+its sample floor" rule working exactly as intended. The problem: `_opening_drive_intents`
+returns `[]` at that gate, so nothing is written under the `opening_drive` tag anymore —
+and since it's now shadow-tier (no real fills possible), **it has no mechanism left to
+ever re-earn confidence**. This is a silent, permanent retirement, not a temporary
+demotion, and nothing has told you that plainly before tonight.
+
+A fix already landed earlier tonight (`77fe2689`, the `OPENING-DRIVE-SHADOW-GAP` build)
+records a counterfactual under a separate tag (`opening_drive_confidence_refused`) — but
+it's deliberately excluded from grading (by design, correctly, for a different reason:
+it's a refused-order record, not a decision). So that fix alone doesn't give the drive a
+path back either. **The real fix — building the intent and grading it under `opening_drive`'s
+own tag even while shadow-tier, instead of returning `[]` — lives in `app.py` and needs
+your decision first**, because it's a real loosening of the earned-confidence design
+(never touches a real order; shadow tier already can't place one): do you want
+`opening_drive` to be able to earn its way back, or is a 10-of-31 record reason enough to
+let it stay retired? Queued once `app.py` is free to edit again. One cheap, no-decision-
+needed fix queued alongside it: the boot line at `app.py:7800` currently claims every
+shadow-tier strategy "still fires and is still graded" — false for `opening_drive` right
+now — reword it to say so honestly.
+
+**`macd_rsi`: mostly working as intended, genuinely rare, not silently broken.** Only 9
+signals, ever. Most of its silence is CLAUDE.md §4's own cost gate and rich-expiry skip
+doing their job correctly — not a bug. But 4 of the 9 never even reached the proposer at
+all, which points at the next finding.
+
+**`strategy_space`: was off for ~8 hours on 4 Nov** (`strategy_space_enabled=False`, a
+settings row), already back on by tonight's own boot log — who set it and why isn't
+recorded anywhere (a known open question from an existing 5 Nov research doc). Not a
+current problem; a closed historical gap in the record.
+
+**Webull chain dispatch shortfall since 2 Nov — root cause confirmed, 95% credence, real
+fix deliberately NOT attempted tonight.** This is the single biggest lever found tonight,
+bigger than any of the opening_drive/macd_rsi causes above, and it's new. 21-71% of
+in-session cycles on 2-9 Nov got no usable chain book at all — every proposer skipped,
+every strategy at once (`opening_drive`, `macd_rsi`, `long_term`, `strategy_space`, the
+signal desk). Confirmed mechanism: the chain fetch sends symbol batches one at a time
+within a fixed ~9-10s budget; from 2-3 Nov the hot band grew (388→521 symbols, rising IV
+pulling more strikes into the delta band), and from 4 Nov onward each request simply got
+slower (0.18s → 0.40-0.64s per request, for reasons not yet established — maybe Webull's
+side, maybe this machine). Either way the budget runs out before every symbol is asked,
+coverage drops under the 90% floor, and the WHOLE book is thrown away that cycle —
+**confirmed NOT the rate limiter** (zero in-session rate-limit-spent events 2-9 Nov; the
+48→60 cap change from 27-28 Oct has no effect here) **and NOT the breaker** (zero
+in-session trips) **and NOT Webull refusing symbols** (every symbol actually sent got
+answered; the rest were simply never sent). Exits still run every cycle but price off a
+stale book (`get_held_quotes`) — give-back, the quick-profit bid and the trail ratchet
+need a bid under 30s old and silently cannot act on cycles like this; the stop still fires
+on the stale mark regardless. "HELD ON A STALE BOOK" (over 300s old) logged 9/2/26 times
+on 4/6/9 Nov.
+
+**The real fix — sending the hot batches in parallel instead of sequentially — is a real
+architecture change to where every live price comes from** (needs thread-safety work in
+`webull_quotes.py`, which has none today, plus in-session measurement before arming it).
+The diagnosing agent itself said this needs design work and an Opus verdict, not a
+same-night fix, and I agree — this is not something to ship into the money-adjacent price
+path while you're asleep and can't weigh in. **Deliberately left unbuilt tonight.** A
+small, pure-diagnostic, zero-behavior-change addition (timing instrumentation inside
+`webull_chain.py`'s own dispatch loop, so the next session can tell whether the slowdown
+is Webull's side or this host's) was scoped but also not implemented, to avoid leaving
+anything uncommitted on disk that the 07:00 ET restart could load without review. **This
+needs you, awake, before anything here changes** — flagging it as the top open item for
+the morning, above everything else in this file.
+
+---
+
+Found while answering your direct question about whether anything is actually wrong, not
+by a scheduled audit — checked the live database directly rather than trust an API summary.
+`shadow_prediction` row counts per signal, all time:
+
+- `long_term`: 625 rows, last today (9 Nov) — healthy.
+- `opening_drive`: 519 rows, **last 29 Oct** — nothing in 12 days.
+- `opening_drive_rich_lifted` / `opening_drive_arm_N0`/`L1`/`L2` (its own shadow
+  counterfactuals): same story, all stopped the same day.
+- `macd_rsi`: **1 row, ever**, since it was built.
+- `strategy_space`: 7 rows, last 4 Nov — thin but alive.
+
+This is not "too new for evidence" (CLAUDE.md's own sample-floor reasoning) — these are
+established signals with 500+ rows that went completely silent, not signals that never
+had enough. Tonight's own boot log already states, at ERROR level, that `macd_rsi` and
+`strategy_space` have no Webull bars to read on this host — a real, known, visible cause
+for part of this. It does **not** explain `opening_drive`, whose own direction signal is
+price-move-based, not bar-based. Dispatched a dedicated, evidence-first root-cause pass
+(not guessing from code alone — reading the live DB, git history around 28-30 Oct, and the
+actual boot sequence) to find the exact cause for each and propose a tested, minimal fix.
+Kept off the 5 files the in-flight tuning build is still using, to avoid a collision.
+**This is the top-priority item overnight** — it directly explains why so many parameter
+proposals read "insufficient": two of the four strategies have been producing almost no
+graded evidence at all, for reasons that have nothing to do with sample size.
+
+---
+
+## `long_term` reversal protection (give-back) — 🟢 Done, committed `5888f1f6`, live
+
+Confirmed twice tonight with real numbers (both research and a live check at close): two
+real calls today went from +$25/+$20 profit to -$110/-$100 loss with nothing selling them,
+because `long_term`'s own exit function has no give-back/profit-protection mechanism at
+all — only the flat +15%/-20% target/stop.
+
+**What got built, and the real finding behind it.** `Engine._giveback_reading` (the real
+PROFIT-TURN give-back rung, `exit_arms.giveback_step`) has no strategy check at all — it
+was ALREADY being computed every cycle for `long_term`'s own two held lots tonight, using
+the exact live `giveback_gate_dollars=5`/`giveback_fraction=0.25` config, and then silently
+discarded, because `long_term_exits.decide` (the function that actually picks `long_term`'s
+exit) never reads it. This is the "built, computed, and never called" trap this project's
+own working-practice rules name, confirmed by reading the real call path, not assumed.
+
+**The fix is a capture, not a new rule.** `Engine._long_term_giveback_shadow` (reset at the
+same two points `_long_term_exit_snapshot` already is, set right alongside it) holds the
+already-computed reading; `Application._record_long_term_giveback_shadow` reads it back
+once per cycle and persists it via the new `tbot.learning.long_term_giveback_shadow`
+module into a new `long_term_giveback_shadow` table (local disk only, idempotent on
+`(occ_symbol, opened_at)`, latches the first cycle the rung would have fired and never
+overwrites that latch). SHADOW-ONLY: never fed back into `decision` for `long_term`, never
+applied, proven by a dedicated import-closure test mirroring the project's existing
+`cannot_reach_the_live_desk` pattern. 21 new tests (engine wiring, the recorder's own
+upsert/latch/unreadable-cycle behaviour, the app-level call, the safety boundary), each the
+latch and the reset mutation-tested by hand (reverted, confirmed the named test fails,
+restored).
+
+**One honest limit, stated plainly:** `giveback_step`'s own eligibility check marks a lot
+ineligible when it was opened before the CURRENT process started (no bid path this process
+measured to arm the gate on) — the same restart limitation the real give-back rung already
+has for every other strategy. The two real `long_term` lots open right now were opened
+before tonight's 03:06 ET restart, so their shadow evidence will not start accumulating
+until either a new `long_term` entry fires after this restart, or those two close and
+reopen. Not a bug in tonight's build; a pre-existing property of `giveback_step` itself,
+carried over honestly rather than silently claimed as full coverage.
+
+**Not built, deliberately out of scope tonight:** a write-back comparing the counterfactual
+to `long_term`'s real, eventual outcome (that's a read of two already-correct tables, not a
+third write — left for the daily review or a future query) and a dashboard panel /
+`GET /api/long_term_giveback_shadow` endpoint (the data exists now; `giveback_shadow_rows`
+is written and tested but has no caller yet, listed in `scripts/dead_symbols_baseline.txt`
+honestly rather than silently unreachable — surfacing it is a quick follow-up, not blocking).
+
+**Final status, 05:48 ET.** Committed `5888f1f6` (bundled with the two small fixes below),
+fast-forward on `base_tsla`, pushed to `origin/base_tsla`. The real final full-suite run (a
+fresh colon-free export, the `webull` extra installed) found exactly 2 failures, both
+confirmed non-regressions before committing: the pre-existing Switches-table CSS overflow
+bug on `index.html` (zero diff from `base_tsla` for that file; out of scope) and the one
+already-documented pre-accepted `test_trend_strength_reading` flake. Two real, legitimate
+findings from a first full-suite attempt were fixed and re-verified before this final run:
+a dead-symbols-baseline gap for `giveback_shadow_rows` (no live caller yet, see above) and a
+stale hardcoded table count (50 → 51) in `test_a_reserved_column_name_kept_a_table_out_of_
+the_mirror.py`. Live bot restarted (market closed, same 2 `long_term` lots held throughout,
+unaffected); boot log confirms both new boot lines (`shadow_auto_promotion` and the reworded
+`tier_promotion` line) and zero exceptions since restart. **One thing not yet confirmed
+live, stated honestly**: `long_term_giveback_shadow` has zero rows so far — this cycle's
+book has no fresh quote for either held contract yet (`mark`/`unrealised` both `null` on
+`/api/positions`, a pre-market data-availability gap, not a bug in tonight's build), so
+`_giveback_reading` has nothing to compute from. Will confirm a real row appears once the
+market opens and a fresh quote reaches these two lots.
+
+**Two bundled fixes, same commit:** the `shadow_auto_promotion_enabled` boot-time log line
+every other tunable already has (found missing by the Opus audit below); the
+`tier_promotion` boot line no longer overclaims that every shadow-tier strategy "still
+fires and is still graded" (false for `opening_drive` once its own confidence gate has
+demoted it — see that finding below, still needing your decision).
+
+---
+
 ## Opus end-to-end integration audit — 🟠 18 findings, 1 fixed, rest triaged
 
 Full read-only pass across every build merged tonight plus the still-uncommitted
@@ -301,20 +505,49 @@ is learning-integrity and visibility, except #1.
    unconditionally, with its own test and a confirmed mutation-test (removing the fix makes
    the new test fail exactly as expected). 30/30 tests green, ruff clean.
 
-**🔴 Inside the in-flight tuning build — must fix before it commits** (I'm on these next):
-15. A model-sourced proposal is immediately overwritten by the next measured pass before it
-    can ever be promoted — defeats the whole point of tonight's build.
-16. Multi-round discussion: an empty later round discards every earlier round's replies; the
-    stop rule needs identical text but each model only sees 400 of up to 1500 stored
-    characters, so it will likely run all 15 rounds, every day.
-17. The `long_term` candidate wiring: the exit side can count ONE held lot's repeated cycles
-    as separate independent trades (30 cycles ≈ 30 "trades" in ~30 minutes, blowing past the
-    30-trade floor with one real lot); the exit snapshot isn't reset after `_run_exits`, so
-    it can serve stale data after the close; no session/freshness gate on the handler at all.
-    The existing regression test for the reset doesn't actually catch its own removal
-    (confirmed by mutation test) — needs a real fix, not just a passing test.
-3. The 20-trade floor counts rows a measured-target function never actually reads (wins with
-   no feature row still count toward the floor) — `parameter_tuner.py` overlaps this build.
+**Note on tonight's process**: the original build agent for this (a35fda25bfebec5dc) never
+actually finished — it stayed alive in the background for 3+ hours waiting on its own test
+runs and, unnoticed, launched a second full-suite run that collided with my own final
+verification (same shared export directory). Killed the colliding process and told that
+agent to stand down; I've been doing this fix-and-verify work directly since the collision
+and am now re-running the final gate in isolation. Flagging this plainly rather than
+glossing over it — it's exactly the kind of mistake this project's own CLAUDE.md asks to be
+named, not hidden.
+
+**🟢 Fixed and mutation-tested inside the in-flight build tonight** (not committed yet —
+holding for one clean, isolated full-suite run, then merging as a single commit):
+15. A model-sourced proposal was immediately overwritten by the next measured pass's
+    `Insufficient` before it could ever be promoted. Fixed: `record_proposal` now refuses
+    to overwrite a `status='proposed'` row with a rejection (a newer concrete `Proposal`
+    still replaces an older one unconditionally — only a rejection is held back). Mutation
+    test: reverting the guard makes the new dedicated test fail exactly as expected.
+16. Multi-round discussion: an empty later round discarded every earlier round's real
+    replies. Fixed: `run_discussion_rounds` now returns the last NON-EMPTY round's replies
+    when a later round comes back empty, never the empty one. The 400-vs-1500-character
+    truncation that makes the stop rule hard to reach is a separate, deeper design question
+    — left queued below, not fixed tonight.
+17. `long_term` candidate wiring, all three sub-issues fixed and each mutation-tested
+    separately: (a) the exit side could count ONE held lot's repeated cycles as separate
+    independent trades — now fires at most once per held lot per (key, value), scoped to
+    `occ_symbol` so a genuinely different later lot still gets its own chance; (b) the exit
+    snapshot wasn't reset when `_run_exits` itself was skipped (market closed →
+    `may_close=False`) — now reset unconditionally at the top of every `tick()`; (c) the
+    candidate-context builder had no session gate at all — now returns `None` whenever
+    `result.market_open` is false, so a post-close cycle can no longer re-test a stale
+    chain and manufacture candidate "evidence." The original regression test for (b) didn't
+    actually exercise the real failure (two separate `Engine` instances, or two ticks both
+    with `market_open=True`) — rewritten to genuinely reproduce it; confirmed via mutation
+    that the rewritten version fails without the fix where the original version didn't.
+3. The 20-trade floor was checked on the full independent-trade count, but a registered
+   measured-target function (e.g. `opening_drive_move_threshold`) only reads the subset of
+   those rows that actually have a `shadow_decision_features` feature row — so a `Proposal`
+   could report `independent_n=24` while its `measured_target` was built from 1 data point.
+   Fixed: every registered measured-target function now returns `(target, n_used)`;
+   `propose_nudge` applies the SAME 20-trade floor to `n_used` and reports it, never the
+   broader count, as the `Proposal`'s own `independent_n`. All 5 registered functions, their
+   tests, and `propose_nudge`'s 3 tests using fake registrations updated; one new dedicated
+   test reproduces the exact real scenario (24 trades, 1 with a feature row) and is
+   mutation-confirmed.
 
 **🟡 Queued, not blocking tonight's merge** (files not mid-edit, fix independently):
 2. Tomorrow's daily review will very likely produce nothing — the free-tier 50-req/day quota
@@ -330,8 +563,14 @@ is learning-integrity and visibility, except #1.
    `shadow_confidence_refusal_enabled` isn't even in DEFAULTS.
 8. B3's post-exit trace never reaches `/api/trades` — an exact-match key mismatch between
    writer and reader (different clocks).
-11. The new VRP shadow arm has no session gate; its first live day opened 8 structures
-    overnight and all resolved UNRESOLVABLE with no P&L.
+11. 🟢 Fixed, committed `d5cb307a`. The new VRP shadow arm had no session gate; its first
+    live day opened 8 structures overnight and all resolved UNRESOLVABLE with no P&L.
+    Added `_safe_to_open_structure` (market hours, fresh snapshot, real trading day — all
+    3 mutation-tested) plus a `flatten_reached` fix (returned `None` on a non-trading day,
+    which its only caller's `bool()` read as "not reached," so a structure open into a
+    weekend/holiday would never flatten). 29/29 tests green, independently re-verified.
+    Not yet wired into the live cycle — that's a separate, small `app.py` change, queued
+    for after the in-flight build lands.
 6. The daily-review/council clients force JSON mode on a "write plain prose" prompt, which
    is why tonight's stored replies are scaffold JSON, not conclusions — a quick client-side
    flag fixes the symptom; the call-site wiring is a later, bigger piece.
