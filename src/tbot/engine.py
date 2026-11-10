@@ -89,6 +89,7 @@ from tbot.risk.exits import (
     COOLOFF_AFTER_PROFIT,
     COOLOFF_NEEDS_A_GAIN,
     MIN_TICK,
+    ExitDecision,
     ExitReason,
     ExitRules,
     GivebackReading,
@@ -1459,6 +1460,26 @@ class Engine:
     not covered here, and that is stated rather than implied.
     """
 
+    manual_close_requested: frozenset[str] = field(default_factory=frozenset, repr=False)
+    """OCC symbols the operator asked, via ``python -m tbot.ops.manual_close``, to be closed now.
+
+    OPERATOR-MANUAL-CLOSE (9 Nov 2026, paper account only). *Writer:* ``Application``, once per
+    cycle, BEFORE the exit stage runs: it reads every ``status='pending'`` row of
+    ``manual_close_request`` through its own DB connection (``Engine`` holds none) and sets this
+    attribute whole -- never mutated in place, so a cycle that reads it mid-iteration never sees
+    a half-built set. *Reader:* :meth:`_run_exits`, at the top of each position's own handling,
+    before either the trail/give-back/chart-reading rungs or ``should_exit`` itself run: a
+    symbol in this set short-circuits straight to ``ExitDecision(ExitReason.OPERATOR_MANUAL, ...,
+    urgency="immediate")`` and falls into the exact same order-building code every other exit
+    reason already uses -- never a second, parallel way to submit a sell order. *Across a
+    restart:* gone, and rebuilt from the still-``pending`` row on the next cycle after boot --
+    the request is not lost, only re-read. *Which venue:* keyed by OCC symbol only, matching
+    ``manual_close_request``'s own natural key; a position management sees is already filtered to
+    its own venue upstream. Empty (the default, and every construction that does not name it)
+    changes no decision: this is the same "a component with no caller is not a feature, and no
+    caller is reachable until `Application` is wired" property every other operator override in
+    this file already carries at its default.
+    """
     exit_arms_enabled: bool = False
     """The exit-arms SHADOW switch (``config["exit_arms_enabled"]``, EA-2).
 
@@ -4406,130 +4427,155 @@ class Engine:
                 # cannot be sized this cycle must fall back to "no trail",
                 # never to "no exit management at all". See
                 # ``test_a_trail_error_skipped_the_stop_loss``.
-                try:
-                    trail_stop, trail_sized = self._trail_step(
-                        pos, now=now, quote=quote, mark=mark,
-                        sellable=sellable,
-                        spot=getattr(snapshot, "spot", None),
-                        quote_age_s=quote_age_s, sigma_1m=sigma_1m,
-                        sigma_1m_sample_count=sigma_1m_n)
-                except Exception as exc:
-                    log.exception("trail sizing failed for %s; every other "
-                                  "exit rule still runs this cycle",
-                                  pos.occ_symbol)
-                    self._exit_stage_findings.append(
-                        f"TRAIL SIZING FAILED: {pos.occ_symbol} "
-                        f"({type(exc).__name__}: {exc}); STOP and every "
-                        f"other exit rule still ran this cycle with no "
-                        f"trail.")
+                manual_close = pos.occ_symbol in self.manual_close_requested
+                if manual_close:
+                    # OPERATOR-MANUAL-CLOSE: the operator asked, via
+                    # `python -m tbot.ops.manual_close`, for this exact lot to be
+                    # closed right now -- never an automated rule's own verdict, so
+                    # it skips every rung above (trail, give-back, chart-reading,
+                    # MACD/RSI) and BOTH of the strategies' own exit paths below --
+                    # `long_term_exits.decide` for a long_term lot, `should_exit` for
+                    # every other one -- entirely, and falls straight into the SAME
+                    # downstream order-building code every other exit reason already
+                    # uses below -- never a second, parallel way to submit a sell
+                    # order. Checked BEFORE the `is_long_term` branch so a manual
+                    # close pre-empts both of its arms, not just one. See
+                    # `Engine.manual_close_requested` and
+                    # `test_manual_close_short_circuits_should_exit`,
+                    # `test_manual_close_short_circuits_a_long_term_lot`.
                     trail_stop, trail_sized = None, False
-                # PROFIT-TURN: the give-back rung's verdict for this cycle, computed BEFORE
-                # `should_exit` so the memory sees every reading whichever rung then sells.
-                # `None` while the switch is off -- nothing read, kept or written.
-                giveback_reading = self._giveback_reading(
-                    pos, now=now, sellable=sellable, quote=quote, quote_age_s=quote_age_s)
-                # PROFIT-TURN: the chart-reading exit's verdict, built from the closed
-                # 1-minute bars the drive already reads. `None` while `trend_mode` is "off".
-                trend_verdict = self._trend_verdict(pos, now=now)
-                # MACD-RSI: the strategy's own reading of THIS lot, from the app's hook, which
-                # alone knows who opened it. `None` while the switch is off (the hook is not
-                # called), for a lot another strategy opened, and when the producer fails.
-                macd_rsi_verdict = self._macd_rsi_verdict(pos, now=now)
-                # LONG-TERM (27 Oct 2026): a lot this strategy opened is routed to its OWN,
-                # wholly separate exit function -- never `should_exit` -- see
-                # `tbot.risk.long_term_exits`'s own docstring for why (its step 4, "nothing in
-                # this universe is carried overnight", is unconditional for every OTHER
-                # strategy and must stay that way). `is_long_term` is `False` for every other
-                # position (no hook wired, the hook answering `False`, or the hook raising), so
-                # the `else` branch below calls `should_exit` with precisely the arguments it
-                # received before this change existed -- zero change for any existing strategy
-                # (`test_should_exit_was_not_changed_for_a_lot_the_long_term_strategy_did_not_open`).
-                is_long_term = self._is_long_term_lot(pos)
-                if is_long_term:
-                    decision = long_term_exits.decide(
-                        now=now, entry_price=pos.avg_cost, mark=mark, sellable=sellable,
-                        opened_at=pos.opened_at,
-                        expiry=quote.expiry if quote else _expiry_from_occ(pos.occ_symbol),
-                        config=self.config, next_event_date=self._next_tesla_event_date(now),
-                        printed_bid=(None if quote is None else getattr(quote, "bid", None)),
-                        quote_age_s=quote_age_s,
-                    )
+                    giveback_reading = None
+                    trend_verdict = None
+                    macd_rsi_verdict = None
+                    decision = ExitDecision(
+                        ExitReason.OPERATOR_MANUAL,
+                        "operator requested a manual close via tbot.ops.manual_close",
+                        urgency="immediate")
                 else:
-                    decision = should_exit(
-                    now=now,
-                    entry_price=pos.avg_cost,
-                    mark=mark,
-                    # A stop is a sell, so it is measured against a price the
-                    # position can be sold at rather than against the mid,
-                    # which is a price nobody is offering. The quote is already
-                    # in hand here -- it is the same one `exit_limit` prices
-                    # the order off two lines below -- so the trigger and the
-                    # limit now come from one book instead of two views of it.
-                    #
-                    # `None` when the quote is missing or unreadable, and the
-                    # rules then fall back to the mark. A contract that has
-                    # dropped out of the snapshot is the one most in need of an
-                    # exit, so an absent spread must never be what stops one.
-                    sellable=sellable,
-                    # What lets a working position outlive the stopwatch. Every
-                    # money rule above is unaffected: the trend is consulted
-                    # only after the stop, the target, the decay budget, the
-                    # session-end flatten and expiry have all declined to fire.
-                    occ_symbol=pos.occ_symbol,
-                    trend=self.spot_trail.trend(now),
-                    opened_at=pos.opened_at or now,
-                    expiry=quote.expiry if quote else _expiry_from_occ(pos.occ_symbol),
-                    # A remembered quote supplies a spread and a bid ceiling
-                    # and deliberately **not** a theta, so the decay guard is
-                    # left exactly as tight as it was before the memory
-                    # existed. ``assumed_daily_decay`` is the measured worst
-                    # case at 118.8% a day and reaches the 20% budget after
-                    # 1.09 trading hours against a 2.0h clock, and its own
-                    # reasoning names this case: "every position whose contract
-                    # has dropped out of the cycle's snapshot arrives here with
-                    # no theta, and a contract that has dropped out of the
-                    # chain is the one most in need of managing". The memory
-                    # was added so such a position can be *sold*; charging it a
-                    # gentler decay because a quarter-hour-old book once
-                    # published a theta would be weakening a refusal as a side
-                    # effect of restoring an execution.
-                    theta=(None if pos.occ_symbol in from_memory
-                           else (quote.theta if quote else None)),
-                    trail_stop=trail_stop,
-                    trail_sized_this_cycle=trail_sized,
-                    # What the quick-profit tier needs to know about the price it is
-                    # asked to sell into, and nothing else reads: how OLD the quote
-                    # behind `sellable` is (the same `quote_age_s` the trail's raise
-                    # gate and the exit arms read: unknown counts as stale), and the
-                    # bid the BOOK PRINTED, which is what `exit_limit` strikes the
-                    # order at -- `sellable` can be a freshmark-shifted mark the book
-                    # never printed. QUICK-PROFIT-2: this was computed above and never
-                    # passed, so a +$12 "profit" sold off a bid nobody had seen in
-                    # forty minutes, and off a modelled bid the order could not book.
-                    quote_age_s=quote_age_s,
-                    printed_bid=(None if quote is None else getattr(quote, "bid", None)),
-                    # The highest readable PRINTED bid this lot has had since its own fill,
-                    # or None when that path is not established (STACK-1). Read by the loser
-                    # cut and by nothing else; None while the switch is off, so nothing is
-                    # read or kept. See `_loser_cut_peak`.
-                    peak_bid=self._loser_cut_peak(
-                        pos, now=now, quote=quote, quote_age_s=quote_age_s),
-                    # The give-back rung's verdict (PROFIT-TURN), read by GIVEBACK and by
-                    # nothing else; `None` while the switch is off.
-                    giveback=giveback_reading,
-                    # The chart-reading exit's verdict (PROFIT-TURN), read by TREND and by
-                    # nothing else. `trend=` above is a different thing: the hold-extension
-                    # float. Without this argument `trend_mode="act"` was a silent no-op.
-                    trend_verdict=trend_verdict,
-                    # The MACD/RSI strategy's verdict for this lot (MACD-RSI), read by
-                    # MACD_RSI and by nothing else; `None` unless the switch is on and the lot
-                    # is the strategy's own.
-                    macd_rsi_exit=macd_rsi_verdict,
-                    # The ordinary rules, or for the MACD/RSI strategy's own lot only the
-                    # quick-profit tier at that strategy's dollar target in place of the global
-                    # one (MACD-RSI take-profit); identical to `_rules_at(now)` for any other lot.
-                    rules=self._rules_for_position(pos, now=now, quote=quote),
-                )
+                    try:
+                        trail_stop, trail_sized = self._trail_step(
+                            pos, now=now, quote=quote, mark=mark,
+                            sellable=sellable,
+                            spot=getattr(snapshot, "spot", None),
+                            quote_age_s=quote_age_s, sigma_1m=sigma_1m,
+                            sigma_1m_sample_count=sigma_1m_n)
+                    except Exception as exc:
+                        log.exception("trail sizing failed for %s; every other "
+                                      "exit rule still runs this cycle",
+                                      pos.occ_symbol)
+                        self._exit_stage_findings.append(
+                            f"TRAIL SIZING FAILED: {pos.occ_symbol} "
+                            f"({type(exc).__name__}: {exc}); STOP and every "
+                            f"other exit rule still ran this cycle with no "
+                            f"trail.")
+                        trail_stop, trail_sized = None, False
+                    # PROFIT-TURN: the give-back rung's verdict for this cycle, computed BEFORE
+                    # `should_exit` so the memory sees every reading whichever rung then sells.
+                    # `None` while the switch is off -- nothing read, kept or written.
+                    giveback_reading = self._giveback_reading(
+                        pos, now=now, sellable=sellable, quote=quote, quote_age_s=quote_age_s)
+                    # PROFIT-TURN: the chart-reading exit's verdict, built from the closed
+                    # 1-minute bars the drive already reads. `None` while `trend_mode` is "off".
+                    trend_verdict = self._trend_verdict(pos, now=now)
+                    # MACD-RSI: the strategy's own reading of THIS lot, from the app's hook, which
+                    # alone knows who opened it. `None` while the switch is off (the hook is not
+                    # called), for a lot another strategy opened, and when the producer fails.
+                    macd_rsi_verdict = self._macd_rsi_verdict(pos, now=now)
+                    # LONG-TERM (27 Oct 2026): a lot this strategy opened is routed to its OWN,
+                    # wholly separate exit function -- never `should_exit` -- see
+                    # `tbot.risk.long_term_exits`'s own docstring for why (its step 4, "nothing in
+                    # this universe is carried overnight", is unconditional for every OTHER
+                    # strategy and must stay that way). `is_long_term` is `False` for every other
+                    # position (no hook wired, the hook answering `False`, or the hook raising), so
+                    # the `else` branch below calls `should_exit` with precisely the arguments it
+                    # received before this change existed -- zero change for any existing strategy
+                    # (`test_should_exit_was_not_changed_for_a_lot_the_long_term_strategy_did_not_open`).
+                    is_long_term = self._is_long_term_lot(pos)
+                    if is_long_term:
+                        decision = long_term_exits.decide(
+                            now=now, entry_price=pos.avg_cost, mark=mark, sellable=sellable,
+                            opened_at=pos.opened_at,
+                            expiry=quote.expiry if quote else _expiry_from_occ(pos.occ_symbol),
+                            config=self.config, next_event_date=self._next_tesla_event_date(now),
+                            printed_bid=(None if quote is None else getattr(quote, "bid", None)),
+                            quote_age_s=quote_age_s,
+                        )
+                    else:
+                        decision = should_exit(
+                        now=now,
+                        entry_price=pos.avg_cost,
+                        mark=mark,
+                        # A stop is a sell, so it is measured against a price the
+                        # position can be sold at rather than against the mid,
+                        # which is a price nobody is offering. The quote is already
+                        # in hand here -- it is the same one `exit_limit` prices
+                        # the order off two lines below -- so the trigger and the
+                        # limit now come from one book instead of two views of it.
+                        #
+                        # `None` when the quote is missing or unreadable, and the
+                        # rules then fall back to the mark. A contract that has
+                        # dropped out of the snapshot is the one most in need of an
+                        # exit, so an absent spread must never be what stops one.
+                        sellable=sellable,
+                        # What lets a working position outlive the stopwatch. Every
+                        # money rule above is unaffected: the trend is consulted
+                        # only after the stop, the target, the decay budget, the
+                        # session-end flatten and expiry have all declined to fire.
+                        occ_symbol=pos.occ_symbol,
+                        trend=self.spot_trail.trend(now),
+                        opened_at=pos.opened_at or now,
+                        expiry=quote.expiry if quote else _expiry_from_occ(pos.occ_symbol),
+                        # A remembered quote supplies a spread and a bid ceiling
+                        # and deliberately **not** a theta, so the decay guard is
+                        # left exactly as tight as it was before the memory
+                        # existed. ``assumed_daily_decay`` is the measured worst
+                        # case at 118.8% a day and reaches the 20% budget after
+                        # 1.09 trading hours against a 2.0h clock, and its own
+                        # reasoning names this case: "every position whose contract
+                        # has dropped out of the cycle's snapshot arrives here with
+                        # no theta, and a contract that has dropped out of the
+                        # chain is the one most in need of managing". The memory
+                        # was added so such a position can be *sold*; charging it a
+                        # gentler decay because a quarter-hour-old book once
+                        # published a theta would be weakening a refusal as a side
+                        # effect of restoring an execution.
+                        theta=(None if pos.occ_symbol in from_memory
+                               else (quote.theta if quote else None)),
+                        trail_stop=trail_stop,
+                        trail_sized_this_cycle=trail_sized,
+                        # What the quick-profit tier needs to know about the price it is
+                        # asked to sell into, and nothing else reads: how OLD the quote
+                        # behind `sellable` is (the same `quote_age_s` the trail's raise
+                        # gate and the exit arms read: unknown counts as stale), and the
+                        # bid the BOOK PRINTED, which is what `exit_limit` strikes the
+                        # order at -- `sellable` can be a freshmark-shifted mark the book
+                        # never printed. QUICK-PROFIT-2: this was computed above and never
+                        # passed, so a +$12 "profit" sold off a bid nobody had seen in
+                        # forty minutes, and off a modelled bid the order could not book.
+                        quote_age_s=quote_age_s,
+                        printed_bid=(None if quote is None else getattr(quote, "bid", None)),
+                        # The highest readable PRINTED bid this lot has had since its own fill,
+                        # or None when that path is not established (STACK-1). Read by the loser
+                        # cut and by nothing else; None while the switch is off, so nothing is
+                        # read or kept. See `_loser_cut_peak`.
+                        peak_bid=self._loser_cut_peak(
+                            pos, now=now, quote=quote, quote_age_s=quote_age_s),
+                        # The give-back rung's verdict (PROFIT-TURN), read by GIVEBACK and by
+                        # nothing else; `None` while the switch is off.
+                        giveback=giveback_reading,
+                        # The chart-reading exit's verdict (PROFIT-TURN), read by TREND and by
+                        # nothing else. `trend=` above is a different thing: the hold-extension
+                        # float. Without this argument `trend_mode="act"` was a silent no-op.
+                        trend_verdict=trend_verdict,
+                        # The MACD/RSI strategy's verdict for this lot (MACD-RSI), read by
+                        # MACD_RSI and by nothing else; `None` unless the switch is on and the lot
+                        # is the strategy's own.
+                        macd_rsi_exit=macd_rsi_verdict,
+                        # The ordinary rules, or for the MACD/RSI strategy's own lot only the
+                        # quick-profit tier at that strategy's dollar target in place of the global
+                        # one (MACD-RSI take-profit); identical to `_rules_at(now)` for any other lot.
+                        rules=self._rules_for_position(pos, now=now, quote=quote),
+                    )
                 if decision.reason is ExitReason.TRAIL:
                     # Section S6: every TRAIL exit's detail records the
                     # high-water mark, the stop and the sellable it fired on

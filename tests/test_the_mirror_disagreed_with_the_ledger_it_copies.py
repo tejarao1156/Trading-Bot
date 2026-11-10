@@ -611,9 +611,11 @@ def test_two_new_tables_pushed_a_healthy_reconnect_past_its_stage_budget(
 
     The budget itself (``STAGE_BUDGET_S``) has moved since: 15 s after 19 Oct's widening,
     17 s after 8 Nov 2026's (two more sibling tables ran the 15 s budget's room down to
-    0.72 s -- see its own docstring in ``storage/postgres.py`` for the exact numbers). This
-    test reads ``m.stage_budget_s`` live, so it keeps checking the 1.0 s floor against
-    whatever the current constant is, not a number frozen at 19 Oct."""
+    0.72 s), 19 s after 9 Nov 2026's OPERATOR-MANUAL-CLOSE (two more tables ran the 17 s
+    budget's room down to 0.68 s -- see its own docstring in ``storage/postgres.py`` for
+    the exact numbers). This test reads ``m.stage_budget_s`` live, so it keeps checking
+    the 1.0 s floor against whatever the current constant is, not a number frozen at
+    19 Oct."""
     clock = {"t": 0.0}
     pg = SqlitePg(tmp_path / "pg.sqlite3", clock=clock, per_statement_s=0.17)
     _dial(monkeypatch, pg)

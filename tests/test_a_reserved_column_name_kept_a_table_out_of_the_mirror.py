@@ -101,8 +101,9 @@ def test_a_reserved_column_name_kept_shadow_arm_session_out_of_the_mirror(tmp_pa
     # Measured at 46 as of base_tsla 9dbc00fe (includes VOL-SIZING-OVERLAY's
     # shadow_sizing_overlay, already in that tree). S4 VRP-SHADOW (8 Nov 2026) added
     # vrp_shadow_structure, 46 -> 47. SHADOW-AUTO-PROMOTE (9 Nov 2026) added
-    # strategy_parameter_auto_promotion, 47 -> 48.
-    assert len(declared) == 48, "the scan found a different number of tables than the schema has"
+    # strategy_parameter_auto_promotion, 47 -> 48. OPERATOR-MANUAL-CLOSE (9 Nov 2026) added
+    # manual_close_request and post_exit_price_trace, 48 -> 50.
+    assert len(declared) == 50, "the scan found a different number of tables than the schema has"
     assert pg.refused == [], f"Postgres would refuse: {pg.refused}"
     assert "shadow_arm_session" in pg.created
     assert declared <= pg.created, f"never created in the mirror: {sorted(declared - pg.created)}"

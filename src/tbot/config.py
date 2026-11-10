@@ -61,6 +61,8 @@ __all__ = [
     "MACD_RSI_WATCH_PINNED",
     "MACD_RSI_WATCH_RANGES",
     "MACD_RSI_WATCH_ROLLBACK",
+    "MANUAL_CLOSE_PINNED",
+    "MANUAL_CLOSE_ROLLBACK",
     "NAN_REFUSED_DOWNSTREAM",
     "PAPER",
     "PREVIOUS_CAPS",
@@ -2094,6 +2096,27 @@ DEFAULTS: dict[str, Any] = {
     # them, which is the tighter direction. `python -m tbot.capital` refuses to
     # write while the switch is off.
     "capital_events_enabled": True,
+    # --- manual close (OPERATOR-MANUAL-CLOSE, 9 Nov 2026, paper account only) ---
+    # The operator asked for a dashboard "Sell" button; the dashboard stays read-only
+    # (CLAUDE.md section 7, `tests/test_no_control_exists_anywhere_on_the_page.py`), so the
+    # resolution is a one-step manual trigger, `python -m tbot.ops.manual_close`, the same
+    # pattern `python -m tbot.capital` already uses for money moved by hand. A request it
+    # writes (`manual_close_request`, status 'pending') is read by `Application` once a
+    # cycle and handed to `Engine.manual_close_requested`, which short-circuits that one
+    # lot's exit handling straight to `ExitReason.OPERATOR_MANUAL` and the SAME
+    # order-building code every other exit reason already uses -- never a second, parallel
+    # way to sell. With the switch off the table is never read and the CLI refuses to write
+    # (mirroring `capital_events_enabled`'s own refusal).
+    #
+    # **Paper only, and enforced:** a prod profile, or any real-money venue's credentials,
+    # runs this `False` whatever a row or a line says (`MANUAL_CLOSE_PINNED`), applied in
+    # `enforce_profile` the same way `MACD_RSI_WATCH_PINNED` already is, and checked again,
+    # defensively, where the CLI and the per-cycle pickup read it.
+    #
+    # Rollback is one row to **set**, not clear: `manual_close_enabled` False (or
+    # `TBOT_MANUAL_CLOSE_ENABLED=false`), then a restart; the key is NEW, so no stale row
+    # from an old default can outrank it.
+    "manual_close_enabled": True,
     # --- the watch-only pre-market call (tbot.learning.premarket, PM-A; wired by PM-C) ---
     # Records one morning call (UP / DOWN / NO CALL) in the five minutes before the open
     # and grades it against the first 15 minutes, from inputs the loop already holds:
@@ -2883,6 +2906,23 @@ settings table, judged with ``is not`` so a ``0`` or a string is replaced.
 MACD_RSI_WATCH_ROLLBACK: dict[str, Any] = {"macd_rsi_watch_enabled": False}
 """The row that stops the watcher: a row to **keep**, not to clear, because the shipped default
 (ON) is the decision and deleting a False row would re-seed it
+(:func:`standing_rollback_rows`). The key is NEW, so a row at this value is always the operator
+going back. Then restart."""
+
+MANUAL_CLOSE_PINNED: dict[str, Any] = {"manual_close_enabled": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (OPERATOR-MANUAL-CLOSE).
+
+A manual close causes a real order, and this mechanism is the operator's own paper-account
+convenience -- a one-step CLI standing in for the dashboard button CLAUDE.md section 7 refuses
+to let exist. A prod profile (or any real-money venue's credentials) runs it OFF at every door:
+``python -m tbot.ops.manual_close`` refuses to write, and even a row or a stray ``TBOT_*`` line
+that slipped past that refusal is read back to ``False`` here, after the environment and the
+settings table have both had their say, judged with ``is not`` so a ``0`` or a string is
+replaced exactly as :data:`MACD_RSI_WATCH_PINNED` already is."""
+
+MANUAL_CLOSE_ROLLBACK: dict[str, Any] = {"manual_close_enabled": False}
+"""The row that stops manual close: a row to **keep**, not to clear, because the shipped default
+(ON, paper only) is the decision and deleting a ``False`` row would re-seed it
 (:func:`standing_rollback_rows`). The key is NEW, so a row at this value is always the operator
 going back. Then restart."""
 
@@ -3733,6 +3773,9 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # The MACD/RSI pages' watcher (19 Oct 2026): the same reasoning, one row, a NEW key.
     kept |= frozenset(k for k, v in MACD_RSI_WATCH_ROLLBACK.items()
                       if k in rows and rows[k] is v)
+    # Manual close (OPERATOR-MANUAL-CLOSE, 9 Nov 2026): the same reasoning, one row, a NEW key.
+    kept |= frozenset(k for k, v in MANUAL_CLOSE_ROLLBACK.items()
+                      if k in rows and rows[k] is v)
     # LONG-TERM (27 Oct 2026): the way back is four rows (`long_term_enabled` false; its
     # capital, per-contract cap and daily cap at their floors), deliberate in either state of
     # every switch above for the chart gate's reason: all four keys are NEW, no old default can
@@ -4045,6 +4088,14 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r is the paper account's MACD/RSI watcher; using %r. The "
                     "watcher runs on paper only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # OPERATOR-MANUAL-CLOSE (9 Nov 2026): a manual close causes a real order and is the
+        # paper account's own convenience CLI. OFF on prod at every door, judged with `is not`.
+        for key, pinned in MANUAL_CLOSE_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r is the paper account's manual-close CLI; using %r. Manual "
+                    "close runs on paper only", key, cfg[key], pinned)
                 cfg[key] = pinned
         # LONG-TERM (27 Oct 2026): the operator's long-term strategy is the paper account's own
         # decision and has shown no edge (every real variant lost money on 21 sessions, Part A

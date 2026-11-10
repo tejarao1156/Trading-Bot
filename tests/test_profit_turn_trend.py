@@ -173,6 +173,15 @@ _PRODUCERS = {
     ExitReason.MACD_RSI: ("macd_rsi_exit_enabled", ("macd_rsi_exit",)),
 }
 
+# OPERATOR-MANUAL-CLOSE (9 Nov 2026): `should_exit` never returns this reason, by design.
+# `Engine._run_exits` constructs `ExitDecision(ExitReason.OPERATOR_MANUAL, ...)` directly,
+# before `should_exit` (or `long_term_exits.decide`) is even called for that position -- the
+# same short circuit that pre-empts `long_term_exits.decide` for a long_term lot. It therefore
+# has no switch and no `should_exit` input in `should_exit`'s own sense, and is excluded BY
+# NAME from both exhaustive scans below, matching `tests/test_exits.py`'s own
+# `NOT_PRODUCED_BY_SHOULD_EXIT`.
+_NOT_PRODUCED_BY_SHOULD_EXIT = frozenset({ExitReason.OPERATOR_MANUAL})
+
 
 def test_every_exit_reason_the_ladder_can_return_has_a_production_producer():
     """The scan that would have caught TREND: for every reason ``should_exit`` can return, the
@@ -181,16 +190,19 @@ def test_every_exit_reason_the_ladder_can_return_has_a_production_producer():
     call from something other than a constant. A new ``ExitReason`` with no entry in the table
     above fails the build rather than asking anyone to remember -- the shape of
     ``test_every_endpoint_the_api_serves_has_a_reader_in_the_page``."""
-    assert set(_PRODUCERS) == set(ExitReason), (
-        "an exit reason with no declared producer: " f"{set(ExitReason) ^ set(_PRODUCERS)}")
+    assert set(_PRODUCERS) | _NOT_PRODUCED_BY_SHOULD_EXIT == set(ExitReason), (
+        "an exit reason with no declared producer: "
+        f"{set(ExitReason) ^ (set(_PRODUCERS) | _NOT_PRODUCED_BY_SHOULD_EXIT)}")
 
     # every reason should_exit can return is one of the enum (a scan of the function itself)
     tree = ast.parse(inspect.getsource(should_exit))
     named = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)
              and isinstance(n.value, ast.Name) and n.value.id == "ExitReason"}
     assert named <= {r.name for r in ExitReason}
-    assert {r.name for r in ExitReason} - named == set(), (
-        "a reason the enum declares that should_exit never returns")
+    not_produced_names = {r.name for r in _NOT_PRODUCED_BY_SHOULD_EXIT}
+    assert {r.name for r in ExitReason} - named == not_produced_names, (
+        "a reason the enum declares that should_exit never returns, beyond the documented "
+        "exception above")
 
     app_tree = ast.parse((SRC / "app.py").read_text())
     build_rules = [n for n in ast.walk(app_tree)

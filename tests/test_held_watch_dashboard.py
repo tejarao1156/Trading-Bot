@@ -37,6 +37,9 @@ BASE_POSITION_KEYS = {
     # held, its event-flatten lead, and which strategy's lot this is -- `None` for every
     # ordinary lot, which has none of this strategy's own dials.
     "max_hold_days", "days_held", "event_flatten_lead_days", "strategy",
+    # OPERATOR-MANUAL-CLOSE (9 Nov 2026): read-only badge, true once an operator has run
+    # `python -m tbot.ops.manual_close` for this symbol and the bot has not yet resolved it.
+    "manual_close_pending",
 }
 WATCH_KEYS = {"marked_at", "mark_age_s", "mark_source", "mark_stale", "mark_basis",
               "received_at", "quote_stamp", "quote_age_s"}

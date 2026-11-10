@@ -85,9 +85,12 @@ def test_the_real_schema_translates_without_leftovers():
     # local disk only, never mirrored, but its own CREATE TABLE still translates too, and
     # `strategy_parameter_auto_promotion` (SHADOW-AUTO-PROMOTE, 9 Nov 2026), the audit trail
     # of the one mechanism that may write a live settings row with no human approval step --
-    # local disk only, never mirrored, but its own CREATE TABLE still translates too.
-    # Twenty-one in all.
-    assert out.count("BIGSERIAL") == 21
+    # local disk only, never mirrored, but its own CREATE TABLE still translates too, and
+    # `manual_close_request` (OPERATOR-MANUAL-CLOSE, 9 Nov 2026) -- local disk only, never
+    # mirrored, its own CREATE TABLE still translates too. `post_exit_price_trace`, its sibling
+    # from the same change, has a composite primary key and adds no BIGSERIAL.
+    # Twenty-two in all.
+    assert out.count("BIGSERIAL") == 22
     assert "PRAGMA" not in out and "AUTOINCREMENT" not in out
     assert not [ln for ln in out.splitlines()
                 if " REAL " in ln or ln.rstrip().endswith(" REAL")]

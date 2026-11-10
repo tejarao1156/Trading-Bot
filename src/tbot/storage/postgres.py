@@ -254,7 +254,7 @@ again only when its content differs from what was last sent. On the live ledger
 2026-09-23 that is 19 contracts, 49 fills and 10,096 refusals, so the refusals
 are re-read in full every 21 cycles and the rest every cycle."""
 
-STAGE_BUDGET_S = 17.0
+STAGE_BUDGET_S = 19.0
 """The most one mirror stage (``mirror_local``, then ``drain``) may spend.
 
 ``statement_timeout_s`` bounds one statement, and the stage is many: after a
@@ -273,7 +273,12 @@ every ``CREATE`` in the file on reconnect -- see ``schema.sql``'s own comments
 for their names) had used most of that room: a healthy reconnect measured
 14.28 s, leaving 0.72 s, under
 ``test_two_new_tables_pushed_a_healthy_reconnect_past_its_stage_budget``'s 1.0 s
-floor. Widened to 17 s, about 2.7 s of room at that same measurement. Work left
+floor. Widened to 17 s, about 2.7 s of room at that same measurement. By 9 Nov
+2026 OPERATOR-MANUAL-CLOSE's two more tables (``manual_close_request``,
+``post_exit_price_trace`` -- again both local-only, never row-mirrored, but
+``apply_schema`` applies every ``CREATE`` on reconnect regardless) pushed a
+healthy reconnect to 16.32 s, leaving 0.68 s, again under the 1.0 s floor.
+Widened to 19 s, about 2.7 s of room at that same measurement. Work left
 over resumes next cycle, from where it stopped, rather than starting again.
 Running out is counted (``stage_overruns``), not reported as an error: it is the
 bound working."""
