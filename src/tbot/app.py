@@ -7410,6 +7410,55 @@ def _report_macd_rsi(config: dict, built_in: dict, rows: dict, env, *,
         return ""
 
 
+# ------------------------------------------------------------------- manual close
+MANUAL_CLOSE_BOOT_KEYS: tuple[str, ...] = ("manual_close_enabled",)
+"""The one key this feature is made of (OPERATOR-MANUAL-CLOSE). A single boolean, unlike every
+other strategy's own list, but this project's own convention is that every tunable gets a boot
+line naming its value and source -- confirmed missing for this one during tonight's own
+cross-cutting integration audit, added here to match."""
+
+
+def _report_manual_close(config: dict, built_in: dict, rows: dict, env) -> str:
+    """Say, at every boot, whether a manual close is allowed, and where that answer came from.
+
+    Mirrors :func:`_report_macd_rsi`'s own shape for a single-key feature: the same
+    ``value_sources``/pin-detection logic, just one key instead of twelve. Never raises: this
+    runs in ``build``.
+    """
+    try:
+        sources = value_sources(MANUAL_CLOSE_BOOT_KEYS, built_in, rows, env=env)
+        for key in MANUAL_CLOSE_BOOT_KEYS:
+            asked = built_in.get(key)
+            if str(sources[key]).startswith("settings row"):
+                asked = rows[key]
+            elif sources[key] == "environment":
+                raw = (env or {}).get(f"TBOT_{key.upper()}")
+                asked = str(raw).strip().lower() in ("1", "true", "yes", "on")
+            if key in config and asked is not None and config[key] != asked:
+                sources[key] = (f"{sources[key]}, asked {asked!r}, pinned to {config[key]!r} "
+                                f"by the {config.get('profile', '?')} profile")
+        on = config.get("manual_close_enabled") is True
+        values = "; ".join(f"{k}={config.get(k)!r} [{sources[k]}]" for k in MANUAL_CLOSE_BOOT_KEYS)
+        if on:
+            text = ("ON. The operator may close a real paper position with "
+                    "`python -m tbot.ops.manual_close SYMBOL`. "
+                    "The request is checked against the current open book before it is "
+                    "written, and the position closes through the exact same order path "
+                    "every automated exit already uses. "
+                    "A prod profile keeps this off. "
+                    "To stop it, set manual_close_enabled to false and restart")
+        else:
+            text = ("OFF. `python -m tbot.ops.manual_close` refuses to write a request. "
+                    "A prod profile keeps this off. "
+                    "To start it, set manual_close_enabled to true and restart")
+        line = f"manual_close {text}. Values and sources: {values}"
+        log.info("%s", line)
+        return line
+    except Exception:
+        log.exception("could not report manual close; trading is unaffected")
+        return ""
+
+
 # ------------------------------------------------------------------- strategy space
 # The operator's "strategy space" on PAPER (docs/strategy-space.md): 18 entry signals ported from the
 # quantjourney-bt gallery, validated on past data, shadow-tracked live; a selector buys ONE contract for
@@ -11359,6 +11408,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     _report_drive_trigger(config, _built_in, _settings_rows, _merged_env)
     _report_macd_rsi(config, _built_in, _settings_rows, _merged_env,
                      bar_stage_mode=bar_stage.mode)
+    _report_manual_close(config, _built_in, _settings_rows, _merged_env)
     _report_strategy_space(config, _built_in, _settings_rows, _merged_env,
                            runtime=strategy_space_runtime, bar_stage_mode=bar_stage.mode)
     _report_tier_promotion(config, _built_in, _settings_rows, _merged_env)

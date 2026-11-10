@@ -1,0 +1,86 @@
+"""OPERATOR-MANUAL-CLOSE's own boot line (9 Nov 2026): every other tunable in this project gets
+a boot-time line naming its value and source (e.g. `macd_rsi_enabled`, `_report_macd_rsi`) --
+`manual_close_enabled` did not, found by this session's own cross-cutting integration audit
+(`docs/audit/research/tonight-integration-gaps-2026-11-09.md`). Mirrors
+`tests/test_tier_promotion_boot_line.py`'s own pattern.
+"""
+import logging
+
+import tbot.app as app_module
+from tbot.config import load_config
+
+
+def test_the_boot_line_names_the_switch_and_its_source(caplog):
+    config = load_config(env={})
+    with caplog.at_level(logging.INFO, logger="tbot"):
+        app_module._report_manual_close(config, dict(config), {}, {})
+    text = "\n".join(r.message for r in caplog.records if r.name.startswith("tbot"))
+    assert "manual_close_enabled" in text, text
+    assert "python -m tbot.ops.manual_close" in text, text
+
+
+def test_the_boot_line_never_raises_on_a_broken_config():
+    app_module._report_manual_close({}, {}, {}, {})   # no keys at all; must not raise
+
+
+def test_the_on_and_off_lines_say_different_things():
+    built_in = load_config(env={})
+    assert built_in["manual_close_enabled"] is True
+
+    on_records: list[str] = []
+
+    class _OnHandler(logging.Handler):
+        def emit(self, record):
+            on_records.append(record.getMessage())
+
+    logger = logging.getLogger("tbot")
+    handler = _OnHandler()
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        app_module._report_manual_close(built_in, built_in, {}, {})
+    finally:
+        logger.removeHandler(handler)
+    on_text = "\n".join(on_records)
+    assert "ON." in on_text, on_text
+
+    off_config = {**built_in, "manual_close_enabled": False}
+    off_records: list[str] = []
+
+    class _OffHandler(logging.Handler):
+        def emit(self, record):
+            off_records.append(record.getMessage())
+
+    handler2 = _OffHandler()
+    logger.addHandler(handler2)
+    try:
+        app_module._report_manual_close(off_config, built_in, {}, {})
+    finally:
+        logger.removeHandler(handler2)
+    off_text = "\n".join(off_records)
+    assert "OFF." in off_text, off_text
+    assert "refuses to write" in off_text, off_text
+
+
+def test_the_boot_line_reports_a_settings_row_source():
+    built_in = load_config(env={})
+    assert built_in["manual_close_enabled"] is True
+    config = {**built_in, "manual_close_enabled": False}
+    rows = {"manual_close_enabled": False}
+    records: list[str] = []
+
+    class _Handler(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    logger = logging.getLogger("tbot")
+    handler = _Handler()
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        app_module._report_manual_close(config, built_in, rows, {})
+    finally:
+        logger.removeHandler(handler)
+    text = "\n".join(records)
+    assert "settings row" in text, text
+    assert "manual_close_enabled=False" in text, text
