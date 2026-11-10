@@ -30,10 +30,15 @@ LATER_AFTER_CLOSE = dt.datetime(2026, 11, 2, 23, 0, tzinfo=ET)
 NEXT_DAY_AFTER_CLOSE = dt.datetime(2026, 11, 3, 16, 1, tzinfo=ET)
 SUNDAY = dt.datetime(2026, 11, 1, 12, 0, tzinfo=ET)
 
-STRATEGY = "opening_drive"
-KEY = "opening_drive_move_threshold"
-CURRENT_VALUE = 0.0030
-PROPOSED_VALUE = 0.0021
+STRATEGY = "macd_rsi"
+KEY = "macd_rsi_rsi_low"
+CURRENT_VALUE = 30.0
+PROPOSED_VALUE = 28.0
+"""Deliberately NOT `opening_drive`/`opening_drive_move_threshold`: that key is excluded from
+auto-apply unconditionally by `CROSS_STRATEGY_READ_KEYS` (see
+`test_opening_drive_move_threshold_is_never_auto_applied` below, which uses it on purpose).
+Every other test in this file exercises the general apply mechanism and must not be
+short-circuited by that one key's own special case."""
 
 
 @pytest.fixture()
@@ -327,6 +332,44 @@ def test_shadow_strategies_is_every_tunable_strategy_except_long_term():
     expected = frozenset(tier_promotion.TUNABLE_KEYS) - {"long_term"}
     assert expected == sap.SHADOW_STRATEGIES
     assert {"opening_drive", "macd_rsi", "strategy_space"} == sap.SHADOW_STRATEGIES
+
+
+# ----------------------------------------------------------- cross-strategy-read-key exclusion
+
+
+def test_opening_drive_move_threshold_is_never_auto_applied_even_genuinely_positive(
+        ledger, tmp_path):
+    """INTEGRATION-AUDIT-9NOV: `opening_drive_move_threshold` gates whether
+    `tbot.compute.long_term.direction_from_drive` sees a direction at all (`read_drive`
+    returns `"none"` under this threshold). Auto-applying it would change what `long_term`
+    buys with no human approval -- the same bypass excluding `long_term` by name was meant to
+    prevent, reached through a shared setting instead. Must be refused even with a clean,
+    genuinely-positive 5-trade verdict -- the exact shape that WOULD apply for any other key."""
+    _insert_proposal_row(ledger, strategy="opening_drive", key="opening_drive_move_threshold",
+                         current_value=0.0030, proposed_value=0.0021)
+    _resolved_batch(ledger, 10, pnl=50.0, strategy="opening_drive",
+                    key="opening_drive_move_threshold", proposed_value=0.0021)
+    cfg = _config(tmp_path, opening_drive_move_threshold=0.0030)
+    outcomes = sap.evaluate_candidates(
+        ledger, cfg, now=AFTER_CLOSE,
+        apply_row=lambda *a: (_ for _ in ()).throw(
+            AssertionError("must never be called for a CROSS_STRATEGY_READ_KEYS member")))
+    assert all(isinstance(o, sap.NotApplied) for o in outcomes)
+    (o,) = outcomes
+    assert o.strategy == "opening_drive" and o.key == "opening_drive_move_threshold"
+    assert "long_term" in o.reason
+    assert sap.auto_promotion_rows(ledger) == []
+
+
+def test_cross_strategy_read_keys_contains_exactly_the_known_coupling():
+    """Named, not open-ended: today there is exactly one real coupling, proven by reading
+    `tbot.compute.long_term.direction_from_drive`'s own dependency on `read_drive`'s arming
+    threshold. A future addition needs the same kind of proof, per the module docstring."""
+    assert frozenset({"opening_drive_move_threshold"}) == sap.CROSS_STRATEGY_READ_KEYS
+    # Every excluded key must still be a real, legitimately-tunable key -- never a typo that
+    # silently excludes nothing.
+    all_tunable = {key for keys in tier_promotion.TUNABLE_KEYS.values() for key in keys}
+    assert all_tunable >= sap.CROSS_STRATEGY_READ_KEYS
 
 
 # -------------------------------------------------------------------------- the once-a-day gate

@@ -132,6 +132,7 @@ from tbot.storage.db import write_lock
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "CROSS_STRATEGY_READ_KEYS",
     "MIN_INDEPENDENT_TRADES",
     "NIGHTLY_STATE_FILENAME",
     "SHADOW_STRATEGIES",
@@ -143,6 +144,34 @@ __all__ = [
     "last_nightly_run_date",
     "maybe_run_nightly",
 ]
+
+CROSS_STRATEGY_READ_KEYS: frozenset[str] = frozenset({"opening_drive_move_threshold"})
+"""Keys that belong to a `SHADOW_STRATEGIES` member but are also read by `long_term`'s own
+real-order decision path, so auto-applying them would change what `long_term` buys with no
+human approval -- the exact bypass `SHADOW_STRATEGIES` excluding `"long_term"` by name was
+meant to prevent, just reached through a shared setting instead of a strategy name
+(INTEGRATION-AUDIT-9NOV, found 9 Nov 2026).
+
+`opening_drive_move_threshold` is `opening_drive`'s own tunable key (`tier_promotion.
+TUNABLE_KEYS["opening_drive"]`), legitimately eligible for shadow auto-promotion on its own
+terms -- but `tbot.compute.long_term.direction_from_drive` reads `opening_drive`'s own
+`DriveReading.direction`, and `tbot.compute.opening_drive.read_drive` returns direction
+`"none"` whenever the day's move is under THIS threshold. Raising it from, say, 0.15% to
+0.30% silently turns off every day `long_term` would otherwise have had a direction to buy
+on; lowering it does the opposite -- either way, a value this mechanism chose with no human
+in the loop would be deciding whether `long_term` places a real paper order that day. The
+AST import-closure tests this module already has (`tests/
+test_shadow_auto_promotion_cannot_reach_long_term.py`) cannot see this: there is no import
+anywhere, only two strategies reading the same settings key.
+
+Checked once, by hand, not assumed: today this is dormant, because `opening_drive_move_
+threshold`'s own measured-nudge proposal is still `insufficient` (zero `shadow_decision_
+features` rows existed before tonight's v13 fix). It will stop being dormant the first night
+`opening_drive` accumulates 5 independent candidate trades once those rows exist -- which is
+exactly why this is fixed now rather than left for "when it becomes a real problem".
+
+Any key added here in the future needs the same kind of proof this one got: a real coupling
+in `long_term`'s own decision code, read directly, not assumed from a name."""
 
 SHADOW_STRATEGIES: frozenset[str] = frozenset(tier_promotion.TUNABLE_KEYS) - {"long_term"}
 """Every strategy this mechanism may ever touch: `opening_drive`, `macd_rsi`,
@@ -427,6 +456,14 @@ def evaluate_candidates(conn: sqlite3.Connection, config: Mapping[str, Any], *,
         for key in sorted(tier_promotion.TUNABLE_KEYS.get(strategy, ())):
             row = proposals_by_key.get((strategy, key))
             if row is None:
+                continue
+            if key in CROSS_STRATEGY_READ_KEYS:
+                outcomes.append(NotApplied(
+                    strategy, key, int(row["independent_n"] or 0),
+                    f"{key!r} is also read by long_term's own real-order decision path "
+                    f"(CROSS_STRATEGY_READ_KEYS); auto-applying it would change what "
+                    f"long_term buys with no human approval, so it is never auto-applied "
+                    f"regardless of verdict"))
                 continue
             proposed_value = row["proposed_value"]
             if proposed_value is None:

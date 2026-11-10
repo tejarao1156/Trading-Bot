@@ -47,7 +47,7 @@ still got nothing on either board — worth tracing why, not yet done.
 
 ---
 
-## Model-sourced parameter tuning + multi-round council discussion — 🟠 Building now
+## Model-sourced parameter tuning + multi-round council discussion — 🟠 Built, uncommitted, verifying now
 
 Extends the existing propose→test→promote pipeline so a MODEL can source a
 candidate value for an EXISTING, already-whitelisted setting (never a new
@@ -57,18 +57,44 @@ real evidence (same 5-trade floor as today); `long_term` always stops for
 your explicit approval. Also fixes the real Phase 4 blocker found in
 research — `long_term`'s candidate-test handler never gets real context
 built, which was the actual thing stopping that approval flow, not the
-missing pop-up. Building in the background right now; once it lands I'll
-review it, merge it, and run it against today's real data so you can see
-exactly what it proposes, for every strategy.
+missing pop-up.
+
+**Real status as of 23:30 ET:** code is written and its targeted tests are
+green (`model_proposed_nudges.py` + 4 new test files, the `long_term` exit
+snapshot wiring, the multi-round discussion stopping rule, resized cost
+ceilings). Its first full-suite run found 7 real failures — 1 pre-accepted
+flake, 3 from a missing optional `webull` extra (environment, not a bug),
+and **3 real bugs it introduced and fixed itself**: a stale `SCHEMA_VERSION
+== 12` pin, a dead-symbols baseline gap for its own unwired symbols, and a
+structural call-count guard that needed widening for its one new legitimate
+call site. A second, clean-slate full run was launched to get the real
+final number — the building agent's own session ended while that run was
+still at ~60%, before it could report the result or commit. **I've taken
+over watching it** (PID 70369, `/tmp/full_suite_run2.log`) and will verify
+and commit it myself the moment it finishes — nothing is committed yet.
+
+**Confirmed NOT done, despite being the whole point of tonight's ask: no
+live LLM call site exists yet that actually calls `model_proposed_nudges`.**
+Today's build made it *possible* for a model to source a nudge (validated,
+bounded, floor-gated, same as a measured one) but nothing invokes it — the
+existing nightly `param_council` only reviews/objects to a measured
+proposal, it never originates a value itself. This is the real reason
+"the LLM council has to apply tuned parameters so next session uses them"
+isn't happening yet, independent of auto-promotion already existing
+(`shadow_auto_promotion`, CLAUDE.md §5, live since 9 Nov — it already
+auto-applies ANY cleared proposal, model-sourced or measured, for the 3
+shadow strategies on a 5-trade floor; `long_term` is pinned to need your
+explicit yes, by design, no pop-up built yet). **Queued as the very next
+build once this one lands** — a nightly call site that asks the existing
+model panel for a proposed value per tunable key and feeds the reply
+through `validate_model_nudge`, so real model-authored nudges start
+flowing into the pipeline that already exists to apply them.
 
 **Research behind it, already done:** `docs/audit/research/model-sourced-parameter-tuning-2026-11-09.md`.
 Two honest limits found before writing any code: 4 of 9 tunable keys can't
 have a measured target yet regardless of model input (`strategy_space`'s
 own zero sample; `long_term`'s own causal circularity) — most useful on the
-5 keys with real evidence today. The multi-round discussion's stopping rule
-will use verdict-stability across rounds plus a 10-15-round hard ceiling;
-the cost ceilings need resizing for that round count, which the build is
-also doing.
+5 keys with real evidence today.
 
 ---
 
@@ -141,6 +167,19 @@ break-even before slippage, and structurally blocked by the broker's own
 single-leg constraint anyway. Not worth building, <10% credence this
 changes.
 
+**Live-confirmed, 23:30 ET:** both lots are still open right now (market
+closed at 16:00; `long_term` carries overnight by design). Checked
+`/api/positions` directly: TSLA261127C00395000 at -$110.00, TSLA261127C00400000
+at -$100.00, `progress: 0.0` on both — neither the +15% target nor the -20%
+stop has ever been touched, exactly as the research predicted. This is the
+mechanism behind your question tonight ("you have to be intelligent enough
+to drop it... understand which side is going") — it isn't that the bot
+failed to notice the reversal, it's that `long_term`'s own exit function
+has no code path that reacts to one. Queued as the next shadow-only build
+once the in-flight one above lands (file collision risk right now — it's
+mid-edit in `engine.py`/`app.py`, the same files a give-back shadow test
+would need).
+
 ---
 
 ## Tonight's integration-gaps audit — 🟢 Done, one fixed, one queued
@@ -173,6 +212,141 @@ research's own $255 real-tick swing, for example, wouldn't show up in any
 of tonight's evidence floors at all) — a structural fact about how this
 bot measures itself, not a bug, but relevant context for how much weight
 to put on any of tonight's floor-gated numbers.
+
+---
+
+## New tonight: direction signal is single-factor — 🟢 Research done, one real wiring gap confirmed
+
+`docs/audit/research/long-term-direction-signal-2026-11-09.md`. Confirmed
+by replaying all 8 real `long_term` entries through the real code against
+the real recorded bars (matches the live log on all 8): the direction call
+is the sign of TSLA's move from the 09:30 open, armed only once that move
+clears `opening_drive_move_threshold` (0.15%). GEX plays no part — its own
+code says so directly.
+
+**"Multiple ways" would not have helped, on this tiny sample — stated
+plainly, not softened.** Every other already-computed signal near this
+path (chart gate, RSI/MACD, ADX) reads the same underlying TSLA price
+data, so they are not independent second opinions, they are correlated
+re-reads of the same move. Replayed as a confirmation-count filter: the
+MOST-confirmed entries are the two lots losing right now, and requiring
+confirmation would have given up $489–$874 of this strategy's $689 total
+closed profit. 8 trades from 4 sessions, far below the 30-trade floor —
+a hypothesis, not a finding, credence 5% (2–10%) this would help.
+**Recommendation: do not build a confirmation-count filter.**
+
+**A real, separate, higher-value gap, confirmed in the same pass:**
+`opening_drive` already self-polices its own direction calls — an
+existing confidence gate refuses the drive's OWN orders on a day its
+earned confidence doesn't clear threshold (its real record: 10 wins in
+31). But `direction_from_drive()` reads the `.direction` field straight
+off the `DriveReading`, built *before* that confidence gate runs —
+`long_term` borrows the raw direction every time, whether or not
+`opening_drive`'s own self-check would have refused to act on it that
+day. This isn't "add a new signal," it's "stop ignoring a self-check
+that already exists." Queued as a shadow-only counterfactual next
+(does `long_term` do better on days `opening_drive` would have refused
+itself) — never a live behavior change, same test-before-promote
+discipline as everything else, since neither side of this comparison is
+anywhere near its own evidence floor yet.
+
+**Correction to the entry-exhaustion research** (same pass, confirmed):
+that brief matched UTC entry times to Eastern chart-gate log lines. With
+times fixed, the chart gate actually vetoed 7 of 8 real entries, passing
+only the one closed loser — its "do not enforce" recommendation stands,
+more strongly than first stated. No file edited; noted here instead.
+
+**Sharpens an existing open question, doesn't answer it:** 6 of this
+strategy's 8 real lessons are thrown out because `webull_chain`'s own
+feed keeps dropping the system to a degraded level — the SAME rate-limit
+question already waiting on you below. The 2 lessons that do survive are
+read by nothing yet. New evidence for an old decision, not a new one.
+
+Your question tonight ("how did you figure out it is going up or down, and
+how are you learning from it") — checked the real code, not memory.
+`long_term.direction_from_drive()` reads **exactly one field**: the opening
+drive's own `.direction`, itself just `"up" if move > 0 else "down"` off
+the raw price move since the open — nothing else, by a dedicated coupling
+test that deliberately forbids reading GEX, the chart gate, RSI/MACD
+agreement, or `strategy_space`'s own signals. That's "multiple ways" not
+yet true today — it's one way, reused. Grepped for any mechanism scoring
+whether this signal is actually right over time: **none exists** — the only
+"direction" calibration in this codebase is the unrelated news
+event-class-direction calibrator. So there's no learning loop on this
+signal at all right now, confirmed, not assumed. Dispatching a research
+pass (not a build) tonight: what a real multi-signal direction read could
+look like for `long_term` specifically, and what a real accuracy-tracking
+loop would need to exist before it could "learn" anything — both gated by
+this project's own sample-floor rules, since `long_term` has 6-8 real
+trades total.
+
+---
+
+## Opus end-to-end integration audit — 🟠 18 findings, 1 fixed, rest triaged
+
+Full read-only pass across every build merged tonight plus the still-uncommitted
+model-sourced-tuning build, with reproduction tests for most findings (each one run,
+confirmed real, not asserted). No finding reaches the live order path directly — severity
+is learning-integrity and visibility, except #1.
+
+**🟢 Fixed and verified tonight (commit to follow):**
+1. **Shadow auto-promotion could have silently changed when `long_term` buys, through a
+   shared config key** — `opening_drive_move_threshold` isn't a `long_term` key, but
+   `long_term.direction_from_drive` depends on it (below this threshold, `read_drive`
+   returns no direction at all). Auto-applying it would have controlled real paper orders
+   with no approval — the exact bypass excluding `long_term` by name was meant to stop,
+   reached through a shared setting instead. Dormant today (that key's own proposal is
+   still `insufficient`), but would have gone live automatically the first night it wasn't.
+   Fixed: `CROSS_STRATEGY_READ_KEYS` in `shadow_auto_promotion.py` now refuses this key
+   unconditionally, with its own test and a confirmed mutation-test (removing the fix makes
+   the new test fail exactly as expected). 30/30 tests green, ruff clean.
+
+**🔴 Inside the in-flight tuning build — must fix before it commits** (I'm on these next):
+15. A model-sourced proposal is immediately overwritten by the next measured pass before it
+    can ever be promoted — defeats the whole point of tonight's build.
+16. Multi-round discussion: an empty later round discards every earlier round's replies; the
+    stop rule needs identical text but each model only sees 400 of up to 1500 stored
+    characters, so it will likely run all 15 rounds, every day.
+17. The `long_term` candidate wiring: the exit side can count ONE held lot's repeated cycles
+    as separate independent trades (30 cycles ≈ 30 "trades" in ~30 minutes, blowing past the
+    30-trade floor with one real lot); the exit snapshot isn't reset after `_run_exits`, so
+    it can serve stale data after the close; no session/freshness gate on the handler at all.
+    The existing regression test for the reset doesn't actually catch its own removal
+    (confirmed by mutation test) — needs a real fix, not just a passing test.
+3. The 20-trade floor counts rows a measured-target function never actually reads (wins with
+   no feature row still count toward the floor) — `parameter_tuner.py` overlaps this build.
+
+**🟡 Queued, not blocking tonight's merge** (files not mid-edit, fix independently):
+2. Tomorrow's daily review will very likely produce nothing — the free-tier 50-req/day quota
+   is shared between the 30s trade-advisory panel and the nightly review on the same UTC
+   day; tonight's rerun already spent 28 of 10 Nov's 50. Needs an operator answer: does the
+   OpenRouter account have $10+ in credits to raise the quota?
+5. Every boot after a real auto-promotion tells the operator to delete the very row that
+   promotion just wrote — `config_sync --apply`'s own stale-row cleanup doesn't know a
+   tuned value is deliberate.
+7. The confidence-refusal rows from B2 skew `/api/shadow`'s freshness reading (looks fresh
+   while the real loop recorded nothing) and are invisible to the daily review, which then
+   tells the panel a strategy "evaluated no candidates" on a day it refused ~100.
+   `shadow_confidence_refusal_enabled` isn't even in DEFAULTS.
+8. B3's post-exit trace never reaches `/api/trades` — an exact-match key mismatch between
+   writer and reader (different clocks).
+11. The new VRP shadow arm has no session gate; its first live day opened 8 structures
+    overnight and all resolved UNRESOLVABLE with no P&L.
+6. The daily-review/council clients force JSON mode on a "write plain prose" prompt, which
+   is why tonight's stored replies are scaffold JSON, not conclusions — a quick client-side
+   flag fixes the symptom; the call-site wiring is a later, bigger piece.
+
+**⚪ After the tuning build lands:** the rest of #2 (paid fallback should trigger on an
+empty free panel, not stay unreached), #6's call-site wiring, #8's writer-side clock fix,
+#12 (shadow auto-promotion has no boot line — same gap `manual_close` had, same fix
+shape), #17's snapshot-reset, #13 (skip disabled strategies cleanly — `strategy_space` is
+off on this host tonight, confirmed, which is why it got nothing on either board).
+
+**Lowest priority:** #4 (nightly value changes orphan candidate evidence), #9 (two new
+JSON boards have no reader yet), #10 (LLM sidecar has no LaunchAgent — needs the operator,
+agents are denied plist edits), #14 (two minor baseline/labeling nits). #18 is a cost-ceiling
+number ($0.10/day) the audit flagged as the build's own judgment call, not a bug — your
+call, not a fix.
 
 ---
 
@@ -236,11 +410,22 @@ to put on any of tonight's floor-gated numbers.
   sqlite3.Error` handler and logged as a mere warning, which is exactly why
   nobody noticed. Confirmed directly against the live DB
   (`PRAGMA table_info`): the real table is missing all 6 `ss_*` columns.
-  **Fix is a one-function migration** (`_migrate_v13`, mirrors tonight's
-  own `_migrate_v12` exactly) — forward-only, won't recover rows already
-  lost since 8 Nov. 🟠 Holding to merge right after the in-flight tuning
-  build (it's actively editing `storage/db.py`/`schema.sql` right now —
-  applying this at the same time would collide).
+  **Fixed** (commit `6a0bf096`): `_migrate_v13` adds the 6 missing columns,
+  mirrors tonight's own `_migrate_v12` pattern exactly, additive and
+  defaultless. Forward-only — won't recover rows already lost since 8 Nov.
+  Also found and fixed along the way: this exact fix's own source code
+  mentioning the table name tripped the table's own read-path guard test
+  (db.py doing schema DDL isn't a decision-path read) — added a
+  `SCHEMA_READERS` allowlist category for it, and fixed a stale
+  `SCHEMA_VERSION == 12` pin in the v12 migration's own test to `>= 12` so
+  it survives future version bumps too. Mutation-tested: reverted the
+  migration call, confirmed the new test failed with the exact real error
+  shape, restored, confirmed green. Applied directly to `base_tsla` rather
+  than holding for the in-flight tuning build — the build's own changes
+  live in its isolated worktree, so there was no actual file collision
+  risk editing the main checkout; any merge-time conflict will be resolved
+  the same way every other db.py/schema.sql merge went clean tonight. 🟢
+  Done.
 - **Bigger deferred research gaps, now prioritized** —
   `docs/audit/research/bigger-gaps-prioritized-2026-11-09.md`. Re-confirmed
   all 4 still real against current code. Ranked: **(1) stored per-strategy
