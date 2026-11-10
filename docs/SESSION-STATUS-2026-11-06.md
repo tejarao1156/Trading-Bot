@@ -109,6 +109,19 @@ the next 30-60 minutes. Credence ~10-15% this helps. Proposed instead: fix
 the `long_term` candidate-handler no-op, then test an enforced-veto
 counterfactual in shadow — never flip it live on one day's example.
 
+**Extended to all four strategies, as asked.** `chart_gate_mode` turns out
+to be defined and read only inside `opening_drive.py` — confirmed by grep,
+zero references in `macd_rsi.py` or `strategy_space/*`. So for those two,
+"should we enforce it" is a moot question, not an unanswered one — there's
+no chart-gate check in their decision logic to enforce. `opening_drive`'s
+own real history (63 closed trades) has a 7-trade matchable sample, all
+7 VETO-verdict, 6 of 7 (86%) profitable — same direction as `long_term`'s
+own finding, though not independent evidence (both read the identical
+underlying signal). `strategy_space` already has its own, stricter,
+already-active evidence gate — that's the real filter for it, this one was
+never going to reach it. Combined recommendation unchanged: do not enforce,
+for either strategy it actually reaches.
+
 ---
 
 ## Reversal-protection + flip-to-puts research for `long_term` — 🟢 Done
