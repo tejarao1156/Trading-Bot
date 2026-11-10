@@ -48,6 +48,7 @@ from tbot.llm.jev_inputs import Unreadable
 
 __all__ = [
     "CHAIN_REQUIRED_COLUMNS",
+    "CONFIDENCE_REFUSAL_SIGNAL_TAGS",
     "CONNECT_TIMEOUT_S",
     "FUNNEL_SIGNAL_TABLE",
     "FUNNEL_SIGNAL_TAGS",
@@ -103,6 +104,22 @@ FUNNEL_SIGNAL_TAGS: dict[str, str] = {
     "macd_rsi": "macd_rsi",
     "long_term": "long_term",
 }
+
+CONFIDENCE_REFUSAL_SIGNAL_TAGS: dict[str, str] = {
+    "opening_drive": "opening_drive_confidence_refused",
+}
+"""The ``shadow_prediction.signal`` value of each strategy's own confidence-refusal
+counterfactual (OPENING-DRIVE-SHADOW-GAP, 9 Nov 2026): mirrors
+``tbot.storage.shadow.CONFIDENCE_REFUSAL_SIGNAL`` (a parity test holds them equal). Only the
+opening drive records one; a strategy absent here has no such count, which is not zero.
+
+**Context, never a grading signal** (DAILY-REVIEW-CONFIDENCE-COUNT, 10 Nov 2026). These rows
+have ``risk_allowed`` false and are correctly kept out of :data:`FUNNEL_SIGNAL_TAGS`,
+``tier_promotion`` and the parameter tuner. But on a day the confidence gate refused ~100
+checks, the review then told the panel "opening_drive evaluated no candidates at all today".
+:meth:`ReviewInputsDoor.confidence_refusals` reads this count SEPARATELY, so a prompt can say
+it under its own label; :data:`FUNNEL_SIGNAL_TAGS` and :meth:`ReviewInputsDoor.funnel` are
+unchanged."""
 
 POSTMORTEM_TABLE = "trade_postmortem"
 POSTMORTEM_REQUIRED_COLUMNS = frozenset({
@@ -601,6 +618,32 @@ class ReviewInputsDoor:
                 refusals[rule] = refusals.get(rule, 0) + 1
         top_rule = max(refusals, key=refusals.get) if refusals else None
         return FunnelNote(candidates_seen=seen, risk_passed=passed, top_refusing_rule=top_rule)
+
+    def confidence_refusals(self, day: dt.date, strategy: str) -> int | Unreadable | None:
+        """How many confidence-refusal counterfactual rows ``strategy`` recorded on ``day``:
+        CONTEXT for the panel, never part of :meth:`funnel`'s counts and never graded
+        (:data:`CONFIDENCE_REFUSAL_SIGNAL_TAGS`).
+
+        ``None`` for a strategy that records no such row (it has no such count; that is not
+        zero). The recorder keeps at most a daily ceiling of these rows and skips a contract
+        it cannot price, so the count is a LOWER bound on how often the gate refused, and a
+        caller must say so. :class:`Unreadable` when the table cannot be read.
+        """
+        signal = CONFIDENCE_REFUSAL_SIGNAL_TAGS.get(strategy)
+        if signal is None:
+            return None
+        try:
+            with self._snapshot() as conn:
+                problem = self._missing(conn, FUNNEL_SIGNAL_TABLE, FUNNEL_REQUIRED_COLUMNS)
+                if problem:
+                    return Unreadable(problem)
+                row = conn.execute(
+                    f"SELECT count(*) FROM {FUNNEL_SIGNAL_TABLE} "
+                    f"WHERE market_date = ? AND signal = ?",
+                    (day.isoformat(), signal)).fetchone()
+        except sqlite3.Error as exc:
+            return Unreadable(f"CONFIDENCE_REFUSALS_UNREADABLE {type(exc).__name__}")
+        return int(row[0] or 0) if row is not None else 0
 
     def gex_series(self, day: dt.date) -> GexSeriesNote | Unreadable:
         """Today's real ``total_gex`` series (open/high/low/close) and the close's

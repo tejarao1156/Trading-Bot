@@ -287,13 +287,20 @@ def build_trades_prompt(strategy: str, trades_today: int, move_bucket: str,
 
 
 def build_funnel_prompt(strategy: str, trades_today: int, candidates_seen: int,
-                        risk_passed: int, top_refusing_rule: str | None) -> str | None:
+                        risk_passed: int, top_refusing_rule: str | None, *,
+                        refused_by_confidence: int | None = None) -> str | None:
     """The redacted prompt for question 2, or ``None`` on the same validation failures
     as :func:`build_trades_prompt`, plus a negative or inconsistent funnel count.
 
     Carries counts only (never a dollar figure, never a contract): how many candidates
     the strategy looked at today, how many passed the risk checks, and the single most
     common rule that refused the rest, if any.
+
+    ``refused_by_confidence`` (DAILY-REVIEW-CONFIDENCE-COUNT, 10 Nov 2026) is a SEPARATE,
+    labelled count: how many checks the strategy's own confidence gate refused before any
+    candidate reached the risk checks (:meth:`tbot.llm.daily_review_inputs.ReviewInputsDoor.
+    confidence_refusals`). Context only: it is not added to the counts above. ``None`` (a
+    strategy with no such count) leaves the prompt exactly as it was.
     """
     if not isinstance(strategy, str) or not _plain_key(strategy):
         return None
@@ -304,8 +311,17 @@ def build_funnel_prompt(strategy: str, trades_today: int, candidates_seen: int,
         return None
     if top_refusing_rule is not None and not _plain_key(top_refusing_rule.lower()):
         return None
+    if refused_by_confidence is not None and (
+            isinstance(refused_by_confidence, bool)
+            or not isinstance(refused_by_confidence, int) or refused_by_confidence < 0):
+        return None
     rule_line = (f"Most common refusal reason: {top_refusing_rule}\n"
                 if top_refusing_rule else "Most common refusal reason: none recorded\n")
+    confidence_line = (
+        "" if refused_by_confidence is None else
+        f"Separately, refused by the strategy's own confidence gate before any risk check "
+        f"(not counted above; a lower bound, since only a capped sample is recorded): "
+        f"{refused_by_confidence}\n")
     prompt = (
         "A paper-trading options bot's end-of-day review looks back at one strategy that "
         "made few or no trades today. It has not been applied; you are one of a panel "
@@ -315,6 +331,7 @@ def build_funnel_prompt(strategy: str, trades_today: int, candidates_seen: int,
         f"Candidates the strategy looked at today: {candidates_seen}\n"
         f"Of those, how many passed every risk check: {risk_passed}\n"
         f"{rule_line}"
+        f"{confidence_line}"
         "No dollar amount, account size, price or contract is involved in this question, "
         "and none should appear in your answer.\n"
         "Question: does this funnel point at an entry condition that was too strict "

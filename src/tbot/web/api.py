@@ -5901,6 +5901,13 @@ def _read_shadow_facts(ro: sqlite3.Connection) -> dict[str, Any]:
     # day it recorded none, and call a skip a risk refusal. They are served beside, below.
     # The ARM rows (LEARN-RICH-SHADOW 2) are counterfactuals of the same kind and are kept out of
     # both for the same reasons, by name; each arm has its own newest instant below.
+    # Every OTHER counterfactual is kept out of `newest` too (SHADOW-FRESHNESS-COUNTERFACTUAL,
+    # 10 Nov 2026), named after the mistake: the opening drive's confidence-refusal rows
+    # (OPENING-DRIVE-SHADOW-GAP, 9 Nov 2026) fell through to `newest`, so on a day the
+    # confidence gate refused ~100 checks the page read "last recorded a minute ago" while the
+    # real loop had recorded nothing (CLAUDE.md section 7: stale data is always visibly stale).
+    # `COUNTERFACTUAL_SIGNALS` is the one list of such signals; a new one is excluded here the
+    # day it joins it.
     newest = lifted_newest = None
     arms_newest: dict[str, dt.datetime] = {}
     for row in ro.execute("SELECT cycle_at, signal FROM shadow_prediction").fetchall():
@@ -5914,6 +5921,8 @@ def _read_shadow_facts(ro: sqlite3.Connection) -> dict[str, Any]:
         elif sig in ARM_SIGNALS:
             if sig not in arms_newest or when > arms_newest[sig]:
                 arms_newest[sig] = when
+        elif sig in COUNTERFACTUAL_SIGNALS:
+            continue
         elif newest is None or when > newest:
             newest = when
     refused = ro.execute(
@@ -7912,6 +7921,13 @@ _SWITCH_WHAT: dict[str, str] = {
         "rows (signals opening_drive_arm_N0 / _L1 / _L2) graded after the hold. Places no "
         "order and moves no decision; evidence for the friction-ceiling decision, which has "
         "not been made. On unless this is switched off."),
+    "shadow_confidence_refusal_enabled": (
+        "Confidence-refusal what-if: when the opening drive's own earned confidence does not "
+        "clear its acting threshold, records the one contract it would have bought as a "
+        "shadow row (signal opening_drive_confidence_refused) and grades it after the hold. "
+        "Places no order and moves no decision; rows are never mixed into the drive's own "
+        "record or its freshness. On unless this is switched off; the per-day ceiling is "
+        "shadow_confidence_refusal_max_rows_per_day."),
     "trade_postmortem_enabled": (
         "Trade post-mortem: explains each closed trade as move, volatility, decay, "
         "spread and fees."),

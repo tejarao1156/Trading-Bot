@@ -797,7 +797,10 @@ KNOWN_READERS = {
         "three (a parity test holds this equal and fails on drift). strategy_space is "
         "deliberately absent from FUNNEL_SIGNAL_TAGS -- its shadow mode never writes "
         "shadow_prediction at all -- so its funnel is never read from this table, never guessed "
-        "at via a different strategy's rows"),
+        "at via a different strategy's rows. A SEPARATE count (confidence_refusals, 10 Nov "
+        "2026) reads only signal = CONFIDENCE_REFUSAL_SIGNAL_TAGS[strategy] "
+        "('opening_drive_confidence_refused'), as labelled context for the panel, never added "
+        "to the funnel's counts; the lifted and arm rows match neither tag"),
 }
 
 

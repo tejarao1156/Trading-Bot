@@ -206,7 +206,8 @@ def build_discussion_prompt(strategy: str, day_iso: str, *,
                             fires: Sequence[ShadowFireNote] | None = None,
                             gex: GexSeriesNote | None = None,
                             market_detail: MarketDetailSummary | None = None,
-                            prior_note: str | None = None) -> str | None:
+                            prior_note: str | None = None,
+                            refused_by_confidence: int | None = None) -> str | None:
     """The redacted-by-construction prompt for the open discussion, or ``None`` when
     ``strategy``/``day_iso`` are not plain strings. Unlike
     :func:`tbot.llm.daily_review.build_trades_prompt`, this one DOES carry real
@@ -215,11 +216,23 @@ def build_discussion_prompt(strategy: str, day_iso: str, *,
     module's own data classes do not themselves carry (there is no parameter here
     for one; see ``test_an_account_balance_is_never_a_parameter_this_module_can_
     even_accept`` in the redaction test file for the structural check).
+
+    ``refused_by_confidence`` (DAILY-REVIEW-CONFIDENCE-COUNT, 10 Nov 2026) is a SEPARATE,
+    labelled count of the checks the strategy's own confidence gate refused before any
+    candidate reached its risk rules (:meth:`tbot.llm.daily_review_inputs.ReviewInputsDoor.
+    confidence_refusals`; a lower bound). Context only, never one of ``fires``. Without it, a
+    day the gate refused ~100 checks read "evaluated no candidates at all today". ``None``
+    (a strategy with no such count) leaves the prompt exactly as it was; a value that is not
+    a non-negative integer is treated as ``None``.
     """
     if not isinstance(strategy, str) or not strategy:
         return None
     if not isinstance(day_iso, str) or not day_iso:
         return None
+    refused = (refused_by_confidence
+               if isinstance(refused_by_confidence, int)
+               and not isinstance(refused_by_confidence, bool) and refused_by_confidence >= 0
+               else None)
 
     lines = [
         "A paper-trading options bot's end-of-day review shares one strategy's real "
@@ -270,8 +283,19 @@ def build_discussion_prompt(strategy: str, day_iso: str, *,
             lines.extend(_fire_line(f) for f in fires[:MAX_FIRES_SHOWN])
             if len(fires) > MAX_FIRES_SHOWN:
                 lines.append(f"  ...and {len(fires) - MAX_FIRES_SHOWN} more, not shown here.")
+        elif refused:
+            lines.append(f"\nNo {strategy} candidate reached the risk rules today.")
         else:
             lines.append(f"\n{strategy} evaluated no candidates at all today.")
+
+    if refused is not None:
+        lines.append(
+            f"Separately, {strategy}'s own confidence gate refused at least {refused} "
+            f"check(s) today before any candidate reached its risk rules (what-if rows "
+            f"recorded for learning only, capped at a daily sample, never traded and not "
+            f"part of the candidates above)."
+            if refused else
+            f"Separately, {strategy}'s own confidence gate recorded no refusals today.")
 
     if prior_note:
         lines.append(f"\nYesterday's own discussion for {strategy} noted: "

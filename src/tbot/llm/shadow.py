@@ -1375,6 +1375,13 @@ class Shadow:
             funnel_verdict: str | None = None
             funnel_panel_asked = 0
             funnel_all: list[tuple[str, str, str]] = []
+            # DAILY-REVIEW-CONFIDENCE-COUNT (10 Nov 2026): the checks this strategy's own
+            # confidence gate refused, read APART from the funnel (which grades only the
+            # strategy's own tag) and said under its own label in both prompts below. `None`
+            # for a strategy with no such count, and for an unreadable one (unknown is not
+            # zero, so nothing is said rather than a guessed number).
+            refused_note = door.confidence_refusals(day, strategy)
+            refused_by_confidence = refused_note if isinstance(refused_note, int) else None
 
             if ReviewQuestion.TRADES_REASONABLE in questions:
                 prompt = build_trades_prompt(strategy, trades, move_bucket, gex_regime)
@@ -1408,7 +1415,8 @@ class Shadow:
                 seen = funnel_note.candidates_seen if funnel_note else 0
                 passed = funnel_note.risk_passed if funnel_note else 0
                 top_rule = funnel_note.top_refusing_rule if funnel_note else None
-                prompt = (build_funnel_prompt(strategy, trades, seen, passed, top_rule)
+                prompt = (build_funnel_prompt(strategy, trades, seen, passed, top_rule,
+                                              refused_by_confidence=refused_by_confidence)
                          if funnel_note is not None else None)
                 if prompt is not None:
                     answers, (ci, co, cc) = self._ask_review_panel(
@@ -1451,7 +1459,7 @@ class Shadow:
                 gex=gex_series_note if isinstance(gex_series_note, GexSeriesNote) else None,
                 market_detail=(market_detail_note
                                if isinstance(market_detail_note, MarketDetailSummary) else None),
-                prior_note=prior_note)
+                prior_note=prior_note, refused_by_confidence=refused_by_confidence)
             discussion_replies: list = []
             discussion_panel_asked = 0
             if discussion_prompt is not None and not leaks_account_state(discussion_prompt):

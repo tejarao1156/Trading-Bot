@@ -64,22 +64,32 @@ import json
 import logging
 import math
 import re
+import sqlite3
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
+from tbot.compute.timeto import market_date
 from tbot.config import (
     DEFAULTS,
     ENV_OVERRIDES,
     OLD_KEY_ROLLBACKS,
     OLD_KEY_SINCE,
     PROD,
+    AutoPromotedRow,
+    auto_promoted_rows,
     enforce_profile,
     env_set_keys,
     load_config,
+    local_database_path,
     standing_rollback_rows,
 )
-from tbot.learning.tier_promotion import STRATEGY_OF_TUNABLE_KEY, bump_parameter_version
+from tbot.learning.tier_promotion import (
+    STRATEGY_OF_TUNABLE_KEY,
+    TUNABLE_KEYS,
+    bump_parameter_version,
+)
 from tbot.storage.config_table import (
     NEVER_SHARED,
     RELATIONS,
@@ -90,9 +100,9 @@ from tbot.storage.db import connect_configured, migrate, utcnow_iso
 
 log = logging.getLogger(__name__)
 
-__all__ = ["REMEDY", "AppliedRow", "Cleared", "apply_overlay", "apply_tuned_row",
-           "clear_rows", "describe", "drift", "main", "refresh_overlay", "remedy_for",
-           "value_sources"]
+__all__ = ["AUTO_PROMOTION_TABLE", "REMEDY", "SET_REMEDY", "AppliedRow", "Cleared",
+           "apply_overlay", "apply_tuned_row", "clear_rows", "describe", "drift", "main",
+           "read_auto_promotions", "refresh_overlay", "remedy_for", "value_sources"]
 
 REMEDY = "python -m tbot.storage.config_sync --apply"
 """How an operator makes the built-in value stand again.
@@ -116,6 +126,125 @@ def remedy_for(*keys: str) -> str:
     what it says and nothing else.
     """
     return f"{REMEDY} {' '.join(keys)}".rstrip()
+
+
+SET_REMEDY = "python -m tbot.storage.config_sync --set"
+"""How an operator writes a row on purpose: ``--set KEY=VALUE``. For a tuned key it also
+bumps that strategy's parameter version (:func:`_bump_versions_for_tuned_keys`), which
+clearing a row does not."""
+
+
+# ------------------------------------------------- shadow auto-promotion's own rows
+AUTO_PROMOTION_TABLE = "strategy_parameter_auto_promotion"
+"""The local audit table :mod:`tbot.learning.shadow_auto_promotion` writes one row to for
+every settings row it writes (``schema.sql``). Read here, never written."""
+
+_AUTO_PROMOTION_STRATEGIES = frozenset(TUNABLE_KEYS) - {"long_term"}
+"""The strategies shadow auto-promotion may write a key for: the same set as
+``tbot.learning.shadow_auto_promotion.SHADOW_STRATEGIES``, computed the same way. Not
+imported from there: that module imports ``tbot.learning.parameter_tuner``, which must stay
+unreachable from this file (see :func:`_bump_versions_for_tuned_keys`). A parity test holds
+the two equal."""
+
+_AUTO_PROMOTION_READ_TIMEOUT_S = 0.5
+"""How long a read of the audit table may wait for a busy database. It runs inside the boot
+overlay and inside every live settings re-read, so it is short; a timeout is reported, never
+waited out."""
+
+
+def read_auto_promotions(config: Mapping[str, Any]
+                         ) -> tuple[dict[str, AutoPromotedRow], str | None]:
+    """Each tuned key's MOST RECENT shadow auto-promotion, from the local database:
+    ``({key: record}, complaint)``. Never raises; never writes.
+
+    SHADOW-AUTO-PROMOTE-STALE (10 Nov 2026). The settings table cannot tell a row that shadow
+    auto-promotion wrote from a stale one; the audit table it writes beside every such row
+    can. Opened ``mode=ro`` with ``query_only``, so it creates no file and takes no lock. A
+    missing database or a database with no such table has no record, which is not a
+    failure: ``({}, None)``. An unreadable one is ``({}, complaint)``, so the caller can say
+    that a row it is about to call stale may be one shadow auto-promotion wrote.
+
+    A record is honoured only for a key that belongs to the strategy it names and only for a
+    strategy shadow auto-promotion may touch. Any other record is a write that mechanism must
+    never make; it is named in the complaint, and its row is judged as ordinary drift.
+
+    **Known limit.** The audit table is on the local disk of the host whose bot wrote the
+    row, and the settings table is shared. Run on another host, this finds no record and the
+    row reads as ordinary drift there.
+    """
+    try:
+        path = Path(local_database_path(config))
+        if not path.exists():
+            return {}, None
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True,
+                               timeout=_AUTO_PROMOTION_READ_TIMEOUT_S, isolation_level=None)
+    except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
+        return {}, _unread(exc)
+    try:
+        conn.execute("PRAGMA query_only=1")
+        present = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (AUTO_PROMOTION_TABLE,)).fetchone()
+        if present is None:
+            return {}, None
+        raw = conn.execute(
+            f"SELECT strategy, key, new_value, independent_n, applied_at "
+            f"FROM {AUTO_PROMOTION_TABLE} ORDER BY recorded_at ASC, id ASC").fetchall()
+    except sqlite3.Error as exc:
+        return {}, _unread(exc)
+    finally:
+        conn.close()
+    newest: dict[str, tuple[Any, ...]] = {}
+    for strategy, key, new_value, independent_n, applied_at in raw:
+        newest[key] = (strategy, new_value, independent_n, applied_at)   # the last one wins
+    out: dict[str, AutoPromotedRow] = {}
+    foreign: list[str] = []
+    for key, (strategy, new_value, independent_n, applied_at) in newest.items():
+        if (strategy not in _AUTO_PROMOTION_STRATEGIES
+                or STRATEGY_OF_TUNABLE_KEY.get(key) != strategy):
+            foreign.append(f"{key} ({strategy})")
+            continue
+        try:
+            value = float(new_value)
+        except (TypeError, ValueError):
+            continue
+        out[key] = AutoPromotedRow(strategy=str(strategy), key=str(key), new_value=value,
+                                   independent_n=int(independent_n or 0),
+                                   applied_at=str(applied_at))
+    complaint = None
+    if foreign:
+        complaint = (f"the shadow auto-promotion record names {', '.join(sorted(foreign))}, "
+                     f"which that mechanism may never write; those rows are judged as "
+                     f"ordinary drift. Check {AUTO_PROMOTION_TABLE} in the local database.")
+    return out, complaint
+
+
+def _unread(exc: BaseException) -> str:
+    """The complaint for an audit table that could not be read: only the class is named."""
+    return (f"could not read the shadow auto-promotion record in the local database "
+            f"({type(exc).__name__}); a tuned key's row reported below as drift may be one "
+            f"shadow auto-promotion wrote itself. Check GET /api/shadow_auto_promotions "
+            f"before you clear it.")
+
+
+def _auto_promoted(config: Mapping[str, Any], rows: Mapping[str, Any],
+                   drifted: Mapping[str, tuple[Any, Any]]
+                   ) -> tuple[dict[str, AutoPromotedRow], str | None]:
+    """The drifting rows shadow auto-promotion wrote, and a complaint when that could not be
+    told. Reads the local database only when a drifting row is a tuned key, so a table with no
+    tuned row out of line costs no read (this runs at boot and on every live re-read)."""
+    if not any(key in STRATEGY_OF_TUNABLE_KEY for key in drifted):
+        return {}, None
+    latest, complaint = read_auto_promotions(config)
+    return auto_promoted_rows({k: rows[k] for k in drifted if k in rows}, latest), complaint
+
+
+def _promoted_on(record: AutoPromotedRow) -> str:
+    """The Eastern market date of the record's ``applied_at`` (never the UTC date)."""
+    try:
+        return market_date(dt.datetime.fromisoformat(record.applied_at)).isoformat() + " ET"
+    except (TypeError, ValueError):
+        return f"an unreadable date ({record.applied_at!r})"
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,18 +281,38 @@ def drift(config: Mapping[str, Any],
 
 
 def describe(drifted: Mapping[str, tuple[Any, Any]], *,
-             deliberate: Iterable[str] = ()) -> list[str]:
+             deliberate: Iterable[str] = (),
+             auto_promoted: Mapping[str, AutoPromotedRow] | None = None) -> list[str]:
     """One line per disagreement, naming both values and the remedy, with the key in it.
 
     ``deliberate`` is the set of rows that are the documented rollback of the paper override
     (:func:`tbot.config.standing_rollback_rows`). Those are said to be kept on purpose and
     are NOT told to be cleared: clearing one re-seeds the override's default and silently
     undoes the rollback.
+
+    ``auto_promoted`` holds the rows shadow auto-promotion itself wrote
+    (:func:`tbot.config.auto_promoted_rows`). Each is said to be deliberate, with the date
+    and the strategy from its own record, and is NOT told to be cleared: clearing one puts
+    the old value back with no version bump, and shadow auto-promotion never re-applies it
+    (SHADOW-AUTO-PROMOTE-STALE, 10 Nov 2026). The way back it names is ``--set``.
     """
     kept = set(deliberate)
+    promoted = dict(auto_promoted or {})
     out = []
     for key, (row, built_in) in sorted(drifted.items()):
-        if key in kept and key in OLD_KEY_ROLLBACKS:
+        if key in promoted:
+            record = promoted[key]
+            out.append(
+                f"{key}: the settings table says {row!r} and the built-in configuration says "
+                f"{built_in!r}; shadow auto-promotion (CLAUDE.md section 5, SHADOW-AUTO-PROMOTE) "
+                f"wrote this value for {record.strategy} on {_promoted_on(record)} "
+                f"({record.independent_n} independent shadow trades; applied_at "
+                f"{record.applied_at}). It is deliberate, not stale, and a bare --apply keeps "
+                f"it. Nothing to clear. To undo it on purpose, set the value back: "
+                f"{SET_REMEDY} {key}={_show(built_in)} (this also restarts {record.strategy}'s "
+                f"learning window; deleting the row does not, and shadow auto-promotion never "
+                f"applies the same value twice, so a deleted row does not come back).")
+        elif key in kept and key in OLD_KEY_ROLLBACKS:
             # DRIVE-TRIGGER and FRIDAY-MODE: an OLD key. A row at the old value is the documented
             # rollback AND what every table seeded before the change holds, and a value cannot say
             # which. Kept through a bare `--apply`, but never described as "nothing to clear".
@@ -258,10 +407,17 @@ def apply_overlay(config: Mapping[str, Any], overlay: Mapping[str, Any], *,
         # they are the operator's decision, and a WARNING that asks for them to be deleted
         # every boot would be a standing instruction to undo it.
         kept = standing_rollback_rows(config, usable)
-        for key, line in zip(sorted(drift(config, usable)),
-                             describe(drift(config, usable), deliberate=kept),
+        drifted = drift(config, usable)
+        # SHADOW-AUTO-PROMOTE-STALE (10 Nov 2026): a row shadow auto-promotion wrote is said at
+        # INFO too, with its date, and is never told to be cleared. When the record cannot be
+        # read, that is said at WARNING before the lines it may affect.
+        promoted, unread = _auto_promoted(config, usable, drifted)
+        if unread:
+            log.warning("%s", unread)
+        for key, line in zip(sorted(drifted),
+                             describe(drifted, deliberate=kept, auto_promoted=promoted),
                              strict=True):
-            (log.info if key in kept and key not in OLD_KEY_ROLLBACKS
+            (log.info if key in promoted or (key in kept and key not in OLD_KEY_ROLLBACKS)
              else log.warning)("%s", line)
         merged.update(usable)
         offered = set(usable)
@@ -674,8 +830,11 @@ def _notes(new: Mapping[str, Any], standing: Mapping[str, Any]) -> list[str]:
     # over the whole table (a rollback row is kept while its master switch is off, and the switch
     # may already be a row) and against the configuration with this shell's environment applied.
     table = {**standing, **new}
-    kept = standing_rollback_rows(config, table)
     disagreeing = drift(config, table)
+    # A row shadow auto-promotion wrote is kept by a bare `--apply` too (`main`), so it is judged
+    # the same way here. Its unreadable-record complaint is `main`'s and the boot's to say.
+    promoted, _unread_note = _auto_promoted(config, table, disagreeing)
+    kept = standing_rollback_rows(config, table) | frozenset(promoted)
     exposed = sorted(key for key in new if key in disagreeing and key not in kept)
     if exposed:
         notes.append(f"  note: a bare --apply deletes the row for {', '.join(exposed)} because it "
@@ -1076,8 +1235,13 @@ def main(argv: list[str] | None = None, *, table: Any = None,
     rows = table.load(config) if overlay is None else dict(overlay)
 
     disagreeing = drift(config, rows)
-    kept = standing_rollback_rows(config, rows)
-    for line in describe(disagreeing, deliberate=kept):
+    # SHADOW-AUTO-PROMOTE-STALE (10 Nov 2026): a row shadow auto-promotion wrote is deliberate.
+    # A bare `--apply` keeps it, as it keeps a rollback row; naming it still clears it.
+    promoted, unread = _auto_promoted(config, rows, disagreeing)
+    if unread:
+        print(f"  ! {unread}")
+    kept = standing_rollback_rows(config, rows) | frozenset(promoted)
+    for line in describe(disagreeing, deliberate=kept, auto_promoted=promoted):
         print(line)
     # What is left to clear: every disagreeing row except the documented rollback, which a
     # bare `--apply` must never delete. Naming a rollback row on the command line still
@@ -1085,9 +1249,11 @@ def main(argv: list[str] | None = None, *, table: Any = None,
     actionable = {k: v for k, v in disagreeing.items() if k not in kept}
     # DRIVE-TRIGGER: OLD keys whose rollback value is also an earlier seeding's. Kept from a bare
     # `--apply` (it must never undo a rollback) but never reported as clean: a read-only check
-    # exits non-zero while one stands, because nothing here can tell it from a stale copy.
-    ambiguous = sorted(k for k in kept if k in OLD_KEY_ROLLBACKS and k in disagreeing)
-    plain = sorted(k for k in kept if k not in OLD_KEY_ROLLBACKS)
+    # exits non-zero while one stands, because nothing here can tell it from a stale copy. A row
+    # whose value shadow auto-promotion's own record holds is not ambiguous: the record says who.
+    ambiguous = sorted(k for k in kept
+                       if k in OLD_KEY_ROLLBACKS and k in disagreeing and k not in promoted)
+    plain = sorted(k for k in kept if k not in OLD_KEY_ROLLBACKS and k not in promoted)
     # The date the ambiguous rows' values date from: one date when they share it (the sentence the
     # drive-trigger rows always had), both when a Friday row stands beside a drive-trigger one.
     since = " and ".join(sorted({OLD_KEY_SINCE[k] for k in ambiguous},
@@ -1095,7 +1261,9 @@ def main(argv: list[str] | None = None, *, table: Any = None,
     if not actionable:
         print("the settings table agrees with the built-in configuration"
               + (f", except the documented rollback rows, which stand: "
-                 f"{', '.join(plain)}" if plain else ""))
+                 f"{', '.join(plain)}" if plain else "")
+              + (f"{';' if plain else ','} except the rows shadow auto-promotion wrote, which "
+                 f"stand: {', '.join(sorted(promoted))}" if promoted else ""))
         if ambiguous and not args.keys:
             print(f"\nnot clean: {', '.join(ambiguous)} hold the value from before {since} "
                   f"and outrank the new default; a bare --apply keeps them. If they were "
@@ -1119,6 +1287,10 @@ def main(argv: list[str] | None = None, *, table: Any = None,
     if ambiguous and not args.keys:
         print(f"not cleared, on purpose: {', '.join(ambiguous)} (the value from before {since}; "
               f"kept in case it is the rollback). To clear: {remedy_for(*ambiguous)}")
+    kept_promoted = sorted(k for k in promoted if k not in set(wanted))
+    if kept_promoted:
+        print(f"not cleared, on purpose: {', '.join(kept_promoted)} (written by shadow "
+              f"auto-promotion; see the line above for each).")
     return 1 if remaining or result.complaints or (ambiguous and not args.keys) else 0
 
 

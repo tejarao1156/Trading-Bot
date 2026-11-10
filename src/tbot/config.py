@@ -27,6 +27,7 @@ import math
 import os
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 log = logging.getLogger(__name__)
@@ -87,11 +88,14 @@ __all__ = [
     "TREND_MODES",
     "TREND_ROLLBACK",
     "ZERO_MEANS_TSLA_DIAL",
+    "AutoPromotedRow",
     "ConfigError",
     "active_profile",
+    "auto_promoted_rows",
     "enforce_profile",
     "env_set_keys",
     "load_config",
+    "local_database_path",
     "real_money_venues",
     "standing_rollback_rows",
 ]
@@ -2040,6 +2044,21 @@ DEFAULTS: dict[str, Any] = {
     # A stated backstop on NEW arm rows per Eastern market date. The key (one row per arm per
     # session per direction) already caps a day at 3 arms x 2 directions = 6.
     "shadow_arms_max_rows_per_day": 6,
+    # OPENING-DRIVE-SHADOW-GAP (9 Nov 2026): on a cycle where the opening drive's own earned
+    # confidence did not clear its acting threshold, record the ONE contract it would have
+    # bought as a shadow row of the signal `opening_drive_confidence_refused` (refusing_rule
+    # CONFIDENCE), graded after the hold. RECORD-ONLY and ON (record-only features ship ON): no
+    # intent, no order, no decision moves. `tbot.learning.shadow.record_confidence_refusal`
+    # reads both keys; before 10 Nov 2026 they were not here, so its built-in fallbacks (True,
+    # 100) ran and no settings row or TBOT_* line could reach it (a row was refused as an
+    # unknown key, a line was ignored). These are those same values, so nothing moves.
+    # Rollback is this set to false plus a restart; rows already written stay and are graded.
+    "shadow_confidence_refusal_enabled": True,
+    # A ceiling on NEW confidence-refusal rows per Eastern market date, read from the table so
+    # a restart does not reset it. The gate refuses on a clock, up to once a cycle (390 a
+    # session), so this keeps a sample of the day, well under one row a minute; the day's row
+    # count is a LOWER bound on how often the gate refused, never the count itself.
+    "shadow_confidence_refusal_max_rows_per_day": 100,
     # --- the trade post-mortem (tbot.storage.postmortem, PM-2) ---
     # Why each closed round trip won or lost, split into the move, volatility,
     # time decay, spread and fees, from the option book already on disk. On by
@@ -3831,6 +3850,70 @@ def standing_rollback_rows(config: Mapping[str, Any],
     kept |= frozenset(k for k, v in SHADOW_AUTO_PROMOTION_ROLLBACK.items()
                       if k in rows and rows[k] is v)
     return kept | watch | exit_fill
+
+
+@dataclass(frozen=True, slots=True)
+class AutoPromotedRow:
+    """One tuned key's MOST RECENT row in ``strategy_parameter_auto_promotion``: the value
+    shadow auto-promotion (CLAUDE.md section 5, SHADOW-AUTO-PROMOTE, 9 Nov 2026) itself wrote
+    to the settings table, as that audit table recorded it.
+
+    Read from the local database by :func:`tbot.storage.config_sync.read_auto_promotions`;
+    matched against the settings rows by :func:`auto_promoted_rows`. Never written here.
+    """
+
+    strategy: str
+    key: str
+    new_value: float
+    independent_n: int
+    applied_at: str
+    """The record's own ``applied_at``: ISO-8601, UTC, the engine clock the write fired on."""
+
+
+def auto_promoted_rows(rows: Mapping[str, Any],
+                       latest: Mapping[str, AutoPromotedRow]) -> dict[str, AutoPromotedRow]:
+    """The settings rows that hold exactly the value shadow auto-promotion last wrote for
+    their key: deliberate, not stale. ``{key: its most recent record}``.
+
+    SHADOW-AUTO-PROMOTE-STALE (10 Nov 2026), named after the mistake: a tuned key's row
+    differs from its built-in default BECAUSE shadow auto-promotion wrote it, so the stale-row
+    report called it drift and told the operator to clear it by name with
+    ``config_sync --apply <key>``, and a bare ``--apply`` deleted it. Deleting it puts the old
+    value back with no version bump, and shadow auto-promotion never re-applies a value it
+    already applied (its ``_already_applied`` check), so the change is lost with no word.
+
+    ``latest`` holds ONE record per key, its most recent. A row matches only that record's
+    ``new_value`` -- an older auto-promoted value that a later one replaced is not deliberate
+    any more, and is judged as ordinary drift. Matched numerically, with the tolerance shadow
+    auto-promotion's own comparisons use; a bool, a string or a non-finite row never matches.
+    Pure: it reads only its arguments.
+    """
+    out: dict[str, AutoPromotedRow] = {}
+    for key, record in latest.items():
+        if key not in rows:
+            continue
+        value = rows[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        number = float(value)
+        if not math.isfinite(number) or not math.isfinite(record.new_value):
+            continue
+        if math.isclose(number, record.new_value, rel_tol=1e-9, abs_tol=1e-9):
+            out[key] = record
+    return out
+
+
+def local_database_path(config: Mapping[str, Any]) -> str:
+    """The local SQLite ledger's path for ``config``, resolved the way :func:`load_config`
+    resolves it: ``sqlite_path`` when set, else ``tbot.sqlite3`` in ``data_dir``.
+
+    For a caller that must not name the key itself (:mod:`tbot.storage.config_sync`, whose
+    own test refuses every config key in its source except ``data_dir``).
+    """
+    path = config.get("sqlite_path") or ""
+    if not path:
+        path = os.path.join(config.get("data_dir") or DEFAULTS["data_dir"], "tbot.sqlite3")
+    return str(path)
 
 
 def env_set_keys(env: dict[str, str] | None = None) -> frozenset[str]:
