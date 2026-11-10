@@ -196,9 +196,19 @@ to put on any of tonight's floor-gated numbers.
 ## Not started, no urgency — 🔴 (4 now dispatched in parallel as research — see below)
 
 - **Show the actual LLM conversation** (real prompt + real reply text, not
-  just a verdict). The reply text is already kept internally for the
-  discussion board; nothing renders it, and the prompt itself is never
-  saved anywhere today. Needs both halves built. 🟠 Design research running now.
+  just a verdict). 🟢 Design done —
+  `docs/audit/research/show-llm-conversation-design-2026-11-09.md`. Exact
+  capture point found: `Shadow._ask_review_panel` (`shadow.py:1510`) is the
+  single choke point for both the 2-question board and the open discussion
+  — the already-redacted prompt text is built there and currently thrown
+  away right after sending. Plan: one new `prompt` field per
+  strategy/question entry on the existing board files (no schema change,
+  these are JSON not SQL), surfaced through the `/api/llm_council`/
+  `/api/daily_review` endpoints already fetched every refresh, rendered via
+  a native `<details>/<summary>` disclosure (no new JS listener needed —
+  stays inside the page-lock test). Scope: medium, ~5 files, no DB
+  migration. Not yet built — holding for the in-flight tuning build to
+  clear `shadow.py` first.
 - **Phase 4 — paper-trading promotion pop-up for `long_term`.** Designed;
   waits on the candidate-handler fix the tuning build above is making. 🟠
   (blocked on the build in progress, not idle)
