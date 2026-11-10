@@ -749,3 +749,73 @@ postmortem `ADVISORY_READERS` guard — already fixed on `base_tsla` by commit
 regression it caused itself (a migration test hard-coded `schema_version = 11`
 as a literal), which it found and fixed by reading the version dynamically,
 matching the file's own existing pattern.
+
+### B3 merged: manual close, the operator's own "sell button" request, built the safe way
+
+Built in isolated worktree `agent-a937c796d2ce732ee`, final commit `44ced8f5`,
+merged into `base_tsla`. The real "sell button" request directly conflicted
+with CLAUDE.md §7 (the dashboard is read-only, enforced by
+`tests/test_no_control_exists_anywhere_on_the_page.py`) — flagged before
+building; the operator chose a CLI script instead of a dashboard control.
+
+**One real build-process failure worth recording**: this worktree's FIRST
+attempt was built against a commit that genuinely predated `long_term`
+entirely (weeks stale — no `is_long_term`/`long_term_exits` anywhere in its
+checked-out `engine.py`, confirmed by direct grep). Its own short-circuit
+placement would have missed intercepting a manual-close request against a
+`long_term` lot. Sent back explicitly with the real current code quoted
+(line numbers, the actual `is_long_term` branch structure) rather than a
+repeat of the original, possibly-stale brief. It merged `base_tsla` into its
+own branch, moved the short-circuit to the correct point (before both the
+`is_long_term` and `should_exit` arms), and added a second test
+(`test_a_manual_close_request_short_circuits_a_long_term_lot_too`) proving it.
+
+**The mechanism, confirmed by reading the merged code directly, not the
+report**: `Engine._run_exits`'s per-position loop checks
+`pos.occ_symbol in self.manual_close_requested` BEFORE branching into
+`long_term_exits.decide`/`should_exit` — if true, it builds
+`ExitDecision(ExitReason.OPERATOR_MANUAL, ..., urgency="immediate")` directly
+and falls into the exact same downstream `OrderIntent`/`exit_limit`/
+`broker.submit` code every other exit reason already uses. Never a second,
+parallel order-submission path.
+
+**New table `manual_close_request`** (occ_symbol, requested_at, reason,
+status, applied_at, applied_price, fill_id, source): natural-key uniqueness
+enforced BOTH at the app level (`AlreadyPending`) and by a DB partial unique
+index (`WHERE status='pending'`) — mutation-tested: disabling the app check,
+the DB index still caught it. CLI: `python -m tbot.ops.manual_close SYMBOL
+[--reason TEXT] [--dry-run]` / `--list`, modeled on `tbot.capital`'s own
+shape (validate → one transaction → read back → print). Paper-only, pinned
+off on any prod profile via `MANUAL_CLOSE_PINNED`, the same `enforce_profile`
+shape `MACD_RSI_WATCH_PINNED` already uses.
+
+**Separately, bookkeeping for every closed position, not just manual ones**:
+a new `post_exit_price_trace` table keeps recording bid/ask/mark for 2 hours
+(or until session close, whichever is sooner) after any exit, read-only, so a
+closed trade's dashboard entry can show whether the sale was well-timed.
+Surfaced on the existing `/api/trades` and `/api/positions` fetches — no new
+network call, no new button, no new listener added to the page.
+
+**Reviewed before merge, not just trusted.** Re-confirmed the worktree had
+genuinely caught up to current `base_tsla` (11 commits behind at the time,
+normal drift from build duration, not stale); read the merged `engine.py`'s
+actual dispatch block line by line to confirm the manual-close check really
+does sit before both the `is_long_term` and `should_exit` branches; re-ran
+all 7 of its own new test files plus every pre-existing test file it touched
+(16 files total) directly against the merged `base_tsla`, not just inside
+its worktree; ruff clean. Its own full-suite run independently found and
+fixed 10 real regressions it caused — every test whose job is to exhaustively
+enumerate something (every `ExitReason`, every served API field, every
+declared table, a mirror reconnect's time budget) that now had to count one
+more thing this feature added — and correctly triaged 4 more failures as not
+its own (one pre-existing on `base_tsla` already, three a local test-venv
+setup gap, one the known accepted flake), confirming each rather than
+assuming.
+
+**Known limitation, stated plainly by the build itself**: a `mark_resolved`
+function was built speculatively for a future cancel/expire flow, found to
+have no caller anywhere, and deleted rather than kept as an unused
+convenience — matching CLAUDE.md's own "a component built, tested and never
+called is not a feature." `cancelled`/`expired` remain legal states in the
+schema's own CHECK constraint but have no writer today; a future CLI
+`--cancel` flag would need to add one back.
