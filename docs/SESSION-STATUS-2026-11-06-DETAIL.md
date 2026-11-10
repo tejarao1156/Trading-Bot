@@ -819,3 +819,30 @@ convenience — matching CLAUDE.md's own "a component built, tested and never
 called is not a feature." `cancelled`/`expired` remain legal states in the
 schema's own CHECK constraint but have no writer today; a future CLI
 `--cancel` flag would need to add one back.
+
+### Post-close merge pass complete, restart, and live verification, ~20:50-20:55 ET
+
+All four of tonight's builds, plus the `bing_news` fix, are merged into
+`base_tsla`: `c1837455` (bing_news) → merge (B1, daily-review discussion) →
+`7c23dcf3` (the postmortem-guard regression that merge surfaced, found and
+fixed) → merge (B4: Greeks/15-min delay/paid fallback) → merge (B2:
+opening_drive/long_term fix) → merge (B3: manual-close). Five full-suite
+runs across the night, each clean except the one pre-existing accepted
+`test_trend_strength_reading` flake; a sixth run (suite_4, mid-B2-merge) was
+invalid — it kept running while a concurrent `git merge` rewrote files
+underneath it, producing ~15 unrelated-looking failures; confirmed by
+re-running 3 of them in isolation against the stable tree (all green) and
+discarded rather than acted on. Several more contention-only flakes were
+individually confirmed non-reproducing in isolation throughout the night,
+each checked rather than assumed.
+
+Restarted both the live bot (`launchctl kickstart`) and the LLM sidecar
+(same graceful-stop-then-start procedure as earlier tonight) on the fully
+merged code. Confirmed live: both `long_term` positions reconciled correctly
+post-restart (same two lots, no duplication, no errors in the log);
+`/api/health`, `/api/positions`, `/api/parameter_proposals` (9 proposals),
+`/api/shadow_auto_promotions` (empty — nothing cleared its floor today),
+`/api/daily_review`, and `/api/llm_council` all responded correctly. Reset
+today's daily-review gate once more so it re-runs with the paid fallback
+(B4) now actually live, rather than the free-only attempt from earlier
+tonight that answered 0 of 32.

@@ -2,7 +2,7 @@
 
 🟢 Done · 🟠 In progress · 🔴 Needs your decision
 
-**Updated 2026-11-09 16:45 ET.** Only what's still open lives here now —
+**Updated 2026-11-09 20:55 ET.** Only what's still open lives here now —
 everything finished (what it was, every commit, every bug found along the
 way) has been moved into
 [`docs/SESSION-STATUS-2026-11-06-DETAIL.md`](SESSION-STATUS-2026-11-06-DETAIL.md),
@@ -12,10 +12,10 @@ append-only, never pruned. This file is safe to leave open.
 
 | Item | Status |
 |---|---|
-| Full regression suite, 5th run (post B3 merge — the last of tonight's 4 builds) | 🟠 Running in the background. Run 1 found+fixed a real regression (`7c23dcf3`). Runs 2-4 (confirming that fix, then the B4 merge, then the B2 merge) each finished clean except the one known accepted flake. |
-| B2 — merge the `opening_drive`/`long_term` shadow-recording fix (commit `77fe2689`) | 🟢 Merged — clean auto-merge, no conflicts needing manual resolution. `ADVISORY_READERS` guard confirmed intact. ruff clean. |
-| B3 — manual-close (your "sell button" request, built as a CLI script + the bot's own real exit path, never a dashboard control) | 🟢 Merged — the extra scrutiny this one got: re-verified myself (not just the report) that the merged `engine.py` actually checks the manual-close flag BEFORE the `is_long_term` branch, pre-empting both arms — read the real merged code line by line to confirm, didn't trust the diff. Its own full-suite run found and fixed 10 real regressions it caused (every "exhaustive enumeration" guard test that had to count one more `ExitReason`/field/table), independently triaged which of the remaining failures were and weren't its own. Re-ran its 16 own + touched test files directly, ruff clean. Full writeup in the detail file. |
-| B4 — raw Greeks (incl. gamma) per trade, review trigger moved to close+15min, paid-model fallback when free models answer nothing | 🟢 Merged — commit on top of `0e479cd7`. Reviewed before merge (diff read, its 90 tests re-run directly against its own worktree, ruff clean); it found and fixed its own real regression (a migration test hard-coded the old schema version) during its own full-suite run. Full writeup in the detail file. |
+| **Post-close merge pass: `bing_news` + B1 + B2 + B3 + B4, all merged and verified** | 🟢 Done. 5 full-suite runs tonight, each clean except the one pre-existing accepted flake (`test_trend_strength_reading`) — run 1 found and fixed one real regression (`7c23dcf3`) along the way. Full account, every commit, every regression caught and fixed, in the detail file. |
+| **Live restart + verification, 20:52 ET** | 🟢 Done. Both positions reconciled correctly post-restart (same two `long_term` lots, no duplication, no errors in the log). Checked live: `/api/health`, `/api/positions`, `/api/parameter_proposals` (9 proposals), `/api/shadow_auto_promotions` (none today — nothing cleared its floor), `/api/daily_review` (serving this morning's run), `/api/llm_council` (still nothing to grade — no pending proposals today). LLM sidecar also restarted so it's running tonight's merged code (the daily-review paid fallback is now live). |
+| **Tonight's daily review, re-triggered with the paid fallback now live** | 🟠 Reset and re-running now — will report the real result once it lands. |
+| **Model-sourced parameter tuning + multi-round council discussion build** | 🟠 Starting now in the background — research is done, B2/B3/B4 are merged so the files are clear to touch. |
 | **Show the actual LLM conversation** (your new ask) — the real prompt text sent and the real reply text back, not just a verdict, wherever a council/review/advisory call happens | 🔴 Not started. Checked live: the open-discussion board already keeps each model's reply text internally, but nothing in the dashboard renders it; the prompt text itself is never saved anywhere today (built fresh for each call, then discarded). Needs both halves: save the prompt, and show both on a page. Queued, not yet built. |
 | `webull_chain` rate-limit revert (60→48)? | 🔴 Your decision. Today's full log: the 90%-floor warning fired 3,189 times, continuously from the 09:30 open through at least 15:38 ET — not just an opening-bell spike. One-line rollback ready in `src/tbot/data/webull_chain.py`; asked twice, no answer yet. |
 | Delete the 21 of 146 confirmed-safe research-brief files (~564 KB)? | 🔴 Your decision. List in `docs/audit/research/cleanup-triage-2026-11-08.md`. |
