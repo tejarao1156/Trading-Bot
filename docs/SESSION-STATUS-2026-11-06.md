@@ -202,20 +202,50 @@ to put on any of tonight's floor-gated numbers.
 - **Phase 4 — paper-trading promotion pop-up for `long_term`.** Designed;
   waits on the candidate-handler fix the tuning build above is making. 🟠
   (blocked on the build in progress, not idle)
-- **`market_detail_log` has no reader.** Honest write-only state, not a
-  bug. 🟠 Design research running now.
+- **`market_detail_log` has no reader.** 🟢 Design done —
+  `docs/audit/research/market-detail-log-consumer-2026-11-09.md`. Only 1
+  day of real data exists yet (236 rows, created this morning) — this is
+  genuinely new, not a backlog that's been quietly accumulating. Recommended:
+  a simple intraday total-GEX chart on the existing Data tab, no caching
+  layer needed at this scale, small build. Explicitly kept separate from
+  "use this as a trading signal" — that's a much bigger, unevidenced
+  decision this research deliberately did not bundle in. Not yet built.
 - **`globe_newswire` dead (403).** Looks like a host-side block, non-critical. 🔴
 - **`long_term`'s dashboard shows "giveback: armed..." but has no give-back
   rule at all.** Display-only text, doesn't affect the real decision, but
   misleading. Minor fix. 🔴 (holding — touches the same files as the in-flight build)
-- **`shadow_decision_features` has zero rows, ever, for any strategy.**
-  Confirmed live tonight — bigger than "sparse," possibly never actually
-  wired into the live cycle. Needs tracing. 🟠 Research running now.
-- **Bigger deferred research gaps**: no stored per-strategy rollup, no
-  event-linkage on trade rows, no independent NBBO cross-check, `signal_desk`
-  still has no raw-feature capture. Full ranked lists in
-  `docs/audit/research/data-storage-completeness-2026-11-09.md` and
-  `llm-council-feedback-loop-2026-11-09.md`. 🟠 Prioritization research running now.
+- **`shadow_decision_features` has zero rows, ever, for any strategy —
+  root cause found, and it's a real, live, silently-failing bug, not a
+  gap.** `docs/audit/research/shadow-decision-features-empty-2026-11-09.md`.
+  Every single INSERT into this table has been failing with a real SQL
+  error — `table shadow_decision_features has no column named ss_strength`
+  — every cycle, for every strategy, since `strategy_space`'s own `ss_*`
+  columns were added to `schema.sql` on 8 Nov with no matching migration
+  ever written for already-existing databases. 175 occurrences of this
+  exact error in today's log alone — caught by an existing `except
+  sqlite3.Error` handler and logged as a mere warning, which is exactly why
+  nobody noticed. Confirmed directly against the live DB
+  (`PRAGMA table_info`): the real table is missing all 6 `ss_*` columns.
+  **Fix is a one-function migration** (`_migrate_v13`, mirrors tonight's
+  own `_migrate_v12` exactly) — forward-only, won't recover rows already
+  lost since 8 Nov. 🟠 Holding to merge right after the in-flight tuning
+  build (it's actively editing `storage/db.py`/`schema.sql` right now —
+  applying this at the same time would collide).
+- **Bigger deferred research gaps, now prioritized** —
+  `docs/audit/research/bigger-gaps-prioritized-2026-11-09.md`. Re-confirmed
+  all 4 still real against current code. Ranked: **(1) stored per-strategy
+  rollup** — small-medium cost, low risk, purely additive, and the only one
+  with concrete consumers already wanting it tonight (the daily-review
+  feedback loop, the in-progress tuning build's multi-round discussion).
+  **(2) `signal_desk`/`long_term` raw-feature capture** — real, but should
+  wait on the `shadow_decision_features` fix above landing first (adding a
+  4th writer before diagnosing why the existing 3 produce zero rows is the
+  wrong order). **(3) event-linkage on trade rows** — real, low urgency,
+  the actual protection already exists at the risk-rule level, this only
+  adds narrative. **(4) independent NBBO cross-check** — lowest priority,
+  biggest build of the four, and speculative value — no actual observed
+  wrong-quote incident to justify it. 🔴 None started — this is a ranking,
+  not a build queue yet.
 
 ---
 
