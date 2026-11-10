@@ -40,7 +40,7 @@ __all__ = [
     "write_lock",
 ]
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 
@@ -1092,6 +1092,37 @@ def _migrate_v12(conn: sqlite3.Connection) -> None:
     _add_column(conn, "trade_postmortem", "vega_in", "REAL")
 
 
+def _migrate_v13(conn: sqlite3.Connection) -> None:
+    """Six nullable columns: ``shadow_decision_features.ss_strength``/``ss_bound``/
+    ``ss_mean``/``ss_sd``/``ss_n``/``ss_score`` (STRATEGY-SPACE-FEATURES-MIGRATION, 9 Nov 2026).
+
+    ``schema.sql`` has declared these six columns since `strategy_space`'s own raw-feature
+    capture shipped (8 Nov) -- but no migration was ever written to add them to an
+    already-existing live database, confirmed directly against this host's own
+    ``~/.trading-bot/tbot.sqlite3`` (``PRAGMA table_info`` shows them absent).
+
+    The consequence was not "this table carries no strategy_space rows" -- it was that
+    EVERY insert into this table, for EVERY strategy (opening_drive and macd_rsi included),
+    has been failing since 8 Nov: the generic recorder builds one row per candidate with all
+    three column groups' keys present (NULL for the two groups that don't apply that
+    candidate), so a single INSERT names a column SQLite does not have, and the whole
+    statement raises ``sqlite3.OperationalError: table shadow_decision_features has no
+    column named ss_strength``. Caught by an existing broad ``except sqlite3.Error:
+    log.warning(...)`` at the call site -- never surfaced as an error, which is exactly why
+    this went unnoticed: 175 occurrences of this exact message in one day's log alone,
+    confirmed by this session's own cross-cutting audit
+    (``docs/audit/research/shadow-decision-features-empty-2026-11-09.md``).
+
+    **Additive and defaultless**, like every migration here since v4 -- existing rows (there
+    are none, since every insert has always failed) would read NULL on all six regardless.
+    **Forward-only**: this does not and cannot recover the rows lost to this bug since 8 Nov
+    -- they were never written, there is nothing to backfill.
+    """
+    for col in ("ss_strength", "ss_bound", "ss_mean", "ss_sd", "ss_score"):
+        _add_column(conn, "shadow_decision_features", col, "REAL")
+    _add_column(conn, "shadow_decision_features", "ss_n", "INTEGER")
+
+
 def _capital_event_is_append_only(conn: sqlite3.Connection) -> None:
     """Two triggers that make the capital ledger append-only (CAPITAL-CORE, red team).
 
@@ -1142,6 +1173,7 @@ def migrate(conn: sqlite3.Connection, *,
     _migrate_v10(conn)
     _migrate_v11(conn)
     _migrate_v12(conn)
+    _migrate_v13(conn)
     _capital_event_is_append_only(conn)
     # Every version that has been applied is recorded, not just the first. The
     # previous form only ever inserted into an empty table, so a store carrying

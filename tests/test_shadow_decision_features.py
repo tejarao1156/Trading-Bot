@@ -253,6 +253,15 @@ settings row or a decision input -- proven the same way `DISPLAY_READERS`' own c
 proven, by `tests/test_daily_review_discussion_cannot_reach_the_live_desk.py`'s AST
 import-closure check rather than by this docstring alone."""
 
+SCHEMA_READERS = {"src/tbot/storage/db.py"}
+"""`_migrate_v13` (STRATEGY-SPACE-FEATURES-MIGRATION, 9 Nov 2026) names the table only to
+`ALTER TABLE ... ADD COLUMN` the six `ss_*` columns `schema.sql` had already declared but no
+migration ever added to an existing database -- pure DDL, never a row's VALUE, never a
+decision. Not a `DISPLAY_READER`/`TUNER_READER`/`ADVISORY_READER`: it is schema machinery,
+the same category `schema.sql`'s own `CREATE TABLE` already sits in (that file is never
+scanned here at all, since this scan is `*.py`-only) -- this is its one `.py`-file
+counterpart."""
+
 DECISION_PATH_FILES = (
     "src/tbot/engine.py", "src/tbot/compute/long_term.py",
     "src/tbot/compute/opening_drive.py", "src/tbot/compute/macd_rsi.py",
@@ -267,7 +276,7 @@ def test_nothing_reads_the_raw_feature_table_into_a_decision_yet():
         for p in base.rglob("*.py"):
             if NEEDLE in p.read_text():
                 found.add(str(p.relative_to(ROOT)))
-    allowed = WRITERS | DISPLAY_READERS | TUNER_READERS | ADVISORY_READERS
+    allowed = WRITERS | DISPLAY_READERS | TUNER_READERS | ADVISORY_READERS | SCHEMA_READERS
     extra = found - allowed
     assert not extra, (
         f"a new reader of shadow_decision_features decided something about it, with no "
