@@ -29,15 +29,15 @@ NEW_MODULES = (
 
 # The real/paper order path. A module here reaching a new module above would mean
 # the trade-advisory feature's reads or its board could influence an actual fill,
-# not just a reviewable dashboard row. Includes tbot.strategy_space beside the
+# not just a reviewable dashboard row. Includes tbot.shadow_learning.strategy_space beside the
 # modules the two sibling tests of this pattern already name, because it is one
 # of the four real proposers this feature itself was asked to cover and places
 # real paper orders of its own (STRATEGY-SPACE, CLAUDE.md section 4).
 LIVE_ORDER_PATH = (
     "tbot.engine", "tbot.risk", "tbot.paper_trading.risk", "tbot.broker", "tbot.capital", "tbot.money",
     "tbot.paper_trading.compute.long_term", "tbot.compute.decision", "tbot.compute.money_gate",
-    "tbot.compute.signal_desk", "tbot.compute.opening_drive", "tbot.compute.macd_rsi",
-    "tbot.strategy_space",
+    "tbot.shadow_learning.compute.signal_desk", "tbot.shadow_learning.compute.opening_drive", "tbot.shadow_learning.compute.macd_rsi",
+    "tbot.shadow_learning.strategy_space",
     "tbot.compute.contract_selection",  # the drive's contract pick, shared (11 Nov 2026)
 )
 

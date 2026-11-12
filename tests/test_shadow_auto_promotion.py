@@ -1,6 +1,6 @@
 """Shadow-only auto-promotion -- the ONE mechanism that may write a live settings row with
 no human approval step (CLAUDE.md section 5, SHADOW-AUTO-PROMOTE, 9 Nov 2026). See
-``tbot.learning.shadow_auto_promotion``'s own module docstring for the design.
+``tbot.shadow_learning.learning.shadow_auto_promotion``'s own module docstring for the design.
 
 Covers: the 5-trade floor (not 20, not 30), the genuinely-positive verdict (the same
 `eliminate` pipeline `tier_promotion.demotion_verdict` already uses), the safety checks
@@ -16,10 +16,10 @@ import logging
 
 import pytest
 
-from tbot.learning import shadow_auto_promotion as sap
 from tbot.learning import tier_promotion
 from tbot.market_calendar import ET
 from tbot.research.strategy import Verdict
+from tbot.shadow_learning.learning import shadow_auto_promotion as sap
 from tbot.storage.db import connect, migrate
 
 MONDAY = dt.date(2026, 11, 2)

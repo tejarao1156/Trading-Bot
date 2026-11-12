@@ -381,7 +381,7 @@ def test_the_volatility_leg_is_unmeasured_when_nobody_computed_vega():
     # dict literal must read the flag; a bare `quote.vega` is the defect.
     root = pathlib.Path(__file__).resolve().parents[1] / "src" / "tbot"
     sites = 0
-    for path in (root / "app.py", root / "compute" / "signal_desk.py"):
+    for path in (root / "app.py", root / "shadow_learning" / "compute" / "signal_desk.py"):
         for node in _greeks_dicts_in(path):
             value = next(v for k, v in zip(node.keys, node.values, strict=True)
                          if isinstance(k, ast.Constant) and k.value == "vega")
@@ -439,7 +439,7 @@ def test_a_fourth_site_does_not_write_an_unknown_vega_as_a_confident_zero():
     """`learning/shadow.py:137` wrote `vega=q.vega` into a column with no flag.
 
     The T7 guard above walks exactly two files -- `app.py` and
-    `compute/signal_desk.py` -- because those are the three sites the PRD
+    `shadow_learning/compute/signal_desk.py` -- because those are the three sites the PRD
     named. `record_forward_cycle` is a fourth, it is not a dict literal but a
     keyword argument, and it writes into `shadow_prediction.vega`: a nullable
     REAL with NO `vega_known` companion column (`schema.sql`), so the

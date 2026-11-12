@@ -490,7 +490,7 @@ compared. A name absent from here is a configuration error and raises: silently
 falling back to the control would mean a book reporting results for a strategy
 it never ran.
 
-**This dict is not lab-only.** `tbot.compute.signal_desk.LIVE_SIGNALS` is
+**This dict is not lab-only.** `tbot.shadow_learning.compute.signal_desk.LIVE_SIGNALS` is
 derived directly from its keys (`tuple(name for name in SIGNALS if name !=
 "clock")`), so the live/shadow desk's own five sub-signals ARE this dict's
 keys minus "clock" -- a name added here becomes a sixth real sub-signal the

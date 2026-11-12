@@ -23,8 +23,8 @@ import datetime as dt
 
 import pytest
 
-from tbot.compute.signal_desk import LIVE_SIGNALS, propose_signal_desk
 from tbot.ops.health import Level
+from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS, propose_signal_desk
 from tests.test_signal_desk import (  # noqa: F401  (chain, hot_view, cfg: fixtures)
     NOW,
     _rows,

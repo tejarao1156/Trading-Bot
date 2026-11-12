@@ -528,7 +528,7 @@ def test_an_order_reached_a_venue_without_passing_through_the_engine():
             continue
         if ".submit(" in path.read_text():
             callers.add(rel)
-    assert callers == {"engine.py", "research/lab.py"}, callers
+    assert callers == {"engine.py", "shadow_learning/research/lab.py"}, callers
 
 
 def test_an_entry_was_submitted_before_the_risk_rules_ran():

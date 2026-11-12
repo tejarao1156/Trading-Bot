@@ -15,7 +15,6 @@ import types
 
 import pytest
 
-from tbot.compute.opening_drive import OpeningDriveLog, lab_budget, read_drive
 from tbot.config import load_config
 from tbot.data.bars import Bar, BarSeries
 from tbot.data.chain import ChainSnapshot, OptionQuote
@@ -24,6 +23,7 @@ from tbot.learning import parameter_tuner as pt
 from tbot.learning import tier_promotion
 from tbot.market_calendar import ET
 from tbot.research.strategy import Verdict
+from tbot.shadow_learning.compute.opening_drive import OpeningDriveLog, lab_budget, read_drive
 from tbot.storage.db import connect, migrate
 
 DAY = dt.date(2026, 9, 8)       # a normal Tuesday

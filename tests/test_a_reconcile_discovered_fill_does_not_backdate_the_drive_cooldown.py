@@ -29,8 +29,8 @@ import datetime as dt
 from types import SimpleNamespace
 
 from tbot.app import _note_opening_drive
-from tbot.compute.opening_drive import STRATEGY, OpeningDriveLog
 from tbot.market_calendar import ET
+from tbot.shadow_learning.compute.opening_drive import STRATEGY, OpeningDriveLog
 
 DAY = dt.date(2026, 9, 25)
 

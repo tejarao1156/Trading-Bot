@@ -34,15 +34,15 @@ from tbot.config import (
     load_config,
     standing_rollback_rows,
 )
-from tbot.storage import config_sync
-from tbot.storage.config_sync import apply_overlay, remedy_for
-from tbot.storage.config_table import BOUNDS, FORMATS, validate_overlay
-from tbot.strategy_space import live
-from tbot.strategy_space.types import (
+from tbot.shadow_learning.strategy_space import live
+from tbot.shadow_learning.strategy_space.types import (
     DEFAULT_BOUND_Z,
     DEFAULT_MIN_FOLD_FRACTION,
     MIN_TRADES_FLOOR,
 )
+from tbot.storage import config_sync
+from tbot.storage.config_sync import apply_overlay, remedy_for
+from tbot.storage.config_table import BOUNDS, FORMATS, validate_overlay
 from tests.test_quick_profit_fix_rollback import _Rows, _Table
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -388,12 +388,12 @@ def _readers(root: Path, key_set: set[str], *, skip=("config.py", "config_table.
 def test_a_strategy_space_key_was_read_by_nobody():
     """A key that is declared, bounded and read by nothing is the "built, tested and never called"
     defect: the operator sets it, nothing changes. Each must appear as an exact string constant in a
-    module that decides, which here is the reader ``strategy_space/live.py``."""
+    module that decides, which here is the reader ``shadow_learning/strategy_space/live.py``."""
     named = _readers(SRC, set(KEYS))
     unread = sorted(set(KEYS) - set(named))
     assert not unread, f"{unread}: in DEFAULTS and read by no module that decides anything"
     for key in KEYS:
-        assert "strategy_space/live.py" in named[key], (key, named[key])
+        assert "shadow_learning/strategy_space/live.py" in named[key], (key, named[key])
 
 
 def test_the_reader_scan_counted_a_description_or_a_declaration_as_a_reader(tmp_path):

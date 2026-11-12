@@ -1,7 +1,7 @@
 """DRIVE-EARN-BACK must never reach a real order, a settings write, or any write beyond its
 own once-a-day state marker (CLAUDE.md section 3/5, 11 Nov 2026).
 
-``tbot.learning.drive_earn_back`` only ever reads ``tier_promotion.compute_eligibility`` and
+``tbot.shadow_learning.learning.drive_earn_back`` only ever reads ``tier_promotion.compute_eligibility`` and
 writes its own ``drive_earn_back_nightly.json`` state file -- never a settings row, never an
 order, never a database write of any kind. The only thing that can ever re-arm
 ``opening_drive``'s real trading is a separate, explicit operator command
@@ -17,15 +17,15 @@ import re
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "tbot"
-MODULE_PATH = SRC / "learning" / "drive_earn_back.py"
-NEW_MODULE = "tbot.learning.drive_earn_back"
+MODULE_PATH = SRC / "shadow_learning" / "learning" / "drive_earn_back.py"
+NEW_MODULE = "tbot.shadow_learning.learning.drive_earn_back"
 
 LIVE_ORDER_OR_SETTINGS_PATH = (
     "tbot.broker", "tbot.capital", "tbot.money", "tbot.storage.config_sync",
     "tbot.storage.config_table", "tbot.risk.order", "tbot.risk.rules",
     "tbot.paper_trading.compute.long_term", "tbot.paper_trading.risk.long_term_exits", "tbot.compute.decision",
-    "tbot.compute.money_gate", "tbot.compute.opening_drive", "tbot.compute.macd_rsi",
-    "tbot.compute.signal_desk", "tbot.engine",
+    "tbot.compute.money_gate", "tbot.shadow_learning.compute.opening_drive", "tbot.shadow_learning.compute.macd_rsi",
+    "tbot.shadow_learning.compute.signal_desk", "tbot.engine",
     "tbot.compute.contract_selection",  # the drive's contract pick, shared (11 Nov 2026)
 )
 
@@ -95,6 +95,6 @@ def test_the_module_writes_no_sql_at_all():
 
 def test_nothing_under_opening_drives_own_order_path_imports_this_module_back():
     graph = _graph()
-    for start in ("tbot.compute.opening_drive", "tbot.engine"):
+    for start in ("tbot.shadow_learning.compute.opening_drive", "tbot.engine"):
         path = _reaches(graph, start, (NEW_MODULE,))
         assert not path, f"{start} reaches {NEW_MODULE} via: {' -> '.join(path)}"

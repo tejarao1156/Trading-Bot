@@ -240,15 +240,15 @@ ENTRY = "entry"
 #: A new caller must be added here, deliberately, and say which.
 CLASSIFIED: dict[tuple[str, str], str] = {
     ("src/tbot/engine.py", "Engine._run_exits"): EXIT,
-    ("src/tbot/research/lab.py", "StrategyLab._run_exits"): EXIT,
+    ("src/tbot/shadow_learning/research/lab.py", "StrategyLab._run_exits"): EXIT,
     ("src/tbot/app.py", "_opening_drive_intents"): ENTRY,
     ("src/tbot/app.py", "_macd_rsi_intents"): ENTRY,
     ("src/tbot/app.py", "_long_term_intents"): ENTRY,
     ("src/tbot/app.py", "_strategy_space_exit_context"): EXIT,
-    ("src/tbot/strategy_space/live.py", "StrategySpaceRuntime._select"): ENTRY,
+    ("src/tbot/shadow_learning/strategy_space/live.py", "StrategySpaceRuntime._select"): ENTRY,
     ("src/tbot/app.py", "_make_proposer.propose"): ENTRY,
-    ("src/tbot/compute/signal_desk.py", "_best_intent"): ENTRY,
-    ("src/tbot/research/lab.py", "StrategyLab._run_entries"): ENTRY,
+    ("src/tbot/shadow_learning/compute/signal_desk.py", "_best_intent"): ENTRY,
+    ("src/tbot/shadow_learning/research/lab.py", "StrategyLab._run_entries"): ENTRY,
     ("scripts/measure_quote_overlay_effect.py", "_r9_refusals"): ENTRY,
     ("src/tbot/learning/parameter_candidates.py",
      "_resolve_long_term_candidates"): EXIT,
@@ -383,4 +383,4 @@ def test_every_exit_in_the_tree_reads_the_whole_book_age_of_an_unstamped_row():
     exits = {(s["file"], s["func"]) for s in sites
              if CLASSIFIED.get((s["file"], s["func"])) == EXIT}
     assert ("src/tbot/engine.py", "Engine._run_exits") in exits
-    assert ("src/tbot/research/lab.py", "StrategyLab._run_exits") in exits
+    assert ("src/tbot/shadow_learning/research/lab.py", "StrategyLab._run_exits") in exits

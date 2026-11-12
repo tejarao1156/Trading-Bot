@@ -13,9 +13,9 @@ import datetime as dt
 
 import pytest
 
-from tbot.compute.opening_drive import read_drive
 from tbot.config import load_config
 from tbot.market_calendar import ET
+from tbot.shadow_learning.compute.opening_drive import read_drive
 
 IN_WINDOW = dt.datetime(2026, 9, 17, 9, 50, tzinfo=ET)   # Thursday, inside 09:46-09:58
 

@@ -46,11 +46,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import httpx
 
-from tbot.compute.opening_drive import OPENING_DRIVE_CONFIDENCE
 from tbot.config import DEFAULTS
 from tbot.data.fetch import BOT_USER_AGENT
 from tbot.learning import backfill as bf
 from tbot.learning.evidence import MIN_INDEPENDENT
+from tbot.shadow_learning.compute.opening_drive import OPENING_DRIVE_CONFIDENCE
 
 _SA_URL = "https://stockanalysis.com/api/symbol/s/{symbol}/history"
 _UA = BOT_USER_AGENT

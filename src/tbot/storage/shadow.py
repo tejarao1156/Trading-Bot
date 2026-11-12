@@ -1012,8 +1012,8 @@ def record_resolved_shadow_prediction(conn: sqlite3.Connection, *,
     """Write one prediction that is ALREADY CLOSED, ``resolved = 1`` from the very first instant
     it exists on disk -- never written at ``resolved = 0`` and then updated.
 
-    Built for a strategy (``tbot.strategy_space``) whose own shadow book
-    (``tbot.strategy_space.shadow.ShadowBook``) simulates a DYNAMIC hold, cycle by cycle, against
+    Built for a strategy (``tbot.shadow_learning.strategy_space``) whose own shadow book
+    (``tbot.shadow_learning.strategy_space.shadow.ShadowBook``) simulates a DYNAMIC hold, cycle by cycle, against
     the real exit ladder, and can close a trade anywhere from minutes to its hold ceiling -- the
     opposite of the FIXED-HORIZON model every other signal uses here
     (:func:`record_shadow_candidate` writes the open row, :func:`pending_predictions` finds it

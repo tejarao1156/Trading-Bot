@@ -57,7 +57,7 @@ def test_path_keys_never_holds_a_key_no_strategy_module_actually_reads():
     elsewhere, and this test's notion of "read" has to include that literal
     declaration or every desk path would look like dead weight.
     """
-    from tbot.compute.signal_desk import SIGNAL_CONFIG_KEYS
+    from tbot.shadow_learning.compute.signal_desk import SIGNAL_CONFIG_KEYS
 
     every_key_read = _every_key_read() | frozenset(SIGNAL_CONFIG_KEYS.values())
     for path, keys in p.PATH_KEYS.items():

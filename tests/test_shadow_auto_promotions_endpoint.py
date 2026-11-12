@@ -1,5 +1,5 @@
 """GET /api/shadow_auto_promotions (SHADOW-AUTO-PROMOTE, 9 Nov 2026): a read-only view of
-every automatic settings switch-over `tbot.learning.shadow_auto_promotion` has ever made.
+every automatic settings switch-over `tbot.shadow_learning.learning.shadow_auto_promotion` has ever made.
 Nothing here computes or writes a promotion -- see that module's own docstring.
 """
 import datetime as dt
@@ -7,8 +7,8 @@ import datetime as dt
 import pytest
 from fastapi.testclient import TestClient
 
-from tbot.learning import shadow_auto_promotion as sap
 from tbot.market_calendar import ET
+from tbot.shadow_learning.learning import shadow_auto_promotion as sap
 from tbot.storage.db import connect, migrate
 from tbot.web.api import DashboardState, create_app
 

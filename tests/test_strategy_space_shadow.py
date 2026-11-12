@@ -35,9 +35,9 @@ from tbot.risk.exits import (
     sellable_mark,
 )
 from tbot.risk.loser_cut import PeakState
-from tbot.strategy_space import evidence as ev
-from tbot.strategy_space import shadow
-from tbot.strategy_space.types import Fire
+from tbot.shadow_learning.strategy_space import evidence as ev
+from tbot.shadow_learning.strategy_space import shadow
+from tbot.shadow_learning.strategy_space.types import Fire
 
 APP = Path(__file__).resolve().parent.parent / "src" / "tbot" / "app.py"
 CFG = load_config(env={})

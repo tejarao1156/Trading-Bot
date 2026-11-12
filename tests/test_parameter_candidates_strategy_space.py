@@ -16,9 +16,9 @@ import pytest
 
 from tbot.learning import parameter_candidates as pc
 from tbot.market_calendar import ET
-from tbot.strategy_space import evidence as evidence_mod
-from tbot.strategy_space.live import SpaceSettings, _CycleReadings, _EvidenceCache
-from tbot.strategy_space.types import Fire
+from tbot.shadow_learning.strategy_space import evidence as evidence_mod
+from tbot.shadow_learning.strategy_space.live import SpaceSettings, _CycleReadings, _EvidenceCache
+from tbot.shadow_learning.strategy_space.types import Fire
 
 CYCLE_AT = dt.datetime(2026, 11, 2, 10, 0, tzinfo=ET)
 
@@ -53,7 +53,7 @@ def _underlying_side(mean=1.0, wobble=4.0, n=40, folds=(2.0, 2.0, -1.0)):
 
 def _make_cache_with_backtest(strategy_id, side, *, bp_samples, fold_means,
                               dollars_samples=()):
-    from tbot.strategy_space.evidence import BacktestEvidence, BacktestSide
+    from tbot.shadow_learning.strategy_space.evidence import BacktestEvidence, BacktestSide
     bt_side = BacktestSide(strategy_id=strategy_id, side=side, samples_bp=bp_samples,
                            fold_labels=tuple(f"F{i}" for i in range(len(fold_means))),
                            fold_means=fold_means, samples_dollars=dollars_samples)
@@ -260,7 +260,7 @@ def test_handler_picks_the_lowest_strategy_id_and_side_when_several_flip_the_sam
     cycle -- the tie-break (lowest ``(strategy_id, side)``) must be the one actually recorded,
     deterministically, never whichever happened to iterate last."""
     bp, folds = _underlying_side()
-    from tbot.strategy_space.evidence import BacktestEvidence, BacktestSide
+    from tbot.shadow_learning.strategy_space.evidence import BacktestEvidence, BacktestSide
     side_a = BacktestSide(strategy_id="S-A", side="call", samples_bp=bp,
                           fold_labels=tuple(f"F{i}" for i in range(len(folds))),
                           fold_means=folds)

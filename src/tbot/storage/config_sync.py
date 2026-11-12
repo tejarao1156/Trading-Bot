@@ -136,12 +136,12 @@ clearing a row does not."""
 
 # ------------------------------------------------- shadow auto-promotion's own rows
 AUTO_PROMOTION_TABLE = "strategy_parameter_auto_promotion"
-"""The local audit table :mod:`tbot.learning.shadow_auto_promotion` writes one row to for
+"""The local audit table :mod:`tbot.shadow_learning.learning.shadow_auto_promotion` writes one row to for
 every settings row it writes (``schema.sql``). Read here, never written."""
 
 _AUTO_PROMOTION_STRATEGIES = frozenset(TUNABLE_KEYS) - {"long_term"}
 """The strategies shadow auto-promotion may write a key for: the same set as
-``tbot.learning.shadow_auto_promotion.SHADOW_STRATEGIES``, computed the same way. Not
+``tbot.shadow_learning.learning.shadow_auto_promotion.SHADOW_STRATEGIES``, computed the same way. Not
 imported from there: that module imports ``tbot.learning.parameter_tuner``, which must stay
 unreachable from this file (see :func:`_bump_versions_for_tuned_keys`). A parity test holds
 the two equal."""

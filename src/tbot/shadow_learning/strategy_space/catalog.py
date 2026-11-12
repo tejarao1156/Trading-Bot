@@ -29,7 +29,12 @@ from __future__ import annotations
 
 from types import MappingProxyType
 
-from tbot.strategy_space.types import BotStrategy, CatalogEntry, Decision, SignalSpec
+from tbot.shadow_learning.strategy_space.types import (
+    BotStrategy,
+    CatalogEntry,
+    Decision,
+    SignalSpec,
+)
 
 __all__ = ["BOT_STRATEGIES", "CATALOG", "SPECS", "entry", "spec"]
 

@@ -33,8 +33,8 @@ from tbot.learning import promotion
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import Level
 from tbot.risk.exits import ExitRules
-from tbot.strategy_space import catalog, live, signals
-from tbot.strategy_space.types import Fire
+from tbot.shadow_learning.strategy_space import catalog, live, signals
+from tbot.shadow_learning.strategy_space.types import Fire
 from tests.macd_rsi_support import served_at
 from tests.test_opening_drive import _quote
 from tests.test_strategy_space_live import (
@@ -171,7 +171,7 @@ def _app(tmp_path, *, env=None, bars=None, evidence=True, warm=True, bars_on=Tru
         else:
             # "no evidence" must not depend on the package's own committed evidence file being
             # absent from disk: since 3 Nov 2026 the repository ships a real
-            # src/tbot/strategy_space/evidence/backtest.json (section 14.2's own default path,
+            # src/tbot/shadow_learning/strategy_space/evidence/backtest.json (section 14.2's own default path,
             # EVIDENCE_PATH), so the lazy cache's package-relative default is no longer empty.
             # Point it at a path that is guaranteed not to exist instead.
             rt._evidence_path = tmp_path / "no-such-evidence.json"
@@ -260,7 +260,7 @@ def test_a_session_of_cycles_left_a_trade_open_or_a_stage_failing(tmp_path):
             failures.append(record)
 
     keep = _Keep(level=logging.WARNING)
-    for name in ("tbot.strategy_space", "tbot.app"):
+    for name in ("tbot.shadow_learning.strategy_space", "tbot.app"):
         logging.getLogger(name).addHandler(keep)
     try:
         at, orders = FIRE_END + dt.timedelta(seconds=20), 0
@@ -293,7 +293,7 @@ def test_a_session_of_cycles_left_a_trade_open_or_a_stage_failing(tmp_path):
         bad = [r.getMessage() for r in failures if r.levelno >= logging.WARNING]
         assert not bad, bad[:3]
     finally:
-        for name in ("tbot.strategy_space", "tbot.app"):
+        for name in ("tbot.shadow_learning.strategy_space", "tbot.app"):
             logging.getLogger(name).removeHandler(keep)
         app.close()
 
@@ -621,7 +621,7 @@ def test_a_shadow_trade_was_judged_without_what_the_engine_knows(tmp_path):
         assert all(isinstance(ts, dt.datetime) for ts, _close in context.closes)
         assert app.strategy_space.probes.exit_context(None, snapshot, _utc(at)).quote_age_s is None
         # and the ladder is actually HANDED it, on the cycle the trade is stepped
-        from tbot.strategy_space import shadow as shadow_mod
+        from tbot.shadow_learning.strategy_space import shadow as shadow_mod
         seen = []
         original = shadow_mod.exit_decision
 
@@ -897,7 +897,10 @@ BASE_DIGESTS: dict[str, str] = {
     # the same tape the direction is the same: the SOURCE changes, not the decision.
     # SEGREGATION Group F (12 Nov 2026) edited `_long_term_intents`'s docstring only: the module
     # it points the reader to moved to `tbot.paper_trading.compute.long_term`. No code changed.
-    "_opening_drive_intents": "74c163b1b23f155acae5fc7d2703229a44a6e0d7e85c3c9ef4ea02bf33554e22",
+    # SEGREGATION Group G (12 Nov 2026) edited `_opening_drive_intents`'s comments only: the
+    # earn-back module they name moved to `tbot.shadow_learning.learning.drive_earn_back`. Compared
+    # with the base tree, the shadow_learning path segment removed, the function is identical.
+    "_opening_drive_intents": "a1d87088a2fd4d7a7c9e5c8716d5ca97a932b3d469e115eaddebb135522f2a9b",
     "_macd_rsi_intents": "4c5e5afacffebf1fd3239b05a5cfd54784e30b5a0afabbc89f57b5ca67b6e8b0",
     "_long_term_intents": "7f3ea05f95a4c2deb83cb239fbe652c9284dfe7123df540c8cbec8688060faa9",
     "_macd_rsi_read": "92034bf4f20dbc7d020c405da030d9a8714e2512f7769c323e4a9a4064914c51",
@@ -1351,7 +1354,7 @@ def test_the_exit_rules_reached_the_shadow_book_from_the_wrong_object(tmp_path):
         assert app.dashboard.exit_rules is app.engine.exit_rules
         seen = []
         rt = app.strategy_space
-        from tbot.strategy_space import shadow as shadow_mod
+        from tbot.shadow_learning.strategy_space import shadow as shadow_mod
         original = shadow_mod.exit_decision
 
         def spy(trade, *, quote, at, config, state, context=None):
@@ -1368,6 +1371,6 @@ def test_the_exit_rules_reached_the_shadow_book_from_the_wrong_object(tmp_path):
 
 def test_the_fire_key_was_spelled_twice():
     """The fire key the proposer stamps is the log's own ``signal_key``, not a second spelling."""
-    from tbot.strategy_space.log import signal_key
+    from tbot.shadow_learning.strategy_space.log import signal_key
 
     assert signal_key(Fire(SIGNAL, "call", FIRE_END)) == FIRE_KEY

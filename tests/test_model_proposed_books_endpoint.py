@@ -7,8 +7,8 @@ import datetime as dt
 import pytest
 from fastapi.testclient import TestClient
 
-from tbot.learning.model_proposed_books import BookProposal, record_proposal
 from tbot.market_calendar import ET
+from tbot.shadow_learning.learning.model_proposed_books import BookProposal, record_proposal
 from tbot.storage.db import connect, migrate
 from tbot.web.api import DashboardState, create_app
 

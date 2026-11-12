@@ -14,13 +14,14 @@ Two checks, because the coupling can take two forms:
    ``tests/test_model_proposed_books_cannot_reach_the_live_desk.py``: `long_term`'s two
    decision modules must not import a shadow module, directly or by any number of hops.
    Three corrections to that pattern's import reader, each a form the sibling reader does
-   not see: ``from tbot.compute import opening_drive`` (it records only ``tbot.compute``;
+   not see: ``from tbot.shadow_learning.compute import opening_drive`` (it records only
+   ``tbot.shadow_learning.compute``;
    ``tbot.engine`` and ``tbot.learning.promotion`` use this form today), a relative import
-   (``from .opening_drive import x``, natural inside ``tbot/compute/``), and the parent
+   (``from .opening_drive import x``, natural inside ``tbot/shadow_learning/compute/``), and the parent
    package ``__init__`` that every import runs first.
 
 2. **Value level -- the wire.** As of 11 Nov 2026 the one real violation is NOT an import.
-   ``tbot.paper_trading.compute.long_term`` imports nothing from ``tbot.compute.opening_drive``;
+   ``tbot.paper_trading.compute.long_term`` imports nothing from ``tbot.shadow_learning.compute.opening_drive``;
    ``direction_from_drive`` duck-types ``.direction`` off whatever it is handed, and the
    orchestrator hands it the opening drive's own reading
    (``getattr(state, "opening_drive", None)`` in ``tbot.app._long_term_intents`` and in
@@ -56,10 +57,10 @@ SRC = ROOT / "src" / "tbot"
 LONG_TERM_DECISION = ("tbot.paper_trading.compute.long_term", "tbot.paper_trading.risk.long_term_exits")
 
 # The shadow-strategy modules (plan, "The shadow-learning files"). A prefix covers the
-# module and anything under it (`tbot.strategy_space` is a package).
+# module and anything under it (`tbot.shadow_learning.strategy_space` is a package).
 SHADOW_MODULES = (
-    "tbot.compute.opening_drive", "tbot.compute.macd_rsi", "tbot.compute.signal_desk",
-    "tbot.strategy_space", "tbot.research.lab", "tbot.research.lab_signals",
+    "tbot.shadow_learning.compute.opening_drive", "tbot.shadow_learning.compute.macd_rsi", "tbot.shadow_learning.compute.signal_desk",
+    "tbot.shadow_learning.strategy_space", "tbot.shadow_learning.research.lab", "tbot.shadow_learning.research.lab_signals",
 )
 
 # Attribute names that hold a shadow strategy's own reading. Matched as the name itself or
@@ -209,16 +210,16 @@ def test_the_import_reader_sees_every_form_a_coupling_could_take():
     synthetic module placed at ``tbot.compute.long_term``, so a regression in the reader
     cannot turn the checks above into checks that can never fail."""
     source = (
-        "import tbot.compute.signal_desk as desk\n"
-        "from tbot.compute import opening_drive\n"
-        "from .macd_rsi import evaluate_bars\n"
+        "import tbot.shadow_learning.compute.signal_desk as desk\n"
+        "from tbot.shadow_learning.compute import opening_drive\n"
+        "from ..shadow_learning.compute.macd_rsi import evaluate_bars\n"
         "def f():\n"
-        "    from tbot.strategy_space.live import x\n")
+        "    from tbot.shadow_learning.strategy_space.live import x\n")
     known = frozenset(_trees())
     found = {m for m, _ in _imports(ast.parse(source), module="tbot.compute.long_term",
                                     is_package=False, known=known)}
-    assert {"tbot.compute.signal_desk", "tbot.compute.opening_drive", "tbot.compute.macd_rsi",
-            "tbot.strategy_space.live"} <= found, found
+    assert {"tbot.shadow_learning.compute.signal_desk", "tbot.shadow_learning.compute.opening_drive", "tbot.shadow_learning.compute.macd_rsi",
+            "tbot.shadow_learning.strategy_space.live"} <= found, found
 
 
 # ----------------------------------------------------------- 2. value level (the wire)
@@ -395,7 +396,7 @@ def test_the_wire_reader_flags_a_hand_off_and_ignores_shared_inputs():
         source = (
             "from tbot.paper_trading.compute.long_term import direction_from_drive as lt_direction\n"
             "from tbot.paper_trading.compute.long_term import pick_contract\n"
-            "from tbot.compute.opening_drive import read_drive\n"
+            "from tbot.shadow_learning.compute.opening_drive import read_drive\n"
             f"def cycle(state, snapshot, config, now):\n{body}")
         return _wire_findings(ast.parse(source), module="tbot.app", is_package=False,
                               known=known)

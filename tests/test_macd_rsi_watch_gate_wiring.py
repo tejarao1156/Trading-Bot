@@ -18,7 +18,7 @@ import tbot.app as app
 from tbot.data.watch_bars import RequestGate
 from tbot.data.webull_chain import WebullChainBuilder
 from tbot.data.webull_quotes import WebullQuotes
-from tbot.research.macd_rsi_watcher import MacdRsiWatcher
+from tbot.shadow_learning.research.macd_rsi_watcher import MacdRsiWatcher
 
 
 def _watcher(tmp_path, gate):

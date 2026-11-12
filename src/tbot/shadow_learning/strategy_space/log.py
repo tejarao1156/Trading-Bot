@@ -1,7 +1,7 @@
 """The strategy space's durable fire log: which signals were bought, and how many today.
 
 One small JSON file (``<data_dir>/strategy_space/fires.json``), written atomically (a temporary file and
-a rename, as ``tbot.storage.macd_rsi_log.MacdRsiLog`` is), because this state gates an order and an
+a rename, as ``tbot.shadow_learning.storage.macd_rsi_log.MacdRsiLog`` is), because this state gates an order and an
 in-memory counter is reset by exactly the event it exists to survive.
 
 **Writer / cycle.** ``tbot.app._note_strategy_space`` (group G3b), called from the ledger hook
@@ -33,8 +33,8 @@ from typing import Any
 
 from tbot.compute.timeto import market_date as _market_date
 from tbot.market_calendar import ET
-from tbot.strategy_space.selector import UNCOUNTABLE
-from tbot.strategy_space.types import Fire, Side
+from tbot.shadow_learning.strategy_space.selector import UNCOUNTABLE
+from tbot.shadow_learning.strategy_space.types import Fire, Side
 
 log = logging.getLogger(__name__)
 

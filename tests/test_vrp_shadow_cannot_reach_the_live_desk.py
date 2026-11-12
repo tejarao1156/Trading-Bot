@@ -1,8 +1,8 @@
 """The standing VRP shadow arm must never reach a real order (CLAUDE.md section 3; S4, 8 Nov
 2026 backlog item).
 
-``tbot.research.vrp_shadow`` builds hypothetical multi-leg option-SELLING structures and
-``tbot.storage.vrp_shadow`` records their hypothetical mark-to-market. Neither module builds
+``tbot.shadow_learning.research.vrp_shadow`` builds hypothetical multi-leg option-SELLING structures and
+``tbot.shadow_learning.storage.vrp_shadow`` records their hypothetical mark-to-market. Neither module builds
 an ``OrderIntent``, prices a real trade, or may reach the real/paper order path -- structural,
 in the pattern of ``tests/test_parameter_candidates_cannot_reach_the_live_desk.py`` and
 ``tests/test_model_proposed_books_cannot_reach_the_live_desk.py``, whose exact AST-based
@@ -17,8 +17,8 @@ import pathlib
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "tbot"
 
-COMPUTE_MODULE = "tbot.research.vrp_shadow"
-STORAGE_MODULE = "tbot.storage.vrp_shadow"
+COMPUTE_MODULE = "tbot.shadow_learning.research.vrp_shadow"
+STORAGE_MODULE = "tbot.shadow_learning.storage.vrp_shadow"
 NEW_MODULES = (COMPUTE_MODULE, STORAGE_MODULE)
 
 # The real/paper order path. A module here reaching either new module would mean a
@@ -27,8 +27,8 @@ NEW_MODULES = (COMPUTE_MODULE, STORAGE_MODULE)
 LIVE_ORDER_PATH = (
     "tbot.engine", "tbot.risk", "tbot.paper_trading.risk", "tbot.broker", "tbot.capital", "tbot.money",
     "tbot.paper_trading.compute.long_term", "tbot.compute.decision", "tbot.compute.money_gate",
-    "tbot.compute.signal_desk", "tbot.compute.opening_drive", "tbot.compute.macd_rsi",
-    "tbot.strategy_space.live",
+    "tbot.shadow_learning.compute.signal_desk", "tbot.shadow_learning.compute.opening_drive", "tbot.shadow_learning.compute.macd_rsi",
+    "tbot.shadow_learning.strategy_space.live",
     "tbot.compute.contract_selection",  # the drive's contract pick, shared (11 Nov 2026)
 )
 
@@ -60,8 +60,8 @@ def _sources():
 
 
 def test_both_new_modules_exist_where_this_file_expects_them():
-    assert (SRC / "research" / "vrp_shadow.py").exists(), f"{COMPUTE_MODULE} is missing"
-    assert (SRC / "storage" / "vrp_shadow.py").exists(), f"{STORAGE_MODULE} is missing"
+    assert (SRC / "shadow_learning" / "research" / "vrp_shadow.py").exists(), f"{COMPUTE_MODULE} is missing"
+    assert (SRC / "shadow_learning" / "storage" / "vrp_shadow.py").exists(), f"{STORAGE_MODULE} is missing"
 
 
 def test_no_live_order_module_imports_either_new_module_directly():
@@ -110,7 +110,7 @@ def test_the_compute_module_imports_no_part_of_the_order_or_engine_path():
     mirrors `test_model_proposed_books_imports_no_part_of_the_model_layer`'s own pattern,
     applied to the order/engine path instead of the model layer."""
     forbidden = (*LIVE_ORDER_PATH, "tbot.app")
-    path = SRC / "research" / "vrp_shadow.py"
+    path = SRC / "shadow_learning" / "research" / "vrp_shadow.py"
     for module, line in _imports(path):
         assert not any(_under(module, prefix) for prefix in forbidden), (
             f"{COMPUTE_MODULE}:{line} imports {module}")
@@ -118,7 +118,7 @@ def test_the_compute_module_imports_no_part_of_the_order_or_engine_path():
 
 def test_the_storage_module_imports_no_part_of_the_order_or_engine_path():
     forbidden = (*LIVE_ORDER_PATH, "tbot.app")
-    path = SRC / "storage" / "vrp_shadow.py"
+    path = SRC / "shadow_learning" / "storage" / "vrp_shadow.py"
     for module, line in _imports(path):
         assert not any(_under(module, prefix) for prefix in forbidden), (
             f"{STORAGE_MODULE}:{line} imports {module}")
@@ -146,12 +146,12 @@ def _code_identifiers(path: pathlib.Path) -> set[str]:
 
 
 def test_the_compute_module_never_uses_order_intent_or_places_an_order():
-    used = _code_identifiers(SRC / "research" / "vrp_shadow.py")
+    used = _code_identifiers(SRC / "shadow_learning" / "research" / "vrp_shadow.py")
     offenders = used & set(_FORBIDDEN_IDENTIFIERS)
-    assert not offenders, f"tbot.research.vrp_shadow uses {sorted(offenders)} as code"
+    assert not offenders, f"tbot.shadow_learning.research.vrp_shadow uses {sorted(offenders)} as code"
 
 
 def test_the_storage_module_never_uses_order_intent_or_places_an_order():
-    used = _code_identifiers(SRC / "storage" / "vrp_shadow.py")
+    used = _code_identifiers(SRC / "shadow_learning" / "storage" / "vrp_shadow.py")
     offenders = used & set(_FORBIDDEN_IDENTIFIERS)
-    assert not offenders, f"tbot.storage.vrp_shadow uses {sorted(offenders)} as code"
+    assert not offenders, f"tbot.shadow_learning.storage.vrp_shadow uses {sorted(offenders)} as code"

@@ -155,7 +155,7 @@ meant to prevent, just reached through a shared setting instead of a strategy na
 `opening_drive_move_threshold` is `opening_drive`'s own tunable key (`tier_promotion.
 TUNABLE_KEYS["opening_drive"]`), legitimately eligible for shadow auto-promotion on its own
 terms -- but `tbot.paper_trading.compute.long_term.direction_from_drive` reads `opening_drive`'s own
-`DriveReading.direction`, and `tbot.compute.opening_drive.read_drive` returns direction
+`DriveReading.direction`, and `tbot.shadow_learning.compute.opening_drive.read_drive` returns direction
 `"none"` whenever the day's move is under THIS threshold. Raising it from, say, 0.15% to
 0.30% silently turns off every day `long_term` would otherwise have had a direction to buy
 on; lowering it does the opposite -- either way, a value this mechanism chose with no human

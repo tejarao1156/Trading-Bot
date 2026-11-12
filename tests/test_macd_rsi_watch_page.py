@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 from freezegun import freeze_time
 from macd_rsi_watch_support import MON, et
 
-from tbot.compute.macd_rsi_watch import EVIDENCE_DOC, PAPER_EXPERIMENT_LINE
+from tbot.shadow_learning.compute.macd_rsi_watch import EVIDENCE_DOC, PAPER_EXPERIMENT_LINE
 from tbot.storage.watch_log import WatchLog
 from tbot.web import macd_rsi_watch_view as view
 from tbot.web.api import DashboardState, create_app

@@ -2,7 +2,7 @@
 path a narrowly-scoped automated caller uses to write ONE settings row the exact way
 ``python -m tbot.storage.config_sync --set`` does -- validated, judged against the whole
 table, committed in one transaction, read back, and mirrored into the local last-known-good
-cache. See ``tbot.learning.shadow_auto_promotion`` for the one caller.
+cache. See ``tbot.shadow_learning.learning.shadow_auto_promotion`` for the one caller.
 
 The table is a real SQL engine (in-memory SQLite behind just enough of psycopg's shape),
 mirroring ``tests/test_config_sync_set.py``'s own fixture pattern, kept intentionally

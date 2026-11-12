@@ -11,15 +11,15 @@ import datetime as dt
 
 import pytest
 
-from tbot.learning.model_proposed_books import (
+from tbot.market_calendar import ET
+from tbot.shadow_learning.learning.model_proposed_books import (
     BookProposal,
     RejectedProposal,
     active_books,
     record_proposal,
     validate_proposal,
 )
-from tbot.market_calendar import ET
-from tbot.research.lab import BookSpec
+from tbot.shadow_learning.research.lab import BookSpec
 from tbot.storage.db import connect, migrate
 
 NOW = dt.datetime(2026, 11, 6, 12, 0, tzinfo=ET)
@@ -109,7 +109,7 @@ def test_a_valid_proposal_is_stored_and_read_back_as_active(ledger):
 def test_a_rejected_proposal_is_stored_but_never_served_as_active(ledger):
     record_proposal(ledger, _proposal(signal="nonsense"), proposed_at=NOW)
     assert active_books(ledger) == ()
-    from tbot.learning.model_proposed_books import proposal_rows
+    from tbot.shadow_learning.learning.model_proposed_books import proposal_rows
     (row,) = proposal_rows(ledger)
     assert row["status"] == "rejected" and row["rejection_reason"]
 
@@ -118,7 +118,7 @@ def test_a_resubmission_replaces_the_row_instead_of_duplicating_it(ledger):
     record_proposal(ledger, _proposal(target_fraction=0.30), proposed_at=NOW)
     record_proposal(ledger, _proposal(target_fraction=0.40),
                     proposed_at=NOW + dt.timedelta(minutes=5))
-    from tbot.learning.model_proposed_books import proposal_rows
+    from tbot.shadow_learning.learning.model_proposed_books import proposal_rows
     rows = proposal_rows(ledger)
     assert len(rows) == 1
     (book,) = active_books(ledger)
@@ -130,17 +130,17 @@ def test_a_stored_active_row_that_no_longer_validates_is_excluded_on_read(ledger
     once `BOUNDS` tightens -- re-validated on read, not trusted from storage."""
     record_proposal(ledger, _proposal(target_fraction=0.50), proposed_at=NOW)
     assert len(active_books(ledger)) == 1
-    import tbot.learning.model_proposed_books as mod
+    import tbot.shadow_learning.learning.model_proposed_books as mod
     monkeypatch.setitem(mod.BOUNDS, "target_fraction", (0.25, 0.45))
     assert active_books(ledger) == ()
 
 
 def test_every_bound_matches_what_the_hand_authored_books_actually_explored():
-    """The bounds are measured from `tbot.research.lab.BOOKS`, not invented --
+    """The bounds are measured from `tbot.shadow_learning.research.lab.BOOKS`, not invented --
     a widened bound here must widen because a human changed the lab's own
     scope, never because this file alone decided to."""
-    from tbot.learning.model_proposed_books import BOUNDS
-    from tbot.research.lab import BOOKS
+    from tbot.shadow_learning.learning.model_proposed_books import BOUNDS
+    from tbot.shadow_learning.research.lab import BOOKS
 
     for field in ("dte_min", "dte_max", "max_cost_per_contract", "max_hold_hours",
                  "target_fraction"):

@@ -404,7 +404,7 @@ BOUNDS: dict[str, tuple[float, float]] = {
     #
     # The floor is load-bearing in a way R6 itself cannot see. All three
     # producers of a profit target set it from this same key -- `app.py:2124`,
-    # `app.py:2961` and `compute/signal_desk.py:287`, each
+    # `app.py:2961` and `shadow_learning/compute/signal_desk.py:287`, each
     # `friction * target_friction_multiple` -- so lowering the multiple lowers
     # the target and the threshold it is checked against **together**, and R6
     # goes on passing. Nothing is refused; the trade simply aims at less than
@@ -500,7 +500,7 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "drive_refire_min_move_change_when_chart_agrees": CHART_GATE_RANGES[
         "drive_refire_min_move_change_when_chart_agrees"],
     # MACD-RSI (18 Oct 2026): the operator's reversal rule on paper. Every dial is declared ONCE in
-    # `config.MACD_RSI_RANGES` and read by both doors (and by `compute.macd_rsi._PARAM_RANGES`,
+    # `config.MACD_RSI_RANGES` and read by both doors (and by `shadow_learning.compute.macd_rsi._PARAM_RANGES`,
     # which a test holds equal). The RSI lines cannot cross and neither is an "off" switch; the
     # window ends stay inside the 16:00 session; the cool-off is 0 (none) to 120 minutes; the
     # take-profit target is $20 to $40 a contract around the operator's $30 to $40; the minimum

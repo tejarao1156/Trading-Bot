@@ -124,7 +124,7 @@ def test_a_volatility_nobody_solved_is_handed_on_beside_a_guarded_vega():
     # passes because it matches nothing is the decoration this repo bans.
     covered = {
         f"{rel}:{line}": expr
-        for rel in ("app.py", "compute/signal_desk.py", "learning/shadow.py")
+        for rel in ("app.py", "shadow_learning/compute/signal_desk.py", "learning/shadow.py")
         for line, expr, guarded in _iv_beside_a_guarded_vega(SRC / rel)
         if guarded and "iv_known" in expr}
     # Four reflection/shadow consumers, the MACD/RSI strategy's own order meta (MACD-RSI), and
@@ -181,7 +181,7 @@ def test_the_reflection_record_carries_none_where_the_solve_refused():
     unsolved = _quote()
     solved = _quote(iv=0.4412, vega=0.2251, iv_known=True, vega_known=True)
 
-    for rel in ("app.py", "compute/signal_desk.py"):
+    for rel in ("app.py", "shadow_learning/compute/signal_desk.py"):
         path = SRC / rel
         tree = ast.parse(path.read_text())
         dicts = [n for n in ast.walk(tree) if isinstance(n, ast.Dict)

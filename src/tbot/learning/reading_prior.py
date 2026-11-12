@@ -62,12 +62,12 @@ import datetime as dt
 import sqlite3
 from dataclasses import dataclass, fields, replace
 
-from tbot.compute.signal_desk import LIVE_SIGNALS
 from tbot.learning.earned import MIN_INDEPENDENT
 from tbot.learning.evidence import _wilson_lower, _z_for
 from tbot.learning.learned_rate import TAG_ELIGIBILITY_KEY as ARMING_KEY
 from tbot.learning.shadow import independent_rows
 from tbot.market_calendar import is_trading_day
+from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS
 from tbot.storage.db import utcnow_iso, write_lock
 
 __all__ = [
@@ -114,7 +114,7 @@ def is_armed(config: dict | None) -> bool:
 def k_claims() -> int:
     """Parent claims this study may act on, counted from code -- never a
     copied constant. ``shock_*`` never proposes (it appends to the record but
-    builds no intent), so it is not in :data:`tbot.compute.signal_desk.
+    builds no intent), so it is not in :data:`tbot.shadow_learning.compute.signal_desk.
     LIVE_SIGNALS` and this study never evaluates it."""
     return len(LIVE_SIGNALS)
 
@@ -546,7 +546,7 @@ def evaluate(conn: sqlite3.Connection, *, tag: str, horizon_min: float,
     crossing, it looks twelve times, on a fixed schedule, and pays for all
     twelve up front in ``k_total`` however few of them have happened yet.
 
-    ``tag`` must be a parent from :data:`tbot.compute.signal_desk.
+    ``tag`` must be a parent from :data:`tbot.shadow_learning.compute.signal_desk.
     LIVE_SIGNALS`, never its ``_inverted`` mirror -- see this module's
     docstring and ``test_a_signal_and_its_mirror_were_counted_as_two_
     findings``. Ask :func:`latest_verdict` for the mirror's status instead.

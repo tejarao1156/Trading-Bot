@@ -6,7 +6,7 @@
 
 Read-only: it opens the daily file, the Databento tape, the recorded option books and the Webull bar
 files under ``--data-dir`` and writes NOTHING there; ``--out`` inside ``--data-dir`` is refused before
-anything is read. The default output is ``src/tbot/strategy_space/evidence/backtest.json`` (committed),
+anything is read. The default output is ``src/tbot/shadow_learning/strategy_space/evidence/backtest.json`` (committed),
 written atomically. No network, no model, no order, no ledger.
 
 Two tiers, never pooled: basis points on TSLA's price (the underlying tier, the full history) and dollars
@@ -35,9 +35,9 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
-from tbot.strategy_space import backtest as bt  # noqa: E402
+from tbot.shadow_learning.strategy_space import backtest as bt  # noqa: E402
 
-DEFAULT_OUT = REPO / "src" / "tbot" / "strategy_space" / "evidence" / "backtest.json"
+DEFAULT_OUT = REPO / "src" / "tbot" / "shadow_learning" / "strategy_space" / "evidence" / "backtest.json"
 REFUSED_EXIT = 2
 UNUSABLE_EXIT = 3
 

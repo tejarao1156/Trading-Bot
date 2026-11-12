@@ -41,15 +41,15 @@ import sqlite3
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from tbot.compute.opening_drive import (
+from tbot.config import load_config
+from tbot.data.bars import Bar, BarSeries
+from tbot.market_calendar import ET, session_for
+from tbot.shadow_learning.compute.opening_drive import (
     ChartInput,
     OpeningDriveLog,
     chart_agreement,
     read_drive,
 )
-from tbot.config import load_config
-from tbot.data.bars import Bar, BarSeries
-from tbot.market_calendar import ET, session_for
 from tests.chart_gate_replay import BOOK_SESSIONS, five_minute_series, load_minutes
 from tests.legacy_drive_trigger import LEGACY_DRIVE_TRIGGER
 

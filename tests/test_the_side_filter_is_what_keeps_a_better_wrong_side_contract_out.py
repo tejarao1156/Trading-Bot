@@ -1,8 +1,8 @@
 """The signal desk's side filter, tested where it is the only thing that bites.
 
-`tbot.compute.signal_desk._best_intent` ranks only the side a reading
+`tbot.shadow_learning.compute.signal_desk._best_intent` ranks only the side a reading
 expresses: `side_rows = [r for r in rows if r.right == want]`. The module
-docstring says why -- `tbot.research.lab.StrategyLab` measured on 2026-09-08
+docstring says why -- `tbot.shadow_learning.research.lab.StrategyLab` measured on 2026-09-08
 that without it "a book and its own mirror both held calls AND puts, and the
 pair -- the thing that makes an inverted book interpretable -- measured
 nothing."
@@ -46,11 +46,11 @@ from test_strategy_lab import _quote
 from tbot.compute.decision import rank_contracts
 from tbot.compute.marketview import build_view
 from tbot.compute.regime import Extension, Momentum
-from tbot.compute.signal_desk import propose_signal_desk
 from tbot.config import load_config
 from tbot.data.chain import ChainSnapshot
 from tbot.ops.health import Level
-from tbot.research.lab_signals import reading_for
+from tbot.shadow_learning.compute.signal_desk import propose_signal_desk
+from tbot.shadow_learning.research.lab_signals import reading_for
 
 NOW = dt.datetime(2026, 9, 8, 14, 30, tzinfo=dt.UTC)      # 10:30 ET, a full session
 EXPIRY = dt.date(2026, 9, 18)

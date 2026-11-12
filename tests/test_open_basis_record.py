@@ -25,7 +25,6 @@ from types import SimpleNamespace
 import pytest
 
 from tbot.app import _BarStage, _opening_drive_intents
-from tbot.compute.opening_drive import OpeningDriveLog, official_open_price, read_drive
 from tbot.config import load_config
 from tbot.data.bars import Bar, BarSeries
 from tbot.data.webull_quotes import (
@@ -40,6 +39,11 @@ from tbot.data.webull_quotes import (
 from tbot.engine import CycleResult
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import Level, SourceRegistry
+from tbot.shadow_learning.compute.opening_drive import (
+    OpeningDriveLog,
+    official_open_price,
+    read_drive,
+)
 from tests.legacy_chart_gate import (
     legacy_no_chart_gate,  # noqa: F401  (the drive reads no chart in this fixture)
 )
@@ -388,7 +392,7 @@ def test_the_drive_docstring_called_the_bar_open_the_opening_print():
     the opening print. The recorded data refutes it (4 sessions of 4); a docstring
     that says so tells the next reader to trust a basis the repository has
     measured as wrong by up to 65% of the trigger."""
-    from tbot.compute import opening_drive
+    from tbot.shadow_learning.compute import opening_drive
 
     doc = (official_open_price.__doc__ or "").lower()
     assert "auction" not in doc, "the docstring still calls the bar open the auction print"

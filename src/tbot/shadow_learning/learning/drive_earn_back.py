@@ -26,7 +26,7 @@ build if that ever changes).
 
 **What this module does, and does not, do.** `maybe_run_nightly` is a once-a-trading-day,
 AFTER-the-close caller of `compute_eligibility` for `opening_drive` -- mirroring
-`tbot.learning.shadow_auto_promotion.maybe_run_nightly`'s own gate pattern exactly (own state
+`tbot.shadow_learning.learning.shadow_auto_promotion.maybe_run_nightly`'s own gate pattern exactly (own state
 file, same atomic-write idiom; a fifth copy of this project's own "once a day" gate idiom
 rather than an import of any of the first four, for the same reason
 `shadow_auto_promotion`'s own module docstring already gives for not importing
@@ -63,10 +63,10 @@ log = logging.getLogger("tbot")
 
 STRATEGY = "opening_drive"
 """The literal shadow-record signal key / `STRATEGY_TAGS` key -- not imported from
-`tbot.compute.opening_drive`, the same choice `tier_promotion.STRATEGY_TAGS`'s own comment
+`tbot.shadow_learning.compute.opening_drive`, the same choice `tier_promotion.STRATEGY_TAGS`'s own comment
 already explains: a one-word literal identical to the dict key, and importing the proposer
 module here would be the heavier, not the safer, choice -- and it keeps this module clear of
-`tbot.compute.opening_drive`, which the live-desk test below checks for directly."""
+`tbot.shadow_learning.compute.opening_drive`, which the live-desk test below checks for directly."""
 
 NIGHTLY_STATE_FILENAME = "drive_earn_back_nightly.json"
 """Lives beside `shadow_auto_promotion_nightly.json` in `config['data_dir']`."""

@@ -787,7 +787,7 @@ CREATE INDEX IF NOT EXISTS ix_shadow_arm_session_arm
 -- found anywhere else in this repository (checked: `git log --all -S` for "VRP", "33
 -- sessions", "8 structures" and "volatility risk premium" across every branch matches only
 -- the audit document itself and the status file copied from it -- no commit, module, test or
--- research note ever built or ran it). `tbot.research.vrp_shadow` states this plainly and
+-- research note ever built or ran it). `tbot.shadow_learning.research.vrp_shadow` states this plainly and
 -- reconstructs eight STANDARD short-premium structures by name rather than inventing a
 -- replica of an unfound original; see that module's own docstring for exactly which eight and
 -- why. NOT CLAIMED: any edge -- the prior study (as described) found 0 of 8 worked, and this
@@ -823,7 +823,7 @@ CREATE INDEX IF NOT EXISTS ix_shadow_arm_session_arm
 --
 -- WRITE-ONLY INFRASTRUCTURE as of 8 Nov 2026: nothing reads this table into any decision, and
 -- nothing it computes can ever build an `OrderIntent` or reach a real or paper order --
--- `tbot.research.vrp_shadow` imports no part of `tbot.engine`/`tbot.risk`/`tbot.broker`/
+-- `tbot.shadow_learning.research.vrp_shadow` imports no part of `tbot.engine`/`tbot.risk`/`tbot.broker`/
 -- `tbot.capital`/`tbot.money`/`tbot.app`/any proposer, enforced by
 -- `tests/test_vrp_shadow_cannot_reach_the_live_desk.py`. Local disk only, like every sibling
 -- table above it; not on the Postgres mirror list.
@@ -1495,9 +1495,9 @@ CREATE TABLE IF NOT EXISTS premarket_volume_flag (
 );
 
 -- A model-proposed Strategy Lab book (CLAUDE.md section 3, the shadow-only override:
--- see tbot.learning.model_proposed_books). The model never writes a price, a size or a
+-- see tbot.shadow_learning.learning.model_proposed_books). The model never writes a price, a size or a
 -- fill -- only these declarative fields, the same ones a hand-authored BookSpec in
--- tbot.research.lab carries. `gates` is always a name tbot.research.lab_gates.PROFILES
+-- tbot.shadow_learning.research.lab carries. `gates` is always a name tbot.shadow_learning.research.lab_gates.PROFILES
 -- knows, so NEVER_LOOSENED applies to every row here exactly as it does to the 24
 -- hand-authored books; a row whose `gates`/`signal`/numeric fields fail validation is
 -- stored with status='rejected' and a reason, never silently dropped or clamped into
@@ -1605,7 +1605,7 @@ CREATE INDEX IF NOT EXISTS ix_strategy_parameter_candidate_grading
 
 -- The audit trail of the ONE mechanism in this codebase that may write a live settings row
 -- with no human approval step first (CLAUDE.md section 5, SHADOW-AUTO-PROMOTE, 9 Nov 2026,
--- see tbot.learning.shadow_auto_promotion). A SIBLING of strategy_parameter_proposal and
+-- see tbot.shadow_learning.learning.shadow_auto_promotion). A SIBLING of strategy_parameter_proposal and
 -- strategy_parameter_candidate, never a column on either -- this table only grows when a
 -- write actually happens; a day with nothing eligible writes NO row here, which is itself
 -- the complete, honest answer to "what changed today", not a gap to fill with a negative
@@ -1621,7 +1621,7 @@ CREATE INDEX IF NOT EXISTS ix_strategy_parameter_candidate_grading
 -- settings row it describes was written to Postgres by a completely different path
 -- (tbot.storage.config_sync.apply_tuned_row, the SAME path `config_sync --set` itself uses).
 -- The UNIQUE index is a second, structural backstop for the idempotency
--- tbot.learning.shadow_auto_promotion._already_applied already checks before writing: the
+-- tbot.shadow_learning.learning.shadow_auto_promotion._already_applied already checks before writing: the
 -- exact same (strategy, key, new_value) can never be recorded twice.
 CREATE TABLE IF NOT EXISTS strategy_parameter_auto_promotion (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,

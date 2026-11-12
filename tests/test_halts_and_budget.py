@@ -209,8 +209,8 @@ def _one_ordinary_stop_fraction(cfg: dict) -> float:
     of it, whichever a given path uses -- and ``ExitRules.stop_fraction`` is
     how much of that a stop gives up.
     """
-    from tbot.compute.opening_drive import lab_budget
     from tbot.risk.exits import ExitRules
+    from tbot.shadow_learning.compute.opening_drive import lab_budget
 
     desk = min(float(cfg["capital"]) * float(cfg["max_position_fraction"]),
                float(cfg.get("max_cost_per_contract", 1e9)))

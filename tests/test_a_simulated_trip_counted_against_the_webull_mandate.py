@@ -473,7 +473,7 @@ def test_the_lab_lost_its_own_simulated_fills(ledger):  # noqa: F811
     # with the simulator's own venue.
     from tbot.broker.simulator import SimulatedBroker
     from tbot.research import intraday_exit_replay as replay_mod
-    from tbot.research.lab import BookSpec, LabBook
+    from tbot.shadow_learning.research.lab import BookSpec, LabBook
 
     simulator = SimulatedBroker().venue
     lab_book = LabBook.build(BookSpec(

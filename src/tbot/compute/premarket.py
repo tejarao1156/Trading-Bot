@@ -31,10 +31,10 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from tbot.compute.opening_drive import official_open_price
 from tbot.data.bars import BarSeries
 from tbot.data.quote import ExtendedQuote, _extended_window
 from tbot.market_calendar import ET, Session, session_for
+from tbot.shadow_learning.compute.opening_drive import official_open_price
 
 __all__ = [
     "CALL_WINDOW_MIN",

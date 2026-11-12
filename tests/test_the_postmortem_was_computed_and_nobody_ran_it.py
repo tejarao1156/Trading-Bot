@@ -523,7 +523,7 @@ def test_nothing_that_trades_can_reach_the_stage():
     module of the decision path imports it or reads its table."""
     for path in SRC.rglob("*.py"):
         rel = str(path.relative_to(SRC))
-        if not rel.startswith(("engine.py", "risk", "paper_trading/risk", "compute", "paper_trading/compute", "agents", "broker", "data",
+        if not rel.startswith(("engine.py", "risk", "paper_trading/risk", "compute", "shadow_learning/compute", "paper_trading/compute", "agents", "broker", "data",
                                "learning/loop.py")):
             continue
         text = path.read_text()

@@ -12,8 +12,8 @@ tests.
 Three pieces, in the order a caller uses them:
 
 1. :data:`ALL_PATHS` -- every ``carried_by`` string a producer can stamp,
-   **computed from the producers** (:data:`tbot.compute.signal_desk.
-   LIVE_SIGNALS`, :data:`tbot.compute.opening_drive.STRATEGY`,
+   **computed from the producers** (:data:`tbot.shadow_learning.compute.signal_desk.
+   LIVE_SIGNALS`, :data:`tbot.shadow_learning.compute.opening_drive.STRATEGY`,
    :data:`tbot.compute.conviction.INSTRUMENT_READ_BY` and what
    :func:`tbot.compute.conviction.combine_paths` can actually return), never
    typed out by hand. A hand-typed list is exactly the kind of thing that
@@ -77,10 +77,7 @@ from typing import Any
 from tbot.compute import contract_selection as _contract_selection_mod
 from tbot.compute import conviction as _conviction_mod
 from tbot.compute import decision as _decision_mod
-from tbot.compute import opening_drive as _opening_drive_mod
-from tbot.compute import signal_desk as _signal_desk_mod
 from tbot.compute.conviction import INSTRUMENT_READ_BY, EvidencePath, combine_paths
-from tbot.compute.signal_desk import LIVE_SIGNALS, SIGNAL_CONFIG_KEYS
 from tbot.compute.timeto import market_date
 from tbot.learning import reading_prior as _reading_prior
 from tbot.learning.calibration import (
@@ -90,8 +87,11 @@ from tbot.learning.calibration import (
 )
 from tbot.learning.reflection import Reflection
 from tbot.research.readiness import Readiness, assess_readiness
+from tbot.shadow_learning.compute import opening_drive as _opening_drive_mod
+from tbot.shadow_learning.compute import signal_desk as _signal_desk_mod
+from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS, SIGNAL_CONFIG_KEYS
+from tbot.shadow_learning.strategy_space import live as _strategy_space_live
 from tbot.storage.db import write_lock
-from tbot.strategy_space import live as _strategy_space_live
 
 __all__ = [
     "ALL_PATHS",
@@ -111,12 +111,12 @@ __all__ = [
 
 OPENING_DRIVE: str = _opening_drive_mod.STRATEGY
 """The drive's own path name, read from `opening_drive.py` rather than
-retyped: `compute/opening_drive.py:194` is the one place it is declared, and a
+retyped: `shadow_learning/compute/opening_drive.py:194` is the one place it is declared, and a
 second literal here is a second place for the two to drift apart."""
 
 STRATEGY_SPACE: str = _strategy_space_live.STRATEGY
 """The strategy space's own path name (STRATEGY-SPACE, 3 Nov 2026), read from
-`strategy_space/live.py` -- the producer that stamps it into every intent's
+`shadow_learning/strategy_space/live.py` -- the producer that stamps it into every intent's
 `carried_by` -- rather than retyped, for the drive's reason above. Without it
 here `path_of` read a strategy-space fill as an unstamped signal (`None`), and
 the promotion gate could neither grade nor admit the path."""
@@ -337,7 +337,7 @@ def _strategy_modules() -> tuple[Any, ...]:
 
     Exactly RM-B's read-only dependencies that are actual STRATEGY code:
     `opening_drive.py` and `signal_desk.py` (what fires), `conviction.py` and
-    `decision.py` (how the fired reading is scored), and `strategy_space/live.py` (the strategy
+    `decision.py` (how the fired reading is scored), and `shadow_learning/strategy_space/live.py` (the strategy
     space's gate numbers and the order it builds; STRATEGY-SPACE, 3 Nov 2026). `calibration.py`,
     `reflection.py`, `loop.py` and `readiness.py` are read for their DATA, not
     scanned here -- none of them decides what a path does with a config key,

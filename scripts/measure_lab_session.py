@@ -47,7 +47,7 @@ from tbot.compute.marketview import build_view
 from tbot.config import load_config
 from tbot.data.chain import parse_cboe
 from tbot.market_calendar import ET, session_for
-from tbot.research.lab import BOOKS, StrategyLab
+from tbot.shadow_learning.research.lab import BOOKS, StrategyLab
 
 
 def _fetch(path: Path) -> bytes:

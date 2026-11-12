@@ -111,7 +111,7 @@ def _propose(quotes: list[OptionQuote], *, clusters=None, horizon: float | None 
     about -- the daily-bar vendor returned nothing, `realised_vol` is None, and
     every `VolReading` is UNKNOWN at a neutral `buyer_factor` of 1.0.
 
-    The live signal desk (`tbot.compute.signal_desk`) is switched off here.
+    The live signal desk (`tbot.shadow_learning.compute.signal_desk`) is switched off here.
     These tests are about the news path's own contract selection and
     ordering, on a fixture whose chart also reads a clear direction -- so on
     the live default the desk's own `conviction` signal reads the identical

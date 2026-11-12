@@ -12,7 +12,7 @@ the modules' own unit tests:
   at its $0.20 default forever (learning-core#12). This is the WRITE half of
   compute-price#9; the READ half -- wiring a measured `model_error_abs` back
   into live repricing at the proposer call sites in `app.py`,
-  `compute.signal_desk` and `research.lab` -- is a separate, larger change to
+  `shadow_learning.compute.signal_desk` and `shadow_learning.research.lab` -- is a separate, larger change to
   files this fix group does not own, and these tests do not claim it is done.
 * `settle` was never given the cycle's capability level, so
   `Reflection.impaired` could only ever see the level a decision was ENTERED

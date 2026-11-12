@@ -499,7 +499,7 @@ def stage_rich_lifted(ranked, *, price_of, vols, band: float, quantity: int,
                       top_n: int) -> RichLiftedBatch:
     """Price the top ``top_n`` of ``ranked`` the way the drive would, and say what was left out.
 
-    ``ranked`` is :func:`tbot.compute.opening_drive.rank_like_the_drive` over
+    ``ranked`` is :func:`tbot.shadow_learning.compute.opening_drive.rank_like_the_drive` over
     ``DriveFunnel.rich_alone``. ``price_of(quote)`` is the drive's own final pricing step
     (``reprice`` then ``entry_limit`` under the drive's budget) and returns its ``EntryLimit``
     or ``None``; a contract it prices ``None`` is one the drive would have refused, so it is
@@ -901,7 +901,7 @@ def build_arm_batch(result, *, limits: dict, vols, band: float, quantity: int,
                     fire_move: float | None, spot: float | None,
                     spot_source: str | None, confidence: float | None,
                     drive_occ: str | None) -> ArmBatch:
-    """Turn :func:`tbot.compute.opening_drive.arm_picks`'s result into one batch. Pure.
+    """Turn :func:`tbot.shadow_learning.compute.opening_drive.arm_picks`'s result into one batch. Pure.
 
     ``limits`` maps an OCC symbol to the ``EntryLimit`` the drive's own pricing returned for it
     (basis and shift travel with the row: a modelled limit is never quoted as a recorded one).

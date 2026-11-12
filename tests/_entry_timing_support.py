@@ -16,7 +16,7 @@ from pathlib import Path
 
 from tbot.market_calendar import ET
 from tbot.research import cost_alternatives as ca
-from tbot.research import entry_arms as ea
+from tbot.shadow_learning.research import entry_arms as ea
 from tests._entry_arms_support import DAY, OPEN_PX, SOURCE, at, config, minutes
 
 __all__ = ["DAY", "OPEN_PX", "SOURCE", "BarSpec", "ChainWorld", "Spec", "at", "bars_from_closes",

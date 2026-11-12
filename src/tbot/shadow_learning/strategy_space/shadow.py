@@ -75,7 +75,7 @@ from tbot.risk.exits import (
 )
 from tbot.risk.loser_cut import PeakState, fresh_state
 from tbot.risk.loser_cut import observe as observe_peak
-from tbot.strategy_space.types import SIDES, Fire, ShadowTrade
+from tbot.shadow_learning.strategy_space.types import SIDES, Fire, ShadowTrade
 
 log = logging.getLogger(__name__)
 

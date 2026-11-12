@@ -183,8 +183,6 @@ from tbot.compute.contract_selection import (
     select_contract,
 )
 from tbot.compute.indicators import ema, macd, rsi
-from tbot.compute.macd_rsi import ADX_PERIOD
-from tbot.compute.macd_rsi import adx as _adx
 from tbot.compute.regime import MAX_MISSED_BARS, MIN_BARS
 from tbot.compute.volatility import VolReading
 from tbot.config import CHART_GATE_MODES, CHART_GATE_RANGES, DEFAULTS, PROD
@@ -192,6 +190,8 @@ from tbot.data.bars import BarSeries
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.market_calendar import ET, Session, session_for
 from tbot.risk.rules import passes_liquidity
+from tbot.shadow_learning.compute.macd_rsi import ADX_PERIOD
+from tbot.shadow_learning.compute.macd_rsi import adx as _adx
 
 log = logging.getLogger(__name__)
 

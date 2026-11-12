@@ -406,7 +406,7 @@ def _keys_named_outside_config() -> set[str]:
     precisely so that nothing reads them. Counting those mentions as readers
     would let a key be marked wired by forbidding it, which is exactly backwards.
 
-    ``research/lab_gates.py`` is skipped on exactly that precedent. Its
+    ``shadow_learning/research/lab_gates.py`` is skipped on exactly that precedent. Its
     ``NEVER_LOOSENED`` is a prohibition list -- the keys a Strategy Lab gate
     profile may never set, the fee schedule and the fill model among them --
     and counting a key as wired because a test asserts nothing may touch it is

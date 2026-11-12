@@ -1,6 +1,6 @@
 """The MACD/RSI per-bar table (``macd_rsi_bar``): writer, grader and reader.
 
-``tbot.storage.macd_rsi`` is the strategy's per-bar record. The cycle writes what the rule read on each
+``tbot.shadow_learning.storage.macd_rsi`` is the strategy's per-bar record. The cycle writes what the rule read on each
 closed five-minute bar and how far the signal got; later cycles grade each signal at 30 and 60 minutes;
 the dashboard reads the day back. Nothing here decides a trade, but the page a human reads to judge the
 strategy is built from these rows, so a row that was overwritten, graded twice, stamped in the wrong
@@ -20,9 +20,8 @@ import math
 import pytest
 
 from tbot.market_calendar import ET
-from tbot.storage import macd_rsi as store
-from tbot.storage.db import connect, migrate
-from tbot.storage.macd_rsi import (
+from tbot.shadow_learning.storage import macd_rsi as store
+from tbot.shadow_learning.storage.macd_rsi import (
     GRADE_HORIZONS_MIN,
     read_day,
     record_bar,
@@ -31,6 +30,7 @@ from tbot.storage.macd_rsi import (
     set_underlying_grade,
     ungraded_signals,
 )
+from tbot.storage.db import connect, migrate
 
 DAY = dt.date(2026, 10, 16)
 BAR = dt.datetime(2026, 10, 16, 10, 5, tzinfo=ET)

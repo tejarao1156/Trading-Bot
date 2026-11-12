@@ -25,8 +25,8 @@ from _premarket_support import (
 )
 
 from tbot.compute import premarket as pm
-from tbot.compute.opening_drive import official_open_price
 from tbot.market_calendar import session_for
+from tbot.shadow_learning.compute.opening_drive import official_open_price
 from tbot.storage import premarket_call as store
 
 

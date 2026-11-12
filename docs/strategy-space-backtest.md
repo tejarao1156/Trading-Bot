@@ -1,7 +1,8 @@
 # Strategy-space backtest (STRATEGY-SPACE, group G2)
 
 This tool measures the 18 adapted signals on the data this repository owns.
-It writes one file: `src/tbot/strategy_space/evidence/backtest.json`.
+It writes one file: `src/tbot/shadow_learning/strategy_space/evidence/backtest.json`
+(the package moved under `tbot.shadow_learning` on 12 Nov 2026, segregation Group G).
 The gate (`evidence.gate`) reads that file. The Strategies page shows what the gate decides.
 
 **No edge is claimed.** These are textbook rules. The tool answers one question per
@@ -31,7 +32,7 @@ Pre-registration: `docs/strategy-space.md` sections 4, 5, 13 and 14.2.
 | Option | Meaning |
 |---|---|
 | `--data-dir DIR` | The bot's data directory. Required. Opened read-only. |
-| `--out PATH` | Where to write. Default `src/tbot/strategy_space/evidence/backtest.json`. |
+| `--out PATH` | Where to write. Default `src/tbot/shadow_learning/strategy_space/evidence/backtest.json`. |
 | `--float-in-force N` | Size the budget from this float, as the live selector does (paper: 5000, which is $1,500). N must be a positive, finite number. |
 | `--declared-capital` | Size the budget from the declared capital alone ($400). Cannot be combined with `--float-in-force`. |
 

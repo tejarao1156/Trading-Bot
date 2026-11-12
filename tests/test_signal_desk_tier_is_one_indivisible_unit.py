@@ -15,12 +15,12 @@ import datetime as dt
 import pytest
 
 from tbot.broker.simulator import SimulatedBroker
-from tbot.compute.signal_desk import LIVE_SIGNALS
 from tbot.config import DEFAULTS, load_config
 from tbot.engine import Engine
 from tbot.learning.tier_promotion import STRATEGY_MODE_KEYS, promoted_strategies, strategy_group_of
 from tbot.market_calendar import ET
 from tbot.risk.order import Leg, OrderIntent, Side
+from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS
 from tests.test_risk_rules import quote
 
 NOW = dt.datetime(2026, 9, 3, 11, 0, tzinfo=ET)

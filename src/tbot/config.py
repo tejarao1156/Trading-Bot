@@ -1218,7 +1218,7 @@ DEFAULTS: dict[str, Any] = {
     "consecutive_loss_days": 2,
     # --- the opening drive (F23), a lab strategy ---
     # Every number here is a policy, not a measurement, and the module docstring
-    # in compute/opening_drive.py says what the measurements actually were: an
+    # in shadow_learning/compute/opening_drive.py says what the measurements actually were: an
     # independent review of opening-range breakout on TSLA over 60 sessions gave
     # n=57, a 56.1% hit rate and t=1.58, with an unconditional long from the
     # same entry returning +0.231% -- so most of the apparent effect is drift.
@@ -1542,7 +1542,7 @@ DEFAULTS: dict[str, Any] = {
     # buy"): the measured replay said the veto proposed 36% to 51% fewer entries, refused 70% of
     # the readable ones and passed the entries that did worse. A decision, not a finding. The one
     # row back is `chart_gate_mode` veto. `chart_gate_enabled` stays the master switch: False is
-    # `off` whatever this says (`tbot.compute.opening_drive.chart_gate_mode` is the one reader).
+    # `off` whatever this says (`tbot.shadow_learning.compute.opening_drive.chart_gate_mode` is the one reader).
     # A prod profile keeps `veto` here (`CHART_GATE_PINNED`) and is `off` through the switch.
     "chart_gate_mode": "record",
     # The pre-registered numbers, not fitted to anything (bounds: `CHART_GATE_RANGES`).
@@ -1624,7 +1624,7 @@ DEFAULTS: dict[str, Any] = {
     # price paid. ON on paper, pinned OFF on prod; the way back is this row set false.
     "macd_rsi_indicator_exit_enabled": True,
     # The rule's six dials (bounds: `MACD_RSI_RANGES`, read by both doors and by
-    # `compute.macd_rsi._PARAM_RANGES`, which a test holds equal). 30 / 70 are the textbook
+    # `shadow_learning.compute.macd_rsi._PARAM_RANGES`, which a test holds equal). 30 / 70 are the textbook
     # RSI lines the operator's "lowest" / "top" were read as; 50 is the centre line the exit
     # watches for (a PUT lot uses 100 minus it); ADX under 20 is the textbook "no trend" line
     # the operator's "detect when flat and ignore" was read as. None was fitted to a trade.
@@ -1868,8 +1868,8 @@ DEFAULTS: dict[str, Any] = {
     "macd_rsi_qqq_adx_flat": 0.0,
     "macd_rsi_qqq_first_signal_min": 0.0,
     "macd_rsi_qqq_last_signal_min": 0.0,
-    # --- the live signal desk (tbot.compute.signal_desk) ---
-    # `tbot.research.lab_signals` has six direction generators -- conviction,
+    # --- the live signal desk (tbot.shadow_learning.compute.signal_desk) ---
+    # `tbot.shadow_learning.research.lab_signals` has six direction generators -- conviction,
     # momentum, mean_reversion, macd_cross, negative_gamma, clock -- and until
     # this existed they had only ever run inside the offline Strategy Lab. The
     # opening drive is this bot's only live strategy, nine trades ever, and
@@ -2369,7 +2369,7 @@ DEFAULTS: dict[str, Any] = {
     "shadow_auto_promotion_enabled": True,
     # --- opening_drive earn-back (DRIVE-EARN-BACK, 11 Nov 2026) --- CLAUDE.md section 5.
     # `opening_drive` has been locked out of real trading since 29 Oct 2026 (32% win rate).
-    # `tbot.learning.drive_earn_back` makes its readiness visible every night (reusing
+    # `tbot.shadow_learning.learning.drive_earn_back` makes its readiness visible every night (reusing
     # `tier_promotion.compute_eligibility`'s own 30-trade/5-day/80%-win bar, never a new one)
     # but writes nothing that can change what the bot does -- not a settings row, not an
     # order. THIS key is the one and only thing that can ever let `_opening_drive_intents`
@@ -2793,7 +2793,7 @@ default one day does."""
 CHART_GATE_MODES: tuple[str, ...] = ("off", "record", "veto")
 """What ``chart_gate_mode`` may hold, from ANY source (CHART-GATE, 14 Oct 2026). Declared once:
 the settings table's format check, the environment's meaningless-value check and the reader
-(``tbot.compute.opening_drive.chart_gate_mode``) all read it. ``off`` reads no chart; ``record``
+(``tbot.shadow_learning.compute.opening_drive.chart_gate_mode``) all read it. ``off`` reads no chart; ``record``
 reads it and records the verdict and refuses nothing; ``veto`` refuses on a vetoed or unreadable
 chart. Ordered by strictness: a prod profile holds the key at the strictest."""
 
@@ -2863,7 +2863,7 @@ MACD_RSI_RANGES: dict[str, tuple[float, float]] = {
 Declared once, here, and read by both doors exactly as :data:`CHART_GATE_RANGES` is:
 ``config_table.BOUNDS`` (a shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` line). The
 six dials (everything but the cool-off) are the SAME numbers as
-``tbot.compute.macd_rsi._PARAM_RANGES``, the reader's own lock, and a test holds the two equal
+``tbot.shadow_learning.compute.macd_rsi._PARAM_RANGES``, the reader's own lock, and a test holds the two equal
 (the take-profit target joins them once that module reads it).
 The RSI lines cannot cross (a low of at most 45 against a high of at least 55) and neither end
 is an "off" switch: a low of 0 or a high of 100 would make the signal unreachable, and
@@ -3019,7 +3019,7 @@ names them so :mod:`tbot.storage.config_sync` leaves them. The one row that stop
 STRATEGY_SPACE_MODES: tuple[str, ...] = ("act", "shadow")
 """What ``strategy_space_mode`` may hold, from ANY source (STRATEGY-SPACE, 3 Nov 2026). Declared
 once: the settings table's format check, the environment's meaningless-value check and the one
-reader (``tbot.strategy_space.live.settings_from_config``) all read it. ``act`` places the orders;
+reader (``tbot.shadow_learning.strategy_space.live.settings_from_config``) all read it. ``act`` places the orders;
 ``shadow`` evaluates and shadow-tracks every signal and never orders. The values are exact
 lower-case words, and a reader that finds anything else runs ``shadow``."""
 
@@ -3041,7 +3041,7 @@ STRATEGY_SPACE_RANGES: dict[str, tuple[float, float]] = {
 
 Declared once, here, and read by both doors exactly as :data:`MACD_RSI_RANGES` is:
 ``config_table.BOUNDS`` (a shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` line); the
-reader's own lock (``tbot.strategy_space.live``) holds the same numbers, and a test holds the two
+reader's own lock (``tbot.shadow_learning.strategy_space.live``) holds the same numbers, and a test holds the two
 equal. The sample floor cannot go below 30 (CLAUDE.md section 5); the bound ``z`` runs from the
 one-sided 5% line (1.64) to 4.0; the fold fraction from a bare majority (0.5) to all folds (1.0).
 
@@ -3245,7 +3245,7 @@ Shadow auto-promotion is the paper account's own decision (the operator's, 9 Nov
 the ONE mechanism in this codebase that may write a live settings row with no human approval
 step -- at a 5-trade floor far noisier than this file's usual bars. A prod profile, or any
 real-money venue's credentials, runs it OFF at every door (a ``TBOT_*`` line, a settings row
-and the boot's own path), and OFF means :func:`tbot.learning.shadow_auto_promotion.
+and the boot's own path), and OFF means :func:`tbot.shadow_learning.learning.shadow_auto_promotion.
 maybe_run_nightly` returns ``None`` without touching the database at all. A separate dict
 from :data:`PROD_PINNED` on purpose, as :data:`MACD_RSI_PINNED` is: that one is held to an
 exact equality by ``test_the_prod_pins_and_floors_come_from_the_documented_rollback``.
@@ -3487,7 +3487,7 @@ ZERO_MEANS_TSLA_DIAL: frozenset[str] = frozenset(
 """Float keys whose default 0.0 is a sentinel, not a cost (MACD-RSI pages, 19 Oct 2026).
 
 The twelve SPY/QQQ per-symbol dials: 0.0 means "use TSLA's ``macd_rsi_<dial>``"
-(:func:`tbot.compute.macd_rsi_watch.profile_for` skips a zero or non-finite value).
+(:func:`tbot.shadow_learning.compute.macd_rsi_watch.profile_for` skips a zero or non-finite value).
 So the NaN fallback to the default here gives TSLA's dial, never a value assumed
 free, and these keys are not in :data:`NAN_REFUSED_DOWNSTREAM`. The zero-cost guard
 accepts a zero default only from that set or this one, and a test proves this

@@ -39,14 +39,14 @@ import tbot.app as app_module
 from tbot.app import _make_proposer, build
 from tbot.compute.freshmark import Mark
 from tbot.compute.marketview import MarketView
-from tbot.compute.opening_drive import STRATEGY as OPENING_DRIVE
-from tbot.compute.opening_drive import select_contract
 from tbot.data.bars import Bar, BarSeries
 from tbot.data.chain import OptionQuote
 from tbot.engine import CycleResult
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import Level
 from tbot.risk.portfolio import Portfolio
+from tbot.shadow_learning.compute.opening_drive import STRATEGY as OPENING_DRIVE
+from tbot.shadow_learning.compute.opening_drive import select_contract
 from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.legacy_cost_gate import LEGACY_COST_GATE
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
@@ -313,7 +313,7 @@ def test_a_refusal_diagnosis_changed_which_contract_it_named(
             continue          # refused later (e.g. above fair value), not here
         assert len(named) == 1, errors
         if expected is None:
-            from tbot.compute.opening_drive import (
+            from tbot.shadow_learning.compute.opening_drive import (
                 drive_budget,
                 read_drive,
             )
@@ -503,8 +503,8 @@ def test_a_refusal_diagnosis_changed_which_contract_it_named_over_many_books(
     the app, so this fails the build when the two drift apart."""
     from types import SimpleNamespace
 
-    from tbot.compute.opening_drive import drive_budget
     from tbot.config import load_config
+    from tbot.shadow_learning.compute.opening_drive import drive_budget
     from tests.test_opening_drive import DAY, _reading
 
     config = load_config({})

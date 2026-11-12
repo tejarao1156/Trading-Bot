@@ -15,8 +15,8 @@ import threading
 import pytest
 
 from tbot.market_calendar import ET
-from tbot.strategy_space import log as ssl
-from tbot.strategy_space.types import Fire
+from tbot.shadow_learning.strategy_space import log as ssl
+from tbot.shadow_learning.strategy_space.types import Fire
 
 DAY = dt.date(2026, 11, 3)
 NEXT_DAY = dt.date(2026, 11, 4)

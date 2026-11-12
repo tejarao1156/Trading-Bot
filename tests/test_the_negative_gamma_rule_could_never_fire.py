@@ -33,7 +33,7 @@ import tbot.compute.gex as gex
 from tbot.compute.gex import GammaRegime
 from tbot.compute.marketview import build_view
 from tbot.compute.regime import Extension, Momentum
-from tbot.research.lab_signals import SIGNALS, momentum, negative_gamma, reading_for
+from tbot.shadow_learning.research.lab_signals import SIGNALS, momentum, negative_gamma, reading_for
 
 STRETCHED_UP = dict(momentum=Momentum.RISING, extension=Extension.OVERBOUGHT, rsi=82)
 STRETCHED_DOWN = dict(momentum=Momentum.FALLING, extension=Extension.OVERSOLD, rsi=18)

@@ -1,5 +1,5 @@
 """A model-sourced ``long_term`` proposal must never auto-apply, exactly like a measured
-one -- the exclusion lives in ``tbot.learning.shadow_auto_promotion`` and does not know or
+one -- the exclusion lives in ``tbot.shadow_learning.learning.shadow_auto_promotion`` and does not know or
 care where a proposal's value came from (CLAUDE.md section 5, MODEL-SOURCED-NUDGE, 9 Nov
 2026).
 
@@ -15,8 +15,8 @@ import datetime as dt
 import pytest
 
 from tbot.learning import model_proposed_nudges as mpn
-from tbot.learning import shadow_auto_promotion as sap
 from tbot.market_calendar import ET
+from tbot.shadow_learning.learning import shadow_auto_promotion as sap
 from tbot.storage.config_table import BOUNDS
 from tbot.storage.db import connect, migrate
 from tbot.storage.shadow import record_shadow_candidate, resolve_prediction

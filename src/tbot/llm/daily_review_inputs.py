@@ -7,14 +7,14 @@ never waits (a short connect timeout; a busy or unreadable file is :class:`Unrea
 for this poll, never a retry and never an exception into the caller), and the columns
 read with ``PRAGMA table_info`` rather than trusted.
 
-It imports nothing from ``tbot.storage``, ``tbot.strategy_space`` or ``tbot.compute`` (the
+It imports nothing from ``tbot.storage``, ``tbot.shadow_learning.strategy_space`` or ``tbot.compute`` (the
 model-layer import boundary, ``tests/test_model_layer_import_boundary.py``): every table
 and JSON-log shape this module reads is duplicated here as local constants and a small,
 read-only parser, the same choice ``jev_inputs.py`` and ``param_council_inputs.py``
 already made for the ledger's own tables. Four strategies, four fire logs, read by their
 OWN plain-JSON shape rather than by importing the class that writes them
-(:class:`tbot.storage.macd_rsi_log.MacdRsiLog`, :class:`tbot.paper_trading.storage.long_term_log.
-LongTermLog`, :class:`tbot.strategy_space.log.StrategySpaceLog`) -- :mod:`tbot.llm.
+(:class:`tbot.shadow_learning.storage.macd_rsi_log.MacdRsiLog`, :class:`tbot.paper_trading.storage.long_term_log.
+LongTermLog`, :class:`tbot.shadow_learning.strategy_space.log.StrategySpaceLog`) -- :mod:`tbot.llm.
 jev_inputs`'s own :func:`~tbot.llm.jev_inputs.read_drive_log` already covers the fourth
 (opening_drive) and is reused directly, since it already lives inside this package.
 
@@ -174,12 +174,12 @@ context the panel cannot usefully read anyway. Three is enough to show magnitude
 direction without being a data export."""
 
 UNREADABLE_FIRES = 1 << 30
-"""Mirrors `tbot.storage.macd_rsi_log._UNCOUNTABLE` / `tbot.paper_trading.storage.long_term_log.
-_UNCOUNTABLE` / `tbot.strategy_space.selector.UNCOUNTABLE`'s own value: an unreadable
+"""Mirrors `tbot.shadow_learning.storage.macd_rsi_log._UNCOUNTABLE` / `tbot.paper_trading.storage.long_term_log.
+_UNCOUNTABLE` / `tbot.shadow_learning.strategy_space.selector.UNCOUNTABLE`'s own value: an unreadable
 fire log counts as "do not guess zero", never as zero trades."""
 
 STRATEGY_SPACE_FIRES_SCHEMA = 1
-"""Mirrors `tbot.strategy_space.log.SCHEMA`'s own value."""
+"""Mirrors `tbot.shadow_learning.strategy_space.log.SCHEMA`'s own value."""
 
 
 def _aware(text: object) -> dt.datetime | None:
@@ -450,7 +450,7 @@ def opening_drive_fires_on(data_dir: str | Path, day: dt.date) -> int:
 
 def _taken_style_fires_on(path: Path, day: dt.date, *, taken_key: str) -> int:
     """Real fills today for a `{"days": {iso: {"taken": <map or list>}}}`-shaped fire
-    log -- the exact on-disk shape `tbot.storage.macd_rsi_log.MacdRsiLog` and
+    log -- the exact on-disk shape `tbot.shadow_learning.storage.macd_rsi_log.MacdRsiLog` and
     `tbot.paper_trading.storage.long_term_log.LongTermLog` already use, read here by its own JSON
     shape rather than by importing either class (the model-layer import boundary)."""
     if not path.exists():
@@ -482,9 +482,9 @@ def long_term_fires_on(data_dir: str | Path, day: dt.date) -> int:
 
 def strategy_space_fires_on(data_dir: str | Path, day: dt.date) -> int:
     """Real fills today for strategy_space. Mirrors
-    `tbot.strategy_space.log.StrategySpaceLog.fires_on`'s own `{"schema": 1, "fills":
+    `tbot.shadow_learning.strategy_space.log.StrategySpaceLog.fires_on`'s own `{"schema": 1, "fills":
     {key: {"market_date": iso, ...}}}` shape, read here rather than by importing that
-    class (the model-layer import boundary excludes `tbot.strategy_space` entirely)."""
+    class (the model-layer import boundary excludes `tbot.shadow_learning.strategy_space` entirely)."""
     path = Path(data_dir) / "strategy_space" / "fires.json"
     if not path.exists():
         return 0

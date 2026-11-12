@@ -545,7 +545,7 @@ def test_a_flat_laptop_was_halted_by_a_guard_meant_for_a_venue_book(tmp_path):
 
 
 def test_an_injected_broker_lost_to_the_boot_guard(tmp_path):
-    """``broker=`` is how every test and ``research/lab.py`` supply their own.
+    """``broker=`` is how every test and ``shadow_learning/research/lab.py`` supply their own.
 
     It is first in the ``or`` chain and it stays first. A guard that overrode an
     explicit injection would break thousands of tests to protect a book none of

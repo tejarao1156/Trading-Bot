@@ -514,7 +514,7 @@ other, an entry goes back to being counted as an error, which is the safe
 direction for the two lists to drift apart in.
 
 The two ``"signal desk"`` patterns are the live signal desk's own
-(:mod:`tbot.compute.signal_desk`, appended by the injected ``propose``
+(:mod:`tbot.shadow_learning.compute.signal_desk`, appended by the injected ``propose``
 callable), and they are its two ROUTINE, every-cycle shapes of "here is what
 each signal read" rather than a fault. Both carry the trailing colon-and-space
 or the open paren deliberately, so neither matches the desk's own outright

@@ -268,7 +268,7 @@ def test_the_lab_endpoint_carries_the_verdict_beside_every_row(client, state):
     import datetime as dt
 
     from tbot.config import load_config
-    from tbot.research.lab import BOOKS, StrategyLab
+    from tbot.shadow_learning.research.lab import BOOKS, StrategyLab
 
     state.lab = StrategyLab.build(load_config(), now=dt.datetime.now(dt.UTC))
     body = client.get("/api/lab").json()
@@ -292,7 +292,7 @@ def test_the_lab_endpoint_says_which_strategy_each_book_runs():
     comparison. A payload that does not name the signal or say which side it
     takes leaves the reader unable to tell one from the other.
     """
-    from tbot.research.lab import BOOKS
+    from tbot.shadow_learning.research.lab import BOOKS
 
     for spec in BOOKS:
         assert spec.signal and spec.hypothesis, spec.book_id
@@ -450,7 +450,7 @@ def test_the_registry_reported_the_strategy_lab_as_planned_while_it_served_books
     """The one panel whose job is saying what is live was wrong about the lab.
 
     ``FEATURES`` asserted ``("strategy lab", "PLANNED", "no module in
-    src/tbot")`` while ``src/tbot/research/lab.py`` existed, ``app.build``
+    src/tbot")`` while ``src/tbot/shadow_learning/research/lab.py`` existed, ``app.build``
     attached it to the dashboard, and ``/api/lab`` served twelve books on the
     live process at 127.0.0.1:8787. A hand-maintained list of what works drifts
     the moment the thing it describes ships, so the rows that can be read off
@@ -459,7 +459,7 @@ def test_the_registry_reported_the_strategy_lab_as_planned_while_it_served_books
     import datetime as _dt
 
     from tbot.config import load_config
-    from tbot.research.lab import StrategyLab
+    from tbot.shadow_learning.research.lab import StrategyLab
 
     state.lab = StrategyLab.build(load_config(), now=_dt.datetime.now(_dt.UTC))
     rows = {f["name"]: f for f in client.get("/api/features").json()["features"]}
@@ -496,14 +496,14 @@ def test_no_feature_row_claims_a_module_is_absent_that_imports(client):
     """The drift guard. A row may not assert an absence that is checkable.
 
     "no module in src/tbot" was the evidence for the strategy lab for as long as
-    ``tbot.research.lab`` had been importable. Any row that names a module is
+    ``tbot.shadow_learning.research.lab`` had been importable. Any row that names a module is
     checked against the import system, so the same sentence cannot ship twice.
     """
     import importlib.util
 
     from tbot.web.api import FEATURES
 
-    known = {"strategy lab": "tbot.research.lab",
+    known = {"strategy lab": "tbot.shadow_learning.research.lab",
              "LLM rotation": "tbot.llm.router",
              "LLM agent panel": "tbot.agents.panel",
              "refusal log": "tbot.storage.trades"}

@@ -39,8 +39,8 @@ checked by reading imports, not by trusting this docstring
 (``tests/test_parameter_candidates_cannot_reach_the_live_desk.py``).
 
 **What the opening_drive handler does NOT do, stated plainly rather than silently
-approximated.** It reuses :func:`tbot.compute.opening_drive.read_drive` -- the real decision
-function -- a second time with the proposed threshold, and :func:`tbot.compute.opening_drive.
+approximated.** It reuses :func:`tbot.shadow_learning.compute.opening_drive.read_drive` -- the real decision
+function -- a second time with the proposed threshold, and :func:`tbot.shadow_learning.compute.opening_drive.
 select_contract` to find a comparable contract off the SAME chain snapshot the real cycle
 already fetched, so the fire/no-fire and the contract chosen are read off the real functions,
 not re-derived. It does NOT reuse the real exit ladder's full state machine
@@ -63,13 +63,6 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 
 from tbot.compute.contract_selection import select_contract
-from tbot.compute.macd_rsi import STRATEGY as MACD_RSI_STRATEGY
-from tbot.compute.macd_rsi import closed_five_minute_bars as macd_rsi_closed_five_minute_bars
-from tbot.compute.macd_rsi import evaluate_bars as macd_rsi_evaluate_bars
-from tbot.compute.macd_rsi import exit_reading as macd_rsi_exit_reading
-from tbot.compute.macd_rsi import profile_from_config as macd_rsi_profile_from_config
-from tbot.compute.macd_rsi import read_five as macd_rsi_read_five
-from tbot.compute.opening_drive import ChartInput, read_drive
 from tbot.compute.timeto import market_date
 from tbot.config import DEFAULTS
 from tbot.learning import parameter_tuner, tier_promotion
@@ -81,9 +74,20 @@ from tbot.paper_trading.risk import long_term_exits
 from tbot.research.metrics import TradeResult, compute_metrics
 from tbot.research.strategy import Verdict, eliminate
 from tbot.risk.exits import ExitRules, fresh_printed_bid, quick_profit_target, sellable_mark
+from tbot.shadow_learning.compute.macd_rsi import STRATEGY as MACD_RSI_STRATEGY
+from tbot.shadow_learning.compute.macd_rsi import (
+    closed_five_minute_bars as macd_rsi_closed_five_minute_bars,
+)
+from tbot.shadow_learning.compute.macd_rsi import evaluate_bars as macd_rsi_evaluate_bars
+from tbot.shadow_learning.compute.macd_rsi import exit_reading as macd_rsi_exit_reading
+from tbot.shadow_learning.compute.macd_rsi import (
+    profile_from_config as macd_rsi_profile_from_config,
+)
+from tbot.shadow_learning.compute.macd_rsi import read_five as macd_rsi_read_five
+from tbot.shadow_learning.compute.opening_drive import ChartInput, read_drive
+from tbot.shadow_learning.strategy_space import evidence as strategy_space_evidence
+from tbot.shadow_learning.strategy_space.live import STRATEGY as STRATEGY_SPACE_STRATEGY
 from tbot.storage.db import write_lock
-from tbot.strategy_space import evidence as strategy_space_evidence
-from tbot.strategy_space.live import STRATEGY as STRATEGY_SPACE_STRATEGY
 
 log = logging.getLogger(__name__)
 
@@ -372,7 +376,7 @@ def _opening_drive_candidate_handler(conn: sqlite3.Connection, config: dict, now
     Resolves any of opening_drive's own ``open`` candidates against this cycle's real marks
     first (so a resolution is never skipped on a cycle with no fresh proposal), then -- if this
     cycle has the inputs the real decision needed -- calls
-    :func:`tbot.compute.opening_drive.read_drive` a SECOND time with
+    :func:`tbot.shadow_learning.compute.opening_drive.read_drive` a SECOND time with
     ``opening_drive_move_threshold`` overridden to this row's ``proposed_value``, using the
     EXACT inputs ``app._opening_drive_intents`` built the real :class:`DriveReading` from this
     cycle (never fetching anything new): ``context["state"].intraday``/``venue_status`` for the
@@ -384,7 +388,7 @@ def _opening_drive_candidate_handler(conn: sqlite3.Connection, config: dict, now
     Records a fire only when the candidate's reading FIRES and does so DIFFERENTLY from this
     cycle's real reading (the real reading did not fire, or fired the other direction) -- the
     identical decision is not a new observation. The contract priced is whatever
-    :func:`tbot.compute.opening_drive.select_contract` picks off the SAME chain snapshot the
+    :func:`tbot.shadow_learning.compute.opening_drive.select_contract` picks off the SAME chain snapshot the
     real cycle already fetched, under the SAME hard constraints (expiry window, rich-expiry
     skip, delta band, liquidity, decay ceiling) a real entry must clear -- but without the real
     cycle's own live-float budget cap, held-position exclusion or re-buy cool-off, none of which
@@ -587,8 +591,8 @@ def _macd_rsi_candidate_handler(conn: sqlite3.Connection, config: dict, now: dt.
                                 row: sqlite3.Row, context: Mapping[str, object]) -> None:
     """macd_rsi's own candidate handler (TRADE-LEARNING-LOOP Phase 4).
 
-    Reuses the real rule's own pure functions (:func:`tbot.compute.macd_rsi.profile_from_config`,
-    :func:`tbot.compute.macd_rsi.evaluate_bars`, :func:`tbot.compute.macd_rsi.exit_reading`) on the
+    Reuses the real rule's own pure functions (:func:`tbot.shadow_learning.compute.macd_rsi.profile_from_config`,
+    :func:`tbot.shadow_learning.compute.macd_rsi.evaluate_bars`, :func:`tbot.shadow_learning.compute.macd_rsi.exit_reading`) on the
     SAME one-minute bars this cycle's real proposer already read
     (``context["bar_stage"].trading_series("1m", now)`` -- a second call on an already-loaded,
     in-memory bar book, never a second fetch, and refused outright when that book is not in
@@ -655,7 +659,7 @@ register_candidate_handler(MACD_RSI_STRATEGY, _macd_rsi_candidate_handler)
 # -------------------------------------------------------------------- strategy_space's own handler
 #
 # Different in kind from the two handlers above: strategy_space's two tunable keys
-# (`strategy_space_bound_z`, `strategy_space_min_fold_fraction`) feed `tbot.strategy_space.
+# (`strategy_space_bound_z`, `strategy_space_min_fold_fraction`) feed `tbot.shadow_learning.strategy_space.
 # evidence.gate`, a STATISTICAL test over many sides' historical samples, not a contract-
 # selection parameter the way opening_drive's and macd_rsi's own keys are. Nudging `z` or the
 # fold fraction does not change WHICH contract a fire would buy; it can only change WHETHER a
@@ -677,7 +681,7 @@ register_candidate_handler(MACD_RSI_STRATEGY, _macd_rsi_candidate_handler)
 
 
 def _strategy_space_direction(side: str) -> str:
-    """The same mapping ``tbot.strategy_space.live._direction`` already gives every other
+    """The same mapping ``tbot.shadow_learning.strategy_space.live._direction`` already gives every other
     reader of this concept: ``"up"`` for a call, ``"down"`` for a put."""
     return "up" if side == "call" else "down"
 

@@ -44,7 +44,7 @@ from tbot.compute.timeto import market_date
 from tbot.data.bars import Bar as BotBar
 from tbot.data.bars import BarSeries
 from tbot.market_calendar import ET, Session, session_for
-from tbot.strategy_space.types import Bar, BarSet
+from tbot.shadow_learning.strategy_space.types import Bar, BarSet
 
 __all__ = [
     "BUCKET_MINUTES",

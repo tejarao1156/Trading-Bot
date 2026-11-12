@@ -25,7 +25,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from tbot.strategy_space.types import Fire, SideEvidence, SideKey
+from tbot.shadow_learning.strategy_space.types import Fire, SideEvidence, SideKey
 
 __all__ = ["UNCOUNTABLE", "NoPick", "Pick", "pick", "rank"]
 

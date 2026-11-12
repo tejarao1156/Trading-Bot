@@ -1,6 +1,6 @@
 """RESOLVED-SHADOW-BRIDGE (8 Nov 2026): each test is named after the mistake it catches.
 
-The strategy space's own shadow book (``tbot.strategy_space.shadow.ShadowBook``) grades every
+The strategy space's own shadow book (``tbot.shadow_learning.strategy_space.shadow.ShadowBook``) grades every
 fire through a DYNAMIC, cycle-by-cycle simulation of the real exit ladder and never wrote a row
 into the shared ``shadow_prediction`` table every other proposer's own learning/grading
 machinery reads (``tbot.learning.tier_promotion``, ``tbot.learning.parameter_tuner``) --
@@ -35,10 +35,10 @@ from tbot.config import load_config
 from tbot.data.chain import OptionQuote
 from tbot.learning.shadow import resolve_due
 from tbot.market_calendar import ET
+from tbot.shadow_learning.strategy_space import shadow as ss_shadow
+from tbot.shadow_learning.strategy_space.types import Fire
 from tbot.storage import shadow as shadow_db
 from tbot.storage.db import connect, migrate
-from tbot.strategy_space import shadow as ss_shadow
-from tbot.strategy_space.types import Fire
 
 OCC = "TSLA261120C00450000"
 EXPIRY = dt.date(2026, 11, 20)
@@ -287,7 +287,7 @@ def test_the_method_did_nothing_with_no_runtime_or_no_connection(conn):
     assert Application(config={}, engine=object(), fetcher=object(), registry=object(),
                        conn=conn, strategy_space=None
                        )._record_strategy_space_shadow_predictions() is None
-    from tbot.strategy_space.live import StrategySpaceRuntime
+    from tbot.shadow_learning.strategy_space.live import StrategySpaceRuntime
     rt = StrategySpaceRuntime("does-not-matter")
     assert Application(config={}, engine=object(), fetcher=object(), registry=object(),
                        conn=None, strategy_space=rt
@@ -298,7 +298,7 @@ def test_the_bridge_wrote_a_closed_trade_into_the_shared_table(tmp_path, conn):
     """End to end: a real closed trade sitting in a real ``StrategySpaceRuntime``'s shadow book
     reaches ``shadow_prediction`` through nothing but the Application method that ``run_once``
     calls every cycle."""
-    from tbot.strategy_space.live import StrategySpaceRuntime
+    from tbot.shadow_learning.strategy_space.live import StrategySpaceRuntime
 
     trade, book = _closed_trade(tmp_path)
     rt = StrategySpaceRuntime(tmp_path, shadow_book=book)

@@ -179,7 +179,7 @@ def test_every_intent_carries_the_factors_that_produced_it(snapshot):
     for i in intents:
         f = i.meta["factors"]
         if "signal_desk" in f:
-            # signal_desk (tbot.compute.signal_desk) is a separate, independent
+            # signal_desk (tbot.shadow_learning.compute.signal_desk) is a separate, independent
             # proposer from the market-view path this test otherwise exercises.
             # SENSITIVITY-1102's lower learning_act_threshold (0.40 -> 0.33) lets
             # it clear its own acting bar on this fixture now (sig.confidence
@@ -368,7 +368,7 @@ def test_a_contradicting_model_drops_the_news_thesis(snapshot, tmp_path):
             "the thesis was dropped and nothing invented one to replace it"
         # The veto reaches the *news* thesis and nothing else (the docstring
         # above), so only the market-view path's own intents are asserted
-        # away here; signal_desk (tbot.compute.signal_desk) is a separate,
+        # away here; signal_desk (tbot.shadow_learning.compute.signal_desk) is a separate,
         # independent proposer this veto was never documented to reach, and
         # SENSITIVITY-1102's lower learning_act_threshold can legitimately let
         # it fire on this same fixture (see the sibling assertion in
@@ -1264,12 +1264,12 @@ def test_the_opening_drive_can_reach_an_order_the_risk_engine_allows(app, snapsh
     """
     import dataclasses
 
-    from tbot.compute.opening_drive import STRATEGY as OPENING_DRIVE
     from tbot.config import DEFAULTS
     from tbot.data.bars import Bar, BarSeries
     from tbot.data.webull_chain import SOURCE_NAME as WEBULL_CHAIN_SOURCE_NAME
     from tbot.market_calendar import session_for
     from tbot.risk.rules import RuleContext, evaluate
+    from tbot.shadow_learning.compute.opening_drive import STRATEGY as OPENING_DRIVE
     from tests.legacy_cost_gate import LEGACY_COST_GATE
     from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
 

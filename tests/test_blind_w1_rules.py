@@ -1,7 +1,7 @@
 """Three risk-rule findings from blind run W1 (survivors 15, 18 and 19).
 
 **15 -- R6 compared the target with itself.** Every production producer
-(``app.py`` twice, ``compute/signal_desk.py``) sets
+(``app.py`` twice, ``shadow_learning/compute/signal_desk.py``) sets
 ``profit_target = quote.round_trip_friction() * target_friction_multiple``, and
 R6 then checked ``profit_target >= friction * target_friction_multiple``. At
 one contract that is ``x >= x``. Probe: a 100%-wide quote, bid 0.50 / ask 1.50,

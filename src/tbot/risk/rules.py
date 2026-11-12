@@ -495,7 +495,7 @@ def r6_profit_target(intent: OrderIntent, ctx: RuleContext) -> Verdict:
 
     **The target is the one the exit ladder will actually take.** Until
     2026-09-23 this read ``intent.profit_target`` alone, and every production
-    producer -- ``app.py`` twice and ``compute/signal_desk.py`` -- writes that
+    producer -- ``app.py`` twice and ``shadow_learning/compute/signal_desk.py`` -- writes that
     field as ``quote.round_trip_friction() * target_friction_multiple``. At one
     contract the rule compared a number with itself and could refuse nothing:
     a 100%-wide quote, bid $0.50 / ask $1.50, passed it, and only R3 and R7
@@ -739,7 +739,7 @@ def r9_quote_freshness(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     absolute bound held). Reading it as symmetric would be a policy change and
     not a bug fix -- a row's allowed age beside a fresh spot falling from the
     chain limit to this one -- and it cannot be made here alone: the lab
-    (``research/lab.py``) builds its entry intents with ``quote_age_s`` from
+    (``shadow_learning/research/lab.py``) builds its entry intents with ``quote_age_s`` from
     ``quote_age_for`` and ``underlying_age_s`` left at the dataclass's 0.0, so a
     symmetric half would refuse every lab entry on a row older than the limit
     whatever the spot was. See ``docs/audit-rules-harden.md``.

@@ -14,12 +14,12 @@ import threading
 
 import pytest
 
-from tbot.compute.opening_drive import STRATEGY
 from tbot.llm import jev_board
 from tbot.llm.jev_board import MAX_ENTRIES, board_text, write_atomic, write_board
 from tbot.llm.jev_view import Kind, drive_subject
 from tbot.market_calendar import ET
 from tbot.risk import jev_hook
+from tbot.shadow_learning.compute.opening_drive import STRATEGY
 
 DAY = dt.date(2026, 10, 5)
 NOW = dt.datetime(2026, 10, 5, 9, 52, tzinfo=ET)

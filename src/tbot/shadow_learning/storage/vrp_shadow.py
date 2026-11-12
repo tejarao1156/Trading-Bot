@@ -1,6 +1,6 @@
 """Storage for the standing VRP shadow arm (S4, 8 Nov 2026).
 
-``tbot.research.vrp_shadow`` computes everything; this module only reads and writes
+``tbot.shadow_learning.research.vrp_shadow`` computes everything; this module only reads and writes
 ``vrp_shadow_structure``, under the SAME ``write_lock()`` every other table in this package
 uses, and never raises out of a write -- a database error is logged and reported as ``False``,
 the same contract every other writer in ``tbot.storage`` already has. Local disk only, like
@@ -19,7 +19,12 @@ import logging
 import sqlite3
 
 from tbot.data.chain import ChainSnapshot
-from tbot.research.vrp_shadow import PRICING_BASIS, StructureLeg, StructurePlan, reprice
+from tbot.shadow_learning.research.vrp_shadow import (
+    PRICING_BASIS,
+    StructureLeg,
+    StructurePlan,
+    reprice,
+)
 from tbot.storage.db import write_lock
 
 log = logging.getLogger(__name__)

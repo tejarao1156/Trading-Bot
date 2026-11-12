@@ -1,6 +1,6 @@
 """Storage for the standing VRP shadow arm (S4, 8 Nov 2026 backlog item).
 
-``tbot.storage.vrp_shadow`` opens, marks-to-market and resolves hypothetical short-premium
+``tbot.shadow_learning.storage.vrp_shadow`` opens, marks-to-market and resolves hypothetical short-premium
 structures in `vrp_shadow_structure`, idempotently on the natural key `(market_date,
 structure)`. Write-only infrastructure: nothing reads this table into a decision, proved
 below the same way `test_shadow_sizing_overlay.py` proves it for its own table.
@@ -14,15 +14,15 @@ import pathlib
 import pytest
 
 from tbot.data.chain import ChainSnapshot, OptionQuote
-from tbot.research.vrp_shadow import StructureLeg, StructurePlan
-from tbot.storage.db import connect, migrate
-from tbot.storage.vrp_shadow import (
+from tbot.shadow_learning.research.vrp_shadow import StructureLeg, StructurePlan
+from tbot.shadow_learning.storage.vrp_shadow import (
     load_open_structure,
     load_structures,
     open_structure,
     resolve_structure,
     update_mark,
 )
+from tbot.storage.db import connect, migrate
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "tbot"
@@ -257,18 +257,18 @@ def test_load_structures_filters_by_market_date(conn):
 # ------------------------------------------------------ nothing reads this into a decision yet
 
 NEEDLE = "vrp_shadow_structure"
-WRITERS = {"src/tbot/storage/vrp_shadow.py"}
+WRITERS = {"src/tbot/shadow_learning/storage/vrp_shadow.py"}
 """The one module that names the table at all: the writer/reader
 (``open_structure``/``update_mark``/``resolve_structure``/``load_open_structure``/
-``load_structures``). ``tbot.research.vrp_shadow`` is pure compute and never mentions the
+``load_structures``). ``tbot.shadow_learning.research.vrp_shadow`` is pure compute and never mentions the
 table name; ``tbot.app`` calls the storage module's functions by name and never writes the
 literal table name either."""
 
 DECISION_PATH_FILES = (
     "src/tbot/engine.py", "src/tbot/risk/order.py", "src/tbot/paper_trading/compute/long_term.py",
-    "src/tbot/compute/opening_drive.py", "src/tbot/compute/macd_rsi.py",
+    "src/tbot/shadow_learning/compute/opening_drive.py", "src/tbot/shadow_learning/compute/macd_rsi.py",
     "src/tbot/compute/contract_selection.py",
-    "src/tbot/compute/signal_desk.py", "src/tbot/compute/decision.py",
+    "src/tbot/shadow_learning/compute/signal_desk.py", "src/tbot/compute/decision.py",
     "src/tbot/compute/money_gate.py",
 )
 """None of these may mention the table, or import either new module: a reader here would mean

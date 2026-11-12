@@ -145,7 +145,7 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
         "no_data_strategies": ["strategy_space"],
         "strategy_space_note": (
             "strategy_space's shadow activity is tracked in its own store "
-            "(tbot.strategy_space.shadow.ShadowBook), never in "
+            "(tbot.shadow_learning.strategy_space.shadow.ShadowBook), never in "
             "shadow_prediction, so it cannot be read from here; see "
             "/api/strategies for its own record."),
     }
@@ -450,7 +450,7 @@ SS_GALLERY_IDS = ([f"O{i:02d}" for i in range(1, 21)] + [f"W{i:02d}" for i in ra
                   + [f"WF{i:02d}" for i in range(1, 6)])
 SS_NA = tuple(i for i in SS_GALLERY_IDS
               if i not in SS_ADAPT and i not in SS_SAME_AS and i not in SS_METHOD)
-# The tabs are the catalogue's own (``BotStrategy.tab`` in tbot.strategy_space.catalog). UI-8
+# The tabs are the catalogue's own (``BotStrategy.tab`` in tbot.shadow_learning.strategy_space.catalog). UI-8
 # step 1 (2026-11-05) cut the dashboard to two tabs ("paper", "shadow"): the drive, MACD/RSI and
 # the long-term strategy each have their real panel on Paper Trading, the signal desk's table is
 # on Shadow/Learning.

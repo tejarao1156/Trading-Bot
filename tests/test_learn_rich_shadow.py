@@ -39,12 +39,6 @@ import tbot.app as app_module
 import tbot.compute.contract_selection as selection_module
 from tbot.app import _make_proposer, _stage_rich_lifted, build
 from tbot.compute.marketview import EntryLimit
-from tbot.compute.opening_drive import (
-    DriveFilter,
-    drive_funnel,
-    rank_like_the_drive,
-    select_contract,
-)
 from tbot.compute.timeto import market_date
 from tbot.compute.volatility import VolReading
 from tbot.config import DEFAULTS, load_config
@@ -54,6 +48,12 @@ from tbot.engine import CycleResult
 from tbot.learning import shadow as shadow_loop
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import Level
+from tbot.shadow_learning.compute.opening_drive import (
+    DriveFilter,
+    drive_funnel,
+    rank_like_the_drive,
+    select_contract,
+)
 from tbot.storage import shadow as shadow_db
 from tbot.storage.db import connect, migrate
 from tbot.storage.option_book import OptionBookRecorder
@@ -772,7 +772,7 @@ KNOWN_READERS = {
         "does not read shadow_prediction at all -- the one match is a module-docstring "
         "mention (candidate_verdict grades strategy_parameter_candidate's own resolved rows, "
         "completely apart from shadow_prediction), not a query"),
-    "src/tbot/learning/drive_earn_back.py": (
+    "src/tbot/shadow_learning/learning/drive_earn_back.py": (
         "does not read shadow_prediction directly -- the matches are docstring mentions of "
         "what it calls. Its only data path is tier_promotion.compute_eligibility, the SAME "
         "_graded_rows the promotion gate above uses, filtered on the SAME exact STRATEGY_TAGS; "
@@ -833,13 +833,15 @@ def test_a_new_reader_of_shadow_prediction_decided_nothing_about_the_lifted_rows
     # boundary -- graded_by_signal's own start/end are Eastern market DATES, coarser than the
     # instant a version bump may land on, so the precise filter has to sit beside
     # load_shadow_predictions directly, the same reason shadow.py itself is exempt.
-    # ...and long_term's own learning modules, moved under paper_trading/learning (segregation F).
-    for p in [*(SRC / "learning").rglob("*.py"), *(SRC / "paper_trading" / "learning").rglob("*.py")]:
+    # ...and long_term's own learning modules, moved under paper_trading/learning (segregation F),
+    # and the shadow strategies' own, moved under shadow_learning/learning (segregation G).
+    for p in [*(SRC / "learning").rglob("*.py"), *(SRC / "paper_trading" / "learning").rglob("*.py"),
+              *(SRC / "shadow_learning" / "learning").rglob("*.py")]:
         if p.name in ("shadow.py", "tier_promotion.py"):
             continue
         assert "shadow_prediction" not in p.read_text(), p
         assert "load_shadow_predictions" not in p.read_text(), p
-    for pkg in ("compute", "paper_trading/compute", "risk", "paper_trading/risk"):
+    for pkg in ("compute", "shadow_learning/compute", "paper_trading/compute", "risk", "paper_trading/risk"):
         for p in (SRC / pkg).rglob("*.py"):
             text = p.read_text()
             assert "shadow_prediction" not in text and "graded_by_signal" not in text, p

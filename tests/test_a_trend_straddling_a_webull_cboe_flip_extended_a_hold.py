@@ -75,7 +75,7 @@ def test_a_trend_measured_on_one_book_throughout_still_works():
 def test_a_trend_with_no_source_stated_anywhere_is_unaffected():
     """Every caller that predates this field, or never states a source.
 
-    ``research/lab.py`` calls ``note`` with no ``source`` at all, and several
+    ``shadow_learning/research/lab.py`` calls ``note`` with no ``source`` at all, and several
     tests in ``tests/test_trend_aware_hold.py`` build a trail by assigning
     ``_points`` directly, bypassing ``note`` (and ``_sources``) entirely.
     Both must keep reading exactly as they did before this field existed --

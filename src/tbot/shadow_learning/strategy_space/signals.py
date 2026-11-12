@@ -124,8 +124,8 @@ from functools import lru_cache
 
 from tbot.compute.indicators import ema as _ema_sma_seeded
 from tbot.market_calendar import ET, Session, session_for
-from tbot.strategy_space.bars import price_ok
-from tbot.strategy_space.types import (
+from tbot.shadow_learning.strategy_space.bars import price_ok
+from tbot.shadow_learning.strategy_space.types import (
     DAILY_ACT_AFTER,
     INTRADAY,
     SIDES,

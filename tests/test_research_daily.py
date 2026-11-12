@@ -648,7 +648,7 @@ def test_the_runner_read_the_real_exit_arms_report_wrongly(capsys):
 def test_the_runner_named_a_source_the_tool_does_not_read():
     """The provenance it records for each step is typed here; the tools' own constants are
     what they read. A tool that changes its venue or source must change this on purpose."""
-    from tbot.research import entry_arms as ea
+    from tbot.shadow_learning.research import entry_arms as ea
 
     ex = _load("replay_exit_arms", "replay_exit_arms.py")
     assert rd.PROVENANCE["entry_arms"]["venue"] == ea.VENUE

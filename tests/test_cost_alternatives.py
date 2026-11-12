@@ -33,12 +33,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from tbot.compute.opening_drive import DriveReading, select_contract
 from tbot.config import load_config
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.market_calendar import ET
 from tbot.research import cost_alternatives as ca
 from tbot.research.option_book_replay import BookQuote
+from tbot.shadow_learning.compute.opening_drive import DriveReading, select_contract
 from tbot.storage.option_book import DIR_NAME, SCHEMA
 from tbot.storage.roundtrips import RoundTrip
 from tests.legacy_caps import LEGACY_CAPS
@@ -992,11 +992,11 @@ def test_nothing_in_the_bot_imports_the_cost_alternatives_recorder():
     # leg/chain/quote construction (``leg_from_book``, ``chain_view``, ``option_quote``) instead of
     # duplicating it, reads every store read-only, places no order, and nothing under src imports it
     # either (only scripts/strategy_space_backtest.py does, a read-only CLI).
-    peers = {ROOT / "src" / "tbot" / "research" / "entry_arms.py",
+    peers = {ROOT / "src" / "tbot" / "shadow_learning" / "research" / "entry_arms.py",
              ROOT / "scripts" / "replay_entry_arms.py",
-             ROOT / "src" / "tbot" / "research" / "flip_shadow.py",
+             ROOT / "src" / "tbot" / "shadow_learning" / "research" / "flip_shadow.py",
              ROOT / "scripts" / "replay_flip_shadow.py",
-             ROOT / "src" / "tbot" / "strategy_space" / "backtest.py"}
+             ROOT / "src" / "tbot" / "shadow_learning" / "strategy_space" / "backtest.py"}
     for path in (ROOT / "src" / "tbot").rglob("*.py"):
         if path == MODULE or path in peers:
             continue

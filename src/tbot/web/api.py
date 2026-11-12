@@ -93,7 +93,6 @@ from tbot.ops.health import SourceRegistry
 from tbot.paper_trading.compute.long_term import (
     profile_from_config as long_term_profile_from_config,
 )
-from tbot.research.lab_heartbeat import sentence as lab_sentence
 from tbot.risk.cost_gate import cost_gate
 from tbot.risk.drawdown import CLEAR_COMMAND, float_state
 from tbot.risk.exits import ExitRules, quick_profit_target, trading_hours_between
@@ -105,6 +104,7 @@ from tbot.risk.losing_streak import (
 )
 from tbot.risk.portfolio import Portfolio, affordable_cap, per_contract_ceiling
 from tbot.risk.rules import passes_liquidity
+from tbot.shadow_learning.research.lab_heartbeat import sentence as lab_sentence
 from tbot.storage.capital import capital_timeline, load_capital_events
 from tbot.storage.db import write_lock
 from tbot.storage.ledger_join import (
@@ -316,7 +316,7 @@ entry goes back to being reported as an error, which is the safe direction for
 this to fail in: a real fault is never hidden by a stale pattern here.
 
 The two ``"signal desk"`` patterns are the live signal desk's own
-(:mod:`tbot.compute.signal_desk`), and they are its two ROUTINE, every-cycle
+(:mod:`tbot.shadow_learning.compute.signal_desk`), and they are its two ROUTINE, every-cycle
 shapes -- gated on paper or not -- of "here is what each of the five signals
 read", "so a human watching the dashboard can see six opinions instead of one
 silence" rather than a fault. Both carry the trailing colon-and-space or the
@@ -337,7 +337,7 @@ DERIVED = "DERIVED"
 
 The registry asserted nothing about these rows and got them wrong anyway: it
 reported the strategy lab as PLANNED with the evidence "no module in src/tbot"
-while ``tbot.research.lab`` imported, ``app.build`` attached a twelve-book board
+while ``tbot.shadow_learning.research.lab`` imported, ``app.build`` attached a twelve-book board
 to this very state object and ``/api/lab`` served it -- checked against the live
 process on 2026-09-09 -- and it reported the LLM rotation as having "zero call
 sites" while ``app._build_agents`` constructs a ``FreeFirstRouter`` on every
@@ -452,7 +452,7 @@ def _drive_window(config: Mapping[str, Any] | None,
     """The opening drive's entry window, from the configuration the process runs with.
 
     The start is ``opening_drive_first_entry_min`` minutes after the OFFICIAL open and
-    the end ``opening_drive_end_min`` after it (``compute.opening_drive``'s own
+    the end ``opening_drive_end_min`` after it (``shadow_learning.compute.opening_drive``'s own
     arithmetic), so a 13:00 half day and a changed key are both right. ``None`` when
     either value is not a real number or no session is found: an unreadable window is
     said to be unreadable, never replaced by a typed time.
@@ -1629,7 +1629,7 @@ def _derived_feature_rows(
     if lab is None:
         rows["strategy lab"] = (
             "OFF", today,
-            "research/lab.py is built and wired through app.build; no board is "
+            "shadow_learning/research/lab.py is built and wired through app.build; no board is "
             "attached to this process, so lab_enabled is off")
     elif missed >= LAB_MISSED_CYCLES:
         # Attached is not running. `app._run_lab` only logs when the stage
@@ -5031,13 +5031,13 @@ def _macd_rsi_rows(ro: sqlite3.Connection,
                    day: dt.date) -> tuple[list[dict[str, Any]], str | None]:
     """Today's ``macd_rsi_bar`` rows and, if they could not all be read, why. Read-only.
 
-    ``storage.macd_rsi.read_day`` never raises: a missing table and a locked database both come
+    ``shadow_learning.storage.macd_rsi.read_day`` never raises: a missing table and a locked database both come
     back as an empty list, which on a page is "no signal today". So the count is asked first, by
     a statement that DOES raise (a missing table, a locked file), and a day whose rows were
     counted and not all read says so. The error propagates to :func:`_ro_read`, which closes the
     private connection and answers in words.
     """
-    from tbot.storage.macd_rsi import read_day
+    from tbot.shadow_learning.storage.macd_rsi import read_day
 
     counted = ro.execute("SELECT COUNT(*) FROM macd_rsi_bar WHERE day = ?",
                          (day.isoformat(),)).fetchone()[0]
@@ -5110,7 +5110,7 @@ def _macd_rsi_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
 
 _MACD_RSI_BAR_STALE_S = 600.0
 """A newest closed five-minute bar that closed longer ago than this, in session, is STALE on the
-TSLA page: two bar periods, the rule's own limit (``compute.macd_rsi.STALE_BAR_PERIODS``)."""
+TSLA page: two bar periods, the rule's own limit (``shadow_learning.compute.macd_rsi.STALE_BAR_PERIODS``)."""
 
 
 def _macd_rsi_fills(ro: sqlite3.Connection, day: dt.date) -> list[dict[str, Any]]:
@@ -5821,7 +5821,7 @@ def _desk_entry(text: str) -> dict[str, Any]:
 
 def _desk_entries(line: str) -> list[dict[str, Any]]:
     """Split a signal-desk line into its per-signal reports and parse each."""
-    from tbot.compute.signal_desk import LIVE_SIGNALS
+    from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS
 
     names = "|".join(re.escape(n) for n in LIVE_SIGNALS)
     tagged = re.compile(rf"(?:{names})(?:_inverted)?: ")
@@ -5995,7 +5995,7 @@ def _shadow_pnl_payload(state: DashboardState, now: dt.datetime) -> dict[str, An
             "GROUP BY signal").fetchall()
         seen = {r["signal"] for r in windows["all_time"]["by_signal"]}
         # strategy_space writes its shadow fires to its OWN store
-        # (`tbot.strategy_space.shadow.ShadowBook`), never to
+        # (`tbot.shadow_learning.strategy_space.shadow.ShadowBook`), never to
         # `shadow_prediction` (confirmed against
         # `tbot.learning.tier_promotion`'s own documented data-source gap).
         # A strategy absent here is "no row in THIS table", never "did
@@ -6013,7 +6013,7 @@ def _shadow_pnl_payload(state: DashboardState, now: dt.datetime) -> dict[str, An
             "no_data_strategies": no_data,
             "strategy_space_note": (
                 "strategy_space's shadow activity is tracked in its own "
-                "store (tbot.strategy_space.shadow.ShadowBook), never in "
+                "store (tbot.shadow_learning.strategy_space.shadow.ShadowBook), never in "
                 "shadow_prediction, so it cannot be read from here; see "
                 "/api/strategies for its own record."
                 if "strategy_space" in no_data else None),
@@ -8187,7 +8187,7 @@ def _chart_gate_mode_detail(cfg: Mapping[str, Any]) -> str:
     are two keys and the page must not show one without the other (CHART-GATE). Read by the
     drive's own function, so the page and the trading path cannot say two things. Never raises."""
     try:
-        from tbot.compute.opening_drive import chart_gate_mode
+        from tbot.shadow_learning.compute.opening_drive import chart_gate_mode
 
         mode = chart_gate_mode(dict(cfg))
         asked = cfg.get("chart_gate_mode")
@@ -10086,7 +10086,7 @@ def create_app(state: DashboardState) -> FastAPI:
 
     @app.get("/api/shadow_auto_promotions")
     def shadow_auto_promotions() -> dict[str, Any]:
-        """Every automatic settings switch-over `tbot.learning.shadow_auto_promotion` has
+        """Every automatic settings switch-over `tbot.shadow_learning.learning.shadow_auto_promotion` has
         ever made (SHADOW-AUTO-PROMOTE, 9 Nov 2026), newest first.
 
         Read-only, like every other panel here. Empty is the correct, honest state until
@@ -10098,7 +10098,7 @@ def create_app(state: DashboardState) -> FastAPI:
         try:
             if state.conn is None:
                 return {"available": False, "note": "no ledger attached"}
-            from tbot.learning.shadow_auto_promotion import auto_promotion_rows
+            from tbot.shadow_learning.learning.shadow_auto_promotion import auto_promotion_rows
 
             def read(ro) -> dict[str, Any]:
                 return {"promotions": [dict(r) for r in auto_promotion_rows(ro)]}
@@ -10166,7 +10166,7 @@ def create_app(state: DashboardState) -> FastAPI:
         """Every stored model-proposed Strategy Lab book, active and rejected alike
         (audit 2026-11-07 section 3.7).
 
-        `tbot.learning.model_proposed_books.proposal_rows` already returns both --
+        `tbot.shadow_learning.learning.model_proposed_books.proposal_rows` already returns both --
         nothing was ever wired to read a rejected row's reason anywhere, which is moot
         today (zero live proposals, no sidecar credential) but was silently wired to go
         dark the moment that changes. Read-only, like every other panel here; an empty
@@ -10182,7 +10182,7 @@ def create_app(state: DashboardState) -> FastAPI:
             # `from tbot.learning.parameter_tuner import ... proposal_rows` above and make
             # that one read as dead -- confirmed live by
             # tests/test_a_guard_with_no_caller_did_not_fail_the_build.py.
-            from tbot.learning.model_proposed_books import (
+            from tbot.shadow_learning.learning.model_proposed_books import (
                 proposal_rows as model_proposed_book_rows,
             )
 
@@ -12313,7 +12313,7 @@ def create_app(state: DashboardState) -> FastAPI:
         examined a thousand contracts and refused every one looked exactly like
         a book whose rule had no view, and both looked exactly like a lab that
         had stopped running. Each row now carries what it actually did, counted
-        per cycle -- see `research/lab_heartbeat`.
+        per cycle -- see `shadow_learning/research/lab_heartbeat`.
         """
         board = getattr(state, "lab", None)
         if board is None:
@@ -12374,7 +12374,7 @@ def create_app(state: DashboardState) -> FastAPI:
                     "open_positions": s.open_positions,
                     # "hand" for the 24 books this repo declares directly, "model" for
                     # one that reached the registry through
-                    # tbot.learning.model_proposed_books.validate_proposal -- CLAUDE.md
+                    # tbot.shadow_learning.learning.model_proposed_books.validate_proposal -- CLAUDE.md
                     # section 3 singles out a model-authored book for extra scrutiny, and
                     # until this existed a reader could not tell one apart on the one
                     # leaderboard built to watch it (audit 2026-11-07 section 3.8). Not

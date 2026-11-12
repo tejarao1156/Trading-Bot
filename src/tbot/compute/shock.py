@@ -267,7 +267,7 @@ class IntradayVolumeFlag:
     because "premarket" in that pair's name would then be a lie.
 
     **Not wired into the live cycle as of 29 Oct 2026.** This is the reusable arithmetic a future
-    pre-registered test needs; nothing in :mod:`tbot.app` or :mod:`tbot.compute.opening_drive`
+    pre-registered test needs; nothing in :mod:`tbot.app` or :mod:`tbot.shadow_learning.compute.opening_drive`
     calls it yet. Wiring it in needs a new historical-volume reader threaded through the live
     cycle (``app.py``, the highest-stakes file in this repository), which is deliberately a
     separate, later, reviewed change -- not rushed in beside this one.

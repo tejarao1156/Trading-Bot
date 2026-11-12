@@ -24,9 +24,9 @@ import math
 import pytest
 
 from tbot.compute.marketview import build_view
-from tbot.compute.opening_drive import drive_funnel, select_contract
 from tbot.compute.volatility import Richness, assess_volatility
 from tbot.config import load_config
+from tbot.shadow_learning.compute.opening_drive import drive_funnel, select_contract
 from tests._capital_support import engine_for
 from tests.test_opening_drive import DAY, _at, _quote, _reading, _snapshot
 

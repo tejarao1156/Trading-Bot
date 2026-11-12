@@ -11,7 +11,7 @@ import inspect
 import pytest
 
 from tbot.ops.health import Level
-from tbot.research.lab import _capability
+from tbot.shadow_learning.research.lab import _capability
 
 
 # ===================================== 1. the lab graded an empty sample

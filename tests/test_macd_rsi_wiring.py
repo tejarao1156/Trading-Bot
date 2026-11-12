@@ -21,14 +21,14 @@ from types import SimpleNamespace
 import pytest
 
 import tbot.app as app_module
-from tbot.compute.macd_rsi import STRATEGY
 from tbot.data.bars import BarSeries
 from tbot.data.chain import ChainSnapshot
 from tbot.engine import CycleResult
 from tbot.market_calendar import ET
 from tbot.ops.health import Level
 from tbot.risk.portfolio import Lot, Position
-from tbot.storage import macd_rsi as store
+from tbot.shadow_learning.compute.macd_rsi import STRATEGY
+from tbot.shadow_learning.storage import macd_rsi as store
 from tests.macd_rsi_support import (
     Tape,
     bucket_close,
@@ -438,7 +438,7 @@ def test_the_drive_and_the_signal_desk_changed_when_macd_rsi_was_on(tmp_path, ca
 
 
 def test_the_existing_proposers_were_edited_by_the_macd_rsi_build():
-    from tbot.compute import opening_drive, signal_desk
+    from tbot.shadow_learning.compute import opening_drive, signal_desk
 
     sources = {
         "select_contract": inspect.getsource(opening_drive.select_contract),
@@ -482,11 +482,14 @@ BASE_DIGESTS: dict[str, str] = {
     # gate's `return []` is now bypassed when, and only when, the operator has set
     # `opening_drive_earn_back_override` true by hand -- never written by any nightly job.
     # Every other function above still matches.
+    # SEGREGATION Group G (12 Nov 2026) edited `_opening_drive_intents`'s comments only: the
+    # earn-back module they name moved to `tbot.shadow_learning.learning.drive_earn_back`. Compared
+    # with the base tree, the shadow_learning path segment removed, the function is identical.
     "select_contract": "751e1a7af8a1c2fe3ae83d4fd89dc77b9438d54af9b1a862d6cdea71d7ec5f90",
     "read_drive": "300f6759cfd62c92bdea96adde1793169c440993fc47672862d3547c8e0ae6b5",
     "DriveFilter": "fdf118a46b65aec72c8caed75d68b0fdb0f18e6639f8edf46dac8c9c6f6d16b4",
     "propose_signal_desk": "4f0b81b5360d4f7aa47bb1d9d2d4a520efce4bc5347b6c60bc33446bfe8e1663",
-    "_opening_drive_intents": "9d6acd67ca502ce1ff5cadeaa5e7f34dc86e9a8a4c49550078c4b3871674823a",
+    "_opening_drive_intents": "770fa8bcf636d0de677e440bafb96d01b5786a6b54c483c5ecf357a279a434ff",
 }
 
 

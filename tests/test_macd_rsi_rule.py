@@ -16,9 +16,9 @@ import itertools
 from dataclasses import replace
 from pathlib import Path
 
-from tbot.compute import macd_rsi as m
 from tbot.compute.indicators import macd, rsi
 from tbot.data.bars import Bar
+from tbot.shadow_learning.compute import macd_rsi as m
 from tests.macd_rsi_support import (
     BARS_PER_SESSION,
     SIGNAL_DAY,

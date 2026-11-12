@@ -14,9 +14,9 @@ import itertools
 import pytest
 
 from tbot.market_calendar import ET
-from tbot.strategy_space import evidence as ev
-from tbot.strategy_space import selector as sel
-from tbot.strategy_space.types import Fire, SideEvidence
+from tbot.shadow_learning.strategy_space import evidence as ev
+from tbot.shadow_learning.strategy_space import selector as sel
+from tbot.shadow_learning.strategy_space.types import Fire, SideEvidence
 
 BAR = dt.datetime(2026, 11, 3, 10, 5, tzinfo=ET)
 
@@ -160,7 +160,7 @@ def test_an_unreadable_fire_log_was_reported_as_a_reached_cap(tmp_path):
     capped = go([fire("S-A")], rows, fires_today=6, cap=6)
     assert "cap is reached (6 of 6)" in capped.reason and "unreadable" not in capped.reason
     # And the number the real log hands over is the one the selector knows.
-    from tbot.strategy_space import log as fire_log
+    from tbot.shadow_learning.strategy_space import log as fire_log
 
     torn = tmp_path / "fires.json"
     torn.write_text('{"schema": 1, "fills": {')

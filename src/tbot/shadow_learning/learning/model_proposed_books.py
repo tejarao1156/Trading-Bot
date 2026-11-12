@@ -5,7 +5,7 @@ this... just implement everything LLM in the shadow learning only", in the same
 exchange as "don't mess up paper trading... whatever changes you want to make, just
 make in the shadow trading." Read together, this is not "let a model set a price or a
 size" -- it is "let a model write a book's declarative rules", which
-``tbot.research.lab.BookSpec`` already exists to hold: its own docstring states "the
+``tbot.shadow_learning.research.lab.BookSpec`` already exists to hold: its own docstring states "the
 model writes rules, the engine computes results, and the two must not blur", a
 citation of the same design principle as CLAUDE.md section 3 (PRD.md 1.4, "Taken from
 the Arena guide, section 12"). So this module does one thing: turn a model's answer
@@ -46,9 +46,9 @@ import logging
 import sqlite3
 from dataclasses import dataclass
 
-from tbot.research.lab import BookSpec
-from tbot.research.lab_gates import PROFILES
-from tbot.research.lab_signals import SIGNALS
+from tbot.shadow_learning.research.lab import BookSpec
+from tbot.shadow_learning.research.lab_gates import PROFILES
+from tbot.shadow_learning.research.lab_signals import SIGNALS
 from tbot.storage.db import write_lock
 
 log = logging.getLogger(__name__)
@@ -62,7 +62,7 @@ __all__ = [
     "validate_proposal",
 ]
 
-# The range every hand-authored book in `tbot.research.lab.BOOKS` already lives inside,
+# The range every hand-authored book in `tbot.shadow_learning.research.lab.BOOKS` already lives inside,
 # measured directly from that tuple (6 Nov 2026) rather than invented: a model may
 # propose anywhere inside what has actually been explored, never a wider band that
 # would be a change to the lab's own scope, not a new book in it.
@@ -121,8 +121,8 @@ def validate_proposal(proposal: BookProposal) -> BookSpec | RejectedProposal:
 
     Never clamps a value into range and never guesses a missing one -- CLAUDE.md
     section 3: "a parse failure is never a trade." ``signal`` must be one
-    ``tbot.research.lab_signals.SIGNALS`` already knows and ``gates`` one
-    ``tbot.research.lab_gates.PROFILES`` already knows, so every protection
+    ``tbot.shadow_learning.research.lab_signals.SIGNALS`` already knows and ``gates`` one
+    ``tbot.shadow_learning.research.lab_gates.PROFILES`` already knows, so every protection
     `NEVER_LOOSENED` states applies to this book exactly as it does to the 24
     hand-authored ones; `BookSpec.__post_init__` itself refuses an unknown
     ``gates`` name (via `gate_profile`) and an inconsistent `signal`/`schedule`

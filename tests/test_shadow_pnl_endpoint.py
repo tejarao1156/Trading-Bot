@@ -6,7 +6,7 @@ Every number here is `graded_by_signal`'s own statistic (CLAUDE.md section 5:
 a row count is not a sample size), never a second computation of it. Verified
 tonight against the live store: `strategy_space` has written zero rows to
 `shadow_prediction` ever -- its own shadow activity lives in a separate store
-(`tbot.strategy_space.shadow.ShadowBook`), confirmed by
+(`tbot.shadow_learning.strategy_space.shadow.ShadowBook`), confirmed by
 `tbot.learning.tier_promotion`'s own docstring -- so this endpoint must say so
 explicitly rather than serve a fabricated zero-valued row that reads as "it
 ran and did nothing".

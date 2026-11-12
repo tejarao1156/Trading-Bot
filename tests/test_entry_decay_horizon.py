@@ -35,7 +35,6 @@ import tbot
 import tbot.app as app_mod
 from tbot.app import build
 from tbot.compute import contract_selection as cs
-from tbot.compute.opening_drive import select_contract
 from tbot.compute.repricer import round_to_tick
 from tbot.config import (
     DEFAULTS,
@@ -58,6 +57,7 @@ from tbot.risk.exits import (
     entry_decay_ceiling,
     entry_decay_horizon_hours,
 )
+from tbot.shadow_learning.compute.opening_drive import select_contract
 from tbot.storage import config_sync
 from tbot.storage.config_sync import apply_overlay, remedy_for
 from tbot.storage.config_table import BOUNDS, validate_overlay
@@ -216,7 +216,7 @@ def test_a_nan_mid_under_a_finite_theta_passed_the_decay_ceiling():
         assert _pick([q], load_config(env={})) is None
     # and at the DECAY stage itself, which is where the guard lives in the drive: the stage
     # the selection and the funnel both ask (``DriveFilter.slow_enough``), at every horizon
-    from tbot.compute.opening_drive import DriveFilter
+    from tbot.shadow_learning.compute.opening_drive import DriveFilter
 
     for horizon in (0.5, 1.0, 2.0):
         flt = DriveFilter.build(_read(), asof=DAY, vols=None, budget=250.0, offered=None,
@@ -735,7 +735,7 @@ def test_the_entry_arms_registry_pooled_picks_made_under_a_different_decay_horiz
     so output made under another rule never pools with the old. The horizon decides it now, and
     a hash that did not move with it would pool 130%-a-day picks with 65%-a-day ones. Adding the
     key moves every registry hash ONCE, which is expected; moving the value moves it again."""
-    from tbot.research import entry_arms as ea
+    from tbot.shadow_learning.research import entry_arms as ea
     from tests.test_entry_arms import CFG
 
     assert KEY in ea.SELECTION_CONFIG_KEYS

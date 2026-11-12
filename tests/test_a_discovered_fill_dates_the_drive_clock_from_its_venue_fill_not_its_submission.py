@@ -36,10 +36,10 @@ import datetime as dt
 
 from tbot.app import _note_opening_drive
 from tbot.broker.base import Fill, OrderStatus, PlacedOrder
-from tbot.compute.opening_drive import STRATEGY, OpeningDriveLog
 from tbot.engine import DiscoveredBooking
 from tbot.market_calendar import ET
 from tbot.risk.order import Leg, OrderIntent, Side
+from tbot.shadow_learning.compute.opening_drive import STRATEGY, OpeningDriveLog
 from tests.test_strategy_lab import _quote
 
 DAY = dt.date(2026, 9, 25)

@@ -2,10 +2,10 @@
 
 SEGREGATION-PLAN step 3 (``docs/SEGREGATION-PLAN-2026-11-11.md``, bucket 1c), 11 Nov 2026.
 
-The mistake. ``strategy_space`` (``tbot.strategy_space.live``) and MACD/RSI
+The mistake. ``strategy_space`` (``tbot.shadow_learning.strategy_space.live``) and MACD/RSI
 (``tbot.app._macd_rsi_intents``) pick a contract with ``select_contract``, size it with
 ``drive_budget``, explain an empty pick with ``drive_funnel``, and hand all three a
-``DriveReading``. All four lived in ``tbot/compute/opening_drive.py``, the opening drive's own
+``DriveReading``. All four lived in ``tbot/shadow_learning/compute/opening_drive.py``, the opening drive's own
 module. So a change made there for the opening drive's own reasons also changed what the other
 two strategies buy. Nobody had to decide that for it to happen.
 
@@ -39,12 +39,12 @@ import pytest
 
 import tbot
 from tbot.compute import contract_selection as cs
-from tbot.compute import opening_drive as od
+from tbot.shadow_learning.compute import opening_drive as od
 from tests._recorded_drive_chains import GOLDEN, scenarios, select_kwargs
 
 SRC = pathlib.Path(tbot.__file__).parent
 NEUTRAL = SRC / "compute" / "contract_selection.py"
-DRIVE = SRC / "compute" / "opening_drive.py"
+DRIVE = SRC / "shadow_learning" / "compute" / "opening_drive.py"
 
 MOVED_CODE = ("DriveReading", "DriveFilter", "DriveFunnel", "FunnelStage",
               "select_contract", "drive_budget", "drive_funnel", "lab_budget",
@@ -59,14 +59,14 @@ MOVED_VALUES = ("MIN_DTE", "STAGES", "RULE_OF", "BUDGET_SHARE_KEY", "DEFAULT_BUD
 REEXPORTED = (*MOVED_CODE, "MIN_DTE", "STAGES", "RULE_OF", "ASSUMED_BOOK_DELAY_S")
 """The moved names that were in ``opening_drive.__all__``: an old import of any of them must
 still work. ``BUDGET_SHARE_KEY`` and ``DEFAULT_BUDGET_SHARE`` were never in it; their one outside
-reader (``research.entry_arms``) now reads them from the neutral module."""
+reader (``shadow_learning.research.entry_arms``) now reads them from the neutral module."""
 
-STRATEGIES = ("tbot.compute.opening_drive", "tbot.compute.macd_rsi", "tbot.compute.signal_desk",
-              "tbot.paper_trading.compute.long_term", "tbot.paper_trading.risk.long_term_exits", "tbot.strategy_space")
+STRATEGIES = ("tbot.shadow_learning.compute.opening_drive", "tbot.shadow_learning.compute.macd_rsi", "tbot.shadow_learning.compute.signal_desk",
+              "tbot.paper_trading.compute.long_term", "tbot.paper_trading.risk.long_term_exits", "tbot.shadow_learning.strategy_space")
 """Modules a strategy owns. The neutral module may import none of them."""
 
-CALLERS = ("strategy_space/live.py", "strategy_space/backtest.py", "app.py",
-           "research/cost_alternatives.py", "research/entry_arms.py",
+CALLERS = ("shadow_learning/strategy_space/live.py", "shadow_learning/strategy_space/backtest.py", "app.py",
+           "research/cost_alternatives.py", "shadow_learning/research/entry_arms.py",
            "learning/parameter_candidates.py")
 """Every module outside ``opening_drive`` that picks, sizes or explains a contract the way the
 drive does: the strategy space (live and its backtest), MACD/RSI (in ``app.py``) and the shadow
@@ -181,7 +181,7 @@ def test_the_type_only_import_carries_annotations_and_nothing_else():
         assert not block.orelse
         for stmt in block.body:
             assert isinstance(stmt, ast.ImportFrom), ast.dump(stmt)
-            assert stmt.module == "tbot.compute.opening_drive", stmt.module
+            assert stmt.module == "tbot.shadow_learning.compute.opening_drive", stmt.module
             assert {a.name for a in stmt.names} <= {"ChartVerdict", "TrendStrengthReading"}
 
 
@@ -190,11 +190,11 @@ def _drive_aliases(tree: ast.AST) -> set[str]:
     """Names a module binds to the ``opening_drive`` module object itself."""
     out: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module == "tbot.compute":
+        if isinstance(node, ast.ImportFrom) and node.module == "tbot.shadow_learning.compute":
             out.update(a.asname or a.name for a in node.names if a.name == "opening_drive")
         elif isinstance(node, ast.Import):
             out.update(a.asname for a in node.names
-                       if a.name == "tbot.compute.opening_drive" and a.asname)
+                       if a.name == "tbot.shadow_learning.compute.opening_drive" and a.asname)
     return out
 
 
@@ -209,7 +209,7 @@ def test_strategy_space_and_macd_rsi_still_imported_the_selection_from_the_openi
         tree = ast.parse((SRC / rel).read_text())
         aliases = _drive_aliases(tree)
         for node in ast.walk(tree):
-            if (isinstance(node, ast.ImportFrom) and node.module == "tbot.compute.opening_drive"):
+            if (isinstance(node, ast.ImportFrom) and node.module == "tbot.shadow_learning.compute.opening_drive"):
                 offenders += [f"{rel}:{node.lineno} imports {a.name} from opening_drive"
                               for a in node.names if a.name in moved]
             elif (isinstance(node, ast.Attribute) and node.attr in moved
@@ -218,7 +218,7 @@ def test_strategy_space_and_macd_rsi_still_imported_the_selection_from_the_openi
     assert not offenders, "\n".join(offenders)
 
     wanted = {"select_contract", "drive_budget", "drive_funnel", "DriveReading"}
-    for rel in ("strategy_space/live.py", "app.py"):
+    for rel in ("shadow_learning/strategy_space/live.py", "app.py"):
         tree = ast.parse((SRC / rel).read_text())
         taken = {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)
                  and n.module == "tbot.compute.contract_selection" for a in n.names}

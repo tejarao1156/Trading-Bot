@@ -19,8 +19,8 @@ from test_signal_desk import NOW, chain  # noqa: F401  (fixture)
 from tbot.compute.gex import GammaRegime, RegimeRead
 from tbot.compute.marketview import build_view
 from tbot.compute.regime import Extension, Momentum
-from tbot.compute.signal_desk import LIVE_SIGNALS
-from tbot.research.lab_signals import (
+from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS
+from tbot.shadow_learning.research.lab_signals import (
     LAB_ONLY_SIGNALS,
     SIGNALS,
     momentum,

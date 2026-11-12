@@ -25,7 +25,6 @@ import pytest
 
 import tbot
 from tbot.app import build
-from tbot.compute import macd_rsi as rule
 from tbot.config import (
     _CEILINGS,
     DEFAULTS,
@@ -39,6 +38,7 @@ from tbot.config import (
     load_config,
     standing_rollback_rows,
 )
+from tbot.shadow_learning.compute import macd_rsi as rule
 from tbot.storage import config_sync
 from tbot.storage.config_sync import apply_overlay, remedy_for
 from tbot.storage.config_table import BOUNDS, validate_overlay
@@ -137,7 +137,7 @@ def test_a_bound_was_missing_for_a_macd_rsi_key():
 
 
 def test_the_macd_rsi_reader_and_the_settings_row_bounded_a_dial_differently():
-    """``compute.macd_rsi._PARAM_RANGES`` is the reader's own lock: a bad value there falls back to
+    """``shadow_learning.compute.macd_rsi._PARAM_RANGES`` is the reader's own lock: a bad value there falls back to
     the shipped default. If it drifts from the range the settings row and the environment line are
     held to, a value is legal by one road and silently replaced on the other.
 
@@ -450,7 +450,7 @@ def test_a_macd_rsi_key_was_read_by_nobody():
     """A key that is declared, bounded, described on the Switches page and read by nothing is the
     "built, tested and never called" defect: the operator sets it, nothing changes. Each key must
     appear as an exact string constant in a module that is not ``config.py``, ``config_table.py``
-    or the page that lists every switch -- the dials in ``compute/macd_rsi.py``, the switches, the
+    or the page that lists every switch -- the dials in ``shadow_learning/compute/macd_rsi.py``, the switches, the
     fire count, the cool-off and the take-profit target in the module that proposes, exits and
     boots. (Expected red on the settings-and-page branch alone, until the strategy's own wiring is
     merged: that wiring is what these names are for.)"""

@@ -1,6 +1,6 @@
 """The live signal desk: the lab's own direction generators, run for real.
 
-``tbot.research.lab_signals`` has six generators behind a uniform interface,
+``tbot.shadow_learning.research.lab_signals`` has six generators behind a uniform interface,
 ``reading_for(view, name, ...) -> ConfidenceReading | None`` --
 ``conviction``, ``momentum``, ``mean_reversion``, ``macd_cross``,
 ``negative_gamma`` and ``clock``. Until this module they had only ever run
@@ -23,7 +23,7 @@ and it is a *deliberate* one, not an oversight -- see :data:`LIVE_SIGNALS`.
 
 **Money.** Every signal below, and its mirror, is paper-only. See
 :mod:`tbot.compute.money_gate`, which this module shares with
-:func:`tbot.compute.opening_drive.read_drive` rather than asking the question
+:func:`tbot.shadow_learning.compute.opening_drive.read_drive` rather than asking the question
 a second, different way. Treat that gate as the single most important thing
 this module does.
 
@@ -31,7 +31,7 @@ this module does.
 desk's own acting threshold, the candidate is scored through
 :func:`tbot.compute.decision.rank_contracts` and
 :func:`tbot.compute.decision.apply_volatility` -- the same functions, the
-same call shape ``tbot.research.lab.StrategyLab`` already uses for its own
+same call shape ``tbot.shadow_learning.research.lab.StrategyLab`` already uses for its own
 books (``regime=None``, because every ``lab_signals`` reading already folds
 the chart in where it is relevant, and scoring the chart again would count
 one instrument's reading twice -- see ``lab_signals.conviction``'s own
@@ -62,9 +62,9 @@ from tbot.compute.marketview import MarketView, entry_limit
 from tbot.compute.money_gate import real_money_refusal
 from tbot.compute.repricer import reprice
 from tbot.data.chain import ChainSnapshot
-from tbot.research.lab_signals import SIGNALS, reading_for
 from tbot.risk.cost_gate import cost_gate, passes_cost_gate
 from tbot.risk.order import Leg, OrderIntent, Side
+from tbot.shadow_learning.research.lab_signals import SIGNALS, reading_for
 
 log = logging.getLogger(__name__)
 
@@ -75,7 +75,7 @@ LIVE_SIGNALS: tuple[str, ...] = tuple(name for name in SIGNALS if name != "clock
 """Every ``lab_signals`` generator this desk runs, in a stable order.
 
 Stable so a cycle's candidates are reproducible from its inputs alone, and
-derived from :data:`tbot.research.lab_signals.SIGNALS` rather than typed out a
+derived from :data:`tbot.shadow_learning.research.lab_signals.SIGNALS` rather than typed out a
 second time, so a signal added to the registry is added here automatically
 and a name removed from it cannot go on being asked for.
 
@@ -370,7 +370,7 @@ def _best_intent(reading, *, tag: str, rows: list, view: MarketView,
     Only the side the reading actually expresses is ranked. ``rank_contracts``
     alone does not exclude the other side -- ``score_contract``'s flow factor
     merely penalises it (0.35, "a P does not express a up view") -- and at an
-    exploring bar that penalty is not fatal. ``tbot.research.lab.StrategyLab``
+    exploring bar that penalty is not fatal. ``tbot.shadow_learning.research.lab.StrategyLab``
     measured exactly this on 2026-09-08: without the filter, a book and its
     own mirror both held calls *and* puts, and "the pair -- the thing that
     makes an inverted book interpretable -- measured nothing." The filter is

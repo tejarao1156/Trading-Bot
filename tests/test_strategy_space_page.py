@@ -619,7 +619,7 @@ def test_the_real_catalogue_did_not_draw_54_boxes_on_the_page(tmp_path):
     the way the live stage builds them (every entry's fields, then the bot's own four), so a field
     the catalogue names differently, a decision the page does not know, or a bot tab that is not a
     tab shows up here. Skipped until the catalogue module (group G1) is in the tree."""
-    catalog = pytest.importorskip("tbot.strategy_space.catalog")
+    catalog = pytest.importorskip("tbot.shadow_learning.strategy_space.catalog")
     boxes = []
     for entry in catalog.CATALOG:
         box = {"id": entry.id, "kind": "gallery", "title": entry.title,
@@ -749,7 +749,7 @@ def test_the_synthetic_served_body_drifted_from_the_real_one(tmp_path):
 def test_the_reader_counted_boxes_the_catalogue_does_not_have():
     """The page promises 54 boxes. When the catalogue module (group G1) exists, its own counts
     must be the ones the reader expects, or the page would call a complete view incomplete."""
-    catalog = pytest.importorskip("tbot.strategy_space.catalog")
+    catalog = pytest.importorskip("tbot.shadow_learning.strategy_space.catalog")
     from collections import Counter
 
     by_decision = Counter(e.decision for e in catalog.CATALOG)

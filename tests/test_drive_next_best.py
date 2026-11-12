@@ -43,7 +43,6 @@ from tbot.compute.drive_next_best import (
     held_contracts,
 )
 from tbot.compute.marketview import MarketView
-from tbot.compute.opening_drive import STAGES, drive_funnel, select_contract
 from tbot.compute.volatility import FAIR_BAND, Richness, VolReading
 from tbot.config import (
     DEFAULTS,
@@ -60,6 +59,7 @@ from tbot.risk.cost_gate import cost_gate_reading
 from tbot.risk.order import AccountState
 from tbot.risk.portfolio import Portfolio
 from tbot.risk.rules import RuleContext, r2_max_position
+from tbot.shadow_learning.compute.opening_drive import STAGES, drive_funnel, select_contract
 from tbot.storage import config_sync
 from tbot.storage.config_sync import apply_overlay, remedy_for
 from tbot.storage.config_table import BOUNDS, validate_overlay
@@ -686,11 +686,11 @@ def test_the_shared_fair_band_moved_with_the_drive_dial():
         text = path.read_text()
         if "opening_drive_rich_premium_max" in text or "RICH_BAND_KEY" in text:
             readers.append(path.relative_to(SRC).as_posix())
-    allowed = {"config.py", "compute/drive_next_best.py", "compute/opening_drive.py",
+    allowed = {"config.py", "compute/drive_next_best.py", "shadow_learning/compute/opening_drive.py",
                "risk/cost_gate.py", "storage/config_table.py", "app.py", "web/api.py",
                "web/static/index.html"}
     assert set(readers) <= allowed, sorted(set(readers) - allowed)
-    for forbidden in ("compute/volatility.py", "compute/signal_desk.py", "compute/decision.py",
+    for forbidden in ("compute/volatility.py", "shadow_learning/compute/signal_desk.py", "compute/decision.py",
                       "risk/rules.py", "compute/marketview.py"):
         assert forbidden not in readers, forbidden
 
@@ -905,7 +905,7 @@ def test_the_entry_arms_registry_cannot_see_the_rich_band():
     in its registry hash: adding it would split every pooled sample for a number that moves no
     shadow pick. If the shadow ever replays the surface, the line below must change and the key
     must join the registry."""
-    from tbot.research import entry_arms as ea
+    from tbot.shadow_learning.research import entry_arms as ea
 
     assert ea.RICH_SURFACE_FILTER == "not replayed" or KEY in ea.SELECTION_CONFIG_KEYS
     from tests.test_entry_arms import CFG
@@ -932,8 +932,8 @@ def _cooloff_scene(kind, *, exclude, config=None, at=None, seed_sold=None):
     ``result.cooled_off`` to the selection (the fix) or not (the mistake). Returns the engine and
     a dict the proposer fills with what it saw and picked.
     """
-    from tbot.compute.opening_drive import DriveReading
     from tbot.risk.exits import ExitRules
+    from tbot.shadow_learning.compute.opening_drive import DriveReading
     from tests.test_blind_w1_engine import (
         MIDDAY,
         OCC,
@@ -1133,11 +1133,11 @@ def _propose_cooled(app, snapshot, cooled_off, *, ingest=FRESH):
     """The real proposer on the recorded 3 Sep chain, handed ``cooled_off`` on the cycle's
     result exactly as ``Engine.tick`` hands it (``_propose`` builds its own result and cannot)."""
     from tbot.app import _make_proposer
-    from tbot.compute.opening_drive import STRATEGY
     from tbot.data.bars import Bar, BarSeries
     from tbot.engine import CycleResult
     from tbot.market_calendar import session_for
     from tbot.ops.health import Level
+    from tbot.shadow_learning.compute.opening_drive import STRATEGY
 
     session = session_for(AT.date())
     bars = [Bar(ts=session.open, open=400.0, high=402.0, low=400.0, close=402.0, volume=500_000)]

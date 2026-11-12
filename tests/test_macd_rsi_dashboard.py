@@ -26,8 +26,8 @@ from tbot.compute.timeto import market_date
 from tbot.engine import CycleResult
 from tbot.market_calendar import ET
 from tbot.ops.health import Level
+from tbot.shadow_learning.storage import macd_rsi as store
 from tbot.storage import db
-from tbot.storage import macd_rsi as store
 from tbot.web import api as api_mod
 from tbot.web.api import DashboardState, create_app
 from tests.page_harness import js, run_page
@@ -270,7 +270,7 @@ def build_a_day(conn) -> dict:
 
 
 def test_the_macd_rsi_rows_round_trip_through_a_real_ledger(tmp_path):
-    """Written by ``storage.macd_rsi`` on one connection, read by the endpoint on the private
+    """Written by ``shadow_learning.storage.macd_rsi`` on one connection, read by the endpoint on the private
     read-only one: every row of the day, in order, in Eastern, an outcome like ``refused-by-R17``
     verbatim, the grades, and the two record-only move columns passed through untouched."""
     conn = migrated(tmp_path)

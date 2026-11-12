@@ -70,8 +70,8 @@ from tbot.data import events as ev
 from tbot.learning.evidence import MIN_INDEPENDENT
 from tbot.market_calendar import ET, Session, session_for
 from tbot.research import cost_alternatives as ca
-from tbot.research import entry_arms as ea
 from tbot.research.readiness import MIN_TRADING_DAYS
+from tbot.shadow_learning.research import entry_arms as ea
 
 __all__ = [
     "ARMS",

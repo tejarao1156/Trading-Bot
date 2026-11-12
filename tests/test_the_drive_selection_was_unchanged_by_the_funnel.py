@@ -17,7 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 
-from tbot.compute.opening_drive import select_contract
+from tbot.shadow_learning.compute.opening_drive import select_contract
 from tests._recorded_drive_chains import GOLDEN, scenarios, select_kwargs
 
 

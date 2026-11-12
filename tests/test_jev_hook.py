@@ -324,8 +324,8 @@ def test_the_refusal_rule_waited_on_jev(tmp_path):
             imported.add(node.module)
     assert not imported & {"httpx", "requests", "socket", "sqlite3", "urllib", "asyncio",
                            "threading", "subprocess", "fcntl", "tbot.llm", "tbot.agents",
-                           "tbot.storage", "tbot.paper_trading.storage"}, sorted(imported)
-    assert not any(m.startswith(("tbot.llm", "tbot.agents", "tbot.storage",
+                           "tbot.storage", "tbot.shadow_learning.storage", "tbot.paper_trading.storage"}, sorted(imported)
+    assert not any(m.startswith(("tbot.llm", "tbot.agents", "tbot.storage", "tbot.shadow_learning.storage",
                                               "tbot.paper_trading.storage")) for m in imported)
 
 
@@ -412,7 +412,7 @@ def test_a_spread_was_given_a_direction_it_did_not_have(tmp_path):
 
 
 def test_the_named_strategy_drifted_from_the_drives_own_constant():
-    from tbot.compute.opening_drive import STRATEGY
+    from tbot.shadow_learning.compute.opening_drive import STRATEGY
 
     assert jev_hook.NAMED_STRATEGY == STRATEGY
 

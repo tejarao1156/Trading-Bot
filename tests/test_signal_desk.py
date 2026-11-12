@@ -21,12 +21,12 @@ from test_strategy_lab import _quote
 from tbot.compute.decision import sized_for_level
 from tbot.compute.marketview import build_view
 from tbot.compute.regime import Extension, Momentum
-from tbot.compute.signal_desk import LIVE_SIGNALS, propose_signal_desk
 from tbot.config import load_config
 from tbot.data.chain import ChainSnapshot
 from tbot.engine import CycleResult
 from tbot.ops.health import Level
-from tbot.research.lab_signals import SIGNALS, reading_for
+from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS, propose_signal_desk
+from tbot.shadow_learning.research.lab_signals import SIGNALS, reading_for
 
 NOW = dt.datetime(2026, 9, 8, 14, 30, tzinfo=dt.UTC)      # 10:30 ET, a full session
 
@@ -139,7 +139,7 @@ def test_a_signal_that_throws_is_caught_and_the_rest_still_run(hot_view, cfg,
     exactly that promise, on the desk that is untested-edge code going live
     for the first time.
     """
-    import tbot.compute.signal_desk as sd
+    import tbot.shadow_learning.compute.signal_desk as sd
 
     real = sd.reading_for
 
@@ -166,7 +166,7 @@ def test_propose_signal_desk_itself_never_escapes_the_proposer(hot_view, cfg,
     path's candidates too. Exercised directly here against the function the
     inner guard cannot reach: a raise before the per-signal loop even starts.
     """
-    import tbot.compute.signal_desk as sd
+    import tbot.shadow_learning.compute.signal_desk as sd
 
     def _boom(*a, **kw):
         raise RuntimeError("setup blew up")
@@ -219,7 +219,7 @@ def test_tagged_the_way_the_opening_drive_tags_itself(hot_view, cfg):
 
 # ---------------------------------------------- rank only what you can buy
 def test_only_the_side_the_reading_expresses_is_ranked(hot_view, cfg):
-    """`tbot.research.lab.StrategyLab` measured this exact defect on
+    """`tbot.shadow_learning.research.lab.StrategyLab` measured this exact defect on
     2026-09-08: without a hard filter on the side, a book and its own mirror
     both held calls AND puts, and "the pair -- the thing that makes an
     inverted book interpretable -- measured nothing." This is the regression
@@ -283,11 +283,11 @@ def test_quantity_is_zero_when_the_ladder_says_the_level_may_not_open(hot_view,
 
 
 def test_sized_for_level_is_the_one_and_only_implementation():
-    """`tbot.app._sized_for_level` and `tbot.compute.signal_desk`'s own sizing
+    """`tbot.app._sized_for_level` and `tbot.shadow_learning.compute.signal_desk`'s own sizing
     are the same function object, not two copies that can drift apart.
     """
     import tbot.app as app
-    import tbot.compute.signal_desk as sd
+    import tbot.shadow_learning.compute.signal_desk as sd
 
     assert app._sized_for_level is sized_for_level
     # signal_desk imports `sized_for_level` directly (see its own imports);

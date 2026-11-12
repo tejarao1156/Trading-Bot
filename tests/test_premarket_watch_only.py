@@ -44,7 +44,7 @@ MINE = {"tbot.compute.premarket": SRC / "compute" / "premarket.py",
 
 FORBIDDEN_IMPORTS = (
     "tbot.broker", "tbot.risk", "tbot.paper_trading.risk", "tbot.engine", "tbot.money",
-    "tbot.compute.decision", "tbot.compute.money_gate", "tbot.compute.signal_desk",
+    "tbot.compute.decision", "tbot.compute.money_gate", "tbot.shadow_learning.compute.signal_desk",
     "tbot.learning.loop", "tbot.learning.calibration", "tbot.learning.promotion",
     "tbot.learning.earned", "tbot.learning.reading_prior",
     "tbot.learning.learned_rate", "tbot.learning.shadow", "tbot.llm", "tbot.agents",
@@ -130,9 +130,9 @@ def test_the_premarket_tag_joined_the_signal_desk_family():
     too."""
     import importlib
 
-    from tbot.compute.signal_desk import LIVE_SIGNALS
     from tbot.learning.reading_prior import k_claims
-    from tbot.research.lab_signals import SIGNALS
+    from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS
+    from tbot.shadow_learning.research.lab_signals import SIGNALS
 
     assert not [n for n in (*SIGNALS, *LIVE_SIGNALS) if "premarket" in n.lower()]
     assert k_claims() == len(LIVE_SIGNALS)
@@ -152,7 +152,7 @@ def test_the_premarket_tag_joined_the_signal_desk_family():
     assert set(LIVE_SIGNALS) <= set(SIGNALS)
 
     # ...and the modules that build the desk do not import the predictor at all.
-    for rel in ("compute/signal_desk.py", "research/lab_signals.py",
+    for rel in ("shadow_learning/compute/signal_desk.py", "shadow_learning/research/lab_signals.py",
                 "learning/reading_prior.py"):
         bad = sorted(name for name in _imports(SRC / rel)
                      for m in MINE if _under(name, m))
@@ -326,7 +326,7 @@ already = [m for m in mine if m in sys.modules]
 assert not already, "a dependency imports the predictor: %s" % already
 
 from tbot.storage import db
-from tbot.research.lab_signals import SIGNALS
+from tbot.shadow_learning.research.lab_signals import SIGNALS
 
 events = []
 CODE = (".py", ".pyc", ".so", ".pyd")

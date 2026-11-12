@@ -24,8 +24,8 @@ import pytest
 
 from tbot.compute.indicators import rsi
 from tbot.market_calendar import ET, session_for
-from tbot.strategy_space import backtest as bt
-from tbot.strategy_space.types import Bar, Fire, SignalSpec
+from tbot.shadow_learning.strategy_space import backtest as bt
+from tbot.shadow_learning.strategy_space.types import Bar, Fire, SignalSpec
 from tests.strategy_space_backtest_support import (
     EARLY_CLOSE_DAY,
     SENTINEL,
@@ -610,8 +610,8 @@ def test_the_selection_prefilter_changed_the_pick(tmp_path):
     """The array prefilter is a subset of select_contract's own stages: it must never change its answer."""
     import random
 
-    from tbot.compute.opening_drive import lab_budget
     from tbot.research import cost_alternatives as ca
+    from tbot.shadow_learning.compute.opening_drive import lab_budget
 
     rng = random.Random(7)
     day = BOOK_DAY
@@ -673,8 +673,8 @@ def test_the_prefilter_cut_the_traded_expiry_window(tmp_path):
     the fast pick is ``None`` where the unfiltered pick is a contract. The random chain of the test above
     cannot see this: its far expiries are 30 and 120 days, and the 60-day put in it is never the pick.
     """
-    from tbot.compute.opening_drive import lab_budget
     from tbot.research import cost_alternatives as ca
+    from tbot.shadow_learning.compute.opening_drive import lab_budget
     from tests.strategy_space_backtest_support import occ_of
 
     day = BOOK_DAY
@@ -1462,9 +1462,9 @@ def test_a_naive_timestamp_was_read_as_utc(ramp_tape):
 # ------------------------------------------------------------------ the whole run, through the real library
 def real_library(seen: dict | None = None) -> bt.SignalLibrary:
     """The real G1 modules, with the bars each spec was handed recorded (the first call is the tape's)."""
-    from tbot.strategy_space import bars as ss_bars
-    from tbot.strategy_space import catalog as ss_catalog
-    from tbot.strategy_space import signals as ss_signals
+    from tbot.shadow_learning.strategy_space import bars as ss_bars
+    from tbot.shadow_learning.strategy_space import catalog as ss_catalog
+    from tbot.shadow_learning.strategy_space import signals as ss_signals
 
     def history_fires(spec, bars):
         if seen is not None:
@@ -1532,9 +1532,9 @@ def test_a_fire_vanished_between_the_library_and_the_sample(real_world):
     root, _days = real_world
     data = bt.load_data(root, expected_splits=())
     payload = bt.run(data, library=real_library())
-    from tbot.strategy_space import bars as ss_bars
-    from tbot.strategy_space import catalog as ss_catalog
-    from tbot.strategy_space import signals as ss_signals
+    from tbot.shadow_learning.strategy_space import bars as ss_bars
+    from tbot.shadow_learning.strategy_space import catalog as ss_catalog
+    from tbot.shadow_learning.strategy_space import signals as ss_signals
 
     assert [(r["strategy_id"], r["side"]) for r in payload["sides"]] == [
         (s.strategy_id, side) for s in ss_catalog.SPECS for side in ("call", "put")]
@@ -1562,9 +1562,9 @@ def test_the_option_tier_lost_a_fire_between_the_library_and_the_book(real_world
     root, _days = real_world
     data = bt.load_data(root, expected_splits=())
     payload = bt.run(data, library=real_library())
-    from tbot.strategy_space import bars as ss_bars
-    from tbot.strategy_space import catalog as ss_catalog
-    from tbot.strategy_space import signals as ss_signals
+    from tbot.shadow_learning.strategy_space import bars as ss_bars
+    from tbot.shadow_learning.strategy_space import catalog as ss_catalog
+    from tbot.shadow_learning.strategy_space import signals as ss_signals
 
     webull = sorted((b for d in data.books.option_sessions for b in data.books.bars[d]), key=lambda b: b.ts)
     minutes = ss_bars.from_bot_bars(webull)
@@ -1585,8 +1585,8 @@ def test_the_option_tier_lost_a_fire_between_the_library_and_the_book(real_world
 
 
 def test_a_weekend_fire_was_entered_before_the_next_session(real_world):
-    from tbot.strategy_space import catalog as ss_catalog
-    from tbot.strategy_space import signals as ss_signals
+    from tbot.shadow_learning.strategy_space import catalog as ss_catalog
+    from tbot.shadow_learning.strategy_space import signals as ss_signals
 
     spec = next(s for s in ss_catalog.SPECS if s.strategy_id == "S-RSI35D")
     friday = dt.date(2026, 3, 6)

@@ -22,11 +22,11 @@ from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 
-from tbot.compute.opening_drive import DriveReading
 from tbot.compute.volatility import VolReading
 from tbot.config import load_config
 from tbot.data.chain import ChainSnapshot, OptionQuote, parse_cboe
 from tbot.market_calendar import ET
+from tbot.shadow_learning.compute.opening_drive import DriveReading
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
 from tests.legacy_friday import LEGACY_FRIDAY
 

@@ -1,6 +1,6 @@
 """The standing VRP shadow arm's pure compute layer (S4, 8 Nov 2026 backlog item).
 
-``tbot.research.vrp_shadow`` builds eight hypothetical short-premium structures off a chain
+``tbot.shadow_learning.research.vrp_shadow`` builds eight hypothetical short-premium structures off a chain
 snapshot, prices them pessimistically (SELL at bid, BUY at ask to open; the reverse to close),
 and says when a session's flatten cutoff has arrived. Every test here works on a hand-built
 snapshot -- never the network, never a database.
@@ -14,7 +14,7 @@ import pytest
 
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.market_calendar import ET
-from tbot.research.vrp_shadow import (
+from tbot.shadow_learning.research.vrp_shadow import (
     MAX_SNAPSHOT_AGE_S,
     MIN_QUOTABLE_IN_EXPIRY,
     STRUCTURES,

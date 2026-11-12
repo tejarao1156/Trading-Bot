@@ -29,14 +29,6 @@ from pathlib import Path
 import pytest
 
 from tbot.app import build
-from tbot.compute.opening_drive import (
-    CHART_GATE_KEY,
-    CHART_REFIRE_GAP_KEY,
-    DIRECTIONAL_KEY,
-    MOVE_CHANGE_AGREES_KEY,
-    MOVE_CHANGE_KEY,
-    OpeningDriveLog,
-)
 from tbot.config import (
     CHART_GATE_PINNED,
     CHART_GATE_RANGES,
@@ -44,6 +36,14 @@ from tbot.config import (
     ENV_RANGES,
     load_config,
     standing_rollback_rows,
+)
+from tbot.shadow_learning.compute.opening_drive import (
+    CHART_GATE_KEY,
+    CHART_REFIRE_GAP_KEY,
+    DIRECTIONAL_KEY,
+    MOVE_CHANGE_AGREES_KEY,
+    MOVE_CHANGE_KEY,
+    OpeningDriveLog,
 )
 from tbot.storage import config_sync
 from tbot.storage.config_sync import apply_overlay, remedy_for
@@ -208,7 +208,7 @@ def test_a_restart_forgot_the_move_the_last_fire_was_taken_at(tmp_path):
 # =========================================================================================
 def test_the_refire_move_change_was_read_by_the_drive_and_reachable_by_nothing():
     """A wiring audit (13 Oct 2026): ``drive_refire_min_move_change`` was read by ``read_drive``
-    and ``research.entry_arms`` and was not a declared key, so no ``TBOT_*`` line and no
+    and ``shadow_learning.research.entry_arms`` and was not a declared key, so no ``TBOT_*`` line and no
     settings row could reach it. It is declared, at the value the reader fell back to (the
     trigger's, 0.003, then). It is its own number now: the trigger moved to 0.0015 on paper by the
     operator's decision (DRIVE-TRIGGER) and this one stayed, declared, at 0.003."""
@@ -483,7 +483,7 @@ def test_every_chart_gate_key_has_a_declaration_a_bound_and_an_env_line():
     read by ``read_drive`` through its named constant."""
     from tbot.config import ENV_OVERRIDES
 
-    tree = ast.parse((SRC / "compute" / "opening_drive.py").read_text())
+    tree = ast.parse((SRC / "shadow_learning" / "compute" / "opening_drive.py").read_text())
     consts = {t.id: n.value.value for n in tree.body if isinstance(n, ast.Assign)
               for t in n.targets if isinstance(t, ast.Name) and isinstance(n.value, ast.Constant)}
     for name, key in (("CHART_GATE_KEY", CHART_GATE_KEY),

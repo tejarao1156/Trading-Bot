@@ -18,8 +18,8 @@ import statistics
 import pytest
 
 from tbot.market_calendar import ET
-from tbot.strategy_space import evidence as ev
-from tbot.strategy_space.types import (
+from tbot.shadow_learning.strategy_space import evidence as ev
+from tbot.shadow_learning.strategy_space.types import (
     DEFAULT_BOUND_Z,
     DEFAULT_MIN_FOLD_FRACTION,
     MIN_FOLD_FIRES,

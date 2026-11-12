@@ -27,10 +27,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from tbot.compute.opening_drive import drive_budget
 from tbot.market_calendar import ET
 from tbot.research.metrics import MIN_SAMPLE
 from tbot.research.option_book_replay import BookQuote
+from tbot.shadow_learning.compute.opening_drive import drive_budget
 from tbot.storage.option_book import DIR_NAME, SCHEMA
 from tests.legacy_caps import LEGACY_CAPS
 from tests.legacy_drive_trigger import legacy_drive_trigger  # noqa: F401

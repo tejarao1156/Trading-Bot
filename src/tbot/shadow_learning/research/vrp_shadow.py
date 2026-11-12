@@ -40,13 +40,13 @@ and never an instruction to trade on.
 **Structural isolation.** This module imports nothing from ``tbot.engine``, ``tbot.risk``,
 ``tbot.broker``, ``tbot.capital``, ``tbot.money``, ``tbot.app``, or any live proposer
 (``tbot.paper_trading.compute.long_term``, ``tbot.compute.decision``, ``tbot.compute.money_gate``,
-``tbot.compute.signal_desk``, ``tbot.compute.opening_drive``, ``tbot.compute.macd_rsi``,
-``tbot.strategy_space.live``) -- enforced by
+``tbot.shadow_learning.compute.signal_desk``, ``tbot.shadow_learning.compute.opening_drive``, ``tbot.shadow_learning.compute.macd_rsi``,
+``tbot.shadow_learning.strategy_space.live``) -- enforced by
 ``tests/test_vrp_shadow_cannot_reach_the_live_desk.py``, the same AST-based import-closure
 check ``tests/test_parameter_candidates_cannot_reach_the_live_desk.py`` already uses. It never
 builds an ``OrderIntent`` -- there is no such type anywhere in this module -- and every price
 it reads is the chain snapshot's own ``bid``/``ask``, read, never sent anywhere. Pure
-functions only: no I/O, no database, no network. :mod:`tbot.storage.vrp_shadow` is the only
+functions only: no I/O, no database, no network. :mod:`tbot.shadow_learning.storage.vrp_shadow` is the only
 thing that writes what this module computes to disk.
 """
 from __future__ import annotations
@@ -382,7 +382,7 @@ def _safe_to_open_structure(now: dt.datetime, snapshot: ChainSnapshot, *,
     Refuses (returns ``False``) when any one of three things is true, and otherwise allows:
 
     1. ``now`` is not inside today's regular trading session -- before the open, at or after
-       the close, checked the same way ``tbot.compute.opening_drive`` and
+       the close, checked the same way ``tbot.shadow_learning.compute.opening_drive`` and
        ``tbot.risk.exits`` already do (``session_for(...)`` then ``Session.contains``). This
        is the real bug this function exists to close: this arm's first live day opened all 8
        of its structures at 02:40 ET -- hours before the open, on what amounts to a 0-DTE

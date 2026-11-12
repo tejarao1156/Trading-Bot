@@ -1,4 +1,4 @@
-"""`tbot.learning.shadow_auto_promotion` must never apply to `long_term` (CLAUDE.md section
+"""`tbot.shadow_learning.learning.shadow_auto_promotion` must never apply to `long_term` (CLAUDE.md section
 5, SHADOW-AUTO-PROMOTE, 9 Nov 2026).
 
 `long_term` is the one strategy that places real paper orders; every other strategy this
@@ -24,13 +24,13 @@ import pytest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "tbot"
 
-NEW_MODULE = "tbot.learning.shadow_auto_promotion"
+NEW_MODULE = "tbot.shadow_learning.learning.shadow_auto_promotion"
 
 # The real/paper order path -- mirrors the other "cannot reach the live desk" tests exactly.
 LIVE_ORDER_PATH = (
     "tbot.engine", "tbot.risk", "tbot.paper_trading.risk", "tbot.broker", "tbot.capital", "tbot.money",
     "tbot.paper_trading.compute.long_term", "tbot.compute.decision", "tbot.compute.money_gate",
-    "tbot.compute.signal_desk", "tbot.compute.opening_drive", "tbot.compute.macd_rsi",
+    "tbot.shadow_learning.compute.signal_desk", "tbot.shadow_learning.compute.opening_drive", "tbot.shadow_learning.compute.macd_rsi",
     "tbot.compute.contract_selection",  # the drive's contract pick, shared (11 Nov 2026)
 )
 
@@ -92,8 +92,8 @@ def _reaches(graph: dict[str, set[str]], start: str, target_prefixes: tuple[str,
     return []
 
 
-def test_the_new_module_exists_and_is_under_tbot_learning():
-    path = SRC / "learning" / "shadow_auto_promotion.py"
+def test_the_new_module_exists_and_is_under_tbot_shadow_learning():
+    path = SRC / "shadow_learning" / "learning" / "shadow_auto_promotion.py"
     assert path.exists(), f"{NEW_MODULE} is not where this test expects it"
 
 
@@ -101,7 +101,7 @@ def test_the_new_module_exists_and_is_under_tbot_learning():
 
 
 def test_shadow_auto_promotion_does_not_directly_import_anything_under_long_term():
-    path = SRC / "learning" / "shadow_auto_promotion.py"
+    path = SRC / "shadow_learning" / "learning" / "shadow_auto_promotion.py"
     offenders = [f"{NEW_MODULE}:{line} imports {module}"
                 for module, line in _imports(path)
                 if any(_under(module, p) for p in LONG_TERM_PATH)]
@@ -169,7 +169,7 @@ def test_no_live_order_module_transitively_imports_shadow_auto_promotion():
 
 
 def test_shadow_strategies_excludes_long_term_by_name():
-    from tbot.learning import shadow_auto_promotion as sap
+    from tbot.shadow_learning.learning import shadow_auto_promotion as sap
 
     assert "long_term" not in sap.SHADOW_STRATEGIES
 
@@ -187,9 +187,9 @@ def test_the_runtime_assertion_trips_if_long_term_is_ever_asked_for(tmp_path):
     # `long_term` is reachable only by monkeypatching `SHADOW_STRATEGIES` itself -- the
     # normal call surface cannot reach it (the other tests prove that); this proves the
     # SECOND, independent check still catches it if the first one is ever bypassed.
-    import tbot.learning.shadow_auto_promotion as mod
-    from tbot.learning.shadow_auto_promotion import evaluate_candidates
+    import tbot.shadow_learning.learning.shadow_auto_promotion as mod
     from tbot.market_calendar import ET
+    from tbot.shadow_learning.learning.shadow_auto_promotion import evaluate_candidates
     from tbot.storage.db import connect, migrate
 
     conn = connect(tmp_path / "tbot.sqlite3")

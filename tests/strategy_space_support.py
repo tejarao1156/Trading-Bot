@@ -21,7 +21,7 @@ from collections.abc import Mapping, Sequence
 from functools import lru_cache
 
 from tbot.market_calendar import ET, session_for
-from tbot.strategy_space.types import Bar
+from tbot.shadow_learning.strategy_space.types import Bar
 
 __all__ = [
     "ET",
@@ -125,7 +125,7 @@ def daily_fixture(n: int = 1800) -> dict[str, list[Bar]]:
     Three waves (periods 520, 170 and 55 sessions) and 1.2% shocks make every daily spec
     fire on both sides several times: the slow averages cross at least three times each way.
     """
-    from tbot.strategy_space.bars import weekly_from_daily
+    from tbot.shadow_learning.strategy_space.bars import weekly_from_daily
 
     days = session_days(n)
     closes = path(n, base=200.0, waves=((0.25, 520.0), (0.12, 170.0), (0.05, 55.0)),
@@ -144,7 +144,11 @@ def intraday_fixture(seed: int = 5, sessions: int = 40, history: int = 120,
     cross both ways several times; the daily history rises into the window so the first
     minute sessions open above their SMA50, and the slow wave takes it below later on.
     """
-    from tbot.strategy_space.bars import aggregate, daily_from_minutes, weekly_from_daily
+    from tbot.shadow_learning.strategy_space.bars import (
+        aggregate,
+        daily_from_minutes,
+        weekly_from_daily,
+    )
 
     days = session_days(history + sessions)
     hist_days, win_days = days[:history], days[history:]

@@ -371,7 +371,7 @@ refuses everything: tighter than any ceiling, and kept as written, the same
 reading ``config._CEILINGS`` gives it. Not in this set:
 ``max_concurrent_positions``, where R15's ``open >= max_open`` makes 0 refuse
 every entry (``test_a_zero_concurrent_cap_was_loosened``), and
-``opening_drive_max_fires_per_day``, which ``compute/opening_drive.py`` reads
+``opening_drive_max_fires_per_day``, which ``shadow_learning/compute/opening_drive.py`` reads
 as ``max(1, limit)`` so that 0 is already the ceiling of 1.
 """
 

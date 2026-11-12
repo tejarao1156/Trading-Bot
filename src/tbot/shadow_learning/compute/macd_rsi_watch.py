@@ -4,7 +4,7 @@
 with these things. And what all trades they are doing, just like the Tesla doing"; "just have a
 basic ... main logic and use it for all the different things ... tweak it for each stock"; "In a
 market opens, start from the pre-market, do an analysis on MACD, RSI, and what need to be buying";
-"Things should be real-time data." The basic main logic is ``tbot.compute.macd_rsi`` (the core:
+"Things should be real-time data." The basic main logic is ``tbot.shadow_learning.compute.macd_rsi`` (the core:
 ``evaluate_bars``, ``exit_reading``, ``read_five``, one ``MacdRsiProfile`` per symbol). This module
 USES it, unchanged, for symbols that are not traded, and adds only what a record-only watcher
 needs around it. It touches no network, no disk, no clock of its own and no order: it takes bars,
@@ -138,7 +138,7 @@ _FINAL_GRACE = dt.timedelta(seconds=10)
 def core() -> Any:
     """The MACD/RSI core module, imported when first needed (lazily, so this file does not need
     it to exist). Tests replace this function with one returning a fake."""
-    from tbot.compute import macd_rsi
+    from tbot.shadow_learning.compute import macd_rsi
 
     return macd_rsi
 

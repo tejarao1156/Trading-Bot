@@ -331,7 +331,7 @@ def test_two_ticks_in_the_same_minute_do_not_double_position(ladder, snapshot):
 def test_two_candidates_in_one_cycle_describing_the_same_decision_do_not_double_position(
         ladder, snapshot):
     """The within-cycle counterpart to the test above it, and the one the live
-    signal desk (`tbot.compute.signal_desk`) made reachable for the first
+    signal desk (`tbot.shadow_learning.compute.signal_desk`) made reachable for the first
     time: `propose` can now return several independent candidates from
     several independent proposers in ONE call, and two of them -- most often
     the news path and the desk's own `conviction`, which is the news path's

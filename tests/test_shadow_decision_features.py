@@ -264,7 +264,7 @@ counterpart."""
 
 DECISION_PATH_FILES = (
     "src/tbot/engine.py", "src/tbot/paper_trading/compute/long_term.py",
-    "src/tbot/compute/opening_drive.py", "src/tbot/compute/macd_rsi.py",
+    "src/tbot/shadow_learning/compute/opening_drive.py", "src/tbot/shadow_learning/compute/macd_rsi.py",
     "src/tbot/compute/contract_selection.py",
 )
 """The modules that actually decide something. None of these may mention the table -- a decision

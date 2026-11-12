@@ -19,9 +19,9 @@ import sqlite3
 
 import pytest
 
-from tbot.compute.opening_drive import read_drive
 from tbot.config import load_config
 from tbot.learning import postmortem as pm
+from tbot.shadow_learning.compute.opening_drive import read_drive
 from tbot.storage import db as dbmod
 from tbot.storage import postmortem as store
 from tbot.storage.db import connect, migrate
@@ -576,7 +576,7 @@ def test_nothing_in_the_trading_path_reads_the_postmortem():
     to be argued for rather than arrived at (the dashboard may; the bot may not).
     `ADVISORY_READERS` is the one deliberate, reviewed exception -- update it deliberately
     when a new one lands, don't let it drift in unreviewed."""
-    trading_path = ("engine.py", "risk", "paper_trading/risk", "compute", "paper_trading/compute", "agents", "broker", "data", "llm", "learning",
+    trading_path = ("engine.py", "risk", "paper_trading/risk", "compute", "shadow_learning/compute", "paper_trading/compute", "agents", "broker", "data", "llm", "learning", "shadow_learning/learning",
                     "paper_trading/learning")
     offenders = []
     for path in sorted(SRC.rglob("*.py")):
@@ -603,7 +603,7 @@ def test_the_pure_module_imports_no_io():
             imported.add(node.module or "")
     assert not {m for m in imported if m.split(".")[0] in {"sqlite3", "requests", "httpx", "socket",
                                                           "urllib", "pandas", "pyarrow", "os", "pathlib"}}
-    assert not {m for m in imported if m.startswith(("tbot.storage", "tbot.paper_trading.storage"))
+    assert not {m for m in imported if m.startswith(("tbot.storage", "tbot.shadow_learning.storage", "tbot.paper_trading.storage"))
                        or m.startswith("tbot.broker")}
 
 

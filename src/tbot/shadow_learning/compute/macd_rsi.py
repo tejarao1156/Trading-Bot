@@ -521,7 +521,7 @@ class Decision:
         return f"{self.reading.bar_ts.astimezone(ET).isoformat()}|{self.side}"
 
     def record(self) -> dict:
-        """The columns of one ``macd_rsi_bar`` row (``storage.macd_rsi.record_bar`` keywords).
+        """The columns of one ``macd_rsi_bar`` row (``shadow_learning.storage.macd_rsi.record_bar`` keywords).
 
         Empty for a decision with no slot in the window (nothing is recorded for it). A slot whose
         bar was not served (``stale``, ``no-bars``) is keyed by the SLOT and carries no indicator

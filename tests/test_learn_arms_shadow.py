@@ -32,15 +32,6 @@ import tbot.app as app_module
 import tbot.compute.contract_selection as selection_module
 from tbot.app import _make_proposer, _stage_arms, build
 from tbot.compute.marketview import EntryLimit
-from tbot.compute.opening_drive import (
-    ARM_COST_GATE,
-    ARM_RICH_SKIP,
-    ARM_SPREAD,
-    ArmPick,
-    DriveFilter,
-    arm_picks,
-    select_contract,
-)
 from tbot.compute.timeto import market_date
 from tbot.compute.volatility import VolReading
 from tbot.config import DEFAULTS, load_config
@@ -50,6 +41,15 @@ from tbot.engine import CycleResult
 from tbot.learning import shadow as shadow_loop
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import Level
+from tbot.shadow_learning.compute.opening_drive import (
+    ARM_COST_GATE,
+    ARM_RICH_SKIP,
+    ARM_SPREAD,
+    ArmPick,
+    DriveFilter,
+    arm_picks,
+    select_contract,
+)
 from tbot.storage import shadow as shadow_db
 from tbot.storage.db import connect, migrate
 from tbot.storage.option_book import OptionBookRecorder
@@ -710,7 +710,7 @@ def test_the_arms_are_called_from_the_cycle_not_merely_built():
     nodes = [stage] + [n for n in ltree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))
                        and n.name in {"build_arm_batch", "record_arm_batch", "ArmBatch",
                                       "ArmRow", "ArmStats"}]
-    dtree = ast.parse((SRC / "compute" / "opening_drive.py").read_text())
+    dtree = ast.parse((SRC / "shadow_learning" / "compute" / "opening_drive.py").read_text())
     nodes += [n for n in dtree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))
               and n.name in {"arm_picks", "ArmPick", "ArmCandidate", "ArmResult"}]
     assert len(nodes) == 1 + 5 + 4

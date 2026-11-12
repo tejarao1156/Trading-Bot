@@ -8,13 +8,13 @@ proposed value must clear two gates before it counts for anything: a bounds chec
 ``tbot.storage.config_table.BOUNDS`` table every other door already uses) and a real sandbox
 test against real market data (``tbot.learning.parameter_candidates``'s own counterfactual
 testing) -- never applied on the model's reasoning alone. Shadow strategies auto-apply once
-real evidence clears the EXISTING 5-trade floor (``tbot.learning.shadow_auto_promotion``); the
+real evidence clears the EXISTING 5-trade floor (``tbot.shadow_learning.learning.shadow_auto_promotion``); the
 only thing this module changes is that a proposal's *source* can now be a model instead of
 only ``tbot.learning.parameter_tuner.propose_nudge``'s own statistical method. ``long_term``
 (the one strategy placing real paper orders) never auto-applies, regardless of evidence or
 source -- see "The long_term exclusion" below.
 
-**This module is the exact template `tbot.learning.model_proposed_books` already
+**This module is the exact template `tbot.shadow_learning.learning.model_proposed_books` already
 established, adapted for a parameter nudge instead of a Strategy Lab book.** That module's
 own docstring states the principle this one follows identically: "the model writes rules, the
 engine computes results, and the two must not blur" -- here, "the model proposes a NUMBER for
@@ -52,7 +52,7 @@ rather than writing its own row against ``strategy_parameter_proposal``. A model
 proposal therefore lands in the IDENTICAL table, in the IDENTICAL shape, as a measured one (one
 new nullable column, ``source``, distinguishes the two -- see ``tbot.storage.db._migrate_v13``)
 and flows through :mod:`tbot.learning.parameter_candidates`'s real sandbox test and
-:mod:`tbot.learning.shadow_auto_promotion`'s nightly evaluation completely unchanged: neither
+:mod:`tbot.shadow_learning.learning.shadow_auto_promotion`'s nightly evaluation completely unchanged: neither
 of those two modules reads or cares about ``source`` at all. This is the actual extension
 seam the research identified, applied directly rather than re-derived: "a model-sourced
 proposal that lands in this same table, in this same shape, flows through candidate testing
@@ -89,7 +89,7 @@ more closed-vocabulary field alongside the existing ``verdict``/``category``/``s
 ``reason``. That wiring -- which model to ask, how its structured reply is extracted into a
 :class:`NudgeProposal` -- is NOT built here, the same honest "ships real, tested infrastructure
 that produces nothing actionable yet, because what it needs is not ready" pattern
-``tbot.learning.model_proposed_books`` (zero live proposals, no sidecar credential) and
+``tbot.shadow_learning.learning.model_proposed_books`` (zero live proposals, no sidecar credential) and
 ``tbot.learning.parameter_tuner`` (four of nine keys still ``Insufficient`` by design) already
 established in this repository. This module is complete and fully tested on its own terms --
 every one of its code paths is exercised directly by its own test suite -- it simply has no
@@ -128,7 +128,7 @@ class NudgeProposal:
     """A model's answer, already extracted to plain values by its caller.
 
     Every field is a built-in type -- the same closed shape
-    ``tbot.learning.model_proposed_books.BookProposal`` has, for the same reason: no field
+    ``tbot.shadow_learning.learning.model_proposed_books.BookProposal`` has, for the same reason: no field
     here can hold a price, a size, a contract symbol or a fill.
     """
 
@@ -145,7 +145,7 @@ class NudgeProposal:
 @dataclass(frozen=True, slots=True)
 class RejectedNudge:
     """Why a model's proposal was refused, stated rather than discarded -- mirrors
-    ``tbot.learning.model_proposed_books.RejectedProposal`` exactly."""
+    ``tbot.shadow_learning.learning.model_proposed_books.RejectedProposal`` exactly."""
 
     strategy: str
     key: str

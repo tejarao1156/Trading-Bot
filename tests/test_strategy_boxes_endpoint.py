@@ -197,7 +197,7 @@ def test_strategy_space_potential_is_the_strategies_endpoints_own_possible_buys(
 
 def test_lab_books_read_the_journal_and_report_a_read_error_rather_than_a_fabricated_zero(
         ledger, monkeypatch, tmp_path):
-    from tbot.research.lab_journal import LabJournal
+    from tbot.shadow_learning.research.lab_journal import LabJournal
 
     class _Book:
         def __init__(self, book_id):
@@ -290,7 +290,7 @@ def test_long_term_box_also_windows_closed_and_all_to_thirty_days(ledger, monkey
 
 
 def test_lab_book_all_trades_also_windows_to_thirty_days(ledger, monkeypatch, tmp_path):
-    from tbot.research.lab_journal import LabJournal
+    from tbot.shadow_learning.research.lab_journal import LabJournal
 
     class _Book:
         def __init__(self, book_id):

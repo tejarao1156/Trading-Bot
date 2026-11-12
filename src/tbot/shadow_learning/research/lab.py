@@ -68,7 +68,7 @@ predicted something. See `lab_schedule` for the once-a-session rule and
 tenor, cost cap, hold and target together and all run the desk's own direction.
 The other nine hold `C_middle`'s economics fixed and vary the *rule* that
 supplies the direction, in mirror pairs -- see `BOOKS` and
-`research/lab_signals.py`. Splitting it that way is what lets the leaderboard
+`shadow_learning/research/lab_signals.py`. Splitting it that way is what lets the leaderboard
 say which half moved a number: a book that varied both would be two experiments
 at once.
 
@@ -127,19 +127,6 @@ from tbot.compute.marketview import MarketView
 from tbot.compute.repricer import reprice
 from tbot.market_calendar import ET
 from tbot.ops.health import Level
-from tbot.research.lab_gates import EXPLORE, LIVE, SCHEDULED, LabGates, gates_for
-from tbot.research.lab_heartbeat import (
-    BUCKET_SECONDS,
-    BookBeat,
-    Heartbeat,
-    bucket_key,
-    cycles_recorded,
-    summarise,
-)
-from tbot.research.lab_heartbeat import sentence as hb_sentence
-from tbot.research.lab_journal import LabJournal
-from tbot.research.lab_schedule import ScheduledEntry
-from tbot.research.lab_signals import reading_for
 from tbot.research.metrics import MIN_SAMPLE, Metrics, TradeResult, compute_metrics
 from tbot.research.readiness import Readiness, assess_readiness
 from tbot.research.strategy import (
@@ -166,6 +153,19 @@ from tbot.risk.exits import (
 from tbot.risk.order import AccountState, Leg, OrderIntent, Side
 from tbot.risk.portfolio import Portfolio
 from tbot.risk.rules import RuleContext, evaluate
+from tbot.shadow_learning.research.lab_gates import EXPLORE, LIVE, SCHEDULED, LabGates, gates_for
+from tbot.shadow_learning.research.lab_heartbeat import (
+    BUCKET_SECONDS,
+    BookBeat,
+    Heartbeat,
+    bucket_key,
+    cycles_recorded,
+    summarise,
+)
+from tbot.shadow_learning.research.lab_heartbeat import sentence as hb_sentence
+from tbot.shadow_learning.research.lab_journal import LabJournal
+from tbot.shadow_learning.research.lab_schedule import ScheduledEntry
+from tbot.shadow_learning.research.lab_signals import reading_for
 
 log = logging.getLogger(__name__)
 
@@ -417,7 +417,7 @@ class BookSpec:
     origin: str = "hand"
     """``"hand"`` for the 24 books this module declares directly, ``"model"``
     for one that reached the registry through
-    ``tbot.learning.model_proposed_books.validate_proposal`` (audit
+    ``tbot.shadow_learning.learning.model_proposed_books.validate_proposal`` (audit
     2026-11-07 section 3.8). A description, like ``hypothesis`` and ``name``
     -- not in ``_IDENTITY`` -- because a model-proposed book that keeps the
     same rules is the same experiment whichever way it was authored; only
@@ -464,7 +464,7 @@ class BookSpec:
     conviction model, so the lab's three books answered "which contract should
     this thesis buy" and could not answer "is this thesis worth anything" --
     there was only ever one thesis in the room. Nine of the twelve books now
-    exist to answer the second question. See `research/lab_signals.py` for the
+    exist to answer the second question. See `shadow_learning/research/lab_signals.py` for the
     rules and for what each one measured before it was written down.
     """
 

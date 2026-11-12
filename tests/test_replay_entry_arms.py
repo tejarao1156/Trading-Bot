@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from tbot.research import entry_arms as ea
+from tbot.shadow_learning.research import entry_arms as ea
 from tbot.storage.roundtrips import RoundTrip
 from tests._entry_arms_support import (
     CALL,

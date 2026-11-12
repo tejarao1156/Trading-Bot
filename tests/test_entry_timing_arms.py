@@ -1,6 +1,6 @@
 """The ENTRY-ARMS-2 timing arms: FADE, WAIT_PULLBACK, NEAR_MONEY and LATE_SKIP.
 
-``tbot.research.entry_arms``, last section: pure functions, no I/O. Every test is named after a
+``tbot.shadow_learning.research.entry_arms``, last section: pure functions, no I/O. Every test is named after a
 mistake it guards against, and each was proved by reinstating that mistake in the module and
 watching the named test go red (the exact commands and results are in the hand-off report). A
 test that passes both ways is decoration.
@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 
 from tbot.research import cost_alternatives as ca
-from tbot.research import entry_arms as ea
+from tbot.shadow_learning.research import entry_arms as ea
 from tests._entry_arms_support import rec
 from tests._entry_timing_support import (
     CALL,
@@ -36,7 +36,7 @@ from tests._entry_timing_support import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULE = ROOT / "src" / "tbot" / "research" / "entry_arms.py"
+MODULE = ROOT / "src" / "tbot" / "shadow_learning" / "research" / "entry_arms.py"
 
 
 # ----------------------------------------------------------------- builders
@@ -474,7 +474,7 @@ def test_a_naive_bar_stamp_was_guessed_to_be_utc():
 
 def test_the_timing_bars_reader_disagreed_with_flip_as_reader():
     """The one-minute tape is read exactly as the sibling shadow reads it (same bars, same finals)."""
-    from tbot.research import flip_shadow as fs
+    from tbot.shadow_learning.research import flip_shadow as fs
 
     version, final = _lines()
     records = [version(30, 100.0, 100.4, "a"), final(30, "a", "2026-09-29T09:31:20-04:00"),

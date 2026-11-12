@@ -24,7 +24,7 @@ from pathlib import Path
 
 import pytest
 
-from tbot.research import flip_shadow as fs
+from tbot.shadow_learning.research import flip_shadow as fs
 from tests import _flip_shadow_support as sup
 from tests._flip_shadow_support import DAY, at
 

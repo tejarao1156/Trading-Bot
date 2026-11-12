@@ -33,14 +33,6 @@ import pytest
 
 import tbot
 from tbot.app import _report_drive_trigger, build
-from tbot.compute.opening_drive import (
-    CHART_GATE_KEY,
-    CHART_REFIRE_GAP_KEY,
-    DIRECTIONAL_KEY,
-    MOVE_CHANGE_AGREES_KEY,
-    MOVE_CHANGE_KEY,
-    OpeningDriveLog,
-)
 from tbot.config import (
     CHART_GATE_PINNED,
     DEFAULTS,
@@ -53,7 +45,15 @@ from tbot.config import (
     load_config,
     standing_rollback_rows,
 )
-from tbot.research import entry_arms
+from tbot.shadow_learning.compute.opening_drive import (
+    CHART_GATE_KEY,
+    CHART_REFIRE_GAP_KEY,
+    DIRECTIONAL_KEY,
+    MOVE_CHANGE_AGREES_KEY,
+    MOVE_CHANGE_KEY,
+    OpeningDriveLog,
+)
+from tbot.shadow_learning.research import entry_arms
 from tbot.storage import config_sync
 from tbot.storage.config_sync import apply_overlay, remedy_for
 from tbot.storage.config_table import BOUNDS, validate_overlay

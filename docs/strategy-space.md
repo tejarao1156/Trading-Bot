@@ -327,7 +327,8 @@ See `NOTICE`.
 
 ## 13. Interfaces (the build contract)
 
-Package `src/tbot/strategy_space/`. Shared types: `types.py` (exists; do not
+Package `src/tbot/shadow_learning/strategy_space/` (it was `src/tbot/strategy_space/` until
+12 Nov 2026, when segregation Group G moved it under `tbot.shadow_learning`). Shared types: `types.py` (exists; do not
 change a field without saying so in the final report). Each group owns only
 the files listed for it. A signature below may not be changed silently; a
 group that must change one reports it as a deviation.
@@ -379,7 +380,7 @@ required (positive, finite; there is no default, so a run cannot silently
 price itself off the pre-FRIDAY-MODE $400 budget); the console's last line
 prints the per-contract budget and which of the two set it. It opens every
 store read-only and never writes under `--data-dir`.
-Default output: `src/tbot/strategy_space/evidence/backtest.json` (committed).
+Default output: `src/tbot/shadow_learning/strategy_space/evidence/backtest.json` (committed).
 **Integration note (3 Nov 2026):** at fix time G2 found the pre-registered
 entry rule slightly wider than the live engine's own session-end flatten
 (`tbot.risk.exits.too_late_to_open`): both tiers now refuse an entry the

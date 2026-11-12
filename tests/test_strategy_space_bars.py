@@ -22,8 +22,8 @@ import pytest
 from tbot.data.bars import Bar as BotBar
 from tbot.data.bars import BarSeries
 from tbot.data.webull_quotes import _bar_from_row
-from tbot.strategy_space import bars as B
-from tbot.strategy_space.types import Bar
+from tbot.shadow_learning.strategy_space import bars as B
+from tbot.shadow_learning.strategy_space.types import Bar
 from tests.strategy_space_support import ET, daily_bar, daily_bars, minute_bars, session_days
 
 SUMMER = dt.date(2026, 10, 27)      # Tuesday, EDT

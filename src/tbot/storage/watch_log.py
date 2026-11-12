@@ -1,6 +1,6 @@
 """The MACD/RSI watcher's own record: one JSON-lines file per symbol per Eastern market date.
 
-**Writer / cycle.** ``tbot.research.macd_rsi_watcher.MacdRsiWatcher`` appends here once per cycle
+**Writer / cycle.** ``tbot.shadow_learning.research.macd_rsi_watcher.MacdRsiWatcher`` appends here once per cycle
 after the tick (the cycle record, the per-slot decision, the shadow signal / open / exit / grade
 rows, the day's pre-market analysis) and replaces ``<SYMBOL>-latest.json`` with the newest reading.
 **Reader / visible.** ``tbot.web.macd_rsi_watch_view`` reads the same files for

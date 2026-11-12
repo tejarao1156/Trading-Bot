@@ -30,12 +30,12 @@ from freezegun import freeze_time
 import tbot.app as app_mod
 from tbot.app import _BarStage, _opening_drive_intents, bars_mode, build
 from tbot.compute.forecast import forecast_from_bars
-from tbot.compute.opening_drive import OpeningDriveLog
 from tbot.config import load_config
 from tbot.data.bars import Bar, BarSeries
 from tbot.engine import CycleResult
 from tbot.market_calendar import ET
 from tbot.ops.health import Level, SourceRegistry
+from tbot.shadow_learning.compute.opening_drive import OpeningDriveLog
 from tbot.storage.bar_book import BarBook
 from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.test_opening_drive import EXPIRY, _quote, _series, _snapshot

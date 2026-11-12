@@ -14,8 +14,8 @@ from types import MappingProxyType
 
 import pytest
 
-from tbot.strategy_space import catalog as C
-from tbot.strategy_space import signals as S
+from tbot.shadow_learning.strategy_space import catalog as C
+from tbot.shadow_learning.strategy_space import signals as S
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -137,7 +137,7 @@ def test_a_parameter_or_warm_up_changed_from_the_gallery_and_the_table():
 
 
 def test_a_spec_called_for_a_timeframe_the_builders_do_not_make():
-    from tbot.strategy_space.types import INTRADAY
+    from tbot.shadow_learning.strategy_space.types import INTRADAY
 
     assert {s.timeframe for s in C.SPECS} <= INTRADAY | {"1d", "1w"}
 

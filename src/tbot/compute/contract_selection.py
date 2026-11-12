@@ -4,7 +4,7 @@
 bucket 1c; 11 Nov 2026). Three strategies pick their contract with the same code: the opening
 drive, the strategy space and MACD/RSI. Each calls :func:`select_contract`, sizes the pick with
 :func:`drive_budget`, explains an empty pick with :func:`drive_funnel`, and hands all three a
-:class:`DriveReading`. That code lived in ``tbot/compute/opening_drive.py``, the opening drive's
+:class:`DriveReading`. That code lived in ``tbot/shadow_learning/compute/opening_drive.py``, the opening drive's
 own module. So a change made there for the opening drive's own reasons also changed what the
 other two strategies buy. This module belongs to no strategy. An edit to one strategy's file can
 no longer move the others.
@@ -52,7 +52,7 @@ from tbot.risk.exits import (
 from tbot.risk.rules import passes_liquidity
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, never imported at runtime
-    from tbot.compute.opening_drive import ChartVerdict, TrendStrengthReading
+    from tbot.shadow_learning.compute.opening_drive import ChartVerdict, TrendStrengthReading
 
 log = logging.getLogger(__name__)
 

@@ -20,8 +20,6 @@ import pytest
 
 import tbot
 from tbot.app import build
-from tbot.compute import macd_rsi as real_core
-from tbot.compute import macd_rsi_watch as mw
 from tbot.config import (
     DEFAULTS,
     ENV_RANGES,
@@ -34,6 +32,8 @@ from tbot.config import (
     load_config,
     standing_rollback_rows,
 )
+from tbot.shadow_learning.compute import macd_rsi as real_core
+from tbot.shadow_learning.compute import macd_rsi_watch as mw
 from tbot.storage import config_sync
 from tbot.storage.config_sync import apply_overlay
 from tbot.storage.config_table import BOUNDS, validate_overlay
@@ -97,7 +97,7 @@ def test_a_bound_was_missing_for_a_watch_key():
 
 
 def test_the_watch_reader_and_the_settings_row_bounded_a_dial_differently():
-    """``compute.macd_rsi_watch`` locks its own three dials. If that drifts from the range the
+    """``shadow_learning.compute.macd_rsi_watch`` locks its own three dials. If that drifts from the range the
     settings row and the environment line are held to, a value is legal by one road and silently
     replaced on the other."""
     pairs = {"target_bp": "macd_rsi_watch_target_bp", "stop_bp": "macd_rsi_watch_stop_bp",
@@ -221,7 +221,7 @@ def test_a_per_symbol_dial_changed_the_other_symbol_or_took_an_illegal_value(cap
     # a value between zero and the bottom of TSLA's dial range is legal to store and ignored
     low_bound = MACD_RSI_RANGES["macd_rsi_rsi_low"][0]
     bad = {**load_config(env={}), "macd_rsi_spy_rsi_low": low_bound / 2}
-    with caplog.at_level(logging.ERROR, logger="tbot.compute.macd_rsi_watch"):
+    with caplog.at_level(logging.ERROR, logger="tbot.shadow_learning.compute.macd_rsi_watch"):
         assert mw.profile_for("SPY", bad).rsi_low == 30.0
     assert any("macd_rsi_spy_rsi_low" in r.getMessage() for r in caplog.records)
     for junk in (True, "22", None, float("nan"), float("inf")):

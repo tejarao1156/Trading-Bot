@@ -31,7 +31,7 @@ cached: a path keeps its file's name and loses where it lives (the way ``/api/dr
 ``path.name``).
 
 **NOT CLAIMED: profit, or an edge.** This module only carries what the bot wrote. Whether a
-strategy has earned the right to buy is decided by the gate in ``tbot.strategy_space.evidence``
+strategy has earned the right to buy is decided by the gate in ``tbot.shadow_learning.strategy_space.evidence``
 (docs/strategy-space.md section 5), not here.
 """
 

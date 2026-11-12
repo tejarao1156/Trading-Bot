@@ -49,7 +49,7 @@ key by key, 8 Nov 2026).
 2. **A structural-zero sample, which no feature column can fix.**
    ``strategy_space_bound_z`` and ``strategy_space_min_fold_fraction`` are not a
    missing-feature gap: ``strategy_space`` tracks its fires in its own separate store
-   (``tbot.strategy_space.shadow.ShadowBook``, a JSONL file) and has never written a single
+   (``tbot.shadow_learning.strategy_space.shadow.ShadowBook``, a JSONL file) and has never written a single
    row to the shadow record (confirmed by reading ``tbot.learning.tier_promotion``'s own
    module docstring and ``_graded_rows``, which filters on ``row.signal in
    STRATEGY_TAGS["strategy_space"]`` against the shared shadow record and finds nothing) --
@@ -69,7 +69,7 @@ key by key, 8 Nov 2026).
    reason also rules these two out even setting the sample question aside.**
    ``strategy_space_bound_z`` and ``strategy_space_min_fold_fraction`` are not "where do
    past winners cluster" features the way an RSI level or a move threshold is -- they are
-   the pre-registered statistical gate itself (``tbot.strategy_space.evidence.gate``,
+   the pre-registered statistical gate itself (``tbot.shadow_learning.strategy_space.evidence.gate``,
    ``docs/strategy-space.md`` section 5): ``z=2.77`` is a Bonferroni correction for 36
    simultaneous hypotheses at a 10% family-wise error rate (CLAUDE.md section 4), and
    ``min_fold_fraction`` is a cross-validation robustness check on top of it. "Nudge ``z``
@@ -103,7 +103,7 @@ key by key, 8 Nov 2026).
    fraction, and it is not joined to ``strategy_outcomes_since_version``'s own window
    either. **So :func:`propose_nudge` honestly returns :class:`Insufficient` with a stated
    reason for these two keys** -- not a placeholder number, not a proxy computed from the
-   wrong data. This mirrors ``tbot.learning.model_proposed_books`` shipping with zero live
+   wrong data. This mirrors ``tbot.shadow_learning.learning.model_proposed_books`` shipping with zero live
    proposals because its sidecar has no credential: real, tested infrastructure that
    currently produces nothing actionable for these two keys, because what they need is not
    ready, is an established, honest pattern in this repository, not a half-built feature.
@@ -351,7 +351,7 @@ def _macd_rsi_rsi_low_target(
 
     ``mr_rsi`` is the one shared feature column for both ``macd_rsi`` thresholds
     (``macd_rsi_rsi_low`` fires a CALL, ``macd_rsi_rsi_high`` fires a PUT -- see
-    ``compute.macd_rsi.evaluate``'s own ``call``/``put`` conditions), and
+    ``shadow_learning.compute.macd_rsi.evaluate``'s own ``call``/``put`` conditions), and
     ``shadow_decision_features`` has no stored ``side`` column. None is needed: a CALL can
     only ever fire with ``mr_rsi <= profile.rsi_low``, and ``BOUNDS["macd_rsi_rsi_low"]`` caps
     ``rsi_low`` itself at 45, while ``BOUNDS["macd_rsi_rsi_high"]`` floors ``rsi_high`` at 55 --
@@ -435,7 +435,7 @@ def _macd_rsi_adx_flat_target(
     Reads each row's own ``mr_adx`` from ``shadow_decision_features`` -- the actual ADX(14)
     reading on the bar that fired this specific trade. Unlike ``rsi_low``/``rsi_high``,
     ``adx_flat`` is ONE shared floor for both a CALL and a PUT (a signal of either side is
-    ``flat-ignored`` when ``r.adx < profile.adx_flat``, see ``compute.macd_rsi.evaluate``), so
+    ``flat-ignored`` when ``r.adx < profile.adx_flat``, see ``shadow_learning.compute.macd_rsi.evaluate``), so
     no side split is needed or applied here: every winning trade's ``mr_adx`` counts.
 
     A LOSS row says nothing about where the floor should sit, the same reasoning as every

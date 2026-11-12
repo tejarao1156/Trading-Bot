@@ -24,7 +24,7 @@ import respx
 
 from tbot.data.bars import DailyBar, StockAnalysisBarClient, _dated_daily_bars
 from tbot.market_calendar import ET, session_for
-from tbot.strategy_space import live
+from tbot.shadow_learning.strategy_space import live
 
 DAILY_HOST = "https://stockanalysis.com/api/symbol/s/"
 
@@ -416,7 +416,7 @@ def test_the_daily_gap_window_was_shorter_than_the_longest_warm_up():
     """The window must cover the longest daily warm-up in the catalog (253 sessions for S-MA63252D),
     or a hole inside an average's span would pass. Held to the real catalog, so a new spec with a
     longer warm-up fails here instead of in production."""
-    from tbot.strategy_space import catalog
+    from tbot.shadow_learning.strategy_space import catalog
 
     longest = max(spec.warmup_bars for spec in catalog.SPECS if spec.timeframe == "1d")
     assert longest == 253

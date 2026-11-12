@@ -4,7 +4,7 @@ TRADE-LEARNING-LOOP candidate framework (8 Nov 2026): the strategy_space candida
 re-grades a side's evidence a second time, with one parameter (``strategy_space_bound_z`` or
 ``strategy_space_min_fold_fraction``) nudged, using this cycle's ALREADY-cached backtest
 samples -- never a fresh read of ``evidence/backtest.json``. The new accessor,
-``tbot.strategy_space.live._EvidenceCache.cached_side_samples``, is the one piece of new
+``tbot.shadow_learning.strategy_space.live._EvidenceCache.cached_side_samples``, is the one piece of new
 plumbing this needs: it must read only what ``get()`` already loaded, and must never itself
 call the loader (``load_backtest``) or touch the file a second time.
 
@@ -15,8 +15,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from tbot.strategy_space.evidence import BacktestEvidence, BacktestSide
-from tbot.strategy_space.live import CachedSideSamples, _EvidenceCache
+from tbot.shadow_learning.strategy_space.evidence import BacktestEvidence, BacktestSide
+from tbot.shadow_learning.strategy_space.live import CachedSideSamples, _EvidenceCache
 
 
 def _side(sid="S-TEST", side="call", bp=(1.0, 2.0, 3.0), dollars=(10.0, 20.0, 30.0),

@@ -24,7 +24,7 @@ result here that agrees with either is not news, and a result that disagrees is
 as likely noise as correction.
 
 **Nothing is copied from the drive.** The trigger and its re-fire rule are
-:class:`tbot.compute.opening_drive.OpeningDriveLog` used in memory; the contract
+:class:`tbot.shadow_learning.compute.opening_drive.OpeningDriveLog` used in memory; the contract
 is :func:`tbot.compute.contract_selection.select_contract`, reached through
 :func:`tbot.research.cost_alternatives.pick_at_budget`; the pricing, the fixed
 hold, the flatten and the overlap sweep are the cost-alternatives module's
@@ -112,14 +112,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from tbot.compute import contract_selection as cs
-from tbot.compute import opening_drive as od
-from tbot.compute.opening_drive import _MOVE_EPS, OpeningDriveLog
 from tbot.learning.evidence import MIN_INDEPENDENT
 from tbot.learning.money_confidence import probability_positive
 from tbot.market_calendar import ET, session_for
 from tbot.research import cost_alternatives as ca
 from tbot.research.readiness import MIN_TRADING_DAYS
 from tbot.risk.exits import ExitRules, entry_decay_horizon_hours
+from tbot.shadow_learning.compute import opening_drive as od
+from tbot.shadow_learning.compute.opening_drive import _MOVE_EPS, OpeningDriveLog
 
 __all__ = [
     "ARMS",

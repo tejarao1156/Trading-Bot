@@ -136,7 +136,7 @@ class LabGates:
     """One profile of entry gates, named, with every value stated.
 
     Declarative. It holds thresholds and has nowhere to put a result, for the
-    same reason :class:`~tbot.research.lab.BookSpec` does not.
+    same reason :class:`~tbot.shadow_learning.research.lab.BookSpec` does not.
     """
 
     name: str

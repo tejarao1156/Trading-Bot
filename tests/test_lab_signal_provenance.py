@@ -29,10 +29,10 @@ from test_signal_desk import NOW, _rows, chain  # noqa: F401  (fixture)
 from tbot.compute.conviction import effective_chart_cap
 from tbot.compute.marketview import build_view
 from tbot.compute.regime import Extension, Momentum
-from tbot.compute.signal_desk import propose_signal_desk
 from tbot.config import load_config
 from tbot.ops.health import Level
-from tbot.research.lab_signals import reading_for
+from tbot.shadow_learning.compute.signal_desk import propose_signal_desk
+from tbot.shadow_learning.research.lab_signals import reading_for
 
 ACT = 0.40
 # What `app.decision_levels` computes when dry_run is off, taken from the

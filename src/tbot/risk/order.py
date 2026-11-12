@@ -238,7 +238,7 @@ class AccountState:
     ``Portfolio.open_positions``, read from the same single list its
     ``maintenance_excess`` and ``open_positions`` come from so the three cannot
     describe different instants. ``LabRunner._account_state``
-    (``tbot/research/lab.py``) and ``ExitReplay.account_state``
+    (``tbot/shadow_learning/research/lab.py``) and ``ExitReplay.account_state``
     (``tbot/research/intraday_exit_replay.py``) do not supply it and so keep the
     old per-order reading; both are research paths that cannot reach a venue.
 

@@ -1,9 +1,9 @@
 """The record-only MACD/RSI watcher: SPY and QQQ shadow trades, and every symbol's pre-market look.
 
 **What it does, once per cycle, after the tick.** For SPY and QQQ it keeps a real-time one-minute
-bar book of its own (``tbot.data.watch_bars``), asks the core's rule (``tbot.compute.macd_rsi``)
+bar book of its own (``tbot.data.watch_bars``), asks the core's rule (``tbot.shadow_learning.compute.macd_rsi``)
 about the newest closed five-minute bar, and records the answer; a CALL or PUT becomes a SHADOW
-trade (``tbot.compute.macd_rsi_watch``: entry at the next minute's open, exits by the stop, the
+trade (``tbot.shadow_learning.compute.macd_rsi_watch``: entry at the next minute's open, exits by the stop, the
 target, the core's indicator exit and the 15:40 flatten) graded on the underlying in basis points.
 From 08:00 ET to the bell it records, for TSLA, SPY and QQQ, the state of RSI / MACD / ADX at the
 previous close and what the rule would look for at the open. Everything goes to
@@ -43,7 +43,17 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from tbot.compute.macd_rsi_watch import (
+from tbot.compute.timeto import market_date
+from tbot.data.bars import Bar
+from tbot.data.watch_bars import (
+    HISTORY_COUNT,
+    PREMARKET_EVERY_S,
+    RequestGate,
+    build_book,
+    category_for,
+)
+from tbot.market_calendar import ET, session_for
+from tbot.shadow_learning.compute.macd_rsi_watch import (
     LEARNED_NAME,
     SHADOW_HORIZONS_MIN,
     SHADOW_SYMBOLS,
@@ -62,16 +72,6 @@ from tbot.compute.macd_rsi_watch import (
     scan_exit,
     signal_row,
 )
-from tbot.compute.timeto import market_date
-from tbot.data.bars import Bar
-from tbot.data.watch_bars import (
-    HISTORY_COUNT,
-    PREMARKET_EVERY_S,
-    RequestGate,
-    build_book,
-    category_for,
-)
-from tbot.market_calendar import ET, session_for
 from tbot.storage.bar_book import BarBook
 from tbot.storage.watch_log import WatchLog
 

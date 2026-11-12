@@ -8,9 +8,9 @@ supplied by hand, so a test does not depend on constructing OHLC bars that happe
 exact RSI/MACD/ADX reading.
 
 Two call paths read ``read_five`` for different reasons and so are patched separately:
-``tbot.compute.macd_rsi.evaluate_bars``/``exit_reading`` (the REAL rule, reused unchanged by the
+``tbot.shadow_learning.compute.macd_rsi.evaluate_bars``/``exit_reading`` (the REAL rule, reused unchanged by the
 handler) resolve ``read_five`` dynamically through their own module's globals, so patching
-``tbot.compute.macd_rsi.read_five`` reaches them; the handler's own resolution step
+``tbot.shadow_learning.compute.macd_rsi.read_five`` reaches them; the handler's own resolution step
 (``parameter_candidates._settle_macd_rsi_candidate``) calls its OWN imported name directly, so it
 is patched separately on the ``parameter_candidates`` module. Both are patched together by
 ``_patch_reading`` below so a test's hand-built reading is seen everywhere consistently.
@@ -21,12 +21,12 @@ import datetime as dt
 
 import pytest
 
-from tbot.compute import macd_rsi as m
 from tbot.learning import parameter_candidates as pc
 from tbot.learning import parameter_tuner as pt
 from tbot.learning.tier_promotion import MIN_TRADES
 from tbot.market_calendar import ET, session_for
 from tbot.research.strategy import Verdict
+from tbot.shadow_learning.compute import macd_rsi as m
 from tbot.storage.db import connect, migrate
 
 TUESDAY = dt.date(2026, 10, 20)
@@ -308,7 +308,7 @@ def test_the_handler_never_mutates_the_config_dict_it_was_given(monkeypatch, led
 
 
 def test_the_handler_leaves_the_real_rules_module_level_constants_untouched(monkeypatch, ledger):
-    """`tbot.compute.macd_rsi` keeps one piece of module state (`_REPORTED`, a dedup set for
+    """`tbot.shadow_learning.compute.macd_rsi` keeps one piece of module state (`_REPORTED`, a dedup set for
     one-time error logging on a bad config value) -- the candidate handler must not grow it just
     because it happened to run."""
     slot_close, now = _now_for(120.0)

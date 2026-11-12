@@ -12,17 +12,17 @@ import math
 
 import pytest
 
-from tbot.compute.macd_rsi import ADX_PERIOD, adx
-from tbot.compute.opening_drive import (
+from tbot.config import load_config
+from tbot.data.bars import Bar, BarSeries
+from tbot.market_calendar import ET
+from tbot.shadow_learning.compute.macd_rsi import ADX_PERIOD, adx
+from tbot.shadow_learning.compute.opening_drive import (
     TREND_ENABLED_KEY,
     ChartInput,
     TrendStrengthReading,
     read_drive,
     trend_strength_reading,
 )
-from tbot.config import load_config
-from tbot.data.bars import Bar, BarSeries
-from tbot.market_calendar import ET
 from tests.chart_gate_tape import NOW, find_cut, tape
 from tests.legacy_drive_trigger import LEGACY_DRIVE_TRIGGER
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON

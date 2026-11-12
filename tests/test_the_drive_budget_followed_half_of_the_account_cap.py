@@ -23,8 +23,6 @@ import json
 import pytest
 
 from tbot.app import _make_proposer, build
-from tbot.compute.opening_drive import STRATEGY as OPENING_DRIVE
-from tbot.compute.opening_drive import drive_budget, lab_budget
 from tbot.config import DEFAULTS, load_config
 from tbot.data.bars import Bar, BarSeries
 from tbot.engine import CycleResult
@@ -32,6 +30,8 @@ from tbot.market_calendar import session_for
 from tbot.ops.health import Level
 from tbot.risk.portfolio import Portfolio, affordable_cap
 from tbot.risk.rules import r2_max_position
+from tbot.shadow_learning.compute.opening_drive import STRATEGY as OPENING_DRIVE
+from tbot.shadow_learning.compute.opening_drive import drive_budget, lab_budget
 from tbot.storage.config_table import BOUNDS, validate_overlay
 from tests.legacy_caps import LEGACY_CAPS
 from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
@@ -153,7 +153,7 @@ def test_the_drive_spent_more_than_the_account_cap():
     "rank only what you can buy". At the declared $1,000 float the budget IS
     $250 and the dearer contract is the right one, and R2 allows it.
     """
-    from tbot.compute.opening_drive import select_contract
+    from tbot.shadow_learning.compute.opening_drive import select_contract
     from tests.test_opening_drive import DAY, _quote, _reading, _snapshot
     from tests.test_risk_rules import single_leg
 

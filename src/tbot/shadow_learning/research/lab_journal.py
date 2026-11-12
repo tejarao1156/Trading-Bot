@@ -56,11 +56,11 @@ mutation-proven on its own terms, but nothing downstream consults it, so a
 live read failure tonight would still leave the leaderboard reporting a book
 as flat -- the exact misreport this file exists to prevent -- with only a log
 line and this in-process flag to show for it. Wiring a consumer needs to sit
-in `StrategyLab` (`research/lab.py:2043-2078` -- `cycles_run`/`replay`
+in `StrategyLab` (`shadow_learning/research/lab.py:2043-2078` -- `cycles_run`/`replay`
 -- and `:2966-2977` -- `diagnosis`/`book_diagnosis`) and in
 `/api/lab` (`web/api.py:6108-6206`), both files with unmerged, in-flight
 fix groups editing exactly those regions as this docstring is written
-(`git log --all -- src/tbot/research/lab.py` and `-- src/tbot/web/api.py`
+(`git log --all -- src/tbot/shadow_learning/research/lab.py` and `-- src/tbot/web/api.py`
 show REST3-4 and REST3-3 respectively). Landing a second, uncoordinated edit
 there now is the specific failure CLAUDE.md's file-disjointness rule
 exists to prevent ("Two agents editing one file is how a clean night becomes

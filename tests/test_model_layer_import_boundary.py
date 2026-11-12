@@ -27,8 +27,8 @@ MODEL_LAYER = ("tbot.llm", "tbot.agents")
 # Direct imports of the model layer are forbidden from all of these.
 TRADING_PATH = (
     "tbot.engine", "tbot.risk", "tbot.paper_trading.risk", "tbot.broker", "tbot.capital", "tbot.money",
-    "tbot.compute.decision", "tbot.compute.money_gate", "tbot.compute.signal_desk",
-    "tbot.research.lab_signals", "tbot.learning", "tbot.storage",
+    "tbot.compute.decision", "tbot.compute.money_gate", "tbot.shadow_learning.compute.signal_desk",
+    "tbot.shadow_learning.research.lab_signals", "tbot.learning", "tbot.shadow_learning.learning", "tbot.storage", "tbot.shadow_learning.storage",
     "tbot.paper_trading.storage", "tbot.paper_trading.learning",
 )
 
@@ -169,7 +169,7 @@ def test_a_model_fee_reached_the_trading_books():
     for name, path in _outside_the_model_layer():
         if not any(_under(name, prefix) for prefix in
                    ("tbot.risk", "tbot.paper_trading.risk", "tbot.engine", "tbot.broker", "tbot.capital", "tbot.money",
-                    "tbot.storage", "tbot.paper_trading.storage", "tbot.learning",
+                    "tbot.storage", "tbot.shadow_learning.storage", "tbot.paper_trading.storage", "tbot.learning", "tbot.shadow_learning.learning",
                     "tbot.paper_trading.learning")):
             continue
         for module, _, line in _imports(path):
@@ -187,7 +187,8 @@ def test_a_model_fee_reached_the_trading_books():
 
 def test_a_model_view_fed_the_calibrator():
     learning = [(n, p) for n, p in _outside_the_model_layer() if _under(n, "tbot.learning")
-                or _under(n, "tbot.paper_trading.learning")]
+                or _under(n, "tbot.paper_trading.learning")
+                or _under(n, "tbot.shadow_learning.learning")]
     assert learning, "no learning modules found"
     for name, path in learning:
         for module, taken, line in _imports(path):
@@ -231,8 +232,8 @@ def test_the_model_layer_imports_only_what_it_may():
             elif head not in stdlib and head not in allowed_third_party:
                 offenders.append(f"{path.name}:{line} imports {module}")
             if module in ("tbot.ops.health", "tbot.config") or module.startswith(
-                    ("tbot.storage", "tbot.paper_trading.storage", "tbot.broker", "tbot.risk", "tbot.paper_trading.risk",
-                     "tbot.engine", "tbot.learning", "tbot.paper_trading.learning",
+                    ("tbot.storage", "tbot.shadow_learning.storage", "tbot.paper_trading.storage", "tbot.broker", "tbot.risk", "tbot.paper_trading.risk",
+                     "tbot.engine", "tbot.learning", "tbot.shadow_learning.learning", "tbot.paper_trading.learning",
                      "tbot.data", "tbot.web", "tbot.paper_trading.web", "tbot.app")):
                 offenders.append(f"{path.name}:{line} imports {module}")
     assert not offenders, "\n".join(sorted(set(offenders)))
@@ -261,8 +262,8 @@ def test_a_model_outage_moved_the_capability_ladder():
 
 
 def test_a_model_signal_was_registered_as_a_live_signal():
-    from tbot.compute.signal_desk import LIVE_SIGNALS
-    from tbot.research.lab_signals import SIGNALS
+    from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS
+    from tbot.shadow_learning.research.lab_signals import SIGNALS
 
     def names(collection) -> list[str]:
         out = []

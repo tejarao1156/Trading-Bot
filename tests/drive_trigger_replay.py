@@ -5,7 +5,7 @@ Input is a directory of the Webull bar book's own recording (``bars/webull-<YYYY
 one-minute ``version`` lines with their ``final`` lines). Nothing is fetched and nothing is
 written. A minute is used only when its ``final`` line exists (a version that was only ever held
 is not a bar anyone had), and where one stamp has several finalised versions the earliest-final is
-used, as ``research.entry_arms.minute_bars_from_book`` does.
+used, as ``shadow_learning.research.entry_arms.minute_bars_from_book`` does.
 
 Each session is run through the REAL ``read_drive`` and the REAL ``OpeningDriveLog``, one cycle a
 minute from 09:31:10 to the window's end, with the drive's own five-minute chart built by the
@@ -42,15 +42,15 @@ if __name__ == "__main__":      # a harness outside pytest: scratch HOME, never 
     os.environ["HOME"] = _scratch
     os.environ["TBOT_CHAIN_RATE_DIR"] = _scratch
 
-from tbot.compute.opening_drive import (
+from tbot.config import load_config
+from tbot.data.bars import Bar, BarSeries
+from tbot.market_calendar import ET, session_for
+from tbot.shadow_learning.compute.opening_drive import (
     ChartInput,
     OpeningDriveLog,
     chart_agreement,
     read_drive,
 )
-from tbot.config import load_config
-from tbot.data.bars import Bar, BarSeries
-from tbot.market_calendar import ET, session_for
 from tests.chart_gate_replay import BOOK_SESSIONS, five_minute_series
 
 OFFSET = dt.timedelta(seconds=10)

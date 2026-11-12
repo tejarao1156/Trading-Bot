@@ -79,7 +79,7 @@ def test_conviction_labels_the_reading_by_its_own_provenance():
     """
     import ast
 
-    import tbot.research.lab_signals as ls
+    import tbot.shadow_learning.research.lab_signals as ls
 
     tree = ast.parse(pathlib.Path(ls.__file__).read_text())
     fn = next(n for n in tree.body
@@ -104,7 +104,10 @@ def test_conviction_labels_the_reading_by_its_own_provenance():
         "provenance")
     # ...and identically to the desk, which is the invariant
     # `test_the_control_book_combines_exactly_as_the_desk_combines` guards.
-    desk = pathlib.Path(ls.__file__).parent.parent / "compute" / "decision.py"
+    # Located by its own module, not from lab_signals' folder: the lab moved under
+    # tbot.shadow_learning (segregation G) and the desk did not.
+    import tbot.compute.decision as decision_mod
+    desk = pathlib.Path(decision_mod.__file__)
     expr = 'name=getattr(reading, "carried_by", "news") or "news"'
     assert expr in desk.read_text(), "the desk's own expression changed"
     assert expr.replace('"', "'") in seg.replace('"', "'"), (
@@ -122,7 +125,7 @@ def test_the_lab_and_the_desk_label_provenance_the_same_way():
     twice on the exit path. The lab copies the desk, including its fallback.
     """
     import tbot.compute.decision as dec
-    import tbot.research.lab_signals as ls
+    import tbot.shadow_learning.research.lab_signals as ls
 
     expr = 'name=getattr(reading, "carried_by", "news") or "news"'
     assert expr in pathlib.Path(dec.__file__).read_text()

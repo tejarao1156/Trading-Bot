@@ -23,8 +23,8 @@ import pytest
 from tbot.compute.confidence import explain
 from tbot.compute.conviction import effective_chart_cap
 from tbot.compute.regime import Extension, Momentum, Regime
-from tbot.research import lab_signals
-from tbot.research.lab import _SIGNAL_RULES, BOOKS
+from tbot.shadow_learning.research import lab_signals
+from tbot.shadow_learning.research.lab import _SIGNAL_RULES, BOOKS
 
 ACT = 0.40
 DESK_CAP = effective_chart_cap(act_threshold=ACT, live_money=True)

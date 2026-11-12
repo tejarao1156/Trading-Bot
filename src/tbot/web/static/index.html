@@ -861,7 +861,7 @@
   </section>
 
   <!-- Shadow auto-promotion audit trail (SHADOW-AUTO-PROMOTE, 9 Nov 2026): every automatic
-       settings switch-over tbot.learning.shadow_auto_promotion has ever made, read from
+       settings switch-over tbot.shadow_learning.learning.shadow_auto_promotion has ever made, read from
        /api/shadow_auto_promotions. The ONE mechanism in this codebase that may write a live
        settings row with no human approval step -- shadow-only (opening_drive/macd_rsi/
        strategy_space, never long_term), at a 5-trade floor, paper only. Empty is the correct,
@@ -5533,7 +5533,7 @@ function renderLab(d,mpb){
     // scrutiny, so it is marked on the one leaderboard that watches it
     // (audit 2026-11-07 section 3.8) -- every book today is "hand".
     const origin=b.origin==="model"
-      ? '<span style="color:var(--warn)" title="proposed by a model, validated through tbot.learning.model_proposed_books">model</span>' : "";
+      ? '<span style="color:var(--warn)" title="proposed by a model, validated through tbot.shadow_learning.learning.model_proposed_books">model</span>' : "";
     return `<tr><td>${b.book}${bar?" "+bar:""}${origin?" "+origin:""}</td><td class="muted">${sig}</td>`
       +`<td>${b.trades}</td>`
       +`<td style="color:${col}">${net>=0?"+":""}$${Math.abs(net).toFixed(2)}</td>`

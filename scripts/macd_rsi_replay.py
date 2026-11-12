@@ -3,7 +3,7 @@
 
 An **analysis tool, off the trading path**. It reads the bot's own recorded Webull bars
 (``<data-dir>/bars/webull-<date>.jsonl``, in place, never written), runs the SAME pure module the
-bot runs (``tbot.compute.macd_rsi``: ``evaluate_bars`` and ``exit_reading``) at a simulated cycle clock
+bot runs (``tbot.shadow_learning.compute.macd_rsi``: ``evaluate_bars`` and ``exit_reading``) at a simulated cycle clock
 after every five-minute close in the 09:35 to 15:00 ET window, and prints every raw signal with its
 indicator values, so the operator can see the rule on real days. No network, no orders, no model,
 nothing imported from a trading adapter.
@@ -18,7 +18,7 @@ recorded, which is later and more honest about the feed). History is the previou
 sessions; where a session was not recorded the rule says ``warming`` and the script prints that.
 
 **What the numbers are.** Descriptive. Each signal is graded the way the bot grades it
-(``storage.macd_rsi``): the fill reference is the OPEN of the one-minute bar that starts when the
+(``shadow_learning.storage.macd_rsi``): the fill reference is the OPEN of the one-minute bar that starts when the
 signal bar closes (a signal fires on a bar's close and fills on the next), the horizons are 30 and
 60 minutes later, returns are in basis points of the underlying signed in the signal's direction.
 They ignore the option entirely (premium, spread, decay), which can only make every number worse. Four
@@ -38,9 +38,9 @@ import datetime as dt
 import sys
 from pathlib import Path
 
-from tbot.compute import macd_rsi as m
 from tbot.data.bars import Bar, BarSeries
 from tbot.market_calendar import ET, session_for
+from tbot.shadow_learning.compute import macd_rsi as m
 from tbot.storage.bar_book import BarBook
 
 SYMBOL = "TSLA"

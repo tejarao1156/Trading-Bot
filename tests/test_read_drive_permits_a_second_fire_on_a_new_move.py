@@ -26,10 +26,10 @@ the next cycle is compared against.
 
 import datetime as dt
 
-from tbot.compute.opening_drive import OpeningDriveLog, read_drive
 from tbot.config import load_config
 from tbot.data.bars import Bar, BarSeries
 from tbot.market_calendar import ET
+from tbot.shadow_learning.compute.opening_drive import OpeningDriveLog, read_drive
 from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.legacy_drive_trigger import legacy_drive_trigger  # noqa: F401
 from tests.legacy_friday import LEGACY_FRIDAY

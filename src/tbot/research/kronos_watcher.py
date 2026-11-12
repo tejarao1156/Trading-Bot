@@ -25,7 +25,7 @@ on anything but paper"); a prod profile or any real-money venue's credentials
 nothing at all, whatever a settings row or a ``TBOT_`` line says
 (:func:`kronos_watch_allowed`, and
 ``test_the_kronos_watcher_ran_with_real_money_credentials``) -- the same pin
-``tbot.research.macd_rsi_watcher.watcher_allowed`` uses, applied to a component that
+``tbot.shadow_learning.research.macd_rsi_watcher.watcher_allowed`` uses, applied to a component that
 only records, because a record-only component that can reach a real-money host is
 still a request on that account's key.
 
@@ -85,7 +85,7 @@ def kronos_watch_allowed(config: Mapping[str, Any], env: Mapping[str, str] | Non
     Off unless ``kronos_watch_enabled`` is exactly ``True`` (default ``False``), and
     off on a prod profile or with any real-money venue's credentials in the
     environment, whatever the row says -- copied from
-    ``tbot.research.macd_rsi_watcher.watcher_allowed``.
+    ``tbot.shadow_learning.research.macd_rsi_watcher.watcher_allowed``.
     """
     from tbot.config import PROD, active_profile, real_money_venues
 

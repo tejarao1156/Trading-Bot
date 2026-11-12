@@ -33,17 +33,17 @@ from fastapi.testclient import TestClient
 
 import tbot.app as app_module
 from tbot.app import _make_proposer, _no_contract_reason, build
-from tbot.compute.opening_drive import STRATEGY as OPENING_DRIVE
-from tbot.compute.opening_drive import (
+from tbot.data.bars import Bar, BarSeries
+from tbot.engine import CycleResult
+from tbot.market_calendar import ET, session_for
+from tbot.ops.health import Level
+from tbot.shadow_learning.compute.opening_drive import STRATEGY as OPENING_DRIVE
+from tbot.shadow_learning.compute.opening_drive import (
     DriveFunnel,
     DriveReading,
     drive_funnel,
     select_contract,
 )
-from tbot.data.bars import Bar, BarSeries
-from tbot.engine import CycleResult
-from tbot.market_calendar import ET, session_for
-from tbot.ops.health import Level
 from tbot.web.api import create_app
 from tests._recorded_drive_chains import BASE, VARIANTS, recorded_chains, vols_for
 from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401

@@ -1,5 +1,5 @@
 """DRIVE-EARN-BACK (11 Nov 2026): `Application._run_drive_earn_back_nightly` is a thin
-wrapper over `tbot.learning.drive_earn_back.maybe_run_nightly` -- it writes nothing, only
+wrapper over `tbot.shadow_learning.learning.drive_earn_back.maybe_run_nightly` -- it writes nothing, only
 logs the readiness snapshot loudly.
 
 A lightweight unit test of the wrapper itself -- a stand-in with just ``.conn``/``.config``

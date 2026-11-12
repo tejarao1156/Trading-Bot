@@ -49,9 +49,9 @@ import ast
 import pathlib
 
 import tbot
-from tbot.compute.opening_drive import lab_budget
 from tbot.config import DEFAULTS
 from tbot.data.nasdaq_chain import ASSUMED_DELAY_S
+from tbot.shadow_learning.compute.opening_drive import lab_budget
 from tbot.storage.config_table import (
     BOUNDS,
     NEVER_SHARED,
@@ -65,8 +65,8 @@ SRC = pathlib.Path(tbot.__file__).parent
 MONEY_PATH = (
     "risk/rules.py",            # the rules that refuse or allow an order
     "risk/cost_gate.py",        # R6's line, written once (QUICK-PROFIT-2): R6 and every ranker call it
-    "compute/signal_desk.py",   # the live signal desk's proposer
-    "compute/opening_drive.py", # the proposer that has actually traded
+    "shadow_learning/compute/signal_desk.py",   # the live signal desk's proposer
+    "shadow_learning/compute/opening_drive.py", # the proposer that has actually traded
     "compute/contract_selection.py",  # its contract pick, shared with two others (11 Nov 2026)
     "compute/decision.py",      # the ranker every proposer draws from
     "app.py",                   # the cycle that assembles and submits
@@ -120,7 +120,7 @@ def config_keys_read(path: pathlib.Path) -> dict[str, int]:
 
     Both spellings, because both are used on the money path and the two are
     the same act: ``config["k"]`` in `risk/rules.py`, ``config.get("k", d)`` in
-    `compute/opening_drive.py`. A non-literal subscript -- ``config.get(
+    `shadow_learning/compute/opening_drive.py`. A non-literal subscript -- ``config.get(
     SIGNAL_CONFIG_KEYS[name])`` -- is not matched, deliberately: this ledger
     reports what it can prove rather than guessing at a name.
     """
@@ -292,9 +292,9 @@ def test_the_start_of_the_window_is_one_bar_and_the_chain_delay_floor_moved_to_t
     """
     import datetime as dt
 
-    from tbot.compute.opening_drive import DriveReading, book_refusal
     from tbot.data.chain import ChainSnapshot
     from tbot.market_calendar import ET, session_for
+    from tbot.shadow_learning.compute.opening_drive import DriveReading, book_refusal
 
     lo, hi = BOUNDS["opening_drive_first_entry_min"]
     assert lo == 1.0, "one bar: the first final one-minute bar closes at 09:31"
@@ -557,7 +557,7 @@ def test_all_three_producers_of_a_profit_target_read_the_same_key():
                  if "target_friction_multiple" in config_keys_read(SRC / rel)]
     # R6's own read moved into `risk/cost_gate.py` (QUICK-PROFIT-2), the one function R6 and the
     # pre-ranking sites call, so the consumer of the stated target is named there now.
-    assert set(producers) >= {"risk/cost_gate.py", "compute/signal_desk.py",
+    assert set(producers) >= {"risk/cost_gate.py", "shadow_learning/compute/signal_desk.py",
                               "app.py"}, producers
 
 

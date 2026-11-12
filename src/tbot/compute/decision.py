@@ -842,7 +842,7 @@ def sized_for_level(quantity: int, level) -> int:
     """Apply the capability ladder's size multiplier to a proposed quantity.
 
     Moved here from ``tbot.app._sized_for_level`` so a second caller --
-    :mod:`tbot.compute.signal_desk` -- asks for a size the identical way the
+    :mod:`tbot.shadow_learning.compute.signal_desk` -- asks for a size the identical way the
     two existing call sites (the news path and the opening drive) already do,
     rather than a third, driftable copy of the same eight lines. ``level`` is
     duck-typed on purpose: it is

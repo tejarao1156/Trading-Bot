@@ -34,13 +34,6 @@ from pathlib import Path
 import pytest
 
 from tbot import app as app_mod
-from tbot.compute.opening_drive import (
-    DriveFilter,
-    drive_budget,
-    drive_funnel,
-    lab_budget,
-    select_contract,
-)
 from tbot.config import (
     DEFAULTS,
     FRIDAY_NEW_KEYS,
@@ -53,6 +46,13 @@ from tbot.config import (
 )
 from tbot.risk.cost_gate import FRIDAY_KEYS, cost_gate_reading
 from tbot.risk.portfolio import Portfolio, affordable_cap
+from tbot.shadow_learning.compute.opening_drive import (
+    DriveFilter,
+    drive_budget,
+    drive_funnel,
+    lab_budget,
+    select_contract,
+)
 from tbot.storage import config_sync
 from tbot.storage.config_sync import apply_overlay, remedy_for
 from tbot.storage.config_table import BOUNDS, validate_overlay

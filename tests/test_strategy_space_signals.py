@@ -26,10 +26,10 @@ import pytest
 
 from tbot.data.bars import parse_sa_candles
 from tbot.market_calendar import session_for
-from tbot.strategy_space import bars as B
-from tbot.strategy_space import signals as S
-from tbot.strategy_space.catalog import SPECS, spec
-from tbot.strategy_space.types import SIDES, Bar, BarSet, Fire
+from tbot.shadow_learning.strategy_space import bars as B
+from tbot.shadow_learning.strategy_space import signals as S
+from tbot.shadow_learning.strategy_space.catalog import SPECS, spec
+from tbot.shadow_learning.strategy_space.types import SIDES, Bar, BarSet, Fire
 from tests.strategy_space_support import (
     ET,
     NOW_EOD,

@@ -25,8 +25,8 @@ LIVE_ORDER_OR_SETTINGS_PATH = (
     "tbot.broker", "tbot.capital", "tbot.money", "tbot.storage.config_sync",
     "tbot.storage.config_table", "tbot.risk.order", "tbot.risk.rules",
     "tbot.paper_trading.compute.long_term", "tbot.paper_trading.risk.long_term_exits", "tbot.compute.decision",
-    "tbot.compute.money_gate", "tbot.compute.opening_drive", "tbot.compute.macd_rsi",
-    "tbot.compute.signal_desk", "tbot.engine",
+    "tbot.compute.money_gate", "tbot.shadow_learning.compute.opening_drive", "tbot.shadow_learning.compute.macd_rsi",
+    "tbot.shadow_learning.compute.signal_desk", "tbot.engine",
     "tbot.compute.contract_selection",  # the drive's contract pick, shared (11 Nov 2026)
 )
 

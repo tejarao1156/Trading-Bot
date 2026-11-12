@@ -29,9 +29,9 @@ tagged by ``meta["strategy"]`` -- except ``long_term``'s, which since SEGREGATIO
 (11 Nov 2026) land in its own identically-shaped ``long_term_prediction``; :func:`_graded_rows`
 reads each strategy from the table its tags route to
 (``tbot.storage.shadow.prediction_table_for``). **strategy_space does not.** Its shadow mode
-(``tbot.strategy_space.live``) refuses its own ``intents()`` call before the engine's loop ever
+(``tbot.shadow_learning.strategy_space.live``) refuses its own ``intents()`` call before the engine's loop ever
 sees it, and tracks its shadow fires in its OWN store (``shadow.jsonl`` via
-``tbot.strategy_space.shadow.ShadowBook``), never in ``shadow_prediction``. This module, exactly
+``tbot.shadow_learning.strategy_space.shadow.ShadowBook``), never in ``shadow_prediction``. This module, exactly
 as directed, queries ``shadow_prediction`` only -- so :func:`compute_eligibility("strategy_space")`
 is honestly correct (it will report 0 trades there, which happens to match strategy_space's own
 real state: 0/36 eligible per its own last backtest) but it is NOT yet reading strategy_space's
@@ -42,7 +42,7 @@ do; flagged here rather than silently assumed solved.
 **signal_desk is one indivisible unit.** Its five sub-signals (``conviction``, ``momentum``,
 ``mean_reversion``, ``macd_cross``, ``negative_gamma``) share one scoring loop with no
 code-level separation (the architecture audit's finding #7), so they are graded TOGETHER here:
-every row tagged with any of :data:`tbot.compute.signal_desk.LIVE_SIGNALS` counts toward
+every row tagged with any of :data:`tbot.shadow_learning.compute.signal_desk.LIVE_SIGNALS` counts toward
 ``signal_desk``'s one eligibility number, never five separate ones.
 """
 
@@ -53,9 +53,9 @@ import datetime as dt
 import sqlite3
 from collections.abc import Mapping
 
-from tbot.compute.signal_desk import LIVE_SIGNALS
 from tbot.compute.timeto import market_date
 from tbot.market_calendar import is_trading_day
+from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS
 from tbot.storage.shadow import (
     PredictionRow,
     all_degraded_windows,
@@ -88,8 +88,8 @@ __all__ = [
 STRATEGY_TAGS: dict[str, tuple[str, ...]] = {
     # The literal string each proposer stamps into `OrderIntent.meta["strategy"]` and
     # therefore into `shadow_prediction.signal` -- read directly from the source
-    # (`compute.opening_drive.STRATEGY`, `compute.macd_rsi.STRATEGY`,
-    # `paper_trading.compute.long_term.LONG_TERM`, `strategy_space.live.STRATEGY`), not retyped from memory,
+    # (`shadow_learning.compute.opening_drive.STRATEGY`, `shadow_learning.compute.macd_rsi.STRATEGY`,
+    # `paper_trading.compute.long_term.LONG_TERM`, `shadow_learning.strategy_space.live.STRATEGY`), not retyped from memory,
     # except that those four constants are not imported here: each is a one-word literal
     # identical to the dict key itself, and importing four whole proposer modules (one of
     # them, strategy_space, a multi-file package with backtest/evidence dependencies) just to

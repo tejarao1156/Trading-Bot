@@ -16,11 +16,11 @@ import pytest
 
 from tbot import app as app_mod
 from tbot.app import _float_in_force, _opening_drive_intents
-from tbot.compute.opening_drive import OpeningDriveLog
 from tbot.config import load_config
 from tbot.engine import CycleResult
 from tbot.ops.health import Level
 from tbot.risk.portfolio import Portfolio
+from tbot.shadow_learning.compute.opening_drive import OpeningDriveLog
 from tbot.web.api import DashboardState
 from tests.test_opening_drive import (
     DAY,
@@ -92,7 +92,7 @@ def test_the_float_in_force_was_read_from_something_that_is_not_the_book(monkeyp
 @pytest.mark.parametrize("deposit_float", [1000.0, 1520.25, 5520.25])
 def test_the_budget_grows_with_the_float_and_never_past_the_cap(deposit_float):
     """400 at the declared float, then 0.40 of the float, then the $1,500 cap."""
-    from tbot.compute.opening_drive import lab_budget
+    from tbot.shadow_learning.compute.opening_drive import lab_budget
 
     cfg = load_config({})
     expected = min(max(1000.0, deposit_float) * 0.40, 1500.0)

@@ -14,8 +14,8 @@ and it had drifted from the constant that decides it.
 """
 from collections import Counter
 
-import tbot.research.lab_schedule as lab_schedule
-from tbot.research.lab import MAX_SCHEDULED_PER_INSTANT, SCHEDULED_BOOKS
+import tbot.shadow_learning.research.lab_schedule as lab_schedule
+from tbot.shadow_learning.research.lab import MAX_SCHEDULED_PER_INSTANT, SCHEDULED_BOOKS
 
 
 def test_lab_schedule_docstring_claimed_one_book_per_instant_and_side():

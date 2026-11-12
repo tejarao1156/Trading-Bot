@@ -27,7 +27,7 @@ the design; this file implements it and nothing else.
   the first value read after the 09:30 bar is final and is never revised in
   the run. A second value for the same date produces a sensitivity line, not a
   second run.
-* Contract: ``tbot.compute.opening_drive.select_contract``, **imported, not
+* Contract: ``tbot.shadow_learning.compute.opening_drive.select_contract``, **imported, not
   copied**. A reference prototype re-implemented it, and two copies of a rule is
   the defect ``tbot.research.option_book_replay`` documents. Budget: 25% of
   **buying power** at 09:30 (R2's cap), not of equity.
@@ -111,12 +111,6 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tbot.compute.opening_drive import (
-    _MOVE_EPS,
-    DriveReading,
-    drive_budget,
-    select_contract,
-)
 from tbot.config import load_config
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.market_calendar import ET
@@ -125,6 +119,12 @@ from tbot.research.option_book_replay import (
     BookQuote,
     book_dates_on_disk,
     iter_book_snapshots,
+)
+from tbot.shadow_learning.compute.opening_drive import (
+    _MOVE_EPS,
+    DriveReading,
+    drive_budget,
+    select_contract,
 )
 from tbot.storage.option_book import load_option_book
 

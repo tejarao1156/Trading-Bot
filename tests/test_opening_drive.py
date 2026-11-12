@@ -12,7 +12,11 @@ import json
 
 import pytest
 
-from tbot.compute.opening_drive import (
+from tbot.config import load_config
+from tbot.data.bars import Bar, BarSeries
+from tbot.data.chain import ChainSnapshot, OptionQuote
+from tbot.market_calendar import ET, session_for
+from tbot.shadow_learning.compute.opening_drive import (
     MIN_DTE,
     DriveReading,
     OpeningDriveLog,
@@ -21,10 +25,6 @@ from tbot.compute.opening_drive import (
     read_drive,
     select_contract,
 )
-from tbot.config import load_config
-from tbot.data.bars import Bar, BarSeries
-from tbot.data.chain import ChainSnapshot, OptionQuote
-from tbot.market_calendar import ET, session_for
 from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.legacy_drive_trigger import LEGACY_DRIVE_TRIGGER
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
@@ -922,7 +922,7 @@ def test_a_resting_order_does_not_burn_the_day():
     from typing import Any
 
     from tbot.app import _note_opening_drive
-    from tbot.compute.opening_drive import STRATEGY, OpeningDriveLog
+    from tbot.shadow_learning.compute.opening_drive import STRATEGY, OpeningDriveLog
 
     at = dt.datetime(2026, 9, 8, 13, 50, tzinfo=dt.UTC)
 

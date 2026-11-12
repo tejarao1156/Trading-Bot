@@ -705,7 +705,7 @@ def test_nothing_in_the_decision_path_reads_these_tables():
     """
     root = pathlib.Path(app_mod.__file__).parent
     paths = [root / "engine.py"]
-    for sub in ("compute", "paper_trading/compute", "risk", "paper_trading/risk", "agents", "llm"):
+    for sub in ("compute", "shadow_learning/compute", "paper_trading/compute", "risk", "paper_trading/risk", "agents", "llm"):
         paths.extend((root / sub).rglob("*.py"))
     # The Jev sidecar's input reader (LLM-JEV) opens the ledger mode=ro to RECORD
     # views of stories; it is the one reader named here, and it is not the decision

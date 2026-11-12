@@ -859,7 +859,7 @@ class ExitRules:
     """Master switch for the MACD/RSI indicator exit (``ExitReason.MACD_RSI``, ``macd_rsi_exit``).
 
     The rung sells a lot the MACD/RSI strategy opened, only when the lot is IN PROFIT, when the
-    closed five-minute bars read as the reversal against it (``tbot.compute.macd_rsi.
+    closed five-minute bars read as the reversal against it (``tbot.shadow_learning.compute.macd_rsi.
     exit_reading``, handed in by the engine as a :class:`MacdRsiExitVerdict`). It holds no copy of
     that reading: ``should_exit`` places the verdict in the precedence and re-checks the three
     things a price-side rung must (a closed bar that closed after the fill, a fresh PRINTED bid,
@@ -1340,7 +1340,7 @@ class SpotTrail:
         ``source`` is ``ChainSnapshot.source``, for a caller that has one in
         hand at the call site; it defaults to ``None``, which reads as "no
         clock stated" rather than as a distinct source of its own -- see
-        :meth:`trend`. ``research/lab.py``'s own trail always takes the
+        :meth:`trend`. ``shadow_learning/research/lab.py``'s own trail always takes the
         default. The live engine cannot pass it here without widening
         ``self.spot_trail.note(snapshot.spot, now)`` -- the exact text
         ``test_both_call_sites_measure_a_trend_and_hand_it_to_the_exit``
@@ -1824,7 +1824,7 @@ class TrendVerdict:
 class MacdRsiExitVerdict:
     """The MACD/RSI strategy's reading of one of its OWN lots on the newest closed five-minute bar.
 
-    Built by the app's producer (``tbot.compute.macd_rsi.exit_reading`` on the closed bars, handed
+    Built by the app's producer (``tbot.shadow_learning.compute.macd_rsi.exit_reading`` on the closed bars, handed
     to the engine as ``Engine.macd_rsi_exit``) and applied by :func:`should_exit` at the
     ``MACD_RSI`` rung. ``should_exit`` holds no copy of the reading: it places the verdict in the
     precedence and re-checks what only it can (the bar had closed by ``now`` and closed after the

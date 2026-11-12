@@ -77,14 +77,14 @@ from typing import Any
 from tbot.compute.timeto import market_date
 from tbot.config import DEFAULTS, STRATEGY_SPACE_MODES, STRATEGY_SPACE_RANGES
 from tbot.market_calendar import ET, session_for
-from tbot.strategy_space import bars as _bars
-from tbot.strategy_space import catalog as _catalog
-from tbot.strategy_space import evidence as _evidence
-from tbot.strategy_space import log as _fire_log
-from tbot.strategy_space import selector as _selector
-from tbot.strategy_space import shadow as _shadow
-from tbot.strategy_space import signals as _signals
-from tbot.strategy_space.types import (
+from tbot.shadow_learning.strategy_space import bars as _bars
+from tbot.shadow_learning.strategy_space import catalog as _catalog
+from tbot.shadow_learning.strategy_space import evidence as _evidence
+from tbot.shadow_learning.strategy_space import log as _fire_log
+from tbot.shadow_learning.strategy_space import selector as _selector
+from tbot.shadow_learning.strategy_space import shadow as _shadow
+from tbot.shadow_learning.strategy_space import signals as _signals
+from tbot.shadow_learning.strategy_space.types import (
     DAILY_ACT_AFTER,
     DAILY_ACT_UNTIL,
     DEFAULT_BOUND_Z,
@@ -817,7 +817,7 @@ class _EvidenceCache:
 
         Returns ``None`` when nothing has been loaded yet, the loaded file's status is not
         ``"ok"``, or this ``(strategy_id, side)`` is absent from it -- the same "nothing is
-        known" shape :func:`tbot.strategy_space.evidence.table` gives such a side, never a
+        known" shape :func:`tbot.shadow_learning.strategy_space.evidence.table` gives such a side, never a
         guessed empty sample list (CLAUDE.md section 2: unknown is not zero).
 
         The OPTION tier's samples (``BacktestSide.samples_dollars``) never carry fold data (the

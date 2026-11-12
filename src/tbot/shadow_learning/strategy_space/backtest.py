@@ -62,7 +62,7 @@ import numpy as np
 import pandas as pd
 
 from tbot.market_calendar import ET, session_for
-from tbot.strategy_space.types import (
+from tbot.shadow_learning.strategy_space.types import (
     DAILY_ACT_UNTIL,
     DEFAULT_BOUND_Z,
     DEFAULT_MIN_FOLD_FRACTION,
@@ -1513,7 +1513,9 @@ def _clean(obj: Any) -> Any:
 
 def git_sha(repo: Path | None = None) -> str:
     """``git rev-parse HEAD`` of the checkout this module runs from, or ``"unknown"`` (said, not guessed)."""
-    where = repo or Path(__file__).resolve().parents[3]
+    # The repository root: src/tbot/shadow_learning/strategy_space/backtest.py is four folders
+    # below it (one more since the move under shadow_learning, segregation G).
+    where = repo or Path(__file__).resolve().parents[4]
     try:
         done = subprocess.run(["git", "-C", str(where), "rev-parse", "HEAD"], capture_output=True,
                               text=True, timeout=10, check=True)
@@ -1532,16 +1534,16 @@ def run(data: BacktestData, *, specs: Sequence[SignalSpec] | None = None, z: flo
     file for the reader and are not applied here (``evidence.gate`` is the one place that judges).
     ``min_trades`` cannot go below the sample floor of 30.
 
-    The signal library (``tbot.strategy_space.signals`` and ``.bars``, group G1) is imported HERE, on
+    The signal library (``tbot.shadow_learning.strategy_space.signals`` and ``.bars``, group G1) is imported HERE, on
     first use, so this module imports without it.
     """
     if min_trades < MIN_TRADES_FLOOR:
         raise ValueError(f"min_trades {min_trades} is under the sample floor of {MIN_TRADES_FLOOR}")
     say = progress or (lambda _msg: None)
     if library is None:
-        from tbot.strategy_space import bars as ss_bars
-        from tbot.strategy_space import catalog as ss_catalog
-        from tbot.strategy_space import signals as ss_signals
+        from tbot.shadow_learning.strategy_space import bars as ss_bars
+        from tbot.shadow_learning.strategy_space import catalog as ss_catalog
+        from tbot.shadow_learning.strategy_space import signals as ss_signals
 
         library = SignalLibrary(
             history_fires=ss_signals.history_fires, actionable_at=ss_signals.actionable_at,

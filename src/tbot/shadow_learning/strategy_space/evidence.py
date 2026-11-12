@@ -16,7 +16,7 @@ Three pieces, all pre-registered in docs/strategy-space.md (sections 4, 5, 6 and
   points, already net of the friction hurdle) does. The tiers are never blended.
 
 **Writer / cycle.** The backtest CLI writes the file once, offline; the shadow book
-(``tbot.strategy_space.shadow``) appends a closed trade whenever the exit ladder sells one.
+(``tbot.shadow_learning.strategy_space.shadow``) appends a closed trade whenever the exit ladder sells one.
 **Reader / visible.** ``live.py`` calls :func:`load_backtest` at boot and :func:`table` when the shadow
 book changes, hands the table to ``selector.pick`` and to the page's view. **Restart.** Both inputs are
 on disk, so the table is rebuilt identically; nothing here keeps state.
@@ -83,7 +83,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from tbot.compute.timeto import market_date
-from tbot.strategy_space.types import (
+from tbot.shadow_learning.strategy_space.types import (
     DEFAULT_BOUND_Z,
     DEFAULT_MIN_FOLD_FRACTION,
     MIN_FOLD_FIRES,

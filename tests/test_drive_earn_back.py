@@ -12,9 +12,9 @@ import datetime as dt
 
 import pytest
 
-from tbot.learning.drive_earn_back import NIGHTLY_STATE_FILENAME, maybe_run_nightly
 from tbot.learning.tier_promotion import EligibilitySnapshot
 from tbot.market_calendar import ET
+from tbot.shadow_learning.learning.drive_earn_back import NIGHTLY_STATE_FILENAME, maybe_run_nightly
 from tbot.storage.db import connect, migrate
 
 BEFORE_CLOSE = dt.datetime(2026, 11, 11, 15, 0, tzinfo=ET)     # 15:00 ET, still open

@@ -34,7 +34,7 @@ import pyarrow.parquet as pq
 
 from tbot.market_calendar import ET
 from tbot.research import cost_alternatives as ca
-from tbot.research import entry_arms as ea
+from tbot.shadow_learning.research import entry_arms as ea
 from tbot.storage.option_book import DIR_NAME, SCHEMA
 
 UTC = dt.UTC

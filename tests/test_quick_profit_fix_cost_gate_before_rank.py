@@ -28,15 +28,15 @@ from test_strategy_lab import _quote as lab_quote
 from tbot.app import _no_contract_reason, build
 from tbot.compute.contracts import ContractRow
 from tbot.compute.marketview import build_view
-from tbot.compute.opening_drive import drive_budget, select_contract
 from tbot.compute.regime import Extension, Momentum
-from tbot.compute.signal_desk import propose_signal_desk
 from tbot.compute.watchlist import _is_buyable, build_watchlist
 from tbot.config import DEFAULTS, load_config
 from tbot.data.chain import ChainSnapshot
 from tbot.ops.health import Level
 from tbot.risk.cost_gate import passes_cost_gate
 from tbot.risk.rules import passes_liquidity, r6_profit_target
+from tbot.shadow_learning.compute.opening_drive import drive_budget, select_contract
+from tbot.shadow_learning.compute.signal_desk import propose_signal_desk
 from tbot.web.api import DashboardState, create_app
 from tbot.web.buystate import buy_state
 from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
@@ -228,7 +228,7 @@ def test_a_pre_ranking_site_wrote_its_own_cost_gate_arithmetic():
     """The structural half: none of the five reads the tier, the ladder's fraction or the
     multiple itself. They import the one function; a site that needs those keys is writing a
     copy, and the grid above is how it would be caught drifting."""
-    sites = ("compute/contract_selection.py", "compute/signal_desk.py", "compute/marketview.py",
+    sites = ("compute/contract_selection.py", "shadow_learning/compute/signal_desk.py", "compute/marketview.py",
              "compute/watchlist.py", "web/buystate.py")
     keys = {"quick_profit_dollars", "quick_profit_enabled"}   # the tier terms of the line
     for rel in sites:
@@ -308,7 +308,7 @@ def test_the_signal_desk_ranked_a_contract_the_cost_gate_then_refused(monkeypatc
                            delta_max=cfg["single_leg_delta_max"])
     assert {r.occ_symbol for r in rows} == {q.occ_symbol for q in quotes}, (
         "premise: the universe handed to the desk holds both")
-    import tbot.compute.signal_desk as desk
+    import tbot.shadow_learning.compute.signal_desk as desk
 
     handed: list[set[str]] = []
     real_rank = desk.rank_contracts

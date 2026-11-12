@@ -325,7 +325,7 @@ def test_no_account_state_producer_on_the_trading_path_leaves_r2_blind():
     silently restores the defect on whichever path it feeds.
     """
     unwired = {
-        "src/tbot/research/lab.py": "LabRunner._account_state: invented money, "
+        "src/tbot/shadow_learning/research/lab.py": "LabRunner._account_state: invented money, "
                                     "internal simulator, no venue",
         "src/tbot/research/intraday_exit_replay.py":
             "ExitReplay.account_state: a recording, no venue",

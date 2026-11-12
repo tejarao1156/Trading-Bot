@@ -29,7 +29,7 @@ the $191 single as the control and let this ledger reach the sample floor first.
 **What it deliberately does not do.**
 
 * It does not copy the drive's rules. The pick is
-  :func:`tbot.compute.opening_drive.select_contract`, called on a
+  :func:`tbot.shadow_learning.compute.opening_drive.select_contract`, called on a
   ``ChainSnapshot`` rebuilt from the recorded rows, and the short leg's
   liquidity test is :func:`tbot.risk.rules.passes_liquidity`. A second copy of
   a rule is the defect this repository keeps paying for.

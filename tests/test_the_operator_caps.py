@@ -150,9 +150,9 @@ def test_the_drive_and_r2_were_sized_on_the_old_quarter_when_the_cap_moved():
     ``min(base x max_position_fraction, max_cost_per_contract)`` from the SAME key. On the
     operator's $344.88 base the fraction is what binds ($137.95 at 40%, $86.22 at 25%); at the
     configured $1,000 float the $250 contract ceiling does."""
-    from tbot.compute.opening_drive import drive_budget
     from tbot.risk.portfolio import Portfolio, affordable_cap
     from tbot.risk.rules import r2_max_position
+    from tbot.shadow_learning.compute.opening_drive import drive_budget
     from tests.test_risk_rules import account, ctx, single_leg
 
     cfg = load_config(env={})

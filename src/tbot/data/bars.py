@@ -466,7 +466,7 @@ class DailyBar:
     A row of this type is NOT yet a completed session. The vendor may carry the session still in
     progress, and nothing here can tell (``docs/strategy-space.md`` section 2 rule 2): the caller
     decides with the exchange calendar, and
-    ``tbot.strategy_space.live.completed_daily_bars`` is the one place that does.
+    ``tbot.shadow_learning.strategy_space.live.completed_daily_bars`` is the one place that does.
     """
 
     day: dt.date

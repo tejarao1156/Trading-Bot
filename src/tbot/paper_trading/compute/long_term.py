@@ -408,7 +408,7 @@ def pick_contract(quotes: Sequence[OptionQuote], direction: str, *, asof: dt.dat
     ``held``/``cooled_off`` (F4, 28 Oct 2026) exclude an OCC symbol the book already holds, or
     one the engine will refuse this tick for a re-buy cool-off -- the SAME two hard constraints
     the opening drive's own picker already applies
-    (``tbot.compute.opening_drive.DriveFilter.not_held``/``not_cooled_off``), and for the
+    (``tbot.shadow_learning.compute.opening_drive.DriveFilter.not_held``/``not_cooled_off``), and for the
     identical reason: without them this (at most once-a-day) proposer could nominate the
     contract it just sold at +15% a minute after R20's own daily cap still had room, buying the
     identical thesis back at the ask having just paid the spread to sell it. ``()``/``None`` are

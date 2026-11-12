@@ -320,7 +320,7 @@ def test_the_request_budget_is_one_per_symbol_per_cycle(tmp_path):
     request per symbol, and a repeated cycle clock sends none."""
     from macd_rsi_watch_support import FakeCore
 
-    from tbot.research.macd_rsi_watcher import MacdRsiWatcher
+    from tbot.shadow_learning.research.macd_rsi_watcher import MacdRsiWatcher
 
     bars = {s: full_session(MON, lambda ts: 500.0 + (ts.minute % 3) * 0.05) for s in ("SPY", "QQQ")}
     for s in bars:                                   # one earlier session is enough here
@@ -394,7 +394,7 @@ def test_a_recorded_venue_answer_with_pre_market_rows_was_read_wrongly():
     # says so rather than inventing indicators, and it summarises the real pre-market minutes
     from macd_rsi_watch_support import FakeCore, FProfile
 
-    from tbot.compute import macd_rsi_watch as mw
+    from tbot.shadow_learning.compute import macd_rsi_watch as mw
 
     look = mw.premarket_analysis("SPY", bars, FProfile("SPY"), now, core_module=FakeCore())
     assert look["status"] == "no-history" and look["indicators"] is None

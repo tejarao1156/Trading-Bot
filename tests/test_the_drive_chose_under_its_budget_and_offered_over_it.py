@@ -49,18 +49,18 @@ import pytest
 from tbot.app import _make_proposer, build
 from tbot.compute.freshmark import Mark
 from tbot.compute.marketview import MarketView
-from tbot.compute.opening_drive import STRATEGY as OPENING_DRIVE
-from tbot.compute.opening_drive import (
-    drive_budget,
-    lab_budget,
-    select_contract,
-)
 from tbot.config import load_config
 from tbot.data.bars import Bar, BarSeries
 from tbot.engine import CycleResult
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import Level
 from tbot.risk.portfolio import Portfolio, affordable_cap
+from tbot.shadow_learning.compute.opening_drive import STRATEGY as OPENING_DRIVE
+from tbot.shadow_learning.compute.opening_drive import (
+    drive_budget,
+    lab_budget,
+    select_contract,
+)
 from tests.legacy_caps import LEGACY_CAPS
 from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.legacy_cost_gate import LEGACY_COST_GATE

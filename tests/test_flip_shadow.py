@@ -1,4 +1,4 @@
-"""FLIP-A, the reversal shadow (``tbot.research.flip_shadow``).
+"""FLIP-A, the reversal shadow (``tbot.shadow_learning.research.flip_shadow``).
 
 Every test here is named after a mistake, and each was proved by reinstating that mistake and
 watching the named test fail. A test that passes both ways is decoration and worse than none.
@@ -28,13 +28,13 @@ from tbot.data import events as ev
 from tbot.learning.evidence import MIN_INDEPENDENT
 from tbot.learning.reading_prior import _FORBIDDEN_FIELD_SUBSTRINGS
 from tbot.market_calendar import ET, session_for
-from tbot.research import flip_shadow as fs
 from tbot.research.readiness import MIN_TRADING_DAYS
+from tbot.shadow_learning.research import flip_shadow as fs
 from tests import _flip_shadow_support as sup
 from tests._flip_shadow_support import DAY, NOW, at
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULE = ROOT / "src" / "tbot" / "research" / "flip_shadow.py"
+MODULE = ROOT / "src" / "tbot" / "shadow_learning" / "research" / "flip_shadow.py"
 DESIGN = ROOT / "docs" / "audit" / "DESIGN-flip-a-protocol.md"
 REGISTERED_HASH = "581781d1f326c1e58575d34bd5e30248531ad77e6072dc8769dd0c2ef7e39891"
 HALF_DAY = dt.date(2026, 11, 27)        # the Friday after Thanksgiving: a 13:00 ET close, EST
@@ -130,7 +130,7 @@ def test_the_flip_module_read_the_drives_state_or_the_ledger():
             imported.update(f"{node.module}.{a.name}" for a in node.names)
         elif isinstance(node, ast.Import):
             imported.update(a.name for a in node.names)
-    for forbidden in ("sqlite3", "tbot.compute.opening_drive", "tbot.config", "tbot.storage",
+    for forbidden in ("sqlite3", "tbot.shadow_learning.compute.opening_drive", "tbot.config", "tbot.storage", "tbot.shadow_learning.storage",
                       "tbot.paper_trading.storage",
                       "tbot.storage.trades", "tbot.storage.roundtrips"):
         assert forbidden not in imported, f"the module imports {forbidden}"
@@ -1005,7 +1005,7 @@ def test_the_bot_loaded_the_flip_shadow_at_import():
 
 ALLOWED_IMPORTS = {
     "tbot.broker.fees", "tbot.compute.timeto", "tbot.data", "tbot.learning.evidence",
-    "tbot.market_calendar", "tbot.research", "tbot.research.readiness",
+    "tbot.market_calendar", "tbot.research", "tbot.shadow_learning.research", "tbot.research.readiness",
 }
 
 
@@ -1026,7 +1026,7 @@ def test_the_flip_module_imported_a_trading_module():
 
 def test_the_flip_module_loaded_a_trading_module_or_a_model_at_runtime():
     code = (f"import sys\nsys.path.insert(0, {str(ROOT / 'src')!r})\n"
-            "import tbot.research.flip_shadow\n"
+            "import tbot.shadow_learning.research.flip_shadow\n"
             "print('\\n'.join(sorted(sys.modules)))\n")
     run = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                          check=True, timeout=180)

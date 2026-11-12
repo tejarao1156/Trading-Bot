@@ -29,8 +29,8 @@ import sqlite3
 import pytest
 
 from tbot.config import AutoPromotedRow, auto_promoted_rows, load_config
-from tbot.learning import shadow_auto_promotion as sap
 from tbot.market_calendar import ET
+from tbot.shadow_learning.learning import shadow_auto_promotion as sap
 from tbot.storage import config_sync
 from tbot.storage.db import connect, migrate
 

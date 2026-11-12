@@ -1,9 +1,9 @@
 """A model-proposed Strategy Lab book must never reach a real order (CLAUDE.md
 section 3, the shadow-only override of 6 Nov 2026).
 
-``tbot.learning.model_proposed_books`` lets a model write a book's declarative rules
+``tbot.shadow_learning.learning.model_proposed_books`` lets a model write a book's declarative rules
 (dte band, cost cap, hold hours, target fraction, which signal, which gate profile),
-the same shape as the 24 hand-authored books in ``tbot.research.lab.BOOKS``. The
+the same shape as the 24 hand-authored books in ``tbot.shadow_learning.research.lab.BOOKS``. The
 override is "the model writes rules", never "the model places or sizes an order" --
 so this module, and any object it produces, must stay unreachable from the real/paper
 order path. Structural, in the pattern of ``tests/test_model_layer_import_boundary.py``:
@@ -17,14 +17,14 @@ import pathlib
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "tbot"
 
-NEW_MODULE = "tbot.learning.model_proposed_books"
+NEW_MODULE = "tbot.shadow_learning.learning.model_proposed_books"
 
 # The real/paper order path. A module here reaching the new module would mean a
 # model-proposed book's values could influence an actual fill, not just a lab one.
 LIVE_ORDER_PATH = (
     "tbot.engine", "tbot.risk", "tbot.paper_trading.risk", "tbot.broker", "tbot.capital", "tbot.money",
     "tbot.paper_trading.compute.long_term", "tbot.compute.decision", "tbot.compute.money_gate",
-    "tbot.compute.signal_desk", "tbot.compute.opening_drive",
+    "tbot.shadow_learning.compute.signal_desk", "tbot.shadow_learning.compute.opening_drive",
     "tbot.compute.contract_selection",  # the drive's contract pick, shared (11 Nov 2026)
 )
 
@@ -55,8 +55,8 @@ def _sources():
         yield _module_name(path), path
 
 
-def test_the_new_module_exists_and_is_under_tbot_learning():
-    path = SRC / "learning" / "model_proposed_books.py"
+def test_the_new_module_exists_and_is_under_tbot_shadow_learning():
+    path = SRC / "shadow_learning" / "learning" / "model_proposed_books.py"
     assert path.exists(), f"{NEW_MODULE} is not where this test expects it"
 
 
@@ -108,7 +108,7 @@ def test_model_proposed_books_imports_no_part_of_the_model_layer():
     extracted them from a model's typed answer, never a model-layer type
     itself (mirrors ``test_a_model_view_fed_the_calibrator``'s check, scoped to
     this one file so this test fails even if that broader one is ever loosened)."""
-    path = SRC / "learning" / "model_proposed_books.py"
+    path = SRC / "shadow_learning" / "learning" / "model_proposed_books.py"
     for module, line in _imports(path):
         assert not (_under(module, "tbot.llm") or _under(module, "tbot.agents")), (
             f"{NEW_MODULE}:{line} imports {module}")
@@ -118,8 +118,8 @@ def test_book_spec_produced_here_is_the_same_type_the_hand_authored_books_use():
     """The model-authored path and the hand-authored one must produce the
     identical type, or "the model writes rules, the engine computes results"
     (BookSpec's own docstring) is not actually true of this path."""
-    from tbot.learning.model_proposed_books import BookProposal, validate_proposal
-    from tbot.research.lab import BOOKS, BookSpec
+    from tbot.shadow_learning.learning.model_proposed_books import BookProposal, validate_proposal
+    from tbot.shadow_learning.research.lab import BOOKS, BookSpec
 
     proposal = BookProposal(
         book_id="model_test_book", name="test", dte_min=5, dte_max=10,

@@ -220,7 +220,7 @@ def test_both_call_sites_measure_a_trend_and_hand_it_to_the_exit():
     import pathlib as _pl
 
     import tbot.engine as eng
-    import tbot.research.lab as lab
+    import tbot.shadow_learning.research.lab as lab
 
     eng_src = _pl.Path(eng.__file__).read_text()
     assert "trend=self.spot_trail.trend(now)" in eng_src, (
@@ -239,8 +239,8 @@ def test_both_call_sites_measure_a_trend_and_hand_it_to_the_exit():
 
 def test_one_trail_class_serves_both_so_there_is_no_copy_to_drift():
     from tbot.engine import Engine
-    from tbot.research.lab import StrategyLab
     from tbot.risk.exits import SpotTrail
+    from tbot.shadow_learning.research.lab import StrategyLab
 
     for cls in (Engine, StrategyLab):
         field = cls.__dataclass_fields__["spot_trail"]

@@ -1,7 +1,7 @@
 """The one question every paper-only strategy must ask before it may act:
 would this cycle's order be able to move real money?
 
-:func:`tbot.compute.opening_drive.read_drive` already answers this, and its
+:func:`tbot.shadow_learning.compute.opening_drive.read_drive` already answers this, and its
 own module docstring says what the answer actually protects: "the ceiling
 that exists for real money was off at exactly the moment real money could
 move". Two checks do the whole job --
@@ -25,7 +25,7 @@ out from under it risks the one thing
 ``test_the_profile_is_read_off_config_not_taken_from_a_caller`` guards, which
 reads ``read_drive``'s own source for ``config.get("profile"``. This module
 exists so a **second** paper-only strategy (the live signal desk,
-:mod:`tbot.compute.signal_desk`) asks the identical question through the
+:mod:`tbot.shadow_learning.compute.signal_desk`) asks the identical question through the
 identical code, rather than a second, driftable copy of it -- "do not invent
 a second, different way of asking the same question." A cross-check test,
 ``test_the_signal_desk_gate_agrees_with_the_drives_gate``, asserts the two
@@ -42,7 +42,7 @@ __all__ = ["real_money_refusal"]
 def real_money_refusal(config: dict, *, venue_is_remote: bool | None) -> str | None:
     """``None`` when a paper-only strategy may act this cycle; else why not.
 
-    Read off ``config`` exactly as :func:`tbot.compute.opening_drive.read_drive`
+    Read off ``config`` exactly as :func:`tbot.shadow_learning.compute.opening_drive.read_drive`
     does -- never taken from a caller, so nothing can hand this a friendlier
     profile than the bot is actually running under.
 

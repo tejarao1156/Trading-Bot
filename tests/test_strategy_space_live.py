@@ -30,13 +30,13 @@ from tbot.engine import CycleResult
 from tbot.market_calendar import ET
 from tbot.ops.health import Level
 from tbot.risk.portfolio import Lot, Position
-from tbot.strategy_space import evidence as evidence_mod
-from tbot.strategy_space import live
-from tbot.strategy_space import log as fire_log_mod
-from tbot.strategy_space import selector as selector_mod
-from tbot.strategy_space import shadow as shadow_mod
-from tbot.strategy_space.evidence import BacktestEvidence, BacktestSide
-from tbot.strategy_space.types import (
+from tbot.shadow_learning.strategy_space import evidence as evidence_mod
+from tbot.shadow_learning.strategy_space import live
+from tbot.shadow_learning.strategy_space import log as fire_log_mod
+from tbot.shadow_learning.strategy_space import selector as selector_mod
+from tbot.shadow_learning.strategy_space import shadow as shadow_mod
+from tbot.shadow_learning.strategy_space.evidence import BacktestEvidence, BacktestSide
+from tbot.shadow_learning.strategy_space.types import (
     BotStrategy,
     CatalogEntry,
     Fire,
@@ -383,7 +383,7 @@ def test_a_failing_strategy_space_stage_raised_into_the_cycle(tmp_path, caplog):
     rig = Rig(tmp_path, bt=backtest(ELIGIBLE_CALL_5M))
     rig.signals.broken.add("S-EMA921M1")
     rig.fire(SPEC_5M, "call", et(10, 5))
-    with caplog.at_level(logging.ERROR, logger="tbot.strategy_space.live"):
+    with caplog.at_level(logging.ERROR, logger="tbot.shadow_learning.strategy_space.live"):
         _ctx, intents = rig.cycle(et(10, 5, 20))
     cyc = rig.rt.cycle
     assert cyc.error is None and len(intents) == 1, "one broken indicator took the others with it"
@@ -778,7 +778,7 @@ def test_the_intent_had_no_strategy_space_tag(tmp_path):
     assert rig.rt.last_pick["occ"] == intent.legs[0].quote.occ_symbol
     assert rig.rt.last_no_pick is None
     from tbot.learning.promotion import ALL_PATHS, path_of
-    from tbot.strategy_space.live import STRATEGY
+    from tbot.shadow_learning.strategy_space.live import STRATEGY
     assert STRATEGY == "strategy_space" and path_of(meta) == "strategy_space"
     assert "strategy_space" in ALL_PATHS
 
@@ -1777,7 +1777,7 @@ def test_a_slow_stage_was_not_logged(tmp_path, monkeypatch, caplog):
     rig = Rig(tmp_path, bt=backtest(ELIGIBLE_CALL_5M))
     ticks = iter([0.0, 2.5, 2.5, 2.5, 10.0, 10.1, 10.1, 10.1, 10.1, 10.1])
     monkeypatch.setattr(live.time, "monotonic", lambda: next(ticks, 99.0))
-    with caplog.at_level(logging.WARNING, logger="tbot.strategy_space.live"):
+    with caplog.at_level(logging.WARNING, logger="tbot.shadow_learning.strategy_space.live"):
         rig.rt.readings(et(10, 5, 20), rig.ctx(et(10, 5, 20)))
     assert any("readings took" in r.getMessage() and "over the 2s allowance" in r.getMessage()
                for r in caplog.records), [r.getMessage() for r in caplog.records]

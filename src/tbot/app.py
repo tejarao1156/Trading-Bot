@@ -83,12 +83,6 @@ from tbot.compute.freshmark import (
     shift_marks,
     uncorrected_note,
 )
-from tbot.compute.macd_rsi import MACD_RSI_CONFIDENCE
-from tbot.compute.macd_rsi import STRATEGY as MACD_RSI
-from tbot.compute.macd_rsi import evaluate_bars as macd_rsi_evaluate
-from tbot.compute.macd_rsi import exit_reading as macd_rsi_exit_reading
-from tbot.compute.macd_rsi import profile_from_config as macd_rsi_profile
-from tbot.compute.macd_rsi import window_bounds as macd_rsi_window
 from tbot.compute.marketview import (
     EntryLimit,
     build_view,
@@ -97,16 +91,6 @@ from tbot.compute.marketview import (
     structural_reading,
 )
 from tbot.compute.money_gate import real_money_refusal
-from tbot.compute.opening_drive import (
-    OPENING_DRIVE_CONFIDENCE,
-    ChartInput,
-    OpeningDriveLog,
-    arm_picks,
-    chart_gate_mode,
-    rank_like_the_drive,
-    read_drive,
-)
-from tbot.compute.opening_drive import STRATEGY as OPENING_DRIVE
 from tbot.compute.premarket import BarsRead, NewsFeedState, gap_quote_from_extended
 from tbot.compute.regime import read_regime
 from tbot.compute.repricer import reprice
@@ -117,7 +101,6 @@ from tbot.compute.shock import (
     read_premarket_volume_flag,
     read_shock,
 )
-from tbot.compute.signal_desk import LIVE_SIGNALS, propose_signal_desk
 from tbot.compute.timeto import market_date
 from tbot.config import DEFAULTS, DRIVE_TRIGGER_ROLLBACK, load_config
 from tbot.data.bars import (
@@ -180,19 +163,14 @@ from tbot.engine import (
     ExitRequote,
 )
 from tbot.learning import shadow as shadow_loop
-from tbot.learning.drive_earn_back import maybe_run_nightly as _maybe_run_drive_earn_back
 from tbot.learning.earned import earned_confidence
 from tbot.learning.loop import LearningLoop
-from tbot.learning.model_proposed_books import active_books
 from tbot.learning.parameter_candidates import LongTermCandidateContext
 from tbot.learning.parameter_candidates import run_tuner_candidates as _run_tuner_candidates
 from tbot.learning.parameter_tuner import maybe_run_nightly as _maybe_run_tuner_nightly
 from tbot.learning.precedent import PrecedentBook
 from tbot.learning.premarket import PremarketRecorder
 from tbot.learning.premarket import boot_line as premarket_boot_line
-from tbot.learning.shadow_auto_promotion import (
-    maybe_run_nightly as _maybe_run_shadow_auto_promotion,
-)
 from tbot.learning.tier_promotion import STRATEGY_MODE_KEYS, promoted_strategies
 from tbot.llm.catalog import ModelCatalog
 from tbot.llm.client import OpenRouterClient
@@ -220,13 +198,7 @@ from tbot.paper_trading.compute.long_term import read_direction as long_term_rea
 from tbot.paper_trading.learning.long_term_giveback_shadow import record_giveback_shadow_reading
 from tbot.paper_trading.learning.long_term_trend_shadow import record_trend_shadow_reading
 from tbot.paper_trading.storage.long_term_log import LongTermLog
-from tbot.research.lab import BOOKS, StrategyLab
-from tbot.research.macd_rsi_watcher import MacdRsiWatcher, watcher_allowed
 from tbot.research.trials import TrialRegistry
-from tbot.research.vrp_shadow import STRUCTURES as VRP_SHADOW_STRUCTURES
-from tbot.research.vrp_shadow import StructurePlan as VrpStructurePlan
-from tbot.research.vrp_shadow import build_structures as _build_vrp_structures
-from tbot.research.vrp_shadow import flatten_reached as _vrp_flatten_reached
 from tbot.risk.cost_gate import (
     CAP_KEYS,
     COST_GATE_KEYS,
@@ -269,7 +241,49 @@ from tbot.risk.portfolio import (
 from tbot.risk.r17_report import report_earnings_blackout
 from tbot.risk.rules import evaluate as evaluate_risk
 from tbot.risk.rules import passes_liquidity
-from tbot.storage import macd_rsi as macd_rsi_store
+from tbot.shadow_learning.compute.macd_rsi import MACD_RSI_CONFIDENCE
+from tbot.shadow_learning.compute.macd_rsi import STRATEGY as MACD_RSI
+from tbot.shadow_learning.compute.macd_rsi import evaluate_bars as macd_rsi_evaluate
+from tbot.shadow_learning.compute.macd_rsi import exit_reading as macd_rsi_exit_reading
+from tbot.shadow_learning.compute.macd_rsi import profile_from_config as macd_rsi_profile
+from tbot.shadow_learning.compute.macd_rsi import window_bounds as macd_rsi_window
+from tbot.shadow_learning.compute.opening_drive import (
+    OPENING_DRIVE_CONFIDENCE,
+    ChartInput,
+    OpeningDriveLog,
+    arm_picks,
+    chart_gate_mode,
+    rank_like_the_drive,
+    read_drive,
+)
+from tbot.shadow_learning.compute.opening_drive import STRATEGY as OPENING_DRIVE
+from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS, propose_signal_desk
+from tbot.shadow_learning.learning.drive_earn_back import (
+    maybe_run_nightly as _maybe_run_drive_earn_back,
+)
+from tbot.shadow_learning.learning.model_proposed_books import active_books
+from tbot.shadow_learning.learning.shadow_auto_promotion import (
+    maybe_run_nightly as _maybe_run_shadow_auto_promotion,
+)
+from tbot.shadow_learning.research.lab import BOOKS, StrategyLab
+from tbot.shadow_learning.research.macd_rsi_watcher import MacdRsiWatcher, watcher_allowed
+from tbot.shadow_learning.research.vrp_shadow import STRUCTURES as VRP_SHADOW_STRUCTURES
+from tbot.shadow_learning.research.vrp_shadow import StructurePlan as VrpStructurePlan
+from tbot.shadow_learning.research.vrp_shadow import build_structures as _build_vrp_structures
+from tbot.shadow_learning.research.vrp_shadow import flatten_reached as _vrp_flatten_reached
+from tbot.shadow_learning.storage import macd_rsi as macd_rsi_store
+from tbot.shadow_learning.storage.macd_rsi_log import MacdRsiLog
+from tbot.shadow_learning.storage.vrp_shadow import load_open_structure as _load_vrp_structure
+from tbot.shadow_learning.storage.vrp_shadow import open_structure as _open_vrp_structure
+from tbot.shadow_learning.storage.vrp_shadow import resolve_structure as _resolve_vrp_structure
+from tbot.shadow_learning.storage.vrp_shadow import update_mark as _update_vrp_mark
+from tbot.shadow_learning.strategy_space.live import (
+    DAILY_CLOSE_TOLERANCE as STRATEGY_SPACE_CLOSE_TOLERANCE,
+)
+from tbot.shadow_learning.strategy_space.live import STRATEGY as STRATEGY_SPACE_SIGNAL
+from tbot.shadow_learning.strategy_space.live import StageContext as StrategySpaceContext
+from tbot.shadow_learning.strategy_space.live import StrategySpaceRuntime
+from tbot.shadow_learning.strategy_space.live import settings_from_config as strategy_space_settings
 from tbot.storage import news_store, signal_reading
 from tbot.storage import premarket_call as premarket_store
 from tbot.storage import premarket_volume_flag as premarket_volume_flag_store
@@ -313,7 +327,6 @@ from tbot.storage.host_gap import (
     note_cycle_instant,
     record_host_gap,
 )
-from tbot.storage.macd_rsi_log import MacdRsiLog
 from tbot.storage.manual_close import find_closing_fill as find_manual_close_fill
 from tbot.storage.manual_close import (
     mark_applied as mark_manual_close_applied,
@@ -340,15 +353,6 @@ from tbot.storage.trades import (
     record_order,
     record_rejection,
 )
-from tbot.storage.vrp_shadow import load_open_structure as _load_vrp_structure
-from tbot.storage.vrp_shadow import open_structure as _open_vrp_structure
-from tbot.storage.vrp_shadow import resolve_structure as _resolve_vrp_structure
-from tbot.storage.vrp_shadow import update_mark as _update_vrp_mark
-from tbot.strategy_space.live import DAILY_CLOSE_TOLERANCE as STRATEGY_SPACE_CLOSE_TOLERANCE
-from tbot.strategy_space.live import STRATEGY as STRATEGY_SPACE_SIGNAL
-from tbot.strategy_space.live import StageContext as StrategySpaceContext
-from tbot.strategy_space.live import StrategySpaceRuntime
-from tbot.strategy_space.live import settings_from_config as strategy_space_settings
 from tbot.web.api import DashboardState, VenueStatus, WatchedQuote, WatchReading
 
 __all__ = ["Application", "build", "main"]
@@ -1967,7 +1971,7 @@ class Application:
         # SHADOW-AUTO-PROMOTE (9 Nov 2026): the ONE mechanism that may write a live settings
         # row with no human approval step, right after the pass above so it always sees
         # today's freshly-computed proposals. Shadow strategies only, never `long_term`
-        # (structurally -- see `tbot.learning.shadow_auto_promotion`'s own module
+        # (structurally -- see `tbot.shadow_learning.learning.shadow_auto_promotion`'s own module
         # docstring), paper only (`SHADOW_AUTO_PROMOTION_PINNED`), and never silent: every
         # switch-over is a `log.warning` plus a permanent, dashboard-visible row.
         try:
@@ -3092,12 +3096,12 @@ class Application:
         record-only shadow arm for selling option premium -- the opposite of every live
         proposer here, which only ever buys. Reuses THIS cycle's own already-fetched chain
         snapshot (CLAUDE.md section 2: never a second fetch) to build eight hypothetical
-        multi-leg structures (`tbot.research.vrp_shadow.STRUCTURES`), mark them to market
+        multi-leg structures (`tbot.shadow_learning.research.vrp_shadow.STRUCTURES`), mark them to market
         every cycle, and resolve them at this session's own flatten cutoff -- the same
         same-day-only constraint every other strategy here already has, which is the exact
         mechanism the one-off VRP study the 7 Nov audit describes attributed its own 0-of-8
         result to ("mainly from giving up the overnight premium"). See
-        `tbot.research.vrp_shadow`'s own docstring for what is NOT claimed here and what of
+        `tbot.shadow_learning.research.vrp_shadow`'s own docstring for what is NOT claimed here and what of
         the original study could not be found and was therefore reconstructed rather than
         replicated.
 
@@ -4360,7 +4364,7 @@ class Application:
             # its $0.20 default (learning-core#12; the READ side that would
             # feed a measured value back into live repricing is a separate,
             # larger change to the proposer call sites in this file and in
-            # `compute.signal_desk`/`research.lab` -- compute-price#9 --
+            # `shadow_learning.compute.signal_desk`/`shadow_learning.research.lab` -- compute-price#9 --
             # deliberately left unwired here, see docs/audit hand-off).
             model_price = fill.repriced_estimate
             loop.record(
@@ -5972,7 +5976,7 @@ def _no_contract_reason(reading, snapshot: ChainSnapshot, *,
       FIRST stage at which the survivors reached zero, in the order the selection applies
       them, with the counts at every stage.
 
-    ``funnel`` is :func:`tbot.compute.opening_drive.drive_funnel` over the same book, built
+    ``funnel`` is :func:`tbot.shadow_learning.compute.opening_drive.drive_funnel` over the same book, built
     from the very stages the selection ran. Given, it also closes the cost-gate and the
     offered-price sentences with the stage-by-stage counts (where they fit the ledger's
     clip). Absent -- the unit tests that hold no book, or a funnel that could not be built --
@@ -6576,7 +6580,7 @@ def _opening_drive_intents(
     # the strategy has earned, only whether that earned figure is still what decides.
     # `opening_drive_earn_back_override` is a settings row the operator sets by hand
     # (`python -m tbot.storage.config_sync --set`), after reading `compute_eligibility`'s own
-    # readiness snapshot (`tbot.learning.drive_earn_back`, shown on the dashboard) -- never
+    # readiness snapshot (`tbot.shadow_learning.learning.drive_earn_back`, shown on the dashboard) -- never
     # written by any nightly job, never True by default, and pinned False on a prod profile
     # or any real-money venue's credentials (`OPENING_DRIVE_EARN_BACK_PINNED`). See
     # `tests/test_opening_drive_earn_back_override_gate.py`.
@@ -7537,7 +7541,7 @@ def _macd_rsi_hooks(config: dict, bar_stage, runtime: MacdRsiRuntime):
 
     * ``exit_hook(pos, now)``: for a position whose lots THIS strategy opened, the operator's "sell
       max money at the top" reading from the closed five-minute bars
-      (:func:`tbot.compute.macd_rsi.exit_reading`), as a verdict for ``should_exit``; ``None`` for
+      (:func:`tbot.shadow_learning.compute.macd_rsi.exit_reading`), as a verdict for ``should_exit``; ``None`` for
       any other position, so the indicator exit never touches another strategy's lot. Needs the
       Webull bar book in mode ``on``; otherwise the verdict is "unknown", which sells nothing.
     * ``take_profit_hook(pos)``: the dollars a contract above the price paid at which such a lot is
@@ -7807,7 +7811,7 @@ def _strategy_space_intents(snapshot: ChainSnapshot, result: CycleResult, *, con
     """The strategy space's proposal for this cycle: one intent at most, or none.
 
     An isolated proposer beside the opening drive, MACD/RSI and the long-term strategy. The
-    selector (``tbot.strategy_space.selector``) is the only judge of which side may be bought and
+    selector (``tbot.shadow_learning.strategy_space.selector``) is the only judge of which side may be bought and
     which is best; the contract is the opening drive's own selection with the cost gate applied
     before ranking, exactly as :func:`_macd_rsi_intents` does it. Every intent it builds still
     faces ALL of ``evaluate``, and the bot's own exit ladder sells it. Order of the gates: the
@@ -7875,7 +7879,7 @@ def _strategy_space_exit_context(engine, quote, snapshot, at: dt.datetime):
     added, as :func:`_age_now` does for the book's own age and ``get_marks`` does for the held
     marks; a book taken after the cycle began (the normal case) adds nothing.
     """
-    from tbot.strategy_space.shadow import ExitContext
+    from tbot.shadow_learning.strategy_space.shadow import ExitContext
 
     age = None
     if snapshot is not None and quote is not None:
@@ -7890,7 +7894,7 @@ def _strategy_space_exit_context(engine, quote, snapshot, at: dt.datetime):
 
 
 def _strategy_space_shadow_prediction_fields(trade) -> dict | None:
-    """One CLOSED strategy-space shadow trade (``tbot.strategy_space.types.ShadowTrade``) as the
+    """One CLOSED strategy-space shadow trade (``tbot.shadow_learning.strategy_space.types.ShadowTrade``) as the
     keyword arguments ``tbot.storage.shadow.record_resolved_shadow_prediction`` wants, or
     ``None`` when the trade's own contract cannot be read as an OCC symbol.
 
@@ -7913,7 +7917,7 @@ def _strategy_space_shadow_prediction_fields(trade) -> dict | None:
     reader of ``PredictionRow.rank`` exists outside the writers themselves).
 
     ``quantity`` is ``1``: every shadow trade here is exactly one contract, the same assumption
-    ``tbot.strategy_space.shadow._fees`` makes computing ``trade.pnl_dollars``.
+    ``tbot.shadow_learning.strategy_space.shadow._fees`` makes computing ``trade.pnl_dollars``.
 
     ``resolve_after`` is ``exit_at``, the trade's own realised close instant -- the same
     convention ``tbot.learning.parameter_candidates._resolved_candidate_rows`` uses for its own
@@ -8377,7 +8381,7 @@ def _candidate_universe(view, *, config: dict, cap: float, exit_rules,
     in-band, decay-safe, clear of a front-expiry event kink.
 
     Computed **unconditionally**, once a cycle, so the news/chart path below
-    and the live signal desk (:mod:`tbot.compute.signal_desk`) score the
+    and the live signal desk (:mod:`tbot.shadow_learning.compute.signal_desk`) score the
     identical set rather than two independently-filtered ones -- "do not
     invent a second contract picker" applies as much to a second candidate
     list as to a second ranker. Moved out of the ``best_reading is not None``
@@ -9701,7 +9705,7 @@ def _build_macd_rsi_watcher(config: dict, quotes, chain_builder, bar_stage, *, r
     """The record-only MACD/RSI watcher, or ``None`` -- which is the loop exactly as it was.
 
     ``None`` when the switch is off, on a prod profile or with real-money credentials (the pin,
-    :func:`tbot.research.macd_rsi_watcher.watcher_allowed`), in a reporting process beside a live
+    :func:`tbot.shadow_learning.research.macd_rsi_watcher.watcher_allowed`), in a reporting process beside a live
     service (it must not ask a venue the service is rate-limited on) and with no Webull data
     reader (nothing to ask with), with the host's bar switch off (``TBOT_WEBULL_BARS``: off means
     no bars request, from anyone) or with a reader that lacks the record-only lane. The reason is
@@ -11481,7 +11485,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # component that is supposed to collect chart-carried observations from
         # collecting them, which is the same defect in the other direction.
         # SHADOW-LLM-OVERRIDE (6 Nov 2026): a model may propose a book's own
-        # declarative rules (tbot.learning.model_proposed_books), never a
+        # declarative rules (tbot.shadow_learning.learning.model_proposed_books), never a
         # price or a size -- `active_books` re-validates every row against
         # today's bounds/signal/gates registries before it is trusted, so a
         # row written under looser rules before a tightening restart cannot
