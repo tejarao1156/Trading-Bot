@@ -7411,6 +7411,14 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
               "greeks": {"delta": quote.delta, "theta": quote.theta,
                          "vega": quote.vega if quote.vega_known else None,
                          "iv": quote.iv if quote.iv_known else None},
+              # This strategy's own decision-time reading, every value already computed above,
+              # surfaced for `long_term_decision_features` (SEGREGATION Group E, 11 Nov 2026;
+              # docs/audit/research/long-term-decision-features-2026-11-11.md). Recorded only:
+              # nothing reads it back into a decision.
+              "long_term": {"direction": direction, "dte": quote.dte(asof),
+                            "target_dte": profile.target_dte, "delta": quote.delta,
+                            "cost": cost, "spread_fraction": quote.spread_fraction,
+                            "fires_today": fires, "fires_cap": cap},
               "factors": {LONG_TERM: 1.0}},
     )
     say(f"proposed {quote.occ_symbol} at ${quote.ask:.2f} (direction {direction}, cost "

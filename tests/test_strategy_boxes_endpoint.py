@@ -18,7 +18,11 @@ import tbot.web.api as api
 from tbot.market_calendar import ET
 from tbot.storage.db import connect, migrate
 from tbot.storage.roundtrips import RoundTrip
-from tbot.storage.shadow import record_shadow_candidate, resolve_prediction
+from tbot.storage.shadow import (
+    prediction_table_for,
+    record_shadow_candidate,
+    resolve_prediction,
+)
 from tbot.web.api import DashboardState, create_app
 
 BASE = dt.datetime(2026, 11, 2, 10, 0, tzinfo=ET)       # Monday 2 Nov 2026
@@ -46,12 +50,14 @@ def _predict(conn, *, at, occ="TSLA261120C00400000", signal="opening_drive",
         resolve_after=due, features=features)
     if resolution is None:
         return
+    # long_term's rows live in their own table since SEGREGATION Group E (11 Nov 2026).
+    table = prediction_table_for(signal)
     row = conn.execute(
-        "SELECT id FROM shadow_prediction WHERE cycle_at = ? AND occ_symbol = ?",
+        f"SELECT id FROM {table} WHERE cycle_at = ? AND occ_symbol = ?",
         (at.astimezone(dt.UTC).isoformat(), occ)).fetchone()
     resolve_prediction(conn, int(row["id"]), exit_at=due, exit_price=1.0,
                        exit_source="book", pnl_dollars=pnl, pnl_pct=0.25,
-                       resolution=resolution)
+                       resolution=resolution, table=table)
 
 
 def _trip(*, occ, strategy, won, opened=BASE, held_h=1.0) -> RoundTrip:

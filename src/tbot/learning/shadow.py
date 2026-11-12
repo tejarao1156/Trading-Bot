@@ -343,12 +343,19 @@ def decision_features(meta: dict, q: OptionQuote) -> dict[str, object]:
     it (``strength`` from the firing ``Fire``, ``bound``/``mean``/``sd``/``n``/``score`` from the
     ``SideEvidence`` that earned the pick) -- never re-derived, the same rule ``od_*``/``mr_*``
     already follow.
+
+    ``lt_*`` reads ``meta["long_term"]`` exactly as ``app._long_term_intents`` builds it
+    (``docs/audit/research/long-term-decision-features-2026-11-11.md``; SEGREGATION Group E,
+    11 Nov 2026). Those keys are written to ``long_term``'s OWN table,
+    ``long_term_decision_features``, never to the shared ``shadow_decision_features``
+    (:func:`tbot.storage.shadow.record_shadow_candidate` routes by signal).
     """
     drive = meta.get("drive") or {}
     chart = drive.get("chart") or {}
     trend = drive.get("trend") or {}
     mr = meta.get("macd_rsi") or {}
     ss = meta.get("strategy_space") or {}
+    lt = meta.get("long_term") or {}
     return {
         "od_move": drive.get("move"),
         "od_session_open": drive.get("session_open"),
@@ -375,6 +382,14 @@ def decision_features(meta: dict, q: OptionQuote) -> dict[str, object]:
         "ss_sd": ss.get("sd"),
         "ss_n": ss.get("n"),
         "ss_score": ss.get("score"),
+        "lt_direction": lt.get("direction"),
+        "lt_dte": lt.get("dte"),
+        "lt_target_dte": lt.get("target_dte"),
+        "lt_delta": lt.get("delta"),
+        "lt_cost": lt.get("cost"),
+        "lt_spread_fraction": lt.get("spread_fraction"),
+        "lt_fires_today": lt.get("fires_today"),
+        "lt_fires_cap": lt.get("fires_cap"),
         "volume": q.volume if q.volume_known else None,
         "open_interest": q.open_interest if q.open_interest_known else None,
     }
@@ -1068,6 +1083,9 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
     the book has recorded nothing past the window its exit could be in and for
     at most :data:`LATE_BOOK_GRACE_S`. Deferred is a third answer and it is
     reported as one -- it is neither resolved nor unknown.
+
+    Grades ``shadow_prediction`` and ``long_term_prediction`` alike (SEGREGATION Group E,
+    11 Nov 2026); each verdict is written back to the table its row was read from.
     """
     from tbot.storage.option_book import load_option_book
 
@@ -1142,7 +1160,7 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
             shadow_db.resolve_prediction(
                 conn, pred.id, exit_at=exit_at, exit_price=None,
                 exit_source=None, pnl_dollars=None, pnl_pct=None,
-                resolution="UNKNOWN")
+                resolution="UNKNOWN", table=pred.table)
             unknown += 1
             resolved += 1
             continue
@@ -1155,7 +1173,7 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
         shadow_db.resolve_prediction(
             conn, pred.id, exit_at=exit_at, exit_price=exit_price,
             exit_source=exit_source, pnl_dollars=pnl_dollars,
-            pnl_pct=pnl_pct, resolution=resolution)
+            pnl_pct=pnl_pct, resolution=resolution, table=pred.table)
         resolved += 1
         if resolution == "WIN":
             wins += 1

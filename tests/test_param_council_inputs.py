@@ -27,11 +27,14 @@ def _ledger(path) -> sqlite3.Connection:
             proposed_value REAL, independent_n INTEGER NOT NULL, status TEXT NOT NULL,
             proposed_at TEXT NOT NULL)
     """)
-    conn.execute("""
-        CREATE TABLE shadow_prediction (
-            signal TEXT, resolved INTEGER NOT NULL, risk_allowed INTEGER NOT NULL,
-            cycle_at TEXT NOT NULL, market_date TEXT NOT NULL)
-    """)
+    # The real ledger has both since SEGREGATION Group E (11 Nov 2026): long_term's own rows
+    # live in long_term_prediction, every other strategy's in shadow_prediction.
+    for table in ("shadow_prediction", "long_term_prediction"):
+        conn.execute(f"""
+            CREATE TABLE {table} (
+                signal TEXT, resolved INTEGER NOT NULL, risk_allowed INTEGER NOT NULL,
+                cycle_at TEXT NOT NULL, market_date TEXT NOT NULL)
+        """)
     conn.commit()
     return conn
 
@@ -46,8 +49,9 @@ def _insert_proposal(conn, *, strategy, key, current, proposed, n, status, at) -
 
 
 def _insert_shadow(conn, *, signal, resolved, risk_allowed, cycle_at, market_date) -> None:
+    table = "long_term_prediction" if signal == "long_term" else "shadow_prediction"
     conn.execute(
-        "INSERT INTO shadow_prediction (signal, resolved, risk_allowed, cycle_at, market_date) "
+        f"INSERT INTO {table} (signal, resolved, risk_allowed, cycle_at, market_date) "
         "VALUES (?, ?, ?, ?, ?)",
         (signal, int(resolved), int(risk_allowed), cycle_at.isoformat(), market_date))
     conn.commit()

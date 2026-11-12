@@ -22,6 +22,7 @@ from tbot.market_calendar import ET
 from tbot.storage.db import connect, migrate
 from tbot.storage.shadow import (
     COUNTERFACTUAL_SIGNALS,
+    prediction_table_for,
     record_shadow_candidate,
     resolve_prediction,
 )
@@ -52,12 +53,14 @@ def _predict(conn, *, at, occ="TSLA261120C00400000", signal="opening_drive",
         resolve_after=due)
     if resolution is None:
         return
+    # long_term's rows live in their own table since SEGREGATION Group E (11 Nov 2026).
+    table = prediction_table_for(signal)
     row = conn.execute(
-        "SELECT id FROM shadow_prediction WHERE cycle_at = ? AND occ_symbol = ?",
+        f"SELECT id FROM {table} WHERE cycle_at = ? AND occ_symbol = ?",
         (at.astimezone(dt.UTC).isoformat(), occ)).fetchone()
     resolve_prediction(conn, int(row["id"]), exit_at=due, exit_price=1.0,
                        exit_source="book", pnl_dollars=pnl, pnl_pct=0.25,
-                       resolution=resolution)
+                       resolution=resolution, table=table)
 
 
 def _client(conn) -> TestClient:
@@ -206,11 +209,15 @@ def test_long_term_is_excluded_even_though_its_own_shadow_record_exists(ledger):
         assert "opening_drive" in signals
     assert "long_term" not in body["open_by_signal"]
     assert "long_term" not in body["no_data_strategies"]
-    # The underlying table is untouched -- the row really is still there,
-    # just not served by this endpoint.
+    # The row really is still recorded, just not served by this endpoint -- in
+    # long_term's own table since SEGREGATION Group E (11 Nov 2026), never in
+    # the shadow strategies' shared one.
+    assert ledger.execute(
+        "SELECT COUNT(*) FROM long_term_prediction WHERE signal = 'long_term'"
+    ).fetchone()[0] == 1
     assert ledger.execute(
         "SELECT COUNT(*) FROM shadow_prediction WHERE signal = 'long_term'"
-    ).fetchone()[0] == 1
+    ).fetchone()[0] == 0
 
 
 def test_the_handler_calls_graded_by_signal_and_does_not_recompute_its_statistics(

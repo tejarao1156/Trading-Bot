@@ -17,9 +17,13 @@ from tbot.market_calendar import ET
 from tbot.research.strategy import Verdict
 from tbot.storage.config_table import BOUNDS
 from tbot.storage.db import connect, migrate
-from tbot.storage.shadow import record_shadow_candidate, resolve_prediction
+from tbot.storage.shadow import (
+    prediction_table_for,
+    record_shadow_candidate,
+    resolve_prediction,
+)
 
-BASE = dt.datetime(2026, 11, 2, 10, 0, tzinfo=ET)       # Monday 2 Nov 2026
+BASE =dt.datetime(2026, 11, 2, 10, 0, tzinfo=ET)       # Monday 2 Nov 2026
 
 
 @pytest.fixture()
@@ -53,12 +57,14 @@ def _predict(conn, *, at, occ, signal="opening_drive", hold_h=1.0,
         iv=0.5, spot=400.0, spot_source="t", signal=signal, confidence=0.55,
         hold_hours=hold_h, risk_allowed=True, refusing_rule=None, quantity=1,
         resolve_after=due)
+    # long_term's rows live in their own table since SEGREGATION Group E (11 Nov 2026).
+    table = prediction_table_for(signal)
     row = conn.execute(
-        "SELECT id FROM shadow_prediction WHERE cycle_at = ? AND occ_symbol = ?",
+        f"SELECT id FROM {table} WHERE cycle_at = ? AND occ_symbol = ?",
         (at.astimezone(dt.UTC).isoformat(), occ)).fetchone()
     resolve_prediction(conn, int(row["id"]), exit_at=due, exit_price=1.0,
                        exit_source="book", pnl_dollars=pnl, pnl_pct=0.25,
-                       resolution=resolution)
+                       resolution=resolution, table=table)
 
 
 def _independent_batch(conn, strategy, n, *, pnl=10.0, resolution="WIN"):
@@ -454,11 +460,11 @@ def _predict_long_term(conn, *, at, occ, resolution, dte, pnl=10.0):
         hold_hours=1.0, risk_allowed=True, refusing_rule=None, quantity=1,
         resolve_after=due)
     row = conn.execute(
-        "SELECT id FROM shadow_prediction WHERE cycle_at = ? AND occ_symbol = ?",
+        "SELECT id FROM long_term_prediction WHERE cycle_at = ? AND occ_symbol = ?",
         (at.astimezone(dt.UTC).isoformat(), occ)).fetchone()
     resolve_prediction(conn, int(row["id"]), exit_at=due, exit_price=1.0,
                        exit_source="book", pnl_dollars=pnl, pnl_pct=0.25,
-                       resolution=resolution)
+                       resolution=resolution, table="long_term_prediction")
 
 
 def _independent_graded(conn, strategy):

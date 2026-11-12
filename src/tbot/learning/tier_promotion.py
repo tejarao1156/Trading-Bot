@@ -25,7 +25,10 @@ per the redesign doc. ``opening_drive``, ``macd_rsi``, ``long_term`` and ``signa
 sub-signals all flow through the engine's one shared candidate-evaluation loop every cycle
 (confirmed by reading ``engine.py``'s per-candidate loop and ``app.py``'s proposer wiring, not
 assumed), so every one of their fires -- traded or not -- lands in ``shadow_prediction``,
-tagged by ``meta["strategy"]``. **strategy_space does not.** Its shadow mode
+tagged by ``meta["strategy"]`` -- except ``long_term``'s, which since SEGREGATION Group E
+(11 Nov 2026) land in its own identically-shaped ``long_term_prediction``; :func:`_graded_rows`
+reads each strategy from the table its tags route to
+(``tbot.storage.shadow.prediction_table_for``). **strategy_space does not.** Its shadow mode
 (``tbot.strategy_space.live``) refuses its own ``intents()`` call before the engine's loop ever
 sees it, and tracks its shadow fires in its OWN store (``shadow.jsonl`` via
 ``tbot.strategy_space.shadow.ShadowBook``), never in ``shadow_prediction``. This module, exactly
@@ -53,7 +56,12 @@ from collections.abc import Mapping
 from tbot.compute.signal_desk import LIVE_SIGNALS
 from tbot.compute.timeto import market_date
 from tbot.market_calendar import is_trading_day
-from tbot.storage.shadow import PredictionRow, all_degraded_windows, load_shadow_predictions
+from tbot.storage.shadow import (
+    PredictionRow,
+    all_degraded_windows,
+    load_shadow_predictions,
+    prediction_table_for,
+)
 
 __all__ = [
     "MIN_AVG_PNL_DOLLARS",
@@ -340,7 +348,12 @@ def _graded_rows(conn: sqlite3.Connection, strategy: str, *,
     # to rule out.
     start_date = (market_date(window_start) - dt.timedelta(days=1)
                   if window_start is not None else None)
-    rows = load_shadow_predictions(conn, start=start_date)
+    # Each tag's rows live in ONE table (SEGREGATION Group E, 11 Nov 2026): `long_term`'s in
+    # `long_term_prediction`, every other strategy's in `shadow_prediction`. Read from the
+    # table(s) this strategy's own tags route to, never only the shared one -- reading only that
+    # would report `long_term` as zero graded trades, not as unread.
+    rows = [row for table in sorted({prediction_table_for(tag) for tag in tags})
+            for row in load_shadow_predictions(conn, start=start_date, table=table)]
     windows = all_degraded_windows(conn)
     kept: list[PredictionRow] = []
     for row in rows:

@@ -51,6 +51,7 @@ __all__ = [
     "CONFIDENCE_REFUSAL_SIGNAL_TAGS",
     "CONNECT_TIMEOUT_S",
     "FUNNEL_SIGNAL_TABLE",
+    "FUNNEL_SIGNAL_TABLES",
     "FUNNEL_SIGNAL_TAGS",
     "GEX_REQUIRED_COLUMNS",
     "MARKET_DETAIL_TOP_N",
@@ -104,6 +105,18 @@ FUNNEL_SIGNAL_TAGS: dict[str, str] = {
     "macd_rsi": "macd_rsi",
     "long_term": "long_term",
 }
+
+LONG_TERM_PREDICTION_TABLE = "long_term_prediction"
+FUNNEL_SIGNAL_TABLES: dict[str, str] = {
+    "opening_drive": SHADOW_PREDICTION_TABLE,
+    "macd_rsi": SHADOW_PREDICTION_TABLE,
+    "long_term": LONG_TERM_PREDICTION_TABLE,
+}
+"""Which table each :data:`FUNNEL_SIGNAL_TAGS` strategy's rows live in. ``long_term``'s left
+``shadow_prediction`` for its own identically-shaped table in SEGREGATION Group E (11 Nov 2026);
+reading only the shared table would tell the panel ``long_term`` evaluated nothing. Mirrors
+``tbot.storage.shadow.prediction_table_for`` (this module may not import ``tbot.storage``);
+``tests/test_long_term_prediction_readers.py`` holds the two equal."""
 
 CONFIDENCE_REFUSAL_SIGNAL_TAGS: dict[str, str] = {
     "opening_drive": "opening_drive_confidence_refused",
@@ -597,16 +610,19 @@ class ReviewInputsDoor:
 
         Raises :class:`KeyError` for ``strategy_space``, whose shadow mode never writes
         this table -- a caller must read its funnel from its own shadow book instead.
+        ``long_term``'s rows are read from its own ``long_term_prediction``
+        (:data:`FUNNEL_SIGNAL_TABLES`).
         """
         signal = FUNNEL_SIGNAL_TAGS[strategy]
+        table = FUNNEL_SIGNAL_TABLES[strategy]
         market_date = day.isoformat()
         try:
             with self._snapshot() as conn:
-                problem = self._missing(conn, FUNNEL_SIGNAL_TABLE, FUNNEL_REQUIRED_COLUMNS)
+                problem = self._missing(conn, table, FUNNEL_REQUIRED_COLUMNS)
                 if problem:
                     return Unreadable(problem)
                 rows = conn.execute(
-                    f"SELECT risk_allowed, refusing_rule FROM {FUNNEL_SIGNAL_TABLE} "
+                    f"SELECT risk_allowed, refusing_rule FROM {table} "
                     f"WHERE market_date = ? AND signal = ?", (market_date, signal)).fetchall()
         except sqlite3.Error as exc:
             return Unreadable(f"FUNNEL_UNREADABLE {type(exc).__name__}")
@@ -740,18 +756,20 @@ class ReviewInputsDoor:
         Raises :class:`KeyError` for ``strategy_space``, exactly like :meth:`funnel`
         and for the same reason (its shadow fires live in its own shadow book, never
         in ``shadow_prediction``) -- a caller must already special-case it the same
-        way it already special-cases :meth:`funnel`.
+        way it already special-cases :meth:`funnel`. ``long_term``'s rows are read from its
+        own ``long_term_prediction`` (:data:`FUNNEL_SIGNAL_TABLES`).
         """
         signal = FUNNEL_SIGNAL_TAGS[strategy]
+        table = FUNNEL_SIGNAL_TABLES[strategy]
         market_date = day.isoformat()
         try:
             with self._snapshot() as conn:
-                problem = self._missing(conn, FUNNEL_SIGNAL_TABLE, SHADOW_FIRE_REQUIRED_COLUMNS)
+                problem = self._missing(conn, table, SHADOW_FIRE_REQUIRED_COLUMNS)
                 if problem:
                     return Unreadable(problem)
                 rows = conn.execute(
                     f"SELECT occ_symbol, right, strike, dte, risk_allowed, refusing_rule, "
-                    f"resolved, resolution FROM {FUNNEL_SIGNAL_TABLE} "
+                    f"resolved, resolution FROM {table} "
                     f"WHERE market_date = ? AND signal = ? ORDER BY cycle_at ASC",
                     (market_date, signal)).fetchall()
         except sqlite3.Error as exc:

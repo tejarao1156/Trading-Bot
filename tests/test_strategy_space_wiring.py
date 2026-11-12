@@ -885,9 +885,13 @@ BASE_DIGESTS: dict[str, str] = {
     # DRIVE-EARN-BACK (11 Nov 2026) edited `_opening_drive_intents` on purpose: the confidence
     # gate's `return []` is now bypassed when, and only when, the operator has set
     # `opening_drive_earn_back_override` true by hand -- never written by any nightly job.
+    # SEGREGATION Group E (11 Nov 2026) edited `_long_term_intents` on purpose: its order `meta`
+    # now also carries a `"long_term"` entry -- direction, dte, target_dte, delta, cost,
+    # spread_fraction, fires_today, fires_cap, every one already computed in that function --
+    # for `long_term_decision_features`. Additive, record-only; no decision changes.
     "_opening_drive_intents": "74c163b1b23f155acae5fc7d2703229a44a6e0d7e85c3c9ef4ea02bf33554e22",
     "_macd_rsi_intents": "4c5e5afacffebf1fd3239b05a5cfd54784e30b5a0afabbc89f57b5ca67b6e8b0",
-    "_long_term_intents": "de8fdedd724999d7fd0fd1f321b9da4e73078a062f840ecc8399dda99a9624c6",
+    "_long_term_intents": "5536a136c12ff2266dc371e1fdb4f777fe6ad04272c6eb9d792f85968dd5f1e0",
     "_macd_rsi_read": "92034bf4f20dbc7d020c405da030d9a8714e2512f7769c323e4a9a4064914c51",
     "_note_macd_rsi": "2806871edfe55b17118050be216ea1f4c2935b1912804ff56d4c26e9895cb4f8",
     "_note_long_term": "ebbdcaf8c8e52535fc84d5e1900c6d882dd57566d423df197a75f56942749fa4",

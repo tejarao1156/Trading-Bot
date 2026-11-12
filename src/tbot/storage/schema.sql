@@ -1712,3 +1712,122 @@ CREATE TABLE IF NOT EXISTS long_term_trend_shadow (
     counterfactual_pnl_dollars   REAL,            -- raw mark-to-mark gain at fired_mark, or NULL
     PRIMARY KEY (occ_symbol, opened_at)
 );
+
+-- ---------------------------------------------------- long_term's own learning tables
+-- SEGREGATION Group E (11 Nov 2026, docs/SEGREGATION-PLAN-2026-11-11.md, "Database table
+-- segregation"). The operator's own ask: paper trading and shadow learning in separate tables,
+-- no overlap, each side only ever touching its own. Until this build `long_term` -- the one
+-- strategy placing real (paper) orders -- was a row TYPE inside the shared shadow tables, told
+-- apart from the shadow strategies only by the `signal` text column. Measured on the live
+-- ledger 11 Nov 2026: 664 `long_term` rows in shadow_prediction, 39 in
+-- shadow_decision_features, 214 in shadow_sizing_overlay.
+--
+-- The three tables below are long_term's own copies of those three. ONE function routes every
+-- write (`tbot.storage.shadow.prediction_table_for`), and `move_long_term_rows` (schema v15,
+-- `tbot.storage.db._migrate_v15`) moved every existing row across, ids kept, idempotently.
+-- After it, the shared tables hold no `long_term` row and these hold nothing else
+-- (tests/test_long_term_prediction_and_shadow_prediction_never_share_a_row.py).
+--
+-- The real-order ledger (fill, order_events, trade_postmortem, position, account_snapshot) is
+-- deliberately NOT split: the shared risk engine must see every real fill of every strategy.
+-- long_term's window onto it is two read-only VIEWS, long_term_fills and long_term_trades,
+-- created by `tbot.storage.db._long_term_ledger_views` rather than here, because this file is
+-- also sent to the Postgres mirror and Postgres takes no `CREATE VIEW IF NOT EXISTS` (the same
+-- reason the capital ledger's triggers live in db.py).
+--
+-- Local disk only, like the shadow tables they mirror; not on the Postgres mirror list.
+
+-- long_term's forward predictions: IDENTICAL columns, keys and resolution rules to
+-- shadow_prediction above (the same resolver, `tbot.learning.shadow.resolve_due`, grades both;
+-- each row is resolved in the table it was read from, because `id` numbers each table on its
+-- own and the same number can exist in both).
+CREATE TABLE IF NOT EXISTS long_term_prediction (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    cycle_at        TEXT NOT NULL,             -- ISO, tz-aware, the engine's clock
+    market_date     TEXT NOT NULL,             -- Eastern trading date
+    rank            INTEGER NOT NULL,          -- position in this cycle's ranked list
+    occ_symbol      TEXT NOT NULL,
+    root            TEXT,
+    right           TEXT NOT NULL,
+    strike          REAL NOT NULL,
+    expiry          TEXT NOT NULL,
+    dte             INTEGER,
+    entry_price     REAL,                      -- marketable: crosses the spread
+    bid             REAL,
+    ask             REAL,
+    mid             REAL,
+    delta           REAL,
+    gamma           REAL,
+    theta           REAL,
+    vega            REAL,
+    iv              REAL,
+    spot            REAL,
+    spot_source     TEXT,
+    signal          TEXT,                      -- always 'long_term'
+    confidence      REAL,
+    hold_hours      REAL,                      -- the exit ladder's max_hold_hours
+    risk_allowed    INTEGER NOT NULL,           -- 1 if the risk rules allowed it
+    refusing_rule   TEXT,                       -- reason codes, when refused
+    quantity        INTEGER NOT NULL DEFAULT 1,
+    resolve_after   TEXT NOT NULL,              -- cycle_at + hold_hours
+    resolved        INTEGER NOT NULL DEFAULT 0,
+    resolution      TEXT,                       -- WIN | LOSS | UNKNOWN
+    exit_at         TEXT,
+    exit_price      REAL,
+    exit_source     TEXT,                       -- option_book snapshot key used
+    pnl_dollars     REAL,
+    pnl_pct         REAL,
+    recorded_at     TEXT NOT NULL,
+    UNIQUE (cycle_at, occ_symbol)
+);
+CREATE INDEX IF NOT EXISTS ix_long_term_pending
+    ON long_term_prediction(resolved, resolve_after);
+CREATE INDEX IF NOT EXISTS ix_long_term_market_date
+    ON long_term_prediction(market_date);
+
+-- long_term's raw decision-time reading (the capture designed in
+-- docs/audit/research/long-term-decision-features-2026-11-11.md): the values
+-- `app._long_term_intents` already computed, surfaced as `meta["long_term"]` and flattened by
+-- `tbot.learning.shadow.decision_features` into its `lt_*` keys. Columns are named plainly --
+-- this table is long_term's alone, so a prefix would only repeat its name. A SIBLING of
+-- long_term_prediction exactly as shadow_decision_features is of shadow_prediction: written by
+-- the same call, in the same lock, only when the prediction itself was written, under the same
+-- UTC `cycle_at`. Unknown is not zero: a column is NULL when the value was never computed or is
+-- not a finite number, never a placeholder. WRITE-ONLY INFRASTRUCTURE, like its shadow sibling:
+-- nothing reads it into any decision.
+CREATE TABLE IF NOT EXISTS long_term_decision_features (
+    cycle_at        TEXT NOT NULL,             -- the prediction's cycle_at, UTC ISO, verbatim
+    occ_symbol      TEXT NOT NULL,
+    signal          TEXT NOT NULL,             -- always 'long_term'
+    market_date     TEXT NOT NULL,             -- Eastern trading date
+    direction       TEXT,                      -- 'up' | 'down', the direction long_term bought on
+    dte             INTEGER,                   -- the picked contract's days to expiry
+    target_dte      INTEGER,                   -- long_term_target_dte in force
+    delta           REAL,                      -- the picked contract's delta
+    cost            REAL,                      -- dollars for one contract at the printed ask
+    spread_fraction REAL,                      -- (ask - bid) / mid of the picked contract
+    fires_today     INTEGER,                   -- long_term fires already today (R20's count)
+    fires_cap       INTEGER,                   -- long_term_max_fires_per_day in force
+    volume          REAL,                      -- the candidate quote's own OptionQuote.volume
+    open_interest   REAL,
+    recorded_at     TEXT NOT NULL,
+    PRIMARY KEY (cycle_at, occ_symbol)
+);
+CREATE INDEX IF NOT EXISTS ix_long_term_features_date
+    ON long_term_decision_features(market_date);
+
+-- long_term's hypothetical volatility-aware size: IDENTICAL columns to shadow_sizing_overlay
+-- (VOL-SIZING-OVERLAY). MEASUREMENT ONLY, changes no order, written by the same call as the
+-- prediction it annotates. Not named in the segregation plan, which did not know `long_term`
+-- rows were in the shared overlay table: split for the same reason, on the same evidence.
+CREATE TABLE IF NOT EXISTS long_term_sizing_overlay (
+    cycle_at            TEXT NOT NULL,          -- the prediction's cycle_at, UTC ISO, verbatim
+    occ_symbol          TEXT NOT NULL,
+    signal              TEXT NOT NULL,          -- always 'long_term'
+    market_date         TEXT NOT NULL,          -- Eastern trading date
+    iv_used             REAL,                   -- the contract's own OptionQuote.iv at this cycle
+    vol_aware_quantity  REAL,                    -- the hypothetical size; NULL when iv_used is NULL
+    basis               TEXT NOT NULL,          -- which formula produced vol_aware_quantity
+    recorded_at         TEXT NOT NULL,
+    PRIMARY KEY (cycle_at, occ_symbol)
+);

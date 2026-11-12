@@ -71,6 +71,7 @@ from tbot.llm.jev_inputs import Unreadable
 
 __all__ = [
     "KNOWN_STRATEGIES",
+    "LONG_TERM_TABLE",
     "REQUIRED_COLUMNS",
     "SNAPSHOT_BUDGET_S",
     "TABLE",
@@ -83,6 +84,12 @@ CONNECT_TIMEOUT_S = 0.2
 SNAPSHOT_BUDGET_S = 1.0
 
 TABLE = "shadow_prediction"
+LONG_TERM_TABLE = "long_term_prediction"
+"""``long_term``'s own prediction table since SEGREGATION Group E (11 Nov 2026): every
+``long_term`` row left :data:`TABLE` for it. Mirrors
+``tbot.storage.shadow.LONG_TERM_PREDICTION_TABLE`` (``tbot.llm`` may not import
+``tbot.storage``); ``tests/test_long_term_prediction_readers.py`` holds the two equal. Read
+beside :data:`TABLE` when the ledger has it; a ledger not yet migrated simply lacks it."""
 REQUIRED_COLUMNS = frozenset({
     "cycle_at", "rank", "occ_symbol", "right", "dte", "signal", "confidence",
     "strike", "spot"})
@@ -192,16 +199,24 @@ class JevTradeDoor:
         placeholders = ",".join("?" * len(KNOWN_STRATEGIES))
         try:
             with self._snapshot() as conn:
-                have = {r[1] for r in conn.execute(f"PRAGMA table_info({TABLE})")}
-                missing = sorted(REQUIRED_COLUMNS - have)
-                if missing:
-                    return Unreadable(f"SHADOW_PREDICTION_COLUMN_MISSING {TABLE}.{missing[0]}")
-                rows = conn.execute(
-                    f"SELECT signal, occ_symbol, right, dte, confidence, strike, spot,"
-                    f" cycle_at FROM {TABLE}"
-                    f" WHERE rank = 1 AND signal IN ({placeholders})"
-                    f" ORDER BY cycle_at DESC LIMIT ?",
-                    (*KNOWN_STRATEGIES, int(limit) * 4)).fetchall()
+                tables = [TABLE]
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                                "AND name = ?", (LONG_TERM_TABLE,)).fetchone() is not None:
+                    tables.append(LONG_TERM_TABLE)
+                for table in tables:
+                    have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+                    missing = sorted(REQUIRED_COLUMNS - have)
+                    if missing:
+                        return Unreadable(
+                            f"SHADOW_PREDICTION_COLUMN_MISSING {table}.{missing[0]}")
+                rows = []
+                for table in tables:
+                    rows.extend(conn.execute(
+                        f"SELECT signal, occ_symbol, right, dte, confidence, strike, spot,"
+                        f" cycle_at FROM {table}"
+                        f" WHERE rank = 1 AND signal IN ({placeholders})"
+                        f" ORDER BY cycle_at DESC LIMIT ?",
+                        (*KNOWN_STRATEGIES, int(limit) * 4)).fetchall())
         except sqlite3.Error as exc:
             return Unreadable(f"SHADOW_PREDICTION_UNREADABLE {type(exc).__name__}")
         out: list[TradeCandidateRow] = []

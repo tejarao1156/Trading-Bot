@@ -61,6 +61,7 @@ from pathlib import Path
 from tbot.llm.jev_inputs import Unreadable
 
 __all__ = [
+    "LONG_TERM_SHADOW_TABLE",
     "PROPOSED_STATUS",
     "REQUIRED_COLUMNS",
     "SHADOW_REQUIRED_COLUMNS",
@@ -84,6 +85,12 @@ REQUIRED_COLUMNS = frozenset({
 SHADOW_TABLE = "shadow_prediction"
 SHADOW_REQUIRED_COLUMNS = frozenset({"signal", "resolved", "risk_allowed", "cycle_at",
                                      "market_date"})
+LONG_TERM_SHADOW_TABLE = "long_term_prediction"
+"""Where ``long_term``'s own prediction rows live since SEGREGATION Group E (11 Nov 2026),
+identically shaped to :data:`SHADOW_TABLE`. Mirrors
+``tbot.storage.shadow.LONG_TERM_PREDICTION_TABLE`` (``tbot.llm`` may not import
+``tbot.storage``); ``tests/test_long_term_prediction_readers.py`` holds the two equal."""
+_LONG_TERM = "long_term"
 
 
 def _aware(text: object) -> dt.datetime | None:
@@ -208,25 +215,35 @@ class ProposalDoor:
         :func:`_count_distinct_days`, never here. A strategy absent from the
         returned dict means ``shadow_prediction`` or a required column could not
         be read (never that it has no rows -- an empty list IS a real "found the
-        table, found nothing" answer and is never returned as absent)."""
+        table, found nothing" answer and is never returned as absent).
+
+        ``long_term``'s rows are read from :data:`LONG_TERM_SHADOW_TABLE`, every other
+        strategy's from :data:`SHADOW_TABLE` (SEGREGATION Group E, 11 Nov 2026); a table that
+        cannot be read leaves only ITS strategies absent."""
         if not distinct_strategies:
             return {}
+        by_table: dict[str, list[str]] = {}
+        for strategy in distinct_strategies:
+            table = LONG_TERM_SHADOW_TABLE if strategy == _LONG_TERM else SHADOW_TABLE
+            by_table.setdefault(table, []).append(strategy)
+        out: dict[str, list[tuple[object, object]]] = {}
         try:
             with self._snapshot() as conn:
-                have = {r[1] for r in conn.execute(f"PRAGMA table_info({SHADOW_TABLE})")}
-                if not have >= SHADOW_REQUIRED_COLUMNS:
-                    return {}
-                placeholders = ",".join("?" for _ in distinct_strategies)
-                shadow_rows = conn.execute(
-                    f"SELECT signal, market_date, cycle_at FROM {SHADOW_TABLE} "
-                    f"WHERE resolved = 1 AND risk_allowed = 1 "
-                    f"AND signal IN ({placeholders})", tuple(distinct_strategies)).fetchall()
+                for table, strategies in sorted(by_table.items()):
+                    have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+                    if not have >= SHADOW_REQUIRED_COLUMNS:
+                        continue
+                    placeholders = ",".join("?" for _ in strategies)
+                    shadow_rows = conn.execute(
+                        f"SELECT signal, market_date, cycle_at FROM {table} "
+                        f"WHERE resolved = 1 AND risk_allowed = 1 "
+                        f"AND signal IN ({placeholders})", tuple(strategies)).fetchall()
+                    out.update({s: [] for s in strategies})
+                    for signal, market_date_text, cycle_at_text in shadow_rows:
+                        if signal in out:
+                            out[signal].append((market_date_text, cycle_at_text))
         except sqlite3.Error:
             return {}
-        out: dict[str, list[tuple[object, object]]] = {s: [] for s in distinct_strategies}
-        for signal, market_date_text, cycle_at_text in shadow_rows:
-            if signal in out:
-                out[signal].append((market_date_text, cycle_at_text))
         return out
 
     @staticmethod

@@ -40,7 +40,7 @@ __all__ = [
     "write_lock",
 ]
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 
@@ -1146,6 +1146,92 @@ def _migrate_v14(conn: sqlite3.Connection) -> None:
     _add_column(conn, "strategy_parameter_proposal", "source", "TEXT")
 
 
+def _migrate_v15(conn: sqlite3.Connection) -> None:
+    """``long_term``'s rows leave the shared shadow tables (SEGREGATION Group E, 11 Nov 2026,
+    ``docs/SEGREGATION-PLAN-2026-11-11.md``).
+
+    No column change: ``schema.sql`` creates ``long_term_prediction``,
+    ``long_term_decision_features`` and ``long_term_sizing_overlay``, and this moves every
+    ``long_term`` row already in the three shared shadow tables they mirror into them
+    (``tbot.storage.shadow.move_long_term_rows``, which names each pair).
+
+    Idempotent like the fourteen above it: it selects on "a ``long_term`` row is in a shared
+    table" and the move removes that condition. Runs after ``_migrate_v13`` (which adds the
+    ``ss_*`` feature columns the move inspects) and after ``_migrate_v7`` (which restamps every
+    prediction in UTC, in both tables).
+    """
+    from tbot.storage.shadow import move_long_term_rows
+
+    # The return value is USED, for the reason _migrate_v7 gives.
+    split = move_long_term_rows(conn)
+    if split.moved or split.left_behind:
+        log.warning("schema v15: %s", split.describe())
+
+
+_LONG_TERM_LEDGER_VIEWS: tuple[tuple[str, str], ...] = (
+    ("long_term_fills",
+     "CREATE VIEW long_term_fills AS\n"
+     "SELECT f.*,\n"
+     "       CASE WHEN f.qty > 0 THEN 'entry' WHEN f.qty < 0 THEN 'exit' END AS leg\n"
+     "  FROM fill AS f\n"
+     " WHERE EXISTS (\n"
+     "        SELECT 1 FROM order_events AS oe\n"
+     "         WHERE oe.order_id = f.order_id\n"
+     "           AND CASE WHEN json_valid(oe.payload_json) THEN\n"
+     "                    json_extract(oe.payload_json, '$.meta.strategy') = 'long_term'\n"
+     "                    OR substr(json_extract(oe.payload_json, '$.meta.reason'), 1, 10)\n"
+     "                       = 'long_term_'\n"
+     "               END)\n"
+     "    OR EXISTS (\n"
+     "        SELECT 1 FROM trade_postmortem AS pm\n"
+     "         WHERE pm.strategy = 'long_term'\n"
+     "           AND (pm.entry_order_id = f.order_id OR pm.exit_order_id = f.order_id))"),
+    ("long_term_trades",
+     "CREATE VIEW long_term_trades AS\n"
+     "SELECT * FROM trade_postmortem WHERE strategy = 'long_term'"),
+)
+"""``long_term``'s read-only window onto the real-order ledger (SEGREGATION Group E step 7).
+
+``fill``/``order_events``/``trade_postmortem``/``position``/``account_snapshot`` stay ONE table
+each -- the shared risk engine must see every real fill of every strategy -- and these views
+filter them, copying nothing.
+
+How a fill is attributed, read off the live ledger 11 Nov 2026: an ENTRY order's
+``payload_json`` carries ``meta.strategy = 'long_term'``; an EXIT order's carries no strategy,
+only ``meta.exit``/``meta.reason``, and every reason ``tbot.risk.long_term_exits`` sells for is
+named ``long_term_*`` (held there by ``tests/test_long_term_ledger_views.py``). An exit sold
+for any other reason (a manual close) is found through ``trade_postmortem.exit_order_id`` once
+the post-mortem has paired it with a ``long_term`` entry. ``json_valid`` guards the read so one
+malformed payload cannot fail the whole view. ``leg`` is ``entry`` for a buy, ``exit`` for a
+sale (``long_term`` only ever buys to open).
+
+``long_term_trades`` returns every ``method_version`` a post-mortem was computed under; rows of
+two versions are never pooled, so a reader filters on it, exactly as it would on the table."""
+
+
+def _long_term_ledger_views(conn: sqlite3.Connection) -> None:
+    """Create, or bring up to date, the read-only views in :data:`_LONG_TERM_LEDGER_VIEWS`.
+
+    Here rather than in ``schema.sql`` for the reason the capital ledger's triggers are: that
+    file is also sent, statement by statement, to the Postgres mirror, and Postgres takes no
+    ``CREATE VIEW IF NOT EXISTS`` -- one refused statement there marks the mirror's schema as
+    failed on every reconnect. Idempotent: a view whose stored definition is already exactly
+    this one is left alone; any other definition is replaced (a view holds no data, so
+    replacing one loses nothing). A TABLE of the same name is never dropped.
+    """
+    for name, sql in _LONG_TERM_LEDGER_VIEWS:
+        row = conn.execute("SELECT type, sql FROM sqlite_master WHERE name = ?",
+                           (name,)).fetchone()
+        if row is not None and row[0] != "view":
+            log.error("%s is a %s, not a view; left alone", name, row[0])
+            continue
+        if row is not None and row[1] == sql:
+            continue
+        with write_lock():
+            conn.execute(f"DROP VIEW IF EXISTS {name}")
+            conn.execute(sql)
+
+
 def _capital_event_is_append_only(conn: sqlite3.Connection) -> None:
     """Two triggers that make the capital ledger append-only (CAPITAL-CORE, red team).
 
@@ -1198,6 +1284,8 @@ def migrate(conn: sqlite3.Connection, *,
     _migrate_v12(conn)
     _migrate_v13(conn)
     _migrate_v14(conn)
+    _migrate_v15(conn)
+    _long_term_ledger_views(conn)
     _capital_event_is_append_only(conn)
     # Every version that has been applied is recorded, not just the first. The
     # previous form only ever inserted into an empty table, so a store carrying

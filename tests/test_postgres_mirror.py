@@ -88,9 +88,12 @@ def test_the_real_schema_translates_without_leftovers():
     # local disk only, never mirrored, but its own CREATE TABLE still translates too, and
     # `manual_close_request` (OPERATOR-MANUAL-CLOSE, 9 Nov 2026) -- local disk only, never
     # mirrored, its own CREATE TABLE still translates too. `post_exit_price_trace`, its sibling
-    # from the same change, has a composite primary key and adds no BIGSERIAL.
-    # Twenty-two in all.
-    assert out.count("BIGSERIAL") == 22
+    # from the same change, has a composite primary key and adds no BIGSERIAL. And
+    # `long_term_prediction` (SEGREGATION Group E, 11 Nov 2026), long_term's own copy of
+    # shadow_prediction -- local disk only, never mirrored; its two siblings from the same
+    # change have composite primary keys and add no BIGSERIAL.
+    # Twenty-three in all.
+    assert out.count("BIGSERIAL") == 23
     assert "PRAGMA" not in out and "AUTOINCREMENT" not in out
     assert not [ln for ln in out.splitlines()
                 if " REAL " in ln or ln.rstrip().endswith(" REAL")]

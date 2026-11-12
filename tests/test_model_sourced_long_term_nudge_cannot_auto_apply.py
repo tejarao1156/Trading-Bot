@@ -45,12 +45,13 @@ def _independent_long_term_batch(conn, n):
             iv=0.5, spot=400.0, spot_source="t", signal="long_term", confidence=0.55,
             hold_hours=1.0, risk_allowed=True, refusing_rule=None, quantity=1,
             resolve_after=due)
+        # long_term's rows live in their own table since SEGREGATION Group E (11 Nov 2026).
         row = conn.execute(
-            "SELECT id FROM shadow_prediction WHERE cycle_at = ? AND occ_symbol = ?",
+            "SELECT id FROM long_term_prediction WHERE cycle_at = ? AND occ_symbol = ?",
             (at.astimezone(dt.UTC).isoformat(), occ)).fetchone()
         resolve_prediction(conn, int(row["id"]), exit_at=due, exit_price=1.0,
                           exit_source="book", pnl_dollars=10.0, pnl_pct=0.25,
-                          resolution="WIN")
+                          resolution="WIN", table="long_term_prediction")
 
 
 def _write_resolved_candidates(conn, *, key, proposed_value, n):

@@ -104,8 +104,10 @@ def test_a_reserved_column_name_kept_shadow_arm_session_out_of_the_mirror(tmp_pa
     # strategy_parameter_auto_promotion, 47 -> 48. OPERATOR-MANUAL-CLOSE (9 Nov 2026) added
     # manual_close_request and post_exit_price_trace, 48 -> 50. LONG-TERM-GIVEBACK-SHADOW
     # (10 Nov 2026) added long_term_giveback_shadow, 50 -> 51. LONG-TERM-TREND-SHADOW
-    # (11 Nov 2026) added long_term_trend_shadow, 51 -> 52.
-    assert len(declared) == 52, "the scan found a different number of tables than the schema has"
+    # (11 Nov 2026) added long_term_trend_shadow, 51 -> 52. SEGREGATION Group E (11 Nov 2026)
+    # added long_term_prediction, long_term_decision_features and long_term_sizing_overlay,
+    # 52 -> 55.
+    assert len(declared) == 55, "the scan found a different number of tables than the schema has"
     assert pg.refused == [], f"Postgres would refuse: {pg.refused}"
     assert "shadow_arm_session" in pg.created
     assert declared <= pg.created, f"never created in the mirror: {sorted(declared - pg.created)}"
