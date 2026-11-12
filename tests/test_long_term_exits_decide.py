@@ -3,10 +3,10 @@ import datetime as dt
 
 import pytest
 
-from tbot.compute.long_term import LongTermProfile
 from tbot.market_calendar import ET
+from tbot.paper_trading.compute.long_term import LongTermProfile
+from tbot.paper_trading.risk.long_term_exits import LongTermExitReason, decide
 from tbot.risk.exits import ExitReason
-from tbot.risk.long_term_exits import LongTermExitReason, decide
 
 OPENED = dt.datetime(2026, 9, 3, 10, 0, tzinfo=ET)
 NOW = dt.datetime(2026, 9, 3, 11, 0, tzinfo=ET)

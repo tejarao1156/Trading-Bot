@@ -892,12 +892,14 @@ BASE_DIGESTS: dict[str, str] = {
     # SEGREGATION Group B (11 Nov 2026) edited `_long_term_intents` on purpose: its direction no
     # longer comes from `state.opening_drive` (the opening drive's own reading, a shadow
     # strategy's belief) but from `long_term`'s own read of the one-minute tape
-    # (`_long_term_direction` -> `tbot.compute.long_term.read_direction`), so it gains a
+    # (`_long_term_direction` -> `tbot.paper_trading.compute.long_term.read_direction`), so it gains a
     # `bar_stage` argument. The rule is the one the drive's read applied on paper that day, so on
     # the same tape the direction is the same: the SOURCE changes, not the decision.
+    # SEGREGATION Group F (12 Nov 2026) edited `_long_term_intents`'s docstring only: the module
+    # it points the reader to moved to `tbot.paper_trading.compute.long_term`. No code changed.
     "_opening_drive_intents": "74c163b1b23f155acae5fc7d2703229a44a6e0d7e85c3c9ef4ea02bf33554e22",
     "_macd_rsi_intents": "4c5e5afacffebf1fd3239b05a5cfd54784e30b5a0afabbc89f57b5ca67b6e8b0",
-    "_long_term_intents": "d4e331e9908185ae99a337e51c1807df2bf93670aedda431759242b5b2d05992",
+    "_long_term_intents": "7f3ea05f95a4c2deb83cb239fbe652c9284dfe7123df540c8cbec8688060faa9",
     "_macd_rsi_read": "92034bf4f20dbc7d020c405da030d9a8714e2512f7769c323e4a9a4064914c51",
     "_note_macd_rsi": "2806871edfe55b17118050be216ea1f4c2935b1912804ff56d4c26e9895cb4f8",
     "_note_long_term": "ebbdcaf8c8e52535fc84d5e1900c6d882dd57566d423df197a75f56942749fa4",

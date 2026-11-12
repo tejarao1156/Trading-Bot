@@ -132,7 +132,7 @@ WRITERS = {"src/tbot/storage/shadow.py", "src/tbot/learning/shadow.py"}
 called from `record_forward_cycle`)."""
 
 DECISION_PATH_FILES = (
-    "src/tbot/engine.py", "src/tbot/risk/order.py", "src/tbot/compute/long_term.py",
+    "src/tbot/engine.py", "src/tbot/risk/order.py", "src/tbot/paper_trading/compute/long_term.py",
     "src/tbot/compute/opening_drive.py", "src/tbot/compute/macd_rsi.py",
     "src/tbot/compute/contract_selection.py",
 )

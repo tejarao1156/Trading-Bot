@@ -291,7 +291,9 @@ def test_nothing_in_the_trading_loop_imports_this_module():
     """
     root = pathlib.Path(dbmod.__file__).resolve().parents[1]
     offenders = []
+    # paper_trading/compute: long_term's own entry side, moved out of compute/ (segregation F)
     for path in [root / "app.py", *(root / "compute").glob("*.py"),
+                 *(root / "paper_trading" / "compute").glob("*.py"),
                  *(root / "strategy").glob("*.py")]:
         if path.exists() and "data.databento" in path.read_text():
             offenders.append(path.name)

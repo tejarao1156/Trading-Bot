@@ -576,7 +576,8 @@ def test_nothing_in_the_trading_path_reads_the_postmortem():
     to be argued for rather than arrived at (the dashboard may; the bot may not).
     `ADVISORY_READERS` is the one deliberate, reviewed exception -- update it deliberately
     when a new one lands, don't let it drift in unreviewed."""
-    trading_path = ("engine.py", "risk", "compute", "agents", "broker", "data", "llm", "learning")
+    trading_path = ("engine.py", "risk", "paper_trading/risk", "compute", "paper_trading/compute", "agents", "broker", "data", "llm", "learning",
+                    "paper_trading/learning")
     offenders = []
     for path in sorted(SRC.rglob("*.py")):
         rel = path.relative_to(SRC)
@@ -602,7 +603,8 @@ def test_the_pure_module_imports_no_io():
             imported.add(node.module or "")
     assert not {m for m in imported if m.split(".")[0] in {"sqlite3", "requests", "httpx", "socket",
                                                           "urllib", "pandas", "pyarrow", "os", "pathlib"}}
-    assert not {m for m in imported if m.startswith("tbot.storage") or m.startswith("tbot.broker")}
+    assert not {m for m in imported if m.startswith(("tbot.storage", "tbot.paper_trading.storage"))
+                       or m.startswith("tbot.broker")}
 
 
 def test_the_postmortem_imports_no_order_path():

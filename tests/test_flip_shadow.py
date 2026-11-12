@@ -131,6 +131,7 @@ def test_the_flip_module_read_the_drives_state_or_the_ledger():
         elif isinstance(node, ast.Import):
             imported.update(a.name for a in node.names)
     for forbidden in ("sqlite3", "tbot.compute.opening_drive", "tbot.config", "tbot.storage",
+                      "tbot.paper_trading.storage",
                       "tbot.storage.trades", "tbot.storage.roundtrips"):
         assert forbidden not in imported, f"the module imports {forbidden}"
     assert "OpeningDriveLog" not in MODULE.read_text()
@@ -1019,7 +1020,7 @@ def test_the_flip_module_imported_a_trading_module():
             mods.update(a.name for a in node.names if a.name.startswith("tbot"))
     assert mods <= ALLOWED_IMPORTS, sorted(mods - ALLOWED_IMPORTS)
     banned = ("tbot.engine", "tbot.app", "tbot.llm", "tbot.agents", "tbot.learning.shadow",
-              "tbot.risk", "tbot.money", "tbot.web")
+              "tbot.risk", "tbot.paper_trading.risk", "tbot.money", "tbot.web", "tbot.paper_trading.web")
     assert not [m for m in mods if m.startswith(banned)]
 
 
@@ -1033,7 +1034,7 @@ def test_the_flip_module_loaded_a_trading_module_or_a_model_at_runtime():
     brokers = {m for m in loaded if m.startswith("tbot.broker")}
     assert brokers <= {"tbot.broker", "tbot.broker.base", "tbot.broker.fees"}, sorted(brokers)
     for mod in ("tbot.app", "tbot.engine", "tbot.llm", "tbot.agents", "tbot.learning.shadow",
-                "tbot.web"):
+                "tbot.web", "tbot.paper_trading.web"):
         assert not [m for m in loaded if m == mod or m.startswith(mod + ".")], mod
     sdk = sorted(m for m in loaded if m.split(".")[0] in ("webull", "alpaca", "ib_insync"))
     assert not sdk, f"a brokerage SDK is loaded by the module: {sdk}"

@@ -3,7 +3,7 @@
 sell on a reversal, even while a position is still at a net loss, not only react at a flat
 -20% stop; separately and explicitly declined any automatic rebuy after such a sale).
 
-**The gap, confirmed live.** `long_term`'s own exit function (`tbot.risk.long_term_exits.
+**The gap, confirmed live.** `long_term`'s own exit function (`tbot.paper_trading.risk.long_term_exits.
 decide`) has zero trend/channel logic of any kind, on either side -- confirmed by grep, no
 match for `donchian`, `trend_verdict`, or `should_exit` in that file; its own module
 docstring states the isolation is deliberate ("a defect here cannot reach `should_exit` and
@@ -36,7 +36,7 @@ that call path, only a reader of state a decision already made. Proven by
 `tests/test_long_term_trend_shadow_cannot_reach_the_live_desk.py` (the same AST import-closure
 pattern `tests/test_long_term_giveback_shadow_cannot_reach_the_live_desk.py` uses): this
 module imports nothing that could place or modify an order, and nothing under
-`tbot.risk.long_term_exits`/`tbot.compute.long_term`/`tbot.engine` imports this module back.
+`tbot.paper_trading.risk.long_term_exits`/`tbot.paper_trading.compute.long_term`/`tbot.engine` imports this module back.
 **Also explicitly out of scope**: no automatic rebuy after a reversal-sell is built anywhere
 in this module or anywhere else by this change -- that is a separate, independent decision
 (a brand new trade with its own risk) the operator has not asked for.

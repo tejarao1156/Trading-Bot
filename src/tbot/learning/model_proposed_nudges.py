@@ -66,7 +66,7 @@ shadow_auto_promotion.SHADOW_STRATEGIES` is computed as ``frozenset(TUNABLE_KEYS
 {"long_term"}``, so its evaluation loop never once considers a ``long_term`` row, model-sourced
 or not; (2) a runtime ``AssertionError`` immediately before any settings write, checking the
 exact strategy name; (3) that module's own source never imports anything under
-``tbot.compute.long_term`` et al., checked by an AST import-closure test. A model MAY propose
+``tbot.paper_trading.compute.long_term`` et al., checked by an AST import-closure test. A model MAY propose
 a nudge for one of ``long_term``'s own three tunable keys (``long_term_stop_fraction``,
 ``long_term_take_profit_fraction``, ``long_term_target_dte``) through THIS module -- that is
 in scope, per the operator's own confirmed words ("a model may propose a new value ONLY for an

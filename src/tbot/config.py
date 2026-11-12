@@ -2978,7 +2978,7 @@ LONG_TERM_RANGES: dict[str, tuple[float, float]] = {
 
 Declared once, here, and read by both doors exactly as :data:`MACD_RSI_RANGES` is:
 ``config_table.BOUNDS`` (a shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` line); also
-``compute.long_term._RANGES``, the reader's own lock, which a test holds equal to this.
+``paper_trading.compute.long_term._RANGES``, the reader's own lock, which a test holds equal to this.
 ``long_term_max_fires_per_day`` is deliberately NOT here: like ``macd_rsi_max_fires_per_day`` and
 ``opening_drive_max_fires_per_day`` it has no :data:`ENV_RANGES` entry (a ``_CEILINGS`` count,
 where a sign typo refuses rather than loosens) and its settings-row bound lives in

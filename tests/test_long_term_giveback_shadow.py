@@ -12,7 +12,7 @@ import datetime as dt
 
 import pytest
 
-from tbot.learning.long_term_giveback_shadow import (
+from tbot.paper_trading.learning.long_term_giveback_shadow import (
     giveback_shadow_rows,
     record_giveback_shadow_reading,
 )

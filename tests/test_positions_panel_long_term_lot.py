@@ -2,7 +2,7 @@
 
 ``docs/audit/fix-INTEGRATION-FINAL-verify.md``'s F3: the endpoint served the shared ladder's
 +50% target, the quick-profit tier, the -25% stop and the 1-hour hold for a long-term lot --
-numbers its own exit (``tbot.risk.long_term_exits.decide``) never reads at all. Only ``look``
+numbers its own exit (``tbot.paper_trading.risk.long_term_exits.decide``) never reads at all. Only ``look``
 (the exit reason) was right, because that already came from the engine's own dispatch. This
 file proves the fixed endpoint serves the lot's OWN numbers (its +15% target, its -20% stop,
 its 45-day hold, its 3-day event-flatten lead) instead, via a real HTTP GET through
@@ -19,9 +19,9 @@ from freezegun import freeze_time
 
 from tbot.broker.base import Fill
 from tbot.market_calendar import ET
+from tbot.paper_trading.storage.long_term_log import LongTermLog
 from tbot.risk.exits import ExitRules
 from tbot.risk.portfolio import Portfolio
-from tbot.storage.long_term_log import LongTermLog
 from tbot.web.api import DashboardState, create_app
 
 HELD = "TSLA260925C00400000"

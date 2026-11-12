@@ -68,10 +68,10 @@ def test_the_storage_layer_routes_every_signal_to_exactly_one_table():
 
 def test_the_routing_literal_is_the_proposers_own_name():
     """`tbot.storage.shadow` spells `"long_term"` itself rather than importing
-    `tbot.compute.long_term` -- that import would put the live proposer into the import
+    `tbot.paper_trading.compute.long_term` -- that import would put the live proposer into the import
     closure of every shadow-learning module that reads this storage (and
     `test_shadow_auto_promotion_cannot_reach_long_term` forbids exactly that)."""
-    from tbot.compute.long_term import LONG_TERM
+    from tbot.paper_trading.compute.long_term import LONG_TERM
 
     assert shadow_db.LONG_TERM_SIGNAL == LONG_TERM
 

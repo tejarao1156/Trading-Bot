@@ -1,9 +1,9 @@
 """LONG-TERM (27 Oct 2026): the read-only dashboard panel."""
 import datetime as dt
 
-from tbot.compute.long_term import DIRECTION_SOURCE_CAVEAT, NO_BACKTEST_CAVEAT
-from tbot.storage.long_term_log import LongTermLog
-from tbot.web import long_term_view
+from tbot.paper_trading.compute.long_term import DIRECTION_SOURCE_CAVEAT, NO_BACKTEST_CAVEAT
+from tbot.paper_trading.storage.long_term_log import LongTermLog
+from tbot.paper_trading.web import long_term_view
 
 NOW = dt.datetime(2026, 10, 27, 12, 0, tzinfo=dt.UTC)
 

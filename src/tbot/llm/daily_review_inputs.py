@@ -13,7 +13,7 @@ and JSON-log shape this module reads is duplicated here as local constants and a
 read-only parser, the same choice ``jev_inputs.py`` and ``param_council_inputs.py``
 already made for the ledger's own tables. Four strategies, four fire logs, read by their
 OWN plain-JSON shape rather than by importing the class that writes them
-(:class:`tbot.storage.macd_rsi_log.MacdRsiLog`, :class:`tbot.storage.long_term_log.
+(:class:`tbot.storage.macd_rsi_log.MacdRsiLog`, :class:`tbot.paper_trading.storage.long_term_log.
 LongTermLog`, :class:`tbot.strategy_space.log.StrategySpaceLog`) -- :mod:`tbot.llm.
 jev_inputs`'s own :func:`~tbot.llm.jev_inputs.read_drive_log` already covers the fourth
 (opening_drive) and is reused directly, since it already lives inside this package.
@@ -174,7 +174,7 @@ context the panel cannot usefully read anyway. Three is enough to show magnitude
 direction without being a data export."""
 
 UNREADABLE_FIRES = 1 << 30
-"""Mirrors `tbot.storage.macd_rsi_log._UNCOUNTABLE` / `tbot.storage.long_term_log.
+"""Mirrors `tbot.storage.macd_rsi_log._UNCOUNTABLE` / `tbot.paper_trading.storage.long_term_log.
 _UNCOUNTABLE` / `tbot.strategy_space.selector.UNCOUNTABLE`'s own value: an unreadable
 fire log counts as "do not guess zero", never as zero trades."""
 
@@ -451,7 +451,7 @@ def opening_drive_fires_on(data_dir: str | Path, day: dt.date) -> int:
 def _taken_style_fires_on(path: Path, day: dt.date, *, taken_key: str) -> int:
     """Real fills today for a `{"days": {iso: {"taken": <map or list>}}}`-shaped fire
     log -- the exact on-disk shape `tbot.storage.macd_rsi_log.MacdRsiLog` and
-    `tbot.storage.long_term_log.LongTermLog` already use, read here by its own JSON
+    `tbot.paper_trading.storage.long_term_log.LongTermLog` already use, read here by its own JSON
     shape rather than by importing either class (the model-layer import boundary)."""
     if not path.exists():
         return 0

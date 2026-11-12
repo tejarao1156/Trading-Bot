@@ -71,7 +71,7 @@ from tbot.ops.hostclock import (
     real_host_clock,
     wake_between,
 )
-from tbot.risk import long_term_exits
+from tbot.paper_trading.risk import long_term_exits
 from tbot.risk.drawdown import CLEAR_COMMAND, DrawdownHalt, float_state
 from tbot.risk.exit_arms import (
     ARMS,
@@ -142,7 +142,7 @@ log = logging.getLogger(__name__)
 # F4 (28 Oct 2026): the long-term strategy's own profit-sale reasons joined to the shared
 # ladder's, so a sale this engine remembers for the re-buy cool-off is remembered whichever
 # dispatch function decided it. Combined HERE, not inside either `tbot.risk.exits` or
-# `tbot.risk.long_term_exits` -- the two modules must not import each other (long_term_exits
+# `tbot.paper_trading.risk.long_term_exits` -- the two modules must not import each other (long_term_exits
 # already imports FROM exits; the reverse would cycle) -- and this module already imports both.
 _ALL_COOLOFF_AFTER_PROFIT = COOLOFF_AFTER_PROFIT | long_term_exits.COOLOFF_AFTER_PROFIT
 _ALL_COOLOFF_NEEDS_A_GAIN = COOLOFF_NEEDS_A_GAIN | long_term_exits.COOLOFF_NEEDS_A_GAIN
@@ -976,9 +976,9 @@ class Engine:
     """Is this held position the long-term strategy's own, or ``None``: ``position -> bool``.
 
     LONG-TERM (27 Oct 2026). The engine does not know a lot's origin; this hook does
-    (``app.py``'s closure over ``tbot.storage.long_term_log.LongTermLog.lot_side``, ``True`` only
+    (``app.py``'s closure over ``tbot.paper_trading.storage.long_term_log.LongTermLog.lot_side``, ``True`` only
     when EVERY lot of the position was opened by this strategy). *Reader:* ``_run_exits``'s one
-    dispatch branch -- ``True`` routes the position to ``tbot.risk.long_term_exits.decide``
+    dispatch branch -- ``True`` routes the position to ``tbot.paper_trading.risk.long_term_exits.decide``
     INSTEAD of ``should_exit``; ``False`` or ``None`` (the hook answering it, raising, or not
     being wired at all) takes the ``should_exit`` branch exactly as before, so a switched-off or
     hand-built process is byte for byte the engine that existed before this field.
@@ -1586,7 +1586,7 @@ class Engine:
     two real calls on 9 Nov 2026 peaked at +$40/+$35 and closed at -$110/-$100 with nothing
     selling them. :meth:`long_term_giveback_shadow` is the one reader, read once per cycle by
     ``Application``, which persists it as evidence via
-    ``tbot.learning.long_term_giveback_shadow.record_giveback_shadow_reading`` -- never fed
+    ``tbot.paper_trading.learning.long_term_giveback_shadow.record_giveback_shadow_reading`` -- never fed
     back into this or any other decision.
     """
 
@@ -1605,7 +1605,7 @@ class Engine:
     because ``long_term_exits.decide`` has zero trend logic on either side, by design.
     :meth:`long_term_trend_shadow` is the one reader, read once per cycle by ``Application``,
     which persists it as evidence via
-    ``tbot.learning.long_term_trend_shadow.record_trend_shadow_reading`` -- never fed back
+    ``tbot.paper_trading.learning.long_term_trend_shadow.record_trend_shadow_reading`` -- never fed back
     into this or any other decision. Unlike the give-back shadow, this one is NOT blind across
     a restart: ``donchian_trend_verdict`` needs only bar history since ``opened_at``, not a
     running high-water mark this process itself must have observed first.
@@ -3785,7 +3785,7 @@ class Engine:
 
         The ONE public reader (LONG-TERM-GIVEBACK-SHADOW, 10 Nov 2026) -- a plain accessor,
         never a mutation. Called from ``Application``, which persists the result via
-        ``tbot.learning.long_term_giveback_shadow.record_giveback_shadow_reading`` -- never
+        ``tbot.paper_trading.learning.long_term_giveback_shadow.record_giveback_shadow_reading`` -- never
         fed back into any decision.
         """
         return self._long_term_giveback_shadow
@@ -3799,7 +3799,7 @@ class Engine:
 
         The ONE public reader (LONG-TERM-TREND-SHADOW, 11 Nov 2026) -- a plain accessor,
         never a mutation. Called from ``Application``, which persists the result via
-        ``tbot.learning.long_term_trend_shadow.record_trend_shadow_reading`` -- never fed
+        ``tbot.paper_trading.learning.long_term_trend_shadow.record_trend_shadow_reading`` -- never fed
         back into any decision.
         """
         return self._long_term_trend_shadow
@@ -4609,7 +4609,7 @@ class Engine:
                     macd_rsi_verdict = self._macd_rsi_verdict(pos, now=now)
                     # LONG-TERM (27 Oct 2026): a lot this strategy opened is routed to its OWN,
                     # wholly separate exit function -- never `should_exit` -- see
-                    # `tbot.risk.long_term_exits`'s own docstring for why (its step 4, "nothing in
+                    # `tbot.paper_trading.risk.long_term_exits`'s own docstring for why (its step 4, "nothing in
                     # this universe is carried overnight", is unconditional for every OTHER
                     # strategy and must stay that way). `is_long_term` is `False` for every other
                     # position (no hook wired, the hook answering `False`, or the hook raising), so
@@ -8144,7 +8144,7 @@ class Engine:
         counter here.** R16's carve-out (``rules.r16_operator_limits``) already keeps the
         OTHER proposers' ``max_trades_per_day``/``daily_trading_budget`` from refusing a
         long-term candidate, and R20 (``ctx.account.long_term_trades_today``, read from
-        ``tbot.storage.long_term_log.LongTermLog.fires_on``) is this strategy's OWN,
+        ``tbot.paper_trading.storage.long_term_log.LongTermLog.fires_on``) is this strategy's OWN,
         independent daily cap -- but before this fix, the fill STILL ran through
         ``_charge_entry`` below and landed in ``_entries_by_day``/``_spend_by_day``, which
         feed ``AccountState.trades_today``/``spent_today``, which every OTHER proposer's R16

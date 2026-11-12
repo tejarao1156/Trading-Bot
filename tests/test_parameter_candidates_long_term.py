@@ -19,14 +19,14 @@ import datetime as dt
 
 import pytest
 
-from tbot.compute.long_term import pick_contract, profile_from_config
 from tbot.learning import parameter_candidates as pc
 from tbot.learning.parameter_tuner import MIN_TRADES_TO_PROPOSE
 from tbot.learning.tier_promotion import MIN_TRADES
 from tbot.market_calendar import ET
+from tbot.paper_trading.compute.long_term import pick_contract, profile_from_config
+from tbot.paper_trading.risk.long_term_exits import LongTermExitReason
 from tbot.research.strategy import Verdict
 from tbot.risk.exits import ExitReason
-from tbot.risk.long_term_exits import LongTermExitReason
 from tbot.storage.db import connect, migrate
 from tests.test_risk_rules import quote as _quote
 
@@ -254,7 +254,7 @@ def test_an_open_entry_candidate_resolves_unknown_not_zero_when_unpriceable(conn
 # ======================================================================== exit-side fires
 
 def _real_exit_decision(**overrides):
-    from tbot.risk.long_term_exits import decide
+    from tbot.paper_trading.risk.long_term_exits import decide
     kwargs = dict(now=NOW, entry_price=9.00, mark=8.00, sellable=8.00, opened_at=OPENED_AT,
                  expiry=EXPIRY, config=CFG, next_event_date=None, printed_bid=8.00,
                  quote_age_s=5.0)

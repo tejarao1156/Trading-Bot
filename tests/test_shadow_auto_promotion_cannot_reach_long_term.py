@@ -28,8 +28,8 @@ NEW_MODULE = "tbot.learning.shadow_auto_promotion"
 
 # The real/paper order path -- mirrors the other "cannot reach the live desk" tests exactly.
 LIVE_ORDER_PATH = (
-    "tbot.engine", "tbot.risk", "tbot.broker", "tbot.capital", "tbot.money",
-    "tbot.compute.long_term", "tbot.compute.decision", "tbot.compute.money_gate",
+    "tbot.engine", "tbot.risk", "tbot.paper_trading.risk", "tbot.broker", "tbot.capital", "tbot.money",
+    "tbot.paper_trading.compute.long_term", "tbot.compute.decision", "tbot.compute.money_gate",
     "tbot.compute.signal_desk", "tbot.compute.opening_drive", "tbot.compute.macd_rsi",
     "tbot.compute.contract_selection",  # the drive's contract pick, shared (11 Nov 2026)
 )
@@ -38,8 +38,8 @@ LIVE_ORDER_PATH = (
 # by any number of import hops, because this module (unlike parameter_tuner/
 # parameter_candidates) IS allowed to write a live settings row for every OTHER strategy.
 LONG_TERM_PATH = (
-    "tbot.compute.long_term", "tbot.risk.long_term_exits", "tbot.storage.long_term_log",
-    "tbot.web.long_term_view",
+    "tbot.paper_trading.compute.long_term", "tbot.paper_trading.risk.long_term_exits", "tbot.paper_trading.storage.long_term_log",
+    "tbot.paper_trading.web.long_term_view",
 )
 
 

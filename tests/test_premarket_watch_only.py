@@ -43,7 +43,7 @@ MINE = {"tbot.compute.premarket": SRC / "compute" / "premarket.py",
         "tbot.learning.premarket": SRC / "learning" / "premarket.py"}
 
 FORBIDDEN_IMPORTS = (
-    "tbot.broker", "tbot.risk", "tbot.engine", "tbot.money",
+    "tbot.broker", "tbot.risk", "tbot.paper_trading.risk", "tbot.engine", "tbot.money",
     "tbot.compute.decision", "tbot.compute.money_gate", "tbot.compute.signal_desk",
     "tbot.learning.loop", "tbot.learning.calibration", "tbot.learning.promotion",
     "tbot.learning.earned", "tbot.learning.reading_prior",

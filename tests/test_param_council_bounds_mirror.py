@@ -2,7 +2,7 @@
 model layer may not import ``tbot.storage`` or ``tbot.learning.tier_promotion``
 (``tests/test_model_layer_import_boundary.py``).
 
-``tbot.learning.tier_promotion`` and ``tbot.compute.long_term``/
+``tbot.learning.tier_promotion`` and ``tbot.paper_trading.compute.long_term``/
 ``tbot.strategy_space`` landed in this worktree on 8 Nov 2026 (the base merge
 this task's own Step 0 brought in), so every check below now runs for real,
 never a documented no-op: ``TUNABLE_BOUNDS_MIRROR`` is checked against the real

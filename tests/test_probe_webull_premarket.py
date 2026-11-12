@@ -380,7 +380,7 @@ def test_the_probe_added_an_identity_to_a_request():
 
 
 # ============================================================== no order client
-_FORBIDDEN_PREFIXES = ("tbot.broker", "tbot.engine", "tbot.risk", "tbot.app")
+_FORBIDDEN_PREFIXES = ("tbot.broker", "tbot.engine", "tbot.risk", "tbot.paper_trading.risk", "tbot.app")
 # A name that DOES something to an order. A predicate that merely asks whether
 # the clock allows one (`market_calendar.can_submit_order`) is not that.
 _ORDER_DEF = re.compile(

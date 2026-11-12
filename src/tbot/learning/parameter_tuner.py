@@ -144,7 +144,7 @@ than a validated finding:**
   current-setting-measures-itself circularity: a lot's DTE is fixed at entry, before any
   exit rule ever runs, so a WIN's ``dte`` is not mechanically shaped by
   ``long_term_target_dte`` the way a LOSS's ``pnl_pct`` is shaped by the current stop
-  fraction. The contract picker (``compute.long_term``'s own sort) chooses the AVAILABLE
+  fraction. The contract picker (``paper_trading.compute.long_term``'s own sort) chooses the AVAILABLE
   survivor whose DTE sits closest to the target within ``[long_term_min_dte,
   long_term_max_dte]``, so a WIN's recorded ``dte`` is the nearest the market actually
   offered, not an exact copy of the target itself.
@@ -484,7 +484,7 @@ def _long_term_target_dte_target(
     is fixed the instant it is opened, before any exit rule has run, so a WIN's ``dte`` is not
     mechanically shaped by the CURRENT ``long_term_target_dte`` the way a LOSS's ``pnl_pct`` is
     shaped by the current stop fraction (which is what cuts it there). The contract picker
-    (``compute.long_term``'s own sort, closest ``dte`` to the target then closest |delta| to
+    (``paper_trading.compute.long_term``'s own sort, closest ``dte`` to the target then closest |delta| to
     0.35) chooses whichever AVAILABLE expiry sits nearest the configured target within
     ``[long_term_min_dte, long_term_max_dte]``, so a WIN's recorded ``dte`` is the nearest the
     market actually offered at entry, not an exact copy of the target itself -- informative

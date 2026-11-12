@@ -263,7 +263,7 @@ scanned here at all, since this scan is `*.py`-only) -- this is its one `.py`-fi
 counterpart."""
 
 DECISION_PATH_FILES = (
-    "src/tbot/engine.py", "src/tbot/compute/long_term.py",
+    "src/tbot/engine.py", "src/tbot/paper_trading/compute/long_term.py",
     "src/tbot/compute/opening_drive.py", "src/tbot/compute/macd_rsi.py",
     "src/tbot/compute/contract_selection.py",
 )

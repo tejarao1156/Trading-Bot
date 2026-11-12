@@ -294,7 +294,9 @@ def test_the_faster_refire_bypassed_the_daily_cap_or_the_cool_off(cfg):
     assert ok.fires is True
 
     # (2) nothing downstream reads the new keys
-    downstream = [p for p in (SRC / "risk", SRC / "engine.py", SRC / "broker")
+    # (paper_trading/risk: long_term's own exits, moved out of risk/ by segregation F)
+    downstream = [p for p in (SRC / "risk", SRC / "paper_trading" / "risk", SRC / "engine.py",
+                              SRC / "broker")
                   for p in ([p] if p.is_file() else sorted(p.rglob("*.py")))]
     for path in downstream:
         text = path.read_text()

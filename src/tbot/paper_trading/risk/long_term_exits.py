@@ -12,7 +12,7 @@ safety net.
 
 So: a wholly separate function, called ONLY for a lot ``tbot.engine.Engine._run_exits`` has
 identified as this strategy's own (every lot of the position opened by it --
-``tbot.storage.long_term_log.LongTermLog.lot_side``). ``should_exit`` is not edited at all for
+``tbot.paper_trading.storage.long_term_log.LongTermLog.lot_side``). ``should_exit`` is not edited at all for
 this change -- not its logic, not even its own docstring. This module calls nothing from
 ``tbot.risk.exits`` except two READ-ONLY helpers (:func:`tbot.risk.exits.fresh_printed_bid`,
 which prices a bid, and the ``ExitDecision``/``ExitReason`` TYPES every exit already returns) --
@@ -124,7 +124,7 @@ def decide(*, now: dt.datetime, entry_price: float, mark: float | None, sellable
           quote_age_s: float | None = None, profile: object = None) -> ExitDecision:
     """The long-term strategy's exit verdict for one held lot, this cycle.
 
-    ``config`` is the live configuration (a :class:`tbot.compute.long_term.LongTermProfile` is
+    ``config`` is the live configuration (a :class:`tbot.paper_trading.compute.long_term.LongTermProfile` is
     built from it, unless ``profile`` already supplies one -- the engine may pass either).
     ``printed_bid``/``quote_age_s`` are the SAME values ``Engine._run_exits`` already computes
     for ``should_exit`` (the printed bid off this cycle's quote, and its age); passing them here
@@ -134,7 +134,7 @@ def decide(*, now: dt.datetime, entry_price: float, mark: float | None, sellable
     timestamp, exactly as ``should_exit`` does -- a naive clock is an error, not a default to
     UTC (CLAUDE.md section 1).
     """
-    from tbot.compute.long_term import LongTermProfile, profile_from_config
+    from tbot.paper_trading.compute.long_term import LongTermProfile, profile_from_config
 
     _require_aware(now, "now")
     _require_aware(opened_at, "opened_at")

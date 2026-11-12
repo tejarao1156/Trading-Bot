@@ -340,7 +340,7 @@ def test_shadow_strategies_is_every_tunable_strategy_except_long_term():
 def test_opening_drive_move_threshold_is_never_auto_applied_even_genuinely_positive(
         ledger, tmp_path):
     """INTEGRATION-AUDIT-9NOV: `opening_drive_move_threshold` gates whether
-    `tbot.compute.long_term.direction_from_drive` sees a direction at all (`read_drive`
+    `tbot.paper_trading.compute.long_term.direction_from_drive` sees a direction at all (`read_drive`
     returns `"none"` under this threshold). Auto-applying it would change what `long_term`
     buys with no human approval -- the same bypass excluding `long_term` by name was meant to
     prevent, reached through a shared setting instead. Must be refused even with a clean,
@@ -363,7 +363,7 @@ def test_opening_drive_move_threshold_is_never_auto_applied_even_genuinely_posit
 
 def test_cross_strategy_read_keys_contains_exactly_the_known_coupling():
     """Named, not open-ended: today there is exactly one real coupling, proven by reading
-    `tbot.compute.long_term.direction_from_drive`'s own dependency on `read_drive`'s arming
+    `tbot.paper_trading.compute.long_term.direction_from_drive`'s own dependency on `read_drive`'s arming
     threshold. A future addition needs the same kind of proof, per the module docstring."""
     assert frozenset({"opening_drive_move_threshold"}) == sap.CROSS_STRATEGY_READ_KEYS
     # Every excluded key must still be a real, legitimately-tunable key -- never a typo that

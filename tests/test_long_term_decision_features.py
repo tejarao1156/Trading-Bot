@@ -31,10 +31,10 @@ from tbot.engine import CycleResult
 from tbot.learning.shadow import decision_features, record_forward_cycle
 from tbot.market_calendar import ET
 from tbot.ops.health import Level
+from tbot.paper_trading.storage.long_term_log import LongTermLog
 from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.risk.rules import RiskDecision
 from tbot.storage.db import connect, migrate
-from tbot.storage.long_term_log import LongTermLog
 from tbot.web.api import DashboardState
 from tests.test_long_term_bought_whatever_direction_the_opening_drive_read import tape
 from tests.test_risk_rules import quote

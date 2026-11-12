@@ -210,7 +210,7 @@ def test_the_premarket_report_wrote_a_file_or_reached_the_network(tmp_path):
     forbidden_tbot = [m for m in
                       [n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)
                        and n.module and n.module.startswith("tbot.")]
-                      if m.startswith(("tbot.broker", "tbot.risk", "tbot.engine",
+                      if m.startswith(("tbot.broker", "tbot.risk", "tbot.paper_trading.risk", "tbot.engine",
                                        "tbot.llm", "tbot.agents", "tbot.data."))]
     assert forbidden_tbot == []
 

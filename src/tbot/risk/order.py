@@ -161,7 +161,7 @@ class AccountState:
     the other proposers' one-trade cap, and vice versa. Defaulted to 0 so every EXISTING
     ``AccountState`` construction (the lab, every test fixture that does not name it) is
     unaffected -- additive, like :attr:`trades_today` itself. Producer: ``Engine._account_state``,
-    from ``tbot.storage.long_term_log.LongTermLog.fires_on`` the same way ``trades_today`` reads
+    from ``tbot.paper_trading.storage.long_term_log.LongTermLog.fires_on`` the same way ``trades_today`` reads
     the book."""
     long_term_open_cost: float = 0.0
     """Cost basis of every currently-OPEN long-term lot, summed, in dollars (B3, 28 Oct 2026).

@@ -317,7 +317,7 @@ def test_premarket_volume_flag_has_no_reader_outside_app_storage_and_tests():
     money-path module for the new symbols and the new table name.
     """
     root = pathlib.Path(app_mod.__file__).parent
-    forbidden_dirs = ("risk", "broker", "compute")
+    forbidden_dirs = ("risk", "paper_trading/risk", "broker", "compute", "paper_trading/compute")
     needles = ("premarket_volume_flag", "PremarketVolumeFlag",
                "read_premarket_volume_flag", "premarket_volume_baseline",
                "premarket_volume_provider")

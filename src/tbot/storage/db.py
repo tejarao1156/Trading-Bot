@@ -1198,7 +1198,7 @@ filter them, copying nothing.
 
 How a fill is attributed, read off the live ledger 11 Nov 2026: an ENTRY order's
 ``payload_json`` carries ``meta.strategy = 'long_term'``; an EXIT order's carries no strategy,
-only ``meta.exit``/``meta.reason``, and every reason ``tbot.risk.long_term_exits`` sells for is
+only ``meta.exit``/``meta.reason``, and every reason ``tbot.paper_trading.risk.long_term_exits`` sells for is
 named ``long_term_*`` (held there by ``tests/test_long_term_ledger_views.py``). An exit sold
 for any other reason (a manual close) is found through ``trade_postmortem.exit_order_id`` once
 the post-mortem has paired it with a ``long_term`` entry. ``json_valid`` guards the read so one

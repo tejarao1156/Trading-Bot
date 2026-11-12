@@ -14,7 +14,7 @@ import types
 import pytest
 
 from tbot.app import Application
-from tbot.learning.long_term_giveback_shadow import giveback_shadow_rows
+from tbot.paper_trading.learning.long_term_giveback_shadow import giveback_shadow_rows
 from tbot.risk.exits import GivebackReading
 from tbot.storage.db import connect, migrate
 

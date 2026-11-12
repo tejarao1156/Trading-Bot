@@ -63,8 +63,6 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 
 from tbot.compute.contract_selection import select_contract
-from tbot.compute.long_term import LONG_TERM, contract_cost, pick_contract
-from tbot.compute.long_term import profile_from_config as long_term_profile_from_config
 from tbot.compute.macd_rsi import STRATEGY as MACD_RSI_STRATEGY
 from tbot.compute.macd_rsi import closed_five_minute_bars as macd_rsi_closed_five_minute_bars
 from tbot.compute.macd_rsi import evaluate_bars as macd_rsi_evaluate_bars
@@ -75,9 +73,13 @@ from tbot.compute.opening_drive import ChartInput, read_drive
 from tbot.compute.timeto import market_date
 from tbot.config import DEFAULTS
 from tbot.learning import parameter_tuner, tier_promotion
+from tbot.paper_trading.compute.long_term import LONG_TERM, contract_cost, pick_contract
+from tbot.paper_trading.compute.long_term import (
+    profile_from_config as long_term_profile_from_config,
+)
+from tbot.paper_trading.risk import long_term_exits
 from tbot.research.metrics import TradeResult, compute_metrics
 from tbot.research.strategy import Verdict, eliminate
-from tbot.risk import long_term_exits
 from tbot.risk.exits import ExitRules, fresh_printed_bid, quick_profit_target, sellable_mark
 from tbot.storage.db import write_lock
 from tbot.strategy_space import evidence as strategy_space_evidence
@@ -765,8 +767,8 @@ register_candidate_handler(STRATEGY_SPACE_STRATEGY, _strategy_space_candidate_ha
 # ------------------------------------------------------------------------- long_term's own handler
 #
 # The paper-trading strategy's own candidate test (TRADE-LEARNING-LOOP Phase 4). Calls
-# long_term's own PURE entry/exit functions a second time (`tbot.compute.long_term.
-# pick_contract`, `tbot.risk.long_term_exits.decide`) with ONLY the proposed key overridden, on
+# long_term's own PURE entry/exit functions a second time (`tbot.paper_trading.compute.long_term.
+# pick_contract`, `tbot.paper_trading.risk.long_term_exits.decide`) with ONLY the proposed key overridden, on
 # this cycle's already-computed inputs -- never a fresh fetch, never a live order. Every
 # tunable key routes to exactly one side: `long_term_target_dte` to the entry picker
 # (`ENTRY_KEYS`), `long_term_stop_fraction`/`long_term_take_profit_fraction` to the exit
@@ -804,7 +806,7 @@ class LongTermCandidateContext:
 
     Entry-side fields mirror what ``app._long_term_intents`` already computes for its own
     cycle; exit-side fields mirror what ``Engine._run_exits`` already computes per open
-    position before calling ``tbot.risk.long_term_exits.decide``. Unused fields default to
+    position before calling ``tbot.paper_trading.risk.long_term_exits.decide``. Unused fields default to
     ``None``/empty so a caller that only has one side's inputs this cycle need not fabricate
     the other.
     """

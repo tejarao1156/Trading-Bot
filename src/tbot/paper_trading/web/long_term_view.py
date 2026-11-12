@@ -1,6 +1,6 @@
 """The long-term strategy's page data: open positions and the closed-trade record. Read-only.
 
-**Reader of** ``tbot.storage.long_term_log.LongTermLog`` (the writer, on every order the ledger
+**Reader of** ``tbot.paper_trading.storage.long_term_log.LongTermLog`` (the writer, on every order the ledger
 hook sees) and the live ``Portfolio``. Served by ``GET /api/long_term``. It reads the log, the
 book and the clock it is handed; it holds no broker and writes nothing: the dashboard cannot act
 on the bot (CLAUDE.md section 7).
@@ -9,7 +9,7 @@ on the bot (CLAUDE.md section 7).
 count and nothing else -- no win rate, no average, the same rule
 ``tbot.web.macd_rsi_watch_view`` already applies.
 
-**NOT CLAIMED: profit, or an edge.** :data:`tbot.compute.long_term.PAPER_EXPERIMENT_LINE` travels
+**NOT CLAIMED: profit, or an edge.** :data:`tbot.paper_trading.compute.long_term.PAPER_EXPERIMENT_LINE` travels
 in every payload and the page prints it first, with the direction-source and no-backtest caveats
 appended -- this module never softens either
 (``test_the_long_term_page_carried_both_caveats_verbatim``).
@@ -20,7 +20,7 @@ from __future__ import annotations
 import datetime as dt
 from typing import Any
 
-from tbot.compute.long_term import PAPER_EXPERIMENT_LINE
+from tbot.paper_trading.compute.long_term import PAPER_EXPERIMENT_LINE
 
 __all__ = ["SAMPLE_FLOOR_TRADES", "payload"]
 
@@ -42,7 +42,7 @@ def _position_row(pos: Any, side: str) -> dict[str, Any]:
 def payload(config: dict | None, log: Any, portfolio: Any, now: dt.datetime) -> dict[str, Any]:
     """The page data at ``now``. Never raises; every field is JSON-safe.
 
-    ``log`` is a :class:`tbot.storage.long_term_log.LongTermLog` (or ``None``, meaning the
+    ``log`` is a :class:`tbot.paper_trading.storage.long_term_log.LongTermLog` (or ``None``, meaning the
     strategy has no runtime wired: ``available`` stays ``True`` with an empty record, never a
     fabricated one). ``portfolio`` is the live book (or ``None``).
     """

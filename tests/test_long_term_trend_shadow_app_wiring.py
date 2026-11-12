@@ -13,7 +13,7 @@ import types
 import pytest
 
 from tbot.app import Application
-from tbot.learning.long_term_trend_shadow import trend_shadow_rows
+from tbot.paper_trading.learning.long_term_trend_shadow import trend_shadow_rows
 from tbot.risk.exits import TrendVerdict
 from tbot.storage.db import connect, migrate
 

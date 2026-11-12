@@ -1639,7 +1639,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_strategy_parameter_auto_promotion_value
     ON strategy_parameter_auto_promotion(strategy, key, new_value);
 
 -- Shadow evidence of the real give-back rung on long_term's real lots (LONG-TERM-GIVEBACK-
--- SHADOW, 10 Nov 2026, see tbot.learning.long_term_giveback_shadow). long_term's own exit
+-- SHADOW, 10 Nov 2026, see tbot.paper_trading.learning.long_term_giveback_shadow). long_term's own exit
 -- function has no profit-protection rung at all; tbot.risk.exit_arms.giveback_step is
 -- already computed every cycle for long_term's lots too (Engine._giveback_reading has no
 -- strategy check) but the reading was discarded because long_term_exits.decide never reads
@@ -1672,7 +1672,7 @@ CREATE TABLE IF NOT EXISTS long_term_giveback_shadow (
 );
 
 -- Shadow evidence of the chart-reading trend exit on long_term's real lots, LOSS SIDE
--- INCLUDED (LONG-TERM-TREND-SHADOW, 11 Nov 2026, see tbot.learning.long_term_trend_shadow).
+-- INCLUDED (LONG-TERM-TREND-SHADOW, 11 Nov 2026, see tbot.paper_trading.learning.long_term_trend_shadow).
 -- donchian_trend_verdict (tbot.risk.exits, "TR-DON(N)") already reads the underlying's own
 -- closed 1-minute bars every cycle for long_term's lots too (Engine._trend_verdict has no
 -- strategy check) but the verdict is discarded, because long_term_exits.decide has no trend

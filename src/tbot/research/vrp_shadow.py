@@ -39,7 +39,7 @@ and never an instruction to trade on.
 
 **Structural isolation.** This module imports nothing from ``tbot.engine``, ``tbot.risk``,
 ``tbot.broker``, ``tbot.capital``, ``tbot.money``, ``tbot.app``, or any live proposer
-(``tbot.compute.long_term``, ``tbot.compute.decision``, ``tbot.compute.money_gate``,
+(``tbot.paper_trading.compute.long_term``, ``tbot.compute.decision``, ``tbot.compute.money_gate``,
 ``tbot.compute.signal_desk``, ``tbot.compute.opening_drive``, ``tbot.compute.macd_rsi``,
 ``tbot.strategy_space.live``) -- enforced by
 ``tests/test_vrp_shadow_cannot_reach_the_live_desk.py``, the same AST-based import-closure

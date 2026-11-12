@@ -213,7 +213,7 @@ def cost_gate(per_contract_friction: float, limit_price: float,
     has no spread target to read, so the stated target stands alone and is required.
 
     ``long_term=True`` (LONG-TERM, 27 Oct 2026) is the SAME shape of exception, for a different
-    reason: the long-term strategy's own exit (``tbot.risk.long_term_exits.decide``) never sells
+    reason: the long-term strategy's own exit (``tbot.paper_trading.risk.long_term_exits.decide``) never sells
     off the ladder's own +50% rung or the quick-profit tier -- it has no notion of either -- so
     judging its friction against them would gate it on a promise its own exit does not make.
     Its target, like a spread's, stands alone and is required. Defaulted ``False``, so every

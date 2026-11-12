@@ -6,8 +6,11 @@ import pathlib
 
 import pytest
 
-import tbot.compute.long_term as long_term_module
-from tbot.compute.long_term import (
+import tbot.paper_trading.compute.long_term as long_term_module
+from tbot.config import DEFAULTS, LONG_TERM_RANGES
+from tbot.data.bars import Bar, BarSeries
+from tbot.market_calendar import ET
+from tbot.paper_trading.compute.long_term import (
     DIRECTION_SOURCE_CAVEAT,
     LONG_TERM,
     NO_BACKTEST_CAVEAT,
@@ -19,9 +22,6 @@ from tbot.compute.long_term import (
     profile_from_config,
     read_direction,
 )
-from tbot.config import DEFAULTS, LONG_TERM_RANGES
-from tbot.data.bars import Bar, BarSeries
-from tbot.market_calendar import ET
 from tests.test_risk_rules import quote
 
 
@@ -230,7 +230,7 @@ def test_no_opening_drive_dial_can_move_long_terms_direction():
 
 def test_long_terms_direction_code_reads_no_other_strategys_setting():
     """Source-level, so a future edit that reads a drive key 'just for the default' fails here:
-    no string literal handed to a ``.get``/``[]`` in `tbot.compute.long_term` names another
+    no string literal handed to a ``.get``/``[]`` in `tbot.paper_trading.compute.long_term` names another
     strategy's setting."""
     tree = ast.parse(pathlib.Path(long_term_module.__file__).read_text())
     foreign = ("opening_drive", "drive_", "chart_gate", "macd_rsi", "strategy_space",
@@ -304,7 +304,7 @@ def test_a_bad_fires_cap_refuses_rather_than_loosens():
 
 
 def test_long_term_ranges_match_the_doors(monkeypatch=None):
-    from tbot.compute.long_term import _RANGES
+    from tbot.paper_trading.compute.long_term import _RANGES
 
     assert _RANGES == LONG_TERM_RANGES
 

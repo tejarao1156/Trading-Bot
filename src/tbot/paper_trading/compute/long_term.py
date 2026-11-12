@@ -11,7 +11,7 @@ different things?"
 
 **What this module is.** The isolated entry side only: the direction read, the contract picker,
 and the config readers. The exit side is its own module, deliberately
-(:mod:`tbot.risk.long_term_exits`) -- see that module's docstring for why.
+(:mod:`tbot.paper_trading.risk.long_term_exits`) -- see that module's docstring for why.
 
 **NOT CLAIMED: any edge.** ``docs/audit/research/long-term-strategy.md`` Part A: on 21 real
 sessions (one trending month, below the 30-session floor, CLAUDE.md section 5), every real
@@ -90,7 +90,7 @@ LONG_TERM = "long_term"
 key MACD/RSI already uses, so both R16's carve-out and the engine's exit dispatch recognise a
 long-term lot. Defined here AND, as a plain string literal (never imported, to keep
 ``tbot.risk.rules`` free of any dependency on this package and so avoid a circular import: rules
--> compute.long_term -> risk.rules would cycle through ``passes_long_term_liquidity`` if it ever
+-> paper_trading.compute.long_term -> risk.rules would cycle through ``passes_long_term_liquidity`` if it ever
 reused ``tbot.risk.rules.passes_liquidity``, which it deliberately does not), in
 ``tbot.risk.rules``. ``test_the_long_term_strategy_tag_is_the_same_string_everywhere`` holds the
 two equal.

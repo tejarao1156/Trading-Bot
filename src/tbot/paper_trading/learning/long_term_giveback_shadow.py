@@ -2,7 +2,7 @@
 10 Nov 2026 -- the operator's own repeated ask: "I did not able to identify the
 reversals and everything... need to fix that").
 
-**The gap, confirmed live.** `long_term`'s own exit function (`tbot.risk.long_term_exits.
+**The gap, confirmed live.** `long_term`'s own exit function (`tbot.paper_trading.risk.long_term_exits.
 decide`) has no give-back / profit-protection rung at all -- only the flat +15% target and
 -20% stop. `docs/audit/research/long-term-reversal-protection-2026-11-09.md` replayed this
 directly: two real calls on 9 Nov 2026 peaked at +$40/+$35 then closed the session at
@@ -29,7 +29,7 @@ never in that call path, only a reader of state a decision already made. Proven 
 `tests/test_long_term_giveback_shadow_cannot_reach_the_live_desk.py` (the same AST
 import-closure pattern `test_model_proposed_nudges_cannot_reach_the_live_desk.py` uses): this
 module imports nothing that could place or modify an order, and nothing under
-`tbot.risk.long_term_exits` imports this module back.
+`tbot.paper_trading.risk.long_term_exits` imports this module back.
 
 **Idempotent on a natural key** (CLAUDE.md section 6): `(occ_symbol, opened_at)`. Every
 cycle upserts the latest `last_bid`/`peak_bid`/`armed` state; the FIRST cycle the rung would

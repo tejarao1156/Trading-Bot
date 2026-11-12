@@ -20,7 +20,7 @@ Two checks, because the coupling can take two forms:
    package ``__init__`` that every import runs first.
 
 2. **Value level -- the wire.** As of 11 Nov 2026 the one real violation is NOT an import.
-   ``tbot.compute.long_term`` imports nothing from ``tbot.compute.opening_drive``;
+   ``tbot.paper_trading.compute.long_term`` imports nothing from ``tbot.compute.opening_drive``;
    ``direction_from_drive`` duck-types ``.direction`` off whatever it is handed, and the
    orchestrator hands it the opening drive's own reading
    (``getattr(state, "opening_drive", None)`` in ``tbot.app._long_term_intents`` and in
@@ -53,7 +53,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "tbot"
 
 # `long_term`'s own decision-making code: the entry side and the exit side.
-LONG_TERM_DECISION = ("tbot.compute.long_term", "tbot.risk.long_term_exits")
+LONG_TERM_DECISION = ("tbot.paper_trading.compute.long_term", "tbot.paper_trading.risk.long_term_exits")
 
 # The shadow-strategy modules (plan, "The shadow-learning files"). A prefix covers the
 # module and anything under it (`tbot.strategy_space` is a package).
@@ -393,8 +393,8 @@ def test_the_wire_reader_flags_a_hand_off_and_ignores_shared_inputs():
 
     def findings(body: str) -> list[str]:
         source = (
-            "from tbot.compute.long_term import direction_from_drive as lt_direction\n"
-            "from tbot.compute.long_term import pick_contract\n"
+            "from tbot.paper_trading.compute.long_term import direction_from_drive as lt_direction\n"
+            "from tbot.paper_trading.compute.long_term import pick_contract\n"
             "from tbot.compute.opening_drive import read_drive\n"
             f"def cycle(state, snapshot, config, now):\n{body}")
         return _wire_findings(ast.parse(source), module="tbot.app", is_package=False,

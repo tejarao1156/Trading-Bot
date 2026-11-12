@@ -76,7 +76,7 @@ def test_market_detail_log_imports_nothing_that_can_reach_a_venue_or_broker():
     """Same spirit as the model-layer import-boundary tests: a storage recorder
     that happened to import ``tbot.broker``/``tbot.engine`` would be one call
     away from placing or sizing an order, which this feature must never do."""
-    live_order_path = ("tbot.engine", "tbot.risk", "tbot.broker", "tbot.capital")
+    live_order_path = ("tbot.engine", "tbot.risk", "tbot.paper_trading.risk", "tbot.broker", "tbot.capital")
     offenders = [
         f"{MODULE_PATH.name}:{line} imports {module}"
         for module, line in _imports(MODULE_PATH)

@@ -159,8 +159,10 @@ def test_the_shadow_sidecar_pulled_the_trading_engine_into_its_process():
                        if m not in ("tbot", "tbot.compute")
                        and not any(m == p or m.startswith(p + ".") for p in allowed_prefixes))
     assert not offenders, f"the sidecar loaded trading modules: {offenders}"
-    for forbidden in ("tbot.engine", "tbot.app", "tbot.risk", "tbot.broker", "tbot.storage",
-                      "tbot.learning", "tbot.web"):
+    for forbidden in ("tbot.engine", "tbot.app", "tbot.risk", "tbot.paper_trading.risk", "tbot.broker", "tbot.storage",
+                      "tbot.paper_trading.storage",
+                      "tbot.learning", "tbot.paper_trading.learning", "tbot.web",
+                      "tbot.paper_trading.web"):
         assert not any(m == forbidden or m.startswith(forbidden + ".") for m in loaded), forbidden
 
 

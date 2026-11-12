@@ -83,11 +83,6 @@ from tbot.compute.freshmark import (
     shift_marks,
     uncorrected_note,
 )
-from tbot.compute.long_term import LONG_TERM, LongTermDirection
-from tbot.compute.long_term import contract_cost as long_term_contract_cost
-from tbot.compute.long_term import pick_contract as long_term_pick_contract
-from tbot.compute.long_term import profile_from_config as long_term_profile
-from tbot.compute.long_term import read_direction as long_term_read_direction
 from tbot.compute.macd_rsi import MACD_RSI_CONFIDENCE
 from tbot.compute.macd_rsi import STRATEGY as MACD_RSI
 from tbot.compute.macd_rsi import evaluate_bars as macd_rsi_evaluate
@@ -187,8 +182,6 @@ from tbot.engine import (
 from tbot.learning import shadow as shadow_loop
 from tbot.learning.drive_earn_back import maybe_run_nightly as _maybe_run_drive_earn_back
 from tbot.learning.earned import earned_confidence
-from tbot.learning.long_term_giveback_shadow import record_giveback_shadow_reading
-from tbot.learning.long_term_trend_shadow import record_trend_shadow_reading
 from tbot.learning.loop import LearningLoop
 from tbot.learning.model_proposed_books import active_books
 from tbot.learning.parameter_candidates import LongTermCandidateContext
@@ -219,6 +212,14 @@ from tbot.ops.instance_lock import LOCK_WAIT_S, acquire_for_process
 from tbot.ops.instance_lock import lock_dir_for as _lock_dir_for_impl
 from tbot.ops.notify import Notifier, build_notifier
 from tbot.ops.supervisor import Checkpoint, Restart, Supervisor, Watchdog
+from tbot.paper_trading.compute.long_term import LONG_TERM, LongTermDirection
+from tbot.paper_trading.compute.long_term import contract_cost as long_term_contract_cost
+from tbot.paper_trading.compute.long_term import pick_contract as long_term_pick_contract
+from tbot.paper_trading.compute.long_term import profile_from_config as long_term_profile
+from tbot.paper_trading.compute.long_term import read_direction as long_term_read_direction
+from tbot.paper_trading.learning.long_term_giveback_shadow import record_giveback_shadow_reading
+from tbot.paper_trading.learning.long_term_trend_shadow import record_trend_shadow_reading
+from tbot.paper_trading.storage.long_term_log import LongTermLog
 from tbot.research.lab import BOOKS, StrategyLab
 from tbot.research.macd_rsi_watcher import MacdRsiWatcher, watcher_allowed
 from tbot.research.trials import TrialRegistry
@@ -312,7 +313,6 @@ from tbot.storage.host_gap import (
     note_cycle_instant,
     record_host_gap,
 )
-from tbot.storage.long_term_log import LongTermLog
 from tbot.storage.macd_rsi_log import MacdRsiLog
 from tbot.storage.manual_close import find_closing_fill as find_manual_close_fill
 from tbot.storage.manual_close import (
@@ -2932,7 +2932,7 @@ class Application:
         ``_long_term_intents`` computes them for the REAL decision -- the direction from
         ``long_term``'s OWN read of the one-minute tape (:func:`_long_term_direction`), never
         the opening drive's reading (SEGREGATION Group B, 11 Nov 2026) -- including a second,
-        read-only call to :func:`tbot.compute.long_term.pick_contract` with the real
+        read-only call to :func:`tbot.paper_trading.compute.long_term.pick_contract` with the real
         (unmodified) config, solely to learn what the real cycle would have picked, never a
         second fetch and never anything that could itself place an order. Exit-side fields
         come from :meth:`tbot.engine.Engine.long_term_exit_snapshot`, the real inputs
@@ -7346,13 +7346,13 @@ def _long_term_direction(*, config: dict, bar_stage, venue_status,
     Until 11 Nov 2026 both read ``state.opening_drive`` -- the opening drive's own reading, a
     shadow strategy's belief -- and bought whatever it said. Now: the Webull bar book's FINAL
     one-minute series at the cycle's own clock (``at``), the shared market data every strategy
-    may read, handed to :func:`tbot.compute.long_term.read_direction`. Mode ``on`` only (the
+    may read, handed to :func:`tbot.paper_trading.compute.long_term.read_direction`. Mode ``on`` only (the
     mode the live bot runs): in ``shadow``/``off``, or with no stage, there is no direction and
     no other provider is asked -- the MACD/RSI rule's own precedent (``_macd_rsi_read``), and
     never two sources inside one decision (CLAUDE.md section 2). No request is made here:
     ``trading_series`` reads what ``_BarStage.refresh`` already fetched this cycle.
 
-    A decoupling, not a better signal: see ``tbot.compute.long_term``'s module docstring.
+    A decoupling, not a better signal: see ``tbot.paper_trading.compute.long_term``'s module docstring.
     """
     mode = getattr(bar_stage, "mode", "off") if bar_stage is not None else "off"
     if mode != "on":
@@ -7388,7 +7388,7 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
     ``rules.r16_operator_limits`` -- R17, R20 -- its own daily cap -- and every other live rule):
     no shortcut around the risk engine.
 
-    **PAPER EXPERIMENT, NOT A MEASURED EDGE.** See ``tbot.compute.long_term``'s module docstring:
+    **PAPER EXPERIMENT, NOT A MEASURED EDGE.** See ``tbot.paper_trading.compute.long_term``'s module docstring:
     every real variant tested lost money on 21 sessions, below the 30-session floor. Never
     raises: the caller wraps it and a failing stage is recorded.
     """
@@ -8270,9 +8270,13 @@ def _seed_profit_cooloff(engine, conn, *, now: dt.datetime) -> None:
     function existed, and says so. Never raises.
     """
     try:
+        from tbot.paper_trading.risk.long_term_exits import (
+            COOLOFF_AFTER_PROFIT as LT_COOLOFF_AFTER_PROFIT,
+        )
+        from tbot.paper_trading.risk.long_term_exits import (
+            COOLOFF_NEEDS_A_GAIN as LT_COOLOFF_NEEDS_A_GAIN,
+        )
         from tbot.risk.exits import COOLOFF_AFTER_PROFIT, COOLOFF_NEEDS_A_GAIN
-        from tbot.risk.long_term_exits import COOLOFF_AFTER_PROFIT as LT_COOLOFF_AFTER_PROFIT
-        from tbot.risk.long_term_exits import COOLOFF_NEEDS_A_GAIN as LT_COOLOFF_NEEDS_A_GAIN
         from tbot.storage.roundtrips import read_round_trips
 
         read = read_round_trips(conn)
@@ -11427,7 +11431,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     strategy_space_runtime = _build_strategy_space(config, daily_client=daily_client,
                                                    read_only=read_only)
     # LONG-TERM (27 Oct 2026): the dashboard's read-only reader (`/api/long_term`,
-    # `tbot.web.long_term_view.payload`) reads this and the live book; it writes nothing.
+    # `tbot.paper_trading.web.long_term_view.payload`) reads this and the live book; it writes nothing.
     dashboard.long_term_log = long_term_log_obj
 
     dashboard.regime_reader = get_regime

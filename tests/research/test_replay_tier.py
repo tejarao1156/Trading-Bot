@@ -758,7 +758,8 @@ def test_nothing_in_the_trading_path_imports_the_replay_tier():
     assert offenders == [], f"imported by the running system: {offenders}"
 
 
-FORBIDDEN = ("tbot.broker", "tbot.engine", "tbot.app", "tbot.loop", "tbot.web")
+FORBIDDEN = ("tbot.broker", "tbot.engine", "tbot.app", "tbot.loop", "tbot.web",
+             "tbot.paper_trading.web")
 ALLOWED_TBOT = (
     "tbot.compute.timeto",         # market_date
     "tbot.market_calendar",        # session_for: the exchange calendar, never a list

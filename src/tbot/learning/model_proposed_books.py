@@ -26,7 +26,7 @@ more entry in the tuple Strategy Lab grades alongside its 24 hand-authored books
 the SAME simulator, with ``lab_gates.NEVER_LOOSENED`` already proven (by
 ``tests/test_lab_gates_cannot_loosen_the_floor.py`` and friends) to block a book's own
 gate profile from touching the fill model, the fee schedule, R6, the live desk's own
-threshold/cap, or the sample floor. ``tbot.engine`` and ``tbot.compute.long_term`` do not
+threshold/cap, or the sample floor. ``tbot.engine`` and ``tbot.paper_trading.compute.long_term`` do not
 import this module, and ``tests/test_model_proposed_books_cannot_reach_the_live_desk.py``
 fails the build if that ever changes.
 

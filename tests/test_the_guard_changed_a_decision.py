@@ -112,7 +112,7 @@ def test_a_long_gap_removes_entries_for_the_held_down_cycles_and_nothing_else():
 
 
 # ------------------------------------------------------------------ 2. by AST
-DECISION_DIRS = ("risk", "broker", "compute")
+DECISION_DIRS = ("risk", "paper_trading/risk", "broker", "compute", "paper_trading/compute")
 NAMES = ("host_cadence", "host_gap", "CadenceSource", "CadenceMonitor", "WakeWatcher",
          "ops.cadence")
 

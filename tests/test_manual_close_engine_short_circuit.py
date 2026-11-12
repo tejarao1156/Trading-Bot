@@ -22,7 +22,7 @@ from tbot.data.chain import ChainSnapshot
 from tbot.engine import Engine
 from tbot.market_calendar import ET
 from tbot.ops.health import CapabilityLadder, SourceRegistry
-from tbot.risk import long_term_exits
+from tbot.paper_trading.risk import long_term_exits
 from tbot.risk.exits import ExitDecision, ExitReason, ExitRules
 from tbot.risk.order import Side
 from tbot.risk.portfolio import Portfolio
@@ -183,7 +183,7 @@ def test_a_manual_close_request_for_a_different_symbol_leaves_this_one_held():
 
 # ------------------------------------ the long_term dispatch branch (LONG-TERM, 27 Oct 2026)
 #
-# `_run_exits` routes a lot the long-term strategy opened to `tbot.risk.long_term_exits.decide`
+# `_run_exits` routes a lot the long-term strategy opened to `tbot.paper_trading.risk.long_term_exits.decide`
 # instead of `should_exit` (`Engine._is_long_term_lot`, read from the `long_term_lot` hook). A
 # manual-close request must pre-empt BOTH arms of that dispatch, not just the `should_exit` one
 # -- the mistake this exact section guards against: placing the short circuit only before the

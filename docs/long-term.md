@@ -19,7 +19,7 @@ Followed exactly, with two deviations, each stated where it happens in the code:
 - **B3.1's exact code snippet (`if (pos.meta or {}).get("strategy") == "long_term":`) is wrong.**
   `tbot.risk.portfolio.Position` has no `meta` field; it never has. The actual mechanism, used
   identically by `tbot.storage.macd_rsi_log.MacdRsiLog.lot_side`, is a separately-persisted log
-  keyed on `(occ_symbol, filled_at)` -- `tbot.storage.long_term_log.LongTermLog.lot_side`. The
+  keyed on `(occ_symbol, filled_at)` -- `tbot.paper_trading.storage.long_term_log.LongTermLog.lot_side`. The
   engine's dispatch reads that through a new injected hook (`Engine.long_term_lot`), the exact
   shape `macd_rsi_exit`/`macd_rsi_take_profit` already use ("the engine does not know a lot's
   origin; this hook does").
@@ -34,7 +34,7 @@ Followed exactly, with two deviations, each stated where it happens in the code:
   **Superseded 11 Nov 2026 (SEGREGATION Group B, `docs/SEGREGATION-PLAN-2026-11-11.md`):** that
   read let a shadow strategy's belief decide what the one real-order strategy bought. The
   direction is now `long_term`'s own read of the Webull one-minute tape
-  (`tbot.compute.long_term.read_direction`, called through `tbot.app._long_term_direction`):
+  (`tbot.paper_trading.compute.long_term.read_direction`, called through `tbot.app._long_term_direction`):
   the same rule the drive's read applied on paper that day (move from the official open, on
   closed bars, past 0.15%, 09:31-15:30 ET, the same money and live-mode gates), with constants
   `long_term` owns. A decoupling, not a better signal.
@@ -45,12 +45,16 @@ Followed exactly, with two deviations, each stated where it happens in the code:
 
 ## 3. Files
 
+long_term's own files live under `src/tbot/paper_trading/` since 12 Nov 2026
+(segregation Group F, `docs/SEGREGATION-PLAN-2026-11-11.md`, "The folder move"). Older
+entries elsewhere, CLAUDE.md included, still name the paths they had before.
+
 | file | purpose |
 |---|---|
-| `src/tbot/compute/long_term.py` | direction read, contract picker, config readers |
-| `src/tbot/risk/long_term_exits.py` | the isolated exit function (never `should_exit`) |
-| `src/tbot/storage/long_term_log.py` | durable state: fires taken, lots opened |
-| `src/tbot/web/long_term_view.py` | `/api/long_term` read-only page data |
+| `src/tbot/paper_trading/compute/long_term.py` | direction read, contract picker, config readers |
+| `src/tbot/paper_trading/risk/long_term_exits.py` | the isolated exit function (never `should_exit`) |
+| `src/tbot/paper_trading/storage/long_term_log.py` | durable state: fires taken, lots opened |
+| `src/tbot/paper_trading/web/long_term_view.py` | `/api/long_term` read-only page data |
 | `src/tbot/risk/rules.py` | R16 carve-out, new R20, `LONG_TERM` constant |
 | `src/tbot/risk/cost_gate.py` | `long_term=True` bypass of the ladder/tier minimum |
 | `src/tbot/risk/exits.py` | four new `ExitReason` members (purely additive) |
@@ -106,7 +110,7 @@ same precedent as MACD/RSI (18 Oct) and Friday-mode (19 Oct).
 ## 7. Direction source and no-backtest caveats
 
 Carried verbatim in the boot line, the dashboard panel's `paper_experiment` field and this
-document (`tbot.compute.long_term.PAPER_EXPERIMENT_LINE`):
+document (`tbot.paper_trading.compute.long_term.PAPER_EXPERIMENT_LINE`):
 
 > direction source: this strategy's own short-horizon read of the move from the official open
 > (the opening drive's rule, copied and decoupled 11 Nov 2026 -- not a better signal) --

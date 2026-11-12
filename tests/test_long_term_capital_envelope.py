@@ -1,7 +1,7 @@
 """B3 (28 Oct 2026): the operator's "we can have 2,000 dollars at place" envelope on the
 long-term strategy's own `long_term_capital_dollars`, enforced for the first time.
 
-Before this build the dial was read into `tbot.compute.long_term.LongTermProfile.
+Before this build the dial was read into `tbot.paper_trading.compute.long_term.LongTermProfile.
 capital_dollars` and never consulted by any rule. An independent verifier's run
 (`docs/audit/fix-INTEGRATION-FINAL-verify.md`, section 1, item B3) filled five $500 long-term
 lots -- $2,500 of open cost against a $2,000 dial -- with only R20's unrelated 5-fires-a-day cap,
@@ -26,11 +26,11 @@ from tbot.data.chain import ChainSnapshot
 from tbot.engine import Engine
 from tbot.market_calendar import ET
 from tbot.ops.health import CapabilityLadder, SourceRegistry
+from tbot.paper_trading.storage.long_term_log import LongTermLog
 from tbot.risk.exits import ExitRules
 from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.risk.portfolio import Portfolio
 from tbot.risk.rules import LONG_TERM, RULES, evaluate, r21_long_term_capital_envelope
-from tbot.storage.long_term_log import LongTermLog
 from tests.test_long_term_exit_isolation import bought
 from tests.test_risk_rules import account, ctx, quote
 

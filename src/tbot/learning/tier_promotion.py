@@ -89,7 +89,7 @@ STRATEGY_TAGS: dict[str, tuple[str, ...]] = {
     # The literal string each proposer stamps into `OrderIntent.meta["strategy"]` and
     # therefore into `shadow_prediction.signal` -- read directly from the source
     # (`compute.opening_drive.STRATEGY`, `compute.macd_rsi.STRATEGY`,
-    # `compute.long_term.LONG_TERM`, `strategy_space.live.STRATEGY`), not retyped from memory,
+    # `paper_trading.compute.long_term.LONG_TERM`, `strategy_space.live.STRATEGY`), not retyped from memory,
     # except that those four constants are not imported here: each is a one-word literal
     # identical to the dict key itself, and importing four whole proposer modules (one of
     # them, strategy_space, a multi-file package with backtest/evidence dependencies) just to

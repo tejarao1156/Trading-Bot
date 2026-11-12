@@ -9,7 +9,7 @@ when it said "up" and a put when it said "down". A change made to the drive for 
 (its trigger, its switch, its window, its chart gate, its re-fire rules) moved what `long_term`
 bought, with nobody deciding that.
 
-Now `long_term` reads its own direction (``tbot.compute.long_term.read_direction``) from the
+Now `long_term` reads its own direction (``tbot.paper_trading.compute.long_term.read_direction``) from the
 shared one-minute tape (the Webull bar book, the market data every strategy may read), at the
 cycle's own clock. These tests hand the orchestrator a drive reading that DISAGREES with the
 tape, and require the tape to win -- and require no order at all when the tape gives no
@@ -35,7 +35,7 @@ from tbot.data.chain import ChainSnapshot
 from tbot.engine import CycleResult
 from tbot.market_calendar import ET
 from tbot.ops.health import Level
-from tbot.storage.long_term_log import LongTermLog
+from tbot.paper_trading.storage.long_term_log import LongTermLog
 from tbot.web.api import DashboardState
 from tests.test_long_term_compute import one_minute_bars
 from tests.test_risk_rules import quote

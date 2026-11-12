@@ -13,7 +13,7 @@ import datetime as dt
 
 import pytest
 
-from tbot.learning.long_term_trend_shadow import (
+from tbot.paper_trading.learning.long_term_trend_shadow import (
     record_trend_shadow_reading,
     trend_shadow_rows,
 )

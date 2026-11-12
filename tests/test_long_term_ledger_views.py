@@ -9,7 +9,7 @@ them -- `long_term`'s own window onto its own rows, with nothing copied and noth
 How a fill is attributed, read from the live ledger on 11 Nov 2026, not assumed: an ENTRY
 order's `order_events.payload_json` carries `meta.strategy = "long_term"`; an EXIT order's
 carries no strategy at all, only `meta.exit` and `meta.reason`, and `long_term`'s own exit
-function (`tbot.risk.long_term_exits`) names every reason it sells for `long_term_*`. An exit
+function (`tbot.paper_trading.risk.long_term_exits`) names every reason it sells for `long_term_*`. An exit
 the post-mortem has already paired with a `long_term` entry is attributed through
 `trade_postmortem.exit_order_id` as well, so an exit sold for any other reason (a manual
 close) is still found once the post-mortem has run.
@@ -21,7 +21,7 @@ import re
 
 import pytest
 
-from tbot.risk.long_term_exits import LongTermExitReason
+from tbot.paper_trading.risk.long_term_exits import LongTermExitReason
 from tbot.storage.db import connect, migrate
 
 LEDGER_TABLES = ("fill", "order_events", "trade_postmortem", "position", "account_snapshot")

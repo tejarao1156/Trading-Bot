@@ -30,8 +30,8 @@ NEW_MODULE = "tbot.learning.model_proposed_nudges"
 
 # The real/paper order path -- mirrors every other "cannot reach the live desk" test here.
 LIVE_ORDER_PATH = (
-    "tbot.engine", "tbot.risk", "tbot.broker", "tbot.capital", "tbot.money",
-    "tbot.compute.long_term", "tbot.compute.decision", "tbot.compute.money_gate",
+    "tbot.engine", "tbot.risk", "tbot.paper_trading.risk", "tbot.broker", "tbot.capital", "tbot.money",
+    "tbot.paper_trading.compute.long_term", "tbot.compute.decision", "tbot.compute.money_gate",
     "tbot.compute.signal_desk", "tbot.compute.opening_drive", "tbot.compute.macd_rsi",
     "tbot.compute.contract_selection",  # the drive's contract pick, shared (11 Nov 2026)
 )
@@ -39,8 +39,8 @@ LIVE_ORDER_PATH = (
 # long_term's own order path specifically -- this module must never reach it by any
 # number of import hops, mirroring test_shadow_auto_promotion_cannot_reach_long_term.py.
 LONG_TERM_PATH = (
-    "tbot.compute.long_term", "tbot.risk.long_term_exits", "tbot.storage.long_term_log",
-    "tbot.web.long_term_view",
+    "tbot.paper_trading.compute.long_term", "tbot.paper_trading.risk.long_term_exits", "tbot.paper_trading.storage.long_term_log",
+    "tbot.paper_trading.web.long_term_view",
 )
 
 

@@ -31,11 +31,11 @@ from tbot.data.chain import ChainSnapshot
 from tbot.engine import Engine
 from tbot.market_calendar import ET
 from tbot.ops.health import CapabilityLadder, SourceRegistry
+from tbot.paper_trading.storage.long_term_log import LongTermLog
 from tbot.risk.exits import ExitRules
 from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.risk.portfolio import Portfolio
 from tbot.risk.rules import LONG_TERM
-from tbot.storage.long_term_log import LongTermLog
 from tests.test_risk_rules import quote
 
 OPEN = dt.datetime(2026, 9, 3, 11, 0, tzinfo=ET)   # before Q3 2026 deliveries/earnings

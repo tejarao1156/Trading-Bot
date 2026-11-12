@@ -23,8 +23,8 @@ NEW_MODULES = (
 )
 
 LIVE_ORDER_PATH = (
-    "tbot.engine", "tbot.risk", "tbot.broker", "tbot.capital", "tbot.money",
-    "tbot.compute.long_term", "tbot.compute.decision", "tbot.compute.money_gate",
+    "tbot.engine", "tbot.risk", "tbot.paper_trading.risk", "tbot.broker", "tbot.capital", "tbot.money",
+    "tbot.paper_trading.compute.long_term", "tbot.compute.decision", "tbot.compute.money_gate",
     "tbot.compute.signal_desk", "tbot.compute.opening_drive", "tbot.compute.macd_rsi",
     "tbot.strategy_space", "tbot.learning.parameter_tuner",
     "tbot.learning.parameter_candidates", "tbot.learning.shadow_auto_promotion",

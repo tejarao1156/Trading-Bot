@@ -324,8 +324,9 @@ def test_the_refusal_rule_waited_on_jev(tmp_path):
             imported.add(node.module)
     assert not imported & {"httpx", "requests", "socket", "sqlite3", "urllib", "asyncio",
                            "threading", "subprocess", "fcntl", "tbot.llm", "tbot.agents",
-                           "tbot.storage"}, sorted(imported)
-    assert not any(m.startswith(("tbot.llm", "tbot.agents", "tbot.storage")) for m in imported)
+                           "tbot.storage", "tbot.paper_trading.storage"}, sorted(imported)
+    assert not any(m.startswith(("tbot.llm", "tbot.agents", "tbot.storage",
+                                              "tbot.paper_trading.storage")) for m in imported)
 
 
 def test_the_refusal_rule_opened_a_database_or_a_file_it_does_not_own(tmp_path, monkeypatch):

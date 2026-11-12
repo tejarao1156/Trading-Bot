@@ -27,9 +27,9 @@ from tbot.data.chain import ChainSnapshot
 from tbot.engine import Engine
 from tbot.market_calendar import ET
 from tbot.ops.health import CapabilityLadder, SourceRegistry
+from tbot.paper_trading.storage.long_term_log import LongTermLog
 from tbot.risk.exits import ExitRules
 from tbot.risk.portfolio import Portfolio
-from tbot.storage.long_term_log import LongTermLog
 from tests.legacy_friday import LEGACY_FRIDAY
 from tests.test_risk_rules import quote
 
@@ -355,7 +355,7 @@ def test_a_lot_opened_before_process_started_at_still_produces_a_real_trend_verd
     bar history since ``opened_at``, never a running high-water mark this process itself must
     have observed first. ``process_started_at`` is set to THIS tick -- the worst case for the
     give-back shadow's own check -- and the trend shadow still produces a real verdict,
-    confirming the advantage :mod:`tbot.learning.long_term_trend_shadow`'s own module
+    confirming the advantage :mod:`tbot.paper_trading.learning.long_term_trend_shadow`'s own module
     docstring states, rather than assuming it."""
     occ = "TSLA261030C00400000"
     q = quote(occ_symbol=occ, expiry=dt.date(2026, 10, 30), strike=400.0,

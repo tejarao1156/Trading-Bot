@@ -361,7 +361,9 @@ def test_the_dashboard_cannot_settle_a_postmortem():
     import ast
     names = {"settle_postmortems", "_insert_row"}
     reads = set()
-    for path in sorted((INDEX.parent.parent).glob("*.py")):
+    web = INDEX.parent.parent
+    # ...and long_term's own page reader, moved under tbot.paper_trading.web (segregation F).
+    for path in sorted([*web.glob("*.py"), *(web.parent / "paper_trading" / "web").glob("*.py")]):
         text = path.read_text()
         assert not re.search(r"(INSERT|UPDATE|DELETE)\s+(INTO|FROM)?\s*trade_postmortem", text, re.I), path.name
         for node in ast.walk(ast.parse(text)):

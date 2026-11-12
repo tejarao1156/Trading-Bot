@@ -15,10 +15,10 @@ from tbot.data.chain import ChainSnapshot
 from tbot.engine import Engine
 from tbot.market_calendar import ET
 from tbot.ops.health import CapabilityLadder, SourceRegistry
-from tbot.risk import long_term_exits
+from tbot.paper_trading.risk import long_term_exits
+from tbot.paper_trading.storage.long_term_log import LongTermLog
 from tbot.risk.exits import ExitReason, ExitRules, should_exit
 from tbot.risk.portfolio import Portfolio
-from tbot.storage.long_term_log import LongTermLog
 from tests.legacy_friday import LEGACY_FRIDAY
 from tests.test_risk_rules import quote
 

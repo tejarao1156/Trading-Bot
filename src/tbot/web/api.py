@@ -44,7 +44,6 @@ from tbot.compute.decision import (
 from tbot.compute.flow import compute_flow, interval_flow
 from tbot.compute.freshmark import refusal_reason
 from tbot.compute.gex import compute_gex, gamma_profile, zero_gamma_level
-from tbot.compute.long_term import profile_from_config as long_term_profile_from_config
 from tbot.compute.polarity import direction_for_cluster
 from tbot.compute.timeto import market_date
 from tbot.compute.watchlist import MIN_SAMPLE, Trigger
@@ -91,6 +90,9 @@ from tbot.learning.postmortem import (
 from tbot.market_calendar import ET, age_at_least_s, market_seconds_between, session_for
 from tbot.ops import instance_lock
 from tbot.ops.health import SourceRegistry
+from tbot.paper_trading.compute.long_term import (
+    profile_from_config as long_term_profile_from_config,
+)
 from tbot.research.lab_heartbeat import sentence as lab_sentence
 from tbot.risk.cost_gate import cost_gate
 from tbot.risk.drawdown import CLEAR_COMMAND, float_state
@@ -9419,7 +9421,7 @@ def create_app(state: DashboardState) -> FastAPI:
         # as a crash of the whole positions list.
         manual_close_pending = _manual_close_pending_symbols(state)
         # F3 (28 Oct 2026): which lots are this strategy's own, read the SAME way
-        # `tbot.web.long_term_view.payload` already does -- `LongTermLog.lot_side`, never
+        # `tbot.paper_trading.web.long_term_view.payload` already does -- `LongTermLog.lot_side`, never
         # raising. `None` with no runtime wired (the strategy off, or a hand-built state),
         # exactly as `Engine._is_long_term_lot` defaults when its own hook is unwired.
         long_term_log = getattr(state, "long_term_log", None)
@@ -9514,7 +9516,7 @@ def create_app(state: DashboardState) -> FastAPI:
             # than branched around, so the ordinary path (every other lot, and every existing
             # test) stays byte for byte unchanged. Before this fix the page showed the shared
             # ladder's +50%/quick-profit/-25%/1-hour fields for a long-term lot -- numbers its
-            # own exit (`tbot.risk.long_term_exits.decide`) never reads at all (CLAUDE.md
+            # own exit (`tbot.paper_trading.risk.long_term_exits.decide`) never reads at all (CLAUDE.md
             # section 7: "stale data is always visibly stale" applies to the WRONG rule shown
             # as confidently as it does to a stale one).
             max_hold_days = None
@@ -12097,7 +12099,7 @@ def create_app(state: DashboardState) -> FastAPI:
         """The long-term strategy's page: open positions it holds and its closed-trade count.
 
         LONG-TERM (27 Oct 2026). The writer is the trading path's own ledger hook
-        (``tbot.app._note_long_term``, record only); this reads ``tbot.storage.long_term_log.
+        (``tbot.app._note_long_term``, record only); this reads ``tbot.paper_trading.storage.long_term_log.
         LongTermLog`` and the live book, nothing else. A statistic below 30 closed trades is
         INSUFFICIENT. Carries the paper-experiment line, the direction-source caveat (the
         opening drive's own short-horizon read, reused, unproven at this horizon) and the
@@ -12105,7 +12107,7 @@ def create_app(state: DashboardState) -> FastAPI:
         could act on (CLAUDE.md section 7).
         """
         try:
-            from tbot.web import long_term_view
+            from tbot.paper_trading.web import long_term_view
 
             return long_term_view.payload(
                 state.config, getattr(state, "long_term_log", None), state.portfolio,

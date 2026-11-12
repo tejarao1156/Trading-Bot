@@ -22,8 +22,8 @@ NEW_MODULE = "tbot.learning.model_proposed_books"
 # The real/paper order path. A module here reaching the new module would mean a
 # model-proposed book's values could influence an actual fill, not just a lab one.
 LIVE_ORDER_PATH = (
-    "tbot.engine", "tbot.risk", "tbot.broker", "tbot.capital", "tbot.money",
-    "tbot.compute.long_term", "tbot.compute.decision", "tbot.compute.money_gate",
+    "tbot.engine", "tbot.risk", "tbot.paper_trading.risk", "tbot.broker", "tbot.capital", "tbot.money",
+    "tbot.paper_trading.compute.long_term", "tbot.compute.decision", "tbot.compute.money_gate",
     "tbot.compute.signal_desk", "tbot.compute.opening_drive",
     "tbot.compute.contract_selection",  # the drive's contract pick, shared (11 Nov 2026)
 )

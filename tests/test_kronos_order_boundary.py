@@ -42,13 +42,13 @@ def test_a_kronos_forecast_sent_an_order():
     closure = tbot_closure(SRC / "tbot" / "research" / "kronos_watcher.py", SRC)
     assert "tbot.compute.kronos_forecast" in closure
     assert "tbot.storage.kronos_log" in closure
-    for forbidden in ("tbot.broker", "tbot.engine", "tbot.risk", "tbot.app"):
+    for forbidden in ("tbot.broker", "tbot.engine", "tbot.risk", "tbot.paper_trading.risk", "tbot.app"):
         assert not any(name == forbidden or name.startswith(forbidden + ".")
                        for name in closure), (forbidden, sorted(closure))
 
     # and the forecast module's own closure is equally clean on its own
     fc_closure = tbot_closure(SRC / "tbot" / "compute" / "kronos_forecast.py", SRC)
-    for forbidden in ("tbot.broker", "tbot.engine", "tbot.risk", "tbot.app"):
+    for forbidden in ("tbot.broker", "tbot.engine", "tbot.risk", "tbot.paper_trading.risk", "tbot.app"):
         assert not any(name == forbidden or name.startswith(forbidden + ".")
                        for name in fc_closure), (forbidden, sorted(fc_closure))
 

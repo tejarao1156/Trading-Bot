@@ -519,7 +519,7 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "macd_rsi_max_fires_per_day": (1, 15),
     # LONG-TERM (27 Oct 2026): the operator's long-term strategy on paper. Every numeric dial is
     # declared ONCE in `config.LONG_TERM_RANGES` and read by both doors (and by
-    # `compute.long_term._RANGES`, which a test holds equal). The fire count is a whole number,
+    # `paper_trading.compute.long_term._RANGES`, which a test holds equal). The fire count is a whole number,
     # as the drive's and MACD/RSI's are, from 1 to 10 (widened from 1-5 on 5 Nov 2026,
     # LONG-TERM-FIRES-10 -- see CLAUDE.md section 4); `long_term_enabled` is the switch (no
     # bound here, as `macd_rsi_enabled` has none).

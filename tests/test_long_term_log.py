@@ -2,7 +2,7 @@
 import datetime as dt
 
 from tbot.market_calendar import ET
-from tbot.storage.long_term_log import LongTermLog
+from tbot.paper_trading.storage.long_term_log import LongTermLog
 
 DAY = dt.date(2026, 10, 27)
 AT = dt.datetime(2026, 10, 27, 9, 45, tzinfo=ET)

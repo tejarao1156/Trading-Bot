@@ -10,7 +10,7 @@ submitted or discovered) calls :meth:`LongTermLog.note_entry` and :meth:`LongTer
 file missed (a crash between the fill and the write) is still known. **Reader / visible.**
 The long-term proposer (R20's own daily cap reads :meth:`fires_on`), the engine's exit dispatch
 (:meth:`lot_side`: ONLY a lot THIS strategy opened is routed to
-``tbot.risk.long_term_exits.decide`` instead of ``should_exit``) and the dashboard panel.
+``tbot.paper_trading.risk.long_term_exits.decide`` instead of ``should_exit``) and the dashboard panel.
 **Restart.** Everything is on disk and re-derivable from the ledger; an unreadable file counts as
 "already fired" (the same rule the drive and MACD/RSI logs use: reading damage as "no" costs a
 duplicate entry, reading it as "yes" costs one observation).
@@ -154,7 +154,7 @@ class LongTermLog:
     def lot_side(self, position: Any) -> str | None:
         """``"call"``/``"put"`` when EVERY lot of ``position`` was opened by this strategy, else
         ``None``. This is what the engine's exit dispatch reads to decide whether a position is
-        routed to ``tbot.risk.long_term_exits.decide`` instead of ``should_exit`` -- a position
+        routed to ``tbot.paper_trading.risk.long_term_exits.decide`` instead of ``should_exit`` -- a position
         with even one lot some other strategy opened is NOT read as this strategy's own, and
         takes the ordinary ``should_exit`` path.
 

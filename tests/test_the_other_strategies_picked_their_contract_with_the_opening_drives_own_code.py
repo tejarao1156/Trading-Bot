@@ -62,7 +62,7 @@ still work. ``BUDGET_SHARE_KEY`` and ``DEFAULT_BUDGET_SHARE`` were never in it; 
 reader (``research.entry_arms``) now reads them from the neutral module."""
 
 STRATEGIES = ("tbot.compute.opening_drive", "tbot.compute.macd_rsi", "tbot.compute.signal_desk",
-              "tbot.compute.long_term", "tbot.risk.long_term_exits", "tbot.strategy_space")
+              "tbot.paper_trading.compute.long_term", "tbot.paper_trading.risk.long_term_exits", "tbot.strategy_space")
 """Modules a strategy owns. The neutral module may import none of them."""
 
 CALLERS = ("strategy_space/live.py", "strategy_space/backtest.py", "app.py",

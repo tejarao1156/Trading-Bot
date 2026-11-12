@@ -43,8 +43,8 @@ __all__ = [
 LONG_TERM = "long_term"
 """The long-term strategy's own ``meta["strategy"]`` tag (LONG-TERM, 27 Oct 2026).
 
-A plain string literal, not an import of ``tbot.compute.long_term.LONG_TERM``, so this module
-stays free of any dependency on the compute package (``compute.long_term`` reads
+A plain string literal, not an import of ``tbot.paper_trading.compute.long_term.LONG_TERM``, so this module
+stays free of any dependency on the compute package (``paper_trading.compute.long_term`` reads
 ``config["max_spread_fraction"]``/``["min_open_interest"]`` directly rather than importing
 ``passes_liquidity`` from here, for exactly the same reason: no cycle either way).
 ``test_the_long_term_strategy_tag_is_the_same_string_everywhere`` holds the two equal.
@@ -1047,7 +1047,7 @@ def r21_long_term_capital_envelope(intent: OrderIntent, ctx: RuleContext) -> Ver
     """The operator's own capital envelope for the long-term strategy (B3, 28 Oct 2026):
     "we can have 2,000 dollars at place" (``long_term_capital_dollars``).
 
-    **The gap this closes.** The dial was read into ``tbot.compute.long_term.LongTermProfile.
+    **The gap this closes.** The dial was read into ``tbot.paper_trading.compute.long_term.LongTermProfile.
     capital_dollars`` the night the strategy shipped (27 Oct) and never consulted by any rule.
     An independent verifier's run (``docs/audit/fix-INTEGRATION-FINAL-verify.md``, B3) filled
     five $500 long-term lots -- $2,500 of open cost against a $2,000 dial -- with only R20's

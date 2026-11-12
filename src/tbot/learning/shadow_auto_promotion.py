@@ -47,7 +47,7 @@ their own 30, never a bespoke definition of "positive."
 **Why this module does not simply import and call ``parameter_candidates.candidate_verdict``
 itself, even though that function already exists and already does the right thing at a
 different floor.** ``tbot.learning.parameter_candidates`` imports
-``tbot.compute.long_term`` directly, at module level, to build long_term's own counterfactual
+``tbot.paper_trading.compute.long_term`` directly, at module level, to build long_term's own counterfactual
 candidate fire -- so importing that module at all, for ANY reason, pulls ``tbot.compute.
 long_term`` into this module's transitive import closure. That is precisely the property
 this module must never have (see "The long_term exclusion" below): a module that can write a
@@ -58,12 +58,12 @@ module reads ``strategy_parameter_candidate`` directly with the SAME query
 primitives (:func:`tbot.learning.shadow.independent_rows`,
 :func:`tbot.research.metrics.compute_metrics`, :func:`tbot.research.strategy.eliminate`)
 ``candidate_verdict`` itself is built from -- confirmed, by reading each one's own imports,
-to be clean of ``tbot.compute.long_term`` (and of the live/paper order path generally):
+to be clean of ``tbot.paper_trading.compute.long_term`` (and of the live/paper order path generally):
 :mod:`tbot.learning.shadow`, :mod:`tbot.learning.tier_promotion`,
 :mod:`tbot.learning.parameter_tuner`, :mod:`tbot.research.metrics`,
 :mod:`tbot.research.strategy` and :mod:`tbot.storage.config_sync` all reach no module under
-``tbot.compute.long_term``, ``tbot.risk.long_term_exits``, ``tbot.storage.long_term_log`` or
-``tbot.web.long_term_view`` -- checked with the exact transitive-closure walk
+``tbot.paper_trading.compute.long_term``, ``tbot.paper_trading.risk.long_term_exits``, ``tbot.paper_trading.storage.long_term_log`` or
+``tbot.paper_trading.web.long_term_view`` -- checked with the exact transitive-closure walk
 ``tests/test_shadow_auto_promotion_cannot_reach_long_term.py`` runs, not merely asserted here.
 This is duplication of about twenty lines of query/grading glue, deliberately, over the
 alternative of an import that would make a structural guarantee this module exists to provide
@@ -71,15 +71,15 @@ impossible to state truthfully.
 
 **The long_term exclusion, three ways, none of them alone.** (1) :data:`SHADOW_STRATEGIES`
 is computed as ``frozenset(tier_promotion.TUNABLE_KEYS) - {"long_term"}`` -- the literal
-string, never an imported constant from ``tbot.compute.long_term`` (the same choice
+string, never an imported constant from ``tbot.paper_trading.compute.long_term`` (the same choice
 ``tier_promotion.STRATEGY_TAGS``'s own docstring makes, for the same reason: importing a
 whole proposer module just to re-read a one-word string this module already names is the
 heavier, not the safer, choice), so the loop in :func:`evaluate_candidates` never once
 considers ``long_term``. (2) A runtime assertion immediately before any settings write,
 checking the exact strategy name, so a future edit that widened the loop by mistake fails
 loudly rather than quietly writing a long_term key. (3) This module's own source -- not just
-its claim about itself -- never imports anything under ``tbot.compute.long_term``,
-``tbot.risk.long_term_exits``, ``tbot.storage.long_term_log`` or ``tbot.web.long_term_view``,
+its claim about itself -- never imports anything under ``tbot.paper_trading.compute.long_term``,
+``tbot.paper_trading.risk.long_term_exits``, ``tbot.paper_trading.storage.long_term_log`` or ``tbot.paper_trading.web.long_term_view``,
 directly or transitively, enforced by
 ``tests/test_shadow_auto_promotion_cannot_reach_long_term.py``, mirroring the AST-based
 import-closure pattern ``tests/test_parameter_tuner_cannot_reach_the_live_desk.py`` and
@@ -154,7 +154,7 @@ meant to prevent, just reached through a shared setting instead of a strategy na
 
 `opening_drive_move_threshold` is `opening_drive`'s own tunable key (`tier_promotion.
 TUNABLE_KEYS["opening_drive"]`), legitimately eligible for shadow auto-promotion on its own
-terms -- but `tbot.compute.long_term.direction_from_drive` reads `opening_drive`'s own
+terms -- but `tbot.paper_trading.compute.long_term.direction_from_drive` reads `opening_drive`'s own
 `DriveReading.direction`, and `tbot.compute.opening_drive.read_drive` returns direction
 `"none"` whenever the day's move is under THIS threshold. Raising it from, say, 0.15% to
 0.30% silently turns off every day `long_term` would otherwise have had a direction to buy
@@ -175,7 +175,7 @@ in `long_term`'s own decision code, read directly, not assumed from a name.
 
 **Update, SEGREGATION Group B (11 Nov 2026).** The coupling described above is cut:
 `direction_from_drive` is deleted, and `long_term` now reads its own direction
-(`tbot.compute.long_term.read_direction`) with its own frozen copy of this threshold
+(`tbot.paper_trading.compute.long_term.read_direction`) with its own frozen copy of this threshold
 (`DIRECTION_MOVE_THRESHOLD`, 0.0015), so a change to `opening_drive_move_threshold` no longer
 moves what `long_term` buys. The key is deliberately LEFT in this set: removing it would let
 this mechanism start auto-applying the drive's trigger, a change to shadow learning's own
@@ -187,7 +187,7 @@ SHADOW_STRATEGIES: frozenset[str] = frozenset(tier_promotion.TUNABLE_KEYS) - {"l
 `strategy_space` -- every `tier_promotion.TUNABLE_KEYS` strategy EXCEPT `long_term`, which
 places real paper orders and whose own promotion is a separate, not-yet-built, human-
 approved mechanism. The literal string `"long_term"`, never an import from
-`tbot.compute.long_term` -- see the module docstring's "long_term exclusion" section for why
+`tbot.paper_trading.compute.long_term` -- see the module docstring's "long_term exclusion" section for why
 an import of that module anywhere in this file is exactly the property this module must not
 have."""
 
@@ -265,7 +265,7 @@ def _mark_nightly_run(data_dir: str | Path, day: dt.date) -> None:
 # Deliberately NOT `tbot.learning.parameter_candidates.candidate_verdict`: see the module
 # docstring's "Why this module does not simply import..." section. This re-implements the
 # same query and the same grading pipeline, at a different floor, over modules confirmed
-# clean of `tbot.compute.long_term`.
+# clean of `tbot.paper_trading.compute.long_term`.
 
 class _GradingRow:
     """Minimal, duck-typed stand-in for `tbot.learning.shadow.independent_rows`'s own

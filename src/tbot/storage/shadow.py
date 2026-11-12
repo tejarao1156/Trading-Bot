@@ -89,7 +89,7 @@ __all__ = [
 # that decides, never a second copy of the rule.
 
 LONG_TERM_SIGNAL = "long_term"
-"""``tbot.compute.long_term.LONG_TERM``, spelled here rather than imported: importing the live
+"""``tbot.paper_trading.compute.long_term.LONG_TERM``, spelled here rather than imported: importing the live
 proposer would put it into the import closure of every shadow-learning module that reads this
 storage, which ``tests/test_shadow_auto_promotion_cannot_reach_long_term.py`` forbids.
 ``tests/test_long_term_prediction_readers.py`` holds the two equal."""

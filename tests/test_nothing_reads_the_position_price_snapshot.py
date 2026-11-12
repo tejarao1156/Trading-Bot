@@ -60,7 +60,9 @@ def test_the_risk_layer_never_mentions_the_table_at_all():
     """Stricter than an import check: catches even a raw SQL string snuck into a risk module
     without importing the writer. Zero mentions, not just zero reads."""
     hits = []
-    for path in sorted((SRC / "risk").rglob("*.py")):
+    # ...and long_term's own exit module, moved under paper_trading/risk (segregation F).
+    for path in sorted([*(SRC / "risk").rglob("*.py"),
+                        *(SRC / "paper_trading" / "risk").rglob("*.py")]):
         if TABLE in path.read_text():
             hits.append(str(path.relative_to(SRC)))
     assert not hits, f"the risk layer mentions {TABLE}: {hits}"
@@ -106,6 +108,7 @@ def test_the_dashboard_never_mentions_the_table():
     the dashboard is read-only on the venue side, and it must stay just as uninvolved here --
     zero mentions, not merely zero SELECTs, so a future "helpful" dashboard field cannot be
     added without this test naming it first."""
-    hits = [str(p.relative_to(SRC)) for p in sorted((SRC / "web").rglob("*.py"))
-            if TABLE in p.read_text()]
+    # ...and long_term's own page reader, moved under paper_trading/web (segregation F).
+    web = [*(SRC / "web").rglob("*.py"), *(SRC / "paper_trading" / "web").rglob("*.py")]
+    hits = [str(p.relative_to(SRC)) for p in sorted(web) if TABLE in p.read_text()]
     assert not hits, f"the dashboard/web layer mentions {TABLE}: {hits}"

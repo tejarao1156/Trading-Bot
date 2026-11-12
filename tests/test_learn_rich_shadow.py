@@ -208,7 +208,9 @@ def test_a_lifted_candidate_was_recorded_as_an_order_the_bot_placed(conn):
             "the refusing rule is spelled like a risk rule's code")
         assert r.resolved is False and r.resolution is None and r.exit_price is None
     # nothing in the risk package can emit the name
-    risk_text = "\n".join(p.read_text() for p in (SRC / "risk").rglob("*.py"))
+    # ...and long_term's own exit module, moved under paper_trading/risk (segregation F).
+    risk_text = "\n".join(p.read_text() for p in [*(SRC / "risk").rglob("*.py"),
+                                                  *(SRC / "paper_trading" / "risk").rglob("*.py")])
     assert "RICH_SKIP" not in risk_text
 
 
@@ -831,12 +833,13 @@ def test_a_new_reader_of_shadow_prediction_decided_nothing_about_the_lifted_rows
     # boundary -- graded_by_signal's own start/end are Eastern market DATES, coarser than the
     # instant a version bump may land on, so the precise filter has to sit beside
     # load_shadow_predictions directly, the same reason shadow.py itself is exempt.
-    for p in (SRC / "learning").rglob("*.py"):
+    # ...and long_term's own learning modules, moved under paper_trading/learning (segregation F).
+    for p in [*(SRC / "learning").rglob("*.py"), *(SRC / "paper_trading" / "learning").rglob("*.py")]:
         if p.name in ("shadow.py", "tier_promotion.py"):
             continue
         assert "shadow_prediction" not in p.read_text(), p
         assert "load_shadow_predictions" not in p.read_text(), p
-    for pkg in ("compute", "risk"):
+    for pkg in ("compute", "paper_trading/compute", "risk", "paper_trading/risk"):
         for p in (SRC / pkg).rglob("*.py"):
             text = p.read_text()
             assert "shadow_prediction" not in text and "graded_by_signal" not in text, p

@@ -1,7 +1,7 @@
 """The long_term give-back SHADOW must never reach a real order or a real settings write
 (CLAUDE.md section 3/4, LONG-TERM-GIVEBACK-SHADOW, 10 Nov 2026).
 
-``tbot.learning.long_term_giveback_shadow`` only ever persists a ``GivebackReading`` that
+``tbot.paper_trading.learning.long_term_giveback_shadow`` only ever persists a ``GivebackReading`` that
 ``Engine._giveback_reading`` already computed for a decision already made -- it must never
 be able to place, modify, or cancel an order, and must never write any settings row that
 could change a real decision later. Structural, in the pattern of
@@ -17,14 +17,14 @@ import re
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "tbot"
-MODULE_PATH = SRC / "learning" / "long_term_giveback_shadow.py"
-NEW_MODULE = "tbot.learning.long_term_giveback_shadow"
+MODULE_PATH = SRC / "paper_trading" / "learning" / "long_term_giveback_shadow.py"
+NEW_MODULE = "tbot.paper_trading.learning.long_term_giveback_shadow"
 
 # Anything that could place, modify, or cancel a real order, or change a live settings row.
 LIVE_ORDER_OR_SETTINGS_PATH = (
     "tbot.broker", "tbot.capital", "tbot.money", "tbot.storage.config_sync",
     "tbot.storage.config_table", "tbot.risk.order", "tbot.risk.rules",
-    "tbot.compute.long_term", "tbot.risk.long_term_exits", "tbot.compute.decision",
+    "tbot.paper_trading.compute.long_term", "tbot.paper_trading.risk.long_term_exits", "tbot.compute.decision",
     "tbot.compute.money_gate", "tbot.compute.opening_drive", "tbot.compute.macd_rsi",
     "tbot.compute.signal_desk", "tbot.engine",
     "tbot.compute.contract_selection",  # the drive's contract pick, shared (11 Nov 2026)
@@ -108,6 +108,6 @@ def test_nothing_under_long_terms_own_order_path_imports_this_module_back():
     """The reverse direction: a shadow recorder is harmless only while nothing real reads
     it back into a decision. Mirrors the forward check, run the other way."""
     graph = _graph()
-    for start in ("tbot.compute.long_term", "tbot.risk.long_term_exits", "tbot.engine"):
+    for start in ("tbot.paper_trading.compute.long_term", "tbot.paper_trading.risk.long_term_exits", "tbot.engine"):
         path = _reaches(graph, start, (NEW_MODULE,))
         assert not path, f"{start} reaches {NEW_MODULE} via: {' -> '.join(path)}"

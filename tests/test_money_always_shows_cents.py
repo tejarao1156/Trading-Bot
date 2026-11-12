@@ -68,7 +68,8 @@ def test_money_always_shows_cents():
 
     # Lint 2, the server: no dollar amount in an f-string is formatted to 0 dp.
     offenders = []
-    for path in sorted(WEB.glob("*.py")):
+    # ...and long_term's own page reader, moved under tbot.paper_trading.web (segregation F).
+    for path in sorted([*WEB.glob("*.py"), *(WEB.parent / "paper_trading" / "web").glob("*.py")]):
         tree = ast.parse(path.read_text())
         for node in ast.walk(tree):
             if not isinstance(node, ast.JoinedStr):

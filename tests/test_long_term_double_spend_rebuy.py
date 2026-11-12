@@ -4,7 +4,7 @@ picker must not nominate a contract the book already holds or one on a cool-off.
 ``docs/audit/fix-INTEGRATION-FINAL-verify.md``'s F4: ``LongTermExitReason.TARGET`` was not a
 member of ``tbot.risk.exits.COOLOFF_AFTER_PROFIT`` or ``GAIN_REASONS`` (``TARGET in
 COOLOFF_AFTER_PROFIT`` is ``True``; ``LongTermExitReason.TARGET in COOLOFF_AFTER_PROFIT`` was
-``False``), and the picker (``tbot.compute.long_term.pick_contract``) had no ``held``/
+``False``), and the picker (``tbot.paper_trading.compute.long_term.pick_contract``) had no ``held``/
 ``cooled_off`` parameters at all -- so after a +15% sale, the next cycle's candidate could be
 the SAME contract, bought back at the ask having just paid the spread to sell it. Bounded by
 R20's 2-a-day cap, which is why the validator rated it non-blocking, but still a real gap.
@@ -13,16 +13,16 @@ import datetime as dt
 
 import tbot.engine as engine_mod
 from tbot.broker.simulator import SimulatedBroker
-from tbot.compute.long_term import LongTermProfile, pick_contract
 from tbot.config import load_config
 from tbot.data.chain import ChainSnapshot
 from tbot.engine import Engine
 from tbot.market_calendar import ET
 from tbot.ops.health import CapabilityLadder, SourceRegistry
+from tbot.paper_trading.compute.long_term import LongTermProfile, pick_contract
+from tbot.paper_trading.risk.long_term_exits import LongTermExitReason
+from tbot.paper_trading.storage.long_term_log import LongTermLog
 from tbot.risk.exits import ExitRules
-from tbot.risk.long_term_exits import LongTermExitReason
 from tbot.risk.portfolio import Portfolio
-from tbot.storage.long_term_log import LongTermLog
 from tests.legacy_friday import LEGACY_FRIDAY
 from tests.test_risk_rules import quote
 
