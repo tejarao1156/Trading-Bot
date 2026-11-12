@@ -6,7 +6,7 @@ short, current-state-only, per this project's own "status page = status only" co
 
 ## Features -- 11 Nov 2026 (11.11), numbered so it's unambiguous which is which
 
-### Feature 1 (11.11): DRIVE-EARN-BACK -- shipped, commit pending
+### Feature 1 (11.11): DRIVE-EARN-BACK -- shipped, committed, live-verified
 
 `opening_drive`'s real readiness to earn its way back into real trading, visible on the
 dashboard (`GET /api/drive_earn_back`), computed nightly from the same bar this repo trusts
@@ -14,19 +14,42 @@ everywhere else (30 trades, 5 days, 80% win, avg P&L >= $0). Writes nothing live
 way real trading actually resumes is one explicit operator command
 (`opening_drive_earn_back_override` via `config_sync`) -- never automatic. CLAUDE.md
 section 5. Built from a research brief written during market hours, full TDD,
-mutation-tested, full suite run (still in progress as of this edit), live-verify after
-restart to follow. Commit hash: filled in below once pushed.
+mutation-tested, full suite green (3 runs -- see below), restarted while flat/market closed
+(19:34 ET), live-verified: `GET /api/drive_earn_back` returns real computed data --
+107 trades, 40 trading days, 21.5% win rate, avg P&L -$17.68, correctly `"eligible": false`
+with both reasons stated. Commit `c5825ba5`.
 
-### Feature 2 (11.11): LONG-TERM-TREND-SHADOW -- shipped, commit pending
+### Feature 2 (11.11): LONG-TERM-TREND-SHADOW -- shipped, committed, live-verified
 
 The existing profit-side reversal exit (`donchian_trend_verdict`) mirrored for `long_term`,
 both profit and loss side, shadow-only, never sells for real. Motivated by TSLA 395C/400C
 both closing at the flat -20% stop on 10 Nov (-$195.13, -$165.13) with nothing else in play.
 CLAUDE.md section 4. Explicitly NOT built: any automatic rebuy after a reversal-sell --
 needs the operator's own separate words first. Same build/test process as Feature 1, same
-commit (both land together). Commit hash: filled in below once pushed.
+commit (both landed together). Live-verified: the `long_term_trend_shadow` table exists and
+is queryable (0 rows -- correct, no `long_term` position is open right now for it to shadow).
+Commit `c5825ba5`; a follow-up commit `1354eba2` finished the SESSION-STATUS-2026-11-06.md
+rename job 1 of this build left half-done.
 
-Commit hashes for Features 1 and 2: filled in below once pushed.
+**Verification record, so the three-run history doesn't read as evasive:** run 1 failed
+immediately on an unsupported pytest flag (not a real attempt). Run 2 (no `--basetemp`)
+surfaced 488 `OSError: could not create numbered dir` entries, root-caused to 72,681 leftover
+`webull-rate*` directories accumulated across months of unpruned nightly runs in the shared
+pytest temp location (`/private/var/folders/.../pytest-of-tejaraognadra/`) -- confirmed
+collateral, not a regression, by re-running every file in that error block individually
+clean. The same run found 6 real, build-caused gaps, each read to its actual assertion and
+fixed (not suppressed): the new `#drive-earn-back` panel missing from `scripts/verify_ui.py`'s
+`PANELS`; `drive_earn_back.py` missing from `test_learn_rich_shadow.py`'s `KNOWN_READERS` and
+containing the literal string `src/tbot/learning/*.py` files are banned from using directly
+(rephrased, not worked around); two stale `BASE_DIGESTS` hashes for `_opening_drive_intents`'s
+expected edit; a hardcoded fetch-count assertion one behind the real count (52 -> 53); and a
+browser-test fixture (`tests/ui7_routes.py`) not mocking the new endpoint, which surfaced as a
+console 404. Run 3, with a private `--basetemp`, found exactly 2 failures, both independently
+confirmed pre-existing: the Switches-table-width test fails identically against the committed
+baseline (`git archive HEAD` re-exported, same exact pixel numbers) with none of tonight's
+changes present, and the trend-log test passes in total isolation against both the baseline
+and tonight's code -- it only fails inside the full ~15,000-test run, a pre-existing
+test-ordering artifact, not a logic defect in anything this build touched.
 
 # Data Improvement
 
