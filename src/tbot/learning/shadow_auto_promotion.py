@@ -171,7 +171,16 @@ features` rows existed before tonight's v13 fix). It will stop being dormant the
 exactly why this is fixed now rather than left for "when it becomes a real problem".
 
 Any key added here in the future needs the same kind of proof this one got: a real coupling
-in `long_term`'s own decision code, read directly, not assumed from a name."""
+in `long_term`'s own decision code, read directly, not assumed from a name.
+
+**Update, SEGREGATION Group B (11 Nov 2026).** The coupling described above is cut:
+`direction_from_drive` is deleted, and `long_term` now reads its own direction
+(`tbot.compute.long_term.read_direction`) with its own frozen copy of this threshold
+(`DIRECTION_MOVE_THRESHOLD`, 0.0015), so a change to `opening_drive_move_threshold` no longer
+moves what `long_term` buys. The key is deliberately LEFT in this set: removing it would let
+this mechanism start auto-applying the drive's trigger, a change to shadow learning's own
+behaviour that is the operator's decision, not part of a decoupling fix. Keeping it excluded
+is the conservative state; nothing about `long_term` depends on it any more."""
 
 SHADOW_STRATEGIES: frozenset[str] = frozenset(tier_promotion.TUNABLE_KEYS) - {"long_term"}
 """Every strategy this mechanism may ever touch: `opening_drive`, `macd_rsi`,

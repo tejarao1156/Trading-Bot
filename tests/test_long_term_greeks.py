@@ -10,7 +10,6 @@ mutation-test it by deleting the ``"greeks"`` key from `_long_term_intents`'s ow
 and confirming this fails.
 """
 import datetime as dt
-from types import SimpleNamespace
 
 from tbot.app import _long_term_intents
 from tbot.config import load_config
@@ -19,6 +18,7 @@ from tbot.engine import CycleResult
 from tbot.ops.health import Level
 from tbot.storage.long_term_log import LongTermLog
 from tbot.web.api import DashboardState
+from tests.test_long_term_bought_whatever_direction_the_opening_drive_read import tape
 from tests.test_risk_rules import quote
 
 ASOF = dt.date(2026, 9, 8)
@@ -30,12 +30,16 @@ def _snapshot(*quotes) -> ChainSnapshot:
                          quotes=list(quotes))
 
 
-def _state(direction: str = "up") -> DashboardState:
-    state = DashboardState()
-    # `direction_from_drive` (tbot.compute.long_term) reads ONLY `.direction` off whatever
-    # `state.opening_drive` holds -- any object with that one attribute is enough.
-    state.opening_drive = SimpleNamespace(direction=direction)
-    return state
+def _state() -> DashboardState:
+    # SEGREGATION Group B (11 Nov 2026): `long_term` no longer reads `state.opening_drive`; its
+    # direction comes from its own read of the one-minute tape (`_up_tape` below).
+    return DashboardState()
+
+
+def _up_tape():
+    """A one-minute tape from 09:30 ET to the bar that closed at ``AT`` (11:30 ET), its newest
+    close +0.5% from the official open: `long_term`'s own read says "up"."""
+    return tape(ASOF, AT, 402.0)
 
 
 def test_long_term_intents_carries_real_greeks_in_its_own_trade_meta():
@@ -47,7 +51,7 @@ def test_long_term_intents_carries_real_greeks_in_its_own_trade_meta():
     result = CycleResult(at=AT, level=Level.L4_FULL, market_open=True)
 
     intents = _long_term_intents(snapshot, result, config=config, state=_state(),
-                                 log=LongTermLog(path=None), asof=ASOF)
+                                 log=LongTermLog(path=None), asof=ASOF, bar_stage=_up_tape())
 
     assert len(intents) == 1, result.errors
     greeks = intents[0].meta.get("greeks")
@@ -69,7 +73,7 @@ def test_long_term_intents_writes_none_not_a_placeholder_zero_for_an_unsolved_gr
     result = CycleResult(at=AT, level=Level.L4_FULL, market_open=True)
 
     intents = _long_term_intents(snapshot, result, config=config, state=_state(),
-                                 log=LongTermLog(path=None), asof=ASOF)
+                                 log=LongTermLog(path=None), asof=ASOF, bar_stage=_up_tape())
 
     assert len(intents) == 1, result.errors
     greeks = intents[0].meta["greeks"]

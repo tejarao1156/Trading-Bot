@@ -29,10 +29,15 @@ Followed exactly, with two deviations, each stated where it happens in the code:
   bypassed and the strategy's OWN stated target stands alone, the same shape of exception a
   spread already has. Without it, the shared ladder/tier minimum would gate a $1,000 long-term
   contract on an unrelated $12-$40 number its own exit never sells at.
-- Direction is read off `state.opening_drive` (the SAME `DriveReading` the opening drive's own
-  proposer already computed this cycle), not by calling `read_drive(...)` a second time. This
-  is a stricter reading of B2.1's "touches only `.direction`" requirement, not a looser one: it
-  makes the coupling guard trivially true by construction, and costs nothing new.
+- ~~Direction is read off `state.opening_drive` (the SAME `DriveReading` the opening drive's own
+  proposer already computed this cycle), not by calling `read_drive(...)` a second time.~~
+  **Superseded 11 Nov 2026 (SEGREGATION Group B, `docs/SEGREGATION-PLAN-2026-11-11.md`):** that
+  read let a shadow strategy's belief decide what the one real-order strategy bought. The
+  direction is now `long_term`'s own read of the Webull one-minute tape
+  (`tbot.compute.long_term.read_direction`, called through `tbot.app._long_term_direction`):
+  the same rule the drive's read applied on paper that day (move from the official open, on
+  closed bars, past 0.15%, 09:31-15:30 ET, the same money and live-mode gates), with constants
+  `long_term` owns. A decoupling, not a better signal.
 - `long_term_budget`'s `float_in_force` plumbing (Friday-mode's capital-ledger deposit) is NOT
   wired into the long-term picker's sizing. The real safety backstop -- R2/R15/R7 on the live,
   recomputed book -- does not depend on it; this is a sizing refinement left for a later pass,
@@ -103,9 +108,11 @@ same precedent as MACD/RSI (18 Oct) and Friday-mode (19 Oct).
 Carried verbatim in the boot line, the dashboard panel's `paper_experiment` field and this
 document (`tbot.compute.long_term.PAPER_EXPERIMENT_LINE`):
 
-> direction source: the opening drive's own short-horizon read, reused -- UNPROVEN at this
-> (multi-week) horizon; nothing in this repository has ever been graded that far out; a
-> dedicated test (5-day momentum vs the next 10-20 days, n=100-167) found a clean null.
+> direction source: this strategy's own short-horizon read of the move from the official open
+> (the opening drive's rule, copied and decoupled 11 Nov 2026 -- not a better signal) --
+> UNPROVEN at this (multi-week) horizon; nothing in this repository has ever been graded that
+> far out; a dedicated test (5-day momentum vs the next 10-20 days, n=100-167) found a clean
+> null.
 
 > no real backtest of this strategy's multi-week option-hold economics (decay, spread erosion
 > over weeks) is possible from data on this machine; performance can only be measured going

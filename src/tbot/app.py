@@ -83,11 +83,11 @@ from tbot.compute.freshmark import (
     shift_marks,
     uncorrected_note,
 )
-from tbot.compute.long_term import LONG_TERM
+from tbot.compute.long_term import LONG_TERM, LongTermDirection
 from tbot.compute.long_term import contract_cost as long_term_contract_cost
-from tbot.compute.long_term import direction_from_drive as long_term_direction
 from tbot.compute.long_term import pick_contract as long_term_pick_contract
 from tbot.compute.long_term import profile_from_config as long_term_profile
+from tbot.compute.long_term import read_direction as long_term_read_direction
 from tbot.compute.macd_rsi import MACD_RSI_CONFIDENCE
 from tbot.compute.macd_rsi import STRATEGY as MACD_RSI
 from tbot.compute.macd_rsi import evaluate_bars as macd_rsi_evaluate
@@ -2929,7 +2929,9 @@ class Application:
 
         Entry-side fields (``snapshot``/``direction``/``held``/``cooled_off``/
         ``real_entry_occ_symbol``) are computed fresh here, the same way
-        ``_long_term_intents`` computes them for the REAL decision -- including a second,
+        ``_long_term_intents`` computes them for the REAL decision -- the direction from
+        ``long_term``'s OWN read of the one-minute tape (:func:`_long_term_direction`), never
+        the opening drive's reading (SEGREGATION Group B, 11 Nov 2026) -- including a second,
         read-only call to :func:`tbot.compute.long_term.pick_contract` with the real
         (unmodified) config, solely to learn what the real cycle would have picked, never a
         second fetch and never anything that could itself place an order. Exit-side fields
@@ -2946,7 +2948,9 @@ class Application:
         if snapshot is None:
             return None
         asof = market_date(now)
-        direction = long_term_direction(getattr(self.dashboard, "opening_drive", None))
+        direction = _long_term_direction(
+            config=self.config, bar_stage=self.bar_stage,
+            venue_status=getattr(self.dashboard, "venue_status", None), at=now).direction
         held = held_contracts(getattr(self.dashboard, "portfolio", None))
         cooled = dict(getattr(result, "cooled_off", None) or {})
         real_entry_occ_symbol = None
@@ -7333,19 +7337,51 @@ def _macd_rsi_intents(
     return [intent]
 
 
+def _long_term_direction(*, config: dict, bar_stage, venue_status,
+                         at: dt.datetime) -> LongTermDirection:
+    """``long_term``'s OWN direction this cycle (SEGREGATION Group B, 11 Nov 2026), for both of
+    its readers: the real proposer (:func:`_long_term_intents`) and the parameter-candidate
+    context (``Application._build_long_term_candidate_context``), so the two cannot drift.
+
+    Until 11 Nov 2026 both read ``state.opening_drive`` -- the opening drive's own reading, a
+    shadow strategy's belief -- and bought whatever it said. Now: the Webull bar book's FINAL
+    one-minute series at the cycle's own clock (``at``), the shared market data every strategy
+    may read, handed to :func:`tbot.compute.long_term.read_direction`. Mode ``on`` only (the
+    mode the live bot runs): in ``shadow``/``off``, or with no stage, there is no direction and
+    no other provider is asked -- the MACD/RSI rule's own precedent (``_macd_rsi_read``), and
+    never two sources inside one decision (CLAUDE.md section 2). No request is made here:
+    ``trading_series`` reads what ``_BarStage.refresh`` already fetched this cycle.
+
+    A decoupling, not a better signal: see ``tbot.compute.long_term``'s module docstring.
+    """
+    mode = getattr(bar_stage, "mode", "off") if bar_stage is not None else "off"
+    if mode != "on":
+        return LongTermDirection(
+            direction=None, move=None,
+            why=(f"the Webull bar book is {mode!r}, not 'on' (TBOT_WEBULL_BARS=on): long_term "
+                 f"has no one-minute tape it may read, and reads no other provider"))
+    series = bar_stage.trading_series("1m", at)
+    venue_is_remote = None if venue_status is None else bool(venue_status.remote)
+    return long_term_read_direction(series, now=at, config=config,
+                                    venue_is_remote=venue_is_remote)
+
+
 def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: dict,
-                       state: DashboardState, log: LongTermLog, asof: dt.date
-                       ) -> list[OrderIntent]:
+                       state: DashboardState, log: LongTermLog, asof: dt.date,
+                       bar_stage=None) -> list[OrderIntent]:
     """The long-term strategy's proposal for this cycle (LONG-TERM, 27 Oct 2026): one intent
     at most, or none.
 
     An isolated proposer beside the opening drive and MACD/RSI, sharing NOTHING of their
-    machinery except reading the drive's own ``.direction`` field off ``state.opening_drive``
-    (:func:`tbot.compute.long_term.direction_from_drive`) -- never its budget, its contract
-    picker or its chart gate (B2.1's coupling guard,
-    ``test_the_opening_drives_direction_field_was_the_only_thing_long_term_read_from_it``). The
-    direction is read from THIS cycle's own ``_opening_drive_intents`` call, already made
-    earlier in the same cycle -- not a second, redundant call into the drive.
+    machinery and reading NONE of their readings. Its direction is its own read of the shared
+    one-minute tape (:func:`_long_term_direction`, ``bar_stage`` at ``result.at``). Until
+    11 Nov 2026 it was the opening drive's own ``.direction``, read off ``state.opening_drive``
+    every cycle -- a shadow strategy's belief deciding what the one strategy placing real paper
+    orders bought (SEGREGATION Group B, ``docs/SEGREGATION-PLAN-2026-11-11.md``; guarded by
+    ``tests/test_long_term_cannot_read_a_shadow_strategys_decision.py`` and
+    ``tests/test_long_term_bought_whatever_direction_the_opening_drive_read.py``). The rule is
+    the one the drive's read applied that day, with numbers ``long_term`` now owns: a
+    decoupling, not a better signal.
 
     Every intent it builds still faces the FULL ``RULES`` list (R2, R6 -- its own target, see
     ``cost_gate.cost_gate(long_term=True)`` -- R7, R15, R16 -- carved out, see
@@ -7358,7 +7394,9 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
     """
     if config.get("long_term_enabled", False) is not True:
         return []
-    direction = long_term_direction(getattr(state, "opening_drive", None))
+    direction = _long_term_direction(
+        config=config, bar_stage=bar_stage, venue_status=getattr(state, "venue_status", None),
+        at=result.at).direction
 
     def say(text: str) -> None:
         result.errors.append(f"long_term: {text}")
@@ -8692,15 +8730,16 @@ def _make_proposer(config: dict, state: DashboardState,
                 log.exception("macd_rsi: the proposer raised; no MACD/RSI order this cycle")
                 result.errors.append(f"macd_rsi: {type(exc).__name__}: {exc}")
         # The long-term strategy (LONG-TERM, 27 Oct 2026): a third isolated proposer, beside the
-        # drive and MACD/RSI. It reads the drive's OWN `.direction` field off `state.opening_drive`
-        # above -- never its budget or contract picker -- and every intent it builds still faces
-        # all of `evaluate`. Its own try, so a defect here costs its own candidate and not the
-        # drive's, MACD/RSI's or the news path's. With the switch off (or no runtime) it adds
-        # nothing.
+        # drive and MACD/RSI. Its direction is its OWN read of the shared one-minute tape
+        # (`bar_stage`), never the drive's reading above (SEGREGATION Group B, 11 Nov 2026) --
+        # and every intent it builds still faces all of `evaluate`. Its own try, so a defect
+        # here costs its own candidate and not the drive's, MACD/RSI's or the news path's. With
+        # the switch off (or no runtime) it adds nothing.
         if long_term_log is not None:
             try:
                 drive_intents = drive_intents + _long_term_intents(
-                    snapshot, result, config=config, state=state, log=long_term_log, asof=asof)
+                    snapshot, result, config=config, state=state, log=long_term_log, asof=asof,
+                    bar_stage=bar_stage)
             except Exception as exc:
                 log.exception("long_term: the proposer raised; no long-term order this cycle")
                 result.errors.append(f"long_term: {type(exc).__name__}: {exc}")

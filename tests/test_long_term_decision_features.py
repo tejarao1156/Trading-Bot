@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import datetime as dt
 import math
-from types import SimpleNamespace
 
 import pytest
 
@@ -37,6 +36,7 @@ from tbot.risk.rules import RiskDecision
 from tbot.storage.db import connect, migrate
 from tbot.storage.long_term_log import LongTermLog
 from tbot.web.api import DashboardState
+from tests.test_long_term_bought_whatever_direction_the_opening_drive_read import tape
 from tests.test_risk_rules import quote
 
 ASOF = dt.date(2026, 9, 8)
@@ -78,10 +78,12 @@ def test_long_term_intents_attaches_its_own_reading_to_the_intent_meta():
                              quotes=[q])
     result = CycleResult(at=AT_UTC, level=Level.L4_FULL, market_open=True)
     state = DashboardState()
-    state.opening_drive = SimpleNamespace(direction="up")
 
+    # SEGREGATION Group B (11 Nov 2026): `long_term`'s own read of the one-minute tape, never the
+    # opening drive's reading, decides the direction.
     intents = _long_term_intents(snapshot, result, config=config, state=state,
-                                 log=LongTermLog(path=None), asof=ASOF)
+                                 log=LongTermLog(path=None), asof=ASOF,
+                                 bar_stage=tape(ASOF, AT_UTC, 402.0))
 
     assert len(intents) == 1, result.errors
     lt = intents[0].meta.get("long_term")

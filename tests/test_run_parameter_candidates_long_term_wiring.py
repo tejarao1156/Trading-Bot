@@ -26,6 +26,7 @@ from tbot.app import build
 from tbot.data.chain import ChainSnapshot
 from tbot.learning.parameter_candidates import LongTermCandidateContext
 from tbot.market_calendar import ET
+from tests.test_long_term_bought_whatever_direction_the_opening_drive_read import tape
 from tests.test_risk_rules import quote as _quote
 
 NOW = dt.datetime(2026, 11, 2, 10, 0, tzinfo=ET)
@@ -42,6 +43,13 @@ def _near_far_quotes():
     far = _quote(occ_symbol="TSLA270107C00400000", expiry=dt.date(2027, 1, 7), right="C",
                 delta=0.35, ask=9.00, bid=8.90, open_interest=500)
     return near, far
+
+
+def _up_tape():
+    """`long_term`'s own direction source (SEGREGATION Group B, 11 Nov 2026): a one-minute tape
+    whose newest closed bar at ``NOW`` is +0.25% from the official open, so its own read says
+    "up". Replaces the opening drive's reading these tests used to plant on the dashboard."""
+    return tape(NOW.date(), NOW, 401.0)
 
 
 def _snapshot(*quotes) -> ChainSnapshot:
@@ -71,7 +79,7 @@ def test_long_term_enabled_by_default_on_a_paper_build(tmp_path):
 def test_build_long_term_candidate_context_returns_none_with_no_snapshot(tmp_path):
     app = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
     try:
-        app.dashboard.opening_drive = types.SimpleNamespace(direction="up")
+        app.bar_stage = _up_tape()
         assert app.engine.last_snapshot is None
         ctx = app._build_long_term_candidate_context(NOW, OPEN_RESULT)
         assert ctx is None
@@ -88,7 +96,7 @@ def test_build_long_term_candidate_context_builds_a_real_context(tmp_path):
         near, far = _near_far_quotes()
         snap = _snapshot(near, far)
         app.engine.last_snapshot = snap
-        app.dashboard.opening_drive = types.SimpleNamespace(direction="up")
+        app.bar_stage = _up_tape()
 
         ctx = app._build_long_term_candidate_context(NOW, OPEN_RESULT)
 
@@ -114,7 +122,7 @@ def test_run_parameter_candidates_now_actually_runs_the_long_term_handler(tmp_pa
         near, far = _near_far_quotes()
         snap = _snapshot(near, far)
         app.engine.last_snapshot = snap
-        app.dashboard.opening_drive = types.SimpleNamespace(direction="up")
+        app.bar_stage = _up_tape()
 
         _insert_proposed_row(
             app.conn, strategy="long_term", key="long_term_target_dte",
@@ -146,7 +154,7 @@ def test_run_parameter_candidates_is_unaffected_when_long_term_context_build_its
     try:
         near, far = _near_far_quotes()
         app.engine.last_snapshot = _snapshot(near, far)
-        app.dashboard.opening_drive = types.SimpleNamespace(direction="up")
+        app.bar_stage = _up_tape()
 
         def _broken(self, now, result):
             raise RuntimeError("boom")
@@ -168,7 +176,7 @@ def test_build_long_term_candidate_context_returns_none_when_the_market_is_close
     try:
         near, far = _near_far_quotes()
         app.engine.last_snapshot = _snapshot(near, far)
-        app.dashboard.opening_drive = types.SimpleNamespace(direction="up")
+        app.bar_stage = _up_tape()
 
         ctx = app._build_long_term_candidate_context(NOW, CLOSED_RESULT)
         assert ctx is None
@@ -183,7 +191,7 @@ def test_build_long_term_candidate_context_returns_none_with_no_result_at_all(tm
     try:
         near, far = _near_far_quotes()
         app.engine.last_snapshot = _snapshot(near, far)
-        app.dashboard.opening_drive = types.SimpleNamespace(direction="up")
+        app.bar_stage = _up_tape()
 
         ctx = app._build_long_term_candidate_context(NOW, None)
         assert ctx is None
@@ -199,7 +207,7 @@ def test_run_parameter_candidates_builds_no_context_when_the_market_is_closed(tm
     try:
         near, far = _near_far_quotes()
         app.engine.last_snapshot = _snapshot(near, far)
-        app.dashboard.opening_drive = types.SimpleNamespace(direction="up")
+        app.bar_stage = _up_tape()
         _insert_proposed_row(
             app.conn, strategy="long_term", key="long_term_target_dte",
             proposed_value=66.0, current_value=28.0, now=NOW)

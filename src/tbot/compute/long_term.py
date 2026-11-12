@@ -19,17 +19,25 @@ sessions (one trending month, below the 30-session floor, CLAUDE.md section 5), 
 (3-10%). This ships on the operator's decision, the same precedent as MACD/RSI (18 Oct) and
 Friday-mode (19 Oct): built and measured forward on paper over a negative or unmeasured backtest.
 
-**Direction source: UNPROVEN at this horizon.** This module reuses the opening drive's own
-short-horizon ``direction`` read (:func:`direction_from_drive`) because
-``docs/audit/research/long-term-signal-audit.md`` found that NOTHING in this repository's graded
-record -- ``signal_reading`` (5-minute horizon only), ``signal_reading_hold`` (built, never
-populated), the shadow-prediction table (1-2 hour holds only), the Strategy Lab (24 books, every
-``max_hold_hours`` under 4) -- has EVER been graded at a horizon anywhere near 2-4 weeks. That
-audit also ran a dedicated, adequately-powered test of the simplest long-horizon heuristic (5-day
-TSLA momentum predicting the next 10-20 trading days, non-overlapping windows, n=100-167, three to
-five times the 30-window floor) and found a CLEAN NULL: every 95% Wilson interval straddles 50%.
-Reusing the drive's read here is a decision -- it is the cheapest already-built equivalent, not a
-better-graded one -- never a claim that it works at this horizon.
+**Direction source: UNPROVEN at this horizon.** From 27 Oct to 11 Nov 2026 this strategy bought
+in whatever direction the opening drive's own reading said: the orchestrator handed
+``state.opening_drive`` (a shadow strategy's ``DriveReading``) to a ``direction_from_drive``
+here, every cycle. SEGREGATION Group B (11 Nov 2026, ``docs/SEGREGATION-PLAN-2026-11-11.md``,
+"The one real violation") cut that wire: :func:`read_direction` is this strategy's OWN read of
+the shared one-minute tape -- the SAME rule the drive's read applied on paper that day (the move
+from the official open, on closed bars, past 0.15%, inside 09:31-15:30 ET), with numbers this
+module now owns (:data:`DIRECTION_MOVE_THRESHOLD` and its three siblings). **A decoupling, not
+a better signal**: a change made to the drive for its own reasons can no longer move what this
+strategy buys, and that is all. ``docs/audit/research/long-term-signal-audit.md`` found that
+NOTHING in this repository's graded record -- ``signal_reading`` (5-minute horizon only),
+``signal_reading_hold`` (built, never populated), the shadow-prediction table (1-2 hour holds
+only), the Strategy Lab (24 books, every ``max_hold_hours`` under 4) -- has EVER been graded at a
+horizon anywhere near 2-4 weeks. That audit also ran a dedicated, adequately-powered test of the
+simplest long-horizon heuristic (5-day TSLA momentum predicting the next 10-20 trading days,
+non-overlapping windows, n=100-167, three to five times the 30-window floor) and found a CLEAN
+NULL: every 95% Wilson interval straddles 50%. Keeping the drive's rule here is a decision -- the
+cheapest equivalent, so the cut changes the source and not the behaviour -- never a claim that it
+works at this horizon.
 
 **No backtest exists for this strategy's real economics.**
 ``docs/audit/research/long-term-data-availability.md`` found that no real walk-forward backtest of
@@ -50,23 +58,31 @@ import math
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 
+from tbot.compute.money_gate import real_money_refusal
 from tbot.config import DEFAULTS
+from tbot.data.bars import BarSeries
 from tbot.data.chain import OptionQuote
+from tbot.market_calendar import ET, session_for
 
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "DIRECTION_FIRST_ENTRY_MIN",
+    "DIRECTION_LAST_ENTRY_MIN",
+    "DIRECTION_MAX_BAR_AGE_BARS",
+    "DIRECTION_MOVE_THRESHOLD",
     "DIRECTION_SOURCE_CAVEAT",
     "LONG_TERM",
     "NO_BACKTEST_CAVEAT",
     "PAPER_EXPERIMENT_LINE",
+    "LongTermDirection",
     "LongTermProfile",
     "contract_cost",
-    "direction_from_drive",
     "long_term_budget",
     "passes_long_term_liquidity",
     "pick_contract",
     "profile_from_config",
+    "read_direction",
 ]
 
 LONG_TERM = "long_term"
@@ -81,13 +97,57 @@ two equal.
 """
 
 DIRECTION_SOURCE_CAVEAT = (
-    "direction source: the opening drive's own short-horizon read, reused -- UNPROVEN at this "
-    "(multi-week) horizon; nothing in this repository has ever been graded that far out; a "
-    "dedicated test (5-day momentum vs the next 10-20 days, n=100-167) found a clean null "
-    "(docs/audit/research/long-term-signal-audit.md)."
+    "direction source: this strategy's own short-horizon read of the move from the official "
+    "open (the opening drive's rule, copied and decoupled 11 Nov 2026 -- not a better signal) "
+    "-- UNPROVEN at this (multi-week) horizon; nothing in this repository has ever been graded "
+    "that far out; a dedicated test (5-day momentum vs the next 10-20 days, n=100-167) found a "
+    "clean null (docs/audit/research/long-term-signal-audit.md)."
 )
 """The house caveat for every boot line, dashboard panel and doc that names this strategy's
 direction source. Verbatim, not softened, per the task's instruction."""
+
+# ---------------------------------------------------------------- the direction read's numbers
+# SEGREGATION Group B (11 Nov 2026). Copied ONCE from the values the opening drive's own read ran
+# on paper that day -- `opening_drive_move_threshold` 0.0015 (settings row and shipped default
+# alike), `opening_drive_first_entry_min` 1, `opening_drive_end_min` 360, and its bar-age bound,
+# which on the one-minute tape is three bars (`min(opening_drive_max_bar_age_s, 3 x the bar
+# width)` = 180 s) -- and owned by THIS module from then on. Deliberately not read from those
+# keys: that read is the coupling this cut removes (a value the drive's own tuning moves would
+# move `long_term` too; `shadow_auto_promotion.CROSS_STRATEGY_READ_KEYS` existed because of it).
+# Constants, not settings keys: making any of them a dial is a separate decision for the operator,
+# and `long_term` is pinned off on a prod profile (`LONG_TERM_PINNED`), so no prod floor is lost.
+# Pinned exactly by `tests/test_long_term_compute.py::
+# test_long_terms_own_direction_numbers_are_pinned`.
+
+DIRECTION_MOVE_THRESHOLD = 0.0015
+"""The move from the official open that gives a direction: 0.15%, either way."""
+
+DIRECTION_FIRST_ENTRY_MIN = 1.0
+"""Minutes after the official open before a direction is read (09:31 ET on a full day)."""
+
+DIRECTION_LAST_ENTRY_MIN = 360.0
+"""Minutes after the official open after which no direction is read (15:30 ET on a full day), or
+the session's own close if that is earlier (an early close, from the exchange calendar)."""
+
+DIRECTION_MAX_BAR_AGE_BARS = 3
+"""How many bar widths old the newest CLOSED bar may be (three minutes on the one-minute tape)."""
+
+_MOVE_EPS = 1e-9
+"""A move a rounding error under the threshold still reaches it (the drive's own tolerance)."""
+
+
+@dataclass(frozen=True, slots=True)
+class LongTermDirection:
+    """This strategy's own direction reading for one cycle.
+
+    ``direction`` is ``"up"`` (buy a call), ``"down"`` (buy a put) or ``None`` (no clear move to
+    act on this cycle; this is a SLOW strategy -- a couple of fires a day at most -- so skipping a
+    cycle, or a whole day, costs nothing). ``move`` is the fraction from the official open to the
+    newest closed bar when it was measured, else ``None``. ``why`` says what decided it."""
+
+    direction: str | None
+    move: float | None
+    why: str
 
 NO_BACKTEST_CAVEAT = (
     "no real backtest of this strategy's multi-week option-hold economics (decay, spread "
@@ -190,21 +250,103 @@ def profile_from_config(config: Mapping) -> LongTermProfile:
     )
 
 
-def direction_from_drive(reading: object) -> str | None:
-    """The opening drive's own direction, and NOTHING else off it.
+def read_direction(series: BarSeries | None, *, now: dt.datetime, config: Mapping,
+                   venue_is_remote: bool | None) -> LongTermDirection:
+    """This strategy's OWN direction for this cycle, from the shared one-minute tape.
 
-    Takes any object with a ``.direction`` attribute (today, ``tbot.compute.opening_drive.
-    DriveReading``) and reads ONLY that attribute -- never its budget, its contract picker, its
-    chart gate or any other field (B2.1's coupling guard;
-    ``test_the_opening_drives_direction_field_was_the_only_thing_long_term_read_from_it``).
-    ``"up"``/``"down"`` pass through; ``"none"``, ``None`` or anything else is ``None`` -- no
-    clear move to act on this cycle. This is a SLOW strategy (at most a couple of fires a day),
-    so skipping a cycle, or a whole day, costs nothing.
+    SEGREGATION Group B (11 Nov 2026): replaces ``direction_from_drive``, which took the opening
+    drive's ``DriveReading`` -- a shadow strategy's belief -- and passed its ``.direction``
+    through. This reads only market data (``series``, the tape every strategy may read), this
+    strategy's own numbers (:data:`DIRECTION_MOVE_THRESHOLD` and siblings) and the bot-wide mode
+    keys, never another strategy's reading or setting
+    (``tests/test_long_term_cannot_read_a_shadow_strategys_decision.py``,
+    ``tests/test_long_term_compute.py``).
 
-    UNPROVEN at this horizon -- see the module docstring and :data:`DIRECTION_SOURCE_CAVEAT`.
+    **A decoupling, not a better signal.** It is the drive's own rule, as it ran on paper on
+    11 Nov 2026, so on the same tape it calls the same direction the drive's read handed this
+    strategy; see the module docstring for why that rule is UNPROVEN at a multi-week horizon.
+
+    The gates, in order, each a ``None`` direction with its reason:
+
+    1. ``learning_mode`` off (live mode) and the shared money gate
+       (:func:`tbot.compute.money_gate.real_money_refusal`: a prod profile, or dry run off with
+       no reading of where orders go). The drive's read refused on all three, so this strategy
+       never had a direction there; cutting the wire keeps that, it does not drop it.
+    2. No session today (exchange calendar), or ``now`` outside :data:`DIRECTION_FIRST_ENTRY_MIN`
+       to :data:`DIRECTION_LAST_ENTRY_MIN` after the official open (or past an early close).
+    3. No bar stamped exactly at the official open -- never the earliest bar there is (unknown is
+       not zero).
+    4. No CLOSED bar from this session at most :data:`DIRECTION_MAX_BAR_AGE_BARS` widths old: a
+       bar still forming is never read (a signal fires on a bar's close, CLAUDE.md section 5), a
+       bar stamped after ``now`` is never read, and an unknown bar width refuses (which bar has
+       closed cannot be told without it).
+    5. ``|move| < DIRECTION_MOVE_THRESHOLD``, the move measured from the official open to the
+       newest closed bar's close -- never from the previous close (the overnight gap is not a
+       move this session made).
+
+    Raises ``ValueError`` on a naive ``now`` (a guessed zone is how sessions end up an hour
+    wrong); otherwise never raises. The caller (``tbot.app._long_term_intents``) is wrapped.
     """
-    direction = getattr(reading, "direction", None)
-    return direction if direction in ("up", "down") else None
+    if now.tzinfo is None:
+        raise ValueError("timestamp must be timezone-aware")
+    local = now.astimezone(ET)
+
+    def no(why: str, move: float | None = None) -> LongTermDirection:
+        return LongTermDirection(direction=None, move=move, why=why)
+
+    if not bool(config.get("learning_mode", True)):
+        return no("live mode (learning_mode off): long_term is a paper experiment and reads no "
+                  "direction on the main desk")
+    refusal = real_money_refusal(dict(config), venue_is_remote=venue_is_remote)
+    if refusal is not None:
+        return no(f"money gate: {refusal}")
+
+    session = session_for(local.date())
+    if session is None:
+        return no("the market is closed today")
+    start = session.open + dt.timedelta(minutes=DIRECTION_FIRST_ENTRY_MIN)
+    end = min(session.open + dt.timedelta(minutes=DIRECTION_LAST_ENTRY_MIN), session.close)
+    if not (start <= local < end):
+        return no(f"outside long_term's own {start.astimezone(ET):%H:%M}-"
+                  f"{end.astimezone(ET):%H:%M} ET direction window")
+
+    if series is None or not series.bars:
+        return no("no one-minute bars this cycle")
+    today = [b for b in series.bars
+             if b.is_regular_session and b.ts.astimezone(ET).date() == local.date()]
+    if not today:
+        return no("no bars from this session")
+    open_px = next((b.open for b in today
+                    if b.ts.astimezone(ET) == session.open.astimezone(ET)), None)
+    if open_px is None or not math.isfinite(open_px) or open_px <= 0.0:
+        return no("no bar stamped at the official open, so there is no open to measure from")
+
+    width = series.interval_s()
+    if width is None or width <= 0:
+        return no("the bar interval is unknown, so it cannot be told which bar has closed")
+    closed = [b for b in today if b.ts + dt.timedelta(seconds=width) <= now]
+    if not closed:
+        return no("no closed bar from this session yet")
+    newest = max(closed, key=lambda b: b.ts)
+    age = (now - newest.ts).total_seconds()
+    max_age = DIRECTION_MAX_BAR_AGE_BARS * width
+    if age > max_age:
+        return no(f"the newest closed bar is {age / 60:.1f} minutes old, past the "
+                  f"{DIRECTION_MAX_BAR_AGE_BARS}-bar ({max_age / 60:.0f}-minute) limit")
+    last = newest.close
+    if last is None or not math.isfinite(last) or last <= 0.0:
+        return no("the newest closed bar has no usable close")
+
+    move = (last - open_px) / open_px
+    if abs(move) + _MOVE_EPS < DIRECTION_MOVE_THRESHOLD:
+        return no(f"{move:+.2%} from the {open_px:.2f} open is inside long_term's own "
+                  f"+/-{DIRECTION_MOVE_THRESHOLD:.2%} threshold", move)
+    direction = "up" if move > 0 else "down"
+    return LongTermDirection(
+        direction=direction, move=move,
+        why=(f"{move:+.2%} from the {open_px:.2f} open clears long_term's own "
+             f"+/-{DIRECTION_MOVE_THRESHOLD:.2%} threshold on a closed bar "
+             f"{age / 60:.1f} minutes old"))
 
 
 def passes_long_term_liquidity(quote: OptionQuote, config: Mapping) -> bool:
