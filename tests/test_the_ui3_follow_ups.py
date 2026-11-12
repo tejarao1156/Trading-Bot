@@ -91,19 +91,23 @@ def test_the_env_line_column_of_the_switches_sat_behind_a_scrollbar(browser, wid
     # collapsed-by-default <details>; open it to measure it, same as a reader would who
     # clicked to see it.
     page.evaluate("() => { document.getElementById('trust-detail').open = true; }")
-    m = page.evaluate("""() => {
-      const table = document.querySelector('#switches').closest('table');
+    # SEGREGATION step 4 (11 Nov 2026): one table for each strategy, and one shared table,
+    # inside #switches. Each is measured against its own box, so no table may hide its .env
+    # column behind a scrollbar.
+    tables = page.evaluate("""() => [...document.querySelectorAll('#switches table')].map(table => {
       const box = table.parentElement;
       const th = [...table.querySelectorAll('thead th')].pop().getBoundingClientRect();
       return {boxClient: box.clientWidth, boxScroll: box.scrollWidth,
               lastRight: th.right, boxRight: box.getBoundingClientRect().right,
               rows: table.querySelectorAll('tbody tr').length};
-    }""")
+    })""")
     page.close()
     assert not errors, errors
-    assert m["rows"] >= 3
-    assert m["boxScroll"] <= m["boxClient"], "the switches table is wider than its panel"
-    assert m["lastRight"] <= m["boxRight"], "the .env column is clipped"
+    assert len(tables) == len(real["groups"]), f"{len(tables)} switches tables drawn"
+    assert sum(m["rows"] for m in tables) >= 3
+    for m in tables:
+        assert m["boxScroll"] <= m["boxClient"], "a switches table is wider than its panel"
+        assert m["lastRight"] <= m["boxRight"], "the .env column is clipped"
 
 
 # ------------------------------------------------------------ (b) not explained

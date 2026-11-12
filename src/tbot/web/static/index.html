@@ -226,6 +226,23 @@
   .sw-on{color:var(--good)}.sw-off{color:var(--dim)}.sw-unknown{color:var(--warn);font-weight:700}
   td.swline{text-align:left;white-space:nowrap}td.swline code{font-size:10.5px;color:var(--fg)}
   td.swwhat{text-align:left;white-space:normal;min-width:220px}
+  /* One table for each strategy (SEGREGATION step 4): a title, the rule that says which
+     names the table holds, and a scroll box of its own, so a long shared table does not
+     push the strategy tables out of view. */
+  .swgroup{margin:12px 0 0}
+  .swgroup h3{margin:0 0 3px;font-size:10.5px;font-weight:600;letter-spacing:.14em;
+    text-transform:uppercase;color:var(--accent);display:flex;gap:10px;align-items:baseline}
+  .swgroup h3 .tag{color:var(--accent2);letter-spacing:.06em;text-transform:none;font-weight:400}
+  .swgroup .cap{margin:0 0 4px}
+  .scroll.swbox{max-height:520px}
+  th.swl{text-align:left}
+  /* A long snake_case word in "Set by" ("mirrored from exit_arms_shadow_enabled") or in
+     "What it does" (a settings-row detail) cannot wrap. At 1280px those words made the shared
+     table 1112px in a 1084px box. Those two columns may break inside a word; "Set by" keeps a
+     floor so a short word such as "default" stays whole. The switch name and the .env line
+     (td.swline) never break. */
+  .swbox td.swsrc{min-width:90px;overflow-wrap:anywhere}
+  .swbox td.swwhat{overflow-wrap:anywhere}
   .easet{font-size:10px;line-height:1.5}
   .ca-struct{margin:10px 0 4px}
   .ca-struct h4{margin:0 0 3px}
@@ -765,17 +782,15 @@
 
   <!-- UI-2b. Every on/off switch, generated from the configuration this process runs
        with (GET /api/switches), so it cannot go stale the way a typed list did. It
-       shows the .env line that would change a switch; it changes nothing. -->
+       shows the .env line that would change a switch; it changes nothing.
+       SEGREGATION step 4 (11 Nov 2026): one table for each strategy, and one shared table,
+       drawn by renderSwitches() into #switches from the groups the server names. Display
+       only: the same rows, the same values. -->
   <section class="s12" id="switches-sec">
     <h2>Switches <span class="tag" id="t-switches"></span></h2>
     <div class="cap" id="switches-asof">No reading yet</div>
     <div class="cap" id="costgate"></div>
-    <div class="scroll" style="max-height:520px">
-      <table><thead><tr><th>Switch</th><th>State</th><th>Set by</th>
-        <th style="text-align:left">What it does</th>
-        <th style="text-align:left">To change it, put this line in .env</th></tr></thead>
-        <tbody id="switches"></tbody></table>
-    </div>
+    <div id="switches"></div>
     <div class="muted" style="font-size:10px;margin-top:6px" id="switches-note"></div>
   </section>
 
@@ -5180,17 +5195,24 @@ function renderMacdRsi(d){
 // configuration: ON, OFF or UNKNOWN (never OFF for a value that could not be read),
 // where it was set, what it does, and the .env line that would change it. The page
 // changes nothing; the line is text.
+//
+// SEGREGATION step 4 (11 Nov 2026): one table for each group the server names in
+// `d.groups` (each strategy, then the shared switches), in that order, each row in the table
+// of its own `r.group`. The server decides the groups; the page only draws them. A row whose
+// group the body does not list still gets a table, and a body with no groups (an older
+// server) draws every row in one table: a switch never vanishes from this panel.
 function renderSwitches(d){
-  const tb=$("switches"); if(!tb) return;
+  const box=$("switches"); if(!box) return;
   const tag=$("t-switches"), asof=$("switches-asof"), note=$("switches-note");
   const row=(msg,style)=>`<tr><td colspan="5" class="empty"${style?` style="${style}"`:""}>${esc(msg)}</td></tr>`;
+  const alone=(msg,style)=>`<table><tbody>${row(msg,style)}</tbody></table>`;
   const cap=(text,cls)=>{ asof.textContent=text; asof.className="cap"+(cls?" "+cls:""); };
   if(d==null){
-    tb.innerHTML=row("/api/switches did not answer — nothing here is current","color:var(--warn)");
+    box.innerHTML=alone("/api/switches did not answer — nothing here is current","color:var(--warn)");
     tag.textContent="no reading"; cap("No reading: /api/switches did not answer.","dead"); note.textContent=""; return;
   }
   if(d.available===false||!Array.isArray(d.rows)){
-    tb.innerHTML=row(d.note||"the switches could not be read","color:var(--warn)");
+    box.innerHTML=alone(d.note||"the switches could not be read","color:var(--warn)");
     tag.textContent="unreadable"; cap("The switches could not be read.","warn"); note.textContent=""; return;
   }
   const c=d.counts||{};
@@ -5200,17 +5222,34 @@ function renderSwitches(d){
   cap(`Read at the ${etTime(d.computed_at)} request, from the configuration this process runs with. `
       +(offNames.length?`Off: ${offNames.join(", ")}. `:"Nothing is off. ")
       +(unk.length?`Could not be read: ${unk.join(", ")}.`:""),unk.length?"warn":"");
-  tb.innerHTML=d.rows.map(r=>{
+  const line=r=>{
     const cls = r.state==="ON"?"sw-on":r.state==="OFF"?"sw-off":"sw-unknown";
     const extra = r.detail ? ` <span style="color:var(--warn)">${esc(r.detail)}</span>` : "";
     // A mirrored key is a copy of another switch: say so in its own row, because a line
     // for the copy would change nothing.
     const mirror = r.mirror_of ? ` <span class="muted">(a copy of ${esc(r.mirror_of)})</span>` : "";
     return `<tr><td title="${esc(r.env)}">${esc(r.name)}${mirror}</td><td class="${cls}">${esc(r.state)}</td>`
-      +`<td class="muted">${esc(r.source)}</td>`
+      +`<td class="muted swsrc">${esc(r.source)}</td>`
       +`<td class="muted swwhat">${esc(r.what)}${extra}</td>`
       +`<td class="swline"><code>${esc(r.change_line)}</code></td></tr>`;
-  }).join("");
+  };
+  const cols=`<thead><tr class="swcols"><th>Switch</th><th>State</th><th>Set by</th>`
+    +`<th class="swl">What it does</th><th class="swl">To change it, put this line in .env</th></tr></thead>`;
+  const table=(title,counts,rule,rows)=>`<div class="swgroup"><h3>${esc(title)}`
+    +(counts?` <span class="tag">${counts.ON||0} on · ${counts.OFF||0} off · ${counts.UNKNOWN||0} unknown</span>`:"")
+    +`</h3>`+(rule?`<div class="cap">${esc(rule)}</div>`:"")
+    +`<div class="scroll swbox"><table>${cols}<tbody>`
+    +(rows.length?rows.map(line).join("")
+      :`<tr class="swempty"><td colspan="5" class="empty">No switch belongs to this group.</td></tr>`)
+    +`</tbody></table></div></div>`;
+  const groups=Array.isArray(d.groups)?d.groups.filter(g=>g&&g.id!=null):[];
+  const named=new Set(groups.map(g=>g.id));
+  const parts=groups.map(g=>table(g.title||g.id,g.counts,g.rule,d.rows.filter(r=>r.group===g.id)));
+  const rest=d.rows.filter(r=>!named.has(r.group));
+  if(rest.length) parts.push(groups.length
+    ? table("Not in a group the server named",null,"These rows name a group the server did not list. They are shown here so no switch vanishes.",rest)
+    : table("Every switch",null,"",rest));
+  box.innerHTML=parts.length?parts.join(""):alone("/api/switches served no switch","color:var(--warn)");
   note.textContent=String(d.note||"")+(d.settings_copy_note?` Settings table: ${d.settings_copy_note}.`:"");
   renderCostGate(d.cost_gate);
 }

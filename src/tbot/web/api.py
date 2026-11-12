@@ -8082,6 +8082,50 @@ def _switch_label(value: bool | None) -> str:
     return "UNKNOWN" if value is None else ("ON" if value else "OFF")
 
 
+# SEGREGATION step 4 (11 Nov 2026): the operator asked for one table for each strategy. The
+# Switches page drew every switch in one flat table. This groups the SAME rows for display
+# only: no switch is added or removed, and no value is read in a different way. The group
+# comes from the name prefix only, so a new key goes to its strategy the moment it exists.
+# (group id, name prefix, title). The order here is the order the page draws the tables in.
+_SWITCH_GROUPS: tuple[tuple[str, str, str], ...] = (
+    ("opening_drive", "opening_drive_", "Opening drive"),
+    ("macd_rsi", "macd_rsi_", "MACD/RSI"),
+    ("strategy_space", "strategy_space_", "Strategy space"),
+    ("long_term", "long_term_", "Long-term"),
+    ("signal_desk", "signal_desk_", "Signal desk"),
+)
+_SHARED_SWITCH_GROUP = "shared"
+_SHARED_SWITCH_TITLE = "Shared (the whole bot, not one strategy)"
+_SHARED_SWITCH_RULE = (
+    "Switches whose name starts with no strategy prefix, and the host-environment switches. "
+    "The group comes from the name only. A switch that serves one strategy but does not "
+    "carry its prefix is in this table. Its description names the strategy.")
+
+
+def _switch_group(name: str) -> str:
+    """The display group of one Switches row: the first strategy whose prefix the name
+    starts with, else ``shared``. Display only; nothing reads this to decide anything."""
+    for group_id, prefix, _title in _SWITCH_GROUPS:
+        if name.startswith(prefix):
+            return group_id
+    return _SHARED_SWITCH_GROUP
+
+
+def _switch_groups(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every display group, in draw order, with its title, its rule and its own counts.
+    Every group is listed, also a group with no rows, so the page can say it is empty."""
+    specs = [(gid, title, f"Switches whose name starts with {prefix}.")
+             for gid, prefix, title in _SWITCH_GROUPS]
+    specs.append((_SHARED_SWITCH_GROUP, _SHARED_SWITCH_TITLE, _SHARED_SWITCH_RULE))
+    out: list[dict[str, Any]] = []
+    for gid, title, rule in specs:
+        mine = [r for r in rows if r.get("group") == gid]
+        out.append({"id": gid, "title": title, "rule": rule,
+                    "counts": {s: sum(1 for r in mine if r["state"] == s)
+                               for s in ("ON", "OFF", "UNKNOWN")}})
+    return out
+
+
 def _cost_gate_payload(cfg: Mapping[str, Any], env: Mapping[str, str],
                        rows_table: Mapping[str, Any] | None) -> dict[str, Any]:
     """The effective cost gate for the Switches panel: the friction ceiling in dollars and where
@@ -8256,9 +8300,14 @@ def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
     # The environment-only switches lead: they arm the venue and the data sources, and
     # last in a 24-row table they sat below the fold of a scroll box (UI-2b follow-up).
     rows = env_rows + rows
+    # Display grouping only (SEGREGATION step 4): one more key on each row, nothing else
+    # changes. The row order stays as it is, so the environment-only rows still lead.
+    for r in rows:
+        r["group"] = _switch_group(r["name"])
     counts = {s: sum(1 for r in rows if r["state"] == s) for s in ("ON", "OFF", "UNKNOWN")}
     return {
         "available": True, "rows": rows, "counts": counts,
+        "groups": _switch_groups(rows),
         "settings_copy_note": table_note,
         "cost_gate": _cost_gate_payload(cfg, env, rows_table),
         "computed_at": now.isoformat(),
