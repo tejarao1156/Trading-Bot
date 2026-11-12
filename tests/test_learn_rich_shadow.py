@@ -36,7 +36,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import tbot.app as app_module
-import tbot.compute.opening_drive as drive_module
+import tbot.compute.contract_selection as selection_module
 from tbot.app import _make_proposer, _stage_rich_lifted, build
 from tbot.compute.marketview import EntryLimit
 from tbot.compute.opening_drive import (
@@ -588,7 +588,7 @@ def test_the_lifted_rows_priced_what_the_drive_would_have_paid(app, snapshot, mo
     first = staged.rows[0]
 
     app.dashboard.opening_drive_log.days.clear()
-    monkeypatch.setattr(drive_module, "_is_rich", lambda vols, expiry, band=0.0: False)
+    monkeypatch.setattr(selection_module, "_is_rich", lambda vols, expiry, band=0.0: False)
     intents, result, _ = _cycle(app, snapshot, closes=CALM)
     drive = [i for i in intents if (i.meta or {}).get("strategy") == "opening_drive"]
     assert len(drive) == 1, result.errors

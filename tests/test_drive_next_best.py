@@ -915,10 +915,10 @@ def test_the_entry_arms_registry_cannot_see_the_rich_band():
 def test_every_stage_the_funnel_counts_has_its_own_words():
     """A stage the funnel counts with no label raised ``KeyError`` inside a refusal sentence.
     ``held`` joined ``STAGES``; every table that is keyed by stage names it."""
-    from tbot.compute import opening_drive as od
+    from tbot.compute import contract_selection as cs
 
     assert STAGES[-2:] == ("held", "cooloff")
-    for table in (od._STAGE_LABEL, od._STAGE_SHORT, od._ALONE_NAME):
+    for table in (cs._STAGE_LABEL, cs._STAGE_SHORT, cs._ALONE_NAME):
         assert "held" in table and "cooloff" in table, sorted(table)
 
 

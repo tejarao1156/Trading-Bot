@@ -34,7 +34,7 @@ import pytest
 import tbot
 import tbot.app as app_mod
 from tbot.app import build
-from tbot.compute import opening_drive as od
+from tbot.compute import contract_selection as cs
 from tbot.compute.opening_drive import select_contract
 from tbot.compute.repricer import round_to_tick
 from tbot.config import (
@@ -381,7 +381,7 @@ def test_a_two_hour_horizon_changed_the_old_pick(monkeypatch):
     absent = _drive_picks({k: v for k, v in cfg.items() if k != KEY}, books)
 
     with monkeypatch.context() as patched:
-        patched.setattr(od, "entry_decay_horizon_hours", lambda config=None: 2.0)
+        patched.setattr(cs, "entry_decay_horizon_hours", lambda config=None: 2.0)
         old = _drive_picks(cfg, books)
 
     assert new == old, {k: (old[k], new[k]) for k in new if new[k] != old[k]}
@@ -580,14 +580,14 @@ def test_the_two_entry_filters_read_the_horizon_through_one_function():
                 if isinstance(n, ast.Constant) and isinstance(n.value, str)}
         return called, names, keys
 
-    for path, owner, fn in ((SRC / "compute" / "opening_drive.py", "DriveFilter", "build"),
+    for path, owner, fn in ((SRC / "compute" / "contract_selection.py", "DriveFilter", "build"),
                             (SRC / "app.py", None, "_make_proposer")):
         called, names, keys = calls(path, owner, fn)
         assert "entry_decay_horizon_hours" in called, f"{fn} does not call the one reader"
         assert "ENTRY_DECAY_HORIZON_HOURS" not in names, f"{fn} still names the pinned constant"
         assert KEY not in keys, f"{fn} reads the key itself instead of through the function"
     # and the selection really goes through that stage object (not a second copy of the ceiling)
-    _, select_names, _ = calls(SRC / "compute" / "opening_drive.py", None, "select_contract")
+    _, select_names, _ = calls(SRC / "compute" / "contract_selection.py", None, "select_contract")
     assert "DriveFilter" in select_names
 
 

@@ -28,6 +28,7 @@ LIVE_ORDER_PATH = (
     "tbot.compute.signal_desk", "tbot.compute.opening_drive", "tbot.compute.macd_rsi",
     "tbot.strategy_space", "tbot.learning.parameter_tuner",
     "tbot.learning.parameter_candidates", "tbot.learning.shadow_auto_promotion",
+    "tbot.compute.contract_selection",  # the drive's contract pick, shared (11 Nov 2026)
 )
 
 

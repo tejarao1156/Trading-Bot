@@ -29,7 +29,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import tbot.app as app_module
-import tbot.compute.opening_drive as drive_module
+import tbot.compute.contract_selection as selection_module
 from tbot.app import _make_proposer, _stage_arms, build
 from tbot.compute.marketview import EntryLimit
 from tbot.compute.opening_drive import (
@@ -447,7 +447,7 @@ def test_an_arm_was_priced_at_a_different_limit_than_the_drive_would_use(
     app.dashboard.opening_drive_log.days.clear()
     app.dashboard.arm_sessions_done.clear()
     app.config["max_spread_fraction"] = 10.0
-    monkeypatch.setattr(drive_module, "passes_cost_gate", lambda *a, **k: True)
+    monkeypatch.setattr(selection_module, "passes_cost_gate", lambda *a, **k: True)
     intents, result, _ = _cycle(app, snapshot, at=AT + dt.timedelta(minutes=1))
     bought = [i for i in intents if (i.meta or {}).get("strategy") == "opening_drive"]
     assert len(bought) == 1, result.errors

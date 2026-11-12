@@ -228,7 +228,7 @@ def test_a_pre_ranking_site_wrote_its_own_cost_gate_arithmetic():
     """The structural half: none of the five reads the tier, the ladder's fraction or the
     multiple itself. They import the one function; a site that needs those keys is writing a
     copy, and the grid above is how it would be caught drifting."""
-    sites = ("compute/opening_drive.py", "compute/signal_desk.py", "compute/marketview.py",
+    sites = ("compute/contract_selection.py", "compute/signal_desk.py", "compute/marketview.py",
              "compute/watchlist.py", "web/buystate.py")
     keys = {"quick_profit_dollars", "quick_profit_enabled"}   # the tier terms of the line
     for rel in sites:

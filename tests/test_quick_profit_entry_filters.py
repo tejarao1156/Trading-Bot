@@ -81,12 +81,16 @@ def test_the_desk_candidate_universe_followed_the_ladders_hold_into_a_looser_fil
 
 def test_the_drive_read_the_ladders_hold_from_the_config():
     """The drive's own source no longer reads the config key, so an operator setting (or a
-    settings row) for the ladder's hold cannot reach its contract choice."""
+    settings row) for the ladder's hold cannot reach its contract choice. The contract choice
+    lives in ``contract_selection`` since SEGREGATION-PLAN step 3 (11 Nov 2026), so both files
+    are read, and the horizon must be read where the choice is made."""
+    import tbot.compute.contract_selection as cs
     import tbot.compute.opening_drive as od
 
-    src = pathlib.Path(od.__file__).read_text()
-    assert 'config.get("max_hold_hours"' not in src
-    assert "entry_decay_horizon_hours(config)" in src
+    for module in (od, cs):
+        src = pathlib.Path(module.__file__).read_text()
+        assert 'config.get("max_hold_hours"' not in src, module.__name__
+    assert "entry_decay_horizon_hours(config)" in pathlib.Path(cs.__file__).read_text()
     assert load_config(env={})["max_hold_hours"] == 1.0
 
 

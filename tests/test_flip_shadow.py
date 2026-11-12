@@ -23,7 +23,7 @@ from pathlib import Path
 import pytest
 
 from tbot.broker.fees import round_trip_fees
-from tbot.compute import opening_drive as od
+from tbot.compute import contract_selection as cs
 from tbot.data import events as ev
 from tbot.learning.evidence import MIN_INDEPENDENT
 from tbot.learning.reading_prior import _FORBIDDEN_FIELD_SUBSTRINGS
@@ -366,7 +366,7 @@ def test_a_zero_day_contract_was_picked_for_a_flip(monkeypatch):
 
     snaps = sup.standard_snaps(extra=extra)
     # the drive's own one-day floor would also refuse these; switch it off to prove this layer
-    monkeypatch.setattr(od, "MIN_DTE", 0)
+    monkeypatch.setattr(cs, "MIN_DTE", 0)
     out = sup.evaluate(fs, sup.World(snaps), sup.bar_records(sup.standard_path(), day=DAY))
     picks = {a: out["decision"]["arms"][a]["pick"] for a in fs.ARMS}
     assert picks["F-FOLLOW"]["symbol"] == sup.CALL and picks["F-OPP"]["symbol"] == sup.PUT

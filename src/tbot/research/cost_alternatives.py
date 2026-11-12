@@ -59,7 +59,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from tbot.compute.opening_drive import DriveReading, lab_budget, select_contract
+from tbot.compute.contract_selection import DriveReading, lab_budget, select_contract
 from tbot.compute.timeto import market_date
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.learning.evidence import MIN_INDEPENDENT

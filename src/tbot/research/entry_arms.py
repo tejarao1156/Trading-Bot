@@ -25,7 +25,7 @@ as likely noise as correction.
 
 **Nothing is copied from the drive.** The trigger and its re-fire rule are
 :class:`tbot.compute.opening_drive.OpeningDriveLog` used in memory; the contract
-is :func:`tbot.compute.opening_drive.select_contract`, reached through
+is :func:`tbot.compute.contract_selection.select_contract`, reached through
 :func:`tbot.research.cost_alternatives.pick_at_budget`; the pricing, the fixed
 hold, the flatten and the overlap sweep are the cost-alternatives module's
 :func:`~tbot.research.cost_alternatives.price_structure`,
@@ -111,6 +111,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from tbot.compute import contract_selection as cs
 from tbot.compute import opening_drive as od
 from tbot.compute.opening_drive import _MOVE_EPS, OpeningDriveLog
 from tbot.learning.evidence import MIN_INDEPENDENT
@@ -345,7 +346,7 @@ new registry and never pools with output made without it."""
 SELECTION_CONFIG_KEYS = (
     "single_leg_delta_min", "single_leg_delta_max", "max_dte",
     "min_premium", "max_spread_fraction", "min_open_interest",
-    "capital", "max_position_fraction", "max_cost_per_contract", od.BUDGET_SHARE_KEY,
+    "capital", "max_position_fraction", "max_cost_per_contract", cs.BUDGET_SHARE_KEY,
     "theta_budget", "max_hold_hours",
     # The hold the drive's decay ceiling is priced against (DECAY-HORIZON, 13 Oct 2026): a
     # key of its own since the ladder's `max_hold_hours` stopped being what the filter reads.
@@ -383,7 +384,7 @@ def selection_rule(config: Mapping[str, Any]) -> dict[str, Any]:
     """
     rules = ExitRules()
     defaults: dict[str, Any] = {
-        "max_dte": 45, "max_cost_per_contract": 1e9, od.BUDGET_SHARE_KEY: od.DEFAULT_BUDGET_SHARE,
+        "max_dte": 45, "max_cost_per_contract": 1e9, cs.BUDGET_SHARE_KEY: cs.DEFAULT_BUDGET_SHARE,
         "theta_budget": rules.theta_budget, "max_hold_hours": rules.max_hold_hours,
     }
     resolved = {k: _num(config.get(k, defaults.get(k))) for k in SELECTION_CONFIG_KEYS}
@@ -400,10 +401,10 @@ def selection_rule(config: Mapping[str, Any]) -> dict[str, Any]:
 
     return {
         "config": resolved,
-        "constants": {"min_dte": od.MIN_DTE, "session_hours": od.SESSION_HOURS,
+        "constants": {"min_dte": cs.MIN_DTE, "session_hours": cs.SESSION_HOURS,
                       "assumed_daily_decay": rules.assumed_daily_decay},
         "rich_surface_filter": RICH_SURFACE_FILTER,
-        "lab_budget_usd": derived(lambda: od.lab_budget(dict(config))),
+        "lab_budget_usd": derived(lambda: cs.lab_budget(dict(config))),
         "control_budget_effective_usd": derived(
             lambda: ca.effective_budget(config, ca.CONTROL_BUDGET_USD)),
     }

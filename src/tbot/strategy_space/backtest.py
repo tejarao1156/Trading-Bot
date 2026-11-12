@@ -879,7 +879,7 @@ class OptionDay:
     # ---- the pick
     def candidates(self, i: int, right: str, config: Mapping[str, Any]) -> np.ndarray:
         """Row numbers of snapshot ``i`` that can possibly be picked for ``right``: the per-row tests only."""
-        from tbot.compute.opening_drive import MIN_DTE
+        from tbot.compute.contract_selection import MIN_DTE
 
         rows = self.snap_rows[i]
         absd = np.abs(self.f["delta"][rows])
@@ -906,7 +906,7 @@ class OptionDay:
         """
         import dataclasses
 
-        from tbot.compute.opening_drive import DriveReading, select_contract
+        from tbot.compute.contract_selection import DriveReading, select_contract
         from tbot.data.chain import ChainSnapshot
         from tbot.research import cost_alternatives as ca
 
@@ -971,7 +971,7 @@ def measure_hurdle_bp(books: OptionBooks | None, *, config: Mapping[str, Any] | 
     ``None`` is the declared capital alone. The provenance says which (``budget_basis``), because the
     two budgets give very different hurdles.
     """
-    from tbot.compute.opening_drive import lab_budget
+    from tbot.compute.contract_selection import lab_budget
 
     if books is None or not books.sessions:
         raise HurdleUnavailable("no recorded webull_chain option book was found, so the friction hurdle "
@@ -1352,7 +1352,7 @@ def score_option_fires(fires_by_side: Mapping[tuple[str, str], Sequence[tuple[Fi
     (``entry_inside_flatten_window``): the live engine returns before it proposes, so scoring it would
     count a guaranteed round trip the selector never takes. The underlying tier refuses the same entries.
     """
-    from tbot.compute.opening_drive import lab_budget
+    from tbot.compute.contract_selection import lab_budget
     from tbot.risk.exits import too_late_to_open
 
     cfg = selection_config(config if config is not None else paper_config(), float_in_force)

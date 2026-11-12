@@ -670,12 +670,12 @@ def test_a_changed_selection_constant_pooled_with_the_old_registry(monkeypatch):
     """The module-level numbers the pick reads (the expiry floor, the session length behind the decay
     ceiling, the decay the exit ladder assumes, the budget the control is held to) are selection rule
     too: a code change to one is a new registry."""
-    from tbot.compute import opening_drive as od
+    from tbot.compute import contract_selection as cs
     base = ea.registry_hash(CFG)
-    monkeypatch.setattr(od, "MIN_DTE", od.MIN_DTE + 1)
+    monkeypatch.setattr(cs, "MIN_DTE", cs.MIN_DTE + 1)
     assert ea.registry_hash(CFG) != base, "the expiry floor moved and the hash did not"
     monkeypatch.undo()
-    monkeypatch.setattr(od, "SESSION_HOURS", od.SESSION_HOURS + 1.0)
+    monkeypatch.setattr(cs, "SESSION_HOURS", cs.SESSION_HOURS + 1.0)
     assert ea.registry_hash(CFG) != base, "the session length behind the decay ceiling moved"
     monkeypatch.undo()
     real = ea.ExitRules
@@ -699,7 +699,7 @@ def test_a_selection_key_the_drive_reads_was_left_out_of_the_registry():
     import inspect
     import textwrap
 
-    from tbot.compute import opening_drive as od
+    from tbot.compute import contract_selection as cs
     from tbot.risk import rules
 
     def keys_read(fn, module) -> set[str]:
@@ -724,9 +724,9 @@ def test_a_selection_key_the_drive_reads_was_left_out_of_the_registry():
     # `DriveFilter.build` is where the selection's constants are read since the stage tests
     # became named pure functions (13 Oct 2026); `select_contract` stays in the scan so a key
     # read there again is still caught.
-    read = (keys_read(od.select_contract, od) | keys_read(od.DriveFilter.build, od)
-            | keys_read(od.lab_budget, od)
-            | keys_read(od._budget_share, od) | keys_read(rules.passes_liquidity, rules))
+    read = (keys_read(cs.select_contract, cs) | keys_read(cs.DriveFilter.build, cs)
+            | keys_read(cs.lab_budget, cs)
+            | keys_read(cs._budget_share, cs) | keys_read(rules.passes_liquidity, rules))
     assert {"single_leg_delta_min", "single_leg_delta_max", "max_dte", "min_premium"} <= read, (
         "the key scan found nothing: it no longer reads the drive")
     named = set(ea.protocol(CFG)["selection"]["config"])

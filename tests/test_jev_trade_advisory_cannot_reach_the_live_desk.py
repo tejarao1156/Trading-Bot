@@ -38,6 +38,7 @@ LIVE_ORDER_PATH = (
     "tbot.compute.long_term", "tbot.compute.decision", "tbot.compute.money_gate",
     "tbot.compute.signal_desk", "tbot.compute.opening_drive", "tbot.compute.macd_rsi",
     "tbot.strategy_space",
+    "tbot.compute.contract_selection",  # the drive's contract pick, shared (11 Nov 2026)
 )
 
 

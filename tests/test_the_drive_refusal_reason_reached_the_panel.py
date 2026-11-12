@@ -176,7 +176,7 @@ def test_a_pre_bell_book_refusal_carries_the_same_sentence_the_log_carries(
         app, snapshot, fires, caplog):
     """The panel and the INFO log say one thing, so a reader of either is told
     the same cause. The log line is `select_contract`'s own."""
-    with caplog.at_level("INFO", logger="tbot.compute.opening_drive"):
+    with caplog.at_level("INFO", logger="tbot.compute.contract_selection"):
         _, errors = _propose(app, snapshot)
 
     logged = [r.getMessage() for r in caplog.records

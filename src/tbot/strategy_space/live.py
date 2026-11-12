@@ -1519,14 +1519,14 @@ class StrategySpaceRuntime:
             return _NoContract(f"contract selection failed ({type(exc).__name__}: {exc})")
 
     def _select(self, ctx: StageContext, direction: str, *, real: bool) -> _Candidate | _NoContract:
-        from tbot.compute.drive_next_best import held_contracts
-        from tbot.compute.marketview import entry_limit
-        from tbot.compute.opening_drive import (
+        from tbot.compute.contract_selection import (
             DriveReading,
             drive_budget,
             drive_funnel,
             select_contract,
         )
+        from tbot.compute.drive_next_best import held_contracts
+        from tbot.compute.marketview import entry_limit
         from tbot.compute.repricer import reprice
         from tbot.risk.portfolio import affordable_cap
 

@@ -267,6 +267,7 @@ literal table name either."""
 DECISION_PATH_FILES = (
     "src/tbot/engine.py", "src/tbot/risk/order.py", "src/tbot/compute/long_term.py",
     "src/tbot/compute/opening_drive.py", "src/tbot/compute/macd_rsi.py",
+    "src/tbot/compute/contract_selection.py",
     "src/tbot/compute/signal_desk.py", "src/tbot/compute/decision.py",
     "src/tbot/compute/money_gate.py",
 )

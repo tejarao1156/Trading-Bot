@@ -62,6 +62,7 @@ import sqlite3
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 
+from tbot.compute.contract_selection import select_contract
 from tbot.compute.long_term import LONG_TERM, contract_cost, pick_contract
 from tbot.compute.long_term import profile_from_config as long_term_profile_from_config
 from tbot.compute.macd_rsi import STRATEGY as MACD_RSI_STRATEGY
@@ -70,7 +71,7 @@ from tbot.compute.macd_rsi import evaluate_bars as macd_rsi_evaluate_bars
 from tbot.compute.macd_rsi import exit_reading as macd_rsi_exit_reading
 from tbot.compute.macd_rsi import profile_from_config as macd_rsi_profile_from_config
 from tbot.compute.macd_rsi import read_five as macd_rsi_read_five
-from tbot.compute.opening_drive import ChartInput, read_drive, select_contract
+from tbot.compute.opening_drive import ChartInput, read_drive
 from tbot.compute.timeto import market_date
 from tbot.config import DEFAULTS
 from tbot.learning import parameter_tuner, tier_promotion

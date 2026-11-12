@@ -776,7 +776,7 @@ def _morning_proposal(app, book, caplog):
     propose = _make_proposer(app.config, app.dashboard,
                              app.dashboard.opening_drive_log)
     result = CycleResult(at=AT, level=Level.L4_FULL, market_open=True)
-    with caplog.at_level("INFO", logger="tbot.compute.opening_drive"):
+    with caplog.at_level("INFO", logger="tbot.compute.contract_selection"):
         intents = [i for i in propose(book, [], result)
                    if (i.meta or {}).get("strategy") == "opening_drive"]
     return intents, result
@@ -854,7 +854,7 @@ def test_with_the_new_key_at_sixteen_the_two_book_guards_change_no_pick(
     this change -- and it must exist, so an over-strict guard cannot pass by both
     sides returning nothing.
     """
-    from tbot.compute import opening_drive as od
+    from tbot.compute import contract_selection as cs
     rolled = config | {NEW: 16.0}
     expiry = DAY + dt.timedelta(days=3)
 
@@ -884,8 +884,8 @@ def test_with_the_new_key_at_sixteen_the_two_book_guards_change_no_pick(
                 for name, at, book in cases]
 
     with_guards = picks()
-    monkeypatch.setattr(od, "book_refusal", lambda snapshot, reading: None)
-    monkeypatch.setattr(od, "_row_predates_open", lambda quote, opened: False)
+    monkeypatch.setattr(cs, "book_refusal", lambda snapshot, reading: None)
+    monkeypatch.setattr(cs, "_row_predates_open", lambda quote, opened: False)
     without_guards = picks()
     assert [p.occ_symbol if p else None for _, p in with_guards] == \
            [p.occ_symbol if p else None for _, p in without_guards]
@@ -1055,7 +1055,7 @@ def test_a_cached_warm_row_stamp_let_the_proposer_make_an_order_on_an_unstamped_
         propose = _make_proposer(app.config, app.dashboard,
                                  app.dashboard.opening_drive_log)
         result = CycleResult(at=at, level=Level.L4_FULL, market_open=True)
-        with caplog.at_level("INFO", logger="tbot.compute.opening_drive"):
+        with caplog.at_level("INFO", logger="tbot.compute.contract_selection"):
             intents = [i for i in propose(book, [], result)
                        if (i.meta or {}).get("strategy") == "opening_drive"]
         return intents, result

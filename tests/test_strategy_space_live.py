@@ -1016,8 +1016,8 @@ def real_selection(monkeypatch):
         wanted = "C" if reading.direction == "up" else "P"
         return next((q for q in snapshot.quotes if q.right == wanted), None)
 
-    monkeypatch.setattr("tbot.compute.opening_drive.select_contract", select_contract)
-    monkeypatch.setattr("tbot.compute.opening_drive.drive_budget", lambda *a, **k: 100.0)
+    monkeypatch.setattr("tbot.compute.contract_selection.select_contract", select_contract)
+    monkeypatch.setattr("tbot.compute.contract_selection.drive_budget", lambda *a, **k: 100.0)
     monkeypatch.setattr("tbot.risk.portfolio.affordable_cap", lambda *a, **k: 100.0)
     monkeypatch.setattr("tbot.compute.repricer.reprice",
                         lambda q, **k: SimpleNamespace(theo=q.mid, quote=q))
