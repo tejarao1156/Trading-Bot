@@ -125,6 +125,10 @@ PANELS = [
     # /api/shadow_auto_promotions. `shadowAutoPromotionsHtml` always writes a sentence even
     # when the endpoint did not answer or nothing has been auto-applied yet.
     ("Shadow auto-promotion",   "shadow-auto-promotions", False),
+    # DRIVE-EARN-BACK (11 Nov 2026): opening_drive's readiness to earn real trading back, from
+    # /api/drive_earn_back. `driveEarnBackHtml` always writes a sentence even when the endpoint
+    # did not answer or it is not yet eligible.
+    ("Drive earn-back",         "drive-earn-back",       False),
     # Header chips drawn through `draw()`. Their text is set unconditionally (chip()), so a
     # blank one is the chip failing. c-ext, c-cal, c-view and the global strip are hidden
     # by design and are excused in the guard with their reasons instead.

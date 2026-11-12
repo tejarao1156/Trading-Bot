@@ -1590,6 +1590,27 @@ class Engine:
     back into this or any other decision.
     """
 
+    _long_term_trend_shadow: dict[str, object] | None = field(default=None, repr=False)
+    """LONG-TERM-TREND-SHADOW (11 Nov 2026): the real chart-reading verdict
+    (:func:`tbot.risk.exits.donchian_trend_verdict`, via :meth:`_trend_verdict`) THIS cycle
+    already computed for the one ``long_term`` lot it processed, if any --
+    ``occ_symbol``/``opened_at``/``venue``/``price_paid``/``quantity``/``verdict``/
+    ``sellable``. Re-established every cycle (reset to ``None`` at the top of :meth:`tick`,
+    set only inside the ``is_long_term`` branch of :meth:`_run_exits`), never accumulated
+    across cycles -- the identical pattern :attr:`_long_term_giveback_shadow` already
+    established.
+
+    Before this existed, :meth:`_trend_verdict`'s own return value was computed (it has no
+    strategy check once ``trend_mode`` is on) and then discarded for a ``long_term`` lot,
+    because ``long_term_exits.decide`` has zero trend logic on either side, by design.
+    :meth:`long_term_trend_shadow` is the one reader, read once per cycle by ``Application``,
+    which persists it as evidence via
+    ``tbot.learning.long_term_trend_shadow.record_trend_shadow_reading`` -- never fed back
+    into this or any other decision. Unlike the give-back shadow, this one is NOT blind across
+    a restart: ``donchian_trend_verdict`` needs only bar history since ``opened_at``, not a
+    running high-water mark this process itself must have observed first.
+    """
+
     _no_bid_cycles: dict[str, int] = field(default_factory=dict)
     """Consecutive open-session cycles a held contract has had no bid.
 
@@ -1679,6 +1700,8 @@ class Engine:
         # LONG-TERM-GIVEBACK-SHADOW: the same reset, for the same reason -- a cycle where
         # `_run_exits` does not run (market closed) must not keep serving a stale reading.
         self._long_term_giveback_shadow = None
+        # LONG-TERM-TREND-SHADOW: the same reset, for the same reason.
+        self._long_term_trend_shadow = None
         # This cycle's two stopwatches (OPS-D1). Claimed here, from the loop,
         # where the clock it holds was made: see `tbot.ops.hostclock` for why a
         # monotonic budget cannot see the host sleep and the wall clock can.
@@ -3767,6 +3790,20 @@ class Engine:
         """
         return self._long_term_giveback_shadow
 
+    def long_term_trend_shadow(self) -> dict[str, object] | None:
+        """The real chart-reading verdict (:class:`tbot.risk.exits.TrendVerdict`, already
+        computed by :meth:`_trend_verdict`) THIS cycle held for the one ``long_term`` lot it
+        processed, or ``None`` when there was none this cycle -- the mode off, nothing held,
+        or no ``long_term`` lot was processed at all this cycle. See
+        :attr:`_long_term_trend_shadow`'s own docstring.
+
+        The ONE public reader (LONG-TERM-TREND-SHADOW, 11 Nov 2026) -- a plain accessor,
+        never a mutation. Called from ``Application``, which persists the result via
+        ``tbot.learning.long_term_trend_shadow.record_trend_shadow_reading`` -- never fed
+        back into any decision.
+        """
+        return self._long_term_trend_shadow
+
     @staticmethod
     def _next_tesla_event_date(now: dt.datetime) -> dt.date | None:
         """The next known Tesla earnings or deliveries date on or after ``now``, or ``None``.
@@ -4296,6 +4333,7 @@ class Engine:
         # exit-side context this cycle", never a stale position's data.
         self._long_term_exit_snapshot = None
         self._long_term_giveback_shadow = None
+        self._long_term_trend_shadow = None
         closed: list[str] = []
         # A held contract this cycle's source does not quote is still a held
         # contract, and it is the one most in need of an exit.
@@ -4628,6 +4666,25 @@ class Engine:
                                 "price_paid": pos.avg_cost,
                                 "quantity": pos.quantity,
                                 "reading": giveback_reading,
+                            }
+                        # LONG-TERM-TREND-SHADOW (11 Nov 2026): `trend_verdict` above was
+                        # already computed by `_trend_verdict` (it has no strategy check once
+                        # `trend_mode` is on) and was about to be discarded, since `decision`
+                        # came from `long_term_exits.decide` and never reads it. Captured
+                        # here, read back once per cycle by `Application` via
+                        # `long_term_trend_shadow()`, and persisted as evidence only -- never
+                        # fed into `decision` above or any other real choice. `None` when the
+                        # mode is off (nothing read, kept or written -- same as
+                        # `_trend_verdict` itself).
+                        if trend_verdict is not None:
+                            self._long_term_trend_shadow = {
+                                "occ_symbol": pos.occ_symbol,
+                                "opened_at": pos.opened_at,
+                                "venue": pos.venue or VENUE_UNKNOWN,
+                                "price_paid": pos.avg_cost,
+                                "quantity": pos.quantity,
+                                "verdict": trend_verdict,
+                                "sellable": sellable,
                             }
                     else:
                         decision = should_exit(

@@ -770,6 +770,12 @@ KNOWN_READERS = {
         "does not read shadow_prediction at all -- the one match is a module-docstring "
         "mention (candidate_verdict grades strategy_parameter_candidate's own resolved rows, "
         "completely apart from shadow_prediction), not a query"),
+    "src/tbot/learning/drive_earn_back.py": (
+        "does not read shadow_prediction directly -- the matches are docstring mentions of "
+        "what it calls. Its only data path is tier_promotion.compute_eligibility, the SAME "
+        "_graded_rows the promotion gate above uses, filtered on the SAME exact STRATEGY_TAGS; "
+        "RICH_LIFTED_SIGNAL and the arm rows are excluded by that filter already, not "
+        "re-decided here, same pattern as parameter_tuner.py above"),
     "src/tbot/llm/jev_trade_inputs.py": (
         "the trade-advisory sidecar's own read-only door (TRADE-ADVISORY, 8 Nov 2026): "
         "filters on rank = 1 AND signal IN KNOWN_STRATEGIES (the exact four real-proposer "

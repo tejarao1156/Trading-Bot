@@ -632,6 +632,82 @@ request conflicts with one, say so before building.
   reverting the ceiling itself back to 5 needs a code change, not a settings row. Files:
   `src/tbot/compute/long_term.py`, `src/tbot/storage/config_table.py`, `src/tbot/config.py`.
   Tests: `tests/test_long_term_config.py`, `tests/test_long_term_compute.py`.
+  *Give-back shadow, 2026-11-10 (LONG-TERM-GIVEBACK-SHADOW), paper account only:* the operator's
+  own words, repeated across several nights: "I did not able to identify the reversals and
+  everything... need to fix that." `long_term`'s real exit function
+  (`tbot.risk.long_term_exits.decide`) has only the flat +15% target / -20% stop -- no profit-
+  protection rung at all. Confirmed live: two real calls on 9 Nov 2026 peaked at +$40/+$35 then
+  closed the session at -$110/-$100 with nothing selling them, a real $255 swing. **What was
+  actually wrong was not a missing indicator.** `tbot.risk.exit_arms.giveback_step` -- the
+  PROFIT-TURN give-back rung already live for `opening_drive`/`macd_rsi`/`strategy_space` -- has
+  no strategy check and was already being computed every cycle for `long_term`'s own lots too;
+  the reading was simply thrown away, because `long_term_exits.decide` never read it. What
+  changes: the already-computed reading is now captured
+  (`tbot.learning.long_term_giveback_shadow`, a new `long_term_giveback_shadow` table) and
+  persisted as evidence, shadow-only -- **never applied, never fed back into the real exit
+  decision.** The same restart-eligibility gap this rung's `ArmState` already has for every
+  other strategy applies here too: a lot opened before this process started cannot be measured
+  until it closes and reopens. **Not claimed: any edge.** Only 5-8 real `long_term` trades exist
+  ever, far below the 30-trade floor, and a give-back rule reacts to single-day noise, which may
+  sit in tension with this strategy's own "2 weeks to a month" design intent -- this ships to
+  collect evidence, not because one is expected. **Paper only, and enforced:** `giveback_enabled`
+  is already a paper-only, position-generic switch (PROFIT-TURN); nothing here changes its own
+  pin. Rollback needs no deploy: there is nothing live to roll back, since this module cannot
+  write anything but its own evidence table (`tests/
+  test_long_term_giveback_shadow_cannot_reach_the_live_desk.py`). Files:
+  `src/tbot/learning/long_term_giveback_shadow.py`, `src/tbot/storage/schema.sql` (new table),
+  `src/tbot/engine.py` (`_long_term_giveback_shadow`, `long_term_giveback_shadow()`),
+  `src/tbot/app.py` (`_record_long_term_giveback_shadow`). Tests: `tests/
+  test_long_term_giveback_shadow.py`, `tests/test_long_term_giveback_shadow_app_wiring.py`,
+  `tests/test_long_term_giveback_shadow_cannot_reach_the_live_desk.py`,
+  `tests/test_engine_long_term_exit_snapshot.py` (extended).
+  *Trend/reversal shadow, both sides, 2026-11-11 (LONG-TERM-TREND-SHADOW), paper account only:*
+  the operator's own words, 11 Nov 2026: "once the market goes up, this is the second one, when
+  the market goes up, you are still losses, and market goes up, you have to sell it, understand
+  this reversing, then sell it, and you can buy in the bottom right. What do you do about it?",
+  and, asked to have this researched before anything was built: "can you understand this
+  research on this and fix these?" Research found the mechanism the operator is describing
+  already exists -- `tbot.risk.exits.donchian_trend_verdict` ("TR-DON(N)") reads TSLA's own
+  closed 1-minute bars and calls a reversal on a new N-bar channel break -- but it is wired only
+  into the shared exit ladder (`opening_drive`/`macd_rsi`/`strategy_space`), never `long_term`,
+  and even there it fires **profit-only**, deliberately, after a measured loss-side record of 0
+  wins in 6 stops on a DIFFERENT, ~1-hour-hold strategy (`docs/audit/DESIGN-exits-v2.md` F10) --
+  a plan to shadow-test the loss side and "revisit at 30 rows" was written in that same design
+  doc and never executed (`exit_shadow` holds real rows for 8 other shadow arms and zero for any
+  trend/loss-cut rule). That old evidence does not transfer to `long_term` either way -- F10 was
+  measured on a ~1-hour hold, and `long_term` rides 2 weeks to a month -- so this collects fresh,
+  `long_term`-specific evidence, **on both the profit and the loss side**, reusing
+  `donchian_trend_verdict` exactly as written: a new `long_term_trend_shadow` table
+  (`tbot.learning.long_term_trend_shadow`), fed by the SAME verdict `Engine._trend_verdict`
+  already computes every cycle for `long_term`'s own lots (no strategy check once `trend_mode`
+  is on), captured and persisted as evidence only -- **never applied, never fed back into the
+  real exit decision**, mirroring LONG-TERM-GIVEBACK-SHADOW's own pattern exactly. The
+  motivating case: TSLA 395C and TSLA 400C both closed via the plain -20% stop on 10 Nov 2026
+  (net -$195.13 and -$165.13) with no reversal-aware rule in play on either side. **Explicitly
+  separate and NOT built here: an automatic rebuy after a reversal-sell.** The research brief
+  found this specific idea -- sell near the top, buy at the bottom -- already tested at scale
+  (`docs/audit/research/overnight-and-reversal.md`, 3 Oct 2026, 2,002 real TSLA sessions): even
+  a perfect oracle that always sells the exact top and buys the exact bottom earns about what a
+  random path offers by chance. Scoped out on that evidence and stated to the operator, who did
+  not ask for it to be added back in; it needs its own, separate, explicit ask with a new reason
+  to revisit that finding, not just that a lot is down today. **One genuine advantage over its
+  sibling's restart gap:** `donchian_trend_verdict` needs only bar history since `opened_at`, not
+  a running high-water mark this process itself must have observed first, so a restart does not
+  blind this mechanism the way it blinds the give-back shadow (`tests/
+  test_engine_long_term_exit_snapshot.py::test_a_lot_opened_before_process_started_at_still_produces_a_real_trend_verdict`).
+  **Not claimed: any edge.** F10's negative loss-side record, and the 3 Oct oracle-level null
+  result on the "buy the bottom" half, are both real, measured reasons for caution, not
+  overridden here -- this ships to find out for `long_term` specifically, on a sample that does
+  not yet exist, not because either prior result is expected to flip. **Paper only, and
+  enforced:** `exit_trend_mode` is already a paper-only key on a prod profile (unchanged by this
+  build); nothing here changes its own pin, and this module cannot write anything but its own
+  evidence table (`tests/test_long_term_trend_shadow_cannot_reach_the_live_desk.py`). Rollback
+  needs no deploy: nothing live to roll back. Files: `src/tbot/learning/long_term_trend_shadow.py`,
+  `src/tbot/storage/schema.sql` (new table), `src/tbot/engine.py` (`_long_term_trend_shadow`,
+  `long_term_trend_shadow()`), `src/tbot/app.py` (`_record_long_term_trend_shadow`). Tests:
+  `tests/test_long_term_trend_shadow.py`, `tests/test_long_term_trend_shadow_app_wiring.py`,
+  `tests/test_long_term_trend_shadow_cannot_reach_the_live_desk.py`,
+  `tests/test_engine_long_term_exit_snapshot.py` (extended).
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders
   through on a budget with room for fewer.
@@ -830,6 +906,67 @@ request conflicts with one, say so before building.
   index.html` (the panel). Tests: `tests/test_shadow_auto_promotion.py`,
   `tests/test_shadow_auto_promotion_cannot_reach_long_term.py`,
   `tests/test_config_sync_apply_tuned_row.py`, `tests/test_shadow_auto_promotions_endpoint.py`.
+- **opening_drive earn-back readiness, visible but never self-applying (DRIVE-EARN-BACK,
+  11 Nov 2026), paper account only.** The operator's own words, this session: "What I did or
+  what I declared .md files for the question number one, and just make this happen" -- give
+  `opening_drive` (locked out of real trading since 29 Oct 2026, 32% win rate) a real path to
+  earn its way back, using whatever this codebase has already declared for this shape of
+  decision, never a new, one-off scheme.
+
+  **The deadlock, found by research, confirmed live.** `opening_drive`'s real-trading gate
+  (`Application._opening_drive_intents`) computes `earned_confidence` fresh every cycle from
+  `path_performance[OPENING_DRIVE]` -- there is no separate "locked" flag to flip; if fresh
+  evidence reached it, the strategy would already re-earn its own confidence automatically,
+  by design. The catch: `path_performance` is built by `tbot.learning.calibration.calibrate`
+  from `reflections` -- REAL resolved trades only. While `opening_drive` places zero real
+  orders, that record is frozen at its 29-Oct state forever. A genuine deadlock, not a missing
+  feature, and not fixed by this entry alone (see below).
+
+  **What is already declared for exactly this question, reused as-is.**
+  `tbot.learning.tier_promotion.compute_eligibility` -- built for "is a strategy's shadow
+  record good enough to trust", reading `shadow_prediction` (the table `opening_drive` can
+  still produce evidence into while locked out of real trading, per the OPENING-DRIVE-SHADOW-
+  GAP fix, 9 Nov 2026) -- already carries the bar this repository uses everywhere else to
+  trust a result (30 trades, 5 trading days, 80% win rate, avg P&L >= $0) and had zero live
+  callers before this. No new statistic, no new floor invented here.
+
+  **What this ships.** `tbot.learning.drive_earn_back.maybe_run_nightly`: once a trading day,
+  after the close, computes and returns `opening_drive`'s real `EligibilitySnapshot` via
+  `compute_eligibility` -- the same once-a-day gate idiom every sibling nightly caller already
+  uses, its own state file. `Application._run_drive_earn_back_nightly` logs the result loudly
+  (an ELIGIBLE verdict is a `log.warning`, not a quiet info line) and serves it read-only at
+  `GET /api/drive_earn_back` and a dashboard panel (CLAUDE.md section 7: the dashboard stays
+  read-only -- no button here, and there will not be one). This module writes NOTHING to the
+  real ledger: no settings row, no order, not even its own evidence table -- only the small
+  once-a-day state marker every sibling nightly gate already writes.
+
+  **The one and only way real trading actually resumes**: a new settings key,
+  `opening_drive_earn_back_override` (default `False`), checked in exactly one place --
+  `_opening_drive_intents`'s own confidence gate, as `confidence < act_threshold and not
+  earn_back_override` -- so a low `earned_confidence` is bypassed if, and only if, the
+  operator has set this key by hand, after reading the readiness snapshot, via `python -m
+  tbot.storage.config_sync --set opening_drive_earn_back_override true`. Never written by
+  `drive_earn_back`, never written by any nightly job, never a dashboard control. This closes
+  the "open gap" the research brief flagged: a confirmed-eligible verdict previously had no
+  wire to actually unblock the real gate at all.
+
+  **Not claimed: that 30 fresh trades proves anything, or that the 80%-win bar is the right
+  one for re-admitting a strategy to real trading rather than just trusting a shadow
+  result.** It is the same bar this repository already uses everywhere else, reused rather
+  than invented, chosen over a lower one specifically because resuming real order flow is a
+  bigger step than a shadow strategy's own settings tweak (`SHADOW_AUTO_PROMOTION`'s 5-trade
+  bar). **Paper only, and enforced:** a prod profile, or any real-money venue's credentials,
+  runs `opening_drive_earn_back_override` at `False` whatever a row or a line says
+  (`OPENING_DRIVE_EARN_BACK_PINNED`). The key is new, so no stale settings row seeded from an
+  old default can outrank it. Rollback needs no deploy and is one row to **set**, not clear:
+  `opening_drive_earn_back_override` false (it already is, by default), then a restart.
+  Files: `src/tbot/learning/drive_earn_back.py` (new), `src/tbot/config.py`
+  (`opening_drive_earn_back_override`, `OPENING_DRIVE_EARN_BACK_PINNED`), `src/tbot/app.py`
+  (`_run_drive_earn_back_nightly`, and the one-line gate bypass in `_opening_drive_intents`),
+  `src/tbot/web/api.py` (`GET /api/drive_earn_back`), `src/tbot/web/static/index.html` (the
+  panel). Tests: `tests/test_drive_earn_back.py`, `tests/test_drive_earn_back_app_wiring.py`,
+  `tests/test_drive_earn_back_cannot_reach_the_live_desk.py`,
+  `tests/test_drive_earn_back_endpoint.py`, `tests/test_opening_drive_earn_back_override_gate.py`.
 
 ## 6. Failure and resilience
 

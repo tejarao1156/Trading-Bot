@@ -191,6 +191,12 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
     r["/api/daily_review"] = {"available": False, "status": "not_produced",
                               "note": "no board has been written yet", "written_at": None,
                               "days": None, "tokens": None}
+    # DRIVE-EARN-BACK (11 Nov 2026): opening_drive's real-trading readiness -- synthetic but
+    # shaped exactly as the real endpoint serves it. Not yet eligible is the honest, current
+    # state.
+    r["/api/drive_earn_back"] = {
+        "available": True, "eligible": False, "trades": 0, "trading_days": 0,
+        "win_rate": None, "avg_pnl_dollars": None, "override_active": False, "reasons": []}
     # MC-1: the money-confidence banner's read (synthetic numbers, as_of a
     # moment ago so the banner is not drawn stale).
     r["/api/money_confidence"] = {

@@ -22,6 +22,7 @@ import datetime as dt
 from tbot.broker.base import Fill
 from tbot.broker.simulator import SimulatedBroker
 from tbot.config import load_config
+from tbot.data.bars import Bar, BarSeries
 from tbot.data.chain import ChainSnapshot
 from tbot.engine import Engine
 from tbot.market_calendar import ET
@@ -56,6 +57,19 @@ def snapshot_of(*quotes, at: dt.datetime = OPEN) -> ChainSnapshot:
 def bought(pf: Portfolio, occ: str, price: float, at: dt.datetime) -> None:
     pf.apply_fill(Fill(occ_symbol=occ, quantity=1, price=price, fees=0.0, filled_at=at,
                        spread_at_fill=0.04), fill_key=f"buy-{occ}-{at.isoformat()}")
+
+
+def _falling_chart() -> BarSeries:
+    """Flat at 350 from 10:30 through 10:57, then a new 10-bar low at 10:58 and 10:59 -- a
+    CALL's adverse edge, mirroring ``tests/test_profit_turn_trend.py``'s own
+    ``_falling_chart``, anchored to this file's own ``OPEN`` (11:00 ET)."""
+    start = OPEN - dt.timedelta(minutes=30)                                  # 10:30
+    closes = {start + dt.timedelta(minutes=i): 350.0 for i in range(28)}     # 10:30 .. 10:57
+    closes[start + dt.timedelta(minutes=28)] = 349.0                          # 10:58
+    closes[start + dt.timedelta(minutes=29)] = 348.5                          # 10:59
+    rows = [Bar(ts=ts, open=c, high=c, low=c, close=c, volume=1000.0)
+            for ts, c in sorted(closes.items())]
+    return BarSeries("TSLA", "1m", rows)
 
 
 def engine_for(pf: Portfolio, snap: ChainSnapshot, *, now: dt.datetime = OPEN,
@@ -250,3 +264,118 @@ def test_the_giveback_shadow_does_not_survive_a_cycle_where_run_exits_is_skipped
     after_close = OPEN.replace(hour=21, minute=0)
     eng.tick(after_close)
     assert eng.long_term_giveback_shadow() is None
+
+
+# -------------------------------------------------------- long_term_trend_shadow
+def test_no_long_term_lot_held_reads_as_none_for_the_trend_shadow_too():
+    occ = "TSLA261030C00400000"
+    q = quote(occ_symbol=occ, expiry=dt.date(2026, 10, 30), strike=400.0,
+             bid=10.00, ask=10.10, last=10.05, delta=0.35, open_interest=500)
+    snap = snapshot_of(q)
+    pf = Portfolio(starting_cash=5000.0)
+    eng = engine_for(pf, snap, marks=lambda: {})
+    eng.tick(OPEN)
+    assert eng.long_term_trend_shadow() is None
+
+
+def test_a_held_long_term_lot_populates_the_trend_shadow_this_cycle():
+    """Loss side, deliberately -- the motivating case: a lot down against its cost, with the
+    chart-reading exit able to see the reversal attempt the flat -20% stop cannot."""
+    occ = "TSLA261030C00400000"
+    q = quote(occ_symbol=occ, expiry=dt.date(2026, 10, 30), strike=400.0,
+             bid=10.00, ask=10.10, last=10.05, delta=0.35, open_interest=500)
+    snap = snapshot_of(q)
+    pf = Portfolio(starting_cash=5000.0)
+    opened = OPEN - dt.timedelta(days=5)
+    bought(pf, occ, 12.00, opened)                     # paid more than the current bid
+
+    ltlog = LongTermLog(path=None)
+    ltlog.note_entry(opened.date(), occ=occ, filled_at=opened, side="call", qty=1)
+
+    eng = engine_for(pf, snap, marks=lambda: {occ: 10.05},
+                     long_term_lot=lambda pos: ltlog.lot_side(pos) is not None,
+                     exit_rules=ExitRules(trend_mode="shadow"),
+                     fetch_bars=lambda _now: _falling_chart())
+    eng.tick(OPEN)
+
+    shadow = eng.long_term_trend_shadow()
+    assert shadow is not None
+    assert shadow["occ_symbol"] == occ
+    assert shadow["opened_at"] == opened
+    assert shadow["price_paid"] == 12.00
+    assert shadow["quantity"] == 1
+    assert shadow["sellable"] == 10.00
+    verdict = shadow["verdict"]
+    assert verdict.fired is True, "the falling chart is a real adverse edge for this call"
+
+
+def test_a_lot_another_strategy_opened_never_populates_the_trend_shadow():
+    occ = "TSLA261030C00400000"
+    q = quote(occ_symbol=occ, expiry=dt.date(2026, 10, 30), strike=400.0,
+             bid=10.00, ask=10.10, last=10.05, delta=0.35, open_interest=500)
+    snap = snapshot_of(q)
+    pf = Portfolio(starting_cash=5000.0)
+    opened = OPEN - dt.timedelta(minutes=30)
+    bought(pf, occ, 9.00, opened)
+
+    eng = engine_for(pf, snap, marks=lambda: {occ: 10.05},
+                     exit_rules=ExitRules(trend_mode="shadow"),
+                     fetch_bars=lambda _now: _falling_chart())
+    eng.tick(OPEN)
+    assert eng.long_term_trend_shadow() is None
+
+
+def test_the_trend_shadow_does_not_survive_a_cycle_where_run_exits_is_skipped():
+    """Mirrors ``test_the_giveback_shadow_does_not_survive_a_cycle_where_run_exits_is_skipped``
+    exactly, for the sibling snapshot: both are reset at the same two points."""
+    occ = "TSLA261030C00400000"
+    q = quote(occ_symbol=occ, expiry=dt.date(2026, 10, 30), strike=400.0,
+             bid=10.00, ask=10.10, last=10.05, delta=0.35, open_interest=500)
+    pf = Portfolio(starting_cash=5000.0)
+    opened = OPEN - dt.timedelta(days=5)
+    bought(pf, occ, 12.00, opened)
+    ltlog = LongTermLog(path=None)
+    ltlog.note_entry(opened.date(), occ=occ, filled_at=opened, side="call", qty=1)
+
+    eng = engine_for(pf, snapshot_of(q), marks=lambda: {occ: 10.05},
+                     long_term_lot=lambda pos: ltlog.lot_side(pos) is not None,
+                     exit_rules=ExitRules(trend_mode="shadow"),
+                     fetch_bars=lambda _now: _falling_chart())
+    eng.tick(OPEN)
+    assert eng.long_term_trend_shadow() is not None
+
+    after_close = OPEN.replace(hour=21, minute=0)
+    eng.tick(after_close)
+    assert eng.long_term_trend_shadow() is None
+
+
+def test_a_lot_opened_before_process_started_at_still_produces_a_real_trend_verdict():
+    """The giveback shadow's own restart-eligibility check (``ArmState``, keyed on
+    ``process_started_at``) has no counterpart here -- ``donchian_trend_verdict`` needs only
+    bar history since ``opened_at``, never a running high-water mark this process itself must
+    have observed first. ``process_started_at`` is set to THIS tick -- the worst case for the
+    give-back shadow's own check -- and the trend shadow still produces a real verdict,
+    confirming the advantage :mod:`tbot.learning.long_term_trend_shadow`'s own module
+    docstring states, rather than assuming it."""
+    occ = "TSLA261030C00400000"
+    q = quote(occ_symbol=occ, expiry=dt.date(2026, 10, 30), strike=400.0,
+             bid=10.00, ask=10.10, last=10.05, delta=0.35, open_interest=500)
+    snap = snapshot_of(q)
+    pf = Portfolio(starting_cash=5000.0)
+    opened = OPEN - dt.timedelta(days=5)
+    bought(pf, occ, 12.00, opened)
+
+    ltlog = LongTermLog(path=None)
+    ltlog.note_entry(opened.date(), occ=occ, filled_at=opened, side="call", qty=1)
+
+    eng = engine_for(pf, snap, marks=lambda: {occ: 10.05},
+                     long_term_lot=lambda pos: ltlog.lot_side(pos) is not None,
+                     exit_rules=ExitRules(trend_mode="shadow"),
+                     fetch_bars=lambda _now: _falling_chart(),
+                     process_started_at=OPEN)
+    eng.tick(OPEN)
+
+    shadow = eng.long_term_trend_shadow()
+    assert shadow is not None, (
+        "a restart must not blind the trend shadow the way it blinds the giveback shadow")
+    assert shadow["verdict"].fired is True

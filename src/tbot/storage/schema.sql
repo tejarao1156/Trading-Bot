@@ -1670,3 +1670,45 @@ CREATE TABLE IF NOT EXISTS long_term_giveback_shadow (
     counterfactual_pnl_dollars   REAL,            -- raw bid-to-bid gain at fired_bid, or NULL
     PRIMARY KEY (occ_symbol, opened_at)
 );
+
+-- Shadow evidence of the chart-reading trend exit on long_term's real lots, LOSS SIDE
+-- INCLUDED (LONG-TERM-TREND-SHADOW, 11 Nov 2026, see tbot.learning.long_term_trend_shadow).
+-- donchian_trend_verdict (tbot.risk.exits, "TR-DON(N)") already reads the underlying's own
+-- closed 1-minute bars every cycle for long_term's lots too (Engine._trend_verdict has no
+-- strategy check) but the verdict is discarded, because long_term_exits.decide has no trend
+-- logic on either side (architecturally isolated from the shared should_exit ladder by
+-- design). The shared ladder's own TREND rung already uses this exact function, but fires
+-- only in profit (should_exit's own net-of-fees gate) -- deliberately, after a measured
+-- loss-side record of 0 wins in 6 stops on a DIFFERENT, ~1-hour-hold strategy
+-- (DESIGN-exits-v2.md F10). This table collects long_term-specific evidence, on BOTH sides,
+-- never applied: never fed back into long_term's own exit decision, read-only evidence
+-- collection below the 30-trade floor. One row per lot (occ_symbol, opened_at), upserted
+-- every cycle for last_fired/last_bar_ts/last_reason (the verdict's own current reading, never
+-- stale -- donchian_trend_verdict is recomputed fresh from history every call, there is no
+-- "unreadable, keep the old value" case the way a bid can go stale); fired_at/fired_bar_ts/
+-- fired_mark/fired_in_profit/counterfactual_pnl_dollars latch on the FIRST cycle the verdict
+-- fired AND a sellable mark was available to price it, and are never overwritten after.
+-- counterfactual_pnl_dollars is the raw mark-to-mark gain, never net of the real round-trip
+-- friction ($15-46/contract measured elsewhere) -- stated plainly so it is never mistaken for
+-- a net result.
+-- Local disk only, like its siblings above; not on the Postgres mirror list
+-- (tbot.storage.postgres.LEDGER_TABLES).
+CREATE TABLE IF NOT EXISTS long_term_trend_shadow (
+    occ_symbol                   TEXT NOT NULL,
+    opened_at                    TEXT NOT NULL,   -- ISO, UTC: the lot's own fill time
+    venue                        TEXT NOT NULL,
+    price_paid                   REAL NOT NULL,
+    quantity                     REAL NOT NULL,
+    first_seen_at                TEXT NOT NULL,   -- UTC ISO-8601: first cycle this lot was seen
+    last_seen_at                 TEXT NOT NULL,   -- UTC ISO-8601: most recent cycle seen
+    last_fired                   INTEGER NOT NULL DEFAULT 0,  -- 0/1: this cycle's own verdict
+    last_bar_ts                  TEXT,            -- UTC ISO-8601: the verdict's own newest bar
+    last_reason                  TEXT,            -- the verdict's own plain-text reason
+    fired_at                     TEXT,            -- UTC ISO-8601: first cycle fired with a
+                                                   -- sellable mark, or NULL if never
+    fired_bar_ts                 TEXT,            -- the verdict's bar_ts that cycle, or NULL
+    fired_mark                   REAL,            -- the sellable mark that cycle, or NULL
+    fired_in_profit               INTEGER,         -- 0/1: was the lot above cost at that mark
+    counterfactual_pnl_dollars   REAL,            -- raw mark-to-mark gain at fired_mark, or NULL
+    PRIMARY KEY (occ_symbol, opened_at)
+);

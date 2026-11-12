@@ -857,6 +857,16 @@
     <div id="shadow-auto-promotions"></div>
   </section>
 
+  <!-- opening_drive earn-back readiness (DRIVE-EARN-BACK, 11 Nov 2026): a read-only view of
+       /api/drive_earn_back, computed fresh every read. This panel can never re-enable
+       opening_drive's real trading -- that is one explicit settings flip the operator runs
+       by hand (python -m tbot.storage.config_sync --set opening_drive_earn_back_override
+       true), never a control on this page. -->
+  <section class="s12" id="drive-earn-back-sec">
+    <h2 class="big">opening_drive: earn-back readiness <span class="tag" id="t-drive-earn-back"></span></h2>
+    <div id="drive-earn-back"></div>
+  </section>
+
   <section>
     <h2>What it has learned</h2>
     <div id="learning"></div>
@@ -5037,6 +5047,27 @@ function shadowAutoPromotionsHtml(d){
       +`<span class="muted">(${p.independent_n} independent trade(s), no human approved this write)</span>`
       +`</div>`).join("")+`</div>`;
 }
+// opening_drive earn-back readiness (DRIVE-EARN-BACK, 11 Nov 2026): read straight from
+// /api/drive_earn_back, nothing computed here. Read-only -- there is no button here and
+// there never will be; re-enabling real trading is one settings flip the operator runs
+// themselves, named in the text below.
+function driveEarnBackHtml(d){
+  if(!d) return '<div class="muted" style="font-size:10px">/api/drive_earn_back did not answer</div>';
+  if(d.available===false) return `<div class="empty">${esc(d.note||"drive earn-back readiness unavailable")}</div>`;
+  const bar='30 trades, 5 trading days, 80% win rate, avg P&amp;L &ge; $0';
+  const rows=[
+    `<b>${d.eligible?'ELIGIBLE':'not yet eligible'}</b> against the bar (${bar})`,
+    `${d.trades} trade(s) over ${d.trading_days} trading day(s)`,
+    `win rate ${d.win_rate==null?'—':(d.win_rate*100).toFixed(1)+'%'}, `
+      +`avg P&amp;L ${d.avg_pnl_dollars==null?'—':'$'+d.avg_pnl_dollars.toFixed(2)}`,
+    `override: <b>${d.override_active?'ON':'OFF'}</b> (opening_drive_earn_back_override)`,
+  ];
+  if(d.reasons&&d.reasons.length) rows.push('<span class="muted">'+d.reasons.map(esc).join('; ')+'</span>');
+  rows.push('<span class="muted">Nothing here can turn trading back on. Once eligible, the '
+    +'operator runs: <code>python -m tbot.storage.config_sync --set '
+    +'opening_drive_earn_back_override true</code></span>');
+  return rows.map(r=>`<div style="font-size:10.5px;margin-bottom:3px">${r}</div>`).join("");
+}
 function renderLongTerm(d){
   // Read only (LONG-TERM, 27 Oct 2026): this block shows data served by /api/long_term and
   // nothing else. It has no button and no field that could reach a trade.
@@ -8124,6 +8155,9 @@ async function refresh(){
   // Shadow auto-promotion audit trail (SHADOW-AUTO-PROMOTE, 9 Nov 2026), drawn only on the
   // Shadow/Learning pane, beside the parameter proposals it is the automatic half of.
   D.sap=await get("/api/shadow_auto_promotions");
+  // opening_drive earn-back readiness (DRIVE-EARN-BACK, 11 Nov 2026), drawn only on the
+  // Shadow/Learning pane, beside the shadow auto-promotion audit trail it sits next to.
+  D.deb=await get("/api/drive_earn_back");
   // Model-proposed Strategy Lab books, active and rejected alike (audit
   // 2026-11-07 section 3.7), drawn only on the Shadow/Learning pane beside
   // the lab table.
@@ -8172,6 +8206,9 @@ function paint(D){
   });
   dr("shadow","parameter-proposals",()=>{
     $("parameter-proposals").innerHTML=parameterProposalsHtml(D.pp);
+  });
+  dr("shadow","drive-earn-back",()=>{
+    $("drive-earn-back").innerHTML=driveEarnBackHtml(D.deb);
   });
   dr("shadow","shadow-auto-promotions",()=>{
     $("shadow-auto-promotions").innerHTML=shadowAutoPromotionsHtml(D.sap);

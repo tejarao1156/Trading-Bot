@@ -183,8 +183,10 @@ from tbot.engine import (
     ExitRequote,
 )
 from tbot.learning import shadow as shadow_loop
+from tbot.learning.drive_earn_back import maybe_run_nightly as _maybe_run_drive_earn_back
 from tbot.learning.earned import earned_confidence
 from tbot.learning.long_term_giveback_shadow import record_giveback_shadow_reading
+from tbot.learning.long_term_trend_shadow import record_trend_shadow_reading
 from tbot.learning.loop import LearningLoop
 from tbot.learning.model_proposed_books import active_books
 from tbot.learning.parameter_candidates import LongTermCandidateContext
@@ -1921,6 +1923,16 @@ class Application:
         except Exception:
             log.exception("long_term giveback shadow recording failed; trading unaffected")
 
+        # LONG-TERM-TREND-SHADOW (11 Nov 2026): the real chart-reading verdict `_run_exits`
+        # already computed this cycle for the one `long_term` lot it processed, if any,
+        # persisted as evidence only -- never fed back into `long_term`'s own exit decision,
+        # which was already made before this runs. Right after the give-back shadow for the
+        # same reason: it must never be able to delay or fail a trading decision.
+        try:
+            self._record_long_term_trend_shadow(at)
+        except Exception:
+            log.exception("long_term trend shadow recording failed; trading unaffected")
+
         # Learning runs after the cycle and can never affect it. A failure to
         # learn must not stop the bot trading, and a failure to trade must not
         # stop it learning, so this is guarded and separate.
@@ -1960,6 +1972,13 @@ class Application:
             self._run_shadow_auto_promotion(at)
         except Exception:
             log.exception("shadow-auto-promotion nightly pass failed; trading unaffected")
+
+        # DRIVE-EARN-BACK (11 Nov 2026): once a trading day, log opening_drive's real
+        # readiness to earn its way back -- never writes a settings row, never an order.
+        try:
+            self._run_drive_earn_back_nightly(at)
+        except Exception:
+            log.exception("drive-earn-back nightly pass failed; trading unaffected")
 
         if self.dashboard is not None:
             # The dashboard observes; it is never in the decision path, and a
@@ -3021,6 +3040,28 @@ class Application:
             venue=snapshot["venue"], price_paid=snapshot["price_paid"],
             quantity=snapshot["quantity"], reading=snapshot["reading"], now=now)
 
+    def _record_long_term_trend_shadow(self, now: dt.datetime) -> None:
+        """LONG-TERM-TREND-SHADOW (11 Nov 2026): persist the real chart-reading verdict
+        ``Engine._run_exits`` already computed this cycle for the one ``long_term`` lot it
+        processed, if any. Reads :meth:`tbot.engine.Engine.long_term_trend_shadow`, never
+        recomputes anything, and writes only ``long_term_trend_shadow`` -- a reading is
+        never a trade and never reaches ``long_term``'s own real exit decision, which this
+        cycle already made before this method runs.
+
+        A no-op when there is no connection yet or no ``long_term`` lot this cycle. The same
+        shape as :meth:`_record_long_term_giveback_shadow`, called right alongside it.
+        """
+        if self.conn is None:
+            return
+        snapshot = self.engine.long_term_trend_shadow()
+        if snapshot is None:
+            return
+        record_trend_shadow_reading(
+            self.conn, occ_symbol=snapshot["occ_symbol"], opened_at=snapshot["opened_at"],
+            venue=snapshot["venue"], price_paid=snapshot["price_paid"],
+            quantity=snapshot["quantity"], verdict=snapshot["verdict"],
+            sellable=snapshot["sellable"], now=now)
+
     def _run_parameter_tuner_nightly(self, now: dt.datetime) -> None:
         """TRADE-LEARNING-LOOP Phase 3: once a trading day, after the close, propose a
         bounded nudge for every strategy's own whitelisted settings key.
@@ -3114,6 +3155,34 @@ class Application:
         applied = sum(1 for o in outcomes if type(o).__name__ == "Applied")
         log.info("shadow-auto-promote nightly pass: %d candidate(s) checked, %d applied, "
                  "%d not applied", len(outcomes), applied, len(outcomes) - applied)
+
+    def _run_drive_earn_back_nightly(self, now: dt.datetime) -> None:
+        """DRIVE-EARN-BACK (11 Nov 2026): once a trading day, after the close, log
+        `opening_drive`'s real readiness to earn its way back into real trading.
+
+        A thin wrapper, the same shape as `_run_shadow_auto_promotion`:
+        `drive_earn_back.maybe_run_nightly` owns the once-a-day gate and the whole
+        eligibility read; this method only supplies this process's own connection and
+        config, and logs the result loudly. Writes nothing -- not a settings row, not an
+        order -- the one and only way `opening_drive` actually trades again is a separate,
+        explicit operator command (`opening_drive_earn_back_override`, via `config_sync`).
+        """
+        if self.conn is None:
+            return
+        snapshot = _maybe_run_drive_earn_back(self.conn, self.config, now=now)
+        if snapshot is None:
+            return
+        if snapshot.eligible:
+            log.warning(
+                "drive-earn-back: opening_drive is ELIGIBLE -- %d trades over %d trading "
+                "days, %.1f%% win rate, avg P&L $%.2f. Nothing changes until the operator "
+                "runs `python -m tbot.storage.config_sync --set "
+                "opening_drive_earn_back_override true`.",
+                snapshot.trades, snapshot.trading_days, (snapshot.win_rate or 0.0) * 100.0,
+                snapshot.avg_pnl_dollars or 0.0)
+        else:
+            log.info("drive-earn-back: opening_drive not yet eligible -- %s",
+                     "; ".join(snapshot.reasons) or "no reason given")
 
     def _record_history(self, result: CycleResult | None = None) -> None:
         """Write the cycle to local disk, then copy what is new to Postgres.
@@ -6496,7 +6565,17 @@ def _opening_drive_intents(
     )
     confidence = min(earned.confidence,
                      float(result.level.confidence_ceiling))
-    if confidence < act_threshold:
+    # DRIVE-EARN-BACK (11 Nov 2026): the ONE way this gate is ever bypassed. `earned`/
+    # `confidence` above are computed exactly as before -- this changes nothing about what
+    # the strategy has earned, only whether that earned figure is still what decides.
+    # `opening_drive_earn_back_override` is a settings row the operator sets by hand
+    # (`python -m tbot.storage.config_sync --set`), after reading `compute_eligibility`'s own
+    # readiness snapshot (`tbot.learning.drive_earn_back`, shown on the dashboard) -- never
+    # written by any nightly job, never True by default, and pinned False on a prod profile
+    # or any real-money venue's credentials (`OPENING_DRIVE_EARN_BACK_PINNED`). See
+    # `tests/test_opening_drive_earn_back_override_gate.py`.
+    earn_back_override = bool(config.get("opening_drive_earn_back_override", False))
+    if confidence < act_threshold and not earn_back_override:
         # `earned.reason` -- unproven vs. measurably losing vs. never graded --
         # used to be computed and discarded: nothing outside this module or the
         # tests ever read it, so the distinction this module exists to make was

@@ -65,6 +65,7 @@ __all__ = [
     "MANUAL_CLOSE_PINNED",
     "MANUAL_CLOSE_ROLLBACK",
     "NAN_REFUSED_DOWNSTREAM",
+    "OPENING_DRIVE_EARN_BACK_PINNED",
     "PAPER",
     "PREVIOUS_CAPS",
     "PROD",
@@ -2366,6 +2367,23 @@ DEFAULTS: dict[str, Any] = {
     # no deploy and is one row to SET, not clear: `shadow_auto_promotion_enabled` false, then
     # a restart.
     "shadow_auto_promotion_enabled": True,
+    # --- opening_drive earn-back (DRIVE-EARN-BACK, 11 Nov 2026) --- CLAUDE.md section 5.
+    # `opening_drive` has been locked out of real trading since 29 Oct 2026 (32% win rate).
+    # `tbot.learning.drive_earn_back` makes its readiness visible every night (reusing
+    # `tier_promotion.compute_eligibility`'s own 30-trade/5-day/80%-win bar, never a new one)
+    # but writes nothing that can change what the bot does -- not a settings row, not an
+    # order. THIS key is the one and only thing that can ever let `_opening_drive_intents`
+    # build a real order again below its own earned confidence: a single, explicit, human-
+    # run flip (`python -m tbot.storage.config_sync --set opening_drive_earn_back_override
+    # true`), never auto-applied by any nightly job. False by default, so nothing changes
+    # until the operator has seen the readiness snapshot and decided for themselves.
+    #
+    # **Paper only, and enforced**: `OPENING_DRIVE_EARN_BACK_PINNED` holds a prod profile (or
+    # any real-money venue's credentials) at OFF, whatever a row or a line says. The key is
+    # NEW, so no stale settings row seeded from an old default can outrank it. Rollback needs
+    # no deploy: set this back to false (it already is, by default) and restart; the
+    # underlying confidence lockout this bypasses is untouched either way.
+    "opening_drive_earn_back_override": False,
 }
 
 # Environment variable -> config key. Adding a row is the only step needed to
@@ -3233,6 +3251,20 @@ from :data:`PROD_PINNED` on purpose, as :data:`MACD_RSI_PINNED` is: that one is 
 exact equality by ``test_the_prod_pins_and_floors_come_from_the_documented_rollback``.
 :func:`enforce_profile` applies it after the environment AND after the settings table, judged
 with ``is not`` so a ``0`` or a string does not slip by.
+"""
+
+OPENING_DRIVE_EARN_BACK_PINNED: dict[str, Any] = {"opening_drive_earn_back_override": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says
+(DRIVE-EARN-BACK, 11 Nov 2026).
+
+This is the one flip that can let `opening_drive` build a real order again below its own
+earned confidence -- a real behaviour change to live order flow, the paper account's own
+decision. A prod profile, or any real-money venue's credentials, runs it OFF at every door,
+the same pattern :data:`SHADOW_AUTO_PROMOTION_PINNED` already uses. A separate dict from
+:data:`PROD_PINNED` for the same reason that one is: held to an exact equality by
+``test_the_prod_pins_and_floors_come_from_the_documented_rollback``. :func:`enforce_profile`
+applies it after the environment AND after the settings table, judged with ``is not`` so a
+``0`` or a string does not slip by.
 """
 
 SHADOW_AUTO_PROMOTION_ROLLBACK: dict[str, Any] = {"shadow_auto_promotion_enabled": False}
@@ -4235,6 +4267,16 @@ def enforce_profile(cfg: dict[str, Any],
                     "prod: %s=%r is the paper account's shadow auto-promotion; using %r. "
                     "Automatic, unapproved settings writes run on paper only", key, cfg[key],
                     pinned)
+                cfg[key] = pinned
+        # DRIVE-EARN-BACK (11 Nov 2026): the one flip that can let `opening_drive` build a
+        # real order again below its own earned confidence is the paper account's own
+        # decision. A prod profile (or any real-money venue's credentials) runs it OFF at
+        # every door.
+        for key, pinned in OPENING_DRIVE_EARN_BACK_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r would let opening_drive trade below its own earned "
+                    "confidence; using %r. Paper only", key, cfg[key], pinned)
                 cfg[key] = pinned
         # DRIVE-TRIGGER (13 Oct 2026): the earlier trigger and the one-minute re-entry gap are the
         # paper account's own decision. A FLOOR, because for both a higher number is the safer

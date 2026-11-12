@@ -882,7 +882,10 @@ BASE_DIGESTS: dict[str, str] = {
     # `vega_known`/`iv_known`-guarded shape every other proposer's order meta already has --
     # this strategy's trade record carried none before. No decision changes either way; both
     # digests updated here.
-    "_opening_drive_intents": "1a64f2c2b1ef9e755f59ddb1d7fd16fcc1e23fbdb0d613e2d2047160d3a6da93",
+    # DRIVE-EARN-BACK (11 Nov 2026) edited `_opening_drive_intents` on purpose: the confidence
+    # gate's `return []` is now bypassed when, and only when, the operator has set
+    # `opening_drive_earn_back_override` true by hand -- never written by any nightly job.
+    "_opening_drive_intents": "74c163b1b23f155acae5fc7d2703229a44a6e0d7e85c3c9ef4ea02bf33554e22",
     "_macd_rsi_intents": "4c5e5afacffebf1fd3239b05a5cfd54784e30b5a0afabbc89f57b5ca67b6e8b0",
     "_long_term_intents": "de8fdedd724999d7fd0fd1f321b9da4e73078a062f840ecc8399dda99a9624c6",
     "_macd_rsi_read": "92034bf4f20dbc7d020c405da030d9a8714e2512f7769c323e4a9a4064914c51",

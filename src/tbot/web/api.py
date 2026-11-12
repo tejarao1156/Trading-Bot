@@ -10062,6 +10062,54 @@ def create_app(state: DashboardState) -> FastAPI:
                     "note": f"the shadow auto-promotions could not be read: "
                             f"{type(exc).__name__}"}
 
+    @app.get("/api/drive_earn_back")
+    def drive_earn_back() -> dict[str, Any]:
+        """`opening_drive`'s real readiness to earn its way back into real trading
+        (DRIVE-EARN-BACK, 11 Nov 2026), computed fresh on every request --
+        `tier_promotion.compute_eligibility` is a pure read with no state of its own, the
+        same way every other eligibility read in this codebase is served.
+
+        Read-only, like every other panel here. This endpoint cannot change what the bot
+        does: `opening_drive_earn_back_override` -- the one setting that can -- is read
+        straight from the live config and shown alongside the readiness numbers, never
+        written here or by anything this endpoint calls.
+        """
+        try:
+            if state.conn is None:
+                return {"available": False, "note": "no ledger attached"}
+            from tbot.learning.tier_promotion import compute_eligibility
+
+            now = dt.datetime.now(dt.UTC)
+
+            def read(ro) -> dict[str, Any]:
+                snap = compute_eligibility(ro, "opening_drive", now=now)
+                return {
+                    "strategy": snap.strategy,
+                    "parameter_version": snap.parameter_version,
+                    "window_started_at": (snap.window_started_at.isoformat()
+                                          if snap.window_started_at else None),
+                    "trading_days": snap.trading_days,
+                    "trades": snap.trades,
+                    "wins": snap.wins,
+                    "losses": snap.losses,
+                    "unknown": snap.unknown,
+                    "win_rate": snap.win_rate,
+                    "avg_pnl_dollars": snap.avg_pnl_dollars,
+                    "eligible": snap.eligible,
+                    "reasons": list(snap.reasons),
+                }
+
+            ok, result = _ro_read(state, read)
+            if not ok:
+                return {"available": False, "note": result}
+            override = bool((state.config or {}).get("opening_drive_earn_back_override", False))
+            return {"available": True, "override_active": override, **result}
+        except Exception as exc:                    # a panel never raises
+            log.exception("drive earn-back readiness not readable")
+            return {"available": False,
+                    "note": f"the drive earn-back readiness could not be read: "
+                            f"{type(exc).__name__}"}
+
     @app.get("/api/model_proposed_books")
     def model_proposed_books() -> dict[str, Any]:
         """Every stored model-proposed Strategy Lab book, active and rejected alike
