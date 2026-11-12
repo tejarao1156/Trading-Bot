@@ -347,7 +347,7 @@ def test_every_exit_arm_the_engine_writes_has_a_reader_in_the_page(ledger, tmp_p
     for the writer this reader serves. The engine writes a row per arm; the page
     must (1) fetch the endpoint, (2) draw a row for EVERY arm in the registry, and
     (3) read every figure the endpoint serves for an arm."""
-    assert any(u.startswith("/api/exit_arms") for u in fetched_paths()), \
+    assert any(u.startswith("/api/shadow_learning/exit_arms") for u in fetched_paths()), \
         "the page never fetches /api/exit_arms"
     o = trip(ledger, 0, bought=et(9, 47), sold=et(11, 47), sell=0.80)
     for rule in ARMS:                                   # the engine's writes, one per arm

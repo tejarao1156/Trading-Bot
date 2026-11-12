@@ -333,8 +333,8 @@ __out=made;""", tmp_path=tmp_path)
 
 def test_the_potential_fetch_asks_for_the_depth_and_the_trades_fetch_for_two_hundred():
     code = script_code()
-    assert 'get("/api/potential?limit=400")' in code
-    assert 'get("/api/trades?limit=200")' in code
+    assert 'get("/api/data/potential?limit=400")' in code
+    assert 'get("/api/data/trades?limit=200")' in code
 
 
 def test_a_lone_pair_region_survives_no_other_panel_answering(tmp_path):

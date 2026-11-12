@@ -898,7 +898,7 @@ def test_the_research_runner_is_actually_called_by_something():
 def test_the_page_never_fetched_the_research_report():
     from tests.test_dashboard_render import fetched_paths
 
-    assert any(u.startswith("/api/research_daily") for u in fetched_paths())
+    assert any(u.startswith("/api/data/research_daily") for u in fetched_paths())
 
 
 def test_the_replay_cache_was_written_outside_the_data_directory(env):

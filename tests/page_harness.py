@@ -59,8 +59,14 @@ const __pending=new Promise(()=>{});
 // bootstrap makes -- which is how a test sees whether the page's scheduler
 // starts overlapping refreshes.
 const __fetches={};
+// The page reads /api/<bucket>/<name>, and the API answers it from the same handler as
+// the old /api/<name> (tbot.web.api_namespace). So a table keyed by the old path answers
+// both, as the API does, and a fetch is counted under the old path. A namespaced path the
+// API does not serve is not in this map, so it still misses.
+const __legacyOf=__LEGACY__;
 globalThis.fetch=(p)=>{
-  const key=String(p).split("?")[0];
+  const raw=String(p).split("?")[0];
+  const key=__legacyOf[raw]||raw;
   __fetches[key]=(__fetches[key]||0)+1;
   if(!(key in __responses)) return (__loaded||__answerBoot) ? Promise.resolve({ok:false,
       status:404, json: async()=>null}) : __pending;
@@ -116,7 +122,8 @@ def run_page(body: str, *, tmp_path: Path, timeout: float | None = None,
     if node is None:
         pytest.skip("node is not on PATH; the served script cannot be run here")
     prelude = (_PRELUDE.replace("__BOOT__", json.dumps(boot or {}))
-               .replace("__BOOT_ANSWERS__", "true" if boot is not None else "false"))
+               .replace("__BOOT_ANSWERS__", "true" if boot is not None else "false")
+               .replace("__LEGACY__", json.dumps(legacy_aliases())))
     prog = (prelude + "\n" + script_source() + "\n;__loaded=true;\n"
             + "(async()=>{ let __out=null;\n" + body
             + "\nconsole.log(JSON.stringify(__out));\n})()"
@@ -135,3 +142,21 @@ def run_page(body: str, *, tmp_path: Path, timeout: float | None = None,
 def js(value) -> str:
     """A Python value as a JS literal."""
     return json.dumps(value)
+
+
+def legacy_aliases() -> dict[str, str]:
+    """``{"/api/<bucket>/<name>": "/api/<name>"}`` for every namespaced route.
+
+    Built from the API's own table, so the harness answers exactly the paths the API
+    aliases. The Playwright tests use the same table through ``legacy_path``.
+    """
+    from tbot.web.api_namespace import API_NAMESPACE, namespaced_path
+    return {namespaced_path(p): p for p in API_NAMESPACE}
+
+
+def legacy_path(path: str) -> str:
+    """The old path a namespaced one aliases. Any other path is returned unchanged.
+
+    Test support only: the API never needs the reverse direction, it registers both.
+    """
+    return legacy_aliases().get(path, path)

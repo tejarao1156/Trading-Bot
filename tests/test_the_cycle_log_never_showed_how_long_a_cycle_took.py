@@ -52,4 +52,4 @@ def test_the_cycle_row_actually_calls_the_timing_reader():
         "least one call site)")
     assert "cycleTimingCell(c," in src.split("function cycleTimingCell", 1)[1], \
         "no call site passes this cycle's own row to the timing reader"
-    assert any(p.startswith("/api/cycles") for p in fetched_paths())
+    assert any(p.startswith("/api/data/cycles") for p in fetched_paths())

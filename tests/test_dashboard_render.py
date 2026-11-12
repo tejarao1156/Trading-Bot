@@ -290,7 +290,8 @@ def test_the_feature_panel_survives_a_missing_endpoint():
     same failure mode as the blank page."""
     src = script_source()
     assert "no feature registry yet" in src
-    assert '"/api/features"' in src or "'/api/features'" in src
+    # Read at its namespaced path since segregation H (the old path is an alias).
+    assert '"/api/data/features"' in src or "'/api/data/features'" in src
 
 
 def test_feature_states_are_coloured_so_planned_never_reads_as_shipped():
@@ -326,7 +327,7 @@ def test_the_strategy_lab_has_a_panel():
     has lost subsystems before: built, tested, served, and never looked at.
     """
     src = script_source()
-    assert "/api/lab" in src, "the dashboard never asks for the lab"
+    assert "/api/shadow_learning/lab" in src, "the dashboard never asks for the lab"
     assert "function renderLab(" in src
     assert "renderLab(" in src.split("async function refresh(")[1], \
         "renderLab is defined and never called from the refresh loop"
@@ -555,7 +556,8 @@ def test_the_unknown_news_bucket_panel_is_cut_with_the_news_tab():
     assert 'id="news-unknown"' not in _html(), "the News tab's third-bucket element should be gone"
     assert 'id="pane-paper"' in _html() and 'id="pane-shadow"' in _html(), \
         "the two-tab redesign markup is missing"
-    assert '"/api/news"' in src or "'/api/news'" in src, \
+    # Read at its namespaced path since segregation H (the old path is an alias).
+    assert '"/api/data/news"' in src or "'/api/data/news'" in src, \
         "the header's c-cal chip and the cycle log still need /api/news fetched"
 
 
@@ -679,6 +681,7 @@ def test_every_endpoint_the_api_serves_has_a_reader_in_the_page():
     panel, and this enumerates the routes so a new one cannot quietly join them.
     """
     from tbot.web.api import DashboardState, create_app
+    from tbot.web.api_namespace import API_NAMESPACE, namespaced_path
 
     app = create_app(DashboardState())
     asked = fetched_paths()
@@ -688,9 +691,13 @@ def test_every_endpoint_the_api_serves_has_a_reader_in_the_page():
         if not path.startswith("/api/") or path in {"/api/docs"}:
             continue
         served.append(path)
+        # An old /api/<name> path is an alias kept for scripts while callers move
+        # (segregation H). It counts as read only when the page reads its namespaced
+        # twin, /api/<bucket>/<name>, which this loop also checks as a route of its own.
+        reads = namespaced_path(path) if path in API_NAMESPACE else path
         # The call site, not the file. A route named only in a comment is a
         # route nobody fetches, and that is what this used to accept.
-        if not any(url.startswith(path) for url in asked):
+        if not any(url.startswith(reads) for url in asked):
             orphans.append(path)
     assert served, "no /api routes were enumerated at all"
     assert not orphans, f"served and never fetched by the page: {orphans}"
@@ -717,7 +724,9 @@ def test_the_reader_check_is_not_satisfied_by_a_comment():
     app = create_app(DashboardState())
     paths = {getattr(r, "path", "") for r in app.routes}
     assert "/api/drawdown" in paths, "the route this checks against is gone"
-    assert "/api/drawdown" in fetched_paths(), \
+    # The page reads it at its namespaced path since segregation H.
+    assert "/api/data/drawdown" in paths, "the namespaced route is gone"
+    assert "/api/data/drawdown" in fetched_paths(), \
         "the real call site is no longer visible to the guard"
 
     raw = script_source()
@@ -1108,7 +1117,7 @@ def test_the_refusal_log_is_read_by_the_page():
     next restart, so the durable record of every refusal had no reader at all.
     """
     src = script_source()
-    assert "/api/refusals" in src, "the page never asks for the refusal log"
+    assert "/api/data/refusals" in src, "the page never asks for the refusal log"
     assert "function renderRefusals(" in src
     assert "renderRefusals(" in src.split("async function refresh(")[1], \
         "renderRefusals is defined and never called from the refresh loop"
@@ -1123,7 +1132,7 @@ def test_the_ranked_signals_have_a_panel():
     bugs that had been fixed inside it.
     """
     src = script_source()
-    assert "/api/signals" in src
+    assert "/api/shadow_learning/signals" in src
     assert "function renderSignals(" in src
     assert "renderSignals(" in src.split("async function refresh(")[1]
     assert 'id="signals"' in _html()

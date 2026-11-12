@@ -1653,8 +1653,8 @@ def test_the_strategies_tab_made_a_request_of_its_own():
     others and drawn through ``dr`` (closed tabs are not drawn)."""
     code = script_code()
     refresh = code.split("async function refresh(")[1].split("function paint(")[0]
-    assert refresh.count('get("/api/strategies")') == 1
-    assert 'D.sp=await get("/api/strategies");' in refresh
+    assert refresh.count('get("/api/shadow_learning/strategies")') == 1
+    assert 'D.sp=await get("/api/shadow_learning/strategies");' in refresh
     block = code[code.index("const SP_FLOOR"):code.index("const READ_TIMEOUT_MS")]
     assert "get(" not in block and "fetch(" not in block
     paint = code.split("function paint(")[1]

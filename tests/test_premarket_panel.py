@@ -585,7 +585,7 @@ def test_the_premarket_panel_is_drawn_from_the_page_refresh():
 
     code = script_code()
     refresh = code.split("async function refresh(")[1].split("function paint(")[0]
-    assert 'get("/api/premarket")' in refresh
+    assert 'get("/api/data/premarket")' in refresh
     # SHADOW-PNL (6 Nov 2026) appended `spnl` right after `evs,pm` in each of
     # these three spots, so the once-trailing `evs,pm` is no longer last.
     assert re.search(r"evs,pm,spnl\]=await Promise\.all", refresh)

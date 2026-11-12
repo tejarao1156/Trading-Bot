@@ -117,6 +117,7 @@ from tbot.storage.post_exit_trace import trace_for as post_exit_trace_for
 from tbot.storage.postmortem import read_postmortems
 from tbot.storage.roundtrips import order_details, pnl_summary, read_round_trips
 from tbot.storage.trades import fill_residuals, residual_summary
+from tbot.web.api_namespace import add_namespaced_aliases
 from tbot.web.buystate import (
     CONSIDERED,
     ORDER,
@@ -12480,6 +12481,10 @@ def create_app(state: DashboardState) -> FastAPI:
         if not page.exists():
             return JSONResponse({"error": "dashboard not built"}, status_code=404)
         return FileResponse(page)
+
+    # Segregation H: every /api route also answers at /api/<bucket>/<name>, from the same
+    # handler (tbot.web.api_namespace). Additive: the old path stays live as an alias.
+    add_namespaced_aliases(app)
 
     if _STATIC.exists():
         app.mount("/static", StaticFiles(directory=_STATIC), name="static")

@@ -209,7 +209,7 @@ def test_the_three_and_ten_minute_bars_had_no_reader_in_the_page(tmp_path):
     from tests.test_dashboard_render import script_code
 
     code = script_code()
-    assert 'get("/api/regime")' in code
+    assert 'get("/api/data/regime")' in code
     assert 'dr("market","bars",()=>renderBars(rg))' not in code
     assert 'id="bars"' not in _index(), "the Bars panel's markup should be gone"
     assert 'id="bars-asof"' not in _index()

@@ -76,4 +76,4 @@ def test_the_watchlist_table_actually_has_an_element_the_header_reader_can_renam
     assert fn, "renderWatchlist is gone"
     assert "oddsHeader(w)" in fn.group(0) and "watchNote(w)" in fn.group(0), \
         "the pure readers exist but renderWatchlist itself never calls them"
-    assert "/api/watchlist" in fetched_paths()
+    assert "/api/data/watchlist" in fetched_paths()

@@ -7371,7 +7371,7 @@ function serTrades(tr,pl,today,acct){
 // (d) TSLA today with the day's trades.
 function serPrice(ib,tr,pl){
   if(!ib){
-    const why=readFail["/api/intraday"];
+    const why=readFail["/api/data/intraday"];
     return {ok:false,why:why&&why.indexOf("404")>=0
       ?"not served: this bot process predates the intraday endpoint (a restart will serve it)"
       :"not served: /api/intraday did not answer — no line is drawn rather than one that was not measured"};
@@ -8142,30 +8142,30 @@ async function refresh(){
   // block's /api/macd_rsi and /api/watch_macd_rsi, then LONG-TERM's /api/long_term,
   // then the Features tab's /api/strategy_status, then the Strategies tab's /api/strategies).
   const [st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr]=await Promise.all([
-    get("/api/status"),get("/api/account"),get("/api/positions"),get("/api/health"),
-    get("/api/market"),get("/api/cycles?limit=30"),
-    get("/api/news"),get("/api/contracts"),get("/api/confidence"),get("/api/learning"),
-    get("/api/regime"),get("/api/potential?limit=400"),get("/api/freshness")]);
-  const [bl,rs,wl,ft,lb,pl,tr,qt,wb]=await Promise.all([get("/api/blockers"),
-    get("/api/resilience"),get("/api/watchlist"),get("/api/features"),
-    get("/api/lab"),get("/api/pnl"),get("/api/trades?limit=200"),
-    get("/api/quote"),get("/api/webull")]);
+    get("/api/data/status"),get("/api/data/account"),get("/api/data/positions"),get("/api/data/health"),
+    get("/api/data/market"),get("/api/data/cycles?limit=30"),
+    get("/api/data/news"),get("/api/data/contracts"),get("/api/data/confidence"),get("/api/data/learning"),
+    get("/api/data/regime"),get("/api/data/potential?limit=400"),get("/api/data/freshness")]);
+  const [bl,rs,wl,ft,lb,pl,tr,qt,wb]=await Promise.all([get("/api/data/blockers"),
+    get("/api/data/resilience"),get("/api/data/watchlist"),get("/api/data/features"),
+    get("/api/shadow_learning/lab"),get("/api/data/pnl"),get("/api/data/trades?limit=200"),
+    get("/api/data/quote"),get("/api/data/webull")]);
   // The daily research run (scripts/research_daily.py's report): one more read, started
   // with the third batch and awaited after it, drawn from D.rd by its own panel.
-  const rdRead=get("/api/research_daily");
+  const rdRead=get("/api/data/research_daily");
   // MACD/RSI (paper): the operator's reversal rule, one more read started with the third batch and
   // awaited after it, drawn from D.mr by its own block on Home.
-  const mrRead=get("/api/macd_rsi");
+  const mrRead=get("/api/shadow_learning/macd_rsi");
   // Every endpoint the API serves is fetched by exactly one panel.
   // tests/test_dashboard_render.py enumerates the routes so a new one cannot
   // quietly join the ones that were served and read by nothing.
-  const [sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm,spnl]=await Promise.all([get("/api/signals"),
-    get("/api/precedent"),get("/api/refusals"),get("/api/router"),
-    get("/api/opening_drive"),get("/api/drawdown"),
-    get("/api/protection"),get("/api/forecast"),get("/api/news_to_trade"),
-    get("/api/shadow"),get("/api/money_confidence"),get("/api/intraday"),
-    get("/api/exit_arms"),get("/api/cost_alternatives"),get("/api/switches"),
-    get("/api/event_study"),get("/api/premarket"),get("/api/shadow_pnl")]);
+  const [sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm,spnl]=await Promise.all([get("/api/shadow_learning/signals"),
+    get("/api/data/precedent"),get("/api/data/refusals"),get("/api/data/router"),
+    get("/api/shadow_learning/opening_drive"),get("/api/data/drawdown"),
+    get("/api/data/protection"),get("/api/data/forecast"),get("/api/data/news_to_trade"),
+    get("/api/shadow_learning/shadow"),get("/api/data/money_confidence"),get("/api/data/intraday"),
+    get("/api/shadow_learning/exit_arms"),get("/api/data/cost_alternatives"),get("/api/data/switches"),
+    get("/api/data/event_study"),get("/api/data/premarket"),get("/api/shadow_learning/shadow_pnl")]);
   const rd=await rdRead;
   const mr=await mrRead;
   // Everything this refresh read, held together with the instant it finished:
@@ -8176,36 +8176,36 @@ async function refresh(){
   D.rd=rd;
   D.mr=mr;
   // The MACD/RSI pages tab: ONE read that answers for all three symbols, drawn only on that tab.
-  D.mw=await get("/api/watch_macd_rsi?symbol=all");
+  D.mw=await get("/api/shadow_learning/watch_macd_rsi?symbol=all");
   // Long-term strategy (LONG-TERM, 27 Oct 2026): one more read, drawn on Home beside MACD/RSI.
-  D.lt=await get("/api/long_term");
+  D.lt=await get("/api/paper_trading/long_term");
   // The Features tab's strategy/feature catalogue: one more read, drawn only on that tab.
-  D.ss=await get("/api/strategy_status");
+  D.ss=await get("/api/data/strategy_status");
   // The Strategies tab (STRATEGY-SPACE, 3 Nov 2026): one more read, drawn only on that tab. The
   // bot's own four boxes there come from the reads already in hand (D.od, D.mr, D.lt, D.sg).
-  D.sp=await get("/api/strategies");
+  D.sp=await get("/api/shadow_learning/strategies");
   // Per-strategy boxes (6 Nov 2026): potential/open/closed/all, one box per
   // strategy, drawn on both Paper Trading (long_term) and Shadow/Learning
   // (every other strategy plus the lab books) from this one read.
-  D.sbx=await get("/api/strategy_boxes");
+  D.sbx=await get("/api/shadow_learning/strategy_boxes");
   // Parameter-tuning proposals + demotion verdicts (TRADE-LEARNING-LOOP, 7 Nov 2026),
   // drawn only on the Shadow/Learning pane.
-  D.pp=await get("/api/parameter_proposals");
+  D.pp=await get("/api/data/parameter_proposals");
   // Shadow auto-promotion audit trail (SHADOW-AUTO-PROMOTE, 9 Nov 2026), drawn only on the
   // Shadow/Learning pane, beside the parameter proposals it is the automatic half of.
-  D.sap=await get("/api/shadow_auto_promotions");
+  D.sap=await get("/api/shadow_learning/shadow_auto_promotions");
   // opening_drive earn-back readiness (DRIVE-EARN-BACK, 11 Nov 2026), drawn only on the
   // Shadow/Learning pane, beside the shadow auto-promotion audit trail it sits next to.
-  D.deb=await get("/api/drive_earn_back");
+  D.deb=await get("/api/shadow_learning/drive_earn_back");
   // Model-proposed Strategy Lab books, active and rejected alike (audit
   // 2026-11-07 section 3.7), drawn only on the Shadow/Learning pane beside
   // the lab table.
-  D.mpb=await get("/api/model_proposed_books");
+  D.mpb=await get("/api/shadow_learning/model_proposed_books");
   // The LLM Council tab: the nightly parameter-council review, drawn only on that tab.
-  D.llm=await get("/api/llm_council");
+  D.llm=await get("/api/data/llm_council");
   // The daily review's own small panel on the same tab: the once-a-day,
   // end-of-session per-strategy read-back (/api/daily_review).
-  D.drv=await get("/api/daily_review");
+  D.drv=await get("/api/data/daily_review");
   lastD=D;
   paint(D);
 }
@@ -8298,7 +8298,7 @@ function paint(D){
     // Slow is not unreachable. A read that timed out reached an API that may
     // well be answering, and saying "unreachable" sends the operator to look
     // for a dead process that is alive.
-    const why=readFail["/api/status"];
+    const why=readFail["/api/data/status"];
     lastFail=why==="timeout"
       ? `api slow — /api/status gave no answer in ${READ_TIMEOUT_MS/1000}s`
       : why&&why.startsWith("http") ? `api answered ${why} for /api/status`

@@ -370,9 +370,9 @@ def test_the_macd_rsi_panel_had_no_reader_in_the_page(tmp_path):
     helper (so a throwing renderer says "this panel failed to draw"), and the browser check lists
     every id it paints."""
     code = script_code()
-    assert "/api/macd_rsi" in fetched_paths()
+    assert "/api/shadow_learning/macd_rsi" in fetched_paths()
     refresh = code.split("async function refresh(")[1].split("function paint(")[0]
-    assert 'get("/api/macd_rsi")' in refresh and "D.mr=mr" in refresh
+    assert 'get("/api/shadow_learning/macd_rsi")' in refresh and "D.mr=mr" in refresh
     paint = code.split("function paint(")[1]
     assert 'dr("paper","macdrsi",()=>renderMacdRsi(D.mr))' in paint
     assert 'dr("paper","macdrsi-rows",()=>renderMacdRsiRows(D.mr),"row")' in paint

@@ -74,4 +74,4 @@ def test_the_learning_panel_actually_calls_the_pure_renderer():
     assert "learningPanelHtml(lr)" in src.split(
         "function learningPanelHtml", 1)[1], \
         "no call site actually passes lr to the renderer"
-    assert "/api/learning" in fetched_paths()
+    assert "/api/data/learning" in fetched_paths()

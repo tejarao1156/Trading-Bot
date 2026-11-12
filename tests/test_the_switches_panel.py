@@ -268,7 +268,7 @@ def test_a_failed_switches_read_was_drawn_as_nothing_off(tmp_path):
 
 
 def test_every_switches_leaf_the_endpoint_serves_has_a_reader_in_the_page(tmp_path):
-    assert any(u.startswith("/api/switches") for u in fetched_paths())
+    assert any(u.startswith("/api/data/switches") for u in fetched_paths())
     body = served(tmp_path)
     fn = re.search(r"function renderSwitches\(.*?\n\}\n", script_source(), re.S).group(0)
     unread = [k for k in body if not re.search(rf"\bd\.{k}\b", fn)]

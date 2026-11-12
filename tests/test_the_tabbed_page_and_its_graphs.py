@@ -301,7 +301,7 @@ def test_the_graphs_tab_fetched_with_a_non_get(tmp_path):
         assert url.startswith("/api/"), url
         assert init is None or set(init) <= {"signal"}, (url, init)
         assert not (init or {}).get("method") and not (init or {}).get("body")
-    assert "/api/intraday" in {u for u, _ in calls}
+    assert "/api/data/intraday" in {u for u, _ in calls}
 
 
 # ============================================================ the halt strip

@@ -40,6 +40,7 @@ from tbot.web.api import (
     _news_to_trade,
     create_app,
 )
+from tbot.web.api_namespace import namespaced_path
 
 INDEX = (Path(__file__).resolve().parents[1]
          / "src" / "tbot" / "web" / "static" / "index.html")
@@ -672,7 +673,7 @@ def test_the_page_fetches_the_endpoint_but_no_longer_renders_it(snapshot, now):
     src = script_source()
     assert ENDPOINT in src, "the page never fetches the endpoint"
     refresh = src.split("async function refresh(")[1]
-    assert f'get("{ENDPOINT}")' in refresh
+    assert f'get("{namespaced_path(ENDPOINT)}")' in refresh
     assert "renderNewsToTrade(n2t" not in refresh
     html = INDEX.read_text(encoding="utf-8")
     for element in ('id="n2t"', 'id="t-n2t"', 'id="n2thead"', 'id="n2tnote"'):

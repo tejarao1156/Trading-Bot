@@ -291,7 +291,7 @@ def test_the_depth_request_survives_the_candidates_column_being_cut(tmp_path):
               "{tag:__els['t-pot'].textContent, seen:Object.keys(__fetches)}")
     assert out["tag"] == "", "nothing should draw into the cut column's tag"
     src = INDEX.read_text(encoding="utf-8")
-    assert 'get("/api/potential?limit=400")' in src
+    assert 'get("/api/data/potential?limit=400")' in src
 
 
 def test_the_webull_trades_table_grew_seven_thousand_pixels_tall():

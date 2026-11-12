@@ -525,7 +525,7 @@ def test_the_protection_panel_has_a_body_to_render_into():
     assert 'id="protection"' in html, "no tbody for the protection rows"
     script = script_source()
     assert "function renderProtection(" in script
-    assert "/api/protection" in script
+    assert "/api/data/protection" in script
     assert "renderProtection(" in script.split("async function refresh(")[1], \
         "renderProtection is defined and never called from refresh()"
 

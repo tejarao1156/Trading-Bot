@@ -255,7 +255,7 @@ def test_the_cost_alternatives_panel_recommended_something(tmp_path):
 def test_every_cost_alternatives_figure_the_endpoint_serves_has_a_reader_in_the_page(tmp_path):
     """The sibling of ``test_every_endpoint_the_api_serves_has_a_reader_in_the_page``:
     the endpoint is fetched, and every leaf it serves is read by the renderer."""
-    assert any(u.startswith("/api/cost_alternatives") for u in fetched_paths())
+    assert any(u.startswith("/api/data/cost_alternatives") for u in fetched_paths())
     write(tmp_path, doc())
     body = served(tmp_path)
     src = script_source()

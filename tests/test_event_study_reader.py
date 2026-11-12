@@ -687,7 +687,7 @@ def test_every_field_the_study_writes_has_a_reader(tmp_path, written):
     nobody draws fails the build, an endpoint that is served and never fetched fails it,
     and a field the endpoint serves that no renderer reads fails it."""
     # (1) the endpoint is fetched by the page, once, in the refresh.
-    assert any(u.startswith("/api/event_study") for u in fetched_paths()), \
+    assert any(u.startswith("/api/data/event_study") for u in fetched_paths()), \
         "/api/event_study is served and the page never fetches it"
     assert any(getattr(r, "path", "") == "/api/event_study"
                for r in create_app(DashboardState()).routes)

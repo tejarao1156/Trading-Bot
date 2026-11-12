@@ -21,6 +21,7 @@ import re
 
 import pytest
 
+from tests.page_harness import legacy_path
 from tests.test_dashboard_render import INDEX
 from tests.ui7_routes import in_session_routes
 
@@ -54,7 +55,9 @@ def _open(browser, width, height, routes=None, tab="paper"):
 
     def api(route):
         path = re.sub(r"\?.*$", "", route.request.url.split("://", 1)[1].split("/", 1)[1])
-        path = "/" + path
+        # The page reads /api/<bucket>/<name>; the table is keyed by the old path the
+        # API aliases it to (tbot.web.api_namespace), so both answer, as the API does.
+        path = legacy_path("/" + path)
         if path in routes:
             route.fulfill(status=200, content_type="application/json",
                           body=json.dumps(routes[path]))
