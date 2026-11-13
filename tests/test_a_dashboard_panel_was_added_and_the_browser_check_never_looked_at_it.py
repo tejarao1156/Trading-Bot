@@ -406,10 +406,9 @@ NEW_ROWS_BY_ENDPOINT = {
     "/api/router": ["router"],
     "/api/freshness": ["freshness"],
     "/api/learning": ["learnpaths", "readysummary"],
-    # STRATEGY-SPACE (3 Nov 2026): the Strategies tab's one read, now folded into Shadow/Learning
-    # as a collapsed drill-down. Unanswered, each says so in words (and the boxes name all 54 and
-    # say "did not answer" in each), so none may be blank.
-    "/api/strategies": ["sp-head", "sp-asof", "t-sp", "sp-now", "sp-rank", "sp-boxes", "sp-note"],
+    # STRATEGY-SPACE's own row (/api/strategies, the sp-* ids) removed 12 Nov 2026 along with
+    # the endpoint itself (0/36 sides ever cleared to trade; see
+    # docs/LAYER-CLEANUP-PLAN-2026-11-12.md).
 }
 
 

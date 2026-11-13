@@ -151,7 +151,7 @@ strategy."""
 
 TUNABLE_BOUNDS_MIRROR: Mapping[str, tuple[float, float]] = MappingProxyType({
     # Mirrored from tbot.storage.config_table.BOUNDS / tbot.config's own range
-    # dicts (confirmed 2026-11-08, all nine tbot.learning.tier_promotion.
+    # dicts (confirmed 2026-11-08, all tbot.learning.tier_promotion.
     # TUNABLE_KEYS entries); see the module docstring for why this is a mirror
     # and not an import. A parity test (tests/test_param_council_bounds_mirror.py)
     # holds every key below equal to the real BOUNDS and fails the build on
@@ -161,8 +161,6 @@ TUNABLE_BOUNDS_MIRROR: Mapping[str, tuple[float, float]] = MappingProxyType({
     "macd_rsi_rsi_low": (10.0, 45.0),
     "macd_rsi_rsi_high": (55.0, 90.0),
     "macd_rsi_adx_flat": (5.0, 40.0),
-    "strategy_space_bound_z": (1.64, 4.0),
-    "strategy_space_min_fold_fraction": (0.5, 1.0),
     "long_term_stop_fraction": (0.10, 0.50),
     "long_term_take_profit_fraction": (0.05, 0.30),
     "long_term_target_dte": (14.0, 90.0),
@@ -176,8 +174,6 @@ RELATED_SETTINGS_MIRROR: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "macd_rsi": ("macd_rsi_max_fires_per_day", "macd_rsi_rsi_exit", "macd_rsi_cooloff_min"),
     "long_term": ("long_term_max_fires_per_day", "long_term_max_cost_per_contract",
                  "long_term_capital_dollars"),
-    "strategy_space": ("strategy_space_max_fires_per_day", "strategy_space_max_open_positions",
-                       "strategy_space_min_trades"),
 })
 
 _KEY_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")

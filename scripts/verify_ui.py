@@ -166,21 +166,9 @@ PANELS = [
     # the catalogue always has rows, and an unreadable endpoint draws one row saying so
     # instead of nothing.
     ("Strategies and features", "stratfeatures", False),
-    # Strategies tab (STRATEGY-SPACE, 3 Nov 2026; folded into Shadow/Learning as a
-    # collapsed-by-default drill-down 2026-11-05 -- a native <details>, so every one of these
-    # keeps rendering normally, just visually collapsed): the 50 gallery strategies and the
-    # bot's own four, one box each, fed by ONE read of /api/strategies. Each says "did not
-    # answer", "not available" or the reason in words when it has nothing to draw (and, when
-    # the view did not arrive, names every box and says so in each), so none may be blank: the
-    # header block, the as-of caption (which carries the STALE marker), the tag, the "now"
-    # block, the ranking, the boxes and the note.
-    ("Strategies header",   "sp-head",  False),
-    ("Strategies as-of",    "sp-asof",  False),
-    ("Strategies tag",      "t-sp",     False),
-    ("Strategies now",      "sp-now",   False),
-    ("Strategies ranking",  "sp-rank",  False),
-    ("Strategies boxes",    "sp-boxes", False),
-    ("Strategies note",     "sp-note",  False),
+    # The Strategies tab's own strategy_space drill-down (sp-head/sp-asof/t-sp/sp-now/
+    # sp-rank/sp-boxes/sp-note) was removed 12 Nov 2026 along with strategy_space itself
+    # (0/36 sides ever cleared to trade; see docs/LAYER-CLEANUP-PLAN-2026-11-12.md).
     # UI-8 step 1: the two top-of-tab stats panels. Neither may be blank -- each
     # draws a "did not answer"/"no trades yet"/"no strategy graded yet" sentence
     # when it has nothing else to say.

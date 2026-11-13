@@ -33,10 +33,12 @@ from tests.ui2b_support import switch_row, switches_payload
 NOW = dt.datetime(2026, 11, 11, 23, 0, tzinfo=dt.UTC)
 
 # The order the operator's request named them in, then the whole-bot group.
-GROUP_ORDER = ["opening_drive", "macd_rsi", "strategy_space", "long_term", "signal_desk",
+# strategy_space removed 12 Nov 2026 (0/36 sides ever cleared to trade; see
+# docs/LAYER-CLEANUP-PLAN-2026-11-12.md) -- dropped from both maps below.
+GROUP_ORDER = ["opening_drive", "macd_rsi", "long_term", "signal_desk",
                "shared"]
 PREFIX = {"opening_drive": "opening_drive_", "macd_rsi": "macd_rsi_",
-          "strategy_space": "strategy_space_", "long_term": "long_term_",
+          "long_term": "long_term_",
           "signal_desk": "signal_desk_"}
 
 # The shape of a row and of the body before this change. Grouping ADDS one key to each and
@@ -132,7 +134,6 @@ def test_a_strategy_switch_was_filed_under_the_wrong_strategy(tmp_path, monkeypa
     by_name = {r["name"]: r["group"] for r in body["rows"]}
     assert by_name["opening_drive_enabled"] == "opening_drive"
     assert by_name["macd_rsi_watch_enabled"] == "macd_rsi"
-    assert by_name["strategy_space_enabled"] == "strategy_space"
     assert by_name["long_term_enabled"] == "long_term"
     assert by_name["signal_desk_negative_gamma_enabled"] == "signal_desk"
     assert by_name["dry_run"] == "shared"
@@ -175,7 +176,7 @@ def test_the_page_drew_every_strategy_into_one_flat_table(tmp_path):
     out = drawn(body, tmp_path)
     html = out["html"]
     parts = blocks(html)
-    assert len(parts) == len(body["groups"]) == 6, f"{len(parts)} group blocks drawn"
+    assert len(parts) == len(body["groups"]) == 5, f"{len(parts)} group blocks drawn"
     assert html.count("<table") == len(body["groups"]), "not one table for each group"
     drawn_all = data_rows(html)
     assert sorted(drawn_all) == sorted(r["env"] for r in body["rows"]), \

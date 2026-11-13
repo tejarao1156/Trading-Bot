@@ -7,15 +7,15 @@ never waits (a short connect timeout; a busy or unreadable file is :class:`Unrea
 for this poll, never a retry and never an exception into the caller), and the columns
 read with ``PRAGMA table_info`` rather than trusted.
 
-It imports nothing from ``tbot.storage``, ``tbot.shadow_learning.strategy_space`` or ``tbot.compute`` (the
+It imports nothing from ``tbot.storage`` or ``tbot.compute`` (the
 model-layer import boundary, ``tests/test_model_layer_import_boundary.py``): every table
 and JSON-log shape this module reads is duplicated here as local constants and a small,
 read-only parser, the same choice ``jev_inputs.py`` and ``param_council_inputs.py``
-already made for the ledger's own tables. Four strategies, four fire logs, read by their
+already made for the ledger's own tables. Three strategies, three fire logs, read by their
 OWN plain-JSON shape rather than by importing the class that writes them
 (:class:`tbot.shadow_learning.storage.macd_rsi_log.MacdRsiLog`, :class:`tbot.paper_trading.storage.long_term_log.
-LongTermLog`, :class:`tbot.shadow_learning.strategy_space.log.StrategySpaceLog`) -- :mod:`tbot.llm.
-jev_inputs`'s own :func:`~tbot.llm.jev_inputs.read_drive_log` already covers the fourth
+LongTermLog`) -- :mod:`tbot.llm.
+jev_inputs`'s own :func:`~tbot.llm.jev_inputs.read_drive_log` already covers the third
 (opening_drive) and is reused directly, since it already lives inside this package.
 
 **Counts only, never a dollar figure.** :class:`ChainHealthNote` and :class:`FunnelNote`
@@ -58,7 +58,6 @@ __all__ = [
     "POSTMORTEM_REQUIRED_COLUMNS",
     "SHADOW_FIRE_REQUIRED_COLUMNS",
     "SNAPSHOT_BUDGET_S",
-    "STRATEGY_SPACE_FIRES_SCHEMA",
     "UNREADABLE_FIRES",
     "ChainHealthNote",
     "ClosedTradeNote",
@@ -72,7 +71,6 @@ __all__ = [
     "market_detail_summary",
     "move_bucket_of",
     "opening_drive_fires_on",
-    "strategy_space_fires_on",
     "trades_today_for",
 ]
 
@@ -157,7 +155,6 @@ SHADOW_FEATURES_REQUIRED_COLUMNS = frozenset({"cycle_at", "occ_symbol", "signal"
 ENTRY_FEATURE_COLUMNS: dict[str, tuple[str, ...]] = {
     "opening_drive": ("od_move", "od_rsi", "od_adx", "od_macd_hist"),
     "macd_rsi": ("mr_rsi", "mr_rsi_prev", "mr_macd", "mr_hist", "mr_adx", "mr_move_pct"),
-    "strategy_space": ("ss_strength", "ss_bound", "ss_mean", "ss_sd", "ss_n", "ss_score"),
 }
 
 SHADOW_FIRE_REQUIRED_COLUMNS = frozenset({
@@ -175,11 +172,8 @@ direction without being a data export."""
 
 UNREADABLE_FIRES = 1 << 30
 """Mirrors `tbot.shadow_learning.storage.macd_rsi_log._UNCOUNTABLE` / `tbot.paper_trading.storage.long_term_log.
-_UNCOUNTABLE` / `tbot.shadow_learning.strategy_space.selector.UNCOUNTABLE`'s own value: an unreadable
+_UNCOUNTABLE`'s own value: an unreadable
 fire log counts as "do not guess zero", never as zero trades."""
-
-STRATEGY_SPACE_FIRES_SCHEMA = 1
-"""Mirrors `tbot.shadow_learning.strategy_space.log.SCHEMA`'s own value."""
 
 
 def _aware(text: object) -> dt.datetime | None:
@@ -270,7 +264,7 @@ class ClosedTradeNote:
     status: str
     entry_features: tuple[tuple[str, float], ...]
     """The strategy's own raw decision-time reading at entry (RSI/MACD/ADX/move for
-    opening_drive and macd_rsi, the SideEvidence stats for strategy_space) -- added so
+    opening_drive and macd_rsi) -- added so
     the discussion prompt can ask a causal question per trade ("what made this fire,
     and does that look right"), not just report a dollar outcome with no reading
     behind it. Empty when no matching :data:`SHADOW_FEATURES_TABLE` row exists (a
@@ -480,34 +474,10 @@ def long_term_fires_on(data_dir: str | Path, day: dt.date) -> int:
     return _taken_style_fires_on(Path(data_dir) / "long_term.json", day, taken_key="taken")
 
 
-def strategy_space_fires_on(data_dir: str | Path, day: dt.date) -> int:
-    """Real fills today for strategy_space. Mirrors
-    `tbot.shadow_learning.strategy_space.log.StrategySpaceLog.fires_on`'s own `{"schema": 1, "fills":
-    {key: {"market_date": iso, ...}}}` shape, read here rather than by importing that
-    class (the model-layer import boundary excludes `tbot.shadow_learning.strategy_space` entirely)."""
-    path = Path(data_dir) / "strategy_space" / "fires.json"
-    if not path.exists():
-        return 0
-    try:
-        doc = json.loads(path.read_text())
-    except (OSError, ValueError):
-        return UNREADABLE_FIRES
-    if (not isinstance(doc, dict) or doc.get("schema") != STRATEGY_SPACE_FIRES_SCHEMA
-            or not isinstance(doc.get("fills"), dict)):
-        return UNREADABLE_FIRES
-    day_text = day.isoformat()
-    count = 0
-    for row in doc["fills"].values():
-        if isinstance(row, dict) and row.get("market_date") == day_text:
-            count += 1
-    return count
-
-
 _FIRES_READERS = {
     "opening_drive": opening_drive_fires_on,
     "macd_rsi": macd_rsi_fires_on,
     "long_term": long_term_fires_on,
-    "strategy_space": strategy_space_fires_on,
 }
 
 

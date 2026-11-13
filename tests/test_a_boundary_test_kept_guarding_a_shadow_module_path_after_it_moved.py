@@ -15,9 +15,11 @@ file that locates itself can have:
    so must now also name a prefix of the new path (``"tbot.shadow_learning.compute"``);
 3. the same as directories under ``src/tbot`` (``("engine.py", "compute", "learning")``);
 4. the same as a folder walk (``(SRC / "compute").rglob("*.py")``);
-5. ``tbot.strategy_space`` moved as a whole package: ``src/tbot/strategy_space/...`` and
-   ``SRC / "strategy_space"`` name a directory that is gone, and its committed evidence file
-   (``evidence/backtest.json``) moved with it;
+5. a whole package that moved as a directory: its old directory and a committed data file
+   that moved with it. ``PACKAGES``/``DATA_FILES`` are empty today -- the one package Group G
+   moved whole, ``tbot.strategy_space``, was itself removed entirely on 12 Nov 2026
+   (CLAUDE.md section 4, STRATEGY-SPACE) before this file's own checks below it ever ran
+   against it, so this case has no live example until another whole package moves;
 6. a moved file that finds the repository from its own location
    (``Path(__file__).resolve().parents[3]``) is one folder deeper now;
 7. a path built from parts ACROSS LINES (``ROOT / "src" / "tbot" / "research"`` on one line,
@@ -60,28 +62,6 @@ MOVED: dict[str, str] = {
         "tbot.shadow_learning.learning.model_proposed_books",
     "tbot.learning.shadow_auto_promotion":
         "tbot.shadow_learning.learning.shadow_auto_promotion",
-    "tbot.strategy_space":
-        "tbot.shadow_learning.strategy_space",
-    "tbot.strategy_space.backtest":
-        "tbot.shadow_learning.strategy_space.backtest",
-    "tbot.strategy_space.bars":
-        "tbot.shadow_learning.strategy_space.bars",
-    "tbot.strategy_space.catalog":
-        "tbot.shadow_learning.strategy_space.catalog",
-    "tbot.strategy_space.evidence":
-        "tbot.shadow_learning.strategy_space.evidence",
-    "tbot.strategy_space.live":
-        "tbot.shadow_learning.strategy_space.live",
-    "tbot.strategy_space.log":
-        "tbot.shadow_learning.strategy_space.log",
-    "tbot.strategy_space.selector":
-        "tbot.shadow_learning.strategy_space.selector",
-    "tbot.strategy_space.shadow":
-        "tbot.shadow_learning.strategy_space.shadow",
-    "tbot.strategy_space.signals":
-        "tbot.shadow_learning.strategy_space.signals",
-    "tbot.strategy_space.types":
-        "tbot.shadow_learning.strategy_space.types",
     "tbot.compute.macd_rsi":
         "tbot.shadow_learning.compute.macd_rsi",
     "tbot.compute.macd_rsi_watch":
@@ -119,16 +99,14 @@ MOVED: dict[str, str] = {
 }
 
 # A whole package that moved as a directory. Every one of its modules is in MOVED too.
-PACKAGES: dict[str, str] = {
-    "tbot.strategy_space":
-        "tbot.shadow_learning.strategy_space",
-}
+# Empty: the one package Group G moved whole (``tbot.strategy_space``) was itself removed
+# entirely on 12 Nov 2026 (CLAUDE.md section 4, STRATEGY-SPACE), so there is no longer a
+# new path for this file's "it moved whole" checks to hold it to.
+PACKAGES: dict[str, str] = {}
 
 # Files that are not Python modules and moved with their package (old -> new, under src/tbot).
-DATA_FILES: dict[str, str] = {
-    "strategy_space/evidence/backtest.json":
-        "shadow_learning/strategy_space/evidence/backtest.json",
-}
+# Empty for the same reason: strategy_space's own evidence file was removed with the package.
+DATA_FILES: dict[str, str] = {}
 
 # Old paths that are, for now, a ``sys.modules`` alias of the new module (the migration's
 # temporary shim). Emptied by the last step; an alias left behind hides a missed importer.

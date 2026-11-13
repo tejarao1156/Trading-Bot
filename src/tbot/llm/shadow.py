@@ -1365,7 +1365,7 @@ class Shadow:
         rows: list[dict] = []
         discussion_rows: list[dict] = []
         total_in = total_out = total_calls = 0
-        for strategy in ("opening_drive", "macd_rsi", "long_term", "strategy_space"):
+        for strategy in ("opening_drive", "macd_rsi", "long_term"):
             trades = trades_today_for(strategy, self.data_dir, day)
             if trades >= UNREADABLE_FIRES:
                 report.errors.append(f"daily_review: {strategy} fire log unreadable")
@@ -1406,12 +1406,7 @@ class Shadow:
                                   a.reason) for m, a in parsed]
                     trades_verdict = daily_review_aggregate_trades(strategy, parsed).value
 
-            if ReviewQuestion.FUNNEL_TOO_STRICT in questions and strategy != "strategy_space":
-                # strategy_space's shadow fires live in its own shadow book, never in
-                # shadow_prediction (tier_promotion's own module docstring) -- reading one
-                # as the other would not be "unknown is zero", it would be reading the
-                # WRONG strategy's funnel as this one's. Skipped here rather than guessed;
-                # a later change can add a reader of strategy_space's own shadow book.
+            if ReviewQuestion.FUNNEL_TOO_STRICT in questions:
                 note = door.funnel(day, strategy)
                 funnel_note = note if isinstance(note, FunnelNote) else None
                 seen = funnel_note.candidates_seen if funnel_note else 0
@@ -1450,10 +1445,8 @@ class Shadow:
             # ("if it doesn't do trades... send everything"), not a case to skip.
             closed_trades = door.closed_trades(day, strategy)
             trades_for_prompt = closed_trades if isinstance(closed_trades, list) else ()
-            fires_for_prompt = None
-            if strategy != "strategy_space":
-                fires = door.shadow_fires(day, strategy)
-                fires_for_prompt = fires if isinstance(fires, list) else ()
+            fires = door.shadow_fires(day, strategy)
+            fires_for_prompt = fires if isinstance(fires, list) else ()
             prior_note = daily_review_discussion_board.prior_note_for(
                 prior_discussion_days, strategy, before=day)
 

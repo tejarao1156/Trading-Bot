@@ -74,8 +74,6 @@ from tbot.config import (
     PROPOSER_TIER_MODES,
     QUICK_PROFIT_RANGES,
     RICH_BAND_RANGES,
-    STRATEGY_SPACE_MODES,
-    STRATEGY_SPACE_RANGES,
 )
 from tbot.config import DEFAULTS as BUILT_IN
 from tbot.storage.db import declare_cycle_seconds
@@ -237,13 +235,9 @@ FORMATS: dict[str, tuple[Callable[[str], bool], str]] = {
     # ("Same_Day", "sameday", "open") is refused, never read as the nearest mode; `full` is the
     # documented way back and is a legal row. `enforce_profile` pins a prod profile to `full`.
     "earnings_blackout_mode": (lambda v: v in EARNINGS_BLACKOUT_MODES, '"full" or "same_day"'),
-    # STRATEGY-SPACE (3 Nov 2026): `act` places the orders, `shadow` tracks and never orders. A row
-    # of any other spelling ("ACT", "buy") is refused, never read as the nearest mode; `shadow` is
-    # a documented way back and a legal row.
-    "strategy_space_mode": (lambda v: v in STRATEGY_SPACE_MODES, '"act" or "shadow"'),
-    # TIER-PROMOTION (5 Nov 2026): each strategy's own `act`/`shadow` branch, the same shape as
-    # `strategy_space_mode` above. A row of any other spelling is refused, never read as the
-    # nearest mode; `shadow` is the documented way back and a legal row for all four.
+    # TIER-PROMOTION (5 Nov 2026): each strategy's own `act`/`shadow` branch. A row of any other
+    # spelling is refused, never read as the nearest mode; `shadow` is the documented way back
+    # and a legal row for all four.
     "opening_drive_mode": (lambda v: v in PROPOSER_TIER_MODES, '"act" or "shadow"'),
     "macd_rsi_mode": (lambda v: v in PROPOSER_TIER_MODES, '"act" or "shadow"'),
     "signal_desk_mode": (lambda v: v in PROPOSER_TIER_MODES, '"act" or "shadow"'),
@@ -533,17 +527,6 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "long_term_max_hold_days": LONG_TERM_RANGES["long_term_max_hold_days"],
     "long_term_event_flatten_lead_days": LONG_TERM_RANGES["long_term_event_flatten_lead_days"],
     "long_term_max_fires_per_day": (1, 10),
-    # STRATEGY-SPACE (3 Nov 2026): the gate's three numbers are declared ONCE in
-    # `config.STRATEGY_SPACE_RANGES` and read by both doors. The day's order count is a whole
-    # number from 0 (no orders; shadow tracking is the mode's job) to 15, as the other
-    # proposers' counts are. `strategy_space_max_open_positions` has NO entry on purpose: its
-    # range would be 1 to 1, a constant, which `test_every_bound_admits_a_whole_range_and_not_a_
-    # single_point` forbids here; the reader holds it at 1. `strategy_space_enabled` is the
-    # switch (no bound, as `macd_rsi_enabled` has none).
-    "strategy_space_max_fires_per_day": (0, 15),
-    "strategy_space_min_trades": STRATEGY_SPACE_RANGES["strategy_space_min_trades"],
-    "strategy_space_bound_z": STRATEGY_SPACE_RANGES["strategy_space_bound_z"],
-    "strategy_space_min_fold_fraction": STRATEGY_SPACE_RANGES["strategy_space_min_fold_fraction"],
     # MACD/RSI pages (19 Oct 2026): the record-only watcher's numbers, declared once in
     # `config.MACD_RSI_WATCH_RANGES` and read by both doors. A per-symbol dial of 0 means "use
     # TSLA's"; see that dict's docstring.

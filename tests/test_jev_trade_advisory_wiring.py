@@ -194,7 +194,7 @@ def test_a_silent_model_does_not_count_as_answered(tmp_path, monkeypatch):
     seed_catalog(rig, [ALPHA, BETA])                # exactly MIN_PANEL_ANSWERED
 
     write_candidate(rig.ledger_path, cycle_at=et(7, 50), occ_symbol="TSLA261120C00410000",
-                    signal="strategy_space")
+                    signal="macd_rsi")
 
     def post(self, model, prompt, subject):
         if model.model_id == "free/alpha:free":
@@ -247,7 +247,7 @@ def test_a_restarted_sidecar_reads_the_same_board_and_does_not_re_ask(tmp_path, 
     rig = build_rig(tmp_path, monkeypatch, now=et(8, 0))
     seed_catalog(rig)
     write_candidate(rig.ledger_path, cycle_at=et(7, 50), occ_symbol="TSLA261120C00410000",
-                    signal="strategy_space")
+                    signal="opening_drive")
     calls = {"n": 0}
 
     def post(self, model, prompt, subject):
@@ -280,7 +280,7 @@ def test_a_restarted_sidecar_reads_the_same_board_and_does_not_re_ask(tmp_path, 
 def test_at_most_trade_asks_per_pass_candidates_are_asked_in_one_pass(tmp_path, monkeypatch):
     rig = build_rig(tmp_path, monkeypatch, now=et(8, 0))
     seed_catalog(rig)
-    strategies = ["opening_drive", "macd_rsi", "long_term", "strategy_space"]
+    strategies = ["opening_drive", "macd_rsi", "long_term", "macd_rsi"]
     for i, strat in enumerate(strategies):
         write_candidate(rig.ledger_path, cycle_at=et(7, 40 + i), occ_symbol=f"TSLA2611200{i}",
                         signal=strat)

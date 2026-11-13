@@ -19,25 +19,15 @@ separate build. Calling :func:`compute_eligibility` is free of side effects; the
 this module is :func:`bump_parameter_version`, an explicit, auditable action -- never inferred
 from a config diff -- that a human or a build script calls when a strategy's own dials change.
 
-**Data source, and its one known gap.** Every number comes from the EXISTING
-``shadow_prediction`` table (``tbot.storage.shadow``) -- no new table for the trade data itself,
-per the redesign doc. ``opening_drive``, ``macd_rsi``, ``long_term`` and ``signal_desk``'s five
-sub-signals all flow through the engine's one shared candidate-evaluation loop every cycle
-(confirmed by reading ``engine.py``'s per-candidate loop and ``app.py``'s proposer wiring, not
-assumed), so every one of their fires -- traded or not -- lands in ``shadow_prediction``,
-tagged by ``meta["strategy"]`` -- except ``long_term``'s, which since SEGREGATION Group E
-(11 Nov 2026) land in its own identically-shaped ``long_term_prediction``; :func:`_graded_rows`
-reads each strategy from the table its tags route to
-(``tbot.storage.shadow.prediction_table_for``). **strategy_space does not.** Its shadow mode
-(``tbot.shadow_learning.strategy_space.live``) refuses its own ``intents()`` call before the engine's loop ever
-sees it, and tracks its shadow fires in its OWN store (``shadow.jsonl`` via
-``tbot.shadow_learning.strategy_space.shadow.ShadowBook``), never in ``shadow_prediction``. This module, exactly
-as directed, queries ``shadow_prediction`` only -- so :func:`compute_eligibility("strategy_space")`
-is honestly correct (it will report 0 trades there, which happens to match strategy_space's own
-real state: 0/36 eligible per its own last backtest) but it is NOT yet reading strategy_space's
-live shadow book. Reconciling the two stores -- so one gate genuinely governs every shadow
-strategy uniformly, as section 11 says it should -- is real, scoped work this module does not
-do; flagged here rather than silently assumed solved.
+**Data source.** Every number comes from the EXISTING ``shadow_prediction`` table
+(``tbot.storage.shadow``) -- no new table for the trade data itself, per the redesign doc.
+``opening_drive``, ``macd_rsi``, ``long_term`` and ``signal_desk``'s five sub-signals all flow
+through the engine's one shared candidate-evaluation loop every cycle (confirmed by reading
+``engine.py``'s per-candidate loop and ``app.py``'s proposer wiring, not assumed), so every one
+of their fires -- traded or not -- lands in ``shadow_prediction``, tagged by
+``meta["strategy"]`` -- except ``long_term``'s, which since SEGREGATION Group E (11 Nov 2026)
+land in its own identically-shaped ``long_term_prediction``; :func:`_graded_rows` reads each
+strategy from the table its tags route to (``tbot.storage.shadow.prediction_table_for``).
 
 **signal_desk is one indivisible unit.** Its five sub-signals (``conviction``, ``momentum``,
 ``mean_reversion``, ``macd_cross``, ``negative_gamma``) share one scoring loop with no
@@ -89,18 +79,16 @@ STRATEGY_TAGS: dict[str, tuple[str, ...]] = {
     # The literal string each proposer stamps into `OrderIntent.meta["strategy"]` and
     # therefore into `shadow_prediction.signal` -- read directly from the source
     # (`shadow_learning.compute.opening_drive.STRATEGY`, `shadow_learning.compute.macd_rsi.STRATEGY`,
-    # `paper_trading.compute.long_term.LONG_TERM`, `shadow_learning.strategy_space.live.STRATEGY`), not retyped from memory,
-    # except that those four constants are not imported here: each is a one-word literal
-    # identical to the dict key itself, and importing four whole proposer modules (one of
-    # them, strategy_space, a multi-file package with backtest/evidence dependencies) just to
-    # re-read a string this module already names would be the heavier, not the safer, choice.
+    # `paper_trading.compute.long_term.LONG_TERM`), not retyped from memory, except that those
+    # three constants are not imported here: each is a one-word literal identical to the dict
+    # key itself, and importing three whole proposer modules just to re-read a string this
+    # module already names would be the heavier, not the safer, choice.
     # `LIVE_SIGNALS` is different -- five names that could change -- so that one IS imported,
     # never hand-typed, the same discipline `tbot.learning.promotion.ALL_PATHS` documents for
     # its own, unrelated, list of paths.
     "opening_drive": ("opening_drive",),
     "macd_rsi": ("macd_rsi",),
     "long_term": ("long_term",),
-    "strategy_space": ("strategy_space",),
     "signal_desk": tuple(LIVE_SIGNALS),
 }
 """Every strategy this gate knows, and which `shadow_prediction.signal` value(s) belong to it.
@@ -118,7 +106,6 @@ _TAG_TO_STRATEGY: dict[str, str] = {
 TUNABLE_KEYS: dict[str, tuple[str, ...]] = {
     "opening_drive": ("opening_drive_move_threshold",),
     "macd_rsi": ("macd_rsi_rsi_low", "macd_rsi_rsi_high", "macd_rsi_adx_flat"),
-    "strategy_space": ("strategy_space_bound_z", "strategy_space_min_fold_fraction"),
     "long_term": ("long_term_stop_fraction", "long_term_take_profit_fraction",
                   "long_term_target_dte"),
 }
@@ -169,8 +156,8 @@ def strategy_group_of(tag: str | None) -> str | None:
 # Section 10 finding #8: ONE mechanism, not two. The tier (shadow/paper) a strategy is in lives
 # nowhere but the settings-row config system every other dial in this project already uses --
 # `opening_drive_mode`, `macd_rsi_mode`, `signal_desk_mode`, `long_term_mode`
-# (`config.PROPOSER_TIER_MODES`, new, TIER-PROMOTION) and `strategy_space_mode` (existing,
-# STRATEGY-SPACE). There is no second table recording "which strategy is promoted": reading
+# (`config.PROPOSER_TIER_MODES`, new, TIER-PROMOTION). There is no second table recording
+# "which strategy is promoted": reading
 # `config` fresh IS reading the tier fresh, because `config` itself is rebuilt from the
 # settings table, the environment and the built-in defaults at every boot
 # (`tbot.config.load_config`) -- never cached in memory across a restart, which is exactly
@@ -182,7 +169,6 @@ STRATEGY_MODE_KEYS: dict[str, str] = {
     "macd_rsi": "macd_rsi_mode",
     "signal_desk": "signal_desk_mode",
     "long_term": "long_term_mode",
-    "strategy_space": "strategy_space_mode",
 }
 """Every strategy's own config key for its act/shadow mode. One key each, `signal_desk`
 included -- its five sub-signals share this ONE key, never five, which is what makes "one
@@ -193,8 +179,8 @@ than merely undocumented."""
 def tier_from_mode(mode: object) -> str:
     """``"paper"`` for the mode that may place a real order, ``"shadow"`` for everything else.
 
-    Mirrors every mode-reading pattern already in this codebase (`strategy_space_mode`,
-    `exit_trend_mode`, ...): an unreadable value is never read as the nearest permissive one.
+    Mirrors every mode-reading pattern already in this codebase (`exit_trend_mode`, ...): an
+    unreadable value is never read as the nearest permissive one.
     Only the exact string ``"act"`` reads as ``"paper"``; anything else -- ``"shadow"``, a typo,
     ``None``, a number -- reads as ``"shadow"``, the reading that cannot order.
     """

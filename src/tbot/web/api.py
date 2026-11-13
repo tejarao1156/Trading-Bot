@@ -5995,10 +5995,6 @@ def _shadow_pnl_payload(state: DashboardState, now: dt.datetime) -> dict[str, An
             "WHERE resolved = 0 AND signal != 'long_term' "
             "GROUP BY signal").fetchall()
         seen = {r["signal"] for r in windows["all_time"]["by_signal"]}
-        # strategy_space writes its shadow fires to its OWN store
-        # (`tbot.shadow_learning.strategy_space.shadow.ShadowBook`), never to
-        # `shadow_prediction` (confirmed against
-        # `tbot.learning.tier_promotion`'s own documented data-source gap).
         # A strategy absent here is "no row in THIS table", never "did
         # nothing" -- CLAUDE.md section 2: unknown is not zero.
         no_data = sorted(name for name, tags in shadow_tags.items()
@@ -6012,12 +6008,6 @@ def _shadow_pnl_payload(state: DashboardState, now: dt.datetime) -> dict[str, An
             "strategy_groups": {k: list(v) for k, v in shadow_tags.items()},
             "strategy_tiers": tiers,
             "no_data_strategies": no_data,
-            "strategy_space_note": (
-                "strategy_space's shadow activity is tracked in its own "
-                "store (tbot.shadow_learning.strategy_space.shadow.ShadowBook), never in "
-                "shadow_prediction, so it cannot be read from here; see "
-                "/api/strategies for its own record."
-                if "strategy_space" in no_data else None),
         }
 
     ok, result = _ro_read(state, read)
@@ -6124,8 +6114,8 @@ _MR_FEATURE_FIELDS = ("mr_rsi", "mr_rsi_prev", "mr_macd", "mr_signal", "mr_hist"
 _SHADOW_FEATURE_FIELDS = {"opening_drive": _OD_FEATURE_FIELDS, "macd_rsi": _MR_FEATURE_FIELDS}
 """Which `shadow_decision_features` columns a shadow strategy's own trade entries may show
 (RAW-FEATURE-CAPTURE-DISPLAY, 8 Nov 2026, the operator's own ask: show each trade's actual
-parameters, not just store them). `signal_desk`/`strategy_space` are deliberately absent --
-that table does not capture their raw readings at all yet, stated plainly via
+parameters, not just store them). `signal_desk` is deliberately absent --
+that table does not capture its raw readings at all yet, stated plainly via
 `_shadow_strategy_box`'s own `features_note`, never a silently blank field that would read as
 "checked and found nothing" (CLAUDE.md sections 2 and 8)."""
 
@@ -6322,8 +6312,7 @@ def _potential_by_carried_by(signals_payload: dict) -> dict[str, dict]:
 
 def _strategy_boxes_payload(
         state: DashboardState, now: dt.datetime, *,
-        signals_payload: dict, macd_rsi_payload: dict,
-        strategies_payload: dict) -> dict[str, Any]:
+        signals_payload: dict, macd_rsi_payload: dict) -> dict[str, Any]:
     """The body of `GET /api/strategy_boxes`. Never raises.
 
     One box per strategy, four sub-sections each: potential (what it is
@@ -6361,8 +6350,6 @@ def _strategy_boxes_payload(
             if name == "signal_desk":
                 desk = (signals_payload or {}).get("desk") or {}
                 box["potential"] = desk.get("entries")
-            elif name == "strategy_space":
-                box["potential"] = (strategies_payload or {}).get("possible_buys")
             elif name == "macd_rsi":
                 mr_state = (macd_rsi_payload or {}).get("state") or {}
                 box["potential"] = carried.get("macd_rsi") or mr_state.get("last")
@@ -7590,7 +7577,7 @@ def _llm_council_payload(state: DashboardState, now: dt.datetime) -> dict[str, A
 #
 # ``tbot.llm.daily_review_board`` writes ``llm_daily_review_board.json`` in the data
 # directory once a trading day, after that day's own close: for each real strategy
-# (opening_drive, macd_rsi, long_term, strategy_space), a redacted summary of that day
+# (opening_drive, macd_rsi, long_term), a redacted summary of that day
 # and a small free-model panel's closed read on it, logged only -- nothing here is
 # applied to any setting. This is the reader, following the exact same tolerant,
 # never-raise, "read fresh on every call" pattern ``_llm_council_payload`` already
@@ -8093,7 +8080,6 @@ def _switch_label(value: bool | None) -> str:
 _SWITCH_GROUPS: tuple[tuple[str, str, str], ...] = (
     ("opening_drive", "opening_drive_", "Opening drive"),
     ("macd_rsi", "macd_rsi_", "MACD/RSI"),
-    ("strategy_space", "strategy_space_", "Strategy space"),
     ("long_term", "long_term_", "Long-term"),
     ("signal_desk", "signal_desk_", "Signal desk"),
 )
@@ -9996,8 +9982,8 @@ def create_app(state: DashboardState) -> FastAPI:
         """The shadow side's own P&L: today, this week, and the whole record.
 
         Mirrors `/api/pnl`'s shape, for the strategies that place no real
-        order (`opening_drive`, `macd_rsi`, `signal_desk`'s five sub-signals,
-        `strategy_space`). Every number is `graded_by_signal`'s own
+        order (`opening_drive`, `macd_rsi`, `signal_desk`'s five sub-signals).
+        Every number is `graded_by_signal`'s own
         statistic -- a row count is not a sample size (CLAUDE.md section 5)
         -- never recomputed here. Read-only: no write path exists.
 
@@ -10039,7 +10025,7 @@ def create_app(state: DashboardState) -> FastAPI:
         try:
             return _strategy_boxes_payload(
                 state, dt.datetime.now(dt.UTC), signals_payload=signals(),
-                macd_rsi_payload=macd_rsi(), strategies_payload=strategies())
+                macd_rsi_payload=macd_rsi())
         except Exception as exc:                    # a panel never raises
             log.exception("strategy boxes not readable")
             return {"available": False,
@@ -12118,30 +12104,6 @@ def create_app(state: DashboardState) -> FastAPI:
             return {"available": False,
                     "note": f"the long-term page could not be read: {type(exc).__name__}"}
 
-    @app.get("/api/strategies")
-    def strategies() -> dict[str, Any]:
-        """The Strategies tab: the strategy space's view, as the bot last wrote it.
-
-        STRATEGY-SPACE (3 Nov 2026, paper only). The writer is the strategy space's live stage
-        (once per in-session cycle, ``<data_dir>/strategy_space/view.json``, written atomically);
-        this reads that one file through ``tbot.web.strategy_space_view.payload``, which caches by
-        the file's identity, scrubs NaN to ``null``, adds ``age_s`` and a ``stale`` marker in
-        session time, and answers ``available: false`` with a reason for a missing, unreadable or
-        foreign-schema file. Read-only: one GET, no write path, and no field a trading path could
-        act on (CLAUDE.md section 7).
-        """
-        try:
-            from tbot.web import strategy_space_view
-
-            cfg = state.config or {}
-            return strategy_space_view.payload(
-                cfg.get("data_dir"), now=dt.datetime.now(dt.UTC),
-                cycle_seconds=int(_cycle_seconds(cfg)))
-        except Exception as exc:                    # a panel never raises
-            log.exception("the strategies page is not readable")
-            return {"available": False,
-                    "note": f"the strategies page could not be read: {type(exc).__name__}"}
-
     @app.get("/api/research_daily")
     def research_daily() -> dict[str, Any]:
         """The daily research run's report, read from the file the runner writes.
@@ -12219,7 +12181,7 @@ def create_app(state: DashboardState) -> FastAPI:
     @app.get("/api/daily_review")
     def daily_review() -> dict[str, Any]:
         """The once-a-day, end-of-session read-back for each real strategy
-        (opening_drive, macd_rsi, long_term, strategy_space): a redacted summary of
+        (opening_drive, macd_rsi, long_term): a redacted summary of
         that day and a small free-model panel's closed read on it
         (``tbot.llm.daily_review_board``), plus the running input/output token total
         for today and the trailing week (the operator's own instruction, 9 Nov 2026:

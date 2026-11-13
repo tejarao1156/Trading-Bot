@@ -45,7 +45,7 @@ from tests.test_dashboard_render import fetched_paths, script_code
 PAPER = {"/api/long_term"}
 SHADOW = {
     "/api/drive_earn_back", "/api/opening_drive", "/api/macd_rsi", "/api/watch_macd_rsi",
-    "/api/strategies", "/api/lab", "/api/model_proposed_books", "/api/shadow",
+    "/api/lab", "/api/model_proposed_books", "/api/shadow",
     "/api/shadow_pnl", "/api/shadow_auto_promotions", "/api/exit_arms",
     "/api/strategy_boxes", "/api/signals",
 }

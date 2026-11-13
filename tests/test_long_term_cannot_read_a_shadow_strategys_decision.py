@@ -2,7 +2,7 @@
 PLAN, 11 Nov 2026, Group A / step 1: ``docs/SEGREGATION-PLAN-2026-11-11.md``).
 
 `long_term` is the one strategy that places real paper orders. ``opening_drive``,
-``macd_rsi``, the Signal Desk, the strategy space and Strategy Lab are shadow: computed and
+``macd_rsi``, the Signal Desk and Strategy Lab are shadow: computed and
 graded. A change made to a shadow strategy for its own reasons must never move what
 `long_term` buys. Shared market data and shared pricing/risk mechanics are allowed; a
 shadow strategy's own reading (a direction, a confidence, a signal) is not.
@@ -57,18 +57,18 @@ SRC = ROOT / "src" / "tbot"
 LONG_TERM_DECISION = ("tbot.paper_trading.compute.long_term", "tbot.paper_trading.risk.long_term_exits")
 
 # The shadow-strategy modules (plan, "The shadow-learning files"). A prefix covers the
-# module and anything under it (`tbot.shadow_learning.strategy_space` is a package).
+# module and anything under it.
 SHADOW_MODULES = (
     "tbot.shadow_learning.compute.opening_drive", "tbot.shadow_learning.compute.macd_rsi", "tbot.shadow_learning.compute.signal_desk",
-    "tbot.shadow_learning.strategy_space", "tbot.shadow_learning.research.lab", "tbot.shadow_learning.research.lab_signals",
+    "tbot.shadow_learning.research.lab", "tbot.shadow_learning.research.lab_signals",
 )
 
 # Attribute names that hold a shadow strategy's own reading. Matched as the name itself or
-# the name followed by "_" (so `opening_drive_log`, `_strategy_space_readings` and
+# the name followed by "_" (so `opening_drive_log` and
 # `signals_threshold` are covered), after leading underscores are stripped. `signals` is the
 # Signal Desk's ranked output on `DashboardState`; `lab` is Strategy Lab.
 SHADOW_READING_NAMES = (
-    "opening_drive", "macd_rsi", "signal_desk", "strategy_space", "strategy_lab", "signals",
+    "opening_drive", "macd_rsi", "signal_desk", "strategy_lab", "signals",
     "lab",
 )
 
@@ -214,12 +214,12 @@ def test_the_import_reader_sees_every_form_a_coupling_could_take():
         "from tbot.shadow_learning.compute import opening_drive\n"
         "from ..shadow_learning.compute.macd_rsi import evaluate_bars\n"
         "def f():\n"
-        "    from tbot.shadow_learning.strategy_space.live import x\n")
+        "    from tbot.shadow_learning.research.lab import x\n")
     known = frozenset(_trees())
     found = {m for m, _ in _imports(ast.parse(source), module="tbot.compute.long_term",
                                     is_package=False, known=known)}
     assert {"tbot.shadow_learning.compute.signal_desk", "tbot.shadow_learning.compute.opening_drive", "tbot.shadow_learning.compute.macd_rsi",
-            "tbot.shadow_learning.strategy_space.live"} <= found, found
+            "tbot.shadow_learning.research.lab"} <= found, found
 
 
 # ----------------------------------------------------------- 2. value level (the wire)

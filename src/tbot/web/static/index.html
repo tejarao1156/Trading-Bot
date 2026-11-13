@@ -417,45 +417,7 @@
      (only "open positions" survives, folded into Paper Trading); the narrow-screen height cap on
      the one remaining scroll area stays. */
   @media(max-width:1099px){.pairscroll{max-height:60vh}}
-  /* Strategies (STRATEGY-SPACE): one box per strategy, in a grid that wraps to the width. A status is
-     a WORD in every place it appears (ELIGIBLE, INSUFFICIENT, NEGATIVE); the colour only repeats it.
-     Long words (a URL, a contract symbol) wrap inside their box and never push the page sideways. */
-  .spgh{margin:14px 0 6px;font-size:10px;letter-spacing:.2em;text-transform:uppercase;
-    color:var(--accent);border-bottom:1px solid var(--line);padding-bottom:4px;font-weight:400}
-  .spgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr));gap:10px}
-  .spbox{border:1px solid var(--line);border-left:3px solid var(--line);padding:8px 10px;
-    background:rgba(255,255,255,.015);min-width:0;overflow-wrap:anywhere;font-size:11px;line-height:1.45}
-  .spbox.sp-d-ADAPT{border-left-color:var(--accent)}
-  .spbox.sp-d-SAME_AS{border-left-color:var(--accent2)}
-  .spbox.sp-bot{border-left-color:var(--blue)}
-  .spbox.spmiss{color:var(--dim)}
-  .spbox .sph{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
-  .spbox .sph b{color:var(--accent);letter-spacing:.06em}
-  .spdec{font-size:9.5px;letter-spacing:.14em;text-transform:uppercase;border:1px solid var(--line);
-    padding:0 6px;color:var(--fg)}
-  .spti{margin:2px 0 3px;color:var(--fg)}
-  .spsrc,.spmeta{font-size:10px;color:var(--dim)}
-  .splogic{margin:4px 0}
-  .spwhy{margin:4px 0;color:var(--dim)}
-  .spwhy b,.spl b{color:var(--dim);font-weight:400;letter-spacing:.06em;text-transform:uppercase;
-    font-size:9.5px;margin-right:4px}
-  .spside{border-top:1px dashed var(--line);margin-top:6px;padding-top:4px}
-  .spsh{font-size:9.5px;letter-spacing:.16em;color:var(--dim)}
-  .spl{margin:2px 0;font-size:10.5px}
-  .spl.sp-fired{color:var(--good)}
-  .spst{display:inline-block;font-size:9.5px;letter-spacing:.1em;border:1px solid var(--line);
-    padding:0 5px;margin-right:4px}
-  .spst.sp-ok{border-color:var(--good);color:var(--good)}
-  .spst.sp-neg{border-color:var(--bad);color:var(--bad)}
-  .spst.sp-low{border-color:var(--warn);color:var(--warn)}
-  .spbotline{margin:4px 0;font-size:10.5px}
-  .spbotline.dead{color:var(--bad);font-weight:700}
-  .spbotline.warn{color:var(--warn)}
-  .splink{margin-top:4px;font-size:10px}
-  .splink a{color:var(--accent)}
-  .spstale{opacity:.55}
-  .sprank th:nth-child(n+2):nth-child(-n+5),.sprank td:nth-child(n+2):nth-child(-n+5){text-align:left}
-  .spbuys th:nth-child(2),.spbuys td:nth-child(2){text-align:left}
+
 </style></head>
 <body>
 <header>
@@ -863,8 +825,8 @@
   <!-- Shadow auto-promotion audit trail (SHADOW-AUTO-PROMOTE, 9 Nov 2026): every automatic
        settings switch-over tbot.shadow_learning.learning.shadow_auto_promotion has ever made, read from
        /api/shadow_auto_promotions. The ONE mechanism in this codebase that may write a live
-       settings row with no human approval step -- shadow-only (opening_drive/macd_rsi/
-       strategy_space, never long_term), at a 5-trade floor, paper only. Empty is the correct,
+       settings row with no human approval step -- shadow-only (opening_drive/macd_rsi,
+       never long_term), at a 5-trade floor, paper only. Empty is the correct,
        honest state until a candidate first clears that floor with a genuinely positive
        verdict -- never a bug to chase. Read-only, like every other panel here. -->
   <section class="s12" id="shadow-auto-promotions-sec">
@@ -1023,30 +985,6 @@
     <div class="muted" style="font-size:10px;margin-top:6px" id="stratfeatures-note"></div>
   </section>
 
-  <!-- Strategies tab (the strategy_space 50-box grid), folded in as a
-       collapsed-by-default drill-down per the redesign plan item 8: "lots and
-       lots of details" nobody needs staring at by default, but never deleted
-       -- /api/strategies keeps being read and rendered exactly as before,
-       since a native <details> only hides its content visually; it stays in
-       the DOM and every render call below still runs normally. -->
-  <section class="s12">
-    <h2>Strategies: the strategy space <span class="tag" id="t-sp"></span></h2>
-    <div class="cap warn" id="sp-static"><b>PAPER ONLY. NO EDGE IS CLAIMED.</b> These are textbook rules written for
-      ETFs, run on TSLA. A side buys only after it passes a pre-registered gate: 30 or more trades and a lower
-      bound above zero. Expect the gate to refuse most or all sides early on. That is a result, not a fault.
-      Every other risk rule still applies to every order.</div>
-    <div class="cap" id="sp-asof">No reading yet</div>
-    <dl class="kv" id="sp-head"></dl>
-    <details id="sp-detail">
-      <summary class="muted" style="cursor:pointer">Full detail: what it holds now, the ranking and all 50 strategy boxes</summary>
-    <div id="sp-now"></div>
-    <div style="overflow-x:auto"><table class="sprank"><thead><tr><th>Rank</th><th>Strategy</th><th>Side</th><th>Status</th>
-      <th>Tier</th><th>n</th><th>Score</th><th>Now</th></tr></thead>
-      <tbody id="sp-rank"></tbody></table></div>
-    <div id="sp-boxes"></div>
-    <div class="muted" style="font-size:10px;margin-top:6px" id="sp-note"></div>
-    </details>
-  </section>
   </div>
 
   <!-- LLM Council: the nightly parameter-tuning panel review (/api/llm_council), read only.
@@ -1073,7 +1011,7 @@
   </section>
 
   <!-- Daily review (/api/daily_review), read only. Once a trading day, after that day's own
-       close, for each real strategy (opening_drive, macd_rsi, long_term, strategy_space): a
+       close, for each real strategy (opening_drive, macd_rsi, long_term): a
        redacted summary of that day and a small free-model panel's closed read on it. Logged
        only -- nothing here is applied to any setting. A small panel, not a new tab, per the
        operator's own 9 Nov 2026 instruction to keep this visible without a whole page. -->
@@ -2900,9 +2838,7 @@ function shadowPnlBlockHtml(spnl){
     const tier=tiers[name]||"shadow";
     const open=tags.reduce((a,t)=>a+(Number(openBy[t])||0),0);
     const cellHtml=!noData.includes(name) ? ""
-      : (name==="strategy_space" && spnl.strategy_space_note)
-        ? `<span class="muted" title="${esc(spnl.strategy_space_note)}">tracked in its own store, not here</span>`
-        : '<span class="muted">no shadow fire recorded yet</span>';
+      : '<span class="muted">no shadow fire recorded yet</span>';
     return `<tr><td>${esc(name)}</td>`
       +`<td>${tier==="paper"?'<span class="pos">paper</span>':'<span class="muted">shadow</span>'}</td>`
       +`<td>${open}</td><td>${cellHtml}</td></tr>`;
@@ -4944,7 +4880,7 @@ function trendLineHtml(trend){
 // /api/parameter_proposals the demotion panel already reads -- nothing computed here, and
 // an empty column for a strategy with zero proposals is the correct, honest state (most
 // strategies, right now), not a bug. Scoped to tier_promotion.TUNABLE_KEYS strategies only
-// (opening_drive/macd_rsi/long_term/strategy_space); signal_desk has no tunable key yet, so
+// (opening_drive/macd_rsi/long_term); signal_desk has no tunable key yet, so
 // it always shows "none yet" here, same as the demotions panel already explains.
 function changeRowHtml(p){
   const date=p.proposed_at?etStamp(p.proposed_at):"—";
@@ -5020,18 +4956,10 @@ function parameterProposalsHtml(d){
   const demotions=d.demotions||{};
   const demoRows=Object.keys(demotions).sort().map(name=>{
     const row=demotions[name];
-    // Audit 2026-11-07 section 3.6: strategy_space's 0 here is a different fact
-    // from opening_drive's 24 or macd_rsi's 1 -- it never writes a row to
-    // shadow_prediction at all (its own separate store), so its sample stays
-    // structurally zero rather than merely small and growing. Said once, inline,
-    // rather than leaving the two kinds of "insufficient sample" to read as one.
-    const structuralCaveat=name==="strategy_space"
-      ?' <span class="muted" style="font-style:italic">(structural: tracked in its own store, never shadow_prediction -- not a small sample still growing)</span>'
-      :"";
     return `<div class="muted" style="font-size:10.5px">${esc(name)}: ${verdictTag(row.verdict)} `
       +`<span class="muted">(${row.independent_n} independent trade(s))</span>`
       +(row.reasons&&row.reasons.length?` -- ${esc(row.reasons.join("; "))}`:"")
-      +structuralCaveat+`</div>`;
+      +`</div>`;
   }).join("");
   const proposals=d.proposals||[];
   const propRows=proposals.length
@@ -5609,543 +5537,6 @@ function renderStrategyStatus(d){
       +`<td class="muted">${esc(r.evidence)}</td></tr>`;
   }).join("");
   if(note) note.textContent=String(d.note||"");
-}
-
-// ============================================================================
-// Strategies (STRATEGY-SPACE, 3 Nov 2026, paper only): the 50 example strategies of the
-// quantjourney-bt gallery and the bot's own four, one box each. READ ONLY. Every value drawn
-// here is served by /api/strategies (the view the strategy space writes once per in-session
-// cycle) or is already on this page (the bot's own four come from /api/opening_drive,
-// /api/macd_rsi, /api/long_term and /api/signals). No control, no listener and no request of
-// its own live in this block; the one GET is in refresh(). A value the view does not carry is
-// a dash, never a zero. A status is always a WORD; the colour only repeats it. A side below its
-// sample floor shows its raw count and no mean, bound or score: INSUFFICIENT is not a finding
-// (CLAUDE.md section 5). Every string this page did not author goes through esc().
-// Two departures from docs/strategy-space.md section 8, on purpose: (1) a box's source is printed
-// as text, not as a link (this page carries no link but the data-tab links, and
-// test_no_control_exists_anywhere_on_the_page keeps it so); (2) "the possible buy now" is shown
-// once for each direction in the Now block, not repeated in each of the 60 live sides.
-// ============================================================================
-const SP_FLOOR=30;
-const SP_GROUPS=[["bot","Bot's own"],["ADAPT","Adapted"],["SAME_AS","Same as"],
-  ["NA","Not applicable"],["METHOD","Method"]];
-const SP_STATUS_CLS={ELIGIBLE:"sp-ok",INSUFFICIENT:"sp-low",NEGATIVE:"sp-neg",NO_EVIDENCE:"sp-low"};
-const SP_DECISION_TAG={ADAPT:"ADAPTED",SAME_AS:"SAME AS",NA:"NOT APPLICABLE",METHOD:"METHOD"};
-// The bot's own four, with the read each is drawn from (a key of the reads in hand) and the tab
-// that shows that strategy in full. The view may name a tab of its own; it is used only when it
-// is one of this page's tabs.
-const SP_BOTS=[
-  {id:"BOT-DRIVE",title:"Opening drive",tab:"paper",feed:"od"},
-  {id:"BOT-MACDRSI",title:"MACD/RSI reversal",tab:"paper",feed:"mr"},
-  {id:"BOT-LONGTERM",title:"Long-term",tab:"paper",feed:"lt"},
-  {id:"BOT-DESK",title:"Signal desk",tab:"shadow",feed:"sg"},
-];
-function spNote(floor){
-  return "Read-only: nothing on this tab can place, cancel or change an order. "
-    +"A shadow trade is a hypothetical trade at the recorded ask and bid, not a fill. "
-    +"Counts below "+floor+" are counts, not findings. No edge and no profit is claimed.";
-}
-function spOwn(o,k){ return o!=null&&Object.prototype.hasOwnProperty.call(o,k); }
-function spNum(v){ return typeof v==="number"&&isFinite(v)?v:null; }
-// The sample floor in force. The view may state it in its evidence header (evidence.min_trades, the
-// configured strategy_space_min_trades, 30 to 500). The design's 30 is the minimum, and the answer
-// when the view states none or states something that is not a number: a file cannot lower it.
-function spFloor(d){
-  const ev=(d!=null&&typeof d==="object")?d.evidence:null;
-  const f=spNum(ev!=null&&typeof ev==="object"?ev.min_trades:null);
-  return (f!==null&&f>SP_FLOOR)?Math.round(f):SP_FLOOR;
-}
-// The gate's verdict as this page credits it. The writer says ELIGIBLE or NEGATIVE; the page
-// believes it only for a side whose n is stated and at or above the floor. A verdict without that
-// sample is not a finding (CLAUDE.md section 5), whatever the writer sent.
-function spClaims(status){ return status==="ELIGIBLE"||status==="NEGATIVE"; }
-function spCredited(status,n,floor){
-  const x=spNum(n);
-  return spClaims(status)&&x!==null&&x>=floor;
-}
-// Why a claimed verdict is not credited; "" when it is, and when none is claimed.
-function spNotCredited(status,n,floor){
-  if(!spClaims(status)||spCredited(status,n,floor)) return "";
-  const x=spNum(n);
-  return "NOT CREDITED: the view says "+status+" but "
-    +(x===null?"gives no n to check it against the floor of "+floor
-      :"n "+spCount(x)+" is below the floor of "+floor);
-}
-function spFmt(v,dp){
-  const x=spNum(v);
-  if(x===null) return v==null?"—":String(v);
-  const a=Math.abs(x);
-  return x.toFixed(dp!=null?dp:(a>=1000?0:a>=100?1:a>=10?2:3));
-}
-function spMoney(v){ return spNum(v)===null?"—":money(v); }
-function spCount(v){ return spNum(v)===null?"—":String(Math.round(v)); }
-function spObjText(o){
-  if(o==null) return "—";
-  if(typeof o!=="object") return String(o);
-  const keys=Object.keys(o).slice(0,10);
-  if(!keys.length) return "—";
-  return keys.map(k=>k+" "+((o[k]!==null&&typeof o[k]==="object")?"…":spFmt(o[k]))).join(", ");
-}
-// The selector's last pick, in a line: who, which contract, at what limit, how many, when. The
-// writer keeps the last pick for the life of the process, so the time carries its date: a bare
-// clock time would read as today's.
-function spPickText(o){
-  if(o==null) return "—";
-  if(typeof o!=="object") return String(o);
-  if(o.strategy_id==null&&o.occ==null) return spObjText(o);
-  const bits=[String(o.strategy_id==null?"?":o.strategy_id)+(o.side?" "+String(o.side).toUpperCase():"")];
-  if(o.occ) bits.push(String(o.occ));
-  if(spNum(o.limit)!==null) bits.push("limit "+money(o.limit));
-  if(spNum(o.quantity)!==null) bits.push("qty "+spCount(o.quantity));
-  if(o.at) bits.push("at "+etStamp(o.at));
-  return bits.join(", ");
-}
-function spLastTrade(o){
-  if(o==null||typeof o!=="object") return spObjText(o);
-  if(o.contract==null&&o.exit_reason==null&&o.pnl_dollars==null) return spObjText(o);
-  const bits=[];
-  if(o.contract) bits.push(String(o.contract));
-  bits.push(o.exit_reason==null?"exit reason not stated":String(o.exit_reason));
-  if(spNum(o.pnl_dollars)!==null) bits.push(money(o.pnl_dollars));
-  return bits.join(" ");
-}
-function spTab(b,fallback){
-  const t=String(b&&b.tab!=null?b.tab:"");
-  // UI-8 step 1: "strategies" is gone as a tab name (the grid folded into "shadow"); the
-  // exclusion moves with it, so a box still cannot link to the very tab it is drawn on.
-  return (TABS.indexOf(t)>=0&&t!=="shadow")?t:fallback;
-}
-// The ids the design promises (docs/strategy-space.md section 8), for the state in which the
-// view did not arrive: each box is still named and says so.
-function spGalleryIds(){
-  const out=[];
-  for(let i=1;i<=20;i++) out.push("O"+String(i).padStart(2,"0"));
-  for(let i=1;i<=25;i++) out.push("W"+String(i).padStart(2,"0"));
-  for(let i=1;i<=5;i++) out.push("WF"+String(i).padStart(2,"0"));
-  return out;
-}
-// The word is the writer's own; with demote set it is drawn in the warning colour, for a verdict
-// this page does not credit.
-function spStatusHtml(s,demote){
-  const word=(s==null||s==="")?"unknown":String(s);
-  const cls=(!demote&&spOwn(SP_STATUS_CLS,word))?SP_STATUS_CLS[word]:"sp-low";
-  return `<span class="spst ${cls}">${esc(word)}</span>`;
-}
-function spValuesText(vals){
-  if(vals==null||typeof vals!=="object") return "";
-  return Object.keys(vals).slice(0,12).map(k=>k+" "+spFmt(vals[k])).join(" · ");
-}
-// How old a reading's bar is: the gap between the bar's close and the view's own time, plus the
-// view's age (both stamps are the server's, so the viewer's clock is never used). Unknown when
-// either stamp or the view's age is not served; an unknown age is left out, never printed as 0.
-function spBarAge(barEnd,ctx){
-  if(!ctx||barEnd==null||ctx.ageS===null) return "";
-  const bar=Date.parse(barEnd);
-  if(!isFinite(bar)||!isFinite(ctx.asOf)) return "";
-  return " ("+durText(Math.max(0,(ctx.asOf-bar)/1000+ctx.ageS))+" old)";
-}
-// A place in the selector's order exists only for an ELIGIBLE side whose verdict this page credits
-// (the view lists every side, best first, and a side that is not eligible has no rank to claim).
-function spRankText(ranking,sid,side,floor){
-  if(!Array.isArray(ranking)||!sid) return "";
-  let total=0, mine=0;
-  for(const r of ranking){
-    if(r==null||r.status!=="ELIGIBLE"||!spCredited(r.status,r.n,floor)) continue;
-    total++;
-    if(r.strategy_id===sid&&r.side===side&&!mine) mine=total;
-  }
-  return mine?"rank "+mine+" of "+total:"not ranked";
-}
-function spReadingHtml(r,ctx){
-  if(r==null||typeof r!=="object") return '<div class="spl muted"><b>reading</b> none served</div>';
-  const bits=["bar "+(r.bar_end==null?"—":etStamp(r.bar_end))+spBarAge(r.bar_end,ctx),
-    r.fired===true?"FIRED":(r.fired===false?"not fired":"fired: unknown")];
-  if(r.refused) bits.push("REFUSED: "+String(r.refused));
-  const vals=spValuesText(r.values);
-  if(vals) bits.push(vals);
-  if(r.note) bits.push(String(r.note));
-  return `<div class="spl${r.fired===true?" sp-fired":""}"><b>reading</b> ${esc(bits.join(" · "))}</div>`;
-}
-// floor is the sample floor in force (spFloor). A mean, a bound and a score are printed only for a
-// verdict this page credits (spCredited): a side below the floor shows its raw count, and a
-// verdict claimed without the sample to support it is said to be NOT CREDITED and shows none.
-function spEvidenceHtml(e,rk,floor){
-  if(e==null||typeof e!=="object") return '<div class="spl muted"><b>evidence</b> none served</div>';
-  const credited=spCredited(e.status,e.n,floor);
-  const uncredited=spNotCredited(e.status,e.n,floor);
-  const nTrades=spNum(e.n);
-  const bits=[e.tier==null?"no tier":"tier "+String(e.tier)];
-  if(e.units) bits.push("units "+String(e.units));
-  bits.push("n "+spCount(e.n)+((!credited&&nTrades!==null&&nTrades<floor)?" of "+floor+" needed":""));
-  if(rk) bits.push(uncredited?"not ranked":rk);
-  if(uncredited) bits.push(uncredited);
-  if(credited){
-    bits.push("mean "+spFmt(e.mean),"bound "+spFmt(e.bound),"score "+spFmt(e.score));
-    if(e.folds_counted!=null)
-      bits.push("folds "+spCount(e.folds_positive)+" of "+spCount(e.folds_counted)+" positive");
-  }
-  if(e.window_first||e.window_last)
-    bits.push("window "+String(e.window_first||"—")+" to "+String(e.window_last||"—"));
-  if(e.note) bits.push(String(e.note));
-  return `<div class="spl"><b>evidence</b> ${spStatusHtml(e.status,!!uncredited)} ${esc(bits.join(" · "))}</div>`;
-}
-function spShadowHtml(s,floor){
-  if(s==null||typeof s!=="object") return '<div class="spl muted"><b>shadow</b> none served</div>';
-  const closed=spNum(s.closed);
-  const bits=["open "+spCount(s.open),"closed "+spCount(s.closed),"wins "+spCount(s.wins),
-    "P&L "+spMoney(s.pnl_sum)];
-  if(closed!==null&&closed<floor)
-    bits.push("counts, not findings: "+closed+" of "+floor+" closed");
-  if(s.last!=null) bits.push("last "+spLastTrade(s.last));
-  if(s.note) bits.push(String(s.note));
-  return `<div class="spl"><b>shadow</b> ${esc(bits.join(" · "))}</div>`;
-}
-function spSideHtml(side,x,ctx,sid){
-  const word=side==="call"?"CALL side":"PUT side";
-  const floor=(ctx&&ctx.floor!=null)?ctx.floor:SP_FLOOR;
-  const inner=(x==null||typeof x!=="object")
-    ?'<div class="spl muted">no data for this side</div>'
-    :spReadingHtml(x.reading,ctx)
-      +spEvidenceHtml(x.evidence,spRankText(ctx&&ctx.ranking,sid,side,floor),floor)
-      +spShadowHtml(x.shadow,floor);
-  return `<div class="spside"><div class="spsh">${word}</div>${inner}</div>`;
-}
-// One status line per bot strategy, from the reads this page already holds. A field that is
-// absent is not guessed at: the line shows what is there.
-function spBotLine(feed,D){
-  const miss=p=>({t:p+" did not answer. Nothing here is current.",c:"dead"});
-  if(feed==="od"){
-    const d=D.od;
-    if(d==null) return miss("/api/opening_drive");
-    if(!d.available) return {t:String(d.why||"no reading yet this session"),c:"warn"};
-    if(d.stale===true) return {t:"STALE. "+String(d.stale_why||"the reading is stale"),c:"dead"};
-    const mv=spNum(d.move)===null?"":" "+(d.move>=0?"+":"")+(d.move*100).toFixed(2)+"%";
-    const head=d.market_closed===true?"market closed; no live reading"
-      :(d.fires?"fires "+String(d.direction)+mv:(d.in_window?"does not fire"+mv:"outside its entry window"));
-    return {t:head+(d.why?". "+String(d.why):""),c:""};
-  }
-  if(feed==="mr"){
-    const d=D.mr;
-    if(d==null) return miss("/api/macd_rsi");
-    if(d.available===false||d.state==null||typeof d.state!=="object")
-      return {t:String(d.why||"No cycle has published a MACD/RSI reading yet."),c:"warn"};
-    const S=d.state, L=S.last||null, stale=d.stale===true;
-    const bits=["switch "+(S.enabled===true?"ON":S.enabled===false?"OFF":"unknown"),
-      "entries today "+spCount(S.fires_today)+" of "+spCount(S.fires_cap),
-      "open position: "+(S.open_position?String(S.open_position):"none")];
-    if(L) bits.push("last bar read: "+String(L.status==null?"unknown":L.status)
-      +(L.side?" ("+String(L.side)+")":""));
-    return {t:(stale?"STALE. "+String(d.stale_why||"older than three cycles")+". ":"")+bits.join(" · "),
-      c:stale?"dead":""};
-  }
-  if(feed==="lt"){
-    const d=D.lt;
-    if(d==null) return miss("/api/long_term");
-    if(d.available===false) return {t:String(d.note||"not available"),c:"warn"};
-    return {t:"switch "+(d.enabled===true?"ON":(d.enabled===false?"OFF":"unknown"))+" · "+spCount(d.n_open)+" open · "
-      +spCount(d.n_closed_trades)+" closed trades"+(d.label?". "+String(d.label):""),c:""};
-  }
-  if(feed==="sg"){
-    const d=D.sg;
-    if(d==null) return miss("/api/signals");
-    const desk=d.desk;
-    if(desk&&desk.crash) return {t:"The signal step crashed; the report is older.",c:"dead"};
-    if(desk&&desk.line!=null)
-      return {t:"last report "+etTime(desk.at)+(desk.age_s!=null?" ("+durText(desk.age_s)+" ago)":"")
-        +": "+String(desk.line),c:""};
-    return {t:String(d.note||"No signal report in the checks this process holds."),c:"warn"};
-  }
-  return {t:"No live reading is wired to this box.",c:"warn"};
-}
-function spBotBox(b,meta,D){
-  const m=meta||{id:String((b&&b.id)||"?"),title:"",tab:"paper",feed:""};
-  const ln=spBotLine(m.feed,D);
-  const tabName=spTab(b,m.tab);
-  const ttl=String((b&&b.title)||m.title);
-  const logic=(b&&b.logic)?`<div class="splogic">${esc(b.logic)}</div>`:"";
-  return `<div class="spbox sp-bot" data-box="${esc(m.id)}">`
-    +`<div class="sph"><b>${esc(m.id)}</b><span class="spdec">BOT'S OWN</span></div>`
-    +`<div class="spti">${esc(ttl)}</div>${logic}`
-    +`<div class="spbotline ${esc(ln.c)}">${esc(ln.t)}</div>`
-    +`<div class="splink"><a data-tab="${esc(tabName)}" href="#${esc(tabName)}">its own tab: ${esc(tabName)}</a></div>`
-    +`</div>`;
-}
-function spGalleryBox(b,parents,ctx){
-  const dec=String(b.decision==null?"":b.decision);
-  const sid=b.strategy_id==null?"":String(b.strategy_id);
-  const known=spOwn(SP_DECISION_TAG,dec);
-  const live=dec==="ADAPT"||dec==="SAME_AS";
-  let sides=(b.sides!=null&&typeof b.sides==="object")?b.sides:null;
-  let from="";
-  // A SAME AS box repeats its parent's signal; when the view does not repeat the parent's
-  // sides in the box, they are read from the parent's box.
-  if(live&&(sides==null||!Object.keys(sides).length)&&sid&&spOwn(parents,sid)&&parents[sid]!==b){
-    sides=parents[sid].sides||null; from=String(parents[sid].id||sid);
-  }
-  const tag=known?SP_DECISION_TAG[dec]+(dec==="SAME_AS"?" "+(sid||"—"):""):"UNCLASSIFIED";
-  const dcls=known?dec:"OTHER";
-  const rel=spNum(b.relevance)===null?"":`<span class="muted">relevance ${esc(spCount(b.relevance))}</span>`;
-  const origin=b.source_url
-    ?`<div class="spsrc">${esc("source: "+String(b.source_url)+(b.source_lines?" ("+String(b.source_lines)+")":""))}</div>`:"";
-  const logic=b.logic?`<div class="splogic">${esc(b.logic)}</div>`:"";
-  const meta="bars: "+(b.bars==null?"—":String(b.bars))+" · instrument: "
-    +(b.instrument==null?"—":String(b.instrument));
-  const decided=tag+(b.reason?": "+String(b.reason):"");
-  const fromHtml=from?`<div class="spl muted">sides shown from the adapted box ${esc(from)}</div>`:"";
-  const sidesHtml=live?fromHtml+spSideHtml("call",sides&&sides.call,ctx,sid)+spSideHtml("put",sides&&sides.put,ctx,sid):"";
-  return `<div class="spbox sp-d-${dcls}" data-box="${esc(b.id)}">`
-    +`<div class="sph"><b>${esc(b.id)}</b><span class="spdec">${esc(tag)}</span>${rel}</div>`
-    +`<div class="spti">${esc(b.title)}</div>${origin}${logic}`
-    +`<div class="spmeta">${esc(meta)}</div>`
-    +`<div class="spwhy"><b>decision</b> ${esc(decided)}</div>${sidesHtml}</div>`;
-}
-// A sentence with its full stop taken off, so that one is added once whatever the writer sent.
-function spSentence(t){
-  let s=String(t==null?"":t).trim();
-  while(s.endsWith(".")) s=s.slice(0,-1);
-  return s;
-}
-function spStaleBar(d){
-  return d.stale===true
-    ?`<div class="cap dead">${esc("STALE. "+spSentence(d.stale_why||"The view is older than three cycles")+". Nothing below is current.")}</div>`
-    :"";
-}
-// The view did not arrive: say so once, then name every box and say so in each. The bot's own
-// four are still drawn, because their reads do not depend on this one.
-function spMissingHtml(D,d){
-  const answered=d!=null;
-  const miss=answered?"not available":"did not answer";
-  const top=answered
-    ?`<div class="cap warn">${esc(d.note||"The strategy space has no view this page can show.")}</div>`
-    :'<div class="cap dead">/api/strategies did not answer. Nothing on this tab is current. '
-      +'This usually means the bot process is older than this page (the old API before a restart) '
-      +'or the request timed out.</div>';
-  const ids=spGalleryIds();
-  const bots=SP_BOTS.map(m=>spBotBox(null,m,D)).join("");
-  const cards=ids.map(id=>`<div class="spbox spmiss" data-box="${esc(id)}"><b>${esc(id)}</b> `
-    +`<span class="spl muted">${esc(miss)}</span></div>`).join("");
-  return top
-    +`<h3 class="spgh">${esc("Bot's own ("+SP_BOTS.length+")")}</h3><div class="spgrid">${bots}</div>`
-    +`<h3 class="spgh">${esc("Gallery ("+ids.length+")")}</h3><div class="spgrid">${cards}</div>`;
-}
-function renderSpHead(d){
-  const el=$("sp-head"); if(!el) return;
-  const tag=$("t-sp"), asof=$("sp-asof");
-  const cap=(text,cls)=>{ asof.textContent=text; asof.className="cap"+(cls?" "+cls:""); };
-  if(d==null){
-    el.innerHTML='<dt class="empty" style="grid-column:1/-1;color:var(--warn)">'
-      +'/api/strategies did not answer. Nothing here is current.</dt>';
-    tag.textContent="no reading"; cap("No reading. /api/strategies did not answer.","dead"); return;
-  }
-  if(d.available===false){
-    el.innerHTML='<dt class="empty" style="grid-column:1/-1;color:var(--warn)">'
-      +esc(d.note||"not available")+'</dt>';
-    tag.textContent="not available";
-    cap("No view. The strategy space has not published one that this page can show.","warn"); return;
-  }
-  const stale=d.stale===true;
-  const when=d.as_of?etTime(d.as_of):"a time that the bot did not send";
-  const ageText=d.age_s==null?"":" ("+durText(d.age_s)+" ago)";
-  tag.textContent=(stale?"STALE · ":"")+"switch "
-    +(d.enabled===true?"ON":d.enabled===false?"OFF":"unknown")+" · mode "
-    +String(d.mode==null?"unknown":d.mode)+" · "+spCount((d.boxes||[]).length)+" boxes";
-  if(stale) cap("STALE. As of "+when+ageText+". "+spSentence(d.stale_why||"The view is older than three cycles")
-    +". Nothing below is current.","dead");
-  else if(d.market_closed===true) cap("As of "+when+ageText+". The market is closed. "
-    +"This is the last view of the session.","");
-  else cap("As of "+when+ageText+".","");
-  const ev=d.evidence||{};
-  const R=[];
-  const add=(a,b,c)=>R.push("<dt>"+esc(a)+"</dt><dd"+(c?' class="'+c+'"':"")+">"+esc(b)+"</dd>");
-  add("Switch (paper only)",d.enabled===true?"ON":d.enabled===false?"OFF":"unknown",
-    d.enabled===false?"warn":"");
-  add("Mode",d.mode==="act"?"act: may open one position at a time, through the full risk engine"
-    :(d.mode==="shadow"?"shadow: evaluates and records, never places an order"
-      :String(d.mode==null?"unknown":d.mode)),d.mode==="shadow"?"warn":"");
-  add("Evidence file",String(ev.status==null?"unknown":ev.status)
-    +(ev.generated_at?", generated "+etStamp(ev.generated_at):"")
-    +(ev.git_sha?", code "+String(ev.git_sha):""),ev.status==="ok"?"":"warn");
-  add("Friction hurdle",spNum(ev.hurdle_bp)===null?"not measured":spFmt(ev.hurdle_bp,1)+" bp");
-  add("Gate bound (z)",spFmt(ev.z,2));
-  if(ev.note) add("Evidence note",String(ev.note));
-  add("Market date",String(d.market_date==null?"—":d.market_date));
-  if(d.note) add("Cycle note",String(d.note),"warn");
-  if(Array.isArray(d.settings_notes)) for(const t of d.settings_notes) add("Settings note",String(t),"warn");
-  const inp=d.inputs||{};
-  if(inp.minutes!=null&&typeof inp.minutes==="object"){
-    const mn=inp.minutes, bad=!!(mn.stale||mn.history_error);
-    add("One-minute bars",spCount(mn.live)+" live, "+spCount(mn.total)+" with history, from "
-      +String(mn.source==null?"an unnamed source":mn.source)
-      +(mn.newest_end?", newest closed "+etStamp(mn.newest_end):"")
-      +(mn.stale?". STALE: "+spSentence(mn.stale):"")
-      +(mn.history_error?". History: "+spSentence(mn.history_error):"")+".",bad?"warn":"");
-  }
-  if(inp.daily!=null&&typeof inp.daily==="object"){
-    const dl=inp.daily;
-    add("Daily bars",(dl.ok===true?"ok":(dl.ok===false?"NOT USABLE":"unknown"))
-      +(dl.sessions!=null?", "+spCount(dl.sessions)+" completed sessions":"")
-      +(dl.reason?". "+spSentence(dl.reason):"")+".",dl.ok===true?"":"warn");
-  }
-  el.innerHTML=R.join("");
-}
-// When a direction was priced. The writer stamps each one (priced_at), and a stamp can be older
-// than the view itself: a pricing step that fails leaves the last cycle's contract in place. So the
-// page prints the stamp with its age (the view's own age plus the gap between the view's time and
-// the stamp) and never says the prices are as of the view. A stamp it cannot read is a dash.
-function spPricedText(x,ctx){
-  const t=(x!=null&&typeof x==="object")?x.priced_at:null;
-  if(typeof t!=="string") return "—";
-  const at=Date.parse(t);
-  if(!isFinite(at)) return "—";
-  const age=(ctx&&ctx.ageS!==null&&isFinite(ctx.asOf))
-    ?" ("+durText(Math.max(0,(ctx.asOf-at)/1000+ctx.ageS))+" old)":"";
-  return etTime(t)+age;
-}
-function spBuyRowHtml(side,x,ctx){
-  const word=side==="call"?"CALL":"PUT";
-  const priced=`<td>${esc(spPricedText(x,ctx))}</td>`;
-  if(x==null||typeof x!=="object")
-    return `<tr><td>${word}</td><td colspan="8" class="muted" style="text-align:left">no reading</td>${priced}</tr>`;
-  if(x.none!=null||!x.occ)
-    return `<tr><td>${word}</td><td colspan="8" class="muted" style="text-align:left">`
-      +`${esc("none: "+String(x.none==null?"no contract named":x.none))}</td>${priced}</tr>`;
-  return `<tr><td>${word}</td><td style="text-align:left">${esc(x.occ)}</td>`
-    +`<td>${esc(x.expiry==null?"—":x.expiry)}</td><td>${esc(spFmt(x.strike,2))}</td>`
-    +`<td>${esc(spMoney(x.ask))}</td><td>${esc(spMoney(x.bid))}</td><td>${esc(spFmt(x.delta,2))}</td>`
-    +`<td>${esc(spMoney(x.limit))}</td><td>${esc(spMoney(x.friction))}</td>${priced}</tr>`;
-}
-function renderSpNow(d){
-  const el=$("sp-now"); if(!el) return;
-  if(d==null){
-    el.className="";
-    el.innerHTML='<div class="empty" style="color:var(--warn)">/api/strategies did not answer. '
-      +'Nothing here is current.</div>'; return;
-  }
-  if(d.available===false){
-    el.className="";
-    el.innerHTML='<div class="empty" style="color:var(--warn)">'
-      +esc(d.note||"the strategy space has no view")+'</div>'; return;
-  }
-  const S=d.selector||{}, pb=d.possible_buys||{};
-  const ctx={asOf:Date.parse(d.as_of),ageS:spNum(d.age_s)};
-  const R=[];
-  const add=(a,b)=>R.push("<dt>"+esc(a)+"</dt><dd>"+esc(b)+"</dd>");
-  add("Open strategy-space position",S.open_lot==null?"none":spObjText(S.open_lot));
-  add("Strategy-space orders today",spCount(S.fires_today)+" of "+spCount(S.cap));
-  add("Last pick",S.last_pick==null?"none":spPickText(S.last_pick));
-  if(S.last_pick==null) add("Why there was none",S.last_no_pick==null?"not stated":String(S.last_no_pick));
-  el.className=d.stale===true?"spstale":"";
-  el.innerHTML=spStaleBar(d)+'<dl class="kv">'+R.join("")+"</dl>"
-    +'<div class="cap" style="margin-top:8px">'+esc("What it could buy now, for each direction. "
-    +"A direction with no contract says why. The last column says when each direction was priced.")+"</div>"
-    +'<div style="overflow-x:auto"><table class="spbuys"><thead><tr><th>Side</th><th>Contract</th><th>Expiry</th>'
-    +"<th>Strike</th><th>Ask</th><th>Bid</th><th>Delta</th><th>Limit</th><th>Friction</th><th>Priced</th>"
-    +"</tr></thead><tbody>"
-    +spBuyRowHtml("call",pb.call,ctx)+spBuyRowHtml("put",pb.put,ctx)+"</tbody></table></div>";
-}
-function spStrategyCellHtml(r){
-  const ids=Array.isArray(r.from_ids)?r.from_ids.map(String).join(", "):"";
-  const ttl=r.title==null?"":String(r.title);
-  const sub=(ids||ttl)?`<div class="muted" style="font-size:10px">${esc((ids?ids+": ":"")+ttl)}</div>`:"";
-  return esc(r.strategy_id)+sub;
-}
-// Why the ranking table has no row to show. An empty table is the gate's answer only for a cycle
-// that READ. A cycle that read nothing (the feed is down, the switch is off, a prod profile, no
-// bar book, outside the session) is written with a note and an empty ranking, and saying then that
-// "the gate refuses a side until it has 30 trades" would call an outage the gate working.
-// listed is how many sides the view lists; floor is the sample floor in force.
-function spRankEmptyWhy(d,listed,floor){
-  const note=typeof d.note==="string"?spSentence(d.note):"";
-  if(!note&&d.enabled!==false)
-    return "No side is eligible or firing. Early on this is the expected answer: the gate "
-      +"refuses a side until it has "+floor+" or more trades and a bound above zero.";
-  const cause=note||"the strategy space switch is OFF";
-  return listed>0
-    ?"No side is shown as eligible or firing, but this cycle did not complete a normal read: "+cause
-      +". Do not read this as the gate's verdict."
-    :"Nothing was evaluated this cycle: "+cause+". The list is empty for that reason; the gate did "
-      +"not refuse every side.";
-}
-function renderSpRank(d){
-  const tb=$("sp-rank"); if(!tb) return;
-  const row=(msg,style)=>'<tr><td colspan="8" class="empty"'+(style?' style="'+style+'"':"")+">"
-    +esc(msg)+"</td></tr>";
-  if(d==null){
-    tb.className="";
-    tb.innerHTML=row("/api/strategies did not answer — nothing here is current","color:var(--warn)"); return;
-  }
-  if(d.available===false){
-    tb.className="";
-    tb.innerHTML=row(d.note||"the strategy space has no view","color:var(--warn)"); return;
-  }
-  // The view lists every side, best first. This table is the sides that matter now: the eligible
-  // (ranked among themselves) and any side firing this cycle. The others are in their boxes.
-  const floor=spFloor(d);
-  const all=Array.isArray(d.ranking)?d.ranking:[];
-  const rows=all.filter(r=>r!=null&&(r.status==="ELIGIBLE"||r.fired_now===true));
-  const left=all.length-rows.length;
-  const tail=left>0?row(left+" other side"+(left===1?" is":"s are")+" neither eligible nor firing now; "
-    +(left===1?"it is":"each is")+" in its box."):"";
-  tb.className=d.stale===true?"spstale":"";
-  if(!rows.length){
-    tb.innerHTML=row(spRankEmptyWhy(d,all.length,floor))+tail; return;
-  }
-  let place=0;
-  tb.innerHTML=rows.map(r=>{
-    const credited=spCredited(r.status,r.n,floor);
-    const eligible=credited&&r.status==="ELIGIBLE";
-    if(eligible) place++;
-    const uncredited=spNotCredited(r.status,r.n,floor);
-    const statusCell=spStatusHtml(r.status,!!uncredited)
-      +(uncredited?`<div class="muted" style="font-size:10px">${esc(uncredited)}</div>`:"");
-    return `<tr><td>${eligible?place:"—"}</td><td>${spStrategyCellHtml(r)}</td>`
-      +`<td>${esc(String(r.side==null?"?":r.side).toUpperCase())}</td>`
-      +`<td>${statusCell}</td><td>${esc(r.tier==null?"—":r.tier)}</td>`
-      +`<td>${esc(spCount(r.n))}</td><td>${esc(credited?spFmt(r.score):"—")}</td>`
-      +`<td>${esc(r.fired_now===true?"firing now":(r.fired_now===false?"not firing":"—"))}</td></tr>`;
-  }).join("")+tail;
-}
-function renderSpBoxes(D){
-  const el=$("sp-boxes"), note=$("sp-note"); if(!el) return;
-  const d=D.sp;
-  const floor=spFloor(d);
-  if(note) note.textContent=spNote(floor);
-  if(d==null||d.available===false||!Array.isArray(d.boxes)){
-    el.className=""; el.innerHTML=spMissingHtml(D,d); return;
-  }
-  const bc=d.box_counts||{}, exp=bc.expected||{};
-  const parents=Object.create(null);
-  for(const b of d.boxes)
-    if(b.decision==="ADAPT"&&b.strategy_id!=null&&!spOwn(parents,String(b.strategy_id)))
-      parents[String(b.strategy_id)]=b;
-  const ctx={asOf:Date.parse(d.as_of),ageS:spNum(d.age_s),ranking:d.ranking,floor:floor};
-  const byGroup={bot:[],ADAPT:[],SAME_AS:[],NA:[],METHOD:[],other:[]};
-  for(const b of d.boxes){
-    if(b.kind==="bot"){
-      byGroup.bot.push(spBotBox(b,SP_BOTS.find(m=>m.id===b.id)||null,D));
-    }else{
-      const g=(spOwn(byGroup,String(b.decision))&&b.decision!=="bot"&&b.decision!=="other")
-        ?String(b.decision):"other";
-      byGroup[g].push(spGalleryBox(b,parents,ctx));
-    }
-  }
-  const parts=[], html=[];
-  for(const [g,label] of SP_GROUPS.concat([["other","Unclassified"]])){
-    const items=byGroup[g];
-    if(g==="other"&&!items.length) continue;
-    const expected=spNum(exp[g]);
-    parts.push(label+" "+items.length);
-    const count=(expected!==null&&expected!==items.length)?items.length+" of "+expected:String(items.length);
-    html.push(`<h3 class="spgh">${esc(label+" ("+count+")")}</h3><div class="spgrid">${items.join("")}</div>`);
-  }
-  const exTotal=spNum(exp.total);
-  const summary=d.boxes.length+" boxes"+(exTotal!==null?" of "+exTotal+" expected":"")+": "
-    +parts.join(" · ")+".";
-  const problems=Array.isArray(bc.problems)?bc.problems:[];
-  const warn=problems.length
-    ?`<div class="cap warn"><b>The view is not complete.</b> ${esc(problems.join(". ")+".")}</div>`:"";
-  el.className=d.stale===true?"spstale":"";
-  el.innerHTML=spStaleBar(d)+`<div class="cap">${esc(summary)}</div>${warn}`+html.join("");
 }
 
 // Every read carries a timeout. With none, one hung request held the whole
@@ -8181,9 +7572,6 @@ async function refresh(){
   D.lt=await get("/api/paper_trading/long_term");
   // The Features tab's strategy/feature catalogue: one more read, drawn only on that tab.
   D.ss=await get("/api/data/strategy_status");
-  // The Strategies tab (STRATEGY-SPACE, 3 Nov 2026): one more read, drawn only on that tab. The
-  // bot's own four boxes there come from the reads already in hand (D.od, D.mr, D.lt, D.sg).
-  D.sp=await get("/api/shadow_learning/strategies");
   // Per-strategy boxes (6 Nov 2026): potential/open/closed/all, one box per
   // strategy, drawn on both Paper Trading (long_term) and Shadow/Learning
   // (every other strategy plus the lab books) from this one read.
@@ -8256,10 +7644,6 @@ function paint(D){
   dr("paper","macdrsi-rows",()=>renderMacdRsiRows(D.mr),"row");
   dr("paper","features",()=>renderFeatures(ft),"row");
   dr("shadow","stratfeatures",()=>renderStrategyStatus(D.ss),"row");
-  dr("shadow","sp-head",()=>renderSpHead(D.sp));
-  dr("shadow","sp-now",()=>renderSpNow(D.sp));
-  dr("shadow","sp-rank",()=>renderSpRank(D.sp),"row");
-  dr("shadow","sp-boxes",()=>renderSpBoxes(D));
   dr("shadow","lab",()=>renderLab(lb,D.mpb),"row"); draw("days",()=>renderPnl(pl),"row");
   dr("llm-council","llm-rows",()=>renderLlmCouncil(D.llm),"row");
   dr("llm-council","dr-rows",()=>renderDailyReview(D.drv),"row");

@@ -89,7 +89,7 @@ def test_long_term_is_under_paper_never_under_shadow(ledger, monkeypatch):
     assert "long_term" in body["paper"]
     assert "long_term" not in body["shadow"]
     assert set(body["shadow"].keys()) == {
-        "opening_drive", "macd_rsi", "signal_desk", "strategy_space"}
+        "opening_drive", "macd_rsi", "signal_desk"}
 
 
 def test_a_shadow_trade_entry_carries_its_own_dollar_pnl_and_timestamps(ledger, monkeypatch):
@@ -139,11 +139,11 @@ def test_closed_is_capped_at_twenty_but_all_is_not(ledger, monkeypatch):
 
 
 def test_an_unresolved_shadow_row_is_open_not_closed(ledger, monkeypatch):
-    _predict(ledger, at=BASE, signal="strategy_space", resolution=None)
+    _predict(ledger, at=BASE, signal="macd_rsi", resolution=None)
     monkeypatch.setattr(api, "read_round_trips", lambda conn: ([], []))
     client = TestClient(create_app(DashboardState(conn=ledger)))
     body = client.get("/api/strategy_boxes").json()
-    box = body["shadow"]["strategy_space"]
+    box = body["shadow"]["macd_rsi"]
     assert box["open"] is not None and len(box["open"]) == 1
     assert box["all"]["wins"] == [] and box["all"]["losses"] == []
 
@@ -184,15 +184,6 @@ def test_signal_desk_potential_is_the_signals_endpoints_own_desk_entries(ledger,
     body = client.get("/api/strategy_boxes").json()
     assert body["shadow"]["signal_desk"]["potential"] == sig_body.get("desk", {}).get("entries")
 
-
-def test_strategy_space_potential_is_the_strategies_endpoints_own_possible_buys(
-        ledger, monkeypatch):
-    monkeypatch.setattr(api, "read_round_trips", lambda conn: ([], []))
-    st = DashboardState(conn=ledger)
-    client = TestClient(create_app(st))
-    sp_body = client.get("/api/strategies").json()
-    body = client.get("/api/strategy_boxes").json()
-    assert body["shadow"]["strategy_space"]["potential"] == sp_body.get("possible_buys")
 
 
 def test_lab_books_read_the_journal_and_report_a_read_error_rather_than_a_fabricated_zero(
@@ -417,19 +408,20 @@ def test_a_macd_rsi_trade_with_no_captured_row_shows_a_null_readout_not_a_fabric
     assert entry["features"] is None
 
 
-def test_signal_desk_and_strategy_space_state_plainly_that_nothing_is_captured(
+def test_signal_desk_states_plainly_that_nothing_is_captured(
         ledger, monkeypatch):
-    _predict(ledger, at=BASE, signal="strategy_space", resolution="WIN", pnl=5.0,
+    # signal_desk's box aggregates its raw signal names (mean_reversion, momentum, ...);
+    # the literal string "signal_desk" is never written to shadow_prediction itself.
+    _predict(ledger, at=BASE, signal="mean_reversion", resolution="WIN", pnl=5.0,
             occ="TSLA261106C00400000")
     monkeypatch.setattr(api, "read_round_trips", lambda conn: ([], []))
     client = TestClient(create_app(DashboardState(conn=ledger)))
     with freeze_time(BASE.astimezone(dt.UTC)):
         body = client.get("/api/strategy_boxes").json()
-    for name in ("signal_desk", "strategy_space"):
-        box = body["shadow"][name]
-        assert box["features_note"] is not None
-        assert "does not capture" in box["features_note"]
-    (entry,) = body["shadow"]["strategy_space"]["all"]["wins"]
+    box = body["shadow"]["signal_desk"]
+    assert box["features_note"] is not None
+    assert "does not capture" in box["features_note"]
+    (entry,) = box["all"]["wins"]
     assert entry["features"] is None
 
 

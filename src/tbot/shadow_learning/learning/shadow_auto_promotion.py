@@ -183,9 +183,9 @@ behaviour that is the operator's decision, not part of a decoupling fix. Keeping
 is the conservative state; nothing about `long_term` depends on it any more."""
 
 SHADOW_STRATEGIES: frozenset[str] = frozenset(tier_promotion.TUNABLE_KEYS) - {"long_term"}
-"""Every strategy this mechanism may ever touch: `opening_drive`, `macd_rsi`,
-`strategy_space` -- every `tier_promotion.TUNABLE_KEYS` strategy EXCEPT `long_term`, which
-places real paper orders and whose own promotion is a separate, not-yet-built, human-
+"""Every strategy this mechanism may ever touch: `opening_drive`, `macd_rsi` -- every
+`tier_promotion.TUNABLE_KEYS` strategy EXCEPT `long_term`, which places real paper orders
+and whose own promotion is a separate, not-yet-built, human-
 approved mechanism. The literal string `"long_term"`, never an import from
 `tbot.paper_trading.compute.long_term` -- see the module docstring's "long_term exclusion" section for why
 an import of that module anywhere in this file is exactly the property this module must not

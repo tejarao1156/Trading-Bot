@@ -609,6 +609,28 @@ request conflicts with one, say so before building.
   is two rows to **set**, not clear: `strategy_space_enabled` false and `strategy_space_mode`
   "shadow" (or the `TBOT_*` lines), then a restart; the key is new, so nothing needs clearing by
   name at deployment. Detail: `docs/strategy-space.md`.
+  *Strategy space removed, 2026-11-12:* the operator removed `strategy_space` entirely --
+  code, routes, dashboard UI, settings keys, and its entries in the shared learning pipelines
+  (tier_promotion/parameter_tuner/parameter_candidates/shadow_auto_promotion/promotion/
+  daily_review_inputs) -- after reviewing its real track record: as of this date it had only
+  ever closed 7 shadow trades total across all 36 signal-sides combined (net -$48), zero of the
+  36 sides had ever cleared the statistical bar to place a real order, and it was already
+  switched off in the live settings table (a prior rollback) at the time of removal.
+  `opening_drive`, `macd_rsi`, `long_term` and `signal_desk` are unaffected -- strategy_space
+  was wired in as one entry among several everywhere it touched shared code, never
+  special-cased logic the other four depended on. Files removed: the
+  `src/tbot/shadow_learning/strategy_space/` package (12 files), `src/tbot/web/
+  strategy_space_view.py`, its docs (`docs/strategy-space.md`, `docs/strategy-space-backtest.md`),
+  its dedicated tests, `scripts/strategy_space_backtest.py` (orphaned, found during
+  verification), and `StockAnalysisBarClient.daily_bars`/`DailyBar` in `tbot.data.bars` (a
+  read-only accessor built only for this feature's own daily signals, confirmed by its own
+  docstring, found dead by the CAP-9 guard). `tbot.storage.shadow:record_resolved_shadow_prediction`
+  lost its only caller the same way but is kept, not deleted -- it is a generic bridge utility,
+  not strategy_space-specific by design, baselined in `scripts/dead_symbols_baseline.txt` for
+  reuse by a future strategy with the same shape. The historical entry above (3 Nov 2026) is
+  left in place as the record of what was built and why, per this repo's own convention of not
+  silently erasing history. Full detail, the real track record, and the night's complete
+  checklist: `docs/LAYER-CLEANUP-PLAN-2026-11-12.md`.
   *Long-term fire cap widened, 2026-11-05 (LONG-TERM-FIRES-10), paper account only:* the
   operator, after watching the long-term strategy's 3rd and 4th real trades both win today (TSLA
   11/20 $350 put +$199.86, TSLA 11/20 $357.50 put +$124.86, both long_term_target exits) and then

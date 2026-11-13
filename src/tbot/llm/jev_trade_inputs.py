@@ -95,10 +95,10 @@ REQUIRED_COLUMNS = frozenset({
     "strike", "spot"})
 
 KNOWN_STRATEGIES: frozenset[str] = frozenset({
-    "opening_drive", "macd_rsi", "long_term", "strategy_space"})
+    "opening_drive", "macd_rsi", "long_term"})
 """Mirrored from ``tbot.learning.tier_promotion.STRATEGY_TAGS``'s own keys,
 minus ``"signal_desk"`` (which tags several signal names, not one proposer,
-and is not one of the four real proposers this feature names). ``tbot.llm``
+and is not one of the real proposers this feature names). ``tbot.llm``
 may not import ``tbot.learning`` (the import boundary above), so this is a
 local copy; ``tests/test_jev_trade_known_strategies_mirror.py`` holds it equal
 to the real set and fails the build on drift."""

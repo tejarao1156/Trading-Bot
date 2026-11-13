@@ -36,9 +36,9 @@ def write_row(conn, *, cycle_at: dt.datetime, rank: int, occ_symbol: str, signal
     conn.commit()
 
 
-def test_known_strategies_are_exactly_the_four_real_proposers():
+def test_known_strategies_are_exactly_the_real_proposers():
     assert frozenset(
-        {"opening_drive", "macd_rsi", "long_term", "strategy_space"}) == KNOWN_STRATEGIES
+        {"opening_drive", "macd_rsi", "long_term"}) == KNOWN_STRATEGIES
 
 
 def test_only_rank_one_rows_of_a_known_strategy_are_read(tmp_path):
@@ -95,7 +95,7 @@ def test_unknown_confidence_strike_or_spot_is_none_not_zero(tmp_path):
     path, conn = make_ledger(tmp_path)
     now = dt.datetime(2026, 11, 8, 10, 0, tzinfo=ET)
     write_row(conn, cycle_at=now, rank=1, occ_symbol="TSLA261120C00410000",
-             signal="strategy_space", confidence=None, spot=None)
+             signal="macd_rsi", confidence=None, spot=None)
     conn.close()
 
     door = JevTradeDoor(path)

@@ -3,13 +3,10 @@ week / the whole record, per strategy, mirroring what /api/pnl already shows
 for real fills -- but for the strategies that place no real order.
 
 Every number here is `graded_by_signal`'s own statistic (CLAUDE.md section 5:
-a row count is not a sample size), never a second computation of it. Verified
-tonight against the live store: `strategy_space` has written zero rows to
-`shadow_prediction` ever -- its own shadow activity lives in a separate store
-(`tbot.shadow_learning.strategy_space.shadow.ShadowBook`), confirmed by
-`tbot.learning.tier_promotion`'s own docstring -- so this endpoint must say so
-explicitly rather than serve a fabricated zero-valued row that reads as "it
-ran and did nothing".
+a row count is not a sample size), never a second computation of it. A
+strategy that fired nothing graded yet must be named absent in
+`no_data_strategies` rather than served as a fabricated zero-valued row that
+reads as "it ran and did nothing".
 """
 import datetime as dt
 
@@ -135,11 +132,9 @@ def test_a_signal_with_zero_rows_is_named_absent_not_fabricated_as_zero(ledger):
     with freeze_time(BASE.astimezone(dt.UTC)):
         body = client.get("/api/shadow_pnl").json()
     names = {r["signal"] for r in body["all_time"]["by_signal"]}
-    assert "strategy_space" not in names, (
+    assert "macd_rsi" not in names, (
         "zero rows must not be served as a fabricated zero-valued entry")
-    assert "strategy_space" in body["no_data_strategies"]
-    assert "ShadowBook" in body["strategy_space_note"]
-    assert "shadow_prediction" in body["strategy_space_note"]
+    assert "macd_rsi" in body["no_data_strategies"]
 
 
 def test_open_predictions_are_counted_by_signal_without_unsafe_sql(ledger, monkeypatch):

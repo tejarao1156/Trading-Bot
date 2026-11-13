@@ -85,8 +85,6 @@ from tbot.shadow_learning.compute.macd_rsi import (
 )
 from tbot.shadow_learning.compute.macd_rsi import read_five as macd_rsi_read_five
 from tbot.shadow_learning.compute.opening_drive import ChartInput, read_drive
-from tbot.shadow_learning.strategy_space import evidence as strategy_space_evidence
-from tbot.shadow_learning.strategy_space.live import STRATEGY as STRATEGY_SPACE_STRATEGY
 from tbot.storage.db import write_lock
 
 log = logging.getLogger(__name__)
@@ -478,8 +476,8 @@ register_candidate_handler("opening_drive", _opening_drive_candidate_handler)
 # ------------------------------------------------------------------ generic read/write helpers
 #
 # opening_drive's own fire/resolve functions above are hardcoded to its one strategy; a second
-# strategy (macd_rsi below, and whoever builds strategy_space's/long_term's own handler next)
-# does not need its own copy of the same idempotent-upsert/resolve SQL, so these are generic on
+# strategy (macd_rsi below, and long_term's own handler) does not need its own copy of the same
+# idempotent-upsert/resolve SQL, so these are generic on
 # `strategy` instead. The literal table name is spelled out in every statement, never an
 # f-string substitution of a `TABLE` constant -- `tests/
 # test_every_table_the_schema_creates_has_a_writer_the_bot_reaches.py`'s own wiring guard folds
@@ -656,118 +654,6 @@ def _macd_rsi_candidate_handler(conn: sqlite3.Connection, config: dict, now: dt.
 register_candidate_handler(MACD_RSI_STRATEGY, _macd_rsi_candidate_handler)
 
 
-# -------------------------------------------------------------------- strategy_space's own handler
-#
-# Different in kind from the two handlers above: strategy_space's two tunable keys
-# (`strategy_space_bound_z`, `strategy_space_min_fold_fraction`) feed `tbot.shadow_learning.strategy_space.
-# evidence.gate`, a STATISTICAL test over many sides' historical samples, not a contract-
-# selection parameter the way opening_drive's and macd_rsi's own keys are. Nudging `z` or the
-# fold fraction does not change WHICH contract a fire would buy; it can only change WHETHER a
-# side clears the gate at all. So this handler re-gates every side that fired this cycle with
-# the proposed value substituted, and records a fire only when a side's status FLIPS against
-# the real decision's own verdict this cycle -- never a priced hypothetical trade.
-#
-# **A status flip is not a trade, stated plainly.** `occ_symbol`/`entry_price` are always
-# `None` for this strategy's rows (CLAUDE.md section 2: unknown is not zero -- no quote is ever
-# read here), and `status` stays `'open'` forever: there is no entry price and no held contract
-# to mark to market and resolve to WIN/LOSS the way opening_drive's and macd_rsi's priced lots
-# can. Resolving what a parameter-gated STATISTICAL verdict "would have earned" needs a
-# different mechanism entirely (replaying a side's own FUTURE fires under the candidate gate and
-# grading those outcomes) -- a real, scoped follow-up this module does not attempt.
-# `candidate_verdict("strategy_space", ...)` will honestly stay `REVIEW` with "insufficient
-# sample (0 < 30)" for both of strategy_space's keys until that exists, the same honest "ships
-# real, tested infrastructure that produces nothing actionable yet" pattern `tbot.learning.
-# model_proposed_books` and `tbot.learning.parameter_tuner` already establish, not a bug here.
-
-
-def _strategy_space_direction(side: str) -> str:
-    """The same mapping ``tbot.shadow_learning.strategy_space.live._direction`` already gives every other
-    reader of this concept: ``"up"`` for a call, ``"down"`` for a put."""
-    return "up" if side == "call" else "down"
-
-
-def _pick_strategy_space_flip(flips: list[tuple]) -> tuple:
-    """When more than one side flipped status this cycle, which ONE the schema's single row
-    records. An ELIGIBLE candidate outranks a non-eligible one (the more actionable finding),
-    then the lowest ``(strategy_id, side)`` wins, so the same inputs always pick the same one.
-    """
-    def sort_key(item: tuple) -> tuple:
-        fire, _real, candidate = item
-        return (0 if candidate.status == "ELIGIBLE" else 1, fire.strategy_id, fire.side)
-
-    return sorted(flips, key=sort_key)[0]
-
-
-def _strategy_space_candidate_handler(conn: sqlite3.Connection, config: dict, now: dt.datetime,
-                                      row: sqlite3.Row, context: Mapping[str, object]) -> None:
-    """strategy_space's own candidate handler (TRADE-LEARNING-LOOP Phase 4).
-
-    Reads only ``context["strategy_space_runtime"]`` (the process's one ``StrategySpaceRuntime``,
-    wired by ``Application._run_parameter_candidates`` exactly as ``self.strategy_space`` already
-    is everywhere else) and that runtime's already-computed cycle (``runtime.cycle``) and
-    already-cached backtest samples (``runtime.evidence.cached_side_samples``) -- no fresh fetch,
-    no refit, no live quote. A no-op when: no runtime is in context; the runtime's cached cycle
-    is not THIS ``now`` (never graded against the wrong cycle's data); or nothing fired this cycle
-    (nothing to re-gate).
-    """
-    key = row["key"]
-    tunable = tier_promotion.TUNABLE_KEYS.get(STRATEGY_SPACE_STRATEGY, ())
-    if key not in tunable:
-        return
-    runtime = context.get("strategy_space_runtime")
-    if runtime is None:
-        return
-    cyc = getattr(runtime, "cycle", None)
-    if cyc is None or cyc.at != now:
-        return
-    if not cyc.fires:
-        return  # nothing fired this cycle; nothing to re-gate
-
-    proposed_value = row["proposed_value"]
-    if proposed_value is None:
-        return
-    bound_z_key, min_fold_fraction_key = tunable
-    settings = cyc.settings
-    z = proposed_value if key == bound_z_key else settings.bound_z
-    min_fold_fraction = (proposed_value if key == min_fold_fraction_key
-                         else settings.min_fold_fraction)
-
-    flips: list[tuple] = []
-    for fire in cyc.fires:
-        real_ev = cyc.table.get((fire.strategy_id, fire.side))
-        if real_ev is None or real_ev.tier is None:
-            continue  # NO_EVIDENCE: nothing cached to re-gate against
-        cached = runtime.evidence.cached_side_samples(fire.strategy_id, fire.side, real_ev.tier)
-        if cached is None:
-            continue
-        candidate_ev = strategy_space_evidence.gate(
-            cached.samples, strategy_id=fire.strategy_id, side=fire.side, tier=real_ev.tier,
-            units=real_ev.units, z=z, min_trades=settings.min_trades,
-            fold_means=cached.fold_means, min_fold_fraction=min_fold_fraction,
-            fold_counts=cached.fold_counts, window_first=real_ev.window_first,
-            window_last=real_ev.window_last)
-        if candidate_ev.status != real_ev.status:
-            flips.append((fire, real_ev, candidate_ev))
-
-    if not flips:
-        return
-
-    fire, real_ev, candidate_ev = _pick_strategy_space_flip(flips)
-    if len(flips) > 1:
-        log.info("strategy-space candidate %s=%s: %d side(s) flipped status this cycle; "
-                 "recording only %s %s (%s -> %s); the schema holds one row a cycle",
-                 key, proposed_value, len(flips), fire.strategy_id, fire.side,
-                 real_ev.status, candidate_ev.status)
-
-    record_candidate_fire(
-        conn, strategy=STRATEGY_SPACE_STRATEGY, key=key, proposed_value=float(proposed_value),
-        cycle_at=now, occ_symbol=None, direction=_strategy_space_direction(fire.side),
-        entry_price=None, quantity=1)
-
-
-register_candidate_handler(STRATEGY_SPACE_STRATEGY, _strategy_space_candidate_handler)
-
-
 # ------------------------------------------------------------------------- long_term's own handler
 #
 # The paper-trading strategy's own candidate test (TRADE-LEARNING-LOOP Phase 4). Calls
@@ -788,9 +674,8 @@ register_candidate_handler(STRATEGY_SPACE_STRATEGY, _strategy_space_candidate_ha
 # under time pressure, on the one strategy placing real paper orders, or a change to the real
 # exit loop to persist them -- either is real, separately-scoped work this build does not
 # attempt. Until `context["long_term_context"]` is wired, this handler is a documented no-op
-# (see its own early return below), the same honest "registered so the registry's shape is
-# complete and testable today, but produces nothing live yet" pattern strategy_space's own
-# handler above already uses for an analogous reason.
+# (see its own early return below): registered so the registry's shape is complete and
+# testable today, but it produces nothing live yet.
 
 ENTRY_KEYS: frozenset[str] = frozenset({"long_term_target_dte"})
 EXIT_KEYS: frozenset[str] = frozenset(

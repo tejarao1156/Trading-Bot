@@ -1,4 +1,4 @@
-"""``tbot.llm.daily_review_inputs``: the read-only door into the ledger and the four
+"""``tbot.llm.daily_review_inputs``: the read-only door into the ledger and the three
 strategies' own fire logs.
 """
 from __future__ import annotations
@@ -22,7 +22,6 @@ from tbot.llm.daily_review_inputs import (
     market_detail_summary,
     move_bucket_of,
     opening_drive_fires_on,
-    strategy_space_fires_on,
     trades_today_for,
 )
 from tbot.llm.jev_inputs import Unreadable
@@ -214,23 +213,12 @@ def test_long_term_fires_on_reads_the_taken_list(tmp_path):
     assert long_term_fires_on(tmp_path, DAY) == 3
 
 
-def test_strategy_space_fires_on_counts_fills_by_market_date(tmp_path):
-    (tmp_path / "strategy_space").mkdir()
-    (tmp_path / "strategy_space" / "fires.json").write_text(json.dumps(
-        {"schema": 1, "fills": {
-            "k1": {"market_date": DAY.isoformat(), "filled_at": "2026-11-09T14:40:00+00:00"},
-            "k2": {"market_date": "2026-11-06", "filled_at": "2026-11-06T14:40:00+00:00"},
-        }}))
-    assert strategy_space_fires_on(tmp_path, DAY) == 1
-
-
 def test_a_missing_fire_log_is_zero_trades_not_unreadable(tmp_path):
     """No file at all means the strategy has never fired -- a real zero, not unknown
     (mirrors each log's own writer behaviour: nothing has been written yet)."""
     assert opening_drive_fires_on(tmp_path, DAY) == 0
     assert macd_rsi_fires_on(tmp_path, DAY) == 0
     assert long_term_fires_on(tmp_path, DAY) == 0
-    assert strategy_space_fires_on(tmp_path, DAY) == 0
 
 
 def test_trades_today_for_dispatches_to_the_right_strategys_reader(tmp_path):

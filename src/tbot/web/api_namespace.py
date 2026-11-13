@@ -53,7 +53,6 @@ API_NAMESPACE: dict[str, str] = {
     "/api/opening_drive": SHADOW_LEARNING,
     "/api/macd_rsi": SHADOW_LEARNING,
     "/api/watch_macd_rsi": SHADOW_LEARNING,
-    "/api/strategies": SHADOW_LEARNING,
     "/api/lab": SHADOW_LEARNING,
     "/api/model_proposed_books": SHADOW_LEARNING,
     "/api/shadow": SHADOW_LEARNING,

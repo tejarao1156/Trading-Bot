@@ -1079,29 +1079,10 @@ SIGNAL_BOOKS: tuple[BookSpec, ...] = (
         signal="momentum", invert=True,
         hypothesis="fade the extended move instead of joining it",
     ),
-    BookSpec(
-        book_id="E_meanrev",
-        gates=LAB_GATES,
-        name="RSI mean reversion",
-        dte_min=8, dte_max=21, max_cost_per_contract=700.0,
-        max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
-        signal="mean_reversion",
-        hypothesis=("the textbook rule -- buy at RSI 30, sell at RSI 70 -- "
-                    "which this repository's own bar study contradicts: buying "
-                    "oversold came back at a 40.0% up-rate over 140 five-minute "
-                    "observations against a 50.2% base"),
-    ),
-    BookSpec(
-        book_id="E_meanrev_inv",
-        gates=LAB_GATES,
-        name="RSI mean reversion, inverted",
-        dte_min=8, dte_max=21, max_cost_per_contract=700.0,
-        max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
-        signal="mean_reversion", invert=True,
-        hypothesis=("the bar study's own reading: sell RSI 30 and buy RSI 70. "
-                    "If the measurement holds out of sample this is the book "
-                    "that profits from the textbook being wrong"),
-    ),
+    # E_meanrev / E_meanrev_inv removed 12 Nov 2026: the textbook "buy RSI 30, sell RSI 70"
+    # rule and its mirror, both decisively eliminated (65 and 68 trades, -$2,548.93 and
+    # -$185.31, Sharpe below the noise floor). Neither was a control -- a plain hypothesis
+    # test, disproven on a real sample. See docs/LAYER-CLEANUP-PLAN-2026-11-12.md.
     BookSpec(
         book_id="F_macd",
         gates=LAB_GATES,

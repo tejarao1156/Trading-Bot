@@ -331,7 +331,7 @@ def test_long_term_is_never_considered_even_with_a_proposed_row(ledger, tmp_path
 def test_shadow_strategies_is_every_tunable_strategy_except_long_term():
     expected = frozenset(tier_promotion.TUNABLE_KEYS) - {"long_term"}
     assert expected == sap.SHADOW_STRATEGIES
-    assert {"opening_drive", "macd_rsi", "strategy_space"} == sap.SHADOW_STRATEGIES
+    assert {"opening_drive", "macd_rsi"} == sap.SHADOW_STRATEGIES
 
 
 # ----------------------------------------------------------- cross-strategy-read-key exclusion

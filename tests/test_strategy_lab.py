@@ -1007,7 +1007,7 @@ def test_a_signal_with_no_view_opens_nothing_rather_than_a_floor_trade(lab, view
             return (1.0, "")
 
     quiet = dataclasses.replace(view, chart=_Quiet())
-    book = lab.book("E_meanrev")
+    book = lab.book("D_momentum")
     assert lab._run_entries(book, quiet, {}, NOW) == []
     assert not book.portfolio.open_positions
 
@@ -1229,15 +1229,18 @@ def test_the_registered_specification_describes_the_book_it_names():
             assert "shared conviction" not in spec.entry_rule
 
     # The category is the strategy's, not one label for the whole roster.
-    assert specs["E_meanrev"].category is Category.MEAN_REVERSION
+    # (E_meanrev carried Category.MEAN_REVERSION; removed 12 Nov 2026 along with
+    # E_meanrev_inv -- both decisively eliminated on a real sample, see
+    # docs/LAYER-CLEANUP-PLAN-2026-11-12.md. No remaining book uses signal="mean_reversion",
+    # so that category has no current example; the check below is dropped, not swapped.)
     assert specs["D_momentum"].category is Category.MOMENTUM
     assert specs["F_macd"].category is Category.TREND
     assert specs["G_neggamma"].category is Category.GAMMA
     assert specs["A_short"].category is Category.MULTI_FACTOR
 
     # And two books that must never agree must not read the same.
-    assert (specs["E_meanrev"].entry_rule
-            != specs["E_meanrev_inv"].entry_rule)
+    assert (specs["D_momentum"].entry_rule
+            != specs["D_momentum_inv"].entry_rule)
     assert len({s.entry_rule for s in specs.values()}) == len(BOOKS)
 
 
@@ -2348,8 +2351,11 @@ def test_the_report_states_how_many_instants_the_scheduled_books_share(lab):
     # the whole roster. It read the profile off the first exploring book, which
     # was right while there was one profile and wrong the moment there were two:
     # "24 books EXPLORING on the 'explore' profile" for a roster where half of
-    # them run 'scheduled'.
-    assert "17 book(s) EXPLORING on the 'explore' profile" in text
+    # them run 'scheduled'. LAYER-CLEANUP (12 Nov 2026) removed E_meanrev and
+    # E_meanrev_inv from SIGNAL_BOOKS, so this count is 17 to 15 -- production's
+    # own report() computes it from len(), it was never hardcoded there; only
+    # this expectation needed updating.
+    assert "15 book(s) EXPLORING on the 'explore' profile" in text
     assert "24 book(s) EXPLORING" not in text
 
 
@@ -2370,8 +2376,10 @@ def test_every_scheduled_configuration_is_counted_as_its_own_trial(tmp_path):
     # FREQUENCY-SCALING (6 Nov 2026): SIGNAL_BOOKS grew from 12 to 15
     # (H_lowbar, J_rsimacd_loose, J_rsimacd_loose_inv), so the roster total
     # grew from 24 to 27. GAMMA-WALL-AVOID (8 Nov 2026) added K_wallavoid and
-    # K_wallavoid_inv, so the roster total grew again, 27 to 29.
-    assert registry.n == len(BOOKS) == 29
+    # K_wallavoid_inv, so the roster total grew again, 27 to 29. LAYER-CLEANUP
+    # (12 Nov 2026) removed E_meanrev and E_meanrev_inv -- both decisively
+    # eliminated on a real sample, neither a control -- so the roster is 29 to 27.
+    assert registry.n == len(BOOKS) == 27
     keys = [s.trial_key() for s in BOOKS]
     assert len(set(keys)) == len(keys), "two books register as one configuration"
     for spec in _scheduled_specs():

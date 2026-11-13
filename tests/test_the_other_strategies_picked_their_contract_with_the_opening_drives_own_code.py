@@ -2,12 +2,12 @@
 
 SEGREGATION-PLAN step 3 (``docs/SEGREGATION-PLAN-2026-11-11.md``, bucket 1c), 11 Nov 2026.
 
-The mistake. ``strategy_space`` (``tbot.shadow_learning.strategy_space.live``) and MACD/RSI
-(``tbot.app._macd_rsi_intents``) pick a contract with ``select_contract``, size it with
-``drive_budget``, explain an empty pick with ``drive_funnel``, and hand all three a
-``DriveReading``. All four lived in ``tbot/shadow_learning/compute/opening_drive.py``, the opening drive's own
-module. So a change made there for the opening drive's own reasons also changed what the other
-two strategies buy. Nobody had to decide that for it to happen.
+The mistake. MACD/RSI (``tbot.app._macd_rsi_intents``) picks a contract with
+``select_contract``, sizes it with ``drive_budget``, explains an empty pick with
+``drive_funnel``, and is handed a ``DriveReading``. All four lived in
+``tbot/shadow_learning/compute/opening_drive.py``, the opening drive's own module. So a change
+made there for the opening drive's own reasons also changed what the other strategy buys.
+Nobody had to decide that for it to happen.
 
 The fix. The selection code now lives in ``tbot.compute.contract_selection``, a module that no
 strategy owns. It moved unchanged. ``opening_drive`` imports the names back, so every old import
@@ -19,7 +19,7 @@ What each test holds:
 1. The code is defined in the neutral module, and ``opening_drive.py`` defines none of it.
 2. ``opening_drive`` hands out the SAME objects, so there is one selection, not two.
 3. The neutral module imports no strategy, at runtime or by its source.
-4. ``strategy_space``, MACD/RSI and the shadow tools that pick like the drive import the
+4. MACD/RSI and the shadow tools that pick like the drive import the
    selection from the neutral module, not from ``opening_drive``.
 5. The neutral module picks exactly what ``select_contract`` picked at 43f05cf on the 1,200
    recorded books (``fixtures/no_contract_funnel_golden_43f05cf.json``), and sizes exactly as
@@ -62,15 +62,13 @@ still work. ``BUDGET_SHARE_KEY`` and ``DEFAULT_BUDGET_SHARE`` were never in it; 
 reader (``shadow_learning.research.entry_arms``) now reads them from the neutral module."""
 
 STRATEGIES = ("tbot.shadow_learning.compute.opening_drive", "tbot.shadow_learning.compute.macd_rsi", "tbot.shadow_learning.compute.signal_desk",
-              "tbot.paper_trading.compute.long_term", "tbot.paper_trading.risk.long_term_exits", "tbot.shadow_learning.strategy_space")
+              "tbot.paper_trading.compute.long_term", "tbot.paper_trading.risk.long_term_exits")
 """Modules a strategy owns. The neutral module may import none of them."""
 
-CALLERS = ("shadow_learning/strategy_space/live.py", "shadow_learning/strategy_space/backtest.py", "app.py",
-           "research/cost_alternatives.py", "shadow_learning/research/entry_arms.py",
+CALLERS = ("app.py", "research/cost_alternatives.py", "shadow_learning/research/entry_arms.py",
            "learning/parameter_candidates.py")
 """Every module outside ``opening_drive`` that picks, sizes or explains a contract the way the
-drive does: the strategy space (live and its backtest), MACD/RSI (in ``app.py``) and the shadow
-tools that replay the drive's pick."""
+drive does: MACD/RSI (in ``app.py``) and the shadow tools that replay the drive's pick."""
 
 
 def _under(name: str, prefix: str) -> bool:
@@ -198,10 +196,10 @@ def _drive_aliases(tree: ast.AST) -> set[str]:
     return out
 
 
-def test_strategy_space_and_macd_rsi_still_imported_the_selection_from_the_opening_drive():
+def test_macd_rsi_still_imported_the_selection_from_the_opening_drive():
     """No caller outside ``opening_drive`` takes a moved name from it: not by ``from ... import``
-    and not as an attribute of the module (``od.MIN_DTE``). Then the counter-case: the strategy
-    space and ``app.py`` (MACD/RSI) really do import the selection from the neutral module, so
+    and not as an attribute of the module (``od.MIN_DTE``). Then the counter-case: ``app.py``
+    (MACD/RSI) really does import the selection from the neutral module, so
     this cannot pass because a caller stopped calling it."""
     moved = set(MOVED_CODE) | set(MOVED_VALUES)
     offenders = []
@@ -218,7 +216,7 @@ def test_strategy_space_and_macd_rsi_still_imported_the_selection_from_the_openi
     assert not offenders, "\n".join(offenders)
 
     wanted = {"select_contract", "drive_budget", "drive_funnel", "DriveReading"}
-    for rel in ("shadow_learning/strategy_space/live.py", "app.py"):
+    for rel in ("app.py",):
         tree = ast.parse((SRC / rel).read_text())
         taken = {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)
                  and n.module == "tbot.compute.contract_selection" for a in n.names}

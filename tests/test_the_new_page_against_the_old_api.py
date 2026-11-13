@@ -295,8 +295,9 @@ __out=made;""", tmp_path=tmp_path)
     # /api/watch_macd_rsi (the MACD/RSI pages: ONE read for the three symbols) +
     # /api/long_term (LONG-TERM, 27 Oct 2026: one more read, drawn on Home beside MACD/RSI) +
     # /api/strategy_status (the Features tab's strategy/feature catalogue) +
-    # /api/strategies (STRATEGY-SPACE, 3 Nov 2026: the Strategies tab's one read of the view the
-    # strategy space writes each in-session cycle) + /api/shadow_pnl (SHADOW-PNL, 6 Nov 2026:
+    # (/api/strategies and its STRATEGY-SPACE read removed 12 Nov 2026 along with the strategy
+    # itself -- see docs/LAYER-CLEANUP-PLAN-2026-11-12.md, hence 53 to 52 below) +
+    # /api/shadow_pnl (SHADOW-PNL, 6 Nov 2026:
     # the Shadow/Learning tab's own today/week/all-time split, read alongside /api/shadow) +
     # /api/strategy_boxes (STRATEGY-BOXES, 6 Nov 2026: one box per strategy -- potential, open,
     # closed, all trades -- drawn on both Paper Trading and Shadow/Learning from this one read) +
@@ -315,11 +316,11 @@ __out=made;""", tmp_path=tmp_path)
     # /api/drive_earn_back (DRIVE-EARN-BACK, 11 Nov 2026: opening_drive's real-trading
     # readiness, drawn in its own panel on the Shadow/Learning tab, one read).
     # Navigation adds none: every tab draws from these same reads.
-    assert sum(fetches.values()) == 53, sorted(fetches.items())
+    assert sum(fetches.values()) == 52, sorted(fetches.items())
     for path in ("/api/exit_arms", "/api/cost_alternatives", "/api/switches",
                  "/api/event_study", "/api/premarket", "/api/research_daily", "/api/macd_rsi",
                  "/api/watch_macd_rsi", "/api/long_term", "/api/strategy_status",
-                 "/api/strategies", "/api/shadow_pnl", "/api/strategy_boxes",
+                 "/api/shadow_pnl", "/api/strategy_boxes",
                  "/api/parameter_proposals", "/api/model_proposed_books",
                  "/api/shadow_auto_promotions", "/api/llm_council", "/api/daily_review",
                  "/api/drive_earn_back"):

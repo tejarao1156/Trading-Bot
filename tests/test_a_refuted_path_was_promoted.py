@@ -349,10 +349,11 @@ def test_the_promotion_veto_wrote_to_the_prior_it_reads(tmp_path):
 
 def test_a_prior_veto_lowered_n_trials(tmp_path, monkeypatch):
     """Vetoing paths must not shrink the search that is running: ``n_trials``
-    stays at the width of ALL_PATHS (17). The natural way to apply a veto
+    stays at the width of ALL_PATHS (16, since strategy_space's removal on 12 Nov 2026 --
+    see docs/LAYER-CLEANUP-PLAN-2026-11-12.md). The natural way to apply a veto
     BEFORE evaluating is to judge only the unvetoed paths
     (``paths=ALL_PATHS - vetoes``); that must not narrow the multiple-testing
-    bound -- 17 paths ran, so 17 is what the bound pays for."""
+    bound -- 16 paths ran, so 16 is what the bound pays for."""
     conn = _conn(tmp_path)
     for tag in p.DESK_TAGS:
         if not tag.endswith("_inverted"):
@@ -374,10 +375,10 @@ def test_a_prior_veto_lowered_n_trials(tmp_path, monkeypatch):
     seen.clear()
     narrowed = p.evaluate([], starting_capital=1000.0, paths=unvetoed)
 
-    assert len(p.ALL_PATHS) == 17
+    assert len(p.ALL_PATHS) == 16
     assert set(narrowed) == unvetoed
-    assert seen and set(seen) == {17}
-    assert all(narrowed[k].readiness.n_trials == full[k].readiness.n_trials == 17
+    assert seen and set(seen) == {16}
+    assert all(narrowed[k].readiness.n_trials == full[k].readiness.n_trials == 16
                for k in narrowed)
 
 

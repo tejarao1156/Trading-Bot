@@ -26,7 +26,7 @@ LIVE_ORDER_PATH = (
     "tbot.engine", "tbot.risk", "tbot.paper_trading.risk", "tbot.broker", "tbot.capital", "tbot.money",
     "tbot.paper_trading.compute.long_term", "tbot.compute.decision", "tbot.compute.money_gate",
     "tbot.shadow_learning.compute.signal_desk", "tbot.shadow_learning.compute.opening_drive", "tbot.shadow_learning.compute.macd_rsi",
-    "tbot.shadow_learning.strategy_space", "tbot.learning.parameter_tuner",
+    "tbot.learning.parameter_tuner",
     "tbot.learning.parameter_candidates", "tbot.shadow_learning.learning.shadow_auto_promotion",
     "tbot.compute.contract_selection",  # the drive's contract pick, shared (11 Nov 2026)
 )

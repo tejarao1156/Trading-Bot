@@ -280,16 +280,15 @@ def test_tier_from_mode_reads_only_the_exact_word_act_as_paper():
         assert tp.tier_from_mode(bad) == "shadow", bad
 
 
-def test_promoted_strategies_reads_all_five_mode_keys():
+def test_promoted_strategies_reads_all_four_mode_keys():
     cfg = {
         "opening_drive_mode": "shadow", "macd_rsi_mode": "shadow",
         "signal_desk_mode": "shadow", "long_term_mode": "act",
-        "strategy_space_mode": "act",
     }
     tiers = tp.promoted_strategies(cfg)
     assert tiers == {
         "opening_drive": "shadow", "macd_rsi": "shadow", "signal_desk": "shadow",
-        "long_term": "paper", "strategy_space": "paper",
+        "long_term": "paper",
     }
 
 

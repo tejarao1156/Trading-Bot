@@ -244,8 +244,8 @@ CLASSIFIED: dict[tuple[str, str], str] = {
     ("src/tbot/app.py", "_opening_drive_intents"): ENTRY,
     ("src/tbot/app.py", "_macd_rsi_intents"): ENTRY,
     ("src/tbot/app.py", "_long_term_intents"): ENTRY,
-    ("src/tbot/app.py", "_strategy_space_exit_context"): EXIT,
-    ("src/tbot/shadow_learning/strategy_space/live.py", "StrategySpaceRuntime._select"): ENTRY,
+    # strategy_space removed 12 Nov 2026 -- _strategy_space_exit_context and
+    # StrategySpaceRuntime._select no longer exist (see docs/LAYER-CLEANUP-PLAN-2026-11-12.md).
     ("src/tbot/app.py", "_make_proposer.propose"): ENTRY,
     ("src/tbot/shadow_learning/compute/signal_desk.py", "_best_intent"): ENTRY,
     ("src/tbot/shadow_learning/research/lab.py", "StrategyLab._run_entries"): ENTRY,

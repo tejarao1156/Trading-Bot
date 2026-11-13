@@ -46,40 +46,17 @@ key by key, 8 Nov 2026).
    ``shadow_decision_features`` lookup needed. **Four of the nine keys now have a real
    method; see "the four built tonight" below.**
 
-2. **A structural-zero sample, which no feature column can fix.**
-   ``strategy_space_bound_z`` and ``strategy_space_min_fold_fraction`` are not a
-   missing-feature gap: ``strategy_space`` tracks its fires in its own separate store
-   (``tbot.shadow_learning.strategy_space.shadow.ShadowBook``, a JSONL file) and has never written a single
-   row to the shadow record (confirmed by reading ``tbot.learning.tier_promotion``'s own
-   module docstring and ``_graded_rows``, which filters on ``row.signal in
-   STRATEGY_TAGS["strategy_space"]`` against the shared shadow record and finds nothing) --
-   its sample is STRUCTURALLY zero, not merely small, and stays zero after any amount of
-   raw-feature-capture work, because that work only adds columns to rows this strategy
-   never writes in the first place. Concretely: :func:`propose_nudge` computes
-   ``strategy_outcomes_since_version(conn, "strategy_space")`` and checks it against
-   :data:`MIN_TRADES_TO_PROPOSE` *before* it ever looks a key up in the measured-target
-   registry, so ``n`` is always ``0`` for this strategy and the floor check refuses the
-   nudge before a registered function could ever run -- registering one here would be
-   exactly the "built, tested and never called" component CLAUDE.md's working-practice
-   section names as a defect, not a feature, so none is registered. (Reconciling
-   ``strategy_space``'s own store with the shared shadow record so one gate genuinely covers
-   every shadow strategy is real, separately scoped work -- ``tier_promotion``'s own
-   docstring already flags it as not done -- and is a bigger change than this module's own
-   remit of registering functions against the existing floor.) **A second, independent
-   reason also rules these two out even setting the sample question aside.**
-   ``strategy_space_bound_z`` and ``strategy_space_min_fold_fraction`` are not "where do
-   past winners cluster" features the way an RSI level or a move threshold is -- they are
-   the pre-registered statistical gate itself (``tbot.shadow_learning.strategy_space.evidence.gate``,
-   ``docs/strategy-space.md`` section 5): ``z=2.77`` is a Bonferroni correction for 36
-   simultaneous hypotheses at a 10% family-wise error rate (CLAUDE.md section 4), and
-   ``min_fold_fraction`` is a cross-validation robustness check on top of it. "Nudge ``z``
-   toward whatever boundary would have passed more past sides" is not a measured target in
-   the sense this module's other keys use the word -- it is adjusting a multiple-testing
-   correction based on which correction would have validated more of one's own hypotheses
-   in hindsight, which is the exact overfitting the correction exists to prevent. Even if
-   the structural-zero sample problem above were fixed, a "measured target" for either key
-   would be p-hacking dressed as a statistic, not a legitimate instance of this module's
-   own pattern -- so none is registered for a second, independent reason.
+2. **A strategy that no longer exists.** ``strategy_space_bound_z`` and
+   ``strategy_space_min_fold_fraction`` were the ``strategy_space`` proposer's own two
+   tunable keys; they are gone because ``strategy_space`` itself was removed on 12 Nov 2026
+   (CLAUDE.md section 4, STRATEGY-SPACE entry) after it never cleared a real order on any of
+   its 36 signal-sides. Before removal, ``tier_promotion.TUNABLE_KEYS`` had no
+   ``"strategy_space"`` entry registered here either, for a reason worth recording even
+   though it is now moot: its sample was STRUCTURALLY zero (it tracked fires in its own
+   separate JSONL store, never in the shared shadow record ``propose_nudge`` reads), and
+   separately, ``z``/``min_fold_fraction`` were the pre-registered statistical gate itself,
+   not a "where do past winners cluster" feature -- nudging either from past outcomes would
+   have been the exact overfitting the gate existed to prevent.
 
 3. **A causal-circularity problem that a bigger sample does not fix either.** The exit-side
    fraction knobs (``long_term_stop_fraction``, ``long_term_take_profit_fraction``) have a
@@ -149,10 +126,9 @@ than a validated finding:**
   long_term_max_dte]``, so a WIN's recorded ``dte`` is the nearest the market actually
   offered, not an exact copy of the target itself.
 
-The remaining four keys (``strategy_space_bound_z``, ``strategy_space_min_fold_fraction``,
-``long_term_stop_fraction``, ``long_term_take_profit_fraction``) are unaffected by tonight's
-work and still return ``Insufficient`` exactly as before, for the reasons stated in full
-above.
+The remaining two keys (``long_term_stop_fraction``, ``long_term_take_profit_fraction``) are
+unaffected by tonight's work and still return ``Insufficient`` exactly as before, for the
+reasons stated in full above.
 
 **What IS real and fully working today:** the floor gate, the bounds check, the dead zone,
 the isolate-never-apply proposal table, and the shadow-tier demotion check
@@ -713,8 +689,8 @@ def demotion_verdict(conn: sqlite3.Connection, strategy: str) -> tuple[Verdict, 
 # writes nothing this module did not already write. Jev as a second, non-blocking opinion
 # on a computed nudge is the other half of Phase 3 and is NOT built here -- there is no
 # sidecar credential on this host to call it with (the same gap `model_proposed_books`
-# and `strategy_space` already ship around), so adding a call site for it now would be
-# wiring without anything on the other end. When that credential exists, the right seam
+# already ships around), so adding a call site for it now would be wiring without
+# anything on the other end. When that credential exists, the right seam
 # is inside `run_nightly_proposals`, after a `Proposal` is computed and before
 # `record_proposal` writes it -- Jev would see the computed nudge and could only ever
 # narrow or flag it, never originate the number.
