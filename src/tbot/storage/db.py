@@ -40,7 +40,7 @@ __all__ = [
     "write_lock",
 ]
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 19
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 
@@ -1168,6 +1168,124 @@ def _migrate_v15(conn: sqlite3.Connection) -> None:
         log.warning("schema v15: %s", split.describe())
 
 
+def _migrate_v16(conn: sqlite3.Connection) -> None:
+    """Five nullable columns: ``shadow_decision_features.od_why``/``od_bar_age_s``/
+    ``od_in_window``/``od_quote_age_s``/``od_underlying_age_s`` (OD-MAXIMAL-CAPTURE, 13 Nov 2026,
+    ``docs/STRATEGY-DATA-MAXIMAL-CAPTURE-PLAN-2026-11-13.md`` Tier 1 item 4).
+
+    ``opening_drive``'s own ``DriveReading`` already computes ``why`` (its human-readable
+    reasoning sentence), ``bar_age_s`` and ``in_window`` every cycle; the real ``OrderIntent``
+    this strategy builds already carries ``quote_age_s``/``underlying_age_s`` (computed for
+    every strategy's order already). None of the five reached this table before tonight --
+    confirmed by reading ``_drive_meta``/``decision_features`` directly, not assumed from the
+    schema's existing ``od_session_open``/``od_last`` (which, unlike the plan doc's inventory,
+    were already captured).
+
+    **Additive and defaultless**, like every migration here since v4: a row written before
+    this column existed reads NULL on all five. ``od_in_window`` is stored as ``INTEGER``
+    (0/1) rather than a SQLite-native boolean, matching this file's own convention (no BOOLEAN
+    type exists in SQLite; every other flag-like column in this schema is INTEGER).
+    """
+    for col in ("od_bar_age_s", "od_quote_age_s", "od_underlying_age_s"):
+        _add_column(conn, "shadow_decision_features", col, "REAL")
+    _add_column(conn, "shadow_decision_features", "od_in_window", "INTEGER")
+    _add_column(conn, "shadow_decision_features", "od_why", "TEXT")
+
+
+def _migrate_v17(conn: sqlite3.Connection) -> None:
+    """Three nullable columns: ``long_term_decision_features.why``/``quote_age_s``/
+    ``underlying_age_s`` (STRATEGY-DATA-MAXIMAL-CAPTURE, 13 Nov 2026,
+    ``docs/STRATEGY-DATA-MAXIMAL-CAPTURE-PLAN-2026-11-13.md`` Tier 1 item 7).
+
+    ``long_term``'s own ``LongTermDirection`` already computes ``why`` (its human-readable
+    reasoning sentence) every cycle a direction is read; the real ``OrderIntent`` this strategy
+    builds already carries ``quote_age_s``/``underlying_age_s`` (computed for every strategy's
+    order already, per the opening drive's own v16 twin above). None of the three reached this
+    table before tonight -- confirmed by reading ``_long_term_intents``/``decision_features``
+    directly.
+
+    **Additive and defaultless**, like every migration here since v4: a row written before
+    these columns existed reads NULL on all three. ``why`` is ``TEXT``; the two ages are
+    ``REAL``, matching ``shadow_decision_features.od_why``/``od_quote_age_s``/
+    ``od_underlying_age_s``'s own types from v16.
+
+    This strategy places REAL paper orders (the one live strategy that does): this migration
+    is purely additive to the RECORD of a decision already made, adds no column anything reads
+    back into the direction, contract-selection or sizing logic, and ``SCHEMA_VERSION`` was 16
+    (not 15, as last read before this file's own OD-MAXIMAL-CAPTURE migration landed moments
+    earlier tonight) when this was written, so this is v17, not a second v16.
+    """
+    for col in ("quote_age_s", "underlying_age_s"):
+        _add_column(conn, "long_term_decision_features", col, "REAL")
+    _add_column(conn, "long_term_decision_features", "why", "TEXT")
+
+
+def _migrate_v18(conn: sqlite3.Connection) -> None:
+    """Seven nullable columns: ``shadow_decision_features.mr_reason``/``mr_bar_ts``/
+    ``mr_closes_at``/``mr_age_s``/``mr_holes``/``mr_in_window``/``mr_slot_ts``
+    (MR-MAXIMAL-CAPTURE, 13 Nov 2026, ``docs/STRATEGY-DATA-MAXIMAL-CAPTURE-PLAN-2026-11-13.md``
+    Tier 1 item 5).
+
+    ``macd_rsi``'s own ``BarReading``/``Decision`` already compute ``bar_ts``/``closes_at``/
+    ``age_s``/``holes`` and ``in_window``/``slot_ts`` every cycle a signal fires; the real
+    ``OrderIntent`` this strategy builds already carries ``reason`` (``Decision.reason``) inside
+    its own ``meta["macd_rsi"]`` dict. None of the seven reached this table before tonight --
+    confirmed by reading ``_macd_rsi_intents``/``decision_features`` directly, the same way
+    ``_migrate_v16`` confirmed its five opening-drive columns. ``mr_rsi_prev``/``mr_hist_prev``
+    are NOT part of this migration: both already existed in ``schema.sql`` and in
+    ``decision_features`` since RAW-FEATURE-CAPTURE (7 Nov 2026) -- the plan doc's own inventory
+    was wrong to list them as missing, confirmed by reading the real columns and the real
+    mapping rather than trusting that doc's claim. No ``mr_quote_age_s``/``mr_underlying_age_s``
+    column exists either: ``od_quote_age_s``/``od_underlying_age_s`` (v16) already hold the
+    real ``OrderIntent``'s own age fields for every signal's row in this table, macd_rsi
+    included, so a second copy of the identical two numbers under an `mr_` prefix would be
+    pure duplication.
+
+    **Additive and defaultless**, like every migration here since v4: a row written before
+    these columns existed reads NULL on all seven. ``mr_in_window`` is ``INTEGER`` (0/1),
+    matching ``od_in_window``'s own convention from v16. ``SCHEMA_VERSION`` was 17 (not 15, as
+    read before this night's concurrent opening_drive/long_term work landed v16 and v17 moments
+    earlier) when this was written, so this is v18, not a second v16 or v17.
+    """
+    _add_column(conn, "shadow_decision_features", "mr_age_s", "REAL")
+    _add_column(conn, "shadow_decision_features", "mr_holes", "INTEGER")
+    _add_column(conn, "shadow_decision_features", "mr_in_window", "INTEGER")
+    for col in ("mr_reason", "mr_bar_ts", "mr_closes_at", "mr_slot_ts"):
+        _add_column(conn, "shadow_decision_features", col, "TEXT")
+
+
+def _migrate_v19(conn: sqlite3.Connection) -> None:
+    """New table: ``signal_desk_decision_features`` (SIGNAL-DESK-MAXIMAL-CAPTURE, 13 Nov 2026,
+    ``docs/STRATEGY-DATA-MAXIMAL-CAPTURE-PLAN-2026-11-13.md`` Tier 1 item 6).
+
+    Follows ``long_term_decision_features``'s own shape (the storage-architecture decision in
+    ``docs/LAYER-CLEANUP-PLAN-2026-11-12.md``'s "Agent 3" section): a narrow table of
+    ``signal_desk``'s own, never a fourth prefix group bolted onto the shared
+    ``shadow_decision_features`` table that ``_migrate_v16``/``_migrate_v18`` extend above --
+    confirmed, before this was written, that ``shadow_decision_features`` carries no
+    ``signal_desk`` (``sd_*`` or similar) columns at all.
+
+    ``schema.sql``'s own ``CREATE TABLE IF NOT EXISTS signal_desk_decision_features`` is what
+    actually creates the table, and ``migrate``'s ``executescript`` call applies it to an
+    existing database on every start regardless of this function -- there is no column to
+    ``ALTER`` and no data to move, unlike every migration above it. This function exists so the
+    applied-version record (``schema_version``) advances with the real change and a reader
+    checking it does not have to infer the table's presence from a lucky ``SELECT``; the check
+    below also catches the one way that inference could be wrong -- ``schema.sql`` edited
+    without the table landing.
+
+    ``SCHEMA_VERSION`` was 18 (not 16 or 17, as read before tonight's concurrent
+    opening_drive/long_term/macd_rsi work landed v16-v18 earlier) when this was written, so
+    this is v19.
+    """
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+        "AND name = 'signal_desk_decision_features'").fetchone()
+    if row is None:
+        log.error("schema v19: signal_desk_decision_features was not created by schema.sql; "
+                  "signal_desk's decision-feature capture has nowhere to write")
+
+
 _LONG_TERM_LEDGER_VIEWS: tuple[tuple[str, str], ...] = (
     ("long_term_fills",
      "CREATE VIEW long_term_fills AS\n"
@@ -1285,6 +1403,10 @@ def migrate(conn: sqlite3.Connection, *,
     _migrate_v13(conn)
     _migrate_v14(conn)
     _migrate_v15(conn)
+    _migrate_v16(conn)
+    _migrate_v17(conn)
+    _migrate_v18(conn)
+    _migrate_v19(conn)
     _long_term_ledger_views(conn)
     _capital_event_is_append_only(conn)
     # Every version that has been applied is recorded, not just the first. The

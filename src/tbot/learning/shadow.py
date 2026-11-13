@@ -270,7 +270,8 @@ def record_forward_cycle(conn: sqlite3.Connection, result: CycleResult, *,
                           if not decision.allowed else None),
             quantity=int(intent.quantity),
             resolve_after=resolve_after,
-            features=decision_features(meta, q),
+            features=decision_features(meta, q, quote_age_s=intent.quote_age_s,
+                                       underlying_age_s=intent.underlying_age_s),
             sizing_overlay=_sizing_overlay(q, int(intent.quantity)),
         )
         if ok:
@@ -328,7 +329,9 @@ def _sizing_overlay(q: OptionQuote, actual_quantity: int) -> dict[str, object]:
     }
 
 
-def decision_features(meta: dict, q: OptionQuote) -> dict[str, object]:
+def decision_features(meta: dict, q: OptionQuote, *,
+                      quote_age_s: float | None = None,
+                      underlying_age_s: float | None = None) -> dict[str, object]:
     """Flatten ``intent.meta``'s ``drive``/``macd_rsi``/``strategy_space`` sub-dicts into
     :mod:`tbot.storage.shadow`'s flat ``shadow_decision_features`` column names
     (RAW-FEATURE-CAPTURE, 7 Nov 2026; ``ss_*`` added RAW-FEATURE-CAPTURE-SS, 8 Nov 2026).
@@ -349,6 +352,33 @@ def decision_features(meta: dict, q: OptionQuote) -> dict[str, object]:
     11 Nov 2026). Those keys are written to ``long_term``'s OWN table,
     ``long_term_decision_features``, never to the shared ``shadow_decision_features``
     (:func:`tbot.storage.shadow.record_shadow_candidate` routes by signal).
+
+    ``lt_why`` (STRATEGY-DATA-MAXIMAL-CAPTURE, 13 Nov 2026) is ``LongTermDirection.why`` --
+    this strategy's own reasoning sentence, surfaced from ``meta["long_term"]`` exactly as
+    ``od_why`` is from ``meta["drive"]``. ``lt_quote_age_s``/``lt_underlying_age_s`` are the
+    SAME ``quote_age_s``/``underlying_age_s`` parameters below, reused rather than read a
+    second time off ``meta`` -- one real ``OrderIntent`` has exactly one of each, whichever
+    strategy it belongs to.
+
+    ``quote_age_s``/``underlying_age_s`` (OD-MAXIMAL-CAPTURE, 13 Nov 2026) are the real
+    ``OrderIntent``'s own fields of the same name -- already computed for every strategy's
+    order (:mod:`tbot.risk.order`) -- passed in by the caller rather than read off ``meta``,
+    because they live on the intent itself, not inside its ``drive`` sub-dict. ``None`` by
+    default: the confidence-refusal counterfactual (:func:`record_confidence_refusal`) builds
+    no real ``OrderIntent`` and has neither to give, which is the honest reading, not an
+    invented zero.
+
+    ``mr_reason``/``mr_bar_ts``/``mr_closes_at``/``mr_age_s``/``mr_holes``/``mr_in_window``/
+    ``mr_slot_ts`` (MR-MAXIMAL-CAPTURE, 13 Nov 2026) read ``meta["macd_rsi"]`` exactly as
+    ``app._macd_rsi_intents`` already builds it. ``mr_reason`` is ``Decision.reason``, already
+    present in that dict under the key ``"reason"`` since RAW-FEATURE-CAPTURE -- the fuller of
+    the two text fields `macd_rsi` computes at this write site (``BarReading.why`` is the empty
+    string whenever a signal actually fires, since it is populated only on a non-``ok`` chart
+    state, so it is not surfaced as its own column). No ``mr_quote_age_s``/
+    ``mr_underlying_age_s`` key: ``quote_age_s``/``underlying_age_s`` above already write
+    ``od_quote_age_s``/``od_underlying_age_s`` for every signal's row in this table, macd_rsi
+    included (those two parameters are not gated by which strategy fired), so a second,
+    ``mr_``-prefixed copy of the identical two numbers would be pure duplication.
     """
     drive = meta.get("drive") or {}
     chart = drive.get("chart") or {}
@@ -360,6 +390,11 @@ def decision_features(meta: dict, q: OptionQuote) -> dict[str, object]:
         "od_move": drive.get("move"),
         "od_session_open": drive.get("session_open"),
         "od_last": drive.get("last"),
+        "od_why": drive.get("why"),
+        "od_bar_age_s": drive.get("bar_age_s"),
+        "od_in_window": drive.get("in_window"),
+        "od_quote_age_s": quote_age_s,
+        "od_underlying_age_s": underlying_age_s,
         "od_macd_hist": chart.get("macd_hist"),
         "od_ema": chart.get("ema"),
         "od_rsi": chart.get("rsi"),
@@ -376,6 +411,13 @@ def decision_features(meta: dict, q: OptionQuote) -> dict[str, object]:
         "mr_adx": mr.get("adx"),
         "mr_move_pct": mr.get("move_pct"),
         "mr_move_mult": mr.get("move_mult"),
+        "mr_reason": mr.get("reason"),
+        "mr_bar_ts": mr.get("bar_ts"),
+        "mr_closes_at": mr.get("closes_at"),
+        "mr_age_s": mr.get("age_s"),
+        "mr_holes": mr.get("holes"),
+        "mr_in_window": mr.get("in_window"),
+        "mr_slot_ts": mr.get("slot_ts"),
         "ss_strength": ss.get("strength"),
         "ss_bound": ss.get("bound"),
         "ss_mean": ss.get("mean"),
@@ -390,6 +432,9 @@ def decision_features(meta: dict, q: OptionQuote) -> dict[str, object]:
         "lt_spread_fraction": lt.get("spread_fraction"),
         "lt_fires_today": lt.get("fires_today"),
         "lt_fires_cap": lt.get("fires_cap"),
+        "lt_why": lt.get("why"),
+        "lt_quote_age_s": quote_age_s,
+        "lt_underlying_age_s": underlying_age_s,
         "volume": q.volume if q.volume_known else None,
         "open_interest": q.open_interest if q.open_interest_known else None,
     }

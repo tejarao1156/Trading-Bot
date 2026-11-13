@@ -655,6 +655,31 @@ CREATE INDEX IF NOT EXISTS ix_shadow_context_signal_date
 -- upstream reading itself was never computed (the chart/trend gate was off, the series could
 -- not be read, the source didn't publish a size), never a placeholder 0.0.
 --
+-- `od_why`/`od_bar_age_s`/`od_in_window`/`od_quote_age_s`/`od_underlying_age_s` (OD-MAXIMAL-
+-- CAPTURE, 13 Nov 2026, `docs/STRATEGY-DATA-MAXIMAL-CAPTURE-PLAN-2026-11-13.md` Tier 1 item 4):
+-- `od_why` is `DriveReading.why` verbatim, `od_bar_age_s`/`od_in_window` are
+-- `DriveReading.bar_age_s`/`.in_window`, and `od_quote_age_s`/`od_underlying_age_s` are the real
+-- `OrderIntent`'s own `quote_age_s`/`underlying_age_s` (already computed for every strategy's
+-- order, never new computation) -- `None` on the confidence-refusal counterfactual, which builds
+-- no real `OrderIntent` to read them from.
+--
+-- `mr_reason`/`mr_bar_ts`/`mr_closes_at`/`mr_age_s`/`mr_holes`/`mr_in_window`/`mr_slot_ts`
+-- (MR-MAXIMAL-CAPTURE, 13 Nov 2026, same plan doc, Tier 1 item 5): `mr_reason` is
+-- `Decision.reason` (the fuller of the two candidate text fields at this write site --
+-- `BarReading.why` is the empty string whenever a signal actually fires, since it is only ever
+-- populated on a non-`ok` state, so it is not captured here as its own column; see
+-- `docs/STRATEGY-DATA-MAXIMAL-CAPTURE-PLAN-2026-11-13.md`'s own status table for the note).
+-- `mr_bar_ts`/`mr_closes_at` are `BarReading.bar_ts`/`.closes_at`; `mr_age_s`/`mr_holes` are
+-- `BarReading.age_s`/`.holes`; `mr_in_window`/`mr_slot_ts` are `Decision.in_window`/`.slot_ts`.
+-- `mr_rsi_prev`/`mr_hist_prev` already existed before this entry (RAW-FEATURE-CAPTURE, 7 Nov
+-- 2026) -- the plan doc's own inventory of what was missing was wrong on that point, confirmed
+-- by reading this table's existing columns and `decision_features`'s existing mapping. No
+-- `mr_quote_age_s`/`mr_underlying_age_s`: `od_quote_age_s`/`od_underlying_age_s` (immediately
+-- above) are already the real `OrderIntent`'s own age fields for EVERY signal's row in this
+-- table, macd_rsi included (`decision_features`'s `quote_age_s`/`underlying_age_s` parameters
+-- are not gated by which strategy fired) -- a second, `mr_`-prefixed copy of the identical two
+-- numbers would be pure duplication, not new information.
+--
 -- WRITE-ONLY INFRASTRUCTURE as of 7 Nov 2026: nothing reads this table into any decision yet.
 -- `tbot.learning.parameter_tuner.register_measured_target` is what this is FOR -- it still
 -- honestly returns "insufficient -- no measured-target method" for every key until a later
@@ -668,6 +693,11 @@ CREATE TABLE IF NOT EXISTS shadow_decision_features (
     od_move             REAL,                  -- opening_drive: fraction of the official open
     od_session_open     REAL,
     od_last             REAL,
+    od_why              TEXT,                  -- opening_drive: DriveReading.why, free text (OD-MAXIMAL-CAPTURE)
+    od_bar_age_s        REAL,                  -- opening_drive: DriveReading.bar_age_s
+    od_in_window        INTEGER,               -- opening_drive: DriveReading.in_window, 0/1
+    od_quote_age_s      REAL,                  -- opening_drive: the real OrderIntent's own quote_age_s
+    od_underlying_age_s REAL,                  -- opening_drive: the real OrderIntent's own underlying_age_s
     od_macd_hist        REAL,                  -- opening_drive's chart gate (CHART-GATE)
     od_ema              REAL,
     od_rsi              REAL,
@@ -684,6 +714,13 @@ CREATE TABLE IF NOT EXISTS shadow_decision_features (
     mr_adx              REAL,
     mr_move_pct         REAL,
     mr_move_mult        REAL,
+    mr_reason           TEXT,                  -- macd_rsi: Decision.reason, free text (MR-MAXIMAL-CAPTURE)
+    mr_bar_ts           TEXT,                  -- macd_rsi: BarReading.bar_ts, Eastern ISO
+    mr_closes_at        TEXT,                  -- macd_rsi: BarReading.closes_at, Eastern ISO
+    mr_age_s            REAL,                  -- macd_rsi: BarReading.age_s
+    mr_holes            INTEGER,               -- macd_rsi: BarReading.holes
+    mr_in_window        INTEGER,               -- macd_rsi: Decision.in_window, 0/1
+    mr_slot_ts          TEXT,                  -- macd_rsi: Decision.slot_ts, Eastern ISO
     ss_strength         REAL,                  -- strategy_space: the firing Fire's own trigger reading
     ss_bound            REAL,                  -- strategy_space: SideEvidence.bound, mean - z*sd/sqrt(n)
     ss_mean             REAL,                  -- strategy_space: SideEvidence.mean
@@ -1810,6 +1847,9 @@ CREATE TABLE IF NOT EXISTS long_term_decision_features (
     fires_cap       INTEGER,                   -- long_term_max_fires_per_day in force
     volume          REAL,                      -- the candidate quote's own OptionQuote.volume
     open_interest   REAL,
+    why             TEXT,                      -- LongTermDirection.why: the reasoning sentence
+    quote_age_s     REAL,                      -- the picked quote's own OrderIntent.quote_age_s
+    underlying_age_s REAL,                     -- the same OrderIntent's underlying_age_s
     recorded_at     TEXT NOT NULL,
     PRIMARY KEY (cycle_at, occ_symbol)
 );
@@ -1831,3 +1871,43 @@ CREATE TABLE IF NOT EXISTS long_term_sizing_overlay (
     recorded_at         TEXT NOT NULL,
     PRIMARY KEY (cycle_at, occ_symbol)
 );
+
+-- signal_desk's own per-signal, per-cycle decision-time reading (SIGNAL-DESK-MAXIMAL-CAPTURE,
+-- 13 Nov 2026, docs/STRATEGY-DATA-MAXIMAL-CAPTURE-PLAN-2026-11-13.md Tier 1 item 6; storage
+-- architecture per docs/LAYER-CLEANUP-PLAN-2026-11-12.md's "Agent 3" section: a narrow table of
+-- signal_desk's own, following long_term_decision_features's own shape, never a FOURTH prefix
+-- group bolted onto the shared shadow_decision_features table). Keyed on (cycle_at, signal_name)
+-- rather than (cycle_at, occ_symbol): unlike opening_drive/macd_rsi/long_term, most signal_desk
+-- readings never reach a contract at all (`propose_signal_desk` records every directional
+-- reading, cleared or not, and only a cleared, priced one ever has an occ_symbol), so occ_symbol
+-- is not this table's natural key. WRITE-ONLY INFRASTRUCTURE, like its siblings: nothing reads
+-- it into any decision. Unknown is not zero: a column is NULL when the value was never computed
+-- or is not a finite number, never a placeholder.
+CREATE TABLE IF NOT EXISTS signal_desk_decision_features (
+    cycle_at            TEXT NOT NULL,          -- the reading's cycle_at, UTC ISO, verbatim
+    market_date         TEXT NOT NULL,          -- Eastern trading date
+    signal_name         TEXT NOT NULL,          -- the lab_signals tag, e.g. 'momentum', 'momentum_inverted'
+    direction           TEXT,                   -- 'up' | 'down', ConfidenceReading.direction
+    confidence          REAL,                   -- ConfidenceReading.confidence, the raw uncapped claim
+    why                 TEXT,                   -- reasons joined, or ConfidenceReading.meaning when reasons is empty
+    reasons             TEXT,                   -- ConfidenceReading.reasons, JSON array of strings; NULL when empty
+    blockers            TEXT,                   -- ConfidenceReading.blockers, JSON array of strings; NULL when empty
+    carried_by          TEXT,                   -- ConfidenceReading.carried_by: 'news' | 'structure' | 'chart' | 'clock'
+    chart_rsi           REAL,                   -- view.chart.rsi at the decision instant
+    chart_macd_line     REAL,                   -- view.chart.macd_line
+    chart_macd_signal   REAL,                   -- view.chart.macd_signal
+    chart_macd_histogram REAL,                  -- view.chart.macd_histogram
+    chart_momentum      TEXT,                   -- view.chart.momentum.value: 'rising'|'falling'|'flat'|'unknown'
+    chart_extension     TEXT,                   -- view.chart.extension.value: 'oversold'|'overbought'|'neutral'|'unknown'
+    chart_just_crossed  TEXT,                   -- view.chart.just_crossed: 'up'|'down'|NULL
+    chart_bars_used     INTEGER,                -- view.chart.bars_used
+    gamma_regime        TEXT,                   -- view.gamma.regime.value: 'positive'|'negative'|'unknown'
+    gamma_flip          REAL,                   -- view.gamma.flip
+    net_gex             REAL,                   -- view.gamma.net_gex
+    quote_age_s         REAL,                   -- the fired OrderIntent's own quote_age_s; NULL when no intent fired
+    underlying_age_s    REAL,                   -- the fired OrderIntent's own underlying_age_s; NULL when no intent fired
+    recorded_at         TEXT NOT NULL,
+    PRIMARY KEY (cycle_at, signal_name)
+);
+CREATE INDEX IF NOT EXISTS ix_signal_desk_features_date
+    ON signal_desk_decision_features(market_date);

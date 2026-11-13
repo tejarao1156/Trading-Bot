@@ -560,6 +560,21 @@ def _number(raw: object) -> float | None:
     return value if value == value and value not in (float("inf"), float("-inf")) else None
 
 
+def _text(raw: object) -> str | None:
+    """A string, verbatim, or ``None``. Unknown is not an empty string, and a bool or a number
+    stored under a text key is not something this column promises to stringify."""
+    return raw if isinstance(raw, str) else None
+
+
+def _flag(raw: object) -> int | None:
+    """``1``/``0`` for a real ``bool``, or ``None``. Unknown is not ``False`` -- SQLite has no
+    boolean type, so this is the same INTEGER-as-flag convention this schema already uses
+    elsewhere (OD-MAXIMAL-CAPTURE, 13 Nov 2026: ``od_in_window``)."""
+    if isinstance(raw, bool):
+        return 1 if raw else 0
+    return None
+
+
 def _write_context(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
                    occ_symbol: str, signal: str | None, market_date: dt.date,
                    context: Mapping[str, object], now: str) -> None:
@@ -595,16 +610,46 @@ def _write_context(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
 
 
 _FEATURE_COLUMNS = (
-    "od_move", "od_session_open", "od_last", "od_macd_hist", "od_ema", "od_rsi",
+    "od_move", "od_session_open", "od_last", "od_why", "od_bar_age_s", "od_in_window",
+    "od_quote_age_s", "od_underlying_age_s", "od_macd_hist", "od_ema", "od_rsi",
     "od_close", "od_bars", "od_adx",
     "mr_rsi", "mr_rsi_prev", "mr_macd", "mr_signal", "mr_hist", "mr_hist_prev",
     "mr_hist_prev2", "mr_adx", "mr_move_pct", "mr_move_mult",
+    "mr_reason", "mr_bar_ts", "mr_closes_at", "mr_age_s", "mr_holes", "mr_in_window",
+    "mr_slot_ts",
     "ss_strength", "ss_bound", "ss_mean", "ss_sd", "ss_n", "ss_score",
     "volume", "open_interest",
 )
 """The ``shadow_decision_features`` columns :func:`_write_decision_features` writes, in the
 exact order its ``INSERT`` lists them. One tuple, read by both the statement and the test, so
 a column added to the schema and forgotten here fails loudly instead of silently staying NULL."""
+
+_FEATURE_COERCE: Mapping[str, object] = {
+    "od_why": _text,
+    "od_in_window": _flag,
+    "mr_reason": _text,
+    "mr_bar_ts": _text,
+    "mr_closes_at": _text,
+    "mr_in_window": _flag,
+    "mr_slot_ts": _text,
+}
+"""Per-column coercion for :data:`_FEATURE_COLUMNS`, overriding the numeric default.
+
+Every column here was ``REAL``/``INTEGER`` read through :func:`_number` until OD-MAXIMAL-
+CAPTURE (13 Nov 2026) added ``od_why`` (free text, :func:`DriveReading.why`) and
+``od_in_window`` (a real ``bool``, :func:`DriveReading.in_window`) -- neither is a number, and
+running either through :func:`_number` would silently write NULL for every row, which is
+exactly the kind of "computed and discarded at the write site" this table exists to stop.
+``od_bar_age_s``/``od_quote_age_s``/``od_underlying_age_s`` are ordinary REAL columns and need
+no entry here; they fall through to :func:`_number` like every column before them.
+
+``mr_reason``/``mr_bar_ts``/``mr_closes_at``/``mr_slot_ts`` (MR-MAXIMAL-CAPTURE, 13 Nov 2026)
+are the same shape of problem for ``macd_rsi``: ``mr_reason`` is ``Decision.reason`` (free
+text), ``mr_bar_ts``/``mr_closes_at``/``mr_slot_ts`` are ISO timestamps stored as text (this
+table has no native datetime type, matching every other ``_ts`` column in this schema).
+``mr_in_window`` is a real ``bool`` (:func:`Decision.in_window`), coerced the same way
+``od_in_window`` is. ``mr_age_s``/``mr_holes`` are ordinary REAL/INTEGER columns and need no
+entry here, same as their ``od_`` counterparts."""
 
 
 def _write_decision_features(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
@@ -614,8 +659,10 @@ def _write_decision_features(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
 
     RAW-FEATURE-CAPTURE, 7 Nov 2026. Never raises; called under the write lock, the same
     pattern as :func:`_write_context`. ``od_bars`` is the one column that is a count, not a
-    reading -- read through :func:`_number` anyway, same as every other column here, since a
-    non-finite float is as much "nobody computed this" as a non-numeric value is.
+    reading -- read through :func:`_number` anyway, same as every other numeric column here,
+    since a non-finite float is as much "nobody computed this" as a non-numeric value is.
+    ``od_why``/``od_in_window`` are not numeric and are coerced through
+    :data:`_FEATURE_COERCE` instead (OD-MAXIMAL-CAPTURE, 13 Nov 2026).
     """
     try:
         placeholders = ",".join("?" for _ in _FEATURE_COLUMNS)
@@ -629,7 +676,8 @@ def _write_decision_features(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
                  {assignments}
                WHERE shadow_decision_features.signal IS excluded.signal""",
             (cycle_at.isoformat(), occ_symbol, signal or "", market_date.isoformat(),
-             *(_number(features.get(c)) for c in _FEATURE_COLUMNS), now),
+             *(_FEATURE_COERCE.get(c, _number)(features.get(c)) for c in _FEATURE_COLUMNS),
+             now),
         )
     except sqlite3.Error as exc:
         log.warning("shadow decision features for %s not recorded: %s", occ_symbol, exc)
@@ -640,12 +688,17 @@ _LONG_TERM_FEATURE_COLUMNS = (
     ("cost", "lt_cost"), ("spread_fraction", "lt_spread_fraction"),
     ("fires_today", "lt_fires_today"), ("fires_cap", "lt_fires_cap"),
     ("volume", "volume"), ("open_interest", "open_interest"),
+    ("quote_age_s", "lt_quote_age_s"), ("underlying_age_s", "lt_underlying_age_s"),
 )
 """``(column, features key)`` for every NUMERIC ``long_term_decision_features`` column, in the
-order :func:`_write_long_term_decision_features` lists them. ``direction`` is text and written
-beside them. The keys are the ``lt_*`` names ``tbot.learning.shadow.decision_features`` emits --
-prefixed there because that one flat dict serves every strategy -- and the columns drop the
-prefix, because this table is ``long_term``'s alone."""
+order :func:`_write_long_term_decision_features` lists them. ``direction`` and ``why`` are text
+and written beside them. The keys are the ``lt_*`` names ``tbot.learning.shadow.decision_features``
+emits -- prefixed there because that one flat dict serves every strategy -- and the columns drop
+the prefix, because this table is ``long_term``'s alone.
+
+``quote_age_s``/``underlying_age_s`` (STRATEGY-DATA-MAXIMAL-CAPTURE, 13 Nov 2026) are the same
+values already written to the picked candidate's own ``OrderIntent.quote_age_s``/
+``underlying_age_s`` in ``app._long_term_intents`` -- surfaced here, never recomputed."""
 
 
 def _write_long_term_decision_features(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
@@ -657,22 +710,28 @@ def _write_long_term_decision_features(conn: sqlite3.Connection, *, cycle_at: dt
     SEGREGATION Group E (11 Nov 2026): the ``long_term`` twin of :func:`_write_decision_features`,
     same contract -- never raises, called under the write lock, only after the prediction itself
     was written, a non-finite or non-numeric value stored NULL (unknown is not zero). The
-    ``direction`` is stored only when it is text; anything else is NULL, never coerced.
+    ``direction`` and ``why`` are stored only when they are text; anything else is NULL, never
+    coerced. ``why`` (STRATEGY-DATA-MAXIMAL-CAPTURE, 13 Nov 2026) is
+    ``LongTermDirection.why`` -- the reasoning sentence ``read_direction`` already computes every
+    cycle, surfaced here, never derived anew.
     """
     direction = features.get("lt_direction")
+    why = features.get("lt_why")
     try:
         columns = ",".join(c for c, _ in _LONG_TERM_FEATURE_COLUMNS)
         placeholders = ",".join("?" for _ in _LONG_TERM_FEATURE_COLUMNS)
         assignments = ",".join(f"{c}=excluded.{c}" for c, _ in _LONG_TERM_FEATURE_COLUMNS)
         conn.execute(
             f"""INSERT INTO long_term_decision_features
-                 (cycle_at, occ_symbol, signal, market_date, direction, {columns}, recorded_at)
-               VALUES (?,?,?,?,?,{placeholders},?)
+                 (cycle_at, occ_symbol, signal, market_date, direction, why, {columns},
+                  recorded_at)
+               VALUES (?,?,?,?,?,?,{placeholders},?)
                ON CONFLICT(cycle_at, occ_symbol) DO UPDATE SET
-                 direction=excluded.direction, {assignments}
+                 direction=excluded.direction, why=excluded.why, {assignments}
                WHERE long_term_decision_features.signal IS excluded.signal""",
             (cycle_at.isoformat(), occ_symbol, signal or "", market_date.isoformat(),
              direction if isinstance(direction, str) and direction else None,
+             why if isinstance(why, str) and why else None,
              *(_number(features.get(key)) for _, key in _LONG_TERM_FEATURE_COLUMNS), now),
         )
     except sqlite3.Error as exc:

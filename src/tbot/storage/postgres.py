@@ -254,7 +254,7 @@ again only when its content differs from what was last sent. On the live ledger
 2026-09-23 that is 19 contracts, 49 fills and 10,096 refusals, so the refusals
 are re-read in full every 21 cycles and the rest every cycle."""
 
-STAGE_BUDGET_S = 19.0
+STAGE_BUDGET_S = 21.0
 """The most one mirror stage (``mirror_local``, then ``drain``) may spend.
 
 ``statement_timeout_s`` bounds one statement, and the stage is many: after a
@@ -278,7 +278,12 @@ floor. Widened to 17 s, about 2.7 s of room at that same measurement. By 9 Nov
 ``post_exit_price_trace`` -- again both local-only, never row-mirrored, but
 ``apply_schema`` applies every ``CREATE`` on reconnect regardless) pushed a
 healthy reconnect to 16.32 s, leaving 0.68 s, again under the 1.0 s floor.
-Widened to 19 s, about 2.7 s of room at that same measurement. Work left
+Widened to 19 s, about 2.7 s of room at that same measurement. By 13 Nov 2026
+SIGNAL-DESK-MAXIMAL-CAPTURE's new table (``signal_desk_decision_features``,
+local-only, never row-mirrored, but applied on reconnect like every other)
+plus the same night's new columns on three sibling capture tables pushed a
+healthy reconnect to 18.02 s, leaving 0.98 s, again under the 1.0 s floor.
+Widened to 21 s, about 2.98 s of room at that same measurement. Work left
 over resumes next cycle, from where it stopped, rather than starting again.
 Running out is counted (``stage_overruns``), not reported as an error: it is the
 bound working."""

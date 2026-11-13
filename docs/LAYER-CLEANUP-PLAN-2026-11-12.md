@@ -133,7 +133,7 @@ nothing gets lost across a long session.
 | 10 | Confirm bot flat + market closed | 1 | parallel, anytime | — | 1 min | **done — `/api/positions` returns `[]`, 23:29 ET** | 23:29 |
 | 11 | Restart bot, live-verify | 1 | sequential, after 9 and 10 | 9, 10 | 5 min | **done — `launchctl kickstart`, new process confirmed up, `/api/strategies` cleanly 404, zero strategy_space errors in the boot log, all other log noise confirmed pre-existing (Webull timeouts, DNS blips)** | 00:13 |
 | 12 | Review CLAUDE.md's dated note for accuracy | 1 | parallel, anytime | — | 3 min | **done — found and fixed one real inaccuracy: the note omitted `signal_desk` from the "unaffected" list; also added the daily_bars deletion and the baseline decision to the note** | 23:29 |
-| 13 | Commit / push decision | 1 | last | 9, 11, 12 | — | **holds for explicit approval** | 23:23 |
+| 13 | Commit / push decision | 1 | last | 9, 11, 12 | — | **Committed: `ac1b49af` on `base_tsla` (79 files, +682/-24212). Push to origin still holds for separate explicit approval.** | 00:14 |
 | 14 | `E_meanrev`/`E_meanrev_inv` removal, Lab | 2 | — | — | — | **done, verified 100%** | 23:23 |
 | 15 | Parameter standardization build (9-step order) | 3 | not started tonight | — | — | not scoped for tonight | 23:23 |
 
@@ -435,6 +435,15 @@ Nothing has been committed yet, so `git status`/`git diff` shows the full change
 `git checkout -- <path>` or `git restore` undoes any single file. No database table was dropped
 or migrated for Layer 2 — only code, routes, and UI were removed, so there is nothing to
 restore on the data side. Layer 3 has had nothing removed at all.
+
+## Closed out — 2026-11-13 00:34 ET
+
+This plan's own scope is complete: `strategy_space` (Layer 2) fully removed and verified, the
+2-book Strategy Lab trim (`E_meanrev`/`E_meanrev_inv`) done and verified, both committed
+(`ac1b49af` on `base_tsla`, not yet pushed). Item 15 (parameter standardization) was
+deliberately out of scope here and is now its own separate, active plan:
+`docs/STRATEGY-DATA-MAXIMAL-CAPTURE-PLAN-2026-11-13.md`. No further updates to this file unless
+something from tonight's work needs revisiting.
 
 ## Pointer
 

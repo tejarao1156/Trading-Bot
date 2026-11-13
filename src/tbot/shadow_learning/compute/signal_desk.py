@@ -132,6 +132,7 @@ def propose_signal_desk(
     level,
     venue_is_remote: bool | None,
     readings_out: list | None = None,
+    decision_features_out: list | None = None,
     last_fired: Mapping[str, tuple[dt.datetime, str]] | None = None,
     refire_min_gap_min: float = 0.0,
 ) -> tuple[list[OrderIntent], str | None]:
@@ -162,6 +163,15 @@ def propose_signal_desk(
     differed only by a cent of limit) and the learning loop graded the three
     lots as three independent observations. A different direction is new
     information and is never held; ``None`` holds nothing.
+
+    ``decision_features_out`` (SIGNAL-DESK-MAXIMAL-CAPTURE, 13 Nov 2026) collects one
+    dict per directional reading this cycle -- the identical universe ``readings_out``
+    already collects (every ``up``/``down`` reading, cleared or not), never a wider or
+    narrower one -- keyed by the columns :func:`tbot.storage.signal_desk_features.
+    record_signal_desk_decision_features` writes. ``quote_age_s``/``underlying_age_s`` on
+    a row are filled in only if that tag actually produces a fired ``OrderIntent`` this
+    cycle; otherwise they stay ``None``, matching that table's own "NULL when no intent
+    fired" contract. ``None`` (the default) collects nothing, same as ``readings_out``.
     """
     if not bool(config.get("signal_desk_enabled", True)):
         return [], None
@@ -249,6 +259,10 @@ def propose_signal_desk(
                 readings_out.append(
                     (tag, reading.direction, float(reading.confidence),
                      bool(cleared)))
+            feature_row: dict | None = None
+            if decision_features_out is not None:
+                feature_row = _decision_feature_row(tag, reading, view)
+                decision_features_out.append(feature_row)
             if not cleared:
                 continue
             held = _refire_held(tag, reading.direction, now=view.now,
@@ -276,6 +290,15 @@ def propose_signal_desk(
                 continue
             if intent is not None:
                 intents.append(intent)
+                # Only a tag that actually fired an order this cycle has a real
+                # quote/underlying age to report -- every other row (not cleared,
+                # held, money-gated, or no priceable candidate) stays NULL, which
+                # is "unknown", not "zero seconds old". The same dict object
+                # already sitting in `decision_features_out`, updated in place
+                # rather than appended again, so this reading keeps its one row.
+                if feature_row is not None:
+                    feature_row["quote_age_s"] = intent.quote_age_s
+                    feature_row["underlying_age_s"] = intent.underlying_age_s
 
     intents = _rotated(intents, now=view.now)
     prefix = "signal desk"
@@ -305,6 +328,47 @@ def _actable(reading, *, chart_cap: float) -> float:
             return 0.0              # `combine_paths` refuses outright here
         value = min(value, cap)
     return value
+
+
+def _decision_feature_row(tag: str, reading, view: MarketView) -> dict:
+    """One ``signal_desk_decision_features`` row for this reading, at this decision instant.
+
+    Field-for-field against ``schema.sql``'s own comment on
+    ``signal_desk_decision_features``: ``why`` is ``reading.reasons`` joined when there are
+    any, else ``reading.meaning`` (the band's own stock sentence) -- the same
+    "; ".join(...) convention this repository already uses for a reasons list (e.g.
+    ``tbot.shadow_learning.learning.shadow_auto_promotion``). The chart columns come from
+    ``view.chart`` and are all ``None`` together when the chart could not be read this
+    cycle (``view.chart is None``) -- never a fabricated 0.0 RSI or "unknown" string
+    standing in for a real reading that was never taken. ``quote_age_s``/``underlying_age_s``
+    are left for the caller to fill in only if this tag fires a real ``OrderIntent`` --
+    unknown here, not zero, because at this point in the loop no order has been priced.
+    """
+    chart = view.chart
+    reasons = list(reading.reasons) if reading.reasons else []
+    why = "; ".join(reasons) if reasons else reading.meaning
+    return {
+        "signal_name": tag,
+        "direction": reading.direction,
+        "confidence": float(reading.confidence),
+        "why": why,
+        "reasons": reasons,
+        "blockers": list(reading.blockers) if reading.blockers else [],
+        "carried_by": reading.carried_by,
+        "chart_rsi": None if chart is None else chart.rsi,
+        "chart_macd_line": None if chart is None else chart.macd_line,
+        "chart_macd_signal": None if chart is None else chart.macd_signal,
+        "chart_macd_histogram": None if chart is None else chart.macd_histogram,
+        "chart_momentum": None if chart is None else chart.momentum.value,
+        "chart_extension": None if chart is None else chart.extension.value,
+        "chart_just_crossed": None if chart is None else chart.just_crossed,
+        "chart_bars_used": None if chart is None else chart.bars_used,
+        "gamma_regime": view.gamma.regime.value,
+        "gamma_flip": view.gamma.flip,
+        "net_gex": view.gamma.net_gex,
+        "quote_age_s": None,
+        "underlying_age_s": None,
+    }
 
 
 def _refire_held(tag: str, direction: str, *, now: dt.datetime,

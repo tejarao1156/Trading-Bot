@@ -276,7 +276,7 @@ from tbot.shadow_learning.storage.vrp_shadow import load_open_structure as _load
 from tbot.shadow_learning.storage.vrp_shadow import open_structure as _open_vrp_structure
 from tbot.shadow_learning.storage.vrp_shadow import resolve_structure as _resolve_vrp_structure
 from tbot.shadow_learning.storage.vrp_shadow import update_mark as _update_vrp_mark
-from tbot.storage import news_store, signal_reading
+from tbot.storage import news_store, signal_desk_features, signal_reading
 from tbot.storage import premarket_call as premarket_store
 from tbot.storage import premarket_volume_flag as premarket_volume_flag_store
 from tbot.storage.bar_book import BarBook
@@ -3779,6 +3779,23 @@ class Application:
         except Exception:
             log.exception("signal grading: recording failed; cycle unaffected")
 
+        # SIGNAL-DESK-MAXIMAL-CAPTURE, 13 Nov 2026: the raw decision-time reading behind
+        # each of the directional claims just written above, one row per
+        # `(cycle_at, signal_name)`. A standalone write -- not threaded through
+        # `signal_reading.record_reading`'s own arm/resolution machinery, which grades a
+        # directional claim against the underlying -- because most of these readings never
+        # reach a contract at all; see `tbot.storage.signal_desk_features`'s own module
+        # docstring. Never raises, never trades.
+        try:
+            if result is not None and result.signal_desk_features:
+                # `self.conn` is non-None here -- this method already returned above when
+                # it is not.
+                signal_desk_features.record_signal_desk_decision_features(
+                    self.conn, cycle_at=result.at, market_date=market_date(result.at),
+                    rows=result.signal_desk_features)
+        except Exception:
+            log.exception("signal desk decision features: recording failed; cycle unaffected")
+
         try:
             # Resolved against the CURRENT spot, which is the whole reason the
             # horizon is short: a claim made five minutes ago is settled by the
@@ -6145,10 +6162,21 @@ def _drive_meta(reading) -> dict:
     (OPENING-DRIVE-SHADOW-GAP, 9 Nov 2026), so a refused cycle's record and a bought cycle's
     record are flattened by ``tbot.learning.shadow.decision_features`` identically -- one shape,
     not two that can drift apart.
+
+    ``why``/``bar_age_s``/``in_window`` (OD-MAXIMAL-CAPTURE, 13 Nov 2026) are
+    :class:`DriveReading`'s own fields, carried straight through exactly like
+    ``direction``/``move``/``session_open``/``last`` immediately below -- ``why`` is the human-
+    readable reasoning sentence behind this cycle's fire (or non-fire, on the shadow path),
+    ``bar_age_s`` the freshness of the bar the move was measured against, ``in_window`` whether
+    the drive's own time window was open. None of the three were captured anywhere before
+    tonight, confirmed by reading this function before changing it.
     """
     return {"direction": reading.direction, "move": reading.move,
             "session_open": reading.session_open,
             "last": reading.last,
+            "why": reading.why,
+            "bar_age_s": reading.bar_age_s,
+            "in_window": reading.in_window,
             # The chart the entry was made against (CHART-GATE): the numbers, the
             # bars' source and the newest bar's stamp, so a pass can be audited and
             # a veto compared with it. Absent -- not None -- with the gate off, so a
@@ -7174,7 +7202,15 @@ def _macd_rsi_intents(
                   # Named `macd`/`macd_signal` rather than `signal`/`macd_rsi` to avoid colliding
                   # with the keys already taken above and one level up.
                   "rsi_prev": r.rsi_prev, "macd": r.macd, "macd_signal": r.signal,
-                  "hist_prev2": r.hist_prev2},
+                  "hist_prev2": r.hist_prev2,
+                  # Bar freshness/gap metadata and the Decision's own window reading
+                  # (MR-MAXIMAL-CAPTURE, 13 Nov 2026,
+                  # docs/STRATEGY-DATA-MAXIMAL-CAPTURE-PLAN-2026-11-13.md Tier 1 item 5):
+                  # none of the four reached this dict before tonight, though all four were
+                  # already computed every cycle a signal fires.
+                  "age_s": r.age_s, "holes": r.holes, "in_window": decision.in_window,
+                  "slot_ts": (decision.slot_ts.astimezone(ET).isoformat()
+                             if decision.slot_ts is not None else None)},
               "factors": {MACD_RSI: confidence}},
     )
     cyc.intent, cyc.outcome, cyc.detail = intent, "proposed", None
@@ -7240,9 +7276,10 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
     """
     if config.get("long_term_enabled", False) is not True:
         return []
-    direction = _long_term_direction(
+    direction_reading = _long_term_direction(
         config=config, bar_stage=bar_stage, venue_status=getattr(state, "venue_status", None),
-        at=result.at).direction
+        at=result.at)
+    direction = direction_reading.direction
 
     def say(text: str) -> None:
         result.errors.append(f"long_term: {text}")
@@ -7301,10 +7338,17 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
               # surfaced for `long_term_decision_features` (SEGREGATION Group E, 11 Nov 2026;
               # docs/audit/research/long-term-decision-features-2026-11-11.md). Recorded only:
               # nothing reads it back into a decision.
+              # `why` (STRATEGY-DATA-MAXIMAL-CAPTURE, 13 Nov 2026) is `LongTermDirection.why`,
+              # this strategy's own reasoning sentence for `direction` -- already computed by
+              # `_long_term_direction` above, surfaced here, never derived anew. `quote_age_s`/
+              # `underlying_age_s` are NOT duplicated here: the real `OrderIntent` above already
+              # carries them, and `tbot.learning.shadow.decision_features` reads them off the
+              # intent directly (the same path `od_quote_age_s`/`od_underlying_age_s` use).
               "long_term": {"direction": direction, "dte": quote.dte(asof),
                             "target_dte": profile.target_dte, "delta": quote.delta,
                             "cost": cost, "spread_fraction": quote.spread_fraction,
-                            "fires_today": fires, "fires_cap": cap},
+                            "fires_today": fires, "fires_cap": cap,
+                            "why": direction_reading.why},
               "factors": {LONG_TERM: 1.0}},
     )
     say(f"proposed {quote.occ_symbol} at ${quote.ask:.2f} (direction {direction}, cost "
@@ -8388,6 +8432,10 @@ def _make_proposer(config: dict, state: DashboardState,
                 # Collected for grading, never for trading. See
                 # `Application._record_signal_readings`.
                 readings_out=result.signal_readings,
+                # Same collection point, the raw decision-time reading behind each one
+                # above. See `Application._record_signal_readings` -- it writes this list
+                # to `signal_desk_decision_features` once, after `engine.tick` returns.
+                decision_features_out=result.signal_desk_features,
                 # The same definition of "a new observation, not the same one
                 # re-read" the opening drive enforces: a same-direction
                 # re-fire of one tag waits this long after its last fill.

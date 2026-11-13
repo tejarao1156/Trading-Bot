@@ -1,0 +1,398 @@
+# Strategy data — maximal capture plan, 13 Nov 2026
+
+## Live tracking table — all 3 tasks, categorized, in build order
+
+**Last updated:** Fri 13 Nov 2026, 02:13 ET. **Overall status: BUILDING.** Operator approved at
+~02:1x ET. Independent rows run in parallel agents; a row with a "depends on" value waits for
+that row to reach Done; status refreshed here on every real change, roughly every 5 minutes.
+
+| # | Category | Task | Depends on | Status | ETA (from approval) |
+|---|---|---|---|---|---|
+| B7a | Tier B — data capture | Re-verify `opening_drive`'s own tests (schema v16) | — | **DONE, verified 02:13 ET** — ran directly (`.venv/bin/python -m pytest`, `tbot.__file__` confirmed correct checkout): 33/33 passed across the 4 relevant test files | done |
+| B7b | Tier B — data capture | Re-verify `long_term`'s own tests (schema v17) | — | **DONE, verified 02:13 ET** — same run, `tests/test_long_term_decision_features.py` 8/8 passed | done |
+| B5 | Tier B — data capture | macd_rsi's missing null-not-fabricated test, added (`test_macd_rsi_maximal_capture_fields_are_null_not_fabricated_when_unknown`) | — | **DONE, independently verified** — re-ran tests myself (21/21), confirmed diff is exactly 1 file/32 lines, and mutation-tested the "no production defect" claim directly: reinstated a fabrication bug in `_text()`, confirmed the new test fails, reverted, confirmed 21/21 green again. **Commit held until B6 lands** — both share schema.sql/db.py's migration set, cleaner as one Tier-B commit | done, commit pending |
+| B6 | Tier B — data capture | `signal_desk`'s wiring: `decision_features_out` param on `propose_signal_desk`, call site in `app.py`'s `_record_signal_readings` (reuses the existing once-a-cycle write point, not a new path) | — | **DONE, independently verified** — read the actual diff myself (5 files exactly, matches the report), confirmed the in-place dict-mutation design for `quote_age_s`/`underlying_age_s` is correct Python, confirmed the golden-hash digest update touches only `propose_signal_desk`, re-ran ruff + the new 5-test file + a broader 5-file battery myself (all green, exit 0) | done |
+| — | — | **Full-suite run #1, 02:35-03:38 ET (45 min, slow — residual CPU contention from tonight's parallel agents).** Found 3 failures: 1 already-known pre-existing flake (`test_the_trend_log_line_never_raises...`, trend-strength, acceptable per this project's own memory), and 2 genuine schema-growth trip-wires — NOT flakes, NOT regressions in the usual sense: `test_a_reserved_column_name_kept_shadow_arm_session_out_of_the_mirror` hard-codes the schema's table count (55; tonight's `signal_desk_decision_features` table makes it 56) and `test_two_new_tables_pushed_a_healthy_reconnect_past_its_stage_budget` enforces a 1.0s safety margin on the Postgres mirror's reconnect budget (tonight's schema growth used 18.02s of the 19.0s budget, 0.02s under the floor). Confirmed both are real, not pre-existing, by running them against a clean `git archive` export of HEAD (colon-free path, per CLAUDE.md's own PYTHONPATH rule) — all 48 passed there. **Fixed by hand, matching each test's own established, self-documenting bump pattern** (both have a running comment history of every prior table/budget change): bumped the table-count assertion 55→56 with a dated comment entry; widened `STAGE_BUDGET_S` 19.0→21.0 in `src/tbot/storage/postgres.py` with a dated comment entry giving the exact measured numbers (18.02s used, 0.98s margin, same style as the 15→17→19 history already there). Re-ran both targeted files: 48/48 pass.
+
+**Full-suite run #2 (03:44-04:48 ET, 64 min): both schema-growth fixes confirmed holding** (neither reappeared), but a NEW, different failure appeared: `tests/test_nightly_learning_rows.py::test_a_nightly_row_wrote_outside_its_output` (plus the 1 known trend-strength flake, unchanged). Investigated rather than assumed: re-ran it in isolation — passed clean in 23.91s; checked run #1's log — this test did not fail there at all. Both facts point to an order-dependent flake in a test that diffs the entire repo tree before/after running real scripts (inherently fragile to any incidental filesystem touch during a 20k+ test run, e.g. bytecode cache writes from other tests' imports) — not a regression from tonight's two small, unrelated fixes (a docstring/comment edit in `postgres.py`, a count in a test file). **Full-suite run #3 now running** to check whether it reproduces, before concluding either way. | B7a, B7b, B5, B6, A1+A2 | running (run #3) | ~40-65 min (this machine has been consistently slower than the project's usual 7-12 min baseline tonight) |
+| A1+A2 | Tier A — dashboard (Task 1) | De-dup (Signal Desk/Strategy Lab/Closed-vs-All-trades/idle-wording/duplicate "Strategies" naming) + per-strategy win-loss summary with a real all-time query (`strategy_window_counts`, no date filter) | — | **DONE, independently verified** — confirmed diff scope exact (6 files, +372/-39); read the actual code for both riskiest claims (all-time applies no date filter; the box wiring feeds the FULL unwindowed row list, not the 30-day slice) — both confirmed correct by direct inspection, not just trusted; ruff clean; re-ran the full 190-test targeted battery myself (exit 0), including confirming `test_no_control_exists_anywhere_on_the_page.py` (the enforced read-only guard) still passes and was not touched | done, commit pending (waiting on the shared full-suite run below) |
+| A3-OD | Tier A — dashboard (Task 2) | API layer: serialize `opening_drive`'s new columns in `api.py` | B7a | queued | ~20 min |
+| A3-LT | Tier A — dashboard (Task 2) | API layer: serialize `long_term`'s new columns (check first whether `why` is already silently available) | B7b | queued | ~15-20 min |
+| A3-MR | Tier A — dashboard (Task 2) | API layer: serialize `macd_rsi`'s new columns | B5 | queued | ~20 min |
+| A3-SD | Tier A — dashboard (Task 2) | API layer: new `signal_desk` path in `api.py` | B6 | queued | ~20 min |
+| A4 | Tier A — dashboard (Task 2) | Extend `<details>` disclosure (LLM Council tab's richer labeled-field layout) for the new free-text `why` fields, each strategy as its API piece lands | A3-OD/LT/MR/SD (per strategy) | queued | ~30 min |
+| C8 | Tier C — LLM council (Task 3) | Per-strategy plain-English "rulebook" string, extracted from each strategy's own docstring | — | queued | ~20 min |
+| C14 | Tier C — LLM council (Task 3) | `signal_desk`'s own dedicated input reader (no `shadow_prediction` row to key off — found by the cross-check) | B6 | queued | ~30 min |
+| C12 | Tier C — LLM council (Task 3) | GEX/Greeks summarization layer: 3-5 plain-English checkpoints through the day, entry/exit Greeks via `load_option_book` | — | queued | ~45 min |
+| C9 | Tier C — LLM council (Task 3) | New `llm_council_memory_board.json`: day-chained, code-computed `outcome_of_prior_decision`, ~10-day fresh-eyes anchoring check | C8, C12, C14 (for full 4-strategy coverage) | queued | ~1 h |
+| C10b | Tier C — LLM council (Task 3) | New per-signal tunable key for `signal_desk` (needed before it can join auto-update at all) | — | queued | ~20 min |
+| C10 | Tier C — LLM council (Task 3) | Shadow auto-update wiring: council proposes a value via `model_proposed_nudges.py`'s template, still clears `shadow_auto_promotion.py`'s 5-trade floor | C9, C10b | queued | ~45 min |
+| C10-banner | Tier C — LLM council (Task 3) | "Enhanced by LLM Council" banner at the top of each shadow strategy's box, reading the existing `strategy_parameter_auto_promotion` table | C10, A1 | queued | ~20 min |
+| C11 | Tier C — LLM council (Task 3) | `long_term`'s Apply + Reject popup/endpoints, scoped narrowly, plus the 3 new required tests (no-other-control, cannot-originate-a-value, prod-refusal) | C9 | queued | ~1-1.5 h (highest scrutiny item) |
+| C13 | Tier C — LLM council (Task 3) | Dashboard panels: discussion board UI, Daily Review per-model detail, token-rollup parity test | C9, C10, C11 | queued | ~45 min |
+
+**Build order note**: rows are listed top-to-bottom roughly in dependency/build order, not
+strictly by tier — e.g. `A3-OD` can start the moment `B7a` finishes, well before `B5`/`B6`
+finish. Independent rows (no "depends on") run in parallel agents once approved. `C11` is
+deliberately not rushed — it's the one piece touching the dashboard's enforced read-only
+invariant.
+
+## The ask
+
+The operator's words, across several messages overnight: standardize what every currently-live
+strategy captures — paper trading (`long_term`) and shadow trading (`opening_drive`, `macd_rsi`,
+`signal_desk`) alike — and capture as much as possible, not a minimal set: "at what time, what
+are the levels, current price... whatever you want, you can store." The explicit reason: this
+data will eventually be handed to an LLM council to reason about trades and propose
+improvements, so explanatory, readable data beats bare numbers. Everything must land in real
+database tables, not logs — queryable later, the same way `long_term_decision_features` and
+`shadow_decision_features` already are.
+
+This supersedes Agent 3's earlier, smaller shortlist (11-Nov research doc +
+`docs/LAYER-CLEANUP-PLAN-2026-11-12.md`'s "Agent 3" section) with a genuinely exhaustive
+inventory, read from the actual decision-path code tonight, not guessed.
+
+## What exists right now, per strategy — the real inventory
+
+### `opening_drive` (`src/tbot/shadow_learning/compute/opening_drive.py`, selection in `contract_selection.py`)
+
+`DriveReading` already computes, today: `direction`, `move` (captured as `od_move`),
+`session_open` and `last` (the close the move was measured against) — **correction, confirmed
+13 Nov by the build agent reading the real schema: both already captured as `od_session_open`/
+`od_last`, before tonight's work, not missing as first thought** — `why` (a human-readable
+reasoning sentence — **not captured anywhere, the single richest field found**), `bar_age_s`
+(**not captured**), `chart` (a `ChartVerdict`, partially captured via `od_rsi` etc.), `trend`
+(ADX(14), **not captured**), `in_window` (**not captured**).
+
+`select_contract` returns only the winning `OptionQuote`. A separate function, `drive_funnel()`,
+can reconstruct the **full survivor list** — every contract that cleared every hard filter, with
+real strike/bid/ask/delta/iv/volume/OI — but this is a diagnostic path; confirm whether it is
+wired to anything before assuming its output exists anywhere.
+
+### `macd_rsi` (`src/tbot/shadow_learning/compute/macd_rsi.py`)
+
+`BarReading` computes `state`, `why` (reasoning text, **not captured**), `bar_ts`/`closes_at`/
+`age_s`/`holes` (bar freshness/gaps, **not captured**), `rsi_prev`/`hist_prev` (prior-tick
+deltas) — **correction, confirmed 13 Nov by the build agent reading the real schema: both
+already captured as `mr_rsi_prev`/`mr_hist_prev` since RAW-FEATURE-CAPTURE, 7 Nov 2026, not
+missing as first thought**. `Decision` adds `reason` (another free-text field, same value as
+`why`) and `in_window`/`slot_ts`.
+
+### `long_term` (`src/tbot/paper_trading/compute/long_term.py`)
+
+`LongTermDirection` has `direction`, `move`, and **`why`** — confirmed still missing from
+`long_term_decision_features` entirely, despite being computed every cycle. `pick_contract`
+builds a full `survivors` list (`OptionQuote`, `dte`, `abs_delta` for every alternative) and
+keeps only the top one — the same "computed and discarded" pattern as `opening_drive`, confirmed
+independently in a different code path.
+
+### `signal_desk` (`src/tbot/shadow_learning/research/lab_signals.py`)
+
+All 5 generators (`conviction`, `momentum`, `mean_reversion`, `macd_cross`, `negative_gamma`)
+return a `ConfidenceReading` whose `components` field is always empty — the raw number is folded
+into a text string instead (e.g. `"RSI 42"`). **The raw numbers are not lost**: they live on
+`view.chart` (the shared `Regime` object: `rsi`, `macd_line`, `macd_signal`, `macd_histogram`,
+`just_crossed`, `momentum`, `extension`, `bars_used`) at the exact decision moment — reading them
+at the write site is a cheap capture, not new computation. Zero dedicated columns exist for this
+strategy anywhere today (confirmed 12 Nov, still true).
+
+### Shared, every cycle, regardless of which strategy acts — `MarketView` (`src/tbot/compute/marketview.py`)
+
+This is the real answer to "current price, levels, time," available whether or not any strategy
+fires that cycle:
+- **`ChainSnapshot`**: `spot` (the official derived price), `underlying_last` (the real tape
+  price, deliberately kept separate from `spot`), `snapshot_ts`, `ingest_ts`, `assumed_delay_s`,
+  `age_basis`, `data_age_s`/`priced_age_s`/`measured_age_s`.
+- **`gamma`** (dealer positioning): `regime`, `spot`, `flip`, `flip_low`, `flip_high`, `net_gex`,
+  `coverage`.
+- **`chart`** (technical regime): `momentum`, `extension`, `rsi`, `macd_line`, `macd_signal`,
+  `macd_histogram`, `bars_used`, `just_crossed`, `notes`, `source`.
+- **`vols`**: per-expiry `implied`, `realised`, `contracts`, `buyer_implied`, `buyer_contracts`.
+- **`reading`** (the winning directional read, when one exists): `confidence`, `band`, `action`,
+  `direction`, `timing`, `size_multiplier`, `reasons` (list of strings — why confidence is what it
+  is), `blockers` (list — what's stopping action), `carried_by` (**the single most valuable field
+  for an LLM**: "news"/"structure"/"chart"/"none" — names which mechanism produced the belief).
+- **`cluster`**: which news story, if any, carried the decision.
+- **`marks`**: a corrected price for every quoted contract — `value`, `basis`, `effective_age_s`,
+  `shift`, `slide`, `convexity`, `reason`, `bound`.
+- **`accuracy`**: data-quality score, staleness, source agreement.
+- **`realised_vol`**, **`sigma_hourly`**, **`unusual`** (contracts flagged for unusual activity),
+  **`notes`** (free-text caveats generated that cycle).
+
+**Every `OrderIntent`** (every strategy writes one): `quote_age_s`, `underlying_age_s` — already
+computed, zero new cost, never persisted into any decision-features table today.
+
+**Nothing persists rejected candidates, anywhere, for any strategy.** Both `opening_drive` and
+`long_term` build a full ranked list of alternatives every single cycle and discard everything
+but the winner.
+
+## Design: 3 tiers, cheapest-and-safest first
+
+Reusing the storage-architecture decision from `docs/LAYER-CLEANUP-PLAN-2026-11-12.md`'s Agent 3
+section: **a narrow table per strategy** (the `long_term_decision_features` pattern), never
+another prefix group bolted onto a shared table, plus **one new shared, strategy-agnostic table**
+for per-cycle market state, plus **a thin SQL view** unioning the common columns across all 4
+strategy tables for easy cross-strategy reading — exactly what an LLM council query needs.
+
+### Tier 1 — already computed, zero new cost, build first
+
+1. Add `why` (free text) to all 4 strategies' decision rows. This is the single highest-value,
+   lowest-cost item found tonight — every strategy already computes a human-readable reasoning
+   sentence and none of them keep it.
+2. Add `quote_age_s`/`underlying_age_s` to all 4 (already on every `OrderIntent`).
+3. Where a `ConfidenceReading` exists (`signal_desk` today; check `opening_drive`/`macd_rsi` for
+   an equivalent), add `reasons`, `blockers`, `carried_by`.
+4. `opening_drive`: add `bar_age_s`, `in_window` to its existing `od_*` columns. (`session_open`/
+   `last` were already captured before tonight — removed from this list, corrected above.)
+5. `macd_rsi`: add `bar_ts`, `closes_at`, `age_s`, `holes`, `in_window`, `slot_ts` to its
+   existing `mr_*` columns. (`rsi_prev`/`hist_prev` were already captured since 7 Nov — removed
+   from this list, corrected above.)
+6. **New table**: `signal_desk_decision_features` (follows `long_term_decision_features`'s own
+   proven shape, not a 4th prefix group on the shared table) — `cycle_at`, `signal_name` (which of
+   the 5 generators fired), `direction`, `confidence`, `rsi`, `macd_line`, `macd_signal`,
+   `macd_histogram`, `momentum`, `extension`, `just_crossed`, `bars_used`, `gamma_regime`,
+   `gamma_flip`, `net_gex`, `why`, `quote_age_s`, `underlying_age_s`.
+7. `long_term_decision_features`: add the missing `why` column.
+
+### Tier 2 — new shared infrastructure, still no new computation, more wiring
+
+8. **New table**: `market_cycle_snapshot` — one row per cycle, strategy-agnostic, written once
+   regardless of whether any strategy fires. Columns: `cycle_at`, `market_date`, `spot`,
+   `underlying_last`, `snapshot_ts`, `data_age_s`, `gamma_regime`, `gamma_flip`, `net_gex`,
+   `chart_rsi`, `chart_macd_line`, `chart_macd_signal`, `chart_macd_histogram`, `chart_momentum`,
+   `chart_extension`, `realised_vol`, `sigma_hourly`, `accuracy_score`, `news_cluster_id`,
+   `carried_by`, `notes`. **This also directly answers the operator's earlier, separately-raised
+   idea** (storing all minute-to-minute market data, set aside for later) — building this table
+   now for the standardization effort gets that for free as a side effect, rather than as a
+   second project.
+9. `outcome_link` column, added once and reused: whichever table from tier 1 ships first gets it,
+   every later table inherits the same pattern.
+10. A thin SQL `VIEW` (e.g. `all_strategy_decisions`) unioning the common columns (`strategy`,
+    `cycle_at`, `direction`, `confidence`, `why`, `fired_for_real`, `outcome_link`, `carried_by`)
+    across `shadow_decision_features` (opening_drive/macd_rsi rows), `long_term_decision_features`,
+    and the new `signal_desk_decision_features` — one `SELECT` for "show me every strategy's
+    decision, when, what, why."
+
+### Tier 3 — genuinely new capability, needs a real scoping decision first
+
+11. **A rejected-candidates table** — the "levels" data (what strikes/prices were available and
+    weren't picked). Confirmed computed and discarded every cycle by both `opening_drive`
+    (`drive_funnel()`) and `long_term` (`pick_contract`'s own `survivors` list); `macd_rsi` and
+    `signal_desk` don't rank multiple contracts the same way, so this tier applies only to the
+    two contract-picking strategies. **Scoping decision, confirmed by the operator**: capture
+    only on cycles where a real or shadow candidate actually fired (not every idle cycle), top 5
+    alternatives by rank, not the full survivor list.
+
+## Build order tonight, by risk
+
+**Low risk, shadow-only, build and verify first**: items 1-6 for `opening_drive`/`macd_rsi`/
+`signal_desk` (none place real orders today — `opening_drive`/`macd_rsi` are shadow-tier,
+confirmed in last night's own boot log). **Higher care needed**: item 7 and anything touching
+`long_term`'s own write path — it is the one strategy placing real paper orders, so every change
+gets the same scrutiny tonight's Layer 2 removal gave anything load-bearing: read the real
+write site, add the column additively, never touch the decision/sizing logic itself, test before
+and after.
+
+**Not claimed**: that richer data capture is itself an edge. This is infrastructure for a future
+LLM council to read from, exactly the same "write-only infrastructure, no reader yet" pattern
+this repo's own `scripts/dead_symbols_baseline.txt` already names for several other modules
+(`load_sizing_overlay`, `load_structures`, etc.) — honest about being built ahead of its own
+consumer, not pretending the consumer exists yet.
+
+## Status, tier 1 (data capture itself) — as of 00:30 ET
+
+4 parallel build agents were launched for tier 1 (one per strategy, no file overlap). All 4
+were stopped mid-task — 2 directly by the operator, 2 by Claude once it was confirmed the
+operator wanted ALL building paused, not just some of it. **Nothing has been committed. Nothing
+has touched the live bot. No strategy's decision/sizing/direction logic was changed in any of
+the 4 — confirmed by reading each one's own migration docstring, which states this explicitly.**
+Real per-strategy state, confirmed by reading the actual code left behind, not assumed:
+
+| # | Item | Status | As of |
+|---|---|---|---|
+| 1-2, 4 | `opening_drive` (`od_why`, `od_bar_age_s`, `od_in_window`, `od_quote_age_s`, `od_underlying_age_s`; schema v16) | **Looks complete** — its own tests were reported passing when stopped. Not yet independently re-run to confirm. | 00:30 |
+| 1-2, 7 | `long_term` (`why`, `quote_age_s`, `underlying_age_s` on `long_term_decision_features`; schema v17) | **Looks complete** — 8 of its own tests reported passing when stopped. Not yet independently re-run to confirm. | 00:30 |
+| 1-2, 5 | `macd_rsi` (`mr_reason`, `mr_bar_ts`, `mr_closes_at`, `mr_age_s`, `mr_holes`, `mr_in_window`, `mr_slot_ts`; schema v18) | **Incomplete** — schema/production code present, its own dedicated tests were still being written when stopped. | 00:30 |
+| 1-3, 6 | `signal_desk` (new table `signal_desk_decision_features`, schema v19) | **Table design and writer function both confirmed correct** (handles the 10-signal-variant reality, keyed `(cycle_at, signal_name)`). **Genuinely incomplete**: nothing calls the writer yet — `propose_signal_desk` needs a new `decision_features_out` parameter to collect the rows, and a call site needs to invoke the writer with them. Confirmed by grep: zero callers today. | 00:30 |
+| 8 | New `market_cycle_snapshot` table | not started | 00:30 |
+| 9 | `outcome_link` column | not started | 00:30 |
+| 10 | Cross-strategy view | not started | 00:30 |
+| 11 | Rejected-candidates table | scoped (only on a real/shadow fire, top 5 alternatives), not started | 00:30 |
+
+## This doc's scope, widened 13 Nov 2026 ~02:0x ET — now covers all 3 of tonight's tasks, not
+just data capture
+
+The operator asked for a dashboard redesign (Task 1) and an LLM council redesign (Task 3) in
+the same overnight session, and asked for everything consolidated into this one plan rather
+than kept in separate documents. What was tier 1/2/3 above is now **Tier B** below. Everything
+below is the result of 6 independent research threads plus a cross-check pass between them
+(originally drafted in the Plan Mode scratch file, now the authoritative copy). Live
+build-tracking table: `docs/SESSION-STATUS-2026-11-13-LLM-COUNCIL.md`.
+
+**Scope decision, operator-confirmed, 02:1x ET: build all three tiers (A, B, C) tonight**,
+overriding the original recommendation to defer Tier C. Build order is per-strategy, not
+per-tier (see "Sequencing correction" below) — Tier C is built last regardless, since its two
+newest pieces (the `signal_desk` reader and the Apply-button endpoint) are the ones that most
+need unhurried attention near the 08:30 ET verification cutoff.
+
+### One decision already made and scoped — the dashboard's read-only rule is deliberately
+breached for one control
+
+CLAUDE.md section 7 enforces, by test, that nothing on the dashboard can act on the bot.
+Operator confirmed twice, via explicit question, 13 Nov 2026 ~02:1x ET: `long_term`'s
+council-suggested changes get a real popup with a working **Apply** button that writes the
+settings change directly — not a read-only box. This is the first-ever exception to that
+enforced rule, scoped as narrowly as the ask allows:
+
+1. **Correction found by a real schema check, 02:1x ET, before any builder touched this**:
+   `strategy_parameter_proposal` is keyed `PRIMARY KEY (strategy, key)` — there is no
+   synthetic row id to address. **One button, one path, one endpoint**:
+   `POST /api/long_term/council_proposals/<key>/apply` (strategy is implied by the URL
+   prefix). Carries nothing but the key in the path — never a value in the body. A human
+   cannot type or edit a number through this control, only approve or decline the exact
+   proposal shown with its reasoning.
+2. **A matching Reject/Dismiss button**, same narrow shape:
+   `POST /api/long_term/council_proposals/<key>/dismiss`, marks the row `status='dismissed'`
+   — so "a human declined this" is recorded, not indistinguishable from "nobody has looked at
+   it yet." (`status` today is only `'proposed'`/`'insufficient'`; `'dismissed'` and
+   `'applied'` are two new values this adds.)
+3. **Second correction found by the same check**: the table has no column for the detailed
+   reasoning promised below — its existing `reason` column only ever fires on
+   `status='insufficient'`, never on a real proposal. **New additive migration required**: add
+   `why TEXT` to `strategy_parameter_proposal` (NULL on every row written before this column
+   existed, same idiom the existing `source` column already uses). Populated for every
+   `source='council'` row; a council proposal with `why IS NULL` is a defect, refuse applying
+   it rather than ship a blank reason.
+3. **The endpoint originates nothing**: it loads the named proposal row, refuses unless
+   `strategy == "long_term"` and `status == "proposed"`, refuses if the live setting for that key
+   no longer matches the proposal's own recorded `current_value` (the same staleness check
+   `shadow_auto_promotion.py` already uses), then writes through the exact same validated path
+   `shadow_auto_promotion.py` already uses — `tbot.storage.config_sync.apply_tuned_row` — never a
+   second, divergent write path. Idempotent: a retry/double-click is a no-op.
+4. **Paper only, enforced independently of the button rendering**: the endpoint re-checks
+   `enforce_profile`/`LONG_TERM_PINNED` itself and refuses unconditionally on a prod profile or
+   any real-money credential.
+5. **3 new tests required, not just the usual ones**: (a) a replacement for
+   `tests/test_no_control_exists_anywhere_on_the_page.py` allowing exactly these two named
+   buttons, calling exactly these two named endpoints, failing the build on any other control
+   anywhere on the page; (b) an AST import-closure test mirroring
+   `test_param_council_cannot_originate_a_value.py`, proving the endpoints can only forward an
+   already-computed proposal value, never construct one; (c) a prod/real-money refusal test
+   mirroring `LONG_TERM_PINNED`'s existing pattern.
+6. **Not claimed free of the risk CLAUDE.md section 7 names.** This creates a second path to a
+   live settings change for one strategy, deliberately, on the operator's own twice-confirmed
+   instruction. Needs its own dated CLAUDE.md entry at commit time (operator's words, scope,
+   blast radius, paper-only enforcement, rollback path) — the same rigor every other deliberate
+   override in that file already gets.
+
+**Every proposal row, shadow or paper, carries two separate fields**: (1) a structured, typed
+value — the only thing any write path reads, never parsed from prose (CLAUDE.md section 3); (2)
+a free-text `why` field — the council's own detailed reasoning from its debate, read by nothing
+in the write path, shown to a human only. `long_term`'s popup shows the full `why` next to
+Apply/Reject before a human decides. A proposal with an empty or placeholder `why` is a defect
+in the council's own output — refuse applying it, don't ship it with a blank reason.
+
+**Shadow auto-apply gets a visible banner, not just a side panel.** The existing precedent
+(`shadow_auto_promotion.py`/`GET /api/shadow_auto_promotions`) only logs loudly and writes to a
+separate panel. Add a small "Enhanced by LLM Council — `<key>` changed from X to Y on `<date>`"
+banner at the top of that strategy's own box on the redesigned Strategies page, expandable via
+the page's existing `<details>` pattern to show the full `why` underneath. Reads from the same
+`strategy_parameter_auto_promotion` table — no new table.
+
+### Task 1 — Strategies dashboard redesign (research: agent `abe8d326a8e7c52ac`)
+
+- **Found**: Signal Desk renders twice under two headings; Strategy Lab's books render twice (a
+  flat table, then again as ungrouped cards); a third, unrelated panel also named "Strategies"
+  (a static catalogue, no trade data) compounds the confusion just by sharing the word.
+- **Found**: "Closed (last 30 days)" and "All trades (last 30 days)" are two near-duplicate
+  lists shown side by side (the first is just the second trimmed to 20).
+- **Found**: "nothing read yet" is an honest no-candidate state, just needs clearer wording.
+- **Found**: no per-strategy win/loss summary exists today, only ledger-wide — but
+  `roundtrips.py`'s `pnl_summary`/`_totals` is already calendar-based and proven; the same
+  per-strategy filter pattern `long_term`'s own box already uses turns it into what's wanted.
+- **Found**: that reused function only covers last-30-days. **Decision (made now, not left
+  open): "overall" means true all-time**, not last-30-days — add the all-time query alongside
+  the existing one rather than leave "overall" silently meaning "last 30 days."
+- **Design constraint**: this page uses almost no custom JavaScript — expand/collapse
+  everywhere is the native `<details>`/`<summary>` element. Any new expandable box follows the
+  same convention.
+
+### Task 2 — show the new captured data (research: agent `a1dd7f64ee074af0d`)
+
+- **Found**: a per-row `<details>` disclosure already exists and is live (`featureReadoutHtml`);
+  the LLM Council tab has a richer labeled-field version of the same idea and explicitly copied
+  this exact pattern — use that richer version as the template for the new free-text `why`
+  fields specifically.
+- **Found, the real gap**: 3 layers are involved, not 2. (1) DB columns/writers — Tier B's work.
+  (2) **The API layer — confirmed completely untouched**: zero references anywhere in `api.py`
+  to `od_why`, `mr_reason`, `long_term`'s `why`, or `signal_desk_decision_features`, even for
+  strategies whose DB work is "done." (3) Frontend display — extends the existing pattern, no
+  new invention needed.
+- **Possible quick win, unconfirmed**: `long_term`'s existing readout path may already be
+  silently carrying `why`/`bar_age_s`/`in_window` through an existing dict, just never read out
+  by the API — check before assuming fresh plumbing is needed.
+- **Confirmed**: "why bought" display is not a new concept — a real, already-shipped,
+  already-tested feature predates tonight (`test_a_long_term_trade_reads_its_od_feature_readout_from_its_own_why_bought`).
+
+### Task 3 — LLM Council redesign (research: agents `a185b93b5d1944259`, `a7ba60d2864f7a46f`,
+`a0998ea705b264719`; refinement agent `a2a70dad782c589bb`)
+
+- **Big finding**: a multi-round debate mechanism with real one-day-back memory already exists
+  (`daily_review_discussion.py`/`daily_review_discussion_board.py`, 9-10 Nov 2026) —
+  undocumented in CLAUDE.md, unwired to any API route or dashboard panel, covers only 3 of 4
+  live strategies (`signal_desk` excluded).
+- **Correction**: `param_council_board.py` is a snapshot overwritten on change, not an
+  append-only log as originally assumed — `daily_review_discussion_board.py` is the real
+  append-only, cross-day pattern to build on.
+- **Design — new `llm_council_memory_board.json`**: one row per strategy per day, explicitly
+  chained (`review_id`/`prior_review_id`, never just "most recent day"); closed
+  verdict/category/severity vocabulary for the decision itself; `outcome_of_prior_decision`
+  **computed by code** (`tier_promotion.strategy_outcomes_since_version`), never restated by the
+  model — the model can never grade itself; compaction via the last ~5 trading days' one-line
+  decisions plus one rewritten-wholesale `running_state_note`.
+- **Anchoring risk, confirmed mechanistically**: "restate if you still agree" measurably biases
+  toward restating. Partial safeguard: every ~10 trading days, ask the same decision cold (no
+  history) and log that "fresh-eyes" verdict beside the normal one — makes drift visible, does
+  not correct it.
+- **Shadow auto-update path**: reuse `model_proposed_nudges.py`'s template — the council
+  proposes a VALUE into `strategy_parameter_proposal` with `source="council"`, and it must still
+  clear the existing 5-trade floor through `shadow_auto_promotion.py` unchanged. The debate
+  verdict itself never bypasses that floor.
+- **`signal_desk` has no tunable key at all** — confirmed, "no single knob exists yet" by
+  design, not an oversight. Needs a new per-signal tunable key defined before it can
+  participate in auto-update.
+- **Found only by the cross-check, not the original research**: `signal_desk` doesn't write to
+  `shadow_prediction` the way the other 3 strategies do, so the existing input-assembly code has
+  no way to find its data at all — needs its own dedicated reader before it can even appear in
+  the council's daily prompt, regardless of rulebook/memory-board work.
+- **UI gaps found**: the discussion board has zero UI; the Daily Review tab's backend computes
+  every model's individual answer but never shows it (inconsistent with the LLM Council tab,
+  which does show this for its own data).
+- **Risk flagged, no fix assigned yet — decision made now**: `api.py`'s token-rollup math is a
+  hand-copied mirror of `daily_review_board.py`'s own functions (forced by the model-layer
+  import-boundary test); add a parity test asserting the two implementations agree on the same
+  input, so a future divergence fails the build instead of silently drifting.
+- **GEX/Greeks for the council**: summarize into 3-5 plain-English checkpoints through the day,
+  never a raw series — matches this codebase's own convention everywhere else a model reads
+  market state. Per-contract delta/theta/vega: pull entry/exit points via
+  `load_option_book(..., occ_symbols=[...])` — already supported, no new storage.
+- **Evidence (agent `a0998ea705b264719`)**: credence the iterative day-over-day design finds
+  genuine edge, ~10%; credence a simpler "catch obvious bugs" version has real value, ~40-50%.
+  No audited live-money evidence found that LLM-iterating-on-its-own-trading-conclusions works;
+  every rigorous independent test found showed LLM trading judgment performing poorly on its
+  own, before any reflection loop. **Build this as a measured experiment with a no-review
+  control, not a technique already known to work.**
+
+### Sequencing correction, found by the cross-check pass — tiers are not strictly sequential
+
+Tier A's API-layer item (Task 2) cannot show anything for a given strategy until that same
+strategy's Tier B piece is actually finished and verified. **Correct order is per-strategy, not
+per-tier**: finish a strategy's Tier B piece, then its Tier A piece, strategy by strategy — not
+"all of Tier A, then all of Tier B." Tier C is last regardless, with its riskiest new pieces
+(the `signal_desk` reader, the Apply-button endpoint) deliberately not rushed near 08:30 ET.
+
+## Status, 13 Nov 2026 ~02:1x ET
+
+**Plan fully consolidated and cross-checked. Not resuming any building yet — awaiting the
+operator's explicit approval.** Live build-tracking table (updated as work proceeds, once
+approved): `docs/SESSION-STATUS-2026-11-13-LLM-COUNCIL.md`.

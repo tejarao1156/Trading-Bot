@@ -54,14 +54,16 @@ def _quote(**overrides) -> OptionQuote:
     return OptionQuote(**base)
 
 
-def _candidate_row(conn, *, meta: dict, quote: OptionQuote | None = None):
+def _candidate_row(conn, *, meta: dict, quote: OptionQuote | None = None,
+                   quote_age_s: float = 0.0, underlying_age_s: float = 0.0):
     """Run a single candidate through the real recording path and return its
     ``shadow_decision_features`` row (or ``None`` if nothing was written)."""
     from tbot.engine import CycleResult
 
     q = quote or _quote()
     intent = OrderIntent(legs=[Leg(quote=q, side=Side.BUY)], quantity=1,
-                        limit_price=q.ask, submitted_at=AT, meta=meta)
+                        limit_price=q.ask, submitted_at=AT, meta=meta,
+                        quote_age_s=quote_age_s, underlying_age_s=underlying_age_s)
     decision = RiskDecision(allowed=True, verdicts=[])
     result = CycleResult(at=AT, level=Level.L4_FULL, market_open=True,
                          priced_candidates=[(intent, decision)])
@@ -78,7 +80,8 @@ def test_the_table_exists_with_every_column_the_writer_uses(conn):
     cols = {r[1] for r in conn.execute("PRAGMA table_info(shadow_decision_features)")}
     expected = {
         "cycle_at", "occ_symbol", "signal", "market_date",
-        "od_move", "od_session_open", "od_last", "od_macd_hist", "od_ema", "od_rsi",
+        "od_move", "od_session_open", "od_last", "od_why", "od_bar_age_s", "od_in_window",
+        "od_quote_age_s", "od_underlying_age_s", "od_macd_hist", "od_ema", "od_rsi",
         "od_close", "od_bars", "od_adx",
         "mr_rsi", "mr_rsi_prev", "mr_macd", "mr_signal", "mr_hist", "mr_hist_prev",
         "mr_hist_prev2", "mr_adx", "mr_move_pct", "mr_move_mult",
@@ -92,14 +95,21 @@ def test_an_opening_drive_candidate_populates_od_and_leaves_mr_null(conn):
     meta = {
         "strategy": "opening_drive",
         "drive": {"direction": "up", "move": 0.004, "session_open": 400.0, "last": 401.6,
+                  "why": "opening drive +0.40% from the open: chart agrees",
+                  "bar_age_s": 7.5, "in_window": True,
                   "chart": {"macd_hist": 0.12, "ema": 399.5, "rsi": 61.0, "close": 401.6,
                             "bars": 14},
                   "trend": {"adx": 23.4}},
     }
-    row = _candidate_row(conn, meta=meta)
+    row = _candidate_row(conn, meta=meta, quote_age_s=3.2, underlying_age_s=1.1)
     assert row["od_move"] == pytest.approx(0.004)
     assert row["od_session_open"] == pytest.approx(400.0)
     assert row["od_last"] == pytest.approx(401.6)
+    assert row["od_why"] == "opening drive +0.40% from the open: chart agrees"
+    assert row["od_bar_age_s"] == pytest.approx(7.5)
+    assert row["od_in_window"] == 1
+    assert row["od_quote_age_s"] == pytest.approx(3.2)
+    assert row["od_underlying_age_s"] == pytest.approx(1.1)
     assert row["od_macd_hist"] == pytest.approx(0.12)
     assert row["od_ema"] == pytest.approx(399.5)
     assert row["od_rsi"] == pytest.approx(61.0)
@@ -110,6 +120,35 @@ def test_an_opening_drive_candidate_populates_od_and_leaves_mr_null(conn):
                 "mr_hist_prev", "mr_hist_prev2", "mr_adx", "mr_move_pct", "mr_move_mult",
                 "ss_strength", "ss_bound", "ss_mean", "ss_sd", "ss_n", "ss_score"):
         assert row[col] is None, f"{col} should be NULL for an opening_drive row"
+
+
+def test_opening_drive_maximal_capture_fields_are_null_not_fabricated_when_unknown(conn):
+    """CLAUDE.md section 2: a cycle whose ``DriveReading`` carries no ``why``/``bar_age_s``
+    and whose ``in_window`` is ``False`` (a valid, real reading -- outside the window is a
+    real fact, not an unknown) must round-trip exactly, and a cycle built with NO real
+    ``OrderIntent`` age fields (the confidence-refusal counterfactual's own shape) must leave
+    ``od_quote_age_s``/``od_underlying_age_s`` NULL rather than a fabricated 0.0."""
+    meta = {
+        "strategy": "opening_drive",
+        "drive": {"direction": "up", "move": 0.004, "session_open": 400.0, "last": 401.6,
+                  "in_window": False},
+    }
+    out = decision_features(meta, _quote())
+    assert out["od_why"] is None
+    assert out["od_bar_age_s"] is None
+    assert out["od_in_window"] is False
+    assert out["od_quote_age_s"] is None
+    assert out["od_underlying_age_s"] is None
+    row = _candidate_row(conn, meta=meta)
+    assert row["od_why"] is None
+    assert row["od_bar_age_s"] is None
+    assert row["od_in_window"] == 0
+    # `_candidate_row`'s own default `quote_age_s=0.0`/`underlying_age_s=0.0` is a REAL
+    # OrderIntent's real reading (every real intent carries a float, never None) -- it is
+    # written through, not fabricated, and is the honest value for a real order built with
+    # no measured age.
+    assert row["od_quote_age_s"] == pytest.approx(0.0)
+    assert row["od_underlying_age_s"] == pytest.approx(0.0)
 
 
 def test_a_macd_rsi_candidate_populates_mr_and_leaves_od_null(conn):
@@ -134,6 +173,38 @@ def test_a_macd_rsi_candidate_populates_mr_and_leaves_od_null(conn):
                 "od_rsi", "od_close", "od_bars", "od_adx",
                 "ss_strength", "ss_bound", "ss_mean", "ss_sd", "ss_n", "ss_score"):
         assert row[col] is None, f"{col} should be NULL for a macd_rsi row"
+
+
+def test_macd_rsi_maximal_capture_fields_are_null_not_fabricated_when_unknown(conn):
+    """CLAUDE.md section 2: a macd_rsi cycle whose ``Decision``/``BarReading`` carries no
+    ``reason``/``bar_ts``/``closes_at``/``age_s``/``slot_ts`` and whose ``in_window`` is
+    ``False`` and ``holes`` is ``0`` (real, measured facts -- outside the window and zero
+    holes are real readings, not unknowns) must round-trip exactly: the real falsy values
+    survive as themselves and the genuinely absent fields read back NULL, never a fabricated
+    ``0``, ``""``, or ``False``."""
+    meta = {
+        "strategy": "macd_rsi",
+        "macd_rsi": {"side": "call", "signal": "bull_cross", "rsi": 55.0, "rsi_prev": 48.0,
+                    "macd": 0.3, "macd_signal": 0.25, "hist": 0.05, "hist_prev": 0.02,
+                    "hist_prev2": -0.01, "adx": 19.0, "move_pct": 1.2, "move_mult": 2.1,
+                    "in_window": False, "holes": 0},
+    }
+    out = decision_features(meta, _quote())
+    assert out["mr_reason"] is None
+    assert out["mr_bar_ts"] is None
+    assert out["mr_closes_at"] is None
+    assert out["mr_age_s"] is None
+    assert out["mr_slot_ts"] is None
+    assert out["mr_in_window"] is False
+    assert out["mr_holes"] == 0
+    row = _candidate_row(conn, meta=meta)
+    assert row["mr_reason"] is None
+    assert row["mr_bar_ts"] is None
+    assert row["mr_closes_at"] is None
+    assert row["mr_age_s"] is None
+    assert row["mr_slot_ts"] is None
+    assert row["mr_in_window"] == 0
+    assert row["mr_holes"] == 0
 
 
 def test_a_strategy_space_candidate_populates_ss_and_leaves_od_and_mr_null(conn):
@@ -197,13 +268,20 @@ def test_unknown_volume_or_open_interest_is_null_not_zero(conn):
 
 def test_decision_features_flattens_meta_directly():
     """Unit-level check of the flattening helper itself, independent of the DB round trip."""
-    meta = {"drive": {"move": 0.01, "chart": {"rsi": 70.0}, "trend": {"adx": 30.0}},
+    meta = {"drive": {"move": 0.01, "why": "opening drive +1.00% from the open",
+                      "bar_age_s": 4.0, "in_window": True,
+                      "chart": {"rsi": 70.0}, "trend": {"adx": 30.0}},
            "macd_rsi": {"rsi": 40.0},
            "strategy_space": {"strength": 0.8, "bound": 0.12, "mean": 0.25, "sd": 0.18,
                               "n": 45, "score": 1.1}}
     q = _quote()
-    out = decision_features(meta, q)
+    out = decision_features(meta, q, quote_age_s=2.5, underlying_age_s=0.8)
     assert out["od_move"] == 0.01
+    assert out["od_why"] == "opening drive +1.00% from the open"
+    assert out["od_bar_age_s"] == 4.0
+    assert out["od_in_window"] is True
+    assert out["od_quote_age_s"] == 2.5
+    assert out["od_underlying_age_s"] == 0.8
     assert out["od_rsi"] == 70.0
     assert out["od_adx"] == 30.0
     assert out["mr_rsi"] == 40.0
@@ -215,6 +293,14 @@ def test_decision_features_flattens_meta_directly():
     assert out["ss_score"] == 1.1
     assert out["volume"] == q.volume
     assert out["open_interest"] == q.open_interest
+
+
+def test_decision_features_defaults_the_new_age_fields_to_none():
+    """The confidence-refusal counterfactual's own call shape (no `quote_age_s`/
+    `underlying_age_s` keyword) must read `None`, not a fabricated `0.0`."""
+    out = decision_features({"drive": {"move": 0.01}}, _quote())
+    assert out["od_quote_age_s"] is None
+    assert out["od_underlying_age_s"] is None
 
 
 # ----------------------------------------------------- only a reviewed display reader exists
@@ -297,16 +383,34 @@ def test_load_decision_features_reads_back_exactly_what_was_written(conn):
     from tbot.storage.shadow import load_decision_features
 
     meta = {"strategy": "opening_drive",
-           "drive": {"move": 0.004, "chart": {"rsi": 61.0}, "trend": {"adx": 23.4}}}
-    row = _candidate_row(conn, meta=meta)
+           "drive": {"move": 0.004, "why": "opening drive +0.40% from the open",
+                     "bar_age_s": 9.0, "in_window": True,
+                     "chart": {"rsi": 61.0}, "trend": {"adx": 23.4}}}
+    row = _candidate_row(conn, meta=meta, quote_age_s=5.0, underlying_age_s=2.0)
     out = load_decision_features(conn)
     key = (row["cycle_at"], row["occ_symbol"])
     assert key in out
     assert out[key]["signal"] == "opening_drive"
     assert out[key]["od_move"] == pytest.approx(0.004)
+    assert out[key]["od_why"] == "opening drive +0.40% from the open"
+    assert out[key]["od_bar_age_s"] == pytest.approx(9.0)
+    assert out[key]["od_in_window"] == 1
+    assert out[key]["od_quote_age_s"] == pytest.approx(5.0)
+    assert out[key]["od_underlying_age_s"] == pytest.approx(2.0)
     assert out[key]["od_rsi"] == pytest.approx(61.0)
     assert out[key]["od_adx"] == pytest.approx(23.4)
     assert out[key]["mr_rsi"] is None
+
+    # The None case: a row with no why/bar_age_s/in_window reading at all round-trips as NULL,
+    # not a fabricated value (CLAUDE.md section 2).
+    none_meta = {"strategy": "opening_drive", "drive": {"move": 0.001}}
+    none_row = _candidate_row(conn, meta=none_meta,
+                              quote=_quote(occ_symbol="TSLA261113C00420000"))
+    none_out = load_decision_features(conn)
+    none_key = (none_row["cycle_at"], none_row["occ_symbol"])
+    assert none_out[none_key]["od_why"] is None
+    assert none_out[none_key]["od_bar_age_s"] is None
+    assert none_out[none_key]["od_in_window"] is None
 
 
 def test_load_decision_features_filters_by_signal(conn):

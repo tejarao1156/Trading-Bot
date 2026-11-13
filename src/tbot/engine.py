@@ -647,6 +647,18 @@ class CycleResult:
     that floor a statistic is reported as insufficient, never as a finding.
     """
 
+    signal_desk_features: list[dict] = field(default_factory=list)
+    """One ``signal_desk_decision_features`` row-dict per directional ``signal_desk`` reading
+    this cycle (SIGNAL-DESK-MAXIMAL-CAPTURE, 13 Nov 2026) -- the identical universe
+    :attr:`signal_readings` already collects, filled in by
+    :func:`tbot.shadow_learning.compute.signal_desk.propose_signal_desk`'s own
+    ``decision_features_out`` parameter. Written once a cycle by
+    ``Application._record_signal_readings`` through
+    :func:`tbot.storage.signal_desk_features.record_signal_desk_decision_features`, keyed
+    ``(cycle_at, signal_name)`` so two or more signals firing the same cycle each get their
+    own row rather than one overwriting the other.
+    """
+
     priced_candidates: list[tuple[OrderIntent, RiskDecision]] = field(default_factory=list)
     """Every candidate this cycle actually priced and ran through the risk
     rules, in ranked order, paired with the decision that was struck.
