@@ -235,3 +235,84 @@ def test_record_signal_readings_only_writes_when_there_is_something_to_write(bui
     n, = built_app.conn.execute(
         "SELECT COUNT(*) FROM signal_desk_decision_features").fetchone()
     assert n == 0
+
+
+# ---------------------------------------- (d) the display reader (dashboard, 13 Nov 2026)
+
+
+def test_load_signal_desk_decision_features_is_empty_not_an_error_with_no_rows(conn):
+    """`{}`, never an exception or `None`, on a freshly migrated table with nothing
+    written yet -- the same contract `tbot.storage.shadow.load_decision_features` already
+    has (CLAUDE.md section 2, unknown is not zero)."""
+    from tbot.storage.signal_desk_features import load_signal_desk_decision_features
+
+    assert load_signal_desk_decision_features(conn) == {}
+
+
+def test_load_signal_desk_decision_features_is_empty_on_a_ledger_with_no_such_table():
+    """Same contract on a connection that was never migrated at all -- a bare
+    `sqlite3.connect` with no schema, mirroring `load_decision_features`'s own
+    "no error" guarantee for a ledger predating this table."""
+    import sqlite3
+
+    from tbot.storage.signal_desk_features import load_signal_desk_decision_features
+
+    bare = sqlite3.connect(":memory:")
+    try:
+        assert load_signal_desk_decision_features(bare) == {}
+    finally:
+        bare.close()
+
+
+def test_load_signal_desk_decision_features_round_trips_a_written_row(conn):
+    """Keyed by `(cycle_at, signal_name)` -- this table's own primary key, never
+    `(cycle_at, occ_symbol)`, which most rows here do not have -- and every value comes
+    back exactly as stored, with `reasons`/`blockers` decoded from their JSON text into
+    real lists rather than left as text for a caller to re-parse."""
+    from tbot.storage.signal_desk_features import load_signal_desk_decision_features
+
+    row = {"signal_name": "momentum", "direction": "up", "confidence": 0.71,
+          "why": "RSI crossed up through 60 with rising MACD histogram",
+          "reasons": ["rsi_cross", "macd_rising"], "blockers": ["chart_cap"],
+          "carried_by": "chart", "chart_rsi": 61.2, "chart_macd_line": 0.42,
+          "chart_macd_signal": 0.30, "chart_macd_histogram": 0.12,
+          "chart_momentum": "rising", "chart_extension": "normal",
+          "chart_just_crossed": "up", "chart_bars_used": 60,
+          "gamma_regime": "positive", "gamma_flip": 345.0, "net_gex": 1_250_000.0,
+          "quote_age_s": 0.9, "underlying_age_s": 0.4}
+    written = record_signal_desk_decision_features(
+        conn, cycle_at=NOW, market_date=MARKET_DATE, rows=[row])
+    assert written == 1
+
+    out = load_signal_desk_decision_features(conn)
+    key = (NOW.astimezone(dt.UTC).isoformat(), "momentum")
+    assert key in out
+    features = out[key]
+    assert features["direction"] == "up"
+    assert features["confidence"] == pytest.approx(0.71)
+    assert features["reasons"] == ["rsi_cross", "macd_rising"]
+    assert features["blockers"] == ["chart_cap"]
+    assert features["chart_rsi"] == pytest.approx(61.2)
+    assert features["gamma_regime"] == "positive"
+    assert features["quote_age_s"] == pytest.approx(0.9)
+
+    # The `signal_name` filter narrows to exactly that tag's own rows.
+    narrowed = load_signal_desk_decision_features(conn, signal_name="momentum")
+    assert set(narrowed) == {key}
+    assert load_signal_desk_decision_features(conn, signal_name="no_such_signal") == {}
+
+
+def test_load_signal_desk_decision_features_reasons_and_blockers_default_to_empty_lists(conn):
+    """A row with no reasons/blockers (`[]`, never written as `"[]"` text by the writer's
+    own `_json_list`) reads back as `[]`, never `None` and never a raised exception trying
+    to `json.loads` something that was never written."""
+    from tbot.storage.signal_desk_features import load_signal_desk_decision_features
+
+    row = {"signal_name": "mean_reversion", "direction": "down", "confidence": 0.5,
+          "reasons": [], "blockers": []}
+    record_signal_desk_decision_features(conn, cycle_at=NOW, market_date=MARKET_DATE,
+                                         rows=[row])
+    out = load_signal_desk_decision_features(conn)
+    key = (NOW.astimezone(dt.UTC).isoformat(), "mean_reversion")
+    assert out[key]["reasons"] == []
+    assert out[key]["blockers"] == []

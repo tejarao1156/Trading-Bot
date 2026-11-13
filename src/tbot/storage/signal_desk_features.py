@@ -12,7 +12,10 @@ and only a cleared, priced one ever has an ``occ_symbol``. The table this writes
 ``(cycle_at, occ_symbol)`` -- see ``schema.sql``'s own comment on that table for the storage-
 architecture reasoning (``docs/LAYER-CLEANUP-PLAN-2026-11-12.md``'s "Agent 3" section).
 
-WRITE-ONLY INFRASTRUCTURE, like its siblings: nothing reads this table into any decision.
+Nothing reads this table into any DECISION -- :func:`load_signal_desk_decision_features`
+(added for the dashboard's per-trade readout, `/api/strategy_boxes`) is a DISPLAY read only,
+the same contract :func:`tbot.storage.shadow.load_decision_features` already has for its own
+table.
 """
 
 from __future__ import annotations
@@ -27,7 +30,7 @@ from tbot.storage.db import write_lock
 
 log = logging.getLogger(__name__)
 
-__all__ = ["record_signal_desk_decision_features"]
+__all__ = ["load_signal_desk_decision_features", "record_signal_desk_decision_features"]
 
 
 def _number(raw: object) -> float | None:
@@ -149,3 +152,65 @@ def record_signal_desk_decision_features(
                 log.warning("signal_desk decision features for %r not recorded: %s",
                             signal_name, exc)
     return written
+
+
+_READ_COLUMNS: tuple[str, ...] = (
+    "market_date", "direction", "confidence", "why", "reasons", "blockers", "carried_by",
+    "chart_rsi", "chart_macd_line", "chart_macd_signal", "chart_macd_histogram",
+    "chart_momentum", "chart_extension", "chart_just_crossed", "chart_bars_used",
+    "gamma_regime", "gamma_flip", "net_gex", "quote_age_s", "underlying_age_s",
+)
+"""Every `signal_desk_decision_features` column `load_signal_desk_decision_features` returns,
+beside the `(cycle_at, signal_name)` key itself. `recorded_at` is write-bookkeeping, not a
+reading, and is left out the same way `tbot.storage.shadow.load_decision_features` leaves out
+its own table's `recorded_at`."""
+
+
+def _loads_list(text: object) -> list:
+    """`reasons`/`blockers` decoded back from their stored JSON text into a list, `[]` --
+    never `None` -- when the column is NULL or unreadable, the same convention
+    `tbot.storage.postmortem`'s own `_loads` helper already uses for a list-of-strings
+    column."""
+    if not text:
+        return []
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError):
+        return []
+
+
+def load_signal_desk_decision_features(
+    conn: sqlite3.Connection, signal_name: str | None = None,
+) -> dict[tuple[str, str], dict]:
+    """``{(cycle_at, signal_name): features}`` for the rows ``signal_desk_decision_features``
+    holds.
+
+    DISPLAY READ, mirroring :func:`tbot.storage.shadow.load_decision_features`'s own contract
+    for this table -- never feeds a decision, only lets the dashboard show one of
+    ``signal_desk``'s own raw decision-time readings (SIGNAL-DESK-MAXIMAL-CAPTURE, 13 Nov
+    2026). Keyed by ``(cycle_at, signal_name)``, this table's own primary key -- never
+    ``(cycle_at, occ_symbol)``, which most rows here do not have (see this module's own
+    docstring). Every value is returned exactly as stored, ``None`` where the column is
+    ``NULL`` (unknown is not zero); ``reasons``/``blockers`` are decoded back from their
+    stored JSON text into lists, never left as raw JSON text for a caller to re-parse.
+
+    ``{}`` -- not an error -- on a ledger that has no such table yet, or on any other read
+    failure, same as :func:`load_decision_features`.
+    """
+    sql = (f"SELECT cycle_at, signal_name, {','.join(_READ_COLUMNS)} "
+           f"FROM signal_desk_decision_features")
+    params: tuple = ()
+    if signal_name is not None:
+        sql += " WHERE signal_name = ?"
+        params = (signal_name,)
+    try:
+        rows = conn.execute(sql, params).fetchall()
+    except sqlite3.Error:
+        return {}
+    out: dict[tuple[str, str], dict] = {}
+    for r in rows:
+        values = {col: r[2 + i] for i, col in enumerate(_READ_COLUMNS)}
+        values["reasons"] = _loads_list(values.get("reasons"))
+        values["blockers"] = _loads_list(values.get("blockers"))
+        out[(r[0], r[1])] = values
+    return out

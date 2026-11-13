@@ -408,8 +408,61 @@ def test_a_macd_rsi_trade_with_no_captured_row_shows_a_null_readout_not_a_fabric
     assert entry["features"] is None
 
 
-def test_signal_desk_states_plainly_that_nothing_is_captured(
+def test_an_opening_drive_trade_shows_its_od_maximal_capture_fields(ledger, monkeypatch):
+    """OD-MAXIMAL-CAPTURE, 13 Nov 2026: `od_why`/`od_bar_age_s`/`od_in_window`/
+    `od_quote_age_s`/`od_underlying_age_s` are captured beside the fields the 8 Nov readout
+    already showed, read exactly as stored, never fabricated."""
+    _predict(ledger, at=BASE, signal="opening_drive", resolution="WIN", pnl=10.0,
+            features={"od_move": 0.004, "od_why": "move cleared the threshold",
+                      "od_bar_age_s": 12.5, "od_in_window": True,
+                      "od_quote_age_s": 1.1, "od_underlying_age_s": 0.3})
+    monkeypatch.setattr(api, "read_round_trips", lambda conn: ([], []))
+    client = TestClient(create_app(DashboardState(conn=ledger)))
+    with freeze_time(BASE.astimezone(dt.UTC)):
+        body = client.get("/api/strategy_boxes").json()
+    box = body["shadow"]["opening_drive"]
+    (entry,) = box["all"]["wins"]
+    assert entry["features"]["od_why"] == "move cleared the threshold"
+    assert entry["features"]["od_bar_age_s"] == pytest.approx(12.5)
+    assert entry["features"]["od_in_window"] == 1
+    assert entry["features"]["od_quote_age_s"] == pytest.approx(1.1)
+    assert entry["features"]["od_underlying_age_s"] == pytest.approx(0.3)
+
+
+def test_a_macd_rsi_trade_shows_its_mr_maximal_capture_fields(ledger, monkeypatch):
+    """MR-MAXIMAL-CAPTURE, 13 Nov 2026: `mr_reason`/`mr_bar_ts`/`mr_closes_at`/`mr_age_s`/
+    `mr_holes`/`mr_in_window`/`mr_slot_ts` are captured beside the fields the 8 Nov readout
+    already showed, read exactly as stored, never fabricated."""
+    bar_ts = (BASE - dt.timedelta(minutes=1)).isoformat()
+    closes_at = BASE.isoformat()
+    slot_ts = BASE.isoformat()
+    _predict(ledger, at=BASE, signal="macd_rsi", resolution="WIN", pnl=10.0,
+            features={"mr_rsi": 71.0, "mr_reason": "RSI extreme with MACD confirmation",
+                      "mr_bar_ts": bar_ts, "mr_closes_at": closes_at, "mr_age_s": 4.0,
+                      "mr_holes": 0, "mr_in_window": True, "mr_slot_ts": slot_ts})
+    monkeypatch.setattr(api, "read_round_trips", lambda conn: ([], []))
+    client = TestClient(create_app(DashboardState(conn=ledger)))
+    with freeze_time(BASE.astimezone(dt.UTC)):
+        body = client.get("/api/strategy_boxes").json()
+    box = body["shadow"]["macd_rsi"]
+    (entry,) = box["all"]["wins"]
+    assert entry["features"]["mr_reason"] == "RSI extreme with MACD confirmation"
+    assert entry["features"]["mr_bar_ts"] == bar_ts
+    assert entry["features"]["mr_closes_at"] == closes_at
+    assert entry["features"]["mr_age_s"] == pytest.approx(4.0)
+    assert entry["features"]["mr_holes"] == 0
+    assert entry["features"]["mr_in_window"] == 1
+    assert entry["features"]["mr_slot_ts"] == slot_ts
+
+
+def test_signal_desk_trade_with_no_captured_row_shows_a_null_readout_not_a_fabricated_one(
         ledger, monkeypatch):
+    """signal_desk's own `signal_desk_decision_features` table
+    (SIGNAL-DESK-MAXIMAL-CAPTURE, 13 Nov 2026) is keyed by `(cycle_at, signal_name)`, never
+    `(cycle_at, occ_symbol)` -- a `shadow_prediction` row with no matching
+    `signal_desk_decision_features` row (as here: none was written) must still show `None`,
+    never a fabricated reading, and `features_note` must no longer claim nothing is captured
+    at all (CLAUDE.md section 2, unknown is not zero)."""
     # signal_desk's box aggregates its raw signal names (mean_reversion, momentum, ...);
     # the literal string "signal_desk" is never written to shadow_prediction itself.
     _predict(ledger, at=BASE, signal="mean_reversion", resolution="WIN", pnl=5.0,
@@ -419,10 +472,43 @@ def test_signal_desk_states_plainly_that_nothing_is_captured(
     with freeze_time(BASE.astimezone(dt.UTC)):
         body = client.get("/api/strategy_boxes").json()
     box = body["shadow"]["signal_desk"]
-    assert box["features_note"] is not None
-    assert "does not capture" in box["features_note"]
+    assert box["features_note"] is None
     (entry,) = box["all"]["wins"]
     assert entry["features"] is None
+
+
+def test_signal_desk_trade_reads_its_own_feature_row_by_cycle_at_and_signal_name(
+        ledger, monkeypatch):
+    """A `signal_desk_decision_features` row keyed `(cycle_at, signal_name)` is joined onto
+    its matching `shadow_prediction` trade entry, even though `signal_desk_decision_features`
+    carries no `occ_symbol` column at all -- the join is on the signal tag, never the
+    contract."""
+    from tbot.storage.signal_desk_features import record_signal_desk_decision_features
+
+    _predict(ledger, at=BASE, signal="mean_reversion", resolution="WIN", pnl=5.0,
+            occ="TSLA261106C00400000")
+    record_signal_desk_decision_features(
+        ledger, cycle_at=BASE, market_date=BASE.astimezone(ET).date(),
+        rows=[{"signal_name": "mean_reversion", "direction": "up", "confidence": 0.62,
+              "why": "RSI oversold bounce", "reasons": ["rsi_below_30"],
+              "blockers": [], "carried_by": "chart", "chart_rsi": 28.5,
+              "quote_age_s": 1.2, "underlying_age_s": 0.4}])
+    monkeypatch.setattr(api, "read_round_trips", lambda conn: ([], []))
+    client = TestClient(create_app(DashboardState(conn=ledger)))
+    with freeze_time(BASE.astimezone(dt.UTC)):
+        body = client.get("/api/strategy_boxes").json()
+    box = body["shadow"]["signal_desk"]
+    assert box["features_note"] is None
+    (entry,) = box["all"]["wins"]
+    assert entry["features"]["direction"] == "up"
+    assert entry["features"]["why"] == "RSI oversold bounce"
+    assert entry["features"]["reasons"] == ["rsi_below_30"]
+    assert entry["features"]["blockers"] == []
+    assert entry["features"]["chart_rsi"] == pytest.approx(28.5)
+    assert entry["features"]["quote_age_s"] == pytest.approx(1.2)
+    # macd_rsi/opening_drive columns never leak into a signal_desk readout
+    assert "mr_rsi" not in entry["features"]
+    assert "od_move" not in entry["features"]
 
 
 def test_a_long_term_trade_reads_its_od_feature_readout_from_its_own_why_bought(
@@ -446,6 +532,35 @@ def test_a_long_term_trade_reads_its_od_feature_readout_from_its_own_why_bought(
     # not available through why_bought -- None, never a fabricated zero
     assert entry["features"]["volume"] is None
     assert entry["features"]["open_interest"] is None
+
+
+def test_a_long_term_trade_reads_od_why_bar_age_and_in_window_from_its_own_why_bought(
+        ledger, monkeypatch):
+    """OD-MAXIMAL-CAPTURE, 13 Nov 2026: `why`/`bar_age_s`/`in_window` are `DriveReading`'s
+    own fields, already written into `why_bought['drive']` under their bare names by
+    `app._drive_meta` -- a `long_term` trade's readout must surface them exactly like
+    `move`/`chart`/`trend` already are. `od_quote_age_s`/`od_underlying_age_s` stay `None`:
+    they are never written into this sub-dict at all (see `_od_readout_from_drive`'s own
+    docstring), so there is nothing here to fabricate a reading from."""
+    trip = RoundTrip(
+        occ_symbol="TSLA261120C00400000", quantity=1, entry_price=1.0, exit_price=2.0,
+        entry_fees=0.07, exit_fees=0.07, opened_at=BASE,
+        closed_at=BASE + dt.timedelta(hours=1),
+        why_bought={"strategy": "long_term",
+                   "drive": {"move": 0.006, "why": "move cleared the threshold up",
+                            "bar_age_s": 7.5, "in_window": True}},
+        entry_venue="webull", exit_venue="webull")
+    monkeypatch.setattr(api, "read_round_trips", lambda conn: ([trip], []))
+    client = TestClient(create_app(DashboardState(config={"symbol": "TSLA"}, conn=ledger)))
+    with freeze_time(BASE.astimezone(dt.UTC)):
+        body = client.get("/api/strategy_boxes").json()
+    box = body["paper"]["long_term"]
+    (entry,) = box["all"]["wins"]
+    assert entry["features"]["od_why"] == "move cleared the threshold up"
+    assert entry["features"]["od_bar_age_s"] == pytest.approx(7.5)
+    assert entry["features"]["od_in_window"] is True
+    assert entry["features"]["od_quote_age_s"] is None
+    assert entry["features"]["od_underlying_age_s"] is None
 
 
 # ------------------------------- per-strategy summary (STRATEGIES-PAGE-SUMMARY, 13 Nov 2026)

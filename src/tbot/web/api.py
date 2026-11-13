@@ -6129,16 +6129,36 @@ def _trade_count_trend(entries: list[dict[str, Any]], now: dt.datetime) -> dict[
 
 
 _OD_FEATURE_FIELDS = ("od_move", "od_session_open", "od_last", "od_macd_hist", "od_ema",
-                     "od_rsi", "od_close", "od_bars", "od_adx")
+                     "od_rsi", "od_close", "od_bars", "od_adx",
+                     "od_why", "od_bar_age_s", "od_in_window",
+                     "od_quote_age_s", "od_underlying_age_s")
+"""`od_why`/`od_bar_age_s`/`od_in_window`/`od_quote_age_s`/`od_underlying_age_s`
+(OD-MAXIMAL-CAPTURE, 13 Nov 2026) are `DriveReading`'s own reasoning sentence, the bar's
+freshness, whether the drive's own time window was open, and the real order's quote/
+underlying age -- added here beside the fields this tuple already carried."""
 _MR_FEATURE_FIELDS = ("mr_rsi", "mr_rsi_prev", "mr_macd", "mr_signal", "mr_hist",
-                     "mr_hist_prev", "mr_hist_prev2", "mr_adx", "mr_move_pct", "mr_move_mult")
+                     "mr_hist_prev", "mr_hist_prev2", "mr_adx", "mr_move_pct", "mr_move_mult",
+                     "mr_reason", "mr_bar_ts", "mr_closes_at", "mr_age_s", "mr_holes",
+                     "mr_in_window", "mr_slot_ts")
+"""`mr_reason`/`mr_bar_ts`/`mr_closes_at`/`mr_age_s`/`mr_holes`/`mr_in_window`/`mr_slot_ts`
+(MR-MAXIMAL-CAPTURE, 13 Nov 2026) are `macd_rsi`'s own `Decision.reason` and the bar/slot
+timestamps and freshness behind it -- added here the same way as `_OD_FEATURE_FIELDS` above."""
 _SHADOW_FEATURE_FIELDS = {"opening_drive": _OD_FEATURE_FIELDS, "macd_rsi": _MR_FEATURE_FIELDS}
 """Which `shadow_decision_features` columns a shadow strategy's own trade entries may show
 (RAW-FEATURE-CAPTURE-DISPLAY, 8 Nov 2026, the operator's own ask: show each trade's actual
-parameters, not just store them). `signal_desk` is deliberately absent --
-that table does not capture its raw readings at all yet, stated plainly via
-`_shadow_strategy_box`'s own `features_note`, never a silently blank field that would read as
-"checked and found nothing" (CLAUDE.md sections 2 and 8)."""
+parameters, not just store them). `signal_desk` is deliberately absent from THIS dict -- it
+is keyed by `(cycle_at, occ_symbol)` against `shadow_decision_features`, and most of
+`signal_desk`'s own readings never reach a contract (so never have an `occ_symbol`) at all --
+but `signal_desk` is no longer uncaptured: see `_SIGNAL_DESK_FEATURE_FIELDS` and
+`_signal_desk_feature_readout`, which read its own `signal_desk_decision_features` table,
+keyed by `(cycle_at, signal_name)` instead (SIGNAL-DESK-MAXIMAL-CAPTURE, 13 Nov 2026)."""
+
+_STRATEGIES_WITH_FEATURE_CAPTURE = frozenset(_SHADOW_FEATURE_FIELDS) | {"signal_desk"}
+"""Every strategy `_shadow_strategy_box` can show a real captured decision-time reading
+for -- used only by its own `features_note`, never by the readout dispatch itself (which
+checks `strategy == "signal_desk"` directly, in `feature_readout` above). `signal_desk`
+reads a different table under a different join key than `_SHADOW_FEATURE_FIELDS` describes
+(see that dict's own docstring), so it is listed here rather than folded into that dict."""
 
 
 def _feature_readout(features: dict, strategy: str, *,
@@ -6171,6 +6191,18 @@ def _od_readout_from_drive(drive: dict | None) -> dict[str, Any] | None:
     to be the same instant, so a key-equality join here could silently match nothing, or
     worse, drift. The order's own recorded belief carries no such risk. `volume`/
     `open_interest` are not available through this path -- `None`, not a fabricated zero.
+
+    `od_why`/`od_bar_age_s`/`od_in_window` (OD-MAXIMAL-CAPTURE, 13 Nov 2026) are
+    `DriveReading`'s own `why`/`bar_age_s`/`in_window` fields -- confirmed live in code:
+    `app._drive_meta` already writes them into this exact `drive` sub-dict under their bare
+    names (not `od_`-prefixed, since that prefix is only `shadow_decision_features`'s own
+    column-naming convention), so they were already reaching this function unread before
+    tonight; this is the first line that actually surfaces them. `od_quote_age_s`/
+    `od_underlying_age_s` stay `None` here, unlike those three: they are never written into
+    `drive` itself (`tbot.learning.shadow.decision_features`'s own docstring -- they "live on
+    the intent itself, not inside its `drive` sub-dict"), so there is no key in this dict for
+    them to read, and `_why_bought` (`roundtrips.py`) carries no second field they could come
+    from either. `None`, not a fabricated reading, the same as `volume`/`open_interest`.
     """
     if not drive:
         return None
@@ -6181,8 +6213,50 @@ def _od_readout_from_drive(drive: dict | None) -> dict[str, Any] | None:
         "od_last": drive.get("last"), "od_macd_hist": chart.get("macd_hist"),
         "od_ema": chart.get("ema"), "od_rsi": chart.get("rsi"),
         "od_close": chart.get("close"), "od_bars": chart.get("bars"),
-        "od_adx": trend.get("adx"), "volume": None, "open_interest": None,
+        "od_adx": trend.get("adx"),
+        "od_why": drive.get("why"), "od_bar_age_s": drive.get("bar_age_s"),
+        "od_in_window": drive.get("in_window"),
+        "od_quote_age_s": None, "od_underlying_age_s": None,
+        "volume": None, "open_interest": None,
     }
+
+
+_SIGNAL_DESK_FEATURE_FIELDS = (
+    "direction", "confidence", "why", "reasons", "blockers", "carried_by",
+    "chart_rsi", "chart_macd_line", "chart_macd_signal", "chart_macd_histogram",
+    "chart_momentum", "chart_extension", "chart_just_crossed", "chart_bars_used",
+    "gamma_regime", "gamma_flip", "net_gex", "quote_age_s", "underlying_age_s",
+)
+"""Every `signal_desk_decision_features` reading column `_signal_desk_feature_readout`
+surfaces, beside the `(cycle_at, signal_name)` key it joins on. `market_date` and
+`recorded_at` are write-bookkeeping, not a reading, and stay out, the same as
+`_feature_readout` leaves `signal`/`market_date` out of its own `od_*`/`mr_*` readout."""
+
+
+def _signal_desk_feature_readout(features: dict, *, cycle_at_iso: str | None,
+                                 signal_name: str) -> dict[str, Any] | None:
+    """One `signal_desk` trade's own captured decision-time reading, read from
+    `signal_desk_decision_features` (SIGNAL-DESK-MAXIMAL-CAPTURE, 13 Nov 2026) --
+    `signal_desk`'s own table, joined by `(cycle_at, signal_name)`, its own primary key,
+    never `(cycle_at, occ_symbol)`: most of its rows never reach a contract at all (that
+    table's own `schema.sql` comment), so `occ_symbol` is frequently absent where
+    `signal_name` never is. Unlike `long_term`'s fill-time mismatch against the SHARED
+    `shadow_decision_features` table (see `_od_readout_from_drive`'s own docstring), a
+    `signal_desk` prediction's `cycle_at` IS the same decision instant this table's row was
+    written under -- both are written from the identical cycle's `result.at`, inside
+    `app.Application._record_signal_readings` (the signal-reading write and the
+    decision-features write immediately beside it, both keyed off the same `result.at`) --
+    so this equality join carries none of that drift risk.
+
+    `None` if nothing is captured for this reading, never a fabricated empty dict (CLAUDE.md
+    section 2, unknown is not zero).
+    """
+    if cycle_at_iso is None:
+        return None
+    row = features.get((cycle_at_iso, signal_name))
+    if row is None:
+        return None
+    return {f: row.get(f) for f in _SIGNAL_DESK_FEATURE_FIELDS}
 
 
 def _shadow_trade_entry(r) -> dict[str, Any] | None:
@@ -6200,7 +6274,8 @@ def _shadow_trade_entry(r) -> dict[str, Any] | None:
 
 
 def _shadow_strategy_box(conn, tags: tuple[str, ...], now: dt.datetime, *,
-                         strategy: str, features: dict) -> dict[str, Any]:
+                         strategy: str, features: dict,
+                         signal_desk_features: dict | None = None) -> dict[str, Any]:
     """One shadow-tier strategy's potential/open/closed/all boxes, read
     straight from `shadow_prediction` for every signal tag this strategy
     owns (`tbot.learning.tier_promotion.STRATEGY_TAGS`). `potential` is
@@ -6217,17 +6292,35 @@ def _shadow_strategy_box(conn, tags: tuple[str, ...], now: dt.datetime, *,
     every trade entry here by its OWN `cycle_at` (RAW-FEATURE-CAPTURE-DISPLAY, 8 Nov 2026) --
     exact, because `shadow_prediction.cycle_at` round-trips through `PredictionRow.cycle_at`
     back to the identical ISO string the feature row was written under.
+
+    `signal_desk_features` (SIGNAL-DESK-MAXIMAL-CAPTURE, 13 Nov 2026) is
+    `signal_desk_decision_features`'s own `(cycle_at, signal_name) -> row` map
+    (`tbot.storage.signal_desk_features.load_signal_desk_decision_features`, also read once
+    by the caller) -- used only when `strategy == "signal_desk"`, whose readings join on the
+    trade's own `signal` tag rather than its `occ_symbol` (see `_signal_desk_feature_readout`).
+    `None` for every other strategy, which never reads it.
     """
     from tbot.storage.shadow import load_shadow_predictions
 
+    def feature_readout(cycle_at_iso: str, occ_symbol: str, signal: str) -> dict | None:
+        if strategy == "signal_desk":
+            return _signal_desk_feature_readout(
+                signal_desk_features or {}, cycle_at_iso=cycle_at_iso, signal_name=signal)
+        return _feature_readout(features, strategy,
+                                cycle_at_iso=cycle_at_iso, occ_symbol=occ_symbol)
+
     rows = [r for r in load_shadow_predictions(conn) if r.signal in tags]
     open_rows = [r for r in rows if not r.resolved]
-    graded = [e for r in rows if r.resolved
-             for e in [_shadow_trade_entry(r)] if e is not None]
+    graded = []
+    for r in rows:
+        if not r.resolved:
+            continue
+        e = _shadow_trade_entry(r)
+        if e is None:
+            continue
+        e["features"] = feature_readout(e["opened_at"], e["occ_symbol"], r.signal)
+        graded.append(e)
     graded.sort(key=lambda e: e["opened_at"], reverse=True)
-    for e in graded:
-        e["features"] = _feature_readout(features, strategy,
-                                         cycle_at_iso=e["opened_at"], occ_symbol=e["occ_symbol"])
     last_at = graded[0]["closed_at"] or graded[0]["opened_at"] if graded else None
     trend = _trade_count_trend(graded, now)
     # Today/this week/all-time win-loss counts, read from the FULL, unwindowed
@@ -6240,9 +6333,7 @@ def _shadow_strategy_box(conn, tags: tuple[str, ...], now: dt.datetime, *,
     open_entries = [
         {"occ_symbol": r.occ_symbol, "opened_at": r.cycle_at.isoformat(),
          "resolve_after": r.resolve_after.isoformat(),
-         "features": _feature_readout(features, strategy,
-                                      cycle_at_iso=r.cycle_at.isoformat(),
-                                      occ_symbol=r.occ_symbol)}
+         "features": feature_readout(r.cycle_at.isoformat(), r.occ_symbol, r.signal)}
         for r in sorted(open_rows, key=lambda r: r.cycle_at, reverse=True)]
     return {
         "potential": None,
@@ -6252,7 +6343,7 @@ def _shadow_strategy_box(conn, tags: tuple[str, ...], now: dt.datetime, *,
         "last_trade_at": last_at,
         "trend": trend,
         "summary": summary,
-        "features_note": (None if strategy in _SHADOW_FEATURE_FIELDS else
+        "features_note": (None if strategy in _STRATEGIES_WITH_FEATURE_CAPTURE else
                           "shadow_decision_features does not capture this strategy's raw "
                           "decision-time readings yet"),
     }
@@ -6383,13 +6474,16 @@ def _strategy_boxes_payload(
 
     def read(ro) -> dict[str, Any]:
         from tbot.storage.shadow import load_decision_features
+        from tbot.storage.signal_desk_features import load_signal_desk_decision_features
 
         features = load_decision_features(ro)
+        signal_desk_features = load_signal_desk_decision_features(ro)
         shadow: dict[str, Any] = {}
         for name, tags in STRATEGY_TAGS.items():
             if name == "long_term":
                 continue
-            box = _shadow_strategy_box(ro, tags, now, strategy=name, features=features)
+            box = _shadow_strategy_box(ro, tags, now, strategy=name, features=features,
+                                       signal_desk_features=signal_desk_features)
             if name == "signal_desk":
                 desk = (signals_payload or {}).get("desk") or {}
                 box["potential"] = desk.get("entries")

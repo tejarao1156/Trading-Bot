@@ -4843,9 +4843,10 @@ function renderMacdRsiRows(d){
 // strategy, plus the lab books) -- the two never share a box.
 // Raw decision-time parameters captured per trade (RAW-FEATURE-CAPTURE-DISPLAY, 8 Nov 2026,
 // the operator's own ask: show each trade's actual parameters, not just store them). `e.features`
-// is null when nothing was captured for this trade (opening_drive/macd_rsi/long_term only, and
-// only from 7 Nov 2026 forward) -- never shown as a zero or omitted silently; a strategy this
-// table does not cover at all says so once, at the box level (`box.features_note`), not per row.
+// is null when nothing was captured for this trade (opening_drive/macd_rsi/long_term from 7 Nov
+// 2026 forward; signal_desk from 13 Nov 2026, out of its own signal_desk_decision_features) --
+// never shown as a zero or omitted silently; a strategy no table covers at all says so once,
+// at the box level (`box.features_note`), not per row.
 const FEATURE_LABELS=[["od_move","move"],["od_rsi","RSI"],["od_macd_hist","MACD hist"],
   ["od_ema","EMA"],["od_adx","ADX"],["od_bars","bars"],["od_session_open","session open"],
   ["od_last","last"],["od_close","close"],
@@ -4853,18 +4854,83 @@ const FEATURE_LABELS=[["od_move","move"],["od_rsi","RSI"],["od_macd_hist","MACD 
   ["mr_hist","hist"],["mr_hist_prev","hist prev"],["mr_hist_prev2","hist prev2"],
   ["mr_adx","ADX"],["mr_move_pct","move %"],["mr_move_mult","move x"],
   ["volume","volume"],["open_interest","open interest"]];
+// The free-text reasoning each strategy wrote at the instant it decided (STRATEGY-DATA-MAXIMAL-
+// CAPTURE, 13 Nov 2026): opening_drive's `od_why` (DriveReading.why, which long_term's readout
+// also carries, out of its own order's why_bought['drive']), macd_rsi's `mr_reason`
+// (Decision.reason), and signal_desk's own `why`. It is the richest field
+// captured, so it leads the disclosure as its own labelled line, the LLM Council tab's `llmSub`
+// layout, and is not one more " · " item. Server-authored text: every value goes through esc().
+const FEATURE_WHY_LABELS=[["od_why","why"],["mr_reason","reason"],["why","why"]];
+// signal_desk's ConfidenceReading lists, served already decoded from their stored JSON text
+// (load_signal_desk_decision_features); an empty list draws nothing.
+const FEATURE_LIST_LABELS=[["reasons","reasons"],["blockers","blockers"]];
+// [key, label, as]: `as` picks the formatter -- "s" seconds, "flag" a stored 0/1, "et" an
+// instant drawn in Eastern, "gex" dollars of gamma in $M; no `as` is fmtFeatureValue. A null
+// value is left out, never drawn as a zero (CLAUDE.md section 2), as FEATURE_LABELS already is.
+const FEATURE_GROUPS=[
+  ["reading",[["direction","direction"],["confidence","confidence"],["carried_by","carried by"]]],
+  ["chart",[["chart_rsi","RSI"],["chart_macd_line","MACD"],["chart_macd_signal","MACD signal"],
+    ["chart_macd_histogram","MACD hist"],["chart_momentum","momentum"],
+    ["chart_extension","extension"],["chart_just_crossed","just crossed"],
+    ["chart_bars_used","bars"]]],
+  ["gamma",[["gamma_regime","dealer gamma"],["gamma_flip","flip"],["net_gex","net GEX","gex"]]],
+  ["data",[["od_bar_age_s","bar age","s"],["od_in_window","in window","flag"],
+    ["mr_bar_ts","bar","et"],["mr_closes_at","closes","et"],["mr_age_s","bar age","s"],
+    ["mr_holes","holes"],["mr_in_window","in window","flag"],["mr_slot_ts","slot","et"],
+    ["od_quote_age_s","quote age","s"],["od_underlying_age_s","underlying age","s"],
+    ["quote_age_s","quote age","s"],["underlying_age_s","underlying age","s"]]]];
 function fmtFeatureValue(v){
   if(typeof v!=="number") return esc(String(v));
   if(Number.isInteger(v)) return String(v);
   return Math.abs(v)<10?v.toFixed(3):v.toFixed(2);
 }
+function fmtFeatureAs(v,as){
+  if(as==="s"&&typeof v==="number") return (Math.abs(v)<10?v.toFixed(1):String(Math.round(v)))+" s";
+  if(as==="flag"&&(v===1||v===true)) return "yes";
+  if(as==="flag"&&(v===0||v===false)) return "no";
+  if(as==="gex"&&typeof v==="number") return mm(v);
+  if(as==="et"){
+    const hm=mrHM(v);
+    if(hm!=="—") return hm+" ET";
+  }
+  return fmtFeatureValue(v);
+}
+function featureList(v){
+  const items=typeof v==="string"?[v]:v;
+  return Array.isArray(items)?items.filter(x=>x!=null&&String(x).trim()!=="").map(String):[];
+}
 function featureReadoutHtml(f){
   if(!f) return "";
-  const parts=FEATURE_LABELS.filter(([k])=>f[k]!=null).map(([k,label])=>`${esc(label)} ${fmtFeatureValue(f[k])}`);
-  if(!parts.length) return "";
-  return `<details style="display:inline"><summary class="muted" `
-    +`style="font-size:9.5px;cursor:pointer;display:inline">params</summary>`
-    +`<span class="muted" style="font-size:9.5px"> ${parts.join(" · ")}</span></details>`;
+  const pick=(pairs)=>pairs.filter(([k])=>f[k]!=null)
+    .map(([k,lab,as])=>`${esc(lab)} ${fmtFeatureAs(f[k],as)}`);
+  const parts=pick(FEATURE_LABELS);
+  const texts=FEATURE_WHY_LABELS.filter(([k])=>f[k]!=null&&String(f[k]).trim()!=="");
+  // signal_desk writes `why` as its `reasons` joined with "; " (propose_signal_desk), so a
+  // reasons line equal to a why line already drawn would only repeat it word for word.
+  const shown=texts.map(([k])=>String(f[k]));
+  const lists=FEATURE_LIST_LABELS.map(([k,lab])=>[lab,featureList(f[k])])
+    .filter(([,items])=>items.length&&!shown.includes(items.join("; ")));
+  const groups=FEATURE_GROUPS.map(([heading,pairs])=>[heading,pick(pairs)]).filter(([,bits])=>bits.length);
+  const summaryOpen=`<details style="display:inline"><summary class="muted" `
+    +`style="font-size:9.5px;cursor:pointer;display:inline">`;
+  if(!texts.length&&!lists.length&&!groups.length){
+    // A row with only the numeric params (every row written before 13 Nov 2026) reads exactly
+    // as it always did.
+    if(!parts.length) return "";
+    return summaryOpen+`params</summary>`
+      +`<span class="muted" style="font-size:9.5px"> ${parts.join(" · ")}</span></details>`;
+  }
+  const textHtml=texts.map(([k,lab])=>`<div style="margin-top:3px">`
+    +`<span class="muted">${esc(lab)}:</span> ${esc(f[k])}</div>`).join("");
+  const listHtml=lists.map(([lab,items])=>`<div style="margin-top:3px">`
+    +`<span class="muted">${esc(lab)}:</span> ${esc(items.join("; "))}</div>`).join("");
+  const plainHtml=(parts.length?[["params",parts]]:[]).concat(groups)
+    .map(([heading,bits])=>`<div class="muted" style="margin-top:3px">${esc(heading)}: `
+      +`${bits.join(" · ")}</div>`).join("");
+  const summaryText=texts.length?(parts.length||groups.length||lists.length?"why · params":"why"):"params";
+  return summaryOpen+`${summaryText}</summary>`
+    +`<div style="font-size:10px;margin:2px 0 4px;padding-left:6px;border-left:2px solid var(--line)">`
+    +textHtml+listHtml+plainHtml+`</div></details>`;
 }
 function tradeEntryLine(e){
   if(!e) return "";

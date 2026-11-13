@@ -621,7 +621,11 @@ def test_no_server_authored_string_reaches_innerhtml_unescaped():
                  "state", "evidence_strength", "evidence_confidence", "evidence_reason",
                  "overfit_risk", "overfit_confidence", "overfit_reason",
                  "conflict_check", "conflict_confidence", "conflict_reason",
-                 "magnitude_check", "magnitude_confidence", "magnitude_reason")
+                 "magnitude_check", "magnitude_confidence", "magnitude_reason",
+                 # STRATEGY-DATA-MAXIMAL-CAPTURE (13 Nov 2026): the free text and the words
+                 # each strategy now records at decision time, drawn by featureReadoutHtml.
+                 "od_why", "mr_reason", "carried_by", "chart_momentum",
+                 "chart_extension", "chart_just_crossed", "gamma_regime")
     bad = []
     for line in _without_comments(script_source()).splitlines():
         # `textContent` never parses markup, so a string assigned to it cannot
