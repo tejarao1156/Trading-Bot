@@ -33,6 +33,7 @@ import json
 import logging
 import math
 import sqlite3
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -240,6 +241,7 @@ __all__ = [
     "phantom_close_note",
     "pnl_summary",
     "read_round_trips",
+    "strategy_window_counts",
 ]
 
 
@@ -922,6 +924,58 @@ def _totals(rows: list[RoundTrip]) -> dict:
         "gross": round(sum(t.gross for t in rows), 2),
         "fees": round(sum(t.fees for t in rows), 4),
         "net": round(sum(t.net for t in rows), 2),
+    }
+
+
+def strategy_window_counts(
+        rows: Sequence[Any], *, now: dt.datetime,
+        closed_on: Callable[[Any], dt.date | None],
+        won: Callable[[Any], bool]) -> dict[str, dict[str, int]]:
+    """Win/loss counts for today, this week, and all time, for ONE strategy's
+    own resolved trades -- real round trips (``long_term``, the only strategy
+    that places any) or a shadow strategy's own graded rows (``opening_drive``,
+    ``macd_rsi``, ``signal_desk``), counted the same way regardless of which.
+
+    The Strategies page had a ledger-wide today/week/all-time headline
+    (:func:`pnl_summary`, via ``/api/pnl``) and a shadow-wide one
+    (``/api/shadow_pnl``), and no per-strategy breakdown of either -- this is
+    that breakdown, callable on whichever strategy's own already-filtered row
+    set the caller has in hand (the SAME filter ``_long_term_box``/
+    ``_shadow_strategy_box`` in ``web/api.py`` already apply for their own
+    "potential/open/closed/all" boxes; this is never a second, divergent
+    filter).
+
+    Today and this week are the exact windows :func:`pnl_summary` already
+    uses for its own headline -- the market's own date (CLAUDE.md section 1:
+    never UTC) and the calendar week starting Monday -- so a reader comparing
+    this per-strategy count against either ledger-wide panel is comparing the
+    same "today" and the same "this week".
+
+    **All time applies no date filter at all.** It is a genuinely separate
+    count over every row ``rows`` carries, never the last 30-day slice a
+    strategy's own box on the Strategies page serves under a similar name
+    (``_strategy_boxes_payload``'s ``closed``/``all``) relabelled as "all
+    time" -- that slice is windowed by design (TRADE-HISTORY-WINDOW, 7 Nov
+    2026) and would silently understate a strategy that traded before it.
+
+    ``closed_on``/``won`` are accessors, not an assumed shape, because a real
+    :class:`RoundTrip` and a shadow strategy's own graded row (a plain dict)
+    carry the same two facts under different names and types; this counts
+    either without a second implementation of the day/week arithmetic for
+    one of them.
+    """
+    today = now.astimezone(ET).date()
+    monday = today - dt.timedelta(days=today.weekday())
+
+    def count(rows_in: list) -> dict[str, int]:
+        wins = sum(1 for r in rows_in if won(r))
+        return {"trades": len(rows_in), "wins": wins, "losses": len(rows_in) - wins}
+
+    dated = [(r, closed_on(r)) for r in rows]
+    return {
+        "today": count([r for r, d in dated if d == today]),
+        "week": count([r for r, d in dated if d is not None and d >= monday]),
+        "all_time": count(list(rows)),
     }
 
 

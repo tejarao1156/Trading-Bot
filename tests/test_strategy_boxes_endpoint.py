@@ -448,6 +448,77 @@ def test_a_long_term_trade_reads_its_od_feature_readout_from_its_own_why_bought(
     assert entry["features"]["open_interest"] is None
 
 
+# ------------------------------- per-strategy summary (STRATEGIES-PAGE-SUMMARY, 13 Nov 2026)
+
+
+def test_a_shadow_strategys_summary_splits_today_week_and_all_time(ledger, monkeypatch):
+    """opening_drive gets a win today (Wednesday), a loss earlier this same
+    calendar week (Monday, BASE itself), a win last calendar week, and a much
+    older win that only shows up in all time -- the four windows must not
+    blur together, and all_time must not drop the 35-day-old trade the "all"
+    display list already excludes (TRADE-HISTORY-WINDOW)."""
+    now = BASE + dt.timedelta(days=2, hours=5)         # Wednesday, this same week
+    last_week = BASE - dt.timedelta(days=7)             # Monday, the week before
+    _predict(ledger, at=now - dt.timedelta(hours=2), occ="TSLA261106C00400000",
+             signal="opening_drive", resolution="WIN", pnl=10.0)
+    _predict(ledger, at=BASE, occ="TSLA261106C00410000",      # this week, not today
+             signal="opening_drive", resolution="LOSS", pnl=-5.0)
+    _predict(ledger, at=last_week, occ="TSLA261106C00430000",
+             signal="opening_drive", resolution="WIN", pnl=2.0)
+    _predict(ledger, at=OLD, occ="TSLA261106C00420000",
+             signal="opening_drive", resolution="WIN", pnl=1.0)
+    monkeypatch.setattr(api, "read_round_trips", lambda conn: ([], []))
+    client = TestClient(create_app(DashboardState(conn=ledger)))
+    with freeze_time(now.astimezone(dt.UTC)):
+        body = client.get("/api/strategy_boxes").json()
+    summary = body["shadow"]["opening_drive"]["summary"]
+    assert summary["today"] == {"trades": 1, "wins": 1, "losses": 0}
+    assert summary["week"] == {"trades": 2, "wins": 1, "losses": 1}
+    # all_time counts both the prior-week trade and the 35-day-old trade the
+    # "all" display window (30 days) already excludes -- a real, separate
+    # count, never the windowed one.
+    assert summary["all_time"] == {"trades": 4, "wins": 3, "losses": 1}
+
+
+def test_long_term_summary_is_filtered_by_strategy_the_same_as_its_other_boxes(
+        ledger, monkeypatch):
+    """A long_term win and an opening_drive win on the same day: the summary
+    must count only the one `_long_term_box` itself would show, the exact
+    filter every other key on this box already uses."""
+    now = BASE
+    trips = [
+        _trip(occ="TSLA261120C00400000", strategy="long_term", won=True, opened=now),
+        _trip(occ="TSLA261120C00410000", strategy="opening_drive", won=True, opened=now),
+    ]
+    monkeypatch.setattr(api, "read_round_trips", lambda conn: (trips, []))
+    client = TestClient(create_app(DashboardState(config={"symbol": "TSLA"}, conn=ledger)))
+    with freeze_time((now + dt.timedelta(hours=2)).astimezone(dt.UTC)):
+        body = client.get("/api/strategy_boxes").json()
+    summary = body["paper"]["long_term"]["summary"]
+    assert summary["today"] == {"trades": 1, "wins": 1, "losses": 0}
+    assert summary["all_time"] == {"trades": 1, "wins": 1, "losses": 0}
+
+
+def test_long_term_summarys_all_time_is_not_capped_to_thirty_days(ledger, monkeypatch):
+    trips = [_trip(occ="TSLA261120C00400000", strategy="long_term", won=True, opened=OLD)]
+    monkeypatch.setattr(api, "read_round_trips", lambda conn: (trips, []))
+    client = TestClient(create_app(DashboardState(config={"symbol": "TSLA"}, conn=ledger)))
+    with freeze_time(BASE.astimezone(dt.UTC)):
+        body = client.get("/api/strategy_boxes").json()
+    box = body["paper"]["long_term"]
+    assert box["all"]["wins"] == []                      # the 30-day display window excludes it
+    assert box["summary"]["all_time"] == {"trades": 1, "wins": 1, "losses": 0}
+
+
+def test_long_term_box_summary_is_zeroed_not_missing_with_no_ledger_attached():
+    """`_long_term_box`'s own `state.conn is None` guard: the summary key must
+    still be present and zeroed, never absent (a caller indexing `summary`
+    must not KeyError just because the ledger was never attached)."""
+    box = api._long_term_box(DashboardState(), dt.datetime.now(dt.UTC))
+    zero = {"trades": 0, "wins": 0, "losses": 0}
+    assert box["summary"] == {"today": zero, "week": zero, "all_time": zero}
+
+
 def test_a_long_term_trade_with_no_drive_in_why_bought_shows_a_null_readout(
         ledger, monkeypatch):
     trip = _trip(occ="TSLA261120C00400000", strategy="long_term", won=True)

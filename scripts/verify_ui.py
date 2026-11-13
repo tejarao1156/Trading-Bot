@@ -165,7 +165,7 @@ PANELS = [
     # trading strategies and exit/risk features, read from /api/strategy_status. Never blank:
     # the catalogue always has rows, and an unreadable endpoint draws one row saying so
     # instead of nothing.
-    ("Strategies and features", "stratfeatures", False),
+    ("Feature catalogue", "stratfeatures", False),
     # The Strategies tab's own strategy_space drill-down (sp-head/sp-asof/t-sp/sp-now/
     # sp-rank/sp-boxes/sp-note) was removed 12 Nov 2026 along with strategy_space itself
     # (0/36 sides ever cleared to trade; see docs/LAYER-CLEANUP-PLAN-2026-11-12.md).

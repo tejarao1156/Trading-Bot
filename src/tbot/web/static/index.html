@@ -970,9 +970,14 @@
        trading strategy and exit/risk feature this bot ships and whether it
        is actually live, built and wired but off or record-only, or never
        built -- derived from /api/strategy_status at load time, never a
-       fixed list baked into this file. -->
+       fixed list baked into this file.
+       Named "Feature catalogue", not "Strategies": this is a static
+       built/not-built list with no trade data, and shared the word
+       "Strategies" with the rest of this tab's own strategy panels
+       (DASH-DEDUP, 13 Nov 2026) -- renamed here, display only, to tell the
+       two apart; nothing that reads this panel keys off its heading text. -->
   <section class="s12">
-    <h2>Strategies and features <span class="tag" id="t-stratfeatures"></span></h2>
+    <h2>Feature catalogue <span class="tag" id="t-stratfeatures"></span></h2>
     <div class="muted" style="font-size:10px;margin-bottom:6px">Status is read from the
       running configuration each time this loads. Green is live, orange is built and
       wired but currently off or record-only, grey is never built.</div>
@@ -2753,24 +2758,63 @@ function renderTrades(d, pl){
 // the exact function renderTrades uses for its own "Closed by" column, and
 // the full click-for-why detail stays in that one table, right below this
 // panel on the same tab.
-function renderPaperStats(d, pl){
+// Per-strategy win/loss summary, at the top of the Strategies page
+// (DASH-PER-STRATEGY-SUMMARY, 13 Nov 2026): today, this week and all time,
+// for ONE strategy at a time -- `/api/pnl` only ever gives the whole
+// ledger's own headline and `/api/shadow_pnl` only ever sums every shadow
+// strategy together (`shadowPnlBlockHtml`'s own `windowLine`, above/below),
+// so neither answers "how is opening_drive doing today" on its own. Reads
+// `/api/strategy_boxes`'s own new `summary` key on each box -- no new fetch,
+// no second computation: the same filtered-by-strategy row set that box's
+// own trend/trade lists already read (CLAUDE.md section 7, upstream and
+// downstream in sync). Drawn split across the two tabs exactly as every
+// other strategy panel on this page already is (SHADOW-LLM-PAPER-SPLIT, 6
+// Nov 2026): `long_term`'s own row on Paper Trading, the other three on
+// Shadow/Learning -- never combined into one table that would blur a paper
+// strategy's own money together with shadow-only ones.
+function strategySummaryWindowCellHtml(w){
+  if(!w) return "—";
+  return `${w.wins}W / ${w.losses}L <span class="muted">(${w.trades})</span>`;
+}
+function strategySummaryRowHtml(name,box){
+  const tier=box&&box.tier==="paper"
+    ?'<span class="pos">paper</span>':'<span class="muted">shadow</span>';
+  const s=box&&box.summary;
+  return `<tr><td>${esc(name)}</td><td>${tier}</td>`
+    +`<td>${strategySummaryWindowCellHtml(s&&s.today)}</td>`
+    +`<td>${strategySummaryWindowCellHtml(s&&s.week)}</td>`
+    +`<td>${strategySummaryWindowCellHtml(s&&s.all_time)}</td></tr>`;
+}
+function strategySummaryTableHtml(names,sbx){
+  if(!sbx) return '<div class="muted" style="font-size:10px">/api/strategy_boxes did not answer</div>';
+  if(sbx.available===false) return `<div class="empty">${esc(sbx.note||"strategy boxes unavailable")}</div>`;
+  const rows=names.map(name=>{
+    const box=(sbx.paper&&sbx.paper[name])||(sbx.shadow&&sbx.shadow[name])||null;
+    return strategySummaryRowHtml(name,box);
+  }).join("");
+  return `<div style="margin-bottom:8px"><table><thead><tr><th>Strategy</th><th>Tier</th>`
+    +`<th>Today, W/L</th><th>This week, W/L</th><th>All time, W/L</th></tr></thead>`
+    +`<tbody>${rows}</tbody></table></div>`;
+}
+function renderPaperStats(d, pl, sbx){
+  const summary=strategySummaryTableHtml(["long_term"], sbx);
   const box=$("paper-stats"), tag=$("t-paper-stats"), lb=$("paper-losers");
   if(!box) return;
   if(!d){
-    box.innerHTML='<div class="empty">/api/trades did not answer — nothing here is current</div>';
+    box.innerHTML=summary+'<div class="empty">/api/trades did not answer — nothing here is current</div>';
     if(tag) tag.textContent="no reading";
     if(lb) lb.innerHTML="";
     return;
   }
   if(d.available===false){
-    box.innerHTML=`<div class="empty">${esc(d.note||"trade ledger unavailable")} — not "no trades"</div>`;
+    box.innerHTML=summary+`<div class="empty">${esc(d.note||"trade ledger unavailable")} — not "no trades"</div>`;
     if(tag) tag.textContent="unreadable";
     if(lb) lb.innerHTML="";
     return;
   }
   const rows=(d.trades||[]).filter(t=>t&&!t.artifact);   // held-apart artifacts are not this account's trades
   if(!rows.length){
-    box.innerHTML='<div class="empty">no closed trades yet</div>';
+    box.innerHTML=summary+'<div class="empty">no closed trades yet</div>';
     if(tag) tag.textContent="none closed yet";
     if(lb) lb.innerHTML="";
     return;
@@ -2781,7 +2825,7 @@ function renderPaperStats(d, pl){
   const wins=rows.filter(t=>Number(t.net)>0).length;
   const losers=rows.filter(t=>!(Number(t.net)>0));
   tag && (tag.textContent=`${rows.length} closed round trip${rows.length===1?"":"s"} · click-for-why detail is in the trade table below`);
-  box.innerHTML=`<dl class="kv">`
+  box.innerHTML=summary+`<dl class="kv">`
     +`<dt>Trades</dt><dd>${rows.length}</dd>`
     +`<dt>Won</dt><dd class="pos">${wins}</dd>`
     +`<dt>Lost or flat</dt><dd class="${losers.length?'neg':''}">${losers.length}</dd>`
@@ -2853,9 +2897,10 @@ function shadowPnlBlockHtml(spnl){
     +`<tbody>${rows}</tbody></table></div></div>`;
 }
 
-function renderShadowStats(lr,spnl){
+function renderShadowStats(lr,spnl,sbx){
   const box=$("shadow-stats"), tag=$("t-shadow-stats");
   if(!box) return;
+  const summary=strategySummaryTableHtml(["opening_drive","macd_rsi","signal_desk"], sbx);
   // NOT `pp`: that name is a different `const` in the per-path grading table's own renderer
   // further down (same pattern as the `rs`/`runState` note elsewhere in this file) -- a
   // text-matching test (test_readiness_panel_is_drawn.py) looks for that OTHER declaration by
@@ -2864,7 +2909,7 @@ function renderShadowStats(lr,spnl){
   const perf=(lr&&lr.path_performance)||{};
   const keys=Object.keys(perf);
   if(!keys.length){
-    box.innerHTML='<div class="empty">'
+    box.innerHTML=summary+'<div class="empty">'
       +(lr?"no strategy graded yet":"/api/learning did not answer — nothing here is current")+'</div>'
       +shadowPnlBlockHtml(spnl);
     if(tag) tag.textContent="no reading";
@@ -2884,7 +2929,7 @@ function renderShadowStats(lr,spnl){
       +`<td>${rate==null?"—":pct(rate)}</td><td>${trend}</td></tr>`;
   });
   if(tag) tag.textContent=`${totalN} graded trade${totalN===1?"":"s"} across ${keys.length} strateg${keys.length===1?"y":"ies"}`;
-  box.innerHTML=`<div class="scroll" style="max-height:200px">`
+  box.innerHTML=summary+`<div class="scroll" style="max-height:200px">`
     +`<table><thead><tr><th>Strategy</th><th>Trades</th><th>Win rate</th>`
     +`<th>Trend vs. the 80% promotion bar</th></tr></thead><tbody>`
     +rows.join("")+`</tbody></table></div>`
@@ -4847,9 +4892,13 @@ function tradeListHtml(split,limit){
     +col("Losing",losses.length,losses)+col("Winning",wins.length,wins)+`</div>`;
 }
 function potentialLineHtml(p){
-  if(p==null) return '<span class="muted">nothing read yet</span>';
+  // "no candidate this cycle" -- an honest, normal idle state (nothing this
+  // strategy is currently looking at), never an error: a true endpoint
+  // failure is caught one level up, before this box is even built
+  // (`strategyBoxesHtml`'s own `sbx==null`/`sbx.available===false` checks).
+  if(p==null) return '<span class="muted">no candidate this cycle</span>';
   if(Array.isArray(p)){
-    if(!p.length) return '<span class="muted">nothing read yet</span>';
+    if(!p.length) return '<span class="muted">no candidate this cycle</span>';
     return p.slice(0,3).map(e=>`<div class="muted" style="font-size:10.5px">`
       +esc(e.symbol||e.label||e.tag||e.occ_symbol||JSON.stringify(e).slice(0,60))+`</div>`).join("");
   }
@@ -4899,23 +4948,41 @@ function changesColumnHtml(name,pp){
   return `<div style="max-height:${TRADE_LIST_MAX_HEIGHT};overflow-y:auto">`
     +rows.map(changeRowHtml).join("")+`</div>`;
 }
+// signal_desk's "Potential" would otherwise re-list the exact same desk
+// entries ("Per strategy" box's `box.potential`) the "What it ranked this
+// cycle" section already shows in full, under its own heading -- a literal
+// duplicate, not two different views (DASH-DEDUP, 13 Nov 2026). Every OTHER
+// strategy's "Potential" is its own single carried-by row, a short preview
+// with no fuller version elsewhere, so only signal_desk is special-cased.
+function potentialBlockHtml(name,box){
+  if(name==="signal_desk"){
+    return '<span class="muted">see "What it ranked this cycle" above for '
+      +'the desk\'s full per-signal reads</span>';
+  }
+  return potentialLineHtml(box.potential);
+}
 function strategyBoxHtml(name,box,pp){
   const tierTag=box.tier==="paper"
     ?'<span class="pos">paper</span>':'<span class="muted">shadow</span>';
   const openCount=Array.isArray(box.open)?box.open.length:0;
+  const potentialHtml=potentialBlockHtml(name,box);
   const main=`<div style="font-weight:600">${esc(name)} ${tierTag} `
     +`<span class="muted" style="font-size:10px">last trade `
     +`${box.last_trade_at?etStamp(box.last_trade_at):"none yet"}</span></div>`
     +trendLineHtml(box.trend)
     +(box.features_note?`<div class="muted" style="font-size:9.5px">${esc(box.features_note)}</div>`:"")
-    +`<div style="margin-top:4px"><b>Potential</b> ${potentialLineHtml(box.potential)}</div>`
+    +`<div style="margin-top:4px"><b>Potential</b> ${potentialHtml}</div>`
     +`<div style="margin-top:4px"><b>Open (${openCount})</b> `
     +(openCount?(`<div style="max-height:${TRADE_LIST_MAX_HEIGHT};overflow-y:auto">`
       +box.open.map(o=>`<div class="muted" style="font-size:10.5px">`
       +`${esc(o.occ_symbol)} opened ${etStamp(o.opened_at)} ${featureReadoutHtml(o.features)}</div>`).join("")+`</div>`)
       :'<span class="muted">none</span>')+`</div>`
-    +`<div style="margin-top:4px"><b>Closed (last 30 days)</b> ${tradeListHtml(box.closed)}</div>`
-    +`<div style="margin-top:4px"><b>All trades (last 30 days)</b> ${tradeListHtml(box.all)}</div>`;
+    // "Closed" used to sit beside "All trades" as a near-duplicate: the server
+    // builds "closed" by trimming "all" to its most recent 20 (CLAUDE.md
+    // section 7, upstream/downstream sync) -- one merged list, using the
+    // fuller of the two, reads better than two lists that mostly repeat each
+    // other (DASH-DEDUP, 13 Nov 2026).
+    +`<div style="margin-top:4px"><b>Closed trades (last 30 days)</b> ${tradeListHtml(box.all)}</div>`;
   const changes=`<div><div class="muted" style="font-size:10px;font-weight:600">Changes</div>`
     +changesColumnHtml(name,pp)+`</div>`;
   return `<div class="card" style="border:1px solid var(--line,#333);border-radius:6px;padding:8px;margin-bottom:8px">`
@@ -4927,20 +4994,16 @@ function strategyBoxesHtml(sbx,which,pp){
   if(sbx.available===false) return `<div class="empty">${esc(sbx.note||"strategy boxes unavailable")}</div>`;
   const group=which==="paper"?(sbx.paper||{}):(sbx.shadow||{});
   let html=Object.keys(group).sort().map(name=>strategyBoxHtml(name,group[name],pp)).join("");
-  if(which==="shadow"){
-    const books=sbx.lab_books||{};
-    if(sbx.lab_books_note){
-      html+=`<div class="muted" style="font-size:10px">${esc(sbx.lab_books_note)}</div>`;
-    } else if(Object.keys(books).length){
-      html+=`<div style="margin-top:10px"><b>Strategy Lab books</b></div>`
-        +Object.keys(books).sort().map(bid=>`<div class="card" style="border:1px solid var(--line,#333);`
-          +`border-radius:6px;padding:8px;margin-top:6px">`
-          +`<div style="font-weight:600">${esc(bid)} <span class="muted" style="font-size:10px">`
-          +`last trade ${books[bid].last_trade_at?etStamp(books[bid].last_trade_at):"none yet"}</span></div>`
-          +trendLineHtml(books[bid].trend)
-          +`<div style="margin-top:4px"><b>All trades (last 30 days)</b> ${tradeListHtml(books[bid].all)}</div></div>`)
-          .join("");
-    }
+  // Strategy Lab's own books are NOT re-listed here as a second set of cards:
+  // the "Strategy lab" table (its own section, below) already shows every
+  // book, and now carries each one's own trade history under a "trades"
+  // disclosure -- the two used to show the same books twice (DASH-DEDUP, 13
+  // Nov 2026). `sbx.lab_books`/`lab_books_note` are read there instead; only
+  // an unreadable journal is still worth a word on THIS box list, since that
+  // failure would otherwise be invisible here.
+  if(which==="shadow"&&sbx.lab_books_note){
+    html+=`<div class="muted" style="font-size:10px;margin-top:6px">Strategy Lab: `
+      +`${esc(sbx.lab_books_note)}</div>`;
   }
   return html || '<span class="muted">no strategies to show</span>';
 }
@@ -5402,8 +5465,29 @@ function rejectedBooksHtml(mpb){
     `${esc(r.book_id)} (${esc(r.rejection_reason||"no reason stored")})`).join("; ");
 }
 
-function renderLab(d,mpb){
+// A Strategy Lab book's own trade history, as a <details> disclosure inside
+// its leaderboard row -- the exact native expand/collapse convention this
+// page already uses (#trust-detail, the per-trade "params" readout) -- in
+// place of the second, ungrouped set of cards `strategyBoxesHtml` used to
+// dump these same books into (DASH-DEDUP, 13 Nov 2026). `box` is
+// `/api/strategy_boxes`'s own `lab_books[book_id]`; `null` when that read
+// has not answered yet or named no books, in which case this book's row
+// just carries no disclosure rather than a broken one.
+function labBookDetailHtml(box){
+  if(!box) return "";
+  const all=box.all||{wins:[],losses:[]};
+  if(!(all.wins&&all.wins.length)&&!(all.losses&&all.losses.length)) return "";
+  return `<details style="margin-top:2px"><summary class="muted" `
+    +`style="font-size:9.5px;cursor:pointer">trades`
+    +` <span class="muted">(last trade `
+    +`${box.last_trade_at?etStamp(box.last_trade_at):"none yet"})</span></summary>`
+    +trendLineHtml(box.trend)
+    +`<div style="margin-top:4px"><b>All trades (last 30 days)</b> ${tradeListHtml(all)}</div>`
+    +`</details>`;
+}
+function renderLab(d,mpb,sbx){
   const tb=$("lab"); if(!tb) return;
+  const labBooks=(sbx&&sbx.lab_books)||{};
   const books=(d&&d.books)||null;
   if(!books||!books.length){
     tb.innerHTML='<tr><td colspan="8" class="empty">the lab is not running</td></tr>';
@@ -5462,13 +5546,17 @@ function renderLab(d,mpb){
     // (audit 2026-11-07 section 3.8) -- every book today is "hand".
     const origin=b.origin==="model"
       ? '<span style="color:var(--warn)" title="proposed by a model, validated through tbot.shadow_learning.learning.model_proposed_books">model</span>' : "";
-    return `<tr><td>${b.book}${bar?" "+bar:""}${origin?" "+origin:""}</td><td class="muted">${sig}</td>`
+    return `<tr><td>${b.book}${bar?" "+bar:""}${origin?" "+origin:""}`
+      +labBookDetailHtml(labBooks[b.book])+`</td><td class="muted">${sig}</td>`
       +`<td>${b.trades}</td>`
       +`<td style="color:${col}">${net>=0?"+":""}$${Math.abs(net).toFixed(2)}</td>`
       +`<td>${b.open_positions}</td><td>${money(b.equity||0)}</td>`
       +`<td>${verdict}</td>`
       +`<td class="muted" style="font-size:10px">${esc(b.why||"")}</td></tr>`;
   }).join("");
+  if(sbx&&sbx.lab_books_note){
+    $("labnote").textContent+=` Trade history per book: ${sbx.lab_books_note}.`;
+  }
   const ready=books.filter(b=>b.ready).length;
   $("labgate").textContent = ready>=2
     ? `${ready} books meet the readiness gate.`
@@ -7612,8 +7700,8 @@ function paint(D){
 
   // UI-8 step 1: the two top-of-tab stats panels. Pure reads over data already
   // in hand above -- no new fetch, no new backend.
-  dr("paper","paper-stats",()=>renderPaperStats(tr,pl));
-  dr("shadow","shadow-stats",()=>renderShadowStats(lr,spnl));
+  dr("paper","paper-stats",()=>renderPaperStats(tr,pl,D.sbx));
+  dr("shadow","shadow-stats",()=>renderShadowStats(lr,spnl,D.sbx));
 
   // Every renderer is drawn through `draw`: a panel that throws says so where
   // it failed and lets the rest of the page, and the header, be drawn.
@@ -7644,7 +7732,7 @@ function paint(D){
   dr("paper","macdrsi-rows",()=>renderMacdRsiRows(D.mr),"row");
   dr("paper","features",()=>renderFeatures(ft),"row");
   dr("shadow","stratfeatures",()=>renderStrategyStatus(D.ss),"row");
-  dr("shadow","lab",()=>renderLab(lb,D.mpb),"row"); draw("days",()=>renderPnl(pl),"row");
+  dr("shadow","lab",()=>renderLab(lb,D.mpb,D.sbx),"row"); draw("days",()=>renderPnl(pl),"row");
   dr("llm-council","llm-rows",()=>renderLlmCouncil(D.llm),"row");
   dr("llm-council","dr-rows",()=>renderDailyReview(D.drv),"row");
   dr("data","data-gex",()=>renderDataTab(mk));

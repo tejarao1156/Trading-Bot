@@ -115,7 +115,12 @@ from tbot.storage.ledger_join import (
 )
 from tbot.storage.post_exit_trace import trace_for as post_exit_trace_for
 from tbot.storage.postmortem import read_postmortems
-from tbot.storage.roundtrips import order_details, pnl_summary, read_round_trips
+from tbot.storage.roundtrips import (
+    order_details,
+    pnl_summary,
+    read_round_trips,
+    strategy_window_counts,
+)
 from tbot.storage.trades import fill_residuals, residual_summary
 from tbot.web.api_namespace import add_namespaced_aliases
 from tbot.web.buystate import (
@@ -6059,6 +6064,22 @@ def _within_the_trade_history_window(
     return out
 
 
+def _entry_closed_on(e: dict[str, Any]) -> dt.date | None:
+    """A shadow-strategy trade entry's own closing date, Eastern -- `closed_at`,
+    or `opened_at` when the row has no close (the same closed-or-opened
+    fallback `_within_the_trade_history_window` already uses), or `None` when
+    neither parses. Feeds `strategy_window_counts`, whose `closed_on`
+    accessor needs a `date`, never the raw ISO string this module's own
+    entries carry."""
+    stamp = e.get("closed_at") or e.get("opened_at")
+    if not stamp:
+        return None
+    try:
+        return dt.datetime.fromisoformat(stamp).astimezone(ET).date()
+    except ValueError:
+        return None
+
+
 _TREND_WINDOWS = (("day", 1), ("week", 7), ("two_weeks", 14), ("four_weeks", 28))
 """Window label -> trailing day-count, for the per-strategy win/loss trend
 summary (TRADE-TREND-SUMMARY, 7 Nov 2026). The operator's own words: "last
@@ -6209,6 +6230,11 @@ def _shadow_strategy_box(conn, tags: tuple[str, ...], now: dt.datetime, *,
                                          cycle_at_iso=e["opened_at"], occ_symbol=e["occ_symbol"])
     last_at = graded[0]["closed_at"] or graded[0]["opened_at"] if graded else None
     trend = _trade_count_trend(graded, now)
+    # Today/this week/all-time win-loss counts, read from the FULL, unwindowed
+    # `graded` -- the same list `trend` above reads -- never the 30-day
+    # `recent` slice below (STRATEGIES-PAGE-SUMMARY, 13 Nov 2026).
+    summary = strategy_window_counts(
+        graded, now=now, closed_on=_entry_closed_on, won=lambda e: bool(e["won"]))
     recent = _within_the_trade_history_window(
         graded, now, key="closed_at", fallback_key="opened_at")
     open_entries = [
@@ -6225,6 +6251,7 @@ def _shadow_strategy_box(conn, tags: tuple[str, ...], now: dt.datetime, *,
         "all": _split_wins_losses(recent),
         "last_trade_at": last_at,
         "trend": trend,
+        "summary": summary,
         "features_note": (None if strategy in _SHADOW_FEATURE_FIELDS else
                           "shadow_decision_features does not capture this strategy's raw "
                           "decision-time readings yet"),
@@ -6238,11 +6265,15 @@ def _long_term_box(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
     promoted and must never appear on the Shadow/Learning side; this
     function is only ever called for the Paper Trading box).
     """
+    _zero_window = {"trades": 0, "wins": 0, "losses": 0}
     if state.conn is None:
         return {"potential": None, "open": None,
                 "closed": {"wins": [], "losses": []},
                 "all": {"wins": [], "losses": []}, "last_trade_at": None,
-                "trend": _trade_count_trend([], now), "features_note": None}
+                "trend": _trade_count_trend([], now),
+                "summary": {"today": dict(_zero_window), "week": dict(_zero_window),
+                           "all_time": dict(_zero_window)},
+                "features_note": None}
     read = read_round_trips(state.conn)
     trips = [] if read is None else [
         t for t in read[0] if (t.why_bought or {}).get("strategy") == "long_term"]
@@ -6267,6 +6298,12 @@ def _long_term_box(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
          # it this way -- `None`, not a fabricated readout (CLAUDE.md section 2).
          "features": None}
         for p in open_rows if p.quantity]
+    # Today/this week/all-time win-loss counts, read from the FULL, unwindowed
+    # `trips` -- the same filtered-by-strategy list `trend` above reads --
+    # never the 30-day `recent` slice above (STRATEGIES-PAGE-SUMMARY, 13 Nov
+    # 2026).
+    summary = strategy_window_counts(
+        trips, now=now, closed_on=lambda t: t.closed_on, won=lambda t: t.won)
     return {
         "potential": None,
         "open": open_entries or None,
@@ -6274,6 +6311,7 @@ def _long_term_box(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
         "all": _split_wins_losses(recent),
         "last_trade_at": last_at,
         "trend": trend,
+        "summary": summary,
         "features_note": None,
     }
 
@@ -6326,7 +6364,12 @@ def _strategy_boxes_payload(
     fifth key, `trend` (TRADE-TREND-SUMMARY, 7 Nov 2026): win/loss counts
     for the last day/week/2 weeks/4 weeks, each against the immediately
     prior window of the same length, read from the FULL history (see
-    `_trade_count_trend`). `long_term` is Paper Trading's box alone; every
+    `_trade_count_trend`). A sixth key, `summary` (STRATEGIES-PAGE-SUMMARY,
+    13 Nov 2026): win/loss counts for today, this week (both the market's
+    own calendar day/week, matching `pnl_summary`'s own windows) and all
+    time -- the last read with NO date filter at all, never the 30-day
+    slice `closed`/`all` above serve under a similar name (see
+    `strategy_window_counts`). `long_term` is Paper Trading's box alone; every
     other strategy plus Strategy Lab's books are Shadow/Learning's, and the
     two sides never mix (SHADOW-LLM-PAPER-SPLIT, 6 Nov 2026).
     """
