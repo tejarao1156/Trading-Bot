@@ -154,6 +154,41 @@ class AccountState:
     open_positions: int = 0
     maintenance_excess: float = 0.0
     trades_today: int = 0
+    long_term_trades_today: int = 0
+    """Entries the long-term strategy filled on today's Eastern market date (LONG-TERM, 27 Oct
+    2026). R20's own input, counted separately from :attr:`trades_today` (which Friday-mode
+    capped at 1 for every OTHER proposer): a long-term fill must not consume, or be blocked by,
+    the other proposers' one-trade cap, and vice versa. Defaulted to 0 so every EXISTING
+    ``AccountState`` construction (the lab, every test fixture that does not name it) is
+    unaffected -- additive, like :attr:`trades_today` itself. Producer: ``Engine._account_state``,
+    from ``tbot.paper_trading.storage.long_term_log.LongTermLog.fires_on`` the same way ``trades_today`` reads
+    the book."""
+    long_term_open_cost: float = 0.0
+    """Cost basis of every currently-OPEN long-term lot, summed, in dollars (B3, 28 Oct 2026).
+
+    R21's own input: the operator's "we can have 2,000 dollars at place" (``long_term_capital_
+    dollars``) is an envelope on money the strategy has IN PLACE, not on one order, so a single
+    per-contract field (:attr:`held_cost_by_occ`, keyed on one OCC symbol) cannot answer it --
+    five different $500 contracts are five different keys there, and the dial would have to sum
+    them all itself. This field does that summing once, in the one place account state is already
+    built.
+
+    Read fresh for every candidate exactly as :attr:`long_term_trades_today` already is -- never
+    a count cached at the top of the cycle (CLAUDE.md section 4: "account state is recomputed for
+    every candidate, never once per tick"); a lot that fills mid-cycle is in this sum before the
+    next candidate is judged. Defaulted to 0.0 so every EXISTING ``AccountState`` construction is
+    unaffected -- additive, like :attr:`long_term_trades_today` itself. Producer:
+    ``Engine._account_state``, summing ``Position.cost_basis()`` over every open position
+    ``Engine._is_long_term_lot`` reads as this strategy's own -- the same hook the exit dispatch
+    already uses, so "is this lot long-term" has exactly one answer in the engine, not two that
+    could disagree. ``0.0`` with no hook wired (the strategy off, or a hand-built engine), the
+    same default every other long-term producer falls back to.
+
+    Before this field existed, nothing read ``long_term_capital_dollars`` at all: it was parsed
+    into ``LongTermProfile.capital_dollars`` and never consulted by any rule. A run of five $500
+    long-term lots filled $2,500 of open cost with the dial set to $2,000; only R20's unrelated
+    5-fires-a-day cap, not this dial, stopped a sixth.
+    """
     spent_today: float | None = None
     """Premium paid to open positions on the Eastern market date, in dollars.
 
@@ -203,7 +238,7 @@ class AccountState:
     ``Portfolio.open_positions``, read from the same single list its
     ``maintenance_excess`` and ``open_positions`` come from so the three cannot
     describe different instants. ``LabRunner._account_state``
-    (``tbot/research/lab.py``) and ``ExitReplay.account_state``
+    (``tbot/shadow_learning/research/lab.py``) and ``ExitReplay.account_state``
     (``tbot/research/intraday_exit_replay.py``) do not supply it and so keep the
     old per-order reading; both are research paths that cannot reach a venue.
 

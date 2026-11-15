@@ -1,4 +1,4 @@
-"""The watcher against the REAL core (``tbot.compute.macd_rsi``), not the local fake.
+"""The watcher against the REAL core (``tbot.shadow_learning.compute.macd_rsi``), not the local fake.
 
 The other tests hand the watcher a fake with the core's names. These run the same flow on the
 core's own synthetic tapes (``tests/macd_rsi_support.py``, which searches for a path on which the
@@ -13,10 +13,10 @@ import pytest
 from macd_rsi_support import SIGNAL_DAY, bucket_close, one_minute, signal_tape
 from macd_rsi_watch_support import FakeQuotes
 
-from tbot.compute import macd_rsi as real_core
-from tbot.compute import macd_rsi_watch as mw
 from tbot.data.watch_bars import RequestGate
-from tbot.research.macd_rsi_watcher import MacdRsiWatcher
+from tbot.shadow_learning.compute import macd_rsi as real_core
+from tbot.shadow_learning.compute import macd_rsi_watch as mw
+from tbot.shadow_learning.research.macd_rsi_watcher import MacdRsiWatcher
 from tbot.storage.watch_log import WatchLog
 
 

@@ -149,23 +149,23 @@ def _hiding_rules(html: str, names: list[str]) -> list[str]:
 
 
 def test_the_money_banner_sat_below_the_panels_it_should_lead():
-    """The banner is on screen and leads HOME (UI-3): under <body> after the
-    header, inside the Home pane -- the pane that shows by default -- and the
-    first thing in it, with nothing hiding it. Read off the parsed page, not off
-    where a string sits in the source -- ``hidden`` on the wrapper leaves the
+    """The banner is on screen and leads Paper Trading (UI-3, folded from Home by UI-8 step 1,
+    2026-11-05): under <body> after the header, inside the Paper Trading pane -- the pane that
+    shows by default -- and the first thing in it, with nothing hiding it. Read off the parsed
+    page, not off where a string sits in the source -- ``hidden`` on the wrapper leaves the
     source order untouched.
 
-    The Home pane is the only one the page shows before its script has run
-    (``body:not([data-tab]) #pane-home``); every other pane is ``display:none`` on
+    The Paper Trading pane is the only one the page shows before its script has run
+    (``body:not([data-tab]) #pane-paper``); every other pane is ``display:none`` on
     purpose, so the one class the ancestor check skips is ``pane`` itself, and the
-    rule that makes Home visible by default is asserted instead."""
+    rule that makes Paper Trading visible by default is asserted instead."""
     from tests.test_dashboard_render import INDEX
     html = INDEX.read_text(encoding="utf-8")
     t = _tree(html)
     banner = t.by_id["mcbanner"]
     header = next(n for n in t.order if n["tag"] == "header")
     main = next(n for n in t.order if n["tag"] == "main")
-    home = t.by_id["pane-home"]
+    home = t.by_id["pane-paper"]
     # The banner's chain of ancestors, up to (not including) <body>.
     chain, node = [], banner
     while node["tag"] != "body":
@@ -175,10 +175,10 @@ def test_the_money_banner_sat_below_the_panels_it_should_lead():
     kids = body["children"]
     assert header in kids and top in kids
     assert kids.index(header) < kids.index(top)
-    assert main in chain and home in chain, "the banner is not inside the Home pane"
-    # The first element of the Home pane.
+    assert main in chain and home in chain, "the banner is not inside the Paper Trading pane"
+    # The first element of the Paper Trading pane.
     assert home["children"][0] is chain[chain.index(home) - 1], (
-        "the banner is not the first thing in the Home pane")
+        "the banner is not the first thing in the Paper Trading pane")
     classes: list[str] = []
     for n in chain:
         a = n["attrs"]
@@ -189,11 +189,14 @@ def test_the_money_banner_sat_below_the_panels_it_should_lead():
         classes += [c for c in (a.get("class") or "").split() if c != "pane"]
     assert _hiding_rules(html, classes) == []
     css = re.sub(r"\s+", "", "\n".join(re.findall(r"(?is)<style\b[^>]*>(.*?)</style>", html)))
-    assert "body:not([data-tab])#pane-home" in css and "{display:grid}" in css, (
-        "Home does not show by default")
+    assert "body:not([data-tab])#pane-paper" in css and "{display:grid}" in css, (
+        "Paper Trading does not show by default")
     first = next(n for n in home["children"] if n["tag"] == "section")
-    assert _within(first, "home-today"), "the figures are not the first panel under the banner"
-    assert _within(home, "ddkv") or _within(home, "ddhalt"), "the float left Home"
+    # UI-8 step 1: the top-of-tab stats panel (the operator's own ask, "give the statistics on
+    # what all paper trade[s]") now leads, directly under the banner; today's figures follow it.
+    assert _within(first, "paper-stats"), "the stats panel is not the first panel under the banner"
+    assert _within(home, "home-today"), "the figures left the Paper Trading pane"
+    assert _within(home, "ddkv") or _within(home, "ddhalt"), "the float left Paper Trading"
 
 
 def test_a_stale_money_confidence_looked_current(tmp_path):

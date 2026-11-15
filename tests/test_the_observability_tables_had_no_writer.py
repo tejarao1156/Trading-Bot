@@ -582,8 +582,8 @@ def test_nothing_in_the_trading_path_reads_the_observability_tables():
     than arrived at.
     """
     root = pathlib.Path(app_mod.__file__).parent
-    decision_path = ("engine.py", "risk", "compute", "agents", "broker",
-                     "data", "learning")
+    decision_path = ("engine.py", "risk", "paper_trading/risk", "compute", "shadow_learning/compute", "paper_trading/compute", "agents", "broker",
+                     "data", "learning", "shadow_learning/learning", "paper_trading/learning")
     offenders = []
     for path in root.rglob("*.py"):
         rel = path.relative_to(root)

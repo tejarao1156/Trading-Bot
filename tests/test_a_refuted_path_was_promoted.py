@@ -55,7 +55,7 @@ def _row(conn: sqlite3.Connection, tag: str, status: str, *,
          "2026-10-05T13:30:00+00:00", "2026-10-05T13:30:00+00:00"))
 
 
-def _ready(n_trials: int = 16) -> Readiness:
+def _ready(n_trials: int = 17) -> Readiness:
     return Readiness(
         ready=True, trades=40, trading_days=20, win_rate=0.7, wilson_low=0.6,
         breakeven=0.5, net_after_costs=500.0, net_after_haircut=400.0,
@@ -349,7 +349,8 @@ def test_the_promotion_veto_wrote_to_the_prior_it_reads(tmp_path):
 
 def test_a_prior_veto_lowered_n_trials(tmp_path, monkeypatch):
     """Vetoing paths must not shrink the search that is running: ``n_trials``
-    stays at the width of ALL_PATHS (16). The natural way to apply a veto
+    stays at the width of ALL_PATHS (16, since strategy_space's removal on 12 Nov 2026 --
+    see docs/LAYER-CLEANUP-PLAN-2026-11-12.md). The natural way to apply a veto
     BEFORE evaluating is to judge only the unvetoed paths
     (``paths=ALL_PATHS - vetoes``); that must not narrow the multiple-testing
     bound -- 16 paths ran, so 16 is what the bound pays for."""

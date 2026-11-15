@@ -56,8 +56,14 @@ def test_the_watchnote_degrades_when_an_older_payload_carries_neither_note():
 
 
 def test_the_watchlist_table_actually_has_an_element_the_header_reader_can_rename():
-    assert 'id="th-odds"' in INDEX.read_text(encoding="utf-8"), \
-        "renderWatchlist has no <th> to rename, so oddsHeader's answer is never shown"
+    """UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05) cut the "Potential
+    buys" (watchlist) panel along with the rest of the Market tab's contract-table detail (only
+    "open positions" survives, folded into Paper Trading); its <th id="th-odds"> markup is gone
+    with it. `renderWatchlist`, `oddsHeader` and `watchNote` are left defined -- the call-site
+    checks below still prove the wiring between them is intact, which is what this test is
+    actually named after -- but `renderWatchlist` is no longer called from `paint()`."""
+    assert 'id="th-odds"' not in INDEX.read_text(encoding="utf-8"), \
+        "the cut watchlist panel's <th> should be gone"
     src = script_source()
     # Not a bare substring check: `function oddsHeader(w){` / `function
     # watchNote(w){` each contain their own name once, so that alone would
@@ -70,4 +76,4 @@ def test_the_watchlist_table_actually_has_an_element_the_header_reader_can_renam
     assert fn, "renderWatchlist is gone"
     assert "oddsHeader(w)" in fn.group(0) and "watchNote(w)" in fn.group(0), \
         "the pure readers exist but renderWatchlist itself never calls them"
-    assert "/api/watchlist" in fetched_paths()
+    assert "/api/data/watchlist" in fetched_paths()

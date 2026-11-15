@@ -39,17 +39,18 @@ import tbot.app as app_module
 from tbot.app import _make_proposer, build
 from tbot.compute.freshmark import Mark
 from tbot.compute.marketview import MarketView
-from tbot.compute.opening_drive import STRATEGY as OPENING_DRIVE
-from tbot.compute.opening_drive import select_contract
 from tbot.data.bars import Bar, BarSeries
 from tbot.data.chain import OptionQuote
 from tbot.engine import CycleResult
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import Level
 from tbot.risk.portfolio import Portfolio
+from tbot.shadow_learning.compute.opening_drive import STRATEGY as OPENING_DRIVE
+from tbot.shadow_learning.compute.opening_drive import select_contract
 from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.legacy_cost_gate import LEGACY_COST_GATE
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
+from tests.legacy_friday import LEGACY_FRIDAY
 
 # The first cycle at which the early drive can price: Thursday 3 Sep 2026,
 # 09:31:49 ET, a book ingested at that second.
@@ -76,6 +77,8 @@ def app(tmp_path):
     # the ladder's one hour on 13 Oct 2026, a 130% a day ceiling, which takes a faster contract
     # from the same chain). This file's subject is the WORDING of a refusal, not the ceiling.
     a.config.update(LEGACY_ENTRY_HORIZON)
+    # And at the $250 cap the budget refusals were measured under (FRIDAY-MODE, 19 Oct 2026).
+    a.config.update(LEGACY_FRIDAY)
     yield a
     a.close()
 
@@ -173,7 +176,7 @@ def test_a_pre_bell_book_refusal_carries_the_same_sentence_the_log_carries(
         app, snapshot, fires, caplog):
     """The panel and the INFO log say one thing, so a reader of either is told
     the same cause. The log line is `select_contract`'s own."""
-    with caplog.at_level("INFO", logger="tbot.compute.opening_drive"):
+    with caplog.at_level("INFO", logger="tbot.compute.contract_selection"):
         _, errors = _propose(app, snapshot)
 
     logged = [r.getMessage() for r in caplog.records
@@ -310,7 +313,7 @@ def test_a_refusal_diagnosis_changed_which_contract_it_named(
             continue          # refused later (e.g. above fair value), not here
         assert len(named) == 1, errors
         if expected is None:
-            from tbot.compute.opening_drive import (
+            from tbot.shadow_learning.compute.opening_drive import (
                 drive_budget,
                 read_drive,
             )
@@ -500,8 +503,8 @@ def test_a_refusal_diagnosis_changed_which_contract_it_named_over_many_books(
     the app, so this fails the build when the two drift apart."""
     from types import SimpleNamespace
 
-    from tbot.compute.opening_drive import drive_budget
     from tbot.config import load_config
+    from tbot.shadow_learning.compute.opening_drive import drive_budget
     from tests.test_opening_drive import DAY, _reading
 
     config = load_config({})

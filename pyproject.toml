@@ -49,6 +49,25 @@ dependencies = [
 # fails and the adapter says so by name. The Docker image and CI install the
 # core set and therefore ship with no way to reach a market.
 webull = ["webull-openapi-python-sdk==3.0.0"]
+
+# The Kronos candle-forecasting model (vendored, MIT, see
+# src/tbot/research/kronos_vendor/NOTICE.md), for the record-only KRONOS-SHADOW
+# watcher (src/tbot/research/kronos_watcher.py). Optional for the same reason
+# `webull` is optional above: a host that never runs `pip install '.[kronos]'`
+# cannot import `tbot.compute.kronos_forecast`'s `load_predictor` at all, so
+# the live trading path's own install never gains a multi-hundred-megabyte
+# machine-learning framework it does not use. `kronos_watch_enabled` defaults
+# to False and is pinned off on any prod profile or real-money venue's
+# credentials regardless (see `kronos_watch_allowed`); this extra controls
+# only whether the heavy dependency can be imported, not whether the watcher
+# may run with live weight -- it never has live weight (CLAUDE.md section 3).
+kronos = [
+    "torch>=2.0.0",
+    "einops==0.8.1",
+    "huggingface_hub==0.33.1",
+    "safetensors==0.6.2",
+    "tqdm>=4.60",
+]
 dev = [
     "pytest>=8.2",
     "pytest-asyncio>=0.23",
@@ -89,6 +108,10 @@ markers = [
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+# Vendored, unmodified upstream code (see src/tbot/research/kronos_vendor/NOTICE.md):
+# linting someone else's style, or auto-fixing it, would drift the vendored copy from
+# the exact commit the NOTICE records.
+extend-exclude = ["src/tbot/research/kronos_vendor/model"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]

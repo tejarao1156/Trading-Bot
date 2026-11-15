@@ -14,10 +14,10 @@ import pytest
 
 from tbot.broker.base import Fill, OrderStatus, PlacedOrder
 from tbot.compute.greeks import bs_delta
-from tbot.compute.opening_drive import MIN_DTE
 from tbot.learning import backfill as bf
 from tbot.learning.evidence import MIN_INDEPENDENT, admits
 from tbot.risk.order import Leg, OrderIntent, Side
+from tbot.shadow_learning.compute.opening_drive import MIN_DTE
 from tbot.storage.db import connect, migrate
 from tbot.storage.trades import record_order
 from tests.test_risk_rules import quote

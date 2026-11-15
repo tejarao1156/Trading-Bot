@@ -43,8 +43,8 @@ MINE = {"tbot.compute.premarket": SRC / "compute" / "premarket.py",
         "tbot.learning.premarket": SRC / "learning" / "premarket.py"}
 
 FORBIDDEN_IMPORTS = (
-    "tbot.broker", "tbot.risk", "tbot.engine", "tbot.money",
-    "tbot.compute.decision", "tbot.compute.money_gate", "tbot.compute.signal_desk",
+    "tbot.broker", "tbot.risk", "tbot.paper_trading.risk", "tbot.engine", "tbot.money",
+    "tbot.compute.decision", "tbot.compute.money_gate", "tbot.shadow_learning.compute.signal_desk",
     "tbot.learning.loop", "tbot.learning.calibration", "tbot.learning.promotion",
     "tbot.learning.earned", "tbot.learning.reading_prior",
     "tbot.learning.learned_rate", "tbot.learning.shadow", "tbot.llm", "tbot.agents",
@@ -52,15 +52,28 @@ FORBIDDEN_IMPORTS = (
 ALLOWED_IMPORTERS = {"tbot.app", "tbot.web.api", "scripts/premarket_report.py",
                      *MINE}
 
+# Vendored third-party code kept byte-identical to its upstream source
+# (src/tbot/research/kronos_vendor/NOTICE.md: github.com/shiyu-coder/Kronos,
+# commit 67b630e67f6a18c9e9be918d9b4337c960db1e9a, MIT, sha256-checked). Its
+# own internal relative import (``model/__init__.py``'s ``from .kronos import
+# ...``) is the correct, unmodified upstream style, not a boundary violation
+# this scanner exists to catch -- the file is not edited to satisfy this
+# scanner, which would break the byte-identical-to-upstream guarantee the
+# vendoring depends on.
+VENDORED_DIR = SRC / "research" / "kronos_vendor"
+
 
 def _imports(path: pathlib.Path) -> set[str]:
     """Every module a file imports, including each name of a ``from`` import."""
+    vendored = VENDORED_DIR in path.parents
     found: set[str] = set()
     for node in ast.walk(ast.parse(path.read_text())):
         if isinstance(node, ast.Import):
             found.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
-            assert node.level == 0, f"{path}: relative import"
+            if node.level != 0:
+                assert vendored, f"{path}: relative import"
+                continue
             if node.module:
                 found.add(node.module)
                 found.update(f"{node.module}.{alias.name}" for alias in node.names)
@@ -117,9 +130,9 @@ def test_the_premarket_tag_joined_the_signal_desk_family():
     too."""
     import importlib
 
-    from tbot.compute.signal_desk import LIVE_SIGNALS
     from tbot.learning.reading_prior import k_claims
-    from tbot.research.lab_signals import SIGNALS
+    from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS
+    from tbot.shadow_learning.research.lab_signals import SIGNALS
 
     assert not [n for n in (*SIGNALS, *LIVE_SIGNALS) if "premarket" in n.lower()]
     assert k_claims() == len(LIVE_SIGNALS)
@@ -139,7 +152,7 @@ def test_the_premarket_tag_joined_the_signal_desk_family():
     assert set(LIVE_SIGNALS) <= set(SIGNALS)
 
     # ...and the modules that build the desk do not import the predictor at all.
-    for rel in ("compute/signal_desk.py", "research/lab_signals.py",
+    for rel in ("shadow_learning/compute/signal_desk.py", "shadow_learning/research/lab_signals.py",
                 "learning/reading_prior.py"):
         bad = sorted(name for name in _imports(SRC / rel)
                      for m in MINE if _under(name, m))
@@ -313,7 +326,7 @@ already = [m for m in mine if m in sys.modules]
 assert not already, "a dependency imports the predictor: %s" % already
 
 from tbot.storage import db
-from tbot.research.lab_signals import SIGNALS
+from tbot.shadow_learning.research.lab_signals import SIGNALS
 
 events = []
 CODE = (".py", ".pyc", ".so", ".pyd")

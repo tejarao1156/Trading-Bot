@@ -255,7 +255,7 @@ def test_the_cost_alternatives_panel_recommended_something(tmp_path):
 def test_every_cost_alternatives_figure_the_endpoint_serves_has_a_reader_in_the_page(tmp_path):
     """The sibling of ``test_every_endpoint_the_api_serves_has_a_reader_in_the_page``:
     the endpoint is fetched, and every leaf it serves is read by the renderer."""
-    assert any(u.startswith("/api/cost_alternatives") for u in fetched_paths())
+    assert any(u.startswith("/api/data/cost_alternatives") for u in fetched_paths())
     write(tmp_path, doc())
     body = served(tmp_path)
     src = script_source()
@@ -307,10 +307,16 @@ def test_the_endpoint_never_raises_on_a_hostile_report(tmp_path):
 
 # ------------------------------------------------------------ no control
 def test_the_cost_alternatives_panel_gained_a_control():
+    """UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05) named this panel
+    explicitly, among four, as research scaffolding to cut from the new Shadow/Learning tab
+    (plan section 5). Its markup (id="costalt-sec") is gone, so the mutation check that used to
+    insert a control right before it has no anchor any more; renderCostAlt is left defined
+    (exercised directly by this file's other tests) and is checked for a control itself."""
     html = INDEX.read_text(encoding="utf-8")
     assert violations(html) == []
-    start = html.index('id="costalt-sec"')
-    for tag in ('<button type="button">run</button>', '<form action="/x"></form>',
-                '<select><option>a</option></select>'):
-        assert violations(html[:start] + tag + html[start:]), f"the lock did not see {tag!r}"
+    assert 'id="costalt-sec"' not in html
+    src = script_source()
+    body = re.search(r"function renderCostAlt\(.*?\n\}\n", src, re.S).group(0)
+    for tag in ("<button", "<form", "<input", "<select", "<textarea", "onclick"):
+        assert tag not in body.lower(), tag
     assert cost_alt_missing()["status"] == "not_produced"

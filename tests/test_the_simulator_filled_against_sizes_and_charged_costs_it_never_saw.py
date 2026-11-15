@@ -181,7 +181,7 @@ def test_a_partial_fill_never_fills_more_than_the_order_asked_for():
 def test_every_cost_and_ratio_a_real_caller_passes_is_still_accepted():
     """Requirement zero: the guards refuse nothing production constructs.
 
-    ``app.build`` and ``research.lab`` construct ``SimulatedBroker()`` and
+    ``app.build`` and ``shadow_learning.research.lab`` construct ``SimulatedBroker()`` and
     ``SimulatedBroker(corrected_marks=...)`` with every cost left at its
     default, and the only commission ever configured is finite and >= 0.
     """

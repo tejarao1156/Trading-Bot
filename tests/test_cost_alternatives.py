@@ -33,12 +33,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from tbot.compute.opening_drive import DriveReading, select_contract
 from tbot.config import load_config
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.market_calendar import ET
 from tbot.research import cost_alternatives as ca
 from tbot.research.option_book_replay import BookQuote
+from tbot.shadow_learning.compute.opening_drive import DriveReading, select_contract
 from tbot.storage.option_book import DIR_NAME, SCHEMA
 from tbot.storage.roundtrips import RoundTrip
 from tests.legacy_caps import LEGACY_CAPS
@@ -983,17 +983,33 @@ def test_nothing_in_the_bot_imports_the_cost_alternatives_recorder():
     # dashboard imports nothing from here; it constructs no order path, because
     # this module imports no broker or engine (pinned by the test above).
     readers = {ROOT / "src" / "tbot" / "web" / "api.py"}
+    # Segregation H's URL table names the panel's route, "/api/cost_alternatives", and
+    # nothing else. It may not import the module at all, at the top or lazily.
+    route_table = ROOT / "src" / "tbot" / "web" / "api_namespace.py"
     # The entry-arms shadow (DRIVE-WAIT) is a second read-only research tool and reuses this
     # module's chain view and pricing instead of copying them, which is the point of naming
     # it. It is off the trading path by its own test (nothing under src imports it).
     # The FLIP-A reversal shadow is a third such tool; it prices through this module's chain view
     # and pricing, and tests/test_flip_shadow.py pins that nothing under src imports it.
-    peers = {ROOT / "src" / "tbot" / "research" / "entry_arms.py",
+    # STRATEGY-SPACE's own offline backtest (3 Nov 2026) is a fourth: it reuses this module's
+    # leg/chain/quote construction (``leg_from_book``, ``chain_view``, ``option_quote``) instead of
+    # duplicating it, reads every store read-only, places no order, and nothing under src imports it
+    # either (only scripts/strategy_space_backtest.py does, a read-only CLI).
+    peers = {ROOT / "src" / "tbot" / "shadow_learning" / "research" / "entry_arms.py",
              ROOT / "scripts" / "replay_entry_arms.py",
-             ROOT / "src" / "tbot" / "research" / "flip_shadow.py",
-             ROOT / "scripts" / "replay_flip_shadow.py"}
+             ROOT / "src" / "tbot" / "shadow_learning" / "research" / "flip_shadow.py",
+             ROOT / "scripts" / "replay_flip_shadow.py",
+             ROOT / "src" / "tbot" / "shadow_learning" / "strategy_space" / "backtest.py"}
     for path in (ROOT / "src" / "tbot").rglob("*.py"):
         if path == MODULE or path in peers:
+            continue
+        if path == route_table:
+            text = path.read_text()
+            assert not [ln for ln in text.splitlines() if "cost_alternatives" in ln
+                        and ln.strip().startswith(("import ", "from "))], \
+                "the URL table imports the recorder"
+            assert text.count("cost_alternatives") == text.count('"/api/cost_alternatives"'), \
+                "the URL table names the recorder beyond its route"
             continue
         if path in readers:
             top_level = [ln for ln in path.read_text().splitlines()

@@ -1,6 +1,6 @@
 """The MACD/RSI page's data: one payload per symbol, read from the watcher's files. Read-only.
 
-**Reader of** ``tbot.research.macd_rsi_watcher`` (writer, once per cycle, through
+**Reader of** ``tbot.shadow_learning.research.macd_rsi_watcher`` (writer, once per cycle, through
 ``tbot.storage.watch_log``). Served by ``GET /api/watch_macd_rsi?symbol=SPY`` and drawn by the
 MACD/RSI tab of the dashboard. It reads files and the clock it is handed; it holds no bot object,
 imports no broker and no order type, and writes nothing: the dashboard cannot act on the bot.
@@ -27,7 +27,9 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from tbot.compute.macd_rsi_watch import (
+from tbot.data.watch_bars import PREMARKET_EVERY_S
+from tbot.market_calendar import ET, session_for
+from tbot.shadow_learning.compute.macd_rsi_watch import (
     EVIDENCE_DOC,
     LEARNED_LABEL,
     LEARNED_NAME,
@@ -36,8 +38,6 @@ from tbot.compute.macd_rsi_watch import (
     SHADOW_SYMBOLS,
     WATCHED_SYMBOLS,
 )
-from tbot.data.watch_bars import PREMARKET_EVERY_S
-from tbot.market_calendar import ET, session_for
 from tbot.storage.watch_log import WatchLog, clean_symbol, json_safe
 
 __all__ = [

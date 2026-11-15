@@ -26,7 +26,8 @@ gate sits upstream of the contract choice and touches nothing in it.
 """
 from __future__ import annotations
 
-from tbot.compute.opening_drive import (
+from tbot.config import DEFAULTS
+from tbot.shadow_learning.compute.opening_drive import (
     CHART_GATE_KEY,
     CHART_MODE_KEY,
     DIRECTIONAL_KEY,
@@ -35,7 +36,6 @@ from tbot.compute.opening_drive import (
     ChartInput,
     read_drive,
 )
-from tbot.config import DEFAULTS
 from tests.chart_gate_scenarios import load_golden, outcome, scenarios
 
 NEW_KEYS = ("chart_gate_enabled", "chart_gate_rsi_ceiling", "chart_gate_rsi_floor",

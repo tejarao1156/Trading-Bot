@@ -237,9 +237,17 @@ def test_deny_all_refuses_everything():
 
 
 def test_egress_was_constructed_outside_client_or_decision():
+    """A third site, added for the parameter-tuning council
+    (``llm/council_client.py``): a rotating free-model panel cannot be pinned,
+    so it is not forced through ``admit``, the abstraction built for 1-2
+    hand-reviewed, dated, pinned models -- but it is still a request admitted,
+    sent and settled through the SAME ``Egress``/``LiveGate`` pair, via
+    ``EgressRequest.council``/``Ticket.council`` and
+    ``LiveGate.admit_council_call``, not a second socket."""
     sites = {path for path, _ in _constructions("Egress")}
-    assert sites == {"llm/client.py", "llm/decision.py"}, \
-        f"Egress may only be constructed inside client.py and decision.py: {sorted(sites)}"
+    assert sites == {"llm/client.py", "llm/decision.py", "llm/council_client.py"}, \
+        (f"Egress may only be constructed inside client.py, decision.py and "
+         f"council_client.py: {sorted(sites)}")
 
 
 def test_an_aliased_client_or_egress_construction_was_hidden_from_the_guard(tmp_path):

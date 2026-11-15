@@ -35,11 +35,11 @@ import sqlite3
 from collections.abc import Iterable
 from pathlib import Path
 
-from tbot.compute.opening_drive import ChartVerdict, chart_agreement
 from tbot.config import load_config
 from tbot.data.bar_aggregate import aggregate_bars
 from tbot.data.bars import Bar, BarSeries
 from tbot.market_calendar import ET
+from tbot.shadow_learning.compute.opening_drive import ChartVerdict, chart_agreement
 
 __all__ = ["BOOK_SESSIONS", "Trade", "five_minute_series", "load_minutes", "load_trades", "replay", "verdict_at"]
 

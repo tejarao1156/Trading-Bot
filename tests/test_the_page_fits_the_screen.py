@@ -21,6 +21,7 @@ import re
 
 import pytest
 
+from tests.page_harness import legacy_path
 from tests.test_dashboard_render import INDEX
 from tests.ui7_routes import in_session_routes
 
@@ -40,10 +41,11 @@ def browser():
         b.close()
 
 
-def _open(browser, width, height, routes=None, tab="market"):
-    """Open the page on a tab (UI-3). Market by default: it holds the pair
-    region (open positions beside what the bot is looking at) that every layout
-    test below measures; the other panes are ``display:none`` and have no layout."""
+def _open(browser, width, height, routes=None, tab="paper"):
+    """Open the page on a tab (UI-3). Paper Trading by default: UI-8 step 1 (2026-11-05) folded
+    the pair region's "open positions" half there (the "what it is looking at" half did not
+    survive the fold -- it was the Market tab's contract-table detail, cut); the other pane is
+    ``display:none`` and has no layout."""
     routes = routes if routes is not None else in_session_routes()
     page = browser.new_page(viewport={"width": width, "height": height})
     errors: list[str] = []
@@ -53,7 +55,9 @@ def _open(browser, width, height, routes=None, tab="market"):
 
     def api(route):
         path = re.sub(r"\?.*$", "", route.request.url.split("://", 1)[1].split("/", 1)[1])
-        path = "/" + path
+        # The page reads /api/<bucket>/<name>; the table is keyed by the old path the
+        # API aliases it to (tbot.web.api_namespace), so both answer, as the API does.
+        path = legacy_path("/" + path)
         if path in routes:
             route.fulfill(status=200, content_type="application/json",
                           body=json.dumps(routes[path]))
@@ -73,18 +77,22 @@ def _open(browser, width, height, routes=None, tab="market"):
     return page, errors
 
 
+# UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05) cut the candidates column
+# ("what it is looking at") entirely -- only "open positions" survives, folded into Paper
+# Trading as a single scroll area, not a side-by-side pair of them. This measure, and the test
+# below, used to check the two-column arrangement; both are cut down to the one column that
+# is left. See tests/test_open_positions_and_candidates_side_by_side.py for the markup-level
+# proof that the candidates column and its CSS are gone.
 MEASURE = """() => {
   const r = (sel) => { const e = document.querySelector(sel);
     if (!e) return null; const b = e.getBoundingClientRect();
     return {top: b.top, bottom: b.bottom, left: b.left, right: b.right, height: b.height,
             maxHeight: getComputedStyle(e).maxHeight}; };
-  const cols = document.querySelectorAll('#pair .pair > div');
   const header = document.querySelector('header');
   const tops = new Set([...header.children].filter(c => !c.hidden && c.offsetParent !== null)
     .map(c => Math.round(c.getBoundingClientRect().top)));
   return {
-    col1: cols[0].getBoundingClientRect().toJSON(), col2: cols[1].getBoundingClientRect().toJSON(),
-    pos: r('#positions-scroll'), pot: r('#potential-scroll'),
+    pos: r('#positions-scroll'),
     scrollW: document.documentElement.scrollWidth,
     clientW: document.documentElement.clientWidth,
     innerH: window.innerHeight,
@@ -92,9 +100,8 @@ MEASURE = """() => {
     headerH: header.getBoundingClientRect().height,
     body: document.body.innerText,
     posOverflowY: getComputedStyle(document.querySelector('#positions-scroll')).overflowY,
-    potOverflowX: getComputedStyle(document.querySelector('#potential-scroll')).overflowX,
-    firstColSticky: getComputedStyle(document.querySelector('#potential tr td:first-child')).position,
-    theadSticky: getComputedStyle(document.querySelector('#potential-scroll thead th')).position,
+    firstColSticky: getComputedStyle(document.querySelector('#positions tr td:first-child')).position,
+    theadSticky: getComputedStyle(document.querySelector('#positions-scroll thead th')).position,
     pairTopVar: document.documentElement.style.getPropertyValue('--pair-top'),
   };
 }"""
@@ -106,38 +113,20 @@ def test_the_page_fits_the_screen(browser, width, height):
     m = page.evaluate(MEASURE)
     page.close()
 
-    # (a) side by side from 1100px wide, stacked below it.
-    if width >= 1100:
-        assert abs(m["col1"]["top"] - m["col2"]["top"]) <= 2, (
-            f"the two columns do not start together at {width}: {m['col1']['top']} vs "
-            f"{m['col2']['top']}")
-        assert m["col1"]["right"] <= m["col2"]["left"] + 1, "the columns overlap"
-    else:
-        assert m["col2"]["top"] >= m["col1"]["bottom"] - 1, (
-            f"the columns are not stacked at {width}")
-
-    # (b) the PAGE never scrolls sideways: `minmax(0,1fr)` and `min-width:0`.
+    # (a) the PAGE never scrolls sideways: `minmax(0,1fr)` and `min-width:0`.
     assert m["scrollW"] == m["clientW"], (
         f"the page scrolls sideways at {width}: scrollWidth {m['scrollW']} vs "
         f"clientWidth {m['clientW']}")
 
-    # (c) at the two laptop sizes, with no halt, each scroll area may grow to at
-    # least 260px and the taller one ends inside the window at load.
+    # (b) at the two laptop sizes, with no halt, the scroll area may grow to at
+    # least 260px and ends inside the window at load.
     if (width, height) in ((1440, 900), (1280, 800)):
-        for area in ("pos", "pot"):
-            assert m[area]["maxHeight"].endswith("px")
-            assert float(m[area]["maxHeight"][:-2]) >= 260, (area, m[area])
-        # It ends inside the window whenever the window leaves room for the 260px
-        # floor. (The design measured the float section at 367-382px tall on the
-        # flat live page; with the new float-basis line and this fixture's longer
-        # notes the region starts lower, and at 1280x800 the floor itself reaches
-        # below the fold. The rule under test is the sizing formula, not that.)
-        assert m["pot"]["bottom"] <= max(m["innerH"], m["pot"]["top"] + 260 + 1), (
-            f"the candidates list runs off the bottom of a {height}px window: {m['pot']}")
-        if m["innerH"] - m["pot"]["top"] - 24 >= 260:
-            assert m["pot"]["bottom"] <= m["innerH"]
-    # Each area scrolls INSIDE itself, both ways; headings and first column stay.
-    assert m["posOverflowY"] == "auto" and m["potOverflowX"] == "auto"
+        assert m["pos"]["maxHeight"].endswith("px")
+        assert float(m["pos"]["maxHeight"][:-2]) >= 260, m["pos"]
+        if m["innerH"] - m["pos"]["top"] - 24 >= 260:
+            assert m["pos"]["bottom"] <= m["innerH"]
+    # The area scrolls INSIDE itself; headings and first column stay.
+    assert m["posOverflowY"] == "auto"
     assert m["firstColSticky"] == "sticky" and m["theadSticky"] == "sticky"
 
     # (d) the header is at most two rows at 1440x900 with the in-session fixture,
@@ -159,8 +148,7 @@ def test_the_page_fits_the_screen(browser, width, height):
     assert re.fullmatch(r"\d+px", m["pairTopVar"]), m["pairTopVar"]
 
 
-TABS = ("home", "trades", "graphs", "news", "market", "mwtsla", "mwspy", "mwqqq", "learning",
-        "system")
+TABS = ("paper", "shadow")   # UI-8 step 1 (2026-11-05): twelve tabs down to two
 
 
 def _every_tab(page):
@@ -184,17 +172,25 @@ def test_the_page_says_what_it_should_in_a_real_browser(browser):
     text, headings = _every_tab(page)
     page.close()
     assert not errors, errors
-    # Lower-cased: the panel headings are `text-transform: uppercase`.
-    for phrase in ("Open positions", "What it is looking at", "Prices: option chain of",
+    # Lower-cased: the panel headings are `text-transform: uppercase`. "What it is looking at"
+    # is gone with the candidates column (UI-8 step 1, 2026-11-05). "Refusals it recorded, by
+    # reason" moved inside the trust strip's collapsed-by-default <details> in the same
+    # redesign (finding #12, panel-count minimalism); "Is this trustworthy right now?" is the
+    # always-visible heading that replaces it as the always-visible phrase to check here.
+    for phrase in ("Open positions", "Prices: option chain of",
                    "open positions: 2", "$335 put", "Realised at webull, after fees",
                    "simulated, not counted", "Top picks, graded after the hold",
-                   "What each signal read", "Refusals it recorded, by reason",
+                   "What each signal read", "Is this trustworthy right now",
                    "deliveries 2 Oct unconfirmed", "What is stopping a trade right now"):
         assert phrase.lower() in text, f"{phrase!r} is not on the rendered page"
+    assert "what it is looking at" not in text, "the cut candidates column is still on the page"
     # By HEADING: the words "closed trades" appear legitimately in a note ("36
     # closed trades"), but neither retired panel may still have a title.
     assert "closed trades" not in headings and "why not trading" not in headings
-    assert "every trade" in headings and "refusals it recorded, by reason" in headings
+    # "Refusals it recorded, by reason" sits inside the trust strip's collapsed-by-default
+    # <details> now (same reason as above), so `headings` (filtered to `offsetParent !== null`)
+    # does not see it; "is this trustworthy right now?" is the heading that stands in for it.
+    assert "every trade" in headings and "is this trustworthy right now?" in headings
 
 
 def test_a_stale_chain_reads_red_in_the_caption_and_the_page_still_fits(browser):
@@ -213,54 +209,41 @@ def test_a_stale_chain_reads_red_in_the_caption_and_the_page_still_fits(browser)
     assert m["sw"] == m["cw"]
 
 
-EDGES = """() => {
-  const cols = document.querySelectorAll('#pair .pair > div');
-  const b1 = cols[0].getBoundingClientRect(), b2 = cols[1].getBoundingClientRect();
-  return {top1: b1.top, top2: b2.top, bottom1: b1.bottom, right1: b1.right, left2: b2.left,
-          scrollW: document.documentElement.scrollWidth,
-          clientW: document.documentElement.clientWidth,
-          headerPos: getComputedStyle(document.querySelector('header')).position};
-}"""
+# UI-8 step 1 (2026-11-05) cut the candidates column and the side-by-side pair layout with it
+# (only "open positions" survives, as a single scroll area); the 1100px pair breakpoint this
+# test used to check no longer exists. The header's own sticky breakpoint (900/901px) is
+# unrelated and still stands.
+EDGES = """() => ({
+  scrollW: document.documentElement.scrollWidth,
+  clientW: document.documentElement.clientWidth,
+  headerPos: getComputedStyle(document.querySelector('header')).position})"""
 
 
-@pytest.mark.parametrize("width,side_by_side,sticky", [
-    (700, False, False),      # a narrow window: stacked, header scrolls away
-    (900, False, False),      # the header's last static width (`max-width:900px`)
-    (901, False, True),       # the first width the header sticks again
-    (1099, False, True),      # ONE below the pair breakpoint: still stacked
-    (1100, True, True),       # the design says "1100 px and wider": side by side
-    (1101, True, True),
+@pytest.mark.parametrize("width,sticky", [
+    (700, False),      # a narrow window: header scrolls away
+    (900, False),      # the header's last static width (`max-width:900px`)
+    (901, True),       # the first width the header sticks again
+    (1099, True),
+    (1100, True),
+    (1101, True),
 ])
-def test_the_two_breakpoints_sit_where_the_design_puts_them(
-        browser, width, side_by_side, sticky):
-    """The four sizes above test the extremes; both CSS breakpoints sit BETWEEN
-    them, where an off-by-one (`max-width` is inclusive) or a breakpoint moved
-    from 1100 to 700 changes nothing that was measured."""
+def test_the_header_breakpoint_sits_where_the_design_puts_it(browser, width, sticky):
+    """The six sizes above test the extremes; the header's own CSS breakpoint sits BETWEEN the
+    900/901 pair, where an off-by-one (`max-width` is inclusive) changes nothing that was
+    measured."""
     page, errors = _open(browser, width, 800)
     m = page.evaluate(EDGES)
     page.close()
     assert not errors, errors
-    if side_by_side:
-        assert abs(m["top1"] - m["top2"]) <= 2, (
-            f"the columns are stacked at {width}: {m['top1']} vs {m['top2']}")
-        assert m["right1"] <= m["left2"] + 1
-    else:
-        assert m["top2"] >= m["bottom1"] - 1, f"the columns are side by side at {width}"
     assert m["headerPos"] == ("sticky" if sticky else "static"), (width, m["headerPos"])
     assert m["scrollW"] == m["clientW"], f"the page scrolls sideways at {width}"
 
 
 CELLS = """() => {
-  const legend = document.getElementById('potlegend');
-  const cells = [...document.querySelectorAll(
-      '#potential-scroll tbody tr:not(.why) td, #positions-scroll tbody tr:not(.why) td')];
-  const rows = [...document.querySelectorAll(
-      '#potential-scroll tbody tr:not(.why), #positions-scroll tbody tr:not(.why)')];
+  const cells = [...document.querySelectorAll('#positions-scroll tbody tr:not(.why) td')];
+  const rows = [...document.querySelectorAll('#positions-scroll tbody tr:not(.why)')];
   const num = cells.find(c => /^[+-]?\\$?[0-9.,]+%?$/.test(c.textContent.trim()));
-  return {legendScroll: legend.querySelector('.blegend').scrollWidth,
-          legendClient: legend.querySelector('.blegend').clientWidth,
-          widest: Math.max(...[...legend.querySelectorAll('.blegend span')]
-                    .map(s => s.getBoundingClientRect().width)),
+  return {
           numericWrap: num ? getComputedStyle(num).whiteSpace : null,
           lineHeight: parseFloat(getComputedStyle(cells[0]).lineHeight),
           tallest: Math.max(...rows.map(r => r.getBoundingClientRect().height)),
@@ -269,23 +252,21 @@ CELLS = """() => {
 
 
 @pytest.mark.parametrize("width,height", [(1101, 800), (1280, 800), (390, 844)])
-def test_a_legend_item_and_a_number_do_not_break_the_half_width_panels(
+def test_a_number_does_not_break_the_open_positions_panel(
         browser, width, height):
-    """Two rules that keep a HALF-width column readable, each with a survivor
-    before this test: `.pair .blegend span{white-space:normal}` (without it a
-    legend item wider than the column overflows it: 808px in a 513px legend) and
-    `.stick td{white-space:nowrap}` (without it every numeric cell wraps and the
-    rows grow from 24-46px to 59-93px). Measured, not read off the stylesheet."""
+    """`.stick td{white-space:nowrap}`, with a survivor before this test: without it every
+    numeric cell wraps and the rows grow from 24-46px to 59-93px. Measured, not read off the
+    stylesheet.
+
+    UI-8 step 1 (2026-11-05) cut the candidates column (and with it the half-width legend this
+    test used to also check, `.pair .blegend span{white-space:normal}` -- there is no more
+    half-width column for a legend to overflow); only the numeric-wrap half of the original
+    test still applies, to the one open-positions table that is left."""
     page, errors = _open(browser, width, height)
     m = page.evaluate(CELLS)
     page.close()
     assert not errors, errors
     assert m["rows"] > 0, "premise: the fixture drew rows"
-    # The legend wraps INSIDE its column: nothing in it is wider than the box.
-    assert m["legendScroll"] <= m["legendClient"], (
-        f"the legend overflows its column at {width}: {m['legendScroll']} > "
-        f"{m['legendClient']} (widest item {m['widest']})")
-    assert m["widest"] <= m["legendClient"] + 1
     # A number stays on one line, so no data row is taller than two lines of its
     # own text plus padding. (48.5px at this machine's 17.25px line height; the
     # bound is derived from the measured line height, not from a font.)

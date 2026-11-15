@@ -40,92 +40,83 @@ def _html() -> str:
 
 
 def _sections() -> list[str]:
-    """The sections of the MARKET pane (UI-3): the pair region lives there, first.
-
-    Open positions and what the bot is looking at stay in ONE region, side by
-    side, because the operator asked for exactly that (UI-7); the tabs moved the
-    region to the Market pane, they did not split it. Home carries its own
-    compact current-trades table from the same /api/positions read.
-    """
-    pane = _html().split('<div class="pane" id="pane-market"', 1)[1].split(
-        '<div class="pane" id="pane-learning"', 1)[0]
+    """The sections of the Paper Trading pane (UI-8 step 1, 2026-11-05: the pair region's
+    "open positions" half folded here when the Market tab was cut down to just that; "what it
+    is looking at" did not survive the fold -- see
+    test_what_it_is_looking_at_no_longer_sits_beside_open_positions below)."""
+    pane = _html().split('<div class="pane" id="pane-paper"', 1)[1].split(
+        '<div class="pane" id="pane-shadow"', 1)[0]
     return ["<section" + part for part in pane.split("<section")[1:]]
 
 
-def test_open_positions_and_what_it_is_looking_at_sat_six_thousand_pixels_apart():
+def test_what_it_is_looking_at_no_longer_sits_beside_open_positions():
+    """UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05) cut the Market tab down
+    to just "open positions", folded into Paper Trading (plan section 5: the contract-table
+    detail, including the candidate/potential column this file's tests were named after,
+    "belongs in the weeds, not the main view"). This replaces
+    test_open_positions_and_what_it_is_looking_at_sat_six_thousand_pixels_apart, which asserted
+    the two were in ONE region, side by side -- there is only one of them now."""
     sections = _sections()
     pair = [s for s in sections if 'id="positions"' in s]
     assert len(pair) == 1, "the positions table is drawn in more than one place"
     region = pair[0]
-    assert 'id="potential"' in region, (
-        "open positions and what it is looking at are not in one region")
-    # The first section of the Market pane (UI-3; it was the second section of
-    # the old single page, directly after the float, which now heads Home).
-    assert sections[0] is region, (
-        "the pair region is not the first section of the Market pane")
-    home = _html().split('<div class="pane" id="pane-home"', 1)[1].split(
-        '<div class="pane" id="pane-trades"', 1)[0]
-    assert 'id="ddkv"' in home and 'id="homepos"' in home, (
-        "the float and the current trades are no longer on Home")
-    # Two distinct scroll containers, one per table.
-    for scroll_id, tbody in (("positions-scroll", "positions"),
-                             ("potential-scroll", "potential")):
-        m = re.search(rf'<div class="scroll[^"]*" id="{scroll_id}">(.*?)</div>',
-                      region, re.S)
-        assert m, f"no .scroll container #{scroll_id}"
-        assert f'id="{tbody}"' in m.group(1), (
-            f"#{tbody} does not sit inside #{scroll_id}")
+    assert 'id="potential"' not in region, "the candidates column should be gone"
+    assert 'id="potential"' not in _html(), "the candidates column's markup should be gone entirely"
+    assert 'class="pair"' not in _html(), "the two-column side-by-side wrapper should be gone"
+    # Open positions is one of Paper Trading's own sections, alongside the money-confidence
+    # banner, the new top-of-tab stats panel, today's figures, the two surviving charts, the
+    # float and the trust strip -- all one pane now, so there is no longer a separate "Home" to
+    # check this against.
+    assert region in sections, "the open-positions section is not on Paper Trading"
+    joined = "".join(sections)
+    assert 'id="ddkv"' in joined and 'id="homepos"' in joined, (
+        "the float or the current-trades mini table left Paper Trading")
+    # One scroll container, for the one table that is left.
+    m = re.search(r'<div class="scroll[^"]*" id="positions-scroll">(.*?)</div>', region, re.S)
+    assert m, "no .scroll container #positions-scroll"
+    assert 'id="positions"' in m.group(1), "#positions does not sit inside #positions-scroll"
     css = re.search(r"<style>(.*?)</style>", INDEX.read_text(encoding="utf-8"),
                     re.S).group(1)
     compact = re.sub(r"\s+", "", css)
-    # `minmax(0,1fr)` in BOTH grid rules, never a bare `1fr`: a bare track has
-    # an automatic minimum of its content, and a 697px table pushed the page to
-    # 734px wide at a 390px viewport.
-    assert compact.count("grid-template-columns:minmax(0,1fr)minmax(0,1fr)") == 1
-    # Stacked BELOW 1100 px, so the inclusive query is 1099px (the browser test
-    # measures 1099 stacked and 1100 side by side).
-    assert re.search(r"@media\(max-width:1099px\)\{\.pair\{"
-                     r"grid-template-columns:minmax\(0,1fr\)\}", compact)
-    assert ".pair>div{min-width:0}" in compact
     assert re.search(r"\.scrollthead\s*th\{position:sticky;top:0", compact)
     assert re.search(r"\.stickth:first-child,\.sticktd:first-child\{"
                      r"position:sticky;left:0", compact)
 
 
 def test_a_failed_positions_read_was_drawn_as_no_open_positions(tmp_path):
+    """UI-8 step 1 (2026-11-05) cut the candidates column (`renderPotential` is no longer
+    called from `paint()`; `#potential` is never drawn into any more, by any read), so only the
+    positions half of this test's original premise still applies."""
     routes = {"/api/status": status(), "/api/account": account(),
               "/api/market": market(), "/api/potential": potential([])}
     out = run(tmp_path, routes,
-              "{pos:__els['positions'].innerHTML, tag:__els['t-pos'].textContent,"
-              " pot:__els['potential'].innerHTML}")
+              "{pos:__els['positions'].innerHTML, tag:__els['t-pos'].textContent}")
     assert "did not answer" in out["pos"]
     assert "nothing open" not in out["pos"].lower(), (
         "a failed positions read was drawn as an empty book")
     assert out["tag"] == "no reading"
-    # And the same for a candidates read that did not answer.
-    routes = {"/api/status": status(), "/api/account": account(),
-              "/api/positions": [], "/api/market": market()}
-    out = run(tmp_path, routes,
-              "{pot:__els['potential'].innerHTML, tag:__els['t-pot'].textContent}")
-    assert "did not answer" in out["pot"]
-    assert "nothing is under consideration" not in out["pot"]
-    assert out["tag"] == "no reading"
 
 
-def test_a_positions_failure_did_not_hide_the_candidates_or_the_held_rows(tmp_path):
-    """Counter-case (a): positions fail, candidates answer. The right column
-    renders, and the HELD rows are shown THERE (with the reason), because hiding
-    them from both columns would leave the operator no view of what is held."""
+def test_the_candidates_column_and_its_held_row_exception_are_cut(tmp_path):
+    """UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05) cut the "what it is
+    looking at" (candidates) column entirely -- the contract-table detail the plan (section 5)
+    says "belongs in the weeds, not the main view". This replaces two tests that were about that
+    column's own behaviour (a positions failure not hiding its candidates, and a held contract
+    exception rule the column needed because it duplicated Open positions): `renderPotential`
+    is left defined (it has its own direct unit tests, e.g.
+    test_the_potential_box_states_what_it_did_not_list in test_dashboard_render.py) but
+    `#potential` and `#t-pot` are never written to by a real refresh any more, whatever
+    /api/positions or /api/potential answer."""
     rows = [potential_row("TSLA261002P00335000", state="HELD"),
             potential_row("TSLA261009C00360000", state="WAITING")]
-    routes = {"/api/status": status(), "/api/account": account(),
-              "/api/market": market(),
+    routes = {"/api/status": status(), "/api/account": account(open_positions=1),
+              "/api/market": market(), "/api/positions": [position("TSLA261002P00335000")],
               "/api/potential": potential(rows, counts={"HELD": 1, "WAITING": 1})}
     out = run(tmp_path, routes,
-              "{pos:__els['positions'].innerHTML, pot:__els['potential'].innerHTML}")
-    assert "did not answer" in out["pos"] and "nothing open" not in out["pos"].lower()
-    assert out["pot"].count("<tr") == 2, "the candidate rows were not both drawn"
-    assert "shown here because Open positions did not answer" in out["pot"]
+              "{pot:__els['potential'].innerHTML, tag:__els['t-pot'].textContent,"
+              " pos:__els['positions'].innerHTML}")
+    assert out["pot"] == "" and out["tag"] == "", "nothing should draw into the cut column"
+    assert "bs-HELD" in out["pos"], "the held contract still shows under Open positions"
 
 
 def test_an_empty_book_and_an_unpublished_book_are_different_sentences(tmp_path):
@@ -138,24 +129,6 @@ def test_an_empty_book_and_an_unpublished_book_are_different_sentences(tmp_path)
     assert "Nothing is open right now." in empty
     assert "nothing is published to this page yet" in unpublished
     assert "Nothing is open right now." not in unpublished
-
-
-def test_a_held_contract_was_listed_twice_side_by_side(tmp_path):
-    held = "TSLA261002P00335000"
-    rows = [potential_row(held, state="HELD"),
-            potential_row("TSLA261009C00360000", state="WAITING")]
-    routes = {"/api/status": status(), "/api/account": account(open_positions=1),
-              "/api/market": market(), "/api/positions": [position(held)],
-              "/api/potential": potential(rows, counts={"HELD": 1, "WAITING": 1})}
-    out = run(tmp_path, routes,
-              "{pot:__els['potential'].innerHTML, pos:__els['positions'].innerHTML,"
-              " tag:__els['t-pot'].textContent}")
-    assert out["pot"].count("<tr") == 1, "the held contract is listed on the right too"
-    assert "bs-HELD" not in out["pot"]
-    assert "bs-HELD" in out["pos"], "the held contract is missing from its home"
-    assert "1 held (listed under Open positions)" in out["tag"]
-    # And it is present again when /api/positions did not answer (see the test
-    # above): hiding it is only right while the left column can show it.
 
 
 def test_the_pair_caption_said_current_over_a_seventy_minute_old_book(tmp_path):
@@ -299,9 +272,13 @@ def test_a_mark_age_was_served_and_never_drawn(tmp_path):
     assert "no mark detail served" in html
 
 
-def test_showing_sixty_of_eighty_five_counted_rows_nobody_could_see(tmp_path):
-    """10 rows served of a total of 12, three of them HELD: the tag says how many
-    of the listable nine are actually drawn, and the page asks for the depth."""
+def test_the_depth_request_survives_the_candidates_column_being_cut(tmp_path):
+    """10 rows served of a total of 12, three of them HELD: the tag that used to say how many
+    of the listable nine were actually drawn is gone with the candidates column it labelled
+    (UI-8 step 1, 2026-11-05), but the request itself -- the harness counts by path -- still
+    carries the depth, because `/api/potential` is still fetched unconditionally (other reads
+    do not depend on this one specifically, but the dashboard's own "every route is fetched"
+    guard, test_every_endpoint_the_api_serves_has_a_reader_in_the_page, does)."""
     rows = ([potential_row(f"TSLA2610091{i:02d}", state="HELD") for i in range(3)]
             + [potential_row(f"TSLA2610092{i:02d}", state="WAITING")
                for i in range(7)])
@@ -312,10 +289,9 @@ def test_showing_sixty_of_eighty_five_counted_rows_nobody_could_see(tmp_path):
               "/api/potential": pot}
     out = run(tmp_path, routes,
               "{tag:__els['t-pot'].textContent, seen:Object.keys(__fetches)}")
-    assert "showing 7 of 9" in out["tag"]
-    # The request itself carries the depth (the harness counts by path).
+    assert out["tag"] == "", "nothing should draw into the cut column's tag"
     src = INDEX.read_text(encoding="utf-8")
-    assert 'get("/api/potential?limit=400")' in src
+    assert 'get("/api/data/potential?limit=400")' in src
 
 
 def test_the_webull_trades_table_grew_seven_thousand_pixels_tall():

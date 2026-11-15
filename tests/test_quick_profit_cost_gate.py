@@ -151,8 +151,8 @@ def test_the_lab_was_judged_against_a_quick_profit_it_never_takes(tmp_path):
     one-tick ($5) spreads, so every one is over the $3.00 line and the whole lab stopped opening
     (19 tests of ``test_strategy_lab`` went red). A book exits on its own ``exit_rules()``, which
     carry no tier; its R6 must not read one. The multiple still tracks the desk's."""
-    from tbot.research.lab import StrategyLab
     from tbot.research.trials import TrialRegistry
+    from tbot.shadow_learning.research.lab import StrategyLab
     from tests.test_strategy_lab import NOW
 
     live = load_config({"TBOT_DATA_DIR": str(tmp_path)})

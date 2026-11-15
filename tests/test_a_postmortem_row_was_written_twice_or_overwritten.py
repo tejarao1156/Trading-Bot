@@ -19,9 +19,9 @@ import sqlite3
 
 import pytest
 
-from tbot.compute.opening_drive import read_drive
 from tbot.config import load_config
 from tbot.learning import postmortem as pm
+from tbot.shadow_learning.compute.opening_drive import read_drive
 from tbot.storage import db as dbmod
 from tbot.storage import postmortem as store
 from tbot.storage.db import connect, migrate
@@ -558,18 +558,32 @@ def test_the_schema_file_declares_the_unique_key_the_insert_conflicts_on():
     assert "UNIQUE (trip_key, method_version)" in block
 
 
+ADVISORY_READERS = {pathlib.Path("llm/daily_review_inputs.py")}
+"""`ReviewInputsDoor.closed_trades` (COUNCIL-DISCUSSION, 9 Nov 2026) reads `trade_postmortem`
+to give the daily-review discussion a closed trade's own dollar legs to discuss -- the
+same non-decision guarantee every other advisory reader in this package already has
+(mirrors `tests/test_shadow_decision_features.py`'s own `ADVISORY_READERS`, same file,
+same reasoning): the reading only ever reaches a free-text, logged-only model reply
+(`tbot.llm.daily_review_discussion`), never a settings row or a decision input -- proven
+by `tests/test_daily_review_discussion_cannot_reach_the_live_desk.py`'s AST import-closure
+check rather than by this docstring alone."""
+
+
 # ------------------------------------------------------------ display only
 def test_nothing_in_the_trading_path_reads_the_postmortem():
     """The post-mortem is a description of a closed trade. If an engine, a risk rule,
     the proposer or the learning loop ever reads it, this fails and the change has
-    to be argued for rather than arrived at (the dashboard may; the bot may not)."""
-    trading_path = ("engine.py", "risk", "compute", "agents", "broker", "data", "llm", "learning")
+    to be argued for rather than arrived at (the dashboard may; the bot may not).
+    `ADVISORY_READERS` is the one deliberate, reviewed exception -- update it deliberately
+    when a new one lands, don't let it drift in unreviewed."""
+    trading_path = ("engine.py", "risk", "paper_trading/risk", "compute", "shadow_learning/compute", "paper_trading/compute", "agents", "broker", "data", "llm", "learning", "shadow_learning/learning",
+                    "paper_trading/learning")
     offenders = []
     for path in sorted(SRC.rglob("*.py")):
         rel = path.relative_to(SRC)
         if not str(rel).startswith(trading_path):
             continue
-        if rel == pathlib.Path("learning/postmortem.py"):
+        if rel == pathlib.Path("learning/postmortem.py") or rel in ADVISORY_READERS:
             continue
         text = path.read_text().lower()
         for name in ("trade_postmortem", "postmortem"):
@@ -589,7 +603,8 @@ def test_the_pure_module_imports_no_io():
             imported.add(node.module or "")
     assert not {m for m in imported if m.split(".")[0] in {"sqlite3", "requests", "httpx", "socket",
                                                           "urllib", "pandas", "pyarrow", "os", "pathlib"}}
-    assert not {m for m in imported if m.startswith("tbot.storage") or m.startswith("tbot.broker")}
+    assert not {m for m in imported if m.startswith(("tbot.storage", "tbot.shadow_learning.storage", "tbot.paper_trading.storage"))
+                       or m.startswith("tbot.broker")}
 
 
 def test_the_postmortem_imports_no_order_path():

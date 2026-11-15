@@ -79,15 +79,15 @@ __out={{cls:d.className, html:d.innerHTML, okCls:ok.className}};
     assert "act" in out["okCls"].split(), "an uncapped story lost its styling"
 
 
-def test_the_news_header_says_the_level_is_capping_every_rating(tmp_path):
-    out = _run(tmp_path, f"""
-__responses={{'/api/status':{js(STATUS)}, '/api/news':{{fresh_clusters:1,
-  window_hours:24, filtered_as_old:0, social_count:0, confidence_ceiling:0,
-  unscheduled:[{js(CARD)}], scheduled:[], unknown:[], social:[], upcoming:[]}}}};
-await refresh();
-__out=__els['t-news'].textContent;
-""")
-    assert "capped" in out and "0%" in out
+def test_the_news_header_says_the_level_is_capping_every_rating():
+    """Retired, not deleted blind: this used to prove the "Breaking news" heading
+    (`#t-news`) said when the capability level was capping every story's confidence. UI-8 step
+    1 (dashboard-and-shadow-learning redesign, 2026-11-05) cut the News tab's own markup and
+    its rendering, which was inline code inside the removed `want("news")` block in `paint()`,
+    not a separate function -- there is nothing left on the page to call directly the way
+    ctxCaption/calendarBlock/renderPutCall still can be. `/api/news.confidence_ceiling` is
+    still served; nothing on the page reads it any more."""
+    assert '"t-news"' not in script_source(), "the cut News heading's id should be gone"
 
 
 # ---------------------------------------------------- 22: what prices a fill
@@ -341,17 +341,17 @@ __out=__els['fcastnote'].innerHTML;
     assert "stale" in out.lower()
 
 
-def test_a_chart_read_says_which_bar_it_came_from(tmp_path):
-    out = _run(tmp_path, f"""
-__responses={{'/api/status':{js(STATUS)}, '/api/regime':{{available:true, rsi:50,
-  extension:'neutral', momentum:'flat', macd:0, macd_signal:0, macd_histogram:0,
-  just_crossed:null, bars_used:250, note:'n', last_bar_at:'2026-09-22T19:55:00+00:00',
-  last_bar_age_s:36000, stale:true,
-  effect:{{up:{{factor:1, why:'a'}}, down:{{factor:1, why:'b'}}}}}}}};
-await refresh();
-__out=__els['regime'].innerHTML;
-""")
-    assert "15:55 ET" in out and "10h" in out
+def test_a_chart_read_says_which_bar_it_came_from():
+    """Retired, not deleted blind: this used to prove the Market tab's "Chart read" panel
+    (`#regime`) named the bar its RSI/MACD reading came from. UI-8 step 1
+    (dashboard-and-shadow-learning redesign, 2026-11-05) cut the Market tab's contract-table
+    detail, including this panel; its rendering was inline code inside the removed
+    `want("market")` block in `paint()`, not a separate function -- there is nothing left on
+    the page to call directly. `/api/regime` is still fetched unconditionally (renderBars, the
+    other reader of the same payload, is left defined with its own direct unit tests in
+    test_bars_panel.py); nothing reads `rg.last_bar_at`/`rg.last_bar_age_s` into a panel any
+    more."""
+    assert '"regime"' not in script_source(), "the cut Chart-read panel's id should be gone"
 
 
 # --------------------------------------------------- 40: double escaping
@@ -392,13 +392,15 @@ __out={unknown:sessionChip(null, null).text, open:sessionChip(null, true).text,
 
 # ---------------------------------------------------- 3: an unknown lean
 def test_a_put_call_box_with_no_measured_volume_does_not_lean_even(tmp_path):
-    out = _run(tmp_path, f"""
-__responses={{'/api/status':{js(STATUS)}, '/api/contracts':{{available:true, spot:350,
-  asof:'2026-09-22', limits:{{}}, week:[], forward:[], forward_contracts:[],
-  summary:{{budget:250, this_week:{{calls:0, puts:0, call_volume:0, put_volume:0,
-   put_call_ratio:null, affordable:3, lean:null, volume_unknown:3}},
-   long_term:null}}}}}};
-await refresh();
+    """UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05) cut the Market tab's
+    put/call balance panel along with the rest of its contract-table detail; `renderPutCall`
+    (nested inside `paint()`, as it always was -- the computation lived inline with the rest of
+    the Market-only block it served) is left defined and is called directly here rather than
+    through a `refresh()` that no longer draws into `#pcboxes`."""
+    out = _run(tmp_path, """
+renderPutCall({this_week:{calls:0, puts:0, call_volume:0, put_volume:0,
+   put_call_ratio:null, affordable:3, lean:null, volume_unknown:3},
+   long_term:null, budget:250});
 __out=__els['pcboxes'].innerHTML;
 """)
     assert "even" not in out and "null" not in out

@@ -1,6 +1,6 @@
 """The heartbeat across a restart, and under the dashboard's reader thread.
 
-Two defects in `research/lab_heartbeat`, both reporting-only (no order reads a
+Two defects in `shadow_learning/research/lab_heartbeat`, both reporting-only (no order reads a
 beat row), both measured:
 
 * A graceful stop flushes the open bucket on the key ``{book}|beat|{bucket}``.
@@ -20,8 +20,8 @@ import sys
 import threading
 import time
 
-from tbot.research.lab_heartbeat import BookBeat, Heartbeat, summarise
-from tbot.research.lab_journal import LabJournal
+from tbot.shadow_learning.research.lab_heartbeat import BookBeat, Heartbeat, summarise
+from tbot.shadow_learning.research.lab_journal import LabJournal
 
 T0 = dt.datetime(2026, 9, 8, 14, 30, 5, tzinfo=dt.UTC)       # 10:30:05 ET
 

@@ -31,16 +31,25 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "ARM_SIGNALS",
+    "CONFIDENCE_REFUSAL_RULE",
+    "CONFIDENCE_REFUSAL_SIGNAL",
     "COUNTERFACTUAL_SIGNALS",
     "DEGRADED_JOIN_S",
     "DESK_BLOCKED_MARKERS",
     "DETECTS",
     "HOST_GAP_DETECTS",
     "HOST_GAP_MARKER",
+    "LONG_TERM_FEATURES_TABLE",
+    "LONG_TERM_PREDICTION_TABLE",
+    "LONG_TERM_SIGNAL",
+    "LONG_TERM_SIZING_TABLE",
+    "PREDICTION_TABLES",
     "RICH_LIFTED_SIGNAL",
     "RICH_SKIP_RULE",
+    "SHADOW_PREDICTION_TABLE",
     "DegradedWindow",
     "GradedShadowRecord",
+    "LongTermSplit",
     "PredictionRow",
     "SignalRecord",
     "TimestampRepair",
@@ -56,14 +65,78 @@ __all__ = [
     "has_prediction",
     "load_arm_sessions",
     "load_context",
+    "load_decision_features",
     "load_shadow_predictions",
+    "load_sizing_overlay",
+    "move_long_term_rows",
     "normalise_prediction_timestamps",
     "pending_predictions",
+    "prediction_table_for",
+    "record_resolved_shadow_prediction",
     "record_shadow_candidate",
     "resolve_prediction",
     "rows_by_market_date",
     "unresolved_due_times",
 ]
+
+# ---------------------------------------------------------------- which table a row belongs in
+#
+# SEGREGATION Group E (11 Nov 2026, docs/SEGREGATION-PLAN-2026-11-11.md): `long_term`, the one
+# strategy placing real (paper) orders, keeps its own forward record in its own tables, and the
+# shadow strategies keep theirs in `shadow_prediction` and its siblings -- the operator's ask,
+# "separate tables, no overlap, each side only ever touches its own". Every write and every
+# per-signal read in this module goes through :func:`prediction_table_for`, so there is one place
+# that decides, never a second copy of the rule.
+
+LONG_TERM_SIGNAL = "long_term"
+"""``tbot.paper_trading.compute.long_term.LONG_TERM``, spelled here rather than imported: importing the live
+proposer would put it into the import closure of every shadow-learning module that reads this
+storage, which ``tests/test_shadow_auto_promotion_cannot_reach_long_term.py`` forbids.
+``tests/test_long_term_prediction_readers.py`` holds the two equal."""
+
+SHADOW_PREDICTION_TABLE = "shadow_prediction"
+LONG_TERM_PREDICTION_TABLE = "long_term_prediction"
+PREDICTION_TABLES = (SHADOW_PREDICTION_TABLE, LONG_TERM_PREDICTION_TABLE)
+"""Every table a :class:`PredictionRow` can be read from. A table name reaches SQL text only
+after it has been checked against this tuple."""
+
+LONG_TERM_FEATURES_TABLE = "long_term_decision_features"
+LONG_TERM_SIZING_TABLE = "long_term_sizing_overlay"
+
+_INSERT_INTO: dict[str, str] = {
+    SHADOW_PREDICTION_TABLE: "INSERT INTO shadow_prediction (",
+    LONG_TERM_PREDICTION_TABLE: "INSERT INTO long_term_prediction (",
+}
+"""The head of every row-creating statement into each prediction table, spelled out per table
+rather than formatted from a variable: the writer guard
+(``tests/test_every_table_the_schema_creates_has_a_writer_the_bot_reaches.py``) reads a table's
+writers from literal SQL, and a table name held in a variable reads as no writer at all."""
+
+_SIZING_INSERT_INTO: dict[str, str] = {
+    "shadow_sizing_overlay": "INSERT INTO shadow_sizing_overlay (",
+    LONG_TERM_SIZING_TABLE: "INSERT INTO long_term_sizing_overlay (",
+}
+"""The same, for the two sizing-overlay tables; also the set a sizing write may name."""
+
+
+def prediction_table_for(signal: str | None) -> str:
+    """The one table a prediction of ``signal`` is written to and read from.
+
+    ``long_term`` -> ``long_term_prediction``; every other signal, an unknown one and ``None``
+    included -> ``shadow_prediction``, the table every shadow reader already reads.
+    """
+    return LONG_TERM_PREDICTION_TABLE if signal == LONG_TERM_SIGNAL else SHADOW_PREDICTION_TABLE
+
+
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    """Does the ledger hold this table? ``False`` on any error: a reader opened on a store
+    that has not been migrated onto this build reads what it can, never raises."""
+    try:
+        row = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                           (name,)).fetchone()
+    except sqlite3.Error:
+        return False
+    return row is not None
 
 RICH_LIFTED_SIGNAL = "opening_drive_rich_lifted"
 """The ``signal`` of a counterfactual row: a contract the opening drive WOULD have proposed with
@@ -80,13 +153,30 @@ RICH_SKIP_RULE = "RICH_SKIP"
 ``tbot.risk`` can emit it, so a row carrying it can never be mistaken for a candidate a risk rule
 refused."""
 
+CONFIDENCE_REFUSAL_SIGNAL = "opening_drive_confidence_refused"
+"""The ``signal`` of a counterfactual row: the contract the opening drive would have proposed
+had its ``earned_confidence`` cleared the acting threshold (OPENING-DRIVE-SHADOW-GAP, 9 Nov
+2026). ``_opening_drive_intents`` returns ``[]`` the instant this gate refuses -- before
+``select_contract`` ever runs -- so on a cycle (or, as confirmed live 9 Nov, every cycle for 11
+straight days) where this is the reason nothing was proposed, the forward shadow loop recorded
+nothing at all: `shadow_prediction` and `shadow_decision_features` went dark for a reason that
+was never a data problem, just an unrecorded one. Its own signal name, never ``opening_drive``,
+for the same reason :data:`RICH_LIFTED_SIGNAL` is one: so every per-signal reader of this table
+keeps the real strategy's record apart from this counterfactual by construction."""
+
+CONFIDENCE_REFUSAL_RULE = "CONFIDENCE_BELOW_THRESHOLD"
+"""The ``refusing_rule`` of a :data:`CONFIDENCE_REFUSAL_SIGNAL` row. Not a risk rule's code --
+nothing in ``tbot.risk`` can emit it -- so a row carrying it can never be mistaken for a
+candidate a risk rule refused; it was refused one stage earlier, by the proposer's own
+calibrated confidence, before a risk decision was ever evaluated."""
+
 ARM_SIGNALS = ("opening_drive_arm_N0", "opening_drive_arm_L1", "opening_drive_arm_L2")
 """The ``signal`` of an ARM row (LEARN-RICH-SHADOW 2): the contract the opening drive WOULD have
 taken, on the cycle it first fired in a session, with the cost gate, the spread rule and the
 rich-expiry skip lifted. One row per arm per session per direction. Never ``opening_drive``;
 every reader that must not see them excludes them by these names."""
 
-COUNTERFACTUAL_SIGNALS = (RICH_LIFTED_SIGNAL, *ARM_SIGNALS)
+COUNTERFACTUAL_SIGNALS = (RICH_LIFTED_SIGNAL, *ARM_SIGNALS, CONFIDENCE_REFUSAL_SIGNAL)
 """Every signal that is a counterfactual: written, graded and read apart from the bot's own
 record. A reader of ``shadow_prediction`` that computes a statement about what the bot proposed
 excludes exactly these."""
@@ -130,6 +220,9 @@ class PredictionRow:
     exit_source: str | None
     pnl_dollars: float | None
     pnl_pct: float | None
+    table: str = SHADOW_PREDICTION_TABLE
+    """Which table this row was read from (:data:`PREDICTION_TABLES`). ``id`` numbers each
+    table on its own, so ``(table, id)`` -- never ``id`` alone -- names one row."""
 
     @property
     def outcome_at(self) -> dt.datetime | None:
@@ -153,7 +246,8 @@ def _parse_dt(raw: str | None) -> dt.datetime | None:
         return None
 
 
-def _row_to_prediction(row: sqlite3.Row) -> PredictionRow:
+def _row_to_prediction(row: sqlite3.Row,
+                       table: str = SHADOW_PREDICTION_TABLE) -> PredictionRow:
     return PredictionRow(
         id=int(row["id"]),
         cycle_at=_parse_dt(row["cycle_at"]),
@@ -182,6 +276,7 @@ def _row_to_prediction(row: sqlite3.Row) -> PredictionRow:
         exit_source=row["exit_source"],
         pnl_dollars=row["pnl_dollars"],
         pnl_pct=row["pnl_pct"],
+        table=table,
     )
 
 
@@ -200,7 +295,9 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
                             refusing_rule: str | None, quantity: int,
                             resolve_after: dt.datetime,
                             context: Mapping[str, object] | None = None,
-                            arm_context: Mapping[str, object] | None = None) -> bool:
+                            arm_context: Mapping[str, object] | None = None,
+                            features: Mapping[str, object] | None = None,
+                            sizing_overlay: Mapping[str, object] | None = None) -> bool:
     """Write one ranked candidate. Idempotent on ``(cycle_at, occ_symbol)``.
 
     ``False`` when the key is already held by a DIFFERENT ``signal``: the
@@ -216,6 +313,18 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
     was. A failure to write the context is logged and does NOT cost the
     prediction: the row is the evidence, the context is its annotation.
 
+    ``features`` (RAW-FEATURE-CAPTURE, 7 Nov 2026) is the raw decision-time reading the
+    proposing signal actually computed -- the `od_*`/`mr_*`/`volume`/`open_interest` keys
+    ``_write_decision_features`` reads -- written to the sibling ``shadow_decision_features``
+    the same way ``context`` is: same lock, same condition, same "annotation, not evidence"
+    rule on a write failure.
+
+    ``sizing_overlay`` (VOL-SIZING-OVERLAY, 8 Nov 2026) is the hypothetical volatility-aware
+    quantity for this same candidate -- the ``iv_used``/``vol_aware_quantity``/``basis`` keys
+    ``_write_sizing_overlay`` reads -- written to the sibling ``shadow_sizing_overlay``, same
+    lock, same condition, same annotation rule. It changes no order and no quantity anywhere;
+    it is a measurement recorded beside the real decision, never a substitute for it.
+
     ``arm_context`` (LEARN-RICH-SHADOW 2) marks an ARM row and is the opposite: the session
     slot in ``shadow_arm_session`` -- unique on ``(market_date, signal, right)`` -- is claimed
     FIRST, in the same lock, and a slot already held means the session already has this arm
@@ -228,7 +337,14 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
     themselves (what the candidate looked like) must be free to be rewritten
     by a cleaner replay without ever duplicating the row or disturbing a
     resolution already written by :func:`resolve_prediction`.
+
+    **Which table** (SEGREGATION Group E, 11 Nov 2026): :func:`prediction_table_for` --
+    ``long_term_prediction`` for a ``long_term`` candidate, ``shadow_prediction`` for every
+    other. A ``long_term`` row's ``features`` go to ``long_term_decision_features`` and its
+    ``sizing_overlay`` to ``long_term_sizing_overlay``, never to the shared siblings.
     """
+    table = prediction_table_for(signal)
+    long_term = table == LONG_TERM_PREDICTION_TABLE
     now = utcnow_iso()
     # STORED IN UTC. These columns are compared as TEXT by SQLite, and an ISO
     # string does not sort by instant across offsets: the engine's clock is
@@ -268,8 +384,7 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
                              signal, market_date.isoformat(), right)
                     return False
             cur = conn.execute(
-                """INSERT INTO shadow_prediction
-                     (cycle_at, market_date, rank, occ_symbol, root, right,
+                f"""{_INSERT_INTO[table]}cycle_at, market_date, rank, occ_symbol, root, right,
                       strike, expiry, dte, entry_price, bid, ask, mid, delta,
                       gamma, theta, vega, iv, spot, spot_source, signal,
                       confidence, hold_hours, risk_allowed, refusing_rule,
@@ -290,7 +405,7 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
                      refusing_rule=excluded.refusing_rule,
                      quantity=excluded.quantity,
                      resolve_after=excluded.resolve_after
-                   WHERE shadow_prediction.signal IS excluded.signal""",
+                   WHERE {table}.signal IS excluded.signal""",
                 (cycle_at.isoformat(), market_date.isoformat(), rank,
                  occ_symbol, root, right, strike, expiry.isoformat(), dte,
                  entry_price, bid, ask, mid, delta, gamma, theta, vega, iv,
@@ -318,6 +433,17 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
                 _write_context(conn, cycle_at=cycle_at, occ_symbol=occ_symbol,
                                signal=signal, market_date=market_date,
                                context=context, now=now)
+            if features is not None:
+                writer = (_write_long_term_decision_features if long_term
+                          else _write_decision_features)
+                writer(conn, cycle_at=cycle_at, occ_symbol=occ_symbol, signal=signal,
+                       market_date=market_date, features=features, now=now)
+            if sizing_overlay is not None:
+                _write_sizing_overlay(conn, cycle_at=cycle_at, occ_symbol=occ_symbol,
+                                      signal=signal, market_date=market_date,
+                                      overlay=sizing_overlay, now=now,
+                                      table=(LONG_TERM_SIZING_TABLE if long_term
+                                             else "shadow_sizing_overlay"))
         return True
     except sqlite3.Error as exc:
         log.warning("shadow prediction not recorded: %s", exc)
@@ -434,6 +560,21 @@ def _number(raw: object) -> float | None:
     return value if value == value and value not in (float("inf"), float("-inf")) else None
 
 
+def _text(raw: object) -> str | None:
+    """A string, verbatim, or ``None``. Unknown is not an empty string, and a bool or a number
+    stored under a text key is not something this column promises to stringify."""
+    return raw if isinstance(raw, str) else None
+
+
+def _flag(raw: object) -> int | None:
+    """``1``/``0`` for a real ``bool``, or ``None``. Unknown is not ``False`` -- SQLite has no
+    boolean type, so this is the same INTEGER-as-flag convention this schema already uses
+    elsewhere (OD-MAXIMAL-CAPTURE, 13 Nov 2026: ``od_in_window``)."""
+    if isinstance(raw, bool):
+        return 1 if raw else 0
+    return None
+
+
 def _write_context(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
                    occ_symbol: str, signal: str | None, market_date: dt.date,
                    context: Mapping[str, object], now: str) -> None:
@@ -468,6 +609,194 @@ def _write_context(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
                     occ_symbol, exc)
 
 
+_FEATURE_COLUMNS = (
+    "od_move", "od_session_open", "od_last", "od_why", "od_bar_age_s", "od_in_window",
+    "od_quote_age_s", "od_underlying_age_s", "od_macd_hist", "od_ema", "od_rsi",
+    "od_close", "od_bars", "od_adx",
+    "mr_rsi", "mr_rsi_prev", "mr_macd", "mr_signal", "mr_hist", "mr_hist_prev",
+    "mr_hist_prev2", "mr_adx", "mr_move_pct", "mr_move_mult",
+    "mr_reason", "mr_bar_ts", "mr_closes_at", "mr_age_s", "mr_holes", "mr_in_window",
+    "mr_slot_ts",
+    "ss_strength", "ss_bound", "ss_mean", "ss_sd", "ss_n", "ss_score",
+    "volume", "open_interest",
+)
+"""The ``shadow_decision_features`` columns :func:`_write_decision_features` writes, in the
+exact order its ``INSERT`` lists them. One tuple, read by both the statement and the test, so
+a column added to the schema and forgotten here fails loudly instead of silently staying NULL."""
+
+_FEATURE_COERCE: Mapping[str, object] = {
+    "od_why": _text,
+    "od_in_window": _flag,
+    "mr_reason": _text,
+    "mr_bar_ts": _text,
+    "mr_closes_at": _text,
+    "mr_in_window": _flag,
+    "mr_slot_ts": _text,
+}
+"""Per-column coercion for :data:`_FEATURE_COLUMNS`, overriding the numeric default.
+
+Every column here was ``REAL``/``INTEGER`` read through :func:`_number` until OD-MAXIMAL-
+CAPTURE (13 Nov 2026) added ``od_why`` (free text, :func:`DriveReading.why`) and
+``od_in_window`` (a real ``bool``, :func:`DriveReading.in_window`) -- neither is a number, and
+running either through :func:`_number` would silently write NULL for every row, which is
+exactly the kind of "computed and discarded at the write site" this table exists to stop.
+``od_bar_age_s``/``od_quote_age_s``/``od_underlying_age_s`` are ordinary REAL columns and need
+no entry here; they fall through to :func:`_number` like every column before them.
+
+``mr_reason``/``mr_bar_ts``/``mr_closes_at``/``mr_slot_ts`` (MR-MAXIMAL-CAPTURE, 13 Nov 2026)
+are the same shape of problem for ``macd_rsi``: ``mr_reason`` is ``Decision.reason`` (free
+text), ``mr_bar_ts``/``mr_closes_at``/``mr_slot_ts`` are ISO timestamps stored as text (this
+table has no native datetime type, matching every other ``_ts`` column in this schema).
+``mr_in_window`` is a real ``bool`` (:func:`Decision.in_window`), coerced the same way
+``od_in_window`` is. ``mr_age_s``/``mr_holes`` are ordinary REAL/INTEGER columns and need no
+entry here, same as their ``od_`` counterparts."""
+
+
+def _write_decision_features(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
+                             occ_symbol: str, signal: str | None, market_date: dt.date,
+                             features: Mapping[str, object], now: str) -> None:
+    """Annotate the prediction just written with its raw decision-time reading.
+
+    RAW-FEATURE-CAPTURE, 7 Nov 2026. Never raises; called under the write lock, the same
+    pattern as :func:`_write_context`. ``od_bars`` is the one column that is a count, not a
+    reading -- read through :func:`_number` anyway, same as every other numeric column here,
+    since a non-finite float is as much "nobody computed this" as a non-numeric value is.
+    ``od_why``/``od_in_window`` are not numeric and are coerced through
+    :data:`_FEATURE_COERCE` instead (OD-MAXIMAL-CAPTURE, 13 Nov 2026).
+    """
+    try:
+        placeholders = ",".join("?" for _ in _FEATURE_COLUMNS)
+        assignments = ",".join(f"{c}=excluded.{c}" for c in _FEATURE_COLUMNS)
+        conn.execute(
+            f"""INSERT INTO shadow_decision_features
+                 (cycle_at, occ_symbol, signal, market_date, {",".join(_FEATURE_COLUMNS)},
+                  recorded_at)
+               VALUES (?,?,?,?,{placeholders},?)
+               ON CONFLICT(cycle_at, occ_symbol) DO UPDATE SET
+                 {assignments}
+               WHERE shadow_decision_features.signal IS excluded.signal""",
+            (cycle_at.isoformat(), occ_symbol, signal or "", market_date.isoformat(),
+             *(_FEATURE_COERCE.get(c, _number)(features.get(c)) for c in _FEATURE_COLUMNS),
+             now),
+        )
+    except sqlite3.Error as exc:
+        log.warning("shadow decision features for %s not recorded: %s", occ_symbol, exc)
+
+
+_LONG_TERM_FEATURE_COLUMNS = (
+    ("dte", "lt_dte"), ("target_dte", "lt_target_dte"), ("delta", "lt_delta"),
+    ("cost", "lt_cost"), ("spread_fraction", "lt_spread_fraction"),
+    ("fires_today", "lt_fires_today"), ("fires_cap", "lt_fires_cap"),
+    ("volume", "volume"), ("open_interest", "open_interest"),
+    ("quote_age_s", "lt_quote_age_s"), ("underlying_age_s", "lt_underlying_age_s"),
+)
+"""``(column, features key)`` for every NUMERIC ``long_term_decision_features`` column, in the
+order :func:`_write_long_term_decision_features` lists them. ``direction`` and ``why`` are text
+and written beside them. The keys are the ``lt_*`` names ``tbot.learning.shadow.decision_features``
+emits -- prefixed there because that one flat dict serves every strategy -- and the columns drop
+the prefix, because this table is ``long_term``'s alone.
+
+``quote_age_s``/``underlying_age_s`` (STRATEGY-DATA-MAXIMAL-CAPTURE, 13 Nov 2026) are the same
+values already written to the picked candidate's own ``OrderIntent.quote_age_s``/
+``underlying_age_s`` in ``app._long_term_intents`` -- surfaced here, never recomputed."""
+
+
+def _write_long_term_decision_features(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
+                                       occ_symbol: str, signal: str | None,
+                                       market_date: dt.date, features: Mapping[str, object],
+                                       now: str) -> None:
+    """Annotate a ``long_term`` prediction with its own decision-time reading.
+
+    SEGREGATION Group E (11 Nov 2026): the ``long_term`` twin of :func:`_write_decision_features`,
+    same contract -- never raises, called under the write lock, only after the prediction itself
+    was written, a non-finite or non-numeric value stored NULL (unknown is not zero). The
+    ``direction`` and ``why`` are stored only when they are text; anything else is NULL, never
+    coerced. ``why`` (STRATEGY-DATA-MAXIMAL-CAPTURE, 13 Nov 2026) is
+    ``LongTermDirection.why`` -- the reasoning sentence ``read_direction`` already computes every
+    cycle, surfaced here, never derived anew.
+    """
+    direction = features.get("lt_direction")
+    why = features.get("lt_why")
+    try:
+        columns = ",".join(c for c, _ in _LONG_TERM_FEATURE_COLUMNS)
+        placeholders = ",".join("?" for _ in _LONG_TERM_FEATURE_COLUMNS)
+        assignments = ",".join(f"{c}=excluded.{c}" for c, _ in _LONG_TERM_FEATURE_COLUMNS)
+        conn.execute(
+            f"""INSERT INTO long_term_decision_features
+                 (cycle_at, occ_symbol, signal, market_date, direction, why, {columns},
+                  recorded_at)
+               VALUES (?,?,?,?,?,?,{placeholders},?)
+               ON CONFLICT(cycle_at, occ_symbol) DO UPDATE SET
+                 direction=excluded.direction, why=excluded.why, {assignments}
+               WHERE long_term_decision_features.signal IS excluded.signal""",
+            (cycle_at.isoformat(), occ_symbol, signal or "", market_date.isoformat(),
+             direction if isinstance(direction, str) and direction else None,
+             why if isinstance(why, str) and why else None,
+             *(_number(features.get(key)) for _, key in _LONG_TERM_FEATURE_COLUMNS), now),
+        )
+    except sqlite3.Error as exc:
+        log.warning("long_term decision features for %s not recorded: %s", occ_symbol, exc)
+
+
+_SIZING_COLUMNS = ("iv_used", "vol_aware_quantity")
+"""The numeric ``shadow_sizing_overlay`` columns :func:`_write_sizing_overlay` writes beside
+``basis`` (text, written separately since :func:`_number` would reject it)."""
+
+
+def _write_sizing_overlay(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
+                          occ_symbol: str, signal: str | None, market_date: dt.date,
+                          overlay: Mapping[str, object], now: str,
+                          table: str = "shadow_sizing_overlay") -> None:
+    """Annotate the prediction just written with its hypothetical volatility-aware size.
+
+    VOL-SIZING-OVERLAY, 8 Nov 2026. Never raises; called under the write lock, the same pattern
+    as :func:`_write_decision_features`. Changes no order and no quantity -- this writes a
+    measurement beside the real decision, never a value anything downstream acts on.
+    ``table`` is ``long_term_sizing_overlay`` for a ``long_term`` prediction (SEGREGATION
+    Group E), ``shadow_sizing_overlay`` for every other.
+    """
+    if table not in _SIZING_INSERT_INTO:
+        log.warning("shadow sizing overlay for %s not recorded: %r is not a sizing table",
+                    occ_symbol, table)
+        return
+    try:
+        conn.execute(
+            f"""{_SIZING_INSERT_INTO[table]}cycle_at, occ_symbol, signal, market_date, iv_used,
+                  vol_aware_quantity, basis, recorded_at)
+               VALUES (?,?,?,?,?,?,?,?)
+               ON CONFLICT(cycle_at, occ_symbol) DO UPDATE SET
+                 iv_used=excluded.iv_used, vol_aware_quantity=excluded.vol_aware_quantity,
+                 basis=excluded.basis
+               WHERE {table}.signal IS excluded.signal""",
+            (cycle_at.isoformat(), occ_symbol, signal or "", market_date.isoformat(),
+             _number(overlay.get("iv_used")), _number(overlay.get("vol_aware_quantity")),
+             str(overlay.get("basis") or ""), now),
+        )
+    except sqlite3.Error as exc:
+        log.warning("shadow sizing overlay for %s not recorded: %s", occ_symbol, exc)
+
+
+def load_sizing_overlay(conn: sqlite3.Connection,
+                        signal: str | None = None) -> dict[tuple[str, str], dict]:
+    """``{(cycle_at, occ_symbol): overlay}`` for the rows ``shadow_sizing_overlay`` holds.
+
+    DISPLAY/ANALYSIS READ -- never feeds a decision. ``{}``, not an error, on a ledger without
+    this table yet, same as :func:`load_decision_features`.
+    """
+    sql = ("SELECT cycle_at, occ_symbol, signal, market_date, iv_used, vol_aware_quantity, "
+           "basis FROM shadow_sizing_overlay")
+    params: tuple = ()
+    if signal is not None:
+        sql += " WHERE signal = ?"
+        params = (signal,)
+    try:
+        rows = conn.execute(sql, params).fetchall()
+    except sqlite3.Error:
+        return {}
+    return {(r[0], r[1]): {"signal": r[2], "market_date": r[3], "iv_used": r[4],
+                           "vol_aware_quantity": r[5], "basis": r[6]} for r in rows}
+
+
 def candidate_columns(q, asof: dt.date) -> dict[str, object]:
     """The contract-describing arguments of :func:`record_shadow_candidate` for one quote.
 
@@ -499,8 +828,8 @@ def has_prediction(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
         return False
     try:
         row = conn.execute(
-            "SELECT 1 FROM shadow_prediction WHERE cycle_at = ? AND occ_symbol = ? "
-            "AND signal IS ?",
+            f"SELECT 1 FROM {prediction_table_for(signal)} WHERE cycle_at = ? "
+            "AND occ_symbol = ? AND signal IS ?",
             (cycle_at.astimezone(dt.UTC).isoformat(), occ_symbol, signal)).fetchone()
     except sqlite3.Error:
         return False
@@ -516,7 +845,8 @@ def count_signal_rows(conn: sqlite3.Connection, signal: str,
     """
     try:
         row = conn.execute(
-            "SELECT count(*) FROM shadow_prediction WHERE signal = ? AND market_date = ?",
+            f"SELECT count(*) FROM {prediction_table_for(signal)} "
+            "WHERE signal = ? AND market_date = ?",
             (signal, market_date.isoformat())).fetchone()
     except sqlite3.Error:
         return None
@@ -528,8 +858,8 @@ def rows_by_market_date(conn: sqlite3.Connection,
     """``{market_date: rows}`` for one signal, oldest first. ``{}`` when unreadable."""
     try:
         rows = conn.execute(
-            "SELECT market_date, count(*) FROM shadow_prediction WHERE signal = ? "
-            "GROUP BY market_date ORDER BY market_date", (signal,)).fetchall()
+            f"SELECT market_date, count(*) FROM {prediction_table_for(signal)} "
+            "WHERE signal = ? GROUP BY market_date ORDER BY market_date", (signal,)).fetchall()
     except sqlite3.Error:
         return {}
     return {str(r[0]): int(r[1]) for r in rows}
@@ -555,6 +885,35 @@ def load_context(conn: sqlite3.Connection,
     return {(r[0], r[1]): {"signal": r[2], "market_date": r[3], "rich_premium": r[4],
                            "rich_band": r[5], "richness": r[6], "limit_basis": r[7],
                            "limit_shift": r[8]} for r in rows}
+
+
+def load_decision_features(conn: sqlite3.Connection,
+                           signal: str | None = None) -> dict[tuple[str, str], dict]:
+    """``{(cycle_at, occ_symbol): features}`` for the rows ``shadow_decision_features`` holds.
+
+    DISPLAY READ, added for the per-trade parameter readout in ``/api/strategy_boxes``
+    (RAW-FEATURE-CAPTURE-DISPLAY, 8 Nov 2026) -- this never feeds a decision; it only lets the
+    dashboard show what a trade's own ``opening_drive``/``macd_rsi``/``long_term`` reading was.
+    Every value is returned exactly as stored, ``None`` where the column is ``NULL`` (unknown is
+    not zero); the caller decides which subset of columns to show for a given signal.
+
+    ``{}`` -- not an error -- on a ledger that has no such table yet, same as :func:`load_context`.
+    """
+    sql = (f"SELECT cycle_at, occ_symbol, signal, market_date, {','.join(_FEATURE_COLUMNS)} "
+           f"FROM shadow_decision_features")
+    params: tuple = ()
+    if signal is not None:
+        sql += " WHERE signal = ?"
+        params = (signal,)
+    try:
+        rows = conn.execute(sql, params).fetchall()
+    except sqlite3.Error:
+        return {}
+    out: dict[tuple[str, str], dict] = {}
+    for r in rows:
+        values = {col: r[4 + i] for i, col in enumerate(_FEATURE_COLUMNS)}
+        out[(r[0], r[1])] = {"signal": r[2], "market_date": r[3], **values}
+    return out
 
 
 def pending_predictions(conn: sqlite3.Connection, now: dt.datetime,
@@ -584,13 +943,23 @@ def pending_predictions(conn: sqlite3.Connection, now: dt.datetime,
     returns is bounded by the hold window -- a double handful of rows a
     session, and 0 on the live store right now -- so ordering and the limit are
     applied here, where they can be applied to instants.
+
+    Read from EVERY table in :data:`PREDICTION_TABLES` (SEGREGATION Group E, 11 Nov 2026), so
+    ``long_term``'s own predictions are graded by the same resolver as before; each row says
+    which table it came from (:attr:`PredictionRow.table`), and :func:`resolve_prediction`
+    writes the verdict back there. A table this ledger does not have yet is skipped.
     """
     if now.tzinfo is None:
         raise ValueError("timestamp must be timezone-aware")
     cutoff = now.astimezone(dt.UTC)
-    due: list[tuple[dt.datetime, sqlite3.Row]] = []
-    for row in conn.execute(
-            "SELECT * FROM shadow_prediction WHERE resolved = 0").fetchall():
+    due: list[tuple[dt.datetime, sqlite3.Row, str]] = []
+    unresolved: list[tuple[sqlite3.Row, str]] = []
+    for table in PREDICTION_TABLES:
+        if table != SHADOW_PREDICTION_TABLE and not _has_table(conn, table):
+            continue
+        unresolved.extend((row, table) for row in conn.execute(
+            f"SELECT * FROM {table} WHERE resolved = 0").fetchall())
+    for row, table in unresolved:
         when = _parse_dt(row["resolve_after"])
         if when is None:
             # An unparseable stamp is not a due date. Kept unresolved and said
@@ -611,15 +980,16 @@ def pending_predictions(conn: sqlite3.Connection, now: dt.datetime,
                         "zone", row["id"], row["resolve_after"])
             continue
         if when <= cutoff:
-            due.append((when, row))
-    due.sort(key=lambda pair: pair[0])
-    return [_row_to_prediction(row) for _, row in due[:limit]]
+            due.append((when, row, table))
+    due.sort(key=lambda item: item[0])
+    return [_row_to_prediction(row, table) for _, row, table in due[:limit]]
 
 
 def resolve_prediction(conn: sqlite3.Connection, prediction_id: int, *,
                        exit_at: dt.datetime, exit_price: float | None,
                        exit_source: str | None, pnl_dollars: float | None,
-                       pnl_pct: float | None, resolution: str) -> bool:
+                       pnl_pct: float | None, resolution: str,
+                       table: str = SHADOW_PREDICTION_TABLE) -> bool:
     """Score one prediction. ``resolution`` is ``WIN``, ``LOSS`` or ``UNKNOWN``.
 
     ``UNKNOWN`` is a real, kept outcome -- no option-book snapshot was found
@@ -632,7 +1002,15 @@ def resolve_prediction(conn: sqlite3.Connection, prediction_id: int, *,
     as a database error). Production never hands one in: it is either an
     option-book ``snapshot_ts`` (``timestamp(us, tz=UTC)``) or a
     ``resolve_after`` that :func:`pending_predictions` only returns when aware.
+
+    ``table`` is the table the row was read from (:attr:`PredictionRow.table`): ``id`` numbers
+    each prediction table on its own, so the id alone could name a different table's row. A
+    name outside :data:`PREDICTION_TABLES` is refused (logged, ``False``).
     """
+    if table not in PREDICTION_TABLES:
+        log.warning("shadow prediction %s not resolved: %r is not a prediction table",
+                    prediction_id, table)
+        return False
     if exit_at.tzinfo is None:
         log.warning("shadow prediction %s not resolved: naive exit_at %s has "
                     "no zone to place it in", prediction_id,
@@ -642,7 +1020,7 @@ def resolve_prediction(conn: sqlite3.Connection, prediction_id: int, *,
     try:
         with write_lock():
             conn.execute(
-                """UPDATE shadow_prediction
+                f"""UPDATE {table}
                      SET resolved = 1, resolution = ?, exit_at = ?,
                          exit_price = ?, exit_source = ?, pnl_dollars = ?,
                          pnl_pct = ?
@@ -653,6 +1031,131 @@ def resolve_prediction(conn: sqlite3.Connection, prediction_id: int, *,
         return True
     except sqlite3.Error as exc:
         log.warning("shadow prediction %s not resolved: %s", prediction_id, exc)
+        return False
+
+
+_RESOLVED_INSERT_COLUMNS = (
+    "cycle_at", "market_date", "rank", "occ_symbol", "root", "right", "strike",
+    "expiry", "dte", "entry_price", "bid", "ask", "mid", "delta", "gamma",
+    "theta", "vega", "iv", "spot", "spot_source", "signal", "confidence",
+    "hold_hours", "risk_allowed", "refusing_rule", "quantity", "resolve_after",
+    "resolved", "resolution", "exit_at", "exit_price", "exit_source",
+    "pnl_dollars", "pnl_pct", "recorded_at",
+)
+"""Every column :func:`record_resolved_shadow_prediction` writes, in the exact order its
+``INSERT`` lists them -- the same self-checking pattern :data:`_FEATURE_COLUMNS` uses, so a
+column added to the schema and forgotten here fails loudly instead of silently staying NULL.
+``resolved`` is never bound: it is always the literal ``1``, built into the statement text by
+:func:`record_resolved_shadow_prediction` itself rather than passed as a parameter, so this row
+can never be observable at ``resolved = 0`` even for an instant."""
+
+
+def record_resolved_shadow_prediction(conn: sqlite3.Connection, *,
+                                      cycle_at: dt.datetime, market_date: dt.date,
+                                      rank: int, occ_symbol: str, root: str | None,
+                                      right: str, strike: float, expiry: dt.date,
+                                      dte: int | None, entry_price: float | None,
+                                      bid: float | None, ask: float | None,
+                                      mid: float | None, delta: float | None,
+                                      gamma: float | None, theta: float | None,
+                                      vega: float | None, iv: float | None,
+                                      spot: float | None, spot_source: str | None,
+                                      signal: str | None, confidence: float | None,
+                                      hold_hours: float | None, risk_allowed: bool,
+                                      refusing_rule: str | None, quantity: int,
+                                      resolve_after: dt.datetime,
+                                      exit_at: dt.datetime, exit_price: float | None,
+                                      exit_source: str | None,
+                                      pnl_dollars: float | None, pnl_pct: float | None,
+                                      resolution: str) -> bool:
+    """Write one prediction that is ALREADY CLOSED, ``resolved = 1`` from the very first instant
+    it exists on disk -- never written at ``resolved = 0`` and then updated.
+
+    Built for a strategy (``tbot.shadow_learning.strategy_space``) whose own shadow book
+    (``tbot.shadow_learning.strategy_space.shadow.ShadowBook``) simulates a DYNAMIC hold, cycle by cycle, against
+    the real exit ladder, and can close a trade anywhere from minutes to its hold ceiling -- the
+    opposite of the FIXED-HORIZON model every other signal uses here
+    (:func:`record_shadow_candidate` writes the open row, :func:`pending_predictions` finds it
+    due at exactly ``cycle_at + hold_hours``, and :func:`resolve_prediction` -- or
+    ``tbot.learning.shadow.resolve_due`` -- grades it against one snapshot taken at that instant).
+
+    Writing a strategy's own already-open dynamic trade into this table the fixed-horizon way
+    would race ``resolve_due``'s generic sweep (``WHERE resolved = 0 AND resolve_after <= now``):
+    if that sweep found the row before the dynamic book itself closed the trade, it would grade a
+    trade still being actively managed, with a contradictory fixed-horizon number, and the two
+    writers would then fight over the same row. This function avoids that race structurally rather
+    than by ordering or locking: it is called only once a trade's own ladder has ALREADY decided to
+    close it, and the single ``INSERT`` below bakes ``resolved = 1`` into the statement's literal
+    text (never a separate ``UPDATE`` after an initial ``resolved = 0`` row), so the row is never
+    observable, even for one query, in the state ``resolve_due`` watches for. ``resolve_after`` is
+    still written -- the column is ``NOT NULL`` -- but it no longer schedules anything: for a
+    dynamically-closed trade there was never a single instant this hold was due, so it is set to
+    ``exit_at``, the realised resolution instant, the same convention
+    ``tbot.learning.parameter_candidates._resolved_candidate_rows`` uses for its own
+    non-fixed-horizon rows (there, ``resolve_after`` is read back as the row's own ``resolved_at``).
+
+    ``ON CONFLICT(cycle_at, occ_symbol) DO NOTHING``, deliberately NOT the ``DO UPDATE`` pattern
+    :func:`record_shadow_candidate` uses: a resolved row is evidence, already final, and this
+    function's own contract is that it is never overwritten by a retry, a restart replaying the
+    same closed trade, or (should the natural key ever collide) a different signal's row. ``False``
+    on a conflict, the same as a database error -- the caller counts it as "not newly recorded" and
+    nothing else.
+
+    Every argument is typed exactly like :func:`record_shadow_candidate`'s own, because this
+    writes to the same columns; the difference is only that the five columns a dynamic close
+    ADDS (``exit_at``, ``exit_price``, ``exit_source``, ``pnl_dollars``, ``pnl_pct``) and
+    ``resolution`` are required here, up front, rather than supplied later by
+    :func:`resolve_prediction`. A field the caller genuinely does not have (CLAUDE.md section 2:
+    unknown is not zero) is passed as ``None``; this function invents nothing and only transcribes.
+
+    ``cycle_at``, ``resolve_after`` and ``exit_at`` must all be timezone-aware, the same rule
+    :func:`record_shadow_candidate` and :func:`resolve_prediction` each enforce on their own
+    stamps -- a naive datetime is an error, not a default-to-UTC (CLAUDE.md section 1). ``resolution``
+    must be ``WIN``, ``LOSS`` or ``UNKNOWN`` -- the three values this column has ever held -- or the
+    row is refused rather than silently stamped with whatever text was handed in. Every failure
+    mode here is logged and returns ``False``; this function never raises.
+    """
+    if cycle_at.tzinfo is None or resolve_after.tzinfo is None or exit_at.tzinfo is None:
+        log.warning("resolved shadow prediction %s not recorded: a naive timestamp "
+                    "(cycle_at=%s, resolve_after=%s, exit_at=%s) has no zone to place "
+                    "it in", occ_symbol, cycle_at.isoformat(), resolve_after.isoformat(),
+                    exit_at.isoformat())
+        return False
+    if resolution not in ("WIN", "LOSS", "UNKNOWN"):
+        log.warning("resolved shadow prediction %s not recorded: resolution %r is not "
+                    "WIN, LOSS or UNKNOWN", occ_symbol, resolution)
+        return False
+    cycle_at = cycle_at.astimezone(dt.UTC)
+    resolve_after = resolve_after.astimezone(dt.UTC)
+    exit_at = exit_at.astimezone(dt.UTC)
+    now = utcnow_iso()
+    values = (
+        cycle_at.isoformat(), market_date.isoformat(), rank, occ_symbol, root, right,
+        strike, expiry.isoformat(), dte, entry_price, bid, ask, mid, delta, gamma,
+        theta, vega, iv, spot, spot_source, signal, confidence, hold_hours,
+        int(bool(risk_allowed)), refusing_rule, quantity, resolve_after.isoformat(),
+        resolution, exit_at.isoformat(), exit_price, exit_source, pnl_dollars, pnl_pct,
+        now,
+    )
+    placeholders = ",".join(
+        "1" if column == "resolved" else "?" for column in _RESOLVED_INSERT_COLUMNS)
+    table = prediction_table_for(signal)
+    try:
+        with write_lock():
+            cur = conn.execute(
+                f"""{_INSERT_INTO[table]}{",".join(_RESOLVED_INSERT_COLUMNS)})
+                   VALUES ({placeholders})
+                   ON CONFLICT(cycle_at, occ_symbol) DO NOTHING""",
+                values,
+            )
+        if cur.rowcount == 0:
+            log.info("resolved shadow prediction %s at %s not recorded: already on "
+                     "disk for this (cycle_at, occ_symbol)", occ_symbol,
+                     cycle_at.isoformat())
+            return False
+        return True
+    except sqlite3.Error as exc:
+        log.warning("resolved shadow prediction not recorded: %s", exc)
         return False
 
 
@@ -724,17 +1227,24 @@ def normalise_prediction_timestamps(
     This does not make the comparison safe and is not a substitute for it. A
     row whose stamp is wrong must still read correctly, which is why
     :func:`pending_predictions` compares parsed instants in Python.
+
+    Every table in :data:`PREDICTION_TABLES` is inspected (SEGREGATION Group E):
+    ``long_term_prediction`` holds rows the shared table used to, under the same rules.
     """
     normalised = reopened = 0
-    try:
-        rows = conn.execute(
-            "SELECT id, cycle_at, resolve_after, exit_at, resolved, "
-            "resolution FROM shadow_prediction").fetchall()
-    except sqlite3.Error as exc:
-        log.warning("shadow prediction stamps not inspected: %s", exc)
-        return TimestampRepair(0, 0)
+    rows: list[tuple[sqlite3.Row, str]] = []
+    for table in PREDICTION_TABLES:
+        if table != SHADOW_PREDICTION_TABLE and not _has_table(conn, table):
+            continue
+        try:
+            rows.extend((row, table) for row in conn.execute(
+                "SELECT id, cycle_at, resolve_after, exit_at, resolved, "
+                f"resolution FROM {table}").fetchall())
+        except sqlite3.Error as exc:
+            log.warning("shadow prediction stamps not inspected: %s", exc)
+            return TimestampRepair(0, 0)
 
-    for row in rows:
+    for row, table in rows:
         stamps = {}
         for column in ("cycle_at", "resolve_after", "exit_at"):
             parsed = _parse_dt(row[column])
@@ -758,7 +1268,7 @@ def normalise_prediction_timestamps(
         try:
             with write_lock():
                 conn.execute(
-                    f"UPDATE shadow_prediction SET {sets} WHERE id = ?",
+                    f"UPDATE {table} SET {sets} WHERE id = ?",
                     params)
         except sqlite3.Error as exc:
             log.warning("shadow prediction %s not restamped: %s",
@@ -803,6 +1313,9 @@ def unresolved_due_times(conn: sqlite3.Connection) -> UnresolvedRows:
     counted -- so the page and the grader can never disagree about which rows
     are datable. The comparison against "now" is the CALLER's, per request, on
     these instants: a count cached with its verdict would freeze an age.
+
+    ``shadow_prediction`` only, on purpose: the panel is the shadow side's, and ``long_term``'s
+    own predictions live in ``long_term_prediction`` (SEGREGATION Group E, 11 Nov 2026).
     """
     times: list[dt.datetime] = []
     unparseable = naive = 0
@@ -822,8 +1335,18 @@ def unresolved_due_times(conn: sqlite3.Connection) -> UnresolvedRows:
 
 def load_shadow_predictions(conn: sqlite3.Connection, *,
                             start: dt.date | None = None,
-                            end: dt.date | None = None) -> list[PredictionRow]:
-    """Every recorded prediction in ``[start, end]`` (Eastern market dates)."""
+                            end: dt.date | None = None,
+                            table: str = SHADOW_PREDICTION_TABLE) -> list[PredictionRow]:
+    """Every recorded prediction in ``[start, end]`` (Eastern market dates), from ``table``.
+
+    ``table`` defaults to ``shadow_prediction`` -- the shadow strategies' record, which no
+    longer holds ``long_term`` (SEGREGATION Group E); a reader of ``long_term``'s own record
+    passes :data:`LONG_TERM_PREDICTION_TABLE` (or ``prediction_table_for("long_term")``).
+    A name outside :data:`PREDICTION_TABLES` raises ``ValueError``: it is a caller's bug, and
+    it never reaches SQL text.
+    """
+    if table not in PREDICTION_TABLES:
+        raise ValueError(f"{table!r} is not a prediction table ({PREDICTION_TABLES})")
     clauses = []
     params: list[object] = []
     if start is not None:
@@ -834,11 +1357,193 @@ def load_shadow_predictions(conn: sqlite3.Connection, *,
         params.append(end.isoformat())
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     rows = conn.execute(
-        f"SELECT * FROM shadow_prediction {where} "
+        f"SELECT * FROM {table} {where} "
         f"ORDER BY cycle_at ASC, rank ASC",
         params,
     ).fetchall()
-    return [_row_to_prediction(r) for r in rows]
+    return [_row_to_prediction(r, table) for r in rows]
+
+
+# =========================================================================
+# The one-time move of long_term's rows out of the shared shadow tables.
+# =========================================================================
+
+
+@dataclass(frozen=True, slots=True)
+class LongTermSplit:
+    """What :func:`move_long_term_rows` moved, and what it could not.
+
+    Returned rather than logged and dropped, the same reason :class:`TimestampRepair` is: a
+    move whose result nobody reads is a move nobody can check ran.
+    """
+
+    predictions: int
+    """``long_term`` rows that left ``shadow_prediction`` and are in ``long_term_prediction``."""
+    features: int
+    """... that left ``shadow_decision_features`` for ``long_term_decision_features``."""
+    sizing: int
+    """... that left ``shadow_sizing_overlay`` for ``long_term_sizing_overlay``."""
+    left_behind: int
+    """``long_term`` rows STILL in a shared table afterwards. Zero is the only correct answer;
+    anything else is said out loud at boot, never absorbed."""
+
+    @property
+    def moved(self) -> int:
+        return self.predictions + self.features + self.sizing
+
+    def describe(self) -> str:
+        if not self.moved and not self.left_behind:
+            return "long_term split: the shared shadow tables hold no long_term row"
+        text = (f"long_term split: moved {self.predictions} prediction(s), {self.features} "
+                f"decision-feature row(s) and {self.sizing} sizing row(s) out of the shared "
+                f"shadow tables into long_term's own")
+        if self.left_behind:
+            text += (f"; {self.left_behind} long_term row(s) could NOT be moved and are still "
+                     f"in a shared table")
+        return text
+
+
+_SHARED_TO_LONG_TERM = (
+    (SHADOW_PREDICTION_TABLE, LONG_TERM_PREDICTION_TABLE),
+    ("shadow_decision_features", LONG_TERM_FEATURES_TABLE),
+    ("shadow_sizing_overlay", LONG_TERM_SIZING_TABLE),
+)
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> list[str]:
+    return [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+
+
+def _left_behind(conn: sqlite3.Connection) -> int:
+    return sum(int(conn.execute(f"SELECT count(*) FROM {shared} WHERE signal = ?",
+                                (LONG_TERM_SIGNAL,)).fetchone()[0])
+               for shared, _ in _SHARED_TO_LONG_TERM)
+
+
+def move_long_term_rows(conn: sqlite3.Connection) -> LongTermSplit:
+    """Move every ``long_term`` row out of the three shared shadow tables into its own.
+
+    SEGREGATION Group E (11 Nov 2026), run by ``tbot.storage.db._migrate_v15`` on every start.
+    Measured on the live ledger the day it was written: 664 ``long_term`` rows in
+    ``shadow_prediction``, 39 in ``shadow_decision_features``, 214 in ``shadow_sizing_overlay``.
+
+    **Idempotent**, like every migration in this package: it selects on "a ``long_term`` row is
+    in a shared table" and the move removes that condition, so a second run finds nothing. It is
+    a COPY, then a DELETE of only what the copy verifiably landed (a row with the same natural
+    key, ``(cycle_at, occ_symbol)``, is in the target), inside one savepoint -- a crash between
+    the two leaves both copies, never neither, and the next start finishes the job.
+
+    **Unchanged, ``id`` included.** A prediction keeps its ``id``, so anything that named it
+    still names it; only when that number is already taken in ``long_term_prediction`` (a row a
+    newer writer put there while an older process was still writing the shared table) does it
+    take a fresh one rather than be dropped or left behind.
+
+    **A feature row is moved only when it carries no shadow strategy's reading.** By
+    construction a ``long_term`` row's ``od_*``/``mr_*``/``ss_*`` columns are NULL --
+    ``long_term`` handed the writer none -- and only ``volume``/``open_interest`` map across.
+    A row that somehow had one is left where it is and counted in ``left_behind``, never
+    silently stripped of a value on the way.
+
+    Never raises: a failure is rolled back, logged, and reported as ``left_behind``.
+    """
+    tables = [t for pair in _SHARED_TO_LONG_TERM for t in pair]
+    with write_lock():
+        missing = [t for t in tables if not _has_table(conn, t)]
+        if missing:
+            log.warning("long_term split not run: the ledger has no %s", ", ".join(missing))
+            return LongTermSplit(0, 0, 0, 0)
+        try:
+            if _left_behind(conn) == 0:
+                # Nothing to move: write nothing at all. Even a zero-row INSERT ... SELECT into
+                # an AUTOINCREMENT table creates its `sqlite_sequence` row, and this runs on
+                # every start.
+                return LongTermSplit(0, 0, 0, 0)
+        except sqlite3.Error as exc:
+            log.error("long_term split not run: %s", exc)
+            return LongTermSplit(0, 0, 0, 0)
+        try:
+            conn.execute("SAVEPOINT long_term_split")
+        except sqlite3.Error as exc:
+            log.error("long_term split not run: %s", exc)
+            return LongTermSplit(0, 0, 0, 0)
+        try:
+            predictions = _move_predictions(conn)
+            features = _move_features(conn)
+            sizing = _move_sizing(conn)
+            conn.execute("RELEASE long_term_split")
+        except sqlite3.Error as exc:
+            conn.execute("ROLLBACK TO long_term_split")
+            conn.execute("RELEASE long_term_split")
+            log.error("long_term split rolled back, nothing moved: %s", exc)
+            predictions = features = sizing = 0
+        try:
+            left = _left_behind(conn)
+        except sqlite3.Error:
+            left = 0
+    split = LongTermSplit(predictions, features, sizing, left)
+    if split.left_behind:
+        log.error("%s", split.describe())
+    return split
+
+
+def _move_predictions(conn: sqlite3.Connection) -> int:
+    target = _columns(conn, LONG_TERM_PREDICTION_TABLE)
+    missing = set(target) - set(_columns(conn, SHADOW_PREDICTION_TABLE))
+    if missing:
+        log.error("long_term predictions not moved: shadow_prediction has no %s",
+                  ", ".join(sorted(missing)))
+        return 0
+    with_id = ",".join(target)
+    without_id = ",".join(c for c in target if c != "id")
+    src_with_id = ",".join(f"s.{c}" for c in target)
+    src_without_id = ",".join(f"s.{c}" for c in target if c != "id")
+    # Keep the id wherever it is free in the target ...
+    conn.execute(
+        f"INSERT OR IGNORE INTO long_term_prediction ({with_id}) "
+        f"SELECT {src_with_id} FROM {SHADOW_PREDICTION_TABLE} AS s WHERE s.signal = ? "
+        f"AND NOT EXISTS (SELECT 1 FROM {LONG_TERM_PREDICTION_TABLE} AS l WHERE l.id = s.id)",
+        (LONG_TERM_SIGNAL,))
+    # ... and take a fresh one only for a row whose id was already taken.
+    conn.execute(
+        f"INSERT OR IGNORE INTO long_term_prediction ({without_id}) "
+        f"SELECT {src_without_id} FROM {SHADOW_PREDICTION_TABLE} AS s WHERE s.signal = ? "
+        f"AND NOT EXISTS (SELECT 1 FROM {LONG_TERM_PREDICTION_TABLE} AS l "
+        f"WHERE l.cycle_at = s.cycle_at AND l.occ_symbol = s.occ_symbol)",
+        (LONG_TERM_SIGNAL,))
+    return _delete_moved(conn, SHADOW_PREDICTION_TABLE, LONG_TERM_PREDICTION_TABLE)
+
+
+def _move_features(conn: sqlite3.Connection) -> int:
+    shared = set(_columns(conn, "shadow_decision_features"))
+    shadow_only = [c for c in _FEATURE_COLUMNS
+                   if c in shared and c not in ("volume", "open_interest")]
+    unread = " AND ".join(f"{c} IS NULL" for c in shadow_only) or "1"
+    keep = "cycle_at, occ_symbol, signal, market_date, volume, open_interest, recorded_at"
+    conn.execute(
+        f"INSERT OR IGNORE INTO long_term_decision_features ({keep}) "
+        f"SELECT {keep} FROM shadow_decision_features WHERE signal = ? AND {unread}",
+        (LONG_TERM_SIGNAL,))
+    return _delete_moved(conn, "shadow_decision_features", LONG_TERM_FEATURES_TABLE,
+                         extra=unread)
+
+
+def _move_sizing(conn: sqlite3.Connection) -> int:
+    keep = ("cycle_at, occ_symbol, signal, market_date, iv_used, vol_aware_quantity, basis, "
+            "recorded_at")
+    conn.execute(
+        f"INSERT OR IGNORE INTO long_term_sizing_overlay ({keep}) "
+        f"SELECT {keep} FROM shadow_sizing_overlay WHERE signal = ?", (LONG_TERM_SIGNAL,))
+    return _delete_moved(conn, "shadow_sizing_overlay", LONG_TERM_SIZING_TABLE)
+
+
+def _delete_moved(conn: sqlite3.Connection, shared: str, own: str, *,
+                  extra: str = "1") -> int:
+    """Delete from ``shared`` only the ``long_term`` rows whose natural key is now in ``own``."""
+    cur = conn.execute(
+        f"DELETE FROM {shared} WHERE signal = ? AND {extra} AND EXISTS ("
+        f"SELECT 1 FROM {own} AS l WHERE l.cycle_at = {shared}.cycle_at "
+        f"AND l.occ_symbol = {shared}.occ_symbol)", (LONG_TERM_SIGNAL,))
+    return max(0, cur.rowcount)
 
 
 # =========================================================================
@@ -1125,6 +1830,12 @@ class SignalRecord:
     """Resolved with no book snapshot near the exit. Counted, never folded into
     a loss and never silently dropped."""
     net_dollars: float | None
+    """Summed over the SAME `independent_rows(graded)` subset `effective_n`
+    counts, never over the raw `graded` list -- a still-open position is
+    re-scored every cycle it stays the top pick, so summing the raw rows
+    overcounted this by roughly 20x (audit 2026-11-07 section 3.4; the
+    6 Nov research note that first caught it by hand:
+    docs/audit/research/shadow-trade-frequency-scaling-2026-11-06.md)."""
     median_pnl_pct: float | None
     sessions: int
     """Distinct Eastern market dates the kept rows fall on. The blunt,
@@ -1257,11 +1968,17 @@ def graded_by_signal(conn: sqlite3.Connection, *,
         kept = by_signal.get(name, [])
         graded = [r for r in kept if r.resolution in ("WIN", "LOSS")]
         wins = sum(1 for r in graded if r.resolution == "WIN")
-        pnl = [r.pnl_dollars for r in graded if r.pnl_dollars is not None]
         pct = [r.pnl_pct for r in graded if r.pnl_pct is not None]
         stamps = [w for w in (_placeable(r.outcome_at) for r in graded)
                   if w is not None]
         independent = independent_rows(graded)
+        # Over `independent`, never the raw `graded` list: the same still-open
+        # position is re-scored every cycle it stays the top pick, so summing
+        # every graded row's dollars counted the same resolved trade once per
+        # redundant row (audit 2026-11-07 section 3.4 -- confirmed live,
+        # opening_drive's reported net was -$9,181 against a correctly
+        # deduplicated -$497, roughly 20x).
+        pnl = [r.pnl_dollars for r in independent if r.pnl_dollars is not None]
         out.append(SignalRecord(
             signal=name,
             n=len(graded),

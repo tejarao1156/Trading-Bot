@@ -5,6 +5,11 @@ production limit of 60 per 60 s per ``app_key`` per endpoint,
 ``docs/audit/webull-rate-limits-2026-09-27.md``), and ``BUDGET_S`` is
 re-derived so the chain and the news stage still fit the 15 s ingest budget.
 
+Raised again, 27/28 Oct 2026, by operator decision: 48 (the 80% margin) to
+the full confirmed 60, for both endpoints, with no margin left below the
+vendor's own ceiling (see ``SNAPSHOT_REQUESTS_PER_60S``'s own docstring in
+``webull_chain.py`` for the operator's words and the risk this drops).
+
 A 429 opens the reader's breaker for 900 s (BREAKER_COOLDOWN_S), so the
 ceiling is never touched: the tests below prove the cap, the 60 s window in
 REAL time, and the budget arithmetic, and every one is named after the mistake
@@ -163,15 +168,15 @@ def _max_in_any_window(times: list[float], window_s: float = 60.0) -> int:
 
 
 # ============================================================ the defaults
-def test_the_snapshot_cap_stayed_at_the_sandbox_figure_in_production(tmp_path: Path):
-    """The live log of 2026-09-28: every in-session cycle said 'option-snapshot
-    endpoint's rolling 60s rate limit spent; 2-3 of 6 batches left unasked',
-    because the cap was sized for the 30/60 s SANDBOX while production
-    allows 60/60 s. A builder made the way the app makes it -- no cap
-    argument -- must send 48 in a window (80% of 60: the margin the sandbox
-    figure, 24 of 30, already kept), not 24 and not the ceiling itself. The
-    number is written out here, not read from the constant, so a constant
-    moved back to 24 or up to 60 fails this test."""
+def test_the_snapshot_cap_reached_the_full_confirmed_production_limit(tmp_path: Path):
+    """Operator decision, 27/28 Oct 2026 ('put 60 hits per min as max',
+    decoded in good faith from a terse, typo-laden message -- see
+    ``SNAPSHOT_REQUESTS_PER_60S``'s own docstring for the exact words): the
+    cap moves from 48 (80% of the confirmed 60) to the full 60, the vendor's
+    own ceiling, with no margin left below it. A builder made the way the
+    app makes it -- no cap argument -- must send 60 in a window, not 48 and
+    not more. The number is written out here, not read from the constant, so
+    a constant left at 48, or moved to any other value, fails this test."""
     rows, answers = _wide_hot_book()
     timeline = Timeline()
     reader = TimedReader(timeline, listing_pages=[rows], answers=answers,
@@ -182,13 +187,14 @@ def test_the_snapshot_cap_stayed_at_the_sandbox_figure_in_production(tmp_path: P
 
     builder.fetch(timeline.wall())
 
-    assert len(reader.snapshot_at) == 48
+    assert len(reader.snapshot_at) == 60
 
 
-def test_the_listing_cap_stayed_at_the_sandbox_figure_in_production(tmp_path: Path):
+def test_the_listing_cap_reached_the_full_confirmed_production_limit(tmp_path: Path):
     """The contract-list endpoint has the same confirmed 60/60 s and its own
-    counter. A default-built builder paging a listing that never ends must
-    stop at 48 requests in one window, written out here rather than read from
+    counter, raised to the full 60 by the same 27/28 Oct 2026 operator
+    decision. A default-built builder paging a listing that never ends must
+    stop at 60 requests in one window, written out here rather than read from
     the constant."""
     pages = [[_raw(f"TSLA261020C00{100 + i:03d}000")] for i in range(200)]
     timeline = Timeline()
@@ -200,7 +206,7 @@ def test_the_listing_cap_stayed_at_the_sandbox_figure_in_production(tmp_path: Pa
     with pytest.raises(SourceNotDue):
         builder.fetch(timeline.wall())
 
-    assert len(reader.list_at) == 48
+    assert len(reader.list_at) == 60
 
 
 # ============================================================ E1
@@ -227,10 +233,14 @@ def test_the_wall_clock_still_cut_the_sweep_at_the_sandbox_six_seconds(tmp_path:
     """The raised cap is worth nothing if the wall clock still cuts the sweep
     at 6 s. Run a default-built builder (no ``budget_s`` argument, the way the
     app makes it) against a venue that takes half a second a request, with the
-    request cap out of the way: the sweep must run to the 9 s budget -- 18
-    requests -- and no further. Under the old 6 s it stops at 12; with no
-    budget it runs to the hot band's whole width. The bounds are written out,
-    not read from ``BUDGET_S``, so the constant cannot move them."""
+    request cap out of the way: the sweep must run to the budget -- 20
+    requests at the current 10.0 s (raised from 9.0 s, 3 Nov 2026 after-close,
+    see :data:`webull_chain.BUDGET_S`'s own docstring) -- and no further.
+    Under the old 6 s it stops at 12, under the 9 s it ran before this change
+    it stopped at 18; with no budget it runs to the hot band's whole width.
+    The bound is written out, not read from ``BUDGET_S``, so the constant
+    cannot move it -- a future change to ``BUDGET_S`` must update this
+    number deliberately, not have it silently track."""
     rows, answers = _wide_hot_book()
     timeline = Timeline()
     reader = TimedReader(timeline, listing_pages=[rows], answers=answers,
@@ -241,9 +251,9 @@ def test_the_wall_clock_still_cut_the_sweep_at_the_sandbox_six_seconds(tmp_path:
 
     builder.fetch(timeline.wall())
 
-    assert 18 <= len(reader.snapshot_at) <= 19, (
+    assert len(reader.snapshot_at) == 20, (
         f"{len(reader.snapshot_at)} requests at 0.5 s each: the wall-clock "
-        "budget is not 9 s")
+        "budget is not 10 s")
 
 
 # ============================================================ the cap
@@ -299,11 +309,12 @@ def test_the_sandbox_cap_was_no_longer_available_to_a_caller_who_asked_for_it(tm
 def test_a_request_late_in_a_slow_cycle_was_counted_at_the_cycle_start(tmp_path: Path):
     """The limiter keyed every request to the cycle's ``now``. With a 6 s
     budget that hid at most 6 s of skew inside a 12-request margin; with a
-    9 s budget and 48 requests it does not. Cycle 1 spends 8 s before its
-    burst (a slow stock snapshot) so 48 requests land at real t=8.0-8.5 but
-    are recorded at t=0; cycle 2, at t=60, then finds the window empty and
-    sends 48 more at t=60-60.5 -- 96 requests inside the 60 s from t=8.0.
-    The window that matters is measured in real time."""
+    9 s budget and 60 requests (the full confirmed cap, no margin since the
+    operator's 27/28 Oct 2026 decision) it does not. Cycle 1 spends 8 s
+    before its burst (a slow stock snapshot) so 60 requests land at real
+    t=8.0-8.5 but are recorded at t=0; cycle 2, at t=60, then finds the
+    window empty and sends 60 more at t=60-60.5 -- 120 requests inside the
+    60 s from t=8.0. The window that matters is measured in real time."""
     rows, answers = _wide_hot_book()
     timeline = Timeline()
     reader = TimedReader(timeline, listing_pages=[rows], answers=answers,
@@ -360,7 +371,7 @@ def test_a_listing_page_late_in_a_slow_cycle_was_counted_at_the_cycle_start(
 ):
     """The same skew on the contract-list endpoint. Page 1 takes 8 s; the
     other pages of the cycle go out at t=8.0-8.5 but were recorded at t=0, so
-    a cycle at t=60 saw an empty window and paged 48 more."""
+    a cycle at t=60 saw an empty window and paged 60 more."""
     pages = [[_raw(f"TSLA261020C00{100 + i:03d}000")] for i in range(200)]
     timeline = Timeline()
     reader = TimedReader(timeline, listing_pages=pages, stock=_stock(),
@@ -471,10 +482,12 @@ def test_a_second_process_on_the_same_key_started_with_an_empty_window(tmp_path:
     """Webull counts per app_key, not per process. The limiter lived in one
     process's memory, so a blue-green candidate (or a launchd restart) booted
     10 s after the bot's warm burst saw an empty window and sent its own cold
-    cycle on top: two processes at a cap of 48 put up to 96 requests inside
-    the vendor's 60, the 429 opened the reader's breaker for 900 s, and there
-    was no option book for a quarter hour. The candidate must find the bot's
-    48 already spent and ask nothing until they age out."""
+    cycle on top: two processes at a cap of 60 (the full confirmed limit, no
+    margin since the operator's 27/28 Oct 2026 decision) put up to 120
+    requests inside the vendor's 60, the 429 opened the reader's breaker for
+    900 s, and there was no option book for a quarter hour. The candidate
+    must find the bot's 60 already spent and ask nothing until they age
+    out."""
     rows, answers = _wide_hot_book()
     timeline = Timeline()
     (live_reader, cand_reader), (live, cand) = _two_processes_on_one_key(
@@ -861,3 +874,56 @@ def test_a_ledger_emptied_under_a_reader_made_it_forget_what_it_had_seen(tmp_pat
 
     assert me.remaining(NOW + dt.timedelta(seconds=5)) == 0
     assert me.remaining(NOW + dt.timedelta(seconds=61)) == 48
+
+
+# ============================================================ the live default, behaviourally
+def test_the_real_limiter_defaulted_to_sixty_and_refused_the_sixty_first(
+    tmp_path: Path,
+):
+    """Operator decision, 27/28 Oct 2026: proved directly on the real
+    ``_RollingRequestLimiter`` object -- no fake reader, no builder, no mock
+    -- that a rolling 60 s window admits exactly
+    :data:`webull_chain.SNAPSHOT_REQUESTS_PER_60S` (60, the full confirmed
+    production limit; see that constant's own docstring for the operator's
+    words and the margin this drops) and refuses the next one until the
+    window rolls. Mutation-proof: pass 59 or 61 in place of the constant and
+    this fails both ways -- 59 stops one request short of the cap the
+    constant actually holds, and 61 lets one more through than the cap
+    allows."""
+    path = tmp_path / "rate" / "option_snapshot.json"
+    limiter = _RollingRequestLimiter(SNAPSHOT_REQUESTS_PER_60S, path)
+
+    sent = _burst(limiter, NOW)
+
+    assert len(sent) == SNAPSHOT_REQUESTS_PER_60S == 60, (
+        f"the real limiter, built at the module's own live default, allowed "
+        f"{len(sent)} requests in one rolling window, not 60")
+    assert limiter.remaining(NOW) == 0, (
+        "a 61st request was allowed inside the same rolling 60 s window")
+
+    reopened = limiter.remaining(NOW + dt.timedelta(seconds=61))
+    assert reopened == SNAPSHOT_REQUESTS_PER_60S, (
+        f"the window reopened to {reopened}, not the full {SNAPSHOT_REQUESTS_PER_60S}, "
+        "once the burst aged past 60 s")
+
+
+# ========================================================= BUDGET-GROWTH
+# 3 Nov 2026, after-close (docs/audit/research/webull-chain-timeout-2026-11-03.md):
+# the hot band measured in production that day ran 495-541 symbols (25-27
+# batches of SYMBOLS_PER_REQUEST), well past the 21-batch figure BUDGET_S was
+# originally sized against (24 Sep 2026, WB-2 verifier round 4). The exact
+# incident is not reproduced end-to-end here: a fixture wide enough to hit
+# today's batch count also triggers the builder's cold-start IV probe and its
+# parity sanity check, both unrelated to BUDGET_S, and a test that trips one
+# of those while meaning to test the wall-clock budget would pass or fail for
+# the wrong reason. `test_the_wall_clock_still_cut_the_sweep_at_the_sandbox_
+# six_seconds` above already proves the real mechanism (BUDGET_S bounds how
+# many requests a sweep completes); this guards only the shipped constant.
+
+
+def test_budget_s_is_the_documented_ten_seconds():
+    """Written out, not read from the constant (this file's own convention):
+    catches a silent drift either direction -- back to the stale 9.0, or past
+    the 10.0 ceiling :data:`BUDGET_S`'s docstring derives from the 15 s
+    ingest budget and the news stage's guaranteed 5 s."""
+    assert BUDGET_S == 10.0

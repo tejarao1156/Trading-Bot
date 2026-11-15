@@ -23,8 +23,6 @@ import json
 import pytest
 
 from tbot.app import _make_proposer, build
-from tbot.compute.opening_drive import STRATEGY as OPENING_DRIVE
-from tbot.compute.opening_drive import drive_budget, lab_budget
 from tbot.config import DEFAULTS, load_config
 from tbot.data.bars import Bar, BarSeries
 from tbot.engine import CycleResult
@@ -32,6 +30,8 @@ from tbot.market_calendar import session_for
 from tbot.ops.health import Level
 from tbot.risk.portfolio import Portfolio, affordable_cap
 from tbot.risk.rules import r2_max_position
+from tbot.shadow_learning.compute.opening_drive import STRATEGY as OPENING_DRIVE
+from tbot.shadow_learning.compute.opening_drive import drive_budget, lab_budget
 from tbot.storage.config_table import BOUNDS, validate_overlay
 from tests.legacy_caps import LEGACY_CAPS
 from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
@@ -115,8 +115,12 @@ def test_an_environment_share_above_one_still_cannot_exceed_the_desk_cap():
     R2 can only refuse."""
     cfg = load_config({"TBOT_OPENING_DRIVE_BUDGET_SHARE": "3.0"})
     assert cfg[SHARE] == 3.0, "the env value is read as written"
-    assert lab_budget(cfg) == pytest.approx(250.0)
+    # the desk cap at the declared $1,000 float: $400 on paper since FRIDAY-MODE (19 Oct 2026; the
+    # 40% fraction binds under the $1,500 contract cap), $250 on a prod profile (the cap binds)
+    assert lab_budget(cfg) == pytest.approx(400.0)
     assert drive_budget(cfg, 191.11) == pytest.approx(191.11)
+    prod = load_config({"TBOT_PROFILE": "prod", "TBOT_OPENING_DRIVE_BUDGET_SHARE": "3.0"})
+    assert lab_budget(prod) == pytest.approx(250.0)
     # A negative share is kept as written and refuses every contract.
     neg = load_config({"TBOT_OPENING_DRIVE_BUDGET_SHARE": "-0.5"})
     assert lab_budget(neg) < 0
@@ -124,12 +128,18 @@ def test_an_environment_share_above_one_still_cannot_exceed_the_desk_cap():
 
 def test_at_the_declared_float_the_drive_budget_is_the_whole_desk_cap():
     cfg = load_config(env={})
-    assert lab_budget(cfg) == pytest.approx(250.0)
-    assert affordable_cap(cfg, Portfolio(starting_cash=1000.0)) == pytest.approx(250.0)
-    assert drive_budget(cfg, 250.0) == pytest.approx(250.0)
+    # $400 since FRIDAY-MODE (19 Oct 2026): at the declared float 40% of it binds and the drive
+    # budget IS R2's cap ($250 before, when the contract cap bound; still $250 on a prod profile)
+    assert lab_budget(cfg) == pytest.approx(400.0)
+    assert affordable_cap(cfg, Portfolio(starting_cash=1000.0)) == pytest.approx(400.0)
+    assert drive_budget(cfg, 400.0) == pytest.approx(400.0)
+    prod = load_config(env={"TBOT_PROFILE": "prod"})
+    assert lab_budget(prod) == pytest.approx(250.0)
+    assert affordable_cap(prod, Portfolio(starting_cash=1000.0)) == pytest.approx(250.0)
+    assert drive_budget(prod, 250.0) == pytest.approx(250.0)
     # and a share below one still applies to both halves of the minimum
     half = {**cfg, SHARE: 0.5}
-    assert lab_budget(half) == pytest.approx(125.0)
+    assert lab_budget(half) == pytest.approx(200.0)
     assert drive_budget(half, 191.11) == pytest.approx(95.555)
 
 
@@ -143,7 +153,7 @@ def test_the_drive_spent_more_than_the_account_cap():
     "rank only what you can buy". At the declared $1,000 float the budget IS
     $250 and the dearer contract is the right one, and R2 allows it.
     """
-    from tbot.compute.opening_drive import select_contract
+    from tbot.shadow_learning.compute.opening_drive import select_contract
     from tests.test_opening_drive import DAY, _quote, _reading, _snapshot
     from tests.test_risk_rules import single_leg
 

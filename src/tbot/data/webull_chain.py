@@ -167,7 +167,7 @@ module (HTTP 417 past 20). Requests are built to this size here, in the
 builder, rather than trusted to the reader's own chunking -- see
 :data:`BUDGET_S` for why."""
 
-BUDGET_S = 9.0
+BUDGET_S = 10.0
 """Wall-clock seconds this builder may spend fetching in one cycle.
 
 Checked *before* each request, never after -- the same rule
@@ -176,18 +176,59 @@ deadline. A source that is asked and does not answer within its slice cannot
 be made to stop mid-request, so the guard is on the *next* request, not the
 one in flight.
 
-Nine seconds is what the ingest arithmetic can afford, not what the request
-cap could use. At the venue's worst measured per-request latency (231ms,
-recorded next to the credentialed reader's own request cap) 9 s fits about 39
-requests, so the 48-per-60-s cap (:data:`SNAPSHOT_REQUESTS_PER_60S`) is the
-binding limit on a fast cycle and this budget the binding one on a slow cycle.
-The engine's ingest stage is 15 s (``Engine.ingest_deadline_s``) and the news
-stage inside it may take 5 (``news_stage_deadline_s``): 9 + 5 = 14 leaves the
-news poll its turn, and 9 stays under the router's own 12-second
-``deadline_s``, which is the only fetcher's deadline now that this is the sole
-option source. ``test_the_chain_budget_left_no_time_for_news`` fails the build
-if either sum is broken, which is how 11 seconds would have gone unnoticed
-until the news poll started being dropped.
+**Raised from 9.0, 3 Nov 2026, after-close** (read-only diagnosis:
+``docs/audit/research/webull-chain-timeout-2026-11-03.md``). The 9 s figure
+was sized against a 21-batch hot band, measured 24 Sep 2026 (WB-2 verifier
+round 4). By 3 Nov the hot band had grown to 25-27 batches (495-541 symbols
+logged across the day) -- not a config change; `select_universe`'s own
+`hot_max_dte` stayed at the default 45 days, so this is calendar drift (more
+distinct weekly expiries fall inside a fixed 45-day window six weeks later).
+At the venue's worst measured per-request latency (231ms, recorded next to
+the credentialed reader's own request cap), 26-27 batches alone take about
+6.0-6.2 s, leaving under 3 s of margin at the old 9.0 s budget against a
+3.0 s read timeout (the credentialed reader's own pinned read timeout) --
+margin thin enough that any single failure, or any per-batch latency a
+little above the 231ms design figure, could exhaust the budget before the
+sweep finishes.
+10.0 s buys one more full second of room against exactly that -- real, bounded
+by the cross-constant test below, but modest, not a guarantee that any given
+cycle with a failure now clears the 90% floor.
+
+**Not claimed: this is the fix for 3 Nov's degradation.** That day's 252
+below-floor cycles were logged with only 28 explicit "snapshot failed"
+timeouts between them (ruled out as the main driver: the option endpoint's
+own breaker never opened -- zero "breaker open" lines that day, and
+`BREAKER_THRESHOLD` is 3 -- and the rolling 60 s request limiter was never
+exhausted either -- zero "rate limit spent" lines). Most of that day's
+refusals (236 of 252) sat well under the 85% a single absorbed timeout would
+explain, which this budget bump does nothing for. The remaining, unmeasured
+possibility -- that real per-batch latency in production runs materially
+above the 231ms design figure -- needs `scripts/measure_webull_chain.py
+--cycles 30` run in-session (per its own documented usage), not a guess made
+after close against stale logs that do not record successful-request timing.
+
+Ten seconds is what the ingest arithmetic can still afford, not what the
+request cap could use. The 60-per-60-s cap (:data:`SNAPSHOT_REQUESTS_PER_60S`)
+is the binding limit on a fast cycle and this budget the binding one on a
+slow cycle. The engine's ingest stage is 15 s (``Engine.ingest_deadline_s``)
+and the news stage inside it may take 5 (``news_stage_deadline_s``): 10 + 5 =
+15 leaves the news poll its turn with zero spare seconds -- the nominal sum,
+not a hard wall. ``budget_left()`` is checked *before* each request and never
+pre-empts one in flight (this docstring's own opening line): a request
+dispatched one instant before the budget runs out can still cost its own
+full read timeout, so the real worst case for one cycle's chain fetch is this
+budget plus one such timeout, not the budget alone -- true at the old 9.0 s
+figure too (worst case 12.0 s against a 9.0 s nominal), one second larger now
+than before this change. This was never bounded by a test and still is not;
+the router's own 12-second ``deadline_s`` -- the only fetcher's deadline now
+that this is the sole option source -- does not catch it either, because that
+check only skips a fetcher not yet called, and there is no second fetcher
+left to skip. 10 stays under that ``deadline_s`` only nominally, by the same
+margin as before. This is the ceiling, not a rounder number chosen for
+convenience: 11 would leave the news poll short even nominally.
+``test_the_chain_budget_left_no_time_for_news`` fails the build if either sum
+is broken, which is how an unnoticed change here would surface before the
+news poll started being dropped.
 """
 
 HOT_MIN_COVERAGE = 0.90
@@ -203,7 +244,8 @@ of :data:`SNAPSHOT_REQUESTS_PER_60S`. At 582 measured warm contracts (F4) that
 is 30 batches -- about five cycles at the full six. Under the sandbox figure
 of 24 a 60 s window, a 21-batch hot band left 3, so the same sweep took
 about ten cycles (WB-2 verifier round 4 measured 21 hot + 3 warm in steady
-state on the fixture); at 48 it leaves 27 and the six-batch ceiling binds."""
+state on the fixture); at 60 it leaves 39 and the six-batch ceiling still
+binds (39 well above 6, same as the 27 it left at the previous cap of 48)."""
 
 WARM_MAX_AGE_S = 900.0
 """A warm row is dropped from the cache once we have held it this long,
@@ -216,27 +258,56 @@ A dropped row is never shown younger than it is either way: the row a
 caller reads still carries its true vendor stamp via :func:`_stamped`,
 which this constant's retention decision never touches."""
 
-SNAPSHOT_REQUESTS_PER_60S = 48
+SNAPSHOT_REQUESTS_PER_60S = 60
 """Requests to the option-SNAPSHOT endpoint permitted in any rolling
 60-second window, hot and warm combined. Webull's confirmed production limit
 is 60 per 60 s per ``app_key`` per endpoint
 (``docs/audit/webull-rate-limits-2026-09-27.md``, quoting the vendor's rate
-limit page; 30 in sandbox), and 48 is 80% of it -- the same margin the
-sandbox-sized 24-of-30 kept. The margin is not a budget for other callers
-(nothing else uses the data key in session); it is what covers the vendor
-not saying whether its window is rolling or fixed, and any request that lands
-later than the instant it was counted at. A 429 opens the reader's breaker
-for 900 s (the credentialed reader's ``BREAKER_COOLDOWN_S``): a quarter hour with no
-option book and every held position unpriced. (Design D4 recommended 120 s;
-that was never implemented.) Only a 429, and any failure that is not purely a
-timeout, still costs the full 900 s: since group O-B a run made ONLY of read or
+limit page; 30 in sandbox).
+
+**Set to the full confirmed 60, with no margin left below it, by operator
+decision (27/28 Oct 2026).** The operator's own message was terse and
+typo-laden -- "puy 60 hitd prt min as max" -- read in good faith as "put 60
+hits per min as max": the rate-limit figure he had said earlier he would
+supply ("I will give you rate limit... once I give you you can start on
+it"). This constant held 48 (80% of the confirmed 60 -- the same margin the
+sandbox-sized 24-of-30 kept) from WO-E (commit ``e5053c1``) until this
+decision; the 80%-margin framing is retired, not extended, by his explicit
+instruction to use the full number, "60 as max".
+
+**Not claimed: this is free of risk.** The 12 requests of margin below 60
+that the previous value kept existed to cover exactly what is now
+unguarded: the vendor not saying whether its window is rolling or fixed, any
+request that lands later than the instant it was counted at, and -- the
+category of risk :class:`_RollingRequestLimiter`'s own docstring reasons
+about, and that ``docs/audit/WEBULL-ARMING-READINESS-2026-09-25.md`` item
+N11 reasoned about for the live reader and the measurement tool specifically
+-- a second concurrent caller on the same ``app_key`` and endpoint (a
+restart's old process still finishing, a blue-green candidate, a stray
+second reader) landing inside this process's own count. N11's own arithmetic
+only came out "under the production 60" because both sides of that overlap
+were bounded by the then-current, far smaller cap (24); at today's 60, with
+zero margin, the same overlap is unguarded -- any such overlap, any clock
+skew between this process and the vendor's own window, or the window being
+fixed rather than rolling, can now trip a 429 with no slack at all. A 429
+opens the reader's breaker for 900 s (the credentialed reader's
+``BREAKER_COOLDOWN_S``): a quarter hour with no option book and every held
+position unpriced. (Design D4 recommended 120 s; that was never
+implemented.) Only a 429, and any failure that is not purely a timeout,
+still costs the full 900 s: since group O-B a run made ONLY of read or
 connect timeouts waits 30 s, doubling to the same 900 s cap, and then sends a
 single probe, so three slow reads at the open (1 Oct 2026, 09:30:09-:13) no
 longer blind the chain for sixteen minutes; the probes stay far inside this cap
 (``tests/test_the_open_time_breaker.py``).
 
-So this cap is meant to stay under the limit, not merely to survive tripping it; the
-breaker is a second line of defence, not a plan.
+This applies to both rate-capped option endpoints: this constant (the
+option-SNAPSHOT endpoint) and :data:`LISTING_REQUESTS_PER_60S` (the
+option-contract-LIST endpoint) -- tracked in separate ledgers, raised to the
+same full 60 by the same decision.
+
+So this cap is meant to stay under the limit, not merely to survive tripping
+it; the breaker is a second line of defence, not a plan -- and at 60, with no
+margin, that second line is all that is left once the first is spent.
 
 Measured on 2026-09-28 at the previous figure of 24: every in-session cycle
 logged "rolling 60s rate limit spent; 2-3 of 6 batches left unasked".
@@ -250,7 +321,16 @@ Checked hot batch by hot batch, then warm batch by warm batch, in the same
 call order :meth:`WebullChainBuilder._fetch_uncached` already asks them in --
 so the hot band, asked first every cycle, always gets first claim on
 whatever this window allows, and warm gets only what is left, never the
-other way around."""
+other way around.
+
+**Rollback.** This is a module-level constant, not a config dial: no
+settings-table row and no ``TBOT_*`` environment variable is involved. To
+roll back, set this constant and :data:`LISTING_REQUESTS_PER_60S` back to 48
+in this file (``src/tbot/data/webull_chain.py``) and restart; there is no row
+to clear and nothing a ``config_sync`` run touches. Evidence trail:
+``docs/audit/webull-rate-limits-2026-09-27.md`` (the confirmed vendor figures)
+and commit ``e5053c1`` ("WO-E: production request cap (48/60s)...", the
+commit that first set 48)."""
 
 STOCK_SNAPSHOT_REQUESTS_PER_60S = 30
 """Requests to the STOCK-snapshot endpoint the held-position watch may send in any rolling 60 s
@@ -271,13 +351,17 @@ WATCH_SCANS_REMEMBERED = 3
 short cycle (a breaker, a timeout, a cut batch) says little about what the next full one will ask,
 so a single small count must not open the door to the watch."""
 
-LISTING_REQUESTS_PER_60S = 48
+LISTING_REQUESTS_PER_60S = 60
 """The same cap, tracked independently, for the option-contract-LIST
-endpoint (confirmed 60 per 60 s in production as well). Webull limits each
-endpoint separately (design section 10), so a busy cold listing page-through
-must never spend the snapshot endpoint's budget, and a snapshot-heavy cycle
-must never starve a listing refresh of its own allowance -- and a listing
-that pages hundreds of times (a runaway cursor, a corrupt response) is capped
+endpoint (confirmed 60 per 60 s in production as well), raised to the full
+confirmed 60 by the same operator decision (27/28 Oct 2026) that raised
+:data:`SNAPSHOT_REQUESTS_PER_60S`, and with the same margin removed -- see
+that constant's own docstring for the operator's words, the risk this drops,
+and the rollback (both constants move together). Webull limits each endpoint
+separately (design section 10), so a busy cold listing page-through must
+never spend the snapshot endpoint's budget, and a snapshot-heavy cycle must
+never starve a listing refresh of its own allowance -- and a listing that
+pages hundreds of times (a runaway cursor, a corrupt response) is capped
 exactly like every other endpoint rather than trusted to the wall-clock
 budget alone."""
 
@@ -435,7 +519,7 @@ class _RollingRequestLimiter:
     is actually dispatched (:meth:`WebullChainBuilder._dispatch_instant`: the
     cycle's ``now`` plus the seconds this cycle has spent), not the cycle's
     ``now`` itself. With a 9-second budget a request can leave 9 seconds after
-    the ``now`` it was counted at, and 48 late requests counted at the cycle
+    the ``now`` it was counted at, and 60 late requests counted at the cycle
     start would be forgotten 9 seconds early: the next cycle would see an empty
     window while the vendor's still held them.
 
@@ -443,8 +527,12 @@ class _RollingRequestLimiter:
     key.** Webull counts per ``app_key``, not per process. A restart (launchd
     brings a crashed bot back within seconds) or a blue-green candidate booted
     beside the running bot each start with an empty in-memory list, and at a
-    cap of 48 two such lists sum past 60: the second process's cold first
-    cycle (about 28 requests) lands on top of the first one's steady 27-48. A
+    cap of 60 (the operator's 27/28 Oct 2026 decision, no margin left below
+    the vendor's own ceiling -- see :data:`SNAPSHOT_REQUESTS_PER_60S`) two
+    such lists sum past 60 the moment either one is near its own full window:
+    the second process's cold first cycle (about 28 requests) lands on top of
+    the first one's steady 27-60, and at the previous cap of 48 that overlap
+    still had 12 requests of room; at 60 it has none. A
     429 then opens the reader's breaker for 900 s, which is a quarter hour with
     no option book. So every send is also written to a small ledger file, in a
     directory that does NOT depend on the bot's data directory (a candidate
@@ -491,8 +579,12 @@ class _RollingRequestLimiter:
     this change cannot see the outgoing process's sends. And the
     check-then-record pair is not one atomic step across processes, so two
     processes deciding in the same few milliseconds can each pass by one
-    request; the 12 requests of margin under the vendor's 60 are what cover
-    that.
+    request. At the previous cap (48) the 12 requests of margin under the
+    vendor's 60 covered that; at this constant's current value (60, no
+    margin left below the vendor's own ceiling) nothing covers it -- a race
+    decided in the same few milliseconds can now trip a 429, which is the
+    unguarded exposure the operator's 27/28 Oct 2026 decision accepted (see
+    :data:`SNAPSHOT_REQUESTS_PER_60S`).
 
     **One exception to "counts from memory", and it is a blind window.** A
     limiter that has NEVER read the ledger successfully and finds it
@@ -1335,6 +1427,7 @@ class WebullChainBuilder:
         underlying: str = "TSLA",
         band: SelectionBand = _DEFAULT_BAND,
         held_provider: Callable[[], Iterable[str]] | None = None,
+        warm_suspend_held_provider: Callable[[], Iterable[str]] | None = None,
         budget_s: float = BUDGET_S,
         hot_min_coverage: float = HOT_MIN_COVERAGE,
         warm_requests_per_cycle: int = WARM_REQUESTS_PER_CYCLE,
@@ -1355,6 +1448,11 @@ class WebullChainBuilder:
         self._underlying = underlying
         self._band = band
         self._held_provider = held_provider
+        # LONG-TERM-WARM (4 Nov 2026): `None` (every other construction -- the tests, the
+        # research replays, and this builder before tonight) falls back to `held_provider`'s own
+        # set below, so nothing but the one call site that passes this changes behaviour. app.py
+        # passes `held_provider`'s set MINUS any long-term lot: see its own call site for why.
+        self._warm_suspend_held_provider = warm_suspend_held_provider
         self._budget_s = float(budget_s)
         self._hot_min_coverage = float(hot_min_coverage)
         self._warm_requests_per_cycle = int(warm_requests_per_cycle)
@@ -1560,6 +1658,16 @@ class WebullChainBuilder:
 
         held = frozenset(self._held_provider()) if self._held_provider else (
             frozenset())
+        # LONG-TERM-WARM: which held symbols should SUSPEND the warm sweep (HELD-WATCH-A,
+        # below) is answered separately from which symbols get the unconditional hot-tier
+        # guarantee above `select_universe` gives every held position -- the two must never be
+        # the same variable. `held` keeps every held symbol, long-term included, so a held
+        # long-term lot is still never left unquoted. A separate, narrower provider decides
+        # warm suspension so a long-term lot alone does not also starve new long-term candidates
+        # (see the suspend check below).
+        warm_suspend_held = (
+            frozenset(self._warm_suspend_held_provider())
+            if self._warm_suspend_held_provider is not None else held)
         universe = select_universe(listing, ref_spot, self._atm_iv_by_expiry,
                                    now, held, self._band, self._last_delta,
                                    underlying=self._underlying)
@@ -1570,10 +1678,21 @@ class WebullChainBuilder:
         # a probed symbol that got no answer still needs asking, exactly like
         # any other hot candidate nobody has data for yet.
         to_ask = [s for s in hot_symbols if s not in probe_answers]
-        asked_answers, _hot_asked = self._ask(
+        asked_answers, hot_dispatched = self._ask(
             to_ask, budget_left, now, request_cap=None)
         hot_answers = {**probe_answers, **asked_answers}
         asked_hot = len(universe.hot)
+        # `hot_dispatched` (from `_ask`'s own second return value, previously
+        # discarded here) is how many of `to_ask` actually left in a batch
+        # this cycle -- it is SMALLER than `len(to_ask)` exactly when the
+        # budget or the rolling rate limit cut the loop short. Surfaced on
+        # the refusal path below (never changes `coverage` or the floor
+        # itself) so a low-coverage cycle's cause -- ran out of time/limit
+        # before asking everyone, vs. asked everyone and the vendor did not
+        # answer -- is visible in the log instead of indistinguishable
+        # (2026-11-04, live-session read-only finding: the two were
+        # previously conflated into one number).
+        hot_dispatched_total = len(probe_answers) + len(hot_dispatched)
         # Cache whatever was actually observed now, before the coverage
         # check below -- not only on a cycle that goes on to ship a book.
         # A cold start's COLD_IV estimate is deliberately wide (it must
@@ -1640,12 +1759,15 @@ class WebullChainBuilder:
             else:
                 log.warning(
                     "webull_chain: hot coverage %.0f%% (%d/%d) below the "
-                    "%.0f%% floor; refusing the cycle rather than shipping "
-                    "a partial book", coverage * 100, answered_hot,
-                    asked_hot, self._hot_min_coverage * 100)
+                    "%.0f%% floor (%d/%d of the selected symbols were "
+                    "actually dispatched this cycle); refusing the cycle "
+                    "rather than shipping a partial book", coverage * 100,
+                    answered_hot, asked_hot, self._hot_min_coverage * 100,
+                    hot_dispatched_total, asked_hot)
                 self.last_refusal = (
                     f"hot coverage {coverage * 100:.0f}% "
-                    f"({answered_hot}/{asked_hot})")
+                    f"({answered_hot}/{asked_hot}, "
+                    f"{hot_dispatched_total}/{asked_hot} dispatched)")
             return None
 
         # Excludes anything the probe (or the hot ask above) already
@@ -1659,9 +1781,27 @@ class WebullChainBuilder:
         # yields its batches to the watch, which reads that lot between cycles from the same
         # window. Off by default in the constructor, so every other construction -- the tests, the
         # research replays -- sweeps exactly as before.
+        #
+        # LONG-TERM-WARM (4 Nov 2026): `warm_suspend_held`, not `held`. The held-watch record
+        # this trades away is read-only research evidence
+        # (`tests/test_nothing_in_the_trading_path_reads_the_held_watch_record`) -- no live
+        # decision depends on it -- while the warm tier is live new-candidate data for every
+        # strategy whose own target DTE sits past `hot_max_dte` (long-term's 14-90 days, since
+        # tonight's hot-band narrowing to 21 days, LONG-TERM-WARM's own prior entry). Suspending
+        # it for the research record's sake was free before tonight, because long-term's whole
+        # DTE range sat inside the old `hot_max_dte=45` and never needed the warm tier at all.
+        # It is no longer free: the live book showed `warm 0/0` on 155 of 254 cycles today (4 Nov
+        # 2026, `logs/tbot.err.log`), each one while a position -- that day, long-term's own
+        # first lot -- was held, which would have left long-term unable to find a SECOND
+        # candidate (R20/R21 allow more than one open lot) for as long as the first stayed open.
+        # app.py's `warm_suspend_held_provider` excludes a long-term-only lot from this check, so
+        # the warm sweep (and so long-term's own next candidate) keeps running while nothing but
+        # a long-term lot is held, and still suspends -- exactly as before -- the moment any
+        # short-dated lot (opening_drive/macd_rsi/strategy_space) is open, preserving the
+        # held-watch record for the holds it was actually measured against.
         warm_cap = self._warm_requests_per_cycle
         if self._suspend_warm_while_held:
-            suspended = bool(held)
+            suspended = bool(warm_suspend_held)
             if suspended:
                 warm_cap = 0
             if suspended != self._warm_suspended:

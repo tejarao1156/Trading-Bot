@@ -33,21 +33,22 @@ from fastapi.testclient import TestClient
 
 import tbot.app as app_module
 from tbot.app import _make_proposer, _no_contract_reason, build
-from tbot.compute.opening_drive import STRATEGY as OPENING_DRIVE
-from tbot.compute.opening_drive import (
+from tbot.data.bars import Bar, BarSeries
+from tbot.engine import CycleResult
+from tbot.market_calendar import ET, session_for
+from tbot.ops.health import Level
+from tbot.shadow_learning.compute.opening_drive import STRATEGY as OPENING_DRIVE
+from tbot.shadow_learning.compute.opening_drive import (
     DriveFunnel,
     DriveReading,
     drive_funnel,
     select_contract,
 )
-from tbot.data.bars import Bar, BarSeries
-from tbot.engine import CycleResult
-from tbot.market_calendar import ET, session_for
-from tbot.ops.health import Level
 from tbot.web.api import create_app
 from tests._recorded_drive_chains import BASE, VARIANTS, recorded_chains, vols_for
 from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
+from tests.legacy_friday import LEGACY_FRIDAY
 
 LIVE_CAP = 137.95
 """The drive's budget on 13 Oct 2026: 40% of the $344.88 trading base."""
@@ -276,6 +277,9 @@ def app(tmp_path):
     # ceiling, which lets the capture's faster contracts through the decay stage and moves the
     # stage that binds). tests/legacy_entry_horizon.py.
     a.config.update(LEGACY_ENTRY_HORIZON)
+    # And at the $250 cap and the 45-day window these refusals were measured under (FRIDAY-MODE,
+    # 19 Oct 2026, moved them on paper; tests/legacy_friday.py).
+    a.config.update(LEGACY_FRIDAY)
     yield a
     a.close()
 

@@ -22,12 +22,13 @@ from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 
-from tbot.compute.opening_drive import DriveReading
 from tbot.compute.volatility import VolReading
 from tbot.config import load_config
 from tbot.data.chain import ChainSnapshot, OptionQuote, parse_cboe
 from tbot.market_calendar import ET
+from tbot.shadow_learning.compute.opening_drive import DriveReading
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
+from tests.legacy_friday import LEGACY_FRIDAY
 
 FIXTURES = Path(__file__).parent / "fixtures"
 CBOE = FIXTURES / "tsla_chain_20260903.json.gz"
@@ -192,7 +193,9 @@ VARIANTS: dict[str, Variant] = {
 }
 BUDGETS: dict[str, float | None] = {"none": None, "cap138": 137.95}
 
-BASE = {**load_config({}), **LEGACY_ENTRY_HORIZON}
+# The golden selections were produced at the $250 cap and the 45-day window, before FRIDAY-MODE
+# (19 Oct 2026) moved them on paper (tests/legacy_friday.py).
+BASE = {**load_config({}), **LEGACY_ENTRY_HORIZON, **LEGACY_FRIDAY}
 """The drive's configuration as shipped, no environment overlaid -- at the two-hour entry decay
 horizon the frozen picks were taken under (43f05cf, a 65% a day ceiling).
 

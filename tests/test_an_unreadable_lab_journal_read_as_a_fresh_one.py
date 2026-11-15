@@ -13,7 +13,7 @@ honour it.
 """
 from pathlib import Path
 
-from tbot.research.lab_journal import LabJournal
+from tbot.shadow_learning.research.lab_journal import LabJournal
 
 
 def test_an_unreadable_lab_journal_read_as_a_fresh_one(tmp_path, monkeypatch):

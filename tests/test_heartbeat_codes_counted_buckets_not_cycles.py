@@ -20,7 +20,7 @@ bucket touched, not once per cycle -- exactly the discrepancy this file's own
 """
 import datetime as dt
 
-from tbot.research.lab_heartbeat import BookBeat, Heartbeat, summarise
+from tbot.shadow_learning.research.lab_heartbeat import BookBeat, Heartbeat, summarise
 
 T0 = dt.datetime(2026, 9, 8, 14, 30, 5, tzinfo=dt.UTC)  # inside one 5-minute bucket
 

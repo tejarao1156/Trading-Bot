@@ -25,9 +25,9 @@ from __future__ import annotations
 from test_signal_desk import NOW, _rows, chain  # noqa: F401  (fixture)
 from test_signal_desk_ceiling import _view
 
-from tbot.compute.signal_desk import propose_signal_desk
 from tbot.config import load_config
 from tbot.ops.health import Level
+from tbot.shadow_learning.compute.signal_desk import propose_signal_desk
 
 # Matches the live example in the finding: raw confidence (0.776 at RSI 82)
 # sits above the bar, but the chart cap -- 0.8x the bar, as at live money --

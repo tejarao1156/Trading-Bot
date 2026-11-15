@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 from freezegun import freeze_time
 from macd_rsi_watch_support import MON, et
 
-from tbot.compute.macd_rsi_watch import EVIDENCE_DOC, PAPER_EXPERIMENT_LINE
+from tbot.shadow_learning.compute.macd_rsi_watch import EVIDENCE_DOC, PAPER_EXPERIMENT_LINE
 from tbot.storage.watch_log import WatchLog
 from tbot.web import macd_rsi_watch_view as view
 from tbot.web.api import DashboardState, create_app
@@ -242,22 +242,27 @@ def test_the_page_called_the_rule_profitable(tmp_path):
 
 
 def test_the_page_markup_carries_the_experiment_line_before_any_data():
+    """UI-8 step 1 (2026-11-05): the SPY and QQQ pages are cut (dashboard-only; the backend,
+    macd_rsi_watch.py, is untouched and keeps computing both). TSLA's own page survives, folded
+    into the Shadow/Learning tab with no tab of its own any more -- it is the record-only
+    "learned_15m" profile, not the real strategy's own panel (which stays on Paper Trading)."""
     from tests.test_dashboard_render import INDEX
 
     page = INDEX.read_text(encoding="utf-8")
-    for low in ("tsla", "spy", "qqq"):                  # one tab, one pane, one section each
-        sec = re.search(rf'<section class="s12" id="mw-sec-{low}">.*?</section>', page,
-                        re.S).group(0)
-        text = " ".join(htmllib.unescape(re.sub(r"<[^>]+>", " ", sec)).split())
-        assert "PAPER EXPERIMENT, NOT A MEASURED EDGE" in text, low
-        assert "No profit is promised" in text and "none of 12 pre-registered forms" in text
-        assert not _FORBIDDEN.search(text)
-        assert not re.search(r"<(button|form|input|select)\b|onclick", sec, re.I), \
-            "the MACD/RSI tab carries a control"
-        for ident in ("mw-body", "mw-asof", "t-mw", "mw-note"):
-            assert f'id="{ident}-{low}"' in sec, (low, ident)
-        assert f'<a class="tab" data-tab="mw{low}" href="#mw{low}">' in page
-        assert f'id="pane-mw{low}" data-pane="mw{low}"' in page
+    for low in ("spy", "qqq"):
+        assert f'id="mw-sec-{low}"' not in page, f"the {low} MACD/RSI page should be gone"
+        assert f'data-tab="mw{low}"' not in page
+    sec = re.search(r'<section class="s12" id="mw-sec-tsla">.*?</section>', page,
+                    re.S).group(0)
+    text = " ".join(htmllib.unescape(re.sub(r"<[^>]+>", " ", sec)).split())
+    assert "PAPER EXPERIMENT, NOT A MEASURED EDGE" in text
+    assert "No profit is promised" in text and "none of 12 pre-registered forms" in text
+    assert not _FORBIDDEN.search(text)
+    assert not re.search(r"<(button|form|input|select)\b|onclick", sec, re.I), \
+        "the MACD/RSI panel carries a control"
+    for ident in ("mw-body", "mw-asof", "t-mw", "mw-note"):
+        assert f'id="{ident}-tsla"' in sec, ident
+    assert '<a class="tab" data-tab="shadow" href="#shadow">' in page
 
 
 # ----------------------------------------------------------------------- the sample floor
@@ -464,16 +469,26 @@ def test_the_page_called_the_rule_profitable_on_the_drawn_panel(tmp_path):
 def test_the_macd_rsi_panel_is_drawn_from_the_page_refresh():
     """Upstream and downstream: the page makes ONE read for all three symbols in refresh() (every
     extra read is one more request a refresh and one more route a stub server must serve), keeps
-    the answer on D, and paint() draws it on the MACD/RSI tab."""
+    the answer on D, and paint() draws TSLA's on the Shadow/Learning tab.
+
+    UI-8 step 1 (2026-11-05): SPY and QQQ are no longer drawn anywhere on the dashboard (their
+    pages are cut; the backend still computes and serves both in the one /api/watch_macd_rsi
+    read, proved by the `D.mw` assertion below, which this file's own backend-level tests
+    exercise directly). TSLA's panel moved from its own "mwtsla" tab to "shadow" -- it is the
+    record-only "learned_15m" watcher profile, not the real strategy's own panel on Paper
+    Trading.
+    """
     from tests.test_dashboard_render import script_code
 
     code = script_code()
     refresh = code.split("async function refresh(")[1].split("function paint(")[0]
-    assert refresh.count("/api/watch_macd_rsi") == 1
-    assert 'D.mw=await get("/api/watch_macd_rsi?symbol=all")' in refresh
+    assert refresh.count("/api/shadow_learning/watch_macd_rsi") == 1
+    assert 'D.mw=await get("/api/shadow_learning/watch_macd_rsi?symbol=all")' in refresh
     paint = code.split("function paint(")[1]
-    for low in ("tsla", "spy", "qqq"):
-        assert re.search(rf'dr\("mw{low}","mw-body-{low}",\(\)=>renderMacdWatch\(D\.mw,"{low.upper()}"\)\)',
-                         paint), low
-    assert ('const TABS=["home","trades","graphs","news","market","mwtsla","mwspy","mwqqq",'
-            '"learning","system"]') in code
+    assert re.search(r'dr\("shadow","mw-body-tsla",\(\)=>renderMacdWatch\(D\.mw,"TSLA"\)\)',
+                     paint)
+    for low in ("spy", "qqq"):
+        assert f'mw-body-{low}' not in paint, f"{low} should no longer be drawn"
+    # UI-8's own two-tab cut stands; 8 Nov added two more, deliberately, on top of it
+    # (LLM Council, Data) -- not a regrowth of the twelve this cut removed.
+    assert 'const TABS=["paper","shadow","llm-council","data"]' in code

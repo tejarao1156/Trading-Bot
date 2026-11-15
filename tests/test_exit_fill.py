@@ -710,10 +710,10 @@ def test_the_boot_line_named_both_values_and_where_each_came_from(caplog):
 
 def test_a_prod_pin_is_a_pin_not_a_ceiling_and_prod_keeps_the_old_lab():
     """The Strategy Lab prices its exits with no concession and no retry whatever the dial
-    says: it has no venue to decline anything (``research/lab.py`` passes neither)."""
+    says: it has no venue to decline anything (``shadow_learning/research/lab.py`` passes neither)."""
     import inspect
 
-    import tbot.research.lab as lab_mod
+    import tbot.shadow_learning.research.lab as lab_mod
 
     src = inspect.getsource(lab_mod)
     assert "concession_ticks" not in src and "retry_max_in_cycle" not in src

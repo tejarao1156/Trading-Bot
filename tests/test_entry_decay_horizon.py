@@ -34,8 +34,7 @@ import pytest
 import tbot
 import tbot.app as app_mod
 from tbot.app import build
-from tbot.compute import opening_drive as od
-from tbot.compute.opening_drive import select_contract
+from tbot.compute import contract_selection as cs
 from tbot.compute.repricer import round_to_tick
 from tbot.config import (
     DEFAULTS,
@@ -58,6 +57,7 @@ from tbot.risk.exits import (
     entry_decay_ceiling,
     entry_decay_horizon_hours,
 )
+from tbot.shadow_learning.compute.opening_drive import select_contract
 from tbot.storage import config_sync
 from tbot.storage.config_sync import apply_overlay, remedy_for
 from tbot.storage.config_table import BOUNDS, validate_overlay
@@ -216,7 +216,7 @@ def test_a_nan_mid_under_a_finite_theta_passed_the_decay_ceiling():
         assert _pick([q], load_config(env={})) is None
     # and at the DECAY stage itself, which is where the guard lives in the drive: the stage
     # the selection and the funnel both ask (``DriveFilter.slow_enough``), at every horizon
-    from tbot.compute.opening_drive import DriveFilter
+    from tbot.shadow_learning.compute.opening_drive import DriveFilter
 
     for horizon in (0.5, 1.0, 2.0):
         flt = DriveFilter.build(_read(), asof=DAY, vols=None, budget=250.0, offered=None,
@@ -381,7 +381,7 @@ def test_a_two_hour_horizon_changed_the_old_pick(monkeypatch):
     absent = _drive_picks({k: v for k, v in cfg.items() if k != KEY}, books)
 
     with monkeypatch.context() as patched:
-        patched.setattr(od, "entry_decay_horizon_hours", lambda config=None: 2.0)
+        patched.setattr(cs, "entry_decay_horizon_hours", lambda config=None: 2.0)
         old = _drive_picks(cfg, books)
 
     assert new == old, {k: (old[k], new[k]) for k in new if new[k] != old[k]}
@@ -580,14 +580,14 @@ def test_the_two_entry_filters_read_the_horizon_through_one_function():
                 if isinstance(n, ast.Constant) and isinstance(n.value, str)}
         return called, names, keys
 
-    for path, owner, fn in ((SRC / "compute" / "opening_drive.py", "DriveFilter", "build"),
+    for path, owner, fn in ((SRC / "compute" / "contract_selection.py", "DriveFilter", "build"),
                             (SRC / "app.py", None, "_make_proposer")):
         called, names, keys = calls(path, owner, fn)
         assert "entry_decay_horizon_hours" in called, f"{fn} does not call the one reader"
         assert "ENTRY_DECAY_HORIZON_HOURS" not in names, f"{fn} still names the pinned constant"
         assert KEY not in keys, f"{fn} reads the key itself instead of through the function"
     # and the selection really goes through that stage object (not a second copy of the ceiling)
-    _, select_names, _ = calls(SRC / "compute" / "opening_drive.py", None, "select_contract")
+    _, select_names, _ = calls(SRC / "compute" / "contract_selection.py", None, "select_contract")
     assert "DriveFilter" in select_names
 
 
@@ -735,7 +735,7 @@ def test_the_entry_arms_registry_pooled_picks_made_under_a_different_decay_horiz
     so output made under another rule never pools with the old. The horizon decides it now, and
     a hash that did not move with it would pool 130%-a-day picks with 65%-a-day ones. Adding the
     key moves every registry hash ONCE, which is expected; moving the value moves it again."""
-    from tbot.research import entry_arms as ea
+    from tbot.shadow_learning.research import entry_arms as ea
     from tests.test_entry_arms import CFG
 
     assert KEY in ea.SELECTION_CONFIG_KEYS

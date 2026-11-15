@@ -36,6 +36,7 @@ from tests._capital_support import (
     stored_event,
 )
 from tests.legacy_caps import LEGACY_CAPS
+from tests.legacy_friday import LEGACY_FRIDAY
 from tests.test_closed_trades_panel import OCC, _pair
 
 UTC = dt.UTC
@@ -65,7 +66,9 @@ def served(tmp_path: Path, *, events=(), fixture: bool = True, open_position: bo
     # At the position share the file's dollar figures ($172.27 on $689.08, "25% of the $1,000.01
     # trading base") were written at; the shipped share became 0.40 on 13 Oct 2026, paper only.
     # tests/legacy_caps.py; tests/test_the_operator_caps.py covers what ships.
-    cfg = {**load_config({}), **LEGACY_CAPS, "capital": 1000.0, **(config or {})}
+    # And at the $250 per-contract cap the sentence "at most $250.00" names (FRIDAY-MODE, 19 Oct
+    # 2026, took the paper cap to $1,500). tests/legacy_friday.py.
+    cfg = {**load_config({}), **LEGACY_CAPS, **LEGACY_FRIDAY, "capital": 1000.0, **(config or {})}
     # What the boot does: with the switch off the table is not read, so the book has no events.
     replay = {} if cfg.get("capital_events_enabled", True) else {"capital_events": []}
     pf = rebuild_portfolio(conn, 1000.0, **replay) if portfolio else None
@@ -97,8 +100,9 @@ def test_the_trades_contract_broke_the_page_it_was_built_against(tmp_path):
     """Every key the page already read is still there, in its place, with its value.
 
     The new fields are APPENDED: a row keeps its old keys byte for byte, in order, and gains
-    ``balance_after`` and ``counted`` after ``postmortem``; the answer gains ``running`` and
-    ``timeline``. No route was added: the page still reads the same two endpoints.
+    ``balance_after`` and ``counted`` after ``postmortem``, then ``post_exit_trace``
+    (OPERATOR-MANUAL-CLOSE part B) last; the answer gains ``running`` and ``timeline``. No route
+    was added: the page still reads the same two endpoints.
     """
     conn = small_ledger(tmp_path)
     client, _pf, _state = small_client(conn)
@@ -111,7 +115,8 @@ def test_the_trades_contract_broke_the_page_it_was_built_against(tmp_path):
         assert key in body, f"/api/trades lost or never gained {key!r}"
     for row, old in zip(body["trades"], expected, strict=True):
         keys = list(row)
-        assert keys[-3:] == ["postmortem", "balance_after", "counted"], keys[-4:]
+        assert keys[-4:] == ["postmortem", "balance_after", "counted", "post_exit_trace"], (
+            keys[-5:])
         for k, v in old.items():
             if k == "clock_note":
                 continue                        # depends on the exit rules the state carries
@@ -121,8 +126,17 @@ def test_the_trades_contract_broke_the_page_it_was_built_against(tmp_path):
     app = create_app(DashboardState(config={}))
     paths = {r.path for r in app.routes if hasattr(r, "path")}
     assert not [p for p in paths if "capital" in p], "a capital route was added: the page reads /api/trades"
+    # The 3 routes LLM-CONSOLE pinned (long_term apply/dismiss, manual_close request) are the
+    # only ones allowed a write method; every other route stays GET/HEAD only.
+    pinned_write_paths = {"/api/long_term/council_proposals/{key}/apply",
+                           "/api/long_term/council_proposals/{key}/dismiss",
+                           "/api/manual_close/{occ_symbol}/request"}
     for route in app.routes:
-        assert (getattr(route, "methods", None) or set()) <= {"GET", "HEAD"}, route.path
+        methods = getattr(route, "methods", None) or set()
+        if route.path in pinned_write_paths:
+            assert methods - {"GET", "HEAD", "OPTIONS"} == {"POST"}, route.path
+            continue
+        assert methods <= {"GET", "HEAD"}, route.path
 
 
 def test_the_running_balance_changed_the_trades_with_no_events(tmp_path):

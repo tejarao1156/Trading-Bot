@@ -883,4 +883,8 @@ def test_the_take_profit_had_no_production_reader_in_the_engine():
     assert isinstance(rules, ast.Call) and rules.func.attr == "_rules_for_position", ast.dump(rules)
     assert Engine.__dataclass_fields__["macd_rsi_take_profit"].default is None
     assert [r.value for r in ExitReason].count("macd_rsi_exit") == 1
-    assert len(list(ExitReason)) == 14, "the take-profit added an exit reason"
+    # 15, not 14: OPERATOR-MANUAL-CLOSE (9 Nov 2026) added ExitReason.OPERATOR_MANUAL, a reason
+    # should_exit itself never returns (Engine._run_exits constructs it directly, before either
+    # should_exit or long_term_exits.decide is called) -- unrelated to the take-profit this test
+    # guards, but the exhaustive count has to move together with the real enum.
+    assert len(list(ExitReason)) == 15, "the take-profit added an exit reason"

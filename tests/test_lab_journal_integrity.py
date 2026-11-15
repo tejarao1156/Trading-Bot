@@ -22,9 +22,9 @@ import json
 import pytest
 
 from tbot.config import load_config
-from tbot.research import lab_journal
-from tbot.research.lab import StrategyLab
-from tbot.research.lab_journal import LabJournal
+from tbot.shadow_learning.research import lab_journal
+from tbot.shadow_learning.research.lab import StrategyLab
+from tbot.shadow_learning.research.lab_journal import LabJournal
 
 
 def _line(key: str) -> str:

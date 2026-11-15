@@ -21,12 +21,12 @@ from test_strategy_lab import _quote
 from tbot.compute.decision import sized_for_level
 from tbot.compute.marketview import build_view
 from tbot.compute.regime import Extension, Momentum
-from tbot.compute.signal_desk import LIVE_SIGNALS, propose_signal_desk
 from tbot.config import load_config
 from tbot.data.chain import ChainSnapshot
 from tbot.engine import CycleResult
 from tbot.ops.health import Level
-from tbot.research.lab_signals import SIGNALS, reading_for
+from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS, propose_signal_desk
+from tbot.shadow_learning.research.lab_signals import SIGNALS, reading_for
 
 NOW = dt.datetime(2026, 9, 8, 14, 30, tzinfo=dt.UTC)      # 10:30 ET, a full session
 
@@ -131,6 +131,58 @@ def test_a_disabled_signal_is_reported_off_and_never_scored(hot_view, cfg):
     assert "conviction: up" in note
 
 
+# ----------------------------------------------- configured tunable thresholds
+def test_mean_reversions_configured_rsi_band_reaches_the_real_signal(hot_view, cfg):
+    """CONSOLE-RELIABILITY (13 Nov 2026): `signal_desk_mean_reversion_rsi_high`
+    is a real settings key (`config_table.BOUNDS`), but a settings key with no
+    reader is a row nobody reads, not a tunable parameter -- CLAUDE.md section 7's
+    own "a component that is built, tested and never called is not a feature."
+    `hot_view`'s RSI is 82, which clears the shipped default `rsi_high=70.0` and
+    reads "down". Raising the configured high band past 82 must silence it --
+    proof the desk's own call site reads the config value, not the old literal.
+    """
+    intents, note = _propose(hot_view, cfg)
+    assert "mean_reversion: down" in note
+
+    raised = cfg | {"signal_desk_mean_reversion_rsi_high": 95.0}
+    intents, note = _propose(hot_view, raised)
+    assert "mean_reversion: no view" in note
+    assert "mean_reversion_inverted: no view" in note
+    assert all(i.meta["strategy"] not in ("mean_reversion", "mean_reversion_inverted")
+              for i in intents)
+
+
+def test_the_configured_thresholds_reach_reading_for_by_name(hot_view, cfg, monkeypatch):
+    """Both of signal_desk's own tunable numbers, proved at the call boundary: the
+    desk must pass the REAL config value through to `reading_for` under the exact
+    keyword names that function dispatches on (`mean_reversion_rsi_low/_high`,
+    `macd_cross_floor`), for every signal -- `reading_for` ignores the three for
+    every signal but `mean_reversion`/`macd_cross`, so passing them uniformly is
+    harmless and is what the plan's step 4 calls for.
+    """
+    import tbot.shadow_learning.compute.signal_desk as sd
+
+    real = sd.reading_for
+    captured: dict[str, dict] = {}
+
+    def _capture(view, name, **kw):
+        captured[name] = kw
+        return real(view, name, **kw)
+
+    monkeypatch.setattr(sd, "reading_for", _capture)
+    configured = cfg | {
+        "signal_desk_mean_reversion_rsi_low": 12.0,
+        "signal_desk_mean_reversion_rsi_high": 88.0,
+        "signal_desk_macd_cross_floor": 0.33,
+    }
+    _propose(hot_view, configured)
+    assert captured, "reading_for was never called"
+    for name, kw in captured.items():
+        assert kw.get("mean_reversion_rsi_low") == 12.0, name
+        assert kw.get("mean_reversion_rsi_high") == 88.0, name
+        assert kw.get("macd_cross_floor") == 0.33, name
+
+
 # ------------------------------------------------------------ never raises
 def test_a_signal_that_throws_is_caught_and_the_rest_still_run(hot_view, cfg,
                                                                 monkeypatch):
@@ -139,7 +191,7 @@ def test_a_signal_that_throws_is_caught_and_the_rest_still_run(hot_view, cfg,
     exactly that promise, on the desk that is untested-edge code going live
     for the first time.
     """
-    import tbot.compute.signal_desk as sd
+    import tbot.shadow_learning.compute.signal_desk as sd
 
     real = sd.reading_for
 
@@ -166,7 +218,7 @@ def test_propose_signal_desk_itself_never_escapes_the_proposer(hot_view, cfg,
     path's candidates too. Exercised directly here against the function the
     inner guard cannot reach: a raise before the per-signal loop even starts.
     """
-    import tbot.compute.signal_desk as sd
+    import tbot.shadow_learning.compute.signal_desk as sd
 
     def _boom(*a, **kw):
         raise RuntimeError("setup blew up")
@@ -219,7 +271,7 @@ def test_tagged_the_way_the_opening_drive_tags_itself(hot_view, cfg):
 
 # ---------------------------------------------- rank only what you can buy
 def test_only_the_side_the_reading_expresses_is_ranked(hot_view, cfg):
-    """`tbot.research.lab.StrategyLab` measured this exact defect on
+    """`tbot.shadow_learning.research.lab.StrategyLab` measured this exact defect on
     2026-09-08: without a hard filter on the side, a book and its own mirror
     both held calls AND puts, and "the pair -- the thing that makes an
     inverted book interpretable -- measured nothing." This is the regression
@@ -283,11 +335,11 @@ def test_quantity_is_zero_when_the_ladder_says_the_level_may_not_open(hot_view,
 
 
 def test_sized_for_level_is_the_one_and_only_implementation():
-    """`tbot.app._sized_for_level` and `tbot.compute.signal_desk`'s own sizing
+    """`tbot.app._sized_for_level` and `tbot.shadow_learning.compute.signal_desk`'s own sizing
     are the same function object, not two copies that can drift apart.
     """
     import tbot.app as app
-    import tbot.compute.signal_desk as sd
+    import tbot.shadow_learning.compute.signal_desk as sd
 
     assert app._sized_for_level is sized_for_level
     # signal_desk imports `sized_for_level` directly (see its own imports);

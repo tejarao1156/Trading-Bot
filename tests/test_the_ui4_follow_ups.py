@@ -130,13 +130,22 @@ def test_the_environment_switches_were_not_visible_without_scrolling(browser, tm
     visible area before anyone scrolls it."""
     real = served_switches(tmp_path)
     env_names = [r["env"] for r in real["rows"] if r["kind"] == "environment"]
-    page, errors, _ = open_page(browser, width, height, tab="system",
+    page, errors, _ = open_page(browser, width, height, tab="paper",
                                 routes=routes_for_the_tabs(**{"/api/switches": real}))
+    # UI-8 step 1 (2026-11-05): the Switches table now sits inside the trust strip's
+    # collapsed-by-default <details>; open it to measure it, same as a reader would who
+    # clicked to see it.
+    page.evaluate("() => { document.getElementById('trust-detail').open = true; }")
+    # SEGREGATION step 4 (11 Nov 2026): one table for each strategy inside #switches; the
+    # environment-only rows lead the SHARED table, so that table's own box is the one measured.
     m = page.evaluate("""(names) => {
-      const table = document.querySelector('#switches').closest('table');
+      const rows = [...document.querySelectorAll('#switches tbody tr')];
+      const first = rows.find(r => r.firstElementChild && r.firstElementChild.title === names[0]);
+      if (!first) return {boxTop: 0, boxBottom: 0, scrollTop: 0, seen: names.map(n => ({n, found: false}))};
+      const table = first.closest('table');
       const box = table.parentElement; const b = box.getBoundingClientRect();
-      const rows = [...table.querySelectorAll('tbody tr')];
-      const seen = names.map(n => { const tr = rows.find(r => r.firstElementChild.title === n);
+      const mine = [...table.querySelectorAll('tbody tr')];
+      const seen = names.map(n => { const tr = mine.find(r => r.firstElementChild.title === n);
         if (!tr) return {n, found: false};
         const r = tr.getBoundingClientRect();
         return {n, found: true, top: r.top, bottom: r.bottom}; });

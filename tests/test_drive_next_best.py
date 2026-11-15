@@ -43,7 +43,6 @@ from tbot.compute.drive_next_best import (
     held_contracts,
 )
 from tbot.compute.marketview import MarketView
-from tbot.compute.opening_drive import STAGES, drive_funnel, select_contract
 from tbot.compute.volatility import FAIR_BAND, Richness, VolReading
 from tbot.config import (
     DEFAULTS,
@@ -60,6 +59,7 @@ from tbot.risk.cost_gate import cost_gate_reading
 from tbot.risk.order import AccountState
 from tbot.risk.portfolio import Portfolio
 from tbot.risk.rules import RuleContext, r2_max_position
+from tbot.shadow_learning.compute.opening_drive import STAGES, drive_funnel, select_contract
 from tbot.storage import config_sync
 from tbot.storage.config_sync import apply_overlay, remedy_for
 from tbot.storage.config_table import BOUNDS, validate_overlay
@@ -69,6 +69,7 @@ from tests._recorded_drive_chains import scenarios, select_kwargs
 from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.legacy_cost_gate import LEGACY_COST_GATE
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
+from tests.legacy_friday import LEGACY_FRIDAY
 from tests.page_harness import js, run_page
 from tests.test_opening_drive import DAY, _quote, _snapshot
 from tests.test_opening_drive import _reading as _read
@@ -313,6 +314,9 @@ def app(tmp_path):
     a.config["opening_drive_budget_share"] = 0.5
     a.config.update(LEGACY_COST_GATE)
     a.config.update(LEGACY_ENTRY_HORIZON)
+    # And at the $250 cap / one-contract-a-day-of-15 these wording tests were measured under
+    # (FRIDAY-MODE moved them on 19 Oct 2026); the subject is the wording, not the cap.
+    a.config.update(LEGACY_FRIDAY)
     yield a
     a.close()
 
@@ -478,11 +482,21 @@ def test_the_held_set_was_read_from_a_different_book_than_r2s():
     tree = ast.parse((SRC / "app.py").read_text())
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
              and isinstance(n.func, ast.Name) and n.func.id == "held_contracts"]
-    # Once for the drive and once for the MACD/RSI strategy's own proposer (MACD-RSI, 18 Oct 2026),
-    # each from the portfolio it was handed, each once per cycle; nothing else may read it.
+    # Once for the drive, once for the MACD/RSI strategy's own proposer (MACD-RSI, 18 Oct 2026),
+    # once for the long-term strategy's own proposer (LONG-TERM, 27 Oct 2026), each from the
+    # portfolio it was handed, each once per cycle, once more for the drive's own
+    # confidence-refusal counterfactual (OPENING-DRIVE-SHADOW-GAP, 9 Nov 2026) -- a fourth,
+    # record-only reader, not a second live reading by the drive itself -- and once more for
+    # long_term's own parameter-candidate counterfactual (TRADE-LEARNING-LOOP Phase 4 wiring
+    # fix, MODEL-SOURCED-NUDGE, 9 Nov 2026): `_build_long_term_candidate_context` re-derives
+    # what the real cycle's own entry pick would have been, from the SAME held set the real
+    # `_long_term_intents` call already read this cycle -- a fifth, record-only reader, never
+    # a live decision, the same shape as the fourth.
     owners = sorted(fn.name for fn in ast.walk(tree) if isinstance(fn, ast.FunctionDef)
                     for c in ast.walk(fn) if c in calls)
-    assert len(calls) == 2 and set(owners) == {"_opening_drive_intents", "_macd_rsi_intents"}, (
+    assert len(calls) == 5 and set(owners) == {
+        "_opening_drive_intents", "_macd_rsi_intents", "_long_term_intents",
+        "_stage_confidence_refusal", "_build_long_term_candidate_context"}, (
         f"each proposer must read the held set exactly once per cycle: {owners}")
 
 
@@ -672,11 +686,11 @@ def test_the_shared_fair_band_moved_with_the_drive_dial():
         text = path.read_text()
         if "opening_drive_rich_premium_max" in text or "RICH_BAND_KEY" in text:
             readers.append(path.relative_to(SRC).as_posix())
-    allowed = {"config.py", "compute/drive_next_best.py", "compute/opening_drive.py",
+    allowed = {"config.py", "compute/drive_next_best.py", "shadow_learning/compute/opening_drive.py",
                "risk/cost_gate.py", "storage/config_table.py", "app.py", "web/api.py",
                "web/static/index.html"}
     assert set(readers) <= allowed, sorted(set(readers) - allowed)
-    for forbidden in ("compute/volatility.py", "compute/signal_desk.py", "compute/decision.py",
+    for forbidden in ("compute/volatility.py", "shadow_learning/compute/signal_desk.py", "compute/decision.py",
                       "risk/rules.py", "compute/marketview.py"):
         assert forbidden not in readers, forbidden
 
@@ -891,7 +905,7 @@ def test_the_entry_arms_registry_cannot_see_the_rich_band():
     in its registry hash: adding it would split every pooled sample for a number that moves no
     shadow pick. If the shadow ever replays the surface, the line below must change and the key
     must join the registry."""
-    from tbot.research import entry_arms as ea
+    from tbot.shadow_learning.research import entry_arms as ea
 
     assert ea.RICH_SURFACE_FILTER == "not replayed" or KEY in ea.SELECTION_CONFIG_KEYS
     from tests.test_entry_arms import CFG
@@ -901,10 +915,10 @@ def test_the_entry_arms_registry_cannot_see_the_rich_band():
 def test_every_stage_the_funnel_counts_has_its_own_words():
     """A stage the funnel counts with no label raised ``KeyError`` inside a refusal sentence.
     ``held`` joined ``STAGES``; every table that is keyed by stage names it."""
-    from tbot.compute import opening_drive as od
+    from tbot.compute import contract_selection as cs
 
     assert STAGES[-2:] == ("held", "cooloff")
-    for table in (od._STAGE_LABEL, od._STAGE_SHORT, od._ALONE_NAME):
+    for table in (cs._STAGE_LABEL, cs._STAGE_SHORT, cs._ALONE_NAME):
         assert "held" in table and "cooloff" in table, sorted(table)
 
 
@@ -918,8 +932,8 @@ def _cooloff_scene(kind, *, exclude, config=None, at=None, seed_sold=None):
     ``result.cooled_off`` to the selection (the fix) or not (the mistake). Returns the engine and
     a dict the proposer fills with what it saw and picked.
     """
-    from tbot.compute.opening_drive import DriveReading
     from tbot.risk.exits import ExitRules
+    from tbot.shadow_learning.compute.opening_drive import DriveReading
     from tests.test_blind_w1_engine import (
         MIDDAY,
         OCC,
@@ -945,7 +959,9 @@ def _cooloff_scene(kind, *, exclude, config=None, at=None, seed_sold=None):
         held(book, OCC, 1.20 if kind == "profit" else 1.60, now - dt.timedelta(minutes=30))
     reading = DriveReading(at=now, fires=True, in_window=True, direction="up", move=0.004,
                            session_open=372.0, last=372.8, why="fired")
-    cfg = {**load_config(env={}), **(config or {})}
+    # the one-trade-a-day of FRIDAY-MODE would refuse the second-best contract bought after the
+    # sale (the sold lot was opened today); this scene is about the cool-off, not the count
+    cfg = {**load_config(env={}), **LEGACY_FRIDAY, **(config or {})}
     seen: dict = {}
 
     def propose(snapshot, clusters, result):
@@ -1117,11 +1133,11 @@ def _propose_cooled(app, snapshot, cooled_off, *, ingest=FRESH):
     """The real proposer on the recorded 3 Sep chain, handed ``cooled_off`` on the cycle's
     result exactly as ``Engine.tick`` hands it (``_propose`` builds its own result and cannot)."""
     from tbot.app import _make_proposer
-    from tbot.compute.opening_drive import STRATEGY
     from tbot.data.bars import Bar, BarSeries
     from tbot.engine import CycleResult
     from tbot.market_calendar import session_for
     from tbot.ops.health import Level
+    from tbot.shadow_learning.compute.opening_drive import STRATEGY
 
     session = session_for(AT.date())
     bars = [Bar(ts=session.open, open=400.0, high=402.0, low=400.0, close=402.0, volume=500_000)]

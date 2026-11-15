@@ -47,8 +47,15 @@ from tbot.broker.base import (
 from tbot.compute.timeto import expiry_moment, market_date
 from tbot.config import PROD
 from tbot.data.chain import ChainSnapshot
-from tbot.data.events import deliveries_coverage, macro_schedule_coverage
+from tbot.data.events import (
+    TSLA_SCHEDULE,
+    deliveries_coverage,
+    macro_schedule_coverage,
+    next_scheduled,
+)
 from tbot.data.news import NewsCluster, NewsItem, cluster_items, score_cluster
+from tbot.learning.tier_promotion import promoted_strategies as _promoted_strategies
+from tbot.learning.tier_promotion import strategy_group_of as _strategy_group_of
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import (
     VENUE_READING_MAX_AGE_S,
@@ -64,6 +71,7 @@ from tbot.ops.hostclock import (
     real_host_clock,
     wake_between,
 )
+from tbot.paper_trading.risk import long_term_exits
 from tbot.risk.drawdown import CLEAR_COMMAND, DrawdownHalt, float_state
 from tbot.risk.exit_arms import (
     ARMS,
@@ -80,8 +88,8 @@ from tbot.risk.exit_arms import (
 from tbot.risk.exits import (
     COOLOFF_AFTER_PROFIT,
     COOLOFF_NEEDS_A_GAIN,
-    GAIN_REASONS,
     MIN_TICK,
+    ExitDecision,
     ExitReason,
     ExitRules,
     GivebackReading,
@@ -124,11 +132,23 @@ from tbot.risk.portfolio import (
     VenueMismatch,
     venues_disagree,
 )
-from tbot.risk.rules import RiskDecision, RuleContext, Verdict, evaluate
+from tbot.risk.rules import LONG_TERM, RiskDecision, RuleContext, Verdict, evaluate
 from tbot.storage import exit_shadow as shadow_store
+from tbot.storage import position_price_snapshot as position_snapshot_store
 from tbot.storage.db import write_lock
 
 log = logging.getLogger(__name__)
+
+# F4 (28 Oct 2026): the long-term strategy's own profit-sale reasons joined to the shared
+# ladder's, so a sale this engine remembers for the re-buy cool-off is remembered whichever
+# dispatch function decided it. Combined HERE, not inside either `tbot.risk.exits` or
+# `tbot.paper_trading.risk.long_term_exits` -- the two modules must not import each other (long_term_exits
+# already imports FROM exits; the reverse would cycle) -- and this module already imports both.
+_ALL_COOLOFF_AFTER_PROFIT = COOLOFF_AFTER_PROFIT | long_term_exits.COOLOFF_AFTER_PROFIT
+_ALL_COOLOFF_NEEDS_A_GAIN = COOLOFF_NEEDS_A_GAIN | long_term_exits.COOLOFF_NEEDS_A_GAIN
+_ALL_GAIN_REASONS = _ALL_COOLOFF_AFTER_PROFIT
+"""Mirrors ``tbot.risk.exits.GAIN_REASONS = COOLOFF_AFTER_PROFIT``'s own aliasing: one retry
+check, one cool-off memory, the same set either way."""
 
 __all__ = [
     "EXIT_BUDGET_FLOOR_S",
@@ -494,7 +514,7 @@ other, an entry goes back to being counted as an error, which is the safe
 direction for the two lists to drift apart in.
 
 The two ``"signal desk"`` patterns are the live signal desk's own
-(:mod:`tbot.compute.signal_desk`, appended by the injected ``propose``
+(:mod:`tbot.shadow_learning.compute.signal_desk`, appended by the injected ``propose``
 callable), and they are its two ROUTINE, every-cycle shapes of "here is what
 each signal read" rather than a fault. Both carry the trailing colon-and-space
 or the open paren deliberately, so neither matches the desk's own outright
@@ -625,6 +645,18 @@ class CycleResult:
     (``tbot.learning.learned_rate``; ``docs/audit/DESIGN-learning-speedup-
     2026-09-27.md`` F4-F5 measured the busiest tag at a handful a day). Below
     that floor a statistic is reported as insufficient, never as a finding.
+    """
+
+    signal_desk_features: list[dict] = field(default_factory=list)
+    """One ``signal_desk_decision_features`` row-dict per directional ``signal_desk`` reading
+    this cycle (SIGNAL-DESK-MAXIMAL-CAPTURE, 13 Nov 2026) -- the identical universe
+    :attr:`signal_readings` already collects, filled in by
+    :func:`tbot.shadow_learning.compute.signal_desk.propose_signal_desk`'s own
+    ``decision_features_out`` parameter. Written once a cycle by
+    ``Application._record_signal_readings`` through
+    :func:`tbot.storage.signal_desk_features.record_signal_desk_decision_features`, keyed
+    ``(cycle_at, signal_name)`` so two or more signals firing the same cycle each get their
+    own row rather than one overwriting the other.
     """
 
     priced_candidates: list[tuple[OrderIntent, RiskDecision]] = field(default_factory=list)
@@ -951,6 +983,50 @@ class Engine:
     replay, a prod profile -- means a retry is priced off the cycle's own book. It never raises
     into the engine (a raise is caught and the cycle's book is used), and an answer that is one
     sided, crossed, unstamped or OLDER than the quote already in hand is not used.
+    """
+    long_term_lot: Callable[[Any], bool] | None = None
+    """Is this held position the long-term strategy's own, or ``None``: ``position -> bool``.
+
+    LONG-TERM (27 Oct 2026). The engine does not know a lot's origin; this hook does
+    (``app.py``'s closure over ``tbot.paper_trading.storage.long_term_log.LongTermLog.lot_side``, ``True`` only
+    when EVERY lot of the position was opened by this strategy). *Reader:* ``_run_exits``'s one
+    dispatch branch -- ``True`` routes the position to ``tbot.paper_trading.risk.long_term_exits.decide``
+    INSTEAD of ``should_exit``; ``False`` or ``None`` (the hook answering it, raising, or not
+    being wired at all) takes the ``should_exit`` branch exactly as before, so a switched-off or
+    hand-built process is byte for byte the engine that existed before this field.
+    ``test_should_exit_was_not_changed_for_a_lot_the_long_term_strategy_did_not_open`` is the
+    guard. A hook that raises is read as ``False``: it never stops the exit stage, and the
+    conservative answer for "cannot tell" is the ordinary, heavily-tested path, not the new one.
+    """
+    long_term_trades_today_fn: Callable[[dt.datetime], int] | None = None
+    """Entries the long-term strategy has filled today, or ``None``: ``now -> int``.
+
+    LONG-TERM (27 Oct 2026). Read once per candidate inside :meth:`_account_state` (the same call
+    every OTHER proposer's candidate already goes through -- CLAUDE.md section 4, "account state
+    is recomputed for every candidate, never once per tick") and published as
+    ``AccountState.long_term_trades_today``, R20's own input. ``None`` -- the default, and every
+    construction that does not name it -- leaves that field at its dataclass default, 0, which a
+    daily cap of 0 does not refuse (R20 is itself a no-op for any OTHER candidate, so this never
+    matters for them). A hook that raises is read as 0: a producer failure must not manufacture a
+    refusal nothing measured.
+    """
+    refresh_promoted_strategies: Callable[[], dict[str, str]] | None = None
+    """Re-read every strategy's tier straight from the settings table, or ``None``.
+
+    TIER-PROMOTION-LIVE (8 Nov 2026; audit 2026-11-07 section 3.1). ``promoted_strategies``
+    previously read only ``self.config``, which is a boot-time snapshot: ``app.build`` applies
+    the settings-table overlay exactly once, before an ``Engine`` is ever constructed, and
+    nothing before this rebuilt it. So a demotion written to the settings table while this
+    process was already running had no effect until the next restart -- the live risk gap the
+    audit named, and the opposite of what the property's own docstring (before this change)
+    implied. *Writer:* ``app.build``'s closure over the SAME ``settings``/``ConfigTable``
+    instance and the SAME ``apply_overlay`` boot already calls, re-run fresh on every access
+    rather than once. *Reader:* :attr:`promoted_strategies`, which prefers this hook's answer
+    over ``self.config`` whenever the hook is present and succeeds. ``None`` -- the default,
+    and every construction that does not name it: the tests, the lab, a replay -- falls back to
+    the boot-time snapshot exactly as before this change, so nothing except the live process
+    behaves differently. A hook that raises or returns something falsy is read as "no fresh
+    answer available": the boot-time snapshot is used for that one access, never a crash.
     """
     deadline_s: float = 30.0
     closed_chain_poll_s: float = 900.0
@@ -1396,6 +1472,26 @@ class Engine:
     not covered here, and that is stated rather than implied.
     """
 
+    manual_close_requested: frozenset[str] = field(default_factory=frozenset, repr=False)
+    """OCC symbols the operator asked, via ``python -m tbot.ops.manual_close``, to be closed now.
+
+    OPERATOR-MANUAL-CLOSE (9 Nov 2026, paper account only). *Writer:* ``Application``, once per
+    cycle, BEFORE the exit stage runs: it reads every ``status='pending'`` row of
+    ``manual_close_request`` through its own DB connection (``Engine`` holds none) and sets this
+    attribute whole -- never mutated in place, so a cycle that reads it mid-iteration never sees
+    a half-built set. *Reader:* :meth:`_run_exits`, at the top of each position's own handling,
+    before either the trail/give-back/chart-reading rungs or ``should_exit`` itself run: a
+    symbol in this set short-circuits straight to ``ExitDecision(ExitReason.OPERATOR_MANUAL, ...,
+    urgency="immediate")`` and falls into the exact same order-building code every other exit
+    reason already uses -- never a second, parallel way to submit a sell order. *Across a
+    restart:* gone, and rebuilt from the still-``pending`` row on the next cycle after boot --
+    the request is not lost, only re-read. *Which venue:* keyed by OCC symbol only, matching
+    ``manual_close_request``'s own natural key; a position management sees is already filtered to
+    its own venue upstream. Empty (the default, and every construction that does not name it)
+    changes no decision: this is the same "a component with no caller is not a feature, and no
+    caller is reachable until `Application` is wired" property every other operator override in
+    this file already carries at its default.
+    """
     exit_arms_enabled: bool = False
     """The exit-arms SHADOW switch (``config["exit_arms_enabled"]``, EA-2).
 
@@ -1420,6 +1516,11 @@ class Engine:
     """Where shadow rows go (the ledger connection ``app.build`` already holds),
     or ``None`` -- the lab, a replay and every test that does not ask for one --
     where the arms are evaluated and nothing is written."""
+    position_snapshot_conn: sqlite3.Connection | None = field(default=None, repr=False)
+    """Where ``position_price_snapshot`` rows go (the same ledger connection ``app.build``
+    already holds), or ``None`` -- the lab, a replay and every test that does not ask for one --
+    where :meth:`_record_position_price_snapshot` is a no-op. RECORD ONLY: this connection is
+    never read from inside the engine; see ``tbot.storage.position_price_snapshot``."""
     _arm_states: dict[ArmKey, ArmState] = field(default_factory=dict, repr=False)
     """Per-lot, per-arm memory, keyed ``(venue, occ, lot fill time, arm)``. Never
     the position's: a second lot of a held contract starts with its own clock and
@@ -1458,6 +1559,68 @@ class Engine:
     The same queue shape as :attr:`_late_venue_findings`, for findings that are
     re-established every cycle they hold rather than events: a ``BOOK SHORT``
     is appended on each cycle the book is short and drained on each read.
+    """
+
+    _long_term_exit_snapshot: dict[str, object] | None = field(default=None, repr=False)
+    """TRADE-LEARNING-LOOP Phase 4 wiring fix (9 Nov 2026): the real exit-side inputs
+    :meth:`_run_exits` already computed THIS cycle for the one ``long_term`` lot it
+    processed, if any -- ``occ_symbol``/``entry_price``/``quantity``/``mark``/``sellable``/
+    ``opened_at``/``expiry``/``printed_bid``/``quote_age_s``/``next_event_date``/
+    ``real_exit_reason`` -- re-established every cycle (reset to ``None`` at the top of
+    :meth:`_run_exits`, set only inside the ``is_long_term`` branch), never accumulated
+    across cycles.
+
+    Before this existed, these were local variables inside :meth:`_run_exits`'s own
+    per-position loop, read by nothing outside it: ``Application._run_parameter_candidates``
+    had no way to hand the ``long_term`` candidate handler (``tbot.learning.
+    parameter_candidates._long_term_candidate_handler``) real exit-side context, so that
+    handler's exit-side test (``_long_term_exit_candidate``) was a documented no-op (see that
+    module's own comment, "Wiring (not done by this build, stated plainly rather than
+    rushed)"). :meth:`long_term_exit_snapshot` is the one reader -- a plain accessor, read
+    once per cycle by ``Application._build_long_term_candidate_context``, never written to
+    from outside this class. Read-only data about a decision ALREADY MADE this cycle; nothing
+    here can change which contract is held or what price it sells at.
+    """
+
+    _long_term_giveback_shadow: dict[str, object] | None = field(default=None, repr=False)
+    """LONG-TERM-GIVEBACK-SHADOW (10 Nov 2026): the real give-back reading
+    (:func:`tbot.risk.exit_arms.giveback_step`, via :meth:`_giveback_reading`) THIS cycle
+    already computed for the one ``long_term`` lot it processed, if any --
+    ``occ_symbol``/``opened_at``/``venue``/``price_paid``/``quantity``/``reading`` (a
+    :class:`tbot.risk.exits.GivebackReading`). Re-established every cycle (reset to ``None``
+    at the top of :meth:`tick`, set only inside the ``is_long_term`` branch of
+    :meth:`_run_exits`), never accumulated across cycles -- the identical pattern
+    :attr:`_long_term_exit_snapshot` already established.
+
+    Before this existed, :meth:`_giveback_reading`'s own return value was computed (it has no
+    strategy check; ``giveback_enabled`` is position-generic) and then discarded for a
+    ``long_term`` lot, because ``long_term_exits.decide`` never reads it -- confirmed live:
+    two real calls on 9 Nov 2026 peaked at +$40/+$35 and closed at -$110/-$100 with nothing
+    selling them. :meth:`long_term_giveback_shadow` is the one reader, read once per cycle by
+    ``Application``, which persists it as evidence via
+    ``tbot.paper_trading.learning.long_term_giveback_shadow.record_giveback_shadow_reading`` -- never fed
+    back into this or any other decision.
+    """
+
+    _long_term_trend_shadow: dict[str, object] | None = field(default=None, repr=False)
+    """LONG-TERM-TREND-SHADOW (11 Nov 2026): the real chart-reading verdict
+    (:func:`tbot.risk.exits.donchian_trend_verdict`, via :meth:`_trend_verdict`) THIS cycle
+    already computed for the one ``long_term`` lot it processed, if any --
+    ``occ_symbol``/``opened_at``/``venue``/``price_paid``/``quantity``/``verdict``/
+    ``sellable``. Re-established every cycle (reset to ``None`` at the top of :meth:`tick`,
+    set only inside the ``is_long_term`` branch of :meth:`_run_exits`), never accumulated
+    across cycles -- the identical pattern :attr:`_long_term_giveback_shadow` already
+    established.
+
+    Before this existed, :meth:`_trend_verdict`'s own return value was computed (it has no
+    strategy check once ``trend_mode`` is on) and then discarded for a ``long_term`` lot,
+    because ``long_term_exits.decide`` has zero trend logic on either side, by design.
+    :meth:`long_term_trend_shadow` is the one reader, read once per cycle by ``Application``,
+    which persists it as evidence via
+    ``tbot.paper_trading.learning.long_term_trend_shadow.record_trend_shadow_reading`` -- never fed back
+    into this or any other decision. Unlike the give-back shadow, this one is NOT blind across
+    a restart: ``donchian_trend_verdict`` needs only bar history since ``opened_at``, not a
+    running high-water mark this process itself must have observed first.
     """
 
     _no_bid_cycles: dict[str, int] = field(default_factory=dict)
@@ -1537,6 +1700,20 @@ class Engine:
 
         result = CycleResult(at=local, level=self.ladder.level, market_open=market_open)
         self.cycles += 1
+        # Re-established every cycle, not just inside `_run_exits` (INTEGRATION-AUDIT-9NOV,
+        # found 9 Nov 2026): `_run_exits` only runs `if acting.may_close`, so a cycle where
+        # that gate is False -- the real repro was 21:00 ET, well after the close -- would
+        # otherwise keep serving a STALE snapshot from whenever `_run_exits` last actually
+        # ran, through `long_term_exit_snapshot()`, to anything that reads it (the parameter-
+        # candidate handler). Reset here, unconditionally, so "this cycle has no fresh
+        # snapshot" is always the honest default; `_run_exits` resets it again at its own
+        # top, which is harmless and keeps that function correct standing alone.
+        self._long_term_exit_snapshot = None
+        # LONG-TERM-GIVEBACK-SHADOW: the same reset, for the same reason -- a cycle where
+        # `_run_exits` does not run (market closed) must not keep serving a stale reading.
+        self._long_term_giveback_shadow = None
+        # LONG-TERM-TREND-SHADOW: the same reset, for the same reason.
+        self._long_term_trend_shadow = None
         # This cycle's two stopwatches (OPS-D1). Claimed here, from the loop,
         # where the clock it holds was made: see `tbot.ops.hostclock` for why a
         # monotonic budget cannot see the host sleep and the wall clock can.
@@ -2179,6 +2356,17 @@ class Engine:
             # beside it.
             result.priced_candidates.append((intent, decision))
             if not decision.allowed:
+                continue
+            # TIER-PROMOTION (5 Nov 2026): a shadow-tier strategy's candidate is still priced,
+            # still risk-evaluated and still recorded above with its TRUE decision -- the shadow
+            # loop grades it exactly as if nothing here had changed -- it is simply never handed
+            # to the venue. Checked AFTER `decision.allowed` (so a candidate that would have been
+            # refused anyway is recorded as refused, not as "blocked by tier") and BEFORE
+            # `dry_run` (a dry run must not mask which candidates the tier itself would have
+            # stopped). An intent for an open real position's own protective/exit order never
+            # reaches this loop at all -- see `_run_exits` -- so a strategy demoted mid-session
+            # still exits for real every lot it already holds.
+            if self._tier_blocks_submission(intent):
                 continue
             if self.dry_run:
                 continue
@@ -3565,6 +3753,88 @@ class Engine:
             return None
         return verdict if isinstance(verdict, MacdRsiExitVerdict) else None
 
+    def _is_long_term_lot(self, pos) -> bool:
+        """Is ``pos`` a position the long-term strategy opened (LONG-TERM, 27 Oct 2026)?
+
+        The reader of :attr:`long_term_lot`. ``False`` with no hook wired (the strategy off, or
+        a hand-built engine -- the tests, the lab, a replay) and ``False`` when the hook raises:
+        the conservative answer for "cannot tell" is the ordinary ``should_exit`` path, never the
+        new one. This is what :meth:`_run_exits` reads to decide which function manages a held
+        position this cycle, so a switched-off process dispatches every position through
+        ``should_exit`` exactly as it always has.
+        """
+        hook = self.long_term_lot
+        if hook is None:
+            return False
+        try:
+            return bool(hook(pos))
+        except Exception:
+            log.exception("long-term lot producer failed for %s; managed by the ordinary "
+                          "exit ladder this cycle", getattr(pos, "occ_symbol", "?"))
+            return False
+
+    def long_term_exit_snapshot(self) -> dict[str, object] | None:
+        """The real exit-side inputs :meth:`_run_exits` computed THIS cycle for the one
+        ``long_term`` lot it processed, or ``None`` when no ``long_term`` lot was processed
+        this cycle (the strategy off, nothing held, or ``_run_exits`` itself never ran --
+        see :attr:`_long_term_exit_snapshot`'s own docstring).
+
+        The ONE public reader of :attr:`_long_term_exit_snapshot` (TRADE-LEARNING-LOOP Phase
+        4 wiring fix, 9 Nov 2026) -- a plain accessor, never a mutation. Called from
+        ``Application._build_long_term_candidate_context``, which hands the result to
+        ``tbot.learning.parameter_candidates``'s ``long_term`` candidate handler through
+        ``context["long_term_context"]``.
+        """
+        return self._long_term_exit_snapshot
+
+    def long_term_giveback_shadow(self) -> dict[str, object] | None:
+        """The real give-back reading (:class:`tbot.risk.exits.GivebackReading`, already
+        computed by :meth:`_giveback_reading`) THIS cycle held for the one ``long_term`` lot
+        it processed, or ``None`` when there was none this cycle -- the switch off, nothing
+        held, the lot's reading itself unreadable... no: an unreadable reading is still
+        returned (``fired=None`` inside it); ``None`` here means no ``long_term`` lot was
+        processed at all. See :attr:`_long_term_giveback_shadow`'s own docstring.
+
+        The ONE public reader (LONG-TERM-GIVEBACK-SHADOW, 10 Nov 2026) -- a plain accessor,
+        never a mutation. Called from ``Application``, which persists the result via
+        ``tbot.paper_trading.learning.long_term_giveback_shadow.record_giveback_shadow_reading`` -- never
+        fed back into any decision.
+        """
+        return self._long_term_giveback_shadow
+
+    def long_term_trend_shadow(self) -> dict[str, object] | None:
+        """The real chart-reading verdict (:class:`tbot.risk.exits.TrendVerdict`, already
+        computed by :meth:`_trend_verdict`) THIS cycle held for the one ``long_term`` lot it
+        processed, or ``None`` when there was none this cycle -- the mode off, nothing held,
+        or no ``long_term`` lot was processed at all this cycle. See
+        :attr:`_long_term_trend_shadow`'s own docstring.
+
+        The ONE public reader (LONG-TERM-TREND-SHADOW, 11 Nov 2026) -- a plain accessor,
+        never a mutation. Called from ``Application``, which persists the result via
+        ``tbot.paper_trading.learning.long_term_trend_shadow.record_trend_shadow_reading`` -- never fed
+        back into any decision.
+        """
+        return self._long_term_trend_shadow
+
+    @staticmethod
+    def _next_tesla_event_date(now: dt.datetime) -> dt.date | None:
+        """The next known Tesla earnings or deliveries date on or after ``now``, or ``None``.
+
+        LONG-TERM (27 Oct 2026). The SAME calendar R17 reads (``tbot.data.events.
+        TSLA_SCHEDULE``), reused rather than reinvented, for the long-term exit's continuing
+        event-flatten check (B3.3): a multi-week hold can live through MORE than one event
+        boundary, so this is read every cycle the lot is held, not only at entry. ``None`` when
+        the calendar holds nothing from here on (an exhausted calendar; already alarmed
+        separately, see ``deliveries_coverage``/``macro_schedule_coverage`` in ``tick``). Never
+        raises: the exit function treats ``None`` as "no known date", not as "safe forever".
+        """
+        try:
+            event = next_scheduled(now, schedule=list(TSLA_SCHEDULE))
+        except Exception:
+            log.exception("could not read the Tesla event calendar for the long-term exit")
+            return None
+        return event.when.astimezone(ET).date() if event is not None else None
+
     def _rules_for_position(self, pos, *, now: dt.datetime, quote) -> ExitRules | None:
         """The rules ``should_exit`` runs on for ``pos`` this cycle: :meth:`_rules_at`, and for the
         MACD/RSI strategy's own lot only, with its profit target in place of the global tier.
@@ -4029,6 +4299,32 @@ class Engine:
                 continue
             self._exit_arms_resolve_row(conn, row, "closed_while_unwatched", now)
 
+    def _record_position_price_snapshot(self, pos, *, now: dt.datetime, quote,
+                                        mark: float | None,
+                                        quote_age_s: float | None) -> None:
+        """RECORD ONLY: one row of this lot's bid/ask/mark for this cycle, written to
+        ``position_price_snapshot`` and read by nothing that trades.
+
+        Reuses the exact ``quote``/``mark`` :func:`should_exit` was just handed for this
+        position this cycle -- no second fetch, no second source. A missing connection (the
+        lab, a replay, most tests) means nothing is written. A missing ``opened_at`` (a
+        position replayed off a ledger written before that column existed) means nothing is
+        written rather than a guessed key -- never an invented natural key.
+        """
+        if self.position_snapshot_conn is None or pos.opened_at is None:
+            return
+        position_snapshot_store.record_snapshot(
+            self.position_snapshot_conn,
+            cycle_at=now,
+            venue=pos.venue or VENUE_UNKNOWN,
+            occ_symbol=pos.occ_symbol,
+            opened_at=pos.opened_at,
+            bid=(None if quote is None else getattr(quote, "bid", None)),
+            ask=(None if quote is None else getattr(quote, "ask", None)),
+            mark=mark,
+            quote_age_s=quote_age_s,
+        )
+
     def _run_exits(self, now: dt.datetime, marks: dict[str, float],
                    snapshot: ChainSnapshot | None,
                    started: float | None = None) -> list[str]:
@@ -4043,6 +4339,13 @@ class Engine:
         """
         if self.exit_rules is None:
             return []
+        # TRADE-LEARNING-LOOP Phase 4 wiring fix: re-established every cycle this method
+        # actually runs, never carried over from a prior one -- a cycle that holds no
+        # long_term lot (or never reaches the is_long_term branch below) must report "no
+        # exit-side context this cycle", never a stale position's data.
+        self._long_term_exit_snapshot = None
+        self._long_term_giveback_shadow = None
+        self._long_term_trend_shadow = None
         closed: list[str] = []
         # A held contract this cycle's source does not quote is still a held
         # contract, and it is the one most in need of an exit.
@@ -4237,6 +4540,17 @@ class Engine:
                         quote, unstamped_scope="whole_book")
                 else:
                     quote_age_s = None
+                # RECORD ONLY: this cycle's bid/ask/mark for this lot, off the exact
+                # `quote`/`mark` the exit decision below is about to use -- there was no
+                # stored price between a position's entry and its exit before this. Its own
+                # try, like `_exit_arms_step` below: a storage failure here must never skip
+                # or alter the real exit decision for this position.
+                try:
+                    self._record_position_price_snapshot(
+                        pos, now=now, quote=quote, mark=mark, quote_age_s=quote_age_s)
+                except Exception:
+                    log.exception("position price snapshot failed for %s; the real exit is "
+                                  "unaffected", pos.occ_symbol)
                 sigma_1m, sigma_1m_n = self._minute_sigma.sigma_1m()
                 # N4 (fix-TRAIL-1-round2-required.md): the trail's own try
                 # block, separate from the one around the rest of this
@@ -4251,110 +4565,215 @@ class Engine:
                 # cannot be sized this cycle must fall back to "no trail",
                 # never to "no exit management at all". See
                 # ``test_a_trail_error_skipped_the_stop_loss``.
-                try:
-                    trail_stop, trail_sized = self._trail_step(
-                        pos, now=now, quote=quote, mark=mark,
-                        sellable=sellable,
-                        spot=getattr(snapshot, "spot", None),
-                        quote_age_s=quote_age_s, sigma_1m=sigma_1m,
-                        sigma_1m_sample_count=sigma_1m_n)
-                except Exception as exc:
-                    log.exception("trail sizing failed for %s; every other "
-                                  "exit rule still runs this cycle",
-                                  pos.occ_symbol)
-                    self._exit_stage_findings.append(
-                        f"TRAIL SIZING FAILED: {pos.occ_symbol} "
-                        f"({type(exc).__name__}: {exc}); STOP and every "
-                        f"other exit rule still ran this cycle with no "
-                        f"trail.")
+                manual_close = pos.occ_symbol in self.manual_close_requested
+                if manual_close:
+                    # OPERATOR-MANUAL-CLOSE: the operator asked, via
+                    # `python -m tbot.ops.manual_close`, for this exact lot to be
+                    # closed right now -- never an automated rule's own verdict, so
+                    # it skips every rung above (trail, give-back, chart-reading,
+                    # MACD/RSI) and BOTH of the strategies' own exit paths below --
+                    # `long_term_exits.decide` for a long_term lot, `should_exit` for
+                    # every other one -- entirely, and falls straight into the SAME
+                    # downstream order-building code every other exit reason already
+                    # uses below -- never a second, parallel way to submit a sell
+                    # order. Checked BEFORE the `is_long_term` branch so a manual
+                    # close pre-empts both of its arms, not just one. See
+                    # `Engine.manual_close_requested` and
+                    # `test_manual_close_short_circuits_should_exit`,
+                    # `test_manual_close_short_circuits_a_long_term_lot`.
                     trail_stop, trail_sized = None, False
-                # PROFIT-TURN: the give-back rung's verdict for this cycle, computed BEFORE
-                # `should_exit` so the memory sees every reading whichever rung then sells.
-                # `None` while the switch is off -- nothing read, kept or written.
-                giveback_reading = self._giveback_reading(
-                    pos, now=now, sellable=sellable, quote=quote, quote_age_s=quote_age_s)
-                # PROFIT-TURN: the chart-reading exit's verdict, built from the closed
-                # 1-minute bars the drive already reads. `None` while `trend_mode` is "off".
-                trend_verdict = self._trend_verdict(pos, now=now)
-                # MACD-RSI: the strategy's own reading of THIS lot, from the app's hook, which
-                # alone knows who opened it. `None` while the switch is off (the hook is not
-                # called), for a lot another strategy opened, and when the producer fails.
-                macd_rsi_verdict = self._macd_rsi_verdict(pos, now=now)
-                decision = should_exit(
-                    now=now,
-                    entry_price=pos.avg_cost,
-                    mark=mark,
-                    # A stop is a sell, so it is measured against a price the
-                    # position can be sold at rather than against the mid,
-                    # which is a price nobody is offering. The quote is already
-                    # in hand here -- it is the same one `exit_limit` prices
-                    # the order off two lines below -- so the trigger and the
-                    # limit now come from one book instead of two views of it.
-                    #
-                    # `None` when the quote is missing or unreadable, and the
-                    # rules then fall back to the mark. A contract that has
-                    # dropped out of the snapshot is the one most in need of an
-                    # exit, so an absent spread must never be what stops one.
-                    sellable=sellable,
-                    # What lets a working position outlive the stopwatch. Every
-                    # money rule above is unaffected: the trend is consulted
-                    # only after the stop, the target, the decay budget, the
-                    # session-end flatten and expiry have all declined to fire.
-                    occ_symbol=pos.occ_symbol,
-                    trend=self.spot_trail.trend(now),
-                    opened_at=pos.opened_at or now,
-                    expiry=quote.expiry if quote else _expiry_from_occ(pos.occ_symbol),
-                    # A remembered quote supplies a spread and a bid ceiling
-                    # and deliberately **not** a theta, so the decay guard is
-                    # left exactly as tight as it was before the memory
-                    # existed. ``assumed_daily_decay`` is the measured worst
-                    # case at 118.8% a day and reaches the 20% budget after
-                    # 1.09 trading hours against a 2.0h clock, and its own
-                    # reasoning names this case: "every position whose contract
-                    # has dropped out of the cycle's snapshot arrives here with
-                    # no theta, and a contract that has dropped out of the
-                    # chain is the one most in need of managing". The memory
-                    # was added so such a position can be *sold*; charging it a
-                    # gentler decay because a quarter-hour-old book once
-                    # published a theta would be weakening a refusal as a side
-                    # effect of restoring an execution.
-                    theta=(None if pos.occ_symbol in from_memory
-                           else (quote.theta if quote else None)),
-                    trail_stop=trail_stop,
-                    trail_sized_this_cycle=trail_sized,
-                    # What the quick-profit tier needs to know about the price it is
-                    # asked to sell into, and nothing else reads: how OLD the quote
-                    # behind `sellable` is (the same `quote_age_s` the trail's raise
-                    # gate and the exit arms read: unknown counts as stale), and the
-                    # bid the BOOK PRINTED, which is what `exit_limit` strikes the
-                    # order at -- `sellable` can be a freshmark-shifted mark the book
-                    # never printed. QUICK-PROFIT-2: this was computed above and never
-                    # passed, so a +$12 "profit" sold off a bid nobody had seen in
-                    # forty minutes, and off a modelled bid the order could not book.
-                    quote_age_s=quote_age_s,
-                    printed_bid=(None if quote is None else getattr(quote, "bid", None)),
-                    # The highest readable PRINTED bid this lot has had since its own fill,
-                    # or None when that path is not established (STACK-1). Read by the loser
-                    # cut and by nothing else; None while the switch is off, so nothing is
-                    # read or kept. See `_loser_cut_peak`.
-                    peak_bid=self._loser_cut_peak(
-                        pos, now=now, quote=quote, quote_age_s=quote_age_s),
-                    # The give-back rung's verdict (PROFIT-TURN), read by GIVEBACK and by
-                    # nothing else; `None` while the switch is off.
-                    giveback=giveback_reading,
-                    # The chart-reading exit's verdict (PROFIT-TURN), read by TREND and by
-                    # nothing else. `trend=` above is a different thing: the hold-extension
-                    # float. Without this argument `trend_mode="act"` was a silent no-op.
-                    trend_verdict=trend_verdict,
-                    # The MACD/RSI strategy's verdict for this lot (MACD-RSI), read by
-                    # MACD_RSI and by nothing else; `None` unless the switch is on and the lot
-                    # is the strategy's own.
-                    macd_rsi_exit=macd_rsi_verdict,
-                    # The ordinary rules, or for the MACD/RSI strategy's own lot only the
-                    # quick-profit tier at that strategy's dollar target in place of the global
-                    # one (MACD-RSI take-profit); identical to `_rules_at(now)` for any other lot.
-                    rules=self._rules_for_position(pos, now=now, quote=quote),
-                )
+                    giveback_reading = None
+                    trend_verdict = None
+                    macd_rsi_verdict = None
+                    decision = ExitDecision(
+                        ExitReason.OPERATOR_MANUAL,
+                        "operator requested a manual close via tbot.ops.manual_close",
+                        urgency="immediate")
+                else:
+                    try:
+                        trail_stop, trail_sized = self._trail_step(
+                            pos, now=now, quote=quote, mark=mark,
+                            sellable=sellable,
+                            spot=getattr(snapshot, "spot", None),
+                            quote_age_s=quote_age_s, sigma_1m=sigma_1m,
+                            sigma_1m_sample_count=sigma_1m_n)
+                    except Exception as exc:
+                        log.exception("trail sizing failed for %s; every other "
+                                      "exit rule still runs this cycle",
+                                      pos.occ_symbol)
+                        self._exit_stage_findings.append(
+                            f"TRAIL SIZING FAILED: {pos.occ_symbol} "
+                            f"({type(exc).__name__}: {exc}); STOP and every "
+                            f"other exit rule still ran this cycle with no "
+                            f"trail.")
+                        trail_stop, trail_sized = None, False
+                    # PROFIT-TURN: the give-back rung's verdict for this cycle, computed BEFORE
+                    # `should_exit` so the memory sees every reading whichever rung then sells.
+                    # `None` while the switch is off -- nothing read, kept or written.
+                    giveback_reading = self._giveback_reading(
+                        pos, now=now, sellable=sellable, quote=quote, quote_age_s=quote_age_s)
+                    # PROFIT-TURN: the chart-reading exit's verdict, built from the closed
+                    # 1-minute bars the drive already reads. `None` while `trend_mode` is "off".
+                    trend_verdict = self._trend_verdict(pos, now=now)
+                    # MACD-RSI: the strategy's own reading of THIS lot, from the app's hook, which
+                    # alone knows who opened it. `None` while the switch is off (the hook is not
+                    # called), for a lot another strategy opened, and when the producer fails.
+                    macd_rsi_verdict = self._macd_rsi_verdict(pos, now=now)
+                    # LONG-TERM (27 Oct 2026): a lot this strategy opened is routed to its OWN,
+                    # wholly separate exit function -- never `should_exit` -- see
+                    # `tbot.paper_trading.risk.long_term_exits`'s own docstring for why (its step 4, "nothing in
+                    # this universe is carried overnight", is unconditional for every OTHER
+                    # strategy and must stay that way). `is_long_term` is `False` for every other
+                    # position (no hook wired, the hook answering `False`, or the hook raising), so
+                    # the `else` branch below calls `should_exit` with precisely the arguments it
+                    # received before this change existed -- zero change for any existing strategy
+                    # (`test_should_exit_was_not_changed_for_a_lot_the_long_term_strategy_did_not_open`).
+                    is_long_term = self._is_long_term_lot(pos)
+                    if is_long_term:
+                        decision = long_term_exits.decide(
+                            now=now, entry_price=pos.avg_cost, mark=mark, sellable=sellable,
+                            opened_at=pos.opened_at,
+                            expiry=quote.expiry if quote else _expiry_from_occ(pos.occ_symbol),
+                            config=self.config, next_event_date=self._next_tesla_event_date(now),
+                            printed_bid=(None if quote is None else getattr(quote, "bid", None)),
+                            quote_age_s=quote_age_s,
+                        )
+                        # TRADE-LEARNING-LOOP Phase 4 wiring fix (9 Nov 2026): the real
+                        # exit-side inputs the decision above was just computed from, kept
+                        # for `Application._build_long_term_candidate_context` to read back
+                        # this same cycle -- see `_long_term_exit_snapshot`'s own docstring.
+                        # At most one long_term lot is ever open at a time (R20/the capital
+                        # envelope); a second one in the same cycle would overwrite this,
+                        # which is the same "one row, the schema's own shape" limitation
+                        # `parameter_candidates._pick_strategy_space_flip` already states for
+                        # an analogous case.
+                        self._long_term_exit_snapshot = {
+                            "occ_symbol": pos.occ_symbol,
+                            "entry_price": pos.avg_cost,
+                            "quantity": pos.quantity,
+                            "mark": mark,
+                            "sellable": sellable,
+                            "opened_at": pos.opened_at,
+                            "expiry": quote.expiry if quote else _expiry_from_occ(
+                                pos.occ_symbol),
+                            "printed_bid": (None if quote is None
+                                           else getattr(quote, "bid", None)),
+                            "quote_age_s": quote_age_s,
+                            "next_event_date": self._next_tesla_event_date(now),
+                            "real_exit_reason": str(decision.reason),
+                        }
+                        # LONG-TERM-GIVEBACK-SHADOW (10 Nov 2026): `giveback_reading` above was
+                        # already computed by `_giveback_reading` (it has no strategy check)
+                        # and was about to be discarded, since `decision` came from
+                        # `long_term_exits.decide` and never reads it. Captured here, read back
+                        # once per cycle by `Application` via `long_term_giveback_shadow()`, and
+                        # persisted as evidence only -- never fed into `decision` above or any
+                        # other real choice. `None` when the switch is off (nothing read,
+                        # kept or written -- same as `_giveback_reading` itself).
+                        if giveback_reading is not None:
+                            self._long_term_giveback_shadow = {
+                                "occ_symbol": pos.occ_symbol,
+                                "opened_at": pos.opened_at,
+                                "venue": pos.venue or VENUE_UNKNOWN,
+                                "price_paid": pos.avg_cost,
+                                "quantity": pos.quantity,
+                                "reading": giveback_reading,
+                            }
+                        # LONG-TERM-TREND-SHADOW (11 Nov 2026): `trend_verdict` above was
+                        # already computed by `_trend_verdict` (it has no strategy check once
+                        # `trend_mode` is on) and was about to be discarded, since `decision`
+                        # came from `long_term_exits.decide` and never reads it. Captured
+                        # here, read back once per cycle by `Application` via
+                        # `long_term_trend_shadow()`, and persisted as evidence only -- never
+                        # fed into `decision` above or any other real choice. `None` when the
+                        # mode is off (nothing read, kept or written -- same as
+                        # `_trend_verdict` itself).
+                        if trend_verdict is not None:
+                            self._long_term_trend_shadow = {
+                                "occ_symbol": pos.occ_symbol,
+                                "opened_at": pos.opened_at,
+                                "venue": pos.venue or VENUE_UNKNOWN,
+                                "price_paid": pos.avg_cost,
+                                "quantity": pos.quantity,
+                                "verdict": trend_verdict,
+                                "sellable": sellable,
+                            }
+                    else:
+                        decision = should_exit(
+                        now=now,
+                        entry_price=pos.avg_cost,
+                        mark=mark,
+                        # A stop is a sell, so it is measured against a price the
+                        # position can be sold at rather than against the mid,
+                        # which is a price nobody is offering. The quote is already
+                        # in hand here -- it is the same one `exit_limit` prices
+                        # the order off two lines below -- so the trigger and the
+                        # limit now come from one book instead of two views of it.
+                        #
+                        # `None` when the quote is missing or unreadable, and the
+                        # rules then fall back to the mark. A contract that has
+                        # dropped out of the snapshot is the one most in need of an
+                        # exit, so an absent spread must never be what stops one.
+                        sellable=sellable,
+                        # What lets a working position outlive the stopwatch. Every
+                        # money rule above is unaffected: the trend is consulted
+                        # only after the stop, the target, the decay budget, the
+                        # session-end flatten and expiry have all declined to fire.
+                        occ_symbol=pos.occ_symbol,
+                        trend=self.spot_trail.trend(now),
+                        opened_at=pos.opened_at or now,
+                        expiry=quote.expiry if quote else _expiry_from_occ(pos.occ_symbol),
+                        # A remembered quote supplies a spread and a bid ceiling
+                        # and deliberately **not** a theta, so the decay guard is
+                        # left exactly as tight as it was before the memory
+                        # existed. ``assumed_daily_decay`` is the measured worst
+                        # case at 118.8% a day and reaches the 20% budget after
+                        # 1.09 trading hours against a 2.0h clock, and its own
+                        # reasoning names this case: "every position whose contract
+                        # has dropped out of the cycle's snapshot arrives here with
+                        # no theta, and a contract that has dropped out of the
+                        # chain is the one most in need of managing". The memory
+                        # was added so such a position can be *sold*; charging it a
+                        # gentler decay because a quarter-hour-old book once
+                        # published a theta would be weakening a refusal as a side
+                        # effect of restoring an execution.
+                        theta=(None if pos.occ_symbol in from_memory
+                               else (quote.theta if quote else None)),
+                        trail_stop=trail_stop,
+                        trail_sized_this_cycle=trail_sized,
+                        # What the quick-profit tier needs to know about the price it is
+                        # asked to sell into, and nothing else reads: how OLD the quote
+                        # behind `sellable` is (the same `quote_age_s` the trail's raise
+                        # gate and the exit arms read: unknown counts as stale), and the
+                        # bid the BOOK PRINTED, which is what `exit_limit` strikes the
+                        # order at -- `sellable` can be a freshmark-shifted mark the book
+                        # never printed. QUICK-PROFIT-2: this was computed above and never
+                        # passed, so a +$12 "profit" sold off a bid nobody had seen in
+                        # forty minutes, and off a modelled bid the order could not book.
+                        quote_age_s=quote_age_s,
+                        printed_bid=(None if quote is None else getattr(quote, "bid", None)),
+                        # The highest readable PRINTED bid this lot has had since its own fill,
+                        # or None when that path is not established (STACK-1). Read by the loser
+                        # cut and by nothing else; None while the switch is off, so nothing is
+                        # read or kept. See `_loser_cut_peak`.
+                        peak_bid=self._loser_cut_peak(
+                            pos, now=now, quote=quote, quote_age_s=quote_age_s),
+                        # The give-back rung's verdict (PROFIT-TURN), read by GIVEBACK and by
+                        # nothing else; `None` while the switch is off.
+                        giveback=giveback_reading,
+                        # The chart-reading exit's verdict (PROFIT-TURN), read by TREND and by
+                        # nothing else. `trend=` above is a different thing: the hold-extension
+                        # float. Without this argument `trend_mode="act"` was a silent no-op.
+                        trend_verdict=trend_verdict,
+                        # The MACD/RSI strategy's verdict for this lot (MACD-RSI), read by
+                        # MACD_RSI and by nothing else; `None` unless the switch is on and the lot
+                        # is the strategy's own.
+                        macd_rsi_exit=macd_rsi_verdict,
+                        # The ordinary rules, or for the MACD/RSI strategy's own lot only the
+                        # quick-profit tier at that strategy's dollar target in place of the global
+                        # one (MACD-RSI take-profit); identical to `_rules_at(now)` for any other lot.
+                        rules=self._rules_for_position(pos, now=now, quote=quote),
+                    )
                 if decision.reason is ExitReason.TRAIL:
                     # Section S6: every TRAIL exit's detail records the
                     # high-water mark, the stop and the sellable it fired on
@@ -4672,7 +5091,7 @@ class Engine:
                     self._log_exit(closed, pos, decision,
                                    self._exit_outcome(order),
                                    venue=order.venue, book=exit_book)
-                    if decision.reason in COOLOFF_AFTER_PROFIT:
+                    if decision.reason in _ALL_COOLOFF_AFTER_PROFIT:
                         # Remembered only once the lot is flat: an order that is still
                         # resting leaves the position open, and nothing can be bought
                         # back that is still held.
@@ -4682,7 +5101,7 @@ class Engine:
                             # (GIVEBACK: a gap down from the peak is sold under the price paid)
                             # is not filed as a profit sale when it realised a loss: the loss
                             # cooling-off holds it, for its longer window.
-                            lost = (decision.reason in COOLOFF_NEEDS_A_GAIN
+                            lost = (decision.reason in _ALL_COOLOFF_NEEDS_A_GAIN
                                     and (after.last_round_trip or 0.0) < 0.0)
                             if not lost:
                                 self._profit_taken_at[pos.occ_symbol] = now
@@ -4950,7 +5369,7 @@ class Engine:
                     log.info("exit retry for %s skipped: the requote left %.1fs of the cycle, "
                              "under the %.1fs it needs", occ, left, EXIT_RETRY_MIN_LEFT_S)
                     return
-                if decision.reason in GAIN_REASONS:
+                if decision.reason in _ALL_GAIN_REASONS:
                     bid = getattr(use, "bid", None)
                     readable = bid is not None and math.isfinite(bid)
                     if not readable or round(bid, 4) < round(pos.avg_cost, 4):
@@ -5062,10 +5481,10 @@ class Engine:
                     f"(tick term {ticks}, the offer declined was ${previous.intent.limit_price:.2f}): "
                     f"{self._exit_outcome(sent)}", venue=sent.venue, book=exit_book)
                 if sent.fills:
-                    if decision.reason in COOLOFF_AFTER_PROFIT:
+                    if decision.reason in _ALL_COOLOFF_AFTER_PROFIT:
                         after = self.portfolio.positions.get(occ)
                         if after is not None and not after.is_open:
-                            lost = (decision.reason in COOLOFF_NEEDS_A_GAIN
+                            lost = (decision.reason in _ALL_COOLOFF_NEEDS_A_GAIN
                                     and (after.last_round_trip or 0.0) < 0.0)
                             if not lost:
                                 self._profit_taken_at[occ] = now
@@ -7290,9 +7709,12 @@ class Engine:
         if snapshot is None:
             return None, None, None
         try:
-            from tbot.compute.volatility import assess_volatility
+            from tbot.compute.volatility import assess_volatility, reading_dte
 
-            readings = assess_volatility(snapshot, asof)
+            # The same window the market view reads (`reading_dte`), so R10 judges a candidate
+            # on the expiry's own reading when the traded window is past 45 days.
+            readings = assess_volatility(
+                snapshot, asof, max_dte=reading_dte(self.config.get("max_dte")))
             usable = [(e, r.implied) for e, r in sorted(readings.items())
                       if r.implied is not None and math.isfinite(r.implied)
                       and r.implied > 0]
@@ -7305,6 +7727,55 @@ class Engine:
             log.warning("no volatility term structure this cycle (%s); R10 "
                         "will say it had none", type(exc).__name__)
             return None, None, None
+
+    @property
+    def promoted_strategies(self) -> dict[str, str]:
+        """Every strategy's current tier (``"shadow"`` or ``"paper"``), read live from the
+        settings table on every access when possible -- never a restart-only snapshot
+        (TIER-PROMOTION, 5 Nov 2026; section 10 finding #8, section 11; TIER-PROMOTION-LIVE,
+        8 Nov 2026, audit 2026-11-07 section 3.1).
+
+        Tries :attr:`refresh_promoted_strategies` first -- ``app.build``'s closure that reruns
+        the exact settings-table read and overlay boot used, so a demotion written to the table
+        while this process is already running takes effect THIS cycle. Correction to the
+        previous version of this docstring: a bare read of ``self.config`` is only a fresh read
+        of the persisted tier immediately after a restart -- ``config`` is a boot-time snapshot
+        that is never rebuilt without one, which is exactly the gap this hook closes. ``None``
+        (the default, every test/lab/replay construction, and any failure of the hook itself)
+        falls back to :attr:`config`, unchanged from before this change. See
+        :func:`tbot.learning.tier_promotion.promoted_strategies`, the one function both paths
+        delegate to -- the ONE mechanism section 10 finding #8 asked for, not a second table.
+        """
+        if self.refresh_promoted_strategies is not None:
+            try:
+                fresh = self.refresh_promoted_strategies()
+            except Exception:
+                log.exception(
+                    "promoted_strategies: live settings re-read failed; using the boot-time "
+                    "snapshot for this access")
+            else:
+                if fresh:
+                    return fresh
+        return _promoted_strategies(self.config)
+
+    def _tier_blocks_submission(self, intent: OrderIntent) -> bool:
+        """Is this intent's own strategy currently shadow-tier -- never submitted for real?
+
+        Reads :attr:`promoted_strategies` fresh (never a stale value held across the loop),
+        looks the intent's ``meta["strategy"]`` tag up through
+        :func:`tbot.learning.tier_promotion.strategy_group_of` (the one place that knows
+        signal_desk's five sub-signal tags all mean "signal_desk"), and returns ``True`` only
+        for a RECOGNISED strategy group whose tier is ``"shadow"``.
+
+        An intent this gate does not recognise -- no ``meta["strategy"]`` tag, or a tag none of
+        the five known strategies claims -- is **not** touched: ``False``, unchanged behaviour,
+        because this gate's whole job is demoting five NAMED strategies, not silently refusing
+        a candidate source it was never told about.
+        """
+        group = _strategy_group_of(intent.meta.get("strategy"))
+        if group is None:
+            return False
+        return self.promoted_strategies.get(group, "paper") != "paper"
 
     def _rule_context(
         self, now: dt.datetime, marks: dict[str, float],
@@ -7475,6 +7946,13 @@ class Engine:
         # candidate and never once per tick, so a lot that fills mid-cycle is
         # in this mapping before the next candidate is judged.
         held_cost_by_occ = {p.occ_symbol: p.cost_basis() for p in open_positions}
+        # B3 (28 Oct 2026): the operator's "$2,000 at place" is an envelope on every
+        # currently-open long-term lot TOGETHER, not on one contract, so it cannot be read off
+        # `held_cost_by_occ` (keyed one symbol at a time) without summing it here -- read fresh
+        # for every candidate, exactly like `held_cost_by_occ` itself, never cached once a cycle.
+        long_term_open_cost = sum(
+            p.cost_basis() for p in open_positions if self._is_long_term_lot(p)
+        )
         return AccountState(
             equity=equity,
             cash=cash,
@@ -7484,9 +7962,29 @@ class Engine:
             open_positions=len(open_positions),
             maintenance_excess=equity - held_at_market,
             trades_today=self.trades_today(now),
+            long_term_trades_today=self._long_term_trades_today(now),
+            long_term_open_cost=long_term_open_cost,
             spent_today=self.spent_today(now),
             held_cost_by_occ=held_cost_by_occ,
         )
+
+    def _long_term_trades_today(self, now: dt.datetime) -> int:
+        """R20's own counter (LONG-TERM, 27 Oct 2026): entries the long-term strategy has filled
+        today, read fresh for every candidate exactly as :meth:`trades_today` already is.
+
+        ``0`` with no hook wired (the strategy off, or a hand-built engine) and ``0`` on a
+        producer that raises -- never a refusal nothing measured.
+        """
+        hook = self.long_term_trades_today_fn
+        if hook is None:
+            return 0
+        try:
+            value = hook(now)
+        except Exception:
+            log.exception("long-term trades-today producer failed; counted as 0 this candidate")
+            return 0
+        return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 \
+            else 0
 
     # ---------------------------------------------------------- the day's spend
     def spent_today(self, now: dt.datetime) -> float | None:
@@ -7541,9 +8039,22 @@ class Engine:
         return max(len(self._opened_on(day)), self._entries_by_day.get(day, 0))
 
     def _opened_on(self, day: dt.date) -> list[Position]:
-        """Positions the book says were opened on ``day``, Eastern."""
+        """Positions the book says were opened on ``day``, Eastern.
+
+        **A long-term lot is excluded (F1 fix, 28 Oct 2026).** This feeds :meth:`trades_today`
+        (the OTHER proposers' Friday-mode count) and :meth:`_observe_day` (which marks a day
+        "unmeasured" for R16's budget when the book already holds something the process did
+        not see fill) -- a long-term lot has its OWN counter (R20, ``LongTermLog.fires_on``)
+        and must not be counted here twice, in EITHER direction: not as a Friday-mode trade
+        the drive or MACD/RSI used up, and not as an "inherited position" that degrades R16's
+        exposure measurement for them after a restart. ``self._is_long_term_lot`` is the SAME
+        hook the exit dispatch already uses, so "is this lot long-term" has exactly one answer
+        across this engine.
+        """
         out = []
         for p in self.portfolio.positions.values():
+            if self._is_long_term_lot(p):
+                continue
             at = p.opened_at
             if at is None:
                 continue
@@ -7640,7 +8151,29 @@ class Engine:
 
         This runs *before* ``apply_order``, so a fill the book already holds is
         by construction one that has been charged before.
+
+        **A long-term fill (LONG-TERM, 27 Oct 2026; F1 fix, 28 Oct 2026) charges neither
+        counter here.** R16's carve-out (``rules.r16_operator_limits``) already keeps the
+        OTHER proposers' ``max_trades_per_day``/``daily_trading_budget`` from refusing a
+        long-term candidate, and R20 (``ctx.account.long_term_trades_today``, read from
+        ``tbot.paper_trading.storage.long_term_log.LongTermLog.fires_on``) is this strategy's OWN,
+        independent daily cap -- but before this fix, the fill STILL ran through
+        ``_charge_entry`` below and landed in ``_entries_by_day``/``_spend_by_day``, which
+        feed ``AccountState.trades_today``/``spent_today``, which every OTHER proposer's R16
+        check reads. An independent verifier's run (``docs/audit/fix-INTEGRATION-FINAL-
+        verify.md``, F1) measured this directly: two $500 long-term fills left
+        ``trades_today`` at 7 where only 5 drive fills had actually happened, costing the
+        drive 2 of its 15 daily slots and 2 of 12 possible dollar-budget fills -- directly
+        against the operator's stated reason for reverting the one-trade cap
+        ("try multiple different strategies at a time"). The direction was always safe (it
+        only ever restrained the OTHER proposers, never loosened anything), which is why the
+        independent verifier rated it non-blocking rather than a blocking item -- but it was
+        never what ``docs/long-term.md``, this engine's own module docstring and CLAUDE.md
+        claimed ("a long-term fill does not consume... the other proposers' one trade a
+        day, in either direction").
         """
+        if (order.intent.meta or {}).get("strategy") == LONG_TERM:
+            return
         # By prefix: `apply_order` books under `"{key}:{i}:{quantity:g}"` now,
         # not the bare `"{key}:{i}"`. See `Portfolio.apply_order`.
         debit = sum(f.price * 100.0 * f.quantity

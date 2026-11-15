@@ -29,18 +29,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 import tbot.app as app_module
-import tbot.compute.opening_drive as drive_module
+import tbot.compute.contract_selection as selection_module
 from tbot.app import _make_proposer, _stage_arms, build
 from tbot.compute.marketview import EntryLimit
-from tbot.compute.opening_drive import (
-    ARM_COST_GATE,
-    ARM_RICH_SKIP,
-    ARM_SPREAD,
-    ArmPick,
-    DriveFilter,
-    arm_picks,
-    select_contract,
-)
 from tbot.compute.timeto import market_date
 from tbot.compute.volatility import VolReading
 from tbot.config import DEFAULTS, load_config
@@ -50,6 +41,15 @@ from tbot.engine import CycleResult
 from tbot.learning import shadow as shadow_loop
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import Level
+from tbot.shadow_learning.compute.opening_drive import (
+    ARM_COST_GATE,
+    ARM_RICH_SKIP,
+    ARM_SPREAD,
+    ArmPick,
+    DriveFilter,
+    arm_picks,
+    select_contract,
+)
 from tbot.storage import shadow as shadow_db
 from tbot.storage.db import connect, migrate
 from tbot.storage.option_book import OptionBookRecorder
@@ -58,6 +58,7 @@ from tbot.web.api import DashboardState, create_app
 from tests._recorded_drive_chains import BASE, recorded_chains
 from tests.legacy_chart_gate import LEGACY_NO_CHART_GATE
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
+from tests.legacy_friday import LEGACY_FRIDAY
 from tests.page_harness import js, run_page
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -288,6 +289,9 @@ def app(tmp_path):
     a.config["opening_drive_budget_share"] = 0.5
     a.config.update(LEGACY_ENTRY_HORIZON)
     a.config.update(LEGACY_NO_CHART_GATE)
+    # five firing cycles in a row need the fifteen fires a day this was written under; FRIDAY-MODE
+    # (19 Oct 2026) took the drive to one. The subject is "once per session", not the cap.
+    a.config.update(LEGACY_FRIDAY)
     yield a
     a.close()
 
@@ -443,7 +447,7 @@ def test_an_arm_was_priced_at_a_different_limit_than_the_drive_would_use(
     app.dashboard.opening_drive_log.days.clear()
     app.dashboard.arm_sessions_done.clear()
     app.config["max_spread_fraction"] = 10.0
-    monkeypatch.setattr(drive_module, "passes_cost_gate", lambda *a, **k: True)
+    monkeypatch.setattr(selection_module, "passes_cost_gate", lambda *a, **k: True)
     intents, result, _ = _cycle(app, snapshot, at=AT + dt.timedelta(minutes=1))
     bought = [i for i in intents if (i.meta or {}).get("strategy") == "opening_drive"]
     assert len(bought) == 1, result.errors
@@ -706,7 +710,7 @@ def test_the_arms_are_called_from_the_cycle_not_merely_built():
     nodes = [stage] + [n for n in ltree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))
                        and n.name in {"build_arm_batch", "record_arm_batch", "ArmBatch",
                                       "ArmRow", "ArmStats"}]
-    dtree = ast.parse((SRC / "compute" / "opening_drive.py").read_text())
+    dtree = ast.parse((SRC / "shadow_learning" / "compute" / "opening_drive.py").read_text())
     nodes += [n for n in dtree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))
               and n.name in {"arm_picks", "ArmPick", "ArmCandidate", "ArmResult"}]
     assert len(nodes) == 1 + 5 + 4

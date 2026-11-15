@@ -31,15 +31,15 @@ from tbot.compute.marketview import build_view
 from tbot.config import load_config
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.market_calendar import ET
-from tbot.research import lab as lab_mod
-from tbot.research.lab import (
+from tbot.risk.exits import ExitReason
+from tbot.shadow_learning.research import lab as lab_mod
+from tbot.shadow_learning.research.lab import (
     BookSpec,
     LabBook,
     LabTrade,
     StrategyLab,
 )
-from tbot.research.lab_journal import LabJournal
-from tbot.risk.exits import ExitReason
+from tbot.shadow_learning.research.lab_journal import LabJournal
 
 # Mid-session Eastern, hours from both the open and the 15:40 flatten window,
 # so nothing here is a side effect of the session-boundary guards.

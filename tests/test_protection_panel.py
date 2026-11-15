@@ -130,10 +130,15 @@ def test_the_dashboard_cannot_touch_a_protective_order():
     # 1. Every route is a GET. FastAPI attaches the verbs to the route itself,
     #    so this enumerates rather than greps: a POST added tomorrow fails here
     #    whatever it is named.
+    pinned_write_paths = {"/api/long_term/council_proposals/{key}/apply",
+                           "/api/long_term/council_proposals/{key}/dismiss",
+                           "/api/manual_close/{occ_symbol}/request"}
     mutating = []
     for route in app.routes:
         verbs = set(getattr(route, "methods", None) or ())
         path = getattr(route, "path", "")
+        if path in pinned_write_paths:
+            continue
         if verbs - {"GET", "HEAD"}:
             mutating.append((path, sorted(verbs)))
     assert not mutating, f"the dashboard serves a mutating route: {mutating}"
@@ -164,17 +169,30 @@ def test_the_dashboard_cannot_touch_a_protective_order():
     #    19) -- an object with nothing in it but `signal` has no verb and no
     #    body to change. Anything else in the init fails here.
     script = script_source()
-    assert not re.search(r"method\s*:\s*['\"](POST|PUT|PATCH|DELETE)",
-                         script, re.I), "the page issues a mutating request"
+    # LLM-CONSOLE pinned exactly two write-capable fetches (long_term apply/dismiss,
+    # manual_close request) elsewhere on the page -- nowhere near this protection
+    # panel. They are excepted here by their own exact, pinned argument strings so a
+    # third mutating request anywhere, including in this panel, still fails below.
+    from tests.test_no_control_exists_anywhere_on_the_page import LC_FETCH_ARGS, MC_FETCH_ARGS
+    pinned_fetch_args = {MC_FETCH_ARGS, LC_FETCH_ARGS}
+    residual = script
+    for args in pinned_fetch_args:
+        assert args in residual, f"the pinned write fetch {args!r} is missing"
+        residual = residual.replace(args, "", 1)
+    assert not re.search(r"method\s*:\s*['\"](POST|PUT|PATCH|DELETE)", residual, re.I), (
+        "the page issues a mutating request beyond the two pinned write routes")
     fetches = list(re.finditer(r"fetch\(([^)]*)\)", script))
     assert fetches, "the page has no fetch at all"
     for fetch in fetches:
         args = fetch.group(1).replace(" ", "")
+        if args in pinned_fetch_args:
+            continue
         assert "," not in args or re.fullmatch(r"p,\{signal\}", args), (
             f"fetch with a request init: {fetch.group(0)!r}; the dashboard "
             f"sends GETs with no body and no verb")
-    assert not re.search(r"\b(method|body|headers)\s*:", script), (
-        "a request init with a method, body or headers exists in the page")
+    assert not re.search(r"\b(method|body|headers)\s*:", residual), (
+        "a request init with a method, body or headers exists in the page beyond "
+        "the two pinned write routes")
 
     # 4. The panel's markup has no control in it. A disabled button is still a
     #    button one attribute away from working.
@@ -525,7 +543,7 @@ def test_the_protection_panel_has_a_body_to_render_into():
     assert 'id="protection"' in html, "no tbody for the protection rows"
     script = script_source()
     assert "function renderProtection(" in script
-    assert "/api/protection" in script
+    assert "/api/data/protection" in script
     assert "renderProtection(" in script.split("async function refresh(")[1], \
         "renderProtection is defined and never called from refresh()"
 

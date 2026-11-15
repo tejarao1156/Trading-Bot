@@ -19,7 +19,7 @@ all state and test that meaning.
 **This file does not close the finding on the live path.** Nothing in
 production reads ``friction_committed`` yet: ``Engine._account_state``
 (engine.py:4312) still hands R7 ``friction_spent``, and so do
-``research/lab.py:2786`` and ``research/intraday_exit_replay.py:1084``. Those
+``shadow_learning/research/lab.py:2786`` and ``research/intraday_exit_replay.py:1084``. Those
 files belong to other fix groups. The test named after the mistake therefore
 drives the *live* path -- the engine's own ``_account_state`` into
 ``r7_friction_budget`` -- and is a strict xfail: it fails today because the

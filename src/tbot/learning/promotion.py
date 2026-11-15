@@ -12,8 +12,8 @@ tests.
 Three pieces, in the order a caller uses them:
 
 1. :data:`ALL_PATHS` -- every ``carried_by`` string a producer can stamp,
-   **computed from the producers** (:data:`tbot.compute.signal_desk.
-   LIVE_SIGNALS`, :data:`tbot.compute.opening_drive.STRATEGY`,
+   **computed from the producers** (:data:`tbot.shadow_learning.compute.signal_desk.
+   LIVE_SIGNALS`, :data:`tbot.shadow_learning.compute.opening_drive.STRATEGY`,
    :data:`tbot.compute.conviction.INSTRUMENT_READ_BY` and what
    :func:`tbot.compute.conviction.combine_paths` can actually return), never
    typed out by hand. A hand-typed list is exactly the kind of thing that
@@ -74,12 +74,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from tbot.compute import contract_selection as _contract_selection_mod
 from tbot.compute import conviction as _conviction_mod
 from tbot.compute import decision as _decision_mod
-from tbot.compute import opening_drive as _opening_drive_mod
-from tbot.compute import signal_desk as _signal_desk_mod
 from tbot.compute.conviction import INSTRUMENT_READ_BY, EvidencePath, combine_paths
-from tbot.compute.signal_desk import LIVE_SIGNALS, SIGNAL_CONFIG_KEYS
 from tbot.compute.timeto import market_date
 from tbot.learning import reading_prior as _reading_prior
 from tbot.learning.calibration import (
@@ -89,6 +87,9 @@ from tbot.learning.calibration import (
 )
 from tbot.learning.reflection import Reflection
 from tbot.research.readiness import Readiness, assess_readiness
+from tbot.shadow_learning.compute import opening_drive as _opening_drive_mod
+from tbot.shadow_learning.compute import signal_desk as _signal_desk_mod
+from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS, SIGNAL_CONFIG_KEYS
 from tbot.storage.db import write_lock
 
 __all__ = [
@@ -108,7 +109,7 @@ __all__ = [
 
 OPENING_DRIVE: str = _opening_drive_mod.STRATEGY
 """The drive's own path name, read from `opening_drive.py` rather than
-retyped: `compute/opening_drive.py:194` is the one place it is declared, and a
+retyped: `shadow_learning/compute/opening_drive.py:194` is the one place it is declared, and a
 second literal here is a second place for the two to drift apart."""
 
 
@@ -168,7 +169,9 @@ ALL_PATHS: frozenset[str] = frozenset(
 drive, the ten desk tags, the three instrument-reading names, and the two
 composites `combine_paths` can agree into. 16 at the time this was written --
 `test_every_path_a_producer_can_stamp_is_in_all_paths` fails the build the day
-that count changes without this module changing with it."""
+that count changes without this module changing with it. (MACD/RSI and the
+long-term strategy stamp `carried_by` too and are NOT here; that predates this
+and is not changed by it.)"""
 
 
 # --------------------------------------------------------------------- path_of
@@ -316,7 +319,7 @@ def _strategy_modules() -> tuple[Any, ...]:
     """The modules this promotion gate's fingerprint is allowed to depend on.
 
     Exactly RM-B's read-only dependencies that are actual STRATEGY code:
-    `opening_drive.py` and `signal_desk.py` (what fires), `conviction.py` and
+    `opening_drive.py` and `signal_desk.py` (what fires), and `conviction.py` and
     `decision.py` (how the fired reading is scored). `calibration.py`,
     `reflection.py`, `loop.py` and `readiness.py` are read for their DATA, not
     scanned here -- none of them decides what a path does with a config key,
@@ -325,8 +328,29 @@ def _strategy_modules() -> tuple[Any, ...]:
     different question from whether the strategy itself changed (D9: "should a
     merge touching a strategy module reset that path's evidence? Yes, for
     strategy modules only.").
+
+    `contract_selection.py` is here because it is the opening drive's contract pick, budget and
+    funnel, moved out of `opening_drive.py` unchanged (SEGREGATION-PLAN step 3, 11 Nov 2026).
+    Its config reads were scanned as part of `opening_drive.py` until then, and still are, for
+    the same path (:func:`_opening_drive_keys`).
     """
-    return (_opening_drive_mod, _signal_desk_mod, _conviction_mod, _decision_mod)
+    return (_opening_drive_mod, _contract_selection_mod, _signal_desk_mod, _conviction_mod,
+            _decision_mod)
+
+
+def _opening_drive_keys() -> frozenset[str]:
+    """The opening drive's keys: what `opening_drive.py` reads, and what its contract selection
+    reads in `contract_selection.py`.
+
+    The selection moved out of `opening_drive.py` unchanged on 11 Nov 2026 (SEGREGATION-PLAN
+    step 3), so the union of the two files is exactly the key set the one file held before. A
+    scan of `opening_drive.py` alone would drop the selection's keys (`capital`, the delta band,
+    the tenor cap, the liquidity floors, `theta_budget`) and move this path's fingerprint
+    for the same configuration: `test_fingerprint_of_is_deterministic_and_config_sensitive`
+    caught exactly that.
+    """
+    return (_literal_config_keys(_opening_drive_mod)
+            | _literal_config_keys(_contract_selection_mod)) - EXCLUDED_CLAMP_KEYS
 
 
 def _desk_path_keys() -> dict[str, frozenset[str]]:
@@ -385,7 +409,7 @@ def _composite_path_keys(name: str, keys_by_path: Mapping[str, frozenset[str]],
 
 def _all_path_keys() -> dict[str, frozenset[str]]:
     keys: dict[str, frozenset[str]] = {}
-    keys[OPENING_DRIVE] = _literal_config_keys(_opening_drive_mod) - EXCLUDED_CLAMP_KEYS
+    keys[OPENING_DRIVE] = _opening_drive_keys()
     keys.update(_desk_path_keys())
     instrument_keys = _instrument_path_keys()
     for instrument in INSTRUMENT_READ_BY:

@@ -33,6 +33,13 @@ BASE_POSITION_KEYS = {
     "stop_price", "stop_fraction", "progress", "friction", "cost_floor_price", "cost_floor_gain",
     "cost_floor_clears", "cost_floor_target", "cost_floor_target_basis", "cost_floor_basis",
     "hours_held", "max_hold_hours", "exit_reason", "exit_detail",
+    # F3 (28 Oct 2026): a long-term lot's own calendar-day hold ceiling, the days actually
+    # held, its event-flatten lead, and which strategy's lot this is -- `None` for every
+    # ordinary lot, which has none of this strategy's own dials.
+    "max_hold_days", "days_held", "event_flatten_lead_days", "strategy",
+    # OPERATOR-MANUAL-CLOSE (9 Nov 2026): read-only badge, true once an operator has run
+    # `python -m tbot.ops.manual_close` for this symbol and the bot has not yet resolved it.
+    "manual_close_pending",
 }
 WATCH_KEYS = {"marked_at", "mark_age_s", "mark_source", "mark_stale", "mark_basis",
               "received_at", "quote_stamp", "quote_age_s"}
@@ -225,8 +232,14 @@ def test_the_dashboard_grew_no_way_to_act_through_the_watch():
     paths = {getattr(r, "path", "") for r in app.routes}
     assert not [p for p in paths if "held" in p or p.rstrip("/").endswith("/watch")], (
         "the watch grew a route of its own")
+    pinned_write_paths = {"/api/long_term/council_proposals/{key}/apply",
+                           "/api/long_term/council_proposals/{key}/dismiss",
+                           "/api/manual_close/{occ_symbol}/request"}
     for route in app.routes:
         methods = getattr(route, "methods", set()) or set()
+        if route.path in pinned_write_paths:
+            assert methods & {"POST"} and not (methods & {"PUT", "PATCH", "DELETE"}), route.path
+            continue
         assert not (methods & {"POST", "PUT", "PATCH", "DELETE"}), route.path
     reading = _watch(state, age_s=1.0, marks={OCC: 1.30})
     with pytest.raises((AttributeError, TypeError)):

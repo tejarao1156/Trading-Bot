@@ -93,7 +93,7 @@ def test_a_per_symbol_dial_whose_zero_means_tslas_value_was_called_a_free_cost()
     to the 0.0 default) each symbol's profile equals TSLA's, so no number is
     assumed free; a real value inside the TSLA dial's range is taken, so the key
     is read at all. None of them is a cost, and none is in the refused set."""
-    from tbot.compute.macd_rsi_watch import SYMBOL_DIAL_KEYS, profile_for
+    from tbot.shadow_learning.compute.macd_rsi_watch import SYMBOL_DIAL_KEYS, profile_for
 
     declared = {k for keys in SYMBOL_DIAL_KEYS.values() for k in keys.values()}
     assert declared == ZERO_MEANS_TSLA_DIAL

@@ -37,16 +37,6 @@ from types import SimpleNamespace
 import pytest
 
 import tbot.app as app_mod
-from tbot.compute import opening_drive as od
-from tbot.compute.opening_drive import (
-    CHART_GATE_KEY,
-    CHART_MODE_KEY,
-    CHART_MODES,
-    ChartInput,
-    OpeningDriveLog,
-    chart_agreement,
-    chart_gate_mode,
-)
 from tbot.config import (
     CHART_GATE_MODES,
     CHART_GATE_PINNED,
@@ -57,6 +47,16 @@ from tbot.config import (
     standing_rollback_rows,
 )
 from tbot.data.bars import Bar, BarSeries
+from tbot.shadow_learning.compute import opening_drive as od
+from tbot.shadow_learning.compute.opening_drive import (
+    CHART_GATE_KEY,
+    CHART_MODE_KEY,
+    CHART_MODES,
+    ChartInput,
+    OpeningDriveLog,
+    chart_agreement,
+    chart_gate_mode,
+)
 from tbot.storage import config_sync
 from tbot.storage.config_sync import apply_overlay
 from tbot.storage.config_table import BOUNDS, validate_overlay

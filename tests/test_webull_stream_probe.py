@@ -430,7 +430,7 @@ def test_the_probe_imported_the_trade_client():
     # the file's OWN imports name nothing of the order side at all
     own = _imports(SCRIPT)
     assert not [m for m in own if m.startswith(("webull.trade", "tbot.broker", "tbot.engine",
-                                                 "tbot.risk", "tbot.app"))
+                                                 "tbot.risk", "tbot.paper_trading.risk", "tbot.app"))
                 or m.endswith(".TradeClient")], own
     closure = tbot_closure(SCRIPT, SRC)
     # the scan is not vacuous: it reads the reader and the loader the probe uses,
@@ -1905,7 +1905,7 @@ def test_the_modules_the_real_path_imports_at_import_time_held_the_order_model()
         todo += [m for m in import_time_imports(path) if m.split(".")[0] == "tbot"]
     assert "tbot.storage.postgres" in seen and "tbot.storage.db" in seen, sorted(seen)
     reached = sorted(n for n in seen if n.startswith(
-        ("tbot.broker", "tbot.risk", "tbot.engine", "tbot.app")))
+        ("tbot.broker", "tbot.risk", "tbot.paper_trading.risk", "tbot.engine", "tbot.app")))
     assert reached == [], reached
 
 

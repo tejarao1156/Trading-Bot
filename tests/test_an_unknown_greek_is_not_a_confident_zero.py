@@ -381,7 +381,7 @@ def test_the_volatility_leg_is_unmeasured_when_nobody_computed_vega():
     # dict literal must read the flag; a bare `quote.vega` is the defect.
     root = pathlib.Path(__file__).resolve().parents[1] / "src" / "tbot"
     sites = 0
-    for path in (root / "app.py", root / "compute" / "signal_desk.py"):
+    for path in (root / "app.py", root / "shadow_learning" / "compute" / "signal_desk.py"):
         for node in _greeks_dicts_in(path):
             value = next(v for k, v in zip(node.keys, node.values, strict=True)
                          if isinstance(k, ast.Constant) and k.value == "vega")
@@ -390,8 +390,9 @@ def test_the_volatility_leg_is_unmeasured_when_nobody_computed_vega():
                 f"{path.name}:{value.lineno} hands the learning loop a bare "
                 f"vega ({rendered}); an unknown one is attributed as $0.00")
             sites += 1
-    # The drive, the news path, the signal desk, and the MACD/RSI strategy's own order meta.
-    assert sites == 4, f"expected the four known greeks dicts, found {sites}"
+    # The drive, the news path, the signal desk, the MACD/RSI strategy's own order meta, and
+    # (LONG-TERM-GREEKS, 9 Nov 2026) the long-term strategy's own order meta.
+    assert sites == 5, f"expected the five known greeks dicts, found {sites}"
 
 
 def _bare_vega_handoffs(path: pathlib.Path) -> list[tuple[int, str]]:
@@ -438,7 +439,7 @@ def test_a_fourth_site_does_not_write_an_unknown_vega_as_a_confident_zero():
     """`learning/shadow.py:137` wrote `vega=q.vega` into a column with no flag.
 
     The T7 guard above walks exactly two files -- `app.py` and
-    `compute/signal_desk.py` -- because those are the three sites the PRD
+    `shadow_learning/compute/signal_desk.py` -- because those are the three sites the PRD
     named. `record_forward_cycle` is a fourth, it is not a dict literal but a
     keyword argument, and it writes into `shadow_prediction.vega`: a nullable
     REAL with NO `vega_known` companion column (`schema.sql`), so the
@@ -618,9 +619,18 @@ def test_the_page_renders_an_unknown_gex_as_an_em_dash():
     A serialiser that starts emitting null against a renderer that prints
     `$NaNM` has moved the defect rather than fixed it. `mm()` is the function
     `index.html` formats this column with.
+
+    UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05) cut the Market tab's
+    "Busiest contracts" week table, the gamma-by-strike panel and the rest of the Market tab's
+    contract-table detail along with the tab itself -- only "open positions" survives, folded
+    into Paper Trading. `mm` is left defined (it has no caller left on the page, but the null
+    handling this test guards is a property of the function itself, worth keeping provable even
+    while nothing currently draws with it) and still renders a null as an em dash; the week
+    table's own `mm(r.gex)` call site is gone with the table.
     """
     page = (pathlib.Path(__file__).resolve().parents[1]
             / "src" / "tbot" / "web" / "static" / "index.html").read_text()
     assert 'const mm=v=>v==null?"—"' in page, (
         "index.html no longer renders a null GEX as an em dash")
-    assert "mm(r.gex)" in page, "the week table stopped formatting gex with mm()"
+    assert "mm(r.gex)" not in page, "the week table's gex formatting should be gone with the table"
+    assert 'id="week"' not in page, "the week table's markup should be gone"

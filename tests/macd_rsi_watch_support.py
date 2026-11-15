@@ -1,8 +1,8 @@
 """Shared fixtures for the MACD/RSI watcher tests: a local FAKE of the core's entry point, a fake
 Webull reader that records every request, and a minute-bar builder.
 
-The core (``tbot.compute.macd_rsi``) is built by another hand and is not in this tree's base. The
-watcher reaches it only through ``tbot.compute.macd_rsi_watch.core`` and the names this fake
+The core (``tbot.shadow_learning.compute.macd_rsi``) is built by another hand and is not in this tree's base. The
+watcher reaches it only through ``tbot.shadow_learning.compute.macd_rsi_watch.core`` and the names this fake
 mirrors (``evaluate_bars``, ``exit_reading``, ``read_five``, ``closed_five_minute_bars``,
 ``window_bounds``, ``profile_from_config``), so a test hands the watcher this fake and the same
 test can later be run against the real module.

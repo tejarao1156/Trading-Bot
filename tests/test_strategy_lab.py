@@ -16,15 +16,16 @@ from tbot.compute.marketview import build_view
 from tbot.config import load_config
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.market_calendar import ET
-from tbot.research.lab import (
+from tbot.research.trials import TrialRegistry
+from tbot.shadow_learning.research.lab import (
     BOOKS,
     BookSpec,
     LabTrade,
     StrategyLab,
     reachability,
 )
-from tbot.research.lab_journal import LabJournal
-from tbot.research.trials import TrialRegistry
+from tbot.shadow_learning.research.lab_journal import LabJournal
+from tests.legacy_friday import LEGACY_FRIDAY
 
 # Mid-session Eastern on a full trading day, so R13 admits an order and the
 # session-end flatten is still hours away.
@@ -114,7 +115,11 @@ def view(chain):
 
 @pytest.fixture()
 def lab(tmp_path, view):
-    cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
+    # The desk these books are graded against is the $250 contract cap, one position per cycle and
+    # the fifteen-trade day the fixtures were measured on; FRIDAY-MODE (19 Oct 2026) took the paper
+    # settings to $1,500 and one trade a day, and the lab's own tests are about the lab, not those
+    # nine (tests/legacy_friday.py).
+    cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)}) | LEGACY_FRIDAY
     registry = TrialRegistry(path=tmp_path / "trials.json")
     return StrategyLab.build(cfg, journal_path=tmp_path / "lab.jsonl",
                              registry=registry, now=NOW)
@@ -433,7 +438,7 @@ def test_a_contract_the_repricer_refuses_is_recorded_rather_than_skipped(lab, vi
                                                                         monkeypatch):
     """A book that goes quiet must be readable as quiet-because-vetoed rather
     than as a book with no candidates."""
-    import tbot.research.lab as lab_mod
+    import tbot.shadow_learning.research.lab as lab_mod
 
     monkeypatch.setattr(lab_mod, "reprice", lambda *a, **k: None)
     lab.run_cycle(view, now=NOW)
@@ -529,7 +534,7 @@ def test_reachability_reorders_but_never_promotes_past_the_threshold(lab, view):
     into the score would make a DTE-aware book trade less often than the control
     for a reason that is not its tenor, and the leaderboard would be reading
     this function."""
-    from tbot.research.lab import _reorder_by_reachability
+    from tbot.shadow_learning.research.lab import _reorder_by_reachability
 
     book = lab.book("B_long")
     cfg = book.spec.config(lab.config)
@@ -712,7 +717,7 @@ def test_replay_charges_the_exit_fee_the_live_path_charged(tmp_path, view):
     not the strategy. Six restarts in four days is the measured rate, so this is
     not a hypothetical.
     """
-    from tbot.research.lab import LabTrade, StrategyLab
+    from tbot.shadow_learning.research.lab import LabTrade, StrategyLab
 
     cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
     lab = StrategyLab.build(cfg, journal_path=tmp_path / "lab.jsonl",
@@ -758,7 +763,7 @@ def test_replay_charges_the_exit_fee_the_live_path_charged(tmp_path, view):
 
 def test_a_fill_the_live_path_made_and_a_replayed_one_agree(tmp_path):
     """The general form of the rule: replay is a copy, never a discount."""
-    from tbot.research.lab import LabTrade
+    from tbot.shadow_learning.research.lab import LabTrade
 
     t = LabTrade(
         book_id="A", occ_symbol="TSLA260918C00360000", opened=NOW.date(),
@@ -778,14 +783,15 @@ def test_every_book_names_a_signal_that_exists(lab):
     the leaderboard for a strategy that was never run, which is the one failure
     a comparison cannot survive.
     """
-    from tbot.research.lab_signals import SIGNALS
+    from tbot.shadow_learning.research.lab_signals import LAB_ONLY_SIGNALS, SIGNALS
 
     for book in lab.books:
-        assert book.spec.signal in SIGNALS, book.spec.book_id
+        assert book.spec.signal in SIGNALS or book.spec.signal in LAB_ONLY_SIGNALS, (
+            book.spec.book_id)
 
 
 def test_an_unknown_signal_raises_rather_than_defaulting(view):
-    from tbot.research.lab_signals import reading_for
+    from tbot.shadow_learning.research.lab_signals import reading_for
 
     with pytest.raises(KeyError, match="unknown lab signal"):
         reading_for(view, "rsi_but_spelled_wrong")
@@ -810,7 +816,7 @@ def test_the_control_book_combines_exactly_as_the_desk_combines(chain):
 
     from tbot.compute.conviction import chart_path, combine_paths, reading_path
     from tbot.compute.marketview import build_view
-    from tbot.research.lab_signals import reading_for
+    from tbot.shadow_learning.research.lab_signals import reading_for
 
     class _Chart:
         is_known = True
@@ -849,7 +855,7 @@ def test_the_control_book_combines_exactly_as_the_desk_combines(chain):
 
 def test_a_mirror_takes_the_other_side_at_the_same_conviction(view):
     """One variable. Confidence, band and action are carried over untouched."""
-    from tbot.research.lab_signals import reading_for
+    from tbot.shadow_learning.research.lab_signals import reading_for
 
     base = reading_for(view, "conviction")
     assert base is not None and base.direction in ("up", "down")
@@ -869,7 +875,7 @@ def test_a_mirror_never_invents_a_view_its_parent_did_not_have(view):
     """
     import dataclasses
 
-    from tbot.research.lab_signals import invert_reading, opposite
+    from tbot.shadow_learning.research.lab_signals import invert_reading, opposite
 
     assert opposite("unclear") == "unclear"
     base = view.reading
@@ -891,7 +897,7 @@ def test_every_strategy_book_differs_from_the_control_in_one_place():
     them against those rather than against a book they were never meant to
     resemble.
     """
-    from tbot.research.lab import SIGNAL_BOOKS
+    from tbot.shadow_learning.research.lab import SIGNAL_BOOKS
 
     control = next(b for b in SIGNAL_BOOKS if b.book_id == "C_middle")
     economics = ("dte_min", "dte_max", "max_cost_per_contract",
@@ -899,6 +905,12 @@ def test_every_strategy_book_differs_from_the_control_in_one_place():
                  "act_threshold", "dte_aware")
     for book in SIGNAL_BOOKS:
         if book.book_id in ("A_short", "B_long", "C_middle"):
+            continue
+        if book.book_id == "H_lowbar":
+            # FREQUENCY-SCALING (6 Nov 2026): its own deliberate axis -- it
+            # shares every C_middle economic value except `act_threshold`,
+            # which is the one thing it exists to test. Excluded here the
+            # same way A_short/B_long are excluded for the tenor axis.
             continue
         for attr in economics:
             assert getattr(book, attr) == getattr(control, attr), (
@@ -920,7 +932,7 @@ def test_every_strategy_has_a_mirror_and_every_mirror_has_a_parent():
     ``test_the_untested_side_is_paired_with_a_call_at_the_same_instant`` checks
     that instead.
     """
-    from tbot.research.lab import SIGNAL_BOOKS
+    from tbot.shadow_learning.research.lab import SIGNAL_BOOKS
 
     by_signal: dict[str, set[bool]] = {}
     for book in SIGNAL_BOOKS:
@@ -962,7 +974,7 @@ def test_mean_reversion_and_momentum_disagree_at_the_extremes(view):
     """
     import dataclasses
 
-    from tbot.research.lab_signals import mean_reversion
+    from tbot.shadow_learning.research.lab_signals import mean_reversion
 
     class _Overbought:
         is_known = True
@@ -980,6 +992,122 @@ def test_mean_reversion_and_momentum_disagree_at_the_extremes(view):
         "the measured momentum encoding buys it"
 
 
+# ---------------------------------------------------------- CONSOLE-RELIABILITY (13 Nov 2026)
+def test_mean_reversion_defaults_are_unchanged_for_every_existing_caller(view):
+    """Confirmed safe by verification before this was built: every existing call site
+    (including the test right above this one) calls `mean_reversion(view)` with no
+    extra argument -- the new `rsi_low`/`rsi_high` parameters must default to exactly
+    today's hard-coded 30.0/70.0, or every one of those callers silently changes
+    behavior."""
+    import dataclasses
+
+    from tbot.shadow_learning.research.lab_signals import mean_reversion
+
+    class _Overbought:
+        is_known = True
+        rsi = 82.0
+
+        def factor(self, d):
+            return (1.0, "")
+
+    hot = dataclasses.replace(view, chart=_Overbought())
+    assert mean_reversion(hot).direction == "down"
+
+
+def test_mean_reversion_rsi_high_is_a_real_tunable_threshold(view):
+    """The whole point of this feature: a nudge to `signal_desk_mean_reversion_rsi_high`
+    must actually change what fires, not just exist as an inert settings row."""
+    import dataclasses
+
+    from tbot.shadow_learning.research.lab_signals import mean_reversion
+
+    class _Overbought:
+        is_known = True
+        rsi = 82.0
+
+        def factor(self, d):
+            return (1.0, "")
+
+    hot = dataclasses.replace(view, chart=_Overbought())
+    assert mean_reversion(hot, rsi_high=70.0).direction == "down", \
+        "sanity: the default-equivalent call still fires"
+    assert mean_reversion(hot, rsi_high=85.0) is None, \
+        "RSI 82 no longer clears a raised 85 threshold -- the override took effect"
+
+
+def test_macd_cross_floor_is_a_real_tunable_threshold(view):
+    """Mirrors the mean_reversion test above, for `macd_cross`'s own strength floor."""
+    import dataclasses
+
+    from tbot.shadow_learning.research.lab_signals import macd_cross
+
+    class _FreshCross:
+        is_known = True
+        just_crossed = "up"
+        macd_histogram = 0.0   # a bare crossover, no histogram magnitude yet
+
+        def factor(self, d):
+            return (1.0, "")
+
+    hot = dataclasses.replace(view, chart=_FreshCross())
+    assert macd_cross(hot).confidence == pytest.approx(0.20), \
+        "sanity: today's hard-coded floor, unchanged by default"
+    assert macd_cross(hot, floor=0.35).confidence == pytest.approx(0.35), \
+        "a raised floor actually raises the reported strength -- the override took effect"
+
+
+def test_reading_for_threads_mean_reversion_overrides_through(view):
+    """The real dispatch path every live strategy_desk fire actually goes through --
+    not just calling `mean_reversion` directly, which nothing in production does."""
+    import dataclasses
+
+    from tbot.shadow_learning.research.lab_signals import reading_for
+
+    class _Overbought:
+        is_known = True
+        rsi = 82.0
+
+        def factor(self, d):
+            return (1.0, "")
+
+    hot = dataclasses.replace(view, chart=_Overbought())
+    assert reading_for(hot, "mean_reversion").direction == "down", \
+        "sanity: unchanged by default"
+    assert reading_for(hot, "mean_reversion", mean_reversion_rsi_high=85.0) is None, \
+        "the override reached the real function through the real dispatch path"
+
+
+def test_reading_for_threads_macd_cross_override_through(view):
+    import dataclasses
+
+    from tbot.shadow_learning.research.lab_signals import reading_for
+
+    class _FreshCross:
+        is_known = True
+        just_crossed = "up"
+        macd_histogram = 0.0
+
+        def factor(self, d):
+            return (1.0, "")
+
+    hot = dataclasses.replace(view, chart=_FreshCross())
+    assert reading_for(hot, "macd_cross").confidence == pytest.approx(0.20)
+    assert reading_for(hot, "macd_cross", macd_cross_floor=0.35).confidence == \
+        pytest.approx(0.35), "the override reached the real function through dispatch"
+
+
+def test_reading_for_still_rejects_an_imposed_side_for_these_two_signals(view):
+    """The existing `side` guard must still cover mean_reversion/macd_cross -- confirming
+    the new branches were added in the right place in the if/elif chain, not ahead of
+    this check."""
+    from tbot.shadow_learning.research.lab_signals import reading_for
+
+    with pytest.raises(ValueError):
+        reading_for(view, "mean_reversion", side="C")
+    with pytest.raises(ValueError):
+        reading_for(view, "macd_cross", side="C")
+
+
 def test_a_signal_with_no_view_opens_nothing_rather_than_a_floor_trade(lab, view):
     """None means no view. It is never a neutral default."""
     import dataclasses
@@ -995,7 +1123,7 @@ def test_a_signal_with_no_view_opens_nothing_rather_than_a_floor_trade(lab, view
             return (1.0, "")
 
     quiet = dataclasses.replace(view, chart=_Quiet())
-    book = lab.book("E_meanrev")
+    book = lab.book("D_momentum")
     assert lab._run_entries(book, quiet, {}, NOW) == []
     assert not book.portfolio.open_positions
 
@@ -1037,7 +1165,7 @@ def test_a_book_expresses_its_own_signal_and_not_the_desk_chart(tmp_path, chain)
     which every arm runs the same strategy measures nothing.
     """
     from tbot.compute.marketview import build_view
-    from tbot.research.lab import StrategyLab
+    from tbot.shadow_learning.research.lab import StrategyLab
 
     cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
     view = build_view(chain, [], now=NOW, chart=_Overbought())
@@ -1086,7 +1214,7 @@ def test_no_book_gets_the_chart_as_a_second_evidence_path():
     """
     import inspect
 
-    import tbot.research.lab as lab_mod
+    import tbot.shadow_learning.research.lab as lab_mod
 
     src = inspect.getsource(lab_mod.StrategyLab._run_entries)
     assert "regime=None" in src, \
@@ -1106,7 +1234,7 @@ def test_one_malformed_journal_row_does_not_stop_the_lab_starting(tmp_path, view
     A bad row is skipped and counted. Losing one row is a small, visible loss;
     losing the whole history and the ability to start is not.
     """
-    from tbot.research.lab import StrategyLab
+    from tbot.shadow_learning.research.lab import StrategyLab
 
     cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
     jp = tmp_path / "lab.jsonl"
@@ -1217,15 +1345,18 @@ def test_the_registered_specification_describes_the_book_it_names():
             assert "shared conviction" not in spec.entry_rule
 
     # The category is the strategy's, not one label for the whole roster.
-    assert specs["E_meanrev"].category is Category.MEAN_REVERSION
+    # (E_meanrev carried Category.MEAN_REVERSION; removed 12 Nov 2026 along with
+    # E_meanrev_inv -- both decisively eliminated on a real sample, see
+    # docs/LAYER-CLEANUP-PLAN-2026-11-12.md. No remaining book uses signal="mean_reversion",
+    # so that category has no current example; the check below is dropped, not swapped.)
     assert specs["D_momentum"].category is Category.MOMENTUM
     assert specs["F_macd"].category is Category.TREND
     assert specs["G_neggamma"].category is Category.GAMMA
     assert specs["A_short"].category is Category.MULTI_FACTOR
 
     # And two books that must never agree must not read the same.
-    assert (specs["E_meanrev"].entry_rule
-            != specs["E_meanrev_inv"].entry_rule)
+    assert (specs["D_momentum"].entry_rule
+            != specs["D_momentum_inv"].entry_rule)
     assert len({s.entry_rule for s in specs.values()}) == len(BOOKS)
 
 
@@ -1415,7 +1546,7 @@ def test_the_journal_tells_did_not_qualify_from_did_not_run(lab, view):
     says `{"no_signal": 3}` means it ran three times and no rule had a view.
     Without the second, silence meant both.
     """
-    from tbot.research.lab_heartbeat import summarise
+    from tbot.shadow_learning.research.lab_heartbeat import summarise
 
     assert summarise(lab.journal.rows)["cycles"] == 0, \
         "nothing has run, and the journal must not claim otherwise"
@@ -1462,7 +1593,7 @@ def test_below_the_bar_says_how_far_below(lab, view):
     """
     import dataclasses
 
-    from tbot.research.lab import LabBook
+    from tbot.shadow_learning.research.lab import LabBook
 
     strict = [dataclasses.replace(b.spec, act_threshold=0.99) for b in lab.books]
     lab.books = [LabBook.build(s) for s in strict]
@@ -1485,7 +1616,7 @@ def test_the_heartbeat_is_bounded_rather_than_one_row_a_cycle(lab, view):
     Aggregated into five-minute buckets it is 12 x 78 = 936 at worst, and no
     count is lost: `cycles` and `outcomes` still add up to every cycle.
     """
-    from tbot.research.lab_heartbeat import BUCKET_SECONDS, summarise
+    from tbot.shadow_learning.research.lab_heartbeat import BUCKET_SECONDS, summarise
 
     # Ten cycles inside one five-minute window, then one past it.
     for i in range(10):
@@ -1509,7 +1640,7 @@ def test_a_replayed_bucket_is_not_counted_twice(tmp_path, view):
     A restart re-reads the journal, and a heartbeat counted twice would
     overstate the run on the one panel whose job is to report it honestly.
     """
-    from tbot.research.lab_heartbeat import summarise
+    from tbot.shadow_learning.research.lab_heartbeat import summarise
 
     cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
     path = tmp_path / "lab.jsonl"
@@ -1572,7 +1703,7 @@ def test_the_lab_never_loosens_execution():
     for different reasons: a profile that grew a fee key, and a book that grew
     an economics field.
     """
-    from tbot.research.lab_gates import EXPLORE, LIVE, NEVER_LOOSENED, PROFILES
+    from tbot.shadow_learning.research.lab_gates import EXPLORE, LIVE, NEVER_LOOSENED, PROFILES
 
     base = {"target_friction_multiple": 10.0, "max_spread_fraction": 0.05}
     for profile in PROFILES.values():
@@ -1638,7 +1769,7 @@ def test_the_live_desk_thresholds_are_untouched_by_the_lab(lab):
             assert out[key] == base[key] == DEFAULTS[key], (
                 f"the lab moved {key}, which belongs to the live desk")
     # And the shipped defaults themselves are where the operator left them.
-    assert DEFAULTS["learning_act_threshold"] == 0.40   # 0.44 -> 0.40, 2026-09-17 (operator: act at 40-50% while learning)
+    assert DEFAULTS["learning_act_threshold"] == 0.33   # 0.44 -> 0.40 (2026-09-17) -> 0.33 (2026-11-02, SENSITIVITY-1102)
     assert DEFAULTS["chart_cap"] == 0.35
     assert DEFAULTS["capital"] == 1000.0
 
@@ -1678,7 +1809,7 @@ def test_the_bar_a_trade_cleared_is_written_on_the_trade(lab, view):
     Two trades at the same confidence are different evidence if one was taken
     at 0.30 and the other at the desk's 0.44, and nothing recorded which.
     """
-    import tbot.research.lab as lab_mod
+    import tbot.shadow_learning.research.lab as lab_mod
 
     lab.run_cycle(view, now=NOW)
     opens = [r for r in lab.journal.rows if r.get("event") == "open"]
@@ -1766,7 +1897,7 @@ def test_a_book_opens_one_position_a_cycle_not_a_whole_slate(lab, view):
     nothing three times over.
     """
     from tbot.compute.marketview import build_view
-    from tbot.research.lab import MAX_OPENS_PER_CYCLE
+    from tbot.shadow_learning.research.lab import MAX_OPENS_PER_CYCLE
 
     assert MAX_OPENS_PER_CYCLE == 1
 
@@ -1859,8 +1990,8 @@ def test_the_exemplar_rows_are_no_denser_than_the_heartbeat(lab, view, monkeypat
     every cycle is about 14,000 rows a day -- fifteen times the heartbeat added
     to bound exactly that.
     """
-    import tbot.research.lab as lab_mod
-    from tbot.research.lab_heartbeat import BUCKET_SECONDS
+    import tbot.shadow_learning.research.lab as lab_mod
+    from tbot.shadow_learning.research.lab_heartbeat import BUCKET_SECONDS
 
     monkeypatch.setattr(lab_mod, "reprice", lambda *a, **k: None)
     per_bucket = int(BUCKET_SECONDS // 60)
@@ -1943,7 +2074,7 @@ def session_chain():
 
 
 def _scheduled_specs():
-    from tbot.research.lab import SCHEDULED_BOOKS
+    from tbot.shadow_learning.research.lab import SCHEDULED_BOOKS
     return SCHEDULED_BOOKS
 
 
@@ -2008,7 +2139,7 @@ def test_the_heartbeat_records_the_scheduled_books_that_did_not_fire(lab, view):
     produced 71 distinct reasons and the bucket reported the four flatten cycles
     as the book's commonest reason instead.
     """
-    from tbot.research.lab_heartbeat import summarise
+    from tbot.shadow_learning.research.lab_heartbeat import summarise
 
     for i in range(3):
         lab.run_cycle(view, now=NOW + dt.timedelta(seconds=30 * i))
@@ -2075,9 +2206,9 @@ def test_the_sample_floor_was_not_lowered_to_reach_it_faster():
     here rather than assumed: the trade floor, the separate-sessions floor, and
     the config key a gate profile is forbidden to contain.
     """
-    from tbot.research.lab_gates import NEVER_LOOSENED
     from tbot.research.metrics import MIN_SAMPLE
     from tbot.research.readiness import MIN_TRADING_DAYS
+    from tbot.shadow_learning.research.lab_gates import NEVER_LOOSENED
 
     assert MIN_SAMPLE == 30
     assert MIN_TRADING_DAYS == 15
@@ -2149,7 +2280,7 @@ def test_a_row_written_before_the_trigger_existed_reads_as_a_signal():
     read as 0.0 because an unknown bar must never be assumed to be the strict
     one, while an absent trigger is known rather than unknown.
     """
-    from tbot.research.lab import _trade_from_row
+    from tbot.shadow_learning.research.lab import _trade_from_row
 
     trade = _trade_from_row({
         "book": "A_short", "occ": "TSLA260911C00360000",
@@ -2200,7 +2331,7 @@ def test_execution_is_not_flattered_for_a_clock_triggered_book(lab,
     defaults: the spread was crossed in full and the real fee schedule was
     charged on invented money.
     """
-    from tbot.research.lab_gates import NEVER_LOOSENED, SCHEDULED
+    from tbot.shadow_learning.research.lab_gates import NEVER_LOOSENED, SCHEDULED
 
     lab.run_cycle(view_at_0946, now=OPEN_NOW)
     row = next(r for r in lab.journal.rows
@@ -2229,15 +2360,23 @@ def test_the_live_desk_settings_are_untouched_by_the_scheduled_books():
     chart cap, the float, both halts and the live gate profile.
     """
     from tbot.config import DEFAULTS
-    from tbot.research.lab_gates import LIVE
+    from tbot.shadow_learning.research.lab_gates import LIVE
 
-    assert DEFAULTS["learning_act_threshold"] == 0.40   # 0.44 -> 0.40, 2026-09-17 (operator: act at 40-50% while learning)
+    assert DEFAULTS["learning_act_threshold"] == 0.33   # 0.44 -> 0.40 (2026-09-17) -> 0.33 (2026-11-02, SENSITIVITY-1102)
     assert DEFAULTS["chart_cap"] == 0.35
     assert DEFAULTS["capital"] == 1000.0
     assert DEFAULTS["drawdown_halt_fraction"] == 0.80
     assert DEFAULTS["kill_switch_daily_loss_fraction"] == 0.50
     assert DEFAULTS["consecutive_loss_days"] == 2
-    assert LIVE.act_threshold == 0.40   # tracks the desk; see config.py
+    # Updated to 0.33 here (2026-11-02, SENSITIVITY-1102), tracking the desk's
+    # own 0.40 -> 0.33 move in `config.py` -- not to 0.30, which is this
+    # file's own `EXPLORE.act_threshold` (documented there as "the lowest bar
+    # this project will let an operator set on the desk"); landing the desk
+    # exactly on that floor would have erased the strict inequality
+    # `test_the_lab_never_loosens_execution` asserts at
+    # `EXPLORE.act_threshold < LIVE.act_threshold`. 0.33 keeps real margin
+    # (0.30 < 0.33), so that test passes cleanly rather than at a boundary.
+    assert LIVE.act_threshold == 0.33   # tracks the desk; see config.py
     assert LIVE.max_concurrent_positions == 5   # 1 -> 5, 2026-09-17
 
     base = load_config({})
@@ -2263,7 +2402,7 @@ def test_the_live_lab_profile_drift_detector_checked_two_of_eight_gates():
     :class:`LabGates` without a desk key named here fails rather than escaping.
     """
     from tbot.config import DEFAULTS
-    from tbot.research.lab_gates import LIVE, LabGates
+    from tbot.shadow_learning.research.lab_gates import LIVE, LabGates
 
     desk_key = {"act_threshold": "learning_act_threshold"}
     fields = [f.name for f in dataclasses.fields(LabGates) if f.name != "name"]
@@ -2292,7 +2431,7 @@ def test_no_more_than_three_scheduled_books_share_one_instant_and_side():
     """
     from collections import Counter
 
-    from tbot.research.lab import MAX_SCHEDULED_PER_INSTANT
+    from tbot.shadow_learning.research.lab import MAX_SCHEDULED_PER_INSTANT
 
     specs = _scheduled_specs()
     instants = Counter((s.schedule.minutes_after_open, s.schedule.side)
@@ -2328,8 +2467,11 @@ def test_the_report_states_how_many_instants_the_scheduled_books_share(lab):
     # the whole roster. It read the profile off the first exploring book, which
     # was right while there was one profile and wrong the moment there were two:
     # "24 books EXPLORING on the 'explore' profile" for a roster where half of
-    # them run 'scheduled'.
-    assert "12 book(s) EXPLORING on the 'explore' profile" in text
+    # them run 'scheduled'. LAYER-CLEANUP (12 Nov 2026) removed E_meanrev and
+    # E_meanrev_inv from SIGNAL_BOOKS, so this count is 17 to 15 -- production's
+    # own report() computes it from len(), it was never hardcoded there; only
+    # this expectation needed updating.
+    assert "15 book(s) EXPLORING on the 'explore' profile" in text
     assert "24 book(s) EXPLORING" not in text
 
 
@@ -2341,13 +2483,19 @@ def test_every_scheduled_configuration_is_counted_as_its_own_trial(tmp_path):
     documented. The scheduled family's five axes are all in the trial key, so
     moving a book from 09:46 to 14:30 is the new configuration it is.
     """
-    from tbot.research.lab import BOOKS
+    from tbot.shadow_learning.research.lab import BOOKS
 
     registry = TrialRegistry(path=tmp_path / "trials.json")
     cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
     lab = StrategyLab.build(cfg, journal_path=tmp_path / "lab.jsonl",
                             registry=registry, now=NOW)
-    assert registry.n == len(BOOKS) == 24
+    # FREQUENCY-SCALING (6 Nov 2026): SIGNAL_BOOKS grew from 12 to 15
+    # (H_lowbar, J_rsimacd_loose, J_rsimacd_loose_inv), so the roster total
+    # grew from 24 to 27. GAMMA-WALL-AVOID (8 Nov 2026) added K_wallavoid and
+    # K_wallavoid_inv, so the roster total grew again, 27 to 29. LAYER-CLEANUP
+    # (12 Nov 2026) removed E_meanrev and E_meanrev_inv -- both decisively
+    # eliminated on a real sample, neither a control -- so the roster is 29 to 27.
+    assert registry.n == len(BOOKS) == 27
     keys = [s.trial_key() for s in BOOKS]
     assert len(set(keys)) == len(keys), "two books register as one configuration"
     for spec in _scheduled_specs():
@@ -2507,9 +2655,9 @@ def test_a_scheduled_book_cannot_also_name_a_rule():
     could come apart, which is worse than a book that does not exist: it
     produces evidence under the wrong name.
     """
-    from tbot.research.lab import SCHEDULED_CAP
-    from tbot.research.lab_gates import SCHEDULED
-    from tbot.research.lab_schedule import ScheduledEntry
+    from tbot.shadow_learning.research.lab import SCHEDULED_CAP
+    from tbot.shadow_learning.research.lab_gates import SCHEDULED
+    from tbot.shadow_learning.research.lab_schedule import ScheduledEntry
 
     def build(**kw):
         base = dict(book_id="X", name="x", dte_min=8, dte_max=21,
@@ -2535,8 +2683,8 @@ def test_a_book_may_narrow_its_delta_band_and_never_widen_it():
     the declared name, which is the failure `ScheduledEntry.window` refuses in
     the other direction.
     """
-    from tbot.research.lab_gates import SCHEDULED
-    from tbot.research.lab_schedule import ScheduledEntry
+    from tbot.shadow_learning.research.lab_gates import SCHEDULED
+    from tbot.shadow_learning.research.lab_schedule import ScheduledEntry
 
     def build(**kw):
         base = dict(book_id="X", name="x", dte_min=8, dte_max=21,
@@ -2558,7 +2706,7 @@ def test_a_book_may_narrow_its_delta_band_and_never_widen_it():
 
 
 def test_a_schedule_refuses_a_side_that_is_not_a_side():
-    from tbot.research.lab_schedule import ScheduledEntry
+    from tbot.shadow_learning.research.lab_schedule import ScheduledEntry
 
     with pytest.raises(ValueError, match="'C' or 'P'"):
         ScheduledEntry(16, "X")
@@ -2578,8 +2726,8 @@ def test_a_clock_reading_is_not_a_conviction_and_cannot_pick_a_contract(
     credit a rule for it, and the act threshold it feeds is 0.00, so it is
     compared against nothing.
     """
-    from tbot.research.lab_gates import SCHEDULED
-    from tbot.research.lab_signals import CLOCK_READING, clock, reading_for
+    from tbot.shadow_learning.research.lab_gates import SCHEDULED
+    from tbot.shadow_learning.research.lab_signals import CLOCK_READING, clock, reading_for
 
     up = clock(view_at_0946, side="C")
     down = clock(view_at_0946, side="P")
@@ -2606,7 +2754,7 @@ def test_a_clock_book_still_refuses_to_trade_on_data_it_cannot_price(chain):
     """
     import dataclasses
 
-    from tbot.research.lab_signals import clock
+    from tbot.shadow_learning.research.lab_signals import clock
 
     # The *book* is six hours old and the fetch is now, which is what staleness
     # means: `_restamp` moves both stamps together and would report an age of
@@ -2682,8 +2830,8 @@ def test_a_simulated_session_produces_one_observation_from_every_scheduled_book(
 # ------------------------------------------- a book the desk could not fund
 def _live_spec(**kw):
     """A book on the desk's own bar, so only the thing under test can refuse it."""
-    from tbot.research.lab import BookSpec
-    from tbot.research.lab_gates import LIVE
+    from tbot.shadow_learning.research.lab import BookSpec
+    from tbot.shadow_learning.research.lab_gates import LIVE
 
     base = dict(book_id="X_test", name="under test", dte_min=8, dte_max=21,
                 max_cost_per_contract=700.0, max_hold_hours=3.5,
@@ -2722,9 +2870,9 @@ def test_a_book_the_desk_could_not_fund_cannot_be_ready():
     A book that is the desk's own in every one of the four is the only kind that
     can reach READY, which is the point.
     """
-    from tbot.research.lab import LabBook
+    from tbot.shadow_learning.research.lab import LabBook
 
-    live = load_config()
+    live = load_config() | LEGACY_FRIDAY
     fundable = LabBook.build(_live_spec(max_cost_per_contract=250.0,
                                         capital=live["capital"]))
     fundable.trades = _winning_trades("X_test")

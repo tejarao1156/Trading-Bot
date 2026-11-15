@@ -26,6 +26,8 @@
 
 tbot.agents.schemas:parse_drive_view  # pending G-L2 LLM-SHADOW: the sidecar parses a model reply into a closed view (parse_news_view2 / parse_drive_view)
 tbot.agents.schemas:parse_news_view2  # pending G-L2 LLM-SHADOW: the sidecar parses a model reply into a closed view (parse_news_view2 / parse_drive_view)
+tbot.compute.shock:intraday_volume_baseline  # pending VOLUME-ADX-29-OCT: docs/audit/research/integration-design-volume-adx-2026-10-29.md -- tested arithmetic for an opening-range-breakout-on-high-volume-day idea; deliberately not wired into app.py's live cycle yet (needs a new historical-volume reader threaded through the highest-stakes file, held back as a separate, reviewed change)
+tbot.compute.shock:read_intraday_volume_flag  # pending VOLUME-ADX-29-OCT: same as intraday_volume_baseline above, its pair
 tbot.app:StrandedBookBroker.get_order
 tbot.app:StrandedBookBroker.health
 tbot.app:StrandedBookBroker.reconcile
@@ -65,7 +67,12 @@ tbot.compute.flow:interval_flow
 tbot.compute.forecast:explain_miss
 tbot.compute.gex:flip_sensitivity
 tbot.compute.indicators:shift_for_execution
-tbot.compute.opening_drive:OpeningDriveLog.last_fire
+tbot.compute.kronos_forecast:KronosReading  # KRONOS-SHADOW (27/28 Oct 2026): the model's typed forecast result; tbot.research.kronos_watcher.KronosWatcher calls forecast() for it, but the watcher itself has no caller from tbot.app yet (shipped deliberately unwired) -- docs/kronos-shadow.md
+tbot.compute.kronos_forecast:SupportsPredict  # KRONOS-SHADOW: the predictor protocol forecast() type-checks against; same unwired-watcher reason -- docs/kronos-shadow.md
+tbot.compute.kronos_forecast:forecast  # KRONOS-SHADOW: the one place that calls Kronos's own predict(); called only by the (unwired) KronosWatcher -- docs/kronos-shadow.md
+tbot.compute.kronos_forecast:load_predictor  # KRONOS-SHADOW: lazy-loads the vendored model; called only by forecast(), reached only through the (unwired) KronosWatcher -- docs/kronos-shadow.md
+tbot.compute.kronos_forecast:select_device  # KRONOS-SHADOW: cpu/cuda/mps device pick for load_predictor; same unwired-watcher reason -- docs/kronos-shadow.md
+tbot.shadow_learning.compute.opening_drive:OpeningDriveLog.last_fire
 tbot.data.bars:BarSeries.volumes
 tbot.data.bars:yahoo_allowed
 tbot.data.chain:ChainSnapshot.expiries
@@ -113,7 +120,7 @@ tbot.learning.promotion:evaluate  # RM-B, as above -- called from app.py's boot/
 tbot.learning.promotion:fingerprint_of  # RM-B, as above -- called by RM-H to build running_fingerprint_of/frozen_fingerprint_of for PromotionBook.from_verdicts (design section 3.4)
 tbot.learning.promotion:path_of  # RM-B, as above -- called by RM-C at each gate call site (the drive, the desk, the news loop) and by the promoted_only backstop (design section 3.6)
 tbot.learning.promotion:prior_vetoes  # pending RM-H (L7, DESIGN-learning-speedup-2026-09-27.md section 4.3): RM-H calls it beside PromotionBook.from_verdicts and applies the result with PromotionBook.with_prior_veto; veto-only, so it is unwired until the real desk's book is built
-tbot.learning.reading_prior:PriorVerdict  # pending L4: wired into compute/signal_desk.py's `prior=` kwarg and app.py's look-date evaluation -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md section 4.6/section 7 (build group L4)
+tbot.learning.reading_prior:PriorVerdict  # pending L4: wired into shadow_learning/compute/signal_desk.py's `prior=` kwarg and app.py's look-date evaluation -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md section 4.6/section 7 (build group L4)
 tbot.learning.reading_prior:evaluate  # pending L4: called once per LIVE_SIGNALS tag per cycle from app.py's per-cycle stage -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md section 4.6 (build group L4)
 tbot.learning.reading_prior:is_armed  # pending L4: reads the config switch L4 declares in config.DEFAULTS -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md section 5 (build group L4)
 tbot.learning.reading_prior:k_claims  # pending L4: read by the /api/learning reading_prior block (L5) once L4 wires the study in -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md section 7
@@ -185,6 +192,9 @@ tbot.money:load_live_credentials  # RM-A, as above -- called from app.py by RM-H
 tbot.money:money_mode  # RM-A, as above -- read once at app.py import by RM-H (design section 2.2); T3 in RM-J then guards that it stays the only call site
 tbot.money:sessions_seen  # RM-A, as above -- called from app.py by RM-H to feed first_sessions_clamp (design section 4.4)
 tbot.ops.health:SourceRegistry.dead
+tbot.ops.manual_close:Refused  # operator CLI `python -m tbot.ops.manual_close`: raised and caught inside the command's own main, like tbot.capital:Refused
+tbot.ops.manual_close:effective_config  # operator CLI `python -m tbot.ops.manual_close`: composes the bot's configuration for the command, like tbot.capital:effective_config
+tbot.ops.manual_close:main  # operator CLI `python -m tbot.ops.manual_close` (OPERATOR-MANUAL-CLOSE): the `__main__` entry, like tbot.capital:main
 tbot.research.backtest:BacktestResult
 tbot.research.backtest:Backtester
 tbot.research.backtest:LookAheadError
@@ -209,8 +219,41 @@ tbot.research.intraday_exit_replay:replay_cached_sessions
 tbot.research.intraday_exit_replay:replay_session
 tbot.research.intraday_exit_replay:round_trip_fees
 tbot.research.intraday_exit_replay:summarise
-tbot.research.lab:StrategyLab.flush_heartbeat
-tbot.research.lab_journal:LabJournal.of_book
+tbot.research.kronos_replay:HorizonReport  # KRONOS-SHADOW: the offline, point-in-time-gated walk-forward backtest, run by hand exactly like tbot.research.option_book_replay; never imported by tbot.app -- docs/kronos-shadow.md
+tbot.research.kronos_replay:WindowOutcome  # KRONOS-SHADOW: same hand-run backtest tool -- docs/kronos-shadow.md
+tbot.research.kronos_replay:degraded_days  # KRONOS-SHADOW: same hand-run backtest tool -- docs/kronos-shadow.md
+tbot.research.kronos_replay:load_full_tape  # KRONOS-SHADOW: same hand-run backtest tool -- docs/kronos-shadow.md
+tbot.research.kronos_replay:non_overlapping_windows  # KRONOS-SHADOW: same hand-run backtest tool, CLAUDE.md section 5's non-overlapping-windows rule -- docs/kronos-shadow.md
+tbot.research.kronos_replay:run_replay  # KRONOS-SHADOW: same hand-run backtest tool's own entry point -- docs/kronos-shadow.md
+tbot.research.kronos_replay:score_window  # KRONOS-SHADOW: same hand-run backtest tool -- docs/kronos-shadow.md
+tbot.research.kronos_replay:write_report_md  # KRONOS-SHADOW: same hand-run backtest tool -- docs/kronos-shadow.md
+tbot.research.kronos_vendor.model.kronos:Kronos  # KRONOS-SHADOW: the vendored model's own weights/forward pass; reached only through tbot.compute.kronos_forecast.load_predictor, which the (unwired) KronosWatcher calls -- docs/kronos-shadow.md
+tbot.research.kronos_vendor.model.kronos:KronosPredictor  # KRONOS-SHADOW: same vendored-model chain -- docs/kronos-shadow.md
+tbot.research.kronos_vendor.model.kronos:KronosTokenizer  # KRONOS-SHADOW: same vendored-model chain -- docs/kronos-shadow.md
+tbot.research.kronos_vendor.model.kronos:auto_regressive_inference  # KRONOS-SHADOW: same vendored-model chain -- docs/kronos-shadow.md
+tbot.research.kronos_vendor.model.kronos:calc_time_stamps  # KRONOS-SHADOW: same vendored-model chain -- docs/kronos-shadow.md
+tbot.research.kronos_vendor.model.kronos:sample_from_logits  # KRONOS-SHADOW: same vendored-model chain -- docs/kronos-shadow.md
+tbot.research.kronos_vendor.model.kronos:top_k_top_p_filtering  # KRONOS-SHADOW: same vendored-model chain -- docs/kronos-shadow.md
+tbot.research.kronos_vendor.model.module:BSQuantizer  # KRONOS-SHADOW: the vendored model's internal layers, reached only through kronos_vendor.model.kronos -- docs/kronos-shadow.md
+tbot.research.kronos_vendor.model.module:BinarySphericalQuantizer  # KRONOS-SHADOW: same vendored-model internals -- docs/kronos-shadow.md
+tbot.research.kronos_vendor.model.module:DependencyAwareLayer  # KRONOS-SHADOW: same vendored-model internals -- docs/kronos-shadow.md
+tbot.research.kronos_vendor.model.module:DifferentiableEntropyFunction  # KRONOS-SHADOW: same vendored-model internals -- docs/kronos-shadow.md
+tbot.research.kronos_vendor.model.module:DualHead  # KRONOS-SHADOW: same vendored-model internals -- docs/kronos-shadow.md
+tbot.research.kronos_vendor.model.module:FeedForward  # KRONOS-SHADOW: same vendored-model internals -- docs/kronos-shadow.md
+tbot.research.kronos_vendor.model.module:FixedEmbedding  # KRONOS-SHADOW: same vendored-model internals -- docs/kronos-shadow.md
+tbot.research.kronos_vendor.model.module:HierarchicalEmbedding  # KRONOS-SHADOW: same vendored-model internals -- docs/kronos-shadow.md
+tbot.research.kronos_vendor.model.module:MultiHeadAttentionWithRoPE  # KRONOS-SHADOW: same vendored-model internals -- docs/kronos-shadow.md
+tbot.research.kronos_vendor.model.module:MultiHeadCrossAttentionWithRoPE  # KRONOS-SHADOW: same vendored-model internals -- docs/kronos-shadow.md
+tbot.research.kronos_vendor.model.module:RMSNorm  # KRONOS-SHADOW: same vendored-model internals -- docs/kronos-shadow.md
+tbot.research.kronos_vendor.model.module:RotaryPositionalEmbedding  # KRONOS-SHADOW: same vendored-model internals -- docs/kronos-shadow.md
+tbot.research.kronos_vendor.model.module:TemporalEmbedding  # KRONOS-SHADOW: same vendored-model internals -- docs/kronos-shadow.md
+tbot.research.kronos_vendor.model.module:TransformerBlock  # KRONOS-SHADOW: same vendored-model internals -- docs/kronos-shadow.md
+tbot.research.kronos_vendor.model.module:codebook_entropy  # KRONOS-SHADOW: same vendored-model internals -- docs/kronos-shadow.md
+tbot.research.kronos_vendor.model:get_model_class  # KRONOS-SHADOW: the vendored model's factory, reached only through the same chain -- docs/kronos-shadow.md
+tbot.research.kronos_watcher:KronosWatcher  # KRONOS-SHADOW: the record-only watcher class itself; built and tested, deliberately NOT wired into tbot.app tonight -- see docs/kronos-shadow.md and finding F7 in docs/audit/fix-INTEGRATION-FINAL-verify.md; wire it into app.build() before it can run with any weight
+tbot.research.kronos_watcher:kronos_watch_allowed  # KRONOS-SHADOW: the watcher's own prod-pin check; dead for the same reason as KronosWatcher above -- docs/kronos-shadow.md
+tbot.shadow_learning.research.lab:StrategyLab.flush_heartbeat
+tbot.shadow_learning.research.lab_journal:LabJournal.of_book
 tbot.research.opra_cache:CachedSlice
 tbot.research.opra_cache:MinuteQuote
 tbot.research.opra_cache:UnderlyingBar
@@ -259,6 +302,7 @@ tbot.research.option_book_replay:replay_round_trip
 tbot.research.option_book_replay:store_census
 tbot.research.strategy:StrategySpec.is_testable
 tbot.research.strategy:StrategySpec.params_hash
+tbot.shadow_learning.research.vrp_shadow:leg_to_dict  # pending S4 (8 Nov 2026): the inverse of StructureLeg(**leg_to_dict(leg)), for a future JSON reader of vrp_shadow_structure's own `legs` column -- same unwired-future-reader status as load_structures below
 tbot.risk.portfolio:Book.friction_committed
 tbot.risk.portfolio:Book.friction_reserved
 tbot.risk.portfolio:Portfolio.fees_on
@@ -275,6 +319,11 @@ tbot.storage.capital:parse_amount  # operator CLI `python -m tbot.capital`: the 
 tbot.storage.capital:record_capital_events  # its own transaction around insert_capital_events, for callers other than the command; used by tests
 tbot.storage.db:journal_mode
 tbot.storage.exit_shadow:count_resolved_exit_shadows  # pending G-C: EXV-2 storage owner; G-C calls it -- see docs/audit/fix-REST3-25-round2-required.md
+tbot.storage.kronos_log:KronosLog  # KRONOS-SHADOW: the watcher's own JSON-lines record; written only by the (unwired) KronosWatcher -- docs/kronos-shadow.md
+tbot.storage.kronos_log:clean_symbol  # KRONOS-SHADOW: same unwired-watcher chain -- docs/kronos-shadow.md
+tbot.storage.kronos_log:json_safe  # KRONOS-SHADOW: same unwired-watcher chain -- docs/kronos-shadow.md
+tbot.storage.manual_close:AlreadyPending  # operator CLI `python -m tbot.ops.manual_close`: raised by insert_request, caught by the command
+tbot.storage.manual_close:insert_request  # operator CLI `python -m tbot.ops.manual_close`: the only writer of manual_close_request, deliberately not reachable from tbot.app (the dashboard stays read-only, CLAUDE.md section 7)
 tbot.storage.option_book:book_files
 tbot.storage.option_book:column_coverage
 tbot.storage.promotion:PromotionRecord  # RM-B (DESIGN-real-money-switch.md section 6.2): promotion.py's storage row, built ahead of RM-H, which persists a verdict per (market_date, path, fingerprint) at boot and on the first cycle of each Eastern market date
@@ -324,3 +373,38 @@ tbot.llm.gate:LiveGate.admit_listing  # the pinned-model listing check is a keyl
 tbot.llm.gate:LiveGate.note_listing  # applies the listing comparison; goes with the listing check above
 tbot.llm.spend:SpendLedger.estimate_ratio  # the token-estimate report; read by the status script of the full L2 sidecar, which this slice does not build
 tbot.risk.jev_hook:jev_raise  # a model may make the bot do less, never more: the raise half is a stub that raises NotImplementedError by decision, and tests/test_jev_hook.py fails the build if anything in src calls it
+tbot.learning.tier_promotion:compute_eligibility  # pending TIER-PROMOTION-4: computes a strategy's 5-day/30-trade/80%-win-rate/$0-avg-P&L eligibility; this build (docs/audit/research/dashboard-and-shadow-learning-redesign-2026-11-05.md section 7 steps 1-3) only builds the gate and seeds the shared tier, never flips one -- the confirm/notification step (step 4) that calls this every cycle is a separate, later build
+tbot.learning.tier_promotion:current_parameter_version  # pending TIER-PROMOTION-4: read only by compute_eligibility above and by tests; dead for the same reason
+tbot.shadow_learning.learning.model_proposed_books:BookProposal  # pending LLM-SHADOW-OVERRIDE (CLAUDE.md section 3, 6 Nov 2026): the plain-value shape a model's extracted answer is handed in as; nothing supplies one yet because the LLM sidecar (llm/shadow.py, `scripts/llm_shadow.py --serve`) is not started on this host -- same reason as jev_view/llm_call above
+tbot.shadow_learning.learning.model_proposed_books:RejectedProposal  # pending LLM-SHADOW-OVERRIDE: the refusal outcome validate_proposal returns; dead for the same reason as BookProposal above
+tbot.shadow_learning.learning.model_proposed_books:validate_proposal  # pending LLM-SHADOW-OVERRIDE: turns a BookProposal into a real BookSpec or a RejectedProposal; called only by record_proposal and by tests until a sidecar exists to call it live
+tbot.shadow_learning.learning.model_proposed_books:record_proposal  # pending LLM-SHADOW-OVERRIDE: validates and stores a proposal (model_proposed_book table, see scripts/dead_tables_baseline.txt); no caller because nothing supplies a proposal yet, and not wired into app.py:10343's StrategyLab.build(...) by design -- a separate, later change to the live bot's main entry point
+tbot.shadow_learning.learning.model_proposed_books:proposal_rows  # pending LLM-SHADOW-OVERRIDE: reads every stored proposal; called only by active_books and by tests until something writes a row
+tbot.shadow_learning.learning.model_proposed_books:active_books  # pending LLM-SHADOW-OVERRIDE: the reader StrategyLab.build(...) would take specs=BOOKS + active_books(conn) from; no caller yet, same reason as record_proposal above
+tbot.learning.parameter_candidates:candidate_verdict  # pending TRADE-LEARNING-LOOP Phase 4 (8 Nov 2026): grades a tested candidate the way tier_promotion.demotion_verdict grades a strategy's own shadow record -- demotion_verdict already has a real caller (web.api's GET /api/parameter_proposals reader); this group built the candidate-testing framework (parameter_candidates.py, the opening_drive handler, the strategy_parameter_candidate table) and candidate_verdict itself, but the dashboard reader that would call it is separate, later work, the same gap record_proposal/propose_nudge below describe for their own module
+tbot.learning.parameter_candidates:candidate_rows  # pending TRADE-LEARNING-LOOP Phase 4 (8 Nov 2026): every row (open and resolved) for one candidate trial, a generic inspection helper used today only by this module's own test suite -- the same "no dashboard reader yet" gap candidate_verdict above is in, not a different one
+tbot.learning.parameter_tuner:register_measured_target  # pending TRADE-LEARNING-LOOP (CLAUDE.md section 5, 7 Nov 2026): registers a real measured-target function for one tunable key; every key's method is honestly unbuilt today (no raw feature values are recorded in PredictionRow to compute an entry-side target, and an exit-side fraction's realised P&L is confounded by the current setting), so nothing calls this yet -- the per-key method lands key by key, in a later build, once its data exists
+tbot.learning.parameter_tuner:propose_nudge  # pending TRADE-LEARNING-LOOP: computes a bounded nudge for one strategy/key once >=20 independent trades exist and a measured-target method is registered; called only by record_proposal and by tests until register_measured_target has a real caller
+tbot.learning.parameter_tuner:record_proposal  # pending TRADE-LEARNING-LOOP: validates and stores a parameter_tuner proposal (strategy_parameter_proposal table, see scripts/dead_tables_baseline.txt); no caller because nothing invokes propose_nudge on a schedule yet -- the scheduled caller is a separate, later build (Phase 3)
+tbot.storage.shadow:load_sizing_overlay  # pending VOL-SIZING-OVERLAY (8 Nov 2026, docs/AUDIT-2026-11-07-full-system-review.md): reads the shadow_sizing_overlay table _write_sizing_overlay populates every cycle; this is write-only measurement infrastructure as of this commit (same pattern as load_decision_features was before its own display reader existed) -- no dashboard or analysis reader has been built yet, so nothing calls it
+tbot.shadow_learning.storage.vrp_shadow:load_structures  # pending S4 (8 Nov 2026): reads vrp_shadow_structure, which _run_vrp_shadow populates every cycle; own docstring states plainly "not wired into any dashboard or decision yet -- a plain reader for a future one", the same write-only-infrastructure status load_sizing_overlay is in above
+tbot.learning.model_proposed_nudges:NudgeProposal  # pending MODEL-SOURCED-NUDGE (9 Nov 2026): the plain-value shape a model's extracted nudge is handed in as, the direct analogue of model_proposed_books:BookProposal above; nothing supplies one yet because no sidecar/param_council caller has been wired -- same reason as BookProposal
+tbot.learning.model_proposed_nudges:RejectedNudge  # pending MODEL-SOURCED-NUDGE: the refusal outcome validate_model_nudge returns; dead for the same reason as NudgeProposal above
+tbot.learning.model_proposed_nudges:validate_model_nudge  # pending MODEL-SOURCED-NUDGE: turns a NudgeProposal into a real parameter_tuner.Proposal or a RejectedNudge; called only by record_model_nudge and by tests until a live caller exists
+tbot.learning.model_proposed_nudges:record_model_nudge  # pending MODEL-SOURCED-NUDGE: validates and writes through parameter_tuner.record_proposal (source='model'); no caller because nothing supplies a model-sourced proposal yet -- the natural seam (tbot.llm.param_council's own review pass) is a separate, later build, same gap record_proposal (parameter_tuner, above) already describes for its own scheduled caller
+tbot.paper_trading.learning.long_term_giveback_shadow:giveback_shadow_rows  # pending LONG-TERM-GIVEBACK-SHADOW (10 Nov 2026): reads every lot's current shadow row, the direct analogue of parameter_candidates:candidate_rows above; record_giveback_shadow_reading (the writer, called every cycle from Application) has a real caller today, this reader does not -- no GET /api/long_term_giveback_shadow endpoint or dashboard panel has been built yet, the same "write-only infrastructure, no reader yet" gap load_sizing_overlay/load_structures above are in
+tbot.paper_trading.learning.long_term_trend_shadow:trend_shadow_rows  # pending LONG-TERM-TREND-SHADOW (11 Nov 2026): reads every lot's current trend-shadow row, the direct analogue of long_term_giveback_shadow:giveback_shadow_rows immediately above; record_trend_shadow_reading (the writer, called every cycle from Application) has a real caller today, this reader does not -- no GET /api/long_term_trend_shadow endpoint or dashboard panel has been built yet, the same "write-only infrastructure, no reader yet" gap its sibling is in
+tbot.storage.shadow:record_resolved_shadow_prediction  # orphaned by LAYER-CLEANUP (12 Nov 2026): strategy_space's shadow-prediction bridge (_strategy_space_shadow_prediction_fields, _record_strategy_space_shadow_predictions, both in app.py) was its only caller and is now removed (0/36 sides ever cleared to trade; see docs/LAYER-CLEANUP-PLAN-2026-11-12.md). Kept, not deleted: this is a generic, structurally-motivated writer -- it lets ANY dynamically-graded strategy bridge a closed trade into the shared shadow_prediction table without racing tbot.learning.shadow.resolve_due's fixed-horizon sweep (RESOLVED-SHADOW-BRIDGE, 8 Nov 2026) -- never strategy_space-specific by design, just its only consumer so far. Its own direct test (tests/test_long_term_prediction_readers.py) still exercises it. Remove this baseline entry the day a new caller adopts the same pattern.
+tbot.llm.strategy_rulebooks:rulebook_for  # pending LLM-COUNCIL (13 Nov 2026): the accessor for one strategy's short, prompt-ready rulebook (STRATEGY_RULEBOOKS); the LLM council this was built for -- to read each live strategy's own rulebook while debating whether it is working -- does not exist yet, so nothing in tbot.app or tbot.web.api calls this. Write-only infrastructure, the same "no reader yet" status load_sizing_overlay/giveback_shadow_rows/trend_shadow_rows above are in. Exercised today only by tests/test_strategy_rulebooks.py. Remove this baseline entry the day the council (or any other real caller) lands.
+tbot.llm.gex_greeks_summary:summarize_gex_day  # pending LLM-COUNCIL (13 Nov 2026): turns a day's recorded gex_levels readings into 3-5 plain-English checkpoints for the council to read; no caller until the council exists (same reason as strategy_rulebooks:rulebook_for above)
+tbot.llm.gex_greeks_summary:read_gex_day_summary  # pending LLM-COUNCIL: GexHistoryDoor + summarize_gex_day in one call, the council's intended entry point; dead for the same reason as summarize_gex_day
+tbot.llm.gex_greeks_summary:GexHistoryDoor  # pending LLM-COUNCIL: read-only door to gex_levels LEFT JOIN chain_summary for one Eastern session; called only by read_gex_day_summary
+tbot.llm.gex_greeks_summary:GexReading  # pending LLM-COUNCIL: one recorded gamma reading, built by GexHistoryDoor and read by summarize_gex_day
+tbot.llm.gex_greeks_summary:GexCheckpoint  # pending LLM-COUNCIL: one checkpoint of GexDaySummary
+tbot.llm.gex_greeks_summary:GexDaySummary  # pending LLM-COUNCIL: summarize_gex_day's result
+tbot.llm.gex_greeks_summary:InsufficientGexHistory  # pending LLM-COUNCIL: summarize_gex_day's stated too-little-data result, never a guessed day
+tbot.llm.gex_greeks_summary:contract_greeks_at_entry_exit  # pending LLM-COUNCIL: reads one contract's recorded Greeks at entry and exit through an injected load_option_book (tbot.llm may not import tbot.storage) and summarises the change; no caller until the council exists
+tbot.llm.gex_greeks_summary:summarize_contract_greeks  # pending LLM-COUNCIL: the pure half of contract_greeks_at_entry_exit, over option-book rows already in hand
+tbot.llm.gex_greeks_summary:GreeksReading  # pending LLM-COUNCIL: one contract's Greeks at one recorded snapshot, built by summarize_contract_greeks
+tbot.llm.gex_greeks_summary:ContractGreeksSummary  # pending LLM-COUNCIL: summarize_contract_greeks's result
+tbot.llm.gex_greeks_summary:InsufficientGreeks  # pending LLM-COUNCIL: summarize_contract_greeks's stated cannot-say result, carrying whichever side was found

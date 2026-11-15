@@ -159,8 +159,10 @@ def test_the_shadow_sidecar_pulled_the_trading_engine_into_its_process():
                        if m not in ("tbot", "tbot.compute")
                        and not any(m == p or m.startswith(p + ".") for p in allowed_prefixes))
     assert not offenders, f"the sidecar loaded trading modules: {offenders}"
-    for forbidden in ("tbot.engine", "tbot.app", "tbot.risk", "tbot.broker", "tbot.storage",
-                      "tbot.learning", "tbot.web"):
+    for forbidden in ("tbot.engine", "tbot.app", "tbot.risk", "tbot.paper_trading.risk", "tbot.broker", "tbot.storage", "tbot.shadow_learning.storage",
+                      "tbot.paper_trading.storage",
+                      "tbot.learning", "tbot.shadow_learning.learning", "tbot.paper_trading.learning", "tbot.web",
+                      "tbot.paper_trading.web"):
         assert not any(m == forbidden or m.startswith(forbidden + ".") for m in loaded), forbidden
 
 
@@ -337,7 +339,7 @@ def test_the_egress_list_named_a_social_post_or_a_source_the_bot_does_not_have()
 
 
 def test_the_drive_log_reader_disagreed_with_the_log_the_bot_writes(tmp_path):
-    from tbot.compute.opening_drive import OpeningDriveLog
+    from tbot.shadow_learning.compute.opening_drive import OpeningDriveLog
 
     day = dt.date(2026, 10, 5)
     log = OpeningDriveLog(path=tmp_path / "opening_drive.json")

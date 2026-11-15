@@ -18,7 +18,12 @@ import statistics
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from tbot.data.events import earnings_coverage, is_in_event_window
+from tbot.data.events import (
+    earnings_blackout_mode,
+    earnings_coverage,
+    is_in_event_window,
+    same_day_cutoff,
+)
 from tbot.market_calendar import ET, can_submit_order, session_for
 from tbot.risk import jev_hook
 from tbot.risk.cost_gate import LADDER_TARGET_FRACTION, cost_gate
@@ -26,6 +31,7 @@ from tbot.risk.order import AccountState, OrderIntent, OrderType, Side
 from tbot.risk.portfolio import per_contract_ceiling
 
 __all__ = [
+    "LONG_TERM",
     "RULES",
     "RiskDecision",
     "RuleContext",
@@ -33,6 +39,16 @@ __all__ = [
     "evaluate",
     "passes_liquidity",
 ]
+
+LONG_TERM = "long_term"
+"""The long-term strategy's own ``meta["strategy"]`` tag (LONG-TERM, 27 Oct 2026).
+
+A plain string literal, not an import of ``tbot.paper_trading.compute.long_term.LONG_TERM``, so this module
+stays free of any dependency on the compute package (``paper_trading.compute.long_term`` reads
+``config["max_spread_fraction"]``/``["min_open_interest"]`` directly rather than importing
+``passes_liquidity`` from here, for exactly the same reason: no cycle either way).
+``test_the_long_term_strategy_tag_is_the_same_string_everywhere`` holds the two equal.
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,6 +237,23 @@ def r2_max_position(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     by ``app.build`` and cleared by the first successful pickup), a withdrawal that
     is on record and missing here would overstate every cap, so no entry is sized
     -- on the armed desk as well as the unarmed one. Exits are not R2's business.
+
+    **A long-term intent (R2-LONG-TERM-CAP, 4 Nov 2026) sizes off its own dollar
+    ceiling, not the fraction.** Live-read finding the same morning: the
+    fraction (``max_position_fraction`` 0.4 of a ~$1,366 trading base) computed
+    a ~$547 cap, and every long-term proposal that cycle priced $740-$965 --
+    under ``long_term_max_cost_per_contract`` ($1,000) but over this rule's
+    fraction-based number, so R2 refused every one of them, all day, regardless
+    of signal quality. The operator's own words sized this strategy in flat
+    dollars, not a percentage of the whole float (LONG-TERM, 27 Oct 2026:
+    "you can buy maximum of $1,000... we can have 2,000 dollars at place"); R21
+    already caps the $2,000 total across every open long-term lot, so a second,
+    tighter, account-fraction cap on top of that was never the design, just an
+    oversight this rule never carried the already-authorised number for. The
+    anti-stacking check below (the reason this rule exists) still applies
+    unchanged: a long-term intent can still be refused for topping up a
+    contract it already holds too much of, just measured against
+    ``long_term_max_cost_per_contract`` rather than the fraction.
     """
     unknown = ctx.config.get("capital_record_unknown")
     if unknown:
@@ -232,33 +265,43 @@ def r2_max_position(intent: OrderIntent, ctx: RuleContext) -> Verdict:
             "R2", f"the capital record could not be read ({unknown}), so the "
                   f"sizing base is unknown; new entries wait for a successful "
                   f"read (exits are not stopped)")
-    frac = ctx.config["max_position_fraction"]
-    basis = _unmarked_basis(ctx)
-    cap = basis * frac
-    # **The dollar ceiling is per POSITION as well as per order** (capital
-    # ledger, design 4.8). R16 caps one contract's sticker price; this caps what
-    # the account ends up HOLDING in one contract, so a float that grows past
-    # $1,000 buys more positions, never a bigger one. Zero means no ceiling, as
-    # R16 reads it. The text below is unchanged unless the ceiling is what bound.
-    ceiling = per_contract_ceiling(ctx.config)
-    ceiling_bound = cap > ceiling
-    if ceiling_bound:
-        cap = ceiling
-    # Which number the cap was taken of, when it was not the equity field --
-    # the lesson R7 paid for: "over the $250 cap" against an equity reading of
-    # $1,250 cannot be traced without it.
-    of = ("" if basis == ctx.account.equity else
-          f"; {frac:.0%} of ${basis:,.2f} at cost, not of the "
-          f"${ctx.account.equity:,.2f} marked equity")
-    if ceiling_bound:
-        of += (f"; capped at the ${ceiling:,.0f} per-position limit "
-               f"(max_cost_per_contract), whatever the float")
+    is_long_term = (intent.meta or {}).get("strategy") == LONG_TERM
+    if is_long_term:
+        # The operator's own flat dollar figure for this strategy, not a
+        # fraction of the general trading float -- see the docstring above.
+        cap = per_contract_ceiling(
+            ctx.config, key="long_term_max_cost_per_contract")
+        against = "long_term_max_cost_per_contract"
+        of = ""
+    else:
+        frac = ctx.config["max_position_fraction"]
+        basis = _unmarked_basis(ctx)
+        cap = basis * frac
+        # **The dollar ceiling is per POSITION as well as per order** (capital
+        # ledger, design 4.8). R16 caps one contract's sticker price; this caps what
+        # the account ends up HOLDING in one contract, so a float that grows past
+        # $1,000 buys more positions, never a bigger one. Zero means no ceiling, as
+        # R16 reads it. The text below is unchanged unless the ceiling is what bound.
+        ceiling = per_contract_ceiling(ctx.config)
+        ceiling_bound = cap > ceiling
+        if ceiling_bound:
+            cap = ceiling
+        # Which number the cap was taken of, when it was not the equity field --
+        # the lesson R7 paid for: "over the $250 cap" against an equity reading of
+        # $1,250 cannot be traced without it.
+        against = f"{frac:.0%} of equity"
+        of = ("" if basis == ctx.account.equity else
+              f"; {frac:.0%} of ${basis:,.2f} at cost, not of the "
+              f"${ctx.account.equity:,.2f} marked equity")
+        if ceiling_bound:
+            of += (f"; capped at the ${ceiling:,.0f} per-position limit "
+                   f"(max_cost_per_contract), whatever the float")
     held = _already_held_by_this_order(intent, ctx.account)
     if held is None:
         if intent.net_debit > cap:
             return Verdict.fail(
                 "R2",
-                f"cost ${intent.net_debit:,.0f} exceeds {frac:.0%} of equity "
+                f"cost ${intent.net_debit:,.0f} exceeds {against} "
                 f"(${cap:,.0f}{of}) -- measured on this order alone; what the "
                 f"book already holds in these contracts was not supplied",
             )
@@ -270,7 +313,7 @@ def r2_max_position(intent: OrderIntent, ctx: RuleContext) -> Verdict:
         return Verdict.fail(
             "R2",
             f"would hold ${total:,.0f} of this contract (${held:,.0f} already "
-            f"plus ${intent.net_debit:,.0f} now), over {frac:.0%} of equity "
+            f"plus ${intent.net_debit:,.0f} now), over {against} "
             f"(${cap:,.0f}{of})",
         )
     return Verdict.ok("R2")
@@ -452,7 +495,7 @@ def r6_profit_target(intent: OrderIntent, ctx: RuleContext) -> Verdict:
 
     **The target is the one the exit ladder will actually take.** Until
     2026-09-23 this read ``intent.profit_target`` alone, and every production
-    producer -- ``app.py`` twice and ``compute/signal_desk.py`` -- writes that
+    producer -- ``app.py`` twice and ``shadow_learning/compute/signal_desk.py`` -- writes that
     field as ``quote.round_trip_friction() * target_friction_multiple``. At one
     contract the rule compared a number with itself and could refuse nothing:
     a 100%-wide quote, bid $0.50 / ask $1.50, passed it, and only R3 and R7
@@ -496,7 +539,12 @@ def r6_profit_target(intent: OrderIntent, ctx: RuleContext) -> Verdict:
         per_contract, intent.limit_price, ctx.config,
         stated_target=intent.profit_target,
         single_long_leg=len(intent.legs) == 1 and not intent.legs[0].is_short,
-        ladder_fraction=_LADDER_TARGET_FRACTION)
+        ladder_fraction=_LADDER_TARGET_FRACTION,
+        # LONG-TERM (27 Oct 2026): that strategy's own exit never sells off the ladder's +50%
+        # rung or the quick-profit tier, so its friction is judged against its OWN stated target
+        # alone, the same shape of exception a spread already has. Every other intent (no
+        # `meta["strategy"] == LONG_TERM`) takes `long_term=False`, the default, unchanged.
+        long_term=(intent.meta or {}).get("strategy") == LONG_TERM)
     if not gate.ok:
         return Verdict.fail(
             "R6",
@@ -691,7 +739,7 @@ def r9_quote_freshness(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     absolute bound held). Reading it as symmetric would be a policy change and
     not a bug fix -- a row's allowed age beside a fresh spot falling from the
     chain limit to this one -- and it cannot be made here alone: the lab
-    (``research/lab.py``) builds its entry intents with ``quote_age_s`` from
+    (``shadow_learning/research/lab.py``) builds its entry intents with ``quote_age_s`` from
     ``quote_age_for`` and ``underlying_age_s`` left at the dataclass's 0.0, so a
     symmetric half would refuse every lab entry on a row older than the limit
     whatever the spot was. See ``docs/audit-rules-harden.md``.
@@ -881,7 +929,21 @@ def r16_operator_limits(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     These sit alongside the measured rules rather than replacing them. Both must
     pass: the operator's limits bound what they are willing to risk, and the
     measured rules bound what the market makes possible.
+
+    **LONG-TERM (27 Oct 2026) steps ENTIRELY aside for a long-term candidate**, both this
+    function's dollar-budget term (``daily_trading_budget``, a Friday-mode dial scoped to a
+    $1,500 ticket, not this strategy's $1,000/$2,000 economics) and its trade-count term
+    (``max_trades_per_day``, which Friday-mode set to 1 for the OTHER proposers): a long-term
+    fill must not compete with the drive's or MACD/RSI's one trade a day for the SAME daily
+    slot, in either direction. The strategy gets its OWN cap instead, R20 below, keyed on its
+    own counter (``ctx.account.long_term_trades_today``). For every OTHER intent (no
+    ``meta["strategy"] == LONG_TERM``) this function is reached exactly as before and returns
+    exactly what it returns today -- byte for byte, because the line below is a no-op for them
+    (``test_r16_still_refused_a_second_drive_entry_the_same_day``,
+    ``test_long_term_entries_did_not_consume_friday_modes_one_trade_a_day``).
     """
+    if (intent.meta or {}).get("strategy") == LONG_TERM:
+        return Verdict.ok("R16")
     max_contract = ctx.config.get("max_cost_per_contract")
     if max_contract:
         # What the operator's limit means is what the position costs, and for a
@@ -949,6 +1011,79 @@ def r16_operator_limits(intent: OrderIntent, ctx: RuleContext) -> Verdict:
             "R16", f"{ctx.account.trades_today} trades today, limit {max_trades}"
         )
     return Verdict.ok("R16")
+
+
+def r20_long_term_daily_limits(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """The long-term strategy's OWN daily-fire cap (LONG-TERM, 27 Oct 2026), decoupled from R16.
+
+    A no-op for every intent that is not this strategy's own
+    (``meta["strategy"] == tbot.risk.rules.LONG_TERM``): R16's carve-out above sends those
+    nowhere near this rule's refusal, but it still has to answer ``ok`` for them, never silently
+    skip them, so every candidate still gets a verdict from every rule in :data:`RULES`.
+
+    ``ctx.account.long_term_trades_today`` is a NEW, separately-computed counter
+    (``Engine._account_state``), filtered to ``meta.get("strategy") == LONG_TERM`` the same way
+    ``trades_today`` already counts every other entry -- a parallel counter, not a shared one, so
+    this rule and R16 count independently
+    (``test_a_second_long_term_entry_past_its_own_daily_cap_was_refused_by_r20_not_r16``).
+
+    R2 (per-position cap), R15 (concurrent exposure), R7 (daily friction budget) and R17
+    (earnings blackout) are NOT exempted for a long-term candidate -- only R16's two
+    Friday-mode-specific terms are, above. This is the narrowest carve-out that satisfies the
+    requirement, and the only other place (besides R16 and R6's cost gate) this build touches a
+    shared risk rule at all.
+    """
+    if (intent.meta or {}).get("strategy") != LONG_TERM:
+        return Verdict.ok("R20")
+    cap = ctx.config.get("long_term_max_fires_per_day")
+    if cap and ctx.account.long_term_trades_today >= cap:
+        return Verdict.fail(
+            "R20", f"{ctx.account.long_term_trades_today} long-term trades today, limit {cap}"
+        )
+    return Verdict.ok("R20")
+
+
+def r21_long_term_capital_envelope(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """The operator's own capital envelope for the long-term strategy (B3, 28 Oct 2026):
+    "we can have 2,000 dollars at place" (``long_term_capital_dollars``).
+
+    **The gap this closes.** The dial was read into ``tbot.paper_trading.compute.long_term.LongTermProfile.
+    capital_dollars`` the night the strategy shipped (27 Oct) and never consulted by any rule.
+    An independent verifier's run (``docs/audit/fix-INTEGRATION-FINAL-verify.md``, B3) filled
+    five $500 long-term lots -- $2,500 of open cost against a $2,000 dial -- with only R20's
+    unrelated 5-fires-a-day cap, not this dial, stopping a sixth. A stale or zero row did
+    nothing either way, because nothing read it in either case.
+
+    A no-op for every intent that is not this strategy's own
+    (``meta["strategy"] == tbot.risk.rules.LONG_TERM``), the identical shape R20 above uses, so
+    it answers ``ok`` for every other proposer's candidate rather than silently skip them.
+
+    For a long-term candidate: refuse when ``ctx.account.long_term_open_cost`` -- every
+    CURRENTLY OPEN long-term lot's cost basis, summed fresh for this candidate by
+    ``Engine._account_state`` (CLAUDE.md section 4: "account state is recomputed for every
+    candidate, never once per tick"), never a count taken once at the top of the cycle -- plus
+    THIS candidate's own cost (``intent.net_debit``) would exceed the envelope.
+
+    Zero or missing ``long_term_capital_dollars`` means no envelope, the same "0 means no
+    ceiling" convention R16's ``max_cost_per_contract`` and R2's dollar ceiling already use: a
+    blank or mistyped dial must never turn into "refuse every long-term candidate", which is the
+    opposite direction of the mistake this rule exists to catch.
+    """
+    if (intent.meta or {}).get("strategy") != LONG_TERM:
+        return Verdict.ok("R21")
+    envelope = ctx.config.get("long_term_capital_dollars")
+    if not envelope:
+        return Verdict.ok("R21")
+    held = ctx.account.long_term_open_cost
+    candidate_cost = abs(intent.net_debit)
+    total = held + candidate_cost
+    if total > envelope:
+        return Verdict.fail(
+            "R21",
+            f"${held:,.0f} already open in long-term lots plus ${candidate_cost:,.0f} more "
+            f"would reach ${total:,.0f}, over the ${envelope:,.0f} long-term capital envelope",
+        )
+    return Verdict.ok("R21")
 
 
 def r15_concurrent_exposure(intent: OrderIntent, ctx: RuleContext) -> Verdict:
@@ -1084,10 +1219,30 @@ def r17_no_premium_across_earnings(intent: OrderIntent, ctx: RuleContext) -> Ver
     # `deliveries_blackout_intraday` is the rollback: False restores the old
     # two-days-before, one-day-after deliveries window. A config that does not
     # carry the key reads as the default (True).
+    #
+    # **R17-SAME-DAY (19 Oct 2026).** `earnings_blackout_mode` is "full" (everything above) or
+    # "same_day" (the paper default; the operator: "Open R17 on paper, same-day only"). In
+    # same_day mode an EARNINGS window refuses a new position only on the report's own Eastern
+    # trading day, from 14:00 ET until the report -- and the rest of the window is open because
+    # the session-end flatten closes every lot the same day, so nothing is held through the
+    # report. That also means the contract's own life is not the position's life: the spanning
+    # half below is lifted for the entries the window now admits, and for those only, or the
+    # window would open and every contract that could be bought would still be refused (one
+    # that lives through the report is all there is, and 0DTE is R18's). Deliveries, macro and
+    # a calendar that cannot answer are untouched by the mode. The mode is read from the one
+    # reader, which returns "full" for anything it cannot prove is paper and same_day.
+    mode = earnings_blackout_mode(ctx.config)
     event = is_in_event_window(
         ctx.now,
-        deliveries_intraday=bool(ctx.config.get("deliveries_blackout_intraday", True)))
+        deliveries_intraday=bool(ctx.config.get("deliveries_blackout_intraday", True)),
+        earnings_mode=mode)
     if event is not None and event.kind in ("earnings", "deliveries"):
+        cutoff = same_day_cutoff(event) if mode == "same_day" else None
+        if cutoff is not None:
+            return Verdict.fail(
+                "R17", f"no new position after {cutoff:%H:%M} ET on the day of {event.name} "
+                       f"(same-day mode; nothing is held through the report)"
+            )
         return Verdict.fail(
             "R17", f"inside the blackout for {event.name}: buying premium into a "
                    f"scheduled announcement measured -11% at t=19.55"
@@ -1150,6 +1305,13 @@ def r17_no_premium_across_earnings(intent: OrderIntent, ctx: RuleContext) -> Ver
     # contract expiring on the announcement day itself through.
     ev = coverage.event
     announced_on = ev.when.astimezone(ET).date()
+    # R17-SAME-DAY: inside the window the mode has opened, the position is closed today whatever
+    # the contract's expiry, so "lives through the report" is a statement about the contract and
+    # not about the lot. Only here: before the window opens the spanning half applies as ever.
+    if (mode == "same_day" and ev.contains(ctx.now) and same_day_cutoff(ev) is not None):
+        return Verdict.ok(
+            "R17", f"same-day mode: the position is closed today, so the contract's life through "
+                   f"{ev.name} on {announced_on} is not the position's")
     if any(leg.quote.expiry >= announced_on for leg in intent.legs):
         unconfirmed = "" if ev.confirmed else " (that date is unconfirmed)"
         return Verdict.fail(
@@ -1248,6 +1410,8 @@ RULES: list[RuleFn] = [
     r15_concurrent_exposure,
     r16_operator_limits,
     r14_buying_power,
+    r20_long_term_daily_limits,     # LONG-TERM: a no-op for every other strategy
+    r21_long_term_capital_envelope,  # B3: a no-op for every other strategy
     r19_the_model_may_only_lower,   # last, and only if every rule above passed
 ]
 

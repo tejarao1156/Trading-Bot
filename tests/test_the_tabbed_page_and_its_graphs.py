@@ -24,8 +24,9 @@ from tests.test_dashboard_render import INDEX, script_source
 from tests.ui7_support import position, status
 
 HTML = INDEX.read_text(encoding="utf-8")
-TABS = ("home", "trades", "graphs", "news", "market", "mwtsla", "mwspy", "mwqqq", "learning",
-        "system")
+TABS = ("paper", "shadow", "llm-council", "data")
+# UI-8 step 1 (2026-11-05): twelve tabs down to two; 8 Nov 2026 added two more, deliberately,
+# on top of that cut (LLM Council, Data) -- not a regrowth of the twelve it removed.
 
 
 def go(tmp_path: Path, routes: dict, body: str, *, pre: str = ""):
@@ -101,8 +102,10 @@ def test_the_equity_curve_blended_simulated_money_into_the_webull_line(tmp_path)
     sum stops there as a gap. Neither is added to the float as if it were money
     at the venue."""
     r = S.routes(**{"/api/pnl": S.pnl(mixed_tier_days())})
-    out = frames(tmp_path, r, ["gr-equity", "home-ch-equity"])
-    for key in ("gr-equity", "home-ch-equity"):
+    # UI-8 step 1 (2026-11-05) cut the Home minicharts trio (home-ch-equity/today/tsla, and
+    # `renderHomeCharts` with them); gr-equity is the one copy left.
+    out = frames(tmp_path, r, ["gr-equity"])
+    for key in ("gr-equity",):
         path = next(e for e in S.one_svg(out[key]).iter("path") if "ch-line" in S.cls(e))
         # +10 and -4 only: 1000 -> 1010 -> 1006; the simulated +500 is not in it and has no
         # point of its own, and the mixed +300 is a gap, not a number.
@@ -155,13 +158,17 @@ def check_axis(svg):
 
 def test_a_chart_axis_did_not_match_its_marks(tmp_path):
     """One scale places the marks, the ticks and the labels. Fit the scale from
-    the axis labels alone and every mark must land on it."""
+    the axis labels alone and every mark must land on it.
+
+    UI-8 step 1 (2026-11-05) cut the Home minicharts trio (home-ch-equity/today/tsla); the
+    gr-* equivalents, still computed by the unchanged renderGraphs/frame* functions this test
+    exercises through the harness, stand in for them below."""
     rows = S.standard_trades()
     r = S.routes(**{"/api/trades": S.trades_payload(rows)})
     out = frames(tmp_path, r, ["gr-equity", "gr-daily", "gr-cum", "gr-today", "gr-tsla",
-                               "gr-legs", "home-ch-equity", "home-ch-today", "home-ch-tsla"])
+                               "gr-legs"])
     seen = 0
-    for key in ("gr-equity", "home-ch-equity", "gr-cum", "gr-today", "home-ch-today"):
+    for key in ("gr-equity", "gr-cum", "gr-today"):
         svg = S.one_svg(out[key])
         f = check_axis(svg)
         circles = S.with_class(svg, "circle", "ch-pt")
@@ -197,7 +204,7 @@ def test_a_chart_axis_did_not_match_its_marks(tmp_path):
     for m in S.with_class(stack, "line", "ch-netmark"):
         assert abs(f(float(m.get("data-v"))) - float(m.get("y1"))) < 0.05
     # The price: the line against its own data-pts and every trade mark.
-    for key in ("gr-tsla", "home-ch-tsla"):
+    for key in ("gr-tsla",):
         price = S.one_svg(out[key])
         f = check_axis(price)
         marks = [e for e in price.iter("path") if {"ch-entry", "ch-exit"} & set(S.cls(e))]
@@ -234,10 +241,13 @@ def check_price_line_on_axes(price, f) -> int:
 def test_a_stale_chart_looked_fresh(tmp_path):
     """Every chart carries its own as-of and says so when it is not current:
     a read that failed, a reading older than the page's own refresh bound, a
-    bar series older than its bound."""
+    bar series older than its bound.
+
+    UI-8 step 1 (2026-11-05) cut the Home minicharts trio and `renderHomeCharts` with it (a
+    direct call to it, as this test used to make, would now throw); only the gr-* charts are
+    checked below."""
     fresh = S.routes()
-    ids = ["gr-equity", "gr-daily", "gr-cum", "gr-today", "gr-tsla", "gr-legs", "gr-mc",
-           "home-ch-equity", "home-ch-today", "home-ch-tsla"]
+    ids = ["gr-equity", "gr-daily", "gr-cum", "gr-today", "gr-tsla", "gr-legs", "gr-mc"]
     ok = frames(tmp_path, fresh, ids)
     for i in ids:
         for fig in re.findall(r'<figure class="chart".*?</figure>', ok[i], re.S):
@@ -248,33 +258,32 @@ def test_a_stale_chart_looked_fresh(tmp_path):
     assert "chstale" not in cur["gr-equity"] and "chstale" not in cur["gr-tsla"]
     # 1. the bar series is old (the server says stale): the TSLA chart says so.
     old = frames(tmp_path, S.routes(**{"/api/intraday": S.intraday(stale=True)}),
-                 ["gr-tsla", "home-ch-tsla", "gr-equity"])
-    assert "chstale" in old["gr-tsla"] and "chstale" in old["home-ch-tsla"]
+                 ["gr-tsla", "gr-equity"])
+    assert "chstale" in old["gr-tsla"]
     assert "8h old" in old["gr-tsla"] or "newest bar is" in old["gr-tsla"]
     # 1b. the server did not serve the bar series' age (stale is null, or absent): unknown
-    # is not fresh. The chart says it cannot tell, in the frame, on Home and on Graphs.
+    # is not fresh. The chart says it cannot tell, in the frame.
     for what, ib in (("null", {**S.intraday(), "stale": None, "last_bar_age_s": None}),
                      ("absent", {k: v for k, v in S.intraday().items()
                                  if k not in ("stale", "last_bar_age_s")}),
                      ("null and no bars today", {**S.intraday(), "bars": [], "stale": None,
                                                  "last_bar_age_s": None})):
-        unk = frames(tmp_path, S.routes(**{"/api/intraday": ib}), ["gr-tsla", "home-ch-tsla"])
-        for i in ("gr-tsla", "home-ch-tsla"):
-            assert "chstale" in unk[i], f"{i} looked fresh with an age that was not served ({what})"
+        unk = frames(tmp_path, S.routes(**{"/api/intraday": ib}), ["gr-tsla"])
+        assert "chstale" in unk["gr-tsla"], f"looked fresh with an age that was not served ({what})"
     served = frames(tmp_path, S.routes(**{"/api/intraday": {**S.intraday(), "stale": None,
                                                            "last_bar_age_s": None}}), ["gr-tsla"])
     assert "age of the newest bar is not served" in served["gr-tsla"]
     # 2. the page's reads are older than its refresh bound: every chart says so.
     aged = go(tmp_path, S.routes(),
-              "lastD.at=Date.now()-90000; renderGraphs(lastD); renderHomeCharts(lastD);"
+              "lastD.at=Date.now()-90000; renderGraphs(lastD);"
               " const o={}; for(const i of " + js(ids) + ") o[i]=__els[i].innerHTML; __out=o;")
     for i in ids:
         assert "chstale" in aged[i], f"{i} looked fresh over a 90-second-old read"
     # 3. a read that failed: the chart is empty, says why, and is marked.
     r = S.routes()
     del r["/api/pnl"]
-    dead = frames(tmp_path, r, ["gr-equity", "gr-daily", "home-ch-equity"])
-    for i in ("gr-equity", "gr-daily", "home-ch-equity"):
+    dead = frames(tmp_path, r, ["gr-equity", "gr-daily"])
+    for i in ("gr-equity", "gr-daily"):
         assert "chstale" in dead[i] and "did not answer" in dead[i]
         assert "<svg" not in dead[i]
 
@@ -292,7 +301,7 @@ def test_the_graphs_tab_fetched_with_a_non_get(tmp_path):
         assert url.startswith("/api/"), url
         assert init is None or set(init) <= {"signal"}, (url, init)
         assert not (init or {}).get("method") and not (init or {}).get("body")
-    assert "/api/intraday" in {u for u, _ in calls}
+    assert "/api/data/intraday" in {u for u, _ in calls}
 
 
 # ============================================================ the halt strip
@@ -368,13 +377,18 @@ def test_the_dead_feed_banner_fired_after_the_close(tmp_path):
 
 # ================================================================== routing
 def test_a_tab_link_did_not_survive_a_reload(tmp_path):
-    """The URL hash is the whole state: #graphs reopens Graphs, and storage that
-    throws (a private window) changes nothing."""
+    """The URL hash is the whole state: #shadow reopens Shadow/Learning, and storage that
+    throws (a private window) changes nothing.
+
+    UI-8 step 1 (2026-11-05) cut TABS to ("paper", "shadow"); the cases below are the same shape
+    as before (exact match, query string stripped, case-insensitive, nonsense falls back to the
+    default, a remembered tab fills in when the URL names none, the URL wins over a remembered
+    tab), rewritten onto the two tabs that exist now."""
     body = """
 const out={};
 const blocked={get(){ throw new Error('blocked'); }};
-const cases=[['#graphs',null],['#graphs?x=1',null],['#TRADES',null],['#nonsense',null],['',null],
-             ['','news'],['#home','news'],['#system','']];
+const cases=[['#shadow',null],['#shadow?x=1',null],['#SHADOW',null],['#nonsense',null],['',null],
+             ['','shadow'],['#paper','shadow'],['#shadow','']];
 for(const [hash,stored] of cases){
   const w=window;
   w.location={hash};
@@ -385,15 +399,15 @@ for(const [hash,stored] of cases){
 }
 __out=out;"""
     out = go(tmp_path, S.routes(), body)
-    assert out["#graphs|null"][0] == "graphs"
-    assert out["#graphs?x=1|null"][0] == "graphs"
-    assert out["#TRADES|null"][0] == "trades"
-    assert out["#nonsense|null"][0] == "home" and out["#nonsense|null"][1] == ["#home"]
-    assert out["|null"][0] == "home"
-    assert out["|news"][0] == "news" and out["|news"][1] == ["#news"], (
+    assert out["#shadow|null"][0] == "shadow"
+    assert out["#shadow?x=1|null"][0] == "shadow"
+    assert out["#SHADOW|null"][0] == "shadow"
+    assert out["#nonsense|null"][0] == "paper" and out["#nonsense|null"][1] == ["#paper"]
+    assert out["|null"][0] == "paper"
+    assert out["|shadow"][0] == "shadow" and out["|shadow"][1] == ["#shadow"], (
         "a remembered tab did not come back when the URL names none")
-    assert out["#home|news"][0] == "home", "the URL lost to the remembered tab"
-    assert out["#system|"][0] == "system"
+    assert out["#paper|shadow"][0] == "paper", "the URL lost to the remembered tab"
+    assert out["#shadow|"][0] == "shadow"
 
 
 # ===================================================== Home counts and cents
@@ -460,25 +474,26 @@ def pts_of(html: str) -> str:
     raise AssertionError("no data-pts")
 
 
-def test_the_home_chart_disagreed_with_the_graphs_tab(tmp_path):
-    out = frames(tmp_path, S.routes(), ["home-ch-equity", "gr-equity", "home-ch-today", "gr-today",
-                                       "home-ch-tsla", "gr-tsla"])
-    for home, full in (("home-ch-equity", "gr-equity"), ("home-ch-today", "gr-today"),
-                       ("home-ch-tsla", "gr-tsla")):
-        a, b = pts_of(out[home]), pts_of(out[full])
-        assert a == b and len(a.split(";")) > 2, (home, a[:120], b[:120])
-        assert 'data-tab="graphs"' in out[home], "the Home chart has no link to the Graphs tab"
-    # And the same marks: every mark on the mini TSLA chart is on the full one.
-    marks = lambda h: sorted((e.get("data-role"), e.get("data-t"), e.get("data-v"))  # noqa: E731
-                             for e in S.one_svg(h).iter("path") if e.get("data-role"))
-    assert marks(out["home-ch-tsla"]) == marks(out["gr-tsla"]) and marks(out["gr-tsla"])
+def test_the_home_chart_disagreed_with_the_graphs_tab():
+    """Retired, not deleted blind: this test compared the Home tab's mini equity/today/TSLA
+    charts against the Graphs tab's full-size ones, guarding against the two drifting apart.
+    UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05) removed the duplication
+    itself -- `renderHomeCharts` and the `home-ch-equity`/`home-ch-today`/`home-ch-tsla` ids are
+    gone -- so there is only one copy of each chart left (`gr-equity`, `gr-tsla`, folded
+    directly onto Paper Trading at full size; `gr-today` was one of the five charts cut with the
+    rest of the Graphs tab, see test_the_tabbed_page_in_a_real_browser.py). Nothing can disagree
+    with itself; the surviving charts' own drawing is covered by the other tests in this file
+    (e.g. test_a_chart_drew_a_missing_value_as_zero) and by the real-browser check's figure
+    count on the "paper" tab."""
+    assert "home-ch-equity" not in HTML and "home-ch-today" not in HTML and "home-ch-tsla" not in HTML
+    assert "function renderHomeCharts(" not in script_source()
 
 
 # ============================================================== TSLA marks
 def test_the_tsla_chart_invented_a_line_when_nothing_was_served(tmp_path):
     r = S.routes()
     del r["/api/intraday"]
-    out = frames(tmp_path, r, ["gr-tsla", "home-ch-tsla"])
+    out = frames(tmp_path, r, ["gr-tsla"])
     for k in out:
         assert "<svg" not in out[k] and "not served" in out[k]
     # The endpoint says there is no series: the same.
@@ -567,6 +582,11 @@ def test_money_confidence_progress_drew_a_missing_probability_as_zero(tmp_path):
 
 # ================================================================= the news
 def test_the_news_feed_buried_a_story_the_classifier_could_not_place(tmp_path):
+    """UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05) cut the News tab, so
+    `renderNewsFeed` is no longer called from `refresh()`/`paint()` -- this calls it directly
+    (it is left defined, with its own direct unit tests like this one, per CLAUDE.md's "a
+    component that is built, tested and never called is not a feature": the point here is that
+    it IS still tested, deliberately, just not wired into the live refresh loop any more)."""
     def cl(headline, age, timing, **kw):
         return {"headline": headline, "age_s": age, "timing": timing, "event_class": "UNCLASSIFIED",
                 "sources": ["a.com", "b.com"], "source_count": 2, "confidence": 0.12,
@@ -579,8 +599,10 @@ def test_the_news_feed_buried_a_story_the_classifier_could_not_place(tmp_path):
                       cl("No age <b>unplaced</b>", None, "unknown")],
           "social": [], "social_count": 0, "upcoming": [], "calendar": [],
           "fresh_clusters": 4, "filtered_as_old": 10, "window_hours": 24.0}
-    out = go(tmp_path, S.routes(**{"/api/news": nw}),
-             "__out={feed:__els['news-feed'].innerHTML, fresh:__els['feed-fresh'].textContent};")
+    out = run_page(
+        f"renderNewsFeed({js(nw)});"
+        " __out={feed:__els['news-feed'].innerHTML, fresh:__els['feed-fresh'].textContent};",
+        tmp_path=tmp_path)
     heads = re.findall(r'<div class="fh">(.*?)</div>', out["feed"])
     assert heads[:3] == ["Fresh scheduled", "Middle unplaced", "Old unscheduled"], heads
     assert heads[3].startswith("No age"), "a story of unknown age is not last"
@@ -588,31 +610,31 @@ def test_the_news_feed_buried_a_story_the_classifier_could_not_place(tmp_path):
     assert out["feed"].count("could not be placed") == 2
     assert "+2 more headlines" in out["feed"] and "a.com, b.com" in out["feed"]
     assert "Newest story 2 min old" in out["fresh"] and "10 older hidden" in out["fresh"]
-    gone = go(tmp_path, S.routes(), "__out=__els['feed-fresh'].textContent;")
+    gone = run_page("renderNewsFeed(null); __out=__els['feed-fresh'].textContent;",
+                    tmp_path=tmp_path)
     assert "No reading" in gone
 
 
 # =========================================================== lazy rendering
 def test_every_tab_was_redrawn_on_every_poll(tmp_path):
-    """The active tab and Home are drawn each poll; the rest wait to be opened,
-    and are then drawn from the reads already in hand -- no new request."""
-    pre = "window.location={hash:'#graphs'}; applyTab();"
+    """The active tab and Paper Trading are drawn each poll (UI-8 step 1, 2026-11-05: Paper
+    Trading now holds the "always drawn" role Home used to -- `want(tab)` returns true for
+    `tab==="paper"` unconditionally); the one other tab, Shadow/Learning, waits to be opened and
+    is then drawn from the reads already in hand -- no new request."""
+    pre = "window.location={hash:'#paper'}; applyTab();"
     body = """
-const before={lab:__els['lab'].innerHTML, trades:__els['trades'].innerHTML,
-              cycles:__els['cycles'].innerHTML, graphs:__els['gr-equity'].innerHTML,
+const before={lab:__els['lab'].innerHTML, graphs:__els['gr-equity'].innerHTML,
               home:__els['home-today'].innerHTML, hdr:__els['c-live'].textContent};
 const n0=Object.values(__fetches).reduce((a,b)=>a+b,0);
-window.location={hash:'#learning'}; onHashChange();
+window.location={hash:'#shadow'}; onHashChange();
 const n1=Object.values(__fetches).reduce((a,b)=>a+b,0);
-__out={before, labAfter:__els['lab'].innerHTML, cur:currentTab, requests:n1-n0,
-       tradesStill:__els['trades'].innerHTML};"""
+__out={before, labAfter:__els['lab'].innerHTML, cur:currentTab, requests:n1-n0};"""
     out = go(tmp_path, S.routes(), body, pre=pre)
     b = out["before"]
-    assert b["lab"] == "" and b["trades"] == "" and b["cycles"] == "", "a closed tab was drawn"
-    assert b["graphs"] and b["home"] and b["hdr"], "the open tab, Home or the header was not drawn"
-    assert out["cur"] == "learning" and out["labAfter"], "opening a tab did not draw it"
+    assert b["lab"] == "", "the closed Shadow/Learning tab was drawn while Paper Trading was active"
+    assert b["graphs"] and b["home"] and b["hdr"], "the open tab, Paper Trading or the header was not drawn"
+    assert out["cur"] == "shadow" and out["labAfter"], "opening the tab did not draw it"
     assert out["requests"] == 0, "opening a tab made a request"
-    assert out["tradesStill"] == ""
 
 
 # ==================================================== no panel vanished
@@ -751,13 +773,15 @@ def test_a_chart_was_unreadable_in_one_theme():
 # ======================================================== inside the drawing
 def test_a_chart_mark_or_label_ran_off_the_drawing(tmp_path):
     """Marks stay inside the plot, and every label inside the picture -- at the
-    full, the mini and the phone-width geometry, with a long run of trades."""
+    full and the phone-width geometry, with a long run of trades.
+
+    UI-8 step 1 (2026-11-05) cut the Home minicharts trio (the "mini" geometry this test used
+    to also check): there is only the one, full-size geometry for each chart now."""
     many = [S.trade(f"2026-09-{d:02d}", "10:00", "11:00", net=(-1) ** d * (d + 3.37), pm="complete")
             for d in range(10, 29)] + S.standard_trades()
     r = S.routes(**{"/api/trades": S.trades_payload(many),
                     "/api/intraday": S.intraday(gaps=(3,), missing=(50,))})
-    ids = ["gr-equity", "gr-daily", "gr-cum", "gr-today", "gr-tsla", "gr-legs", "gr-mc",
-           "home-ch-equity", "home-ch-today", "home-ch-tsla"]
+    ids = ["gr-equity", "gr-daily", "gr-cum", "gr-today", "gr-tsla", "gr-legs", "gr-mc"]
     for width in (1440, 390):
         out = go(tmp_path, r, "const o={}; for(const i of " + js(ids) + ") o[i]=__els[i].innerHTML; __out=o;",
                  pre=f"window.innerWidth={width};")

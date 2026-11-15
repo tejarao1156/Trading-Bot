@@ -17,7 +17,7 @@ from macd_rsi_watch_support import FakeQuotes
 import tbot.app as app_module
 from tbot.app import Application, build
 from tbot.data.bars import BarSeries
-from tbot.research.macd_rsi_watcher import MacdRsiWatcher
+from tbot.shadow_learning.research.macd_rsi_watcher import MacdRsiWatcher
 from tests.test_macd_rsi_wiring import DAY, QUIET_DAYS, _app
 
 PAPER = {"TBOT_DRY_RUN": "false"}

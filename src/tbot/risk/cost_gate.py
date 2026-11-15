@@ -42,6 +42,7 @@ from tbot.compute.volatility import FAIR_BAND
 from tbot.config import (
     DEFAULTS,
     ENTRY_DECAY_PROD_HOURS,
+    PRE_FRIDAY,
     PREVIOUS_CAPS,
     PROD,
     PROD_CEILINGS,
@@ -54,6 +55,7 @@ from tbot.risk.exits import (
     ExitRules,
     entry_decay_ceiling,
     entry_decay_horizon_hours,
+    quick_profit_target,
 )
 
 __all__ = [
@@ -61,6 +63,7 @@ __all__ = [
     "CAP_KEYS",
     "COST_GATE_KEYS",
     "ENTRY_DECAY_KEYS",
+    "FRIDAY_KEYS",
     "LADDER_TARGET_FRACTION",
     "RICH_BAND_KEYS",
     "CostGate",
@@ -125,14 +128,44 @@ def _multiple(config: Mapping[str, Any]) -> float:
 
 
 def _tier_dollars(config: Mapping[str, Any]) -> float | None:
-    """The quick-profit tier in dollars a contract, or ``None`` when the tier is off.
+    """The quick-profit tier's FLOOR in dollars a contract, or ``None`` when the tier is off.
 
     Read with the shipped default when a hand-built configuration lacks the key, never as
-    "off": the tier can only make the rule stricter.
+    "off": the tier can only make the rule stricter. This is the flat figure; the target a
+    given contract is held to is :func:`_tier_target`, which also reads the fraction.
     """
     if not config.get("quick_profit_enabled", DEFAULTS["quick_profit_enabled"]):
         return None
     return float(config.get("quick_profit_dollars", DEFAULTS["quick_profit_dollars"]))
+
+
+def _tier_fraction(config: Mapping[str, Any]) -> float:
+    """``quick_profit_fraction``: the share of the premium that sets the tier above its floor.
+
+    **A hand-built configuration that lacks the key reads 0.0, NOT the shipped 0.04.** The
+    fraction can only RAISE the target (loosen this gate), so an absent value takes the stated
+    conservative answer, the flat tier of the pre-FRIDAY-MODE gate -- never the optimistic
+    shipped default, silently (CLAUDE.md section 2: "absent data gets a conservative
+    assumption that is stated"). Every real producer's configuration carries the key.
+    """
+    raw = config.get("quick_profit_fraction", 0.0)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+        return 0.0
+    return max(0.0, float(raw))
+
+
+def _tier_target(config: Mapping[str, Any], limit_price: float) -> float | None:
+    """The quick-profit tier for a contract bought at ``limit_price``, in dollars a contract.
+
+    ``None`` with the tier off. Otherwise **the very function the exit ladder sells at**
+    (:func:`tbot.risk.exits.quick_profit_target`): the larger of the flat dollars and the
+    fraction of the premium. R6 must compare friction against the number the exit sells at, not a
+    second formula (``test_the_cost_gate_and_the_exit_read_two_different_take_profits``).
+    """
+    floor = _tier_dollars(config)
+    if floor is None:
+        return None
+    return quick_profit_target(floor, _tier_fraction(config), limit_price)
 
 
 def single_leg_target(limit_price: float, config: Mapping[str, Any], *,
@@ -153,16 +186,22 @@ def single_leg_target(limit_price: float, config: Mapping[str, Any], *,
     if ladder < target:
         target, whose = ladder, (f"the exit ladder's +{ladder_fraction:.0%} "
                                  f"of a ${limit_price:.2f} premium")
-    tier = _tier_dollars(config)
+    tier = _tier_target(config, limit_price)
     if tier is not None and tier < target:
-        target, whose = tier, f"the quick-profit tier of ${tier:.0f}"
+        floor = _tier_dollars(config)
+        scaled = floor is not None and tier > floor + 1e-9
+        target, whose = tier, (
+            f"the quick-profit tier of ${tier:.0f} ({_tier_fraction(config):.0%} of a "
+            f"${limit_price:.2f} premium, above the ${floor:.0f} floor)" if scaled
+            else f"the quick-profit tier of ${tier:.0f}")
     return target, whose
 
 
 def cost_gate(per_contract_friction: float, limit_price: float,
               config: Mapping[str, Any], *, stated_target: float | None = None,
               single_long_leg: bool = True,
-              ladder_fraction: float = LADDER_TARGET_FRACTION) -> CostGate:
+              ladder_fraction: float = LADDER_TARGET_FRACTION,
+              long_term: bool = False) -> CostGate:
     """R6, as one function: does this contract's friction clear its aim at this multiple?
 
     ``per_contract_friction`` is the whole round trip for ONE contract, in dollars
@@ -172,10 +211,24 @@ def cost_gate(per_contract_friction: float, limit_price: float,
 
     ``single_long_leg=False`` is a spread: the ladder exits each leg as its own position and
     has no spread target to read, so the stated target stands alone and is required.
+
+    ``long_term=True`` (LONG-TERM, 27 Oct 2026) is the SAME shape of exception, for a different
+    reason: the long-term strategy's own exit (``tbot.paper_trading.risk.long_term_exits.decide``) never sells
+    off the ladder's own +50% rung or the quick-profit tier -- it has no notion of either -- so
+    judging its friction against them would gate it on a promise its own exit does not make.
+    Its target, like a spread's, stands alone and is required. Defaulted ``False``, so every
+    EXISTING call site (R6 itself, every other proposer's pre-ranking check) is byte for byte
+    unchanged; only the long-term proposer's own call passes it
+    (``test_the_cost_gate_used_the_long_term_targets_own_fraction_not_the_dollar_tier``).
     """
     mult = _multiple(config)
     required = per_contract_friction * mult
-    if single_long_leg:
+    if long_term:
+        if stated_target is None:
+            raise ValueError("the long-term strategy's target is its stated target; none was "
+                             "given")
+        target, whose = stated_target, "the long-term strategy's own take-profit fraction"
+    elif single_long_leg:
         target, whose = single_leg_target(limit_price, config, stated=stated_target,
                                           ladder_fraction=ladder_fraction)
     else:
@@ -247,6 +300,14 @@ class FrictionCeiling:
     per_premium_dollar: float
     """The ladder term: dollars of friction admitted per $1.00 of limit price,
     ``ladder_fraction x 100 / multiple``. It binds below the premium where it is the smaller."""
+    fraction: float = 0.0
+    """``quick_profit_fraction`` (FRIDAY-MODE): the share of the premium that sets the tier above
+    its flat floor. Zero is the flat tier, which is what a prod profile and a hand-built
+    configuration that lacks the key read."""
+    max_contract_price: float | None = None
+    """``max_cost_per_contract / 100``: the premium of the dearest contract the account may buy,
+    for the sentence that says what that contract is held to. ``None`` when the cap is not a
+    positive number (zero is no limit in R16, and has no premium to show)."""
 
     @property
     def crossover_premium(self) -> float | None:
@@ -254,6 +315,28 @@ class FrictionCeiling:
         if self.dollars is None or self.per_premium_dollar <= 0:
             return None
         return self.dollars / self.per_premium_dollar
+
+    @property
+    def fraction_crossover_premium(self) -> float | None:
+        """The limit price (per share) above which the take-profit is the FRACTION of the premium
+        and not the flat floor: ``tier / (fraction x 100)``. ``None`` with the tier off or the
+        fraction at zero, where the take-profit is flat at every price."""
+        if not self.tier_on or self.fraction <= 0.0:
+            return None
+        return self.tier_dollars / (self.fraction * 100.0)
+
+    def ceiling_at(self, limit_price: float) -> float | None:
+        """The most friction, per contract, the gate admits for a contract bought at ``limit_price``.
+
+        The smaller of the tier's term (the SAME :func:`tbot.risk.exits.quick_profit_target` the
+        exit sells at) and the ladder's +50% term, over the multiple. ``None`` with the tier off
+        (only the premium-proportional term applies, see ``per_premium_dollar``) or a multiple that
+        is not positive.
+        """
+        if not self.tier_on or self.multiple <= 0:
+            return None
+        tier = quick_profit_target(self.tier_dollars, self.fraction, limit_price)
+        return min(tier / self.multiple, self.per_premium_dollar * limit_price)
 
     def describe(self) -> str:
         if self.dollars is None:
@@ -264,9 +347,20 @@ class FrictionCeiling:
         below = (f"; below a ${low:.2f} premium the ladder's +{LADDER_TARGET_FRACTION:.0%} is "
                  f"tighter, ${self.per_premium_dollar:.2f} for every $1.00 of premium"
                  if low is not None else "")
-        return (f"the cost gate refuses friction above ${self.dollars:.2f} a contract "
+        text = (f"the cost gate refuses friction above ${self.dollars:.2f} a contract "
                 f"(the ${self.tier_dollars:g} quick-profit tier over a multiple of "
                 f"{self.multiple:g}){below}")
+        high = self.fraction_crossover_premium
+        if high is not None:
+            text += (f"; above a ${high:.2f} premium the take-profit is {self.fraction:.0%} of the "
+                     f"premium paid (quick_profit_fraction), so the ceiling rises with the price")
+            if self.max_contract_price is not None and self.max_contract_price > high:
+                at = self.ceiling_at(self.max_contract_price)
+                if at is not None:
+                    text += (f": a ${self.max_contract_price:.2f} premium (a "
+                             f"${self.max_contract_price * 100:,.0f} contract, the per-contract "
+                             f"cap) is admitted with friction up to ${at:.2f}")
+        return text
 
 
 def friction_ceiling(config: Mapping[str, Any], *,
@@ -278,12 +372,17 @@ def friction_ceiling(config: Mapping[str, Any], *,
     mult = _multiple(config)
     tier = _tier_dollars(config)
     fixed = None if tier is None or mult <= 0 else tier / mult
+    cap = config.get("max_cost_per_contract")
     return FrictionCeiling(
         multiple=mult, tier_on=tier is not None,
         tier_dollars=float(config.get("quick_profit_dollars",
                                       DEFAULTS["quick_profit_dollars"])),
         dollars=fixed,
-        per_premium_dollar=(ladder_fraction * 100.0 / mult) if mult > 0 else math.inf)
+        per_premium_dollar=(ladder_fraction * 100.0 / mult) if mult > 0 else math.inf,
+        fraction=_tier_fraction(config),
+        max_contract_price=(float(cap) / 100.0 if isinstance(cap, (int, float))
+                            and not isinstance(cap, bool) and math.isfinite(cap) and cap > 0
+                            else None))
 
 
 COST_GATE_KEYS: tuple[str, ...] = (
@@ -309,8 +408,9 @@ _WHAT: dict[str, str] = {
         "Sells a long lot once its fresh, printed bid is quick_profit_dollars above the price "
         "paid. Off restores the old exit ladder. Paper only: a prod profile runs it off."),
     "quick_profit_dollars": (
-        "Dollars per contract, bid minus the price paid, at which the quick profit sells. "
-        "Also the middle term of the cost gate's target while the tier is on."),
+        "Dollars per contract, bid minus the price paid, at which the quick profit sells: the "
+        "FLOOR of the take-profit, which is the larger of this and quick_profit_fraction of the "
+        "price paid. Also the middle term of the cost gate's target while the tier is on."),
     "max_hold_hours": (
         "The exit ladder's clock in trading hours, one hour on paper and two on prod. It is a "
         "hold limit, not a hard cap: a position the underlying is trending with is carried "
@@ -333,16 +433,65 @@ nothing else says so.
 _CAP_WHAT: dict[str, str] = {
     "max_trades_per_day": (
         "R16's count of entries in one market day, across every strategy. 20 until 13 Oct "
-        "2026; 15 is the operator's cap. R7's friction budget usually binds first."),
+        "2026, 15 until 19 Oct 2026, 1 until 27 Oct 2026 (FRIDAY-MODE: one new trade a day); "
+        "15 again since (the operator reverted FRIDAY-MODE's one-trade cap: 'try multiple "
+        "different strategies at a time'). R7's friction budget usually binds first."),
     "opening_drive_max_fires_per_day": (
-        "How many times the opening drive may fire in one session. 8 until 13 Oct 2026; 15 on "
-        "paper, and always 1 on a prod profile."),
+        "How many times the opening drive may fire in one session. 8 until 13 Oct 2026, 15 until "
+        "19 Oct 2026, 1 until 27 Oct 2026 (FRIDAY-MODE); 15 again since (reverted with "
+        "max_trades_per_day), and always 1 on a prod profile."),
     "max_position_fraction": (
         "The share of the sizing base one position may cost (R2). 0.25 until 13 Oct 2026; 0.40 "
         "on paper only: a prod profile keeps 0.25."),
 }
 """One line on each cap, for the panel."""
 
+
+FRIDAY_KEYS: tuple[str, ...] = tuple(PRE_FRIDAY)
+"""The six keys the operator's FRIDAY-MODE of 19 Oct 2026 moved, in the order they are shown.
+
+``max_cost_per_contract`` 250 -> 1500, ``daily_trading_budget`` 900 -> 1500, ``max_dte`` 45 -> 90,
+``chain_warm_max_dte`` 60 -> 90, ``option_book_max_dte`` 60 -> 90 and the new
+``quick_profit_fraction`` 0 -> 0.04. Not part of the cost gate's arithmetic (and NOT in
+:data:`COST_GATE_KEYS` or :data:`CAP_KEYS`, which tests pin) except the last; they travel in this
+module for the reason the caps do: its reading is the one place the boot and the Switches page
+already say, once, what a stale row costs and the command that clears it. A row seeded from an old
+default outranks the new one and nothing else says so.
+
+**``max_trades_per_day``, ``opening_drive_max_fires_per_day`` and ``macd_rsi_max_fires_per_day``
+were here too, 15 -> 1, 15 -> 1 and 10 -> 1, until the operator's 27 Oct 2026 reversal of
+FRIDAY-MODE's one-trade-a-day cap.** They are back at their 13/18 Oct 2026 defaults and have left
+this tuple (see :data:`tbot.config.PRE_FRIDAY`). The first two are judged again by :data:`CAP_KEYS`
+(a row seeded at the OLDER default, 20 or 8, is the certain relic there, as before 19 Oct 2026).
+The third has no stale-row reading of its own: the live bot never ran FRIDAY-MODE's code, so no
+settings row was ever seeded at its 1 to be stale.
+"""
+
+_FRIDAY_WHAT: dict[str, str] = {
+    "max_cost_per_contract": (
+        "The most one contract may cost (R2, R16, the drive's budget). 250 until 19 Oct 2026; "
+        "1500 on paper only: a prod profile keeps 250. It admits nothing above about $500 unless "
+        "quick_profit_fraction scales the cost gate with it."),
+    "daily_trading_budget": (
+        "R16's cap on the day's total premium. 900 until 19 Oct 2026; 1500 on paper (one "
+        "contract at the cap); a prod profile keeps 900."),
+    "max_dte": (
+        "The furthest expiry, in days, the drive and the desk may buy and the volatility surface "
+        "reads. 90 on paper since 19 Oct 2026 (45 before); a prod profile keeps 45."),
+    "chain_warm_max_dte": (
+        "The furthest expiry, in days, the chain fetch's WARM tier reads (the hot tier stays at "
+        "45). 90 on paper since 19 Oct 2026 (a literal 60 before); a prod profile keeps 60. "
+        "Warm quotes are minutes old."),
+    "option_book_max_dte": (
+        "The furthest expiry, in days, the recorded option book keeps. 105 on paper since 19 Oct "
+        "2026 (60 before): the traded window of 90 and the 15 days of margin it always had; a "
+        "prod profile keeps 60."),
+    "quick_profit_fraction": (
+        "The take-profit of a lot is the larger of quick_profit_dollars and this share of the "
+        "price paid; the cost gate uses the same number. 0.04 on paper since 19 Oct 2026 (a "
+        "$1,500 contract sells at +$60); 0 on a prod profile, which keeps the flat $12."),
+}
+"""One line on each FRIDAY-MODE key, for the panel."""
 
 ENTRY_DECAY_KEYS: tuple[str, ...] = ("entry_decay_horizon_hours",)
 """The configuration key that sets the entry decay ceiling (DECAY-HORIZON, 13 Oct 2026).
@@ -566,6 +715,9 @@ def _caps_reading(config: Mapping[str, Any], sources: Mapping[str, str] | None,
             continue
         if profile == PROD and key in PROD_CEILINGS and values[key] == PROD_CEILINGS[key]:
             continue                    # the profile decides this one, not the row
+        if key in PRE_FRIDAY:
+            continue    # FRIDAY-MODE moved this key after 13 Oct: its stale row is judged, with the
+            #             right "it was ..." value and one command, by `_friday_reading`
         stale.append(key)
 
     problem: str | None = None
@@ -603,6 +755,109 @@ def _caps_reading(config: Mapping[str, Any], sources: Mapping[str, str] | None,
     }
 
 
+def _friday_reading(config: Mapping[str, Any], sources: Mapping[str, str] | None,
+                    remedy: Callable[..., str] | None) -> dict[str, Any]:
+    """FRIDAY-MODE's six keys: their values, where each came from, and which a row has kept.
+
+    A key is **stale** when its value came from a settings row or the environment (or from a
+    source nobody could name) and is not the built-in default. The row outranks the default, so the
+    operator's instruction is not in force on this host and nothing else says so. Severity is a
+    fact: a value equal to the one before FRIDAY-MODE (:data:`tbot.config.PRE_FRIDAY`) is a row
+    seeded from the old default, certainly unintended: ERROR; any other disagreement may be a
+    tighter number somebody chose: WARNING, still named and still with the command.
+
+    On a prod profile a value equal to the pre-Friday one is the profile's own (the mode is paper
+    money; prod keeps those values), so it is never stale there.
+
+    ``coverage_problem`` is a sentence when the drive's window is wider than the chain fetch's
+    warm band: those expiries are in the window and are never fetched, which is the defect the
+    wiring of ``chain_warm_max_dte`` exists to end, said again at every boot in case a row undoes it.
+    """
+    src = {k: (sources or {}).get(k, "unknown") for k in FRIDAY_KEYS}
+    values = {k: config.get(k) for k in FRIDAY_KEYS}
+    prod = config.get("profile") == PROD
+    stale: list[str] = []
+    for key in FRIDAY_KEYS:
+        origin = str(src[key])
+        if not origin.startswith(("settings row", "environment", "unknown")):
+            continue                    # the built-in default is, by definition, the instruction
+        if values[key] == DEFAULTS[key]:
+            continue
+        if prod and values[key] == PRE_FRIDAY[key]:
+            continue                    # prod keeps the old value by design; a row at it is no siren
+        stale.append(key)
+
+    problem: str | None = None
+    severity: str | None = None
+    if stale:
+        seeded = [k for k in stale if values[k] == PRE_FRIDAY[k]]
+        severity = "error" if seeded else "warning"
+        head = ("FRIDAY-MODE SETTINGS NOT IN FORCE" if seeded else
+                "FRIDAY-MODE SETTINGS DIFFER FROM THE OPERATOR'S INSTRUCTION")
+        named = "; ".join(
+            f"{k}={values[k]!r} ({src[k]}; the operator asked for {DEFAULTS[k]!r}, it was "
+            f"{PRE_FRIDAY[k]!r} before 19 Oct 2026)" for k in stale)
+        parts = []
+        if remedy is not None:
+            rows = [k for k in stale if not str(src[k]).startswith("environment")]
+            envs = [f"TBOT_{k.upper()}" for k in stale if str(src[k]).startswith("environment")]
+            if rows:
+                parts.append("clear the stale settings rows by name: " + remedy(*rows))
+            if envs:
+                parts.append("remove from the host environment: " + ", ".join(envs))
+        fix = (" To fix: " + " | ".join(parts) + ". Then restart.") if parts else ""
+        problem = (f"{head}: {named}. A settings row or an environment line outranks the "
+                   f"built-in default, so this host trades at the value shown, not the one "
+                   f"asked for.{fix}")
+
+    coverage_problem: str | None = None
+    window, warm = values["max_dte"], values["chain_warm_max_dte"]
+    if (isinstance(window, (int, float)) and isinstance(warm, (int, float))
+            and not isinstance(window, bool) and not isinstance(warm, bool) and window > warm):
+        coverage_problem = (
+            f"EXPIRY WINDOW WIDER THAN THE CHAIN FETCH: max_dte={window!r} ({src['max_dte']}) "
+            f"but chain_warm_max_dte={warm!r} ({src['chain_warm_max_dte']}): expiries "
+            f"{int(warm) + 1} to {int(window)} days out are inside the drive's window and the "
+            f"chain builder never fetches them, so the drive can never buy one. Set "
+            f"chain_warm_max_dte to at least {int(window)}, or max_dte to at most {int(warm)}.")
+
+    ceiling = friction_ceiling(config)
+    price = ceiling.max_contract_price
+    fraction = {
+        "key": "quick_profit_fraction",
+        "value": values["quick_profit_fraction"],
+        "source": src["quick_profit_fraction"],
+        "prod_value": PRE_FRIDAY["quick_profit_fraction"],
+        "crossover_premium": ceiling.fraction_crossover_premium,
+        "contract_cost": None if price is None else round(price * 100.0, 2),
+        "take_profit_dollars": (None if price is None or not ceiling.tier_on else
+                                quick_profit_target(ceiling.tier_dollars, ceiling.fraction, price)),
+        "friction_ceiling_dollars": None if price is None else ceiling.ceiling_at(price),
+    }
+    mode = "paper" if not prod else "prod (the pre-Friday values)"
+    text = (f"FRIDAY-MODE ({mode}): contracts up to ${values['max_cost_per_contract']!r} "
+            f"(day budget ${values['daily_trading_budget']!r}); "
+            f"expiries to {values['max_dte']!r} days (chain warm band "
+            f"{values['chain_warm_max_dte']!r}, recorder {values['option_book_max_dte']!r}); "
+            f"take-profit the larger of ${config.get('quick_profit_dollars')!r} and "
+            f"{_tier_fraction(config):.0%} of the price paid. Paper only: a prod profile keeps "
+            f"the pre-Friday values. A hypothesis acted on by decision, not a measured edge")
+    return {
+        "keys": list(FRIDAY_KEYS),
+        "values": values,
+        "defaults": {k: DEFAULTS[k] for k in FRIDAY_KEYS},
+        "previous": dict(PRE_FRIDAY),
+        "sources": src,
+        "stale": stale,
+        "severity": severity,
+        "problem": problem,
+        "coverage_problem": coverage_problem,
+        "fraction": fraction,
+        "text": text,
+        "what": dict(_FRIDAY_WHAT),
+    }
+
+
 def cost_gate_reading(config: Mapping[str, Any],
                       sources: Mapping[str, str] | None = None, *,
                       remedy: Callable[..., str] | None = None) -> dict[str, Any]:
@@ -622,6 +877,11 @@ def cost_gate_reading(config: Mapping[str, Any],
 
     ``caps`` is the same reading for the operator's three caps of 13 Oct 2026
     (:func:`_caps_reading`): its own ``problem``, ``severity`` and the stale keys.
+
+    ``friday`` is FRIDAY-MODE's six keys (:func:`_friday_reading`): the values, where each came
+    from, the stale rows with the one command that clears them, the take-profit and the friction
+    ceiling the dearest contract is held to, and a coverage sentence when the drive's window is
+    wider than the chain fetch's warm band.
 
     ``entry_decay`` is the entry decay ceiling (:func:`_entry_decay_reading`): the horizon, the
     ceiling in percent of premium a day, and the source of the horizon's value.
@@ -670,6 +930,7 @@ def cost_gate_reading(config: Mapping[str, Any],
         "error_below_dollars": BOOT_ERROR_CEILING_DOLLARS,
         "what": dict(_WHAT),
         "caps": _caps_reading(config, sources, remedy),
+        "friday": _friday_reading(config, sources, remedy),
         "entry_decay": _entry_decay_reading(config, sources),
         "rich_band": _rich_band_reading(config, sources),
     }

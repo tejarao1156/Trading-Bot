@@ -12,7 +12,7 @@ imports nothing from the trading adapters. Run it after the close:
     python scripts/replay_entry_arms.py --parquet DIR --sqlite FILE --out FILE --start 2026-10-05
 
 ``docs/audit/research/next-paper-strategies.md`` sections 4.3, 5.2 and 5.3 are the
-design (DRIVE-WAIT, as a read-only shadow); ``tbot.research.entry_arms`` holds the
+design (DRIVE-WAIT, as a read-only shadow); ``tbot.shadow_learning.research.entry_arms`` holds the
 logic and this file does the reading and writing. **Below 30 independent windows over
 15 sessions this is a description, not a finding, and no result here is a
 recommendation.** It writes ``~/.trading-bot/entry_arms.json`` and promotes nothing.
@@ -46,7 +46,7 @@ a new trial. The exit code is the DRIVE-WAIT verdict's alone: the timing arms be
 move it.
 
 **ENTRY-ARMS-2: four timing arms, in the same run and the same file, under a new key.**
-FADE, WAIT_PULLBACK, NEAR_MONEY and LATE_SKIP (see ``tbot.research.entry_arms``, last
+FADE, WAIT_PULLBACK, NEAR_MONEY and LATE_SKIP (see ``tbot.shadow_learning.research.entry_arms``, last
 section) are computed from the same recorded book, in the same pass, and written to the
 file's ``timing`` key beside the unchanged DRIVE-WAIT keys. They are isolated by
 construction (rule J0): their own registry hash, records, sessions and summary; a date
@@ -83,17 +83,17 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tbot.compute.opening_drive import drive_budget
 from tbot.compute.timeto import market_date
 from tbot.config import load_config
 from tbot.market_calendar import ET, is_trading_day, session_for
 from tbot.research import cost_alternatives as ca
-from tbot.research import entry_arms as ea
 from tbot.research.option_book_replay import (
     book_dates_on_disk,
     iter_book_snapshots,
     load_ledger_round_trips,
 )
+from tbot.shadow_learning.compute.opening_drive import drive_budget
+from tbot.shadow_learning.research import entry_arms as ea
 from tbot.storage.bar_book import BarBook
 from tbot.storage.option_book import load_option_book
 from tbot.storage.roundtrips import RECORDED, order_details, tier_of
@@ -310,7 +310,7 @@ def entry_budget(accounts: Sequence[AccountPoint], when: dt.datetime,
                  cfg: Mapping[str, Any]) -> float | None:
     """What the drive could spend on one contract at ``when``: its share of R2's cap.
 
-    The drive's own :func:`~tbot.compute.opening_drive.drive_budget` on the latest
+    The drive's own :func:`~tbot.shadow_learning.compute.opening_drive.drive_budget` on the latest
     buying-power reading at or before ``when``, if that reading is recent. ``None`` when
     there is none: unknown is not the control budget.
     """
@@ -385,7 +385,7 @@ def _session_frame(parquet: Path, day: dt.date):
 
 
 def build_timeline(frame: Any, day: dt.date) -> tuple[ea.Timeline, dict[str, int]]:
-    """One :class:`~tbot.research.entry_arms.SnapMeta` per webull snapshot, and what was left out.
+    """One :class:`~tbot.shadow_learning.research.entry_arms.SnapMeta` per webull snapshot, and what was left out.
 
     A snapshot of any other source is counted and ignored; a snapshot whose rows carry
     more than one source is refused whole (two providers disagreed about one day's volume

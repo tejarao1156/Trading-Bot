@@ -10,7 +10,7 @@ rather than recomputing it. Every :class:`RealTrade` carries
 ``provenance="recorded"``: these are real fills at real prices, never a model.
 
 **Part B -- replay the drive's fixed rule against years of daily bars.**
-``replay_drive_history`` evaluates :mod:`tbot.compute.opening_drive`'s own
+``replay_drive_history`` evaluates :mod:`tbot.shadow_learning.compute.opening_drive`'s own
 threshold-and-direction condition once per day against
 :class:`tbot.data.bars.StockAnalysisBarClient`'s daily closes -- roughly ten
 years, ~2,500 sessions -- and scores the outcome with Black-Scholes repricing
@@ -90,9 +90,9 @@ import statistics
 from dataclasses import dataclass
 
 from tbot.compute.greeks import bs_delta, bs_price
-from tbot.compute.opening_drive import _MOVE_EPS
 from tbot.learning.evidence import Claim, independent_windows
 from tbot.risk.exits import SESSION_HOURS
+from tbot.shadow_learning.compute.opening_drive import _MOVE_EPS
 from tbot.storage.db import stamp_order_key
 
 log = logging.getLogger(__name__)
@@ -430,7 +430,7 @@ def replay_drive_history(bars: list[DailyBar], *,
     and close (see the module docstring for exactly what "close" stands in
     for, and why). ``threshold`` should be
     ``config.get("opening_drive_move_threshold", DEFAULTS["opening_drive_move_threshold"])`` and
-    :data:`tbot.compute.opening_drive._MOVE_EPS` is applied exactly as the live
+    :data:`tbot.shadow_learning.compute.opening_drive._MOVE_EPS` is applied exactly as the live
     ``read_drive`` applies it, imported rather than retyped so the two cannot
     drift apart.
 

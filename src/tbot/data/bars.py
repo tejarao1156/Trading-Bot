@@ -545,7 +545,6 @@ class StockAnalysisBarClient:
             return []
         return [c for _, c in dated]
 
-
 def _dated_daily_closes(payload: object) -> list[tuple[dt.date, float]]:
     """``(date, close)`` from the daily ``/history`` body, oldest-first.
 

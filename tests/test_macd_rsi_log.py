@@ -1,6 +1,6 @@
 """The MACD/RSI strategy's durable state: fires taken today, the lots it opened, its last sale.
 
-``tbot.storage.macd_rsi_log.MacdRsiLog`` is one small JSON file that gates a position: the per-day
+``tbot.shadow_learning.storage.macd_rsi_log.MacdRsiLog`` is one small JSON file that gates a position: the per-day
 fires cap, the one-open-position rule, the cool-off after a sale, the signal it has already taken, and
 the answer to "was this lot opened by THIS strategy?" that decides whether the indicator exit may sell
 it. An in-memory flag is reset by exactly the event it exists to survive (a restart), and a lot matched
@@ -25,9 +25,9 @@ from tbot.broker.base import Fill, OrderStatus, PlacedOrder
 from tbot.market_calendar import ET
 from tbot.risk.order import OrderIntent
 from tbot.risk.portfolio import Lot, Portfolio, Position
-from tbot.storage import macd_rsi_log as log_module
+from tbot.shadow_learning.storage import macd_rsi_log as log_module
+from tbot.shadow_learning.storage.macd_rsi_log import MacdRsiLog
 from tbot.storage.db import connect, migrate
-from tbot.storage.macd_rsi_log import MacdRsiLog
 from tbot.storage.trades import record_order
 
 DAY = dt.date(2026, 10, 16)

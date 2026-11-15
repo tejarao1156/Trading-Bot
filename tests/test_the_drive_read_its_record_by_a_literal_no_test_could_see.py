@@ -12,9 +12,9 @@ have acted on its 0.55 prior for ever, winning or losing, with nothing failing.
 This asserts the behaviour instead of the text: a record past the sample floor
 changes what the drive does, in both directions.
 """
-from tbot.compute.opening_drive import STRATEGY, OpeningDriveLog
 from tbot.config import load_config
 from tbot.learning.calibration import Calibration
+from tbot.shadow_learning.compute.opening_drive import STRATEGY, OpeningDriveLog
 from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.test_opening_drive import (  # noqa: F401  (drive_chain is a fixture)
     DAY,

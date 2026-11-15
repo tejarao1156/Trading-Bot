@@ -178,6 +178,19 @@ def test_every_intent_carries_the_factors_that_produced_it(snapshot):
     intents = _propose(snapshot, [_strong_cluster(snapshot.snapshot_ts)])
     for i in intents:
         f = i.meta["factors"]
+        if "signal_desk" in f:
+            # signal_desk (tbot.shadow_learning.compute.signal_desk) is a separate, independent
+            # proposer from the market-view path this test otherwise exercises.
+            # SENSITIVITY-1102's lower learning_act_threshold (0.40 -> 0.33) lets
+            # it clear its own acting bar on this fixture now (sig.confidence
+            # 0.3657, always between 0.33 and 0.40, just never visible before
+            # this step). It tags its own intents with a single "signal_desk"
+            # factor key (signal_desk.py:487), never the market-view path's
+            # five-key shape below -- so it still needs SOME explaining
+            # factors, just not that specific shape.
+            assert f, "a decision that cannot be explained afterwards cannot be learned from"
+            assert "confidence" in i.meta
+            continue
         assert set(f) == {"news", "flow", "precedent", "chart", "data"}
         assert i.meta["confidence"] >= 0.75, "below the act threshold"
         assert i.meta["event_class"]
@@ -353,7 +366,15 @@ def test_a_contradicting_model_drops_the_news_thesis(snapshot, tmp_path):
         assert any("no structural thesis and no chart direction" in e
                    for e in result.errors), \
             "the thesis was dropped and nothing invented one to replace it"
-        assert intents == [], "and no order came out of a vetoed read"
+        # The veto reaches the *news* thesis and nothing else (the docstring
+        # above), so only the market-view path's own intents are asserted
+        # away here; signal_desk (tbot.shadow_learning.compute.signal_desk) is a separate,
+        # independent proposer this veto was never documented to reach, and
+        # SENSITIVITY-1102's lower learning_act_threshold can legitimately let
+        # it fire on this same fixture (see the sibling assertion in
+        # test_every_intent_carries_the_factors_that_produced_it).
+        assert [i for i in intents if "signal_desk" not in i.meta.get("factors", {})] == [], (
+            "and no order came out of a vetoed read")
     finally:
         ledger.close()
 
@@ -1243,12 +1264,12 @@ def test_the_opening_drive_can_reach_an_order_the_risk_engine_allows(app, snapsh
     """
     import dataclasses
 
-    from tbot.compute.opening_drive import STRATEGY as OPENING_DRIVE
     from tbot.config import DEFAULTS
     from tbot.data.bars import Bar, BarSeries
     from tbot.data.webull_chain import SOURCE_NAME as WEBULL_CHAIN_SOURCE_NAME
     from tbot.market_calendar import session_for
     from tbot.risk.rules import RuleContext, evaluate
+    from tbot.shadow_learning.compute.opening_drive import STRATEGY as OPENING_DRIVE
     from tests.legacy_cost_gate import LEGACY_COST_GATE
     from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
 
@@ -1580,3 +1601,43 @@ def test_restored_learning_was_invisible_until_something_new_settled(tmp_path):
             "the summary must survive a restart, not wait for the next settle"
     finally:
         a.close()
+
+
+# ------------------------ TRADE-LEARNING-LOOP Phase 3: the nightly proposal pass
+def test_the_nightly_tuner_pass_runs_once_after_close_through_the_real_cycle_wiring(app):
+    """`_run_parameter_tuner_nightly` is the live cycle's own call, not a bypass of it --
+    this exercises the exact method `run()` calls, through the app fixture's real `conn`
+    and `config`, the same way `test_the_lab_still_sees_the_market_inside_the_flatten_
+    window` exercises `_run_lab` directly."""
+    import datetime as dt
+
+    from tbot.learning.parameter_tuner import (
+        TUNABLE_KEYS,
+        last_nightly_run_date,
+        proposal_rows,
+    )
+    from tbot.market_calendar import ET
+
+    total_keys = sum(len(keys) for keys in TUNABLE_KEYS.values())
+    in_session = dt.datetime(2026, 11, 2, 12, 0, tzinfo=ET)
+    after_close = dt.datetime(2026, 11, 2, 16, 1, tzinfo=ET)
+
+    app._run_parameter_tuner_nightly(in_session)
+    assert proposal_rows(app.conn) == [], "must not run inside the trading day"
+    assert last_nightly_run_date(app.config["data_dir"]) is None
+
+    app._run_parameter_tuner_nightly(after_close)
+    rows = proposal_rows(app.conn)
+    assert len(rows) == total_keys
+    recorded_at_first = {(r["strategy"], r["key"]): r["recorded_at"] for r in rows}
+    assert last_nightly_run_date(app.config["data_dir"]) == after_close.date(), \
+        "the once-a-day gate must be marked through the SAME data_dir the cycle uses"
+
+    app._run_parameter_tuner_nightly(after_close)       # same instant again
+    rows_again = proposal_rows(app.conn)
+    assert len(rows_again) == total_keys, \
+        "a second call the same day must not duplicate the rows"
+    recorded_at_second = {(r["strategy"], r["key"]): r["recorded_at"] for r in rows_again}
+    assert recorded_at_second == recorded_at_first, \
+        "a second call the same day must not re-run the pass at all -- not even an " \
+        "idempotent re-write, which would hide behind an unchanged row count alone"

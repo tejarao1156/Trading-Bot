@@ -16,11 +16,11 @@ import datetime as dt
 
 import pytest
 
-from tbot.compute.opening_drive import DriveReading, latest_print, read_drive
 from tbot.compute.regime import Extension, Momentum, Regime, read_regime
 from tbot.config import load_config
 from tbot.data.bars import Bar, BarSeries
 from tbot.market_calendar import ET, session_for
+from tbot.shadow_learning.compute.opening_drive import DriveReading, latest_print, read_drive
 from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.legacy_drive_trigger import LEGACY_DRIVE_TRIGGER
 

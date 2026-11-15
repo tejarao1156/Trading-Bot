@@ -1,4 +1,4 @@
-"""The entry-arms module (``tbot.research.entry_arms``), the pure half of the DRIVE-WAIT shadow.
+"""The entry-arms module (``tbot.shadow_learning.research.entry_arms``), the pure half of the DRIVE-WAIT shadow.
 
 Every test here is named after a mistake, and each was proved by reinstating that mistake
 and watching the named test fail. A test that passes both ways is decoration and worse than
@@ -25,8 +25,8 @@ import pytest
 
 from tbot.learning.evidence import MIN_INDEPENDENT
 from tbot.research import cost_alternatives as ca
-from tbot.research import entry_arms as ea
 from tbot.research.readiness import MIN_TRADING_DAYS
+from tbot.shadow_learning.research import entry_arms as ea
 from tests._entry_arms_support import (
     CALL,
     CALL2,
@@ -49,7 +49,7 @@ from tests._entry_arms_support import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULE = ROOT / "src" / "tbot" / "research" / "entry_arms.py"
+MODULE = ROOT / "src" / "tbot" / "shadow_learning" / "research" / "entry_arms.py"
 FIXTURE = Path(__file__).parent / "fixtures" / "entry_arms_fourteen_entries.json.gz"
 UTC = dt.UTC
 CFG = config()
@@ -670,12 +670,12 @@ def test_a_changed_selection_constant_pooled_with_the_old_registry(monkeypatch):
     """The module-level numbers the pick reads (the expiry floor, the session length behind the decay
     ceiling, the decay the exit ladder assumes, the budget the control is held to) are selection rule
     too: a code change to one is a new registry."""
-    from tbot.compute import opening_drive as od
+    from tbot.compute import contract_selection as cs
     base = ea.registry_hash(CFG)
-    monkeypatch.setattr(od, "MIN_DTE", od.MIN_DTE + 1)
+    monkeypatch.setattr(cs, "MIN_DTE", cs.MIN_DTE + 1)
     assert ea.registry_hash(CFG) != base, "the expiry floor moved and the hash did not"
     monkeypatch.undo()
-    monkeypatch.setattr(od, "SESSION_HOURS", od.SESSION_HOURS + 1.0)
+    monkeypatch.setattr(cs, "SESSION_HOURS", cs.SESSION_HOURS + 1.0)
     assert ea.registry_hash(CFG) != base, "the session length behind the decay ceiling moved"
     monkeypatch.undo()
     real = ea.ExitRules
@@ -699,7 +699,7 @@ def test_a_selection_key_the_drive_reads_was_left_out_of_the_registry():
     import inspect
     import textwrap
 
-    from tbot.compute import opening_drive as od
+    from tbot.compute import contract_selection as cs
     from tbot.risk import rules
 
     def keys_read(fn, module) -> set[str]:
@@ -724,9 +724,9 @@ def test_a_selection_key_the_drive_reads_was_left_out_of_the_registry():
     # `DriveFilter.build` is where the selection's constants are read since the stage tests
     # became named pure functions (13 Oct 2026); `select_contract` stays in the scan so a key
     # read there again is still caught.
-    read = (keys_read(od.select_contract, od) | keys_read(od.DriveFilter.build, od)
-            | keys_read(od.lab_budget, od)
-            | keys_read(od._budget_share, od) | keys_read(rules.passes_liquidity, rules))
+    read = (keys_read(cs.select_contract, cs) | keys_read(cs.DriveFilter.build, cs)
+            | keys_read(cs.lab_budget, cs)
+            | keys_read(cs._budget_share, cs) | keys_read(rules.passes_liquidity, rules))
     assert {"single_leg_delta_min", "single_leg_delta_max", "max_dte", "min_premium"} <= read, (
         "the key scan found nothing: it no longer reads the drive")
     named = set(ea.protocol(CFG)["selection"]["config"])
@@ -1243,7 +1243,7 @@ def test_nothing_in_the_bot_imports_the_entry_arms_report():
     offenders = []
     # FLIP-A (a sibling research shadow) reuses this module's snapshot timeline and bootstrap;
     # tests/test_flip_shadow.py pins that nothing under src imports FLIP-A in turn.
-    peer = ROOT / "src" / "tbot" / "research" / "flip_shadow.py"
+    peer = ROOT / "src" / "tbot" / "shadow_learning" / "research" / "flip_shadow.py"
     # The daily research runner (RESEARCH-RUNNER) is an offline tool that SPAWNS
     # scripts/replay_entry_arms.py by name and reads entry_arms.json: its step name, cache file
     # and script name contain the substring, and it imports nothing from this module. It is
@@ -1265,7 +1265,7 @@ def test_nothing_in_the_bot_imports_the_entry_arms_report():
 
 
 def _imports_the_entry_arms_module(source: str) -> bool:
-    """Whether ``source`` imports ``tbot.research.entry_arms`` in any form: ``import``,
+    """Whether ``source`` imports ``tbot.shadow_learning.research.entry_arms`` in any form: ``import``,
     ``from ... import``, a relative import, or ``importlib`` given the dotted name."""
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import) and any("entry_arms" in a.name for a in node.names):
@@ -1274,7 +1274,7 @@ def _imports_the_entry_arms_module(source: str) -> bool:
                 "entry_arms" in (node.module or "")
                 or any("entry_arms" in a.name for a in node.names)):
             return True
-    return "research.entry_arms" in source
+    return "shadow_learning.research.entry_arms" in source
 
 
 def test_the_entry_arms_module_loaded_a_trading_adapter_at_runtime():
@@ -1283,7 +1283,7 @@ def test_the_entry_arms_module_loaded_a_trading_adapter_at_runtime():
     # the repository path contains a colon, so PYTHONPATH cannot be relied on: the path is
     # put on sys.path inside the child, exactly as the scripts do
     code = (f"import sys\nsys.path.insert(0, {str(ROOT / 'src')!r})\n"
-            "import tbot.research.entry_arms\n"
+            "import tbot.shadow_learning.research.entry_arms\n"
             "print('\\n'.join(sorted(sys.modules)))\n")
     run = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                          check=True, timeout=120)

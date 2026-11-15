@@ -111,6 +111,7 @@ from tbot.compute.volatility import (
     Richness,
     VolReading,
     assess_volatility,
+    reading_dte,
     realised_vol,
 )
 from tbot.data.chain import ChainSnapshot, OptionQuote
@@ -788,8 +789,15 @@ def build_view(
     spot_disagreement: float | None = None,
     correction_now: dt.datetime | None = None,
     band: TradeableBand | None = None,
+    earnings_mode: str = "full",
+    news_cluster_enabled: bool = True,
 ) -> MarketView:
     """Read one snapshot completely, once.
+
+    ``earnings_mode`` is the caller's EFFECTIVE ``earnings_blackout_mode``
+    (``tbot.data.events.earnings_blackout_mode``; R17-SAME-DAY). It is passed to
+    the one window reader so the thesis paths see the same earnings blackout R17
+    does; the default ``"full"`` is the wide window every caller saw before.
 
     ``now`` defaults to the snapshot's own ingest time rather than the wall
     clock, deliberately: the proposer clocks off ``ingest_ts`` because news
@@ -819,6 +827,19 @@ def build_view(
     the wall clock the session guards are read against; it defaults to ``now``,
     and exists because ``now`` may be a snapshot's ingest time in a replay while
     the warmup and close guards are questions about the real session.
+
+    ``news_cluster_enabled`` (2026-11-02, SENSITIVITY-1102, paper only, the
+    operator's own words: "Can you remove that news and just work on just the
+    graphs? ... we can ignore news for now") changes which of the three paths
+    above is TRIED FIRST, not the fallback logic itself. ``False`` skips the
+    news-scoring loop entirely -- ``best``/``best_cluster`` start and stay
+    ``None`` whatever ``clusters`` holds -- so execution falls straight
+    through to the existing ``structural_reading`` call and then
+    ``chart_only_reading``, exactly as already written for a cycle with no
+    qualifying cluster. The blackout and the capability ceiling below still
+    reach every path, not just news, same as always; this argument changes
+    none of that. Left room, deliberately not built yet, for a future "sudden
+    news" override the operator explicitly asked not to build now.
     """
     at = now or snapshot.ingest_ts
     asof = market_date(snapshot.snapshot_ts)
@@ -862,7 +883,11 @@ def build_view(
             now=clock) is not None:
         gamma_spot = snapshot.spot
     gamma = read_gamma_regime(snapshot, asof, spot=gamma_spot)
-    vols = assess_volatility(snapshot, asof, daily_closes=daily_closes)
+    # Read to the window the bot may BUY in (`reading_dte`): an expiry past the old 45-day
+    # default had no reading, and the drive's rich-expiry skip took an absent reading for
+    # "not rich" (FRIDAY-MODE item 6).
+    vols = assess_volatility(snapshot, asof, daily_closes=daily_closes,
+                             max_dte=reading_dte(max_dte))
     # A CHEAP verdict that does not survive removing the single most extreme
     # day of the window is not a CHEAP verdict. The check runs here, on the one
     # dictionary every consumer shares, rather than inside `structural_reading`
@@ -917,25 +942,31 @@ def build_view(
         spot_disagreement=spot_disagreement, only=None,
         live_spot_age_s=live_age if live_age is not None else float("nan"))
 
-    window = is_in_event_window(at)
+    window = is_in_event_window(at, earnings_mode=earnings_mode)
     best: ConfidenceReading | None = None
     best_cluster: NewsCluster | None = None
-    for cluster in clusters or []:
-        score = score_cluster(cluster, at, ceiling=confidence_ceiling)
-        if score.confidence < NEWS_FLOOR:
-            continue
-        direction = direction_for_cluster(cluster)
-        if direction == "unclear":
-            continue
-        reading = explain(
-            score.confidence, direction=direction,
-            timing=classify_timing(cluster, now=at),
-            components=score.components, sources=sorted(cluster.origins),
-            data=accuracy, in_event_window=window.name if window else None,
-            carried_by="news", ceiling=confidence_ceiling,
-        )
-        if best is None or reading.confidence > best.confidence:
-            best, best_cluster = reading, cluster
+    # `news_cluster_enabled` (SENSITIVITY-1102): skip the loop entirely, not
+    # merely its contribution, so a cluster that would have cleared the floor
+    # cannot win by being scored and then discarded -- it is never scored at
+    # all, and `best`/`best_cluster` fall through to the structural and
+    # chart-only paths below exactly as an empty `clusters` list already does.
+    if news_cluster_enabled:
+        for cluster in clusters or []:
+            score = score_cluster(cluster, at, ceiling=confidence_ceiling)
+            if score.confidence < NEWS_FLOOR:
+                continue
+            direction = direction_for_cluster(cluster)
+            if direction == "unclear":
+                continue
+            reading = explain(
+                score.confidence, direction=direction,
+                timing=classify_timing(cluster, now=at),
+                components=score.components, sources=sorted(cluster.origins),
+                data=accuracy, in_event_window=window.name if window else None,
+                carried_by="news", ceiling=confidence_ceiling,
+            )
+            if best is None or reading.confidence > best.confidence:
+                best, best_cluster = reading, cluster
 
     # The blackout and the capability ceiling reach every path, not just news.
     # They used to be arguments to this one `explain` call, so a structural or

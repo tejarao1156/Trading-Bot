@@ -27,14 +27,6 @@ import json
 import pytest
 
 from tbot.app import _make_proposer, build
-from tbot.compute.opening_drive import (
-    OpeningDriveLog,
-    book_captured_at,
-    book_refusal,
-    drive_budget,
-    read_drive,
-    select_contract,
-)
 from tbot.config import DEFAULTS, load_config
 from tbot.data.bars import Bar, BarSeries
 from tbot.data.chain import ChainSnapshot, OptionQuote
@@ -43,6 +35,14 @@ from tbot.engine import CycleResult
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import Level
 from tbot.risk.portfolio import Portfolio, affordable_cap
+from tbot.shadow_learning.compute.opening_drive import (
+    OpeningDriveLog,
+    book_captured_at,
+    book_refusal,
+    drive_budget,
+    read_drive,
+    select_contract,
+)
 from tbot.storage.config_table import BOUNDS, RELATIONS, validate_overlay
 from tests.legacy_caps import LEGACY_CAPS
 from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
@@ -422,7 +422,7 @@ def test_yesterdays_bars_are_not_todays_at_nine_thirty_one(config, log):
     -- reached directly here, where the first gate cannot hide it -- finds no
     bar from this session.
     """
-    from tbot.compute.opening_drive import latest_print
+    from tbot.shadow_learning.compute.opening_drive import latest_print
     yesterday = dt.date(2026, 9, 4)
     series = _one_minute_bars(closes={"09:30": 405.0, "09:31": 405.0}, day=yesterday)
     reading = _read(config, _et(9, 31, 30), series, log)
@@ -463,7 +463,7 @@ def _book(*, snapshot_ts, ingest_ts, publisher_stamped=True, assumed_delay_s=0.0
 
 
 def _fire_reading(at):
-    from tbot.compute.opening_drive import DriveReading
+    from tbot.shadow_learning.compute.opening_drive import DriveReading
     return DriveReading(at=at, fires=True, in_window=True, direction="up",
                         move=0.004, session_open=400.0, last=401.6, why="fired")
 
@@ -707,7 +707,7 @@ def test_an_unstamped_row_in_a_stamped_book_is_judged_by_the_book(config):
 
 def test_the_old_floor_arithmetic_and_the_assumed_delay_cannot_drift_apart():
     """The legacy floor is the nasdaq chain's declared delay, imported."""
-    from tbot.compute import opening_drive as od
+    from tbot.shadow_learning.compute import opening_drive as od
     assert od.ASSUMED_BOOK_DELAY_S == ASSUMED_DELAY_S
 
 
@@ -776,7 +776,7 @@ def _morning_proposal(app, book, caplog):
     propose = _make_proposer(app.config, app.dashboard,
                              app.dashboard.opening_drive_log)
     result = CycleResult(at=AT, level=Level.L4_FULL, market_open=True)
-    with caplog.at_level("INFO", logger="tbot.compute.opening_drive"):
+    with caplog.at_level("INFO", logger="tbot.compute.contract_selection"):
         intents = [i for i in propose(book, [], result)
                    if (i.meta or {}).get("strategy") == "opening_drive"]
     return intents, result
@@ -854,7 +854,7 @@ def test_with_the_new_key_at_sixteen_the_two_book_guards_change_no_pick(
     this change -- and it must exist, so an over-strict guard cannot pass by both
     sides returning nothing.
     """
-    from tbot.compute import opening_drive as od
+    from tbot.compute import contract_selection as cs
     rolled = config | {NEW: 16.0}
     expiry = DAY + dt.timedelta(days=3)
 
@@ -884,8 +884,8 @@ def test_with_the_new_key_at_sixteen_the_two_book_guards_change_no_pick(
                 for name, at, book in cases]
 
     with_guards = picks()
-    monkeypatch.setattr(od, "book_refusal", lambda snapshot, reading: None)
-    monkeypatch.setattr(od, "_row_predates_open", lambda quote, opened: False)
+    monkeypatch.setattr(cs, "book_refusal", lambda snapshot, reading: None)
+    monkeypatch.setattr(cs, "_row_predates_open", lambda quote, opened: False)
     without_guards = picks()
     assert [p.occ_symbol if p else None for _, p in with_guards] == \
            [p.occ_symbol if p else None for _, p in without_guards]
@@ -1055,7 +1055,7 @@ def test_a_cached_warm_row_stamp_let_the_proposer_make_an_order_on_an_unstamped_
         propose = _make_proposer(app.config, app.dashboard,
                                  app.dashboard.opening_drive_log)
         result = CycleResult(at=at, level=Level.L4_FULL, market_open=True)
-        with caplog.at_level("INFO", logger="tbot.compute.opening_drive"):
+        with caplog.at_level("INFO", logger="tbot.compute.contract_selection"):
             intents = [i for i in propose(book, [], result)
                        if (i.meta or {}).get("strategy") == "opening_drive"]
         return intents, result

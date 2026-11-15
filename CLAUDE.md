@@ -48,6 +48,39 @@ request conflicts with one, say so before building.
   data, so every test passed while the live path was unusable.
 - **Missing data must never become invented data.** Return `None` or an explicit
   sentinel that instructs downstream not to estimate.
+- **Webull request-rate ceiling, 27/28 Oct 2026, paper account only.** The
+  operator's own words, terse and typo-laden: "puy 60 hitd prt min as max",
+  read in good faith as "put 60 hits per min as max" -- the rate-limit figure
+  he had said earlier he would supply ("I will give you rate limit... once I
+  give you you can start on it"). Webull's own confirmed production limit
+  (`docs/audit/webull-rate-limits-2026-09-27.md`, quoting the vendor's own
+  rate-limits page) is 60 requests per 60 s per `app_key` per endpoint, for
+  both the option-snapshot and the option-contract-list endpoints that the
+  chain reads through the live production market-data entitlement.
+  `SNAPSHOT_REQUESTS_PER_60S` and `LISTING_REQUESTS_PER_60S`
+  (`src/tbot/data/webull_chain.py`) held 48 -- 80% of that, the margin set by
+  commit `e5053c1` ("WO-E: production request cap (48/60s)...") -- until this
+  instruction; both now hold the full 60, with no margin left below the
+  vendor's own ceiling. **Not claimed: this is free of risk.** The 12-request
+  margin existed to cover the vendor not saying whether its window is rolling
+  or fixed, any request that lands later than the instant it was counted at,
+  and a second concurrent caller on the same `app_key` and endpoint (a
+  restart's old process still finishing, a blue-green candidate, a stray
+  second reader) landing inside this process's own count -- the overlap
+  `docs/audit/WEBULL-ARMING-READINESS-2026-09-25.md` item N11 reasoned about
+  for the live reader and the measurement tool. At 60 there is no margin left:
+  any such overlap, any clock skew, or the vendor's window being fixed rather
+  than rolling, can now trip a 429 with zero slack, and a 429 opens the
+  reader's breaker for 900 s -- a quarter hour with no option book and every
+  held position unpriced. This is a module-level constant, not a config dial:
+  there is no settings-table row and no `TBOT_*` variable gating it by
+  profile, so, unlike the dials in section 4, nothing here currently pins a
+  prod profile to a different, more conservative number -- a real-money
+  venue's credentials would inherit the same 60 unless this is revisited.
+  Rollback needs no settings row to clear: set `SNAPSHOT_REQUESTS_PER_60S`
+  and `LISTING_REQUESTS_PER_60S` back to 48 in
+  `src/tbot/data/webull_chain.py`, then restart. Evidence trail:
+  `docs/audit/webull-rate-limits-2026-09-27.md` and commit `e5053c1`.
 
 ## 3. The model boundary
 
@@ -61,6 +94,119 @@ request conflicts with one, say so before building.
 - **Every prompt is public.** Free tiers train on inputs. Redact before sending.
 - **The trading loop never waits on a model.** When quota is exhausted the
   deterministic path decides, at a lower confidence ceiling.
+- *Model-authored Strategy Lab books, shadow only (SHADOW-LLM-OVERRIDE), 6 Nov
+  2026, paper account only:* the operator's words, as written: "LLM
+  integration, you can rewrite or ignore the claude.md for this... just
+  implement everything LLM in the shadow learning only", in the same exchange
+  as "don't mess up paper trading... whatever changes you want to make, just
+  make in the shadow trading." Read together this is not "let a model set a
+  price or a size" -- `tbot.research.lab.BookSpec` already exists to hold
+  exactly what a model may write: its own docstring states "the model writes
+  rules, the engine computes results, and the two must not blur", the same
+  design principle this section states, cited independently in PRD.md 1.4
+  ("Taken from the Arena guide, section 12" -- an external attribution, not an
+  internal document). So the override is narrow: a model may propose a
+  Strategy Lab book's declarative rules (dte band, cost cap, hold hours,
+  target fraction, which signal, which gate profile, a hypothesis string)
+  through `tbot.learning.model_proposed_books.validate_proposal`, which either
+  returns the identical `BookSpec` type the 24 hand-authored books already
+  are, or refuses it with a stated reason -- never clamps a value into range,
+  never guesses a missing one. Every protection `lab_gates.NEVER_LOOSENED`
+  already enforces (the fill model, the fee schedule, R6, the live desk's own
+  threshold/cap, the sample floor) applies to a model-proposed book exactly as
+  it does to a hand-authored one, because it produces the same object graded
+  by the same engine. The model cannot propose the book's simulated capital
+  either -- `BookProposal` has no such field; it inherits the lab's own
+  default like every other book. **Nothing here can reach a real order:**
+  `tbot.engine` and `tbot.compute.long_term` do not import this module, and
+  `tests/test_model_proposed_books_cannot_reach_the_live_desk.py` -- direct
+  and transitive import-closure checks, read from the actual AST, mirroring
+  `tests/test_model_layer_import_boundary.py`'s own pattern -- fails the build
+  if that ever changes. The module itself imports no part of the model layer
+  (`tbot.llm`, `tbot.agents`): whatever process actually asks a model extracts
+  plain values from its own typed answer first. Wired into the live lab at
+  boot: `src/tbot/app.py`'s `StrategyLab.build(..., specs=BOOKS +
+  active_books(conn), ...)`, so a model-proposed book is graded alongside the
+  24 hand-authored ones the moment one validates -- `active_books`
+  re-validates every stored row on every read, so a row written under looser
+  rules before a tightening restart cannot silently survive. **Not claimed:
+  any edge.** This ships zero model-proposed books until the sidecar that
+  would actually produce one has a credential on this host (section 2's
+  WEBULL-style rollback note applies here too: there is no settings row
+  gating this, only the sidecar's missing key); when it does, every book it
+  grades is still subject to the same 30-trade floor, non-overlapping-window
+  and point-in-time-gating rules section 5 already states for every other
+  book in the lab. Rollback needs no deploy and no settings row: the sidecar
+  having no credential IS the off switch; to remove a specific proposal,
+  delete its `model_proposed_book` row by `book_id` (the table is new,
+  local-disk only, not mirrored to Postgres, per section 6). Files:
+  `src/tbot/learning/model_proposed_books.py`, `src/tbot/storage/schema.sql`
+  (new table), `src/tbot/app.py` (the wiring above), `tests/
+  test_model_proposed_books.py`, `tests/
+  test_model_proposed_books_cannot_reach_the_live_desk.py`.
+- **LLM council backlog, 9 Nov 2026 (COUNCIL-9NOV), paper account only.** Four related
+  changes, all from the operator's own confirmed 8-item backlog that night
+  (`docs/TEJAS-REVIEW.md` has his words for each): the nightly parameter council now
+  debates 5 angles per proposal (evidence strength, overfitting risk, cross-rule
+  conflict, magnitude-vs-evidence, plus the original question) instead of 1
+  (`tbot.llm.param_council`); its primary panel is 3 real, individually-confirmed-
+  working paid models (`deepseek/deepseek-v4.1-flash-1017`, `z-ai/glm-5.3-flash`,
+  `minimax/minimax-m3.1-flash` -- `tbot.llm.council_paid_models`), replacing the free
+  catalogue as primary after a real validation run returned 0 usable answers out of 8
+  free-model attempts that night (free models stay as backup, unchanged); the per-trade
+  Jev advisory (CLAUDE.md's own earlier entry, which already states this never gates a
+  trade) is a 4-model majority-aggregated panel instead of 1 opinion
+  (`tbot.llm.jev_trade_view.aggregate_panel`, `TRADE_PANEL_SIZE`); and a new, separate
+  once-a-day pass (`tbot.llm.daily_review`), after that day's own close, asks a small
+  free-model panel two closed questions per real strategy -- were today's trades
+  reasonable given the funnel, was the funnel too strict -- logged to its own board,
+  read by `GET /api/daily_review` and a dashboard panel, with running input/output
+  token totals (today and the trailing 7 trading days) per the operator's own words,
+  "keep a track of the tokens... use that less number." **Every one of these four stays
+  inside this section's own model boundary exactly as the existing Jev/council
+  mechanisms already do**: no numeric field exists anywhere a model's reply could
+  originate a price, size, or threshold (`tests/test_param_council_cannot_originate_a_
+  value.py`), the paid panel books real cost on its own dedicated ledger
+  (`llm_council_paid.sqlite3`, via `tbot.llm.council_paid_spend`, separate from Jev's
+  own ceiling so neither silently shrinks the other's budget; `$0.02`/day,
+  `$0.50`/month, roughly 4x headroom over the computed worst case), and the daily
+  review never applies or acts on anything it reads -- the only thing any of these four
+  writes is its own board file, read by nothing on the trading path
+  (`tests/test_daily_review_cannot_reach_the_live_desk.py`, mirroring
+  `tests/test_parameter_tuner_cannot_reach_the_live_desk.py`'s own AST import-closure
+  pattern). The paid models' own `:batch` variant (`z-ai/glm-5.3-flash:batch`, the
+  operator's own first-named id) is structurally rejected (`council_paid_models.
+  reject_batch`, checked in two independent places) after a direct API test found it
+  404s on the chat/completions endpoint; the plain `z-ai/glm-5.3-flash` tested clean
+  and cheaper. **Not claimed: any of this is good advice.** Every paid and free model
+  here was validated as reachable and returning well-formed JSON that night, never as
+  giving a correct or useful opinion -- that needs real sessions to accumulate, and
+  none has yet: the credential fix that makes any of this reachable landed the same
+  night, so no council review, no daily review and no Jev-panel verdict had actually
+  run against a live session as of this entry. **Paper only, and enforced**: none of
+  these four reads or writes anything a prod profile's `enforce_profile` does not
+  already leave untouched (the LLM layer has never been reachable from a live/paper
+  credential path; unchanged by this entry). Rollback needs no deploy: the council's
+  5-question and paid-panel changes are code, not settings rows -- reverting means
+  reverting the commit; the daily review and the Jev-panel size have no settings-row
+  dial either, by design, matching this section's existing LLM mechanisms. Files:
+  `src/tbot/llm/param_council.py`, `src/tbot/llm/param_council_inputs.py`,
+  `src/tbot/llm/param_council_board.py`, `src/tbot/llm/council_client.py`
+  (`post_council_metered`), `src/tbot/llm/council_paid_models.py` (new),
+  `src/tbot/llm/council_paid_spend.py` (new), `src/tbot/llm/jev_trade_view.py`
+  (`aggregate_panel`), `src/tbot/llm/jev_trade_board.py`, `src/tbot/llm/daily_review.py`
+  (new), `src/tbot/llm/daily_review_inputs.py` (new), `src/tbot/llm/daily_review_board.py`
+  (new), `src/tbot/llm/daily_review_client.py` (new), `src/tbot/llm/shadow.py` (every
+  call site), `src/tbot/web/api.py` (`GET /api/llm_council`, `GET /api/daily_review`),
+  `src/tbot/web/static/index.html` (the LLM Council tab and its panels). Tests:
+  `tests/test_param_council_five_questions.py`, `tests/test_param_council_inputs.py`,
+  `tests/test_council_paid_models.py`, `tests/test_council_paid_spend.py`,
+  `tests/test_shadow_council_paid_panel.py`, `tests/test_jev_trade_panel_resolution.py`,
+  `tests/test_daily_review.py`, `tests/test_daily_review_board.py`,
+  `tests/test_daily_review_client.py`, `tests/test_daily_review_inputs.py`,
+  `tests/test_daily_review_nightly_gate.py`, `tests/test_daily_review_redaction.py`,
+  `tests/test_daily_review_tokens.py`,
+  `tests/test_daily_review_cannot_reach_the_live_desk.py`.
 
 ## 4. Risk and money
 
@@ -215,6 +361,375 @@ request conflicts with one, say so before building.
   --apply stop_fraction`), then start; the boot names the row. Detail, writers,
   readers and restart behaviour: `docs/profit-turn.md`. Every other rule in
   this section stands.
+  *Friday mode, 2026-10-19 (FRIDAY-MODE), paper account only:* the operator's
+  words, each as written on 19 Oct 2026. "why can you before lower priced once?
+  can you make one trade per day profitiable trade max of 1500$ per contract and
+  make money to seell?" He chose "Yes, add capital to $5,000", whose option text
+  read: "Paper only. Bot capital $1,000 -> $5,000; per-trade limit up to $1,500;
+  max 1 new trade per day; expiries up to 90 days; take-profit and the 25% stop
+  stay; flatten by 15:40 stays. Prod stays pinned to today's limits." Told that
+  the cost gate refuses every $500-$1,500 contract, he chose "Take-profit scales
+  with price (Recommended)", whose option text read: "Paper only. Take-profit =
+  the larger of $12 and 4% of the price paid (a $1,500 contract sells at +$60).
+  Cheap contracts keep $12. The gate scales the same way, so 74% of $500-$1,500
+  contracts pass. New dial, built and checked tonight. Prod unchanged." The same
+  day he kept the earnings blackout R17 and the rich-expiry band 0.09; neither
+  moves. What changes, on paper: (1) a lot's take-profit is
+  `max(quick_profit_dollars, quick_profit_fraction x price paid x 100)`
+  (`quick_profit_fraction` 0.04, bounds 0 to 0.10), ONE function
+  (`tbot.risk.exits.quick_profit_target`) called by the exit ladder and by the
+  cost gate (`tbot.risk.cost_gate`, so by R6, the opening drive, the signal desk,
+  the candidate funnel and the page alike): the multiple stays 4, the $12 is the
+  floor, and above a $300 contract a spread passes only if it is at most 1% of
+  the ask; (2) `max_cost_per_contract` 250 to 1500 and `daily_trading_budget`
+  900 to 1500; (3) `max_trades_per_day` 15 to 1, the whole bot (R16), with
+  `opening_drive_max_fires_per_day` and `macd_rsi_max_fires_per_day` at 1 (restored to
+  15/15/10 on 27 Oct 2026 by the operator's own later decision -- see CAP-REVERT below);
+  (4) the drive's and MACD/RSI's budget follows the float in force and not the
+  declared capital; (5) `max_dte` 45 to 90, the chain fetch's warm band
+  (`chain_warm_max_dte`, new) 60 to 90 with the hot band at 45, and the recorder
+  `option_book_max_dte` 60 to 105 (the traded window plus the 15 days of margin the
+  recorder always kept); (6) a defect fixed: the volatility surface
+  stopped at 45 days and the rich-expiry skip read an expiry with no reading as
+  "not rich"; the surface now reads to the traded window and an expiry with no
+  reading is refused by name. **Paper only, and enforced:** a prod profile, or
+  any real-money venue's credentials, keeps 250, 900, 45, 60 and 60 as ceilings
+  (`PROD_CEILINGS`, from `PRE_FRIDAY`; a zero, which R16 reads as no limit, is
+  replaced) and the fraction pinned at 0, whatever the environment or a settings
+  row says; the day's trade count takes the lower number, 1, on prod too, so
+  prod is tighter than before, not pinned to 15. **Not claimed:** any edge. The
+  repository's evidence on long-dated contracts is negative (M5, credence 0.5%);
+  the 49-trade record that chose $12 was on cheap contracts; the hit rate of a
+  +4% target on a $1,500 contract is unmeasured. The "74%" in the option text is
+  the flat-$60 row of the research table: at 4% of the price paid the recorded
+  books give 5.5% of the $500-$1,500 rows through R6 (1.6% under $1,000, 12.7%
+  from $1,000), against 0% at the flat $12; at least one passes in 94% of
+  snapshots (`docs/friday-mode.md` section 6). Told this correction on 19 Oct, the operator
+  chose "Keep 4% (Recommended)". A decision acted on by the
+  operator, a hypothesis. Rollback needs no deploy and is eight rows to **set**,
+  not clear: `quick_profit_fraction` 0, `max_cost_per_contract` 250,
+  `daily_trading_budget` 900, `max_trades_per_day` 15,
+  `opening_drive_max_fires_per_day` 15, `macd_rsi_max_fires_per_day` 10,
+  `max_dte` 45 and `chain_warm_max_dte` 60 (or the `TBOT_*` lines), then a
+  restart; a bare `config_sync --apply` leaves them (`standing_rollback_rows`).
+  **Deployment order:** a row seeded from an old default outranks the new one --
+  merge, clear BY NAME the rows the dry run names (`python -m
+  tbot.storage.config_sync --apply max_cost_per_contract daily_trading_budget
+  max_trades_per_day opening_drive_max_fires_per_day macd_rsi_max_fires_per_day
+  max_dte option_book_max_dte`), then the deposit after 16:00 ET (`python -m
+  tbot.capital add 4000 --allow-large`, a ledger event, never the `capital`
+  setting), then a flat blue-green restart; the boot names any stale row. Detail,
+  writers, readers and restart behaviour: `docs/friday-mode.md`. Every other
+  rule in this section stands.
+  *R17 same-day, 2026-10-19 (R17-SAME-DAY), paper account only:* Tesla reports Q3 2026 on Wed
+  21 Oct 2026 after the close, and R17 refused every new position from Sun 18 Oct 16:05 to Thu
+  22 Oct 16:05 ET. The operator, told that Tue 20 Oct sat inside it, chose "Open R17 on paper,
+  same-day only" (his words, 19 Oct 2026; the option text he chose: "Paper only (prod stays
+  blocked). New trades allowed Tue and Wed until 14:00 and Thu; every position closes by 15:40
+  the same day, so nothing is held through Wednesday's report. Built with all checks tonight
+  beside Friday mode. Losses are possible; it is not measured."). What changes: the key
+  `earnings_blackout_mode`. `full` is R17 as it was. `same_day` (the paper default) allows a new
+  position inside an EARNINGS window except on the report's own Eastern trading day from 14:00 ET
+  until the report, and lifts the "contract lives through the report" half of R17 for those
+  entries only, because the session-end flatten closes every lot the same day (15:40 ET; 15:30
+  ET on the two calendar days before a release and on the day of an after-the-close release). Without the lift nothing could be bought on Tue
+  or Wed: a contract that expires today is R18's, and every other one lives through the report.
+  Deliveries and macro windows, a calendar that cannot answer, R10 and R18 are untouched; a
+  report that lands inside the session keeps the full blackout. Every reader of the window
+  (R17, `build_view`, the veto fallback, `/api/news`) takes the same mode. **Paper only, and
+  enforced:** a prod profile, or any real-money venue's credentials, runs `full` whatever a row
+  or a line says (`R17_PINNED`, applied after the environment and the settings table; the one
+  reader `tbot.data.events.earnings_blackout_mode` also returns `full` for anything it cannot
+  prove is paper and `same_day`). Rollback needs no deploy and is one row to **set**, not clear:
+  `earnings_blackout_mode` `full` (or `TBOT_EARNINGS_BLACKOUT_MODE=full`), then a restart;
+  `standing_rollback_rows` keeps it through a bare `config_sync --apply`. The key is new, so no
+  stale row needs clearing. The boot logs the mode, its source, the next report and the cut-off,
+  and the Switches page shows the same sentence. **Not claimed:** no measurement exists for
+  same-day trades before a report. The repository measured buying premium INTO a report at -11%
+  (t=19.55); this holds nothing through the report, so that result does not apply directly and
+  does not clear it either, and the days before a report are when the front-month premium
+  builds. A hypothesis acted on by decision. **Known limits:** the allowance rests on the
+  flatten completing. It cannot if the host sleeps, the venue is unreachable, no quote exists for
+  the contract or the limit order is not filled by 16:00; each is said on the cycle record
+  (`EXIT NOT FILLING`, `EXIT NOT SENT`) and no code can fill a sell after the bell. The report
+  day flattens from 15:30 like the day before (30 cycles, not 20: added at integration after the
+  builder and the verifier both named the margin). The allowance covers this ONE report
+  (`SAME_DAY_AUTHORISED_THROUGH` 22 Oct 2026, from his "Tue and Wed until 14:00 and Thu"): a
+  later report gets the full blackout until the operator renews it. Detail, trace and tests:
+  `docs/r17-same-day.md`.
+  *Long-term strategy, 2026-10-27 (LONG-TERM), paper account only:* the operator's words, as he
+  wrote them: "looks like the strategies which we're using is not working. Let's go for
+  long-term strategy where you can buy max, you can use per contract as $1,000 and we can have
+  2,000 dollars at place. So what you can do is you can buy maximum of $1,000 try to minimize
+  short term, go with the long term, something like 1 month, from 2 weeks to 1 month, or more,
+  whatever it is, and make sure that once you make profit of 10 or 20% profit from there, you can
+  sell it to make a profit. Again, you can buy puts, calls, whatever it is. So can you try all
+  the different things?" What is built: a third isolated proposer beside the opening drive and
+  MACD/RSI (`tbot.compute.long_term`, `tbot.risk.long_term_exits`), reusing the opening drive's
+  own `.direction` field for which side to buy -- UNPROVEN at this (multi-week) horizon; nothing
+  in this repository has ever been graded that far out, and a dedicated test (5-day momentum vs
+  the next 10-20 days, n=100-167, `docs/audit/research/long-term-signal-audit.md`) found a clean
+  null. A $1,000 per-contract cap and a $2,000 strategy capital envelope (`long_term_capital_
+  dollars`, `long_term_max_cost_per_contract`), 14-90 DTE contracts targeting 28 DTE
+  (`long_term_min_dte`/`long_term_target_dte`/`long_term_max_dte`), a 15% take-profit
+  (`long_term_take_profit_fraction`, the operator's 10-20%, default at the middle), its OWN exit
+  function -- never `should_exit`, whose overnight flatten is unconditional for every OTHER
+  strategy and stays that way -- and its OWN daily-fire cap (R20, `long_term_max_fires_per_day`
+  2), decoupled from R16's `max_trades_per_day` (which Friday-mode set to 1 for the other
+  proposers): a long-term fill does not consume, or get blocked by, the other proposers' one
+  trade a day, in either direction (an independent verifier's run found the "does not
+  consume" half false at the ENGINE level -- `Engine.trades_today`/`spent_today` counted a
+  long-term fill too, not just R16's own check -- fixed the same night, F1 28 Oct 2026:
+  `Engine._record_entry` excludes a long-term fill from both counters and `Engine._opened_on`
+  excludes an already-open long-term lot from the book-based half of the same count; proved at
+  `tests/test_long_term_did_not_consume_the_other_proposers_counters.py`). **The stop fraction
+  (`long_term_stop_fraction`) and the
+  45-calendar-day max-hold ceiling (`long_term_max_hold_days`) are the builder's own addition, not
+  the operator's literal instruction** -- he named no stop for this strategy; 45 days gives
+  genuine room past "a month" without an open-ended position (the stop fraction's own number is
+  covered below, after the capital-envelope rule). A
+  3-trading-day earnings/deliveries lead-time flatten (`long_term_event_flatten_lead_days`)
+  applies every cycle the lot is held, WITHOUT the same-day-close exemption R17-SAME-DAY gives
+  other proposers: a multi-week hold cannot promise to be flat the same day a risk is identified.
+  A fourth safeguard the operator's own $2,000 words named but the night's build left unread by
+  any rule, enforced the next night (B3, 28 Oct 2026, `tbot.risk.rules.r21_long_term_capital_
+  envelope`): a long-term candidate is refused when every CURRENTLY OPEN long-term lot's cost
+  basis, summed fresh for this candidate (`AccountState.long_term_open_cost`, `Engine.
+  _account_state`, never a count taken once per tick), plus the candidate's own cost would
+  exceed `long_term_capital_dollars` -- proved at `tests/test_long_term_capital_envelope.py`.
+  The stop fraction shipped at the builder's own first guess of 25% for one night; a dedicated
+  parameter sweep (27 Oct 2026, `docs/audit/research/long-term-parameter-sweep.md`, 1,800
+  cells) tested this dial against 25%/30%/15%/none and recommended **20%**
+  (`long_term_stop_fraction`) as the least-contaminated cell closest to the operator's own
+  stated preference ("stop loss for minus 20%... not 50%, but 20% or 25%", PROFIT-TURN,
+  13 Oct 2026) -- not because it is shown to profit, but because it rests on more evidence than
+  the first guess. Pinned exactly, not just bounded (10-50%), so a silent reversion to the
+  unreviewed first guess is caught (`tests/test_long_term_config.py`). **Not claimed: any
+  edge.** `docs/audit/research/long-term-strategy.md` Part A: on 21 real
+  sessions (one trending month, below the 30-session floor), every real (non-oracle) variant of
+  this rule lost money at both bid and mid pricing; credence 5% (3-10%); INSUFFICIENT, not a
+  finding. No real backtest of this strategy's multi-week option-hold economics is possible from
+  data on this machine (`docs/audit/research/long-term-data-availability.md`); it is measured
+  going forward from when it starts trading, never validated by replay. A hypothesis acted on by
+  decision, the same precedent as MACD/RSI (18 Oct) and Friday-mode (19 Oct): built and shipped
+  live on paper over a negative backtest. **Paper only, and enforced:** a prod profile, or any
+  real-money venue's credentials, runs `long_term_enabled` false whatever a row or a line says
+  (`LONG_TERM_PINNED`). Rollback needs no deploy and is four rows to **set**, not clear:
+  `long_term_enabled` false, `long_term_capital_dollars` 0, `long_term_max_cost_per_contract` 10
+  and `long_term_max_fires_per_day` 1 (`LONG_TERM_ROLLBACK`; `standing_rollback_rows` keeps them
+  through a bare `config_sync --apply`), then a restart. All eleven `long_term_*` keys are new,
+  so nothing needs clearing by name at deployment. Detail, files and tests: `docs/long-term.md`.
+  *Cap revert, 2026-10-27 (CAP-REVERT), supersedes FRIDAY-MODE's one-trade-a-day cap:* the
+  operator's own words, 27 Oct 2026, superseding his 19 Oct ask: "if you make $10 trades per
+  day, we'll make $120"; "try multiple different strategies at a time"; "Short term is
+  something where even if you get $10 or $15 profit, you can sell it right away... even if you
+  buy 10 contracts, you'll make $150." FRIDAY-MODE's whole-bot cap of one trade a day (19 Oct)
+  directly contradicted that, so three `DEFAULTS` move back to where they stood before it:
+  `max_trades_per_day` 1 to 15, `opening_drive_max_fires_per_day` 1 to 15 and
+  `macd_rsi_max_fires_per_day` 1 to 10 -- the pre-19-Oct cadence, exactly, moved together because
+  the 19 Oct coupling ("a fire cap above the day's trade cap is a number nothing can reach")
+  now runs in reverse. Every OTHER thing FRIDAY-MODE built stands, untouched: the $1,500
+  per-contract cap, the $1,500 daily budget, the 90-day expiry window, the scaled take-profit
+  (`quick_profit_fraction`) and the volatility-surface/rich-expiry fix. `PRE_FRIDAY` shrinks from
+  nine keys to six (these three are CURRENT again, not a value to roll back to), and the first
+  two rejoin the 13 Oct stale-row story (`tbot.risk.cost_gate.CAP_KEYS`/`PREVIOUS_CAPS`): a
+  settings row still holding FRIDAY-MODE's 1 is reported and named at boot for
+  `max_trades_per_day` and `opening_drive_max_fires_per_day`. `macd_rsi_max_fires_per_day` has no
+  such detection of its own -- the live bot never ran FRIDAY-MODE's code, so no settings row was
+  ever actually seeded at 1 for it, and none needs to be assumed stale. **Not pinned to a
+  different value on a prod profile, for two of the three:** `max_trades_per_day` and
+  `macd_rsi_max_fires_per_day` were never a paper-only override to begin with -- FRIDAY-MODE's
+  own prod reading of `max_trades_per_day` took "the lower number, 1, on prod too", never a pin
+  to the old 15 -- so both now read the SAME restored default, 15 and 10, on paper and on prod
+  alike (confirmed by an independent verifier's run at all six prod doors). Only
+  `opening_drive_max_fires_per_day` differs by profile, and not because of this revert:
+  `PROD_CEILINGS` has pinned a prod profile's drive to one fire a day since 13 Oct 2026, a
+  literal unrelated to and untouched by either FRIDAY-MODE or this revert, so prod's drive
+  stays at 1 while paper's goes back to 15. Rollback needs no deploy and is three rows to
+  **set**, not clear: `max_trades_per_day` 1, `opening_drive_max_fires_per_day` 1 and
+  `macd_rsi_max_fires_per_day` 1 (FRIDAY-MODE's own values), then a restart; the built-in
+  defaults ARE the revert, so a bare `config_sync --apply` leaves them
+  (`standing_rollback_rows`). **Deployment order:** a settings row seeded from the old default
+  outranks the new one, so the boot names every such row for the first two keys above; merge,
+  clear `max_trades_per_day`, `opening_drive_max_fires_per_day` and `macd_rsi_max_fires_per_day`
+  by name (`python -m tbot.storage.config_sync --apply max_trades_per_day
+  opening_drive_max_fires_per_day macd_rsi_max_fires_per_day`), then start. **Not claimed:** any
+  edge or profit; this restores the prior cadence, it is not a new strategy.
+  *Strategy space, 2026-11-03 (STRATEGY-SPACE), paper account only:* the operator's words, as he
+  wrote them (full verbatim transcript, times UTC: `docs/strategy-space.md` section 11): "all the
+  50 strategies which I called from internet. ... I want you to validate those end-to-end, make
+  no mistakes ... for each strategy, I want a box. Create a page called strategies ... depending
+  upon which strategy works you need to buy that particular strategies, and once you make money
+  sell it, then you again parallelly check on other strategies which all will be working ... rate
+  the best, and you again you buy one. This has to be done incrementally so that we make money
+  instead of fixing on one thing ... Our main goal is to make money ... safely merge, make sure
+  everything is up and running before the market opens." Then: "Don't ask me any questions. Your
+  main aim is to make all things running, have ... all the boxes, all the strategies, and I want
+  to have a strategy space and put everything into that. ... It has to show what are the possible
+  buys and depending upon it has to [auto] and buy one." ("OAuth" read in good faith as "auto",
+  speech to text.) What was built: a fourth proposer, `tbot.strategy_space`, porting the 18 real
+  signal rules out of quantjourney-bt's 50-file example gallery (an open-source *backtester's*
+  demo folder, not 50 live strategies -- the other 32 are order-type demos, cross-sectional
+  rotations this bot cannot run on one stock, or validation methods; full triage:
+  `docs/strategy-space.md` section 3) onto TSLA options, each side (call and its declared mirror
+  put) gated before it can buy: at least 30 out-of-sample trades, a Bonferroni-corrected lower
+  confidence bound above zero at z=2.77 (36 simultaneous hypotheses, 10% family-wise error), and
+  a fold-stability check (`strategy_space_bound_z`, `strategy_space_min_trades`,
+  `strategy_space_min_fold_fraction`). Every firing signal is shadow-tracked live, traded or not,
+  through the bot's own real `should_exit` ladder, so a strategy earns its way in or stays out on
+  evidence that keeps accumulating even while it is not bought. The selector buys at most one
+  strategy-space position at a time (`strategy_space_max_open_positions` 1,
+  `strategy_space_max_fires_per_day` 6) through the EXACT same cost gate, R16, R17, R21 and exit
+  ladder as every other proposer -- this is not a second path to trading, independently verified
+  by tracing `app.py`'s proposer loop and `engine.py`'s per-candidate rule evaluation, not taken
+  on the design doc's word. A read-only `GET /api/strategies` page (the "strategy space") shows
+  every one of the 50 source files as a box: its signal, its evidence, its live shadow result,
+  and what it would buy right now; covered by the existing dashboard write-endpoint guard test.
+  The quantjourney-bt library itself (Apache 2.0) is not a dependency; its signal formulas are
+  ported as small pure functions with attribution (`NOTICE`). **Paper only, and enforced:** a
+  prod profile, or any real-money venue's credentials, runs `strategy_space_enabled` false
+  whatever a row or a line says (`STRATEGY_SPACE_PINNED`, enforced in `enforce_profile` the same
+  way as `LONG_TERM_PINNED`/`MACD_RSI_PINNED`). On paper the default is `strategy_space_enabled`
+  true and `strategy_space_mode` "act" -- it places real paper orders the day a side clears the
+  gate, not shadow-only by default; set `strategy_space_mode` to `shadow` to keep every signal
+  read and tracked without ordering. **Not claimed: any edge.** This ports textbook signal logic
+  (SMA/RSI/MACD/Bollinger crosses, breakouts, momentum) onto short-dated options; this
+  repository's own prior research found random entries lose about $4.58 a trade and textbook
+  rules usually lose to costs here. The gate exists so a losing signal cannot buy its way in on a
+  lucky small sample, not because an edge was measured. The real backtest run against the
+  recorded history at merge time (`docs/strategy-space.md` section 14.2; 10,204 picks, 28 Sep -
+  2 Nov 2026) found 0 of 36 sides eligible -- 28 negative, 8 below the 30-trade floor -- so on day
+  one the strategy space is expected to buy nothing, and the boot log says so by name every
+  start. A decision acted on because the operator asked for it and said not to wait for
+  permission ("Whatever you think is good, you just do it ... don't ask me anything"), not a
+  finding. Built overnight by 6 file-disjoint groups (build -> adversarial review -> fix each,
+  mutation-tested), integrated, backtested read-only, one full suite (15,587 passed, 0 failed),
+  and an independent Opus-level safety verifier pass before merge -- full detail and the
+  per-group record: `docs/SESSION-STATUS-2026-11-03-STRATEGIES.md`. Rollback needs no deploy and
+  is two rows to **set**, not clear: `strategy_space_enabled` false and `strategy_space_mode`
+  "shadow" (or the `TBOT_*` lines), then a restart; the key is new, so nothing needs clearing by
+  name at deployment. Detail: `docs/strategy-space.md`.
+  *Strategy space removed, 2026-11-12:* the operator removed `strategy_space` entirely --
+  code, routes, dashboard UI, settings keys, and its entries in the shared learning pipelines
+  (tier_promotion/parameter_tuner/parameter_candidates/shadow_auto_promotion/promotion/
+  daily_review_inputs) -- after reviewing its real track record: as of this date it had only
+  ever closed 7 shadow trades total across all 36 signal-sides combined (net -$48), zero of the
+  36 sides had ever cleared the statistical bar to place a real order, and it was already
+  switched off in the live settings table (a prior rollback) at the time of removal.
+  `opening_drive`, `macd_rsi`, `long_term` and `signal_desk` are unaffected -- strategy_space
+  was wired in as one entry among several everywhere it touched shared code, never
+  special-cased logic the other four depended on. Files removed: the
+  `src/tbot/shadow_learning/strategy_space/` package (12 files), `src/tbot/web/
+  strategy_space_view.py`, its docs (`docs/strategy-space.md`, `docs/strategy-space-backtest.md`),
+  its dedicated tests, `scripts/strategy_space_backtest.py` (orphaned, found during
+  verification), and `StockAnalysisBarClient.daily_bars`/`DailyBar` in `tbot.data.bars` (a
+  read-only accessor built only for this feature's own daily signals, confirmed by its own
+  docstring, found dead by the CAP-9 guard). `tbot.storage.shadow:record_resolved_shadow_prediction`
+  lost its only caller the same way but is kept, not deleted -- it is a generic bridge utility,
+  not strategy_space-specific by design, baselined in `scripts/dead_symbols_baseline.txt` for
+  reuse by a future strategy with the same shape. The historical entry above (3 Nov 2026) is
+  left in place as the record of what was built and why, per this repo's own convention of not
+  silently erasing history. Full detail, the real track record, and the night's complete
+  checklist: `docs/LAYER-CLEANUP-PLAN-2026-11-12.md`.
+  *Long-term fire cap widened, 2026-11-05 (LONG-TERM-FIRES-10), paper account only:* the
+  operator, after watching the long-term strategy's 3rd and 4th real trades both win today (TSLA
+  11/20 $350 put +$199.86, TSLA 11/20 $357.50 put +$124.86, both long_term_target exits) and then
+  being told its daily fire cap (`long_term_max_fires_per_day`, R20) had closed it out for the
+  rest of the session, asked (his words, 5 Nov 2026): "Oh, why don't you do it at 10? Why don't
+  you increase it to 10?" The number he was hitting was never a settings row sitting below a
+  wider ceiling -- it WAS the ceiling: bounded 1-5 in both doors
+  (`tbot.storage.config_table.BOUNDS`, `tbot.compute.long_term._FIRES_BOUND`) since LONG-TERM
+  shipped on 27 Oct 2026, deliberately lower than `macd_rsi_max_fires_per_day` and
+  `opening_drive_max_fires_per_day` (1-15 each) because long-term was the newest, least-tested
+  strategy here. Both doors' bound, and the shipped paper default, now read 1-10 / 10.
+  **Not claimed: any edge.** The strategy's entire real record is still 4 trades (net +$299.48
+  after today, against -$25.24 from its first 2 on 4 Nov); CLAUDE.md section 5's 30-trade floor
+  is nowhere close, and two wins change nothing about that -- this raises how often the strategy
+  may be wrong exactly as much as how often it may be right. R21's own $2,000 capital envelope
+  and the live R2/R15/R7 checks are unchanged and still apply to every fill, up to 10 a day.
+  **Paper only, and enforced:** `LONG_TERM_PINNED` already runs a prod profile, or any
+  real-money venue's credentials, with `long_term_enabled` false, so this cap is moot there
+  regardless. Rollback needs no deploy and is one row to **set**, not clear:
+  `long_term_max_fires_per_day` 1 (`LONG_TERM_ROLLBACK`, unchanged by this edit), then a restart;
+  reverting the ceiling itself back to 5 needs a code change, not a settings row. Files:
+  `src/tbot/compute/long_term.py`, `src/tbot/storage/config_table.py`, `src/tbot/config.py`.
+  Tests: `tests/test_long_term_config.py`, `tests/test_long_term_compute.py`.
+  *Give-back shadow, 2026-11-10 (LONG-TERM-GIVEBACK-SHADOW), paper account only:* the operator's
+  own words, repeated across several nights: "I did not able to identify the reversals and
+  everything... need to fix that." `long_term`'s real exit function
+  (`tbot.risk.long_term_exits.decide`) has only the flat +15% target / -20% stop -- no profit-
+  protection rung at all. Confirmed live: two real calls on 9 Nov 2026 peaked at +$40/+$35 then
+  closed the session at -$110/-$100 with nothing selling them, a real $255 swing. **What was
+  actually wrong was not a missing indicator.** `tbot.risk.exit_arms.giveback_step` -- the
+  PROFIT-TURN give-back rung already live for `opening_drive`/`macd_rsi`/`strategy_space` -- has
+  no strategy check and was already being computed every cycle for `long_term`'s own lots too;
+  the reading was simply thrown away, because `long_term_exits.decide` never read it. What
+  changes: the already-computed reading is now captured
+  (`tbot.learning.long_term_giveback_shadow`, a new `long_term_giveback_shadow` table) and
+  persisted as evidence, shadow-only -- **never applied, never fed back into the real exit
+  decision.** The same restart-eligibility gap this rung's `ArmState` already has for every
+  other strategy applies here too: a lot opened before this process started cannot be measured
+  until it closes and reopens. **Not claimed: any edge.** Only 5-8 real `long_term` trades exist
+  ever, far below the 30-trade floor, and a give-back rule reacts to single-day noise, which may
+  sit in tension with this strategy's own "2 weeks to a month" design intent -- this ships to
+  collect evidence, not because one is expected. **Paper only, and enforced:** `giveback_enabled`
+  is already a paper-only, position-generic switch (PROFIT-TURN); nothing here changes its own
+  pin. Rollback needs no deploy: there is nothing live to roll back, since this module cannot
+  write anything but its own evidence table (`tests/
+  test_long_term_giveback_shadow_cannot_reach_the_live_desk.py`). Files:
+  `src/tbot/learning/long_term_giveback_shadow.py`, `src/tbot/storage/schema.sql` (new table),
+  `src/tbot/engine.py` (`_long_term_giveback_shadow`, `long_term_giveback_shadow()`),
+  `src/tbot/app.py` (`_record_long_term_giveback_shadow`). Tests: `tests/
+  test_long_term_giveback_shadow.py`, `tests/test_long_term_giveback_shadow_app_wiring.py`,
+  `tests/test_long_term_giveback_shadow_cannot_reach_the_live_desk.py`,
+  `tests/test_engine_long_term_exit_snapshot.py` (extended).
+  *Trend/reversal shadow, both sides, 2026-11-11 (LONG-TERM-TREND-SHADOW), paper account only:*
+  the operator's own words, 11 Nov 2026: "once the market goes up, this is the second one, when
+  the market goes up, you are still losses, and market goes up, you have to sell it, understand
+  this reversing, then sell it, and you can buy in the bottom right. What do you do about it?",
+  and, asked to have this researched before anything was built: "can you understand this
+  research on this and fix these?" Research found the mechanism the operator is describing
+  already exists -- `tbot.risk.exits.donchian_trend_verdict` ("TR-DON(N)") reads TSLA's own
+  closed 1-minute bars and calls a reversal on a new N-bar channel break -- but it is wired only
+  into the shared exit ladder (`opening_drive`/`macd_rsi`/`strategy_space`), never `long_term`,
+  and even there it fires **profit-only**, deliberately, after a measured loss-side record of 0
+  wins in 6 stops on a DIFFERENT, ~1-hour-hold strategy (`docs/audit/DESIGN-exits-v2.md` F10) --
+  a plan to shadow-test the loss side and "revisit at 30 rows" was written in that same design
+  doc and never executed (`exit_shadow` holds real rows for 8 other shadow arms and zero for any
+  trend/loss-cut rule). That old evidence does not transfer to `long_term` either way -- F10 was
+  measured on a ~1-hour hold, and `long_term` rides 2 weeks to a month -- so this collects fresh,
+  `long_term`-specific evidence, **on both the profit and the loss side**, reusing
+  `donchian_trend_verdict` exactly as written: a new `long_term_trend_shadow` table
+  (`tbot.learning.long_term_trend_shadow`), fed by the SAME verdict `Engine._trend_verdict`
+  already computes every cycle for `long_term`'s own lots (no strategy check once `trend_mode`
+  is on), captured and persisted as evidence only -- **never applied, never fed back into the
+  real exit decision**, mirroring LONG-TERM-GIVEBACK-SHADOW's own pattern exactly. The
+  motivating case: TSLA 395C and TSLA 400C both closed via the plain -20% stop on 10 Nov 2026
+  (net -$195.13 and -$165.13) with no reversal-aware rule in play on either side. **Explicitly
+  separate and NOT built here: an automatic rebuy after a reversal-sell.** The research brief
+  found this specific idea -- sell near the top, buy at the bottom -- already tested at scale
+  (`docs/audit/research/overnight-and-reversal.md`, 3 Oct 2026, 2,002 real TSLA sessions): even
+  a perfect oracle that always sells the exact top and buys the exact bottom earns about what a
+  random path offers by chance. Scoped out on that evidence and stated to the operator, who did
+  not ask for it to be added back in; it needs its own, separate, explicit ask with a new reason
+  to revisit that finding, not just that a lot is down today. **One genuine advantage over its
+  sibling's restart gap:** `donchian_trend_verdict` needs only bar history since `opened_at`, not
+  a running high-water mark this process itself must have observed first, so a restart does not
+  blind this mechanism the way it blinds the give-back shadow (`tests/
+  test_engine_long_term_exit_snapshot.py::test_a_lot_opened_before_process_started_at_still_produces_a_real_trend_verdict`).
+  **Not claimed: any edge.** F10's negative loss-side record, and the 3 Oct oracle-level null
+  result on the "buy the bottom" half, are both real, measured reasons for caution, not
+  overridden here -- this ships to find out for `long_term` specifically, on a sample that does
+  not yet exist, not because either prior result is expected to flip. **Paper only, and
+  enforced:** `exit_trend_mode` is already a paper-only key on a prod profile (unchanged by this
+  build); nothing here changes its own pin, and this module cannot write anything but its own
+  evidence table (`tests/test_long_term_trend_shadow_cannot_reach_the_live_desk.py`). Rollback
+  needs no deploy: nothing live to roll back. Files: `src/tbot/learning/long_term_trend_shadow.py`,
+  `src/tbot/storage/schema.sql` (new table), `src/tbot/engine.py` (`_long_term_trend_shadow`,
+  `long_term_trend_shadow()`), `src/tbot/app.py` (`_record_long_term_trend_shadow`). Tests:
+  `tests/test_long_term_trend_shadow.py`, `tests/test_long_term_trend_shadow_app_wiring.py`,
+  `tests/test_long_term_trend_shadow_cannot_reach_the_live_desk.py`,
+  `tests/test_engine_long_term_exit_snapshot.py` (extended).
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders
   through on a budget with room for fewer.
@@ -243,6 +758,237 @@ request conflicts with one, say so before building.
   most common way a backtest invents an edge.
 - **Data provenance travels with every result** and tiers are never blended.
   Modelled prices must never be quoted as recorded ones.
+- **Per-strategy parameter tuning -- propose, never apply (TRADE-LEARNING-LOOP,
+  7 Nov 2026, paper account only).** The operator's own words, across several
+  turns: "can you look for these strategies and how we can integrate learning
+  loop for this as well... everything has to be a different learning loop for
+  each and everything... it has to improve itself." What existed before this:
+  the only live automatic learning (`tbot.learning.calibration.calibrate`) is
+  global -- news-source reliability, confidence-band floors, event-class
+  direction -- never a strategy's own rules; confirmed by grep, zero references
+  to it anywhere in Strategy Lab. `tbot.learning.parameter_tuner` is the first
+  mechanism that reads a strategy's own resolved, independent, point-in-time-
+  gated outcomes and proposes a bounded nudge to exactly one of its own
+  pre-approved settings (`TUNABLE_KEYS`) -- never applies it. **The floor is
+  20, not the 30 used everywhere else in this file to PROMOTE a result --
+  an explicit operator choice**, after he pushed back on 30 feeling too slow
+  and asked why not 10: the real answer is noise, not a rule for its own sake.
+  At 10 independent trades a true coin-flip strategy's observed win rate can
+  land anywhere across roughly a 31-point band purely by luck; at 20 that band
+  is about 22 points; at 30 about 18. 10 is genuinely too noisy to act on; 20
+  is a real improvement over 10 while still faster than 30. So 20 is the floor
+  to *propose* a nudge here (shadow-tested only, never live); 30 stays the
+  floor to actually *promote* one, enforced downstream -- the Strategy Lab
+  verdict a spawned book earns, or a human's own judgement where no Lab
+  equivalent exists yet. **What this does NOT do yet, stated plainly rather
+  than faked:** `propose_nudge` honestly returns "insufficient -- no
+  measured-target method" for every whitelisted key today, because computing
+  a real target needs data this repository does not record. The entry-side
+  knobs (`macd_rsi_rsi_low`/`_high`, `macd_rsi_adx_flat`,
+  `opening_drive_move_threshold`, `strategy_space_bound_z`) would need the raw
+  feature reading at the moment each trade fired -- only a derived
+  `confidence` scalar is stored, never the actual RSI/ADX/move value. The
+  exit-side fraction knobs (`long_term_stop_fraction`,
+  `long_term_take_profit_fraction`) have a subtler problem: a LOSS row's
+  realised P&L is already shaped by the CURRENT stop fraction (that is what
+  cut it there), so averaging it back mostly measures the existing setting at
+  itself, not a better one -- a real answer needs the position's own maximum
+  favourable/adverse excursion along its hold, which is not stored either.
+  Shipping real, tested infrastructure that produces nothing actionable yet,
+  because what it needs is not ready, is the same honest pattern
+  `model_proposed_books` already established (zero live proposals, no sidecar
+  credential) -- `register_measured_target` is how a real method gets added
+  later, per key, once its data exists. **What IS live today:** the floor
+  gate, the bounds check (reusing `tbot.storage.config_table.BOUNDS`, never a
+  new, un-reviewed range), a dead zone (2% of a key's own range), the
+  isolate-never-apply `strategy_parameter_proposal` table, and a demotion
+  verdict (`demotion_verdict`) for every live shadow strategy, reusing
+  `tbot.research.strategy.eliminate` -- the exact verdict Strategy Lab's own
+  books already earn -- purely informational for a shadow-tier strategy.
+  Read at `GET /api/parameter_proposals`, a new read-only dashboard panel.
+  **Not yet built** (later phases; full research and the phased build order:
+  `docs/SESSION-STATUS-2026-11-06.md`, since `docs/audit/research` is
+  local-only): a scheduled caller that actually invokes
+  `propose_nudge`/`record_proposal` (so the proposals list stays honestly
+  empty until then, not a bug); Jev as a second, non-blocking opinion on a
+  computed nudge, never the source of the number; and `long_term`/Paper
+  Trading, deliberately last, since there is no isolated shadow sandbox for it
+  yet -- a mistake there would touch real (paper) order flow. **Paper only,
+  and enforced by construction:** nothing in this module writes a settings
+  row or imports any part of the real/paper order path
+  (`tests/test_parameter_tuner_cannot_reach_the_live_desk.py`, mirroring
+  `test_model_proposed_books_cannot_reach_the_live_desk.py`'s own pattern); a
+  proposal is a reviewable row, nothing more. Rollback needs no deploy: there
+  is nothing live to roll back, since nothing here can change a live setting
+  on its own yet. Files: `src/tbot/learning/parameter_tuner.py` (new),
+  `src/tbot/storage/schema.sql` (new table), `src/tbot/learning/
+  tier_promotion.py` (`strategy_outcomes_since_version`, new public wrapper
+  around the existing private `_graded_rows`), `src/tbot/web/api.py`
+  (`GET /api/parameter_proposals`), `src/tbot/web/static/index.html` (the
+  panel). Tests: `tests/test_parameter_tuner.py`,
+  `tests/test_parameter_tuner_cannot_reach_the_live_desk.py`,
+  `tests/test_parameter_proposals_endpoint.py`.
+- **Shadow auto-promotion -- the ONE mechanism that may write a live settings row with no
+  human approval step (SHADOW-AUTO-PROMOTE, 9 Nov 2026, paper account only).** The
+  operator's own words, asked whether shadow auto-promotion (the "Approved plan" Phase 3
+  in `docs/SESSION-STATUS-2026-11-06.md`, designed 7-8 Nov but not started) should wait for
+  its originally-designed 20-trade floor or react faster: "we can do the end of the day for
+  shadow for now. So whatever trade it has done, you can do it so that it can improve on
+  it. Don't wait on 20-30 trades for now." Offered a structured choice between "no floor at
+  all," "a low floor like 5," and "keep the original 20," he chose **"Low floor, e.g. 5
+  trades."** Scope confirmed explicitly: shadow only, end-of-day cadence (never real-time,
+  never per-trade), and Paper Trading's own promotion (`long_term`, which places real paper
+  orders) stays a human pop-up regardless of trade count -- a separate, not-yet-built
+  backlog item this mechanism never touches.
+
+  **What changes.** Once a trading day, after that day's shadow/learning pipeline has
+  already run (`tbot.learning.parameter_tuner`'s nightly proposal pass, called first in the
+  same cycle), `tbot.learning.shadow_auto_promotion` looks at every currently
+  `status='proposed'` row for `opening_drive`/`macd_rsi`/`strategy_space` -- never
+  `long_term` -- and, when that EXACT proposed value has been tested as a candidate
+  (`tbot.learning.parameter_candidates`'s own live, every-cycle counterfactual test) and
+  cleared **5 independent trades** with a genuinely positive verdict, it writes the new
+  value to the real settings table through the SAME validated, one-transaction,
+  read-back-and-verified path `python -m tbot.storage.config_sync --set` itself uses
+  (`tbot.storage.config_sync.apply_tuned_row`, new -- never a second, divergent write
+  path), bumps the strategy's own parameter version (the A4 fix, 8 Nov 2026, every human
+  promotion through `--set` already gets, so this cannot reintroduce "promoting a tuned
+  parameter never reset the learning window"), and logs the change loudly: a `log.warning`
+  line naming the strategy, the key, the old and new values and the trade count, plus a
+  permanent row in `strategy_parameter_auto_promotion`, read by
+  `GET /api/shadow_auto_promotions` and a new dashboard panel of the same name. "Genuinely
+  positive" is not a new statistic invented for this: it is the EXACT `independent_rows` ->
+  `compute_metrics` -> `eliminate` pipeline `tier_promotion.demotion_verdict` and
+  `parameter_candidates.candidate_verdict` already use for "is this a clear loser, or not
+  enough evidence yet," called at `min_sample=5` instead of their own 30
+  (`candidate_auto_promotion_verdict`, re-implemented rather than imported from
+  `parameter_candidates` -- see below).
+
+  **The floor is 5, not the 20 `parameter_tuner` uses to propose a nudge be tested at all,
+  and not the 30 used everywhere else in this file to promote a result.** A dated, explicit
+  operator decision, stated plainly rather than dressed up as a finding: 5 independent
+  trades is genuinely noisy evidence (this file's own TRADE-LEARNING-LOOP entry computes
+  roughly a 22-point noise band at 20 trades for a true coin-flip strategy, and about 31
+  points at 10 -- 5 is noisier still). **Not claimed: any edge, or that 5 trades is enough
+  to trust a change.** It is the operator's own choice, made once, dated, and reversible by
+  one settings row.
+
+  **Why this is a SECOND module, not a call into `parameter_candidates.candidate_verdict`
+  at a lower floor.** `tbot.learning.parameter_candidates` imports `tbot.compute.long_term`
+  directly, at module level, to build `long_term`'s own counterfactual candidate fire -- so
+  importing that module for ANY reason pulls `tbot.compute.long_term` into this mechanism's
+  transitive import closure, which is exactly the property a module that can write a live
+  settings row must never have. `tbot.learning.shadow_auto_promotion` instead reads
+  `strategy_parameter_candidate` with the identical query and re-runs the identical grading
+  primitives (`tbot.learning.shadow.independent_rows`, `tbot.research.metrics.
+  compute_metrics`, `tbot.research.strategy.eliminate`) `candidate_verdict` itself is built
+  from, confirmed clean of `tbot.compute.long_term` by walking the transitive import graph.
+
+  **The `long_term` exclusion, three ways, none alone.** (1) `SHADOW_STRATEGIES` is
+  `frozenset(tier_promotion.TUNABLE_KEYS) - {"long_term"}` -- the literal string, never an
+  import from `tbot.compute.long_term` -- so the evaluation loop never once considers it.
+  (2) A runtime `AssertionError` immediately before any settings write, checking the exact
+  strategy name, so a future edit that widened the loop by mistake fails loudly. (3) This
+  module's own source -- not just its claim about itself -- never imports anything under
+  `tbot.compute.long_term`, `tbot.risk.long_term_exits`, `tbot.storage.long_term_log` or
+  `tbot.web.long_term_view`, directly or transitively, checked by an AST import-closure walk
+  (`tests/test_shadow_auto_promotion_cannot_reach_long_term.py`), the same pattern
+  `tests/test_parameter_tuner_cannot_reach_the_live_desk.py` already uses, run in the
+  opposite direction (this file asks "does the new module reach `long_term`," not "does
+  anything reach the new module").
+
+  **Two more safety checks, beyond the floor and the verdict.** A proposal's own
+  `current_value` (what the live setting read when the nudge was computed) must still match
+  what the live config reads for that key right now -- a mismatch means something, very
+  possibly a human, has already changed the key since, and auto-applying over that would
+  silently clobber an unrelated change, so it is refused and stated instead, never applied
+  anyway. And the exact same `(strategy, key, new_value)` is never auto-applied twice
+  (`strategy_parameter_auto_promotion`'s own unique index is the structural backstop; the
+  function itself checks first).
+
+  **Paper only, and enforced.** `shadow_auto_promotion_enabled` (default `True` on paper) is
+  pinned `False` on a prod profile, or on any real-money venue's credentials, by
+  `SHADOW_AUTO_PROMOTION_PINNED`, applied in `enforce_profile` the same way
+  `LONG_TERM_PINNED` already is, and checked again, defensively, inside the module's own
+  `maybe_run_nightly` gate. Rollback needs no deploy and is one row to **set**, not clear:
+  `shadow_auto_promotion_enabled` false (or `TBOT_SHADOW_AUTO_PROMOTION_ENABLED=false`), then
+  a restart; `standing_rollback_rows` keeps it through a bare `config_sync --apply`. The key
+  is new, so no stale settings row from an old default can outrank it. Turning the switch
+  off stops FUTURE automatic writes only -- it is not itself an undo of a row this mechanism
+  already wrote; that value stands until a human changes it again, the same "the switch is
+  the off switch, not a time machine" property every other override here already has.
+
+  Files: `src/tbot/learning/shadow_auto_promotion.py` (new); `src/tbot/storage/
+  config_sync.py` (`apply_tuned_row`/`AppliedRow`, new); `src/tbot/storage/schema.sql`
+  (`strategy_parameter_auto_promotion`, new table); `src/tbot/config.py`
+  (`shadow_auto_promotion_enabled`, `SHADOW_AUTO_PROMOTION_PINNED`,
+  `SHADOW_AUTO_PROMOTION_ROLLBACK`); `src/tbot/app.py` (the nightly wiring, right after
+  `_run_parameter_tuner_nightly`, and the settings-write closure built in `build()`);
+  `src/tbot/web/api.py` (`GET /api/shadow_auto_promotions`); `src/tbot/web/static/
+  index.html` (the panel). Tests: `tests/test_shadow_auto_promotion.py`,
+  `tests/test_shadow_auto_promotion_cannot_reach_long_term.py`,
+  `tests/test_config_sync_apply_tuned_row.py`, `tests/test_shadow_auto_promotions_endpoint.py`.
+- **opening_drive earn-back readiness, visible but never self-applying (DRIVE-EARN-BACK,
+  11 Nov 2026), paper account only.** The operator's own words, this session: "What I did or
+  what I declared .md files for the question number one, and just make this happen" -- give
+  `opening_drive` (locked out of real trading since 29 Oct 2026, 32% win rate) a real path to
+  earn its way back, using whatever this codebase has already declared for this shape of
+  decision, never a new, one-off scheme.
+
+  **The deadlock, found by research, confirmed live.** `opening_drive`'s real-trading gate
+  (`Application._opening_drive_intents`) computes `earned_confidence` fresh every cycle from
+  `path_performance[OPENING_DRIVE]` -- there is no separate "locked" flag to flip; if fresh
+  evidence reached it, the strategy would already re-earn its own confidence automatically,
+  by design. The catch: `path_performance` is built by `tbot.learning.calibration.calibrate`
+  from `reflections` -- REAL resolved trades only. While `opening_drive` places zero real
+  orders, that record is frozen at its 29-Oct state forever. A genuine deadlock, not a missing
+  feature, and not fixed by this entry alone (see below).
+
+  **What is already declared for exactly this question, reused as-is.**
+  `tbot.learning.tier_promotion.compute_eligibility` -- built for "is a strategy's shadow
+  record good enough to trust", reading `shadow_prediction` (the table `opening_drive` can
+  still produce evidence into while locked out of real trading, per the OPENING-DRIVE-SHADOW-
+  GAP fix, 9 Nov 2026) -- already carries the bar this repository uses everywhere else to
+  trust a result (30 trades, 5 trading days, 80% win rate, avg P&L >= $0) and had zero live
+  callers before this. No new statistic, no new floor invented here.
+
+  **What this ships.** `tbot.learning.drive_earn_back.maybe_run_nightly`: once a trading day,
+  after the close, computes and returns `opening_drive`'s real `EligibilitySnapshot` via
+  `compute_eligibility` -- the same once-a-day gate idiom every sibling nightly caller already
+  uses, its own state file. `Application._run_drive_earn_back_nightly` logs the result loudly
+  (an ELIGIBLE verdict is a `log.warning`, not a quiet info line) and serves it read-only at
+  `GET /api/drive_earn_back` and a dashboard panel (CLAUDE.md section 7: the dashboard stays
+  read-only -- no button here, and there will not be one). This module writes NOTHING to the
+  real ledger: no settings row, no order, not even its own evidence table -- only the small
+  once-a-day state marker every sibling nightly gate already writes.
+
+  **The one and only way real trading actually resumes**: a new settings key,
+  `opening_drive_earn_back_override` (default `False`), checked in exactly one place --
+  `_opening_drive_intents`'s own confidence gate, as `confidence < act_threshold and not
+  earn_back_override` -- so a low `earned_confidence` is bypassed if, and only if, the
+  operator has set this key by hand, after reading the readiness snapshot, via `python -m
+  tbot.storage.config_sync --set opening_drive_earn_back_override true`. Never written by
+  `drive_earn_back`, never written by any nightly job, never a dashboard control. This closes
+  the "open gap" the research brief flagged: a confirmed-eligible verdict previously had no
+  wire to actually unblock the real gate at all.
+
+  **Not claimed: that 30 fresh trades proves anything, or that the 80%-win bar is the right
+  one for re-admitting a strategy to real trading rather than just trusting a shadow
+  result.** It is the same bar this repository already uses everywhere else, reused rather
+  than invented, chosen over a lower one specifically because resuming real order flow is a
+  bigger step than a shadow strategy's own settings tweak (`SHADOW_AUTO_PROMOTION`'s 5-trade
+  bar). **Paper only, and enforced:** a prod profile, or any real-money venue's credentials,
+  runs `opening_drive_earn_back_override` at `False` whatever a row or a line says
+  (`OPENING_DRIVE_EARN_BACK_PINNED`). The key is new, so no stale settings row seeded from an
+  old default can outrank it. Rollback needs no deploy and is one row to **set**, not clear:
+  `opening_drive_earn_back_override` false (it already is, by default), then a restart.
+  Files: `src/tbot/learning/drive_earn_back.py` (new), `src/tbot/config.py`
+  (`opening_drive_earn_back_override`, `OPENING_DRIVE_EARN_BACK_PINNED`), `src/tbot/app.py`
+  (`_run_drive_earn_back_nightly`, and the one-line gate bypass in `_opening_drive_intents`),
+  `src/tbot/web/api.py` (`GET /api/drive_earn_back`), `src/tbot/web/static/index.html` (the
+  panel). Tests: `tests/test_drive_earn_back.py`, `tests/test_drive_earn_back_app_wiring.py`,
+  `tests/test_drive_earn_back_cannot_reach_the_live_desk.py`,
+  `tests/test_drive_earn_back_endpoint.py`, `tests/test_opening_drive_earn_back_override_gate.py`.
 
 ## 6. Failure and resilience
 
@@ -285,6 +1031,12 @@ request conflicts with one, say so before building.
 
 ## Working practice
 
+- **Multi-step work gets a live tracking table, pinged every 5 minutes.** When a task has
+  more than one real step — a build, a multi-part fix, anything with sequencing or an ETA —
+  track it as a categorized table (task, status, ETA) at the top of a dated plan or status
+  doc, update it as state actually changes, and give the operator a status ping roughly
+  every 5 minutes while work is in progress. This is the standing format, not a one-off: the
+  pattern proven across the 13 Nov overnight build and the LLM-console fix the same day.
 - Tests first, and every bug gets a regression test named after the mistake.
 - Run the code against live data before believing it works. Five real bugs in
   this repository were invisible to review and obvious on the first live run.

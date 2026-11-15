@@ -2,7 +2,7 @@
 
 Each test is named after the way it goes wrong and was mutation-proven (the list of mutants is in
 ``docs/macd-rsi-pages.md``). The core is a local fake (``macd_rsi_watch_support.FakeCore``) with
-the names the real ``tbot.compute.macd_rsi`` exports.
+the names the real ``tbot.shadow_learning.compute.macd_rsi`` exports.
 """
 from __future__ import annotations
 
@@ -23,9 +23,9 @@ from macd_rsi_watch_support import (
     minutes,
 )
 
-from tbot.compute import macd_rsi_watch as mw
 from tbot.data.watch_bars import RequestGate
-from tbot.research.macd_rsi_watcher import MacdRsiWatcher, watcher_allowed
+from tbot.shadow_learning.compute import macd_rsi_watch as mw
+from tbot.shadow_learning.research.macd_rsi_watcher import MacdRsiWatcher, watcher_allowed
 from tbot.storage.watch_log import WatchLog
 
 SRC = Path(__file__).resolve().parents[1] / "src"
@@ -533,16 +533,16 @@ def test_a_shadow_trade_sent_an_order():
     pre-market probe is held to."""
     from test_probe_webull_premarket import order_capability_findings, tbot_closure
 
-    for module in ("research/macd_rsi_watcher.py", "compute/macd_rsi_watch.py",
+    for module in ("shadow_learning/research/macd_rsi_watcher.py", "shadow_learning/compute/macd_rsi_watch.py",
                    "data/watch_bars.py", "storage/watch_log.py", "web/macd_rsi_watch_view.py"):
         path = SRC / "tbot" / module
         assert order_capability_findings(path, SRC) == [], module
-    closure = tbot_closure(SRC / "tbot" / "research" / "macd_rsi_watcher.py", SRC)
+    closure = tbot_closure(SRC / "tbot" / "shadow_learning" / "research" / "macd_rsi_watcher.py", SRC)
     assert "tbot.data.watch_bars" in closure and "tbot.data.webull_bars" in closure
     assert len(closure) >= 10
     # and, as `test_exactly_one_place_in_the_live_path_reads_this_module` demands, only the
     # application reads the quotes module: no file of the watcher spells its name
-    for module in ("research/macd_rsi_watcher.py", "compute/macd_rsi_watch.py",
+    for module in ("shadow_learning/research/macd_rsi_watcher.py", "shadow_learning/compute/macd_rsi_watch.py",
                    "data/watch_bars.py", "storage/watch_log.py", "web/macd_rsi_watch_view.py"):
         assert "webull_quotes" not in (SRC / "tbot" / module).read_text(), module
 

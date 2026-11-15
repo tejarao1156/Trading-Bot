@@ -18,6 +18,7 @@ from tbot.config import load_config
 from tbot.llm.jev_board import write_board
 from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.risk.portfolio import Portfolio
+from tests.legacy_real_tier import LEGACY_REAL_TIER
 from tests.test_risk_rules import quote
 
 DAY = OPEN.date()
@@ -49,7 +50,10 @@ def board(tmp_path, word: str, *, ordinal: int = 1, minutes_ago: float = 3.0) ->
 
 
 def config(tmp_path, **over) -> dict:
-    return {**load_config(env={}), "data_dir": str(tmp_path), **over}
+    # LEGACY_REAL_TIER (TIER-PROMOTION, 5 Nov 2026): these tests are about R19 stopping an
+    # entry through the real engine, which needs the entry to be in the "act" tier in the
+    # first place; opening_drive and signal_desk's sub-signals default to "shadow" now.
+    return {**load_config(env={}), **LEGACY_REAL_TIER, "data_dir": str(tmp_path), **over}
 
 
 def test_a_model_word_could_not_stop_an_entry_through_the_engine(ladder, snapshot, tmp_path):

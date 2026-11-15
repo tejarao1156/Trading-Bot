@@ -286,8 +286,14 @@ def test_the_dashboard_cannot_place_an_order(app):
 
     client = TestClient(create_app(app.dashboard))
     routes = create_app(app.dashboard).routes
+    pinned_write_paths = {"/api/long_term/council_proposals/{key}/apply",
+                           "/api/long_term/council_proposals/{key}/dismiss",
+                           "/api/manual_close/{occ_symbol}/request"}
     for r in routes:
         methods = getattr(r, "methods", set()) or set()
+        if r.path in pinned_write_paths:
+            assert methods - {"GET", "HEAD", "OPTIONS"} == {"POST"}, f"{r.path} accepts {methods}"
+            continue
         assert methods <= {"GET", "HEAD", "OPTIONS"}, f"{r.path} accepts {methods}"
     assert client.post("/api/status").status_code in (404, 405)
 

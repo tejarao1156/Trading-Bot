@@ -6,7 +6,12 @@ import sqlite3
 import pytest
 
 from tbot.market_calendar import ET
-from tbot.storage.roundtrips import load_round_trips, pnl_summary
+from tbot.storage.roundtrips import (
+    RoundTrip,
+    load_round_trips,
+    pnl_summary,
+    strategy_window_counts,
+)
 
 
 def _db():
@@ -251,3 +256,75 @@ def test_the_summary_states_the_sample_floor_beside_the_win_rate():
     assert s["sample_floor"] == 30
     assert s["all_time"]["win_rate"] == 1.0
     assert s["all_time"]["trades"] == 1
+
+
+# ------------------------------- strategy_window_counts (STRATEGIES-PAGE-SUMMARY, 13 Nov 2026)
+
+def _rt(*, won, closed_at) -> RoundTrip:
+    """A minimal round trip, won or lost by construction, closed at `closed_at`.
+    Only `closed_on`/`won` are read by `strategy_window_counts`, so every other
+    field is a placeholder."""
+    entry, exit_ = (1.00, 2.00) if won else (2.00, 1.00)
+    return RoundTrip(
+        occ_symbol="TSLA260918C00385000", quantity=1,
+        entry_price=entry, exit_price=exit_, entry_fees=0.0, exit_fees=0.0,
+        opened_at=closed_at - dt.timedelta(hours=1), closed_at=closed_at)
+
+
+def test_strategy_window_counts_splits_today_this_week_and_all_time():
+    """Today, this week (Monday on) and all time, each the market's own date
+    (CLAUDE.md section 1: never UTC) -- the exact windows `pnl_summary` uses."""
+    now = dt.datetime(2026, 11, 11, 15, 0, tzinfo=ET)        # a Wednesday
+    monday = dt.datetime(2026, 11, 9, 10, 0, tzinfo=ET)      # this week, not today
+    last_week = dt.datetime(2026, 11, 2, 10, 0, tzinfo=ET)   # outside this week
+    rows = [
+        _rt(won=True, closed_at=now),                 # today, win
+        _rt(won=False, closed_at=now),                # today, loss
+        _rt(won=True, closed_at=monday),               # this week, win
+        _rt(won=False, closed_at=last_week),           # all-time only, loss
+    ]
+    counts = strategy_window_counts(
+        rows, now=now, closed_on=lambda t: t.closed_on, won=lambda t: t.won)
+    assert counts["today"] == {"trades": 2, "wins": 1, "losses": 1}
+    assert counts["week"] == {"trades": 3, "wins": 2, "losses": 1}
+    assert counts["all_time"] == {"trades": 4, "wins": 2, "losses": 2}
+
+
+def test_strategy_window_counts_all_time_applies_no_date_filter():
+    """A genuinely separate count from the 30-day slice a strategy's own box
+    serves under a similar name -- a trade from 60 days ago still counts here,
+    where it would already have fallen out of that window."""
+    now = dt.datetime(2026, 11, 11, 15, 0, tzinfo=ET)
+    old = now - dt.timedelta(days=60)
+    rows = [_rt(won=True, closed_at=old)]
+    counts = strategy_window_counts(
+        rows, now=now, closed_on=lambda t: t.closed_on, won=lambda t: t.won)
+    assert counts["all_time"] == {"trades": 1, "wins": 1, "losses": 0}
+    assert counts["today"] == {"trades": 0, "wins": 0, "losses": 0}
+    assert counts["week"] == {"trades": 0, "wins": 0, "losses": 0}
+
+
+def test_strategy_window_counts_on_an_empty_row_set():
+    now = dt.datetime(2026, 11, 11, 15, 0, tzinfo=ET)
+    counts = strategy_window_counts(
+        [], now=now, closed_on=lambda t: t.closed_on, won=lambda t: t.won)
+    zero = {"trades": 0, "wins": 0, "losses": 0}
+    assert counts == {"today": zero, "week": zero, "all_time": zero}
+
+
+def test_strategy_window_counts_accepts_a_dict_shaped_row_via_its_accessors():
+    """A shadow strategy's own graded row is a plain dict, not a `RoundTrip` --
+    the same function must count either without a second implementation of
+    the day/week arithmetic."""
+    now = dt.datetime(2026, 11, 11, 15, 0, tzinfo=ET)
+    rows = [
+        {"closed_at": now.isoformat(), "won": True},
+        {"closed_at": now.isoformat(), "won": False},
+    ]
+
+    def closed_on(e):
+        return dt.datetime.fromisoformat(e["closed_at"]).astimezone(ET).date()
+
+    counts = strategy_window_counts(
+        rows, now=now, closed_on=closed_on, won=lambda e: e["won"])
+    assert counts["today"] == {"trades": 2, "wins": 1, "losses": 1}

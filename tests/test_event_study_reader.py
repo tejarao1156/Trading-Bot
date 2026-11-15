@@ -579,11 +579,17 @@ def test_the_earnings_legs_and_the_day_level_were_left_off_the_panel(tmp_path, w
     assert "Day level" in html and "close to close bp" in html
 
 
-def test_the_event_study_panel_is_in_the_learning_pane():
+def test_the_event_study_panel_is_cut_from_shadow_learning():
+    """UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05) named this panel
+    explicitly, among four, as research scaffolding to cut from the new Shadow/Learning tab
+    (plan section 5: "precedent, cost alternatives, event study, research run"). `renderEventStudy`
+    is left defined (this file's own fixture-driven tests exercise it directly), but it is no
+    longer called from `refresh()`/`paint()` and its markup is gone."""
     html = INDEX.read_text(encoding="utf-8")
-    learning = html[html.index('id="pane-learning"'):html.index('id="pane-system"')]
     for eid in ("evstudy-sec", "evstudy", "evstudy-asof", "evstudy-note", "t-evstudy"):
-        assert f'id="{eid}"' in learning, f"#{eid} is not in the Learning tab"
+        assert f'id="{eid}"' not in html, f"#{eid} should be gone"
+    code = script_code()
+    assert 'dr("learning","evstudy",()=>renderEventStudy(evs))' not in code
 
 
 # ------------------------------------------------------------------ readers and writers
@@ -681,7 +687,7 @@ def test_every_field_the_study_writes_has_a_reader(tmp_path, written):
     nobody draws fails the build, an endpoint that is served and never fetched fails it,
     and a field the endpoint serves that no renderer reads fails it."""
     # (1) the endpoint is fetched by the page, once, in the refresh.
-    assert any(u.startswith("/api/event_study") for u in fetched_paths()), \
+    assert any(u.startswith("/api/data/event_study") for u in fetched_paths()), \
         "/api/event_study is served and the page never fetches it"
     assert any(getattr(r, "path", "") == "/api/event_study"
                for r in create_app(DashboardState()).routes)
@@ -843,18 +849,16 @@ def test_the_event_study_panel_offered_a_recommendation_or_a_control(tmp_path, w
     assert es.NOT_A_RECOMMENDATION in out["html"]
     assert not [k for k in re.findall(r'"([a-z_0-9]+)":', json.dumps(body))
                 if "recommend" in k and k != "not_a_recommendation"], "the payload carries advice"
-    # No control: the page-wide lock holds, and sees a control placed in this section.
+    # No control: the page-wide lock still holds on the page as a whole. UI-8 step 1
+    # (2026-11-05) cut this panel's own markup (id="evstudy-sec" is gone, see
+    # test_the_event_study_panel_is_cut_from_shadow_learning above), so the section-local mutation
+    # check that used to insert a control right before it no longer has an anchor; the renderer
+    # itself -- still defined, still exercised directly above -- is checked instead.
     html = INDEX.read_text(encoding="utf-8")
     assert violations(html) == []
-    start = html.index('id="evstudy-sec"')
-    for tag in ('<button type="button">use this window</button>', '<form action="/x"></form>',
-                '<select><option>a</option></select>', '<input type="checkbox">',
-                '<span onclick="x()">x</span>'):
-        assert violations(html[:start] + tag + html[start:]), f"the lock did not see {tag!r}"
-    # The panel's own markup and renderer contain none of them either.
-    panel = html[start:html.index("</section>", start)]
+    assert 'id="evstudy-sec"' not in html
     for tag in ("<button", "<form", "<input", "<select", "<textarea", "onclick", "href="):
-        assert tag not in panel.lower() + renderer_source().lower(), tag
+        assert tag not in renderer_source().lower(), tag
 
 
 def test_the_event_study_endpoint_accepted_more_than_one_get(tmp_path, written):
@@ -928,17 +932,21 @@ def test_both_ends_of_the_drive_window_were_absurd_together():
 
 
 # ------------------------------------------------------------------ the browser check
-def test_the_browser_check_does_not_look_for_the_event_study_panel():
+def test_the_browser_check_no_longer_lists_the_cut_event_study_panel():
+    """This test used to guard against the panel silently falling out of the browser check
+    while still shipping on the page. UI-8 step 1 (2026-11-05) removed the panel itself on
+    purpose (see test_the_event_study_panel_is_cut_from_shadow_learning above), so the correct
+    state now is that NEITHER scripts/verify_ui.py nor index.html mentions it."""
     tree = ast.parse((ROOT / "scripts" / "verify_ui.py").read_text(encoding="utf-8"))
     ids = set()
     for node in tree.body:
         if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") in (
                 "PANELS", "HOME_AND_GRAPHS"):
             ids |= {elt.elts[1].value for elt in node.value.elts}
-    assert {"evstudy", "evstudy-asof"} <= ids
+    assert not ({"evstudy", "evstudy-asof"} & ids)
     html = INDEX.read_text(encoding="utf-8")
     for eid in ("evstudy", "evstudy-asof"):
-        assert f'id="{eid}"' in html
+        assert f'id="{eid}"' not in html
 
 
 def test_the_refresh_made_a_second_read_of_the_event_study(tmp_path):
@@ -955,8 +963,10 @@ __out=made;""", tmp_path=tmp_path)
 
 
 def test_the_page_painted_the_event_study_from_a_tab_that_is_not_open(tmp_path):
-    """The panel is drawn when the Learning tab is the one shown, from the refresh's own
-    read, like its neighbours; the draw goes through ``dr("learning", ...)``."""
+    """UI-8 step 1 (2026-11-05) cut this panel from the page (see
+    test_the_event_study_panel_is_cut_from_shadow_learning); it is no longer drawn through
+    ``dr(...)`` from anywhere, though ``evs`` is still read into ``D`` (the fetch is
+    unconditional, proved above) in case a future panel wants it."""
     code = script_code()
-    assert re.search(r'dr\("learning","evstudy",\(\)=>renderEventStudy\(evs\)\)', code)
+    assert 'dr("learning","evstudy",()=>renderEventStudy(evs))' not in code
     assert "evs" in re.search(r"const D=\{[^}]*\}", code).group(0)

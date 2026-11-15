@@ -24,10 +24,11 @@ from tbot.risk.drawdown import DrawdownHalt, float_state
 from tbot.risk.exits import ExitRules
 from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.risk.portfolio import Portfolio, affordable_cap
+from tests.legacy_friday import LEGACY_FRIDAY
 from tests.test_risk_rules import quote
 
 OPEN = dt.datetime(2026, 9, 3, 11, 0, tzinfo=ET)
-CFG = {**load_config(env={}), "capital": 500.0, "max_position_fraction": 0.50,
+CFG = {**load_config(env={}), **LEGACY_FRIDAY, "capital": 500.0, "max_position_fraction": 0.50,
        "drawdown_halt_fraction": 0.50,
        "kill_switch_daily_loss_fraction": 0.50}
 """The live configuration, at the account this module was measured against.

@@ -2,7 +2,7 @@
 
 ``DriveFilter`` holds the drive's ten hard constraints as named pure tests. The selection
 asks it with ``limit=1`` (stop at the first refusal, exactly the loop it always was) and
-:func:`tbot.compute.opening_drive.drive_funnel` asks it with ``limit=2`` (judge a contract until
+:func:`tbot.shadow_learning.compute.opening_drive.drive_funnel` asks it with ``limit=2`` (judge a contract until
 two rules have refused it, which is what finds the rule that refused it ALONE). One definition,
 two readers -- and a test, because a funnel that counts something the selection does not rank is
 a sentence that lies in a confident voice.
@@ -15,14 +15,14 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 
-from tbot.compute.opening_drive import (
+from tbot.risk.rules import passes_liquidity
+from tbot.shadow_learning.compute.opening_drive import (
     RULE_OF,
     STAGES,
     drive_funnel,
     liquidity_shortfall,
     select_contract,
 )
-from tbot.risk.rules import passes_liquidity
 from tests._recorded_drive_chains import BASE, recorded_chains, scenarios, select_kwargs
 
 LIVE_CAP = 137.95

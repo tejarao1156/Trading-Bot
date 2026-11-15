@@ -30,12 +30,12 @@ from freezegun import freeze_time
 import tbot.app as app_mod
 from tbot.app import _BarStage, _opening_drive_intents, bars_mode, build
 from tbot.compute.forecast import forecast_from_bars
-from tbot.compute.opening_drive import OpeningDriveLog
 from tbot.config import load_config
 from tbot.data.bars import Bar, BarSeries
 from tbot.engine import CycleResult
 from tbot.market_calendar import ET
 from tbot.ops.health import Level, SourceRegistry
+from tbot.shadow_learning.compute.opening_drive import OpeningDriveLog
 from tbot.storage.bar_book import BarBook
 from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.test_opening_drive import EXPIRY, _quote, _series, _snapshot
@@ -172,7 +172,11 @@ def make_app(tmp_path, monkeypatch, *, bars, reader=None, spies=None,
     install_spies(monkeypatch, spies)
     e = {"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": dry_run,
          "TBOT_OPENING_DRIVE_MAX_FIRES_PER_DAY": "1",
-         "TBOT_OPENING_DRIVE_END_MIN": "28.0", **(env or {})}
+         "TBOT_OPENING_DRIVE_END_MIN": "28.0",
+         # LEGACY_REAL_TIER (TIER-PROMOTION, 5 Nov 2026): these tests are about the drive
+         # reaching the venue, which needs it in the "act" tier; opening_drive_mode defaults
+         # to "shadow" now. tests/legacy_real_tier.py.
+         "TBOT_OPENING_DRIVE_MODE": "act", **(env or {})}
     if bars is not None:
         e["TBOT_WEBULL_BARS"] = bars
     app = build(e, quotes_source=reader, read_only=read_only)

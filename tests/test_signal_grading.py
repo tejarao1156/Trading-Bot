@@ -196,8 +196,8 @@ def test_the_recorder_is_called_from_the_cycle_and_the_desk_feeds_it():
     import pathlib
 
     import tbot.app as app_mod
-    import tbot.compute.signal_desk as desk
     import tbot.engine as eng
+    import tbot.shadow_learning.compute.signal_desk as desk
 
     desk_src = pathlib.Path(desk.__file__).read_text()
     assert "readings_out.append(" in desk_src, (

@@ -52,4 +52,4 @@ def test_renderblockers_actually_calls_the_attempts_reader():
         "the pure reader exists but renderBlockers never calls it"
     # VAL-4's counters must not regress while this panel is touched.
     assert "chainCounterLine(" in fn.group(0)
-    assert "/api/blockers" in fetched_paths()
+    assert "/api/data/blockers" in fetched_paths()

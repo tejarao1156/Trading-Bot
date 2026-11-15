@@ -26,8 +26,8 @@ from tbot.compute.timeto import market_date
 from tbot.engine import CycleResult
 from tbot.market_calendar import ET
 from tbot.ops.health import Level
+from tbot.shadow_learning.storage import macd_rsi as store
 from tbot.storage import db
-from tbot.storage import macd_rsi as store
 from tbot.web import api as api_mod
 from tbot.web.api import DashboardState, create_app
 from tests.page_harness import js, run_page
@@ -270,7 +270,7 @@ def build_a_day(conn) -> dict:
 
 
 def test_the_macd_rsi_rows_round_trip_through_a_real_ledger(tmp_path):
-    """Written by ``storage.macd_rsi`` on one connection, read by the endpoint on the private
+    """Written by ``shadow_learning.storage.macd_rsi`` on one connection, read by the endpoint on the private
     read-only one: every row of the day, in order, in Eastern, an outcome like ``refused-by-R17``
     verbatim, the grades, and the two record-only move columns passed through untouched."""
     conn = migrated(tmp_path)
@@ -370,12 +370,12 @@ def test_the_macd_rsi_panel_had_no_reader_in_the_page(tmp_path):
     helper (so a throwing renderer says "this panel failed to draw"), and the browser check lists
     every id it paints."""
     code = script_code()
-    assert "/api/macd_rsi" in fetched_paths()
+    assert "/api/shadow_learning/macd_rsi" in fetched_paths()
     refresh = code.split("async function refresh(")[1].split("function paint(")[0]
-    assert 'get("/api/macd_rsi")' in refresh and "D.mr=mr" in refresh
+    assert 'get("/api/shadow_learning/macd_rsi")' in refresh and "D.mr=mr" in refresh
     paint = code.split("function paint(")[1]
-    assert 'dr("home","macdrsi",()=>renderMacdRsi(D.mr))' in paint
-    assert 'dr("home","macdrsi-rows",()=>renderMacdRsiRows(D.mr),"row")' in paint
+    assert 'dr("paper","macdrsi",()=>renderMacdRsi(D.mr))' in paint
+    assert 'dr("paper","macdrsi-rows",()=>renderMacdRsiRows(D.mr),"row")' in paint
     html = INDEX.read_text(encoding="utf-8")
     section = re.search(r'<section class="s12" id="macdrsi-sec">.*?</section>', html, re.S)
     assert section, "the panel's section is not on the page"

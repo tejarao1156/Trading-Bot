@@ -16,9 +16,9 @@ one that would actually catch a NEW path silently going unrecognised.
 from __future__ import annotations
 
 from tbot.compute.conviction import INSTRUMENT_READ_BY, EvidencePath, combine_paths
-from tbot.compute.opening_drive import STRATEGY as OPENING_DRIVE_STRATEGY
-from tbot.compute.signal_desk import LIVE_SIGNALS
 from tbot.learning import promotion as p
+from tbot.shadow_learning.compute.opening_drive import STRATEGY as OPENING_DRIVE_STRATEGY
+from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS
 
 
 def test_every_desk_tag_is_in_all_paths():
@@ -37,7 +37,7 @@ def test_every_instrument_reading_name_is_in_all_paths():
 
 
 def test_the_news_first_ordering_combine_paths_actually_uses_is_in_all_paths():
-    """The one ordering `decision.py:579-588` and `research/lab_signals.py`
+    """The one ordering `decision.py:579-588` and `shadow_learning/research/lab_signals.py`
     actually build: the news-or-structural reading first (whatever
     `reading.carried_by` names it), `chart_path` literally second. Scored both
     ways so a tie, and either side "winning", both exercise the SAME ordering
@@ -68,7 +68,7 @@ def test_all_paths_agrees_with_promotions_own_composite_derivation():
     Note for a reviewer: `news+structure` is one of the two composites this
     module derives and DESIGN-real-money-switch.md sec 3.1 names it
     explicitly, twice. Traced against the only production call site
-    (`decision.py:579-588`, and its lab mirror in `research/lab_signals.py`),
+    (`decision.py:579-588`, and its lab mirror in `shadow_learning/research/lab_signals.py`),
     the SECOND path passed to `combine_paths` is always literally
     `chart_path(...)`, named `"chart"` -- never a `"structure"`-named entry --
     so `news+structure` could not be produced by EITHER call site as they
@@ -83,4 +83,6 @@ def test_all_paths_agrees_with_promotions_own_composite_derivation():
         producible.add(name)
         producible.add(f"{name}_inverted")
     producible |= p._composite_names()
+    # strategy_space removed 12 Nov 2026 (0/36 sides ever cleared to trade; see
+    # docs/LAYER-CLEANUP-PLAN-2026-11-12.md) -- p.STRATEGY_SPACE no longer exists.
     assert frozenset(producible) == p.ALL_PATHS

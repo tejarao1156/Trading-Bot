@@ -28,9 +28,9 @@ from test_signal_desk import NOW, _propose, _rows, chain  # noqa: F401  (fixture
 
 from tbot.compute.marketview import build_view
 from tbot.compute.regime import Extension, Momentum
-from tbot.compute.signal_desk import propose_signal_desk
 from tbot.config import load_config
 from tbot.ops.health import Level
+from tbot.shadow_learning.compute.signal_desk import propose_signal_desk
 
 # Between the capped score (0.6911) and the uncapped one (0.8146) at RSI 88 --
 # the band in which the ceiling is the only thing deciding whether to act.

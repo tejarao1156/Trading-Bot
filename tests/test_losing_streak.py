@@ -1058,10 +1058,16 @@ def test_the_dashboard_still_has_no_route_that_writes(tmp_path):
 
     app = create_app(_dashboard(_book({FRI: -100.0, MON: -100.0}),
                                 ConsecutiveLossHalt(tmp_path / "s.json")))
+    pinned_write_paths = {"/api/long_term/council_proposals/{key}/apply",
+                           "/api/long_term/council_proposals/{key}/dismiss",
+                           "/api/manual_close/{occ_symbol}/request"}
     for route in app.routes:
         methods = getattr(route, "methods", set()) or set()
-        assert not (methods - {"GET", "HEAD", "OPTIONS"}), (
-            f"{getattr(route, 'path', route)} accepts {methods}")
+        path = getattr(route, "path", route)
+        if path in pinned_write_paths:
+            assert methods - {"GET", "HEAD", "OPTIONS"} == {"POST"}, f"{path} accepts {methods}"
+            continue
+        assert not (methods - {"GET", "HEAD", "OPTIONS"}), f"{path} accepts {methods}"
 
 
 def test_sqlite_is_not_needed_to_read_a_streak():

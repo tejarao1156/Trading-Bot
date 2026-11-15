@@ -587,7 +587,7 @@ def test_the_nightly_runner_reached_a_network_or_a_trade_client(night, tmp_path,
             modules.update(f"{n.module}.{a.name}" for a in n.names)
     forbidden = ("tbot.broker", "tbot.app", "webull", "TradeClient", "requests", "httpx",
                  "urllib.request", "urllib3", "aiohttp", "http.client", "socket", "tbot.web",
-                 "tbot.llm")
+                 "tbot.paper_trading.web", "tbot.llm")
     bad = sorted(m for m in modules if any(f in m for f in forbidden))
     assert not bad, f"the runner imports a path that can trade or reach the network: {bad}"
     assert "TradeClient" not in src

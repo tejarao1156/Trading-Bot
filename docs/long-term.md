@@ -1,0 +1,192 @@
+# The long-term strategy (LONG-TERM, 27 Oct 2026)
+
+Branch `long-term`, from `integration-1019b` at `1836ce9`. Built the night of 27-28 Oct 2026.
+
+## 1. The operator's words (verbatim, 27 Oct 2026)
+
+"looks like the strategies which we're using is not working. Let's go for long-term strategy
+where you can buy max, you can use per contract as $1,000 and we can have 2,000 dollars at place.
+So what you can do is you can buy maximum of $1,000 try to minimize short term, go with the long
+term, something like 1 month, from 2 weeks to 1 month, or more, whatever it is, and make sure that
+once you make profit of 10 or 20% profit from there, you can sell it to make a profit. Again, you
+can buy puts, calls, whatever it is. So can you try all the different things?"
+
+## 2. The spec this was built from
+
+`docs/audit/research/long-term-strategy.md` (Part A: the research; Part B: the build spec).
+Followed exactly, with two deviations, each stated where it happens in the code:
+
+- **B3.1's exact code snippet (`if (pos.meta or {}).get("strategy") == "long_term":`) is wrong.**
+  `tbot.risk.portfolio.Position` has no `meta` field; it never has. The actual mechanism, used
+  identically by `tbot.storage.macd_rsi_log.MacdRsiLog.lot_side`, is a separately-persisted log
+  keyed on `(occ_symbol, filled_at)` -- `tbot.paper_trading.storage.long_term_log.LongTermLog.lot_side`. The
+  engine's dispatch reads that through a new injected hook (`Engine.long_term_lot`), the exact
+  shape `macd_rsi_exit`/`macd_rsi_take_profit` already use ("the engine does not know a lot's
+  origin; this hook does").
+- **B2.4's cost-gate extension needed one additional file, `tbot.risk.cost_gate`, which B1.1's
+  file list omitted** (B2.4's own text says to edit it). Added a `long_term: bool = False`
+  parameter to `cost_gate()`: when `True`, the ladder's +50% rung and the quick-profit tier are
+  bypassed and the strategy's OWN stated target stands alone, the same shape of exception a
+  spread already has. Without it, the shared ladder/tier minimum would gate a $1,000 long-term
+  contract on an unrelated $12-$40 number its own exit never sells at.
+- ~~Direction is read off `state.opening_drive` (the SAME `DriveReading` the opening drive's own
+  proposer already computed this cycle), not by calling `read_drive(...)` a second time.~~
+  **Superseded 11 Nov 2026 (SEGREGATION Group B, `docs/SEGREGATION-PLAN-2026-11-11.md`):** that
+  read let a shadow strategy's belief decide what the one real-order strategy bought. The
+  direction is now `long_term`'s own read of the Webull one-minute tape
+  (`tbot.paper_trading.compute.long_term.read_direction`, called through `tbot.app._long_term_direction`):
+  the same rule the drive's read applied on paper that day (move from the official open, on
+  closed bars, past 0.15%, 09:31-15:30 ET, the same money and live-mode gates), with constants
+  `long_term` owns. A decoupling, not a better signal.
+- `long_term_budget`'s `float_in_force` plumbing (Friday-mode's capital-ledger deposit) is NOT
+  wired into the long-term picker's sizing. The real safety backstop -- R2/R15/R7 on the live,
+  recomputed book -- does not depend on it; this is a sizing refinement left for a later pass,
+  named here rather than silently skipped.
+
+## 3. Files
+
+long_term's own files live under `src/tbot/paper_trading/` since 12 Nov 2026
+(segregation Group F, `docs/SEGREGATION-PLAN-2026-11-11.md`, "The folder move"). Older
+entries elsewhere, CLAUDE.md included, still name the paths they had before.
+
+| file | purpose |
+|---|---|
+| `src/tbot/paper_trading/compute/long_term.py` | direction read, contract picker, config readers |
+| `src/tbot/paper_trading/risk/long_term_exits.py` | the isolated exit function (never `should_exit`) |
+| `src/tbot/paper_trading/storage/long_term_log.py` | durable state: fires taken, lots opened |
+| `src/tbot/paper_trading/web/long_term_view.py` | `/api/long_term` read-only page data |
+| `src/tbot/risk/rules.py` | R16 carve-out, new R20, `LONG_TERM` constant |
+| `src/tbot/risk/cost_gate.py` | `long_term=True` bypass of the ladder/tier minimum |
+| `src/tbot/risk/exits.py` | four new `ExitReason` members (purely additive) |
+| `src/tbot/risk/order.py` | `AccountState.long_term_trades_today` (additive, default 0) |
+| `src/tbot/engine.py` | `long_term_lot`/`long_term_trades_today_fn` hooks, the dispatch branch |
+| `src/tbot/app.py` | the proposer, the ledger hook, the wiring in `build()` |
+| `src/tbot/web/api.py` | `GET /api/long_term` |
+| `src/tbot/config.py` | nine new keys, bounds, prod pin, rollback rows |
+| `src/tbot/storage/config_table.py` | settings-row bounds for the nine keys |
+
+## 4. Config keys
+
+| key | paper default | prod | bounds |
+|---|---|---|---|
+| `long_term_enabled` | `True` | `False` (`LONG_TERM_PINNED`) | bool |
+| `long_term_capital_dollars` | `2000.0` | moot (disabled) | 0-5000 |
+| `long_term_max_cost_per_contract` | `1000.0` | moot | 10-5000 |
+| `long_term_min_dte` | `14` | -- | 1-120 |
+| `long_term_target_dte` | `28` | -- | 14-90 |
+| `long_term_max_dte` | `90` | -- | 14-120 |
+| `long_term_take_profit_fraction` | `0.15` | -- | 0.05-0.30 |
+| `long_term_stop_fraction` (builder's own addition) | `0.25` | -- | 0.10-0.50 |
+| `long_term_max_hold_days` (builder's own addition) | `45` | -- | 14-90 |
+| `long_term_max_fires_per_day` | `2` | moot | 1-5 |
+| `long_term_event_flatten_lead_days` | `3` | -- | 1-10 |
+
+## 5. Rollback
+
+Rows to **SET**, not clear, then restart (`LONG_TERM_ROLLBACK`, kept by
+`standing_rollback_rows`):
+
+| key | value |
+|---|---|
+| `long_term_enabled` | `false` |
+| `long_term_capital_dollars` | `0` |
+| `long_term_max_cost_per_contract` | `10` |
+| `long_term_max_fires_per_day` | `1` |
+
+**Deployment order:** merge; clear any stale row by name for every new key the dry run names
+(`python -m tbot.storage.config_sync --apply long_term_enabled long_term_capital_dollars
+long_term_max_cost_per_contract long_term_max_fires_per_day long_term_min_dte
+long_term_target_dte long_term_max_dte long_term_take_profit_fraction long_term_stop_fraction
+long_term_max_hold_days long_term_event_flatten_lead_days`, only the ones named); then a flat,
+blue-green restart.
+
+## 6. Not claimed
+
+No edge, no profit. Part A of `docs/audit/research/long-term-strategy.md` found every real
+(non-oracle) variant of this rule lost money on 21 real sessions, below the 30-session floor.
+Credence 5% (3-10%); INSUFFICIENT, not a finding. This ships on the operator's decision, the
+same precedent as MACD/RSI (18 Oct) and Friday-mode (19 Oct).
+
+## 7. Direction source and no-backtest caveats
+
+Carried verbatim in the boot line, the dashboard panel's `paper_experiment` field and this
+document (`tbot.paper_trading.compute.long_term.PAPER_EXPERIMENT_LINE`):
+
+> direction source: this strategy's own short-horizon read of the move from the official open
+> (the opening drive's rule, copied and decoupled 11 Nov 2026 -- not a better signal) --
+> UNPROVEN at this (multi-week) horizon; nothing in this repository has ever been graded that
+> far out; a dedicated test (5-day momentum vs the next 10-20 days, n=100-167) found a clean
+> null.
+
+> no real backtest of this strategy's multi-week option-hold economics (decay, spread erosion
+> over weeks) is possible from data on this machine; performance can only be measured going
+> forward from when it starts trading, never validated by replay.
+
+Sources: `docs/audit/research/long-term-signal-audit.md`, `docs/audit/research/
+long-term-data-availability.md`.
+
+## 8. Gating decision
+
+Shipped **ACTIVE** (`long_term_enabled: True` on paper). The isolation proofs (items 2/3/4 of the
+build brief -- the exit dispatch, R16/R20 independence, double-spend safety) passed cleanly
+against their mutation tests; see the builder's final report for the detailed table. Not a
+finding of an edge: a decision, on the operator's own instruction to "try all the different
+things", exactly as MACD/RSI and Friday-mode shipped live on paper over a negative or unmeasured
+backtest.
+
+## 9. Text for CLAUDE.md section 4 (the lead inserts it)
+
+Insert this paragraph in CLAUDE.md section 4 ("Risk and money"), after the PROFIT-TURN paragraph
+(and after R17-SAME-DAY's, if that branch's paragraph lands first). It follows the style of the
+paragraphs around it.
+
+```text
+  *Long-term strategy, 2026-10-27 (LONG-TERM), paper account only:* the operator's words, as he
+  wrote them: "looks like the strategies which we're using is not working. Let's go for
+  long-term strategy where you can buy max, you can use per contract as $1,000 and we can have
+  2,000 dollars at place. So what you can do is you can buy maximum of $1,000 try to minimize
+  short term, go with the long term, something like 1 month, from 2 weeks to 1 month, or more,
+  whatever it is, and make sure that once you make profit of 10 or 20% profit from there, you can
+  sell it to make a profit. Again, you can buy puts, calls, whatever it is. So can you try all
+  the different things?" What is built: a third isolated proposer beside the opening drive and
+  MACD/RSI (`tbot.compute.long_term`, `tbot.risk.long_term_exits`), reusing the opening drive's
+  own `.direction` field for which side to buy -- UNPROVEN at this (multi-week) horizon; nothing
+  in this repository has ever been graded that far out, and a dedicated test (5-day momentum vs
+  the next 10-20 days, n=100-167, `docs/audit/research/long-term-signal-audit.md`) found a clean
+  null. A $1,000 per-contract cap and a $2,000 strategy capital envelope (`long_term_capital_
+  dollars`, `long_term_max_cost_per_contract`), 14-90 DTE contracts targeting 28 DTE
+  (`long_term_min_dte`/`long_term_target_dte`/`long_term_max_dte`), a 15% take-profit
+  (`long_term_take_profit_fraction`, the operator's 10-20%, default at the middle), its OWN exit
+  function -- never `should_exit`, whose overnight flatten is unconditional for every OTHER
+  strategy and stays that way -- and its OWN daily-fire cap (R20, `long_term_max_fires_per_day`
+  2), decoupled from R16's `max_trades_per_day` (which Friday-mode set to 1 for the other
+  proposers): a long-term fill does not consume, or get blocked by, the other proposers' one
+  trade a day, in either direction (an independent verifier's run found the "does not
+  consume" half false at the ENGINE level -- `Engine.trades_today`/`spent_today` counted a
+  long-term fill too, not just R16's own check -- fixed the same night, F1 28 Oct 2026:
+  `Engine._record_entry` excludes a long-term fill from both counters and `Engine._opened_on`
+  excludes an already-open long-term lot from the book-based half of the same count; proved at
+  `tests/test_long_term_did_not_consume_the_other_proposers_counters.py`). **The stop fraction
+  (`long_term_stop_fraction`, 25%) and the
+  45-calendar-day max-hold ceiling (`long_term_max_hold_days`) are the builder's own addition, not
+  the operator's literal instruction** -- he named no stop for this strategy; 25% re-uses his own
+  stated preference from PROFIT-TURN ("you can put stop loss for minus 20%... not 50%, but 20%
+  or 25%"), and 45 days gives genuine room past "a month" without an open-ended position. A
+  3-trading-day earnings/deliveries lead-time flatten (`long_term_event_flatten_lead_days`)
+  applies every cycle the lot is held, WITHOUT the same-day-close exemption R17-SAME-DAY gives
+  other proposers: a multi-week hold cannot promise to be flat the same day a risk is identified.
+  **Not claimed: any edge.** `docs/audit/research/long-term-strategy.md` Part A: on 21 real
+  sessions (one trending month, below the 30-session floor), every real (non-oracle) variant of
+  this rule lost money at both bid and mid pricing; credence 5% (3-10%); INSUFFICIENT, not a
+  finding. No real backtest of this strategy's multi-week option-hold economics is possible from
+  data on this machine (`docs/audit/research/long-term-data-availability.md`); it is measured
+  going forward from when it starts trading, never validated by replay. A hypothesis acted on by
+  decision, the same precedent as MACD/RSI (18 Oct) and Friday-mode (19 Oct): built and shipped
+  live on paper over a negative backtest. **Paper only, and enforced:** a prod profile, or any
+  real-money venue's credentials, runs `long_term_enabled` false whatever a row or a line says
+  (`LONG_TERM_PINNED`). Rollback needs no deploy and is four rows to **set**, not clear:
+  `long_term_enabled` false, `long_term_capital_dollars` 0, `long_term_max_cost_per_contract` 10
+  and `long_term_max_fires_per_day` 1 (`LONG_TERM_ROLLBACK`; `standing_rollback_rows` keeps them
+  through a bare `config_sync --apply`), then a restart. All nine keys are new, so nothing needs
+  clearing by name at deployment. Detail, files and tests: `docs/long-term.md`.
+```

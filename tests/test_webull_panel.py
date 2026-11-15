@@ -460,7 +460,7 @@ def test_the_webull_route_is_served_and_never_read():
     `tests/test_dashboard_render.py` enumerates every route; this names the one.
     """
     src = _script()
-    assert '"/api/webull"' in src, "the page never asks for /api/webull"
+    assert '"/api/data/webull"' in src, "the page never asks for /api/webull"
     assert "function renderWebull(" in src
     assert "renderWebull(" in src.split("async function refresh(")[1], \
         "renderWebull is defined and never called from the refresh loop"

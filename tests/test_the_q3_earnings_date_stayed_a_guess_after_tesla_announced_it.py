@@ -77,7 +77,10 @@ def _r17(now: dt.datetime, expiry: dt.date, *, schedule=None):
     proves the gate does not hold a copy.
     """
     intent = single_leg(quote=quote(expiry=expiry), submitted_at=now)
-    context = ctx(now=now, asof=now.date())
+    # `full`: this file holds the window as the calendar defines it. The paper default is now
+    # `same_day` (R17-SAME-DAY, 19 Oct 2026); tests/test_r17_same_day.py holds that mode.
+    context = ctx(now=now, asof=now.date(),
+                  config={**ctx().config, "earnings_blackout_mode": "full"})
     if schedule is None:
         return r17_no_premium_across_earnings(intent, context)
     with pytest.MonkeyPatch.context() as mp:

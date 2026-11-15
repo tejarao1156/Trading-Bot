@@ -248,12 +248,20 @@ class Egress:
     # -------------------------------------------------------------- the reader
     def execute(self, req: EgressRequest, parse: Parser, *, reply_cap: int,
                 budget_s: float | None = None) -> EgressResult:
-        """Admit ``req``, send it on the pool, and return what happened. Never raises."""
+        """Admit ``req``, send it on the pool, and return what happened. Never raises.
+
+        ``req.council`` dispatches to :meth:`~tbot.llm.gate.EgressGate.
+        admit_council_call` instead of the pinned :meth:`~tbot.llm.gate.
+        EgressGate.admit`: a rotating free-model panel cannot be pinned, so it is
+        not forced through the abstraction built for 1-2 hand-reviewed, dated,
+        pinned models -- it still sends through this one socket, admitted by a
+        lighter gate method rather than by a second, ungated path.
+        """
         problem = body_problem(req.route, req.body, legacy=req.legacy)
         if problem:
             return EgressResult(Kind.REFUSED, Refusal.BODY_KEY_NOT_ALLOWED, problem)
         try:
-            admission = self.gate.admit(req)
+            admission = self.gate.admit_council_call() if req.council else self.gate.admit(req)
         except Exception as exc:
             log.error("the gate raised in admit (%s); refusing", type(exc).__name__)
             return EgressResult(Kind.REFUSED, Refusal.DENY_ALL, f"gate error {type(exc).__name__}")

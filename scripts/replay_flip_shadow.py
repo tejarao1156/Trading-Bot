@@ -10,7 +10,7 @@ calls no model, and places, cancels, amends and previews nothing. Run it after t
     python scripts/replay_flip_shadow.py
     python scripts/replay_flip_shadow.py --parquet DIR --data-dir DIR --out FILE --start 2026-10-05
 
-``docs/audit/DESIGN-flip-a-protocol.md`` is the frozen protocol and ``tbot.research.flip_shadow`` holds
+``docs/audit/DESIGN-flip-a-protocol.md`` is the frozen protocol and ``tbot.shadow_learning.research.flip_shadow`` holds
 the logic; this file does the reading and writing. **Below 30 observations an arm shows its count and
 nothing else, and no result here is a recommendation.** The pass condition is printed and never applied.
 
@@ -63,9 +63,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from tbot.compute.timeto import market_date
 from tbot.market_calendar import ET, is_trading_day, session_for
 from tbot.research import cost_alternatives as ca
-from tbot.research import entry_arms as ea
-from tbot.research import flip_shadow as fs
 from tbot.research.option_book_replay import book_dates_on_disk, iter_book_snapshots
+from tbot.shadow_learning.research import entry_arms as ea
+from tbot.shadow_learning.research import flip_shadow as fs
 from tbot.storage.bar_book import BarBook
 from tbot.storage.option_book import load_option_book
 
@@ -114,7 +114,7 @@ def session_complete(day: dt.date, now: dt.datetime) -> bool:
 
 # ------------------------------------------------------------------ the book
 def build_timeline(frame: Any) -> tuple[ea.Timeline, dict[str, int]]:
-    """One :class:`~tbot.research.entry_arms.SnapMeta` per webull snapshot, and what was left out.
+    """One :class:`~tbot.shadow_learning.research.entry_arms.SnapMeta` per webull snapshot, and what was left out.
 
     A snapshot of any other source is counted and ignored; a snapshot whose rows carry more than one
     source is refused whole (two providers disagreed about one day's volume by a factor of three); a

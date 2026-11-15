@@ -36,15 +36,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 import tbot.app as app_module
-import tbot.compute.opening_drive as drive_module
+import tbot.compute.contract_selection as selection_module
 from tbot.app import _make_proposer, _stage_rich_lifted, build
 from tbot.compute.marketview import EntryLimit
-from tbot.compute.opening_drive import (
-    DriveFilter,
-    drive_funnel,
-    rank_like_the_drive,
-    select_contract,
-)
 from tbot.compute.timeto import market_date
 from tbot.compute.volatility import VolReading
 from tbot.config import DEFAULTS, load_config
@@ -54,6 +48,12 @@ from tbot.engine import CycleResult
 from tbot.learning import shadow as shadow_loop
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import Level
+from tbot.shadow_learning.compute.opening_drive import (
+    DriveFilter,
+    drive_funnel,
+    rank_like_the_drive,
+    select_contract,
+)
 from tbot.storage import shadow as shadow_db
 from tbot.storage.db import connect, migrate
 from tbot.storage.option_book import OptionBookRecorder
@@ -208,7 +208,9 @@ def test_a_lifted_candidate_was_recorded_as_an_order_the_bot_placed(conn):
             "the refusing rule is spelled like a risk rule's code")
         assert r.resolved is False and r.resolution is None and r.exit_price is None
     # nothing in the risk package can emit the name
-    risk_text = "\n".join(p.read_text() for p in (SRC / "risk").rglob("*.py"))
+    # ...and long_term's own exit module, moved under paper_trading/risk (segregation F).
+    risk_text = "\n".join(p.read_text() for p in [*(SRC / "risk").rglob("*.py"),
+                                                  *(SRC / "paper_trading" / "risk").rglob("*.py")])
     assert "RICH_SKIP" not in risk_text
 
 
@@ -588,7 +590,7 @@ def test_the_lifted_rows_priced_what_the_drive_would_have_paid(app, snapshot, mo
     first = staged.rows[0]
 
     app.dashboard.opening_drive_log.days.clear()
-    monkeypatch.setattr(drive_module, "_is_rich", lambda vols, expiry, band=0.0: False)
+    monkeypatch.setattr(selection_module, "_is_rich", lambda vols, expiry, band=0.0: False)
     intents, result, _ = _cycle(app, snapshot, closes=CALM)
     drive = [i for i in intents if (i.meta or {}).get("strategy") == "opening_drive"]
     assert len(drive) == 1, result.errors
@@ -754,6 +756,59 @@ KNOWN_READERS = {
     "src/tbot/storage/db.py": "the timestamp migration: signal-agnostic, restamps to UTC",
     "src/tbot/web/api.py": "/api/shadow: by_signal, counts, newest -- LIFTED excluded by name",
     "scripts/shadow_report.py": "the report: per signal, the block is its own",
+    "src/tbot/learning/tier_promotion.py": (
+        "the promotion gate: filters on the EXACT real strategy tags "
+        "(opening_drive/macd_rsi/long_term/strategy_space/the five signal_desk sub-signals) -- "
+        "RICH_LIFTED_SIGNAL ('opening_drive_rich_lifted') and the arm rows "
+        "('opening_drive_arm_N0'/'_L1'/'_L2') carry different signal strings and never match, "
+        "so they are excluded by construction, never counted toward a strategy's eligibility"),
+    "src/tbot/learning/parameter_tuner.py": (
+        "does not read shadow_prediction directly -- the one match is a docstring mention, "
+        "not a query. Its only data path is tier_promotion.strategy_outcomes_since_version, "
+        "which calls the SAME _graded_rows the promotion gate above does, filtered on the "
+        "SAME exact STRATEGY_TAGS; RICH_LIFTED_SIGNAL and the arm rows are excluded by that "
+        "filter already, not re-decided here"),
+    "src/tbot/learning/parameter_candidates.py": (
+        "does not read shadow_prediction at all -- the one match is a module-docstring "
+        "mention (candidate_verdict grades strategy_parameter_candidate's own resolved rows, "
+        "completely apart from shadow_prediction), not a query"),
+    "src/tbot/shadow_learning/learning/drive_earn_back.py": (
+        "does not read shadow_prediction directly -- the matches are docstring mentions of "
+        "what it calls. Its only data path is tier_promotion.compute_eligibility, the SAME "
+        "_graded_rows the promotion gate above uses, filtered on the SAME exact STRATEGY_TAGS; "
+        "RICH_LIFTED_SIGNAL and the arm rows are excluded by that filter already, not "
+        "re-decided here, same pattern as parameter_tuner.py above"),
+    "src/tbot/llm/jev_trade_inputs.py": (
+        "the trade-advisory sidecar's own read-only door (TRADE-ADVISORY, 8 Nov 2026): "
+        "filters on rank = 1 AND signal IN KNOWN_STRATEGIES (the exact four real-proposer "
+        "tags, mirroring tier_promotion.STRATEGY_TAGS), so RICH_LIFTED_SIGNAL "
+        "('opening_drive_rich_lifted') and the arm rows carry a different signal string "
+        "and never match -- excluded by the same exact-tag construction tier_promotion.py "
+        "already uses, never re-decided here"),
+    "src/tbot/llm/shadow.py": (
+        "does not read shadow_prediction directly -- the one match is a module-docstring "
+        "mention of the table jev_trade_inputs.py actually queries (JevTradeDoor, listed "
+        "above); shadow.py's own send/log step takes that reader's already-filtered rows"),
+    "src/tbot/llm/param_council_inputs.py": (
+        "the council's own evidence-span context (added 8 Nov 2026, the five-question build): "
+        "reads shadow_prediction directly (it may not import tbot.learning.tier_promotion, the "
+        "model-layer import boundary), filtered on signal = the proposal's own EXACT strategy "
+        "name -- the same STRATEGY_TAGS one-for-one mapping tier_promotion's own filter uses for "
+        "these four tunable strategies. RICH_LIFTED_SIGNAL ('opening_drive_rich_lifted') and the "
+        "arm rows ('opening_drive_arm_N0'/'_L1'/'_L2') carry different signal strings and never "
+        "match an exact strategy name, so they are excluded by construction here too, never "
+        "counted toward trading_days_spanned"),
+    "src/tbot/llm/daily_review_inputs.py": (
+        "the daily review's own funnel reader (added 9 Nov 2026): reads shadow_prediction "
+        "filtered on signal = FUNNEL_SIGNAL_TAGS[strategy], the exact opening_drive/macd_rsi/ "
+        "long_term tags, mirroring tier_promotion.STRATEGY_TAGS's own mapping for the same "
+        "three (a parity test holds this equal and fails on drift). strategy_space is "
+        "deliberately absent from FUNNEL_SIGNAL_TAGS -- its shadow mode never writes "
+        "shadow_prediction at all -- so its funnel is never read from this table, never guessed "
+        "at via a different strategy's rows. A SEPARATE count (confidence_refusals, 10 Nov "
+        "2026) reads only signal = CONFIDENCE_REFUSAL_SIGNAL_TAGS[strategy] "
+        "('opening_drive_confidence_refused'), as labelled context for the panel, never added "
+        "to the funnel's counts; the lifted and arm rows match neither tag"),
 }
 
 
@@ -771,13 +826,22 @@ def test_a_new_reader_of_shadow_prediction_decided_nothing_about_the_lifted_rows
                 found.add(str(p.relative_to(ROOT)))
     extra = found - set(KNOWN_READERS)
     assert not extra, f"a new reader of the shadow record decided nothing: {sorted(extra)}"
-    # none of the learning that ADAPTS reads the table: calibration, lessons, learned rates
-    for p in (SRC / "learning").rglob("*.py"):
-        if p.name == "shadow.py":
+    # none of the learning that ADAPTS reads the table: calibration, lessons, learned rates.
+    # tier_promotion.py is the SECOND deliberate exception (TIER-PROMOTION, 5 Nov 2026): it never
+    # adapts a learned weight or bucket, it computes a stateless, point-in-time eligibility
+    # snapshot (CLAUDE.md section 5) that needs an EXACT cycle_at cutoff at a parameter-version
+    # boundary -- graded_by_signal's own start/end are Eastern market DATES, coarser than the
+    # instant a version bump may land on, so the precise filter has to sit beside
+    # load_shadow_predictions directly, the same reason shadow.py itself is exempt.
+    # ...and long_term's own learning modules, moved under paper_trading/learning (segregation F),
+    # and the shadow strategies' own, moved under shadow_learning/learning (segregation G).
+    for p in [*(SRC / "learning").rglob("*.py"), *(SRC / "paper_trading" / "learning").rglob("*.py"),
+              *(SRC / "shadow_learning" / "learning").rglob("*.py")]:
+        if p.name in ("shadow.py", "tier_promotion.py"):
             continue
         assert "shadow_prediction" not in p.read_text(), p
         assert "load_shadow_predictions" not in p.read_text(), p
-    for pkg in ("compute", "risk"):
+    for pkg in ("compute", "shadow_learning/compute", "paper_trading/compute", "risk", "paper_trading/risk"):
         for p in (SRC / pkg).rglob("*.py"):
             text = p.read_text()
             assert "shadow_prediction" not in text and "graded_by_signal" not in text, p

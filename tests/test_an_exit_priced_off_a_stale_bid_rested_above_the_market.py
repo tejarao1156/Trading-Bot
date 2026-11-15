@@ -37,7 +37,6 @@ from tbot.broker.base import Fill, OrderStatus, PlacedOrder
 from tbot.broker.simulator import SimulatedBroker
 from tbot.engine import UNFILLED_EXIT_CYCLES
 from tbot.market_calendar import ET
-from tbot.research import lab
 from tbot.risk.exits import (
     EXIT_CONCESSION_CAP,
     EXIT_CONCESSION_PER_UNFILLED,
@@ -45,6 +44,7 @@ from tbot.risk.exits import (
     exit_limit,
 )
 from tbot.risk.order import Leg, OrderIntent, Side
+from tbot.shadow_learning.research import lab
 from tests.test_exits_and_marks import HELD, _book, _engine, _snap
 from tests.test_risk_rules import quote
 

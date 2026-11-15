@@ -17,12 +17,12 @@ from test_conviction import _regime
 from test_strategy_lab import _quote
 
 from tbot.compute.money_gate import real_money_refusal
-from tbot.compute.opening_drive import read_drive
-from tbot.compute.signal_desk import LIVE_SIGNALS, propose_signal_desk
 from tbot.config import load_config
 from tbot.market_calendar import ET
 from tbot.ops.health import Level
-from tbot.research.lab_signals import reading_for
+from tbot.shadow_learning.compute.opening_drive import read_drive
+from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS, propose_signal_desk
+from tbot.shadow_learning.research.lab_signals import reading_for
 
 NOW = dt.datetime(2026, 9, 8, 14, 30, tzinfo=dt.UTC)      # 10:30 ET
 IN_WINDOW = dt.datetime(2026, 9, 17, 9, 50, tzinfo=ET)    # matches the drive's own fixture

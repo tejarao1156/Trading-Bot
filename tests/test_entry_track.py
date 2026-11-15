@@ -478,7 +478,7 @@ def test_nothing_in_the_trading_path_imports_the_entry_track(tmp_path):
             "from tbot.research.entry_track import main\n",
             "import importlib; importlib.import_module('tbot.research.entry_track')\n")):
         (planted / f"engine_{i}.py").write_text(body)
-    (planted / "innocent.py").write_text("import tbot.research.lab\n")
+    (planted / "innocent.py").write_text("import tbot.shadow_learning.research.lab\n")
     assert sorted(_importers(planted)) == [f"engine_{i}.py" for i in range(4)]
 
 

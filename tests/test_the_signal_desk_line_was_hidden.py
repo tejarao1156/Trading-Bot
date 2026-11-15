@@ -20,10 +20,10 @@ import pytest
 from fastapi.testclient import TestClient
 from freezegun import freeze_time
 
-from tbot.compute.signal_desk import LIVE_SIGNALS
 from tbot.engine import CycleResult
 from tbot.market_calendar import ET
 from tbot.ops.health import Level
+from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS
 from tbot.web.api import DashboardState, _desk_entries, _signal_label, create_app
 from tests.page_harness import js, run_page
 from tests.test_web import _signal_desk_entries

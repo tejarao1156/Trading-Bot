@@ -588,6 +588,11 @@ def test_the_capital_rows_gave_the_page_a_control():
     """The page stays read-only: no button, no form, no POST arrived with the capital rows."""
     assert violations(INDEX.read_text(encoding="utf-8")) == []
     source = script_source()
-    assert "method:\"POST\"" not in source and "method: \"POST\"" not in source
+    assert "method: \"POST\"" not in source
+    from tests.test_no_control_exists_anywhere_on_the_page import LC_FETCH_ARGS, MC_FETCH_ARGS
+    post_calls = re.findall(r'`[^`]*`,\{method:"POST"\}', source)
+    assert post_calls == [MC_FETCH_ARGS, LC_FETCH_ARGS], (
+        "a new POST call appeared beyond the two pinned write routes (long_term "
+        "council proposals, manual close): no capital-ledger control was added")
     assert "capital_event" not in source and "/api/capital" not in source
     assert "tbot" + ".capital" not in source

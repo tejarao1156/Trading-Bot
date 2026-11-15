@@ -28,6 +28,15 @@ EXPIRY = dt.date(2026, 9, 18)
 # The capture the cost measurements below are taken from.
 SNAP_ASOF = dt.date(2026, 9, 3)
 
+# OPERATOR-MANUAL-CLOSE (9 Nov 2026): `should_exit` can never return this reason -- it is
+# constructed directly by `Engine._run_exits`'s own short circuit (`ExitDecision(ExitReason.
+# OPERATOR_MANUAL, ...)`) BEFORE `should_exit` is even called for that position, exactly like
+# the engine's `is_long_term` branch never reaches `should_exit` either. The two exhaustive scans
+# below ("every reason has a worked example") are specifically about what `should_exit` itself
+# can return, so this one is excluded by name rather than given an unreachable `decide(...)`
+# case. See `tests/test_manual_close_engine_short_circuit.py` for OPERATOR_MANUAL's own coverage.
+NOT_PRODUCED_BY_SHOULD_EXIT = frozenset({ExitReason.OPERATOR_MANUAL})
+
 
 def decide(**kw):
     base = dict(now=NOW, entry_price=1.20, mark=1.20, opened_at=NOW,
@@ -430,7 +439,8 @@ def test_every_exit_reason_can_actually_fire():
                 reason="TR-DON(10) adverse edge, still holding"),
             rules=ExitRules(trend_mode="act")),
     }
-    assert set(cases) == set(ExitReason), "a reason with no worked example"
+    assert set(cases) | NOT_PRODUCED_BY_SHOULD_EXIT == set(ExitReason), (
+        "a reason with no worked example")
     for reason, decision in cases.items():
         assert decision.reason is reason, (
             f"{reason} did not fire on an input built to trigger it; "
@@ -1048,7 +1058,8 @@ def test_every_exit_reason_still_fires_with_a_sellable_price_supplied():
                 reason="TR-DON(10) adverse edge, still holding"),
             rules=ExitRules(trend_mode="act")),
     }
-    assert set(cases) == set(ExitReason), "a reason with no worked example"
+    assert set(cases) | NOT_PRODUCED_BY_SHOULD_EXIT == set(ExitReason), (
+        "a reason with no worked example")
     for reason, decision in cases.items():
         assert decision.reason is reason, (
             f"{reason} did not fire with a sellable price supplied; "

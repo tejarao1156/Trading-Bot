@@ -21,14 +21,14 @@ from types import SimpleNamespace
 import pytest
 
 import tbot.app as app_module
-from tbot.compute.macd_rsi import STRATEGY
 from tbot.data.bars import BarSeries
 from tbot.data.chain import ChainSnapshot
 from tbot.engine import CycleResult
 from tbot.market_calendar import ET
 from tbot.ops.health import Level
 from tbot.risk.portfolio import Lot, Position
-from tbot.storage import macd_rsi as store
+from tbot.shadow_learning.compute.macd_rsi import STRATEGY
+from tbot.shadow_learning.storage import macd_rsi as store
 from tests.macd_rsi_support import (
     Tape,
     bucket_close,
@@ -71,9 +71,26 @@ def _app(tmp_path, tape: Tape, *, env=None, expiry: dt.date = EXPIRY, drive: boo
     """A whole application, network replaced, the Webull bar book replaced by the synthetic tape."""
     from tbot.app import build
 
-    base = {"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "false"}
+    # These scenes are about WHICH refusal speaks (one position at a time, a cool-off after a
+    # sale), and each needs a second signal to reach it. FRIDAY-MODE (19 Oct 2026) took the day's
+    # trades and the strategy's fires to one, briefly making the count speak first; an explicit
+    # override here restored 15/10 for this fixture only. The operator's 27 Oct 2026 decision
+    # reverted the DEFAULT itself back to 15/10, so the override is redundant and removed: no
+    # fixture-only input is needed, and a scene that still wants one-a-day passes its own ``env=``
+    # (line ~206 below).
+    base = {
+        "TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "false",
+        # LEGACY_REAL_TIER (TIER-PROMOTION, 5 Nov 2026): this whole file is about the MACD/RSI
+        # strategy reaching the venue, which needs it in the "act" tier; macd_rsi_mode defaults
+        # to "shadow" now. See tests/legacy_real_tier.py.
+        "TBOT_MACD_RSI_MODE": "act",
+    }
     if not drive:
         base["TBOT_OPENING_DRIVE_ENABLED"] = "false"
+    else:
+        # The one scene that leaves the drive enabled also needs it in the "act" tier to
+        # reach the venue (same TIER-PROMOTION reason as TBOT_MACD_RSI_MODE above).
+        base["TBOT_OPENING_DRIVE_MODE"] = "act"
     app = build({**base, **(env or {})})
     bars = one_minute(tape.sessions)
     static = _chain(dt.datetime(2026, 11, 19, 11, 0, tzinfo=ET), expiry)
@@ -287,9 +304,12 @@ def test_a_macd_rsi_cooloff_was_not_held_after_its_own_sale(tmp_path, call_tape)
 
 # ---------------------------------------------------------------------------- R17 stays
 def test_the_r17_blackout_refusal_was_not_recorded(tmp_path, call_tape):
+    # `full`: the refusal is recorded when R17 refuses. The paper default is now `same_day`
+    # (R17-SAME-DAY, 19 Oct 2026), which admits this order; the twin below holds that mode.
     tape = retarget(call_tape, BLACKOUT_DAYS)
     day = BLACKOUT_DAYS[-1]
-    app = _app(tmp_path, tape, expiry=dt.date(2026, 10, 30))
+    app = _app(tmp_path, tape, expiry=dt.date(2026, 10, 30),
+               env={"TBOT_EARNINGS_BLACKOUT_MODE": "full"})
     try:
         result = app.run_once(_utc(now_after_close(day, tape.fires_at, 30)))
         assert not _macd_orders(result), "the earnings blackout let a MACD/RSI order through"
@@ -297,6 +317,33 @@ def test_the_r17_blackout_refusal_was_not_recorded(tmp_path, call_tape):
         assert row["outcome"].startswith("refused-by-") and "R17" in row["outcome"], row["outcome"]
         assert row["occ_symbol"] and "R17" in (row["outcome_detail"] or "")
         assert app.macd_rsi.log.fires_on(day) == 0
+    finally:
+        app.close()
+
+
+def test_the_macd_rsi_lot_opened_in_the_blackout_was_still_open_after_the_flatten(
+        tmp_path, call_tape):
+    """R17-SAME-DAY, through ``build()``: on Tue 20 Oct (inside the earnings blackout) the paper
+    default admits the MACD/RSI order, the row says it filled, and the lot is flat after the
+    session-end flatten (15:30 ET on the day before a release) -- so it is never held through
+    Wednesday's report. The contract expires after the report (30 Oct), which the spanning half
+    would have refused had it not been lifted for the same-day window."""
+    tape = retarget(call_tape, BLACKOUT_DAYS)
+    day = BLACKOUT_DAYS[-1]
+    app = _app(tmp_path, tape, expiry=dt.date(2026, 10, 30))
+    try:
+        result = app.run_once(_utc(now_after_close(day, tape.fires_at, 30)))
+        assert _macd_orders(result), f"the same-day window did not admit the order: {result.errors}"
+        row = next(r for r in store.read_day(app.conn, day) if r["status"] == "signal")
+        assert row["outcome"] == "filled", row
+        assert app.engine.portfolio.open_positions, "the fixture bought nothing"
+        # The one-hour hold limit sells it long before the flatten when the trend is not with it
+        # (here at 15:29, "held 4.2 trading hours against a 1.0h limit"); the flatten is the
+        # backstop, and 15:31 is after it starts on this day. Either way it is flat by then.
+        for hh, mm in ((15, 29), (15, 31)):
+            app.run_once(_utc(dt.datetime.combine(day, dt.time(hh, mm), tzinfo=ET)))
+        assert not app.engine.portfolio.open_positions, (
+            "the MACD/RSI lot was still open after the 15:30 flatten the day before the report")
     finally:
         app.close()
 
@@ -391,7 +438,7 @@ def test_the_drive_and_the_signal_desk_changed_when_macd_rsi_was_on(tmp_path, ca
 
 
 def test_the_existing_proposers_were_edited_by_the_macd_rsi_build():
-    from tbot.compute import opening_drive, signal_desk
+    from tbot.shadow_learning.compute import opening_drive, signal_desk
 
     sources = {
         "select_contract": inspect.getsource(opening_drive.select_contract),
@@ -409,12 +456,55 @@ def test_the_existing_proposers_were_edited_by_the_macd_rsi_build():
 BASE_DIGESTS: dict[str, str] = {
     # sha256 of each existing proposer function's source at the base commit ac71dd1, taken before
     # the MACD/RSI build touched anything. An intentional edit to one of them updates its digest in
-    # the same commit.
-    "select_contract": "309e7d278e6c1840a115c043e9bb8299492b4d15f498af744a70c850f4474f8d",
-    "read_drive": "98fcb2a473a2c6cfa6fc121796d360f7ae179e634c7fe7dd55f46f6ae5281e38",
-    "DriveFilter": "d584d99edcd723fe0efadc51f0c49ea7c7bee7ad84b0f311f587d5691dde0088",
-    "propose_signal_desk": "4f0b81b5360d4f7aa47bb1d9d2d4a520efce4bc5347b6c60bc33446bfe8e1663",
-    "_opening_drive_intents": "fb681310a784444ff526fc61efdfdc290217470af2940ad30250921ca0b27215",
+    # the same commit. FRIDAY-MODE (19 Oct 2026) edited three on purpose and updated their digests here:
+    # `select_contract` and `DriveFilter` (the rich-expiry skip refuses an expiry with no reading; the
+    # float in force reaches the budget) and `_opening_drive_intents` (the float is handed to
+    # `drive_budget`, `select_contract` and `drive_funnel`). The MACD/RSI build's own claim -- it edited
+    # none of them -- is unchanged: `read_drive` and `propose_signal_desk` still match the base commit.
+    # TREND-STRENGTH (29 Oct 2026) edited `read_drive` on purpose: it now also computes and
+    # threads a record-only ADX reading alongside the existing chart verdict, from the same
+    # five-minute series, and updated its digest here. `propose_signal_desk` still matches.
+    # TREND-STRENGTH-LOG (5 Nov 2026) edited `_opening_drive_intents` on purpose: it now also
+    # logs the record-only ADX reading the same way `_log_chart_verdict` already logs the chart
+    # verdict (one new `_log_trend_reading` call, no behaviour change), and updated its digest
+    # here. Every other function above still matches.
+    # RAW-FEATURE-CAPTURE (7 Nov 2026) edited `_opening_drive_intents` on purpose: the order's
+    # own `meta["drive"]` now also carries the trend reading's ADX value (nested under a new
+    # `"trend"` key, absent rather than None when `reading.trend` is None, same convention as
+    # `"chart"` beside it), so the raw-feature sibling table stops discarding it. No decision
+    # changes; only a new, additive meta key. Every other function above still matches.
+    # OPENING-DRIVE-SHADOW-GAP (9 Nov 2026) edited `_opening_drive_intents` on purpose: the
+    # confidence gate now stages a record-only counterfactual (`_stage_confidence_refusal`)
+    # before its own `return []`, so the 11-day gap this fixed (the gate refusing every cycle
+    # with nothing ever reaching `shadow_prediction`) cannot reopen silently. No decision
+    # changes; the real `return []` is untouched. Every other function above still matches.
+    # DRIVE-EARN-BACK (11 Nov 2026) edited `_opening_drive_intents` on purpose: the confidence
+    # gate's `return []` is now bypassed when, and only when, the operator has set
+    # `opening_drive_earn_back_override` true by hand -- never written by any nightly job.
+    # Every other function above still matches.
+    # SEGREGATION Group G (12 Nov 2026) edited `_opening_drive_intents`'s comments only: the
+    # earn-back module they name moved to `tbot.shadow_learning.learning.drive_earn_back`. Compared
+    # with the base tree, the shadow_learning path segment removed, the function is identical.
+    # SIGNAL-DESK-MAXIMAL-CAPTURE (13 Nov 2026) edited `propose_signal_desk` on purpose: a new
+    # `decision_features_out` out-parameter (the `readings_out` pattern, reused rather than a
+    # second mechanism) collects one dict per directional reading -- the chart/gamma reading
+    # behind it, and the fired OrderIntent's own quote/underlying age when one fires -- for
+    # `signal_desk_decision_features`, written once a cycle by
+    # `Application._record_signal_readings`. No decision changes: every existing report line,
+    # `readings_out` entry, and returned intent is unchanged. Every other function above still
+    # matches.
+    # CONSOLE-RELIABILITY (13 Nov 2026) edited `propose_signal_desk` on purpose: the per-signal
+    # call to `reading_for` now also passes `mean_reversion_rsi_low`/`_high`/`macd_cross_floor`,
+    # read from the live config, so signal_desk's own first two real tunable parameters
+    # (`tier_promotion.TUNABLE_KEYS["signal_desk"]`) actually reach the signal that reads them.
+    # No other decision changes; every existing report line, `readings_out` entry, and returned
+    # intent is unchanged for the un-tuned (default) case. Every other function above still
+    # matches.
+    "select_contract": "751e1a7af8a1c2fe3ae83d4fd89dc77b9438d54af9b1a862d6cdea71d7ec5f90",
+    "read_drive": "300f6759cfd62c92bdea96adde1793169c440993fc47672862d3547c8e0ae6b5",
+    "DriveFilter": "fdf118a46b65aec72c8caed75d68b0fdb0f18e6639f8edf46dac8c9c6f6d16b4",
+    "propose_signal_desk": "5d442bd683ad931becd36931fc0af8a388bf5b8340101a92f9a056fa992d369f",
+    "_opening_drive_intents": "770fa8bcf636d0de677e440bafb96d01b5786a6b54c483c5ecf357a279a434ff",
 }
 
 

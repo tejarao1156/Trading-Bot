@@ -595,13 +595,22 @@ def test_the_capital_command_became_a_dashboard_route():
     from tbot.web.api import DashboardState, create_app
 
     app = create_app(DashboardState())
+    pinned_write_paths = {"/api/long_term/council_proposals/{key}/apply",
+                           "/api/long_term/council_proposals/{key}/dismiss",
+                           "/api/manual_close/{occ_symbol}/request"}
     for route in app.routes:
         methods = getattr(route, "methods", None) or set()
+        if route.path in pinned_write_paths:
+            assert methods - {"GET", "HEAD", "OPTIONS"} == {"POST"}, (route.path, methods)
+            continue
         assert methods <= {"GET", "HEAD"}, (route.path, methods)
     root = Path(__file__).resolve().parents[1] / "src" / "tbot" / "web"
     forbidden = ("tbot.capital", "from tbot import capital", "insert_capital_events",
                  "record_capital_events")
-    for source in root.rglob("*.py"):
+    # The web layer includes long_term's own page reader, which moved under
+    # tbot.paper_trading.web (segregation F, 11 Nov 2026).
+    for source in [*root.rglob("*.py"),
+                   *(root.parent / "paper_trading" / "web").rglob("*.py")]:
         text = source.read_text()
         for needle in forbidden:
             assert needle not in text, f"{source.name} reaches the capital writer: {needle}"
@@ -613,7 +622,8 @@ def test_the_capital_command_became_a_dashboard_route():
             imported.update(f"{node.module}.{a.name}" for a in node.names)
         elif isinstance(node, ast.Import):
             imported.update(a.name for a in node.names)
-    assert not [m for m in imported if m.startswith("tbot.web")], imported
+    assert not [m for m in imported
+                if m.startswith(("tbot.web", "tbot.paper_trading.web"))], imported
 
 
 def test_the_defaults_state_every_recommended_choice():

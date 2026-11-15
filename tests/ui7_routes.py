@@ -119,6 +119,87 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
          "basis": "recorded", "shift": 0.0, "effective_age_s": 6.0,
          "divergence_dollars": 0.0}]}
     r["/api/shadow"] = shadow_payload()
+    # SHADOW-PNL (6 Nov 2026): the shadow side's own today/week/all-time split,
+    # `graded_by_signal`'s own statistics, synthetic but shaped exactly as
+    # `_shadow_pnl_payload` serves it.
+    _shadow_pnl_week = {
+        "by_signal": [
+            {"signal": "opening_drive", "n": 31, "wins": 10, "losses": 21,
+             "unknown": 0, "net_dollars": -120.5, "sessions": 5,
+             "effective_n": 6, "independent_wins": 2, "win_rate": 0.3226}],
+        "rows_read": 31, "excluded_degraded": 0}
+    r["/api/shadow_pnl"] = {
+        "available": True, "asof": now_et()[:10],
+        "today": {"by_signal": [], "rows_read": 0, "excluded_degraded": 0},
+        "week": _shadow_pnl_week, "all_time": _shadow_pnl_week,
+        "open_by_signal": {"opening_drive": 0},
+        "strategy_groups": {
+            "opening_drive": ["opening_drive"], "macd_rsi": ["macd_rsi"],
+            "long_term": ["long_term"],
+            "signal_desk": ["conviction", "momentum", "mean_reversion",
+                           "macd_cross", "negative_gamma"]},
+        "strategy_tiers": {
+            "opening_drive": "shadow", "macd_rsi": "shadow",
+            "long_term": "paper",
+            "signal_desk": "shadow"},
+        "no_data_strategies": [],
+    }
+    # STRATEGY-BOXES (6 Nov 2026): one box per strategy, synthetic but shaped
+    # exactly as `_strategy_boxes_payload` serves it. `long_term` only under
+    # `paper`; every other strategy, plus the lab books, only under `shadow`.
+    _empty_split = {"wins": [], "losses": []}
+    _empty_trend_window = {"wins": 0, "losses": 0, "win_change_pct": None,
+                           "loss_change_pct": None}
+    _empty_trend = {k: dict(_empty_trend_window)
+                    for k in ("day", "week", "two_weeks", "four_weeks")}
+    _box = {"potential": None, "open": None, "closed": _empty_split,
+           "all": _empty_split, "last_trade_at": None, "tier": "shadow",
+           "trend": dict(_empty_trend)}
+    r["/api/strategy_boxes"] = {
+        "available": True, "asof": now_et()[:10],
+        "paper": {"long_term": {**_box, "tier": "paper"}},
+        "shadow": {name: dict(_box) for name in
+                  ("opening_drive", "macd_rsi", "signal_desk")},
+        "lab_books": {}, "lab_books_note": None,
+    }
+    # TRADE-LEARNING-LOOP (7 Nov 2026): parameter proposals + demotion verdicts,
+    # synthetic but shaped exactly as the real endpoint serves it.
+    r["/api/parameter_proposals"] = {
+        "available": True, "proposals": [],
+        "demotions": {name: {"verdict": "review", "reasons": [], "independent_n": 0}
+                     for name in ("opening_drive", "macd_rsi", "signal_desk",
+                                  "long_term")},
+    }
+    # Audit 2026-11-07 section 3.7: model-proposed Strategy Lab books, active and
+    # rejected alike -- synthetic but shaped exactly as the real endpoint serves it.
+    r["/api/model_proposed_books"] = {"available": True, "proposals": []}
+    # SHADOW-AUTO-PROMOTE (9 Nov 2026): every automatic settings switch-over, synthetic but
+    # shaped exactly as the real endpoint serves it. Empty is correct and current today.
+    r["/api/shadow_auto_promotions"] = {"available": True, "promotions": []}
+    # The LLM Council tab (8 Nov 2026): the nightly parameter-council review -- synthetic
+    # but shaped exactly as the real endpoint serves it. Empty is correct and current today.
+    r["/api/llm_council"] = {"available": True, "status": "not_produced", "entries": None}
+    # The daily review panel (9 Nov 2026): the once-a-day, end-of-session per-strategy
+    # read-back -- synthetic but shaped exactly as the real endpoint serves it
+    # (``_daily_review_unavailable``'s own "not_produced" shape). Nothing has been
+    # written yet in-session, which is the honest, current state.
+    r["/api/daily_review"] = {"available": False, "status": "not_produced",
+                              "note": "no board has been written yet", "written_at": None,
+                              "days": None, "tokens": None}
+    # DRIVE-EARN-BACK (11 Nov 2026): opening_drive's real-trading readiness -- synthetic but
+    # shaped exactly as the real endpoint serves it. Not yet eligible is the honest, current
+    # state.
+    r["/api/drive_earn_back"] = {
+        "available": True, "eligible": False, "trades": 0, "trading_days": 0,
+        "win_rate": None, "avg_pnl_dollars": None, "override_active": False, "reasons": []}
+    # LLM-CONSOLE (13 Nov 2026): the per-strategy, per-day merge of the review/discussion
+    # boards and the tuning/promotion data above -- synthetic but shaped exactly as the real
+    # endpoint serves it. Nothing recorded yet in-session is the honest, current state.
+    r["/api/llm_console"] = {"available": True, "gate": None,
+                             "strategies": {name: {"days": [], "proposals": [],
+                                                   "demotion": None, "auto_promotions": []}
+                                           for name in ("opening_drive", "macd_rsi",
+                                                        "long_term", "signal_desk")}}
     # MC-1: the money-confidence banner's read (synthetic numbers, as_of a
     # moment ago so the banner is not drawn stale).
     r["/api/money_confidence"] = {
@@ -223,6 +304,12 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
     # MACD/RSI pages: the record-only watcher's per-symbol pages in ONE read (symbol=all),
     # in the shape ``macd_rsi_watch_view.payload_all`` serves them. Synthetic.
     r["/api/watch_macd_rsi"] = watch_macd_rsi_payload()
+    # Two reads this fixture never served, so that a real browser logged a 404 console error for each
+    # and every real-browser test that asserts "no console error" failed on them (found 3 Nov 2026,
+    # when Chromium was first installed here; red at the base commit too): the Home tab's long-term
+    # block and the Features tab's catalogue. Synthetic, in the shape each handler serves.
+    r["/api/long_term"] = long_term_payload()
+    r["/api/strategy_status"] = strategy_status_payload()
     return r
 
 
@@ -336,3 +423,29 @@ def research_daily_payload() -> dict:
                    "person has registered",
         "not_a_recommendation": "measured on recorded quotes; nothing here promotes, demotes "
                                 "or sizes anything"}
+
+
+def long_term_payload() -> dict:
+    """``/api/long_term`` as ``long_term_view.payload`` serves it: switched on, nothing held yet."""
+    return {
+        "paper_experiment": "PAPER EXPERIMENT, NOT A MEASURED EDGE. The long-term rule is being run "
+                            "because the operator decided to run it. No profit is promised.",
+        "enabled": True, "available": True, "now": now_et(seconds=1), "open_positions": [],
+        "n_open": 0, "n_closed_trades": 0, "sample_floor": 30, "insufficient": True,
+        "label": "INSUFFICIENT: 0 of 30 closed trades. These are counts, not findings."}
+
+
+def strategy_status_payload() -> dict:
+    """``/api/strategy_status`` as ``_strategy_status_payload`` serves it. Synthetic rows."""
+    rows = [
+        {"name": "opening_drive", "status": "live",
+         "description": "Buys the first move off the official open.",
+         "evidence": "A decision acted on by the operator; not a measured edge."},
+        {"name": "long_term", "status": "built_off",
+         "description": "Buys a 14 to 90 day contract and sells at a 15% gain.",
+         "evidence": "Over a negative backtest; credence 5%."},
+        {"name": "spy_qqq_live", "status": "not_built",
+         "description": "Trades SPY and QQQ.", "evidence": "Shelved by the operator."}]
+    return {"available": True, "features": rows, "states": ["live", "built_off", "not_built"],
+            "counts": {"live": 1, "built_off": 1, "not_built": 1}, "note": "synthetic catalogue"}
+

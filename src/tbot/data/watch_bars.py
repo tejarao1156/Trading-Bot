@@ -13,7 +13,7 @@ _an_order`` holds the watcher's import closure to that.
 **The request budget, stated.** At most ONE bars request per symbol per cycle (the book makes at
 most one), two symbols in session, so at most two a cycle; before the open one request per symbol
 per :data:`PREMARKET_EVERY_S`. TSLA's scan asks 27 / 31 / 33 option requests (p50 / p90 / max) of a
-48-per-60-s window (``docs/audit/research/design-universe-spy-qqq-2026-10-16.md``). The bars
+60-per-60-s window (``docs/audit/research/design-universe-spy-qqq-2026-10-16.md``). The bars
 endpoint is a different endpoint with its own venue limit, but the key is one, so the watcher is a
 guest: :class:`RequestGate` lets it ask only when (a) the TSLA chain is not in a breaker, (b) the
 TSLA bars book is not in a breaker, (c) the shared option-snapshot window the chain counts in
@@ -64,8 +64,8 @@ SYMBOL_CATEGORY: dict[str, str] = {"SPY": "US_ETF", "QQQ": "US_ETF", "TSLA": "US
 MIN_OPTION_ROOM = 12
 """Free requests the shared option-snapshot window must show for the watcher to ask. Twelve is the
 held-position watch's own ceiling (``watch_max_requests_per_60s``), so while the chain and a held
-lot's watch are using the window the watcher yields. After a normal scan (27-33 of 48) 15-21 are
-free; after a cold first cycle (up to 48) none."""
+lot's watch are using the window the watcher yields. After a normal scan (27-33 of 60) 27-33 are
+free; after a cold first cycle (up to 60) none."""
 
 OWN_CAP_PER_60S = 6
 """The watcher's own sends in any rolling 60 s, all symbols together: two symbols at one a cycle
@@ -123,12 +123,17 @@ class RequestGate:
     is read as HELD (an unknown state is not a licence to ask).
 
     ``clock`` (WATCH-GATE-CLOCK, 19 Oct 2026) is the wall clock the windows are judged at. The
-    watcher runs AFTER the tick but is handed the cycle's START instant; the chain stamps each
-    send with the wall clock 15 to 22 s later, so judged at the start, this cycle's scan counted
-    as 'future' (inside the limiter's skew allowance) and last cycle's as 'past': two scans, 0 of
-    48 free, and the watcher asked nothing all session. The windows are judged at the LATER of the
-    caller's instant and ``clock()``. A clock that is absent, raises, is naive or runs behind the
-    caller is not used, which can only count more of the chain's sends, never fewer.
+    watcher runs AFTER the tick but is handed the cycle's START instant. The chain stamps each
+    send with the cycle start plus the seconds spent inside the scan
+    (``WebullChainBuilder._dispatch_instant``), so a stamp is about 1.2 to 1.6 s BEHIND the wall
+    clock (independent verifier, live ledger, 19 Oct 2026); it is not 15 to 22 s ahead of the
+    cycle start. The limiter counts a window of (t - 60 s, t + 120 s] around the judging instant
+    ``t``. The cycle period is 60.2 s. Judged at the cycle start, that window held all of this
+    cycle's scan (stamped after ``t``, inside the 120 s skew allowance) and nearly all of last
+    cycle's scan (only its first 0.2 s fell out): two scans counted, 0 of 48 free, and the watcher
+    asked nothing all session. The windows are judged at the LATER of the caller's instant and
+    ``clock()``. A clock that is absent, raises, is naive or runs behind the caller is not used,
+    which can only count more of the chain's sends, never fewer.
     """
 
     def __init__(self, ledger_dir: str | Path | None = None, *,

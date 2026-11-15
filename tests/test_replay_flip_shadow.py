@@ -24,7 +24,7 @@ from pathlib import Path
 
 import pytest
 
-from tbot.research import flip_shadow as fs
+from tbot.shadow_learning.research import flip_shadow as fs
 from tests import _flip_shadow_support as sup
 from tests._flip_shadow_support import DAY, at
 
@@ -438,7 +438,7 @@ def test_the_flip_replay_called_a_model_or_a_broker():
     brokers = {m for m in loaded if m.startswith("tbot.broker")}
     assert brokers <= {"tbot.broker", "tbot.broker.base", "tbot.broker.fees"}, sorted(brokers)
     for mod in ("tbot.app", "tbot.engine", "tbot.llm", "tbot.agents", "tbot.learning.shadow",
-                "tbot.web"):
+                "tbot.web", "tbot.paper_trading.web"):
         assert not [m for m in loaded if m == mod or m.startswith(mod + ".")], mod
     sdk = sorted(m for m in loaded if m.split(".")[0] in ("webull", "alpaca", "ib_insync"))
     assert not sdk, f"a brokerage SDK is loaded by the replay: {sdk}"

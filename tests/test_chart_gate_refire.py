@@ -29,14 +29,6 @@ from pathlib import Path
 import pytest
 
 from tbot.app import build
-from tbot.compute.opening_drive import (
-    CHART_GATE_KEY,
-    CHART_REFIRE_GAP_KEY,
-    DIRECTIONAL_KEY,
-    MOVE_CHANGE_AGREES_KEY,
-    MOVE_CHANGE_KEY,
-    OpeningDriveLog,
-)
 from tbot.config import (
     CHART_GATE_PINNED,
     CHART_GATE_RANGES,
@@ -45,12 +37,21 @@ from tbot.config import (
     load_config,
     standing_rollback_rows,
 )
+from tbot.shadow_learning.compute.opening_drive import (
+    CHART_GATE_KEY,
+    CHART_REFIRE_GAP_KEY,
+    DIRECTIONAL_KEY,
+    MOVE_CHANGE_AGREES_KEY,
+    MOVE_CHANGE_KEY,
+    OpeningDriveLog,
+)
 from tbot.storage import config_sync
 from tbot.storage.config_sync import apply_overlay, remedy_for
 from tbot.storage.config_table import BOUNDS, validate_overlay
 from tests.chart_gate_tape import NOW, find_cut
 from tests.legacy_drive_trigger import LEGACY_DRIVE_TRIGGER
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
+from tests.legacy_friday import LEGACY_FRIDAY
 from tests.test_chart_gate import DAY, _chart, _drive_bars, _read
 from tests.test_quick_profit_fix_rollback import _Rows, _Table
 
@@ -77,7 +78,7 @@ def cfg():
     # PURPOSE (13 Oct 2026, DRIVE-TRIGGER): its subject is the chart-agrees gap of ten SHORTENING
     # the base and the sentences that name each condition. The one-minute base gap, where the
     # chart-agrees number is moot, is `tests/test_drive_trigger.py`.
-    return load_config({}) | {"opening_drive_max_fires_per_day": 15,
+    return load_config({}) | LEGACY_FRIDAY | {"opening_drive_max_fires_per_day": 15,
                               "opening_drive_end_min": 360.0, "chart_gate_mode": "veto",
                               **LEGACY_ENTRY_HORIZON, **LEGACY_DRIVE_TRIGGER}
 
@@ -207,7 +208,7 @@ def test_a_restart_forgot_the_move_the_last_fire_was_taken_at(tmp_path):
 # =========================================================================================
 def test_the_refire_move_change_was_read_by_the_drive_and_reachable_by_nothing():
     """A wiring audit (13 Oct 2026): ``drive_refire_min_move_change`` was read by ``read_drive``
-    and ``research.entry_arms`` and was not a declared key, so no ``TBOT_*`` line and no
+    and ``shadow_learning.research.entry_arms`` and was not a declared key, so no ``TBOT_*`` line and no
     settings row could reach it. It is declared, at the value the reader fell back to (the
     trigger's, 0.003, then). It is its own number now: the trigger moved to 0.0015 on paper by the
     operator's decision (DRIVE-TRIGGER) and this one stayed, declared, at 0.003."""
@@ -293,7 +294,9 @@ def test_the_faster_refire_bypassed_the_daily_cap_or_the_cool_off(cfg):
     assert ok.fires is True
 
     # (2) nothing downstream reads the new keys
-    downstream = [p for p in (SRC / "risk", SRC / "engine.py", SRC / "broker")
+    # (paper_trading/risk: long_term's own exits, moved out of risk/ by segregation F)
+    downstream = [p for p in (SRC / "risk", SRC / "paper_trading" / "risk", SRC / "engine.py",
+                              SRC / "broker")
                   for p in ([p] if p.is_file() else sorted(p.rglob("*.py")))]
     for path in downstream:
         text = path.read_text()
@@ -339,7 +342,7 @@ def test_the_daily_trade_cap_and_the_cost_gate_still_bound_a_relaxed_drive():
     def tick(config_over, *quotes):
         snap = snapshot_of(*quotes, at=at)
         eng = engine(ladder_confirmed_up(at), snap, now=at,
-                     config=load_config(env={}) | relaxed | config_over,
+                     config=load_config(env={}) | LEGACY_FRIDAY | relaxed | config_over,
                      propose=lambda *_: [buy_intent(x, at) for x in quotes])
         result = eng.tick(at)
         rules = {v.rule for d in result.decisions for v in d.failures}
@@ -480,7 +483,7 @@ def test_every_chart_gate_key_has_a_declaration_a_bound_and_an_env_line():
     read by ``read_drive`` through its named constant."""
     from tbot.config import ENV_OVERRIDES
 
-    tree = ast.parse((SRC / "compute" / "opening_drive.py").read_text())
+    tree = ast.parse((SRC / "shadow_learning" / "compute" / "opening_drive.py").read_text())
     consts = {t.id: n.value.value for n in tree.body if isinstance(n, ast.Assign)
               for t in n.targets if isinstance(t, ast.Name) and isinstance(n.value, ast.Constant)}
     for name, key in (("CHART_GATE_KEY", CHART_GATE_KEY),

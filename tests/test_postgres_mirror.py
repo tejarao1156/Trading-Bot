@@ -77,8 +77,25 @@ def test_the_real_schema_translates_without_leftovers():
     # and `trade_postmortem` (PM-1), why each closed Webull trade made or lost
     # money: written once, final, append-only on the mirror, and `capital_event`
     # (CAPITAL-CORE), the operator's deposits, withdrawals and reserve releases:
-    # append-only, keyed on the mirror by `event_key`. Eighteen in all.
-    assert out.count("BIGSERIAL") == 18
+    # append-only, keyed on the mirror by `event_key`, and `position_price_snapshot`,
+    # the record-only per-cycle bid/ask/mark of every held position -- never mirrored
+    # (not in LEDGER_TABLES), but its own CREATE TABLE still translates like every
+    # other table's, and `strategy_parameter_candidate` (TRADE-LEARNING-LOOP candidate
+    # framework, 8 Nov 2026), a parallel, zero-risk test of a parameter-tuner proposal --
+    # local disk only, never mirrored, but its own CREATE TABLE still translates too, and
+    # `strategy_parameter_auto_promotion` (SHADOW-AUTO-PROMOTE, 9 Nov 2026), the audit trail
+    # of the one mechanism that may write a live settings row with no human approval step --
+    # local disk only, never mirrored, but its own CREATE TABLE still translates too, and
+    # `manual_close_request` (OPERATOR-MANUAL-CLOSE, 9 Nov 2026) -- local disk only, never
+    # mirrored, its own CREATE TABLE still translates too. `post_exit_price_trace`, its sibling
+    # from the same change, has a composite primary key and adds no BIGSERIAL. And
+    # `long_term_prediction` (SEGREGATION Group E, 11 Nov 2026), long_term's own copy of
+    # shadow_prediction -- local disk only, never mirrored; its two siblings from the same
+    # change have composite primary keys and add no BIGSERIAL. And `long_term_proposal_resolution`
+    # (LLM-CONSOLE, 13 Nov 2026), the record of every Apply/Reject click on a long_term council
+    # proposal -- local disk only, never mirrored, but its own CREATE TABLE still translates too.
+    # Twenty-four in all.
+    assert out.count("BIGSERIAL") == 24
     assert "PRAGMA" not in out and "AUTOINCREMENT" not in out
     assert not [ln for ln in out.splitlines()
                 if " REAL " in ln or ln.rstrip().endswith(" REAL")]

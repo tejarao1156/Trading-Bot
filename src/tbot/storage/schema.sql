@@ -559,6 +559,43 @@ CREATE INDEX IF NOT EXISTS ix_shadow_pending
 CREATE INDEX IF NOT EXISTS ix_shadow_market_date
     ON shadow_prediction(market_date);
 
+-- When a strategy's own parameters last changed (TIER-PROMOTION, 5 Nov 2026). See
+-- tbot.learning.tier_promotion.
+--
+-- A SIBLING of shadow_prediction, not a column on it, for the SAME reason
+-- shadow_prediction_context below is one: shadow_prediction is the one table the whole learning
+-- record is read from, and this is written so rarely (a parameter changes a handful of times a
+-- year, not once a cycle) that putting it there would mean stamping a version onto every row of
+-- the hot path to answer a question one row per change already answers. The eligibility clock
+-- (CLAUDE.md section 5: "lessons are point-in-time gated") is DERIVED, never stored on the
+-- prediction row: a strategy's current window is every `shadow_prediction` row with
+-- `cycle_at >= ` the latest row here for that strategy, or every row ever recorded when this
+-- table holds none for it yet (version 1, implicit, never bumped). A strategy with no row here
+-- has never had its parameters changed since it started being tracked.
+--
+-- `started_at` is the operator's clock (the instant the new parameters took effect, tz-aware),
+-- never this table's own `recorded_at` (when the row was written) -- the two can differ when a
+-- change is recorded after the fact, and the eligibility window must cut on the former.
+-- Idempotent on (strategy, version): a retried bump cannot duplicate a version number, and the
+-- version is assigned by reading the table's own maximum, never passed in by the caller, so a
+-- crash between the read and the write just repeats the read next time rather than colliding.
+-- Local disk only, like shadow_prediction; not on the Postgres mirror list.
+CREATE TABLE IF NOT EXISTS strategy_parameter_version (
+    strategy        TEXT NOT NULL,
+    version         INTEGER NOT NULL,
+    started_at      TEXT NOT NULL,   -- ISO, tz-aware: the cutoff shadow_prediction.cycle_at is compared against
+    reason          TEXT,            -- human note on what changed, optional
+    recorded_at     TEXT NOT NULL,   -- ISO, tz-aware: when this row was written, never the cutoff
+    PRIMARY KEY (strategy, version)
+);
+-- Ascending, not descending: the one reader (`current_parameter_version`) orders DESC in its
+-- own query and the planner can walk an ascending index backwards just as well, and `DESC` as a
+-- bare word inside an index definition is exactly what the schema's own Postgres translator
+-- cannot parse (test_the_real_schema_leaves_no_reserved_word_bare) -- a correctness-free word
+-- costs a mirror outage for free.
+CREATE INDEX IF NOT EXISTS ix_strategy_parameter_version_strategy
+    ON strategy_parameter_version(strategy, version);
+
 -- What a shadow prediction's own reason to exist was measured on (LEARN-RICH-SHADOW).
 --
 -- A SIBLING of shadow_prediction, not columns on it, on purpose: `shadow_prediction` is the
@@ -589,6 +626,154 @@ CREATE TABLE IF NOT EXISTS shadow_prediction_context (
 );
 CREATE INDEX IF NOT EXISTS ix_shadow_context_signal_date
     ON shadow_prediction_context(signal, market_date);
+
+-- The raw decision-time values a strategy actually read, that `shadow_prediction` itself has
+-- no column for (RAW-FEATURE-CAPTURE, 7 Nov 2026). The operator's own words: "can you store all
+-- these values... at what time, at what price, and all these parameters... so that in the
+-- future we can make it to learn."
+--
+-- A SIBLING of shadow_prediction, not columns on it, for the same reason shadow_prediction_context
+-- is one, immediately above: shadow_prediction is the hot-path table every signal writes and
+-- every older reader already knows the shape of. Written by the SAME function that writes the
+-- prediction (`storage.shadow.record_shadow_candidate`, its `features` argument), in the same
+-- lock, only when that prediction was itself written, under the same UTC `cycle_at` string --
+-- the join is on the prediction's own natural key, exactly like the context table.
+--
+-- `od_*` columns are the opening drive's own reading (`DriveReading`/`ChartVerdict`/
+-- `TrendStrengthReading`); `mr_*` columns are `macd_rsi`'s own reading (`BarReading`, read as
+-- `r` at its call site); `ss_*` columns are `strategy_space`'s own evidence for the firing side
+-- (`Fire.strength`, `SideEvidence.bound`/`mean`/`sd`/`n`/`score` -- `bound`/`score` are exactly
+-- what `strategy_space_bound_z` feeds into `mean - z*sd/sqrt(n)`/`mean/sd - z/sqrt(n)`;
+-- RAW-FEATURE-CAPTURE-SS, 8 Nov 2026). A row carries ONLY the columns its own signal actually
+-- has -- an opening_drive row's `mr_*`/`ss_*` columns are NULL, a macd_rsi row's `od_*`/`ss_*`
+-- columns are NULL, a strategy_space row's `od_*`/`mr_*` columns are NULL, and a row from any
+-- other signal (signal_desk, long_term) carries none of the three, because that proposer
+-- supplies no raw numbers this table exists to hold. `volume`/`open_interest` are the one pair
+-- every signal's candidate quote already carries, win or lose which proposer fired.
+--
+-- Unknown is not zero, same as every other table in this file: a column is NULL when the
+-- upstream reading itself was never computed (the chart/trend gate was off, the series could
+-- not be read, the source didn't publish a size), never a placeholder 0.0.
+--
+-- `od_why`/`od_bar_age_s`/`od_in_window`/`od_quote_age_s`/`od_underlying_age_s` (OD-MAXIMAL-
+-- CAPTURE, 13 Nov 2026, `docs/STRATEGY-DATA-MAXIMAL-CAPTURE-PLAN-2026-11-13.md` Tier 1 item 4):
+-- `od_why` is `DriveReading.why` verbatim, `od_bar_age_s`/`od_in_window` are
+-- `DriveReading.bar_age_s`/`.in_window`, and `od_quote_age_s`/`od_underlying_age_s` are the real
+-- `OrderIntent`'s own `quote_age_s`/`underlying_age_s` (already computed for every strategy's
+-- order, never new computation) -- `None` on the confidence-refusal counterfactual, which builds
+-- no real `OrderIntent` to read them from.
+--
+-- `mr_reason`/`mr_bar_ts`/`mr_closes_at`/`mr_age_s`/`mr_holes`/`mr_in_window`/`mr_slot_ts`
+-- (MR-MAXIMAL-CAPTURE, 13 Nov 2026, same plan doc, Tier 1 item 5): `mr_reason` is
+-- `Decision.reason` (the fuller of the two candidate text fields at this write site --
+-- `BarReading.why` is the empty string whenever a signal actually fires, since it is only ever
+-- populated on a non-`ok` state, so it is not captured here as its own column; see
+-- `docs/STRATEGY-DATA-MAXIMAL-CAPTURE-PLAN-2026-11-13.md`'s own status table for the note).
+-- `mr_bar_ts`/`mr_closes_at` are `BarReading.bar_ts`/`.closes_at`; `mr_age_s`/`mr_holes` are
+-- `BarReading.age_s`/`.holes`; `mr_in_window`/`mr_slot_ts` are `Decision.in_window`/`.slot_ts`.
+-- `mr_rsi_prev`/`mr_hist_prev` already existed before this entry (RAW-FEATURE-CAPTURE, 7 Nov
+-- 2026) -- the plan doc's own inventory of what was missing was wrong on that point, confirmed
+-- by reading this table's existing columns and `decision_features`'s existing mapping. No
+-- `mr_quote_age_s`/`mr_underlying_age_s`: `od_quote_age_s`/`od_underlying_age_s` (immediately
+-- above) are already the real `OrderIntent`'s own age fields for EVERY signal's row in this
+-- table, macd_rsi included (`decision_features`'s `quote_age_s`/`underlying_age_s` parameters
+-- are not gated by which strategy fired) -- a second, `mr_`-prefixed copy of the identical two
+-- numbers would be pure duplication, not new information.
+--
+-- WRITE-ONLY INFRASTRUCTURE as of 7 Nov 2026: nothing reads this table into any decision yet.
+-- `tbot.learning.parameter_tuner.register_measured_target` is what this is FOR -- it still
+-- honestly returns "insufficient -- no measured-target method" for every key until a later
+-- phase computes a real target off rows accumulated here. Local disk only, like the table it
+-- describes; not on the Postgres mirror list.
+CREATE TABLE IF NOT EXISTS shadow_decision_features (
+    cycle_at        TEXT NOT NULL,             -- the prediction's cycle_at, UTC ISO, verbatim
+    occ_symbol      TEXT NOT NULL,
+    signal          TEXT NOT NULL,             -- the prediction's signal (a row of another signal is not overwritten)
+    market_date     TEXT NOT NULL,             -- Eastern trading date
+    od_move             REAL,                  -- opening_drive: fraction of the official open
+    od_session_open     REAL,
+    od_last             REAL,
+    od_why              TEXT,                  -- opening_drive: DriveReading.why, free text (OD-MAXIMAL-CAPTURE)
+    od_bar_age_s        REAL,                  -- opening_drive: DriveReading.bar_age_s
+    od_in_window        INTEGER,               -- opening_drive: DriveReading.in_window, 0/1
+    od_quote_age_s      REAL,                  -- opening_drive: the real OrderIntent's own quote_age_s
+    od_underlying_age_s REAL,                  -- opening_drive: the real OrderIntent's own underlying_age_s
+    od_macd_hist        REAL,                  -- opening_drive's chart gate (CHART-GATE)
+    od_ema              REAL,
+    od_rsi              REAL,
+    od_close            REAL,
+    od_bars             INTEGER,
+    od_adx              REAL,                  -- TREND-STRENGTH, ADX(14), record-only
+    mr_rsi              REAL,                  -- macd_rsi's own BarReading
+    mr_rsi_prev         REAL,
+    mr_macd             REAL,
+    mr_signal           REAL,                  -- the MACD signal LINE, not the fired pattern's name
+    mr_hist             REAL,
+    mr_hist_prev        REAL,
+    mr_hist_prev2       REAL,
+    mr_adx              REAL,
+    mr_move_pct         REAL,
+    mr_move_mult        REAL,
+    mr_reason           TEXT,                  -- macd_rsi: Decision.reason, free text (MR-MAXIMAL-CAPTURE)
+    mr_bar_ts           TEXT,                  -- macd_rsi: BarReading.bar_ts, Eastern ISO
+    mr_closes_at        TEXT,                  -- macd_rsi: BarReading.closes_at, Eastern ISO
+    mr_age_s            REAL,                  -- macd_rsi: BarReading.age_s
+    mr_holes            INTEGER,               -- macd_rsi: BarReading.holes
+    mr_in_window        INTEGER,               -- macd_rsi: Decision.in_window, 0/1
+    mr_slot_ts          TEXT,                  -- macd_rsi: Decision.slot_ts, Eastern ISO
+    ss_strength         REAL,                  -- strategy_space: the firing Fire's own trigger reading
+    ss_bound            REAL,                  -- strategy_space: SideEvidence.bound, mean - z*sd/sqrt(n)
+    ss_mean             REAL,                  -- strategy_space: SideEvidence.mean
+    ss_sd               REAL,                  -- strategy_space: SideEvidence.sd
+    ss_n                INTEGER,               -- strategy_space: SideEvidence.n backing mean/sd/bound
+    ss_score            REAL,                  -- strategy_space: SideEvidence.score, mean/sd - z/sqrt(n)
+    volume              REAL,                  -- the candidate quote's own OptionQuote.volume
+    open_interest       REAL,
+    recorded_at     TEXT NOT NULL,
+    PRIMARY KEY (cycle_at, occ_symbol)
+);
+CREATE INDEX IF NOT EXISTS ix_shadow_features_signal_date
+    ON shadow_decision_features(signal, market_date);
+
+-- MEASUREMENT ONLY, changes no order: what a volatility-aware position size WOULD have been for
+-- a candidate the desk already sized with a fixed integer (VOL-SIZING-OVERLAY, 8 Nov 2026,
+-- docs/AUDIT-2026-11-07-full-system-review.md professional-practice comparison -- "every live
+-- strategy sizes with a fixed integer... never by volatility"). A SIBLING of shadow_prediction,
+-- same pattern and same (cycle_at, occ_symbol) key as shadow_prediction_context and
+-- shadow_decision_features, written by the SAME function and under the SAME lock, only when the
+-- prediction itself was written.
+--
+-- `shadow_prediction.quantity` already holds the actual size the desk used; this table holds
+-- ONLY the hypothetical alternative, so a reader comparing the two always joins back to the
+-- prediction row for the real number rather than this table duplicating it.
+--
+-- `iv_used` is the contract's own already-fetched implied volatility (the same `OptionQuote.iv`
+-- `shadow_prediction.iv` stores, read again here rather than re-fetched) -- NOT trailing realised
+-- volatility of the underlying, which is not available at this write site without new plumbing
+-- `view.realised_vol` never reaches `record_forward_cycle`'s call site today. Stated here, not
+-- hidden, same as every other scope limit this repository's sibling tables record. `basis`
+-- names which formula produced `vol_aware_quantity`, so a later change to the formula does not
+-- retroactively relabel an old row's number.
+--
+-- Unknown is not zero: a row with no readable IV writes NULL to `vol_aware_quantity` and
+-- `iv_used`, never a 0 or a copy of the actual quantity.
+--
+-- WRITE-ONLY INFRASTRUCTURE as of 8 Nov 2026: nothing reads this table into any decision, and
+-- nothing it computes ever changes a real or paper order's actual size. Local disk only, like
+-- the sibling tables above it; not on the Postgres mirror list.
+CREATE TABLE IF NOT EXISTS shadow_sizing_overlay (
+    cycle_at            TEXT NOT NULL,          -- the prediction's cycle_at, UTC ISO, verbatim
+    occ_symbol          TEXT NOT NULL,
+    signal              TEXT NOT NULL,          -- the prediction's signal (a row of another signal is not overwritten)
+    market_date         TEXT NOT NULL,          -- Eastern trading date
+    iv_used             REAL,                   -- the contract's own OptionQuote.iv at this cycle
+    vol_aware_quantity  REAL,                    -- the hypothetical size; NULL when iv_used is NULL
+    basis               TEXT NOT NULL,          -- which formula produced vol_aware_quantity
+    recorded_at         TEXT NOT NULL,
+    PRIMARY KEY (cycle_at, occ_symbol)
+);
+CREATE INDEX IF NOT EXISTS ix_shadow_sizing_signal_date
+    ON shadow_sizing_overlay(signal, market_date);
 
 -- One graded observation per ARM per SESSION per direction (LEARN-RICH-SHADOW 2).
 --
@@ -630,6 +815,78 @@ CREATE TABLE IF NOT EXISTS shadow_arm_session (
 );
 CREATE INDEX IF NOT EXISTS ix_shadow_arm_session_arm
     ON shadow_arm_session(arm, market_date);
+
+-- A STANDING shadow arm for selling option premium, hypothetically, continuously (S4, 8 Nov
+-- 2026 backlog item, docs/AUDIT-2026-11-07-full-system-review.md section 5/6: "every live
+-- strategy only buys... the team's own VRP study tested [selling volatility] directly (8
+-- structures, 33 real sessions) and found 0 survived -- mainly from giving up the overnight
+-- premium"). That one-off study's exact structure list and pricing/resolution rule are NOT
+-- found anywhere else in this repository (checked: `git log --all -S` for "VRP", "33
+-- sessions", "8 structures" and "volatility risk premium" across every branch matches only
+-- the audit document itself and the status file copied from it -- no commit, module, test or
+-- research note ever built or ran it). `tbot.shadow_learning.research.vrp_shadow` states this plainly and
+-- reconstructs eight STANDARD short-premium structures by name rather than inventing a
+-- replica of an unfound original; see that module's own docstring for exactly which eight and
+-- why. NOT CLAIMED: any edge -- the prior study (as described) found 0 of 8 worked, and this
+-- arm exists to keep measuring the same hypothesis forward, not to act on it.
+--
+-- NOT a sibling of `shadow_prediction` -- there is no per-candidate prediction here to join
+-- against; a structure is not any proposer's candidate, it is built independently off the
+-- cycle's own chain snapshot. The shape instead extends `shadow_arm_session` immediately
+-- above: ONE independent observation per STRUCTURE per SESSION, so the natural key is
+-- `(market_date, structure)` -- the primary key is the idempotency guard that a restart, or a
+-- loop that ticks this cycle hundreds of times, opens the structure once, not once per tick.
+-- Unlike `shadow_arm_session`, a row here is touched on EVERY cycle it is open, not written
+-- once: the legs are fixed at `opened_at` and never rewritten after that (so a later cycle's
+-- differently-selected strikes can never overwrite what was actually opened), while
+-- `last_debit_to_close`/`last_mtm_pnl`/`last_priced_at` are updated every cycle the structure
+-- stays open, continuously marking the hypothetical position to the live book exactly as the
+-- cycle that opened it saw it. `resolved`/`resolution`/`realized_*` are written exactly once,
+-- at this session's own flatten cutoff (the same same-day-only constraint every live strategy
+-- here already has -- never held overnight -- which is the literal mechanism the prior study
+-- attributed its own result to) or `UNRESOLVABLE` when a leg's contract can no longer be
+-- priced at all before that cutoff arrives.
+--
+-- Every price is pessimistic by construction, like the paper simulator: opening a SELL leg is
+-- priced at that leg's own `bid` (the worst a seller crossing the spread would receive) and a
+-- BUY leg at its own `ask`; closing reverses both. Unknown is not zero: `credit_received`,
+-- `last_debit_to_close`, `last_mtm_pnl`, `realized_debit_to_close` and `realized_pnl` are NULL
+-- whenever a leg cannot be priced that cycle, never a fabricated number, and `resolution`
+-- names `UNRESOLVABLE` rather than guessing a result. `legs` is a JSON array of
+-- `{occ_symbol, right, strike, action}`, one entry per leg, written once at open and read back
+-- (never re-derived) by every later cycle's repricing. `pricing_basis` names the one function
+-- version that produced every dollar figure in the row, so a later change to the pricing
+-- convention never retroactively relabels an old row's numbers.
+--
+-- WRITE-ONLY INFRASTRUCTURE as of 8 Nov 2026: nothing reads this table into any decision, and
+-- nothing it computes can ever build an `OrderIntent` or reach a real or paper order --
+-- `tbot.shadow_learning.research.vrp_shadow` imports no part of `tbot.engine`/`tbot.risk`/`tbot.broker`/
+-- `tbot.capital`/`tbot.money`/`tbot.app`/any proposer, enforced by
+-- `tests/test_vrp_shadow_cannot_reach_the_live_desk.py`. Local disk only, like every sibling
+-- table above it; not on the Postgres mirror list.
+CREATE TABLE IF NOT EXISTS vrp_shadow_structure (
+    market_date             TEXT NOT NULL,        -- Eastern trading date of the session
+    structure               TEXT NOT NULL,        -- short_straddle | short_strangle_16d | ...
+    expiry                  TEXT NOT NULL,        -- the expiry chosen when opened, YYYY-MM-DD
+    dte_at_open             INTEGER NOT NULL,
+    opened_at               TEXT NOT NULL,        -- UTC ISO, the cycle that first built this
+    spot_at_open            REAL NOT NULL,
+    legs                    TEXT NOT NULL,         -- JSON [{occ_symbol, right, strike, action}]
+    credit_received         REAL,                  -- dollars, pessimistic open; NULL = unpriceable
+    pricing_basis           TEXT NOT NULL,         -- which formula priced every figure in this row
+    last_priced_at          TEXT,                  -- UTC ISO of the most recent mark
+    last_debit_to_close     REAL,                   -- dollars to close right now; NULL = unpriceable
+    last_mtm_pnl            REAL,                   -- credit_received - last_debit_to_close
+    resolved                INTEGER NOT NULL DEFAULT 0,
+    resolved_at             TEXT,
+    resolution              TEXT,                   -- FLATTEN | UNRESOLVABLE
+    realized_debit_to_close REAL,
+    realized_pnl            REAL,
+    recorded_at             TEXT NOT NULL,          -- this row's own last write time
+    PRIMARY KEY (market_date, structure)
+);
+CREATE INDEX IF NOT EXISTS ix_vrp_shadow_structure_resolved
+    ON vrp_shadow_structure(resolved, market_date);
 
 -- ----------------------------------------------------- exits v2: trend shadow
 -- What the trend exit (`risk.exits.should_exit(trend=...)`) WOULD have sold,
@@ -700,6 +957,35 @@ CREATE INDEX IF NOT EXISTS ix_exit_shadow_pending
     ON exit_shadow(resolved);
 CREATE INDEX IF NOT EXISTS ix_exit_shadow_rule
     ON exit_shadow(rule, resolved);
+
+-- One row per held lot per cycle: its bid/ask/mark, nothing else. RECORD ONLY.
+-- Before this table there was no stored price between a position's entry and
+-- its exit: `Position` carries no bid/ask/mark field and the engine's own
+-- high-water-mark state lived in memory, lost on every restart. Only the
+-- entry, the exit and the peak recorded at exit time existed, so "what if
+-- the exit rule had been different" could never be answered with
+-- confidence, only guessed at. Written by
+-- `Engine._record_position_price_snapshot`, called from `_run_exits`'s own
+-- per-position loop with the exact `quote`/`mark` the real exit decision used
+-- this cycle -- no second fetch, no second source. Read by nothing that
+-- trades, and by nothing at all today: see
+-- test_nothing_reads_the_position_price_snapshot.py.
+CREATE TABLE IF NOT EXISTS position_price_snapshot (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    cycle_at      TEXT NOT NULL,           -- UTC ISO: the engine's own tick clock (`now`)
+    venue         TEXT NOT NULL,
+    occ_symbol    TEXT NOT NULL,
+    opened_at     TEXT NOT NULL,           -- ISO8601, tz-aware; the lot's key, so a
+                                            -- closed-and-reopened contract is never blended
+    bid           REAL,                    -- NULL = unknown, never 0.0
+    ask           REAL,
+    mark          REAL,
+    quote_age_s   REAL,                    -- NULL = unknown/unstamped, never 0
+    recorded_at   TEXT NOT NULL,           -- wall-clock write time, UTC ISO
+    UNIQUE (venue, occ_symbol, opened_at, cycle_at)
+);
+CREATE INDEX IF NOT EXISTS ix_position_price_snapshot_symbol
+    ON position_price_snapshot(occ_symbol, cycle_at);
 
 -- Every Databento request that could be billed, and what it cost.
 --
@@ -1014,6 +1300,10 @@ CREATE TABLE IF NOT EXISTS trade_postmortem (
     spot_out          REAL,
     iv_in             REAL,
     iv_out            REAL,
+    delta_in          REAL,     -- entry-time raw Greek (RAW-GREEKS-DAILY-REVIEW); no exit column
+    gamma_in          REAL,     -- entry-time raw Greek; was recorded in option_book, never read here
+    theta_in          REAL,     -- entry-time raw Greek
+    vega_in           REAL,     -- entry-time raw Greek
     mid_in            REAL,
     mid_out           REAL,
     elapsed_book_s    REAL,
@@ -1139,3 +1429,505 @@ CREATE TABLE IF NOT EXISTS macd_rsi_bar (
     PRIMARY KEY (day, bar_ts)
 );
 CREATE INDEX IF NOT EXISTS ix_macd_rsi_bar_ungraded ON macd_rsi_bar(side, grade_60m);
+
+-- ----------------------------------------------------------------------------
+-- OPERATOR-MANUAL-CLOSE (9 Nov 2026, paper account only, docs/CLAUDE.md section 4).
+--
+-- A one-step manual trigger -- `python -m tbot.ops.manual_close` -- asks this exact
+-- held lot to be closed right now. Never the dashboard, which stays read-only
+-- (CLAUDE.md section 7): this is a separate process the operator runs, the same
+-- pattern `capital_event` already uses for `python -m tbot.capital`. The natural
+-- key is `occ_symbol`, and the unique partial index below refuses a SECOND pending
+-- request for the same contract (SQLite has no partial-unique-by-expression
+-- shortcut here, so it is a plain unique index on `occ_symbol` for 'pending' rows
+-- only, enforced by filtering: see `tbot.storage.manual_close.insert_request`,
+-- which checks first and relies on this index as the structural backstop against
+-- a race between two writers). A resolved request (`applied`/`cancelled`/`expired`)
+-- leaves no row behind at this key, so the SAME contract can be asked again later --
+-- a new lot of it is a new request, never blocked by an old one's history.
+--
+-- Read by `Application`, once a cycle, BEFORE the exit stage runs
+-- (`Engine.manual_close_requested`). Local disk only, like `shadow_prediction` and
+-- `macd_rsi_bar`; not on the Postgres mirror list -- a request this short-lived
+-- gains nothing from a mirror and the mirror queue must never become a second path
+-- that could resubmit one.
+CREATE TABLE IF NOT EXISTS manual_close_request (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    occ_symbol     TEXT NOT NULL,
+    requested_at   TEXT NOT NULL,        -- ISO-8601 WITH offset (UTC); a naive stamp is refused
+    reason         TEXT,                 -- the operator's own free text, optional
+    status         TEXT NOT NULL CHECK (status IN ('pending', 'applied', 'cancelled', 'expired')),
+    applied_at     TEXT,                 -- ISO-8601 UTC, set once resolved; NULL until then
+    applied_price  REAL,                 -- the real fill/postmortem price, when a matching record
+                                          -- was found; NULL (never invented) when it was not
+    fill_id        TEXT,                 -- the order/fill this request resolved against, when known
+    source         TEXT NOT NULL         -- 'cli' | 'test' | 'dashboard'; never a user name (outbound
+                                          -- identity rule) -- LLM-CONSOLE Feature 7b, 14 Nov 2026
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_manual_close_pending_symbol
+    ON manual_close_request(occ_symbol) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_manual_close_requested ON manual_close_request(requested_at);
+
+-- ----------------------------------------------------------------------------
+-- Post-exit price trace (OPERATOR-MANUAL-CLOSE part B, 9 Nov 2026, record-only).
+--
+-- Bookkeeping for EVERY closed position, not only a manual close: did the price
+-- keep going the way the sale bet it would, or against it, in the minutes after?
+-- Samples the SAME bid/ask/mark the live book already prints, at roughly the same
+-- ~60s cadence, for a BOUNDED window after the position left the book -- never an
+-- open-ended watch, and never a reason to re-quote or re-request anything the exit
+-- stage would not already be asking for. The exact bound (two hours, or session end,
+-- whichever is sooner) is a judgment call, stated plainly rather than measured; see
+-- `tbot.app._record_post_exit_trace`'s own docstring.
+--
+-- Natural key is (occ_symbol, sampled_at): a retried cycle or a restart that reads
+-- the same quote at the same stamp writes the same row, never a second. `minutes_
+-- since_exit` is derived and stored rather than recomputed at read time, so a page
+-- that reads this later needs no second join against the (possibly since-rotated)
+-- close record to label its own x-axis.
+CREATE TABLE IF NOT EXISTS post_exit_price_trace (
+    occ_symbol         TEXT NOT NULL,
+    sampled_at          TEXT NOT NULL,    -- ISO-8601 UTC
+    closed_at           TEXT NOT NULL,    -- ISO-8601 UTC: when the position left the book
+    minutes_since_exit  REAL NOT NULL,
+    bid                 REAL,             -- NULL when the book had none this sample: never invented
+    ask                 REAL,
+    mark                REAL,
+    exit_price          REAL,             -- the price the position was actually sold at (copied, not re-derived)
+    exit_reason         TEXT,             -- the ExitReason that closed it, for display beside the trace
+    PRIMARY KEY (occ_symbol, closed_at, sampled_at)
+);
+CREATE INDEX IF NOT EXISTS idx_post_exit_trace_closed ON post_exit_price_trace(occ_symbol, closed_at);
+
+-- ----------------------------------------------------------------------------
+-- BACKLOG.md 5c.2 / PRD-shock-detector.md section 3: pre-market volume versus
+-- "normal" as a daily, record-only flag. The one precursor out of 316 tested
+-- that survived an out-of-sample split (>=8x normal lifts shock-day
+-- probability from 9.8% to 42.8%). It predicts THAT a large move happens,
+-- never WHICH WAY, so it is never written into `signal_reading` (which grades
+-- a direction against a future spot move) and never read by any order, size,
+-- exit or risk decision -- see tbot.storage.premarket_volume_flag's module
+-- docstring and tests/test_premarket_volume_flag.py.
+--
+-- Natural key (market_date, symbol): one row a day, idempotent on restart or
+-- a retried cycle, like signal_reading and premarket_call. `premarket_volume`,
+-- `baseline_volume`, `ratio` and `flagged` are NULL together with a `why`
+-- when they could not be computed -- unknown is not zero -- never a number
+-- invented to fill the day's row. Created by `migrate` on every start;
+-- SCHEMA_VERSION is not bumped because CREATE TABLE IF NOT EXISTS is the
+-- whole migration (the same as capital_event and host_gap).
+CREATE TABLE IF NOT EXISTS premarket_volume_flag (
+    market_date       TEXT NOT NULL,   -- Eastern market date (ISO), tbot.compute.timeto.market_date
+    symbol            TEXT NOT NULL,
+    premarket_volume  REAL,            -- shares traded pre-market; NULL: no live source wired
+    baseline_volume   REAL,            -- trailing mean "normal" over baseline_window prior sessions
+    baseline_window   INTEGER NOT NULL,
+    ratio             REAL,            -- premarket_volume / baseline_volume; NULL unless both are known
+    threshold         REAL NOT NULL,   -- ratio at/above which `flagged` is 1 (PRD section 3: 8.0)
+    flagged           INTEGER,         -- 0/1; NULL unless `ratio` is known (never a silent 0)
+    why               TEXT,            -- why premarket_volume/baseline_volume is NULL, else NULL
+    source            TEXT,            -- the provider's own name, or NULL
+    computed_at       TEXT NOT NULL,   -- UTC ISO-8601: the cycle clock that produced this row
+    recorded_at       TEXT NOT NULL,   -- UTC ISO-8601: when the row was written to disk
+    PRIMARY KEY (market_date, symbol)
+);
+
+-- A model-proposed Strategy Lab book (CLAUDE.md section 3, the shadow-only override:
+-- see tbot.shadow_learning.learning.model_proposed_books). The model never writes a price, a size or a
+-- fill -- only these declarative fields, the same ones a hand-authored BookSpec in
+-- tbot.shadow_learning.research.lab carries. `gates` is always a name tbot.shadow_learning.research.lab_gates.PROFILES
+-- knows, so NEVER_LOOSENED applies to every row here exactly as it does to the 24
+-- hand-authored books; a row whose `gates`/`signal`/numeric fields fail validation is
+-- stored with status='rejected' and a reason, never silently dropped or clamped into
+-- range (CLAUDE.md section 3: "a parse failure is never a trade").
+-- Idempotent on `book_id`: a resubmitted proposal for the same id replaces the row
+-- rather than duplicating it, so a retried write or a revised proposal cannot pile up.
+-- Local disk only; not on the Postgres mirror list -- a handful of rows, read by the
+-- lab's own book list, never by anything in the live/paper order path.
+CREATE TABLE IF NOT EXISTS model_proposed_book (
+    book_id                  TEXT NOT NULL PRIMARY KEY,
+    name                     TEXT NOT NULL,
+    dte_min                  INTEGER NOT NULL,
+    dte_max                  INTEGER NOT NULL,
+    max_cost_per_contract    REAL NOT NULL,
+    max_hold_hours           REAL NOT NULL,
+    target_fraction          REAL NOT NULL,
+    signal                   TEXT NOT NULL,
+    gates                    TEXT NOT NULL,
+    hypothesis               TEXT NOT NULL,
+    status                   TEXT NOT NULL,   -- 'active' | 'rejected'
+    rejection_reason         TEXT,            -- set iff status='rejected', else NULL
+    proposed_at              TEXT NOT NULL,   -- UTC ISO-8601: when the model answered
+    recorded_at              TEXT NOT NULL    -- UTC ISO-8601: when this row was written
+);
+CREATE INDEX IF NOT EXISTS ix_model_proposed_book_status
+    ON model_proposed_book(status);
+
+-- A per-strategy parameter-tuning proposal (CLAUDE.md section 3/5, TRADE-LEARNING-LOOP, 7 Nov
+-- 2026: see tbot.learning.parameter_tuner). Never written by anything that can place an order,
+-- and never read by anything that does either -- a proposal here is, at most, a NUDGE to one
+-- already-approved knob (tbot.learning.parameter_tuner.TUNABLE_KEYS), computed from the
+-- strategy's own resolved outcomes, isolated and reviewable, never auto-applied (CLAUDE.md
+-- section 3: "a parse failure is never a trade", generalised to "a proposal is never a trade
+-- either"). status='insufficient' is the honest, expected state until a real measured-target
+-- method exists for a given key -- never silently absent, per CLAUDE.md section 2 (unknown is
+-- not zero): a key with no computable signal says so by name, rather than reporting nothing.
+-- Idempotent on (strategy, key): a resubmitted proposal for the same pair REPLACES the row
+-- (ON CONFLICT ... DO UPDATE), the same reason model_proposed_book is, so a retried write or a
+-- revised proposal lands rather than being silently swallowed (CLAUDE.md section 6).
+-- Local disk only; not on the Postgres mirror list, for the same reason model_proposed_book
+-- is not: a handful of rows, read only by this dashboard panel.
+-- `source` (MODEL-SOURCED-NUDGE, 9 Nov 2026): 'measured' for a parameter_tuner.propose_nudge
+-- statistical nudge, 'model' for a tbot.learning.model_proposed_nudges proposal -- the only way
+-- a reader can tell the two apart, mirroring model_proposed_book's own `origin` field exactly.
+-- NULL on a row written before this column existed (additive and defaultless, like every
+-- migration here since v4); every reader of this column treats NULL as 'measured', since
+-- parameter_tuner.propose_nudge was the only writer of this table before this column existed.
+CREATE TABLE IF NOT EXISTS strategy_parameter_proposal (
+    strategy                 TEXT NOT NULL,
+    key                      TEXT NOT NULL,
+    current_value            REAL,            -- NULL iff status='insufficient' and the
+                                               -- caller had no current value on hand
+    proposed_value           REAL,            -- NULL unless status='proposed'
+    measured_target          REAL,            -- NULL unless status='proposed'
+    independent_n            INTEGER NOT NULL,
+    status                   TEXT NOT NULL,   -- 'proposed' | 'insufficient'
+    reason                   TEXT,            -- set iff status='insufficient', else NULL
+    proposed_at              TEXT NOT NULL,   -- UTC ISO-8601: when this was computed
+    recorded_at              TEXT NOT NULL,   -- UTC ISO-8601: when this row was written
+    source                   TEXT,            -- 'measured' | 'model'; NULL reads as 'measured'
+    PRIMARY KEY (strategy, key)
+);
+CREATE INDEX IF NOT EXISTS ix_strategy_parameter_proposal_status
+    ON strategy_parameter_proposal(status);
+
+-- A parallel, zero-risk trial of a parameter-tuner proposal (CLAUDE.md section 3/5,
+-- TRADE-LEARNING-LOOP Phase 4: see tbot.learning.parameter_candidates). A SIBLING of
+-- shadow_prediction and strategy_parameter_proposal, never a column on either: this table
+-- holds a second, counterfactual copy of a strategy's own decision -- run with ONE proposed
+-- value substituted for the live one -- recorded completely apart from the strategy's real
+-- fires and from shadow_prediction's own record of them, so a proposal can be graded on its
+-- own evidence before anyone considers promoting it. tbot.learning.parameter_tuner never
+-- applies a proposal; this table is how one gets TESTED first, still never applied.
+-- Never written by anything that can place an order, and never read by anything that does
+-- either. status='open' is a fired candidate still waiting on a real mark to resolve against;
+-- status='resolved' carries resolution (WIN|LOSS) and pnl_dollars, priced off the real book's
+-- own marks, never a modelled or invented price.
+-- Idempotent on (strategy, key, proposed_value, cycle_at): a retried cycle or a restart
+-- replaces the row rather than duplicating it (ON CONFLICT ... DO UPDATE, guarded so a row
+-- already resolved is never clobbered back to open by a later replay of the same cycle).
+-- Local disk only, like shadow_prediction and strategy_parameter_proposal; not on the
+-- Postgres mirror list (tbot.storage.postgres.LEDGER_TABLES).
+CREATE TABLE IF NOT EXISTS strategy_parameter_candidate (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    strategy        TEXT NOT NULL,
+    key             TEXT NOT NULL,
+    proposed_value  REAL NOT NULL,
+    cycle_at        TEXT NOT NULL,             -- ISO, tz-aware, the engine's clock this fired on
+    market_date     TEXT NOT NULL,             -- Eastern trading date
+    occ_symbol      TEXT,                      -- NULL until a contract could be selected
+    direction       TEXT,                      -- 'up' | 'down', NULL until known
+    entry_price     REAL,                      -- per-share; NULL until a contract priced
+    quantity        INTEGER NOT NULL DEFAULT 1,
+    status          TEXT NOT NULL,             -- 'open' | 'resolved'
+    resolution      TEXT,                      -- 'WIN' | 'LOSS', set iff status='resolved'
+    pnl_dollars     REAL,                      -- set iff status='resolved'
+    resolved_at     TEXT,                      -- ISO, UTC; set iff status='resolved'
+    recorded_at     TEXT NOT NULL,             -- UTC ISO-8601: when this row was written
+    UNIQUE (strategy, key, proposed_value, cycle_at)
+);
+CREATE INDEX IF NOT EXISTS ix_strategy_parameter_candidate_open
+    ON strategy_parameter_candidate(strategy, status);
+CREATE INDEX IF NOT EXISTS ix_strategy_parameter_candidate_grading
+    ON strategy_parameter_candidate(strategy, key, proposed_value, status);
+
+-- The audit trail of the ONE mechanism in this codebase that may write a live settings row
+-- with no human approval step first (CLAUDE.md section 5, SHADOW-AUTO-PROMOTE, 9 Nov 2026,
+-- see tbot.shadow_learning.learning.shadow_auto_promotion). A SIBLING of strategy_parameter_proposal and
+-- strategy_parameter_candidate, never a column on either -- this table only grows when a
+-- write actually happens; a day with nothing eligible writes NO row here, which is itself
+-- the complete, honest answer to "what changed today", not a gap to fill with a negative
+-- row. Never written by anything that can place an order, and never read by anything that
+-- does either -- read-only, by GET /api/shadow_auto_promotions and the dashboard panel of
+-- the same name.
+-- `reasons` is the `eliminate` verdict's own reasons list, JSON-encoded; empty ('[]') on
+-- every real row today, since only a Verdict.KEEP (no reasons) is ever applied. `note` is
+-- the exact text written to the settings row's own `note` column, so the settings table and
+-- this audit trail can always be read back as the same event.
+-- Local disk only, like its two siblings; not on the Postgres mirror list
+-- (tbot.storage.postgres.LEDGER_TABLES) -- this audit trail lives in SQLite even though the
+-- settings row it describes was written to Postgres by a completely different path
+-- (tbot.storage.config_sync.apply_tuned_row, the SAME path `config_sync --set` itself uses).
+-- The UNIQUE index is a second, structural backstop for the idempotency
+-- tbot.shadow_learning.learning.shadow_auto_promotion._already_applied already checks before writing: the
+-- exact same (strategy, key, new_value) can never be recorded twice.
+CREATE TABLE IF NOT EXISTS strategy_parameter_auto_promotion (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    strategy        TEXT NOT NULL,
+    key             TEXT NOT NULL,
+    old_value       REAL NOT NULL,
+    new_value       REAL NOT NULL,
+    independent_n   INTEGER NOT NULL,
+    reasons         TEXT NOT NULL,             -- JSON list; '[]' on every real row today
+    note            TEXT NOT NULL,             -- the exact note written to the settings row
+    applied_at      TEXT NOT NULL,             -- ISO, UTC: the engine's clock this fired on
+    recorded_at     TEXT NOT NULL              -- UTC ISO-8601: when this row was written
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_strategy_parameter_auto_promotion_value
+    ON strategy_parameter_auto_promotion(strategy, key, new_value);
+
+-- The human-approved Apply/Reject record for long_term's own parameter-tuner proposals
+-- (LLM-CONSOLE Feature 7, 14 Nov 2026, tbot.learning.long_term_proposal_resolution). Mirrors
+-- strategy_parameter_auto_promotion's own shape exactly, append-only and unique on the exact
+-- value resolved (never on (strategy, key) alone), so a NEW proposal for the same key -- a
+-- different proposed_value -- gets its own fresh resolution, never blocked by an old one's
+-- history. strategy is always 'long_term' today, by construction (the endpoint has no other
+-- caller), kept as a real column rather than hard-coded so a reader never has to assume it.
+CREATE TABLE IF NOT EXISTS long_term_proposal_resolution (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    strategy        TEXT NOT NULL,
+    key             TEXT NOT NULL,
+    proposed_value  REAL NOT NULL,
+    outcome         TEXT NOT NULL,             -- 'applied' | 'dismissed'
+    resolved_at     TEXT NOT NULL,             -- UTC ISO-8601: the operator's own click
+    recorded_at     TEXT NOT NULL              -- UTC ISO-8601: when this row was written
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_long_term_proposal_resolution_value
+    ON long_term_proposal_resolution(strategy, key, proposed_value);
+
+-- Shadow evidence of the real give-back rung on long_term's real lots (LONG-TERM-GIVEBACK-
+-- SHADOW, 10 Nov 2026, see tbot.paper_trading.learning.long_term_giveback_shadow). long_term's own exit
+-- function has no profit-protection rung at all; tbot.risk.exit_arms.giveback_step is
+-- already computed every cycle for long_term's lots too (Engine._giveback_reading has no
+-- strategy check) but the reading was discarded because long_term_exits.decide never reads
+-- it. This table is the missing record of that already-computed reading -- never fed back
+-- into the real decision, never applied, read-only evidence collection below the 30-trade
+-- floor. One row per lot (occ_symbol, opened_at), upserted every cycle for last_bid/peak_bid/
+-- armed; fired_at/fired_bid/counterfactual_pnl_dollars latch on the FIRST cycle the rung
+-- would have fired and are never overwritten after.
+-- counterfactual_pnl_dollars is the raw bid-to-bid gain, never net of the real round-trip
+-- friction ($15-46/contract measured elsewhere) -- stated plainly so it is never mistaken
+-- for a net result.
+-- Local disk only, like its siblings above; not on the Postgres mirror list
+-- (tbot.storage.postgres.LEDGER_TABLES).
+CREATE TABLE IF NOT EXISTS long_term_giveback_shadow (
+    occ_symbol                   TEXT NOT NULL,
+    opened_at                    TEXT NOT NULL,   -- ISO, UTC: the lot's own fill time
+    venue                        TEXT NOT NULL,
+    price_paid                   REAL NOT NULL,
+    quantity                     REAL NOT NULL,
+    first_seen_at                TEXT NOT NULL,   -- UTC ISO-8601: first cycle this lot was seen
+    last_seen_at                 TEXT NOT NULL,   -- UTC ISO-8601: most recent cycle seen
+    last_bid                     REAL,            -- this cycle's fresh printed bid, or NULL
+    peak_bid                     REAL,            -- the highest readable bid since the fill
+    armed                        INTEGER NOT NULL DEFAULT 0,  -- 0/1: has the give-back gate latched
+    fired_at                     TEXT,            -- UTC ISO-8601: first cycle the rung would
+                                                   -- have sold, or NULL if never
+    fired_bid                    REAL,            -- the bid that cycle, or NULL
+    counterfactual_pnl_dollars   REAL,            -- raw bid-to-bid gain at fired_bid, or NULL
+    PRIMARY KEY (occ_symbol, opened_at)
+);
+
+-- Shadow evidence of the chart-reading trend exit on long_term's real lots, LOSS SIDE
+-- INCLUDED (LONG-TERM-TREND-SHADOW, 11 Nov 2026, see tbot.paper_trading.learning.long_term_trend_shadow).
+-- donchian_trend_verdict (tbot.risk.exits, "TR-DON(N)") already reads the underlying's own
+-- closed 1-minute bars every cycle for long_term's lots too (Engine._trend_verdict has no
+-- strategy check) but the verdict is discarded, because long_term_exits.decide has no trend
+-- logic on either side (architecturally isolated from the shared should_exit ladder by
+-- design). The shared ladder's own TREND rung already uses this exact function, but fires
+-- only in profit (should_exit's own net-of-fees gate) -- deliberately, after a measured
+-- loss-side record of 0 wins in 6 stops on a DIFFERENT, ~1-hour-hold strategy
+-- (DESIGN-exits-v2.md F10). This table collects long_term-specific evidence, on BOTH sides,
+-- never applied: never fed back into long_term's own exit decision, read-only evidence
+-- collection below the 30-trade floor. One row per lot (occ_symbol, opened_at), upserted
+-- every cycle for last_fired/last_bar_ts/last_reason (the verdict's own current reading, never
+-- stale -- donchian_trend_verdict is recomputed fresh from history every call, there is no
+-- "unreadable, keep the old value" case the way a bid can go stale); fired_at/fired_bar_ts/
+-- fired_mark/fired_in_profit/counterfactual_pnl_dollars latch on the FIRST cycle the verdict
+-- fired AND a sellable mark was available to price it, and are never overwritten after.
+-- counterfactual_pnl_dollars is the raw mark-to-mark gain, never net of the real round-trip
+-- friction ($15-46/contract measured elsewhere) -- stated plainly so it is never mistaken for
+-- a net result.
+-- Local disk only, like its siblings above; not on the Postgres mirror list
+-- (tbot.storage.postgres.LEDGER_TABLES).
+CREATE TABLE IF NOT EXISTS long_term_trend_shadow (
+    occ_symbol                   TEXT NOT NULL,
+    opened_at                    TEXT NOT NULL,   -- ISO, UTC: the lot's own fill time
+    venue                        TEXT NOT NULL,
+    price_paid                   REAL NOT NULL,
+    quantity                     REAL NOT NULL,
+    first_seen_at                TEXT NOT NULL,   -- UTC ISO-8601: first cycle this lot was seen
+    last_seen_at                 TEXT NOT NULL,   -- UTC ISO-8601: most recent cycle seen
+    last_fired                   INTEGER NOT NULL DEFAULT 0,  -- 0/1: this cycle's own verdict
+    last_bar_ts                  TEXT,            -- UTC ISO-8601: the verdict's own newest bar
+    last_reason                  TEXT,            -- the verdict's own plain-text reason
+    fired_at                     TEXT,            -- UTC ISO-8601: first cycle fired with a
+                                                   -- sellable mark, or NULL if never
+    fired_bar_ts                 TEXT,            -- the verdict's bar_ts that cycle, or NULL
+    fired_mark                   REAL,            -- the sellable mark that cycle, or NULL
+    fired_in_profit               INTEGER,         -- 0/1: was the lot above cost at that mark
+    counterfactual_pnl_dollars   REAL,            -- raw mark-to-mark gain at fired_mark, or NULL
+    PRIMARY KEY (occ_symbol, opened_at)
+);
+
+-- ---------------------------------------------------- long_term's own learning tables
+-- SEGREGATION Group E (11 Nov 2026, docs/SEGREGATION-PLAN-2026-11-11.md, "Database table
+-- segregation"). The operator's own ask: paper trading and shadow learning in separate tables,
+-- no overlap, each side only ever touching its own. Until this build `long_term` -- the one
+-- strategy placing real (paper) orders -- was a row TYPE inside the shared shadow tables, told
+-- apart from the shadow strategies only by the `signal` text column. Measured on the live
+-- ledger 11 Nov 2026: 664 `long_term` rows in shadow_prediction, 39 in
+-- shadow_decision_features, 214 in shadow_sizing_overlay.
+--
+-- The three tables below are long_term's own copies of those three. ONE function routes every
+-- write (`tbot.storage.shadow.prediction_table_for`), and `move_long_term_rows` (schema v15,
+-- `tbot.storage.db._migrate_v15`) moved every existing row across, ids kept, idempotently.
+-- After it, the shared tables hold no `long_term` row and these hold nothing else
+-- (tests/test_long_term_prediction_and_shadow_prediction_never_share_a_row.py).
+--
+-- The real-order ledger (fill, order_events, trade_postmortem, position, account_snapshot) is
+-- deliberately NOT split: the shared risk engine must see every real fill of every strategy.
+-- long_term's window onto it is two read-only VIEWS, long_term_fills and long_term_trades,
+-- created by `tbot.storage.db._long_term_ledger_views` rather than here, because this file is
+-- also sent to the Postgres mirror and Postgres takes no `CREATE VIEW IF NOT EXISTS` (the same
+-- reason the capital ledger's triggers live in db.py).
+--
+-- Local disk only, like the shadow tables they mirror; not on the Postgres mirror list.
+
+-- long_term's forward predictions: IDENTICAL columns, keys and resolution rules to
+-- shadow_prediction above (the same resolver, `tbot.learning.shadow.resolve_due`, grades both;
+-- each row is resolved in the table it was read from, because `id` numbers each table on its
+-- own and the same number can exist in both).
+CREATE TABLE IF NOT EXISTS long_term_prediction (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    cycle_at        TEXT NOT NULL,             -- ISO, tz-aware, the engine's clock
+    market_date     TEXT NOT NULL,             -- Eastern trading date
+    rank            INTEGER NOT NULL,          -- position in this cycle's ranked list
+    occ_symbol      TEXT NOT NULL,
+    root            TEXT,
+    right           TEXT NOT NULL,
+    strike          REAL NOT NULL,
+    expiry          TEXT NOT NULL,
+    dte             INTEGER,
+    entry_price     REAL,                      -- marketable: crosses the spread
+    bid             REAL,
+    ask             REAL,
+    mid             REAL,
+    delta           REAL,
+    gamma           REAL,
+    theta           REAL,
+    vega            REAL,
+    iv              REAL,
+    spot            REAL,
+    spot_source     TEXT,
+    signal          TEXT,                      -- always 'long_term'
+    confidence      REAL,
+    hold_hours      REAL,                      -- the exit ladder's max_hold_hours
+    risk_allowed    INTEGER NOT NULL,           -- 1 if the risk rules allowed it
+    refusing_rule   TEXT,                       -- reason codes, when refused
+    quantity        INTEGER NOT NULL DEFAULT 1,
+    resolve_after   TEXT NOT NULL,              -- cycle_at + hold_hours
+    resolved        INTEGER NOT NULL DEFAULT 0,
+    resolution      TEXT,                       -- WIN | LOSS | UNKNOWN
+    exit_at         TEXT,
+    exit_price      REAL,
+    exit_source     TEXT,                       -- option_book snapshot key used
+    pnl_dollars     REAL,
+    pnl_pct         REAL,
+    recorded_at     TEXT NOT NULL,
+    UNIQUE (cycle_at, occ_symbol)
+);
+CREATE INDEX IF NOT EXISTS ix_long_term_pending
+    ON long_term_prediction(resolved, resolve_after);
+CREATE INDEX IF NOT EXISTS ix_long_term_market_date
+    ON long_term_prediction(market_date);
+
+-- long_term's raw decision-time reading (the capture designed in
+-- docs/audit/research/long-term-decision-features-2026-11-11.md): the values
+-- `app._long_term_intents` already computed, surfaced as `meta["long_term"]` and flattened by
+-- `tbot.learning.shadow.decision_features` into its `lt_*` keys. Columns are named plainly --
+-- this table is long_term's alone, so a prefix would only repeat its name. A SIBLING of
+-- long_term_prediction exactly as shadow_decision_features is of shadow_prediction: written by
+-- the same call, in the same lock, only when the prediction itself was written, under the same
+-- UTC `cycle_at`. Unknown is not zero: a column is NULL when the value was never computed or is
+-- not a finite number, never a placeholder. WRITE-ONLY INFRASTRUCTURE, like its shadow sibling:
+-- nothing reads it into any decision.
+CREATE TABLE IF NOT EXISTS long_term_decision_features (
+    cycle_at        TEXT NOT NULL,             -- the prediction's cycle_at, UTC ISO, verbatim
+    occ_symbol      TEXT NOT NULL,
+    signal          TEXT NOT NULL,             -- always 'long_term'
+    market_date     TEXT NOT NULL,             -- Eastern trading date
+    direction       TEXT,                      -- 'up' | 'down', the direction long_term bought on
+    dte             INTEGER,                   -- the picked contract's days to expiry
+    target_dte      INTEGER,                   -- long_term_target_dte in force
+    delta           REAL,                      -- the picked contract's delta
+    cost            REAL,                      -- dollars for one contract at the printed ask
+    spread_fraction REAL,                      -- (ask - bid) / mid of the picked contract
+    fires_today     INTEGER,                   -- long_term fires already today (R20's count)
+    fires_cap       INTEGER,                   -- long_term_max_fires_per_day in force
+    volume          REAL,                      -- the candidate quote's own OptionQuote.volume
+    open_interest   REAL,
+    why             TEXT,                      -- LongTermDirection.why: the reasoning sentence
+    quote_age_s     REAL,                      -- the picked quote's own OrderIntent.quote_age_s
+    underlying_age_s REAL,                     -- the same OrderIntent's underlying_age_s
+    recorded_at     TEXT NOT NULL,
+    PRIMARY KEY (cycle_at, occ_symbol)
+);
+CREATE INDEX IF NOT EXISTS ix_long_term_features_date
+    ON long_term_decision_features(market_date);
+
+-- long_term's hypothetical volatility-aware size: IDENTICAL columns to shadow_sizing_overlay
+-- (VOL-SIZING-OVERLAY). MEASUREMENT ONLY, changes no order, written by the same call as the
+-- prediction it annotates. Not named in the segregation plan, which did not know `long_term`
+-- rows were in the shared overlay table: split for the same reason, on the same evidence.
+CREATE TABLE IF NOT EXISTS long_term_sizing_overlay (
+    cycle_at            TEXT NOT NULL,          -- the prediction's cycle_at, UTC ISO, verbatim
+    occ_symbol          TEXT NOT NULL,
+    signal              TEXT NOT NULL,          -- always 'long_term'
+    market_date         TEXT NOT NULL,          -- Eastern trading date
+    iv_used             REAL,                   -- the contract's own OptionQuote.iv at this cycle
+    vol_aware_quantity  REAL,                    -- the hypothetical size; NULL when iv_used is NULL
+    basis               TEXT NOT NULL,          -- which formula produced vol_aware_quantity
+    recorded_at         TEXT NOT NULL,
+    PRIMARY KEY (cycle_at, occ_symbol)
+);
+
+-- signal_desk's own per-signal, per-cycle decision-time reading (SIGNAL-DESK-MAXIMAL-CAPTURE,
+-- 13 Nov 2026, docs/STRATEGY-DATA-MAXIMAL-CAPTURE-PLAN-2026-11-13.md Tier 1 item 6; storage
+-- architecture per docs/LAYER-CLEANUP-PLAN-2026-11-12.md's "Agent 3" section: a narrow table of
+-- signal_desk's own, following long_term_decision_features's own shape, never a FOURTH prefix
+-- group bolted onto the shared shadow_decision_features table). Keyed on (cycle_at, signal_name)
+-- rather than (cycle_at, occ_symbol): unlike opening_drive/macd_rsi/long_term, most signal_desk
+-- readings never reach a contract at all (`propose_signal_desk` records every directional
+-- reading, cleared or not, and only a cleared, priced one ever has an occ_symbol), so occ_symbol
+-- is not this table's natural key. WRITE-ONLY INFRASTRUCTURE, like its siblings: nothing reads
+-- it into any decision. Unknown is not zero: a column is NULL when the value was never computed
+-- or is not a finite number, never a placeholder.
+CREATE TABLE IF NOT EXISTS signal_desk_decision_features (
+    cycle_at            TEXT NOT NULL,          -- the reading's cycle_at, UTC ISO, verbatim
+    market_date         TEXT NOT NULL,          -- Eastern trading date
+    signal_name         TEXT NOT NULL,          -- the lab_signals tag, e.g. 'momentum', 'momentum_inverted'
+    direction           TEXT,                   -- 'up' | 'down', ConfidenceReading.direction
+    confidence          REAL,                   -- ConfidenceReading.confidence, the raw uncapped claim
+    why                 TEXT,                   -- reasons joined, or ConfidenceReading.meaning when reasons is empty
+    reasons             TEXT,                   -- ConfidenceReading.reasons, JSON array of strings; NULL when empty
+    blockers            TEXT,                   -- ConfidenceReading.blockers, JSON array of strings; NULL when empty
+    carried_by          TEXT,                   -- ConfidenceReading.carried_by: 'news' | 'structure' | 'chart' | 'clock'
+    chart_rsi           REAL,                   -- view.chart.rsi at the decision instant
+    chart_macd_line     REAL,                   -- view.chart.macd_line
+    chart_macd_signal   REAL,                   -- view.chart.macd_signal
+    chart_macd_histogram REAL,                  -- view.chart.macd_histogram
+    chart_momentum      TEXT,                   -- view.chart.momentum.value: 'rising'|'falling'|'flat'|'unknown'
+    chart_extension     TEXT,                   -- view.chart.extension.value: 'oversold'|'overbought'|'neutral'|'unknown'
+    chart_just_crossed  TEXT,                   -- view.chart.just_crossed: 'up'|'down'|NULL
+    chart_bars_used     INTEGER,                -- view.chart.bars_used
+    gamma_regime        TEXT,                   -- view.gamma.regime.value: 'positive'|'negative'|'unknown'
+    gamma_flip          REAL,                   -- view.gamma.flip
+    net_gex             REAL,                   -- view.gamma.net_gex
+    quote_age_s         REAL,                   -- the fired OrderIntent's own quote_age_s; NULL when no intent fired
+    underlying_age_s    REAL,                   -- the fired OrderIntent's own underlying_age_s; NULL when no intent fired
+    recorded_at         TEXT NOT NULL,
+    PRIMARY KEY (cycle_at, signal_name)
+);
+CREATE INDEX IF NOT EXISTS ix_signal_desk_features_date
+    ON signal_desk_decision_features(market_date);

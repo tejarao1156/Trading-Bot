@@ -150,7 +150,7 @@ def test_a_sign_typo_on_a_drive_limit_loosened_it_to_the_paper_default():
     reader allows; paper's shipped 360-minute window, eight fires and half the
     desk are not.
     """
-    from tbot.compute.opening_drive import lab_budget
+    from tbot.shadow_learning.compute.opening_drive import lab_budget
 
     for var, raw in (("TBOT_OPENING_DRIVE_BUDGET_SHARE", "-0.5"),
                      ("TBOT_OPENING_DRIVE_MAX_FIRES_PER_DAY", "-8"),

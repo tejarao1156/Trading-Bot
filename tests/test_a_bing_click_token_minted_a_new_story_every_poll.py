@@ -162,6 +162,75 @@ def test_msn_still_does_not_corroborate_as_an_origin():
     )
 
 
+# ------------------------------------------------------- <guid> regression
+# The Sept 24 fix assumed bing_news never emits a <guid> ("0 of 12 items on
+# either poll carried a <guid> element" above). Confirmed live against the
+# running store, 2026-11-09: it now does, at least some of the time, and
+# that <guid> is just the wrapped `link` restated verbatim -- tid and all --
+# so it is exactly as volatile as the link it echoes. 19,005 bing_news rows
+# recorded since the Sept 24 fix collapse to only 1,047 distinct titles
+# (18.2 rows per real story, not the ~1 the fix intended), and the live
+# `news_id` values recorded for one high-frequency story carried a different
+# `tid` on every single poll -- the exact defect this file exists to close,
+# reopened by a `<guid>` the fix never anticipated.
+_GUID_POLL_1 = b"""<?xml version="1.0"?><rss version="2.0"><channel>
+<item><title>I Speculated That Stanley Druckenmiller's Tesla Buy Was About FSD</title>
+<pubDate>Thu, 24 Sep 2026 00:00:05 GMT</pubDate>
+<link>http://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;aid=&amp;tid=6ab4680381bf4d7ea4d059c143c7d584&amp;url=https%3a%2f%2fwww.msn.com%2fen-us%2ftechnology%2ftech-companies%2fi-speculated%2far-AA2cPDBN&amp;c=3558608543272604401&amp;mkt=en-us</link>
+<guid>http://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;aid=&amp;tid=6ab4680381bf4d7ea4d059c143c7d584&amp;url=https%3a%2f%2fwww.msn.com%2fen-us%2ftechnology%2ftech-companies%2fi-speculated%2far-AA2cPDBN&amp;c=3558608543272604401&amp;mkt=en-us</guid>
+</item>
+</channel></rss>"""
+
+_GUID_POLL_2 = b"""<?xml version="1.0"?><rss version="2.0"><channel>
+<item><title>I Speculated That Stanley Druckenmiller's Tesla Buy Was About FSD</title>
+<pubDate>Thu, 24 Sep 2026 00:01:05 GMT</pubDate>
+<link>http://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;aid=&amp;tid=6ab4683fbf344c6fb8c021531a297650&amp;url=https%3a%2f%2fwww.msn.com%2fen-us%2ftechnology%2ftech-companies%2fi-speculated%2far-AA2cPDBN&amp;c=3558608543272604401&amp;mkt=en-us</link>
+<guid>http://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;aid=&amp;tid=6ab4683fbf344c6fb8c021531a297650&amp;url=https%3a%2f%2fwww.msn.com%2fen-us%2ftechnology%2ftech-companies%2fi-speculated%2far-AA2cPDBN&amp;c=3558608543272604401&amp;mkt=en-us</guid>
+</item>
+</channel></rss>"""
+
+
+def test_a_bing_guid_that_just_echoes_the_wrapped_link_still_keeps_its_news_id():
+    """A <guid> this volatile must not win over the stable unwrapped link.
+
+    Reproduces live, 2026-11-09: bing_news now emits a <guid> at least some
+    of the time, and it is the wrapped link restated verbatim, tid included
+    -- so trusting <guid> first (the Sept 24 fix's own assumption, written
+    when bing_news emitted none at all) silently reopens the exact defect
+    this file exists to close.
+    """
+    first = parse_rss(_GUID_POLL_1, "bing_news")
+    second = parse_rss(_GUID_POLL_2, "bing_news")
+
+    assert len(first) == 1 and len(second) == 1
+    assert first[0].news_id == second[0].news_id, (
+        "a <guid> that merely echoes the tid-bearing wrapped link must not "
+        "be trusted over the stable identity _stable_link_id resolves -- "
+        "news_store would insert a second, freshly 'seen' row instead of "
+        "updating the one it already holds"
+    )
+    assert "tid=" not in first[0].news_id
+    assert "msn.com" in first[0].news_id
+
+
+def test_a_genuine_guid_on_a_non_redirector_link_still_wins():
+    """The fix must not simply ignore <guid> everywhere -- only where the
+    link resolves through a known redirector and is unstable BECAUSE of it.
+    """
+    body = b"""<?xml version="1.0"?><rss version="2.0"><channel>
+<item><title>Some Outlet's Own Story</title>
+<pubDate>Thu, 24 Sep 2026 12:00:00 GMT</pubDate>
+<link>https://example.com/story-page</link>
+<guid>https://example.com/permalink/12345</guid>
+</item>
+</channel></rss>"""
+    item = parse_rss(body, "bing_news")[0]
+    assert item.news_id.endswith("12345"), (
+        "a <guid> on a link this process does not recognise as a redirector "
+        "wrapper is still the best available identity and must still win"
+    )
+
+
 def test_a_redirector_wrapping_itself_is_still_a_loop_not_an_identity():
     """The fix from single-level depth to a seen-hosts set must still catch
     an actual loop: a redirector's `url=` param pointing at another link on

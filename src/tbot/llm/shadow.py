@@ -25,6 +25,15 @@ What one pass does, in order, and what each step refuses to do:
 6. **Grade.** Every answered, ungraded view, in code, from recorded prices.
 7. **The board and the heartbeat.** Written atomically at the end of every pass.
 
+Also, inside the same ``ARMED`` branch as step 5, a trade-advisory step
+(``_ask_trade_advisory``, TRADE-ADVISORY, 8 Nov 2026) asks Jev's opinion of the
+newest un-opined candidate each real proposer (opening drive, MACD/RSI,
+strategy space, long term) already produced that cycle, from the ledger's own
+``shadow_prediction`` table (:mod:`tbot.llm.jev_trade_inputs`). Logged only, to
+its own board (:mod:`tbot.llm.jev_trade_board`), read by nothing on the
+trading path: see that module's docstring for the full design and the
+honest statement of what it does not (and cannot) guarantee about timing.
+
 Every send goes through ``DecisionClient`` and so through ``LiveGate`` (hours
 window, plan, pinned id and price, per-host breaker, reservation under the
 $0.10 day ceiling, kill file, owner check). There is no second path to a socket
@@ -50,9 +59,11 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import fcntl
+import hashlib
+import json
 import logging
+import logging.handlers
 import os
-import stat
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -61,13 +72,61 @@ from typing import TYPE_CHECKING
 
 from tbot.agents.schemas import YesNo
 from tbot.compute.timeto import market_date as market_date_of
-from tbot.llm import hours
+from tbot.llm import (
+    console_history,
+    council_client,
+    council_paid_models,
+    council_paid_spend,
+    daily_review_board,
+    daily_review_discussion_board,
+    daily_review_paid_spend,
+    hours,
+    jev_trade_board,
+    jev_trade_view,
+    param_council_board,
+)
 from tbot.llm.breaker import HostBreaker
 from tbot.llm.budget import LlmSettings, compute_plan, model_enabled
+from tbot.llm.catalog import ModelCatalog
+from tbot.llm.client import extract_json, leaks_account_state, redact
+from tbot.llm.daily_review import (
+    REVIEW_MAX_OUT_TOKENS,
+    REVIEW_PANEL_SIZE,
+    ReviewQuestion,
+    aggregate_too_strict,
+    build_funnel_prompt,
+    build_trades_prompt,
+    parse_too_strict_reply,
+    questions_for,
+)
+from tbot.llm.daily_review import (
+    aggregate_trades as daily_review_aggregate_trades,
+)
+from tbot.llm.daily_review import (
+    parse_trades_reply as daily_review_parse_trades_reply,
+)
+from tbot.llm.daily_review_client import post_review
+from tbot.llm.daily_review_discussion import (
+    MAX_DISCUSSION_OUT_TOKENS,
+    DiscussionReply,
+    build_discussion_prompt,
+    clean_reply,
+    run_discussion_rounds,
+)
+from tbot.llm.daily_review_inputs import (
+    UNREADABLE_FIRES,
+    ChainHealthNote,
+    FunnelNote,
+    GexSeriesNote,
+    MarketDetailSummary,
+    ReviewInputsDoor,
+    market_detail_summary,
+    trades_today_for,
+)
 from tbot.llm.decision import DecisionClient
-from tbot.llm.gate import LiveGate, resolve_shadow_key
+from tbot.llm.gate import Disposition, LiveGate, SettleInfo, resolve_shadow_key
 from tbot.llm.hours import Phase
-from tbot.llm.jev_board import BOARD_FILENAME, write_board
+from tbot.llm.jev_board import BOARD_FILENAME, write_atomic, write_board
 from tbot.llm.jev_grade import GradeState, grade
 from tbot.llm.jev_inputs import (
     DRIVE_LOG_FILENAME,
@@ -81,6 +140,7 @@ from tbot.llm.jev_inputs import (
     tape_for,
 )
 from tbot.llm.jev_store import JevStore, StoreBusy, parse_et
+from tbot.llm.jev_trade_inputs import JevTradeDoor
 from tbot.llm.jev_view import (
     JEV_MODEL_ID,
     Kind,
@@ -90,22 +150,39 @@ from tbot.llm.jev_view import (
     drive_subject,
     news_subject,
 )
+from tbot.llm.param_council import (
+    AggregateVerdict,
+    ParamCouncilAnswer,
+    aggregate,
+    build_prompt,
+    parse_reply,
+    related_settings_for,
+)
+from tbot.llm.param_council_inputs import ProposalDoor, ProposedRow
+from tbot.llm.prompt_shape import estimate_tokens
+from tbot.llm.quota import QuotaLedger
+from tbot.llm.router import DEFAULT_QUOTAS, FreeFirstRouter, ModelSpec
 from tbot.llm.shadow_views import ViewStatus, outcome_of
 from tbot.llm.spend import SpendLedger
 from tbot.market_calendar import ET, Session, session_for
 
 __all__ = [
     "ASKS_PER_PASS",
-    "ENV_FILENAME",
+    "COUNCIL_SIZE",
+    "COUNCIL_STATE_FILENAME",
+    "DAILY_REVIEW_DELAY_AFTER_CLOSE",
     "KILL_FILENAME",
     "LOCK_FILENAME",
     "NEWS_TRIGGER_CONFIDENCE",
     "PREOPEN_ASK_FROM",
     "PREOPEN_TOP_N",
     "STORE_FILENAME",
+    "TRADE_ASKS_PER_PASS",
+    "TRADE_PANEL_SIZE",
     "PassReport",
     "Shadow",
     "SidecarLock",
+    "configure_sidecar_logging",
     "load_key",
 ]
 
@@ -117,7 +194,6 @@ log = logging.getLogger(__name__)
 STORE_FILENAME = "llm.sqlite3"
 LOCK_FILENAME = "llm.lock"
 KILL_FILENAME = "llm.off"
-ENV_FILENAME = "llm.env"
 KEY_NAME = "OPENROUTER_SHADOW_KEY"
 
 NEWS_TRIGGER_CONFIDENCE = 0.20
@@ -133,6 +209,39 @@ ASKS_PER_PASS = 4
 """A pass sends at most this many requests, so one slow provider cannot starve the
 heartbeat: the board is rewritten after every answer and at the end of the pass."""
 
+TRADE_ASKS_PER_PASS = 4
+"""The trade-advisory step's own budget per pass: at most this many NEW
+CANDIDATES examined per pass (``tbot.llm.jev_trade_inputs.KNOWN_STRATEGIES``
+has four members, so one per known strategy), so a pass with several fresh
+candidates still cannot grow unbounded. Separate from ``ASKS_PER_PASS`` --
+the pinned-model news/drive budget -- because this step runs after, and
+independently of, that one.
+
+**Unchanged by the panel revision, and deliberately not multiplied by
+``TRADE_PANEL_SIZE``.** Each candidate counted against this cap now fans out
+to up to ``TRADE_PANEL_SIZE`` model calls rather than one, so call volume
+rises with the panel (worst case ``TRADE_ASKS_PER_PASS * TRADE_PANEL_SIZE`` =
+16 calls a pass, against 4 before), but that fan-out is bounded by its OWN,
+already-existing protections -- the SAME free-model quota ledger and the
+SAME ``admit_council_call`` breaker the once-daily parameter council already
+relies on for cost/rate-limit discipline (free models have no per-call
+dollar price to ration; the risk is a vendor rate limit, not a bill), shared
+rather than duplicated because it is the SAME real per-model external quota
+either feature could exhaust. This constant's own job stays "how many
+candidates does this pass even look at", unrelated to how many models each
+one is shown to."""
+
+TRADE_PANEL_SIZE = 4
+"""The trade-advisory panel's size (TRADE-ADVISORY-PANEL, 9 Nov 2026): the
+operator's own words, revising an earlier "start at 3, dial to 10 later"
+approval, the same night, explicitly -- "3 or 4 models, not 5 or 6." Mirrors
+:data:`COUNCIL_SIZE` exactly: the top this many usable free models by the
+catalogue's own measured ranking (:meth:`tbot.llm.router.FreeFirstRouter.
+candidates`), fewer if fewer are healthy tonight -- never a hard-coded model
+name, and never a second selection mechanism beside the one
+``_council_resolve_panel`` already uses (see
+``Shadow._trade_resolve_panel``)."""
+
 DRIVE_MAX_ORDINAL = 8
 """The most views asked for one date; ``opening_drive_max_fires_per_day`` is 8."""
 
@@ -143,57 +252,249 @@ PLAN_FROM = dt.time(3, 55)
 SESSION_INTERVAL_S = 30.0
 IDLE_INTERVAL_S = 60.0
 
+COUNCIL_STATE_FILENAME = "council_nightly.json"
+"""Gates ``_ask_council`` to one real attempt a trading day. The exact atomic-
+write style of ``tbot.llm.jev_board.write_atomic`` (temp file in the same
+directory, ``fsync``, ``os.replace``), reused directly rather than reimplemented:
+``tbot.learning.parameter_tuner.NIGHTLY_STATE_FILENAME`` (the file this was asked
+to mirror) does not exist anywhere in this worktree at the time this was written
+-- a parallel build's module, landing by a separate merge -- so there was nothing
+of its own to read; this is this module's equivalent, built on an atomic-write
+helper this package already has and already tests."""
+MAX_COUNCIL_ATTEMPTS = 3
+"""CONSOLE-RELIABILITY (13 Nov 2026): mirrors :data:`MAX_DAILY_REVIEW_ATTEMPTS` exactly,
+for the same shared-quota reason -- see that constant's own docstring."""
+COUNCIL_SIZE = 4
+"""The panel size: the top this many usable free models by the catalogue's own
+measured ranking (``tbot.llm.router.FreeFirstRouter.candidates``), fewer if fewer
+are healthy tonight -- never a hard-coded model name."""
+COUNCIL_CALL_TIMEOUT_S = 10.0
+"""Per call, no retry, no fail-over: the same default the old chat client used,
+measured against the four free models that answered inside ten seconds on
+2026-09-08 (``tbot.llm.router``)."""
+COUNCIL_MAX_OUT_TOKENS = 900
+"""Raised from 300 (8 Nov 2026) when the panel's per-model question count grew
+from one to five, still in the SAME one call per model
+(:meth:`Shadow._post_council`) -- never a second round trip. Five reasons at
+``param_council.REASON_MAX_CHARS`` (160) each is up to 800 characters of reason
+text alone, before the JSON keys/enum values/punctuation around them; 300 tokens
+(the old budget, sized for one reason) would cut that off mid-reply before the
+later questions ever rendered. Still enough room to leave some for hidden
+reasoning before the budget runs out with nothing to show for it (the same
+failure ``tbot.llm.client`` documents for the old free-model path) -- a model
+that runs out of budget here is simply a reply :func:`tbot.llm.param_council.
+parse_reply` cannot fully read, handled exactly like any other malformed
+reply, never a special case."""
+PRIMARY_MODELS_ENV = "TBOT_LLM_COUNCIL_PRIMARY_MODELS"
+BACKUP_MODELS_ENV = "TBOT_LLM_COUNCIL_BACKUP_MODELS"
+"""Comma-separated OpenRouter model ids, read from the process environment
+(:meth:`Shadow._council_configured_models`) -- never a settings-table row, since
+this process is the sidecar, not the main bot, and has no settings table of its
+own to read. Unset (the shipped default) means every call below behaves exactly
+as it did before these existed: the catalogue's own top :data:`COUNCIL_SIZE`,
+tried once, no second tier. Set, the primary list is tried first; the backup
+list is tried, once, ONLY when the primary panel came back empty or
+``AggregateVerdict.INSUFFICIENT_PANEL`` for that one proposal -- never for a
+proposal the primary panel already answered on. Neither list bypasses a
+model's own breaker/quota checks: both are filtered through the SAME
+``FreeFirstRouter.candidates`` ranking every other call already goes through,
+so a configured model that is unhealthy tonight is skipped exactly as an
+auto-picked one would be."""
 
-# ------------------------------------------------------------------ the secrets
-def _parse_env(text: str) -> dict[str, str]:
-    """``NAME=value`` lines; ``#`` comments; one layer of matching quotes removed.
-    A small reader of its own: no dotenv, no expansion, no environment write."""
-    out: dict[str, str] = {}
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        name, _, value = line.partition("=")
-        name = name.removeprefix("export ").strip()
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-            value = value[1:-1]
-        if name:
-            out[name] = value
-    return out
+DAILY_REVIEW_DELAY_AFTER_CLOSE = dt.timedelta(minutes=15)
+"""``_ask_daily_review`` waits this long past the session's own close before its
+first real attempt each day (DAILY-REVIEW-GAPS, 9 Nov 2026, the operator's own
+words: "it has to run automatically once the market closes, 15 minutes after
+market closes"). Almost certainly so the day's own end-of-day fills and
+reconciliation have settled before the review reads them --
+:mod:`tbot.llm.daily_review_inputs`'s own closed-trade and shadow-fire readers
+read whatever the ledger holds at the instant the review runs, and that table
+is still being written for a minute or more after the bell. A plain literal
+minutes value, not a bare number inline at the call site."""
+
+MAX_DAILY_REVIEW_ATTEMPTS = 3
+"""CONSOLE-RELIABILITY (13 Nov 2026): ``_ask_daily_review`` retries a failed day up to
+this many real attempts before giving up for that day. Bounded, not unlimited, for the
+same reason retries were refused outright before this fix: the free-tier model-call
+quota this feature's own panel calls into (``requests_per_day``, ``router.py``) is
+shared with the parameter council and Jev's own per-trade advisory panel -- an
+unbounded retry loop on a persistent failure could starve either of them for the rest
+of the day. 3 is deliberately small: enough to ride out one transient blip (a brief
+disk-full moment, a flaky model endpoint) without approaching a budget meant to last an
+entire session."""
+
+SIDECAR_DEFAULT_LOG_MAX_BYTES = 100_000_000
+"""CONSOLE-RELIABILITY (13 Nov 2026): mirrors ``tbot.app.DEFAULT_LOG_MAX_BYTES`` exactly
+-- deliberately duplicated rather than imported, matching this package's own existing
+precedent of never cross-importing the main app module into the LLM layer (the sidecar
+is explicitly a separate process throughout this plan)."""
+SIDECAR_DEFAULT_LOG_BACKUP_COUNT = 20
+"""Mirrors ``tbot.app.DEFAULT_LOG_BACKUP_COUNT`` exactly, same reason."""
 
 
-def load_key(path: Path, environ: Mapping[str, str] | None = None
-             ) -> tuple[str, tuple[str, ...], str]:
-    """``(key, every secret value in the file, problem)``.
+def configure_sidecar_logging(level: int = logging.INFO, *, log_path: Path | None = None,
+                              max_bytes: int = SIDECAR_DEFAULT_LOG_MAX_BYTES,
+                              backup_count: int = SIDECAR_DEFAULT_LOG_BACKUP_COUNT) -> None:
+    """The sidecar's own equivalent of ``tbot.app.configure_logging`` -- same ET
+    timestamp stamping, same optional bounded ``RotatingFileHandler`` added ALONGSIDE
+    the console handler, never in place of it. ``scripts/llm_shadow.py`` had zero
+    logging configuration at all before this: any ``INFO``/``DEBUG`` call ``Shadow``'s
+    own ``log = logging.getLogger(__name__)`` made while running ``--serve`` fell
+    through to Python's ``logging.lastResort`` (``WARNING``+ only) and was silently
+    dropped -- confirmed live: the sidecar's own log file stopped advancing after a
+    disk-full incident and never recovered, even once disk space was freed, because
+    nothing was configured to try writing again.
 
-    ``key`` is ``''`` with a ``problem`` for: no file, a file that is not mode 0600
-    and the user's own, an unreadable file, no ``OPENROUTER_SHADOW_KEY``, or a shadow
-    key equal to the bot's own. The file's contents are never returned in a message.
+    ``log_path=None`` (the default) adds no file handler, matching
+    ``tbot.app.configure_logging``'s own safe-by-default behavior.
+    """
+    logging.basicConfig(
+        level=level, format="%(asctime)s ET %(levelname)-7s %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S", force=True)
+    logging.Formatter.converter = lambda *_: dt.datetime.now(ET).timetuple()
+    if log_path is not None:
+        Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(
+            log_path, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8")
+        handler.setLevel(level)
+        handler.setFormatter(logging.Formatter(
+            fmt="%(asctime)s ET %(levelname)-7s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+        logging.getLogger().addHandler(handler)
+
+
+def load_key(environ: Mapping[str, str] | None = None) -> tuple[str, str]:
+    """``(key, problem)``.
+
+    ``key`` is ``''`` with a ``problem`` only when neither
+    ``OPENROUTER_SHADOW_KEY`` nor ``OPENROUTER_API_KEY`` is in the
+    environment. The value is never returned in the ``problem`` message.
+
+    **Single source: the process environment, no dedicated file (8 Nov 2026,
+    operator's own instruction, paper account only).** This module used to
+    read a separate ``<data dir>/llm.env`` (mode 600, the user's own) and
+    nothing else. The operator's own words, after repeatedly putting
+    ``OPENROUTER_SHADOW_KEY`` in the repo's own ``.env`` instead: "There
+    should be no fallback. All the key values should be from .env. I don't
+    even know that it exists, right? ... just remove that particular thing
+    and just read it from here." So the dedicated file is gone, not kept as
+    a fallback: ``scripts/llm_shadow.py`` merges the repo's own ``.env`` into
+    this process's environment via ``tbot.storage.postgres.load_dotenv`` --
+    the same helper every other entry point in this repository already uses,
+    never a second parser -- and this function reads ``OPENROUTER_SHADOW_KEY``
+    from there directly.
+
+    **One key for both, by the operator's own choice, made after hearing the
+    tradeoff (8 Nov 2026, paper account only).** :func:`resolve_shadow_key`
+    still refuses a shadow key equal to ``OPENROUTER_API_KEY`` -- that
+    function's own contract is unchanged, and so is its own test suite. What
+    changed is HERE: told plainly that keeping the two separate means a
+    runaway council/Jev pass can never take the bot's own live news-reading
+    down with it, the operator's own words were "just use whatever keys I
+    have sent you ... that's it" -- so when :func:`resolve_shadow_key` finds
+    no distinct shadow key (none set, or set equal to the bot's own), this
+    function now falls back to ``OPENROUTER_API_KEY`` directly, rather than
+    refusing. **Not claimed:** this removes the risk just explained to the
+    operator -- it is a decision taken after hearing it, not evidence the
+    risk is small. Rollback needs no code change: set a genuinely different
+    ``OPENROUTER_SHADOW_KEY`` in ``.env`` and this function prefers it again,
+    automatically, the moment :func:`resolve_shadow_key` can return it.
     """
     env = os.environ if environ is None else environ
+    key = resolve_shadow_key(env)
+    if key:
+        return key, ""
+    bots_key = str(env.get("OPENROUTER_API_KEY", "") or "").strip()
+    if bots_key:
+        return bots_key, ""
+    return "", f"no {KEY_NAME} and no OPENROUTER_API_KEY in the environment"
+
+
+# ------------------------------------------------------------- the council state
+def _read_council_state(path: Path) -> dt.date | None:
+    """The trading day the council last ran on, or ``None`` for "never" and for
+    anything unreadable (a missing file, bad JSON, a non-date string): read as
+    "not due yet is unproven", which means ``_ask_council`` tries again rather
+    than silently skipping a day it never actually ran on."""
     try:
-        info = os.stat(path)
-    except FileNotFoundError:
-        return "", (), f"no {path.name}"
-    except OSError as exc:
-        return "", (), f"{path.name} is not readable ({type(exc).__name__})"
-    if not stat.S_ISREG(info.st_mode):
-        return "", (), f"{path.name} is not a regular file"
-    if info.st_mode & 0o077 or info.st_uid != os.getuid():
-        return "", (), f"{path.name} must be mode 600 and owned by this user"
+        text = path.read_text()
+    except OSError:
+        return None
     try:
-        values = _parse_env(path.read_text())
-    except (OSError, UnicodeDecodeError) as exc:
-        return "", (), f"{path.name} is not readable ({type(exc).__name__})"
-    secrets = tuple(v for v in values.values() if v)
-    key = resolve_shadow_key({**values, "OPENROUTER_API_KEY":
-                              str(env.get("OPENROUTER_API_KEY", "") or "")})
-    if not key:
-        if values.get(KEY_NAME):
-            return "", secrets, f"{KEY_NAME} is the bot's own key; refusing to share it"
-        return "", secrets, f"no {KEY_NAME} in {path.name}"
-    return key, secrets, ""
+        doc = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    raw = doc.get("last_nightly_run_date")
+    if not isinstance(raw, str):
+        return None
+    try:
+        return dt.date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def _write_council_state(path: Path, day: dt.date) -> None:
+    """Atomically, via ``jev_board.write_atomic`` -- the same helper, the same
+    temp-file-plus-``fsync``-plus-``os.replace`` pattern already used and tested
+    for the Jev board."""
+    write_atomic(path, json.dumps({"schema": 1, "last_nightly_run_date": day.isoformat()}) + "\n")
+
+
+@dataclass(frozen=True, slots=True)
+class CouncilOutcome:
+    """CONSOLE-RELIABILITY (13 Nov 2026): mirrors :class:`tbot.llm.daily_review_board.
+    ReviewOutcome` exactly, for ``_ask_council``'s own gate. See that class's own
+    docstring for the field meanings and the old-schema backward-compatibility rule."""
+
+    date: dt.date
+    status: str
+    attempts: int
+    last_error: str | None
+
+
+def _read_council_outcome(path: Path) -> CouncilOutcome | None:
+    """Mirrors :func:`tbot.llm.daily_review_board.read_review_outcome` exactly, for the
+    council's own state file (``last_nightly_run_date``, not ``last_review_date``)."""
+    try:
+        text = path.read_text()
+    except OSError:
+        return None
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    raw = doc.get("last_nightly_run_date")
+    if not isinstance(raw, str):
+        return None
+    try:
+        day = dt.date.fromisoformat(raw)
+    except ValueError:
+        return None
+    status = doc.get("status")
+    if status is None:
+        return CouncilOutcome(date=day, status="ok", attempts=1, last_error=None)
+    if status not in ("ok", "failed"):
+        return None
+    attempts = doc.get("attempts")
+    if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 1:
+        return None
+    last_error = doc.get("last_error")
+    if last_error is not None and not isinstance(last_error, str):
+        return None
+    return CouncilOutcome(date=day, status=status, attempts=attempts, last_error=last_error)
+
+
+def _write_council_outcome(path: Path, day: dt.date, *, status: str, attempts: int,
+                           last_error: str | None) -> None:
+    """Mirrors :func:`tbot.llm.daily_review_board.write_review_outcome` exactly."""
+    if status not in ("ok", "failed"):
+        raise ValueError(f"status must be 'ok' or 'failed', got {status!r}")
+    doc = {"schema": 2, "last_nightly_run_date": day.isoformat(), "status": status,
+           "attempts": int(attempts), "last_error": last_error}
+    write_atomic(path, json.dumps(doc) + "\n")
 
 
 class SidecarLock:
@@ -232,6 +533,16 @@ class SidecarLock:
                 self._fd = None
 
 
+class NoDailyReviewCredential(Exception):
+    """QUIET-NIGHT-FIX (15 Nov 2026): no egress tonight -- a real failure to retry,
+    never a silent success."""
+
+
+class NoUsableDailyReviewPanel(Exception):
+    """QUIET-NIGHT-FIX (15 Nov 2026): the free candidate pool itself was empty before
+    a single model was asked -- a real failure to retry, never a silent success."""
+
+
 # --------------------------------------------------------------------- the pass
 @dataclass
 class PassReport:
@@ -260,6 +571,7 @@ class Shadow:
                  refire_gap_min: float = 30.0) -> None:
         self.data_dir = Path(data_dir)
         self.board_path = self.data_dir / BOARD_FILENAME
+        self.trade_board_path = self.data_dir / jev_trade_board.BOARD_FILENAME
         self.drive_log_path = self.data_dir / DRIVE_LOG_FILENAME
         self.kill_path = self.data_dir / KILL_FILENAME
         self.ledger = Ledger(ledger_path)
@@ -280,6 +592,41 @@ class Shadow:
         self.loop_n = 0
         self._plan_day: dt.date | None = None
         self.last_error = ""
+        # The parameter-tuning council (TRADE-LEARNING-LOOP, CLAUDE.md section 5):
+        # a rotating free-model roster, re-ranked on its own catalogue cadence, so
+        # neither is built fresh every pass. ``council_door`` reads the SAME
+        # trading ledger ``self.ledger`` already points at: ``strategy_parameter_
+        # proposal`` is a table in it, not a separate file.
+        self.catalog = ModelCatalog(api_key=self.key)
+        self.council_door = ProposalDoor(ledger_path)
+        self._council_quota_ledger_inst: QuotaLedger | None = None
+        self._council_egress: council_client.Egress | None = None
+        # The paid council panel's own real spend, on its own file -- never
+        # llm.sqlite3 (Jev's and MiMo's combined day/month ceiling) and never
+        # the free-tier request-quota ledger above (a different kind of cap,
+        # for a different, free-only roster). See tbot.llm.council_paid_spend's
+        # module docstring for why these three must stay apart.
+        self._council_paid_spend_inst: SpendLedger | None = None
+        # The daily review's own paid fallback (DAILY-REVIEW-GAPS, 9 Nov 2026): a
+        # THIRD dedicated spend file, on purpose -- never llm.sqlite3 and never
+        # the council's own council_paid_spend file (tbot.llm.
+        # daily_review_paid_spend's module docstring).
+        self._daily_review_paid_spend_inst: SpendLedger | None = None
+        # TRADE-ADVISORY-PANEL, 9 Nov 2026: reads the SAME trading ledger through
+        # its own read-only door, exactly the pattern `council_door` above already
+        # uses. `_trade_panel_egress` is a THIRD, dedicated Egress -- not shared
+        # with `_council_egress` -- for the same reason `_council_egress` is not
+        # shared with DecisionClient's own worker pool: the parameter council runs
+        # once a trading day, but the trade-advisory panel runs every pass, so it
+        # must not hold up (or be held up by) the once-daily council's own worker
+        # pool/timeout. It DOES share the council's own free-model quota ledger
+        # (`_council_quota_ledger`) and the gate's `admit_council_call` admission,
+        # deliberately: those track a real, shared external resource (a model's
+        # own free-tier rate limit; the gate's shadow-off/kill-file/breaker
+        # checks), not a per-feature budget, so splitting them would let the two
+        # features jointly exceed a limit neither alone would.
+        self.trade_door = JevTradeDoor(ledger_path)
+        self._trade_panel_egress: council_client.Egress | None = None
 
     # ------------------------------------------------------------- lifecycle
     def start(self) -> str:
@@ -316,12 +663,29 @@ class Shadow:
                     api_key=self.key, gate=gate,
                     timeout_s=float(self.settings_fn().call_timeout_s),
                     secrets=tuple({*self.secrets, self.key}), _client=self._http)
+                # A council pass is once a trading day, not every pass in session,
+                # so it gets its own Egress (its own worker pool and timeout) over
+                # the SAME gate and the SAME transport client -- never a pinned
+                # call's four workers held by a slow free model.
+                self._council_egress = council_client.build_egress(
+                    gate, self.key, client=self._http, timeout_s=COUNCIL_CALL_TIMEOUT_S)
+                # The trade-advisory panel's own Egress (see `__init__`'s comment
+                # on why it is not shared with `_council_egress`): same gate, same
+                # transport client, its own worker pool and timeout.
+                self._trade_panel_egress = council_client.build_egress(
+                    gate, self.key, client=self._http, timeout_s=COUNCIL_CALL_TIMEOUT_S)
             return ""
         except Exception as exc:               # a start that cannot finish says why
             self.close()                       # whatever opened, and the lock
             return f"could not start: {type(exc).__name__}"
 
     def close(self) -> None:
+        if self._trade_panel_egress is not None:
+            self._trade_panel_egress.close()
+            self._trade_panel_egress = None
+        if self._council_egress is not None:
+            self._council_egress.close()
+            self._council_egress = None
         if self.client is not None:
             self.client.close()
             self.client = None
@@ -331,6 +695,15 @@ class Shadow:
         if self.spend is not None:
             self.spend.close()
             self.spend = None
+        if self._council_quota_ledger_inst is not None:
+            self._council_quota_ledger_inst.close()
+            self._council_quota_ledger_inst = None
+        if self._council_paid_spend_inst is not None:
+            self._council_paid_spend_inst.close()
+            self._council_paid_spend_inst = None
+        if self._daily_review_paid_spend_inst is not None:
+            self._daily_review_paid_spend_inst.close()
+            self._daily_review_paid_spend_inst = None
         self.lock.release()
 
     # ------------------------------------------------------------------ pass
@@ -354,9 +727,12 @@ class Shadow:
                 self._write_plan(settings, session, now)
             if state == "ARMED" and session is not None and self.client is not None:
                 drive = self._asks(report, settings, session, day, now)
+                self._ask_trade_advisory(report, now)
             elif session is not None:
                 drive = read_drive_log(self.drive_log_path, day)
             self._grade(report, now)
+            self._ask_council(report, now)
+            self._ask_daily_review(report, now)
         except Exception as exc:               # a cycle never raises
             self.last_error = f"{type(exc).__name__}"
             report.errors.append(self.last_error)
@@ -584,6 +960,138 @@ class Shadow:
             report.missed += 1
         return True
 
+    # ------------------------------------------------------------ trade advisory
+    def _ask_trade_advisory(self, report: PassReport, now: dt.datetime) -> None:
+        """A small panel of free models' opinion of the newest un-opined
+        candidate from each real proposer (TRADE-ADVISORY-PANEL, 9 Nov 2026,
+        revising TRADE-ADVISORY, 8 Nov 2026 -- see
+        :mod:`tbot.llm.jev_trade_view`'s docstring for the operator's own
+        words and the full design). **Logged only: nothing here can delay,
+        block or alter a real order.** The only thing this can ever change is
+        the trade-advisory board (:mod:`tbot.llm.jev_trade_board`), read by
+        nothing on the trading path (``tests/
+        test_jev_trade_advisory_cannot_reach_the_live_desk.py``).
+
+        A read failure, a parse failure, an empty panel or no credential
+        leaves the real proposer's own cycle completely untouched and simply
+        means nothing is logged this pass -- never a retry loop, never a
+        wait, never an exception (mirrors every other step in this pass: a
+        failing stage is recorded on ``report`` and the loop goes on).
+
+        The admission (``gate.admit_council_call()``) is taken once for the
+        whole pass -- covering every candidate x panel-model call below --
+        exactly the way ``_ask_council`` takes one ticket for its whole
+        nightly run, rather than once per underlying HTTP call: a cheap,
+        single check (shadow off, owner proof, kill file, the council key's
+        own breaker) decides whether this pass's trade-advisory step runs at
+        all, while each individual call is still rechecked the same lighter
+        way immediately before the socket (``tbot.llm.council_client``'s own
+        docstring).
+        """
+        if self.store is None or not self.key or self._trade_panel_egress is None:
+            return
+        try:
+            prior = jev_trade_board.read_board(self.trade_board_path) or []
+        except Exception:
+            prior = []
+        seen = {e.get("subject") for e in prior if isinstance(e, dict)}
+        rows = self.trade_door.candidates(as_of=now, limit=50)
+        if isinstance(rows, Unreadable):
+            report.errors.append(f"trade advisory: {rows.reason}")
+            return
+        fresh = [(jev_trade_view.subject_for(row.strategy, row.occ_symbol, row.cycle_at), row)
+                for row in rows]
+        fresh = [(subject, row) for subject, row in fresh if subject not in seen]
+        if not fresh:
+            return                                   # nothing new; skip before touching the gate
+        assert self.client is not None                # built together with _trade_panel_egress
+        gate = self.client.gate
+        admission = gate.admit_council_call()
+        if not admission.ok or admission.ticket is None:
+            report.errors.append(f"trade advisory: {admission.refusal}")
+            return
+        ticket = admission.ticket
+        try:
+            self.catalog.refresh(now)
+            router = FreeFirstRouter(ledger=self._council_quota_ledger(),
+                                     models=list(self.catalog.models))
+            panel = self._trade_resolve_panel(router, now)
+            if not panel:
+                report.errors.append("trade advisory: no usable free model tonight")
+                return
+            entries = list(prior)
+            asked = 0
+            for subject, row in fresh:
+                if asked >= TRADE_ASKS_PER_PASS:
+                    break
+                candidate = jev_trade_view.TradeCandidateIn(
+                    strategy=row.strategy, right=row.right, dte=row.dte,
+                    confidence_pct=jev_trade_view.confidence_pct_for(row.confidence),
+                    moneyness_bp=jev_trade_view.moneyness_bp_for(
+                        row.right, row.strike, row.spot))
+                prompt = jev_trade_view.build_panel_prompt(candidate)
+                panel_answers: list[tuple[str, jev_trade_view.PanelAnswer]] = []
+                for model in panel:
+                    status, content = self._post_trade_panel(model, prompt, subject)
+                    self._council_quota_ledger().record(
+                        model.provider, now, tokens=0, spend_usd=0.0)
+                    if status != 200 or not content:
+                        continue                      # no reply: does not count as answered
+                    payload = extract_json(content)
+                    panel_answers.append((
+                        model.model_id,
+                        jev_trade_view.parse_panel_reply(payload if payload else {})))
+                verdict = jev_trade_view.aggregate_panel(panel_answers)
+                entries.append(jev_trade_board.entry_for(
+                    subject=subject, strategy=row.strategy, occ_symbol=row.occ_symbol,
+                    right=row.right, dte=row.dte, cycle_at=row.cycle_at,
+                    panel_size=len(panel), answered=len(panel_answers),
+                    aggregate_verdict=verdict.value,
+                    panel=[{"model": model_id,
+                            "verdict": answer.verdict.value if answer.verdict else None,
+                            "conviction": answer.conviction.value if answer.conviction else None}
+                           for model_id, answer in panel_answers],
+                    asked_at=now))
+                seen.add(subject)
+                asked += 1
+            if asked == 0:
+                return                               # nothing new; the board is unchanged
+            try:
+                jev_trade_board.write_board(self.trade_board_path, entries, now=now)
+            except Exception as exc:
+                report.errors.append(f"trade advisory board not written: {type(exc).__name__}")
+        finally:
+            gate.settle(ticket, SettleInfo(Disposition.RELEASED))
+
+    def _trade_resolve_panel(self, router: FreeFirstRouter, now: dt.datetime) -> list[ModelSpec]:
+        """The top :data:`TRADE_PANEL_SIZE` usable free models, by the
+        router's own measured ranking -- the exact selection line
+        ``_council_resolve_panel`` uses for its own catalogue-based panel
+        (``router.candidates(now)[:N]``), without that method's operator-
+        configured primary/backup model-id override: the operator's own ask
+        for this feature ("3 or 4 models") named no such override, and
+        building one un-asked-for would be scope this task's own brief did
+        not request. Callable the same way ``_council_resolve_panel`` is in
+        its own tests (``Shadow._trade_resolve_panel(None, router, now)``):
+        it does not touch ``self``.
+        """
+        return router.candidates(now)[:TRADE_PANEL_SIZE]
+
+    def _post_trade_panel(self, model: ModelSpec, prompt: str, subject: str) -> tuple[int, str]:
+        """One call through the one socket (:mod:`tbot.llm.council_client`,
+        the only module ``src`` permits to open it), admitted by the SAME
+        lighter gate the parameter council's own panel calls use. No retry,
+        no fail-over: a failure is simply "did not answer", never worked
+        around. Mirrors ``Shadow._post_council`` exactly, with a per-
+        (candidate, model) call key in place of a per-(strategy, key, model,
+        day) one."""
+        assert self._trade_panel_egress is not None
+        text = redact(prompt, (self.key,) if self.key else ())
+        call_key = jev_trade_view.panel_call_key_for(subject, model.model_id)
+        return council_client.post_council(
+            self._trade_panel_egress, model, text, call_key=call_key,
+            max_out_tokens=COUNCIL_MAX_OUT_TOKENS)
+
     # ----------------------------------------------------------------- grade
     def _grade(self, report: PassReport, now: dt.datetime) -> None:
         assert self.store is not None
@@ -622,6 +1130,733 @@ class Shadow:
                     exit_spot=result.exit_spot, ret_bp=result.ret_bp, scored=result.scored,
                     graded_at=now)
                 report.graded += 1
+
+    # --------------------------------------------------------------- council
+    def _council_quota_ledger(self) -> QuotaLedger:
+        """Built once, lazily, on first use: the free-tier request quota the
+        council's panel calls are booked against (``tbot.llm.quota``), on its own
+        file so it is never confused with the old in-bot layer's own ledger."""
+        if self._council_quota_ledger_inst is None:
+            self._council_quota_ledger_inst = QuotaLedger(
+                self.data_dir / "llm_council_quota.sqlite3", quotas=dict(DEFAULT_QUOTAS))
+        return self._council_quota_ledger_inst
+
+    def _council_paid_spend(self) -> SpendLedger:
+        """Built once, lazily, on first use: the real dollar ledger the paid
+        panel's calls reserve and settle against (:mod:`tbot.llm.
+        council_paid_spend`), on its own file, mirroring how the free-tier
+        quota ledger above already gets its own file rather than sharing
+        ``llm.sqlite3``."""
+        if self._council_paid_spend_inst is None:
+            self._council_paid_spend_inst = SpendLedger(
+                council_paid_spend.paid_ledger_path(self.data_dir))
+        return self._council_paid_spend_inst
+
+    def _daily_review_paid_spend(self) -> SpendLedger:
+        """Built once, lazily, on first use: the real dollar ledger the daily
+        review's own paid fallback reserves and settles against (:mod:`tbot.llm.
+        daily_review_paid_spend`), on its own file -- never ``llm.sqlite3`` and
+        never :data:`tbot.llm.council_paid_spend.FILENAME` (see that module's
+        own docstring for why the three stay apart)."""
+        if self._daily_review_paid_spend_inst is None:
+            self._daily_review_paid_spend_inst = SpendLedger(
+                daily_review_paid_spend.paid_ledger_path(self.data_dir))
+        return self._daily_review_paid_spend_inst
+
+    def _ask_council(self, report: PassReport, now: dt.datetime) -> None:
+        """Once a trading day: ask a panel of free models for concrete objections
+        to every pending parameter-tuning proposal.
+
+        Never applies or acts on a reply (CLAUDE.md section 3): the only thing
+        this leaves behind is the council's own board
+        (:mod:`tbot.llm.param_council_board`), read by nothing on the trading
+        path.
+
+        CONSOLE-RELIABILITY (13 Nov 2026): a failure is recorded on ``report`` AND
+        persisted, by name, to this module's own council gate state -- never silent.
+        Confirmed live: before this fix, ``llm_council_board.json`` had never once been
+        created on this host, because every day's one real attempt had failed silently,
+        forever, with no retry and no visible trace of why. Up to
+        :data:`MAX_COUNCIL_ATTEMPTS` real attempts are made the same day before giving
+        up, mirroring :meth:`_ask_daily_review`'s own fix exactly, for the same
+        shared-quota reason: nothing has been asked of a model yet when this decides to
+        retry (a pre-call-only retry), never re-running a loop that already asked some
+        questions this attempt.
+
+        WEEKEND-GATE (14 Nov 2026): the "once a trading day" claim above was, until this
+        fix, only ever enforced by the calendar date changing -- there was no
+        :func:`tbot.market_calendar.session_for` check at all, unlike
+        :meth:`_ask_daily_review`'s own. Confirmed live: ``council_nightly.json``
+        advanced into a real Saturday on this host while every sibling nightly gate
+        (daily_review, the parameter tuner, shadow_auto_promotion, drive_earn_back)
+        correctly stopped at Friday. A pending proposal reviewed on a non-trading day
+        would have made a real, metered call to the paid panel
+        (:mod:`tbot.llm.council_paid_models`) for nothing to discuss.
+        """
+        try:
+            day = market_date_of(now)
+        except Exception:
+            return
+        state_path = self.data_dir / COUNCIL_STATE_FILENAME
+        outcome = _read_council_outcome(state_path)
+        today_outcome = outcome if outcome is not None and outcome.date == day else None
+        if today_outcome is not None and (
+                today_outcome.status == "ok"
+                or today_outcome.attempts >= MAX_COUNCIL_ATTEMPTS):
+            return                              # done for today, or out of retries
+        session = session_for(day)
+        if session is None:
+            return                              # not a trading day; nothing to review
+        if self.client is None or not self.key:
+            return                              # no credential tonight; try again next pass
+        gate = self.client.gate
+        admission = gate.admit_council_call()
+        if not admission.ok or admission.ticket is None:
+            report.errors.append(f"council: {admission.refusal}")
+            return                               # try again later this same day
+        ticket = admission.ticket
+        attempts = (today_outcome.attempts + 1) if today_outcome is not None else 1
+        try:
+            self._run_council(report, now, day)
+        except Exception as exc:
+            report.errors.append(f"council failed: {type(exc).__name__}")
+            log.error("the council pass failed", exc_info=True)
+            status, last_error = "failed", type(exc).__name__
+        else:
+            status, last_error = "ok", None
+        finally:
+            gate.settle(ticket, SettleInfo(Disposition.RELEASED))
+        _write_council_outcome(state_path, day, status=status, attempts=attempts,
+                               last_error=last_error)
+        console_history.record_outcome(
+            self.data_dir / console_history.FILENAME, day,
+            field="council_status", status=status, now=now)
+
+    def _council_configured_models(self, env_name: str) -> tuple[str, ...]:
+        """The operator's own ordered model-id list for ``env_name``, or ``()`` when
+        unset -- the shipped default, which leaves every behaviour below exactly as
+        it was before this existed. ``PRIMARY_MODELS_ENV``/``BACKUP_MODELS_ENV`` are
+        plain comma-separated OpenRouter model ids (not secrets, so read directly
+        from the process environment, never through :func:`load_key`'s stricter,
+        secret-file checks); blank entries and surrounding whitespace are dropped."""
+        raw = os.environ.get(env_name, "")
+        return tuple(m.strip() for m in raw.split(",") if m.strip())
+
+    def _council_resolve_panel(self, router: FreeFirstRouter, now: dt.datetime,
+                               model_ids: tuple[str, ...]) -> list[ModelSpec]:
+        """Usable models from ``router.candidates(now)`` (so a configured model
+        still has to clear the SAME breaker/quota checks every other one does),
+        restricted to ``model_ids`` when given, in the router's own measured
+        order -- never the operator's list order, so "best measured first" still
+        holds even among a hand-picked subset. ``model_ids`` empty (the shipped
+        default) falls back to the catalogue's own top :data:`COUNCIL_SIZE`."""
+        usable = router.candidates(now)
+        if not model_ids:
+            return usable[:COUNCIL_SIZE]
+        wanted = set(model_ids)
+        return [m for m in usable if m.model_id in wanted][:COUNCIL_SIZE]
+
+    def _run_council(self, report: PassReport, now: dt.datetime, day: dt.date) -> None:
+        if self._council_egress is None:
+            report.errors.append("council: no egress (no credential)")
+            return
+        self.catalog.refresh(now)
+        router = FreeFirstRouter(ledger=self._council_quota_ledger(),
+                                 models=list(self.catalog.models))
+        # PAID PANEL REPLACES THE FREE CATALOGUE AS PRIMARY (9 Nov 2026).
+        # Tonight's real validation found the free catalogue answered 0 of 8
+        # real calls; the operator supplied three paid models instead, each
+        # confirmed working and cheap (tbot.llm.council_paid_models). They are
+        # a fixed, hand-picked three, always all asked -- no rotation, no env
+        # var, unlike the free catalogue's own subset mechanism below.
+        #
+        # PRIMARY_MODELS_ENV is deliberately no longer read here: it used to
+        # restrict the (free) primary panel to a configured subset of the free
+        # catalogue, and that question no longer applies once the primary
+        # panel is a fixed paid three. The reader function
+        # (_council_configured_models) and _council_resolve_panel stay, tested
+        # and unchanged, because BACKUP_MODELS_ENV below still uses the
+        # identical mechanism.
+        #
+        # The free catalogue is KEPT, not deleted, as the BACKUP panel,
+        # unchanged from how it already worked: tried only when the primary
+        # (now paid) panel comes back empty or INSUFFICIENT_PANEL for that one
+        # proposal (_review_one, unchanged). This is a judgement call, not the
+        # only defensible one -- replacing the free catalogue outright with no
+        # fallback at all was considered and rejected: the paid panel's real
+        # per-call cost is negligible (see tbot.llm.council_paid_spend's
+        # module docstring: under half a cent across all three models for one
+        # proposal), so there is no cost reason to drop a last-resort path,
+        # and a free-catalogue outage is not perfectly correlated with an
+        # OpenRouter-wide one the paid panel would also suffer -- keeping an
+        # already-tested, already-shipped fallback costs nothing extra and
+        # buys a small amount of resilience in the one failure mode (the paid
+        # providers themselves going down) where it would matter.
+        primary_panel = list(council_paid_models.resolve_paid_panel())
+        backup_panel = self._council_resolve_panel(
+            router, now, self._council_configured_models(BACKUP_MODELS_ENV))
+        if not primary_panel and not backup_panel:
+            report.errors.append("council: no usable model tonight")
+            return
+        rows = self.council_door.proposed(as_of=now)
+        if isinstance(rows, Unreadable):
+            report.errors.append(f"council: {rows.reason}")
+            return
+        if not rows:
+            return                               # nothing pending tonight
+        board_path = self.data_dir / param_council_board.BOARD_FILENAME
+        prior = param_council_board.read_board(board_path) or []
+        prior_by_key = {(e.get("strategy"), e.get("key")): e for e in prior
+                        if isinstance(e, dict)}
+        entries: list[dict] = []
+        for row in rows:
+            existing = prior_by_key.get((row.strategy, row.key))
+            if existing is not None and param_council_board.matches_reviewed_proposal(
+                    existing, current_value=row.current_value,
+                    proposed_value=row.proposed_value):
+                entries.append(existing)          # unchanged since it was last reviewed
+                continue
+            entries.append(self._review_one(primary_panel, backup_panel, row, now, day))
+        param_council_board.write_board(board_path, entries, now=now)
+
+    def _review_one(self, primary_panel: list[ModelSpec], backup_panel: list[ModelSpec],
+                    row: ProposedRow, now: dt.datetime, day: dt.date) -> dict:
+        """Ask the primary panel once, independently, no retry and no fail-over; only
+        if THAT panel was empty or came back :attr:`AggregateVerdict.
+        INSUFFICIENT_PANEL` is the backup panel tried, the same way, once. Whichever
+        panel's result is used, it is reported whole -- never a mix of both panels'
+        answers under one verdict, so a reader can always tell which panel actually
+        answered. Returns one board entry (never partially written)."""
+        asked, answers, verdict = self._council_ask_panel(primary_panel, row, now, day)
+        if verdict is AggregateVerdict.INSUFFICIENT_PANEL and backup_panel:
+            asked, answers, verdict = self._council_ask_panel(backup_panel, row, now, day)
+        return param_council_board.council_entry(
+            review_id=f"{row.strategy}/{row.key}/{day.isoformat()}", strategy=row.strategy,
+            key=row.key, current_value=row.current_value, proposed_value=row.proposed_value,
+            proposed_at=row.proposed_at, verdict=verdict, panel_asked=asked,
+            all_answers=answers, reviewed_at=now)
+
+    def _council_ask_panel(self, panel: list[ModelSpec], row: ProposedRow, now: dt.datetime,
+                           day: dt.date) -> tuple[int, list[tuple[str, ParamCouncilAnswer]],
+                                                  AggregateVerdict]:
+        """One panel, asked once each, aggregated. ``(how many were asked, every
+        answer received, the aggregate verdict)``.
+
+        The prompt carries ``row``'s own ``independent_n``/``trading_days_spanned``
+        (both ``None``, read as "not available", when :mod:`tbot.llm.
+        param_council_inputs` could not measure them) and the strategy's own
+        other active setting names (:func:`related_settings_for`) -- the same
+        one prompt every panel model in ``panel`` is asked, in the SAME one call
+        each (:meth:`_post_council`), never a second round trip for the other
+        four questions.
+        """
+        prompt = build_prompt(
+            row.strategy, row.key, row.current_value, row.proposed_value,
+            trading_days_spanned=row.trading_days_spanned, independent_n=row.independent_n,
+            related_settings=related_settings_for(row.strategy, row.key))
+        all_answers: list[tuple[str, ParamCouncilAnswer]] = []
+        if prompt is not None:
+            for model in panel:
+                status, content = self._post_council(model, prompt, row, day)
+                if model.free:
+                    # Paid calls are deliberately NOT booked here: this ledger
+                    # tracks the FREE tier's own per-provider request-rate
+                    # quota (requests_per_minute/requests_per_day), shared by
+                    # provider name ("openrouter") across every free model. A
+                    # paid call recorded here would wrongly consume the free
+                    # catalogue's own rate budget for an unrelated roster --
+                    # see tbot.llm.council_paid_spend for where a paid call's
+                    # real cost is actually booked instead.
+                    self._council_quota_ledger().record(model.provider, now, tokens=0,
+                                                         spend_usd=0.0)
+                if status != 200 or not content:
+                    continue                      # no reply: does not count as answered
+                payload = extract_json(content)
+                all_answers.append((model.model_id, parse_reply(payload if payload else {})))
+        return len(panel), all_answers, aggregate(row.strategy, all_answers)
+
+    def _post_council(self, model: ModelSpec, prompt: str, row: ProposedRow,
+                      day: dt.date) -> tuple[int, str]:
+        """One call through the one socket (:mod:`tbot.llm.council_client`,
+        which sends through :mod:`tbot.llm.egress` -- the only module ``src``
+        permits to open this socket, ``tests/test_llm_gate_hours.py``'s own
+        ``test_a_decision_call_reached_the_wire_without_the_gate``). No retry,
+        no fail-over: a failure is simply "did not answer", never worked
+        around.
+
+        ``model.free`` decides the path: a free model goes through
+        :func:`tbot.llm.council_client.post_council`, unchanged from before
+        this module existed. A paid model goes through :meth:`_post_council_paid`,
+        which reserves and settles its real cost against the council's own
+        dedicated spend ledger (:mod:`tbot.llm.council_paid_spend`) around the
+        identical send -- the only thing that differs is whether real money is
+        tracked around it, never what is sent or how it is admitted.
+        """
+        assert self._council_egress is not None
+        text = redact(prompt, (self.key,) if self.key else ())
+        call_key = f"council|{row.strategy}|{row.key}|{model.model_id}|{day.isoformat()}"
+        if model.free:
+            return council_client.post_council(
+                self._council_egress, model, text, call_key=call_key,
+                max_out_tokens=COUNCIL_MAX_OUT_TOKENS)
+        return self._post_council_paid(model, text, call_key, day)
+
+    def _post_council_paid(self, model: ModelSpec, prompt: str, call_key: str,
+                           day: dt.date) -> tuple[int, str]:
+        """One paid call, reserved before it is sent and settled from the real
+        usage the provider reports, against the council's own dedicated
+        ledger (:mod:`tbot.llm.council_paid_spend`) -- never ``llm.sqlite3``
+        (CLAUDE.md section 3/4: no model call is free to make just because
+        nothing here previously tracked its cost). A reservation refused by
+        either dollar ceiling or backstop means this call is simply not sent,
+        exactly like any other "did not answer" in this module.
+        """
+        assert self._council_egress is not None
+        now = hours.wall_now()
+        ledger = self._council_paid_spend()
+        est_prompt_tokens = estimate_tokens(prompt)
+        max_out = COUNCIL_MAX_OUT_TOKENS
+        reserved = council_paid_spend.reserve_call(
+            ledger, model=model, call_key=call_key, market_date=day.isoformat(),
+            requested_at=now, prompt_sha256=hashlib.sha256(prompt.encode(
+                "utf-8", "replace")).hexdigest(), prompt_chars=len(prompt),
+            est_prompt_tokens=est_prompt_tokens, max_out_tokens=max_out)
+        if not reserved.ok:
+            log.warning("council: paid model %s refused by its own spend ledger (%s: %s)",
+                       model.model_id, reserved.refusal, reserved.detail)
+            return 0, ""
+        status, content, info = council_client.post_council_metered(
+            self._council_egress, model, prompt, call_key=call_key, max_out_tokens=max_out)
+        if info is not None:
+            # info.disposition is the transport's own real reading: SETTLED for
+            # anything that actually generated (booked at the real usage, even
+            # when the content itself was empty or unparseable -- the provider
+            # still ran it, and unknown is not zero), RELEASED for a 4xx/429
+            # rejected before generation, UNKNOWN for a 5xx/timeout (stays
+            # counted at the reservation, exactly as a pinned call would).
+            council_paid_spend.settle_call(
+                ledger, call_key, disposition=info.disposition.value,
+                http_status=info.http_status, outcome=info.outcome,
+                prompt_tokens=info.prompt_tokens, completion_tokens=info.completion_tokens,
+                reported_micro_usd=info.reported_micro_usd,
+                served_model=info.served_model, latency_ms=info.latency_ms)
+        else:
+            # Nothing useful came back at all (no byte sent, cancelled, or the
+            # council's own admission refused it after the reservation was
+            # already written) -- release it, never book a cost for a call
+            # that is not known to have reached the provider.
+            council_paid_spend.settle_call(
+                ledger, call_key, disposition="RELEASED", http_status=None,
+                outcome="NOT_SENT")
+        return status, content
+
+    # ------------------------------------------------------------- daily review
+    def _ask_daily_review(self, report: PassReport, now: dt.datetime) -> None:
+        """Once a trading day, :data:`DAILY_REVIEW_DELAY_AFTER_CLOSE` after that
+        day's own close: for each real strategy, ask a small panel of free models
+        two closed questions about today only (CLAUDE.md section 3; the
+        operator's own words, 9 Nov 2026, in :mod:`tbot.llm.daily_review`'s
+        module docstring).
+
+        Never applies or acts on a reply: the only thing this leaves behind is
+        :mod:`tbot.llm.daily_review_board`'s own board, read by nothing on the
+        trading path.
+
+        CONSOLE-RELIABILITY (13 Nov 2026): a failure is recorded on ``report`` AND
+        persisted, by name, to :mod:`tbot.llm.daily_review_board`'s own gate state --
+        never silent. Up to :data:`MAX_DAILY_REVIEW_ATTEMPTS` real attempts are made
+        the same day before giving up; this is a pre-call-only retry (nothing has been
+        asked of a model yet when this decides to try again), matching the free-tier
+        quota concern CLAUDE.md section 3's own council entries already name -- a day
+        that failed PARTWAY through a strategy loop (one or more strategies already
+        asked) is not retried from scratch by this gate; that is intentionally a
+        separate, later fix (per-item resume), not this one.
+        """
+        try:
+            day = market_date_of(now)
+        except Exception:
+            return
+        state_path = self.data_dir / daily_review_board.STATE_FILENAME
+        outcome = daily_review_board.read_review_outcome(state_path)
+        today_outcome = outcome if outcome is not None and outcome.date == day else None
+        if today_outcome is not None and (
+                today_outcome.status == "ok"
+                or today_outcome.attempts >= MAX_DAILY_REVIEW_ATTEMPTS):
+            return                              # done for today, or out of retries
+        session = session_for(day)
+        if session is None:
+            return                              # not a trading day; nothing to review
+        if now < session.close + DAILY_REVIEW_DELAY_AFTER_CLOSE:
+            return                              # not due until 15 minutes after the close
+        if self.client is None or not self.key:
+            return                              # no credential tonight; try again next pass
+        gate = self.client.gate
+        admission = gate.admit_council_call()
+        if not admission.ok or admission.ticket is None:
+            report.errors.append(f"daily_review: {admission.refusal}")
+            return                               # try again later this same day
+        ticket = admission.ticket
+        attempts = (today_outcome.attempts + 1) if today_outcome is not None else 1
+        try:
+            self._run_daily_review(report, now, day)
+        except Exception as exc:
+            report.errors.append(f"daily review failed: {type(exc).__name__}")
+            log.error("the daily review pass failed", exc_info=True)
+            status, last_error = "failed", type(exc).__name__
+        else:
+            status, last_error = "ok", None
+        finally:
+            gate.settle(ticket, SettleInfo(Disposition.RELEASED))
+        daily_review_board.write_review_outcome(
+            state_path, day, status=status, attempts=attempts, last_error=last_error)
+        console_history.record_outcome(
+            self.data_dir / console_history.FILENAME, day,
+            field="daily_review_status", status=status, now=now)
+
+    def _run_daily_review(self, report: PassReport, now: dt.datetime, day: dt.date) -> None:
+        """
+        QUIET-NIGHT-FIX (15 Nov 2026): the two early exits below used to ``return``
+        rather than raise, so a night with no credential or no usable free model was
+        recorded by ``_ask_daily_review``'s own wrapper as a full "ok" -- confirmed
+        live: the gate claimed success through 2026-11-13 while the board had not
+        recorded a day since 2026-11-09. Each now raises its own named exception
+        instead, so the existing retry/failure-visibility machinery applies to these
+        two paths exactly as it already does to every other failure in this function.
+        """
+        if self._council_egress is None:
+            report.errors.append("daily_review: no egress (no credential)")
+            raise NoDailyReviewCredential("no egress (no credential)")
+        self.catalog.refresh(now)
+        router = FreeFirstRouter(ledger=self._council_quota_ledger(),
+                                 models=list(self.catalog.models))
+        panel = router.candidates(now)[:REVIEW_PANEL_SIZE]
+        if not panel:
+            report.errors.append("daily_review: no usable free model tonight")
+            raise NoUsableDailyReviewPanel("no usable free model tonight")
+        door = ReviewInputsDoor(self.ledger.path)
+        chain = door.chain_health(day)
+        # CONSOLE-RELIABILITY (13 Nov 2026): an all-day chain-data outage (e.g. the
+        # option-chain snapshot never clearing its own coverage floor) must read as its
+        # own distinct state, never silently folded into the same "unknown" a genuinely
+        # boring, uneventful market day would also produce -- a model told "unknown"
+        # cannot tell "nothing happened" apart from "the data feed was down."
+        move_bucket = chain.move_bucket if isinstance(chain, ChainHealthNote) \
+            else "data_unavailable"
+        gex_regime = chain.gex_regime if isinstance(chain, ChainHealthNote) \
+            else "data_unavailable"
+        # The open discussion's own real-number inputs (COUNCIL-DISCUSSION, 9 Nov 2026):
+        # one GEX series and one market-detail summary for the whole day, shared by
+        # every strategy's own prompt below -- not per-strategy, the same way `chain`
+        # above already is not.
+        gex_series_note = door.gex_series(day)
+        market_detail_note = market_detail_summary(self.data_dir, day)
+        discussion_board_path = self.data_dir / daily_review_discussion_board.BOARD_FILENAME
+        prior_discussion_days = daily_review_discussion_board.read_board(
+            discussion_board_path) or []
+        rows: list[dict] = []
+        discussion_rows: list[dict] = []
+        total_in = total_out = total_calls = 0
+        for strategy in ("opening_drive", "macd_rsi", "long_term", "signal_desk"):
+            # CONSOLE-RELIABILITY (13 Nov 2026): one strategy's own failure (a bad
+            # fire-log read, a lookup that does not yet know every live strategy) must
+            # never cost every OTHER strategy's already-obtained answers for today --
+            # the same resilience CLAUDE.md section 6 already requires elsewhere ('a
+            # cycle never raises; a failing stage is recorded and the loop continues'),
+            # applied here to the whole per-strategy block, not just the one escape
+            # hatch `trades >= UNREADABLE_FIRES` already had on its own.
+            try:
+                trades = trades_today_for(strategy, self.data_dir, day,
+                                          ledger_path=self.ledger.path)
+                if trades >= UNREADABLE_FIRES:
+                    report.errors.append(f"daily_review: {strategy} fire log unreadable")
+                    continue                         # unknown is not zero; try again tomorrow
+                questions = questions_for(trades)
+                trades_verdict: str | None = None
+                trades_panel_asked = 0
+                trades_all: list[tuple[str, str, str, str, str]] = []
+                funnel_verdict: str | None = None
+                funnel_panel_asked = 0
+                funnel_all: list[tuple[str, str, str]] = []
+                # DAILY-REVIEW-CONFIDENCE-COUNT (10 Nov 2026): the checks this strategy's own
+                # confidence gate refused, read APART from the funnel (which grades only the
+                # strategy's own tag) and said under its own label in both prompts below. `None`
+                # for a strategy with no such count, and for an unreadable one (unknown is not
+                # zero, so nothing is said rather than a guessed number).
+                refused_note = door.confidence_refusals(day, strategy)
+                refused_by_confidence = refused_note if isinstance(refused_note, int) else None
+
+                if ReviewQuestion.TRADES_REASONABLE in questions:
+                    prompt = build_trades_prompt(strategy, trades, move_bucket, gex_regime)
+                    if prompt is not None:
+                        answers, (ci, co, cc) = self._ask_review_panel(
+                            panel, strategy, "trades_reasonable", prompt, day, now)
+                        total_in += ci or 0
+                        total_out += co or 0
+                        total_calls += cc
+                        # `answers` is raw reply text; `parse_reply` (aliased
+                        # `daily_review_parse_trades_reply`) takes an already-JSON-decoded
+                        # payload, exactly like every other caller of it in this package
+                        # (`_council_ask_panel`'s own `extract_json(content)` step) -- without
+                        # this, every reply here is read as a bare string, never a Mapping,
+                        # and parses as REVIEW regardless of what the model actually said.
+                        parsed = [(m, daily_review_parse_trades_reply(extract_json(c) or {}))
+                                 for m, c in answers]
+                        trades_panel_asked = len(panel)
+                        trades_all = [(m, a.verdict.value, a.category.value, a.severity.value,
+                                      a.reason) for m, a in parsed]
+                        trades_verdict = daily_review_aggregate_trades(strategy, parsed).value
+
+                if ReviewQuestion.FUNNEL_TOO_STRICT in questions:
+                    note = door.funnel(day, strategy)
+                    funnel_note = note if isinstance(note, FunnelNote) else None
+                    seen = funnel_note.candidates_seen if funnel_note else 0
+                    passed = funnel_note.risk_passed if funnel_note else 0
+                    top_rule = funnel_note.top_refusing_rule if funnel_note else None
+                    prompt = (build_funnel_prompt(strategy, trades, seen, passed, top_rule,
+                                                  refused_by_confidence=refused_by_confidence)
+                             if funnel_note is not None else None)
+                    if prompt is not None:
+                        answers, (ci, co, cc) = self._ask_review_panel(
+                            panel, strategy, "funnel_too_strict", prompt, day, now)
+                        total_in += ci or 0
+                        total_out += co or 0
+                        total_calls += cc
+                        strict_answers: list[tuple[str, object]] = []
+                        for model_id, content in answers:
+                            payload = extract_json(content)
+                            parsed_answer = parse_too_strict_reply(payload if payload else {})
+                            if parsed_answer is not None:
+                                strict_answers.append((model_id, parsed_answer))
+                        funnel_panel_asked = len(panel)
+                        funnel_all = [(m, a.verdict.value, a.reason) for m, a in strict_answers]
+                        funnel_verdict = aggregate_too_strict(strategy, strict_answers).value
+
+                rows.append(daily_review_board.strategy_entry(
+                    strategy=strategy, trades_today=trades,
+                    trades_verdict=trades_verdict, trades_panel_asked=trades_panel_asked,
+                    trades_all_answers=trades_all,
+                    funnel_verdict=funnel_verdict, funnel_panel_asked=funnel_panel_asked,
+                    funnel_all_answers=funnel_all))
+
+                # The open discussion (COUNCIL-DISCUSSION, 9 Nov 2026): the operator's own
+                # words, "send all the trades... all the gex values... let them discuss...
+                # wanted this to be done every day." Runs regardless of `trades` -- a
+                # zero-trade day is exactly the case the operator asked to see discussed
+                # ("if it doesn't do trades... send everything"), not a case to skip.
+                closed_trades = door.closed_trades(day, strategy)
+                trades_for_prompt = closed_trades if isinstance(closed_trades, list) else ()
+                fires = door.shadow_fires(day, strategy)
+                fires_for_prompt = fires if isinstance(fires, list) else ()
+                prior_note = daily_review_discussion_board.prior_note_for(
+                    prior_discussion_days, strategy, before=day)
+
+                # MULTI-ROUND-DISCUSSION (9 Nov 2026): the operator's own words, "10 or 15
+                # turns, but intelligent turns... it has to intelligently stop." `ask_round`
+                # is this strategy's own closure over the panel and the fixed prompt inputs;
+                # `run_discussion_rounds` owns the stopping rule (verdict -- here, reply --
+                # stability after at least two rounds, else the hard ceiling), never how a
+                # round is asked or what it costs. `nonlocal` because these three accumulate
+                # across every strategy and every question in this whole pass, not just this
+                # strategy's own discussion.
+                discussion_panel_asked = 0
+                discussion_prompt_refused = False
+
+                def ask_round(round_number: int,
+                             previous_round_replies: tuple[DiscussionReply, ...], *,
+                             _strategy: str = strategy, _trades: tuple = tuple(trades_for_prompt),
+                             _fires: tuple | None = (
+                                 tuple(fires_for_prompt) if fires_for_prompt is not None else None),
+                             _prior_note: str | None = prior_note,
+                             _refused_by_confidence: int | None = refused_by_confidence
+                             ) -> dict[str, str]:
+                    # Every loop-scoped value this closure needs is bound as a default
+                    # argument, evaluated once per strategy when `ask_round` is DEFINED, never
+                    # read fresh off the enclosing `for strategy in (...)` loop at CALL time --
+                    # `ruff`'s B023 exists for exactly the bug this would otherwise risk (every
+                    # round of every strategy silently reading the LAST strategy's own inputs),
+                    # even though `run_discussion_rounds` below is in fact called synchronously,
+                    # within this same iteration, before the loop ever advances.
+                    nonlocal total_in, total_out, total_calls, discussion_panel_asked
+                    nonlocal discussion_prompt_refused
+                    prompt = build_discussion_prompt(
+                        _strategy, day.isoformat(), trades=_trades, fires=_fires,
+                        gex=gex_series_note if isinstance(gex_series_note, GexSeriesNote) else None,
+                        market_detail=(market_detail_note if isinstance(
+                            market_detail_note, MarketDetailSummary) else None),
+                        prior_note=_prior_note, refused_by_confidence=_refused_by_confidence,
+                        round_number=round_number,
+                        previous_round_replies=previous_round_replies)
+                    if prompt is None:
+                        return {}
+                    if leaks_account_state(prompt):
+                        # Refused rather than scrubbed, the same choice `leaks_account_state`'s
+                        # own docstring states for every other caller of it in this package --
+                        # never logged with the matched text itself.
+                        discussion_prompt_refused = True
+                        return {}
+                    discussion_panel_asked = len(panel)
+                    answers, (ci, co, cc) = self._ask_review_panel(
+                        panel, _strategy, f"discussion_r{round_number}", prompt, day, now,
+                        max_out_tokens=MAX_DISCUSSION_OUT_TOKENS)
+                    total_in += ci or 0
+                    total_out += co or 0
+                    total_calls += cc
+                    out: dict[str, str] = {}
+                    for model_id, content in answers:
+                        reply = clean_reply(model_id, content)
+                        if reply is not None:
+                            out[model_id] = reply.text
+                    return out
+
+                final_replies_by_model, rounds_run = run_discussion_rounds(ask_round)
+                discussion_replies = [DiscussionReply(m, t)
+                                      for m, t in final_replies_by_model.items()]
+                if discussion_prompt_refused:
+                    report.errors.append(f"daily_review discussion: {strategy} prompt "
+                                         f"refused by the account-state leak gate")
+                discussion_rows.append(daily_review_discussion_board.strategy_entry(
+                    strategy=strategy, trades_today=trades,
+                    fires_today=(len(fires_for_prompt) if fires_for_prompt is not None else None),
+                    panel_asked=discussion_panel_asked, replies=discussion_replies,
+                    rounds_run=rounds_run))
+            except Exception as exc:
+                report.errors.append(
+                    f"daily_review: {strategy} failed: {type(exc).__name__}")
+                log.error("the daily review's own per-strategy pass failed: %s",
+                         strategy, exc_info=True)
+                continue
+
+        daily_review_discussion_board.write_board(
+            discussion_board_path,
+            [*[d for d in prior_discussion_days if d.get("market_date") != day.isoformat()],
+             daily_review_discussion_board.day_entry(
+                 market_date=day, reviewed_at=now, strategies=discussion_rows)],
+            now=now)
+
+        board_path = self.data_dir / daily_review_board.BOARD_FILENAME
+        prior_days = daily_review_board.read_board(board_path) or []
+        prior_days = [d for d in prior_days if d.get("market_date") != day.isoformat()]
+        entry = daily_review_board.day_entry(
+            market_date=day, reviewed_at=now, strategies=rows,
+            input_tokens=total_in, output_tokens=total_out, calls=total_calls)
+        all_days = [*prior_days, entry]
+        daily_review_board.write_board(board_path, all_days, now=now)
+        # The operator's own words, 9 Nov 2026: "just keep a track of the tokens as
+        # well. We have to use that less number." Logged here, at the source, beside
+        # the dashboard's own read of the same two functions (`/api/daily_review`
+        # cannot import this module -- `tests/test_model_layer_import_boundary.py`
+        # permits `tbot.web.api` only `tbot.agents.panel` from the model layer -- so
+        # its reader mirrors this same arithmetic locally rather than calling it; this
+        # is these two functions' own real caller).
+        today_tokens = daily_review_board.day_token_total(all_days, day)
+        week_in, week_out = daily_review_board.rolling_token_total(all_days, as_of=day)
+        log.info(
+            "daily review %s: %d input / %d output tokens today (%d call(s)); "
+            "trailing 7 trading days %d input / %d output",
+            day.isoformat(), today_tokens[0] if today_tokens else 0,
+            today_tokens[1] if today_tokens else 0, total_calls, week_in, week_out)
+
+    def _ask_review_panel(self, panel: list[ModelSpec], strategy: str, question: str,
+                          prompt: str, day: dt.date, now: dt.datetime,
+                          max_out_tokens: int = REVIEW_MAX_OUT_TOKENS
+                          ) -> tuple[list[tuple[str, str]], tuple[int, int, int]]:
+        """One panel, asked once each, for one question. ``(every (model_id, content)
+        that answered with a usable 200, (summed input tokens, summed output tokens,
+        calls made))``. Token sums are ``0`` rather than ``None`` here purely as the
+        running accumulator's identity element; a call that reported no usable count
+        contributes 0 to the sum, which is why the running total is a SUM over calls,
+        never a single call's own count read back (CLAUDE.md section 2 applies to one
+        call's own reported figure, not to an accumulator that must start somewhere).
+
+        ``max_out_tokens`` defaults to the two closed questions' own
+        :data:`REVIEW_MAX_OUT_TOKENS`; the open discussion passes its own, larger
+        :data:`~tbot.llm.daily_review_discussion.MAX_DISCUSSION_OUT_TOKENS` (prose,
+        not one short JSON object).
+
+        **Paid fallback (DAILY-REVIEW-GAPS, 9 Nov 2026).** The operator's own
+        words, asked directly: "Yes, fall back to paid models when free ones
+        fail" -- confirmed, cost accepted ("a few cents a day at most"). When the
+        free ``panel`` above answers with zero usable replies for THIS question,
+        it is retried, once, against the council's own proven paid three
+        (:func:`tbot.llm.council_paid_models.resolve_paid_panel`), through the
+        exact same metered path the parameter council's own paid panel already
+        uses (:meth:`_post_daily_review_paid`), booking real cost on this
+        review's own dedicated ledger (:mod:`tbot.llm.daily_review_paid_spend`),
+        never on ``llm.sqlite3`` or on the council's own paid-panel file. Never
+        retried when the free panel already returned at least one usable
+        answer -- the fallback exists for a silent panel, not a second opinion
+        on an answer it already has."""
+        text = redact(prompt, (self.key,) if self.key else ())
+        answers: list[tuple[str, str]] = []
+        total_in = total_out = 0
+        for model in panel:
+            call_key = f"daily_review|{strategy}|{question}|{model.model_id}|{day.isoformat()}"
+            reply = post_review(self._council_egress, model, text, call_key=call_key,
+                                max_out_tokens=max_out_tokens)
+            self._council_quota_ledger().record(model.provider, now, tokens=0, spend_usd=0.0)
+            total_in += reply.input_tokens or 0
+            total_out += reply.output_tokens or 0
+            if reply.status == 200 and reply.content:
+                answers.append((model.model_id, reply.content))
+        calls = len(panel)
+        if not answers and self._council_egress is not None:
+            for model in council_paid_models.resolve_paid_panel():
+                call_key = (f"daily_review_paid|{strategy}|{question}|"
+                           f"{model.model_id}|{day.isoformat()}")
+                status, content, in_tok, out_tok = self._post_daily_review_paid(
+                    model, text, call_key, day, max_out_tokens)
+                calls += 1
+                total_in += in_tok or 0
+                total_out += out_tok or 0
+                if status == 200 and content:
+                    answers.append((model.model_id, content))
+        return answers, (total_in, total_out, calls)
+
+    def _post_daily_review_paid(self, model: ModelSpec, prompt: str, call_key: str,
+                                day: dt.date, max_out_tokens: int
+                                ) -> tuple[int, str, int | None, int | None]:
+        """One paid call for the daily review's own fallback: reserved before it
+        is sent and settled from the real usage the provider reports, against
+        this review's own dedicated ledger (:mod:`tbot.llm.
+        daily_review_paid_spend`) -- never ``llm.sqlite3`` and never the
+        council's own paid-panel file. Mirrors :meth:`_post_council_paid`
+        exactly, except it also returns the real ``(prompt_tokens,
+        completion_tokens)`` the provider reported, so the daily review's own
+        token accounting (the operator's own "keep a track of the tokens")
+        covers a paid fallback call the same way it already covers a free one.
+
+        A reservation refused by either dollar ceiling or backstop means this
+        call is simply not sent, exactly like any other "did not answer" in
+        this module -- ``(0, "", None, None)``.
+        """
+        assert self._council_egress is not None
+        now = hours.wall_now()
+        ledger = self._daily_review_paid_spend()
+        est_prompt_tokens = estimate_tokens(prompt)
+        reserved = daily_review_paid_spend.reserve_call(
+            ledger, model=model, call_key=call_key, market_date=day.isoformat(),
+            requested_at=now, prompt_sha256=hashlib.sha256(prompt.encode(
+                "utf-8", "replace")).hexdigest(), prompt_chars=len(prompt),
+            est_prompt_tokens=est_prompt_tokens, max_out_tokens=max_out_tokens)
+        if not reserved.ok:
+            log.warning(
+                "daily_review: paid fallback model %s refused by its own spend "
+                "ledger (%s: %s)", model.model_id, reserved.refusal, reserved.detail)
+            return 0, "", None, None
+        status, content, info = council_client.post_council_metered(
+            self._council_egress, model, prompt, call_key=call_key,
+            max_out_tokens=max_out_tokens)
+        if info is not None:
+            daily_review_paid_spend.settle_call(
+                ledger, call_key, disposition=info.disposition.value,
+                http_status=info.http_status, outcome=info.outcome,
+                prompt_tokens=info.prompt_tokens, completion_tokens=info.completion_tokens,
+                reported_micro_usd=info.reported_micro_usd,
+                served_model=info.served_model, latency_ms=info.latency_ms)
+            return status, content, info.prompt_tokens, info.completion_tokens
+        daily_review_paid_spend.settle_call(
+            ledger, call_key, disposition="RELEASED", http_status=None, outcome="NOT_SENT")
+        return status, content, None, None
 
     # ----------------------------------------------------------------- board
     def _write_board(self, report: PassReport, day: dt.date | None,

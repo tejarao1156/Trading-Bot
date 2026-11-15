@@ -48,6 +48,7 @@ from tbot.llm.pinned import HOST, Route, body_problem, lookup
 from tbot.llm.spend import Limits, Reservation, Settlement, SpendLedger
 
 __all__ = [
+    "COUNCIL_KEY",
     "SKEW_LIMIT_S",
     "Admission",
     "DenyAll",
@@ -70,6 +71,11 @@ SKEW_LIMIT_S = 60.0
 the account for the market date."""
 
 LISTING_KEY = (HOST, "listing")
+COUNCIL_KEY = (HOST, "council")
+"""The breaker key for a council pass (``admit_council_call``): isolated from the
+listing GET's own breaker key, because the two are different kinds of failure --
+one GET against a public endpoint, one or more POSTs with a prompt to a rotating
+free-model roster -- and must not trip each other's breaker."""
 
 
 class Refusal(StrEnum):
@@ -163,6 +169,13 @@ class EgressRequest:
     reasoning: str = "off"
     temperature: float | None = 0.0
     decision_path: str = "v1_systemone"
+    council: bool = False
+    """A council-panel request (see :class:`Ticket`'s own flag of the same name):
+    admitted and rechecked through ``admit_council_call``/its recheck
+    counterpart instead of the pinned ``admit``/``recheck`` pair, by
+    :meth:`~tbot.llm.egress.Egress.execute`'s own dispatch on this flag -- the
+    one, audited socket still sends it, just not through the abstraction built
+    for 1-2 hand-reviewed, dated, pinned models."""
 
     @property
     def legacy(self) -> bool:
@@ -182,9 +195,16 @@ class Ticket:
     reserved_micro_usd: int = 0
     reserved_tokens: int = 0
     listing: bool = False
+    council: bool = False
+    """A council-panel ticket (``admit_council_call``): no pin, no price, no
+    reservation -- the rotating free-model roster cannot be forced through the
+    abstraction built for 1-2 hand-reviewed, dated, pinned models. Mutually
+    exclusive with ``listing`` in practice, each with its own breaker key."""
 
     @property
     def breaker_key(self) -> tuple[str, str]:
+        if self.council:
+            return COUNCIL_KEY
         return LISTING_KEY if self.listing or self.route is None else (HOST, self.route.value)
 
 
@@ -233,6 +253,8 @@ class EgressGate(Protocol):
 
     def admit_listing(self) -> Admission: ...
 
+    def admit_council_call(self) -> Admission: ...
+
     def observe_server_date(self, header: str | None, local: dt.datetime) -> None: ...
 
     def status(self) -> dict: ...
@@ -254,6 +276,9 @@ class DenyAll:
         return None
 
     def admit_listing(self) -> Admission:
+        return Admission(False, Refusal.DENY_ALL, "this client was built with DenyAll")
+
+    def admit_council_call(self) -> Admission:
         return Admission(False, Refusal.DENY_ALL, "this client was built with DenyAll")
 
     def observe_server_date(self, header: str | None, local: dt.datetime) -> None:
@@ -621,7 +646,15 @@ class LiveGate:
 
         A request queued at 15:29:58 can start after the window, so the transport
         calls this immediately before the socket. No second reservation is made.
+
+        A council ticket (:attr:`Ticket.council`) is rechecked by
+        :meth:`_recheck_council` instead: the same lighter set
+        :meth:`admit_council_call` already admitted it with, not the pinned,
+        hours-and-plan-gated checks below, which a council ticket's ``use`` and
+        ``route`` (``None``) could not satisfy even if it tried.
         """
+        if ticket.council:
+            return self._recheck_council(ticket)
         try:
             now = self._now()
             settings = self.settings()
@@ -649,6 +682,32 @@ class LiveGate:
             log.error("model gate recheck failed closed (%s)", type(exc).__name__)
             return Admission(False, Refusal.DENY_ALL, f"gate error {type(exc).__name__}")
 
+    def _recheck_council(self, ticket: Ticket) -> Admission:
+        """The council's own recheck, mirroring :meth:`admit_council_call`'s own
+        checks exactly (shadow off, owner, kill file, breaker) rather than the
+        pinned path's hours-and-plan checks above, which do not apply to it."""
+        try:
+            now = self._now()
+            settings = self.settings()
+            if not settings.shadow_enabled:
+                raise _Closed(Refusal.SHADOW_OFF, "llm_shadow_enabled is off")
+            if settings.problems:
+                raise _Closed(Refusal.SHADOW_OFF, f"OFF: {settings.off_reason}")
+            if not self._owns():
+                raise _Closed(Refusal.NOT_OWNER, "this process does not hold llm.lock")
+            if self._kill_present():
+                raise _Closed(Refusal.KILL_FILE, str(self._kill_file))
+            if not self.breaker.allow(COUNCIL_KEY, now):
+                raise _Closed(Refusal.BREAKER_OPEN, "the council breaker is open")
+            return Admission(True, ticket=ticket)
+        except _Closed as closed:
+            with self._lock:
+                self._refusals[closed.refusal.value] += 1
+            return Admission(False, closed.refusal, closed.detail[:300])
+        except Exception as exc:
+            log.error("model gate council recheck failed closed (%s)", type(exc).__name__)
+            return Admission(False, Refusal.DENY_ALL, f"gate error {type(exc).__name__}")
+
     # --------------------------------------------------------------- listing
     def admit_listing(self) -> Admission:
         """Permission for the keyless model-list GET. It carries no prompt and is
@@ -670,6 +729,45 @@ class LiveGate:
             return Admission(True, ticket=Ticket(
                 call_key="", market_date=market_date_of(now), model_id="", route=None,
                 use=None, sent_at_utc=now, listing=True))
+        except Exception as exc:
+            return Admission(False, Refusal.DENY_ALL, f"gate error {type(exc).__name__}")
+
+    def admit_council_call(self) -> Admission:
+        """Permission for one nightly parameter-council pass.
+
+        Modeled on :meth:`admit_listing`, deliberately: the council's panel is
+        OpenRouter's rotating free-model roster (:class:`tbot.llm.catalog.
+        ModelCatalog`'s top few, re-ranked every refresh), never a hand-reviewed,
+        dated, pinned model, so ``admit`` -- built entirely around
+        :func:`tbot.llm.pinned.lookup` finding an exact pin -- cannot be used for
+        it; forcing a rotating roster through that abstraction would mean pinning
+        and dating four free models that can each disappear between refreshes.
+
+        What this checks, and what it does not: shadow off, the owner proof, the
+        kill file and a breaker of this call's own (:data:`COUNCIL_KEY`, isolated
+        from the listing GET's) all apply, exactly as :meth:`admit_listing`'s do.
+        The trading-hours window and the day's plan row do NOT apply: a council
+        pass reviews a tuning proposal, not a trading-hours question, and there is
+        no per-call price to reserve against a plan (free models cost nothing,
+        and :attr:`Ticket.council` keeps :meth:`settle` and :meth:`release` from
+        touching the spend ledger at all, the same way ``listing`` already does).
+        """
+        try:
+            now = self._now()
+            settings = self.settings()
+            if not settings.shadow_enabled:
+                return Admission(False, Refusal.SHADOW_OFF, "llm_shadow_enabled is off")
+            if settings.problems:
+                return Admission(False, Refusal.SHADOW_OFF, f"OFF: {settings.off_reason}")
+            if not self._owns():
+                return Admission(False, Refusal.NOT_OWNER, "this process does not hold llm.lock")
+            if self._kill_present():
+                return Admission(False, Refusal.KILL_FILE, str(self._kill_file))
+            if not self.breaker.allow(COUNCIL_KEY, now):
+                return Admission(False, Refusal.BREAKER_OPEN, "the council breaker is open")
+            return Admission(True, ticket=Ticket(
+                call_key="", market_date=market_date_of(now), model_id="", route=None,
+                use=None, sent_at_utc=now, council=True))
         except Exception as exc:
             return Admission(False, Refusal.DENY_ALL, f"gate error {type(exc).__name__}")
 
@@ -708,7 +806,7 @@ class LiveGate:
 
     def _settle(self, ticket: Ticket, info: SettleInfo) -> None:
         self._breaker(ticket, info)
-        if ticket.listing:
+        if ticket.listing or ticket.council:
             return
         day = ticket.market_date.isoformat()
         result = self.spend.settle(ticket.call_key, Settlement(
@@ -756,7 +854,7 @@ class LiveGate:
         try:
             if why is ReleaseWhy.NOT_SENT:
                 self.breaker.record_failure(ticket.breaker_key)
-            if not ticket.listing:
+            if not ticket.listing and not ticket.council:
                 self.spend.release(ticket.call_key, why.value)
         except Exception:
             log.error("model gate could not release %s", ticket.call_key, exc_info=True)

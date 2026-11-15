@@ -206,7 +206,8 @@ def test_migrating_an_old_ledger_invented_a_label_for_the_rows_it_already_held(l
     assert has_column(ledger, "fill", "fee_basis")
     assert _stored(ledger) == [None], "a migration invented a label for old rows"
     assert ledger.execute(
-        "SELECT COUNT(*) FROM schema_version WHERE version = 11").fetchone()[0] == 1
+        "SELECT COUNT(*) FROM schema_version WHERE version = ?",
+        (dbmod.SCHEMA_VERSION,)).fetchone()[0] == 1
     assert migrate(ledger) == dbmod.SCHEMA_VERSION      # idempotent
     # `pragma table_info` shows no default: a default would answer for old rows.
     info = {r[1]: r for r in ledger.execute("PRAGMA table_info(fill)")}

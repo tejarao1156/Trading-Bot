@@ -43,8 +43,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 INDEX = ROOT / "src" / "tbot" / "web" / "static" / "index.html"
 VERIFY_UI = ROOT / "scripts" / "verify_ui.py"
-TABS = ("home", "trades", "graphs", "news", "market", "mwtsla", "mwspy", "mwqqq", "learning",
-        "system")
+TABS = ("paper", "shadow", "llm-council", "data")
 SCRIPT_RE = re.compile(r"<script[^>]*>(.*?)</script>", re.S)
 
 # Painted through the page's own helpers and deliberately NOT a row, with the reason. Every
@@ -65,7 +64,7 @@ EXCUSED: dict[str, str] = {
 # every section the script writes into has a row.
 EXCUSED_SECTIONS: dict[str, str] = {}
 
-_DR = re.compile(r'''(?<![\w$.])dr\(\s*"([a-z]+)"\s*,\s*"([^"]+)"''')
+_DR = re.compile(r'''(?<![\w$.])dr\(\s*"([a-z][a-z-]*)"\s*,\s*"([^"]+)"''')
 _DRAW = re.compile(r'''(?<![\w$.])draw\(\s*"([^"]+)"''')
 _QUOTED = re.compile(r'''["']([A-Za-z][\w-]*)["']''')
 _VOID = frozenset({"br", "img", "input", "meta", "link", "hr", "col", "wbr", "source"})
@@ -279,23 +278,31 @@ def test_a_row_named_an_element_neither_check_visits():
 def test_the_panel_guard_found_the_page_it_was_meant_to_scan():
     """A scan that matched nothing would pass every check above. Floors set just under what the
     page holds today: far above zero, so the case where the scan found nothing cannot pass, and
-    they move only when panels are removed on purpose."""
+    they move only when panels are removed on purpose.
+
+    Moved down on 2026-11-05 (UI-8 step 1, the dashboard-and-shadow-learning redesign): twelve
+    tabs became two, and the SPY/QQQ pages, the News tab, the Market tab's contract-table/
+    gamma detail and four Learning-tab research panels (precedent, cost alternatives, event
+    study, the daily research run) were cut outright. `fcastnote`, `n2t` and `precedent` are no
+    longer rows in verify_ui.py's PANELS -- their panels are gone, not merely relabelled."""
     page, script, rows = _real()
     painted = painted_through_helpers(script)
     helpers = [h for hs in painted.values() for h in hs]
     pane_sections = [s for s in page.sections if s["pane"] in TABS]
     assert helpers.count("dr") >= 30, helpers.count("dr")
-    assert helpers.count("draw") >= 14, helpers.count("draw")
-    assert len(page.elements) >= 200, len(page.elements)
-    assert len(pane_sections) >= 45, len(pane_sections)
+    assert helpers.count("draw") >= 8, helpers.count("draw")
+    assert len(page.elements) >= 160, len(page.elements)
+    assert len(pane_sections) >= 30, len(pane_sections)
     assert all(s["heading"] for s in pane_sections), "a section heading was not read"
-    assert len(rows) >= 75, len(rows)
-    assert len([i for i in painted if i in rows]) >= 40, "too few painted ids are rows"
-    assert len(written_into(page, script)) >= 150
-    # the six that started this, and the two sections painted by other means
-    for eid in ("fcastnote", "n2t", "signals", "precedent", "router", "freshness",
-                "learnpaths", "readysummary"):
+    assert len(rows) >= 65, len(rows)
+    assert len([i for i in painted if i in rows]) >= 35, "too few painted ids are rows"
+    assert len(written_into(page, script)) >= 130
+    # the three of the original six still drawn (fcastnote/n2t/precedent are cut, see above),
+    # and the two sections painted by other means
+    for eid in ("signals", "router", "freshness", "learnpaths", "readysummary"):
         assert eid in rows, f"#{eid} is no longer a row"
+    for eid in ("fcastnote", "n2t", "precedent"):
+        assert eid not in rows, f"#{eid}'s panel is cut; it should not be a row any more"
 
 
 # ------------------------------------------- the guard fails on the mistake it is named for
@@ -313,13 +320,13 @@ def test_the_guard_reports_a_painted_id_added_without_a_row():
     page, script, rows = _real()
     assert ids_without_a_row(page, script, rows, EXCUSED) == []
     mutated, mscript = _with_added(
-        "system", '<div id="brandnewpanel"></div>',
-        'dr("system","brandnewpanel",()=>renderBrandNew(x),"row");')
+        "paper", '<div id="brandnewpanel"></div>',
+        'dr("paper","brandnewpanel",()=>renderBrandNew(x),"row");')
     found = ids_without_a_row(mutated, mscript, rows, EXCUSED)
     assert len(found) == 1 and "#brandnewpanel" in found[0], found
     # and the same through the other helper
     mutated, mscript = _with_added(
-        "home", '<div id="brandnewchip"></div>', 'draw("brandnewchip",()=>1);')
+        "paper", '<div id="brandnewchip"></div>', 'draw("brandnewchip",()=>1);')
     assert any("#brandnewchip" in f for f in ids_without_a_row(mutated, mscript, rows, EXCUSED))
 
 
@@ -327,26 +334,26 @@ def test_the_guard_reports_a_section_painted_by_direct_assignment():
     page, script, rows = _real()
     assert sections_without_a_row(page, script, rows, EXCUSED_SECTIONS) == []
     mutated, mscript = _with_added(
-        "learning", '<section><h2>Brand new panel</h2><div id="brandnewbody"></div></section>',
+        "shadow", '<section><h2>Brand new panel</h2><div id="brandnewbody"></div></section>',
         '$("brandnewbody").innerHTML="x";')
     found = sections_without_a_row(mutated, mscript, rows, EXCUSED_SECTIONS)
     assert len(found) == 1 and "Brand new panel" in found[0], found
     # a writer that goes through a local helper with the id as a string is still a writer
     mutated, mscript = _with_added(
-        "market", '<section><h2>Another new panel</h2><div id="anotherbody"></div></section>',
+        "paper", '<section><h2>Another new panel</h2><div id="anotherbody"></div></section>',
         'put("anotherbody",html);')
     assert any("Another new panel" in f for f in
                sections_without_a_row(mutated, mscript, rows, EXCUSED_SECTIONS))
     # an element in a pane with no section round it has nothing to inherit a row from
     mutated, mscript = _with_added(
-        "news", '<div id="loosebody"></div>', '$("loosebody").textContent="x";')
+        "shadow", '<div id="loosebody"></div>', '$("loosebody").textContent="x";')
     assert any("#loosebody" in f for f in
                sections_without_a_row(mutated, mscript, rows, EXCUSED_SECTIONS))
 
 
 def test_the_guard_reports_a_row_that_was_deleted():
     page, script, rows = _real()
-    for gone in ("fcastnote", "n2t", "signals", "precedent", "router", "freshness", "cap-week"):
+    for gone in ("signals", "router", "freshness", "exitarms", "premarket"):
         fewer = {k: v for k, v in rows.items() if k != gone}
         assert any(f"#{gone} " in f for f in ids_without_a_row(page, script, fewer, EXCUSED)), gone
     # the two sections painted by other means are found by the section rule alone
@@ -364,7 +371,7 @@ def test_the_guard_reports_an_excuse_that_went_stale():
         page, script, rows, {"c-deleted": "was a chip"}, {}))
     # still on the page, no longer painted through the helpers
     assert any("no longer painted" in f for f in stale_excuses(
-        page, script, rows, {"pane-home": "a container nobody paints"}, {}))
+        page, script, rows, {"pane-paper": "a container nobody paints"}, {}))
     # became a row
     assert any("is a row" in f for f in stale_excuses(
         page, script, {**rows, "c-ext": ("Extended hours", True)}, EXCUSED, {}))
@@ -389,15 +396,19 @@ def test_the_guard_reports_a_row_on_an_element_nobody_visits():
 # endpoint -> the ids this change added that it feeds. None of them may be blank when it did not
 # answer: each says so in words, which is the whole reason they can be rows with may_be_empty
 # False.
+#
+# UI-8 step 1 (2026-11-05): /api/forecast's and /api/news_to_trade's rows (fcastnote, n2t) and
+# /api/contracts' four captions are gone with the Market tab's contract-table detail and the News
+# tab -- both endpoints are still fetched unconditionally (proved elsewhere), just no longer
+# painted into a row this guard can drive in a real browser.
 NEW_ROWS_BY_ENDPOINT = {
-    "/api/forecast": ["fcastnote"],
-    "/api/news_to_trade": ["n2t"],
     "/api/signals": ["signals"],
-    "/api/precedent": ["precedent"],
     "/api/router": ["router"],
     "/api/freshness": ["freshness"],
     "/api/learning": ["learnpaths", "readysummary"],
-    "/api/contracts": ["cap-pc", "cap-week", "cap-fwd", "cap-fwdc"],
+    # STRATEGY-SPACE's own row (/api/strategies, the sp-* ids) removed 12 Nov 2026 along with
+    # the endpoint itself (0/36 sides ever cleared to trade; see
+    # docs/LAYER-CLEANUP-PLAN-2026-11-12.md).
 }
 
 
@@ -415,6 +426,15 @@ def browser():
 
 
 def _blank_or_hidden(page, eids: list[str]) -> list[str]:
+    # UI-8 step 1 (2026-11-05): the strategy_space grid (sp-now/sp-rank/sp-boxes/sp-note) sits
+    # inside a <details> that is COLLAPSED by default on purpose (the redesign plan's explicit
+    # "collapsed-by-default drill-down" for a 50-box grid nobody needs staring at daily) -- a
+    # native <details> hides its content from `is_visible()` while closed. This check is about
+    # content correctness ("did it say why, in words, rather than going silently blank"), not
+    # about the operator's default view, so every ancestor <details> is force-opened first; the
+    # page's own default (open for the always-visible trust strip, closed for the strategy
+    # grid) is unaffected -- this only changes what THIS check can see.
+    page.evaluate("() => document.querySelectorAll('details').forEach(d => d.open = true)")
     out = []
     for eid in eids:
         el = page.query_selector(f"#{eid}")
@@ -427,7 +447,7 @@ def _blank_or_hidden(page, eids: list[str]) -> list[str]:
     return out
 
 
-@pytest.mark.parametrize("tab", ["news", "market", "learning", "system"])
+@pytest.mark.parametrize("tab", ["paper", "shadow"])
 def test_a_panel_this_guard_added_said_so_when_its_endpoint_did_not_answer(browser, tab):
     """The answered state is the existing tab test's. This is the other one: every endpoint
     that feeds a new row unanswered at once, on a page whose header still answers."""
@@ -465,7 +485,7 @@ def test_the_header_rows_render_in_a_real_browser(browser, answered):
     ids = [i for i, (_l, may_be_empty) in rows.items()
            if page_model.elements.get(i, {}).get("where") == "header" and not may_be_empty]
     assert {"c-live", "c-level", "c-session", "c-drive", "c-mode", "c-chain", "c-open"} <= set(ids)
-    page, errors, _ = open_page(browser, routes=routes, tab="home")
+    page, errors, _ = open_page(browser, routes=routes, tab="paper")
     problems = _blank_or_hidden(page, ids)
     page.close()
     assert not problems, problems

@@ -504,8 +504,10 @@ attempt is 1 stock print plus up to 3 option batches, and each endpoint climbs i
 own ladder. Over a persistent two-hour outage with 60 s cycles: a whole host
 timing out sends 15 requests (the old rule 10), at most 3 in any 60 s; the option
 endpoint alone sends 48 (old 32), at most 4 in any 60 s; the bars send 14 (old 10),
-at most 1 in any 60 s. All far inside the 48 per 60 s that the builder's limiter
-enforces (``webull_chain.SNAPSHOT_REQUESTS_PER_60S``, vendor limit 60).
+at most 1 in any 60 s. All far inside the 60 per 60 s that the builder's limiter
+enforces (``webull_chain.SNAPSHOT_REQUESTS_PER_60S``, vendor limit 60; the cap and
+the vendor limit are now the same number, operator decision 27/28 Oct 2026 --
+see that constant's own docstring).
 
 **The partly answering endpoint, measured through the REAL builder (round 3, the
 second review's concern C2).** The stock print answers, the first option batch of
@@ -515,7 +517,7 @@ The builder hands the reader ONE 20-symbol batch per ``snapshot`` call
 its call and the endpoint's climb is forgotten every cycle: **240 option requests
 an hour (301 requests in all), at most 4 option and 6 requests in any 60 s**,
 against the old rule's 16 an hour. That is 15 times the old rule and still far
-inside the 48 per 60 s cap, so it is bounded and not a ban risk, but it is the
+inside the 60 per 60 s cap, so it is bounded and not a ban risk, but it is the
 true figure; round 2 wrote "32 an hour", which production never reached (the
 ``forget`` argument below only takes effect for a caller that passes several
 batches in ONE ``snapshot`` call, which is ``overlays()`` and nothing in the

@@ -578,17 +578,21 @@ def test_a_nan_nested_in_the_premarket_body_was_not_scrubbed():
 
 def test_the_premarket_panel_is_drawn_from_the_page_refresh():
     """Upstream and downstream: the page fetches /api/premarket in refresh()'s Promise.all,
-    destructures it into D and paint(), and draws it on the Learning tab."""
+    destructures it into D and paint(), and draws it on the Shadow/Learning tab (UI-8 step 1,
+    2026-11-05 renamed the former Learning tab to "shadow"; this panel was not one of the four
+    named cuts and survives, just relocated)."""
     from tests.test_dashboard_render import script_code
 
     code = script_code()
     refresh = code.split("async function refresh(")[1].split("function paint(")[0]
-    assert 'get("/api/premarket")' in refresh
-    assert re.search(r"evs,pm\]=await Promise\.all", refresh)
-    assert "evs,pm,at:Date.now()" in refresh
+    assert 'get("/api/data/premarket")' in refresh
+    # SHADOW-PNL (6 Nov 2026) appended `spnl` right after `evs,pm` in each of
+    # these three spots, so the once-trailing `evs,pm` is no longer last.
+    assert re.search(r"evs,pm,spnl\]=await Promise\.all", refresh)
+    assert "evs,pm,spnl,at:Date.now()" in refresh
     paint = code.split("function paint(")[1]
-    assert "evs,pm}=D" in paint
-    assert re.search(r'dr\("learning","premarket",\(\)=>renderPremarket\(pm\)\)', paint)
+    assert "evs,pm,spnl}=D" in paint
+    assert re.search(r'dr\("shadow","premarket",\(\)=>renderPremarket\(pm\)\)', paint)
     html = (re.search(r'<section class="s12" id="premarket-sec">.*?</section>',
                       open_index(), re.S))
     assert html, "the panel's section is not on the page"
@@ -602,10 +606,10 @@ def open_index() -> str:
     return INDEX.read_text(encoding="utf-8")
 
 
-def test_the_premarket_panel_sat_outside_the_learning_tab():
+def test_the_premarket_panel_sat_inside_the_shadow_learning_tab():
     index = open_index()
-    learning = index.split('id="pane-learning"')[1].split('id="pane-system"')[0]
-    assert 'id="premarket-sec"' in learning
+    shadow = index.split('id="pane-shadow"')[1].split("</main>")[0]
+    assert 'id="premarket-sec"' in shadow
 
 
 def test_a_session_date_helper_drifted_from_the_calendar():

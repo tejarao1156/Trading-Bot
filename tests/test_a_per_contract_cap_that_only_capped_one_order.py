@@ -34,6 +34,7 @@ from tbot.risk.portfolio import Portfolio
 from tbot.risk.rules import RULES, RuleContext, evaluate, r2_max_position
 from tbot.storage.db import connect, migrate
 from tbot.storage.trades import rebuild_portfolio, record_order
+from tests.legacy_friday import LEGACY_FRIDAY
 from tests.test_risk_rules import ASOF, TRADING_TS, quote
 
 OPEN = dt.datetime(2026, 9, 3, 11, 0, tzinfo=ET)
@@ -65,7 +66,7 @@ def _account(held: dict[str, float] | None, **kw) -> AccountState:
 
 
 def _ctx(account: AccountState) -> RuleContext:
-    cfg = load_config(env={})
+    cfg = load_config(env={}) | LEGACY_FRIDAY
     return RuleContext(account=account, config=cfg, now=TRADING_TS, asof=ASOF)
 
 
@@ -83,7 +84,7 @@ def _ladder() -> CapabilityLadder:
 def _engine(portfolio: Portfolio, snapshot=None, **kw) -> Engine:
     defaults = dict(
         ladder=_ladder(), portfolio=portfolio, broker=SimulatedBroker(clock=OPEN),
-        config=load_config(env={}), fetch_news=lambda now: [],
+        config=load_config(env={}) | LEGACY_FRIDAY, fetch_news=lambda now: [],
         fetch_chain=lambda now: snapshot, propose=lambda *a: [], dry_run=True,
     )
     defaults.update(kw)
@@ -324,7 +325,7 @@ def test_no_account_state_producer_on_the_trading_path_leaves_r2_blind():
     silently restores the defect on whichever path it feeds.
     """
     unwired = {
-        "src/tbot/research/lab.py": "LabRunner._account_state: invented money, "
+        "src/tbot/shadow_learning/research/lab.py": "LabRunner._account_state: invented money, "
                                     "internal simulator, no venue",
         "src/tbot/research/intraday_exit_replay.py":
             "ExitReplay.account_state: a recording, no venue",

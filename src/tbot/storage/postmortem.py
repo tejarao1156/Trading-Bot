@@ -76,10 +76,12 @@ RETRY_AFTER_S = 300.0
 """When a trip the book had not caught up with is asked again."""
 
 BOOK_COLUMNS = ["occ_symbol", "snapshot_ts", "quoted_at", "ingest_ts", "bid", "ask", "mid",
-                "iv", "delta", "theta", "vega", "underlying_last", "source", "iv_known",
-                "vega_known"]
-"""The 15 columns the post-mortem reads; ``snapshot_key`` and ``recorded_at`` are
-added by the loader for its de-duplication."""
+                "iv", "delta", "gamma", "theta", "vega", "underlying_last", "source",
+                "iv_known", "vega_known"]
+"""The 16 columns the post-mortem reads; ``snapshot_key`` and ``recorded_at`` are
+added by the loader for its de-duplication. ``gamma`` (RAW-GREEKS-DAILY-REVIEW,
+9 Nov 2026) was already recorded on every row by ``tbot.storage.option_book`` --
+nothing wrote it here until now, because nothing read it."""
 
 MAX_EXAMINED_FACTOR = 3
 """A run looks at no more than ``max_trips`` x this many trips. A trip waiting on
@@ -174,7 +176,8 @@ def _rows_of(frame: Any, source: str) -> list[BookRow]:
             occ_symbol=r.occ_symbol, snapshot_ts=snap, quoted_at=quoted,
             ingest_ts=_aware_stamp(r.ingest_ts),
             bid=_clean(r.bid), ask=_clean(r.ask), mid=_clean(r.mid), iv=_clean(r.iv),
-            delta=_clean(r.delta), theta=_clean(r.theta), vega=_clean(r.vega),
+            delta=_clean(r.delta), gamma=_clean(r.gamma), theta=_clean(r.theta),
+            vega=_clean(r.vega),
             underlying_last=_clean(r.underlying_last), source=str(r.source),
             iv_known=_flag(r.iv_known), vega_known=_flag(r.vega_known)))
     return out
@@ -408,6 +411,8 @@ def _row(trip: RoundTrip, key: str, *, pm: PostMortem | None, why: list[str],
             spread_usd=pm.spread_usd, venue_fill_usd=pm.venue_fill_usd,
             unexplained_usd=pm.unexplained_usd, identity_error=pm.identity_error,
             spot_in=pm.spot_in, spot_out=pm.spot_out, iv_in=pm.iv_in, iv_out=pm.iv_out,
+            delta_in=pm.delta_in, gamma_in=pm.gamma_in, theta_in=pm.theta_in,
+            vega_in=pm.vega_in,
             mid_in=pm.mid_in, mid_out=pm.mid_out, elapsed_book_s=pm.elapsed_book_s)
     if conditions is not None:
         merged = dict(conditions)

@@ -130,6 +130,7 @@ __all__ = [
     "giveback_look_text",
     "profit_target_rules",
     "quick_profit_bid",
+    "quick_profit_target",
     "sellable_mark",
     "should_exit",
     "too_late_to_open",
@@ -229,6 +230,7 @@ class ExitReason(StrEnum):
     TRAIL = "trail"                   # the volatility-scaled trailing stop was reached
     TREND = "trend"                   # a profitable position's trend turned adverse
     LOSER_CUT = "loser_cut"           # a long lot under its price paid that never got into profit
+    OPERATOR_MANUAL = "operator_manual"  # the operator asked for this exact lot to close, now
     THETA = "theta"                   # decay is outrunning the remaining upside
     TIME = "time"                     # the holding window expired
     SESSION_END = "session_end"       # never hold this universe overnight
@@ -745,6 +747,21 @@ class ExitRules:
     independent windows, puts only; a hypothesis and an operator decision, not a finding.
     """
 
+    quick_profit_fraction: float = 0.0
+    """The share of the price paid that sets the take-profit when it is more than the flat dollars.
+
+    FRIDAY-MODE (the operator, 19 Oct 2026, on paper money: "Take-profit scales with price"). The
+    take-profit of a lot is :func:`quick_profit_target`: the larger of ``quick_profit_dollars``
+    and this fraction of the price paid, in dollars a contract. A $1,500 contract at 0.04 sells at
+    +$60, a contract under $300 keeps the flat $12. **Zero here, by construction:** every bare
+    ``ExitRules()`` (every test, the research replays, the Strategy Lab) takes the flat tier
+    exactly as before; the paper default (0.04) reaches the engine through ``app.build``'s one
+    ``ExitRules(...)`` construction, and a prod profile is pinned to 0.0
+    (``config.PROD_PINNED``). The cost gate (:func:`tbot.risk.cost_gate.cost_gate`) reads the
+    SAME function with the same two numbers, so R6 compares the figure this rung sells at
+    (``test_the_cost_gate_and_the_exit_read_two_different_take_profits``).
+    """
+
     # ----------------------------------------------------------------- loser cut
     # STACK-1 / DYN-LITE (operator, 13 Oct 2026: not to wait for 50% either way, a stop of
     # minus 20 or 25 percent, and to do it intelligently; his words are quoted whole in
@@ -842,7 +859,7 @@ class ExitRules:
     """Master switch for the MACD/RSI indicator exit (``ExitReason.MACD_RSI``, ``macd_rsi_exit``).
 
     The rung sells a lot the MACD/RSI strategy opened, only when the lot is IN PROFIT, when the
-    closed five-minute bars read as the reversal against it (``tbot.compute.macd_rsi.
+    closed five-minute bars read as the reversal against it (``tbot.shadow_learning.compute.macd_rsi.
     exit_reading``, handed in by the engine as a :class:`MacdRsiExitVerdict`). It holds no copy of
     that reading: ``should_exit`` places the verdict in the precedence and re-checks the three
     things a price-side rung must (a closed bar that closed after the fill, a fresh PRINTED bid,
@@ -1176,10 +1193,14 @@ def event_aware_rules(now: dt.datetime, rules: ExitRules,
     On a market date one or two calendar days before a deliveries or earnings
     release, ``close_before_end_min`` is lengthened by
     ``pre_release_extra_flatten_min`` so a slow or partial fill still closes the
-    position before the bell and nothing is carried through the release. On every
-    other day -- including the release day itself, three or more days out, and
-    after it -- ``rules`` is returned *unchanged* (the same object), so the
-    default is provably today's behaviour.
+    position before the bell and nothing is carried through the release. The
+    release day itself gets the same lead when the release comes at or after that
+    day's close (an after-the-close earnings report): it is the last session before
+    the release, the one evening a lot carried past the bell is held through it
+    (19 Oct 2026: it had 20 one-minute tries where the day before had 30). On every
+    other day -- a release day whose release is before the open or inside the
+    session, three or more days out, and after it -- ``rules`` is returned
+    *unchanged* (the same object), so the default is provably today's behaviour.
 
     The date is the market's (Eastern), never UTC, and a naive clock is an
     error. Only the entries in ``schedule`` of kind ``deliveries`` or
@@ -1196,12 +1217,22 @@ def event_aware_rules(now: dt.datetime, rules: ExitRules,
     for event in schedule:
         if event.kind not in _RELEASE_KINDS:
             continue
-        if (event.when.astimezone(ET).date() - today).days in PRE_RELEASE_DAYS:
+        days = (event.when.astimezone(ET).date() - today).days
+        if days in PRE_RELEASE_DAYS or (days == 0 and _released_after_the_close(event.when)):
             return replace(
                 rules,
                 close_before_end_min=(rules.close_before_end_min
                                       + rules.pre_release_extra_flatten_min))
     return rules
+
+
+def _released_after_the_close(when: dt.datetime) -> bool:
+    """Is a release at ``when`` at or after its own Eastern day's close (so still ahead at the bell)?
+
+    The close is the exchange calendar's (a half day closes at 13:00), never a literal 16:00. A
+    day with no session has no bell to flatten before, so it is False."""
+    session = session_for(when.astimezone(ET).date())
+    return session is not None and when >= session.close
 
 
 def _hours_until_close(now: dt.datetime) -> float | None:
@@ -1309,7 +1340,7 @@ class SpotTrail:
         ``source`` is ``ChainSnapshot.source``, for a caller that has one in
         hand at the call site; it defaults to ``None``, which reads as "no
         clock stated" rather than as a distinct source of its own -- see
-        :meth:`trend`. ``research/lab.py``'s own trail always takes the
+        :meth:`trend`. ``shadow_learning/research/lab.py``'s own trail always takes the
         default. The live engine cannot pass it here without widening
         ``self.spot_trail.note(snapshot.spot, now)`` -- the exact text
         ``test_both_call_sites_measure_a_trend_and_hand_it_to_the_exit``
@@ -1793,7 +1824,7 @@ class TrendVerdict:
 class MacdRsiExitVerdict:
     """The MACD/RSI strategy's reading of one of its OWN lots on the newest closed five-minute bar.
 
-    Built by the app's producer (``tbot.compute.macd_rsi.exit_reading`` on the closed bars, handed
+    Built by the app's producer (``tbot.shadow_learning.compute.macd_rsi.exit_reading`` on the closed bars, handed
     to the engine as ``Engine.macd_rsi_exit``) and applied by :func:`should_exit` at the
     ``MACD_RSI`` rung. ``should_exit`` holds no copy of the reading: it places the verdict in the
     precedence and re-checks what only it can (the bar had closed by ``now`` and closed after the
@@ -1999,6 +2030,35 @@ def quick_profit_bid(sellable: float | None, printed_bid: float | None,
 
     bid = round_to_tick(bid, "down")
     return bid if bid > 0.0 else None
+
+
+def quick_profit_target(dollars: float, fraction: float, price_paid: float | None) -> float:
+    """A lot's take-profit in dollars a contract: ``max(dollars, fraction x price paid x 100)``.
+
+    **The ONE function** (FRIDAY-MODE, 19 Oct 2026). The exit ladder's quick-profit rung
+    (:func:`should_exit`) sells a lot once its fresh printed bid is this far above the price paid,
+    and R6, the opening drive, the signal desk, the candidate funnel and the page
+    (:mod:`tbot.risk.cost_gate`) ask whether a contract's friction clears one quarter of THIS
+    number. Two copies of it is exactly the parallel predicate this repository has been bitten by
+    (``test_the_cost_gate_line_was_computed_in_two_places``): R6 would compare a target the exit
+    never sells at.
+
+    ``price_paid`` is the per-share price (the fill for the exit, the buy limit for the gate).
+    **Unknown is not zero, and here the conservative answer is the flat floor:** a price that is
+    missing, not a number, not finite or not positive, and a fraction that is not a finite
+    positive number, return ``dollars`` unchanged -- the pre-FRIDAY-MODE tier. The fraction can
+    only RAISE the target, never lower it below the floor. Rounded to a hundredth of a cent so a
+    product like 0.04 x 15.00 x 100 is 60.0 and not 60.00000000000001. Never raises.
+    """
+    floor = float(dollars)
+    if (price_paid is None or isinstance(price_paid, bool)
+            or not isinstance(price_paid, (int, float)) or not math.isfinite(price_paid)
+            or price_paid <= 0.0):
+        return floor
+    if (isinstance(fraction, bool) or not isinstance(fraction, (int, float))
+            or not math.isfinite(fraction) or fraction <= 0.0):
+        return floor
+    return round(max(floor, float(fraction) * float(price_paid) * 100.0), 4)
 
 
 def profit_target_rules(rules: ExitRules, target: Any, ask: Any) -> ExitRules:
@@ -2362,11 +2422,15 @@ def should_exit(
         if qp_bid is not None:
             # Whole hundredths of a cent, not raw floats: 1.07 - 0.95 is not exactly 0.12.
             gain = round((qp_bid - entry_price) * 100.0, 4)
-            if gain >= r.quick_profit_dollars:
+            # The lot's take-profit: the larger of the flat dollars and `quick_profit_fraction`
+            # of the price paid (FRIDAY-MODE). The very function R6 compares friction against.
+            qp_target = quick_profit_target(
+                r.quick_profit_dollars, r.quick_profit_fraction, entry_price)
+            if gain >= qp_target:
                 return ExitDecision(
                     ExitReason.QUICK_PROFIT,
                     f"the bid ${qp_bid:.2f} is ${gain:.2f} a contract above the "
-                    f"${entry_price:.2f} paid, against a ${r.quick_profit_dollars:.2f} "
+                    f"${entry_price:.2f} paid, against a ${qp_target:.2f} "
                     f"quick profit")
     # Unknown is not zero: with no readable spread the stop falls back to the
     # mark, which is exactly the behaviour that stood before. What must never

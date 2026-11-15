@@ -12,7 +12,9 @@ import datetime as dt
 import logging
 import sqlite3
 import threading
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from tbot.config import DEFAULTS
 
@@ -23,6 +25,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "chain_snapshot_key",
     "connect",
+    "connect_configured",
     "cycle_bucket",
     "cycle_seconds",
     "declare_cycle_seconds",
@@ -37,7 +40,7 @@ __all__ = [
     "write_lock",
 ]
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 19
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 
@@ -220,6 +223,18 @@ def connect(path: str | Path) -> sqlite3.Connection:
                   "trading loop's writes", granted, p)
     conn.execute("PRAGMA busy_timeout = 5000")
     return conn
+
+
+def connect_configured(config: Mapping[str, Any]) -> sqlite3.Connection:
+    """``connect`` off a loaded config's own resolved local-database path.
+
+    Exists so a caller that must not spell out which config key holds the sqlite path
+    (``tbot.storage.config_sync`` -- its own test audits every string constant in that file
+    against ``DEFAULTS`` and refuses anything but ``"data_dir"``, to keep that file from making
+    an unread key look wired up) can still open the SAME database ``app.py`` does, without
+    naming the key itself.
+    """
+    return connect(config["sqlite_path"])
 
 
 def journal_mode(conn: sqlite3.Connection) -> str:
@@ -1053,6 +1068,288 @@ def _migrate_v11(conn: sqlite3.Connection) -> None:
     _add_column(conn, "fill", "fee_basis", "TEXT")
 
 
+def _migrate_v12(conn: sqlite3.Connection) -> None:
+    """Four nullable columns: ``trade_postmortem.delta_in``/``gamma_in``/``theta_in``/
+    ``vega_in`` (RAW-GREEKS-DAILY-REVIEW, 9 Nov 2026).
+
+    The daily LLM council review's open discussion (``tbot.llm.daily_review_discussion``)
+    asks "what made this trade fire, and does that look right" per closed trade, but
+    ``trade_postmortem`` carried only ``iv_in``/``iv_out`` of the five Greeks the recorded
+    option book (``tbot.storage.option_book``) has always written per row -- delta, gamma,
+    theta and vega at entry were computed in ``tbot.learning.postmortem.explain`` and
+    immediately discarded. This adds the entry-time reading of each (never the exit-time
+    one: nothing downstream asks for it).
+
+    **Additive and defaultless**, like every migration here since v4: existing rows read
+    NULL on all four -- they were post-mortemed before these columns existed, and a default
+    would assert a Greek reading nobody actually recorded for them. This migration does not
+    backfill. The mirror needs nothing: ``declared_columns(schema.sql)`` makes it ALTER the
+    column onto Postgres the next time it connects.
+    """
+    _add_column(conn, "trade_postmortem", "delta_in", "REAL")
+    _add_column(conn, "trade_postmortem", "gamma_in", "REAL")
+    _add_column(conn, "trade_postmortem", "theta_in", "REAL")
+    _add_column(conn, "trade_postmortem", "vega_in", "REAL")
+
+
+def _migrate_v13(conn: sqlite3.Connection) -> None:
+    """Six nullable columns: ``shadow_decision_features.ss_strength``/``ss_bound``/
+    ``ss_mean``/``ss_sd``/``ss_n``/``ss_score`` (STRATEGY-SPACE-FEATURES-MIGRATION, 9 Nov 2026).
+
+    ``schema.sql`` has declared these six columns since `strategy_space`'s own raw-feature
+    capture shipped (8 Nov) -- but no migration was ever written to add them to an
+    already-existing live database, confirmed directly against this host's own
+    ``~/.trading-bot/tbot.sqlite3`` (``PRAGMA table_info`` shows them absent).
+
+    The consequence was not "this table carries no strategy_space rows" -- it was that
+    EVERY insert into this table, for EVERY strategy (opening_drive and macd_rsi included),
+    has been failing since 8 Nov: the generic recorder builds one row per candidate with all
+    three column groups' keys present (NULL for the two groups that don't apply that
+    candidate), so a single INSERT names a column SQLite does not have, and the whole
+    statement raises ``sqlite3.OperationalError: table shadow_decision_features has no
+    column named ss_strength``. Caught by an existing broad ``except sqlite3.Error:
+    log.warning(...)`` at the call site -- never surfaced as an error, which is exactly why
+    this went unnoticed: 175 occurrences of this exact message in one day's log alone,
+    confirmed by this session's own cross-cutting audit
+    (``docs/audit/research/shadow-decision-features-empty-2026-11-09.md``).
+
+    **Additive and defaultless**, like every migration here since v4 -- existing rows (there
+    are none, since every insert has always failed) would read NULL on all six regardless.
+    **Forward-only**: this does not and cannot recover the rows lost to this bug since 8 Nov
+    -- they were never written, there is nothing to backfill.
+    """
+    for col in ("ss_strength", "ss_bound", "ss_mean", "ss_sd", "ss_score"):
+        _add_column(conn, "shadow_decision_features", col, "REAL")
+    _add_column(conn, "shadow_decision_features", "ss_n", "INTEGER")
+
+
+def _migrate_v14(conn: sqlite3.Connection) -> None:
+    """One nullable column: ``strategy_parameter_proposal.source`` (MODEL-SOURCED-NUDGE,
+    9 Nov 2026).
+
+    ``tbot.learning.model_proposed_nudges`` lets a model propose a bounded nudge for an
+    already-whitelisted tunable key, through the exact same ``strategy_parameter_proposal``
+    table ``tbot.learning.parameter_tuner``'s own statistical nudge already writes to -- the
+    only way a reader (a human at ``GET /api/parameter_proposals``, or code) can tell a
+    model-sourced row from a measured one is this column.
+
+    **Additive and defaultless**, like every migration here since v4: a row written before
+    this column existed reads NULL. Every reader treats NULL as ``'measured'`` -- the only
+    writer of this table before this migration was ``parameter_tuner.propose_nudge``'s own
+    statistical method, so that reading is not a guess, but the column itself still carries
+    no SQL-level ``DEFAULT``: a default would assert a provenance value at the schema layer
+    that only application code, not the schema, actually knows. The mirror needs nothing:
+    ``declared_columns(schema.sql)`` makes it ALTER the column onto Postgres the next time it
+    connects -- though this table is local-disk only and not on the Postgres mirror list, so
+    in practice nothing mirrors it either way.
+    """
+    _add_column(conn, "strategy_parameter_proposal", "source", "TEXT")
+
+
+def _migrate_v15(conn: sqlite3.Connection) -> None:
+    """``long_term``'s rows leave the shared shadow tables (SEGREGATION Group E, 11 Nov 2026,
+    ``docs/SEGREGATION-PLAN-2026-11-11.md``).
+
+    No column change: ``schema.sql`` creates ``long_term_prediction``,
+    ``long_term_decision_features`` and ``long_term_sizing_overlay``, and this moves every
+    ``long_term`` row already in the three shared shadow tables they mirror into them
+    (``tbot.storage.shadow.move_long_term_rows``, which names each pair).
+
+    Idempotent like the fourteen above it: it selects on "a ``long_term`` row is in a shared
+    table" and the move removes that condition. Runs after ``_migrate_v13`` (which adds the
+    ``ss_*`` feature columns the move inspects) and after ``_migrate_v7`` (which restamps every
+    prediction in UTC, in both tables).
+    """
+    from tbot.storage.shadow import move_long_term_rows
+
+    # The return value is USED, for the reason _migrate_v7 gives.
+    split = move_long_term_rows(conn)
+    if split.moved or split.left_behind:
+        log.warning("schema v15: %s", split.describe())
+
+
+def _migrate_v16(conn: sqlite3.Connection) -> None:
+    """Five nullable columns: ``shadow_decision_features.od_why``/``od_bar_age_s``/
+    ``od_in_window``/``od_quote_age_s``/``od_underlying_age_s`` (OD-MAXIMAL-CAPTURE, 13 Nov 2026,
+    ``docs/STRATEGY-DATA-MAXIMAL-CAPTURE-PLAN-2026-11-13.md`` Tier 1 item 4).
+
+    ``opening_drive``'s own ``DriveReading`` already computes ``why`` (its human-readable
+    reasoning sentence), ``bar_age_s`` and ``in_window`` every cycle; the real ``OrderIntent``
+    this strategy builds already carries ``quote_age_s``/``underlying_age_s`` (computed for
+    every strategy's order already). None of the five reached this table before tonight --
+    confirmed by reading ``_drive_meta``/``decision_features`` directly, not assumed from the
+    schema's existing ``od_session_open``/``od_last`` (which, unlike the plan doc's inventory,
+    were already captured).
+
+    **Additive and defaultless**, like every migration here since v4: a row written before
+    this column existed reads NULL on all five. ``od_in_window`` is stored as ``INTEGER``
+    (0/1) rather than a SQLite-native boolean, matching this file's own convention (no BOOLEAN
+    type exists in SQLite; every other flag-like column in this schema is INTEGER).
+    """
+    for col in ("od_bar_age_s", "od_quote_age_s", "od_underlying_age_s"):
+        _add_column(conn, "shadow_decision_features", col, "REAL")
+    _add_column(conn, "shadow_decision_features", "od_in_window", "INTEGER")
+    _add_column(conn, "shadow_decision_features", "od_why", "TEXT")
+
+
+def _migrate_v17(conn: sqlite3.Connection) -> None:
+    """Three nullable columns: ``long_term_decision_features.why``/``quote_age_s``/
+    ``underlying_age_s`` (STRATEGY-DATA-MAXIMAL-CAPTURE, 13 Nov 2026,
+    ``docs/STRATEGY-DATA-MAXIMAL-CAPTURE-PLAN-2026-11-13.md`` Tier 1 item 7).
+
+    ``long_term``'s own ``LongTermDirection`` already computes ``why`` (its human-readable
+    reasoning sentence) every cycle a direction is read; the real ``OrderIntent`` this strategy
+    builds already carries ``quote_age_s``/``underlying_age_s`` (computed for every strategy's
+    order already, per the opening drive's own v16 twin above). None of the three reached this
+    table before tonight -- confirmed by reading ``_long_term_intents``/``decision_features``
+    directly.
+
+    **Additive and defaultless**, like every migration here since v4: a row written before
+    these columns existed reads NULL on all three. ``why`` is ``TEXT``; the two ages are
+    ``REAL``, matching ``shadow_decision_features.od_why``/``od_quote_age_s``/
+    ``od_underlying_age_s``'s own types from v16.
+
+    This strategy places REAL paper orders (the one live strategy that does): this migration
+    is purely additive to the RECORD of a decision already made, adds no column anything reads
+    back into the direction, contract-selection or sizing logic, and ``SCHEMA_VERSION`` was 16
+    (not 15, as last read before this file's own OD-MAXIMAL-CAPTURE migration landed moments
+    earlier tonight) when this was written, so this is v17, not a second v16.
+    """
+    for col in ("quote_age_s", "underlying_age_s"):
+        _add_column(conn, "long_term_decision_features", col, "REAL")
+    _add_column(conn, "long_term_decision_features", "why", "TEXT")
+
+
+def _migrate_v18(conn: sqlite3.Connection) -> None:
+    """Seven nullable columns: ``shadow_decision_features.mr_reason``/``mr_bar_ts``/
+    ``mr_closes_at``/``mr_age_s``/``mr_holes``/``mr_in_window``/``mr_slot_ts``
+    (MR-MAXIMAL-CAPTURE, 13 Nov 2026, ``docs/STRATEGY-DATA-MAXIMAL-CAPTURE-PLAN-2026-11-13.md``
+    Tier 1 item 5).
+
+    ``macd_rsi``'s own ``BarReading``/``Decision`` already compute ``bar_ts``/``closes_at``/
+    ``age_s``/``holes`` and ``in_window``/``slot_ts`` every cycle a signal fires; the real
+    ``OrderIntent`` this strategy builds already carries ``reason`` (``Decision.reason``) inside
+    its own ``meta["macd_rsi"]`` dict. None of the seven reached this table before tonight --
+    confirmed by reading ``_macd_rsi_intents``/``decision_features`` directly, the same way
+    ``_migrate_v16`` confirmed its five opening-drive columns. ``mr_rsi_prev``/``mr_hist_prev``
+    are NOT part of this migration: both already existed in ``schema.sql`` and in
+    ``decision_features`` since RAW-FEATURE-CAPTURE (7 Nov 2026) -- the plan doc's own inventory
+    was wrong to list them as missing, confirmed by reading the real columns and the real
+    mapping rather than trusting that doc's claim. No ``mr_quote_age_s``/``mr_underlying_age_s``
+    column exists either: ``od_quote_age_s``/``od_underlying_age_s`` (v16) already hold the
+    real ``OrderIntent``'s own age fields for every signal's row in this table, macd_rsi
+    included, so a second copy of the identical two numbers under an `mr_` prefix would be
+    pure duplication.
+
+    **Additive and defaultless**, like every migration here since v4: a row written before
+    these columns existed reads NULL on all seven. ``mr_in_window`` is ``INTEGER`` (0/1),
+    matching ``od_in_window``'s own convention from v16. ``SCHEMA_VERSION`` was 17 (not 15, as
+    read before this night's concurrent opening_drive/long_term work landed v16 and v17 moments
+    earlier) when this was written, so this is v18, not a second v16 or v17.
+    """
+    _add_column(conn, "shadow_decision_features", "mr_age_s", "REAL")
+    _add_column(conn, "shadow_decision_features", "mr_holes", "INTEGER")
+    _add_column(conn, "shadow_decision_features", "mr_in_window", "INTEGER")
+    for col in ("mr_reason", "mr_bar_ts", "mr_closes_at", "mr_slot_ts"):
+        _add_column(conn, "shadow_decision_features", col, "TEXT")
+
+
+def _migrate_v19(conn: sqlite3.Connection) -> None:
+    """New table: ``signal_desk_decision_features`` (SIGNAL-DESK-MAXIMAL-CAPTURE, 13 Nov 2026,
+    ``docs/STRATEGY-DATA-MAXIMAL-CAPTURE-PLAN-2026-11-13.md`` Tier 1 item 6).
+
+    Follows ``long_term_decision_features``'s own shape (the storage-architecture decision in
+    ``docs/LAYER-CLEANUP-PLAN-2026-11-12.md``'s "Agent 3" section): a narrow table of
+    ``signal_desk``'s own, never a fourth prefix group bolted onto the shared
+    ``shadow_decision_features`` table that ``_migrate_v16``/``_migrate_v18`` extend above --
+    confirmed, before this was written, that ``shadow_decision_features`` carries no
+    ``signal_desk`` (``sd_*`` or similar) columns at all.
+
+    ``schema.sql``'s own ``CREATE TABLE IF NOT EXISTS signal_desk_decision_features`` is what
+    actually creates the table, and ``migrate``'s ``executescript`` call applies it to an
+    existing database on every start regardless of this function -- there is no column to
+    ``ALTER`` and no data to move, unlike every migration above it. This function exists so the
+    applied-version record (``schema_version``) advances with the real change and a reader
+    checking it does not have to infer the table's presence from a lucky ``SELECT``; the check
+    below also catches the one way that inference could be wrong -- ``schema.sql`` edited
+    without the table landing.
+
+    ``SCHEMA_VERSION`` was 18 (not 16 or 17, as read before tonight's concurrent
+    opening_drive/long_term/macd_rsi work landed v16-v18 earlier) when this was written, so
+    this is v19.
+    """
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+        "AND name = 'signal_desk_decision_features'").fetchone()
+    if row is None:
+        log.error("schema v19: signal_desk_decision_features was not created by schema.sql; "
+                  "signal_desk's decision-feature capture has nowhere to write")
+
+
+_LONG_TERM_LEDGER_VIEWS: tuple[tuple[str, str], ...] = (
+    ("long_term_fills",
+     "CREATE VIEW long_term_fills AS\n"
+     "SELECT f.*,\n"
+     "       CASE WHEN f.qty > 0 THEN 'entry' WHEN f.qty < 0 THEN 'exit' END AS leg\n"
+     "  FROM fill AS f\n"
+     " WHERE EXISTS (\n"
+     "        SELECT 1 FROM order_events AS oe\n"
+     "         WHERE oe.order_id = f.order_id\n"
+     "           AND CASE WHEN json_valid(oe.payload_json) THEN\n"
+     "                    json_extract(oe.payload_json, '$.meta.strategy') = 'long_term'\n"
+     "                    OR substr(json_extract(oe.payload_json, '$.meta.reason'), 1, 10)\n"
+     "                       = 'long_term_'\n"
+     "               END)\n"
+     "    OR EXISTS (\n"
+     "        SELECT 1 FROM trade_postmortem AS pm\n"
+     "         WHERE pm.strategy = 'long_term'\n"
+     "           AND (pm.entry_order_id = f.order_id OR pm.exit_order_id = f.order_id))"),
+    ("long_term_trades",
+     "CREATE VIEW long_term_trades AS\n"
+     "SELECT * FROM trade_postmortem WHERE strategy = 'long_term'"),
+)
+"""``long_term``'s read-only window onto the real-order ledger (SEGREGATION Group E step 7).
+
+``fill``/``order_events``/``trade_postmortem``/``position``/``account_snapshot`` stay ONE table
+each -- the shared risk engine must see every real fill of every strategy -- and these views
+filter them, copying nothing.
+
+How a fill is attributed, read off the live ledger 11 Nov 2026: an ENTRY order's
+``payload_json`` carries ``meta.strategy = 'long_term'``; an EXIT order's carries no strategy,
+only ``meta.exit``/``meta.reason``, and every reason ``tbot.paper_trading.risk.long_term_exits`` sells for is
+named ``long_term_*`` (held there by ``tests/test_long_term_ledger_views.py``). An exit sold
+for any other reason (a manual close) is found through ``trade_postmortem.exit_order_id`` once
+the post-mortem has paired it with a ``long_term`` entry. ``json_valid`` guards the read so one
+malformed payload cannot fail the whole view. ``leg`` is ``entry`` for a buy, ``exit`` for a
+sale (``long_term`` only ever buys to open).
+
+``long_term_trades`` returns every ``method_version`` a post-mortem was computed under; rows of
+two versions are never pooled, so a reader filters on it, exactly as it would on the table."""
+
+
+def _long_term_ledger_views(conn: sqlite3.Connection) -> None:
+    """Create, or bring up to date, the read-only views in :data:`_LONG_TERM_LEDGER_VIEWS`.
+
+    Here rather than in ``schema.sql`` for the reason the capital ledger's triggers are: that
+    file is also sent, statement by statement, to the Postgres mirror, and Postgres takes no
+    ``CREATE VIEW IF NOT EXISTS`` -- one refused statement there marks the mirror's schema as
+    failed on every reconnect. Idempotent: a view whose stored definition is already exactly
+    this one is left alone; any other definition is replaced (a view holds no data, so
+    replacing one loses nothing). A TABLE of the same name is never dropped.
+    """
+    for name, sql in _LONG_TERM_LEDGER_VIEWS:
+        row = conn.execute("SELECT type, sql FROM sqlite_master WHERE name = ?",
+                           (name,)).fetchone()
+        if row is not None and row[0] != "view":
+            log.error("%s is a %s, not a view; left alone", name, row[0])
+            continue
+        if row is not None and row[1] == sql:
+            continue
+        with write_lock():
+            conn.execute(f"DROP VIEW IF EXISTS {name}")
+            conn.execute(sql)
+
+
 def _capital_event_is_append_only(conn: sqlite3.Connection) -> None:
     """Two triggers that make the capital ledger append-only (CAPITAL-CORE, red team).
 
@@ -1102,6 +1399,15 @@ def migrate(conn: sqlite3.Connection, *,
     _migrate_v9(conn)
     _migrate_v10(conn)
     _migrate_v11(conn)
+    _migrate_v12(conn)
+    _migrate_v13(conn)
+    _migrate_v14(conn)
+    _migrate_v15(conn)
+    _migrate_v16(conn)
+    _migrate_v17(conn)
+    _migrate_v18(conn)
+    _migrate_v19(conn)
+    _long_term_ledger_views(conn)
     _capital_event_is_append_only(conn)
     # Every version that has been applied is recorded, not just the first. The
     # previous form only ever inserted into an empty table, so a store carrying

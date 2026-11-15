@@ -11,10 +11,10 @@ from __future__ import annotations
 
 import datetime as dt
 
-from tbot.compute.opening_drive import STRATEGY as OPENING_DRIVE_STRATEGY
-from tbot.compute.signal_desk import LIVE_SIGNALS
 from tbot.learning import promotion as p
 from tbot.learning.reflection import Outcome, Reflection
+from tbot.shadow_learning.compute.opening_drive import STRATEGY as OPENING_DRIVE_STRATEGY
+from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS
 
 ET = dt.timezone(dt.timedelta(hours=-4))
 
@@ -110,7 +110,7 @@ def test_desk_tag_and_its_inverse_share_one_key_set():
 
 
 def test_a_desk_tags_keys_include_its_own_switch_and_not_a_sibling_signals():
-    from tbot.compute.signal_desk import SIGNAL_CONFIG_KEYS
+    from tbot.shadow_learning.compute.signal_desk import SIGNAL_CONFIG_KEYS
 
     assert SIGNAL_CONFIG_KEYS["momentum"] in p.PATH_KEYS["momentum"]
     assert SIGNAL_CONFIG_KEYS["macd_cross"] not in p.PATH_KEYS["momentum"]

@@ -21,10 +21,10 @@ from collections.abc import Iterator
 from functools import cache
 from pathlib import Path
 
-from tbot.compute.opening_drive import OpeningDriveLog, read_drive
 from tbot.config import load_config
 from tbot.data.bars import BarSeries, parse_sa_candles
 from tbot.market_calendar import ET
+from tbot.shadow_learning.compute.opening_drive import OpeningDriveLog, read_drive
 
 FIXTURES = Path(__file__).parent / "fixtures"
 TAPE = FIXTURES / "tsla_5m_20260904.json.gz"

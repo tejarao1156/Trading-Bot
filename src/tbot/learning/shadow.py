@@ -54,6 +54,7 @@ import datetime as dt
 import logging
 import math
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from tbot.compute.timeto import market_date
@@ -70,6 +71,8 @@ __all__ = [
     "ARMS_DAILY_CEILING_KEY",
     "ARMS_ENABLED_KEY",
     "ARM_KEY_OFFSET_US",
+    "CONFIDENCE_REFUSAL_DAILY_CEILING_KEY",
+    "CONFIDENCE_REFUSAL_ENABLED_KEY",
     "DEFAULT_EXIT_TOLERANCE_S",
     "LATE_BOOK_GRACE_S",
     "LIFTED_DAILY_CEILING_KEY",
@@ -77,19 +80,24 @@ __all__ = [
     "ArmBatch",
     "ArmRow",
     "ArmStats",
+    "ConfidenceRefusalBatch",
+    "ConfidenceRefusalStats",
     "ResolveSummary",
     "RichLiftedBatch",
     "RichLiftedRow",
     "RichLiftedStats",
     "ShadowStats",
     "build_arm_batch",
+    "decision_features",
     "exit_instant",
     "independent_n",
     "independent_rows",
     "record_arm_batch",
+    "record_confidence_refusal",
     "record_forward_cycle",
     "record_rich_lifted",
     "resolve_due",
+    "stage_confidence_refusal",
     "stage_rich_lifted",
     "stats_for",
     "wilson_interval",
@@ -262,10 +270,174 @@ def record_forward_cycle(conn: sqlite3.Connection, result: CycleResult, *,
                           if not decision.allowed else None),
             quantity=int(intent.quantity),
             resolve_after=resolve_after,
+            features=decision_features(meta, q, quote_age_s=intent.quote_age_s,
+                                       underlying_age_s=intent.underlying_age_s),
+            sizing_overlay=_sizing_overlay(q, int(intent.quantity)),
         )
         if ok:
             written += 1
     return written
+
+
+_SIZING_REFERENCE_IV = 0.50
+"""The implied-volatility level :func:`_sizing_overlay` treats as "ordinary", so the fixed
+actual quantity is neither scaled up nor down at exactly this reading.
+
+VOL-SIZING-OVERLAY, 8 Nov 2026. Stated rather than fit: not derived from this strategy's own
+contracts' historical IV distribution (that would be tuning the reference to the data the
+overlay is meant to grade against), and not the underlying's trailing realised volatility
+either -- :class:`tbot.compute.marketview.MarketView`'s own ``realised_vol`` field is computed
+upstream of this write site and does not reach it without new plumbing, which this measurement-
+only overlay does not add. 0.50 sits inside the broad range TSLA options have actually priced at
+on this chain; it is a first, honestly-arbitrary anchor, not a measured one.
+"""
+
+_SIZING_MAX_RATIO = 5.0
+"""Caps how far :func:`_sizing_overlay` may scale the actual quantity in either direction.
+
+Without a cap, a near-zero IV reading (data noise, not a real quiet market) would imply an
+enormous hypothetical size, and the overlay exists to measure a sizing RULE, not to amplify a
+single bad reading into a number nobody would actually size a trade at.
+"""
+
+
+def _sizing_overlay(q: OptionQuote, actual_quantity: int) -> dict[str, object]:
+    """What a simple IV-inverse sizing rule would have sized this candidate at.
+
+    VOL-SIZING-OVERLAY, 8 Nov 2026 (docs/AUDIT-2026-11-07-full-system-review.md,
+    professional-practice comparison: "every live strategy sizes with a fixed integer... never
+    by volatility"). This changes no live or paper quantity anywhere -- it is a measurement
+    recorded beside the real decision, logged for every candidate regardless of which proposer
+    fired, the same way ``volume``/``open_interest`` already are in :func:`decision_features`.
+
+    Uses the candidate's own contract-level implied volatility (``q.iv``, already fetched for
+    this exact candidate -- the same number ``shadow_prediction.iv`` stores), scaled inversely
+    against :data:`_SIZING_REFERENCE_IV`: a richer-than-reference IV implies a smaller
+    hypothetical size, a cheaper one a larger one, clamped to
+    :data:`_SIZING_MAX_RATIO` either way. ``vol_aware_quantity`` is ``None`` -- never a
+    fabricated number -- whenever ``q.iv_known`` is false, exactly as ``shadow_prediction.iv``
+    itself stores ``None`` for an unsolved contract.
+    """
+    if not q.iv_known or q.iv is None or q.iv <= 0.0:
+        return {"iv_used": None, "vol_aware_quantity": None, "basis": "iv_inverse_v1"}
+    ratio = _SIZING_REFERENCE_IV / q.iv
+    ratio = max(1.0 / _SIZING_MAX_RATIO, min(ratio, _SIZING_MAX_RATIO))
+    return {
+        "iv_used": q.iv,
+        "vol_aware_quantity": max(1.0, actual_quantity * ratio),
+        "basis": "iv_inverse_v1",
+    }
+
+
+def decision_features(meta: dict, q: OptionQuote, *,
+                      quote_age_s: float | None = None,
+                      underlying_age_s: float | None = None) -> dict[str, object]:
+    """Flatten ``intent.meta``'s ``drive``/``macd_rsi``/``strategy_space`` sub-dicts into
+    :mod:`tbot.storage.shadow`'s flat ``shadow_decision_features`` column names
+    (RAW-FEATURE-CAPTURE, 7 Nov 2026; ``ss_*`` added RAW-FEATURE-CAPTURE-SS, 8 Nov 2026).
+
+    Always returns a dict, even for a signal that is none of the three -- ``volume``/
+    ``open_interest`` are read for every candidate regardless of which proposer fired, and the
+    ``od_*``/``mr_*``/``ss_*`` keys are simply absent (``None``) rather than this function being
+    skipped, so the one pair every candidate quote carries is never lost to a signal this table
+    does not yet describe.
+
+    ``ss_*`` reads ``meta["strategy_space"]`` exactly as ``live._build_intent`` already builds
+    it (``strength`` from the firing ``Fire``, ``bound``/``mean``/``sd``/``n``/``score`` from the
+    ``SideEvidence`` that earned the pick) -- never re-derived, the same rule ``od_*``/``mr_*``
+    already follow.
+
+    ``lt_*`` reads ``meta["long_term"]`` exactly as ``app._long_term_intents`` builds it
+    (``docs/audit/research/long-term-decision-features-2026-11-11.md``; SEGREGATION Group E,
+    11 Nov 2026). Those keys are written to ``long_term``'s OWN table,
+    ``long_term_decision_features``, never to the shared ``shadow_decision_features``
+    (:func:`tbot.storage.shadow.record_shadow_candidate` routes by signal).
+
+    ``lt_why`` (STRATEGY-DATA-MAXIMAL-CAPTURE, 13 Nov 2026) is ``LongTermDirection.why`` --
+    this strategy's own reasoning sentence, surfaced from ``meta["long_term"]`` exactly as
+    ``od_why`` is from ``meta["drive"]``. ``lt_quote_age_s``/``lt_underlying_age_s`` are the
+    SAME ``quote_age_s``/``underlying_age_s`` parameters below, reused rather than read a
+    second time off ``meta`` -- one real ``OrderIntent`` has exactly one of each, whichever
+    strategy it belongs to.
+
+    ``quote_age_s``/``underlying_age_s`` (OD-MAXIMAL-CAPTURE, 13 Nov 2026) are the real
+    ``OrderIntent``'s own fields of the same name -- already computed for every strategy's
+    order (:mod:`tbot.risk.order`) -- passed in by the caller rather than read off ``meta``,
+    because they live on the intent itself, not inside its ``drive`` sub-dict. ``None`` by
+    default: the confidence-refusal counterfactual (:func:`record_confidence_refusal`) builds
+    no real ``OrderIntent`` and has neither to give, which is the honest reading, not an
+    invented zero.
+
+    ``mr_reason``/``mr_bar_ts``/``mr_closes_at``/``mr_age_s``/``mr_holes``/``mr_in_window``/
+    ``mr_slot_ts`` (MR-MAXIMAL-CAPTURE, 13 Nov 2026) read ``meta["macd_rsi"]`` exactly as
+    ``app._macd_rsi_intents`` already builds it. ``mr_reason`` is ``Decision.reason``, already
+    present in that dict under the key ``"reason"`` since RAW-FEATURE-CAPTURE -- the fuller of
+    the two text fields `macd_rsi` computes at this write site (``BarReading.why`` is the empty
+    string whenever a signal actually fires, since it is populated only on a non-``ok`` chart
+    state, so it is not surfaced as its own column). No ``mr_quote_age_s``/
+    ``mr_underlying_age_s`` key: ``quote_age_s``/``underlying_age_s`` above already write
+    ``od_quote_age_s``/``od_underlying_age_s`` for every signal's row in this table, macd_rsi
+    included (those two parameters are not gated by which strategy fired), so a second,
+    ``mr_``-prefixed copy of the identical two numbers would be pure duplication.
+    """
+    drive = meta.get("drive") or {}
+    chart = drive.get("chart") or {}
+    trend = drive.get("trend") or {}
+    mr = meta.get("macd_rsi") or {}
+    ss = meta.get("strategy_space") or {}
+    lt = meta.get("long_term") or {}
+    return {
+        "od_move": drive.get("move"),
+        "od_session_open": drive.get("session_open"),
+        "od_last": drive.get("last"),
+        "od_why": drive.get("why"),
+        "od_bar_age_s": drive.get("bar_age_s"),
+        "od_in_window": drive.get("in_window"),
+        "od_quote_age_s": quote_age_s,
+        "od_underlying_age_s": underlying_age_s,
+        "od_macd_hist": chart.get("macd_hist"),
+        "od_ema": chart.get("ema"),
+        "od_rsi": chart.get("rsi"),
+        "od_close": chart.get("close"),
+        "od_bars": chart.get("bars"),
+        "od_adx": trend.get("adx"),
+        "mr_rsi": mr.get("rsi"),
+        "mr_rsi_prev": mr.get("rsi_prev"),
+        "mr_macd": mr.get("macd"),
+        "mr_signal": mr.get("macd_signal"),
+        "mr_hist": mr.get("hist"),
+        "mr_hist_prev": mr.get("hist_prev"),
+        "mr_hist_prev2": mr.get("hist_prev2"),
+        "mr_adx": mr.get("adx"),
+        "mr_move_pct": mr.get("move_pct"),
+        "mr_move_mult": mr.get("move_mult"),
+        "mr_reason": mr.get("reason"),
+        "mr_bar_ts": mr.get("bar_ts"),
+        "mr_closes_at": mr.get("closes_at"),
+        "mr_age_s": mr.get("age_s"),
+        "mr_holes": mr.get("holes"),
+        "mr_in_window": mr.get("in_window"),
+        "mr_slot_ts": mr.get("slot_ts"),
+        "ss_strength": ss.get("strength"),
+        "ss_bound": ss.get("bound"),
+        "ss_mean": ss.get("mean"),
+        "ss_sd": ss.get("sd"),
+        "ss_n": ss.get("n"),
+        "ss_score": ss.get("score"),
+        "lt_direction": lt.get("direction"),
+        "lt_dte": lt.get("dte"),
+        "lt_target_dte": lt.get("target_dte"),
+        "lt_delta": lt.get("delta"),
+        "lt_cost": lt.get("cost"),
+        "lt_spread_fraction": lt.get("spread_fraction"),
+        "lt_fires_today": lt.get("fires_today"),
+        "lt_fires_cap": lt.get("fires_cap"),
+        "lt_why": lt.get("why"),
+        "lt_quote_age_s": quote_age_s,
+        "lt_underlying_age_s": underlying_age_s,
+        "volume": q.volume if q.volume_known else None,
+        "open_interest": q.open_interest if q.open_interest_known else None,
+    }
 
 
 # =========================================================================
@@ -372,7 +544,7 @@ def stage_rich_lifted(ranked, *, price_of, vols, band: float, quantity: int,
                       top_n: int) -> RichLiftedBatch:
     """Price the top ``top_n`` of ``ranked`` the way the drive would, and say what was left out.
 
-    ``ranked`` is :func:`tbot.compute.opening_drive.rank_like_the_drive` over
+    ``ranked`` is :func:`tbot.shadow_learning.compute.opening_drive.rank_like_the_drive` over
     ``DriveFunnel.rich_alone``. ``price_of(quote)`` is the drive's own final pricing step
     (``reprice`` then ``entry_limit`` under the drive's budget) and returns its ``EntryLimit``
     or ``None``; a contract it prices ``None`` is one the drive would have refused, so it is
@@ -494,6 +666,183 @@ def record_rich_lifted(conn: sqlite3.Connection, batch: RichLiftedBatch, *,
 
 
 # =========================================================================
+# The confidence-refusal counterfactual (OPENING-DRIVE-SHADOW-GAP, 9 Nov 2026)
+# =========================================================================
+#
+# `_opening_drive_intents` returns `[]` the instant `earned_confidence` falls below the acting
+# threshold -- before `select_contract` runs, so no `OrderIntent` ever exists for
+# `Engine.tick`'s `result.priced_candidates` to hold. `record_forward_cycle` only ever sees
+# what reached that list, so this refusal reached neither `shadow_prediction` nor
+# `shadow_decision_features`. Measured live, 9 Nov 2026: the opening drive's last
+# `shadow_prediction` row is dated 29 Oct -- 11 days of silence -- while the chart-gate log
+# line it writes every cycle in between ("the drive goes ahead") proves it was still being
+# evaluated the whole time. The confidence gate itself is correct and untouched by this fix
+# (CLAUDE.md section 5: nothing here loosens a learned threshold); only its refusal's own
+# visibility was missing, the exact gap LEARN-RICH-SHADOW already fixed once for a different
+# gate (the rich-expiry skip). This follows that same stage-now/write-after-the-tick shape,
+# simplified to one candidate: there is no ranked list to cut down, only the one contract the
+# drive would have picked had confidence cleared.
+
+CONFIDENCE_REFUSAL_ENABLED_KEY = "shadow_confidence_refusal_enabled"
+CONFIDENCE_REFUSAL_DAILY_CEILING_KEY = "shadow_confidence_refusal_max_rows_per_day"
+CONFIDENCE_REFUSAL_DEFAULT_DAILY_CEILING = 100
+"""Confidence refuses on a clock, not an event -- unlike the rich-expiry skip, it can fire
+every single cycle all day. Capped well under one row a minute (390 cycles/session) so the
+table still gets a representative sample of the day without the noise of near-duplicate rows
+that all say the same thing. A separate key from `LIFTED_DAILY_CEILING_KEY`: these are a
+different signal, counted on their own, never sharing the rich-lifted ceiling's budget."""
+
+
+@dataclass(frozen=True, slots=True)
+class ConfidenceRefusalBatch:
+    """One cycle's confidence-refusal counterfactual: the single contract the opening drive
+    would have proposed, staged by the drive path and written after the tick."""
+
+    cycle_at: dt.datetime
+    quote: OptionQuote
+    limit_price: float
+    """The limit the drive would have offered: its own `entry_limit`, never a second model."""
+    confidence: float
+    act_threshold: float
+    earned_reason: str | None
+    """`EarnedConfidence.reason` -- unproven, measurably losing, or never graded."""
+    drive_meta: Mapping[str, object]
+    """Exactly the `drive` sub-dict the real intent's own `meta["drive"]` would carry, built the
+    same way, so `decision_features` flattens it identically whether the drive bought or was
+    refused here."""
+    spot: float | None
+    spot_source: str | None
+
+
+@dataclass(slots=True)
+class ConfidenceRefusalStats:
+    """What the recorder did since this process started: the page's counters.
+
+    In-process and reset by a restart, said so on the page; the durable counts are the rows.
+    """
+
+    cycles_staged: int = 0
+    cycles_written: int = 0
+    rows_written: int = 0
+    rows_collided: int = 0
+    """Declined because another strategy already holds that `(cycle_at, occ_symbol)`."""
+    rows_over_ceiling: int = 0
+    failures: int = 0
+    last_failure: str | None = None
+    last_written_at: dt.datetime | None = None
+
+    def as_dict(self) -> dict:
+        return {
+            "cycles_staged": self.cycles_staged, "cycles_written": self.cycles_written,
+            "rows_written": self.rows_written, "rows_collided": self.rows_collided,
+            "rows_over_ceiling": self.rows_over_ceiling,
+            "failures": self.failures, "last_failure": self.last_failure,
+            "last_written_at": (self.last_written_at.isoformat()
+                                if self.last_written_at is not None else None),
+        }
+
+
+def stage_confidence_refusal(quote: OptionQuote, *, price_of, cycle_at: dt.datetime,
+                             confidence: float, act_threshold: float,
+                             earned_reason: str | None, drive_meta: Mapping[str, object],
+                             spot: float | None,
+                             spot_source: str | None) -> ConfidenceRefusalBatch | None:
+    """Price `quote` the way the drive would, or return `None` -- never a row with an invented
+    price. `price_of(quote)` is the drive's own final pricing step (`reprice` then
+    `entry_limit` under the drive's budget) and returns its `EntryLimit` or `None`; a contract
+    it prices `None` is one the drive would have refused on its own terms regardless of
+    confidence, so there is no counterfactual to stage. Pure: no I/O, and `price_of` is the
+    only thing it calls.
+    """
+    try:
+        el = price_of(quote)
+    except Exception:
+        el = None
+    price = _finite_or_none(getattr(el, "price", None))
+    if el is None or price is None or price <= 0.0:
+        return None
+    return ConfidenceRefusalBatch(
+        cycle_at=cycle_at, quote=quote, limit_price=price,
+        confidence=_finite_or_none(confidence) or 0.0,
+        act_threshold=_finite_or_none(act_threshold) or 0.0,
+        earned_reason=earned_reason, drive_meta=drive_meta, spot=spot,
+        spot_source=spot_source)
+
+
+def record_confidence_refusal(conn: sqlite3.Connection, batch: ConfidenceRefusalBatch, *,
+                              config: dict,
+                              stats: ConfidenceRefusalStats | None = None) -> int:
+    """Write one cycle's confidence-refusal counterfactual row. Never raises. Returns 1 if
+    written, 0 otherwise.
+
+    Bounded the same two ways `record_rich_lifted` is, on its own separate keys and its own
+    separate daily count: `shadow_confidence_refusal_enabled` and
+    `shadow_confidence_refusal_max_rows_per_day`, read from `shadow_prediction` itself so the
+    ceiling survives a restart. Idempotent on `(cycle_at, occ_symbol)` under
+    `CONFIDENCE_REFUSAL_SIGNAL`, by the writer's own upsert. Written through
+    :func:`tbot.storage.shadow.record_shadow_candidate`, the same writer every other signal in
+    this module uses, so `resolve_due` grades it unchanged and `decision_features` flattens its
+    `drive_meta` into the real `shadow_decision_features` columns -- this row is not a second,
+    lesser record, it is the same shape every real candidate gets.
+    """
+    stats = stats if stats is not None else ConfidenceRefusalStats()
+    try:
+        if not bool(config.get(CONFIDENCE_REFUSAL_ENABLED_KEY, True)):
+            return 0
+        stats.cycles_staged += 1
+        ceiling = int(config.get(CONFIDENCE_REFUSAL_DAILY_CEILING_KEY,
+                                 CONFIDENCE_REFUSAL_DEFAULT_DAILY_CEILING))
+        if ceiling <= 0:
+            return 0
+        asof = market_date(batch.cycle_at)
+        is_update = shadow_db.has_prediction(
+            conn, cycle_at=batch.cycle_at, occ_symbol=batch.quote.occ_symbol,
+            signal=shadow_db.CONFIDENCE_REFUSAL_SIGNAL)
+        if not is_update:
+            used = shadow_db.count_signal_rows(conn, shadow_db.CONFIDENCE_REFUSAL_SIGNAL, asof)
+            if used is None:
+                raise RuntimeError("the day's confidence-refusal row count could not be read")
+            if used >= ceiling:
+                stats.rows_over_ceiling += 1
+                return 0
+        ok = shadow_db.record_shadow_candidate(
+            conn,
+            cycle_at=batch.cycle_at, market_date=asof, rank=1,
+            occ_symbol=batch.quote.occ_symbol,
+            **shadow_db.candidate_columns(batch.quote, asof),
+            entry_price=batch.limit_price,
+            spot=batch.spot, spot_source=batch.spot_source,
+            signal=shadow_db.CONFIDENCE_REFUSAL_SIGNAL,
+            confidence=batch.confidence, hold_hours=hold_hours(config),
+            # Never confusable with a candidate a risk rule refused: it was refused one stage
+            # earlier, by the proposer's own calibrated confidence.
+            risk_allowed=False, refusing_rule=shadow_db.CONFIDENCE_REFUSAL_RULE,
+            quantity=1, resolve_after=exit_instant(batch.cycle_at, config),
+            context={"act_threshold": batch.act_threshold, "earned_reason": batch.earned_reason},
+            features=decision_features({"drive": batch.drive_meta}, batch.quote))
+        if ok:
+            stats.cycles_written += 1
+            stats.rows_written += 1
+            stats.last_written_at = batch.cycle_at
+            return 1
+        stats.rows_collided += 1
+        return 0
+    except Exception as exc:
+        cause = f"{type(exc).__name__}: {exc}"
+        stats.failures += 1
+        stats.last_failure = cause[:200]
+        key = "confidence_refusal:" + type(exc).__name__
+        if key not in _logged_causes:
+            _logged_causes.add(key)
+            log.warning("shadow loop: the confidence-refusal recorder failed (%s); the cycle "
+                        "is unaffected and this cause is not logged again at this level", cause,
+                        exc_info=True)
+        else:
+            log.debug("shadow loop: the confidence-refusal recorder failed again: %s", cause)
+        return 0
+
+
+# =========================================================================
 # The arms (LEARN-RICH-SHADOW 2): what the cost gate and the spread rule hide
 # =========================================================================
 #
@@ -597,7 +946,7 @@ def build_arm_batch(result, *, limits: dict, vols, band: float, quantity: int,
                     fire_move: float | None, spot: float | None,
                     spot_source: str | None, confidence: float | None,
                     drive_occ: str | None) -> ArmBatch:
-    """Turn :func:`tbot.compute.opening_drive.arm_picks`'s result into one batch. Pure.
+    """Turn :func:`tbot.shadow_learning.compute.opening_drive.arm_picks`'s result into one batch. Pure.
 
     ``limits`` maps an OCC symbol to the ``EntryLimit`` the drive's own pricing returned for it
     (basis and shift travel with the row: a modelled limit is never quoted as a recorded one).
@@ -779,6 +1128,9 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
     the book has recorded nothing past the window its exit could be in and for
     at most :data:`LATE_BOOK_GRACE_S`. Deferred is a third answer and it is
     reported as one -- it is neither resolved nor unknown.
+
+    Grades ``shadow_prediction`` and ``long_term_prediction`` alike (SEGREGATION Group E,
+    11 Nov 2026); each verdict is written back to the table its row was read from.
     """
     from tbot.storage.option_book import load_option_book
 
@@ -853,7 +1205,7 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
             shadow_db.resolve_prediction(
                 conn, pred.id, exit_at=exit_at, exit_price=None,
                 exit_source=None, pnl_dollars=None, pnl_pct=None,
-                resolution="UNKNOWN")
+                resolution="UNKNOWN", table=pred.table)
             unknown += 1
             resolved += 1
             continue
@@ -866,7 +1218,7 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
         shadow_db.resolve_prediction(
             conn, pred.id, exit_at=exit_at, exit_price=exit_price,
             exit_source=exit_source, pnl_dollars=pnl_dollars,
-            pnl_pct=pnl_pct, resolution=resolution)
+            pnl_pct=pnl_pct, resolution=resolution, table=pred.table)
         resolved += 1
         if resolution == "WIN":
             wins += 1

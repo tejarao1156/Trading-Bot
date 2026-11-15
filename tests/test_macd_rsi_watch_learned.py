@@ -17,12 +17,12 @@ import random
 import pytest
 from macd_rsi_watch_support import PREV, FakeQuotes, et, full_session
 
-from tbot.compute import macd_rsi as real_core
-from tbot.compute import macd_rsi_watch as mw
 from tbot.compute.indicators import rsi
 from tbot.data.bars import Bar
 from tbot.data.watch_bars import RequestGate
-from tbot.research.macd_rsi_watcher import MacdRsiWatcher
+from tbot.shadow_learning.compute import macd_rsi as real_core
+from tbot.shadow_learning.compute import macd_rsi_watch as mw
+from tbot.shadow_learning.research.macd_rsi_watcher import MacdRsiWatcher
 from tbot.storage.watch_log import WatchLog
 
 DAY = dt.date(2026, 10, 19)

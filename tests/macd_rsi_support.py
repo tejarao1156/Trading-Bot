@@ -21,9 +21,9 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from tbot.compute.indicators import macd, rsi
-from tbot.compute.macd_rsi import adx
 from tbot.data.bars import Bar
 from tbot.market_calendar import ET, session_for
+from tbot.shadow_learning.compute.macd_rsi import adx
 
 WARM_SESSIONS = (dt.date(2026, 10, 13), dt.date(2026, 10, 14), dt.date(2026, 10, 15))
 SIGNAL_DAY = dt.date(2026, 10, 16)

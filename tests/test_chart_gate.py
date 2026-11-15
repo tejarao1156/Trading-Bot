@@ -39,15 +39,6 @@ import pytest
 import tbot
 import tbot.app as app_mod
 from tbot.app import build
-from tbot.compute import opening_drive as od
-from tbot.compute.opening_drive import (
-    CHART_GATE_KEY,
-    CHART_REFIRE_GAP_KEY,
-    ChartInput,
-    OpeningDriveLog,
-    chart_agreement,
-    read_drive,
-)
 from tbot.compute.regime import MIN_BARS, read_regime
 from tbot.config import (
     CHART_GATE_PINNED,
@@ -60,6 +51,15 @@ from tbot.config import (
 )
 from tbot.data.bars import Bar, BarSeries
 from tbot.market_calendar import ET, session_for
+from tbot.shadow_learning.compute import opening_drive as od
+from tbot.shadow_learning.compute.opening_drive import (
+    CHART_GATE_KEY,
+    CHART_REFIRE_GAP_KEY,
+    ChartInput,
+    OpeningDriveLog,
+    chart_agreement,
+    read_drive,
+)
 from tbot.storage import config_sync
 from tbot.storage.config_sync import apply_overlay, remedy_for
 from tbot.storage.config_table import BOUNDS, validate_overlay
@@ -617,13 +617,13 @@ def test_the_new_keys_are_read_by_one_module_only():
     chart-agrees key: the desk is not a chart-gated path and its gap is not shortened."""
     # `web/api.py` only DESCRIBES the effective mode on the Switches page (it calls the drive's
     # own `chart_gate_mode`); it makes no decision.
-    allowed = {"config.py", "storage/config_table.py", "compute/opening_drive.py", "app.py",
+    allowed = {"config.py", "storage/config_table.py", "shadow_learning/compute/opening_drive.py", "app.py",
                "web/api.py"}
     for key in KEYS:
         found = sorted(str(p.relative_to(SRC)) for p in SRC.rglob("*.py")
                        if f'"{key}"' in p.read_text())
         assert set(found) <= allowed, (key, found)
-        assert "compute/opening_drive.py" in found or "config.py" in found
+        assert "shadow_learning/compute/opening_drive.py" in found or "config.py" in found
     text = (SRC / "app.py").read_text()
     assert 'config.get("signal_desk_refire_min_gap_min"' in text
     assert 'config.get("drive_refire_min_gap_min", 30.0)' not in text

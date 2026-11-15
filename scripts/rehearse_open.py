@@ -85,7 +85,6 @@ from rehearsal.rehearse_config import live_config  # noqa: E402
 
 from tbot.app import _BarStage, _make_proposer, _register_sources  # noqa: E402
 from tbot.broker.simulator import SimulatedBroker  # noqa: E402
-from tbot.compute.opening_drive import OpeningDriveLog, book_captured_at  # noqa: E402
 from tbot.config import DEFAULTS  # noqa: E402
 from tbot.data.bars import BarSeries  # noqa: E402
 from tbot.data.webull_bars import WebullBarBook  # noqa: E402
@@ -96,6 +95,10 @@ from tbot.ops.health import CapabilityLadder, SourceRegistry, Status  # noqa: E4
 from tbot.risk.drawdown import DrawdownHalt  # noqa: E402
 from tbot.risk.exits import ExitRules  # noqa: E402
 from tbot.risk.losing_streak import ConsecutiveLossHalt  # noqa: E402
+from tbot.shadow_learning.compute.opening_drive import (  # noqa: E402
+    OpeningDriveLog,
+    book_captured_at,
+)
 from tbot.storage.trades import load_fills, rebuild_portfolio  # noqa: E402
 from tbot.web.api import DashboardState, VenueStatus  # noqa: E402
 

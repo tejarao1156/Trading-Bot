@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from tbot.research import entry_arms as ea
+from tbot.shadow_learning.research import entry_arms as ea
 from tbot.storage.roundtrips import RoundTrip
 from tests._entry_arms_support import CALL, DAY, OPEN_PX, S, full_day, write_book
 from tests._entry_arms_support import at as _at
@@ -655,7 +655,7 @@ def test_the_timing_arms_are_actually_called_by_something():
                  "read_real_drive_trades", "detect_fires", "price_arm", "write_atomically"):
         assert name in reachable, f"nothing on the path from main() reaches {name}"
     # inside the module, the summary the script prints reaches every rule it claims to reuse
-    inner = _calls(ast.parse((_SCRIPT.parents[1] / "src" / "tbot" / "research"
+    inner = _calls(ast.parse((_SCRIPT.parents[1] / "src" / "tbot" / "shadow_learning" / "research"
                               / "entry_arms.py").read_text()))
     seen: set[str] = set()
     todo = ["build_timing_summary", "decide_timing"]
