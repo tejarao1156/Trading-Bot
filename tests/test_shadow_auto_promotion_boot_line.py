@@ -35,6 +35,7 @@ def test_the_on_and_off_lines_say_different_things():
 
     logger = logging.getLogger("tbot")
     handler = _OnHandler()
+    old_level = logger.level
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
     try:
@@ -42,7 +43,6 @@ def test_the_on_and_off_lines_say_different_things():
     finally:
         logger.removeHandler(handler)
     on_text = "\n".join(on_records)
-    assert "ON." in on_text, on_text
 
     off_config = {**built_in, "shadow_auto_promotion_enabled": False}
     off_records: list[str] = []
@@ -57,7 +57,9 @@ def test_the_on_and_off_lines_say_different_things():
         app_module._report_shadow_auto_promotion(off_config, built_in, {}, {})
     finally:
         logger.removeHandler(handler2)
+        logger.setLevel(old_level)
     off_text = "\n".join(off_records)
+    assert "ON." in on_text, on_text
     assert "OFF." in off_text, off_text
     assert "auto-applied" in off_text, off_text
 
@@ -75,12 +77,14 @@ def test_the_boot_line_reports_a_settings_row_source():
 
     logger = logging.getLogger("tbot")
     handler = _Handler()
+    old_level = logger.level
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
     try:
         app_module._report_shadow_auto_promotion(config, built_in, rows, {})
     finally:
         logger.removeHandler(handler)
+        logger.setLevel(old_level)
     text = "\n".join(records)
     assert "settings row" in text, text
     assert "shadow_auto_promotion_enabled=False" in text, text

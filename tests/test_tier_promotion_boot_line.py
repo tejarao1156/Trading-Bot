@@ -39,12 +39,14 @@ def test_the_boot_line_reports_a_settings_row_source():
 
     logger = logging.getLogger("tbot")
     handler = _Handler()
+    old_level = logger.level
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
     try:
         app_module._report_tier_promotion(config, built_in, rows, {})
     finally:
         logger.removeHandler(handler)
+        logger.setLevel(old_level)
     text = "\n".join(caplog_records)
     assert "settings row" in text, text
     assert "opening_drive='paper'" in text, text
