@@ -164,6 +164,9 @@ TUNABLE_BOUNDS_MIRROR: Mapping[str, tuple[float, float]] = MappingProxyType({
     "long_term_stop_fraction": (0.10, 0.50),
     "long_term_take_profit_fraction": (0.05, 0.30),
     "long_term_target_dte": (14.0, 90.0),
+    "signal_desk_mean_reversion_rsi_low": (10.0, 45.0),
+    "signal_desk_mean_reversion_rsi_high": (55.0, 90.0),
+    "signal_desk_macd_cross_floor": (0.0, 0.70),
 })
 
 RELATED_SETTINGS_MIRROR: Mapping[str, tuple[str, ...]] = MappingProxyType({

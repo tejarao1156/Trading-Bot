@@ -36,7 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from tbot.config import load_config
 from tbot.llm.budget import LlmSettings
 from tbot.llm.jev_store import read_report
-from tbot.llm.shadow import STORE_FILENAME, Shadow, load_key
+from tbot.llm.shadow import STORE_FILENAME, Shadow, configure_sidecar_logging, load_key
 from tbot.storage.postgres import load_dotenv
 
 EXIT_UNASKED = 70
@@ -70,6 +70,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode.add_argument("--once", action="store_true", help="run one pass and print it")
     mode.add_argument("--report", action="store_true", help="print the record; writes nothing")
     args = parser.parse_args(argv)
+
+    # CONSOLE-RELIABILITY (13 Nov 2026): hoisted ahead of the `--report` branch, which
+    # returns early and does its own separate `load_config()` call -- every mode gets
+    # the same logging setup, not just `--serve`/`--once`. Off by default
+    # (`log_rotation_dir` defaults to "" in `tbot.config`), same safe posture as the
+    # main bot's own `configure_logging`.
+    load_dotenv()
+    log_rotation_dir = load_config().get("log_rotation_dir") or None
+    configure_sidecar_logging(
+        log_path=Path(log_rotation_dir) / "llm_sidecar.out.log" if log_rotation_dir else None)
 
     if args.report:
         cfg = load_config()

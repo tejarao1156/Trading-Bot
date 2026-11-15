@@ -223,11 +223,13 @@ def momentum(view: MarketView) -> ConfidenceReading | None:
                                reasons=[*reading.reasons, path.why])
 
 
-def mean_reversion(view: MarketView) -> ConfidenceReading | None:
+def mean_reversion(view: MarketView, *, rsi_low: float = 30.0,
+                   rsi_high: float = 70.0) -> ConfidenceReading | None:
     """The textbook playbook: buy oversold, sell overbought.
 
-    RSI at or below 30 reads up; at or above 70 reads down. This is deliberately
-    the **opposite** of what :func:`momentum` expresses, and deliberately the
+    RSI at or below ``rsi_low`` (30 by default) reads up; at or above
+    ``rsi_high`` (70 by default) reads down. This is deliberately the
+    **opposite** of what :func:`momentum` expresses, and deliberately the
     opposite of what this repository measured: buying oversold came back at a
     40.0% up-rate over 140 five-minute observations against a 50.2% base.
 
@@ -237,6 +239,16 @@ def mean_reversion(view: MarketView) -> ConfidenceReading | None:
     bar study says it should, the inverted book beside it is the one that
     profits, and either way the run produces a graded answer rather than a
     remembered one.
+
+    CONSOLE-RELIABILITY (13 Nov 2026): ``rsi_low``/``rsi_high`` default to
+    exactly the two numbers this function used to hard-code, so every existing
+    caller (`tests/test_strategy_lab.py`'s own direct calls, every real-desk
+    dispatch through `reading_for` before this) keeps its exact prior behavior
+    unless it explicitly asks for something else. The real, live-tunable values
+    now flow in through `reading_for`'s own dispatch (see that function's
+    docstring), never read from config here directly -- this stays a pure
+    function of its arguments, the same discipline every other signal in this
+    module already holds to.
     """
     chart = view.chart
     if chart is None or not getattr(chart, "is_known", False):
@@ -244,9 +256,9 @@ def mean_reversion(view: MarketView) -> ConfidenceReading | None:
     r = getattr(chart, "rsi", None)
     if r is None:
         return None
-    if r <= 30.0:
+    if r <= rsi_low:
         direction = "up"
-    elif r >= 70.0:
+    elif r >= rsi_high:
         direction = "down"
     else:
         return None
@@ -269,7 +281,7 @@ def mean_reversion(view: MarketView) -> ConfidenceReading | None:
                    carried_by="chart")
 
 
-def macd_cross(view: MarketView) -> ConfidenceReading | None:
+def macd_cross(view: MarketView, *, floor: float = _FLOOR) -> ConfidenceReading | None:
     """A fresh MACD histogram crossover, in the direction of the cross.
 
     `Regime.just_crossed` is the bar the sign changed on, so this fires on the
@@ -282,6 +294,12 @@ def macd_cross(view: MarketView) -> ConfidenceReading | None:
     136 five-minute observations and 48.1% over 160 hourly, against bases of
     48.7% and 50.9%. Both are below their base, which is an argument for the
     mirror rather than for the rule, and the mirror is running beside it.
+
+    CONSOLE-RELIABILITY (13 Nov 2026): ``floor`` defaults to the module-level
+    ``_FLOOR`` this function used to read directly -- every existing caller
+    keeps its exact prior behavior unless it explicitly overrides this. See
+    :func:`mean_reversion`'s own docstring for why this stays a pure function
+    of its arguments, not a config reader.
     """
     chart = view.chart
     if chart is None or not getattr(chart, "is_known", False):
@@ -297,7 +315,7 @@ def macd_cross(view: MarketView) -> ConfidenceReading | None:
     # weaker claim than an extended RSI, and the measurement agrees: 42.6% over
     # 136 five-minute observations against a 48.7% base.
     hist = abs(float(getattr(chart, "macd_histogram", 0.0) or 0.0))
-    strength = min(0.75, _FLOOR + min(1.0, hist) * 0.55)
+    strength = min(0.75, floor + min(1.0, hist) * 0.55)
     # The MACD histogram is the chart: labelled so, for the reason recorded in
     # `mean_reversion` -- unlabelled, it took `explain`'s "news" default and
     # the chart cap never saw it.
@@ -513,7 +531,10 @@ reached through :func:`reading_for`'s own fallback, never through the desk.
 
 
 def reading_for(view: MarketView, signal: str, *, invert: bool = False,
-                chart_cap: float = 1.0, side: str | None = None
+                chart_cap: float = 1.0, side: str | None = None,
+                mean_reversion_rsi_low: float = 30.0,
+                mean_reversion_rsi_high: float = 70.0,
+                macd_cross_floor: float = _FLOOR,
                 ) -> ConfidenceReading | None:
     """One book's full conviction for this cycle, mirrored if it is a mirror.
 
@@ -526,6 +547,14 @@ def reading_for(view: MarketView, signal: str, *, invert: bool = False,
     Passing it for any other signal is a caller error and raises, rather than
     being ignored -- a silently dropped argument is how a book ends up running
     a configuration it does not describe.
+
+    CONSOLE-RELIABILITY (13 Nov 2026): ``mean_reversion_rsi_low``/
+    ``mean_reversion_rsi_high``/``macd_cross_floor`` default to exactly the
+    values those two functions themselves default to -- unused by every other
+    signal, and unused by `mean_reversion`/`macd_cross` themselves unless this
+    caller explicitly wants a tuned value. The live desk's own call site
+    (`signal_desk.py`) reads the real config value and passes it here; every
+    other caller (Strategy Lab, every existing test) is unaffected.
     """
     try:
         fn = SIGNALS[signal]
@@ -551,6 +580,10 @@ def reading_for(view: MarketView, signal: str, *, invert: bool = False,
                          f"cannot be imposed on it")
     elif signal == "conviction":
         reading = fn(view, chart_cap=chart_cap)
+    elif signal == "mean_reversion":
+        reading = fn(view, rsi_low=mean_reversion_rsi_low, rsi_high=mean_reversion_rsi_high)
+    elif signal == "macd_cross":
+        reading = fn(view, floor=macd_cross_floor)
     else:
         reading = fn(view)
     return invert_reading(reading) if invert else reading

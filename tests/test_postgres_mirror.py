@@ -91,9 +91,11 @@ def test_the_real_schema_translates_without_leftovers():
     # from the same change, has a composite primary key and adds no BIGSERIAL. And
     # `long_term_prediction` (SEGREGATION Group E, 11 Nov 2026), long_term's own copy of
     # shadow_prediction -- local disk only, never mirrored; its two siblings from the same
-    # change have composite primary keys and add no BIGSERIAL.
-    # Twenty-three in all.
-    assert out.count("BIGSERIAL") == 23
+    # change have composite primary keys and add no BIGSERIAL. And `long_term_proposal_resolution`
+    # (LLM-CONSOLE, 13 Nov 2026), the record of every Apply/Reject click on a long_term council
+    # proposal -- local disk only, never mirrored, but its own CREATE TABLE still translates too.
+    # Twenty-four in all.
+    assert out.count("BIGSERIAL") == 24
     assert "PRAGMA" not in out and "AUTOINCREMENT" not in out
     assert not [ln for ln in out.splitlines()
                 if " REAL " in ln or ln.rstrip().endswith(" REAL")]

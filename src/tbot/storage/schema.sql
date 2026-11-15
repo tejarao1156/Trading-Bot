@@ -1461,7 +1461,8 @@ CREATE TABLE IF NOT EXISTS manual_close_request (
     applied_price  REAL,                 -- the real fill/postmortem price, when a matching record
                                           -- was found; NULL (never invented) when it was not
     fill_id        TEXT,                 -- the order/fill this request resolved against, when known
-    source         TEXT NOT NULL         -- 'cli' | 'test'; never a user name (outbound identity rule)
+    source         TEXT NOT NULL         -- 'cli' | 'test' | 'dashboard'; never a user name (outbound
+                                          -- identity rule) -- LLM-CONSOLE Feature 7b, 14 Nov 2026
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_manual_close_pending_symbol
     ON manual_close_request(occ_symbol) WHERE status = 'pending';
@@ -1674,6 +1675,25 @@ CREATE TABLE IF NOT EXISTS strategy_parameter_auto_promotion (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_strategy_parameter_auto_promotion_value
     ON strategy_parameter_auto_promotion(strategy, key, new_value);
+
+-- The human-approved Apply/Reject record for long_term's own parameter-tuner proposals
+-- (LLM-CONSOLE Feature 7, 14 Nov 2026, tbot.learning.long_term_proposal_resolution). Mirrors
+-- strategy_parameter_auto_promotion's own shape exactly, append-only and unique on the exact
+-- value resolved (never on (strategy, key) alone), so a NEW proposal for the same key -- a
+-- different proposed_value -- gets its own fresh resolution, never blocked by an old one's
+-- history. strategy is always 'long_term' today, by construction (the endpoint has no other
+-- caller), kept as a real column rather than hard-coded so a reader never has to assume it.
+CREATE TABLE IF NOT EXISTS long_term_proposal_resolution (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    strategy        TEXT NOT NULL,
+    key             TEXT NOT NULL,
+    proposed_value  REAL NOT NULL,
+    outcome         TEXT NOT NULL,             -- 'applied' | 'dismissed'
+    resolved_at     TEXT NOT NULL,             -- UTC ISO-8601: the operator's own click
+    recorded_at     TEXT NOT NULL              -- UTC ISO-8601: when this row was written
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_long_term_proposal_resolution_value
+    ON long_term_proposal_resolution(strategy, key, proposed_value);
 
 -- Shadow evidence of the real give-back rung on long_term's real lots (LONG-TERM-GIVEBACK-
 -- SHADOW, 10 Nov 2026, see tbot.paper_trading.learning.long_term_giveback_shadow). long_term's own exit

@@ -74,6 +74,7 @@ from tbot.config import (
     PROPOSER_TIER_MODES,
     QUICK_PROFIT_RANGES,
     RICH_BAND_RANGES,
+    SIGNAL_DESK_RANGES,
 )
 from tbot.config import DEFAULTS as BUILT_IN
 from tbot.storage.db import declare_cycle_seconds
@@ -120,7 +121,9 @@ NEVER_SHARED: frozenset[str] = frozenset({
     # meant one process's temporary directory was served back to another as
     # policy, so a second run wrote into the first one's database. Caught by a
     # test that had two runs share a table.
-    "data_dir", "sqlite_path", "parquet_dir",
+    # `log_rotation_dir` (CONSOLE-RELIABILITY, 13 Nov 2026) is the same category:
+    # a machine's own log directory, never a row a shared table should carry.
+    "data_dir", "sqlite_path", "parquet_dir", "log_rotation_dir",
     # Credentials. They belong in .env at mode 600, never in a table that
     # anyone with read access to the project's database can select from.
     "supabase_url", "supabase_db_url", "supabase_service_key",
@@ -511,6 +514,11 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "macd_rsi_take_profit_dollars": MACD_RSI_RANGES["macd_rsi_take_profit_dollars"],
     "macd_rsi_min_dte": MACD_RSI_RANGES["macd_rsi_min_dte"],
     "macd_rsi_max_fires_per_day": (1, 15),
+    # signal_desk's own tunable signals (LLM-CONSOLE, 13 Nov 2026): declared ONCE in
+    # `config.SIGNAL_DESK_RANGES` and read by both doors, the same pattern as MACD-RSI above.
+    "signal_desk_mean_reversion_rsi_low": SIGNAL_DESK_RANGES["signal_desk_mean_reversion_rsi_low"],
+    "signal_desk_mean_reversion_rsi_high": SIGNAL_DESK_RANGES["signal_desk_mean_reversion_rsi_high"],
+    "signal_desk_macd_cross_floor": SIGNAL_DESK_RANGES["signal_desk_macd_cross_floor"],
     # LONG-TERM (27 Oct 2026): the operator's long-term strategy on paper. Every numeric dial is
     # declared ONCE in `config.LONG_TERM_RANGES` and read by both doors (and by
     # `paper_trading.compute.long_term._RANGES`, which a test holds equal). The fire count is a whole number,

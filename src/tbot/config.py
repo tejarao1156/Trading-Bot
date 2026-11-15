@@ -1667,6 +1667,15 @@ DEFAULTS: dict[str, Any] = {
     # its own and is moot there. Not a measured edge; longer-dated contracts cost more premium
     # for the same delta, so fewer clear the cost gate and the budget, which is the trade made.
     "macd_rsi_min_dte": 5,
+    # --- signal_desk's own tunable thresholds (LLM-CONSOLE, 13 Nov 2026) ---
+    # mean_reversion's RSI band and macd_cross's strength floor are signal_desk-only
+    # numbers (lab_signals.py) -- nothing else reads them, unlike the shared Regime
+    # object momentum/negative_gamma/conviction depend on. Defaults match the
+    # hard-coded literals these two signals used before this config path existed, so
+    # shipping this key changes no live behaviour until the operator moves it.
+    "signal_desk_mean_reversion_rsi_low": 30.0,
+    "signal_desk_mean_reversion_rsi_high": 70.0,
+    "signal_desk_macd_cross_floor": 0.20,
     # --- the long-term strategy (LONG-TERM, 27 Oct 2026) --- docs/long-term.md.
     # The operator, 27 Oct 2026 (quoted in full in docs/long-term.md section 9): "looks like the
     # strategies which we're using is not working. Let's go for long-term strategy where you can
@@ -1884,6 +1893,13 @@ DEFAULTS: dict[str, Any] = {
     "sqlite_path": "",                  # derived from data_dir when empty
     "supabase_url": "",
     "parquet_dir": "",
+    # CONSOLE-RELIABILITY (13 Nov 2026): empty means off -- `configure_logging` adds no
+    # file-rotation handler, byte-for-byte today's existing behavior, exactly like
+    # `sqlite_path`/`parquet_dir` above use "" as their own "not set" sentinel. The
+    # operator sets this explicitly (e.g. to the repo's own `logs/` directory) to turn
+    # on bounded, in-process rotation for `logs/tbot.err.log` -- never on by itself,
+    # and never for a test that does not ask for it.
+    "log_rotation_dir": "",
     # --- the Databento spend ceiling (tbot.data.databento) ---
     # The grant is $125 and the instruction was to stop before reaching it, so
     # the default keeps $25 in hand. It is a *ceiling*, not a target: nothing
@@ -2805,6 +2821,19 @@ MACD_RSI_RANGES: dict[str, tuple[float, float]] = {
     "macd_rsi_take_profit_dollars": (20.0, 40.0),
     "macd_rsi_min_dte": (0.0, 30.0),
 }
+
+SIGNAL_DESK_RANGES: dict[str, tuple[float, float]] = {
+    "signal_desk_mean_reversion_rsi_low": (10.0, 45.0),
+    "signal_desk_mean_reversion_rsi_high": (55.0, 90.0),
+    "signal_desk_macd_cross_floor": (0.0, 0.70),
+}
+"""CONSOLE-RELIABILITY (13 Nov 2026): signal_desk's first 2 real tunable signals
+(`mean_reversion`, `macd_cross`) -- deliberately NOT `momentum`/`negative_gamma`/
+`conviction`, which either share code with other live strategies (a tunable override
+there would be a side-channel into their own behavior) or have no independent numeric
+lever at all. Same declare-once-read-by-both-doors pattern as :data:`MACD_RSI_RANGES`
+right above: `config_table.BOUNDS` (a shared settings row) and :data:`ENV_RANGES`
+(a `TBOT_*` line)."""
 """The closed range each MACD/RSI number may take, from ANY source (MACD-RSI, 18 Oct 2026).
 
 Declared once, here, and read by both doors exactly as :data:`CHART_GATE_RANGES` is:
@@ -3327,6 +3356,9 @@ ENV_RANGES.update(MACD_RSI_WATCH_RANGES)
 ENV_RANGES.update(LONG_TERM_RANGES)
 """LONG-TERM's nine dials bound a ``TBOT_*`` line exactly as they bound a settings row."""
 """The MACD/RSI watcher's numbers bound a ``TBOT_*`` line exactly as they bound a settings row."""
+
+ENV_RANGES.update(SIGNAL_DESK_RANGES)
+"""signal_desk's two tunable signals bound a ``TBOT_*`` line exactly as they bound a settings row."""
 
 
 def _in_range(env_name: str, key: str, value: Any) -> Any:

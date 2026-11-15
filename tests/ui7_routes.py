@@ -192,6 +192,14 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
     r["/api/drive_earn_back"] = {
         "available": True, "eligible": False, "trades": 0, "trading_days": 0,
         "win_rate": None, "avg_pnl_dollars": None, "override_active": False, "reasons": []}
+    # LLM-CONSOLE (13 Nov 2026): the per-strategy, per-day merge of the review/discussion
+    # boards and the tuning/promotion data above -- synthetic but shaped exactly as the real
+    # endpoint serves it. Nothing recorded yet in-session is the honest, current state.
+    r["/api/llm_console"] = {"available": True, "gate": None,
+                             "strategies": {name: {"days": [], "proposals": [],
+                                                   "demotion": None, "auto_promotions": []}
+                                           for name in ("opening_drive", "macd_rsi",
+                                                        "long_term", "signal_desk")}}
     # MC-1: the money-confidence banner's read (synthetic numbers, as_of a
     # moment ago so the banner is not drawn stale).
     r["/api/money_confidence"] = {

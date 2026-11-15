@@ -51,9 +51,11 @@ __all__ = [
 ]
 
 STATUSES = ("pending", "applied", "cancelled", "expired")
-SOURCES = ("cli", "test")
+SOURCES = ("cli", "test", "dashboard")
 """Where a row came from. Never a user name: CLAUDE.md's outbound-identity rule applies to
-anything that could leave this process, and local disk is not exempt from the discipline."""
+anything that could leave this process, and local disk is not exempt from the discipline.
+``"dashboard"`` (LLM-CONSOLE Feature 7b, 14 Nov 2026) is the dashboard's own Sell button --
+the SAME write this module already provided for ``"cli"``, never a second, divergent path."""
 
 _COLUMNS = (
     "occ_symbol", "requested_at", "reason", "status", "applied_at",

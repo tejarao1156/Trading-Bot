@@ -701,7 +701,17 @@ def test_every_endpoint_the_api_serves_has_a_reader_in_the_page():
         reads = namespaced_path(path) if path in API_NAMESPACE else path
         # The call site, not the file. A route named only in a comment is a
         # route nobody fetches, and that is what this used to accept.
-        if not any(url.startswith(reads) for url in asked):
+        if "{" in reads:
+            # A path PARAMETER (LLM-CONSOLE Feature 7, 14 Nov 2026: the first parameterized
+            # route this page has ever served) is filled in dynamically from page data, never
+            # fetched as a literal static URL -- `fetched_paths()`'s own regex stops capturing
+            # at the first template-literal `${`, so the real call site can only ever be
+            # proven up to the parameter, never past it. A real call site must still exist:
+            # this is a narrower check, never an exemption from having one.
+            found = any(url.startswith(reads.split("{", 1)[0]) for url in asked)
+        else:
+            found = any(url.startswith(reads) for url in asked)
+        if not found:
             orphans.append(path)
     assert served, "no /api routes were enumerated at all"
     assert not orphans, f"served and never fetched by the page: {orphans}"

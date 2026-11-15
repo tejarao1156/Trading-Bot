@@ -595,8 +595,14 @@ def test_the_capital_command_became_a_dashboard_route():
     from tbot.web.api import DashboardState, create_app
 
     app = create_app(DashboardState())
+    pinned_write_paths = {"/api/long_term/council_proposals/{key}/apply",
+                           "/api/long_term/council_proposals/{key}/dismiss",
+                           "/api/manual_close/{occ_symbol}/request"}
     for route in app.routes:
         methods = getattr(route, "methods", None) or set()
+        if route.path in pinned_write_paths:
+            assert methods - {"GET", "HEAD", "OPTIONS"} == {"POST"}, (route.path, methods)
+            continue
         assert methods <= {"GET", "HEAD"}, (route.path, methods)
     root = Path(__file__).resolve().parents[1] / "src" / "tbot" / "web"
     forbidden = ("tbot.capital", "from tbot import capital", "insert_capital_events",

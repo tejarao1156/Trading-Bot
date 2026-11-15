@@ -97,6 +97,7 @@ API_NAMESPACE: dict[str, str] = {
     "/api/event_study": DATA,
     "/api/llm_council": DATA,
     "/api/daily_review": DATA,
+    "/api/llm_console": DATA,
     "/api/switches": DATA,
     "/api/router": DATA,
     "/api/features": DATA,

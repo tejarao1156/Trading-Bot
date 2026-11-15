@@ -230,8 +230,8 @@ def page_needs(html: str) -> list[str]:
 
     if not script.strip():
         problems.append("no inline script found: the scan is looking at nothing")
-    if len(re.findall(r"\bfetch\(", script)) != 1:
-        problems.append("the page no longer has exactly one fetch() call")
+    if len(re.findall(r"\bfetch\(", script)) != 3:
+        problems.append("the page no longer has exactly three fetch() calls")
     for what in ("XMLHttpRequest", "WebSocket", "EventSource", "sendBeacon",
                  "new Worker", "new SharedWorker", "importScripts", "document.write",
                  "eval(", "new Function(", "import("):
@@ -266,7 +266,7 @@ def test_the_page_needs_nothing_the_policy_withholds():
     ('<button onclick="x()">go</button>', "inline handler onclick"),
     ('<a href="https://example.test/">out</a>', "leaves the document"),
     ('<form action="/x"></form>', "<form>"),
-    ('<script>fetch("https://example.test/leak");</script>', "exactly one fetch"),
+    ('<script>fetch("https://example.test/leak");</script>', "exactly three fetch"),
     ('<script>new WebSocket("wss://example.test");</script>', "WebSocket"),
     ('<script>el.innerHTML=`<img src="x" onerror="y()">`;</script>', "builds <img"),
     ('<script>el.innerHTML=`<span onclick="y()">`;</script>', "inline handler attribute"),

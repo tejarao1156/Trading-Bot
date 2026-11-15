@@ -331,7 +331,10 @@ def test_long_term_is_never_considered_even_with_a_proposed_row(ledger, tmp_path
 def test_shadow_strategies_is_every_tunable_strategy_except_long_term():
     expected = frozenset(tier_promotion.TUNABLE_KEYS) - {"long_term"}
     assert expected == sap.SHADOW_STRATEGIES
-    assert {"opening_drive", "macd_rsi"} == sap.SHADOW_STRATEGIES
+    # CONSOLE-RELIABILITY (13 Nov 2026): signal_desk joined TUNABLE_KEYS the same night, so
+    # this literal -- the actual concrete set, not just the derived `expected` above, so a
+    # bug in the derivation itself can't mark its own homework -- grows with it.
+    assert {"opening_drive", "macd_rsi", "signal_desk"} == sap.SHADOW_STRATEGIES
 
 
 # ----------------------------------------------------------- cross-strategy-read-key exclusion

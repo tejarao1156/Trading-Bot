@@ -62,6 +62,14 @@ PAGE_QUERIES = {
 NOT_NAMESPACED = {"/", "/openapi.json", "/api/docs", "/docs/oauth2-redirect", "/redoc",
                   "/static"}
 
+#: LLM-CONSOLE Features 7 and 7b (14 Nov 2026): this dashboard's first-ever POST routes, user-
+#: triggered actions rather than data the page reads on load -- never part of the GET-based
+#: old-path/namespaced-path aliasing this whole file guards (`_old_paths` already excludes
+#: non-GET routes for the same reason). Pinned by its own fetched prefix (the longest literal
+#: text `fetched_paths()` can ever capture from a dynamic template-literal URL), the same
+#: "pinned by name" convention every other set in this file already uses.
+ACTION_ROUTE_PREFIXES = {"/api/long_term/council_proposals/", "/api/manual_close/"}
+
 NAMESPACED = re.compile(r"^/api/(?:" + "|".join(BUCKETS) + r")/")
 
 
@@ -81,8 +89,16 @@ def _api_routes(app) -> dict[str, APIRoute]:
 
 
 def _old_paths(app) -> set[str]:
-    return {p for p in _api_routes(app)
-            if p.startswith("/api/") and not NAMESPACED.match(p)}
+    """Every un-namespaced data route this migration covers -- GET only, by design: the whole
+    old-path/namespaced-path aliasing scheme this file guards is specifically about the data
+    reads the page fetches on load, each readable identically at two paths
+    (``test_every_namespaced_route_is_the_same_handler_as_its_old_path`` asserts
+    ``methods == {"GET"}`` for every one of them). LLM-CONSOLE Feature 7 (14 Nov 2026) added
+    this dashboard's first-ever POST routes -- user-triggered actions, never fetched on page
+    load and never aliased at a second path -- so a non-GET route is excluded here rather
+    than forced into a bucket that was never meant for it."""
+    return {p for p, r in _api_routes(app).items()
+            if p.startswith("/api/") and not NAMESPACED.match(p) and "GET" in r.methods}
 
 
 # ------------------------------------------------------------------ classification
@@ -190,11 +206,12 @@ def test_a_namespaced_route_passes_its_query_parameters_through(app):
 # ------------------------------------------------------------------ the page
 def test_the_page_reads_every_route_at_its_namespaced_path_and_no_old_path(app):
     asked = {u.split("?", 1)[0] for u in fetched_paths()}
-    api_asked = {u for u in asked if u.startswith("/api/")}
+    api_asked = {u for u in asked if u.startswith("/api/")
+                and not any(u.startswith(p) for p in ACTION_ROUTE_PREFIXES)}
     old = sorted(u for u in api_asked if not NAMESPACED.match(u))
     assert not old, f"the page still reads an old path: {old}"
     served = set(_api_routes(app))
-    unserved = sorted(api_asked - served)
+    unserved = sorted(u for u in api_asked if u not in served)
     assert not unserved, f"the page reads a path the API does not serve: {unserved}"
     unread = sorted({namespaced_path(p) for p in API_NAMESPACE} - api_asked)
     assert not unread, f"a namespaced route the page never reads: {unread}"
@@ -202,7 +219,8 @@ def test_the_page_reads_every_route_at_its_namespaced_path_and_no_old_path(app):
 
 def test_every_url_the_page_fetches_is_answered_by_the_real_app(app):
     client = TestClient(app, raise_server_exceptions=False)
-    urls = sorted(u for u in fetched_paths() if u.startswith("/api/"))
+    urls = sorted(u for u in fetched_paths() if u.startswith("/api/")
+                  and not any(u.startswith(p) for p in ACTION_ROUTE_PREFIXES))
     assert len(urls) == len(API_NAMESPACE), urls
     for url in urls:
         response = client.get(url)

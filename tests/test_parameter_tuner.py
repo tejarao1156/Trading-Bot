@@ -13,6 +13,7 @@ import datetime as dt
 import pytest
 
 from tbot.learning import parameter_tuner as pt
+from tbot.learning import tier_promotion
 from tbot.market_calendar import ET
 from tbot.research.strategy import Verdict
 from tbot.storage.config_table import BOUNDS
@@ -22,6 +23,7 @@ from tbot.storage.shadow import (
     record_shadow_candidate,
     resolve_prediction,
 )
+from tbot.storage.signal_desk_features import record_signal_desk_decision_features
 
 BASE =dt.datetime(2026, 11, 2, 10, 0, tzinfo=ET)       # Monday 2 Nov 2026
 
@@ -74,13 +76,20 @@ def _independent_batch(conn, strategy, n, *, pnl=10.0, resolution="WIN"):
     held by a DIFFERENT signal is silently refused, the first strategy to claim it keeps
     it. So two different strategies' batches must never share a `(cycle_at, occ_symbol)`
     pair: each strategy gets its own, large, hash-derived day offset.
+
+    The literal `signal` tag written is `STRATEGY_TAGS[strategy]`'s own first tag, not the
+    bare `strategy` name -- identical for `opening_drive`/`macd_rsi`/`long_term` (each is its
+    own one-tag tuple) but different for `signal_desk`, whose own tags are its five
+    sub-signal names (`tier_promotion`'s "signal_desk is one indivisible unit"), never the
+    literal string "signal_desk" itself.
     """
     day_offset = abs(hash(strategy)) % 1000
     base = BASE + dt.timedelta(days=day_offset)
+    signal = tier_promotion.STRATEGY_TAGS[strategy][0]
     for i in range(n):
         at = base + dt.timedelta(hours=2 * i)
         _predict(conn, at=at, occ=f"TSLA2611{6 + i % 3:02d}C0{day_offset % 10}{i:02d}000",
-                signal=strategy, pnl=pnl, resolution=resolution)
+                signal=signal, pnl=pnl, resolution=resolution)
 
 
 # --------------------------------------------------------------------------- whitelist/bounds
@@ -467,6 +476,32 @@ def _predict_long_term(conn, *, at, occ, resolution, dte, pnl=10.0):
                        resolution=resolution, table="long_term_prediction")
 
 
+def _predict_signal_desk(conn, *, at, occ, signal, resolution, chart_rsi=None, pnl=10.0):
+    """Like `_predict_macd_rsi`, but for `signal_desk`'s own tags -- writes `chart_rsi` into
+    `signal_desk_decision_features`, NOT `shadow_decision_features` (a separate table, keyed
+    on `(cycle_at, signal_name)` rather than `(cycle_at, occ_symbol)` -- see that module's own
+    docstring for why)."""
+    due = at + dt.timedelta(hours=1.0)
+    record_shadow_candidate(
+        conn, cycle_at=at, market_date=at.astimezone(ET).date(), rank=1,
+        occ_symbol=occ, root="TSLA", right="C", strike=400.0,
+        expiry=dt.date(2026, 11, 20), dte=18, entry_price=1.20, bid=1.10,
+        ask=1.30, mid=1.20, delta=0.3, gamma=0.01, theta=-0.5, vega=0.1,
+        iv=0.5, spot=400.0, spot_source="t", signal=signal, confidence=0.55,
+        hold_hours=1.0, risk_allowed=True, refusing_rule=None, quantity=1,
+        resolve_after=due)
+    if chart_rsi is not None:
+        record_signal_desk_decision_features(
+            conn, cycle_at=at, market_date=at.astimezone(ET).date(),
+            rows=[{"signal_name": signal, "chart_rsi": chart_rsi}])
+    row = conn.execute(
+        "SELECT id FROM shadow_prediction WHERE cycle_at = ? AND occ_symbol = ?",
+        (at.astimezone(dt.UTC).isoformat(), occ)).fetchone()
+    resolve_prediction(conn, int(row["id"]), exit_at=due, exit_price=1.0,
+                       exit_source="book", pnl_dollars=pnl, pnl_pct=0.25,
+                       resolution=resolution)
+
+
 def _independent_graded(conn, strategy):
     rows = pt.strategy_outcomes_since_version(conn, strategy)
     return [r for r in rows if r.resolution in ("WIN", "LOSS")]
@@ -614,11 +649,100 @@ def test_long_term_target_dte_skips_a_win_with_no_readable_dte(ledger):
     assert n == 1
 
 
+def test_signal_desk_mean_reversion_rsi_low_target_is_the_median_rsi_among_wins(ledger):
+    """3 winning `mean_reversion` entries triggered by the LOW (oversold) band at RSI
+    20/30/40, a LOSS at RSI 25 that must be ignored, a winning HIGH-band entry at RSI 70
+    that must be excluded (not this key's side), and -- the case that is genuinely new here,
+    since `signal_desk` grades all 5 sub-signals as one unit (tier_promotion's own "signal_desk
+    is one indivisible unit") -- a winning `momentum` entry at RSI 15 that must be excluded too:
+    a different sub-signal's own reading says nothing about where `mean_reversion`'s threshold
+    belongs, even though its RSI value alone would otherwise pass the low-band filter."""
+    _predict_signal_desk(ledger, at=BASE, occ="TSLA261120C06001", signal="mean_reversion",
+                         resolution="WIN", chart_rsi=20.0)
+    _predict_signal_desk(ledger, at=BASE + dt.timedelta(hours=2), occ="TSLA261120C06002",
+                         signal="mean_reversion", resolution="WIN", chart_rsi=30.0)
+    _predict_signal_desk(ledger, at=BASE + dt.timedelta(hours=4), occ="TSLA261120C06003",
+                         signal="mean_reversion", resolution="WIN", chart_rsi=40.0)
+    _predict_signal_desk(ledger, at=BASE + dt.timedelta(hours=6), occ="TSLA261120C06004",
+                         signal="mean_reversion", resolution="LOSS", chart_rsi=25.0, pnl=-10.0)
+    _predict_signal_desk(ledger, at=BASE + dt.timedelta(hours=8), occ="TSLA261120C06005",
+                         signal="mean_reversion", resolution="WIN", chart_rsi=70.0)
+    _predict_signal_desk(ledger, at=BASE + dt.timedelta(hours=10), occ="TSLA261120C06009",
+                         signal="momentum", resolution="WIN", chart_rsi=15.0)
+    graded = _independent_graded(ledger, "signal_desk")
+    target, n = pt._signal_desk_mean_reversion_rsi_low_target(ledger, graded)
+    assert target == pytest.approx(30.0)
+    assert n == 3
+
+
+def test_signal_desk_mean_reversion_rsi_low_target_is_none_with_zero_wins(ledger):
+    _predict_signal_desk(ledger, at=BASE, occ="TSLA261120C06006", signal="mean_reversion",
+                         resolution="LOSS", chart_rsi=22.0, pnl=-10.0)
+    graded = _independent_graded(ledger, "signal_desk")
+    assert pt._signal_desk_mean_reversion_rsi_low_target(ledger, graded) is None
+
+
+def test_signal_desk_mean_reversion_rsi_low_target_skips_a_win_with_no_feature_row(ledger):
+    _predict_signal_desk(ledger, at=BASE, occ="TSLA261120C06007", signal="mean_reversion",
+                         resolution="WIN")   # no chart_rsi=
+    _predict_signal_desk(ledger, at=BASE + dt.timedelta(hours=2), occ="TSLA261120C06008",
+                         signal="mean_reversion", resolution="WIN", chart_rsi=35.0)
+    graded = _independent_graded(ledger, "signal_desk")
+    target, n = pt._signal_desk_mean_reversion_rsi_low_target(ledger, graded)
+    assert target == pytest.approx(35.0)
+    assert n == 1
+
+
+def test_signal_desk_mean_reversion_rsi_high_target_is_the_median_rsi_among_wins(ledger):
+    """The mirror: 3 winning HIGH-band `mean_reversion` entries at RSI 60/70/80, a LOSS at
+    RSI 65 ignored, a winning LOW-band entry at RSI 20 excluded, and a winning `macd_cross`
+    entry at RSI 85 excluded too -- a different sub-signal's reading, same reasoning as the
+    `momentum` case in the low-band test above."""
+    _predict_signal_desk(ledger, at=BASE, occ="TSLA261120P06101", signal="mean_reversion",
+                         resolution="WIN", chart_rsi=60.0)
+    _predict_signal_desk(ledger, at=BASE + dt.timedelta(hours=2), occ="TSLA261120P06102",
+                         signal="mean_reversion", resolution="WIN", chart_rsi=70.0)
+    _predict_signal_desk(ledger, at=BASE + dt.timedelta(hours=4), occ="TSLA261120P06103",
+                         signal="mean_reversion", resolution="WIN", chart_rsi=80.0)
+    _predict_signal_desk(ledger, at=BASE + dt.timedelta(hours=6), occ="TSLA261120P06104",
+                         signal="mean_reversion", resolution="LOSS", chart_rsi=65.0, pnl=-10.0)
+    _predict_signal_desk(ledger, at=BASE + dt.timedelta(hours=8), occ="TSLA261120P06105",
+                         signal="mean_reversion", resolution="WIN", chart_rsi=20.0)
+    _predict_signal_desk(ledger, at=BASE + dt.timedelta(hours=10), occ="TSLA261120P06109",
+                         signal="macd_cross", resolution="WIN", chart_rsi=85.0)
+    graded = _independent_graded(ledger, "signal_desk")
+    target, n = pt._signal_desk_mean_reversion_rsi_high_target(ledger, graded)
+    assert target == pytest.approx(70.0)
+    assert n == 3
+
+
+def test_signal_desk_mean_reversion_rsi_high_target_is_none_with_zero_wins(ledger):
+    _predict_signal_desk(ledger, at=BASE, occ="TSLA261120P06106", signal="mean_reversion",
+                         resolution="LOSS", chart_rsi=62.0, pnl=-10.0)
+    graded = _independent_graded(ledger, "signal_desk")
+    assert pt._signal_desk_mean_reversion_rsi_high_target(ledger, graded) is None
+
+
+def test_signal_desk_mean_reversion_rsi_high_target_skips_a_win_with_no_feature_row(ledger):
+    _predict_signal_desk(ledger, at=BASE, occ="TSLA261120P06107", signal="mean_reversion",
+                         resolution="WIN")   # no chart_rsi=
+    _predict_signal_desk(ledger, at=BASE + dt.timedelta(hours=2), occ="TSLA261120P06108",
+                         signal="mean_reversion", resolution="WIN", chart_rsi=75.0)
+    graded = _independent_graded(ledger, "signal_desk")
+    target, n = pt._signal_desk_mean_reversion_rsi_high_target(ledger, graded)
+    assert target == pytest.approx(75.0)
+    assert n == 1
+
+
 @pytest.mark.parametrize(("strategy", "key", "fn_name"), [
     ("macd_rsi", "macd_rsi_rsi_low", "_macd_rsi_rsi_low_target"),
     ("macd_rsi", "macd_rsi_rsi_high", "_macd_rsi_rsi_high_target"),
     ("macd_rsi", "macd_rsi_adx_flat", "_macd_rsi_adx_flat_target"),
     ("long_term", "long_term_target_dte", "_long_term_target_dte_target"),
+    ("signal_desk", "signal_desk_mean_reversion_rsi_low",
+     "_signal_desk_mean_reversion_rsi_low_target"),
+    ("signal_desk", "signal_desk_mean_reversion_rsi_high",
+     "_signal_desk_mean_reversion_rsi_high_target"),
 ])
 def test_each_newly_built_key_is_registered_for_real_through_propose_nudge(
         ledger, strategy, key, fn_name):
@@ -639,6 +763,12 @@ def test_each_newly_built_key_is_registered_for_real_through_propose_nudge(
             _predict_macd_rsi(ledger, at=BASE + dt.timedelta(hours=2 * i),
                               occ=f"TSLA261120C053{i:02d}", resolution="WIN",
                               mr_rsi=mr_rsi, mr_adx=mr_adx)
+    elif strategy == "signal_desk":
+        rsi = 20.0 if key == "signal_desk_mean_reversion_rsi_low" else 70.0
+        for i in range(pt.MIN_TRADES_TO_PROPOSE):
+            _predict_signal_desk(ledger, at=BASE + dt.timedelta(hours=2 * i),
+                                 occ=f"TSLA261120C055{i:02d}", signal="mean_reversion",
+                                 resolution="WIN", chart_rsi=rsi)
     else:
         for i in range(pt.MIN_TRADES_TO_PROPOSE):
             _predict_long_term(ledger, at=BASE + dt.timedelta(hours=2 * i),
@@ -651,10 +781,15 @@ def test_each_newly_built_key_is_registered_for_real_through_propose_nudge(
 
 def test_the_newly_built_and_the_still_unbuilt_keys_are_correct_at_import_time():
     """The real module-level registry (a fresh process, bypassing the per-test autouse
-    clear): the four keys built tonight must be registered, and the four keys reasoned
-    out of scope (structural-zero sample / a pre-registered statistical correction /
-    exit-side circularity -- see the module docstring) must NOT be, so nobody mistakes an
-    import-time no-op for a real method later."""
+    clear): the keys that have a real method must be registered, and the keys reasoned out
+    of scope (structural-zero sample / a pre-registered statistical correction / exit-side
+    circularity / no principled unit conversion from a raw feature to a strength floor --
+    see the module docstring) must NOT be, so nobody mistakes an import-time no-op for a
+    real method later. `signal_desk_mean_reversion_rsi_low`/`_high` (CONSOLE-RELIABILITY,
+    13 Nov 2026) join the built list the same night `signal_desk` itself got real tunable
+    keys; `signal_desk_macd_cross_floor` stays unbuilt -- a strength floor has no raw
+    feature in the same units to measure a target from, the identical problem this module's
+    docstring already states for `long_term_stop_fraction`/`long_term_take_profit_fraction`."""
     import subprocess
     import sys
 
@@ -662,10 +797,12 @@ def test_the_newly_built_and_the_still_unbuilt_keys_are_correct_at_import_time()
         [sys.executable, "-c",
          "import tbot.learning.parameter_tuner as pt; "
          "built = ['macd_rsi_rsi_low', 'macd_rsi_rsi_high', 'macd_rsi_adx_flat', "
-         "'long_term_target_dte']; "
+         "'long_term_target_dte', 'signal_desk_mean_reversion_rsi_low', "
+         "'signal_desk_mean_reversion_rsi_high']; "
          "print(all(k in pt._MEASURED_TARGET_FNS for k in built)); "
          "not_built = ['strategy_space_bound_z', 'strategy_space_min_fold_fraction', "
-         "'long_term_stop_fraction', 'long_term_take_profit_fraction']; "
+         "'long_term_stop_fraction', 'long_term_take_profit_fraction', "
+         "'signal_desk_macd_cross_floor']; "
          "print(all(k not in pt._MEASURED_TARGET_FNS for k in not_built))"],
         capture_output=True, text=True, check=True, timeout=30)
     assert out.stdout.splitlines() == ["True", "True"], out.stdout + out.stderr

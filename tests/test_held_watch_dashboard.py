@@ -232,8 +232,14 @@ def test_the_dashboard_grew_no_way_to_act_through_the_watch():
     paths = {getattr(r, "path", "") for r in app.routes}
     assert not [p for p in paths if "held" in p or p.rstrip("/").endswith("/watch")], (
         "the watch grew a route of its own")
+    pinned_write_paths = {"/api/long_term/council_proposals/{key}/apply",
+                           "/api/long_term/council_proposals/{key}/dismiss",
+                           "/api/manual_close/{occ_symbol}/request"}
     for route in app.routes:
         methods = getattr(route, "methods", set()) or set()
+        if route.path in pinned_write_paths:
+            assert methods & {"POST"} and not (methods & {"PUT", "PATCH", "DELETE"}), route.path
+            continue
         assert not (methods & {"POST", "PUT", "PATCH", "DELETE"}), route.path
     reading = _watch(state, age_s=1.0, marks={OCC: 1.30})
     with pytest.raises((AttributeError, TypeError)):

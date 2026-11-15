@@ -1,9 +1,13 @@
-"""OPERATOR-MANUAL-CLOSE: the READ-ONLY fields ``/api/positions`` and ``/api/trades`` serve.
+"""OPERATOR-MANUAL-CLOSE: the read-only fields ``/api/positions`` and ``/api/trades`` serve,
+and (LLM-CONSOLE Feature 7b, 14 Nov 2026) the real Sell button's own write path,
+``POST /api/manual_close/<occ_symbol>/request``.
 
-The dashboard stays read-only (CLAUDE.md section 7); these fields ride the existing GET
-endpoints, never a new one. ``tests/test_no_control_exists_anywhere_on_the_page.py`` (run
-unmodified) is the proof the page's HTML/JS did not gain a control; these tests are the proof
-the SERVER side of the new fields actually works.
+The dashboard stayed strictly read-only (CLAUDE.md section 7) until Feature 7's Apply/Reject
+button; Feature 7b is the second deliberate, narrow exception, reusing the SAME already-shipped
+``tbot.storage.manual_close.insert_request`` write path every CLI request already goes
+through, never a second, divergent one. ``tests/test_no_control_exists_anywhere_on_the_page.py``
+(run with its own widened, pinned exception) is the proof the page's HTML/JS gained exactly
+this one more control and nothing else; these tests are the proof the SERVER side works.
 """
 from __future__ import annotations
 
@@ -13,7 +17,7 @@ from fastapi.testclient import TestClient
 
 from tbot.market_calendar import ET
 from tbot.storage.db import connect, migrate
-from tbot.storage.manual_close import insert_request
+from tbot.storage.manual_close import insert_request, pending_by_symbol
 from tbot.storage.post_exit_trace import insert_sample
 from tbot.storage.trades import rebuild_portfolio, record_order
 from tbot.web.api import DashboardState, create_app
@@ -95,3 +99,71 @@ def test_a_trade_with_no_recorded_trace_serves_an_empty_list_not_a_missing_key(t
     client = TestClient(create_app(_state(conn)))
     body = client.get("/api/trades").json()
     assert body["trades"][0]["post_exit_trace"] == []
+
+
+# ------------------------------------------- Feature 7b: the real Sell button's write path
+def test_the_manual_close_request_route_is_post_only(tmp_path):
+    conn, _path = _client(tmp_path)
+    client = TestClient(create_app(_state(conn)))
+    assert client.get(f"/api/manual_close/{OCC}/request").status_code in (404, 405)
+
+
+def test_manual_close_request_refuses_with_no_ledger():
+    client = TestClient(create_app(DashboardState(conn=None)))
+    body = client.post(f"/api/manual_close/{OCC}/request").json()
+    assert body["available"] is False
+
+
+def test_manual_close_request_refuses_when_the_switch_is_off(tmp_path):
+    conn, path = _client(tmp_path)
+    conn.close()
+    add_open_position(path, occ=OCC)
+    conn = connect(path)
+    state = DashboardState(
+        config={"symbol": "TSLA", "capital": 1000.0, "dry_run": True,
+               "max_chain_staleness_s": 1200, "manual_close_enabled": False},
+        portfolio=rebuild_portfolio(conn, 1000.0), conn=conn)
+    client = TestClient(create_app(state))
+    body = client.post(f"/api/manual_close/{OCC}/request").json()
+    assert body["available"] is True
+    assert body["resolved"] is False
+    assert "manual_close_enabled is false" in body["note"]
+    assert pending_by_symbol(conn, strict=True) == {}
+
+
+def test_manual_close_request_refuses_a_symbol_that_is_not_open(tmp_path):
+    conn, _path = _client(tmp_path)
+    client = TestClient(create_app(_state(conn)))
+    body = client.post(f"/api/manual_close/{OCC}/request").json()
+    assert body["available"] is True
+    assert body["resolved"] is False
+    assert "is not a currently open position" in body["note"]
+
+
+def test_manual_close_request_records_a_real_pending_request(tmp_path):
+    conn, path = _client(tmp_path)
+    conn.close()
+    add_open_position(path, occ=OCC)
+    conn = connect(path)
+    client = TestClient(create_app(_state(conn)))
+    body = client.post(f"/api/manual_close/{OCC}/request").json()
+    assert body["available"] is True
+    assert body["resolved"] is True
+    assert body["occ_symbol"] == OCC
+    rows = pending_by_symbol(conn, strict=True)
+    assert OCC in rows
+    assert rows[OCC].source == "dashboard"
+
+
+def test_manual_close_request_is_idempotent_on_a_second_click(tmp_path):
+    conn, path = _client(tmp_path)
+    conn.close()
+    add_open_position(path, occ=OCC)
+    conn = connect(path)
+    client = TestClient(create_app(_state(conn)))
+    first = client.post(f"/api/manual_close/{OCC}/request").json()
+    assert first["resolved"] is True
+    second = client.post(f"/api/manual_close/{OCC}/request").json()
+    assert second["resolved"] is False
+    assert "already pending" in second["note"]
+    assert len(pending_by_symbol(conn, strict=True)) == 1

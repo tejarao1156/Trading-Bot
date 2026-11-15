@@ -107,8 +107,9 @@ def test_a_reserved_column_name_kept_shadow_arm_session_out_of_the_mirror(tmp_pa
     # (11 Nov 2026) added long_term_trend_shadow, 51 -> 52. SEGREGATION Group E (11 Nov 2026)
     # added long_term_prediction, long_term_decision_features and long_term_sizing_overlay,
     # 52 -> 55. SIGNAL-DESK-MAXIMAL-CAPTURE (13 Nov 2026) added
-    # signal_desk_decision_features, 55 -> 56.
-    assert len(declared) == 56, "the scan found a different number of tables than the schema has"
+    # signal_desk_decision_features, 55 -> 56. LLM-CONSOLE (13 Nov 2026) added
+    # long_term_proposal_resolution, 56 -> 57.
+    assert len(declared) == 57, "the scan found a different number of tables than the schema has"
     assert pg.refused == [], f"Postgres would refuse: {pg.refused}"
     assert "shadow_arm_session" in pg.created
     assert declared <= pg.created, f"never created in the mirror: {sorted(declared - pg.created)}"

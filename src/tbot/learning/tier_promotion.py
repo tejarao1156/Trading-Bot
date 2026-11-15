@@ -108,6 +108,8 @@ TUNABLE_KEYS: dict[str, tuple[str, ...]] = {
     "macd_rsi": ("macd_rsi_rsi_low", "macd_rsi_rsi_high", "macd_rsi_adx_flat"),
     "long_term": ("long_term_stop_fraction", "long_term_take_profit_fraction",
                   "long_term_target_dte"),
+    "signal_desk": ("signal_desk_mean_reversion_rsi_low", "signal_desk_mean_reversion_rsi_high",
+                     "signal_desk_macd_cross_floor"),
 }
 """Which single knob(s) each strategy may ever receive a parameter-tuner proposal for.
 
@@ -125,9 +127,18 @@ Never a key outside this list, and never a key in ``lab_gates.NEVER_LOOSENED``'s
 cost gate, the fill model, the fee schedule, R6, the sample floor, the kill switch) for ANY
 strategy, by construction: none of those keys appear here. Every key here already has an
 operator-reviewed bound in ``tbot.storage.config_table.BOUNDS`` -- checked by
-``test_every_tunable_key_has_a_bound``, not assumed. ``signal_desk`` is deliberately absent:
-its five sub-signals share one scoring loop with no code-level separation (this module's own
-docstring, finding #7), so there is no single knob a per-strategy nudge could attach to yet.
+``test_every_tunable_key_has_a_bound``, not assumed.
+
+``signal_desk``'s three keys (CONSOLE-RELIABILITY, 13 Nov 2026) are its first ever: three of its
+five sub-signals (``momentum``, ``negative_gamma``, ``conviction``) still have no independent
+knob of their own and stay out of this list for the reason this module's own docstring gives
+(finding #7) -- but ``mean_reversion``'s own RSI band and ``macd_cross``'s own strength floor
+are signal_desk-only numbers nothing else reads (unlike the shared ``Regime`` object
+``momentum``/``negative_gamma`` depend on), so a per-strategy nudge has a real, independent knob
+to attach to for these two. A proposal for any of the three is still graded against
+``signal_desk``'s one shared eligibility number (:data:`STRATEGY_TAGS`'s own "one indivisible
+unit" rule, above) -- these keys change what one of the five sub-signals computes, never which
+rows count toward the strategy's own promotion gate.
 """
 
 STRATEGY_OF_TUNABLE_KEY: dict[str, str] = {

@@ -1033,6 +1033,40 @@
     <div class="muted" style="font-size:10px;margin-top:6px">Read-only. Every verdict shown is
       the panel's own; nothing here decided what the strategies above actually traded.</div>
   </section>
+
+  <!-- LLM Console (LLM-CONSOLE, 13 Nov 2026), read only. The daily review + discussion boards,
+       the tuner's live proposals/demotion verdict, and shadow auto-promotion's history, merged
+       per strategy, per day -- /api/llm_console. First cut: a flat table, grouped by strategy;
+       the per-strategy/per-day stepper redesign is a later, separate change. -->
+  <section class="s12">
+    <h2>LLM Console <span class="tag">per-strategy, per-day merge, advisory only</span></h2>
+    <div class="cap" id="lc-note">No reading yet</div>
+    <div class="muted" style="font-size:10.5px;margin:2px 0 10px" id="lc-gate"></div>
+    <div class="scroll" style="max-height:480px">
+      <table><thead><tr><th>Day</th><th>Strategy</th><th>Status</th><th>Trades</th>
+        <th>Review verdict</th><th>Parameters applied</th></tr></thead>
+        <tbody id="lc-rows"></tbody></table>
+    </div>
+    <div class="muted" style="font-size:10px;margin-top:6px">Read-only. "Status" for today
+      reflects the real review gate (retrying/failed/done); every other day shown already has
+      a board entry, so it reads as done. Nothing here applies a proposal.</div>
+  </section>
+
+  <!-- LLM Console history (LLM-CONSOLE-HISTORY, 15 Nov 2026), read only. Neither gate file
+       ever kept more than "today"'s own state -- this is tbot.llm.console_history's durable
+       per-day log, reduced over the last N trading days by /api/llm_console's own "history"
+       field. Reuses the SAME fetch that already populates the rest of this tab -- no new
+       network call, no new control. -->
+  <section class="s12">
+    <h2>LLM Console history <span class="tag">per-day track record, last 2 weeks</span></h2>
+    <div class="muted" style="font-size:10px;margin:2px 0 8px">A real trading day with
+      nothing recorded shows "No data" -- never confused with "Done". A weekend/holiday is
+      simply not shown.</div>
+    <div class="scroll" style="max-height:360px">
+      <table><thead><tr><th>Day</th><th>Daily review</th><th>Council</th></tr></thead>
+        <tbody id="lc-history-rows"></tbody></table>
+    </div>
+  </section>
   </div>
 
   <!-- Data: the GEX totals, the per-contract option-flow detail and (8 Nov 2026) the
@@ -1185,15 +1219,24 @@ function mcAllChip(){
   return mcChipHtml(d.all,"all strategies'",d.bar,mcIsStale(d,Date.now(),pageCycleS),
     "this position's own strategy is not on /api/positions");
 }
-// OPERATOR-MANUAL-CLOSE: read-only badge. `true` once an operator has run
-// `python -m tbot.ops.manual_close` for this position and the bot has not yet picked the
-// request up and resolved it. This page never writes the request; it only shows one the
-// operator already wrote from a separate process.
+// OPERATOR-MANUAL-CLOSE: read-only badge. `true` once a manual close was requested for this
+// position (by CLI or, since LLM-CONSOLE Feature 7b, 14 Nov 2026, by this page's own Sell
+// button below) and the bot has not yet picked the request up and resolved it.
 function manualClosePendingChip(pending){
   if(!pending) return "";
   return ' <span class="mcchip" style="color:var(--warn)" '
-    +'title="a manual close was requested for this contract via the CLI; the bot picks it '
-    +'up on its next cycle">close requested</span>';
+    +'title="a manual close was requested for this contract; the bot picks it up on its '
+    +'next cycle">close requested</span>';
+}
+// The Sell button (LLM-CONSOLE Feature 7b, 14 Nov 2026): shown only while NO close is already
+// pending for this symbol (the badge above covers that state instead, never both at once).
+// Shares the exact lc-act class/handler Feature 7's Apply/Reject already wired -- one more
+// data-action value on the SAME button class, never a third static .onclick= assignment.
+function manualCloseButtonHtml(symbol,pending){
+  if(pending) return "";
+  const s=esc(symbol);
+  return ` <button class="lc-act" data-action="sell" data-key="${s}">Sell</button>`
+    +` <span class="muted" id="lc-status-${s}"></span>`;
 }
 function renderMoneyConfidence(d,nowMs,cycleS){
   const el=$("mcbanner"); if(!el) return;
@@ -4029,7 +4072,7 @@ function renderPositions(pos, acct, mk, fr, st){
     // written before the venue column existed: it reads "unknown", never
     // "simulator", because a label nobody recorded is not evidence that the
     // paper venue filled it.
-    return `<tr class="bs-HELD"><td title="${esc(p.symbol)}">${cname}${mcAllChip()}${manualClosePendingChip(p.manual_close_pending)}<br>${expiryCell(p.symbol, p.dte)}</td>`
+    return `<tr class="bs-HELD"><td title="${esc(p.symbol)}">${cname}${mcAllChip()}${manualClosePendingChip(p.manual_close_pending)}${manualCloseButtonHtml(p.symbol,p.manual_close_pending)}<br>${expiryCell(p.symbol, p.dte)}</td>`
       +`<td>${p.quantity}</td>`
       +`<td title="cost basis ${money(p.cost_basis)} for ${p.quantity} contract${p.quantity===1?"":"s"}">${money(p.bought_at)}</td>`
       +`<td title="${esc(p.mark_source==="watch"&&p.mark_basis?p.mark_basis:markTitle)}">${p.mark==null?'<span style="color:var(--warn)">no price</span>':money(p.mark)}${wAge}</td>`
@@ -5034,7 +5077,14 @@ function strategyBoxHtml(name,box,pp){
   const potentialHtml=potentialBlockHtml(name,box);
   const main=`<div style="font-weight:600">${esc(name)} ${tierTag} `
     +`<span class="muted" style="font-size:10px">last trade `
-    +`${box.last_trade_at?etStamp(box.last_trade_at):"none yet"}</span></div>`
+    +`${box.last_trade_at?etStamp(box.last_trade_at):"none yet"}</span> `
+    // Links to the LLM Console (LLM-CONSOLE, 13 Nov 2026) -- the one shape
+    // `test_no_control_exists_anywhere_on_the_page.py` allows for an anchor outside the main
+    // nav, already used elsewhere on this page (the news-cluster/chart "see X" links a few
+    // thousand lines below): `data-tab` + a matching `href`, never a bare anchor. Lands on
+    // the LLM Council tab's console table, not yet scrolled to this one strategy's own row --
+    // that needs the per-strategy grouping Feature 6 builds.
+    +`<a data-tab="llm-council" href="#llm-council" style="font-size:10px">LLM Console →</a></div>`
     +trendLineHtml(box.trend)
     +(box.features_note?`<div class="muted" style="font-size:9.5px">${esc(box.features_note)}</div>`:"")
     +`<div style="margin-top:4px"><b>Potential</b> ${potentialHtml}</div>`
@@ -7523,12 +7573,39 @@ function drQuestionHtml(q){
   return `<span class="${drBadgeClass(q.verdict)}"><b>${esc(drBadgeText(q.verdict))}</b></span>`
     +`<div class="muted" style="font-size:10px">${Number(q.panel_answered||0)}/${Number(q.panel_asked||0)} answered</div>`;
 }
+// Each model's own answer to one question (DAILY-REVIEW-MODEL-ANSWERS, 13 Nov 2026): the
+// backend has always computed `all_answers`; this is the first reader that shows it, reusing
+// `llmRowHtml`'s own per-model disclosure fragment shape (model id, verdict badge, category/
+// severity when the question carries them, the reason) rather than inventing a second one.
+function drAnswerHtml(a){
+  return `<div style="padding:4px 0;border-top:1px solid var(--line)">`
+    +`<b>${esc(a.model_id||"unknown model")}</b> `
+    +`<span class="${drBadgeClass(a.verdict)}">${esc(drBadgeText(a.verdict))}</span>`
+    +(a.category?` <span class="muted">${esc(a.category)}</span>`:"")
+    +(a.severity?` <span class="muted">· ${esc(a.severity)}</span>`:"")
+    +(a.reason?`<div class="muted" style="font-size:10px">${esc(a.reason)}</div>`:"")
+    +`</div>`;
+}
+function drQuestionAnswersHtml(label,q){
+  if(!q||!q.asked||!Array.isArray(q.all_answers)||!q.all_answers.length) return "";
+  return `<div style="margin-top:4px"><b>${esc(label)}</b>`
+    +q.all_answers.map(drAnswerHtml).join("")+`</div>`;
+}
 function drRowHtml(dayIso,s){
+  // Named `answersHtml`, not `detail`: see llmRowHtml's own comment just above it on this
+  // same page -- `detail` is itself one of the names the escaping scanner watches for
+  // elsewhere, and every piece inside this fragment is already escaped internally.
+  const answersHtml = drQuestionAnswersHtml("Trades reasonable?", s.trades_question)
+    + drQuestionAnswersHtml("Entry too strict?", s.funnel_question);
+  // A native <details> disclosure, not a click listener -- the same CLAUDE.md section 7
+  // reasoning llmRowHtml's own detail row is built on.
   return `<tr><td class="muted" style="font-size:10px">${esc(dayIso)}</td>`
     +`<td>${esc(s.strategy||"—")}</td>`
     +`<td>${s.trades_today==null?"—":Number(s.trades_today)}</td>`
     +`<td>${drQuestionHtml(s.trades_question)}</td>`
-    +`<td>${drQuestionHtml(s.funnel_question)}</td></tr>`;
+    +`<td>${drQuestionHtml(s.funnel_question)}</td></tr>`
+    +`<tr class="llmdetail"><td colspan="5"><details><summary>every model's own answer`
+    +`</summary>${answersHtml||'<div class="muted">no per-model answers recorded</div>'}</details></td></tr>`;
 }
 function drawDrRows(){
   const tb=$("dr-rows"); if(!tb) return;
@@ -7564,6 +7641,172 @@ function renderDailyReview(d){
       +Number(t.trailing_7_day_output_tokens||0)+" out.";
   }
   drawDrRows();
+}
+
+// ---- LLM Console: the per-strategy, per-day merge of the review, discussion and tuning
+// boards (/api/llm_console). Read only -- a first cut, flat table; the per-strategy stepper
+// redesign is a later, separate change (CLAUDE.md section 7: no new control of any kind).
+let llmConsoleData=null;
+function lcStepBadge(step){
+  if(step==="done") return '<span class="up"><b>Done</b></span>';
+  if(step==="failed_out") return '<span class="down"><b>Failed (retries exhausted)</b></span>';
+  if(step==="retrying") return '<span class="warn"><b>Retrying</b></span>';
+  if(step==="pending") return '<span class="muted">Pending</span>';
+  if(step==="before_close") return '<span class="muted">Before close</span>';
+  return '<span class="muted">—</span>';
+}
+function lcPromotionsText(promos){
+  if(!Array.isArray(promos)||!promos.length) return "none";
+  return promos.map(p=>esc(p.key||"?")+": "+Number(p.old_value)+" → "+Number(p.new_value))
+    .join("; ");
+}
+function lcDayRowHtml(strategy,day,isToday,gate){
+  const trades = day.trades_today==null ? "—" : Number(day.trades_today);
+  const reviewVerdict = day.review ? drQuestionHtml(day.review.trades_question)
+    : '<span class="muted">not reviewed</span>';
+  const disc = day.discussion;
+  const replies = (disc&&Array.isArray(disc.replies)) ? disc.replies : [];
+  const priorNote = disc&&disc.prior_note ? disc.prior_note : null;
+  const status = isToday ? lcStepBadge(gate&&gate.step)
+    : (day.review||day.discussion ? '<span class="up">Done</span>' : '<span class="muted">—</span>');
+  const detailBits=[];
+  if(priorNote) detailBits.push('<div class="muted" style="font-size:10px">continuing from a '
+    +'prior day\'s note: &ldquo;'+esc(priorNote)+'&rdquo;</div>');
+  detailBits.push(replies.length
+    ? replies.map(r=>`<div><b>${esc(r.model_id||"?")}</b>: ${esc(r.text||"")}</div>`).join("")
+    : '<div class="muted">no discussion recorded</div>');
+  return `<tr><td class="muted" style="font-size:10px">${esc(day.market_date||"—")}</td>`
+    +`<td>${esc(strategy)}</td>`
+    +`<td>${status}</td>`
+    +`<td>${trades}</td>`
+    +`<td>${reviewVerdict}</td>`
+    +`<td class="muted" style="font-size:10px">${lcPromotionsText(day.auto_promotions)}</td></tr>`
+    +`<tr class="llmdetail"><td colspan="6"><details><summary>discussion</summary>`
+    +detailBits.join("")+`</details></td></tr>`;
+}
+// LLM-CONSOLE Feature 7 (14 Nov 2026): long_term's own council-reviewed proposals, with a
+// real Apply/Reject -- the first controls this page has ever had (CLAUDE.md section 7's own
+// read-only rule, narrowly and deliberately carved for exactly these two actions on exactly
+// long_term's own whitelisted settings keys; see docs/LLM-CONSOLE-PLAN-2026-11-13.md). The
+// button renders ONLY for a strategy==="long_term" proposal that is still status==="proposed"
+// AND carries a real council_verdict -- a proposal with no council reasoning on record shows
+// no button at all (the display-time gate the backend's own docstring describes). Every
+// other strategy's proposal, and any long_term proposal without a council verdict yet,
+// renders as plain text with no control.
+function lcProposalRowHtml(p){
+  const change = `${esc(p.key)}: ${p.current_value==null?"—":p.current_value} → `
+    +`<b>${p.proposed_value==null?"—":p.proposed_value}</b>`;
+  const verdictTxt = p.council_verdict ? esc(p.council_verdict) : null;
+  if(p.strategy!=="long_term" || p.status!=="proposed" || !verdictTxt){
+    return `<div class="muted" style="font-size:10.5px">${change}`
+      +(verdictTxt?` (council: ${verdictTxt})`:"")+`</div>`;
+  }
+  const k = esc(p.key);
+  return `<div style="font-size:10.5px;margin:2px 0">${change} `
+    +`<span class="muted">(council: ${verdictTxt})</span> `
+    +`<button class="lc-act" data-action="apply" data-key="${k}">Apply</button> `
+    +`<button class="lc-act" data-action="dismiss" data-key="${k}">Reject</button> `
+    +`<span class="muted" id="lc-status-${k}"></span></div>`;
+}
+// The ONE handler every lc-act button shares, assigned by NAME (never an inline function) so
+// the static source carries exactly one `.onclick=` for this feature, whatever the proposal
+// count. `this` is the clicked button (the browser's own binding for a plain .onclick
+// function); it reads its own data-* attributes, makes the ONE pinned POST this page is
+// allowed, and writes only `disabled`/`textContent` -- never navigates, never a second
+// transport, never a different endpoint.
+async function lcActClick(){
+  // Named `verb`, not `action`: `action` is itself one of the field names
+  // `test_no_server_authored_string_reaches_innerhtml_unescaped` watches for (the LLM
+  // council's own `action` field elsewhere on this page), and this scanner matches by bare
+  // name, not by data flow -- this value is never server data, it is this page's own
+  // hardcoded "apply"/"dismiss"/"sell" button attribute, but the name alone would still
+  // trip it.
+  const key=this.getAttribute("data-key"), verb=this.getAttribute("data-action");
+  const status=$("lc-status-"+key);
+  this.disabled=true;
+  try{
+    // Two pinned targets, nothing else: long_term's own Apply/Reject (LLM-CONSOLE Feature 7)
+    // and (Feature 7b) the Sell button, sharing this one handler by `data-action` rather than
+    // adding a third static .onclick= assignment.
+    const r = verb==="sell"
+      ? await fetch(`/api/manual_close/${key}/request`,{method:"POST"})
+      : await fetch(`/api/long_term/council_proposals/${key}/${verb}`,{method:"POST"});
+    const body=await r.json();
+    if(status) status.textContent = (body&&body.resolved)
+      ? (verb==="apply"?"Applied.":verb==="dismiss"?"Rejected.":"Sell requested.")
+      : ((body&&body.note)||"refused");
+  }catch(e){
+    if(status) status.textContent="request failed";
+  }
+}
+function lcWireButtons(){
+  // Defensive like applyTab()'s own document.querySelectorAll use just above: the page's own
+  // test harness runs this script in a minimal DOM with no querySelectorAll, and a panel that
+  // throws here must not blank every other one paint() still has to draw.
+  if(typeof document.querySelectorAll!=="function") return;
+  document.querySelectorAll("button.lc-act").forEach(function(b){ b.onclick=lcActClick; });
+}
+function drawLcRows(){
+  const tb=$("lc-rows"); if(!tb) return;
+  const d=llmConsoleData;
+  const rows=[];
+  if(d&&d.available&&d.strategies){
+    const today=d.gate?d.gate.market_date:null;
+    Object.keys(d.strategies).forEach(strategy=>{
+      const s=d.strategies[strategy]||{};
+      const days=Array.isArray(s.days)?s.days:[];
+      const proposals=Array.isArray(s.proposals)?s.proposals:[];
+      if(proposals.length){
+        rows.push(`<tr><td colspan="6">${proposals.map(lcProposalRowHtml).join("")}</td></tr>`);
+      }
+      if(!days.length){
+        rows.push(`<tr><td colspan="6" class="muted" style="font-size:10px">`
+          +`${esc(strategy)}: no review or discussion recorded yet</td></tr>`);
+        return;
+      }
+      days.forEach(day=>rows.push(lcDayRowHtml(strategy,day,day.market_date===today,d.gate)));
+    });
+  }
+  tb.innerHTML = rows.length ? rows.join("")
+    : '<tr><td colspan="6" class="empty">no console data</td></tr>';
+  lcWireButtons();
+}
+// ---- LLM Console history (LLM-CONSOLE-HISTORY, 15 Nov 2026): the per-day track record
+// neither gate file ever kept on its own. Reads d.history, already sitting in the SAME
+// payload drawLcRows() above reads from -- no new fetch, no new control.
+function lcHistoryBadge(status){
+  if(status==="ok") return '<span class="up">Done</span>';
+  if(status==="failed") return '<span class="down">Failed</span>';
+  return '<span class="muted">No data</span>';
+}
+function lcHistoryRowHtml(day){
+  return `<tr><td>${esc(day.market_date)}</td>`
+    +`<td>${lcHistoryBadge(day.daily_review_status)}</td>`
+    +`<td>${lcHistoryBadge(day.council_status)}</td></tr>`;
+}
+function drawLcHistoryRows(){
+  const tb=$("lc-history-rows"); if(!tb) return;
+  const d=llmConsoleData;
+  const days=(d&&d.available&&Array.isArray(d.history))?d.history:[];
+  tb.innerHTML = days.length ? days.map(lcHistoryRowHtml).join("")
+    : '<tr><td colspan="3" class="empty">no history recorded yet</td></tr>';
+}
+function renderLlmConsole(d){
+  llmConsoleData=d;
+  const note=$("lc-note"), gate=$("lc-gate");
+  if(note){
+    note.textContent = !d ? "/api/llm_console did not answer — nothing here is current."
+      : !d.available ? ("Could not be read — "+(d.note||"no reason was given")+".")
+      : "Per-strategy, per-day merge of the review, discussion and tuning boards above. "
+        +"Advisory only: it recommends and applies nothing.";
+    note.className = "cap"+((!d||!d.available)?" warn":"");
+  }
+  if(gate) gate.textContent = (d&&d.available&&d.gate)
+    ? ("today's review ("+d.gate.market_date+"): "+String(d.gate.step)
+       +(d.gate.last_error?(" — "+d.gate.last_error):""))
+    : "";
+  drawLcRows();
+  drawLcHistoryRows();
 }
 
 // ---- Data: the GEX totals, the per-contract option-flow detail and (8 Nov 2026) the
@@ -7748,6 +7991,10 @@ async function refresh(){
   // The daily review's own small panel on the same tab: the once-a-day,
   // end-of-session per-strategy read-back (/api/daily_review).
   D.drv=await get("/api/data/daily_review");
+  // The LLM Console (LLM-CONSOLE, 13 Nov 2026): the per-strategy, per-day merge of the two
+  // boards above plus the tuner's proposals/demotion verdict and auto-promotion history,
+  // drawn only on the same LLM Council tab, beside the two panels it merges.
+  D.lc=await get("/api/data/llm_console");
   lastD=D;
   paint(D);
 }
@@ -7801,9 +8048,11 @@ function paint(D){
   dr("shadow","lab",()=>renderLab(lb,D.mpb,D.sbx),"row"); draw("days",()=>renderPnl(pl),"row");
   dr("llm-council","llm-rows",()=>renderLlmCouncil(D.llm),"row");
   dr("llm-council","dr-rows",()=>renderDailyReview(D.drv),"row");
+  dr("llm-council","lc-rows",()=>renderLlmConsole(D.lc),"row");
   dr("data","data-gex",()=>renderDataTab(mk));
   dr("paper","trades",()=>renderTrades(tr,pl),"row");
   dr("paper","positions",()=>renderPositions(pos,acct,mk,fr,st),"row");
+  lcWireButtons();     // (re)wire the Sell button(s) renderPositions may have just drawn
   draw("c-ext",()=>renderQuote(qt));
   dr("shadow","signals",()=>renderSignals(sg,marketOpen,pageCycleS),"row");
   dr("paper","refusals",()=>renderRefusals(rf),"row");

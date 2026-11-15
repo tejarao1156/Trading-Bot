@@ -62,6 +62,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import logging.handlers
 import os
 import threading
 from collections.abc import Callable, Mapping
@@ -72,6 +73,7 @@ from typing import TYPE_CHECKING
 from tbot.agents.schemas import YesNo
 from tbot.compute.timeto import market_date as market_date_of
 from tbot.llm import (
+    console_history,
     council_client,
     council_paid_models,
     council_paid_spend,
@@ -180,6 +182,7 @@ __all__ = [
     "PassReport",
     "Shadow",
     "SidecarLock",
+    "configure_sidecar_logging",
     "load_key",
 ]
 
@@ -258,6 +261,9 @@ to mirror) does not exist anywhere in this worktree at the time this was written
 -- a parallel build's module, landing by a separate merge -- so there was nothing
 of its own to read; this is this module's equivalent, built on an atomic-write
 helper this package already has and already tests."""
+MAX_COUNCIL_ATTEMPTS = 3
+"""CONSOLE-RELIABILITY (13 Nov 2026): mirrors :data:`MAX_DAILY_REVIEW_ATTEMPTS` exactly,
+for the same shared-quota reason -- see that constant's own docstring."""
 COUNCIL_SIZE = 4
 """The panel size: the top this many usable free models by the catalogue's own
 measured ranking (``tbot.llm.router.FreeFirstRouter.candidates``), fewer if fewer
@@ -305,6 +311,55 @@ reconciliation have settled before the review reads them --
 read whatever the ledger holds at the instant the review runs, and that table
 is still being written for a minute or more after the bell. A plain literal
 minutes value, not a bare number inline at the call site."""
+
+MAX_DAILY_REVIEW_ATTEMPTS = 3
+"""CONSOLE-RELIABILITY (13 Nov 2026): ``_ask_daily_review`` retries a failed day up to
+this many real attempts before giving up for that day. Bounded, not unlimited, for the
+same reason retries were refused outright before this fix: the free-tier model-call
+quota this feature's own panel calls into (``requests_per_day``, ``router.py``) is
+shared with the parameter council and Jev's own per-trade advisory panel -- an
+unbounded retry loop on a persistent failure could starve either of them for the rest
+of the day. 3 is deliberately small: enough to ride out one transient blip (a brief
+disk-full moment, a flaky model endpoint) without approaching a budget meant to last an
+entire session."""
+
+SIDECAR_DEFAULT_LOG_MAX_BYTES = 100_000_000
+"""CONSOLE-RELIABILITY (13 Nov 2026): mirrors ``tbot.app.DEFAULT_LOG_MAX_BYTES`` exactly
+-- deliberately duplicated rather than imported, matching this package's own existing
+precedent of never cross-importing the main app module into the LLM layer (the sidecar
+is explicitly a separate process throughout this plan)."""
+SIDECAR_DEFAULT_LOG_BACKUP_COUNT = 20
+"""Mirrors ``tbot.app.DEFAULT_LOG_BACKUP_COUNT`` exactly, same reason."""
+
+
+def configure_sidecar_logging(level: int = logging.INFO, *, log_path: Path | None = None,
+                              max_bytes: int = SIDECAR_DEFAULT_LOG_MAX_BYTES,
+                              backup_count: int = SIDECAR_DEFAULT_LOG_BACKUP_COUNT) -> None:
+    """The sidecar's own equivalent of ``tbot.app.configure_logging`` -- same ET
+    timestamp stamping, same optional bounded ``RotatingFileHandler`` added ALONGSIDE
+    the console handler, never in place of it. ``scripts/llm_shadow.py`` had zero
+    logging configuration at all before this: any ``INFO``/``DEBUG`` call ``Shadow``'s
+    own ``log = logging.getLogger(__name__)`` made while running ``--serve`` fell
+    through to Python's ``logging.lastResort`` (``WARNING``+ only) and was silently
+    dropped -- confirmed live: the sidecar's own log file stopped advancing after a
+    disk-full incident and never recovered, even once disk space was freed, because
+    nothing was configured to try writing again.
+
+    ``log_path=None`` (the default) adds no file handler, matching
+    ``tbot.app.configure_logging``'s own safe-by-default behavior.
+    """
+    logging.basicConfig(
+        level=level, format="%(asctime)s ET %(levelname)-7s %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S", force=True)
+    logging.Formatter.converter = lambda *_: dt.datetime.now(ET).timetuple()
+    if log_path is not None:
+        Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(
+            log_path, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8")
+        handler.setLevel(level)
+        handler.setFormatter(logging.Formatter(
+            fmt="%(asctime)s ET %(levelname)-7s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+        logging.getLogger().addHandler(handler)
 
 
 def load_key(environ: Mapping[str, str] | None = None) -> tuple[str, str]:
@@ -386,6 +441,62 @@ def _write_council_state(path: Path, day: dt.date) -> None:
     write_atomic(path, json.dumps({"schema": 1, "last_nightly_run_date": day.isoformat()}) + "\n")
 
 
+@dataclass(frozen=True, slots=True)
+class CouncilOutcome:
+    """CONSOLE-RELIABILITY (13 Nov 2026): mirrors :class:`tbot.llm.daily_review_board.
+    ReviewOutcome` exactly, for ``_ask_council``'s own gate. See that class's own
+    docstring for the field meanings and the old-schema backward-compatibility rule."""
+
+    date: dt.date
+    status: str
+    attempts: int
+    last_error: str | None
+
+
+def _read_council_outcome(path: Path) -> CouncilOutcome | None:
+    """Mirrors :func:`tbot.llm.daily_review_board.read_review_outcome` exactly, for the
+    council's own state file (``last_nightly_run_date``, not ``last_review_date``)."""
+    try:
+        text = path.read_text()
+    except OSError:
+        return None
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    raw = doc.get("last_nightly_run_date")
+    if not isinstance(raw, str):
+        return None
+    try:
+        day = dt.date.fromisoformat(raw)
+    except ValueError:
+        return None
+    status = doc.get("status")
+    if status is None:
+        return CouncilOutcome(date=day, status="ok", attempts=1, last_error=None)
+    if status not in ("ok", "failed"):
+        return None
+    attempts = doc.get("attempts")
+    if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 1:
+        return None
+    last_error = doc.get("last_error")
+    if last_error is not None and not isinstance(last_error, str):
+        return None
+    return CouncilOutcome(date=day, status=status, attempts=attempts, last_error=last_error)
+
+
+def _write_council_outcome(path: Path, day: dt.date, *, status: str, attempts: int,
+                           last_error: str | None) -> None:
+    """Mirrors :func:`tbot.llm.daily_review_board.write_review_outcome` exactly."""
+    if status not in ("ok", "failed"):
+        raise ValueError(f"status must be 'ok' or 'failed', got {status!r}")
+    doc = {"schema": 2, "last_nightly_run_date": day.isoformat(), "status": status,
+           "attempts": int(attempts), "last_error": last_error}
+    write_atomic(path, json.dumps(doc) + "\n")
+
+
 class SidecarLock:
     """``flock`` on ``llm.lock``: one sidecar at a time, and the gate's owner proof.
 
@@ -420,6 +531,16 @@ class SidecarLock:
             finally:
                 os.close(self._fd)
                 self._fd = None
+
+
+class NoDailyReviewCredential(Exception):
+    """QUIET-NIGHT-FIX (15 Nov 2026): no egress tonight -- a real failure to retry,
+    never a silent success."""
+
+
+class NoUsableDailyReviewPanel(Exception):
+    """QUIET-NIGHT-FIX (15 Nov 2026): the free candidate pool itself was empty before
+    a single model was asked -- a real failure to retry, never a silent success."""
 
 
 # --------------------------------------------------------------------- the pass
@@ -1049,18 +1170,43 @@ class Shadow:
         Never applies or acts on a reply (CLAUDE.md section 3): the only thing
         this leaves behind is the council's own board
         (:mod:`tbot.llm.param_council_board`), read by nothing on the trading
-        path. Never raises: a failure is recorded on ``report`` and the day is
-        marked done regardless, exactly like a successful run -- one real
-        attempt a day, not a retry loop that could burn the whole free-tier
-        allowance on a persistent failure.
+        path.
+
+        CONSOLE-RELIABILITY (13 Nov 2026): a failure is recorded on ``report`` AND
+        persisted, by name, to this module's own council gate state -- never silent.
+        Confirmed live: before this fix, ``llm_council_board.json`` had never once been
+        created on this host, because every day's one real attempt had failed silently,
+        forever, with no retry and no visible trace of why. Up to
+        :data:`MAX_COUNCIL_ATTEMPTS` real attempts are made the same day before giving
+        up, mirroring :meth:`_ask_daily_review`'s own fix exactly, for the same
+        shared-quota reason: nothing has been asked of a model yet when this decides to
+        retry (a pre-call-only retry), never re-running a loop that already asked some
+        questions this attempt.
+
+        WEEKEND-GATE (14 Nov 2026): the "once a trading day" claim above was, until this
+        fix, only ever enforced by the calendar date changing -- there was no
+        :func:`tbot.market_calendar.session_for` check at all, unlike
+        :meth:`_ask_daily_review`'s own. Confirmed live: ``council_nightly.json``
+        advanced into a real Saturday on this host while every sibling nightly gate
+        (daily_review, the parameter tuner, shadow_auto_promotion, drive_earn_back)
+        correctly stopped at Friday. A pending proposal reviewed on a non-trading day
+        would have made a real, metered call to the paid panel
+        (:mod:`tbot.llm.council_paid_models`) for nothing to discuss.
         """
         try:
             day = market_date_of(now)
         except Exception:
             return
         state_path = self.data_dir / COUNCIL_STATE_FILENAME
-        if _read_council_state(state_path) == day:
-            return                              # not due yet; the common case
+        outcome = _read_council_outcome(state_path)
+        today_outcome = outcome if outcome is not None and outcome.date == day else None
+        if today_outcome is not None and (
+                today_outcome.status == "ok"
+                or today_outcome.attempts >= MAX_COUNCIL_ATTEMPTS):
+            return                              # done for today, or out of retries
+        session = session_for(day)
+        if session is None:
+            return                              # not a trading day; nothing to review
         if self.client is None or not self.key:
             return                              # no credential tonight; try again next pass
         gate = self.client.gate
@@ -1069,14 +1215,22 @@ class Shadow:
             report.errors.append(f"council: {admission.refusal}")
             return                               # try again later this same day
         ticket = admission.ticket
+        attempts = (today_outcome.attempts + 1) if today_outcome is not None else 1
         try:
             self._run_council(report, now, day)
         except Exception as exc:
             report.errors.append(f"council failed: {type(exc).__name__}")
             log.error("the council pass failed", exc_info=True)
+            status, last_error = "failed", type(exc).__name__
+        else:
+            status, last_error = "ok", None
         finally:
             gate.settle(ticket, SettleInfo(Disposition.RELEASED))
-            _write_council_state(state_path, day)
+        _write_council_outcome(state_path, day, status=status, attempts=attempts,
+                               last_error=last_error)
+        console_history.record_outcome(
+            self.data_dir / console_history.FILENAME, day,
+            field="council_status", status=status, now=now)
 
     def _council_configured_models(self, env_name: str) -> tuple[str, ...]:
         """The operator's own ordered model-id list for ``env_name``, or ``()`` when
@@ -1306,16 +1460,29 @@ class Shadow:
 
         Never applies or acts on a reply: the only thing this leaves behind is
         :mod:`tbot.llm.daily_review_board`'s own board, read by nothing on the
-        trading path. Never raises: a failure is recorded on ``report`` and the
-        day is marked done regardless, exactly like :meth:`_ask_council`.
+        trading path.
+
+        CONSOLE-RELIABILITY (13 Nov 2026): a failure is recorded on ``report`` AND
+        persisted, by name, to :mod:`tbot.llm.daily_review_board`'s own gate state --
+        never silent. Up to :data:`MAX_DAILY_REVIEW_ATTEMPTS` real attempts are made
+        the same day before giving up; this is a pre-call-only retry (nothing has been
+        asked of a model yet when this decides to try again), matching the free-tier
+        quota concern CLAUDE.md section 3's own council entries already name -- a day
+        that failed PARTWAY through a strategy loop (one or more strategies already
+        asked) is not retried from scratch by this gate; that is intentionally a
+        separate, later fix (per-item resume), not this one.
         """
         try:
             day = market_date_of(now)
         except Exception:
             return
         state_path = self.data_dir / daily_review_board.STATE_FILENAME
-        if daily_review_board.read_review_state(state_path) == day:
-            return                              # not due yet; the common case
+        outcome = daily_review_board.read_review_outcome(state_path)
+        today_outcome = outcome if outcome is not None and outcome.date == day else None
+        if today_outcome is not None and (
+                today_outcome.status == "ok"
+                or today_outcome.attempts >= MAX_DAILY_REVIEW_ATTEMPTS):
+            return                              # done for today, or out of retries
         session = session_for(day)
         if session is None:
             return                              # not a trading day; nothing to review
@@ -1329,30 +1496,54 @@ class Shadow:
             report.errors.append(f"daily_review: {admission.refusal}")
             return                               # try again later this same day
         ticket = admission.ticket
+        attempts = (today_outcome.attempts + 1) if today_outcome is not None else 1
         try:
             self._run_daily_review(report, now, day)
         except Exception as exc:
             report.errors.append(f"daily review failed: {type(exc).__name__}")
             log.error("the daily review pass failed", exc_info=True)
+            status, last_error = "failed", type(exc).__name__
+        else:
+            status, last_error = "ok", None
         finally:
             gate.settle(ticket, SettleInfo(Disposition.RELEASED))
-            daily_review_board.write_review_state(state_path, day)
+        daily_review_board.write_review_outcome(
+            state_path, day, status=status, attempts=attempts, last_error=last_error)
+        console_history.record_outcome(
+            self.data_dir / console_history.FILENAME, day,
+            field="daily_review_status", status=status, now=now)
 
     def _run_daily_review(self, report: PassReport, now: dt.datetime, day: dt.date) -> None:
+        """
+        QUIET-NIGHT-FIX (15 Nov 2026): the two early exits below used to ``return``
+        rather than raise, so a night with no credential or no usable free model was
+        recorded by ``_ask_daily_review``'s own wrapper as a full "ok" -- confirmed
+        live: the gate claimed success through 2026-11-13 while the board had not
+        recorded a day since 2026-11-09. Each now raises its own named exception
+        instead, so the existing retry/failure-visibility machinery applies to these
+        two paths exactly as it already does to every other failure in this function.
+        """
         if self._council_egress is None:
             report.errors.append("daily_review: no egress (no credential)")
-            return
+            raise NoDailyReviewCredential("no egress (no credential)")
         self.catalog.refresh(now)
         router = FreeFirstRouter(ledger=self._council_quota_ledger(),
                                  models=list(self.catalog.models))
         panel = router.candidates(now)[:REVIEW_PANEL_SIZE]
         if not panel:
             report.errors.append("daily_review: no usable free model tonight")
-            return
+            raise NoUsableDailyReviewPanel("no usable free model tonight")
         door = ReviewInputsDoor(self.ledger.path)
         chain = door.chain_health(day)
-        move_bucket = chain.move_bucket if isinstance(chain, ChainHealthNote) else "unknown"
-        gex_regime = chain.gex_regime if isinstance(chain, ChainHealthNote) else "unknown"
+        # CONSOLE-RELIABILITY (13 Nov 2026): an all-day chain-data outage (e.g. the
+        # option-chain snapshot never clearing its own coverage floor) must read as its
+        # own distinct state, never silently folded into the same "unknown" a genuinely
+        # boring, uneventful market day would also produce -- a model told "unknown"
+        # cannot tell "nothing happened" apart from "the data feed was down."
+        move_bucket = chain.move_bucket if isinstance(chain, ChainHealthNote) \
+            else "data_unavailable"
+        gex_regime = chain.gex_regime if isinstance(chain, ChainHealthNote) \
+            else "data_unavailable"
         # The open discussion's own real-number inputs (COUNCIL-DISCUSSION, 9 Nov 2026):
         # one GEX series and one market-detail summary for the whole day, shared by
         # every strategy's own prompt below -- not per-strategy, the same way `chain`
@@ -1365,160 +1556,175 @@ class Shadow:
         rows: list[dict] = []
         discussion_rows: list[dict] = []
         total_in = total_out = total_calls = 0
-        for strategy in ("opening_drive", "macd_rsi", "long_term"):
-            trades = trades_today_for(strategy, self.data_dir, day)
-            if trades >= UNREADABLE_FIRES:
-                report.errors.append(f"daily_review: {strategy} fire log unreadable")
-                continue                         # unknown is not zero; try again tomorrow
-            questions = questions_for(trades)
-            trades_verdict: str | None = None
-            trades_panel_asked = 0
-            trades_all: list[tuple[str, str, str, str, str]] = []
-            funnel_verdict: str | None = None
-            funnel_panel_asked = 0
-            funnel_all: list[tuple[str, str, str]] = []
-            # DAILY-REVIEW-CONFIDENCE-COUNT (10 Nov 2026): the checks this strategy's own
-            # confidence gate refused, read APART from the funnel (which grades only the
-            # strategy's own tag) and said under its own label in both prompts below. `None`
-            # for a strategy with no such count, and for an unreadable one (unknown is not
-            # zero, so nothing is said rather than a guessed number).
-            refused_note = door.confidence_refusals(day, strategy)
-            refused_by_confidence = refused_note if isinstance(refused_note, int) else None
+        for strategy in ("opening_drive", "macd_rsi", "long_term", "signal_desk"):
+            # CONSOLE-RELIABILITY (13 Nov 2026): one strategy's own failure (a bad
+            # fire-log read, a lookup that does not yet know every live strategy) must
+            # never cost every OTHER strategy's already-obtained answers for today --
+            # the same resilience CLAUDE.md section 6 already requires elsewhere ('a
+            # cycle never raises; a failing stage is recorded and the loop continues'),
+            # applied here to the whole per-strategy block, not just the one escape
+            # hatch `trades >= UNREADABLE_FIRES` already had on its own.
+            try:
+                trades = trades_today_for(strategy, self.data_dir, day,
+                                          ledger_path=self.ledger.path)
+                if trades >= UNREADABLE_FIRES:
+                    report.errors.append(f"daily_review: {strategy} fire log unreadable")
+                    continue                         # unknown is not zero; try again tomorrow
+                questions = questions_for(trades)
+                trades_verdict: str | None = None
+                trades_panel_asked = 0
+                trades_all: list[tuple[str, str, str, str, str]] = []
+                funnel_verdict: str | None = None
+                funnel_panel_asked = 0
+                funnel_all: list[tuple[str, str, str]] = []
+                # DAILY-REVIEW-CONFIDENCE-COUNT (10 Nov 2026): the checks this strategy's own
+                # confidence gate refused, read APART from the funnel (which grades only the
+                # strategy's own tag) and said under its own label in both prompts below. `None`
+                # for a strategy with no such count, and for an unreadable one (unknown is not
+                # zero, so nothing is said rather than a guessed number).
+                refused_note = door.confidence_refusals(day, strategy)
+                refused_by_confidence = refused_note if isinstance(refused_note, int) else None
 
-            if ReviewQuestion.TRADES_REASONABLE in questions:
-                prompt = build_trades_prompt(strategy, trades, move_bucket, gex_regime)
-                if prompt is not None:
+                if ReviewQuestion.TRADES_REASONABLE in questions:
+                    prompt = build_trades_prompt(strategy, trades, move_bucket, gex_regime)
+                    if prompt is not None:
+                        answers, (ci, co, cc) = self._ask_review_panel(
+                            panel, strategy, "trades_reasonable", prompt, day, now)
+                        total_in += ci or 0
+                        total_out += co or 0
+                        total_calls += cc
+                        # `answers` is raw reply text; `parse_reply` (aliased
+                        # `daily_review_parse_trades_reply`) takes an already-JSON-decoded
+                        # payload, exactly like every other caller of it in this package
+                        # (`_council_ask_panel`'s own `extract_json(content)` step) -- without
+                        # this, every reply here is read as a bare string, never a Mapping,
+                        # and parses as REVIEW regardless of what the model actually said.
+                        parsed = [(m, daily_review_parse_trades_reply(extract_json(c) or {}))
+                                 for m, c in answers]
+                        trades_panel_asked = len(panel)
+                        trades_all = [(m, a.verdict.value, a.category.value, a.severity.value,
+                                      a.reason) for m, a in parsed]
+                        trades_verdict = daily_review_aggregate_trades(strategy, parsed).value
+
+                if ReviewQuestion.FUNNEL_TOO_STRICT in questions:
+                    note = door.funnel(day, strategy)
+                    funnel_note = note if isinstance(note, FunnelNote) else None
+                    seen = funnel_note.candidates_seen if funnel_note else 0
+                    passed = funnel_note.risk_passed if funnel_note else 0
+                    top_rule = funnel_note.top_refusing_rule if funnel_note else None
+                    prompt = (build_funnel_prompt(strategy, trades, seen, passed, top_rule,
+                                                  refused_by_confidence=refused_by_confidence)
+                             if funnel_note is not None else None)
+                    if prompt is not None:
+                        answers, (ci, co, cc) = self._ask_review_panel(
+                            panel, strategy, "funnel_too_strict", prompt, day, now)
+                        total_in += ci or 0
+                        total_out += co or 0
+                        total_calls += cc
+                        strict_answers: list[tuple[str, object]] = []
+                        for model_id, content in answers:
+                            payload = extract_json(content)
+                            parsed_answer = parse_too_strict_reply(payload if payload else {})
+                            if parsed_answer is not None:
+                                strict_answers.append((model_id, parsed_answer))
+                        funnel_panel_asked = len(panel)
+                        funnel_all = [(m, a.verdict.value, a.reason) for m, a in strict_answers]
+                        funnel_verdict = aggregate_too_strict(strategy, strict_answers).value
+
+                rows.append(daily_review_board.strategy_entry(
+                    strategy=strategy, trades_today=trades,
+                    trades_verdict=trades_verdict, trades_panel_asked=trades_panel_asked,
+                    trades_all_answers=trades_all,
+                    funnel_verdict=funnel_verdict, funnel_panel_asked=funnel_panel_asked,
+                    funnel_all_answers=funnel_all))
+
+                # The open discussion (COUNCIL-DISCUSSION, 9 Nov 2026): the operator's own
+                # words, "send all the trades... all the gex values... let them discuss...
+                # wanted this to be done every day." Runs regardless of `trades` -- a
+                # zero-trade day is exactly the case the operator asked to see discussed
+                # ("if it doesn't do trades... send everything"), not a case to skip.
+                closed_trades = door.closed_trades(day, strategy)
+                trades_for_prompt = closed_trades if isinstance(closed_trades, list) else ()
+                fires = door.shadow_fires(day, strategy)
+                fires_for_prompt = fires if isinstance(fires, list) else ()
+                prior_note = daily_review_discussion_board.prior_note_for(
+                    prior_discussion_days, strategy, before=day)
+
+                # MULTI-ROUND-DISCUSSION (9 Nov 2026): the operator's own words, "10 or 15
+                # turns, but intelligent turns... it has to intelligently stop." `ask_round`
+                # is this strategy's own closure over the panel and the fixed prompt inputs;
+                # `run_discussion_rounds` owns the stopping rule (verdict -- here, reply --
+                # stability after at least two rounds, else the hard ceiling), never how a
+                # round is asked or what it costs. `nonlocal` because these three accumulate
+                # across every strategy and every question in this whole pass, not just this
+                # strategy's own discussion.
+                discussion_panel_asked = 0
+                discussion_prompt_refused = False
+
+                def ask_round(round_number: int,
+                             previous_round_replies: tuple[DiscussionReply, ...], *,
+                             _strategy: str = strategy, _trades: tuple = tuple(trades_for_prompt),
+                             _fires: tuple | None = (
+                                 tuple(fires_for_prompt) if fires_for_prompt is not None else None),
+                             _prior_note: str | None = prior_note,
+                             _refused_by_confidence: int | None = refused_by_confidence
+                             ) -> dict[str, str]:
+                    # Every loop-scoped value this closure needs is bound as a default
+                    # argument, evaluated once per strategy when `ask_round` is DEFINED, never
+                    # read fresh off the enclosing `for strategy in (...)` loop at CALL time --
+                    # `ruff`'s B023 exists for exactly the bug this would otherwise risk (every
+                    # round of every strategy silently reading the LAST strategy's own inputs),
+                    # even though `run_discussion_rounds` below is in fact called synchronously,
+                    # within this same iteration, before the loop ever advances.
+                    nonlocal total_in, total_out, total_calls, discussion_panel_asked
+                    nonlocal discussion_prompt_refused
+                    prompt = build_discussion_prompt(
+                        _strategy, day.isoformat(), trades=_trades, fires=_fires,
+                        gex=gex_series_note if isinstance(gex_series_note, GexSeriesNote) else None,
+                        market_detail=(market_detail_note if isinstance(
+                            market_detail_note, MarketDetailSummary) else None),
+                        prior_note=_prior_note, refused_by_confidence=_refused_by_confidence,
+                        round_number=round_number,
+                        previous_round_replies=previous_round_replies)
+                    if prompt is None:
+                        return {}
+                    if leaks_account_state(prompt):
+                        # Refused rather than scrubbed, the same choice `leaks_account_state`'s
+                        # own docstring states for every other caller of it in this package --
+                        # never logged with the matched text itself.
+                        discussion_prompt_refused = True
+                        return {}
+                    discussion_panel_asked = len(panel)
                     answers, (ci, co, cc) = self._ask_review_panel(
-                        panel, strategy, "trades_reasonable", prompt, day, now)
+                        panel, _strategy, f"discussion_r{round_number}", prompt, day, now,
+                        max_out_tokens=MAX_DISCUSSION_OUT_TOKENS)
                     total_in += ci or 0
                     total_out += co or 0
                     total_calls += cc
-                    # `answers` is raw reply text; `parse_reply` (aliased
-                    # `daily_review_parse_trades_reply`) takes an already-JSON-decoded
-                    # payload, exactly like every other caller of it in this package
-                    # (`_council_ask_panel`'s own `extract_json(content)` step) -- without
-                    # this, every reply here is read as a bare string, never a Mapping,
-                    # and parses as REVIEW regardless of what the model actually said.
-                    parsed = [(m, daily_review_parse_trades_reply(extract_json(c) or {}))
-                             for m, c in answers]
-                    trades_panel_asked = len(panel)
-                    trades_all = [(m, a.verdict.value, a.category.value, a.severity.value,
-                                  a.reason) for m, a in parsed]
-                    trades_verdict = daily_review_aggregate_trades(strategy, parsed).value
-
-            if ReviewQuestion.FUNNEL_TOO_STRICT in questions:
-                note = door.funnel(day, strategy)
-                funnel_note = note if isinstance(note, FunnelNote) else None
-                seen = funnel_note.candidates_seen if funnel_note else 0
-                passed = funnel_note.risk_passed if funnel_note else 0
-                top_rule = funnel_note.top_refusing_rule if funnel_note else None
-                prompt = (build_funnel_prompt(strategy, trades, seen, passed, top_rule,
-                                              refused_by_confidence=refused_by_confidence)
-                         if funnel_note is not None else None)
-                if prompt is not None:
-                    answers, (ci, co, cc) = self._ask_review_panel(
-                        panel, strategy, "funnel_too_strict", prompt, day, now)
-                    total_in += ci or 0
-                    total_out += co or 0
-                    total_calls += cc
-                    strict_answers: list[tuple[str, object]] = []
+                    out: dict[str, str] = {}
                     for model_id, content in answers:
-                        payload = extract_json(content)
-                        parsed_answer = parse_too_strict_reply(payload if payload else {})
-                        if parsed_answer is not None:
-                            strict_answers.append((model_id, parsed_answer))
-                    funnel_panel_asked = len(panel)
-                    funnel_all = [(m, a.verdict.value, a.reason) for m, a in strict_answers]
-                    funnel_verdict = aggregate_too_strict(strategy, strict_answers).value
+                        reply = clean_reply(model_id, content)
+                        if reply is not None:
+                            out[model_id] = reply.text
+                    return out
 
-            rows.append(daily_review_board.strategy_entry(
-                strategy=strategy, trades_today=trades,
-                trades_verdict=trades_verdict, trades_panel_asked=trades_panel_asked,
-                trades_all_answers=trades_all,
-                funnel_verdict=funnel_verdict, funnel_panel_asked=funnel_panel_asked,
-                funnel_all_answers=funnel_all))
-
-            # The open discussion (COUNCIL-DISCUSSION, 9 Nov 2026): the operator's own
-            # words, "send all the trades... all the gex values... let them discuss...
-            # wanted this to be done every day." Runs regardless of `trades` -- a
-            # zero-trade day is exactly the case the operator asked to see discussed
-            # ("if it doesn't do trades... send everything"), not a case to skip.
-            closed_trades = door.closed_trades(day, strategy)
-            trades_for_prompt = closed_trades if isinstance(closed_trades, list) else ()
-            fires = door.shadow_fires(day, strategy)
-            fires_for_prompt = fires if isinstance(fires, list) else ()
-            prior_note = daily_review_discussion_board.prior_note_for(
-                prior_discussion_days, strategy, before=day)
-
-            # MULTI-ROUND-DISCUSSION (9 Nov 2026): the operator's own words, "10 or 15
-            # turns, but intelligent turns... it has to intelligently stop." `ask_round`
-            # is this strategy's own closure over the panel and the fixed prompt inputs;
-            # `run_discussion_rounds` owns the stopping rule (verdict -- here, reply --
-            # stability after at least two rounds, else the hard ceiling), never how a
-            # round is asked or what it costs. `nonlocal` because these three accumulate
-            # across every strategy and every question in this whole pass, not just this
-            # strategy's own discussion.
-            discussion_panel_asked = 0
-            discussion_prompt_refused = False
-
-            def ask_round(round_number: int,
-                         previous_round_replies: tuple[DiscussionReply, ...], *,
-                         _strategy: str = strategy, _trades: tuple = tuple(trades_for_prompt),
-                         _fires: tuple | None = (
-                             tuple(fires_for_prompt) if fires_for_prompt is not None else None),
-                         _prior_note: str | None = prior_note,
-                         _refused_by_confidence: int | None = refused_by_confidence
-                         ) -> dict[str, str]:
-                # Every loop-scoped value this closure needs is bound as a default
-                # argument, evaluated once per strategy when `ask_round` is DEFINED, never
-                # read fresh off the enclosing `for strategy in (...)` loop at CALL time --
-                # `ruff`'s B023 exists for exactly the bug this would otherwise risk (every
-                # round of every strategy silently reading the LAST strategy's own inputs),
-                # even though `run_discussion_rounds` below is in fact called synchronously,
-                # within this same iteration, before the loop ever advances.
-                nonlocal total_in, total_out, total_calls, discussion_panel_asked
-                nonlocal discussion_prompt_refused
-                prompt = build_discussion_prompt(
-                    _strategy, day.isoformat(), trades=_trades, fires=_fires,
-                    gex=gex_series_note if isinstance(gex_series_note, GexSeriesNote) else None,
-                    market_detail=(market_detail_note if isinstance(
-                        market_detail_note, MarketDetailSummary) else None),
-                    prior_note=_prior_note, refused_by_confidence=_refused_by_confidence,
-                    round_number=round_number,
-                    previous_round_replies=previous_round_replies)
-                if prompt is None:
-                    return {}
-                if leaks_account_state(prompt):
-                    # Refused rather than scrubbed, the same choice `leaks_account_state`'s
-                    # own docstring states for every other caller of it in this package --
-                    # never logged with the matched text itself.
-                    discussion_prompt_refused = True
-                    return {}
-                discussion_panel_asked = len(panel)
-                answers, (ci, co, cc) = self._ask_review_panel(
-                    panel, _strategy, f"discussion_r{round_number}", prompt, day, now,
-                    max_out_tokens=MAX_DISCUSSION_OUT_TOKENS)
-                total_in += ci or 0
-                total_out += co or 0
-                total_calls += cc
-                out: dict[str, str] = {}
-                for model_id, content in answers:
-                    reply = clean_reply(model_id, content)
-                    if reply is not None:
-                        out[model_id] = reply.text
-                return out
-
-            final_replies_by_model, rounds_run = run_discussion_rounds(ask_round)
-            discussion_replies = [DiscussionReply(m, t)
-                                  for m, t in final_replies_by_model.items()]
-            if discussion_prompt_refused:
-                report.errors.append(f"daily_review discussion: {strategy} prompt "
-                                     f"refused by the account-state leak gate")
-            discussion_rows.append(daily_review_discussion_board.strategy_entry(
-                strategy=strategy, trades_today=trades,
-                fires_today=(len(fires_for_prompt) if fires_for_prompt is not None else None),
-                panel_asked=discussion_panel_asked, replies=discussion_replies,
-                rounds_run=rounds_run))
+                final_replies_by_model, rounds_run = run_discussion_rounds(ask_round)
+                discussion_replies = [DiscussionReply(m, t)
+                                      for m, t in final_replies_by_model.items()]
+                if discussion_prompt_refused:
+                    report.errors.append(f"daily_review discussion: {strategy} prompt "
+                                         f"refused by the account-state leak gate")
+                discussion_rows.append(daily_review_discussion_board.strategy_entry(
+                    strategy=strategy, trades_today=trades,
+                    fires_today=(len(fires_for_prompt) if fires_for_prompt is not None else None),
+                    panel_asked=discussion_panel_asked, replies=discussion_replies,
+                    rounds_run=rounds_run))
+            except Exception as exc:
+                report.errors.append(
+                    f"daily_review: {strategy} failed: {type(exc).__name__}")
+                log.error("the daily review's own per-strategy pass failed: %s",
+                         strategy, exc_info=True)
+                continue
 
         daily_review_discussion_board.write_board(
             discussion_board_path,

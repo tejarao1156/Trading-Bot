@@ -22,10 +22,11 @@ unconditionally, so the council's own calls have never had a real count to roll 
 
 WRITER / CYCLE: :mod:`tbot.llm.shadow`'s ``_ask_daily_review`` step, at most once per
 trading day, after the session's close.
-READER / VISIBLE: nothing in the trading path reads this file; a read-only dashboard
-endpoint (a separate, later change) and this module's own :func:`rolling_token_total`.
-RESTART: the gate state file (:func:`read_review_state`/:func:`write_review_state`) is
-the state; a restarted sidecar that has already reviewed today does not re-run.
+READER / VISIBLE: nothing in the trading path reads this file; ``GET /api/llm_console``
+(LLM-CONSOLE, 13 Nov 2026) and this module's own :func:`rolling_token_total`.
+RESTART: the gate state file (:func:`read_review_outcome`/:func:`write_review_outcome`)
+is the state; a restarted sidecar that has already reviewed today (status ``"ok"``, or
+``"failed"`` with every allowed attempt already spent) does not re-run.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from tbot.llm.jev_board import write_atomic
@@ -43,15 +45,16 @@ __all__ = [
     "MAX_DAYS",
     "SCHEMA",
     "STATE_FILENAME",
+    "ReviewOutcome",
     "board_text",
     "day_entry",
     "day_token_total",
     "read_board",
-    "read_review_state",
+    "read_review_outcome",
     "rolling_token_total",
     "strategy_entry",
     "write_board",
-    "write_review_state",
+    "write_review_outcome",
 ]
 
 BOARD_FILENAME = "llm_daily_review_board.json"
@@ -205,11 +208,32 @@ def rolling_token_total(days: Iterable[Mapping], *, as_of: dt.date,
 
 
 # ------------------------------------------------------------- the once-a-day gate
-def read_review_state(path: Path) -> dt.date | None:
-    """The trading day the review last ran on, or ``None`` for "never" and for anything
-    unreadable: read as "not due yet is unproven", mirroring :mod:`tbot.llm.shadow`'s own
-    ``_read_council_state``, which means the caller tries again rather than silently
-    skipping a day it never actually ran on."""
+@dataclass(frozen=True, slots=True)
+class ReviewOutcome:
+    """CONSOLE-RELIABILITY (13 Nov 2026): the richer gate state that replaces a bare
+    date for ``_ask_daily_review``'s own decision of whether today is genuinely done.
+
+    ``status`` is ``"ok"`` (a real attempt actually succeeded) or ``"failed"`` (every
+    attempt so far raised). ``attempts`` is how many real attempts have been made today
+    -- the caller stops retrying once this reaches its own cap, never retrying forever.
+    ``last_error`` is the failing exception's own type name, never a guess, ``None`` on
+    a success. A day that read as plain "done" under the OLD schema (no status field at
+    all -- :func:`write_review_state`'s own shape) is read back as a successful,
+    single-attempt day, matching that schema's own historical meaning exactly: writing
+    state at all, unconditionally, used to mean done.
+    """
+
+    date: dt.date
+    status: str
+    attempts: int
+    last_error: str | None
+
+
+def read_review_outcome(path: Path) -> ReviewOutcome | None:
+    """Today's real gate outcome, or ``None`` for "never touched" and for anything
+    unreadable -- read as "not due yet is unproven", the same posture
+    :func:`read_review_state` already takes, so a caller that cannot read this file
+    tries again rather than silently skipping a day it never actually ran on."""
     try:
         text = Path(path).read_text()
     except OSError:
@@ -224,11 +248,35 @@ def read_review_state(path: Path) -> dt.date | None:
     if not isinstance(raw, str):
         return None
     try:
-        return dt.date.fromisoformat(raw)
+        day = dt.date.fromisoformat(raw)
     except ValueError:
         return None
+    status = doc.get("status")
+    if status is None:
+        # The old, pre-CONSOLE-RELIABILITY shape: writing this file at all meant done,
+        # on the first and only attempt -- read back as exactly that, not a guess.
+        return ReviewOutcome(date=day, status="ok", attempts=1, last_error=None)
+    if status not in ("ok", "failed"):
+        return None
+    attempts = doc.get("attempts")
+    if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 1:
+        return None
+    last_error = doc.get("last_error")
+    if last_error is not None and not isinstance(last_error, str):
+        return None
+    return ReviewOutcome(date=day, status=status, attempts=attempts, last_error=last_error)
 
 
-def write_review_state(path: Path, day: dt.date) -> None:
-    """Atomically, via the same helper every other board in this package already uses."""
-    write_atomic(Path(path), json.dumps({"schema": 1, "last_review_date": day.isoformat()}) + "\n")
+def write_review_outcome(path: Path, day: dt.date, *, status: str, attempts: int,
+                         last_error: str | None) -> None:
+    """Atomically, via the same helper every other board in this package already uses.
+
+    Always carries ``last_review_date`` too (the old key, same meaning: the day this
+    state belongs to), so this file stays readable by anything that only ever knew the
+    old, bare-date shape.
+    """
+    if status not in ("ok", "failed"):
+        raise ValueError(f"status must be 'ok' or 'failed', got {status!r}")
+    doc = {"schema": 2, "last_review_date": day.isoformat(), "status": status,
+           "attempts": int(attempts), "last_error": last_error}
+    write_atomic(Path(path), json.dumps(doc) + "\n")

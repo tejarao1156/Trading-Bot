@@ -9,11 +9,11 @@ from tbot.llm.daily_review_board import (
     day_entry,
     day_token_total,
     read_board,
-    read_review_state,
+    read_review_outcome,
     rolling_token_total,
     strategy_entry,
     write_board,
-    write_review_state,
+    write_review_outcome,
 )
 
 MON = dt.date(2026, 11, 9)
@@ -91,16 +91,45 @@ def test_rolling_token_total_on_an_empty_board_is_zero_not_a_crash():
 
 
 # --------------------------------------------------------------------- the gate
-def test_review_state_round_trips(tmp_path):
+def test_review_outcome_round_trips(tmp_path):
+    """CONSOLE-RELIABILITY (13 Nov 2026): the richer gate state that replaced the old bare-date
+    ``read_review_state``/``write_review_state`` (removed -- no production caller survived the
+    rewrite of ``_ask_daily_review`` to use this pair instead; CAP-9's own dead-symbol guard)."""
     path = tmp_path / "state.json"
-    assert read_review_state(path) is None
-    write_review_state(path, MON)
-    assert read_review_state(path) == MON
+    assert read_review_outcome(path) is None
+    write_review_outcome(path, MON, status="ok", attempts=1, last_error=None)
+    outcome = read_review_outcome(path)
+    assert outcome.date == MON
+    assert outcome.status == "ok"
+    assert outcome.attempts == 1
+    assert outcome.last_error is None
 
 
-def test_review_state_an_unreadable_file_reads_as_never_run(tmp_path):
+def test_review_outcome_an_unreadable_file_reads_as_never_run(tmp_path):
     path = tmp_path / "state.json"
     path.write_text("not json")
-    assert read_review_state(path) is None
+    assert read_review_outcome(path) is None
     path.write_text('{"last_review_date": "not-a-date"}')
-    assert read_review_state(path) is None
+    assert read_review_outcome(path) is None
+
+
+def test_review_outcome_reads_the_old_bare_date_schema_as_a_successful_single_attempt(tmp_path):
+    """A day written by the OLD ``write_review_state`` (no ``status`` field at all) reads back
+    as exactly what that schema always meant: writing the file at all meant done, on the first
+    and only attempt -- never a guess, the schema's own historical meaning preserved."""
+    path = tmp_path / "state.json"
+    path.write_text('{"last_review_date": "2026-11-09"}')
+    outcome = read_review_outcome(path)
+    assert outcome.date == MON
+    assert outcome.status == "ok"
+    assert outcome.attempts == 1
+    assert outcome.last_error is None
+
+
+def test_review_outcome_records_a_failure_and_its_attempt_count(tmp_path):
+    path = tmp_path / "state.json"
+    write_review_outcome(path, MON, status="failed", attempts=2, last_error="OSError")
+    outcome = read_review_outcome(path)
+    assert outcome.status == "failed"
+    assert outcome.attempts == 2
+    assert outcome.last_error == "OSError"

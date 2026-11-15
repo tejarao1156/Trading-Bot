@@ -185,6 +185,15 @@ PANELS = [
     # read-back, from /api/daily_review. Never blank: the table always writes a row, either
     # real reviews or "no reviews on the board" (drawDrRows), mirroring LLM Council rows above.
     ("Daily review rows",   "dr-rows",      False),
+    # LLM Council tab, LLM Console history (LLM-CONSOLE-HISTORY, 15 Nov 2026): the per-trading-day
+    # track record from /api/llm_console's new "history" field. Never blank: the table always
+    # writes a row, either real days or "no history recorded yet" (drawLcHistoryRows).
+    ("LLM Console history rows", "lc-history-rows", False),
+    # LLM Council tab, LLM Console (LLM-CONSOLE, 13 Nov 2026): the per-strategy, per-day merge
+    # of the two boards above plus the tuner's proposals/demotion verdict and auto-promotion
+    # history, from /api/llm_console. Never blank: always writes a row per strategy, either
+    # real days or "no review or discussion recorded yet" (drawLcRows).
+    ("LLM Console rows",    "lc-rows",      False),
     # Data tab (8 Nov 2026): GEX totals and option-flow detail /api/market already serves but no
     # panel drew before this. The GEX block may legitimately be empty when /api/market itself did
     # not answer or served no chain snapshot this cycle -- the sibling note says why. The flow

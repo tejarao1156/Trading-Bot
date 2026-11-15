@@ -131,6 +131,58 @@ def test_a_disabled_signal_is_reported_off_and_never_scored(hot_view, cfg):
     assert "conviction: up" in note
 
 
+# ----------------------------------------------- configured tunable thresholds
+def test_mean_reversions_configured_rsi_band_reaches_the_real_signal(hot_view, cfg):
+    """CONSOLE-RELIABILITY (13 Nov 2026): `signal_desk_mean_reversion_rsi_high`
+    is a real settings key (`config_table.BOUNDS`), but a settings key with no
+    reader is a row nobody reads, not a tunable parameter -- CLAUDE.md section 7's
+    own "a component that is built, tested and never called is not a feature."
+    `hot_view`'s RSI is 82, which clears the shipped default `rsi_high=70.0` and
+    reads "down". Raising the configured high band past 82 must silence it --
+    proof the desk's own call site reads the config value, not the old literal.
+    """
+    intents, note = _propose(hot_view, cfg)
+    assert "mean_reversion: down" in note
+
+    raised = cfg | {"signal_desk_mean_reversion_rsi_high": 95.0}
+    intents, note = _propose(hot_view, raised)
+    assert "mean_reversion: no view" in note
+    assert "mean_reversion_inverted: no view" in note
+    assert all(i.meta["strategy"] not in ("mean_reversion", "mean_reversion_inverted")
+              for i in intents)
+
+
+def test_the_configured_thresholds_reach_reading_for_by_name(hot_view, cfg, monkeypatch):
+    """Both of signal_desk's own tunable numbers, proved at the call boundary: the
+    desk must pass the REAL config value through to `reading_for` under the exact
+    keyword names that function dispatches on (`mean_reversion_rsi_low/_high`,
+    `macd_cross_floor`), for every signal -- `reading_for` ignores the three for
+    every signal but `mean_reversion`/`macd_cross`, so passing them uniformly is
+    harmless and is what the plan's step 4 calls for.
+    """
+    import tbot.shadow_learning.compute.signal_desk as sd
+
+    real = sd.reading_for
+    captured: dict[str, dict] = {}
+
+    def _capture(view, name, **kw):
+        captured[name] = kw
+        return real(view, name, **kw)
+
+    monkeypatch.setattr(sd, "reading_for", _capture)
+    configured = cfg | {
+        "signal_desk_mean_reversion_rsi_low": 12.0,
+        "signal_desk_mean_reversion_rsi_high": 88.0,
+        "signal_desk_macd_cross_floor": 0.33,
+    }
+    _propose(hot_view, configured)
+    assert captured, "reading_for was never called"
+    for name, kw in captured.items():
+        assert kw.get("mean_reversion_rsi_low") == 12.0, name
+        assert kw.get("mean_reversion_rsi_high") == 88.0, name
+        assert kw.get("macd_cross_floor") == 0.33, name
+
+
 # ------------------------------------------------------------ never raises
 def test_a_signal_that_throws_is_caught_and_the_rest_still_run(hot_view, cfg,
                                                                 monkeypatch):

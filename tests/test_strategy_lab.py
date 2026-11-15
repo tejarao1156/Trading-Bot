@@ -992,6 +992,122 @@ def test_mean_reversion_and_momentum_disagree_at_the_extremes(view):
         "the measured momentum encoding buys it"
 
 
+# ---------------------------------------------------------- CONSOLE-RELIABILITY (13 Nov 2026)
+def test_mean_reversion_defaults_are_unchanged_for_every_existing_caller(view):
+    """Confirmed safe by verification before this was built: every existing call site
+    (including the test right above this one) calls `mean_reversion(view)` with no
+    extra argument -- the new `rsi_low`/`rsi_high` parameters must default to exactly
+    today's hard-coded 30.0/70.0, or every one of those callers silently changes
+    behavior."""
+    import dataclasses
+
+    from tbot.shadow_learning.research.lab_signals import mean_reversion
+
+    class _Overbought:
+        is_known = True
+        rsi = 82.0
+
+        def factor(self, d):
+            return (1.0, "")
+
+    hot = dataclasses.replace(view, chart=_Overbought())
+    assert mean_reversion(hot).direction == "down"
+
+
+def test_mean_reversion_rsi_high_is_a_real_tunable_threshold(view):
+    """The whole point of this feature: a nudge to `signal_desk_mean_reversion_rsi_high`
+    must actually change what fires, not just exist as an inert settings row."""
+    import dataclasses
+
+    from tbot.shadow_learning.research.lab_signals import mean_reversion
+
+    class _Overbought:
+        is_known = True
+        rsi = 82.0
+
+        def factor(self, d):
+            return (1.0, "")
+
+    hot = dataclasses.replace(view, chart=_Overbought())
+    assert mean_reversion(hot, rsi_high=70.0).direction == "down", \
+        "sanity: the default-equivalent call still fires"
+    assert mean_reversion(hot, rsi_high=85.0) is None, \
+        "RSI 82 no longer clears a raised 85 threshold -- the override took effect"
+
+
+def test_macd_cross_floor_is_a_real_tunable_threshold(view):
+    """Mirrors the mean_reversion test above, for `macd_cross`'s own strength floor."""
+    import dataclasses
+
+    from tbot.shadow_learning.research.lab_signals import macd_cross
+
+    class _FreshCross:
+        is_known = True
+        just_crossed = "up"
+        macd_histogram = 0.0   # a bare crossover, no histogram magnitude yet
+
+        def factor(self, d):
+            return (1.0, "")
+
+    hot = dataclasses.replace(view, chart=_FreshCross())
+    assert macd_cross(hot).confidence == pytest.approx(0.20), \
+        "sanity: today's hard-coded floor, unchanged by default"
+    assert macd_cross(hot, floor=0.35).confidence == pytest.approx(0.35), \
+        "a raised floor actually raises the reported strength -- the override took effect"
+
+
+def test_reading_for_threads_mean_reversion_overrides_through(view):
+    """The real dispatch path every live strategy_desk fire actually goes through --
+    not just calling `mean_reversion` directly, which nothing in production does."""
+    import dataclasses
+
+    from tbot.shadow_learning.research.lab_signals import reading_for
+
+    class _Overbought:
+        is_known = True
+        rsi = 82.0
+
+        def factor(self, d):
+            return (1.0, "")
+
+    hot = dataclasses.replace(view, chart=_Overbought())
+    assert reading_for(hot, "mean_reversion").direction == "down", \
+        "sanity: unchanged by default"
+    assert reading_for(hot, "mean_reversion", mean_reversion_rsi_high=85.0) is None, \
+        "the override reached the real function through the real dispatch path"
+
+
+def test_reading_for_threads_macd_cross_override_through(view):
+    import dataclasses
+
+    from tbot.shadow_learning.research.lab_signals import reading_for
+
+    class _FreshCross:
+        is_known = True
+        just_crossed = "up"
+        macd_histogram = 0.0
+
+        def factor(self, d):
+            return (1.0, "")
+
+    hot = dataclasses.replace(view, chart=_FreshCross())
+    assert reading_for(hot, "macd_cross").confidence == pytest.approx(0.20)
+    assert reading_for(hot, "macd_cross", macd_cross_floor=0.35).confidence == \
+        pytest.approx(0.35), "the override reached the real function through dispatch"
+
+
+def test_reading_for_still_rejects_an_imposed_side_for_these_two_signals(view):
+    """The existing `side` guard must still cover mean_reversion/macd_cross -- confirming
+    the new branches were added in the right place in the if/elif chain, not ahead of
+    this check."""
+    from tbot.shadow_learning.research.lab_signals import reading_for
+
+    with pytest.raises(ValueError):
+        reading_for(view, "mean_reversion", side="C")
+    with pytest.raises(ValueError):
+        reading_for(view, "macd_cross", side="C")
+
+
 def test_a_signal_with_no_view_opens_nothing_rather_than_a_floor_trade(lab, view):
     """None means no view. It is never a neutral default."""
     import dataclasses

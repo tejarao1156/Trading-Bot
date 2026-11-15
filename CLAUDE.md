@@ -1031,6 +1031,12 @@ request conflicts with one, say so before building.
 
 ## Working practice
 
+- **Multi-step work gets a live tracking table, pinged every 5 minutes.** When a task has
+  more than one real step — a build, a multi-part fix, anything with sequencing or an ETA —
+  track it as a categorized table (task, status, ETA) at the top of a dated plan or status
+  doc, update it as state actually changes, and give the operator a status ping roughly
+  every 5 minutes while work is in progress. This is the standing format, not a one-off: the
+  pattern proven across the 13 Nov overnight build and the LLM-console fix the same day.
 - Tests first, and every bug gets a regression test named after the mistake.
 - Run the code against live data before believing it works. Five real bugs in
   this repository were invisible to review and obvious on the first live run.

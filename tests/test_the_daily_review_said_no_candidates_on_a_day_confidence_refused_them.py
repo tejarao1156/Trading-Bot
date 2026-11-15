@@ -101,9 +101,17 @@ def test_an_unreadable_ledger_is_unreadable_not_zero(tmp_path):
 
 def test_the_grading_tags_did_not_move_and_the_new_tag_mirrors_the_writer():
     """Context, never a grading signal: the funnel's tags still equal what
-    ``tier_promotion`` grades, and the confidence tag is the writer's own constant."""
-    assert {s: (tag,) for s, tag in FUNNEL_SIGNAL_TAGS.items()} == {
-        s: tier_promotion.STRATEGY_TAGS[s] for s in ("opening_drive", "macd_rsi", "long_term")}
+    ``tier_promotion`` grades, and the confidence tag is the writer's own constant.
+
+    CONSOLE-RELIABILITY (13 Nov 2026): ``FUNNEL_SIGNAL_TAGS`` now also carries a 4th
+    key, ``signal_desk`` (a tuple of its own 10 tags, not a single string like these
+    3) -- this test's own original scope was always these three; signal_desk's own
+    correctness is held, deliberately separately, by
+    ``tests/test_signal_desk_funnel_covers_all_ten_tags.py``'s own parity test.
+    """
+    original_three = {"opening_drive", "macd_rsi", "long_term"}
+    assert {s: (tag,) for s, tag in FUNNEL_SIGNAL_TAGS.items() if s in original_three} == {
+        s: tier_promotion.STRATEGY_TAGS[s] for s in original_three}
     assert shadow_db.CONFIDENCE_REFUSAL_SIGNAL not in FUNNEL_SIGNAL_TAGS.values()
     assert CONFIDENCE_REFUSAL_SIGNAL_TAGS == {
         "opening_drive": shadow_db.CONFIDENCE_REFUSAL_SIGNAL}

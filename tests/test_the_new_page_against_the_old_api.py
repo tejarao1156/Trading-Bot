@@ -279,6 +279,7 @@ def test_the_page_makes_forty_five_reads_per_refresh(tmp_path):
               "/api/model_proposed_books": {"available": True, "proposals": {}},
               "/api/llm_council": {"available": True, "entries": []},
               "/api/daily_review": {"available": True, "days": [], "tokens": None},
+              "/api/llm_console": {"available": True, "strategies": {}, "gate": None},
               "/api/shadow_auto_promotions": {"available": True, "promotions": {}},
               "/api/drive_earn_back": {"available": True, "eligible": False}}
     fetches = run_page(f"""
@@ -315,15 +316,18 @@ __out=made;""", tmp_path=tmp_path)
     # /api/market read already in the first batch.
     # /api/drive_earn_back (DRIVE-EARN-BACK, 11 Nov 2026: opening_drive's real-trading
     # readiness, drawn in its own panel on the Shadow/Learning tab, one read).
+    # /api/llm_console (LLM-CONSOLE, 13 Nov 2026: the per-strategy, per-day merge of the
+    # review/discussion boards and the tuning/promotion data above, drawn in its own panel on
+    # the same LLM Council tab, one read -- hence 52 to 53 below).
     # Navigation adds none: every tab draws from these same reads.
-    assert sum(fetches.values()) == 52, sorted(fetches.items())
+    assert sum(fetches.values()) == 53, sorted(fetches.items())
     for path in ("/api/exit_arms", "/api/cost_alternatives", "/api/switches",
                  "/api/event_study", "/api/premarket", "/api/research_daily", "/api/macd_rsi",
                  "/api/watch_macd_rsi", "/api/long_term", "/api/strategy_status",
                  "/api/shadow_pnl", "/api/strategy_boxes",
                  "/api/parameter_proposals", "/api/model_proposed_books",
                  "/api/shadow_auto_promotions", "/api/llm_council", "/api/daily_review",
-                 "/api/drive_earn_back"):
+                 "/api/drive_earn_back", "/api/llm_console"):
         assert fetches[path] == 1, path
     assert fetches["/api/intraday"] == 1
     assert fetches["/api/money_confidence"] == 1

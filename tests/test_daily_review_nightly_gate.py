@@ -17,7 +17,6 @@ from _jev_support import KEY, build_rig
 from _llm_gate_support import MON, et
 
 from tbot.llm.budget import LlmSettings
-from tbot.llm.daily_review_board import read_review_state, write_review_state
 from tbot.llm.shadow import DAILY_REVIEW_DELAY_AFTER_CLOSE, PassReport, Shadow, load_key
 from tbot.market_calendar import session_for
 
@@ -159,14 +158,139 @@ def test_ask_daily_review_waits_the_full_15_minutes_past_the_close(tmp_path, mon
     assert calls == [MON], "close + 15 minutes is due"
 
 
-def test_nightly_state_round_trips_and_an_unreadable_file_reads_as_never_run(tmp_path):
-    path = tmp_path / "daily_review_nightly.json"
-    assert read_review_state(path) is None
-    write_review_state(path, MON)
-    assert read_review_state(path) == MON
+def test_a_failed_daily_review_pass_retries_before_giving_up_for_the_day(tmp_path, monkeypatch):
+    """CONSOLE-RELIABILITY (13 Nov 2026): before this fix, ANY exception from
+    ``_run_daily_review`` -- a disk-full board write, anything -- was marked done for the
+    day regardless, in the ``finally:`` block, with zero retry and zero visible trace of
+    why. A real disk-full incident on this host left `param_council`/`daily_review`
+    silently failing every day for 4 trading days straight before this was noticed. Now:
+    up to 3 real attempts the same day before giving up, and the day is still marked
+    done (failed) rather than retried forever, to respect the free-tier quota this shares
+    with other callers.
+    """
+    rig = build_rig(tmp_path, monkeypatch, now=AFTER_CLOSE)
+    calls: list[dt.date] = []
 
-    path.write_text("not json")
-    assert read_review_state(path) is None
+    def always_raises(self, report, now, day):
+        calls.append(day)
+        raise RuntimeError("board write failed: disk full")
 
-    path.write_text('{"last_review_date": "not-a-date"}')
-    assert read_review_state(path) is None
+    monkeypatch.setattr(Shadow, "_run_daily_review", always_raises)
+
+    rig.shadow._ask_daily_review(PassReport(at=rig.clock.now), rig.clock.now)
+    assert calls == [MON], "first pass: one real attempt, then recorded as failed"
+
+    rig.at(16, 30)
+    rig.shadow._ask_daily_review(PassReport(at=rig.clock.now), rig.clock.now)
+    assert calls == [MON, MON], "second pass same day: retries, since under the cap"
+
+    rig.at(16, 45)
+    rig.shadow._ask_daily_review(PassReport(at=rig.clock.now), rig.clock.now)
+    assert calls == [MON, MON, MON], "third pass same day: still under the cap, retries"
+
+    rig.at(17, 0)
+    rig.shadow._ask_daily_review(PassReport(at=rig.clock.now), rig.clock.now)
+    assert calls == [MON, MON, MON], (
+        "fourth pass same day: 3 attempts already failed, must NOT retry a 4th time "
+        "-- the day is given up on, not retried forever")
+
+
+def test_a_failed_then_succeeding_daily_review_pass_is_marked_done_on_the_real_success(
+        tmp_path, monkeypatch):
+    """A transient failure followed by a real success must not keep retrying -- the
+    moment a real attempt succeeds, the day is done, exactly like a first-try success."""
+    rig = build_rig(tmp_path, monkeypatch, now=AFTER_CLOSE)
+    calls: list[dt.date] = []
+    attempt = {"n": 0}
+
+    def fails_once_then_succeeds(self, report, now, day):
+        attempt["n"] += 1
+        calls.append(day)
+        if attempt["n"] == 1:
+            raise RuntimeError("transient")
+
+    monkeypatch.setattr(Shadow, "_run_daily_review", fails_once_then_succeeds)
+
+    rig.shadow._ask_daily_review(PassReport(at=rig.clock.now), rig.clock.now)
+    assert calls == [MON]
+
+    rig.at(16, 30)
+    rig.shadow._ask_daily_review(PassReport(at=rig.clock.now), rig.clock.now)
+    assert calls == [MON, MON], "retried once and succeeded"
+
+    rig.at(16, 45)
+    rig.shadow._ask_daily_review(PassReport(at=rig.clock.now), rig.clock.now)
+    assert calls == [MON, MON], "already succeeded -- a third pass must not run again"
+
+
+def test_a_failed_daily_review_pass_records_the_real_error_not_silence(tmp_path, monkeypatch):
+    """The whole point of this fix: a failure must be VISIBLE, not just retried. Confirm
+    the state file actually records what went wrong, readable by a future Console."""
+    from tbot.llm.daily_review_board import read_review_outcome
+
+    rig = build_rig(tmp_path, monkeypatch, now=AFTER_CLOSE)
+
+    def always_raises(self, report, now, day):
+        raise ValueError("chain data unreadable")
+
+    monkeypatch.setattr(Shadow, "_run_daily_review", always_raises)
+    rig.shadow._ask_daily_review(PassReport(at=rig.clock.now), rig.clock.now)
+
+    state_path = rig.data_dir / "daily_review_nightly.json"
+    outcome = read_review_outcome(state_path)
+    assert outcome is not None
+    assert outcome.date == MON
+    assert outcome.status == "failed"
+    assert outcome.attempts == 1
+    assert outcome.last_error == "ValueError"
+
+
+def test_a_quiet_night_with_no_usable_panel_is_recorded_failed_not_silently_ok(
+        tmp_path, monkeypatch):
+    """QUIET-NIGHT-FIX (15 Nov 2026): before this, a real ``_run_daily_review`` that hit
+    its own "no usable free model tonight" early exit returned normally, so this gate
+    recorded a full "ok" with nothing ever asked or written. Confirmed live on this host:
+    the gate claimed success through 2026-11-13 while the board had no new day since
+    2026-11-09. Mirrors the two tests just above, with the REAL exception
+    ``_run_daily_review`` now actually raises for this exact case, not a generic stub."""
+    from tbot.llm.daily_review_board import read_review_outcome
+    from tbot.llm.shadow import NoUsableDailyReviewPanel
+
+    rig = build_rig(tmp_path, monkeypatch, now=AFTER_CLOSE)
+
+    def quiet_no_panel(self, report, now, day):
+        raise NoUsableDailyReviewPanel("no usable free model tonight")
+
+    monkeypatch.setattr(Shadow, "_run_daily_review", quiet_no_panel)
+    rig.shadow._ask_daily_review(PassReport(at=rig.clock.now), rig.clock.now)
+
+    outcome = read_review_outcome(rig.data_dir / "daily_review_nightly.json")
+    assert outcome is not None
+    assert outcome.status == "failed", "a quiet night must never read back as done"
+    assert outcome.last_error == "NoUsableDailyReviewPanel"
+
+
+def test_a_real_attempt_records_its_outcome_in_the_console_history_log(tmp_path, monkeypatch):
+    """LLM-CONSOLE-HISTORY (15 Nov 2026): the gate file only ever remembers "today" --
+    this confirms the durable, multi-day log actually gets the right field set."""
+    from tbot.llm.console_history import read_history
+
+    rig = build_rig(tmp_path, monkeypatch, now=AFTER_CLOSE)
+    monkeypatch.setattr(Shadow, "_run_daily_review", lambda self, report, now, day: None)
+    rig.shadow._ask_daily_review(PassReport(at=rig.clock.now), rig.clock.now)
+
+    days = read_history(rig.data_dir / "llm_console_history.json")
+    assert days == [{"market_date": MON.isoformat(), "daily_review_status": "ok",
+                     "council_status": None}]
+
+
+def test_a_skipped_weekend_writes_nothing_to_the_console_history_log(tmp_path, monkeypatch):
+    """A day that was never attempted (no session) must leave no trace -- the absence of
+    an entry is itself the honest signal, never confused with a real "ok"."""
+    from tbot.llm.console_history import read_history
+
+    saturday = MON - dt.timedelta(days=2)
+    rig = build_rig(tmp_path, monkeypatch, now=et(16, 30, day=saturday))
+    rig.shadow._ask_daily_review(PassReport(at=rig.clock.now), rig.clock.now)
+
+    assert read_history(rig.data_dir / "llm_console_history.json") == []

@@ -577,8 +577,10 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: Mapping[str, Any], *,
     `SHADOW_AUTO_PROMOTION_PINNED`).
 
     Mirrors `tbot.learning.parameter_tuner.maybe_run_nightly`'s own gate exactly -- the
-    same pattern `tbot.llm.shadow`'s `_ask_council` once-a-day gate already uses too (module
-    docstring). Returns the outcomes on a run, `None` otherwise, including on a non-trading
+    same pattern `tbot.llm.shadow`'s `_ask_council` once-a-day gate uses too (module
+    docstring; `_ask_council` itself lacked the actual non-trading-day check until the
+    WEEKEND-GATE fix, 14 Nov 2026 -- this function's own check was correct from the
+    start). Returns the outcomes on a run, `None` otherwise, including on a non-trading
     day or before today's close, which are not failures, just not yet time.
 
     Called from `tbot.app.Application._run_shadow_auto_promotion`, right after

@@ -126,8 +126,17 @@ def test_the_trades_contract_broke_the_page_it_was_built_against(tmp_path):
     app = create_app(DashboardState(config={}))
     paths = {r.path for r in app.routes if hasattr(r, "path")}
     assert not [p for p in paths if "capital" in p], "a capital route was added: the page reads /api/trades"
+    # The 3 routes LLM-CONSOLE pinned (long_term apply/dismiss, manual_close request) are the
+    # only ones allowed a write method; every other route stays GET/HEAD only.
+    pinned_write_paths = {"/api/long_term/council_proposals/{key}/apply",
+                           "/api/long_term/council_proposals/{key}/dismiss",
+                           "/api/manual_close/{occ_symbol}/request"}
     for route in app.routes:
-        assert (getattr(route, "methods", None) or set()) <= {"GET", "HEAD"}, route.path
+        methods = getattr(route, "methods", None) or set()
+        if route.path in pinned_write_paths:
+            assert methods - {"GET", "HEAD", "OPTIONS"} == {"POST"}, route.path
+            continue
+        assert methods <= {"GET", "HEAD"}, route.path
 
 
 def test_the_running_balance_changed_the_trades_with_no_events(tmp_path):

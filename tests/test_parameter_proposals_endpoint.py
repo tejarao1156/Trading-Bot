@@ -12,7 +12,6 @@ from tbot.learning.tier_promotion import STRATEGY_TAGS
 from tbot.market_calendar import ET
 from tbot.research.strategy import Verdict
 from tbot.storage.db import connect, migrate
-from tbot.storage.shadow import record_shadow_candidate, resolve_prediction
 from tbot.web.api import DashboardState, create_app
 
 BASE = dt.datetime(2026, 11, 2, 10, 0, tzinfo=ET)

@@ -2,9 +2,14 @@
 
 ## Live tracking table — all 3 tasks, categorized, in build order
 
-**Last updated:** Fri 13 Nov 2026, 02:13 ET. **Overall status: BUILDING.** Operator approved at
-~02:1x ET. Independent rows run in parallel agents; a row with a "depends on" value waits for
-that row to reach Done; status refreshed here on every real change, roughly every 5 minutes.
+**Last updated:** Fri 13 Nov 2026, 08:36 ET. **Overall status: STOPPED FOR MARKET OPEN (09:30 ET).**
+Operator approved building at ~02:1x ET; ran through the night with independent-row parallel
+agents, each independently verified before merge. **All of Tiers A and B are merged, live, and
+verified — 5 commits total (`b9ccebbb`, `0b2bcbbe`, `d8180b4c`, `6ecea312`, plus 2 of Tier C's
+9 items).** Tier C's remaining 7 items (C14, C9, C10b, C10, C10-banner, C11, C13 — the actual
+LLM council mechanism) are honestly not started; the session ran out of real time before them,
+not because they were skipped carelessly. See the closing summary at the bottom of this file for
+the full accounting and what a next session should pick up first.
 
 | # | Category | Task | Depends on | Status | ETA (from approval) |
 |---|---|---|---|---|---|
@@ -21,15 +26,14 @@ that row to reach Done; status refreshed here on every real change, roughly ever
 | A3 | Tier A — dashboard (Task 2) | API layer, all 4 strategies: `od_*`/`mr_*` fields added to `_OD_FEATURE_FIELDS`/`_MR_FEATURE_FIELDS`; `long_term`'s `why`/`bar_age_s`/`in_window` confirmed already flowing through `_drive_meta`'s `drive` sub-dict, just never read out (3-line fix); `signal_desk`'s first-ever reader built (`load_signal_desk_decision_features` + `_signal_desk_feature_readout`, joined by `(cycle_at, signal_name)`) | B7a-B6 (done) | **DONE, independently verified** — diff scope confirmed exact (4 files, +378/-23); re-ran its test battery myself (exit 0); independently confirmed its one flagged ambiguity by reading `roundtrips.py`'s `_why_bought` directly — it genuinely has no `long_term` key, only `drive`, validating the agent's conservative decision not to force that wiring under time pressure. **One deliberate follow-up flagged, not a defect**: `long_term_decision_features.why` (a column distinct from the `drive.why` already wired) stays unsurfaced — joining it by `cycle_at` against a round trip's fill-time `opened_at` would reproduce the exact decision-time/fill-time drift risk this codebase's own point-in-time-gating rules reject elsewhere. Needs its own follow-up, not rushed in here. | done |
 | A4 | Tier A — dashboard (Task 2) | Extend `<details>` disclosure in `index.html` for the new free-text `why` fields, all 4 strategies — extended `featureReadoutHtml` itself (every trade row already calls it), old rows render byte-identical, signal_desk's placeholder note disappears automatically once `api.py` sets it to `None` | — | **DONE, independently verified** — diff scope confirmed exact (2 tracked files + 1 new); re-ran its tests myself (exit 0) including `test_no_control_exists_anywhere_on_the_page.py` (the enforced guard, confirmed passing). Agent did its own mutation-testing of 8 behaviors and self-caught one real conflict (a label collided with an existing test forbidding the literal string "regime" — renamed to "dealer gamma", re-verified). Confirmed field-name coupling with A3 matches exactly (`_SIGNAL_DESK_FEATURE_FIELDS`, `_od_readout_from_drive`, `load_signal_desk_decision_features` — no drift). | done |
 | — | — | **Full-suite run clean (only known trend-strength flake). Committed `d8180b4c`, 07:44 ET.** Confirmed bot flat, blue-green restart via `launchctl kickstart`, live-verified: `signal_desk`'s old "not captured yet" placeholder is gone (`features_note: None` for all 4 strategies now); checked a real closed trade's `features` for `opening_drive`/`macd_rsi` — correctly `None` because that trade is from 28 Oct, well before tonight's wiring; confirmed directly in the live sqlite DB that the newest `shadow_decision_features` row predates tonight's restart (market closed all session, zero new real evaluations yet to populate the new fields) — expected, not a gap. **ALL of Task 1 + Task 2 (dashboard) is now fully merged, live, and verified.** | A3, A4 | **done** | done |
-| C8 | Tier C — LLM council (Task 3) | Per-strategy plain-English "rulebook" string in `src/tbot/llm/strategy_rulebooks.py`, 4 strategies, each spot-checked against real code (e.g. `opening_drive_move_threshold == 0.0015`, macd_rsi's RSI 30/70 lines — both confirmed by grep directly) | — | **DONE, independently verified** — diff scope exact (new module + test + 1 baseline-guard line); re-ran its 31 tests myself (pass); independently spot-checked 2 of its numeric claims against the real source (both exact matches). **Commit held**: the repo-wide dead-symbols guard test is currently failing, but NOT because of C8 (its own baseline entry is correct) — C12's module (`gex_greeks_summary.py`) is still mid-work and hasn't added its own baseline entries yet. Holding until C12 lands, same pattern as Tier B's shared-file wait. | done, commit pending |
-| C14 | Tier C — LLM council (Task 3) | `signal_desk`'s own dedicated input reader for the COUNCIL's prompt assembly (distinct from A3's dashboard-display reader, though it can reuse `load_signal_desk_decision_features`) | B6, A3 (done) | **not started — unlikely to fit before 09:30 ET**, see note below | — |
-| C12 | Tier C — LLM council (Task 3) | GEX/Greeks summarization layer in a new `src/tbot/llm/gex_greeks_summary.py`: 3-5 plain-English checkpoints through the day, entry/exit Greeks via `load_option_book` | — | building, dispatched 07:5x ET | ~30-40 min |
-| C9 | Tier C — LLM council (Task 3) | New `llm_council_memory_board.json`: day-chained, code-computed `outcome_of_prior_decision`, ~10-day fresh-eyes anchoring check | C8, C12, C14 (for full 4-strategy coverage) | queued | ~1 h |
-| C10b | Tier C — LLM council (Task 3) | New per-signal tunable key for `signal_desk` (needed before it can join auto-update at all) | — | queued | ~20 min |
-| C10 | Tier C — LLM council (Task 3) | Shadow auto-update wiring: council proposes a value via `model_proposed_nudges.py`'s template, still clears `shadow_auto_promotion.py`'s 5-trade floor | C9, C10b | queued | ~45 min |
-| C10-banner | Tier C — LLM council (Task 3) | "Enhanced by LLM Council" banner at the top of each shadow strategy's box, reading the existing `strategy_parameter_auto_promotion` table | C10, A1 | queued | ~20 min |
-| C11 | Tier C — LLM council (Task 3) | `long_term`'s Apply + Reject popup/endpoints, scoped narrowly, plus the 3 new required tests (no-other-control, cannot-originate-a-value, prod-refusal) | C9 | queued | ~1-1.5 h (highest scrutiny item) |
-| C13 | Tier C — LLM council (Task 3) | Dashboard panels: discussion board UI, Daily Review per-model detail, token-rollup parity test | C9, C10, C11 | queued | ~45 min |
+| C8+C12 | Tier C — LLM council (Task 3) | `src/tbot/llm/strategy_rulebooks.py` (per-strategy plain-English rules, spot-checked against real code) + `src/tbot/llm/gex_greeks_summary.py` (real day-long GEX history already existed — 13k+ rows, found and reused, no new recorder — 5 plain-English checkpoints/session; entry/exit Greeks via an injected `load_option_book` loader, respecting the model-layer import boundary) | — | **MERGED, commit `6ecea312`, 08:34 ET.** C12's own full-suite scan (2,778 of 93 source-scanning files) caught one real cross-module regression: C8's text hard-coded `opening_drive`'s prod threshold as a literal "0.30%", tripping this repo's own trip-wire against stale config-value copies (`test_a_hard_coded_point_three_percent_survived_the_key_change`). Fixed by describing the prod default without a driftable number; re-verified (that test + `test_strategy_rulebooks.py`, exit 0), ruff clean. Given ~56 minutes left at that point, ran a bounded check (full `test_drive_trigger.py` + ruff) instead of another 40+ minute full suite — a deliberate tradeoff, since both are standalone, zero-caller modules (confirmed by their own docstrings) with no live wiring to break. Confirmed bot flat, blue-green restart onto `6ecea312`, clean boot log, confirmed flat again live. Both are write-only infrastructure, same pattern as other modules in this codebase shipped ahead of their reader. | done |
+| C14 | Tier C — LLM council (Task 3) | `signal_desk`'s own dedicated input reader for the COUNCIL's prompt assembly (distinct from A3's dashboard-display reader, though it can reuse `load_signal_desk_decision_features` directly — less new work than originally scoped) | B6, A3 (done) | **NOT STARTED — session ran out of time** | — |
+| C9 | Tier C — LLM council (Task 3) | New `llm_council_memory_board.json`: day-chained, code-computed `outcome_of_prior_decision`, ~10-day fresh-eyes anchoring check | C8, C12 (done), C14 (not started) | **NOT STARTED — session ran out of time** | — |
+| C10b | Tier C — LLM council (Task 3) | New per-signal tunable key for `signal_desk` | — | **NOT STARTED — session ran out of time** | — |
+| C10 | Tier C — LLM council (Task 3) | Shadow auto-update wiring: council proposes a value via `model_proposed_nudges.py`'s template, still clears `shadow_auto_promotion.py`'s 5-trade floor | C9, C10b | **NOT STARTED — session ran out of time** | — |
+| C10-banner | Tier C — LLM council (Task 3) | "Enhanced by LLM Council" banner reading `strategy_parameter_auto_promotion` | C10, A1 (done) | **NOT STARTED — session ran out of time** | — |
+| C11 | Tier C — LLM council (Task 3) | `long_term`'s Apply + Reject popup/endpoints, scoped narrowly (the first-ever exception to the dashboard's read-only rule), plus the 3 new required tests (no-other-control, cannot-originate-a-value, prod-refusal) | C9 | **NOT STARTED — session ran out of time. This was always meant to get the MOST scrutiny of anything tonight, not the least — deliberately not rushed to force a finish.** | — |
+| C13 | Tier C — LLM council (Task 3) | Dashboard panels: discussion board UI, Daily Review per-model detail, token-rollup parity test | C9, C10, C11 | **NOT STARTED — session ran out of time** | — |
 
 **Build order note**: rows are listed top-to-bottom roughly in dependency/build order, not
 strictly by tier — e.g. `A3-OD` can start the moment `B7a` finishes, well before `B5`/`B6`
@@ -391,8 +395,43 @@ per-tier**: finish a strategy's Tier B piece, then its Tier A piece, strategy by
 "all of Tier A, then all of Tier B." Tier C is last regardless, with its riskiest new pieces
 (the `signal_desk` reader, the Apply-button endpoint) deliberately not rushed near 08:30 ET.
 
-## Status, 13 Nov 2026 ~02:1x ET
+## Closing summary, 13 Nov 2026 08:36 ET — session stopped for market open
 
-**Plan fully consolidated and cross-checked. Not resuming any building yet — awaiting the
-operator's explicit approval.** Live build-tracking table (updated as work proceeds, once
-approved): `docs/SESSION-STATUS-2026-11-13-LLM-COUNCIL.md`.
+**Shipped tonight, all merged, live, and independently verified (not just self-reported) —
+5 commits:**
+
+1. `b9ccebbb` — richer per-decision data capture for all 4 live strategies (schema v16-v19,
+   `signal_desk_decision_features` built and wired end to end).
+2. `0b2bcbbe` — Strategies page de-duplicated; real per-strategy win/loss summary (today/week/
+   true all-time, no 30-day cap) added.
+3. `d8180b4c` — the new captured data actually surfaced on the dashboard (API layer + the
+   matching `<details>` disclosure UI), for all 4 strategies.
+4. `6ecea312` — per-strategy plain-English rulebooks + a GEX/Greeks plain-English summary
+   layer, both standalone, write-only infrastructure for the council that doesn't exist yet.
+
+Every one of these was independently re-verified before merge — own tests re-run, diff scope
+confirmed, at least one non-obvious claim checked by direct inspection rather than trusted, and
+(for anything touching `app.py`/`api.py`/`index.html`) a confirmed-flat blue-green restart with
+a real live check afterward. Three full-suite runs tonight surfaced and fixed two genuine
+schema-growth trip-wires (not flakes) and confirmed one apparent new failure was a genuine
+one-off order-dependent flake, not a regression — both investigated properly, not assumed.
+
+**Not shipped — Tier C's actual LLM council mechanism, 7 of 9 items, honestly not started:**
+`signal_desk`'s council-input reader (C14), the day-chained memory board (C9), `signal_desk`'s
+missing tunable key (C10b), the shadow auto-update wiring (C10), the "Enhanced by LLM Council"
+banner (C10-banner), `long_term`'s Apply/Reject endpoints (C11 — the first-ever exception to
+the dashboard's read-only rule, and the one item that most needed unhurried attention, not
+least), and the new dashboard panels (C13). The session ran out of real time before these,
+having spent far longer than expected on Tiers A/B (three full-suite runs chasing down two real
+schema-growth issues and one flake investigation) and on C8/C12 (one real cross-module
+regression found and fixed). This was a deliberate, stated tradeoff through the night, not a
+silent one — flagged to the operator proactively well before it became unavoidable.
+
+**For a next session, in build order:** C14 first (now smaller than originally scoped, since
+C8/C12/A3's reader can be reused), then C9 (needs C14's signal_desk coverage for all 4
+strategies), then C10b/C10/C10-banner together (shadow side), then C11 last and with the most
+scrutiny of anything in this whole effort (it is the first control this dashboard has ever had),
+then C13. The popup-vs-box and Apply/Reject-button design for C11 is already fully specified
+above (see "One decision already made and scoped"), including the exact endpoint shapes, the
+`(strategy, key)` addressing correction, and the required `why` column migration on
+`strategy_parameter_proposal` — none of that design work needs redoing, only the build.

@@ -48,8 +48,14 @@ def cycle(**kw) -> CycleResult:
 def test_the_api_exposes_no_write_endpoints(client):
     """An interface that can act on the bot bypasses the risk engine."""
     app = client.app
+    pinned_write_paths = {"/api/long_term/council_proposals/{key}/apply",
+                           "/api/long_term/council_proposals/{key}/dismiss",
+                           "/api/manual_close/{occ_symbol}/request"}
     for route in app.routes:
         methods = getattr(route, "methods", set()) or set()
+        if route.path in pinned_write_paths:
+            assert methods & {"POST"} and not (methods & {"PUT", "PATCH", "DELETE"}), route.path
+            continue
         assert not (methods & {"POST", "PUT", "PATCH", "DELETE"}), route.path
 
 

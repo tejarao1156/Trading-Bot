@@ -87,7 +87,13 @@ from tbot.learning.postmortem import (
 from tbot.learning.postmortem import (
     reading as pm_reading,
 )
-from tbot.market_calendar import ET, age_at_least_s, market_seconds_between, session_for
+from tbot.market_calendar import (
+    ET,
+    age_at_least_s,
+    is_trading_day,
+    market_seconds_between,
+    session_for,
+)
 from tbot.ops import instance_lock
 from tbot.ops.health import SourceRegistry
 from tbot.paper_trading.compute.long_term import (
@@ -7895,6 +7901,466 @@ def _daily_review_payload(state: DashboardState, now: dt.datetime) -> dict[str, 
     }
 
 
+# ---- llm console: the per-strategy, per-day merge (LLM-CONSOLE, 13 Nov 2026) ----
+#
+# Ties together what the two readers just above already read (the daily-review board and
+# the council board), a new hand-rolled read of the day-chained discussion board
+# (``tbot.llm.daily_review_discussion_board``, off limits to import here for the exact
+# reason ``_daily_review_day_token_total``'s own docstring states -- the model-layer import
+# boundary covers every module outside ``tbot.llm``, this sibling view included, not only
+# ``tbot.web.api``), the daily-review gate state file, and the parameter tuner's live
+# proposals/demotion verdict plus shadow auto-promotion's history (both under
+# ``tbot.learning``, never the model layer, so these import freely, exactly like
+# ``/api/parameter_proposals``/``/api/shadow_auto_promotions`` a few hundred lines below).
+#
+# Deliberately out of scope for this first cut (stated, not silently missing -- see the
+# module docstring at the top of ``tests/test_llm_console_endpoint.py``): a zero-trade
+# day's labelled reason (quiet/refused/outage) and the tuner's own 20-trade propose-floor
+# progress count both need ``tbot.llm.daily_review_inputs.ReviewInputsDoor``-level reads,
+# which this reader cannot reach.
+
+DAILY_REVIEW_DISCUSSION_BOARD_FILE = "llm_daily_discussion_board.json"
+DAILY_REVIEW_GATE_STATE_FILE = "daily_review_nightly.json"
+LLM_CONSOLE_STRATEGIES: tuple[str, ...] = ("opening_drive", "macd_rsi", "long_term", "signal_desk")
+
+# Mirrors ``tbot.llm.shadow.MAX_DAILY_REVIEW_ATTEMPTS`` exactly -- a literal copy, not an
+# import, the same convention ``_daily_review_day_token_total`` already uses for that
+# module's token-rollup logic.
+_LLM_CONSOLE_MAX_REVIEW_ATTEMPTS = 3
+# Mirrors ``tbot.llm.daily_review_discussion.PRIOR_NOTE_MAX_CHARS`` exactly, same reason.
+_LLM_CONSOLE_PRIOR_NOTE_MAX_CHARS = 400
+
+
+def _llm_console_discussion_reply(raw: object) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    model_id = raw.get("model_id")
+    text = raw.get("text")
+    if not isinstance(model_id, str) or not model_id or not isinstance(text, str):
+        return None
+    return {"model_id": model_id, "text": text}
+
+
+def _llm_console_discussion_strategy_row(raw: object) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    strategy = raw.get("strategy")
+    if not isinstance(strategy, str) or not strategy:
+        return None
+    replies_raw = raw.get("replies")
+    replies = ([r for r in (_llm_console_discussion_reply(x) for x in replies_raw)
+               if r is not None] if isinstance(replies_raw, list) else [])
+    return {"strategy": strategy, "replies": replies}
+
+
+def _llm_console_discussion_days(path: Path) -> list[dict[str, Any]]:
+    """Every day entry in the discussion board, sanitised -- mirrors ``_daily_review_payload``'s
+    own tolerant reading (missing/unreadable/malformed all become ``[]``, never an exception),
+    for the sibling board this reader cannot import directly (see the module comment above)."""
+    import json
+
+    try:
+        doc = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return []
+    if not isinstance(doc, dict) or doc.get("schema") != 1:
+        return []
+    raw_days = doc.get("days")
+    if not isinstance(raw_days, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for raw in raw_days:
+        if not isinstance(raw, dict):
+            continue
+        day_iso = raw.get("market_date")
+        if not isinstance(day_iso, str) or not day_iso:
+            continue
+        rows_raw = raw.get("strategies")
+        rows = ([r for r in (_llm_console_discussion_strategy_row(x) for x in rows_raw)
+                if r is not None] if isinstance(rows_raw, list) else [])
+        out.append({"market_date": day_iso, "strategies": rows})
+    return out
+
+
+def _llm_console_prior_note(days: list[dict[str, Any]], strategy: str, *, before: str) -> str | None:
+    """Mirrors ``daily_review_discussion_board.prior_note_for`` exactly: the first reply's own
+    text from the most recent day strictly before ``before`` that discussed ``strategy`` at
+    all, capped, or ``None`` when no such day exists -- never a guessed or synthesised note."""
+    candidates = [d for d in days if d["market_date"] < before]
+    candidates.sort(key=lambda d: d["market_date"], reverse=True)
+    for entry in candidates:
+        for row in entry["strategies"]:
+            if row["strategy"] != strategy:
+                continue
+            if row["replies"]:
+                return row["replies"][0]["text"][:_LLM_CONSOLE_PRIOR_NOTE_MAX_CHARS]
+    return None
+
+
+def _llm_console_review_gate(path: Path, *, today: dt.date, now: dt.datetime) -> dict[str, Any]:
+    """The daily-review gate's own state for ``today``, classified into one step.
+
+    ``before_close``: today's session has not closed yet (or today is not a trading day at
+    all). ``pending``: past close, no real attempt recorded yet for today. ``retrying``: a
+    real attempt failed and more are still allowed. ``failed_out``: every allowed attempt
+    failed. ``done``: the most recent recorded attempt for today succeeded. Read fresh on
+    every call, the same posture every other panel in this file already takes.
+    """
+    import json
+
+    session = session_for(today)
+    try:
+        doc = json.loads(path.read_text())
+    except (OSError, ValueError):
+        doc = None
+    status = attempts = last_error = None
+    if isinstance(doc, dict) and doc.get("last_review_date") == today.isoformat():
+        raw_status = doc.get("status")
+        raw_attempts = doc.get("attempts")
+        if raw_status is None:
+            # The pre-CONSOLE-RELIABILITY shape: writing this file at all meant done, on the
+            # first and only attempt -- read back as exactly that, not a guess.
+            status, attempts = "ok", 1
+        elif raw_status in ("ok", "failed") and isinstance(raw_attempts, int) \
+                and not isinstance(raw_attempts, bool) and raw_attempts >= 1:
+            status, attempts = raw_status, raw_attempts
+            raw_last_error = doc.get("last_error")
+            last_error = raw_last_error if isinstance(raw_last_error, str) else None
+    if status == "ok":
+        step = "done"
+    elif status == "failed":
+        step = "failed_out" if attempts >= _LLM_CONSOLE_MAX_REVIEW_ATTEMPTS else "retrying"
+    elif session is None or now < session.close:
+        step = "before_close"
+    else:
+        step = "pending"
+    return {"market_date": today.isoformat(), "step": step, "attempts": attempts,
+            "last_error": last_error}
+
+
+LLM_CONSOLE_HISTORY_FILE = "llm_console_history.json"
+"""Mirrors ``tbot.llm.console_history.FILENAME``'s own value exactly, duplicated
+rather than imported -- this reader may not import anything under ``tbot.llm``
+(``tests/test_model_layer_import_boundary.py`` permits ``tbot.web.api`` only
+``tbot.agents.panel`` from the model layer), the same reason ``LLM_COUNCIL_BOARD_FILE``/
+``DAILY_REVIEW_BOARD_FILE`` above are plain filename constants, each read back with
+their own small, independent JSON parse rather than the writer's own module."""
+
+
+def _llm_console_history_days(path: Path) -> list[dict]:
+    """``tbot.llm.console_history.read_history``'s own contract, reimplemented here
+    for the same import-boundary reason every other LLM board reader in this file
+    already duplicates its writer's read logic rather than importing it. Never
+    raises; malformed, missing, or wrong-schema reads as ``[]``."""
+    import json
+
+    try:
+        doc = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return []
+    if not isinstance(doc, dict) or doc.get("schema") != 1:
+        return []
+    days = doc.get("days")
+    if not isinstance(days, list) or not all(isinstance(d, dict) for d in days):
+        return []
+    return days
+
+
+def _llm_console_history(data_dir: str | Path, today: dt.date, *,
+                         trading_days_back: int = 14) -> list[dict[str, Any]]:
+    """The last ``trading_days_back`` real trading dates ending at ``today``, newest
+    first, each carrying both gates' own status for that day -- ``"ok"``, ``"failed"``,
+    or ``"no_data"`` when a real trading day has no recorded entry/field at all.
+
+    LLM-CONSOLE-HISTORY (15 Nov 2026): neither gate file ever kept more than "today"'s
+    own state -- confirmed live, the daily-review gate claimed success through
+    2026-11-13 while the board had no new day since 2026-11-09, with nothing anywhere
+    to catch the divergence. This reduces the durable log
+    :mod:`tbot.llm.console_history` writes into exactly that missing view. Walks
+    backward via :func:`tbot.market_calendar.is_trading_day` -- never a naive weekday
+    check, so a real exchange holiday is skipped exactly like a weekend, never shown
+    as a gap.
+    """
+    by_date = {d["market_date"]: d for d in
+              _llm_console_history_days(Path(data_dir).expanduser() / LLM_CONSOLE_HISTORY_FILE)}
+    dates: list[dt.date] = []
+    cursor = today
+    while len(dates) < trading_days_back:
+        if is_trading_day(cursor):
+            dates.append(cursor)
+        cursor -= dt.timedelta(days=1)
+    return [{"market_date": d.isoformat(),
+            "daily_review_status": (by_date.get(d.isoformat()) or {}).get(
+                "daily_review_status") or "no_data",
+            "council_status": (by_date.get(d.isoformat()) or {}).get(
+                "council_status") or "no_data"}
+           for d in dates]
+
+
+def _llm_console_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
+    """The body of ``GET /api/llm_console``. Never raises.
+
+    Groups the daily review + discussion boards, the tuner's live proposals and demotion
+    verdict, and shadow auto-promotion's history by strategy, each strategy's own days newest
+    first. An auto-promotion is attached to the day its own ``applied_at`` falls on (Eastern
+    market date); a proposal has no per-day history of its own (``strategy_parameter_proposal``
+    keeps only the one live row per key) and is shown at the strategy level instead, exactly
+    as ``/api/parameter_proposals`` already shows it, never forced into an artificial day.
+
+    Each proposal row also carries ``council_verdict`` (LLM-CONSOLE Feature 7, 14 Nov 2026):
+    the council board's own verdict for that EXACT ``(strategy, key, current_value,
+    proposed_value)``, or ``None`` when no matching review exists -- a stale council entry
+    left over from a different pairing is never shown as backing the proposal on screen now.
+    This is the display-time gate Feature 7's Apply/Reject button reads: a proposal with no
+    real council reasoning on record renders with no button, never a guess.
+    """
+    import json
+
+    if state.conn is None:
+        return {"available": False, "note": "no ledger attached"}
+    from tbot.learning.parameter_tuner import demotion_verdict, proposal_rows
+    from tbot.shadow_learning.learning.shadow_auto_promotion import auto_promotion_rows
+
+    data_dir = (state.config or {}).get("data_dir") or str(Path.home() / ".trading-bot")
+    base = Path(str(data_dir)).expanduser()
+
+    council_doc: dict | None = None
+    try:
+        council_doc = json.loads((base / LLM_COUNCIL_BOARD_FILE).read_text())
+    except (OSError, ValueError):
+        council_doc = None
+    raw_council_entries = (
+        (council_doc.get("entries") if isinstance(council_doc, dict) else None) or [])
+    council_entries = [row for raw in raw_council_entries
+                      if (row := _llm_council_entry(raw)) is not None]
+
+    def _numbers_match(a: Any, b: Any) -> bool:
+        try:
+            return math.isclose(float(a), float(b), rel_tol=1e-9, abs_tol=1e-9)
+        except (TypeError, ValueError):
+            return False
+
+    def _council_verdict(strategy: str, key: str, current_value: Any,
+                         proposed_value: Any) -> str | None:
+        for entry in council_entries:
+            if (entry.get("strategy") == strategy and entry.get("key") == key
+                    and _numbers_match(entry.get("current_value"), current_value)
+                    and _numbers_match(entry.get("proposed_value"), proposed_value)):
+                return entry.get("verdict")
+        return None
+
+    review_doc: dict | None = None
+    try:
+        review_doc = json.loads((base / DAILY_REVIEW_BOARD_FILE).read_text())
+    except (OSError, ValueError):
+        review_doc = None
+    raw_review_days = (review_doc.get("days") if isinstance(review_doc, dict) else None) or []
+    review_days = [row for raw in raw_review_days if (row := _daily_review_day(raw)) is not None]
+    discussion_days = _llm_console_discussion_days(base / DAILY_REVIEW_DISCUSSION_BOARD_FILE)
+    today = market_date(now)
+    gate = _llm_console_review_gate(base / DAILY_REVIEW_GATE_STATE_FILE, today=today, now=now)
+
+    def read(ro) -> dict[str, Any]:
+        proposals_by_strategy: dict[str, list[dict]] = {s: [] for s in LLM_CONSOLE_STRATEGIES}
+        for row in proposal_rows(ro):
+            d = dict(row)
+            if d.get("strategy") in proposals_by_strategy:
+                d["council_verdict"] = _council_verdict(
+                    d.get("strategy"), d.get("key"), d.get("current_value"),
+                    d.get("proposed_value"))
+                proposals_by_strategy[d["strategy"]].append(d)
+        demotions: dict[str, dict[str, Any]] = {}
+        for strategy in LLM_CONSOLE_STRATEGIES:
+            verdict, reasons, n = demotion_verdict(ro, strategy)
+            demotions[strategy] = {"verdict": verdict.value, "reasons": list(reasons),
+                                   "independent_n": n}
+        promotions_by_strategy: dict[str, list[dict]] = {s: [] for s in LLM_CONSOLE_STRATEGIES}
+        for row in auto_promotion_rows(ro):
+            d = dict(row)
+            if d.get("strategy") in promotions_by_strategy:
+                promotions_by_strategy[d["strategy"]].append(d)
+        return {"proposals": proposals_by_strategy, "demotions": demotions,
+                "auto_promotions": promotions_by_strategy}
+
+    ok, result = _ro_read(state, read)
+    if not ok:
+        return {"available": False, "note": result}
+
+    strategies: dict[str, Any] = {}
+    for strategy in LLM_CONSOLE_STRATEGIES:
+        days_by_date: dict[str, dict[str, Any]] = {}
+        for day in review_days:
+            for row in day["strategies"]:
+                if row["strategy"] != strategy:
+                    continue
+                entry = days_by_date.setdefault(day["market_date"], {
+                    "market_date": day["market_date"], "trades_today": row["trades_today"],
+                    "review": None, "discussion": None, "auto_promotions": []})
+                entry["review"] = {"trades_question": row["trades_question"],
+                                   "funnel_question": row["funnel_question"]}
+        for day in discussion_days:
+            for row in day["strategies"]:
+                if row["strategy"] != strategy:
+                    continue
+                entry = days_by_date.setdefault(day["market_date"], {
+                    "market_date": day["market_date"], "trades_today": None,
+                    "review": None, "discussion": None, "auto_promotions": []})
+                entry["discussion"] = {
+                    "replies": row["replies"],
+                    "prior_note": _llm_console_prior_note(discussion_days, strategy,
+                                                          before=day["market_date"])}
+        for row in result["auto_promotions"].get(strategy, []):
+            applied = _parse_instant(row.get("applied_at"))
+            if applied is None:
+                continue
+            day_iso = market_date(applied).isoformat()
+            entry = days_by_date.setdefault(day_iso, {
+                "market_date": day_iso, "trades_today": None, "review": None,
+                "discussion": None, "auto_promotions": []})
+            entry["auto_promotions"].append(row)
+        days = sorted(days_by_date.values(), key=lambda d: d["market_date"], reverse=True)
+        strategies[strategy] = {
+            "days": days,
+            "proposals": result["proposals"].get(strategy, []),
+            "demotion": result["demotions"].get(strategy),
+            "auto_promotions": result["auto_promotions"].get(strategy, []),
+        }
+
+    history = _llm_console_history(base, today)
+    return {"available": True, "gate": gate, "strategies": strategies, "history": history}
+
+
+def _resolve_long_term_proposal(state: DashboardState, key: str, action: str) -> dict[str, Any]:
+    """The body of both Apply and Reject (LLM-CONSOLE Feature 7, 14 Nov 2026) -- the FIRST
+    write-capable route this dashboard has ever served (CLAUDE.md section 7: "an interface
+    that can act on the bot is a second path to trading that bypasses the risk engine" -- a
+    deliberate, narrow, operator-authorized exception, scoped to exactly these two actions on
+    exactly `long_term`'s own whitelisted settings keys, nothing else on this page).
+
+    Every actual decision is made by :func:`tbot.learning.long_term_proposal_resolution.
+    resolve_proposal` -- the one function allowed to touch ``long_term_proposal_resolution``
+    or call ``apply_row``; this function's own job is narrow: refuse unconditionally off the
+    paper profile (re-checked here, independently of whatever ``state.config`` says, exactly
+    as the module docstring describes), open a FRESH writable connection to the same ledger
+    file the dashboard's own read-only connection already discovered (never the shared
+    connection the trading loop itself uses -- CLAUDE.md section 6: "a background thread
+    cannot use the main thread's SQLite connection"), build the settings-write closure the
+    exact way ``python -m tbot.storage.config_sync`` itself does, and translate the result
+    into this one HTTP-shaped answer.
+    """
+    try:
+        from tbot.config import PAPER, active_profile
+        profile = active_profile()
+        if profile != PAPER:
+            return {"available": False,
+                    "note": f"refused: this host's active profile is {profile!r}, not paper "
+                            f"-- long_term's own proposals may only ever be applied or "
+                            f"dismissed on paper"}
+        if state.conn is None:
+            return {"available": False, "note": "no ledger attached"}
+
+        ok, ro_path = _ro_read(state, lambda ro: state._ro_path)
+        if not ok or not ro_path:
+            return {"available": False, "note": "no ledger file to write to"}
+
+        from tbot.learning.long_term_proposal_resolution import Refused, resolve_proposal
+        from tbot.storage import config_sync
+        from tbot.storage.db import connect
+
+        write_table = config_sync._open_table()
+
+        def apply_row(k: str, value: Any, note: str) -> Any:
+            return config_sync.apply_tuned_row(write_table, k, value, note=note)
+
+        write_conn = connect(ro_path)
+        try:
+            outcome = resolve_proposal(write_conn, key, action, config=(state.config or {}),
+                                       apply_row=apply_row, now=dt.datetime.now(dt.UTC))
+        finally:
+            write_conn.close()
+
+        if isinstance(outcome, Refused):
+            return {"available": True, "resolved": False, "key": key, "note": outcome.reason}
+        return {"available": True, "resolved": True, "key": outcome.key,
+                "outcome": outcome.outcome, "old_value": outcome.old_value,
+                "new_value": outcome.new_value, "resolved_at": outcome.resolved_at.isoformat()}
+    except ValueError as exc:
+        return {"available": False, "note": str(exc)}
+    except Exception as exc:                    # this route never raises
+        log.exception("long_term proposal %s for %r failed", action, key)
+        return {"available": False,
+                "note": f"the request could not be completed: {type(exc).__name__}"}
+
+
+def _resolve_manual_close_request(state: DashboardState, occ_symbol: str) -> dict[str, Any]:
+    """The body of the Sell button (LLM-CONSOLE Feature 7b, 14 Nov 2026) -- the second
+    deliberate, narrow exception to CLAUDE.md section 7's read-only rule, reusing the SAME
+    ``tbot.storage.manual_close.insert_request`` write path ``python -m tbot.ops.manual_close``
+    itself already uses, never a second, divergent one. ``tbot.ops.manual_close``'s own
+    docstring states "it imports nothing from ``tbot.web``, and the web layer imports nothing
+    from here" -- honoured here by calling the STORAGE module's functions directly rather than
+    that CLI module's own, so the two never need to import one another.
+
+    The one check this function duplicates rather than shares -- "is this symbol currently
+    open" -- is the same fresh portfolio rebuild ``tbot.ops.manual_close``'s own CLI already
+    does privately (``load_fills``/``rebuild_portfolio``, never ``state.portfolio``'s own,
+    possibly stale, cached view): CLAUDE.md section 4, "account state is recomputed for every
+    candidate, never once per tick."
+    """
+    try:
+        if state.conn is None:
+            return {"available": False, "note": "no ledger attached"}
+        cfg = state.config or {}
+        if not bool(cfg.get("manual_close_enabled", True)):
+            return {"available": True, "resolved": False,
+                    "note": "refused: manual_close_enabled is false, so the bot ignores this "
+                            "table"}
+
+        ok, ro_path = _ro_read(state, lambda ro: state._ro_path)
+        if not ok or not ro_path:
+            return {"available": False, "note": "no ledger file to write to"}
+
+        from tbot.storage.capital import load_capital_events
+        from tbot.storage.db import connect
+        from tbot.storage.manual_close import AlreadyPending, insert_request, table_present
+        from tbot.storage.trades import load_fills, rebuild_portfolio
+
+        now = dt.datetime.now(dt.UTC)
+        write_conn = connect(ro_path)
+        try:
+            if not table_present(write_conn):
+                return {"available": True, "resolved": False,
+                        "note": "refused: this ledger has no manual_close_request table yet"}
+            enabled = bool(cfg.get("capital_events_enabled", True))
+            events = load_capital_events(write_conn, strict=True) if enabled else []
+            fills = load_fills(write_conn, strict=True)
+            pf = rebuild_portfolio(write_conn, float(cfg.get("capital", 0.0)), fills=fills,
+                                   as_of=now, capital_events=list(events))
+            held = {p.occ_symbol for p in pf.open_positions}
+            if occ_symbol not in held:
+                return {"available": True, "resolved": False,
+                        "note": f"refused: {occ_symbol} is not a currently open position"}
+            write_conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = insert_request(write_conn, occ_symbol=occ_symbol, requested_at=now,
+                                     source="dashboard")
+            except AlreadyPending as exc:
+                write_conn.execute("ROLLBACK")
+                return {"available": True, "resolved": False, "note": str(exc)}
+            except Exception:
+                write_conn.execute("ROLLBACK")
+                raise
+            write_conn.execute("COMMIT")
+        finally:
+            write_conn.close()
+        return {"available": True, "resolved": True, "occ_symbol": occ_symbol,
+                "requested_at": row.requested_at}
+    except Exception as exc:                    # this route never raises
+        log.exception("manual close request for %r failed", occ_symbol)
+        return {"available": False,
+                "note": f"the request could not be completed: {type(exc).__name__}"}
+
+
 # ---- switches: every on/off setting, read from the live configuration ----
 #
 # UI-2b. The Feature status table was typed in: it still named a chain source
@@ -12335,6 +12801,49 @@ def create_app(state: DashboardState) -> FastAPI:
             log.exception("daily review board not readable")
             return {"available": False, "status": "unreadable", "days": None, "tokens": None,
                     "note": f"the daily review board could not be read: {type(exc).__name__}"}
+
+    @app.get("/api/llm_console")
+    def llm_console() -> dict[str, Any]:
+        """The per-strategy, per-day console (LLM-CONSOLE, 13 Nov 2026): the daily review and
+        day-chained discussion boards, the parameter tuner's live proposals and demotion
+        verdict, and shadow auto-promotion's history, merged by strategy -- see
+        ``_llm_console_payload``'s own docstring for the exact merge and what is deliberately
+        out of scope for this first cut.
+
+        Read-only, like every other panel here. Decides nothing and applies nothing.
+        """
+        try:
+            return _llm_console_payload(state, dt.datetime.now(dt.UTC))
+        except Exception as exc:                    # a panel never raises
+            log.exception("llm console not readable")
+            return {"available": False,
+                    "note": f"the llm console could not be read: {type(exc).__name__}"}
+
+    @app.post("/api/long_term/council_proposals/{key}/apply")
+    def long_term_council_proposal_apply(key: str) -> dict[str, Any]:
+        """Apply `long_term`'s own live, council-reviewed proposal for `key` -- the FIRST
+        write-capable route this dashboard has ever served (LLM-CONSOLE Feature 7, 14 Nov
+        2026). See `_resolve_long_term_proposal`'s own docstring for the full safety
+        discussion; every actual decision is made by `tbot.learning.
+        long_term_proposal_resolution.resolve_proposal`, never by this route itself.
+        """
+        return _resolve_long_term_proposal(state, key, "apply")
+
+    @app.post("/api/long_term/council_proposals/{key}/dismiss")
+    def long_term_council_proposal_dismiss(key: str) -> dict[str, Any]:
+        """Dismiss (reject) `long_term`'s own live proposal for `key` -- writes nothing to the
+        settings table, only records the outcome. See `_resolve_long_term_proposal`."""
+        return _resolve_long_term_proposal(state, key, "dismiss")
+
+    @app.post("/api/manual_close/{occ_symbol}/request")
+    def manual_close_request(occ_symbol: str) -> dict[str, Any]:
+        """The Sell button (LLM-CONSOLE Feature 7b, 14 Nov 2026): queue a manual close of
+        `occ_symbol` through the exact write path `python -m tbot.ops.manual_close` itself
+        already uses. See `_resolve_manual_close_request`'s own docstring for the full
+        discussion. Writing a request does not sell anything itself; the running bot picks it
+        up on its own next cycle, exactly as a CLI-written request already does.
+        """
+        return _resolve_manual_close_request(state, occ_symbol)
 
     @app.get("/api/switches")
     def switches() -> dict[str, Any]:

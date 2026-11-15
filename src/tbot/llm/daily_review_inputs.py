@@ -57,6 +57,7 @@ __all__ = [
     "MARKET_DETAIL_TOP_N",
     "POSTMORTEM_REQUIRED_COLUMNS",
     "SHADOW_FIRE_REQUIRED_COLUMNS",
+    "SIGNAL_DESK_FUNNEL_TAGS",
     "SNAPSHOT_BUDGET_S",
     "UNREADABLE_FIRES",
     "ChainHealthNote",
@@ -71,6 +72,7 @@ __all__ = [
     "market_detail_summary",
     "move_bucket_of",
     "opening_drive_fires_on",
+    "signal_desk_fires_on",
     "trades_today_for",
 ]
 
@@ -91,17 +93,38 @@ FUNNEL_REQUIRED_COLUMNS = frozenset(
     {"cycle_at", "market_date", "signal", "risk_allowed", "refusing_rule"})
 FUNNEL_SIGNAL_TABLE = SHADOW_PREDICTION_TABLE
 
-# The literal `shadow_prediction.signal` value each of these three proposers stamps,
-# mirroring tbot.learning.tier_promotion.STRATEGY_TAGS's own mapping for the same three
-# (confirmed 2026-11-09; a parity test holds this equal to that mapping and fails the
-# build on drift). strategy_space is deliberately absent: its shadow mode never writes
-# shadow_prediction at all (tier_promotion's own module docstring states this plainly) --
-# its funnel is read from its own shadow book instead, by a caller of this module, not
-# from this table.
-FUNNEL_SIGNAL_TAGS: dict[str, str] = {
+# CONSOLE-RELIABILITY (13 Nov 2026): signal_desk's own 10 tags (5 live signals, plain
+# and inverted -- e.g. "momentum"/"momentum_inverted"), DELIBERATELY duplicated here
+# rather than imported from `tbot.shadow_learning.compute.signal_desk.LIVE_SIGNALS` or
+# `tbot.learning.promotion.DESK_TAGS`: confirmed by reading
+# `tests/test_model_layer_import_boundary.py::test_the_model_layer_imports_only_what_it_may`
+# directly, nothing under `src/tbot/llm/` may import either module. A parity test
+# (`tests/test_signal_desk_funnel_covers_all_ten_tags.py`) holds this equal to the real
+# `DESK_TAGS` and fails the build on drift, the same pattern `FUNNEL_SIGNAL_TAGS` below
+# already uses for its own 3-strategy mirror of `tier_promotion.STRATEGY_TAGS`.
+SIGNAL_DESK_FUNNEL_TAGS: tuple[str, ...] = (
+    "conviction", "conviction_inverted",
+    "momentum", "momentum_inverted",
+    "mean_reversion", "mean_reversion_inverted",
+    "macd_cross", "macd_cross_inverted",
+    "negative_gamma", "negative_gamma_inverted",
+)
+
+# The literal `shadow_prediction.signal` value each of these proposers stamps, mirroring
+# tbot.learning.tier_promotion.STRATEGY_TAGS's own mapping for opening_drive/macd_rsi/
+# long_term (confirmed 2026-11-09; a parity test holds this equal to that mapping and
+# fails the build on drift). strategy_space is deliberately absent: its shadow mode never
+# writes shadow_prediction at all (tier_promotion's own module docstring states this
+# plainly) -- its funnel is read from its own shadow book instead, by a caller of this
+# module, not from this table. signal_desk's value is a TUPLE of all 10 of its own tags,
+# not a single string like the other three -- :meth:`ReviewInputsDoor.funnel` and
+# :meth:`.shadow_fires` both branch on this (`isinstance(signal, tuple)`) to build an
+# `IN (...)` query instead of a single `= ?`.
+FUNNEL_SIGNAL_TAGS: dict[str, str | tuple[str, ...]] = {
     "opening_drive": "opening_drive",
     "macd_rsi": "macd_rsi",
     "long_term": "long_term",
+    "signal_desk": SIGNAL_DESK_FUNNEL_TAGS,
 }
 
 LONG_TERM_PREDICTION_TABLE = "long_term_prediction"
@@ -109,6 +132,7 @@ FUNNEL_SIGNAL_TABLES: dict[str, str] = {
     "opening_drive": SHADOW_PREDICTION_TABLE,
     "macd_rsi": SHADOW_PREDICTION_TABLE,
     "long_term": LONG_TERM_PREDICTION_TABLE,
+    "signal_desk": SHADOW_PREDICTION_TABLE,
 }
 """Which table each :data:`FUNNEL_SIGNAL_TAGS` strategy's rows live in. ``long_term``'s left
 ``shadow_prediction`` for its own identically-shaped table in SEGREGATION Group E (11 Nov 2026);
@@ -432,10 +456,16 @@ def market_detail_summary(data_dir: str | Path, day: dt.date,
         top_gex_strikes=tuple(strikes[:top_n]), top_flow_contracts=tuple(contracts[:top_n]))
 
 
-def opening_drive_fires_on(data_dir: str | Path, day: dt.date) -> int:
+def opening_drive_fires_on(data_dir: str | Path, day: dt.date, *,
+                          ledger_path: str | Path | None = None) -> int:
     """Real fills today for the opening drive. Reuses
     :func:`tbot.llm.jev_inputs.read_drive_log` directly (already inside this package, so
-    importing it does not cross the model-layer boundary)."""
+    importing it does not cross the model-layer boundary).
+
+    ``ledger_path`` is accepted and ignored -- this reader's own fire log is a plain
+    JSON file under ``data_dir``, never the sqlite ledger. Accepted only so
+    :func:`trades_today_for` can call every reader through the same uniform signature
+    (see :func:`signal_desk_fires_on`, the one reader that actually needs it)."""
     from tbot.llm.jev_inputs import DRIVE_LOG_FILENAME, read_drive_log
 
     state = read_drive_log(Path(data_dir) / DRIVE_LOG_FILENAME, day)
@@ -466,29 +496,82 @@ def _taken_style_fires_on(path: Path, day: dt.date, *, taken_key: str) -> int:
     return len(taken)
 
 
-def macd_rsi_fires_on(data_dir: str | Path, day: dt.date) -> int:
+def macd_rsi_fires_on(data_dir: str | Path, day: dt.date, *,
+                      ledger_path: str | Path | None = None) -> int:
+    """``ledger_path`` is accepted and ignored -- see :func:`opening_drive_fires_on`'s
+    own docstring for why."""
     return _taken_style_fires_on(Path(data_dir) / "macd_rsi.json", day, taken_key="taken")
 
 
-def long_term_fires_on(data_dir: str | Path, day: dt.date) -> int:
+def long_term_fires_on(data_dir: str | Path, day: dt.date, *,
+                       ledger_path: str | Path | None = None) -> int:
+    """``ledger_path`` is accepted and ignored -- see :func:`opening_drive_fires_on`'s
+    own docstring for why."""
     return _taken_style_fires_on(Path(data_dir) / "long_term.json", day, taken_key="taken")
+
+
+def signal_desk_fires_on(data_dir: str | Path, day: dt.date, *,
+                        ledger_path: str | Path | None = None) -> int:
+    """Real fires today for signal_desk: `shadow_prediction` rows for any of its 10
+    own tags (:data:`SIGNAL_DESK_FUNNEL_TAGS`) with `risk_allowed=1` and `market_date`
+    matching `day` -- NEVER a UTC-parsed `cycle_at` (CLAUDE.md's own rule: the market's
+    date is Eastern, never UTC), the same reason :meth:`ReviewInputsDoor.funnel` already
+    filters by `market_date`, not by parsing a timestamp. `risk_allowed=1` matches the
+    other 3 strategies' own ENTRIES-TAKEN convention: a candidate the cost gate refused
+    was never a real trade, only an evaluated one.
+
+    **Found live, not assumed**: unlike the other 3 readers (each a plain JSON file
+    under `data_dir`, no database involved), this one needs the SQLITE LEDGER --
+    `data_dir` and the ledger's own path are NOT reliably the same directory. Confirmed
+    by this repo's own test rig (`tests/_jev_support.build_rig`): `data_dir` is
+    `tmp_path/"data"` while the ledger is `tmp_path/"tbot.sqlite3"` -- a sibling, not a
+    child. `ledger_path`, when given, is used directly; the `data_dir/tbot.sqlite3`
+    guess is only a fallback for a caller that genuinely has no better path (none do,
+    once `tbot.llm.shadow._run_daily_review`'s own call site passes `self.ledger.path`).
+
+    Returns :data:`UNREADABLE_FIRES`, never a guessed zero, when the ledger cannot be
+    opened or read (CLAUDE.md section 2).
+    """
+    path = Path(ledger_path) if ledger_path is not None else Path(data_dir) / "tbot.sqlite3"
+    if not path.exists():
+        return UNREADABLE_FIRES
+    placeholders = ",".join("?" * len(SIGNAL_DESK_FUNNEL_TAGS))
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=CONNECT_TIMEOUT_S)
+        try:
+            row = conn.execute(
+                f"SELECT COUNT(*) FROM {SHADOW_PREDICTION_TABLE} "
+                f"WHERE market_date = ? AND risk_allowed = 1 AND signal IN ({placeholders})",
+                (day.isoformat(), *SIGNAL_DESK_FUNNEL_TAGS)).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return UNREADABLE_FIRES
+    return row[0] if row is not None else UNREADABLE_FIRES
 
 
 _FIRES_READERS = {
     "opening_drive": opening_drive_fires_on,
     "macd_rsi": macd_rsi_fires_on,
     "long_term": long_term_fires_on,
+    "signal_desk": signal_desk_fires_on,
 }
 
 
-def trades_today_for(strategy: str, data_dir: str | Path, day: dt.date) -> int:
+def trades_today_for(strategy: str, data_dir: str | Path, day: dt.date, *,
+                     ledger_path: str | Path | None = None) -> int:
     """Real fills today for ``strategy``, or :data:`UNREADABLE_FIRES` when its own log
     cannot be read -- never a guessed zero (CLAUDE.md section 2).
+
+    ``ledger_path``, when given, is passed through to whichever reader actually needs
+    it (today, only :func:`signal_desk_fires_on` -- see its own docstring for why
+    ``data_dir`` alone is not reliably where its ledger lives). The other 3 readers
+    accept and ignore it.
 
     Raises :class:`KeyError` for a strategy this module does not know; a caller must
     name one of :data:`tbot.llm.daily_review.ReviewQuestion`'s own four.
     """
-    return _FIRES_READERS[strategy](data_dir, day)
+    return _FIRES_READERS[strategy](data_dir, day, ledger_path=ledger_path)
 
 
 class ReviewInputsDoor:
@@ -581,7 +664,9 @@ class ReviewInputsDoor:
         Raises :class:`KeyError` for ``strategy_space``, whose shadow mode never writes
         this table -- a caller must read its funnel from its own shadow book instead.
         ``long_term``'s rows are read from its own ``long_term_prediction``
-        (:data:`FUNNEL_SIGNAL_TABLES`).
+        (:data:`FUNNEL_SIGNAL_TABLES`). ``signal_desk``'s own tag is a TUPLE of all 10
+        of its live signals (plain and inverted) -- every one of them counts, not just
+        the first.
         """
         signal = FUNNEL_SIGNAL_TAGS[strategy]
         table = FUNNEL_SIGNAL_TABLES[strategy]
@@ -591,9 +676,17 @@ class ReviewInputsDoor:
                 problem = self._missing(conn, table, FUNNEL_REQUIRED_COLUMNS)
                 if problem:
                     return Unreadable(problem)
-                rows = conn.execute(
-                    f"SELECT risk_allowed, refusing_rule FROM {table} "
-                    f"WHERE market_date = ? AND signal = ?", (market_date, signal)).fetchall()
+                if isinstance(signal, tuple):
+                    placeholders = ",".join("?" * len(signal))
+                    rows = conn.execute(
+                        f"SELECT risk_allowed, refusing_rule FROM {table} "
+                        f"WHERE market_date = ? AND signal IN ({placeholders})",
+                        (market_date, *signal)).fetchall()
+                else:
+                    rows = conn.execute(
+                        f"SELECT risk_allowed, refusing_rule FROM {table} "
+                        f"WHERE market_date = ? AND signal = ?",
+                        (market_date, signal)).fetchall()
         except sqlite3.Error as exc:
             return Unreadable(f"FUNNEL_UNREADABLE {type(exc).__name__}")
         seen = len(rows)
@@ -727,7 +820,8 @@ class ReviewInputsDoor:
         and for the same reason (its shadow fires live in its own shadow book, never
         in ``shadow_prediction``) -- a caller must already special-case it the same
         way it already special-cases :meth:`funnel`. ``long_term``'s rows are read from its
-        own ``long_term_prediction`` (:data:`FUNNEL_SIGNAL_TABLES`).
+        own ``long_term_prediction`` (:data:`FUNNEL_SIGNAL_TABLES`). ``signal_desk``'s own
+        tag is a TUPLE of all 10 of its live signals, exactly like :meth:`funnel`.
         """
         signal = FUNNEL_SIGNAL_TAGS[strategy]
         table = FUNNEL_SIGNAL_TABLES[strategy]
@@ -737,11 +831,19 @@ class ReviewInputsDoor:
                 problem = self._missing(conn, table, SHADOW_FIRE_REQUIRED_COLUMNS)
                 if problem:
                     return Unreadable(problem)
-                rows = conn.execute(
-                    f"SELECT occ_symbol, right, strike, dte, risk_allowed, refusing_rule, "
-                    f"resolved, resolution FROM {table} "
-                    f"WHERE market_date = ? AND signal = ? ORDER BY cycle_at ASC",
-                    (market_date, signal)).fetchall()
+                if isinstance(signal, tuple):
+                    placeholders = ",".join("?" * len(signal))
+                    rows = conn.execute(
+                        f"SELECT occ_symbol, right, strike, dte, risk_allowed, refusing_rule, "
+                        f"resolved, resolution FROM {table} "
+                        f"WHERE market_date = ? AND signal IN ({placeholders}) "
+                        f"ORDER BY cycle_at ASC", (market_date, *signal)).fetchall()
+                else:
+                    rows = conn.execute(
+                        f"SELECT occ_symbol, right, strike, dte, risk_allowed, refusing_rule, "
+                        f"resolved, resolution FROM {table} "
+                        f"WHERE market_date = ? AND signal = ? ORDER BY cycle_at ASC",
+                        (market_date, signal)).fetchall()
         except sqlite3.Error as exc:
             return Unreadable(f"SHADOW_FIRES_UNREADABLE {type(exc).__name__}")
         out: list[ShadowFireNote] = []

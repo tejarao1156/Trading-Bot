@@ -171,6 +171,7 @@ from tbot.research.strategy import Verdict, eliminate
 from tbot.storage.config_table import BOUNDS
 from tbot.storage.db import write_lock
 from tbot.storage.shadow import PredictionRow, load_decision_features
+from tbot.storage.signal_desk_features import load_signal_desk_decision_features
 
 log = logging.getLogger(__name__)
 
@@ -484,6 +485,107 @@ def _long_term_target_dte_target(
 
 
 register_measured_target("long_term_target_dte", _long_term_target_dte_target)
+
+
+def _signal_desk_mean_reversion_rsi_low_target(
+        conn: sqlite3.Connection, independent_rows_list: list[PredictionRow]) -> float | None:
+    """The median ``chart_rsi`` among ``signal_desk``'s own independent WINNING
+    ``mean_reversion`` trades whose reading cleared the LOW (oversold) band.
+
+    ``signal_desk`` grades all five sub-signals as one unit (``tier_promotion``'s own "signal_desk
+    is one indivisible unit"), so ``independent_rows_list`` -- fed from ``strategy_outcomes_
+    since_version(conn, "signal_desk")`` -- holds every sub-signal's rows mixed together, never
+    ``mean_reversion``'s alone. Filtered here on ``row.signal == "mean_reversion"`` first, the
+    same discipline ``_macd_rsi_rsi_low_target`` needs no equivalent of (``macd_rsi`` has no
+    sibling sub-signals sharing its own eligibility count).
+
+    Reads each row's own ``chart_rsi`` from ``signal_desk_decision_features`` (SIGNAL-DESK-
+    MAXIMAL-CAPTURE, 13 Nov 2026) -- the actual RSI reading on the bar that fired this specific
+    trade -- keyed by ``(cycle_at, signal_name)``, this table's own primary key, never
+    ``(cycle_at, occ_symbol)`` as ``shadow_decision_features``'s table is (most ``signal_desk``
+    readings never reach a contract at all, so most rows here have no ``occ_symbol`` to key on;
+    see that module's own docstring).
+
+    ``mean_reversion`` can only ever fire its LOW band with ``chart_rsi <= rsi_low``, and
+    ``BOUNDS["signal_desk_mean_reversion_rsi_low"]`` caps ``rsi_low`` itself at 45 while
+    ``BOUNDS["signal_desk_mean_reversion_rsi_high"]`` floors ``rsi_high`` at 55 -- the same
+    disjoint-bounds trick :func:`_macd_rsi_rsi_low_target` uses to separate the two sides
+    without a stored ``side`` column, reused here rather than re-derived.
+
+    A LOSS row says nothing about where the threshold should sit, and the median -- not a
+    fitted boundary -- for the same thin-sample reason every other function in this file gives.
+    A decision, not a validated finding: nothing here has measured whether moving this
+    threshold this way would improve this signal's real expectancy (this repository's own
+    sweep measured ``mean_reversion`` below chance, see ``signal_desk.py``'s module docstring).
+
+    ``None`` -- never a guessed number -- when there are zero winning ``mean_reversion`` trades
+    with a readable, in-band ``chart_rsi``.
+    """
+    features = load_signal_desk_decision_features(conn, signal_name="mean_reversion")
+    _, low_ceiling = BOUNDS["signal_desk_mean_reversion_rsi_low"]
+    values = []
+    for row in independent_rows_list:
+        if row.signal != "mean_reversion" or row.resolution != "WIN" or row.cycle_at is None:
+            continue
+        feature_row = features.get((row.cycle_at.isoformat(), "mean_reversion"))
+        if feature_row is None:
+            continue
+        rsi = feature_row.get("chart_rsi")
+        if rsi is None or rsi > low_ceiling:
+            continue
+        values.append(rsi)
+    if not values:
+        return None
+    return statistics.median(values), len(values)
+
+
+register_measured_target("signal_desk_mean_reversion_rsi_low",
+                         _signal_desk_mean_reversion_rsi_low_target)
+
+
+def _signal_desk_mean_reversion_rsi_high_target(
+        conn: sqlite3.Connection, independent_rows_list: list[PredictionRow]) -> float | None:
+    """The mirror of :func:`_signal_desk_mean_reversion_rsi_low_target`: the median
+    ``chart_rsi`` among ``signal_desk``'s own independent WINNING ``mean_reversion`` trades
+    whose reading cleared the HIGH (overbought) band.
+
+    ``chart_rsi >= BOUNDS["signal_desk_mean_reversion_rsi_high"][0]`` (55) separates every
+    HIGH-band reading from every LOW-band one exactly -- see that function's own docstring for
+    why this split needs no stored side column, and for why ``row.signal == "mean_reversion"``
+    is filtered first (signal_desk's five sub-signals share one eligibility count). Every other
+    reason (WINS only, median not a fitted boundary, a decision rather than a validated
+    finding) is identical to that function and is not repeated here.
+
+    ``None`` -- never a guessed number -- when there are zero winning trades with a readable,
+    in-band ``chart_rsi``.
+    """
+    features = load_signal_desk_decision_features(conn, signal_name="mean_reversion")
+    high_floor, _ = BOUNDS["signal_desk_mean_reversion_rsi_high"]
+    values = []
+    for row in independent_rows_list:
+        if row.signal != "mean_reversion" or row.resolution != "WIN" or row.cycle_at is None:
+            continue
+        feature_row = features.get((row.cycle_at.isoformat(), "mean_reversion"))
+        if feature_row is None:
+            continue
+        rsi = feature_row.get("chart_rsi")
+        if rsi is None or rsi < high_floor:
+            continue
+        values.append(rsi)
+    if not values:
+        return None
+    return statistics.median(values), len(values)
+
+
+register_measured_target("signal_desk_mean_reversion_rsi_high",
+                         _signal_desk_mean_reversion_rsi_high_target)
+"""``signal_desk_macd_cross_floor`` stays unregistered, deliberately: it is a strength-curve
+floor in confidence units (0.0-0.70), not a gate threshold in the same units as any raw feature
+this repository captures (``chart_macd_histogram`` is in price units) -- there is no principled
+conversion from "the median histogram value among winners" to "the floor value" any more than
+there is for ``long_term_stop_fraction``/``long_term_take_profit_fraction`` (reason 3 above).
+``propose_nudge`` honestly returns :class:`Insufficient` with "no measured-target method is
+implemented for this key yet" for it, the same honest-absence pattern as those two keys."""
 
 
 def _dead_zone_floor(key: str) -> float:

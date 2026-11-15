@@ -191,8 +191,14 @@ def propose_signal_desk(
             continue
         for tag, invert in ((name, False), (f"{name}_inverted", True)):
             try:
-                reading = reading_for(view, name, invert=invert,
-                                      chart_cap=chart_cap)
+                reading = reading_for(
+                    view, name, invert=invert, chart_cap=chart_cap,
+                    mean_reversion_rsi_low=float(config.get(
+                        "signal_desk_mean_reversion_rsi_low", 30.0)),
+                    mean_reversion_rsi_high=float(config.get(
+                        "signal_desk_mean_reversion_rsi_high", 70.0)),
+                    macd_cross_floor=float(config.get(
+                        "signal_desk_macd_cross_floor", 0.20)))
             except Exception as exc:
                 # Caught here, at the narrowest point, so one signal's defect
                 # cannot be mistaken for another's and cannot cost the rest

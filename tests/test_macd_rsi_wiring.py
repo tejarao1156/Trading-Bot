@@ -493,10 +493,17 @@ BASE_DIGESTS: dict[str, str] = {
     # `Application._record_signal_readings`. No decision changes: every existing report line,
     # `readings_out` entry, and returned intent is unchanged. Every other function above still
     # matches.
+    # CONSOLE-RELIABILITY (13 Nov 2026) edited `propose_signal_desk` on purpose: the per-signal
+    # call to `reading_for` now also passes `mean_reversion_rsi_low`/`_high`/`macd_cross_floor`,
+    # read from the live config, so signal_desk's own first two real tunable parameters
+    # (`tier_promotion.TUNABLE_KEYS["signal_desk"]`) actually reach the signal that reads them.
+    # No other decision changes; every existing report line, `readings_out` entry, and returned
+    # intent is unchanged for the un-tuned (default) case. Every other function above still
+    # matches.
     "select_contract": "751e1a7af8a1c2fe3ae83d4fd89dc77b9438d54af9b1a862d6cdea71d7ec5f90",
     "read_drive": "300f6759cfd62c92bdea96adde1793169c440993fc47672862d3547c8e0ae6b5",
     "DriveFilter": "fdf118a46b65aec72c8caed75d68b0fdb0f18e6639f8edf46dac8c9c6f6d16b4",
-    "propose_signal_desk": "be2a9b55e85aaa6e9703b98aa6bc60145e20b97ce1b0e955d0a0a804cac8cf00",
+    "propose_signal_desk": "5d442bd683ad931becd36931fc0af8a388bf5b8340101a92f9a056fa992d369f",
     "_opening_drive_intents": "770fa8bcf636d0de677e440bafb96d01b5786a6b54c483c5ecf357a279a434ff",
 }
 

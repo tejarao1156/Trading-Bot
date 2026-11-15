@@ -18,6 +18,7 @@ import copy
 import datetime as dt
 import json
 import logging
+import logging.handlers
 import math
 import os
 import signal
@@ -5050,7 +5051,19 @@ def watchdog_timeout_s(config: Mapping) -> float:
     return max(WATCHDOG_TIMEOUT_S, WATCHDOG_CYCLES * cadence)
 
 
-def configure_logging(level: int = logging.INFO) -> None:
+DEFAULT_LOG_MAX_BYTES = 100_000_000
+"""CONSOLE-RELIABILITY (13 Nov 2026): one rotated segment. Generous -- a small fraction
+of real disk headroom -- so the file's own "multi-outage liveness record" purpose
+(see :func:`configure_logging`'s own docstring) survives in substance, just bounded."""
+DEFAULT_LOG_BACKUP_COUNT = 20
+"""Kept segments beyond the live one: ``DEFAULT_LOG_MAX_BYTES`` times this is the real
+disk ceiling (~2GB), still a small fraction of real headroom, and enough history to
+span several outages, not just the most recent one."""
+
+
+def configure_logging(level: int = logging.INFO, *, log_path: Path | None = None,
+                      max_bytes: int = DEFAULT_LOG_MAX_BYTES,
+                      backup_count: int = DEFAULT_LOG_BACKUP_COUNT) -> None:
     """Stamp the log in Eastern, like every other time in this system.
 
     The default stamps the machine's local zone. On a CDT machine that put
@@ -5060,6 +5073,15 @@ def configure_logging(level: int = logging.INFO) -> None:
 
     The standing rule is that the market's clock is Eastern and never the
     machine's, and the log is where that rule is read most often.
+
+    CONSOLE-RELIABILITY (13 Nov 2026): ``log_path``, when given, adds a bounded
+    ``RotatingFileHandler`` at that path ALONGSIDE the console handler
+    ``logging.basicConfig`` already installs -- never in place of it, since an
+    orchestration script under the research tree and a real test
+    (``tests/test_llm_gate_secrets.py``) both depend on console output surviving this
+    call. ``log_path=None`` (the default) adds no file handler at all, byte for byte
+    the behavior every existing bare call (``configure_logging()``) already relied on
+    -- this function never writes a file unless explicitly asked to.
     """
     logging.basicConfig(
         level=level,
@@ -5081,6 +5103,18 @@ def configure_logging(level: int = logging.INFO) -> None:
         force=True,
     )
     logging.Formatter.converter = lambda *_: dt.datetime.now(ET).timetuple()
+    if log_path is not None:
+        # `RotatingFileHandler` does not create its own parent directory -- it raises
+        # `FileNotFoundError` instead, confirmed by a real test failure while building
+        # this. `service.py`'s own plist-rendering code already creates this exact
+        # kind of directory the same way (`logs.mkdir(parents=True, exist_ok=True)`).
+        Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(
+            log_path, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8")
+        handler.setLevel(level)
+        handler.setFormatter(logging.Formatter(
+            fmt="%(asctime)s ET %(levelname)-7s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+        logging.getLogger().addHandler(handler)
 
 
 CHAIN_GROUP = "option_chain"
@@ -9901,7 +9935,13 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # a caller that passes `env` is unaffected: both readers then read `env`.
     load_dotenv()
     config = load_config(env)
-    configure_logging()
+    # CONSOLE-RELIABILITY (13 Nov 2026): off by default (`log_rotation_dir` defaults to
+    # "", same sentinel `sqlite_path`/`parquet_dir` already use) -- every existing test
+    # that calls `build()` with no opinion on this key keeps writing no file at all,
+    # exactly as before. The operator turns this on explicitly for the real deployment.
+    log_rotation_dir = config.get("log_rotation_dir") or None
+    configure_logging(
+        log_path=Path(log_rotation_dir) / "tbot.err.log" if log_rotation_dir else None)
 
     # The merged environment, exactly what every reader below that is not
     # arming a venue (which reads the pre-dotenv host environment instead --

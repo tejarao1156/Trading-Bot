@@ -205,11 +205,18 @@ def test_signal_desk_every_signal_also_runs_inverted():
 
 def test_signal_desk_mean_reversion_is_the_textbook_contrarian():
     """The rulebook says mean_reversion reads RSI<=30 as up and RSI>=70 as down -- the exact
-    opposite sense from momentum/macd_cross (which read a chart extension/cross directly)."""
+    opposite sense from momentum/macd_cross (which read a chart extension/cross directly).
+
+    CONSOLE-RELIABILITY (13 Nov 2026): 30.0/70.0 are now `rsi_low`/`rsi_high` keyword
+    defaults, not inline literals in the comparison, so signal_desk's own call site can
+    tune them via config -- the defaults themselves still carry the rulebook's numbers.
+    """
     from tbot.shadow_learning.research import lab_signals
     source = inspect.getsource(lab_signals.mean_reversion)
-    assert "r <= 30.0" in source and 'direction = "up"' in source
-    assert "r >= 70.0" in source and 'direction = "down"' in source
+    assert "rsi_low: float = 30.0" in source
+    assert "rsi_high: float = 70.0" in source
+    assert "r <= rsi_low" in source and 'direction = "up"' in source
+    assert "r >= rsi_high" in source and 'direction = "down"' in source
 
 
 def test_signal_desk_money_gate_is_paper_only():

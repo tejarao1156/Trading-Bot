@@ -1415,6 +1415,18 @@ WRITE_METHODS = frozenset({"post", "put", "patch", "delete"})
 # path; it is listed here so it is treated as one.
 MUTATING = WRITE_METHODS | frozenset({"websocket"})
 
+# LLM-CONSOLE Features 7 and 7b (14 Nov 2026): the dashboard's first-ever deliberate,
+# operator-authorized write routes -- CLAUDE.md section 7's own override, never a general
+# loosening of this check. Pinned by exact (method, path) pair, the same discipline
+# ``tests/test_no_control_exists_anywhere_on_the_page.py`` already holds the page's own
+# markup/JS to for these same two actions; a THIRD write route anywhere, or either of
+# these two under a different path or method, is still caught.
+WRITE_ROUTES_EXCEPTED: frozenset[tuple[str, str]] = frozenset({
+    ("post", "/api/long_term/council_proposals/{key}/apply"),
+    ("post", "/api/long_term/council_proposals/{key}/dismiss"),
+    ("post", "/api/manual_close/{occ_symbol}/request"),
+})
+
 # Registrations that put a handler on the app without a method-named decorator.
 # Each one was a hole: the first version filtered on the decorator's attribute
 # name, so every form below was invisible to it.
@@ -2161,11 +2173,17 @@ def read_only(graph: CallGraph, module: str = API) -> tuple[bool, str]:
     ``route.methods`` with the write verbs and therefore cannot see a
     websocket, because a ``WebSocketRoute`` has no ``methods`` at all.
     """
+    # The exception is scoped to the REAL api module by name, never bare (method, path):
+    # a synthetic test module reusing these exact strings to probe for a bypass must still
+    # be caught, so it is, here.
+    excepted = WRITE_ROUTES_EXCEPTED if module == API else frozenset()
     routes = live_routes(module)
     declared = http_routes(graph, module)
-    handlers = [r for r in declared if r[0] in MUTATING or r[0] == "unknown"]
+    handlers = [r for r in declared if (r[0] in MUTATING or r[0] == "unknown")
+               and (r[0], r[1]) not in excepted]
     if routes is not None:
-        bad = [(m, path, kind) for m, path, kind in routes if m in MUTATING]
+        bad = [(m, path, kind) for m, path, kind in routes
+              if m in MUTATING and (m, path) not in excepted]
         unknown = [(m, path, kind) for m, path, kind in routes if m == "unknown"]
         if bad:
             listed = ", ".join(f"{m.upper()} {path} [{kind}]" for m, path, kind in bad)
@@ -2186,13 +2204,15 @@ def read_only(graph: CallGraph, module: str = API) -> tuple[bool, str]:
             return False, (f"the built routing table is clean, but {module} defines a "
                            f"mutating handler: {listed}")
         return True, (f"{len(routes)} method/path pairs on the built application, "
-                      "every one of them GET/HEAD/OPTIONS; no websocket, no mount "
-                      "that answers anything else, and the module declares no "
-                      "mutating handler even unregistered")
+                      "every one of them GET/HEAD/OPTIONS or one of the "
+                      f"{len(excepted)} pinned, operator-authorized write routes; no "
+                      "websocket, no mount that answers anything else, and the module "
+                      "declares no OTHER mutating handler even unregistered")
 
     # -- degraded mode: the parse tree ------------------------------------
     declared = http_routes(graph, module)
-    writes = [r for r in declared if r[0] in MUTATING]
+    writes = [r for r in declared
+             if r[0] in MUTATING and (r[0], r[1]) not in excepted]
     if writes:
         listed = ", ".join(f"{m.upper()} {path} (line {ln})" for m, path, ln in writes)
         return False, (f"{module} could not be built; from the parse tree, "
