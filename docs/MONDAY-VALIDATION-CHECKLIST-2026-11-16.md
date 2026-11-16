@@ -43,6 +43,7 @@ insufficient data / could not verify · ⬜ not yet checked.
 | 16 | shadow_decision_features insert fix | ⬜ | ⬜ |
 | 17 | Full regression suite (no new failures) | ⬜ | ⬜ |
 | 18 | UI / dashboard — cross-cutting render check (all pages, all new panels) | ⬜ | ⬜ |
+| 19 | The 3 write-capable dashboard buttons: Sell, Apply, Reject | ⬜ | ⬜ |
 
 When you check an item: edit its row above (fill in the real time, e.g.
 `09:37 ET`, and the status mark), then go to that item's section below and
@@ -212,6 +213,66 @@ the UI as a whole, which nothing else does.
   and `tests/test_no_control_exists_anywhere_on_the_page.py` — all green.
 - Evidence read:
 - **Suggested fix (if 🔴):**
+
+### 19. The 3 write-capable dashboard buttons: Sell, Apply, Reject
+These are the ONLY controls that exist anywhere on this dashboard — confirmed
+by `tests/test_no_control_exists_anywhere_on_the_page.py`, which pins the
+exact count (3) and the exact markup of each; a 4th button of any kind, or
+either of these in different markup, fails that test. There is **no Buy
+button anywhere** — opening a new position from the dashboard remains
+impossible, untouched by any of this.
+
+**Sell** (`src/tbot/web/static/index.html`, built by `manualCloseButtonHtml`,
+shipped `43724ed6`, "LLM-CONSOLE Feature 7b", 14 Nov 2026):
+- Markup: `<button class="lc-act" data-action="sell" data-key="${s}">Sell</button>`,
+  one per currently-open position row.
+- Click → `POST /api/manual_close/${occ_symbol}/request`, handled by
+  `_resolve_manual_close_request` (`src/tbot/web/api.py:8295`).
+- That handler does **not** place an order. It inserts one row into
+  `manual_close_request` via `tbot.storage.manual_close.insert_request` —
+  the exact same write path the original CLI tool
+  (`python -m tbot.ops.manual_close`, 9 Nov 2026) already used. It first
+  rebuilds the portfolio fresh from fills (never a cached/stale view) to
+  confirm the symbol is actually open, refuses if `manual_close_enabled` is
+  off or the table doesn't exist yet, and refuses (never silently queues) on
+  an already-pending request for the same symbol.
+- The running bot picks the row up on its **next cycle** (~1 minute, no
+  restart needed) via `Application._apply_manual_close_requests` →
+  `Engine.manual_close_requested`, which short-circuits that one lot to
+  `ExitReason.OPERATOR_MANUAL` and sells it through the **exact same
+  order-building code every other exit reason already uses** — confirmed:
+  never a second, parallel order-submission path.
+- A restart replays nothing special: the row stays `pending` on disk until
+  picked up.
+
+**Apply / Reject** (built by `lcProposalRowHtml`, shipped `43724ed6`,
+"LLM-CONSOLE Feature 7", 14 Nov 2026) — **not buy/sell at all**:
+- Markup: `<button class="lc-act" data-action="apply"|"dismiss" data-key="${k}">Apply|Reject</button>`,
+  one pair per pending `long_term` parameter-tuner proposal (e.g. a proposed
+  change to `long_term_stop_fraction`).
+- Click → `POST /api/long_term/council_proposals/{key}/apply` or `/dismiss`
+  (`src/tbot/web/api.py:12822`), handled by code that re-checks
+  `active_profile() == PAPER` **independently** of whatever `state.config`
+  says and refuses outright on any other profile, then calls
+  `tbot.learning.long_term_proposal_resolution.resolve_proposal`, which
+  writes the settings row through `tbot.storage.config_sync.apply_tuned_row`
+  — the same validated write path every other settings change in this repo
+  uses.
+- This changes a settings VALUE (a tunable parameter), never places or
+  closes a trade.
+
+**The gap to flag, not fix:** both of these are, in their own docstrings,
+explicitly named as deliberate exceptions to CLAUDE.md section 7's rule
+("The dashboard is read-only... Enforced by test"). Every OTHER exception
+anywhere in CLAUDE.md gets a dated, explicit writeup (what changed, why,
+"paper only, enforced", a rollback). **This one has none** — grepped the
+live CLAUDE.md for "manual_close", "UI-7", "sell button": zero hits. This is
+not something either scheduled check should try to fix; it's a documentation
+decision for the operator: either write the CLAUDE.md entry this repo's own
+convention requires, or reconsider whether these buttons should exist.
+- Evidence read:
+- **Suggested fix (if 🔴):** (N/A for the missing-CLAUDE.md-entry gap — flag
+  it for the operator's decision, do not write the entry yourself.)
 
 ## Rules for whoever (or whatever) fills this in
 
