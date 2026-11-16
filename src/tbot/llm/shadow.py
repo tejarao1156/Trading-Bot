@@ -119,6 +119,7 @@ from tbot.llm.daily_review_inputs import (
     FunnelNote,
     GexSeriesNote,
     MarketDetailSummary,
+    PriceActionNote,
     ReviewInputsDoor,
     market_detail_summary,
     trades_today_for,
@@ -155,13 +156,18 @@ from tbot.llm.param_council import (
     ParamCouncilAnswer,
     aggregate,
     build_prompt,
+    direction_of,
     parse_reply,
+    range_pct_of,
     related_settings_for,
+    strategy_trade_summary,
 )
 from tbot.llm.param_council_inputs import ProposalDoor, ProposedRow
 from tbot.llm.prompt_shape import estimate_tokens
+from tbot.llm.proposal_history_inputs import ProposalHistoryDoor
 from tbot.llm.quota import QuotaLedger
 from tbot.llm.router import DEFAULT_QUOTAS, FreeFirstRouter, ModelSpec
+from tbot.llm.run_now_inputs import RunNowDoor
 from tbot.llm.shadow_views import ViewStatus, outcome_of
 from tbot.llm.spend import SpendLedger
 from tbot.market_calendar import ET, Session, session_for
@@ -445,12 +451,18 @@ def _write_council_state(path: Path, day: dt.date) -> None:
 class CouncilOutcome:
     """CONSOLE-RELIABILITY (13 Nov 2026): mirrors :class:`tbot.llm.daily_review_board.
     ReviewOutcome` exactly, for ``_ask_council``'s own gate. See that class's own
-    docstring for the field meanings and the old-schema backward-compatibility rule."""
+    docstring for the field meanings and the old-schema backward-compatibility rule.
+
+    ``last_run_now_request_id`` (RUN-NOW-TRIGGER, 15 Nov 2026, schema 3): the highest
+    ``run_now_request.id`` this gate has already acted on, or ``None`` -- including for
+    any file written before this field existed (schema 1 or 2), which correctly reads as
+    "never consumed any run-now request" rather than erroring or guessing."""
 
     date: dt.date
     status: str
     attempts: int
     last_error: str | None
+    last_run_now_request_id: int | None = None
 
 
 def _read_council_outcome(path: Path) -> CouncilOutcome | None:
@@ -484,16 +496,23 @@ def _read_council_outcome(path: Path) -> CouncilOutcome | None:
     last_error = doc.get("last_error")
     if last_error is not None and not isinstance(last_error, str):
         return None
-    return CouncilOutcome(date=day, status=status, attempts=attempts, last_error=last_error)
+    run_now_id = doc.get("last_run_now_request_id")     # absent on schema 1/2: None, correct
+    if run_now_id is not None and (not isinstance(run_now_id, int)
+                                   or isinstance(run_now_id, bool)):
+        run_now_id = None
+    return CouncilOutcome(date=day, status=status, attempts=attempts, last_error=last_error,
+                          last_run_now_request_id=run_now_id)
 
 
 def _write_council_outcome(path: Path, day: dt.date, *, status: str, attempts: int,
-                           last_error: str | None) -> None:
+                           last_error: str | None,
+                           last_run_now_request_id: int | None = None) -> None:
     """Mirrors :func:`tbot.llm.daily_review_board.write_review_outcome` exactly."""
     if status not in ("ok", "failed"):
         raise ValueError(f"status must be 'ok' or 'failed', got {status!r}")
-    doc = {"schema": 2, "last_nightly_run_date": day.isoformat(), "status": status,
-           "attempts": int(attempts), "last_error": last_error}
+    doc = {"schema": 3, "last_nightly_run_date": day.isoformat(), "status": status,
+           "attempts": int(attempts), "last_error": last_error,
+           "last_run_now_request_id": last_run_now_request_id}
     write_atomic(path, json.dumps(doc) + "\n")
 
 
@@ -599,6 +618,7 @@ class Shadow:
         # proposal`` is a table in it, not a separate file.
         self.catalog = ModelCatalog(api_key=self.key)
         self.council_door = ProposalDoor(ledger_path)
+        self.run_now_door = RunNowDoor(ledger_path)
         self._council_quota_ledger_inst: QuotaLedger | None = None
         self._council_egress: council_client.Egress | None = None
         # The paid council panel's own real spend, on its own file -- never
@@ -1200,9 +1220,15 @@ class Shadow:
         state_path = self.data_dir / COUNCIL_STATE_FILENAME
         outcome = _read_council_outcome(state_path)
         today_outcome = outcome if outcome is not None and outcome.date == day else None
+        already_consumed = outcome.last_run_now_request_id if outcome is not None else None
+        pending_id = self.run_now_door.latest_request_id()
+        run_now_pending = (
+            pending_id is not None and pending_id != already_consumed
+            and self._tuner_has_consumed_run_now_request(pending_id))
         if today_outcome is not None and (
                 today_outcome.status == "ok"
-                or today_outcome.attempts >= MAX_COUNCIL_ATTEMPTS):
+                or today_outcome.attempts >= MAX_COUNCIL_ATTEMPTS
+        ) and not run_now_pending:
             return                              # done for today, or out of retries
         session = session_for(day)
         if session is None:
@@ -1217,7 +1243,7 @@ class Shadow:
         ticket = admission.ticket
         attempts = (today_outcome.attempts + 1) if today_outcome is not None else 1
         try:
-            self._run_council(report, now, day)
+            self._run_council(report, now, day, force_fresh=run_now_pending)
         except Exception as exc:
             report.errors.append(f"council failed: {type(exc).__name__}")
             log.error("the council pass failed", exc_info=True)
@@ -1226,11 +1252,31 @@ class Shadow:
             status, last_error = "ok", None
         finally:
             gate.settle(ticket, SettleInfo(Disposition.RELEASED))
+        consumed_id = pending_id if run_now_pending else already_consumed
         _write_council_outcome(state_path, day, status=status, attempts=attempts,
-                               last_error=last_error)
+                               last_error=last_error, last_run_now_request_id=consumed_id)
         console_history.record_outcome(
             self.data_dir / console_history.FILENAME, day,
             field="council_status", status=status, now=now)
+
+    def _tuner_has_consumed_run_now_request(self, request_id: int) -> bool:
+        """RUN-NOW-TRIGGER (15 Nov 2026): the cross-process race fix. Reads
+        ``parameter_tuner_nightly.json`` -- the MAIN BOT's own state file, in this same
+        ``data_dir`` -- via plain file I/O, never an import (``tbot.llm`` may not import
+        ``tbot.learning``). Without this check, the council could review whatever
+        ``strategy_parameter_proposal`` rows already exist -- possibly stale, pre-click
+        ones -- before the main bot's own tuner pass has written the fresh proposal this
+        click was meant to produce, permanently marking the id consumed with nothing new
+        to show for it. ``False`` on anything unreadable: defer, never guess ready.
+        """
+        path = self.data_dir / "parameter_tuner_nightly.json"
+        try:
+            raw = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return False
+        consumed = raw.get("last_run_now_request_id") if isinstance(raw, dict) else None
+        return (isinstance(consumed, int) and not isinstance(consumed, bool)
+               and consumed >= request_id)
 
     def _council_configured_models(self, env_name: str) -> tuple[str, ...]:
         """The operator's own ordered model-id list for ``env_name``, or ``()`` when
@@ -1256,7 +1302,8 @@ class Shadow:
         wanted = set(model_ids)
         return [m for m in usable if m.model_id in wanted][:COUNCIL_SIZE]
 
-    def _run_council(self, report: PassReport, now: dt.datetime, day: dt.date) -> None:
+    def _run_council(self, report: PassReport, now: dt.datetime, day: dt.date, *,
+                     force_fresh: bool = False) -> None:
         if self._council_egress is None:
             report.errors.append("council: no egress (no credential)")
             return
@@ -1311,9 +1358,10 @@ class Shadow:
         entries: list[dict] = []
         for row in rows:
             existing = prior_by_key.get((row.strategy, row.key))
-            if existing is not None and param_council_board.matches_reviewed_proposal(
-                    existing, current_value=row.current_value,
-                    proposed_value=row.proposed_value):
+            if not force_fresh and existing is not None and (
+                    param_council_board.matches_reviewed_proposal(
+                        existing, current_value=row.current_value,
+                        proposed_value=row.proposed_value)):
                 entries.append(existing)          # unchanged since it was last reviewed
                 continue
             entries.append(self._review_one(primary_panel, backup_panel, row, now, day))
@@ -1336,6 +1384,48 @@ class Shadow:
             proposed_at=row.proposed_at, verdict=verdict, panel_asked=asked,
             all_answers=answers, reviewed_at=now)
 
+    def _council_full_context(self, row: ProposedRow, day: dt.date) -> tuple[
+            Mapping[str, str], str | None, str | None]:
+        """Assembles the three pieces of real context the RUN-COUNCIL-NOW override adds:
+        every live strategy's recent real trade history (:func:`strategy_trade_summary`,
+        from :meth:`ReviewInputsDoor.recent_closed_trades`), TSLA's real day performance
+        (:meth:`ReviewInputsDoor.price_action`), and this setting's own recommendation
+        trend (:class:`ProposalHistoryDoor`, redacted to direction/magnitude, never a raw
+        value -- the one thing besides the OCC symbol this override still never sends
+        onto the wire). Each piece degrades to an honest "not available" on its own if
+        unreadable; one missing piece never blocks the others.
+        """
+        door = ReviewInputsDoor(self.ledger.path)
+        summaries: dict[str, str] = {}
+        for strategy in ("opening_drive", "macd_rsi", "long_term", "signal_desk"):
+            trades = door.recent_closed_trades(strategy, limit=8)
+            if isinstance(trades, Unreadable):
+                continue
+            tuples = [(t.occ_symbol, t.net, None if t.net is None else t.net > 0)
+                     for t in trades]
+            summaries[strategy] = strategy_trade_summary(strategy, tuples)
+
+        price = door.price_action(day)
+        market_summary = (
+            f"TSLA opened {price.open_spot:.2f}, high {price.high_spot:.2f}, low "
+            f"{price.low_spot:.2f}, closed {price.close_spot:.2f} "
+            f"({'+' if (price.pct_move or 0) >= 0 else ''}{price.pct_move:.2f}% within "
+            f"the session)."
+            if isinstance(price, PriceActionNote) and price.pct_move is not None else None)
+
+        history_door = ProposalHistoryDoor(self.ledger.path)
+        recent_values = history_door.recent(row.strategy, row.key, limit=6)
+        prior_values = [v for v in recent_values if v != row.proposed_value]
+        trend = None
+        if prior_values:
+            pct = range_pct_of(row.key, row.current_value, prior_values[0])
+            direction = direction_of(row.current_value, prior_values[0])
+            trend = (f"the most recent prior recommendation for this setting moved "
+                    f"{direction} by about {pct}% of its allowed range" if pct is not None
+                    else f"the most recent prior recommendation moved {direction}; its "
+                         f"size as a share of the allowed range is not available")
+        return summaries, market_summary, trend
+
     def _council_ask_panel(self, panel: list[ModelSpec], row: ProposedRow, now: dt.datetime,
                            day: dt.date) -> tuple[int, list[tuple[str, ParamCouncilAnswer]],
                                                   AggregateVerdict]:
@@ -1348,12 +1438,23 @@ class Shadow:
         other active setting names (:func:`related_settings_for`) -- the same
         one prompt every panel model in ``panel`` is asked, in the SAME one call
         each (:meth:`_post_council`), never a second round trip for the other
-        four questions.
+        four questions. RUN-COUNCIL-NOW (15 Nov 2026): also the real trade/market/
+        trend context from :meth:`_council_full_context`, refused outright
+        (never scrubbed) if :func:`leaks_account_state` ever fires on the built
+        prompt -- the same backstop :meth:`_run_daily_review` already has on its own
+        enriched prompt, which this one lacked until now.
         """
+        trade_summaries, market_summary, trend = self._council_full_context(row, day)
         prompt = build_prompt(
             row.strategy, row.key, row.current_value, row.proposed_value,
             trading_days_spanned=row.trading_days_spanned, independent_n=row.independent_n,
-            related_settings=related_settings_for(row.strategy, row.key))
+            related_settings=related_settings_for(row.strategy, row.key),
+            strategy_trade_summaries=trade_summaries, market_summary=market_summary,
+            recent_proposal_trend=trend)
+        if prompt is not None and leaks_account_state(prompt):
+            # Refused rather than scrubbed, the same choice _ask_daily_review's own
+            # backstop makes -- never logged with the matched text itself.
+            return 0, [], AggregateVerdict.INSUFFICIENT_PANEL
         all_answers: list[tuple[str, ParamCouncilAnswer]] = []
         if prompt is not None:
             for model in panel:

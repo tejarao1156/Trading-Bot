@@ -288,7 +288,8 @@ def test_the_dashboard_cannot_place_an_order(app):
     routes = create_app(app.dashboard).routes
     pinned_write_paths = {"/api/long_term/council_proposals/{key}/apply",
                            "/api/long_term/council_proposals/{key}/dismiss",
-                           "/api/manual_close/{occ_symbol}/request"}
+                           "/api/manual_close/{occ_symbol}/request",
+                           "/api/run_now_request"}
     for r in routes:
         methods = getattr(r, "methods", set()) or set()
         if r.path in pinned_write_paths:

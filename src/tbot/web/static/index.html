@@ -998,21 +998,22 @@
        propose-never-apply, and this panel's own verdict changes no setting either. -->
   <div class="pane" id="pane-llm-council" data-pane="llm-council" role="region" aria-label="LLM Council">
   <section class="s12">
-    <h2>LLM Council <span class="tag">nightly parameter-tuning review, advisory only</span></h2>
+    <h2>LLM Council <span class="tag">parameter-tuning review, advisory only</span></h2>
+    <div id="lc-run-now" style="margin-bottom:8px"></div>
     <div class="cap" id="llm-note">No reading yet</div>
     <div class="muted" style="font-size:10.5px;margin:2px 0 10px" id="llm-asof"></div>
     <div class="muted" style="font-size:10px;margin-bottom:8px">Every review's id is in the
       Review column, in <code>monospace</code>, for your browser's own Find (Ctrl/Cmd-F) --
-      this page has no search field of its own (CLAUDE.md section 7: read-only, no control of
-      any kind).</div>
+      this page has no search field of its own.</div>
     <div class="scroll" style="max-height:640px">
       <table><thead><tr><th>Review</th><th>Strategy / setting</th><th>Change</th>
         <th>LLM Council decision</th><th>Reviewed</th></tr></thead>
         <tbody id="llm-rows"></tbody></table>
     </div>
-    <div class="muted" style="font-size:10px;margin-top:6px">Read-only. The panel's verdict is
-      advisory: nothing on this page, or in the proposer it reviews, can change a live
-      setting.</div>
+    <div class="muted" style="font-size:10px;margin-top:6px">Mostly read-only (CLAUDE.md
+      section 7) -- "Run Council Now" above, and the Apply/Reject/Sell buttons elsewhere on
+      this page, are this dashboard's only narrow exceptions to that rule. Nothing else here
+      can change a live setting.</div>
   </section>
 
   <!-- Daily review (/api/daily_review), read only. Once a trading day, after that day's own
@@ -7534,20 +7535,29 @@ function drawLlmRows(){
     ? entries.map(e=>llmRowHtml(e)).join("")
     : '<tr><td colspan="5" class="empty">no reviews on the board</td></tr>';
 }
+function lcRunNowButtonHtml(){
+  return '<button class="lc-act" data-action="run_now" data-key="run_now">Run Council Now</button>'
+    +' <span class="muted" id="lc-status-run_now"></span>';
+}
 function renderLlmCouncil(d){
   llmCouncilData=d;
   const note=$("llm-note"), asof=$("llm-asof");
+  const runNow=$("lc-run-now");
+  if(runNow) runNow.innerHTML = lcRunNowButtonHtml();
   if(note){
     note.textContent = !d ? "/api/llm_council did not answer — nothing here is current."
       : !d.available ? ("Could not be read — "+(d.note||"no reason was given")+".")
-      : "Nightly parameter-tuning proposals, reviewed by an OpenRouter model panel. "
-        +"Advisory only: it recommends and applies nothing.";
+      : "Parameter-tuning proposals, reviewed by an OpenRouter model panel. The panel "
+        +"itself recommends and applies nothing -- but \"Run Council Now\" above can "
+        +"trigger a real auto-apply for shadow strategies on its next cycle; long_term's "
+        +"own proposals still need a human's own Apply/Reject click either way.";
     note.className = "cap"+((!d||!d.available)?" warn":"");
   }
   if(asof) asof.textContent = (d&&d.available&&d.written_at)
     ? ("board written "+etStamp(d.written_at)+" ("+ago(d.written_age_s)+" ago)")
     : "";
   drawLlmRows();
+  lcWireButtons();
 }
 
 // ---- Daily review: the once-a-day, end-of-session per-strategy read-back
@@ -7725,15 +7735,18 @@ async function lcActClick(){
   const status=$("lc-status-"+key);
   this.disabled=true;
   try{
-    // Two pinned targets, nothing else: long_term's own Apply/Reject (LLM-CONSOLE Feature 7)
-    // and (Feature 7b) the Sell button, sharing this one handler by `data-action` rather than
-    // adding a third static .onclick= assignment.
-    const r = verb==="sell"
+    // Three pinned targets, nothing else: "Run Council Now" (RUN-COUNCIL-NOW), long_term's
+    // own Apply/Reject (LLM-CONSOLE Feature 7) and (Feature 7b) the Sell button, sharing this
+    // one handler by `data-action` rather than adding a fourth static .onclick= assignment.
+    const r = verb==="run_now"
+      ? await fetch("/api/run_now_request",{method:"POST"})
+      : verb==="sell"
       ? await fetch(`/api/manual_close/${key}/request`,{method:"POST"})
       : await fetch(`/api/long_term/council_proposals/${key}/${verb}`,{method:"POST"});
     const body=await r.json();
     if(status) status.textContent = (body&&body.resolved)
-      ? (verb==="apply"?"Applied.":verb==="dismiss"?"Rejected.":"Sell requested.")
+      ? (verb==="apply"?"Applied.":verb==="dismiss"?"Rejected."
+        :verb==="run_now"?"Requested — will run on the next cycle.":"Sell requested.")
       : ((body&&body.note)||"refused");
   }catch(e){
     if(status) status.textContent="request failed";

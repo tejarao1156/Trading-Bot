@@ -261,6 +261,30 @@ class GexSeriesNote:
 
 
 @dataclass(frozen=True, slots=True)
+class PriceActionNote:
+    """TSLA's own real price action for the day -- open/high/low/close of
+    ``chain_summary.spot``, and the % move from the day's first reading to its last
+    (RUN-COUNCIL-NOW, Part C, 15 Nov 2026).
+
+    New: no function anywhere in this codebase produced this before. ``gex_greeks_summary.py``
+    describes options/GEX metrics only (net GEX, flip side, call/put walls) and has zero
+    callers today; ``move_bucket_of`` buckets spot into "flat"/"small"/"moderate"/"large" for
+    the funnel prompt, never the real number. Mirrors :class:`GexSeriesNote`'s own
+    min/max-over-the-day algorithm exactly, applied to ``chain_summary.spot`` (a different
+    table) instead of ``gex_levels.total_gex``. ``pct_move`` is the WITHIN-SESSION move
+    (first reading to last), never a comparison to the prior day's close -- that is a
+    separate, more complex computation this does not attempt.
+    """
+
+    open_spot: float | None
+    close_spot: float | None
+    high_spot: float | None
+    low_spot: float | None
+    pct_move: float | None
+    rows_today: int
+
+
+@dataclass(frozen=True, slots=True)
 class ClosedTradeNote:
     """One trade this strategy closed today, with its postmortem's own dollar legs.
 
@@ -756,6 +780,37 @@ class ReviewInputsDoor:
             high_total_gex=max(known), low_total_gex=min(known),
             close_zero_gamma_level=close_zero_gamma, rows_today=len(rows))
 
+    def price_action(self, day: dt.date) -> PriceActionNote | Unreadable:
+        """TSLA's own real price action for ``day`` -- mirrors :meth:`gex_series`'s own
+        min/max-over-the-day algorithm exactly, read from ``chain_summary.spot`` instead of
+        ``gex_levels.total_gex``."""
+        start = day.isoformat()
+        end = (day + dt.timedelta(days=1)).isoformat()
+        try:
+            with self._snapshot() as conn:
+                problem = self._missing(conn, CHAIN_SUMMARY_TABLE, CHAIN_REQUIRED_COLUMNS)
+                if problem:
+                    return Unreadable(problem)
+                rows = conn.execute(
+                    f"SELECT spot FROM {CHAIN_SUMMARY_TABLE} "
+                    f"WHERE snapshot_ts >= ? AND snapshot_ts < ? ORDER BY snapshot_ts ASC",
+                    (start, end)).fetchall()
+        except sqlite3.Error as exc:
+            return Unreadable(f"CHAIN_UNREADABLE {type(exc).__name__}")
+        if not rows:
+            return Unreadable("NO_CHAIN_ROWS_TODAY")
+        spots = [_finite(r[0]) for r in rows]
+        known = [s for s in spots if s is not None]
+        if not known:
+            return Unreadable("NO_READABLE_SPOT_TODAY")
+        open_spot = next(s for s in spots if s is not None)
+        close_spot = next(s for s in reversed(spots) if s is not None)
+        pct_move = ((close_spot - open_spot) / open_spot * 100.0) if open_spot else None
+        return PriceActionNote(
+            open_spot=open_spot, close_spot=close_spot,
+            high_spot=max(known), low_spot=min(known),
+            pct_move=pct_move, rows_today=len(rows))
+
     def closed_trades(self, day: dt.date, strategy: str) -> list[ClosedTradeNote] | Unreadable:
         """Every trade ``strategy`` closed on ``day``, with its postmortem's own
         dollar legs -- ``trade_postmortem.market_date`` is the Eastern date of the
@@ -765,7 +820,27 @@ class ReviewInputsDoor:
         :func:`trades_today_for` deliberately does for a different question (a
         still-open multi-week `long_term` position must not vanish from THIS
         read just because it has not closed yet)."""
+        return self._closed_trade_rows(strategy, where="market_date = ?", params=(day.isoformat(),))
+
+    def recent_closed_trades(self, strategy: str, *,
+                             limit: int = 8) -> list[ClosedTradeNote] | Unreadable:
+        """The last ``limit`` trades ``strategy`` has EVER closed, any date, newest first --
+        ``closed_trades``'s sibling for a prompt that needs trend across days, not one day
+        (RUN-COUNCIL-NOW, Part C, 15 Nov 2026). Confirmed before adding this:
+        ``trade_postmortem`` carries real rows for all 4 live strategies whenever one
+        actually fires a real paper order, never only ``long_term`` -- the same reason
+        ``closed_trades`` already accepts any of them, this needs no per-strategy
+        special-casing either. Reuses the exact same row-building logic (same Greek
+        columns, same entry-feature join), ordered by ``id DESC`` rather than filtered by
+        ``market_date``."""
+        return self._closed_trade_rows(strategy, where="1=1", params=(), order="id DESC",
+                                       limit=limit)
+
+    def _closed_trade_rows(self, strategy: str, *, where: str, params: tuple,
+                           order: str = "id ASC",
+                           limit: int | None = None) -> list[ClosedTradeNote] | Unreadable:
         feature_cols = ENTRY_FEATURE_COLUMNS.get(strategy, ())
+        limit_sql = f" LIMIT {int(limit)}" if limit is not None else ""
         try:
             with self._snapshot() as conn:
                 problem = self._missing(conn, POSTMORTEM_TABLE, POSTMORTEM_REQUIRED_COLUMNS)
@@ -775,8 +850,8 @@ class ReviewInputsDoor:
                     f"SELECT occ_symbol, opened_at, net, move_usd, volatility_usd, decay_usd, "
                     f"spread_usd, venue_fill_usd, unexplained_usd, status, "
                     f"delta_in, gamma_in, theta_in, vega_in, iv_in "
-                    f"FROM {POSTMORTEM_TABLE} WHERE market_date = ? AND strategy = ? "
-                    f"ORDER BY id ASC", (day.isoformat(), strategy)).fetchall()
+                    f"FROM {POSTMORTEM_TABLE} WHERE {where} AND strategy = ? "
+                    f"ORDER BY {order}{limit_sql}", (*params, strategy)).fetchall()
                 features_problem = (
                     None if not feature_cols else
                     self._missing(conn, SHADOW_FEATURES_TABLE,

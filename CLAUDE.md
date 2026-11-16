@@ -990,6 +990,193 @@ request conflicts with one, say so before building.
   `tests/test_drive_earn_back_cannot_reach_the_live_desk.py`,
   `tests/test_drive_earn_back_endpoint.py`, `tests/test_opening_drive_earn_back_override_gate.py`.
 
+- **An on-demand trigger for the council, the tuner and shadow auto-promotion
+  (RUN-NOW-TRIGGER, 15 Nov 2026), paper account only.** Supersedes, for this one trigger
+  alone, the SHADOW-AUTO-PROMOTE entry's own words above: **"shadow only, end-of-day
+  cadence (never real-time, never per-trade)."** The operator's own instruction, this
+  session: that end-of-day cadence may now also be fired on demand, mid-day, from the
+  dashboard -- confirmed explicitly, overriding that dated scope for THIS mechanism only.
+  Every other word of that entry stands unchanged: the 5-trade floor, the `long_term`
+  exclusion three ways, the paper-only pin, and "no human approval step" for whatever the
+  gate decides to write once it fires. This entry removes a TIMING constraint, never a
+  correctness one. `SHADOW_STRATEGIES` is, as of this date, `{opening_drive, macd_rsi,
+  signal_desk}` -- computed fresh from `tier_promotion.TUNABLE_KEYS` minus `long_term`,
+  never a hand-maintained list (a stale copy of this exact list, naming only
+  `opening_drive`/`macd_rsi`, was found and fixed in this same session's own module
+  docstring).
+
+  **What changes.** One new table, `run_now_request` (`src/tbot/storage/schema.sql`), an
+  append-only log of operator clicks (`id`, `requested_at`, `reason`, `source`). Written
+  ONLY by `POST /api/run_now_request` (`tbot.web.api._resolve_run_now_request`) -- the
+  THIRD write-capable route this dashboard has ever served (after Apply/Reject and Sell),
+  opening its own fresh connection exactly as those two already do. Its profile recheck is
+  `_resolve_long_term_proposal`'s own pattern; its fresh-connection/transaction shape is
+  `_resolve_manual_close_request`'s own -- the two earlier routes had each only ever copied
+  part of the other's pattern, and this one is the first to combine both correctly. This
+  route does nothing else: it never calls a model, never writes a proposal, never writes a
+  settings row -- the one and only write is the one `INSERT`.
+
+  Three separate once-a-day gates -- `tbot.learning.parameter_tuner.maybe_run_nightly`,
+  `tbot.shadow_learning.learning.shadow_auto_promotion.maybe_run_nightly` (both the main bot
+  process, same cycle as before) and `tbot.llm.shadow.Shadow._ask_council` (the sidecar, a
+  separate OS process) -- each independently poll this one table and each track, in their
+  OWN already-existing once-a-day state file, one more field: the highest
+  `run_now_request.id` they have personally already acted on. A row whose id is higher than
+  that field lets that ONE gate's own "already ran today" and "wait for the close" checks be
+  bypassed for one pass; "is this a trading day at all," and every sample floor (30/20/5) and
+  every data-correctness check inside the pass itself, are completely untouched. The three
+  processes never talk to each other directly; each only ever reads the one shared table, at
+  its own pace.
+
+  **A genuine cross-process race, found and fixed before this shipped.** The sidecar polls
+  every 30-60s, independently of the main bot's own per-cycle timing. Without a sequencing
+  rule, the council's bypass could consume a request id and review whatever
+  `strategy_parameter_proposal` rows already existed -- possibly stale, pre-click ones --
+  before the main bot's own tuner pass had written the fresh proposal that click was meant to
+  produce, permanently marking the id consumed with nothing new to show for it.
+  `_ask_council`'s bypass additionally requires that `parameter_tuner_nightly.json`'s own
+  `last_run_now_request_id` has ALREADY reached the same id, read via a plain file read of
+  that path -- file I/O, never an import (`tbot.llm` may not import `tbot.learning`). If the
+  tuner hasn't caught up yet, the council simply defers and checks again next poll. Proved by
+  a dedicated test (`test_council_waits_for_the_tuner_to_consume_the_same_request_first`)
+  that specifically isolates this from "a fresh day runs anyway" -- the first version of that
+  test did not actually isolate the race and was rewritten before being trusted.
+
+  **A second, narrower bug found and fixed in the same build**: the first draft of each
+  gate's state-file writer reset its own "last consumed" cursor to `None` on every ORDINARY
+  pass (one with nothing new to consume), which would have let an already-consumed id read as
+  pending again the next time the file was checked -- re-running a stale click forever. Fixed
+  by having each writer read and carry forward the existing cursor whenever it is not
+  explicitly advancing to a new one, with its own regression test proving an ordinary pass
+  right after a bypass does not un-consume the id the bypass just recorded.
+
+  **Paper only, and enforced.** `run_now_trigger_enabled` (default `True` on paper) is pinned
+  `False` on a prod profile, or on any real-money venue's credentials, by
+  `RUN_NOW_TRIGGER_PINNED`, applied in `enforce_profile` the same way
+  `SHADOW_AUTO_PROMOTION_PINNED` already is. The sidecar's own `_ask_council` cannot repeat
+  that check itself -- `tbot.llm` may not import `tbot.config` at all, so it has no way to ask
+  what profile this host runs. Its safety instead rests entirely on the write side -- a
+  `run_now_request` row can only ever exist on a host whose own dashboard route already
+  refused to write one off paper -- and on this section's own, older guarantee that the
+  council can never write a settings row or an order on any profile, triggered on demand or
+  not. **Not claimed:** a second, independent read-side door for this one consumer; there
+  structurally cannot be one without breaking the model-layer boundary this file has enforced
+  since the council was built. **Not claimed, separately:** that an on-demand trigger makes
+  any recommendation more accurate -- it only changes cadence and how informed the review is
+  (see the full-context entry below); the proposed value is still computed by the same
+  sample-floor-gated statistics this section already discloses as noisy, and for the
+  shadow-apply path specifically the council's own verdict is not even a gate on the decision.
+  Rollback needs no deploy: `run_now_trigger_enabled` false (or
+  `TBOT_RUN_NOW_TRIGGER_ENABLED=false`), then a restart; any `run_now_request` row already
+  written is simply never consumed again until the switch is back on.
+
+  Files: `src/tbot/storage/schema.sql` (`run_now_request`, `strategy_parameter_proposal_history`,
+  new tables; schema v19→v21); `src/tbot/storage/db.py` (`_migrate_v20`, `_migrate_v21`);
+  `src/tbot/storage/run_now_request.py` (new); `src/tbot/llm/run_now_inputs.py` (new,
+  read-only); `src/tbot/config.py` (`run_now_trigger_enabled`, `RUN_NOW_TRIGGER_PINNED`,
+  `RUN_NOW_TRIGGER_ROLLBACK`); `src/tbot/web/api.py` (`POST /api/run_now_request`,
+  `_resolve_run_now_request`); `src/tbot/learning/parameter_tuner.py`
+  (`maybe_run_nightly`'s bypass, `last_consumed_run_now_id`, `proposal_history_for`);
+  `src/tbot/shadow_learning/learning/shadow_auto_promotion.py` (`maybe_run_nightly`'s
+  bypass, `last_consumed_run_now_id`); `src/tbot/llm/shadow.py` (`_ask_council`'s bypass,
+  `_tuner_has_consumed_run_now_request`, `CouncilOutcome` schema 3). Tests:
+  `tests/test_run_now_request.py`, `tests/test_run_now_request_endpoint.py`,
+  `tests/test_run_now_request_cannot_reach_the_live_desk.py`,
+  `tests/test_run_now_inputs.py`, `tests/test_parameter_tuner_run_now_bypass.py`,
+  `tests/test_shadow_auto_promotion_run_now_bypass.py`,
+  `tests/test_shadow_council_run_now_bypass.py`, `tests/test_parameter_proposal_history.py`,
+  `tests/test_parameter_proposal_history_migration_v20.py`.
+
+- **Full real context in the council's own prompt (RUN-COUNCIL-NOW, 15 Nov 2026), paper
+  account only.** Supersedes this file's own, and `param_council.py`'s own, earlier claim
+  that nothing in the council's prompt is ever a dollar amount, a price or a contract. The
+  operator's own explicit, confirmed instruction, this session: every review should carry
+  each live strategy's real recent trade history (win/loss, real P&L, real options Greeks)
+  and TSLA's real day performance, not a redacted bucket. **Not a novel override** --
+  `daily_review_discussion.py` already carries an identical, dated 9 Nov 2026 override for
+  a different prompt ("stop bucketing and send the real trade P&L, the real GEX series and
+  the real decision-time readings, by name"); this entry reuses that proven pattern.
+
+  **What changed.** `param_council.build_prompt` gained three new optional parameters,
+  each pre-formatted text the CALLER builds (never a database object `param_council.py`
+  itself imports, since `tbot.llm` may not import `tbot.storage`/`tbot.learning`):
+  `strategy_trade_summaries` (one real trade history per live strategy --
+  `decompose_occ`/`format_trade_line`/`strategy_trade_summary`, new functions in the same
+  module), `market_summary` (TSLA's real open/high/low/close/% move, from a new
+  `ReviewInputsDoor.price_action`/`PriceActionNote` in `daily_review_inputs.py`, mirroring
+  `gex_series`'s own min/max-over-the-day algorithm on `chain_summary.spot` instead of
+  `gex_levels.total_gex` -- no function anywhere in this codebase produced this before),
+  and `recent_proposal_trend` (the setting's own last few recommendations, from the new,
+  append-only `strategy_parameter_proposal_history` table -- see this section's own
+  RUN-NOW-TRIGGER entry -- read by a new sidecar-side door,
+  `tbot.llm.proposal_history_inputs.ProposalHistoryDoor`). The trend is the one piece
+  still redacted even under this override, to direction/percent-of-range, never a raw
+  value -- the SAME redaction `current_value`/`proposed_value` have always had for the
+  setting under review itself, unaffected by this entry.
+
+  **The one redaction nuance kept, deliberately, even under a "send real numbers" override**:
+  an OCC symbol is always decomposed into expiry/strike/right text (`decompose_occ`), never
+  sent whole -- "a contract identifier is not information the panel's discussion needs,"
+  the exact words `daily_review_discussion.py`'s own entry already uses. Confirmed this
+  matters, not just stylistically: `tbot.llm.client.ACCOUNT_PATTERNS` has a standing rule
+  that refuses a raw OCC-shaped string outright (`leaks_account_state`) -- which this entry
+  also, separately, wires into the council's own send path for the first time
+  (`_council_ask_panel`, mirroring `_run_daily_review`'s own backstop, which the council's
+  send path lacked until now, found while building this).
+
+  **Real trade history is uniform across all 4 live strategies, not split by
+  shadow-vs-real** -- a design correction made DURING this build, not assumed going in:
+  `trade_postmortem` carries real closed-trade rows for `opening_drive`/`macd_rsi`/
+  `signal_desk` too, whenever any of them actually fires a real paper order, exactly as it
+  already does for `long_term`; `shadow_prediction` is for COUNTERFACTUAL evaluations when
+  a strategy did NOT trade, never a substitute for real trade history. One new method,
+  `ReviewInputsDoor.recent_closed_trades(strategy, limit=8)`, covers all four.
+
+  **Cost ceiling raised to match, not invented**: `council_paid_spend.py`'s
+  `DAY_CEILING_USD`/`MONTH_CEILING_USD` move from `$0.02`/`$0.50` to `$0.10`/`$2.50` --
+  `daily_review_paid_spend.py`'s own existing tier, reused for a prompt of this same
+  enriched shape, now equal to (not 5x under) Jev's own `llm_day_ceiling_usd` default.
+  `param_council.MAX_PROMPT_CHARS` moves from 3600 to 5000 -- **measured, not guessed**:
+  the true worst case (8 trades across all 4 strategies, a market line, a trend line) ran
+  to 4207 unclipped characters, confirmed by actually building and measuring that exact
+  prompt; the OLD cap would have hard-truncated into the middle of the fixed 16-key
+  JSON-schema reply instructions, a real bug this entry closes, not a theoretical one.
+
+  **Not claimed: this makes any recommendation more accurate.** Richer context and
+  on-demand cadence (this section's own RUN-NOW-TRIGGER entry) make a review more
+  INFORMED and more FREQUENT, never more correct -- the proposed value is still computed
+  by plain code (`parameter_tuner.propose_nudge`) from the same sample-floor-gated
+  statistics this file already discloses as noisy ("Not claimed: any edge, or that 5
+  trades is enough to trust a change," SHADOW-AUTO-PROMOTE's own words, unchanged by this
+  entry). For the shadow-strategy auto-apply path specifically, the council's own verdict
+  is not even a gate on the decision -- `shadow_auto_promotion.evaluate_candidates` grades
+  purely on its own 5-trade-floor statistics, independent of whatever the council says, so
+  the richer prompt there mainly improves what gets logged and shown to a human reviewing
+  `long_term`'s own proposals, not the decision a shadow strategy's own auto-apply makes.
+
+  **Paper only, and enforced** by the same mechanism this file's RUN-NOW-TRIGGER entry
+  already states: nothing new here reaches a real order or a settings write --
+  `param_council.py`'s own output schema (`ParamCouncilAnswer` and its four sub-answers)
+  is completely untouched by this entry, still provably numeric-field-free
+  (`tests/test_param_council_cannot_originate_a_value.py`), and every new reader
+  (`ProposalHistoryDoor`, the extended `ReviewInputsDoor`) is read-only by the same
+  construction every door in this package has always used. Rollback needs no deploy:
+  nothing here has its own settings-row switch (the richer context is a code change, not a
+  settings dial) -- reverting means reverting the commit.
+
+  Files: `src/tbot/llm/param_council.py` (`decompose_occ`, `format_trade_line`,
+  `strategy_trade_summary`, `build_prompt`'s new parameters, `MAX_PROMPT_CHARS`);
+  `src/tbot/llm/daily_review_inputs.py` (`PriceActionNote`, `ReviewInputsDoor.price_action`,
+  `.recent_closed_trades`); `src/tbot/llm/proposal_history_inputs.py` (new, read-only);
+  `src/tbot/llm/shadow.py` (`_council_full_context`, the `leaks_account_state` backstop in
+  `_council_ask_panel`); `src/tbot/llm/council_paid_spend.py` (the raised ceiling);
+  `src/tbot/learning/parameter_tuner.py` (`strategy_parameter_proposal_history`,
+  `proposal_history_for`, from this section's own RUN-NOW-TRIGGER entry). Tests:
+  `tests/test_param_council_full_context_prompt.py`,
+  `tests/test_review_inputs_door_recent_closed_trades.py`,
+  `tests/test_review_inputs_door_price_action.py`, `tests/test_proposal_history_inputs.py`,
+  `tests/test_council_prompt_leak_check.py`, `tests/test_council_paid_spend.py` (extended).
+
 ## 6. Failure and resilience
 
 - **No single point of failure.** Every component has a defined degraded mode.
@@ -1015,6 +1202,35 @@ request conflicts with one, say so before building.
   feed is dead is worse than one that is obviously broken.
 - **The bot does not depend on the dashboard.** Separate process; either can die
   alone.
+- **A fourth exception to "read-only": "Run Council Now" (RUN-COUNCIL-NOW, 15 Nov
+  2026), documented here on purpose, unlike the gap this entry is written to not
+  repeat.** Three write-capable controls already existed before this one (Apply,
+  Reject, Sell -- 14 Nov 2026) and none of them ever got a dated entry in this
+  section, despite this file's own stated convention that every section-7
+  exception gets one; `docs/MONDAY-VALIDATION-CHECKLIST-2026-11-16.md` item 19
+  flagged that gap explicitly, for the operator's own later decision. Backfilling
+  those three stays out of scope here -- but this fourth button gets its entry
+  now, so the gap is not made worse.
+
+  **What it is.** One button, at the top of the LLM Council tab's own nightly-
+  review section, `<button class="lc-act" data-action="run_now" data-key="run_now">
+  Run Council Now</button>` -- built only inside a JS template function
+  (`lcRunNowButtonHtml`), never in static markup, pinned byte-for-byte by
+  `tests/test_no_control_exists_anywhere_on_the_page.py` (now 4 pinned controls,
+  not 3). A click `POST`s to `/api/run_now_request`
+  (`tbot.web.api._resolve_run_now_request`), which does nothing but record that
+  the click happened -- see this file's own RUN-NOW-TRIGGER entry (section 5) for
+  the full mechanism, the paper-only pin, and what the click actually causes
+  three separate gates to do, each on its own next cycle.
+  **Not a second path to trading that bypasses the risk engine**: every
+  downstream effect still goes through the exact same proposal-floor checks,
+  the exact same `long_term` exclusion, and the exact same settings-write path
+  as the equivalent nightly mechanism already uses -- the button changes
+  nothing about WHAT is allowed, only WHEN it may be asked to happen.
+  **Paper only, and enforced** the same way the write itself is (section 5's own
+  entry); this page's own static copy next to the button states the same three
+  exceptions plainly, rather than the OLD line this change replaced ("nothing on
+  this page... can change a live setting"), which this button made inaccurate.
 
 ## 8. Honesty
 

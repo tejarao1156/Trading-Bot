@@ -130,7 +130,8 @@ def test_the_trades_contract_broke_the_page_it_was_built_against(tmp_path):
     # only ones allowed a write method; every other route stays GET/HEAD only.
     pinned_write_paths = {"/api/long_term/council_proposals/{key}/apply",
                            "/api/long_term/council_proposals/{key}/dismiss",
-                           "/api/manual_close/{occ_symbol}/request"}
+                           "/api/manual_close/{occ_symbol}/request",
+                           "/api/run_now_request"}
     for route in app.routes:
         methods = getattr(route, "methods", None) or set()
         if route.path in pinned_write_paths:

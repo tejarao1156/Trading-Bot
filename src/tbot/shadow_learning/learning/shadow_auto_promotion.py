@@ -128,6 +128,7 @@ from tbot.market_calendar import ET, session_for
 from tbot.research.metrics import TradeResult, compute_metrics
 from tbot.research.strategy import Verdict, eliminate
 from tbot.storage.db import write_lock
+from tbot.storage.run_now_request import latest_request_id
 
 log = logging.getLogger(__name__)
 
@@ -183,13 +184,14 @@ behaviour that is the operator's decision, not part of a decoupling fix. Keeping
 is the conservative state; nothing about `long_term` depends on it any more."""
 
 SHADOW_STRATEGIES: frozenset[str] = frozenset(tier_promotion.TUNABLE_KEYS) - {"long_term"}
-"""Every strategy this mechanism may ever touch: `opening_drive`, `macd_rsi` -- every
-`tier_promotion.TUNABLE_KEYS` strategy EXCEPT `long_term`, which places real paper orders
-and whose own promotion is a separate, not-yet-built, human-
-approved mechanism. The literal string `"long_term"`, never an import from
-`tbot.paper_trading.compute.long_term` -- see the module docstring's "long_term exclusion" section for why
-an import of that module anywhere in this file is exactly the property this module must not
-have."""
+"""Every strategy this mechanism may ever touch -- currently `opening_drive`, `macd_rsi`,
+`signal_desk` (confirmed live, 15 Nov 2026: this is `tier_promotion.TUNABLE_KEYS` minus
+`long_term`, computed fresh, never a hand-maintained list that can drift as `TUNABLE_KEYS`
+itself changes). EXCEPT `long_term`, which places real paper orders and whose own promotion
+is a separate, not-yet-built, human-approved mechanism. The literal string `"long_term"`,
+never an import from `tbot.paper_trading.compute.long_term` -- see the module docstring's
+"long_term exclusion" section for why an import of that module anywhere in this file is
+exactly the property this module must not have."""
 
 MIN_INDEPENDENT_TRADES = 5
 """The operator's own chosen floor (9 Nov 2026), far noisier than the 20 used to *propose* a
@@ -242,15 +244,42 @@ def last_nightly_run_date(data_dir: str | Path) -> dt.date | None:
         return None
 
 
-def _mark_nightly_run(data_dir: str | Path, day: dt.date) -> None:
-    """Atomic write: a temp file in the same directory, then a rename -- the same durability
-    `opening_drive.FiredLog.save` and `parameter_tuner._mark_nightly_run` both use."""
+def last_consumed_run_now_id(data_dir: str | Path) -> int | None:
+    """The highest ``run_now_request.id`` this gate has already acted on, or ``None``
+    (RUN-NOW-TRIGGER, 15 Nov 2026). Mirrors ``parameter_tuner.last_consumed_run_now_id``'s
+    own pattern exactly, over this module's own state file."""
     path = _nightly_state_path(data_dir)
+    if not path.exists():
+        return None
+    try:
+        raw = json.loads(path.read_text())
+        value = raw.get("last_run_now_request_id")
+        return None if value is None else int(value)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        log.warning("shadow-auto-promotion nightly state at %s unreadable (%s); "
+                   "treating no run-now request as consumed", path, exc)
+        return None
+
+
+def _mark_nightly_run(data_dir: str | Path, day: dt.date, *,
+                      run_now_request_id: int | None = None) -> None:
+    """Atomic write: a temp file in the same directory, then a rename -- the same durability
+    `opening_drive.FiredLog.save` and `parameter_tuner._mark_nightly_run` both use.
+
+    ``run_now_request_id`` (RUN-NOW-TRIGGER, 15 Nov 2026): a ``None`` here does NOT reset
+    the stored cursor -- the existing one is read and carried forward, mirroring
+    `parameter_tuner._mark_nightly_run`'s own fix for the identical mistake (an ordinary
+    pass must never un-consume an id a bypass already recorded).
+    """
+    path = _nightly_state_path(data_dir)
+    if run_now_request_id is None:
+        run_now_request_id = last_consumed_run_now_id(data_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
     try:
         with os.fdopen(fd, "w") as fh:
-            json.dump({"last_run_date": day.isoformat()}, fh)
+            json.dump({"last_run_date": day.isoformat(),
+                      "last_run_now_request_id": run_now_request_id}, fh)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
@@ -588,6 +617,15 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: Mapping[str, Any], *,
     sees today's freshly-computed proposals before they are a day old, satisfying "after the
     shadow/learning pipeline's own nightly pass has run" procedurally rather than through a
     second, separate scheduler this bot would need to keep alive across a restart.
+
+    **On-demand bypass (RUN-NOW-TRIGGER, 15 Nov 2026).** This module's own docstring states
+    "shadow only, end-of-day cadence (never real-time, never per-trade)" -- a dated operator
+    scope commitment this one trigger deliberately, explicitly supersedes: a pending,
+    not-yet-consumed ``run_now_request`` lets the "wait for the close" and "already ran
+    today" checks be bypassed for exactly one pass. It never bypasses "is this a trading day
+    at all", the `shadow_auto_promotion_enabled` switch (checked first, unconditionally,
+    above), or :func:`candidate_auto_promotion_verdict`'s own 5-trade floor, which this
+    function calls exactly the same way either way.
     """
     if now.tzinfo is None:
         raise ValueError("maybe_run_nightly: now must be tz-aware")
@@ -595,11 +633,18 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: Mapping[str, Any], *,
         return None
     local = now.astimezone(ET)
     session = session_for(local.date())
-    if session is None or now < session.close:
+    if session is None:
         return None
     data_dir = config.get("data_dir") or str(Path.home() / ".trading-bot")
-    if last_nightly_run_date(data_dir) == local.date():
-        return None
+    pending_id = (latest_request_id(conn)
+                 if config.get("run_now_trigger_enabled", True) else None)
+    run_now_pending = (pending_id is not None
+                       and pending_id != last_consumed_run_now_id(data_dir))
+    if not run_now_pending:
+        if now < session.close:
+            return None
+        if last_nightly_run_date(data_dir) == local.date():
+            return None
     outcomes = evaluate_candidates(conn, config, now=now, apply_row=apply_row)
-    _mark_nightly_run(data_dir, local.date())
+    _mark_nightly_run(data_dir, local.date(), run_now_request_id=pending_id)
     return outcomes

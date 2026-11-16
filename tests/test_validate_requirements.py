@@ -1146,10 +1146,10 @@ def test_the_live_route_table_is_read_not_the_decorators_when_the_app_builds():
     assert "no websocket" in detail
 
 
-def test_the_real_tree_has_exactly_the_three_pinned_write_routes():
-    """LLM-CONSOLE Features 7 and 7b (14 Nov 2026): the dashboard's first-ever
-    deliberate, operator-authorized write routes. Pinned by exact name here too, so a
-    FOURTH write route anywhere in the real app -- or either of these two moved to a
+def test_the_real_tree_has_exactly_the_four_pinned_write_routes():
+    """LLM-CONSOLE Features 7 and 7b (14 Nov 2026) plus RUN-NOW-TRIGGER (15 Nov 2026): the
+    dashboard's deliberate, operator-authorized write routes. Pinned by exact name here too,
+    so a FIFTH write route anywhere in the real app -- or any of these four moved to a
     different path or method -- still fails the build (see the next two tests)."""
     graph = validator.CallGraph.build(validator.SRC, validator.PACKAGE)
     routes = validator.live_routes(validator.API)

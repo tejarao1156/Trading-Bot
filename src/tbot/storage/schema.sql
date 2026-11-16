@@ -1601,6 +1601,48 @@ CREATE TABLE IF NOT EXISTS strategy_parameter_proposal (
 CREATE INDEX IF NOT EXISTS ix_strategy_parameter_proposal_status
     ON strategy_parameter_proposal(status);
 
+-- Append-only history of every value `strategy_parameter_proposal` ever held for a given
+-- (strategy, key), never just the live one (RUN-NOW-TRIGGER, 15 Nov 2026,
+-- docs/RUN-COUNCIL-NOW-PLAN-2026-11-16.md Part A). `strategy_parameter_proposal` is itself
+-- PRIMARY KEY (strategy, key) -- each new tuner pass REPLACES that row, which is harmless at
+-- once-a-day cadence but silently drops a still-unresolved recommendation the instant a
+-- different one supersedes it before anyone acts on either. Same columns, no unique
+-- constraint: `parameter_tuner.record_proposal` appends a new row here only when the computed
+-- value/status actually differs from the most recent existing row for that pair, so an
+-- unchanged resubmission is a no-op here even though it still upserts the live table above.
+CREATE TABLE IF NOT EXISTS strategy_parameter_proposal_history (
+    id                       INTEGER PRIMARY KEY AUTOINCREMENT,
+    strategy                 TEXT NOT NULL,
+    key                      TEXT NOT NULL,
+    current_value            REAL,
+    proposed_value           REAL,
+    measured_target          REAL,
+    independent_n            INTEGER NOT NULL,
+    status                   TEXT NOT NULL,
+    reason                   TEXT,
+    proposed_at              TEXT NOT NULL,
+    recorded_at              TEXT NOT NULL,
+    source                   TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_strategy_parameter_proposal_history_strategy_key
+    ON strategy_parameter_proposal_history(strategy, key, id);
+
+-- One operator click asking the council/tuner pipeline to run on its next cycle instead of
+-- waiting for the once-a-trading-day cadence (RUN-NOW-TRIGGER, 15 Nov 2026,
+-- docs/RUN-COUNCIL-NOW-PLAN-2026-11-16.md Part B). Append-only, unlike manual_close_request:
+-- no status column and no AlreadyPending-style refusal, because this one shared signal is
+-- independently consumed by three separate gates (two in the main bot process, one in the
+-- sidecar), each tracking its OWN "have I acted on this id yet" cursor in its own existing
+-- nightly-state file. A second click before the first is consumed just produces a higher
+-- id; every downstream pass is already idempotent on its own natural key.
+CREATE TABLE IF NOT EXISTS run_now_request (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    requested_at  TEXT NOT NULL,   -- ISO-8601 WITH a UTC offset; a naive stamp is refused
+    reason        TEXT,            -- optional free text; NULL from the dashboard
+    source        TEXT NOT NULL    -- 'cli' | 'test' | 'dashboard'; never a user name
+);
+CREATE INDEX IF NOT EXISTS ix_run_now_request_requested ON run_now_request(requested_at);
+
 -- A parallel, zero-risk trial of a parameter-tuner proposal (CLAUDE.md section 3/5,
 -- TRADE-LEARNING-LOOP Phase 4: see tbot.learning.parameter_candidates). A SIBLING of
 -- shadow_prediction and strategy_parameter_proposal, never a column on either: this table

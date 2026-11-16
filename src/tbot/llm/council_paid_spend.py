@@ -31,34 +31,43 @@ same :class:`~tbot.llm.spend.SpendLedger` methods, with the exact same
   already applied when it gave the free-tier request quota its own file
   (``llm_council_quota.sqlite3``) rather than reusing Jev's ``llm.sqlite3``.
 
-The ceiling, and the arithmetic behind it (9 Nov 2026, real prices confirmed
-against the live OpenRouter listing the same night):
+The ceiling, and the arithmetic behind it. Original figures, 9 Nov 2026 (real prices
+confirmed against the live OpenRouter listing that night), used 1000 reserved prompt
+tokens and 300 completion tokens -- the latter already stale against the real
+``COUNCIL_MAX_OUT_TOKENS`` (900, not 300; found while re-deriving this math, unrelated to
+the change below). **Recomputed, 15 Nov 2026 (RUN-COUNCIL-NOW)**, for the full-context
+override's real trade/market/trend text: ``param_council.MAX_PROMPT_CHARS`` is now 5000
+(raised from 3600, itself raised from the original 2000 -- measured, not guessed: the true
+worst case, 8 trades across all 4 live strategies plus a market line and a trend line, ran
+to 4207 unclipped characters, ``tests/test_param_council_full_context_prompt.py``). 2200
+reserved prompt tokens leaves real margin above that measured worst case's own token count
+(~1982 via ``estimate_tokens``), combined with the real 900-token completion cap:
 
-    worst case per call = 1000 reserved prompt tokens (generous: ``build_prompt``
-    caps at 2000 characters, and ``tbot.llm.prompt_shape.estimate_tokens`` is
-    "never below bytes/3", so a plain-English 2000-character prompt estimates
-    to roughly 650-700 tokens; 1000 leaves real margin) + 300 completion tokens
-    (``COUNCIL_MAX_OUT_TOKENS``, the same cap the free panel already uses for a
-    short JSON verdict)
-
-    deepseek/deepseek-v4.1-flash-1017:  1000*$0.006/1e6 + 300*$0.5/1e6  = $0.000156
-    z-ai/glm-5.3-flash:                 1000*$0.0335/1e6 + 300*$0.083/1e6 = $0.0000584
-    minimax/minimax-m3.1-flash:         1000*$0.15/1e6 + 300*$0.6/1e6   = $0.00033
-    sum, all three asked once          = $0.0005444 per proposal reviewed
+    deepseek/deepseek-v4.1-flash-1017: 2200*$0.006/1e6 + 900*$0.5/1e6   = $0.0004632
+    z-ai/glm-5.3-flash:                2200*$0.0335/1e6 + 900*$0.083/1e6 = $0.0001484
+    minimax/minimax-m3.1-flash:        2200*$0.15/1e6 + 900*$0.6/1e6    = $0.00087
+    sum, all three asked once         = $0.0014816 per proposal reviewed
 
     tbot.learning.tier_promotion.TUNABLE_KEYS holds 9 keys across 4 strategies
     today (1 + 3 + 2 + 3); even the structural worst case of one pending
-    proposal per key, every single day, is 9 * $0.0005444 = $0.0049/day.
+    proposal per key, every single day, is 9 * $0.0014816 = $0.0133/day.
 
-:data:`DAY_CEILING_USD` (**$0.02**) is about 4x that 9-key worst case, and 5x
-below Jev's own ``llm_day_ceiling_usd`` default (**$0.10**, ``tbot.config``).
-:data:`MONTH_CEILING_USD` (**$0.50**) keeps the same 25:1 day:month ratio Jev's
-own defaults already use ($0.10 : $2.50), and is 5x below Jev's own
-``llm_month_ceiling_usd`` ($2.50). Both are module constants, not settings-table
-rows: this is new, paper-only machinery with no caller that can reach a real
-order (see :mod:`tbot.llm.shadow`'s own docstring on the council), so there is
-no profile to pin; CLAUDE.md section 4's pattern of a prod-pinned, settings-row-
-overridable dial does not apply to something nothing live calls yet either way.
+:data:`DAY_CEILING_USD`, raised from $0.02 to **$0.10** -- `daily_review_paid_spend.py`'s
+own existing tier, reused for a prompt of this same enriched shape, not a number invented
+for this feature -- is about 7.5x that 9-key worst case, and now EQUALS Jev's own
+``llm_day_ceiling_usd`` default (``tbot.config``), rather than sitting 5x below it as the
+old, smaller ceiling did. :data:`MONTH_CEILING_USD`, raised from $0.50 to **$2.50**, keeps
+the same 25:1 day:month ratio and now equals Jev's own ``llm_month_ceiling_usd`` too.
+**Not claimed: this new, larger worst case has ever actually happened** -- it assumes
+every one of the 9 keys has a fresh, never-reviewed proposal and every strategy has a full
+8 trades of real history on the same day, which the cost-dedup mechanisms elsewhere in
+this pipeline (``matches_reviewed_proposal``, the deterministic ``call_key``) make unlikely
+in practice; this is the ceiling's own worst-case bound, not an expected daily cost. Both
+are module constants, not settings-table rows: this is new, paper-only machinery with no
+caller that can reach a real order (see :mod:`tbot.llm.shadow`'s own docstring on the
+council), so there is no profile to pin; CLAUDE.md section 4's pattern of a prod-pinned,
+settings-row-overridable dial does not apply to something nothing live calls yet either
+way.
 
 Once the ledger refuses (either ceiling hit, or any of the generic per-model/
 per-day backstops below), a call is simply not sent -- the same "no answer",
@@ -94,8 +103,8 @@ FILENAME = "llm_council_paid.sqlite3"
 USE = "council_paid"
 ROUTE = "chat"
 
-DAY_CEILING_USD = 0.02
-MONTH_CEILING_USD = 0.50
+DAY_CEILING_USD = 0.10
+MONTH_CEILING_USD = 2.50
 MONTH_WINDOW_SESSIONS = 21
 """The same month-window size ``tbot.llm.gate.LiveGate._limits`` already uses
 for Jev's own month ceiling (``hours.last_sessions(day, 21)``)."""

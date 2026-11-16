@@ -112,61 +112,77 @@ def test_a_refused_call_is_released_never_settled_at_a_cost(tmp_path):
 
 
 def test_limits_for_carries_the_stated_day_and_month_ceilings():
+    """Raised from $0.02/$0.50 to $0.10/$2.50 (RUN-COUNCIL-NOW, 15 Nov 2026) --
+    daily_review_paid_spend's own existing tier, reused for a prompt of this same
+    enriched shape, not a number invented for this feature."""
     limits = limits_for(MON)
-    assert limits.day_usd_micro == DAY_CEILING_USD_MICRO == 20_000        # $0.02
-    assert limits.month_usd_micro == MONTH_CEILING_USD_MICRO == 500_000   # $0.50
+    assert limits.day_usd_micro == DAY_CEILING_USD_MICRO == 100_000        # $0.10
+    assert limits.month_usd_micro == MONTH_CEILING_USD_MICRO == 2_500_000  # $2.50
 
 
-def test_the_ceilings_stay_well_under_jevs_own(tmp_path):
-    """CLAUDE.md-style honesty check: the new panel's ceilings must be well
-    under what Jev's own paid calls already respect (tbot.config defaults),
-    not merely "a number"."""
+def test_the_ceilings_stay_at_or_under_jevs_own(tmp_path):
+    """CLAUDE.md-style honesty check: the panel's ceilings must never exceed what Jev's
+    own paid calls already respect (tbot.config defaults). Raised to `>=`
+    (RUN-COUNCIL-NOW, 15 Nov 2026) -- the new ceiling now EQUALS Jev's own ($0.10/$2.50,
+    the same tier daily_review_paid_spend already uses), not strictly under it; mirrors
+    tests/test_daily_review_paid_spend.py's own identical `>=` check for the same reason."""
     from tbot.config import DEFAULTS
-    assert DEFAULTS["llm_day_ceiling_usd"] * 1_000_000 > DAY_CEILING_USD_MICRO
-    assert DEFAULTS["llm_month_ceiling_usd"] * 1_000_000 > MONTH_CEILING_USD_MICRO
+    assert DEFAULTS["llm_day_ceiling_usd"] * 1_000_000 >= DAY_CEILING_USD_MICRO
+    assert DEFAULTS["llm_month_ceiling_usd"] * 1_000_000 >= MONTH_CEILING_USD_MICRO
 
 
 def test_the_day_dollar_ceiling_refuses_once_it_is_reached(tmp_path):
-    """minimax is the panel's most expensive model: 330 micro-dollars per
-    worst-case call. $0.02 / 330 micro = ~60.6, so the 61st reservation on the
-    same market date must be refused while the account-wide day ceiling is
-    combined across every model in this dedicated file."""
+    """At the new $0.10 ceiling, minimax's own small worst-case call (330 micro at
+    1000/300 tokens) would need 304 reservations to reach it -- MORE than this
+    ledger's separate, pre-existing per-model call-count cap (_DAY_CALLS_PER_MODEL =
+    100), which would refuse with USE_CAP first and never actually exercise the
+    dollar ceiling this test is about. Found while raising the ceiling
+    (RUN-COUNCIL-NOW, 15 Nov 2026) -- not something the ceiling raise should silently
+    paper over. Fix: bigger (still realistic) per-call token counts, so the dollar
+    ceiling is reached in 88 reservations, well under the 100-call cap.
+    4000 prompt + 900 completion tokens = 1140 micro/call;
+    floor(100_000 / 1140) = 87, so the 88th reservation must be refused."""
     ledger = _ledger(tmp_path)
     oks = 0
     last = None
-    for i in range(70):
+    for i in range(95):
         last = reserve_call(
             ledger, model=MINIMAX, call_key=f"day-{i}", market_date=MON.isoformat(),
             requested_at=_requested_at(MON), prompt_sha256=f"{i:064d}", prompt_chars=50,
-            est_prompt_tokens=1000, max_out_tokens=300)
+            est_prompt_tokens=4000, max_out_tokens=900)
         if last.ok:
             oks += 1
         else:
             break
     assert not last.ok
     assert last.refusal == "DAY_USD"
-    assert oks == 60                             # floor(20_000 / 330) = 60
+    assert oks == 87                             # floor(100_000 / 1140) = 87
 
 
 def test_a_refusal_on_one_market_date_does_not_follow_to_the_next(tmp_path):
     """The day ceiling resets at the next market date -- the SAME property
     Jev's own day ceiling already has (tbot.llm.spend is date-scoped, never a
-    rolling counter)."""
+    rolling counter). Uses the same 4000/900-token-per-call sizing as
+    test_the_day_dollar_ceiling_refuses_once_it_is_reached, for the same reason
+    (RUN-COUNCIL-NOW, 15 Nov 2026): at the new $0.10 ceiling, the old small
+    1000/300 sizing never reaches the dollar ceiling within the separate
+    100-calls-per-model cap."""
     ledger = _ledger(tmp_path)
-    for i in range(60):
+    for i in range(87):
         reserve_call(
             ledger, model=MINIMAX, call_key=f"d1-{i}", market_date=MON.isoformat(),
             requested_at=_requested_at(MON), prompt_sha256=f"{i:064d}", prompt_chars=50,
-            est_prompt_tokens=1000, max_out_tokens=300)
+            est_prompt_tokens=4000, max_out_tokens=900)
     refused_more_today = reserve_call(
         ledger, model=MINIMAX, call_key="d1-extra", market_date=MON.isoformat(),
         requested_at=_requested_at(MON), prompt_sha256="e" * 64, prompt_chars=50,
-        est_prompt_tokens=1000, max_out_tokens=300)
+        est_prompt_tokens=4000, max_out_tokens=900)
     assert not refused_more_today.ok
+    assert refused_more_today.refusal == "DAY_USD"
     next_day = reserve_call(
         ledger, model=MINIMAX, call_key="d2-0", market_date=TUE.isoformat(),
         requested_at=_requested_at(TUE), prompt_sha256="f" * 64, prompt_chars=50,
-        est_prompt_tokens=1000, max_out_tokens=300)
+        est_prompt_tokens=4000, max_out_tokens=900)
     assert next_day.ok, next_day.detail
 
 

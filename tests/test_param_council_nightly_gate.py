@@ -33,7 +33,7 @@ def test_ask_council_does_the_real_work_once_then_skips_the_rest_of_the_day(
     rig = build_rig(tmp_path, monkeypatch, now=et(8, 0))
     calls: list[dt.date] = []
     monkeypatch.setattr(Shadow, "_run_council",
-                        lambda self, report, now, day: calls.append(day))
+                        lambda self, report, now, day, **kw: calls.append(day))
 
     rig.shadow._ask_council(PassReport(at=rig.clock.now), rig.clock.now)
     assert calls == [MON]
@@ -51,7 +51,7 @@ def test_ask_council_is_due_again_on_a_later_trading_day(tmp_path, monkeypatch):
     rig = build_rig(tmp_path, monkeypatch, now=et(8, 0))
     calls: list[dt.date] = []
     monkeypatch.setattr(Shadow, "_run_council",
-                        lambda self, report, now, day: calls.append(day))
+                        lambda self, report, now, day, **kw: calls.append(day))
 
     rig.shadow._ask_council(PassReport(at=rig.clock.now), rig.clock.now)
     rig.at(8, 0, day=TUE)
@@ -68,7 +68,7 @@ def test_the_nightly_state_survives_a_restart(tmp_path, monkeypatch):
     rig = build_rig(tmp_path, monkeypatch, now=et(8, 0))
     calls: list[dt.date] = []
     monkeypatch.setattr(Shadow, "_run_council",
-                        lambda self, report, now, day: calls.append(day))
+                        lambda self, report, now, day, **kw: calls.append(day))
     rig.shadow._ask_council(PassReport(at=rig.clock.now), rig.clock.now)
     assert calls == [MON]
     rig.shadow.close()
@@ -81,7 +81,7 @@ def test_the_nightly_state_survives_a_restart(tmp_path, monkeypatch):
     assert shadow2.start() == ""
     try:
         monkeypatch.setattr(Shadow, "_run_council",
-                            lambda self, report, now, day: calls.append(day))
+                            lambda self, report, now, day, **kw: calls.append(day))
         shadow2._ask_council(PassReport(at=rig.clock.now), rig.clock.now)
         assert calls == [MON], "the restarted process must read the same nightly state"
     finally:
@@ -93,7 +93,7 @@ def test_ask_council_never_runs_or_marks_the_day_done_without_a_credential(
     rig = build_rig(tmp_path, monkeypatch, now=et(8, 0), key=None)   # no shadow key in environ
     calls: list[dt.date] = []
     monkeypatch.setattr(Shadow, "_run_council",
-                        lambda self, report, now, day: calls.append(day))
+                        lambda self, report, now, day, **kw: calls.append(day))
     rig.shadow._ask_council(PassReport(at=rig.clock.now), rig.clock.now)
     assert calls == []
     state_path = rig.data_dir / "council_nightly.json"
@@ -112,7 +112,7 @@ def test_ask_council_does_not_run_on_a_weekend_and_marks_nothing_done(tmp_path, 
     rig = build_rig(tmp_path, monkeypatch, now=et(16, 1, day=saturday))
     calls: list[dt.date] = []
     monkeypatch.setattr(Shadow, "_run_council",
-                        lambda self, report, now, day: calls.append(day))
+                        lambda self, report, now, day, **kw: calls.append(day))
 
     rig.shadow._ask_council(PassReport(at=rig.clock.now), rig.clock.now)
     assert calls == []
@@ -144,7 +144,7 @@ def test_a_failed_council_pass_retries_before_giving_up_for_the_day(tmp_path, mo
     rig = build_rig(tmp_path, monkeypatch, now=et(8, 0))
     calls: list[dt.date] = []
 
-    def always_raises(self, report, now, day):
+    def always_raises(self, report, now, day, **kw):
         calls.append(day)
         raise RuntimeError("board write failed: disk full")
 
@@ -173,7 +173,7 @@ def test_a_failed_then_succeeding_council_pass_is_marked_done_on_the_real_succes
     calls: list[dt.date] = []
     attempt = {"n": 0}
 
-    def fails_once_then_succeeds(self, report, now, day):
+    def fails_once_then_succeeds(self, report, now, day, **kw):
         attempt["n"] += 1
         calls.append(day)
         if attempt["n"] == 1:
@@ -198,7 +198,7 @@ def test_a_failed_council_pass_records_the_real_error_not_silence(tmp_path, monk
 
     rig = build_rig(tmp_path, monkeypatch, now=et(8, 0))
 
-    def always_raises(self, report, now, day):
+    def always_raises(self, report, now, day, **kw):
         raise ValueError("chain data unreadable")
 
     monkeypatch.setattr(Shadow, "_run_council", always_raises)
@@ -220,7 +220,7 @@ def test_a_real_attempt_records_its_outcome_in_the_console_history_log(tmp_path,
     from tbot.llm.console_history import read_history
 
     rig = build_rig(tmp_path, monkeypatch, now=et(8, 0))
-    monkeypatch.setattr(Shadow, "_run_council", lambda self, report, now, day: None)
+    monkeypatch.setattr(Shadow, "_run_council", lambda self, report, now, day, **kw: None)
     rig.shadow._ask_council(PassReport(at=rig.clock.now), rig.clock.now)
 
     days = read_history(rig.data_dir / "llm_console_history.json")

@@ -8361,6 +8361,64 @@ def _resolve_manual_close_request(state: DashboardState, occ_symbol: str) -> dic
                 "note": f"the request could not be completed: {type(exc).__name__}"}
 
 
+def _resolve_run_now_request(state: DashboardState) -> dict[str, Any]:
+    """The body of the "Run Council Now" button (RUN-NOW-TRIGGER, 15 Nov 2026) -- the THIRD
+    write-capable route this dashboard has ever served, after Apply/Reject and Sell. Mirrors
+    both of those for two different reasons: the independent paper-profile recheck is
+    `_resolve_long_term_proposal`'s own pattern; the fresh-connection / `BEGIN IMMEDIATE`
+    transaction shape is `_resolve_manual_close_request`'s own (which itself has NO profile
+    check -- the two existing routes were each copying only part of the other's pattern, and
+    this one combines both correctly).
+
+    This function's job is narrow and ends here: it records that a click happened, in
+    `run_now_request`, and nothing else. It never calls a model, never writes a proposal row,
+    never writes a settings row -- the council/tuner/shadow-auto-promotion gates that actually
+    act on this row each do so independently, on their own next cycle, in their own process.
+    """
+    try:
+        from tbot.config import PAPER, active_profile
+        profile = active_profile()
+        if profile != PAPER:
+            return {"available": False,
+                    "note": f"refused: this host's active profile is {profile!r}, not paper "
+                            f"-- the on-demand run-now trigger may only ever be used on paper"}
+        if state.conn is None:
+            return {"available": False, "note": "no ledger attached"}
+        cfg = state.config or {}
+        if not bool(cfg.get("run_now_trigger_enabled", True)):
+            return {"available": True, "resolved": False,
+                    "note": "refused: run_now_trigger_enabled is false"}
+
+        ok, ro_path = _ro_read(state, lambda ro: state._ro_path)
+        if not ok or not ro_path:
+            return {"available": False, "note": "no ledger file to write to"}
+
+        from tbot.storage.db import connect
+        from tbot.storage.run_now_request import insert_run_now_request, table_present
+
+        now = dt.datetime.now(dt.UTC)
+        write_conn = connect(ro_path)
+        try:
+            if not table_present(write_conn):
+                return {"available": True, "resolved": False,
+                        "note": "refused: this ledger has no run_now_request table yet"}
+            write_conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = insert_run_now_request(write_conn, requested_at=now, source="dashboard")
+            except Exception:
+                write_conn.execute("ROLLBACK")
+                raise
+            write_conn.execute("COMMIT")
+        finally:
+            write_conn.close()
+        return {"available": True, "resolved": True, "id": row.id,
+                "requested_at": row.requested_at}
+    except Exception as exc:                    # this route never raises
+        log.exception("run now request failed")
+        return {"available": False,
+                "note": f"the request could not be completed: {type(exc).__name__}"}
+
+
 # ---- switches: every on/off setting, read from the live configuration ----
 #
 # UI-2b. The Feature status table was typed in: it still named a chain source
@@ -10651,11 +10709,20 @@ def create_app(state: DashboardState) -> FastAPI:
         try:
             if state.conn is None:
                 return {"available": False, "note": "no ledger attached"}
-            from tbot.learning.parameter_tuner import demotion_verdict, proposal_rows
+            from tbot.learning.parameter_tuner import (
+                demotion_verdict,
+                proposal_history_for,
+                proposal_rows,
+            )
             from tbot.learning.tier_promotion import STRATEGY_TAGS
 
             def read(ro) -> dict[str, Any]:
-                proposals = [dict(r) for r in proposal_rows(ro)]
+                proposals = []
+                for r in proposal_rows(ro):
+                    row = dict(r)
+                    row["history"] = [dict(h) for h in
+                                      proposal_history_for(ro, r["strategy"], r["key"])]
+                    proposals.append(row)
                 demotions: dict[str, Any] = {}
                 for strategy in STRATEGY_TAGS:
                     verdict, reasons, n = demotion_verdict(ro, strategy)
@@ -12844,6 +12911,16 @@ def create_app(state: DashboardState) -> FastAPI:
         up on its own next cycle, exactly as a CLI-written request already does.
         """
         return _resolve_manual_close_request(state, occ_symbol)
+
+    @app.post("/api/run_now_request")
+    def run_now_request() -> dict[str, Any]:
+        """The "Run Council Now" button (RUN-NOW-TRIGGER, 15 Nov 2026): record that the
+        operator asked the council/tuner/shadow-auto-promotion pipeline to run on its next
+        cycle instead of waiting for the once-a-trading-day cadence. See
+        `_resolve_run_now_request`'s own docstring. Writing this row does not run anything
+        itself; each gate picks it up independently on its own next cycle.
+        """
+        return _resolve_run_now_request(state)
 
     @app.get("/api/switches")
     def switches() -> dict[str, Any]:

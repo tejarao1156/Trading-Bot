@@ -50,7 +50,8 @@ def test_the_api_exposes_no_write_endpoints(client):
     app = client.app
     pinned_write_paths = {"/api/long_term/council_proposals/{key}/apply",
                            "/api/long_term/council_proposals/{key}/dismiss",
-                           "/api/manual_close/{occ_symbol}/request"}
+                           "/api/manual_close/{occ_symbol}/request",
+                           "/api/run_now_request"}
     for route in app.routes:
         methods = getattr(route, "methods", set()) or set()
         if route.path in pinned_write_paths:

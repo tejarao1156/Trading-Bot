@@ -170,6 +170,7 @@ from tbot.research.metrics import TradeResult, compute_metrics
 from tbot.research.strategy import Verdict, eliminate
 from tbot.storage.config_table import BOUNDS
 from tbot.storage.db import write_lock
+from tbot.storage.run_now_request import latest_request_id
 from tbot.storage.shadow import PredictionRow, load_decision_features
 from tbot.storage.signal_desk_features import load_signal_desk_decision_features
 
@@ -691,6 +692,14 @@ def record_proposal(conn: sqlite3.Connection, outcome: Proposal | Insufficient, 
     an older one, whatever either one's source), matching this function's documented
     "a later cycle's answer must land" contract -- only a *rejection* is held back, and only
     when something proposed is already standing.
+
+    Also appends to `strategy_parameter_proposal_history` (RUN-NOW-TRIGGER, 15 Nov 2026) --
+    but only when the computed `(status, proposed_value)` actually differs from the most
+    recent existing history row for this `(strategy, key)`, mirroring the council's own
+    `matches_reviewed_proposal` dedup idiom. The live table above still only ever holds the
+    one current row; this is a separate, append-only record so a recommendation superseded by
+    a different one before anyone acts on it is never silently lost -- harmless at once-a-day
+    cadence, a real gap once the pipeline can run on demand several times a day.
     """
     if now.tzinfo is None:
         raise ValueError("record_proposal: now must be tz-aware")
@@ -728,7 +737,35 @@ def record_proposal(conn: sqlite3.Connection, outcome: Proposal | Insufficient, 
             "source=excluded.source",
             (strategy, key, current_value, proposed_value, measured_target, n,
              status, reason, proposed_at, recorded_at, source))
+        last = conn.execute(
+            "SELECT status, proposed_value FROM strategy_parameter_proposal_history "
+            "WHERE strategy = ? AND key = ? ORDER BY id DESC LIMIT 1",
+            (strategy, key)).fetchone()
+        changed = last is None or (last["status"], last["proposed_value"]) != (
+            status, proposed_value)
+        if changed:
+            conn.execute(
+                "INSERT INTO strategy_parameter_proposal_history (strategy, key, "
+                "current_value, proposed_value, measured_target, independent_n, status, "
+                "reason, proposed_at, recorded_at, source) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (strategy, key, current_value, proposed_value, measured_target, n,
+                 status, reason, proposed_at, recorded_at, source))
         conn.commit()
+
+
+def proposal_history_for(conn: sqlite3.Connection, strategy: str, key: str, *,
+                         limit: int = 6) -> list[sqlite3.Row]:
+    """Every value `strategy_parameter_proposal` has held for `(strategy, key)`, newest
+    first, capped at `limit` -- read by `GET /api/parameter_proposals` so a human reviewing
+    a proposal on the dashboard sees the trend alongside it. The sidecar's own full-context
+    council prompt (Part C) reads the SAME table through its own independent door
+    (`tbot.llm.proposal_history_inputs.ProposalHistoryDoor`), never through this function --
+    `tbot.llm` may not import `tbot.learning` at all. Never read by anything that acts on a
+    trade or a setting."""
+    return conn.execute(
+        "SELECT * FROM strategy_parameter_proposal_history WHERE strategy = ? AND key = ? "
+        "ORDER BY id DESC LIMIT ?", (strategy, key, limit)).fetchall()
 
 
 def proposal_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
@@ -807,6 +844,24 @@ def _nightly_state_path(data_dir: str | Path) -> Path:
     return Path(data_dir) / NIGHTLY_STATE_FILENAME
 
 
+def last_consumed_run_now_id(data_dir: str | Path) -> int | None:
+    """The highest ``run_now_request.id`` this gate has already acted on, or ``None``
+    (RUN-NOW-TRIGGER, 15 Nov 2026) -- read from the same nightly-state file
+    ``last_nightly_run_date`` reads, fail-open on anything unreadable for the identical
+    reason that function already states: a duplicate run here is harmless."""
+    path = _nightly_state_path(data_dir)
+    if not path.exists():
+        return None
+    try:
+        raw = json.loads(path.read_text())
+        value = raw.get("last_run_now_request_id")
+        return None if value is None else int(value)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        log.warning("parameter-tuner nightly state at %s unreadable (%s); "
+                   "treating no run-now request as consumed", path, exc)
+        return None
+
+
 def last_nightly_run_date(data_dir: str | Path) -> dt.date | None:
     """The trading date the nightly pass last completed on, or ``None``.
 
@@ -828,16 +883,28 @@ def last_nightly_run_date(data_dir: str | Path) -> dt.date | None:
         return None
 
 
-def _mark_nightly_run(data_dir: str | Path, day: dt.date) -> None:
+def _mark_nightly_run(data_dir: str | Path, day: dt.date, *,
+                      run_now_request_id: int | None = None) -> None:
     """Atomic write: a temp file in the same directory, then a rename (the same
     durability `opening_drive`'s own `FiredLog.save` and the other nightly runner's
-    own digest writer both use)."""
+    own digest writer both use).
+
+    ``run_now_request_id`` (RUN-NOW-TRIGGER, 15 Nov 2026) is the id the bypass path in
+    :func:`maybe_run_nightly` just consumed, or ``None`` on an ordinary nightly run. A
+    ``None`` here does NOT reset the stored cursor to ``None`` -- the EXISTING cursor is
+    read and carried forward, so an ordinary pass immediately after a bypassed one cannot
+    un-consume the id the bypass just recorded (which would otherwise let a stale,
+    already-acted-on request be treated as pending again the next time this file is read).
+    """
     path = _nightly_state_path(data_dir)
+    if run_now_request_id is None:
+        run_now_request_id = last_consumed_run_now_id(data_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
     try:
         with os.fdopen(fd, "w") as fh:
-            json.dump({"last_run_date": day.isoformat()}, fh)
+            json.dump({"last_run_date": day.isoformat(),
+                      "last_run_now_request_id": run_now_request_id}, fh)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
@@ -886,16 +953,31 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: dict, *,
     cycle rather than on a separate timer: the cheapest correct design is "ask on every
     tick, do nothing most of them," not a second scheduler this bot would need to keep
     alive across a restart.
+
+    **On-demand bypass (RUN-NOW-TRIGGER, 15 Nov 2026).** A pending, not-yet-consumed
+    ``run_now_request`` lets this gate's "wait for the close" and "already ran today"
+    checks be bypassed for exactly one pass -- it never bypasses "is this a trading day
+    at all" (a click on a weekend simply stays pending until the next real trading day),
+    and it never touches :func:`propose_nudge`'s own 20-trade floor, which this function
+    calls exactly the same way either way. ``config["run_now_trigger_enabled"]`` (default
+    ``True``) is the kill switch; a prod profile pins this to ``False`` elsewhere.
     """
     if now.tzinfo is None:
         raise ValueError("maybe_run_nightly: now must be timezone-aware")
     local = now.astimezone(ET)
     session = session_for(local.date())
-    if session is None or now < session.close:
+    if session is None:
         return None
     data_dir = config.get("data_dir") or str(Path.home() / ".trading-bot")
-    if last_nightly_run_date(data_dir) == local.date():
-        return None
+    pending_id = (latest_request_id(conn)
+                 if config.get("run_now_trigger_enabled", True) else None)
+    run_now_pending = (pending_id is not None
+                       and pending_id != last_consumed_run_now_id(data_dir))
+    if not run_now_pending:
+        if now < session.close:
+            return None
+        if last_nightly_run_date(data_dir) == local.date():
+            return None
     outcomes = run_nightly_proposals(conn, config, now=now)
-    _mark_nightly_run(data_dir, local.date())
+    _mark_nightly_run(data_dir, local.date(), run_now_request_id=pending_id)
     return outcomes

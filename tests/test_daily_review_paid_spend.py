@@ -104,12 +104,40 @@ def test_the_ceilings_never_exceed_jevs_own():
 
 
 def test_the_ceilings_are_isolated_from_the_councils_own():
-    """A second feature's paid fallback must never share the council's own paid-
-    panel ceiling -- two unrelated features, two unrelated budgets."""
-    from tbot.llm.council_paid_spend import DAY_CEILING_USD_MICRO as COUNCIL_DAY
+    """A second feature's paid fallback must never share the council's own paid-panel
+    SPEND -- two unrelated features, two unrelated ledgers -- even though RUN-COUNCIL-NOW
+    (15 Nov 2026) deliberately resized the council's own ceiling to match this module's
+    own, so the two VALUES are now equal by design, not by accident. Isolation here means
+    a separate ledger file (so one feature's spend can never silently eat into the
+    other's remaining budget) and a constant each module defines for itself, never one
+    imported from the other -- checked below by AST, not by a bare substring (both
+    modules' own docstrings legitimately NAME the other module in prose), in place of
+    the old value-inequality assertion that this equal-by-design change made the wrong
+    check."""
+    import ast
+    import inspect
+
+    from tbot.llm import council_paid_spend, daily_review_paid_spend
     from tbot.llm.council_paid_spend import FILENAME as COUNCIL_FILENAME
     assert FILENAME != COUNCIL_FILENAME
-    assert DAY_CEILING_USD_MICRO != COUNCIL_DAY
+
+    def _imports_other(module, other_dotted: str) -> bool:
+        tree = ast.parse(inspect.getsource(module))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                if any(n.name == other_dotted or n.name.startswith(other_dotted + ".")
+                      for n in node.names):
+                    return True
+            elif isinstance(node, ast.ImportFrom) and node.module and (
+                    node.module == other_dotted
+                    or node.module.startswith(other_dotted + ".")):
+                return True
+        return False
+
+    assert not _imports_other(daily_review_paid_spend, "tbot.llm.council_paid_spend"), (
+        "this module must define its own ceiling, never import the council's")
+    assert not _imports_other(council_paid_spend, "tbot.llm.daily_review_paid_spend"), (
+        "the council must define its own ceiling, never import this module's")
 
 
 def test_the_day_dollar_ceiling_refuses_once_it_is_reached(tmp_path):

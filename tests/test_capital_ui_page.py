@@ -592,7 +592,9 @@ def test_the_capital_rows_gave_the_page_a_control():
     from tests.test_no_control_exists_anywhere_on_the_page import LC_FETCH_ARGS, MC_FETCH_ARGS
     post_calls = re.findall(r'`[^`]*`,\{method:"POST"\}', source)
     assert post_calls == [MC_FETCH_ARGS, LC_FETCH_ARGS], (
-        "a new POST call appeared beyond the two pinned write routes (long_term "
-        "council proposals, manual close): no capital-ledger control was added")
+        "a new POST call appeared beyond the two pinned TEMPLATE-LITERAL write routes "
+        "(long_term council proposals, manual close; run_now_request is a third pinned "
+        "write route but a plain string, not a template literal, so it never matches "
+        "this regex): no capital-ledger control was added")
     assert "capital_event" not in source and "/api/capital" not in source
     assert "tbot" + ".capital" not in source

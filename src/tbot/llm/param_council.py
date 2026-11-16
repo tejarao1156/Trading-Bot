@@ -47,17 +47,27 @@ What this module refuses to be, mirroring CLAUDE.md section 3 and
   could not be read" are both honestly the same word, UNCLEAR, for each of
   them; the free-text ``reason`` still distinguishes the two for a human
   reading the board (a parse failure's reason always says so in words).
-* **The raw values never leave this process.** The prompt :func:`build_prompt`
-  sends carries the strategy's name, the setting's name, the DIRECTION of the
-  change, its SIZE as a percentage of the setting's own allowed range, an
-  optional evidence-span hint (how many distinct trading days the qualifying
-  sample spans, and how many independent trades the tuner itself counted --
-  both plain counts, never a dollar amount, an account figure or a price) and a
-  short, fixed list of the strategy's OTHER active setting NAMES (never their
-  values) -- never the current or proposed float, and never an account figure.
-  ``current_value`` and ``proposed_value`` are echoed back only onto the LOCAL
-  board (:mod:`tbot.llm.param_council_board`), for staleness matching, never
-  onto the wire.
+* **The setting's own current/proposed VALUE never leaves this process.** The
+  prompt :func:`build_prompt` sends carries the strategy's name, the setting's
+  name, the DIRECTION of the change, its SIZE as a percentage of the setting's
+  own allowed range, an evidence-span hint (plain counts), and a short, fixed
+  list of the strategy's OTHER active setting NAMES (never their values) --
+  never the current or proposed float for THIS setting. ``current_value`` and
+  ``proposed_value`` are echoed back only onto the LOCAL board
+  (:mod:`tbot.llm.param_council_board`), for staleness matching, never onto
+  the wire.
+* **RUN-COUNCIL-NOW override (15 Nov 2026): real trade/market numbers, by
+  explicit operator instruction, superseding this module's EARLIER, now-stale
+  claim that no dollar amount or contract is ever involved.** Real per-strategy
+  trade history (including P&L and options Greeks) and TSLA's real day
+  performance are now part of the prompt, pre-formatted text the caller builds
+  (never a database object this module imports). The one redaction nuance kept
+  even under this override: an OCC symbol is always decomposed
+  (:func:`decompose_occ`), never sent whole -- "a contract identifier is not
+  information the panel's discussion needs," the same choice
+  :mod:`tbot.llm.daily_review_discussion`'s own 9 Nov 2026 override already
+  made for a different prompt. Account size, order size and position sizing
+  are still never involved.
 
 **The range mirror, and why it is not an import.** ``tests/
 test_model_layer_import_boundary.py`` restricts every file in ``src/tbot/llm`` to
@@ -120,22 +130,38 @@ __all__ = [
     "Verdict",
     "aggregate",
     "build_prompt",
+    "decompose_occ",
     "direction_of",
+    "format_trade_line",
     "objection_threshold_for",
     "parse_reply",
     "range_pct_of",
     "related_settings_for",
+    "strategy_trade_summary",
 ]
 
 REASON_MAX_CHARS = 160
-MAX_PROMPT_CHARS = 3600
-"""Raised from 2000 (8 Nov 2026) when the panel's per-model question count grew
-from one to five: the instructions for all five, plus the new evidence-span and
-related-settings context, no longer fit in the old budget. Still a hard
-truncation (``prompt[:MAX_PROMPT_CHARS]``), never a silent drop of one
-question's own instructions -- the five-question instruction block is written
-first and the optional context sentences are appended after it, so a truncation
-(if ever reached) shortens context, never the question list itself."""
+MAX_PROMPT_CHARS = 5000
+"""Raised from 3600 to 5000 (RUN-COUNCIL-NOW, 15 Nov 2026) for the full-context override's
+real trade/market/trend text. **Measured, not guessed**: the true worst case -- 8 trades
+(:func:`strategy_trade_summary`'s own bounded input, mirroring
+:data:`tbot.llm.daily_review_discussion.MAX_TRADES_SHOWN`) across all 4 live strategies,
+plus a market-performance line and a trend line -- ran to 4207 unclipped characters,
+confirmed by actually building and measuring that exact prompt
+(``tests/test_param_council_full_context_prompt.py::
+test_the_fixed_json_schema_instructions_survive_at_worst_case_content_load``). Since every
+piece of the new content is already bounded at its own source (8 trades is the real
+ceiling, not a sample), 5000 is a real fix with margin, not a number chosen to look safe
+today and fail later.
+
+Still a hard truncation (``prompt[:MAX_PROMPT_CHARS]``) if ever reached, which corrects a
+PREVIOUS, stale claim in this docstring that the fixed 16-key JSON-schema instruction block
+was written first in the prompt so a truncation would only ever shorten context -- the
+actual code has always built it LAST (checked directly, 15 Nov 2026); that claim had simply
+never been tested, because the old, small context block (one evidence-span sentence) could
+never approach the old 3600-char cap. The dedicated test above exists specifically because
+this was found to be reachable, not theoretical, once the full-context override's content
+could exceed the old budget."""
 MIN_PANEL_ANSWERED = 2
 """Fewer than this many models answering at all is INSUFFICIENT_PANEL, whatever
 their verdicts: a panel of zero or one cannot be read as "no objection"."""
@@ -180,6 +206,7 @@ RELATED_SETTINGS_MIRROR: Mapping[str, tuple[str, ...]] = MappingProxyType({
 })
 
 _KEY_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_OCC_RE = re.compile(r"^[A-Z]{1,6}(\d{6})([CP])(\d{8})$")
 
 
 class Verdict(StrEnum):
@@ -515,24 +542,83 @@ def related_settings_for(strategy: str, key: str) -> tuple[str, ...]:
     return tuple(name for name in RELATED_SETTINGS_MIRROR.get(strategy, ()) if name != key)
 
 
+def decompose_occ(occ_symbol: str) -> str:
+    """One OCC symbol as plain text (``"11/06 390 call"``), never the symbol itself
+    (RUN-COUNCIL-NOW override, 15 Nov 2026). The one redaction nuance this module keeps
+    even under the operator's explicit full-context override: "a contract identifier is
+    not information the panel's discussion needs" -- the same choice
+    :mod:`tbot.llm.daily_review_discussion`'s own 9 Nov 2026 override already made, and
+    this is a separate, local copy of its decomposition logic, not an import (this
+    module's own cross-boundary discipline: a local, parity-tested copy, never a reach
+    into another module's private name to save a few lines). ``"an option contract"`` for
+    anything not in the exact OCC shape -- never the raw string, and never a crash.
+    """
+    match = _OCC_RE.match(occ_symbol)
+    if match is None:
+        return "an option contract"
+    date_part, right, strike_part = match.groups()
+    try:
+        mm, dd = int(date_part[2:4]), int(date_part[4:6])
+    except ValueError:
+        return "an option contract"
+    kind = "call" if right == "C" else "put"
+    strike = int(strike_part) / 1000.0
+    return f"{mm:02d}/{dd:02d} {strike:g} {kind}"
+
+
+def format_trade_line(occ_symbol: str, net: float | None, won: bool | None) -> str:
+    """One real, closed trade as plain text: a decomposed contract, its real P&L, and
+    its outcome (RUN-COUNCIL-NOW override, 15 Nov 2026) -- the operator's own explicit
+    instruction to stop bucketing and send the real number, by name, the same override
+    :mod:`tbot.llm.daily_review_discussion` already carries for a different prompt."""
+    contract = decompose_occ(occ_symbol)
+    net_text = "unknown P&L" if net is None else f"{'+' if net >= 0 else ''}${net:.2f}"
+    outcome = "win" if won else "loss" if won is False else "unresolved"
+    return f"{contract}: {net_text} ({outcome})"
+
+
+def strategy_trade_summary(
+        strategy: str, trades: Sequence[tuple[str, float | None, bool | None]]) -> str:
+    """One strategy's recent trade record as plain text: a count of wins/losses, then
+    each trade's own line (:func:`format_trade_line`). ``trades`` is
+    ``(occ_symbol, net, won)`` tuples, newest first -- the caller's own job to assemble
+    from :meth:`tbot.llm.daily_review_inputs.ReviewInputsDoor.recent_closed_trades`,
+    never this module's (which may not import ``tbot.storage``). An honest, stated empty
+    state for a strategy with no recent trades, never a fabricated one."""
+    if not trades:
+        return f"{strategy}: no recent closed trades on record."
+    wins = sum(1 for _, _, w in trades if w is True)
+    losses = sum(1 for _, _, w in trades if w is False)
+    lines = "; ".join(format_trade_line(occ, net, won) for occ, net, won in trades)
+    return f"{strategy}: {len(trades)} recent trade(s), {wins} won, {losses} lost -- {lines}."
+
+
 def build_prompt(strategy: str, key: str, current_value: float, proposed_value: float, *,
                  trading_days_spanned: int | None = None, independent_n: int | None = None,
-                 related_settings: Sequence[str] = ()) -> str | None:
-    """The redacted prompt sent to each panel model, or ``None`` when ``strategy``
-    or ``key`` is not a plain lowercase identifier, or either value is not a
-    finite number -- a defect in the caller, never forwarded.
+                 related_settings: Sequence[str] = (),
+                 strategy_trade_summaries: Mapping[str, str] = MappingProxyType({}),
+                 market_summary: str | None = None,
+                 recent_proposal_trend: str | None = None) -> str | None:
+    """The prompt sent to each panel model, or ``None`` when ``strategy`` or ``key`` is
+    not a plain lowercase identifier, or either value is not a finite number -- a defect
+    in the caller, never forwarded.
 
-    Carries the strategy's name, the setting's name, the direction of the change
-    and its size as a percentage of the setting's own allowed range (or "an
-    unknown share" when that range is not mirrored); optionally, how many
-    distinct trading days the qualifying sample spans and how many independent
-    trades the tuner itself counted (both plain counts, ``None`` read as "not
-    available" rather than guessed); and optionally a short, fixed list of the
-    strategy's own other active setting NAMES (never their values), for the
-    cross-rule-conflict question only. Never the raw current/proposed values,
-    never an account figure, never a price or a contract: there is nothing in
-    this text for a model to read as account state. One call asks all five
-    questions; this is the whole prompt for that one call.
+    Carries the strategy's name, the setting's name, the direction of the change and its
+    size as a percentage of the setting's own allowed range (or "an unknown share" when
+    that range is not mirrored); optionally, how many distinct trading days the
+    qualifying sample spans and how many independent trades the tuner itself counted;
+    and optionally a short, fixed list of the strategy's own other active setting NAMES,
+    for the cross-rule-conflict question only.
+
+    **``strategy_trade_summaries``/``market_summary``/``recent_proposal_trend``
+    (RUN-COUNCIL-NOW override, 15 Nov 2026): real numbers, by explicit operator
+    instruction, superseding this module's own earlier "never the raw current/proposed
+    values, never a price" claim.** Each is pre-formatted TEXT the caller builds (never a
+    database object this module would have to import) -- real per-strategy trade detail
+    including P&L and options Greeks, TSLA's real day performance, and this setting's own
+    recent recommendation trend. The ONE redaction nuance kept even under this override:
+    an OCC symbol is always decomposed (:func:`decompose_occ`), never sent whole. ``None``/
+    empty reads as an honest "not available," never a guess -- CLAUDE.md section 2.
     """
     if (not isinstance(strategy, str) or not _KEY_RE.fullmatch(strategy)
             or not isinstance(key, str) or not _KEY_RE.fullmatch(key)):
@@ -550,6 +636,10 @@ def build_prompt(strategy: str, key: str, current_value: float, proposed_value: 
     n_text = ("not available" if independent_n is None else f"{int(independent_n)}")
     related_text = (", ".join(str(s) for s in related_settings) if related_settings
                     else "none listed for this strategy")
+    trades_text = ("\n".join(strategy_trade_summaries.values()) if strategy_trade_summaries
+                  else "No recent trade history available for this review.")
+    market_text = market_summary or "No TSLA market-performance data available for this review."
+    trend_text = recent_proposal_trend or "No prior recommendation on record for this setting."
     prompt = (
         "A nightly parameter tuner for a paper-trading options bot proposes a "
         "small, bounded nudge to one setting of one strategy. It has not been "
@@ -563,8 +653,15 @@ def build_prompt(strategy: str, key: str, current_value: float, proposed_value: 
         f"counted {n_text} independent trade(s) in it.\n"
         f"This strategy's other currently-active settings (names only, no "
         f"values, for the conflict question only): {related_text}.\n"
-        "No dollar amount, account size, price or contract is involved in this "
-        "question, and none should appear in your answer.\n"
+        f"Recent real trade history across the live strategies (paper account; "
+        f"a contract is always described, never its raw identifier):\n{trades_text}\n"
+        f"TSLA's real market performance for the relevant trading day: "
+        f"{market_text}\n"
+        f"This setting's own recent recommendation trend: {trend_text} If a trend "
+        f"is shown, your \"reason\" field should address whether this proposal "
+        f"continues or reverses it, and why.\n"
+        "Account size, order size and position sizing are never involved in "
+        "this question, and none should appear in your answer.\n"
         "Reply with exactly one JSON object and nothing else, with exactly "
         "these 16 keys:\n"
         '"verdict": one of NO_OBJECTION, OBJECTS, UNCLEAR\n'

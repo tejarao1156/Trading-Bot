@@ -40,7 +40,7 @@ __all__ = [
     "write_lock",
 ]
 
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 21
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 
@@ -1286,6 +1286,34 @@ def _migrate_v19(conn: sqlite3.Connection) -> None:
                   "signal_desk's decision-feature capture has nowhere to write")
 
 
+def _migrate_v20(conn: sqlite3.Connection) -> None:
+    """New table: ``strategy_parameter_proposal_history`` (RUN-NOW-TRIGGER, 15 Nov 2026,
+    ``docs/RUN-COUNCIL-NOW-PLAN-2026-11-16.md`` Part A).
+
+    ``schema.sql``'s own ``CREATE TABLE IF NOT EXISTS`` is what actually creates the table on
+    every boot; this function exists so the recorded ``schema_version`` advances with the real
+    change, mirroring ``_migrate_v19``'s own pattern for a brand-new table exactly.
+    """
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+        "AND name = 'strategy_parameter_proposal_history'").fetchone()
+    if row is None:
+        log.error("schema v20: strategy_parameter_proposal_history was not created by "
+                  "schema.sql; superseded proposals have nowhere to be kept")
+
+
+def _migrate_v21(conn: sqlite3.Connection) -> None:
+    """New table: ``run_now_request`` (RUN-NOW-TRIGGER, 15 Nov 2026,
+    ``docs/RUN-COUNCIL-NOW-PLAN-2026-11-16.md`` Part B). Mirrors ``_migrate_v19``/
+    ``_migrate_v20``'s own pattern for a brand-new table exactly."""
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+        "AND name = 'run_now_request'").fetchone()
+    if row is None:
+        log.error("schema v21: run_now_request was not created by schema.sql; "
+                  "the on-demand council/tuner trigger has nowhere to write")
+
+
 _LONG_TERM_LEDGER_VIEWS: tuple[tuple[str, str], ...] = (
     ("long_term_fills",
      "CREATE VIEW long_term_fills AS\n"
@@ -1407,6 +1435,8 @@ def migrate(conn: sqlite3.Connection, *,
     _migrate_v17(conn)
     _migrate_v18(conn)
     _migrate_v19(conn)
+    _migrate_v20(conn)
+    _migrate_v21(conn)
     _long_term_ledger_views(conn)
     _capital_event_is_append_only(conn)
     # Every version that has been applied is recorded, not just the first. The
