@@ -21,10 +21,10 @@ from tbot.storage.run_now_request import insert_run_now_request
 SATURDAY = MON - dt.timedelta(days=2)
 
 
-def _click(rig, at: dt.datetime) -> int:
+def _click(rig, at: dt.datetime, *, strategy: str | None = None) -> int:
     conn = connect(rig.ledger_path)
     try:
-        row = insert_run_now_request(conn, requested_at=at, source="test")
+        row = insert_run_now_request(conn, requested_at=at, source="test", strategy=strategy)
         conn.commit()
     finally:
         conn.close()
@@ -186,6 +186,52 @@ def test_a_run_now_click_always_gets_a_fresh_review_even_when_unchanged(tmp_path
     rig.at(9, 0)
     rig.shadow._ask_council(PassReport(at=rig.clock.now), rig.clock.now)
     assert reviewed == ["macd_rsi_rsi_low"], "a run-now click must force a fresh review"
+
+
+def test_a_click_naming_one_strategy_only_reviews_that_strategys_own_proposals(
+        tmp_path, monkeypatch):
+    from tbot.llm.catalog import ModelCatalog
+
+    monkeypatch.setattr(ModelCatalog, "refresh", lambda self, now, **kw: False)
+    rig = build_rig(tmp_path, monkeypatch, now=et(8, 0))
+    _insert_proposal(rig, strategy="macd_rsi", key="macd_rsi_rsi_low",
+                     current_value=30.0, proposed_value=25.0, proposed_at=et(7, 0))
+    _insert_proposal(rig, strategy="signal_desk", key="signal_desk_mean_reversion_rsi_low",
+                     current_value=30.0, proposed_value=25.0, proposed_at=et(7, 0))
+
+    reviewed: list[str] = []
+    monkeypatch.setattr(Shadow, "_review_one",
+                        lambda self, primary, backup, row, now, day: (
+                            reviewed.append(row.strategy) or None))
+
+    request_id = _click(rig, et(9, 0), strategy="macd_rsi")
+    _mark_tuner_consumed(rig, request_id)
+    rig.at(9, 0)
+    rig.shadow._ask_council(PassReport(at=rig.clock.now), rig.clock.now)
+    assert reviewed == ["macd_rsi"]
+
+
+def test_a_click_naming_no_strategy_still_reviews_every_pending_proposal(
+        tmp_path, monkeypatch):
+    from tbot.llm.catalog import ModelCatalog
+
+    monkeypatch.setattr(ModelCatalog, "refresh", lambda self, now, **kw: False)
+    rig = build_rig(tmp_path, monkeypatch, now=et(8, 0))
+    _insert_proposal(rig, strategy="macd_rsi", key="macd_rsi_rsi_low",
+                     current_value=30.0, proposed_value=25.0, proposed_at=et(7, 0))
+    _insert_proposal(rig, strategy="signal_desk", key="signal_desk_mean_reversion_rsi_low",
+                     current_value=30.0, proposed_value=25.0, proposed_at=et(7, 0))
+
+    reviewed: list[str] = []
+    monkeypatch.setattr(Shadow, "_review_one",
+                        lambda self, primary, backup, row, now, day: (
+                            reviewed.append(row.strategy) or None))
+
+    request_id = _click(rig, et(9, 0))
+    _mark_tuner_consumed(rig, request_id)
+    rig.at(9, 0)
+    rig.shadow._ask_council(PassReport(at=rig.clock.now), rig.clock.now)
+    assert sorted(reviewed) == ["macd_rsi", "signal_desk"]
 
 
 def test_an_old_schema_2_council_state_file_reads_as_never_consumed(tmp_path, monkeypatch):

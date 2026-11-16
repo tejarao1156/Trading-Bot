@@ -1000,6 +1000,18 @@
   <section class="s12">
     <h2>LLM Council <span class="tag">parameter-tuning review, advisory only</span></h2>
     <div id="lc-run-now" style="margin-bottom:8px"></div>
+    <div style="display:flex;gap:16px;flex-wrap:wrap;margin-bottom:10px">
+      <div style="flex:1;min-width:220px">
+        <div style="font-weight:600;font-size:11px;margin-bottom:4px">Paper Trading</div>
+        <div id="lc-run-now-long_term"></div>
+      </div>
+      <div style="flex:1;min-width:220px">
+        <div style="font-weight:600;font-size:11px;margin-bottom:4px">Shadow Trading</div>
+        <div id="lc-run-now-opening_drive" style="margin-bottom:4px"></div>
+        <div id="lc-run-now-macd_rsi" style="margin-bottom:4px"></div>
+        <div id="lc-run-now-signal_desk"></div>
+      </div>
+    </div>
     <div class="cap" id="llm-note">No reading yet</div>
     <div class="muted" style="font-size:10.5px;margin:2px 0 10px" id="llm-asof"></div>
     <div class="muted" style="font-size:10px;margin-bottom:8px">Every review's id is in the
@@ -7535,15 +7547,27 @@ function drawLlmRows(){
     ? entries.map(e=>llmRowHtml(e)).join("")
     : '<tr><td colspan="5" class="empty">no reviews on the board</td></tr>';
 }
-function lcRunNowButtonHtml(){
-  return '<button class="lc-act" data-action="run_now" data-key="run_now">Run Council Now</button>'
-    +' <span class="muted" id="lc-status-run_now"></span>';
+function lcRunNowButtonHtml(strategy,buttonText){
+  const key = strategy ? ("run_now-"+strategy) : "run_now";
+  const attr = strategy ? ` data-strategy="${strategy}"` : "";
+  return `<button class="lc-act" data-action="run_now" data-key="${key}"${attr}>${buttonText}</button>`
+    +` <span class="muted" id="lc-status-${key}"></span>`;
 }
+const LC_PER_STRATEGY_BUTTONS = [
+  ["long_term","Run Council Now"],
+  ["opening_drive","Run Council Now"],
+  ["macd_rsi","Run Council Now"],
+  ["signal_desk","Run Council Now"],
+];
 function renderLlmCouncil(d){
   llmCouncilData=d;
   const note=$("llm-note"), asof=$("llm-asof");
   const runNow=$("lc-run-now");
-  if(runNow) runNow.innerHTML = lcRunNowButtonHtml();
+  if(runNow) runNow.innerHTML = lcRunNowButtonHtml(null,"Run Council Now (all strategies)");
+  LC_PER_STRATEGY_BUTTONS.forEach(function(pair){
+    const el=$("lc-run-now-"+pair[0]);
+    if(el) el.innerHTML = lcRunNowButtonHtml(pair[0],pair[1]);
+  });
   if(note){
     note.textContent = !d ? "/api/llm_council did not answer — nothing here is current."
       : !d.available ? ("Could not be read — "+(d.note||"no reason was given")+".")
@@ -7732,14 +7756,20 @@ async function lcActClick(){
   // hardcoded "apply"/"dismiss"/"sell" button attribute, but the name alone would still
   // trip it.
   const key=this.getAttribute("data-key"), verb=this.getAttribute("data-action");
+  const scopedStrategy=this.getAttribute("data-strategy");
   const status=$("lc-status-"+key);
   this.disabled=true;
   try{
     // Three pinned targets, nothing else: "Run Council Now" (RUN-COUNCIL-NOW), long_term's
     // own Apply/Reject (LLM-CONSOLE Feature 7) and (Feature 7b) the Sell button, sharing this
     // one handler by `data-action` rather than adding a fourth static .onclick= assignment.
+    // RUN-NOW-TRIGGER-PER-STRATEGY (16 Nov 2026): `data-strategy`, when the clicked button
+    // carries one, scopes the click to that one strategy via a QUERY parameter on the SAME
+    // URL -- never a request body, which this page's own lock categorically forbids for any
+    // fetch, with no exception mechanism; its absence (the original, global button) sends
+    // no query string at all, today's original unscoped behaviour.
     const r = verb==="run_now"
-      ? await fetch("/api/run_now_request",{method:"POST"})
+      ? await fetch(`/api/run_now_request${scopedStrategy?`?strategy=${scopedStrategy}`:""}`,{method:"POST"})
       : verb==="sell"
       ? await fetch(`/api/manual_close/${key}/request`,{method:"POST"})
       : await fetch(`/api/long_term/council_proposals/${key}/${verb}`,{method:"POST"});

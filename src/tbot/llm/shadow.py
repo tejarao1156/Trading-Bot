@@ -1242,8 +1242,10 @@ class Shadow:
             return                               # try again later this same day
         ticket = admission.ticket
         attempts = (today_outcome.attempts + 1) if today_outcome is not None else 1
+        scope = (self.run_now_door.strategy_for_request(pending_id)
+                if run_now_pending else None)
         try:
-            self._run_council(report, now, day, force_fresh=run_now_pending)
+            self._run_council(report, now, day, force_fresh=run_now_pending, scope=scope)
         except Exception as exc:
             report.errors.append(f"council failed: {type(exc).__name__}")
             log.error("the council pass failed", exc_info=True)
@@ -1303,7 +1305,7 @@ class Shadow:
         return [m for m in usable if m.model_id in wanted][:COUNCIL_SIZE]
 
     def _run_council(self, report: PassReport, now: dt.datetime, day: dt.date, *,
-                     force_fresh: bool = False) -> None:
+                     force_fresh: bool = False, scope: str | None = None) -> None:
         if self._council_egress is None:
             report.errors.append("council: no egress (no credential)")
             return
@@ -1349,6 +1351,8 @@ class Shadow:
         if isinstance(rows, Unreadable):
             report.errors.append(f"council: {rows.reason}")
             return
+        if scope is not None:
+            rows = [r for r in rows if r.strategy == scope]
         if not rows:
             return                               # nothing pending tonight
         board_path = self.data_dir / param_council_board.BOARD_FILENAME

@@ -40,7 +40,7 @@ __all__ = [
     "write_lock",
 ]
 
-SCHEMA_VERSION = 21
+SCHEMA_VERSION = 22
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 
@@ -1314,6 +1314,16 @@ def _migrate_v21(conn: sqlite3.Connection) -> None:
                   "the on-demand council/tuner trigger has nowhere to write")
 
 
+def _migrate_v22(conn: sqlite3.Connection) -> None:
+    """New column: ``run_now_request.strategy``, nullable (RUN-NOW-TRIGGER-PER-STRATEGY,
+    16 Nov 2026). ``NULL`` keeps today's unscoped meaning ("all strategies"); a named one
+    scopes a click to just that strategy's own proposal. An existing table needs
+    ``ALTER TABLE ... ADD COLUMN`` -- ``schema.sql``'s ``CREATE TABLE IF NOT EXISTS`` is a
+    no-op once the table already exists, so adding the column only there would never reach
+    a store that already has ``run_now_request`` (the RAW-FEATURE-CAPTURE failure mode)."""
+    _add_column(conn, "run_now_request", "strategy", "TEXT")
+
+
 _LONG_TERM_LEDGER_VIEWS: tuple[tuple[str, str], ...] = (
     ("long_term_fills",
      "CREATE VIEW long_term_fills AS\n"
@@ -1437,6 +1447,7 @@ def migrate(conn: sqlite3.Connection, *,
     _migrate_v19(conn)
     _migrate_v20(conn)
     _migrate_v21(conn)
+    _migrate_v22(conn)
     _long_term_ledger_views(conn)
     _capital_event_is_append_only(conn)
     # Every version that has been applied is recorded, not just the first. The

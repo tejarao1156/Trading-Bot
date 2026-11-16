@@ -34,8 +34,8 @@ def _config(tmp_path, **overrides):
     return cfg
 
 
-def _click(ledger, at: dt.datetime) -> int:
-    row = insert_run_now_request(ledger, requested_at=at, source="test")
+def _click(ledger, at: dt.datetime, *, strategy: str | None = None) -> int:
+    row = insert_run_now_request(ledger, requested_at=at, source="test", strategy=strategy)
     ledger.commit()
     return row.id
 
@@ -110,3 +110,35 @@ def test_an_ordinary_pass_after_a_bypass_does_not_un_consume_the_id(ledger, tmp_
     # the next trading day's ordinary pass (no new click) must not reset the cursor
     pt.maybe_run_nightly(ledger, cfg, now=IN_SESSION + dt.timedelta(days=1, hours=4))
     assert pt.last_consumed_run_now_id(tmp_path) == request_id
+
+
+# --------------------------------------------------------------- per-strategy (16 Nov 2026)
+
+
+def test_a_click_naming_long_term_only_proposes_long_terms_own_keys(ledger, tmp_path):
+    _click(ledger, IN_SESSION, strategy="long_term")
+    outcomes = pt.maybe_run_nightly(ledger, _config(tmp_path), now=IN_SESSION)
+    assert outcomes is not None
+    strategies = {o.strategy for o in outcomes}
+    assert strategies == {"long_term"}
+
+
+def test_a_click_naming_no_strategy_still_proposes_every_strategy(ledger, tmp_path):
+    _click(ledger, IN_SESSION)
+    outcomes = pt.maybe_run_nightly(ledger, _config(tmp_path), now=IN_SESSION)
+    assert outcomes is not None
+    strategies = {o.strategy for o in outcomes}
+    assert strategies == set(pt.TUNABLE_KEYS)
+
+
+def test_run_nightly_proposals_filters_to_one_strategy(ledger, tmp_path):
+    outcomes = pt.run_nightly_proposals(ledger, _config(tmp_path), now=IN_SESSION,
+                                        strategy="macd_rsi")
+    assert {o.strategy for o in outcomes} == {"macd_rsi"}
+    assert len(outcomes) == len(pt.TUNABLE_KEYS["macd_rsi"])
+
+
+def test_run_nightly_proposals_with_no_strategy_covers_every_key(ledger, tmp_path):
+    outcomes = pt.run_nightly_proposals(ledger, _config(tmp_path), now=IN_SESSION)
+    total_keys = sum(len(keys) for keys in pt.TUNABLE_KEYS.values())
+    assert len(outcomes) == total_keys

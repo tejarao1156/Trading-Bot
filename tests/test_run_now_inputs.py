@@ -72,6 +72,38 @@ def test_run_now_inputs_imports_only_stdlib():
             assert not any(name == f or name.startswith(f + ".") for f in forbidden), name
 
 
+# --------------------------------------------------------------- per-strategy (16 Nov 2026)
+
+
+def test_strategy_for_request_returns_none_for_an_unscoped_click(ledger_path):
+    conn = connect(ledger_path)
+    row = insert_run_now_request(conn, requested_at=dt.datetime.now(dt.UTC), source="test")
+    conn.commit()
+    conn.close()
+    door = RunNowDoor(ledger_path)
+    assert door.strategy_for_request(row.id) is None
+
+
+def test_strategy_for_request_returns_the_stored_value(ledger_path):
+    conn = connect(ledger_path)
+    row = insert_run_now_request(conn, requested_at=dt.datetime.now(dt.UTC), source="test",
+                                 strategy="long_term")
+    conn.commit()
+    conn.close()
+    door = RunNowDoor(ledger_path)
+    assert door.strategy_for_request(row.id) == "long_term"
+
+
+def test_strategy_for_request_fails_open_on_a_missing_file(tmp_path):
+    door = RunNowDoor(tmp_path / "does_not_exist.sqlite3")
+    assert door.strategy_for_request(1) is None
+
+
+def test_strategy_for_request_fails_open_on_an_unknown_id(ledger_path):
+    door = RunNowDoor(ledger_path)
+    assert door.strategy_for_request(999999) is None
+
+
 def test_run_now_door_never_writes():
     """Source-text check for any write verb -- the sidecar has never had a writable door
     into the ledger, and this one must not be the first."""

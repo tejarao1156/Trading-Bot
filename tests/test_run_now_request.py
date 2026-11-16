@@ -17,6 +17,7 @@ from tbot.storage.run_now_request import (
     SOURCES,
     insert_run_now_request,
     latest_request_id,
+    strategy_for_request,
     table_present,
 )
 
@@ -83,6 +84,45 @@ def test_insert_request_stores_the_optional_reason(ledger):
                          source="test")
     ledger.commit()
     assert row.reason == "testing"
+
+
+# --------------------------------------------------------------- per-strategy (16 Nov 2026)
+
+
+def test_insert_request_defaults_to_no_strategy_meaning_all(ledger):
+    row = insert_run_now_request(ledger, requested_at=dt.datetime.now(UTC), source="dashboard")
+    ledger.commit()
+    assert row.strategy is None
+
+
+def test_insert_request_stores_a_named_strategy(ledger):
+    row = insert_run_now_request(ledger, requested_at=dt.datetime.now(UTC), source="dashboard",
+                                 strategy="long_term")
+    ledger.commit()
+    assert row.strategy == "long_term"
+
+
+def test_strategy_for_request_returns_the_stored_value(ledger):
+    row = insert_run_now_request(ledger, requested_at=dt.datetime.now(UTC), source="dashboard",
+                                 strategy="macd_rsi")
+    ledger.commit()
+    assert strategy_for_request(ledger, row.id) == "macd_rsi"
+
+
+def test_strategy_for_request_returns_none_for_an_unscoped_click(ledger):
+    row = insert_run_now_request(ledger, requested_at=dt.datetime.now(UTC), source="dashboard")
+    ledger.commit()
+    assert strategy_for_request(ledger, row.id) is None
+
+
+def test_strategy_for_request_returns_none_for_an_unknown_id(ledger):
+    assert strategy_for_request(ledger, 999999) is None
+
+
+def test_strategy_for_request_fails_open_on_a_missing_table(tmp_path):
+    conn = connect(tmp_path / "t.sqlite3")   # no migrate() -- table genuinely absent
+    assert strategy_for_request(conn, 1) is None
+    conn.close()
 
 
 def test_latest_request_id_is_none_when_the_table_is_absent(tmp_path):

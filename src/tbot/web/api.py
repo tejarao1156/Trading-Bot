@@ -8361,7 +8361,7 @@ def _resolve_manual_close_request(state: DashboardState, occ_symbol: str) -> dic
                 "note": f"the request could not be completed: {type(exc).__name__}"}
 
 
-def _resolve_run_now_request(state: DashboardState) -> dict[str, Any]:
+def _resolve_run_now_request(state: DashboardState, strategy: str | None = None) -> dict[str, Any]:
     """The body of the "Run Council Now" button (RUN-NOW-TRIGGER, 15 Nov 2026) -- the THIRD
     write-capable route this dashboard has ever served, after Apply/Reject and Sell. Mirrors
     both of those for two different reasons: the independent paper-profile recheck is
@@ -8389,6 +8389,13 @@ def _resolve_run_now_request(state: DashboardState) -> dict[str, Any]:
             return {"available": True, "resolved": False,
                     "note": "refused: run_now_trigger_enabled is false"}
 
+        if strategy is not None:
+            from tbot.learning.tier_promotion import TUNABLE_KEYS
+            if strategy not in TUNABLE_KEYS:
+                return {"available": True, "resolved": False,
+                        "note": f"refused: {strategy!r} is not one of this bot's own "
+                                f"strategies"}
+
         ok, ro_path = _ro_read(state, lambda ro: state._ro_path)
         if not ok or not ro_path:
             return {"available": False, "note": "no ledger file to write to"}
@@ -8404,7 +8411,8 @@ def _resolve_run_now_request(state: DashboardState) -> dict[str, Any]:
                         "note": "refused: this ledger has no run_now_request table yet"}
             write_conn.execute("BEGIN IMMEDIATE")
             try:
-                row = insert_run_now_request(write_conn, requested_at=now, source="dashboard")
+                row = insert_run_now_request(write_conn, requested_at=now, source="dashboard",
+                                             strategy=strategy)
             except Exception:
                 write_conn.execute("ROLLBACK")
                 raise
@@ -12913,14 +12921,22 @@ def create_app(state: DashboardState) -> FastAPI:
         return _resolve_manual_close_request(state, occ_symbol)
 
     @app.post("/api/run_now_request")
-    def run_now_request() -> dict[str, Any]:
+    def run_now_request(strategy: str | None = Query(default=None)) -> dict[str, Any]:
         """The "Run Council Now" button (RUN-NOW-TRIGGER, 15 Nov 2026): record that the
         operator asked the council/tuner/shadow-auto-promotion pipeline to run on its next
         cycle instead of waiting for the once-a-trading-day cadence. See
         `_resolve_run_now_request`'s own docstring. Writing this row does not run anything
         itself; each gate picks it up independently on its own next cycle.
+
+        `strategy` (RUN-NOW-TRIGGER-PER-STRATEGY, 16 Nov 2026) is an optional QUERY
+        parameter -- never a request body, which the dashboard's own page-wide lock
+        (`tests/test_no_control_exists_anywhere_on_the_page.py`) categorically forbids on
+        this page, with no exception mechanism, for any fetch -- and, absent, `None`:
+        unscoped, today's original behaviour, where all four `TUNABLE_KEYS` strategies get
+        a fresh pass. Naming one of them scopes the click to just that strategy's own
+        proposal, in all three gates.
         """
-        return _resolve_run_now_request(state)
+        return _resolve_run_now_request(state, strategy)
 
     @app.get("/api/switches")
     def switches() -> dict[str, Any]:

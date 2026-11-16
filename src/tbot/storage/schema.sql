@@ -1639,7 +1639,9 @@ CREATE TABLE IF NOT EXISTS run_now_request (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     requested_at  TEXT NOT NULL,   -- ISO-8601 WITH a UTC offset; a naive stamp is refused
     reason        TEXT,            -- optional free text; NULL from the dashboard
-    source        TEXT NOT NULL    -- 'cli' | 'test' | 'dashboard'; never a user name
+    source        TEXT NOT NULL,   -- 'cli' | 'test' | 'dashboard'; never a user name
+    strategy      TEXT             -- NULL = all strategies (RUN-NOW-TRIGGER-PER-STRATEGY,
+                                    -- 16 Nov 2026); named = scoped to just that one
 );
 CREATE INDEX IF NOT EXISTS ix_run_now_request_requested ON run_now_request(requested_at);
 

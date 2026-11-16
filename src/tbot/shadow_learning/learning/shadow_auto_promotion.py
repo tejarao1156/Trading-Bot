@@ -128,7 +128,7 @@ from tbot.market_calendar import ET, session_for
 from tbot.research.metrics import TradeResult, compute_metrics
 from tbot.research.strategy import Verdict, eliminate
 from tbot.storage.db import write_lock
-from tbot.storage.run_now_request import latest_request_id
+from tbot.storage.run_now_request import latest_request_id, strategy_for_request
 
 log = logging.getLogger(__name__)
 
@@ -456,7 +456,8 @@ def _current_value(row: Mapping[str, Any] | None) -> float | None:
 
 def evaluate_candidates(conn: sqlite3.Connection, config: Mapping[str, Any], *,
                         now: dt.datetime,
-                        apply_row: ApplyRowFn) -> list[Applied | NotApplied]:
+                        apply_row: ApplyRowFn,
+                        strategy: str | None = None) -> list[Applied | NotApplied]:
     """For every `status='proposed'` row belonging to a `SHADOW_STRATEGIES` strategy, grade
     its tested candidate at the operator's 5-trade floor and auto-apply it when, and only
     when, every one of these holds:
@@ -481,6 +482,11 @@ def evaluate_candidates(conn: sqlite3.Connection, config: Mapping[str, Any], *,
     its learning window, the A4 fix every HUMAN promotion already gets), records a permanent
     `strategy_parameter_auto_promotion` row, and logs a `log.warning` line naming the
     strategy, the key, the old and new values and the trade count -- never silent.
+
+    ``strategy`` (RUN-NOW-TRIGGER-PER-STRATEGY, 16 Nov 2026), when given, narrows the outer
+    loop to just that one strategy. Naming a strategy that is not in `SHADOW_STRATEGIES`
+    (`long_term`, or any typo) yields zero outcomes here -- the SAME exclusion this function
+    already enforces unconditionally, never a special case for the scoped click.
     """
     if now.tzinfo is None:
         raise ValueError("evaluate_candidates: now must be tz-aware")
@@ -489,15 +495,17 @@ def evaluate_candidates(conn: sqlite3.Connection, config: Mapping[str, Any], *,
         if row["status"] == "proposed":
             proposals_by_key[(row["strategy"], row["key"])] = row
 
+    strategies = sorted(SHADOW_STRATEGIES) if strategy is None else (
+        [strategy] if strategy in SHADOW_STRATEGIES else [])
     outcomes: list[Applied | NotApplied] = []
-    for strategy in sorted(SHADOW_STRATEGIES):
-        for key in sorted(tier_promotion.TUNABLE_KEYS.get(strategy, ())):
-            row = proposals_by_key.get((strategy, key))
+    for strategy_name in strategies:
+        for key in sorted(tier_promotion.TUNABLE_KEYS.get(strategy_name, ())):
+            row = proposals_by_key.get((strategy_name, key))
             if row is None:
                 continue
             if key in CROSS_STRATEGY_READ_KEYS:
                 outcomes.append(NotApplied(
-                    strategy, key, int(row["independent_n"] or 0),
+                    strategy_name, key, int(row["independent_n"] or 0),
                     f"{key!r} is also read by long_term's own real-order decision path "
                     f"(CROSS_STRATEGY_READ_KEYS); auto-applying it would change what "
                     f"long_term buys with no human approval, so it is never auto-applied "
@@ -514,7 +522,7 @@ def evaluate_candidates(conn: sqlite3.Connection, config: Mapping[str, Any], *,
                 live_value = float(live_raw)
             except (TypeError, ValueError):
                 outcomes.append(NotApplied(
-                    strategy, key, 0,
+                    strategy_name, key, 0,
                     f"the live configuration value {live_raw!r} for {key!r} is not a "
                     f"number; not auto-applying"))
                 continue
@@ -523,7 +531,7 @@ def evaluate_candidates(conn: sqlite3.Connection, config: Mapping[str, Any], *,
                     and not math.isclose(live_value, proposal_current_value,
                                         rel_tol=1e-9, abs_tol=1e-9)):
                 outcomes.append(NotApplied(
-                    strategy, key, 0,
+                    strategy_name, key, 0,
                     f"the live value ({live_value}) has moved since this proposal was "
                     f"computed against {proposal_current_value}; something else has already "
                     f"changed this key, so it is left alone rather than overwritten"))
@@ -531,58 +539,59 @@ def evaluate_candidates(conn: sqlite3.Connection, config: Mapping[str, Any], *,
 
             if math.isclose(live_value, proposed_value, rel_tol=1e-9, abs_tol=1e-9):
                 outcomes.append(NotApplied(
-                    strategy, key, 0,
+                    strategy_name, key, 0,
                     "the live value already equals the proposed value; nothing to apply"))
                 continue
 
-            if _already_applied(conn, strategy, key, proposed_value):
+            if _already_applied(conn, strategy_name, key, proposed_value):
                 outcomes.append(NotApplied(
-                    strategy, key, 0,
+                    strategy_name, key, 0,
                     f"{proposed_value} was already auto-applied for this key before; "
                     f"not applying it again"))
                 continue
 
             verdict, reasons, n = candidate_auto_promotion_verdict(
-                conn, strategy, key, proposed_value, min_sample=MIN_INDEPENDENT_TRADES)
+                conn, strategy_name, key, proposed_value, min_sample=MIN_INDEPENDENT_TRADES)
             if verdict is not Verdict.KEEP:
                 outcomes.append(NotApplied(
-                    strategy, key, n,
+                    strategy_name, key, n,
                     f"candidate verdict is {verdict.value}, not keep "
                     f"({'; '.join(reasons) if reasons else 'insufficient sample'})"))
                 continue
 
             # Defence in depth, belt and braces over `SHADOW_STRATEGIES` itself: this must
             # never fire for `long_term`, by construction AND by assertion (module docstring,
-            # "the long_term exclusion"). `strategy` can only be a `SHADOW_STRATEGIES` member
-            # at this point -- the outer loop already guarantees it -- so this can only ever
-            # trip if a future edit widens that loop by mistake.
-            if strategy == "long_term":
+            # "the long_term exclusion"). `strategy_name` can only be a `SHADOW_STRATEGIES`
+            # member at this point -- the outer loop already guarantees it, whether scoped by
+            # the caller's own `strategy` or not -- so this can only ever trip if a future
+            # edit widens the loop by mistake.
+            if strategy_name == "long_term":
                 raise AssertionError(
                     "SHADOW-AUTO-PROMOTE must never apply to long_term; this strategy places "
                     "real paper orders and its own promotion is a separate, human-approved "
                     "mechanism")
 
-            note = (f"shadow-auto-promote: {strategy}.{key} {live_value!r} -> "
+            note = (f"shadow-auto-promote: {strategy_name}.{key} {live_value!r} -> "
                    f"{proposed_value!r}, n={n} independent trades, "
                    f"{now.astimezone(ET).date().isoformat()}")
             applied_row = apply_row(key, proposed_value, note)
             if not getattr(applied_row, "written", False):
                 problems = list(getattr(applied_row, "problems", ()) or ())
                 outcomes.append(NotApplied(
-                    strategy, key, n,
+                    strategy_name, key, n,
                     f"the settings write was refused: {'; '.join(problems) or 'unknown reason'}"
                     "; will be reconsidered on the next scheduled pass"))
                 log.warning(
                     "shadow-auto-promote: could not write %s=%s for %s (%s); will "
-                    "retry on the next scheduled pass", key, proposed_value, strategy,
+                    "retry on the next scheduled pass", key, proposed_value, strategy_name,
                     "; ".join(problems) or "unknown reason")
                 continue
 
             version = tier_promotion.bump_parameter_version(
-                conn, strategy, now=now,
+                conn, strategy_name, now=now,
                 reason=f"shadow-auto-promote: {key} {live_value!r} -> {proposed_value!r}, "
                        f"n={n} independent trades")
-            applied = Applied(strategy=strategy, key=key, old_value=live_value,
+            applied = Applied(strategy=strategy_name, key=key, old_value=live_value,
                               new_value=proposed_value, independent_n=n,
                               reasons=tuple(reasons), applied_at=now)
             _record_auto_promotion(conn, applied, note=note, now=now)
@@ -591,7 +600,7 @@ def evaluate_candidates(conn: sqlite3.Connection, config: Mapping[str, Any], *,
                 "%d independent shadow trades (parameter version now %d). No human approved "
                 "this write; see CLAUDE.md section 5 (SHADOW-AUTO-PROMOTE, 9 Nov 2026). "
                 "Rollback: set shadow_auto_promotion_enabled false, then restart.",
-                strategy, key, live_value, proposed_value, n, version)
+                strategy_name, key, live_value, proposed_value, n, version)
             outcomes.append(applied)
     return outcomes
 
@@ -645,6 +654,7 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: Mapping[str, Any], *,
             return None
         if last_nightly_run_date(data_dir) == local.date():
             return None
-    outcomes = evaluate_candidates(conn, config, now=now, apply_row=apply_row)
+    scope = strategy_for_request(conn, pending_id) if run_now_pending else None
+    outcomes = evaluate_candidates(conn, config, now=now, apply_row=apply_row, strategy=scope)
     _mark_nightly_run(data_dir, local.date(), run_now_request_id=pending_id)
     return outcomes

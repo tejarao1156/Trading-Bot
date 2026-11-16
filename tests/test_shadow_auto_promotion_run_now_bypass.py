@@ -38,10 +38,21 @@ def _config(tmp_path, **overrides) -> dict:
     return cfg
 
 
-def _click(ledger, at: dt.datetime) -> int:
-    row = insert_run_now_request(ledger, requested_at=at, source="test")
+def _click(ledger, at: dt.datetime, *, strategy: str | None = None) -> int:
+    row = insert_run_now_request(ledger, requested_at=at, source="test", strategy=strategy)
     ledger.commit()
     return row.id
+
+
+def _insert_proposal_row(conn, *, strategy: str, key: str, now: dt.datetime) -> None:
+    conn.execute(
+        "INSERT INTO strategy_parameter_proposal (strategy, key, current_value, "
+        "proposed_value, measured_target, independent_n, status, reason, proposed_at, "
+        "recorded_at) VALUES (?, ?, ?, ?, ?, ?, 'proposed', NULL, ?, ?) "
+        "ON CONFLICT(strategy, key) DO UPDATE SET status=excluded.status",
+        (strategy, key, 30.0, 28.0, 28.0, 25, now.isoformat(),
+         dt.datetime.now(dt.UTC).isoformat()))
+    conn.commit()
 
 
 def test_a_pending_run_now_request_bypasses_the_close_time_wait(ledger, tmp_path):
@@ -110,3 +121,55 @@ def test_the_run_now_trigger_switch_off_disables_the_bypass(ledger, tmp_path):
     _click(ledger, IN_SESSION)
     cfg = _config(tmp_path, run_now_trigger_enabled=False)
     assert sap.maybe_run_nightly(ledger, cfg, now=IN_SESSION, apply_row=lambda *a: None) is None
+
+
+# --------------------------------------------------------------- per-strategy (16 Nov 2026)
+
+
+def test_a_click_naming_one_strategy_only_evaluates_that_strategys_own_proposals(
+        ledger, tmp_path):
+    _insert_proposal_row(ledger, strategy="macd_rsi", key="macd_rsi_rsi_low", now=IN_SESSION)
+    _insert_proposal_row(ledger, strategy="signal_desk",
+                         key="signal_desk_mean_reversion_rsi_low", now=IN_SESSION)
+    _click(ledger, IN_SESSION, strategy="macd_rsi")
+    cfg = _config(tmp_path, **{"macd_rsi_rsi_low": 30.0,
+                              "signal_desk_mean_reversion_rsi_low": 30.0})
+    outcomes = sap.maybe_run_nightly(ledger, cfg, now=IN_SESSION, apply_row=lambda *a: None)
+    assert outcomes is not None
+    assert len(outcomes) >= 1
+    assert all(o.strategy == "macd_rsi" for o in outcomes)
+
+
+def test_a_click_naming_long_term_evaluates_nothing_here_too(ledger, tmp_path):
+    """`long_term` is never in SHADOW_STRATEGIES; a click scoped to it must produce zero
+    outcomes from THIS gate, the same exclusion the module already enforces unconditionally."""
+    _insert_proposal_row(ledger, strategy="macd_rsi", key="macd_rsi_rsi_low", now=IN_SESSION)
+    _click(ledger, IN_SESSION, strategy="long_term")
+    cfg = _config(tmp_path, **{"macd_rsi_rsi_low": 30.0})
+    outcomes = sap.maybe_run_nightly(ledger, cfg, now=IN_SESSION, apply_row=lambda *a: None)
+    assert outcomes == []
+
+
+def test_a_click_naming_no_strategy_still_evaluates_every_shadow_strategy(ledger, tmp_path):
+    _insert_proposal_row(ledger, strategy="macd_rsi", key="macd_rsi_rsi_low", now=IN_SESSION)
+    _insert_proposal_row(ledger, strategy="signal_desk",
+                         key="signal_desk_mean_reversion_rsi_low", now=IN_SESSION)
+    _click(ledger, IN_SESSION)
+    cfg = _config(tmp_path, **{"macd_rsi_rsi_low": 30.0,
+                              "signal_desk_mean_reversion_rsi_low": 30.0})
+    outcomes = sap.maybe_run_nightly(ledger, cfg, now=IN_SESSION, apply_row=lambda *a: None)
+    assert outcomes is not None
+    strategies = {o.strategy for o in outcomes}
+    assert strategies == {"macd_rsi", "signal_desk"}
+
+
+def test_evaluate_candidates_filters_to_one_strategy(ledger, tmp_path):
+    _insert_proposal_row(ledger, strategy="macd_rsi", key="macd_rsi_rsi_low", now=IN_SESSION)
+    _insert_proposal_row(ledger, strategy="signal_desk",
+                         key="signal_desk_mean_reversion_rsi_low", now=IN_SESSION)
+    cfg = _config(tmp_path, **{"macd_rsi_rsi_low": 30.0,
+                              "signal_desk_mean_reversion_rsi_low": 30.0})
+    outcomes = sap.evaluate_candidates(ledger, cfg, now=IN_SESSION, apply_row=lambda *a: None,
+                                       strategy="signal_desk")
+    assert len(outcomes) >= 1
+    assert all(o.strategy == "signal_desk" for o in outcomes)

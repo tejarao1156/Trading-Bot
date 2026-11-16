@@ -1176,6 +1176,90 @@ request conflicts with one, say so before building.
   `tests/test_review_inputs_door_recent_closed_trades.py`,
   `tests/test_review_inputs_door_price_action.py`, `tests/test_proposal_history_inputs.py`,
   `tests/test_council_prompt_leak_check.py`, `tests/test_council_paid_spend.py` (extended).
+- **Per-strategy "Run Council Now" buttons (RUN-NOW-TRIGGER-PER-STRATEGY, 16 Nov 2026,
+  paper account only).** The operator, after the global trigger above had already shipped
+  and was confirmed live end to end: "for each trade I need to have one thing... a button
+  to run it," scoped per strategy, and asked for the dashboard to keep paper trading
+  (`long_term`) and shadow trading (`opening_drive`/`macd_rsi`/`signal_desk`) visibly
+  separate -- answered, via a clarifying question, as "per-strategy council review" buttons
+  in "two separate tabs/panels." **What actually shipped, narrower than that second answer,
+  said plainly rather than silently: two clearly divided SECTIONS inside the existing LLM
+  Council pane ("Paper Trading", "Shadow Trading"), not a new top-level sub-tab navigation
+  system.** The full tab mechanism was judged, under the time actually available (this
+  shipped the same morning as market open, mid-build when the session started), a larger,
+  riskier UI-framework change than the per-strategy triggering mechanism itself; the lower-
+  risk, additive choice was made instead and is recorded here for the operator to ask for
+  the fuller version later if the two-section layout is not enough.
+
+  **The mechanism.** `run_now_request` gained a nullable `strategy` column (schema v21 to
+  v22, `_migrate_v22`, `_add_column` -- an existing table needs `ALTER TABLE ADD COLUMN`,
+  never a bare `CREATE TABLE IF NOT EXISTS`, which is a no-op once the table already
+  exists; the exact RAW-FEATURE-CAPTURE failure mode this repo hit once before).
+  `NULL` keeps the original, global meaning ("all strategies," unchanged); a named one
+  scopes that one click to just that strategy's own proposal. `tbot.storage.run_now_request.
+  strategy_for_request` (main process) and `tbot.llm.run_now_inputs.RunNowDoor.
+  strategy_for_request` (the sidecar's own independent, read-only mirror of the same
+  query) let each of the three existing gates look up what a pending click named:
+  `parameter_tuner.run_nightly_proposals`/`maybe_run_nightly` and `shadow_auto_promotion.
+  evaluate_candidates`/`maybe_run_nightly` each gained an optional `strategy` filter that
+  narrows their own loop to one strategy when given, exactly as before when not; `Shadow.
+  _ask_council`/`_run_council` gained the matching `scope` parameter, filtering which
+  pending proposals get reviewed. A click naming `long_term` evaluates zero outcomes in
+  `shadow_auto_promotion` -- not a new special case, the SAME `long_term` exclusion this
+  mechanism already enforces unconditionally for the unscoped button.
+
+  **The API, deliberately a query parameter, never a request body.** `POST
+  /api/run_now_request?strategy=<name>` -- the (method, path) pair the dashboard's own
+  read-only lock pins is unchanged (`/api/run_now_request`, a query string is not part of a
+  route's registered path), so `WRITE_ROUTES_EXCEPTED`/`scripts/validate_requirements.py`
+  needed no update. A JSON request body was tried first and reverted: this page's own
+  page-wide lock (`tests/test_no_control_exists_anywhere_on_the_page.py`) categorically
+  forbids an object key named `body` or `headers` anywhere in the script, with no exception
+  mechanism at all, and separately requires every `method:` key to appear only as the exact
+  literal `{method:"POST"}` -- both found by the lock itself doing its job, not by review.
+  The two existing write routes (`long_term` apply/dismiss, manual close) already show the
+  intended way to pass a value on a pinned POST: interpolated into the URL's own template
+  literal, never a body; this reuses that exact convention. `_resolve_run_now_request`
+  validates a named strategy against `tier_promotion.TUNABLE_KEYS` and refuses, stated, an
+  unknown one -- `/api/run_now_request?strategy=strategy_space` (a name that still exists in
+  old proposal rows after that feature's 12 Nov 2026 removal) is refused by name, not
+  silently accepted.
+
+  **Not claimed: any edge, or that per-strategy triggering makes a recommendation more
+  accurate.** This changes only WHICH strategy's proposal a click causes to be reviewed
+  sooner, and WHAT the dashboard groups together visually -- every sample floor (5/20/30
+  trades), every statistical bar, and the shadow-apply path's own indifference to the
+  council's verdict (SHADOW-AUTO-PROMOTE, 9 Nov 2026) are all completely unchanged.
+
+  **Paper only, and enforced -- inherited, not re-pinned.** This extends an existing,
+  already paper-only-pinned mechanism (`run_now_trigger_enabled`, `RUN_NOW_TRIGGER_PINNED`)
+  rather than adding a new one; a prod profile or any real-money venue's credentials already
+  refuses the unscoped trigger, and a scoped one is refused by the identical check, since
+  `_resolve_run_now_request`'s own profile recheck runs before the `strategy` value is ever
+  read. Rollback needs no deploy: the UI change is additive (the original global button and
+  its own behaviour are byte-for-byte unchanged when no strategy is named), so reverting
+  means reverting the commit; no new settings row exists to clear.
+
+  Files: `src/tbot/storage/schema.sql` (the `strategy` column); `src/tbot/storage/db.py`
+  (`_migrate_v22`, `SCHEMA_VERSION` 21 to 22); `src/tbot/storage/run_now_request.py`
+  (`strategy_for_request`, `insert_run_now_request`'s new parameter); `src/tbot/llm/
+  run_now_inputs.py` (`RunNowDoor.strategy_for_request`); `src/tbot/learning/
+  parameter_tuner.py` (`run_nightly_proposals`/`maybe_run_nightly`'s `strategy` parameter);
+  `src/tbot/shadow_learning/learning/shadow_auto_promotion.py` (`evaluate_candidates`/
+  `maybe_run_nightly`'s `strategy` parameter); `src/tbot/llm/shadow.py` (`_ask_council`/
+  `_run_council`'s `scope` parameter); `src/tbot/web/api.py` (`run_now_request`'s `strategy`
+  query parameter, `_resolve_run_now_request`'s validation); `src/tbot/web/static/
+  index.html` (the two sections, `lcRunNowButtonHtml`'s new parameters, `lcActClick`'s
+  query-string construction). Tests: `tests/test_run_now_request_strategy_migration_v22.py`,
+  `tests/test_run_now_request.py` (extended), `tests/test_run_now_inputs.py` (extended),
+  `tests/test_run_now_request_endpoint.py` (extended), `tests/
+  test_parameter_tuner_run_now_bypass.py` (extended), `tests/
+  test_shadow_auto_promotion_run_now_bypass.py` (extended), `tests/
+  test_shadow_council_run_now_bypass.py` (extended), `tests/
+  test_no_control_exists_anywhere_on_the_page.py` (extended), `tests/test_capital_ui_page.py`
+  (extended), `tests/test_dashboard_render.py` (the `${buttonText}` rename, to stop the
+  page's own XSS scanner false-flagging a hardcoded button label as a server-authored
+  `label` field).
 
 ## 6. Failure and resilience
 

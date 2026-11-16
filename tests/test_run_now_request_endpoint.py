@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tbot.storage.db import connect, migrate
-from tbot.storage.run_now_request import latest_request_id
+from tbot.storage.run_now_request import latest_request_id, strategy_for_request
 from tbot.web.api import DashboardState, create_app
 
 
@@ -105,6 +105,39 @@ def test_never_calls_a_model_or_writes_a_proposal_or_settings_row(ledger):
                           ).fetchone()[0] == 0
     assert ledger.execute("SELECT COUNT(*) FROM strategy_parameter_proposal_history"
                           ).fetchone()[0] == 0
+
+
+# ------------------------------------------------------------- per-strategy (16 Nov 2026)
+
+
+def test_a_click_with_no_body_is_unscoped(ledger):
+    client = TestClient(create_app(_state(ledger)))
+    body = client.post("/api/run_now_request").json()
+    assert strategy_for_request(ledger, body["id"]) is None
+
+
+def test_a_click_naming_a_real_strategy_is_scoped(ledger):
+    client = TestClient(create_app(_state(ledger)))
+    body = client.post("/api/run_now_request", params={"strategy": "long_term"}).json()
+    assert body["resolved"] is True
+    assert strategy_for_request(ledger, body["id"]) == "long_term"
+
+
+@pytest.mark.parametrize("strategy", ["opening_drive", "macd_rsi", "signal_desk", "long_term"])
+def test_every_tunable_strategy_name_is_accepted(ledger, strategy):
+    client = TestClient(create_app(_state(ledger)))
+    body = client.post("/api/run_now_request", params={"strategy": strategy}).json()
+    assert body["resolved"] is True
+    assert strategy_for_request(ledger, body["id"]) == strategy
+
+
+def test_an_unknown_strategy_name_is_refused_and_writes_nothing(ledger):
+    client = TestClient(create_app(_state(ledger)))
+    r = client.post("/api/run_now_request", params={"strategy": "strategy_space"})
+    body = r.json()
+    assert body["resolved"] is False
+    assert "strategy_space" in body["note"]
+    assert latest_request_id(ledger) is None
 
 
 def test_the_route_never_raises_on_a_broken_ledger():

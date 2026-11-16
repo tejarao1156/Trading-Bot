@@ -49,8 +49,15 @@ FORBIDDEN_TAGS = ("<button", "<form", "<input", "<select", "<textarea")
 LC_APPLY_BUTTON = '<button class="lc-act" data-action="apply" data-key="${k}">Apply</button>'
 LC_DISMISS_BUTTON = '<button class="lc-act" data-action="dismiss" data-key="${k}">Reject</button>'
 MC_SELL_BUTTON = '<button class="lc-act" data-action="sell" data-key="${s}">Sell</button>'
+# RUN-NOW-TRIGGER-PER-STRATEGY (16 Nov 2026): the single "Run Council Now" button above is
+# now ONE parameterised template (``lcRunNowButtonHtml(strategy,label)``), called once for
+# the original global button and once per strategy for the two new sections ("Paper
+# Trading"/"Shadow Trading") -- still ONE literal `<button>` occurrence in the SOURCE text
+# (the thing this lock counts), exactly like `LC_APPLY_BUTTON`/`LC_DISMISS_BUTTON` are
+# already one template reused per proposal row.
 LC_RUN_COUNCIL_BUTTON = (
-    '<button class="lc-act" data-action="run_now" data-key="run_now">Run Council Now</button>')
+    '<button class="lc-act" data-action="run_now" data-key="${key}"${attr}>'
+    '${buttonText}</button>')
 # The three fetches this feature may make beyond the page's own original GET: a POST to
 # run_now_request (no interpolation -- a single, global action, not per-row), a POST to the
 # manual-close route (key an OCC symbol already shown on the position row the button sits
@@ -58,7 +65,9 @@ LC_RUN_COUNCIL_BUTTON = (
 # data -- `key` one of long_term's whitelisted settings keys, `verb` the clicked button's own
 # hardcoded "apply"/"dismiss" attribute, never free text) -- nothing else. Source order:
 # lcActClick's own ternary checks run_now first, then sell, then the long_term branch.
-RUN_NOW_FETCH_ARGS = '"/api/run_now_request",{method:"POST"}'
+RUN_NOW_FETCH_ARGS = (
+    '`/api/run_now_request${scopedStrategy?`?strategy=${scopedStrategy}`:""}`,'
+    '{method:"POST"}')
 LC_FETCH_ARGS = '`/api/long_term/council_proposals/${key}/${verb}`,{method:"POST"}'
 MC_FETCH_ARGS = '`/api/manual_close/${key}/request`,{method:"POST"}'
 
@@ -335,8 +344,12 @@ def test_the_lock_notices_a_changed_sell_button():
 
 
 def test_the_lock_notices_a_changed_run_council_now_button():
+    """The label is now `${label}` (RUN-NOW-TRIGGER-PER-STRATEGY), so there is no English
+    word left in the pinned template to mutate -- mutate the action verb instead, the same
+    proof `LC_APPLY_BUTTON`'s own sibling check would use."""
     mutated = PAGE.replace(LC_RUN_COUNCIL_BUTTON,
-                           LC_RUN_COUNCIL_BUTTON.replace("Run Council Now", "Run Now"), 1)
+                           LC_RUN_COUNCIL_BUTTON.replace('data-action="run_now"',
+                                                         'data-action="run_soon"'), 1)
     assert mutated != PAGE
     assert any("not exactly the pinned" in v for v in violations(mutated))
 
@@ -427,8 +440,8 @@ def test_the_lock_notices_lc_act_click_fetching_a_different_manual_close_path():
 
 def test_the_lock_notices_lc_act_click_fetching_a_different_run_now_path():
     mutated = PAGE.replace(
-        '"/api/run_now_request",{method:"POST"}',
-        '"/api/run_now_request2",{method:"POST"}', 1)
+        RUN_NOW_FETCH_ARGS,
+        RUN_NOW_FETCH_ARGS.replace("run_now_request", "run_now_request2"), 1)
     assert mutated != PAGE
     assert any("lcActClick's own fetches are not exactly the three pinned ones" in v
               for v in violations(mutated))

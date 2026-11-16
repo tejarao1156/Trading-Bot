@@ -170,7 +170,7 @@ from tbot.research.metrics import TradeResult, compute_metrics
 from tbot.research.strategy import Verdict, eliminate
 from tbot.storage.config_table import BOUNDS
 from tbot.storage.db import write_lock
-from tbot.storage.run_now_request import latest_request_id
+from tbot.storage.run_now_request import latest_request_id, strategy_for_request
 from tbot.storage.shadow import PredictionRow, load_decision_features
 from tbot.storage.signal_desk_features import load_signal_desk_decision_features
 
@@ -915,7 +915,8 @@ def _mark_nightly_run(data_dir: str | Path, day: dt.date, *,
 
 
 def run_nightly_proposals(conn: sqlite3.Connection, config: dict, *,
-                          now: dt.datetime) -> list[Proposal | Insufficient]:
+                          now: dt.datetime,
+                          strategy: str | None = None) -> list[Proposal | Insufficient]:
     """Call :func:`propose_nudge` then :func:`record_proposal` for every whitelisted
     ``(strategy, key)`` pair in :data:`TUNABLE_KEYS`, unconditionally.
 
@@ -925,18 +926,27 @@ def run_nightly_proposals(conn: sqlite3.Connection, config: dict, *,
     once-a-day gate. A key whose value is missing or not a number is recorded as
     :class:`Insufficient` with that reason, the same as any other refusal this module
     makes -- never skipped silently.
+
+    ``strategy`` (RUN-NOW-TRIGGER-PER-STRATEGY, 16 Nov 2026), when given, narrows the loop
+    to just that one strategy's own keys -- the scoped on-demand click's own effect, never
+    the ordinary nightly pass's, which always passes ``None`` here and covers every
+    strategy exactly as before this parameter existed. An unknown strategy name iterates
+    zero keys (an empty list, never an error) -- the API route is what validates the name
+    is real; this function trusts its caller the same way it always has.
     """
     outcomes: list[Proposal | Insufficient] = []
-    for strategy, keys in TUNABLE_KEYS.items():
+    items = TUNABLE_KEYS.items() if strategy is None else (
+        (s, keys) for s, keys in TUNABLE_KEYS.items() if s == strategy)
+    for strategy_name, keys in items:
         for key in keys:
             raw = config.get(key)
             try:
                 current_value = float(raw)
             except (TypeError, ValueError):
-                outcome = Insufficient(strategy, key, 0,
+                outcome = Insufficient(strategy_name, key, 0,
                                        f"current value {raw!r} for {key!r} is not a number")
             else:
-                outcome = propose_nudge(conn, strategy, key, current_value=current_value)
+                outcome = propose_nudge(conn, strategy_name, key, current_value=current_value)
             record_proposal(conn, outcome, now=now)
             outcomes.append(outcome)
     return outcomes
@@ -978,6 +988,7 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: dict, *,
             return None
         if last_nightly_run_date(data_dir) == local.date():
             return None
-    outcomes = run_nightly_proposals(conn, config, now=now)
+    scope = strategy_for_request(conn, pending_id) if run_now_pending else None
+    outcomes = run_nightly_proposals(conn, config, now=now, strategy=scope)
     _mark_nightly_run(data_dir, local.date(), run_now_request_id=pending_id)
     return outcomes

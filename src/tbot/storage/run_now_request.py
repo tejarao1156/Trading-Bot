@@ -23,7 +23,7 @@ from dataclasses import dataclass
 log = logging.getLogger(__name__)
 
 __all__ = ["SOURCES", "RunNowRequest", "insert_run_now_request", "latest_request_id",
-          "table_present"]
+          "strategy_for_request", "table_present"]
 
 SOURCES = ("cli", "test", "dashboard")
 """Where a click came from. Never a user name: CLAUDE.md's outbound-identity rule applies to
@@ -39,6 +39,7 @@ class RunNowRequest:
     requested_at: str
     source: str
     reason: str | None = None
+    strategy: str | None = None
 
 
 def table_present(conn: sqlite3.Connection) -> bool:
@@ -50,7 +51,8 @@ def table_present(conn: sqlite3.Connection) -> bool:
 
 
 def insert_run_now_request(conn: sqlite3.Connection, *, requested_at: dt.datetime,
-                           reason: str | None = None, source: str = "cli") -> RunNowRequest:
+                           reason: str | None = None, source: str = "cli",
+                           strategy: str | None = None) -> RunNowRequest:
     """Write one request row. Caller owns the transaction, matching ``manual_close.
     insert_request``'s own convention.
 
@@ -68,10 +70,11 @@ def insert_run_now_request(conn: sqlite3.Connection, *, requested_at: dt.datetim
     if source not in SOURCES:
         raise ValueError(f"unknown source {source!r}")
     cur = conn.execute(
-        "INSERT INTO run_now_request (requested_at, reason, source) VALUES (?, ?, ?)",
-        (requested_at.astimezone(dt.UTC).isoformat(), reason, source))
+        "INSERT INTO run_now_request (requested_at, reason, source, strategy) "
+        "VALUES (?, ?, ?, ?)",
+        (requested_at.astimezone(dt.UTC).isoformat(), reason, source, strategy))
     return RunNowRequest(id=cur.lastrowid, requested_at=requested_at.astimezone(dt.UTC).isoformat(),
-                         source=source, reason=reason)
+                         source=source, reason=reason, strategy=strategy)
 
 
 def latest_request_id(conn: sqlite3.Connection) -> int | None:
@@ -87,3 +90,21 @@ def latest_request_id(conn: sqlite3.Connection) -> int | None:
         log.warning("could not read run_now_request", exc_info=True)
         return None
     return None if row is None or row[0] is None else int(row[0])
+
+
+def strategy_for_request(conn: sqlite3.Connection, request_id: int) -> str | None:
+    """The ``strategy`` a specific request named, or ``None`` -- for an unscoped click
+    (every click before 16 Nov 2026, and any click since that named no strategy), for an
+    unknown id, and for any read error (RUN-NOW-TRIGGER-PER-STRATEGY, 16 Nov 2026). A gate
+    calls this with the SAME id :func:`latest_request_id` already gave it, to learn whether
+    that one pending click should be scoped to a single strategy's own proposal or left
+    unscoped (every `TUNABLE_KEYS` strategy, today's existing behaviour)."""
+    try:
+        if not table_present(conn):
+            return None
+        row = conn.execute("SELECT strategy FROM run_now_request WHERE id = ?",
+                           (request_id,)).fetchone()
+    except sqlite3.Error:
+        log.warning("could not read run_now_request", exc_info=True)
+        return None
+    return None if row is None else row[0]
