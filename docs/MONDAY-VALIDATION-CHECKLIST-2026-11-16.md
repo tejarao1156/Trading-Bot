@@ -42,6 +42,7 @@ insufficient data / could not verify · ⬜ not yet checked.
 | 15 | bing_news stable-id fix | ⬜ | ⬜ |
 | 16 | shadow_decision_features insert fix | ⬜ | ⬜ |
 | 17 | Full regression suite (no new failures) | ⬜ | ⬜ |
+| 18 | UI / dashboard — cross-cutting render check (all pages, all new panels) | ⬜ | ⬜ |
 
 When you check an item: edit its row above (fill in the real time, e.g.
 `09:37 ET`, and the status mark), then go to that item's section below and
@@ -181,6 +182,34 @@ that change yourself.
   caused by an orphaned PID rewriting `docs/audit/TRACKER.md`/`RECONCILIATION.md`)
   is pre-existing and unrelated — note if it reappears, don't treat it as new.
 - `ruff check` clean.
+- Evidence read:
+- **Suggested fix (if 🔴):**
+
+### 18. UI / dashboard — cross-cutting render check
+Ten commits touched `src/tbot/web/static/index.html` this week (`2ff6a7af`,
+`8a8f837a`, `b5fb6c03`, `c5825ba5`, `581f1421`, `72ed09af`, `ac1b49af`,
+`0b2bcbbe`, `d8180b4c`, `43724ed6`) — roughly +960/-717 lines, the biggest
+single deletion being strategy_space's full teardown (-623 lines). Each
+panel is already checked under its own feature item above; this item checks
+the UI as a whole, which nothing else does.
+- Load every tab in a real browser (Dashboard, Strategies, Data, Switches,
+  LLM Console) and read the browser console: zero JS errors on any of them.
+- Every panel added this week actually renders with real content or an
+  honest empty-state message — never a blank section, a perpetual spinner,
+  or `undefined`/`NaN` printed to the page: near-the-money chain table (Data
+  tab), shadow auto-promotion panel, parameter council panel, Jev-advisory
+  panel, daily-review panel, drive-earn-back panel, long_term
+  trend/giveback-shadow panel, per-strategy Switches tables, Strategies
+  page win/loss summary, LLM Console history panel (`#lc-history-rows`).
+- No leftover reference to `strategy_space` anywhere in the rendered page or
+  its JS (`grep -r strategy_space src/tbot/web/static/index.html` → nothing
+  live; a CLAUDE.md mention is fine).
+- Every `/api/*` call the page makes actually resolves (no 404s from the
+  segregation-H route rename) — check the Network tab, not just that the
+  page loaded.
+- Re-run `scripts/verify_ui.py` and
+  `tests/test_a_dashboard_panel_was_added_and_the_browser_check_never_looked_at_it.py`
+  and `tests/test_no_control_exists_anywhere_on_the_page.py` — all green.
 - Evidence read:
 - **Suggested fix (if 🔴):**
 
