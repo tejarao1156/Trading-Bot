@@ -79,8 +79,10 @@ tbot.data.chain:ChainSnapshot.expiries
 tbot.data.chain:OptionQuote.cost_per_contract
 tbot.data.chain:OptionQuote.source_of
 tbot.data.databento:BudgetExceeded
+tbot.data.databento:CacheUnreadable  # pending LEARNING-LOOP T2.1: raised by the vendor cache lookup, reached only from the operator CLI (databento_cli, itself baselined); the CLI catches it through its parent DatabentoUnavailable
 tbot.data.databento:DatabentoClient
 tbot.data.databento:DatabentoUnavailable
+tbot.data.databento:DiskFloorRefused  # pending LEARNING-LOOP T2.1: the disk-floor refusal, reached only from the operator CLI (databento_cli, itself baselined); the CLI catches it through its parent BudgetExceeded
 tbot.data.databento:Reservation
 tbot.data.databento:SpendSummary
 tbot.data.databento:allow_databento
@@ -259,6 +261,7 @@ tbot.research.opra_cache:CachedSlice
 tbot.research.opra_cache:MinuteQuote
 tbot.research.opra_cache:UnderlyingBar
 tbot.research.opra_cache:cache_dir
+tbot.research.opra_cache:compress_cache_file  # pending LEARNING-LOOP T2.1: compresses a settled download; its callers are T2.4's purchase run and the operator, for the three plain sessions already on disk. Not run on any real file by this build
 tbot.research.opra_cache:decode_price
 tbot.research.opra_cache:decode_size
 tbot.research.opra_cache:decode_ts
@@ -271,9 +274,12 @@ tbot.research.opra_cache:underlying_slices
 tbot.research.opra_symbols:ContractIdentity
 tbot.research.opra_symbols:FixtureResolver
 tbot.research.opra_symbols:JsonMapResolver
+tbot.research.opra_symbols:SessionSymbolMaps.resolver  # pending LEARNING-LOOP T2.1: the per-session identity map's reader; its caller is T3.1's replay and T2.4's purchase run
 tbot.research.opra_symbols:SymbolMapMissing
 tbot.research.opra_symbols:SymbolResolver
+tbot.research.opra_symbols:build_session_symbol_maps  # pending LEARNING-LOOP T2.1: builds one map per session from that session's definitions file; its caller is T2.4's purchase run and T3.1's replay
 tbot.research.opra_symbols:build_symbol_map
+tbot.research.opra_symbols:find_reused_instrument_ids  # pending LEARNING-LOOP T2.1: reports an instrument id that names two contracts across sessions; called by build_session_symbol_maps, so it is wired the day that is
 tbot.research.opra_symbols:load_resolver
 tbot.research.option_backtest:BacktestResult.by_path
 tbot.research.option_backtest:load_history
