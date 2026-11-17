@@ -45,6 +45,10 @@ __all__ = ["LABEL", "LedgerLot", "ParityRow", "check_decision_parity", "ledger_l
 
 LABEL = "wiring check, n={n}, not evidence"
 
+NEARBY_S = 600.0
+"""How far before the fill the nearest earlier recorded snapshot may be, for the secondary
+reading of an entry whose own snapshot was not recorded."""
+
 _PROFIT_REASONS = frozenset({"long_term_target"})
 
 
@@ -123,6 +127,14 @@ class ParityRow:
     same_direction: bool | None
     same_contract: bool | None
     note: str
+    nearby_at: dt.datetime | None = None
+    nearby_bet: str | None = None
+    nearby_occ: str | None = None
+    nearby_same_contract: bool | None = None
+    """When the entry's own snapshot is not in the recorded book: what the interpreter says on the
+    nearest EARLIER recorded snapshot (within ``NEARBY_S`` seconds of the fill). Another
+    snapshot, so never counted in the same-contract figure; shown so a reader sees whether the
+    missing row would have mattered."""
 
 
 def _book_for(lot: LedgerLot, others: Sequence[LedgerLot], now: dt.datetime,
@@ -151,6 +163,15 @@ def _book_for(lot: LedgerLot, others: Sequence[LedgerLot], now: dt.datetime,
         fires_today=len(same_day), last_sale_at=last_sale, cooled=cooled)
 
 
+def _decide(obs: inputs.Observation, lot: LedgerLot, ledger: Sequence[LedgerLot],
+            frozen: inputs.FrozenInput, plan: interpret.Plan) -> interpret.EntryDecision:
+    chain = adapters.chain_snapshot_from_book(obs.snapshot)
+    view = interpret.build_view(
+        now=obs.at, one_minute=frozen.tape.one_minute_at(obs.at), snapshot=chain,
+        frozen=plan.frozen)
+    return interpret.decide_entry(plan, view, _book_for(lot, ledger, obs.at, plan.plain))
+
+
 def parity_row(n: int, lot: LedgerLot, ledger: Sequence[LedgerLot], frozen: inputs.FrozenInput | None,
                plan: interpret.Plan, *, why_no_input: str = "") -> ParityRow:
     """One row: freeze result and ledger in, the interpreter's decision at the entry out."""
@@ -169,17 +190,28 @@ def parity_row(n: int, lot: LedgerLot, ledger: Sequence[LedgerLot], frozen: inpu
                 match = obs
                 break
     if match is None:
+        near = None
+        for obs in frozen.observations:
+            gap = (lot.opened_at - obs.at).total_seconds()
+            if 0.0 <= gap <= NEARBY_S:
+                near = obs                                 # the latest one at or before the fill
+        what = ("the ledger row carries no entry snapshot stamp" if wanted is None
+                else f"the recorded book has no snapshot at {wanted}")
+        row = dict(note=f"{what} for this session (it holds {len(frozen.observations)})")
+        extra: dict = {}
+        if near is not None:
+            got = _decide(near, lot, ledger, frozen, plan)
+            extra = dict(nearby_at=near.at, nearby_bet=got.bet,
+                         nearby_occ=None if got.quote is None else got.quote.occ_symbol)
+            extra["nearby_same_contract"] = (None if not got.enters
+                                             else extra["nearby_occ"] == lot.occ)
+            row["note"] += (f"; the nearest earlier recorded snapshot is "
+                            f"{(lot.opened_at - near.at).total_seconds():.0f} s before the fill "
+                            f"({got.stage})")
         return ParityRow(**base, snapshot_found=False, decision_at=None, stage="no_snapshot",
                          interp_bet=None, interp_occ=None, same_direction=None,
-                         same_contract=None,
-                         note=f"the recorded book has no snapshot at {wanted} for this session "
-                              f"(it holds {len(frozen.observations)})")
-    chain = adapters.chain_snapshot_from_book(match.snapshot)
-    view = interpret.build_view(
-        now=match.at, one_minute=frozen.tape.one_minute_at(match.at), snapshot=chain,
-        frozen=plan.frozen)
-    book = _book_for(lot, ledger, match.at, plan.plain)
-    decision = interpret.decide_entry(plan, view, book)
+                         same_contract=None, **row, **extra)
+    decision = _decide(match, lot, ledger, frozen, plan)
     bet = decision.bet
     occ = None if decision.quote is None else decision.quote.occ_symbol
     same_direction = None if bet is None else bet == lot.bet
@@ -227,6 +259,7 @@ def render(rows: Sequence[ParityRow], *, plan: interpret.Plan, ledger_path: str 
     """The table, in plain words, with the label and what was and was not compared."""
     n = len(rows)
     both = sum(1 for r in rows if r.same_direction and r.same_contract)
+    compared = sum(1 for r in rows if r.snapshot_found)
     direction = sum(1 for r in rows if r.same_direction)
     contract = sum(1 for r in rows if r.same_contract)
     lines = [
@@ -239,22 +272,29 @@ def render(rows: Sequence[ParityRow], *, plan: interpret.Plan, ledger_path: str 
         f"* Ledger (read only): `{ledger_path}`, table `trade_postmortem`, strategy "
         "`long_term`.",
         f"* Recorded book (read only): `{book_root}`, tier `webull_chain`.",
+        f"* Compared on the entry's own recorded snapshot: **{compared} of {n}** (the other "
+        f"{n - compared} were not recorded, so they are NOT compared and are shown, not "
+        "dropped).",
         f"* Same direction: **{direction} of {n}**. Same contract: **{contract} of {n}**. "
         f"Same direction and contract: **{both} of {n}**.",
         "",
         "| # | Entry (ET) | Bot bought | Snapshot found | Interpreter | Same direction | "
-        "Same contract | Note |",
-        "|---|---|---|---|---|---|---|---|",
+        "Same contract | Nearest earlier snapshot (not the entry's own) | Note |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for r in rows:
         said = (f"{r.stage}" if r.interp_occ is None
                 else f"{r.interp_bet} {r.interp_occ}")
         if r.interp_occ is None and r.interp_bet is not None:
             said = f"{r.stage} (bet {r.interp_bet})"
+        near = "-"
+        if r.nearby_at is not None:
+            near = (f"{_et(r.nearby_at)}: {r.nearby_bet or '-'} {r.nearby_occ or 'no contract'}"
+                    f" (same contract: {_yn(r.nearby_same_contract)})")
         lines.append(
             f"| {r.n} | {_et(r.opened_at)} | {r.live_bet} {r.live_occ} | "
             f"{'yes' if r.snapshot_found else 'NO'} | {said} | {_yn(r.same_direction)} | "
-            f"{_yn(r.same_contract)} | {r.note.replace('|', '/')} |")
+            f"{_yn(r.same_contract)} | {near} | {r.note.replace('|', '/')} |")
     lines += ["", "## Sources of a difference that are not wiring faults", "",
               "* The frozen configuration is the one the bot runs now; a dial that moved since "
               "an entry reads as its new value.",

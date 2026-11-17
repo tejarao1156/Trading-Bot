@@ -81,7 +81,7 @@ from tbot.risk.rules import RULES, RuleContext, evaluate
 from tbot.shadow_learning.compute import macd_rsi as macd_rsi_strategy
 from tbot.shadow_learning.rules import adapters, interpret
 from tbot.shadow_learning.rules.features import compute_bar_features
-from tbot.shadow_learning.rules.research import inputs
+from tbot.shadow_learning.rules.research import controls, inputs
 
 __all__ = [
     "DATA_END", "OUT_OF_BAND", "SETTLED", "CarryState", "Lot", "ReplayParams", "RuleSession",
@@ -147,6 +147,10 @@ class Lot:
     sessions_out_of_band: int = 0
     arm_high: float | None = None
     net_so_far: float = 0.0
+    arm: str | None = None
+    """``S`` or ``R`` for a control lot (plan T1.5); ``None`` for a rule's own lot."""
+    parent_lot_no: int | None = None
+    """The rule lot a control lot was drawn for."""
     status: str = "open"
     closed_at: dt.datetime | None = None
     closed_session: dt.date | None = None
@@ -295,6 +299,14 @@ class RuleSession:
     notes: list[str] = field(default_factory=list)
     not_as_live: list[str] = field(default_factory=list)
     reason_for_no_trade: str | None = None
+    contributions: dict[str, float] = field(default_factory=dict)
+    """Each counted lot's contribution to ``raw_net`` this session, by lot number."""
+    control_contributions: list[list] = field(default_factory=list)
+    """For a control book: ``[arm, parent lot number, contribution]`` of each counted lot."""
+    paired: dict[str, Any] = field(default_factory=dict)
+    """The paired score against each arm's controls (plan T1.5), per exposure session."""
+    controls: dict[str, Any] = field(default_factory=dict)
+    """A summary of this rule's control lots this session."""
 
     def to_json(self) -> dict[str, Any]:
         out = asdict(self)
@@ -370,6 +382,14 @@ class _Run:
     last_bid: dict[int, tuple[dt.datetime, float]] = field(default_factory=dict)
     seen_occ: set[str] = field(default_factory=set)
     notes: list[str] = field(default_factory=list)
+    contributions: dict[int, float] = field(default_factory=dict)
+    is_control: bool = False
+    controls: _Run | None = None
+    obs_times: tuple = ()
+    schedule: dict = field(default_factory=dict)
+    """Control entries to decide, by observation instant: ``(entry, parent lot, parent right)``."""
+    control_pending: list = field(default_factory=list)
+    controls_planned: int = 0
 
     def rule_book(self, now: dt.datetime) -> interpret.RuleBook:
         return interpret.RuleBook(
@@ -458,7 +478,7 @@ def _bar_closed(verdict: TrendVerdict, now: dt.datetime, opened_at: dt.datetime)
 
 
 def _closes(view: interpret.View) -> list[tuple[dt.datetime, float]]:
-    return [(b.ts, b.close) for b in view.features.closed_one_minute]
+    return view.closes()
 
 
 def _macd_verdict(plan: interpret.Plan, lot: Lot, view: interpret.View, now: dt.datetime,
@@ -548,6 +568,8 @@ def replay_session(frozen: inputs.FrozenInput, plans: list[interpret.Plan], stat
                        f"the {inputs.COVERAGE_FLOOR:.0%} floor")
     for run in runs:
         _end_of_session(run, frozen, last_at, last_spot, state)
+        assert run.controls is not None
+        _end_of_session(run.controls, frozen, last_at, last_spot, state)
     stale_lots = []
     p90 = {band: _nearest_rank(ages, 0.90) for band, ages in row_ages.items()}
     for run in runs:
@@ -563,8 +585,23 @@ def replay_session(frozen: inputs.FrozenInput, plans: list[interpret.Plan], stat
                        f"{stale_lots[:5]}")
     judged = not reasons
     for run in runs:
-        result_rules[run.key] = _close_books(run, state, judged, session)
-        result_rules[run.key].not_as_live = list(run.plan.not_as_live)
+        rs = _close_books(run, state, judged, session)
+        assert run.controls is not None
+        cs = _close_books(run.controls, state, judged, session)
+        rs.not_as_live = list(run.plan.not_as_live)
+        rs.paired = controls.pair_session(
+            {int(k): v for k, v in rs.contributions.items()},
+            [(arm, int(parent), amount) for arm, parent, amount in cs.control_contributions])
+        rs.controls = {
+            "lots_opened": len(cs.lots_opened), "lots_closed": len(cs.lots_closed),
+            "lots_open_at_end": len(cs.lots_open_at_end), "raw_net": cs.raw_net,
+            "carried_in_net": cs.carried_in_net, "session_net": cs.session_net,
+            "not_counted": len(cs.lots_not_counted), "unfilled": cs.unfilled,
+            "contributions": cs.control_contributions,
+            "lots_planned": run.controls_planned,
+            "note": "controls are not rules: no trial, no order the risk engine sees, no exit "
+                    "value record, left out of the close-mark test"}
+        result_rules[run.key] = rs
     state.last_session = session
     return SessionResult(
         session=session, judged=judged, coverage=coverage, coverage_gap_s=gap_s,
@@ -586,12 +623,22 @@ def _start_run(plan: interpret.Plan, key: str, state: CarryState,
     run = _Run(plan=plan, key=key, cfg=cfg, book=_ReplayBook.opened(cfg),
                state=state.rule(key), session=frozen.session)
     run.open_lots = list(run.state.open_lots)
+    run.obs_times = tuple(o.at for o in frozen.observations)
     for lot in list(run.open_lots):                   # an expired lot is settled, not carried
         if lot.expiry < frozen.session:
             _settle_expired(run, lot, state)
     for lot in run.open_lots:                         # the carried lots are in today's book
         run.book.fill(symbol=lot.occ, qty=1, price=lot.entry_ask, fees=lot.buy_fees,
                       at=lot.opened_at, spread=lot.entry_spread)
+    # The rule's controls (plan T1.5): a book of their own, kept beside the rule's in the state
+    # and never seen by the risk engine, the cool-offs or the rule's own counters.
+    ctl = _Run(plan=plan, key=f"{key}#controls", cfg=cfg, book=_ReplayBook.opened(cfg),
+               state=state.rule(f"{key}#controls"), session=frozen.session, is_control=True)
+    ctl.open_lots = list(ctl.state.open_lots)
+    for lot in list(ctl.open_lots):
+        if lot.expiry < frozen.session:
+            _settle_expired(ctl, lot, state)
+    run.controls = ctl
     return run
 
 
@@ -620,6 +667,14 @@ def _spot_on(state: CarryState, day: dt.date) -> float | None:
 # --------------------------------------------------------------------- one observation
 def _observe(run: _Run, obs: inputs.Observation, view: interpret.View, trail: SpotTrail,
              r17_applies: bool) -> None:
+    """One observation for one rule: its own lots and entries, then its controls."""
+    _observe_rule(run, obs, view, trail, r17_applies)
+    if run.controls is not None:
+        _observe_controls(run, run.controls, obs, view, trail)
+
+
+def _observe_rule(run: _Run, obs: inputs.Observation, view: interpret.View, trail: SpotTrail,
+                  r17_applies: bool) -> None:
     now = obs.at
     rows = obs.snapshot.quotes
     plan = run.plan
@@ -750,7 +805,7 @@ def _manage_lot(run: _Run, lot: Lot, row, view: interpret.View, trail: SpotTrail
 def _close_lot(run: _Run, lot: Lot, *, at: dt.datetime, bid: float, reason: str, basis: str,
                detail: str, sell_fees: float, book_fill: bool, spread: float | None = None
                ) -> None:
-    if book_fill:
+    if book_fill and not run.is_control:
         run.book.fill(symbol=lot.occ, qty=-1, price=bid, fees=sell_fees, at=at,
                       spread=spread or 0.0)
     lot.status, lot.closed_at, lot.closed_session = "closed", at, market_date(at)
@@ -807,10 +862,75 @@ def _fill_pending(run: _Run, rows, now: dt.datetime) -> None:
     run.state.next_lot_no += 1
     run.open_lots.append(lot)
     run.opened_lots.append(lot)
+    _plan_controls(run, lot, now)
     run.fires_today += 1
     run.last_fire = (now, pending.fire_move)
     if pending.signal_key:
         run.taken_signals.add(pending.signal_key)
+
+
+# ------------------------------------------------------------------------------- controls
+def _observe_controls(run: _Run, ctl: _Run, obs: inputs.Observation, view: interpret.View,
+                      trail: SpotTrail) -> None:
+    """Manage the open control lots, fill the controls decided on the last observation, and
+    decide the ones scheduled for this instant. Same discipline as the rule's own lots."""
+    now, rows = obs.at, obs.snapshot.quotes
+    for lot in list(ctl.open_lots):
+        row = rows.get(lot.occ)
+        if row is not None and row.two_sided and row.bid is not None:
+            ctl.last_bid[lot.lot_no] = (now, row.bid)
+        _manage_lot(ctl, lot, row, view, trail, now)
+    waiting, ctl.control_pending = ctl.control_pending, []
+    for pending, arm, parent in waiting:
+        _fill_control(ctl, pending, arm, parent, rows, now)
+    due = run.schedule.pop(now, [])
+    if not due:
+        return
+    for entry, parent_no, parent_right in due:
+        bet = entry.bet or ("up" if parent_right == "C" else "down")
+        quote = interpret.pick_for_bet(run.plan, view, bet)
+        if quote is None:
+            ctl.unfilled[f"control {entry.arm}: no contract in the rule's band"] += 1
+            continue
+        ctl.control_pending.append((_Pending(
+            occ=quote.occ_symbol, limit=quote.ask, decided_at=now, signal_key=None,
+            fire_move=None, quote_dte=(quote.expiry - view.asof).days), entry.arm, parent_no))
+
+
+def _fill_control(ctl: _Run, pending: _Pending, arm: str, parent: int, rows,
+                  now: dt.datetime) -> None:
+    """Fill one control at the next observation's ask, by the rule's own entry discipline: never
+    above the limit, a displayed size required. No risk engine and no book limit: a control is
+    not an order the rule placed."""
+    row = rows.get(pending.occ)
+    if row is None or row.ask is None or row.bid is None or not row.two_sided:
+        ctl.unfilled[f"control {arm}: the market moved away"] += 1
+        return
+    if row.ask > pending.limit:
+        ctl.unfilled[f"control {arm}: the ask rose above the limit"] += 1
+        return
+    if row.ask_size is None or row.ask_size < 1:
+        ctl.unfilled[f"control {arm}: no displayed ask size"] += 1
+        return
+    lot = Lot(rule_key=ctl.key, lot_no=ctl.state.next_lot_no, occ=pending.occ, right=row.right,
+              strike=row.strike, expiry=row.expiry, opened_at=now, opened_session=market_date(now),
+              entry_ask=row.ask, entry_mid=row.mid, entry_spread=row.spread,
+              buy_fees=round_trip_fees(market_date(now), 1, row.ask)[0], counted=True,
+              mark_bid=row.ask, mark_at=now, arm=arm, parent_lot_no=parent)
+    ctl.state.next_lot_no += 1
+    ctl.open_lots.append(lot)
+    ctl.opened_lots.append(lot)
+
+
+def _plan_controls(run: _Run, lot: Lot, now: dt.datetime) -> None:
+    """Draw the lot's controls (24 a side, seeded) and put them on the schedule."""
+    when = session_for(run.session)
+    if when is None:
+        return
+    times = controls.candidate_times(run.obs_times, now, when.close)
+    for entry in controls.draw(run.key, run.session, lot.lot_no, times):
+        run.schedule.setdefault(entry.at, []).append((entry, lot.lot_no, lot.right))
+        run.controls_planned += 1
 
 
 # -------------------------------------------------------------------------- end of session
@@ -887,6 +1007,9 @@ def _close_books(run: _Run, state: CarryState, judged: bool, session: dt.date) -
         if not lot.counted:
             rs.lots_not_counted.append(lot.to_json())
             continue
+        rs.contributions[str(lot.lot_no)] = amount
+        if lot.arm is not None:
+            rs.control_contributions.append([lot.arm, lot.parent_lot_no, amount])
         raw += amount
         if lot.price_basis == "modelled":
             modelled += amount

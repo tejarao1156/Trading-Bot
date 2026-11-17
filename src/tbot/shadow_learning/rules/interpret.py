@@ -69,7 +69,7 @@ __all__ = [
     "DESK_ACCURACY_SCORE", "GATE_TABLES", "BaseReading", "EntryDecision", "ExitSpec", "GateNote",
     "HoldCondition", "NotReplayable", "Plan", "RuleBook", "View", "apply_exit_block",
     "build_view", "decide_entry", "exit_rules_for_plan", "flatten_at", "gate_table",
-    "hold_while_holds", "is_target_reason", "long_term_profile_for", "plan_for",
+    "hold_while_holds", "is_target_reason", "long_term_profile_for", "pick_for_bet", "plan_for",
     "target_fraction_for", "unsupported_reason",
 ]
 
@@ -366,6 +366,14 @@ class View:
     snapshot: ChainSnapshot
     series1: BarSeries
     readings: dict[tuple[str, str], BaseReading] = field(default_factory=dict)
+    _closes: list[tuple[dt.datetime, float]] | None = field(default=None, repr=False)
+
+    def closes(self) -> list[tuple[dt.datetime, float]]:
+        """``(bar open, close)`` of every closed one-minute bar, built once per instant: every
+        lot and every control reads the same list."""
+        if self._closes is None:
+            self._closes = [(b.ts, b.close) for b in self.features.closed_one_minute]
+        return self._closes
 
     @property
     def spot(self) -> float:
@@ -659,6 +667,23 @@ def _pick(plan: Plan, view: View, reading: BaseReading, bet: str, book: RuleBook
         return _long_term_pick(plan, view.snapshot.quotes, bet, view.asof, book.open_occ,
                                book.cooled_at(view.now))
     return _drive_pick(plan, view, reading, bet, book)
+
+
+def pick_for_bet(plan: Plan, view: View, bet: str) -> OptionQuote | None:
+    """The contract the rule's own picker would choose for ``bet`` at ``view``, on a book that
+    holds nothing and cools nothing: what a control lot buys (plan T1.5). ``None`` when the rule's
+    side says it never buys that kind of contract, or nothing passes the picker's constraints."""
+    right, _why = _right_for(plan, bet)
+    if right is None:
+        return None
+    reading = read_base(plan, view)
+    if plan.base in ("opening_drive", "macd_rsi", "signal_desk") and reading.drive is None:
+        drive = DriveReading(
+            at=view.now.astimezone(ET), fires=True, in_window=True, direction=bet, move=None,
+            session_open=None, last=view.features.last_close,
+            why="a control lot: the side is drawn, not read")
+        reading = replace(reading, drive=drive)
+    return _pick(plan, view, reading, bet, RuleBook())
 
 
 def decide_entry(plan: Plan, view: View, book: RuleBook) -> EntryDecision:

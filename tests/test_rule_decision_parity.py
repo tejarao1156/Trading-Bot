@@ -128,6 +128,34 @@ def test_an_entry_with_no_recorded_snapshot_was_dropped_from_the_table(tmp_path)
     assert rows[1].same_direction is None and "no snapshot" in rows[1].note
 
 
+def test_a_missing_snapshot_hid_what_the_nearest_earlier_one_said(tmp_path):
+    world = _world(tmp_path)
+    missing = {"occ": OCC_395, "snapshot": _at(26, 40.0), "opened_at": _at(26, 55.0)}
+    rows, _p, _l = _check(tmp_path, world, [missing])
+    row = rows[0]
+    assert row.snapshot_found is False and row.same_contract is None      # not counted
+    assert row.nearby_at is not None and row.nearby_at < missing["opened_at"]
+    assert row.nearby_occ == OCC_395 and row.nearby_same_contract is True
+    assert "nearest earlier recorded snapshot" in row.note
+
+
+def test_an_earlier_snapshot_from_another_hour_was_offered_as_the_nearest(tmp_path):
+    late = {"occ": OCC_395, "snapshot": _at(300, 40.0), "opened_at": _at(300, 55.0)}
+    world2 = World(tmp_path / "w2")
+    world2.path(D2, rising_open() + [rising_open()[-1]] * 330)
+    world2.book(D2, range(1, 60, 3))                       # nothing recorded near minute 300
+    world2.write()
+    rows, _p, _l = _check(tmp_path, world2, [late])
+    assert rows[0].nearby_at is None
+
+
+def test_a_ledger_row_without_a_snapshot_stamp_was_matched_to_one(tmp_path):
+    world = _world(tmp_path)
+    no_stamp = {"occ": OCC_395, "snapshot": None, "opened_at": _at(26, 55.0)}
+    rows, _p, _l = _check(tmp_path, world, [no_stamp])
+    assert rows[0].snapshot_found is False and "carries no entry snapshot stamp" in rows[0].note
+
+
 def test_a_session_with_no_recorded_book_was_dropped_from_the_table(tmp_path):
     world = World(tmp_path)
     world.path(D2, rising_open() + [rising_open()[-1]] * 330)
@@ -160,6 +188,7 @@ def test_the_table_did_not_say_it_was_a_wiring_check(tmp_path):
     assert "wiring check, n=2, not evidence" in text
     assert text.count("\n| ") == 3                            # the header and both rows
     assert "Same direction: **1 of 2**" in text and "Same contract: **1 of 2**" in text
+    assert "Compared on the entry's own recorded snapshot: **2 of 2**" in text
     assert "read only" in text
 
 
