@@ -292,6 +292,28 @@ def test_the_decide_fn_path_keeps_the_withdrawn_exit_rule():
     assert ladder.closed is False
 
 
+def test_a_decide_fn_lot_computed_a_trail_stop_its_exit_never_reads(monkeypatch):
+    """With ``decide_fn`` set the ladder's own trail is not computed.
+
+    ``long_term``'s exit has no trail, so a stop level built from the lot's bids
+    would be published on the step and read by nothing. It would also move a
+    high-water mark the lot's exit never asked for.
+    """
+    called: list[str] = []
+    monkeypatch.setattr(replay_mod, "update_high_water_mark",
+                        lambda **kw: called.append("hwm") or kw["entry_price"])
+    config = load_config()
+    ladder = replay_mod.ExitLadder(
+        entry_price=2.00, opened_at=T0, expiry=FAR_EXPIRY, occ_symbol=LONG_OCC,
+        rules=replace(ExitRules(), trailing_enabled=True),
+        decide_fn=replay_mod.long_term_decide_fn(config=config))
+    ladder.observe(T0, _q(2.00))
+    step = ladder.observe(_at(1), _q(2.10), quote_age_s=5.0, printed_bid=2.10,
+                          abs_delta=0.3, spot=380.0, sigma_1m=0.0,
+                          sigma_1m_sample_count=30, spread=0.02, one_sided=False)
+    assert called == [] and step.trail_stop is None
+
+
 # ------------------------------------------------ the old call shape, byte for byte
 def test_the_old_call_shape_gives_the_old_steps_with_the_quote_age_alone():
     """Golden, captured from the code before this change.
