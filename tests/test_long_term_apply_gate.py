@@ -517,6 +517,52 @@ def test_the_gate_imported_the_rules_package_config_sync_or_the_order_path(modul
     assert not offenders, offenders
 
 
+def test_the_boundary_text_matched_what_the_module_loads():
+    """Finding N1: CLAUDE.md and the module docstring say the gate imports none of the rules
+    package, `config_sync` or the order path directly, but that through `tier_promotion` and
+    `parameter_tuner` it LOADS the risk layer, `tbot.broker.base`, `tbot.engine` and
+    `tbot.paper_trading.risk` for shared types. A fresh interpreter says whether that is so."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    # The path is put on `sys.path` by the child itself, not through PYTHONPATH: this repository's
+    # main checkout has "https:" in its path and PYTHONPATH splits at the colon.
+    code = (
+        "import json, sys\n"
+        f"sys.path.insert(0, {str(SRC.parent)!r})\n"
+        "import tbot.learning.long_term_proposal_resolution\n"
+        "names = ['tbot.risk', 'tbot.broker.base', 'tbot.engine', 'tbot.paper_trading.risk',\n"
+        "         'tbot.storage.config_sync', 'tbot.shadow_learning.rules', 'tbot.app']\n"
+        "print(json.dumps({n: n in sys.modules for n in names}))\n")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                         env=dict(os.environ), check=True).stdout
+    loaded = json.loads(out.strip().splitlines()[-1])
+    for name in ("tbot.risk", "tbot.broker.base", "tbot.engine", "tbot.paper_trading.risk"):
+        assert loaded[name] is True, (name, loaded)
+    for name in ("tbot.storage.config_sync", "tbot.shadow_learning.rules", "tbot.app"):
+        assert loaded[name] is False, (name, loaded)
+
+
+def test_a_line_ran_past_100_characters_in_the_new_modules_and_the_switch_block():
+    """Finding N7: two earlier edits lost a line break and left a 178-character line in the door
+    and a 125-character comment line in `config.py`."""
+    for name in ("rule_loop_door.py", "rule_loop_boot.py"):
+        for number, line in enumerate((SRC / "learning" / name).read_text().splitlines(), 1):
+            assert len(line) <= 100, (name, number, len(line))
+    config = (SRC / "config.py").read_text()
+    blocks = [
+        config[config.index("# --- the nightly learning loop and the Apply gate"):
+               config.index('"rule_promotion_gate_enabled": True,')],
+        config[config.index("RULE_LOOP_PINNED: dict"):
+               config.index("SHADOW_AUTO_PROMOTION_ROLLBACK: dict")],
+    ]
+    for block in blocks:
+        for line in block.splitlines():
+            assert len(line) <= 100, (len(line), line[:60])
+
+
 def test_the_door_uses_plain_sqlite_and_the_standard_library_only():
     allowed_roots = {"__future__", "dataclasses", "json", "math", "pathlib", "sqlite3", "typing",
                      "collections", "logging"}

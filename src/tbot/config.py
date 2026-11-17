@@ -2357,9 +2357,10 @@ DEFAULTS: dict[str, Any] = {
     # writes no setting. The operator chose "Accept all recommended" for the loop's plan on 17
     # Nov 2026 (about 00:24 ET: decisions P1-P3, P5-P12, P14-P15, P19-P23, among them P10, the
     # nightly runner). **Paper only, and enforced**: `RULE_LOOP_PINNED` holds a prod profile (or
-    # any real-money venue's credentials) at OFF, whatever a row or a line says. The key is NEW, so no stale settings row can
-    # outrank it. Rollback needs no deploy and is one row to SET, not clear: `rule_loop_enabled`
-    # false, then the next evening's run does nothing. **Not claimed: any edge.**
+    # any real-money venue's credentials) at OFF, whatever a row or a line says. The key is NEW,
+    # so no stale settings row can outrank it. Rollback needs no deploy and is one row to SET,
+    # not clear: `rule_loop_enabled` false, then the next evening's run does nothing.
+    # **Not claimed: any edge.**
     "rule_loop_enabled": True,
     # `rule_promotion_gate_enabled`: Apply of a `long_term` proposal needs an approved promotion
     # row in the loop's database (T3.6, decision P5, covered by his "Accept all recommended" of 17
@@ -3281,10 +3282,10 @@ The Apply gate is a restriction: it makes ``long_term``'s Apply refuse without a
 promotion. It is ON for every profile. Paper may lift it (off only removes a restriction); a prod
 profile, or any real-money venue's credentials, is held ON at every door. Unlike the paper-only
 pins above it, this one holds a switch ON and not OFF, because the safe state here is the
-restricted one. Prod refuses Apply anyway (``tbot.web.api._resolve_long_term_proposal`` re-checks the profile), so
-the pin is defence in depth, not the only door. :func:`enforce_profile` applies it after the
-environment AND after the settings table, judged with ``is not`` so a ``1``, a string or ``None``
-is replaced by the real boolean.
+restricted one. Prod refuses Apply anyway (``tbot.web.api._resolve_long_term_proposal`` re-checks
+the profile), so the pin is defence in depth, not the only door. :func:`enforce_profile` applies
+it after the environment AND after the settings table, judged with ``is not`` so a ``1``, a string
+or ``None`` is replaced by the real boolean.
 """
 
 RULE_PROMOTION_GATE_ROLLBACK: dict[str, Any] = {"rule_promotion_gate_enabled": False}

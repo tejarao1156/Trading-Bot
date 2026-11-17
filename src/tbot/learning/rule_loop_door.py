@@ -10,10 +10,11 @@ one question: **does the loop hold an approved promotion for exactly this settin
 
 **What it never does.** It never writes, never creates the database file, never waits long, and
 never guesses. (On a file in write-ahead-log mode, SQLite may create the ``-shm`` and ``-wal``
-files beside it when it reads; the loop's own file uses the default journal, so it does not.) A file that is missing, locked, unreadable, of another schema version, or without an
-approved row for the exact key and value is a refusal with its reason, never a pass and never a
-quiet default. The door imports the standard library only: nothing from the rules package, the
-settings writer or the order path, so it cannot reach any of them.
+files beside it when it reads; the loop's own file uses the default journal, so it does not.)
+A file that is missing, locked, unreadable, of another schema version, or without an approved row
+for the exact key and value is a refusal with its reason, never a pass and never a quiet default.
+The door imports the standard library only: nothing from the rules package, the settings writer
+or the order path, so it cannot reach any of them.
 
 **How it opens the file.** ``sqlite3.connect(<path>.resolve().as_uri() + "?mode=ro", uri=True,
 timeout=0.5)`` and ``PRAGMA query_only=ON``: the same read-only open

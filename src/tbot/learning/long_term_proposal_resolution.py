@@ -38,8 +38,9 @@ fails if they ever do). Dismiss is never gated: it writes no setting. The gate s
 dismiss branch and ``apply_row``, reads the loop database read-only before and outside any write
 lock, and is lifted only by ``config["rule_promotion_gate_enabled"] is False`` (CLAUDE.md section
 7, 17 Nov 2026 entry). This module imports nothing of the rules package, ``config_sync`` or the
-order path directly. It reaches the risk layer only through ``parameter_tuner``'s shared grading
-types, as it did before the gate.
+order path directly. Through ``tier_promotion`` and ``parameter_tuner`` it loads the risk layer,
+``tbot.broker.base``, ``tbot.engine`` and ``tbot.paper_trading.risk`` for shared types, as it did
+before the gate; it calls no order function.
 
 WRITER / CYCLE: one HTTP request, `POST /api/long_term/council_proposals/<key>/apply` or
 `.../dismiss` (`tbot.web.api`), at most once per resolved `(strategy, key, proposed_value)` --

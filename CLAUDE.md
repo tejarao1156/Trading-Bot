@@ -1280,7 +1280,8 @@ request conflicts with one, say so before building.
 - **The nightly learning loop and the Apply gate (LEARNING-LOOP, 17 Nov 2026), paper account
   only.** Two switches: `rule_loop_enabled` (the nightly loop) and `rule_promotion_gate_enabled`
   (the Apply gate). The plan is `docs/LEARNING-LOOP-PLAN-2026-11-16.md`. Its decisions are P1 to
-  P26. Its review findings are in its section 11.
+  P28; P27 and P28 were raised on 17 Nov 2026 and are open. Its review findings are in its
+  section 11.
 
   **The operator's words, copied from the plan's section 5 ("Recorded" paragraphs).** About
   00:24 ET on 17 Nov 2026, asked about the open decisions, he chose "Accept all recommended".
@@ -1309,19 +1310,26 @@ request conflicts with one, say so before building.
   session is never judged and adds nothing to a rule's clock. But no P&L is dropped. Open lots
   keep their last valid bid. The change across a degraded session is carried into the next judged
   session's net. A lot that closes in a degraded session is counted in the next judged session. A
-  lot opened in a degraded session is "not counted", with all its P&L, in every session. A lot
-  that leaves the recorded band for 3 sessions and cannot be priced is closed at its intrinsic
-  value from the last recorded spot (zero when out of the money), labelled `modelled`. A lot past
-  its expiry settles at intrinsic value from the recorded spot of its expiry day, also labelled
-  `modelled`. A stale bid is never used as a fill. The report shows the share of net that came
-  from carried, modelled and stale prices. These rules are built and labelled in ll/g8's nightly.
-  They are NOT decided. Review finding R3b-S12 asks for a dated operator decision on the carry
-  rule, with its own entry in this file (open as decision P28). He was never asked about it on its
-  own: his 00:24 ET answer ("Accept all recommended") came before round 3 returned R3b-S12, and
-  his 00:40 ET P25 answer was about the trial run. Until he decides, this is not an exception to
-  "Periods when the system was degraded are excluded". The builders' reason for the rule is that a
-  lot held across a degraded session still gains or loses, and dropping that change would leave a
-  hole in the record. That reason is not his.
+  lot opened in a degraded session is "not counted", with all its P&L, in every session. A rule's
+  session is judged only when every lot that rule holds has a bid no older than its band's
+  measured 90th-percentile quote age; otherwise that rule's session is not judged, and one rule's
+  unpriced lot never changes another rule's result. A lot of a rule that may not stay overnight
+  and is still open when the recording ends is closed at the last two-sided bid no older than its
+  freshness limit, stamped at the end of the recording, labelled `modelled`; with no such bid it
+  stays open and that rule's session is not judged. A lot whose contract is absent from the
+  recorded book for 3 sessions is closed at its intrinsic value from the last recorded spot (zero
+  when out of the money), labelled `modelled`. A lot past its expiry settles at intrinsic value
+  from the recorded spot of its expiry day, also labelled `modelled`. A stale bid is never used as
+  a fill. The report shows the share of net that came from carried, modelled and stale prices.
+  These rules are built and labelled in `tbot.shadow_learning.rules.research.replay` (on
+  base_tsla); ll/g8's nightly runs them each evening. They are NOT decided. Review finding
+  R3b-S12 asks for a dated operator decision on the carry rule, with its own entry in this file
+  (open as decision P28). He was never asked about it on its own: his 00:24 ET answer ("Accept
+  all recommended") came before round 3 returned R3b-S12, and his 00:40 ET P25 answer was about
+  the trial run. Until he decides, this is not an exception to "Periods when the system was
+  degraded are excluded". The builders' reason for the rule is that a lot held across a degraded
+  session still gains or loses, and dropping that change would leave a hole in the record. That
+  reason is not his.
 
   **The Apply gate (T3.6).** The dashboard's Apply for a `long_term` proposal
   (`tbot.learning.long_term_proposal_resolution.resolve_proposal`) now refuses unless the loop's
@@ -1346,8 +1354,10 @@ request conflicts with one, say so before building.
   a pass. The file is opened read-only (`mode=ro`, `query_only`, a 0.5 second wait) before and
   outside any write lock, by `tbot.learning.rule_loop_door`. Dismiss is never gated: it writes
   no setting. The gate sits between the dismiss branch and the settings write. It imports
-  nothing of the rules package, `config_sync` or the order path directly. It reaches the risk
-  layer only through `parameter_tuner`'s shared grading types, as it did before the gate. A
+  nothing of the rules package, `config_sync` or the order path directly. Through `tier_promotion`
+  and `parameter_tuner` it loads the risk layer, `tbot.broker.base`, `tbot.engine` and
+  `tbot.paper_trading.risk` for shared types, as it did before the gate; it calls no order
+  function. A
   hand-typed `python -m tbot.storage.config_sync --set` on a `long_term_*` key or a
   `<strategy>_mode` row was never gated and still is not. It now prints a note when no approved
   promotion exists, or when the file could not be read so the tool cannot tell
@@ -1363,11 +1373,12 @@ request conflicts with one, say so before building.
   (`_resolve_long_term_proposal` checks the profile itself). Neither switch has a `BOUNDS`
   entry: a bool is type-checked against `DEFAULTS`.
 
-  **Boot line.** Each switch says its value and its source (default, settings row or
-  environment) at every start, and says when a prod profile overruled what was asked. The report
-  function is built (`tbot.learning.rule_loop_boot.report_rule_loop_switches`). The call from
-  `app.build`, beside `_report_shadow_auto_promotion`, is wired in the integration merge, because
-  `app.py` is another build group's file in this build.
+  **Boot line.** Once `app.build` calls it, each switch will say its value and its source
+  (default, settings row or environment) at every start, and say when a prod profile overruled
+  what was asked. The report function is built
+  (`tbot.learning.rule_loop_boot.report_rule_loop_switches`); the call from `app.build`, beside
+  `_report_shadow_auto_promotion`, is not on this branch yet and is added in the integration
+  merge (`app.py` is another build group's file).
 
   **Rollback.** No deploy. Two rows to **set**, not clear: `rule_loop_enabled` false (the next
   evening's run does nothing) and `rule_promotion_gate_enabled` false (Apply is as before), or
@@ -1396,11 +1407,13 @@ request conflicts with one, say so before building.
   `RULE_LOOP_PINNED`, `RULE_LOOP_ROLLBACK`, `RULE_PROMOTION_GATE_PINNED`,
   `RULE_PROMOTION_GATE_ROLLBACK`, `RULE_LOOP_SWITCHES`), `src/tbot/storage/config_sync.py` (the
   `--set` note), `scripts/dead_symbols_baseline.txt`. Tests: `tests/test_long_term_apply_gate.py`,
-  `tests/rule_loop_fixture.py`, `tests/test_rule_loop_config.py`,
-  `tests/test_rule_loop_boot_line.py`, `tests/test_config_sync_set_notice.py`; changed:
-  `tests/test_long_term_proposal_resolution.py` (4 tests),
-  `tests/test_long_term_council_proposal_endpoints.py` (3 tests), `tests/test_config.py`
-  (`rule_loop_enabled` listed as pending until the nightly reads it).
+  `tests/test_the_gate_was_said_to_open_once_a_rule_passed_while_no_rule_can_carry_an_apply_key.py`,
+  `tests/test_learning_loop_claude_md_entry.py`, `tests/rule_loop_fixture.py`,
+  `tests/test_rule_loop_config.py`, `tests/test_rule_loop_boot_line.py`,
+  `tests/test_config_sync_set_notice.py`; changed: `tests/test_long_term_proposal_resolution.py`
+  (4 tests changed), `tests/test_long_term_council_proposal_endpoints.py` (3 tests changed, 2
+  added), `tests/test_config.py` (`rule_loop_enabled` listed as pending until the nightly reads
+  it).
 
 ## 6. Failure and resilience
 

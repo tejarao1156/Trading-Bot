@@ -92,6 +92,55 @@ def test_the_degraded_session_carry_rule_was_left_out_of_the_entry():
         assert needle in carry, f"{needle!r} is missing from the carry-rule paragraph"
 
 
+def test_the_carry_rule_paragraph_left_out_two_rules_and_named_the_wrong_home():
+    """Finding N2: the rules are built in `replay.py` (on base_tsla), and ll/g8's nightly only
+    runs them. Finding N3: two more rules of `replay.py` belong in the list, each checked against
+    its docstring and `_end_of_session`."""
+    carry = LOOP[LOOP.index("The degraded-session carry rule"):LOOP.index("The Apply gate (T3.6)")]
+    assert ("These rules are built and labelled in `tbot.shadow_learning.rules.research.replay` "
+            "(on base_tsla); ll/g8's nightly runs them each evening.") in carry
+    assert ("A rule's session is judged only when every lot that rule holds has a bid no older "
+            "than its band's measured 90th-percentile quote age; otherwise that rule's session is "
+            "not judged, and one rule's unpriced lot never changes another rule's result.") in carry
+    assert ("A lot of a rule that may not stay overnight and is still open when the recording "
+            "ends is closed at the last two-sided bid no older than its freshness limit, stamped "
+            "at the end of the recording, labelled `modelled`; with no such bid it stays open and "
+            "that rule's session is not judged.") in carry
+    assert "built and labelled in ll/g8's nightly" not in carry
+
+
+def test_the_two_added_carry_rules_are_in_replay_py():
+    """Both sentences describe code that exists on this branch: the judged-rule sentence is in
+    the module docstring, and the end-of-recording close is `_end_of_session`."""
+    replay = (ROOT / "src" / "tbot" / "shadow_learning" / "rules" / "research"
+              / "replay.py").read_text()
+    flat = " ".join(replay.split())
+    assert "one rule's unpriced lot never changes another rule's result" in flat
+    assert "bid no older than its band's own measured 90th-percentile quote age" in flat
+    assert "def _end_of_session(" in replay
+    assert "stamped at the end of the recording" in flat
+    assert 'basis="modelled"' in replay and "DATA_END" in replay
+
+
+def test_the_decision_range_in_the_entry_and_the_plan_snapshot_disagreed():
+    """Finding N4: P27 and P28 are in no tracked file unless the plan snapshot holds them."""
+    assert ("Its decisions are P1 to P28; P27 and P28 were raised on 17 Nov 2026 and are open"
+            ) in LOOP
+    assert "Its decisions are P1 to P26" not in LOOP
+    plan = _flat(PLAN)
+    for row in ("| P27 | The Apply gate never opens for `long_term` with today's code: Apply takes "
+                "only `long_term_stop_fraction`, `long_term_take_profit_fraction`, "
+                "`long_term_target_dte`; a rule's `paper_setting` may hold only "
+                "`long_term_min_dte`, `long_term_max_dte`, `long_term_max_fires_per_day` (R3b-B2 "
+                "forbids exit keys). Keep, or change one list by a reviewed code change | "
+                "**Open.** Raised 17 Nov 2026 from G10's review; recommended: keep |",
+                "| P28 | The degraded-session carry rule of T3.1 (built and labelled, never put to "
+                "him; R3b-S12 asks for a dated decision) | **Open.** Raised 17 Nov 2026 from "
+                "G10's review |"):
+        assert row in plan, row
+    assert plan.index("| P27 |") > plan.index("**P26, alert style:**")
+
+
 def test_the_carry_rule_was_said_to_be_decided_when_he_was_never_asked():
     """He agreed the judging design as a whole (P6) before round 3 returned R3b-S12, which asks
     for a dated decision of its own about this rule. His 00:40 ET P25 answer was the trial run.
@@ -112,9 +161,17 @@ def test_the_entry_called_a_score_the_files_own_bar():
 
 
 def test_the_entry_said_the_gate_imports_nothing_when_it_reaches_the_engine_through_a_helper():
+    """The gate imports none of the rules package, `config_sync` or the order path directly. It
+    does LOAD the risk layer, `tbot.broker.base`, `tbot.engine` and `tbot.paper_trading.risk`,
+    through `tier_promotion` and `parameter_tuner`, for shared types; the entry says exactly that
+    (finding N1). The claim itself is checked against a fresh interpreter in
+    `tests/test_long_term_apply_gate.py::test_the_boundary_text_matched_what_the_module_loads`."""
     assert ("It imports nothing of the rules package, `config_sync` or the order path directly"
             in LOOP)
-    assert "through `parameter_tuner`" in LOOP
+    assert ("Through `tier_promotion` and `parameter_tuner` it loads the risk layer, "
+            "`tbot.broker.base`, `tbot.engine` and `tbot.paper_trading.risk` for shared types, as "
+            "it did before the gate; it calls no order function.") in LOOP
+    assert "only through `parameter_tuner`'s shared grading types" not in LOOP
 
 
 def test_a_choice_label_was_quoted_as_the_operators_words_when_he_did_not_write_it():
@@ -133,12 +190,38 @@ def test_the_entry_named_a_file_of_another_build_group_as_if_it_existed_here():
     Each mention says so, so the entry is never false on its own."""
     for needle in ("`scripts/rule_loop.py nightly` (built in ll/g8)",
                    "`docs/ops/README.md`, built in ll/g8",
-                   "`scripts/rule_loop.py approve <rule_id> --words \"...\"` (built in ll/g8)",
-                   "wired in the integration merge"):
+                   "`scripts/rule_loop.py approve <rule_id> --words \"...\"` (built in ll/g8)"):
         assert needle in LOOP, f"{needle!r} is missing from the entry"
     start = LOOP.index("Boot line.")
     boot = LOOP[start:LOOP.index("Rollback.", start)]
     assert "called from `app.build`" not in boot
+
+
+def test_the_boot_line_paragraph_said_a_call_exists_that_is_not_on_this_branch():
+    """Finding N5: until the integration merge adds the `app.build` call, no switch says anything
+    at boot. The paragraph says "will say", names the function as built, and says the call is not
+    on this branch yet."""
+    start = LOOP.index("Boot line.")
+    boot = LOOP[start:LOOP.index("Rollback.", start)]
+    assert ("Once `app.build` calls it, each switch will say its value and its source (default, "
+            "settings row or environment) at every start, and say when a prod profile overruled "
+            "what was asked. The report function is built "
+            "(`tbot.learning.rule_loop_boot.report_rule_loop_switches`); the call from "
+            "`app.build`, beside `_report_shadow_auto_promotion`, is not on this branch yet and "
+            "is added in the integration merge (`app.py` is another build group's file).") in boot
+    assert "wired in the integration merge" not in boot
+    assert "Each switch says its value" not in boot
+
+
+def test_the_entry_tests_list_left_out_the_two_new_test_files():
+    """Finding N6."""
+    tests_list = LOOP[LOOP.index("Tests: "):]
+    for name in ("tests/test_the_gate_was_said_to_open_once_a_rule_passed_while_no_rule_can_carry"
+                 "_an_apply_key.py", "tests/test_learning_loop_claude_md_entry.py",
+                 "tests/test_long_term_apply_gate.py", "tests/test_config_sync_set_notice.py"):
+        assert name in tests_list, name
+    assert "`tests/test_long_term_council_proposal_endpoints.py` (3 tests changed, 2 added)" in (
+        tests_list)
 
 
 def test_the_gate_said_dismiss_was_gated():
