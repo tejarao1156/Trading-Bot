@@ -41,7 +41,12 @@ def facts(rule_id="rule_a", *, origin="claude", status="candidate", overnight=Tr
 
 
 @pytest.fixture
-def conn(tmp_path):
+def conn(tmp_path, monkeypatch):
+    # The gates refuse an S6 look at fewer than the registered 20,000 resamples (a fast, noisy p is
+    # not the p the 0.05/14 level was set for). These tests run looks on small series, and 20,000
+    # resamples a look would make each one slow, so they lower the floor to 1; the floor itself is
+    # tested, at its real value, by test_an_s6_look_at_fewer_resamples_than_registered_...
+    monkeypatch.setattr(stage_engine, "MIN_S6_RESAMPLES", 1)
     connection = loop_db.open_db(tmp_path)
     yield connection
     connection.close()
@@ -96,7 +101,8 @@ def gate(conn, rules, day, **kw):
 
 
 def pass_canary(conn):
-    stage_engine.record_canary(conn, CANARY, now=REGISTERED, seed=1)
+    stage_engine.record_canary(conn, CANARY, now=REGISTERED,
+                               seed=stage_engine.REGISTERED_CANARY_SEED)
 
 
 def stage_names(conn, rule_id):
@@ -339,19 +345,33 @@ def test_a_slot_carried_more_than_two_judgements(conn):
     assert stage_names(conn, "rule_a")[-1] == "RETIRED"        # both looks taken, neither passed
 
 
-def test_the_second_look_was_taken_though_t_was_under_1_28(conn):
+def test_the_second_look_was_taken_though_t_at_look_1_was_under_1_28(conn):
+    # integrator's decision: the second look's condition is t at LOOK 1; a rule whose look-1 t is
+    # under 1.28 retires at look 1 and frees its slot, whatever t reads at 200 sessions
     rule = facts()
-    cal = days(200)
     rng = random.Random(5)
     nets = [rng.gauss(0.0, 60.0) for _ in range(200)]          # no edge: t is about 0
-    put_sessions(conn, rule, nets)
+    cal = put_sessions(conn, rule, nets)
     put_closes(conn, cal)
     pass_canary(conn)
-    gate(conn, [rule], cal[99])                                # look 1 is due
+    ev = gate(conn, [rule], cal[99])                            # look 1 is due
     assert stage_engine.judgement_count(conn) == 1
+    assert ev.retired and "no second look" in ev.retired[0][2] and "look 1" in ev.retired[0][2]
+    assert stage_names(conn, "rule_a")[-1] == "RETIRED"
+
+
+def test_a_rule_with_a_look_1_t_of_1_28_or_more_lost_its_second_look(conn):
+    rule = facts()
+    rng = random.Random(11)
+    raw = [rng.gauss(0.0, 100.0) for _ in range(100)]
+    centre = sum(raw) / len(raw)
+    nets = sorted((x - centre + 18.0 for x in raw), reverse=True)   # t about 1.8; a good start
+    cal = put_sessions(conn, rule, nets)
+    put_closes(conn, cal)
+    pass_canary(conn)
     ev = gate(conn, [rule], cal[-1])
-    assert stage_engine.judgement_count(conn) == 1             # no second look was spent
-    assert ev.retired and "no second look" in ev.retired[0][2]
+    assert [j[2] for j in ev.judged] == [1] and ev.judged[0][3] != "pass" and not ev.retired
+    assert stage_names(conn, "rule_a")[-1] == "S4"             # waits for the 200th session
 
 
 def test_a_look_pending_list_c_spent_a_second_judgement_when_the_list_arrived(conn):
@@ -388,7 +408,8 @@ def test_the_canary_passed_without_a_record_of_it(conn):
     assert stage_engine.canary_passed(conn) is False
     incomplete = stats.CanaryResult(100, stats.S6_ALPHA_ONE_SIDED, 2, {}, {}, True, False,
                                     ("series",), False)
-    stage_engine.record_canary(conn, incomplete, now=REGISTERED, seed=1)
+    stage_engine.record_canary(conn, incomplete, now=REGISTERED,
+                               seed=stage_engine.REGISTERED_CANARY_SEED)
     assert stage_engine.canary_passed(conn) is False
     pass_canary(conn)
     assert stage_engine.canary_passed(conn) is True
@@ -410,3 +431,277 @@ def test_a_rule_that_passed_s6_was_retired_by_the_early_checks_after_its_pass(co
     ev2 = gate(conn, [rule], later[-1])
     assert ev2.retired == [] and stage_names(conn, "rule_a")[-1] == "S6"
     assert conn.execute("SELECT COUNT(*) FROM promotion").fetchone() == (1,)
+
+
+# ------------------------------------------------------------------ B1: the resample floor
+def test_an_s6_look_at_fewer_resamples_than_registered_spent_a_judgement_or_wrote_a_promotion(
+        conn, monkeypatch):
+    monkeypatch.setattr(stage_engine, "MIN_S6_RESAMPLES", stats.S6_RESAMPLES)   # the real floor
+    rule = facts(paper_setting={"key": "long_term_max_fires_per_day", "value": 1})
+    cal = good_rule_world(conn, rule)
+    pass_canary(conn)
+    ev = gate(conn, [rule], cal[-1], resamples=1500)
+    assert ev.judged == [] and ev.promoted == []
+    assert judgement_rows(conn) == 0
+    assert conn.execute("SELECT COUNT(*) FROM promotion").fetchone() == (0,)
+    assert (f"needs {stats.S6_RESAMPLES} resamples, this run has 1500" in ev.waits["rule_a"])
+
+
+def test_the_resample_floor_was_a_constant_the_tests_could_not_reach():
+    assert stage_engine.MIN_S6_RESAMPLES == stats.S6_RESAMPLES == 20_000
+
+
+def test_a_pending_list_c_look_was_completed_at_fewer_resamples_than_registered(conn, monkeypatch):
+    rule = facts(overnight=False, max_hold=370,
+                 paper_setting={"key": "long_term_max_fires_per_day", "value": 1})
+    cal = good_rule_world(conn, rule)
+    pass_canary(conn)
+    gate(conn, [rule], cal[-1])                                  # look 1: pending list C
+    assert conn.execute("SELECT result FROM judgement").fetchone() == ("pending_list_c",)
+    monkeypatch.setattr(stage_engine, "MIN_S6_RESAMPLES", stats.S6_RESAMPLES)
+    ev = gate(conn, [rule], cal[-1], list_c=lambda r, v: g.ListC(mean=15.0, sessions=30))
+    assert ev.judged == [] and ev.promoted == []
+    assert conn.execute("SELECT result FROM judgement").fetchone() == ("pending_list_c",)
+    assert conn.execute("SELECT COUNT(*) FROM promotion").fetchone() == (0,)
+    assert "resamples" in ev.waits["rule_a"]
+
+
+def test_a_pending_list_c_look_was_completed_after_the_canary_record_was_lost(conn):
+    rule = facts(overnight=False, max_hold=370,
+                 paper_setting={"key": "long_term_max_fires_per_day", "value": 1})
+    cal = good_rule_world(conn, rule)
+    pass_canary(conn)
+    gate(conn, [rule], cal[-1])
+    conn.execute("DELETE FROM meta WHERE key LIKE 'canary%'")
+    ev = gate(conn, [rule], cal[-1], list_c=lambda r, v: g.ListC(mean=15.0, sessions=30))
+    assert ev.promoted == [] and "canary" in ev.waits["rule_a"]
+    assert conn.execute("SELECT result FROM judgement").fetchone() == ("pending_list_c",)
+
+
+def test_a_pending_list_c_look_was_completed_after_the_period_ended(conn):
+    rule = facts(overnight=False, max_hold=370,
+                 paper_setting={"key": "long_term_max_fires_per_day", "value": 1})
+    cal = good_rule_world(conn, rule)
+    pass_canary(conn)
+    gate(conn, [rule], cal[-1])
+    late = days(1, dt.date(2028, 1, 3))[0]
+    ev = gate(conn, [rule], late, list_c=lambda r, v: g.ListC(mean=15.0, sessions=30))
+    assert ev.promoted == [] and "ended on 31 Dec 2027" in ev.waits["rule_a"]
+    assert conn.execute("SELECT result FROM judgement").fetchone() == ("pending_list_c",)
+
+
+# ------------------------------------------------ S1: carry from before the clock
+def put_row(conn, rule, day, **over):
+    row = {"rule_id": rule.rule_id, "version": rule.version, "tier": TIER,
+           "session_date": day.isoformat(), "judged": 1, "exposure": 1, "lots": 1, "net": 0.0,
+           "closed_net": 0.0, "carried_net": 0.0, "reason_none": None,
+           "rule_hash": rule.rule_hash, "kind": "rule", "raw_net": 0.0, "modelled_net": 0.0,
+           "stale_marks": 0, "paired_json": "{}", "controls_json": "{}", "labels_json": "[]"}
+    row.update(over)
+    loop_db.insert_rows(conn, "session_result", [row])
+
+
+def test_net_carried_from_a_degraded_session_before_the_clock_entered_the_first_counted_session(
+        conn):
+    rule = facts("watched", status="observed")
+    d = days(5)
+    put_row(conn, rule, d[0], net=10.0, raw_net=10.0)
+    put_row(conn, rule, d[1], judged=0, exposure=0, lots=0, net=None, carried_net=None,
+            closed_net=None, raw_net=-85.0)               # degraded; the slot is filled at its close
+    gate(conn, [rule], d[1])
+    clock = stage_engine.clock_instant(conn, "watched", 1)
+    # d2 is judged and carries the whole pending net in: -85 from before the clock, +30 of its own
+    put_row(conn, rule, d[2], net=-55.0, carried_net=-85.0, raw_net=30.0)
+    points = stage_engine.points_for(conn, rule, clock, TIER)
+    assert [(p.session, p.net, p.carried_net, p.exposure) for p in points] == [
+        (d[2], 30.0, 0.0, True)]
+    assert stage_engine.pre_clock_carry(conn, rule, clock, TIER) == -85.0
+    # the watched record keeps the figure as it was stored
+    watched = stage_engine.points_for(conn, rule, None, TIER, counted_from=False)
+    assert [p.net for p in watched if p.session == d[2]] == [-55.0]
+
+
+def test_a_carried_net_with_no_lot_of_its_own_was_a_session_of_exposure(conn):
+    rule = facts("watched", status="observed")
+    d = days(5)
+    put_row(conn, rule, d[1], judged=0, exposure=0, lots=0, net=None, carried_net=None,
+            closed_net=None, raw_net=-85.0)
+    gate(conn, [rule], d[1])
+    clock = stage_engine.clock_instant(conn, "watched", 1)
+    put_row(conn, rule, d[2], lots=0, net=-85.0, carried_net=-85.0, raw_net=0.0)
+    (point,) = stage_engine.points_for(conn, rule, clock, TIER)
+    assert point.net == 0.0 and point.carried_net == 0.0 and point.exposure is False
+    assert g.exposure_series([point]) == []                    # never a zero nobody measured
+
+
+def test_a_judged_session_before_the_clock_paid_out_an_older_degraded_net(conn):
+    rule = facts("watched", status="observed")
+    d = days(8)
+    put_row(conn, rule, d[0], judged=0, exposure=0, lots=0, net=None, carried_net=None,
+            closed_net=None, raw_net=-50.0)
+    put_row(conn, rule, d[1], net=-50.0, carried_net=-50.0)         # pays the -50 out
+    put_row(conn, rule, d[2], judged=0, exposure=0, lots=0, net=None, carried_net=None,
+            closed_net=None, raw_net=-85.0)
+    gate(conn, [rule], d[2])
+    clock = stage_engine.clock_instant(conn, "watched", 1)
+    put_row(conn, rule, d[3], judged=0, exposure=0, lots=0, net=None, carried_net=None,
+            closed_net=None, raw_net=-20.0)                         # degraded AFTER the clock
+    put_row(conn, rule, d[4], net=-75.0, carried_net=-105.0, raw_net=30.0)
+    assert stage_engine.pre_clock_carry(conn, rule, clock, TIER) == -85.0   # not -135
+    judged = [p for p in stage_engine.points_for(conn, rule, clock, TIER) if p.judged]
+    assert [(p.net, p.carried_net) for p in judged] == [(10.0, -20.0)]   # -85 removed, -20 stays
+
+
+def test_closed_net_counted_a_lot_opened_before_the_clock(conn):
+    rule = facts("watched", status="observed")
+    d = days(6)
+    put_row(conn, rule, d[0], net=0.0)
+    put_row(conn, rule, d[1], net=0.0)
+    gate(conn, [rule], d[1])
+    clock = stage_engine.clock_instant(conn, "watched", 1)
+    put_row(conn, rule, d[2], net=40.0, closed_net=40.0)
+    put_row(conn, rule, d[3], net=10.0, closed_net=10.0)
+    lot = {"rule_id": "watched", "version": 1, "tier": TIER, "status": "closed", "counted": 1}
+    loop_db.insert_rows(conn, "lot", [
+        {**lot, "session_date": d[2].isoformat(), "lot_no": 1, "opened_session": d[0].isoformat(),
+         "pnl": 40.0},                                         # opened before the clock
+        {**lot, "session_date": d[3].isoformat(), "lot_no": 2, "opened_session": d[2].isoformat(),
+         "pnl": 10.0}])
+    points = stage_engine.points_for(conn, rule, clock, TIER)
+    assert [(p.session, p.closed_net) for p in points] == [(d[2], 0.0), (d[3], 10.0)]
+
+
+# ---------------------------------------------------------------------------- S2: the slots
+def slot_rows(conn):
+    return conn.execute("SELECT slot_no, rule_id, left_at IS NULL FROM slot "
+                        "ORDER BY slot_no, entered_at").fetchall()
+
+
+def seven_candidates(conn):
+    rules = [facts(f"rule_{i}", registered_at=REGISTERED + dt.timedelta(minutes=i))
+             for i in range(7)]
+    gate(conn, rules, START)
+    return rules
+
+
+def retire_by_hand(conn, rule_id, day):
+    conn.execute("INSERT INTO stage(rule_id, version, rule_hash, stage, entered_at, reason) "
+                 "VALUES (?, 1, 'h', 'RETIRED', ?, 'test')",
+                 (rule_id, loop_db.utc_iso(session_for(day).close + dt.timedelta(minutes=5))))
+
+
+def spend(conn, rule_id, looks):
+    for look in looks:
+        conn.execute("INSERT INTO judgement(rule_id, version, rule_hash, look, session_date, "
+                     "result) VALUES (?, 1, 'h', ?, '2027-01-04', 'fail')", (rule_id, look))
+
+
+def test_each_s4_entry_got_the_lowest_free_slot(conn):
+    seven_candidates(conn)
+    assert [(n, r) for n, r, _o in slot_rows(conn)] == [(i + 1, f"rule_{i}") for i in range(7)]
+
+
+def test_a_refill_used_judgements_its_predecessor_had_spent(conn):
+    rules = seven_candidates(conn)
+    waiting = facts("waiting", status="observed", registered_at=REGISTERED)
+    spend(conn, "rule_0", [1, 2])                       # slot 1's two judgements are gone
+    retire_by_hand(conn, "rule_0", START)
+    nxt = days(2)[1]
+    gate(conn, [*rules, waiting], nxt)
+    assert stage_names(conn, "waiting") == ["S0"]       # slot 1 has none left to give: no refill
+    assert all(r != "waiting" for _n, r, _o in slot_rows(conn))
+
+
+def test_a_refill_was_given_the_judgements_its_predecessor_did_not_spend(conn):
+    rules = seven_candidates(conn)
+    waiting = facts("waiting", status="observed", registered_at=REGISTERED)
+    spend(conn, "rule_0", [1])                          # one of slot 1's two is left
+    retire_by_hand(conn, "rule_0", START)
+    gate(conn, [*rules, waiting], days(2)[1])
+    assert stage_names(conn, "waiting") == ["S0", "S4"]
+    assert [n for n, r, _o in slot_rows(conn) if r == "waiting"] == [1]
+
+
+def test_a_refill_took_a_second_look_the_slot_had_already_spent(conn):
+    rules = seven_candidates(conn)
+    refill = facts("refill", status="observed", registered_at=REGISTERED)
+    spend(conn, "rule_0", [1])
+    retire_by_hand(conn, "rule_0", START)
+    first_night = days(2)[1]
+    gate(conn, [*rules, refill], first_night)           # the refill takes slot 1
+    clock = stage_engine.clock_instant(conn, "refill", 1)
+    rng = random.Random(11)
+    raw = [rng.gauss(0.0, 100.0) for _ in range(200)]
+    centre = sum(raw) / len(raw)
+    nets = [x - centre + 12.7 for x in raw]             # t about 1.8: looks 1 and 2 are both due
+    after = days(200, first_night + dt.timedelta(days=1))
+    cal = put_sessions(conn, refill, nets, first=after[0])
+    put_closes(conn, cal)
+    pass_canary(conn)
+    gate(conn, [*rules, refill], cal[-1])               # look 1: slot spent 1 -> 2
+    ev = gate(conn, [*rules, refill], cal[-1])          # look 2: the slot has none left
+    assert clock is not None
+    assert [r[2] for r in conn.execute("SELECT rule_id, version, look FROM judgement WHERE "
+                                       "rule_id = 'refill'")] == [1]
+    assert "this slot's 2 judgements were spent by its earlier rules" in ev.waits["refill"]
+
+
+def test_a_superseded_version_kept_its_slot_without_a_word(conn):
+    v1 = facts("rule_a")
+    gate(conn, [v1], START)
+    assert [(n, r) for n, r, _o in slot_rows(conn)] == [(1, "rule_a")]
+    v2 = facts("rule_a", version=2, registered_at=REGISTERED + dt.timedelta(hours=12))
+    gate(conn, [v2], days(2)[1])
+    rows = stage_engine.stage_rows(conn, "rule_a", 1)
+    assert rows[-1][1] == "SUPERSEDED" and "superseded by v2" in rows[-1][2]
+    assert [(n, v) for n, v in conn.execute("SELECT slot_no, version FROM slot ORDER BY entered_at"
+                                            ).fetchall()] == [(1, 1), (1, 2)]
+    assert conn.execute("SELECT left_at IS NOT NULL FROM slot WHERE version = 1").fetchone() == (1,)
+    assert stage_names(conn, "rule_a") == ["S4", "SUPERSEDED"]
+
+
+# --------------------------------------------------------------------- S3: the canary seed
+def canary_result(*, passed, complete=True, series=10_000):
+    return stats.CanaryResult(series, stats.S6_ALPHA_ONE_SIDED, 46, {}, {}, passed, complete, (),
+                              passed and complete)
+
+
+def test_a_failed_canary_was_replaced_by_a_rerun_with_another_seed(conn):
+    assert stage_engine.record_canary(conn, canary_result(passed=False), now=REGISTERED,
+                                      seed=stage_engine.REGISTERED_CANARY_SEED) is False
+    with pytest.raises(ValueError, match="reason"):
+        stage_engine.record_canary(conn, canary_result(passed=True), now=REGISTERED, seed=7)
+    kept = stage_engine.record_canary(conn, canary_result(passed=True), now=REGISTERED, seed=7,
+                                      reason="the first run failed by chance")
+    assert kept is False                                  # kept in the record, never the verdict
+    assert stage_engine.canary_passed(conn) is False
+    assert conn.execute("SELECT COUNT(*) FROM meta WHERE key LIKE 'canary_run:%'"
+                        ).fetchone() == (2,)               # every run is kept
+
+
+def test_a_rerun_at_the_registered_seed_replaced_the_first_complete_verdict(conn):
+    seed = stage_engine.REGISTERED_CANARY_SEED
+    stage_engine.record_canary(conn, canary_result(passed=False), now=REGISTERED, seed=seed)
+    stage_engine.record_canary(conn, canary_result(passed=True),
+                               now=REGISTERED + dt.timedelta(hours=1), seed=seed)
+    assert stage_engine.canary_passed(conn) is False       # the FIRST complete run decides
+
+
+def test_an_incomplete_canary_run_was_the_first_complete_one(conn):
+    seed = stage_engine.REGISTERED_CANARY_SEED
+    stage_engine.record_canary(conn, canary_result(passed=False, complete=False, series=12),
+                               now=REGISTERED, seed=seed)
+    assert stage_engine.canary_passed(conn) is False
+    stage_engine.record_canary(conn, canary_result(passed=True),
+                               now=REGISTERED + dt.timedelta(hours=1), seed=seed)
+    assert stage_engine.canary_passed(conn) is True
+
+
+# ---------------------------------------------------------------- S5: the volatility calendar
+def test_the_volatility_calendar_was_chosen_by_a_chain_and_not_by_a_reading(conn):
+    d = days(4)
+    for i, (recorded, vol) in enumerate(((1, 0.011), (0, 0.020), (0, None), (1, None))):
+        conn.execute("INSERT INTO session(session_date, tier, recorded, judged, realised_vol) "
+                     "VALUES (?, ?, ?, 0, ?)", (d[i].isoformat(), TIER, recorded, vol))
+    cal = stage_engine.volatility_calendar(conn, REGISTERED)
+    assert [(c.session, c.realised_vol) for c in cal] == [(d[0], 0.011), (d[1], 0.020)]

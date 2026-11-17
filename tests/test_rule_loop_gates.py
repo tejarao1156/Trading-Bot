@@ -306,15 +306,23 @@ def _cand(rule_id, *, origin="claude", status="observed", day=1, exposure=0, p=N
                            dt.datetime(2026, 11, day, 15, 0, tzinfo=dt.UTC), exposure, p)
 
 
-def test_a_free_slot_went_to_a_rule_no_person_asked_for_before_the_operators_own():
+def test_a_free_slot_went_to_a_waiting_candidate_before_the_best_watched_record():
+    # the plan's S3 order: the operator's rules first, then the watched rule with the best record
+    # and 30 or more exposure sessions, then by registration date (waiting candidates are in that
+    # last tier, not ahead of the watched record)
     order = g.slot_order([
         _cand("watched_good", exposure=40, p=0.01, day=1),
         _cand("a_candidate", status="candidate", day=2),
         _cand("his_rule", origin="operator", status="observed", day=9),
         _cand("watched_new", day=3),
     ])
-    assert [c.rule_id for c in order] == ["his_rule", "a_candidate", "watched_good",
-                                          "watched_new"]
+    assert [c.rule_id for c in order] == ["his_rule", "watched_good", "a_candidate", "watched_new"]
+
+
+def test_a_waiting_candidate_was_ranked_by_its_registration_date_among_the_rest():
+    order = g.slot_order([_cand("late", status="candidate", day=5), _cand("early", day=1),
+                          _cand("mid", status="candidate", day=3)])
+    assert [c.rule_id for c in order] == ["early", "mid", "late"]
 
 
 def test_slots_went_to_the_watched_rule_with_the_worse_record():

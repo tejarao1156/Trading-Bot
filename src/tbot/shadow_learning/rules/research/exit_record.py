@@ -11,6 +11,9 @@ It is a record, never a lesson: nothing here changes a decision, and the replay 
 back. Marking is a valuation (CLAUDE.md section 5); only the learner (T3.3), from closed lots,
 draws lessons.
 
+**Where it stops.** After a sale the record runs to the close of the sale's own session at least (the
+promise of T3.1), and later nights extend it up to the hold limit while the book carries the contract.
+
 **Bounded.** One row per ``(rule version, lot, session, phase)`` holds at most
 ``EXIT_POINTS_MAX`` points (thinned evenly, always keeping the first, the last, the best and the
 worst; the row says how many were seen). A sold lot is watched until the hold limit, the contract's
@@ -31,7 +34,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from tbot.market_calendar import ET
+from tbot.market_calendar import ET, session_for
 
 __all__ = [
     "EXIT_POINTS_MAX", "MAX_WATCHES", "ExitRecorder", "Watch", "watch_from_row", "watch_to_row",
@@ -161,6 +164,9 @@ class ExitRecorder:
             return
         minutes = self._hold.get(rule_key)
         until = lot.opened_at + dt.timedelta(minutes=minutes if minutes is not None else 0)
+        when = session_for(now.astimezone(ET).date())
+        if when is not None and until < when.close:
+            until = when.close          # the record runs to the close of the session of the sale
         self._watches[key] = Watch(
             rule_id=ids[0], version=ids[1], tier=self.tier, lot_no=lot.lot_no, occ=lot.occ,
             expiry=lot.expiry, sold_at=now, sold_bid=bid, entry_ask=float(lot.entry_ask),

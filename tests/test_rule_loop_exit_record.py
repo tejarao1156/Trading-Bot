@@ -192,6 +192,19 @@ def test_the_record_followed_a_lot_past_its_hold_limit():
     assert rows[0]["active"] == 0 and rows[0]["ended_on"] == D1.isoformat()    # 60 min < the close
 
 
+def test_the_after_sale_record_stopped_at_the_hold_limit_and_not_at_the_close():
+    # a one-hour hold limit, a sale 15 minutes in: the record still runs to the session's close
+    rec, lt = recorder(hold_minutes={KEY: 60}), lot()
+    point(rec, lt, 15, bid=11.5, sold=True)
+    for minute in (30, 90, 200, 389):                        # 90, 200, 389 are past the hold limit
+        rec.after_observation(at(D1, minute), {lt.occ: quote(D1, minute, bid=11.0, ask=11.1)})
+    values, rows = rec.finish(session_for(D1).close)
+    after = next(v for v in values if v["phase"] == "after_sale")
+    assert after["n_points"] == 4
+    assert rows[0]["until_at"] >= dt.datetime.combine(D1, dt.time(21, 0),
+                                                      tzinfo=dt.UTC).isoformat()   # 16:00 ET
+
+
 def test_the_record_followed_a_lot_past_its_expiry():
     first, lt = recorder(), lot(expiry=D2)
     point(first, lt, 15, bid=11.5, sold=True)

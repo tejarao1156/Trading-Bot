@@ -35,6 +35,8 @@ script = _load_script()
 
 
 def run(tmp_path, *argv, now=EVENING, **kw):
+    """Run one command. ``approve`` needs a terminal and the typed rule id, so a test that approves
+    says so: ``isatty=lambda: True, ask=lambda prompt: "<rule id>"``."""
     cache = tmp_path / "config_cache.json"
     cache.write_text("{}")
     out = io.StringIO()
@@ -74,7 +76,7 @@ def test_the_nightly_command_defaulted_its_output_to_a_folder_it_did_not_name(tm
     args = script.build_parser().parse_args(["nightly"])
     assert args.out_dir is None and args.data_dir == str(script.DATA_DIR)
     assert args.swap_floor_mb == 1024.0 and args.budget_minutes == 45.0
-    assert args.s6_resamples == stats.S6_RESAMPLES == 20_000
+    assert not hasattr(args, "s6_resamples")             # the registered 20,000 is not a dial
 
 
 def test_the_nightly_command_took_a_malformed_rerun_date(tmp_path):
@@ -83,9 +85,17 @@ def test_the_nightly_command_took_a_malformed_rerun_date(tmp_path):
 
 
 # ------------------------------------------------------------------------------- approve
+TERMINAL = {"isatty": lambda: True, "ask": lambda prompt: "long_term@one_a_day"}
+
+
+def test_the_nightly_command_took_a_resample_count_below_the_registered_one(tmp_path):
+    with pytest.raises(SystemExit):
+        script.build_parser().parse_args(["nightly", "--s6-resamples", "300"])
+
+
 def test_approve_worked_without_a_loop_database(tmp_path):
     code, text = run(tmp_path, "approve", "long_term@one_a_day", "--words", "yes",
-                     "--out-dir", str(tmp_path / "out"))
+                     "--out-dir", str(tmp_path / "out"), **TERMINAL)
     assert code == 1 and "no loop database" in text
     assert not (tmp_path / "out").exists()                 # asking created nothing
 
@@ -93,7 +103,7 @@ def test_approve_worked_without_a_loop_database(tmp_path):
 def test_approve_worked_without_an_s6_pass(tmp_path):
     loop_db.open_db(tmp_path / "out").close()
     code, text = run(tmp_path, "approve", "long_term@one_a_day", "--words", "yes",
-                     "--out-dir", str(tmp_path / "out"))
+                     "--out-dir", str(tmp_path / "out"), **TERMINAL)
     assert code == 1 and "REFUSED" in text and "no S6 promotion row" in text
 
 
@@ -101,21 +111,50 @@ def test_approve_stored_the_words_changed_and_said_what_it_approved(tmp_path):
     _promotion(tmp_path)
     words = "Yes -- apply it,  but only this one."
     code, text = run(tmp_path, "approve", "long_term@one_a_day", "--words", words,
-                     "--out-dir", str(tmp_path / "out"))
+                     "--out-dir", str(tmp_path / "out"), **TERMINAL)
     assert code == 0 and "APPROVED long_term@one_a_day version 1" in text
     assert "long_term_max_fires_per_day = 1" in text
     conn = loop_db.open_db(tmp_path / "out")
     assert conn.execute("SELECT approved, approved_words FROM promotion").fetchone() == (1, words)
     again, text2 = run(tmp_path, "approve", "long_term@one_a_day", "--words", "other",
-                       "--out-dir", str(tmp_path / "out"))
+                       "--out-dir", str(tmp_path / "out"), **TERMINAL)
     assert again == 1 and "already approved" in text2
 
 
 def test_approve_accepted_a_pass_from_a_run_that_never_completed(tmp_path):
     _promotion(tmp_path, run_status="failed")
     code, text = run(tmp_path, "approve", "long_term@one_a_day", "--words", "yes",
-                     "--out-dir", str(tmp_path / "out"))
+                     "--out-dir", str(tmp_path / "out"), **TERMINAL)
     assert code == 1 and "not complete" in text
+
+
+def test_approve_ran_without_a_terminal(tmp_path):
+    _promotion(tmp_path)
+    code, text = run(tmp_path, "approve", "long_term@one_a_day", "--words", "yes",
+                     "--out-dir", str(tmp_path / "out"), isatty=lambda: False,
+                     ask=lambda prompt: "long_term@one_a_day")
+    assert code == 1 and "approve is the operator's: it needs his terminal" in text
+    conn = loop_db.open_db(tmp_path / "out")
+    assert conn.execute("SELECT approved, approved_words FROM promotion").fetchone() == (0, None)
+
+
+def test_approve_ran_without_a_terminal_and_without_a_database(tmp_path):
+    code, text = run(tmp_path, "approve", "long_term@one_a_day", "--words", "yes",
+                     "--out-dir", str(tmp_path / "out"), isatty=lambda: False,
+                     ask=lambda prompt: "")
+    assert code == 1 and "needs his terminal" in text and not (tmp_path / "out").exists()
+
+
+def test_approve_took_a_rule_id_he_did_not_type(tmp_path):
+    _promotion(tmp_path)
+    prompts = []
+    code, text = run(tmp_path, "approve", "long_term@one_a_day", "--words", "yes",
+                     "--out-dir", str(tmp_path / "out"), isatty=lambda: True,
+                     ask=lambda prompt: prompts.append(prompt) or "yes")
+    assert code == 1 and "not confirmed" in text
+    assert "long_term_max_fires_per_day" in prompts[0] and "long_term@one_a_day" in prompts[0]
+    conn = loop_db.open_db(tmp_path / "out")
+    assert conn.execute("SELECT approved FROM promotion").fetchone() == (0,)
 
 
 def test_approve_took_no_words():
@@ -130,8 +169,10 @@ def test_a_canary_of_a_few_series_passed(tmp_path):
     assert code == 1 and "NOT passed" in text and "not complete" in text
     conn = loop_db.open_db(tmp_path / "out")
     assert stage_engine.canary_passed(conn) is False
-    body = json.loads(conn.execute("SELECT value FROM meta WHERE key='canary'").fetchone()[0])
+    (text,) = conn.execute("SELECT value FROM meta WHERE key LIKE 'canary_run:%'").fetchone()
+    body = json.loads(text)
     assert body["series_per_shape"] == 12 and body["passed"] is False and body["seed"] == 20261117
+    assert body["counts"] is False                       # 12 series: kept, never the verdict
 
 
 def test_a_canary_at_a_lower_resample_count_than_s6_passed(tmp_path, monkeypatch):
@@ -144,8 +185,8 @@ def test_a_canary_at_a_lower_resample_count_than_s6_passed(tmp_path, monkeypatch
     assert code == 1 and "NOT passed" in text
     conn = loop_db.open_db(tmp_path / "out")
     assert stage_engine.canary_passed(conn) is False
-    body = json.loads(conn.execute("SELECT value FROM meta WHERE key='canary'").fetchone()[0])
-    assert any("resamples" in r for r in body["incomplete_reasons"])
+    (text,) = conn.execute("SELECT value FROM meta WHERE key LIKE 'canary_run:%'").fetchone()
+    assert any("resamples" in r for r in json.loads(text)["incomplete_reasons"])
 
 
 def test_a_canary_at_the_registered_level_did_not_pass(tmp_path, monkeypatch):
@@ -155,3 +196,12 @@ def test_a_canary_at_the_registered_level_did_not_pass(tmp_path, monkeypatch):
     code, text = run(tmp_path, "canary", "--out-dir", str(tmp_path / "out"))
     assert code == 0 and "PASSED" in text
     assert stage_engine.canary_passed(loop_db.open_db(tmp_path / "out")) is True
+
+
+def test_a_failed_canary_was_replaced_by_a_rerun_with_another_seed_on_the_command_line(
+        tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(script.stats, "canary", lambda **kw: calls.append(kw))
+    code, text = run(tmp_path, "canary", "--out-dir", str(tmp_path / "out"), "--seed", "7")
+    assert code == 1 and "another seed needs --reason" in text
+    assert calls == [] and not (tmp_path / "out").exists()      # refused before the long run

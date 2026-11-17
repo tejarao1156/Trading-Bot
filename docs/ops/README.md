@@ -5,9 +5,15 @@ Nothing in this repository installs or loads this file. You do it. Two commands.
 
 ## What it does
 
-Each evening, after the market closes, it replays every registered rule and control on each
-completed session that it has not replayed. It then applies the stage gates and writes a
-report. It trades nothing. It writes no setting.
+Each evening it replays every registered rule and control on each final session that it has not
+replayed. It then applies the stage gates and writes one report for each session. It trades
+nothing. It writes no setting.
+
+**There is one day of lag.** A session is replayed from the evening of the next day. The bot's
+recorder writes a session's last snapshots, and the whole book of a thin day, only at its 06:00
+restart of the next morning. A replay at 16:25 on the same day would miss them. So on Tuesday
+evening the nightly replays Monday. Friday's session is replayed on Saturday evening; Monday
+evening finds nothing new.
 
 It writes only these places, under `~/.trading-bot/`:
 
@@ -60,7 +66,8 @@ the next evening.
 ## Check that it ran
 
 * `~/.trading-bot/rule_loop/latest.json`: the newest report. Its `session_date` is the session
-  it replayed. If that date is old, the nightly did not run.
+  it replayed: the one before the day it ran (the one-day lag). If that date is older than that,
+  the nightly did not run.
 * `<repo>/logs/rule-loop-nightly.log`: what it printed, including why it stopped.
 * `python scripts/rule_loop.py status`: the rules, the caps and the trial count.
 

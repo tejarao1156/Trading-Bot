@@ -192,3 +192,30 @@ def test_the_loop_database_was_written_outside_the_folder_it_was_given(tmp_path)
     loop_db.open_db(out).close()
     assert sorted(p.name for p in out.iterdir()) == [loop_db.DB_NAME]
     assert not any(isinstance(p, Path) and p.name.endswith("-wal") for p in out.iterdir())
+
+
+def test_approve_took_no_confirmation_from_the_operator(tmp_path):
+    conn = loop_db.open_db(tmp_path)
+    _promotion(conn)
+    seen = []
+
+    def refuse(pending):
+        seen.append(pending)
+        return False
+    with pytest.raises(loop_db.ApprovalRefused, match="not confirmed"):
+        loop_db.approve_promotion(conn, "long_term@one_a_day", "words", now=NOW, confirm=refuse)
+    assert conn.execute("SELECT approved FROM promotion").fetchone() == (0,)
+    assert (seen[0].paper_setting_key, seen[0].paper_setting_value) == (
+        "long_term_max_fires_per_day", 1)
+    loop_db.approve_promotion(conn, "long_term@one_a_day", "words", now=NOW,
+                              confirm=lambda pending: True)
+    assert conn.execute("SELECT approved FROM promotion").fetchone() == (1,)
+
+
+def test_approve_asked_for_confirmation_of_a_pass_that_could_not_be_approved(tmp_path):
+    conn = loop_db.open_db(tmp_path)
+    asked = []
+    with pytest.raises(loop_db.ApprovalRefused, match="no S6 promotion"):
+        loop_db.approve_promotion(conn, "long_term@one_a_day", "words", now=NOW,
+                                  confirm=lambda pending: asked.append(pending) or True)
+    assert asked == []

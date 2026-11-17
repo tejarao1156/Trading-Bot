@@ -20,6 +20,7 @@ from tests.test_rule_loop_stages import (
     days,
     facts,
     gate,
+    put_row,
     put_sessions,
 )
 
@@ -228,3 +229,15 @@ def test_a_reader_saw_half_a_report_when_the_write_failed(tmp_path, monkeypatch)
     leftovers = [p.name for p in (tmp_path / "rule_loop").iterdir() if p.name.endswith(".tmp")]
     assert leftovers == []                                    # no temp file left behind
     assert (tmp_path / "rule_loop" / "latest.json").read_bytes() == before   # not half of the new
+
+
+def test_the_net_carried_from_before_the_clock_was_shown_as_part_of_the_forward_record(conn):  # noqa: F811
+    rule = facts("watched", status="observed")
+    d = days(5)
+    put_row(conn, rule, d[1], judged=0, exposure=0, lots=0, net=None, carried_net=None,
+            closed_net=None, raw_net=-85.0)
+    gate(conn, [rule], d[1])
+    put_row(conn, rule, d[2], net=-55.0, carried_net=-85.0, raw_net=30.0)
+    row = build(conn, [rule], day=d[2])["rules"][0]
+    assert row["net_total"] == 30.0 and row["carried_net"] == 0.0     # forward record: its own
+    assert row["watched_carried_in_net"] == -85.0                      # the rest is watched record

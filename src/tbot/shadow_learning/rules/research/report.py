@@ -296,6 +296,8 @@ def _rule_row(conn, rule: stage_engine.RuleFacts, kind: str, inputs: ReportInput
         "next_judgement": next_text, "reason_none": reason, "labels": labels,
         "watched_exposure_sessions": len(watched_series),
         "watched_net": _sum_or_none([p.net for p in watched if p.judged and p.net is not None]),
+        "watched_carried_in_net": (None if clock is None else
+                                   stage_engine.pre_clock_carry(conn, rule, clock, tier) or None),
         "wait": inputs.waits.get(rule.rule_id),
     }
     row.update(_composition(conn, rule, tier, points))
@@ -314,11 +316,13 @@ def _composition(conn, rule: stage_engine.RuleFacts, tier: str,
         return {"carried_net": None, "modelled_net": None, "stale_marks": None,
                 "carried_share": None, "modelled_share": None}
     marks = ",".join("?" for _ in days)
-    carried, modelled, stale, raw = conn.execute(
-        f"SELECT COALESCE(SUM(carried_net), 0.0), COALESCE(SUM(modelled_net), 0.0), "
-        f"COALESCE(SUM(stale_marks), 0), COALESCE(SUM(raw_net), 0.0) FROM session_result "
+    modelled, stale, raw = conn.execute(
+        f"SELECT COALESCE(SUM(modelled_net), 0.0), COALESCE(SUM(stale_marks), 0), "
+        f"COALESCE(SUM(raw_net), 0.0) FROM session_result "
         f"WHERE rule_id = ? AND version = ? AND tier = ? AND session_date IN ({marks})",
         (rule.rule_id, rule.version, tier, *days)).fetchone()
+    # the carried net of the COUNTED sessions: what came from before the clock is not in it
+    carried = sum(p.carried_net for p in points if p.judged and p.carried_net is not None)
     net = sum(p.net for p in points if p.judged and p.net is not None)
     denominator = abs(net) if net else None
     return {"carried_net": carried, "modelled_net": modelled, "stale_marks": int(stale),

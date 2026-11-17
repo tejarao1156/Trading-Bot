@@ -179,9 +179,6 @@ def build_parser() -> argparse.ArgumentParser:
     nightly.add_argument("--rerun", default=None, metavar="YYYY-MM-DD",
                          help="run the newest replayed session again from the state it started "
                               "from (the same input writes the same rows)")
-    nightly.add_argument("--s6-resamples", type=int, default=stats.S6_RESAMPLES,
-                         help="bootstrap resamples of an S6 look (default: %(default)s; the "
-                              "registered level; only a test lowers it)")
     approve = commands.add_parser(
         "approve", help="the operator approves an S6 pass: sets approved = 1 on its promotion "
                         "row and stores his words verbatim (refuses without a pass)")
@@ -200,6 +197,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="null series per shape (default: %(default)s; fewer never passes)")
     canary.add_argument("--seed", type=int, default=20261117,
                         help="the registered seed (default: %(default)s)")
+    canary.add_argument("--reason", default=None,
+                        help="why another seed than the registered one (without it another seed "
+                             "is refused; the run is kept and never decides)")
     canary.add_argument("--resamples", type=int, default=stats.S6_RESAMPLES,
                         help="bootstrap resamples of each decision (default: %(default)s, the "
                              "registered level; fewer never passes)")
@@ -440,8 +440,7 @@ def _nightly(out: TextIO, args: argparse.Namespace, env: Mapping[str, str] | Non
                                                                args.env_file, env),
         ledger_path=Path(args.ledger) if args.ledger else data_dir / "tbot.sqlite3",
         float_dollars=args.float_dollars, swap_floor_mb=args.swap_floor_mb,
-        budget_minutes=args.budget_minutes, max_sessions=args.max_sessions, rerun_session=rerun,
-        s6_resamples=args.s6_resamples)
+        budget_minutes=args.budget_minutes, max_sessions=args.max_sessions, rerun_session=rerun)
     kwargs: dict[str, Any] = {}
     if swap_free_mb is not None:
         kwargs["swap_free_mb"] = swap_free_mb
@@ -450,18 +449,32 @@ def _nightly(out: TextIO, args: argparse.Namespace, env: Mapping[str, str] | Non
     return done.exit_code
 
 
-def _approve(out: TextIO, args: argparse.Namespace, now: dt.datetime) -> int:
-    """The operator's approval of an S6 pass. Never run by an agent."""
+def _approve(out: TextIO, args: argparse.Namespace, now: dt.datetime,
+             isatty: Callable[[], bool], ask: Callable[[str], str]) -> int:
+    """The operator's approval of an S6 pass. It needs his terminal and the rule id typed by him: an
+    approval unlocks a paper setting, so it is never one command an agent can run. Never run by an
+    agent."""
     from tbot.shadow_learning.rules.research import loop_db
 
+    if not isatty():
+        _say(out, "REFUSED: approve is the operator's: it needs his terminal. Run this command "
+                  "from a terminal; he types the rule id to confirm")
+        return 1
     path = loop_db.db_path(args.out_dir)
     if not path.exists():
         _say(out, f"REFUSED: no loop database at {path}: nothing has passed S6")
         return 1
+
+    def confirm(pending: Any) -> bool:
+        answer = ask(f"Approve {pending.rule_id} version {pending.version}: set "
+                     f"{pending.paper_setting_key} = {pending.paper_setting_value!r}? "
+                     "Type its rule id to confirm: ")
+        return answer.strip() == pending.rule_id
+
     conn = loop_db.open_db(args.out_dir)
     try:
         done = loop_db.approve_promotion(conn, args.rule_id, args.words, now=now,
-                                         version=args.version)
+                                         version=args.version, confirm=confirm)
     except loop_db.ApprovalRefused as exc:
         _say(out, f"REFUSED: {exc}")
         return 1
@@ -479,19 +492,26 @@ def _canary(out: TextIO, args: argparse.Namespace, now: dt.datetime) -> int:
     """Run the S6 canary and keep its verdict. Slow at full size."""
     from tbot.shadow_learning.rules.research import loop_db, stage_engine
 
+    if args.seed != stage_engine.REGISTERED_CANARY_SEED and not (args.reason or "").strip():
+        _say(out, f"REFUSED: another seed needs --reason: the registered seed is "
+                  f"{stage_engine.REGISTERED_CANARY_SEED}, and only the first complete run at it "
+                  "decides; a run at another seed is kept and never decides")
+        return 1
     result = stats.canary(series_per_shape=args.series, seed=args.seed,
                           resamples=args.resamples)
     conn = loop_db.open_db(args.out_dir)
     try:
-        passed = stage_engine.record_canary(conn, result, now=now, seed=args.seed,
-                                            resamples=args.resamples)
+        standing = stage_engine.record_canary(conn, result, now=now, seed=args.seed,
+                                              resamples=args.resamples, reason=args.reason)
     finally:
         conn.close()
-    _say(out, f"canary: {'PASSED' if passed else 'NOT passed'} "
+    _say(out, f"canary: this run {'passed' if result.passed else 'did NOT pass'} "
               f"(false passes {result.false_passes}, allowance {result.allowance} in "
-              f"{result.series_per_shape} series a shape)",
+              f"{result.series_per_shape} series a shape); the standing verdict is "
+              f"{'PASSED' if standing else 'NOT passed'} (the first complete run at the "
+              f"registered seed decides)",
          *[f"  not complete: {why}" for why in result.incomplete_reasons])
-    return 0 if passed else 1
+    return 0 if standing else 1
 
 
 def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = None,
@@ -524,7 +544,7 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
         if args.command == "nightly":
             return _nightly(out, args, env, now, clock, swap_free_mb)
         if args.command == "approve":
-            return _approve(out, args, now)
+            return _approve(out, args, now, isatty, ask)
         if args.command == "canary":
             return _canary(out, args, now)
 

@@ -484,26 +484,23 @@ class SlotCandidate:
 
 
 def slot_order(candidates: Sequence[SlotCandidate]) -> list[SlotCandidate]:
-    """The order in which free slots are filled (S3, R3b-S16):
+    """The order in which free slots are filled (S3, the plan's order; R3b-S16):
 
     1. the operator's rules, by registration date;
-    2. rules registered as candidates, by registration date;
-    3. watched rules with at least 30 exposure sessions of record since registration, by the S6
+    2. watched rules with at least 30 exposure sessions of record since registration, by the S6
        one-sided p (smallest first), then by registration date;
-    4. every other watched rule, by registration date.
+    3. every other rule, by registration date (a waiting candidate is in this tier).
 
     A rule id breaks a final tie, so the order never depends on how the list arrived.
     """
     def key(c: SlotCandidate) -> tuple:
         if c.origin == "operator":
             group = 0
-        elif c.status_wanted == "candidate":
-            group = 1
         elif c.exposure_sessions >= SAFETY_FROM and c.p is not None:
-            group = 2
+            group = 1
         else:
-            group = 3
-        p = c.p if (group == 2 and c.p is not None) else 0.0
+            group = 2
+        p = c.p if (group == 1 and c.p is not None) else 0.0
         return (group, p, c.registered_at, c.rule_id, c.version)
     return sorted(candidates, key=key)
 

@@ -46,7 +46,7 @@ from tbot.storage.bar_book import BarBook, session_dates
 __all__ = [
     "COVERAGE_FLOOR", "FORBIDDEN_FROM", "FORBIDDEN_TO", "FrozenInput", "FrozenInputError",
     "Observation", "coverage", "freeze_session", "lot_bid_is_fresh", "next_event_date",
-    "refuse_in_forbidden_hours", "settlement_close",
+    "own_day_bars", "refuse_in_forbidden_hours", "settlement_close",
 ]
 
 LATE_BARS_S = 3600.0
@@ -259,6 +259,26 @@ def freeze_session(*, book_root: str | Path, data_dir: str | Path, session: dt.d
                        observations=tuple(observations), tape=tape, book_files=book_files,
                        bar_files=bar_files, counts=counts, digest=digest, notes=tuple(notes),
                        not_point_in_time=tape is wide)
+
+
+def own_day_bars(*, data_dir: str | Path, session: dt.date, symbol: str = "TSLA",
+                 source: str = "webull") -> list:
+    """The session's own regular-session one-minute bars, oldest first, each as the recording last
+    marked it final (at any time). Read only.
+
+    For a day that has no judging-tier snapshot (the recorder's chain failed all day) the bars are
+    all there is to say how volatile the day was; the quartile weights of S6 need every session in
+    the calendar, not only the ones the chain happened to cover (R3c-B6). An unreadable file
+    raises :class:`FrozenInputError` (kind ``unreadable``); a missing file or a day with no final
+    bar is an empty list."""
+    bars = BarBook(data_dir)
+    versions = bars._versions(symbol, source, [session])
+    if bars.write_failures or bars.last_error is not None:
+        raise FrozenInputError(
+            f"the bar file of {session} could not be read ({bars.last_error})", kind="unreadable")
+    tape = BarTape(versions, cutoff=_FAR)
+    return [b for b in tape.one_minute_at(_FAR)
+            if b.ts.astimezone(ET).date() == session and b.is_regular_session]
 
 
 def coverage(times: Sequence[dt.datetime], session: dt.date, *, gap_s: float) -> float:

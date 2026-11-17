@@ -2,15 +2,23 @@
 R3b-S3, R3b-S12 as they touch this module).
 
 ``python scripts/rule_loop.py nightly`` replays every active registered rule and control on each
-completed session that has not been replayed, in date order (the exchange calendar, never a list),
+final session that has not been replayed, in date order (the exchange calendar, never a list),
 carrying open lots from night to night; writes the results, the lots, the exit value record and
 the stage verdicts to ``rule_loop.sqlite3``; and writes the report file. It trades nothing.
 
 **Where it may run.** It starts only from 16:20 to 05:30 Eastern, never from 05:45 to 06:15 (the
 book files are compacted at the 06:00 restart), and stops BETWEEN steps when 09:00 Eastern passes,
 when the 05:45 window is reached, when its 45-minute budget is spent, or when free swap falls under
-1 GB (plan P23). After midnight the session to replay is the one ``research_daily.input_dates``
-names, not the calendar date of the clock. A refused start writes nothing.
+1 GB (plan P23). A refused start writes nothing.
+
+**One day of lag.** A session is replayed from the evening of the NEXT day. The bot's recorder
+writes a session's last snapshots, and the whole book of a thin day, only at its next 06:00
+restart, stamped before the session's cutoff; a freeze taken at 16:25 on the day itself misses them
+and a re-run would then read a different book. So :func:`latest_completed_session` returns the newest
+session D with the clock at or past 06:15 Eastern of the calendar day after D (the restart window's
+end), and no session row is written for a day that is not final. This replaces the earlier plan text
+("after midnight use ``research_daily.input_dates``"), which named a session the recorder had not
+finished.
 
 **The switch.** ``rule_loop_enabled`` is read from the configuration resolved the way the bot
 resolves it (defaults, the ``TBOT_*`` values, the cached settings rows, the profile clamp). A
@@ -21,8 +29,11 @@ and the live ledger ONLY through a backup copy (``research_daily.snapshot_ledger
 own folder. It writes only ``<out_dir>/rule_loop.sqlite3`` (and the sqlite journal beside it),
 ``<out_dir>/rule_loop/`` and ``<out_dir>/rules/`` (the registry's ``retired`` lines). It opens no
 socket, calls no model, places no order and writes no setting. A re-run of a session on the same
-frozen input writes the same rows: every instant is derived from the session (never the wall
-clock) and each session is one transaction.
+frozen input writes the same rows: the instants in the rows come from the session (its frozen-input
+cutoff) and from the registry log's registration stamps, which were fixed when a rule was
+registered; none is read from the clock at run time except the ``run`` row's start and finish
+stamps, the only wall-clock values, which a re-run comparison leaves out. Each session is one
+transaction.
 
 **Judged and degraded sessions** (T3.1, R2c-B4, R3b-S12). A degraded session adds nothing to a
 rule's clock and drops no P&L: the change across it is carried into the next judged session's net,
@@ -53,7 +64,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from tbot.compute.timeto import market_date
 from tbot.market_calendar import ET, is_trading_day, session_for
 from tbot.research import research_daily
 from tbot.shadow_learning.rules import frozen as fz
@@ -72,8 +82,8 @@ from tbot.shadow_learning.rules.research import (
 
 __all__ = [
     "DEADLINE", "START_FROM", "START_UNTIL", "NightlyConfig", "NightlyResult", "SwitchReading",
-    "active_at", "free_swap_mb", "latest_completed_session", "read_switch", "refuse_start",
-    "run_nightly", "stop_reason",
+    "active_at", "coverage_minutes", "free_swap_mb", "latest_completed_session", "read_switch",
+    "refuse_start", "run_nightly", "session_minutes", "stop_reason",
 ]
 
 START_FROM = dt.time(16, 20)
@@ -221,15 +231,38 @@ def _resolved_values(cfg: NightlyConfig) -> tuple[Mapping[str, Any], list[str]]:
 
 
 # --------------------------------------------------------------------------- the calendar
+FINAL_AFTER = inputs.FORBIDDEN_TO
+"""A session is final from this Eastern time of the calendar day after it: the end of the bot's
+06:00 restart window, when the recorder has written the session's last snapshots."""
+
+
 def latest_completed_session(now: dt.datetime) -> dt.date:
-    """The newest session whose frozen input is complete at ``now`` (its close plus five minutes
-    has passed). After midnight, and on a day with no session, it is the one
-    ``research_daily.input_dates`` names."""
-    today = market_date(now)
-    when = session_for(today)
-    if when is not None and now >= when.close + inputs.CUTOFF_AFTER_CLOSE:
-        return today
-    return research_daily.input_dates(now)[0]
+    """The newest trading session that is FINAL at ``now``: ``now`` is at or past 06:15 Eastern of
+    the calendar day after it. The recorder writes a session's last fewer-than-30 snapshots, and a
+    thin day's whole book, only at that restart, so a freeze before it misses them."""
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    day = now.astimezone(ET).date()
+    for _ in range(14):
+        if is_trading_day(day):
+            ready = dt.datetime.combine(day + dt.timedelta(days=1), FINAL_AFTER, tzinfo=ET)
+            if now >= ready:
+                return day
+        day -= dt.timedelta(days=1)
+    raise ValueError(f"no final session in the 14 days before {now}")
+
+
+def session_minutes(day: dt.date) -> int:
+    """The length of the session in minutes (390, or 210 on a 13:00 close)."""
+    when = session_for(day)
+    if when is None:
+        raise ValueError(f"{day} is not a trading session")
+    return round((when.close - when.open).total_seconds() / 60.0)
+
+
+def coverage_minutes(day: dt.date, share: float) -> int:
+    """Covered minutes: the share of the session's OWN length."""
+    return round(share * session_minutes(day))
 
 
 def _trading_days(start: dt.date, end: dt.date) -> list[dt.date]:
@@ -314,15 +347,15 @@ def _facts(item: Registered, plan: interpret.Plan | None) -> stage_engine.RuleFa
 
 
 # ----------------------------------------------------------------------------- the session
-def _realised_volatility(closes: Sequence[float]) -> float | None:
-    """The standard deviation of one-minute log returns, scaled to a session (390 minutes);
+def _realised_volatility(closes: Sequence[float], minutes: int = 390) -> float | None:
+    """The standard deviation of one-minute log returns, scaled to a session of ``minutes``;
     ``None`` under 30 bars."""
     if len(closes) < 30:
         return None
     returns = [math.log(b / a) for a, b in itertools.pairwise(closes) if a > 0.0 and b > 0.0]
     if len(returns) < 29:
         return None
-    return statistics.pstdev(returns) * math.sqrt(390.0)
+    return statistics.pstdev(returns) * math.sqrt(float(minutes))
 
 
 def _session_bars(frozen: inputs.FrozenInput) -> list:
@@ -468,6 +501,7 @@ def _run_locked(cfg: NightlyConfig, *, now: dt.datetime, clock: Callable[[], dt.
             return
         last_ok: dict[str, Any] | None = None
         stopped: str | None = None
+        failed: dict[str, Any] | None = None
         for index, day in enumerate(sessions):
             if index > 0:
                 why = stop_reason(clock(), started=now, budget_minutes=cfg.budget_minutes,
@@ -482,19 +516,25 @@ def _run_locked(cfg: NightlyConfig, *, now: dt.datetime, clock: Callable[[], dt.
                 _record_failure(conn, day, str(exc), now)
                 result.say(f"FAILED {day}: {exc}")
                 result.exit_code = EXIT_FAILED
-                last_ok = _failed_report_inputs(day, str(exc))
+                failed = _failed_report_inputs(day, str(exc))
                 break
             result.sessions.append(day)
-        remaining = len(sessions) - len(result.sessions) - (
-            1 if result.exit_code == EXIT_FAILED else 0)
+            # one report for each processed session, written as its transaction ends, so the file
+            # of a night's earlier sessions says what the database said then
+            _write_report(conn, cfg, registry, last_ok, now=clock(), spend=spend,
+                          extra_notes=spend_notes, result=result)
+        remaining = len(sessions) - len(result.sessions) - (1 if failed is not None else 0)
         if stopped is not None:
             result.say(f"STOPPED before {sessions[len(result.sessions)]}: {stopped}; "
                        f"{remaining} session(s) remain for the next night")
             result.exit_code = max(result.exit_code, EXIT_REFUSED)
-        if last_ok is not None:
-            _write_report(conn, cfg, registry, last_ok, now=now, spend=spend,
-                          extra_notes=[*spend_notes, *( [f"stopped early: {stopped}"] if stopped
-                                                        else [])], result=result)
+            if last_ok is not None:
+                _write_report(conn, cfg, registry, last_ok, now=clock(), spend=spend,
+                              extra_notes=[*spend_notes, f"stopped early: {stopped}"],
+                              result=result)
+        if failed is not None:
+            _write_report(conn, cfg, registry, failed, now=clock(), spend=spend,
+                          extra_notes=spend_notes, result=result)
     finally:
         conn.close()
 
@@ -612,7 +652,14 @@ def _process_session(conn, cfg: NightlyConfig, registry: Sequence[Registered], d
     except inputs.FrozenInputError as exc:
         if exc.kind not in ("no_snapshot", "no_bars"):
             raise
-        _store_skipped(conn, day, tier, str(exc), exc.kind)
+        vol = close = None
+        if exc.kind == "no_snapshot":
+            # no chain, but the session's own bars say how volatile it was: it stays in the
+            # volatility calendar, or the quartile weights lean to the calm days the chain covered
+            closes_ = [b.close for b in inputs.own_day_bars(data_dir=cfg.data_dir, session=day)]
+            vol = _realised_volatility(closes_, session_minutes(day))
+            close = closes_[-1] if vol is not None else None
+        _store_skipped(conn, day, tier, str(exc), exc.kind, vol=vol, close=close)
         result.say(f"{day}: SKIPPED, not recorded ({exc.kind}): {exc}")
         return {"session": day, "run_id": None, "run_complete": False, "waits": {},
                 "not_replayable": {}, "coverage": {
@@ -653,7 +700,10 @@ def _process_session(conn, cfg: NightlyConfig, registry: Sequence[Registered], d
         # every rule is retired or cannot be replayed, and none holds a lot: nothing to replay, and
         # the session is still processed, so the nightly does not stall on it
         why = "no rule was active in this session (all retired or not replayable)"
-        _store_skipped(conn, day, tier, why, "no_rules")
+        closes_ = [b.close for b in _session_bars(frozen)]
+        vol = _realised_volatility(closes_, session_minutes(day))
+        _store_skipped(conn, day, tier, why, "no_rules", vol=vol,
+                       close=closes_[-1] if vol is not None else None)
         result.say(f"{day}: SKIPPED, {why}")
         return {"session": day, "run_id": None, "run_complete": False, "waits": {},
                 "not_replayable": not_replayable, "coverage": {
@@ -710,7 +760,7 @@ def _process_session(conn, cfg: NightlyConfig, registry: Sequence[Registered], d
             "reason": "; ".join(res.degraded_reasons) or None,
             "frozen_input_hash": frozen.digest,
             "not_point_in_time": 1 if frozen.not_point_in_time else 0,
-            "realised_vol": _realised_volatility(closes),
+            "realised_vol": _realised_volatility(closes, session_minutes(day)),
             "close_price": closes[-1] if closes else None,
             "notes_json": json.dumps({"cutoff_utc": loop_db.utc_iso(cutoff),
                                       "counts": frozen.counts, "notes": list(frozen.notes),
@@ -751,7 +801,7 @@ def _process_session(conn, cfg: NightlyConfig, registry: Sequence[Registered], d
     return {
         "session": day, "run_id": run_id, "run_complete": True, "waits": events.waits,
         "not_replayable": not_replayable,
-        "coverage": {"tier": tier, "minutes": round(res.coverage * 390.0),
+        "coverage": {"tier": tier, "minutes": coverage_minutes(day, res.coverage),
                      "share": res.coverage, "judged": res.judged,
                      "reason": ("; ".join(res.degraded_reasons) if res.degraded_reasons
                                 else f"coverage {res.coverage:.0%} meets the "
@@ -761,13 +811,18 @@ def _process_session(conn, cfg: NightlyConfig, registry: Sequence[Registered], d
     }
 
 
-def _store_skipped(conn, day: dt.date, tier: str, why: str, kind: str) -> None:
+def _store_skipped(conn, day: dt.date, tier: str, why: str, kind: str, *,
+                   vol: float | None = None, close: float | None = None) -> None:
     with loop_db.transaction(conn):
         loop_db.insert_rows(conn, "session", [{
             "session_date": day.isoformat(), "tier": tier, "recorded": 0, "judged": 0,
             "coverage": 0.0 if kind == "no_snapshot" else None, "reason": why,
-            "frozen_input_hash": None, "not_point_in_time": 0, "realised_vol": None,
-            "close_price": None, "notes_json": json.dumps({"kind": kind})}])
+            "frozen_input_hash": None, "not_point_in_time": 0, "realised_vol": vol,
+            "close_price": close, "notes_json": json.dumps({"kind": kind})}])
+        if close is not None:
+            loop_db.insert_rows(conn, "daily_close", [{
+                "session_date": day.isoformat(), "close_price": close,
+                "source": "webull one-minute bars, last regular bar (no chain this day)"}])
 
 
 def _write_report(conn, cfg: NightlyConfig, registry: Sequence[Registered], info: dict[str, Any],

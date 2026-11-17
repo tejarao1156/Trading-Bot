@@ -24,6 +24,7 @@ from tests._rule_replay_support import (
     SEED_DIR,
     make_frozen,
     make_rule,
+    minute_bars,
     path_bars,
     rising_open,
 )
@@ -31,7 +32,9 @@ from tests.test_rule_replay_session import D1, D2, EVERY, World, _ramp
 
 D3 = dt.date(2026, 11, 17)
 REGISTERED = dt.datetime(2026, 11, 12, 20, 0, tzinfo=ET)
-NOW = dt.datetime(2026, 11, 17, 17, 30, tzinfo=ET)
+NOW = dt.datetime(2026, 11, 18, 17, 30, tzinfo=ET)
+"""The evening AFTER the last session (17 Nov): a session is replayed from the evening of the next
+day, when the bot has written its last minutes (the 06:00 restart)."""
 SWITCH = {"rule_loop_enabled": True, "databento_budget_usd": 100.0}
 
 
@@ -437,7 +440,7 @@ def _clock(*instants):
 
 def test_the_nightly_went_on_after_nine_in_the_morning(tmp_path):
     site = Site(tmp_path, _tiny_world(tmp_path))
-    late = dt.datetime(2026, 11, 18, 9, 1, tzinfo=ET)
+    late = dt.datetime(2026, 11, 19, 9, 1, tzinfo=ET)
     result = site.run(clock=_clock(NOW, late))
     assert result.exit_code == 1 and result.sessions == [D1]
     assert any("STOPPED before 2026-11-16" in x and "09:00" in x for x in result.lines)
@@ -450,9 +453,9 @@ def test_the_nightly_went_on_after_nine_in_the_morning(tmp_path):
 
 def test_the_nightly_took_up_the_next_nights_work_from_where_it_stopped(tmp_path):
     site = Site(tmp_path, _tiny_world(tmp_path))
-    first = site.run(clock=_clock(NOW, dt.datetime(2026, 11, 18, 9, 1, tzinfo=ET)))
+    first = site.run(clock=_clock(NOW, dt.datetime(2026, 11, 19, 9, 1, tzinfo=ET)))
     assert first.sessions == [D1]
-    second = site.run(now=dt.datetime(2026, 11, 17, 18, 0, tzinfo=ET))
+    second = site.run(now=dt.datetime(2026, 11, 18, 18, 0, tzinfo=ET))
     assert second.exit_code == 0 and second.sessions == [D2, D3]
 
 
@@ -518,7 +521,7 @@ def test_an_unreadable_book_file_was_skipped_like_an_unrecorded_day(tmp_path):
     assert report["session_date"] == D2.isoformat() and report["run_complete"] is False
     assert any("FAILED" in note for note in report["notes"])
     # the next night starts from the failed session, not past it
-    again = site.run(now=dt.datetime(2026, 11, 17, 18, 0, tzinfo=ET))
+    again = site.run(now=dt.datetime(2026, 11, 18, 18, 0, tzinfo=ET))
     assert again.sessions == [D2, D3]
 
 
@@ -527,7 +530,7 @@ def test_a_lot_opened_in_a_degraded_session_was_counted(tmp_path):
     world.path(D2, rising_open() + [rising_open()[-1]] * 330)
     world.book(D2, range(1, 80, 3))                           # 79 of 390 minutes: degraded
     site = Site(tmp_path, world, seeds=("long_term@one_a_day",))
-    result = site.run(now=dt.datetime(2026, 11, 16, 17, 30, tzinfo=ET))
+    result = site.run(now=dt.datetime(2026, 11, 17, 17, 30, tzinfo=ET))
     assert result.exit_code == 0 and result.sessions == [D1, D2], result.lines   # D1: no book
     db = site.db()
     assert db.execute("SELECT judged, exposure, lots, net, reason_none FROM session_result"
@@ -605,7 +608,7 @@ def test_a_retired_rules_open_lot_was_dropped_or_left_unmanaged(tmp_path):
     world.book(D2, range(1, 80, 3))
     world.book(D3, range(1, 80, 3))
     site = Site(tmp_path, world, seeds=("long_term@one_a_day",))
-    first = site.run(now=dt.datetime(2026, 11, 16, 17, 30, tzinfo=ET))
+    first = site.run(now=dt.datetime(2026, 11, 17, 17, 30, tzinfo=ET))
     assert first.sessions == [D1, D2], first.lines
     db = site.db()
     assert db.execute("SELECT COUNT(*) FROM lot WHERE session_date=? AND status='open'",
@@ -614,7 +617,7 @@ def test_a_retired_rules_open_lot_was_dropped_or_left_unmanaged(tmp_path):
     db.execute("INSERT INTO stage(rule_id, version, rule_hash, stage, entered_at, reason) "
                "VALUES ('long_term@one_a_day', 1, 'h', 'RETIRED', ?, 'S5 test')", (cutoff,))
     db.commit()
-    second = site.run(now=dt.datetime(2026, 11, 17, 17, 30, tzinfo=ET))
+    second = site.run(now=dt.datetime(2026, 11, 18, 17, 30, tzinfo=ET))
     assert second.exit_code == 0 and second.sessions == [D3], second.lines
     rows = site.db().execute("SELECT session_date, lot_no, status FROM lot WHERE session_date=?",
                              (D3.isoformat(),)).fetchall()
@@ -635,3 +638,72 @@ def test_a_report_for_a_session_nobody_recorded_claimed_a_complete_run(tmp_path)
     assert body["coverage"]["reason"].startswith("not recorded:")
     assert body["coverage"]["share"] == 0.0 and body["coverage"]["judged"] is False
     assert any("was not recorded and was skipped" in note for note in body["notes"])
+
+
+# ----------------------------------------------- one day of lag, a volatility for every session
+def test_the_nightly_froze_a_session_before_the_bot_wrote_its_last_minutes(tmp_path):
+    site = Site(tmp_path, _tiny_world(tmp_path))
+    result = site.run(now=dt.datetime(2026, 11, 17, 17, 30, tzinfo=ET))    # evening of D3 itself
+    assert result.exit_code == 0 and result.sessions == [D1, D2], result.lines
+    db = site.db()
+    assert db.execute("SELECT COUNT(*) FROM session WHERE session_date=?", (D3.isoformat(),)
+                      ).fetchone() == (0,)                   # no row for a day that is not final
+    assert db.execute("SELECT COUNT(*) FROM run WHERE session_date=?", (D3.isoformat(),)
+                      ).fetchone() == (0,)
+    assert not (site.out / "rule_loop" / f"{D3.isoformat()}.json").exists()
+    next_evening = site.run(now=dt.datetime(2026, 11, 18, 17, 30, tzinfo=ET))
+    assert next_evening.sessions == [D3]                     # replayed once the day after is over
+
+
+def test_a_session_with_no_chain_was_left_out_of_the_volatility_calendar(tmp_path):
+    world = _tiny_world(tmp_path, d2=None)
+    world.bars[D2] = minute_bars(D2, seed=3)                  # a real day of bars, no option book
+    site = Site(tmp_path, world)
+    result = site.run()
+    assert result.exit_code == 0 and result.sessions == [D1, D2, D3], result.lines
+    db = site.db()
+    recorded, vol, close = db.execute(
+        "SELECT recorded, realised_vol, close_price FROM session WHERE session_date=?",
+        (D2.isoformat(),)).fetchone()
+    assert recorded == 0 and vol is not None and vol > 0.0 and close is not None
+    assert db.execute("SELECT close_price FROM daily_close WHERE session_date=?",
+                      (D2.isoformat(),)).fetchone() == (close,)
+    from tbot.shadow_learning.rules.research import stage_engine
+    early = dt.datetime(2026, 11, 1, tzinfo=dt.UTC)
+    calendar = stage_engine.volatility_calendar(db, early)
+    assert D2 in [c.session for c in calendar]               # the day with no chain is in it
+
+
+def test_a_session_with_too_few_bars_was_given_a_volatility(tmp_path):
+    world = _tiny_world(tmp_path, d2=None)
+    world.bars[D2] = minute_bars(D2, seed=3, n=20)            # 20 bars: not enough to read
+    site = Site(tmp_path, world)
+    site.run()
+    db = site.db()
+    assert db.execute("SELECT realised_vol, close_price FROM session WHERE session_date=?",
+                      (D2.isoformat(),)).fetchone() == (None, None)
+    assert db.execute("SELECT COUNT(*) FROM daily_close WHERE session_date=?",
+                      (D2.isoformat(),)).fetchone() == (0,)
+
+
+def test_the_nightly_wrote_a_report_for_the_last_session_only(night):
+    out = night["site"].out / "rule_loop"
+    for day in (D1, D2, D3):
+        body = json.loads((out / f"{day.isoformat()}.json").read_text())
+        assert body["session_date"] == day.isoformat()
+    first = json.loads((out / f"{D1.isoformat()}.json").read_text())
+    last = json.loads((out / f"{D3.isoformat()}.json").read_text())
+    assert first["run_id"].startswith(D1.isoformat()) and last["run_id"].startswith(
+        D3.isoformat())
+    mine_1 = next(r for r in first["rules"] if r["rule_id"] == "long_term@one_a_day")
+    mine_3 = next(r for r in last["rules"] if r["rule_id"] == "long_term@one_a_day")
+    assert mine_1["exposure_sessions"] == 1 and mine_3["exposure_sessions"] == 2
+    assert json.loads((out / "latest.json").read_text()) == last
+
+
+def test_coverage_minutes_assumed_a_390_minute_session():
+    assert n.session_minutes(dt.date(2026, 11, 17)) == 390
+    assert n.session_minutes(dt.date(2026, 11, 27)) == 210            # the 13:00 close
+    assert n.coverage_minutes(dt.date(2026, 11, 27), 1.0) == 210
+    assert n.coverage_minutes(dt.date(2026, 11, 27), 0.5) == 105
+    assert n.coverage_minutes(dt.date(2026, 11, 17), 0.8) == 312

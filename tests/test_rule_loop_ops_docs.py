@@ -59,3 +59,8 @@ def test_the_readme_lacked_the_two_install_commands_and_the_limits():
     for needle in ("16:20", "05:30", "05:45", "09:00", "45 minutes", "1 GB", "rule_loop_enabled",
                    "approve", "canary", "bootout"):
         assert needle in text, needle
+
+
+def test_the_readme_and_the_template_promised_a_replay_the_same_evening():
+    assert "one day of lag" in (OPS / "README.md").read_text()
+    assert "one day of lag" in TEMPLATE.read_text()

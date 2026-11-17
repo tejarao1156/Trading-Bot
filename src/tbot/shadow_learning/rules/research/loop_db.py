@@ -20,7 +20,8 @@ the results, the lots, the stage and judgement rows) in :func:`transaction`, and
 ``completed_at`` and ``status = 'complete'`` in the same transaction as its last rows.
 A run that dies leaves nothing.
 
-**The tables beyond the contract** (``session``, ``exit_value``, ``exit_watch``, ``daily_close``)
+**The tables beyond the contract** (``session``, ``slot``, ``exit_value``, ``exit_watch``,
+``daily_close``)
 are the loop's own. The contract tables carry extra columns after the contract's own; a reader
 that names its columns is not affected.
 
@@ -32,7 +33,7 @@ import contextlib
 import datetime as dt
 import json
 import sqlite3
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -161,6 +162,15 @@ CREATE TABLE IF NOT EXISTS promotion (
     approved_words           TEXT,
     approved_at              TEXT,
     PRIMARY KEY (rule_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS slot (
+    slot_no    INTEGER NOT NULL,
+    rule_id    TEXT NOT NULL,
+    version    INTEGER NOT NULL,
+    entered_at TEXT NOT NULL,
+    left_at    TEXT,
+    PRIMARY KEY (slot_no, entered_at)
 );
 
 CREATE TABLE IF NOT EXISTS exit_value (
@@ -297,13 +307,18 @@ class Approved:
 
 
 def approve_promotion(conn: sqlite3.Connection, rule_id: str, words: str, *, now: dt.datetime,
-                      version: int | None = None) -> Approved:
+                      version: int | None = None,
+                      confirm: Callable[[Approved], bool] | None = None) -> Approved:
     """Set ``approved = 1`` on an existing S6 promotion row, storing ``words`` verbatim.
 
     Refuses, with the reason, when: there is no promotion row (the rule never passed S6 with a
     paper setting); the words are empty; the rule has several versions with an unapproved row and
     none was named; the row is already approved (the first words are never overwritten); or the run
     that produced the pass did not complete. The operator runs this; no agent does.
+
+    ``confirm`` is called with what would be approved, after every refusal above has been checked
+    and before anything is written; the command line uses it to make the operator type the rule id
+    at his terminal. A ``False`` answer refuses ("not confirmed") and writes nothing.
     """
     stamp = utc_iso(now)
     if not words.strip():
@@ -337,10 +352,14 @@ def approve_promotion(conn: sqlite3.Connection, rule_id: str, words: str, *, now
             f"the run that produced the pass ({run_id}) is "
             f"{'missing' if run is None else repr(run[0])}, not complete: its rows cannot be "
             "trusted. Nothing was changed")
+    result = Approved(rule_id=rule_id, version=ver, paper_setting_key=key,
+                      paper_setting_value=json.loads(value_json), s6_passed_at=passed_at,
+                      run_id=run_id)
+    if confirm is not None and not confirm(result):
+        raise ApprovalRefused(f"not confirmed: {rule_id} version {ver} was not approved and "
+                              "nothing was changed")
     with transaction(conn):
         conn.execute("UPDATE promotion SET approved = 1, approved_words = ?, approved_at = ? "
                      "WHERE rule_id = ? AND version = ? AND approved = 0",
                      (words, stamp, rule_id, ver))
-    return Approved(rule_id=rule_id, version=ver, paper_setting_key=key,
-                    paper_setting_value=json.loads(value_json), s6_passed_at=passed_at,
-                    run_id=run_id)
+    return result
