@@ -61,14 +61,27 @@ def minute_bars(day: dt.date, *, seed: int, start: float = 380.0, drift: float =
 
 
 def write_bars(data_dir: Path, bars_by_day: dict[dt.date, Sequence[Bar]], *,
-               source: str = SOURCE, symbol: str = "TSLA", lag_s: float = FINAL_LAG_S) -> BarBook:
-    """Record each bar as the bot does: a version, then a final line ``lag_s`` after its close."""
+               source: str = SOURCE, symbol: str = "TSLA", lag_s: float = FINAL_LAG_S,
+               seen_early_s: float = 0.0) -> BarBook:
+    """Record each bar as the bot does: a version, then a final line ``lag_s`` after its close.
+
+    ``seen_early_s`` puts the version's first sight that many seconds BEFORE its final line (the
+    bot saw the closed bar on one cycle and confirmed it final on a later one). The recorder
+    writes closed bars only, so the first sight cannot precede the end of the bar's minute:
+    ``seen_early_s`` may not exceed ``lag_s``. At the default 0 the two instants are one, as most
+    of the live recording's bars are; a test of the final gate needs them apart, because with
+    ``first_seen == final_at`` a reader that gated on first sight instead of on the final line
+    could not be told apart (G7 review B6)."""
+    if seen_early_s > lag_s:
+        raise ValueError("a bar is recorded only once its minute has ended: "
+                         f"seen_early_s {seen_early_s} may not exceed lag_s {lag_s}")
     book = BarBook(data_dir)
     for bars in bars_by_day.values():
         for bar in bars:
             seen = bar.ts + dt.timedelta(minutes=1, seconds=lag_s)
+            first = seen - dt.timedelta(seconds=seen_early_s)
             book.record_versions(symbol=symbol, source=source, endpoint="api.webull.com",
-                                 delay_minutes=0.0, bars=[bar], first_seen=seen, at=seen)
+                                 delay_minutes=0.0, bars=[bar], first_seen=first, at=first)
             book.record_final(symbol=symbol, source=source, endpoint="api.webull.com",
                               delay_minutes=0.0, bar=bar, final_at=seen, confirmed_by=seen)
     assert book.write_failures == 0, book.last_error

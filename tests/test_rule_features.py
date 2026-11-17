@@ -52,7 +52,8 @@ class Recorded(NamedTuple):
 def recorded(tmp_path_factory):
     data = tmp_path_factory.mktemp("bars")
     by_day = {d: minute_bars(d, seed=i + 1) for i, d in enumerate(SESSIONS)}
-    return Recorded(by_day=by_day, book=write_bars(data, by_day))
+    # each bar first seen 20 s BEFORE it was final, so a reader gating on first sight differs
+    return Recorded(by_day=by_day, book=write_bars(data, by_day, seen_early_s=20.0))
 
 
 def _load(book: BarBook, as_of: dt.datetime) -> features.BarTape:
@@ -70,6 +71,9 @@ def test_the_bar_tape_showed_a_bar_before_it_was_final(recorded):
     tape = _load(book, OPEN + dt.timedelta(hours=7))
     bar = by_day[DAY][30]
     final_at = bar.ts + dt.timedelta(minutes=1, seconds=FINAL_LAG_S)
+    first_seen = final_at - dt.timedelta(seconds=20.0)
+    # first seen 20 s earlier, and still not served until its final line
+    assert bar.ts not in {b.ts for b in tape.one_minute_at(first_seen)}
     assert bar.ts not in {b.ts for b in tape.one_minute_at(final_at - dt.timedelta(seconds=1))}
     assert bar.ts in {b.ts for b in tape.one_minute_at(final_at)}
 
