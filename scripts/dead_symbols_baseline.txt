@@ -212,6 +212,7 @@ tbot.research.intraday_exit_replay:ReplayTrade.to_trade_result  # REST3-25 round
 tbot.research.intraday_exit_replay:SessionCalm
 tbot.research.intraday_exit_replay:SessionReplay
 tbot.research.intraday_exit_replay:load_underlying_closes
+tbot.research.intraday_exit_replay:long_term_decide_fn  # pending LEARNING-LOOP: T1.4 part B's own-book session loop (tbot.shadow_learning.rules.research) will call it to run long_term's exit on a carried lot; replay code the bot never imports
 tbot.research.intraday_exit_replay:margin_arithmetic
 tbot.research.intraday_exit_replay:measure_break_even_floor
 tbot.research.intraday_exit_replay:measure_session_calm
