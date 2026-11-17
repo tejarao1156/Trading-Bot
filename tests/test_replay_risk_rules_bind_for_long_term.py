@@ -19,6 +19,7 @@ import datetime as dt
 
 import pytest
 
+from tbot.config import DEFAULTS
 from tbot.research.intraday_exit_replay import (
     ReplayConfig,
     _intent,
@@ -39,12 +40,20 @@ LONG_TERM = {"strategy": "long_term"}
 
 
 def _cfg(**live) -> ReplayConfig:
-    return ReplayConfig.from_live_config({
-        "capital": 5000.0, "max_cost_per_contract": 250.0,
+    """The shipped defaults plus the dials a test names, never the host's settings."""
+    config = {
+        **DEFAULTS, "capital": 5000.0, "max_cost_per_contract": 250.0,
         "max_position_fraction": 0.40, "daily_trading_budget": 1500.0,
         "max_trades_per_day": 15, "long_term_max_fires_per_day": 2,
         "long_term_capital_dollars": 2000.0,
-        "long_term_max_cost_per_contract": 1000.0, **live})
+        "long_term_max_cost_per_contract": 1000.0, **live}
+    return ReplayConfig(
+        max_cost_per_contract=float(config["max_cost_per_contract"]),
+        min_premium=float(config["min_premium"]),
+        max_spread_fraction=float(config["max_spread_fraction"]),
+        min_open_interest=int(config["min_open_interest"]),
+        max_concurrent_positions=int(config["max_concurrent_positions"]),
+        max_dte=int(config.get("max_dte", 45)), profile="test", live=config)
 
 
 def _quote(ask: float, occ: str = LONG_OCC):
@@ -149,3 +158,18 @@ def test_the_old_call_shapes_give_the_old_intent_and_the_old_account_state():
     assert state.long_term_trades_today == 0
     assert state.long_term_open_cost == 0.0
     assert state.held_cost_by_occ is None
+
+
+def test_the_replay_account_state_kept_the_callers_own_mapping_of_held_costs():
+    """A mapping the caller goes on editing must not move a state already built.
+
+    The loop that carries lots keeps one dict of held cost and updates it as lots
+    fill; a state that shared it would read a later candidate's cost.
+    """
+    cfg = _cfg()
+    book = _ReplayBook.opened(cfg)
+    held = {LONG_OCC: 200.0}
+    state = book.account_state(NOW, {}, held_cost_by_occ=held)
+    held[LONG_OCC] = 999.0
+    held["TSLA261009P00300000"] = 50.0
+    assert state.held_cost_by_occ == {LONG_OCC: 200.0}

@@ -128,21 +128,32 @@ def test_an_absent_recorder_column_stays_none_and_is_never_read_as_zero(tmp_path
 
 
 def test_a_file_written_before_the_columns_existed_reads_them_back_as_none(tmp_path):
-    """151 of the 157 files on disk predate several of these columns.
+    """A file with none of the nine new columns reads each of them back as NULL.
 
     ``pq.read_table(path, schema=SCHEMA)`` fills a column the file lacks with
     NULL, so no migration is needed and nothing is read as zero.
     """
+    nine = ("open_interest", "open_interest_known", "iv", "iv_known", "gamma",
+            "vega", "vega_known", "quoted_at", "publisher_stamped")
+    old = pa.schema([f for f in SCHEMA if f.name not in nine])
+    quote = _quote_of(tmp_path, [_row()], schema=old)
+    for name in nine:
+        assert getattr(quote, name) is None, name
+    assert quote.delta == 0.41                 # a column the old file did carry
+
+
+def test_a_thirty_nine_column_file_reads_the_newer_recorder_columns_as_none(tmp_path):
+    """151 of the 157 files on disk predate ``quoted_at`` and ``iv_known``."""
     old = pa.schema([f for f in SCHEMA
                      if f.name not in ("quoted_at", "quote_age_s", "field_sources",
                                        "iv_known", "greeks_solved_at")])
     quote = _quote_of(tmp_path, [_row()], schema=old)
     assert quote.iv_known is None and quote.quoted_at is None
-    assert quote.open_interest == 2500.0       # a column the old file did carry
+    assert quote.open_interest == 2500.0       # a column that file did carry
 
 
-def test_book_quote_still_builds_from_the_old_positional_fields():
-    """Every construction written before the new fields keeps working."""
+def test_book_quote_still_builds_from_the_old_keyword_fields():
+    """Every keyword construction written before the new fields keeps working."""
     quote = BookQuote(occ_symbol=OCC, snapshot_key="k", taken_at=OPEN,
                       source="nasdaq_chain", expiry=EXPIRY, right="C",
                       strike=375.0, bid=1.0, ask=1.02, bid_size=None,

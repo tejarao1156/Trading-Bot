@@ -23,8 +23,7 @@ import pytest
 
 import tbot.research.intraday_exit_replay as replay_mod
 import tbot.risk.exits as live_exits
-from tbot.config import load_config
-from tbot.paper_trading.compute.long_term import profile_from_config
+from tbot.paper_trading.compute.long_term import LongTermProfile, profile_from_config
 from tbot.risk import loser_cut
 from tbot.risk.exit_arms import giveback_step
 from tbot.risk.exits import ExitRules, MacdRsiExitVerdict
@@ -41,6 +40,13 @@ OCC = "TSLA260925C00380000"
 EXPIRY = dt.date(2026, 9, 25)
 FAR_EXPIRY = dt.date(2026, 11, 20)
 LONG_OCC = "TSLA261120C00400000"
+
+LT_CONFIG = {
+    "long_term_take_profit_fraction": 0.15, "long_term_stop_fraction": 0.20,
+    "long_term_max_hold_days": 45, "long_term_event_flatten_lead_days": 3,
+}
+"""The long_term dials the tests assume, written out. Reading the host's own
+settings instead would let a ``TBOT_*`` override there move a test."""
 
 
 def _at(minutes: float) -> dt.datetime:
@@ -204,9 +210,8 @@ def test_a_loser_cut_was_withheld_across_a_gap_over_300_seconds():
 
 # ------------------------------------------------------------ long_term's own exit
 def _long_term_ladder(entry: float, **adapter) -> tuple[replay_mod.ExitLadder, object]:
-    config = load_config()
-    profile = profile_from_config(config)
-    fn = replay_mod.long_term_decide_fn(config=config, **adapter)
+    profile = profile_from_config(LT_CONFIG)
+    fn = replay_mod.long_term_decide_fn(config=LT_CONFIG, **adapter)
     ladder = _ladder(entry, expiry=FAR_EXPIRY, occ=LONG_OCC, decide_fn=fn)
     return ladder, profile
 
@@ -302,16 +307,195 @@ def test_a_decide_fn_lot_computed_a_trail_stop_its_exit_never_reads(monkeypatch)
     called: list[str] = []
     monkeypatch.setattr(replay_mod, "update_high_water_mark",
                         lambda **kw: called.append("hwm") or kw["entry_price"])
-    config = load_config()
     ladder = replay_mod.ExitLadder(
         entry_price=2.00, opened_at=T0, expiry=FAR_EXPIRY, occ_symbol=LONG_OCC,
         rules=replace(ExitRules(), trailing_enabled=True),
-        decide_fn=replay_mod.long_term_decide_fn(config=config))
+        decide_fn=replay_mod.long_term_decide_fn(config=LT_CONFIG))
     ladder.observe(T0, _q(2.00))
     step = ladder.observe(_at(1), _q(2.10), quote_age_s=5.0, printed_bid=2.10,
                           abs_delta=0.3, spot=380.0, sigma_1m=0.0,
                           sigma_1m_sample_count=30, spread=0.02, one_sided=False)
     assert called == [] and step.trail_stop is None
+
+
+# ---------------------------------- F1: the observation's own bid is the printed bid
+def test_macd_rsi_exit_was_inert_when_the_caller_supplied_no_printed_bid():
+    """The engine always passes ``printed_bid=quote.bid``; a replay caller may not.
+
+    ``should_exit`` refuses the MACD/RSI sale when no printed bid is supplied, so
+    a caller that gave the verdict and the quote's age and nothing else got a
+    rung that read as live and never fired. When any of ``peak_bid``,
+    ``giveback`` or ``macd_rsi_exit`` is given and ``printed_bid`` is not, the
+    observation's own bid is the printed bid, as it is live.
+    """
+    verdict = MacdRsiExitVerdict(fired=True, bar_closes_at=_at(1),
+                                 reason="MACD and RSI read as topping")
+    ladder = _ladder(macd_rsi_exit_enabled=True)
+    ladder.observe(T0, _q(1.00))
+    step = ladder.observe(_at(2), _q(1.06), quote_age_s=5.0, macd_rsi_exit=verdict)
+    assert step.decided and step.reason == "macd_rsi_exit", step
+
+
+def test_an_explicit_printed_bid_is_never_overwritten_by_the_observations_own_bid():
+    """The default fills a gap only. A printed bid the caller gave is the one used.
+
+    Printed at the price paid, the lot has no gain, and the rung sells only on a
+    strictly positive one, although the quote's own bid is $1.06.
+    """
+    verdict = MacdRsiExitVerdict(fired=True, bar_closes_at=_at(1), reason="topping")
+    ladder = _ladder(macd_rsi_exit_enabled=True)
+    ladder.observe(T0, _q(1.00))
+    step = ladder.observe(_at(2), _q(1.06), quote_age_s=5.0, printed_bid=1.00,
+                          macd_rsi_exit=verdict)
+    assert not step.decided, step
+
+
+def test_a_one_sided_quote_gives_the_macd_rsi_rung_no_printed_bid():
+    """No bid on the observation is no printed bid: unknown is not zero, and not a sale."""
+    verdict = MacdRsiExitVerdict(fired=True, bar_closes_at=_at(1), reason="topping")
+    ladder = _ladder(macd_rsi_exit_enabled=True)
+    ladder.observe(T0, _q(1.00))
+    step = ladder.observe(_at(2), _Q(bid=None, mid=1.06), quote_age_s=5.0,
+                          macd_rsi_exit=verdict)
+    assert not step.decided, step
+
+
+def test_the_observations_own_bid_does_not_defeat_the_stale_quote_defence():
+    verdict = MacdRsiExitVerdict(fired=True, bar_closes_at=_at(1), reason="topping")
+    ladder = _ladder(macd_rsi_exit_enabled=True)
+    ladder.observe(T0, _q(1.00))
+    step = ladder.observe(_at(2), _q(1.06), quote_age_s=300.0, macd_rsi_exit=verdict)
+    assert not step.decided, step
+
+
+# ------------------------------------------- F3 F and G: one input given on its own
+def test_the_giveback_reading_alone_with_the_quote_age_fires_the_giveback_rung():
+    """No ``printed_bid``: the reading and the age are enough."""
+    state = None
+    ladder = _ladder(giveback_enabled=True)
+    ladder.observe(T0, _q(1.00))
+    for minute, bid in ((1, 1.10), (2, 1.06)):
+        state, reading = giveback_step(
+            state, price_paid=1.00, opened_at=T0, now=_at(minute), sellable=bid,
+            printed_bid=bid, quote_age_s=5.0, gate_dollars=5.0, fraction=0.25,
+            process_started_at=T0, rules=replace(ExitRules(), giveback_enabled=True))
+        step = ladder.observe(_at(minute), _q(bid), quote_age_s=5.0, giveback=reading)
+    assert reading.fired is True
+    assert step.decided and step.reason == "giveback", step
+
+
+def test_peak_bid_alone_with_the_quote_age_fires_the_loser_cut():
+    """No ``printed_bid``: the established peak and the age are enough."""
+    ladder = _ladder(loser_cut_enabled=True)
+    ladder.observe(T0, _q(1.00))
+    step = ladder.observe(_at(11), _q(0.95), quote_age_s=5.0, peak_bid=1.00)
+    assert step.decided and step.reason == "loser_cut", step
+
+
+# --------------------------------------- F2: no quote age under decide_fn is a hold
+def test_a_long_term_lot_with_no_quote_age_was_held_through_its_target_and_its_stop():
+    """``long_term``'s sales read a fresh printed bid; an unknown age is not fresh.
+
+    Exactly as live treats an unknown age, the target, the stop, the max-hold
+    ceiling and the event flatten all answer "no fresh printed bid to sell
+    against". A caller of a ``decide_fn`` lot must therefore pass ``quote_age_s``.
+    """
+    profile = profile_from_config(LT_CONFIG)
+    target_bid = round(2.00 * (1.0 + profile.take_profit_fraction + 0.05), 2)
+    stop_bid = round(2.00 * (1.0 - profile.stop_fraction - 0.05), 2)
+    for bid, reason in ((target_bid, "long_term_target"), (stop_bid, "long_term_stop")):
+        blind, _ = _long_term_ladder(2.00)
+        blind.observe(T0, _q(2.00))
+        step = blind.observe(_at(1), _q(bid), printed_bid=bid)
+        assert not step.decided and step.reason == "hold", (bid, step)
+
+        seen, _ = _long_term_ladder(2.00)
+        seen.observe(T0, _q(2.00))
+        step = seen.observe(_at(1), _q(bid), quote_age_s=5.0, printed_bid=bid)
+        assert step.decided and step.reason == reason, (bid, step)
+
+
+def test_a_long_term_event_flatten_waits_for_a_quote_age_too():
+    blind, _ = _long_term_ladder(2.00, next_event_date=dt.date(2026, 9, 24))
+    blind.observe(T0, _q(2.00))
+    step = blind.observe(_at(1), _q(2.00), printed_bid=2.00)
+    assert not step.decided and step.reason == "hold", step
+
+
+# ------------------------------------- F3 C, D, E, P and F4: what the adapter passes
+def test_the_adapter_priced_the_target_on_the_mid_instead_of_the_sellable_bid():
+    """A wide quote: the mid is above the target and the bid a buyer pays is below it.
+
+    ``sellable`` is the mark less the half spread, which here is the $2.20 bid.
+    Passing the mark instead would sell at $2.40 on a quote nobody pays.
+    """
+    profile = profile_from_config(LT_CONFIG)
+    target = 2.00 * (1.0 + profile.take_profit_fraction)            # 2.30
+    wide = _Q(bid=round(target - 0.10, 2), mid=round(target + 0.10, 2))
+    ladder, _ = _long_term_ladder(2.00)
+    ladder.observe(T0, _q(2.00))
+    step = ladder.observe(_at(1), wide, quote_age_s=5.0)
+    assert not step.decided and step.reason == "hold", step
+
+    tight, _ = _long_term_ladder(2.00)
+    tight.observe(T0, _q(2.00))
+    step = tight.observe(_at(1), _q(round(target + 0.10, 2)), quote_age_s=5.0)
+    assert step.decided and step.reason == "long_term_target", step
+
+
+def test_the_adapter_dropped_the_printed_bid_so_a_lower_print_was_ignored():
+    """The bid the order is struck at is the lower of the sellable and the printed bid."""
+    profile = profile_from_config(LT_CONFIG)
+    target = 2.00 * (1.0 + profile.take_profit_fraction)
+    high = round(target + 0.10, 2)
+    printed = round(target - 0.10, 2)
+    ladder, _ = _long_term_ladder(2.00)
+    ladder.observe(T0, _q(2.00))
+    step = ladder.observe(_at(1), _q(high), quote_age_s=5.0, printed_bid=printed)
+    assert not step.decided and step.reason == "hold", step
+
+
+def test_the_adapters_expiry_override_was_ignored_so_an_expired_lot_was_held():
+    """``expiry=`` replaces the ladder's own expiry in the call to ``decide``."""
+    ladder = _ladder(2.00, expiry=FAR_EXPIRY, occ=LONG_OCC, decide_fn=(
+        replay_mod.long_term_decide_fn(config=LT_CONFIG,
+                                       expiry=dt.date(2026, 9, 21))))
+    ladder.observe(T0, _q(2.00))
+    step = ladder.observe(_at(1), _q(2.00), quote_age_s=5.0, printed_bid=2.00)
+    assert step.decided and step.reason == "expiry", step
+
+    plain, _ = _long_term_ladder(2.00)
+    plain.observe(T0, _q(2.00))
+    assert not plain.observe(_at(1), _q(2.00), quote_age_s=5.0,
+                             printed_bid=2.00).decided
+
+
+def test_a_real_long_term_profile_passed_to_the_adapter_changed_the_decision():
+    """``profile=`` is the caller's hypothetical dials; it outranks the config's."""
+    base = profile_from_config(LT_CONFIG)
+    lowered = replace(base, take_profit_fraction=0.05)
+    bid = round(2.00 * 1.10, 2)                  # +10%: under 15%, over 5%
+    from_config, _ = _long_term_ladder(2.00)
+    from_config.observe(T0, _q(2.00))
+    assert not from_config.observe(_at(1), _q(bid), quote_age_s=5.0,
+                                   printed_bid=bid).decided
+
+    from_profile, _ = _long_term_ladder(2.00, profile=lowered)
+    from_profile.observe(T0, _q(2.00))
+    step = from_profile.observe(_at(1), _q(bid), quote_age_s=5.0, printed_bid=bid)
+    assert step.decided and step.reason == "long_term_target", step
+
+
+def test_a_profile_that_was_not_a_long_term_profile_was_silently_replaced_by_the_config():
+    """``decide`` falls back to the config for anything that is not a ``LongTermProfile``.
+
+    A caller who passed a dict of hypothetical dials would be answered with the
+    config's dials and never told, so the adapter refuses at construction.
+    """
+    assert isinstance(profile_from_config(LT_CONFIG), LongTermProfile)
+    with pytest.raises(TypeError, match="LongTermProfile"):
+        replay_mod.long_term_decide_fn(
+            config=LT_CONFIG, profile={"long_term_take_profit_fraction": 0.05})
 
 
 # ------------------------------------------------ the old call shape, byte for byte

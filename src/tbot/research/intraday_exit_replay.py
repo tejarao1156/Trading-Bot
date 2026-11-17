@@ -655,6 +655,16 @@ class ExitLadder:
         * ``macd_rsi_exit`` -- the lot's
           :class:`~tbot.risk.exits.MacdRsiExitVerdict`.
 
+        **A printed bid is filled in from the observation when it is missing.**
+        When ``peak_bid``, ``giveback`` or ``macd_rsi_exit`` is given and
+        ``printed_bid`` is not, the quote's own ``bid`` is used as the printed
+        bid, as the engine does on every cycle (``should_exit`` refuses the
+        MACD/RSI sale with no printed bid, so those inputs were inert without
+        it). A ``printed_bid`` the caller gives is never replaced. A quote with
+        no bid leaves it ``None``. With none of the three given and no
+        ``printed_bid``, nothing is filled in, so the old call shapes are
+        unchanged.
+
         **The quote's age reaches ``should_exit`` only when at least one of
         the four is given.** Every one of those rungs reads ``quote_age_s`` and
         withholds itself on an unknown age, so the age must travel with them.
@@ -667,7 +677,15 @@ class ExitLadder:
 
         With ``decide_fn`` set, only ``now``, ``quote``, ``printed_bid`` and
         ``quote_age_s`` are read; the rest, the rung inputs included, are not
-        (``long_term``'s exit has no such rungs and no trail).
+        (``long_term``'s exit has no such rungs and no trail). **Nothing is
+        filled in for a ``decide_fn`` lot, and an unknown ``quote_age_s``
+        (``None``) is a hold.** ``long_term``'s target, stop, max-hold ceiling
+        and event flatten all sell only off a fresh printed bid, and an unknown
+        age is not fresh, so with no age every one of them answers "no fresh
+        printed bid to sell against". That is exactly how the live bot treats
+        an unknown age. A caller that runs a ``decide_fn`` lot must pass
+        ``quote_age_s`` on every observation
+        (``test_a_long_term_lot_with_no_quote_age_was_held_through_its_target_and_its_stop``).
         """
         if self.closed:
             raise RuntimeError(
@@ -752,6 +770,14 @@ class ExitLadder:
         else:
             rung_given = any(x is not None for x in
                              (printed_bid, peak_bid, giveback, macd_rsi_exit))
+            if printed_bid is None and any(
+                    x is not None for x in (peak_bid, giveback, macd_rsi_exit)):
+                # The engine always hands ``should_exit`` the quote's own bid as
+                # the printed bid, and the MACD/RSI rung refuses to sell without
+                # one. A caller who gave one of these inputs and no printed bid
+                # means the same thing; ``None`` stays ``None`` on a quote with
+                # no bid, which is "none printed", never a guess.
+                printed_bid = getattr(quote, "bid", None)
             decision = should_exit(
                 now=now,
                 entry_price=self.entry_price,
@@ -805,11 +831,27 @@ def long_term_decide_fn(*, config: Mapping[str, object],
       when the caller has one built from a hypothetical configuration.
     * ``expiry`` -- overrides the ladder's own expiry. ``None`` uses it.
 
+    **The lot must be observed with a ``quote_age_s``.** ``decide`` sells (target,
+    stop, max hold, event flatten) only off a fresh printed bid, and an unknown
+    age is not fresh, so a lot observed with ``quote_age_s=None`` is held, as the
+    live bot holds one whose quote age it cannot read. Nothing is filled in.
+
+    ``profile`` must be a :class:`~tbot.paper_trading.compute.long_term.LongTermProfile`
+    or ``None``. ``decide`` would otherwise ignore any other value and use the
+    configuration's dials without a word, so anything else is a ``TypeError``
+    here, at construction.
+
     ``decide`` is imported when this is called, not when the module loads, so
     the replay module keeps loading without the paper-trading package.
     """
+    from tbot.paper_trading.compute.long_term import LongTermProfile
     from tbot.paper_trading.risk.long_term_exits import decide
 
+    if profile is not None and not isinstance(profile, LongTermProfile):
+        raise TypeError(
+            f"profile must be a LongTermProfile or None, got "
+            f"{type(profile).__name__}; decide() would silently use the "
+            f"configuration's dials instead")
     fixed_expiry = expiry
 
     def _decide(*, now: dt.datetime, entry_price: float, mark: float | None,
@@ -1392,7 +1434,8 @@ class _ReplayBook:
           lot open now, in dollars.
         * ``held_cost_by_occ`` -- R2's per-contract cost already held, by OCC symbol.
           ``None`` is "not supplied", never "holds nothing": R2 then measures the
-          arriving order alone and says so. A supplied mapping is complete.
+          arriving order alone and says so. A supplied mapping is complete, and is
+          copied, so the caller can go on updating its own.
 
         The defaults are today's behaviour: counters at zero and no held map.
         """
@@ -1425,7 +1468,8 @@ class _ReplayBook:
             spent_today=spent,
             long_term_trades_today=long_term_trades_today,
             long_term_open_cost=long_term_open_cost,
-            held_cost_by_occ=held_cost_by_occ,
+            held_cost_by_occ=(None if held_cost_by_occ is None
+                              else dict(held_cost_by_occ)),
         )
 
 
