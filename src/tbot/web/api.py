@@ -273,6 +273,24 @@ def _cycle_seconds(config: Mapping[str, Any] | None) -> float:
     return value if math.isfinite(value) and value > 0 else 60.0
 
 
+def _strategy_tiers_payload(state: Any) -> dict[str, Any] | None:
+    """The ``strategy_tiers`` object ``/api/status`` serves, or ``None`` before the first publish.
+
+    LEARNING-LOOP T3.5, R3a-F4. The tiers are what the last cycle re-read from the live
+    settings (``Application._publish_live_tiers``), not the boot copy in ``config``. ``None``
+    means no cycle has published one, and the page reads that as unknown, never as ``paper``.
+    The dict is copied, so a request never sees the loop thread rewrite it. Display only.
+    """
+    tiers = getattr(state, "live_tiers", None)
+    if not isinstance(tiers, dict):
+        return None
+    at = getattr(state, "live_tiers_at", None)
+    return {"tiers": {str(k): str(v) for k, v in tiers.items()},
+            "as_of": at.isoformat() if isinstance(at, dt.datetime) else None,
+            "age_s": _age(at) if isinstance(at, dt.datetime) else None,
+            "source": "Engine.promoted_strategies, re-read from the live settings by the cycle"}
+
+
 def _cadence_payload(state: Any) -> dict[str, Any] | None:
     """The ``cadence`` object ``/api/status`` serves, or ``None`` with no monitor.
 
@@ -1067,6 +1085,22 @@ class DashboardState:
     like everything else it needs. ``None`` whenever the layer is off or has no
     key, which is a supported configuration: the deterministic path is the floor
     and does not need a model. Nothing in the API writes to it."""
+
+    live_tiers: dict | None = None
+    """Every strategy's tier (``"paper"`` or ``"shadow"``) as the last cycle re-read it, or ``None``.
+
+    LEARNING-LOOP T3.5, R3a-F4. ``config`` here is the boot copy and is never rebuilt, so a
+    strategy paused by hand (``long_term_mode`` not ``act``) would not show on the page until
+    the 06:00 restart. **Writer / cycle.** ``Application._publish_live_tiers`` assigns it from
+    ``Engine.promoted_strategies`` (the live settings re-read the engine itself uses) once a
+    cycle, at most every 30 seconds, after the tick, in its own ``try``: a failed read leaves
+    the previous value and its older ``live_tiers_at``, and never reaches a trading decision.
+    **Reader / visible.** ``GET /api/status`` serves it as ``strategy_tiers`` with its age; the
+    page's global strip reads that to say "Paused by you". **Restart.** Lost on purpose and
+    ``None`` until the first cycle publishes: the page treats ``None`` as unknown, never as
+    ``paper``. Nothing in the API writes it."""
+    live_tiers_at: dt.datetime | None = None
+    """The cycle clock at which :attr:`live_tiers` was read. Served as ``strategy_tiers.as_of``."""
 
     last_heartbeat: dt.datetime | None = None
     cadence: object | None = None
@@ -9765,6 +9799,9 @@ def create_app(state: DashboardState) -> FastAPI:
             # when, the thresholds it was judged against, the host's power state and the
             # last gap it closed. Absent only when no guard is wired.
             "cadence": cad,
+            # Every strategy's tier as the last cycle re-read it (R3a-F4): the global strip's
+            # "Paused by you" reads this, because `config` below is the boot copy.
+            "strategy_tiers": _strategy_tiers_payload(state),
             "level": str(last.level) if last else None,
             # None before any cycle has looked: "nobody has checked" is not a
             # measured "closed" (BLIND-RUN-BCD-W5, survivor 61).
@@ -12781,6 +12818,32 @@ def create_app(state: DashboardState) -> FastAPI:
             log.exception("the long-term page is not readable")
             return {"available": False,
                     "note": f"the long-term page could not be read: {type(exc).__name__}"}
+
+    @app.get("/api/rule_loop")
+    def rule_loop() -> dict[str, Any]:
+        """The learning loop's nightly report, read from the file the nightly writes.
+
+        LEARNING-LOOP T3.5. ``rule_loop/latest.json`` under the data directory (and the
+        automatic-pause state file beside it) is read, cached by modified time, with no
+        shared connection and no lock. A missing, broken or unfinished report answers 200 with
+        ``available: false`` and a plain note, never a 500 and never zeros; a report that does
+        not cover the latest completed session is marked ``stale``. Every figure is a virtual
+        replay, labelled so. Read-only: one GET, no write path, nothing a trading path could
+        act on.
+        """
+        try:
+            from tbot.web import rule_loop_view
+
+            return rule_loop_view.payload(state.config, dt.datetime.now(dt.UTC))
+        except Exception as exc:                    # a panel never raises
+            log.exception("the loop report is not readable")
+            return {"available": False, "status": "error", "labels": ["virtual replay, not paper"],
+                    "note": f"the loop report could not be read: {type(exc).__name__}",
+                    "stale": None, "age_s": None, "session_date": None, "written_at": None,
+                    "latest_completed_session": None, "fresh_until": None, "stale_reason": None,
+                    "report": None,
+                    "auto_pause": {"state": "unreadable", "record": None,
+                                   "note": "the automatic-pause state was not read"}}
 
     @app.get("/api/research_daily")
     def research_daily() -> dict[str, Any]:

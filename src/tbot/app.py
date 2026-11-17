@@ -1167,6 +1167,11 @@ WATCH_WARN_EVERY_S = 60.0
 """A watch failure is logged at WARNING at most this often; the rest go to DEBUG (the 56,669
 warnings pattern CLAUDE.md records, at twelve ticks a minute)."""
 
+LIVE_TIERS_MIN_INTERVAL_S = 30.0
+"""Spacing, in cycle-clock seconds, between two reads of the live strategy tiers for the page
+(``Application._publish_live_tiers``). Each read is a round trip to the settings table, so a
+loop faster than the default 60 s cycle does not read it more than twice a minute."""
+
 
 def _watch_exchange_note(wall: dt.datetime) -> str | None:
     """Why the exchange is not in session at ``wall`` (aware), or ``None`` when it is.
@@ -1546,6 +1551,10 @@ class Application:
     raises. The watch reads it and asks nothing while it is set: a tick is the idle gap's, and a
     tick inside a cycle would race the engine for the venue's request window and its own state
     (``test_the_watch_ran_while_a_cycle_was_running``)."""
+    _live_tiers_read_at: dt.datetime | None = field(default=None, repr=False)
+    """The cycle clock of the last SUCCESSFUL live-tier read (:meth:`_publish_live_tiers`); it
+    spaces the settings re-reads at least ``LIVE_TIERS_MIN_INTERVAL_S`` apart. A failed read
+    does not set it, so the next cycle tries again."""
 
     # ------------------------------------------------------------ persistence
     def save_checkpoint(self) -> None:
@@ -1930,6 +1939,14 @@ class Application:
             log.exception("drive-earn-back nightly pass failed; trading unaffected")
 
         if self.dashboard is not None:
+            # LEARNING-LOOP T3.5, R3a-F4: the LIVE strategy tier for the page's global strip.
+            # Its own try, ahead of the block below, so neither can skip the other. It reads
+            # the engine's own live-settings re-read and assigns two dashboard fields; it
+            # decides nothing (`tests/test_live_tier_publish.py`).
+            try:
+                self._publish_live_tiers(at)
+            except Exception:
+                log.exception("live tier publish failed; trading unaffected")
             # The dashboard observes; it is never in the decision path, and a
             # failure to update it must not affect the cycle that just ran.
             try:
@@ -1989,6 +2006,41 @@ class Application:
             except Exception:
                 log.exception("dashboard update failed; cycle unaffected")
         return result
+
+    # ------------------------------------------------------- live strategy tiers (T3.5)
+    def _publish_live_tiers(self, at: dt.datetime) -> None:
+        """Copy the engine's live strategy tiers to the dashboard (LEARNING-LOOP T3.5, R3a-F4).
+
+        **Why.** ``DashboardState.config`` is the boot copy, so a ``long_term`` paused by hand
+        (``long_term_mode`` not ``act``) would show on the page only after the 06:00 restart.
+        ``Engine.promoted_strategies`` re-reads the live settings, so it is the one source the
+        page must follow; this is the ONE mechanism, not a second table.
+
+        **Writer / cycle.** Called once a cycle from ``run_once``. At most one settings read
+        every ``LIVE_TIERS_MIN_INTERVAL_S`` seconds of the cycle clock: the read is a round
+        trip to the settings table. **Reader.** ``GET /api/status`` ``strategy_tiers``; the
+        page's global strip. **Failure.** A read that raises or answers nothing leaves the last
+        good tiers and their older ``live_tiers_at`` in place, is logged, and is retried on the
+        next cycle. It never raises, and nothing here changes a trading decision: it assigns two
+        dashboard fields and nothing else.
+        """
+        dashboard = self.dashboard
+        if dashboard is None:
+            return
+        last = getattr(self, "_live_tiers_read_at", None)
+        if last is not None and 0 <= (at - last).total_seconds() < LIVE_TIERS_MIN_INTERVAL_S:
+            return
+        try:
+            tiers = dict(self.engine.promoted_strategies)
+        except Exception:
+            log.exception("could not read the live strategy tiers; the page keeps the last "
+                          "good reading and trading is unaffected")
+            return
+        if not tiers:
+            return
+        dashboard.live_tiers = tiers
+        dashboard.live_tiers_at = at
+        self._live_tiers_read_at = at
 
     # ------------------------------------------------------------- MACD/RSI (paper)
     def _run_macd_rsi_watcher(self, at: dt.datetime) -> None:
