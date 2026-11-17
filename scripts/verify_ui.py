@@ -125,6 +125,10 @@ PANELS = [
     # /api/shadow_auto_promotions. `shadowAutoPromotionsHtml` always writes a sentence even
     # when the endpoint did not answer or nothing has been auto-applied yet.
     ("Shadow auto-promotion",   "shadow-auto-promotions", False),
+    # LEARNING-LOOP T3.5: the rule replays, from /api/rule_loop. `ruleLoopHtml` always writes a
+    # sentence (its label, and "did not answer" or the report's own note when there is no
+    # report), so it may never be blank.
+    ("Rule loop",               "rule-loop",             False),
     # DRIVE-EARN-BACK (11 Nov 2026): opening_drive's readiness to earn real trading back, from
     # /api/drive_earn_back. `driveEarnBackHtml` always writes a sentence even when the endpoint
     # did not answer or it is not yet eligible.

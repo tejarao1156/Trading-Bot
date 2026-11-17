@@ -59,6 +59,7 @@ API_NAMESPACE: dict[str, str] = {
     "/api/shadow_pnl": SHADOW_LEARNING,
     "/api/shadow_auto_promotions": SHADOW_LEARNING,
     "/api/exit_arms": SHADOW_LEARNING,
+    "/api/rule_loop": SHADOW_LEARNING,
     "/api/strategy_boxes": SHADOW_LEARNING,
     "/api/signals": SHADOW_LEARNING,
     # -- common: market data, the ledger, risk, health, review, summaries

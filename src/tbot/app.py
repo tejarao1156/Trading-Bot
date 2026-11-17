@@ -1167,6 +1167,68 @@ WATCH_WARN_EVERY_S = 60.0
 """A watch failure is logged at WARNING at most this often; the rest go to DEBUG (the 56,669
 warnings pattern CLAUDE.md records, at twelve ticks a minute)."""
 
+LIVE_TIERS_MIN_INTERVAL_S = 120.0
+"""Spacing, in cycle-clock seconds, between two reads of the live strategy tiers for the page
+(``Application._publish_live_tiers``). The engine reads the tiers only for a tagged candidate that
+passed every risk rule, so the page's publish is the MAIN reader. Each read is a round trip to the
+settings table, logs one INFO line and one WARNING per changed row, rewrites ``config_cache.json``
+and re-declares the cycle seconds. Two minutes leaves the page's 15-minute tier age bound
+(``TIER_MAX_AGE_S`` in the page) plenty of margin."""
+
+_PAGE_READ = threading.local()
+"""``quiet`` is set on a thread only while that thread is inside :func:`_quiet_page_read`."""
+
+
+_ROUTINE_PAGE_READ_WARNINGS = (
+    # One line per settings row that differs from its default, whichever way it is worded
+    # (`tbot.storage.config_sync.describe`: every variant carries this phrase).
+    "the settings table says",
+    # One line per row the environment overrules (`config_sync.apply_overlay`).
+    "ignored: the environment sets it explicitly",
+)
+"""The fixed text of the two WARNINGs the settings read writes once per row on EVERY read, and
+nothing else. Pinned against the real writers by ``tests/test_live_tier_publish.py``."""
+
+
+class _QuietPageRead(logging.Filter):
+    """While THIS thread holds the page's settings read, drop INFO and the routine per-row lines.
+
+    The read logs one INFO line and one WARNING per settings row that differs from its default
+    (``tbot.storage.config_table`` and ``tbot.storage.config_sync``). The boot read and the
+    engine's own gate read must keep logging every row, so the filter is thread-local and is on
+    only inside :func:`_quiet_page_read`: another thread, and this thread outside the read, log
+    as before. **Only the routine lines are dropped** (:data:`_ROUTINE_PAGE_READ_WARNINGS`, by
+    their own fixed text): every other WARNING and every ERROR passes, because "last-known-good
+    settings unreadable", "could not cache the settings" and "could not reconcile the settings
+    table" are each something the operator has to be told, and the filter used to drop them all
+    whenever the page happened to be the reader (G9 re-verification, NN1).
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not getattr(_PAGE_READ, "quiet", False) or record.levelno >= logging.ERROR:
+            return True
+        if record.levelno < logging.WARNING:
+            return False
+        try:
+            text = record.getMessage()
+        except Exception:                       # a record that cannot be read is not routine
+            return True
+        return not any(routine in text for routine in _ROUTINE_PAGE_READ_WARNINGS)
+
+
+for _logger_name in ("tbot.storage.config_table", "tbot.storage.config_sync"):
+    logging.getLogger(_logger_name).addFilter(_QuietPageRead())
+
+
+@contextlib.contextmanager
+def _quiet_page_read():
+    """Hold the quiet filter on for the page's settings read; cleared in a ``finally``."""
+    _PAGE_READ.quiet = True
+    try:
+        yield
+    finally:
+        _PAGE_READ.quiet = False
+
 
 def _watch_exchange_note(wall: dt.datetime) -> str | None:
     """Why the exchange is not in session at ``wall`` (aware), or ``None`` when it is.
@@ -1546,6 +1608,10 @@ class Application:
     raises. The watch reads it and asks nothing while it is set: a tick is the idle gap's, and a
     tick inside a cycle would race the engine for the venue's request window and its own state
     (``test_the_watch_ran_while_a_cycle_was_running``)."""
+    _live_tiers_read_at: dt.datetime | None = field(default=None, repr=False)
+    """The cycle clock of the last SUCCESSFUL live-tier read (:meth:`_publish_live_tiers`); it
+    spaces the settings re-reads at least ``LIVE_TIERS_MIN_INTERVAL_S`` apart. A failed read
+    does not set it, so the next cycle tries again."""
 
     # ------------------------------------------------------------ persistence
     def save_checkpoint(self) -> None:
@@ -1930,6 +1996,14 @@ class Application:
             log.exception("drive-earn-back nightly pass failed; trading unaffected")
 
         if self.dashboard is not None:
+            # LEARNING-LOOP T3.5, R3a-F4: the LIVE strategy tier for the page's global strip.
+            # Its own try, ahead of the block below, so neither can skip the other. It reads
+            # the engine's own live-settings re-read and assigns two dashboard fields; it
+            # decides nothing (`tests/test_live_tier_publish.py`).
+            try:
+                self._publish_live_tiers(at)
+            except Exception:
+                log.exception("live tier publish failed; trading unaffected")
             # The dashboard observes; it is never in the decision path, and a
             # failure to update it must not affect the cycle that just ran.
             try:
@@ -1989,6 +2063,67 @@ class Application:
             except Exception:
                 log.exception("dashboard update failed; cycle unaffected")
         return result
+
+    # ------------------------------------------------------- live strategy tiers (T3.5)
+    def _publish_live_tiers(self, at: dt.datetime) -> None:
+        """Copy the engine's live strategy tiers to the dashboard (LEARNING-LOOP T3.5, R3a-F4).
+
+        **Why.** ``DashboardState.config`` is the boot copy, so a ``long_term`` paused by hand
+        (``long_term_mode`` not ``act``) would show on the page only after the 06:00 restart.
+        ``Engine.promoted_strategies`` re-reads the live settings, so it is the one source the
+        page must follow; this is the ONE mechanism, not a second table.
+
+        **Writer / cycle.** Called once a cycle from ``run_once``. At most one settings read
+        every ``LIVE_TIERS_MIN_INTERVAL_S`` (120) seconds of the cycle clock. **Reader.**
+        ``GET /api/status`` ``strategy_tiers``; the page's global strip.
+
+        **Cost, said plainly.** The engine reads the tiers only for a tagged candidate that
+        passed every risk rule, so THIS is the main reader. Each read is a round trip to the
+        settings table, and it also re-declares the cycle seconds to the store and rewrites
+        ``config_cache.json``. Its INFO line and per-row WARNINGs are held back (ERROR still
+        passes) while it runs, on this thread only, so the log keeps one line per boot or gate
+        read and not 1,440 x 5 a day.
+
+        **What is read.** ``Engine.promoted_strategies``: the live settings, or the engine's OWN
+        fallback when they cannot be read (the table's last local copy, or the boot copy if the
+        hook itself raises). The page therefore shows the tier the engine would apply now. Only
+        when that property raises past its own fallback does the publish keep the previously
+        published tiers and their older ``live_tiers_at``; that is logged, and retried on the
+        next cycle. It never raises, and nothing here changes a trading decision: it assigns
+        dashboard fields and nothing else.
+        """
+        dashboard = self.dashboard
+        if dashboard is None:
+            return
+        last = getattr(self, "_live_tiers_read_at", None)
+        if last is not None and 0 <= (at - last).total_seconds() < LIVE_TIERS_MIN_INTERVAL_S:
+            return
+        try:
+            with _quiet_page_read():
+                tiers = dict(self.engine.promoted_strategies)
+        except Exception:
+            log.exception("could not read the live strategy tiers; the page keeps the last "
+                          "published reading and trading is unaffected")
+            return
+        if not tiers:
+            return
+        # When each strategy first read at its current tier: the setting has no time of its own.
+        before = dashboard.live_tiers or {}
+        since = dict(dashboard.live_tiers_since or {})
+        for strategy, tier in tiers.items():
+            if before.get(strategy) != tier or strategy not in since:
+                since[strategy] = at
+        dashboard.live_tiers_since = since
+        # The last instant each strategy read ACT: after an automatic pause fired, a later act
+        # reading means the operator resumed, so a later pause is his and not the check's.
+        last_paper = dict(dashboard.live_tiers_last_paper or {})
+        for strategy, tier in tiers.items():
+            if tier == "paper":
+                last_paper[strategy] = at
+        dashboard.live_tiers_last_paper = last_paper
+        dashboard.live_tiers = tiers
+        dashboard.live_tiers_at = at
+        self._live_tiers_read_at = at
 
     # ------------------------------------------------------------- MACD/RSI (paper)
     def _run_macd_rsi_watcher(self, at: dt.datetime) -> None:
@@ -10547,6 +10682,11 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
             latest["marks_detail"] = detail
             if dashboard is not None:
                 dashboard.marks_detail = detail
+                # G13 (17 Nov 2026): every `effective_age_s` in `detail` was measured from
+                # `now_`, so the dashboard needs `now_` to date a mark by its book. Written
+                # AFTER the detail: a reader between the two lines sees the new ages with the
+                # older instant, which dates a mark older, never younger. Display only.
+                dashboard.marks_detail_at = now_
 
         # **The engine acts on the corrected basis.**
         #

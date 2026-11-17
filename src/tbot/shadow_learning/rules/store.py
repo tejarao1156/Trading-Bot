@@ -56,7 +56,7 @@ __all__ = [
     "MAX_CANDIDATES", "MAX_OBSERVED", "Layout", "Registered", "Registration",
     "RegistryDamaged", "Standing", "Status", "TrialCount", "TrialCountError", "TrialCountFell",
     "default_rules_root", "layout", "log_refusal", "read_log", "register", "registered_rules",
-    "registrable", "save_inbox", "standing", "status", "trial_count",
+    "registrable", "retire", "save_inbox", "standing", "status", "trial_count",
 ]
 
 MAX_CANDIDATES = 7
@@ -232,6 +232,29 @@ def log_refusal(root: str | Path, *, source: str, rule_id: str | None, reason: s
     with _locked(lay):
         _append_event(lay, {"event": "refused", "source": source, "rule_id": rule_id,
                             "reason": reason}, now=now)
+
+
+def retire(root: str | Path, rule_id: str, *, version: int, reason: str,
+           now: dt.datetime) -> bool:
+    """Retire ``rule_id``: one ``retired`` line in the log (LEARNING-LOOP T3.2, S5).
+
+    A retired rule frees its slot and is never revived (a new rule starts under a new id). The
+    rule's lots are NOT closed: they run out under their own version in the replay. Written under
+    the same lock as a registration. Returns ``False`` when the rule is already retired (nothing is
+    written twice), raises ``ValueError`` for a rule never registered or a naive ``now``.
+    """
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    lay = layout(root)
+    with _locked(lay):
+        events = _read_log_file(lay.log)
+        if not any(ev["event"] == "registered" and ev["rule_id"] == rule_id for ev in events):
+            raise ValueError(f"{rule_id} was never registered, so it cannot be retired")
+        if rule_id in _standing(events).retired:
+            return False
+        _append_event(lay, {"event": "retired", "rule_id": rule_id, "version": version,
+                            "reason": reason}, now=now)
+    return True
 
 
 # ------------------------------------------------------------------ standing, caps

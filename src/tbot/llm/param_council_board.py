@@ -47,6 +47,7 @@ __all__ = [
     "board_text",
     "council_entry",
     "matches_reviewed_proposal",
+    "merge_scoped_entries",
     "read_board",
     "write_board",
 ]
@@ -144,6 +145,25 @@ def matches_reviewed_proposal(entry: Mapping, *, current_value: float,
 def board_text(entries: Iterable[Mapping], *, now: dt.datetime) -> str:
     doc = {"schema": SCHEMA, "written_at": iso_et(now), "entries": list(entries)[:MAX_ENTRIES]}
     return json.dumps(doc, ensure_ascii=True, indent=1, sort_keys=True) + "\n"
+
+
+def merge_scoped_entries(prior: Sequence[Mapping] | None, fresh: Iterable[Mapping], *,
+                         scope: str) -> list[Mapping]:
+    """The board a pass that reviewed ONLY strategy ``scope`` must write (G11, 17 Nov 2026).
+
+    Every ``prior`` entry that does not name ``scope`` is kept exactly as it was, with its own
+    ``reviewed_at``, in its old order. Every ``prior`` entry that names ``scope`` is dropped
+    and replaced by ``fresh``, the entries this pass built for it. An entry that names no
+    strategy cannot be shown to belong to ``scope``, so it is kept. ``prior`` ``None`` (a
+    missing or unreadable board, see :func:`read_board`) is a fresh board: just ``fresh``.
+
+    Writing ``fresh`` alone, as a named click once did, erased every other strategy's entry
+    until the next normal run. An unscoped pass does not call this: it writes the whole board
+    from what is pending.
+    """
+    kept = [e for e in (prior or ()) if not (isinstance(e, Mapping)
+                                             and e.get("strategy") == scope)]
+    return [*kept, *fresh]
 
 
 def write_board(path: Path, entries: Iterable[Mapping], *, now: dt.datetime) -> None:

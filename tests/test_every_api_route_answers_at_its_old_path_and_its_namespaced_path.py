@@ -47,7 +47,7 @@ SHADOW = {
     "/api/drive_earn_back", "/api/opening_drive", "/api/macd_rsi", "/api/watch_macd_rsi",
     "/api/lab", "/api/model_proposed_books", "/api/shadow",
     "/api/shadow_pnl", "/api/shadow_auto_promotions", "/api/exit_arms",
-    "/api/strategy_boxes", "/api/signals",
+    "/api/strategy_boxes", "/api/signals", "/api/rule_loop",
 }
 
 #: The query strings the page itself sends (index.html's refresh()).

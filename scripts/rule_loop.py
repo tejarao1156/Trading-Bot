@@ -3,7 +3,8 @@
 
 A rule is one JSON file. This tool makes a template, checks a file, registers it, says what is
 registered, and replays one session of recorded data for a rule. It trades nothing; it writes
-only under the rules root (default ``~/.trading-bot/rules/``) and, for ``replay``, under --out.
+only under the rules root (default ``~/.trading-bot/rules/``), for ``replay`` under --out and, for
+``nightly``, ``approve`` and ``canary``, the loop's own database and folder (--out-dir).
 
     python scripts/rule_loop.py new my_idea          # a template in inbox/my_idea.json
     python scripts/rule_loop.py validate FILE        # what registering FILE would do; writes nothing
@@ -11,6 +12,9 @@ only under the rules root (default ``~/.trading-bot/rules/``) and, for ``replay`
     python scripts/rule_loop.py status               # what is registered, the caps, the trial count
     python scripts/rule_loop.py replay --session 2026-11-16 --rule long_term@one_a_day
                                                      # one session of the recorded book, replayed
+    python scripts/rule_loop.py nightly              # the nightly loop: replay, stage gates, report
+    python scripts/rule_loop.py approve RULE --words "..."   # the operator approves an S6 pass
+    python scripts/rule_loop.py canary               # the S6 canary (about an hour); S6 needs it
 
 ``parity`` asks the interpreter, at each real ``long_term`` entry in the ledger, what it would have
 bought, and prints the table (labelled a wiring check, not evidence).
@@ -19,7 +23,19 @@ bought, and prints the table (labelled a wiring check, not evidence).
 (default ``~/.trading-bot/rule_loop/replay/``): the result, the carried lots, and the state
 after each session. It refuses to run from 05:45 to 06:15 Eastern, replays sessions in date
 order, and says which live gates it did not replay (``tbot.shadow_learning.rules.interpret``).
-``try`` and ``approve`` are later tasks and do not exist yet.
+``try`` is a later task and does not exist yet.
+
+``nightly`` (LEARNING-LOOP T3.1, T3.4) replays every active registered rule and control on each
+completed session not yet replayed, in date order, and writes ``<out-dir>/rule_loop.sqlite3``,
+``<out-dir>/rule_loop/`` (the report, ``latest.json`` and the carried state) and the registry's
+``retired`` lines. It starts only from 16:20 to 05:30 Eastern, never from 05:45 to 06:15, stops
+between steps at 09:00 or when free swap is under 1 GB, and does nothing unless the switch
+``rule_loop_enabled`` is on (a missing switch is off). It reads the live ledger only through a
+backup copy. Its carried state is kept in ``<out-dir>/rule_loop/nightly_state/``, apart from the
+``replay`` command's folder (``rule_loop/replay/``), so a hand replay never moves the nightly's
+state. It is started by its own LaunchAgent (docs/ops/README.md), which the operator installs.
+``approve`` is the operator's: it sets ``approved = 1`` on an existing S6 promotion row and stores
+his words verbatim. No agent runs it.
 
 **The operator's own rule is registered by him, at a terminal.** ``register`` of a file with
 ``origin: operator`` refuses to run unless a terminal is attached, and then asks him to type
@@ -49,12 +65,12 @@ import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from tbot.market_calendar import ET
-from tbot.shadow_learning.rules import intake, store
+from tbot.shadow_learning.rules import intake, stats, store
 from tbot.shadow_learning.rules import schema as sc
 from tbot.shadow_learning.rules import vocabulary as vocab
 from tbot.shadow_learning.rules.frozen import (
@@ -137,6 +153,60 @@ def build_parser() -> argparse.ArgumentParser:
                              "(default: %(default)s)")
     parity.add_argument("--float", type=float, default=5000.0, dest="float_dollars",
                         help="the virtual float (default: %(default)s)")
+    nightly = commands.add_parser(
+        "nightly", help="the nightly loop: replay new sessions, apply the stage gates, write the "
+                        "report (refuses outside 16:20-05:30 Eastern; off unless "
+                        "rule_loop_enabled is on)")
+    nightly.add_argument("--data-dir", default=str(DATA_DIR),
+                         help="the bot's data folder, whose bars/ is read only "
+                              "(default: %(default)s)")
+    nightly.add_argument("--out-dir", default=None,
+                         help="where rule_loop.sqlite3, rule_loop/ and rules/'s retired lines are "
+                              "written (default: --data-dir)")
+    nightly.add_argument("--book-root", default=None,
+                         help="the recorded option book, read only (default: <data-dir>/parquet)")
+    nightly.add_argument("--ledger", default=None,
+                         help="the bot's ledger, read only through a backup copy "
+                              "(default: <data-dir>/tbot.sqlite3)")
+    nightly.add_argument("--bot-lock", default=None,
+                         help="the bot's lock file, whose modified time is its last start (a "
+                              "session is final only after a restart that follows its close; "
+                              "default: <data-dir>/tbot.lock)")
+    nightly.add_argument("--float", type=float, default=5000.0, dest="float_dollars",
+                         help="the virtual float of each rule's book (default: %(default)s)")
+    nightly.add_argument("--swap-floor-mb", type=float, default=1024.0,
+                         help="stop when free swap is under this (P23; default: %(default)s)")
+    nightly.add_argument("--budget-minutes", type=float, default=45.0,
+                         help="stop between steps after this long (default: %(default)s)")
+    nightly.add_argument("--max-sessions", type=int, default=None,
+                         help="replay at most this many pending sessions in this run")
+    nightly.add_argument("--rerun", default=None, metavar="YYYY-MM-DD",
+                         help="run the newest replayed session again from the state it started "
+                              "from (the same input writes the same rows)")
+    approve = commands.add_parser(
+        "approve", help="the operator approves an S6 pass: sets approved = 1 on its promotion "
+                        "row and stores his words verbatim (refuses without a pass)")
+    approve.add_argument("rule_id")
+    approve.add_argument("--words", required=True, help="the operator's words, stored verbatim")
+    approve.add_argument("--version", type=int, default=None,
+                         help="the rule version, when several have a promotion row")
+    approve.add_argument("--out-dir", default=str(DATA_DIR),
+                         help="where rule_loop.sqlite3 is (default: %(default)s)")
+    canary = commands.add_parser(
+        "canary", help="run the S6 canary (10,000 null series per shape; about an hour at full "
+                       "size) and record the verdict: S6 is not available until it passes")
+    canary.add_argument("--out-dir", default=str(DATA_DIR),
+                        help="where rule_loop.sqlite3 is (default: %(default)s)")
+    canary.add_argument("--series", type=int, default=stats.CANARY_SERIES,
+                        help="null series per shape (default: %(default)s; fewer never passes)")
+    canary.add_argument("--seed", type=int, default=20261117,
+                        help="the registered seed (default: %(default)s)")
+    canary.add_argument("--reason", default=None,
+                        help="why another seed than the registered one (without it another seed "
+                             "is refused; the run is kept and never decides)")
+    canary.add_argument("--resamples", type=int, default=stats.S6_RESAMPLES,
+                        help="bootstrap resamples of each decision (default: %(default)s, the "
+                             "registered level; fewer never passes)")
     return parser
 
 
@@ -356,13 +426,110 @@ def _parity(out: TextIO, args: argparse.Namespace, env: Mapping[str, str] | None
     return 0
 
 
+def _nightly(out: TextIO, args: argparse.Namespace, env: Mapping[str, str] | None,
+             now: dt.datetime, clock: Callable[[], dt.datetime] | None,
+             swap_free_mb: Callable[[], float | None] | None) -> int:
+    """The nightly loop (T3.1, T3.4). Prints what it did; the exit code is 0 done or off, 1
+    refused or stopped early, 2 failed."""
+    from tbot.shadow_learning.rules.research import nightly
+
+    data_dir = Path(args.data_dir)
+    out_dir = Path(args.out_dir) if args.out_dir else data_dir
+    rerun = None if args.rerun is None else dt.date.fromisoformat(args.rerun)
+    cfg = nightly.NightlyConfig(
+        out_dir=out_dir, data_dir=data_dir,
+        book_root=Path(args.book_root) if args.book_root else data_dir / "parquet",
+        rules_root=Path(args.rules_root), trials_json=Path(args.trials_json),
+        config_cache=Path(args.config_cache), env=_environment(args.launchagent_env,
+                                                               args.env_file, env),
+        ledger_path=Path(args.ledger) if args.ledger else data_dir / "tbot.sqlite3",
+        bot_lock=Path(args.bot_lock) if args.bot_lock else data_dir / "tbot.lock",
+        float_dollars=args.float_dollars, swap_floor_mb=args.swap_floor_mb,
+        budget_minutes=args.budget_minutes, max_sessions=args.max_sessions, rerun_session=rerun)
+    kwargs: dict[str, Any] = {}
+    if swap_free_mb is not None:
+        kwargs["swap_free_mb"] = swap_free_mb
+    done = nightly.run_nightly(cfg, now=now, clock=clock, **kwargs)
+    _say(out, *done.lines)
+    return done.exit_code
+
+
+def _approve(out: TextIO, args: argparse.Namespace, now: dt.datetime,
+             isatty: Callable[[], bool], ask: Callable[[str], str]) -> int:
+    """The operator's approval of an S6 pass. It needs his terminal and the rule id typed by him: an
+    approval unlocks a paper setting, so it is never one command an agent can run. Never run by an
+    agent."""
+    from tbot.shadow_learning.rules.research import loop_db
+
+    if not isatty():
+        _say(out, "REFUSED: approve is the operator's: it needs his terminal. Run this command "
+                  "from a terminal; he types the rule id to confirm")
+        return 1
+    path = loop_db.db_path(args.out_dir)
+    if not path.exists():
+        _say(out, f"REFUSED: no loop database at {path}: nothing has passed S6")
+        return 1
+
+    def confirm(pending: Any) -> bool:
+        answer = ask(f"Approve {pending.rule_id} version {pending.version}: set "
+                     f"{pending.paper_setting_key} = {pending.paper_setting_value!r}? "
+                     "Type its rule id to confirm: ")
+        return answer.strip() == pending.rule_id
+
+    conn = loop_db.open_db(args.out_dir)
+    try:
+        done = loop_db.approve_promotion(conn, args.rule_id, args.words, now=now,
+                                         version=args.version, confirm=confirm)
+    except loop_db.ApprovalRefused as exc:
+        _say(out, f"REFUSED: {exc}")
+        return 1
+    finally:
+        conn.close()
+    _say(out, f"APPROVED {done.rule_id} version {done.version}: "
+              f"{done.paper_setting_key} = {done.paper_setting_value!r} (S6 passed "
+              f"{done.s6_passed_at}, run {done.run_id})",
+         "his words are stored verbatim; the loop writes no setting, and the Apply gate reads "
+         "this row")
+    return 0
+
+
+def _canary(out: TextIO, args: argparse.Namespace, now: dt.datetime) -> int:
+    """Run the S6 canary and keep its verdict. Slow at full size."""
+    from tbot.shadow_learning.rules.research import loop_db, stage_engine
+
+    if args.seed != stage_engine.REGISTERED_CANARY_SEED and not (args.reason or "").strip():
+        _say(out, f"REFUSED: another seed needs --reason: the registered seed is "
+                  f"{stage_engine.REGISTERED_CANARY_SEED}, and only the first complete run at it "
+                  "decides; a run at another seed is kept and never decides")
+        return 1
+    result = stats.canary(series_per_shape=args.series, seed=args.seed,
+                          resamples=args.resamples)
+    conn = loop_db.open_db(args.out_dir)
+    try:
+        standing = stage_engine.record_canary(conn, result, now=now, seed=args.seed,
+                                              resamples=args.resamples, reason=args.reason)
+    finally:
+        conn.close()
+    _say(out, f"canary: this run {'passed' if result.passed else 'did NOT pass'} "
+              f"(false passes {result.false_passes}, allowance {result.allowance} in "
+              f"{result.series_per_shape} series a shape); the standing verdict is "
+              f"{'PASSED' if standing else 'NOT passed'} (the first complete run at the "
+              f"registered seed decides)",
+         *[f"  not complete: {why}" for why in result.incomplete_reasons])
+    return 0 if standing else 1
+
+
 def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = None,
          now: dt.datetime | None = None, isatty: Callable[[], bool] | None = None,
-         ask: Callable[[str], str] | None = None, out: TextIO | None = None) -> int:
+         ask: Callable[[str], str] | None = None, out: TextIO | None = None,
+         clock: Callable[[], dt.datetime] | None = None,
+         swap_free_mb: Callable[[], float | None] | None = None) -> int:
     """Run one command. The keyword arguments are for tests; a person supplies none."""
     args = build_parser().parse_args(argv)
     out = sys.stdout if out is None else out
-    now = dt.datetime.now(ET) if now is None else now
+    if now is None:
+        now = dt.datetime.now(ET)
+        clock = clock or (lambda: dt.datetime.now(ET))
     isatty = sys.stdin.isatty if isatty is None else isatty
     ask = input if ask is None else ask
     try:
@@ -379,6 +546,12 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
             return _replay(out, args, env, now)
         if args.command == "parity":
             return _parity(out, args, env, now)
+        if args.command == "nightly":
+            return _nightly(out, args, env, now, clock, swap_free_mb)
+        if args.command == "approve":
+            return _approve(out, args, now, isatty, ask)
+        if args.command == "canary":
+            return _canary(out, args, now)
 
         dead = vocab.load_dead_families(args.dead_families)
         frozen = _freeze(args, env, now)
