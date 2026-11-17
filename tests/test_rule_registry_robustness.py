@@ -215,9 +215,9 @@ def test_the_count_fell_when_the_count_file_was_deleted(env):
         register(env, numbered(env, i))
     before = store.trial_count(env.root, env.trials).total
     (env.root / "trial_count.json").unlink()
-    with pytest.raises(store.TrialCountError, match="count file"):
+    with pytest.raises(store.TrialCountError, match="is missing"):
         store.trial_count(env.root, env.trials)
-    with pytest.raises(store.TrialCountError):
+    with pytest.raises(store.TrialCountError, match="is missing"):
         register(env, numbered(env, 9))
     assert before == 6
 
