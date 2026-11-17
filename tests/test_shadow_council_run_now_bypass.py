@@ -204,6 +204,13 @@ def test_a_click_naming_one_strategy_only_reviews_that_strategys_own_proposals(
                         lambda self, primary, backup, row, now, day: (
                             reviewed.append(row.strategy) or None))
 
+    # The day's normal run comes first (G11, 17 Nov 2026): a named click that arrives before
+    # it widens to every proposal, see
+    # tests/test_a_scoped_click_before_the_councils_first_run_skipped_the_days_run.py.
+    rig.shadow._ask_council(PassReport(at=rig.clock.now), rig.clock.now)
+    assert sorted(reviewed) == ["macd_rsi", "signal_desk"]
+    reviewed.clear()
+
     request_id = _click(rig, et(9, 0), strategy="macd_rsi")
     _mark_tuner_consumed(rig, request_id)
     rig.at(9, 0)

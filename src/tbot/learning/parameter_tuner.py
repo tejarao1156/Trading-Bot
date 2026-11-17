@@ -876,14 +876,17 @@ def last_nightly_run_date(data_dir: str | Path) -> dt.date | None:
         return None
     try:
         raw = json.loads(path.read_text())
-        return dt.date.fromisoformat(raw["last_run_date"])
+        stamped = raw["last_run_date"]
+        if stamped is None:
+            return None             # written on purpose: no pass has stamped a day (G11)
+        return dt.date.fromisoformat(stamped)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         log.warning("parameter-tuner nightly state at %s unreadable (%s); "
                    "treating as not yet run today", path, exc)
         return None
 
 
-def _mark_nightly_run(data_dir: str | Path, day: dt.date, *,
+def _mark_nightly_run(data_dir: str | Path, day: dt.date | None, *,
                       run_now_request_id: int | None = None) -> None:
     """Atomic write: a temp file in the same directory, then a rename (the same
     durability `opening_drive`'s own `FiredLog.save` and the other nightly runner's
@@ -895,15 +898,26 @@ def _mark_nightly_run(data_dir: str | Path, day: dt.date, *,
     read and carried forward, so an ordinary pass immediately after a bypassed one cannot
     un-consume the id the bypass just recorded (which would otherwise let a stale,
     already-acted-on request be treated as pending again the next time this file is read).
+
+    ``day`` ``None`` (G11, 17 Nov 2026) means "do not stamp a day": the stored
+    ``last_run_date`` is carried forward as it was, and only the cursor moves. A bypass pass
+    that runs BEFORE that session's close passes ``None``, so the after-close pass, the one
+    that sees the whole session, still runs the same day. Stamping today there made that
+    pass read as already done (found live on 16 Nov 2026: a click at 10:57 ET).
     """
     path = _nightly_state_path(data_dir)
     if run_now_request_id is None:
         run_now_request_id = last_consumed_run_now_id(data_dir)
+    if day is None:
+        kept = last_nightly_run_date(data_dir)
+        stamped = None if kept is None else kept.isoformat()
+    else:
+        stamped = day.isoformat()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
     try:
         with os.fdopen(fd, "w") as fh:
-            json.dump({"last_run_date": day.isoformat(),
+            json.dump({"last_run_date": stamped,
                       "last_run_now_request_id": run_now_request_id}, fh)
             fh.flush()
             os.fsync(fh.fileno())
@@ -971,6 +985,12 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: dict, *,
     and it never touches :func:`propose_nudge`'s own 20-trade floor, which this function
     calls exactly the same way either way. ``config["run_now_trigger_enabled"]`` (default
     ``True``) is the kill switch; a prod profile pins this to ``False`` elsewhere.
+
+    **A bypass before the close does not use up the day (G11, 17 Nov 2026).** It records the
+    consumed request id and leaves ``last_run_date`` as it was, so the ordinary after-close
+    pass, the one that sees the whole session's outcomes, still runs that day. Only an
+    unscoped bypass at or after the close, and every ordinary pass, stamp the date as today:
+    a bypass that named one strategy never does, because it covered that strategy only.
     """
     if now.tzinfo is None:
         raise ValueError("maybe_run_nightly: now must be timezone-aware")
@@ -990,5 +1010,12 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: dict, *,
             return None
     scope = strategy_for_request(conn, pending_id) if run_now_pending else None
     outcomes = run_nightly_proposals(conn, config, now=now, strategy=scope)
-    _mark_nightly_run(data_dir, local.date(), run_now_request_id=pending_id)
+    # G11 (17 Nov 2026): a bypass pass before this session's close records the consumed id
+    # but does NOT stamp the day, so the after-close pass still runs. A pass that NAMED one
+    # strategy never stamps the day either, even after the close (G11 review F1): it covered
+    # one strategy only, and the bot's first cycle after the close can come after the click
+    # (or the bot was down at the close). An ordinary pass, and an unscoped bypass at or after
+    # the close, cover every strategy, so they stamp today.
+    stamp = None if (now < session.close or scope is not None) else local.date()
+    _mark_nightly_run(data_dir, stamp, run_now_request_id=pending_id)
     return outcomes
