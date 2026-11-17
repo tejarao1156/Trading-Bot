@@ -16,7 +16,14 @@ import pytest
 
 from tbot.shadow_learning.rules import schema as sc
 from tbot.shadow_learning.rules import store
-from tests._rule_loop_support import NOW, frozen_for_tests, good_rule, with_path, write_trials
+from tests._rule_loop_support import (
+    NOW,
+    frozen_for_tests,
+    good_rule,
+    seed_rule,
+    with_path,
+    write_trials,
+)
 
 
 @pytest.fixture
@@ -174,9 +181,7 @@ def test_a_full_candidate_list_stopped_an_observed_rule(env):
 
 
 def test_a_control_used_up_a_candidate_slot_or_a_trial(env):
-    control = sc.validate_rule(
-        good_rule(rule_id="long_term@base", status_wanted="control", paper_setting=None,
-                  stated_reason=None), frozen=env.frozen)
+    control = sc.validate_rule(seed_rule("long_term@base"), frozen=env.frozen)
     before = store.trial_count(env.root, env.trials)
     done = register(env, control)
     assert isinstance(done, store.Registration) and done.counted is False

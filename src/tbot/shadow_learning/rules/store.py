@@ -50,6 +50,7 @@ from pathlib import Path
 from typing import Any
 
 from tbot.shadow_learning.rules import schema as sc
+from tbot.shadow_learning.rules import vocabulary as vocab
 
 __all__ = [
     "MAX_CANDIDATES", "MAX_OBSERVED", "Layout", "Registered", "Registration",
@@ -266,6 +267,13 @@ def standing(root: str | Path) -> Standing:
     return _standing(read_log(root))
 
 
+def _machine_ancestors(events: Sequence[Mapping[str, Any]], rule_id: str
+                       ) -> list[Mapping[str, Any]]:
+    """Every registered version of ``rule_id`` made by a model, the council or a learner."""
+    return [ev for ev in events if ev["event"] == "registered" and ev["rule_id"] == rule_id
+            and ev["origin"] in vocab.MACHINE_ORIGINS]
+
+
 def _decide(events: Sequence[Mapping[str, Any]], rule: sc.Rule) -> sc.Refusal | None:
     """Would the log let this rule in? Pure: the duplicate, version and cap rules."""
     def no(*reasons: str) -> sc.Refusal:
@@ -293,6 +301,17 @@ def _decide(events: Sequence[Mapping[str, Any]], rule: sc.Rule) -> sc.Refusal | 
     elif rule.data["parent"] != last["hash"]:
         return no(f"parent {rule.data['parent']} is not the hash of {rule.rule_id} version "
                   f"{last['version']} ({last['hash']})")
+    ancestors = _machine_ancestors(events, rule.rule_id)
+    if ancestors and rule.status_wanted != "control":
+        names = ", ".join(f"version {ev['version']} by {ev['origin']}" for ev in ancestors)
+        if rule.data["paper_setting"] is not None:
+            return no(f"{rule.rule_id} has a machine ancestor ({names}): a rule whose lineage a "
+                      "model, the council or a learner touched may not carry a paper_setting; "
+                      "a person writes the rule afresh under a new id")
+        if rule.status_wanted == "candidate" and last is not None \
+                and last["status"] == "observed":
+            return no(f"{rule.rule_id} has a machine ancestor ({names}): it may not move from "
+                      "observed to candidate; a person writes the rule afresh under a new id")
     status = rule.status_wanted
     cap = {"candidate": MAX_CANDIDATES, "observed": MAX_OBSERVED}.get(status)
     if cap is not None:
@@ -539,6 +558,7 @@ def register(root: str | Path, rule: sc.Rule, *, trials_json: str | Path,
             "event": "registered", "rule_id": rule.rule_id, "version": rule.version,
             "hash": rule.rule_hash, "origin": rule.origin, "status": rule.status_wanted,
             "file": name, "file_sha256": digest, "counted": counted,
+            "machine_ancestor": bool(_machine_ancestors(events, rule.rule_id)),
             "trial_count_after": after, "recovered": recovered}, now=now)
     return Registration(rule_id=rule.rule_id, version=rule.version, rule_hash=rule.rule_hash,
                         path=final, counted=counted, trial_count=after)

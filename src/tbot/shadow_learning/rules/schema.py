@@ -35,9 +35,9 @@ not only the first. Each numeric range is the settings table's own range
 (``config_table.BOUNDS``) where the settings table has one for the same quantity, so a rule
 cannot ask for more than the bot could be set to.
 
-**The hash** is a SHA-256 of the canonical JSON of ``entry``, ``instrument``, ``exit``,
-``risk`` and the hashed part of ``frozen_config`` (its values and declared constants; where
-the freeze came from is not hashed) and nothing else. A renamed rule is therefore a
+**The hash** is a SHA-256 of the canonical JSON of the vocabulary version, ``entry``,
+``instrument``, ``exit``, ``risk`` and the hashed part of ``frozen_config`` (its values and
+declared constants; where the freeze came from is not hashed) and nothing else. A renamed rule is therefore a
 duplicate; and a header field that is NOT hashed (``paper_setting``, the hypothesis) is
 protected another way: the store keeps a digest of the whole file in its log.
 
@@ -56,6 +56,7 @@ from typing import Any
 
 from tbot.config import DEFAULTS
 from tbot.shadow_learning.research.lab_gates import NEVER_LOOSENED
+from tbot.shadow_learning.rules import bases
 from tbot.shadow_learning.rules import vocabulary as vocab
 from tbot.shadow_learning.rules.frozen import FrozenConfig, FrozenConfigError
 from tbot.storage.config_table import BOUNDS, NEVER_SHARED, validate_overlay
@@ -187,11 +188,14 @@ def render_file(data: Mapping[str, Any]) -> str:
 
 
 def rule_hash(data: Mapping[str, Any]) -> str:
-    """SHA-256 over entry, instrument, exit, risk and the hashed part of the frozen config."""
+    """SHA-256 over the vocabulary version, entry, instrument, exit, risk and the hashed part of
+    the frozen config. The vocabulary version is in it because a feature that is recomputed
+    under a new version is a different rule even when its words are the same."""
     frozen = data.get("frozen_config")
     if not isinstance(frozen, Mapping):
         raise ValueError("a rule with no frozen config has no hash")
     part = {
+        "vocabulary": data["vocabulary"],
         "entry": data["entry"], "instrument": data.get("instrument"), "exit": data["exit"],
         "risk": data.get("risk"),
         "frozen_config": {k: frozen[k] for k in ("schema", "values", "declared")},
@@ -575,6 +579,10 @@ def _why_not_a_paper_setting(key: Any) -> str | None:
     if key in NEVER_SHARED:
         return (f"{key} is never shared through the settings table (a path, credential, "
                 "identity or mode flag)")
+    if key == "long_term_target_dte":
+        return (f"{key} has no field in the rule format (a rule says the smallest and largest "
+                "expiry, not the one it prefers), so no rule can be equal to the strategy that "
+                "setting would make")
     named = (("capital", "a capital key"), ("drawdown", "a halt key"), ("halt", "a halt key"),
              ("kill", "a kill-switch key"), ("stop", "an exit key"),
              ("take_profit", "an exit key"), ("hold", "an exit key"),
@@ -588,14 +596,72 @@ def _why_not_a_paper_setting(key: Any) -> str | None:
             f"{list(vocab.PAPER_SETTING_KEYS)}")
 
 
-def _paper_setting(c: _Check, raw: Any, *, origin: str | None, base: str | None,
-                   instrument: Mapping[str, Any] | None, risk: Mapping[str, Any] | None,
-                   frozen: FrozenConfig | None) -> dict[str, Any] | None:
+PAPER_SETTING_FIELD = {
+    "long_term_max_fires_per_day": ("risk", "entries_per_day"),
+    "long_term_min_dte": ("instrument", "dte_min"),
+    "long_term_max_dte": ("instrument", "dte_max"),
+}
+"""The one field of the rule each allowed key stands for."""
+
+
+def _diff(expected: Any, actual: Any, path: str) -> list[str]:
+    """Where ``actual`` differs from ``expected``, one line each, by path."""
+    if isinstance(expected, Mapping) and isinstance(actual, Mapping):
+        out: list[str] = []
+        for key in sorted(set(expected) | set(actual)):
+            out += _diff(expected.get(key, "<missing>"), actual.get(key, "<missing>"),
+                         f"{path}.{key}")
+        return out
+    return [] if expected == actual else [
+        f"{path} is {actual!r} in the rule but {expected!r} in the strategy"]
+
+
+def _loosening(key: str, value: int, config: Mapping[str, Any]) -> str | None:
+    """Why ``value`` loosens what the freeze says, or None if it only tightens or keeps it.
+
+    A rule's setting may make paper MORE careful than the freeze and never less: more entries
+    a day, a shorter minimum expiry or an expiry beyond what the book records and the chain
+    fetch warms would each widen what the strategy buys."""
+    if key == "long_term_max_fires_per_day":
+        limit = config[key]
+        return None if value <= limit else (
+            f"{key}={value} would loosen the frozen {limit}: a rule's setting may only tighten")
+    if key == "long_term_min_dte":
+        limit = config[key]
+        return None if value >= limit else (
+            f"{key}={value} would loosen the frozen {limit}: a rule's setting may only tighten")
+    ceiling = min(config["long_term_max_dte"], config["option_book_max_dte"],
+                  config["chain_warm_max_dte"])
+    return None if value <= ceiling else (
+        f"{key}={value} would loosen the ceiling of {ceiling} (the smallest of the frozen "
+        f"long_term_max_dte {config['long_term_max_dte']}, option_book_max_dte "
+        f"{config['option_book_max_dte']} and chain_warm_max_dte {config['chain_warm_max_dte']}): "
+        "a rule's setting may only tighten")
+
+
+def _paper_setting(c: _Check, raw: Any, *, origin: str | None, blocks: Mapping[str, Any],
+                   config: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Check a ``paper_setting``. ``blocks`` holds the rule's normalised entry, instrument,
+    exit and risk; ``config`` is its freeze (the code defaults when it has none yet).
+
+    A setting is accepted only if all of these hold (register R3b-B2, review B3-B5):
+    the origin is a person (not a model, the council or a learner); the key is on the
+    allow-list; the rule's base is ``long_term``; the value is inside the settings table's
+    range and only TIGHTENS what the freeze says; and the rule equals the ``long_term``
+    strategy written from the same freeze in every block except the one field the key stands
+    for. The last check is what makes the setting mean "paper becomes this rule".
+
+    **Not checked here, and a T5.6 task:** the replay-equivalence check of R3b-B2 (that
+    ``long_term@base`` replayed with the setting applied reproduces this rule's own lots
+    exactly). Equality of the blocks says the rule is written as the strategy would be; only a
+    replay says it behaves as the strategy would. A setting must not reach paper before that
+    check has passed.
+    """
     if raw is None:
         return None
-    if origin in vocab.MODEL_ORIGINS:
-        c.bad("paper_setting", f"a {origin} rule may carry no paper_setting: nothing a model "
-              "or the council wrote may reach a paper setting")
+    if origin in vocab.MACHINE_ORIGINS:
+        c.bad("paper_setting", f"a {origin} rule may carry no paper_setting: nothing a model, "
+              "the council or a learner wrote may reach a paper setting")
         return None
     node = c.obj(raw, "paper_setting", "paper_setting")
     if node is None or "key" not in node or "value" not in node:
@@ -605,32 +671,48 @@ def _paper_setting(c: _Check, raw: Any, *, origin: str | None, base: str | None,
     if why is not None:
         c.bad("paper_setting.key", why)
         return None
-    if base != "long_term":
-        c.bad("paper_setting", f"{key} is a long_term setting, but this rule's base is {base!r}")
+    entry = blocks["entry"]
+    if entry is None or entry["base"] != "long_term":
+        c.bad("paper_setting", f"{key} is a long_term setting, but this rule's base is "
+              f"{entry['base'] if entry else None!r}")
         return None
     accepted, complaints = validate_overlay({key: value}, dict(DEFAULTS))
     if complaints or key not in accepted:
         c.bad("paper_setting.value", "; ".join(complaints) or f"{value!r} was not accepted")
         return None
     value = accepted[key]
-    own = {"long_term_max_fires_per_day": ("risk", risk, "entries_per_day"),
-           "long_term_min_dte": ("instrument", instrument, "dte_min"),
-           "long_term_max_dte": ("instrument", instrument, "dte_max")}.get(key)
-    if own is not None:
-        block, values, field = own
-        if values is not None and values.get(field) is not None and values[field] != value:
-            c.bad("paper_setting.value", f"{key}={value} does not make the coded strategy equal "
-                  f"this rule: the rule's {block}.{field} is {values[field]}")
-            return None
-    dte_keys = ("long_term_min_dte", "long_term_target_dte", "long_term_max_dte")
-    if key in dte_keys:
-        book = {k: (frozen[k] if frozen is not None and k in frozen else DEFAULTS[k])
-                for k in dte_keys}
-        book[key] = value
-        if not book[dte_keys[0]] <= book[dte_keys[1]] <= book[dte_keys[2]]:
+    try:
+        loosens = _loosening(key, value, config)
+        dte = {k: config[k] for k in ("long_term_min_dte", "long_term_target_dte",
+                                      "long_term_max_dte")}
+        derived = bases.base_blocks("long_term", config)
+    except LookupError as exc:
+        c.bad("paper_setting", f"the freeze lacks {exc}: the setting cannot be judged")
+        return None
+    if loosens is not None:
+        c.bad("paper_setting.value", loosens)
+        return None
+    if key in dte:
+        dte[key] = value
+        if not dte["long_term_min_dte"] <= dte["long_term_target_dte"] <= dte["long_term_max_dte"]:
             c.bad("paper_setting.value", f"{key}={value} breaks the order min_dte <= "
-                  f"target_dte <= max_dte against the other two ({book})")
+                  f"target_dte <= max_dte against the other two ({dte})")
             return None
+    if derived is None:
+        c.bad("paper_setting", "the long_term strategy cannot be written from this freeze, so "
+              "the rule cannot be compared with it")
+        return None
+    block, field = PAPER_SETTING_FIELD[key]
+    derived[block][field] = value
+    if any(blocks[name] is None for name in derived):
+        return None                               # a block already failed; it was said
+    diffs = _diff(derived, dict(blocks), "rule")
+    if diffs:
+        c.bad("paper_setting", f"{key}={value} would not make the coded strategy equal this "
+              "rule: it must equal the long_term strategy in every block except "
+              f"{block}.{field}; " + "; ".join(diffs[:6])
+              + (f"; and {len(diffs) - 6} more" if len(diffs) > 6 else ""))
+        return None
     return {"key": key, "value": value}
 
 
@@ -730,31 +812,9 @@ def validate_rule(raw: Any, *, frozen: FrozenConfig | None = None,
             risk = _risk(c, value)
     exit_ = _exit(c, node.get("exit")) if "exit" in node else None
 
-    # status against origin and the control list.
-    if origin in ("model", "council", "learner") and status is not None and status != "observed":
-        c.bad("status_wanted", f"a rule made by {origin} enters as 'observed', not {status!r}")
-    if status == "control" and origin not in ("model", "council", "learner"):
-        want = vocab.CONTROL_RULE_IDS.get(rule_id or "")
-        if want is None:
-            c.bad("status_wanted", f"{rule_id!r} is not a control: only "
-                  f"{sorted(vocab.CONTROL_RULE_IDS)} may ask for 'control'")
-        elif base is not None and base != want:
-            c.bad("status_wanted", f"control {rule_id} copies the {want} strategy, but the "
-                  f"entry base is {base!r}")
-        if entry is not None and (entry["conditions"] or entry["window"] is not None
-                                  or entry["direction"] != "base"):
-            c.bad("entry", "a control copies a live strategy as it is: no conditions, no "
-                  "window, direction 'base'")
-        if node.get("paper_setting") is not None:
-            c.bad("paper_setting", "a control carries no paper_setting")
-    elif rule_id in vocab.CONTROL_RULE_IDS and status is not None and status != "control":
-        c.bad("status_wanted", f"{rule_id} names a control, so its status must be 'control'")
-
-    paper = _paper_setting(c, node.get("paper_setting"), origin=origin, base=base,
-                           instrument=instrument, risk=risk, frozen=frozen) \
-        if "paper_setting" in node else None
-
-    # frozen config: written by the loop, never by hand.
+    # frozen config: written by the loop, never by hand. Rebuilt FIRST on a read-back, so that
+    # everything below is judged against the freeze the rule was registered under and not
+    # against today's defaults (review B2).
     frozen_record: dict[str, Any] | None = None
     if registered:
         raw_frozen = node.get("frozen_config")
@@ -770,6 +830,38 @@ def validate_rule(raw: Any, *, frozen: FrozenConfig | None = None,
         c.bad("frozen_config", "is written by the loop at registration, never by hand")
     if frozen is not None:
         frozen_record = frozen.record()
+    config = bases.config_for(frozen)
+    blocks = {"entry": entry, "instrument": instrument, "exit": exit_, "risk": risk}
+
+    # status against origin and the control list.
+    if origin in vocab.MACHINE_ORIGINS and status is not None and status != "observed":
+        c.bad("status_wanted", f"a rule made by {origin} enters as 'observed', not {status!r}")
+    if status == "control" and origin not in vocab.MACHINE_ORIGINS:
+        want = vocab.CONTROL_RULE_IDS.get(rule_id or "")
+        if want is None:
+            c.bad("status_wanted", f"{rule_id!r} is not a control: only "
+                  f"{sorted(vocab.CONTROL_RULE_IDS)} may ask for 'control'")
+        elif base is not None and base != want:
+            c.bad("status_wanted", f"control {rule_id} copies the {want} strategy, but the "
+                  f"entry base is {base!r}")
+        elif all(blocks[name] is not None for name in blocks):
+            derived = bases.base_blocks(want, config)
+            if derived is None:
+                c.bad("status_wanted", f"the {want} strategy cannot be written from this "
+                      "freeze, so a control for it cannot be checked")
+            else:
+                diffs = _diff(derived, blocks, "rule")
+                if diffs:
+                    c.bad("status_wanted", f"control {rule_id} must be the {want} strategy as "
+                          "the freeze runs it; " + "; ".join(diffs[:6])
+                          + (f"; and {len(diffs) - 6} more" if len(diffs) > 6 else ""))
+        if node.get("paper_setting") is not None:
+            c.bad("paper_setting", "a control carries no paper_setting")
+    elif rule_id in vocab.CONTROL_RULE_IDS and status is not None and status != "control":
+        c.bad("status_wanted", f"{rule_id} names a control, so its status must be 'control'")
+
+    paper = _paper_setting(c, node.get("paper_setting"), origin=origin, blocks=blocks,
+                           config=config) if "paper_setting" in node else None
 
     # dead families: a rule in one needs a stated reason.
     normalised: dict[str, Any] = {

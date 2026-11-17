@@ -16,7 +16,15 @@ from tbot.shadow_learning.rules import frozen as fz
 from tbot.shadow_learning.rules import schema as sc
 from tbot.shadow_learning.rules import vocabulary as vocab
 from tbot.storage.config_table import BOUNDS
-from tests._rule_loop_support import DROP, NOW, frozen_for_tests, good_rule, with_path
+from tests._rule_loop_support import (
+    DROP,
+    NOW,
+    frozen_for_tests,
+    good_rule,
+    one_a_day_setting,
+    seed_rule,
+    with_path,
+)
 
 
 def refusal(raw, **kw):
@@ -193,18 +201,55 @@ def test_a_non_model_rule_without_an_instrument_or_risk_block_was_accepted():
 def test_a_control_was_accepted_under_any_name():
     raw = good_rule(status_wanted="control", paper_setting=None, stated_reason=None)
     assert "control" in refusal(raw).reason
-    ok = good_rule(rule_id="long_term@base", status_wanted="control", paper_setting=None,
-                   stated_reason=None)
-    accepted(ok)
+    accepted(seed_rule("long_term@base"))
 
 
 def test_a_control_with_the_wrong_base_or_conditions_was_accepted():
-    ok = good_rule(rule_id="long_term@base", status_wanted="control", paper_setting=None,
-                   stated_reason=None)
+    ok = seed_rule("long_term@base")
     refusal(with_path(ok, "entry.base", "macd_rsi"))
     refusal(with_path(ok, "entry.conditions",
                       [{"feature": "rsi5", "op": "<", "value": 30.0}]))
-    refusal({**ok, "paper_setting": {"key": "long_term_max_fires_per_day", "value": 1}})
+    refusal({**ok, "paper_setting": one_a_day_setting()})
+
+
+@pytest.mark.parametrize("name, path, value, word", [
+    ("long_term@base", "exit.stop_fraction", 0.10, "stop_fraction"),
+    ("long_term@base", "instrument.cost_cap", 50.0, "cost_cap"),
+    ("long_term@base", "risk.max_open_lots", 1, "max_open_lots"),
+    ("long_term@base", "instrument.dte_min", 21, "dte_min"),
+    ("long_term@base", "exit.overnight", False, "overnight"),
+    ("opening_drive@base", "exit.rungs",
+     [{"kind": "target", "fraction": "base"}], "rungs"),
+    ("opening_drive@base", "risk.entries_per_day", 1, "entries_per_day"),
+    ("macd_rsi@base", "instrument.dte_min", 0, "dte_min"),
+    ("macd_rsi@base", "risk.cooloff_minutes", 0, "cooloff_minutes"),
+])
+def test_a_control_whose_blocks_are_not_the_strategys_was_accepted(name, path, value, word):
+    """A control is the live strategy as the freeze runs it; a control that says otherwise
+    would make every rule measured against it a comparison with a strategy that does not exist."""
+    ok = seed_rule(name)
+    accepted(ok)
+    out = refusal(with_path(ok, path, value))
+    assert word in out.reason and "must be the" in out.reason
+
+
+def test_a_control_is_checked_against_the_freeze_not_the_code_defaults(tmp_path):
+    frozen = frozen_for_tests(tmp_path, rows={"long_term_stop_fraction": 0.25})
+    ok = seed_rule("long_term@base")
+    assert "stop_fraction" in refusal(ok, frozen=frozen).reason
+    accepted(with_path(ok, "exit.stop_fraction", 0.25), frozen=frozen)
+
+
+def test_a_registered_control_was_judged_by_the_freeze_it_was_registered_under(tmp_path):
+    frozen = frozen_for_tests(tmp_path, rows={"long_term_stop_fraction": 0.25})
+    control = accepted(with_path(seed_rule("long_term@base"), "exit.stop_fraction", 0.25),
+                       frozen=frozen)
+    accepted(control.data, registered=True)
+
+
+@pytest.mark.parametrize("name", ["long_term@base", "opening_drive@base", "macd_rsi@base"])
+def test_every_control_seed_is_the_strategy_as_the_default_freeze_runs_it(name):
+    accepted(seed_rule(name))
 
 
 # ===================================================================== entry
@@ -539,12 +584,18 @@ def test_a_number_written_two_ways_hashed_two_ways(tmp_path):
     refusal(with_path(good_rule(), "instrument.dte_min", 14.0))
 
 
+def test_a_rule_under_another_vocabulary_version_hashed_the_same(tmp_path):
+    """A feature recomputed under a new vocabulary is another rule, whatever its words say."""
+    rule = accepted(good_rule(), frozen=frozen_for_tests(tmp_path))
+    assert sc.rule_hash({**rule.data, "vocabulary": 2}) != rule.rule_hash
+
+
 def test_the_hash_is_the_sha256_of_the_canonical_five_blocks(tmp_path):
     import hashlib
     rule = accepted(good_rule(), frozen=frozen_for_tests(tmp_path))
     d = rule.data
     expected = hashlib.sha256(sc.canonical_json({
-        "entry": d["entry"], "instrument": d["instrument"], "exit": d["exit"], "risk": d["risk"],
+        "vocabulary": d["vocabulary"], "entry": d["entry"], "instrument": d["instrument"], "exit": d["exit"], "risk": d["risk"],
         "frozen_config": {k: d["frozen_config"][k] for k in ("schema", "values", "declared")},
     }).encode("utf-8")).hexdigest()
     assert rule.rule_hash == expected == sc.rule_hash(d)

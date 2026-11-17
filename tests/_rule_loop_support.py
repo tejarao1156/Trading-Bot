@@ -21,6 +21,9 @@ NOW = dt.datetime(2026, 11, 17, 18, 30, tzinfo=dt.UTC)
 def good_rule(**overrides: Any) -> dict[str, Any]:
     """An authored rule that validates (a ``long_term``-based rule with a stated reason).
 
+    It equals the ``long_term`` strategy except for one entry a day. For the rule that makes
+    paper equal it, add ``paper_setting=one_a_day_setting()``.
+
     A keyword replaces a whole top-level field; use :func:`with_path` for a nested edit.
     """
     rule: dict[str, Any] = {
@@ -36,7 +39,7 @@ def good_rule(**overrides: Any) -> dict[str, Any]:
                          "direction claim.",
         "status_wanted": "candidate",
         "operator_words": None,
-        "paper_setting": {"key": "long_term_max_fires_per_day", "value": 1},
+        "paper_setting": None,
         "entry": {
             "base": "long_term",
             "direction": "base",
@@ -129,3 +132,16 @@ def write_dead_families(path: Path, ids: list[str] | None = None, **envelope: An
     families = [f for f in real["families"] if ids is None or f["id"] in ids]
     path.write_text(json.dumps({**real, "families": families, **envelope}))
     return path
+
+
+def one_a_day_setting() -> dict[str, Any]:
+    """The ``paper_setting`` that makes paper equal :func:`good_rule` (one entry a day)."""
+    return {"key": "long_term_max_fires_per_day", "value": 1}
+
+
+SEED_DIR = Path(__file__).resolve().parents[1] / "rules" / "seed"
+
+
+def seed_rule(name: str) -> dict[str, Any]:
+    """A seed rule file as authored, e.g. ``seed_rule("long_term@base")`` (a valid control)."""
+    return json.loads((SEED_DIR / f"{name}.json").read_text())

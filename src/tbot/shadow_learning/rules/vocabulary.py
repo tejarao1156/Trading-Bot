@@ -39,7 +39,7 @@ from tbot.shadow_learning.rules.frozen import FrozenConfig, FrozenConfigError
 
 __all__ = [
     "BASES", "CONTROL_RULE_IDS", "DEAD_FAMILIES_FORMAT", "DEAD_FAMILY_MATCH", "DIRECTIONS",
-    "FEATURES", "MODEL_ORIGINS", "NOT_EXPRESSIBLE", "ORIGINS", "PAPER_SETTING_KEYS",
+    "FEATURES", "MACHINE_ORIGINS", "MODEL_ORIGINS", "NOT_EXPRESSIBLE", "ORIGINS", "PAPER_SETTING_KEYS",
     "REFUSED_BASES", "RUNG_KINDS", "SIDES", "STATUSES", "VOCABULARY_VERSION", "DeadFamilies",
     "Feature", "load_dead_families",
 ]
@@ -48,6 +48,10 @@ VOCABULARY_VERSION = 1
 """The version of these lists. A rule file names the version it was written against."""
 
 ORIGINS = ("operator", "claude", "model", "learner", "council")
+MACHINE_ORIGINS = ("model", "learner", "council")
+"""Origins no person wrote. Such a rule enters as ``observed``, may carry no ``paper_setting``,
+and taints its rule id: no later version of it may carry a ``paper_setting`` or be promoted to
+a candidate (the store checks this against every earlier version)."""
 MODEL_ORIGINS = ("model", "council")
 """A rule made by a model or the council has no instrument block and no risk block, enters
 as ``observed`` and may carry no ``paper_setting``. Code fills the instrument and the risk
@@ -172,14 +176,18 @@ and slope, ADX, momentum regime, implied volatility, delta, move from the open, 
 day, position in the session range, spot against the session VWAP; plus the one position-
 relative reading an exit hold needs."""
 
-PAPER_SETTING_KEYS = ("long_term_min_dte", "long_term_target_dte", "long_term_max_dte",
-                      "long_term_max_fires_per_day")
+PAPER_SETTING_KEYS = ("long_term_min_dte", "long_term_max_dte", "long_term_max_fires_per_day")
 """The only settings a rule's ``paper_setting`` may name (register R3b-B2).
 
-An allow-list of ``long_term`` ENTRY-side keys: the expiry band the picker searches and how
-many entries a day it may make. Never a ``*_mode`` key (a tier switch), never a risk, halt,
-kill, capital or exit key, never a key in ``lab_gates.NEVER_LOOSENED``. A key outside this
-tuple is refused with the reason for its kind, never accepted because it is in range."""
+An allow-list of ``long_term`` ENTRY-side keys, each of which has a field in the rule that says
+the same thing: the smallest and largest expiry the picker may choose (``instrument.dte_min``,
+``instrument.dte_max``) and how many entries a day it may make (``risk.entries_per_day``).
+``long_term_target_dte`` is NOT here: the rule has no target-expiry field, so a rule could not
+be equal to the strategy that setting would make. Never a ``*_mode`` key (a tier switch), never
+a risk, halt, kill, capital or exit key, never a key in ``lab_gates.NEVER_LOOSENED``. A key
+outside this tuple is refused with the reason for its kind, never accepted because it is in
+range. A setting may only TIGHTEN what the freeze says (``schema``), and the rule must equal the
+``long_term`` strategy in every block except the one field the key maps to."""
 
 
 # ----------------------------------------------------------------------- dead families
