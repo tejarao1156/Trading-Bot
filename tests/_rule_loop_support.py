@@ -1,0 +1,147 @@
+"""Shared fixtures for the rule-loop tests (LEARNING-LOOP T1.1, T1.2).
+
+A rule that validates, a frozen config built from a fixture settings cache, and a few small
+helpers. Nothing here touches ``~/.trading-bot``: every path is under the caller's ``tmp_path``.
+"""
+from __future__ import annotations
+
+import copy
+import datetime as dt
+import json
+from pathlib import Path
+from typing import Any
+
+from tbot.shadow_learning.rules import frozen as fz
+from tbot.shadow_learning.rules import vocabulary as vocab
+
+NOW = dt.datetime(2026, 11, 17, 18, 30, tzinfo=dt.UTC)
+"""A fixed, timezone-aware instant for every test that stamps something."""
+
+
+def good_rule(**overrides: Any) -> dict[str, Any]:
+    """An authored rule that validates (a ``long_term``-based rule with a stated reason).
+
+    It equals the ``long_term`` strategy except for one entry a day. For the rule that makes
+    paper equal it, add ``paper_setting=one_a_day_setting()``.
+
+    A keyword replaces a whole top-level field; use :func:`with_path` for a nested edit.
+    """
+    rule: dict[str, Any] = {
+        "schema": 1,
+        "vocabulary": 1,
+        "rule_id": "long_term@one_a_day",
+        "version": 1,
+        "parent": None,
+        "origin": "claude",
+        "hypothesis": "One long-term entry a day does better than ten, because the extra "
+                      "entries are the same bet again.",
+        "stated_reason": "Better in 4 of 4 replay sets (n=47); a hold-structure test, not a "
+                         "direction claim.",
+        "status_wanted": "candidate",
+        "operator_words": None,
+        "paper_setting": None,
+        "entry": {
+            "base": "long_term",
+            "direction": "base",
+            "window": None,
+            "conditions": [],
+        },
+        "instrument": {
+            "side": "follow",
+            "dte_min": 14,
+            "dte_max": 90,
+            "delta_min": 0.08,
+            "delta_max": 0.65,
+            "cost_cap": 1000.0,
+            "max_spread_share": 0.05,
+        },
+        "exit": {
+            "stop_fraction": 0.20,
+            "max_hold_minutes": 64800,
+            "overnight": True,
+            "rungs": [{"kind": "target", "fraction": "base"}],
+            "agree": 1,
+            "on_target": "sell",
+        },
+        "risk": {"max_open_lots": 5, "entries_per_day": 1, "cooloff_minutes": 0},
+    }
+    rule.update(overrides)
+    return rule
+
+
+def with_path(rule: dict[str, Any], path: str, value: Any) -> dict[str, Any]:
+    """A deep copy of ``rule`` with ``path`` (``"entry.base"``) set to ``value``.
+
+    ``value`` of the sentinel :data:`DROP` removes the key instead.
+    """
+    out = copy.deepcopy(rule)
+    node = out
+    parts = path.split(".")
+    for part in parts[:-1]:
+        node = node[int(part)] if isinstance(node, list) else node[part]
+    last = parts[-1]
+    if value is DROP:
+        if isinstance(node, list):
+            del node[int(last)]
+        else:
+            node.pop(last, None)
+    elif isinstance(node, list):
+        node[int(last)] = value
+    else:
+        node[last] = value
+    return out
+
+
+DROP = object()
+
+
+def write_cache(tmp_path: Path, rows: dict[str, Any] | None = None) -> Path:
+    path = tmp_path / "config_cache.json"
+    path.write_text(json.dumps(rows or {}))
+    return path
+
+
+def frozen_for_tests(tmp_path: Path, rows: dict[str, Any] | None = None,
+                     env: dict[str, str] | None = None) -> fz.FrozenConfig:
+    return fz.build_frozen(env or {}, write_cache(tmp_path, rows), now=NOW)
+
+
+def write_trials(tmp_path: Path, n: int = 3) -> Path:
+    """A ``trials.json`` of ``n`` rows, in the shape ``TrialRegistry`` writes."""
+    path = tmp_path / "trials.json"
+    path.write_text(json.dumps({
+        f"{i:016x}": {"config": {"i": i}, "first_seen": NOW.isoformat(), "times": 1,
+                      "outcome": "evaluated"} for i in range(n)}))
+    return path
+
+
+REAL_FORMAT_DEAD_FAMILIES = Path(__file__).parent / "fixtures" / "dead-families-real-format.json"
+"""A verbatim copy of the dead-family file task T0.3 wrote (17 Nov 2026): an object
+``{"format": "dead-families/1", "families": [...]}`` of nine families with no ``match``."""
+
+
+def real_dead_families() -> vocab.DeadFamilies:
+    """The dead-family list loaded from the copy of the real file."""
+    return vocab.load_dead_families(REAL_FORMAT_DEAD_FAMILIES)
+
+
+def write_dead_families(path: Path, ids: list[str] | None = None, **envelope: Any) -> Path:
+    """A dead-family file in the real format holding the real file's families named in ``ids``
+    (all nine when None). Keyword arguments replace envelope keys (``format=...``)."""
+    real = json.loads(REAL_FORMAT_DEAD_FAMILIES.read_text())
+    families = [f for f in real["families"] if ids is None or f["id"] in ids]
+    path.write_text(json.dumps({**real, "families": families, **envelope}))
+    return path
+
+
+def one_a_day_setting() -> dict[str, Any]:
+    """The ``paper_setting`` that makes paper equal :func:`good_rule` (one entry a day)."""
+    return {"key": "long_term_max_fires_per_day", "value": 1}
+
+
+SEED_DIR = Path(__file__).resolve().parents[1] / "rules" / "seed"
+
+
+def seed_rule(name: str) -> dict[str, Any]:
+    """A seed rule file as authored, e.g. ``seed_rule("long_term@base")`` (a valid control)."""
+    return json.loads((SEED_DIR / f"{name}.json").read_text())

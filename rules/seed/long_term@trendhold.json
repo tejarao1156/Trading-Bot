@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "vocabulary": 1,
+  "rule_id": "long_term@trendhold",
+  "version": 1,
+  "parent": null,
+  "origin": "claude",
+  "hypothesis": "Holding a long_term winner past its target while the 5-minute trend holds, and selling when it turns, beats selling at the target.",
+  "stated_reason": "The operator's stated exit rule (PROFIT-TURN, 13 Oct 2026; CLAUDE.md section 4): sell when the trend turns, keep a winner while it holds. Exit tuning on the current entries is a dead family, so it is tested here on this stated reason.",
+  "status_wanted": "candidate",
+  "operator_words": null,
+  "paper_setting": null,
+  "entry": {
+    "base": "long_term",
+    "direction": "base",
+    "window": null,
+    "conditions": []
+  },
+  "instrument": {
+    "side": "follow",
+    "dte_min": 14,
+    "dte_max": 90,
+    "delta_min": 0.08,
+    "delta_max": 0.65,
+    "cost_cap": 1000.0,
+    "max_spread_share": 0.05
+  },
+  "exit": {
+    "stop_fraction": 0.2,
+    "max_hold_minutes": 64800,
+    "overnight": true,
+    "rungs": [
+      {
+        "kind": "target",
+        "fraction": "base"
+      },
+      {
+        "kind": "trend_turn",
+        "bars": 10
+      }
+    ],
+    "agree": 1,
+    "on_target": "hold_while(trend5_with_position == true)"
+  },
+  "risk": {
+    "max_open_lots": 5,
+    "entries_per_day": 10,
+    "cooloff_minutes": 0
+  }
+}

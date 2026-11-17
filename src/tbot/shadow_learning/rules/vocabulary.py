@@ -1,0 +1,386 @@
+"""What a rule may say: the words of the rule file (LEARNING-LOOP T1.1, 17 Nov 2026).
+
+This module only DECLARES. It holds the lists a rule may choose from, the features a
+condition may read, and the keys a ``paper_setting`` may name. It computes no feature and
+reads no data: computing a feature is a later task (T1.3). Every list is closed. A word that
+is not here is refused by the validator with its reason; it is never guessed and never
+snapped to the nearest one.
+
+**A feature has** a source (where the reading comes from), a grid (the only values a
+condition may compare against), a default (the value a NEW condition starts with in a
+template; it is never used to fill a missing reading) and an availability (``bars`` for
+a feature computed from closed bars alone, ``bars+book`` for one that also needs the
+recorded option book or a computed greek).
+
+**No feature reads a forming bar.** Every reading is taken from closed bars (CLAUDE.md
+section 5: signals fire on a bar's close and fill on the next). A feature that cannot be
+read at a minute is *unknown* there, and an unknown reading makes a condition false. It
+never becomes a default value.
+
+**Adding a feature is a code task**: its source, its grid and its test. A new vocabulary
+version counts as a trial (``VOCABULARY_VERSION``).
+
+**Dead families** are named in a JSON file the operator keeps beside the research ledger
+(``dead-families/1``, see :func:`load_dead_families`); the predicate that says whether a rule is
+in one lives HERE, in code, keyed by the family's id (:data:`DEAD_FAMILY_MATCH`), because a rule
+is judged on what its blocks say. A rule in a dead family needs a ``stated_reason``.
+"""
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any
+
+from tbot.shadow_learning.rules import bases
+from tbot.shadow_learning.rules.frozen import FrozenConfig, FrozenConfigError
+
+__all__ = [
+    "BASES", "CONTROL_RULE_IDS", "DEAD_FAMILIES_FORMAT", "DEAD_FAMILY_MATCH", "DIRECTIONS",
+    "FEATURES", "MACHINE_ORIGINS", "MODEL_ORIGINS", "NOT_EXPRESSIBLE", "ORIGINS", "PAPER_SETTING_KEYS",
+    "REFUSED_BASES", "RUNG_KINDS", "SIDES", "STATUSES", "VOCABULARY_VERSION", "DeadFamilies",
+    "Feature", "load_dead_families",
+]
+
+VOCABULARY_VERSION = 1
+"""The version of these lists. A rule file names the version it was written against."""
+
+ORIGINS = ("operator", "claude", "model", "learner", "council")
+MACHINE_ORIGINS = ("model", "learner", "council")
+"""Origins no person wrote. Such a rule enters as ``observed``, may carry no ``paper_setting``,
+and taints its rule id: no later version of it may carry a ``paper_setting`` or be promoted to
+a candidate (the store checks this against every earlier version).
+
+``origin`` is SELF-DECLARED: it is a field of the rule file. These checks therefore hold only if
+whatever takes a machine's file in (the AI proposer's intake, plan T4.1) stamps the origin from
+the inbox the file arrived through and never from the file's own text."""
+MODEL_ORIGINS = ("model", "council")
+"""A rule made by a model or the council has no instrument block and no risk block, enters
+as ``observed`` and may carry no ``paper_setting``. Code fills the instrument and the risk
+from the base's own values."""
+
+STATUSES = ("candidate", "observed", "control")
+"""``control`` is not a rule to be judged: it is one of the copies of a live strategy that the
+other rules are measured against (plan T1.5, T3.7). Only the ids in :data:`CONTROL_RULE_IDS`
+may ask for it."""
+
+BASES = ("none", "clock", "opening_drive", "macd_rsi", "long_term",
+         "signal_desk:momentum", "signal_desk:mean_reversion", "signal_desk:macd_cross")
+
+REFUSED_BASES: Mapping[str, str] = MappingProxyType({
+    "signal_desk:conviction": ("it needs a news reading the bot does not record, so it cannot "
+                               "be replayed from recorded data"),
+    "signal_desk:negative_gamma": ("it needs a gamma-exposure reading the bot does not record, "
+                                   "so it cannot be replayed from recorded data"),
+})
+"""Signal-desk signals the loop cannot replay, with the true reason for each."""
+
+CONTROL_RULE_IDS: Mapping[str, str] = MappingProxyType({
+    "long_term@base": "long_term",
+    "opening_drive@base": "opening_drive",
+    "macd_rsi@base": "macd_rsi",
+})
+"""The copies of live strategies that may be registered as controls: rule id -> base.
+
+The ``signal_desk`` control has no entry: the file format names one signal desk signal per
+base, and the control runs all three, so it cannot be written down here yet (plan T1.5)."""
+
+DIRECTIONS = ("base", "inverse", "up", "down")
+"""``base``: the side the base's own reading chooses. ``inverse``: the opposite side.
+``up`` / ``down``: a fixed bet on the stock. ``none`` and ``clock`` have no reading of their
+own, so they must say ``up`` or ``down``."""
+
+SIDES = ("follow", "call", "put")
+"""``follow``: a call for an up bet and a put for a down bet. ``call`` or ``put``: fixed."""
+
+RUNG_KINDS: Mapping[str, tuple[str, tuple[Any, ...]]] = MappingProxyType({
+    "trend_turn": ("bars", (5, 10, 15, 20)),
+    "give_back": ("fraction", (0.10, 0.15, 0.20, 0.25, 0.30, 0.40, 0.50)),
+    "decay_budget": ("per_day", (0.25, 0.50, 0.75, 1.0, 1.3)),
+    "target": ("fraction", ("base", 0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.40, 0.50)),
+})
+"""The exit rungs a rule may use, each with its one parameter and that parameter's grid.
+
+``trend_turn``: sell when the closed 1-minute bars break their own channel of ``bars`` bars
+against the lot. ``give_back``: sell when the bid falls ``fraction`` of the peak gain below
+the peak. ``decay_budget``: sell when time decay costs more than ``per_day`` of the premium a
+day. ``target``: sell at a gain of ``fraction`` of the price paid; ``"base"`` means the base
+strategy's own take-profit, as the frozen config states it."""
+
+
+@dataclass(frozen=True)
+class Feature:
+    """One reading a condition may compare. Declared here; computed in a later task."""
+
+    name: str
+    meaning: str
+    source: str
+    kind: str                       # "number", "category" or "flag"
+    grid: tuple[Any, ...]
+    default: Any
+    availability: str               # "bars" or "bars+book"
+    scope: str                      # "entry", "hold" or "both"
+    closed_bars_only: bool = True
+
+    @property
+    def ops(self) -> tuple[str, ...]:
+        """The comparisons that make sense for this kind of feature."""
+        return ("<", "<=", ">", ">=") if self.kind == "number" else ("==", "!=")
+
+
+def _f(name: str, meaning: str, source: str, kind: str, grid: Sequence[Any], default: Any,
+       availability: str = "bars", scope: str = "entry") -> tuple[str, Feature]:
+    return name, Feature(name, meaning, source, kind, tuple(grid), default, availability, scope)
+
+
+FEATURES: Mapping[str, Feature] = MappingProxyType(dict([
+    _f("rsi5", "RSI on closed 5-minute bars of the stock",
+       "shadow_learning/compute/macd_rsi.py:read_five (BarReading.rsi)", "number",
+       [float(v) for v in range(20, 85, 5)], 50.0),
+    _f("macd_hist5", "MACD histogram on closed 5-minute bars, in dollars of the stock",
+       "shadow_learning/compute/macd_rsi.py:read_five (BarReading.hist)", "number",
+       (-0.5, -0.2, -0.1, -0.05, 0.0, 0.05, 0.1, 0.2, 0.5), 0.0),
+    _f("macd_hist_slope5", "change of the MACD histogram over the last closed 5-minute bar",
+       "shadow_learning/compute/macd_rsi.py:read_five (BarReading.hist - hist_prev)", "number",
+       (-0.2, -0.1, -0.05, -0.02, 0.0, 0.02, 0.05, 0.1, 0.2), 0.0),
+    _f("adx5", "ADX on closed 5-minute bars of the stock",
+       "shadow_learning/compute/macd_rsi.py:read_five (BarReading.adx)", "number",
+       (10.0, 15.0, 20.0, 25.0, 30.0, 40.0), 20.0),
+    _f("momentum_regime", "momentum of the stock's chart: rising, falling or flat",
+       "compute/regime.py:read_regime (Regime.momentum)", "category",
+       ("rising", "falling", "flat"), "flat"),
+    _f("iv", "implied volatility of the contract the picker would choose",
+       "recorded option book (iv), or computed for bought data (compute/greeks.py:implied_vol)",
+       "number", (0.30, 0.40, 0.50, 0.60, 0.80, 1.00, 1.30), 0.80, availability="bars+book"),
+    _f("delta", "absolute delta of the contract the picker would choose",
+       "recorded option book (delta), or computed for bought data (compute/greeks.py:bs_delta)",
+       "number", (0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80), 0.40,
+       availability="bars+book"),
+    _f("move_from_open_pct", "move of the stock since the session open, in percent",
+       "closed 1-minute bars of the session (new)", "number",
+       (-3.0, -2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0, 3.0), 0.0),
+    _f("minute_of_day", "minutes after the 09:30 Eastern open",
+       "the exchange calendar's session open (new)", "number",
+       [float(v) for v in range(0, 390, 15)], 0.0, scope="both"),
+    _f("session_range_pos", "where the stock sits in the session's high-low range, 0 to 1",
+       "closed 1-minute bars of the session (new)", "number",
+       [round(v / 10, 1) for v in range(0, 11)], 0.5),
+    _f("vwap_gap_pct", "stock against its session VWAP, in percent",
+       "closed 1-minute bars of the session (new)", "number",
+       (-2.0, -1.0, -0.5, -0.25, 0.0, 0.25, 0.5, 1.0, 2.0), 0.0),
+    _f("trend5_with_position", ("whether the closed 5-minute trend still agrees with the lot's "
+                                "side: rising for a call, falling for a put"),
+       "compute/regime.py:read_regime (Regime.momentum) against the lot's side", "flag",
+       (True, False), True, scope="hold"),
+]))
+"""Every feature a condition may read, by name. The plan's list: 5-minute RSI, MACD histogram
+and slope, ADX, momentum regime, implied volatility, delta, move from the open, minute of the
+day, position in the session range, spot against the session VWAP; plus the one position-
+relative reading an exit hold needs."""
+
+PAPER_SETTING_KEYS = ("long_term_min_dte", "long_term_max_dte", "long_term_max_fires_per_day")
+"""The only settings a rule's ``paper_setting`` may name (register R3b-B2).
+
+An allow-list of ``long_term`` ENTRY-side keys, each of which has a field in the rule that says
+the same thing: the smallest and largest expiry the picker may choose (``instrument.dte_min``,
+``instrument.dte_max``) and how many entries a day it may make (``risk.entries_per_day``).
+``long_term_target_dte`` is NOT here: the rule has no target-expiry field, so a rule could not
+be equal to the strategy that setting would make. Never a ``*_mode`` key (a tier switch), never
+a risk, halt, kill, capital or exit key, never a key in ``lab_gates.NEVER_LOOSENED``. A key
+outside this tuple is refused with the reason for its kind, never accepted because it is in
+range. A setting may only TIGHTEN what the freeze says (``schema``), and the rule must equal the
+``long_term`` strategy in every block except the one field the key maps to."""
+
+
+# ----------------------------------------------------------------------- dead families
+DEAD_FAMILIES_FORMAT = "dead-families/1"
+"""The only format of the dead-family file this code reads: an object
+``{"format": "dead-families/1", "families": [{id, description, evidence, dead_until_kind,
+dead_until, variants?}, ...]}`` (written by task T0.3 beside the research ledger)."""
+
+DELTA_IN_THE_MONEY = 0.5
+"""An option whose delta is at least this is at or in the money. The ``longer_dated_itm_...``
+family matches a rule whose SMALLEST allowed delta is this high: every contract it may pick is
+in the money."""
+
+LONGER_CONTRACT_DTE = 14
+"""``opening_drive_on_longer_contracts`` starts at 14 days to expiry (the file's own words:
+"14 to 30 DTE")."""
+
+
+def _used(rule: Mapping[str, Any]) -> list[str]:
+    return [c["feature"] for c in (rule.get("entry") or {}).get("conditions") or []]
+
+
+def _features_any(*names: str) -> Callable[[Mapping[str, Any]], bool]:
+    return lambda rule: any(f in names for f in _used(rule))
+
+
+def _features_only(rule: Mapping[str, Any], *names: str) -> bool:
+    used = _used(rule)
+    return bool(used) and all(f in names for f in used)
+
+
+def _time_of_day_alone(rule: Mapping[str, Any]) -> bool:
+    entry = rule.get("entry") or {}
+    return (entry.get("base") == "clock" and not _used(rule)) \
+        or _features_only(rule, "minute_of_day")
+
+
+def _opening_drive_on_longer_contracts(rule: Mapping[str, Any]) -> bool:
+    dte = (rule.get("instrument") or {}).get("dte_min")
+    return (rule.get("entry") or {}).get("base") == "opening_drive" and dte is not None \
+        and dte >= LONGER_CONTRACT_DTE
+
+
+def _delta_min_at_least(rule: Mapping[str, Any], floor: float) -> bool:
+    delta = (rule.get("instrument") or {}).get("delta_min")
+    return delta is not None and delta >= floor
+
+
+def _in_the_money_legs(rule: Mapping[str, Any]) -> bool:
+    return _delta_min_at_least(rule, DELTA_IN_THE_MONEY)
+
+
+def _longer_dated_short_term_entry(rule: Mapping[str, Any]) -> bool:
+    """A short-term live base (the drive, MACD/RSI, a signal-desk signal) whose smallest allowed
+    expiry is 14 days or more: the strategy built for an hour's hold, on a contract that lives
+    for weeks.
+
+    ``dte_min`` alone decides, not ``dte_max``: the live bands of these strategies already run
+    from 0 or 5 days out to 90, so a rule that keeps the live band REACHES 14 days or more
+    without choosing a longer contract. Testing ``dte_max`` would call every such rule
+    longer-dated. A rule that raises its minimum to 14 has chosen it."""
+    dte = (rule.get("instrument") or {}).get("dte_min")
+    return (rule.get("entry") or {}).get("base") in bases.SHORT_TERM_BASES and dte is not None \
+        and dte >= LONGER_CONTRACT_DTE
+
+
+def _longer_dated_itm_vertical_structures(rule: Mapping[str, Any]) -> bool:
+    return _in_the_money_legs(rule) or _longer_dated_short_term_entry(rule)
+
+
+def _exit_tuning_on_current_entries(rule: Mapping[str, Any]) -> bool:
+    """The rule enters on one of the bot's own entries and its exit block is not that
+    strategy's own. A base whose exit cannot be derived (the ``signal_desk`` signals, or a
+    freeze missing a key) counts as tuned: unknown is not "the same"."""
+    base = (rule.get("entry") or {}).get("base")
+    if base not in bases.LIVE_BASES or not isinstance(rule.get("exit"), Mapping):
+        return False
+    frozen = rule.get("frozen_config")
+    try:
+        config = bases.config_for(FrozenConfig.from_record(frozen) if frozen else None)
+    except FrozenConfigError:
+        config = bases.config_for(None)
+    derived = bases.base_blocks(base, config)
+    return derived is None or rule["exit"] != derived["exit"]
+
+
+DEAD_FAMILY_MATCH: Mapping[str, Callable[[Mapping[str, Any]], bool]] = MappingProxyType({
+    "direction_filters_on_tape": _features_any(
+        "move_from_open_pct", "vwap_gap_pct", "session_range_pos"),
+    "macd_rsi_threshold_forms": _features_any("rsi5", "macd_hist5", "macd_hist_slope5"),
+    "price_bar_regime_classifiers": _features_any("adx5", "momentum_regime"),
+    "time_of_day_alone": _time_of_day_alone,
+    "longer_dated_itm_vertical_structures": _longer_dated_itm_vertical_structures,
+    "opening_drive_on_longer_contracts": _opening_drive_on_longer_contracts,
+    "exit_tuning_on_current_entries": _exit_tuning_on_current_entries,
+})
+"""The predicate for each dead family the rule format can express, keyed by the family's id in
+the dead-family file. The predicates live in code, not in the file, because a rule is judged on
+what its blocks say. A predicate takes a normalised rule and answers True when the rule is in
+the family.
+
+``longer_dated_itm_vertical_structures`` is matched through two of its parts: an in-the-money leg
+(``instrument.delta_min`` at or above :data:`DELTA_IN_THE_MONEY`) and a longer-dated contract
+(``dte_min`` at or above :data:`LONGER_CONTRACT_DTE`) on one of the short-term live bases. The
+format has no vertical, straddle or midpoint limit, and a longer-dated contract on ``long_term``
+is how that strategy is written, so on its own it is not treated as dead."""
+
+NOT_EXPRESSIBLE: Mapping[str, str] = MappingProxyType({
+    "realised_volatility_regime": ("vocabulary 1 has no realised-volatility feature, so no rule "
+                                   "can be written in this family"),
+    "passive_limit_orders": ("the rule format has no order-type field: every entry crosses the "
+                             "spread, so no rule can be written in this family"),
+})
+"""Dead families that vocabulary 1 cannot write down. They are named in the notes of every
+load, and they refuse nothing because no rule can be in them."""
+
+
+@dataclass(frozen=True)
+class DeadFamilies:
+    """The dead families, as the file names them, and what was loaded.
+
+    ``families`` holds the file's families that code can apply (each has an entry in
+    :data:`DEAD_FAMILY_MATCH`); ``not_expressible`` names the ones vocabulary 1 cannot write.
+    ``loaded`` is False when no file was read: the list is then EMPTY and ``notes`` says so.
+    Unknown is not zero: a missing list is never read as "nothing is dead" without saying it,
+    and ``register`` refuses while it is not loaded.
+    """
+
+    families: tuple[Mapping[str, Any], ...] = ()
+    loaded: bool = False
+    notes: tuple[str, ...] = ()
+    path: str | None = None
+    not_expressible: tuple[str, ...] = field(default=())
+
+    def matching(self, rule: Mapping[str, Any]) -> list[str]:
+        """The ids of every dead family the (normalised) rule falls in."""
+        return [str(f["id"]) for f in self.families if DEAD_FAMILY_MATCH[str(f["id"])](rule)]
+
+
+def load_dead_families(path: str | Path | None) -> DeadFamilies:
+    """Read the dead-family file at ``path``. A missing file is an empty list that says so.
+
+    The file is the envelope described at :data:`DEAD_FAMILIES_FORMAT`. A malformed file
+    raises ``ValueError``, and so does a file of another format (a bare list included), a
+    repeated id, and an id that code has no entry for: a family that code cannot judge must
+    never quietly refuse nothing. An id in :data:`NOT_EXPRESSIBLE` is accepted and named in
+    the notes.
+    """
+    if path is None:
+        return DeadFamilies(notes=("no dead-family list was given: treated as empty",))
+    target = Path(path)
+    if not target.exists():
+        return DeadFamilies(
+            notes=(f"dead-family list {target} not found: treated as empty, so no rule is "
+                   "refused as a dead family",), path=str(target))
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ValueError(f"dead-family list {target} is unreadable: {exc}") from exc
+    if not isinstance(raw, dict) or raw.get("format") != DEAD_FAMILIES_FORMAT:
+        found = raw.get("format") if isinstance(raw, dict) else type(raw).__name__
+        raise ValueError(f"dead-family list {target} has format {found!r}; this code reads "
+                         f"only {DEAD_FAMILIES_FORMAT!r}")
+    items = raw.get("families")
+    if not isinstance(items, list):
+        raise ValueError(f"dead-family list {target} needs a 'families' list")
+    families: list[Mapping[str, Any]] = []
+    unwritable: list[str] = []
+    seen: set[str] = set()
+    for i, item in enumerate(items):
+        name = item.get("id") if isinstance(item, dict) else None
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"dead-family list {target}: family {i} needs a string 'id'")
+        if name in seen:
+            raise ValueError(f"dead-family list {target}: family {name!r} appears twice")
+        seen.add(name)
+        if name in NOT_EXPRESSIBLE:
+            unwritable.append(name)
+        elif name in DEAD_FAMILY_MATCH:
+            families.append({key: item[key] for key in
+                             ("id", "description", "dead_until_kind", "dead_until")
+                             if key in item})
+        else:
+            raise ValueError(
+                f"dead-family list {target} names {name!r}, which this code has no entry for: "
+                "add it to vocabulary.DEAD_FAMILY_MATCH (a predicate) or NOT_EXPRESSIBLE "
+                "(with the reason); a family code cannot judge must not refuse nothing "
+                "without being asked to")
+    notes = tuple(f"dead family {name!r} cannot be applied: {NOT_EXPRESSIBLE[name]}"
+                  for name in unwritable)
+    return DeadFamilies(families=tuple(families), loaded=True, notes=notes, path=str(target),
+                        not_expressible=tuple(unwritable))
