@@ -1179,18 +1179,41 @@ _PAGE_READ = threading.local()
 """``quiet`` is set on a thread only while that thread is inside :func:`_quiet_page_read`."""
 
 
+_ROUTINE_PAGE_READ_WARNINGS = (
+    # One line per settings row that differs from its default, whichever way it is worded
+    # (`tbot.storage.config_sync.describe`: every variant carries this phrase).
+    "the settings table says",
+    # One line per row the environment overrules (`config_sync.apply_overlay`).
+    "ignored: the environment sets it explicitly",
+)
+"""The fixed text of the two WARNINGs the settings read writes once per row on EVERY read, and
+nothing else. Pinned against the real writers by ``tests/test_live_tier_publish.py``."""
+
+
 class _QuietPageRead(logging.Filter):
-    """While THIS thread holds the page's settings read, pass only ERROR and above.
+    """While THIS thread holds the page's settings read, drop INFO and the routine per-row lines.
 
     The read logs one INFO line and one WARNING per settings row that differs from its default
     (``tbot.storage.config_table`` and ``tbot.storage.config_sync``). The boot read and the
     engine's own gate read must keep logging every row, so the filter is thread-local and is on
     only inside :func:`_quiet_page_read`: another thread, and this thread outside the read, log
-    as before. An ERROR always passes.
+    as before. **Only the routine lines are dropped** (:data:`_ROUTINE_PAGE_READ_WARNINGS`, by
+    their own fixed text): every other WARNING and every ERROR passes, because "last-known-good
+    settings unreadable", "could not cache the settings" and "could not reconcile the settings
+    table" are each something the operator has to be told, and the filter used to drop them all
+    whenever the page happened to be the reader (G9 re-verification, NN1).
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
-        return not getattr(_PAGE_READ, "quiet", False) or record.levelno >= logging.ERROR
+        if not getattr(_PAGE_READ, "quiet", False) or record.levelno >= logging.ERROR:
+            return True
+        if record.levelno < logging.WARNING:
+            return False
+        try:
+            text = record.getMessage()
+        except Exception:                       # a record that cannot be read is not routine
+            return True
+        return not any(routine in text for routine in _ROUTINE_PAGE_READ_WARNINGS)
 
 
 for _logger_name in ("tbot.storage.config_table", "tbot.storage.config_sync"):
@@ -10659,6 +10682,11 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
             latest["marks_detail"] = detail
             if dashboard is not None:
                 dashboard.marks_detail = detail
+                # G13 (17 Nov 2026): every `effective_age_s` in `detail` was measured from
+                # `now_`, so the dashboard needs `now_` to date a mark by its book. Written
+                # AFTER the detail: a reader between the two lines sees the new ages with the
+                # older instant, which dates a mark older, never younger. Display only.
+                dashboard.marks_detail_at = now_
 
         # **The engine acts on the corrected basis.**
         #
