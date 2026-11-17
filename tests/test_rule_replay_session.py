@@ -168,6 +168,31 @@ def test_a_buy_filled_at_a_price_below_the_ask_it_was_decided_on(tmp_path):
     assert lot["entry_ask"] == pytest.approx(row_ask)      # the next observation's own ask
 
 
+def test_a_buy_was_filled_against_a_size_nobody_displayed(tmp_path):
+    world = World(tmp_path)
+    world.path(D2, rising_open() + [rising_open()[-1]] * 330)
+    world.book(D2, EVERY, ask_size=None)
+    world.write()
+    plan = _plan("long_term@one_a_day")
+    rs = replay.replay_session(world.freeze(D2), [plan], replay.CarryState()).rules[
+        replay.rule_key(plan)]
+    assert rs.lots_opened == []
+    assert rs.unfilled.get("entry: no displayed ask size", 0) > 0
+
+
+def test_a_sale_was_filled_into_a_bid_nobody_displayed(tmp_path):
+    world = World(tmp_path)
+    world.path(D2, rising_open() + [rising_open()[-1]] * 330)
+    world.book(D2, range(1, 31, 3))                                       # normal, then no sizes
+    world.book(D2, range(31, 390, 3), scale=_ramp(40, 48, 1.20), bid_size=None)
+    world.write()
+    plan = _plan("long_term@one_a_day")
+    rs = replay.replay_session(world.freeze(D2), [plan], replay.CarryState()).rules[
+        replay.rule_key(plan)]
+    assert rs.lots_opened and rs.lots_closed == []
+    assert rs.unfilled.get("bid size unknown or zero", 0) > 0
+
+
 def test_a_sale_was_booked_at_the_mid(tmp_path):
     _w, _p, _s, _r, rs = _one_day(tmp_path, scale=_ramp(40, 48, 1.20))
     lot = rs.lots_closed[0]
