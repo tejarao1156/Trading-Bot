@@ -171,18 +171,82 @@ def test_the_switch_was_not_resolved_through_the_bots_own_configuration(monkeypa
 
 
 def test_a_missing_settings_cache_stopped_the_switch_from_being_read(tmp_path):
-    """With no settings cache the configuration is the defaults and the environment only, and the
-    runner says so. The default is now ON for a paper profile (it was a missing key, so OFF, until
-    ``tbot.config`` gained the row), so a rollback ROW cannot be seen here: the note names that,
-    and the environment line still turns the runner off."""
+    """With no settings cache the nightly cannot see the operator's rollback row, so the switch
+    reads OFF (a rollback row must always win), and the note says so. The environment line still
+    works: an explicit false turns it off, and (see the next tests) an explicit true turns it on."""
     absent = tmp_path / "absent.json"
     values, notes = n._resolved_values(_cfg(tmp_path, absent))
     assert any("settings cache not read" in x for x in notes)
     assert any("the defaults and the environment only" in x for x in notes)
-    assert n.read_switch(values).on is tconfig.DEFAULTS["rule_loop_enabled"] is True
+    assert any("stays off until it can read the operator's settings" in x for x in notes)
+    assert tconfig.DEFAULTS["rule_loop_enabled"] is True        # the shipped paper default is ON
+    assert n.read_switch(values).on is False                    # ... and still reads OFF here
     values, _notes = n._resolved_values(
         _cfg(tmp_path, absent, env={"TBOT_RULE_LOOP_ENABLED": "false"}))
     assert n.read_switch(values).on is False
+
+
+def test_a_missing_settings_cache_turned_the_nightly_on_over_the_operators_rollback_row(
+        tmp_path):
+    """The operator's rollback row (``rule_loop_enabled`` false) lives in the settings cache. When
+    the cache is not there the default ON used to run the nightly anyway. Now the run says why it
+    stays off, writes no row and exits 0."""
+    absent = tmp_path / "absent.json"
+    result = n.run_nightly(_cfg(tmp_path, absent), now=et("2026-11-17", "18:00"),
+                           swap_free_mb=lambda: 8192.0)
+    assert result.exit_code == 0 and result.sessions == []
+    text = "\n".join(result.lines)
+    assert "settings cache not read" in text and "absent.json" in text
+    assert "the nightly stays off until it can read the operator's settings" in text
+    assert any(line.startswith("OFF:") for line in result.lines), result.lines
+    assert "Nothing was replayed and nothing was written" in text
+    assert sorted(p.name for p in tmp_path.iterdir()) == []          # no database, no report, no lock
+
+
+@pytest.mark.parametrize("text", ["{not json", "[]", '"on"', "", "null"])
+def test_an_unreadable_settings_cache_turned_the_nightly_on(tmp_path, text):
+    """A cache that exists and cannot be read (bad JSON, empty, not an object) hides the rollback
+    row exactly as a missing one does: OFF, with the reason."""
+    cache = tmp_path / "config_cache.json"
+    cache.write_text(text)
+    values, notes = n._resolved_values(_cfg(tmp_path, cache))
+    assert n.read_switch(values).on is False
+    assert any("settings cache not read" in x and "stays off" in x for x in notes)
+
+
+def test_the_environment_line_turned_the_nightly_on_without_a_settings_cache(tmp_path):
+    """``TBOT_RULE_LOOP_ENABLED`` is the operator's own word on the command line: an explicit true
+    may turn the nightly on with no cache, an explicit false turns it off, and an empty value is no
+    instruction (the same rule the bot's own ``env_set_keys`` applies)."""
+    absent = tmp_path / "absent.json"
+    on, notes = n._resolved_values(_cfg(tmp_path, absent, env={"TBOT_RULE_LOOP_ENABLED": "true"}))
+    assert n.read_switch(on).on is True
+    assert any("settings cache not read" in x and "TBOT_RULE_LOOP_ENABLED" in x for x in notes)
+    assert not any("stays off" in x for x in notes)
+    off, _ = n._resolved_values(_cfg(tmp_path, absent, env={"TBOT_RULE_LOOP_ENABLED": "false"}))
+    assert n.read_switch(off).on is False
+    blank, _ = n._resolved_values(_cfg(tmp_path, absent, env={"TBOT_RULE_LOOP_ENABLED": ""}))
+    assert n.read_switch(blank).on is False
+
+
+def test_the_environment_line_beat_a_rollback_row_it_could_see(tmp_path):
+    """With a readable cache the order is the bot's own: the environment outranks the row. The
+    unreadable-cache rule changes nothing for a cache that is there."""
+    cache = tmp_path / "config_cache.json"
+    cache.write_text('{"rule_loop_enabled": false}')
+    values, notes = n._resolved_values(_cfg(tmp_path, cache))
+    assert n.read_switch(values).on is False and notes == []
+    values, _ = n._resolved_values(_cfg(tmp_path, cache, env={"TBOT_RULE_LOOP_ENABLED": "true"}))
+    assert n.read_switch(values).on is True
+
+
+def test_a_readable_settings_cache_with_no_switch_row_stopped_the_nightly(tmp_path):
+    """Over-correction guard: an empty but readable cache holds no rollback row, so the shipped
+    default (ON on a paper profile) applies and no note is made."""
+    cache = tmp_path / "config_cache.json"
+    cache.write_text("{}")
+    values, notes = n._resolved_values(_cfg(tmp_path, cache))
+    assert n.read_switch(values).on is True and notes == []
 
 
 # ---------------------------------------------------------------- the session to replay

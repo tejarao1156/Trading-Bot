@@ -27,7 +27,11 @@ not finished.
 
 **The switch.** ``rule_loop_enabled`` is read from the configuration resolved the way the bot
 resolves it (defaults, the ``TBOT_*`` values, the cached settings rows, the profile clamp). A
-missing key means OFF, and the output says so: a switch that is not there is never read as on.
+missing key means OFF, and the output says so: a switch that is not there is never read as on. A
+settings cache that is missing or unreadable also means OFF (the operator's rollback row lives
+there, and a rollback row must always win): the run says "the nightly stays off until it can read
+the operator's settings", writes nothing and exits 0. An explicit ``TBOT_RULE_LOOP_ENABLED`` in the
+environment still works either way.
 
 **What it reads and writes.** It reads the recorded book and bars (read only), the rule registry,
 and the live ledger ONLY through a backup copy (``research_daily.snapshot_ledger``) kept under its
@@ -69,6 +73,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from tbot.config import env_set_keys
 from tbot.market_calendar import ET, is_trading_day, session_for
 from tbot.ops.instance_lock import lock_dir_for, lock_path_for
 from tbot.research import research_daily
@@ -230,18 +235,39 @@ def read_switch(values: Mapping[str, Any]) -> SwitchReading:
 
 
 def _resolved_values(cfg: NightlyConfig) -> tuple[Mapping[str, Any], list[str]]:
-    """The configuration as the bot resolves it, without Postgres (the cached rows stand in)."""
+    """The configuration as the bot resolves it, without Postgres (the cached rows stand in).
+
+    **A rollback row must always win.** ``rule_loop_enabled`` is ON by default on a paper profile,
+    and the operator turns it off with a settings row, which only the settings cache carries. With
+    no readable cache (missing, unreadable, empty or not an object) that row cannot be seen, so the
+    switch is forced OFF and the note says why; reading it as the default would run the nightly
+    over a rollback. The environment line ``TBOT_RULE_LOOP_ENABLED`` is the operator's own word on
+    the command line and still works in both directions: an explicit true may turn the nightly on
+    with no cache, an explicit false turns it off. An empty value is no instruction
+    (``config.env_set_keys``). The profile pin still applies to whatever the environment says."""
     if cfg.switch_values is not None:
         return cfg.switch_values, []
     notes: list[str] = []
     rows: Mapping[str, Any] = {}
+    unread: str | None = None
+    environment = fz.tbot_environment(cfg.env)
     try:
         rows, _digest = fz.read_settings_cache(cfg.config_cache)
     except fz.FrozenConfigError as exc:
-        notes.append(f"settings cache not read ({exc}): the configuration is the defaults and "
-                     "the environment only")
-    resolved = fz.resolve_config(fz.tbot_environment(cfg.env), rows)
-    return resolved.merged, notes
+        unread = str(exc)
+    resolved = fz.resolve_config(environment, rows)
+    merged: Mapping[str, Any] = resolved.merged
+    if unread is not None:
+        base = f"settings cache not read ({unread}): the configuration is the defaults and the " \
+               "environment only"
+        if "rule_loop_enabled" in env_set_keys(environment):
+            notes.append(f"{base}; the switch is TBOT_RULE_LOOP_ENABLED from the environment, the "
+                         "operator's own word")
+        else:
+            merged = {**merged, "rule_loop_enabled": False}
+            notes.append(f"{base}; the nightly stays off until it can read the operator's "
+                         "settings")
+    return merged, notes
 
 
 # --------------------------------------------------------------------------- the calendar
