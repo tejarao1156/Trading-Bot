@@ -246,6 +246,9 @@ def test_the_watcher_took_the_request_window_from_the_tsla_chain(tmp_path):
     ledger, and (c) yields to a chain or TSLA-bars breaker. Reinstate either defect -- record the
     watcher's sends in the chain's ledger, or drop the room test -- and this fails.
 
+    The numbers below are the window less what the chain used, so they hold at any cap (the
+    cap is 240 since 17 Nov 2026; the text from here is the 60-cap record).
+
     FINDING, flagged in the report, not fixed here: the worst case this test used to force at
     cap=48 -- the chain's own measured maximum (33) plus a single held lot's watch at its own
     ceiling (12), 45 total, leaving 48 - 45 = 3 -- no longer drops the window below
@@ -255,7 +258,7 @@ def test_the_watcher_took_the_request_window_from_the_tsla_chain(tmp_path):
     """
     ledger = tmp_path / "rate"
     now = et(MON, 10, 0, 30)
-    _fill_chain_ledger(ledger, now, 33)               # the scan's own maximum: 60 - 33 = 27 left
+    _fill_chain_ledger(ledger, now, SNAPSHOT_REQUESTS_PER_60S - 27)   # 27 left (33 of 60 at cap 60)
     gate = RequestGate(ledger)
 
     assert gate.check(now) is None
@@ -273,8 +276,9 @@ def test_the_watcher_took_the_request_window_from_the_tsla_chain(tmp_path):
     assert gate2.chain_room(now) == 15 >= MIN_OPTION_ROOM
     assert gate2.check(now) is None, "a single held lot's watch no longer exhausts the window"
 
-    # Enough load to actually exhaust the window past the floor still makes the gate yield: 33 +
-    # 12 + 4 = 49 of 60, 11 free, under MIN_OPTION_ROOM (12).
+    # Enough load to actually exhaust the window past the floor still makes the gate yield: the
+    # window less 11 used (49 of 60 at cap 60, 229 of 240 at cap 240), 11 free, under
+    # MIN_OPTION_ROOM (12).
     _fill_chain_ledger(ledger, now, 4)
     reason = RequestGate(ledger).check(now)
     assert reason is not None and "TSLA chain's request window" in reason

@@ -23,7 +23,9 @@ import pytest
 
 from tbot.data.chain import OptionQuote
 from tbot.data.webull_chain import (
-    SNAPSHOT_REQUESTS_PER_60S,
+    SNAPSHOT_REQUESTS_PER_60S as SHIPPED_CAP,
+)
+from tbot.data.webull_chain import (
     STAMPED,
     STAMPED_IN_THE_FUTURE,
     UNSTAMPED,
@@ -59,6 +61,16 @@ from tests.test_webull_chain_production_cap import (
 
 CYCLE_S = 60.0
 TICK_S = 5.0
+
+# The window these scenarios are sized to. The shipped cap was 60 when they were written (the
+# TIGHT and BIG books ask 41 and 44 batches of a 60 window, so the watch's share is squeezed);
+# on 17 Nov 2026 it became 240 (operator decision, see ``SNAPSHOT_REQUESTS_PER_60S`` in
+# ``webull_chain.py``), and a scan of 41 of 240 leaves the watch its whole ceiling. These tests
+# are about the watch's share under a TIGHT window, so they build their chains with this window
+# EXPLICITLY (the builder's documented ``snapshot_requests_per_60s`` argument) and check exactly
+# what they always did, against a vendor that enforces the same number. What the SHIPPED cap does
+# to the share is checked once, at the bottom of this file, with the same rule.
+SNAPSHOT_REQUESTS_PER_60S = 60
 
 
 # ----------------------------------------------------------------- the fixtures
@@ -138,6 +150,7 @@ def _max_in_any_window(times: list[float], window_s: float = 60.0) -> int:
 
 def _builder(tmp_path: Path, reader, tl: Timeline, held, *, rate: Path | None = None,
              **kw) -> WebullChainBuilder:
+    kw.setdefault("snapshot_requests_per_60s", SNAPSHOT_REQUESTS_PER_60S)
     return WebullChainBuilder(
         reader, tmp_path, budget_s=600.0, clock=tl, wall_clock=tl.wall,
         rate_ledger_dir=rate if rate is not None else tmp_path / "rate",
@@ -337,6 +350,7 @@ def test_the_warm_sweep_resumed_while_only_a_long_term_lot_was_held(tmp_path: Pa
             reader, tmp_path / f"case-{len(warm_suspend_held)}", budget_s=600.0,
             clock=tl, wall_clock=tl.wall,
             rate_ledger_dir=tmp_path / f"case-{len(warm_suspend_held)}" / "rate",
+            snapshot_requests_per_60s=SNAPSHOT_REQUESTS_PER_60S,
             held_provider=lambda: held_syms,
             warm_suspend_held_provider=lambda: warm_suspend_held,
             suspend_warm_while_held=True)
@@ -982,3 +996,29 @@ def test_three_option_timeouts_left_the_watch_breaker_shut_open_while_the_stock_
     assert q.watch_hold_reason() is None
     assert q.watch_snapshot(_symbols(5)) == {}
     assert q.watch_hold_reason() is not None
+
+
+def test_the_watch_share_at_the_shipped_cap_followed_the_same_rule(tmp_path: Path):
+    """The scenarios above run on a 60 window; the shipped window is 240 (17 Nov 2026). The rule is
+    the same one, ``share = max(0, min(ceiling, cap - K - reserve))`` for the K the scan itself
+    asked, written out here and not read from the code under test. On the TIGHT book (a scan of
+    41) the wider window leaves the watch its whole ceiling of 12, and the shared window the
+    reader reports is the shipped cap."""
+    rows, quotes = _book(**TIGHT)
+    held_syms = sorted(quotes)[100:103]
+    tl = Timeline()
+    reader = WatchReader(tl, quotes, rows)
+    builder = WebullChainBuilder(
+        reader, tmp_path, budget_s=600.0, clock=tl, wall_clock=tl.wall,
+        rate_ledger_dir=tmp_path / "rate", held_provider=lambda: held_syms,
+        concurrency=1)
+    results = []
+    for n in range(4):
+        tl.t = n * CYCLE_S
+        assert builder.fetch(tl.wall()) is not None, builder.last_refusal
+        tl.t += TICK_S
+        results.append(builder.refresh(held_syms, tl.wall()))
+    assert SHIPPED_CAP == 240
+    last = results[-1]
+    assert last.window_cap == 240 and last.k_last is not None
+    assert last.share == max(0, min(12, 240 - last.k_last - 8)) == 12
