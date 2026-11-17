@@ -304,6 +304,11 @@ class RuleSession:
     degraded_reasons: list[str] = field(default_factory=list)
     """Why THIS rule's session was not judged although the session itself was: an open lot of this
     rule's own that no fresh bid could value. Empty when the rule is judged."""
+    not_point_in_time: bool = False
+    """True when the session's bars were read at the instant the recording marked them final,
+    hours after their minute (a late-final session, 28 Sep to 1 Oct 2026). It is on the input
+    record too; it is carried here so a result read alone cannot be taken for a normal one."""
+    point_in_time_note: str | None = None
     contributions: dict[str, float] = field(default_factory=dict)
     """Each counted lot's contribution to ``raw_net`` this session, by lot number."""
     control_contributions: list[list] = field(default_factory=list)
@@ -613,6 +618,9 @@ def replay_session(frozen: inputs.FrozenInput, plans: list[interpret.Plan], stat
         assert run.controls is not None
         cs = _close_books(run.controls, state, rule_judged, session)
         rs.not_as_live = list(run.plan.not_as_live)
+        rs.not_point_in_time = frozen.not_point_in_time
+        rs.point_in_time_note = next(
+            (note for note in frozen.notes if note.startswith("NOT POINT-IN-TIME")), None)
         rs.paired = controls.pair_session(
             {int(k): v for k, v in rs.contributions.items()},
             [(arm, int(parent), amount) for arm, parent, amount in cs.control_contributions])

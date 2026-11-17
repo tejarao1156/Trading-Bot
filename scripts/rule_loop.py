@@ -301,7 +301,8 @@ def _replay(out: TextIO, args: argparse.Namespace, env: Mapping[str, str] | None
                   "their results were made from the earlier run of this session and are not "
                   "remade)")
     _say(out, f"session {result.session}: {'JUDGED' if result.judged else 'DEGRADED'}, tier "
-              f"coverage {result.coverage:.0%}, input {result.input['digest'][:12]}")
+              f"coverage {result.coverage:.0%}, input {result.input['digest'][:12]}"
+              + (" [NOT POINT-IN-TIME]" if result.input.get("not_point_in_time") else ""))
     for reason in result.degraded_reasons:
         _say(out, f"  degraded: {reason}")
     for note in result.rules_not_applied:
@@ -310,7 +311,9 @@ def _replay(out: TextIO, args: argparse.Namespace, env: Mapping[str, str] | None
         net = "not judged" if rs.session_net is None else f"{rs.session_net:+.2f}"
         _say(out, f"{key}: lots opened {len(rs.lots_opened)}, closed {len(rs.lots_closed)}, "
                   f"open {len(rs.lots_open_at_end)}, not counted {len(rs.lots_not_counted)}, "
-                  f"session net {net}")
+                  f"session net {net}" + (" [NOT POINT-IN-TIME]" if rs.not_point_in_time else ""))
+        if rs.point_in_time_note:
+            _say(out, f"  {rs.point_in_time_note}")
         for reason in rs.degraded_reasons:
             _say(out, f"  not judged: {reason}")
         if rs.reason_for_no_trade:
