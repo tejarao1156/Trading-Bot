@@ -237,7 +237,10 @@ def last_nightly_run_date(data_dir: str | Path) -> dt.date | None:
         return None
     try:
         raw = json.loads(path.read_text())
-        return dt.date.fromisoformat(raw["last_run_date"])
+        stamped = raw["last_run_date"]
+        if stamped is None:
+            return None             # written on purpose: no pass has stamped a day (G11)
+        return dt.date.fromisoformat(stamped)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         log.warning("shadow-auto-promotion nightly state at %s unreadable (%s); "
                    "treating as not yet run today", path, exc)
@@ -261,7 +264,7 @@ def last_consumed_run_now_id(data_dir: str | Path) -> int | None:
         return None
 
 
-def _mark_nightly_run(data_dir: str | Path, day: dt.date, *,
+def _mark_nightly_run(data_dir: str | Path, day: dt.date | None, *,
                       run_now_request_id: int | None = None) -> None:
     """Atomic write: a temp file in the same directory, then a rename -- the same durability
     `opening_drive.FiredLog.save` and `parameter_tuner._mark_nightly_run` both use.
@@ -270,15 +273,25 @@ def _mark_nightly_run(data_dir: str | Path, day: dt.date, *,
     the stored cursor -- the existing one is read and carried forward, mirroring
     `parameter_tuner._mark_nightly_run`'s own fix for the identical mistake (an ordinary
     pass must never un-consume an id a bypass already recorded).
+
+    ``day`` ``None`` (G11, 17 Nov 2026) means "do not stamp a day": the stored
+    ``last_run_date`` is carried forward as it was and only the cursor moves. A bypass that
+    runs before that session's close passes ``None``, so the after-close pass still runs the
+    same day -- the identical fix `parameter_tuner._mark_nightly_run` carries.
     """
     path = _nightly_state_path(data_dir)
     if run_now_request_id is None:
         run_now_request_id = last_consumed_run_now_id(data_dir)
+    if day is None:
+        kept = last_nightly_run_date(data_dir)
+        stamped = None if kept is None else kept.isoformat()
+    else:
+        stamped = day.isoformat()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
     try:
         with os.fdopen(fd, "w") as fh:
-            json.dump({"last_run_date": day.isoformat(),
+            json.dump({"last_run_date": stamped,
                       "last_run_now_request_id": run_now_request_id}, fh)
             fh.flush()
             os.fsync(fh.fileno())
@@ -635,6 +648,11 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: Mapping[str, Any], *,
     at all", the `shadow_auto_promotion_enabled` switch (checked first, unconditionally,
     above), or :func:`candidate_auto_promotion_verdict`'s own 5-trade floor, which this
     function calls exactly the same way either way.
+
+    **A bypass before the close does not use up the day (G11, 17 Nov 2026).** It records the
+    consumed request id and leaves ``last_run_date`` as it was, so the ordinary after-close
+    pass, the one that sees the whole session's outcomes, still runs that day. Only a bypass
+    at or after the close, and every ordinary pass, stamp the date as today.
     """
     if now.tzinfo is None:
         raise ValueError("maybe_run_nightly: now must be tz-aware")
@@ -656,5 +674,9 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: Mapping[str, Any], *,
             return None
     scope = strategy_for_request(conn, pending_id) if run_now_pending else None
     outcomes = evaluate_candidates(conn, config, now=now, apply_row=apply_row, strategy=scope)
-    _mark_nightly_run(data_dir, local.date(), run_now_request_id=pending_id)
+    # G11 (17 Nov 2026): a bypass pass before this session's close records the consumed id
+    # but does NOT stamp the day, so the after-close pass still runs. An ordinary pass is
+    # always at or after the close, so it, and a bypass after the close, stamp today.
+    stamp = None if now < session.close else local.date()
+    _mark_nightly_run(data_dir, stamp, run_now_request_id=pending_id)
     return outcomes

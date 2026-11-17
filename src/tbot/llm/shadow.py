@@ -1244,6 +1244,13 @@ class Shadow:
         attempts = (today_outcome.attempts + 1) if today_outcome is not None else 1
         scope = (self.run_now_door.strategy_for_request(pending_id)
                 if run_now_pending else None)
+        if scope is not None and today_outcome is None:
+            # G11 (17 Nov 2026): no normal run has happened on this market date yet, so
+            # this click's pass is the day's first run, and the stamp it writes ends the
+            # day's normal run. A pass that named one strategy would leave every other
+            # pending proposal unreviewed today; widen it to all of them. After the
+            # day's normal run, a named click stays narrow, as the operator asked.
+            scope = None
         try:
             self._run_council(report, now, day, force_fresh=run_now_pending, scope=scope)
         except Exception as exc:
