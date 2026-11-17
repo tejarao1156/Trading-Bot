@@ -33,14 +33,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from tbot.market_calendar import session_for
 from tbot.shadow_learning.rules import stats
 from tbot.shadow_learning.rules.research import gates, loop_db
 
 __all__ = [
     "RETIRED", "S0", "S4", "S6", "RuleFacts", "StageContext", "StageEvents", "apply_stage_gates",
     "canary_passed", "clock_instant", "closed_lots", "forward_rules", "judgement_count",
-    "open_instant", "points_for", "record_canary", "retired_ids", "stage_rows",
+    "points_for", "record_canary", "retired_ids", "stage_rows",
 ]
 
 S0, S4, S6, RETIRED = "S0", "S4", "S6", "RETIRED"
@@ -144,16 +143,26 @@ def canary_passed(conn) -> bool:
         return False
 
 
-def record_canary(conn, result: stats.CanaryResult, *, now: dt.datetime, seed: int) -> None:
-    """Keep a canary run (the registration of its seed and counts). The verdict is
-    ``result.passed``: only a complete run at the S6 level can pass."""
-    body = {"passed": result.passed, "complete": result.complete, "rule_met": result.rule_met,
-            "series_per_shape": result.series_per_shape, "allowance": result.allowance,
-            "false_passes": result.false_passes, "incomplete_reasons": list(result.incomplete_reasons),
-            "seed": seed, "at": loop_db.utc_iso(now)}
+def record_canary(conn, result: stats.CanaryResult, *, now: dt.datetime, seed: int,
+                  resamples: int = stats.S6_RESAMPLES) -> bool:
+    """Keep a canary run (the registration of its seed and counts) and say whether it passed.
+
+    Only a COMPLETE run at the registered level passes: all four shapes, 10,000 series a shape,
+    the S6 alpha, and the S6 resample count. A run with fewer resamples is kept and never passes,
+    because it does not test the decision S6 will make."""
+    passed = bool(result.passed and resamples >= stats.S6_RESAMPLES)
+    body = {"passed": passed, "complete": result.complete, "rule_met": result.rule_met,
+            "series_per_shape": result.series_per_shape, "resamples": resamples,
+            "allowance": result.allowance, "false_passes": result.false_passes,
+            "incomplete_reasons": list(result.incomplete_reasons), "seed": seed,
+            "at": loop_db.utc_iso(now)}
+    if resamples < stats.S6_RESAMPLES:
+        body["incomplete_reasons"].append(
+            f"resamples: {resamples} a decision, the registered level is {stats.S6_RESAMPLES}")
     with loop_db.transaction(conn):
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                      (CANARY_KEY, json.dumps(body, sort_keys=True)))
+    return passed
 
 
 def _floor_sd(conn, rule: RuleFacts) -> float:
@@ -451,11 +460,3 @@ def _fill_slots(conn, rules: Sequence[RuleFacts], ctx: StageContext, ev: StageEv
         if _put_stage(conn, rule, S4, ctx.cutoff, reason):
             ev.entered_forward.append((rule.rule_id, rule.version, f"S3: {record}"))
             free -= 1
-
-
-def open_instant(day: dt.date) -> dt.datetime:
-    """The open of a session (an exchange-calendar instant)."""
-    when = session_for(day)
-    if when is None:
-        raise ValueError(f"{day} is not a trading session")
-    return when.open

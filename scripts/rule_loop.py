@@ -3,7 +3,8 @@
 
 A rule is one JSON file. This tool makes a template, checks a file, registers it, says what is
 registered, and replays one session of recorded data for a rule. It trades nothing; it writes
-only under the rules root (default ``~/.trading-bot/rules/``) and, for ``replay``, under --out.
+only under the rules root (default ``~/.trading-bot/rules/``), for ``replay`` under --out and, for
+``nightly``, ``approve`` and ``canary``, the loop's own database and folder (--out-dir).
 
     python scripts/rule_loop.py new my_idea          # a template in inbox/my_idea.json
     python scripts/rule_loop.py validate FILE        # what registering FILE would do; writes nothing
@@ -30,7 +31,9 @@ completed session not yet replayed, in date order, and writes ``<out-dir>/rule_l
 ``retired`` lines. It starts only from 16:20 to 05:30 Eastern, never from 05:45 to 06:15, stops
 between steps at 09:00 or when free swap is under 1 GB, and does nothing unless the switch
 ``rule_loop_enabled`` is on (a missing switch is off). It reads the live ledger only through a
-backup copy. It is started by its own LaunchAgent (docs/ops/README.md), which the operator installs.
+backup copy. Its carried state is kept in ``<out-dir>/rule_loop/nightly_state/``, apart from the
+``replay`` command's folder (``rule_loop/replay/``), so a hand replay never moves the nightly's
+state. It is started by its own LaunchAgent (docs/ops/README.md), which the operator installs.
 ``approve`` is the operator's: it sets ``approved = 1`` on an existing S6 promotion row and stores
 his words verbatim. No agent runs it.
 
@@ -197,6 +200,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="null series per shape (default: %(default)s; fewer never passes)")
     canary.add_argument("--seed", type=int, default=20261117,
                         help="the registered seed (default: %(default)s)")
+    canary.add_argument("--resamples", type=int, default=stats.S6_RESAMPLES,
+                        help="bootstrap resamples of each decision (default: %(default)s, the "
+                             "registered level; fewer never passes)")
     return parser
 
 
@@ -473,17 +479,19 @@ def _canary(out: TextIO, args: argparse.Namespace, now: dt.datetime) -> int:
     """Run the S6 canary and keep its verdict. Slow at full size."""
     from tbot.shadow_learning.rules.research import loop_db, stage_engine
 
-    result = stats.canary(series_per_shape=args.series, seed=args.seed)
+    result = stats.canary(series_per_shape=args.series, seed=args.seed,
+                          resamples=args.resamples)
     conn = loop_db.open_db(args.out_dir)
     try:
-        stage_engine.record_canary(conn, result, now=now, seed=args.seed)
+        passed = stage_engine.record_canary(conn, result, now=now, seed=args.seed,
+                                            resamples=args.resamples)
     finally:
         conn.close()
-    _say(out, f"canary: {'PASSED' if result.passed else 'NOT passed'} "
+    _say(out, f"canary: {'PASSED' if passed else 'NOT passed'} "
               f"(false passes {result.false_passes}, allowance {result.allowance} in "
               f"{result.series_per_shape} series a shape)",
          *[f"  not complete: {why}" for why in result.incomplete_reasons])
-    return 0 if result.passed else 1
+    return 0 if passed else 1
 
 
 def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = None,

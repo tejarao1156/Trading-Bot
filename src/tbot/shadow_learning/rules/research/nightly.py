@@ -648,6 +648,17 @@ def _process_session(conn, cfg: NightlyConfig, registry: Sequence[Registered], d
         plans.append(plan)
         by_key[key] = item
         run_out.add(key)
+    if not plans:
+        # every rule is retired or cannot be replayed, and none holds a lot: nothing to replay, and
+        # the session is still processed, so the nightly does not stall on it
+        why = "no rule was active in this session (all retired or not replayable)"
+        _store_skipped(conn, day, tier, why, "no_rules")
+        result.say(f"{day}: SKIPPED, {why}")
+        return {"session": day, "run_id": None, "run_complete": True, "waits": {},
+                "not_replayable": not_replayable, "coverage": {
+                    "tier": tier, "minutes": None, "share": None, "judged": False,
+                    "reason": why},
+                "notes": [f"{day}: {why}"], "active": active}
     watch_cols = ("rule_id", "version", "tier", "lot_no", "occ", "expiry", "sold_at", "sold_bid",
                   "entry_ask", "until_at", "active", "ended_on")
     watches = [exit_record.watch_from_row(dict(zip(watch_cols, row, strict=True)))

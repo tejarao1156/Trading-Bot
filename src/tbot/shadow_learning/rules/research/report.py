@@ -177,6 +177,13 @@ def build_report(conn, inputs: ReportInputs, *, now: dt.datetime) -> dict[str, A
         "failure_check": dict(FAILURE_CHECK),
         "notes": [
             *inputs.notes,
+            "carry rule (T3.1): a degraded session adds nothing to the clock and drops no P&L; "
+            "its change is carried into the next judged session's net. The operator's dated "
+            "decision and the CLAUDE.md note for it (P25) are not recorded yet: the rule is "
+            "built and labelled, not claimed as decided",
+            "stale_marks counts lots valued with no fresh bid: their change that session is taken "
+            "as zero, never an invented price, so the dollars that came from stale prices are "
+            "not separable; modelled_net is the dollars from modelled closes (intrinsic value)",
             "funnel counts the rule versions that have reached each stage; S1, S2 and S7 are 0 "
             "because they are not available (" + "; ".join(
                 f"{k}: {v}" for k, v in gates.NOT_AVAILABLE.items()) + ")",
