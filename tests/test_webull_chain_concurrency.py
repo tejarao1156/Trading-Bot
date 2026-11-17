@@ -218,7 +218,7 @@ def _syms(n: int) -> list[str]:
     return [f"S{i:04d}" for i in range(n)]
 
 
-def _builder(reader, tmp_path, *, concurrency=3, clock=None, cap=60, budget=10.0, **kw):
+def _builder(reader, tmp_path, *, concurrency=3, clock=None, cap=240, budget=10.0, **kw):
     tmp_path.mkdir(parents=True, exist_ok=True)
     return WebullChainBuilder(
         reader, tmp_path, rate_ledger_dir=tmp_path / "rate", concurrency=concurrency,
@@ -239,17 +239,20 @@ def _sim(builder, clock, duration_of=None) -> SimLanes:
     return lanes
 
 
-def _used(builder, cap: int = 60) -> int:
+def _used(builder, cap: int = 240) -> int:
     """Requests counted in the snapshot window at the cycle's instant."""
     return cap - builder._snapshot_limiter.remaining(NOW)
 
 
 # ============================================================ the constant and the rollback
-def test_the_default_chain_concurrency_was_not_three(real_chain_concurrency, tmp_path):
-    assert wc.CHAIN_CONCURRENCY == 3
+def test_the_default_chain_concurrency_was_not_six(real_chain_concurrency, tmp_path):
+    """6 in flight and 2 retries (the operator's 15:25 ET widening, 17 Nov 2026: 3 and 1 before),
+    and the window 240 a minute, 80 percent of Webull's 300 per endpoint."""
+    assert wc.CHAIN_CONCURRENCY == 6 and wc.CHAIN_RETRIES == 2
+    assert wc.SNAPSHOT_REQUESTS_PER_60S == 240 and wc.LISTING_REQUESTS_PER_60S == 240
     b = WebullChainBuilder(ScriptReader(), tmp_path, rate_ledger_dir=tmp_path / "rate")
-    assert b._chain_concurrency == 3
-    assert "CHAIN_CONCURRENCY" in wc.__all__
+    assert b._chain_concurrency == 6 and b._chain_retries == 2
+    assert "CHAIN_CONCURRENCY" in wc.__all__ and "CHAIN_RETRIES" in wc.__all__
 
 
 def test_a_builder_read_the_chain_concurrency_before_the_module_constant_moved(
@@ -267,6 +270,13 @@ def test_a_bad_chain_concurrency_was_accepted(bad, tmp_path):
     with pytest.raises(ValueError):
         WebullChainBuilder(ScriptReader(), tmp_path, rate_ledger_dir=tmp_path / "rate",
                            concurrency=bad)
+
+
+@pytest.mark.parametrize("bad", [-1, 5, 2.5, True, "2", 2.0])
+def test_a_bad_chain_retries_was_accepted(bad, tmp_path):
+    with pytest.raises(ValueError):
+        WebullChainBuilder(ScriptReader(), tmp_path, rate_ledger_dir=tmp_path / "rate",
+                           retries=bad)
 
 
 def test_chain_concurrency_one_is_not_todays_request_order(tmp_path):
@@ -379,13 +389,37 @@ def test_a_retry_was_not_counted_in_the_window(tmp_path):
 
 
 def test_a_batch_that_timed_out_twice_was_asked_a_third_time(tmp_path):
+    """Up to TWO retries: a batch whose first try and first retry both timed out is asked a
+    third time, and that answer is kept."""
     clock = _Clock()
     reader = ScriptReader(lambda n, batch: "timeout" if n in (1, 4) else "ok")
     b = _builder(reader, tmp_path, concurrency=3, clock=clock)
     _sim(b, clock)
     out, _asked = _ask(b, _syms(60), clock=clock)
-    assert len(reader.calls) == 4, "ONE retry per batch, and no more"
+    assert len(reader.calls) == 5
+    assert set(out) == set(_syms(60)), "the second retry's answer was lost"
+    assert _used(b) == 5, "the second retry was sent and not counted in the window"
+
+
+def test_a_batch_that_timed_out_three_times_was_asked_a_fourth_time(tmp_path):
+    """...and no more: two retries, never three."""
+    clock = _Clock()
+    reader = ScriptReader(lambda n, batch: "timeout" if n in (1, 4, 5) else "ok")
+    b = _builder(reader, tmp_path, concurrency=3, clock=clock)
+    _sim(b, clock)
+    out, _asked = _ask(b, _syms(60), clock=clock)
+    assert len(reader.calls) == 5, "a third retry was sent"
     assert set(out) == set(_syms(60)) - set(_syms(60)[:20])
+
+
+def test_retries_set_to_zero_still_retried(tmp_path):
+    """``CHAIN_RETRIES`` 0 is the pool without the retries."""
+    clock = _Clock()
+    reader = ScriptReader(lambda n, batch: "timeout" if n == 1 else "ok")
+    b = _builder(reader, tmp_path, concurrency=3, clock=clock, retries=0)
+    _sim(b, clock)
+    _ask(b, _syms(60), clock=clock)
+    assert len(reader.calls) == 3
 
 
 def test_a_batch_that_failed_for_another_reason_was_retried(tmp_path):
@@ -472,8 +506,8 @@ def test_another_process_spent_the_window_this_builder_could_not_see(tmp_path):
     builder sends nothing, however many lanes are free."""
     clock = _Clock()
     other = WebullChainBuilder(ScriptReader(), tmp_path, rate_ledger_dir=tmp_path / "rate",
-                               concurrency=1, snapshot_requests_per_60s=60)
-    for _ in range(60):
+                               concurrency=1, snapshot_requests_per_60s=240)
+    for _ in range(240):
         other._snapshot_limiter.record(NOW)
     reader = ScriptReader()
     b = _builder(reader, tmp_path, concurrency=3, clock=clock)
@@ -687,8 +721,10 @@ HOT_SYMBOLS = 365
 
 
 def _coverage(tmp_path, concurrency, timeouts, sub):
-    """Hot coverage after one cycle: 365 symbols (19 batches), 0.8 s a request, a 3.0 s
-    timeout for each request number in ``timeouts``, a 10 s budget."""
+    """One modelled cycle: 365 symbols (19 batches), 0.8 s a request, a 3.0 s timeout for each
+    request number in ``timeouts``, a 10 s budget, the window at its shipped 240.
+
+    Returns (answered share, dispatched share, seconds taken, requests sent)."""
     clock = _Clock()
     script = lambda n, batch: "timeout" if n in timeouts else "ok"  # noqa: E731
     reader = ScriptReader(script, clock=clock)
@@ -696,36 +732,73 @@ def _coverage(tmp_path, concurrency, timeouts, sub):
     if concurrency > 1:
         _sim(b, clock)
     out, asked = _ask(b, _syms(HOT_SYMBOLS), clock=clock)
-    return len(out) / HOT_SYMBOLS, len(asked) / HOT_SYMBOLS, clock.t
+    return len(out) / HOT_SYMBOLS, len(asked) / HOT_SYMBOLS, clock.t, b._cycle_option_requests
 
 
 def test_the_hot_band_did_not_fit_the_budget_at_one_request_at_a_time(tmp_path):
     """The log line: "(c/b of the selected symbols were actually dispatched)" with c at 60 to 200
     of 365. At 0.8 s a request and two 3.0 s timeouts, the serial loop dispatches 10 of 19."""
-    answered, dispatched, took = _coverage(tmp_path, 1, {4, 13}, "serial")
+    answered, dispatched, took, requests = _coverage(tmp_path, 1, {4, 13}, "serial")
     assert dispatched == pytest.approx(200 / 365)
     assert answered == pytest.approx(180 / 365) and answered < wc.HOT_MIN_COVERAGE
-    assert took > 10.0
+    assert took > 10.0 and requests == 10
 
 
 def test_the_hot_band_fits_the_budget_at_three_in_flight(tmp_path):
-    """The same cycle, 3 in flight: all 19 batches go out inside the budget, the two timed-out
-    ones are asked again, and coverage is whole. A model: the timeouts are placed by hand."""
-    answered, dispatched, took = _coverage(tmp_path, 3, {4, 13}, "parallel")
+    """The first design (3 in flight): all 19 batches go out inside the budget, the two timed-out
+    ones are asked again, and coverage is whole. The timeouts are placed by hand."""
+    answered, dispatched, took, requests = _coverage(tmp_path, 3, {4, 13}, "three")
     assert dispatched == 1.0 and answered == 1.0
-    assert took < 10.0
+    assert took < 10.0 and requests == 21
 
 
-def test_the_modelled_cycles_cleared_the_floor_more_often_at_three_in_flight(tmp_path):
-    """300 modelled cycles, each request independently a 3.0 s timeout with probability 0.10
+def test_the_hot_band_fits_the_budget_at_six_in_flight_with_two_retries(tmp_path):
+    """The shipped setting: 6 in flight, up to 2 retries. 19 batches at 0.8 s with two 3.0 s
+    stalls finish well inside the 10 s budget, every symbol answered, 21 requests."""
+    answered, dispatched, took, requests = _coverage(tmp_path, 6, {4, 13}, "six")
+    assert dispatched == 1.0 and answered == 1.0
+    assert took == pytest.approx(5.4) and took < 10.0
+    assert requests == 21 < wc.SNAPSHOT_REQUESTS_PER_60S
+
+
+def test_a_stall_that_outlived_the_first_retry_was_not_asked_a_second_time(tmp_path):
+    """Request 4 stalls, its retry (request 20) stalls too: the second retry answers. One retry
+    would have left that batch out (345 of 365 is still above the floor, 325 is not)."""
+    answered, _d, _t, requests = _coverage(tmp_path, 6, {4, 13, 20, 21}, "two")
+    assert answered == 1.0 and requests == 23
+
+
+def test_the_worst_cycle_stayed_under_the_window(tmp_path, caplog):
+    """Every request stalls. The worst a cycle can send is each of 19 batches and two retries
+    of each: 57 requests, well inside 240 a minute (one cycle a minute), and the window's
+    own warning never fires."""
+    clock = _Clock()
+    reader = ScriptReader(lambda n, batch: "timeout", clock=clock)
+    b = _builder(reader, tmp_path, concurrency=6, clock=clock, budget=1000.0)
+    _sim(b, clock)
+    with caplog.at_level(logging.WARNING, logger="tbot.data.webull_chain"):
+        out, asked = _ask(b, _syms(HOT_SYMBOLS), clock=clock, budget=1000.0)
+    assert out == {} and asked == _syms(HOT_SYMBOLS)
+    assert len(reader.calls) == 19 * 3 == 57 < wc.SNAPSHOT_REQUESTS_PER_60S
+    assert _used(b) == 57
+    assert not any("rate limit spent" in r.getMessage() for r in caplog.records)
+
+
+def test_the_modelled_cycles_cleared_the_floor_more_often_at_six_in_flight(tmp_path):
+    """150 modelled cycles, each request independently a 3.0 s stall with probability 0.10
     (the live share on 16 Nov was 11 percent; they are NOT independent in life, they cluster).
-    A MODEL of the scheduler, not a measurement of the vendor."""
+    A MODEL of the scheduler, not a measurement of the vendor. Requests per cycle stay far
+    inside the 240 a minute."""
     rng = random.Random(20261117)
-    clear = {1: 0, 3: 0}
-    for cycle in range(300):
-        slow = {n for n in range(1, 60) if rng.random() < 0.10}
-        for conc in (1, 3):
-            answered, _d, _t = _coverage(tmp_path, conc, slow, f"m{cycle}-{conc}")
+    clear = {1: 0, 6: 0}
+    most_requests = 0
+    for cycle in range(150):
+        slow = {n for n in range(1, 80) if rng.random() < 0.10}
+        for conc in (1, 6):
+            answered, _d, _t, requests = _coverage(tmp_path, conc, slow, f"m{cycle}-{conc}")
             clear[conc] += answered >= wc.HOT_MIN_COVERAGE
-    assert clear[1] <= 30, f"serial cleared the floor in {clear[1]} of 300 modelled cycles"
-    assert clear[3] >= 240, f"3 in flight cleared the floor in only {clear[3]} of 300"
+            if conc == 6:
+                most_requests = max(most_requests, requests)
+    assert clear[1] <= 15, f"serial cleared the floor in {clear[1]} of 150 modelled cycles"
+    assert clear[6] >= 135, f"6 in flight cleared the floor in only {clear[6]} of 150"
+    assert most_requests < wc.SNAPSHOT_REQUESTS_PER_60S

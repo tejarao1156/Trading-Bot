@@ -124,6 +124,7 @@ log = logging.getLogger(__name__)
 __all__ = [
     "BUDGET_S",
     "CHAIN_CONCURRENCY",
+    "CHAIN_RETRIES",
     "COLD_IV",
     "COLD_SKEW_MARGIN_IV",
     "DELTA_CACHE_MAX_AGE_S",
@@ -233,7 +234,7 @@ is broken, which is how an unnoticed change here would surface before the
 news poll started being dropped.
 """
 
-CHAIN_CONCURRENCY = 3
+CHAIN_CONCURRENCY = 6
 """How many option-snapshot requests one :meth:`WebullChainBuilder._ask` call keeps in flight
 at once (LEARNING-LOOP R4, 17 Nov 2026).
 
@@ -241,17 +242,23 @@ at once (LEARNING-LOOP R4, 17 Nov 2026).
 cycle has 15 to 19 batches of :data:`SYMBOLS_PER_REQUEST`, the batches went one after another,
 a batch took 0.6 to 0.7 s and a read timeout took 3.0 s, and the cycle's budget is
 :data:`BUDGET_S` (10 s). The loop ran out of time before it asked the whole hot band: the log's
-"c of the selected symbols were actually dispatched" had c at 60 to 200 of about 365. With 3 in
-flight, 19 batches at 0.8 s need about 5 s, not 15.
+"c of the selected symbols were actually dispatched" had c at 60 to 200 of about 365. With 6 in
+flight, 19 batches at 0.8 s need about 3 s, not 15.
+
+**3 became 6 at 15:25 ET the same day.** The operator, buying Webull's Premium plan, wrote "I'll
+get you the premium with that. Maybe you can hit multiple times and get most of the things
+right." (see :data:`SNAPSHOT_REQUESTS_PER_60S`, raised from 60 to 240 by the same words). The
+first design was 3 in flight and one retry.
 
 **What it does.** The dispatcher (the thread that runs ``_ask``) sends the batches in their
 existing order, up to this many at a time, each on a worker thread. The dispatcher alone checks
 the budget, checks and records in the rate limiter, and counts each outcome toward the reader's
 breaker, IN SEND ORDER. A worker only sends one request. A batch that came back with nothing
-because it TIMED OUT is asked once more, after every fresh batch has gone, counted in the window
-like any request, and only while the budget, the window, ``request_cap`` and the breaker allow.
-Nothing new is sent once the window is spent or the breaker is open. The book is assembled in
-batch order, so the same answers give the same book as one request at a time.
+because it TIMED OUT is asked again, up to :data:`CHAIN_RETRIES` times, after every fresh batch
+has gone, each retry counted in the window like any request, and only while the budget, the
+window, ``request_cap`` and the breaker allow. Nothing new is sent once the window is spent or
+the breaker is open. The book is assembled in batch order, so the same answers give the same
+book as one request at a time.
 
 **The wait is bounded.** A request is dispatched only while ``budget_left() > 0``, checked
 right before it leaves and after any wait for a free lane. Every request ends by its own read
@@ -261,22 +268,36 @@ not add.
 
 **Rollback.** Set this constant to 1 in this file (``src/tbot/data/webull_chain.py``) and
 restart. At 1, ``_ask`` is the old loop, byte for byte: one request at a time, on the loop's own
-thread, no pool and no retry. It is a module-level constant, not a config dial: no settings-table
-row and no ``TBOT_*`` variable is involved, and no prod profile pins it, like
-:data:`SNAPSHOT_REQUESTS_PER_60S`. A real-money venue's credentials would inherit the 3 unless
+thread, no pool and no retry. (To keep the pool and drop the retries, set :data:`CHAIN_RETRIES`
+to 0.) It is a module-level constant, not a config dial: no settings-table row and no
+``TBOT_*`` variable is involved, and no prod profile pins it, like
+:data:`SNAPSHOT_REQUESTS_PER_60S`. A real-money venue's credentials would inherit the 6 unless
 this is revisited. The builder's ``concurrency`` argument overrides it per builder (a whole
 number from 1 to 8; anything else is refused with a reason, never moved into range).
 
 **Not claimed:** that it restores 90 percent hot coverage. Nothing here has run against the
 vendor from more than one thread; the 3 s timeouts cluster in life and the model assumes they
 do not; the vendor may queue or throttle parallel requests on one key. The measurement is the
-next session, by the data-quality monitor. The window is unchanged: 60 a minute, no margin
-(:data:`SNAPSHOT_REQUESTS_PER_60S`), and a 429 still opens the breaker for 900 s.
+next session, by the data-quality monitor. The window is :data:`SNAPSHOT_REQUESTS_PER_60S`
+(240 a minute, 80 percent of 300), and a 429 still opens the breaker for 900 s.
 """
 
+CHAIN_RETRIES = 2
+"""How many times a batch whose request TIMED OUT and returned nothing is asked again (LEARNING-
+LOOP R4; 2 from 15:25 ET on 17 Nov 2026, the first design was 1). Each retry is a request: it is
+counted in the window and the cycle's counters, and goes only while the budget, the window,
+``request_cap`` and the breaker allow. No other failure is retried. Retries run only when
+:data:`CHAIN_CONCURRENCY` is above 1; at 1 the old loop runs and asks nothing twice. The worst
+cycle sends 19 hot batches and 2 retries of each, 57 requests, inside :data:`SNAPSHOT_REQUESTS_
+PER_60S`. Rollback: set this to 0 and restart (or :data:`CHAIN_CONCURRENCY` to 1). A module
+constant with no settings row and no prod pin, like :data:`CHAIN_CONCURRENCY`."""
+
 _MAX_CHAIN_CONCURRENCY = 8
-"""The most requests a builder may keep in flight. A value above it is refused. The window is 60
-a minute on the one key; more than a handful in flight is outside anything R4 was reasoned for."""
+"""The most requests a builder may keep in flight. A value above it is refused. More than a
+handful in flight is outside anything R4 was reasoned for, whatever the window allows."""
+
+_MAX_CHAIN_RETRIES = 4
+"""The most retries a builder may be given per batch. A value above it is refused."""
 
 HOT_MIN_COVERAGE = 0.90
 """Below this fraction of the hot band answered, the cycle is refused outright
@@ -305,9 +326,37 @@ A dropped row is never shown younger than it is either way: the row a
 caller reads still carries its true vendor stamp via :func:`_stamped`,
 which this constant's retention decision never touches."""
 
-SNAPSHOT_REQUESTS_PER_60S = 60
+SNAPSHOT_REQUESTS_PER_60S = 240
 """Requests to the option-SNAPSHOT endpoint permitted in any rolling
-60-second window, hot and warm combined. Webull's confirmed production limit
+60-second window, hot and warm combined.
+
+**Raised from 60 to 240, 17 Nov 2026 about 15:25 ET, by operator decision, paper
+account only (LEARNING-LOOP R4).** The operator, told the limits (this code's own
+cap of 60 a minute from his 27/28 Oct instruction, 300 on his current plan, 1,500
+on Premium) and asked whether to raise the cap step by step, wrote: "I'll get you
+the premium with that. Maybe you can hit multiple times and get most of the things
+right." 240 is 80 percent of Webull's documented production limit of 300 per 60 s
+per endpoint for the Non-Display tier, raised on 17 Oct 2026
+(https://developer.webull.com/apis/docs/changelog/). The Premium plan's 1,500 a
+minute is NOT confirmed per endpoint, so this does not go above 240. **This is the
+FIRST step.** The next step needs a measured day with no 429 (the data-quality
+monitor reads it from the bot's own log). **Rollback:** set this constant and
+:data:`LISTING_REQUESTS_PER_60S` back to 60 in this file
+(``src/tbot/data/webull_chain.py``) and restart; 60 is the 27/28 Oct state
+described below, and 48 the state before it. It is a module-level constant: no
+settings-table row, no ``TBOT_*`` variable and no prod pin, so a real-money
+venue's credentials would inherit the 240 unless this is revisited. **The risk is
+the same one, only further from zero:** a 429 opens the reader's breaker for
+900 s, a quarter hour with no option book and every held position unpriced; with
+:data:`CHAIN_CONCURRENCY` requests in flight and retries, the cap is a ceiling the
+scan can now reach in seconds, and a second process on the key (a restart's
+outgoing process, a blue-green candidate) still sums past it. Nothing here has run
+against the vendor at this rate.
+
+What follows is the 27/28 Oct 2026 text, kept as the history of the decision it
+records; where it says 60 or 48, read "the value at that date".
+
+The earlier statement of the figure: Webull's confirmed production limit
 is 60 per 60 s per ``app_key`` per endpoint
 (``docs/audit/webull-rate-limits-2026-09-27.md``, quoting the vendor's rate
 limit page; 30 in sandbox).
@@ -398,11 +447,16 @@ WATCH_SCANS_REMEMBERED = 3
 short cycle (a breaker, a timeout, a cut batch) says little about what the next full one will ask,
 so a single small count must not open the door to the watch."""
 
-LISTING_REQUESTS_PER_60S = 60
+LISTING_REQUESTS_PER_60S = 240
 """The same cap, tracked independently, for the option-contract-LIST
-endpoint (confirmed 60 per 60 s in production as well), raised to the full
-confirmed 60 by the same operator decision (27/28 Oct 2026) that raised
-:data:`SNAPSHOT_REQUESTS_PER_60S`, and with the same margin removed -- see
+endpoint. Raised from 60 to 240 on 17 Nov 2026 by the same operator decision that
+raised :data:`SNAPSHOT_REQUESTS_PER_60S` (see that constant's own docstring for his
+words, the 300-per-endpoint production limit it is 80 percent of, the risk, the
+fact that this is the first step and the rollback to 60 plus a restart; both
+constants move together). The text below is the 27/28 Oct 2026 record, kept as
+history: it was confirmed 60 per 60 s in production then, and was raised to the full
+confirmed 60 by the operator decision (27/28 Oct 2026) that first raised
+:data:`SNAPSHOT_REQUESTS_PER_60S`, with the same margin removed -- see
 that constant's own docstring for the operator's words, the risk this drops,
 and the rollback (both constants move together). Webull limits each endpoint
 separately (design section 10), so a busy cold listing page-through must
@@ -1493,6 +1547,17 @@ class _ThreadLanes:
         self._pool.shutdown(wait=True)
 
 
+def _checked_chain_retries(value: object) -> int:
+    """``value`` as a whole number from 0 to :data:`_MAX_CHAIN_RETRIES`, or ``ValueError``.
+    Refused with a reason, never clamped."""
+    if (not isinstance(value, int) or isinstance(value, bool)
+            or not 0 <= value <= _MAX_CHAIN_RETRIES):
+        raise ValueError(
+            f"webull chain: retries must be a whole number from 0 to "
+            f"{_MAX_CHAIN_RETRIES}, not {value!r}")
+    return value
+
+
 def _checked_chain_concurrency(value: object) -> int:
     """``value`` as a whole number from 1 to :data:`_MAX_CHAIN_CONCURRENCY`, or ``ValueError``.
 
@@ -1541,6 +1606,7 @@ class WebullChainBuilder:
         watch_noise_reserve: int = WATCH_NOISE_RESERVE,
         stock_requests_per_60s: int = STOCK_SNAPSHOT_REQUESTS_PER_60S,
         concurrency: int | None = None,
+        retries: int | None = None,
     ) -> None:
         self._reader = reader
         # R4: how many option-snapshot requests `_ask` keeps in flight. `None` reads the module
@@ -1548,6 +1614,8 @@ class WebullChainBuilder:
         self._chain_concurrency = _checked_chain_concurrency(
             CHAIN_CONCURRENCY if concurrency is None else concurrency)
         # The lanes `_ask` uses when more than one request may be in flight; a test sets it.
+        self._chain_retries = _checked_chain_retries(
+            CHAIN_RETRIES if retries is None else retries)
         self._new_lanes: Callable[[int], Any] = _ThreadLanes
         self._ordered_warned = False
         self._data_dir = Path(data_dir)
@@ -2505,10 +2573,11 @@ class WebullChainBuilder:
         429's 900 seconds). The breaker is therefore told what it was told one request at a
         time, for the same sequence of answers.
 
-        **Retry.** A batch whose request TIMED OUT and returned nothing is asked once more. The
-        retry is a request: it is counted in the window and the cycle's counters like any
-        other, and only goes while the budget, the window, ``request_cap`` and the breaker
-        allow. Any other failure, an empty answer included, is not retried.
+        **Retry.** A batch whose request TIMED OUT and returned nothing is asked again, up to
+        :attr:`_chain_retries` times (:data:`CHAIN_RETRIES`). A retry is a request: it is
+        counted in the window and the cycle's counters like any other, and only goes while the
+        budget, the window, ``request_cap`` and the breaker allow. Any other failure, an empty
+        answer included, is not retried.
 
         **Stops.** Nothing new is dispatched once the budget is gone, the window is spent,
         ``request_cap`` requests have gone or the breaker is open. Requests already in flight
@@ -2541,7 +2610,7 @@ class WebullChainBuilder:
         in_flight: dict[cf.Future, tuple[int, int]] = {}     # future -> (ticket, batch index)
         finished: dict[int, Any] = {}                        # ticket -> attempt (None: raised)
         retries: collections.deque[int] = collections.deque()
-        retried: set[int] = set()
+        retried: dict[int, int] = {}   # batch index -> retries queued so far
         next_fresh = 0          # the next batch that has not been sent
         sent = 0                # requests this call has dispatched, retries included
         next_count = 0          # the next ticket to count toward the breaker
@@ -2597,8 +2666,8 @@ class WebullChainBuilder:
                         continue
                     if attempt.answers:
                         answers.setdefault(index, {}).update(attempt.answers)
-                    elif attempt.timed_out and index not in retried:
-                        retried.add(index)
+                    elif attempt.timed_out and retried.get(index, 0) < self._chain_retries:
+                        retried[index] = retried.get(index, 0) + 1
                         retries.append(index)
                 while next_count in finished:
                     attempt = finished.pop(next_count)

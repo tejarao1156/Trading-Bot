@@ -507,9 +507,9 @@ own ladder. Over a persistent two-hour outage with 60 s cycles: a whole host
 timing out sends 15 requests (the old rule 10), at most 3 in any 60 s; the option
 endpoint alone sends 48 (old 32), at most 4 in any 60 s; the bars send 14 (old 10),
 at most 1 in any 60 s. All far inside the 60 per 60 s that the builder's limiter
-enforces (``webull_chain.SNAPSHOT_REQUESTS_PER_60S``, vendor limit 60; the cap and
-the vendor limit are now the same number, operator decision 27/28 Oct 2026 --
-see that constant's own docstring).
+enforces (``webull_chain.SNAPSHOT_REQUESTS_PER_60S``; at the time of this note the vendor
+limit was 60 and the cap was the same number, operator decision 27/28 Oct 2026, and on
+17 Nov 2026 the cap became 240 -- see that constant's own docstring).
 
 **The partly answering endpoint, measured through the REAL builder (round 3, the
 second review's concern C2).** The stock print answers, the first option batch of
