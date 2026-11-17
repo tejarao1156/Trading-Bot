@@ -288,6 +288,9 @@ def _strategy_tiers_payload(state: Any) -> dict[str, Any] | None:
     return {"tiers": {str(k): str(v) for k, v in tiers.items()},
             "as_of": at.isoformat() if isinstance(at, dt.datetime) else None,
             "age_s": _age(at) if isinstance(at, dt.datetime) else None,
+            "since": {str(k): v.isoformat()
+                      for k, v in (getattr(state, "live_tiers_since", None) or {}).items()
+                      if isinstance(v, dt.datetime)},
             "source": "Engine.promoted_strategies, re-read from the live settings by the cycle"}
 
 
@@ -1101,6 +1104,13 @@ class DashboardState:
     ``paper``. Nothing in the API writes it."""
     live_tiers_at: dt.datetime | None = None
     """The cycle clock at which :attr:`live_tiers` was read. Served as ``strategy_tiers.as_of``."""
+    live_tiers_since: dict = field(default_factory=dict)
+    """``{strategy: cycle clock}`` of the first reading in this process that showed the strategy
+    at its CURRENT tier. The setting row carries no time of its own, so this is the nearest the
+    page can come to "when it was paused": within one cycle of a change made while the bot ran,
+    and no earlier than this process's first reading for a change made before it started.
+    Written by ``Application._publish_live_tiers`` with the two fields above; served as
+    ``strategy_tiers.since``; lost on restart on purpose."""
 
     last_heartbeat: dt.datetime | None = None
     cadence: object | None = None

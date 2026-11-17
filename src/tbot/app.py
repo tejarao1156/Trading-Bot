@@ -2038,6 +2038,13 @@ class Application:
             return
         if not tiers:
             return
+        # When each strategy first read at its current tier: the setting has no time of its own.
+        before = dashboard.live_tiers or {}
+        since = dict(dashboard.live_tiers_since or {})
+        for strategy, tier in tiers.items():
+            if before.get(strategy) != tier or strategy not in since:
+                since[strategy] = at
+        dashboard.live_tiers_since = since
         dashboard.live_tiers = tiers
         dashboard.live_tiers_at = at
         self._live_tiers_read_at = at

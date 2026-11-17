@@ -140,8 +140,10 @@ def test_a_hand_pause_showed_only_after_a_restart(tmp_path):
     state.live_tiers = {"opening_drive": "paper", "macd_rsi": "paper", "signal_desk": "paper",
                         "long_term": "paper"}
     state.live_tiers_at = at
+    state.live_tiers_since = {"long_term": at}
     st = client.get("/api/status").json()["strategy_tiers"]
     assert st["tiers"]["long_term"] == "paper" and st["as_of"] == at.isoformat()
+    assert st["since"] == {"long_term": at.isoformat()}
     # The operator pauses by hand; the next cycle publishes the re-read value. The config the
     # dashboard holds is still the boot copy, and must not be what the page reads.
     state.config["long_term_mode"] = "act"

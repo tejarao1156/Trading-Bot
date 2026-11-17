@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+from pathlib import Path
 
 import pytest
 
@@ -51,7 +52,8 @@ def with_tier(strategy_tier: str, **extra):
 
 
 def hand_pause():
-    return S.routes(**{"/api/status": with_tier("shadow")})
+    return S.routes(**{"/api/status": with_tier("shadow",
+                                                since={"long_term": "2026-11-17T19:12:00+00:00"})})
 
 
 def failure_check(**over):
@@ -109,6 +111,8 @@ def test_each_of_the_three_causes_shows_its_own_text(tmp_path):
     by_hand = texts["Paused by you"]
     assert "long_term" in by_hand and SCOPE in by_hand
     assert "No automatic check is involved" in by_hand
+    assert "since 11-17 14:12 ET" in by_hand, "when it was first read as paused, in Eastern time"
+    assert "carries no time of its own" in by_hand
     assert RESUME in by_hand.replace("&quot;", '"').replace("&#39;", "'")
     assert "failing" not in by_hand.lower() and "failed" not in by_hand.lower(), (
         "a hand pause must not read as a failure")
@@ -389,6 +393,7 @@ def test_a_server_authored_string_in_the_panel_is_escaped(tmp_path):
 def test_the_panel_is_drawn_on_the_shadow_tab_and_has_a_browser_check_row(tmp_path):
     drawn, _ = panel(tmp_path, RL.served(RL.report("2026-10-01")), tab="shadow")
     assert "virtual replay, not paper" in drawn
-    rows = re.search(r"PANELS\s*=\s*\[(.*?)\n\]", open("scripts/verify_ui.py").read(), re.S).group(1)
+    verify = (Path(__file__).resolve().parents[1] / "scripts" / "verify_ui.py").read_text()
+    rows = re.search(r"PANELS\s*=\s*\[(.*?)\n\]", verify, re.S).group(1)
     assert '"Rule loop"' in rows and '"rule-loop"' in rows
     assert 'id="rule-loop"' in PAGE and 'id="rule-loop-sec"' in PAGE

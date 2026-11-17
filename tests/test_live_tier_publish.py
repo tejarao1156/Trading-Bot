@@ -62,6 +62,27 @@ def test_the_published_tiers_are_a_copy_of_the_engines_dict():
     assert app.dashboard.live_tiers["long_term"] == "paper"
 
 
+def test_each_strategy_keeps_the_time_it_was_first_read_at_its_current_tier():
+    """The setting carries no time, so the page's "since" is the first reading that showed the
+    strategy at its present tier: unchanged tiers keep their time, a changed one takes the new."""
+    engine = _Engine(dict(ACT))
+    app = _app(engine)
+    Application._publish_live_tiers(app, T0)
+    assert app.dashboard.live_tiers_since == {k: T0 for k in ACT}
+    t1 = T0 + dt.timedelta(seconds=60)
+    engine.tiers = {**ACT, "long_term": "shadow"}
+    Application._publish_live_tiers(app, t1)
+    since = app.dashboard.live_tiers_since
+    assert since["long_term"] == t1, "the pause was stamped with the old time"
+    assert since["macd_rsi"] == T0, "an unchanged tier was re-stamped on every cycle"
+    t2 = t1 + dt.timedelta(seconds=60)
+    Application._publish_live_tiers(app, t2)
+    assert app.dashboard.live_tiers_since["long_term"] == t1
+    engine.tiers = dict(ACT)                              # resumed: the new tier gets a new time
+    Application._publish_live_tiers(app, t2 + dt.timedelta(seconds=60))
+    assert app.dashboard.live_tiers_since["long_term"] == t2 + dt.timedelta(seconds=60)
+
+
 def test_the_publish_is_throttled_to_one_settings_read_in_thirty_seconds():
     engine = _Engine(dict(ACT))
     app = _app(engine)
@@ -108,6 +129,37 @@ def test_no_dashboard_is_a_no_op():
     Application._publish_live_tiers(app, T0)            # must not raise
 
 
+def test_the_real_engine_property_is_what_the_publish_reads():
+    """Against ``Engine.promoted_strategies`` itself (its getter, on a stand-in carrying the two
+    attributes it reads): the live hook's answer wins, and a hook that raises falls back to the
+    boot copy exactly as the engine does for its own submission gate. One mechanism, not two."""
+    from tbot.engine import Engine
+
+    class _Standin:
+        promoted_strategies = Engine.promoted_strategies          # the real property object
+
+        def __init__(self, hook, config):
+            self.refresh_promoted_strategies = hook
+            self.config = config
+
+    boot = {"long_term_mode": "act", "opening_drive_mode": "shadow", "macd_rsi_mode": "shadow",
+            "signal_desk_mode": "shadow"}
+    live = {"long_term": "shadow", "opening_drive": "shadow", "macd_rsi": "shadow",
+            "signal_desk": "shadow"}
+    app = _app(_Standin(lambda: live, boot))
+    Application._publish_live_tiers(app, T0)
+    assert app.dashboard.live_tiers["long_term"] == "shadow", (
+        "the page followed the boot copy, not the live re-read")
+
+    def down():
+        raise RuntimeError("settings table unreachable")
+
+    app = _app(_Standin(down, boot))
+    Application._publish_live_tiers(app, T0)
+    assert app.dashboard.live_tiers["long_term"] == "paper", (
+        "with the live read down the engine's own fallback (the boot copy) is what is shown")
+
+
 def test_the_publish_cannot_reach_an_order():
     """The method's code (not its docstring) names the engine's property, the dashboard's two
     fields and nothing from the order path."""
@@ -122,7 +174,8 @@ def test_the_publish_cannot_reach_an_order():
     assert not names & forbidden, names & forbidden
     assigned = {n.attr for n in ast.walk(tree)
                 if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store)}
-    assert assigned == {"live_tiers", "live_tiers_at", "_live_tiers_read_at"}, assigned
+    assert assigned == {"live_tiers", "live_tiers_at", "live_tiers_since",
+                        "_live_tiers_read_at"}, assigned
 
 
 def test_the_cycle_calls_the_publish_on_every_pass_in_its_own_try():
