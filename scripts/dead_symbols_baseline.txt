@@ -408,3 +408,9 @@ tbot.llm.gex_greeks_summary:summarize_contract_greeks  # pending LLM-COUNCIL: th
 tbot.llm.gex_greeks_summary:GreeksReading  # pending LLM-COUNCIL: one contract's Greeks at one recorded snapshot, built by summarize_contract_greeks
 tbot.llm.gex_greeks_summary:ContractGreeksSummary  # pending LLM-COUNCIL: summarize_contract_greeks's result
 tbot.llm.gex_greeks_summary:InsufficientGreeks  # pending LLM-COUNCIL: summarize_contract_greeks's stated cannot-say result, carrying whichever side was found
+tbot.shadow_learning.rules.exit_rules:exit_rules_from_config  # pending LEARNING-LOOP T1.4B: used by the nightly replay (layer 1: the live ExitRules build, from a frozen config alone)
+tbot.shadow_learning.rules.exit_rules:exit_rules_at  # pending LEARNING-LOOP T1.4B: used by the nightly replay (layer 2: the release-aware flatten)
+tbot.shadow_learning.rules.exit_rules:exit_rules_for_position  # pending LEARNING-LOOP T1.4B: used by the nightly replay (layer 3: a MACD/RSI lot's own take-profit)
+tbot.shadow_learning.rules.exit_rules:exit_rules_field_sources  # pending LEARNING-LOOP T1.4B: read by the drift test; kept public so the replay can show which config key fed each exit field
+tbot.shadow_learning.rules.exit_rules:LotFields  # pending LEARNING-LOOP T1.4B: the argument type of exit_rules_for_position
+tbot.shadow_learning.rules.exit_rules:ExitConfigError  # pending LEARNING-LOOP T1.4B: raised by exit_rules_from_config for a missing or unreadable key; the replay reports it
