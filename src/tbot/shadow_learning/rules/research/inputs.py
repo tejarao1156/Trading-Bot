@@ -72,7 +72,17 @@ FORBIDDEN_TO = dt.time(6, 15)
 
 
 class FrozenInputError(RuntimeError):
-    """The input cannot be frozen as it should be (an unreadable file, an empty session)."""
+    """The input cannot be frozen as it should be (an unreadable file, an empty session).
+
+    ``kind`` says which: ``unreadable`` (a file that exists could not be read: the run must
+    stop), ``no_snapshot`` (no judging-tier snapshot in session hours) and ``no_bars`` (the
+    session's own bars were never recorded final): the last two describe a day that was not
+    recorded, which the nightly reports as a degraded session instead of a failed run.
+    ``not_a_session`` is a date that is no trading day."""
+
+    def __init__(self, message: str, *, kind: str = "unreadable") -> None:
+        super().__init__(message)
+        self.kind = kind
 
 
 def refuse_in_forbidden_hours(now: dt.datetime) -> str | None:
@@ -143,7 +153,7 @@ def freeze_session(*, book_root: str | Path, data_dir: str | Path, session: dt.d
     """
     when = session_for(session)
     if when is None:
-        raise FrozenInputError(f"{session} is not a trading session")
+        raise FrozenInputError(f"{session} is not a trading session", kind="not_a_session")
     cutoff = when.close + CUTOFF_AFTER_CLOSE
     counts: dict[str, int] = {}
     skipped: list = []
@@ -185,7 +195,7 @@ def freeze_session(*, book_root: str | Path, data_dir: str | Path, session: dt.d
     if not observations:
         raise FrozenInputError(
             f"{session} has no {tier} snapshot inside the session hours "
-            f"(read {len(seen)}; excluded {excluded or 'none'})")
+            f"(read {len(seen)}; excluded {excluded or 'none'})", kind="no_snapshot")
 
     bars = BarBook(data_dir)
     bar_days = session_dates(cutoff, bar_sessions)
@@ -203,7 +213,7 @@ def freeze_session(*, book_root: str | Path, data_dir: str | Path, session: dt.d
     if not own.exists():
         raise FrozenInputError(
             f"{session} has no bar file ({own.name}): the session's own bars were never "
-            "recorded, and other days' bars are not a substitute")
+            "recorded, and other days' bars are not a substitute", kind="no_bars")
     missing = [d for d in bar_days if not bars.path_for(source, d).exists()]
     tape = BarTape(versions, cutoff=cutoff)
     book_files = _sizes([p for p in _partition_files(Path(book_root), session)])
@@ -243,7 +253,8 @@ def freeze_session(*, book_root: str | Path, data_dir: str | Path, session: dt.d
         # a day with NO bars, not a day with no signal: refuse, as for a missing file.
         raise FrozenInputError(
             f"{session} has no one-minute bar of its own in {own.name} that was ever recorded "
-            "final: a replay on it would read a day with no bars as a day with no signal")
+            "final: a replay on it would read a day with no bars as a day with no signal",
+            kind="no_bars")
     return FrozenInput(session=session, tier=tier, cutoff=cutoff,
                        observations=tuple(observations), tape=tape, book_files=book_files,
                        bar_files=bar_files, counts=counts, digest=digest, notes=tuple(notes),

@@ -191,6 +191,7 @@ CREATE TABLE IF NOT EXISTS exit_watch (
     entry_ask  REAL NOT NULL,
     until_at   TEXT NOT NULL,
     active     INTEGER NOT NULL,
+    ended_on   TEXT,
     PRIMARY KEY (rule_id, version, tier, lot_no)
 );
 
