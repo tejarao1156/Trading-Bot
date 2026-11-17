@@ -382,6 +382,13 @@ def s6_evaluate(*, points: Sequence[Point], closed_lots: int, look: int, rule_ha
 
     # ------------------------------------------------ list C (R3c-B3, R3c-B4)
     applicable = list_c_applicable(overnight=overnight, max_hold_minutes=max_hold_minutes)
+    t_stat = second_look_t(series)
+    detail["t"] = t_stat
+    detail["list_c_purchase_due"] = bool(
+        applicable and list_c is None
+        and (decision.p <= alpha or (t_stat is not None and t_stat >= SECOND_LOOK_T)))
+    detail["list_c_purchase_rule"] = (
+        "buy list C only when p is at or below 0.05/14 or t is at least 1.28 (R3c-S)")
     if not applicable:
         detail["list_c"] = {"status": "not applicable", "statement": OVERNIGHT_NO_LIST_C}
     elif list_c is None:

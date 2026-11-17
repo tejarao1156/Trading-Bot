@@ -375,3 +375,14 @@ def test_a_session_counted_that_opened_before_the_clock_started():
 @pytest.mark.parametrize("vol,expected", [(0.001, 0), (0.0100, 1), (0.0115, 2), (0.5, 3)])
 def test_a_volatility_fell_in_the_wrong_quartile(vol, expected):
     assert g.quartile_of(vol, [0.0100, 0.0110, 0.0120]) == expected
+
+
+def test_list_c_was_bought_for_a_rule_that_showed_nothing():
+    days, nets, closes, vols = _world(n=100, mean=90.0)
+    strong = _evaluate(days, nets, closes, vols, overnight=False, max_hold_minutes=370)
+    assert strong.detail["list_c_purchase_due"] is True
+    days, nets, closes, vols = _world(n=100, mean=-20.0)
+    weak = _evaluate(days, nets, closes, vols, overnight=False, max_hold_minutes=370)
+    assert weak.detail["list_c_purchase_due"] is False and weak.detail["t"] < g.SECOND_LOOK_T
+    held = _evaluate(days, nets, closes, vols)                  # an overnight holder has no list C
+    assert held.detail["list_c_purchase_due"] is False

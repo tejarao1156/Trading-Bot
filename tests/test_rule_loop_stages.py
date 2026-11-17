@@ -392,3 +392,21 @@ def test_the_canary_passed_without_a_record_of_it(conn):
     assert stage_engine.canary_passed(conn) is False
     pass_canary(conn)
     assert stage_engine.canary_passed(conn) is True
+
+
+def test_a_rule_that_passed_s6_was_retired_by_the_early_checks_after_its_pass(conn):
+    # S5 is an EARLY retire. After a pass the rule leaves S5; demotion is S7 (T5.4 and T5.6),
+    # and a promotion row that stands is not unwritten by an early check
+    rule = facts(paper_setting={"key": "long_term_max_fires_per_day", "value": 1})
+    cal = good_rule_world(conn, rule)
+    pass_canary(conn)
+    ev = gate(conn, [rule], cal[-1])
+    assert ev.promoted == [("rule_a", 1)]
+    later = days(80, cal[-1] + dt.timedelta(days=1))
+    loop_db.insert_rows(conn, "session_result", [{
+        "rule_id": "rule_a", "version": 1, "tier": TIER, "session_date": d.isoformat(),
+        "judged": 1, "exposure": 1, "lots": 1, "net": -900.0 + 5.0 * ((-1) ** i),
+        "rule_hash": rule.rule_hash, "kind": "rule"} for i, d in enumerate(later)])
+    ev2 = gate(conn, [rule], later[-1])
+    assert ev2.retired == [] and stage_names(conn, "rule_a")[-1] == "S6"
+    assert conn.execute("SELECT COUNT(*) FROM promotion").fetchone() == (1,)

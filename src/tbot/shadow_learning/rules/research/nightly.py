@@ -361,13 +361,14 @@ def _utc(text: str | None) -> str | None:
     return None if text is None else dt.datetime.fromisoformat(text).astimezone(dt.UTC).isoformat()
 
 
-def _result_row(item: Registered, rs: replay.RuleSession, tier: str) -> dict[str, Any]:
+def _result_row(item: Registered, rs: replay.RuleSession, tier: str,
+                session_reasons: Sequence[str] = ()) -> dict[str, Any]:
     carried = rs.carried_in_net if rs.judged else None
     exposure = rs.judged and (rs.exposure or bool(rs.carried_in_net))
     reason = None
     if not rs.judged:
-        reason = "degraded: " + ("; ".join(rs.degraded_reasons) if rs.degraded_reasons
-                                 else "the session was not judged (coverage under the floor)")
+        why = [*session_reasons, *rs.degraded_reasons]
+        reason = "degraded: " + ("; ".join(why) if why else "the session was not judged")
     elif not rs.lots_opened and not rs.lots_not_counted and not exposure:
         reason = rs.reason_for_no_trade
     labels = [LABEL_VIRTUAL_REPLAY, *rs.not_as_live]
@@ -613,7 +614,7 @@ def _process_session(conn, cfg: NightlyConfig, registry: Sequence[Registered], d
             raise
         _store_skipped(conn, day, tier, str(exc), exc.kind)
         result.say(f"{day}: SKIPPED, not recorded ({exc.kind}): {exc}")
-        return {"session": day, "run_id": None, "run_complete": True, "waits": {},
+        return {"session": day, "run_id": None, "run_complete": False, "waits": {},
                 "not_replayable": {}, "coverage": {
                     "tier": tier, "minutes": 0, "share": 0.0 if exc.kind == "no_snapshot" else None,
                     "judged": False, "reason": f"not recorded: {exc}"},
@@ -654,7 +655,7 @@ def _process_session(conn, cfg: NightlyConfig, registry: Sequence[Registered], d
         why = "no rule was active in this session (all retired or not replayable)"
         _store_skipped(conn, day, tier, why, "no_rules")
         result.say(f"{day}: SKIPPED, {why}")
-        return {"session": day, "run_id": None, "run_complete": True, "waits": {},
+        return {"session": day, "run_id": None, "run_complete": False, "waits": {},
                 "not_replayable": not_replayable, "coverage": {
                     "tier": tier, "minutes": None, "share": None, "judged": False,
                     "reason": why},
@@ -724,7 +725,8 @@ def _process_session(conn, cfg: NightlyConfig, registry: Sequence[Registered], d
             conn.execute(f"DELETE FROM {table} WHERE session_date = ?", (day.isoformat(),))
         for key, rs in sorted(res.rules.items()):
             item = by_key[key]
-            loop_db.insert_rows(conn, "session_result", [_result_row(item, rs, tier)])
+            loop_db.insert_rows(conn, "session_result",
+                                [_result_row(item, rs, tier, res.degraded_reasons)])
             loop_db.insert_rows(conn, "lot", _lot_rows(item, rs, tier))
         loop_db.insert_rows(conn, "exit_value", value_rows)
         loop_db.insert_rows(conn, "exit_watch", watch_rows)

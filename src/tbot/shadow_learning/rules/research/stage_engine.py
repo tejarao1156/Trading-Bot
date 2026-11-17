@@ -283,6 +283,8 @@ def _s5_s6(conn, rules: Sequence[RuleFacts], ctx: StageContext, ev: StageEvents,
            tier: str) -> None:
     canary_ok = canary_passed(conn)
     for rule in forward_rules(conn, rules):
+        if any(row[1] == S6 for row in stage_rows(conn, rule.rule_id, rule.version)):
+            continue                     # passed S6: S5 is an EARLY retire, demotion is S7 (T5.4)
         clock = clock_instant(conn, rule.rule_id, rule.version)
         assert clock is not None
         points = points_for(conn, rule, clock, tier)

@@ -1,8 +1,8 @@
 """``scripts/rule_loop.py``: new, validate, register, status (LEARNING-LOOP T1.2).
 
 The command line is how the operator and Claude use the rules package. These tests run
-``main`` in the process with every path under ``tmp_path``. ``try`` and ``approve`` are later
-tasks and are not subcommands yet.
+``main`` in the process with every path under ``tmp_path``. ``try`` is a later task and is not a
+subcommand yet (``approve`` and ``nightly`` are built: ``test_rule_loop_cli_nightly.py``).
 """
 from __future__ import annotations
 
@@ -386,7 +386,7 @@ def test_status_of_a_damaged_registry_said_it_was_fine(home, tmp_path):
 
 
 # --------------------------------------------------------------- the surface
-@pytest.mark.parametrize("word", ["try", "approve", "retire", "nightly"])
+@pytest.mark.parametrize("word", ["try", "retire"])   # approve and nightly are built (T3.2, T3.4)
 def test_a_later_task_was_stubbed_as_a_subcommand(home, word):
     with pytest.raises(SystemExit) as raised:
         run(home, word, "x")

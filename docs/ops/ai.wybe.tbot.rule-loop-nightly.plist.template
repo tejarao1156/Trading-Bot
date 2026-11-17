@@ -8,7 +8,7 @@
   It starts at 16:25 local time (the market's clock on this host is Eastern). The runner refuses
   to work outside 16:20 to 05:30 Eastern and always from 05:45 to 06:15, stops by 09:00, and stops
   when free swap is under 1 GB, so a late start or a missed night costs nothing. launchd cannot cap
-  a run's length; the runner keeps its own 45-minute budget (--budget-minutes) and checks it
+  a run's length; the runner keeps its own 45-minute budget (the budget-minutes option) and checks it
   between sessions.
 -->
 <plist version="1.0">

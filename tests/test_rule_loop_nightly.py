@@ -593,3 +593,45 @@ def test_a_rule_registered_after_a_session_opened_was_replayed_in_it(tmp_path):
                                    "GROUP BY rule_id").fetchall())
     assert first["long_term@one_a_day"] == D1.isoformat()
     assert first["long_term@flat1540"] == D3.isoformat()       # the first session that opens after
+
+
+def test_a_retired_rules_open_lot_was_dropped_or_left_unmanaged(tmp_path):
+    # D2 buys a lot (the book is thin, so the lot is not counted); the rule is retired after D2's
+    # close; D3 must still replay it, to run the lot out, and must give it no new entry
+    world = World(tmp_path)
+    flat = rising_open()[-1]
+    world.path(D2, rising_open() + [flat] * 330)
+    world.bars[D3] = path_bars(D3, [flat] * 390, flat)
+    world.book(D2, range(1, 80, 3))
+    world.book(D3, range(1, 80, 3))
+    site = Site(tmp_path, world, seeds=("long_term@one_a_day",))
+    first = site.run(now=dt.datetime(2026, 11, 16, 17, 30, tzinfo=ET))
+    assert first.sessions == [D1, D2], first.lines
+    db = site.db()
+    assert db.execute("SELECT COUNT(*) FROM lot WHERE session_date=? AND status='open'",
+                      (D2.isoformat(),)).fetchone() == (1,)
+    cutoff = dt.datetime.combine(D2, dt.time(16, 5), tzinfo=ET).astimezone(dt.UTC).isoformat()
+    db.execute("INSERT INTO stage(rule_id, version, rule_hash, stage, entered_at, reason) "
+               "VALUES ('long_term@one_a_day', 1, 'h', 'RETIRED', ?, 'S5 test')", (cutoff,))
+    db.commit()
+    second = site.run(now=dt.datetime(2026, 11, 17, 17, 30, tzinfo=ET))
+    assert second.exit_code == 0 and second.sessions == [D3], second.lines
+    rows = site.db().execute("SELECT session_date, lot_no, status FROM lot WHERE session_date=?",
+                             (D3.isoformat(),)).fetchall()
+    assert rows == [(D3.isoformat(), 1, "open")]           # the old lot, managed; no second lot
+    assert site.db().execute("SELECT COUNT(*) FROM session_result WHERE session_date=?",
+                             (D3.isoformat(),)).fetchone() == (1,)    # the retired rule was run out
+    body = json.loads((site.out / "rule_loop" / "latest.json").read_text())
+    assert [r["rule_id"] for r in body["rules"]] == []      # not an active rule any more
+
+
+def test_a_report_for_a_session_nobody_recorded_claimed_a_complete_run(tmp_path):
+    site = Site(tmp_path, _tiny_world(tmp_path, d3=None))
+    result = site.run()
+    assert result.exit_code == 0 and result.sessions == [D1, D2, D3]
+    body = json.loads((site.out / "rule_loop" / "latest.json").read_text())
+    assert body["session_date"] == D3.isoformat()
+    assert body["run_complete"] is False and body["run_id"] is None     # no run, so no marker
+    assert body["coverage"]["reason"].startswith("not recorded:")
+    assert body["coverage"]["share"] == 0.0 and body["coverage"]["judged"] is False
+    assert any("was not recorded and was skipped" in note for note in body["notes"])

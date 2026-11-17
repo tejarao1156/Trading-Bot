@@ -11,6 +11,7 @@ import pytest
 
 from tbot.shadow_learning.rules import schema as sc
 from tbot.shadow_learning.rules import store
+from tests._rule_loop_support import good_rule, with_path
 from tests.test_rule_store import env, numbered, register  # noqa: F401  (the fixture)
 
 LATER = dt.datetime(2026, 11, 18, 22, 0, tzinfo=dt.UTC)
@@ -48,11 +49,11 @@ def test_a_retire_was_stamped_with_a_naive_clock(env):  # noqa: F811
 
 
 def test_a_retired_rule_came_back_under_its_own_id(env):  # noqa: F811
-    first = numbered(env, 0, status_wanted="candidate")
-    register(env, first)
+    register(env, numbered(env, 0, status_wanted="candidate"))
     store.retire(env.root, "rule_0", version=1, reason="S5", now=LATER)
     again = sc.validate_rule(
-        {**first.data, "version": 2, "parent": first.rule_hash,
-         "risk": {**first.data["risk"], "max_open_lots": 9}}, frozen=env.frozen)
+        with_path(good_rule(paper_setting=None, rule_id="rule_0", version=2, parent="a" * 64,
+                            status_wanted="candidate"), "risk.max_open_lots", 2),
+        frozen=env.frozen)
     out = register(env, again)
     assert isinstance(out, sc.Refusal) and "retired" in out.reason

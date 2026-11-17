@@ -221,11 +221,11 @@ def test_a_retired_rule_kept_taking_entries():
 
 
 # ----------------------------------------------------------------- what a session row says
-def _row_for(rs):
+def _row_for(rs, *session_reasons):
     from types import SimpleNamespace
     rule = SimpleNamespace(rule_id="r", version=1, rule_hash="h" * 64, status_wanted="candidate")
     item = n.Registered(rule, et("2026-11-10", "20:00"))    # type: ignore[arg-type]
-    return n._result_row(item, rs, "webull_chain")
+    return n._result_row(item, rs, "webull_chain", session_reasons)
 
 
 def _session(**over):
@@ -267,3 +267,10 @@ def test_a_late_final_session_was_not_labelled_on_its_rows():
 def test_the_s2_one_sided_level_was_not_the_registered_one():
     from tbot.shadow_learning.rules.research import gates
     assert gates.S2_Z == 1.83
+
+
+def test_a_degraded_row_lost_the_coverage_that_degraded_it():
+    row = _row_for(_session(judged=False, raw_net=0.0, session_net=None),
+                   "the judging tier covers 43% of the session's minutes, under the 90% floor")
+    assert row["reason_none"] == ("degraded: the judging tier covers 43% of the session's "
+                                  "minutes, under the 90% floor")

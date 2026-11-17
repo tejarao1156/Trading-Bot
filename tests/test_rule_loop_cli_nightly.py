@@ -78,8 +78,8 @@ def test_the_nightly_command_defaulted_its_output_to_a_folder_it_did_not_name(tm
 
 
 def test_the_nightly_command_took_a_malformed_rerun_date(tmp_path):
-    with pytest.raises(ValueError):
-        run(tmp_path, "nightly", "--rerun", "yesterday")
+    code, text = run(tmp_path, "nightly", "--rerun", "yesterday")
+    assert code == 2 and text.startswith("error:") and not (tmp_path / "out").exists()
 
 
 # ------------------------------------------------------------------------------- approve
