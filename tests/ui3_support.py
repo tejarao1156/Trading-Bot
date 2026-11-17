@@ -202,6 +202,14 @@ def webull_ok(**extra) -> dict:
             "stranded": [], **extra}
 
 
+def quiet_rule_loop() -> dict:
+    """``/api/rule_loop`` in a quiet session: a complete report that covers the latest session,
+    nothing retired, no automatic pause on record."""
+    from tests import rule_loop_support as RL
+
+    return RL.served(RL.report("2026-10-01"))
+
+
 def routes(**over) -> dict:
     """The reads a tab-drawing refresh needs, all current and quiet."""
     r = {
@@ -217,6 +225,8 @@ def routes(**over) -> dict:
         "/api/blockers": {"binding_factor": "news", "verdict": "News is the binding factor.",
                           "factors": []},
         "/api/market": market(chain_age_s=5.0),
+        # LEARNING-LOOP T3.5: a quiet session has a fresh, complete loop report and no pause.
+        "/api/rule_loop": quiet_rule_loop(),
     }
     r.update(over)
     return r

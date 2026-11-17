@@ -6,7 +6,7 @@
 <style>
   :root{--bg:#08090b;--panel:#101216;--line:#1e232b;--grid:#14171d;--fg:#e8eaed;
     --dim:#7a8290;--accent:#ff7a18;--accent2:#8a4410;--good:#38d07a;--warn:#ffb020;
-    --bad:#ff4d4d;--blue:#4a9eff;
+    --bad:#ff4d4d;--alarm:#b0121b;--blue:#4a9eff;
     --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace}
   *{box-sizing:border-box}
   body{margin:0;background:var(--bg);color:var(--fg);font-family:var(--mono);font-size:12.5px;
@@ -56,7 +56,7 @@
      has no effect without a `display:grid` ancestor, and these sections rely on it. */
   .pane-grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:12px}
   /* The global strip: under the header on every tab. */
-  .gstrip{position:sticky;top:var(--hdr-h,56px);z-index:19;padding:8px 18px;
+  .gstrip{position:sticky;top:var(--hdr-h,56px);z-index:19;padding:8px 18px;max-height:45vh;overflow-y:auto;
     border-bottom:2px solid var(--bad);background:var(--panel);color:var(--bad);
     font-size:11.5px;line-height:1.5}
   .gstrip[hidden]{display:none}
@@ -64,6 +64,16 @@
   .gstrip .gs.warn{color:var(--warn)}
   .gstrip .gs b{letter-spacing:.05em}
   .gstrip a{color:inherit;text-decoration:underline}
+  /* LEARNING-LOOP T3.5, P18/P26: the failure banner. A LARGE red strip, in the strip the page
+     already has: paused by hand, risk halt, or the automatic failure check. Text on --alarm is
+     white (about 6.7 to 1). It has no control and no close; it goes when trading resumes. */
+  .gstrip .gs.big{background:var(--alarm);color:#fff;padding:9px 14px;margin:6px 0;font-size:13px;
+    line-height:1.45;border-left:6px solid var(--bad)}
+  .gstrip .gs.big b{display:block;font-size:17px;letter-spacing:.03em;margin-bottom:2px}
+  .gstrip .gs.big .gl{margin:2px 0}
+  .gstrip .gs.big a{color:#fff}
+  /* The smaller parts: the retired-rules list is information, not an alarm. */
+  .gstrip .gs.quiet{color:var(--dim);font-size:10.5px}
   /* Narrow screens: the navigation becomes a scrolling bar along the top. */
   @media(max-width:900px){
     .shell{display:block}
@@ -801,6 +811,16 @@
   <section class="s12" id="shadow-stats-sec">
     <h2 class="big">Shadow / learning, at a glance <span class="tag" id="t-shadow-stats"></span></h2>
     <div id="shadow-stats"></div>
+  </section>
+
+  <!-- The learning loop (LEARNING-LOOP T3.5): custom rules REPLAYED on recorded data and graded
+       shadow-only, read from /api/rule_loop (the nightly report file). Every figure here is a
+       virtual replay, NOT a paper trade the bot placed -- the label says so in the heading, in
+       the first line and on every row. Unknown is a dash with its reason, never a zero. Nothing
+       here can place or change an order; there is no control on this panel. -->
+  <section class="s12" id="rule-loop-sec">
+    <h2 class="big">Learning loop: rule replays &mdash; virtual replay, not paper <span class="tag" id="t-rule-loop"></span></h2>
+    <div id="rule-loop"></div>
   </section>
 
   <!-- Per-strategy boxes (6 Nov 2026): potential / open / closed / all trades,
@@ -5203,6 +5223,108 @@ function driveEarnBackHtml(d){
     +'opening_drive_earn_back_override true</code></span>');
   return rows.map(r=>`<div style="font-size:10.5px;margin-bottom:3px">${r}</div>`).join("");
 }
+// The learning loop's replay panel (LEARNING-LOOP T3.5): read straight from /api/rule_loop,
+// nothing computed here and nothing decided. Every figure is a virtual replay on recorded
+// data, never a paper trade; the label is in the heading, the first line and every row.
+// A null is a dash WITH ITS REASON beside it, never a 0 (CLAUDE.md section 2).
+const RL_LABEL="virtual replay, not paper";
+function rlVal(v){
+  if(v==null) return "—";
+  if(typeof v==="number") return Number.isFinite(v)?v.toFixed(2):"—";
+  return esc(String(v));
+}
+function rlCount(v){ return v==null?"—":esc(String(v)); }
+// The loop's failure check, as {long_term: {...}}. The contract pins the FLAT object
+// {status, detail, sessions?, floor?}, which is about long_term only; the withdrawn nested form
+// {long_term: {...}} is still accepted. Any other shape normalises to {}: "not run".
+function rlFailureCheck(fc){
+  return fc&&typeof fc==="object"&&typeof fc.status==="string"?{long_term:fc}
+    :(fc&&typeof fc==="object"&&!Array.isArray(fc)?fc:{});
+}
+function rlRuleRow(r){
+  const none=r.reason_none==null?"":String(r.reason_none);
+  const typeTag=r.kind==="control"?'<span class="chip warn">control</span>':"rule";
+  const lbl=(Array.isArray(r.labels)&&r.labels.length?r.labels:[RL_LABEL]).join(", ");
+  const net=(v)=>v==null?`<span class="muted" title="${esc(none||"no value")}">—</span>`:esc(money(v));
+  // The watched record (R3c-B1): shown beside the rule, never judged. Null is a dash, never 0.
+  const watched=(x)=>(x.watched_exposure_sessions==null&&x.watched_net==null)?"—"
+    :`${x.watched_exposure_sessions==null?"—":esc(String(x.watched_exposure_sessions))} sessions, ${x.watched_net==null?"—":esc(money(x.watched_net))}`;
+  return `<tr><td>${esc(String(r.rule_id==null?"?":r.rule_id))} v${esc(String(r.version==null?"?":r.version))}`
+    +`<div class="muted" style="font-size:9.5px">${esc(lbl)}</div></td>`
+    +`<td>${typeTag}</td><td>${esc(String(r.stage==null?"—":r.stage))}</td>`
+    +`<td>${rlCount(r.exposure_sessions)} (${rlCount(r.judged_sessions)} judged)</td>`
+    +`<td>${net(r.net_today)}</td><td>${net(r.net_total)}</td>`
+    +`<td>${rlVal(r.vs_arm_s)}</td><td>${rlVal(r.vs_arm_r)}</td>`
+    +`<td>${watched(r)}</td>`
+    +`<td style="text-align:left">${esc(String(r.next_judgement==null?"—":r.next_judgement))}</td>`
+    +`<td style="text-align:left">${esc(none||"—")}</td></tr>`;
+}
+function ruleLoopHtml(d){
+  const label=`<div style="margin-bottom:6px"><span class="chip warn">${RL_LABEL}</span> `
+    +`<span class="muted" style="font-size:10px">Rules are replayed on recorded data. No row here is a trade the bot placed.</span></div>`;
+  if(!d) return label+'<div class="empty" style="color:var(--warn)">/api/rule_loop did not answer. Nothing here is current.</div>';
+  if(d.available===false||!d.report||typeof d.report!=="object")
+    return label+`<div class="empty" style="color:var(--warn)">${esc(d.note||"the loop report is not available")}</div>`;
+  const r=d.report, parts=[label];
+  const stale=d.stale===true?` <span class="chip dead">STALE</span> <span class="muted">${esc(d.stale_reason||"")}</span>`
+    :d.stale===null?` <span class="chip warn">currency unknown</span> <span class="muted">${esc(d.stale_reason||"")}</span>`:"";
+  parts.push(`<div class="cap">Report for the ${esc(String(d.session_date||"?"))} session, written `
+    +`${d.written_at?esc(etStamp(d.written_at)):"—"}${d.age_s!=null?`, ${esc(ago(d.age_s))} ago`:""}.${stale}</div>`);
+  const g=r.registry||{};
+  parts.push(`<div style="font-size:10.5px;margin-bottom:6px"><b>Registry</b> `
+    +`registered ${rlCount(g.registered)} &middot; candidates ${rlCount(g.candidates)} &middot; `
+    +`observed ${rlCount(g.observed)} &middot; controls ${rlCount(g.controls)} &middot; `
+    +`trials ${rlCount(g.trials_total)} &middot; <b>judgements spent ${rlCount(g.judgements_spent)} of `
+    +`${rlCount(g.judgements_cap)}</b></div>`);
+  const f=r.funnel||{};
+  parts.push(`<div style="font-size:10.5px;margin-bottom:6px"><b>Funnel</b> `
+    +Object.keys(f).sort().map(k=>`${esc(k)} ${rlCount(f[k])}`).join(" &middot; ")+`</div>`);
+  const rows=Array.isArray(r.rules)?r.rules:[];
+  parts.push(rows.length
+    ?`<div style="overflow-x:auto"><table><thead><tr><th>Rule</th><th>Kind</th><th>Stage</th>`
+      +`<th>Exposure sessions</th><th>Session net</th><th>Net to date</th><th>vs arm S</th>`
+      +`<th>vs arm R</th><th>watched (not judged)</th><th>Next judgement</th><th>Reason for none</th></tr></thead><tbody>`
+      +rows.map(rlRuleRow).join("")+`</tbody></table></div>`
+    :'<div class="empty">the report lists no rules</div>');
+  const ret=Array.isArray(r.retirements)?r.retirements:[];
+  parts.push(`<div style="font-size:10.5px;margin-top:8px"><b>Retired</b> `
+    +(ret.length?ret.map(x=>`${esc(String(x.rule_id))} v${esc(String(x.version==null?"?":x.version))}: `
+        +`${esc(String(x.reason==null?"no reason given":x.reason))}`).join("; ")
+      :'<span class="muted">none in this report</span>')+`</div>`);
+  const mis=Array.isArray(r.mistakes)?r.mistakes:[];
+  parts.push(`<div style="font-size:10.5px;margin-top:4px"><b>Mistake report</b> `
+    +(mis.length?mis.map(x=>`${esc(String(x.rule_id))}: ${esc(String(x.text==null?"":x.text))}`).join("; ")
+      :'<span class="muted">none in this report</span>')+`</div>`);
+  const cv=Array.isArray(r.coverage)?r.coverage:(r.coverage?[r.coverage]:[]);
+  parts.push(`<div style="font-size:10.5px;margin-top:4px"><b>Coverage</b> `
+    +(cv.length?cv.map(c=>`${esc(String(c.session_date||d.session_date||"this session"))}: `
+        +`${esc(String(c.tier==null?"no tier":c.tier))}, ${rlCount(c.minutes)} min, `
+        +`${c.share==null?"—":esc((Number(c.share)*100).toFixed(0)+"%")} of the session; `
+        +`${c.judged===true?"judged":"not judged"}${c.reason?" ("+esc(String(c.reason))+")":""}`).join(" | ")
+      :'<span class="muted">no coverage figure in this report</span>')+`</div>`);
+  const sp=r.spend||{};
+  parts.push(`<div style="font-size:10.5px;margin-top:4px"><b>Spend</b> `
+    +`${sp.counted_dollars==null?"—":esc(money(sp.counted_dollars))} counted against a guard of `
+    +`${sp.guard_dollars==null?"—":esc(money(sp.guard_dollars))}</div>`);
+  const fc=rlFailureCheck(r.failure_check);
+  const fcRows=Object.keys(fc).sort().map(k=>{
+    const c=fc[k]||{};
+    return `${esc(k)}: ${esc(String(c.status==null?"unknown":c.status))}`
+      +(c.sessions!=null?` (${rlCount(c.sessions)} of ${rlCount(c.floor)} sessions)`:"")
+      +(c.detail?` &mdash; ${esc(String(c.detail))}`:"");
+  });
+  parts.push(`<div style="font-size:10.5px;margin-top:4px"><b>Automatic failure check</b> `
+    +(fcRows.length?fcRows.join("; "):'<span class="muted">not reported</span>')+`</div>`);
+  const notes=Array.isArray(r.notes)?r.notes:[];
+  if(notes.length) parts.push(`<div class="muted" style="font-size:10px;margin-top:4px">${notes.map(n=>esc(String(n))).join(" ")}</div>`);
+  return parts.join("");
+}
+function renderRuleLoop(d){
+  const el=$("rule-loop"); if(!el) return;
+  el.innerHTML=ruleLoopHtml(d);
+  const tag=$("t-rule-loop");
+  if(tag) tag.textContent=!d?"no reading":(d.available===false?"no report":(d.stale===true?"STALE":RL_LABEL));
+}
 function renderLongTerm(d){
   // Read only (LONG-TERM, 27 Oct 2026): this block shows data served by /api/long_term and
   // nothing else. It has no button and no field that could reach a trade.
@@ -6359,8 +6481,136 @@ function onHashChange(){
 // every sentence is the sentence an endpoint already serves.
 // ============================================================================
 let stripItems=[], stripWatch=null;
+// ---- The learning loop's failure banner (LEARNING-LOOP T3.5, P18, P26; registers R3a-F3/F4,
+// R3b-S1/S2/S3, R3c-S). A LARGE red strip on every tab, built as new items inside the strip the
+// page already has: no new element, no button, no close control, no form. Each red item says WHICH
+// strategy, what it stops, the check and its numbers, WHEN it fired (Eastern) and how trading
+// resumes; it goes when trading resumes. One text per cause, and the three never share a name:
+//   "Paused by you"                   long_term's live tier is not act and no automatic pause names it
+//   "Failure check fired"             the automatic pause state says it paused, and wrote it
+//   "Risk halt — not evidence the strategy failed"   the losing-streak halt (the whole bot)
+// A pause that was NOT written says PAUSE NOT APPLIED and never claims trading stopped. Nothing
+// here decides: every sentence is built from a field an endpoint served.
+const PAUSE_TAIL="shadow and replay tests continue. Open trades keep their exits.";
+const TIER_MAX_AGE_S=900;        // a tier the cycle has not re-read for 15 minutes is unknown
+const SWITCH_NOTICE_MS=7*86400*1000;
+function modeCommand(strategy,mode){
+  return /^[a-z_]{1,32}$/.test(String(strategy))
+    ? "python -m tbot.storage.config_sync --set "+strategy+"_mode='\""+mode+"\"'"
+    : "set that strategy's _mode setting by hand";
+}
+// One strategy's tier as the bot's last cycle read it: "paper" (it acts), "shadow", or null when
+// no cycle has published one or it is old. Never the boot copy: that is how a hand pause only
+// showed after the 06:00 restart.
+function liveTier(st,strategy){
+  const t=st&&st.strategy_tiers;
+  if(!t||!t.tiers||typeof t.tiers[strategy]!=="string") return null;
+  if(t.age_s!=null&&t.age_s>TIER_MAX_AGE_S) return null;
+  return t.tiers[strategy];
+}
+function checkLine(rec){
+  const nums=rec.numbers_text?" — "+rec.numbers_text:"";
+  return "Check: "+(rec.check||"not named")+nums+".";
+}
+function ruleLoopAlerts(D,otherCause){
+  const big=[], small=[];
+  const st=D.st, rl=D.rl;
+  const tiers=st&&st.strategy_tiers;
+  const running=!!st&&((st.run_state||(st.live?"live":"stale"))==="live");
+  const ap=rl&&rl.auto_pause;
+  const rec=(ap&&ap.state==="recorded")?ap.record:null;
+  const readAfter=!!(rec&&tiers&&tiers.as_of&&Date.parse(tiers.as_of)>Date.parse(rec.fired_at));
+  const lt=liveTier(st,"long_term");
+  const lastPaper=(tiers&&tiers.last_paper_at)||{};
+  let autoNamesLt=false;
+  if(rec&&rec.action==="pause"){
+    const who=rec.strategy;
+    if(rec.written!==true){
+      // Not exactly true: the check fired and the setting was NOT (provably) changed. Never "No new trades".
+      big.push({head:"PAUSE NOT APPLIED",big:true,link:"paper",lines:[
+        who+": the automatic failure check fired at "+etStamp(rec.fired_at)+" but the pause setting was NOT written, so "+who+" may still open new paper trades.",
+        checkLine(rec),
+        "To stop new "+who+" paper trades by hand: "+modeCommand(who,"shadow")+"."]});
+    }else if(!(lastPaper[who]&&Date.parse(lastPaper[who])>Date.parse(rec.fired_at))){
+      // In force only if the tier has NOT read act since it fired: otherwise the operator resumed,
+      // and a later pause is his (it falls through to "Paused by you" below).
+      if(who==="long_term") autoNamesLt=true;
+      const tier=liveTier(st,who);
+      if(!(tier==="paper"&&readAfter)){
+        big.push({head:"Failure check fired",big:true,link:"paper",lines:[
+          who+": the automatic failure check fired at "+etStamp(rec.fired_at)+" and paused it.",
+          "No new "+who+" paper trades; "+PAUSE_TAIL,
+          checkLine(rec),
+          "Live tier: "+(tier==null?"not read by the bot's last cycle":tier==="paper"?"act (read before the check fired)":"shadow")+".",
+          "Trading resumes when you run: "+modeCommand(who,"act")+" — or when the loop switches to a rule that has passed every test."]});
+      }
+    }
+  }
+  if(lt!==null&&lt!=="paper"&&!autoNamesLt){
+    const causeKnown=!!(ap&&ap.state!=="unreadable");
+    const sinceAt=tiers&&tiers.since&&tiers.since.long_term;
+    const seen=sinceAt?etStamp(sinceAt):(tiers&&tiers.as_of?etStamp(tiers.as_of):"—");
+    big.push({head:causeKnown?"Paused by you":"Paused — cause not known",big:true,link:"paper",lines:[
+      causeKnown
+        ?"long_term: its tier is shadow, not act (the long_term_mode setting is not act), so it is paused. No automatic check is involved."
+        :"long_term: its tier is shadow, not act, so it is paused. The automatic-pause record could not be read, so this page cannot say whether you set it or the failure check did.",
+      "No new long_term paper trades; "+PAUSE_TAIL,
+      "Check: none"+(causeKnown?" (a setting changed by hand).":"."),
+      "When: the setting carries no time of its own. The bot has read long_term as shadow since "+seen+", the first reading in this run of the bot that showed it.",
+      "To resume: "+modeCommand("long_term","act")]});
+  }
+  if(st&&running&&lt===null){
+    small.push({head:"LONG_TERM TIER UNKNOWN",cls:"warn",link:"paper",
+      text:"the bot has not published a current live strategy tier, so this page cannot say whether long_term is paused."});
+  }
+  // R3b-S3: if the loop dies, the pause can never fire, and nothing else would say so.
+  if(!rl){
+    small.push({head:"Automatic failure check not run",cls:"warn",link:"shadow",
+      text:"/api/rule_loop did not answer, so this page cannot say whether the nightly loop has run. Nothing pauses long_term automatically while there is no loop report."});
+  }else if(rl.available===false){
+    small.push({head:"Automatic failure check not run",cls:"warn",link:"shadow",
+      text:"no complete loop report is available ("+(rl.note||"no reason given")+"). Nothing pauses long_term automatically while there is no loop report."});
+  }else if(rl.stale===true){
+    small.push({head:"Automatic failure check not run since "+rl.session_date,cls:"warn",link:"shadow",
+      text:"the newest loop report is for that session; the "+(rl.due_session||"latest")+" session's report was due by "+etStamp(rl.due_by)+". Nothing pauses long_term automatically while there is no loop report."});
+  }else if(rl.stale===null){
+    small.push({head:"Automatic failure check not confirmed",cls:"warn",link:"shadow",
+      text:"this page cannot tell whether the loop report is current ("+(rl.stale_reason||"no reason given")+")."});
+  }
+  // A fresh report whose failure check never ran (or says nothing) is not protection: the operator
+  // chose to act from day one, and silence here would read as a safety that does not exist.
+  if(rl&&rl.available!==false&&rl.stale!==true&&rl.report){
+    const chk=rlFailureCheck(rl.report.failure_check).long_term;
+    const st=chk&&typeof chk.status==="string"?chk.status:null;
+    if(st!=="ok"&&st!=="fired"&&st!=="insufficient"){
+      small.push({head:"Automatic failure check not run",cls:"warn",link:"shadow",
+        text:"the "+rl.session_date+" loop report says: "+((chk&&chk.detail)||"no failure check was reported")+". Nothing pauses long_term automatically."});
+    }
+  }
+  if(ap&&ap.state==="unreadable"){
+    small.push({head:"Automatic pause record unreadable",cls:"warn",link:"paper",
+      text:(ap.note||"the record could not be read")+". This page cannot say whether an automatic pause stands."});
+  }
+  if(rec&&rec.action==="switch"){
+    const at=Date.parse(rec.fired_at);
+    if(!isNaN(at)&&(Date.now()-at)<SWITCH_NOTICE_MS){
+      small.push({head:rec.written?"Automatic switch made":"Automatic switch NOT applied",cls:"warn",link:"paper",
+        text:rec.strategy+": "+checkLine(rec)+" At "+etStamp(rec.fired_at)+". "
+          +(rec.written?"The new setting takes effect at the next restart; trading is not paused."
+                       :"The setting was not written; nothing changed.")});
+    }
+  }
+  // A smaller part: the rules the loop retired in its latest report, shown beside a standing cause.
+  const ret=(rl&&rl.available!==false&&rl.report&&Array.isArray(rl.report.retirements))?rl.report.retirements:[];
+  if(ret.length&&(big.length||small.length||otherCause)){
+    const shown=ret.slice(0,5).map(x=>String(x.rule_id)+" v"+String(x.version==null?"?":x.version)+": "+String(x.reason==null?"no reason given":x.reason));
+    small.push({head:"Rules retired in the latest report",quiet:true,
+      text:shown.join("; ")+(ret.length>5?"; and "+(ret.length-5)+" more":"")});
+  }
+  return {big,small};
+}
 function globalAlerts(D){
-  const out=[];
+  const out=[], riskBig=[];
   const {st,dd,wb,mk}=D;
   if(!st){
     out.push({head:"NO ANSWER FROM THE BOT",cls:"dead",
@@ -6409,8 +6659,11 @@ function globalAlerts(D){
         text:`no new position will be opened; exits still run. Float equity ${money(dd.realised_float_equity)} against a halt level of ${money(dd.halt_level)}.`});
     const s=dd.consecutive_losses;
     if(s&&s.armed)
-      out.push({head:"LOSING-STREAK HALT",cls:"dead",link:"paper",
-        text:`no new position will be opened; exits still run. ${(s.days||[]).length} losing days in a row against a limit of ${s.required}.`});
+      riskBig.push({head:"Risk halt — not evidence the strategy failed",big:true,link:"paper",lines:[
+        "LOSING-STREAK HALT: no new position will be opened by any strategy (the whole bot, not only long_term); exits still run.",
+        `Check: ${(s.days||[]).length} losing days in a row against a limit of ${s.required}.`,
+        "When it fired: "+(s.armed_at?etStamp(s.armed_at):"not recorded")+".",
+        "This is a risk control, not evidence that any strategy failed. Trading resumes when you run: "+(s.clear_command||"the streak clear command")+"."]});
   }
   if(wb&&wb.halted)
     out.push({head:"VENUE HALT",cls:"dead",link:"paper",
@@ -6431,14 +6684,16 @@ function globalAlerts(D){
           text:`the option chain is not current (${cc.text}) while the market is open.`});
     }
   }
-  return out;
+  const loop=ruleLoopAlerts(D,riskBig.length>0);
+  return loop.big.concat(riskBig,out,loop.small);
 }
 function paintStrip(){
   const el=$("gstrip"); if(!el) return;
   const items=(stripWatch?[stripWatch]:[]).concat(stripItems);
   if(!items.length){ el.hidden=true; el.innerHTML=""; return; }
   el.hidden=false;
-  el.innerHTML=items.map(i=>`<div class="gs${i.cls==="warn"?" warn":""}"><b>${esc(i.head)}</b> ${esc(i.text)}`
+  el.innerHTML=items.map(i=>`<div class="gs${i.cls==="warn"?" warn":""}${i.big?" big":""}${i.quiet?" quiet":""}"><b>${esc(i.head)}</b>`
+    +(Array.isArray(i.lines)?i.lines.map(l=>`<div class="gl">${esc(l)}</div>`).join(""):` ${esc(i.text)}`)
     +(i.link?` <a data-tab="${esc(i.link)}" href="#${esc(i.link)}">see ${esc(i.link)}</a>`:"")+`</div>`).join("");
 }
 function renderGlobalStrip(D){
@@ -8006,6 +8261,9 @@ async function refresh(){
     sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm,spnl,at:Date.now()};
   D.rd=rd;
   D.mr=mr;
+  // The learning loop's nightly report and the automatic-pause state (LEARNING-LOOP T3.5): one
+  // more read, drawn by the Shadow/Learning panel AND by the global strip's failure banner.
+  D.rl=await get("/api/shadow_learning/rule_loop");
   // The MACD/RSI pages tab: ONE read that answers for all three symbols, drawn only on that tab.
   D.mw=await get("/api/shadow_learning/watch_macd_rsi?symbol=all");
   // Long-term strategy (LONG-TERM, 27 Oct 2026): one more read, drawn on Home beside MACD/RSI.
@@ -8081,6 +8339,7 @@ function paint(D){
   dr("shadow","drive-earn-back",()=>{
     $("drive-earn-back").innerHTML=driveEarnBackHtml(D.deb);
   });
+  dr("shadow","rule-loop",()=>renderRuleLoop(D.rl));
   dr("shadow","shadow-auto-promotions",()=>{
     $("shadow-auto-promotions").innerHTML=shadowAutoPromotionsHtml(D.sap);
   });
