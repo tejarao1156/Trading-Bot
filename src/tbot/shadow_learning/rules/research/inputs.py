@@ -8,10 +8,15 @@ is FROZEN, and what was frozen is stored with the result:
   compaction that rewrites the files at the 06:00 restart, do not change a re-run. A bar version
   counts only if it was first seen, and its ``final`` line written, by the same cutoff
   (:class:`~tbot.shadow_learning.rules.features.BarTape`).
-* **The file list and sizes** of the book partition and the bar files, with a digest over them.
-  The list is a record of what was read, not a lock; the cutoff is what makes a re-run equal.
-* **A skipped or unreadable file fails the run** (:class:`FrozenInputError`). A result computed
-  on part of a session looks exactly like one computed on all of it.
+* **The file list and sizes** of the book partition and the bar files, with a digest over the
+  file NAMES and SIZES only: it does not cover contents, so two files of one size and other bytes
+  share a digest, and a compaction that rewrites the files changes the list and the digest while
+  the rows read stay the same. The list is a record of what was read, not a lock; the cutoff is
+  what makes a re-run read the same rows (G7 review N1).
+* **A skipped or unreadable file fails the run** (:class:`FrozenInputError`), book files and bar
+  files alike, and so does a session with no bar file of its own. A result computed on part of a
+  session looks exactly like one computed on all of it. A look-back day with no bar file is not
+  an error (the recording began on 28 Sep 2026) but is counted and said.
 
 **One tier.** Only ``webull_chain`` rows are the judging book. Snapshots of another source are
 counted by name and left out (never mixed in).
@@ -51,6 +56,9 @@ the live bot the way a normal session is: its readings are labelled not point-in
 COVERAGE_FLOOR = 0.90
 """The share of the session's minutes the judging tier must cover for the session to be judged
 (plan P14, recommended 90 percent)."""
+
+DIGEST_COVERS = "file names and sizes, not contents"
+"""What :attr:`FrozenInput.digest` hashes, written into every stored record."""
 
 _FAR = dt.datetime(2100, 1, 1, tzinfo=dt.UTC)
 """A cutoff no recording reaches: every final line counts."""
@@ -109,6 +117,7 @@ class FrozenInput:
         """What is stored beside a result: the cutoff, the files, the counts, the digest."""
         return {"session": self.session.isoformat(), "tier": self.tier,
                 "cutoff": self.cutoff.isoformat(), "digest": self.digest,
+                "digest_covers": DIGEST_COVERS,
                 "book_files": [list(f) for f in self.book_files],
                 "bar_files": [list(f) for f in self.bar_files], "counts": dict(self.counts),
                 "notes": list(self.notes)}
@@ -181,18 +190,37 @@ def freeze_session(*, book_root: str | Path, data_dir: str | Path, session: dt.d
     # ``load_versions`` filters): ``BarTape`` applies the cutoff itself, to the first sight of a
     # bar and to its final line, and a late session needs the versions the cutoff would drop.
     versions = bars._versions(symbol, source, bar_days)
+    # ``BarBook._read`` logs a file it cannot read and returns nothing for it: without this check
+    # an unreadable file is a day with no bars, and the replay goes on, quietly, without them.
+    if bars.write_failures or bars.last_error is not None:
+        raise FrozenInputError(
+            f"a bar file read for {session} could not be read ({bars.last_error}), so the "
+            "session would be replayed with that day's bars missing and no sign of it")
+    own = bars.path_for(source, session)
+    if not own.exists():
+        raise FrozenInputError(
+            f"{session} has no bar file ({own.name}): the session's own bars were never "
+            "recorded, and other days' bars are not a substitute")
+    missing = [d for d in bar_days if not bars.path_for(source, d).exists()]
     tape = BarTape(versions, cutoff=cutoff)
     book_files = _sizes([p for p in _partition_files(Path(book_root), session)])
     bar_files = _sizes([bars.path_for(source, d) for d in bar_days])
+    counts["bar_files_missing"] = len(missing)
     counts["bar_versions_held_never_final"] = tape.held_versions
     counts["bar_lines_torn"] = bars.torn_lines
     digest = hashlib.sha256(json.dumps(
         {"session": session.isoformat(), "tier": tier, "cutoff": cutoff.isoformat(),
          "book": book_files, "bars": bar_files}, sort_keys=True).encode()).hexdigest()
     notes: list[str] = []
-    # A session whose bars were finalised hours late (the first days of the recording) has most
-    # of them past the cutoff; frozen at the cutoff it would have no bars at all. Such a session
-    # reads its bars at their real final time, whenever that was, and says so.
+    if missing:
+        notes.append(
+            f"no bar file for {', '.join(d.isoformat() for d in missing)}: the readings that look "
+            "back that far had fewer bars than the live bot's five sessions give them")
+    # A session whose bars were recorded as final hours after their minute (the first days of the
+    # recording) has most of them past the cutoff; frozen at the cutoff it would have almost no
+    # bars. Such a session reads each bar from the instant the recording marked it final, however
+    # late (the cutoff on bars is lifted for this session only; the book's own cutoff holds), and
+    # says so. What the live bot held at those instants is not known from this recording.
     wide = BarTape(versions, cutoff=_FAR)
     median_lag, largest_lag = wide.final_lag_s(session)
     if largest_lag is not None:
@@ -200,11 +228,11 @@ def freeze_session(*, book_root: str | Path, data_dir: str | Path, session: dt.d
     if largest_lag is not None and largest_lag > LATE_BARS_S:
         tape = wide
         notes.append(
-            f"NOT POINT-IN-TIME: this session's bars became final up to {largest_lag / 3600:.0f} "
-            f"hours after their minute (median {median_lag / 3600:.1f} hours). They are read at "
-            "their real final time, so a rule that reads bars sees none until then; the live bot "
-            "did not see them in time either, but this is not a session the replay can call "
-            "comparable to a normal one.")
+            f"NOT POINT-IN-TIME: this session's bars were recorded as final up to "
+            f"{largest_lag / 3600:.0f} hours after their minute (median {median_lag / 3600:.1f} "
+            "hours). Each is read from the instant the recording marked it final, so a rule that "
+            "reads bars sees none until then. Whether the live bot held them earlier is not "
+            "known from this recording, so the session is not comparable to a normal one.")
     return FrozenInput(session=session, tier=tier, cutoff=cutoff,
                        observations=tuple(observations), tape=tape, book_files=book_files,
                        bar_files=bar_files, counts=counts, digest=digest, notes=tuple(notes))

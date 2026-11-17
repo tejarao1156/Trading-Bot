@@ -13,7 +13,10 @@
   restart).
 * **Re-runs are exact.** A re-run of a session loads the state that session itself started from
   (``state/<session>.before.json``, saved by its first run) and the same frozen input, so it
-  writes the same bytes: nothing in the result is a wall-clock stamp. The state of "the session
+  writes the same rows: nothing in the result is a wall-clock stamp. The result's ``input``
+  record names the files and sizes read; if a compaction rewrote the files between two runs that
+  record differs while the rows replayed do not (the cutoff, not the file list, makes the rows
+  equal). The state of "the session
   before" is NOT used: sessions may have been skipped with ``allow_gap``, and a fresh state read
   in its place would drop the lots carried over the gap (G7 review B2). A re-run with no saved
   before-state is refused, not guessed. A re-run of an old session never moves ``state.json``

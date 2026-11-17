@@ -599,8 +599,8 @@ def _risk_stage(plan: Plan, view: View, book: RuleBook, reading: BaseReading) ->
         return "the clock rule enters once, when its window opens"
     if plan.base == "opening_drive" and book.last_fire is not None:
         at, move = book.last_fire
-        gap = float(plan.plain.get("drive_refire_min_gap_min", 120.0))
-        change = float(plan.plain.get("drive_refire_min_move_change", 0.003))
+        gap = float(plan.plain["drive_refire_min_gap_min"])
+        change = float(plan.plain["drive_refire_min_move_change"])
         waited = (view.now - at).total_seconds() / 60.0
         if gap > 0 and waited < gap:
             return f"the last fire was {waited:.0f} minutes ago, the refire gap is {gap:g}"

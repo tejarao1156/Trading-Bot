@@ -69,6 +69,59 @@ def test_an_unreadable_book_file_was_skipped_and_the_run_went_on(stores):
         _freeze(stores)
 
 
+def _bar_file(stores, day=DAY):
+    _root, data = stores
+    return data / "bars" / f"webull-{day.isoformat()}.jsonl"
+
+
+def test_an_unreadable_bar_file_was_read_as_a_day_with_no_bars(stores):
+    # BarBook._read logs an unreadable file and returns an empty list; the frozen input must not
+    # take that for a day with no bars. A directory where the file should be cannot be read.
+    root, _ = stores
+    write_option_book(root, _quotes(range(1, 10)))
+    path = _bar_file(stores)
+    path.unlink()
+    path.mkdir()
+    with pytest.raises(inputs.FrozenInputError, match=r"bar file .* could not be read"):
+        _freeze(stores)
+
+
+def test_an_unreadable_look_back_bar_file_was_read_as_a_day_with_no_bars(stores):
+    root, _ = stores
+    write_option_book(root, _quotes(range(1, 10)))
+    path = _bar_file(stores, SESSIONS[-2])
+    path.unlink()
+    path.mkdir()
+    with pytest.raises(inputs.FrozenInputError, match="could not be read"):
+        _freeze(stores)
+
+
+def test_a_session_with_no_bar_file_of_its_own_was_replayed_on_other_days_bars(stores):
+    root, _ = stores
+    write_option_book(root, _quotes(range(1, 10)))
+    _bar_file(stores).unlink()
+    with pytest.raises(inputs.FrozenInputError, match="no bar file"):
+        _freeze(stores)
+
+
+def test_a_look_back_day_with_no_bar_file_was_not_said(stores):
+    # a missing look-back day is not an error (the recording began on 28 Sep 2026), but it is
+    # said: unknown is not zero
+    root, _ = stores
+    write_option_book(root, _quotes(range(1, 10)))
+    _bar_file(stores, SESSIONS[-3]).unlink()
+    frozen = _freeze(stores)
+    assert frozen.counts["bar_files_missing"] == 1
+    assert any("no bar file" in note and SESSIONS[-3].isoformat() in note for note in frozen.notes)
+
+
+def test_a_normal_session_said_bar_files_were_missing(stores):
+    root, _ = stores
+    write_option_book(root, _quotes(range(1, 10)))
+    frozen = _freeze(stores)
+    assert frozen.counts["bar_files_missing"] == 0 and frozen.notes == ()
+
+
 def test_the_other_tiers_were_mixed_into_the_judging_book(stores):
     root, _ = stores
     write_option_book(root, _quotes(range(1, 10)), name="book-0001-a")
@@ -129,6 +182,20 @@ def test_the_file_list_and_the_digest_did_not_say_what_was_read(stores):
     write_option_book(root, _quotes(range(10, 12)), name="book-0002-b")
     assert _freeze(stores).digest != one.digest
     assert one.record()["digest"] == one.digest and one.record()["book_files"]
+
+
+def test_the_digest_was_called_a_hash_of_the_bytes_that_were_read(stores):
+    # the digest is over file NAMES and SIZES: a file of the same size with other bytes has the
+    # same digest, so the record must say what it covers instead of implying more (G7 review N1)
+    root, _data = stores
+    write_option_book(root, _quotes(range(1, 10)), name="book-0001-a")
+    one = _freeze(stores)
+    assert one.record()["digest_covers"] == "file names and sizes, not contents"
+    path = _bar_file(stores)
+    raw = path.read_bytes()
+    path.write_bytes(raw.replace(b"TSLA", b"TSLB", 1))          # one symbol changed, same size
+    assert path.stat().st_size == len(raw) and path.read_bytes() != raw
+    assert _freeze(stores).digest == one.digest
 
 
 def test_a_day_with_no_session_was_frozen(stores):

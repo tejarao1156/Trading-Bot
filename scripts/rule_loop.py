@@ -118,8 +118,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="the sessions between the last replayed one and this are known to "
                              "have no recorded book")
     replay.add_argument("--rerun", action="store_true",
-                        help="replay a session again from the state saved before it; writes the "
-                             "same bytes")
+                        help="replay a session again from the state saved before it; the same "
+                             "rows, though the input record differs if the files were rewritten "
+                             "in between")
     parity = commands.add_parser(
         "parity", help="decision parity: would the interpreter buy what the bot bought? "
                        "(reads the ledger and the book read only; prints or writes a report)")
