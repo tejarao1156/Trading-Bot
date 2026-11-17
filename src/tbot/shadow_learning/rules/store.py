@@ -269,7 +269,11 @@ def standing(root: str | Path) -> Standing:
 
 def _machine_ancestors(events: Sequence[Mapping[str, Any]], rule_id: str
                        ) -> list[Mapping[str, Any]]:
-    """Every registered version of ``rule_id`` made by a model, the council or a learner."""
+    """Every registered version of ``rule_id`` made by a model, the council or a learner.
+
+    The origin is read from the registered file, where the file's author wrote it: it holds only
+    if the intake that takes a machine's file in stamps the origin from the inbox it arrived
+    through (plan T4.1), never from the file's own text."""
     return [ev for ev in events if ev["event"] == "registered" and ev["rule_id"] == rule_id
             and ev["origin"] in vocab.MACHINE_ORIGINS]
 
@@ -659,6 +663,10 @@ class Status:
     trial_count: TrialCount | None
     stale: tuple[str, ...] = ()
     """Registered rules that today's code no longer allows, each with its reason. Not damage."""
+    counted_without_rule: tuple[str, ...] = ()
+    """Rule hashes the count holds that have neither a log line nor an orphan file: a registration
+    that crashed after counting and before writing its file. The count keeps them (a configuration
+    tried and dropped still counts) and registering the same rule again clears them. Not damage."""
 
 
 def status(root: str | Path, *, trials_json: str | Path,
@@ -671,6 +679,7 @@ def status(root: str | Path, *, trials_json: str | Path,
     orphans: list[str] = []
     stale: list[str] = []
     st = _standing([])
+    events: list[dict[str, Any]] = []
     try:
         events = _read_log_file(lay.log)
         st = _standing(events)
@@ -682,7 +691,13 @@ def status(root: str | Path, *, trials_json: str | Path,
         count = trial_count(root, trials_json, ledger_ideas)
     except (TrialCountError, RegistryDamaged) as exc:
         problems.append(str(exc))
+    unregistered: list[str] = []
+    if not problems:
+        known = {ev["hash"] for ev in events if ev["event"] == "registered"}
+        known |= {m["hash"] for m in (_FILE_NAME.match(n) for n in orphans) if m}
+        unregistered = sorted(set(_read_count(lay, events)["counted_hashes"]) - known)
     return Status(root=lay.root, rules=tuple(rules), orphans=tuple(orphans),
                   problems=tuple(dict.fromkeys(problems)), candidates=st.candidates,
                   observed=st.observed, controls=st.controls, max_candidates=MAX_CANDIDATES,
-                  max_observed=MAX_OBSERVED, trial_count=count, stale=tuple(stale))
+                  max_observed=MAX_OBSERVED, trial_count=count, stale=tuple(stale),
+                  counted_without_rule=tuple(unregistered))

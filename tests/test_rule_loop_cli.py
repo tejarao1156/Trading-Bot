@@ -361,6 +361,22 @@ def test_status_of_a_registry_with_a_rule_current_code_refuses_said_damaged(home
     assert "PROBLEM" not in out
 
 
+def test_status_said_nothing_of_a_trial_counted_for_a_rule_that_never_registered(
+        home, tmp_path, monkeypatch):
+    def crash(*a, **kw):
+        raise OSError("disk went away")
+
+    path = write_rule(home, tmp_path, "idea_a", hypothesis="First test.")
+    monkeypatch.setattr(store, "_publish_new", crash)
+    code, _ = run(home, "register", str(path))
+    assert code == 2
+    monkeypatch.undo()
+    code, out = run(home, "status")
+    assert code == 0 and "counted, never registered" in out and "PROBLEM" not in out
+    assert run(home, "register", str(path))[0] == 0
+    assert "never registered" not in run(home, "status")[1]
+
+
 def test_status_of_a_damaged_registry_said_it_was_fine(home, tmp_path):
     run(home, "register", str(write_rule(home, tmp_path, "idea_a", hypothesis="First test.")))
     log = home.root / "registry_log.jsonl"

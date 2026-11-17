@@ -209,6 +209,48 @@ def test_crash_recovery_failed_through_the_command_line(tmp_path, monkeypatch):
     assert len(store.registered_rules(root)) == 1
 
 
+def test_a_counted_hash_with_no_file_and_no_log_line_was_not_said(env, monkeypatch):
+    """Crash AFTER the trial was counted and BEFORE the file was written: the count holds a hash
+    that has neither a log line nor an orphan file. The count keeps it (an idea tried and dropped
+    still counts), and ``status`` says so; registering the rule again clears it."""
+    rule = make(env)
+
+    def crash(*a, **kw):
+        raise OSError("disk went away")
+
+    monkeypatch.setattr(store, "_publish_new", crash)
+    with pytest.raises(OSError):
+        register(env, rule)
+    monkeypatch.undo()
+    status = store.status(env.root, trials_json=env.trials)
+    assert status.counted_without_rule == (rule.rule_hash,)
+    assert status.orphans == () and status.problems == ()
+    assert store.trial_count(env.root, env.trials).loop_trials == 1
+    assert isinstance(register(env, rule), store.Registration)
+    assert store.status(env.root, trials_json=env.trials).counted_without_rule == ()
+    assert store.trial_count(env.root, env.trials).loop_trials == 1
+
+
+def test_a_counted_hash_whose_file_is_an_orphan_was_flagged_as_missing(env, monkeypatch):
+    rule = make(env)
+
+    def crash(*a, **kw):
+        raise OSError("disk went away")
+
+    monkeypatch.setattr(store, "_append_event", crash)
+    with pytest.raises(OSError):
+        register(env, rule)
+    monkeypatch.undo()
+    status = store.status(env.root, trials_json=env.trials)
+    assert len(status.orphans) == 1 and status.counted_without_rule == ()
+
+
+def test_a_control_or_a_clean_registry_flagged_a_counted_hash_without_a_rule(env):
+    register(env, make(env))
+    assert store.status(env.root, trials_json=env.trials).counted_without_rule == ()
+    assert store.status(env.tmp / "empty", trials_json=env.trials).counted_without_rule == ()
+
+
 # ======================================================== S3: the count cannot fall by a delete
 def test_the_count_fell_when_the_count_file_was_deleted(env):
     for i in range(3):

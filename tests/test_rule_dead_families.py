@@ -223,6 +223,46 @@ def test_time_of_day_with_another_condition_is_not_time_of_day_alone():
     assert "time_of_day_alone" in in_families(only)
 
 
+@pytest.mark.parametrize("base", ["opening_drive", "macd_rsi", "signal_desk:momentum",
+                                  "signal_desk:mean_reversion", "signal_desk:macd_cross"])
+def test_a_short_term_rule_on_longer_dated_contracts_passed_without_a_stated_reason(base):
+    """A rule on one of the bot's hour-long strategies that asks for 14 to 45 DTE and has its own
+    exit used to pass with no stated_reason; the file's longer-dated family names exactly that."""
+    raw = with_path(with_path(with_path(plain(), "entry.base", base), "instrument.dte_min", 14),
+                    "instrument.dte_max", 45)
+    raw = with_path(raw, "exit.stop_fraction", 0.25)
+    assert "longer_dated_itm_vertical_structures" in in_families(raw), base
+    out = sc.validate_rule(raw, dead_families=real_dead_families())
+    assert isinstance(out, sc.Refusal) and "stated_reason" in out.reason
+    one_short = with_path(raw, "instrument.dte_min", 13)
+    assert "longer_dated_itm_vertical_structures" not in in_families(one_short), base
+
+
+def test_longer_dated_contracts_on_long_term_itself_are_its_design_not_the_family():
+    """``long_term`` is built for contracts of two weeks and more; only its in-the-money legs count."""
+    raw = with_path(plain(), "instrument.dte_min", 30)
+    assert "longer_dated_itm_vertical_structures" not in in_families(raw)
+
+
+def test_a_rule_that_keeps_the_live_band_was_called_longer_dated_by_its_far_end():
+    """The drive's live band is 0 to 90 days; ``dte_max`` reaching 14 or more says nothing about
+    the contract a rule chose, so only ``dte_min`` decides (docstring says why)."""
+    live_band = with_path(with_path(plain(), "entry.base", "opening_drive"),
+                          "instrument.dte_min", 0)
+    assert live_band["instrument"]["dte_max"] >= 14
+    assert "longer_dated_itm_vertical_structures" not in in_families(live_band)
+    assert "dte_max" in vocab._longer_dated_short_term_entry.__doc__
+
+
+@pytest.mark.parametrize("base", ["none", "clock"])
+def test_a_rule_with_no_strategy_behind_it_was_called_longer_dated(base):
+    raw = with_path(with_path(plain(), "entry.base", base), "entry.direction", "up")
+    raw = with_path(raw, "entry.window", {"start_minute": 30, "end_minute": 60})
+    raw = with_path(raw, "entry.conditions", [{"feature": "iv", "op": "<", "value": 0.8}])
+    raw = with_path(raw, "instrument.dte_min", 21)
+    assert "longer_dated_itm_vertical_structures" not in in_families(raw)
+
+
 def test_the_drive_on_longer_contracts_needs_the_base_and_the_dte_together():
     long_dte = with_path(plain(), "instrument.dte_min", 21)
     assert "opening_drive_on_longer_contracts" not in in_families(long_dte)   # long_term base

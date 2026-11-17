@@ -10,6 +10,8 @@ T5.6; it is not built here, and a test below pins that the validator says so.)
 """
 from __future__ import annotations
 
+import inspect
+
 import pytest
 
 from tbot.config import DEFAULTS
@@ -18,7 +20,14 @@ from tbot.shadow_learning.rules import schema as sc
 from tbot.shadow_learning.rules import store
 from tbot.shadow_learning.rules import vocabulary as vocab
 from tbot.storage.config_table import BOUNDS
-from tests._rule_loop_support import NOW, frozen_for_tests, good_rule, with_path, write_trials
+from tests._rule_loop_support import (
+    NOW,
+    frozen_for_tests,
+    good_rule,
+    seed_rule,
+    with_path,
+    write_trials,
+)
 
 FIRES, MIN_DTE, MAX_DTE = ("long_term_max_fires_per_day", "long_term_min_dte",
                            "long_term_max_dte")
@@ -56,11 +65,50 @@ def test_the_one_a_day_rule_may_set_its_daily_cap():
 
 
 @pytest.mark.parametrize("key, value", [
-    (FIRES, 10), (FIRES, 5), (FIRES, 1), (MIN_DTE, 14), (MIN_DTE, 21), (MAX_DTE, 90),
-    (MAX_DTE, 60),
+    (FIRES, 5), (FIRES, 1), (MIN_DTE, 21), (MAX_DTE, 60),
 ])
-def test_a_setting_that_keeps_or_tightens_the_freeze_was_refused(key, value):
+def test_a_setting_that_tightens_the_freeze_was_refused(key, value):
     accepted(matching(key, value))
+
+
+# ----------------------------------- V2: a setting equal to the freeze changes nothing
+@pytest.mark.parametrize("key, value", [(FIRES, 10), (MIN_DTE, 14), (MAX_DTE, 90)])
+def test_a_setting_equal_to_the_frozen_value_was_accepted(key, value):
+    reason = refused(matching(key, value))
+    assert "changes nothing" in reason and key in reason
+
+
+def test_a_setting_that_changes_nothing_squatted_on_the_controls_hash(tmp_path):
+    """A rule equal to ``long_term@base`` with a no-op setting has the control's hash (the setting
+    is not hashed). Registered first, it made the control refuse as a duplicate, and it could
+    later pass for a "switch" that switches nothing."""
+    frozen = frozen_for_tests(tmp_path)
+    control = accepted(seed_rule("long_term@base"), frozen=frozen)
+    squatter = {**seed_rule("long_term@base"), "rule_id": "lt_squatter",
+                "status_wanted": "candidate", "stated_reason": "a hold-structure test",
+                "hypothesis": "A rule that is the strategy as it is.",
+                "paper_setting": {"key": FIRES, "value": 10}}
+    assert "changes nothing" in refused(squatter, frozen=frozen)
+    no_setting = accepted({**squatter, "paper_setting": None}, frozen=frozen)
+    assert no_setting.rule_hash == control.rule_hash, "the hash cannot tell them apart"
+    root, trials = tmp_path / "rules", write_trials(tmp_path, 3)
+    assert isinstance(store.register(root, control, trials_json=trials, now=NOW),
+                      store.Registration)
+
+
+def test_a_setting_added_to_a_registered_rule_later_was_accepted(tmp_path):
+    """A setting is not hashed, so a later version that only adds one has the same hash as the
+    version before it and is a duplicate: a setting is chosen when the rule is first registered."""
+    frozen = frozen_for_tests(tmp_path)
+    root, trials = tmp_path / "rules", write_trials(tmp_path, 3)
+    v1 = accepted({**matching(FIRES, 1, rule_id="lt_late"), "paper_setting": None},
+                  frozen=frozen)
+    assert isinstance(store.register(root, v1, trials_json=trials, now=NOW), store.Registration)
+    v2 = accepted({**matching(FIRES, 1, rule_id="lt_late"), "version": 2, "parent": v1.rule_hash},
+                  frozen=frozen)
+    assert v2.rule_hash == v1.rule_hash
+    out = store.register(root, v2, trials_json=trials, now=NOW)
+    assert isinstance(out, sc.Refusal) and "duplicate" in out.reason
 
 
 # --------------------------------------------------- one test per kind of key refusal
@@ -192,6 +240,38 @@ def test_a_maximum_expiry_beyond_what_the_book_records_was_accepted(tmp_path):
     assert "loosen" in reason and MAX_DTE in reason and "chain_warm_max_dte" in reason
 
 
+def test_a_maximum_expiry_beyond_the_recorded_band_was_accepted_when_the_book_binds(tmp_path):
+    """The default freeze cannot show this: there ``long_term_max_dte`` (90) is already the
+    smallest. Freeze the recorder's band at 60: it is the ceiling, and 70 loosens it."""
+    frozen = frozen_for_tests(tmp_path, rows={"option_book_max_dte": 60})
+    assert (frozen["long_term_max_dte"], frozen["chain_warm_max_dte"],
+            frozen["option_book_max_dte"]) == (90, 90, 60)
+    reason = refused(matching(MAX_DTE, 70), frozen=frozen)
+    assert "ceiling of 60" in reason and "option_book_max_dte 60" in reason
+    assert "ceiling of 60" in refused(matching(MAX_DTE, 61), frozen=frozen)
+    accepted(matching(MAX_DTE, 60), frozen=frozen)
+
+
+def test_a_maximum_expiry_beyond_the_strategys_own_maximum_was_accepted(tmp_path):
+    """The third of the three: the frozen ``long_term_max_dte`` is the ceiling when it is the
+    smallest (here 60, under the book's 105 and the warm band's 90)."""
+    frozen = frozen_for_tests(tmp_path, rows={MAX_DTE: 60})
+    assert (frozen["chain_warm_max_dte"], frozen["option_book_max_dte"]) == (90, 105)
+    reason = refused(matching(MAX_DTE, 70), frozen=frozen)
+    assert "ceiling of 60" in reason and "long_term_max_dte 60" in reason
+    accepted(matching(MAX_DTE, 50), frozen=frozen)
+    assert "changes nothing" in refused(matching(MAX_DTE, 60), frozen=frozen)
+
+
+def test_a_maximum_expiry_beyond_the_warm_band_was_accepted_when_the_warm_band_binds(tmp_path):
+    frozen = frozen_for_tests(tmp_path, rows={"chain_warm_max_dte": 50})
+    assert (frozen["long_term_max_dte"], frozen["option_book_max_dte"],
+            frozen["chain_warm_max_dte"]) == (90, 105, 50)
+    reason = refused(matching(MAX_DTE, 55), frozen=frozen)
+    assert "ceiling of 50" in reason and "chain_warm_max_dte 50" in reason
+    accepted(matching(MAX_DTE, 50), frozen=frozen)
+
+
 def test_the_maximum_expiry_ceiling_is_the_smallest_of_the_three(tmp_path):
     """Freeze long_term_max_dte at 100: the chain's warm band (90) is still the ceiling."""
     frozen = frozen_for_tests(tmp_path, rows={MAX_DTE: 100})
@@ -199,13 +279,13 @@ def test_the_maximum_expiry_ceiling_is_the_smallest_of_the_three(tmp_path):
     accepted(matching(MAX_DTE, 90), frozen=frozen)
 
 
-def test_a_setting_that_keeps_the_frozen_value_was_refused_as_a_loosening(tmp_path):
+def test_a_setting_at_the_edge_of_the_frozen_value_was_judged_the_wrong_way(tmp_path):
     fires = frozen_for_tests(tmp_path, rows={FIRES: 3})
-    accepted(matching(FIRES, 3), frozen=fires)
+    assert "changes nothing" in refused(matching(FIRES, 3), frozen=fires)
     accepted(matching(FIRES, 2), frozen=fires)
     assert "loosen" in refused(matching(FIRES, 4), frozen=fires)
     min_dte = frozen_for_tests(tmp_path, rows={MIN_DTE: 20})
-    accepted(matching(MIN_DTE, 20), frozen=min_dte)
+    assert "changes nothing" in refused(matching(MIN_DTE, 20), frozen=min_dte)
     accepted(matching(MIN_DTE, 25), frozen=min_dte)
     assert "loosen" in refused(matching(MIN_DTE, 19), frozen=min_dte)
 
@@ -250,6 +330,18 @@ def test_the_validator_says_the_replay_check_is_not_its_job():
     """Equal blocks are not equal behaviour: the replay-equivalence check (R3b-B2) is T5.6's."""
     doc = sc._paper_setting.__doc__
     assert "replay-equivalence" in doc and "T5.6" in doc
+
+
+def test_the_validator_states_what_a_setting_is_judged_against_and_what_it_is_not():
+    """The limits the review named are in the code where the next builder will read them."""
+    doc = " ".join(sc._paper_setting.__doc__.split())
+    for phrase in ("REGISTRATION-time freeze", "LIVE paper configuration", "T5.6",
+                   "rollback row", "self-declared", "T4.1", "decay faster",
+                   "cannot be added to a rule that is already registered", "changes nothing"):
+        assert phrase in doc, phrase
+    assert "self-declared" in " ".join(sc.__doc__.split()) and "T4.1" in sc.__doc__
+    assert "SELF-DECLARED" in inspect.getsource(vocab)
+    assert "stamps the origin from" in " ".join(inspect.getsource(store).split())
 
 
 # ----------------------------------------------------------- dte order, against the freeze
