@@ -70,20 +70,20 @@ class World:
         self.bars[day] = path_bars(day, closes, start)
 
     def book(self, day: dt.date, minutes: Iterable[int], *,
-             scale: Callable[[int], float] = lambda m: 1.0, **over) -> None:
+             scale: Callable[[int], float] = lambda m: 1.0, second: float = 2.0, **over) -> None:
         for m in minutes:
-            at = _open(day) + dt.timedelta(minutes=m, seconds=2)
+            at = _open(day) + dt.timedelta(minutes=m, seconds=second)
             self.quotes += chain(at, price_scale=scale(m), **over)
 
     def write(self) -> None:
         write_bars(self.data, self.bars)
         write_option_book(self.root, self.quotes)
 
-    def freeze(self, day: dt.date) -> inputs.FrozenInput:
+    def freeze(self, day: dt.date, bar_sessions: int = 3) -> inputs.FrozenInput:
         # Three sessions of bars and a snapshot every third minute keep a replay to seconds; the
         # five-session look-back is the live book's and is pinned in test_rule_features.py.
         return inputs.freeze_session(book_root=self.root, data_dir=self.data, session=day,
-                                     bar_sessions=3)
+                                     bar_sessions=bar_sessions)
 
 
 def _plan(seed: str, frozen=None, **blocks) -> interpret.Plan:
