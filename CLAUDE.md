@@ -1277,6 +1277,32 @@ request conflicts with one, say so before building.
   (extended), `tests/test_dashboard_render.py` (the `${buttonText}` rename, to stop the
   page's own XSS scanner false-flagging a hardcoded button label as a server-authored
   `label` field).
+
+  **Correction, 17 Nov 2026 (RUN-NOW-DAY-FIX), paper account only.** The validation
+  board found three defects in the two entries above. All three are fixed:
+  1. A click before the session's close used up that day's after-close pass of the
+     parameter tuner and of shadow auto-promotion. On 16 Nov the 10:57 ET click meant
+     neither ran after the 16:00 close. Now a pass that runs before the close, or that
+     names one strategy, records the click's id and leaves the day's date unchanged.
+     The ordinary after-close pass therefore still runs that day.
+  2. **The one exception to "a named one scopes that one click to just that strategy's
+     own proposal":** a named click reviews every pending proposal while that date's
+     normal council review is still owed. That is when no council run has happened that
+     date yet, or when the run failed and still has retries left. After the day's normal
+     review, a named click stays narrow. Cost stays inside the paid ledger's ceilings.
+  3. A named click rewrote the council board with only that strategy's entries. Now it
+     replaces only that strategy's entries
+     (`tbot.llm.param_council_board.merge_scoped_entries`).
+
+  **Not claimed:** any change in what a pass decides. The fix changes only when a pass
+  runs and what the board keeps. Rollback: revert the commit. Files:
+  `src/tbot/learning/parameter_tuner.py`,
+  `src/tbot/shadow_learning/learning/shadow_auto_promotion.py`, `src/tbot/llm/shadow.py`,
+  `src/tbot/llm/param_council_board.py`. Tests:
+  `tests/test_a_midday_click_skipped_that_days_close_run.py`,
+  `tests/test_a_scoped_click_before_the_councils_first_run_skipped_the_days_run.py`,
+  `tests/test_a_scoped_click_erased_the_other_strategies_council_entries.py`,
+  `tests/test_shadow_council_run_now_bypass.py` (one test now runs the normal pass first).
 - **The nightly learning loop and the Apply gate (LEARNING-LOOP, 17 Nov 2026), paper account
   only.** Two switches: `rule_loop_enabled` (the nightly loop) and `rule_promotion_gate_enabled`
   (the Apply gate). The plan is `docs/LEARNING-LOOP-PLAN-2026-11-16.md`. Its decisions are P1 to
@@ -1295,9 +1321,10 @@ request conflicts with one, say so before building.
   below). The plan holds his 16 Nov request only as a summary, so it is not quoted here.
 
   **What the loop is (T3.1 to T3.4).** Each evening after the close, `scripts/rule_loop.py
-  nightly` replays every registered rule and control on that session's recorded book and bars. A rule is a file that the operator, Claude or a model drafts. The loop writes
-  only under the data directory, in its own files: its database (`<data_dir>/rule_loop.sqlite3`),
-  its report files and the `retired` lines of the rule registry. It places no order, writes no
+  nightly` replays every registered rule and control on that session's recorded book and bars.
+  A rule is a file that the operator, Claude or a model drafts. The loop writes only under the
+  data directory, in its own files: its database (`<data_dir>/rule_loop.sqlite3`), its report
+  files and the `retired` lines of the rule registry. It places no order, writes no
   setting and writes nothing in the live ledger (it reads the ledger only through a backup
   copy). It runs in its own process, started by its own LaunchAgent (`docs/ops/README.md`); it
   is not part of the trading cycle. A virtual trade needs a real recorded ask and
@@ -1412,32 +1439,6 @@ request conflicts with one, say so before building.
   (4 tests changed), `tests/test_long_term_council_proposal_endpoints.py` (3 tests changed, 2
   added).
 
-  **Correction, 17 Nov 2026 (RUN-NOW-DAY-FIX), paper account only.** The validation
-  board found three defects in the two entries above. All three are fixed:
-  1. A click before the session's close used up that day's after-close pass of the
-     parameter tuner and of shadow auto-promotion. On 16 Nov the 10:57 ET click meant
-     neither ran after the 16:00 close. Now a pass that runs before the close, or that
-     names one strategy, records the click's id and leaves the day's date unchanged.
-     The ordinary after-close pass therefore still runs that day.
-  2. **The one exception to "a named one scopes that one click to just that strategy's
-     own proposal":** a named click reviews every pending proposal while that date's
-     normal council review is still owed. That is when no council run has happened that
-     date yet, or when the run failed and still has retries left. After the day's normal
-     review, a named click stays narrow. Cost stays inside the paid ledger's ceilings.
-  3. A named click rewrote the council board with only that strategy's entries. Now it
-     replaces only that strategy's entries
-     (`tbot.llm.param_council_board.merge_scoped_entries`).
-
-  **Not claimed:** any change in what a pass decides. The fix changes only when a pass
-  runs and what the board keeps. Rollback: revert the commit. Files:
-  `src/tbot/learning/parameter_tuner.py`,
-  `src/tbot/shadow_learning/learning/shadow_auto_promotion.py`, `src/tbot/llm/shadow.py`,
-  `src/tbot/llm/param_council_board.py`. Tests:
-  `tests/test_a_midday_click_skipped_that_days_close_run.py`,
-  `tests/test_a_scoped_click_before_the_councils_first_run_skipped_the_days_run.py`,
-  `tests/test_a_scoped_click_erased_the_other_strategies_council_entries.py`,
-  `tests/test_shadow_council_run_now_bypass.py` (one test now runs the normal pass first).
-
 ## 6. Failure and resilience
 
 - **No single point of failure.** Every component has a defined degraded mode.
@@ -1523,9 +1524,9 @@ request conflicts with one, say so before building.
   **The gate (T3.6) on the first of them.** Apply now also refuses unless the nightly rule loop's
   database holds an approved promotion for that exact key and value. With today's code none can
   match, so Apply refuses every `long_term` proposal (section 5, decision P27, open). Reject and
-  Sell are unchanged. The mechanism, the switch `rule_promotion_gate_enabled`, the pin and the rollback
-  are in section 5 (the LEARNING-LOOP entry). The gate only restricts: it adds a refusal and
-  opens no new way to act. Turning it off puts Apply back to what it was on 14 Nov 2026.
+  Sell are unchanged. The mechanism, the switch `rule_promotion_gate_enabled`, the pin and the
+  rollback are in section 5 (the LEARNING-LOOP entry). The gate only restricts: it adds a refusal
+  and opens no new way to act. Turning it off puts Apply back to what it was on 14 Nov 2026.
 
   **Not a second path to trading that bypasses the risk engine, said precisely.** Apply changes a
   setting that the engine then reads at its own restart or its own next cycle; it places no

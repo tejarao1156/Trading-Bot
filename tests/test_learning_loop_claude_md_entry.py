@@ -256,3 +256,17 @@ def test_the_t56_automatic_switch_was_authorised_by_this_amendment():
     dated entry when built."""
     flat = _flat(SECTION_5)
     assert "NOT built or authorised by this amendment" in flat
+
+
+def test_the_merge_put_another_entrys_correction_inside_this_one():
+    """The automatic merge of G11's RUN-NOW-DAY-FIX correction put it after the LEARNING-LOOP
+    bullet, where it reads as a correction of this entry and "the two entries above" points at
+    the wrong two. It is an indented paragraph of the RUN-NOW-TRIGGER-PER-STRATEGY bullet and
+    belongs directly after that bullet's last paragraph."""
+    assert "RUN-NOW-DAY-FIX" not in LOOP
+    marker = "Correction, 17 Nov 2026 (RUN-NOW-DAY-FIX)"
+    assert SECTION_5.index(marker) < SECTION_5.index("- **The nightly learning loop")
+    per_strategy = SECTION_5.index('- **Per-strategy "Run Council Now" buttons')
+    assert per_strategy < SECTION_5.index(marker)
+    between = SECTION_5[per_strategy:SECTION_5.index(marker)]
+    assert "\n- **" not in between, "another bullet sits between the per-strategy entry and it"
