@@ -44,9 +44,16 @@ __all__ = [
     "refuse_in_forbidden_hours", "settlement_close",
 ]
 
+LATE_BARS_S = 3600.0
+"""A session whose bars became final more than this long after their minute ended was not read by
+the live bot the way a normal session is: its readings are labelled not point-in-time."""
+
 COVERAGE_FLOOR = 0.90
 """The share of the session's minutes the judging tier must cover for the session to be judged
 (plan P14, recommended 90 percent)."""
+
+_FAR = dt.datetime(2100, 1, 1, tzinfo=dt.UTC)
+"""A cutoff no recording reaches: every final line counts."""
 
 CUTOFF_AFTER_CLOSE = dt.timedelta(minutes=5)
 """The frozen input takes rows recorded no later than the close plus this."""
@@ -96,13 +103,15 @@ class FrozenInput:
     bar_files: tuple[tuple[str, int], ...]
     counts: dict[str, int]
     digest: str
+    notes: tuple[str, ...] = ()
 
     def record(self) -> dict:
         """What is stored beside a result: the cutoff, the files, the counts, the digest."""
         return {"session": self.session.isoformat(), "tier": self.tier,
                 "cutoff": self.cutoff.isoformat(), "digest": self.digest,
                 "book_files": [list(f) for f in self.book_files],
-                "bar_files": [list(f) for f in self.bar_files], "counts": dict(self.counts)}
+                "bar_files": [list(f) for f in self.bar_files], "counts": dict(self.counts),
+                "notes": list(self.notes)}
 
 
 def _sizes(paths: Sequence[Path]) -> tuple[tuple[str, int], ...]:
@@ -167,18 +176,38 @@ def freeze_session(*, book_root: str | Path, data_dir: str | Path, session: dt.d
             f"(read {len(seen)}; excluded {excluded or 'none'})")
 
     bars = BarBook(data_dir)
-    tape = BarTape.load(bars, symbol, source, as_of=cutoff, sessions=bar_sessions)
-    book_files = _sizes([p for p in _partition_files(Path(book_root), session)])
     bar_days = session_dates(cutoff, bar_sessions)
+    # Every recorded version of those days, read through the bar book's own reader (the same one
+    # ``load_versions`` filters): ``BarTape`` applies the cutoff itself, to the first sight of a
+    # bar and to its final line, and a late session needs the versions the cutoff would drop.
+    versions = bars._versions(symbol, source, bar_days)
+    tape = BarTape(versions, cutoff=cutoff)
+    book_files = _sizes([p for p in _partition_files(Path(book_root), session)])
     bar_files = _sizes([bars.path_for(source, d) for d in bar_days])
     counts["bar_versions_held_never_final"] = tape.held_versions
     counts["bar_lines_torn"] = bars.torn_lines
     digest = hashlib.sha256(json.dumps(
         {"session": session.isoformat(), "tier": tier, "cutoff": cutoff.isoformat(),
          "book": book_files, "bars": bar_files}, sort_keys=True).encode()).hexdigest()
+    notes: list[str] = []
+    # A session whose bars were finalised hours late (the first days of the recording) has most
+    # of them past the cutoff; frozen at the cutoff it would have no bars at all. Such a session
+    # reads its bars at their real final time, whenever that was, and says so.
+    wide = BarTape(versions, cutoff=_FAR)
+    median_lag, largest_lag = wide.final_lag_s(session)
+    if largest_lag is not None:
+        counts["bar_final_lag_max_s"] = int(largest_lag)
+    if largest_lag is not None and largest_lag > LATE_BARS_S:
+        tape = wide
+        notes.append(
+            f"NOT POINT-IN-TIME: this session's bars became final up to {largest_lag / 3600:.0f} "
+            f"hours after their minute (median {median_lag / 3600:.1f} hours). They are read at "
+            "their real final time, so a rule that reads bars sees none until then; the live bot "
+            "did not see them in time either, but this is not a session the replay can call "
+            "comparable to a normal one.")
     return FrozenInput(session=session, tier=tier, cutoff=cutoff,
                        observations=tuple(observations), tape=tape, book_files=book_files,
-                       bar_files=bar_files, counts=counts, digest=digest)
+                       bar_files=bar_files, counts=counts, digest=digest, notes=tuple(notes))
 
 
 def coverage(times: Sequence[dt.datetime], session: dt.date, *, gap_s: float) -> float:

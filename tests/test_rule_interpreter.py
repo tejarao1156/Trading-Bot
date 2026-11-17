@@ -463,6 +463,14 @@ def test_a_model_rule_on_a_desk_base_was_filled_with_values_that_do_not_exist():
         interpret.plan_for(raw)
 
 
+def test_a_loser_cut_in_the_frozen_config_ran_without_being_said():
+    off = _plan("long_term@base")
+    assert not any("loser cut" in label for label in off.not_as_live)
+    on = interpret.plan_for(make_rule("long_term@base", make_frozen(loser_cut_enabled=True)),
+                            float_dollars=FLOAT)
+    assert any("loser cut" in label and "NOT replayed" in label for label in on.not_as_live)
+
+
 def test_the_virtual_float_was_the_declared_capital_without_being_said():
     plan = interpret.plan_for(make_rule("long_term@base"), float_dollars=5000.0)
     assert plan.plain["capital"] == 5000.0

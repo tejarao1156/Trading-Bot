@@ -349,6 +349,9 @@ def plan_for(rule: Rule, *, float_dollars: float | None = None) -> Plan:
     if base == "signal_desk":
         labels.append("signal_desk: the picker is select_contract and the accuracy is a "
                       f"declared {DESK_ACCURACY_SCORE}")
+    if plain.get("loser_cut_enabled") is True:
+        labels.append("the loser cut is ON in the frozen config and is NOT replayed (it needs "
+                      "the bid peak and the 300 s gap rule): not as live")
     frozen_key = canonical_json(frozen.hashed_part())
     return Plan(rule=rule, base=base, signal=signal or None, frozen=frozen, plain=plain,
                 frozen_key=frozen_key, direction=entry["direction"], window=entry["window"],

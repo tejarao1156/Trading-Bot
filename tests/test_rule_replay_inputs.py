@@ -239,3 +239,32 @@ def test_a_live_calendar_event_at_ten_at_night_was_dated_by_its_utc_day(monkeypa
     assert inputs.next_event_date(dt.datetime(2026, 12, 1, 12, 0, tzinfo=ET)) == dt.date(
         2026, 12, 1)
     assert inputs.next_event_date(dt.datetime(2026, 12, 2, 12, 0, tzinfo=ET)) is None
+
+
+def test_a_session_whose_bars_were_final_late_was_called_point_in_time(tmp_path):
+    root, data = tmp_path / "parquet", tmp_path / "data"
+    write_bars(data, {d: minute_bars(d, seed=i + 1) for i, d in enumerate(SESSIONS[:-1])})
+    write_bars(data, {DAY: minute_bars(DAY, seed=9)}, lag_s=20 * 3600.0)       # final a day late
+    write_option_book(root, _quotes(range(1, 10)))
+    late = inputs.freeze_session(book_root=root, data_dir=data, session=DAY)
+    assert late.notes and "NOT POINT-IN-TIME" in late.notes[0] and "20 hours" in late.notes[0]
+    assert late.counts["bar_final_lag_max_s"] > inputs.LATE_BARS_S
+    assert late.record()["notes"] == list(late.notes)
+    far = dt.datetime(2099, 1, 1, tzinfo=dt.UTC)
+    assert len([b for b in late.tape.one_minute_at(far)
+                if b.ts.astimezone(ET).date() == DAY]) == 390     # read at their real final time
+
+
+def test_a_normal_session_was_labelled_not_point_in_time(stores):
+    root, _ = stores
+    write_option_book(root, _quotes(range(1, 10)))
+    frozen = _freeze(stores)
+    assert frozen.notes == () and frozen.counts["bar_final_lag_max_s"] < 120
+
+
+def test_a_bar_tape_lag_was_measured_from_the_wrong_end_of_the_minute(stores):
+    root, _data = stores
+    write_option_book(root, _quotes(range(1, 10)))
+    median, largest = _freeze(stores).tape.final_lag_s(DAY)
+    assert median == pytest.approx(25.0) and largest == pytest.approx(25.0)
+    assert _freeze(stores).tape.final_lag_s(dt.date(2026, 1, 5)) == (None, None)

@@ -98,6 +98,18 @@ class BarTape:
         return cls(book.load_versions(symbol, source, as_of=as_of, sessions=sessions),
                    cutoff=as_of)
 
+    def final_lag_s(self, day: dt.date) -> tuple[float | None, float | None]:
+        """``(median, largest)`` seconds between the end of each minute of ``day`` and the instant
+        its bar became final, or ``(None, None)`` for a day with no bar. The live bar book
+        finalises a minute within a cycle or two; a day on which it took hours (the first days of
+        the recording, 28 Sep to 1 Oct 2026) is not read the way the live bot read it."""
+        lags = sorted(
+            (rows[0][0] - (ts + _MINUTE)).total_seconds() for ts, rows in self._by_ts.items()
+            if ts.astimezone(ET).date() == day)
+        if not lags:
+            return None, None
+        return lags[len(lags) // 2], lags[-1]
+
     def one_minute_at(self, at: dt.datetime) -> list[Bar]:
         """The one-minute bars a reader could have had at ``at``, oldest first."""
         _require_aware(at, "at")
