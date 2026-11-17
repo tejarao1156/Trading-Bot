@@ -115,8 +115,15 @@ def _check_values(values: Mapping[str, Any]) -> None:
         if not _same_kind(value, DEFAULTS[key]):
             raise FrozenConfigError(
                 f"{key}: expected {type(DEFAULTS[key]).__name__}, got {type(value).__name__}")
-        if isinstance(value, float) and not math.isfinite(value):
-            raise FrozenConfigError(f"{key}: {value!r} is not finite, so it cannot be hashed")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            try:
+                finite = math.isfinite(value)
+            except OverflowError:
+                finite = False
+            if not finite:
+                raise FrozenConfigError(
+                    f"{key}: the number is not finite (or too large for a float), so it "
+                    "cannot be hashed")
 
 
 class FrozenConfig(Mapping):
@@ -272,7 +279,7 @@ def read_settings_cache(path: str | Path) -> tuple[dict[str, Any], str]:
     try:
         data = target.read_bytes()
         rows = json.loads(data.decode("utf-8"))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise FrozenConfigError(f"settings cache {target} is unreadable: {exc}") from exc
     if not isinstance(rows, dict):
         raise FrozenConfigError(

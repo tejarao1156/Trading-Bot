@@ -89,7 +89,10 @@ def _environment(path: str | None, env: Mapping[str, str] | None) -> Mapping[str
     """The environment to freeze: a file of the bot's own values, or this process's."""
     if path is None:
         return os.environ if env is None else env
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except RecursionError as exc:
+        raise FrozenConfigError(f"{path} is nested too deeply to read") from exc
     if not isinstance(data, dict):
         raise FrozenConfigError(f"{path} must hold a JSON object of TBOT_* names to text")
     return data
@@ -159,6 +162,8 @@ def _status(out: TextIO, args: argparse.Namespace, ideas: list[str]) -> int:
         r = item.rule
         _say(out, f"  {r.rule_id} v{r.version}  {r.status_wanted:9s} {r.origin:8s} "
                   f"{r.rule_hash[:12]}")
+    for line in result.stale:
+        _say(out, f"STALE    {line}")
     for name in result.orphans:
         _say(out, f"orphan file (no log line; register the same rule again to adopt it): {name}")
     for problem in result.problems:

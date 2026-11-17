@@ -268,6 +268,16 @@ def test_status_of_an_empty_root_is_not_an_error_and_creates_nothing(home):
     assert not home.root.exists()
 
 
+def test_status_of_a_registry_with_a_rule_current_code_refuses_said_damaged(home, tmp_path,
+                                                                           monkeypatch):
+    from tbot import config as tconfig
+    run(home, "register", str(write_rule(home, tmp_path, "idea_a", hypothesis="First test.")))
+    monkeypatch.delitem(tconfig.DEFAULTS, "long_term_event_flatten_lead_days")
+    code, out = run(home, "status")
+    assert code == 0 and "STALE" in out and "no longer allowed by current code" in out
+    assert "PROBLEM" not in out
+
+
 def test_status_of_a_damaged_registry_said_it_was_fine(home, tmp_path):
     run(home, "register", str(write_rule(home, tmp_path, "idea_a", hypothesis="First test.")))
     log = home.root / "registry_log.jsonl"

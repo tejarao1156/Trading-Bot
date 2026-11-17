@@ -149,9 +149,22 @@ def parse_rule_text(text: str) -> dict[str, Any]:
                            parse_constant=_constant_refusal)
     except json.JSONDecodeError as exc:
         raise RuleFileError(f"not valid JSON: {exc}") from exc
+    except RecursionError as exc:
+        raise RuleFileError("nested too deeply to read") from exc
+    except ValueError as exc:               # a number of more than 4300 digits
+        raise RuleFileError(f"a number is too long to read: {exc}") from exc
     if not isinstance(value, dict):
         raise RuleFileError(f"a rule file holds one JSON object, found {type(value).__name__}")
     return value
+
+
+def _finite(value: Any) -> bool:
+    """True for a number a float can hold. A 400-digit integer is a number but not one: it is
+    refused, where ``math.isfinite`` would raise ``OverflowError``."""
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _check_plain(obj: Any, where: str = "$") -> None:
@@ -286,8 +299,8 @@ class _Check:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             self.bad(where, f"must be a number, found {value!r}")
             return None
-        if not math.isfinite(value):
-            self.bad(where, f"{value!r} is not finite")
+        if not _finite(value):
+            self.bad(where, "is not a finite number a float can hold")
             return None
         if not lo <= value <= hi:
             self.bad(where, f"{value} is outside {lo} to {hi}; refused, not clamped")
@@ -344,7 +357,7 @@ def _grid_value(c: _Check, value: Any, where: str, feature: vocab.Feature) -> tu
     """The value on the feature's grid, normalised; a 1-tuple so a falsy value is a result."""
     if feature.kind == "number":
         ok = (not isinstance(value, bool) and isinstance(value, (int, float))
-              and math.isfinite(value) and any(value == g for g in feature.grid))
+              and _finite(value) and any(value == g for g in feature.grid))
         normal = float(value) if ok else None
     elif feature.kind == "flag":
         ok = isinstance(value, bool)
@@ -459,7 +472,7 @@ def _rung(c: _Check, raw: Any, where: str) -> dict[str, Any] | None:
     else:
         ok = (value == "base" and "base" in grid) or (
             isinstance(value, (int, float)) and not isinstance(value, bool)
-            and math.isfinite(value) and any(value == g for g in grid if g != "base"))
+            and _finite(value) and any(value == g for g in grid if g != "base"))
     if not ok:
         c.bad(f"{where}.{param}", f"{value!r} is not on the grid of a {kind} rung: "
               f"{list(grid)} (refused, not snapped to the nearest)")
@@ -737,6 +750,22 @@ def validate_rule(raw: Any, *, frozen: FrozenConfig | None = None,
         raise TypeError("frozen must be a FrozenConfig")
     if not isinstance(raw, dict):
         return Refusal(None, (f"a rule is a JSON object, found {type(raw).__name__}",))
+    try:
+        return _validate(raw, frozen, dead_families, registered)
+    except (OverflowError, RecursionError) as exc:
+        # A last resort: a value this validator could not even look at. Said, never raised.
+        return Refusal(raw.get("rule_id") if isinstance(raw.get("rule_id"), str) else None,
+                       (f"the rule holds a value too large or too deep to read "
+                        f"({type(exc).__name__})",))
+    except ValueError as exc:
+        if "digits" not in str(exc):                 # only the integer-size limit is ours to say
+            raise
+        return Refusal(raw.get("rule_id") if isinstance(raw.get("rule_id"), str) else None,
+                       (f"the rule holds a number too long to read: {exc}",))
+
+
+def _validate(raw: dict[str, Any], frozen: FrozenConfig | None,
+              dead_families: vocab.DeadFamilies | None, registered: bool) -> Rule | Refusal:
     c = _Check()
     rule_id_raw = raw.get("rule_id")
     rule_id = rule_id_raw if isinstance(rule_id_raw, str) and _RULE_ID.match(rule_id_raw) else None

@@ -668,7 +668,7 @@ def test_the_time_a_rule_was_validated_is_not_read_from_the_machine():
 
 # ============================================================ never raises
 WEIRD = (None, [], {}, "", "x", 0, -1, 1.5, True, [1], {"a": 1}, "hold_while(", 10 ** 30,
-         ["a"], {"kind": "target"}, 0.0)
+         ["a"], {"kind": "target"}, 0.0, 10 ** 400, -(10 ** 400))
 
 
 def _paths(node, prefix=""):
