@@ -415,3 +415,25 @@ tbot.shadow_learning.rules.exit_rules:exit_rules_for_position  # pending LEARNIN
 tbot.shadow_learning.rules.exit_rules:exit_rules_field_sources  # pending LEARNING-LOOP T1.4B: read by the drift test; kept public so the replay can show which config key fed each exit field
 tbot.shadow_learning.rules.exit_rules:LotFields  # pending LEARNING-LOOP T1.4B: the argument type of exit_rules_for_position
 tbot.shadow_learning.rules.exit_rules:ExitConfigError  # pending LEARNING-LOOP T1.4B: raised by exit_rules_from_config for a missing or unreadable key; the replay reports it
+# LEARNING-LOOP T1.6 (17 Nov 2026): the rule loop's statistics. Pure functions with no caller until the stage gates S5/S6 (task T3.2) and the history screen (T2.6) are built.
+tbot.shadow_learning.rules.stats:CanaryResult  # pending LEARNING-LOOP: used by the stage gates, task T3.2 (canary, confidence sequence, S6 p) and the history screen, task T2.6
+tbot.shadow_learning.rules.stats:ConfidenceSequence  # pending LEARNING-LOOP: used by the stage gates, task T3.2 (canary, confidence sequence, S6 p) and the history screen, task T2.6
+tbot.shadow_learning.rules.stats:DecisionP  # pending LEARNING-LOOP: used by the stage gates, task T3.2 (canary, confidence sequence, S6 p) and the history screen, task T2.6
+tbot.shadow_learning.rules.stats:DeflatedSharpeShown  # pending LEARNING-LOOP: used by the stage gates, task T3.2 (canary, confidence sequence, S6 p) and the history screen, task T2.6
+tbot.shadow_learning.rules.stats:StatsRefused  # pending LEARNING-LOOP: used by the stage gates, task T3.2 (canary, confidence sequence, S6 p) and the history screen, task T2.6
+tbot.shadow_learning.rules.stats:canary  # pending LEARNING-LOOP: used by the stage gates, task T3.2 (canary, confidence sequence, S6 p) and the history screen, task T2.6
+tbot.shadow_learning.rules.stats:canary_verdict  # pending LEARNING-LOOP: used by the stage gates, task T3.2 (canary, confidence sequence, S6 p) and the history screen, task T2.6
+tbot.shadow_learning.rules.stats:confidence_sequence  # pending LEARNING-LOOP: used by the stage gates, task T3.2 (canary, confidence sequence, S6 p) and the history screen, task T2.6
+tbot.shadow_learning.rules.stats:decision_p  # pending LEARNING-LOOP: used by the stage gates, task T3.2 (canary, confidence sequence, S6 p) and the history screen, task T2.6
+tbot.shadow_learning.rules.stats:deflated_sharpe_shown  # pending LEARNING-LOOP: used by the stage gates, task T3.2 (canary, confidence sequence, S6 p) and the history screen, task T2.6
+tbot.shadow_learning.rules.stats:false_pass_allowance  # pending LEARNING-LOOP: used by the stage gates, task T3.2 (canary, confidence sequence, S6 p) and the history screen, task T2.6
+tbot.shadow_learning.rules.stats:futility  # pending LEARNING-LOOP: used by the stage gates, task T3.2 (canary, confidence sequence, S6 p) and the history screen, task T2.6
+tbot.shadow_learning.rules.stats:lag1_autocorrelation  # pending LEARNING-LOOP: used by the stage gates, task T3.2 (canary, confidence sequence, S6 p) and the history screen, task T2.6
+tbot.shadow_learning.rules.stats:moving_block_bootstrap_p  # pending LEARNING-LOOP: used by the stage gates, task T3.2 (canary, confidence sequence, S6 p) and the history screen, task T2.6
+tbot.shadow_learning.rules.stats:newey_west_t  # pending LEARNING-LOOP: used by the stage gates, task T3.2 (canary, confidence sequence, S6 p) and the history screen, task T2.6
+tbot.shadow_learning.rules.stats:null_series  # pending LEARNING-LOOP: used by the stage gates, task T3.2 (canary, confidence sequence, S6 p) and the history screen, task T2.6
+tbot.shadow_learning.rules.stats:smallest_detectable_effect  # pending LEARNING-LOOP: used by the stage gates, task T3.2 (canary, confidence sequence, S6 p) and the history screen, task T2.6
+tbot.shadow_learning.rules.stats:student_t_quantile  # pending LEARNING-LOOP: used by the stage gates, task T3.2 (canary, confidence sequence, S6 p) and the history screen, task T2.6
+tbot.shadow_learning.rules.stats:studentised_bootstrap_p  # pending LEARNING-LOOP: used by the stage gates, task T3.2 (canary, confidence sequence, S6 p) and the history screen, task T2.6
+tbot.shadow_learning.rules.stats:wilson_interval  # pending LEARNING-LOOP: used by the stage gates, task T3.2 (canary, confidence sequence, S6 p) and the history screen, task T2.6
+tbot.shadow_learning.rules.stats:DetectableEffect  # pending LEARNING-LOOP: used by the stage gates, task T3.2 (canary, confidence sequence, S6 p) and the history screen, task T2.6
