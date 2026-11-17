@@ -273,9 +273,12 @@ tbot.research.opra_cache:underlying_slices
 tbot.research.opra_symbols:ContractIdentity
 tbot.research.opra_symbols:FixtureResolver
 tbot.research.opra_symbols:JsonMapResolver
+tbot.research.opra_symbols:SessionSymbolMaps.resolver  # pending LEARNING-LOOP T2.1: the per-session identity map's reader; its caller is T3.1's replay and T2.4's purchase run
 tbot.research.opra_symbols:SymbolMapMissing
 tbot.research.opra_symbols:SymbolResolver
+tbot.research.opra_symbols:build_session_symbol_maps  # pending LEARNING-LOOP T2.1: builds one map per session from that session's definitions file; its caller is T2.4's purchase run and T3.1's replay
 tbot.research.opra_symbols:build_symbol_map
+tbot.research.opra_symbols:find_reused_instrument_ids  # pending LEARNING-LOOP T2.1: reports an instrument id that names two contracts across sessions; called by build_session_symbol_maps, so it is wired the day that is
 tbot.research.opra_symbols:load_resolver
 tbot.research.option_backtest:BacktestResult.by_path
 tbot.research.option_backtest:load_history

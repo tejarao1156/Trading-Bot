@@ -111,6 +111,7 @@ __all__ = [
     "iter_minute_quotes",
     "iter_minutes",
     "iter_underlying_bars",
+    "open_cache_text",
     "opra_sessions",
     "underlying_slices",
 ]
@@ -353,8 +354,13 @@ def _is_gzip(path: Path) -> bool:
         return fh.read(2) == b"\x1f\x8b"
 
 
-def _open_text(path: Path) -> IO[str]:
-    """Open a cache file as text, whichever form it is stored in."""
+def open_cache_text(path: Path) -> IO[str]:
+    """Open a cache file as text, whichever form it is stored in.
+
+    Public because the symbol-map builder reads definition files the same way
+    the quote readers read quote files, and they are stored the same way.
+    """
+    path = Path(path)
     if _is_gzip(path):
         return gzip.open(path, "rt", newline="")
     return path.open("r", newline="")
@@ -441,7 +447,7 @@ def discover(directory: Path | str | None = None) -> list[CachedSlice]:
         return out
     for path in _cache_files(root):
         try:
-            with _open_text(path) as fh:
+            with open_cache_text(path) as fh:
                 header = fh.readline()
             schema = _classify(header)
             if schema is None:
@@ -623,7 +629,7 @@ def iter_minute_quotes(path: Path | str) -> Iterator[MinuteQuote]:
     over part of a session is not a replay of the session.
     """
     bad = 0
-    with _open_text(Path(path)) as fh:
+    with open_cache_text(Path(path)) as fh:
         reader = csv.reader(fh)
         header = next(reader, None)
         if header is None:
@@ -687,7 +693,7 @@ def iter_minutes(path: Path | str) -> Iterator[tuple[dt.datetime, list[MinuteQuo
 def iter_underlying_bars(path: Path | str) -> Iterator[UnderlyingBar]:
     """Stream one ohlcv-1m file, row by row. Plain or compressed."""
     bad = 0
-    with _open_text(Path(path)) as fh:
+    with open_cache_text(Path(path)) as fh:
         reader = csv.reader(fh)
         header = next(reader, None)
         if header is None:

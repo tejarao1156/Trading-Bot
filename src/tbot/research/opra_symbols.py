@@ -39,13 +39,16 @@ from __future__ import annotations
 import csv
 import datetime as dt
 import json
-from collections.abc import Iterable
+import logging
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from tbot.data.chain import occ_symbol, parse_occ_symbol
-from tbot.research.opra_cache import cache_dir
+from tbot.research.opra_cache import cache_dir, open_cache_text
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "OPERATOR_REQUEST",
@@ -53,9 +56,13 @@ __all__ = [
     "ContractIdentity",
     "FixtureResolver",
     "JsonMapResolver",
+    "NoDefinitions",
+    "SessionSymbolMaps",
     "SymbolMapMissing",
     "SymbolResolver",
+    "build_session_symbol_maps",
     "build_symbol_map",
+    "find_reused_instrument_ids",
     "load_resolver",
 ]
 
@@ -285,6 +292,64 @@ def load_resolver(directory: Path | str | None = None) -> JsonMapResolver:
     return resolver
 
 
+class NoDefinitions(ValueError):
+    """A definitions file with a header and no rows: nothing to map.
+
+    A ``ValueError``, so every caller of :func:`build_symbol_map` that already
+    catches that still does. :func:`build_session_symbol_maps` catches this one
+    alone, to leave the session out by name.
+    """
+
+
+def _read_definitions(path: Path) -> dict[int, str]:
+    """One definitions file as ``{instrument_id: unpadded OCC symbol}``, or raise.
+
+    The whole of :func:`build_symbol_map`'s checking, shared with the
+    per-session builder: both columns read by name, an unparseable row refused,
+    an id defined as two contracts inside this file refused, and a file with no
+    rows refused as :class:`NoDefinitions`. The file may be plain or compressed.
+    """
+    mapping: dict[int, str] = {}
+    bad: list[str] = []
+    conflicts: list[str] = []
+    with open_cache_text(path) as fh:
+        reader = csv.DictReader(fh)
+        columns = reader.fieldnames or []
+        missing = [c for c in ("instrument_id", "raw_symbol") if c not in columns]
+        if missing:
+            raise ValueError(
+                f"{path}: no {', '.join(missing)} column. The columns present "
+                f"are: {', '.join(columns) or '(none)'}. This builder reads "
+                f"those two by name and refuses to guess which column is a "
+                f"symbol.")
+        for row in reader:
+            raw = (row.get("raw_symbol") or "").strip()
+            try:
+                iid = int(row["instrument_id"])
+                identity = ContractIdentity.from_symbol(
+                    iid, raw, provenance="vendor_map")
+            except (TypeError, ValueError, KeyError):
+                bad.append(f"{row.get('instrument_id')}={raw!r}")
+                continue
+            prev = mapping.setdefault(iid, identity.occ_symbol)
+            if prev != identity.occ_symbol:
+                conflicts.append(
+                    f"{iid} is both {prev} and {identity.occ_symbol}")
+    if bad:
+        raise ValueError(
+            f"{path}: {len(bad)} rows carry a raw_symbol that is not an OCC "
+            f"symbol, first few: {', '.join(bad[:3])}")
+    if conflicts:
+        raise ValueError(
+            f"{path}: {len(conflicts)} rows define an instrument_id already "
+            f"defined as a different contract, first few: "
+            f"{'; '.join(conflicts[:3])}. No map was written: which one a "
+            f"quote belongs to is not something this builder will pick.")
+    if not mapping:
+        raise NoDefinitions(f"{path}: no rows; nothing to map")
+    return mapping
+
+
 def build_symbol_map(definitions_csv: Path | str, *,
                      out: Path | str | None = None) -> dict[int, str]:
     """Turn a Databento ``definition`` CSV into ``symbol_map.json``.
@@ -321,47 +386,103 @@ def build_symbol_map(definitions_csv: Path | str, *,
     OPRA ever reuses an id across sessions has not been verified; if it does, a
     single id -> symbol map is the wrong shape for this replay, and saying so is
     better than publishing a margin built on a coin toss.
+    :func:`build_session_symbol_maps` is the shape that stays right if it does:
+    one map per session, and a report of any id that changes meaning.
     """
-    path = Path(definitions_csv)
-    mapping: dict[int, str] = {}
-    bad: list[str] = []
-    conflicts: list[str] = []
-    with path.open("r", newline="") as fh:
-        reader = csv.DictReader(fh)
-        columns = reader.fieldnames or []
-        missing = [c for c in ("instrument_id", "raw_symbol") if c not in columns]
-        if missing:
-            raise ValueError(
-                f"{path}: no {', '.join(missing)} column. The columns present "
-                f"are: {', '.join(columns) or '(none)'}. This builder reads "
-                f"those two by name and refuses to guess which column is a "
-                f"symbol.")
-        for row in reader:
-            raw = (row.get("raw_symbol") or "").strip()
-            try:
-                iid = int(row["instrument_id"])
-                identity = ContractIdentity.from_symbol(
-                    iid, raw, provenance="vendor_map")
-            except (TypeError, ValueError, KeyError):
-                bad.append(f"{row.get('instrument_id')}={raw!r}")
-                continue
-            prev = mapping.setdefault(iid, identity.occ_symbol)
-            if prev != identity.occ_symbol:
-                conflicts.append(
-                    f"{iid} is both {prev} and {identity.occ_symbol}")
-    if bad:
-        raise ValueError(
-            f"{path}: {len(bad)} rows carry a raw_symbol that is not an OCC "
-            f"symbol, first few: {', '.join(bad[:3])}")
-    if conflicts:
-        raise ValueError(
-            f"{path}: {len(conflicts)} rows define an instrument_id already "
-            f"defined as a different contract, first few: "
-            f"{'; '.join(conflicts[:3])}. No map was written: which one a "
-            f"quote belongs to is not something this builder will pick.")
-    if not mapping:
-        raise ValueError(f"{path}: no rows; nothing to map")
+    mapping = _read_definitions(Path(definitions_csv))
     if out is not None:
         Path(out).write_text(json.dumps({str(k): v for k, v in
                                          sorted(mapping.items())}, indent=1))
     return mapping
+
+
+# ------------------------------------------------------------ per session
+def find_reused_instrument_ids(
+        maps: Mapping[dt.date, Mapping[int, str]]
+) -> dict[int, dict[str, list[dt.date]]]:
+    """Ids that name more than one contract across sessions.
+
+    ``{instrument_id: {occ_symbol: [sessions, oldest first]}}``, holding only
+    ids with two or more distinct symbols. An empty result means no reuse was
+    seen **in the sessions given**: it says nothing about sessions not given,
+    and no source in this repository says the vendor never reuses an id.
+    """
+    seen: dict[int, dict[str, list[dt.date]]] = {}
+    for session in sorted(maps):
+        for iid, symbol in maps[session].items():
+            seen.setdefault(int(iid), {}).setdefault(symbol, []).append(session)
+    return {iid: by_symbol for iid, by_symbol in sorted(seen.items())
+            if len(by_symbol) > 1}
+
+
+@dataclass(frozen=True, slots=True)
+class SessionSymbolMaps:
+    """One id -> symbol map per session, what was left out, and any id reuse.
+
+    ``maps`` holds only sessions that were built. ``excluded`` names each
+    session left out and why. ``reused`` is :func:`find_reused_instrument_ids`
+    over ``maps``.
+    """
+
+    maps: dict[dt.date, dict[int, str]]
+    excluded: dict[dt.date, str]
+    reused: dict[int, dict[str, list[dt.date]]]
+
+    def resolver(self, session: dt.date) -> JsonMapResolver:
+        """The identity map for one session, or a refusal. Never a neighbour's.
+
+        A session with no map has no identity for its quotes, so the replay
+        for it is refused. Falling back to the nearest session's map is the
+        guess this module exists to refuse.
+        """
+        if session in self.maps:
+            return JsonMapResolver(
+                {iid: ContractIdentity.from_symbol(iid, symbol,
+                                                   provenance="vendor_map")
+                 for iid, symbol in self.maps[session].items()},
+                "vendor_map")
+        why = self.excluded.get(session, "no definitions file was given for it")
+        raise SymbolMapMissing(
+            f"no contract identity for session {session}: {why}.\n\n"
+            f"{OPERATOR_REQUEST}")
+
+
+def build_session_symbol_maps(
+        files: Mapping[dt.date, Path | str]) -> SessionSymbolMaps:
+    """Build one map per session from that session's own definitions file.
+
+    ``files`` maps a session date to the definitions file bought for it, plain
+    or compressed. **The caller states the session.** It is not read from the
+    file: how a definition record's timestamp relates to the session it
+    describes has not been verified against a real file, and a rule built on
+    that guess would refuse or accept the wrong files.
+
+    * A file with a header and no rows leaves its session out, named in
+      ``excluded``. Two definition files in the plan are like that.
+    * Any other defect (a missing column, an unparseable symbol, an id defined
+      as two contracts inside one session) refuses the whole batch, naming the
+      session. Part of a map is not a map.
+    * An id that names different contracts in different sessions is **not** an
+      error here, because each session has its own map. It is returned in
+      ``reused`` and logged.
+    """
+    if not files:
+        raise ValueError("no sessions given; nothing to build")
+    maps: dict[dt.date, dict[int, str]] = {}
+    excluded: dict[dt.date, str] = {}
+    for session in sorted(files):
+        try:
+            maps[session] = _read_definitions(Path(files[session]))
+        except NoDefinitions as exc:
+            excluded[session] = str(exc)
+        except ValueError as exc:
+            raise ValueError(f"session {session}: {exc}") from exc
+    reused = find_reused_instrument_ids(maps)
+    for iid, by_symbol in reused.items():
+        log.warning(
+            "opra_symbols: instrument_id %s names more than one contract "
+            "across sessions: %s. Each session's own map is used; one map "
+            "for all of them would be wrong.", iid,
+            "; ".join(f"{sym} on {', '.join(str(d) for d in days)}"
+                      for sym, days in sorted(by_symbol.items())))
+    return SessionSymbolMaps(maps=maps, excluded=excluded, reused=reused)
