@@ -101,6 +101,8 @@ class Site:
             at = dt.datetime.combine(now.astimezone(ET).date(), dt.time(6, 0), tzinfo=ET)
             restart = at if at <= now else at - dt.timedelta(days=1)
         self.set_restart(restart)
+        self.lock_mtime_ns_before_run = (self.lock.stat().st_mtime_ns if self.lock.exists()
+                                         else None)
         run_kw = {k: over.pop(k) for k in ("clock", "swap_free_mb", "freeze") if k in over}
         run_kw.setdefault("swap_free_mb", lambda: 8192.0)
         return n.run_nightly(self.config(**over), now=now, **run_kw)
@@ -341,6 +343,10 @@ def test_the_nightly_opened_a_socket(night):
 def test_the_nightly_changed_a_byte_of_what_it_reads(night):
     site = night["site"]
     assert _tree(site.world.root, site.world.data, site.ledger) == night["inputs_before"]
+    # the bot's lock file: its modified time IS the bot's last start, so a nightly that touched it
+    # (a write, a utime, an open for append) would make every session look final. The bytes above
+    # cannot show that; the stamp can. It is read just before the nightly starts.
+    assert site.lock.stat().st_mtime_ns == site.lock_mtime_ns_before_run
 
 
 def test_the_nightly_wrote_outside_its_three_locations(night):
@@ -761,4 +767,93 @@ def test_a_session_was_called_final_with_no_lock_file_in_a_run(tmp_path):
     assert result.exit_code == 0 and result.sessions == []
     assert any(line.startswith("WAITING:") and "tbot.lock" in line for line in result.lines)
     assert not any("nothing to replay" in line for line in result.lines)
+    assert site.db().execute("SELECT COUNT(*) FROM session").fetchone() == (0,)
+
+
+# --------------------------------------------------- the MACD-cross record (LEARNING-LOOP T1.5, G12)
+def test_the_nightly_report_dropped_the_macd_cross_record(night):
+    """One more key in the report, from the sessions the nightly replayed; the contract's keys all
+    stay."""
+    body = json.loads((night["site"].out / "rule_loop" / "latest.json").read_text())
+    record = body["macd_cross_record"]
+    assert record["sessions"] == 3 and record["horizon_minutes"] == 60
+    assert record["status"] == "insufficient" and record["hit_rate"] is None
+    assert record["sessions_without_record"] == 0 and record["sessions_with_an_error"] == 0
+    assert "no slot, no rule, no judgement" in record["label"]
+    assert set(body) >= {"schema", "session_date", "written_at", "run_id", "run_complete",
+                         "coverage", "registry", "funnel", "rules", "retirements", "mistakes",
+                         "spend", "failure_check", "notes"}
+
+
+def test_the_macd_cross_record_was_stored_apart_from_its_session(night):
+    """Each replayed session keeps its own record beside its notes, so a re-run replaces it and the
+    report sums the sessions it is asked about."""
+    db = night["site"].db()
+    rows = db.execute("SELECT session_date, notes_json FROM session WHERE recorded = 1 "
+                      "ORDER BY session_date").fetchall()
+    assert [r[0] for r in rows] == [D1.isoformat(), D2.isoformat(), D3.isoformat()]
+    for day, notes in rows:
+        got = json.loads(notes)["macd_cross"]
+        assert got["session"] == day and got["horizon_minutes"] == 60 and got["error"] is None
+        assert got["bars_read"] > 0
+        # the cutoff the report reads is still there beside it
+        assert "cutoff_utc" in json.loads(notes)
+
+
+def test_a_failed_macd_cross_record_stopped_the_nightly(tmp_path, monkeypatch):
+    """A record that raises is a stated gap in the report; the replay, the stages and the
+    report all go on."""
+    from tbot.shadow_learning.rules.research import macd_cross_record
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("the record is broken")
+
+    monkeypatch.setattr(macd_cross_record, "session_record", boom)
+    site = Site(tmp_path, _tiny_world(tmp_path))
+    result = site.run()
+    assert result.exit_code == 0 and result.sessions == [D1, D2, D3], result.lines
+    body = json.loads((site.out / "rule_loop" / "latest.json").read_text())
+    assert body["run_complete"] is True
+    assert body["macd_cross_record"]["sessions_with_an_error"] == 3
+    assert body["macd_cross_record"]["status"] == "insufficient"
+    assert any("macd_cross" in line for line in result.lines)
+
+
+def test_the_macd_cross_record_of_a_later_session_was_in_an_earlier_report(tmp_path):
+    """Each session's report sums the sessions up to it: a report written for day one is not a
+    report of day three."""
+    site = Site(tmp_path, _tiny_world(tmp_path))
+    site.run()
+    dated = {d: json.loads((site.out / "rule_loop" / f"{d.isoformat()}.json").read_text())
+             for d in (D1, D2, D3)}
+    assert [dated[d]["macd_cross_record"]["sessions"] for d in (D1, D2, D3)] == [1, 2, 3]
+
+
+# ------------------------------------------- the bot's lock beside its sqlite_path (G8 note, G12)
+def test_the_bots_lock_beside_the_sqlite_path_was_not_read_in_a_run(tmp_path):
+    """TBOT_SQLITE_PATH set on its own moves the bot's lock to that file's folder, and the nightly
+    must read the stamp there, not beside data_dir."""
+    site = Site(tmp_path, _tiny_world(tmp_path))
+    elsewhere = tmp_path / "ledger_here"
+    site.lock = elsewhere / "tbot.lock"
+    result = site.run(bot_lock=None, env={"TBOT_SQLITE_PATH": str(elsewhere / "tbot.sqlite3")})
+    assert result.exit_code == 0 and result.sessions == [D1, D2, D3], result.lines
+
+
+def test_the_lock_beside_data_dir_was_read_when_the_bot_locks_another_folder(tmp_path):
+    """The lock the bot is NOT holding says nothing about its restarts: with the sqlite_path
+    elsewhere, a fresh stamp beside data_dir leaves the run waiting."""
+    site = Site(tmp_path, _tiny_world(tmp_path))
+    assert site.lock.parent == site.world.data
+    result = site.run(bot_lock=None,
+                      env={"TBOT_SQLITE_PATH": str(tmp_path / "ledger_here" / "tbot.sqlite3")})
+    assert result.exit_code == 0 and result.sessions == []
+    assert any(line.startswith("WAITING:") and "ledger_here" in line for line in result.lines)
+
+
+def test_a_lock_stamped_in_the_future_made_every_session_final(tmp_path):
+    site = Site(tmp_path, _tiny_world(tmp_path))
+    result = site.run(restart=NOW + dt.timedelta(days=2))
+    assert result.exit_code == 0 and result.sessions == []
+    assert any(line.startswith("WAITING:") and "later than now" in line for line in result.lines)
     assert site.db().execute("SELECT COUNT(*) FROM session").fetchone() == (0,)

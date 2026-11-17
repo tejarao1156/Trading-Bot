@@ -387,6 +387,9 @@ class _Run:
     fires_today: int = 0
     last_sale_at: dt.datetime | None = None
     last_fire: tuple[dt.datetime, float | None] | None = None
+    last_fire_bet: str | None = None
+    """The side of ``last_fire`` (``up`` for a call, ``down`` for a put), read from the lot the
+    fill opened: the signal desk's refire gap holds a same-direction re-entry only."""
     cooled: dict[str, dt.datetime] = field(default_factory=dict)
     taken_signals: set[str] = field(default_factory=set)
     ladders: dict[int, ExitLadder] = field(default_factory=dict)
@@ -420,7 +423,8 @@ class _Run:
             open_occ=frozenset(lot.occ for lot in self.open_lots), open_lots=len(self.open_lots),
             fires_today=self.fires_today, last_sale_at=self.last_sale_at,
             cooled={k: v for k, v in self.cooled.items() if v > now},
-            taken_signals=frozenset(self.taken_signals), last_fire=self.last_fire)
+            taken_signals=frozenset(self.taken_signals), last_fire=self.last_fire,
+            last_fire_bet=self.last_fire_bet)
 
     def held_cost(self) -> dict[str, float]:
         held: dict[str, float] = {}
@@ -940,6 +944,7 @@ def _fill_pending(run: _Run, rows, now: dt.datetime) -> None:
     _plan_controls(run, lot, now)
     run.fires_today += 1
     run.last_fire = (now, pending.fire_move)
+    run.last_fire_bet = "up" if lot.right == "C" else "down"
     if pending.signal_key:
         run.taken_signals.add(pending.signal_key)
 

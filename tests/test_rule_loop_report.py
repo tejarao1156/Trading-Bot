@@ -252,3 +252,43 @@ def test_a_measured_zero_carry_before_the_clock_was_reported_as_no_value(conn): 
     watched = facts("watched", status="observed")           # no clock yet: no figure at all
     row_w = build(conn, [watched], day=cal[-1])["rules"][0]
     assert row_w["watched_carried_in_net"] is None
+
+
+# ------------------------------------------------------ the MACD-cross record (LEARNING-LOOP T1.5, G12)
+def test_the_macd_cross_record_changed_the_contracts_keys(conn):  # noqa: F811
+    """The record is one more key. Every key the contract promised stays, with its meaning, and the
+    record is left out of the file when nothing was given (a reader sees no key, not a zero)."""
+    rule = facts()
+    cal = put_sessions(conn, rule, [10.0, -4.0, 6.0])
+    gate(conn, [rule], cal[-1])
+    plain = build(conn, [rule], day=cal[-1])
+    assert "macd_cross_record" not in plain
+    record = {"label": "record only", "status": "insufficient", "windows": 3}
+    with_record = build(conn, [rule], day=cal[-1], macd_cross_record=record)
+    assert with_record["macd_cross_record"] == record
+    assert set(with_record) - {"macd_cross_record"} == set(plain)
+    assert set(with_record) >= CONTRACT_KEYS
+    for key in plain:
+        if key not in ("written_at",):
+            assert with_record[key] == plain[key], key
+    json.dumps(with_record)
+
+
+def test_the_macd_cross_record_was_counted_as_a_rule_or_a_stage(conn):  # noqa: F811
+    """The record is no row of ``rules``, no funnel stage and no registry count."""
+    rule = facts()
+    cal = put_sessions(conn, rule, [10.0, -4.0, 6.0])
+    gate(conn, [rule], cal[-1])
+    a = build(conn, [rule], day=cal[-1])
+    b = build(conn, [rule], day=cal[-1], macd_cross_record={"status": "undecided"})
+    assert a["rules"] == b["rules"] and a["funnel"] == b["funnel"]
+    assert a["registry"] == b["registry"] and a["mistakes"] == b["mistakes"]
+
+
+def test_the_macd_cross_record_was_a_reference_into_the_caller(conn):  # noqa: F811
+    rule = facts()
+    cal = put_sessions(conn, rule, [10.0])
+    record = {"status": "insufficient"}
+    body = build(conn, [rule], day=cal[-1], macd_cross_record=record)
+    body["macd_cross_record"]["status"] = "changed"
+    assert record["status"] == "insufficient"

@@ -14,7 +14,8 @@ when the 05:45 window is reached, when its 45-minute budget is spent, or when fr
 **When a session is final.** A session D is replayed only when BOTH hold: (1) the clock is at or
 past 06:15 Eastern of the next TRADING day after D (the exchange calendar, so a Friday waits for
 Monday), and (2) the bot has restarted since D's cutoff (the close plus five minutes), which the
-runner reads from the modified time of ``<data_dir>/tbot.lock``, rewritten at every start. The
+runner reads from the modified time of the bot's lock file, rewritten at every start (in the folder
+of the bot's resolved ``sqlite_path``, as the bot locks it: :func:`bot_lock_path`). The
 bot's recorder writes a session's last snapshots, and the whole book of a thin day, only at its next
 restart, stamped before the session's cutoff: on this host that has been the next weekday morning
 (every Friday's tail was written the following Monday) or, after a missed restart, a day or two
@@ -69,6 +70,7 @@ from pathlib import Path
 from typing import Any
 
 from tbot.market_calendar import ET, is_trading_day, session_for
+from tbot.ops.instance_lock import lock_dir_for, lock_path_for
 from tbot.research import research_daily
 from tbot.shadow_learning.rules import frozen as fz
 from tbot.shadow_learning.rules import interpret, stats, store
@@ -78,6 +80,7 @@ from tbot.shadow_learning.rules.research import (
     gates,
     inputs,
     loop_db,
+    macd_cross_record,
     replay,
     report,
     runner,
@@ -86,7 +89,7 @@ from tbot.shadow_learning.rules.research import (
 
 __all__ = [
     "DEADLINE", "START_FROM", "START_UNTIL", "NightlyConfig", "NightlyResult", "SwitchReading",
-    "active_at", "bot_restart_time", "coverage_minutes", "free_swap_mb",
+    "active_at", "bot_lock_path", "bot_restart_time", "coverage_minutes", "free_swap_mb",
     "latest_completed_session", "read_switch", "refuse_start", "run_nightly", "session_minutes",
     "stop_reason",
 ]
@@ -118,8 +121,11 @@ class NightlyConfig:
     env: Mapping[str, str] = field(default_factory=dict)
     ledger_path: Path | None = None
     bot_lock: Path | None = None
-    """The bot's lock file (default ``<data_dir>/tbot.lock``): its modified time is the bot's last
-    start, which a session's finality needs."""
+    """The bot's lock file: its modified time is the bot's last start, which a session's finality
+    needs. ``None`` finds it the way the bot does (:func:`bot_lock_path`)."""
+    sqlite_path: Path | None = None
+    """The bot's resolved ``sqlite_path``, when the caller knows it. ``None``: ``TBOT_SQLITE_PATH``
+    from ``env``, else ``<data_dir>/tbot.sqlite3``, as the bot resolves it."""
     float_dollars: float = 5000.0
     swap_floor_mb: float = SWAP_FLOOR_MB
     budget_minutes: float = BUDGET_MINUTES
@@ -253,6 +259,22 @@ def _next_trading_day(day: dt.date) -> dt.date:
     raise ValueError(f"no trading day in the 14 days after {day}")
 
 
+def bot_lock_path(cfg: NightlyConfig) -> Path:
+    """The bot's lock file for ``cfg``, found the way the bot finds it.
+
+    An explicit ``bot_lock`` wins. Otherwise it is the folder of the bot's resolved ``sqlite_path``
+    (``instance_lock.lock_dir_for``, the function the bot locks with), NOT ``data_dir``: the bot
+    can be started with ``TBOT_SQLITE_PATH`` set on its own, and then it locks that file's folder
+    and rewrites the lock there. The path is ``cfg.sqlite_path``, else ``TBOT_SQLITE_PATH`` from
+    ``cfg.env`` (empty is not set), else ``<data_dir>/tbot.sqlite3``, which is the bot's own
+    default."""
+    if cfg.bot_lock is not None:
+        return Path(cfg.bot_lock)
+    sqlite = (cfg.sqlite_path or (cfg.env.get("TBOT_SQLITE_PATH") or None)
+              or Path(cfg.data_dir) / "tbot.sqlite3")
+    return lock_path_for(lock_dir_for({"sqlite_path": str(sqlite)}))
+
+
 def bot_restart_time(lock_path: Path | str | None) -> dt.datetime | None:
     """When the bot last started: the modified time of its lock file, which it rewrites at every
     start, as an aware Eastern instant. ``None`` when there is no file or it cannot be read: the
@@ -274,10 +296,11 @@ def latest_completed_session(now: dt.datetime, *, last_restart: dt.datetime | No
     and ``last_restart`` (the bot's last start, :func:`bot_restart_time`) is at or after the
     session's cutoff (its close plus five minutes). The recorder writes a session's last
     fewer-than-30 snapshots, and a thin day's whole book, at the bot's next restart. No restart time
-    is "not final" for every session."""
+    is "not final" for every session. A restart LATER than ``now`` is no restart (clock skew, or a
+    lock file restored from a backup): it is unknown, not "newer than every cutoff"."""
     if now.tzinfo is None:
         raise ValueError("now must be timezone-aware")
-    if last_restart is None:
+    if last_restart is None or last_restart > now:
         return None
     day = now.astimezone(ET).date()
     for _ in range(21):
@@ -644,18 +667,24 @@ def _spend(cfg: NightlyConfig, values: Mapping[str, Any]) -> tuple[dict[str, Any
 def _pending_sessions(conn, cfg: NightlyConfig, registry: Sequence[Registered],
                       now: dt.datetime) -> tuple[list[dt.date], list[str]]:
     notes: list[str] = []
-    lock = cfg.bot_lock if cfg.bot_lock is not None else Path(cfg.data_dir) / "tbot.lock"
+    lock = bot_lock_path(cfg)
     restart = bot_restart_time(lock)
     latest = latest_completed_session(now, last_restart=restart)
     done = {dt.date.fromisoformat(r[0]) for r in conn.execute(
         "SELECT session_date FROM session").fetchall()}
     if latest is None and cfg.rerun_session is None:
-        why = (f"the bot's lock file {lock} is missing or unreadable, so no session can be called "
-               "final (the recorder writes a session's last minutes at the bot's restart)"
-               if restart is None else
-               f"no session is final yet: the bot last started {restart:%a %d %b %H:%M} ET, and a "
-               "session is final after a restart that follows its close, from 06:15 Eastern of "
-               "the next trading day")
+        if restart is None:
+            why = (f"the bot's lock file {lock} is missing or unreadable, so no session can be "
+                   "called final (the recorder writes a session's last minutes at the bot's "
+                   "restart)")
+        elif restart > now:
+            why = (f"the bot's lock file {lock} is stamped {restart:%a %d %b %H:%M} ET, later than "
+                   "now (clock skew, or a file restored from a backup): no restart can be read "
+                   "from it, so no session can be called final")
+        else:
+            why = (f"no session is final yet: the bot last started {restart:%a %d %b %H:%M} ET, "
+                   "and a session is final after a restart that follows its close, from 06:15 "
+                   "Eastern of the next trading day")
         return [], [f"waiting: {why}"]
     if cfg.rerun_session is not None:
         newest = max(done) if done else None
@@ -686,6 +715,41 @@ def _pending_sessions(conn, cfg: NightlyConfig, registry: Sequence[Registered],
                      f"{cfg.max_sessions} (--max-sessions)")
         sessions = sessions[: cfg.max_sessions]
     return sessions, notes
+
+
+def _macd_cross_session(frozen: inputs.FrozenInput, day: dt.date,
+                        result: NightlyResult) -> dict[str, Any]:
+    """The MACD-cross record of one session (T1.5): a stated gap when it cannot be built, never an
+    exception in the loop."""
+    try:
+        return macd_cross_record.session_record(
+            frozen.tape.one_minute_at(frozen.cutoff), session=day, cutoff=frozen.cutoff)
+    except Exception as exc:                  # the record is no part of the replay
+        why = f"{type(exc).__name__}: {exc}"
+        result.say(f"{day}: the macd_cross record could not be built ({why}); the replay goes on")
+        return {"session": day.isoformat(), "horizon_minutes": macd_cross_record.HORIZON_MINUTES,
+                "bars_read": 0, "crosses": [], "base": {"up": 0, "down": 0, "tie": 0},
+                "note": None, "error": why}
+
+
+def _macd_cross_summary(conn, day: dt.date) -> dict[str, Any]:
+    """The report's ``macd_cross_record``: every replayed session up to ``day``, summed."""
+    records: list[Any] = []
+    for (notes,) in conn.execute(
+            "SELECT notes_json FROM session WHERE recorded = 1 AND session_date <= ? "
+            "ORDER BY session_date", (day.isoformat(),)).fetchall():
+        try:
+            doc = json.loads(notes or "{}")
+        except ValueError:
+            doc = {}
+        records.append(doc.get("macd_cross") if isinstance(doc, dict) else None)
+    try:
+        return macd_cross_record.summarise(records)
+    except ValueError as exc:
+        return {"label": macd_cross_record.LABEL, "status": "insufficient", "windows": 0,
+                "horizon_minutes": macd_cross_record.HORIZON_MINUTES, "hit_rate": None,
+                "reads": f"insufficient: the session records could not be summed ({exc})",
+                "error": str(exc)}
 
 
 def _process_session(conn, cfg: NightlyConfig, registry: Sequence[Registered], day: dt.date, *,
@@ -797,6 +861,7 @@ def _process_session(conn, cfg: NightlyConfig, registry: Sequence[Registered], d
     closes = [b.close for b in bars]
     run_id = f"{day.isoformat()}#{frozen.digest[:12]}"
     cutoff = frozen.cutoff
+    cross_record = _macd_cross_session(frozen, day, result)
     try:
         trials_total = store.trial_count(cfg.rules_root, cfg.trials_json).total
     except (store.TrialCountError, store.RegistryDamaged):
@@ -821,7 +886,8 @@ def _process_session(conn, cfg: NightlyConfig, registry: Sequence[Registered], d
             "close_price": closes[-1] if closes else None,
             "notes_json": json.dumps({"cutoff_utc": loop_db.utc_iso(cutoff),
                                       "counts": frozen.counts, "notes": list(frozen.notes),
-                                      "rules_not_applied": res.rules_not_applied},
+                                      "rules_not_applied": res.rules_not_applied,
+                                      "macd_cross": cross_record},
                                      sort_keys=True)}])
         if closes:
             loop_db.insert_rows(conn, "daily_close", [{
@@ -921,7 +987,8 @@ def _write_report(conn, cfg: NightlyConfig, registry: Sequence[Registered], info
         rules=facts_rules, controls=facts_controls, trials_total=trials_total,
         canary_ok=stage_engine.canary_passed(conn), waits=info.get("waits", {}),
         not_replayable=info.get("not_replayable", {}), coverage=info.get("coverage"),
-        spend=spend, notes=[*info.get("notes", []), *extra_notes], growth=growth, tier=tier)
+        spend=spend, notes=[*info.get("notes", []), *extra_notes], growth=growth, tier=tier,
+        macd_cross_record=_macd_cross_summary(conn, day))
     body = report.build_report(conn, inputs_, now=now)
     dated, _latest, trimmed = report.write_report(cfg.out_dir, body)
     result.report_path = dated

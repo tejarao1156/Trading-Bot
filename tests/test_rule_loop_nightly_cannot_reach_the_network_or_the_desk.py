@@ -22,8 +22,8 @@ NIGHTLY_MODULES = ("nightly.py", "stage_engine.py", "report.py", "loop_db.py", "
 NETWORK = {"socket", "ssl", "http", "urllib", "urllib3", "requests", "httpx", "aiohttp",
            "websocket", "websockets", "ftplib", "smtplib", "telnetlib", "xmlrpc"}
 FORBIDDEN_TBOT = ("tbot.engine", "tbot.app", "tbot.capital", "tbot.broker", "tbot.web",
-                  "tbot.llm", "tbot.storage.config_sync", "tbot.storage.postgres",
-                  "tbot.data.databento", "tbot.data.webull_chain")
+                  "tbot.paper_trading.web", "tbot.llm", "tbot.storage.config_sync",
+                  "tbot.storage.postgres", "tbot.data.databento", "tbot.data.webull_chain")
 
 
 def _imports(path: pathlib.Path) -> list[str]:

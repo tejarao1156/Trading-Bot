@@ -20,10 +20,15 @@ REACHED it (so a rule retired at S5 stays counted at S4): S0 registered; S1 and 
 they need tasks T2.5 and T2.4 (they never pass); S3 filled a slot from the watched pool; S4 in the
 forward test; S5 retired by an early-retire check; S6 judged; S7 is 0 (needs T5.4 and T5.6).
 
+``macd_cross_record`` is one more key (task T1.5, group G12): the MACD-cross hit-rate record, a count
+from the bars with no slot, no rule and no judgement. The contract's keys are unchanged; the key is
+left out when no record was given.
+
 Nothing here reads the clock or opens a socket: ``now`` is passed in.
 """
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import json
 import os
@@ -67,6 +72,9 @@ class ReportInputs:
     notes: Sequence[str] = ()
     growth: Mapping[str, Any] | None = None
     tier: str = "webull_chain"
+    macd_cross_record: Mapping[str, Any] | None = None
+    """The MACD-cross hit-rate record (``macd_cross_record.summarise``, T1.5): one more key of the
+    report, a record with no slot and no judgement. ``None`` leaves the key out."""
 
 
 def report_dir(out_dir: str | Path) -> Path:
@@ -193,6 +201,8 @@ def build_report(conn, inputs: ReportInputs, *, now: dt.datetime) -> dict[str, A
     }
     if inputs.growth is not None:
         report["growth"] = dict(inputs.growth)
+    if inputs.macd_cross_record is not None:
+        report["macd_cross_record"] = copy.deepcopy(dict(inputs.macd_cross_record))
     return report
 
 

@@ -335,3 +335,58 @@ def test_a_degraded_row_lost_the_coverage_that_degraded_it():
                    "the judging tier covers 43% of the session's minutes, under the 90% floor")
     assert row["reason_none"] == ("degraded: the judging tier covers 43% of the session's "
                                   "minutes, under the 90% floor")
+
+
+# ------------------------------------------- the bot's lock (G8 review notes, G12, 17 Nov 2026)
+def test_a_lock_stamped_after_now_was_called_a_restart():
+    """A modified time in the future is clock skew or a file restored from a backup: it is no
+    restart, and nothing can be called final from it. (It used to mark every session final.)"""
+    now = et("2026-11-17", "17:30")
+    later = et("2026-11-18", "06:00")
+    assert n.latest_completed_session(now, last_restart=later) is None
+    assert n.latest_completed_session(now, last_restart=now + dt.timedelta(seconds=1)) is None
+    # a restart at the very instant is not in the future
+    assert n.latest_completed_session(
+        et("2026-11-17", "17:30"), last_restart=et("2026-11-17", "17:30")) == dt.date(2026, 11, 16)
+
+
+def _config(tmp_path, **over):
+    kw = dict(out_dir=tmp_path / "out", data_dir=tmp_path / "data", book_root=tmp_path / "book",
+              rules_root=tmp_path / "rules", trials_json=tmp_path / "trials.json",
+              config_cache=tmp_path / "cache.json")
+    kw.update(over)
+    return n.NightlyConfig(**kw)
+
+
+def test_the_bots_lock_was_looked_for_in_data_dir_when_sqlite_path_said_otherwise(tmp_path):
+    """The bot locks the folder of its resolved sqlite_path (``instance_lock.lock_dir_for``), which
+    is not ``data_dir`` when TBOT_SQLITE_PATH is set on its own."""
+    from tbot.ops.instance_lock import lock_dir_for, lock_path_for
+    elsewhere = tmp_path / "ledger_here" / "tbot.sqlite3"
+    cfg = _config(tmp_path, env={"TBOT_SQLITE_PATH": str(elsewhere)})
+    got = n.bot_lock_path(cfg)
+    assert got == lock_path_for(lock_dir_for({"sqlite_path": str(elsewhere)}))
+    assert got.parent == (tmp_path / "ledger_here").resolve() and got.name == "tbot.lock"
+    assert got.parent != (tmp_path / "data").resolve()
+
+
+def test_the_bots_lock_default_moved_when_nothing_said_otherwise(tmp_path):
+    from tbot.ops.instance_lock import lock_path_for
+    cfg = _config(tmp_path)
+    assert n.bot_lock_path(cfg) == lock_path_for(tmp_path / "data")      # the bot's own default
+    empty = _config(tmp_path, env={"TBOT_SQLITE_PATH": ""})
+    assert n.bot_lock_path(empty) == lock_path_for(tmp_path / "data")    # empty is not set
+
+
+def test_the_sqlite_path_of_the_run_lost_to_the_environment(tmp_path):
+    from tbot.ops.instance_lock import lock_path_for
+    given = tmp_path / "given" / "tbot.sqlite3"
+    cfg = _config(tmp_path, sqlite_path=given,
+                  env={"TBOT_SQLITE_PATH": str(tmp_path / "env" / "tbot.sqlite3")})
+    assert n.bot_lock_path(cfg) == lock_path_for(tmp_path / "given")
+
+
+def test_an_explicit_lock_was_overridden_by_a_derived_one(tmp_path):
+    cfg = _config(tmp_path, bot_lock=tmp_path / "mine" / "x.lock",
+                  env={"TBOT_SQLITE_PATH": str(tmp_path / "e" / "tbot.sqlite3")})
+    assert n.bot_lock_path(cfg) == tmp_path / "mine" / "x.lock"
