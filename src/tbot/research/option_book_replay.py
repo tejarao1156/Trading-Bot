@@ -386,6 +386,9 @@ BOOK_COLUMNS: tuple[str, ...] = (
     "snapshot_ts", "ingest_ts", "market_date", "source", "spot",
     "underlying_realtime", "data_age_s", "age_is_measured", "assumed_delay_s",
     "quote_age_s", "field_sources", "recorded_at",
+    # LEARNING-LOOP T1.4: what the recorder wrote and this replay used to drop.
+    "open_interest", "open_interest_known", "iv", "iv_known", "gamma",
+    "vega", "vega_known", "quoted_at", "publisher_stamped",
 )
 """The columns this replay reads. Parquet reads only these chunks off disk.
 
@@ -487,6 +490,31 @@ class BookQuote:
     ``None`` only on a row that does not carry it. Measured read-only on the
     live store 2026-09-23: 0 nulls across all 230 files, read from the parquet
     footers."""
+
+    # ---- LEARNING-LOOP T1.4: columns the recorder writes and this class dropped.
+    #
+    # Each number travels with the flag that qualifies it, exactly as
+    # ``intraday_exit_replay._recorded_quote`` pairs them on an ``OptionQuote``.
+    # ``None`` is "the row does not say" and is never read as zero. A stored 0.0
+    # beside a False flag is the recorder's absent-data placeholder; both are
+    # passed on untouched, because the flag is what says it is not a measurement.
+    # The ``long_term`` picker refuses a quote whose ``open_interest_known`` is
+    # not true, so a replay that drops the pair refuses every recorded row.
+
+    open_interest: float | None = None
+    open_interest_known: bool | None = None
+    iv: float | None = None
+    iv_known: bool | None = None
+    """Whether anybody solved ``iv``. ``None`` on a file written before the column."""
+
+    gamma: float | None = None
+    vega: float | None = None
+    vega_known: bool | None = None
+    quoted_at: dt.datetime | None = None
+    """When the venue says this contract's overlaid fields were true, or ``None``."""
+
+    publisher_stamped: bool | None = None
+    """Whether the quote carries its publisher's own stamp, or ``None`` if not said."""
 
     @property
     def effective_at(self) -> dt.datetime | None:
@@ -782,6 +810,16 @@ def _quote(row: Mapping[str, object]) -> BookQuote:
         field_sources=row["field_sources"],         # type: ignore[arg-type]
         ingest_ts=(None if row.get("ingest_ts") is None
                    else _utc(row["ingest_ts"])),     # type: ignore[arg-type]
+        open_interest=row.get("open_interest"),       # type: ignore[arg-type]
+        open_interest_known=row.get("open_interest_known"),   # type: ignore[arg-type]
+        iv=row.get("iv"),                             # type: ignore[arg-type]
+        iv_known=row.get("iv_known"),                 # type: ignore[arg-type]
+        gamma=row.get("gamma"),                       # type: ignore[arg-type]
+        vega=row.get("vega"),                         # type: ignore[arg-type]
+        vega_known=row.get("vega_known"),             # type: ignore[arg-type]
+        quoted_at=(None if row.get("quoted_at") is None
+                   else _utc(row["quoted_at"])),      # type: ignore[arg-type]
+        publisher_stamped=row.get("publisher_stamped"),   # type: ignore[arg-type]
     )
 
 
