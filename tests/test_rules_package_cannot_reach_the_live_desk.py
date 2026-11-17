@@ -89,6 +89,36 @@ def forbidden_modules_loaded(modules: list[str], *, before: str = "") -> tuple[s
     return report["where"], bad
 
 
+def rules_modules_loaded_by(targets: list[str], *, before: str = "") -> tuple[str, list[str]]:
+    """Import ``targets`` in a fresh isolated interpreter; return (its ``tbot`` path, the
+    ``tbot.shadow_learning.rules*`` modules that are loaded afterwards).
+
+    This is check 2's runtime half: the static walk sees only DIRECT imports in three files,
+    and the running bot loads hundreds of modules. If any of them reached the package through
+    a chain of imports, the package would be in ``sys.modules`` here. ``before`` is code run
+    first (a test uses it to plant a defect)."""
+    code = "\n".join([
+        "import sys, json, importlib",
+        f"sys.path.insert(0, {str(SRC)!r})",
+        before,
+        "import tbot",
+        f"for name in {targets!r}:",
+        "    importlib.import_module(name)",
+        "print(json.dumps({'where': tbot.__file__, 'loaded': sorted("
+        "m for m in sys.modules if m == 'tbot.shadow_learning.rules' or "
+        "m.startswith('tbot.shadow_learning.rules.'))}))",
+    ])
+    done = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True,
+                          timeout=600, check=False)
+    assert done.returncode == 0, done.stderr
+    report = json.loads(done.stdout.strip().splitlines()[-1])
+    return report["where"], report["loaded"]
+
+
+BOT_ENTRY_POINTS = ["tbot.app", "tbot.engine", "tbot.web.api",
+                    "tbot.paper_trading.web.long_term_view"]
+
+
 def _imported_names(tree: ast.AST) -> list[str]:
     """Every dotted name a file imports (absolute only; a relative import is resolved by caller)."""
     out: list[str] = []
@@ -171,6 +201,15 @@ def test_the_running_bot_imports_nothing_from_the_rules_package():
     assert files_that_name_the_package(files) == []
 
 
+def test_importing_the_running_bot_loads_nothing_from_the_rules_package():
+    """Child interpreter: import the app, the engine and the dashboard, then read ``sys.modules``.
+    The static check above sees direct imports in three files only; this sees every chain."""
+    where, loaded = rules_modules_loaded_by(BOT_ENTRY_POINTS)
+    assert pathlib.Path(where).resolve() == (SRC_TBOT / "__init__.py").resolve(), (
+        f"the child imported another checkout's tbot: {where}")
+    assert loaded == [], f"importing the running bot loaded {loaded}"
+
+
 # ======================================================================== check 3
 def test_nothing_in_the_rules_package_names_the_replay_tier():
     """No module of the package imports ``tbot.research.replay_tier`` or mentions it."""
@@ -191,6 +230,13 @@ def test_the_checks_can_fail(tmp_path):
     assert bad == []
     _, bad = forbidden_modules_loaded([PACKAGE], before="import tbot.broker.simulator")
     assert "tbot.broker.simulator" in bad
+
+    # check 2, runtime half: a bot module that reaches the package through ANY import is seen.
+    _, loaded = rules_modules_loaded_by(["tbot.engine"],
+                                        before="import tbot.shadow_learning.rules.schema")
+    assert "tbot.shadow_learning.rules.schema" in loaded
+    _, loaded = rules_modules_loaded_by(["tbot.shadow_learning.rules"])
+    assert loaded == ["tbot.shadow_learning.rules"]
 
     # check 2: a file that imports the package, four ways, is reported; a clean file is not.
     planted = {

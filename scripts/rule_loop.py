@@ -15,13 +15,17 @@ what is registered. It runs no replay and trades nothing; it writes only under t
 **The operator's own rule is registered by him, at a terminal.** ``register`` of a file with
 ``origin: operator`` refuses to run unless a terminal is attached, and then asks him to type
 the rule id (plan P22: agents never run ``register`` for his rule). ``validate`` is open to
-everyone.
+everyone. This slows an agent that runs commands; it does not lock one out, because code can
+call ``store.register(..., operator_confirmed=True)``. A refused attempt is kept in the log.
 
 **What is frozen** into a rule is the configuration the bot runs: the built-in defaults, the
 ``TBOT_*`` values of the bot's environment, the cached settings rows. The environment comes
 from ``--launchagent-env FILE`` (a JSON object of ``TBOT_*`` names to text, copied from the
 bot's LaunchAgent; no secret belongs in it and none is kept) or, without it, from this
-process's own ``TBOT_*`` variables. A missing settings cache is an error: freezing without it
+process's own ``TBOT_*`` variables. ``--env-file FILE`` adds the ``NAME=value`` lines of a file
+under those (the process's own values win, as ``load_dotenv`` has it); no ``.env`` is ever
+looked for by itself. Credentials for a real-money venue anywhere in that environment refuse
+the freeze: the bot would run as prod. A missing settings cache is an error: freezing without it
 would freeze the wrong configuration.
 
 Exit codes: 0 done; 1 refused (or the registry is damaged); 2 an error, such as an unreadable
@@ -44,7 +48,12 @@ from tbot.market_calendar import ET
 from tbot.shadow_learning.rules import intake, store
 from tbot.shadow_learning.rules import schema as sc
 from tbot.shadow_learning.rules import vocabulary as vocab
-from tbot.shadow_learning.rules.frozen import FrozenConfig, FrozenConfigError, build_frozen
+from tbot.shadow_learning.rules.frozen import (
+    FrozenConfig,
+    FrozenConfigError,
+    build_frozen,
+    parse_env_file,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = Path.home() / ".trading-bot"
@@ -61,6 +70,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="the bot's cached settings rows, read only (default: %(default)s)")
     parser.add_argument("--launchagent-env", default=None, metavar="FILE",
                         help="JSON object of the bot's TBOT_* values; default: this process's")
+    parser.add_argument("--env-file", default=None, metavar="FILE",
+                        help="an environment file (NAME=value lines) whose TBOT_* values are "
+                             "frozen; the process's own variables win over it. No default: "
+                             "no .env is ever looked for")
     parser.add_argument("--dead-families", default=str(DEFAULT_DEAD_FAMILIES),
                         help="the research ledger's dead-family list (default: %(default)s)")
     parser.add_argument("--ledger-ideas", default=None, metavar="FILE",
@@ -85,22 +98,29 @@ def _ledger_ideas(path: str | None) -> list[str]:
     return ideas
 
 
-def _environment(path: str | None, env: Mapping[str, str] | None) -> Mapping[str, str]:
-    """The environment to freeze: a file of the bot's own values, or this process's."""
+def _environment(path: str | None, env_file: str | None,
+                 env: Mapping[str, str] | None) -> Mapping[str, str]:
+    """The environment to freeze: a JSON file of the bot's own values or this process's, with
+    an ``--env-file`` under it (the process's values win, as ``load_dotenv`` has it)."""
     if path is None:
-        return os.environ if env is None else env
-    try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except RecursionError as exc:
-        raise FrozenConfigError(f"{path} is nested too deeply to read") from exc
-    if not isinstance(data, dict):
-        raise FrozenConfigError(f"{path} must hold a JSON object of TBOT_* names to text")
-    return data
+        base: Mapping[str, str] = os.environ if env is None else env
+    else:
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except RecursionError as exc:
+            raise FrozenConfigError(f"{path} is nested too deeply to read") from exc
+        if not isinstance(data, dict):
+            raise FrozenConfigError(f"{path} must hold a JSON object of TBOT_* names to text")
+        base = data
+    if env_file is None:
+        return base
+    return {**parse_env_file(env_file), **base}
 
 
 def _freeze(args: argparse.Namespace, env: Mapping[str, str] | None,
             now: dt.datetime) -> FrozenConfig:
-    return build_frozen(_environment(args.launchagent_env, env), args.config_cache, now=now)
+    return build_frozen(_environment(args.launchagent_env, args.env_file, env),
+                        args.config_cache, now=now)
 
 
 def _say(out: TextIO, *lines: str) -> None:
@@ -128,21 +148,24 @@ def _show_check(out: TextIO, checked: intake.Checked, args: argparse.Namespace,
 
 
 def _confirm_operator_rule(out: TextIO, args: argparse.Namespace, isatty: Callable[[], bool],
-                           ask: Callable[[str], str]) -> bool:
-    """The operator's rule is registered by him at a terminal, never by an agent."""
+                           ask: Callable[[str], str]) -> tuple[bool, bool]:
+    """``(go ahead, operator confirmed)``. The operator's rule is registered by him at a
+    terminal, never by an agent. The question slows an agent that runs this command; it does
+    not lock one out (``store.register`` says the same): its value is that the confirmation
+    is made here, in one place, and a refusal is kept in the log."""
     raw = intake.read_rule_file(args.file)
     if not isinstance(raw, dict) or raw.get("origin") != "operator":
-        return True
+        return True, False
     rule_id = str(raw.get("rule_id"))
     if not isatty():
         _say(out, f"REFUSED: {rule_id} is the operator's rule, so the operator registers it "
                   "himself, at a terminal. Run this command from a terminal.")
-        return False
+        return False, False
     answer = ask(f"Register the operator's rule {rule_id}? Type its rule id to confirm: ")
     if answer.strip() != rule_id:
         _say(out, "REFUSED: not confirmed; nothing was registered")
-        return False
-    return True
+        return False, False
+    return True, True
 
 
 def _status(out: TextIO, args: argparse.Namespace, ideas: list[str]) -> int:
@@ -200,11 +223,13 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
             _show_check(out, checked, args, ideas, dead)
             return 0 if checked.would_register else 1
 
-        if not _confirm_operator_rule(out, args, isatty, ask):
+        go_ahead, confirmed = _confirm_operator_rule(out, args, isatty, ask)
+        if not go_ahead:
             return 1
         done = intake.submit_file(
             args.file, root=args.rules_root, frozen=frozen, dead_families=dead,
-            trials_json=args.trials_json, now=now, ledger_ideas=ideas)
+            trials_json=args.trials_json, now=now, ledger_ideas=ideas,
+            operator_confirmed=confirmed)
         if isinstance(done, sc.Refusal):
             _say(out, f"REFUSED: {done.reason}")
             return 1

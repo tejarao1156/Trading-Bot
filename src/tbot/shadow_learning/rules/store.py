@@ -573,8 +573,16 @@ def registrable(root: str | Path, rule: sc.Rule, *, trials_json: str | Path,
 
 
 def register(root: str | Path, rule: sc.Rule, *, trials_json: str | Path,
-             ledger_ideas: Iterable[str] = (), now: dt.datetime) -> Registration | sc.Refusal:
+             ledger_ideas: Iterable[str] = (), now: dt.datetime,
+             operator_confirmed: bool = False) -> Registration | sc.Refusal:
     """Register a validated, frozen rule, or refuse it with the reason (and keep the refusal).
+
+    **An operator's rule needs ``operator_confirmed=True``.** The command line passes it only
+    after it has asked the operator, at a terminal, to type the rule id (plan P22: agents never
+    register his rule). Be plain about what that is: a speed bump for an agent that runs
+    commands, not a lock. Nothing stops code from passing ``True``; the protection is that the
+    only caller that does is the command line's confirmation, and that a refusal is kept in
+    the log, so an attempt leaves a line.
 
     Under one lock: check the registry, decide (duplicate, version, cap), count the trial,
     write the file, write the log line. Raises ``ValueError`` for a rule with no frozen
@@ -600,6 +608,10 @@ def register(root: str | Path, rule: sc.Rule, *, trials_json: str | Path,
         trial_count(root, trials_json, ideas)                     # raises if it fell
         rows = _trial_rows(trials_json)
         refusal = _decide(events, rule)
+        if refusal is None and rule.origin == "operator" and not operator_confirmed:
+            refusal = sc.Refusal(rule.rule_id, (
+                f"{rule.rule_id} is the operator's rule, and only the operator registers it: "
+                "the command line asks him to confirm at a terminal",))
         if refusal is not None:
             _append_event(lay, {"event": "refused", "source": name, "rule_id": rule.rule_id,
                                 "reason": refusal.reason}, now=now)

@@ -91,8 +91,8 @@ def check_file(path: str | Path, *, root: str | Path, frozen: FrozenConfig,
 
 def submit_file(path: str | Path, *, root: str | Path, frozen: FrozenConfig,
                 dead_families: vocab.DeadFamilies, trials_json: str | Path,
-                now: dt.datetime, ledger_ideas: Iterable[str] = ()
-                ) -> store.Registration | sc.Refusal:
+                now: dt.datetime, ledger_ideas: Iterable[str] = (),
+                operator_confirmed: bool = False) -> store.Registration | sc.Refusal:
     """Read, validate, freeze and register a file. A refusal is logged with its reason.
     The source file is left where it is.
 
@@ -122,4 +122,4 @@ def submit_file(path: str | Path, *, root: str | Path, frozen: FrozenConfig,
                           reason=refusal.reason, now=now)
         return refusal
     return store.register(root, rule, trials_json=trials_json, ledger_ideas=ledger_ideas,
-                          now=now)
+                          now=now, operator_confirmed=operator_confirmed)
