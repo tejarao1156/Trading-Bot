@@ -185,6 +185,9 @@ def _status(out: TextIO, args: argparse.Namespace, ideas: list[str]) -> int:
         r = item.rule
         _say(out, f"  {r.rule_id} v{r.version}  {r.status_wanted:9s} {r.origin:8s} "
                   f"{r.rule_hash[:12]}")
+    for name in result.counted_without_rule:
+        _say(out, f"counted, never registered (a crash before its file was written; the count "
+                  f"keeps it, registering the same rule again clears it): {name}")
     for line in result.stale:
         _say(out, f"STALE    {line}")
     for name in result.orphans:

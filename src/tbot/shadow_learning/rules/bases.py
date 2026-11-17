@@ -28,12 +28,16 @@ from tbot.config import DEFAULTS
 from tbot.shadow_learning.rules.frozen import FrozenConfig
 from tbot.storage.config_table import NEVER_SHARED
 
-__all__ = ["DERIVABLE_BASES", "LIVE_BASES", "base_blocks", "config_for"]
+__all__ = ["DERIVABLE_BASES", "LIVE_BASES", "SHORT_TERM_BASES", "base_blocks", "config_for"]
 
 DERIVABLE_BASES = ("long_term", "opening_drive", "macd_rsi")
 LIVE_BASES = ("opening_drive", "macd_rsi", "long_term", "signal_desk:momentum",
               "signal_desk:mean_reversion", "signal_desk:macd_cross")
 """The bases that are the bot's own entries today (as against ``none`` and ``clock``)."""
+
+SHORT_TERM_BASES = tuple(b for b in LIVE_BASES if b != "long_term")
+"""The live bases built for a hold of an hour or so. ``long_term`` is left out: a contract of
+two weeks or more is its design, not a longer-dated version of something shorter."""
 
 TREND_TURN_BARS = 10
 """The closed 1-minute channel of the chart-reading exit (CLAUDE.md section 4, PROFIT-TURN)."""

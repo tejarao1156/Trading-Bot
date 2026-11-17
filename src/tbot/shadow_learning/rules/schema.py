@@ -41,6 +41,12 @@ declared constants; where the freeze came from is not hashed) and nothing else. 
 duplicate; and a header field that is NOT hashed (``paper_setting``, the hypothesis) is
 protected another way: the store keeps a digest of the whole file in its log.
 
+**``origin`` is self-declared.** It is a field of the file, so everything that rests on it (a
+machine's rule enters as observed and carries no ``paper_setting``; a machine ancestor in a
+rule's lineage forbids one; ``stated_reason`` and ``operator_words`` follow the origin) is only as
+good as the intake that stamps it. The AI proposer's intake (plan T4.1) must take the origin from
+the inbox a file arrived through, never from the file.
+
 **Canonical JSON** is this module's own: sorted keys, no spaces, no NaN or infinity, string
 keys only; and a file with a repeated key is refused rather than read as the last one.
 """
@@ -664,6 +670,31 @@ def _paper_setting(c: _Check, raw: Any, *, origin: str | None, blocks: Mapping[s
     strategy written from the same freeze in every block except the one field the key stands
     for. The last check is what makes the setting mean "paper becomes this rule".
 
+    A value EQUAL to the freeze is refused too ("changes nothing"): the rule's blocks would then
+    equal the ``long_term@base`` control's, and because a setting is not hashed the rule would
+    have the control's hash. Registered first, it would make the control refuse as a duplicate,
+    and later it could pass for a switch that switches nothing.
+
+    **Judged against the REGISTRATION-time freeze (review V3).** "Only tightens" and "equals the
+    strategy" are checked against the configuration frozen into this rule when it was
+    registered, not against paper as it is when someone acts on the setting. The automatic
+    switch (plan T5.6) MUST re-check both against the LIVE paper configuration at the moment it
+    writes: with a rollback row ``long_term_max_fires_per_day`` = 1 in force, a rule registered
+    under a freeze of 10 with a setting of 5 passes here and would LOOSEN live paper.
+
+    **Origin is self-declared (review V6).** ``origin`` is a field of the file, and so are the
+    ancestry checks that rest on it (this function's refusal of a model, council or learner
+    setting, and the store's refusal of a machine lineage). They hold only if whatever takes a
+    machine's file in (the AI proposer's intake, plan T4.1) stamps the origin from the inbox the
+    file arrived through, never from the file's own text.
+
+    **What a setting is not (review V8).** Narrowing a dte band is not strictly less risk: a
+    lower ``long_term_max_dte`` buys contracts that decay faster. The rule is "tighter than the
+    freeze", which is what is checked. And a setting cannot be added to a rule that is already
+    registered: it is not hashed, so a later version that only adds one has the hash of the
+    version before it and the store refuses it as a duplicate. A setting is chosen when the
+    rule is first registered.
+
     **Not checked here, and a T5.6 task:** the replay-equivalence check of R3b-B2 (that
     ``long_term@base`` replayed with the setting applied reproduces this rule's own lots
     exactly). Equality of the blocks says the rule is written as the strategy would be; only a
@@ -704,6 +735,11 @@ def _paper_setting(c: _Check, raw: Any, *, origin: str | None, blocks: Mapping[s
         return None
     if loosens is not None:
         c.bad("paper_setting.value", loosens)
+        return None
+    if value == config[key]:
+        c.bad("paper_setting.value", f"{key}={value} is the value the freeze already runs: a "
+              "setting that changes nothing is not a switch, and a rule carrying one would "
+              "have the hash of the long_term@base control")
         return None
     if key in dte:
         dte[key] = value

@@ -51,7 +51,11 @@ ORIGINS = ("operator", "claude", "model", "learner", "council")
 MACHINE_ORIGINS = ("model", "learner", "council")
 """Origins no person wrote. Such a rule enters as ``observed``, may carry no ``paper_setting``,
 and taints its rule id: no later version of it may carry a ``paper_setting`` or be promoted to
-a candidate (the store checks this against every earlier version)."""
+a candidate (the store checks this against every earlier version).
+
+``origin`` is SELF-DECLARED: it is a field of the rule file. These checks therefore hold only if
+whatever takes a machine's file in (the AI proposer's intake, plan T4.1) stamps the origin from
+the inbox the file arrived through and never from the file's own text."""
 MODEL_ORIGINS = ("model", "council")
 """A rule made by a model or the council has no instrument block and no risk block, enters
 as ``observed`` and may carry no ``paper_setting``. Code fills the instrument and the risk
@@ -240,6 +244,24 @@ def _in_the_money_legs(rule: Mapping[str, Any]) -> bool:
     return _delta_min_at_least(rule, DELTA_IN_THE_MONEY)
 
 
+def _longer_dated_short_term_entry(rule: Mapping[str, Any]) -> bool:
+    """A short-term live base (the drive, MACD/RSI, a signal-desk signal) whose smallest allowed
+    expiry is 14 days or more: the strategy built for an hour's hold, on a contract that lives
+    for weeks.
+
+    ``dte_min`` alone decides, not ``dte_max``: the live bands of these strategies already run
+    from 0 or 5 days out to 90, so a rule that keeps the live band REACHES 14 days or more
+    without choosing a longer contract. Testing ``dte_max`` would call every such rule
+    longer-dated. A rule that raises its minimum to 14 has chosen it."""
+    dte = (rule.get("instrument") or {}).get("dte_min")
+    return (rule.get("entry") or {}).get("base") in bases.SHORT_TERM_BASES and dte is not None \
+        and dte >= LONGER_CONTRACT_DTE
+
+
+def _longer_dated_itm_vertical_structures(rule: Mapping[str, Any]) -> bool:
+    return _in_the_money_legs(rule) or _longer_dated_short_term_entry(rule)
+
+
 def _exit_tuning_on_current_entries(rule: Mapping[str, Any]) -> bool:
     """The rule enters on one of the bot's own entries and its exit block is not that
     strategy's own. A base whose exit cannot be derived (the ``signal_desk`` signals, or a
@@ -262,7 +284,7 @@ DEAD_FAMILY_MATCH: Mapping[str, Callable[[Mapping[str, Any]], bool]] = MappingPr
     "macd_rsi_threshold_forms": _features_any("rsi5", "macd_hist5", "macd_hist_slope5"),
     "price_bar_regime_classifiers": _features_any("adx5", "momentum_regime"),
     "time_of_day_alone": _time_of_day_alone,
-    "longer_dated_itm_vertical_structures": _in_the_money_legs,
+    "longer_dated_itm_vertical_structures": _longer_dated_itm_vertical_structures,
     "opening_drive_on_longer_contracts": _opening_drive_on_longer_contracts,
     "exit_tuning_on_current_entries": _exit_tuning_on_current_entries,
 })
@@ -271,9 +293,11 @@ the dead-family file. The predicates live in code, not in the file, because a ru
 what its blocks say. A predicate takes a normalised rule and answers True when the rule is in
 the family.
 
-``longer_dated_itm_vertical_structures`` is matched only through its in-the-money leg: the format
-has no vertical or straddle, and a longer-dated contract alone is how the live ``long_term``
-strategy is written, so it is not treated as dead by itself."""
+``longer_dated_itm_vertical_structures`` is matched through two of its parts: an in-the-money leg
+(``instrument.delta_min`` at or above :data:`DELTA_IN_THE_MONEY`) and a longer-dated contract
+(``dte_min`` at or above :data:`LONGER_CONTRACT_DTE`) on one of the short-term live bases. The
+format has no vertical, straddle or midpoint limit, and a longer-dated contract on ``long_term``
+is how that strategy is written, so on its own it is not treated as dead."""
 
 NOT_EXPRESSIBLE: Mapping[str, str] = MappingProxyType({
     "realised_volatility_regime": ("vocabulary 1 has no realised-volatility feature, so no rule "
