@@ -1,0 +1,925 @@
+"""The rule loop's session replay: rules in, recorded book and bars in, virtual lots out.
+
+LEARNING-LOOP T1.4 and T3.1 (17 Nov 2026), registers R2a-F2, R2b-S4, R2b-S5, R2c-B4, R3b-S12.
+This is a third session loop (the plan says so): it neither wraps ``replay_session`` (which walks
+a bought-data file) nor ``Backtester`` (a guard forbids a caller). It reuses the replay engine's
+parts, so a replayed lot is managed and charged as a live one is:
+
+* the **exit ladder** (``ExitLadder``): decide on an observation, fill on the next, never carry
+  a withdrawn exit; for a ``long_term`` rule the decision hook runs ``long_term_exits.decide``;
+* the **risk engine**, rule by rule, through ``_risk_verdict`` (the live rule list) with the order
+  tagged ``long_term`` for a long_term rule, so R16's carve-out, R20 and R21 act as live, and the
+  account recomputed for EVERY candidate from the rule's own virtual book across nights;
+* the **fee schedule** (``round_trip_fees``) and the pessimistic fill: buy at the next
+  observation's ask (never above the limit), sell at the bid, one contract a lot, displayed size
+  required.
+
+**One rule, one virtual book.** Each rule version (``<rule_id>.v<N>.<hash>``) has its own cash,
+lots, daily counters and cool-offs. Rules never see each other. Rules with the same base share
+the entry reading only (``interpret.read_base``).
+
+**Lots are carried night to night** in a JSON state file (:class:`CarryState`). Lots of an old
+rule version run out under that version. A lot whose contract is absent from the recorded book
+for three sessions closes at its intrinsic value from the last recorded spot, labelled
+``modelled`` (a stale bid is never used as a fill; register R3b-S12). A lot past its expiry
+settles at intrinsic value from the recorded spot of its expiry day, labelled ``modelled``.
+
+**Judged and degraded sessions** (T3.1 as corrected by R2c-B4). A session is judged when the
+judging tier covers at least ``COVERAGE_FLOOR`` of its minutes and every open lot has a bid no
+older than its band's own measured 90th-percentile quote age. A degraded session is not judged
+and adds nothing to the clock, but **no P&L is dropped**: the change across it is carried into the
+next judged session's net, and a lot that closes in it is counted there. A lot OPENED in a
+degraded session is "not counted", with all its P&L, in every session. The share of a session's
+net that came from carried, modelled or stale prices is reported beside it.
+
+**Session net** = the net of lots closed in the session plus the change in the bid mark of lots
+still open, one contract a lot, fees charged. A lot's contributions telescope: the sessions of its
+life add up to its whole net. Marking is a valuation, never a lesson (CLAUDE.md section 5).
+
+Nothing here places an order, writes a setting, opens a socket or writes under the live data
+folder: the book and the bars are read, the state and the result are written where the caller says.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import math
+import os
+import tempfile
+from collections import Counter
+from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
+from typing import Any
+
+from tbot.compute.timeto import market_date
+from tbot.market_calendar import ET, can_submit_order, session_for
+from tbot.research.intraday_exit_replay import (
+    _RULE_NAMES_RUN,
+    ExitLadder,
+    ReplayConfig,
+    _intent,
+    _ReplayBook,
+    _risk_verdict,
+    long_term_decide_fn,
+    round_trip_fees,
+)
+from tbot.risk.exit_arms import ArmState, giveback_step
+from tbot.risk.exits import (
+    COOLOFF_AFTER_PROFIT,
+    ExitDecision,
+    ExitReason,
+    MacdRsiExitVerdict,
+    SpotTrail,
+    TrendVerdict,
+    donchian_trend_verdict,
+    fresh_printed_bid,
+    sellable_mark,
+    too_late_to_open,
+)
+from tbot.risk.order import AccountState
+from tbot.risk.rules import RULES, RuleContext, evaluate
+from tbot.shadow_learning.compute import macd_rsi as macd_rsi_strategy
+from tbot.shadow_learning.rules import adapters, interpret
+from tbot.shadow_learning.rules.features import compute_bar_features
+from tbot.shadow_learning.rules.research import inputs
+
+__all__ = [
+    "DATA_END", "OUT_OF_BAND", "SETTLED", "CarryState", "Lot", "ReplayParams", "RuleSession",
+    "SessionResult", "StateError", "load_state", "previous_session", "replay_session",
+    "rule_key", "save_state",
+]
+
+SCHEMA = 1
+OUT_OF_BAND_SESSIONS = 3
+"""A lot whose contract is missing from the recorded book for this many sessions is closed."""
+
+DATA_END = "data_end"
+OUT_OF_BAND = "out_of_band"
+SETTLED = "expiry_settled"
+
+R17_RULE_NAME = "r17_no_premium_across_earnings"
+_RULES_WITHOUT_R17 = tuple(f for f in RULES
+                           if f.__name__ in _RULE_NAMES_RUN and f.__name__ != R17_RULE_NAME)
+"""The live rule list a replay of a session before ``R17_APPLIED_FROM`` runs: R17 cannot answer
+for those dates (its calendar starts there), and its refusal would be the calendar's, not a
+rule's. The result says so."""
+
+
+class StateError(RuntimeError):
+    """The carry state cannot be used (wrong schema, a session out of order, a missing spot)."""
+
+
+@dataclass(frozen=True)
+class ReplayParams:
+    """What a replay says out loud instead of reading from the host."""
+
+    float_dollars: float = 5000.0
+    """The virtual book's float, per rule. The frozen config holds the declared capital setting
+    and not the capital-ledger float the bot actually runs on; 5,000 is the float since the
+    19 Oct 2026 deposit and is said here, not read."""
+    gap_cycles: float = 3.0
+    """Cycles of silence that end a snapshot's coverage (the book reader's own degraded
+    multiple)."""
+
+
+# ------------------------------------------------------------------------------- the lot
+@dataclass
+class Lot:
+    """One virtual lot: one contract, bought at the ask, sold at the bid."""
+
+    rule_key: str
+    lot_no: int
+    occ: str
+    right: str
+    strike: float
+    expiry: dt.date
+    opened_at: dt.datetime
+    opened_session: dt.date
+    entry_ask: float
+    entry_mid: float | None
+    entry_spread: float | None
+    buy_fees: float
+    counted: bool = True
+    mark_bid: float = 0.0
+    """The bid this lot was last valued at (its entry ask on the day it opened: the spread paid at
+    entry is realised then). The next valuation counts the change from it."""
+    mark_at: dt.datetime | None = None
+    sessions_out_of_band: int = 0
+    arm_high: float | None = None
+    net_so_far: float = 0.0
+    status: str = "open"
+    closed_at: dt.datetime | None = None
+    closed_session: dt.date | None = None
+    exit_bid: float | None = None
+    exit_reason: str | None = None
+    exit_detail: str = ""
+    sell_fees: float = 0.0
+    price_basis: str = "recorded"
+
+    @property
+    def pnl(self) -> float | None:
+        """The lot's whole net, once closed: exit minus entry, both fees, one contract."""
+        if self.exit_bid is None:
+            return None
+        return (self.exit_bid - self.entry_ask) * 100.0 - self.buy_fees - self.sell_fees
+
+    def to_json(self) -> dict[str, Any]:
+        out = asdict(self)
+        for key in ("expiry", "opened_session", "closed_session"):
+            out[key] = None if out[key] is None else out[key].isoformat()
+        for key in ("opened_at", "mark_at", "closed_at"):
+            out[key] = None if out[key] is None else out[key].isoformat()
+        out["pnl"] = self.pnl
+        return out
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> Lot:
+        data = dict(data)
+        data.pop("pnl", None)
+        for key in ("expiry", "opened_session", "closed_session"):
+            data[key] = None if data[key] is None else dt.date.fromisoformat(data[key])
+        for key in ("opened_at", "mark_at", "closed_at"):
+            data[key] = None if data[key] is None else dt.datetime.fromisoformat(data[key])
+        return cls(**data)
+
+
+# --------------------------------------------------------------------------- the carry state
+@dataclass
+class RuleState:
+    """What one rule version carries from one session to the next."""
+
+    next_lot_no: int = 1
+    pending_net: float = 0.0
+    """Net of degraded sessions not yet put into a judged session (R2c-B4)."""
+    open_lots: list[Lot] = field(default_factory=list)
+
+
+@dataclass
+class CarryState:
+    """The lots and carried net of every rule version, and the spot of every replayed session."""
+
+    tier: str = adapters.JUDGING_TIER
+    last_session: dt.date | None = None
+    rules: dict[str, RuleState] = field(default_factory=dict)
+    spot_by_date: dict[str, float] = field(default_factory=dict)
+
+    def rule(self, key: str) -> RuleState:
+        return self.rules.setdefault(key, RuleState())
+
+
+def save_state(state: CarryState, path: str | Path) -> None:
+    """Write the state through a temporary file and a rename, so a crash never leaves half."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    body = {
+        "schema": SCHEMA, "tier": state.tier,
+        "last_session": None if state.last_session is None else state.last_session.isoformat(),
+        "spot_by_date": state.spot_by_date,
+        "rules": {key: {"next_lot_no": r.next_lot_no, "pending_net": r.pending_net,
+                        "open_lots": [lot.to_json() for lot in r.open_lots]}
+                  for key, r in sorted(state.rules.items())},
+    }
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=target.name, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(body, handle, sort_keys=True, indent=1)
+            handle.write("\n")
+        os.replace(tmp, target)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def load_state(path: str | Path) -> CarryState:
+    """Read the state, or a fresh one when the file does not exist. A damaged file is an error."""
+    target = Path(path)
+    if not target.exists():
+        return CarryState()
+    try:
+        body = json.loads(target.read_text(encoding="utf-8"))
+        if body.get("schema") != SCHEMA:
+            raise StateError(f"{target}: schema {body.get('schema')!r} is not {SCHEMA}")
+        state = CarryState(
+            tier=body["tier"],
+            last_session=(None if body["last_session"] is None
+                          else dt.date.fromisoformat(body["last_session"])),
+            spot_by_date={str(k): float(v) for k, v in body["spot_by_date"].items()})
+        for key, raw in body["rules"].items():
+            state.rules[key] = RuleState(
+                next_lot_no=int(raw["next_lot_no"]), pending_net=float(raw["pending_net"]),
+                open_lots=[Lot.from_json(lot) for lot in raw["open_lots"]])
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise StateError(f"{target} cannot be read as the replay's carry state: {exc}") from exc
+    return state
+
+
+def previous_session(day: dt.date) -> dt.date:
+    """The trading session before ``day`` (the exchange calendar, never a weekday guess)."""
+    cursor = day
+    for _ in range(14):
+        cursor -= dt.timedelta(days=1)
+        if session_for(cursor) is not None:
+            return cursor
+    raise ValueError(f"no session in the 14 days before {day}")
+
+
+def rule_key(plan: interpret.Plan) -> str:
+    """``<rule_id>.v<version>.<hash>``: a rule version runs out under its own key."""
+    rule = plan.rule
+    return f"{rule.rule_id}.v{rule.version}.{(rule.rule_hash or 'nohash')[:12]}"
+
+
+# ---------------------------------------------------------------------------- the results
+@dataclass
+class RuleSession:
+    """One rule version's session: lots, net, why no trade."""
+
+    rule_key: str
+    rule_id: str
+    session: dt.date
+    judged: bool
+    lots_opened: list[dict[str, Any]] = field(default_factory=list)
+    lots_closed: list[dict[str, Any]] = field(default_factory=list)
+    lots_open_at_end: list[dict[str, Any]] = field(default_factory=list)
+    lots_not_counted: list[dict[str, Any]] = field(default_factory=list)
+    raw_net: float = 0.0
+    closed_lot_net: float = 0.0
+    carried_in_net: float = 0.0
+    session_net: float | None = None
+    modelled_net: float = 0.0
+    stale_marks: int = 0
+    exposure: bool = False
+    stage_counts: dict[str, int] = field(default_factory=dict)
+    refusals: dict[str, int] = field(default_factory=dict)
+    unfilled: dict[str, int] = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
+    not_as_live: list[str] = field(default_factory=list)
+    reason_for_no_trade: str | None = None
+
+    def to_json(self) -> dict[str, Any]:
+        out = asdict(self)
+        out["session"] = self.session.isoformat()
+        return out
+
+
+@dataclass
+class SessionResult:
+    """The replay of one session for every rule asked."""
+
+    session: dt.date
+    judged: bool
+    coverage: float
+    coverage_gap_s: float
+    degraded_reasons: list[str]
+    input: dict[str, Any]
+    rules_not_applied: list[str]
+    rules: dict[str, RuleSession]
+
+    def to_json(self) -> dict[str, Any]:
+        return {"schema": SCHEMA, "session": self.session.isoformat(), "judged": self.judged,
+                "coverage": self.coverage, "coverage_gap_s": self.coverage_gap_s,
+                "degraded_reasons": self.degraded_reasons, "input": self.input,
+                "rules_not_applied": self.rules_not_applied,
+                "rules": {key: r.to_json() for key, r in sorted(self.rules.items())}}
+
+
+# ------------------------------------------------------------------------ one rule's run
+@dataclass
+class _Pending:
+    occ: str
+    limit: float
+    decided_at: dt.datetime
+    signal_key: str | None
+    fire_move: float | None
+    quote_dte: int
+
+
+class _LotCtx:
+    """What a lot's decision hook reads: the view and the row of the observation being run."""
+
+    def __init__(self) -> None:
+        self.view: interpret.View | None = None
+        self.row: Any = None
+        self.rules: Any = None
+        self.giveback: Any = None
+
+
+@dataclass
+class _Run:
+    plan: interpret.Plan
+    key: str
+    cfg: ReplayConfig
+    book: _ReplayBook
+    state: RuleState
+    session: dt.date
+    new_marks: dict[int, float] = field(default_factory=dict)
+    open_lots: list[Lot] = field(default_factory=list)
+    closed_lots: list[Lot] = field(default_factory=list)
+    opened_lots: list[Lot] = field(default_factory=list)
+    pending: _Pending | None = None
+    fires_today: int = 0
+    last_sale_at: dt.datetime | None = None
+    last_fire: tuple[dt.datetime, float | None] | None = None
+    cooled: dict[str, dt.datetime] = field(default_factory=dict)
+    taken_signals: set[str] = field(default_factory=set)
+    ladders: dict[int, ExitLadder] = field(default_factory=dict)
+    ctxs: dict[int, _LotCtx] = field(default_factory=dict)
+    stage_counts: Counter = field(default_factory=Counter)
+    refusals: Counter = field(default_factory=Counter)
+    unfilled: Counter = field(default_factory=Counter)
+    last_bid: dict[int, tuple[dt.datetime, float]] = field(default_factory=dict)
+    seen_occ: set[str] = field(default_factory=set)
+    notes: list[str] = field(default_factory=list)
+
+    def rule_book(self, now: dt.datetime) -> interpret.RuleBook:
+        return interpret.RuleBook(
+            open_occ=frozenset(lot.occ for lot in self.open_lots), open_lots=len(self.open_lots),
+            fires_today=self.fires_today, last_sale_at=self.last_sale_at,
+            cooled={k: v for k, v in self.cooled.items() if v > now},
+            taken_signals=frozenset(self.taken_signals), last_fire=self.last_fire)
+
+    def held_cost(self) -> dict[str, float]:
+        held: dict[str, float] = {}
+        for lot in self.open_lots:
+            held[lot.occ] = held.get(lot.occ, 0.0) + lot.entry_ask * 100.0
+        return held
+
+
+def _replay_config(plan: interpret.Plan) -> ReplayConfig:
+    plain = plan.plain
+    return ReplayConfig(
+        max_cost_per_contract=float(plain["max_cost_per_contract"]),
+        min_premium=float(plain["min_premium"]),
+        max_spread_fraction=float(plain["max_spread_fraction"]),
+        min_open_interest=int(plain["min_open_interest"]),
+        max_concurrent_positions=int(plain["max_concurrent_positions"]),
+        max_dte=int(plain["max_dte"]), contracts_per_trade=1, entry_stride_minutes=1,
+        profile=str(plain["profile"]), live=plain)
+
+
+# ---------------------------------------------------------------------- the exit machinery
+def _long_term_exit(plan: interpret.Plan, ctx: _LotCtx, lot: Lot, trend_closes) -> Any:
+    """The decision hook for a long_term rule's lot: long_term's own exit, then the rule's own
+    additions. Arguments to the long_term call: the frozen values, the date function, the
+    profile; nothing of another strategy (the long_term guard reads this shape)."""
+    base = long_term_decide_fn(config=plan.plain, next_event_date=inputs.next_event_date,
+                               profile=interpret.long_term_profile_for(plan))
+
+    def decide(*, now: dt.datetime, entry_price: float, mark: float | None,
+               sellable: float | None, opened_at: dt.datetime, expiry: dt.date | None,
+               printed_bid: float | None, quote_age_s: float | None) -> ExitDecision:
+        decision = base(now=now, entry_price=entry_price, mark=mark, sellable=sellable,
+                        opened_at=opened_at, expiry=expiry, printed_bid=printed_bid,
+                        quote_age_s=quote_age_s)
+        view = ctx.view
+        if decision.should_close:
+            if interpret.is_target_reason(decision.reason) and view is not None:
+                holds, why = interpret.hold_while_holds(plan, view, lot.right)
+                if holds:
+                    return ExitDecision(ExitReason.HOLD, f"held past the target: {why}")
+            return decision
+        rules = ctx.rules
+        if rules is None or view is None:
+            return decision
+        flat_at = interpret.flatten_at(plan, now, rules)
+        if flat_at is not None and now >= flat_at:
+            return ExitDecision(ExitReason.SESSION_END,
+                                f"the rule may not stay overnight; flatten from "
+                                f"{flat_at.astimezone(ET):%H:%M} ET", urgency="immediate")
+        bid = fresh_printed_bid(sellable, printed_bid, quote_age_s, rules)
+        if bid is None:
+            return decision
+        sell_fee = round_trip_fees(market_date(now), 1, bid)[1]
+        gain = (bid - entry_price) * 100.0 - sell_fee
+        if plan.exit.trend_turn_bars is not None and gain > 0.0:
+            verdict = donchian_trend_verdict(
+                occ_symbol=lot.occ, closes=trend_closes(), opened_at=opened_at,
+                n=plan.exit.trend_turn_bars, rules=rules)
+            if verdict.fired and _bar_closed(verdict, now, opened_at):
+                return ExitDecision(ExitReason.TREND,
+                                    f"the closed bars broke their {plan.exit.trend_turn_bars}-bar "
+                                    f"channel against the lot; {verdict.reason}",
+                                    urgency="immediate")
+        giveback = getattr(ctx, "giveback", None)
+        if plan.exit.give_back_fraction is not None and giveback is not None \
+                and giveback.fired is True and gain > 0.0:
+            return ExitDecision(ExitReason.GIVEBACK,
+                                f"a gain was given back from its peak; {giveback.why}",
+                                urgency="immediate")
+        return decision
+
+    return decide
+
+
+def _bar_closed(verdict: TrendVerdict, now: dt.datetime, opened_at: dt.datetime) -> bool:
+    if verdict.bar_ts is None:
+        return False
+    return verdict.bar_ts >= opened_at and verdict.bar_ts + dt.timedelta(minutes=1) <= now
+
+
+def _closes(view: interpret.View) -> list[tuple[dt.datetime, float]]:
+    return [(b.ts, b.close) for b in view.features.closed_one_minute]
+
+
+def _macd_verdict(plan: interpret.Plan, lot: Lot, view: interpret.View, now: dt.datetime,
+                  rules) -> MacdRsiExitVerdict | None:
+    """The MACD/RSI strategy's own reading of one of its lots (only that strategy's lots)."""
+    if plan.base != "macd_rsi" or not rules.macd_rsi_exit_enabled:
+        return None
+    profile = macd_rsi_strategy.profile_from_config(plan.plain, view.series1.symbol)
+    side = "call" if lot.right == "C" else "put"
+    reading = macd_rsi_strategy.exit_reading(
+        side, list(view.features.closed_one_minute), opened_at=lot.opened_at, now=now,
+        profile=profile)
+    return MacdRsiExitVerdict(fired=reading.fired, bar_closes_at=reading.bar_closes_at,
+                              reason=reading.why)
+
+
+# ------------------------------------------------------------------------- the loop proper
+def replay_session(frozen: inputs.FrozenInput, plans: list[interpret.Plan], state: CarryState, *,
+                   params: ReplayParams | None = None, allow_gap: bool = False) -> SessionResult:
+    """Replay one session for every plan, carrying lots on ``state`` (which is updated).
+
+    Sessions must be replayed in date order: a state whose last session is not the session
+    before this one is refused (``allow_gap`` says the sessions in between are known to hold no
+    recorded book and are being skipped on purpose). The caller saves ``state`` only on success.
+    """
+    params = params or ReplayParams()
+    if state.tier != frozen.tier:
+        raise StateError(f"the state is for tier {state.tier!r}, the input is {frozen.tier!r}")
+    if state.last_session is not None:
+        if state.last_session >= frozen.session:
+            raise StateError(f"{frozen.session} was already replayed (state is at "
+                             f"{state.last_session})")
+        if not allow_gap and state.last_session != previous_session(frozen.session):
+            raise StateError(
+                f"the sessions between {state.last_session} and {frozen.session} were not "
+                "replayed; replay them in date order first")
+    keys = [rule_key(p) for p in plans]
+    if len(set(keys)) != len(keys):
+        raise ValueError(f"the same rule version was asked twice: {keys}")
+    for plan in plans:
+        if plan.plain["capital"] != params.float_dollars:
+            raise ValueError(
+                f"{plan.rule_id} was planned on a float of {plan.plain['capital']}, the replay "
+                f"says {params.float_dollars}: plan it with float_dollars=")
+
+    session = frozen.session
+    when = session_for(session)
+    assert when is not None
+    cycle_s = float(plans[0].plain["cycle_seconds"]) if plans else 60.0
+    gap_s = params.gap_cycles * cycle_s
+    runs = [_start_run(p, k, state, frozen) for p, k in zip(plans, keys, strict=True)]
+
+    r17_applies = session >= interpret.R17_APPLIED_FROM
+    not_applied = [] if r17_applies else [
+        f"R17 not applied before {interpret.R17_APPLIED_FROM}: the earnings calendar cannot "
+        "answer for this session"]
+    trail = SpotTrail()
+    last_spot: float | None = None
+    row_ages: dict[str, list[float]] = {"hot": [], "warm": []}
+
+    for obs in frozen.observations:
+        now = obs.at
+        one_minute = frozen.tape.one_minute_at(now)
+        chain = adapters.chain_snapshot_from_book(obs.snapshot)
+        if math.isfinite(chain.spot):
+            trail.note(chain.spot, now)
+            last_spot = chain.spot
+        for q in obs.snapshot.quotes.values():
+            age = adapters.quote_age_s_of(q)
+            if age is not None:
+                row_ages["hot" if (q.expiry - session).days <= 45 else "warm"].append(age)
+        features = compute_bar_features(one_minute, now=now, config=plans[0].frozen) \
+            if plans else None
+        for run in runs:
+            view = interpret.build_view(now=now, one_minute=one_minute, snapshot=chain,
+                                        frozen=run.plan.frozen, features=features)
+            _observe(run, obs, view, trail, r17_applies)
+
+    if last_spot is not None:
+        state.spot_by_date[session.isoformat()] = last_spot
+    coverage = inputs.coverage([o.at for o in frozen.observations], session, gap_s=gap_s)
+    last_at = frozen.observations[-1].at
+    result_rules: dict[str, RuleSession] = {}
+    reasons: list[str] = []
+    if coverage < inputs.COVERAGE_FLOOR:
+        reasons.append(f"the judging tier covers {coverage:.0%} of the session's minutes, under "
+                       f"the {inputs.COVERAGE_FLOOR:.0%} floor")
+    for run in runs:
+        _end_of_session(run, frozen, last_at, last_spot, state)
+    stale_lots = []
+    p90 = {band: _nearest_rank(ages, 0.90) for band, ages in row_ages.items()}
+    for run in runs:
+        for lot in run.open_lots:
+            band = "hot" if (lot.expiry - session).days <= 45 else "warm"
+            threshold = max(p90[band] or 0.0, gap_s)
+            last = run.last_bid.get(lot.lot_no)
+            if not inputs.lot_bid_is_fresh(None if last is None else last[0], last_at,
+                                           threshold_s=threshold):
+                stale_lots.append(f"{run.key} lot {lot.lot_no} ({lot.occ})")
+    if stale_lots:
+        reasons.append(f"{len(stale_lots)} open lot(s) have no bid fresh enough to value them: "
+                       f"{stale_lots[:5]}")
+    judged = not reasons
+    for run in runs:
+        result_rules[run.key] = _close_books(run, state, judged, session)
+        result_rules[run.key].not_as_live = list(run.plan.not_as_live)
+    state.last_session = session
+    return SessionResult(
+        session=session, judged=judged, coverage=coverage, coverage_gap_s=gap_s,
+        degraded_reasons=reasons, input=frozen.record(), rules_not_applied=not_applied,
+        rules=result_rules)
+
+
+def _nearest_rank(values: list[float], p: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, math.ceil(p * len(ordered)) - 1)]
+
+
+# ------------------------------------------------------------------------- start of session
+def _start_run(plan: interpret.Plan, key: str, state: CarryState,
+               frozen: inputs.FrozenInput) -> _Run:
+    cfg = _replay_config(plan)
+    run = _Run(plan=plan, key=key, cfg=cfg, book=_ReplayBook.opened(cfg),
+               state=state.rule(key), session=frozen.session)
+    run.open_lots = list(run.state.open_lots)
+    for lot in list(run.open_lots):                   # an expired lot is settled, not carried
+        if lot.expiry < frozen.session:
+            _settle_expired(run, lot, state)
+    for lot in run.open_lots:                         # the carried lots are in today's book
+        run.book.fill(symbol=lot.occ, qty=1, price=lot.entry_ask, fees=lot.buy_fees,
+                      at=lot.opened_at, spread=lot.entry_spread)
+    return run
+
+
+def _settle_expired(run: _Run, lot: Lot, state: CarryState) -> None:
+    """Close a carried lot past its expiry at intrinsic value from the recorded spot."""
+    spot = _spot_on(state, lot.expiry)
+    if spot is None:
+        raise StateError(
+            f"{run.key} lot {lot.lot_no} ({lot.occ}) expired on {lot.expiry} and no recorded "
+            "spot exists for that day or before it; it cannot be settled without inventing a "
+            "price")
+    price = inputs.settlement_close(right=lot.right, strike=lot.strike, spot=spot)
+    when = session_for(lot.expiry)
+    at = when.close if when is not None else lot.opened_at
+    _close_lot(run, lot, at=at, bid=price, reason=SETTLED, basis="modelled",
+               detail=f"settled at intrinsic value from the recorded spot {spot:.2f}",
+               sell_fees=0.0, book_fill=False)
+
+
+def _spot_on(state: CarryState, day: dt.date) -> float | None:
+    """The recorded spot of ``day``, or of the latest replayed session before it."""
+    known = sorted(d for d in state.spot_by_date if d <= day.isoformat())
+    return state.spot_by_date[known[-1]] if known else None
+
+
+# --------------------------------------------------------------------- one observation
+def _observe(run: _Run, obs: inputs.Observation, view: interpret.View, trail: SpotTrail,
+             r17_applies: bool) -> None:
+    now = obs.at
+    rows = obs.snapshot.quotes
+    plan = run.plan
+    held = {lot.occ for lot in run.open_lots}
+    marks = {occ: q.mid for occ, q in rows.items() if q.mid is not None and occ in held}
+    for lot in list(run.open_lots):
+        row = rows.get(lot.occ)
+        if row is not None:
+            run.seen_occ.add(lot.occ)
+            if row.two_sided and row.bid is not None:
+                run.last_bid[lot.lot_no] = (now, row.bid)
+        _manage_lot(run, lot, row, view, trail, now)
+    _fill_pending(run, rows, now)
+    allowed, _why = can_submit_order(now)
+    if not allowed:
+        run.stage_counts["market_closed"] += 1
+        return
+    base_rules = interpret.exit_rules_for_plan(plan, now, lot_strategy=None, ask=None)
+    if not plan.exit.overnight and too_late_to_open(now, base_rules):
+        run.stage_counts["too_late_to_open"] += 1
+        return
+    decision = interpret.decide_entry(plan, view, run.rule_book(now))
+    run.stage_counts[decision.stage] += 1
+    if not decision.enters:
+        return
+    quote = decision.quote
+    row = rows.get(quote.occ_symbol)
+    if row is None:
+        run.refusals["picked a contract absent from the snapshot"] += 1
+        return
+    intent_rules = base_rules
+    target = interpret.target_fraction_for(plan, base_rules)
+    if plan.is_long_term:
+        target = interpret.long_term_profile_for(plan).take_profit_fraction
+    if math.isfinite(target):
+        intent_rules = replace(base_rules, target_fraction=target)
+    intent = _intent(quote, now=now, cfg=run.cfg, rules=intent_rules, meta=plan.order_tag)
+    age = adapters.quote_age_s_of(row)
+    age = float("nan") if age is None else age
+    intent = replace(intent, quote_age_s=age, underlying_age_s=age)
+    account = _account(run, now, marks, plan)
+    ctx = RuleContext(account=account, config=run.cfg.rule_config(), now=now,
+                      asof=market_date(now))
+    verdict = _risk_verdict(intent, ctx) if r17_applies else evaluate(
+        intent, ctx, rules=_RULES_WITHOUT_R17)
+    if not verdict.allowed:
+        for code in verdict.reason_codes:
+            run.refusals[code] += 1
+        return
+    run.pending = _Pending(occ=quote.occ_symbol, limit=quote.ask, decided_at=now,
+                           signal_key=decision.signal_key, fire_move=decision.fire_move,
+                           quote_dte=(quote.expiry - view.asof).days)
+
+
+def _account(run: _Run, now: dt.datetime, marks: dict[str, float],
+             plan: interpret.Plan) -> AccountState:
+    """The account the live rules see for THIS candidate, from the rule's book across nights."""
+    held = run.held_cost()
+    return run.book.account_state(
+        now, marks,
+        long_term_trades_today=run.fires_today if plan.is_long_term else 0,
+        long_term_open_cost=sum(held.values()) if plan.is_long_term else 0.0,
+        held_cost_by_occ=held)
+
+
+def _manage_lot(run: _Run, lot: Lot, row, view: interpret.View, trail: SpotTrail,
+                now: dt.datetime) -> None:
+    plan = run.plan
+    strategy = "macd_rsi" if plan.base == "macd_rsi" else None
+    rules = interpret.exit_rules_for_plan(plan, now, lot_strategy=strategy,
+                                          ask=None if row is None else row.ask)
+    ladder = run.ladders.get(lot.lot_no)
+    if ladder is None:
+        ctx = _LotCtx()
+        run.ctxs[lot.lot_no] = ctx
+        ladder = ExitLadder(entry_price=lot.entry_ask, opened_at=lot.opened_at,
+                            expiry=lot.expiry, occ_symbol=lot.occ, rules=rules)
+        if plan.is_long_term:
+            ladder.decide_fn = _long_term_exit(plan, ctx, lot, lambda: _closes(ctx.view))
+        run.ladders[lot.lot_no] = ladder
+    ctx = run.ctxs[lot.lot_no]
+    ctx.view, ctx.row, ctx.rules = view, row, rules
+    ladder.rules = rules
+    age = None if row is None else adapters.quote_age_s_of(row)
+    giveback = None
+    if rules.giveback_enabled and row is not None and row.bid is not None:
+        prior = ArmState(high=lot.arm_high) if lot.arm_high is not None else None
+        new_state, giveback = giveback_step(
+            prior, price_paid=lot.entry_ask, opened_at=lot.opened_at, now=now,
+            sellable=sellable_mark(row.mid, row), printed_bid=row.bid, quote_age_s=age,
+            gate_dollars=rules.giveback_gate_dollars, fraction=rules.giveback_fraction,
+            process_started_at=lot.opened_at, rules=rules)
+        lot.arm_high = new_state.high
+    ctx.giveback = giveback
+    trend_verdict = None
+    if not plan.is_long_term and rules.trend_mode != "off":
+        trend_verdict = donchian_trend_verdict(
+            occ_symbol=lot.occ, closes=_closes(view), opened_at=lot.opened_at,
+            n=rules.trend_donchian_n, rules=rules)
+    macd = None if plan.is_long_term else _macd_verdict(plan, lot, view, now, rules)
+    step = ladder.observe(
+        now, row, trend=trail.trend(now),
+        theta=None if row is None else row.theta,
+        abs_delta=None if row is None or row.delta is None else abs(row.delta),
+        spot=None if row is None else row.spot, spread=None if row is None else row.spread,
+        one_sided=None if row is None else not row.two_sided, quote_age_s=age,
+        trend_verdict=trend_verdict, printed_bid=None if row is None else row.bid,
+        giveback=giveback, macd_rsi_exit=macd)
+    if (step.filled and row is not None
+            and (row.bid_size is None or row.bid_size < 1)):
+        run.unfilled["bid size unknown or zero"] += 1
+        ladder.closed, ladder.pending = False, None
+        step = ladder.observe(now, row, quote_age_s=age, printed_bid=row.bid)
+    if step.unfilled:
+        run.unfilled["no two-sided market to sell into"] += 1
+    if (step.decided and not plan.is_long_term and plan.exit.hold_while is not None
+            and interpret.is_target_reason(step.reason)):
+        holds, _why = interpret.hold_while_holds(plan, view, lot.right)
+        if holds:
+            ladder.pending = None
+            run.stage_counts["held_past_target"] += 1
+    if step.filled and row is not None:
+        _close_lot(run, lot, at=now, bid=row.bid, reason=str(step.reason), basis="recorded",
+                   detail=str(step.detail), sell_fees=round_trip_fees(
+                       market_date(now), 1, row.bid)[1], book_fill=True, spread=row.spread)
+
+
+def _close_lot(run: _Run, lot: Lot, *, at: dt.datetime, bid: float, reason: str, basis: str,
+               detail: str, sell_fees: float, book_fill: bool, spread: float | None = None
+               ) -> None:
+    if book_fill:
+        run.book.fill(symbol=lot.occ, qty=-1, price=bid, fees=sell_fees, at=at,
+                      spread=spread or 0.0)
+    lot.status, lot.closed_at, lot.closed_session = "closed", at, market_date(at)
+    lot.exit_bid, lot.exit_reason, lot.exit_detail = bid, reason, detail
+    lot.sell_fees, lot.price_basis = sell_fees, basis
+    run.open_lots.remove(lot)
+    run.closed_lots.append(lot)
+    run.ladders.pop(lot.lot_no, None)
+    pnl = lot.pnl or 0.0
+    if basis != "recorded":
+        return
+    run.last_sale_at = at
+    reasons_after_profit = {str(r) for r in COOLOFF_AFTER_PROFIT} | {"long_term_target"}
+    session_end = session_for(market_date(at))
+    window_end = None if session_end is None else session_end.close
+    if reason in reasons_after_profit and pnl > 0.0:
+        minutes = float(run.plan.plain["reentry_after_profit_cooloff_minutes"])
+        until = at + dt.timedelta(minutes=minutes)
+    elif pnl < 0.0:
+        until = at + dt.timedelta(hours=float(run.plan.plain["max_hold_hours"]))
+    else:
+        until = None
+    if until is not None:
+        run.cooled[lot.occ] = min(until, window_end) if window_end else until
+
+
+def _fill_pending(run: _Run, rows, now: dt.datetime) -> None:
+    pending = run.pending
+    if pending is None:
+        return
+    run.pending = None
+    row = rows.get(pending.occ)
+    if row is None or row.ask is None or row.bid is None or not row.two_sided:
+        run.unfilled["entry: the market moved away"] += 1
+        return
+    if row.ask > pending.limit:
+        run.unfilled["entry: the ask rose above the limit"] += 1
+        return
+    if row.ask_size is None or row.ask_size < 1:
+        run.unfilled["entry: no displayed ask size"] += 1
+        return
+    if len(run.open_lots) >= int(run.plan.risk["max_open_lots"]):
+        run.unfilled["entry: the rule's book is full"] += 1
+        return
+    buy_fees = round_trip_fees(market_date(now), 1, row.ask)[0]
+    run.book.fill(symbol=pending.occ, qty=1, price=row.ask, fees=buy_fees, at=now,
+                  spread=row.spread or 0.0)
+    counted = True          # unset in _close_books when the session turns out degraded
+    lot = Lot(rule_key=run.key, lot_no=run.state.next_lot_no, occ=pending.occ, right=row.right,
+              strike=row.strike, expiry=row.expiry, opened_at=now,
+              opened_session=market_date(now), entry_ask=row.ask, entry_mid=row.mid,
+              entry_spread=row.spread, buy_fees=buy_fees, counted=counted, mark_bid=row.ask,
+              mark_at=now)
+    run.state.next_lot_no += 1
+    run.open_lots.append(lot)
+    run.opened_lots.append(lot)
+    run.fires_today += 1
+    run.last_fire = (now, pending.fire_move)
+    if pending.signal_key:
+        run.taken_signals.add(pending.signal_key)
+
+
+# -------------------------------------------------------------------------- end of session
+def _end_of_session(run: _Run, frozen: inputs.FrozenInput, last_at: dt.datetime,
+                    last_spot: float | None, state: CarryState) -> None:
+    """Close what may not be carried, and find a bid to value what is."""
+    if run.pending is not None:
+        run.unfilled["entry: the session ended before the next observation"] += 1
+        run.pending = None
+    last_two_sided: dict[str, tuple[dt.datetime, Any]] = {}
+    present: set[str] = set()
+    for obs in frozen.observations:
+        for occ, q in obs.snapshot.quotes.items():
+            present.add(occ)
+            if q.two_sided and q.bid is not None:
+                last_two_sided[occ] = (obs.at, q)
+    for lot in list(run.open_lots):
+        seen = last_two_sided.get(lot.occ)
+        lot.sessions_out_of_band = 0 if lot.occ in present else lot.sessions_out_of_band + 1
+        if not run.plan.exit.overnight:
+            if seen is not None and seen[0] > lot.opened_at:
+                _close_lot(run, lot, at=seen[0], bid=seen[1].bid, reason=DATA_END,
+                           basis="recorded", detail="the rule may not stay overnight and its "
+                           "exit did not fill; closed at the last two-sided bid of the session",
+                           sell_fees=round_trip_fees(market_date(seen[0]), 1, seen[1].bid)[1],
+                           book_fill=True, spread=seen[1].spread)
+                run.notes.append(f"lot {lot.lot_no} closed {DATA_END}: the recording ran out "
+                                 "before the exit filled, not a decision of the exit")
+            else:
+                run.notes.append(f"lot {lot.lot_no} could not be flattened: no later two-sided bid")
+            continue
+        if lot.sessions_out_of_band >= OUT_OF_BAND_SESSIONS:
+            spot = last_spot if last_spot is not None else _spot_on(state, frozen.session)
+            if spot is None:
+                raise StateError(f"{run.key} lot {lot.lot_no} left the recorded band and no "
+                                 "spot exists to value it")
+            price = inputs.settlement_close(right=lot.right, strike=lot.strike, spot=spot)
+            _close_lot(run, lot, at=last_at, bid=price, reason=OUT_OF_BAND, basis="modelled",
+                       detail=f"absent from the recorded book for {lot.sessions_out_of_band} "
+                              f"sessions; valued at intrinsic from the spot {spot:.2f}",
+                       sell_fees=0.0, book_fill=False)
+            continue
+        if seen is not None:
+            run.new_marks[lot.lot_no] = seen[1].bid
+
+
+def _close_books(run: _Run, state: CarryState, judged: bool, session: dt.date) -> RuleSession:
+    """Value the session: each lot's contribution, the carry rule, the rule's own result.
+
+    A lot's contribution this session is the change from the bid it was last valued at (its entry
+    ask on the day it opened) to its exit bid or to today's last bid, less the fees paid today.
+    Over a lot's life the contributions add up to its whole net."""
+    rs = RuleSession(rule_key=run.key, rule_id=run.plan.rule_id, session=session, judged=judged,
+                     stage_counts=dict(run.stage_counts), refusals=dict(run.refusals),
+                     unfilled=dict(run.unfilled), notes=list(run.notes))
+    if not judged:
+        for lot in run.opened_lots:
+            lot.counted = False                      # opened in a degraded session: never counted
+    raw = modelled = 0.0
+    for lot in [*run.closed_lots, *run.open_lots]:
+        paid_today = lot.buy_fees if lot.opened_session == session else 0.0
+        if lot.status == "closed":
+            amount = (lot.exit_bid - lot.mark_bid) * 100.0 - lot.sell_fees - paid_today
+        else:
+            mark = run.new_marks.get(lot.lot_no)
+            if mark is None:
+                rs.stale_marks += 1
+                amount = -paid_today
+            else:
+                amount = (mark - lot.mark_bid) * 100.0 - paid_today
+                lot.mark_bid = mark
+                lot.mark_at = None
+        lot.net_so_far += amount
+        if not lot.counted:
+            rs.lots_not_counted.append(lot.to_json())
+            continue
+        raw += amount
+        if lot.price_basis == "modelled":
+            modelled += amount
+    rs.raw_net, rs.modelled_net = raw, modelled
+    rs.closed_lot_net = sum(lot.pnl or 0.0 for lot in run.closed_lots
+                            if lot.counted and lot.opened_session == session)
+    rs.lots_opened = [lot.to_json() for lot in run.opened_lots if lot.counted]
+    rs.lots_closed = [lot.to_json() for lot in run.closed_lots if lot.counted]
+    rs.lots_open_at_end = [lot.to_json() for lot in run.open_lots]
+    rs.exposure = bool(run.opened_lots or run.open_lots or run.closed_lots)
+    run.state.open_lots = list(run.open_lots)
+    if judged:
+        rs.carried_in_net = run.state.pending_net
+        rs.session_net = raw + run.state.pending_net
+        run.state.pending_net = 0.0
+    else:
+        run.state.pending_net += raw
+    if not rs.lots_opened and not rs.lots_not_counted:
+        rs.reason_for_no_trade = _why_no_trade(run)
+    return rs
+
+
+def _why_no_trade(run: _Run) -> str:
+    """The reason a rule bought nothing: the stage that stopped it most often, in words."""
+    stages = Counter({k: v for k, v in run.stage_counts.items()
+                      if k not in ("ok", "market_closed")})
+    if run.refusals:
+        top, n = run.refusals.most_common(1)[0]
+        return f"refused by the risk engine ({top}: {n} candidate(s))"
+    if run.unfilled:
+        top, n = run.unfilled.most_common(1)[0]
+        return f"decided but not filled ({top}: {n})"
+    if not stages:
+        return "no observation was in session"
+    stage, n = stages.most_common(1)[0]
+    return f"{stage} ({n} of {sum(stages.values())} observations)"

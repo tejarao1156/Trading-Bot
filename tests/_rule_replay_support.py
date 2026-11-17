@@ -31,9 +31,10 @@ SESSIONS = [dt.date(2026, 11, 9), dt.date(2026, 11, 10), dt.date(2026, 11, 11),
             dt.date(2026, 11, 12), dt.date(2026, 11, 13), dt.date(2026, 11, 16)]
 """Six consecutive regular sessions (09:30-16:00 Eastern). Veterans Day trades."""
 
-FINAL_LAG_S = 85.0
-"""Seconds after a minute ends at which the recorded bar became final (the real lag is the
-same order: the bar book confirms a minute a cycle after it closes)."""
+FINAL_LAG_S = 25.0
+"""Seconds after a minute ends at which the recorded bar became final: the bar book confirms a
+minute on the first cycle after it closes (the recorded 09:30 bar of 16 Nov 2026 was first seen
+and final at 09:31:25)."""
 
 SOURCE = "webull"
 
@@ -242,14 +243,15 @@ def chain(at: dt.datetime, *, spot: float = 380.0, expiry: dt.date = dt.date(202
           price_scale: float = 1.0, **over) -> list[BookQuote]:
     """A small recorded chain: calls and puts at several strikes and two expiries.
 
-    The 395 call and 365 put are the only ones inside long_term's delta band that cost under
-    $1,000; spreads are a nickel on the far expiry and two cents on the near one, because the
+    The 395 and 400 calls and the 365 put are the ones inside long_term's delta band that cost
+    under $1,000; spreads are a nickel on the far expiry and two cents on the near one, because the
     cost gate (R6) refuses a round trip dearer than a quarter of the target: a $20 spread on a
     $980 contract is refused by the live rules, as it should be."""
     rows = []
     for exp, mult, tick in ((expiry, 1.0, 0.05), (dt.date(2026, 11, 20), 0.35, 0.02)):
         for right, strike, ask, delta in (("C", 395.0, 9.8, 0.36), ("C", 370.0, 22.3, 0.70),
-                                          ("P", 365.0, 9.7, -0.35), ("P", 390.0, 21.3, -0.68)):
+                                          ("C", 400.0, 8.1, 0.31), ("P", 365.0, 9.7, -0.35),
+                                          ("P", 390.0, 21.3, -0.68)):
             px = round(ask * mult * price_scale, 2)
             rows.append(book_quote(at=at, expiry=exp, right=right, strike=strike,
                                    bid=round(px - tick, 2), ask=px, delta=delta, spot=spot,

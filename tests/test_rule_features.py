@@ -19,7 +19,14 @@ from tbot.market_calendar import ET, session_for
 from tbot.shadow_learning.compute import macd_rsi
 from tbot.shadow_learning.rules import features, vocabulary
 from tbot.storage.bar_book import BarBook
-from tests._rule_replay_support import SESSIONS, SOURCE, book_quote, minute_bars, write_bars
+from tests._rule_replay_support import (
+    FINAL_LAG_S,
+    SESSIONS,
+    SOURCE,
+    book_quote,
+    minute_bars,
+    write_bars,
+)
 
 DAY = SESSIONS[-1]                                   # 16 Nov 2026, a full session
 OPEN = session_for(DAY).open
@@ -62,7 +69,7 @@ def test_the_bar_tape_showed_a_bar_before_it_was_final(recorded):
     by_day, book = recorded.by_day, recorded.book
     tape = _load(book, OPEN + dt.timedelta(hours=7))
     bar = by_day[DAY][30]
-    final_at = bar.ts + dt.timedelta(minutes=1, seconds=85.0)
+    final_at = bar.ts + dt.timedelta(minutes=1, seconds=FINAL_LAG_S)
     assert bar.ts not in {b.ts for b in tape.one_minute_at(final_at - dt.timedelta(seconds=1))}
     assert bar.ts in {b.ts for b in tape.one_minute_at(final_at)}
 

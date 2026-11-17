@@ -389,9 +389,13 @@ class View:
 
 
 def build_view(*, now: dt.datetime, one_minute: Sequence[Bar], snapshot: ChainSnapshot,
-               frozen: Mapping[str, Any], symbol: str = "TSLA") -> View:
-    """The view at ``now``: features from the closed bars, the chain as the pickers read it."""
-    fs = feat.compute_bar_features(one_minute, now=now, config=frozen, symbol=symbol)
+               frozen: Mapping[str, Any], symbol: str = "TSLA",
+               features: feat.FeatureSet | None = None) -> View:
+    """The view at ``now``: features from the closed bars, the chain as the pickers read it.
+
+    ``features`` lets a session loop compute the bar features once for an instant and share them
+    with every rule (they depend on the bars and on the RSI/ADX periods, which no rule sets)."""
+    fs = features or feat.compute_bar_features(one_minute, now=now, config=frozen, symbol=symbol)
     return View(now=now, asof=now.astimezone(ET).date(), features=fs, snapshot=snapshot,
                 series1=BarSeries(symbol, "1m", list(fs.closed_one_minute)))
 
