@@ -62,8 +62,8 @@ class _Gate:
         self.module = module
         self._run = run
 
-    def run(self, ledger, tmp_path, now):
-        return self._run(ledger, tmp_path, now)
+    def run(self, ledger, tmp_path, now, **config):
+        return self._run(ledger, tmp_path, now, **config)
 
     def date(self, tmp_path):
         return self.module.last_nightly_run_date(tmp_path)
@@ -75,12 +75,12 @@ class _Gate:
         return tmp_path / self.module.NIGHTLY_STATE_FILENAME
 
 
-def _tuner_run(ledger, tmp_path, now):
-    return pt.maybe_run_nightly(ledger, {"data_dir": str(tmp_path)}, now=now)
+def _tuner_run(ledger, tmp_path, now, **config):
+    return pt.maybe_run_nightly(ledger, {"data_dir": str(tmp_path), **config}, now=now)
 
 
-def _promotion_run(ledger, tmp_path, now):
-    cfg = {"data_dir": str(tmp_path), "shadow_auto_promotion_enabled": True}
+def _promotion_run(ledger, tmp_path, now, **config):
+    cfg = {"data_dir": str(tmp_path), "shadow_auto_promotion_enabled": True, **config}
     return sap.maybe_run_nightly(ledger, cfg, now=now, apply_row=lambda *a: None)
 
 
@@ -195,18 +195,76 @@ def test_on_an_early_close_day_the_close_is_the_sessions_own_close(
 
 
 def test_an_ordinary_pass_after_a_midday_bypass_keeps_the_cursor(gate, ledger, tmp_path):
+    """The ordinary passes here run with the click trigger OFF, so they pass no request id to
+    the state writer: the cursor can only survive if the writer carries it forward. With the
+    trigger on, an ordinary pass passes the pending id itself, and the carry-forward is never
+    exercised (G11 review F2: the carry-forward could be deleted and this test still passed)."""
     request_id = _click(ledger, MID_MORNING)
     assert gate.run(ledger, tmp_path, MID_MORNING) is not None
-    assert gate.run(ledger, tmp_path, AFTER_CLOSE) is not None      # the ordinary pass
+    assert gate.run(ledger, tmp_path, AFTER_CLOSE,
+                    run_now_trigger_enabled=False) is not None      # the ordinary pass
     assert gate.date(tmp_path) == MONDAY, "an ordinary pass stamps the date as today"
     assert gate.cursor(tmp_path) == request_id, "and never un-consumes the id"
 
-    assert gate.run(ledger, tmp_path, TUESDAY_AFTER_CLOSE) is not None
+    assert gate.run(ledger, tmp_path, TUESDAY_AFTER_CLOSE,
+                    run_now_trigger_enabled=False) is not None
     assert gate.cursor(tmp_path) == request_id
-    assert gate.run(ledger, tmp_path, TUESDAY_AFTER_CLOSE + dt.timedelta(minutes=1)) is None
+    assert gate.run(ledger, tmp_path, TUESDAY_AFTER_CLOSE + dt.timedelta(minutes=1),
+                    run_now_trigger_enabled=False) is None
+
+
+def test_a_state_write_that_stamps_no_day_and_names_no_id_keeps_both(
+        gate, ledger, tmp_path):
+    """The writer called with no day and no id carries the stored date and the stored cursor
+    forward unchanged."""
+    _seed_state(gate, tmp_path, date="2026-10-30", cursor=7)
+    gate.module._mark_nightly_run(tmp_path, None)
+    assert gate.date(tmp_path) == dt.date(2026, 10, 30)
+    assert gate.cursor(tmp_path) == 7
 
 
 # --------------------------------------------------------------------- the per-strategy click
+
+
+CLOSE_PLUS_30S = dt.datetime(2026, 11, 2, 16, 0, 30, tzinfo=ET)
+NEXT_CYCLE = dt.datetime(2026, 11, 2, 16, 1, 30, tzinfo=ET)
+
+
+def test_a_scoped_click_after_the_close_skipped_the_other_strategies_close_run(
+        gate, ledger, tmp_path):
+    """G11 review F1. A click that names one strategy, landing after the close but before the
+    day's ordinary pass (the bot's first cycle after the close comes later, or the bot was
+    down at the close; the dashboard is a separate process), must not stamp the day. If it
+    does, the all-strategy pass never runs that day."""
+    request_id = _click(ledger, CLOSE_PLUS_30S, strategy="macd_rsi")
+    first = gate.run(ledger, tmp_path, CLOSE_PLUS_30S)
+    assert first is not None, "the click's own scoped pass runs"
+    assert gate.date(tmp_path) is None, "a named pass never stamps the day"
+    assert gate.cursor(tmp_path) == request_id
+
+    second = gate.run(ledger, tmp_path, NEXT_CYCLE)
+    assert second is not None, "the next cycle runs the day's all-strategy pass"
+    assert gate.date(tmp_path) == MONDAY
+    assert gate.cursor(tmp_path) == request_id
+    assert gate.run(ledger, tmp_path, LATER_AFTER_CLOSE) is None, "and then the day is done"
+
+
+def test_a_scoped_click_after_the_close_runs_the_tuners_every_strategy_pass_next(
+        ledger, tmp_path):
+    _click(ledger, CLOSE_PLUS_30S, strategy="macd_rsi")
+    first = _tuner_run(ledger, tmp_path, CLOSE_PLUS_30S)
+    assert {o.strategy for o in first} == {"macd_rsi"}
+    second = _tuner_run(ledger, tmp_path, NEXT_CYCLE)
+    assert {o.strategy for o in second} > {"macd_rsi"}
+
+
+def test_an_unscoped_click_after_the_close_still_stamps_the_day_when_nothing_is_named(
+        gate, ledger, tmp_path):
+    """An unscoped click covers every strategy, so it is the day's pass (unchanged)."""
+    _click(ledger, CLOSE_PLUS_30S)
+    assert gate.run(ledger, tmp_path, CLOSE_PLUS_30S) is not None
+    assert gate.date(tmp_path) == MONDAY
+    assert gate.run(ledger, tmp_path, NEXT_CYCLE) is None
 
 
 def test_a_scoped_midday_click_leaves_the_unscoped_close_pass(ledger, tmp_path):

@@ -1244,12 +1244,16 @@ class Shadow:
         attempts = (today_outcome.attempts + 1) if today_outcome is not None else 1
         scope = (self.run_now_door.strategy_for_request(pending_id)
                 if run_now_pending else None)
-        if scope is not None and today_outcome is None:
-            # G11 (17 Nov 2026): no normal run has happened on this market date yet, so
-            # this click's pass is the day's first run, and the stamp it writes ends the
-            # day's normal run. A pass that named one strategy would leave every other
-            # pending proposal unreviewed today; widen it to all of them. After the
-            # day's normal run, a named click stays narrow, as the operator asked.
+        normal_run_still_owed = today_outcome is None or (
+            today_outcome.status != "ok" and today_outcome.attempts < MAX_COUNCIL_ATTEMPTS)
+        if scope is not None and normal_run_still_owed:
+            # G11 (17 Nov 2026): the day's normal run has not succeeded yet, because it has
+            # not happened (no outcome today) or it failed and still has retries left. This
+            # click's pass is then the day's run, and the `ok` stamp it writes ends the
+            # day's normal run and its retries. A pass that named one strategy would leave
+            # every other pending proposal unreviewed today; widen it to all of them. After
+            # the day's normal run has succeeded, or its retries are spent, a named click
+            # stays narrow, as the operator asked.
             scope = None
         try:
             self._run_council(report, now, day, force_fresh=run_now_pending, scope=scope)
@@ -1379,8 +1383,9 @@ class Shadow:
         if scope is not None:
             # G11 (17 Nov 2026): a named pass reviewed one strategy only. It replaces that
             # strategy's entries and keeps every other strategy's as they were; writing
-            # `entries` alone erased them until the next normal run. `prior` is None for a
-            # missing or unreadable board, which is a fresh board.
+            # `entries` alone erased them until the next normal run. `prior` is `[]` for a
+            # missing or unreadable board (`read_board` returns None, and the line above
+            # turns that into `[]`), which is a fresh board.
             entries = param_council_board.merge_scoped_entries(prior, entries, scope=scope)
         param_council_board.write_board(board_path, entries, now=now)
 

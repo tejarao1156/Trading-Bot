@@ -140,3 +140,63 @@ def test_the_council_state_file_keeps_its_consumed_cursor_after_a_widened_pass(
     assert outcome is not None
     assert outcome.last_run_now_request_id == request_id
     assert outcome.date == MON
+
+
+# ------------------------------------------------ a failed attempt that still has retries
+
+
+def _failing_then_recording(calls: list, *, fail_times: int):
+    def run(self, report, now, day, **kw):
+        calls.append(kw)
+        if len(calls) <= fail_times:
+            raise RuntimeError("boom")
+    return run
+
+
+def test_a_scoped_click_after_a_failed_attempt_with_retries_left_ended_the_retries(
+        tmp_path, monkeypatch):
+    """G11 review F4. The day's normal run failed once and still has retries. A named click
+    that reviews one strategy and stamps the day `ok` ends those retries, so every other
+    strategy's proposal goes unreviewed that day. The click's pass must cover everything,
+    the same as a click before any run."""
+    rig = build_rig(tmp_path, monkeypatch, now=et(8, 0))
+    calls: list[dict] = []
+    monkeypatch.setattr(Shadow, "_run_council", _failing_then_recording(calls, fail_times=1))
+
+    _ask(rig)                                                 # attempt 1 fails
+    outcome = _read_council_outcome(rig.data_dir / "council_nightly.json")
+    assert outcome is not None and outcome.status == "failed" and outcome.attempts == 1
+
+    request_id = _click(rig, et(9, 0), strategy="macd_rsi")
+    _mark_tuner_consumed(rig, request_id)
+    rig.at(9, 0)
+    _ask(rig)
+
+    assert len(calls) == 2
+    assert calls[1]["scope"] is None, (
+        "the retry-pending day has had no successful run: a named click widens to every "
+        "proposal, because the `ok` it writes ends the retries")
+    outcome = _read_council_outcome(rig.data_dir / "council_nightly.json")
+    assert outcome is not None and outcome.status == "ok"
+
+
+def test_a_scoped_click_after_the_retries_are_spent_stays_narrow(tmp_path, monkeypatch):
+    """The ordinary rule already gave up for the day (every attempt failed): a named click is
+    then the operator's own request for that strategy and stays narrow."""
+    from tbot.llm.shadow import MAX_COUNCIL_ATTEMPTS
+
+    rig = build_rig(tmp_path, monkeypatch, now=et(8, 0))
+    calls: list[dict] = []
+    monkeypatch.setattr(Shadow, "_run_council",
+                        _failing_then_recording(calls, fail_times=MAX_COUNCIL_ATTEMPTS))
+    for hh in range(8, 8 + MAX_COUNCIL_ATTEMPTS):
+        rig.at(hh, 0)
+        _ask(rig)
+    assert len(calls) == MAX_COUNCIL_ATTEMPTS
+
+    request_id = _click(rig, et(12, 0), strategy="macd_rsi")
+    _mark_tuner_consumed(rig, request_id)
+    rig.at(12, 0)
+    _ask(rig)
+    assert len(calls) == MAX_COUNCIL_ATTEMPTS + 1
+    assert calls[-1]["scope"] == "macd_rsi"
