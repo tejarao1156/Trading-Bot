@@ -10,12 +10,18 @@ The guard sits where the money guard sits: inside
 check and before the reservation. A refusal is written to the ledger as a
 ``REFUSED`` row, like a refusal at the ceiling, and nothing is requested.
 
-The free space is read with ``shutil.disk_usage``; every test here replaces it,
-so no result depends on how full the machine running the suite is.
+The free space is read by ``tbot.data.databento._free_bytes``, which calls
+``shutil.disk_usage``. The suite replaces that reader for every other test
+(``tests/conftest.py``), so no other test depends on how full the host disk is.
+These tests are about the floor, so they opt out with the ``real_disk_floor``
+fixture and replace ``shutil.disk_usage`` themselves.
 """
 from __future__ import annotations
 
+import datetime as dt
+import math
 from collections import namedtuple
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
@@ -32,10 +38,12 @@ from tbot.data.databento import (
 )
 from tbot.storage.db import connect, migrate
 
+pytestmark = pytest.mark.usefixtures("real_disk_floor")
+
 ENDPOINT = "timeseries.get_range"
 GIB = 1024**3
 FLOOR = 15 * GIB
-DAY = dbmod.SESSION_DAY_BYTES
+DAY = dbmod.SCHEMA_BYTES_PER_DAY["cbbo-1m"]
 
 _Usage = namedtuple("usage", "total used free")
 
@@ -276,6 +284,181 @@ def test_the_money_ceiling_still_refuses_when_the_disk_is_fine(
 def test_the_floor_is_fifteen_gibibytes():
     """15 GiB, the larger reading of "15 GB", so a refusal errs on the safe side."""
     assert dbmod.DISK_FLOOR_BYTES == 15 * 1024**3
-    assert dbmod.SESSION_DAY_BYTES >= 282_500_000, (
-        "a full-chain session is about 225 MB; the stated size is that with "
-        "the reservation's own 1.25 margin")
+
+
+# ----------------------------------------------- the size is per schema (S1)
+def test_the_size_table_was_built_from_the_ledger_maxima_with_a_margin():
+    """Bytes a day, per schema, from what the ledger recorded as received.
+
+    ``bytes_received`` in ``databento_spend``, read 17 Nov 2026 by the reviewer.
+    ``cbbo-1m``: 44 single-day pulls, mean 232 MB, largest 376.6 MB.
+    ``definition``: mean 3.0 MB, largest 4.9 MB. ``ohlcv-1m``: pulls of 730 and
+    2,208 calendar days were 40.7 MB and 110.8 MB; the larger bytes a day is
+    used. Each is multiplied by 1.25, the margin the money reservation uses.
+    """
+    table = dbmod.SCHEMA_BYTES_PER_DAY
+    assert set(table) == {"cbbo-1m", "definition", "ohlcv-1m"}
+    assert table["cbbo-1m"] == math.ceil(376_600_000 * 1.25) == 470_750_000
+    assert table["definition"] == math.ceil(4_900_000 * 1.25) == 6_125_000
+    assert table["ohlcv-1m"] == math.ceil(
+        max(40_700_000 / 730, 110_800_000 / 2208) * 1.25)
+
+
+def test_a_cbbo_day_was_sized_below_the_largest_day_the_ledger_recorded(
+        conn, tmp_path, monkeypatch):
+    """11 of 44 single-day pulls were over the old 300 MB. None may pass the new figure.
+
+    The edge is exact: free space of the floor plus 376.6 MB x 1.25 buys one day,
+    and one byte less does not.
+    """
+    need = math.ceil(376_600_000 * 1.25)
+    assert need == DAY
+    monkeypatch.setattr("shutil.disk_usage", _Disk(FLOOR + need))
+    rec = _Recorder()
+    c = _client(conn, rec, tmp_path)
+    c.billable(ENDPOINT, **_one_day())
+    assert len(rec.billable_calls) == 1
+
+    monkeypatch.setattr("shutil.disk_usage", _Disk(FLOOR + need - 1))
+    with pytest.raises(DiskFloorRefused):
+        c.billable(ENDPOINT, **{**_one_day(), "end": "2026-09-16T20:00:01Z"})
+
+
+def _bars(days: int):
+    start = dt.date(2024, 9, 12)
+    return timeseries_params("XNAS.ITCH", "TSLA", "ohlcv-1m", start.isoformat(),
+                             (start + dt.timedelta(days=days)).isoformat(),
+                             stype_in="raw_symbol")
+
+
+@pytest.mark.parametrize("days,received", [(730, 40_700_000), (2208, 110_800_000)])
+def test_the_two_real_ohlcv_pulls_were_sized_in_hundreds_of_gigabytes(
+        conn, tmp_path, monkeypatch, days, received):
+    """The ledger holds two real bar pulls, of 730 and 2,208 calendar days.
+
+    They were 40.7 MB and 110.8 MB. Sized as 300 MB a day they were 219 GB and
+    662 GB, and a host with any normal free space refused both. Now both pass,
+    and the estimate is not below what the ledger measured.
+    """
+    monkeypatch.setattr("shutil.disk_usage", _Disk(FLOOR + 2 * GIB))
+    rec = _Recorder()
+    c = _client(conn, rec, tmp_path)
+    c.billable(ENDPOINT, **_bars(days))
+    assert len(rec.billable_calls) == 1
+
+    # Not below the measured size: the same pull is refused when the free space
+    # is the floor plus the measured bytes, minus one.
+    monkeypatch.setattr("shutil.disk_usage", _Disk(FLOOR + received - 1))
+    with pytest.raises(DiskFloorRefused):
+        c.billable(ENDPOINT, **{**_bars(days), "end": (
+            dt.date(2024, 9, 12) + dt.timedelta(days=days + 1)).isoformat()})
+
+
+def test_a_definition_pull_is_sized_from_the_definition_figure(
+        conn, tmp_path, monkeypatch):
+    five_days = timeseries_params("OPRA.PILLAR", "TSLA.OPT", "definition",
+                                  "2026-08-24T00:00:00Z", "2026-08-29T00:00:00Z",
+                                  stype_in="parent")
+    need = math.ceil(5 * 4_900_000 * 1.25)
+    assert need == 5 * dbmod.SCHEMA_BYTES_PER_DAY["definition"]
+    monkeypatch.setattr("shutil.disk_usage", _Disk(FLOOR + need))
+    rec = _Recorder()
+    c = _client(conn, rec, tmp_path)
+    c.billable(ENDPOINT, **five_days)
+    assert len(rec.billable_calls) == 1
+
+    monkeypatch.setattr("shutil.disk_usage", _Disk(FLOOR + need - 1))
+    with pytest.raises(DiskFloorRefused):
+        c.billable(ENDPOINT, **{**five_days, "end": "2026-08-29T00:00:01Z"})
+
+
+@pytest.mark.parametrize("schema", ["statistics", "trades", "mbp-1", "", None])
+def test_a_schema_with_no_stated_size_is_refused_as_cannot_size(
+        conn, tmp_path, monkeypatch, schema):
+    """An unknown schema has no size. A guessed one is an invented one.
+
+    Refused with a ledger row that names the schema, even on a host with all
+    the disk in the world, and nothing is requested.
+    """
+    monkeypatch.setattr("shutil.disk_usage", _Disk(10**13))
+    rec = _Recorder()
+    c = _client(conn, rec, tmp_path)
+    params = {**_one_day(), "schema": schema}
+
+    with pytest.raises(DiskFloorRefused, match="cannot size"):
+        c.billable(ENDPOINT, **params)
+
+    assert rec.billable_calls == []
+    row, = _rows(conn)
+    assert row["state"] == "REFUSED"
+    assert "cannot size" in row["detail"] and repr(schema) in row["detail"]
+    assert spent_usd(conn) == 0.0
+
+
+# --------------------------------------------- the refusal row is locked (S4)
+def test_a_disk_refusal_was_written_outside_the_write_lock(
+        conn, tmp_path, monkeypatch):
+    """``_reserve`` and ``_settle`` write under ``write_lock``. So does this.
+
+    The lock is process-wide and re-entrant. Without it a refusal row could
+    interleave with another thread's reservation on the shared connection.
+    """
+    held = {"now": False, "at_insert": None}
+
+    @contextmanager
+    def recording_lock():
+        held["now"] = True
+        try:
+            yield
+        finally:
+            held["now"] = False
+
+    monkeypatch.setattr(dbmod, "write_lock", recording_lock)
+    monkeypatch.setattr("shutil.disk_usage", _Disk(FLOOR))
+    c = _client(conn, _Recorder(), tmp_path)
+    real_insert = c._insert_refused
+
+    def watching_insert(row, detail):
+        held["at_insert"] = held["now"]
+        return real_insert(row, detail)
+
+    monkeypatch.setattr(c, "_insert_refused", watching_insert)
+    with pytest.raises(DiskFloorRefused):
+        c.billable(ENDPOINT, **_one_day())
+    assert held["at_insert"] is True
+
+
+# ------------------------------------------ the summary tells them apart (N2)
+def test_a_disk_refusal_was_counted_as_a_refusal_at_the_ceiling(
+        conn, tmp_path, monkeypatch):
+    """A refusal for disk is not a refusal for money, and the summary says which."""
+    monkeypatch.setattr("shutil.disk_usage", _Disk(FLOOR))
+    c = _client(conn, _Recorder(cost=2.0), tmp_path, budget=10.0)
+    with pytest.raises(DiskFloorRefused):
+        c.billable(ENDPOINT, **_one_day())
+
+    summary = c.summary()
+    assert summary.refused_disk == 1
+    assert summary.refused == 0
+    text = summary.describe()
+    assert "1 refused for disk" in text
+    assert "refused at the ceiling" not in text
+
+    monkeypatch.setattr("shutil.disk_usage", _Disk(10**13))
+    dear = _client(conn, _Recorder(cost=50.0), tmp_path, budget=10.0)
+    with pytest.raises(BudgetExceeded):
+        dear.billable(ENDPOINT, **{**_one_day(), "end": "2026-09-16T20:00:01Z"})
+    both = dear.summary()
+    assert (both.refused, both.refused_disk) == (1, 1)
+    assert "1 refused at the ceiling" in both.describe()
+    assert "1 refused for disk" in both.describe()
+
+
+def test_the_floor_has_no_accounting_for_requests_in_flight():
+    """Stated, not hidden: two fetches started together can both pass.
+
+    Each reads the free space before either has written. The docstring says so,
+    so nobody reads the floor as a lock.
+    """
+    doc = dbmod.DatabentoClient._check_disk_floor.__doc__
+    assert "in flight" in doc and "both pass" in doc

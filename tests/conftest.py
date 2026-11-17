@@ -1105,6 +1105,40 @@ def _a_test_leaves_the_root_logger_as_it_found_it():
         yield
 
 
+@pytest.fixture
+def real_disk_floor():
+    """Opt out of ``_the_databento_disk_floor_never_reads_this_hosts_disk``.
+
+    A test that is *about* the disk floor requests this fixture and then stubs
+    ``shutil.disk_usage`` itself, so the real reader runs against a stated disk.
+    Nothing else should ask for it.
+    """
+
+
+@pytest.fixture(autouse=True)
+def _the_databento_disk_floor_never_reads_this_hosts_disk(request, monkeypatch):
+    """No test's result depends on how full the machine running it is.
+
+    ``DatabentoClient.billable`` refuses a download that would leave under 15 GiB
+    free, and reads the free space from the host. Measured on 17 Nov 2026 with
+    the host reporting 2 GiB free: four tests that are about something else
+    (the CLI's exit code on a vendor error, the arming check) went red with
+    "refused ... under the 15.0 GiB floor". The same four would go red on any
+    laptop that is nearly full, or a small CI disk.
+
+    So the reader the floor uses, ``tbot.data.databento._free_bytes``, reports
+    plenty here. It is replaced by name, not ``shutil.disk_usage`` globally, so
+    nothing else that reads the disk is touched, and ``raising`` stays True: a
+    rename of the reader fails every test at setup instead of quietly guarding
+    nothing. Tests about the floor opt out with ``real_disk_floor``.
+    """
+    if "real_disk_floor" in request.fixturenames:
+        return
+    import tbot.data.databento as databento
+
+    monkeypatch.setattr(databento, "_free_bytes", lambda _path: 10**13)
+
+
 @pytest.fixture(autouse=True)
 def _no_test_spawns_pmset():
     """No test starts a ``pmset`` process, and none reads this machine's power.

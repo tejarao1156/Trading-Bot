@@ -50,19 +50,6 @@ def conn(tmp_path):
     c.close()
 
 
-@pytest.fixture(autouse=True)
-def _plenty_of_disk(monkeypatch):
-    """These tests are about the cache, not the disk floor.
-
-    Pinned so the result does not depend on how full the machine running the
-    suite happens to be. The floor has its own file.
-    """
-    from collections import namedtuple
-    usage = namedtuple("usage", "total used free")
-    monkeypatch.setattr("shutil.disk_usage",
-                        lambda _path: usage(10**13, 0, 10**13))
-
-
 class _Recorder:
     """Stands in for the network and remembers whether it was reached."""
 
@@ -219,15 +206,33 @@ def test_the_fingerprint_of_an_already_bought_query_changed():
     """The fingerprint names the file on disk and the row in the ledger.
 
     Change how it is computed and every query already bought is a miss: the
-    next run pays for all of it again. These values were computed from the code
-    as it stood before compression existed. The first is the shape of a
-    purchase on the ledger (a zone-less stamp, from before the zone check).
+    next run pays for all of it again. What each value is, exactly:
+
+    * ``432bc30f...`` is a real purchase's shape: the zone-less stamps the first
+      six ledger rows carry, from before ``timeseries_params`` required a zone.
+    * ``f9f6db5d...`` is a real purchase from after that fix, a ``+00:00`` row
+      (ledger row 8). The reviewer confirmed the prefix against the ledger. The
+      parameters below, and the full value, were found by reproducing that
+      prefix, not by reading the ledger: a different parameter set that shares
+      those eight digits is possible but not plausible.
+    * ``b2cd92e7...`` and ``0ed4209c...`` are not purchases. They are what the
+      code produced for two typical queries before compression existed, kept so
+      a change to the hash shows up on a bar pull and a quote pull as well.
     """
     old_style = {"dataset": "OPRA.PILLAR", "symbols": "TSLA.OPT",
                  "schema": "cbbo-1m", "start": "2026-09-16T13:30",
                  "end": "2026-09-16T20:00", "stype_in": "parent",
                  "encoding": "csv"}
     assert _fingerprint(ENDPOINT, old_style) == "432bc30f7e06065ca40a105a3aaefff3"
+
+    row_8 = {"dataset": "OPRA.PILLAR", "symbols": "TSLA.OPT",
+             "schema": "definition", "start": "2026-08-24T00:00:00+00:00",
+             "end": "2026-08-29T00:00:00+00:00", "stype_in": "parent",
+             "encoding": "csv"}
+    assert _fingerprint(ENDPOINT, row_8) == "f9f6db5d2a471e7f7affd6079c67ddf5"
+    assert timeseries_params("OPRA.PILLAR", "TSLA.OPT", "definition",
+                             "2026-08-24T00:00:00Z", "2026-08-29T00:00:00Z",
+                             stype_in="parent") == row_8
 
     quotes = timeseries_params("OPRA.PILLAR", "TSLA.OPT", "cbbo-1m",
                                "2026-09-16T13:30:00Z", "2026-09-16T20:00:00Z",

@@ -50,10 +50,13 @@ one is designed to be run from a CLI beside a live service.
 
 *Disk is a budget too.* The cache sits on the disk the bot writes its database
 and logs to. :meth:`DatabentoClient.billable` refuses a download that would leave
-less than :data:`DISK_FLOOR_BYTES` free, sized from the request's window and
-:data:`SESSION_DAY_BYTES`, and writes the refusal to the ledger as a ``REFUSED``
-row beside the ones the money ceiling writes. It runs after the free price check
-and before the reservation, so a refused download holds no budget.
+less than :data:`DISK_FLOOR_BYTES` free, sized from the request's window and a
+stated bytes-a-day figure for its schema (:data:`SCHEMA_BYTES_PER_DAY`; a schema
+with no figure is refused as "cannot size"), and writes the refusal to the ledger
+as a ``REFUSED`` row beside the ones the money ceiling writes. It runs after the
+free price check and before the reservation, so a refused download holds no
+budget. It does not account for requests in flight: two fetches started together
+can both pass.
 
 *A cached query is never bought again, in either stored form.* New downloads are
 kept as ``NAME.bin.gz`` (the vendor's bytes, compressed with the standard
@@ -108,7 +111,7 @@ log = logging.getLogger(__name__)
 __all__ = [
     "COMPRESSED_SUFFIX",
     "DISK_FLOOR_BYTES",
-    "SESSION_DAY_BYTES",
+    "SCHEMA_BYTES_PER_DAY",
     "BudgetExceeded",
     "CacheUnreadable",
     "DatabentoClient",
@@ -153,16 +156,46 @@ GiB, the larger reading of "15 GB", so a refusal errs on the safe side. The
 cache is on the same disk as the bot's database and logs.
 """
 
-SESSION_DAY_BYTES = 300_000_000
-"""Stated size of one day of one request, in bytes of plain CSV.
+SIZE_MARGIN = 1.25
+"""Applied to every measured bytes-a-day figure below. The same 1.25 the money
+reservation uses (:data:`DEFAULT_MARGIN`), kept as its own number so a change to
+the money margin does not silently change the disk estimate."""
 
-A full-chain ``cbbo-1m`` session measured about 225 MB (the three on disk are
-226 MB each). This is that figure with the reservation's own 1.25 margin,
-rounded up. It is measured for ``cbbo-1m`` only: every other schema is charged
-at the same figure, because an unmeasured size is not zero and this is the
-largest one known. It assumes no gain from compression, since no ratio has
-been measured on a real session.
+_LEDGER_BYTES_PER_DAY = {
+    "cbbo-1m": 376_600_000,
+    "definition": 4_900_000,
+    "ohlcv-1m": max(40_700_000 / 730, 110_800_000 / 2208),
+}
+"""Bytes of plain CSV a request received, per calendar day, as the ledger
+recorded them (``databento_spend.bytes_received``, read read-only by the
+reviewer on 17 Nov 2026). The largest seen for each schema:
+
+* ``cbbo-1m``: 44 single-day pulls, mean 232 MB, largest 376.6 MB.
+* ``definition``: mean 3.0 MB, largest 4.9 MB.
+* ``ohlcv-1m``: only two pulls, of 730 and 2,208 calendar days, 40.7 MB and
+  110.8 MB. Bytes a calendar day from each; the larger is kept. A calendar-day
+  average undercounts one trading day by about 7/5, which is kilobytes against a
+  15 GiB floor.
+
+These are what was measured on this account, on these symbols, in this period.
+They are not a property of the vendor.
 """
+
+SCHEMA_BYTES_PER_DAY = {schema: math.ceil(per_day * SIZE_MARGIN)
+                        for schema, per_day in _LEDGER_BYTES_PER_DAY.items()}
+"""Stated size of one calendar day of one request, by schema, in bytes.
+
+The ledger maxima above times :data:`SIZE_MARGIN`. A schema not in this table
+has no stated size, and a request for one is refused as "cannot size" rather
+than charged a figure borrowed from another schema: the first version of this
+guard charged every schema 300 MB a day, which called a 40.7 MB bar pull 219 GB
+and let 11 of 44 quote days through under-sized. The figures assume no gain from
+compression, since no ratio has been measured on a real session.
+"""
+
+DISK_REFUSAL_PREFIX = "refused for disk: "
+"""Starts the ``detail`` of every ledger row the disk floor writes, so the summary
+can count those apart from refusals at the money ceiling."""
 
 FREE_ENDPOINTS = frozenset({
     "metadata.list_datasets",
@@ -256,6 +289,7 @@ class SpendSummary:
     """Reservations that never settled. Counted as spent, never as zero."""
     requests: int
     refused: int
+    """Refusals at the money ceiling."""
     margin_realised: float | None
     """Charged over estimated, where a charge was *measured*.
 
@@ -264,6 +298,9 @@ class SpendSummary:
     ``settled / estimate`` with ``settled`` copied from ``estimate``, which
     printed "estimates ran 1.00x" as though that had been observed.
     """
+    refused_disk: int = 0
+    """Refusals by the disk floor. Not counted in :attr:`refused`: nothing here
+    says the ceiling was reached."""
 
     @property
     def spent_usd(self) -> float:
@@ -281,6 +318,8 @@ class SpendSummary:
             parts.append(f"${self.reserved_usd:.4f} unsettled (counted as spent)")
         if self.refused:
             parts.append(f"{self.refused} refused at the ceiling")
+        if self.refused_disk:
+            parts.append(f"{self.refused_disk} refused for disk")
         if self.margin_realised is not None:
             parts.append(f"estimates ran {self.margin_realised:.2f}x")
         return "; ".join(parts)
@@ -315,9 +354,9 @@ def summarise_spend(conn: sqlite3.Connection, budget_usd: float) -> SpendSummary
     Totals exactly what :func:`spent_usd` enforces. A summary that showed more
     headroom than the guard grants would be the guard lying to its operator.
     """
-    settled, reserved, requests, refused = 0.0, 0.0, 0, 0
-    for state, res, act in conn.execute(
-            "SELECT state, reserved_usd, settled_usd "
+    settled, reserved, requests, refused, refused_disk = 0.0, 0.0, 0, 0, 0
+    for state, res, act, detail in conn.execute(
+            "SELECT state, reserved_usd, settled_usd, detail "
             "FROM databento_spend").fetchall():
         if state == "SETTLED":
             settled += max(float(act or 0.0), float(res or 0.0))
@@ -326,10 +365,13 @@ def summarise_spend(conn: sqlite3.Connection, budget_usd: float) -> SpendSummary
             reserved += float(res or 0.0)
             requests += 1
         elif state == "REFUSED":
-            refused += 1
+            if str(detail or "").startswith(DISK_REFUSAL_PREFIX):
+                refused_disk += 1
+            else:
+                refused += 1
     return SpendSummary(
         budget_usd=float(budget_usd), settled_usd=settled, reserved_usd=reserved,
-        requests=requests, refused=refused,
+        requests=requests, refused=refused, refused_disk=refused_disk,
         # No charge is measured anywhere (see `billable`), so no ratio exists.
         margin_realised=None)
 
@@ -419,30 +461,43 @@ class DatabentoClient:
         Runs before the reservation, so a refused download holds no budget, and
         writes the reason to the ledger beside the ceiling's own refusals.
 
-        The size is the request's window in days times :data:`SESSION_DAY_BYTES`.
-        A window that cannot be read is refused, not assumed small: a guessed
-        size is an invented one. A client with no cache directory stores
+        The size is the request's window in calendar days times the stated bytes
+        a day for its schema (:data:`SCHEMA_BYTES_PER_DAY`). Two things are
+        refused as "cannot size", not guessed: a schema with no stated size and
+        a window that cannot be read. A client with no cache directory stores
         nothing, so there is nothing to protect; the CLI always sets one.
+
+        **No accounting for requests in flight.** The free space is read once,
+        here, and nothing reserves it. Two fetches started together each see the
+        same free space and can both pass. The floor is a guard against one
+        careless purchase, not a lock.
         """
         if self._cache is None:
             return
+        schema = params.get("schema")
+        per_day = SCHEMA_BYTES_PER_DAY.get(schema) if isinstance(schema, str) else None
         days = _window_days(params)
-        free = shutil.disk_usage(self._cache).free
-        if days is None:
+        if per_day is None:
+            reason = (f"cannot size this request: schema {schema!r} has no stated "
+                      f"size (stated for: {', '.join(sorted(SCHEMA_BYTES_PER_DAY))}), "
+                      f"so no estimate of the disk it needs exists")
+        elif days is None:
             reason = (f"cannot size this request: start={params.get('start')!r} "
                       f"and end={params.get('end')!r} are not a readable window, "
                       f"so no estimate of the disk it needs exists")
         else:
-            need = days * SESSION_DAY_BYTES
+            free = _free_bytes(self._cache)
+            need = math.ceil(days * per_day)
             left = free - need
             if left >= DISK_FLOOR_BYTES:
                 return
-            reason = (f"would leave {_gib(left)} free on the disk holding "
-                      f"{self._cache}, under the {_gib(DISK_FLOOR_BYTES)} floor "
-                      f"({_gib(free)} free now; {days} day(s) of data sized at "
-                      f"{_gib(need)}, with no gain from compression assumed)")
-        self._insert_refused(self._ledger_row(endpoint, params, estimate),
-                             f"refused for disk: {reason}")
+            reason = (f"would leave {_human(left)} free on the disk holding "
+                      f"{self._cache}, under the {_human(DISK_FLOOR_BYTES)} floor "
+                      f"({_human(free)} free now; {days} day(s) of {schema} sized "
+                      f"at {_human(need)}, with no gain from compression assumed)")
+        with write_lock():
+            self._insert_refused(self._ledger_row(endpoint, params, estimate),
+                                 f"{DISK_REFUSAL_PREFIX}{reason}")
         raise DiskFloorRefused(f"refusing {endpoint}: {reason}. Nothing was requested.")
 
     def _reserve(self, endpoint: str, params: Mapping[str, Any],
@@ -632,8 +687,20 @@ class DatabentoClient:
         tmp.replace(target)
 
 
-def _gib(nbytes: float) -> str:
-    return f"{nbytes / 1024**3:.1f} GiB"
+def _free_bytes(path: Path) -> int:
+    """Free space on the disk holding ``path``, as the floor reads it.
+
+    One function so the test suite can replace the floor's reader by name
+    (``tests/conftest.py``) and leave ``shutil.disk_usage`` alone.
+    """
+    return shutil.disk_usage(path).free
+
+
+def _human(nbytes: float) -> str:
+    """GiB from one up, MB below it, so a 50 MB estimate does not read "0.0 GiB"."""
+    if abs(nbytes) >= 1024**3:
+        return f"{nbytes / 1024**3:.1f} GiB"
+    return f"{nbytes / 1e6:.1f} MB"
 
 
 def _parse_stamp(value: Any) -> dt.datetime | None:

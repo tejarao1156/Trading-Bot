@@ -429,6 +429,18 @@ def _cache_files(root: Path) -> list[Path]:
     return [chosen[name] for name in sorted(chosen)]
 
 
+_COMPRESSED_SLICES: dict[str, tuple[int, int, CachedSlice]] = {}
+"""What :func:`discover` learned about each compressed file, in this process.
+
+Finding a compressed file's last row means decompressing all of it: about 2.7 s
+for a 225 MB session, so minutes over a cache of 49. Keyed by path and holding
+``(size, modification time in ns, slice)``: the entry is used only while the
+file's size and modification time are both unchanged, and a changed file
+replaces it. Only a good read is kept. Plain files are not kept here: their
+bounds cost two small reads.
+"""
+
+
 def discover(directory: Path | str | None = None) -> list[CachedSlice]:
     """Every readable cached slice in ``directory``, newest session first.
 
@@ -440,6 +452,9 @@ def discover(directory: Path | str | None = None) -> list[CachedSlice]:
     research run to die. The same goes for a compressed file that is cut short
     or damaged: it is left out and named in the log, never listed with the
     bounds of the part that could be read.
+
+    A compressed file read once is not read again in the same process while its
+    size and modification time stay the same (see ``_COMPRESSED_SLICES``).
     """
     root = Path(directory) if directory is not None else cache_dir()
     out: list[CachedSlice] = []
@@ -447,6 +462,11 @@ def discover(directory: Path | str | None = None) -> list[CachedSlice]:
         return out
     for path in _cache_files(root):
         try:
+            seen = path.stat()
+            kept = _COMPRESSED_SLICES.get(str(path))
+            if kept is not None and kept[:2] == (seen.st_size, seen.st_mtime_ns):
+                out.append(kept[2])
+                continue
             with open_cache_text(path) as fh:
                 header = fh.readline()
             schema = _classify(header)
@@ -458,13 +478,16 @@ def discover(directory: Path | str | None = None) -> list[CachedSlice]:
                 log.info("opra_cache: %s has no readable timestamps", path.name)
                 continue
             compressed = _is_gzip(path)
-            stored = path.stat().st_size
+            stored = seen.st_size
         except (OSError, EOFError, zlib.error) as exc:   # unreadable file, not a crash
             log.warning("opra_cache: %s unreadable: %s", path.name, exc)
             continue
-        out.append(CachedSlice(path=path, schema=schema, first_ts=bounds[0],
-                               last_ts=bounds[1], size_bytes=bounds[2],
-                               stored_bytes=stored, compressed=compressed))
+        found = CachedSlice(path=path, schema=schema, first_ts=bounds[0],
+                            last_ts=bounds[1], size_bytes=bounds[2],
+                            stored_bytes=stored, compressed=compressed)
+        if compressed:
+            _COMPRESSED_SLICES[str(path)] = (seen.st_size, seen.st_mtime_ns, found)
+        out.append(found)
     return sorted(out, key=lambda s: s.first_ts, reverse=True)
 
 

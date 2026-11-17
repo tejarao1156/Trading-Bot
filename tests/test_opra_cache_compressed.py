@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import datetime as dt
 import gzip
+import os
 import tracemalloc
 import zlib
 from pathlib import Path
@@ -347,3 +348,72 @@ def test_the_compressed_suffix_is_the_one_the_discovery_globs(tmp_path):
     compress_cache_file(plain)
     found, = discover(tmp_path)
     assert found.path.name == "q" + ".bin" + opra_cache.COMPRESSED_SUFFIX
+
+
+# ------------------------------------------------- discovery is not repeated
+def _watch_gzip_opens(monkeypatch) -> list[str]:
+    """Names of the compressed files opened from here on."""
+    opened: list[str] = []
+    real = gzip.open
+
+    def counting(path, *args, **kwargs):
+        opened.append(Path(path).name)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(gzip, "open", counting)
+    return opened
+
+
+def test_a_second_discover_decompressed_every_compressed_file_again(
+        tmp_path, monkeypatch):
+    """Finding the last row of a compressed file means reading all of it.
+
+    About 2.7 s for a 225 MB session, and ``discover`` runs on every replay, so
+    minutes over a cache of 49 sessions. A file whose path, size and
+    modification time are unchanged is not read twice in one process.
+    """
+    _gz(tmp_path, _session_text(), "a.bin.gz")
+    _gz(tmp_path, _session_text(50), "b.bin.gz")
+    first = discover(tmp_path)
+
+    opened = _watch_gzip_opens(monkeypatch)
+    second = discover(tmp_path)
+
+    assert opened == [], f"read again: {opened}"
+    assert second == first and len(first) == 2
+
+
+def test_a_changed_compressed_file_was_served_from_stale_bounds(tmp_path):
+    """The cache is keyed on the file as it is, not on its name."""
+    path = _gz(tmp_path, _session_text(100), "s.bin.gz")
+    before, = discover(tmp_path)
+    st = path.stat()
+
+    path.write_bytes(gzip.compress(_session_text(200).encode()))
+    # Put the old modification time back: only the size says the file changed.
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    after, = discover(tmp_path)
+
+    assert after.last_ts > before.last_ts
+    assert after.size_bytes > before.size_bytes
+    assert after.stored_bytes == path.stat().st_size
+
+
+def test_a_touched_compressed_file_was_served_from_stale_bounds(
+        tmp_path, monkeypatch):
+    """Same bytes, same size, newer modification time: read again.
+
+    Isolates the time from the size, so a key that dropped either would fail
+    one of these two tests.
+    """
+    path = _gz(tmp_path, _session_text(60), "s.bin.gz")
+    first = discover(tmp_path)
+    st = path.stat()
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+    assert path.stat().st_size == st.st_size
+
+    opened = _watch_gzip_opens(monkeypatch)
+    second = discover(tmp_path)
+
+    assert opened, "a file with a new modification time was served from the cache"
+    assert second == first
