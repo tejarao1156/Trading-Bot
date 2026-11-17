@@ -8,7 +8,8 @@ complete-run promotion row whose setting is exactly the proposal's key and value
 named after the mistake it prevents. Dismiss is never gated.
 
 The loop database here is built to the contract by ``tests/rule_loop_fixture.py``; the real
-writer (``ll/g8``) is not in this branch.
+writer is the nightly runner (``tbot.shadow_learning.rules.research.loop_db``), whose own tests
+hold its tables and columns (``tests/test_rule_loop_db.py``).
 """
 from __future__ import annotations
 

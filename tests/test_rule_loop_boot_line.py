@@ -3,9 +3,8 @@ boot, what it is set to and where that value came from (the pattern of
 ``tests/test_shadow_auto_promotion_boot_line.py``). Without the line a pin or a stale row
 changes what the bot does and nothing says so.
 
-The report lives in ``tbot.learning.rule_loop_boot``. ``app.py`` is another build group's file
-in this wave (CONTRACT-wave3 section 4), so the one call from ``app.build`` is added by the
-integrator; ``scripts/dead_symbols_baseline.txt`` says so beside the function.
+The report lives in ``tbot.learning.rule_loop_boot``. That ``app.build`` calls it is held by
+``tests/test_the_boot_never_reported_the_rule_loop_switches.py``.
 """
 from __future__ import annotations
 

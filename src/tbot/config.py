@@ -2351,9 +2351,9 @@ DEFAULTS: dict[str, Any] = {
     # CLAUDE.md section 5 (LEARNING-LOOP) and section 7 (the dashboard's write controls). Two
     # switches, each with its own pin and rollback row below.
     #
-    # `rule_loop_enabled`: the nightly loop (T3.4, `scripts/rule_loop.py nightly`, built in
-    # ll/g8) replays the registered rules and controls on the day's recorded data after the
-    # close and writes only its own files under the data directory. It places no order and
+    # `rule_loop_enabled`: the nightly loop (T3.4, `scripts/rule_loop.py nightly`) replays the
+    # registered rules and controls on the day's recorded data after the close and writes only
+    # its own files under the data directory. It places no order and
     # writes no setting. The operator chose "Accept all recommended" for the loop's plan on 17
     # Nov 2026 (about 00:24 ET: decisions P1-P3, P5-P12, P14-P15, P19-P23, among them P10, the
     # nightly runner). **Paper only, and enforced**: `RULE_LOOP_PINNED` holds a prod profile (or

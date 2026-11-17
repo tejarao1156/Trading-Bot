@@ -172,6 +172,7 @@ from tbot.learning.parameter_tuner import maybe_run_nightly as _maybe_run_tuner_
 from tbot.learning.precedent import PrecedentBook
 from tbot.learning.premarket import PremarketRecorder
 from tbot.learning.premarket import boot_line as premarket_boot_line
+from tbot.learning.rule_loop_boot import report_rule_loop_switches
 from tbot.learning.tier_promotion import STRATEGY_MODE_KEYS, promoted_strategies
 from tbot.llm.catalog import ModelCatalog
 from tbot.llm.client import OpenRouterClient
@@ -11447,6 +11448,9 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                      bar_stage_mode=bar_stage.mode)
     _report_manual_close(config, _built_in, _settings_rows, _merged_env)
     _report_shadow_auto_promotion(config, _built_in, _settings_rows, _merged_env)
+    # LEARNING-LOOP (17 Nov 2026): the nightly loop's and the Apply gate's switches, each with its
+    # value and its source. Never raises (it logs its own failure), like the reports around it.
+    report_rule_loop_switches(config, _built_in, _settings_rows, _merged_env)
     _report_tier_promotion(config, _built_in, _settings_rows, _merged_env)
     report_earnings_blackout(config, _built_in, _settings_rows, _merged_env)
     macd_exit_hook, macd_take_profit_hook = _macd_rsi_hooks(config, bar_stage, macd_runtime)

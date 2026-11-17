@@ -93,12 +93,12 @@ def test_the_degraded_session_carry_rule_was_left_out_of_the_entry():
 
 
 def test_the_carry_rule_paragraph_left_out_two_rules_and_named_the_wrong_home():
-    """Finding N2: the rules are built in `replay.py` (on base_tsla), and ll/g8's nightly only
-    runs them. Finding N3: two more rules of `replay.py` belong in the list, each checked against
+    """Finding N2: the rules are built in `replay.py` (on base_tsla), and the nightly only runs
+    them. Finding N3: two more rules of `replay.py` belong in the list, each checked against
     its docstring and `_end_of_session`."""
     carry = LOOP[LOOP.index("The degraded-session carry rule"):LOOP.index("The Apply gate (T3.6)")]
     assert ("These rules are built and labelled in `tbot.shadow_learning.rules.research.replay` "
-            "(on base_tsla); ll/g8's nightly runs them each evening.") in carry
+            "(on base_tsla); the nightly runs them each evening.") in carry
     assert ("A rule's session is judged only when every lot that rule holds has a bid no older "
             "than its band's measured 90th-percentile quote age; otherwise that rule's session is "
             "not judged, and one rule's unpriced lot never changes another rule's result.") in carry
@@ -106,7 +106,7 @@ def test_the_carry_rule_paragraph_left_out_two_rules_and_named_the_wrong_home():
             "ends is closed at the last two-sided bid no older than its freshness limit, stamped "
             "at the end of the recording, labelled `modelled`; with no such bid it stays open and "
             "that rule's session is not judged.") in carry
-    assert "built and labelled in ll/g8's nightly" not in carry
+    assert "ll/g8" not in carry
 
 
 def test_the_two_added_carry_rules_are_in_replay_py():
@@ -184,33 +184,38 @@ def test_a_choice_label_was_quoted_as_the_operators_words_when_he_did_not_write_
     assert "Accept all recommended" in config_source
 
 
-def test_the_entry_named_a_file_of_another_build_group_as_if_it_existed_here():
-    """`scripts/rule_loop.py nightly`, `scripts/rule_loop.py approve` and `docs/ops/README.md` are
-    built in ll/g8, and the `app.build` call of the boot report is wired in the integration merge.
-    Each mention says so, so the entry is never false on its own."""
-    for needle in ("`scripts/rule_loop.py nightly` (built in ll/g8)",
-                   "`docs/ops/README.md`, built in ll/g8",
-                   "`scripts/rule_loop.py approve <rule_id> --words \"...\"` (built in ll/g8)"):
+def test_the_entry_named_a_file_that_is_not_on_this_branch():
+    """Step 2 of the fix round: G8's `scripts/rule_loop.py nightly` and `approve`, its
+    `docs/ops/README.md` and the `app.build` boot call all exist now. The entry no longer carries
+    the "(built in ll/g8)" or "wired in the integration merge" qualifiers, and every path it names
+    is a file on this branch."""
+    for stale in ("ll/g8", "wired in the integration merge", "not on this branch yet",
+                  "integration merge"):
+        assert stale not in LOOP, f"{stale!r} is still in the LEARNING-LOOP entry"
+        assert stale not in DASHBOARD, f"{stale!r} is still in the section 7 entry"
+    for needle in ("`scripts/rule_loop.py nightly`", "`docs/ops/README.md`",
+                   "`scripts/rule_loop.py approve <rule_id> --words \"...\"`"):
         assert needle in LOOP, f"{needle!r} is missing from the entry"
-    start = LOOP.index("Boot line.")
-    boot = LOOP[start:LOOP.index("Rollback.", start)]
-    assert "called from `app.build`" not in boot
+    named = set(re.findall(r"`((?:src|tests|scripts|docs)/[A-Za-z0-9_./-]+\.[a-z]+)`",
+                           LOOP + " " + DASHBOARD))
+    assert len(named) >= 20, named
+    missing = sorted(path for path in named if not (ROOT / path).exists())
+    assert not missing, f"the entries name files that do not exist: {missing}"
+    script = (ROOT / "scripts" / "rule_loop.py").read_text()
+    assert "nightly" in script and "approve" in script
 
 
-def test_the_boot_line_paragraph_said_a_call_exists_that_is_not_on_this_branch():
-    """Finding N5: until the integration merge adds the `app.build` call, no switch says anything
-    at boot. The paragraph says "will say", names the function as built, and says the call is not
-    on this branch yet."""
+def test_the_boot_line_paragraph_described_a_call_that_does_not_exist():
+    """The `app.build` call exists and a test holds it
+    (`tests/test_the_boot_never_reported_the_rule_loop_switches.py`); the paragraph says so."""
     start = LOOP.index("Boot line.")
     boot = LOOP[start:LOOP.index("Rollback.", start)]
-    assert ("Once `app.build` calls it, each switch will say its value and its source (default, "
-            "settings row or environment) at every start, and say when a prod profile overruled "
-            "what was asked. The report function is built "
-            "(`tbot.learning.rule_loop_boot.report_rule_loop_switches`); the call from "
-            "`app.build`, beside `_report_shadow_auto_promotion`, is not on this branch yet and "
-            "is added in the integration merge (`app.py` is another build group's file).") in boot
-    assert "wired in the integration merge" not in boot
-    assert "Each switch says its value" not in boot
+    assert ("At every start each switch says its value and its source (default, settings row or "
+            "environment), and says when a prod profile overruled what was asked "
+            "(`tbot.learning.rule_loop_boot.report_rule_loop_switches`). `app.build` calls it "
+            "beside `_report_shadow_auto_promotion`, and the boot log carries one line for each "
+            "switch.") in boot
+    assert "not on this branch" not in boot and "will say" not in boot
 
 
 def test_the_entry_tests_list_left_out_the_two_new_test_files():
@@ -218,7 +223,8 @@ def test_the_entry_tests_list_left_out_the_two_new_test_files():
     tests_list = LOOP[LOOP.index("Tests: "):]
     for name in ("tests/test_the_gate_was_said_to_open_once_a_rule_passed_while_no_rule_can_carry"
                  "_an_apply_key.py", "tests/test_learning_loop_claude_md_entry.py",
-                 "tests/test_long_term_apply_gate.py", "tests/test_config_sync_set_notice.py"):
+                 "tests/test_long_term_apply_gate.py", "tests/test_config_sync_set_notice.py",
+                 "tests/test_the_boot_never_reported_the_rule_loop_switches.py"):
         assert name in tests_list, name
     assert "`tests/test_long_term_council_proposal_endpoints.py` (3 tests changed, 2 added)" in (
         tests_list)

@@ -15,9 +15,8 @@ key names come from ``tbot.config.RULE_LOOP_SWITCHES``; this file does not spell
 time.
 
 WRITER / CYCLE: none; it writes a log line. READER / VISIBLE: the operator, in the boot log, once
-per start. CALLER: ``app.build`` calls it beside ``_report_shadow_auto_promotion``. ``app.py`` is
-another build group's file in wave 3 (CONTRACT-wave3 section 4), so that one call is added by the
-integrator when the groups merge; the line in ``scripts/dead_symbols_baseline.txt`` names it.
+per start. CALLER: ``app.build`` calls it beside ``_report_shadow_auto_promotion``
+(``tests/test_the_boot_never_reported_the_rule_loop_switches.py`` fails the build if it does not).
 """
 from __future__ import annotations
 

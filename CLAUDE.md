@@ -1295,13 +1295,12 @@ request conflicts with one, say so before building.
   below). The plan holds his 16 Nov request only as a summary, so it is not quoted here.
 
   **What the loop is (T3.1 to T3.4).** Each evening after the close, `scripts/rule_loop.py
-  nightly` (built in ll/g8) replays every registered rule and control on that session's recorded
-  book and bars. A rule is a file that the operator, Claude or a model drafts. The loop writes
+  nightly` replays every registered rule and control on that session's recorded book and bars. A rule is a file that the operator, Claude or a model drafts. The loop writes
   only under the data directory, in its own files: its database (`<data_dir>/rule_loop.sqlite3`),
   its report files and the `retired` lines of the rule registry. It places no order, writes no
   setting and writes nothing in the live ledger (it reads the ledger only through a backup
-  copy). It runs in its own process, started by its own LaunchAgent (`docs/ops/README.md`, built
-  in ll/g8); it is not part of the trading cycle. A virtual trade needs a real recorded ask and
+  copy). It runs in its own process, started by its own LaunchAgent (`docs/ops/README.md`); it
+  is not part of the trading cycle. A virtual trade needs a real recorded ask and
   bid from that session's own tier, and tiers are never pooled. Every result is shadow evidence
   of kind S: an opinion, not a measurement of profit. Section 3 stands: no number a model emits
   is a measurement.
@@ -1322,7 +1321,7 @@ request conflicts with one, say so before building.
   from the recorded spot of its expiry day, also labelled `modelled`. A stale bid is never used as
   a fill. The report shows the share of net that came from carried, modelled and stale prices.
   These rules are built and labelled in `tbot.shadow_learning.rules.research.replay` (on
-  base_tsla); ll/g8's nightly runs them each evening. They are NOT decided. Review finding
+  base_tsla); the nightly runs them each evening. They are NOT decided. Review finding
   R3b-S12 asks for a dated operator decision on the carry rule, with its own entry in this file
   (open as decision P28). He was never asked about it on its own: his 00:24 ET answer ("Accept
   all recommended") came before round 3 returned R3b-S12, and his 00:40 ET P25 answer was about
@@ -1345,8 +1344,8 @@ request conflicts with one, say so before building.
   P27, open). A test fails if the two lists ever meet, so this text must then be read again
   (`tests/test_the_gate_was_said_to_open_once_a_rule_passed_while_no_rule_can_carry_an_apply_key.py`).
   A rule passes S6 and has a `paper_setting`: the loop writes one `promotion` row. Only the
-  operator's own command, `scripts/rule_loop.py approve <rule_id> --words "..."` (built in
-  ll/g8), sets `approved` to 1, and it stores his words. No agent runs it. The gate allows Apply
+  operator's own command, `scripts/rule_loop.py approve <rule_id> --words "..."`, sets
+  `approved` to 1, and it stores his words. No agent runs it. The gate allows Apply
   only when `meta.schema_version` is '1', a `promotion` row has `approved = 1`, its
   `paper_setting_key` is the proposal's key, its `paper_setting_value_json` equals the
   proposal's value, and the `run` row it names has `status = 'complete'` (plan tasks T3.2 and
@@ -1373,12 +1372,10 @@ request conflicts with one, say so before building.
   (`_resolve_long_term_proposal` checks the profile itself). Neither switch has a `BOUNDS`
   entry: a bool is type-checked against `DEFAULTS`.
 
-  **Boot line.** Once `app.build` calls it, each switch will say its value and its source
-  (default, settings row or environment) at every start, and say when a prod profile overruled
-  what was asked. The report function is built
-  (`tbot.learning.rule_loop_boot.report_rule_loop_switches`); the call from `app.build`, beside
-  `_report_shadow_auto_promotion`, is not on this branch yet and is added in the integration
-  merge (`app.py` is another build group's file).
+  **Boot line.** At every start each switch says its value and its source (default, settings
+  row or environment), and says when a prod profile overruled what was asked
+  (`tbot.learning.rule_loop_boot.report_rule_loop_switches`). `app.build` calls it beside
+  `_report_shadow_auto_promotion`, and the boot log carries one line for each switch.
 
   **Rollback.** No deploy. Two rows to **set**, not clear: `rule_loop_enabled` false (the next
   evening's run does nothing) and `rule_promotion_gate_enabled` false (Apply is as before), or
@@ -1388,9 +1385,8 @@ request conflicts with one, say so before building.
 
   **Deployment order.** Both keys are new, so no old settings row can outrank them and nothing
   needs clearing by name. Merge after the close, then restart. The operator installs the nightly
-  LaunchAgent himself (P10, `docs/ops/README.md`, built in ll/g8); until he does, the loop does
-  not run. After the restart, Apply refuses every `long_term` proposal (the boot line says so
-  once it is wired).
+  LaunchAgent himself (P10, `docs/ops/README.md`); until he does, the loop does not run. After
+  the restart, Apply refuses every `long_term` proposal, and the boot line says so.
 
   **Not claimed.** Any edge. The loop cannot create one. That Apply will ever apply anything:
   with today's code it refuses every `long_term` proposal (see above). The plan also puts the
@@ -1406,14 +1402,15 @@ request conflicts with one, say so before building.
   (new), `src/tbot/config.py` (`rule_loop_enabled`, `rule_promotion_gate_enabled`,
   `RULE_LOOP_PINNED`, `RULE_LOOP_ROLLBACK`, `RULE_PROMOTION_GATE_PINNED`,
   `RULE_PROMOTION_GATE_ROLLBACK`, `RULE_LOOP_SWITCHES`), `src/tbot/storage/config_sync.py` (the
-  `--set` note), `scripts/dead_symbols_baseline.txt`. Tests: `tests/test_long_term_apply_gate.py`,
+  `--set` note), `src/tbot/app.py` (the one boot call in `build`). Tests:
+  `tests/test_long_term_apply_gate.py`,
   `tests/test_the_gate_was_said_to_open_once_a_rule_passed_while_no_rule_can_carry_an_apply_key.py`,
   `tests/test_learning_loop_claude_md_entry.py`, `tests/rule_loop_fixture.py`,
   `tests/test_rule_loop_config.py`, `tests/test_rule_loop_boot_line.py`,
+  `tests/test_the_boot_never_reported_the_rule_loop_switches.py`,
   `tests/test_config_sync_set_notice.py`; changed: `tests/test_long_term_proposal_resolution.py`
   (4 tests changed), `tests/test_long_term_council_proposal_endpoints.py` (3 tests changed, 2
-  added), `tests/test_config.py` (`rule_loop_enabled` listed as pending until the nightly reads
-  it).
+  added).
 
   **Correction, 17 Nov 2026 (RUN-NOW-DAY-FIX), paper account only.** The validation
   board found three defects in the two entries above. All three are fixed:
