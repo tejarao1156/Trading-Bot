@@ -419,6 +419,52 @@ def test_an_open_lot_with_no_fresh_bid_was_valued_in_a_judged_session(tmp_path):
     assert any("no bid fresh enough" in r for r in result.degraded_reasons)
 
 
+def test_a_lot_the_snapshot_did_not_list_was_sold_on_the_recorders_gap(tmp_path):
+    # the lot's contract is missing from the book for minutes 40-52, then back; the ladder's
+    # UNPRICEABLE exit must not sell it on the gap
+    world = World(tmp_path)
+    world.path(D2, rising_open() + [rising_open()[-1]] * 330)
+    far = dt.date(2026, 12, 18)
+    for m in EVERY:
+        at = _open(D2) + dt.timedelta(minutes=m, seconds=2)
+        rows = chain(at, price_scale=_ramp(70, 78, 1.25)(m))
+        if 40 <= m <= 52:
+            rows = [q for q in rows if not (q.expiry == far and q.right == "C"
+                                            and q.strike in (395.0, 400.0))]
+        world.quotes += rows
+    world.write()
+    plan = _plan("long_term@one_a_day")
+    rs = replay.replay_session(world.freeze(D2), [plan], replay.CarryState()).rules[
+        replay.rule_key(plan)]
+    assert [lot["exit_reason"] for lot in rs.lots_closed] == ["long_term_target"]
+    assert rs.unfilled.get("lot not priced in this snapshot (no decision, not sold)", 0) > 0
+
+
+def test_a_decided_exit_was_filled_after_the_gap_that_withdrew_it(tmp_path):
+    # the target is reached at minute 46 and decided there; the contract then vanishes from the
+    # book for two observations and comes back 12 percent lower. The decision was withdrawn by
+    # the gap (the ladder's own rule for an exit it could not fill), so the lot is not sold at
+    # the lower bid: the target is gone and the stop is not near.
+    world = World(tmp_path)
+    world.path(D2, rising_open() + [rising_open()[-1]] * 330)
+    far = dt.date(2026, 12, 18)
+
+    def scale(m):
+        return 1.0 if m < 46 else (1.20 if m < 55 else 1.05)
+
+    for m in EVERY:
+        at = _open(D2) + dt.timedelta(minutes=m, seconds=2)
+        rows = chain(at, price_scale=scale(m))
+        if 49 <= m <= 54:
+            rows = [q for q in rows if not (q.expiry == far and q.right == "C")]
+        world.quotes += rows
+    world.write()
+    plan = _plan("long_term@one_a_day")
+    rs = replay.replay_session(world.freeze(D2), [plan], replay.CarryState()).rules[
+        replay.rule_key(plan)]
+    assert rs.lots_closed == [] and len(rs.lots_open_at_end) == 1
+
+
 # ----------------------------------------------------------- out of band and expiry (R3b-S12)
 def test_a_lot_gone_from_the_book_for_three_sessions_was_closed_at_its_last_bid(tmp_path):
     world = World(tmp_path)

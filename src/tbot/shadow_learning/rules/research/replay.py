@@ -747,6 +747,18 @@ def _manage_lot(run: _Run, lot: Lot, row, view: interpret.View, trail: SpotTrail
     rules = interpret.exit_rules_for_plan(plan, now, lot_strategy=strategy,
                                           ask=None if row is None else row.ask)
     ladder = run.ladders.get(lot.lot_no)
+    if row is None or not row.two_sided or row.bid is None:
+        # This snapshot does not price the lot: the contract is not listed in it, or it has no
+        # two-sided market. The recorded book is a band of the chain and a held contract can be
+        # missing from one snapshot, so an absent row is UNKNOWN, not "no market" (CLAUDE.md
+        # section 2). The ladder's UNPRICEABLE exit (no mark: sell) would then sell a lot on the
+        # recorder's gap and book a loss the strategy never chose; so no decision is taken on
+        # this observation, and a decided exit is withdrawn exactly as the ladder withdraws one
+        # it cannot fill. The session's freshness test still sees that the lot went unpriced.
+        if ladder is not None:
+            ladder.pending = None
+        run.unfilled["lot not priced in this snapshot (no decision, not sold)"] += 1
+        return
     if ladder is None:
         ctx = _LotCtx()
         run.ctxs[lot.lot_no] = ctx

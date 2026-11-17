@@ -300,7 +300,8 @@ def _replay(out: TextIO, args: argparse.Namespace, env: Mapping[str, str] | None
     for key, rs in sorted(result.rules.items()):
         net = "not judged" if rs.session_net is None else f"{rs.session_net:+.2f}"
         _say(out, f"{key}: lots opened {len(rs.lots_opened)}, closed {len(rs.lots_closed)}, "
-                  f"open {len(rs.lots_open_at_end)}, session net {net}")
+                  f"open {len(rs.lots_open_at_end)}, not counted {len(rs.lots_not_counted)}, "
+                  f"session net {net}")
         if rs.reason_for_no_trade:
             _say(out, f"  no trade: {rs.reason_for_no_trade}")
         for label in rs.not_as_live:

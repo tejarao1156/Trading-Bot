@@ -113,6 +113,11 @@ _COMMON_GATES = (
     _g("R17 earnings blackout", "approximated",
        f"applied only from {R17_APPLIED_FROM} (the live calendar cannot answer before it); "
        "every earlier session says 'R17 not applied'"),
+    _g("UNPRICEABLE exit (no mark: sell)", "approximated",
+       "a held contract the snapshot does not list, or lists with no two-sided market, takes no "
+       "decision at that observation and a decided exit is withdrawn: the recorded book is a band "
+       "of the chain, so an absent row is unknown, and the ladder's sell-blind exit would book a "
+       "loss on the recorder's gap"),
     _g("capability ceiling", "dropped", "the replay runs at full capability, one contract a lot"),
     _g("kill switch", "dropped", "the day's realised-loss halt is not replayed"),
     _g("drawdown gate", "dropped", "not replayed"),
