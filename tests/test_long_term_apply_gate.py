@@ -378,10 +378,100 @@ def test_the_loop_database_was_opened_inside_the_write_lock(ledger, loop_dir, mo
     assert state["opened_while_held"] == [False]
 
 
-def test_the_gate_source_names_the_read_only_open(ledger):
-    """The read-only open is a property of the source, not only of one run."""
-    text = (SRC / "learning" / "rule_loop_door.py").read_text()
-    assert "mode=ro" in text and "query_only" in text and "timeout=0.5" in text
+def test_the_gate_read_the_loop_database_without_query_only(ledger, loop_dir, monkeypatch):
+    """Finding F5: the old source-text test found `query_only` in the door's docstring, so
+    removing `PRAGMA query_only=ON` survived it. This one asks the connection itself: the pragma
+    is read back on the very connection the gate answers from."""
+    from tbot.learning import rule_loop_door
+
+    make_loop_db(loop_dir)
+    _propose(ledger)
+    seen = []
+    real = rule_loop_door._answer
+
+    def spy(conn, key, value):
+        seen.append(conn.execute("PRAGMA query_only").fetchone()[0])
+        return real(conn, key, value)
+
+    monkeypatch.setattr(rule_loop_door, "_answer", spy)
+    out = _apply(ledger, _config(loop_dir), _Recorder())
+    assert isinstance(out, ltpr.Resolved), out
+    assert seen == [1], seen
+
+
+def test_the_door_source_sets_query_only_in_code_and_not_only_in_its_docstring():
+    tree = ast.parse((SRC / "learning" / "rule_loop_door.py").read_text())
+    constants = {n.value for n in ast.walk(tree)
+                 if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+    assert "PRAGMA query_only=ON" in constants
+
+
+# ------------------------------------------------ what the door does with a hostile value
+def test_a_deeply_nested_value_in_the_loop_row_raised_out_of_the_gate(ledger, loop_dir):
+    """Finding F7: `json.loads` raises `RecursionError` on a deeply nested array, and the door
+    caught only `TypeError` and `ValueError`, so the error left the gate and the route."""
+    make_loop_db(loop_dir, value_json="[" * 200_000 + "]" * 200_000)
+    _propose(ledger)
+    rec = _Recorder()
+    out = _apply(ledger, _config(loop_dir), rec)
+    _assert_refused_and_untouched(ledger, out, rec, "approved")
+
+
+class _MetaFails:
+    """A connection that answers the pragma and fails the first read, as a file with a hot
+    journal does (SQLite cannot open the journal read-only and says so on the first query)."""
+
+    def __init__(self, real, message):
+        self._real, self._message = real, message
+
+    def execute(self, sql, *args):
+        if "FROM meta" in sql:
+            raise sqlite3.OperationalError(self._message)
+        return self._real.execute(sql, *args)
+
+    def close(self):
+        self._real.close()
+
+
+@pytest.mark.parametrize("message", ["unable to open database file", "disk I/O error",
+                                     "attempt to write a readonly database"])
+def test_a_hot_journal_read_as_not_a_loop_database(ledger, loop_dir, monkeypatch, message):
+    """Finding F8: only `no such table: meta` means "not a loop database". Any other
+    OperationalError means the file could not be read, and says so."""
+    from tbot.learning import rule_loop_door
+
+    make_loop_db(loop_dir)
+    _propose(ledger)
+    real = sqlite3.connect
+    monkeypatch.setattr(
+        rule_loop_door.sqlite3, "connect",
+        lambda database, *a, **k: _MetaFails(real(database, *a, **k), message)
+        if DB_NAME in str(database) else real(database, *a, **k))
+    rec = _Recorder()
+    out = _apply(ledger, _config(loop_dir), rec)
+    _assert_refused_and_untouched(ledger, out, rec, "could not be read", message)
+    assert "not a rule loop database" not in out.reason
+
+
+def test_a_missing_meta_table_is_still_said_to_be_no_loop_database(ledger, loop_dir):
+    other = sqlite3.connect(loop_dir / DB_NAME)
+    other.execute("CREATE TABLE something_else (a INTEGER)")
+    other.commit()
+    other.close()
+    _propose(ledger)
+    rec = _Recorder()
+    out = _apply(ledger, _config(loop_dir), rec)
+    _assert_refused_and_untouched(ledger, out, rec, "not a rule loop database", "no meta table")
+
+
+def test_the_door_docstring_said_it_never_creates_a_file_that_a_wal_file_may_get():
+    """Finding F9: `mode=ro` never creates the database file itself. On a write-ahead-log file
+    SQLite may create the -shm and -wal files beside it. The docstring says both."""
+    from tbot.learning import rule_loop_door
+
+    flat = " ".join(rule_loop_door.__doc__.split())
+    assert "never creates the database file" in flat
+    assert "-shm" in flat and "-wal" in flat
 
 
 # ----------------------------------------------------- where the gate sits in the order

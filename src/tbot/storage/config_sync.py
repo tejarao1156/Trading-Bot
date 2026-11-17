@@ -823,9 +823,12 @@ def _promotion_notes(new: Mapping[str, Any], config: Mapping[str, Any]) -> list[
     is the operator's own hand-typed route and has never checked the loop; the note says so, and
     why the loop does not approve this row, instead of leaving the difference unsaid. It is a
     courtesy and never a refusal. It reads the loop database through
-    :func:`tbot.learning.rule_loop_door.check_approved_promotion` (read-only; never creates or
-    writes the file). Printed by the command line only: :func:`apply_tuned_row` runs inside the
-    bot and never builds notes.
+    :func:`tbot.learning.rule_loop_door.check_approved_promotion` (read-only; never creates the
+    database file or writes it; on a write-ahead-log file SQLite may create ``-shm`` and
+    ``-wal`` beside it). A file that is locked, cannot be read or has a schema this tool does not
+    read is "could not confirm an approved promotion", not "holds no approved promotion": the
+    first says the tool does not know (review finding F11). Printed by the command line only:
+    :func:`apply_tuned_row` runs inside the bot and never builds notes.
     """
     notes: list[str] = []
     data_dir = config.get("data_dir")
@@ -835,11 +838,13 @@ def _promotion_notes(new: Mapping[str, Any], config: Mapping[str, Any]) -> list[
         check = check_approved_promotion(data_dir, key, new[key])
         if check.ok:
             continue
+        verdict = ("could not confirm an approved promotion" if check.unreadable
+                   else "holds no approved promotion")
         notes.append(
-            f"  note: {key} is a strategy setting and is being set by hand: the rule loop holds "
-            f"no approved promotion for {_show(new[key])} ({check.reason}). The dashboard's "
-            f"Apply refuses such a change; this command does not check the loop. A hand change "
-            f"is allowed, and it is not a promotion by the loop.")
+            f"  note: {key} is a strategy setting and is being set by hand: the rule loop "
+            f"{verdict} for {_show(new[key])} ({check.reason}). The dashboard's Apply refuses "
+            f"such a change; this command does not check the loop. A hand change is allowed, "
+            f"and it is not a promotion by the loop.")
     return notes
 
 
@@ -890,7 +895,12 @@ def _notes(new: Mapping[str, Any], standing: Mapping[str, Any]) -> list[str]:
         notes.append(f"  note: {key}: this environment sets {_ENV_NAME_OF[key]}. A host that sets "
                      f"it uses the variable and ignores this row.")
     notes += _order_notes(new, standing, config, pinned)
-    notes += _promotion_notes(new, config)
+    try:
+        notes += _promotion_notes(new, config)
+    except Exception:
+        # A note never stops a write (review finding F7): say the check was not made.
+        notes.append("  note: could not read the rule loop's database, so whether it approves "
+                     "these rows was not checked. This never stops a write.")
     return notes
 
 

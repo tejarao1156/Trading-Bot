@@ -8,8 +8,9 @@ has a ``paper_setting`` gets one ``promotion`` row. Only the operator's own comm
 one question: **does the loop hold an approved promotion for exactly this setting?** Apply
 (``tbot.learning.long_term_proposal_resolution.resolve_proposal``) refuses without a yes.
 
-**What it never does.** It never writes, never creates the file, never waits long, and never
-guesses. A file that is missing, locked, unreadable, of another schema version, or without an
+**What it never does.** It never writes, never creates the database file, never waits long, and
+never guesses. (On a file in write-ahead-log mode, SQLite may create the ``-shm`` and ``-wal``
+files beside it when it reads; the loop's own file uses the default journal, so it does not.) A file that is missing, locked, unreadable, of another schema version, or without an
 approved row for the exact key and value is a refusal with its reason, never a pass and never a
 quiet default. The door imports the standard library only: nothing from the rules package, the
 settings writer or the order path, so it cannot reach any of them.
@@ -48,14 +49,20 @@ serves Apply must never sit behind the nightly writer."""
 
 @dataclass(frozen=True, slots=True)
 class PromotionCheck:
-    """The answer: ``ok`` and the sentence that says why. ``reason`` is non-empty both ways."""
+    """The answer: ``ok`` and the sentence that says why. ``reason`` is non-empty both ways.
+
+    ``unreadable`` is true when the door could not tell: the file is locked, cannot be read, or
+    has a schema version it does not read. That is not the answer "no approved promotion exists",
+    and a reader that words the two alike says something it does not know (review finding F11).
+    """
 
     ok: bool
     reason: str
+    unreadable: bool = False
 
 
-def _refuse(why: str) -> PromotionCheck:
-    return PromotionCheck(False, why)
+def _refuse(why: str, *, unreadable: bool = False) -> PromotionCheck:
+    return PromotionCheck(False, why, unreadable)
 
 
 def _same_value(stored: Any, asked: Any) -> bool:
@@ -104,38 +111,42 @@ def check_approved_promotion(data_dir: str | Path | None, key: str, value: Any) 
         conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True,
                                timeout=CONNECT_TIMEOUT_S)
     except (sqlite3.Error, OSError, ValueError) as exc:
-        return _refuse(_unreadable(exc))
+        return _unreadable(exc)
     try:
         conn.execute("PRAGMA query_only=ON")
         return _answer(conn, key, value)
     except sqlite3.Error as exc:
-        return _refuse(_unreadable(exc))
+        return _unreadable(exc)
     finally:
         conn.close()
 
 
-def _unreadable(exc: BaseException) -> str:
-    """One sentence for a file that could not be read. Locked is said by name: it is the one
-    case where trying again later may work."""
+def _unreadable(exc: BaseException) -> PromotionCheck:
+    """The answer for a file that could not be read. Locked is said by name: it is the one case
+    where trying again later may work."""
     text = str(exc).strip() or type(exc).__name__
     if "locked" in text.lower() or "busy" in text.lower():
-        return (f"the rule loop's database is locked ({text}): the nightly run may be writing "
-                f"it. Try again in a few minutes")
-    return f"the rule loop's database could not be read ({type(exc).__name__}: {text})"
+        return _refuse(f"the rule loop's database is locked ({text}): the nightly run may be "
+                       f"writing it. Try again in a few minutes", unreadable=True)
+    return _refuse(f"the rule loop's database could not be read ({type(exc).__name__}: {text})",
+                   unreadable=True)
 
 
 def _answer(conn: sqlite3.Connection, key: str, value: Any) -> PromotionCheck:
     try:
         meta = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
     except sqlite3.OperationalError as exc:
-        if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+        # Only "no such table" says the file is not a loop database. Anything else (a locked
+        # file, a hot journal that cannot be opened read-only, an I/O error) means the file
+        # could not be read, and the caller words it that way (review finding F8).
+        if "no such table" not in str(exc).lower():
             raise
         return _refuse("the file is not a rule loop database: it has no meta table "
                        f"({exc}), so its schema version cannot be read")
     if meta is None or meta[0] != SCHEMA_VERSION:
         found = "no schema_version row" if meta is None else f"schema_version {meta[0]!r}"
         return _refuse(f"the rule loop's database has {found}; this gate reads only schema "
-                       f"version {SCHEMA_VERSION!r}")
+                       f"version {SCHEMA_VERSION!r}", unreadable=True)
 
     rows = conn.execute(
         "SELECT rule_id, version, paper_setting_value_json, approved, run_id FROM promotion "
@@ -153,7 +164,8 @@ def _answer(conn: sqlite3.Connection, key: str, value: Any) -> PromotionCheck:
     for rule_id, version, value_json, _approved, run_id in approved:
         try:
             stored = json.loads(value_json)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
+            # `RecursionError`: a deeply nested array overruns the parser's stack (finding F7).
             other_values.append(f"{rule_id} v{version}: unreadable value")
             continue
         if not _same_value(stored, value):

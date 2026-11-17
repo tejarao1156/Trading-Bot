@@ -48,9 +48,15 @@ def test_the_loop_entry_was_missing_a_part_the_file_demands():
         assert needle in LOOP, f"{needle!r} is missing from the LEARNING-LOOP entry"
 
 
-def test_the_effect_of_the_gate_was_not_said_in_plain_words():
-    assert ("Apply refuses every `long_term` proposal until a loop rule passes all tests "
-            "(2027 at the earliest)") in LOOP
+def test_the_gate_effect_was_quoted_as_the_plans_p5_and_then_corrected():
+    """P5 is quoted as the plan states it (the plan holds it word for word, bold marks aside),
+    and the correction of finding F1 follows it. The full caveat is held by
+    `tests/test_the_gate_was_said_to_open_once_a_rule_passed_while_no_rule_can_carry_an_apply_key.py`."""
+    p5 = ("Apply gate: Apply refuses every `long_term` proposal until a loop rule passes all "
+          "tests (2027 at the earliest)")
+    assert p5 in LOOP
+    assert p5 in _flat(PLAN).replace("**", "")
+    assert LOOP.index(p5) < LOOP.index("With today's code this never happens.")
 
 
 def test_an_operator_quotation_was_a_paraphrase():
@@ -79,10 +85,60 @@ def test_an_operator_quotation_was_a_paraphrase():
 
 def test_the_degraded_session_carry_rule_was_left_out_of_the_entry():
     carry = LOOP[LOOP.index("The degraded-session carry rule"):LOOP.index("The Apply gate (T3.6)")]
-    for needle in ("no P&L is dropped", "carried into the next judged session's net",
+    for needle in ("NOT decided", "R3b-S12", "no P&L is dropped",
+                   "carried into the next judged session's net",
                    "closes in a degraded session", "opened in a degraded session",
-                   "not counted", "P6", "Accept all recommended"):
+                   "not counted", "modelled", "intrinsic value", "zero when out of the money"):
         assert needle in carry, f"{needle!r} is missing from the carry-rule paragraph"
+
+
+def test_the_carry_rule_was_said_to_be_decided_when_he_was_never_asked():
+    """He agreed the judging design as a whole (P6) before round 3 returned R3b-S12, which asks
+    for a dated decision of its own about this rule. His 00:40 ET P25 answer was the trial run.
+    The entry must say built and labelled, NOT decided, and must not call the rule an exception
+    to section 5 until he decides."""
+    assert "built and labelled, NOT decided" in LOOP
+    assert "decision P28" in LOOP
+    assert ("Until he decides, this is not an exception to \"Periods when the system was "
+            "degraded are excluded\"") in LOOP
+    assert "he agreed under P6" not in LOOP
+    assert "This is a stated exception" not in LOOP
+    assert "He agreed the design as a whole" not in LOOP
+
+
+def test_the_entry_called_a_score_the_files_own_bar():
+    assert "not the repository's 70% kind-P bar (plan section 6)" in LOOP
+    assert "not this file's 70% kind-P bar" not in LOOP
+
+
+def test_the_entry_said_the_gate_imports_nothing_when_it_reaches_the_engine_through_a_helper():
+    assert ("It imports nothing of the rules package, `config_sync` or the order path directly"
+            in LOOP)
+    assert "through `parameter_tuner`" in LOOP
+
+
+def test_a_choice_label_was_quoted_as_the_operators_words_when_he_did_not_write_it():
+    """He chose the option labelled "Accept all recommended". The phrase "as recommended" in
+    quote marks was never his label (finding F12)."""
+    assert '"as recommended"' not in LOOP
+    assert '"as recommended"' not in DASHBOARD
+    config_source = (ROOT / "src" / "tbot" / "config.py").read_text()
+    assert 'plan "as recommended"' not in config_source
+    assert "Accept all recommended" in config_source
+
+
+def test_the_entry_named_a_file_of_another_build_group_as_if_it_existed_here():
+    """`scripts/rule_loop.py nightly`, `scripts/rule_loop.py approve` and `docs/ops/README.md` are
+    built in ll/g8, and the `app.build` call of the boot report is wired in the integration merge.
+    Each mention says so, so the entry is never false on its own."""
+    for needle in ("`scripts/rule_loop.py nightly` (built in ll/g8)",
+                   "`docs/ops/README.md`, built in ll/g8",
+                   "`scripts/rule_loop.py approve <rule_id> --words \"...\"` (built in ll/g8)",
+                   "wired in the integration merge"):
+        assert needle in LOOP, f"{needle!r} is missing from the entry"
+    start = LOOP.index("Boot line.")
+    boot = LOOP[start:LOOP.index("Rollback.", start)]
+    assert "called from `app.build`" not in boot
 
 
 def test_the_gate_said_dismiss_was_gated():

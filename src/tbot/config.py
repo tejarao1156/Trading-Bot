@@ -2351,19 +2351,21 @@ DEFAULTS: dict[str, Any] = {
     # CLAUDE.md section 5 (LEARNING-LOOP) and section 7 (the dashboard's write controls). Two
     # switches, each with its own pin and rollback row below.
     #
-    # `rule_loop_enabled`: the nightly loop (T3.4, `scripts/rule_loop.py nightly`) replays the
-    # registered rules and controls on the day's recorded data after the close and writes only
-    # its own files under the data directory. It places no order and writes no setting. The operator
-    # accepted the loop's plan "as recommended" on 17 Nov 2026 (about 00:24 ET: decisions
-    # P1-P3, P5-P12, P14-P15, P19-P23, among them P10, the nightly runner). **Paper only, and
-    # enforced**: `RULE_LOOP_PINNED` holds a prod profile (or any real-money venue's credentials)
-    # at OFF, whatever a row or a line says. The key is NEW, so no stale settings row can
+    # `rule_loop_enabled`: the nightly loop (T3.4, `scripts/rule_loop.py nightly`, built in
+    # ll/g8) replays the registered rules and controls on the day's recorded data after the
+    # close and writes only its own files under the data directory. It places no order and
+    # writes no setting. The operator chose "Accept all recommended" for the loop's plan on 17
+    # Nov 2026 (about 00:24 ET: decisions P1-P3, P5-P12, P14-P15, P19-P23, among them P10, the
+    # nightly runner). **Paper only, and enforced**: `RULE_LOOP_PINNED` holds a prod profile (or
+    # any real-money venue's credentials) at OFF, whatever a row or a line says. The key is NEW, so no stale settings row can
     # outrank it. Rollback needs no deploy and is one row to SET, not clear: `rule_loop_enabled`
     # false, then the next evening's run does nothing. **Not claimed: any edge.**
     "rule_loop_enabled": True,
     # `rule_promotion_gate_enabled`: Apply of a `long_term` proposal needs an approved promotion
-    # row in the loop's database (T3.6, decision P5, accepted as recommended on 17 Nov 2026).
-    # ON for every profile. Off only removes a restriction: Apply then works as it did before
+    # row in the loop's database (T3.6, decision P5, covered by his "Accept all recommended" of 17
+    # Nov 2026). With today's code no approved promotion can match an Apply key, so Apply refuses
+    # every `long_term` proposal (review finding F1; decision P27, open). ON for every profile.
+    # Off only removes a restriction: Apply then works as it did before
     # 17 Nov 2026, so paper may lift it, and `RULE_PROMOTION_GATE_PINNED` holds a prod profile
     # ON (a prod profile refuses Apply anyway). Rollback needs no deploy and is one row to SET,
     # not clear: `rule_promotion_gate_enabled` false, then a restart. Read at each Apply, from

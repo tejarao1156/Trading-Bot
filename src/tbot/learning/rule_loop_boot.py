@@ -42,9 +42,12 @@ _LOOP_ON = ("ON. The nightly learning loop (`scripts/rule_loop.py nightly`, star
 _LOOP_OFF = ("OFF. The nightly learning loop does nothing. A prod profile keeps this off. To "
              f"start it, set {_LOOP_KEY} to true and restart")
 _GATE_ON = ("ON. Apply of a long_term proposal on the dashboard is refused unless the rule "
-            "loop's database holds an approved promotion for that exact key and value, so "
-            "Apply refuses every long_term proposal until a loop rule passes all tests (2027 "
-            "at the earliest). Dismiss is never gated. To lift the gate (paper only), set "
+            "loop's database holds an approved promotion for that exact key and value. With "
+            "today's code none can match: Apply takes only long_term_stop_fraction, "
+            "long_term_take_profit_fraction and long_term_target_dte, and a rule's paper_setting "
+            "may hold only long_term_min_dte, long_term_max_dte or long_term_max_fires_per_day, "
+            "so Apply refuses every long_term proposal until one of those lists changes by a "
+            "reviewed code change. Dismiss is never gated. To lift the gate (paper only), set "
             f"{_GATE_KEY} to false and restart")
 _GATE_OFF = ("OFF. Apply of a long_term proposal is NOT checked against the rule loop: a human "
              "click alone writes the setting, as before 17 Nov 2026. A prod profile keeps the "

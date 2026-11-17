@@ -134,6 +134,75 @@ def test_a_broken_loop_file_stopped_the_command(capsys, tmp_path):
     assert "could not be read" in out
 
 
+# ------------------------------------- finding F11: "no" and "could not tell" are different
+def test_a_note_said_no_promotion_existed_when_the_file_could_not_be_read(capsys, tmp_path):
+    (tmp_path / DB_NAME).write_bytes(b"not a database" * 50)
+    _code, out, _pg = _set(capsys, f"{KEY}=0.25")
+    notes = _loop_notes(out)
+    assert len(notes) == 1, out
+    assert "could not confirm an approved promotion" in notes[0], notes[0]
+    assert "holds no approved promotion" not in notes[0], notes[0]
+
+
+def test_a_note_said_no_promotion_existed_when_the_file_was_locked(capsys, tmp_path):
+    import sqlite3
+
+    holder = sqlite3.connect(make_loop_db(tmp_path, key=KEY, value=0.25), isolation_level=None)
+    holder.execute("BEGIN EXCLUSIVE")
+    try:
+        _code, out, _pg = _set(capsys, f"{KEY}=0.25")
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+    notes = _loop_notes(out)
+    assert len(notes) == 1 and "locked" in notes[0], out
+    assert "could not confirm an approved promotion" in notes[0], notes[0]
+    assert "holds no approved promotion" not in notes[0], notes[0]
+
+
+def test_a_note_said_no_promotion_existed_for_a_schema_it_could_not_read(capsys, tmp_path):
+    make_loop_db(tmp_path, key=KEY, value=0.25, schema_version="2")
+    _code, out, _pg = _set(capsys, f"{KEY}=0.25")
+    notes = _loop_notes(out)
+    assert len(notes) == 1 and "could not confirm an approved promotion" in notes[0], out
+
+
+def test_a_missing_file_still_said_no_promotion_exists(capsys):
+    """No file is a definite answer: the loop holds nothing, so "holds no approved promotion"."""
+    _code, out, _pg = _set(capsys, f"{KEY}=0.25")
+    notes = _loop_notes(out)
+    assert len(notes) == 1 and "holds no approved promotion" in notes[0], out
+    assert "could not confirm" not in notes[0], notes[0]
+
+
+def test_an_unapproved_row_still_said_no_promotion_exists(capsys, tmp_path):
+    make_loop_db(tmp_path, key=KEY, value=0.25, approved=0)
+    _code, out, _pg = _set(capsys, f"{KEY}=0.25")
+    notes = _loop_notes(out)
+    assert len(notes) == 1 and "holds no approved promotion" in notes[0], out
+
+
+# ------------------------------- finding F7: a note must never stop a write
+def test_a_failing_notice_stopped_the_write(capsys, monkeypatch):
+    def boom(new, config):
+        raise RuntimeError("the notice itself broke")
+
+    monkeypatch.setattr(config_sync, "_promotion_notes", boom)
+    code, out, pg = _set(capsys, f"{KEY}=0.25", dry=False)
+    assert code == 0, out
+    assert pg.rows()[KEY] == 0.25
+    notes = _loop_notes(out)
+    assert len(notes) == 1 and "could not read the rule loop's database" in notes[0], out
+
+
+def test_a_deeply_nested_loop_row_stopped_the_command(capsys, tmp_path):
+    make_loop_db(tmp_path, key=KEY, value_json="[" * 200_000 + "]" * 200_000)
+    code, out, pg = _set(capsys, f"{KEY}=0.25", dry=False)
+    assert code == 0, out
+    assert pg.rows()[KEY] == 0.25
+    assert len(_loop_notes(out)) == 1, out
+
+
 # ------------------------------------------------ command line only, never the bot's writer
 def test_apply_tuned_row_printed_a_loop_notice(capsys):
     """`apply_tuned_row` runs inside the bot (and inside the dashboard's Apply): it prints

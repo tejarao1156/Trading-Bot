@@ -37,10 +37,15 @@ def test_the_boot_names_both_switches_and_their_values(caplog):
 
 
 def test_the_boot_says_in_plain_words_what_apply_now_needs(caplog):
+    """Finding F1: the line said Apply refuses "until a loop rule passes all tests (2027 at the
+    earliest)", which reads as a gate that opens. With today's code no approved promotion can
+    match an Apply key, so the line says that."""
     config = load_config(env={})
     _returned, logged = _lines(config, dict(config), {}, {}, caplog)
     text = "\n".join(logged)
-    assert "approved promotion" in text and "2027" in text, text
+    assert "approved promotion" in text and "refuses every long_term proposal" in text, text
+    assert "2027" not in text and "until a loop rule passes all tests" not in text, text
+    assert "long_term_min_dte" in text and "long_term_stop_fraction" in text, text
     assert "Dismiss is never gated" in text, text
 
 
