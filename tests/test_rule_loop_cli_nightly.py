@@ -57,10 +57,31 @@ def _promotion(tmp_path, *, run_status="complete", approved=0):
     conn.close()
 
 
-def test_the_nightly_command_ran_with_the_switch_missing(tmp_path):
+def test_the_nightly_command_ran_with_the_switch_missing(tmp_path, monkeypatch):
+    """A key that is not in the resolved configuration reads as OFF. ``tbot.config`` now ships the
+    key (True on a paper profile), so the missing key is made by taking the default out for this
+    one test, as a checkout from before T3.4 would have it."""
+    from tbot import config as tconfig
+
+    monkeypatch.delitem(tconfig.DEFAULTS, "rule_loop_enabled")
     code, text = run(tmp_path, "nightly", "--data-dir", str(tmp_path / "data"),
                      "--out-dir", str(tmp_path / "out"), swap_free_mb=lambda: 8192.0)
     assert code == 0 and "OFF" in text and "not in the configuration" in text
+    assert not (tmp_path / "out").exists()
+
+
+def test_the_nightly_command_ran_with_the_switch_off_by_the_environment(tmp_path):
+    """The default is ON on paper, so the way to stop the runner is a row or an environment line.
+    The command reads the environment through the same resolution the bot uses."""
+    cache = tmp_path / "config_cache.json"
+    cache.write_text("{}")
+    out = io.StringIO()
+    code = script.main(["--rules-root", str(tmp_path / "rules"), "--config-cache", str(cache),
+                        "--trials-json", str(tmp_path / "trials.json"), "nightly",
+                        "--data-dir", str(tmp_path / "data"), "--out-dir", str(tmp_path / "out"),
+                        ], env={"TBOT_RULE_LOOP_ENABLED": "false"}, now=EVENING, out=out,
+                       swap_free_mb=lambda: 8192.0)
+    assert code == 0 and "OFF" in out.getvalue() and "false" in out.getvalue().lower()
     assert not (tmp_path / "out").exists()
 
 

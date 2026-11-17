@@ -479,3 +479,15 @@ def test_the_panel_is_drawn_on_the_shadow_tab_and_has_a_browser_check_row(tmp_pa
     rows = re.search(r"PANELS\s*=\s*\[(.*?)\n\]", verify, re.S).group(1)
     assert '"Rule loop"' in rows and '"rule-loop"' in rows
     assert 'id="rule-loop"' in PAGE and 'id="rule-loop-sec"' in PAGE
+
+
+def test_the_failure_check_block_hid_the_alert_function_s_own_status_variable():
+    """G9's re-verification (NN5): inside ``ruleLoopAlerts`` the failure-check block declared its
+    own ``const st`` (the check's status text) in a scope that already holds ``st``, the
+    ``/api/status`` answer. The inner one shadowed the outer for the rest of that block: a later
+    edit that read ``st.strategy_tiers`` there would have read a string. One name, one meaning."""
+    fn = re.search(r"function ruleLoopAlerts\(D,otherCause\)\{.*?\n\}\nfunction globalAlerts",
+                   PAGE, re.S)
+    assert fn, "ruleLoopAlerts is no longer where this test looks for it"
+    declared = re.findall(r"\b(?:const|let|var)\s+st\b", fn.group(0))
+    assert len(declared) == 1, f"{len(declared)} declarations of `st` inside ruleLoopAlerts"

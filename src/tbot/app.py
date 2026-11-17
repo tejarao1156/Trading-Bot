@@ -172,6 +172,7 @@ from tbot.learning.parameter_tuner import maybe_run_nightly as _maybe_run_tuner_
 from tbot.learning.precedent import PrecedentBook
 from tbot.learning.premarket import PremarketRecorder
 from tbot.learning.premarket import boot_line as premarket_boot_line
+from tbot.learning.rule_loop_boot import report_rule_loop_switches
 from tbot.learning.tier_promotion import STRATEGY_MODE_KEYS, promoted_strategies
 from tbot.llm.catalog import ModelCatalog
 from tbot.llm.client import OpenRouterClient
@@ -1179,18 +1180,41 @@ _PAGE_READ = threading.local()
 """``quiet`` is set on a thread only while that thread is inside :func:`_quiet_page_read`."""
 
 
+_ROUTINE_PAGE_READ_WARNINGS = (
+    # One line per settings row that differs from its default, whichever way it is worded
+    # (`tbot.storage.config_sync.describe`: every variant carries this phrase).
+    "the settings table says",
+    # One line per row the environment overrules (`config_sync.apply_overlay`).
+    "ignored: the environment sets it explicitly",
+)
+"""The fixed text of the two WARNINGs the settings read writes once per row on EVERY read, and
+nothing else. Pinned against the real writers by ``tests/test_live_tier_publish.py``."""
+
+
 class _QuietPageRead(logging.Filter):
-    """While THIS thread holds the page's settings read, pass only ERROR and above.
+    """While THIS thread holds the page's settings read, drop INFO and the routine per-row lines.
 
     The read logs one INFO line and one WARNING per settings row that differs from its default
     (``tbot.storage.config_table`` and ``tbot.storage.config_sync``). The boot read and the
     engine's own gate read must keep logging every row, so the filter is thread-local and is on
     only inside :func:`_quiet_page_read`: another thread, and this thread outside the read, log
-    as before. An ERROR always passes.
+    as before. **Only the routine lines are dropped** (:data:`_ROUTINE_PAGE_READ_WARNINGS`, by
+    their own fixed text): every other WARNING and every ERROR passes, because "last-known-good
+    settings unreadable", "could not cache the settings" and "could not reconcile the settings
+    table" are each something the operator has to be told, and the filter used to drop them all
+    whenever the page happened to be the reader (G9 re-verification, NN1).
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
-        return not getattr(_PAGE_READ, "quiet", False) or record.levelno >= logging.ERROR
+        if not getattr(_PAGE_READ, "quiet", False) or record.levelno >= logging.ERROR:
+            return True
+        if record.levelno < logging.WARNING:
+            return False
+        try:
+            text = record.getMessage()
+        except Exception:                       # a record that cannot be read is not routine
+            return True
+        return not any(routine in text for routine in _ROUTINE_PAGE_READ_WARNINGS)
 
 
 for _logger_name in ("tbot.storage.config_table", "tbot.storage.config_sync"):
@@ -10659,6 +10683,11 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
             latest["marks_detail"] = detail
             if dashboard is not None:
                 dashboard.marks_detail = detail
+                # G13 (17 Nov 2026): every `effective_age_s` in `detail` was measured from
+                # `now_`, so the dashboard needs `now_` to date a mark by its book. Written
+                # AFTER the detail: a reader between the two lines sees the new ages with the
+                # older instant, which dates a mark older, never younger. Display only.
+                dashboard.marks_detail_at = now_
 
         # **The engine acts on the corrected basis.**
         #
@@ -11419,6 +11448,9 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                      bar_stage_mode=bar_stage.mode)
     _report_manual_close(config, _built_in, _settings_rows, _merged_env)
     _report_shadow_auto_promotion(config, _built_in, _settings_rows, _merged_env)
+    # LEARNING-LOOP (17 Nov 2026): the nightly loop's and the Apply gate's switches, each with its
+    # value and its source. Never raises (it logs its own failure), like the reports around it.
+    report_rule_loop_switches(config, _built_in, _settings_rows, _merged_env)
     _report_tier_promotion(config, _built_in, _settings_rows, _merged_env)
     report_earnings_blackout(config, _built_in, _settings_rows, _merged_env)
     macd_exit_hook, macd_take_profit_hook = _macd_rsi_hooks(config, bar_stage, macd_runtime)

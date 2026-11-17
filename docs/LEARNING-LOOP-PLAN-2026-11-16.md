@@ -778,6 +778,13 @@ keep a live status table in the plan and refresh it every minute.
   of every tab, in the alert strip the dashboard already has. It cannot be closed; it
   disappears when trading resumes."
 
+**Raised 17 Nov 2026 from G10's review (decisions P27 and P28; both open, neither put to him yet):**
+
+| # | Decision (plain words) | Status or recommendation |
+|---|---|---|
+| P27 | The Apply gate never opens for `long_term` with today's code: Apply takes only `long_term_stop_fraction`, `long_term_take_profit_fraction`, `long_term_target_dte`; a rule's `paper_setting` may hold only `long_term_min_dte`, `long_term_max_dte`, `long_term_max_fires_per_day` (R3b-B2 forbids exit keys). Keep, or change one list by a reviewed code change | **Open.** Raised 17 Nov 2026 from G10's review; recommended: keep |
+| P28 | The degraded-session carry rule of T3.1 (built and labelled, never put to him; R3b-S12 asks for a dated decision) | **Open.** Raised 17 Nov 2026 from G10's review |
+
 ### 5a. Build execution and live status (how "one by one" and "ping every 1 min" work)
 
 1. **Gate to start:** round 3 returns no blocking finding (or its findings are applied and

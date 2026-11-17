@@ -85,7 +85,9 @@ from tbot.config import (
     local_database_path,
     standing_rollback_rows,
 )
+from tbot.learning.rule_loop_door import check_approved_promotion
 from tbot.learning.tier_promotion import (
+    STRATEGY_MODE_KEYS,
     STRATEGY_OF_TUNABLE_KEY,
     TUNABLE_KEYS,
     bump_parameter_version,
@@ -138,6 +140,13 @@ clearing a row does not."""
 AUTO_PROMOTION_TABLE = "strategy_parameter_auto_promotion"
 """The local audit table :mod:`tbot.shadow_learning.learning.shadow_auto_promotion` writes one row to for
 every settings row it writes (``schema.sql``). Read here, never written."""
+
+_LONG_TERM_PREFIX = "long_term_"
+"""Every ``long_term_*`` setting is the long-term strategy's own. With the four ``<strategy>_mode``
+keys (:data:`STRATEGY_MODE_KEYS`), these are the rows a hand-typed ``--set`` could write that the
+dashboard's Apply (the rule loop's gate, LEARNING-LOOP T3.6) would have refused. A prefix, not a
+list of keys: :func:`_notes` may not spell a ``DEFAULTS`` key out
+(``tests/test_config_sync.py::test_the_helper_cannot_make_an_unread_key_look_wired_up``)."""
 
 _AUTO_PROMOTION_STRATEGIES = frozenset(TUNABLE_KEYS) - {"long_term"}
 """The strategies shadow auto-promotion may write a key for: the same set as
@@ -799,6 +808,46 @@ def _order_notes(new: Mapping[str, Any], standing: Mapping[str, Any],
     return notes
 
 
+def _watched_for_loop_approval(key: str) -> bool:
+    """Whether a hand-set row for ``key`` gets the rule-loop notice: a ``long_term_*`` key or one
+    of the four ``<strategy>_mode`` keys."""
+    return key.startswith(_LONG_TERM_PREFIX) or key in STRATEGY_MODE_KEYS.values()
+
+
+def _promotion_notes(new: Mapping[str, Any], config: Mapping[str, Any]) -> list[str]:
+    """One note for each row set by hand on a ``long_term_*`` key or a ``<strategy>_mode`` key
+    that the rule loop's database holds no approved promotion for (LEARNING-LOOP T3.6, review
+    finding R3a-F15; plan section 4, T3.6).
+
+    The dashboard's Apply refuses such a change without an approved loop promotion. This command
+    is the operator's own hand-typed route and has never checked the loop; the note says so, and
+    why the loop does not approve this row, instead of leaving the difference unsaid. It is a
+    courtesy and never a refusal. It reads the loop database through
+    :func:`tbot.learning.rule_loop_door.check_approved_promotion` (read-only; never creates the
+    database file or writes it; on a write-ahead-log file SQLite may create ``-shm`` and
+    ``-wal`` beside it). A file that is locked, cannot be read or has a schema this tool does not
+    read is "could not confirm an approved promotion", not "holds no approved promotion": the
+    first says the tool does not know (review finding F11). Printed by the command line only:
+    :func:`apply_tuned_row` runs inside the bot and never builds notes.
+    """
+    notes: list[str] = []
+    data_dir = config.get("data_dir")
+    for key in sorted(new):
+        if not _watched_for_loop_approval(key):
+            continue
+        check = check_approved_promotion(data_dir, key, new[key])
+        if check.ok:
+            continue
+        verdict = ("could not confirm an approved promotion" if check.unreadable
+                   else "holds no approved promotion")
+        notes.append(
+            f"  note: {key} is a strategy setting and is being set by hand: the rule loop "
+            f"{verdict} for {_show(new[key])} ({check.reason}). The dashboard's Apply refuses "
+            f"such a change; this command does not check the loop. A hand change is allowed, "
+            f"and it is not a promotion by the loop.")
+    return notes
+
+
 def _notes(new: Mapping[str, Any], standing: Mapping[str, Any]) -> list[str]:
     """What the operator should know about these rows beyond whether they are valid.
 
@@ -846,6 +895,12 @@ def _notes(new: Mapping[str, Any], standing: Mapping[str, Any]) -> list[str]:
         notes.append(f"  note: {key}: this environment sets {_ENV_NAME_OF[key]}. A host that sets "
                      f"it uses the variable and ignores this row.")
     notes += _order_notes(new, standing, config, pinned)
+    try:
+        notes += _promotion_notes(new, config)
+    except Exception:
+        # A note never stops a write (review finding F7): say the check was not made.
+        notes.append("  note: could not read the rule loop's database, so whether it approves "
+                     "these rows was not checked. This never stops a write.")
     return notes
 
 

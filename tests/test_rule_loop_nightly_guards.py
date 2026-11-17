@@ -141,26 +141,47 @@ def test_the_nightly_read_a_true_switch_as_off():
     assert n.read_switch({"rule_loop_enabled": True}).on is True
 
 
+def _cfg(tmp_path, cache, **extra):
+    return n.NightlyConfig(out_dir=tmp_path, data_dir=tmp_path, book_root=tmp_path,
+                           rules_root=tmp_path, trials_json=tmp_path / "t.json",
+                           config_cache=cache, **extra)
+
+
 def test_the_switch_was_not_resolved_through_the_bots_own_configuration(monkeypatch, tmp_path):
-    # the key is a DEFAULTS row added by another group; until then it is missing and the nightly
-    # is off. Once it is there, a cached settings row turns it on, as it would for the bot.
+    """The switch is resolved the way the bot resolves a key: a built-in default, then a cached
+    settings row over it. ``tbot.config`` now carries the default (``rule_loop_enabled`` True on
+    a paper profile, LEARNING-LOOP T3.4), so three cases are held apart: no default row at all (a
+    checkout before the key existed), a default of False with a cached True, and the real default
+    with a cached False, which is how the operator's rollback row reaches this runner."""
     cache = tmp_path / "config_cache.json"
     cache.write_text('{"rule_loop_enabled": true}')
-    cfg = n.NightlyConfig(out_dir=tmp_path, data_dir=tmp_path, book_root=tmp_path,
-                          rules_root=tmp_path, trials_json=tmp_path / "t.json", config_cache=cache)
+    cfg = _cfg(tmp_path, cache)
+    with monkeypatch.context() as no_default:
+        no_default.delitem(tconfig.DEFAULTS, "rule_loop_enabled")
+        values, _notes = n._resolved_values(cfg)
+        assert n.read_switch(values).on is False           # no DEFAULTS row: the key is missing
+    with monkeypatch.context() as false_default:
+        false_default.setitem(tconfig.DEFAULTS, "rule_loop_enabled", False)
+        values, _notes = n._resolved_values(cfg)
+        assert n.read_switch(values).on is True            # a cached row wins over the default
+    cache.write_text('{"rule_loop_enabled": false}')
     values, _notes = n._resolved_values(cfg)
-    assert n.read_switch(values).on is False               # no DEFAULTS row in this checkout
-    monkeypatch.setitem(tconfig.DEFAULTS, "rule_loop_enabled", False)
-    values, _notes = n._resolved_values(cfg)
-    assert n.read_switch(values).on is True
+    assert tconfig.DEFAULTS["rule_loop_enabled"] is True   # the shipped paper default
+    assert n.read_switch(values).on is False               # the operator's rollback row wins
 
 
 def test_a_missing_settings_cache_stopped_the_switch_from_being_read(tmp_path):
-    cfg = n.NightlyConfig(out_dir=tmp_path, data_dir=tmp_path, book_root=tmp_path,
-                          rules_root=tmp_path, trials_json=tmp_path / "t.json",
-                          config_cache=tmp_path / "absent.json")
-    values, notes = n._resolved_values(cfg)
+    """With no settings cache the configuration is the defaults and the environment only, and the
+    runner says so. The default is now ON for a paper profile (it was a missing key, so OFF, until
+    ``tbot.config`` gained the row), so a rollback ROW cannot be seen here: the note names that,
+    and the environment line still turns the runner off."""
+    absent = tmp_path / "absent.json"
+    values, notes = n._resolved_values(_cfg(tmp_path, absent))
     assert any("settings cache not read" in x for x in notes)
+    assert any("the defaults and the environment only" in x for x in notes)
+    assert n.read_switch(values).on is tconfig.DEFAULTS["rule_loop_enabled"] is True
+    values, _notes = n._resolved_values(
+        _cfg(tmp_path, absent, env={"TBOT_RULE_LOOP_ENABLED": "false"}))
     assert n.read_switch(values).on is False
 
 

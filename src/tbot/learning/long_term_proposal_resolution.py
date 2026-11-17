@@ -23,6 +23,25 @@ the identical write-free discipline at the SOURCE level -- it, too, never import
 `config_sync` -- by taking `apply_row` as a parameter exactly as `shadow_auto_promotion`
 already does, so the live write path still lives in exactly one place.
 
+**The Apply gate (LEARNING-LOOP T3.6, 17 Nov 2026; decision P5, accepted with the answer
+"Accept all recommended").** Apply now also refuses unless the nightly rule loop's database holds
+an APPROVED promotion for exactly this ``(key, value)`` whose run completed
+(``tbot.learning.rule_loop_door``). **With today's code no approved promotion can match an Apply,
+so Apply refuses every ``long_term`` proposal.** This function takes only the keys in
+``tier_promotion.TUNABLE_KEYS["long_term"]`` (``long_term_stop_fraction``,
+``long_term_take_profit_fraction``, ``long_term_target_dte``). A rule's ``paper_setting`` may hold
+only ``tbot.shadow_learning.rules.vocabulary.PAPER_SETTING_KEYS`` (``long_term_min_dte``,
+``long_term_max_dte``, ``long_term_max_fires_per_day``). The two lists do not meet, and each
+changes only by a reviewed code change (decision P27, open; review finding F1;
+``tests/test_the_gate_was_said_to_open_once_a_rule_passed_while_no_rule_can_carry_an_apply_key.py``
+fails if they ever do). Dismiss is never gated: it writes no setting. The gate sits between the
+dismiss branch and ``apply_row``, reads the loop database read-only before and outside any write
+lock, and is lifted only by ``config["rule_promotion_gate_enabled"] is False`` (CLAUDE.md section
+7, 17 Nov 2026 entry). This module imports nothing of the rules package, ``config_sync`` or the
+order path directly. Through ``tier_promotion`` and ``parameter_tuner`` it loads the risk layer,
+``tbot.broker.base``, ``tbot.engine`` and ``tbot.paper_trading.risk`` for shared types, as it did
+before the gate; it calls no order function.
+
 WRITER / CYCLE: one HTTP request, `POST /api/long_term/council_proposals/<key>/apply` or
 `.../dismiss` (`tbot.web.api`), at most once per resolved `(strategy, key, proposed_value)` --
 idempotent by construction, enforced twice (checked before any write, and backstopped by
@@ -43,18 +62,25 @@ from typing import Any
 
 from tbot.learning import tier_promotion
 from tbot.learning.parameter_tuner import proposal_rows
+from tbot.learning.rule_loop_door import check_approved_promotion
 from tbot.market_calendar import ET
 from tbot.storage.db import write_lock
 
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "GATE_SWITCH",
     "ApplyRowFn",
     "Refused",
     "Resolved",
     "resolution_for",
     "resolve_proposal",
 ]
+
+GATE_SWITCH = "rule_promotion_gate_enabled"
+"""The configuration key that lifts the Apply gate when it is exactly ``False``. A missing key,
+``None``, ``0`` or a string leaves the gate ON: only a deliberate boolean turns a restriction
+off (``tbot.config``, ``rule_promotion_gate_enabled``)."""
 
 _STRATEGY = "long_term"
 """The one strategy this module may ever touch -- never a parameter, by construction: see
@@ -139,6 +165,13 @@ def resolve_proposal(conn: sqlite3.Connection, key: str, action: str, *,
        already changed this key since the proposal was computed, and applying over that would
        silently clobber an unrelated change; refused and stated, never applied anyway.
 
+    5. (Apply only; LEARNING-LOOP T3.6) the rule loop's database must hold an approved
+       promotion for this exact ``(key, value)`` (:func:`tbot.learning.rule_loop_door.
+       check_approved_promotion`), unless ``config["rule_promotion_gate_enabled"] is False``.
+       A missing, locked, unreadable or wrong-schema file is a refusal with its reason. The
+       file is opened before ``_record_resolution`` takes the write lock and outside it, and a
+       refusal here writes nothing and bumps nothing: the proposal stays live.
+
     On `action="dismiss"`: records `'dismissed'`, writes nothing to the settings table.
     On `action="apply"`: writes the settings row through `apply_row`, bumps `long_term`'s own
     parameter version (`tier_promotion.bump_parameter_version`, resetting its learning window,
@@ -185,6 +218,20 @@ def resolve_proposal(conn: sqlite3.Connection, key: str, action: str, *,
         log.warning("LLM-CONSOLE: %s.%s's proposal (%s -> %s) was dismissed by the operator "
                    "via the dashboard.", _STRATEGY, key, live_value, proposed_value)
         return Resolved(_STRATEGY, key, "dismissed", live_value, proposed_value, now)
+
+    if config.get(GATE_SWITCH, True) is False:
+        log.warning("LLM-CONSOLE APPLY for %s.%s is NOT checked against the rule loop: %s is "
+                    "false (the Apply gate is lifted).", _STRATEGY, key, GATE_SWITCH)
+    else:
+        promotion = check_approved_promotion(config.get("data_dir"), key, proposed_value)
+        if not promotion.ok:
+            log.warning("LLM-CONSOLE APPLY refused for %s.%s by the rule-promotion gate: %s",
+                        _STRATEGY, key, promotion.reason)
+            return Refused(
+                key, f"Apply needs an approved rule-loop promotion for {key} = "
+                     f"{proposed_value!r} (LEARNING-LOOP T3.6): {promotion.reason}")
+        log.info("LLM-CONSOLE APPLY for %s.%s passed the rule-promotion gate: %s", _STRATEGY,
+                 key, promotion.reason)
 
     note = (f"llm-console-apply: {_STRATEGY}.{key} {live_value!r} -> {proposed_value!r}, "
            f"operator-approved via the dashboard, {now.astimezone(ET).date().isoformat()}")
