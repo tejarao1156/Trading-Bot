@@ -294,6 +294,11 @@ def _replay(out: TextIO, args: argparse.Namespace, env: Mapping[str, str] | None
         _say(out, f"REFUSED: {exc}")
         return 1
     result = done.result
+    if not done.state_json_written:
+        _say(out, "NOTE: a later session was already replayed, so state.json was left as it was "
+                  f"(sessions after this one: {', '.join(done.later_sessions) or 'none found'}; "
+                  "their results were made from the earlier run of this session and are not "
+                  "remade)")
     _say(out, f"session {result.session}: {'JUDGED' if result.judged else 'DEGRADED'}, tier "
               f"coverage {result.coverage:.0%}, input {result.input['digest'][:12]}")
     for reason in result.degraded_reasons:

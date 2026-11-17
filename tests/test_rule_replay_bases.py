@@ -209,6 +209,79 @@ def test_a_rerun_of_a_session_wrote_other_rows(tmp_path):
     assert (out / "state.json").read_bytes() == state_bytes
 
 
+D0 = dt.date(2026, 11, 11)
+"""Two sessions before D1 (13 Nov): 12 Nov lies between them."""
+
+
+def _gap_world(tmp_path):
+    world = World(tmp_path)
+    up = rising_open() + [rising_open()[-1]] * 330
+    world.path(D0, up)
+    world.path(D1, [up[-1]] * 390)
+    world.book(D0, EVERY)
+    world.book(D1, EVERY)
+    world.write()
+    return world
+
+
+def _lots_carried(out, session: dt.date) -> int:
+    body = json.loads(runner.state_path_before(out, session).read_text())
+    return sum(len(r["open_lots"]) for r in body["rules"].values())
+
+
+def test_a_rerun_after_a_gap_dropped_the_carried_lots(tmp_path):
+    # 11 Nov bought a lot, 12 Nov was not replayed, 13 Nov was (allow_gap). A re-run of 13 Nov
+    # used the state "after the session before it" (12 Nov), found no such file and started from
+    # an EMPTY state: the carried lot vanished and the re-run wrote other rows.
+    world = _gap_world(tmp_path)
+    plan = _plan("long_term@one_a_day")
+    out = tmp_path / "loop"
+    kw = dict(plans=[plan], book_root=world.root, data_dir=world.data, out_dir=out, now=NOW,
+              allow_gap=True)
+    runner.run_replay(session=D0, **kw)
+    second = runner.run_replay(session=D1, **kw)
+    assert _lots_carried(out, D1) >= 1, "the fixture must carry a lot over the gap"
+    first_bytes = second.result_path.read_bytes()
+    state_bytes = (out / "state.json").read_bytes()
+    again = runner.run_replay(session=D1, rerun=True, **kw)
+    assert again.result_path.read_bytes() == first_bytes
+    assert (out / "state.json").read_bytes() == state_bytes
+
+
+def test_a_rerun_of_an_old_session_rewound_the_latest_state(tmp_path):
+    world = _runner_world(tmp_path)
+    plan = _plan("long_term@one_a_day")
+    out = tmp_path / "loop"
+    runner.run_replay(session=D1, plans=[plan], book_root=world.root, data_dir=world.data,
+                      out_dir=out, now=NOW, allow_gap=True)
+    runner.run_replay(session=D2, plans=[plan], book_root=world.root, data_dir=world.data,
+                      out_dir=out, now=NOW)
+    latest = (out / "state.json").read_bytes()
+    assert json.loads(latest)["last_session"] == D2.isoformat()
+    again = runner.run_replay(session=D1, plans=[plan], book_root=world.root,
+                              data_dir=world.data, out_dir=out, now=NOW, allow_gap=True,
+                              rerun=True)
+    assert (out / "state.json").read_bytes() == latest, "state.json went back to 13 Nov"
+    assert again.state_json_written is False and again.later_sessions == (D2.isoformat(),)
+    assert runner.state_path_after(out, D1).exists()          # its own files were still remade
+
+
+def test_a_rerun_with_no_saved_state_before_the_session_was_started_from_nothing(tmp_path):
+    world = _runner_world(tmp_path)
+    plan = _plan("long_term@one_a_day")
+    out = tmp_path / "loop"
+    runner.run_replay(session=D1, plans=[plan], book_root=world.root, data_dir=world.data,
+                      out_dir=out, now=NOW, allow_gap=True)
+    runner.run_replay(session=D2, plans=[plan], book_root=world.root, data_dir=world.data,
+                      out_dir=out, now=NOW)
+    runner.state_path_before(out, D2).unlink()
+    before = (out / "state.json").read_bytes()
+    with pytest.raises(runner.RunRefused, match="was not saved"):
+        runner.run_replay(session=D2, plans=[plan], book_root=world.root, data_dir=world.data,
+                          out_dir=out, now=NOW, rerun=True)
+    assert (out / "state.json").read_bytes() == before
+
+
 def test_the_runner_started_while_the_files_were_being_compacted(tmp_path):
     world = _runner_world(tmp_path)
     plan = _plan("long_term@one_a_day")
