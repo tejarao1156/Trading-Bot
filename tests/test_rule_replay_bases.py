@@ -228,3 +228,45 @@ def test_the_runner_took_a_session_it_could_not_freeze_for_a_replayed_one(tmp_pa
         runner.run_replay(session=dt.date(2026, 11, 17), plans=[plan], book_root=world.root,
                           data_dir=world.data, out_dir=tmp_path / "loop", now=NOW, allow_gap=True)
     assert not (tmp_path / "loop" / "state.json").exists()      # a failed run saved nothing
+
+
+# ---------------------------------------------------------------- shared readings in the loop
+def test_two_rules_of_one_base_read_the_base_twice_in_the_session_loop(tmp_path, monkeypatch):
+    world = World(tmp_path)
+    world.path(D2, rising_open() + [rising_open()[-1]] * 330)
+    world.book(D2, EVERY)
+    world.write()
+    calls = {"n": 0}
+    real = interpret._long_term_reading
+
+    def counting(series, now, plain):
+        calls["n"] += 1
+        return real(series, now, plain)
+
+    monkeypatch.setattr(interpret, "_long_term_reading", counting)
+    one = _plan("long_term@one_a_day")
+    replay.replay_session(world.freeze(D2), [one], replay.CarryState())
+    alone = calls["n"]
+    calls["n"] = 0
+    two = _plan("long_term@flat1540")
+    replay.replay_session(world.freeze(D2), [one, two], replay.CarryState())
+    assert alone > 0 and calls["n"] == alone      # a second rule on the same base read nothing more
+
+
+def test_a_take_profit_was_sold_while_the_rules_own_trend_hold_said_hold(tmp_path):
+    frozen = make_frozen(opening_drive_end_min=28.0)
+    world = World(tmp_path)
+    _day(world, rising_open())
+    world.book(D2, EVERY, scale=_ramp(30, 40, 1.25))
+    world.write()
+    held = _plan("opening_drive@trendhold", frozen)
+    sold = _plan("opening_drive@base", frozen)
+    # five sessions of bars: the chart reads nothing on fewer than 200 five-minute bars
+    result = replay.replay_session(world.freeze(D2, bar_sessions=5), [held, sold],
+                                   replay.CarryState())
+    kept = result.rules[replay.rule_key(held)]
+    plain = result.rules[replay.rule_key(sold)]
+    assert plain.lots_closed and plain.lots_closed[0]["exit_reason"] in {
+        "quick_profit", "target", "giveback", "trend"}
+    assert kept.stage_counts.get("held_past_target", 0) > 0     # the rising chart held its call
+    assert plain.stage_counts.get("held_past_target", 0) == 0

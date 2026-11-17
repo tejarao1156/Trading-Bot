@@ -80,7 +80,6 @@ from tbot.risk.order import AccountState
 from tbot.risk.rules import RULES, RuleContext, evaluate
 from tbot.shadow_learning.compute import macd_rsi as macd_rsi_strategy
 from tbot.shadow_learning.rules import adapters, interpret
-from tbot.shadow_learning.rules.features import compute_bar_features
 from tbot.shadow_learning.rules.research import controls, inputs
 
 __all__ = [
@@ -550,11 +549,14 @@ def replay_session(frozen: inputs.FrozenInput, plans: list[interpret.Plan], stat
             age = adapters.quote_age_s_of(q)
             if age is not None:
                 row_ages["hot" if (q.expiry - session).days <= 45 else "warm"].append(age)
-        features = compute_bar_features(one_minute, now=now, config=plans[0].frozen) \
-            if plans else None
+        if not runs:
+            continue
+        # One view for the instant, shared by every rule: the features are computed once (they
+        # read the bars and the RSI/ADX periods, which no rule sets) and the entry readings are
+        # cached on the view under (base, frozen config), so rules of one base read it once.
+        view = interpret.build_view(now=now, one_minute=one_minute, snapshot=chain,
+                                    frozen=plans[0].frozen)
         for run in runs:
-            view = interpret.build_view(now=now, one_minute=one_minute, snapshot=chain,
-                                        frozen=run.plan.frozen, features=features)
             _observe(run, obs, view, trail, r17_applies)
 
     if last_spot is not None:
