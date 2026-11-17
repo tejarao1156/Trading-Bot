@@ -16,7 +16,7 @@ import pytest
 
 from tbot.shadow_learning.rules import schema as sc
 from tbot.shadow_learning.rules import store
-from tests._rule_loop_support import NOW, write_cache, write_trials
+from tests._rule_loop_support import NOW, write_cache, write_dead_families, write_trials
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "rule_loop.py"
 
@@ -41,6 +41,7 @@ def home(tmp_path):
         dead = tmp_path / "dead-families.json"
         env_file = tmp_path / "launchagent-env.json"
     Home.env_file.write_text("{}")
+    write_dead_families(Home.dead)             # the real format; register refuses without it
     return Home
 
 
@@ -54,8 +55,9 @@ def run(home, *argv, isatty=lambda: False, ask=None, extra=()):
 
 
 def write_rule(home, tmp_path, name, **overrides):
-    raw = sc.template(name)
-    raw = {**raw, **overrides}
+    raw = {**sc.template(name),
+           "stated_reason": "Time of day alone is a dead family; this tests it on a reason.",
+           **overrides}
     path = tmp_path / f"{name}.json"
     path.write_text(json.dumps(raw))
     return path
@@ -103,17 +105,38 @@ def test_validate_said_a_good_file_would_register_and_wrote_nothing(home, tmp_pa
 
 
 def test_validate_names_the_notes_it_has(home, tmp_path):
+    home.dead.unlink()
     path = write_rule(home, tmp_path, "my_idea", hypothesis="Calls after the first hour hold.")
     code, out = run(home, "validate", str(path))
     assert code == 0 and "not found" in out, "the missing dead-family list must be said"
 
 
 def test_validate_used_the_dead_family_list_it_was_given(home, tmp_path):
-    home.dead.write_text(json.dumps([{"id": "time_of_day_alone", "why": "no edge",
-                                      "match": {"features_only": ["minute_of_day"]}}]))
-    path = write_rule(home, tmp_path, "my_idea", hypothesis="Calls after the first hour hold.")
+    write_dead_families(home.dead, ["time_of_day_alone"])
+    path = write_rule(home, tmp_path, "my_idea", hypothesis="Calls after the first hour hold.",
+                      stated_reason=None)
     code, out = run(home, "validate", str(path))
     assert code == 1 and "time_of_day_alone" in out and "stated_reason" in out
+
+
+def test_validate_of_the_real_dead_family_file_format_exited_with_an_error(home, tmp_path):
+    """The real file is an object with no matching rules; the first loader exited 2 on it."""
+    path = write_rule(home, tmp_path, "my_idea", hypothesis="Calls after the first hour hold.")
+    code, out = run(home, "validate", str(path))
+    assert code == 0 and "WOULD REGISTER" in out
+    assert "realised_volatility_regime" in out and "passive_limit_orders" in out
+
+
+def test_register_with_no_dead_family_list_registered_the_rule(home, tmp_path):
+    home.dead.unlink()
+    path = write_rule(home, tmp_path, "my_idea", hypothesis="Calls after the first hour hold.")
+    code, out = run(home, "register", str(path))
+    assert code == 1 and "dead-family list is not loaded" in out
+    assert not (home.root / "registered").exists()
+    code, out = run(home, "validate", str(path))
+    assert code == 0 and "register will refuse" in out
+    (event,) = store.read_log(home.root)
+    assert event["event"] == "refused"
 
 
 def test_validate_of_a_file_that_is_not_json_said_why(home, tmp_path):

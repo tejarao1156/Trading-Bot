@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from tbot.shadow_learning.rules import frozen as fz
+from tbot.shadow_learning.rules import vocabulary as vocab
 
 NOW = dt.datetime(2026, 11, 17, 18, 30, tzinfo=dt.UTC)
 """A fixed, timezone-aware instant for every test that stamps something."""
@@ -108,4 +109,23 @@ def write_trials(tmp_path: Path, n: int = 3) -> Path:
     path.write_text(json.dumps({
         f"{i:016x}": {"config": {"i": i}, "first_seen": NOW.isoformat(), "times": 1,
                       "outcome": "evaluated"} for i in range(n)}))
+    return path
+
+
+REAL_FORMAT_DEAD_FAMILIES = Path(__file__).parent / "fixtures" / "dead-families-real-format.json"
+"""A verbatim copy of the dead-family file task T0.3 wrote (17 Nov 2026): an object
+``{"format": "dead-families/1", "families": [...]}`` of nine families with no ``match``."""
+
+
+def real_dead_families() -> vocab.DeadFamilies:
+    """The dead-family list loaded from the copy of the real file."""
+    return vocab.load_dead_families(REAL_FORMAT_DEAD_FAMILIES)
+
+
+def write_dead_families(path: Path, ids: list[str] | None = None, **envelope: Any) -> Path:
+    """A dead-family file in the real format holding the real file's families named in ``ids``
+    (all nine when None). Keyword arguments replace envelope keys (``format=...``)."""
+    real = json.loads(REAL_FORMAT_DEAD_FAMILIES.read_text())
+    families = [f for f in real["families"] if ids is None or f["id"] in ids]
+    path.write_text(json.dumps({**real, "families": families, **envelope}))
     return path

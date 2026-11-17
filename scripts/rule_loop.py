@@ -106,7 +106,7 @@ def _say(out: TextIO, *lines: str) -> None:
 
 
 def _show_check(out: TextIO, checked: intake.Checked, args: argparse.Namespace,
-                ideas: list[str]) -> None:
+                ideas: list[str], dead: vocab.DeadFamilies) -> None:
     rule = checked.rule
     if rule is not None:
         _say(out, f"rule     {rule.rule_id} version {rule.version}, origin {rule.origin}, "
@@ -114,6 +114,8 @@ def _show_check(out: TextIO, checked: intake.Checked, args: argparse.Namespace,
              f"hash     {rule.rule_hash}")
         for note in rule.notes:
             _say(out, f"note     {note}")
+        if not dead.loaded:
+            _say(out, "note     register will refuse until the dead-family list is loaded")
     if checked.would_register and rule is not None:
         count = store.trial_count(args.rules_root, args.trials_json, ideas)
         after = count.total + (1 if rule.status_wanted != "control" else 0)
@@ -190,7 +192,7 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
             checked = intake.check_file(
                 args.file, root=args.rules_root, frozen=frozen, dead_families=dead,
                 trials_json=args.trials_json, ledger_ideas=ideas)
-            _show_check(out, checked, args, ideas)
+            _show_check(out, checked, args, ideas, dead)
             return 0 if checked.would_register else 1
 
         if not _confirm_operator_rule(out, args, isatty, ask):

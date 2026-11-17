@@ -16,17 +16,11 @@ import pytest
 
 from tbot.shadow_learning.rules import intake, store
 from tbot.shadow_learning.rules import schema as sc
-from tbot.shadow_learning.rules import vocabulary as vocab
-from tests._rule_loop_support import NOW, frozen_for_tests, write_trials
+from tests._rule_loop_support import NOW, frozen_for_tests, real_dead_families, write_trials
 
 SEED_DIR = pathlib.Path(__file__).resolve().parents[1] / "rules" / "seed"
 SEEDS = sorted(SEED_DIR.glob("*.json"))
-DEAD = vocab.DeadFamilies(
-    families=({"id": "longer_dated", "why": "longer-dated structures lose to the spread",
-               "match": {"dte_min_at_least": 14}},
-              {"id": "exit_tuning_on_current_entries", "why": "exit tuning on a live base",
-               "match": {"bases": ["long_term", "opening_drive", "macd_rsi"]}}),
-    loaded=True)
+DEAD = real_dead_families()
 
 
 def test_the_seed_folder_holds_the_eight_files_the_schema_can_express():

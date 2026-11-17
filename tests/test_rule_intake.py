@@ -12,7 +12,14 @@ import pytest
 from tbot.shadow_learning.rules import intake, store
 from tbot.shadow_learning.rules import schema as sc
 from tbot.shadow_learning.rules import vocabulary as vocab
-from tests._rule_loop_support import NOW, frozen_for_tests, good_rule, with_path, write_trials
+from tests._rule_loop_support import (
+    NOW,
+    frozen_for_tests,
+    good_rule,
+    real_dead_families,
+    with_path,
+    write_trials,
+)
 
 
 @pytest.fixture
@@ -146,13 +153,30 @@ def test_a_model_rule_registered_as_a_candidate(env, tmp_path):
 
 
 def test_a_dead_family_rule_registered_without_a_reason(env, tmp_path):
-    dead = vocab.DeadFamilies(
-        families=({"id": "longer_dated", "why": "x", "match": {"dte_min_at_least": 14}},),
-        loaded=True)
-    path = put(env, tmp_path, "d.json", good_rule(paper_setting=None, stated_reason=None))
-    out = intake.submit_file(path, root=env.root, frozen=env.frozen, dead_families=dead,
-                             trials_json=env.trials, now=NOW)
+    raw = with_path(good_rule(paper_setting=None, stated_reason=None), "entry.conditions",
+                    [{"feature": "rsi5", "op": "<=", "value": 30.0}])
+    path = put(env, tmp_path, "d.json", raw)
+    out = intake.submit_file(path, root=env.root, frozen=env.frozen,
+                             dead_families=real_dead_families(), trials_json=env.trials,
+                             now=NOW)
     assert isinstance(out, sc.Refusal) and "stated_reason" in out.reason
+    assert "macd_rsi_threshold_forms" in out.reason
+
+
+def test_a_rule_was_registered_without_the_dead_family_list_being_loaded(env, tmp_path):
+    """``validate`` may run with no list (it says so); ``register`` may not."""
+    path = put(env, tmp_path, "r.json", good_rule(paper_setting=None))
+    not_loaded = vocab.load_dead_families(tmp_path / "absent.json")
+    out = intake.submit_file(path, root=env.root, frozen=env.frozen, dead_families=not_loaded,
+                             trials_json=env.trials, now=NOW)
+    assert isinstance(out, sc.Refusal) and "dead-family list is not loaded" in out.reason
+    assert "not found" in out.reason
+    (event,) = store.read_log(env.root)
+    assert event["event"] == "refused" and event["rule_id"] == "long_term@one_a_day"
+    assert store.registered_rules(env.root) == []
+    checked = intake.check_file(path, root=env.root, frozen=env.frozen,
+                                dead_families=not_loaded, trials_json=env.trials)
+    assert checked.would_register is True and any("not found" in n for n in checked.rule.notes)
 
 
 def test_the_ledger_ideas_were_counted_by_a_submission(env, tmp_path):
