@@ -112,7 +112,7 @@ def test_a_huge_integer_in_a_frozen_record_raised(tmp_path):
 @pytest.mark.parametrize("text, word", [
     ('{"x": ' + "1" * 5000 + "}", "digits"),
     ("[" * 100000 + "]" * 100000, "deep"),
-])
+], ids=["five-thousand-digit-integer", "nesting-100000-deep"])
 def test_a_number_or_nesting_the_parser_cannot_hold_escaped_as_an_exception(text, word):
     with pytest.raises(sc.RuleFileError, match=word):
         sc.parse_rule_text(text)
