@@ -424,7 +424,7 @@ def test_the_page_never_prints_the_cost_floor_under_the_target_heading():
         "the old single-number caption is back"
 
 
-PER_CYCLE = {"cycles", "snapshot", "clusters", "marks", "marks_detail",
+PER_CYCLE = {"cycles", "snapshot", "clusters", "marks", "marks_detail", "marks_detail_at",
              "signals", "signals_at", "signals_threshold", "signals_cap",
              "quote", "regime", "intraday"}
 

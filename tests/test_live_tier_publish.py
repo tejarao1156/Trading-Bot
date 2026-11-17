@@ -260,6 +260,17 @@ def _from_quiet_loggers(caplog):
     return [r for r in caplog.records if r.name in QUIET_LOGGERS]
 
 
+def _routine_drift_line() -> str:
+    """A real per-row drift line, written by ``config_sync.describe`` itself: the routine
+    WARNING the page read must keep out of the log, never a hand-typed stand-in."""
+    from tbot.storage.config_sync import describe
+    (line,) = describe({"max_trades_per_day": (7, 15)})
+    return line
+
+
+_ROUTINE_DRIFT_LINE = _routine_drift_line()
+
+
 def test_the_page_read_logged_every_changed_settings_row_every_minute(tmp_path, caplog):
     """Each read logs 1 INFO and 1 WARNING per settings row that differs from its default. The
     page's read is the main reader, so left alone it wrote about 1,440 x 5 lines a day. While the
@@ -287,7 +298,7 @@ def test_an_error_during_the_page_read_is_still_logged_and_the_quiet_ends(caplog
     sync = logging.getLogger("tbot.storage.config_sync")
 
     def hook():
-        sync.warning("routine row warning, held back")
+        sync.warning("%s", _ROUTINE_DRIFT_LINE)              # the routine per-row line, held back
         sync.error("a real failure, kept")
         other = threading.Thread(target=lambda: sync.warning("another thread, kept"))
         other.start()
@@ -299,7 +310,7 @@ def test_an_error_during_the_page_read_is_still_logged_and_the_quiet_ends(caplog
         Application._publish_live_tiers(app, T0)             # the property falls back; no raise
         sync.warning("after the page read")
     said = [r.getMessage() for r in caplog.records if r.name == "tbot.storage.config_sync"]
-    assert "routine row warning, held back" not in said
+    assert _ROUTINE_DRIFT_LINE not in said
     assert "a real failure, kept" in said
     assert "another thread, kept" in said, "the quiet leaked to another thread"
     assert "after the page read" in said, "the quiet was left on after the read ended"
@@ -312,7 +323,7 @@ def test_a_publish_that_raises_still_ends_the_quiet(caplog):
     class _Boom:
         @property
         def promoted_strategies(self):
-            sync.warning("held back while the page reads")
+            sync.warning("%s", _ROUTINE_DRIFT_LINE)          # held back while the page reads
             raise RuntimeError("anything")
 
     app = _app(_Boom())
@@ -321,3 +332,89 @@ def test_a_publish_that_raises_still_ends_the_quiet(caplog):
         sync.warning("later")
     said = [r.getMessage() for r in caplog.records if r.name == "tbot.storage.config_sync"]
     assert said == ["later"], said
+
+
+# ------------------------------------------------ NN1: only the routine lines are held back
+def test_the_page_read_hid_a_real_settings_warning(tmp_path, caplog, monkeypatch):
+    """The page's read held back EVERY warning from the two settings loggers, the real ones too:
+    "last-known-good settings unreadable", "could not cache the settings" and "could not reconcile
+    the settings table" are each a thing the operator has to be told, and each was dropped
+    whenever the page happened to be the reader. Only INFO and the routine per-row drift lines
+    (the lines ``config_sync.describe`` writes, and the "environment sets it explicitly" line) are
+    held back. These warnings come out of the real modules, not typed in."""
+    from tbot.app import _quiet_page_read
+    from tbot.config import load_config
+    from tbot.storage import config_sync
+    from tbot.storage.config_table import ConfigTable
+
+    built_in = load_config(env={})
+    bad_cache = tmp_path / "config_cache.json"
+    bad_cache.write_text("{ this is not json")
+    table = ConfigTable(mirror=None, cache_path=bad_cache)
+    blocked = tmp_path / "a_file"
+    blocked.write_text("x")                                   # a file where a directory is needed
+    cannot_cache = ConfigTable(mirror=None, cache_path=blocked / "cache.json")
+
+    def boom(*_a, **_k):
+        raise RuntimeError("the drift check failed")
+
+    monkeypatch.setattr(config_sync, "drift", boom)
+    with caplog.at_level(logging.DEBUG), _quiet_page_read():
+        table.load(built_in)                                  # the unreadable last-known-good file
+        cannot_cache._to_cache({"max_trades_per_day": 7})
+        config_sync.apply_overlay(built_in, {"max_trades_per_day": 7}, env={})
+    said = [r.getMessage() for r in _from_quiet_loggers(caplog) if r.levelno >= logging.WARNING]
+    assert any(m.startswith("last-known-good settings unreadable") for m in said), said
+    assert any(m.startswith("could not cache the settings") for m in said), said
+    assert any(m.startswith("could not reconcile the settings table") for m in said), said
+
+
+def test_a_routine_drift_line_was_logged_on_every_page_read(caplog):
+    """The other direction: the routine lines stay held back, the real line beside them does not.
+    A settings row that differs from its default is said by ``config_sync.describe`` at WARNING,
+    once per row per read (about 1,440 x 5 lines a day at the page's own cadence), and a row the
+    environment overrules is named once per read too. Neither belongs in the log of a page read;
+    both stay in the ordinary read's."""
+    from tbot.app import _quiet_page_read
+    from tbot.config import load_config
+    from tbot.storage.config_sync import apply_overlay
+
+    env = {"TBOT_MAX_DTE": "30"}
+    built_in = load_config(env=env)
+    sync = logging.getLogger("tbot.storage.config_sync")
+    overlay = {"max_trades_per_day": 7, "max_dte": 60}
+    with caplog.at_level(logging.DEBUG):
+        with _quiet_page_read():
+            apply_overlay(built_in, overlay, env=env)
+            sync.warning("could not reconcile the settings table (OSError); using it unchanged")
+        apply_overlay(built_in, overlay, env=env)                        # not in a page read
+    msgs = [r.getMessage() for r in caplog.records if r.name == "tbot.storage.config_sync"]
+    drift_lines = [m for m in msgs if m.startswith("max_trades_per_day:")]
+    env_lines = [m for m in msgs if "max_dte" in m and "environment" in m]
+    assert len(drift_lines) == 1, ("the drift line was held back off the ordinary read and "
+                                   f"logged on the page's, or the reverse: {drift_lines}")
+    assert len(env_lines) == 1, env_lines
+    assert any(m.startswith("could not reconcile") for m in msgs)
+
+
+# ------------------------------------------------ NN5: the docstring said 30 seconds
+def test_the_live_tiers_docstring_said_thirty_seconds_while_the_publish_waited_two_minutes():
+    """``DashboardState.live_tiers`` documents the publish rhythm. It said "at most every 30
+    seconds" after the interval became 120. A comment that gives the wrong number is a
+    measurement nobody can check against the code, so it is held to the constant."""
+    import ast
+    import pathlib
+
+    import tbot.web.api as api
+
+    tree = ast.parse(pathlib.Path(api.__file__).read_text(encoding="utf-8"))
+    cls = next(n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == "DashboardState")
+    body = cls.body
+    doc = None
+    for i, node in enumerate(body):
+        if (isinstance(node, ast.AnnAssign) and getattr(node.target, "id", "") == "live_tiers"
+                and i + 1 < len(body) and isinstance(body[i + 1], ast.Expr)):
+            doc = body[i + 1].value.value
+    assert doc, "the live_tiers attribute lost its docstring"
+    assert f"at most every {LIVE_TIERS_MIN_INTERVAL_S:.0f} seconds" in doc, doc
+    assert "30 seconds" not in doc

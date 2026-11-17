@@ -678,6 +678,12 @@ def test_a_quote_stamped_three_hours_ago_was_drawn_live_zero_seconds(tmp_path: P
     app = _app(clock, builder, recorder=rec)
     state = app.dashboard
     cycle_at = now - dt.timedelta(seconds=21)
+    # G13 (17 Nov 2026): a cycle mark is dated by its book, so the cycle states the age of the
+    # book it read (none: read at the instant the cycle ran), as `get_marks` always does.
+    from tbot.compute.freshmark import Mark
+    state.marks_detail = {OCC: Mark(value=0.50, basis="recorded", effective_age_s=0.0,
+                                    recorded=0.50)}
+    state.marks_detail_at = cycle_at
     state.publish_cycle(CycleResult(at=cycle_at, level=Level.L4_FULL, market_open=True,
                                     news_items=0, clusters=0, candidates=0),
                         marks={OCC: 0.50}, snapshot=None, clusters=[])

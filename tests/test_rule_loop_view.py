@@ -205,6 +205,30 @@ def test_the_error_answer_carries_the_due_fields_as_none(tmp_path, monkeypatch):
     assert missing["due_session"] is None and missing["due_by"] is None
 
 
+def test_a_report_for_today_read_in_the_evening_was_told_it_covered_the_previous_session(tmp_path):
+    """Tue 17 Nov 17:00 ET, an hour after the close. The report on disk is Tuesday's own. The
+    newest session whose report is DUE is Monday's (Tuesday's is due Wednesday 10:00), so the
+    reason fell to the "due is older than latest" branch and said "the report covers the
+    2026-11-16 session; the 2026-11-17 session's report is not due until ...": the report's own
+    date was named wrong. A report that covers the latest completed session says so."""
+    S.write_report(tmp_path, S.report("2026-11-17"))
+    evening = dt.datetime(2026, 11, 17, 17, 0, tzinfo=ET)
+    out = view.payload(_cfg(tmp_path), evening)
+    assert out["stale"] is False
+    assert out["latest_completed_session"] == "2026-11-17" and out["due_session"] == "2026-11-16"
+    assert out["stale_reason"] == "the report covers the 2026-11-17 session", out["stale_reason"]
+
+
+def test_a_report_for_the_due_session_read_in_the_evening_still_says_the_next_is_not_due(tmp_path):
+    """The branch the new one sits before is still reached: Monday's report on Tuesday evening
+    covers Monday, and Tuesday's is not due until Wednesday 10:00."""
+    S.write_report(tmp_path, S.report("2026-11-16"))
+    out = view.payload(_cfg(tmp_path), dt.datetime(2026, 11, 17, 17, 0, tzinfo=ET))
+    assert out["stale"] is False
+    assert "covers the 2026-11-16 session" in out["stale_reason"]
+    assert "2026-11-17 session's report is not due until 2026-11-18 10:00 ET" in out["stale_reason"]
+
+
 def test_a_report_dated_after_the_latest_session_is_not_stale(tmp_path):
     S.write_report(tmp_path, S.report("2026-11-17"))
     assert view.payload(_cfg(tmp_path), TUE_2PM)["stale"] is False

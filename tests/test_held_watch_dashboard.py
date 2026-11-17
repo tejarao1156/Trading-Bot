@@ -17,6 +17,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tbot.broker.base import Fill
+from tbot.compute.freshmark import Mark
 from tbot.engine import CycleResult
 from tbot.ops.health import Level, SourceRegistry
 from tbot.risk.portfolio import Portfolio
@@ -64,9 +65,20 @@ def _state(*, held=(OCC,)) -> DashboardState:
         portfolio=pf, registry=reg)
 
 
-def _publish_cycle(state: DashboardState, *, age_s: float, marks: dict[str, float]) -> None:
-    result = CycleResult(at=_now() - dt.timedelta(seconds=age_s), level=Level.L4_FULL,
-                         market_open=True, news_items=0, clusters=0, candidates=0)
+def _publish_cycle(state: DashboardState, *, age_s: float, marks: dict[str, float],
+                   book_age_s: float = 0.0) -> None:
+    """Publish a cycle that ran ``age_s`` ago and read each mark off a book ``book_age_s`` old.
+
+    G13 (17 Nov 2026): a cycle mark is dated by its BOOK (``Mark.effective_age_s``), read at the
+    instant the cycle ran, not by the cycle. The default book is read at that instant, so a
+    mark's age is the cycle's age, which is what these tests were written against.
+    """
+    at = _now() - dt.timedelta(seconds=age_s)
+    state.marks_detail = {occ: Mark(value=m, basis="recorded", effective_age_s=book_age_s,
+                                    recorded=m) for occ, m in marks.items()}
+    state.marks_detail_at = at
+    result = CycleResult(at=at, level=Level.L4_FULL, market_open=True, news_items=0, clusters=0,
+                         candidates=0)
     state.publish_cycle(result, marks=marks, snapshot=None, clusters=[])
 
 
@@ -100,7 +112,9 @@ def test_the_mark_a_dashboard_showed_was_a_minute_old():
     before_rows = c.get("/api/positions").json()
     before_equity = c.get("/api/account").json()["equity"]
     assert before_rows[0]["mark"] == pytest.approx(1.00)
-    assert WATCH_KEYS.isdisjoint(before_rows[0]), "the payload changed with the watch unpublished"
+    # G13: with the watch unpublished the row still says how old its mark is and whose it is.
+    assert before_rows[0]["mark_source"] == "cycle", "the cycle's own mark was left unlabelled"
+    assert 45.0 <= before_rows[0]["mark_age_s"] <= 56.0
 
     _watch(state, age_s=2.0, marks={OCC: 1.30})
     row = c.get("/api/positions").json()[0]
@@ -124,11 +138,12 @@ def test_a_mark_older_than_the_cycle_s_own_replaced_it():
     that comparison alone: the watch's mark is never allowed to be an OLDER one."""
     state = _state()
     _watch(state, age_s=70.0, marks={OCC: 1.30})
-    _publish_cycle(state, age_s=10.0, marks={OCC: 1.12})
+    _publish_cycle(state, age_s=10.0, marks={OCC: 1.12}, book_age_s=5.0)
     row = _client(state).get("/api/positions").json()[0]
     assert row["mark"] == pytest.approx(1.12)
     assert row["mark_source"] == "cycle"
-    assert 8.0 <= row["mark_age_s"] <= 14.0
+    # G13: dated by the book the cycle read (5 s old when it ran, 10 s ago), not by the cycle.
+    assert 13.0 <= row["mark_age_s"] <= 18.0
 
 
 def test_a_stopped_watch_s_last_mark_was_left_looking_live():
@@ -193,9 +208,16 @@ def test_with_the_watch_off_every_payload_was_the_payload_it_was():
     _publish_cycle(state, age_s=30.0, marks={OCC: 1.00, OCC2: 2.00})
     c = _client(state)
     rows = c.get("/api/positions").json()
-    assert {frozenset(r) for r in rows} == {frozenset(BASE_POSITION_KEYS)}
+    # G13 (17 Nov 2026): "every payload is exactly what it was" no longer holds for the age keys.
+    # A cycle mark is labelled with its own age with the watch off too, so the rows gain the age
+    # keys and the account gains its four; nothing else in any payload moves, and the health
+    # table is still the chain's alone.
+    assert {frozenset(r) for r in rows} == {frozenset(BASE_POSITION_KEYS | WATCH_KEYS)}
+    assert {r["mark_source"] for r in rows} == {"cycle"}
     acct = c.get("/api/account").json()
-    assert WATCH_KEYS.isdisjoint(acct)
+    assert {"marked_at", "mark_age_s", "mark_source", "mark_stale"} <= set(acct)
+    assert acct["mark_source"] == "cycle"
+    assert not {"received_at", "quote_stamp", "quote_age_s", "mark_basis"} & set(acct)
     assert [h["source"] for h in c.get("/api/health").json()] == ["webull_chain"]
     # And the same book with the overlay in play differs ONLY by the additive keys.
     _watch(state, age_s=2.0, marks={OCC: 1.30, OCC2: 2.10})
@@ -274,7 +296,10 @@ def test_a_quote_the_venue_last_changed_three_hours_ago_read_live_zero_seconds()
     receipt and the venue's stamp -- "a measurement makes the book look older, never younger"
     -- so the row is three hours old and stale, never "0 s"."""
     state = _state()
-    _publish_cycle(state, age_s=50.0, marks={OCC: 1.00})
+    # G13: the cycle's mark is from a book FIVE hours old, so the watch's three-hour-old mark is
+    # still the fresher dated one and is the one shown (a cycle mark from a fresh book would win:
+    # see test_a_watch_mark_the_venue_last_changed_three_hours_ago_lost_to_a_fresh_cycle_mark).
+    _publish_cycle(state, age_s=50.0, marks={OCC: 1.00}, book_age_s=5 * 3600.0)
     _watch(state, age_s=0.5, marks={OCC: 1.30}, quote_age_s=3 * 3600.0)
     row = _client(state).get("/api/positions").json()[0]
     assert row["mark_source"] == "watch"
@@ -296,7 +321,7 @@ def test_the_page_drew_a_three_hour_old_quote_as_live_zero_seconds(tmp_path):
 
     state = _state(held=(OCC, OCC2, "TSLA261016C00370000", "TSLA261016C00380000"))
     _publish_cycle(state, age_s=50.0, marks={s: 1.0 for s in (
-        OCC, OCC2, "TSLA261016C00370000", "TSLA261016C00380000")})
+        OCC, OCC2, "TSLA261016C00370000", "TSLA261016C00380000")}, book_age_s=5 * 3600.0)
     at = _now() - dt.timedelta(seconds=1.0)
     quotes = {
         OCC: WatchedQuote(bid=1.25, ask=1.35, quoted_at=at - dt.timedelta(seconds=4)),

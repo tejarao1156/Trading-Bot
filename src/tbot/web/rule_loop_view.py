@@ -134,6 +134,10 @@ def staleness(session_date: dt.date, now: dt.datetime) -> dict[str, Any]:
         reason = (f"the report is for the {session_date.isoformat()} session; the "
                   f"{due.date.isoformat()} session's report was due by "
                   f"{due_by.strftime('%Y-%m-%d %H:%M')} ET")
+    elif session_date >= latest.date:
+        # A report for the latest completed session, read before that session's own report is
+        # due (the evening gap): it covers the latest session, not the older due one. NN4.
+        reason = f"the report covers the {latest.date.isoformat()} session"
     elif due.date < latest.date:
         reason = (f"the report covers the {due.date.isoformat()} session; the "
                   f"{latest.date.isoformat()} session's report is not due until "

@@ -105,9 +105,20 @@ so is a quote whose own stamp is older than the exits' fresh-bid bound
 (`ExitRules.trail_max_quote_age_s`, 30 s, the number `quick_profit_bid` refuses a bid older than,
 read off the rules the engine is exiting on): the position keeps the cycle's mark, labelled the
 cycle's, with its own age. A quote the exits would not sell off is never drawn "live". A watch mark
-older than 15 s (a ticking watch over a slow quote, or a stopped one) is `mark_stale`. The overlay applies only where the watch's reading is newer than the cycle the view
-describes; the cycle's snapshot, marks, history and view are never written by the watch. With the
-watch off (or before its first tick) every payload is exactly what it was.
+older than 15 s (a ticking watch over a slow quote, or a stopped one) is `mark_stale`. The overlay applies, per contract, only where the watch's mark is **dated newer** than the cycle's mark
+of that contract (G13, 17 Nov 2026: it used to compare the watch's time with the cycle's own instant,
+so a cycle that published a mark read off an 80-minute-old book replaced a watch mark seconds old); the
+cycle's snapshot, marks, history and view are never written by the watch.
+
+A **cycle mark is dated by its own book**: `marked_at` is `marks_detail_at` (the instant `get_marks`
+measured the ages at) minus that contract's `Mark.effective_age_s`, `mark_age_s` is now minus that,
+and `mark_stale` is `mark_age_s` over twice the cycle length. A mark whose age is unknown (no
+detail row, NaN, infinite, negative) is `mark_stale: true` with `mark_age_s: null`: unknown is not
+fresh. A lot with no mark at all has `mark_age_s`, `mark_source` and `mark_stale` all `null`. With
+the watch off (or before its first tick) the rows and the account carry these keys too, so a stale
+cycle mark is labelled in both modes; the promise "every payload is exactly what it was" holds
+for everything but those age keys (`/api/account` gains `marked_at`, `mark_age_s`, `mark_source` and
+`mark_stale`, the oldest priced mark's).
 
 No freshmark shift is applied to a watch mark: a book seconds old has no age to correct, the shift
 needs a second spot source the watch does not have, and a modelled number on a fresh book is
