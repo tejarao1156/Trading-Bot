@@ -431,6 +431,73 @@ def test_a_missing_lot_target_key_was_filled_with_a_default(key):
         er.exit_rules_for_position(base, er.LotFields(strategy=MACD_RSI, ask=1.0), config)
 
 
+@pytest.mark.parametrize("dollars", [100.0, 35.0, 5.0])
+def test_a_hand_built_take_profit_was_read_differently_from_the_engine(quiet_build, dollars):
+    """Layer 3 reads ``macd_rsi_take_profit_dollars`` through ``profile_from_config``, as the
+    app's own hook does. The paper config pins the key to 30, so a config built by hand is the
+    only way to see the reader's own rule: a dial outside 20 to 40 is the shipped 30.0, never
+    the number given (100 and 5 here); a dial inside the range is used as it is (35)."""
+    app = quiet_build({})
+    at = CLEAR_DAY - dt.timedelta(minutes=5)
+    occ = "TSLA261120C00402000"
+    app.macd_rsi.log.note_entry(CLEAR_DAY.date(), signal_key="k|call", occ=occ, filled_at=at,
+                                side="call", qty=1)
+    hand_built = {**app.config, "macd_rsi_take_profit_dollars": dollars}
+    _exit_hook, take_profit_hook = app_module._macd_rsi_hooks(
+        hand_built, app.bar_stage, app.macd_rsi)
+    engine_target = take_profit_hook(_macd_lot(occ, at))
+    expected = dollars if 20.0 <= dollars <= 40.0 else DEFAULTS["macd_rsi_take_profit_dollars"]
+    assert engine_target == expected, "the engine's reader changed; this test must follow it"
+    base = er.exit_rules_at(CLEAR_DAY, hand_built)
+    mine = er.exit_rules_for_position(base, er.LotFields(strategy=MACD_RSI, ask=1.5), hand_built)
+    assert mine.quick_profit_enabled is True
+    assert mine.quick_profit_dollars == engine_target
+
+
+class _RecordingConfig(dict):
+    """A config that records every key anyone looks up, by subscript, ``get`` or ``in``."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.seen: set[str] = set()
+
+    def __getitem__(self, key):
+        self.seen.add(key)
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        self.seen.add(key)
+        return super().get(key, default)
+
+    def __contains__(self, key):
+        self.seen.add(key)
+        return super().__contains__(key)
+
+
+def test_a_key_the_exit_layers_read_was_missing_from_the_declared_keys():
+    """The declared key lists are what a rule freezer will copy into a frozen config. A key a
+    layer reads that is not on them would be missing from that config (a refusal at replay time,
+    or worse a silent default in a reader that has one). Each layer is run on a config that
+    records its reads; the keys it read must be exactly the ones it declares, and the layers
+    together exactly the union."""
+    base = _default_config()
+    layer1 = _RecordingConfig(base)
+    rules = er.exit_rules_from_config(layer1)
+    assert layer1.seen == set(er.EXIT_RULES_CONFIG_KEYS)
+
+    layer2 = _RecordingConfig(base)
+    er.exit_rules_at(CLEAR_DAY, layer2, schedule=[])
+    assert layer2.seen == set(er.EXIT_RULES_CONFIG_KEYS), "the release flatten reads the build's keys"
+
+    layer3 = _RecordingConfig(base)
+    er.exit_rules_for_position(rules, er.LotFields(strategy=MACD_RSI, ask=1.0), layer3)
+    assert layer3.seen == set(er.EXIT_RULES_LAYER3_CONFIG_KEYS)
+
+    assert set(er.EXIT_RULES_ALL_CONFIG_KEYS) \
+        == layer1.seen | layer2.seen | layer3.seen
+    assert set(er.EXIT_RULES_ALL_CONFIG_KEYS) <= set(base), "a declared key the config lacks"
+
+
 def test_an_ask_that_is_not_a_number_was_read_as_a_two_sided_book():
     """``ask`` is unknown when it is missing; it is never read as a price (profit_target_rules)."""
     config = _default_config()
@@ -441,22 +508,33 @@ def test_an_ask_that_is_not_a_number_was_read_as_a_two_sided_book():
 
 
 # ========================================================================= isolation
-def test_importing_the_exit_rules_copy_loaded_the_order_path():
-    """A fresh interpreter: the copy, and all three layers run, load no engine, app, capital
-    module or settings writer (T1.0's list). Run from this checkout's own source."""
-    forbidden = ("tbot.engine", "tbot.app", "tbot.capital", "tbot.storage.config_sync",
-                 "tbot.web", "tbot.paper_trading.web")
+FORBIDDEN_PREFIXES = ("tbot.engine", "tbot.app", "tbot.capital", "tbot.storage.config_sync",
+                      "tbot.web", "tbot.paper_trading.web", "tbot.llm")
+"""Module prefixes the exit rules copy must never load (T1.0's list, plus the model layer)."""
+ALLOWED_BROKER_MODULES = ("tbot.broker", "tbot.broker.base", "tbot.broker.fees")
+"""The only broker modules it may load: the package, the order types and the fee schedule."""
+
+
+def _modules_the_copy_must_not_load(extra_import: str = "") -> list[str]:
+    """Run the three layers in a fresh interpreter and list every forbidden module it loaded.
+
+    ``extra_import`` is a line of code run first, so a test can plant an import and prove the
+    check sees it. Run from this checkout's own source."""
     code = (
         "import sys, datetime as dt\n"
         "import tbot\n"
+        f"{extra_import}\n"
         "from tbot.config import load_config\n"
         "from tbot.market_calendar import ET\n"
         "from tbot.shadow_learning.rules import exit_rules as er\n"
         "c = dict(load_config({}))\n"
         "r = er.exit_rules_at(dt.datetime(2026, 11, 18, 11, 0, tzinfo=ET), c)\n"
         "er.exit_rules_for_position(r, er.LotFields(strategy='macd_rsi', ask=1.0), c)\n"
-        f"bad = sorted(m for m in sys.modules if any(m == f or m.startswith(f + '.') "
-        f"for f in {forbidden!r}))\n"
+        f"forbidden = {FORBIDDEN_PREFIXES!r}\n"
+        f"allowed_broker = {ALLOWED_BROKER_MODULES!r}\n"
+        "bad = sorted(m for m in sys.modules\n"
+        "             if any(m == f or m.startswith(f + '.') for f in forbidden)\n"
+        "             or (m.startswith('tbot.broker.') and m not in allowed_broker))\n"
         "print(tbot.__file__)\n"
         "print(bad)\n"
     )
@@ -468,7 +546,30 @@ def test_importing_the_exit_rules_copy_loaded_the_order_path():
     assert done.returncode == 0, done.stderr
     where, bad = done.stdout.strip().splitlines()[-2:]
     assert pathlib.Path(where).resolve() == (SRC_TBOT / "__init__.py").resolve()
-    assert bad == "[]", f"the exit rules copy loaded {bad}"
+    return ast.literal_eval(bad)
+
+
+def test_importing_the_exit_rules_copy_loaded_the_order_path():
+    """A fresh interpreter: the copy, and all three layers run, load no engine, app, capital
+    module, settings writer, web module or model layer, and no broker module other than the
+    order types and the fee schedule (T1.0's list)."""
+    assert _modules_the_copy_must_not_load() == []
+
+
+@pytest.mark.parametrize("planted, expected", [
+    ("import tbot.broker.webull", "tbot.broker.webull"),        # the venue adapter
+    ("import tbot.broker.simulator", "tbot.broker.simulator"),
+    ("import tbot.llm.client", "tbot.llm.client"),              # the model layer
+])
+def test_an_isolation_check_missed_a_broker_or_model_import(planted, expected):
+    """The check above is only worth its name if a planted import fails it. A broker module
+    other than ``base`` and ``fees``, or anything under ``tbot.llm``, is seen by name."""
+    assert expected in _modules_the_copy_must_not_load(planted)
+
+
+def test_the_allowed_broker_modules_are_not_flagged():
+    """The two broker modules the order types and the fee schedule live in stay allowed."""
+    assert _modules_the_copy_must_not_load("import tbot.broker.base, tbot.broker.fees") == []
 
 
 def test_the_exit_rules_copy_names_no_default_where_the_live_build_reads_a_key():
