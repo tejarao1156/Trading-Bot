@@ -80,6 +80,11 @@ __all__ = [
     "R17_PINNED",
     "R17_ROLLBACK",
     "REAL_MONEY_VENUES",
+    "RULE_LOOP_PINNED",
+    "RULE_LOOP_ROLLBACK",
+    "RULE_LOOP_SWITCHES",
+    "RULE_PROMOTION_GATE_PINNED",
+    "RULE_PROMOTION_GATE_ROLLBACK",
     "RUN_NOW_TRIGGER_PINNED",
     "RUN_NOW_TRIGGER_ROLLBACK",
     "SHADOW_AUTO_PROMOTION_PINNED",
@@ -2342,6 +2347,28 @@ DEFAULTS: dict[str, Any] = {
     # no deploy and is one row to SET, not clear: `run_now_trigger_enabled` false, then a
     # restart.
     "run_now_trigger_enabled": True,
+    # --- the nightly learning loop and the Apply gate (LEARNING-LOOP, 17 Nov 2026) ---
+    # CLAUDE.md section 5 (LEARNING-LOOP) and section 7 (the dashboard's write controls). Two
+    # switches, each with its own pin and rollback row below.
+    #
+    # `rule_loop_enabled`: the nightly loop (T3.4, `scripts/rule_loop.py nightly`) replays the
+    # registered rules and controls on the day's recorded data after the close and writes only
+    # its own database and report. It places no order and writes no setting. The operator
+    # accepted the loop's plan "as recommended" on 17 Nov 2026 (about 00:24 ET: decisions
+    # P1-P3, P5-P12, P14-P15, P19-P23, among them P10, the nightly runner). **Paper only, and
+    # enforced**: `RULE_LOOP_PINNED` holds a prod profile (or any real-money venue's credentials)
+    # at OFF, whatever a row or a line says. The key is NEW, so no stale settings row can
+    # outrank it. Rollback needs no deploy and is one row to SET, not clear: `rule_loop_enabled`
+    # false, then the next evening's run does nothing. **Not claimed: any edge.**
+    "rule_loop_enabled": True,
+    # `rule_promotion_gate_enabled`: Apply of a `long_term` proposal needs an approved promotion
+    # row in the loop's database (T3.6, decision P5, accepted as recommended on 17 Nov 2026).
+    # ON for every profile. Off only removes a restriction: Apply then works as it did before
+    # 17 Nov 2026, so paper may lift it, and `RULE_PROMOTION_GATE_PINNED` holds a prod profile
+    # ON (a prod profile refuses Apply anyway). Rollback needs no deploy and is one row to SET,
+    # not clear: `rule_promotion_gate_enabled` false, then a restart. Read at each Apply, from
+    # the configuration the dashboard holds, so a restart is what makes a new row take effect.
+    "rule_promotion_gate_enabled": True,
     # --- opening_drive earn-back (DRIVE-EARN-BACK, 11 Nov 2026) --- CLAUDE.md section 5.
     # `opening_drive` has been locked out of real trading since 29 Oct 2026 (32% win rate).
     # `tbot.shadow_learning.learning.drive_earn_back` makes its readiness visible every night (reusing
@@ -3221,6 +3248,59 @@ is: the built-in default (``True``) IS the paper decision, so deleting the ``Fal
 re-seeds ``True`` and silently undoes the rollback. :func:`standing_rollback_rows` names it
 so :mod:`tbot.storage.config_sync` leaves it."""
 
+RULE_LOOP_PINNED: dict[str, Any] = {"rule_loop_enabled": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says
+(LEARNING-LOOP T3.4, 17 Nov 2026).
+
+The nightly learning loop replays custom rules on recorded paper data. It is the paper
+account's own research tool: a prod profile, or any real-money venue's credentials, runs it OFF
+at every door, the same pattern :data:`SHADOW_AUTO_PROMOTION_PINNED` already uses. A separate
+dict from :data:`PROD_PINNED` for the same reason that one is. :func:`enforce_profile` applies it
+after the environment AND after the settings table, judged with ``is not`` so a ``0`` or a string
+does not slip by.
+"""
+
+RULE_LOOP_ROLLBACK: dict[str, Any] = {"rule_loop_enabled": False}
+"""The one row that turns the nightly loop back off (LEARNING-LOOP T3.4): the switch false.
+
+A row to **keep**, not to clear, for the reason :data:`RUN_NOW_TRIGGER_ROLLBACK`'s is: the
+built-in default (``True``) IS the paper decision, so deleting the ``False`` row re-seeds
+``True`` and silently undoes the rollback. The key is NEW, so no old default can have seeded a
+stale ``False``. :func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync`
+leaves it. The switch stops FUTURE nightly runs only: the loop's database and report stay on
+disk as they are.
+"""
+
+RULE_PROMOTION_GATE_PINNED: dict[str, Any] = {"rule_promotion_gate_enabled": True}
+"""Keys a PROD profile runs at exactly this value, whatever any source says
+(LEARNING-LOOP T3.6, 17 Nov 2026).
+
+The Apply gate is a restriction: it makes ``long_term``'s Apply refuse without an approved loop
+promotion. It is ON for every profile. Paper may lift it (off only removes a restriction); a prod
+profile, or any real-money venue's credentials, is held ON at every door. This is the one pin in
+this file that holds a switch ON and not OFF, because the safe state here is the restricted one.
+Prod refuses Apply anyway (``tbot.web.api._resolve_long_term_proposal`` re-checks the profile), so
+the pin is defence in depth, not the only door. :func:`enforce_profile` applies it after the
+environment AND after the settings table, judged with ``is not`` so a ``1``, a string or ``None``
+is replaced by the real boolean.
+"""
+
+RULE_PROMOTION_GATE_ROLLBACK: dict[str, Any] = {"rule_promotion_gate_enabled": False}
+"""The one row that lifts the Apply gate (LEARNING-LOOP T3.6): the switch false, which puts
+Apply back to what it was before 17 Nov 2026 (a human click alone).
+
+A row to **keep**, not to clear: the built-in default (``True``) is the restricted state, so
+deleting the ``False`` row re-seeds ``True`` and silently undoes the rollback. The key is NEW,
+so no old default can have seeded a stale ``False``. :func:`standing_rollback_rows` names it so
+:mod:`tbot.storage.config_sync` leaves it. Only a paper profile can hold it (see
+:data:`RULE_PROMOTION_GATE_PINNED`).
+"""
+
+RULE_LOOP_SWITCHES: tuple[str, ...] = ("rule_loop_enabled", "rule_promotion_gate_enabled")
+"""Both learning-loop switches, in the order the boot line shows them
+(``tbot.learning.rule_loop_boot.report_rule_loop_switches``). One list, kept here so the boot
+line and the tests name the keys without spelling them a second time."""
+
 SHADOW_AUTO_PROMOTION_ROLLBACK: dict[str, Any] = {"shadow_auto_promotion_enabled": False}
 """The one row that puts shadow auto-promotion back off (SHADOW-AUTO-PROMOTE): the switch
 false.
@@ -3823,6 +3903,11 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # `--apply` would delete it and re-seed the paper default (True) under the rollback.
     kept |= frozenset(k for k, v in RUN_NOW_TRIGGER_ROLLBACK.items()
                       if k in rows and rows[k] is v)
+    # LEARNING-LOOP (17 Nov 2026): the way back is one row per switch (the nightly loop off; the
+    # Apply gate lifted), both NEW keys with no stale seeded copy. A bare `--apply` would delete
+    # either and re-seed the paper default (True) under the rollback. A bool only, judged with `is`.
+    for rollback in (RULE_LOOP_ROLLBACK, RULE_PROMOTION_GATE_ROLLBACK):
+        kept |= frozenset(k for k, v in rollback.items() if k in rows and rows[k] is v)
     return kept | watch | exit_fill
 
 
@@ -4218,6 +4303,22 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r is the paper account's on-demand run-now trigger; using "
                     "%r. Mid-day pipeline runs happen on paper only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # LEARNING-LOOP (17 Nov 2026): the nightly loop is the paper account's own research tool.
+        # A prod profile (or any real-money venue's credentials) runs it OFF at every door.
+        for key, pinned in RULE_LOOP_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r is the paper account's nightly rule loop; using %r. The "
+                    "loop runs on paper only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # LEARNING-LOOP (17 Nov 2026): the Apply gate is a restriction, so prod holds it ON.
+        # Judged with `is not`: a `1`, a string or None is replaced by the real boolean.
+        for key, pinned in RULE_PROMOTION_GATE_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r would lift the Apply gate; using %r. Only a paper profile may "
+                    "lift a restriction on Apply", key, cfg[key], pinned)
                 cfg[key] = pinned
         # DRIVE-TRIGGER (13 Oct 2026): the earlier trigger and the one-minute re-entry gap are the
         # paper account's own decision. A FLOOR, because for both a higher number is the safer

@@ -377,6 +377,10 @@ _PENDING_KEYS = frozenset({
     "source_alpaca_enabled",
     "source_x_syndication_enabled",
     "source_google_news_enabled",
+    # pending LEARNING-LOOP: read by the G8 nightly (ll/g8). The nightly runner reads the literal
+    # key from the resolved configuration; it is not merged yet. When it merges this test fails
+    # with "now read by the system": delete this line in that merge.
+    "rule_loop_enabled",
 })
 
 # ``data_dir`` is named by no module, yet setting TBOT_DATA_DIR really does move
