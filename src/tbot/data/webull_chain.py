@@ -2524,7 +2524,6 @@ class WebullChainBuilder:
                    for i in range(0, len(symbols), SYMBOLS_PER_REQUEST)]
         if not batches:
             return out, asked
-        reader = self._reader
         width = self._chain_concurrency
 
         def send(batch: list[str]) -> Any:
@@ -2532,7 +2531,7 @@ class WebullChainBuilder:
             # type is logged, because the text of an exception from a credentialed call may
             # carry a credential (the reader redacts its own).
             try:
-                return reader.snapshot_attempt(batch)
+                return self._reader.snapshot_attempt(batch)
             except Exception as exc:
                 log.warning("webull_chain: a snapshot batch of %d raised %s; counted as that "
                             "batch's failure", len(batch), type(exc).__name__)
@@ -2560,7 +2559,7 @@ class WebullChainBuilder:
                     if request_cap is not None and sent >= request_cap:
                         stop = True
                         break
-                    if breaker_opened or reader.breaker_reason() is not None:
+                    if breaker_opened or self._reader.breaker_reason() is not None:
                         stop = True
                         break
                     at = self._dispatch_instant(now)
@@ -2607,8 +2606,8 @@ class WebullChainBuilder:
                     if attempt is None or breaker_opened:
                         continue
                     try:
-                        reader.settle_snapshot_attempt(attempt)
-                        breaker_opened = reader.breaker_reason() is not None
+                        self._reader.settle_snapshot_attempt(attempt)
+                        breaker_opened = self._reader.breaker_reason() is not None
                     except Exception as exc:
                         log.warning("webull_chain: could not count a snapshot outcome toward "
                                     "the breaker (%s)", type(exc).__name__)

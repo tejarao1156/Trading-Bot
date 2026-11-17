@@ -105,6 +105,7 @@ def test_the_three_operation_clients_shared_one_data_client_built_once(monkeypat
     import webull.data.data_client as sdk_data
     monkeypatch.setattr(sdk_client, "ApiClient", FakeApi)
     monkeypatch.setattr(sdk_data, "DataClient", FakeData)
+    monkeypatch.setattr(wq, "_silence_sdk_logging", lambda client: None)   # no global side effect
     q = WebullQuotes(app_key="k", app_secret="s")
     start = threading.Barrier(3, timeout=5)
 
