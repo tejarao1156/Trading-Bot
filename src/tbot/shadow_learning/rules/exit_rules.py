@@ -66,7 +66,9 @@ from tbot.shadow_learning.compute.macd_rsi import STRATEGY as MACD_RSI
 from tbot.shadow_learning.compute.macd_rsi import profile_from_config
 
 __all__ = [
+    "EXIT_RULES_ALL_CONFIG_KEYS",
     "EXIT_RULES_CONFIG_KEYS",
+    "EXIT_RULES_LAYER3_CONFIG_KEYS",
     "FIELDS_LEFT_AT_DATACLASS_DEFAULT",
     "ExitConfigError",
     "LotFields",
@@ -135,7 +137,16 @@ FIELDS_LEFT_AT_DATACLASS_DEFAULT: tuple[str, ...] = (
 )
 """``ExitRules`` fields the bot does not set from the config. They keep the dataclass default."""
 
-_LOT_TARGET_KEYS: tuple[str, ...] = ("profile", "macd_rsi_enabled", "macd_rsi_take_profit_dollars")
+EXIT_RULES_LAYER3_CONFIG_KEYS: tuple[str, ...] = (
+    "macd_rsi_enabled", "macd_rsi_take_profit_dollars", "profile")
+"""Every config key layer 3 reads (:func:`exit_rules_for_position`). A mapping that lacks one is
+refused. The release flatten (layer 2) reads no config key of its own: it reads the rules."""
+
+EXIT_RULES_ALL_CONFIG_KEYS: tuple[str, ...] = tuple(
+    sorted(set(EXIT_RULES_CONFIG_KEYS) | set(EXIT_RULES_LAYER3_CONFIG_KEYS)))
+"""Every config key the three layers read. A frozen config must hold all of them.
+``tests/test_rules_exit_rules_drift_from_the_live_build.py`` runs each layer on a config that
+records its reads and fails if the layers read a key that is not listed here."""
 
 
 def exit_rules_field_sources() -> dict[str, set[str]]:
@@ -249,10 +260,11 @@ def exit_rules_for_position(rules: ExitRules, lot: LotFields,
     * the lot is not the strategy's.
 
     The target is read the way the app's hook reads it,
-    ``tbot.shadow_learning.compute.macd_rsi.profile_from_config``. That reader keeps its own
-    rule for a dial outside its range: the shipped default, and an error line.
+    ``tbot.shadow_learning.compute.macd_rsi.profile_from_config``, given only the one key it
+    needs. That reader keeps its own rule for a dial outside its range (20 to 40): the shipped
+    default, and an error line.
     """
-    _require(config, _LOT_TARGET_KEYS, "exit_rules_for_position")
+    _require(config, EXIT_RULES_LAYER3_CONFIG_KEYS, "exit_rules_for_position")
     profile = config["profile"]
     if not isinstance(profile, str):
         raise ExitConfigError(f"profile must be text, got {profile!r}")
@@ -260,6 +272,10 @@ def exit_rules_for_position(rules: ExitRules, lot: LotFields,
         return rules
     target = None
     if lot.strategy == MACD_RSI:
-        symbol = str(config.get("symbol") or DEFAULTS["symbol"])
-        target = profile_from_config(config, symbol).take_profit_dollars
+        # The reader gets only the key this layer declares. The target depends on nothing else,
+        # and the reader's other dials (RSI bands, ADX, the fires cap) are not this layer's. The
+        # symbol is on the profile but never touches the target.
+        only_the_target = {
+            "macd_rsi_take_profit_dollars": config["macd_rsi_take_profit_dollars"]}
+        target = profile_from_config(only_the_target, DEFAULTS["symbol"]).take_profit_dollars
     return profit_target_rules(rules, target, lot.ask)
