@@ -21,7 +21,6 @@ from __future__ import annotations
 import itertools
 import sys
 import threading
-import time
 from types import SimpleNamespace
 
 import pytest

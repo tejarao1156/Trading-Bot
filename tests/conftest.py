@@ -1159,3 +1159,32 @@ def _no_test_spawns_pmset():
     cadence.run_ioreg = lambda timeout_s=2.0: None
     yield original          # a test that checks the real runners asks for this fixture by name
     cadence.run_pmset, cadence.run_ioreg = original
+
+
+@pytest.fixture
+def real_chain_concurrency():
+    """Opt out of ``_the_chain_fetch_asks_one_batch_at_a_time_unless_a_test_asks``.
+
+    A test that is about the module's own default (``CHAIN_CONCURRENCY``) requests this
+    fixture and then reads the constant as shipped. Nothing else should ask for it.
+    """
+
+
+@pytest.fixture(autouse=True)
+def _the_chain_fetch_asks_one_batch_at_a_time_unless_a_test_asks(request, monkeypatch):
+    """No test's result depends on the order parallel option-snapshot batches finish in.
+
+    R4 (17 Nov 2026) keeps ``CHAIN_CONCURRENCY`` (3) requests in flight in the chain
+    builder. A fake reader that records its calls in a list, or moves a fake clock inside a
+    call, is written for one request at a time; run from three threads it would give a
+    different order each run. So every test builds the builder at 1, which is the rollback
+    and the old loop byte for byte, unless the test is about parallel batches. Those pass
+    ``concurrency=`` to the builder themselves (``tests/test_webull_chain_concurrency.py``)
+    or request ``real_chain_concurrency``. The constant is replaced by name with ``raising``
+    left True, so a rename fails every test at setup instead of quietly guarding nothing.
+    """
+    if "real_chain_concurrency" in request.fixturenames:
+        return
+    import tbot.data.webull_chain as webull_chain
+
+    monkeypatch.setattr(webull_chain, "CHAIN_CONCURRENCY", 1)

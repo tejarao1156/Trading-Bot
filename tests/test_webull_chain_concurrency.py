@@ -33,7 +33,7 @@ import pytest
 
 import tbot.data.webull_chain as wc
 import tbot.data.webull_quotes as wq
-from tbot.data.webull_chain import SYMBOLS_PER_REQUEST, WebullChainBuilder
+from tbot.data.webull_chain import WebullChainBuilder
 from tests.test_the_open_time_breaker import (
     _Api,
     _Clock,
@@ -314,7 +314,7 @@ def test_a_worker_thread_touched_the_request_limiter(tmp_path):
     b = _builder(reader, tmp_path, concurrency=3)
     proxy = LimiterProxy(b._snapshot_limiter)
     b._snapshot_limiter = proxy
-    out, asked = _ask(b, _syms(60))
+    out, _asked = _ask(b, _syms(60))
     me = threading.get_ident()
     assert len(out) == 60
     assert proxy.calls, "the limiter was never called"
@@ -559,6 +559,7 @@ def test_parallel_batches_built_a_different_book_than_serial_order(tmp_path):
     def book(concurrency, sub):
         reader = Jittery(listing_pages=[rows], answers=dict(answers),
                          stock=_stock({"t": BOOK_NOW}))
+        (tmp_path / sub).mkdir()
         b = WebullChainBuilder(
             reader, tmp_path / sub, rate_ledger_dir=tmp_path / sub / "rate",
             concurrency=concurrency, wall_clock=lambda: BOOK_NOW)
@@ -605,7 +606,7 @@ def test_three_batches_that_timed_out_together_opened_the_breaker(tmp_path):
     at a time that is a failure count of 1, 0, 1, 2: the breaker stays shut. With 3 in flight
     the two slow timeouts finish AFTER the fast answer and, counted as they arrive, three
     failures in a row opened the breaker for 30 s and the cycle lost its book."""
-    q, api, b, clock, _lanes = _real(tmp_path, ["timeout", "ok", "timeout", "timeout"])
+    q, _api, b, clock, _lanes = _real(tmp_path, ["timeout", "ok", "timeout", "timeout"])
     out, _asked = _ask(b, _symbols(80), clock=clock)
     assert q.breaker_reason() is None, "parallel timeouts opened a breaker serial order would not"
     assert q._failures == 0, "the retries answered, so the run ends clear"
@@ -663,7 +664,7 @@ def test_parallel_opened_the_breaker_where_serial_order_would_not(tmp_path, monk
     n_runs = 0
     for length in range(1, 5):
         for seq in itertools.product(_OUT, repeat=length):
-            q, api, b, clock, _lanes = _real(tmp_path, list(seq), sub=f"p{n_runs}")
+            q, _api, b, clock, _lanes = _real(tmp_path, list(seq), sub=f"p{n_runs}")
             counted: list[int] = []
             orig = q.settle_snapshot_attempt
             q.settle_snapshot_attempt = lambda a, orig=orig, counted=counted: (

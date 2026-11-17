@@ -160,10 +160,12 @@ having two answers.
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import logging
 import math
 import os
 import sys
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -1976,6 +1978,51 @@ def _clamp_bar_count(count: Any) -> int:
     return max(1, min(BAR_COUNT_MAX, n))
 
 
+def _under_the_breaker_lock(method):
+    """Run a breaker method with ``self._breaker_lock`` held.
+
+    R4 (17 Nov 2026): the chain builder keeps several option-snapshot requests in flight,
+    so the counters below can be reached from more than one thread. The lock is re-entrant
+    and is held for the whole method, so a count, the escalation sets and the deadline
+    always change together. The dispatcher still counts outcomes from ONE thread, in
+    dispatch order (:meth:`WebullQuotes.settle_snapshot_attempt`); this lock is what keeps
+    the other callers (the listing, the stock print, the watch) from interleaving with it.
+    """
+    @functools.wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._breaker_lock:
+            return method(self, *args, **kwargs)
+    return locked
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotAttempt:
+    """ONE option-snapshot request, sent and read, and NOT yet counted toward the breaker.
+
+    Made by :meth:`WebullQuotes.snapshot_attempt` on a worker thread, counted by
+    :meth:`WebullQuotes.settle_snapshot_attempt` on the dispatcher thread, in the order the
+    requests were SENT. Why the two are apart is in the docstring of the second.
+
+    ``n`` is how many symbols were asked. ``sent_at`` is the breaker clock at the moment the
+    request left, or ``None`` when it never left (the breaker was open): an attempt that was
+    never sent is never counted. ``answers`` holds the rows the venue answered, keyed by
+    symbol, empty when the request failed or answered nothing readable. ``error`` is the
+    request's own failure and ``kind`` its class (``timeout``, ``rate_limit``,
+    ``connection``, ``server`` or ``unclassified``), both ``None`` when the venue answered.
+    """
+
+    n: int
+    sent_at: float | None
+    answers: dict[str, Snapshot]
+    error: BaseException | None = None
+    kind: str | None = None
+
+    @property
+    def timed_out(self) -> bool:
+        """True when the request failed by timing out: the only failure worth asking again."""
+        return self.kind == FAILURE_TIMEOUT
+
+
 class WebullQuotes:
     """Option quotes from Webull. Reads; cannot trade.
 
@@ -2008,6 +2055,10 @@ class WebullQuotes:
         self._region = region
         self._connect_timeout_s = float(connect_timeout_s)
         self._read_timeout_s = float(read_timeout_s)
+        # R4: the SDK clients are built once, under this lock, however many threads ask first.
+        self._build_lock = threading.RLock()
+        # R4: held for the whole of `_record_failure` and `_record_success`.
+        self._breaker_lock = threading.RLock()
         self._api: Any = None
         # `_instrument_api` (listing) and `_market_api` (equity snapshot) are
         # the two new operations G1 adds. Each is cached separately, exactly
@@ -2178,8 +2229,12 @@ class WebullQuotes:
         endpoint, so the only thing separating a quote from a real-money order
         is which class is constructed.
         """
+        # Built once, under a lock (R4): two worker threads asking at the same moment must
+        # not each build a client (two token checks, one client thrown away mid-request).
         if self._api is None:
-            self._api = self._build_data_client().option_market_data
+            with self._build_lock:
+                if self._api is None:
+                    self._api = self._build_data_client().option_market_data
         return self._api
 
     def _instrument_client(self) -> Any:
@@ -2191,7 +2246,9 @@ class WebullQuotes:
         second feature.
         """
         if self._instrument_api is None:
-            self._instrument_api = self._build_data_client().instrument
+            with self._build_lock:
+                if self._instrument_api is None:
+                    self._instrument_api = self._build_data_client().instrument
         return self._instrument_api
 
     def _market_client(self) -> Any:
@@ -2199,7 +2256,9 @@ class WebullQuotes:
         client). Same client as :meth:`_client` and :meth:`_instrument_client`.
         """
         if self._market_api is None:
-            self._market_api = self._build_data_client().market_data
+            with self._build_lock:
+                if self._market_api is None:
+                    self._market_api = self._build_data_client().market_data
         return self._market_api
 
     def _build_data_client(self) -> Any:
@@ -2208,10 +2267,19 @@ class WebullQuotes:
         One ``ApiClient`` -- one per-host breaker, one silenced logger, one
         pinned retry policy -- no matter how many of :meth:`_client`,
         :meth:`_instrument_client` and :meth:`_market_client` a caller ends up
-        using in a cycle.
+        using in a cycle, and no matter how many threads ask at once (R4: the
+        build runs under :attr:`_build_lock`, and a thread that waited for it
+        finds the client already built).
         """
         if self._sdk_data is not None:
             return self._sdk_data
+        with self._build_lock:
+            if self._sdk_data is not None:
+                return self._sdk_data
+            return self._make_data_client()
+
+    def _make_data_client(self) -> Any:
+        """The body of :meth:`_build_data_client`. Call it only with the lock held."""
         try:
             from webull.core.client import ApiClient
             from webull.data.data_client import DataClient
@@ -2271,8 +2339,10 @@ class WebullQuotes:
         return text[:200]
 
     def _breaker_open(self) -> bool:
-        return (self._open_until is not None
-                and self._clock() < self._open_until)
+        # One read of the deadline, then the clock. Two reads of `_open_until` let a close on
+        # another thread land between them and compare the clock with `None` (R4).
+        until = self._open_until
+        return until is not None and self._clock() < until
 
     def breaker_reason(self) -> str | None:
         """``"<host>: breaker open (Ns)"``, or ``None`` while it is closed.
@@ -2282,11 +2352,13 @@ class WebullQuotes:
         quiet cycle from a tripped one without asking separately, and the
         chain builder logs one line a cycle that needs to say which.
         """
-        if not self._breaker_open():
+        until = self._open_until
+        if until is None or not self._clock() < until:
             return None
-        remaining = max(0.0, self._open_until - self._clock())
+        remaining = max(0.0, until - self._clock())
         return f"{self._endpoint}: breaker open ({remaining:.0f}s)"
 
+    @_under_the_breaker_lock
     def _record_failure(self, exc: BaseException, n: int,
                         source: str = "snapshot", *,
                         sent: float | None = None) -> None:
@@ -2363,6 +2435,7 @@ class WebullQuotes:
                 self._endpoint, cooldown,
                 _opening_note(rate_limited, only_timeouts, connection_errors))
 
+    @_under_the_breaker_lock
     def _record_success(self, source: str = "snapshot", *,
                         forget: bool = True,
                         sent: float | None = None) -> None:
@@ -2529,22 +2602,87 @@ class WebullQuotes:
             self._record_success(
                 "snapshot", forget=every_batch_answered
                 and i + MAX_SYMBOLS_PER_REQUEST >= len(wanted), sent=sent_at)
-            try:
-                body = resp.json() if hasattr(resp, "json") else resp
-            except Exception:
-                log.warning("webull quotes: snapshot body was not readable JSON")
-                continue
-            if not isinstance(body, list):
-                log.warning("webull quotes: snapshot returned %s, not a list",
-                            type(body).__name__)
-                continue
-            for row in body:
-                if not isinstance(row, dict):
-                    continue
-                snap = quote_from_snapshot(row)
-                if snap is not None:
-                    out[snap.quote.occ_symbol] = snap
+            out.update(self._snapshot_rows(resp))
         return out
+
+    @staticmethod
+    def _snapshot_rows(resp: Any) -> dict[str, Snapshot]:
+        """The rows of one answered snapshot request, keyed by symbol. Empty, with a warning,
+        when the body is not readable JSON or not a list. Reads only its argument."""
+        out: dict[str, Snapshot] = {}
+        try:
+            body = resp.json() if hasattr(resp, "json") else resp
+        except Exception:
+            log.warning("webull quotes: snapshot body was not readable JSON")
+            return out
+        if not isinstance(body, list):
+            log.warning("webull quotes: snapshot returned %s, not a list",
+                        type(body).__name__)
+            return out
+        for row in body:
+            if not isinstance(row, dict):
+                continue
+            snap = quote_from_snapshot(row)
+            if snap is not None:
+                out[snap.quote.occ_symbol] = snap
+        return out
+
+    def snapshot_attempt(self, symbols: list[str]) -> SnapshotAttempt:
+        """ONE option-snapshot request, with no breaker bookkeeping. Safe from several threads.
+
+        This is the worker half of R4's parallel batches. It sends one request of at most
+        :data:`MAX_SYMBOLS_PER_REQUEST` symbols and reads the answer. It never changes a
+        failure count, an opening or a deadline: counting is :meth:`settle_snapshot_attempt`,
+        done by ONE thread in the order the requests were sent. What it touches, all safe from
+        several threads: :meth:`_breaker_open` (one read of one attribute and the clock),
+        :meth:`_client` (built once, under :attr:`_build_lock`), the SDK's per-request path
+        (each call builds its own request, headers and ``requests`` session; read from the
+        installed SDK 3.0.0, never run from several threads against the venue before R4) and
+        :func:`classify_failure` (pure).
+
+        Never raises for a venue state: a failed request comes back as an attempt with
+        ``error`` set. A caller bug, more symbols than one request may carry, raises
+        ``ValueError`` (the venue answers 417 past the cap).
+        """
+        wanted = list(symbols)
+        if len(wanted) > MAX_SYMBOLS_PER_REQUEST:
+            raise ValueError(
+                f"webull quotes: one snapshot attempt is one request of at most "
+                f"{MAX_SYMBOLS_PER_REQUEST} symbols, not {len(wanted)}")
+        if not wanted or self._breaker_open():
+            # Honour the breaker by not asking, never by waiting. Never sent, so never counted.
+            return SnapshotAttempt(len(wanted), None, {})
+        sent_at = self._clock()
+        try:
+            resp = self._client().get_option_snapshot(wanted, _CATEGORY)
+        except Exception as exc:
+            return SnapshotAttempt(len(wanted), sent_at, {}, exc, classify_failure(exc))
+        return SnapshotAttempt(len(wanted), sent_at, self._snapshot_rows(resp))
+
+    def settle_snapshot_attempt(self, attempt: SnapshotAttempt) -> None:
+        """Count one attempt toward the breaker. Call it from ONE thread, in SEND order.
+
+        **The rule for the breaker under parallel batches.** Counting in the order the answers
+        happen to ARRIVE let parallelism open the breaker where one request at a time would
+        not: a slow timeout finishes after the fast answers that were sent behind it, so
+        ``timeout, ok, timeout, timeout`` (a failure count of 1, 0, 1, 2 in send order, never
+        open) arrived as ``ok, timeout, timeout, timeout`` (0, 1, 2, 3, open for 30 s).
+        Counted in send order the breaker is told exactly the sequence it was told before R4,
+        for the same sequence of answers, so it opens on the same third failure in a row and
+        no sooner. The caller stops counting once the breaker opens (a request that was
+        already in flight behind the opening request answers later; the old loop would never
+        have sent it, and a stray answer must not close a 429's 900 seconds).
+
+        An attempt that was never sent is not counted. The counting is the same as one
+        :meth:`snapshot` call of one request: a failure is recorded with the instant it was
+        SENT, an answer closes the breaker and clears the endpoint's escalation.
+        """
+        if attempt.sent_at is None:
+            return
+        if attempt.error is not None:
+            self._record_failure(attempt.error, attempt.n, "snapshot", sent=attempt.sent_at)
+        else:
+            self._record_success("snapshot", forget=True, sent=attempt.sent_at)
 
     def list_contracts(self, underlying: str, pagination_key: str | None = None
                         ) -> tuple[list[dict], str | None] | None:
