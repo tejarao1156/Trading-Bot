@@ -1,0 +1,111 @@
+"""Shared fixtures for the rule-loop tests (LEARNING-LOOP T1.1, T1.2).
+
+A rule that validates, a frozen config built from a fixture settings cache, and a few small
+helpers. Nothing here touches ``~/.trading-bot``: every path is under the caller's ``tmp_path``.
+"""
+from __future__ import annotations
+
+import copy
+import datetime as dt
+import json
+from pathlib import Path
+from typing import Any
+
+from tbot.shadow_learning.rules import frozen as fz
+
+NOW = dt.datetime(2026, 11, 17, 18, 30, tzinfo=dt.UTC)
+"""A fixed, timezone-aware instant for every test that stamps something."""
+
+
+def good_rule(**overrides: Any) -> dict[str, Any]:
+    """An authored rule that validates (a ``long_term``-based rule with a stated reason).
+
+    A keyword replaces a whole top-level field; use :func:`with_path` for a nested edit.
+    """
+    rule: dict[str, Any] = {
+        "schema": 1,
+        "vocabulary": 1,
+        "rule_id": "long_term@one_a_day",
+        "version": 1,
+        "parent": None,
+        "origin": "claude",
+        "hypothesis": "One long-term entry a day does better than ten, because the extra "
+                      "entries are the same bet again.",
+        "stated_reason": "Better in 4 of 4 replay sets (n=47); a hold-structure test, not a "
+                         "direction claim.",
+        "status_wanted": "candidate",
+        "operator_words": None,
+        "paper_setting": {"key": "long_term_max_fires_per_day", "value": 1},
+        "entry": {
+            "base": "long_term",
+            "direction": "base",
+            "window": None,
+            "conditions": [],
+        },
+        "instrument": {
+            "side": "follow",
+            "dte_min": 14,
+            "dte_max": 90,
+            "delta_min": 0.08,
+            "delta_max": 0.65,
+            "cost_cap": 1000.0,
+            "max_spread_share": 0.05,
+        },
+        "exit": {
+            "stop_fraction": 0.20,
+            "max_hold_minutes": 64800,
+            "overnight": True,
+            "rungs": [{"kind": "target", "fraction": "base"}],
+            "agree": 1,
+            "on_target": "sell",
+        },
+        "risk": {"max_open_lots": 5, "entries_per_day": 1, "cooloff_minutes": 0},
+    }
+    rule.update(overrides)
+    return rule
+
+
+def with_path(rule: dict[str, Any], path: str, value: Any) -> dict[str, Any]:
+    """A deep copy of ``rule`` with ``path`` (``"entry.base"``) set to ``value``.
+
+    ``value`` of the sentinel :data:`DROP` removes the key instead.
+    """
+    out = copy.deepcopy(rule)
+    node = out
+    parts = path.split(".")
+    for part in parts[:-1]:
+        node = node[int(part)] if isinstance(node, list) else node[part]
+    last = parts[-1]
+    if value is DROP:
+        if isinstance(node, list):
+            del node[int(last)]
+        else:
+            node.pop(last, None)
+    elif isinstance(node, list):
+        node[int(last)] = value
+    else:
+        node[last] = value
+    return out
+
+
+DROP = object()
+
+
+def write_cache(tmp_path: Path, rows: dict[str, Any] | None = None) -> Path:
+    path = tmp_path / "config_cache.json"
+    path.write_text(json.dumps(rows or {}))
+    return path
+
+
+def frozen_for_tests(tmp_path: Path, rows: dict[str, Any] | None = None,
+                     env: dict[str, str] | None = None) -> fz.FrozenConfig:
+    return fz.build_frozen(env or {}, write_cache(tmp_path, rows), now=NOW)
+
+
+def write_trials(tmp_path: Path, n: int = 3) -> Path:
+    """A ``trials.json`` of ``n`` rows, in the shape ``TrialRegistry`` writes."""
+    path = tmp_path / "trials.json"
+    path.write_text(json.dumps({
+        f"{i:016x}": {"config": {"i": i}, "first_seen": NOW.isoformat(), "times": 1,
+                      "outcome": "evaluated"} for i in range(n)}))
+    return path

@@ -409,3 +409,6 @@ tbot.llm.gex_greeks_summary:summarize_contract_greeks  # pending LLM-COUNCIL: th
 tbot.llm.gex_greeks_summary:GreeksReading  # pending LLM-COUNCIL: one contract's Greeks at one recorded snapshot, built by summarize_contract_greeks
 tbot.llm.gex_greeks_summary:ContractGreeksSummary  # pending LLM-COUNCIL: summarize_contract_greeks's result
 tbot.llm.gex_greeks_summary:InsufficientGreeks  # pending LLM-COUNCIL: summarize_contract_greeks's stated cannot-say result, carrying whichever side was found
+tbot.shadow_learning.rules.store:read_log  # pending LEARNING-LOOP (plan T3.2): the nightly's stage gates read the registry log (registered and retired events) to decide what to replay; rule_loop.py status reads the same log through store.status, and nothing else calls this accessor yet
+tbot.shadow_learning.rules.store:registered_rules  # pending LEARNING-LOOP (plan T3.1): the nightly replay loads every registered rule through this re-validating reader; rule_loop.py status reads them through store.status, and the nightly runner that calls this directly is a later task
+tbot.shadow_learning.rules.store:standing  # pending LEARNING-LOOP (plan T3.2): the slot-filling stage (S3) asks which rules stand and how many slots are free; rule_loop.py status reads the same counts through store.status, and the stage gates that call this directly are a later task
