@@ -86,6 +86,19 @@ def test_the_paired_score_was_not_the_arithmetic_of_its_parts(tmp_path):
         assert got["paired"] == pytest.approx(rule_net - sum(amounts) / len(amounts))
 
 
+def test_a_control_was_filled_against_a_size_nobody_displayed(tmp_path):
+    world = World(tmp_path)
+    world.path(D2, rising_open() + [rising_open()[-1]] * 330)
+    world.book(D2, range(1, 26, 3))
+    world.book(D2, range(28, 390, 3), ask_size=None)        # sizes vanish once the rule is in
+    world.write()
+    plan = _plan("long_term@one_a_day")
+    rs = replay.replay_session(world.freeze(D2), [plan], replay.CarryState()).rules[
+        replay.rule_key(plan)]
+    assert len(rs.lots_opened) == 1
+    assert any("no displayed ask size" in reason for reason in rs.controls["unfilled"])
+
+
 def test_the_same_replay_drew_other_controls(tmp_path):
     first = _run(tmp_path / "one")[0]
     second = _run(tmp_path / "two")[0]
