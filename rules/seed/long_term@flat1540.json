@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "vocabulary": 1,
+  "rule_id": "long_term@flat1540",
+  "version": 1,
+  "parent": null,
+  "origin": "claude",
+  "hypothesis": "The live long_term entries, closed by 15:40 Eastern the same day, lose less than the same entries held overnight.",
+  "stated_reason": "A hold-structure test, not a direction claim. It has no paper_setting: making paper equal it needs new paper code (plan T5.4).",
+  "status_wanted": "candidate",
+  "operator_words": null,
+  "paper_setting": null,
+  "entry": {
+    "base": "long_term",
+    "direction": "base",
+    "window": null,
+    "conditions": []
+  },
+  "instrument": {
+    "side": "follow",
+    "dte_min": 14,
+    "dte_max": 90,
+    "delta_min": 0.08,
+    "delta_max": 0.65,
+    "cost_cap": 1000.0,
+    "max_spread_share": 0.05
+  },
+  "exit": {
+    "stop_fraction": 0.2,
+    "max_hold_minutes": 370,
+    "overnight": false,
+    "rungs": [
+      {
+        "kind": "target",
+        "fraction": "base"
+      }
+    ],
+    "agree": 1,
+    "on_target": "sell"
+  },
+  "risk": {
+    "max_open_lots": 5,
+    "entries_per_day": 10,
+    "cooloff_minutes": 0
+  }
+}
