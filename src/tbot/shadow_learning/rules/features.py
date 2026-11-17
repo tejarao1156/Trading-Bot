@@ -128,6 +128,7 @@ class FeatureSet:
     five: BarReading
     regime: Regime
     closed_one_minute: tuple[Bar, ...]
+    closed_five_minute: tuple[Bar, ...]
     last_close: float | None
     session_open_price: float | None
 
@@ -229,7 +230,8 @@ def compute_bar_features(one_minute: Sequence[Bar], *, now: dt.datetime,
                     / sum(volumes))
             values["vwap_gap_pct"] = (last - vwap) / vwap * 100.0
     return FeatureSet(at=now, values=values, reasons=reasons, five=five, regime=regime,
-                      closed_one_minute=closed, last_close=last if in_session else None,
+                      closed_one_minute=closed, closed_five_minute=tuple(five_bars),
+                      last_close=last if in_session else None,
                       session_open_price=open_px)
 
 

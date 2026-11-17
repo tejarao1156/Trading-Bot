@@ -429,3 +429,25 @@ tbot.shadow_learning.rules.features:compute_bar_features  # pending LEARNING-LOO
 tbot.shadow_learning.rules.features:condition_holds  # pending LEARNING-LOOP T3.1: the nightly runner (one rule condition against the readings)
 tbot.shadow_learning.rules.features:conditions_hold  # pending LEARNING-LOOP T3.1: the nightly runner (all of a rule's conditions)
 tbot.shadow_learning.rules.features:trend5_with_position  # pending LEARNING-LOOP T3.1: the nightly runner (the exit hold's five-minute trend reading)
+tbot.shadow_learning.rules.interpret:BaseReading  # pending LEARNING-LOOP T3.1: the nightly runner
+tbot.shadow_learning.rules.interpret:EntryDecision  # pending LEARNING-LOOP T3.1: the nightly runner
+tbot.shadow_learning.rules.interpret:ExitSpec  # pending LEARNING-LOOP T3.1: the nightly runner
+tbot.shadow_learning.rules.interpret:GateNote  # pending LEARNING-LOOP T3.1: the nightly runner
+tbot.shadow_learning.rules.interpret:HoldCondition  # pending LEARNING-LOOP T3.1: the nightly runner
+tbot.shadow_learning.rules.interpret:NotReplayable  # pending LEARNING-LOOP T3.1: the nightly runner
+tbot.shadow_learning.rules.interpret:Plan  # pending LEARNING-LOOP T3.1: the nightly runner
+tbot.shadow_learning.rules.interpret:RuleBook  # pending LEARNING-LOOP T3.1: the nightly runner
+tbot.shadow_learning.rules.interpret:View  # pending LEARNING-LOOP T3.1: the nightly runner
+tbot.shadow_learning.rules.interpret:apply_exit_block  # pending LEARNING-LOOP T3.1: the nightly runner
+tbot.shadow_learning.rules.interpret:build_view  # pending LEARNING-LOOP T3.1: the nightly runner
+tbot.shadow_learning.rules.interpret:decide_entry  # pending LEARNING-LOOP T3.1: the nightly runner
+tbot.shadow_learning.rules.interpret:exit_rules_for_plan  # pending LEARNING-LOOP T3.1: the nightly runner
+tbot.shadow_learning.rules.interpret:flatten_at  # pending LEARNING-LOOP T3.1: the nightly runner
+tbot.shadow_learning.rules.interpret:gate_table  # pending LEARNING-LOOP T3.1: the nightly runner
+tbot.shadow_learning.rules.interpret:hold_while_holds  # pending LEARNING-LOOP T3.1: the nightly runner
+tbot.shadow_learning.rules.interpret:is_target_reason  # pending LEARNING-LOOP T3.1: the nightly runner
+tbot.shadow_learning.rules.interpret:long_term_profile_for  # pending LEARNING-LOOP T3.1: the nightly runner
+tbot.shadow_learning.rules.interpret:plan_for  # pending LEARNING-LOOP T3.1: the nightly runner
+tbot.shadow_learning.rules.interpret:read_base  # pending LEARNING-LOOP T3.1: the nightly runner
+tbot.shadow_learning.rules.interpret:target_fraction_for  # pending LEARNING-LOOP T3.1: the nightly runner
+tbot.shadow_learning.rules.interpret:unsupported_reason  # pending LEARNING-LOOP T3.1: the nightly runner

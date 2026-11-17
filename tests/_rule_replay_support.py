@@ -6,7 +6,9 @@ exactly the shape the bot writes. An option-book file is written with the bot's 
 """
 from __future__ import annotations
 
+import copy
 import datetime as dt
+import json
 import math
 import random
 from collections.abc import Iterable, Sequence
@@ -15,10 +17,14 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from tbot.config import DEFAULTS
 from tbot.data.bars import Bar
 from tbot.market_calendar import ET, session_for
 from tbot.research.option_book_replay import BookQuote, BookSnapshot
+from tbot.shadow_learning.rules import schema as rules_schema
+from tbot.shadow_learning.rules.frozen import FrozenConfig
 from tbot.storage.bar_book import BarBook
+from tbot.storage.config_table import NEVER_SHARED
 from tbot.storage.option_book import DIR_NAME, SCHEMA
 
 SESSIONS = [dt.date(2026, 11, 9), dt.date(2026, 11, 10), dt.date(2026, 11, 11),
@@ -151,3 +157,100 @@ def write_option_book(root: Path, quotes: Iterable[BookQuote], *, name: str = "b
 
 def finite(x: float | None) -> bool:
     return x is not None and math.isfinite(x)
+
+
+# ------------------------------------------------------------------ rules, chains, paths
+
+SEED_DIR = Path(__file__).resolve().parents[1] / "rules" / "seed"
+
+
+def make_frozen(**over) -> FrozenConfig:
+    """A frozen config from the shipped defaults, with ``over`` laid over them."""
+    values = {k: v for k, v in DEFAULTS.items() if k not in NEVER_SHARED}
+    values.update(over)
+    return FrozenConfig(values)
+
+
+def make_rule(seed: str, frozen: FrozenConfig | None = None, **blocks):
+    """A validated rule from ``rules/seed/<seed>.json`` with whole blocks replaced.
+
+    ``blocks`` replaces a header field or merges into an object block: ``exit={"agree": 2}``
+    changes that one key of the exit block; ``rule_id="x"`` replaces the header field.
+    """
+    raw = json.loads((SEED_DIR / f"{seed}.json").read_text(encoding="utf-8"))
+    raw = copy.deepcopy(raw)
+    if raw["status_wanted"] == "control" and set(blocks) - {"instrument", "risk", "exit"}:
+        # a control copies a live strategy as it is; a changed entry is a different rule
+        raw["status_wanted"] = "candidate"
+        raw["rule_id"] = blocks.get("rule_id", seed.replace("@base", "@variant"))
+    for key, value in blocks.items():
+        if isinstance(value, dict) and isinstance(raw.get(key), dict) and key != "paper_setting":
+            raw[key].update(value)
+        else:
+            raw[key] = value
+    if blocks.get("status_wanted") is None and "rule_id" in blocks:
+        raw["status_wanted"] = "candidate" if raw["status_wanted"] == "control" else raw[
+            "status_wanted"]
+    result = rules_schema.validate_rule(raw, frozen=frozen or make_frozen())
+    assert isinstance(result, rules_schema.Refusal) is False, result
+    return result
+
+
+def path_bars(day: dt.date, closes: Sequence[float], start: float) -> list[Bar]:
+    """One-minute bars of ``day`` whose closes are ``closes``; each opens at the last close."""
+    open_at = session_for(day).open
+    out: list[Bar] = []
+    prev = start
+    for i, close in enumerate(closes):
+        ts = (open_at + dt.timedelta(minutes=i)).astimezone(ET)
+        out.append(Bar(ts=ts, open=prev, high=max(prev, close) + 0.02,
+                       low=min(prev, close) - 0.02, close=close, volume=1000.0))
+        prev = close
+    return out
+
+
+def history_bars(seed: int = 7) -> list[Bar]:
+    """Five earlier sessions of bars (9-13 Nov 2026), so the five-minute chart has converged."""
+    return [b for d in SESSIONS[:-1] for b in minute_bars(d, seed=seed)]
+
+
+def history_end() -> float:
+    return history_bars()[-1].close
+
+
+def down_then_flat() -> list[float]:
+    """40 minutes down at 0.05 a minute, then 5 flat: on the history above, a MACD/RSI call
+    signal at 10:15 (found by search; ``test_rule_interpreter`` pins that it still is one)."""
+    p = history_end()
+    closes = []
+    for _ in range(40):
+        p -= 0.05
+        closes.append(p)
+    closes.extend([p] * 20)
+    return closes
+
+
+def rising_open() -> list[float]:
+    """A session that rises about 0.5% in its first 20 minutes and then holds."""
+    start = history_end()
+    closes = [start + (start * 0.005) * min(i + 1, 20) / 20 for i in range(60)]
+    return closes
+
+
+def chain(at: dt.datetime, *, spot: float = 380.0, expiry: dt.date = dt.date(2026, 12, 18),
+          price_scale: float = 1.0, **over) -> list[BookQuote]:
+    """A small recorded chain: calls and puts at several strikes and two expiries.
+
+    The 395 call and 365 put are the only ones inside long_term's delta band that cost under
+    $1,000; spreads are a nickel on the far expiry and two cents on the near one, because the
+    cost gate (R6) refuses a round trip dearer than a quarter of the target: a $20 spread on a
+    $980 contract is refused by the live rules, as it should be."""
+    rows = []
+    for exp, mult, tick in ((expiry, 1.0, 0.05), (dt.date(2026, 11, 20), 0.35, 0.02)):
+        for right, strike, ask, delta in (("C", 395.0, 9.8, 0.36), ("C", 370.0, 22.3, 0.70),
+                                          ("P", 365.0, 9.7, -0.35), ("P", 390.0, 21.3, -0.68)):
+            px = round(ask * mult * price_scale, 2)
+            rows.append(book_quote(at=at, expiry=exp, right=right, strike=strike,
+                                   bid=round(px - tick, 2), ask=px, delta=delta, spot=spot,
+                                   **over))
+    return rows
