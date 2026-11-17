@@ -166,6 +166,29 @@ def test_a_failure_check_that_was_written_is_gone_once_trading_resumed(tmp_path)
     assert hidden is False and "Failure check fired" in html
 
 
+def test_a_hand_pause_after_a_resumed_automatic_pause_read_failure_check_fired(tmp_path):
+    """Automatic pause, then the operator resumes, then he pauses by hand: the record on disk is
+    still the automatic one. The page must not blame the failure check. A record is in force only
+    if the tier has NOT read act since it fired (``last_paper_at``)."""
+    rec = RL.pause_record()                       # fired 2026-11-17T16:25-05:00 = 21:25Z
+    quiet_rl = RL.served(RL.report("2026-10-01"), pause=rec)
+
+    def routes(last_paper):
+        extra = {} if last_paper is None else {"last_paper_at": {"long_term": last_paper}}
+        return S.routes(**{"/api/status": with_tier("shadow", **extra), "/api/rule_loop": quiet_rl})
+
+    # act read at 22:30Z, after the 21:25Z firing: resumed, then paused again by hand.
+    _, html = go(tmp_path, routes("2026-11-17T22:30:00+00:00"))
+    assert "Paused by you" in html, html
+    assert "Failure check fired" not in html
+    # act last read BEFORE the firing: the automatic pause is what stands.
+    _, html = go(tmp_path, routes("2026-11-17T20:00:00+00:00"))
+    assert "Failure check fired" in html and "Paused by you" not in html
+    # never read as act in this run: the record stands.
+    _, html = go(tmp_path, routes(None))
+    assert "Failure check fired" in html and "Paused by you" not in html
+
+
 def test_a_hand_pause_showed_only_after_a_restart(tmp_path):
     """The strip follows the tier the CYCLE re-read: act, then a hand pause, then a resume,
     each on the page's very next refresh, with no restart between them."""
@@ -218,16 +241,21 @@ def test_the_most_urgent_cause_is_drawn_first_and_small_ones_last(tmp_path):
 
 # --------------------------------------------------- the report is missing or stale (R3b-S3)
 def test_a_stale_report_looked_fresh(tmp_path):
-    stale = RL.served(RL.report("2026-11-13"), stale=True)
+    stale = RL.served(RL.report("2026-11-12"), stale=True)
     stale["latest_completed_session"] = "2026-11-16"
     stale["fresh_until"] = "2026-11-17T15:00:00+00:00"
-    stale["stale_reason"] = "the report is for the 2026-11-13 session"
+    stale["due_session"] = "2026-11-13"
+    stale["due_by"] = "2026-11-14T15:00:00+00:00"
+    stale["stale_reason"] = "the report is for the 2026-11-12 session"
     hidden, html = go(tmp_path, S.routes(**{"/api/rule_loop": stale}))
     assert hidden is False
-    assert "Automatic failure check not run since 2026-11-13" in html
+    assert "Automatic failure check not run since 2026-11-12" in html
     assert 'class="gs warn"' in html and "gs big" not in html, (
         "the stale-report item is the SMALLER amber one, not the red strip")
-    assert "11-17 10:00 ET" in html and "fails open" in html
+    assert "the 2026-11-13 session&#39;s report was due by 11-14 10:00 ET" in html, (
+        "the item names the DUE session and its deadline, not the latest completed session")
+    assert "2026-11-16" not in html
+    assert "Nothing pauses long_term automatically while there is no loop report" in html
 
 
 @pytest.mark.parametrize("name, rl", [
@@ -247,12 +275,52 @@ def test_a_missing_report_looked_like_a_pass(tmp_path, name, rl):
         assert "no loop report has been written yet" in html
 
 
-def test_a_fresh_report_with_the_check_not_yet_built_is_quiet(tmp_path):
-    """Only a missing or stale report lights the amber item; the panel carries the rest."""
-    doc = RL.report("2026-10-01", failure_check={"long_term": {"status": "not_run",
-                                                              "detail": "T5.6 not built"}})
+G8_NOT_RUN = {"status": "not_run", "detail": "T5.6 not built"}      # G8's exact flat object
+
+
+@pytest.mark.parametrize("fc, said", [
+    (G8_NOT_RUN, "T5.6 not built"),
+    ({"long_term": G8_NOT_RUN}, "T5.6 not built"),                    # the withdrawn nested form
+    ({"status": "weird", "detail": "a status nobody defined"}, "a status nobody defined"),
+    ({"status": "not_run"}, "no failure check was reported"),
+    ({}, "no failure check was reported"),
+    (None, "no failure check was reported"),
+    ("not_run", "no failure check was reported"),                      # any other shape is not run
+    (["not_run"], "no failure check was reported"),
+])
+def test_a_fresh_report_whose_check_never_ran_was_quiet(tmp_path, fc, said):
+    """Silence reads as protection that does not exist: the operator chose to act from day one,
+    so a fresh report whose long_term check is not_run, unknown or missing lights the amber item."""
+    doc = RL.report("2026-10-01", failure_check=fc)
     hidden, html = go(tmp_path, S.routes(**{"/api/rule_loop": RL.served(doc)}))
-    assert hidden is True and html == ""
+    assert hidden is False and "Automatic failure check not run" in html, html
+    assert 'class="gs warn"' in html and "gs big" not in html
+    assert ("the 2026-10-01 loop report says: " + said + ". Nothing pauses long_term automatically.") in html
+    assert "fails open" not in html
+
+
+@pytest.mark.parametrize("status", ["ok", "fired", "insufficient"])
+def test_a_check_that_ran_keeps_the_strip_quiet(tmp_path, status):
+    for fc in ({"status": status, "detail": "x", "sessions": 9, "floor": 30},
+               {"long_term": {"status": status, "detail": "x"}}):
+        doc = RL.report("2026-10-01", failure_check=fc)
+        hidden, html = go(tmp_path, S.routes(**{"/api/rule_loop": RL.served(doc)}))
+        assert hidden is True and html == "", (status, html)
+
+
+def test_the_flat_failure_check_reaches_the_panel_in_either_shape(tmp_path):
+    for fc in (G8_NOT_RUN, {"long_term": G8_NOT_RUN}):
+        html, _ = panel(tmp_path, RL.served(RL.report("2026-10-01", failure_check=fc)))
+        assert "long_term: not_run" in html and "T5.6 not built" in html, fc
+    html, _ = panel(tmp_path, RL.served(RL.report("2026-10-01", failure_check=None)))
+    assert "Automatic failure check" in html and "not reported" in html
+
+
+def test_the_unavailable_report_items_say_nothing_pauses_not_fails_open(tmp_path):
+    missing = RL.served(None, available=False, note="no loop report has been written yet")
+    _, html = go(tmp_path, S.routes(**{"/api/rule_loop": missing}))
+    assert "Nothing pauses long_term automatically while there is no loop report." in html
+    assert "fails open" not in html
 
 
 def test_the_retired_rules_are_listed_beside_a_standing_cause_only(tmp_path):
@@ -356,6 +424,20 @@ def test_a_null_net_showed_as_zero(tmp_path):
     assert row.count("—") >= 4, "session net, net to date and both arms are dashes"
     assert "coverage 80% under the 90% line, so nothing is judged" in row, (
         "the reason for none is shown beside the dash")
+
+
+def test_the_watched_record_is_shown_beside_the_rule_and_labelled_not_judged(tmp_path):
+    """R3c-B1: a rule's watched record is shown. Null is a dash, a real figure is a figure."""
+    doc = RL.report("2026-10-01", rules=[
+        RL.rule("long_term@one_a_day", watched_exposure_sessions=3, watched_net=-4.0),
+        RL.rule("quiet@rule", watched_exposure_sessions=None, watched_net=None)])
+    html, _ = panel(tmp_path, RL.served(doc))
+    assert "watched (not judged)" in html
+    one = re.search(r"<tr><td>long_term@one_a_day.*?</tr>", html, re.S).group(0)
+    assert "3 sessions" in one and "-$4.00" in one
+    two = re.search(r"<tr><td>quiet@rule.*?</tr>", html, re.S).group(0)
+    assert "$0" not in two and "0 sessions" not in two, two
+    assert "watched (not judged)</th>" in html
 
 
 def test_a_real_zero_net_is_still_a_zero(tmp_path):

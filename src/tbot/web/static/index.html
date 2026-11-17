@@ -5234,17 +5234,28 @@ function rlVal(v){
   return esc(String(v));
 }
 function rlCount(v){ return v==null?"—":esc(String(v)); }
+// The loop's failure check, as {long_term: {...}}. The contract pins the FLAT object
+// {status, detail, sessions?, floor?}, which is about long_term only; the withdrawn nested form
+// {long_term: {...}} is still accepted. Any other shape normalises to {}: "not run".
+function rlFailureCheck(fc){
+  return fc&&typeof fc==="object"&&typeof fc.status==="string"?{long_term:fc}
+    :(fc&&typeof fc==="object"&&!Array.isArray(fc)?fc:{});
+}
 function rlRuleRow(r){
   const none=r.reason_none==null?"":String(r.reason_none);
   const typeTag=r.kind==="control"?'<span class="chip warn">control</span>':"rule";
   const lbl=(Array.isArray(r.labels)&&r.labels.length?r.labels:[RL_LABEL]).join(", ");
   const net=(v)=>v==null?`<span class="muted" title="${esc(none||"no value")}">—</span>`:esc(money(v));
+  // The watched record (R3c-B1): shown beside the rule, never judged. Null is a dash, never 0.
+  const watched=(x)=>(x.watched_exposure_sessions==null&&x.watched_net==null)?"—"
+    :`${x.watched_exposure_sessions==null?"—":esc(String(x.watched_exposure_sessions))} sessions, ${x.watched_net==null?"—":esc(money(x.watched_net))}`;
   return `<tr><td>${esc(String(r.rule_id==null?"?":r.rule_id))} v${esc(String(r.version==null?"?":r.version))}`
     +`<div class="muted" style="font-size:9.5px">${esc(lbl)}</div></td>`
     +`<td>${typeTag}</td><td>${esc(String(r.stage==null?"—":r.stage))}</td>`
     +`<td>${rlCount(r.exposure_sessions)} (${rlCount(r.judged_sessions)} judged)</td>`
     +`<td>${net(r.net_today)}</td><td>${net(r.net_total)}</td>`
     +`<td>${rlVal(r.vs_arm_s)}</td><td>${rlVal(r.vs_arm_r)}</td>`
+    +`<td>${watched(r)}</td>`
     +`<td style="text-align:left">${esc(String(r.next_judgement==null?"—":r.next_judgement))}</td>`
     +`<td style="text-align:left">${esc(none||"—")}</td></tr>`;
 }
@@ -5272,7 +5283,7 @@ function ruleLoopHtml(d){
   parts.push(rows.length
     ?`<div style="overflow-x:auto"><table><thead><tr><th>Rule</th><th>Kind</th><th>Stage</th>`
       +`<th>Exposure sessions</th><th>Session net</th><th>Net to date</th><th>vs arm S</th>`
-      +`<th>vs arm R</th><th>Next judgement</th><th>Reason for none</th></tr></thead><tbody>`
+      +`<th>vs arm R</th><th>watched (not judged)</th><th>Next judgement</th><th>Reason for none</th></tr></thead><tbody>`
       +rows.map(rlRuleRow).join("")+`</tbody></table></div>`
     :'<div class="empty">the report lists no rules</div>');
   const ret=Array.isArray(r.retirements)?r.retirements:[];
@@ -5295,7 +5306,7 @@ function ruleLoopHtml(d){
   parts.push(`<div style="font-size:10.5px;margin-top:4px"><b>Spend</b> `
     +`${sp.counted_dollars==null?"—":esc(money(sp.counted_dollars))} counted against a guard of `
     +`${sp.guard_dollars==null?"—":esc(money(sp.guard_dollars))}</div>`);
-  const fc=r.failure_check||{};
+  const fc=rlFailureCheck(r.failure_check);
   const fcRows=Object.keys(fc).sort().map(k=>{
     const c=fc[k]||{};
     return `${esc(k)}: ${esc(String(c.status==null?"unknown":c.status))}`
@@ -6510,6 +6521,7 @@ function ruleLoopAlerts(D,otherCause){
   const rec=(ap&&ap.state==="recorded")?ap.record:null;
   const readAfter=!!(rec&&tiers&&tiers.as_of&&Date.parse(tiers.as_of)>Date.parse(rec.fired_at));
   const lt=liveTier(st,"long_term");
+  const lastPaper=(tiers&&tiers.last_paper_at)||{};
   let autoNamesLt=false;
   if(rec&&rec.action==="pause"){
     const who=rec.strategy;
@@ -6519,7 +6531,9 @@ function ruleLoopAlerts(D,otherCause){
         who+": the automatic failure check fired at "+etStamp(rec.fired_at)+" but the pause setting was NOT written, so "+who+" may still open new paper trades.",
         checkLine(rec),
         "To stop new "+who+" paper trades by hand: "+modeCommand(who,"shadow")+"."]});
-    }else{
+    }else if(!(lastPaper[who]&&Date.parse(lastPaper[who])>Date.parse(rec.fired_at))){
+      // In force only if the tier has NOT read act since it fired: otherwise the operator resumed,
+      // and a later pause is his (it falls through to "Paused by you" below).
       if(who==="long_term") autoNamesLt=true;
       const tier=liveTier(st,who);
       if(!(tier==="paper"&&readAfter)){
@@ -6552,16 +6566,26 @@ function ruleLoopAlerts(D,otherCause){
   // R3b-S3: if the loop dies, the pause can never fire, and nothing else would say so.
   if(!rl){
     small.push({head:"Automatic failure check not run",cls:"warn",link:"shadow",
-      text:"/api/rule_loop did not answer, so this page cannot say whether the nightly loop has run. The automatic pause fails open: nothing is paused by it."});
+      text:"/api/rule_loop did not answer, so this page cannot say whether the nightly loop has run. Nothing pauses long_term automatically while there is no loop report."});
   }else if(rl.available===false){
     small.push({head:"Automatic failure check not run",cls:"warn",link:"shadow",
-      text:"no complete loop report is available ("+(rl.note||"no reason given")+"). The automatic pause fails open: it cannot fire until the nightly loop writes a report."});
+      text:"no complete loop report is available ("+(rl.note||"no reason given")+"). Nothing pauses long_term automatically while there is no loop report."});
   }else if(rl.stale===true){
     small.push({head:"Automatic failure check not run since "+rl.session_date,cls:"warn",link:"shadow",
-      text:"the newest loop report is for that session; the "+(rl.latest_completed_session||"latest")+" session's report was due by "+etStamp(rl.fresh_until)+". The automatic pause fails open: it cannot fire while the loop is not running."});
+      text:"the newest loop report is for that session; the "+(rl.due_session||"latest")+" session's report was due by "+etStamp(rl.due_by)+". Nothing pauses long_term automatically while there is no loop report."});
   }else if(rl.stale===null){
     small.push({head:"Automatic failure check not confirmed",cls:"warn",link:"shadow",
       text:"this page cannot tell whether the loop report is current ("+(rl.stale_reason||"no reason given")+")."});
+  }
+  // A fresh report whose failure check never ran (or says nothing) is not protection: the operator
+  // chose to act from day one, and silence here would read as a safety that does not exist.
+  if(rl&&rl.available!==false&&rl.stale!==true&&rl.report){
+    const chk=rlFailureCheck(rl.report.failure_check).long_term;
+    const st=chk&&typeof chk.status==="string"?chk.status:null;
+    if(st!=="ok"&&st!=="fired"&&st!=="insufficient"){
+      small.push({head:"Automatic failure check not run",cls:"warn",link:"shadow",
+        text:"the "+rl.session_date+" loop report says: "+((chk&&chk.detail)||"no failure check was reported")+". Nothing pauses long_term automatically."});
+    }
   }
   if(ap&&ap.state==="unreadable"){
     small.push({head:"Automatic pause record unreadable",cls:"warn",link:"paper",

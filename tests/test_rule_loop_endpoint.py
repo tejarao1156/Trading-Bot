@@ -91,6 +91,7 @@ def test_a_handler_that_raises_inside_still_answers_200(tmp_path, monkeypatch):
     assert r.status_code == 200
     body = r.json()
     assert body["available"] is False and "RuntimeError" in body["note"]
+    assert body["due_session"] is None and body["due_by"] is None
 
 
 def test_a_good_report_is_served_with_nulls_kept(tmp_path):
@@ -100,6 +101,7 @@ def test_a_good_report_is_served_with_nulls_kept(tmp_path):
     assert body["available"] is True
     row = body["report"]["rules"][0]
     assert row["net_today"] is None and row["net_total"] is None
+    assert "due_session" in body and "due_by" in body
     assert isinstance(body["stale"], bool) or body["stale"] is None
 
 
@@ -141,9 +143,13 @@ def test_a_hand_pause_showed_only_after_a_restart(tmp_path):
                         "long_term": "paper"}
     state.live_tiers_at = at
     state.live_tiers_since = {"long_term": at}
+    state.live_tiers_last_paper = {"long_term": at}
     st = client.get("/api/status").json()["strategy_tiers"]
     assert st["tiers"]["long_term"] == "paper" and st["as_of"] == at.isoformat()
     assert st["since"] == {"long_term": at.isoformat()}
+    assert st["last_paper_at"] == {"long_term": at.isoformat()}
+    assert "fallback" in st["source"] and "live settings" in st["source"], (
+        "the label must say the value may be the engine's fallback, not always the live read")
     # The operator pauses by hand; the next cycle publishes the re-read value. The config the
     # dashboard holds is still the boot copy, and must not be what the page reads.
     state.config["long_term_mode"] = "act"

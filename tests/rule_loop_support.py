@@ -20,6 +20,8 @@ def rule(rule_id: str = "long_term@one_a_day", **over: Any) -> dict[str, Any]:
            "exposure_sessions": 0, "judged_sessions": 0, "lots_today": 1, "net_today": -12.40,
            "net_total": None, "vs_arm_s": None, "vs_arm_r": None,
            "next_judgement": "at 100 exposure sessions", "reason_none": None,
+           # The watched record (R3c-B1): shown, never judged.
+           "watched_exposure_sessions": 3, "watched_net": -4.0,
            "labels": ["virtual replay, not paper"]}
     row.update(over)
     return row
@@ -40,8 +42,9 @@ def report(session_date: str = "2026-11-16", **over: Any) -> dict[str, Any]:
         "mistakes": [{"rule_id": "long_term@one_a_day",
                       "text": "insufficient: 3 closed lots, floor 30"}],
         "spend": {"counted_dollars": 33.0, "guard_dollars": 100.0},
-        "failure_check": {"long_term": {"status": "insufficient", "sessions": 9, "floor": 30,
-                                        "detail": "9 of 30 sessions with an open lot"}},
+        # The FLAT shape the contract pins (CONTRACT-wave3.md, "Pinned shape"): about long_term only.
+        "failure_check": {"status": "insufficient", "sessions": 9, "floor": 30,
+                          "strategy": "long_term", "detail": "9 of 30 sessions with an open lot"},
         "notes": [],
     }
     doc.update(over)
@@ -93,6 +96,8 @@ def served(doc: dict[str, Any] | None = None, *, pause: dict[str, Any] | None = 
         "written_at": body["written_at"] if body else None,
         "latest_completed_session": "2026-11-16" if available else None,
         "fresh_until": "2026-11-17T10:00:00-05:00" if available else None,
+        "due_session": "2026-11-16" if available else None,
+        "due_by": "2026-11-17T10:00:00-05:00" if available else None,
         "stale_reason": "the report covers the 2026-11-16 session" if available else None,
         "report": body if available else None,
     }

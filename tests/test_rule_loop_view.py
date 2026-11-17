@@ -143,6 +143,68 @@ def test_the_day_after_thanksgiving_early_close_sets_the_deadline(tmp_path):
     assert view.payload(_cfg(tmp_path), thursday)["latest_completed_session"] == "2026-11-25"
 
 
+def test_a_report_two_sessions_old_looked_fresh_after_the_close(tmp_path):
+    """The mistake: the report was compared only with the LATEST completed session, so from each
+    close until 10:00 ET the next day a report of ANY age read as not stale. The yardstick is the
+    newest session whose report is already DUE."""
+    S.write_report(tmp_path, S.report("2026-11-12"))                   # a Thursday
+    # Tue 17 Nov 09:00: Mon's report is not due yet, but Fri 13 Nov's was due Sat 14 Nov 10:00.
+    out = view.payload(_cfg(tmp_path), TUE_9AM)
+    assert out["stale"] is True, "a report three sessions old read as fresh before 10:00 ET"
+    assert out["due_session"] == "2026-11-13"
+    assert out["due_by"].startswith("2026-11-14T10:00:00")
+    assert "2026-11-12" in out["stale_reason"] and "2026-11-13" in out["stale_reason"]
+    # Tue 17 Nov 17:00, an hour after Monday's close: Monday's report is not due, Friday's is.
+    evening = dt.datetime(2026, 11, 17, 17, 0, tzinfo=ET)
+    out = view.payload(_cfg(tmp_path), evening)
+    assert out["stale"] is True
+    assert out["due_session"] == "2026-11-16", "Tuesday's own close is not due until Wednesday"
+    # ... and the report that covers the due session is fine at the same instant.
+    S.write_report(tmp_path, S.report("2026-11-16"))
+    os.utime(tmp_path / "rule_loop" / "latest.json", (1, 7))
+    assert view.payload(_cfg(tmp_path), evening)["stale"] is False
+
+
+def test_a_month_old_report_looked_fresh_every_evening(tmp_path):
+    """The reviewer's probe: a 2026-10-01 report at 17 Nov 17:00 ET gave False. A month-old
+    report must be stale at every instant of every day, in the evening gap and the morning gap."""
+    S.write_report(tmp_path, S.report("2026-10-01"))
+    for day in range(16, 21):                                          # Mon 16 .. Fri 20 Nov
+        for hour, minute in ((9, 0), (9, 59), (10, 1), (16, 1), (16, 30), (17, 0), (23, 59)):
+            moment = dt.datetime(2026, 11, day, hour, minute, tzinfo=ET)
+            out = view.payload(_cfg(tmp_path), moment)
+            assert out["stale"] is True, f"a month-old report read as fresh at {moment}"
+    # Saturday and Sunday too.
+    for moment in (dt.datetime(2026, 11, 21, 9, 0, tzinfo=ET),
+                   dt.datetime(2026, 11, 22, 20, 0, tzinfo=ET)):
+        assert view.payload(_cfg(tmp_path), moment)["stale"] is True
+
+
+def test_the_due_session_is_the_newest_one_whose_eighteen_hours_are_up(tmp_path):
+    assert view.due_session(TUE_9AM).date == dt.date(2026, 11, 13)         # Fri: due Sat 10:00
+    assert view.due_session(TUE_9AM.replace(hour=10, minute=1)).date == dt.date(2026, 11, 16)
+    assert view.due_session(dt.datetime(2026, 11, 27, 14, 0, tzinfo=ET)).date == dt.date(2026, 11, 25)
+    assert view.due_session(dt.datetime(2026, 11, 28, 7, 1, tzinfo=ET)).date == dt.date(2026, 11, 27)
+
+
+def test_a_calendar_with_no_due_session_is_unknown_not_fresh(tmp_path, monkeypatch):
+    S.write_report(tmp_path, S.report("2026-11-13"))
+    monkeypatch.setattr(view, "session_for", lambda day: None)
+    out = view.payload(_cfg(tmp_path), TUE_2PM)
+    assert out["stale"] is None and out["due_session"] is None and out["due_by"] is None
+
+
+def test_the_error_answer_carries_the_due_fields_as_none(tmp_path, monkeypatch):
+    def boom(*_a, **_k):
+        raise RuntimeError("disk")
+
+    monkeypatch.setattr(view, "report_block", boom)
+    out = view.payload(_cfg(tmp_path), TUE_2PM)
+    assert out["due_session"] is None and out["due_by"] is None
+    missing = view.payload(_cfg(tmp_path / "nothing"), TUE_2PM)
+    assert missing["due_session"] is None and missing["due_by"] is None
+
+
 def test_a_report_dated_after_the_latest_session_is_not_stale(tmp_path):
     S.write_report(tmp_path, S.report("2026-11-17"))
     assert view.payload(_cfg(tmp_path), TUE_2PM)["stale"] is False

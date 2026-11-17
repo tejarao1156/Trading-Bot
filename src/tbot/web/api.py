@@ -291,7 +291,12 @@ def _strategy_tiers_payload(state: Any) -> dict[str, Any] | None:
             "since": {str(k): v.isoformat()
                       for k, v in (getattr(state, "live_tiers_since", None) or {}).items()
                       if isinstance(v, dt.datetime)},
-            "source": "Engine.promoted_strategies, re-read from the live settings by the cycle"}
+            "last_paper_at": {str(k): v.isoformat()
+                              for k, v in (getattr(state, "live_tiers_last_paper", None)
+                                           or {}).items()
+                              if isinstance(v, dt.datetime)},
+            "source": ("the tier the engine would apply now: the live settings, or its fallback "
+                       "(last local copy or boot copy) when they cannot be read")}
 
 
 def _cadence_payload(state: Any) -> dict[str, Any] | None:
@@ -1098,6 +1103,8 @@ class DashboardState:
     ``Engine.promoted_strategies`` (the live settings re-read the engine itself uses) once a
     cycle, at most every 30 seconds, after the tick, in its own ``try``: a failed read leaves
     the previous value and its older ``live_tiers_at``, and never reaches a trading decision.
+    The value is what ``Engine.promoted_strategies`` answers: the live settings, or the engine's
+    own fallback (last local copy, then the boot copy) when they cannot be read.
     **Reader / visible.** ``GET /api/status`` serves it as ``strategy_tiers`` with its age; the
     page's global strip reads that to say "Paused by you". **Restart.** Lost on purpose and
     ``None`` until the first cycle publishes: the page treats ``None`` as unknown, never as
@@ -1111,6 +1118,12 @@ class DashboardState:
     and no earlier than this process's first reading for a change made before it started.
     Written by ``Application._publish_live_tiers`` with the two fields above; served as
     ``strategy_tiers.since``; lost on restart on purpose."""
+    live_tiers_last_paper: dict = field(default_factory=dict)
+    """``{strategy: cycle clock}`` of the last reading that showed the strategy at ``"paper"``
+    (it acts). The page needs it to tell an automatic pause still standing from a resume followed
+    by a pause made by hand: a record is in force only if the tier has NOT read act since it
+    fired. Written with the fields above by ``Application._publish_live_tiers``; served as
+    ``strategy_tiers.last_paper_at``; lost on restart on purpose."""
 
     last_heartbeat: dt.datetime | None = None
     cadence: object | None = None
@@ -12850,8 +12863,8 @@ def create_app(state: DashboardState) -> FastAPI:
             return {"available": False, "status": "error", "labels": ["virtual replay, not paper"],
                     "note": f"the loop report could not be read: {type(exc).__name__}",
                     "stale": None, "age_s": None, "session_date": None, "written_at": None,
-                    "latest_completed_session": None, "fresh_until": None, "stale_reason": None,
-                    "report": None,
+                    "latest_completed_session": None, "fresh_until": None, "due_session": None,
+                    "due_by": None, "stale_reason": None, "report": None,
                     "auto_pause": {"state": "unreadable", "record": None,
                                    "note": "the automatic-pause state was not read"}}
 

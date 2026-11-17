@@ -10,10 +10,13 @@ The rules this module keeps (the contract is ``CONTRACT-wave3.md`` section 3):
 * A report that is missing, unreadable, over the size cap, of another schema or without a
   completion marker is **no data, said in words**. It is never an empty table, never zeros
   and never a 500. ``null`` in the report stays ``null``: unknown is not zero.
-* The report is **stale** when it does not cover the latest completed session and that
-  session's close + 18 hours has passed (the nightly may start 16:20 to 05:30 ET and ends
-  by 09:00 ET, so 18 hours after a 16:00 close is 10:00 ET the next day). The exchange
-  calendar decides what a session is, never a weekday list.
+* The report is **stale** when it is older than the newest session whose report is already
+  due. A session's report is due 18 hours after its close (the nightly may start 16:20 to
+  05:30 ET and ends by 09:00 ET, so 18 hours after a 16:00 close is 10:00 ET the next day).
+  The yardstick is that due session, not the latest completed one: the latest session's
+  report is not yet due from its close until the next morning, and judging against it made a
+  report of any age read as fresh through that gap. The exchange calendar decides what a
+  session is, never a weekday list.
 * Parsing is cached by the file's modified time and size, so the page's five-second poll
   does not re-read a large file. The cache is a plain dict: a lost race costs one extra
   parse and nothing else, so it needs no lock.
@@ -84,30 +87,62 @@ def stale_deadline(session: Session) -> dt.datetime:
     return (session.close.astimezone(dt.UTC) + STALE_AFTER_CLOSE).astimezone(ET)
 
 
+def due_session(now: dt.datetime) -> Session | None:
+    """The newest session whose report is already DUE at ``now``, or ``None``.
+
+    A session's report is due 18 hours after its close (``stale_deadline``). Walking back from
+    today's Eastern date, this is the first session whose deadline is at or before ``now``,
+    compared in UTC. It is NOT the latest completed session: from each close until 10:00 ET the
+    next day that session's report is not yet due, and judging against it made a report of any
+    age read as fresh through the whole evening gap. ``now`` must be timezone-aware.
+    """
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    now_utc = now.astimezone(dt.UTC)
+    day = now.astimezone(ET).date()
+    for _ in range(_LOOKBACK_DAYS):
+        session = session_for(day)
+        if session is not None and stale_deadline(session).astimezone(dt.UTC) <= now_utc:
+            return session
+        day -= dt.timedelta(days=1)
+    return None
+
+
 def staleness(session_date: dt.date, now: dt.datetime) -> dict[str, Any]:
     """Whether a report for ``session_date`` is stale at ``now``, with the numbers behind it.
 
-    ``stale`` is ``None`` (unknown, never ``False``) when the calendar cannot name the latest
-    completed session. A report dated after the latest completed session is not stale.
+    Stale means the report is older than the newest session whose report is already due
+    (:func:`due_session`). ``stale`` is ``None`` (unknown, never ``False``) when the calendar
+    cannot name that session or the latest completed one. A report dated at or after the due
+    session is not stale. ``fresh_until`` is the latest completed session's own deadline;
+    ``due_session`` and ``due_by`` are the session the report is judged against and its deadline.
     """
     latest = latest_completed_session(now)
-    if latest is None:
-        return {"stale": None, "latest_completed_session": None, "fresh_until": None,
-                "stale_reason": "the exchange calendar found no completed session"}
+    due = due_session(now)
+    if latest is None or due is None:
+        return {"stale": None, "latest_completed_session": latest.date.isoformat() if latest else None,
+                "fresh_until": stale_deadline(latest).isoformat() if latest else None,
+                "due_session": due.date.isoformat() if due else None,
+                "due_by": stale_deadline(due).isoformat() if due else None,
+                "stale_reason": "the exchange calendar found no completed session"
+                                if latest is None else
+                                "the exchange calendar found no session whose report is due"}
+    due_by = stale_deadline(due)
     deadline = stale_deadline(latest)
-    covers = session_date >= latest.date
-    stale = (not covers) and now.astimezone(dt.UTC) > deadline.astimezone(dt.UTC)
+    stale = session_date < due.date
     if stale:
         reason = (f"the report is for the {session_date.isoformat()} session; the "
-                  f"{latest.date.isoformat()} session closed and its report was due by "
+                  f"{due.date.isoformat()} session's report was due by "
+                  f"{due_by.strftime('%Y-%m-%d %H:%M')} ET")
+    elif due.date < latest.date:
+        reason = (f"the report covers the {due.date.isoformat()} session; the "
+                  f"{latest.date.isoformat()} session's report is not due until "
                   f"{deadline.strftime('%Y-%m-%d %H:%M')} ET")
-    elif covers:
-        reason = f"the report covers the {latest.date.isoformat()} session"
     else:
-        reason = (f"the {latest.date.isoformat()} session's report is not due until "
-                  f"{deadline.strftime('%Y-%m-%d %H:%M')} ET")
+        reason = f"the report covers the {latest.date.isoformat()} session"
     return {"stale": stale, "latest_completed_session": latest.date.isoformat(),
-            "fresh_until": deadline.isoformat(), "stale_reason": reason}
+            "fresh_until": deadline.isoformat(), "due_session": due.date.isoformat(),
+            "due_by": due_by.isoformat(), "stale_reason": reason}
 
 
 # ------------------------------------------------------------------------- file reading
@@ -236,8 +271,8 @@ def report_block(config: Mapping[str, Any] | None, now: dt.datetime) -> dict[str
         out.update({"available": False, "status": status,
                     "note": notes.get(status) or read.get("note", "the report could not be read"),
                     "stale": None, "age_s": None, "session_date": None, "written_at": None,
-                    "latest_completed_session": None, "fresh_until": None, "stale_reason": None,
-                    "report": None})
+                    "latest_completed_session": None, "fresh_until": None, "due_session": None,
+                    "due_by": None, "stale_reason": None, "report": None})
         return out
     report = read["report"]
     session_date: dt.date = read["session_date"]
@@ -277,8 +312,8 @@ def payload(config: Mapping[str, Any] | None, now: dt.datetime) -> dict[str, Any
         out = {"available": False, "status": "error", "labels": list(LABELS),
                "note": f"the loop report could not be read: {type(exc).__name__}",
                "stale": None, "age_s": None, "session_date": None, "written_at": None,
-               "latest_completed_session": None, "fresh_until": None, "stale_reason": None,
-               "report": None}
+               "latest_completed_session": None, "fresh_until": None, "due_session": None,
+               "due_by": None, "stale_reason": None, "report": None}
     try:
         out["auto_pause"] = pause_block(config)
     except Exception as exc:                        # a panel never raises
