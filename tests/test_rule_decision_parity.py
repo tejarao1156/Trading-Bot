@@ -1,0 +1,188 @@
+"""Decision parity: the interpreter against the bot's own ``long_term`` entries.
+
+LEARNING-LOOP T1.4 (a), register R2b-B1. A synthetic ledger and book in a temporary folder; the
+real run is reported by ``scripts/rule_loop.py parity``. Every test is named after the mistake it
+guards.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import sqlite3
+
+import pytest
+
+from tbot.shadow_learning.rules import interpret
+from tbot.shadow_learning.rules.research import inputs, parity
+from tests._rule_replay_support import make_frozen, make_rule, rising_open
+from tests.test_rule_replay_session import D2, EVERY, FLOAT, World, _open
+
+OCC_395 = "TSLA261218C00395000"
+OCC_400 = "TSLA261218C00400000"
+OCC_PUT = "TSLA261218P00365000"
+
+
+def _ledger(path, rows):
+    path.unlink(missing_ok=True)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE trade_postmortem (id INTEGER PRIMARY KEY, trip_key TEXT, occ_symbol TEXT, "
+        "strategy TEXT, market_date TEXT, opened_at TEXT, closed_at TEXT, status TEXT, "
+        "entry_snapshot_ts TEXT, net REAL, conditions_json TEXT)")
+    for i, r in enumerate(rows, start=1):
+        conn.execute("INSERT INTO trade_postmortem VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                     (i, r.get("trip_key", f"trip{i}"), r["occ"], r.get("strategy", "long_term"),
+                      D2.isoformat(), r["opened_at"].isoformat(),
+                      None if r.get("closed_at") is None else r["closed_at"].isoformat(),
+                      "complete", r["snapshot"].isoformat() if r.get("snapshot") else None,
+                      r.get("net"), json.dumps({"exit_reason": r.get("reason")})))
+    conn.commit()
+    conn.close()
+
+
+def _at(minute: int, second: float = 2.0) -> dt.datetime:
+    return _open(D2) + dt.timedelta(minutes=minute, seconds=second)
+
+
+def _entry(minute: int, occ: str = OCC_395, **extra) -> dict:
+    return {"occ": occ, "snapshot": _at(minute), "opened_at": _at(minute, 14.0), **extra}
+
+
+def _world(tmp_path) -> World:
+    world = World(tmp_path)
+    world.path(D2, rising_open() + [rising_open()[-1]] * 330)
+    world.book(D2, EVERY)
+    world.write()
+    return world
+
+
+def _plan(seed="long_term@base", **blocks) -> interpret.Plan:
+    return interpret.plan_for(make_rule(seed, make_frozen(), **blocks), float_dollars=FLOAT)
+
+
+def _check(tmp_path, world, rows, plan=None):
+    ledger = tmp_path / "tbot.sqlite3"
+    _ledger(ledger, rows)
+    plan = plan or _plan()
+    return parity.check_decision_parity(ledger_path=ledger, book_root=world.root,
+                                        data_dir=world.data, plan=plan), plan, ledger
+
+
+def test_an_entry_the_interpreter_would_have_made_was_called_a_difference(tmp_path):
+    world = _world(tmp_path)
+    rows, _unused, _l = _check(tmp_path, world, [_entry(25)])
+    assert len(rows) == 1 and rows[0].snapshot_found
+    assert rows[0].same_direction is True and rows[0].same_contract is True
+    assert rows[0].interp_occ == OCC_395 and rows[0].decision_at is not None
+
+
+def test_a_different_contract_was_called_the_same(tmp_path):
+    world = _world(tmp_path)
+    rows, _p, _l = _check(tmp_path, world, [_entry(25, OCC_400)])
+    assert rows[0].same_direction is True and rows[0].same_contract is False
+    assert OCC_395 in rows[0].note
+
+
+def test_a_different_direction_was_called_the_same(tmp_path):
+    world = _world(tmp_path)
+    rows, _p, _l = _check(tmp_path, world, [_entry(25, OCC_PUT)])
+    assert rows[0].same_direction is False and rows[0].same_contract is False
+
+
+def test_the_ledgers_open_lots_were_not_in_the_interpreters_book(tmp_path):
+    # the bot already held the 395 call (bought earlier, still open) when it bought the 400
+    world = _world(tmp_path)
+    earlier = {"occ": OCC_395, "snapshot": _at(13), "opened_at": _at(13, 14.0)}
+    rows, _p, _l = _check(tmp_path, world, [earlier, _entry(25, OCC_400)])
+    assert rows[1].same_contract is True and rows[1].interp_occ == OCC_400
+    assert rows[0].same_contract is True                       # and the first, with no lot held
+
+
+def test_a_closed_lot_still_held_the_contract_it_was_sold_from(tmp_path):
+    world = _world(tmp_path)
+    sold = {"occ": OCC_395, "snapshot": _at(13), "opened_at": _at(13, 14.0),
+            "closed_at": _at(19, 30.0), "net": 50.0, "reason": "long_term_target"}
+    rows, _p, _l = _check(tmp_path, world, [sold, _entry(25, OCC_400)])
+    assert rows[1].same_contract is True                      # 395 is cooling off after a profit
+    later = {**_entry(37, OCC_395)}
+    rows, _p, _l = _check(tmp_path, world, [sold, later])
+    assert rows[1].same_contract is True                      # the 15 minute window is over by minute 37
+
+
+def test_the_days_fill_count_was_not_injected(tmp_path):
+    world = _world(tmp_path)
+    first = {"occ": OCC_395, "snapshot": _at(13), "opened_at": _at(13, 14.0),
+             "closed_at": _at(16, 30.0), "net": -20.0, "reason": "long_term_stop"}
+    plan = _plan("long_term@one_a_day")
+    rows, _p, _l = _check(tmp_path, world, [first, _entry(25, OCC_400)], plan)
+    assert rows[1].stage == "risk" and "entries today" in rows[1].note
+    assert rows[1].same_direction is True and rows[1].same_contract is False
+
+
+def test_an_entry_with_no_recorded_snapshot_was_dropped_from_the_table(tmp_path):
+    world = _world(tmp_path)
+    missing = {"occ": OCC_395, "snapshot": _at(26, 40.0), "opened_at": _at(26, 55.0)}
+    rows, _p, _l = _check(tmp_path, world, [_entry(25), missing])
+    assert len(rows) == 2
+    assert rows[1].snapshot_found is False and rows[1].stage == "no_snapshot"
+    assert rows[1].same_direction is None and "no snapshot" in rows[1].note
+
+
+def test_a_session_with_no_recorded_book_was_dropped_from_the_table(tmp_path):
+    world = World(tmp_path)
+    world.path(D2, rising_open() + [rising_open()[-1]] * 330)
+    world.write()                                              # bars only
+    rows, _p, _l = _check(tmp_path, world, [_entry(25)])
+    assert len(rows) == 1 and rows[0].stage == "no_input" and rows[0].same_contract is None
+
+
+def test_the_ledger_was_opened_for_writing(tmp_path):
+    ledger = tmp_path / "tbot.sqlite3"
+    _ledger(ledger, [_entry(25), {**_entry(30), "strategy": "opening_drive"}])
+    before = (ledger.stat().st_mtime_ns, ledger.read_bytes())
+    lots = parity.ledger_long_term_lots(ledger)
+    assert [lot.occ for lot in lots] == [OCC_395]              # only long_term, oldest first
+    assert (ledger.stat().st_mtime_ns, ledger.read_bytes()) == before
+    assert not list(tmp_path.glob("tbot.sqlite3-*"))           # no journal, no WAL left behind
+
+
+def test_a_naive_ledger_stamp_was_read_as_utc(tmp_path):
+    ledger = tmp_path / "tbot.sqlite3"
+    _ledger(ledger, [{"occ": OCC_395, "snapshot": None, "opened_at": dt.datetime(2026, 11, 16, 9, 40)}])
+    with pytest.raises(ValueError, match="naive"):
+        parity.ledger_long_term_lots(ledger)
+
+
+def test_the_table_did_not_say_it_was_a_wiring_check(tmp_path):
+    world = _world(tmp_path)
+    rows, plan, ledger = _check(tmp_path, world, [_entry(25), _entry(28, OCC_PUT)])
+    text = parity.render(rows, plan=plan, ledger_path=ledger, book_root=world.root)
+    assert "wiring check, n=2, not evidence" in text
+    assert text.count("\n| ") == 3                            # the header and both rows
+    assert "Same direction: **1 of 2**" in text and "Same contract: **1 of 2**" in text
+    assert "read only" in text
+
+
+def test_the_frozen_input_of_a_checked_day_was_not_the_replays_own(tmp_path):
+    world = _world(tmp_path)
+    fi = inputs.freeze_session(book_root=world.root, data_dir=world.data, session=D2)
+    lot = parity.LedgerLot(trip_key="t", occ=OCC_395, market_date=D2, opened_at=_at(25, 14.0),
+                           closed_at=None, entry_snapshot_ts=_at(25), net=None, exit_reason=None)
+    row = parity.parity_row(1, lot, [lot], fi, _plan())
+    assert row.same_contract is True
+
+
+def test_the_ledger_connection_could_write_what_it_read(tmp_path):
+    ledger = tmp_path / "tbot.sqlite3"
+    _ledger(ledger, [_entry(25)])
+    conn = parity.open_read_only(ledger)
+    try:
+        assert conn.execute("PRAGMA query_only").fetchone()[0] == 1        # the first defence
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("DELETE FROM trade_postmortem")
+        conn.execute("PRAGMA query_only = 0")                              # lift it: mode=ro holds
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            conn.execute("DELETE FROM trade_postmortem")
+    finally:
+        conn.close()
+    assert len(parity.ledger_long_term_lots(ledger)) == 1

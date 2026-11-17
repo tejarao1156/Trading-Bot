@@ -196,8 +196,10 @@ def test_a_sale_was_filled_into_a_bid_nobody_displayed(tmp_path):
 def test_a_sale_was_booked_at_the_mid(tmp_path):
     _w, _p, _s, _r, rs = _one_day(tmp_path, scale=_ramp(40, 48, 1.20))
     lot = rs.lots_closed[0]
-    sold_scale = lot["exit_bid"] / 9.8 + 0.05 / 9.8          # bid is the ask less a nickel
-    assert lot["exit_bid"] == pytest.approx(round(9.8 * sold_scale, 2) - 0.05, abs=0.011)
+    closed = dt.datetime.fromisoformat(lot["closed_at"])
+    minute = int((closed - _open(D2)).total_seconds() // 60)       # the observation it sold into
+    row_ask = round(9.8 * _ramp(40, 48, 1.20)(minute), 2)
+    assert lot["exit_bid"] == pytest.approx(round(row_ask - 0.05, 2))     # that row's bid, not its mid
 
 
 def test_the_target_decision_was_filled_on_the_observation_that_took_it(tmp_path):
@@ -513,6 +515,19 @@ def test_a_rule_that_may_not_stay_overnight_was_carried_overnight(tmp_path):
     closed_at = dt.datetime.fromisoformat(rs.lots_closed[0]["closed_at"])
     assert closed_at.astimezone(session_for(D2).close.tzinfo) >= (
         session_for(D2).close - dt.timedelta(minutes=20))
+
+
+def test_a_rule_that_may_not_stay_overnight_kept_a_lot_the_recording_could_not_close(tmp_path):
+    world = World(tmp_path)
+    world.path(D2, rising_open() + [rising_open()[-1]] * 330)
+    world.book(D2, range(1, 371, 3))                      # the recording stops at 15:40:05
+    world.write()
+    plan = _plan("long_term@flat1540")
+    state = replay.CarryState()
+    rs = replay.replay_session(world.freeze(D2), [plan], state).rules[replay.rule_key(plan)]
+    assert rs.lots_open_at_end == [] and state.rule(replay.rule_key(plan)).open_lots == []
+    assert {lot["exit_reason"] for lot in rs.lots_closed} == {"data_end"}
+    assert any("not a decision of the exit" in note for note in rs.notes)
 
 
 # ------------------------------------------------------------ the live risk engine, per rule

@@ -1,0 +1,132 @@
+"""``scripts/rule_loop.py replay``: one session of the recorded book, replayed for named rules.
+
+LEARNING-LOOP T3.1. The command is read-only on the live data folders (it is pointed at a
+temporary copy here) and writes only under ``--out``. Every test is named after the mistake it
+guards.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import importlib.util
+import io
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from tbot.market_calendar import ET
+from tests._rule_replay_support import SEED_DIR, rising_open
+from tests.test_rule_replay_session import D2, EVERY, World
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "rule_loop.py"
+NOW = dt.datetime(2026, 11, 17, 16, 30, tzinfo=ET)
+
+
+def _load_script():
+    spec = importlib.util.spec_from_file_location("rule_loop_script_under_test", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+script = _load_script()
+
+
+def _world(tmp_path) -> World:
+    world = World(tmp_path)
+    world.path(D2, rising_open() + [rising_open()[-1]] * 330)
+    world.book(D2, EVERY)
+    world.write()
+    return world
+
+
+def _run(tmp_path, world, *extra, now=NOW):
+    cache = tmp_path / "config_cache.json"
+    cache.write_text("{}")
+    out = io.StringIO()
+    argv = ["--rules-root", str(tmp_path / "rules"), "--config-cache", str(cache),
+            "--trials-json", str(tmp_path / "trials.json"),
+            "replay", "--session", D2.isoformat(), "--out", str(tmp_path / "loop"),
+            "--book-root", str(world.root), "--data-dir", str(world.data), "--allow-gap", *extra]
+    code = script.main(argv, env={}, now=now, out=out)
+    return code, out.getvalue()
+
+
+def test_the_replay_command_ran_a_seed_rule_and_wrote_its_result(tmp_path):
+    world = _world(tmp_path)
+    code, text = _run(tmp_path, world, "--file", str(SEED_DIR / "long_term@one_a_day.json"))
+    assert code == 0, text
+    assert "session 2026-11-16" in text and "long_term@one_a_day.v1." in text
+    result = json.loads((tmp_path / "loop" / f"{D2.isoformat()}.replay.json").read_text())
+    assert result["judged"] is True and len(result["rules"]) == 1
+    assert (tmp_path / "loop" / "state.json").exists()
+
+
+def test_the_replay_command_wrote_beside_the_data_it_reads(tmp_path):
+    world = _world(tmp_path)
+    before = {p for p in [*world.root.rglob("*"), *world.data.rglob("*")] if p.is_file()}
+    _run(tmp_path, world, "--file", str(SEED_DIR / "long_term@one_a_day.json"))
+    after = {p for p in [*world.root.rglob("*"), *world.data.rglob("*")] if p.is_file()}
+    assert before == after
+
+
+def test_the_replay_command_ran_a_rule_it_cannot_replay(tmp_path):
+    world = _world(tmp_path)
+    raw = json.loads((SEED_DIR / "macd_rsi@base.json").read_text())
+    raw["rule_id"], raw["status_wanted"] = "macd_agree_two", "candidate"
+    raw["exit"]["agree"] = 2
+    path = tmp_path / "agree_two.json"
+    path.write_text(json.dumps(raw))
+    code, text = _run(tmp_path, world, "--file", str(path))
+    assert code == 1 and "NOT REPLAYABLE" in text and "agree" in text
+    assert not (tmp_path / "loop" / "state.json").exists()
+
+
+def test_the_replay_command_ran_a_rule_nobody_registered(tmp_path):
+    world = _world(tmp_path)
+    (tmp_path / "rules").mkdir()
+    code, text = _run(tmp_path, world, "--rule", "long_term@one_a_day")
+    assert code == 1 and "is not registered" in text
+
+
+def test_the_replay_command_ran_with_no_rule_asked(tmp_path):
+    world = _world(tmp_path)
+    code, text = _run(tmp_path, world)
+    assert code == 2 and "name a rule" in text
+
+
+def test_the_replay_command_started_while_the_files_were_being_compacted(tmp_path):
+    world = _world(tmp_path)
+    code, text = _run(tmp_path, world, "--file", str(SEED_DIR / "long_term@one_a_day.json"),
+                      now=dt.datetime(2026, 11, 17, 6, 5, tzinfo=ET))
+    assert code == 1 and "compacted" in text
+
+
+def test_the_replay_command_replayed_a_session_with_no_book(tmp_path):
+    world = World(tmp_path)
+    world.path(D2, rising_open() + [rising_open()[-1]] * 330)
+    world.write()                                     # bars, no option book
+    code, text = _run(tmp_path, world, "--file", str(SEED_DIR / "long_term@one_a_day.json"))
+    assert code == 1 and "REFUSED" in text
+
+
+def test_the_replay_command_took_a_rule_file_that_does_not_validate(tmp_path):
+    world = _world(tmp_path)
+    path = tmp_path / "bad.json"
+    path.write_text('{"rule_id": "x"}')
+    code, text = _run(tmp_path, world, "--file", str(path))
+    assert code == 1 and "REFUSED" in text
+
+
+@pytest.mark.parametrize("flag", ["--rerun"])
+def test_the_replay_command_rerun_of_a_session_changed_its_rows(tmp_path, flag):
+    world = _world(tmp_path)
+    rule = str(SEED_DIR / "long_term@one_a_day.json")
+    assert _run(tmp_path, world, "--file", rule)[0] == 0
+    path = tmp_path / "loop" / f"{D2.isoformat()}.replay.json"
+    first = path.read_bytes()
+    assert _run(tmp_path, world, "--file", rule)[0] == 1          # state is already past it
+    assert _run(tmp_path, world, "--file", rule, flag)[0] == 0
+    assert path.read_bytes() == first
