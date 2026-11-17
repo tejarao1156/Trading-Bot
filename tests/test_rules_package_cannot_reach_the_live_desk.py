@@ -34,11 +34,13 @@ PACKAGE_DIR = SRC_TBOT / "shadow_learning" / "rules"
 
 FORBIDDEN_PREFIXES = (
     "tbot.engine", "tbot.app", "tbot.capital", "tbot.storage.config_sync",
-    "tbot.web", "tbot.llm", "tbot.broker",
+    "tbot.web", "tbot.paper_trading.web", "tbot.llm", "tbot.broker",
 )
 """Modules the package must never load. ``tbot.broker`` is here whole; the three names in
 :data:`ALLOWED_BROKER` are the only exceptions (``tbot.broker`` is the parent package of the
-other two, so it loads whenever they do)."""
+other two, so it loads whenever they do). ``tbot.paper_trading.web`` is the dashboard view
+``long_term`` moved to (``tests/test_a_boundary_test_kept_guarding_a_module_path_after_the_
+module_moved.py`` requires every list that names ``tbot.web`` to name it too)."""
 
 ALLOWED_BROKER = frozenset({"tbot.broker", "tbot.broker.base", "tbot.broker.fees"})
 
@@ -137,8 +139,11 @@ def files_that_name_the_replay_tier(paths: list[pathlib.Path]) -> list[str]:
 
 
 def _bot_loaded_files() -> list[pathlib.Path]:
-    return [SRC_TBOT / "app.py", SRC_TBOT / "engine.py",
-            *sorted(p for p in (SRC_TBOT / "web").rglob("*.py") if "__pycache__" not in p.parts)]
+    """The dashboard (``web``, and ``paper_trading/web`` where ``long_term``'s view lives),
+    the engine and the app: everything the running bot loads that must not know the package."""
+    web = [p for folder in (SRC_TBOT / "web", SRC_TBOT / "paper_trading" / "web")
+           for p in folder.rglob("*.py") if "__pycache__" not in p.parts]
+    return [SRC_TBOT / "app.py", SRC_TBOT / "engine.py", *sorted(web)]
 
 
 def _package_files() -> list[pathlib.Path]:
@@ -162,6 +167,7 @@ def test_the_running_bot_imports_nothing_from_the_rules_package():
     files = _bot_loaded_files()
     assert (SRC_TBOT / "app.py") in files and (SRC_TBOT / "engine.py") in files
     assert len(files) > 3, "the web package was not found"
+    assert any("paper_trading" in p.parts for p in files), "paper_trading/web was not walked"
     assert files_that_name_the_package(files) == []
 
 
@@ -212,7 +218,8 @@ def test_the_checks_can_fail(tmp_path):
 
 @pytest.mark.parametrize("name", ["tbot.engine", "tbot.app", "tbot.capital",
                                   "tbot.storage.config_sync", "tbot.web.api", "tbot.llm.shadow",
-                                  "tbot.broker.simulator", "tbot.broker.webull"])
+                                  "tbot.broker.simulator", "tbot.broker.webull",
+                                  "tbot.paper_trading.web.long_term_view"])
 def test_the_forbidden_list_names_what_it_should(name):
     assert _is_forbidden(name)
 
