@@ -108,6 +108,19 @@ PACKAGES: dict[str, str] = {}
 # Empty for the same reason: strategy_space's own evidence file was removed with the package.
 DATA_FILES: dict[str, str] = {}
 
+# Packages BUILT inside ``tbot.shadow_learning`` from the start, never moved there
+# (LEARNING-LOOP, 17 Nov 2026: the rule loop, docs/LEARNING-LOOP-PLAN-2026-11-16.md). They
+# hold no moved module, so ``MOVED`` cannot list them and must not: every entry of ``MOVED``
+# is also checked to be gone from an old path. Every file under one of these is shadow
+# learning's own by construction, so the "nothing else is under it" check skips them.
+OWN_NEW_PACKAGES: tuple[str, ...] = ("rules",)
+
+
+def _in_own_new_package(path: pathlib.Path) -> bool:
+    """True for a file under a top-level package named in ``OWN_NEW_PACKAGES``."""
+    parts = path.resolve().relative_to(NEW_HOME.resolve()).parts
+    return len(parts) > 1 and parts[0] in OWN_NEW_PACKAGES
+
 # Old paths that are, for now, a ``sys.modules`` alias of the new module (the migration's
 # temporary shim). Emptied by the last step; an alias left behind hides a missed importer.
 SHIMMED: frozenset[str] = frozenset()
@@ -239,13 +252,15 @@ def test_a_packages_data_file_moved_with_it(old, new):
 def test_the_moved_modules_are_shadow_learnings_own_and_nothing_else_is_under_it():
     """``tbot.shadow_learning`` holds the moved modules and the package markers of the
     folders they moved into, nothing paper trading owns. A file added there later must be
-    added to ``MOVED``."""
+    added to ``MOVED``, or live under a package named in ``OWN_NEW_PACKAGES`` (built there,
+    never moved)."""
     expected = {_file_of(new).resolve() for new in MOVED.values()}
     dirs = [NEW_HOME, *NEW_HOME.iterdir()] if NEW_HOME.is_dir() else []
     markers = {(d / "__init__.py").resolve() for d in dirs
                if d.is_dir() and d.name != "__pycache__"
                and ".".join(d.relative_to(SRC).parts) not in PACKAGES.values()}
-    found = {p.resolve() for p in NEW_HOME.rglob("*.py") if "__pycache__" not in p.parts}
+    found = {p.resolve() for p in NEW_HOME.rglob("*.py")
+             if "__pycache__" not in p.parts and not _in_own_new_package(p)}
     assert found == expected | (markers & found), sorted(
         str(p.relative_to(SRC)) for p in found ^ (expected | (markers & found)))
     assert not any(_under(new, "tbot.paper_trading") for new in MOVED.values())
