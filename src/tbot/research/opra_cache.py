@@ -48,6 +48,16 @@ it means "there is no bid", and reading it as a size is exactly the mistake that
 made every order unfillable when Yahoo's absent sizes were read as zero. An
 absent price takes its size with it: both become ``None``.
 
+**Two stored forms.** A download is kept as ``NAME.bin`` (what the vendor client
+wrote until now) or as ``NAME.bin.gz`` (the same bytes, compressed with the
+standard library, which is how new downloads are kept: a full-chain session is
+about 225 MB of CSV and the disk is the tighter limit). Every reader here takes
+either one and returns the same rows. A file is told apart by its first two
+bytes, not by its name. A compressed file that ends early or is damaged raises
+rather than yielding the rows before the damage: a replay over half a session
+would report half a day as the day. :func:`compress_cache_file` turns one into
+the other, and removes the original only after the copy reads back equal.
+
 **Provenance.** Every quote this module yields carries ``provenance="recorded"``
 and nothing here ever produces a number the vendor did not print. There is no
 fallback, no interpolation and no carry-forward: a contract with no two-sided
@@ -67,11 +77,15 @@ from __future__ import annotations
 
 import csv
 import datetime as dt
+import gzip
+import hashlib
 import logging
 import os
+import zlib
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO
 
 from tbot.compute.timeto import market_date
 
@@ -79,6 +93,7 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "CBBO_HEADER",
+    "COMPRESSED_SUFFIX",
     "DEFAULT_CACHE_DIR",
     "OHLCV_HEADER",
     "PRICE_NULL",
@@ -88,6 +103,7 @@ __all__ = [
     "MinuteQuote",
     "UnderlyingBar",
     "cache_dir",
+    "compress_cache_file",
     "decode_price",
     "decode_size",
     "decode_ts",
@@ -115,6 +131,20 @@ CBBO_HEADER = (
 OHLCV_HEADER = "ts_event,rtype,publisher_id,instrument_id,open,high,low,close,volume"
 
 DEFAULT_CACHE_DIR = Path.home() / ".trading-bot" / "databento_cache"
+
+COMPRESSED_SUFFIX = ".gz"
+"""Appended to ``NAME.bin`` to name its compressed twin.
+
+:mod:`tbot.data.databento` writes the same string. The two modules may not
+import each other (this one must not be one import from the spend guard), so
+``test_the_vendor_cache_and_the_reader_agree_on_the_compressed_name`` pins both.
+"""
+
+GZIP_LEVEL = 6
+"""zlib level for :func:`compress_cache_file`. Level 9 costs time for little size."""
+
+_COPY_CHUNK = 1 << 20
+"""Bytes moved at a time when compressing or scanning. A session is never held whole."""
 
 _TAIL_BYTES = 8192
 """How much of a file's end to read to find its last row.
@@ -278,6 +308,13 @@ class CachedSlice:
     first_ts: dt.datetime
     last_ts: dt.datetime
     size_bytes: int
+    """Length of the CSV itself, in bytes, whichever form is stored.
+
+    Not the file's length on disk: that would rank a compressed slice below a
+    plain one with fewer rows. :attr:`stored_bytes` is the file's own length.
+    """
+    stored_bytes: int
+    compressed: bool = False
 
     @property
     def session_date(self) -> dt.date:
@@ -289,9 +326,12 @@ class CachedSlice:
         return (self.last_ts - self.first_ts).total_seconds() / 60.0
 
     def describe(self) -> str:
-        return (f"{self.path.name} [{self.schema}] {self.session_date} "
+        text = (f"{self.path.name} [{self.schema}] {self.session_date} "
                 f"{self.first_ts:%H:%M}-{self.last_ts:%H:%M}Z "
                 f"{self.span_minutes:.0f}min {self.size_bytes / 1e6:.1f}MB")
+        if self.compressed:
+            text += f" (compressed, {self.stored_bytes / 1e6:.1f}MB on disk)"
+        return text
 
 
 def _classify(header: str) -> str | None:
@@ -303,43 +343,105 @@ def _classify(header: str) -> str | None:
     return None
 
 
-def _bounds(path: Path, schema: str) -> tuple[dt.datetime, dt.datetime] | None:
-    """First and last timestamp, read from the two ends rather than the middle."""
-    key = 0                                  # ts_recv for cbbo, ts_event for ohlcv
-    with path.open("r", newline="") as fh:
-        fh.readline()                        # header
-        first_line = fh.readline()
-    if not first_line.strip():
-        return None
-    size = path.stat().st_size
+def _is_gzip(path: Path) -> bool:
+    """Does the file start with the gzip magic bytes?
+
+    Content, not name. No plain CSV starts with ``0x1f 0x8b``, so the test has
+    no false positive, and a file renamed by hand still reads.
+    """
     with path.open("rb") as fh:
-        fh.seek(max(0, size - _TAIL_BYTES))
-        tail = fh.read().decode("utf-8", "replace")
-    lines = [ln for ln in tail.splitlines() if ln.strip()]
+        return fh.read(2) == b"\x1f\x8b"
+
+
+def _open_text(path: Path) -> IO[str]:
+    """Open a cache file as text, whichever form it is stored in."""
+    if _is_gzip(path):
+        return gzip.open(path, "rt", newline="")
+    return path.open("r", newline="")
+
+
+def _bounds(path: Path, schema: str
+            ) -> tuple[dt.datetime, dt.datetime, int] | None:
+    """First and last timestamp, and the CSV's length in bytes.
+
+    A plain file is read from its two ends. A compressed one cannot be sought
+    into, so it is read once, front to back, keeping only the last few
+    kilobytes. Timed once on a synthetic 234 MB file (not a real session, and
+    it compressed far better than real quotes will): 0.35 s. Memory stays at
+    one chunk.
+    """
+    key = 0                                  # ts_recv for cbbo, ts_event for ohlcv
+    if _is_gzip(path):
+        with gzip.open(path, "rb") as gz:
+            header = gz.readline()
+            first_bytes = gz.readline()
+            if not first_bytes.strip():
+                return None
+            size = len(header) + len(first_bytes)
+            tail = first_bytes
+            while chunk := gz.read(_COPY_CHUNK):
+                size += len(chunk)
+                tail = (tail + chunk)[-_TAIL_BYTES:]
+        first_line = first_bytes.decode("utf-8", "replace")
+        tail_text = tail.decode("utf-8", "replace")
+    else:
+        with path.open("r", newline="") as fh:
+            fh.readline()                    # header
+            first_line = fh.readline()
+        if not first_line.strip():
+            return None
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            fh.seek(max(0, size - _TAIL_BYTES))
+            tail_text = fh.read().decode("utf-8", "replace")
+    lines = [ln for ln in tail_text.splitlines() if ln.strip()]
     if not lines:
         return None
     first = decode_ts(first_line.split(",")[key])
     last = decode_ts(lines[-1].split(",")[key])
     if first is None or last is None:
         return None
-    return first, last
+    return first, last, size
+
+
+def _cache_files(root: Path) -> list[Path]:
+    """The ``.bin`` and ``.bin.gz`` files in ``root``, one per logical file.
+
+    A crash between writing a compressed twin and removing the original leaves
+    both. Listed twice, the same bars would be replayed twice, so the plain
+    file wins and the pair is logged. Half-written ``.tmp`` files match
+    neither glob.
+    """
+    chosen: dict[str, Path] = {}
+    for path in sorted(root.glob("*.bin" + COMPRESSED_SUFFIX)):
+        chosen[path.name[: -len(COMPRESSED_SUFFIX)]] = path
+    for path in sorted(root.glob("*.bin")):
+        if path.name in chosen:
+            log.warning("opra_cache: %s exists both plain and compressed; "
+                        "reading the plain file once", path.name)
+        chosen[path.name] = path
+    return [chosen[name] for name in sorted(chosen)]
 
 
 def discover(directory: Path | str | None = None) -> list[CachedSlice]:
     """Every readable cached slice in ``directory``, newest session first.
 
+    Both stored forms are found: ``NAME.bin`` and ``NAME.bin.gz``.
+
     A file whose header is neither schema is skipped and logged rather than
     raised on: the cache is the vendor client's, not this module's, and a
     response shape this module does not know about is not a reason for a
-    research run to die.
+    research run to die. The same goes for a compressed file that is cut short
+    or damaged: it is left out and named in the log, never listed with the
+    bounds of the part that could be read.
     """
     root = Path(directory) if directory is not None else cache_dir()
     out: list[CachedSlice] = []
     if not root.is_dir():
         return out
-    for path in sorted(root.glob("*.bin")):
+    for path in _cache_files(root):
         try:
-            with path.open("r", newline="") as fh:
+            with _open_text(path) as fh:
                 header = fh.readline()
             schema = _classify(header)
             if schema is None:
@@ -349,11 +451,14 @@ def discover(directory: Path | str | None = None) -> list[CachedSlice]:
             if bounds is None:
                 log.info("opra_cache: %s has no readable timestamps", path.name)
                 continue
-        except OSError as exc:                      # unreadable file, not a crash
+            compressed = _is_gzip(path)
+            stored = path.stat().st_size
+        except (OSError, EOFError, zlib.error) as exc:   # unreadable file, not a crash
             log.warning("opra_cache: %s unreadable: %s", path.name, exc)
             continue
         out.append(CachedSlice(path=path, schema=schema, first_ts=bounds[0],
-                               last_ts=bounds[1], size_bytes=path.stat().st_size))
+                               last_ts=bounds[1], size_bytes=bounds[2],
+                               stored_bytes=stored, compressed=compressed))
     return sorted(out, key=lambda s: s.first_ts, reverse=True)
 
 
@@ -414,9 +519,97 @@ def underlying_slices(directory: Path | str | None = None) -> list[CachedSlice]:
                   key=lambda s: s.first_ts)
 
 
+# -------------------------------------------------------------- compressing
+def _digest(fh: IO[bytes]) -> tuple[str, int]:
+    """SHA-256 and byte count of a stream, read a chunk at a time."""
+    digest = hashlib.sha256()
+    total = 0
+    while chunk := fh.read(_COPY_CHUNK):
+        digest.update(chunk)
+        total += len(chunk)
+    return digest.hexdigest(), total
+
+
+def _plain_digest(path: Path) -> tuple[str, int]:
+    with path.open("rb") as fh:
+        return _digest(fh)
+
+
+def _gzip_digest(path: Path) -> tuple[str, int]:
+    """Digest of what the file decompresses to, which is what a reader sees."""
+    with gzip.open(path, "rb") as fh:
+        return _digest(fh)
+
+
+def compress_cache_file(path: Path | str) -> Path:
+    """Replace ``NAME.bin`` with ``NAME.bin.gz`` and return the new path.
+
+    The original is the only copy of a purchase, so it goes last and only
+    after proof. The steps:
+
+    1. Hash the plain file.
+    2. Write the compressed copy to ``NAME.bin.gz.tmp`` and flush it to disk.
+    3. Read the copy back and hash what it decompresses to. A different hash or
+       length raises ``ValueError``, deletes the temporary file and leaves the
+       original.
+    4. Rename the copy into place, then delete the original.
+
+    The file is streamed, never held whole. The header carries no name and no
+    time, so the same content always compresses to the same bytes.
+
+    If ``NAME.bin.gz`` already exists it is never overwritten. When it reads
+    back equal to the plain file (a run that stopped between steps 4's rename
+    and its delete) the plain file is removed and the twin returned. When it
+    differs, ``FileExistsError`` is raised and both files are left alone.
+
+    Do not run it while a replay reads the same file: a reader that listed
+    ``NAME.bin`` and opens it after the delete finds nothing.
+    """
+    src = Path(path)
+    if src.name.endswith(COMPRESSED_SUFFIX):
+        raise ValueError(f"{src.name} is already compressed")
+    if src.suffix != ".bin":
+        raise ValueError(f"{src.name} is not a .bin cache file")
+    if not src.is_file():
+        raise FileNotFoundError(src)
+    if _is_gzip(src):
+        raise ValueError(f"{src.name} is already compressed (its content is gzip)")
+
+    twin = src.with_name(src.name + COMPRESSED_SUFFIX)
+    want = _plain_digest(src)
+    if twin.exists():
+        if _gzip_digest(twin) != want:
+            raise FileExistsError(
+                f"{twin.name} already exists and differs from {src.name}; "
+                f"neither file was changed")
+        src.unlink()
+        return twin
+
+    tmp = twin.with_name(twin.name + ".tmp")
+    try:
+        with src.open("rb") as fin, tmp.open("wb") as raw:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw,
+                               compresslevel=GZIP_LEVEL, mtime=0) as gz:
+                while chunk := fin.read(_COPY_CHUNK):
+                    gz.write(chunk)
+            raw.flush()
+            os.fsync(raw.fileno())
+        got = _gzip_digest(tmp)
+        if got != want:
+            raise ValueError(
+                f"the compressed copy of {src.name} did not read back equal "
+                f"({got[1]} bytes against {want[1]}); the original was kept")
+        tmp.replace(twin)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    src.unlink()
+    return twin
+
+
 # ---------------------------------------------------------------- streaming
 def iter_minute_quotes(path: Path | str) -> Iterator[MinuteQuote]:
-    """Stream one cbbo-1m file, row by row.
+    """Stream one cbbo-1m file, row by row. Plain or compressed.
 
     A generator over an open file handle, never a list: the three session files
     are 226MB each and 1.9 million rows, and materialising one would cost about
@@ -424,10 +617,13 @@ def iter_minute_quotes(path: Path | str) -> Iterator[MinuteQuote]:
     time.
 
     A row that cannot be decoded is skipped and counted in the log, not raised
-    on. One malformed line must not end a replay of 1.9 million good ones.
+    on. One malformed line must not end a replay of 1.9 million good ones. A
+    compressed file that ends early or is damaged is different: it raises
+    (``EOFError``, ``OSError`` or ``zlib.error``) after the rows it could read, because a replay
+    over part of a session is not a replay of the session.
     """
     bad = 0
-    with Path(path).open("r", newline="") as fh:
+    with _open_text(Path(path)) as fh:
         reader = csv.reader(fh)
         header = next(reader, None)
         if header is None:
@@ -489,9 +685,9 @@ def iter_minutes(path: Path | str) -> Iterator[tuple[dt.datetime, list[MinuteQuo
 
 
 def iter_underlying_bars(path: Path | str) -> Iterator[UnderlyingBar]:
-    """Stream one ohlcv-1m file, row by row."""
+    """Stream one ohlcv-1m file, row by row. Plain or compressed."""
     bad = 0
-    with Path(path).open("r", newline="") as fh:
+    with _open_text(Path(path)) as fh:
         reader = csv.reader(fh)
         header = next(reader, None)
         if header is None:

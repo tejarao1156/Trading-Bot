@@ -48,6 +48,21 @@ eats headroom rather than breaching the ceiling.
 A total held in memory is wrong the moment a second process spends, and this
 one is designed to be run from a CLI beside a live service.
 
+*Disk is a budget too.* The cache sits on the disk the bot writes its database
+and logs to. :meth:`DatabentoClient.billable` refuses a download that would leave
+less than :data:`DISK_FLOOR_BYTES` free, sized from the request's window and
+:data:`SESSION_DAY_BYTES`, and writes the refusal to the ledger as a ``REFUSED``
+row beside the ones the money ceiling writes. It runs after the free price check
+and before the reservation, so a refused download holds no budget.
+
+*A cached query is never bought again, in either stored form.* New downloads are
+kept as ``NAME.bin.gz`` (the vendor's bytes, compressed with the standard
+library); the three sessions bought before that are plain ``NAME.bin``. The
+lookup tries both. The file name comes from :func:`_fingerprint` and that
+function must never change for a query already bought, so nothing about the
+cache, and no request parameter, is part of it. A cache file that cannot be
+read is an error, not a miss: a miss spends money.
+
 Free endpoints -- ``metadata.list_datasets``, ``metadata.get_cost``,
 ``metadata.get_dataset_range``, ``metadata.get_dataset_condition`` -- do not
 reserve, because they deliver no data to be billed for. They still go through
@@ -70,11 +85,15 @@ holds at the one door, not only at the one script that happens to check first.
 from __future__ import annotations
 
 import datetime as dt
+import gzip
 import hashlib
 import json
 import logging
+import math
 import os
+import shutil
 import sqlite3
+import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -87,9 +106,14 @@ from tbot.storage.db import utcnow_iso, write_lock
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "COMPRESSED_SUFFIX",
+    "DISK_FLOOR_BYTES",
+    "SESSION_DAY_BYTES",
     "BudgetExceeded",
+    "CacheUnreadable",
     "DatabentoClient",
     "DatabentoUnavailable",
+    "DiskFloorRefused",
     "Reservation",
     "SpendSummary",
     "allow_databento",
@@ -109,6 +133,35 @@ no drift has been observed yet, because nothing has been downloaded yet -- it
 is deliberate slack in the conservative direction. It can be replaced only
 by a ratio measured against the invoice, and nothing reads the invoice yet, so
 :func:`summarise_spend` reports that ratio as ``None`` rather than inventing one.
+"""
+
+COMPRESSED_SUFFIX = ".gz"
+"""Appended to ``NAME.bin`` to name a download's compressed twin.
+
+:mod:`tbot.research.opra_cache` reads the same string. The two may not import
+each other (the reader must not be one import from the spend guard), so
+``test_the_vendor_cache_and_the_reader_agree_on_the_compressed_name`` pins both.
+"""
+
+GZIP_LEVEL = 6
+"""zlib level for a stored download. Level 9 costs time for little size."""
+
+DISK_FLOOR_BYTES = 15 * 1024**3
+"""The least free space a purchase may leave behind: 15 GiB.
+
+GiB, the larger reading of "15 GB", so a refusal errs on the safe side. The
+cache is on the same disk as the bot's database and logs.
+"""
+
+SESSION_DAY_BYTES = 300_000_000
+"""Stated size of one day of one request, in bytes of plain CSV.
+
+A full-chain ``cbbo-1m`` session measured about 225 MB (the three on disk are
+226 MB each). This is that figure with the reservation's own 1.25 margin,
+rounded up. It is measured for ``cbbo-1m`` only: every other schema is charged
+at the same figure, because an unmeasured size is not zero and this is the
+largest one known. It assumes no gain from compression, since no ratio has
+been measured on a real session.
 """
 
 FREE_ENDPOINTS = frozenset({
@@ -133,6 +186,23 @@ class DatabentoUnavailable(RuntimeError):
 
 class BudgetExceeded(RuntimeError):
     """The ceiling would be passed. Raised *before* the request is issued."""
+
+
+class DiskFloorRefused(BudgetExceeded):
+    """The download would leave less than :data:`DISK_FLOOR_BYTES` free.
+
+    A subclass of :class:`BudgetExceeded` on purpose: the operator CLI already
+    catches that, prints "refused: <reason>" and exits 4, so a disk refusal
+    reads as the refusal it is and not as a traceback.
+    """
+
+
+class CacheUnreadable(DatabentoUnavailable):
+    """A cache file exists and cannot be read. Nothing was bought.
+
+    A subclass of :class:`DatabentoUnavailable`, which the CLI already catches.
+    Reading the file as a miss would buy the same query again.
+    """
 
 
 # --------------------------------------------------------------- credentials
@@ -325,6 +395,56 @@ class DatabentoClient:
                 "no Databento key: set DATABENTO_API_KEY in .env")
         return self._key
 
+    def _ledger_row(self, endpoint: str, params: Mapping[str, Any],
+                    estimate: float) -> tuple[Any, ...]:
+        """The columns every ledger row for one request shares."""
+        return (endpoint, _fingerprint(endpoint, params), params.get("dataset"),
+                params.get("schema"), str(params.get("symbols", ""))[:200],
+                str(params.get("start", "")), str(params.get("end", "")),
+                estimate, estimate * self._margin)
+
+    def _insert_refused(self, row: tuple[Any, ...], detail: str) -> None:
+        """Write one ``REFUSED`` row. The caller owns the transaction, if any."""
+        self._conn.execute(
+            "INSERT INTO databento_spend (requested_at, endpoint, "
+            "fingerprint, dataset, schema_name, symbols, start_at, "
+            "end_at, estimate_usd, reserved_usd, state, detail) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,'REFUSED',?)",
+            (utcnow_iso(), *row, detail))
+
+    def _check_disk_floor(self, endpoint: str, params: Mapping[str, Any],
+                          estimate: float) -> None:
+        """Refuse a download that would leave under :data:`DISK_FLOOR_BYTES` free.
+
+        Runs before the reservation, so a refused download holds no budget, and
+        writes the reason to the ledger beside the ceiling's own refusals.
+
+        The size is the request's window in days times :data:`SESSION_DAY_BYTES`.
+        A window that cannot be read is refused, not assumed small: a guessed
+        size is an invented one. A client with no cache directory stores
+        nothing, so there is nothing to protect; the CLI always sets one.
+        """
+        if self._cache is None:
+            return
+        days = _window_days(params)
+        free = shutil.disk_usage(self._cache).free
+        if days is None:
+            reason = (f"cannot size this request: start={params.get('start')!r} "
+                      f"and end={params.get('end')!r} are not a readable window, "
+                      f"so no estimate of the disk it needs exists")
+        else:
+            need = days * SESSION_DAY_BYTES
+            left = free - need
+            if left >= DISK_FLOOR_BYTES:
+                return
+            reason = (f"would leave {_gib(left)} free on the disk holding "
+                      f"{self._cache}, under the {_gib(DISK_FLOOR_BYTES)} floor "
+                      f"({_gib(free)} free now; {days} day(s) of data sized at "
+                      f"{_gib(need)}, with no gain from compression assumed)")
+        self._insert_refused(self._ledger_row(endpoint, params, estimate),
+                             f"refused for disk: {reason}")
+        raise DiskFloorRefused(f"refusing {endpoint}: {reason}. Nothing was requested.")
+
     def _reserve(self, endpoint: str, params: Mapping[str, Any],
                  estimate: float) -> Reservation:
         """Hold budget for a request, or refuse before it is issued.
@@ -335,10 +455,7 @@ class DatabentoClient:
         """
         reserved = estimate * self._margin
         fp = _fingerprint(endpoint, params)
-        row = (endpoint, fp, params.get("dataset"), params.get("schema"),
-               str(params.get("symbols", ""))[:200],
-               str(params.get("start", "")), str(params.get("end", "")),
-               estimate, reserved)
+        row = self._ledger_row(endpoint, params, estimate)
         # The read and the write are one transaction, or the ceiling is two
         # spenders wide. Found by the blind audit (REST survivor 30): the total
         # was read, then the row inserted, as two autocommit statements, and
@@ -355,14 +472,10 @@ class DatabentoClient:
             try:
                 already = spent_usd(self._conn)
                 if already + reserved > self._budget:
-                    self._conn.execute(
-                        "INSERT INTO databento_spend (requested_at, endpoint, "
-                        "fingerprint, dataset, schema_name, symbols, start_at, "
-                        "end_at, estimate_usd, reserved_usd, state, detail) "
-                        "VALUES (?,?,?,?,?,?,?,?,?,?,'REFUSED',?)",
-                        (utcnow_iso(), *row,
-                         f"would take the total to ${already + reserved:.4f} "
-                         f"against a ceiling of ${self._budget:.2f}"))
+                    self._insert_refused(
+                        row,
+                        f"would take the total to ${already + reserved:.4f} "
+                        f"against a ceiling of ${self._budget:.2f}")
                     cur = None
                 else:
                     cur = self._conn.execute(
@@ -443,6 +556,7 @@ class DatabentoClient:
 
         estimate = self.estimate_usd(
             **{k: v for k, v in params.items() if k != "encoding"})
+        self._check_disk_floor(endpoint, params, estimate)
         res = self._reserve(endpoint, params, estimate)
         try:
             r = self._get(endpoint, params)
@@ -466,24 +580,90 @@ class DatabentoClient:
 
     # ------------------------------------------------------------- cache
     def _path(self, endpoint: str, params: Mapping[str, Any]) -> Path | None:
+        """The plain name: ``<endpoint>.<fingerprint>.bin``.
+
+        The only name the first three downloads carry. The compressed twin is
+        this plus :data:`COMPRESSED_SUFFIX`; see :meth:`_compressed_path`.
+        """
         if self._cache is None:
             return None
         return self._cache / f"{endpoint}.{_fingerprint(endpoint, params)}.bin"
 
+    def _compressed_path(self, endpoint: str,
+                         params: Mapping[str, Any]) -> Path | None:
+        p = self._path(endpoint, params)
+        return None if p is None else p.with_name(p.name + COMPRESSED_SUFFIX)
+
     def _cached(self, endpoint: str, params: Mapping[str, Any]) -> bytes | None:
+        """The stored body in either form, or ``None`` when the query is new.
+
+        Plain first, then compressed. A file that is there and cannot be read
+        raises :class:`CacheUnreadable`: returning ``None`` would buy the query
+        again to paper over a fault.
+        """
         p = self._path(endpoint, params)
         if p is not None and p.exists() and p.stat().st_size > 0:
             return p.read_bytes()
+        z = self._compressed_path(endpoint, params)
+        if z is not None and z.exists() and z.stat().st_size > 0:
+            try:
+                body = gzip.decompress(z.read_bytes())
+            except (OSError, EOFError, zlib.error) as exc:
+                raise CacheUnreadable(
+                    f"cache file {z.name} exists and cannot be read "
+                    f"({type(exc).__name__}: {exc}); the query was NOT bought "
+                    f"again. Inspect or remove the file by hand.") from exc
+            return body or None
         return None
 
     def _store(self, endpoint: str, params: Mapping[str, Any],
                body: bytes) -> None:
-        p = self._path(endpoint, params)
-        if p is None:
+        """Keep the body, compressed, under the compressed name.
+
+        Written to a ``.tmp`` and renamed, so a reader never sees half a file.
+        No plain copy is written: a plain 225 MB file beside its own
+        compressed one is the disk use this exists to avoid.
+        """
+        target = self._compressed_path(endpoint, params)
+        if target is None:
             return
-        tmp = p.with_suffix(".tmp")
-        tmp.write_bytes(body)
-        tmp.replace(p)
+        tmp = target.with_name(target.name + ".tmp")
+        tmp.write_bytes(gzip.compress(body, compresslevel=GZIP_LEVEL, mtime=0))
+        tmp.replace(target)
+
+
+def _gib(nbytes: float) -> str:
+    return f"{nbytes / 1024**3:.1f} GiB"
+
+
+def _parse_stamp(value: Any) -> dt.datetime | None:
+    """A window end as a datetime, or ``None``. A zone-less time reads as UTC.
+
+    Only the length of the window matters here, so a zone-less stamp (the form
+    the six purchases on the ledger used) is taken as UTC rather than refused.
+    """
+    if isinstance(value, dt.datetime):
+        when = value
+    elif isinstance(value, str):
+        try:
+            when = dt.datetime.fromisoformat(value.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    return when if when.tzinfo is not None else when.replace(tzinfo=dt.UTC)
+
+
+def _window_days(params: Mapping[str, Any]) -> int | None:
+    """Whole days a request spans, rounded up, at least one. ``None`` if unreadable.
+
+    Calendar days, so a weekend inside the window is counted: the estimate errs
+    large, which is the safe side for a floor.
+    """
+    start, end = _parse_stamp(params.get("start")), _parse_stamp(params.get("end"))
+    if start is None or end is None or end <= start:
+        return None
+    return max(1, math.ceil((end - start) / dt.timedelta(days=1)))
 
 
 def timeseries_params(dataset: str, symbols: str, schema: str,

@@ -196,8 +196,14 @@ def test_two_identical_requests_are_two_charges(conn):
     assert spent_usd(conn) == pytest.approx(2.0)
 
 
-def test_the_cache_makes_a_repeat_free(conn, tmp_path):
+def test_the_cache_makes_a_repeat_free(conn, tmp_path, monkeypatch):
     """Developing a backfill means running it more than once."""
+    # A client with a cache directory checks the disk floor before it buys. This
+    # test is about the cache, so the disk is stated rather than read from the
+    # machine that happens to run the suite; the floor has its own tests.
+    from collections import namedtuple
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr("shutil.disk_usage", lambda _p: usage(10**13, 0, 10**13))
     rec = _Recorder(cost=1.0)
     c = _client(conn, rec, budget=10.0, cache_dir=tmp_path / "c")
     first = c.billable("timeseries.get_range", **PARAMS)
