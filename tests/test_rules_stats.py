@@ -59,6 +59,27 @@ def test_a_lag1_autocorrelation_was_invented_for_input_that_cannot_support_one(b
         rs.lag1_autocorrelation(bad)
 
 
+@pytest.mark.parametrize("bad", [["1.5", "2.5", "3.5"], [True, False, True, True],
+                                 [1.0, True, 2.0, 3.0], np.array([True, False, True]),
+                                 np.array(["1.0", "2.0", "3.0"]),
+                                 np.array([1.0, None, 3.0], dtype=object),
+                                 [1.0, b"2", 3.0], 5.0, {"a": 1.0, "b": 2.0, "c": 3.0}])
+def test_a_series_of_strings_or_booleans_was_read_as_numbers(bad):
+    with pytest.raises(rs.StatsRefused):
+        rs.lag1_autocorrelation(bad)
+    with pytest.raises(rs.StatsRefused):
+        rs.studentised_bootstrap_p(bad, resamples=100, seed=1)
+    with pytest.raises(rs.StatsRefused):
+        rs.futility(bad)
+
+
+def test_integers_and_numpy_floats_are_numbers():
+    assert rs.lag1_autocorrelation([1, 2, 3, 4, 5]) == pytest.approx(0.4)
+    assert rs.lag1_autocorrelation(np.array([1, 2, 3, 4, 5], dtype=np.int32)) == \
+        pytest.approx(0.4)
+    assert rs.lag1_autocorrelation(np.float32(v) for v in range(1, 6)) == pytest.approx(0.4)
+
+
 # =========================================================== Newey-West
 def test_newey_west_t_lag_one_matches_the_hand_value():
     # x = 1..5: mean 3, gamma0 = 10/5 = 2, gamma1 = 4/5 = 0.8, Bartlett weight at lag 1
@@ -190,14 +211,74 @@ def test_a_block_longer_than_the_series_was_accepted():
 
 
 def test_the_block_bootstrap_drops_the_tail_of_the_last_block_not_the_series_length():
-    # 7 values with a block of 5 needs two blocks (10 values) cut back to 7; the result
-    # must still be a proper p in (0, 1].
-    p = rs.moving_block_bootstrap_p(_noise(7, 8, loc=0.2), block=5, resamples=300, seed=2)
-    assert 0 < p <= 1
+    """Hand case. x has 7 values and the block is 5, so a resample is two blocks cut back
+    to 7 values; each block starts at 0, 1 or 2 with equal chance, so there are exactly
+    nine equally likely resamples. Their mean is the centre, and t* is each one's centred
+    mean over its own spread. The observed t is 0.156 and 4 of the nine t* reach it, so
+    p = 4/9. A resampler that built one block of 5 values, or never started a block at the
+    last position, reaches none of them and gives p near 0."""
+    x = np.array([1.1, 0.1, 2.6, -5.0, 0.2, 0.7, 1.3])
+    p = rs.moving_block_bootstrap_p(x, block=5, resamples=20_000, seed=2)
+    assert p == pytest.approx(4 / 9, abs=0.02)
+
+
+def test_a_block_resample_was_shorter_than_the_series():
+    """7 values, block 5: two blocks of 5 cut back to 7, never one block of 5."""
+    x = np.arange(7.0)
+    means, _ = rs._resample_stats(x, resamples=500, seed=3, block=5)
+    # a resample of seven whole numbers has a sum that is a whole number
+    assert np.allclose(means * 7, np.round(means * 7), atol=1e-9)
+    index = rs._resample_indices(np.random.RandomState(3), 200, 7, 5)
+    assert index.shape == (200, 7)
+
+
+def test_the_last_block_start_was_never_drawn():
+    """With n = 7 and block 5 the starts are 0, 1 and 2; start 2 reads the last value."""
+    index = rs._resample_indices(np.random.RandomState(4), 600, 7, 5)
+    assert set(np.unique(index[:, 0])) == {0, 1, 2}
+    assert set(np.unique(index[:, 5])) == {0, 1, 2}
+    assert int(index.max()) == 6
+
+
+def test_a_block_resample_was_not_made_of_runs_of_consecutive_values():
+    x = np.arange(10.0)
+    index = rs._resample_indices(np.random.RandomState(5), 3000, 10, 4)
+    assert index.shape == (3000, 10)
+    for lo, hi in ((0, 4), (4, 8), (8, 10)):  # 3 blocks of 4, the last cut back to 2
+        assert np.all(np.diff(index[:, lo:hi], axis=1) == 1), (lo, hi)
+    assert int(index.min()) == 0 and int(index.max()) == 9
+    # every resample is read from x, so its values are the indices themselves
+    means, _ = rs._resample_stats(x, resamples=20_000, seed=6, block=4)
+    # the largest mean takes all three blocks from the last start, 6: 6 7 8 9 6 7 8 9 6 7
+    assert float(means.max()) == pytest.approx(np.mean([6, 7, 8, 9, 6, 7, 8, 9, 6, 7]))
+    assert float(means.min()) == pytest.approx(np.mean([0, 1, 2, 3, 0, 1, 2, 3, 0, 1]))
+
+
+def test_the_block_bootstrap_was_centred_on_the_sample_mean_not_its_own_expected_mean():
+    """The overlapping-block resample mean is not unbiased: values near either end are
+    drawn less often. For x = 0..9 and block 4 the expected resample mean is 4.3, not the
+    sample mean 4.5 (positions 0-3 take offsets 0-3 of a window of 7 starts: 3, 4, 5, 6;
+    counts 3, 3, 2, 2 over ten positions give (9 + 12 + 10 + 12) / 10)."""
+    x = np.arange(10.0)
+    assert rs._bootstrap_centre(x, 4) == pytest.approx(4.3)
+    assert rs._bootstrap_centre(x, 1) == x.mean()
+    means, _ = rs._resample_stats(x, resamples=20_000, seed=7, block=4)
+    assert float(means.mean()) == pytest.approx(4.3, abs=0.04)
+
+
+def test_the_expected_block_mean_matches_a_brute_force_enumeration():
+    import itertools
+
+    x = np.array([2.0, -1.0, 5.0, 0.5, 3.0, -2.0, 1.0, 4.0])
+    block = 3  # 3 blocks of 3 cut back to 8 values, starts 0..5
+    runs = []
+    for starts in itertools.product(range(len(x) - block + 1), repeat=3):
+        runs.append(np.concatenate([x[s:s + block] for s in starts])[:len(x)].mean())
+    assert rs._bootstrap_centre(x, block) == pytest.approx(float(np.mean(runs)))
 
 
 # =========================================================== decision rule
-def test_the_decision_used_the_block_bootstrap_for_an_independent_series():
+def test_the_decision_used_the_iid_rule_for_an_independent_series():
     x = _noise(80, 6, loc=0.15)
     assert abs(rs.lag1_autocorrelation(x)) <= 0.1
     d = rs.decision_p(x, resamples=800, seed=4)
@@ -232,6 +313,19 @@ def test_the_decision_p_is_the_larger_of_the_two_when_autocorrelation_is_high(
     monkeypatch.setattr(rs, "moving_block_bootstrap_p", lambda x, **k: p_block)
     d = rs.decision_p(_noise(30, 1), resamples=100, seed=1)
     assert d.p == expected
+
+
+def test_the_decision_p_ran_with_fewer_resamples_than_s6_requires_by_default(monkeypatch):
+    seen = {}
+
+    def fake(x, **kwargs):
+        seen.update(kwargs)
+        return 0.5
+
+    monkeypatch.setattr(rs, "studentised_bootstrap_p", fake)
+    monkeypatch.setattr(rs, "lag1_autocorrelation", lambda x: 0.0)
+    rs.decision_p(_noise(30, 1), seed=1)
+    assert seen["resamples"] == rs.S6_RESAMPLES == 20_000
 
 
 @pytest.mark.parametrize(("lag1", "rule"), [(0.1, rs.RULE_IID), (-0.1, rs.RULE_IID),
@@ -270,6 +364,26 @@ def test_the_confidence_sequence_matches_the_hand_computed_normal_mixture_radius
     assert cs.rho == pytest.approx(10.0)
     assert cs.upper - cs.mean == pytest.approx(half, abs=2e-4)
     assert cs.mean - cs.lower == pytest.approx(half, abs=2e-4)
+
+
+def test_the_confidence_sequence_matches_the_hand_computed_radius_at_one_hundred():
+    # n = 100, variance 1, rho = 10, a = 0.025: u = sqrt(110 * ln(110 / (10 * 0.025^2)))
+    # = sqrt(110 * ln 17600) = sqrt(110 * 9.775654) = sqrt(1075.322) = 32.7921, so the
+    # half width is 0.327921. (The value 42.7557 would need a = 0.00082 or n = 168.)
+    x = _noise(100, 21, scale=0.001)
+    cs = rs.confidence_sequence(x, variance_floor=1.0)
+    assert cs.upper - cs.mean == pytest.approx(0.327921, abs=2e-6)
+    assert cs.mean - cs.lower == pytest.approx(0.327921, abs=2e-6)
+
+
+def test_a_97_5_percent_sequence_was_labelled_95_percent():
+    """A symmetric mixture at a = 0.025 spends 2.5 percent in total, so the sequence is a
+    two-sided 97.5 percent one (and at most 2.5 percent for either side alone)."""
+    assert rs.CS_ALPHA_TOTAL == 0.025
+    assert rs.CS_LEVEL == 0.975
+    doc = rs.confidence_sequence.__doc__ or ""
+    assert "97.5" in doc
+    assert "two-sided 95" not in doc
 
 
 def test_a_plug_in_variance_alone_narrowed_the_sequence_below_the_floor():
@@ -357,6 +471,19 @@ def test_a_plug_in_only_sequence_falsely_promoted_a_left_skewed_no_edge_rule():
     assert high / 1000 > 0.025, high
 
 
+@pytest.mark.parametrize(("floor", "at_least"), [(0.5, 0.025), (0.25, 0.035)])
+def test_a_variance_floor_below_the_true_variance_was_called_safe(
+        floor, at_least):
+    """The promise needs the floor to be a pre-registered upper bound of the true session
+    variance. Right-skewed null nets of unit variance, floored at half and at a quarter of
+    it: the false retire rate (upper bound below the true mean of zero, ever, from the 30th
+    to the 100th session) is above 2.5 percent. At the full variance it is 0.1 percent
+    (test above). Do not weaken the floor."""
+    paths = np.random.RandomState(616).standard_gamma(1.0, size=(2000, 100)) - 1.0
+    _high, low = _crossings(paths, floor=floor)
+    assert low / 2000 > at_least, low
+
+
 # =========================================================== futility
 def test_futility_fired_before_the_fiftieth_session():
     assert rs.futility([-1.0] * 49) is False
@@ -367,6 +494,24 @@ def test_futility_fired_before_the_fiftieth_session():
 def test_futility_is_a_mean_at_or_below_zero(mean, expected):
     x = np.array([1.0, -1.0] * 25)  # mean exactly 0
     assert rs.futility(x + mean) is expected
+
+
+def test_futility_judged_the_whole_growing_series_not_the_first_fifty_sessions():
+    """Re-applied nightly 50 -> 100 the old rule retired 39.6 percent of Sharpe-0.1 rules
+    against 24.1 percent for the single check. The check is the mean of the first `at`."""
+    good_start_bad_finish = [1.0] * 50 + [-5.0] * 50  # first 50 positive, whole mean < 0
+    assert float(np.mean(good_start_bad_finish)) < 0
+    assert rs.futility(good_start_bad_finish) is False
+    bad_start_good_finish = [-1.0] * 50 + [5.0] * 50  # first 50 negative, whole mean > 0
+    assert rs.futility(bad_start_good_finish) is True
+
+
+def test_futility_changed_its_answer_as_more_sessions_arrived():
+    first_fifty = list(_noise(50, 31, loc=-0.05))
+    answer = rs.futility(first_fifty)
+    for extra in (1, 10, 80):
+        assert rs.futility(first_fifty + [3.0] * extra) is answer
+        assert rs.futility(first_fifty + [-3.0] * extra) is answer
 
 
 def test_futility_reads_the_at_argument():
@@ -386,15 +531,21 @@ def test_a_plain_z_was_used_where_a_t_quantile_was_needed():
     # (1.6991 + 0.8542) / sqrt(30) = 0.46617. The normal quantiles (1.6449 + 0.8416)
     # would give 0.45396, about 2.7 percent too small at thirty sessions.
     sde = rs.smallest_detectable_effect(1.0, 30, alpha_one_sided=0.05, power=0.8)
-    assert sde == pytest.approx(0.46617, abs=3e-5)
-    assert sde > (1.6449 + 0.8416) / math.sqrt(30) + 0.005
+    assert sde.effect == pytest.approx(0.46617, abs=3e-5)
+    assert sde.effect > (1.6449 + 0.8416) / math.sqrt(30) + 0.005
+    # the printed result carries what it used, so the figure can be shown with its test
+    assert sde.alpha_one_sided == 0.05 and sde.power == 0.8
+    assert sde.n == 30 and sde.df == 29
+    assert sde.t_alpha == pytest.approx(1.6991, abs=1e-4)
+    assert sde.t_power == pytest.approx(0.8542, abs=1e-4)
 
 
 def test_the_smallest_detectable_effect_scales_with_sd_and_shrinks_with_n():
-    base = rs.smallest_detectable_effect(1.0, 30, alpha_one_sided=0.05, power=0.8)
-    assert rs.smallest_detectable_effect(2.0, 30, alpha_one_sided=0.05, power=0.8) == \
+    base = rs.smallest_detectable_effect(1.0, 30, alpha_one_sided=0.05, power=0.8).effect
+    assert rs.smallest_detectable_effect(2.0, 30, alpha_one_sided=0.05, power=0.8).effect == \
         pytest.approx(2 * base)
-    assert rs.smallest_detectable_effect(1.0, 120, alpha_one_sided=0.05, power=0.8) < base
+    assert rs.smallest_detectable_effect(1.0, 120, alpha_one_sided=0.05,
+                                         power=0.8).effect < base
 
 
 @pytest.mark.parametrize("kwargs", [
@@ -460,9 +611,27 @@ def test_a_deflated_sharpe_was_shown_without_the_number_of_trials_it_was_deflate
     from tbot.research import trials
 
     shown = rs.deflated_sharpe_shown(0.3, 14, 100)
-    assert shown.probability == trials.deflated_sharpe(0.3, 14, 100)
+    variance = trials.sharpe_estimate_variance(0.3, 100)
+    assert shown.probability == trials.deflated_sharpe(0.3, 14, 100, variance=variance)
     assert shown.n_trials == 14 and shown.n_observations == 100
+    assert shown.variance == variance
     assert shown.role == "shown, never a gate"
+
+
+def test_a_realistic_session_sharpe_was_shown_as_no_skill_by_a_unit_variance():
+    """Sharpe 0.2 a session over 100 sessions and 14 trials. With the default variance of
+    1.0 the benchmark is about 1.7 a session and the answer is 0.0, 'no skill'. The sampling
+    variance of one estimate (0.0103, sd 0.10) puts the benchmark near 0.17 and the answer
+    near 0.6."""
+    from tbot.research import trials
+
+    shown = rs.deflated_sharpe_shown(0.2, 14, 100)
+    assert 0.4 < shown.probability < 0.9
+    assert trials.deflated_sharpe(0.2, 14, 100) < 1e-6  # what a unit variance would show
+    assert shown.variance == pytest.approx(1.02 / 99)
+    explicit = rs.deflated_sharpe_shown(0.2, 14, 100, variance=1.0)
+    assert explicit.probability == trials.deflated_sharpe(0.2, 14, 100, variance=1.0)
+    assert explicit.variance == 1.0
 
 
 @pytest.mark.parametrize(("n_trials", "n_obs"), [(0, 100), (14, 1), (14, 0)])
@@ -489,20 +658,55 @@ def test_the_allowance_is_the_ninety_fifth_percentile_of_a_binomial():
 
 @pytest.mark.parametrize(("count", "passes"), [(0, True), (46, True), (47, False), (500, False)])
 def test_a_canary_with_forty_seven_false_passes_was_called_a_pass(count, passes):
-    result = rs.canary_verdict({rs.LEFT_SKEW: count, rs.RIGHT_SKEW: 0},
+    result = rs.canary_verdict({**dict.fromkeys(rs.CANARY_SHAPES, 0), rs.LEFT_SKEW: count},
                                series_per_shape=10_000, alpha_one_sided=rs.S6_ALPHA_ONE_SIDED)
     assert result.shape_passed[rs.LEFT_SKEW] is passes
     assert result.shape_passed[rs.RIGHT_SKEW] is True
+    assert result.rule_met is passes
+    assert result.complete is True
     assert result.passed is passes
     assert result.allowance == 46
 
 
 def test_a_canary_that_failed_one_shape_was_called_a_pass_overall():
-    result = rs.canary_verdict({rs.LEFT_SKEW: 3, rs.RIGHT_SKEW: 90, rs.STACKED_LOTS: 5},
-                               series_per_shape=10_000, alpha_one_sided=rs.S6_ALPHA_ONE_SIDED)
+    counts = {rs.LEFT_SKEW: 3, rs.RIGHT_SKEW: 90, rs.STACKED_LOTS: 5,
+              rs.CARRIED_HETEROSKEDASTIC: 0}
+    result = rs.canary_verdict(counts, series_per_shape=10_000,
+                               alpha_one_sided=rs.S6_ALPHA_ONE_SIDED)
     assert result.shape_passed == {rs.LEFT_SKEW: True, rs.RIGHT_SKEW: False,
-                                   rs.STACKED_LOTS: True}
+                                   rs.STACKED_LOTS: True, rs.CARRIED_HETEROSKEDASTIC: True}
+    assert result.rule_met is False
     assert result.passed is False
+
+
+def _verdict(counts=None, *, series=10_000, alpha=rs.S6_ALPHA_ONE_SIDED):
+    counts = dict.fromkeys(rs.CANARY_SHAPES, 0) if counts is None else counts
+    return rs.canary_verdict(counts, series_per_shape=series, alpha_one_sided=alpha)
+
+
+def test_a_full_size_canary_on_all_four_shapes_within_the_allowance_is_complete_and_passes():
+    result = _verdict(dict.fromkeys(rs.CANARY_SHAPES, 46))
+    assert result.complete is True and result.rule_met is True and result.passed is True
+    assert result.incomplete_reasons == ()
+
+
+@pytest.mark.parametrize(("name", "kwargs", "reason"), [
+    ("subset", {"counts": {rs.LEFT_SKEW: 0, rs.RIGHT_SKEW: 0}}, "shapes"),
+    ("one shape", {"counts": {rs.LEFT_SKEW: 0}}, "shapes"),
+    ("unknown extra", {"counts": {**dict.fromkeys(rs.CANARY_SHAPES, 0), "sideways": 0}},
+     "shapes"),
+    ("unknown instead", {"counts": {rs.LEFT_SKEW: 0, rs.RIGHT_SKEW: 0, rs.STACKED_LOTS: 0,
+                                    "sideways": 0}}, "shapes"),
+    ("tiny count", {"series": 100}, "series"),
+    ("one short of full size", {"series": 9_999}, "series"),
+    ("another level", {"alpha": 0.05 / 10}, "level"),
+])
+def test_a_canary_that_was_not_the_full_registered_run_was_called_a_pass(name, kwargs, reason):
+    result = _verdict(**kwargs)
+    assert result.rule_met is True, name  # every counted shape is within its allowance
+    assert result.complete is False, name
+    assert result.passed is False, name
+    assert any(reason in why for why in result.incomplete_reasons), (name, result)
 
 
 @pytest.mark.parametrize(("shape", "variance"), [
@@ -557,6 +761,7 @@ def test_the_canary_counts_every_series_a_stub_decision_passes():
     result = rs.canary(series_per_shape=30, length=40, resamples=999, seed=1,
                        decide=lambda series, seed: 0.0)
     assert result.false_passes == dict.fromkeys(rs.CANARY_SHAPES, 30)
+    assert result.rule_met is False
     assert result.passed is False
     assert result.series_per_shape == 30
 
@@ -565,7 +770,9 @@ def test_the_canary_counts_nothing_when_a_stub_decision_never_passes():
     result = rs.canary(series_per_shape=30, length=40, resamples=999, seed=1,
                        decide=lambda series, seed: 1.0)
     assert result.false_passes == dict.fromkeys(rs.CANARY_SHAPES, 0)
-    assert result.passed is True
+    assert result.rule_met is True
+    assert result.complete is False  # 30 series is not the registered run
+    assert result.passed is False
 
 
 def test_the_canary_decision_sees_each_series_once_with_its_own_seed():
@@ -590,7 +797,8 @@ def test_the_real_s6_decision_at_a_small_count_is_deterministic_and_applies_the_
     assert first.allowance == rs.false_pass_allowance(60, rs.S6_ALPHA_ONE_SIDED)
     for shape, count in first.false_passes.items():
         assert first.shape_passed[shape] is (count <= first.allowance)
-    assert first.passed is all(first.shape_passed.values())
+    assert first.rule_met is all(first.shape_passed.values())
+    assert first.complete is False and first.passed is False  # 60 series is a test run
 
 
 def test_a_canary_with_resamples_too_few_to_ever_reach_the_level_was_run():

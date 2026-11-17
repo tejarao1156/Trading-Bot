@@ -13,12 +13,14 @@ nothing. It touches no venue.
   autocorrelation of 0.1 in size it returns the larger p of the two (R3c-S6). The
   Newey-West t is reported beside it (``newey_west_t``).
 * S5 safety net: an any-time confidence sequence (``confidence_sequence``), the normal
-  mixture of Howard, Ramdas, McAuliffe and Sekhon (2021), with the variance floored by the
-  caller (R3c-B5). ``futility`` is the S5 check at 50 exposure sessions.
+  mixture of Howard, Ramdas, McAuliffe and Sekhon (2021), spent at 2.5 percent in total
+  (so a two-sided 97.5 percent sequence), with the variance floored by the caller
+  (R3c-B5). ``futility`` is the S5 check at the 50th exposure session, made once.
 * Reporting: ``smallest_detectable_effect`` with Student t quantiles, not the normal ones
   (R3c-N10), ``wilson_interval`` and ``deflated_sharpe_shown``.
 * ``canary``: before the first S6 judgement, the S6 decision is run on 10,000 null series
-  of each skewed or stacked shape, and must false-pass 46 times or fewer (R3c-S7).
+  of each skewed or stacked shape, and must false-pass 46 times or fewer (R3c-S7). Only a
+  complete run (all four shapes, 10,000 series, the S6 level) can pass.
 
 **Re-exports, by import only:** ``holm_adjust``, ``MIN_INDEPENDENT`` and
 ``MIN_TRADING_DAYS``. This module must not import the research replay tier; the isolation
@@ -47,7 +49,7 @@ import numpy as np
 from tbot.learning.evidence import MIN_INDEPENDENT
 from tbot.research.event_study import holm_adjust
 from tbot.research.readiness import MIN_TRADING_DAYS
-from tbot.research.trials import deflated_sharpe
+from tbot.research.trials import deflated_sharpe, sharpe_estimate_variance
 
 __all__ = [
     "AUTOCORRELATION_THRESHOLD",
@@ -55,7 +57,8 @@ __all__ = [
     "CANARY_SERIES",
     "CANARY_SHAPES",
     "CARRIED_HETEROSKEDASTIC",
-    "CS_ALPHA_TWO_SIDED",
+    "CS_ALPHA_TOTAL",
+    "CS_LEVEL",
     "CS_MIN_OBSERVATIONS",
     "CS_RHO_VARIANCES",
     "LEFT_SKEW",
@@ -72,6 +75,7 @@ __all__ = [
     "ConfidenceSequence",
     "DecisionP",
     "DeflatedSharpeShown",
+    "DetectableEffect",
     "StatsRefused",
     "canary",
     "canary_verdict",
@@ -109,7 +113,12 @@ RULE_LARGER_OF_IID_AND_BLOCK = "larger of iid and block"
 
 CS_MIN_OBSERVATIONS = 30
 """No confidence-sequence bound is shown before the 30th exposure session (R3c-B5)."""
-CS_ALPHA_TWO_SIDED = 0.05
+CS_ALPHA_TOTAL = 0.025
+"""The error the normal-mixture sequence spends, in total over both sides. The mixture is
+symmetric, so this one number also bounds either side alone: the chance that the upper
+bound is ever below the true mean is at most 2.5 percent, and so is the lower bound's."""
+CS_LEVEL = 1.0 - CS_ALPHA_TOTAL
+"""So the sequence is a two-sided 97.5 percent one, not a 95 percent one."""
 CS_RHO_VARIANCES = 10.0
 """The mixture parameter rho is this many session variances (written into the registration)."""
 
@@ -136,10 +145,31 @@ class StatsRefused(ValueError):
 
 # ------------------------------------------------------------------ input checks
 def _series(x: Any, *, minimum: int, what: str) -> np.ndarray:
-    try:
-        arr = np.asarray(x, dtype=float)
-    except (TypeError, ValueError) as err:
-        raise StatsRefused(f"{what}: the series is not numbers ({err})") from err
+    """``x`` as a one-dimensional float array, or a refusal.
+
+    Only real numbers are accepted. Strings, bytes and booleans are refused before any
+    conversion, because ``float("1.5")`` and ``float(True)`` both succeed and would turn
+    a text or a flag into a net. A missing value (``None``, NaN, infinity) is refused.
+    """
+    if isinstance(x, np.ndarray):
+        if x.dtype.kind not in "iuf":
+            raise StatsRefused(f"{what}: the series holds {x.dtype} values, not numbers")
+        arr = x.astype(float, copy=False)
+    else:
+        try:
+            items = list(x)
+        except TypeError as err:
+            raise StatsRefused(f"{what}: the series is not a sequence ({err})") from err
+        for item in items:
+            if item is None:
+                raise StatsRefused(f"{what}: the series holds a missing value; "
+                                   "a gap is not read as zero")
+            if isinstance(item, (bool, np.bool_, str, bytes)):
+                raise StatsRefused(f"{what}: the series holds {item!r}, which is not a number")
+        try:
+            arr = np.asarray(items, dtype=float)
+        except (TypeError, ValueError) as err:
+            raise StatsRefused(f"{what}: the series is not numbers ({err})") from err
     if arr.ndim != 1:
         raise StatsRefused(f"{what}: the series must be one-dimensional, got {arr.ndim}")
     if arr.size < minimum:
@@ -294,26 +324,53 @@ def newey_west_t(x: Sequence[float] | np.ndarray, *, lag: int = DEFAULT_NEWEY_WE
 
 
 # ------------------------------------------------------------------ bootstrap
+def _resample_indices(rng: np.random.RandomState, rows: int, n: int,
+                      block: int) -> np.ndarray:
+    """``rows`` resamples as index rows, each ``n`` long.
+
+    A resample is ``ceil(n / block)`` blocks of ``block`` consecutive positions, each
+    started uniformly at ``0 .. n - block``, cut back to ``n`` positions (the last block
+    is cut, never the whole resample shortened). A block of 1 draws exactly what the
+    replay tier's interval draws for the same seed.
+    """
+    blocks = -(-n // block)
+    starts = rng.randint(0, n - block + 1, size=(rows, blocks))
+    return (starts[:, :, None] + np.arange(block)).reshape(rows, blocks * block)[:, :n]
+
+
+def _bootstrap_centre(x: np.ndarray, block: int) -> float:
+    """The exact expected mean of a resample, ``E*[mean*]``.
+
+    For a block of 1 this is the sample mean. For longer blocks it is not: positions near
+    either end are drawn less often, and the last block is cut back, so the expected
+    resample mean differs a little from the sample mean. Position ``j`` of a resample reads
+    ``x[start + j % block]`` with the start uniform on ``0 .. n - block``, so its expected
+    value is the mean of the window ``x[j % block : j % block + n - block + 1]``.
+    """
+    n = int(x.size)
+    if block == 1:
+        return float(x.mean())
+    windows = n - block + 1
+    total = np.concatenate(([0.0], np.cumsum(x)))
+    offsets = np.arange(block)
+    window_means = (total[offsets + windows] - total[offsets]) / windows
+    positions = np.bincount(np.arange(n) % block, minlength=block)
+    return float(np.dot(positions, window_means) / n)
+
+
 def _resample_stats(x: np.ndarray, *, resamples: int, seed: int,
                     block: int) -> tuple[np.ndarray, np.ndarray]:
-    """Mean and sample SD of every resample of ``x``.
+    """Mean and sample SD of every resample of ``x`` (see ``_resample_indices``).
 
-    A resample is ``ceil(n / block)`` blocks of ``block`` consecutive values, each started
-    at a uniform position, cut back to ``n`` values. A block of 1 is the plain resample
-    and draws exactly what the replay tier's interval draws for the same seed.
     ``RandomState`` is used because its stream is frozen across numpy releases.
     """
     n = int(x.size)
-    blocks = -(-n // block)
-    offsets = np.arange(block)
     rng = np.random.RandomState(seed)
     means = np.empty(resamples)
     sds = np.empty(resamples)
     for start in range(0, resamples, _CHUNK):
         rows = min(_CHUNK, resamples - start)
-        starts = rng.randint(0, n - block + 1, size=(rows, blocks))
-        index = (starts[:, :, None] + offsets).reshape(rows, blocks * block)[:, :n]
-        sample = x[index]
+        sample = x[_resample_indices(rng, rows, n, block)]
         means[start:start + rows] = sample.mean(axis=1)
         sds[start:start + rows] = sample.std(axis=1, ddof=1)
     return means, sds
@@ -349,10 +406,9 @@ def _bootstrap_t_p(x: Sequence[float] | np.ndarray, *, resamples: int, seed: int
         raise StatsRefused(f"{what}: the series is constant, so the studentised statistic "
                            "is undefined")
     root_n = math.sqrt(n)
-    mean = float(arr.mean())
-    observed = mean / (sd / root_n)
+    observed = float(arr.mean()) / (sd / root_n)
     means, sds = _resample_stats(arr, resamples=resamples, seed=seed, block=block)
-    resampled = _studentise(means - mean, sds / root_n)
+    resampled = _studentise(means - _bootstrap_centre(arr, block), sds / root_n)
     if alternative == "greater":
         beyond = int(np.count_nonzero(resampled >= observed))
     else:
@@ -383,6 +439,10 @@ def moving_block_bootstrap_p(x: Sequence[float] | np.ndarray, *, block: int = DE
     resampled mean grows with autocorrelation. The statistic is the same as in
     ``studentised_bootstrap_p`` (each resample is divided by its own plain spread), so
     the two p values differ only by the resampling. A block of 1 is that function.
+
+    The resamples are centred on the exact expected resample mean (``_bootstrap_centre``),
+    not on the sample mean: with overlapping blocks the two differ a little, and centring
+    on the sample mean would shift every t* by that difference.
     """
     return _bootstrap_t_p(x, resamples=resamples, seed=seed, block=block,
                           alternative="greater", what="moving-block bootstrap p")
@@ -404,10 +464,13 @@ class DecisionP:
     newey_west_t: float | None
 
 
-def decision_p(x: Sequence[float] | np.ndarray, *, resamples: int, seed: int,
-               block: int = DEFAULT_BLOCK) -> DecisionP:
+def decision_p(x: Sequence[float] | np.ndarray, *, resamples: int = S6_RESAMPLES,
+               seed: int, block: int = DEFAULT_BLOCK) -> DecisionP:
     """The S6 p. If ``|lag-1 autocorrelation| > 0.1``, the larger p of the iid bootstrap
-    and the moving-block bootstrap; otherwise the iid bootstrap p. Says which was used."""
+    and the moving-block bootstrap; otherwise the iid bootstrap p. Says which was used.
+
+    ``resamples`` defaults to the S6 count (20,000); the seed is part of the registration,
+    so the same series always gets the same p."""
     arr = _series(x, minimum=3, what="decision p")
     lag1 = lag1_autocorrelation(arr)
     p_iid = studentised_bootstrap_p(arr, resamples=resamples, seed=seed)
@@ -420,6 +483,19 @@ def decision_p(x: Sequence[float] | np.ndarray, *, resamples: int, seed: int,
 
 
 # ------------------------------------------------------------------ confidence sequence
+def _mixture_radius(n: int, variance: float, *, alpha: float) -> float:
+    """The normal-mixture boundary ``u(V) = sqrt((V + rho) * ln((V + rho) / (rho * a^2)))``
+    for the sum of ``n`` sub-Gaussian terms, with ``V = n * variance`` and
+    ``rho = CS_RHO_VARIANCES * variance`` (Howard et al. 2021). It is the level at which
+    the mixture martingale ``sqrt(rho / (V + rho)) * exp(S^2 / (2 (V + rho)))`` reaches
+    ``1 / a``. That martingale is symmetric in ``S``, so by Ville's inequality the event
+    that ``|S|`` ever reaches ``u`` has probability at most ``a`` in total, over both
+    sides together."""
+    v_plus_rho = (n + CS_RHO_VARIANCES) * variance
+    rho = CS_RHO_VARIANCES * variance
+    return math.sqrt(v_plus_rho * math.log(v_plus_rho / (rho * alpha**2)))
+
+
 @dataclass(frozen=True, slots=True)
 class ConfidenceSequence:
     """The any-time interval for the mean after ``n`` sessions.
@@ -437,28 +513,26 @@ class ConfidenceSequence:
     refusal: str | None
 
 
-def _mixture_radius(n: int, variance: float, *, alpha_one_sided: float) -> float:
-    """The normal-mixture boundary ``u(V) = sqrt((V + rho) * ln((V + rho) / (rho * a^2)))``
-    for the sum of ``n`` sub-Gaussian terms, with ``V = n * variance`` and
-    ``rho = CS_RHO_VARIANCES * variance`` (Howard et al. 2021). It is the level at which
-    the mixture martingale ``sqrt(rho / (V + rho)) * exp(S^2 / (2 (V + rho)))`` reaches
-    ``1 / a``, so the sum stays inside it for all n with probability at least ``1 - a``."""
-    v_plus_rho = (n + CS_RHO_VARIANCES) * variance
-    rho = CS_RHO_VARIANCES * variance
-    return math.sqrt(v_plus_rho * math.log(v_plus_rho / (rho * alpha_one_sided**2)))
-
-
 def confidence_sequence(x: Sequence[float] | np.ndarray, *,
                         variance_floor: float) -> ConfidenceSequence:
-    """Two-sided 95 percent normal-mixture confidence sequence for the mean of ``x``.
+    """Two-sided 97.5 percent normal-mixture confidence sequence for the mean of ``x``.
 
-    The interval is ``mean +/- u / n`` with ``u`` from ``_mixture_radius``. Each side is
-    spent at 2.5 percent, so under a true mean of zero the chance that the upper bound
-    is ever below zero (a false retire) is at most 2.5 percent, and the chance that the
-    lower bound is ever above zero is at most 2.5 percent. The variance is
-    ``max(sample variance, variance_floor)`` and ``rho`` is 10 times it (R3c-B5): a
-    plug-in variance alone, estimated from the same data, falsely retired 8.5 percent of
-    null rules and 28.6 percent on skewed nets.
+    The interval is ``mean +/- u / n`` with ``u`` from ``_mixture_radius`` at
+    ``a = CS_ALPHA_TOTAL = 0.025``. The mixture is symmetric, so ``a`` is spent once over
+    both sides together: the chance that the interval ever excludes the true mean is at
+    most 2.5 percent, so it is a two-sided 97.5 percent sequence, and the chance that the
+    upper bound is ever below the true mean (a false retire) is at most 2.5 percent, and
+    likewise for the lower bound. In practice it is far lower (about 0.25 percent a side
+    on normal nets in the tests), because the bound is conservative.
+
+    The variance is ``max(sample variance, variance_floor)`` and ``rho`` is 10 times it
+    (R3c-B5). **The guarantee holds only if ``variance_floor`` is a pre-registered upper
+    bound of the true session variance.** A plug-in variance alone, estimated from the same
+    data, falsely retired 8.5 percent of null rules and 28.6 percent on skewed nets, and a
+    floor below the true variance does the same in part (a floor at half the true variance
+    gave 2.7 percent a side on right-skewed nets in the tests; see
+    ``test_a_variance_floor_below_the_true_variance_was_called_safe``). Register the floor
+    before any data is read, and do not lower it afterwards.
 
     ``variance_floor`` is required and has no default: a caller must state it. Before the
     30th observation the result carries a refusal and no bounds.
@@ -473,24 +547,47 @@ def confidence_sequence(x: Sequence[float] | np.ndarray, *,
             f"{CS_MIN_OBSERVATIONS}th")
     mean = float(arr.mean())
     variance = max(float(arr.var(ddof=1)), floor)
-    radius = _mixture_radius(n, variance, alpha_one_sided=CS_ALPHA_TWO_SIDED / 2.0) / n
+    radius = _mixture_radius(n, variance, alpha=CS_ALPHA_TOTAL) / n
     return ConfidenceSequence(n, mean, mean - radius, mean + radius, variance,
                               CS_RHO_VARIANCES * variance, None)
 
 
 def futility(x: Sequence[float] | np.ndarray, *, at: int = 50) -> bool:
-    """True once ``n >= at`` exposure sessions are in and the mean session net is at or
-    below zero (S5). Before ``at`` sessions it is False: nothing is decided yet."""
+    """The S5 futility check: True once ``at`` exposure sessions are in and the mean
+    session net of the **first ``at``** of them is at or below zero. Before ``at`` sessions
+    it is False: nothing is decided yet.
+
+    It is one check at the ``at``-th session, so it is idempotent: calling it every night
+    after that returns the same answer, whatever arrives later. (Judging the whole growing
+    series each night retired 39.6 percent of Sharpe-0.1 rules against 24.1 percent for
+    the single check the plan prices.)
+    """
     at = _whole(at, name="at", minimum=1)
     arr = _series(x, minimum=0, what="futility")
-    return bool(arr.size >= at and float(arr.mean()) <= 0.0)
+    return bool(arr.size >= at and float(arr[:at].mean()) <= 0.0)
 
 
 # ------------------------------------------------------------------ reporting
+@dataclass(frozen=True, slots=True)
+class DetectableEffect:
+    """A smallest detectable effect with the test it serves, so it can be printed with
+    the figures it was built from: ``t_alpha`` and ``t_power`` are the t quantiles used
+    (the t analogues of the z of 2.69 for S6 and 1.28 for S2)."""
+
+    effect: float
+    sd: float
+    n: int
+    df: int
+    alpha_one_sided: float
+    power: float
+    t_alpha: float
+    t_power: float
+
+
 def smallest_detectable_effect(sd: float, n: int, *, alpha_one_sided: float,
-                               power: float) -> float:
+                               power: float) -> DetectableEffect:
     """The mean net a test with this one-sided level and power can just detect:
-    ``(t(1 - alpha, n - 1) + t(power, n - 1)) * sd / sqrt(n)``.
+    ``effect = (t(1 - alpha, n - 1) + t(power, n - 1)) * sd / sqrt(n)``.
 
     Student t quantiles, not normal ones (R3c-N10): the normal pair is 2.7 percent too
     small at 30 sessions. It is the usual noncentrality approximation of the exact power.
@@ -500,8 +597,10 @@ def smallest_detectable_effect(sd: float, n: int, *, alpha_one_sided: float,
     alpha = _open_unit(alpha_one_sided, name="alpha_one_sided")
     power = _open_unit(power, name="power")
     df = n - 1
-    return (student_t_quantile(1.0 - alpha, df) + student_t_quantile(power, df)) \
-        * sd / math.sqrt(n)
+    t_alpha = student_t_quantile(1.0 - alpha, df)
+    t_power = student_t_quantile(power, df)
+    return DetectableEffect((t_alpha + t_power) * sd / math.sqrt(n), sd, n, df, alpha, power,
+                            t_alpha, t_power)
 
 
 def wilson_interval(k: int, n: int, *, z: float) -> tuple[float, float]:
@@ -522,28 +621,42 @@ def wilson_interval(k: int, n: int, *, z: float) -> tuple[float, float]:
 
 @dataclass(frozen=True, slots=True)
 class DeflatedSharpeShown:
-    """A deflated Sharpe probability, with the N it was deflated by stated (R3c-N10)."""
+    """A deflated Sharpe probability, with the N it was deflated by and the variance of
+    the Sharpe estimates it used (R3c-N10)."""
 
     probability: float
     n_trials: int
     n_observations: int
+    variance: float
     role: str = "shown, never a gate"
 
 
 def deflated_sharpe_shown(observed: float, n_trials: int, n_observations: int, *,
                           skew: float = 0.0, kurtosis: float = 3.0,
-                          variance: float = 1.0) -> DeflatedSharpeShown:
+                          variance: float | None = None) -> DeflatedSharpeShown:
     """The deflated Sharpe (``tbot.research.trials.deflated_sharpe``), shown beside a
     result. **Shown, never a gate**: no stage of the loop reads it to decide anything.
+
+    ``observed`` is the Sharpe per session (mean over SD of session net). The variance of
+    Sharpe estimates across trials defaults to the sampling variance of one estimate,
+    ``sharpe_estimate_variance(observed, n_observations, skew, kurtosis)``, as that
+    function's own docstring prescribes for a per-observation Sharpe. The unit variance
+    that ``deflated_sharpe`` defaults to is for a standardised Sharpe; on a per-session one
+    it puts the benchmark near 1.7 and shows 0.0 ("no skill") for any realistic record.
 
     The original answers 0.0 for fewer than 2 observations or 1 trial; that would read as
     "no skill", so this refuses instead.
     """
     n_trials = _whole(n_trials, name="n_trials", minimum=1)
     n_observations = _whole(n_observations, name="n_observations", minimum=2)
+    if variance is None:
+        variance = sharpe_estimate_variance(observed, n_observations, skew=skew,
+                                            kurtosis=kurtosis)
+    else:
+        variance = _positive(variance, name="variance")
     probability = deflated_sharpe(observed, n_trials, n_observations, skew=skew,
                                   kurtosis=kurtosis, variance=variance)
-    return DeflatedSharpeShown(probability, n_trials, n_observations)
+    return DeflatedSharpeShown(probability, n_trials, n_observations, variance)
 
 
 # ------------------------------------------------------------------ canary
@@ -586,7 +699,14 @@ def false_pass_allowance(series: int, alpha_one_sided: float) -> int:
     """The most false passes a sound S6 decision may show in ``series`` null series: the
     95th percentile of a binomial with ``series`` trials and chance ``alpha_one_sided``
     (the smallest k with P(count <= k) at least 0.95). It is 46 for 10,000 series at
-    0.05 / 14, the figure the plan names (R3c-S7)."""
+    0.05 / 14, the figure the plan names (R3c-S7).
+
+    This is a one-sided test at 5 percent, so a calibrated decision fails a shape 3.97
+    percent of the time by chance alone (P(count > 46) = 1 - 0.9603), and a run with four
+    shapes fails at least one about 15 percent of the time. A failure is therefore not
+    proof of a defect; a second run under a different seed is the first thing to do, and
+    the seed of every run that counts is part of the registration.
+    """
     series = _whole(series, name="series", minimum=1)
     alpha = _open_unit(alpha_one_sided, name="alpha_one_sided")
     log_q = math.log1p(-alpha)
@@ -603,20 +723,32 @@ def false_pass_allowance(series: int, alpha_one_sided: float) -> int:
 
 @dataclass(frozen=True, slots=True)
 class CanaryResult:
-    """False passes per null shape, and whether each shape (and all) met the pass rule."""
+    """The canary's false passes per null shape and its verdict.
+
+    ``rule_met``: every counted shape is within the allowance. ``complete``: the run was
+    the registered one (all four shapes and no other, at least 10,000 series per shape, at
+    the S6 level); ``incomplete_reasons`` says what fell short. ``passed`` is
+    ``complete and rule_met``: a subset of shapes, an unknown shape or a small test run can
+    meet the rule but never passes.
+    """
 
     series_per_shape: int
     alpha_one_sided: float
     allowance: int
     false_passes: dict[str, int]
     shape_passed: dict[str, bool]
+    rule_met: bool
+    complete: bool
+    incomplete_reasons: tuple[str, ...]
     passed: bool
 
 
 def canary_verdict(false_passes: Mapping[str, int], *, series_per_shape: int,
                    alpha_one_sided: float) -> CanaryResult:
-    """Apply the pass rule: a shape passes with at most ``false_pass_allowance`` false
-    passes (46 in 10,000 series), and the canary passes only if every shape does."""
+    """Apply the pass rule: a shape meets it with at most ``false_pass_allowance`` false
+    passes (46 in 10,000 series). The canary passes only if the run is complete (all four
+    ``CANARY_SHAPES``, no other, ``series_per_shape >= CANARY_SERIES``, ``alpha_one_sided``
+    equal to the S6 level) and every shape meets the rule."""
     allowance = false_pass_allowance(series_per_shape, alpha_one_sided)
     if not false_passes:
         raise StatsRefused("canary verdict: no shapes were counted")
@@ -626,9 +758,22 @@ def canary_verdict(false_passes: Mapping[str, int], *, series_per_shape: int,
         if counts[shape] > series_per_shape:
             raise StatsRefused(f"{shape}: {counts[shape]} false passes in only "
                                f"{series_per_shape} series")
-    passed = {shape: count <= allowance for shape, count in counts.items()}
-    return CanaryResult(series_per_shape, alpha_one_sided, allowance, counts, passed,
-                        all(passed.values()))
+    shape_passed = {shape: count <= allowance for shape, count in counts.items()}
+    reasons: list[str] = []
+    if set(counts) != set(CANARY_SHAPES):
+        missing = sorted(set(CANARY_SHAPES) - set(counts))
+        unknown = sorted(set(counts) - set(CANARY_SHAPES))
+        reasons.append(f"shapes: missing {missing}, unknown {unknown}; "
+                       f"the run needs exactly {list(CANARY_SHAPES)}")
+    if series_per_shape < CANARY_SERIES:
+        reasons.append(f"series: {series_per_shape} per shape, the run needs at least "
+                       f"{CANARY_SERIES}")
+    if not math.isclose(alpha_one_sided, S6_ALPHA_ONE_SIDED, rel_tol=1e-12):
+        reasons.append(f"level: {alpha_one_sided!r} is not the S6 level {S6_ALPHA_ONE_SIDED!r}")
+    rule_met = all(shape_passed.values())
+    complete = not reasons
+    return CanaryResult(series_per_shape, alpha_one_sided, allowance, counts, shape_passed,
+                        rule_met, complete, tuple(reasons), complete and rule_met)
 
 
 def _s6_decide(resamples: int) -> Callable[[np.ndarray, int], float]:
@@ -648,8 +793,11 @@ def canary(*, series_per_shape: int = CANARY_SERIES, length: int = 100,
     has a true mean of zero, so every pass is false. The canary must be run before the
     first S6 judgement, at the full 10,000 series, and passes when each shape shows 46 or
     fewer false passes. A smaller ``series_per_shape`` (for tests) uses the matching
-    binomial allowance. ``decide(series, seed) -> p`` stands in for the S6 decision in
-    tests. Slow at full size: it runs 40,000 decisions of ``resamples`` resamples.
+    binomial allowance, meets ``rule_met`` at most, and never ``passed``: only the
+    complete run passes (see ``CanaryResult``). ``decide(series, seed) -> p`` stands in for
+    the S6 decision in tests. Slow at full size: 40,000 decisions of ``resamples``
+    resamples, about an hour. The seed is part of the registration, and the 46 rule fails a
+    calibrated decision on a shape 4 percent of the time (``false_pass_allowance``).
     """
     series_per_shape = _whole(series_per_shape, name="series_per_shape", minimum=1)
     length = _whole(length, name="length", minimum=_CANARY_MIN_LENGTH)

@@ -80,7 +80,7 @@ def test_the_wilson_interval_agrees_with_the_existing_helper(k, n, z):
 def test_the_smallest_detectable_effect_is_the_t_formula_with_scipy_quantiles(n, alpha, power):
     sd = 1.7
     reference = (sp.t.ppf(1 - alpha, n - 1) + sp.t.ppf(power, n - 1)) * sd / math.sqrt(n)
-    assert rs.smallest_detectable_effect(sd, n, alpha_one_sided=alpha, power=power) == \
+    assert rs.smallest_detectable_effect(sd, n, alpha_one_sided=alpha, power=power).effect == \
         pytest.approx(float(reference), rel=1e-8)
 
 
