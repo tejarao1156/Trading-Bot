@@ -498,6 +498,33 @@ def test_a_profile_that_was_not_a_long_term_profile_was_silently_replaced_by_the
             config=LT_CONFIG, profile={"long_term_take_profit_fraction": 0.05})
 
 
+def test_the_adapter_dropped_the_lots_opened_at_so_the_max_hold_ceiling_never_fired():
+    """``decide`` measures the 45-day max hold from the lot's own ``opened_at``.
+
+    Passing the observation's clock in its place makes every lot look brand new,
+    so the ceiling never fires on a lot held past it, however stale it is. Here
+    the lot is observed 46 calendar days after its fill, +2% on a fresh printed
+    bid, inside the target and stop band: only the ceiling can sell it. At 44
+    days the same quote is a hold, so the test cannot pass on the quote alone.
+    """
+    profile = profile_from_config(LT_CONFIG)
+    assert profile.max_hold_days == 45
+    quote = _Q(bid=1.02, mid=1.03)
+
+    ladder, _ = _long_term_ladder(1.00)
+    ladder.observe(T0, _q(1.00), quote_age_s=5.0)
+    held = ladder.observe(T0 + dt.timedelta(days=44), quote, quote_age_s=5.0,
+                          printed_bid=1.02)
+    assert not held.decided and held.reason == "hold", held
+
+    late, _ = _long_term_ladder(1.00)
+    late.observe(T0, _q(1.00), quote_age_s=5.0)
+    step = late.observe(T0 + dt.timedelta(days=46), quote, quote_age_s=5.0,
+                        printed_bid=1.02)
+    assert step.decided and not step.filled, step
+    assert step.reason == "long_term_max_hold", step
+
+
 # ------------------------------------------------ the old call shape, byte for byte
 def test_the_old_call_shape_gives_the_old_steps_with_the_quote_age_alone():
     """Golden, captured from the code before this change.
