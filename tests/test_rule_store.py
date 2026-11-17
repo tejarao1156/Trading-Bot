@@ -68,8 +68,9 @@ def test_a_registered_file_could_be_overwritten(env):
     rule = make(env)
     done = register(env, rule)
     assert not os.stat(done.path).st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
-    with pytest.raises(PermissionError):
-        done.path.write_text("changed")
+    if os.geteuid() != 0:                     # root ignores the mode bits
+        with pytest.raises(PermissionError):
+            done.path.write_text("changed")
 
 
 def test_a_write_left_a_temporary_file_behind(env):
