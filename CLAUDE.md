@@ -1261,6 +1261,32 @@ request conflicts with one, say so before building.
   page's own XSS scanner false-flagging a hardcoded button label as a server-authored
   `label` field).
 
+  **Correction, 17 Nov 2026 (RUN-NOW-DAY-FIX), paper account only.** The validation
+  board found three defects in the two entries above. All three are fixed:
+  1. A click before the session's close used up that day's after-close pass of the
+     parameter tuner and of shadow auto-promotion. On 16 Nov the 10:57 ET click meant
+     neither ran after the 16:00 close. Now a pass that runs before the close, or that
+     names one strategy, records the click's id and leaves the day's date unchanged.
+     The ordinary after-close pass therefore still runs that day.
+  2. **The one exception to "a named one scopes that one click to just that strategy's
+     own proposal":** a named click reviews every pending proposal while that date's
+     normal council review is still owed. That is when no council run has happened that
+     date yet, or when the run failed and still has retries left. After the day's normal
+     review, a named click stays narrow. Cost stays inside the paid ledger's ceilings.
+  3. A named click rewrote the council board with only that strategy's entries. Now it
+     replaces only that strategy's entries
+     (`tbot.llm.param_council_board.merge_scoped_entries`).
+
+  **Not claimed:** any change in what a pass decides. The fix changes only when a pass
+  runs and what the board keeps. Rollback: revert the commit. Files:
+  `src/tbot/learning/parameter_tuner.py`,
+  `src/tbot/shadow_learning/learning/shadow_auto_promotion.py`, `src/tbot/llm/shadow.py`,
+  `src/tbot/llm/param_council_board.py`. Tests:
+  `tests/test_a_midday_click_skipped_that_days_close_run.py`,
+  `tests/test_a_scoped_click_before_the_councils_first_run_skipped_the_days_run.py`,
+  `tests/test_a_scoped_click_erased_the_other_strategies_council_entries.py`,
+  `tests/test_shadow_council_run_now_bypass.py` (one test now runs the normal pass first).
+
 ## 6. Failure and resilience
 
 - **No single point of failure.** Every component has a defined degraded mode.
