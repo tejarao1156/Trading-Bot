@@ -322,11 +322,44 @@ def test_a_session_whose_bars_were_final_late_was_called_point_in_time(tmp_path)
                 if b.ts.astimezone(ET).date() == DAY]) == 390     # read at their real final time
 
 
+@pytest.mark.parametrize("content", [b"", b"this is not a bar record\n"])
+def test_an_empty_own_bar_file_was_judged_as_a_day_with_no_signal(stores, content):
+    # a file that exists but holds no bar of the session is a day with NO bars; frozen, it was
+    # replayed and judged as a day on which no rule saw a signal
+    root, _ = stores
+    write_option_book(root, _quotes(range(1, 10)))
+    _bar_file(stores).write_bytes(content)
+    with pytest.raises(inputs.FrozenInputError, match="no one-minute bar of its own"):
+        _freeze(stores)
+
+
+def test_an_own_bar_file_of_versions_never_made_final_was_judged_as_a_day_with_no_signal(stores):
+    root, _ = stores
+    write_option_book(root, _quotes(range(1, 10)))
+    path = _bar_file(stores)
+    kept = [line for line in path.read_text().splitlines() if '"kind": "final"' not in line
+            and '"kind":"final"' not in line]
+    assert 0 < len(kept) < len(path.read_text().splitlines())       # the finals were removed
+    path.write_text("\n".join(kept) + "\n")
+    with pytest.raises(inputs.FrozenInputError, match="no one-minute bar of its own"):
+        _freeze(stores)
+
+
+def test_the_late_session_label_was_only_in_the_notes(tmp_path):
+    root, data = tmp_path / "parquet", tmp_path / "data"
+    write_bars(data, {d: minute_bars(d, seed=i + 1) for i, d in enumerate(SESSIONS[:-1])})
+    write_bars(data, {DAY: minute_bars(DAY, seed=9)}, lag_s=20 * 3600.0)
+    write_option_book(root, _quotes(range(1, 10)))
+    late = inputs.freeze_session(book_root=root, data_dir=data, session=DAY)
+    assert late.not_point_in_time is True and late.record()["not_point_in_time"] is True
+
+
 def test_a_normal_session_was_labelled_not_point_in_time(stores):
     root, _ = stores
     write_option_book(root, _quotes(range(1, 10)))
     frozen = _freeze(stores)
     assert frozen.notes == () and frozen.counts["bar_final_lag_max_s"] < 120
+    assert frozen.not_point_in_time is False and frozen.counts["own_day_bars"] == 390
 
 
 def test_a_bar_tape_lag_was_measured_from_the_wrong_end_of_the_minute(stores):

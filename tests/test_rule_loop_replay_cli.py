@@ -16,7 +16,13 @@ from pathlib import Path
 import pytest
 
 from tbot.market_calendar import ET
-from tests._rule_replay_support import SEED_DIR, chain, rising_open
+from tests._rule_replay_support import (
+    SEED_DIR,
+    chain,
+    rising_open,
+    write_bars,
+    write_option_book,
+)
 from tests.test_rule_replay_session import D1, D2, EVERY, World, _open
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "rule_loop.py"
@@ -167,3 +173,16 @@ def test_the_replay_command_hid_why_a_rule_was_not_judged(tmp_path):
     assert code == 0, text
     assert "JUDGED" in text and "DEGRADED" not in text
     assert "not judged:" in text and "no bid fresh enough" in text
+
+
+def test_the_replay_command_printed_a_late_final_session_as_a_normal_one(tmp_path):
+    world = World(tmp_path)
+    world.path(D2, rising_open() + [rising_open()[-1]] * 330)
+    world.book(D2, EVERY)
+    write_bars(world.data, {d: bars for d, bars in world.bars.items() if d != D2})
+    write_bars(world.data, {D2: world.bars[D2]}, lag_s=20 * 3600.0)
+    write_option_book(world.root, world.quotes)
+    code, text = _run(tmp_path, world, "--file", str(SEED_DIR / "long_term@one_a_day.json"))
+    assert code == 0, text
+    assert text.count("[NOT POINT-IN-TIME]") == 2             # the session line and the rule line
+    assert "NOT POINT-IN-TIME: this session's bars were recorded as final" in text

@@ -99,6 +99,26 @@ def test_a_control_was_filled_against_a_size_nobody_displayed(tmp_path):
     assert any("no displayed ask size" in reason for reason in rs.controls["unfilled"])
 
 
+def test_a_control_was_filled_above_its_limit(tmp_path):
+    # The rule buys at 09:40:05 on flat prices; from then on every observation's ask is higher
+    # than the last (0.05 percent a minute: the dearest contract stays under the $1,000 cap for
+    # the whole 30 minute window, so a control is not refused for its price instead). Each control
+    # is decided on one observation's ask and filled on the next, which is higher, so none may
+    # fill. A control filled above its limit buys cheaper than the live order could and
+    # flatters the rule's paired score.
+    def rising_after_the_fill(m: int) -> float:
+        return 1.0 if m <= 10 else 1.0 + 0.0005 * (m - 10)
+
+    rs, _state, _key, _w = _run(tmp_path, scale=rising_after_the_fill)
+    assert len(rs.lots_opened) == 1
+    planned = rs.controls["lots_planned"]
+    assert planned == 2 * controls.CONTROLS_PER_ARM
+    over = {reason: n for reason, n in rs.controls["unfilled"].items()
+            if "the ask rose above the limit" in reason}
+    assert sum(over.values()) == planned, rs.controls["unfilled"]
+    assert rs.controls["lots_opened"] == 0 and rs.control_contributions == []
+
+
 def test_the_same_replay_drew_other_controls(tmp_path):
     first = _run(tmp_path / "one")[0]
     second = _run(tmp_path / "two")[0]

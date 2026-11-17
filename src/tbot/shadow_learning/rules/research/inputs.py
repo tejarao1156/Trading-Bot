@@ -112,12 +112,15 @@ class FrozenInput:
     counts: dict[str, int]
     digest: str
     notes: tuple[str, ...] = ()
+    not_point_in_time: bool = False
+    """True when the bars were read at the instant the recording marked them final, hours after
+    their minute (a late-final session): the label travels with every rule's result."""
 
     def record(self) -> dict:
         """What is stored beside a result: the cutoff, the files, the counts, the digest."""
         return {"session": self.session.isoformat(), "tier": self.tier,
                 "cutoff": self.cutoff.isoformat(), "digest": self.digest,
-                "digest_covers": DIGEST_COVERS,
+                "digest_covers": DIGEST_COVERS, "not_point_in_time": self.not_point_in_time,
                 "book_files": [list(f) for f in self.book_files],
                 "bar_files": [list(f) for f in self.bar_files], "counts": dict(self.counts),
                 "notes": list(self.notes)}
@@ -233,9 +236,18 @@ def freeze_session(*, book_root: str | Path, data_dir: str | Path, session: dt.d
             "hours). Each is read from the instant the recording marked it final, so a rule that "
             "reads bars sees none until then. Whether the live bot held them earlier is not "
             "known from this recording, so the session is not comparable to a normal one.")
+    own_day = [b for b in tape.one_minute_at(_FAR) if b.ts.astimezone(ET).date() == session]
+    counts["own_day_bars"] = len(own_day)
+    if not own_day:
+        # An empty file, or one that holds only other days or only versions never made final, is
+        # a day with NO bars, not a day with no signal: refuse, as for a missing file.
+        raise FrozenInputError(
+            f"{session} has no one-minute bar of its own in {own.name} that was ever recorded "
+            "final: a replay on it would read a day with no bars as a day with no signal")
     return FrozenInput(session=session, tier=tier, cutoff=cutoff,
                        observations=tuple(observations), tape=tape, book_files=book_files,
-                       bar_files=bar_files, counts=counts, digest=digest, notes=tuple(notes))
+                       bar_files=bar_files, counts=counts, digest=digest, notes=tuple(notes),
+                       not_point_in_time=tape is wide)
 
 
 def coverage(times: Sequence[dt.datetime], session: dt.date, *, gap_s: float) -> float:

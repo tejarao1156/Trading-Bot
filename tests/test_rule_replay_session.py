@@ -787,6 +787,34 @@ def test_a_session_of_lots_that_were_never_counted_was_an_exposure_session(tmp_p
     assert rs.exposure is False
 
 
+def _late_final_world(tmp_path) -> World:
+    """The 16 Nov bars recorded as final 20 hours after their minute; every earlier day normal."""
+    world = World(tmp_path)
+    world.path(D2, rising_open() + [rising_open()[-1]] * 330)
+    world.book(D2, EVERY)
+    write_bars(world.data, {d: bars for d, bars in world.bars.items() if d != D2})
+    write_bars(world.data, {D2: world.bars[D2]}, lag_s=20 * 3600.0)
+    write_option_book(world.root, world.quotes)
+    return world
+
+
+def test_a_late_final_sessions_label_was_left_on_the_input_note(tmp_path):
+    # the label sat only in input.notes: a RuleSession read on its own looked like a normal one
+    world = _late_final_world(tmp_path)
+    plan = _plan("long_term@one_a_day")
+    result = replay.replay_session(world.freeze(D2), [plan], replay.CarryState())
+    rs = result.rules[replay.rule_key(plan)]
+    assert rs.not_point_in_time is True
+    assert rs.point_in_time_note and "NOT POINT-IN-TIME" in rs.point_in_time_note
+    body = result.to_json()["rules"][replay.rule_key(plan)]
+    assert body["not_point_in_time"] is True and "NOT POINT-IN-TIME" in body["point_in_time_note"]
+
+
+def test_a_normal_session_was_labelled_not_point_in_time_on_its_rule_result(tmp_path):
+    rs = _one_day(tmp_path, scale=lambda m: 1.0)[4]
+    assert rs.not_point_in_time is False and rs.point_in_time_note is None
+
+
 def test_a_rule_frozen_on_another_configuration_read_the_first_rules_features(tmp_path):
     # two rules frozen on different configurations read the SAME instant: the features of each
     # come from its own freeze, not from the first rule's (G7 review N2)
