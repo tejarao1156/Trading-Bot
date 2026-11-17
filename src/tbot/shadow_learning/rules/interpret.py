@@ -55,6 +55,7 @@ from tbot.risk.exits import ExitRules
 from tbot.shadow_learning.compute import macd_rsi as macd_rsi_strategy
 from tbot.shadow_learning.compute import opening_drive as opening_drive_strategy
 from tbot.shadow_learning.research import lab_signals
+from tbot.shadow_learning.rules import bases
 from tbot.shadow_learning.rules import features as feat
 from tbot.shadow_learning.rules.exit_rules import (
     LotFields,
@@ -257,34 +258,6 @@ def _exit_spec(exit_block: Mapping[str, Any]) -> ExitSpec:
         hold_while=None if on_target == "sell" else _parse_hold(on_target))
 
 
-def _base_instrument(base: str, plain: Mapping[str, Any]) -> dict[str, Any]:
-    """The instrument a model-made rule gets: the base's own values, from the frozen config."""
-    if base == "long_term":
-        return {"side": "follow", "dte_min": int(plain["long_term_min_dte"]),
-                "dte_max": int(plain["long_term_max_dte"]),
-                "delta_min": float(plain["single_leg_delta_min"]),
-                "delta_max": float(plain["single_leg_delta_max"]),
-                "cost_cap": float(plain["long_term_max_cost_per_contract"]),
-                "max_spread_share": float(plain["max_spread_fraction"])}
-    return {"side": "follow",
-            "dte_min": int(plain["macd_rsi_min_dte"]) if base == "macd_rsi" else 1,
-            "dte_max": int(plain["max_dte"]),
-            "delta_min": float(plain["single_leg_delta_min"]),
-            "delta_max": float(plain["single_leg_delta_max"]),
-            "cost_cap": float(plain["max_cost_per_contract"]),
-            "max_spread_share": float(plain["max_spread_fraction"])}
-
-
-def _base_risk(base: str, plain: Mapping[str, Any]) -> dict[str, Any]:
-    """The risk block a model-made rule gets: the base's own values, from the frozen config."""
-    fires = {"long_term": "long_term_max_fires_per_day",
-             "opening_drive": "opening_drive_max_fires_per_day",
-             "macd_rsi": "macd_rsi_max_fires_per_day"}.get(base, "max_trades_per_day")
-    cooloff = float(plain["macd_rsi_cooloff_min"]) if base == "macd_rsi" else 0.0
-    return {"max_open_lots": int(plain["max_concurrent_positions"]),
-            "entries_per_day": int(plain[fires]), "cooloff_minutes": int(cooloff)}
-
-
 @dataclass(frozen=True)
 class Plan:
     """A rule made ready to run: the rule, its frozen config and every block resolved."""
@@ -346,9 +319,20 @@ def plan_for(rule: Rule, *, float_dollars: float | None = None) -> Plan:
         if not math.isfinite(float_dollars) or float_dollars <= 0.0:
             raise NotReplayable(f"the virtual float {float_dollars!r} is not a positive number")
         plain["capital"] = float(float_dollars)
-    instrument = dict(data["instrument"]) if data.get("instrument") else _base_instrument(
-        base, plain)
-    risk = dict(data["risk"]) if data.get("risk") else _base_risk(base, plain)
+    instrument, risk = data.get("instrument"), data.get("risk")
+    if instrument is None or risk is None:
+        # A rule made by a model or the council has neither block: code fills them from the
+        # base's own values (bases.base_blocks). A base with no values of its own to derive
+        # from (the desk's signals, none, clock) cannot be filled, and is refused: unknown is
+        # never read as equal.
+        derived = bases.base_blocks(base_full, plain)
+        if derived is None:
+            raise NotReplayable(
+                f"a {base_full} rule with no instrument or risk block cannot be filled from the "
+                "base's own values: that base has none to derive them from")
+        instrument = instrument if instrument is not None else derived["instrument"]
+        risk = risk if risk is not None else derived["risk"]
+    instrument, risk = dict(instrument), dict(risk)
     spec = _exit_spec(data["exit"])
     if spec.overnight and base != "long_term":
         raise NotReplayable(

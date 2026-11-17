@@ -307,9 +307,12 @@ def test_a_damaged_state_file_was_read_as_an_empty_one(tmp_path):
 
 
 def test_two_versions_of_one_rule_shared_a_book(tmp_path):
-    plan_a = _plan("long_term@one_a_day")
-    plan_b = _plan("long_term@one_a_day", risk={"max_open_lots": 3})
+    plan_a = _plan("long_term@flat1540")
+    plan_b = _plan("long_term@flat1540", version=2, parent="a" * 64, exit={"stop_fraction": 0.3})
+    assert plan_a.rule_id == plan_b.rule_id
     assert replay.rule_key(plan_a) != replay.rule_key(plan_b)
+    assert replay.rule_key(plan_a).startswith("long_term@flat1540.v1.")
+    assert replay.rule_key(plan_b).startswith("long_term@flat1540.v2.")
 
 
 # ------------------------------------------------------------- degraded sessions (R2c-B4)
@@ -515,7 +518,7 @@ def test_the_daily_cap_of_long_term_did_not_bind_the_replay(tmp_path):
     world.path(D2, rising_open() + [rising_open()[-1]] * 330)
     world.book(D2, EVERY)
     world.write()
-    plan = _plan("long_term@base", frozen)
+    plan = _plan("long_term@base", frozen, risk={"entries_per_day": 10})
     rs = replay.replay_session(world.freeze(D2), [plan], replay.CarryState()).rules[
         replay.rule_key(plan)]
     assert len(rs.lots_opened) == 1

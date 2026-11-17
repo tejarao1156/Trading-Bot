@@ -181,8 +181,9 @@ def make_rule(seed: str, frozen: FrozenConfig | None = None, **blocks):
     """
     raw = json.loads((SEED_DIR / f"{seed}.json").read_text(encoding="utf-8"))
     raw = copy.deepcopy(raw)
-    if raw["status_wanted"] == "control" and set(blocks) - {"instrument", "risk", "exit"}:
-        # a control copies a live strategy as it is; a changed entry is a different rule
+    if raw["status_wanted"] == "control" and set(blocks) - {"rule_id", "status_wanted"}:
+        # a control copies a live strategy as the freeze runs it (G1's check); any changed block
+        # is a different rule
         raw["status_wanted"] = "candidate"
         raw["rule_id"] = blocks.get("rule_id", seed.replace("@base", "@variant"))
     for key, value in blocks.items():
