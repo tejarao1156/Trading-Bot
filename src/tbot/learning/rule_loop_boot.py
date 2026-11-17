@@ -36,8 +36,8 @@ _LOOP_KEY, _GATE_KEY = RULE_LOOP_SWITCHES
 
 _LOOP_ON = ("ON. The nightly learning loop (`scripts/rule_loop.py nightly`, started by its own "
             "LaunchAgent after the close) replays the registered rules and controls on the "
-            "day's recorded data. It writes only its own database and report; it places no "
-            "order and writes no setting. A prod profile keeps this off. To stop it, set "
+            "day's recorded data. It writes only its own files under the data directory; it "
+            "places no order and writes no setting. A prod profile keeps this off. To stop it, set "
             f"{_LOOP_KEY} to false and restart")
 _LOOP_OFF = ("OFF. The nightly learning loop does nothing. A prod profile keeps this off. To "
              f"start it, set {_LOOP_KEY} to true and restart")

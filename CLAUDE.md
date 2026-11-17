@@ -828,6 +828,12 @@ request conflicts with one, say so before building.
   panel). Tests: `tests/test_parameter_tuner.py`,
   `tests/test_parameter_tuner_cannot_reach_the_live_desk.py`,
   `tests/test_parameter_proposals_endpoint.py`.
+  *Amended 17 Nov 2026 (LEARNING-LOOP T3.6), where this entry describes promotion:* for
+  `long_term`, "a human's own judgement where no Lab equivalent exists yet" is no longer enough
+  on its own through the dashboard. Apply of a `long_term` proposal now also needs an approved
+  promotion in the nightly rule loop's database (the LEARNING-LOOP entry at the end of this
+  section). The 20-trade floor to propose and the 30-trade floor to promote stand unchanged. The
+  text above is left as the record of what was built on 7 Nov 2026.
 - **Shadow auto-promotion -- the ONE mechanism that may write a live settings row with no
   human approval step (SHADOW-AUTO-PROMOTE, 9 Nov 2026, paper account only).** The
   operator's own words, asked whether shadow auto-promotion (the "Approved plan" Phase 3
@@ -928,6 +934,14 @@ request conflicts with one, say so before building.
   index.html` (the panel). Tests: `tests/test_shadow_auto_promotion.py`,
   `tests/test_shadow_auto_promotion_cannot_reach_long_term.py`,
   `tests/test_config_sync_apply_tuned_row.py`, `tests/test_shadow_auto_promotions_endpoint.py`.
+  *Amended 17 Nov 2026 (LEARNING-LOOP T3.6), where this entry describes promotion:* the sentence
+  above that Paper Trading's own promotion (`long_term`) "stays a human pop-up regardless of trade
+  count" still holds, and the pop-up is now gated. Its Apply refuses unless the nightly rule loop's
+  database holds an approved promotion for that exact key and value (the LEARNING-LOOP entry at
+  the end of this section). This mechanism's own writes are unchanged: shadow strategies only,
+  5 independent trades, never `long_term`. The automatic switch and pause planned for `long_term`
+  (plan task T5.6) are NOT built or authorised by this amendment; each needs its own dated entry
+  when built.
 - **opening_drive earn-back readiness, visible but never self-applying (DRIVE-EARN-BACK,
   11 Nov 2026), paper account only.** The operator's own words, this session: "What I did or
   what I declared .md files for the question number one, and just make this happen" -- give
@@ -1260,6 +1274,109 @@ request conflicts with one, say so before building.
   (extended), `tests/test_dashboard_render.py` (the `${buttonText}` rename, to stop the
   page's own XSS scanner false-flagging a hardcoded button label as a server-authored
   `label` field).
+- **The nightly learning loop and the Apply gate (LEARNING-LOOP, 17 Nov 2026), paper account
+  only.** Two switches: `rule_loop_enabled` (the nightly loop) and `rule_promotion_gate_enabled`
+  (the Apply gate). The plan is `docs/LEARNING-LOOP-PLAN-2026-11-16.md`. Its decisions are P1 to
+  P26. Its review findings are in its section 11.
+
+  **The operator's words, copied from the plan's section 5 ("Recorded" paragraphs).** About
+  00:24 ET on 17 Nov 2026, asked about the open decisions, he chose "Accept all recommended".
+  The option text he read: "Covers P1-P3, P5-P12, P14-P15 and P19-P23: start the build, data
+  purchases (you still arm each one), chain repair test only with no open positions, the Apply
+  gate, models, caps, and the rest as recommended." About 00:27 ET his words were: "can you
+  start implementating one by one once all research done and before that make sure all are added
+  to plan and ready. and ping every 1min into the plan and update the status". Three of the
+  decisions he accepted matter here. P5 is the Apply gate. P6 is the judging design. P10 is the
+  nightly runner, which he still has to install himself. The plan holds his 16 Nov request only
+  as a summary, so it is not quoted here.
+
+  **What the loop is (T3.1 to T3.4).** Each evening after the close, `scripts/rule_loop.py
+  nightly` replays every registered rule and control on that session's recorded book and bars.
+  A rule is a file that the operator, Claude or a model drafts. The loop writes only under the
+  data directory, in its own files: its database (`<data_dir>/rule_loop.sqlite3`), its report
+  files and the `retired` lines of the rule registry. It places no order, writes no setting and
+  writes nothing in the live ledger (it reads the ledger only through a backup copy). It runs in its own process, started by its own
+  LaunchAgent (`docs/ops/README.md`); it is not part of the trading cycle. A virtual trade needs
+  a real recorded ask and bid from that session's own tier, and tiers are never pooled. Every
+  result is shadow evidence of kind S: an opinion, not a measurement of profit. Section 3 stands:
+  no number a model emits is a measurement.
+
+  **The degraded-session carry rule (T3.1), part of the judging design he agreed under P6**
+  ("Accept all recommended", 17 Nov 2026 about 00:24 ET). A degraded session is never judged and
+  adds nothing to a rule's clock. But no P&L is dropped. Open lots keep their last valid bid. The
+  change across a degraded session is carried into the next judged session's net. A lot that
+  closes in a degraded session is counted in the next judged session. A lot opened in a degraded
+  session is "not counted", with all its P&L. The report shows the share of net carried this way.
+  This is a stated exception to the line above that periods when the system was degraded are
+  excluded. An outage is still not a market condition, so a degraded session is never judged.
+  Only its P&L is kept, because a lot held across it still gains or loses, and dropping that
+  change would leave a hole in the record. He did not answer a separate question about this one
+  rule. He agreed the design as a whole.
+
+  **The Apply gate (T3.6).** The dashboard's Apply for a `long_term` proposal
+  (`tbot.learning.long_term_proposal_resolution.resolve_proposal`) now refuses unless the loop's
+  database holds an approved promotion for exactly that key and value. In plain words: **Apply
+  refuses every `long_term` proposal until a loop rule passes all tests (2027 at the earliest).**
+  A rule passes S6 and has a `paper_setting`: the loop writes one `promotion` row. Only the
+  operator's own command, `scripts/rule_loop.py approve <rule_id> --words "..."`, sets
+  `approved` to 1, and it stores his words. No agent runs it. The gate allows Apply only when
+  `meta.schema_version` is '1', a `promotion` row has `approved = 1`, its `paper_setting_key` is
+  the proposal's key, its `paper_setting_value_json` equals the proposal's value, and the `run`
+  row it names has `status = 'complete'` (plan tasks T3.2 and T3.6). A
+  missing, locked, unreadable or wrong-schema file is a refusal with its reason, never a pass.
+  The file is opened read-only (`mode=ro`, `query_only`, a 0.5 second wait) before and outside
+  any write lock, by `tbot.learning.rule_loop_door`. Dismiss is never gated: it writes no
+  setting. The gate sits between the dismiss branch and the settings write. It imports nothing of
+  the rules package, `config_sync` or the order path. A hand-typed `python -m
+  tbot.storage.config_sync --set` on a `long_term_*` key or a `<strategy>_mode` row was never
+  gated and still is not. It now prints a note when no approved promotion exists
+  (`config_sync._promotion_notes`); the note is never a refusal, and `apply_tuned_row`, which
+  runs inside the bot, prints nothing.
+
+  **Paper only, and enforced.** `RULE_LOOP_PINNED` holds a prod profile, or any real-money
+  venue's credentials, at `rule_loop_enabled` false, whatever the environment or a settings row
+  says. `rule_promotion_gate_enabled` is true for every profile. Turning it off only removes a
+  restriction: Apply then works as it did before 17 Nov 2026, one human click and nothing else.
+  So paper may turn it off, and `RULE_PROMOTION_GATE_PINNED` holds a prod profile at true
+  (judged with `is not`, so a `1` or a string is replaced). A prod profile refuses Apply anyway
+  (`_resolve_long_term_proposal` checks the profile itself). Neither switch has a `BOUNDS`
+  entry: a bool is type-checked against `DEFAULTS`.
+
+  **Boot line.** Each switch says its value and its source (default, settings row or
+  environment) at every start, and says when a prod profile overruled what was asked
+  (`tbot.learning.rule_loop_boot.report_rule_loop_switches`, called from `app.build` beside
+  `_report_shadow_auto_promotion`).
+
+  **Rollback.** No deploy. Two rows to **set**, not clear: `rule_loop_enabled` false (the next
+  evening's run does nothing) and `rule_promotion_gate_enabled` false (Apply is as before), or
+  the `TBOT_*` lines, then a restart. A bare `config_sync --apply` leaves both rows
+  (`standing_rollback_rows`). Turning the loop off stops future runs only; its database and
+  reports stay on disk.
+
+  **Deployment order.** Both keys are new, so no old settings row can outrank them and nothing
+  needs clearing by name. Merge after the close, then restart. The operator installs the nightly
+  LaunchAgent himself (P10, `docs/ops/README.md`); until he does, the loop does not run. After
+  the restart, Apply refuses every `long_term` proposal, and the boot log says so.
+
+  **Not claimed.** Any edge. The loop cannot create one. The plan puts the chance that no rule
+  is proposed for promotion by 31 Dec 2027 at about 92 to 98% (an opinion, plan section 6), so
+  in practice Apply will refuse for a long time. An S6 pass is an opinion of kind S, not this
+  file's 70% kind-P bar, and an approved row is the operator's own decision, not a proof. The
+  loop's replays are not paper trades: they are labelled virtual. The floors in the plan's
+  rule 11 (under 30 independent observations or 15 sessions is "insufficient") apply to every
+  rule the loop judges.
+
+  Files: `src/tbot/learning/long_term_proposal_resolution.py` (the gate),
+  `src/tbot/learning/rule_loop_door.py` (new, read-only), `src/tbot/learning/rule_loop_boot.py`
+  (new), `src/tbot/config.py` (`rule_loop_enabled`, `rule_promotion_gate_enabled`,
+  `RULE_LOOP_PINNED`, `RULE_LOOP_ROLLBACK`, `RULE_PROMOTION_GATE_PINNED`,
+  `RULE_PROMOTION_GATE_ROLLBACK`, `RULE_LOOP_SWITCHES`), `src/tbot/storage/config_sync.py` (the
+  `--set` note), `scripts/dead_symbols_baseline.txt`. Tests: `tests/test_long_term_apply_gate.py`,
+  `tests/rule_loop_fixture.py`, `tests/test_rule_loop_config.py`,
+  `tests/test_rule_loop_boot_line.py`, `tests/test_config_sync_set_notice.py`; changed:
+  `tests/test_long_term_proposal_resolution.py` (4 tests),
+  `tests/test_long_term_council_proposal_endpoints.py` (3 tests), `tests/test_config.py`
+  (`rule_loop_enabled` listed as pending until the nightly reads it).
 
 ## 6. Failure and resilience
 
@@ -1315,6 +1432,44 @@ request conflicts with one, say so before building.
   entry); this page's own static copy next to the button states the same three
   exceptions plainly, rather than the OLD line this change replaced ("nothing on
   this page... can change a live setting"), which this button made inaccurate.
+- **Apply, Reject and Sell, documented at last; and the Apply gate (built 14 Nov 2026, written
+  17 Nov 2026, LEARNING-LOOP T3.6).** The entry above says these three controls never got an
+  entry here and left the backfill to the operator. Plan task T3.6 includes this
+  entry, and he accepted decision P5, the Apply gate, "as recommended" on 17 Nov 2026, so it is
+  written now. They were
+  built on 14 Nov 2026 as LLM-CONSOLE Features 7 and 7b. His request and his 13 Nov 2026
+  authorisation to amend this section are recorded in `docs/LLM-CONSOLE-PLAN-2026-11-13.md`. They
+  are not re-quoted here: that file renders his Sell request in two different ways, and the
+  transcript was not checked for this entry.
+
+  **The three controls.** Each is a button built only inside a JS template function, never in
+  static markup, pinned to exact markup by `tests/test_no_control_exists_anywhere_on_the_page.py`,
+  and each route is pinned by exact method and path in `WRITE_ROUTES_EXCEPTED`
+  (`scripts/validate_requirements.py`).
+  1. **Apply**: `POST /api/long_term/council_proposals/{key}/apply`. It writes ONE settings row,
+     one of `long_term`'s own tunable keys (`tier_promotion.TUNABLE_KEYS["long_term"]`), to the
+     value of a live parameter-tuner proposal, through the same write `config_sync --set` uses
+     (`apply_tuned_row`). It bumps `long_term`'s parameter version and records the outcome. The
+     route takes only `key`, never a value. It refuses off the paper profile (it checks the
+     profile itself) and when the settings backend is unreachable.
+  2. **Reject**: `POST /api/long_term/council_proposals/{key}/dismiss`. It records the dismissal
+     in `long_term_proposal_resolution` and writes no setting.
+  3. **Sell**: `POST /api/manual_close/{occ_symbol}/request`. It queues a manual close of a
+     currently open position, through the same request row `python -m tbot.ops.manual_close`
+     writes. It sells nothing itself: the bot picks the request up on its next cycle and sells
+     through its own exit path. It is refused when `manual_close_enabled` is false, which a prod
+     profile pins (`MANUAL_CLOSE_PINNED`), and one request may be pending per symbol.
+
+  **The gate (T3.6) on the first of them.** Apply now also refuses unless the nightly rule loop's
+  database holds an approved promotion for that exact key and value. Reject and Sell are
+  unchanged. The mechanism, the switch `rule_promotion_gate_enabled`, the pin and the rollback
+  are in section 5 (the LEARNING-LOOP entry). The gate only restricts: it adds a refusal and
+  opens no new way to act. Turning it off puts Apply back to what it was on 14 Nov 2026.
+
+  **Not a second path to trading that bypasses the risk engine, said precisely.** Apply changes a
+  setting that the engine then reads at its own restart or its own next cycle; it places no
+  order. Sell queues a request that the exit path executes. Neither route calls a broker. The
+  lock tests fail the build if a fifth write route or a different control appears.
 
 ## 8. Honesty
 

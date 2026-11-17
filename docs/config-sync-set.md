@@ -141,6 +141,7 @@ that row at the next boot, so the tool refuses it now.
 | `note: ... this environment sets TBOT_X ...` | The host that sets the variable ignores the row. The tool sees only its own environment and `.env`, not a launchd plist. |
 | `note: ... refuses the row at the next start` | The row breaks an order with a partner key. A `TBOT_*` variable that this shell sets moves the partner, or a prod profile does. The loader refuses the row on a host with that environment. |
 | `note: a bare --apply deletes the row for ...` | The row differs from the built-in value and is not a documented rollback row. Name rows when you clear them. |
+| `note: KEY is a strategy setting and is being set by hand: the rule loop holds no approved promotion ...` | The key starts with `long_term_` or is one of the four `<strategy>_mode` keys, and the rule loop's database (`<data_dir>/rule_loop.sqlite3`) holds no approved promotion for this key and value. The dashboard's Apply refuses such a change (LEARNING-LOOP T3.6); this command does not check the loop and the row is still written. The note gives the reason: no file, locked, unreadable, wrong schema, not approved, another value, or an incomplete run. The tool reads the file read-only and never creates it. |
 | `dry run: nothing was written` | `--dry-run`. |
 | `wrote N settings row(s) ...` then `takes effect at the next start` | Done. |
 | `the write did not complete (CLASS) ...` | The transaction failed. See below. |

@@ -2353,7 +2353,7 @@ DEFAULTS: dict[str, Any] = {
     #
     # `rule_loop_enabled`: the nightly loop (T3.4, `scripts/rule_loop.py nightly`) replays the
     # registered rules and controls on the day's recorded data after the close and writes only
-    # its own database and report. It places no order and writes no setting. The operator
+    # its own files under the data directory. It places no order and writes no setting. The operator
     # accepted the loop's plan "as recommended" on 17 Nov 2026 (about 00:24 ET: decisions
     # P1-P3, P5-P12, P14-P15, P19-P23, among them P10, the nightly runner). **Paper only, and
     # enforced**: `RULE_LOOP_PINNED` holds a prod profile (or any real-money venue's credentials)
@@ -3277,9 +3277,9 @@ RULE_PROMOTION_GATE_PINNED: dict[str, Any] = {"rule_promotion_gate_enabled": Tru
 
 The Apply gate is a restriction: it makes ``long_term``'s Apply refuse without an approved loop
 promotion. It is ON for every profile. Paper may lift it (off only removes a restriction); a prod
-profile, or any real-money venue's credentials, is held ON at every door. This is the one pin in
-this file that holds a switch ON and not OFF, because the safe state here is the restricted one.
-Prod refuses Apply anyway (``tbot.web.api._resolve_long_term_proposal`` re-checks the profile), so
+profile, or any real-money venue's credentials, is held ON at every door. Unlike the paper-only
+pins above it, this one holds a switch ON and not OFF, because the safe state here is the
+restricted one. Prod refuses Apply anyway (``tbot.web.api._resolve_long_term_proposal`` re-checks the profile), so
 the pin is defence in depth, not the only door. :func:`enforce_profile` applies it after the
 environment AND after the settings table, judged with ``is not`` so a ``1``, a string or ``None``
 is replaced by the real boolean.
