@@ -418,57 +418,6 @@ tbot.shadow_learning.rules.exit_rules:exit_rules_for_position  # pending LEARNIN
 tbot.shadow_learning.rules.exit_rules:exit_rules_field_sources  # pending LEARNING-LOOP T1.4B: read by the drift test; kept public so the replay can show which config key fed each exit field
 tbot.shadow_learning.rules.exit_rules:LotFields  # pending LEARNING-LOOP T1.4B: the argument type of exit_rules_for_position
 tbot.shadow_learning.rules.exit_rules:ExitConfigError  # pending LEARNING-LOOP T1.4B: raised by exit_rules_from_config for a missing or unreadable key; the replay reports it
-tbot.shadow_learning.rules.adapters:ForeignTier  # pending LEARNING-LOOP T3.1: the nightly runner (raised by chain_snapshot_from_book for a tier that is not the judging tier)
-tbot.shadow_learning.rules.adapters:chain_snapshot_from_book  # pending LEARNING-LOOP T3.1: the nightly runner (a recorded snapshot as the ChainSnapshot the live pickers read)
-tbot.shadow_learning.rules.adapters:option_quote_from_book  # pending LEARNING-LOOP T3.1: the nightly runner (a recorded row as the OptionQuote the live pickers read)
-tbot.shadow_learning.rules.adapters:quote_age_s_of  # pending LEARNING-LOOP T3.1: the nightly runner (a row's own quote age, never the neighbours')
 tbot.shadow_learning.rules.features:BarTape  # pending LEARNING-LOOP T3.1: the nightly runner (the session's bars, read once, answered point in time)
-tbot.shadow_learning.rules.features:FeatureSet  # pending LEARNING-LOOP T3.1: the nightly runner (result type of compute_bar_features)
-tbot.shadow_learning.rules.features:book_feature  # pending LEARNING-LOOP T3.1: the nightly runner (iv and delta of the contract a picker chose)
-tbot.shadow_learning.rules.features:compute_bar_features  # pending LEARNING-LOOP T3.1: the nightly runner (every bar feature of the vocabulary at one instant)
-tbot.shadow_learning.rules.features:condition_holds  # pending LEARNING-LOOP T3.1: the nightly runner (one rule condition against the readings)
-tbot.shadow_learning.rules.features:conditions_hold  # pending LEARNING-LOOP T3.1: the nightly runner (all of a rule's conditions)
-tbot.shadow_learning.rules.features:trend5_with_position  # pending LEARNING-LOOP T3.1: the nightly runner (the exit hold's five-minute trend reading)
-tbot.shadow_learning.rules.interpret:BaseReading  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.interpret:EntryDecision  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.interpret:ExitSpec  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.interpret:GateNote  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.interpret:HoldCondition  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.interpret:NotReplayable  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.interpret:Plan  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.interpret:RuleBook  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.interpret:View  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.interpret:apply_exit_block  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.interpret:build_view  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.interpret:decide_entry  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.interpret:exit_rules_for_plan  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.interpret:flatten_at  # pending LEARNING-LOOP T3.1: the nightly runner
 tbot.shadow_learning.rules.interpret:gate_table  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.interpret:hold_while_holds  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.interpret:is_target_reason  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.interpret:long_term_profile_for  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.interpret:plan_for  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.interpret:read_base  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.interpret:target_fraction_for  # pending LEARNING-LOOP T3.1: the nightly runner
 tbot.shadow_learning.rules.interpret:unsupported_reason  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.research.inputs:FrozenInput  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.research.inputs:FrozenInputError  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.research.inputs:Observation  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.research.inputs:coverage  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.research.inputs:freeze_session  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.research.inputs:lot_bid_is_fresh  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.research.inputs:next_event_date  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.research.inputs:refuse_in_forbidden_hours  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.research.inputs:settlement_close  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.research.replay:CarryState  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.research.replay:Lot  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.research.replay:ReplayParams  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.research.replay:RuleSession  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.research.replay:RuleState  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.research.replay:SessionResult  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.research.replay:StateError  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.research.replay:load_state  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.research.replay:previous_session  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.research.replay:replay_session  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.research.replay:rule_key  # pending LEARNING-LOOP T3.1: the nightly runner
-tbot.shadow_learning.rules.research.replay:save_state  # pending LEARNING-LOOP T3.1: the nightly runner
