@@ -252,6 +252,17 @@ def test_a_maximum_expiry_beyond_the_recorded_band_was_accepted_when_the_book_bi
     accepted(matching(MAX_DTE, 60), frozen=frozen)
 
 
+def test_a_maximum_expiry_beyond_the_strategys_own_maximum_was_accepted(tmp_path):
+    """The third of the three: the frozen ``long_term_max_dte`` is the ceiling when it is the
+    smallest (here 60, under the book's 105 and the warm band's 90)."""
+    frozen = frozen_for_tests(tmp_path, rows={MAX_DTE: 60})
+    assert (frozen["chain_warm_max_dte"], frozen["option_book_max_dte"]) == (90, 105)
+    reason = refused(matching(MAX_DTE, 70), frozen=frozen)
+    assert "ceiling of 60" in reason and "long_term_max_dte 60" in reason
+    accepted(matching(MAX_DTE, 50), frozen=frozen)
+    assert "changes nothing" in refused(matching(MAX_DTE, 60), frozen=frozen)
+
+
 def test_a_maximum_expiry_beyond_the_warm_band_was_accepted_when_the_warm_band_binds(tmp_path):
     frozen = frozen_for_tests(tmp_path, rows={"chain_warm_max_dte": 50})
     assert (frozen["long_term_max_dte"], frozen["option_book_max_dte"],
