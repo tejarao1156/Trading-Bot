@@ -3,9 +3,10 @@
 The dashboard read the marks the last CYCLE published, so a position's mark was up to a minute
 old (the operator, 13 Oct 2026: "in one minute, everything might change"). The held-position watch
 publishes what it read between cycles and three handlers overlay it. These tests hold the overlay
-to its contract: newer wins and says how old it is; a stopped watch's mark is visibly stale; a
-mark the watch could not read is the cycle's, never a guess; and with the watch off every payload
-is the payload it was.
+to its contract: the fresher DATED mark wins per contract and says how old it is; a stopped
+watch's mark is visibly stale; a mark the watch could not read is the cycle's, never a guess; and
+with the watch off every row and the account still carry the age keys, because a cycle's mark is
+dated by its own book (G13, 17 Nov 2026) and a stale one says so.
 """
 from __future__ import annotations
 

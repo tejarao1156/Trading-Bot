@@ -20,6 +20,7 @@ import pytest
 from tbot.compute.freshmark import Mark
 from tbot.engine import STALE_HELD_QUOTE_FINDING_S, CycleResult
 from tbot.ops.health import Level
+from tbot.web.api import DashboardState
 from tests.test_held_watch_dashboard import (
     OCC,
     OCC2,
@@ -285,7 +286,12 @@ def test_the_watch_off_and_the_watch_on_agreed_about_a_cycle_mark():
 def test_the_positions_row_and_the_stale_book_finding_disagreed():
     """The cycle's own finding says a lot is "marked and would be sold off a quote N s old" once N
     passes ``STALE_HELD_QUOTE_FINDING_S``. Every lot such a finding names must read stale on its
-    row, with an age no smaller than the one the finding states."""
+    row. The finding's N is the VENDOR STAMP's age and the row's age is the BOOK's
+    (``Mark.effective_age_s``): they are two measurements, and on 17 Nov 2026 they read 4,929 s
+    and 4,832 s for the same lot. So the books here are NOT aged to the finding's figure: only
+    the stale flag is held to agree. (The boundary lot is quoted at 301 s against a 296 s book:
+    under the finding's threshold by its book, over it by its stamp, and stale by the row's own
+    rule either way.)"""
     state = _state(held=(OCC, OCC2))
     findings = [
         f"HELD ON A STALE BOOK: {OCC} is marked and would be sold off a quote 4929s old "
@@ -296,17 +302,16 @@ def test_the_positions_row_and_the_stale_book_finding_disagreed():
     ]
     _publish_cycle_from_books(
         state, cycle_age_s=40.0, marks={OCC: 8.75, OCC2: 6.25},
-        book_age_s={OCC: 4929.0, OCC2: STALE_HELD_QUOTE_FINDING_S + 1}, lag_s=20.0,
+        book_age_s={OCC: 4832.0, OCC2: STALE_HELD_QUOTE_FINDING_S - 4.0}, lag_s=20.0,
         errors=findings)
     rows = _rows(state)
     named = 0
     for text in findings:
         m = re.match(r"HELD ON A STALE BOOK: (\S+) is marked and would be sold off a quote (\d+)s old",
                      text)
-        occ, quoted = m.group(1), float(m.group(2))
+        occ = m.group(1)
         named += 1
         assert rows[occ]["mark_stale"] is True, f"{occ}: the cycle said stale, the row said fresh"
-        assert rows[occ]["mark_age_s"] >= quoted
     assert named == 2
 
 
@@ -319,7 +324,98 @@ def test_a_shifted_mark_was_dated_by_the_age_the_engine_gave_it():
                               book_age_s={OCC: 8.0}, lag_s=15.0, basis="shifted")
     row = _rows(state)[OCC]
     assert 22.0 <= row["mark_age_s"] <= 28.0
-    assert "shifted" in row["mark_basis"]
+    assert "corrected to a spot print" in row["mark_basis"]
+
+
+def test_a_shifted_mark_s_hover_text_called_the_correction_spot_a_book():
+    """For a shifted mark ``effective_age_s`` is the age of the spot the mark was corrected to, not
+    of the book. The hover text must not say "a book that was Ns old" about it: it says what the
+    number is the age of, by basis. A recorded mark says it was priced off a book."""
+    state = _state(held=(OCC, OCC2))
+    _publish_cycle_from_books(state, cycle_age_s=30.0, marks={OCC: 1.12, OCC2: 2.0},
+                              book_age_s={OCC: 8.0, OCC2: 8.0}, lag_s=15.0)
+    state.marks_detail = {
+        OCC: Mark(value=1.12, basis="shifted", effective_age_s=8.0, recorded=1.10),
+        OCC2: Mark(value=2.0, basis="recorded", effective_age_s=8.0, recorded=2.0)}
+    state.marks_detail_at = _now() - dt.timedelta(seconds=15.0)
+    result = CycleResult(at=_now() - dt.timedelta(seconds=30.0), level=Level.L4_FULL,
+                         market_open=True, news_items=0, clusters=0, candidates=0)
+    state.publish_cycle(result, marks={OCC: 1.12, OCC2: 2.0}, snapshot=None, clusters=[])
+    rows = _rows(state)
+    assert "corrected to a spot print that was 8s old when the cycle read it" in rows[OCC]["mark_basis"], \
+        rows[OCC]["mark_basis"]
+    assert "a book that was" not in rows[OCC]["mark_basis"], rows[OCC]["mark_basis"]
+    assert "priced off a book that was 8s old when the cycle read it" in rows[OCC2]["mark_basis"], \
+        rows[OCC2]["mark_basis"]
+
+
+def test_a_mark_with_no_cycle_to_date_it_was_called_neither_fresh_nor_stale():
+    """A row that has a mark before any cycle has published (a hand-built state, or a view read
+    before the first publish) has no instant to date it by. Unknown is stale, never ``None``, and
+    never fresh."""
+    state = _state(held=(OCC,))
+    state.marks = {OCC: 1.12}
+    assert state.view.at is None
+    row = _rows(state)[OCC]
+    assert row["mark"] == pytest.approx(1.12)
+    assert row["mark_age_s"] is None and row["marked_at"] is None
+    assert row["mark_stale"] is True, "a mark with no cycle to date it was left with an unknown flag"
+    acct = _client(state).get("/api/account").json()
+    assert acct["mark_stale"] is True and acct["mark_age_s"] is None
+
+
+# ============================================================ a torn read of the detail and its instant
+class _TornState(DashboardState):
+    """A state whose writer fires, once, right after the FIRST of the two reads that make a view's
+    detail and its instant: ``get_marks``'s own writes, in its own order (detail, then instant).
+
+    There is only one gap between the two reads whichever of them comes first, so firing there
+    forces the one interleaving that matters: a writer between the reader's two reads.
+    """
+
+    def __getattribute__(self, name):
+        value = object.__getattribute__(self, name)
+        if name in ("marks_detail", "marks_detail_at"):
+            d = object.__getattribute__(self, "__dict__")
+            if d.get("_armed"):
+                d["_armed"] = False
+                object.__setattr__(self, "marks_detail", d["_next_detail"])       # W1
+                object.__setattr__(self, "marks_detail_at", d["_next_at"])        # W2
+        return value
+
+
+def test_a_torn_read_dated_a_mark_younger_than_its_book():
+    """The writer sets the detail and then its instant. A reader that read the detail FIRST and the
+    instant LATER, with a write between, paired the OLD ages with the NEW instant: a mark whose
+    book was 80 s old was dated 20 s old (the reviewer's probe, 17 Nov 2026). The instant is read
+    first, so every interleaving pairs the instant with ages that are the same or newer, and dates
+    the mark older or the same, never younger."""
+    from tbot.web.api import _capture_view, _cycle_mark_date
+
+    now = _now()
+    old_at, new_at = now - dt.timedelta(seconds=70), now - dt.timedelta(seconds=10)
+    old = Mark(value=1.0, basis="recorded", effective_age_s=10.0, recorded=1.0)
+    new = Mark(value=1.0, basis="recorded", effective_age_s=5.0, recorded=1.0)
+    truth = {id(old): old_at - dt.timedelta(seconds=10.0),     # the book each detail really read
+             id(new): new_at - dt.timedelta(seconds=5.0)}
+
+    state = _state()
+    state.record_cycle(CycleResult(at=now - dt.timedelta(seconds=80), level=Level.L4_FULL,
+                                   market_open=True, news_items=0, clusters=0, candidates=0))
+    state.marks = {OCC: 1.0}
+    state.marks_detail = {OCC: old}
+    state.marks_detail_at = old_at
+    state.__class__ = _TornState
+    state.__dict__["_next_detail"] = {OCC: new}
+    state.__dict__["_next_at"] = new_at
+    state.__dict__["_armed"] = True
+    view = _capture_view(state, reads=1)
+    served = view.marks_detail[OCC]
+    dated, _ = _cycle_mark_date(view, OCC, now)
+    assert not state.__dict__["_armed"], "the writer never fired: the test forced nothing"
+    assert dated <= truth[id(served)], (
+        f"a torn read dated the book {(now - dated).total_seconds():.0f}s old when it was "
+        f"{(now - truth[id(served)]).total_seconds():.0f}s old: younger than its own book")
 
 
 # ========================================================================== the page

@@ -229,6 +229,16 @@ def test_a_report_for_the_due_session_read_in_the_evening_still_says_the_next_is
     assert "2026-11-17 session's report is not due until 2026-11-18 10:00 ET" in out["stale_reason"]
 
 
+def test_a_report_dated_after_the_latest_session_named_the_latest_session_as_its_own(tmp_path):
+    """A report whose session_date is later than the newest completed session (a clock set behind,
+    a session still open) covers the session it says it covers. The reason named the LATEST
+    completed session, a date the report is not for."""
+    S.write_report(tmp_path, S.report("2026-11-17"))
+    out = view.payload(_cfg(tmp_path), TUE_2PM)                       # newest completed: Mon 16 Nov
+    assert out["latest_completed_session"] == "2026-11-16" and out["stale"] is False
+    assert out["stale_reason"] == "the report covers the 2026-11-17 session", out["stale_reason"]
+
+
 def test_a_report_dated_after_the_latest_session_is_not_stale(tmp_path):
     S.write_report(tmp_path, S.report("2026-11-17"))
     assert view.payload(_cfg(tmp_path), TUE_2PM)["stale"] is False
