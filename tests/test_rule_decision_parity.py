@@ -15,7 +15,7 @@ import pytest
 from tbot.shadow_learning.rules import interpret
 from tbot.shadow_learning.rules.research import inputs, parity
 from tests._rule_replay_support import make_frozen, make_rule, rising_open
-from tests.test_rule_replay_session import D2, EVERY, FLOAT, World, _open
+from tests.test_rule_replay_session import D1, D2, EVERY, FLOAT, World, _open
 
 OCC_395 = "TSLA261218C00395000"
 OCC_400 = "TSLA261218C00400000"
@@ -32,7 +32,7 @@ def _ledger(path, rows):
     for i, r in enumerate(rows, start=1):
         conn.execute("INSERT INTO trade_postmortem VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                      (i, r.get("trip_key", f"trip{i}"), r["occ"], r.get("strategy", "long_term"),
-                      D2.isoformat(), r["opened_at"].isoformat(),
+                      r.get("market_date", D2).isoformat(), r["opened_at"].isoformat(),
                       None if r.get("closed_at") is None else r["closed_at"].isoformat(),
                       "complete", r["snapshot"].isoformat() if r.get("snapshot") else None,
                       r.get("net"), json.dumps({"exit_reason": r.get("reason")})))
@@ -215,3 +215,85 @@ def test_the_ledger_connection_could_write_what_it_read(tmp_path):
     finally:
         conn.close()
     assert len(parity.ledger_long_term_lots(ledger)) == 1
+
+
+# ------------------------------------------------------- the day an overnight entry was bought on
+def _overnight_world(tmp_path) -> World:
+    """Friday 13 Nov has a recorded book; Monday 16 Nov has none (the bot's data on that day is
+    not the day the lot was bought)."""
+    world = World(tmp_path)
+    world.path(D1, rising_open() + [rising_open()[-1]] * 330)
+    world.book(D1, EVERY)
+    world.write()
+    return world
+
+
+def _fri(minute: int, second: float = 2.0) -> dt.datetime:
+    return _open(D1) + dt.timedelta(minutes=minute, seconds=second)
+
+
+def test_an_overnight_entry_was_looked_up_on_the_day_it_closed(tmp_path):
+    # The ledger's market_date is the day the trip CLOSED: bought Friday, sold Monday, it reads
+    # Monday. The entry was decided on Friday's book, so Friday is the day to look at.
+    world = _overnight_world(tmp_path)
+    friday = {"occ": OCC_395, "snapshot": _fri(25), "opened_at": _fri(25, 14.0),
+              "closed_at": _at(10, 30.0), "net": -40.0, "reason": "long_term_stop",
+              "market_date": D2}
+    rows, _p, _l = _check(tmp_path, world, [friday])
+    assert rows[0].stage != "no_input", rows[0].note
+    assert rows[0].snapshot_found is True and rows[0].same_contract is True
+    assert rows[0].decision_at is not None and rows[0].decision_at < friday["opened_at"]
+
+
+def test_an_overnight_lot_was_counted_as_a_fill_of_the_day_it_closed(tmp_path):
+    # A lot bought Friday and sold Monday morning is not one of Monday's fills: with a one entry a
+    # day rule, Monday's own first entry is still allowed.
+    world = _world(tmp_path)
+    friday_lot = {"occ": OCC_395, "snapshot": _fri(25), "opened_at": _fri(25, 14.0),
+                  "closed_at": _at(5, 30.0), "net": -20.0, "reason": "long_term_stop",
+                  "market_date": D2}
+    plan = _plan("long_term@one_a_day")
+    rows, _p, _l = _check(tmp_path, world, [friday_lot, _entry(25, OCC_400, market_date=D2)], plan)
+    assert rows[1].stage != "risk", rows[1].note
+    assert rows[1].same_contract is True and "entries today" not in rows[1].note
+
+
+def test_a_lot_sold_this_morning_stopped_cooling_off_because_it_was_bought_yesterday(tmp_path):
+    # Bought Friday, sold at a loss Monday 09:35: Monday's own entry in the same contract an hour
+    # later is still inside the loss cool-off, because the SALE was today.
+    world = _world(tmp_path)
+    friday_lot = {"occ": OCC_395, "snapshot": _fri(25), "opened_at": _fri(25, 14.0),
+                  "closed_at": _at(5, 30.0), "net": -20.0, "reason": "long_term_stop",
+                  "market_date": D2}
+    rows, _p, _l = _check(tmp_path, world, [friday_lot, _entry(25, OCC_395, market_date=D2)])
+    assert rows[1].same_contract is False, "the 395 call was sold at a loss at 09:35 today"
+    assert rows[1].interp_occ != OCC_395
+
+
+def _plan_with(provenance: dict) -> interpret.Plan:
+    from tbot.config import DEFAULTS
+    from tbot.shadow_learning.rules.frozen import FrozenConfig
+    from tbot.storage.config_table import NEVER_SHARED
+    values = {k: v for k, v in DEFAULTS.items() if k not in NEVER_SHARED}
+    frozen = FrozenConfig(values, provenance=provenance)
+    return interpret.plan_for(make_rule("long_term@base", frozen), float_dollars=FLOAT)
+
+
+def test_the_table_did_not_say_which_environment_the_freeze_read(tmp_path):
+    world = _world(tmp_path)
+    ledger = tmp_path / "tbot.sqlite3"
+    _ledger(ledger, [_entry(25)])
+    bare = _plan_with({"environment_names": [], "settings_cache": "/x/config_cache.json",
+                       "settings_cache_sha256": "ab" * 32})
+    with_env = _plan_with({"environment_names": ["TBOT_MAX_DTE"], "settings_cache": "/x/c.json",
+                           "settings_cache_sha256": "cd" * 32})
+    unknown = _plan_with({})
+    texts = {}
+    for name, plan in (("bare", bare), ("with_env", with_env), ("unknown", unknown)):
+        rows = parity.check_decision_parity(ledger_path=ledger, book_root=world.root,
+                                            data_dir=world.data, plan=plan)
+        texts[name] = parity.render(rows, plan=plan, ledger_path=ledger, book_root=world.root)
+    assert "No `TBOT_*` environment value was supplied" in texts["bare"]
+    assert "abababababab" in texts["bare"]                      # the cache, by hash
+    assert "`TBOT_MAX_DTE`" in texts["with_env"] and "No `TBOT_*`" not in texts["with_env"]
+    assert "records no environment" in texts["unknown"]

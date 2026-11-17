@@ -54,7 +54,12 @@ _PROFIT_REASONS = frozenset({"long_term_target"})
 
 @dataclass(frozen=True)
 class LedgerLot:
-    """One real ``long_term`` lot from the ledger's post-mortem table."""
+    """One real ``long_term`` lot from the ledger's post-mortem table.
+
+    ``market_date`` is the ledger column of that name and it is the day the trip CLOSED, not the
+    day it was bought (four of the twelve real lots were held overnight; their column reads the
+    next session). Every lookup of "the entry's day" uses ``entry_date`` instead (register
+    R2b-B1, G7 review B1)."""
 
     trip_key: str
     occ: str
@@ -68,6 +73,17 @@ class LedgerLot:
     @property
     def bet(self) -> str:
         return "up" if self.occ[-9] == "C" else "down"
+
+    @property
+    def entry_date(self) -> dt.date:
+        """The Eastern date of the fill: the session whose book and bars the entry was decided
+        on. Never ``market_date``, which is the close date of the trip."""
+        return self.opened_at.astimezone(ET).date()
+
+    @property
+    def closed_date(self) -> dt.date | None:
+        """The Eastern date of the sale, or None while the lot is open."""
+        return None if self.closed_at is None else self.closed_at.astimezone(ET).date()
 
 
 def _stamp(text: str | None) -> dt.datetime | None:
@@ -142,12 +158,15 @@ def _book_for(lot: LedgerLot, others: Sequence[LedgerLot], now: dt.datetime,
     """The bot's own state at the entry, from the ledger, as the interpreter's rule book."""
     earlier = [o for o in others if o.opened_at < lot.opened_at]
     open_now = [o for o in earlier if o.closed_at is None or o.closed_at > lot.opened_at]
-    same_day = [o for o in earlier if o.market_date == lot.market_date]
+    # fills made on the entry's own Eastern day (an overnight lot bought yesterday is not today's
+    # fill) and sales made on that day (a lot bought yesterday and sold this morning is cooling
+    # off today): read from the two stamps, never from the ledger's close-date column
+    same_day = [o for o in earlier if o.entry_date == lot.entry_date]
     closed = [o for o in earlier if o.closed_at is not None and o.closed_at <= lot.opened_at]
     cooled: dict[str, dt.datetime] = {}
-    session = session_for(lot.market_date)
+    session = session_for(lot.entry_date)
     for o in closed:
-        if o.market_date != lot.market_date or o.net is None:
+        if o.closed_date != lot.entry_date or o.net is None:
             continue
         if o.exit_reason in _PROFIT_REASONS and o.net > 0:
             until = o.closed_at + dt.timedelta(
@@ -232,13 +251,14 @@ def check_decision_parity(*, ledger_path: str | Path, book_root: str | Path,
     frozen_by_day: dict[dt.date, inputs.FrozenInput | str] = {}
     rows = []
     for n, lot in enumerate(lots, start=1):
-        if lot.market_date not in frozen_by_day:
+        day = lot.entry_date                       # the day it was bought, not the day it closed
+        if day not in frozen_by_day:
             try:
-                frozen_by_day[lot.market_date] = inputs.freeze_session(
-                    book_root=book_root, data_dir=data_dir, session=lot.market_date)
+                frozen_by_day[day] = inputs.freeze_session(
+                    book_root=book_root, data_dir=data_dir, session=day)
             except inputs.FrozenInputError as exc:
-                frozen_by_day[lot.market_date] = str(exc)
-        got = frozen_by_day[lot.market_date]
+                frozen_by_day[day] = str(exc)
+        got = frozen_by_day[day]
         if isinstance(got, str):
             rows.append(parity_row(n, lot, lots, None, plan, why_no_input=got))
         else:
@@ -252,6 +272,27 @@ def _et(value: dt.datetime | None) -> str:
 
 def _yn(value: bool | None) -> str:
     return "-" if value is None else ("yes" if value else "NO")
+
+
+def _environment_line(plan: interpret.Plan) -> str:
+    """Which configuration the freeze read, in one line: the cache file and which ``TBOT_*``
+    names the environment gave (never their values). A reader can then tell a dial the
+    LaunchAgent sets from one this freeze read as its default (G7 review N7)."""
+    provenance = plan.frozen.record().get("provenance", {})
+    names = provenance.get("environment_names")
+    cache = provenance.get("settings_cache")
+    if names is None:
+        return ("* Frozen configuration: its provenance records no environment, so which `TBOT_*` "
+                "values it read is not known from this file.")
+    cache_text = ("" if not cache else
+                  f" and the cached settings rows (`{cache}`, SHA-256 "
+                  f"{str(provenance.get('settings_cache_sha256', ''))[:12]})")
+    if not names:
+        return ("* Frozen configuration: the built-in defaults" + cache_text + ". **No `TBOT_*` "
+                "environment value was supplied**, so a dial the bot's LaunchAgent sets in its "
+                "environment is read here as its default or its cached row, not as the bot ran it.")
+    return ("* Frozen configuration: the built-in defaults" + cache_text + " and these `TBOT_*` "
+            f"environment names (values not shown): {', '.join(f'`{n}`' for n in names)}.")
 
 
 def render(rows: Sequence[ParityRow], *, plan: interpret.Plan, ledger_path: str | Path,
@@ -272,8 +313,9 @@ def render(rows: Sequence[ParityRow], *, plan: interpret.Plan, ledger_path: str 
         f"* Ledger (read only): `{ledger_path}`, table `trade_postmortem`, strategy "
         "`long_term`.",
         f"* Recorded book (read only): `{book_root}`, tier `webull_chain`.",
-        f"* Compared on the entry's own recorded snapshot: **{compared} of {n}** (the other "
-        f"{n - compared} were not recorded, so they are NOT compared and are shown, not "
+        _environment_line(plan),
+        f"* Compared on the entry's own recorded snapshot: **{compared} of {n}** ({n - compared} "
+        "had no recorded snapshot of its own; those are NOT compared and are shown, not "
         "dropped).",
         f"* Same direction: **{direction} of {n}**. Same contract: **{contract} of {n}**. "
         f"Same direction and contract: **{both} of {n}**.",
