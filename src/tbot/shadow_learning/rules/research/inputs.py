@@ -262,23 +262,36 @@ def freeze_session(*, book_root: str | Path, data_dir: str | Path, session: dt.d
 
 
 def own_day_bars(*, data_dir: str | Path, session: dt.date, symbol: str = "TSLA",
-                 source: str = "webull") -> list:
-    """The session's own regular-session one-minute bars, oldest first, each as the recording last
-    marked it final (at any time). Read only.
+                 source: str = "webull") -> tuple[list, bool]:
+    """``(bars, not_point_in_time)``: the session's own regular-session one-minute bars, oldest
+    first, as the recording had them final by the session's cutoff (the close plus five minutes), the
+    same cutoff a chain day is read at. Read only.
+
+    A session whose bars were recorded final hours late (the first days of the recording) is read at
+    the real final times, as :func:`freeze_session` reads it, and the second answer is ``True``: it is
+    labelled not point in time.
 
     For a day that has no judging-tier snapshot (the recorder's chain failed all day) the bars are
     all there is to say how volatile the day was; the quartile weights of S6 need every session in
-    the calendar, not only the ones the chain happened to cover (R3c-B6). An unreadable file
-    raises :class:`FrozenInputError` (kind ``unreadable``); a missing file or a day with no final
-    bar is an empty list."""
+    the calendar, not only the ones the chain happened to cover (R3c-B6). An unreadable file raises
+    :class:`FrozenInputError` (kind ``unreadable``); a missing file or a day with no final bar is
+    ``([], False)``."""
+    when = session_for(session)
+    if when is None:
+        raise FrozenInputError(f"{session} is not a trading session", kind="not_a_session")
     bars = BarBook(data_dir)
     versions = bars._versions(symbol, source, [session])
     if bars.write_failures or bars.last_error is not None:
         raise FrozenInputError(
             f"the bar file of {session} could not be read ({bars.last_error})", kind="unreadable")
-    tape = BarTape(versions, cutoff=_FAR)
-    return [b for b in tape.one_minute_at(_FAR)
-            if b.ts.astimezone(ET).date() == session and b.is_regular_session]
+    tape = BarTape(versions, cutoff=when.close + CUTOFF_AFTER_CLOSE)
+    wide = BarTape(versions, cutoff=_FAR)
+    _median_lag, largest_lag = wide.final_lag_s(session)
+    not_pit = largest_lag is not None and largest_lag > LATE_BARS_S
+    if not_pit:
+        tape = wide
+    return ([b for b in tape.one_minute_at(_FAR)
+             if b.ts.astimezone(ET).date() == session and b.is_regular_session], bool(not_pit))
 
 
 def coverage(times: Sequence[dt.datetime], session: dt.date, *, gap_s: float) -> float:

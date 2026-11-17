@@ -522,6 +522,8 @@ def _s6(conn, rule: RuleFacts, clock: dt.datetime, points: Sequence[gates.Point]
         if outcome.final:
             _retire(conn, rule, ctx, ev, "S6: a list C fail is final")
             return
+        if rule.rule_id in retired_ids(conn):
+            return                      # retired at look 1 (t under 1.28): no look 2 tonight
     if any(r == "pass" for r, _ in looks.values()):
         return
     if any(r == "pending_list_c" for r, _ in looks.values()):
@@ -544,7 +546,14 @@ def _s6(conn, rule: RuleFacts, clock: dt.datetime, points: Sequence[gates.Point]
     elif spent >= gates.JUDGEMENT_CAP:
         why = f"none: {spent} of {gates.JUDGEMENT_CAP} judgements are spent"
     elif slot is not None and _slot_spent(conn, slot) >= LOOKS_PER_SLOT:
-        why = (f"none: this slot's {LOOKS_PER_SLOT} judgements were spent by its earlier rules")
+        # a refill with no judgement left in its slot can never be judged: it is retired, not left
+        # to wait for ever, and the reason says who spent them
+        own = len(looks)
+        earlier = _slot_spent(conn, slot) - own
+        _retire(conn, rule, ctx, ev,
+                f"S6: no judgement left in its slot (slot {slot}: {earlier} spent by its earlier "
+                f"rules and {own} by this rule, of {LOOKS_PER_SLOT})")
+        return
     if why is not None:
         ev.waits[rule.rule_id] = f"look {due} is due but {why}"
         return

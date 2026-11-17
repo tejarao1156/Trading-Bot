@@ -68,6 +68,7 @@ class Site:
         self.ledger = root / "tbot.sqlite3"
         self.cache = root / "config_cache.json"
         self.cache.write_text("{}")
+        self.lock = world.data / "tbot.lock"
         _ledger(self.ledger)
         world.write()
         for seed in seeds:
@@ -76,11 +77,30 @@ class Site:
     def config(self, **over) -> n.NightlyConfig:
         kw = dict(out_dir=self.out, data_dir=self.world.data, book_root=self.world.root,
                   rules_root=self.rules, trials_json=self.trials, config_cache=self.cache,
-                  ledger_path=self.ledger, s6_resamples=300, switch_values=SWITCH)
+                  ledger_path=self.ledger, s6_resamples=300, switch_values=SWITCH,
+                  bot_lock=self.lock)
         kw.update(over)
         return n.NightlyConfig(**kw)
 
-    def run(self, now=NOW, **over) -> n.NightlyResult:
+    def set_restart(self, when: dt.datetime | None) -> None:
+        """The bot's lock file: rewritten at each start, so its mtime is the last start. ``None``
+        removes it."""
+        import os
+        if when is None:
+            self.lock.unlink(missing_ok=True)
+            return
+        self.lock.parent.mkdir(parents=True, exist_ok=True)
+        self.lock.write_text("")
+        os.utime(self.lock, (when.timestamp(), when.timestamp()))
+
+    def run(self, now=NOW, restart="auto", **over) -> n.NightlyResult:
+        """Run the nightly. By default the bot's last start is the latest 06:00 Eastern before
+        ``now`` (it restarts every morning); ``restart`` overrides it (an instant, or ``None`` for
+        no lock file)."""
+        if restart == "auto":
+            at = dt.datetime.combine(now.astimezone(ET).date(), dt.time(6, 0), tzinfo=ET)
+            restart = at if at <= now else at - dt.timedelta(days=1)
+        self.set_restart(restart)
         run_kw = {k: over.pop(k) for k in ("clock", "swap_free_mb", "freeze") if k in over}
         run_kw.setdefault("swap_free_mb", lambda: 8192.0)
         return n.run_nightly(self.config(**over), now=now, **run_kw)
@@ -146,6 +166,7 @@ def _dump(conn: sqlite3.Connection) -> dict[str, list]:
 def night(tmp_path_factory):
     root = tmp_path_factory.mktemp("nightly")
     site = Site(root, _normal_world(root))
+    site.set_restart(dt.datetime(2026, 11, 18, 6, 0, tzinfo=ET))   # the bot's morning start (the lock)
     inputs_before = _tree(site.world.root, site.world.data, site.ledger)
     attempts: list[str] = []
     real_connect, real_create, real_resolve = (socket.socket.connect, socket.create_connection,
@@ -707,3 +728,37 @@ def test_coverage_minutes_assumed_a_390_minute_session():
     assert n.coverage_minutes(dt.date(2026, 11, 27), 1.0) == 210
     assert n.coverage_minutes(dt.date(2026, 11, 27), 0.5) == 105
     assert n.coverage_minutes(dt.date(2026, 11, 17), 0.8) == 312
+
+
+# ------------------------------------------------ finality needs a restart since the close (F1)
+def test_a_friday_session_was_frozen_before_the_monday_restart_wrote_its_tail_in_a_run(tmp_path):
+    site = Site(tmp_path, _tiny_world(tmp_path))
+    friday_restart = dt.datetime(2026, 11, 13, 6, 0, tzinfo=ET)
+    saturday = site.run(now=dt.datetime(2026, 11, 14, 16, 25, tzinfo=ET), restart=friday_restart)
+    assert saturday.exit_code == 0 and saturday.sessions == [], saturday.lines
+    db = site.db()
+    assert db.execute("SELECT COUNT(*) FROM session").fetchone() == (0,)   # D1 (Friday) not frozen
+    monday = site.run(now=dt.datetime(2026, 11, 16, 17, 30, tzinfo=ET),
+                      restart=dt.datetime(2026, 11, 16, 6, 0, tzinfo=ET))
+    assert monday.sessions == [D1], monday.lines                          # frozen once Monday ran
+
+
+def test_a_session_was_frozen_before_the_bot_restarted_after_its_close_in_a_run(tmp_path):
+    site = Site(tmp_path, _tiny_world(tmp_path))
+    result = site.run(now=dt.datetime(2026, 11, 17, 17, 30, tzinfo=ET),
+                      restart=dt.datetime(2026, 11, 16, 6, 0, tzinfo=ET))   # before Monday's close
+    assert result.sessions == [D1], result.lines                  # Friday, not Monday
+    assert site.db().execute("SELECT COUNT(*) FROM session WHERE session_date=?",
+                             (D2.isoformat(),)).fetchone() == (0,)
+    later = site.run(now=dt.datetime(2026, 11, 17, 18, 0, tzinfo=ET),
+                     restart=dt.datetime(2026, 11, 17, 6, 0, tzinfo=ET))
+    assert later.sessions == [D2]
+
+
+def test_a_session_was_called_final_with_no_lock_file_in_a_run(tmp_path):
+    site = Site(tmp_path, _tiny_world(tmp_path))
+    result = site.run(restart=None)
+    assert result.exit_code == 0 and result.sessions == []
+    assert any(line.startswith("WAITING:") and "tbot.lock" in line for line in result.lines)
+    assert not any("nothing to replay" in line for line in result.lines)
+    assert site.db().execute("SELECT COUNT(*) FROM session").fetchone() == (0,)

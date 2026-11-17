@@ -241,3 +241,14 @@ def test_the_net_carried_from_before_the_clock_was_shown_as_part_of_the_forward_
     row = build(conn, [rule], day=d[2])["rules"][0]
     assert row["net_total"] == 30.0 and row["carried_net"] == 0.0     # forward record: its own
     assert row["watched_carried_in_net"] == -85.0                      # the rest is watched record
+
+
+def test_a_measured_zero_carry_before_the_clock_was_reported_as_no_value(conn):  # noqa: F811
+    rule = facts()
+    cal = put_sessions(conn, rule, [10.0, -4.0])          # clock at registration: nothing before it
+    gate(conn, [rule], cal[-1])
+    row = build(conn, [rule], day=cal[-1])["rules"][0]
+    assert row["watched_carried_in_net"] == 0.0 and row["watched_carried_in_net"] is not None
+    watched = facts("watched", status="observed")           # no clock yet: no figure at all
+    row_w = build(conn, [watched], day=cal[-1])["rules"][0]
+    assert row_w["watched_carried_in_net"] is None

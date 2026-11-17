@@ -165,44 +165,87 @@ def test_a_missing_settings_cache_stopped_the_switch_from_being_read(tmp_path):
 
 
 # ---------------------------------------------------------------- the session to replay
-# A session is final only after the bot's 06:00 restart of the NEXT day: the recorder writes a
-# session's last few snapshots, and the whole book of a thin day, at that restart. So a session D is
-# replayed from the evening of D+1 (06:15 Eastern of the calendar day after D, the restart's end).
-def test_the_nightly_froze_a_session_before_the_bot_wrote_its_last_minutes():
-    # 17:30 on Tue 17 Nov: Tuesday's session is not final (its book is completed at 06:00 on the
-    # 18th); the newest final one is Monday's
-    assert n.latest_completed_session(et("2026-11-17", "17:30")) == dt.date(2026, 11, 16)
-    assert n.latest_completed_session(et("2026-11-17", "20:00")) == dt.date(2026, 11, 16)
-    assert n.latest_completed_session(et("2026-11-17", "16:05")) == dt.date(2026, 11, 16)
+# A session D is FINAL only when BOTH hold: (1) it is 06:15 Eastern or later on the next TRADING day
+# after D (the exchange calendar), and (2) the bot has restarted since D's cutoff (its lock file is
+# newer than the cutoff): the recorder writes a session's last snapshots, and the whole book of a thin
+# day, at the bot's next restart, which on this host has been the next weekday morning, a Monday for
+# every Friday, or a later day still. A missing lock means nothing can be called final.
+def restart(day, hm="06:00"):
+    return et(day, hm)
+
+
+def test_a_friday_session_was_frozen_before_the_monday_restart_wrote_its_tail():
+    # Saturday 16:25: Friday's tail does not exist yet (it is written at Monday's restart)
+    assert n.latest_completed_session(et("2026-11-14", "16:25"),
+                                      last_restart=restart("2026-11-13")) == dt.date(2026, 11, 12)
+    assert n.latest_completed_session(et("2026-11-15", "20:00"),
+                                      last_restart=restart("2026-11-13")) == dt.date(2026, 11, 12)
+    # Monday: the restart has happened, but the next trading day's 06:15 has not
+    assert n.latest_completed_session(et("2026-11-16", "06:10"),
+                                      last_restart=restart("2026-11-16")) == dt.date(2026, 11, 12)
+    assert n.latest_completed_session(et("2026-11-16", "06:15"),
+                                      last_restart=restart("2026-11-16")) == dt.date(2026, 11, 13)
+    assert n.latest_completed_session(et("2026-11-16", "17:30"),
+                                      last_restart=restart("2026-11-16")) == dt.date(2026, 11, 13)
+
+
+def test_a_session_was_frozen_before_the_bot_restarted_after_its_close():
+    # Tuesday evening, but the bot's last start was Monday 06:00, before Monday's close: Monday's
+    # tail has not been written, so Monday is not final; Friday's is
+    assert n.latest_completed_session(et("2026-11-17", "17:30"),
+                                      last_restart=restart("2026-11-16")) == dt.date(2026, 11, 13)
+    assert n.latest_completed_session(et("2026-11-17", "17:30"),
+                                      last_restart=restart("2026-11-17")) == dt.date(2026, 11, 16)
+    # the edge is the cutoff (close plus five minutes): a start at 16:04 is before it, 16:05 is not
+    assert n.latest_completed_session(
+        et("2026-11-17", "17:30"), last_restart=restart("2026-11-16", "16:04")) == dt.date(
+        2026, 11, 13)
+    assert n.latest_completed_session(
+        et("2026-11-17", "17:30"), last_restart=restart("2026-11-16", "16:05")) == dt.date(
+        2026, 11, 16)
+
+
+def test_a_session_was_called_final_with_no_lock_file_to_say_the_bot_restarted():
+    assert n.latest_completed_session(et("2026-11-17", "17:30"), last_restart=None) is None
 
 
 def test_a_session_was_final_before_the_restart_had_finished():
-    assert n.latest_completed_session(et("2026-11-18", "06:14")) == dt.date(2026, 11, 16)
-    assert n.latest_completed_session(et("2026-11-18", "06:15")) == dt.date(2026, 11, 17)
-    assert n.latest_completed_session(et("2026-11-18", "17:30")) == dt.date(2026, 11, 17)
+    assert n.latest_completed_session(et("2026-11-18", "06:14"),
+                                      last_restart=restart("2026-11-18")) == dt.date(2026, 11, 16)
+    assert n.latest_completed_session(et("2026-11-18", "06:15"),
+                                      last_restart=restart("2026-11-18")) == dt.date(2026, 11, 17)
 
 
 def test_the_session_after_midnight_was_the_one_before_last():
-    # 02:00 on Wed 18 Nov: Tuesday's book is still open until 06:00; Monday's is final
-    assert n.latest_completed_session(et("2026-11-18", "02:00")) == dt.date(2026, 11, 16)
+    assert n.latest_completed_session(et("2026-11-18", "02:00"),
+                                      last_restart=restart("2026-11-17")) == dt.date(2026, 11, 16)
 
 
-def test_a_friday_session_was_final_on_saturday_morning_and_a_monday_run_replayed_it():
-    assert n.latest_completed_session(et("2026-11-14", "06:14")) == dt.date(2026, 11, 12)
-    assert n.latest_completed_session(et("2026-11-14", "06:15")) == dt.date(2026, 11, 13)
-    assert n.latest_completed_session(et("2026-11-16", "03:00")) == dt.date(2026, 11, 13)
-    assert n.latest_completed_session(et("2026-11-15", "20:00")) == dt.date(2026, 11, 13)
+def test_a_holiday_was_replayed_as_a_session_the_next_trading_day_and_not_the_next_calendar_day():
+    # Thursday 26 Nov 2026 is Thanksgiving: Wednesday's next TRADING day is Friday 27 Nov
+    assert n.latest_completed_session(et("2026-11-26", "20:00"),
+                                      last_restart=restart("2026-11-26")) == dt.date(2026, 11, 24)
+    assert n.latest_completed_session(et("2026-11-27", "06:14"),
+                                      last_restart=restart("2026-11-27")) == dt.date(2026, 11, 24)
+    assert n.latest_completed_session(et("2026-11-27", "06:15"),
+                                      last_restart=restart("2026-11-27")) == dt.date(2026, 11, 25)
 
 
-def test_a_holiday_was_replayed_as_a_session():
-    # Thursday 26 Nov 2026 is Thanksgiving: Wednesday's session is final from 06:15 that morning
-    assert n.latest_completed_session(et("2026-11-26", "20:00")) == dt.date(2026, 11, 25)
-    assert n.latest_completed_session(et("2026-11-27", "20:00")) == dt.date(2026, 11, 25)
+def test_the_latest_session_was_asked_of_a_naive_clock():
+    with pytest.raises(ValueError, match="timezone"):
+        n.latest_completed_session(dt.datetime(2026, 11, 17, 17, 30), last_restart=None)
 
 
-def test_the_cutoff_close_plus_five_minutes_was_the_edge_of_a_final_session():
-    # the old edge: 16:05 on the day itself. It is not the edge any more
-    assert n.latest_completed_session(et("2026-11-17", "16:04")) == dt.date(2026, 11, 16)
+def test_the_bots_restart_time_was_read_from_the_wrong_file_or_in_the_wrong_zone(tmp_path):
+    import os
+    lock = tmp_path / "tbot.lock"
+    lock.write_text("")
+    stamp = et("2026-11-17", "06:00").timestamp()
+    os.utime(lock, (stamp, stamp))
+    got = n.bot_restart_time(lock)
+    assert got == et("2026-11-17", "06:00") and got.tzinfo is not None
+    assert n.bot_restart_time(tmp_path / "absent.lock") is None
+    assert n.bot_restart_time(None) is None
 
 
 # ------------------------------------------------------------------- rules in force

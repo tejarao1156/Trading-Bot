@@ -394,3 +394,14 @@ def test_list_c_was_bought_for_a_rule_that_showed_nothing():
     assert weak.detail["list_c_purchase_due"] is False and weak.detail["t"] < g.SECOND_LOOK_T
     held = _evaluate(days, nets, closes, vols)                  # an overnight holder has no list C
     assert held.detail["list_c_purchase_due"] is False
+
+
+def test_a_waiting_candidate_with_a_record_was_ranked_among_the_watched_records():
+    # the watched tier is for WATCHED rules (status observed): a waiting candidate that happens to
+    # have 30 exposure sessions and a p is a candidate, and goes by registration date
+    order = g.slot_order([
+        _cand("watched_ok", exposure=40, p=0.20, day=5),
+        _cand("candidate_with_a_record", status="candidate", exposure=45, p=0.001, day=6),
+        _cand("watched_new", day=2),
+    ])
+    assert [c.rule_id for c in order] == ["watched_ok", "watched_new", "candidate_with_a_record"]

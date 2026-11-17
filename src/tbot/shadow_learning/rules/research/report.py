@@ -297,7 +297,7 @@ def _rule_row(conn, rule: stage_engine.RuleFacts, kind: str, inputs: ReportInput
         "watched_exposure_sessions": len(watched_series),
         "watched_net": _sum_or_none([p.net for p in watched if p.judged and p.net is not None]),
         "watched_carried_in_net": (None if clock is None else
-                                   stage_engine.pre_clock_carry(conn, rule, clock, tier) or None),
+                                   stage_engine.pre_clock_carry(conn, rule, clock, tier)),
         "wait": inputs.waits.get(rule.rule_id),
     }
     row.update(_composition(conn, rule, tier, points))

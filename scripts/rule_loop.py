@@ -168,6 +168,10 @@ def build_parser() -> argparse.ArgumentParser:
     nightly.add_argument("--ledger", default=None,
                          help="the bot's ledger, read only through a backup copy "
                               "(default: <data-dir>/tbot.sqlite3)")
+    nightly.add_argument("--bot-lock", default=None,
+                         help="the bot's lock file, whose modified time is its last start (a "
+                              "session is final only after a restart that follows its close; "
+                              "default: <data-dir>/tbot.lock)")
     nightly.add_argument("--float", type=float, default=5000.0, dest="float_dollars",
                          help="the virtual float of each rule's book (default: %(default)s)")
     nightly.add_argument("--swap-floor-mb", type=float, default=1024.0,
@@ -439,6 +443,7 @@ def _nightly(out: TextIO, args: argparse.Namespace, env: Mapping[str, str] | Non
         config_cache=Path(args.config_cache), env=_environment(args.launchagent_env,
                                                                args.env_file, env),
         ledger_path=Path(args.ledger) if args.ledger else data_dir / "tbot.sqlite3",
+        bot_lock=Path(args.bot_lock) if args.bot_lock else data_dir / "tbot.lock",
         float_dollars=args.float_dollars, swap_floor_mb=args.swap_floor_mb,
         budget_minutes=args.budget_minutes, max_sessions=args.max_sessions, rerun_session=rerun)
     kwargs: dict[str, Any] = {}

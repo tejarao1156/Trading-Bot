@@ -643,7 +643,55 @@ def test_a_refill_took_a_second_look_the_slot_had_already_spent(conn):
     assert clock is not None
     assert [r[2] for r in conn.execute("SELECT rule_id, version, look FROM judgement WHERE "
                                        "rule_id = 'refill'")] == [1]
-    assert "this slot's 2 judgements were spent by its earlier rules" in ev.waits["refill"]
+    # a refill with no judgement left in its slot is retired, not left to wait for ever (N-a), and
+    # the reason counts what its earlier rules spent apart from what it spent itself
+    assert [r[0] for r in ev.retired] == ["refill"]
+    reason = ev.retired[0][2]
+    assert "no judgement left in its slot" in reason
+    assert "1 spent by its earlier rules" in reason and "1 by this rule" in reason
+    assert stage_names(conn, "refill")[-1] == "RETIRED"
+    assert conn.execute("SELECT left_at IS NOT NULL FROM slot WHERE rule_id = 'refill'"
+                        ).fetchone() == (1,)
+
+
+def test_a_refill_with_no_judgement_left_in_its_slot_waited_for_ever(conn):
+    # the slot's two judgements were spent by its earlier rules AFTER this one had entered it
+    rules = seven_candidates(conn)
+    refill = facts("refill", status="observed", registered_at=REGISTERED)
+    spend(conn, "rule_0", [1])
+    retire_by_hand(conn, "rule_0", START)
+    first_night = days(2)[1]
+    gate(conn, [*rules, refill], first_night)
+    spend(conn, "rule_0", [2])                          # a late write by the predecessor's own look
+    rng = random.Random(3)
+    nets = [rng.gauss(90.0, 60.0) for _ in range(100)]
+    cal = put_sessions(conn, refill, nets, first=days(100, first_night + dt.timedelta(days=1))[0])
+    put_closes(conn, cal)
+    pass_canary(conn)
+    ev = gate(conn, [*rules, refill], cal[-1])
+    assert [r[0] for r in ev.retired] == ["refill"] and ev.judged == []
+    assert "2 spent by its earlier rules and 0 by this rule" in ev.retired[0][2]
+
+
+def test_a_rule_retired_at_a_list_c_completion_took_its_second_look_the_same_night(conn):
+    rule = facts(overnight=False, max_hold=370,
+                 paper_setting={"key": "long_term_max_fires_per_day", "value": 1})
+    rng = random.Random(2)
+    first = [rng.gauss(90.0, 60.0) for _ in range(100)]
+    cal = put_sessions(conn, rule, first)
+    put_closes(conn, days(260))
+    pass_canary(conn)
+    gate(conn, [rule], cal[-1])                                 # look 1: pending list C
+    assert conn.execute("SELECT result FROM judgement").fetchone() == ("pending_list_c",)
+    later = [rng.gauss(-70.0, 60.0) for _ in range(150)]
+    cal2 = put_sessions(conn, rule, later, first=days(101)[-1])
+    ev = gate(conn, [rule], cal2[-1], list_c=lambda r, v: g.ListC(mean=15.0, sessions=30))
+    # completing look 1 now reads t under 1.28 (the series turned): the rule retires at look 1 and
+    # must not go on to take look 2 in the same night
+    assert [r[0] for r in ev.retired] == ["rule_a"] and "no second look" in ev.retired[0][2]
+    assert [j[2] for j in ev.judged] == [1]
+    assert conn.execute("SELECT look FROM judgement ORDER BY look").fetchall() == [(1,)]
+    assert stage_names(conn, "rule_a")[-1] == "RETIRED"
 
 
 def test_a_superseded_version_kept_its_slot_without_a_word(conn):

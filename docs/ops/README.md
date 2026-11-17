@@ -9,11 +9,17 @@ Each evening it replays every registered rule and control on each final session 
 replayed. It then applies the stage gates and writes one report for each session. It trades
 nothing. It writes no setting.
 
-**There is one day of lag.** A session is replayed from the evening of the next day. The bot's
-recorder writes a session's last snapshots, and the whole book of a thin day, only at its 06:00
-restart of the next morning. A replay at 16:25 on the same day would miss them. So on Tuesday
-evening the nightly replays Monday. Friday's session is replayed on Saturday evening; Monday
-evening finds nothing new.
+**A session is replayed only when it is final.** It is final when both of these hold:
+
+1. It is 06:15 Eastern or later on the next trading day after the session. Friday's session waits
+   for Monday.
+2. The bot has restarted since the session's close. The nightly reads the modified time of
+   `~/.trading-bot/tbot.lock`, which the bot rewrites at every start.
+
+The bot's recorder writes a session's last snapshots, and the whole book of a thin day, only at its
+next restart. A replay before that would miss them. So on Tuesday evening the nightly replays Monday.
+It replays Friday's session on Monday evening, not on Saturday. If the lock file is missing, the
+nightly prints `WAITING` and writes nothing. It tries again the next evening.
 
 It writes only these places, under `~/.trading-bot/`:
 
@@ -66,8 +72,8 @@ the next evening.
 ## Check that it ran
 
 * `~/.trading-bot/rule_loop/latest.json`: the newest report. Its `session_date` is the session
-  it replayed: the one before the day it ran (the one-day lag). If that date is older than that,
-  the nightly did not run.
+  it replayed: normally the session before the day it ran, and Friday's on Monday evening. If that
+  date is older than that, the nightly did not run, or it is WAITING (see the log).
 * `<repo>/logs/rule-loop-nightly.log`: what it printed, including why it stopped.
 * `python scripts/rule_loop.py status`: the rules, the caps and the trial count.
 

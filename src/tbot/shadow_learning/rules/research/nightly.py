@@ -11,14 +11,18 @@ book files are compacted at the 06:00 restart), and stops BETWEEN steps when 09:
 when the 05:45 window is reached, when its 45-minute budget is spent, or when free swap falls under
 1 GB (plan P23). A refused start writes nothing.
 
-**One day of lag.** A session is replayed from the evening of the NEXT day. The bot's recorder
-writes a session's last snapshots, and the whole book of a thin day, only at its next 06:00
-restart, stamped before the session's cutoff; a freeze taken at 16:25 on the day itself misses them
-and a re-run would then read a different book. So :func:`latest_completed_session` returns the newest
-session D with the clock at or past 06:15 Eastern of the calendar day after D (the restart window's
-end), and no session row is written for a day that is not final. This replaces the earlier plan text
-("after midnight use ``research_daily.input_dates``"), which named a session the recorder had not
-finished.
+**When a session is final.** A session D is replayed only when BOTH hold: (1) the clock is at or
+past 06:15 Eastern of the next TRADING day after D (the exchange calendar, so a Friday waits for
+Monday), and (2) the bot has restarted since D's cutoff (the close plus five minutes), which the
+runner reads from the modified time of ``<data_dir>/tbot.lock``, rewritten at every start. The
+bot's recorder writes a session's last snapshots, and the whole book of a thin day, only at its next
+restart, stamped before the session's cutoff: on this host that has been the next weekday morning
+(every Friday's tail was written the following Monday) or, after a missed restart, a day or two
+later. A freeze before it misses those rows, stores the day as unrecorded and skips it for good. A
+missing or unreadable lock means nothing can be called final: the run says it is WAITING and writes
+no row. A session that is not final is tried again the next night. This replaces the earlier plan
+text ("after midnight use ``research_daily.input_dates``"), which named a session the recorder had
+not finished.
 
 **The switch.** ``rule_loop_enabled`` is read from the configuration resolved the way the bot
 resolves it (defaults, the ``TBOT_*`` values, the cached settings rows, the profile clamp). A
@@ -82,8 +86,9 @@ from tbot.shadow_learning.rules.research import (
 
 __all__ = [
     "DEADLINE", "START_FROM", "START_UNTIL", "NightlyConfig", "NightlyResult", "SwitchReading",
-    "active_at", "coverage_minutes", "free_swap_mb", "latest_completed_session", "read_switch",
-    "refuse_start", "run_nightly", "session_minutes", "stop_reason",
+    "active_at", "bot_restart_time", "coverage_minutes", "free_swap_mb",
+    "latest_completed_session", "read_switch", "refuse_start", "run_nightly", "session_minutes",
+    "stop_reason",
 ]
 
 START_FROM = dt.time(16, 20)
@@ -112,6 +117,9 @@ class NightlyConfig:
     config_cache: Path
     env: Mapping[str, str] = field(default_factory=dict)
     ledger_path: Path | None = None
+    bot_lock: Path | None = None
+    """The bot's lock file (default ``<data_dir>/tbot.lock``): its modified time is the bot's last
+    start, which a session's finality needs."""
     float_dollars: float = 5000.0
     swap_floor_mb: float = SWAP_FLOOR_MB
     budget_minutes: float = BUDGET_MINUTES
@@ -232,24 +240,55 @@ def _resolved_values(cfg: NightlyConfig) -> tuple[Mapping[str, Any], list[str]]:
 
 # --------------------------------------------------------------------------- the calendar
 FINAL_AFTER = inputs.FORBIDDEN_TO
-"""A session is final from this Eastern time of the calendar day after it: the end of the bot's
-06:00 restart window, when the recorder has written the session's last snapshots."""
+"""A session is final from this Eastern time of the next trading day (the end of the bot's 06:00
+restart window), and only after the bot has restarted since the session's cutoff."""
 
 
-def latest_completed_session(now: dt.datetime) -> dt.date:
-    """The newest trading session that is FINAL at ``now``: ``now`` is at or past 06:15 Eastern of
-    the calendar day after it. The recorder writes a session's last fewer-than-30 snapshots, and a
-    thin day's whole book, only at that restart, so a freeze before it misses them."""
+def _next_trading_day(day: dt.date) -> dt.date:
+    cursor = day
+    for _ in range(14):
+        cursor += dt.timedelta(days=1)
+        if is_trading_day(cursor):
+            return cursor
+    raise ValueError(f"no trading day in the 14 days after {day}")
+
+
+def bot_restart_time(lock_path: Path | str | None) -> dt.datetime | None:
+    """When the bot last started: the modified time of its lock file, which it rewrites at every
+    start, as an aware Eastern instant. ``None`` when there is no file or it cannot be read: the
+    caller must not guess a restart."""
+    if lock_path is None:
+        return None
+    try:
+        stamp = Path(lock_path).stat().st_mtime
+    except OSError:
+        return None
+    return dt.datetime.fromtimestamp(stamp, ET)
+
+
+def latest_completed_session(now: dt.datetime, *, last_restart: dt.datetime | None
+                             ) -> dt.date | None:
+    """The newest trading session that is FINAL at ``now``, or ``None``.
+
+    Final means both: ``now`` is at or past 06:15 Eastern of the next trading day after the session,
+    and ``last_restart`` (the bot's last start, :func:`bot_restart_time`) is at or after the
+    session's cutoff (its close plus five minutes). The recorder writes a session's last
+    fewer-than-30 snapshots, and a thin day's whole book, at the bot's next restart. No restart time
+    is "not final" for every session."""
     if now.tzinfo is None:
         raise ValueError("now must be timezone-aware")
+    if last_restart is None:
+        return None
     day = now.astimezone(ET).date()
-    for _ in range(14):
-        if is_trading_day(day):
-            ready = dt.datetime.combine(day + dt.timedelta(days=1), FINAL_AFTER, tzinfo=ET)
-            if now >= ready:
+    for _ in range(21):
+        when = session_for(day)
+        if when is not None:
+            ready = dt.datetime.combine(_next_trading_day(day), FINAL_AFTER, tzinfo=ET)
+            cutoff = when.close + inputs.CUTOFF_AFTER_CLOSE
+            if now >= ready and last_restart >= cutoff:
                 return day
         day -= dt.timedelta(days=1)
-    raise ValueError(f"no final session in the 14 days before {now}")
+    return None
 
 
 def session_minutes(day: dt.date) -> int:
@@ -495,7 +534,11 @@ def _run_locked(cfg: NightlyConfig, *, now: dt.datetime, clock: Callable[[], dt.
         _reconcile_retirements(conn, cfg, now, result)
         spend, spend_notes = _spend(cfg, values)
         sessions, plan_notes = _pending_sessions(conn, cfg, registry, now)
-        result.lines.extend(f"note: {n}" for n in plan_notes)
+        waiting = [n for n in plan_notes if n.startswith("waiting:")]
+        result.lines.extend(f"WAITING: {n[len('waiting: '):]}" if n.startswith("waiting:")
+                            else f"note: {n}" for n in plan_notes)
+        if waiting:
+            return
         if not sessions:
             result.say("nothing to replay: every completed session has been replayed")
             return
@@ -601,9 +644,19 @@ def _spend(cfg: NightlyConfig, values: Mapping[str, Any]) -> tuple[dict[str, Any
 def _pending_sessions(conn, cfg: NightlyConfig, registry: Sequence[Registered],
                       now: dt.datetime) -> tuple[list[dt.date], list[str]]:
     notes: list[str] = []
-    latest = latest_completed_session(now)
+    lock = cfg.bot_lock if cfg.bot_lock is not None else Path(cfg.data_dir) / "tbot.lock"
+    restart = bot_restart_time(lock)
+    latest = latest_completed_session(now, last_restart=restart)
     done = {dt.date.fromisoformat(r[0]) for r in conn.execute(
         "SELECT session_date FROM session").fetchall()}
+    if latest is None and cfg.rerun_session is None:
+        why = (f"the bot's lock file {lock} is missing or unreadable, so no session can be called "
+               "final (the recorder writes a session's last minutes at the bot's restart)"
+               if restart is None else
+               f"no session is final yet: the bot last started {restart:%a %d %b %H:%M} ET, and a "
+               "session is final after a restart that follows its close, from 06:15 Eastern of "
+               "the next trading day")
+        return [], [f"waiting: {why}"]
     if cfg.rerun_session is not None:
         newest = max(done) if done else None
         if cfg.rerun_session != newest:
@@ -653,13 +706,16 @@ def _process_session(conn, cfg: NightlyConfig, registry: Sequence[Registered], d
         if exc.kind not in ("no_snapshot", "no_bars"):
             raise
         vol = close = None
+        not_pit = False
         if exc.kind == "no_snapshot":
             # no chain, but the session's own bars say how volatile it was: it stays in the
             # volatility calendar, or the quartile weights lean to the calm days the chain covered
-            closes_ = [b.close for b in inputs.own_day_bars(data_dir=cfg.data_dir, session=day)]
+            day_bars, not_pit = inputs.own_day_bars(data_dir=cfg.data_dir, session=day)
+            closes_ = [b.close for b in day_bars]
             vol = _realised_volatility(closes_, session_minutes(day))
             close = closes_[-1] if vol is not None else None
-        _store_skipped(conn, day, tier, str(exc), exc.kind, vol=vol, close=close)
+        _store_skipped(conn, day, tier, str(exc), exc.kind, vol=vol, close=close,
+                       not_point_in_time=not_pit)
         result.say(f"{day}: SKIPPED, not recorded ({exc.kind}): {exc}")
         return {"session": day, "run_id": None, "run_complete": False, "waits": {},
                 "not_replayable": {}, "coverage": {
@@ -703,7 +759,8 @@ def _process_session(conn, cfg: NightlyConfig, registry: Sequence[Registered], d
         closes_ = [b.close for b in _session_bars(frozen)]
         vol = _realised_volatility(closes_, session_minutes(day))
         _store_skipped(conn, day, tier, why, "no_rules", vol=vol,
-                       close=closes_[-1] if vol is not None else None)
+                       close=closes_[-1] if vol is not None else None,
+                       not_point_in_time=frozen.not_point_in_time)
         result.say(f"{day}: SKIPPED, {why}")
         return {"session": day, "run_id": None, "run_complete": False, "waits": {},
                 "not_replayable": not_replayable, "coverage": {
@@ -812,12 +869,14 @@ def _process_session(conn, cfg: NightlyConfig, registry: Sequence[Registered], d
 
 
 def _store_skipped(conn, day: dt.date, tier: str, why: str, kind: str, *,
-                   vol: float | None = None, close: float | None = None) -> None:
+                   vol: float | None = None, close: float | None = None,
+                   not_point_in_time: bool = False) -> None:
     with loop_db.transaction(conn):
         loop_db.insert_rows(conn, "session", [{
             "session_date": day.isoformat(), "tier": tier, "recorded": 0, "judged": 0,
             "coverage": 0.0 if kind == "no_snapshot" else None, "reason": why,
-            "frozen_input_hash": None, "not_point_in_time": 0, "realised_vol": vol,
+            "frozen_input_hash": None, "not_point_in_time": 1 if not_point_in_time else 0,
+            "realised_vol": vol,
             "close_price": close, "notes_json": json.dumps({"kind": kind})}])
         if close is not None:
             loop_db.insert_rows(conn, "daily_close", [{

@@ -62,5 +62,8 @@ def test_the_readme_lacked_the_two_install_commands_and_the_limits():
 
 
 def test_the_readme_and_the_template_promised_a_replay_the_same_evening():
-    assert "one day of lag" in (OPS / "README.md").read_text()
-    assert "one day of lag" in TEMPLATE.read_text()
+    readme = (OPS / "README.md").read_text()
+    for text in (readme, TEMPLATE.read_text()):
+        assert "tbot.lock" in text and "next trading day" in text and "06:15" in text
+    assert "Friday's session on Monday evening, not on Saturday" in " ".join(readme.split())
+    assert "one day of lag" not in readme               # the rule is finality, not a fixed lag
