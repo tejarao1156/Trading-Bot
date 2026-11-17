@@ -24,13 +24,15 @@ for three sessions closes at its intrinsic value from the last recorded spot, la
 ``modelled`` (a stale bid is never used as a fill; register R3b-S12). A lot past its expiry
 settles at intrinsic value from the recorded spot of its expiry day, labelled ``modelled``.
 
-**Judged and degraded sessions** (T3.1 as corrected by R2c-B4). A session is judged when the
-judging tier covers at least ``COVERAGE_FLOOR`` of its minutes and every open lot has a bid no
-older than its band's own measured 90th-percentile quote age. A degraded session is not judged
-and adds nothing to the clock, but **no P&L is dropped**: the change across it is carried into the
-next judged session's net, and a lot that closes in it is counted there. A lot OPENED in a
-degraded session is "not counted", with all its P&L, in every session. The share of a session's
-net that came from carried, modelled or stale prices is reported beside it.
+**Judged and degraded sessions** (T3.1 as corrected by R2c-B4). A SESSION is judged when the
+judging tier covers at least ``COVERAGE_FLOOR`` of its minutes. A RULE's session is judged when
+the session is, and every lot THAT RULE holds open has a bid no older than its band's own
+measured 90th-percentile quote age: one rule's unpriced lot never changes another rule's result
+(G7 review B3). A degraded session is not judged and adds nothing to the clock, but **no P&L is
+dropped**: the change across it is carried into the next judged session's net, and a lot that
+closes in it is counted there. A lot OPENED in a degraded session is "not counted", with all its
+P&L, in every session. The share of a session's net that came from carried, modelled or stale
+prices is reported beside it.
 
 **Session net** = the net of lots closed in the session plus the change in the bid mark of lots
 still open, one contract a lot, fees charged. A lot's contributions telescope: the sessions of its
@@ -47,6 +49,7 @@ import math
 import os
 import tempfile
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -298,6 +301,9 @@ class RuleSession:
     notes: list[str] = field(default_factory=list)
     not_as_live: list[str] = field(default_factory=list)
     reason_for_no_trade: str | None = None
+    degraded_reasons: list[str] = field(default_factory=list)
+    """Why THIS rule's session was not judged although the session itself was: an open lot of this
+    rule's own that no fresh bid could value. Empty when the rule is judged."""
     contributions: dict[str, float] = field(default_factory=dict)
     """Each counted lot's contribution to ``raw_net`` this session, by lot number."""
     control_contributions: list[list] = field(default_factory=list)
@@ -381,6 +387,9 @@ class _Run:
     last_bid: dict[int, tuple[dt.datetime, float]] = field(default_factory=dict)
     seen_occ: set[str] = field(default_factory=set)
     notes: list[str] = field(default_factory=list)
+    unflattened: list[str] = field(default_factory=list)
+    """Lots of a rule that may not stay overnight that the recording ended on and no bid could
+    stand in for the sale of: the rule's session is not judged."""
     contributions: dict[int, float] = field(default_factory=dict)
     is_control: bool = False
     controls: _Run | None = None
@@ -551,12 +560,16 @@ def replay_session(frozen: inputs.FrozenInput, plans: list[interpret.Plan], stat
                 row_ages["hot" if (q.expiry - session).days <= 45 else "warm"].append(age)
         if not runs:
             continue
-        # One view for the instant, shared by every rule: the features are computed once (they
-        # read the bars and the RSI/ADX periods, which no rule sets) and the entry readings are
-        # cached on the view under (base, frozen config), so rules of one base read it once.
-        view = interpret.build_view(now=now, one_minute=one_minute, snapshot=chain,
-                                    frozen=plans[0].frozen)
+        # One view per frozen configuration at the instant, shared by every rule frozen on it:
+        # the features read the bars and the RSI/ADX periods of THAT configuration (a rule frozen
+        # on another one gets its own), and the entry readings are cached on the view under
+        # (base, frozen config), so rules of one base and one freeze read it once.
+        views: dict[str, interpret.View] = {}
         for run in runs:
+            view = views.get(run.plan.frozen_key)
+            if view is None:
+                view = views[run.plan.frozen_key] = interpret.build_view(
+                    now=now, one_minute=one_minute, snapshot=chain, frozen=run.plan.frozen)
             _observe(run, obs, view, trail, r17_applies)
 
     if last_spot is not None:
@@ -568,28 +581,37 @@ def replay_session(frozen: inputs.FrozenInput, plans: list[interpret.Plan], stat
     if coverage < inputs.COVERAGE_FLOOR:
         reasons.append(f"the judging tier covers {coverage:.0%} of the session's minutes, under "
                        f"the {inputs.COVERAGE_FLOOR:.0%} floor")
-    for run in runs:
-        _end_of_session(run, frozen, last_at, last_spot, state)
-        assert run.controls is not None
-        _end_of_session(run.controls, frozen, last_at, last_spot, state)
-    stale_lots = []
     p90 = {band: _nearest_rank(ages, 0.90) for band, ages in row_ages.items()}
+
+    def fresh_within(lot: Lot) -> float:
+        """How old a bid may be and still value ``lot``: its band's own measured 90th percentile
+        of quote age, never under three cycles of silence."""
+        band = "hot" if (lot.expiry - session).days <= 45 else "warm"
+        return max(p90[band] or 0.0, gap_s)
+
     for run in runs:
-        for lot in run.open_lots:
-            band = "hot" if (lot.expiry - session).days <= 45 else "warm"
-            threshold = max(p90[band] or 0.0, gap_s)
-            last = run.last_bid.get(lot.lot_no)
-            if not inputs.lot_bid_is_fresh(None if last is None else last[0], last_at,
-                                           threshold_s=threshold):
-                stale_lots.append(f"{run.key} lot {lot.lot_no} ({lot.occ})")
-    if stale_lots:
-        reasons.append(f"{len(stale_lots)} open lot(s) have no bid fresh enough to value them: "
-                       f"{stale_lots[:5]}")
+        _end_of_session(run, frozen, last_at, last_spot, state, fresh_within)
+        assert run.controls is not None
+        _end_of_session(run.controls, frozen, last_at, last_spot, state, fresh_within)
     judged = not reasons
     for run in runs:
-        rs = _close_books(run, state, judged, session)
+        stale = [f"lot {lot.lot_no} ({lot.occ})" for lot in run.open_lots
+                 if not inputs.lot_bid_is_fresh(
+                     None if run.last_bid.get(lot.lot_no) is None else run.last_bid[lot.lot_no][0],
+                     last_at, threshold_s=fresh_within(lot))]
+        # a rule's own open lots judge the rule; another rule's never do (G7 review B3)
+        rule_judged = judged and not stale and not run.unflattened
+        rs = _close_books(run, state, rule_judged, session)
+        if stale:
+            rs.degraded_reasons.append(
+                f"{len(stale)} open lot(s) of this rule have no bid fresh enough to value them: "
+                f"{stale[:5]}")
+        if run.unflattened:
+            rs.degraded_reasons.append(
+                f"{len(run.unflattened)} lot(s) of a rule that may not stay overnight could not "
+                f"be flattened when the recording ended: {run.unflattened[:5]}")
         assert run.controls is not None
-        cs = _close_books(run.controls, state, judged, session)
+        cs = _close_books(run.controls, state, rule_judged, session)
         rs.not_as_live = list(run.plan.not_as_live)
         rs.paired = controls.pair_session(
             {int(k): v for k, v in rs.contributions.items()},
@@ -949,8 +971,19 @@ def _plan_controls(run: _Run, lot: Lot, now: dt.datetime) -> None:
 
 # -------------------------------------------------------------------------- end of session
 def _end_of_session(run: _Run, frozen: inputs.FrozenInput, last_at: dt.datetime,
-                    last_spot: float | None, state: CarryState) -> None:
-    """Close what may not be carried, and find a bid to value what is."""
+                    last_spot: float | None, state: CarryState,
+                    fresh_within: Callable[[Lot], float]) -> None:
+    """Close what may not be carried, and find a bid to value what is.
+
+    A rule that may not stay overnight and still holds a lot when the recording ends was never
+    sold: its exit decided on the last observation (or had not come due), and no later
+    observation exists to fill it on. That lot is closed ONLY at a bid that could stand in for
+    the fill: the last two-sided bid, no older than the lot's own freshness limit, with a
+    displayed bid size. The sale is stamped at the end of the recording, never at the older
+    instant the bid was seen (back-dating a sale to an earlier bid reads the future), and the
+    price is labelled ``modelled`` so it lands in ``modelled_net`` and is never quoted as a
+    recorded fill. With no such bid the lot stays open, valued by nothing, and the rule is
+    reported not judged (G7 review B4)."""
     if run.pending is not None:
         run.unfilled["entry: the session ended before the next observation"] += 1
         run.pending = None
@@ -965,16 +998,23 @@ def _end_of_session(run: _Run, frozen: inputs.FrozenInput, last_at: dt.datetime,
         seen = last_two_sided.get(lot.occ)
         lot.sessions_out_of_band = 0 if lot.occ in present else lot.sessions_out_of_band + 1
         if not run.plan.exit.overnight:
-            if seen is not None and seen[0] > lot.opened_at:
-                _close_lot(run, lot, at=seen[0], bid=seen[1].bid, reason=DATA_END,
-                           basis="recorded", detail="the rule may not stay overnight and its "
-                           "exit did not fill; closed at the last two-sided bid of the session",
-                           sell_fees=round_trip_fees(market_date(seen[0]), 1, seen[1].bid)[1],
-                           book_fill=True, spread=seen[1].spread)
+            why = _no_end_of_recording_bid(lot, seen, last_at, fresh_within(lot))
+            if why is None:
+                bid = seen[1].bid
+                age = (last_at - seen[0]).total_seconds()
+                _close_lot(run, lot, at=last_at, bid=bid, reason=DATA_END, basis="modelled",
+                           detail=("the rule may not stay overnight and its exit did not fill "
+                                   "before the recording ended; valued at the last two-sided bid "
+                                   f"({age:.0f} s before the end of the recording), not a "
+                                   "recorded fill"),
+                           sell_fees=round_trip_fees(market_date(last_at), 1, bid)[1],
+                           book_fill=False, spread=seen[1].spread)
                 run.notes.append(f"lot {lot.lot_no} closed {DATA_END}: the recording ran out "
-                                 "before the exit filled, not a decision of the exit")
+                                 "before the exit filled; valued at the last two-sided bid, "
+                                 "labelled modelled, not a decision of the exit")
             else:
-                run.notes.append(f"lot {lot.lot_no} could not be flattened: no later two-sided bid")
+                run.notes.append(f"lot {lot.lot_no} could not be flattened: {why}")
+                run.unflattened.append(f"lot {lot.lot_no} ({lot.occ}): {why}")
             continue
         if lot.sessions_out_of_band >= OUT_OF_BAND_SESSIONS:
             spot = last_spot if last_spot is not None else _spot_on(state, frozen.session)
@@ -989,6 +1029,20 @@ def _end_of_session(run: _Run, frozen: inputs.FrozenInput, last_at: dt.datetime,
             continue
         if seen is not None:
             run.new_marks[lot.lot_no] = seen[1].bid
+
+
+def _no_end_of_recording_bid(lot: Lot, seen: tuple[dt.datetime, Any] | None,
+                             last_at: dt.datetime, fresh_s: float) -> str | None:
+    """Why no bid can stand in for the fill of a lot the recording ended on, or ``None``."""
+    if seen is None or seen[0] <= lot.opened_at:
+        return "no two-sided bid after the lot was bought"
+    if not inputs.lot_bid_is_fresh(seen[0], last_at, threshold_s=fresh_s):
+        return (f"the last two-sided bid is {(last_at - seen[0]).total_seconds():.0f} s older than "
+                f"the end of the recording, past the {fresh_s:.0f} s this lot's band allows")
+    size = getattr(seen[1], "bid_size", None)
+    if size is None or size < 1:
+        return "the last two-sided bid shows no displayed size (unknown or zero)"
+    return None
 
 
 def _close_books(run: _Run, state: CarryState, judged: bool, session: dt.date) -> RuleSession:
@@ -1028,12 +1082,15 @@ def _close_books(run: _Run, state: CarryState, judged: bool, session: dt.date) -
         if lot.price_basis == "modelled":
             modelled += amount
     rs.raw_net, rs.modelled_net = raw, modelled
-    rs.closed_lot_net = sum(lot.pnl or 0.0 for lot in run.closed_lots
-                            if lot.counted and lot.opened_session == session)
+    # every counted lot sold this session, whenever it was bought: a lot carried in from an
+    # earlier session and sold today is today's closed lot (G7 review S2)
+    rs.closed_lot_net = sum(lot.pnl or 0.0 for lot in run.closed_lots if lot.counted)
     rs.lots_opened = [lot.to_json() for lot in run.opened_lots if lot.counted]
     rs.lots_closed = [lot.to_json() for lot in run.closed_lots if lot.counted]
     rs.lots_open_at_end = [lot.to_json() for lot in run.open_lots]
-    rs.exposure = bool(run.opened_lots or run.open_lots or run.closed_lots)
+    # exposure is holding COUNTED lots: lots of a degraded session are not counted, and a session
+    # that held only those gave the controls nothing to be paired against (G7 review N3)
+    rs.exposure = any(lot.counted for lot in [*run.opened_lots, *run.open_lots, *run.closed_lots])
     run.state.open_lots = list(run.open_lots)
     if judged:
         rs.carried_in_net = run.state.pending_net

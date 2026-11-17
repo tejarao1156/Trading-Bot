@@ -16,8 +16,8 @@ from pathlib import Path
 import pytest
 
 from tbot.market_calendar import ET
-from tests._rule_replay_support import SEED_DIR, rising_open
-from tests.test_rule_replay_session import D2, EVERY, World
+from tests._rule_replay_support import SEED_DIR, chain, rising_open
+from tests.test_rule_replay_session import D1, D2, EVERY, World, _open
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "rule_loop.py"
 NOW = dt.datetime(2026, 11, 17, 16, 30, tzinfo=ET)
@@ -42,13 +42,13 @@ def _world(tmp_path) -> World:
     return world
 
 
-def _run(tmp_path, world, *extra, now=NOW):
+def _run(tmp_path, world, *extra, now=NOW, session=D2):
     cache = tmp_path / "config_cache.json"
     cache.write_text("{}")
     out = io.StringIO()
     argv = ["--rules-root", str(tmp_path / "rules"), "--config-cache", str(cache),
             "--trials-json", str(tmp_path / "trials.json"),
-            "replay", "--session", D2.isoformat(), "--out", str(tmp_path / "loop"),
+            "replay", "--session", session.isoformat(), "--out", str(tmp_path / "loop"),
             "--book-root", str(world.root), "--data-dir", str(world.data), "--allow-gap", *extra]
     code = script.main(argv, env={}, now=now, out=out)
     return code, out.getvalue()
@@ -130,3 +130,40 @@ def test_the_replay_command_rerun_of_a_session_changed_its_rows(tmp_path, flag):
     assert _run(tmp_path, world, "--file", rule)[0] == 1          # state is already past it
     assert _run(tmp_path, world, "--file", rule, flag)[0] == 0
     assert path.read_bytes() == first
+
+
+def test_the_replay_command_rerun_of_an_old_session_did_not_say_it_left_the_latest_state(tmp_path):
+    world = World(tmp_path)
+    up = rising_open() + [rising_open()[-1]] * 330
+    world.path(D1, up)
+    world.path(D2, [up[-1]] * 390)
+    world.book(D1, EVERY)
+    world.book(D2, EVERY)
+    world.write()
+    rule = str(SEED_DIR / "long_term@one_a_day.json")
+    assert _run(tmp_path, world, "--file", rule, session=D1)[0] == 0
+    assert _run(tmp_path, world, "--file", rule, session=D2)[0] == 0
+    latest = (tmp_path / "loop" / "state.json").read_bytes()
+    code, text = _run(tmp_path, world, "--file", rule, "--rerun", session=D1)
+    assert code == 0, text
+    assert "state.json was left as it was" in text and D2.isoformat() in text
+    assert (tmp_path / "loop" / "state.json").read_bytes() == latest
+
+
+def test_the_replay_command_hid_why_a_rule_was_not_judged(tmp_path):
+    # the rule's own lot loses its bid: the session is judged, the rule is not, and the output
+    # says which, with the reason
+    world = World(tmp_path)
+    world.path(D2, rising_open() + [rising_open()[-1]] * 330)
+    for m in EVERY:
+        at = _open(D2) + dt.timedelta(minutes=m, seconds=2)
+        rows = chain(at)
+        if m > 60:
+            rows = [q for q in rows if not (q.strike == 395.0 and q.right == "C"
+                                            and q.expiry == dt.date(2026, 12, 18))]
+        world.quotes += rows
+    world.write()
+    code, text = _run(tmp_path, world, "--file", str(SEED_DIR / "long_term@one_a_day.json"))
+    assert code == 0, text
+    assert "JUDGED" in text and "DEGRADED" not in text
+    assert "not judged:" in text and "no bid fresh enough" in text

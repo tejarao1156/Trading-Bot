@@ -15,9 +15,13 @@ from pathlib import Path
 import pytest
 
 from tbot.broker.fees import schedule_for
+from tbot.data.bars import BarSeries
 from tbot.market_calendar import session_for
+from tbot.paper_trading.compute.long_term import read_direction
 from tbot.shadow_learning.rules import interpret
+from tbot.shadow_learning.rules.frozen import VENUE_IS_REMOTE
 from tbot.shadow_learning.rules.research import inputs, replay
+from tbot.storage.bar_book import BarBook
 from tests._rule_replay_support import (
     SESSIONS,
     chain,
@@ -61,6 +65,8 @@ class World:
         self.state_path = tmp_path / "state.json"
         self.bars: dict[dt.date, list] = {}
         self.quotes: list = []
+        self.seen_early_s = 0.0
+        """Seconds a bar was first seen before its final line (see ``write_bars``)."""
         for day in SESSIONS:
             self.bars[day] = minute_bars(day, seed=7)
 
@@ -76,7 +82,7 @@ class World:
             self.quotes += chain(at, price_scale=scale(m), **over)
 
     def write(self) -> None:
-        write_bars(self.data, self.bars)
+        write_bars(self.data, self.bars, seen_early_s=self.seen_early_s)
         write_option_book(self.root, self.quotes)
 
     def freeze(self, day: dt.date, bar_sessions: int = 3) -> inputs.FrozenInput:
@@ -129,15 +135,79 @@ def test_a_rising_day_bought_one_lot_and_sold_it_at_the_target(tmp_path):
     assert rs.lots_open_at_end == [] and state.rule(replay.rule_key(_plan_)).open_lots == []
 
 
+def _first_readable_signal(world: World, frozen: inputs.FrozenInput, plan: interpret.Plan,
+                           sessions: int = 3):
+    """The first observation at which long_term's own reader fires on the bars the BAR BOOK's own
+    point-in-time reader returns for that instant. Neither ``BarTape`` nor the interpreter is
+    used, so the replay is checked against something it was not built from."""
+    book = BarBook(world.data)
+    times = [o.at for o in frozen.observations]
+    for at in times:
+        bars = book.load_bars("TSLA", "1m", "webull", as_of=at, sessions=sessions)
+        got = read_direction(BarSeries("TSLA", "1m", bars), now=at, config=plan.plain,
+                             venue_is_remote=VENUE_IS_REMOTE)
+        if got.direction in ("up", "down"):
+            return times, at
+    return times, None
+
+
+def _entry_instant_world(tmp_path, minutes) -> World:
+    world = World(tmp_path)
+    world.seen_early_s = 20.0          # each bar seen before its final line, as live ones are
+    world.path(D2, rising_open() + [rising_open()[-1]] * 330)
+    world.book(D2, minutes)
+    world.write()
+    return world
+
+
 def test_the_buy_was_filled_on_the_observation_that_decided_it(tmp_path):
-    _w, _unused, _s, _r, rs = _one_day(tmp_path, scale=_ramp(40, 48, 1.20))
-    lot = rs.lots_opened[0]
-    opened = dt.datetime.fromisoformat(lot["opened_at"])
-    first_signal_minute = 6                         # 0.15 percent of the open is reached here
-    first_possible = _open(D2) + dt.timedelta(minutes=first_signal_minute)
-    # the decision needs a closed bar (the recorded bars are final about 85 s late), so the
-    # fill is on a later observation than the first minute the move cleared the threshold
-    assert opened > first_possible
+    # the exact instant: the observation AFTER the first one at which the independent reader
+    # fires. A loop that decided on bars one observation ahead fills one observation earlier; one
+    # that filled on the deciding observation itself fills at the first signal.
+    world = _entry_instant_world(tmp_path, EVERY)
+    plan = _plan("long_term@one_a_day")
+    frozen = world.freeze(D2)
+    rs = replay.replay_session(frozen, [plan], replay.CarryState()).rules[replay.rule_key(plan)]
+    times, first = _first_readable_signal(world, frozen, plan)
+    assert first is not None and rs.lots_opened
+    opened = dt.datetime.fromisoformat(rs.lots_opened[0]["opened_at"])
+    assert opened == times[times.index(first) + 1], (opened, first)
+
+
+def test_an_entry_read_the_bars_one_observation_ahead_on_a_one_minute_book(tmp_path):
+    # a snapshot every minute: one observation ahead is one minute here, and a bar that became
+    # final in that minute is the difference between two answers
+    world = _entry_instant_world(tmp_path, range(1, 390))
+    plan = _plan("long_term@one_a_day")
+    frozen = world.freeze(D2)
+    rs = replay.replay_session(frozen, [plan], replay.CarryState()).rules[replay.rule_key(plan)]
+    times, first = _first_readable_signal(world, frozen, plan)
+    assert first is not None and rs.lots_opened
+    opened = dt.datetime.fromisoformat(rs.lots_opened[0]["opened_at"])
+    assert opened == times[times.index(first) + 1], (opened, first)
+
+
+@pytest.mark.parametrize("flat", [60, 61, 62])
+def test_an_entry_read_the_bars_one_observation_ahead_on_a_three_minute_book(tmp_path, flat):
+    # the same, on the three-minute cadence and a late first signal: the day starts flat and
+    # moves after the first hour, so the decision falls well inside the session. A bar that was
+    # closed but not yet final changes the answer only when the move crosses on a particular
+    # minute of the three, so the start of the move is shifted by one and two minutes as well.
+    world = World(tmp_path)
+    world.seen_early_s = 20.0
+    closes = [history_end()] * flat + [history_end() * (1 + 0.0005 * i) for i in range(1, 31)]
+    closes += [closes[-1]] * (390 - len(closes))
+    world.path(D2, closes)
+    world.book(D2, EVERY)
+    world.write()
+    plan = _plan("long_term@one_a_day")
+    frozen = world.freeze(D2)
+    rs = replay.replay_session(frozen, [plan], replay.CarryState()).rules[replay.rule_key(plan)]
+    times, first = _first_readable_signal(world, frozen, plan)
+    assert first is not None and first > _open(D2) + dt.timedelta(minutes=flat), first
+    assert rs.lots_opened, rs.reason_for_no_trade
+    opened = dt.datetime.fromisoformat(rs.lots_opened[0]["opened_at"])
+    assert opened == times[times.index(first) + 1], (opened, first)
 
 
 def test_a_buy_limit_filled_above_its_limit(tmp_path):
@@ -415,8 +485,9 @@ def test_an_open_lot_with_no_fresh_bid_was_valued_in_a_judged_session(tmp_path):
     result = replay.replay_session(world.freeze(D2), [plan], replay.CarryState())
     rs = result.rules[replay.rule_key(plan)]
     assert len(rs.lots_open_at_end) == 1
-    assert not result.judged
-    assert any("no bid fresh enough" in r for r in result.degraded_reasons)
+    assert result.judged                                  # the session's own coverage is fine
+    assert not rs.judged and rs.session_net is None       # the rule holding the unpriced lot is not
+    assert any("no bid fresh enough" in r for r in rs.degraded_reasons)
 
 
 def test_a_lot_the_snapshot_did_not_list_was_sold_on_the_recorders_gap(tmp_path):
@@ -570,10 +641,175 @@ def test_a_rule_that_may_not_stay_overnight_kept_a_lot_the_recording_could_not_c
     world.write()
     plan = _plan("long_term@flat1540")
     state = replay.CarryState()
-    rs = replay.replay_session(world.freeze(D2), [plan], state).rules[replay.rule_key(plan)]
+    frozen = world.freeze(D2)
+    rs = replay.replay_session(frozen, [plan], state).rules[replay.rule_key(plan)]
     assert rs.lots_open_at_end == [] and state.rule(replay.rule_key(plan)).open_lots == []
     assert {lot["exit_reason"] for lot in rs.lots_closed} == {"data_end"}
     assert any("not a decision of the exit" in note for note in rs.notes)
+
+
+def test_a_data_end_sale_was_a_recorded_fill_at_an_earlier_instant(tmp_path):
+    # The exit decided on the last observation and there was no later one to fill on. The old
+    # code stamped the sale at the bid's own instant and called it recorded: a decide-and-fill
+    # on the same observation. Now it is stamped at the end of the recording and is modelled.
+    world = World(tmp_path)
+    world.path(D2, rising_open() + [rising_open()[-1]] * 330)
+    world.book(D2, range(1, 371, 3))
+    world.write()
+    plan = _plan("long_term@flat1540")
+    frozen = world.freeze(D2)
+    rs = replay.replay_session(frozen, [plan], replay.CarryState()).rules[replay.rule_key(plan)]
+    last_at = frozen.observations[-1].at
+    assert rs.lots_closed and {lot["exit_reason"] for lot in rs.lots_closed} == {"data_end"}
+    for lot in rs.lots_closed:
+        assert lot["price_basis"] == "modelled", "a bid never filled on is not a recorded price"
+        assert dt.datetime.fromisoformat(lot["closed_at"]) == last_at
+    assert rs.modelled_net == pytest.approx(rs.raw_net) and rs.modelled_net != 0.0
+
+
+def test_a_flat_lot_was_sold_at_a_bid_from_before_any_exit_decision(tmp_path):
+    # The lot's contract stops printing at 11:10 and the recording runs on to the afternoon. The
+    # old code closed it at the 11:10 bid, back-dated, as a recorded sale. Now no bid that old
+    # stands in for the sale: the lot stays open, unvalued, and the rule is not judged.
+    world = World(tmp_path)
+    world.path(D2, rising_open() + [rising_open()[-1]] * 330)
+    far = dt.date(2026, 12, 18)
+    for m in EVERY:
+        at = _open(D2) + dt.timedelta(minutes=m, seconds=2)
+        rows = chain(at)
+        if m > 100:
+            rows = [q for q in rows if not (q.expiry == far and q.right == "C"
+                                            and q.strike in (395.0, 400.0))]
+        world.quotes += rows
+    world.write()
+    plan = _plan("long_term@flat1540")
+    result = replay.replay_session(world.freeze(D2), [plan], replay.CarryState())
+    rs = result.rules[replay.rule_key(plan)]
+    assert rs.lots_closed == [], rs.lots_closed
+    assert rs.lots_open_at_end, "the lots the recording could not price stayed open"
+    assert not rs.judged and any("could not be flattened" in r for r in rs.degraded_reasons)
+    assert any("older than the end of the recording" in note for note in rs.notes)
+
+
+def test_a_data_end_sale_was_back_dated_to_the_instant_of_the_bid(tmp_path):
+    # the lot's contract prints every minute until 15:38 and not on the last two observations: a
+    # bid two minutes old is still fresh for the band, so the lot is valued on it, but the sale
+    # is stamped at the END of the recording, not two minutes earlier at a bid nobody could have
+    # sold into after the exit decision
+    world = World(tmp_path)
+    world.path(D2, rising_open() + [rising_open()[-1]] * 330)
+    far = dt.date(2026, 12, 18)
+    for m in range(1, 371):
+        at = _open(D2) + dt.timedelta(minutes=m, seconds=2)
+        rows = chain(at)
+        if m >= 369:
+            rows = [q for q in rows if not (q.expiry == far and q.right == "C"
+                                            and q.strike in (395.0, 400.0))]
+        world.quotes += rows
+    world.write()
+    plan = _plan("long_term@flat1540")
+    frozen = world.freeze(D2)
+    rs = replay.replay_session(frozen, [plan], replay.CarryState()).rules[replay.rule_key(plan)]
+    last_at = frozen.observations[-1].at
+    assert rs.lots_closed and {lot["exit_reason"] for lot in rs.lots_closed} == {"data_end"}
+    for lot in rs.lots_closed:
+        assert dt.datetime.fromisoformat(lot["closed_at"]) == last_at, lot["closed_at"]
+        assert lot["price_basis"] == "modelled"
+
+
+def test_a_data_end_sale_was_made_on_a_bid_with_no_displayed_size(tmp_path):
+    # the last bids carry no size: an unknown size is not a fill (CLAUDE.md section 2)
+    world = World(tmp_path)
+    world.path(D2, rising_open() + [rising_open()[-1]] * 330)
+    for m in range(1, 371, 3):
+        at = _open(D2) + dt.timedelta(minutes=m, seconds=2)
+        world.quotes += chain(at, bid_size=None if m >= 300 else 20.0)
+    world.write()
+    plan = _plan("long_term@flat1540")
+    rs = replay.replay_session(world.freeze(D2), [plan], replay.CarryState()).rules[
+        replay.rule_key(plan)]
+    assert rs.lots_closed == [] and rs.lots_open_at_end
+    assert any("no displayed size" in note for note in rs.notes)
+    assert not rs.judged
+
+
+def test_a_rules_counted_lots_depended_on_which_other_rules_ran_beside_it(tmp_path):
+    # A carries a lot over the weekend; its Dec 18 contract is not in Monday's recorded band, so
+    # it has no fresh bid. That makes A not judged. B, a different rule, bought and held its own
+    # lot on Monday, in a book it priced: B's lots must count whether or not A ran beside it.
+    world = World(tmp_path)
+    up = rising_open() + [rising_open()[-1]] * 330
+    world.path(D1, up)
+    world.path(D2, up)
+    world.book(D1, EVERY)
+    world.book(D2, EVERY, expiry=dt.date(2027, 1, 15))
+    world.write()
+    carrier = _plan("long_term@one_a_day")
+    flat = _plan("long_term@flat1540")
+    key_flat = replay.rule_key(flat)
+    state_both = replay.CarryState()
+    replay.replay_session(world.freeze(D1), [carrier], state_both)
+    both = replay.replay_session(world.freeze(D2), [carrier, flat], state_both)
+    alone = replay.replay_session(world.freeze(D2), [flat], replay.CarryState(last_session=D1))
+    assert both.rules[replay.rule_key(carrier)].judged is False
+    assert both.rules[key_flat].judged is True and alone.rules[key_flat].judged is True
+    assert both.rules[key_flat].lots_opened and not both.rules[key_flat].lots_not_counted
+    assert len(both.rules[key_flat].lots_opened) == len(alone.rules[key_flat].lots_opened)
+    assert both.judged is True                        # the session itself covered its minutes
+
+
+def test_the_closed_lot_net_left_out_a_lot_opened_in_an_earlier_session(tmp_path):
+    world = World(tmp_path)
+    up = rising_open() + [rising_open()[-1]] * 330
+    world.path(D1, up)
+    world.path(D2, [up[-1] + 0.001 * i for i in range(390)])
+    world.book(D1, EVERY)
+    world.book(D2, EVERY, scale=_ramp(30, 40, 1.20))
+    world.write()
+    plan = _plan("long_term@one_a_day")
+    state = replay.CarryState()
+    replay.replay_session(world.freeze(D1), [plan], state)
+    two = replay.replay_session(world.freeze(D2), [plan], state).rules[replay.rule_key(plan)]
+    assert two.lots_closed and two.lots_closed[0]["opened_session"] == D1.isoformat()
+    assert two.closed_lot_net == pytest.approx(sum(lot["pnl"] for lot in two.lots_closed))
+    assert two.closed_lot_net != 0.0
+
+
+def test_a_session_of_lots_that_were_never_counted_was_an_exposure_session(tmp_path):
+    world = World(tmp_path)
+    world.path(D2, rising_open() + [rising_open()[-1]] * 330)
+    world.book(D2, range(1, 80, 3))                           # degraded: its lots are not counted
+    world.write()
+    plan = _plan("long_term@one_a_day")
+    result = replay.replay_session(world.freeze(D2), [plan], replay.CarryState())
+    rs = result.rules[replay.rule_key(plan)]
+    assert not result.judged and len(rs.lots_not_counted) == 1 and rs.lots_opened == []
+    assert rs.exposure is False
+
+
+def test_a_rule_frozen_on_another_configuration_read_the_first_rules_features(tmp_path):
+    # two rules frozen on different configurations read the SAME instant: the features of each
+    # come from its own freeze, not from the first rule's (G7 review N2)
+    import unittest.mock as mock
+
+    world = World(tmp_path)
+    world.path(D2, rising_open() + [rising_open()[-1]] * 330)
+    world.book(D2, EVERY)
+    world.write()
+    first = _plan("long_term@one_a_day", make_frozen(macd_rsi_rsi_low=30.0))
+    second = _plan("long_term@flat1540", make_frozen(macd_rsi_rsi_low=25.0))
+    assert first.frozen_key != second.frozen_key
+    calls: list[tuple[dt.datetime, bool]] = []
+    real = interpret.build_view
+
+    def spy(**kw):
+        calls.append((kw["now"], kw["frozen"] is first.frozen))
+        return real(**kw)
+
+    with mock.patch.object(interpret, "build_view", spy):
+        replay.replay_session(world.freeze(D2), [first, second], replay.CarryState())
+    instants = {now for now, _which in calls}
+    assert instants and all({(now, True), (now, False)} <= set(calls) for now in instants)
 
 
 # ------------------------------------------------------------ the live risk engine, per rule
