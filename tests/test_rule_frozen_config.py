@@ -94,15 +94,63 @@ def test_a_never_shared_key_reached_the_stored_copy_or_the_hash(tmp_path):
 
 
 def test_a_secret_in_the_environment_reached_the_frozen_config(tmp_path):
-    env = {"TBOT_SUPABASE_DB_URL": "postgres://u:pw@h/db", "HOOD_USERNAME": "someone",
-           "IBKR_ACCOUNT": "DU123", "SUPABASE_DB_URL": "postgres://x"}
+    env = {"TBOT_SUPABASE_DB_URL": "postgres://u:pw@h/db", "SUPABASE_DB_URL": "postgres://x",
+           "OPENROUTER_API_KEY": "sk-nothing", "PATH": "/bin"}
     frozen = build(tmp_path, env=env)
     text = json.dumps(frozen.record())
-    for secret in ("postgres://", "someone", "DU123"):
+    for secret in ("postgres://", "sk-nothing"):
         assert secret not in text
-    # real-money credentials in the HOST environment must not flip the frozen profile: the
-    # environment handed over is filtered to TBOT_* names first.
     assert frozen["profile"] == "paper"
+
+
+@pytest.mark.parametrize("env, venue", [
+    ({"HOOD_USERNAME": "someone"}, "robinhood"),
+    ({"ROBINHOOD_TOKEN": "t"}, "robinhood"),
+    ({"IBKR_ACCOUNT": "DU123"}, "ibkr"),
+    ({"IB_GATEWAY_HOST": "localhost", "TBOT_PROFILE": "paper"}, "ibkr"),
+])
+def test_real_money_credentials_in_the_environment_froze_a_paper_profile(tmp_path, env, venue):
+    """The bot would run as prod with those credentials present; the loop is not told it is
+    paper. It refuses, naming the venue and never the value."""
+    with pytest.raises(fz.FrozenConfigError, match=venue) as raised:
+        build(tmp_path, env=env)
+    for value in env.values():
+        assert len(value) < 4 or value == "paper" or value not in str(raised.value)
+
+
+def test_an_empty_real_money_variable_refused_the_freeze(tmp_path):
+    """An unset variable in a .env file arrives as an empty string and is not a credential."""
+    assert build(tmp_path, env={"HOOD_USERNAME": ""})["profile"] == "paper"
+
+
+# ----------------------------------------------------------------- the environment file
+def test_an_environment_file_was_read_like_load_dotenv(tmp_path):
+    path = tmp_path / "fixture.env"
+    path.write_text("# a comment\n\nTBOT_STOP_FRACTION=0.3\nTBOT_PROFILE=\"paper\"\n"
+                    "OPENROUTER_API_KEY='sk-in-the-file'\nno equals sign\n  TBOT_MAX_DTE = 60 \n"
+                    "TBOT_STOP_FRACTION=0.4\n")
+    parsed = fz.parse_env_file(path)
+    assert parsed == {"TBOT_STOP_FRACTION": "0.3", "TBOT_PROFILE": "paper",
+                      "OPENROUTER_API_KEY": "sk-in-the-file", "TBOT_MAX_DTE": "60"}
+    frozen = fz.build_frozen(parsed, cache(tmp_path, {}), now=NOW)
+    assert frozen["stop_fraction"] == 0.3 and frozen["max_dte"] == 60
+    assert "sk-in-the-file" not in json.dumps(frozen.record())
+
+
+def test_an_environment_file_was_looked_for_by_itself(tmp_path, monkeypatch):
+    """There is no default path: a missing or unnamed file is an error or not read at all."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("TBOT_STOP_FRACTION=0.4\n")
+    with pytest.raises(fz.FrozenConfigError, match="not found"):
+        fz.parse_env_file(tmp_path / "absent.env")
+    assert build(tmp_path)["stop_fraction"] == DEFAULTS["stop_fraction"]
+
+
+def test_an_environment_file_that_is_not_text_was_read(tmp_path):
+    path = tmp_path / "bad.env"
+    path.write_bytes(b"TBOT_X=\xff\xfe")
+    with pytest.raises(fz.FrozenConfigError, match="unreadable"):
+        fz.parse_env_file(path)
 
 
 def test_a_prod_profile_was_frozen_for_a_paper_loop(tmp_path):

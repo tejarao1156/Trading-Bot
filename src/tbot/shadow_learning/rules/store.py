@@ -50,6 +50,7 @@ from pathlib import Path
 from typing import Any
 
 from tbot.shadow_learning.rules import schema as sc
+from tbot.shadow_learning.rules import vocabulary as vocab
 
 __all__ = [
     "MAX_CANDIDATES", "MAX_OBSERVED", "Layout", "Registered", "Registration",
@@ -266,6 +267,13 @@ def standing(root: str | Path) -> Standing:
     return _standing(read_log(root))
 
 
+def _machine_ancestors(events: Sequence[Mapping[str, Any]], rule_id: str
+                       ) -> list[Mapping[str, Any]]:
+    """Every registered version of ``rule_id`` made by a model, the council or a learner."""
+    return [ev for ev in events if ev["event"] == "registered" and ev["rule_id"] == rule_id
+            and ev["origin"] in vocab.MACHINE_ORIGINS]
+
+
 def _decide(events: Sequence[Mapping[str, Any]], rule: sc.Rule) -> sc.Refusal | None:
     """Would the log let this rule in? Pure: the duplicate, version and cap rules."""
     def no(*reasons: str) -> sc.Refusal:
@@ -293,6 +301,17 @@ def _decide(events: Sequence[Mapping[str, Any]], rule: sc.Rule) -> sc.Refusal | 
     elif rule.data["parent"] != last["hash"]:
         return no(f"parent {rule.data['parent']} is not the hash of {rule.rule_id} version "
                   f"{last['version']} ({last['hash']})")
+    ancestors = _machine_ancestors(events, rule.rule_id)
+    if ancestors and rule.status_wanted != "control":
+        names = ", ".join(f"version {ev['version']} by {ev['origin']}" for ev in ancestors)
+        if rule.data["paper_setting"] is not None:
+            return no(f"{rule.rule_id} has a machine ancestor ({names}): a rule whose lineage a "
+                      "model, the council or a learner touched may not carry a paper_setting; "
+                      "a person writes the rule afresh under a new id")
+        if rule.status_wanted == "candidate" and last is not None \
+                and last["status"] == "observed":
+            return no(f"{rule.rule_id} has a machine ancestor ({names}): it may not move from "
+                      "observed to candidate; a person writes the rule afresh under a new id")
     status = rule.status_wanted
     cap = {"candidate": MAX_CANDIDATES, "observed": MAX_OBSERVED}.get(status)
     if cap is not None:
@@ -330,15 +349,32 @@ def _trial_rows(path: str | Path) -> int:
                               "understated, and a count that is too low is the error to avoid")
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise TrialCountError(f"trial file {target} is unreadable: {exc}") from exc
     if not isinstance(data, dict) or not all(isinstance(v, dict) for v in data.values()):
         raise TrialCountError(f"trial file {target} must be an object of rows")
     return len(data)
 
 
-def _read_count(lay: Layout) -> dict[str, Any]:
+def _counted_in_log(events: Sequence[Mapping[str, Any]]) -> set[str]:
+    return {ev["hash"] for ev in events if ev["event"] == "registered" and ev.get("counted")}
+
+
+def _read_count(lay: Layout, events: Sequence[Mapping[str, Any]] | None = None
+                ) -> dict[str, Any]:
+    """The loop's own count state, checked against the log.
+
+    The log is a second witness: every counted registration it holds must be in the count
+    file. A count file that is missing, or lacks a hash the log counted, was deleted or reset,
+    and a fresh count would claim fewer things were tried than were. Raises
+    :class:`TrialCountError`; a registry with no counted registration has no file to lose."""
+    logged = _counted_in_log(_read_log_file(lay.log) if events is None else events)
     if not lay.count.exists():
+        if logged:
+            raise TrialCountError(
+                f"the count file {lay.count.name} is missing but the log shows {len(logged)} "
+                "counted registration(s): it was deleted, and a fresh count would claim "
+                "fewer things were tried")
         return {"schema": 1, "counted_hashes": [], "ledger_ideas": [], "high_water": 0}
     try:
         state = json.loads(lay.count.read_text(encoding="utf-8"))
@@ -346,11 +382,16 @@ def _read_count(lay: Layout) -> dict[str, Any]:
               and isinstance(state.get("counted_hashes"), list)
               and isinstance(state.get("ledger_ideas"), list)
               and type(state.get("high_water")) is int)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         ok = False
     if not ok:
         raise TrialCountError(f"{lay.count} is unreadable; it will not be rewritten until it is "
                               "repaired, because a fresh count would claim nothing was tried")
+    lost = logged - set(state["counted_hashes"])
+    if lost:
+        raise TrialCountError(
+            f"the count file lacks {len(lost)} rule hash(es) the log shows as counted: it was "
+            "emptied or reset, and a fresh count would claim fewer things were tried")
     return state
 
 
@@ -359,13 +400,16 @@ def trial_count(root: str | Path, trials_json: str | Path,
     """The trial count now. Read only. Raises :class:`TrialCountFell` if it is below a count
     seen before."""
     lay = layout(root)
-    state = _read_count(lay)
+    events = _read_log_file(lay.log)
+    state = _read_count(lay, events)
     rows = _trial_rows(trials_json)
     ideas = {_idea(i) for i in state["ledger_ideas"]} | {_idea(i) for i in ledger_ideas}
     total = rows + len(set(state["counted_hashes"])) + len(ideas)
-    if total < state["high_water"]:
-        raise TrialCountFell(f"the trial count fell from {state['high_water']} to {total}: "
-                             "the bot's trial file lost rows, or the count file was changed")
+    floor = max([state["high_water"], *(ev.get("trial_count_after", 0) for ev in events
+                                          if ev["event"] == "registered")])
+    if total < floor:
+        raise TrialCountFell(f"the trial count fell from {floor} to {total}: the bot's trial "
+                             "file lost rows, or the count file was changed")
     return TrialCount(trials_json_rows=rows, loop_trials=len(set(state["counted_hashes"])),
                       ledger_ideas=len(ideas), total=total, high_water=state["high_water"])
 
@@ -408,13 +452,24 @@ class Registered:
 
 
 def _scan(lay: Layout, events: Sequence[Mapping[str, Any]]
-          ) -> tuple[list[Registered], list[str]]:
-    """Read and re-validate every registered file. ``(rules, orphans)``; raises
-    :class:`RegistryDamaged` on any fault. An orphan is a valid file with no log line."""
+          ) -> tuple[list[Registered], list[str], list[str]]:
+    """Read every registered file. ``(rules, orphans, stale)``.
+
+    **Integrity** is checked against the versions the file itself names and raises
+    :class:`RegistryDamaged`: the name is a registered file's name; the text parses (no repeated
+    key); the rule hash recomputed from the content equals the hash in the name; the digest of
+    the bytes equals the log's. An *orphan* is a file with no log line (a registration that
+    crashed after writing it).
+
+    **Currency** is a different question and not damage: ``validate_rule`` runs on what is left,
+    and a rule that today's code would refuse (a setting removed from the defaults, a range
+    moved, a format version this code does not read) is *stale*. It is listed with the reason,
+    left out of the rules returned, and does not stop a later registration."""
     logged = {(ev["rule_id"], ev["version"], ev["hash"]): ev
               for ev in events if ev["event"] == "registered"}
     found: list[Registered] = []
     orphans: list[str] = []
+    stale: list[str] = []
     seen: set[tuple[str, int, str]] = set()
     files = sorted(lay.registered.iterdir()) if lay.registered.is_dir() else []
     for path in files:
@@ -428,16 +483,16 @@ def _scan(lay: Layout, events: Sequence[Mapping[str, Any]]
             raw = sc.parse_rule_text(data.decode("utf-8"))
         except (sc.RuleFileError, UnicodeDecodeError) as exc:
             raise RegistryDamaged(f"registered/{path.name}: {exc}") from exc
-        checked = sc.validate_rule(raw, registered=True)
-        if isinstance(checked, sc.Refusal):
-            raise RegistryDamaged(f"registered/{path.name} no longer validates: "
-                                  f"{checked.reason}")
         key = (match["id"], int(match["version"]), match["hash"])
-        if (checked.rule_id, checked.version, checked.rule_hash) != key:
+        try:
+            content = (raw.get("rule_id"), raw.get("version"), sc.rule_hash(raw))
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise RegistryDamaged(f"registered/{path.name}: its content cannot be hashed "
+                                  f"({type(exc).__name__}: {exc})") from exc
+        if content != key:
             raise RegistryDamaged(
-                f"registered/{path.name}: its content hashes to {checked.rule_hash}, as "
-                f"{checked.rule_id} version {checked.version}; the name says otherwise "
-                "(the rule hash does not match)")
+                f"registered/{path.name}: its content hashes to {content[2]}, as {content[0]} "
+                f"version {content[1]}; the name says otherwise (the rule hash does not match)")
         seen.add(key)
         event = logged.get(key)
         if event is None:
@@ -447,11 +502,15 @@ def _scan(lay: Layout, events: Sequence[Mapping[str, Any]]
         if digest != event["file_sha256"]:
             raise RegistryDamaged(f"registered/{path.name}: the file's digest differs from "
                                   "the log's: it was changed after registration")
+        checked = sc.validate_rule(raw, registered=True)
+        if isinstance(checked, sc.Refusal):
+            stale.append(f"{path.name}: no longer allowed by current code: {checked.reason}")
+            continue
         found.append(Registered(rule=checked, path=path, file_sha256=digest))
     missing = sorted(f"{k[0]}.v{k[1]}" for k in set(logged) - seen)
     if missing:
         raise RegistryDamaged(f"the log names registered rules whose file is missing: {missing}")
-    return found, orphans
+    return found, orphans, stale
 
 
 def registered_rules(root: str | Path) -> list[Registered]:
@@ -473,6 +532,30 @@ class Registration:
     trial_count: int
 
 
+def _without_provenance(data: Mapping[str, Any]) -> dict[str, Any]:
+    out = dict(data)
+    frozen = out.get("frozen_config")
+    if isinstance(frozen, Mapping):
+        out["frozen_config"] = {k: v for k, v in frozen.items() if k != "provenance"}
+    return out
+
+
+def _is_this_rule(existing: bytes, rule: sc.Rule) -> bool:
+    """Is a file already on disk under this rule's name the same rule, from a crashed attempt?
+
+    The CLI freezes the configuration afresh on every run, so a retry's file differs from the
+    orphan in ``frozen_at`` (and the cache path, if it moved). What must be the same: the rule
+    hash, and every other field of the rule. If it is, the orphan is adopted as it stands, and
+    the log keeps the digest of the orphan's own bytes."""
+    try:
+        raw = sc.parse_rule_text(existing.decode("utf-8"))
+    except (sc.RuleFileError, UnicodeDecodeError):
+        return False
+    found = sc.validate_rule(raw, registered=True)
+    return (isinstance(found, sc.Rule) and found.rule_hash == rule.rule_hash
+            and _without_provenance(found.data) == _without_provenance(rule.data))
+
+
 def registrable(root: str | Path, rule: sc.Rule, *, trials_json: str | Path,
                 ledger_ideas: Iterable[str] = ()) -> sc.Refusal | None:
     """The refusal :func:`register` would give, or None. Reads only: nothing is written."""
@@ -490,8 +573,16 @@ def registrable(root: str | Path, rule: sc.Rule, *, trials_json: str | Path,
 
 
 def register(root: str | Path, rule: sc.Rule, *, trials_json: str | Path,
-             ledger_ideas: Iterable[str] = (), now: dt.datetime) -> Registration | sc.Refusal:
+             ledger_ideas: Iterable[str] = (), now: dt.datetime,
+             operator_confirmed: bool = False) -> Registration | sc.Refusal:
     """Register a validated, frozen rule, or refuse it with the reason (and keep the refusal).
+
+    **An operator's rule needs ``operator_confirmed=True``.** The command line passes it only
+    after it has asked the operator, at a terminal, to type the rule id (plan P22: agents never
+    register his rule). Be plain about what that is: a speed bump for an agent that runs
+    commands, not a lock. Nothing stops code from passing ``True``; the protection is that the
+    only caller that does is the command line's confirmation, and that a refusal is kept in
+    the log, so an attempt leaves a line.
 
     Under one lock: check the registry, decide (duplicate, version, cap), count the trial,
     write the file, write the log line. Raises ``ValueError`` for a rule with no frozen
@@ -517,6 +608,10 @@ def register(root: str | Path, rule: sc.Rule, *, trials_json: str | Path,
         trial_count(root, trials_json, ideas)                     # raises if it fell
         rows = _trial_rows(trials_json)
         refusal = _decide(events, rule)
+        if refusal is None and rule.origin == "operator" and not operator_confirmed:
+            refusal = sc.Refusal(rule.rule_id, (
+                f"{rule.rule_id} is the operator's rule, and only the operator registers it: "
+                "the command line asks him to confirm at a terminal",))
         if refusal is not None:
             _append_event(lay, {"event": "refused", "source": name, "rule_id": rule.rule_id,
                                 "reason": refusal.reason}, now=now)
@@ -529,16 +624,19 @@ def register(root: str | Path, rule: sc.Rule, *, trials_json: str | Path,
         final = lay.registered / name
         recovered = False
         if not _publish_new(lay, final, text):
-            if hashlib.sha256(final.read_bytes()).hexdigest() != digest:
+            existing = final.read_bytes()
+            if not _is_this_rule(existing, rule):
                 return sc.Refusal(rule.rule_id, (
                     f"registered/{name} already exists with different content: nothing was "
                     "registered",))
+            digest = hashlib.sha256(existing).hexdigest()
             recovered = True                        # an orphan from a crashed registration
         after = trial_count(root, trials_json).total
         _append_event(lay, {
             "event": "registered", "rule_id": rule.rule_id, "version": rule.version,
             "hash": rule.rule_hash, "origin": rule.origin, "status": rule.status_wanted,
             "file": name, "file_sha256": digest, "counted": counted,
+            "machine_ancestor": bool(_machine_ancestors(events, rule.rule_id)),
             "trial_count_after": after, "recovered": recovered}, now=now)
     return Registration(rule_id=rule.rule_id, version=rule.version, rule_hash=rule.rule_hash,
                         path=final, counted=counted, trial_count=after)
@@ -559,6 +657,8 @@ class Status:
     max_candidates: int
     max_observed: int
     trial_count: TrialCount | None
+    stale: tuple[str, ...] = ()
+    """Registered rules that today's code no longer allows, each with its reason. Not damage."""
 
 
 def status(root: str | Path, *, trials_json: str | Path,
@@ -569,19 +669,20 @@ def status(root: str | Path, *, trials_json: str | Path,
     problems: list[str] = []
     rules: list[Registered] = []
     orphans: list[str] = []
+    stale: list[str] = []
     st = _standing([])
     try:
         events = _read_log_file(lay.log)
         st = _standing(events)
-        rules, orphans = _scan(lay, events)
+        rules, orphans, stale = _scan(lay, events)
     except RegistryDamaged as exc:
         problems.append(f"registry damaged: {exc}")
     count: TrialCount | None = None
     try:
         count = trial_count(root, trials_json, ledger_ideas)
-    except TrialCountError as exc:
+    except (TrialCountError, RegistryDamaged) as exc:
         problems.append(str(exc))
     return Status(root=lay.root, rules=tuple(rules), orphans=tuple(orphans),
-                  problems=tuple(problems), candidates=st.candidates, observed=st.observed,
-                  controls=st.controls, max_candidates=MAX_CANDIDATES,
-                  max_observed=MAX_OBSERVED, trial_count=count)
+                  problems=tuple(dict.fromkeys(problems)), candidates=st.candidates,
+                  observed=st.observed, controls=st.controls, max_candidates=MAX_CANDIDATES,
+                  max_observed=MAX_OBSERVED, trial_count=count, stale=tuple(stale))

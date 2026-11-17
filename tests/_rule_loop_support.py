@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from tbot.shadow_learning.rules import frozen as fz
+from tbot.shadow_learning.rules import vocabulary as vocab
 
 NOW = dt.datetime(2026, 11, 17, 18, 30, tzinfo=dt.UTC)
 """A fixed, timezone-aware instant for every test that stamps something."""
@@ -19,6 +20,9 @@ NOW = dt.datetime(2026, 11, 17, 18, 30, tzinfo=dt.UTC)
 
 def good_rule(**overrides: Any) -> dict[str, Any]:
     """An authored rule that validates (a ``long_term``-based rule with a stated reason).
+
+    It equals the ``long_term`` strategy except for one entry a day. For the rule that makes
+    paper equal it, add ``paper_setting=one_a_day_setting()``.
 
     A keyword replaces a whole top-level field; use :func:`with_path` for a nested edit.
     """
@@ -35,7 +39,7 @@ def good_rule(**overrides: Any) -> dict[str, Any]:
                          "direction claim.",
         "status_wanted": "candidate",
         "operator_words": None,
-        "paper_setting": {"key": "long_term_max_fires_per_day", "value": 1},
+        "paper_setting": None,
         "entry": {
             "base": "long_term",
             "direction": "base",
@@ -109,3 +113,35 @@ def write_trials(tmp_path: Path, n: int = 3) -> Path:
         f"{i:016x}": {"config": {"i": i}, "first_seen": NOW.isoformat(), "times": 1,
                       "outcome": "evaluated"} for i in range(n)}))
     return path
+
+
+REAL_FORMAT_DEAD_FAMILIES = Path(__file__).parent / "fixtures" / "dead-families-real-format.json"
+"""A verbatim copy of the dead-family file task T0.3 wrote (17 Nov 2026): an object
+``{"format": "dead-families/1", "families": [...]}`` of nine families with no ``match``."""
+
+
+def real_dead_families() -> vocab.DeadFamilies:
+    """The dead-family list loaded from the copy of the real file."""
+    return vocab.load_dead_families(REAL_FORMAT_DEAD_FAMILIES)
+
+
+def write_dead_families(path: Path, ids: list[str] | None = None, **envelope: Any) -> Path:
+    """A dead-family file in the real format holding the real file's families named in ``ids``
+    (all nine when None). Keyword arguments replace envelope keys (``format=...``)."""
+    real = json.loads(REAL_FORMAT_DEAD_FAMILIES.read_text())
+    families = [f for f in real["families"] if ids is None or f["id"] in ids]
+    path.write_text(json.dumps({**real, "families": families, **envelope}))
+    return path
+
+
+def one_a_day_setting() -> dict[str, Any]:
+    """The ``paper_setting`` that makes paper equal :func:`good_rule` (one entry a day)."""
+    return {"key": "long_term_max_fires_per_day", "value": 1}
+
+
+SEED_DIR = Path(__file__).resolve().parents[1] / "rules" / "seed"
+
+
+def seed_rule(name: str) -> dict[str, Any]:
+    """A seed rule file as authored, e.g. ``seed_rule("long_term@base")`` (a valid control)."""
+    return json.loads((SEED_DIR / f"{name}.json").read_text())

@@ -16,7 +16,7 @@ import pytest
 
 from tbot.shadow_learning.rules import schema as sc
 from tbot.shadow_learning.rules import store
-from tests._rule_loop_support import NOW, write_cache, write_trials
+from tests._rule_loop_support import NOW, write_cache, write_dead_families, write_trials
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "rule_loop.py"
 
@@ -41,6 +41,7 @@ def home(tmp_path):
         dead = tmp_path / "dead-families.json"
         env_file = tmp_path / "launchagent-env.json"
     Home.env_file.write_text("{}")
+    write_dead_families(Home.dead)             # the real format; register refuses without it
     return Home
 
 
@@ -54,8 +55,9 @@ def run(home, *argv, isatty=lambda: False, ask=None, extra=()):
 
 
 def write_rule(home, tmp_path, name, **overrides):
-    raw = sc.template(name)
-    raw = {**raw, **overrides}
+    raw = {**sc.template(name),
+           "stated_reason": "Time of day alone is a dead family; this tests it on a reason.",
+           **overrides}
     path = tmp_path / f"{name}.json"
     path.write_text(json.dumps(raw))
     return path
@@ -103,17 +105,38 @@ def test_validate_said_a_good_file_would_register_and_wrote_nothing(home, tmp_pa
 
 
 def test_validate_names_the_notes_it_has(home, tmp_path):
+    home.dead.unlink()
     path = write_rule(home, tmp_path, "my_idea", hypothesis="Calls after the first hour hold.")
     code, out = run(home, "validate", str(path))
     assert code == 0 and "not found" in out, "the missing dead-family list must be said"
 
 
 def test_validate_used_the_dead_family_list_it_was_given(home, tmp_path):
-    home.dead.write_text(json.dumps([{"id": "time_of_day_alone", "why": "no edge",
-                                      "match": {"features_only": ["minute_of_day"]}}]))
-    path = write_rule(home, tmp_path, "my_idea", hypothesis="Calls after the first hour hold.")
+    write_dead_families(home.dead, ["time_of_day_alone"])
+    path = write_rule(home, tmp_path, "my_idea", hypothesis="Calls after the first hour hold.",
+                      stated_reason=None)
     code, out = run(home, "validate", str(path))
     assert code == 1 and "time_of_day_alone" in out and "stated_reason" in out
+
+
+def test_validate_of_the_real_dead_family_file_format_exited_with_an_error(home, tmp_path):
+    """The real file is an object with no matching rules; the first loader exited 2 on it."""
+    path = write_rule(home, tmp_path, "my_idea", hypothesis="Calls after the first hour hold.")
+    code, out = run(home, "validate", str(path))
+    assert code == 0 and "WOULD REGISTER" in out
+    assert "realised_volatility_regime" in out and "passive_limit_orders" in out
+
+
+def test_register_with_no_dead_family_list_registered_the_rule(home, tmp_path):
+    home.dead.unlink()
+    path = write_rule(home, tmp_path, "my_idea", hypothesis="Calls after the first hour hold.")
+    code, out = run(home, "register", str(path))
+    assert code == 1 and "dead-family list is not loaded" in out
+    assert not (home.root / "registered").exists()
+    code, out = run(home, "validate", str(path))
+    assert code == 0 and "register will refuse" in out
+    (event,) = store.read_log(home.root)
+    assert event["event"] == "refused"
 
 
 def test_validate_of_a_file_that_is_not_json_said_why(home, tmp_path):
@@ -209,6 +232,89 @@ def test_a_secret_in_the_launch_agent_environment_reached_the_rule_file(home, tm
     assert '"stop_fraction": 0.3' in text
 
 
+# ---------------------------------------------------------------------------- --env-file
+def test_an_environment_file_froze_its_tbot_values_and_nothing_else(home, tmp_path):
+    env = tmp_path / "fixture.env"
+    env.write_text("# fixture, not the real .env\nTBOT_STOP_FRACTION=0.3\n"
+                   "OPENROUTER_API_KEY=sk-in-the-file\nTBOT_DATA_DIR=/elsewhere\n"
+                   "TBOT_DRY_RUN=false\n")
+    path = write_rule(home, tmp_path, "my_idea", hypothesis="Calls after the first hour hold.")
+    code, out = run(home, "register", str(path), extra=["--env-file", str(env)])
+    assert code == 0, out
+    (registered,) = (home.root / "registered").iterdir()
+    text = registered.read_text()
+    assert '"stop_fraction": 0.3' in text
+    assert "sk-in-the-file" not in text and "/elsewhere" not in text
+
+
+def test_the_process_environment_was_overruled_by_the_environment_file(home, tmp_path):
+    """``load_dotenv`` never overrides a variable that is already set: the process's value wins."""
+    env = tmp_path / "fixture.env"
+    env.write_text("TBOT_STOP_FRACTION=0.3\nTBOT_MAX_DTE=45\n")
+    home.env_file.write_text(json.dumps({"TBOT_STOP_FRACTION": "0.4"}))
+    path = write_rule(home, tmp_path, "my_idea", hypothesis="Calls after the first hour hold.")
+    code, _ = run(home, "register", str(path), extra=["--env-file", str(env)])
+    assert code == 0
+    values = json.loads(next((home.root / "registered").iterdir()).read_text()
+                        )["frozen_config"]["values"]
+    assert values["stop_fraction"] == 0.4 and values["max_dte"] == 45
+
+
+def test_real_money_credentials_in_the_environment_file_froze_a_paper_profile(home, tmp_path):
+    env = tmp_path / "fixture.env"
+    env.write_text("TBOT_STOP_FRACTION=0.3\nHOOD_USERNAME=someone-secret\n")
+    path = write_rule(home, tmp_path, "my_idea", hypothesis="Calls after the first hour hold.")
+    code, out = run(home, "register", str(path), extra=["--env-file", str(env)])
+    assert code == 2 and "robinhood" in out and "someone-secret" not in out
+    assert not home.root.exists()
+
+
+def test_a_missing_environment_file_was_ignored(home, tmp_path):
+    path = write_rule(home, tmp_path, "my_idea", hypothesis="Calls after the first hour hold.")
+    code, out = run(home, "validate", str(path), extra=["--env-file", str(tmp_path / "none.env")])
+    assert code == 2 and "not found" in out
+
+
+def test_the_real_env_file_was_the_default_environment_file():
+    args = rule_loop.build_parser().parse_args(["status"])
+    assert args.env_file is None
+
+
+# ------------------------------------------------------------------ the operator's confirmation
+def test_an_operator_rule_was_registered_by_a_caller_that_did_not_ask_him(home, tmp_path):
+    """The CLI is the only caller that confirms. Through ``intake`` with no confirmation the rule
+    is refused and the attempt is kept in the log."""
+    from tbot.shadow_learning.rules import intake as intake_mod
+    from tbot.shadow_learning.rules import vocabulary as vocab
+    from tbot.shadow_learning.rules.frozen import build_frozen
+    path = write_rule(home, tmp_path, "his_rule", origin="operator",
+                      operator_words="buy puts when it turns down",
+                      hypothesis="A turn down is a put.")
+    frozen = build_frozen({}, home.cache, now=NOW)
+    out = intake_mod.submit_file(path, root=home.root, frozen=frozen,
+                                 dead_families=vocab.load_dead_families(home.dead),
+                                 trials_json=home.trials, now=NOW)
+    assert isinstance(out, sc.Refusal) and "only the operator registers" in out.reason
+    assert not (home.root / "registered").exists()
+    (event,) = store.read_log(home.root)
+    assert event["event"] == "refused" and event["rule_id"] == "his_rule"
+    done = intake_mod.submit_file(path, root=home.root, frozen=frozen,
+                                  dead_families=vocab.load_dead_families(home.dead),
+                                  trials_json=home.trials, now=NOW, operator_confirmed=True)
+    assert isinstance(done, store.Registration)
+
+
+def test_the_command_line_confirmed_a_rule_that_is_not_the_operators(home, tmp_path):
+    path = write_rule(home, tmp_path, "my_idea", hypothesis="Calls after the first hour hold.")
+    code, _ = run(home, "register", str(path), ask=lambda p: pytest.fail("asked"))
+    assert code == 0
+
+
+def test_the_documented_limit_of_the_terminal_question_is_in_the_code():
+    assert "not a lock" in store.register.__doc__ and "speed bump" in store.register.__doc__
+    assert "does not lock" in rule_loop.__doc__
+
+
 def test_a_launch_agent_environment_file_that_is_not_text_values(home, tmp_path):
     home.env_file.write_text(json.dumps({"TBOT_STOP_FRACTION": 0.3}))
     path = write_rule(home, tmp_path, "my_idea", hypothesis="Calls after the first hour hold.")
@@ -243,6 +349,16 @@ def test_status_of_an_empty_root_is_not_an_error_and_creates_nothing(home):
     code, out = run(home, "status")
     assert code == 0 and "no rules registered" in out
     assert not home.root.exists()
+
+
+def test_status_of_a_registry_with_a_rule_current_code_refuses_said_damaged(home, tmp_path,
+                                                                           monkeypatch):
+    from tbot import config as tconfig
+    run(home, "register", str(write_rule(home, tmp_path, "idea_a", hypothesis="First test.")))
+    monkeypatch.delitem(tconfig.DEFAULTS, "long_term_event_flatten_lead_days")
+    code, out = run(home, "status")
+    assert code == 0 and "STALE" in out and "no longer allowed by current code" in out
+    assert "PROBLEM" not in out
 
 
 def test_status_of_a_damaged_registry_said_it_was_fine(home, tmp_path):

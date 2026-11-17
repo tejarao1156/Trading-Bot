@@ -14,9 +14,17 @@ import threading
 
 import pytest
 
+from tbot import config as tconfig
 from tbot.shadow_learning.rules import schema as sc
 from tbot.shadow_learning.rules import store
-from tests._rule_loop_support import NOW, frozen_for_tests, good_rule, with_path, write_trials
+from tests._rule_loop_support import (
+    NOW,
+    frozen_for_tests,
+    good_rule,
+    seed_rule,
+    with_path,
+    write_trials,
+)
 
 
 @pytest.fixture
@@ -174,9 +182,7 @@ def test_a_full_candidate_list_stopped_an_observed_rule(env):
 
 
 def test_a_control_used_up_a_candidate_slot_or_a_trial(env):
-    control = sc.validate_rule(
-        good_rule(rule_id="long_term@base", status_wanted="control", paper_setting=None,
-                  stated_reason=None), frozen=env.frozen)
+    control = sc.validate_rule(seed_rule("long_term@base"), frozen=env.frozen)
     before = store.trial_count(env.root, env.trials)
     done = register(env, control)
     assert isinstance(done, store.Registration) and done.counted is False
@@ -326,22 +332,28 @@ def edit(path, change):
     path.write_text(json.dumps(data, indent=2))
 
 
-def test_a_registered_rule_was_read_back_unchecked(env):
+def test_a_registered_rule_was_read_back_unchecked(env, monkeypatch):
+    """Read back, a rule is validated again. The planted half: a setting the rule's freeze holds
+    is removed from today's defaults, so the file no longer validates; it must not come back as
+    a usable rule (a read that skips ``validate_rule`` returns it)."""
     rule = make(env)
     register(env, rule)
     (back,) = store.registered_rules(env.root)
     assert back.rule.rule_hash == rule.rule_hash and back.rule.data == rule.data
+    monkeypatch.delitem(tconfig.DEFAULTS, "long_term_event_flatten_lead_days")
+    assert store.registered_rules(env.root) == []
+    assert "no longer allowed" in store.status(env.root, trials_json=env.trials).stale[0]
 
 
 @pytest.mark.parametrize("change, word", [
     (lambda d: d["frozen_config"]["values"].update(stop_fraction=0.31), "hash"),
     (lambda d: d["entry"].update(direction="down"), "hash"),
-    (lambda d: d["exit"].update(stop_fraction=0.9), "stop_fraction"),
+    (lambda d: d["exit"].update(stop_fraction=0.9), "hash"),
     (lambda d: d.update(hypothesis="rewritten after the fact"), "digest"),
     (lambda d: d.update(paper_setting={"key": "long_term_max_fires_per_day", "value": 1}),
      "digest"),
     (lambda d: d.update(status_wanted="observed"), "digest"),
-    (lambda d: d.update(price=1.0), "price"),
+    (lambda d: d.update(price=1.0), "digest"),
 ])
 def test_an_edited_registered_rule_was_trusted(env, change, word):
     rule = make(env)

@@ -20,29 +20,38 @@ never becomes a default value.
 **Adding a feature is a code task**: its source, its grid and its test. A new vocabulary
 version counts as a trial (``VOCABULARY_VERSION``).
 
-**Dead families** are read from a JSON file the operator keeps beside the research ledger
-(see :func:`load_dead_families`). A rule that falls in a dead family needs a
-``stated_reason``.
+**Dead families** are named in a JSON file the operator keeps beside the research ledger
+(``dead-families/1``, see :func:`load_dead_families`); the predicate that says whether a rule is
+in one lives HERE, in code, keyed by the family's id (:data:`DEAD_FAMILY_MATCH`), because a rule
+is judged on what its blocks say. A rule in a dead family needs a ``stated_reason``.
 """
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from tbot.shadow_learning.rules import bases
+from tbot.shadow_learning.rules.frozen import FrozenConfig, FrozenConfigError
+
 __all__ = [
-    "BASES", "CONTROL_RULE_IDS", "DIRECTIONS", "FEATURES", "MODEL_ORIGINS", "ORIGINS",
-    "PAPER_SETTING_KEYS", "REFUSED_BASES", "RUNG_KINDS", "SIDES", "STATUSES",
-    "VOCABULARY_VERSION", "DeadFamilies", "Feature", "load_dead_families",
+    "BASES", "CONTROL_RULE_IDS", "DEAD_FAMILIES_FORMAT", "DEAD_FAMILY_MATCH", "DIRECTIONS",
+    "FEATURES", "MACHINE_ORIGINS", "MODEL_ORIGINS", "NOT_EXPRESSIBLE", "ORIGINS", "PAPER_SETTING_KEYS",
+    "REFUSED_BASES", "RUNG_KINDS", "SIDES", "STATUSES", "VOCABULARY_VERSION", "DeadFamilies",
+    "Feature", "load_dead_families",
 ]
 
 VOCABULARY_VERSION = 1
 """The version of these lists. A rule file names the version it was written against."""
 
 ORIGINS = ("operator", "claude", "model", "learner", "council")
+MACHINE_ORIGINS = ("model", "learner", "council")
+"""Origins no person wrote. Such a rule enters as ``observed``, may carry no ``paper_setting``,
+and taints its rule id: no later version of it may carry a ``paper_setting`` or be promoted to
+a candidate (the store checks this against every earlier version)."""
 MODEL_ORIGINS = ("model", "council")
 """A rule made by a model or the council has no instrument block and no risk block, enters
 as ``observed`` and may carry no ``paper_setting``. Code fills the instrument and the risk
@@ -167,53 +176,145 @@ and slope, ADX, momentum regime, implied volatility, delta, move from the open, 
 day, position in the session range, spot against the session VWAP; plus the one position-
 relative reading an exit hold needs."""
 
-PAPER_SETTING_KEYS = ("long_term_min_dte", "long_term_target_dte", "long_term_max_dte",
-                      "long_term_max_fires_per_day")
+PAPER_SETTING_KEYS = ("long_term_min_dte", "long_term_max_dte", "long_term_max_fires_per_day")
 """The only settings a rule's ``paper_setting`` may name (register R3b-B2).
 
-An allow-list of ``long_term`` ENTRY-side keys: the expiry band the picker searches and how
-many entries a day it may make. Never a ``*_mode`` key (a tier switch), never a risk, halt,
-kill, capital or exit key, never a key in ``lab_gates.NEVER_LOOSENED``. A key outside this
-tuple is refused with the reason for its kind, never accepted because it is in range."""
+An allow-list of ``long_term`` ENTRY-side keys, each of which has a field in the rule that says
+the same thing: the smallest and largest expiry the picker may choose (``instrument.dte_min``,
+``instrument.dte_max``) and how many entries a day it may make (``risk.entries_per_day``).
+``long_term_target_dte`` is NOT here: the rule has no target-expiry field, so a rule could not
+be equal to the strategy that setting would make. Never a ``*_mode`` key (a tier switch), never
+a risk, halt, kill, capital or exit key, never a key in ``lab_gates.NEVER_LOOSENED``. A key
+outside this tuple is refused with the reason for its kind, never accepted because it is in
+range. A setting may only TIGHTEN what the freeze says (``schema``), and the rule must equal the
+``long_term`` strategy in every block except the one field the key maps to."""
 
 
 # ----------------------------------------------------------------------- dead families
+DEAD_FAMILIES_FORMAT = "dead-families/1"
+"""The only format of the dead-family file this code reads: an object
+``{"format": "dead-families/1", "families": [{id, description, evidence, dead_until_kind,
+dead_until, variants?}, ...]}`` (written by task T0.3 beside the research ledger)."""
+
+DELTA_IN_THE_MONEY = 0.5
+"""An option whose delta is at least this is at or in the money. The ``longer_dated_itm_...``
+family matches a rule whose SMALLEST allowed delta is this high: every contract it may pick is
+in the money."""
+
+LONGER_CONTRACT_DTE = 14
+"""``opening_drive_on_longer_contracts`` starts at 14 days to expiry (the file's own words:
+"14 to 30 DTE")."""
+
+
+def _used(rule: Mapping[str, Any]) -> list[str]:
+    return [c["feature"] for c in (rule.get("entry") or {}).get("conditions") or []]
+
+
+def _features_any(*names: str) -> Callable[[Mapping[str, Any]], bool]:
+    return lambda rule: any(f in names for f in _used(rule))
+
+
+def _features_only(rule: Mapping[str, Any], *names: str) -> bool:
+    used = _used(rule)
+    return bool(used) and all(f in names for f in used)
+
+
+def _time_of_day_alone(rule: Mapping[str, Any]) -> bool:
+    entry = rule.get("entry") or {}
+    return (entry.get("base") == "clock" and not _used(rule)) \
+        or _features_only(rule, "minute_of_day")
+
+
+def _opening_drive_on_longer_contracts(rule: Mapping[str, Any]) -> bool:
+    dte = (rule.get("instrument") or {}).get("dte_min")
+    return (rule.get("entry") or {}).get("base") == "opening_drive" and dte is not None \
+        and dte >= LONGER_CONTRACT_DTE
+
+
+def _delta_min_at_least(rule: Mapping[str, Any], floor: float) -> bool:
+    delta = (rule.get("instrument") or {}).get("delta_min")
+    return delta is not None and delta >= floor
+
+
+def _in_the_money_legs(rule: Mapping[str, Any]) -> bool:
+    return _delta_min_at_least(rule, DELTA_IN_THE_MONEY)
+
+
+def _exit_tuning_on_current_entries(rule: Mapping[str, Any]) -> bool:
+    """The rule enters on one of the bot's own entries and its exit block is not that
+    strategy's own. A base whose exit cannot be derived (the ``signal_desk`` signals, or a
+    freeze missing a key) counts as tuned: unknown is not "the same"."""
+    base = (rule.get("entry") or {}).get("base")
+    if base not in bases.LIVE_BASES or not isinstance(rule.get("exit"), Mapping):
+        return False
+    frozen = rule.get("frozen_config")
+    try:
+        config = bases.config_for(FrozenConfig.from_record(frozen) if frozen else None)
+    except FrozenConfigError:
+        config = bases.config_for(None)
+    derived = bases.base_blocks(base, config)
+    return derived is None or rule["exit"] != derived["exit"]
+
+
+DEAD_FAMILY_MATCH: Mapping[str, Callable[[Mapping[str, Any]], bool]] = MappingProxyType({
+    "direction_filters_on_tape": _features_any(
+        "move_from_open_pct", "vwap_gap_pct", "session_range_pos"),
+    "macd_rsi_threshold_forms": _features_any("rsi5", "macd_hist5", "macd_hist_slope5"),
+    "price_bar_regime_classifiers": _features_any("adx5", "momentum_regime"),
+    "time_of_day_alone": _time_of_day_alone,
+    "longer_dated_itm_vertical_structures": _in_the_money_legs,
+    "opening_drive_on_longer_contracts": _opening_drive_on_longer_contracts,
+    "exit_tuning_on_current_entries": _exit_tuning_on_current_entries,
+})
+"""The predicate for each dead family the rule format can express, keyed by the family's id in
+the dead-family file. The predicates live in code, not in the file, because a rule is judged on
+what its blocks say. A predicate takes a normalised rule and answers True when the rule is in
+the family.
+
+``longer_dated_itm_vertical_structures`` is matched only through its in-the-money leg: the format
+has no vertical or straddle, and a longer-dated contract alone is how the live ``long_term``
+strategy is written, so it is not treated as dead by itself."""
+
+NOT_EXPRESSIBLE: Mapping[str, str] = MappingProxyType({
+    "realised_volatility_regime": ("vocabulary 1 has no realised-volatility feature, so no rule "
+                                   "can be written in this family"),
+    "passive_limit_orders": ("the rule format has no order-type field: every entry crosses the "
+                             "spread, so no rule can be written in this family"),
+})
+"""Dead families that vocabulary 1 cannot write down. They are named in the notes of every
+load, and they refuse nothing because no rule can be in them."""
+
+
 @dataclass(frozen=True)
 class DeadFamilies:
-    """The families the research ledger calls dead, and what was loaded.
+    """The dead families, as the file names them, and what was loaded.
 
-    ``loaded`` is False when the file was missing: the list is then EMPTY and ``notes`` says
-    so. Unknown is not zero -- a missing list is never read as "nothing is dead" without
-    saying it.
+    ``families`` holds the file's families that code can apply (each has an entry in
+    :data:`DEAD_FAMILY_MATCH`); ``not_expressible`` names the ones vocabulary 1 cannot write.
+    ``loaded`` is False when no file was read: the list is then EMPTY and ``notes`` says so.
+    Unknown is not zero: a missing list is never read as "nothing is dead" without saying it,
+    and ``register`` refuses while it is not loaded.
     """
 
     families: tuple[Mapping[str, Any], ...] = ()
     loaded: bool = False
     notes: tuple[str, ...] = ()
     path: str | None = None
-    unmatchable: tuple[str, ...] = field(default=())
+    not_expressible: tuple[str, ...] = field(default=())
 
     def matching(self, rule: Mapping[str, Any]) -> list[str]:
         """The ids of every dead family the (normalised) rule falls in."""
-        return [str(f["id"]) for f in self.families if _matches(f["match"], rule)]
-
-
-MATCH_KEYS = ("bases", "features_any", "features_only", "no_conditions", "dte_min_at_least")
+        return [str(f["id"]) for f in self.families if DEAD_FAMILY_MATCH[str(f["id"])](rule)]
 
 
 def load_dead_families(path: str | Path | None) -> DeadFamilies:
-    """Read the dead-family list from ``path`` (a JSON list); say so when it is missing.
+    """Read the dead-family file at ``path``. A missing file is an empty list that says so.
 
-    Each item is an object with an ``id``, a ``why`` and a ``match`` object, or a bare string
-    (a name only). ``match`` holds any of: ``bases`` (the entry base is one of these),
-    ``features_any`` (a condition reads one of these features), ``features_only`` (there is at
-    least one condition and every condition reads one of these), ``no_conditions`` (true: the
-    rule has none), ``dte_min_at_least`` (the instrument's smallest expiry is this many days
-    or more). All keys given must hold. An item with no ``match`` cannot be applied by code:
-    it is listed in ``unmatchable`` and in ``notes``, and it refuses nothing.
-
-    A missing or unreadable file is an empty list with a note. A malformed file is an error,
-    not an empty list.
+    The file is the envelope described at :data:`DEAD_FAMILIES_FORMAT`. A malformed file
+    raises ``ValueError``, and so does a file of another format (a bare list included), a
+    repeated id, and an id that code has no entry for: a family that code cannot judge must
+    never quietly refuse nothing. An id in :data:`NOT_EXPRESSIBLE` is accepted and named in
+    the notes.
     """
     if path is None:
         return DeadFamilies(notes=("no dead-family list was given: treated as empty",))
@@ -224,50 +325,38 @@ def load_dead_families(path: str | Path | None) -> DeadFamilies:
                    "refused as a dead family",), path=str(target))
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise ValueError(f"dead-family list {target} is unreadable: {exc}") from exc
-    if not isinstance(raw, list):
-        raise ValueError(f"dead-family list {target} must be a JSON list, found "
-                         f"{type(raw).__name__}")
+    if not isinstance(raw, dict) or raw.get("format") != DEAD_FAMILIES_FORMAT:
+        found = raw.get("format") if isinstance(raw, dict) else type(raw).__name__
+        raise ValueError(f"dead-family list {target} has format {found!r}; this code reads "
+                         f"only {DEAD_FAMILIES_FORMAT!r}")
+    items = raw.get("families")
+    if not isinstance(items, list):
+        raise ValueError(f"dead-family list {target} needs a 'families' list")
     families: list[Mapping[str, Any]] = []
-    unmatchable: list[str] = []
-    for i, item in enumerate(raw):
-        if isinstance(item, str):
-            unmatchable.append(item)
-            continue
-        if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"]:
-            raise ValueError(f"dead-family list {target}: item {i} needs a string 'id'")
-        match = item.get("match")
-        if match is None:
-            unmatchable.append(item["id"])
-            continue
-        if not isinstance(match, dict) or not match or set(match) - set(MATCH_KEYS):
-            raise ValueError(f"dead-family list {target}: item {item['id']!r} has a 'match' "
-                             f"that is empty or uses a key outside {list(MATCH_KEYS)}")
-        families.append({"id": item["id"], "why": str(item.get("why", "")), "match": match})
-    notes = tuple(f"dead family {name!r} has no 'match': code cannot apply it, so it "
-                  "refuses nothing" for name in unmatchable)
+    unwritable: list[str] = []
+    seen: set[str] = set()
+    for i, item in enumerate(items):
+        name = item.get("id") if isinstance(item, dict) else None
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"dead-family list {target}: family {i} needs a string 'id'")
+        if name in seen:
+            raise ValueError(f"dead-family list {target}: family {name!r} appears twice")
+        seen.add(name)
+        if name in NOT_EXPRESSIBLE:
+            unwritable.append(name)
+        elif name in DEAD_FAMILY_MATCH:
+            families.append({key: item[key] for key in
+                             ("id", "description", "dead_until_kind", "dead_until")
+                             if key in item})
+        else:
+            raise ValueError(
+                f"dead-family list {target} names {name!r}, which this code has no entry for: "
+                "add it to vocabulary.DEAD_FAMILY_MATCH (a predicate) or NOT_EXPRESSIBLE "
+                "(with the reason); a family code cannot judge must not refuse nothing "
+                "without being asked to")
+    notes = tuple(f"dead family {name!r} cannot be applied: {NOT_EXPRESSIBLE[name]}"
+                  for name in unwritable)
     return DeadFamilies(families=tuple(families), loaded=True, notes=notes, path=str(target),
-                        unmatchable=tuple(unmatchable))
-
-
-def _matches(match: Mapping[str, Any], rule: Mapping[str, Any]) -> bool:
-    entry = rule.get("entry") or {}
-    used = [c["feature"] for c in entry.get("conditions") or []]
-    instrument = rule.get("instrument") or {}
-    for key, want in match.items():
-        if key == "bases":
-            ok = entry.get("base") in want
-        elif key == "features_any":
-            ok = any(f in want for f in used)
-        elif key == "features_only":
-            ok = bool(used) and all(f in want for f in used)
-        elif key == "no_conditions":
-            ok = (not used) == bool(want)
-        elif key == "dte_min_at_least":
-            ok = instrument.get("dte_min") is not None and instrument["dte_min"] >= want
-        else:                                    # unreachable: load_dead_families checks keys
-            return False
-        if not ok:
-            return False
-    return True
+                        not_expressible=tuple(unwritable))

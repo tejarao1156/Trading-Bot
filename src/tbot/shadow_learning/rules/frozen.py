@@ -50,13 +50,21 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from tbot.config import DEFAULTS, ENV_OVERRIDES, enforce_profile, env_set_keys, load_config
+from tbot.config import (
+    DEFAULTS,
+    ENV_OVERRIDES,
+    enforce_profile,
+    env_set_keys,
+    load_config,
+    real_money_venues,
+)
 from tbot.storage.config_table import NEVER_SHARED, _check_relations, validate_overlay
 
 __all__ = [
     "DECLARED_CONSTANTS", "FROZEN_SCHEMA", "REPLAY_HOST_VALUES", "VENUE_IS_REMOTE",
     "FrozenConfig", "FrozenConfigError", "MissingConfigKey", "ResolvedConfig",
-    "build_frozen", "read_settings_cache", "resolve_config", "tbot_environment",
+    "build_frozen", "parse_env_file", "read_settings_cache", "resolve_config",
+    "tbot_environment",
 ]
 
 FROZEN_SCHEMA = 1
@@ -115,8 +123,15 @@ def _check_values(values: Mapping[str, Any]) -> None:
         if not _same_kind(value, DEFAULTS[key]):
             raise FrozenConfigError(
                 f"{key}: expected {type(DEFAULTS[key]).__name__}, got {type(value).__name__}")
-        if isinstance(value, float) and not math.isfinite(value):
-            raise FrozenConfigError(f"{key}: {value!r} is not finite, so it cannot be hashed")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            try:
+                finite = math.isfinite(value)
+            except OverflowError:
+                finite = False
+            if not finite:
+                raise FrozenConfigError(
+                    f"{key}: the number is not finite (or too large for a float), so it "
+                    "cannot be hashed")
 
 
 class FrozenConfig(Mapping):
@@ -260,6 +275,35 @@ def resolve_config(env: Mapping[str, str], rows: Mapping[str, Any]) -> ResolvedC
         key_sources=dict(sorted(key_sources.items())))
 
 
+def parse_env_file(path: str | Path) -> dict[str, str]:
+    """The ``NAME=value`` lines of an environment file, read as ``storage.postgres.load_dotenv``
+    reads them (blank lines and ``#`` lines skipped, one ``=`` splits, the value stripped of
+    quotes) but into a dict: nothing is put in ``os.environ``. Every name is returned, so the
+    caller can see credentials and refuse; :func:`tbot_environment` keeps only what a freeze may
+    hold. The caller decides precedence: ``load_dotenv`` never overrides a variable that is
+    already set, so the process's own values win over this file's.
+
+    Never called on a file nobody named: there is no default path, and this module does not
+    look for a ``.env``."""
+    target = Path(path)
+    if not target.exists():
+        raise FrozenConfigError(f"environment file {target} not found")
+    try:
+        text = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise FrozenConfigError(f"environment file {target} is unreadable: {exc}") from exc
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key, value = key.strip(), value.strip().strip('"').strip("'")
+        if key and key not in out:
+            out[key] = value
+    return out
+
+
 def read_settings_cache(path: str | Path) -> tuple[dict[str, Any], str]:
     """The cached settings rows and the SHA-256 of the file. Refuses a missing, unreadable or
     wrongly shaped file: freezing without the rows would freeze the wrong configuration and
@@ -272,7 +316,7 @@ def read_settings_cache(path: str | Path) -> tuple[dict[str, Any], str]:
     try:
         data = target.read_bytes()
         rows = json.loads(data.decode("utf-8"))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise FrozenConfigError(f"settings cache {target} is unreadable: {exc}") from exc
     if not isinstance(rows, dict):
         raise FrozenConfigError(
@@ -283,7 +327,8 @@ def read_settings_cache(path: str | Path) -> tuple[dict[str, Any], str]:
 def build_frozen(env: Mapping[str, str], cache_path: str | Path, *, now: dt.datetime,
                  require_paper: bool = True) -> FrozenConfig:
     """Freeze the configuration: ``env`` (the bot's ``TBOT_*`` values; anything else is
-    ignored), the settings cache at ``cache_path``, the chain above.
+    ignored, except that real-money credential NAMES refuse the freeze), the settings cache at
+    ``cache_path``, the chain above.
 
     Refuses a profile other than ``paper`` unless told otherwise: the loop is a paper-account
     tool, and a prod freeze would carry prod's ceilings into every replay. ``now`` must be
@@ -291,6 +336,12 @@ def build_frozen(env: Mapping[str, str], cache_path: str | Path, *, now: dt.date
     """
     if now.tzinfo is None:
         raise ValueError("now must be timezone-aware")
+    venues = real_money_venues(env)
+    if venues:
+        raise FrozenConfigError(
+            f"credentials for {', '.join(venues)} are present in the environment: the bot would "
+            "run as prod, and the rule loop freezes the paper account's configuration only "
+            "(only the names were looked at; no value was read into the freeze)")
     environment = tbot_environment(env)
     rows, digest = read_settings_cache(cache_path)
     resolved = resolve_config(environment, rows)

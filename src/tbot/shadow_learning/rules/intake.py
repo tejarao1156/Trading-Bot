@@ -91,11 +91,28 @@ def check_file(path: str | Path, *, root: str | Path, frozen: FrozenConfig,
 
 def submit_file(path: str | Path, *, root: str | Path, frozen: FrozenConfig,
                 dead_families: vocab.DeadFamilies, trials_json: str | Path,
-                now: dt.datetime, ledger_ideas: Iterable[str] = ()
-                ) -> store.Registration | sc.Refusal:
+                now: dt.datetime, ledger_ideas: Iterable[str] = (),
+                operator_confirmed: bool = False) -> store.Registration | sc.Refusal:
     """Read, validate, freeze and register a file. A refusal is logged with its reason.
-    The source file is left where it is."""
+    The source file is left where it is.
+
+    **Registration needs the dead-family list.** If it was not loaded (missing file, no path)
+    the file is refused: a rule judged without it could be in a dead family and nothing would
+    say so. ``check_file`` only notes it, so ``validate`` can still be run before the list
+    exists.
+    """
     target = Path(path)
+    if not dead_families.loaded:
+        refusal = sc.Refusal(None, (
+            "the dead-family list is not loaded, so a rule cannot be judged against the "
+            "families the ledger found dead; nothing was registered. "
+            + ("; ".join(dead_families.notes) or "no list was given"),))
+        raw = read_rule_file(target)
+        rule_id = raw.get("rule_id") if isinstance(raw, dict) else None
+        store.log_refusal(root, source=target.name,
+                          rule_id=rule_id if isinstance(rule_id, str) else None,
+                          reason=refusal.reason, now=now)
+        return refusal
     rule, refusal = _validate(target, frozen, dead_families)
     if rule is None:
         raw = read_rule_file(target)
@@ -105,4 +122,4 @@ def submit_file(path: str | Path, *, root: str | Path, frozen: FrozenConfig,
                           reason=refusal.reason, now=now)
         return refusal
     return store.register(root, rule, trials_json=trials_json, ledger_ideas=ledger_ideas,
-                          now=now)
+                          now=now, operator_confirmed=operator_confirmed)
