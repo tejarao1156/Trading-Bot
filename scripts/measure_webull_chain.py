@@ -65,7 +65,9 @@ cap, the 60-a-window limit) run once per batch, in batch order, before the batch
 leaves; every request is counted in the SAME shared request ledger the bot
 reads (``~/.trading-bot/webull-rate``), so each one is a request the bot cannot
 make; and a spent window stops the loop. **Run it only when the paper book is
-flat** (plan R3): at N above 1 the burst is real traffic on the bot's key. What
+flat** (plan R3): at N above 1 the burst is real traffic on the bot's key, inside the
+bot's own request limit. ``main`` refuses N above 1 unless ``--confirm-flat-book`` is
+given. What
 is NOT verified: whether the credentialed reader and the vendor SDK are safe to
 call from several threads. The reader's breaker counters carry no lock. This
 script serialises the reader's first request so its lazy client build runs once;
@@ -317,7 +319,10 @@ class _ConcurrentChainBuilder(WebullChainBuilder):
     are two calls on the limiter, and the limiter has no lock. They run together
     under ``_ledger_lock``, so two threads cannot both see room for the last
     request. The test ``test_two_threads_checked_the_window_before_either_recorded``
-    holds this.
+    holds this. The lock is for callers that SHARE one builder across threads.
+    ``run`` has one dispatcher thread per builder, and the worker threads only call
+    the reader, so in a measured run the lock is never contended; it is there so the
+    count stays right if a second thread ever asks this builder.
 
     With ``concurrency=1`` it hands straight to the bot's own ``_ask``.
     ``run`` does not use this class at 1 at all; the bot's own class runs.
@@ -327,11 +332,15 @@ class _ConcurrentChainBuilder(WebullChainBuilder):
     """
 
     def __init__(self, reader, data_dir, *, concurrency: int, **kwargs) -> None:
-        if not 1 <= int(concurrency) <= MAX_CONCURRENCY:
+        # An int, and not a bool: ``int(2.5)`` is 2 and ``int(True)`` is 1, so a value that is
+        # not a whole number would run a different experiment from the one asked for.
+        if (not isinstance(concurrency, int) or isinstance(concurrency, bool)
+                or not 1 <= concurrency <= MAX_CONCURRENCY):
             raise ValueError(
-                f"concurrency must be 1 to {MAX_CONCURRENCY}, not {concurrency!r}")
+                f"concurrency must be a whole number from 1 to {MAX_CONCURRENCY}, "
+                f"not {concurrency!r}")
         super().__init__(reader, data_dir, **kwargs)
-        self._concurrency = int(concurrency)
+        self._concurrency = concurrency
         self._ledger_lock = threading.Lock()
 
     def _ask(
@@ -824,9 +833,18 @@ def main() -> int:
                     help="option-snapshot requests kept in flight together (default 1 = "
                          "the bot's own serial loop, unchanged). Above 1 it sends real "
                          "burst traffic on the bot's key and counts every request in the "
-                         f"bot's shared request ledger; 1 to {MAX_CONCURRENCY}. Run it "
-                         "only with a flat paper book.")
+                         f"bot's shared request ledger; 1 to {MAX_CONCURRENCY}. Above 1 "
+                         "it needs --confirm-flat-book.")
+    ap.add_argument("--confirm-flat-book", action="store_true",
+                    help="say that no position is open at the venue or in the paper ledger. "
+                         "Required with --concurrency above 1.")
     args = ap.parse_args()
+    if args.concurrency > 1 and not args.confirm_flat_book:
+        ap.error(
+            f"--concurrency {args.concurrency} shares the live bot's request limit (60 option "
+            "requests in any 60 s, counted on one key) and sends them in bursts. Run it only "
+            "when no position is open, at the venue and in the paper ledger. Pass "
+            "--confirm-flat-book to say that it is true.")
 
     logging.basicConfig(level=logging.WARNING)
     _load_env(ENV_FILE)
