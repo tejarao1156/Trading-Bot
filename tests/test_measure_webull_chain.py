@@ -572,7 +572,7 @@ def test_the_default_data_dir_wrote_into_the_bots_own_data_directory(
     should point anywhere durable."""
     captured: dict[str, pathlib.Path] = {}
 
-    def _fake_run(cycles, interval_s, data_dir):
+    def _fake_run(cycles, interval_s, data_dir, *, concurrency=1):
         captured["data_dir"] = pathlib.Path(data_dir)
         assert captured["data_dir"].is_dir(), (
             "the temp data_dir must already exist when run() is called")
@@ -604,7 +604,7 @@ def test_an_explicit_data_dir_was_still_honoured_and_not_deleted(
     chosen.mkdir()
     captured: dict[str, pathlib.Path] = {}
 
-    def _fake_run(cycles, interval_s, data_dir):
+    def _fake_run(cycles, interval_s, data_dir, *, concurrency=1):
         captured["data_dir"] = pathlib.Path(data_dir)
         return {"measured": False, "reason": "test stub"}
 
