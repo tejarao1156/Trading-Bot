@@ -1376,6 +1376,12 @@ class Shadow:
                 entries.append(existing)          # unchanged since it was last reviewed
                 continue
             entries.append(self._review_one(primary_panel, backup_panel, row, now, day))
+        if scope is not None:
+            # G11 (17 Nov 2026): a named pass reviewed one strategy only. It replaces that
+            # strategy's entries and keeps every other strategy's as they were; writing
+            # `entries` alone erased them until the next normal run. `prior` is None for a
+            # missing or unreadable board, which is a fresh board.
+            entries = param_council_board.merge_scoped_entries(prior, entries, scope=scope)
         param_council_board.write_board(board_path, entries, now=now)
 
     def _review_one(self, primary_panel: list[ModelSpec], backup_panel: list[ModelSpec],
