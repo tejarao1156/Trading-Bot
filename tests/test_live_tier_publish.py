@@ -18,7 +18,6 @@ import threading
 import types
 
 import httpx
-import pytest
 import respx
 
 from tbot.app import LIVE_TIERS_MIN_INTERVAL_S, Application, build
