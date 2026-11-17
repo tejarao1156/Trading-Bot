@@ -664,6 +664,8 @@ def iter_book_snapshots(root: str | Path, *,
                         start: dt.date | None = None,
                         end: dt.date | None = None,
                         skipped: list[tuple[dt.date, Path]] | None = None,
+                        recorded_by: dt.datetime | None = None,
+                        frozen_counts: dict[str, int] | None = None,
                         ) -> Iterator[BookSnapshot]:
     """Stream the recorded book, one snapshot at a time, in **capture** order.
 
@@ -704,8 +706,19 @@ def iter_book_snapshots(root: str | Path, *,
     file that could not be read. A skipped file used to be a log line and
     nothing else, so a study run on part of the book printed exactly what one
     run on all of it prints. :func:`build_study` passes one and reports it.
+
+    ``recorded_by`` (LEARNING-LOOP T3.1, the frozen input) drops every row the
+    recorder wrote AFTER that instant, by the row's own ``recorded_at``. A re-run
+    on the same cutoff then reads the same rows however many rows were appended
+    later. A row with no ``recorded_at`` cannot be shown to be early enough; it
+    is kept (the older files carry none) and counted, never silently trusted.
+    ``frozen_counts``, when given, receives ``rows_after_cutoff`` and
+    ``rows_without_recorded_at``. With ``recorded_by`` left ``None`` nothing
+    changes.
     """
     root = Path(root)
+    if recorded_by is not None and recorded_by.tzinfo is None:
+        raise ValueError("recorded_by must be timezone-aware")
     wanted = list(symbols) if symbols else None
     filters = [("occ_symbol", "in", wanted)] if wanted else None
     for day in book_dates_on_disk(root):
@@ -736,6 +749,16 @@ def iter_book_snapshots(root: str | Path, *,
                 key = (row["snapshot_key"], row["occ_symbol"])
                 previous = rows.get(key)
                 at = row["recorded_at"]
+                if recorded_by is not None:
+                    if at is None:
+                        if frozen_counts is not None:
+                            frozen_counts["rows_without_recorded_at"] = (
+                                frozen_counts.get("rows_without_recorded_at", 0) + 1)
+                    elif at > recorded_by:
+                        if frozen_counts is not None:
+                            frozen_counts["rows_after_cutoff"] = (
+                                frozen_counts.get("rows_after_cutoff", 0) + 1)
+                        continue
                 if previous is None or _newer(at, previous[0]):
                     rows[key] = (at, row)
         yield from _snapshots_from(rows.values(), day)

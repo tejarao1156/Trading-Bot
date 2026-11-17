@@ -115,7 +115,7 @@ def book_snapshot(at: dt.datetime, quotes: Iterable[BookQuote], *,
 
 
 # ------------------------------------------------------------------ parquet option book
-def _row(q: BookQuote, *, recorded_at: dt.datetime | None = None) -> dict:
+def _row(q: BookQuote, *, recorded_at: dt.datetime | str | None = "ingest") -> dict:
     ingest = q.ingest_ts or q.taken_at
     return {
         "snapshot_key": q.snapshot_key, "occ_symbol": q.occ_symbol, "root": "TSLA",
@@ -133,12 +133,13 @@ def _row(q: BookQuote, *, recorded_at: dt.datetime | None = None) -> dict:
         "assumed_delay_s": q.assumed_delay_s, "publisher_stamped": q.publisher_stamped,
         "greeks_source": q.greeks_source, "greeks_solved_at": None, "solved_rate": None,
         "solved_rate_source": None, "quoted_at": q.quoted_at, "quote_age_s": q.quote_age_s,
-        "field_sources": q.field_sources, "recorded_at": recorded_at or ingest,
+        "field_sources": q.field_sources,
+        "recorded_at": ingest if recorded_at == "ingest" else recorded_at,
     }
 
 
 def write_option_book(root: Path, quotes: Iterable[BookQuote], *, name: str = "book-0001-aaaa",
-                      recorded_at: dt.datetime | None = None) -> list[Path]:
+                      recorded_at: dt.datetime | str | None = "ingest") -> list[Path]:
     """Write ``quotes`` as parquet under ``root/option_book/date=<Eastern date>/``."""
     by_day: dict[dt.date, list[dict]] = {}
     for q in quotes:
