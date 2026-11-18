@@ -303,6 +303,19 @@ def test_a_studied_list_with_a_bad_line_was_read_as_empty(tmp_path):
         prereg_frame.read_studied(tmp_path / "missing.txt")
 
 
+def test_a_bought_list_session_was_held_out_of_the_next_draw(tmp_path, monkeypatch):
+    """The sessions of the registered lists are on disk once bought: they are not held out of a
+    second look, or the lists would change under it."""
+    folder = tmp_path / "cache"
+    write_tape(folder, "8" * 32, [r for d, c in steady().items() for r in day_rows(d, c)])
+    mine, other = dt.date(2024, 3, 12), dt.date(2024, 3, 13)
+    monkeypatch.setattr(prereg_frame, "held_sessions", lambda cache, data: {
+        mine: prereg_frame.HELD_QUOTES, other: prereg_frame.HELD_QUOTES})
+    frame, _ = prereg_frame.load_frame(folder, tmp_path / "data", None, registered={mine})
+    by_day = {s.session: s for s in frame}
+    assert by_day[mine].exclusion is None and by_day[other].exclusion == prereg_frame.HELD_QUOTES
+
+
 def test_the_loaded_window_was_not_april_2023_to_august_2026(tmp_path):
     """The loader returns the whole window, April 2023 to August 2026, one entry per session."""
     day = dt.date(2024, 3, 12)

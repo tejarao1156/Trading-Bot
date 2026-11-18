@@ -30,7 +30,7 @@ import hashlib
 import itertools
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -240,11 +240,18 @@ def read_studied(path: str | Path | None) -> dict[dt.date, str]:
     return out
 
 
-def load_frame(cache_dir: str | Path, data_dir: str | Path, studied_path: str | Path | None
+def load_frame(cache_dir: str | Path, data_dir: str | Path, studied_path: str | Path | None, *,
+               registered: Collection[dt.date] = ()
                ) -> tuple[list[prereg.FrameSession], dict[str, Any]]:
-    """The whole window (April 2023 - August 2026) as frame sessions, and a record of what was read."""
+    """The whole window (April 2023 - August 2026) as frame sessions, and a record of what was read.
+
+    ``registered`` are the sessions already on the registered lists (and their reserves). Once a list
+    is bought its sessions are on disk and look held; they are not held out of the draw, or a second
+    look at the same frame would draw other lists and no longer reproduce the record."""
     tape = read_tape_closes(cache_dir, first=prereg.FRAME_FIRST, last=prereg.FRAME_LAST)
-    skip = exclusions(held_sessions(cache_dir, data_dir), read_studied(studied_path))
+    held = {day: why for day, why in held_sessions(cache_dir, data_dir).items()
+            if day not in registered}
+    skip = exclusions(held, read_studied(studied_path))
     frame = build_frame(tape, first=prereg.FRAME_FIRST, last=prereg.FRAME_LAST, exclusions=skip)
     source = {"tape_files": list(tape.source), "closes_read": len(tape.closes),
               "studied_list": None if studied_path is None else Path(studied_path).name}

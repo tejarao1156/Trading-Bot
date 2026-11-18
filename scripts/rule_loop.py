@@ -632,7 +632,17 @@ def _preregister(out: TextIO, args: argparse.Namespace, now: dt.datetime) -> int
         _say(out, f"REFUSED: the rules registry is damaged: {exc}")
         return 1
     try:
-        frame, source = prereg_frame.load_frame(args.tape_cache, args.data_dir, args.studied)
+        earlier = prereg_store.read_registrations(read_root)
+        first = prereg_store.first_purchase(read_root)
+    except prereg_store.PreregistrationDamaged as exc:
+        _say(out, f"REFUSED: the pre-registration record is damaged: {exc}")
+        return 1
+    registered = (frozenset().union(*(prereg.list_members(earlier[-1].content, name,
+                                                          include_reserve=True)
+                                      for name in ("A", "B", "C"))) if earlier else frozenset())
+    try:
+        frame, source = prereg_frame.load_frame(args.tape_cache, args.data_dir, args.studied,
+                                                registered=registered)
     except prereg_frame.FrameError as exc:
         _say(out, f"error: {exc}")
         return 2
@@ -646,8 +656,6 @@ def _preregister(out: TextIO, args: argparse.Namespace, now: dt.datetime) -> int
          f"tests     sha256 {prereg.tests_sha256(content)}")
     _show_registration(out, content)
     try:
-        earlier = prereg_store.read_registrations(read_root)
-        first = prereg_store.first_purchase(read_root)
         plan = prereg_store.plan(read_root, content)
     except prereg_store.PreregistrationDamaged as exc:
         _say(out, f"REFUSED: the pre-registration record is damaged: {exc}")

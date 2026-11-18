@@ -45,12 +45,17 @@ SOURCE = {"tape_files": [{"name": "t.bin", "bytes": 1, "sha256": "0" * 64,
                           "last": "2024-09-16T23:59:00+00:00"}], "closes_read": 1500}
 
 
+seen_registered: list = []
+
+
 @pytest.fixture(autouse=True)
 def synthetic_frame(monkeypatch):
     calls = []
+    seen_registered.clear()
 
-    def fake(cache_dir, data_dir, studied_path):
+    def fake(cache_dir, data_dir, studied_path, registered=frozenset()):
         calls.append((str(cache_dir), str(data_dir), studied_path))
+        seen_registered.append(frozenset(registered))
         return FRAME, SOURCE
 
     monkeypatch.setattr(prereg_frame, "load_frame", fake)
@@ -183,6 +188,20 @@ def test_a_frame_that_could_not_be_read_was_drawn_as_empty(home, monkeypatch):
 def test_a_draw_that_could_not_be_made_was_drawn_anyway(home, monkeypatch):
     code, out = run(home, "preregister", "--list-size", "5000")
     assert code == 1 and "REFUSED" in out and "holds only" in out
+
+
+def test_a_bought_list_was_held_out_of_the_next_draw(home):
+    """After a list is bought its sessions are on disk and look held. The command hands the loader
+    the registered lists, so a second look at the frame reproduces the record."""
+    run(home, "preregister", "--list-size", "8")
+    assert seen_registered[-1] == frozenset()
+    run(home, "preregister", "--write", "--root", str(home.loop), "--list-size", "8")
+    run(home, "preregister", "--root", str(home.loop), "--list-size", "8")
+    content = prereg.build_content(FRAME, [], list_size=8, source=SOURCE)
+    expected = set()
+    for name in ("A", "B", "C"):
+        expected |= prereg.list_members(content, name, include_reserve=True)
+    assert seen_registered[-1] == frozenset(expected) and len(expected) > 60
 
 
 def test_the_options_reached_the_loader(home, synthetic_frame):

@@ -424,10 +424,14 @@ def _check(regs: Sequence[Registration], paths: _Paths, *, at: dt.datetime, list
     return registration
 
 
-def _check_arguments(at: dt.datetime, purpose: str, list_name: str | None) -> None:
+def _check_arguments(at: dt.datetime, purpose: str, list_name: str | None,
+                     sessions: Sequence[dt.date]) -> None:
     _aware(at, "at")
     if list_name is not None and list_name not in LIST_NAMES:
         raise ValueError(f"list must be A, B or C, not {list_name!r}")
+    if list_name is not None and not sessions:
+        raise ValueError(f"a purchase for list {list_name} must name its sessions: with none, "
+                         "nothing is checked against the list")
     if not str(purpose).strip():
         raise ValueError("a purchase needs a stated purpose")
 
@@ -441,7 +445,7 @@ def check_purchase(root: str | Path, *, at: dt.datetime, purpose: str,
     :class:`NotPreregistered` when ``list_name`` is given and a session is not on that list (or its
     reserve) in the registration in force at ``at``, and :class:`PreregistrationDamaged` when the
     record cannot be trusted. ``at`` must be timezone-aware."""
-    _check_arguments(at, purpose, list_name)
+    _check_arguments(at, purpose, list_name, sessions)
     paths = _paths(root)
     return _check(_read_registrations(paths.registrations), paths, at=at, list_name=list_name,
                   sessions=sessions)
@@ -453,7 +457,7 @@ def authorise_purchase(root: str | Path, *, at: dt.datetime, purpose: str,
     """:func:`check_purchase` under the lock, then one purchase row written. A refusal writes nothing.
 
     The first row is "the first purchase row": from then on the lists and tests are locked."""
-    _check_arguments(at, purpose, list_name)
+    _check_arguments(at, purpose, list_name, sessions)
     paths = _paths(root)
     with _locked(paths):
         regs = _read_registrations(paths.registrations)

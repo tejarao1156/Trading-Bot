@@ -223,6 +223,14 @@ def test_a_reserve_session_was_refused_as_if_it_were_off_the_list(tmp_path):
                                        sessions=reserve[:1]).seq == 1
 
 
+def test_a_purchase_for_a_list_named_no_sessions_was_checked_against_nothing(tmp_path):
+    prereg_store.register(tmp_path, CONTENT, now=T0)
+    for call in (prereg_store.check_purchase, prereg_store.authorise_purchase):
+        with pytest.raises(ValueError, match="must name its sessions"):
+            call(tmp_path, at=T0 + minutes(1), purpose="x", list_name="A", sessions=[])
+    assert purchases(tmp_path) == []
+
+
 def test_a_list_that_does_not_exist_was_accepted(tmp_path):
     prereg_store.register(tmp_path, CONTENT, now=T0)
     with pytest.raises(ValueError, match="list"):

@@ -327,7 +327,7 @@ PINNED = {
     "c_first3": ["2023-12-04", "2023-12-05", "2023-12-06"],
     "a_first5": ["2023-05-01", "2023-07-27", "2023-11-06", "2024-01-08", "2024-02-02"],
     "b_first5": ["2023-05-05", "2023-06-28", "2023-10-04", "2024-04-02", "2024-07-02"],
-    "sha256": "913c8a0cb44eb1c28ec855a54ebbad66883622c2f686461d870107d0d565648f",
+    "sha256": "879d6c4c4f4304227edce984f50c332b23dc910e251b76c01ee925ecc196a3b8",
 }
 
 
@@ -418,6 +418,15 @@ def test_the_registered_tests_drifted_from_the_code_without_a_word(monkeypatch):
     drift = prereg.drift_from_code(CONTENT)
     assert any("second_look_t" in line and "1.28" in line and "1.5" in line for line in drift)
     assert any("judgements_cap" in line for line in drift)
+
+
+def test_the_purchase_order_was_not_registered():
+    order = {row["row"]: row for row in CONTENT["purchase_order"]}
+    assert list(order) == ["1", "2", "3", "4", "all"]
+    assert "0.05/14" in order["2"]["rule"] and "1.28" in order["2"]["rule"]
+    assert "$0.12 a session or less" in order["3"]["rule"] and "26" in order["3"]["rule"]
+    assert "100 guard" in order["all"]["counted_cost"]
+    assert prereg.purchase_order() == CONTENT["purchase_order"]
 
 
 def test_the_registered_futility_rule_was_left_to_the_code():

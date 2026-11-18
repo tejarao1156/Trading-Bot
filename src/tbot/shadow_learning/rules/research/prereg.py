@@ -62,8 +62,8 @@ __all__ = [
     "KNOWN_UNUSABLE", "LIST_SIZE_AB", "NO_VOLATILITY", "RV_WINDOW", "SALT", "SEEN_FIRST",
     "SEEN_LAST", "SEEN_REASON", "SPLIT_SUSPECT", "SUSPECT_RETURN", "DrawError", "FrameSession",
     "apportion", "build_content", "content_sha256", "drift_from_code", "list_members",
-    "list_sessions", "lists_sha256", "months_by_year", "rule_entries", "rule_entry",
-    "tests_block", "tests_sha256",
+    "list_sessions", "lists_sha256", "months_by_year", "purchase_order", "rule_entries",
+    "rule_entry", "tests_block", "tests_sha256",
 ]
 
 FORMAT = 1
@@ -141,6 +141,33 @@ QUOTED_FROM_PLAN = (
     "no list C (plan R3c-B4): no out-of-sample regime check; drift false proposal 1-2% a window",
     "a history-screen pass means about 5-35% that the rule is real (plan T2.6, opinion kind S)",
 )
+
+
+def purchase_order() -> list[dict[str, str]]:
+    """The purchase order and its rules, quoted from plan T2.4 and register R3c-S (counted dollars).
+
+    Registered so the order is fixed before the first purchase. The guard in ``prereg_store`` enforces
+    only that a registration exists before a purchase and that the sessions are on the named list;
+    the conditions below (a price, a trigger) are checked by the purchase task, which reads the loop's
+    own state, and a purchase path that skips them is not stopped by this record."""
+    cap = stats.S6_JUDGEMENTS
+    return [
+        {"row": "1", "what": "the recent block, 12 Oct - 13 Nov 2026 (25 sessions)",
+         "counted_cost": "about $8.80",
+         "rule": "gives 59 sessions in a row; seen data, it cannot pass any gate"},
+        {"row": "2", "what": "list C (30 sessions in 3 blocks)", "counted_cost": "about $7.80-10.50",
+         "rule": (f"bought only when a candidate has its first S6 look with p at or below 0.05/{cap} "
+                  f"or t at least {gates.SECOND_LOOK_T}; a rule with no list C does not trigger it")},
+        {"row": "3", "what": "lists A and B", "counted_cost": "about $20",
+         "rule": ("only if the counted price is $0.12 a session or less (80 or more a list); not at "
+                  "the full price, where a list holds 26 sessions, under the 30 floor")},
+        {"row": "4", "what": "the drift check and degraded days",
+         "counted_cost": "about $14.70, plus row 3's money if unused", "rule": "plan T3.8"},
+        {"row": "all", "what": "every purchase",
+         "counted_cost": "inside the $100 guard ($33.00 counted, $67.00 left on 17 Nov 2026)",
+         "rule": ("one session a request, no automatic retry, downloads 16:05-09:00 ET, the operator "
+                  "arms each; a refused or failed request is not retried by this record")},
+    ]
 
 
 class DrawError(ValueError):
@@ -499,6 +526,7 @@ def build_content(frame: Iterable[FrameSession], rules: Sequence[Mapping[str, An
         "frame": _frame_summary(ordered, cuts, source),
         "rules": sorted((dict(r) for r in rules), key=lambda r: (r["rule_id"], r["version"])),
         "tests": tests_block(),
+        "purchase_order": purchase_order(),
         "lists": {"A": ab["A"], "B": ab["B"], "C": {"blocks": blocks}, "quotas": quotas},
         "quoted_from_plan": list(QUOTED_FROM_PLAN),
         "not_claimed": list(NOT_CLAIMED),
