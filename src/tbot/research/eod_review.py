@@ -1,0 +1,1550 @@
+"""The end-of-day review (plan item 18, 18 Nov 2026): what the bot did, why it did not do more.
+
+The operator's words (18 Nov, about 15:00 ET): "By the end of the day, it has to consolidate what
+did wrong, what did correct, and if it's not doing, why didn't it do it? And it need to find just
+tighten the loosen the restrictions so that it trades good for whatever data it has".
+
+**This module only reads.** It opens the ledger ``mode=ro`` with ``query_only``, reads bar and book
+files, and returns text. It writes no row, no setting and no file of its own: the one file the
+review produces is written by ``scripts/eod_review.py``. It never sets a value. A hypothesis line
+names a key and a direction and never a number; the operator and the builder choose the next step
+on the key's grid and set it after the close with ``config_sync --set``.
+
+What it builds, in the order the report prints it:
+
+* **Quality first.** Coverage (minutes with a book snapshot against the session's minutes) and the
+  capability level. A day under 90 percent coverage, or at level L2 or lower for any part of the
+  session, is "degraded": the report gives facts and writes no hypothesis (CLAUDE.md section 5; L3
+  is the normal level on this host and is not degraded).
+* **The funnel**, per strategy: for each cycle the first stage that stopped it. A rule is the SOLE
+  blocker only when no other rule failed with it. Notes that lost their suffix to the 400-character
+  clip are "unknown, text clipped", never a stage we guess at.
+* **What each strategy did**, as streams of recorded predictions kept apart by kind. A raw sum of
+  overlapping rows overstates (100 rows were 4 independent trades), so every stream shows the
+  independent count from ``tbot.learning.shadow.independent_rows`` and says "insufficient" under
+  the floor. A row with no recorded exit is "unknown", never a loss.
+* **Opportunities**, in two lists that are never mixed. Hindsight legs (a zig-zag whose pivots are
+  known only afterwards) are labelled "not a rule". Causal triggers read bars through minute t and
+  nothing later; only those can become a rule.
+* **Hypotheses**, from a template. No model writes one and none carries a value. Each names the
+  floor (30 independent trades and 15 judged sessions, else "insufficient") and the mechanism that
+  will judge it. A key must be on the shadow allow-list; the deny list is everything a shadow
+  tuning may never touch, and a test fails if the two lists meet.
+
+Not claimed: any edge. A what-if loss is a check on a hypothesis, not a measurement of a strategy.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import itertools
+import json
+import re
+import sqlite3
+import urllib.parse
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from tbot.learning.shadow import independent_rows
+from tbot.market_calendar import ET, Session, is_trading_day, session_for
+from tbot.storage.shadow import (
+    COUNTERFACTUAL_SIGNALS,
+    LONG_TERM_PREDICTION_TABLE,
+    SHADOW_PREDICTION_TABLE,
+    PredictionRow,
+    all_degraded_windows,
+    load_shadow_predictions,
+)
+
+__all__ = [
+    "BarSet",
+    "Change",
+    "Coverage",
+    "DayQuality",
+    "DayReview",
+    "Funnel",
+    "Hypothesis",
+    "Leg",
+    "Pick",
+    "StreamStats",
+    "Trigger",
+    "build_review",
+    "causal_triggers",
+    "classify_desk",
+    "classify_drive",
+    "deny_list",
+    "hindsight_legs",
+    "last_closed_session",
+    "load_final_bars",
+    "open_readonly",
+    "pick_from_book",
+    "refusal",
+    "render_markdown",
+    "shadow_allow_list",
+    "sole_blockers",
+]
+
+# ---------------------------------------------------------------------------- constants
+
+GUARD_START = dt.time(9, 20)
+GUARD_END = dt.time(16, 5)
+"""Refused from 09:20 up to, not including, 16:05 ET on a trading day (the rule of
+``tbot.research.research_daily.refusal``, kept here as its own copy: that module drags in a
+subprocess runner this review does not need)."""
+
+CLIP_LIMIT = 400
+"""``rejection.detail`` is cut at 400 characters when written (``app.py``). A note of exactly this
+length may have lost its end."""
+
+UNKNOWN_CLIPPED = "unknown, text clipped"
+FLOOR_TRADES = 30
+FLOOR_SESSIONS = 15
+COVERAGE_FLOOR = 0.90
+INSUFFICIENT = "insufficient"
+DEGRADED_LEVELS = frozenset({"L0", "L1", "L2"})
+"""Capability levels below the normal one. L3 is the normal level here (30 of 30 cycles on 18 Nov)
+and is never "degraded" by itself."""
+
+SHADOW_STRATEGIES = ("opening_drive", "macd_rsi", "signal_desk")
+STRATEGIES = ("opening_drive", "long_term", "signal_desk", "macd_rsi")
+
+EXTRA_SHADOW_KEYS = (
+    "shadow_confidence_refusal_max_rows_per_day", "macd_rsi_cooloff_min", "macd_rsi_last_signal_min",
+)
+"""Shadow-only settings that are not in ``TUNABLE_KEYS`` but may still be tuned in shadow."""
+
+RISK_RULE_KEYS = frozenset({
+    "capital", "capital_record_unknown", "daily_trading_budget", "deliveries_blackout_intraday",
+    "event_iv_kink_threshold", "max_concurrent_positions", "max_cost_per_contract", "max_hold_hours",
+    "max_total_exposure_fraction", "max_trades_per_day", "quick_profit_dollars", "quick_profit_enabled",
+    "quick_profit_fraction", "target_friction_multiple", "theta_budget", "daily_friction_budget_fraction",
+    "expiry_no_open_after", "max_chain_staleness_s", "max_position_fraction", "max_spread_fraction",
+    "max_underlying_staleness_s", "min_open_interest", "min_premium", "single_leg_delta_max",
+    "single_leg_delta_min", "spread_width_max", "spread_width_min", "earnings_blackout_mode",
+})
+"""Config keys the risk rules read (R1 to R21: ``tbot.risk.rules``, ``cost_gate``, ``portfolio``).
+A shadow tuning may never move a risk rule."""
+
+LIVE_DESK_KEYS = frozenset({"learning_act_threshold", "chart_cap"})
+
+_RISK_CODE = re.compile(r"^(?:R\d+|EC-\d+)$")
+_DESK_ENTRY = re.compile(r"^([a-z_]+):\s*(.*)$")
+_CONF_REFUSAL = re.compile(r"below the ([0-9.]+) threshold this desk is acting at")
+
+# ---------------------------------------------------------------------------- allow and deny lists
+
+
+def shadow_allow_list() -> frozenset[str]:
+    """Settings a shadow tuning hypothesis may name: the shadow strategies' tunable keys, the three
+    shadow-only extras, and each shadow strategy's own ``<strategy>_enabled`` switch (the one way to
+    turn a failed shadow strategy off, never deleting it)."""
+    from tbot.learning.tier_promotion import TUNABLE_KEYS
+
+    keys: set[str] = set(EXTRA_SHADOW_KEYS)
+    for strategy in SHADOW_STRATEGIES:
+        keys.update(TUNABLE_KEYS.get(strategy, ()))
+        keys.add(f"{strategy}_enabled")
+    return frozenset(keys)
+
+
+def deny_list() -> frozenset[str]:
+    """Settings no shadow hypothesis may name: every ``long_term_*`` key, everything in
+    ``lab_gates.NEVER_LOOSENED``, the prod-pinned and prod-ceiling keys, the risk rules' keys,
+    ``learning_act_threshold`` and ``chart_cap``."""
+    from tbot.config import DEFAULTS, PROD_CEILINGS, PROD_PINNED
+    from tbot.learning.tier_promotion import TUNABLE_KEYS
+    from tbot.shadow_learning.research.lab_gates import NEVER_LOOSENED
+
+    keys: set[str] = set(NEVER_LOOSENED) | set(PROD_PINNED) | set(PROD_CEILINGS)
+    keys |= RISK_RULE_KEYS | LIVE_DESK_KEYS
+    keys |= {k for k in DEFAULTS if k.startswith("long_term_")}
+    keys |= set(TUNABLE_KEYS.get("long_term", ()))
+    return frozenset(keys)
+
+
+def is_denied(key: str) -> bool:
+    return key.startswith("long_term_") or key in deny_list()
+
+
+# ---------------------------------------------------------------------------- the clock and the file
+
+
+def refusal(now: dt.datetime) -> str | None:
+    """Why the review must not run at ``now``, or ``None``. A naive ``now`` is an error.
+
+    Refused from 09:20 to 16:05 Eastern on a trading day: market hours belong to the live bot and
+    its CPU. On a weekend or a holiday the review may run at any hour.
+    """
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    local = now.astimezone(ET)
+    if is_trading_day(local.date()) and GUARD_START <= local.time() < GUARD_END:
+        return (f"{local:%a %d %b %H:%M} ET is inside {GUARD_START:%H:%M} to {GUARD_END:%H:%M} ET on a "
+                "trading day; market hours belong to the live bot and its CPU")
+    return None
+
+
+def last_closed_session(now: dt.datetime) -> dt.date:
+    """The Eastern date of the last session that has closed at ``now``, from the exchange calendar.
+
+    Before the close of today's session (or on a day with none) this is the previous trading day.
+    The date is Eastern, never the UTC date: at 21:34 Eastern the UTC date is already tomorrow.
+    """
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    local = now.astimezone(ET)
+    today = session_for(local.date())
+    if today is not None and local >= today.close:
+        return local.date()
+    day = local.date() - dt.timedelta(days=1)
+    for _ in range(14):
+        if is_trading_day(day):
+            return day
+        day -= dt.timedelta(days=1)
+    raise ValueError(f"no trading day found in the 14 days before {local.date()}")
+
+
+def open_readonly(path: str | Path) -> sqlite3.Connection:
+    """The ledger opened ``mode=ro`` with ``query_only``: this review cannot write to it."""
+    uri = "file:" + urllib.parse.quote(str(Path(path).resolve())) + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only=1")
+    return conn
+
+
+def utc_bounds(day: dt.date) -> tuple[str, str]:
+    """``[start, end)`` of the Eastern day ``day`` as UTC ISO text, for the ``rejection.as_of``
+    column. Built from the zone's own rules, so a day on either side of a clock change is right."""
+    start = dt.datetime.combine(day, dt.time(0, 0), tzinfo=ET).astimezone(dt.UTC)
+    end = dt.datetime.combine(day + dt.timedelta(days=1), dt.time(0, 0), tzinfo=ET).astimezone(dt.UTC)
+    return start.isoformat(), end.isoformat()
+
+
+def _aware(raw: object) -> dt.datetime | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+# ---------------------------------------------------------------------------- coverage and quality
+
+
+@dataclass(frozen=True, slots=True)
+class Coverage:
+    session_minutes: int
+    covered_minutes: int
+    snapshots: int
+    share: float | None
+
+    def describe(self) -> str:
+        if self.share is None:
+            return "coverage unknown (no book snapshot time could be read)"
+        return (f"{self.covered_minutes} of {self.session_minutes} session minutes have a book snapshot "
+                f"({self.share:.0%}); {self.snapshots} snapshots")
+
+
+def book_coverage(snapshot_times: Sequence[dt.datetime], session: Session) -> Coverage:
+    """Distinct Eastern session minutes with at least one snapshot, against the session's minutes."""
+    minutes = session.minutes
+    covered: set[dt.datetime] = set()
+    taken = 0
+    for ts in snapshot_times:
+        if ts.tzinfo is None:
+            raise ValueError("a snapshot time must be timezone-aware")
+        if session.open <= ts < session.close:
+            taken += 1
+            covered.add(ts.astimezone(ET).replace(second=0, microsecond=0))
+    share = (len(covered) / minutes) if (minutes > 0 and taken > 0) else None
+    return Coverage(minutes, len(covered), taken, share)
+
+
+def level_minutes(events: Sequence[tuple[dt.datetime, str]], session: Session) -> dict[str, float]:
+    """Minutes at each capability level inside the session. ``unknown`` is time before any event."""
+    ordered = sorted(events, key=lambda e: e[0])
+    out: dict[str, float] = {}
+    level: str | None = None
+    for at, name in ordered:
+        if at <= session.open:
+            level = name
+    cursor = session.open
+    for at, name in ordered:
+        if at <= session.open:
+            continue
+        if at >= session.close:
+            break
+        out[level or "unknown"] = out.get(level or "unknown", 0.0) + (at - cursor).total_seconds() / 60.0
+        cursor, level = at, name
+    out[level or "unknown"] = out.get(level or "unknown", 0.0) + (session.close - cursor).total_seconds() / 60.0
+    return {k: v for k, v in out.items() if v > 0}
+
+
+@dataclass(frozen=True, slots=True)
+class DayQuality:
+    degraded: bool
+    reasons: tuple[str, ...]
+
+
+def day_quality(coverage: Coverage, levels: Mapping[str, float]) -> DayQuality:
+    """Degraded when coverage is under 90 percent or unknown, or any minute sat at L0 to L2."""
+    reasons: list[str] = []
+    if coverage.share is None:
+        reasons.append("coverage could not be read, so the day cannot be called healthy")
+    elif coverage.share < COVERAGE_FLOOR:
+        reasons.append(f"coverage {coverage.share:.0%} is under {COVERAGE_FLOOR:.0%}")
+    low = {k: v for k, v in levels.items() if k in DEGRADED_LEVELS and v > 0}
+    if low:
+        reasons.append("capability at " + ", ".join(f"{k} for {v:.0f} min" for k, v in sorted(low.items())))
+    return DayQuality(bool(reasons), tuple(reasons))
+
+
+# ---------------------------------------------------------------------------- notes -> stages
+
+
+@dataclass(frozen=True, slots=True)
+class Rejection:
+    as_of: dt.datetime
+    rule_code: str
+    detail: str
+    contract_id: int | None
+
+
+def is_clipped(detail: str) -> bool:
+    return len(detail) >= CLIP_LIMIT
+
+
+def strategy_of(detail: str) -> str | None:
+    """The strategy a ``rejection`` note belongs to, from its prefix; ``None`` when it names none."""
+    text = detail.lstrip()
+    if text.startswith("long_term:"):
+        return "long_term"
+    if text.startswith("opening drive"):
+        return "opening_drive"
+    if text.startswith("signal desk:"):
+        return "signal_desk"
+    if text.startswith("macd_rsi:"):
+        return "macd_rsi"
+    return None
+
+
+def classify_drive(detail: str) -> tuple[str, bool]:
+    """``(stage, read)`` for an opening-drive note. ``read`` is False when the stage is not in the
+    text. A fire note cut at 400 characters before its refusal clause is ``UNKNOWN_CLIPPED``: it may
+    have been refused, or not, and a guess would invent a reason."""
+    if "is inside the +/-" in detail:
+        return "no_signal", True
+    if _CONF_REFUSAL.search(detail):
+        return "refused_confidence", True
+    if is_clipped(detail):
+        return UNKNOWN_CLIPPED, False
+    if "clears +/-" in detail:
+        return "fired_no_refusal_text", True
+    return "unclassified", False
+
+
+def classify_desk(detail: str) -> tuple[str, dict[str, str]]:
+    """``(stage, {signal: "view" | "below_bar" | "no_view"})`` for a signal-desk note."""
+    body = detail.split("signal desk:", 1)[-1]
+    seen: dict[str, str] = {}
+    for part in body.split(";"):
+        match = _DESK_ENTRY.match(part.strip())
+        if not match:
+            continue
+        name, text = match.group(1), match.group(2).strip()
+        if text.startswith("no view"):
+            seen[name] = "no_view"
+        elif "(<" in text:
+            seen[name] = "below_bar"
+        else:
+            seen[name] = "view"
+    if any(v == "view" for v in seen.values()):
+        return "view_cleared_bar", seen
+    if any(v == "below_bar" for v in seen.values()):
+        return "below_bar", seen
+    if is_clipped(detail):
+        return UNKNOWN_CLIPPED, seen
+    return "no_signal", seen
+
+
+def classify_long_term(detail: str) -> str:
+    if detail.startswith("long_term: proposed"):
+        return "proposed"
+    if detail.startswith("long_term: no contract"):
+        return "no_contract"
+    return "other"
+
+
+def is_risk_rule(code: str) -> bool:
+    return bool(_RISK_CODE.match(code))
+
+
+def sole_blockers(rule_sets: Iterable[Iterable[str]]) -> dict[str, int]:
+    """Per rule, the candidates it stopped ALONE. A candidate that failed two rules is nobody's sole
+    blocker: moving one of them would not have let it through."""
+    out: Counter[str] = Counter()
+    for rules in rule_sets:
+        distinct = {r for r in rules if r}
+        if len(distinct) == 1:
+            out[next(iter(distinct))] += 1
+    return dict(out)
+
+
+def any_blockers(rule_sets: Iterable[Iterable[str]]) -> dict[str, int]:
+    out: Counter[str] = Counter()
+    for rules in rule_sets:
+        for rule in {r for r in rules if r}:
+            out[rule] += 1
+    return dict(out)
+
+
+def _rule_set(raw: str | None) -> frozenset[str]:
+    if not raw:
+        return frozenset()
+    return frozenset(p.strip() for p in re.split(r"[;,]", raw) if p.strip())
+
+
+@dataclass(slots=True)
+class Funnel:
+    """Where one strategy's cycles stopped. ``stages`` counts cycles by the first stage that stopped
+    them; ``read`` counts stages read from the note and ``not_read`` those it could not say."""
+
+    strategy: str
+    cycles: int = 0
+    stages: Counter[str] = field(default_factory=Counter)
+    read: int = 0
+    not_read: int = 0
+    desk_views: Counter[str] = field(default_factory=Counter)
+    refusing: dict[str, int] = field(default_factory=dict)
+    sole: dict[str, int] = field(default_factory=dict)
+    prediction_rows: int = 0
+    note: str = ""
+
+
+def build_funnels(rejections: Sequence[Rejection], bars: Sequence[Mapping[str, Any]],
+                  streams_rows: Mapping[str, Sequence[PredictionRow]]) -> dict[str, Funnel]:
+    """One :class:`Funnel` per strategy, from the day's rejection notes, the MACD/RSI bar record and
+    the strategy's own prediction rows (which carry ``refusing_rule``, a column that names the
+    strategy)."""
+    funnels = {s: Funnel(s) for s in STRATEGIES}
+    by_cycle: dict[dt.datetime, list[Rejection]] = {}
+    for rej in rejections:
+        by_cycle.setdefault(rej.as_of, []).append(rej)
+    for cycle in sorted(by_cycle):
+        notes = by_cycle[cycle]
+        no_chain = any("no chain snapshot" in n.detail for n in notes)
+        for strategy in ("opening_drive", "long_term", "signal_desk"):
+            fun = funnels[strategy]
+            fun.cycles += 1
+            if no_chain:
+                fun.stages["no_chain"] += 1
+                fun.read += 1
+                continue
+            mine = [n for n in notes if strategy_of(n.detail) == strategy]
+            if not mine:
+                fun.stages["no_note"] += 1
+                fun.not_read += 1
+                continue
+            note = mine[0].detail
+            if strategy == "opening_drive":
+                stage, read = classify_drive(note)
+            elif strategy == "signal_desk":
+                stage, seen = classify_desk(note)
+                read = stage != UNKNOWN_CLIPPED
+                for name, state in seen.items():
+                    if state != "no_view":
+                        fun.desk_views[f"{name}:{state}"] += 1
+            else:
+                stage, read = classify_long_term(note), True
+            fun.stages[stage] += 1
+            fun.read += int(read)
+            fun.not_read += int(not read)
+    macd = funnels["macd_rsi"]
+    for bar in bars:
+        macd.cycles += 1
+        status = str(bar.get("status") or "")
+        outcome = str(bar.get("outcome") or "")
+        stage = status if status != "signal" else (outcome or "signal")
+        macd.stages[stage] += 1
+        macd.read += 1
+    for strategy, rows in streams_rows.items():
+        fun = funnels.get(strategy)
+        if fun is None:
+            continue
+        sets = [_rule_set(r.refusing_rule) for r in rows if not r.risk_allowed and r.refusing_rule
+                and r.signal not in COUNTERFACTUAL_SIGNALS]
+        fun.prediction_rows = len(sets)
+        fun.refusing = any_blockers(sets)
+        fun.sole = sole_blockers(sets)
+    return funnels
+
+
+def market_wide_risk(rejections: Sequence[Rejection]) -> tuple[dict[str, int], dict[str, int]]:
+    """Risk-rule rows with no strategy recorded (the table has no strategy column): the rows each
+    rule wrote and, per ``(cycle, contract)``, the sole blockers. Labelled "no strategy recorded"."""
+    groups: dict[tuple[dt.datetime, int | None], set[str]] = {}
+    for rej in rejections:
+        if is_risk_rule(rej.rule_code):
+            groups.setdefault((rej.as_of, rej.contract_id), set()).add(rej.rule_code)
+    return any_blockers(groups.values()), sole_blockers(groups.values())
+
+
+def load_rejections(conn: sqlite3.Connection, day: dt.date) -> list[Rejection]:
+    """The day's ``rejection`` rows that fall inside the Eastern regular session."""
+    session = session_for(day)
+    if session is None:
+        return []
+    lo, hi = utc_bounds(day)
+    out: list[Rejection] = []
+    for row in conn.execute(
+            "SELECT as_of, rule_code, detail, contract_id FROM rejection "
+            "WHERE as_of >= ? AND as_of < ? ORDER BY rejection_id", (lo, hi)):
+        when = _aware(row["as_of"])
+        if when is None or not (session.open <= when < session.close):
+            continue
+        out.append(Rejection(when, str(row["rule_code"]), str(row["detail"] or ""),
+                             row["contract_id"]))
+    return out
+
+
+def load_macd_bars(conn: sqlite3.Connection, day: dt.date) -> list[dict[str, Any]]:
+    try:
+        rows = conn.execute(
+            "SELECT bar_ts, status, side, reason, outcome, outcome_detail, occ_symbol, entry_ask "
+            "FROM macd_rsi_bar WHERE day = ? ORDER BY bar_ts", (day.isoformat(),)).fetchall()
+    except sqlite3.Error:
+        return []
+    return [dict(r) for r in rows]
+
+
+def load_capability_events(conn: sqlite3.Connection, day: dt.date) -> list[tuple[dt.datetime, str]]:
+    """Capability events from the day before to the day after, so the level at the open is known."""
+    lo, _ = utc_bounds(day - dt.timedelta(days=5))
+    _, hi = utc_bounds(day + dt.timedelta(days=1))
+    out: list[tuple[dt.datetime, str]] = []
+    try:
+        for row in conn.execute("SELECT at, level FROM capability_event WHERE at >= ? AND at < ? "
+                                "ORDER BY at", (lo, hi)):
+            when = _aware(row["at"])
+            if when is not None:
+                out.append((when, str(row["level"])))
+    except sqlite3.Error:
+        return []
+    return out
+
+
+# ---------------------------------------------------------------------------- streams
+
+
+def floor_word(independent_n: int, sessions: int = FLOOR_SESSIONS) -> str:
+    """"insufficient" below 30 independent trades or 15 judged sessions. Above both, the stream may be
+    read; it is still a shadow opinion and never an edge."""
+    if independent_n < FLOOR_TRADES or sessions < FLOOR_SESSIONS:
+        return INSUFFICIENT
+    return "at the floor (an opinion of kind S, not an edge)"
+
+
+def is_graded(row: PredictionRow) -> bool:
+    """WIN or LOSS with a recorded dollar result. A row with no recorded exit is not a loss."""
+    return bool(row.resolved and row.resolution in ("WIN", "LOSS") and row.pnl_dollars is not None)
+
+
+def strategy_of_row(row: PredictionRow) -> str:
+    from tbot.learning.tier_promotion import strategy_group_of
+
+    group = strategy_group_of(row.signal)
+    if group:
+        return group
+    if row.signal and row.signal.startswith("opening_drive"):
+        return "opening_drive"
+    return row.signal or "unknown"
+
+
+def kind_of_row(row: PredictionRow) -> str:
+    """``what_if`` for a counterfactual signal, a row a risk rule refused, or a ``long_term``
+    proposal (graded after its hold hours, not by the live exit); ``shadow`` otherwise."""
+    if (row.signal in COUNTERFACTUAL_SIGNALS or not row.risk_allowed
+            or row.table == LONG_TERM_PREDICTION_TABLE):
+        return "what_if"
+    return "shadow"
+
+
+@dataclass(frozen=True, slots=True)
+class StreamStats:
+    strategy: str
+    kind: str
+    label: str
+    rows: int
+    contracts: int
+    graded: int
+    unknown: int
+    open: int
+    independent_n: int
+    independent_wins: int
+    independent_net: float
+    raw_net: float
+    raw_wins: int
+    raw_losses: int
+    excluded_degraded: int
+    first_at: dt.datetime | None
+    last_at: dt.datetime | None
+    refusing: Mapping[str, int]
+    sole: Mapping[str, int]
+
+    @property
+    def floor(self) -> str:
+        return floor_word(self.independent_n, 1)
+
+
+def stream_stats(strategy: str, kind: str, label: str, rows: Sequence[PredictionRow],
+                 windows: Sequence[Any] = ()) -> StreamStats:
+    """One stream's counts. Rows inside a degraded window are excluded and counted; unresolved rows
+    are open; resolved rows with no WIN/LOSS result are unknown; only graded rows are summed, and the
+    independent subset comes from ``independent_rows`` (non-overlapping hold windows)."""
+    kept: list[PredictionRow] = []
+    excluded = 0
+    for row in rows:
+        when = row.outcome_at
+        if when is not None and when.tzinfo is not None and any(w.covers(when) for w in windows):
+            excluded += 1
+            continue
+        kept.append(row)
+    graded = [r for r in kept if is_graded(r)]
+    indep = independent_rows(graded)
+    sets = [_rule_set(r.refusing_rule) for r in kept if r.refusing_rule]
+    times = sorted(r.cycle_at for r in kept)
+    return StreamStats(
+        strategy=strategy, kind=kind, label=label, rows=len(kept),
+        contracts=len({r.occ_symbol for r in kept}), graded=len(graded),
+        unknown=sum(1 for r in kept if r.resolved and not is_graded(r)),
+        open=sum(1 for r in kept if not r.resolved),
+        independent_n=len(indep),
+        independent_wins=sum(1 for r in indep if (r.pnl_dollars or 0.0) > 0),
+        independent_net=round(sum(r.pnl_dollars or 0.0 for r in indep), 2),
+        raw_net=round(sum(r.pnl_dollars or 0.0 for r in graded), 2),
+        raw_wins=sum(1 for r in graded if (r.pnl_dollars or 0.0) > 0),
+        raw_losses=sum(1 for r in graded if (r.pnl_dollars or 0.0) <= 0),
+        excluded_degraded=excluded, first_at=times[0] if times else None,
+        last_at=times[-1] if times else None,
+        refusing=any_blockers(sets), sole=sole_blockers(sets))
+
+
+def group_streams(rows: Sequence[PredictionRow], windows: Sequence[Any] = ()) -> list[StreamStats]:
+    """Rows grouped by ``(strategy, kind, label)``; a kind is never blended into another."""
+    buckets: dict[tuple[str, str, str], list[PredictionRow]] = {}
+    for row in rows:
+        kind = kind_of_row(row)
+        label = row.signal if kind == "what_if" and row.signal in COUNTERFACTUAL_SIGNALS else (
+            "long_term proposals" if row.table == LONG_TERM_PREDICTION_TABLE else
+            (row.signal or "unknown") + ("" if row.risk_allowed else " (refused by a risk rule)"))
+        buckets.setdefault((strategy_of_row(row), kind, label), []).append(row)
+    return [stream_stats(s, k, lab, rs, windows) for (s, k, lab), rs in sorted(buckets.items())]
+
+
+def load_day_predictions(conn: sqlite3.Connection, day: dt.date) -> list[PredictionRow]:
+    rows: list[PredictionRow] = []
+    for table in (SHADOW_PREDICTION_TABLE, LONG_TERM_PREDICTION_TABLE):
+        try:
+            rows.extend(load_shadow_predictions(conn, start=day, end=day, table=table))
+        except sqlite3.Error:
+            continue
+    return rows
+
+
+def load_paper_closed(conn: sqlite3.Connection, day: dt.date) -> list[dict[str, Any]]:
+    """Real closed trades of the day from ``trade_postmortem``. ``net`` stays ``None`` when unknown."""
+    try:
+        rows = conn.execute(
+            "SELECT strategy, occ_symbol, quantity, opened_at, closed_at, net, status, venue "
+            "FROM trade_postmortem WHERE market_date = ? ORDER BY closed_at", (day.isoformat(),)
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    return [dict(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------- bars
+
+
+@dataclass(frozen=True, slots=True)
+class Bar:
+    ts: dt.datetime
+    o: float
+    hi: float
+    lo: float
+    c: float
+
+
+@dataclass(frozen=True, slots=True)
+class BarSet:
+    bars: tuple[Bar, ...]
+    source: str | None
+    unmatched: int
+    path: str
+
+
+class MixedBarSources(ValueError):
+    """The bar file holds more than one source or tier for the series; one snapshot never mixes them."""
+
+
+def load_final_bars(path: str | Path, *, session: Session, symbol: str = "TSLA",
+                    interval: str = "1m") -> BarSet:
+    """Final 1-minute bars of ``session`` from a ``webull-<date>.jsonl`` file.
+
+    A bar is used only when a ``final`` line names the ``content_hash`` of one of its ``version``
+    lines, and the LAST final for a bar time wins. One source and one delay tier only: a file that
+    mixes them raises :class:`MixedBarSources`. A missing file is an empty set, never zero bars.
+    """
+    versions: dict[tuple[str, str], dict[str, Any]] = {}
+    finals: dict[str, str] = {}
+    tiers: set[tuple[Any, Any]] = set()
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict) or rec.get("symbol") != symbol or rec.get("interval") != interval:
+                    continue
+                kind, bar_ts = rec.get("kind"), rec.get("bar_ts")
+                if not isinstance(bar_ts, str):
+                    continue
+                if kind == "version":
+                    versions[(bar_ts, str(rec.get("content_hash")))] = rec
+                    tiers.add((rec.get("source"), rec.get("delay_minutes")))
+                elif kind == "final":
+                    finals[bar_ts] = str(rec.get("content_hash"))
+                    tiers.add((rec.get("source"), rec.get("delay_minutes")))
+    except OSError:
+        return BarSet((), None, 0, str(path))
+    if len(tiers) > 1:
+        raise MixedBarSources(f"{path}: more than one source or delay tier {sorted(map(str, tiers))}")
+    bars: list[Bar] = []
+    unmatched = 0
+    for bar_ts, digest in finals.items():
+        rec = versions.get((bar_ts, digest))
+        when = _aware(bar_ts)
+        if rec is None or when is None:
+            unmatched += 1
+            continue
+        if not (session.open <= when < session.close):
+            continue
+        try:
+            bars.append(Bar(when, float(rec["o"]), float(rec["h"]), float(rec["l"]), float(rec["c"])))
+        except (KeyError, TypeError, ValueError):
+            unmatched += 1
+    bars.sort(key=lambda b: b.ts)
+    source = next(iter(tiers))[0] if tiers else None
+    return BarSet(tuple(bars), source, unmatched, str(path))
+
+
+# ---------------------------------------------------------------------------- legs and triggers
+
+
+@dataclass(frozen=True, slots=True)
+class Leg:
+    """A move whose pivots are known only AFTER the fact. A ceiling on what existed, not a rule."""
+
+    start: dt.datetime
+    end: dt.datetime
+    start_px: float
+    end_px: float
+    kind: str = "hindsight"
+    label: str = "hindsight, not a rule"
+
+    @property
+    def move(self) -> float:
+        return self.end_px / self.start_px - 1.0
+
+    @property
+    def direction(self) -> str:
+        return "up" if self.end_px >= self.start_px else "down"
+
+
+@dataclass(frozen=True, slots=True)
+class Trigger:
+    """A state known at the close of minute ``at``: only bars through ``at`` were read."""
+
+    kind: str
+    at: dt.datetime
+    direction: str
+    close: float
+    detail: str
+
+
+class _ZigZag:
+    """Online zig-zag. :meth:`push` takes one close and returns ``(pivot_index, new_direction)`` the
+    moment a reversal of ``reversal`` from the running extreme is CONFIRMED by that close, else
+    ``None``. The pivot is the earlier extreme; the bar that proved it is the one just pushed, and is
+    the only bar a rule could have acted on. State depends on closes already pushed and nothing later."""
+
+    def __init__(self, reversal: float) -> None:
+        self.reversal = reversal
+        self.closes: list[float] = []
+        self.i_hi = self.i_lo = self.i_ext = 0
+        self.direction = 0
+
+    def push(self, close: float) -> tuple[int, int] | None:
+        closes, rev = self.closes, self.reversal
+        closes.append(close)
+        i = len(closes) - 1
+        if i == 0:
+            return None
+        if self.direction == 0:
+            if close > closes[self.i_hi]:
+                self.i_hi = i
+            if close < closes[self.i_lo]:
+                self.i_lo = i
+            if close >= closes[self.i_lo] * (1.0 + rev) and self.i_lo < i:
+                self.direction, self.i_ext = 1, i
+                return self.i_lo, 1
+            if close <= closes[self.i_hi] * (1.0 - rev) and self.i_hi < i:
+                self.direction, self.i_ext = -1, i
+                return self.i_hi, -1
+        elif self.direction == 1:
+            if close > closes[self.i_ext]:
+                self.i_ext = i
+            elif close <= closes[self.i_ext] * (1.0 - rev):
+                pivot = self.i_ext
+                self.direction, self.i_ext = -1, i
+                return pivot, -1
+        else:
+            if close < closes[self.i_ext]:
+                self.i_ext = i
+            elif close >= closes[self.i_ext] * (1.0 + rev):
+                pivot = self.i_ext
+                self.direction, self.i_ext = 1, i
+                return pivot, 1
+        return None
+
+
+def _zigzag(closes: Sequence[float], reversal: float) -> Iterator[tuple[int, int, int]]:
+    """``(confirm_index, pivot_index, new_direction)`` for every confirmed reversal, in order."""
+    state = _ZigZag(reversal)
+    for i, close in enumerate(closes):
+        event = state.push(close)
+        if event is not None:
+            yield i, event[0], event[1]
+
+
+def hindsight_legs(bars: Sequence[Bar], reversal: float = 0.006) -> list[Leg]:
+    """Legs between zig-zag pivots, using the whole day. HINDSIGHT: a pivot is known only after the
+    reversal that confirms it. Every leg is labelled "hindsight, not a rule"."""
+    closes = [b.c for b in bars]
+    events = list(_zigzag(closes, reversal))
+    if not events:
+        return []
+    pivots = [p for _, p, _ in events]
+    # the final leg runs from the last pivot to the extreme in the direction it confirmed
+    pick = max if events[-1][2] == 1 else min
+    tail = pick(range(pivots[-1], len(closes)), key=lambda i: closes[i])
+    if tail != pivots[-1]:
+        pivots.append(tail)
+    return [Leg(bars[a].ts, bars[b].ts, closes[a], closes[b]) for a, b in itertools.pairwise(pivots)]
+
+
+def causal_triggers(bars: Sequence[Bar], *, impulse_pct: float = 0.004, impulse_bars: int = 5,
+                    leg_pct: float = 0.008, leg_bars: int = 30, refractory_bars: int = 30,
+                    drive_pct: float = 0.0015, flip_pct: float = 0.006) -> list[Trigger]:
+    """Triggers decided at the close of minute t from bars[0..t] only.
+
+    Four kinds: ``impulse`` (a 0.4% move in 5 minutes, 30-minute refractory), ``leg30`` (0.8% in 30
+    minutes), ``drive_state`` (the first minute the close is 0.15% or more from the open, each side)
+    and ``flip`` (a reversal of 0.6% from the running extreme, confirmed on this bar). The test of
+    causality: cutting the bars after t must not change any trigger at or before t.
+    """
+    out: list[Trigger] = []
+    if not bars:
+        return out
+    open_px = bars[0].o
+    last_impulse = last_leg = None
+    state = 0
+    closes: list[float] = []
+    zigzag = _ZigZag(flip_pct)
+    for t, bar in enumerate(bars):
+        closes.append(bar.c)
+        c = bar.c
+        flipped = zigzag.push(c)
+        if t >= impulse_bars:
+            r = c / closes[t - impulse_bars] - 1.0
+            if abs(r) >= impulse_pct and (last_impulse is None or t - last_impulse >= refractory_bars):
+                last_impulse = t
+                out.append(Trigger("impulse", bar.ts, "up" if r > 0 else "down", c, f"{r:+.2%} in {impulse_bars} min"))
+        if t >= leg_bars:
+            r = c / closes[t - leg_bars] - 1.0
+            if abs(r) >= leg_pct and (last_leg is None or t - last_leg >= refractory_bars):
+                last_leg = t
+                out.append(Trigger("leg30", bar.ts, "up" if r > 0 else "down", c, f"{r:+.2%} in {leg_bars} min"))
+        drift = c / open_px - 1.0
+        now_state = 1 if drift >= drive_pct else (-1 if drift <= -drive_pct else 0)
+        if now_state != 0 and now_state != state:
+            out.append(Trigger("drive_state", bar.ts, "up" if now_state > 0 else "down", c, f"{drift:+.2%} from the open"))
+        state = now_state
+        if flipped is not None:
+            out.append(Trigger("flip", bar.ts, "up" if flipped[1] > 0 else "down", c,
+                               f"reversal of {flip_pct:.1%} confirmed"))
+    return out
+
+
+# ---------------------------------------------------------------------------- the book pick
+
+
+@dataclass(frozen=True, slots=True)
+class Pick:
+    occ_symbol: str
+    right: str
+    strike: float
+    dte: int
+    delta: float
+    ask: float
+    bid: float
+    spread: float
+    kind: str
+    snapshot_key: str
+    taken_at: dt.datetime
+    source: str
+
+
+def _spread_share(q: Any) -> float | None:
+    if q.bid is None or q.ask is None or q.ask <= 0 or q.ask < q.bid:
+        return None
+    return (q.ask - q.bid) / q.ask
+
+
+def pick_from_book(snapshot: Any, direction: str, kind: str, *, max_quote_age_s: float = 120.0) -> Pick | None:
+    """An approximate pick from ONE snapshot (not the bot's picker): ``short`` is 5+ DTE, |delta| at
+    least 0.20, the lowest spread share; ``long_term`` is 14 to 90 DTE, |delta| 0.25 to 0.45, under
+    $1,000, nearest 28 DTE then the lowest spread share. A quote with an unknown age, delta, bid or ask
+    is skipped (unknown is not zero)."""
+    if kind not in ("short", "long_term"):
+        raise ValueError(f"unknown pick kind {kind!r}")
+    right = "C" if direction == "up" else "P"
+    chosen: tuple[Any, ...] | None = None
+    for occ, q in snapshot.quotes.items():
+        if str(q.right).upper()[:1] != right:
+            continue
+        share = _spread_share(q)
+        age = getattr(q, "quote_age_s", None)
+        if share is None or q.delta is None or age is None or age > max_quote_age_s:
+            continue
+        dte = (q.expiry - snapshot.session_date).days
+        d = abs(q.delta)
+        if kind == "short":
+            if dte < 5 or d < 0.20:
+                continue
+            key: tuple[float, ...] = (share, 0.0)
+        elif kind == "long_term":
+            if not (14 <= dte <= 90 and 0.25 <= d <= 0.45) or q.ask * 100.0 >= 1000.0:
+                continue
+            key = (abs(dte - 28), share)
+        else:
+            continue
+        cand = (key, occ, q, dte)
+        if chosen is None or (cand[0], cand[1]) < (chosen[0], chosen[1]):
+            chosen = cand
+    if chosen is None:
+        return None
+    _, occ, q, dte = chosen
+    return Pick(occ, str(q.right).upper()[:1], q.strike, dte, q.delta, q.ask, q.bid, q.ask - q.bid, kind,
+                snapshot.snapshot_key, snapshot.taken_at, snapshot.source)
+
+
+@dataclass(frozen=True, slots=True)
+class LegResult:
+    leg: Leg
+    kind: str
+    pick: Pick | None
+    exit_bid: float | None
+    pnl: float | None
+    note: str
+
+
+def first_at_or_after(index: Sequence[tuple[dt.datetime, str]], at: dt.datetime) -> tuple[dt.datetime, str] | None:
+    for taken_at, key in index:
+        if taken_at >= at:
+            return taken_at, key
+    return None
+
+
+def leg_result(leg: Leg, kind: str, entry: Any | None, exit_snap: Any | None) -> LegResult:
+    """P&L of the pick at the leg's end: bid at the exit snapshot minus ask at the entry snapshot, times
+    100, before fees. A HINDSIGHT UPPER BOUND. The pick and its ask come from ONE snapshot; the exit bid
+    must come from a snapshot of the same source, else it is unknown (never mixed, never zero)."""
+    if entry is None:
+        return LegResult(leg, kind, None, None, None, "no book snapshot at the entry time")
+    pick = pick_from_book(entry, leg.direction, kind)
+    if pick is None:
+        return LegResult(leg, kind, None, None, None, "no contract passed the pick rules in that snapshot")
+    if exit_snap is None:
+        return LegResult(leg, kind, pick, None, None, "no book snapshot at the leg's end")
+    if exit_snap.source != entry.source:
+        return LegResult(leg, kind, pick, None, None,
+                         f"exit snapshot source {exit_snap.source!r} differs from entry {entry.source!r}")
+    q = exit_snap.quotes.get(pick.occ_symbol)
+    if q is None or q.bid is None or q.ask is None or q.ask < q.bid:
+        return LegResult(leg, kind, pick, None, None, "no two-sided bid for the pick at the leg's end")
+    return LegResult(leg, kind, pick, q.bid, round((q.bid - pick.ask) * 100.0, 2), "")
+
+
+# ---------------------------------------------------------------------------- hypotheses
+
+
+@dataclass(frozen=True, slots=True)
+class Hypothesis:
+    """A template line. It has no field for a value: the next step on the key's grid is the operator's
+    choice. ``key`` is a shadow allow-list setting, or ``None`` for a code change."""
+
+    strategy: str
+    key: str | None
+    direction: str
+    evidence: str
+    independent_n: int
+    sessions: int
+    judge: str
+    retire_rule: str
+
+    def __post_init__(self) -> None:
+        if self.direction not in ("looser", "tighter", "off"):
+            raise ValueError(f"direction {self.direction!r} is not looser, tighter or off")
+        if self.key is not None:
+            if is_denied(self.key):
+                raise ValueError(f"{self.key!r} is on the deny list: a shadow tuning may never name it")
+            if self.key not in shadow_allow_list():
+                raise ValueError(f"{self.key!r} is not on the shadow allow-list")
+        if self.direction == "off" and self.key != f"{self.strategy}_enabled":
+            raise ValueError("off means the strategy's own <strategy>_enabled row, never a deletion")
+
+    @property
+    def floor(self) -> str:
+        return floor_word(self.independent_n, self.sessions)
+
+    def line(self) -> str:
+        key = f"setting `{self.key}`" if self.key else "a code change"
+        return (f"[{self.strategy}] {key}, {self.direction}. Evidence: {self.evidence}. "
+                f"Floor: {self.floor} ({self.independent_n} of {FLOOR_TRADES} independent trades, "
+                f"{self.sessions} of {FLOOR_SESSIONS} judged sessions). Judge: {self.judge}. "
+                f"Retire rule: {self.retire_rule}. The step on the key's grid is the operator's choice; "
+                "nothing here sets it.")
+
+
+@dataclass(frozen=True, slots=True)
+class Change:
+    """A shadow setting the operator changed, so the next review can judge it on trades after it."""
+
+    strategy: str
+    key: str
+    changed_at: dt.datetime
+    retire_rule: str
+
+    def __post_init__(self) -> None:
+        if self.changed_at.tzinfo is None:
+            raise ValueError("changed_at must be timezone-aware")
+        if is_denied(self.key) or self.key not in shadow_allow_list():
+            raise ValueError(f"{self.key!r} is not a shadow setting this review may track")
+
+
+def after_bump(rows: Sequence[PredictionRow], started_at: dt.datetime | None) -> list[PredictionRow]:
+    """Rows at or after the change. A change is judged only on trades after it (CLAUDE.md section 5,
+    point-in-time gating); with no change recorded every row counts."""
+    if started_at is None:
+        return list(rows)
+    if started_at.tzinfo is None:
+        raise ValueError("started_at must be timezone-aware")
+    return [r for r in rows if r.cycle_at >= started_at]
+
+
+def judge_change(rows: Sequence[PredictionRow], started_at: dt.datetime | None) -> dict[str, Any]:
+    """Independent count, wins, net and judged sessions of a change's own window."""
+    graded = [r for r in after_bump(rows, started_at) if is_graded(r) and r.risk_allowed]
+    indep = independent_rows(graded)
+    return {"independent_n": len(indep),
+            "wins": sum(1 for r in indep if (r.pnl_dollars or 0.0) > 0),
+            "net": round(sum(r.pnl_dollars or 0.0 for r in indep), 2),
+            "sessions": len({r.market_date for r in graded})}
+
+
+def off_recommended(rows: Sequence[PredictionRow], sessions: int) -> tuple[bool, list[str]]:
+    """Whether the strategy's own independent record says switch it off: at both floors and the lab's
+    own ``eliminate`` verdict is ELIMINATE. Below a floor the answer is always no ("insufficient")."""
+    from tbot.research.metrics import TradeResult, compute_metrics
+    from tbot.research.strategy import Verdict, eliminate
+
+    indep = independent_rows([r for r in rows if is_graded(r) and r.risk_allowed])
+    if len(indep) < FLOOR_TRADES or sessions < FLOOR_SESSIONS:
+        return False, [INSUFFICIENT]
+    metrics = compute_metrics([TradeResult(pnl=r.pnl_dollars or 0.0, gross_pnl=r.pnl_dollars or 0.0,
+                                           friction=0.0, fees=0.0,
+                                           held_s=(r.hold_hours or 0.0) * 3600.0, provenance="M")
+                               for r in indep])
+    verdict, reasons = eliminate(metrics)
+    return verdict == Verdict.ELIMINATE, reasons
+
+
+def hypothesis_lines(streams: Sequence[StreamStats], funnels: Mapping[str, Funnel],
+                     quality: DayQuality, *, since_bump: Mapping[str, Mapping[str, Any]],
+                     refusal_cap: int | None = None, limit: int = 5) -> list[Hypothesis]:
+    """Up to ``limit`` template hypotheses from the day's numbers; none on a degraded day. At most one
+    keyed hypothesis per strategy per evening (one change at a time, so a result has one cause)."""
+    if quality.degraded:
+        return []
+    out: list[Hypothesis] = []
+    keyed: set[str] = set()
+
+    def judged(strategy: str) -> tuple[int, int]:
+        info = since_bump.get(strategy, {})
+        return int(info.get("independent_n", 0)), int(info.get("sessions", 0))
+
+    # a strategy whose own record says switch it off gets that line and no tuning beside it
+    for strategy in SHADOW_STRATEGIES:
+        info = since_bump.get(strategy, {})
+        if info.get("off") and strategy not in keyed:
+            out.append(Hypothesis(
+                strategy, f"{strategy}_enabled", "off",
+                f"at the floors the lab's own verdict is ELIMINATE: {', '.join(info.get('off_reasons', []))}",
+                int(info.get("independent_n", 0)), int(info.get("sessions", 0)),
+                "the next review, on trades after the switch",
+                "switch back on only on the operator's word; never deleted"))
+            keyed.add(strategy)
+    drive = next((s for s in streams if s.label == "opening_drive_confidence_refused"), None)
+    if drive is not None and refusal_cap is not None and drive.rows >= refusal_cap and "opening_drive" not in keyed:
+        n, sess = judged("opening_drive")
+        last = f"{drive.last_at.astimezone(ET):%H:%M}" if drive.last_at else "unknown"
+        out.append(Hypothesis(
+            "opening_drive", "shadow_confidence_refusal_max_rows_per_day", "looser",
+            f"{drive.rows} what-if rows over {drive.contracts} contracts, {drive.independent_n} independent, "
+            f"recording stopped at the row cap (last row {last} ET)",
+            n, sess, "the shadow loop grades the new rows in dollars; shadow_auto_promotion reads them",
+            "revert the row if the independent mean net is not above 0 at the floors"))
+        keyed.add("opening_drive")
+    desk = funnels.get("signal_desk")
+    if (desk is not None and desk.stages.get("below_bar", 0) > 0
+            and desk.stages.get("view_cleared_bar", 0) == 0 and "signal_desk" not in keyed):
+        n, sess = judged("signal_desk")
+        out.append(Hypothesis(
+            "signal_desk", None, "looser",
+            f"{desk.stages['below_bar']} cycles had a view under the act bar and none cleared it; "
+            "a shadow-only act threshold would let them write rows",
+            n, sess, "rows graded in dollars by the shadow loop",
+            "remove the shadow threshold if the independent mean net is not above 0 at the floors"))
+        keyed.add("signal_desk")
+    macd = funnels.get("macd_rsi")
+    if macd is not None and macd.cycles > 0 and macd.stages.get("no-signal", 0) >= macd.cycles * 0.9 \
+            and "macd_rsi" not in keyed:
+        n, sess = judged("macd_rsi")
+        out.append(Hypothesis(
+            "macd_rsi", "macd_rsi_rsi_low", "looser",
+            f"{macd.stages['no-signal']} of {macd.cycles} five-minute bars read no signal",
+            n, sess, "the version-window record after the change, graded by the shadow loop",
+            "revert the row if the independent mean net is not above 0 at the floors"))
+        keyed.add("macd_rsi")
+    return out[:limit]
+
+
+# ---------------------------------------------------------------------------- changes block
+
+_CHANGES_OPEN = "<!-- changes:begin -->"
+_CHANGES_CLOSE = "<!-- changes:end -->"
+
+
+def render_changes(changes: Sequence[Change]) -> str:
+    body = json.dumps([{"strategy": c.strategy, "key": c.key, "changed_at": c.changed_at.isoformat(),
+                        "retire_rule": c.retire_rule} for c in changes], indent=1)
+    return f"{_CHANGES_OPEN}\n```json\n{body}\n```\n{_CHANGES_CLOSE}"
+
+
+def parse_changes(text: str) -> list[Change]:
+    """The ``changes`` block of an earlier report. Unreadable entries are dropped, never guessed."""
+    start, end = text.find(_CHANGES_OPEN), text.find(_CHANGES_CLOSE)
+    if start < 0 or end < start:
+        return []
+    blob = text[start + len(_CHANGES_OPEN):end].replace("```json", "").replace("```", "").strip()
+    try:
+        data = json.loads(blob)
+    except ValueError:
+        return []
+    out: list[Change] = []
+    for item in data if isinstance(data, list) else []:
+        when = _aware(item.get("changed_at")) if isinstance(item, dict) else None
+        if when is None or not item.get("strategy") or not item.get("key"):
+            continue
+        try:
+            out.append(Change(str(item["strategy"]), str(item["key"]), when, str(item.get("retire_rule", ""))))
+        except ValueError:
+            continue
+    return out
+
+
+# ---------------------------------------------------------------------------- the review
+
+
+@dataclass(slots=True)
+class DayReview:
+    day: dt.date
+    generated_at: dt.datetime
+    open_rows: int
+    quality: DayQuality
+    coverage: Coverage
+    levels: Mapping[str, float]
+    cycles_with_r9: int
+    cycles_ingest_slow: int
+    funnels: Mapping[str, Funnel]
+    streams: Sequence[StreamStats]
+    paper_closed: Sequence[Mapping[str, Any]]
+    legs: Sequence[Leg]
+    triggers: Sequence[Trigger]
+    results: Sequence[LegResult]
+    market_wide: tuple[Mapping[str, int], Mapping[str, int]]
+    hypotheses: Sequence[Hypothesis]
+    changes: Sequence[Change]
+    judged_changes: Sequence[tuple[Change, Mapping[str, Any]]]
+    since_bump: Mapping[str, Mapping[str, Any]]
+    trades_by_kind: Sequence[str]
+    bar_source: str | None
+    notes: Sequence[str]
+
+
+def render_trades_by_kind(payload: Mapping[str, Any] | None, error: str | None = None) -> list[str]:
+    """Lines for the "trades by kind" section from ``tbot.web.trades_view.build_day``'s payload.
+
+    ``None`` says so plainly: the view was not wired in this build. Kinds stay apart: one block per
+    kind, never a pooled total."""
+    if payload is None:
+        return [error or "trades by kind: not wired in this build"]
+    lines: list[str] = []
+    kinds = payload.get("kinds") if isinstance(payload.get("kinds"), Mapping) else payload
+    for kind in ("paper", "shadow", "what_if", "blocked"):
+        block = kinds.get(kind) if isinstance(kinds, Mapping) else None
+        if block is None:
+            continue
+        lines.append(f"- {kind}: {json.dumps(block, default=str, sort_keys=True)[:1500]}")
+    return lines or ["trades by kind: the view returned no kinds"]
+
+
+def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
+                 snapshot_times: Sequence[dt.datetime], bar_set: BarSet | None,
+                 resolver: Callable[[Sequence[Leg]], Sequence[LegResult]] | None = None,
+                 refusal_cap: int | None = None,
+                 previous_changes: Sequence[Change] = (),
+                 trades_by_kind: Sequence[str] = ("trades by kind: not wired in this build",),
+                 notes: Sequence[str] = (), top_legs: int = 5) -> DayReview:
+    """Assemble the day. ``conn`` is a read-only connection; nothing here writes."""
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    session = session_for(day)
+    if session is None:
+        raise ValueError(f"{day} is not a trading day")
+    coverage = book_coverage(snapshot_times, session)
+    levels = level_minutes(load_capability_events(conn, day), session)
+    quality = day_quality(coverage, levels)
+    rejections = load_rejections(conn, day)
+    rows = load_day_predictions(conn, day)
+    try:
+        windows = all_degraded_windows(conn)
+    except sqlite3.Error:
+        windows = []
+    streams = group_streams(rows, windows)
+    by_strategy: dict[str, list[PredictionRow]] = {}
+    for row in rows:
+        by_strategy.setdefault(strategy_of_row(row), []).append(row)
+    funnels = build_funnels(rejections, load_macd_bars(conn, day), by_strategy)
+    since_bump = _since_bump(conn, day)
+    bars = bar_set.bars if bar_set else ()
+    legs = hindsight_legs(bars) if bars else []
+    triggers = causal_triggers(bars) if bars else []
+    top = sorted(legs, key=lambda leg: abs(leg.move), reverse=True)[:top_legs]
+    results = list(resolver(top)) if (resolver is not None and top) else []
+    judged = []
+    for change in previous_changes:
+        started = _bump_or(conn, change)
+        judged.append((change, judge_change(_rows_since(conn, change.strategy, started, day), started)))
+    hypotheses = hypothesis_lines(streams, funnels, quality, since_bump=since_bump, refusal_cap=refusal_cap)
+    lines = list(notes)
+    if bar_set is not None and bar_set.unmatched:
+        lines.append(f"{bar_set.unmatched} final bar line(s) named no readable version and were left out")
+    return DayReview(
+        day=day, generated_at=now, open_rows=sum(1 for r in rows if not r.resolved), quality=quality,
+        coverage=coverage, levels=levels,
+        cycles_with_r9=len({r.as_of for r in rejections if r.rule_code == "R9"}),
+        cycles_ingest_slow=len({r.as_of for r in rejections if r.rule_code == "INGEST_SLOW"}),
+        funnels=funnels, streams=streams, paper_closed=load_paper_closed(conn, day), legs=top,
+        triggers=triggers, results=results, market_wide=market_wide_risk(rejections),
+        hypotheses=hypotheses, changes=list(previous_changes), judged_changes=judged,
+        since_bump=since_bump, trades_by_kind=trades_by_kind,
+        bar_source=bar_set.source if bar_set else None, notes=lines)
+
+
+def _bump_or(conn: sqlite3.Connection, change: Change) -> dt.datetime:
+    """When a change's window starts: the strategy's parameter-version bump for a tunable key,
+    otherwise the change time the review recorded. The later of the two is never taken: a recorded
+    change time is the operator's own."""
+    from tbot.learning.tier_promotion import TUNABLE_KEYS, current_parameter_version
+
+    if change.key in TUNABLE_KEYS.get(change.strategy, ()):
+        try:
+            _, started = current_parameter_version(conn, change.strategy)
+        except sqlite3.Error:
+            started = None
+        if started is not None:
+            return started
+    return change.changed_at
+
+
+def _since_bump(conn: sqlite3.Connection, day: dt.date) -> dict[str, dict[str, Any]]:
+    from tbot.learning.tier_promotion import current_parameter_version
+
+    out: dict[str, dict[str, Any]] = {}
+    for strategy in SHADOW_STRATEGIES:
+        try:
+            _, started = current_parameter_version(conn, strategy)
+            tags = _tags(strategy)
+            rows = [r for r in load_shadow_predictions(conn, end=day) if r.signal in tags]
+        except sqlite3.Error:
+            continue
+        info = judge_change(rows, started)
+        off, reasons = off_recommended(after_bump(rows, started), info["sessions"])
+        info.update(off=off, off_reasons=reasons, started_at=started.isoformat() if started else None)
+        out[strategy] = info
+    return out
+
+
+def _rows_since(conn: sqlite3.Connection, strategy: str, started_at: dt.datetime,
+                day: dt.date) -> list[PredictionRow]:
+    """The strategy's own prediction rows from the Eastern date of ``started_at`` through ``day``. A
+    change is judged over every session since it, not only today's."""
+    tags = _tags(strategy)
+    try:
+        rows = load_shadow_predictions(conn, start=started_at.astimezone(ET).date(), end=day)
+    except sqlite3.Error:
+        return []
+    return [r for r in rows if r.signal in tags]
+
+
+def _tags(strategy: str) -> tuple[str, ...]:
+    from tbot.learning.tier_promotion import STRATEGY_TAGS
+
+    return STRATEGY_TAGS[strategy]
+
+
+# ---------------------------------------------------------------------------- the markdown
+
+
+def _money(value: float | None) -> str:
+    return "unknown" if value is None else f"{'-' if value < 0 else ''}${abs(value):,.2f}"
+
+
+def _stage_line(f: Funnel) -> str:
+    if not f.stages:
+        return "no cycles recorded"
+    parts = [f"{name} {n}" for name, n in sorted(f.stages.items(), key=lambda kv: (-kv[1], kv[0]))]
+    return "; ".join(parts)
+
+
+def render_markdown(review: DayReview) -> str:
+    """The report. Every count carries its floor word; a degraded day carries facts and no hypothesis."""
+    gen = review.generated_at.astimezone(ET)
+    out: list[str] = []
+    w = out.append
+    w(f"# End-of-day review, {review.day:%a %d %b %Y}")
+    w("")
+    w(f"Generated {gen:%H:%M} ET, {review.open_rows} rows still open (rows from the last hour resolve "
+      "after the close, so an early run is not final). Read-only: no value was set and no row written.")
+    w("")
+    w("## 1. Data quality first")
+    w("")
+    w(f"- Coverage: {review.coverage.describe()}.")
+    lv = ", ".join(f"{k} {v:.0f} min" for k, v in sorted(review.levels.items())) or "no capability events read"
+    w(f"- Capability level in the session: {lv} (L3 is the normal level here).")
+    w(f"- Cycles with an R9 (quote too old) row: {review.cycles_with_r9}; cycles over the ingest budget: "
+      f"{review.cycles_ingest_slow}.")
+    if review.quality.degraded:
+        w(f"- **DEGRADED DAY: facts only, no hypothesis.** {'; '.join(review.quality.reasons)}.")
+    else:
+        w("- Not degraded: coverage and capability level were normal.")
+    for note in review.notes:
+        w(f"- Note: {note}")
+    w("")
+    w("## 2. What each strategy did")
+    w("")
+    w("Independent count = non-overlapping hold windows (`independent_rows`). A raw sum of overlapping "
+      "rows overstates and is shown only as such. Under 30 independent trades every result is "
+      f"\"{INSUFFICIENT}\".")
+    w("")
+    if review.paper_closed:
+        w("Paper (real orders, after fees, from the post-mortem record):")
+        for row in review.paper_closed:
+            w(f"- {row.get('strategy') or 'unattributed'} {row.get('occ_symbol')}: net {_money(row.get('net'))} "
+              f"({row.get('status')})")
+    else:
+        w("Paper: no closed real trade today.")
+    w("")
+    w("| Strategy | Kind | Stream | Rows | Contracts | Independent n | Wins | Net (independent) | Raw net (overlapping, overstates) | Unknown | Open | Floor |")
+    w("|---|---|---|---|---|---|---|---|---|---|---|---|")
+    for s in review.streams:
+        w(f"| {s.strategy} | {s.kind} | {s.label} | {s.rows} | {s.contracts} | {s.independent_n} | "
+          f"{s.independent_wins} | {_money(s.independent_net)} | {_money(s.raw_net)} over {s.graded} graded "
+          f"({s.raw_wins} W, {s.raw_losses} L) | {s.unknown} | {s.open} | {s.floor} |")
+    if not review.streams:
+        w("| none | | | 0 | | | | | | | | |")
+    w("")
+    w("**Trades by kind** (the dashboard's Trades view, one builder for page and file):")
+    for line in review.trades_by_kind:
+        w(line)
+    w("")
+    w("## 3. Why it did not trade (the funnel)")
+    w("")
+    w("The first stage that stopped each cycle, in the code's order. Cycles are those with at least one "
+      f"`rejection` row. A note of {CLIP_LIMIT} characters that lost its end is \"{UNKNOWN_CLIPPED}\" "
+      "and is not guessed at. A rule is the sole blocker only when no other rule failed with it.")
+    w("")
+    for strategy in STRATEGIES:
+        f = review.funnels[strategy]
+        w(f"**{strategy}**: {f.cycles} cycles. Stages: {_stage_line(f)}. Read from the note: {f.read}; "
+          f"not readable: {f.not_read}.")
+        if f.desk_views:
+            w(f"  - Desk readings: {', '.join(f'{k} {n}' for k, n in sorted(f.desk_views.items()))}.")
+        if f.refusing:
+            sole = ", ".join(f"{k} {n}" for k, n in sorted(f.sole.items())) or "none"
+            anyr = ", ".join(f"{k} {n}" for k, n in sorted(f.refusing.items()))
+            w(f"  - Risk rules, from {f.prediction_rows} prediction rows: failed {anyr}; sole blocker: {sole}.")
+        w("")
+    anyr, sole = review.market_wide
+    w("Risk-rule rows with no strategy recorded (the `rejection` table has no strategy column): "
+      f"failed {', '.join(f'{k} {n}' for k, n in sorted(anyr.items())) or 'none'}; sole blocker per "
+      f"contract and cycle: {', '.join(f'{k} {n}' for k, n in sorted(sole.items())) or 'none'}.")
+    w("")
+    w("## 4. Opportunities in the day's data")
+    w("")
+    w(f"Bar source: {review.bar_source or 'no bars read'} (one source, final bars only).")
+    w("")
+    w("### 4a. Causal triggers (bars through minute t only; only these can become a rule)")
+    w("")
+    kinds = Counter(t.kind for t in review.triggers)
+    w("Counts: " + (", ".join(f"{k} {n}" for k, n in sorted(kinds.items())) or "none") + ".")
+    for t in review.triggers[:12]:
+        w(f"- {t.at.astimezone(ET):%H:%M} ET {t.kind} {t.direction} at {t.close:.2f} ({t.detail})")
+    w("")
+    w("### 4b. Hindsight legs (a ceiling on what existed: NOT A RULE)")
+    w("")
+    w("The pivots of a zig-zag are known only afterwards. Contract = an approximate re-pick from ONE "
+      "recorded book snapshot (not the bot's picker); P&L = bid at the leg's end minus ask at entry, times 100, "
+      "before fees. A hindsight upper bound.")
+    w("")
+    w("| Leg (ET) | Move | Label | Pick | Ask | P&L at leg end | Note |")
+    w("|---|---|---|---|---|---|---|")
+    for leg in review.legs:
+        mine = [r for r in review.results if r.leg is leg]
+        if not mine:
+            w(f"| {leg.start.astimezone(ET):%H:%M}-{leg.end.astimezone(ET):%H:%M} | {leg.move:+.2%} | "
+              f"{leg.label} | not picked | | | no book read |")
+        for r in mine:
+            w(f"| {leg.start.astimezone(ET):%H:%M}-{leg.end.astimezone(ET):%H:%M} | {leg.move:+.2%} | "
+              f"{leg.label} | {r.kind}: {r.pick.occ_symbol if r.pick else 'none'} | "
+              f"{('$' + format(r.pick.ask, '.2f')) if r.pick else ''} | {_money(r.pnl)} | {r.note} |")
+    w("")
+    w("## 5. Hypotheses for the shadow tuning (template, no model, no value)")
+    w("")
+    if review.quality.degraded:
+        w("None: the day was degraded. An outage is not a market condition.")
+    elif not review.hypotheses:
+        w("None from today's numbers.")
+    for i, h in enumerate(review.hypotheses, 1):
+        w(f"{i}. {h.line()}")
+    w("")
+    w("Rules of this step: shadow settings only (never a `long_term_*` key, a risk rule, "
+      "`learning_act_threshold`, `chart_cap`, a prod-pinned key); one change per strategy per evening; each "
+      "change is judged only on trades after its version bump; a failed shadow strategy is switched off by its "
+      "`<strategy>_enabled` row and never deleted. His 18 Nov 14:18 request to tune each evening is a "
+      "decision, not a finding. Paper items go to \"needs your word\" and are never set here.")
+    w("")
+    w("### Earlier changes, judged on trades after each")
+    w("")
+    if not review.judged_changes:
+        w("No change was recorded in an earlier report.")
+    for change, info in review.judged_changes:
+        w(f"- {change.strategy} `{change.key}` changed {change.changed_at.astimezone(ET):%d %b %H:%M} ET: "
+          f"{info['independent_n']} independent trades, {info['wins']} wins, net {_money(info['net'])}, "
+          f"{info['sessions']} sessions: {floor_word(info['independent_n'], info['sessions'])}. "
+          f"Retire rule: {change.retire_rule}")
+    w("")
+    w("## 6. Changes record (read by the next review)")
+    w("")
+    w(render_changes(review.changes))
+    w("")
+    w("Not claimed: any edge. A what-if loss is a check on a hypothesis, not a measurement of a strategy.")
+    w("")
+    return "\n".join(out)
+
+
+# ---------------------------------------------------------------------------- reading the book
+
+_BOOK_DIR = "option_book"
+
+
+def book_snapshot_index(root: str | Path, day: dt.date) -> list[tuple[dt.datetime, str]]:
+    """``(taken_at, snapshot_key)`` of every snapshot recorded for ``day``, oldest first. Reads three
+    columns of each file; nothing else leaves the disk."""
+    import pyarrow.parquet as pq
+
+    directory = Path(root) / _BOOK_DIR / f"date={day.isoformat()}"
+    seen: dict[str, dt.datetime] = {}
+    if not directory.is_dir():
+        return []
+    for path in sorted(directory.glob("*.parquet")):
+        try:
+            table = pq.read_table(path, columns=["snapshot_key", "snapshot_ts"])
+        except Exception:                                # an unreadable file is skipped, not fatal
+            continue
+        for key, ts in zip(table.column("snapshot_key").to_pylist(), table.column("snapshot_ts").to_pylist(),
+                           strict=False):
+            if key is not None and ts is not None:
+                seen[key] = ts if ts.tzinfo else ts.replace(tzinfo=dt.UTC)
+    return sorted((ts, key) for key, ts in seen.items())
+
+
+def load_snapshots(root: str | Path, day: dt.date, keys: Sequence[str]) -> dict[str, Any]:
+    """The named snapshots, each one source. A snapshot that mixes sources is refused whole."""
+    import pyarrow.parquet as pq
+
+    from tbot.research.option_book_replay import BOOK_COLUMNS, SCHEMA, _snapshots_from
+
+    directory = Path(root) / _BOOK_DIR / f"date={day.isoformat()}"
+    rows: dict[tuple[str, str], tuple[Any, dict[str, Any]]] = {}
+    for path in sorted(directory.glob("*.parquet")) if directory.is_dir() else []:
+        try:
+            table = pq.read_table(path, schema=SCHEMA, columns=list(BOOK_COLUMNS),
+                                  filters=[("snapshot_key", "in", list(keys))])
+        except Exception:
+            continue
+        data = table.to_pydict()
+        for i in range(table.num_rows):
+            row = {name: data[name][i] for name in BOOK_COLUMNS}
+            rows[(row["snapshot_key"], row["occ_symbol"])] = (row["recorded_at"], row)
+    return {snap.snapshot_key: snap for snap in _snapshots_from(rows.values(), day)}
+
+
+def opportunity_results(legs: Sequence[Leg], index: Sequence[tuple[dt.datetime, str]],
+                        loader: Callable[[Sequence[str]], Mapping[str, Any]],
+                        *, entry_delay_min: int = 4) -> list[LegResult]:
+    """For each leg and each pick kind: the entry snapshot is the first one four minutes into the leg,
+    the exit snapshot the first one at its end; both are loaded by key and nothing else is read."""
+    wanted: list[tuple[Leg, tuple[dt.datetime, str] | None, tuple[dt.datetime, str] | None]] = []
+    keys: list[str] = []
+    for leg in legs:
+        ent = first_at_or_after(index, leg.start + dt.timedelta(minutes=entry_delay_min))
+        ext = first_at_or_after(index, leg.end)
+        wanted.append((leg, ent, ext))
+        keys.extend(k for _, k in (x for x in (ent, ext) if x is not None))
+    snaps = loader(sorted(set(keys))) if keys else {}
+    out: list[LegResult] = []
+    for leg, ent, ext in wanted:
+        for kind in ("short", "long_term"):
+            out.append(leg_result(leg, kind, snaps.get(ent[1]) if ent else None,
+                                  snaps.get(ext[1]) if ext else None))
+    return out
