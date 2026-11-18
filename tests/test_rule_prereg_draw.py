@@ -232,6 +232,29 @@ def test_list_c_blocks_were_drawn_beside_each_other():
                for a, b in itertools.pairwise(starts)), starts
 
 
+def _one_stretch(length):
+    """Only ``length`` consecutive sessions of 2024 may be drawn, all of one volatility."""
+    days = [d for d in weekdays() if d.year == 2024][:length]
+    keep = set(days)
+    return frame(excluded={d: "held: bought quotes on disk" for d in weekdays() if d not in keep},
+                 vol=lambda d: 0.5)
+
+
+def test_list_c_blocks_were_placed_beside_each_other_when_the_frame_had_no_room():
+    """40 sessions hold two blocks 30 apart, never three: the draw refuses, it does not crowd."""
+    with pytest.raises(prereg.DrawError, match="could be placed"):
+        prereg.build_content(_one_stretch(40), [], list_size=4)
+
+
+def test_list_c_blocks_in_a_tight_frame_were_not_thirty_sessions_apart():
+    content = prereg.build_content(_one_stretch(75), [], list_size=4)
+    order = [s.session.isoformat() for s in sorted(_one_stretch(75), key=lambda s: s.session)]
+    starts = sorted(order.index(b["sessions"][0]) for b in content["lists"]["C"]["blocks"])
+    assert len(starts) == 3
+    assert all(b - a >= prereg.C_BLOCK_SESSIONS + prereg.C_GAP_SESSIONS
+               for a, b in itertools.pairwise(starts)), starts
+
+
 def test_list_c_blocks_all_came_from_one_volatility_state():
     cells = [b["cell"] for b in CONTENT["lists"]["C"]["blocks"]]
     assert len({cell.split("|")[1] for cell in cells}) == 3, cells
