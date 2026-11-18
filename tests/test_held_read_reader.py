@@ -1,10 +1,10 @@
 """HELD-WATCH-ACT (17 Nov 2026), the request: ``HeldReader``, the one batched read the engine sends
 for the held lots that have no fresh chain quote.
 
-The venue's ceiling is 60 requests per 60 s per ``app_key`` per endpoint and no margin is left below
-it (CLAUDE.md section 2), so every test here is named after a way the read could have spent a window
-the scan needed, gone out uncounted, gone out twice, or handed the exit stage a price nobody could
-date. Fakes and a fake clock throughout: no network, no sleeping.
+The shared option-snapshot window is the builder's own (240 a minute since R4) and a 429 shuts the
+shared breaker for 900 s (CLAUDE.md section 2), so every test here is named after a way the read
+could have spent a window the scan needed, gone out uncounted, gone out twice, or handed the exit
+stage a price nobody could date. Fakes and a fake clock throughout: no network, no sleeping.
 """
 from __future__ import annotations
 
@@ -13,7 +13,11 @@ import datetime as dt
 from types import SimpleNamespace
 
 from tbot.data.held_read import MAX_STAMP_AHEAD_S, HeldRead, held_read_age_s
-from tbot.data.webull_chain import SYMBOLS_PER_REQUEST
+from tbot.data.webull_chain import (
+    SNAPSHOT_REQUESTS_PER_60S,
+    SYMBOLS_PER_REQUEST,
+    WebullChainBuilder,
+)
 from tbot.data.webull_held_read import HeldReader
 from tests.test_risk_rules import quote
 
@@ -115,6 +119,25 @@ def test_the_exit_read_sent_two_requests_for_one_cycle():
     result = reader_of(reader, limiter)(many)
     assert len(reader.asked) == 1 and len(limiter.recorded) == 1
     assert len(reader.asked[0]) == SYMBOLS_PER_REQUEST and result.requests == 1
+
+
+def test_the_exit_read_was_counted_on_the_window_the_builder_really_has(tmp_path):
+    """Counted on the REAL builder's limiter, at the builder's own cap (240 a minute since R4): one
+    request is one entry in that window, and a window the scan has spent is a skip. No number of
+    this module's own."""
+    builder = WebullChainBuilder(SimpleNamespace(), tmp_path, rate_ledger_dir=tmp_path)
+    limiter = builder._snapshot_limiter
+    assert limiter.remaining(NOW) == SNAPSHOT_REQUESTS_PER_60S
+    reader = Reader({OCC: answer()})
+    result = reader_of(reader, limiter)([OCC])
+    assert result.requests == 1 and limiter.remaining(NOW) == SNAPSHOT_REQUESTS_PER_60S - 1
+    for _ in range(SNAPSHOT_REQUESTS_PER_60S - 1):          # the parallel scan spends the rest
+        limiter.record(NOW)
+    assert limiter.remaining(NOW) == 0
+    asked = len(reader.asked)
+    skipped = reader_of(reader, limiter)([OCC])
+    assert len(reader.asked) == asked and skipped.requests == 0
+    assert "no request to spare" in (skipped.skipped or "")
 
 
 def test_a_cycle_with_nothing_to_read_spent_a_request():

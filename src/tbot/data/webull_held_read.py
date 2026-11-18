@@ -14,13 +14,23 @@ read exists for. This is the cycle's OWN request, so it asks whenever the host i
 (:meth:`WebullQuotes.held_hold_reason`: the shared breaker or the watch breaker open) and the
 shared window has a request to spare.
 
-**The rate rule.** Webull's ceiling is 60 requests per 60 s per ``app_key`` per endpoint
-(CLAUDE.md section 2) and there is no margin left below it. This request is counted on the SAME
-:class:`~tbot.data.webull_chain._RollingRequestLimiter` the scan and the watch count on, and so on
-the same ledger file other processes read; it is counted BEFORE it is sent (so nothing below can
-forget it), it goes out only when the window shows at least one request to spare, and it never
-waits -- a full window is a skip, said in :attr:`HeldReadResult.skipped`. One request a cycle, at
-most: with no held lot short of a fresh quote it sends none.
+**The rate rule.** This request is counted on the SAME
+:class:`~tbot.data.webull_chain._RollingRequestLimiter` the scan and the watch count on
+(``WebullChainBuilder._snapshot_limiter``, so the same ledger file other processes read). Its
+size is the builder's own cap, ``SNAPSHOT_REQUESTS_PER_60S``, which R4 raised to 240 a minute on
+17 Nov 2026; this module hard-codes no number. Whether the vendor's own ceiling is that high is
+not claimed (CLAUDE.md section 2): a 429 opens the shared breaker for 900 s whatever the cap says.
+The request is counted BEFORE it is sent (so nothing below can forget it), goes out only when the
+window shows at least one request to spare, and never waits -- a full window is a skip, said in
+:attr:`HeldReadResult.skipped`. One request a cycle, at most: with no held lot short of a fresh
+quote it sends none.
+
+**R4's scan is finished before this runs.** ``Engine.tick`` calls the chain fetch synchronously,
+and R4's dispatcher (``_ask_parallel``) returns only when nothing is in flight, so no scan request
+is outstanding at the exit stage and this request never interleaves with the breaker counting R4
+does in send order. The request counts its OUTCOME as the watch's does (``held_snapshot``): a
+timeout on the watch path's own breaker, anything else through the shared, locked
+``_record_failure``, so a 429 still opens the shared breaker for its full cooldown.
 
 Not touched, on purpose: ``tbot.data.webull_chain`` (the chain fetch and the scan's own request
 accounting are another change's) -- the limiter arrives here as an argument, taken from the

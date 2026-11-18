@@ -136,14 +136,15 @@ from tbot.data.spot import (
 )
 from tbot.data.watch_bars import RequestGate as MacdRsiWatchGate
 from tbot.data.webull_bars import WebullBarBook
-from tbot.data.webull_chain import SOURCE_NAME as WEBULL_CHAIN_SOURCE_NAME
 from tbot.data.webull_chain import (
+    SNAPSHOT_REQUESTS_PER_60S,
     WATCH_NOISE_RESERVE,
     SelectionBand,
     WebullChainBuilder,
     judge_held_quote,
     usable_quote_stamp,
 )
+from tbot.data.webull_chain import SOURCE_NAME as WEBULL_CHAIN_SOURCE_NAME
 from tbot.data.webull_held_read import HeldReader
 from tbot.data.webull_quotes import (
     CONNECT_TIMEOUT_S,
@@ -9636,8 +9637,9 @@ def _report_held_read(config: dict, built_in: dict, rows: dict, env,
             line = (f"held read: ON, {mode}. When a held long_term lot has no chain quote fresher "
                     f"than {bound:.0f}s, ONE batched read of its contract is sent just before the "
                     f"exit stage (at most one option request a cycle, none on a healthy cycle, "
-                    f"counted on the shared 60-per-60s window and never waited for, skipped when "
-                    f"the window has no room or a breaker is open); {what}, off the printed bid "
+                    f"counted on the shared option-snapshot window the scan and the watch count on "
+                    f"({SNAPSHOT_REQUESTS_PER_60S} a minute since R4) and never waited for, skipped "
+                    f"when the window has no room or a breaker is open); {what}, off the printed bid "
                     f"of a two-sided quote the venue stamped (the stamp no more than 5s ahead of "
                     f"this machine's clock and no more than {bound:.0f}s old at the decision), "
                     f"through the same exit decision and the same order path as every other "

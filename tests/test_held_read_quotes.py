@@ -74,6 +74,23 @@ def test_a_429_on_the_exit_read_was_not_booked_as_the_exit_read_s_own_trouble():
     assert q.breaker_reason() is None and q.held_hold_reason() is None
 
 
+def test_the_scan_sent_nothing_behind_a_429_the_exit_read_met():
+    """With R4 the scan's workers ask through ``snapshot_attempt``. A 429 met by the exit read opens
+    the SHARED breaker, so the scan's next attempt is never sent (and so never counted): the exit
+    read cannot be the request that lets the scan re-probe a host that just said stop."""
+    clock = _Clock(t=100.0)
+    q, api = _quotes(clock, lambda n, c: _rate_limited() if n == 1 else None)
+    assert q.held_snapshot(_symbols(5)) == {} and len(api.times) == 1
+    clock.t += 60.0
+    attempt = q.snapshot_attempt(_symbols(5))
+    assert attempt.sent_at is None and attempt.answers == {}, "the scan was sent behind a 429"
+    assert len(api.times) == 1
+    q.settle_snapshot_attempt(attempt)                      # never sent, so never counted
+    assert q.breaker_reason() is not None
+    clock.t += BREAKER_COOLDOWN_S
+    assert q.snapshot_attempt(_symbols(5)).sent_at is not None
+
+
 def test_a_timeout_on_the_exit_read_blinded_the_scan_s_reader():
     """Three exit-read timeouts open the watch-path breaker, never the shared one: the scan's own
     reader is untouched and its request still goes."""

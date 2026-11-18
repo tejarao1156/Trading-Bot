@@ -121,6 +121,8 @@ def test_the_boot_line_named_the_value_and_the_source_of_the_mode(caplog):
     assert "may SELL a held long_term lot's stop or target" in line
     assert "ONE batched read" in line and "30s" in line and "5s ahead" in line
     assert "No other strategy's lot is read" in line and "NOT a measured edge" in line
+    from tbot.data.webull_chain import SNAPSHOT_REQUESTS_PER_60S
+    assert f"({SNAPSHOT_REQUESTS_PER_60S} a minute since R4)" in line and "60-per-60s" not in line
     assert "same exit decision and the same order path" in line
 
 

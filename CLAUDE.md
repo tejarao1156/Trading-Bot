@@ -866,8 +866,8 @@ request conflicts with one, say so before building.
   (2) at the top of `Engine._run_exits`, a held `long_term` lot at this broker's venue whose chain
   quote is missing or older than the exits' own fresh-bid bound (30 s) is read: ONE batched request
   (`tbot.data.webull_held_read.HeldReader`, `Engine.held_reads`), sent before any exit is decided,
-  inside the session, counted on the scan's own rolling 60-per-60-s window BEFORE it goes, and
-  never waited for (a full window, an open breaker or no reader path is a stated skip); a healthy
+  inside the session, counted on the scan's own rolling option-snapshot window (the builder's cap,
+  240 a minute since R4; this code hard-codes no number) BEFORE it goes, and never waited for (a full window, an open breaker or no reader path is a stated skip); a healthy
   cycle sends nothing, and the most one cycle sends is one request; (3) the lot's quote AND its mark
   both come from that one read -- never a stale mark beside a fresh spread, which fires a false stop
   (`test_a_stale_mark_was_paired_with_a_fresh_spread`) -- and the exit decision is the SAME
@@ -889,6 +889,22 @@ request conflicts with one, say so before building.
   byte (one shared loop, `_held_batches`), behind `held_hold_reason`, which holds only for an open
   shared breaker or the watch path's own transient breaker. A 429 on it opens the shared breaker for
   its full 900 s like any other request, and that blinds this read too.
+  **With R4 (17 Nov 2026, commit J = 01e42846), merged into this branch.** `WebullChainBuilder.
+  _snapshot_limiter` is still the builder's window and the reader is handed that same object
+  (`test_a_chain_builder_that_hid_its_request_window_left_the_read_unwired` fails the build if R4
+  renames it). R4's parallel scan has finished before the exit stage (`fetch_chain` is synchronous and
+  `_ask_parallel` returns only when nothing is in flight), so the read never interleaves with the
+  breaker counting R4 does in send order. `held_snapshot` counts its outcome the way the watch's
+  request always has: a timeout on the watch path's own breaker, anything else through the shared,
+  locked `_record_failure`, so a 429 still opens the shared breaker for its full 900 s and a read
+  after that sends nothing (`test_a_429_on_the_exit_read_was_not_booked_as_the_exit_read_s_own_trouble`,
+  and `snapshot_attempt` sends nothing behind it: `test_the_scan_sent_nothing_behind_a_429_the_exit_read_met`).
+  **The watch's silence is not changed by L2.** `watch_hold_reason` still holds while the shared reader
+  counts a failure, so a held lot's watch ticks stay silent after a scan that ends with failures above
+  zero, until the next scan answers; a held read neither clears that count nor needs the watch awake.
+  What L2 changes is the engine: a `long_term` lot no longer depends on the watch being awake to get
+  a fresh price for its stop or target. Whether to let a held read's success clear that count (and so
+  wake the watch) is a separate decision: it would change R4's send-order counting, so it is not done.
   **The four things.** Writer, and its cycle: `HeldReader`, once in the exit stage of a cycle that
   has a `long_term` lot short of a fresh quote. Reader, and where it is seen: `Engine._run_exits`
   (the decision, the order's `book` and `printed_bid` meta, the exit line, `last_exit_look` /
@@ -923,8 +939,10 @@ request conflicts with one, say so before building.
   limits, said so the reviewer need not look for them:** a single wrong print within the stop distance
   can sell a lot -- the brief's confirmation rule for a stop (O2) is NOT built, so this still waits
   for the operator's decision; a quiet contract whose own stamp is older than 30 s gets no sale and
-  costs one request a cycle; the request window has no margin below the vendor's 60 (the section 2
-  entry) and a 429 blinds the read for 900 s, which puts the lot back to HOLD; latency, answer rate
+  costs one request a cycle; the request window is the one R4 raised to 240 a minute (the section 2
+  entry says the vendor's own ceiling is not known to be that high, and "not claimed: that 240 is
+  safe"), and a 429 opens the shared breaker for 900 s, which blinds the read and puts the lot back
+  to HOLD; latency, answer rate
   and whether the one-batch request answers while the 20-symbol scan batches time out are inferred
   from the watch's record and NOT measured live. Files: `src/tbot/data/held_read.py` (new),
   `src/tbot/data/webull_held_read.py` (new), `src/tbot/data/webull_quotes.py`, `src/tbot/engine.py`
