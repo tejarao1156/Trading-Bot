@@ -237,7 +237,7 @@ request conflicts with one, say so before building.
   (This entry first named the 04:00 council pass as the spender. That was wrong, and the
   adversarial review corrected it.)
 
-  **What changes (`src/tbot/llm/shadow.py` only).** (1) An empty free pool no longer raises.
+  **What changes (`src/tbot/llm/shadow.py`, and `src/tbot/llm/gate.py` for item 7).** (1) An empty free pool no longer raises.
   Every question goes straight to the paid fallback, through the same `_ask_review_panel`
   branch as before: `council_paid_models.resolve_paid_panel()` (the three confirmed models;
   a `:batch` id stays structurally rejected in two places), reserved before the send and
@@ -275,7 +275,23 @@ request conflicts with one, say so before building.
   bind across attempts: an UNKNOWN row counts at its reserved worst case, so a retry after
   an outage uses part of the same day ceiling and a new key is not a new budget. This
   cures a failed call that did not open the gate's circuit breaker (a 408, or one or two
-  failed calls in a row). It does not cure the breaker itself: see "Not fixed".
+  failed calls in a row); item 7 is the breaker itself.
+  (7) **The council circuit breaker never closed again once it opened; fixed**
+  (`COUNCIL_PROBE_ID` in `src/tbot/llm/gate.py`,
+  `tests/test_the_council_breaker_never_closed_after_it_opened.py`). Three failures in a row
+  (5xx or 429) open `COUNCIL_KEY` for 300 s. `LiveGate.admit_council_call` then let the
+  half-open probe through, but `LiveGate._recheck_council` asked `breaker.allow` again with
+  no probe id and was refused, so the probe was never sent, no outcome was ever recorded,
+  and the key stayed "probing" until the sidecar restarted. The parameter council, the
+  per-trade advisory and the daily review share that key, so all three were shut together
+  (shown on the old code: admit True, recheck False, still refused five hours later). Both
+  calls now pass one shared probe id, as the pinned path passes `call_key` at both steps.
+  The id is shared, not per ticket, because each pass first takes a pass-level ticket and
+  releases it with no outcome, and a per-ticket id would let that ticket hold the probe. A
+  successful probe closes the key, a failed one re-opens it with the normal backoff, and the
+  thresholds and cooldowns are unchanged. The test covers the gate sequence, a failed
+  probe's backoff, a probe that never reports, each of the three consumers through the real
+  egress, and the daily review through a real pass.
 
   **Inside the model boundary, unchanged.** No numeric field exists anywhere a model's reply
   originates a value (`ParamCouncilAnswer`, `TooStrictAnswer`: a closed enum and a
@@ -289,31 +305,26 @@ request conflicts with one, say so before building.
   **Not claimed.** That the paid models give a useful review. They were confirmed as
   reachable and returning well-formed JSON on 9 Nov, never as giving a correct opinion. Each
   night the review now uses the paid models, since the free pool is empty by 16:15 every day.
-  **Not fixed, found by this fix round:** the council circuit breaker never closes again
-  once it opens. Three consecutive 5xx or 429 replies on `COUNCIL_KEY` open it for 300 s.
-  After that, `LiveGate.admit_council_call` lets the next call through as the half-open
-  probe, but `LiveGate._recheck_council` calls `breaker.allow` again without a probe id
-  and is refused, so the probe is never sent and its result is never recorded, and the
-  key stays "probing" for good. Shown on `HostBreaker` alone: admit True, recheck False,
-  and a later admit False five hours on. The council, the per-trade advisory and the daily
-  review share that key, so after three failures in a row all three are refused until the
-  sidecar restarts, and this fix cannot help in that case. The pinned path passes
-  `probe_id=ticket.call_key` and works. No test covers the council key's recovery. It is
-  outside this change and is left for the operator to decide.
   **Not fixed:** the advisory panel's free-tier spend. The 04:00 per-trade advisory panel
   still books 64 free requests a day against the 50-a-day allowance, so the free tier is
-  still unavailable to every later caller that day. Both ceilings are module constants, not settings rows, as before: there is no profile
-  to pin, because nothing here is reachable from a real order. **Deployment:** the sidecar is
-  a separate OS process and loads `shadow.py` at start, so it must be restarted to pick this
-  up; the next review is due 15 minutes after the next close. **Rollback** needs no settings
-  row: revert the commit, which restores the early raise and the old `panel_asked`. To stop
+  still unavailable to every later caller that day. **Not claimed:** a single-flight probe.
+  Any council ticket is the probe until an outcome is recorded, so council calls made at the
+  same moment in the half-open window would all pass. The sidecar's passes are sequential and
+  the first failure re-opens the key at once, so at most one failed call is expected per
+  cooldown. Both ceilings are module constants, not settings rows, as before: there is no
+  profile to pin, because nothing here is reachable from a real order. **Deployment:** the
+  sidecar is a separate OS process and loads `shadow.py` and `gate.py` at start, so it must
+  be restarted to pick this up; the next review is due 15 minutes after the next close.
+  **Rollback** needs no settings row: revert the commits, which restores the early raise,
+  the old `panel_asked` and the stuck council breaker. To stop
   the spend without reverting, remove the sidecar's credential (the same off switch the
   council and the model-proposed books already use); `_ask_daily_review` then returns
   before any question, so the review does not run and nothing is spent. That also stops the
   council and Jev's advisory, which share the key.
-  Files: `src/tbot/llm/shadow.py`. Tests:
+  Files: `src/tbot/llm/shadow.py`, `src/tbot/llm/gate.py`. Tests:
   `tests/test_no_usable_free_panel_left_the_daily_review_failing_every_day.py`,
   `tests/test_a_refused_paid_call_was_counted_as_asked_and_a_retry_could_not_ask_again.py`,
+  `tests/test_the_council_breaker_never_closed_after_it_opened.py`,
   `tests/test_a_quiet_night_was_recorded_as_done_with_nothing_written.py` (an empty free pool
   now raises only when the paid fallback also gives nothing).
 
