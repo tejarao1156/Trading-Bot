@@ -76,6 +76,22 @@ COUNCIL_KEY = (HOST, "council")
 listing GET's own breaker key, because the two are different kinds of failure --
 one GET against a public endpoint, one or more POSTs with a prompt to a rotating
 free-model roster -- and must not trip each other's breaker."""
+COUNCIL_PROBE_ID = "council"
+"""The probe id every council ticket passes to ``HostBreaker.allow``, at admission and
+again at the recheck. After a cooldown the breaker lets ONE probe through and refuses
+every caller that does not present that probe's id until its outcome is recorded. The
+pinned path presents ``call_key`` at both steps; the council path passed nothing, so the
+recheck of the very ticket just admitted was refused, the probe was never sent, and the key
+stayed "probing" for good: three failures in a row shut the parameter council, the
+per-trade advisory and the daily review (one key) until the sidecar restarted.
+
+One shared id, not one per ticket, on purpose. Every ``_ask_*`` pass takes its own
+pass-level ``admit_council_call()`` ticket and releases it with no outcome, and each call
+then admits and rechecks again: a per-ticket id would let the pass-level ticket hold the
+probe and refuse the calls it was taken for. With one id any council ticket is the probe
+until an outcome is recorded: a success closes the key, a failure re-opens it with the
+normal backoff (``HostBreaker.record_failure``), and a probe that never reports does not
+wedge the key."""
 
 
 class Refusal(StrEnum):
@@ -697,7 +713,7 @@ class LiveGate:
                 raise _Closed(Refusal.NOT_OWNER, "this process does not hold llm.lock")
             if self._kill_present():
                 raise _Closed(Refusal.KILL_FILE, str(self._kill_file))
-            if not self.breaker.allow(COUNCIL_KEY, now):
+            if not self.breaker.allow(COUNCIL_KEY, now, probe_id=COUNCIL_PROBE_ID):
                 raise _Closed(Refusal.BREAKER_OPEN, "the council breaker is open")
             return Admission(True, ticket=ticket)
         except _Closed as closed:
@@ -763,7 +779,7 @@ class LiveGate:
                 return Admission(False, Refusal.NOT_OWNER, "this process does not hold llm.lock")
             if self._kill_present():
                 return Admission(False, Refusal.KILL_FILE, str(self._kill_file))
-            if not self.breaker.allow(COUNCIL_KEY, now):
+            if not self.breaker.allow(COUNCIL_KEY, now, probe_id=COUNCIL_PROBE_ID):
                 return Admission(False, Refusal.BREAKER_OPEN, "the council breaker is open")
             return Admission(True, ticket=Ticket(
                 call_key="", market_date=market_date_of(now), model_id="", route=None,
