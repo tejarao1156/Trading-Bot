@@ -501,6 +501,8 @@ def test_the_purchase_order_was_not_registered():
     order = {row["row"]: row for row in CONTENT["purchase_order"]}
     assert list(order) == ["1", "2", "3", "4", "all"]
     assert "0.05/14" in order["2"]["rule"] and "1.28" in order["2"]["rule"]
+    assert ("list C is bought a block at a time: a purchase that names any session of a block "
+            "names all 10") in order["2"]["rule"]
     assert "$0.12 a session or less" in order["3"]["rule"] and "26" in order["3"]["rule"]
     assert "100 guard" in order["all"]["counted_cost"]
     assert prereg.purchase_order() == CONTENT["purchase_order"]
