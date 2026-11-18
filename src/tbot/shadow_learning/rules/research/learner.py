@@ -48,8 +48,16 @@ Student t with G - 1 degrees of freedom, two-sided on the fit window and one-sid
 window. A lot whose hold spans sessions puts the whole rule on **ISO-week** clusters, because lots
 that overlap in time are correlated across the sessions they cover. **A split is tested only if each
 of its four cells (low or high side, fit or confirm window) holds at least 30 lots AND at least 15
-distinct clusters**, so no split exists below about 150 closed lots. The variables of a dead family
-(``vocabulary.DEAD_FAMILY_MATCH``) are excluded.
+distinct clusters**. The variables of a dead family (``vocabulary.DEAD_FAMILY_MATCH``) are excluded.
+
+**What the floors cost, said plainly.** The binding floor is the 15 clusters in each CONFIRM cell,
+not the 30 lots. The confirm window is the newest 40% of the sessions, and both cells of a split fit
+in it only if it holds at least 15 sessions, so the first run needs at least about 38 sessions
+(15 / 0.4, :data:`MIN_SESSIONS_TO_TRY`): about 190 lots at 5 a session and 380 at 10, for a reading
+that varies from lot to lot inside a session. A reading that is the same for a whole session fills
+one cell with whole sessions, so it needs 30 confirm sessions: about 75 sessions in all. A rule whose
+lots are held over sessions is clustered by ISO week and needs at least about 38 weeks of lots. A
+long_term-style rule (a lot or two a session, held for days) therefore has no first look for months.
 
 **Multiplicity.** Holm's step-down adjustment is applied over EVERY split tried, on every run so
 far: the state file keeps the number tried, and the earlier runs' splits stay in the family as
@@ -122,7 +130,7 @@ from tbot.shadow_learning.rules.research import stage_engine
 
 __all__ = [
     "CLUSTERS_PER_CELL", "CONFIRM_ALPHA", "CONFIRM_MIN_SHARE", "EXIT_GRID", "FIT_ALPHA",
-    "FIT_SHARE", "LOTS_PER_SIDE", "NUDGE_FRACTION", "STATE_NAME", "STATE_SCHEMA", "VARIABLES",
+    "FIT_SHARE", "LOTS_PER_SIDE", "MIN_SESSIONS_TO_TRY", "NUDGE_FRACTION", "STATE_NAME", "STATE_SCHEMA", "VARIABLES",
     "ClosedLot", "Group", "LearnerOutcome", "LearnerStateDamaged", "Windows", "allowed_variables",
     "as_of_cutoff", "build_version", "closed_lots", "clustered_p", "dead_features",
     "exit_grid_status", "last_judgeable_registration", "load_state", "mistake_text",
@@ -135,8 +143,8 @@ FIT_SHARE = 0.60
 LOTS_PER_SIDE = stats.MIN_INDEPENDENT
 """Every cell of a split (side x window) needs this many closed lots (30)."""
 MIN_LOTS_TO_TRY = 4 * LOTS_PER_SIDE
-"""Fewer closed lots than this cannot fill four cells. A finding needs about 150 in practice,
-because a confirm window of 40% must hold 60."""
+"""Fewer closed lots than this cannot fill four cells of 30. It is a quick pre-check, not the
+binding floor: that is the 15 sessions in each confirm cell (:data:`MIN_SESSIONS_TO_TRY`)."""
 FIT_ALPHA = 0.05
 """Holm-adjusted, over every split tried on every run so far."""
 CONFIRM_ALPHA = 0.05
@@ -149,6 +157,9 @@ NUDGE_FRACTION = 1.0 / 3.0
 CLUSTERS_PER_CELL = stats.MIN_TRADING_DAYS
 """Every cell of a split also needs this many distinct sessions (15): the unit of evidence is the
 session, and 30 lots of three sessions are three observations."""
+MIN_SESSIONS_TO_TRY = math.ceil(CLUSTERS_PER_CELL / (1.0 - FIT_SHARE))
+"""The fewest sessions (weeks, for a rule whose lots are held over sessions) a first run can use:
+the confirm window, 40% of them, must hold 15 for a split whose two cells share every session. 38."""
 STATE_SCHEMA = "rule_loop_learner/1"
 STATE_NAME = "learner_state.json"
 ORIGIN = "learner"
@@ -943,8 +954,9 @@ def run_monthly(conn, *, out_dir: str | Path, rules_root: str | Path,
         lots, _left = closed_lots(conn, rule.rule_id, rule.version, tier, as_of=as_of)
         if len(lots) < MIN_LOTS_TO_TRY:
             reads.append(f"{rule.rule_id} v{rule.version}: insufficient: {len(lots)} closed "
-                         f"lots; four cells of {LOTS_PER_SIDE} need at least {MIN_LOTS_TO_TRY} "
-                         "(about 150 in practice)")
+                         f"lots; four cells of {LOTS_PER_SIDE} need at least {MIN_LOTS_TO_TRY}, "
+                         f"and {CLUSTERS_PER_CELL} sessions in each confirm cell need about "
+                         f"{MIN_SESSIONS_TO_TRY} sessions (weeks, for held lots) in all")
             continue
         frozen = state["frozen"].get(_frozen_key(rule))
         windows = split_windows(
