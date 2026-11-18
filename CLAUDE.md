@@ -222,12 +222,20 @@ request conflicts with one, say so before building.
   answered nothing. `Shadow._run_daily_review` raised before any question was asked
   whenever the free router offered no model at all (the QUIET-NIGHT-FIX of 15 Nov turned a
   silent return into this raise, which made the failure visible but did not remove it). The
-  free router offers no model because the 04:00 ET parameter-council pass books 64 free-tier
-  requests every day against the 50-a-day allowance (`llm_council_quota.sqlite3`: 64 on 11,
-  12, 13, 16 and 17 Nov), so at 16:15 `QuotaLedger.available` says the daily cap is reached.
-  The sidecar log shows no chat call at 16:15, 16:16 or 16:17 on 16 and 17 Nov, only the
-  raise. `daily_review_nightly.json` read `failed`, 3 attempts, `NoUsableDailyReviewPanel`.
-  So the fallback never ran on the exact night it was built for.
+  free router offers no model because the free-tier allowance is already spent. The spender
+  is the per-trade advisory panel (`Shadow._ask_trade_advisory`), not the parameter council:
+  `TRADE_ASKS_PER_PASS` is 4 candidates and `TRADE_PANEL_SIZE` is 4 free models, each call
+  books one request on the free-tier ledger, and 16 candidate asks make 64 requests, in
+  bursts at 04:00-04:04 ET in the sidecar log. `llm_council_quota.sqlite3` holds 64 on each
+  of 11, 12, 13, 16 and 17 Nov against the 50-a-day allowance, and the adversarial review
+  read 16 asks on each of those days on the trade-advisory board
+  (`llm_trade_board.json`; the council board was never written). The council's own primary
+  panel is paid and books nothing on that ledger. So at 16:15 `QuotaLedger.available` says
+  the daily cap is reached. The sidecar log shows no chat call at 16:15, 16:16 or 16:17 on
+  16 and 17 Nov, only the raise. `daily_review_nightly.json` read `failed`, 3 attempts,
+  `NoUsableDailyReviewPanel`. So the fallback never ran on the exact night it was built for.
+  (This entry first named the 04:00 council pass as the spender. That was wrong, and the
+  adversarial review corrected it.)
 
   **What changes (`src/tbot/llm/shadow.py` only).** (1) An empty free pool no longer raises.
   Every question goes straight to the paid fallback, through the same `_ask_review_panel`
@@ -238,14 +246,19 @@ request conflicts with one, say so before building.
   The fallback is still asked only when the free panel gave no usable answer.
   (2) **The ceilings are $0.10 a day and $2.50 a month** (`daily_review_paid_spend`,
   unchanged module constants, the 9 Nov values and Jev's own). When the ledger refuses a
-  call, the call is not sent, and the refusal code and detail (`DAY_USD`, `MONTH_USD`, and
-  the generic backstops) are said on the pass report and in the failure message, not only
-  in a log line. The structural worst case is 67 question-rounds at $0.0012071 =
+  call, the call is not sent and is not counted as asked (`panel_asked` and the board's
+  call total say what was sent, not what was tried), and the refusal code and detail
+  (`DAY_USD`, `MONTH_USD`, and the generic backstops) are said on the pass report and in
+  the failure message, not only in a log line. The structural worst case is 67 question-rounds at $0.0012071 =
   $0.0809 a day, or about $1.70 over 21 sessions, so the month ceiling is not expected to
-  bind before the day ceiling does. (3) The failure stays visible. If the free pool was
-  empty and no paid model answered anything in the whole pass, `NoUsableDailyReviewPanel` is
-  still raised before any board is written, so the existing retry budget and the
-  `failed` gate state apply and an empty night is never written as a successful day.
+  bind before the day ceiling does. (3) The failure stays visible, whatever the free pool
+  held. If no call answered anything in the whole pass (the free pool empty, or a free panel
+  that was asked and answered nothing, and the paid fallback silent or refused),
+  `NoUsableDailyReviewPanel` is raised before any board is written, so the existing retry
+  budget and the `failed` gate state apply and an empty night is never written as a
+  successful day. A pass that asked no model at all while a free pool existed is left as it
+  was. The message names the cause: a ledger refusal, a prompt the leak gate refused, or a
+  strategy's own exception.
   (4) A board row's `panel_asked` is now the number of models actually asked for that
   question (the free panel plus any paid calls), not `len(free panel)`. With an empty free
   pool the old value would have read "3 answered of 0 asked". (5) `_ask_review_panel` now
@@ -253,7 +266,16 @@ request conflicts with one, say so before building.
   scrubbed, the match never logged). This gap was real: this build's test found that a
   closed-question prompt carrying an OCC symbol went to all three paid models. The
   closed-question builders carry only counts and word buckets, so no live prompt is known to
-  trip it; the gate is a backstop, as the discussion prompt's own check already was.
+  trip it; the gate is a backstop, as the discussion prompt's own check already was. A
+  refused prompt is now also named on the pass report.
+  (6) **Each paid call's key carries the attempt number of the day** (`_ask_daily_review`
+  sets it). A call that reached the provider and failed (a 408 or a 5xx) leaves its ledger
+  row UNKNOWN, which the ledger never sends twice under the same key, so with one key per
+  day the retry budget of 3 passes could not re-ask a single such call. The ceilings still
+  bind across attempts: an UNKNOWN row counts at its reserved worst case, so a retry after
+  an outage uses part of the same day ceiling and a new key is not a new budget. This
+  cures a failed call that did not open the gate's circuit breaker (a 408, or one or two
+  failed calls in a row). It does not cure the breaker itself: see "Not fixed".
 
   **Inside the model boundary, unchanged.** No numeric field exists anywhere a model's reply
   originates a value (`ParamCouncilAnswer`, `TooStrictAnswer`: a closed enum and a
@@ -267,9 +289,20 @@ request conflicts with one, say so before building.
   **Not claimed.** That the paid models give a useful review. They were confirmed as
   reachable and returning well-formed JSON on 9 Nov, never as giving a correct opinion. Each
   night the review now uses the paid models, since the free pool is empty by 16:15 every day.
-  **Not fixed:** the cause of the empty free pool. The 04:00 council pass still spends more
-  than the free allowance, so the free tier is still unavailable to every later caller that
-  day. Both ceilings are module constants, not settings rows, as before: there is no profile
+  **Not fixed, found by this fix round:** the council circuit breaker never closes again
+  once it opens. Three consecutive 5xx or 429 replies on `COUNCIL_KEY` open it for 300 s.
+  After that, `LiveGate.admit_council_call` lets the next call through as the half-open
+  probe, but `LiveGate._recheck_council` calls `breaker.allow` again without a probe id
+  and is refused, so the probe is never sent and its result is never recorded, and the
+  key stays "probing" for good. Shown on `HostBreaker` alone: admit True, recheck False,
+  and a later admit False five hours on. The council, the per-trade advisory and the daily
+  review share that key, so after three failures in a row all three are refused until the
+  sidecar restarts, and this fix cannot help in that case. The pinned path passes
+  `probe_id=ticket.call_key` and works. No test covers the council key's recovery. It is
+  outside this change and is left for the operator to decide.
+  **Not fixed:** the advisory panel's free-tier spend. The 04:00 per-trade advisory panel
+  still books 64 free requests a day against the 50-a-day allowance, so the free tier is
+  still unavailable to every later caller that day. Both ceilings are module constants, not settings rows, as before: there is no profile
   to pin, because nothing here is reachable from a real order. **Deployment:** the sidecar is
   a separate OS process and loads `shadow.py` at start, so it must be restarted to pick this
   up; the next review is due 15 minutes after the next close. **Rollback** needs no settings
@@ -280,6 +313,7 @@ request conflicts with one, say so before building.
   council and Jev's advisory, which share the key.
   Files: `src/tbot/llm/shadow.py`. Tests:
   `tests/test_no_usable_free_panel_left_the_daily_review_failing_every_day.py`,
+  `tests/test_a_refused_paid_call_was_counted_as_asked_and_a_retry_could_not_ask_again.py`,
   `tests/test_a_quiet_night_was_recorded_as_done_with_nothing_written.py` (an empty free pool
   now raises only when the paid fallback also gives nothing).
 

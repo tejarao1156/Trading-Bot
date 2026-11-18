@@ -9,13 +9,17 @@ answered nothing. ``Shadow._run_daily_review`` raised before any question was as
 whenever the free router offered no model at all, so the fallback was never reached on
 exactly the night it was built for.
 
-Confirmed in the sidecar log and the free-tier quota ledger on this host (read-only):
-the 04:00 ET parameter-council pass books 64 free-tier requests against the 50-a-day
-allowance every day (``llm_council_quota.sqlite3``: 64 on 11, 12, 13, 16 and 17 Nov), so by
-the 16:15 review ``QuotaLedger.available`` says "daily cap reached", the router lists no
-candidate, and the sidecar logged ``NoUsableDailyReviewPanel`` at 16:15, 16:16 and 16:17 on
-16 and 17 Nov with no chat call made. ``daily_review_nightly.json`` read ``failed``,
-3 attempts, ``NoUsableDailyReviewPanel``.
+Confirmed in the sidecar log and the free-tier quota ledger on this host (read-only): the
+free-tier allowance is spent before the review runs. ``llm_council_quota.sqlite3`` holds 64
+requests on each of 11, 12, 13, 16 and 17 Nov against the 50-a-day allowance. They come from
+the per-trade advisory panel (``Shadow._ask_trade_advisory``), not from the parameter
+council: ``TRADE_ASKS_PER_PASS`` is 4 candidates and ``TRADE_PANEL_SIZE`` is 4 free models, so
+16 asks make 64 requests, booked at 04:00-04:04 ET (the sidecar log shows the bursts). The
+council's primary panel is paid and books nothing on that ledger. So by the 16:15 review
+``QuotaLedger.available`` says "daily cap reached", the router lists no candidate, and the
+sidecar logged ``NoUsableDailyReviewPanel`` at 16:15, 16:16 and 16:17 on 16 and 17 Nov with no
+chat call made. ``daily_review_nightly.json`` read ``failed``, 3 attempts,
+``NoUsableDailyReviewPanel``.
 
 These tests make no network call: every HTTP reply is a ``respx`` mock.
 """
