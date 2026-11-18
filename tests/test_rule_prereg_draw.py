@@ -393,6 +393,7 @@ def test_the_pinned_fixture_moved():
     the hash changed: a registered list can no longer be reproduced from the same frame."""
     small = prereg.build_content(FRAME, [], list_size=12)
     assert [d.isoformat() for d in _sessions(small, "C")][:3] == PINNED["c_first3"]
+    assert [d.isoformat() for d in _sessions(small, "C-singles")][:5] == PINNED["singles_first5"]
     assert [d.isoformat() for d in _sessions(small, "A")][:5] == PINNED["a_first5"]
     assert [d.isoformat() for d in _sessions(small, "B")][:5] == PINNED["b_first5"]
     assert prereg.content_sha256(small) == PINNED["sha256"]
@@ -400,9 +401,10 @@ def test_the_pinned_fixture_moved():
 
 PINNED = {
     "c_first3": ["2023-12-04", "2023-12-05", "2023-12-06"],
-    "a_first5": ["2023-05-01", "2023-07-27", "2023-11-06", "2024-01-08", "2024-02-02"],
-    "b_first5": ["2023-05-05", "2023-06-28", "2023-10-04", "2024-04-02", "2024-07-02"],
-    "sha256": "879d6c4c4f4304227edce984f50c332b23dc910e251b76c01ee925ecc196a3b8",
+    "singles_first5": ["2023-07-12", "2023-09-27", "2023-10-06", "2023-11-03", "2023-11-07"],
+    "a_first5": ["2023-05-01", "2023-07-27", "2023-10-04", "2024-01-08", "2024-02-02"],
+    "b_first5": ["2023-05-05", "2023-06-28", "2023-11-28", "2024-04-02", "2024-07-02"],
+    "sha256": "dde619130875f5440863aedd99eb0b9443e6f5cd1297bfd965cf488706bd5648",
 }
 
 
@@ -525,14 +527,14 @@ def test_the_two_header_only_definition_days_and_the_seen_block_are_named():
 
 # ============================================ the cap a thin cell puts on both lists (M21)
 def test_a_thin_cell_gave_list_a_more_than_list_b_can_have():
-    """A cell of 5 sessions can give 2 to each list (positions 0, 2 and 1, 3), never 5: with the
-    cap at the whole cell, list A took 3 of them and list B, short, took 2."""
-    high = {d for d in weekdays(dt.date(2025, 3, 3), dt.date(2025, 3, 7))}
+    """A cell that holds few sessions after list C has taken its share can give half of them to each
+    list, never all: with the cap at the whole cell, list A took more of them than list B could."""
+    high = set(weekdays(dt.date(2025, 3, 3), dt.date(2025, 3, 14)))        # 10 sessions: 4 go to C
     thin = frame(vol=lambda d: 0.95 if d in high else 0.3 + hash_unit(d) * (
         0.3 if d.year == 2025 else 0.7))
     content = prereg.build_content(thin, [], list_size=80)
     quotas = content["lists"]["quotas"]
-    assert "2025|Q4" in quotas and quotas["2025|Q4"] <= 2
+    assert "2025|Q4" in quotas and quotas["2025|Q4"] <= 3
     assert len(_sessions(content, "A")) == len(_sessions(content, "B")) == 80
     for cell, quota in quotas.items():
         assert len(content["lists"]["A"]["by_cell"][cell]) == quota, cell
