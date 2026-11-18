@@ -130,6 +130,10 @@ A shadow tuning may never move a risk rule."""
 
 LIVE_DESK_KEYS = frozenset({"learning_act_threshold", "chart_cap"})
 
+SHORT_MAX_DTE = 45
+"""The short-dated pick stays inside the chain's hot band (45 days); beyond it the recorded quotes are
+older and the lowest spread share always lands on a long-dated contract, which is not a short trade."""
+
 _RISK_CODE = re.compile(r"^(?:R\d+|EC-\d+)$")
 _DESK_ENTRY = re.compile(r"^([a-z_]+):\s*(.*)$")
 _CONF_REFUSAL = re.compile(r"below the ([0-9.]+) threshold this desk is acting at")
@@ -919,8 +923,8 @@ def _spread_share(q: Any) -> float | None:
 
 
 def pick_from_book(snapshot: Any, direction: str, kind: str, *, max_quote_age_s: float = 120.0) -> Pick | None:
-    """An approximate pick from ONE snapshot (not the bot's picker): ``short`` is 5+ DTE, |delta| at
-    least 0.20, the lowest spread share; ``long_term`` is 14 to 90 DTE, |delta| 0.25 to 0.45, under
+    """An approximate pick from ONE snapshot (not the bot's picker): ``short`` is 5 to 45 DTE, |delta|
+    at least 0.20, the lowest spread share; ``long_term`` is 14 to 90 DTE, |delta| 0.25 to 0.45, under
     $1,000, nearest 28 DTE then the lowest spread share. A quote with an unknown age, delta, bid or ask
     is skipped (unknown is not zero)."""
     if kind not in ("short", "long_term"):
@@ -937,7 +941,7 @@ def pick_from_book(snapshot: Any, direction: str, kind: str, *, max_quote_age_s:
         dte = (q.expiry - snapshot.session_date).days
         d = abs(q.delta)
         if kind == "short":
-            if dte < 5 or d < 0.20:
+            if not (5 <= dte <= SHORT_MAX_DTE) or d < 0.20:
                 continue
             key: tuple[float, ...] = (share, 0.0)
         elif kind == "long_term":
@@ -1399,14 +1403,14 @@ def render_markdown(review: DayReview) -> str:
     else:
         w("Paper: no closed real trade today.")
     w("")
-    w("| Strategy | Kind | Stream | Rows | Contracts | Independent n | Wins | Net (independent) | Raw net (overlapping, overstates) | Unknown | Open | Floor |")
-    w("|---|---|---|---|---|---|---|---|---|---|---|---|")
+    w("| Strategy | Kind | Stream | Rows | Contracts | Independent n | Wins | Net (independent) | Raw net (overlapping, overstates) | Unknown | Open | Left out (degraded window) | Floor |")
+    w("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for s in review.streams:
         w(f"| {s.strategy} | {s.kind} | {s.label} | {s.rows} | {s.contracts} | {s.independent_n} | "
           f"{s.independent_wins} | {_money(s.independent_net)} | {_money(s.raw_net)} over {s.graded} graded "
-          f"({s.raw_wins} W, {s.raw_losses} L) | {s.unknown} | {s.open} | {s.floor} |")
+          f"({s.raw_wins} W, {s.raw_losses} L) | {s.unknown} | {s.open} | {s.excluded_degraded} | {s.floor} |")
     if not review.streams:
-        w("| none | | | 0 | | | | | | | | |")
+        w("| none | | | 0 | | | | | | | | | |")
     w("")
     w("**Trades by kind** (the dashboard's Trades view, one builder for page and file):")
     for line in review.trades_by_kind:

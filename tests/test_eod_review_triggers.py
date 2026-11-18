@@ -135,9 +135,12 @@ def test_the_book_pick_ignored_the_pick_rules():
               delta=-0.3, age=5.0),                                           # 27 DTE: nearest to 28
         quote("TSLA261204C00390000", right="C", strike=390, expiry=dt.date(2026, 12, 4), bid=8.0, ask=8.2,
               delta=0.3, age=5.0),                                            # a call on a down leg
+        quote("TSLA270115P00370000", right="P", strike=370, expiry=dt.date(2027, 1, 15), bid=20.0, ask=20.1,
+              delta=-0.3, age=5.0),                                           # 58 DTE, tightest spread
     ])
     short = er.pick_from_book(snap, "down", "short")
-    assert short is not None and short.right == "P" and short.dte >= 5
+    assert short is not None and short.right == "P" and 5 <= short.dte <= er.SHORT_MAX_DTE
+    assert short.occ_symbol != "TSLA270115P00370000", "a 58-day contract is not a short-dated pick"
     long_term = er.pick_from_book(snap, "down", "long_term")
     assert long_term is not None and long_term.occ_symbol == "TSLA261215P00370000"
     with pytest.raises(ValueError):
