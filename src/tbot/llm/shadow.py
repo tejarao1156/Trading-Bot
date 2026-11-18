@@ -558,8 +558,14 @@ class NoDailyReviewCredential(Exception):
 
 
 class NoUsableDailyReviewPanel(Exception):
-    """QUIET-NIGHT-FIX (15 Nov 2026): the free candidate pool itself was empty before
-    a single model was asked -- a real failure to retry, never a silent success."""
+    """QUIET-NIGHT-FIX (15 Nov 2026): no model of any kind answered the daily review -- a
+    real failure to retry, never a silent success.
+
+    DAILY-REVIEW-PAID-FALLBACK (17 Nov 2026): raised only once the free pool was empty AND
+    the paid fallback (:mod:`tbot.llm.daily_review_paid_spend`) had also been tried and
+    gave no usable answer for the whole pass. It used to be raised the moment the free
+    pool was empty, before the paid fallback could run, which failed the review every day
+    from 9 Nov 2026: the 04:00 council pass spends the free tier's whole daily allowance."""
 
 
 # --------------------------------------------------------------------- the pass
@@ -632,6 +638,12 @@ class Shadow:
         # the council's own council_paid_spend file (tbot.llm.
         # daily_review_paid_spend's module docstring).
         self._daily_review_paid_spend_inst: SpendLedger | None = None
+        # DAILY-REVIEW-PAID-FALLBACK (17 Nov 2026): why the paid fallback's own spend
+        # ledger refused a call during the CURRENT review pass, one entry per refusal code
+        # ("DAY_USD", "MONTH_USD", ...) with the first detail seen. Reset at the start of
+        # every `_run_daily_review` and read by it at the end, so a refusal is said on the
+        # pass report and in the failure's own message, not only in a log line.
+        self._daily_review_paid_refusals: dict[str, str] = {}
         # TRADE-ADVISORY-PANEL, 9 Nov 2026: reads the SAME trading ledger through
         # its own read-only door, exactly the pattern `council_door` above already
         # uses. `_trade_panel_egress` is a THIRD, dedicated Egress -- not shared
@@ -1645,6 +1657,11 @@ class Shadow:
         recorded a day since 2026-11-09. Each now raises its own named exception
         instead, so the existing retry/failure-visibility machinery applies to these
         two paths exactly as it already does to every other failure in this function.
+
+        DAILY-REVIEW-PAID-FALLBACK (17 Nov 2026): the empty-free-pool exit no longer
+        raises at once -- see the comment at ``free_panel_empty`` below. It raises
+        :class:`NoUsableDailyReviewPanel` only after the paid fallback was also tried for
+        every question and nothing answered.
         """
         if self._council_egress is None:
             report.errors.append("daily_review: no egress (no credential)")
@@ -1653,9 +1670,23 @@ class Shadow:
         router = FreeFirstRouter(ledger=self._council_quota_ledger(),
                                  models=list(self.catalog.models))
         panel = router.candidates(now)[:REVIEW_PANEL_SIZE]
-        if not panel:
-            report.errors.append("daily_review: no usable free model tonight")
-            raise NoUsableDailyReviewPanel("no usable free model tonight")
+        # DAILY-REVIEW-PAID-FALLBACK (17 Nov 2026): an empty free pool is NOT the end of the
+        # review. The 04:00 council pass books more free-tier requests than the 50-a-day
+        # allowance (64 on every day from 11 to 17 Nov), so by the after-close review the
+        # free router lists no model at all -- and this used to raise here, before
+        # `_ask_review_panel` (where the paid fallback lives, and which only runs per
+        # question) was ever reached: the review failed every day from 9 Nov. An empty
+        # `panel` now simply means every question goes straight to the paid fallback
+        # (`_ask_review_panel`'s `if not answers` branch, unchanged). The pass still FAILS,
+        # visibly, if the paid fallback also gave nothing (see the end of this function).
+        free_panel_empty = not panel
+        self._daily_review_paid_refusals = {}
+        if free_panel_empty:
+            log.warning("daily_review: no usable free model tonight; the paid fallback "
+                        "answers instead (its own ledger, $%.2f a day and $%.2f a month)",
+                        daily_review_paid_spend.DAY_CEILING_USD,
+                        daily_review_paid_spend.MONTH_CEILING_USD)
+        answered_total = 0
         door = ReviewInputsDoor(self.ledger.path)
         chain = door.chain_health(day)
         # CONSOLE-RELIABILITY (13 Nov 2026): an all-day chain-data outage (e.g. the
@@ -1716,6 +1747,7 @@ class Shadow:
                         total_in += ci or 0
                         total_out += co or 0
                         total_calls += cc
+                        answered_total += len(answers)
                         # `answers` is raw reply text; `parse_reply` (aliased
                         # `daily_review_parse_trades_reply`) takes an already-JSON-decoded
                         # payload, exactly like every other caller of it in this package
@@ -1724,7 +1756,11 @@ class Shadow:
                         # and parses as REVIEW regardless of what the model actually said.
                         parsed = [(m, daily_review_parse_trades_reply(extract_json(c) or {}))
                                  for m, c in answers]
-                        trades_panel_asked = len(panel)
+                        # The models actually asked for this question: the free panel, plus
+                        # the paid fallback's own calls when it ran. Never `len(panel)`
+                        # alone -- an empty free pool with three paid answers would read
+                        # "3 answered of 0 asked" on the board.
+                        trades_panel_asked = cc
                         trades_all = [(m, a.verdict.value, a.category.value, a.severity.value,
                                       a.reason) for m, a in parsed]
                         trades_verdict = daily_review_aggregate_trades(strategy, parsed).value
@@ -1744,13 +1780,14 @@ class Shadow:
                         total_in += ci or 0
                         total_out += co or 0
                         total_calls += cc
+                        answered_total += len(answers)
                         strict_answers: list[tuple[str, object]] = []
                         for model_id, content in answers:
                             payload = extract_json(content)
                             parsed_answer = parse_too_strict_reply(payload if payload else {})
                             if parsed_answer is not None:
                                 strict_answers.append((model_id, parsed_answer))
-                        funnel_panel_asked = len(panel)
+                        funnel_panel_asked = cc
                         funnel_all = [(m, a.verdict.value, a.reason) for m, a in strict_answers]
                         funnel_verdict = aggregate_too_strict(strategy, strict_answers).value
 
@@ -1800,7 +1837,7 @@ class Shadow:
                     # even though `run_discussion_rounds` below is in fact called synchronously,
                     # within this same iteration, before the loop ever advances.
                     nonlocal total_in, total_out, total_calls, discussion_panel_asked
-                    nonlocal discussion_prompt_refused
+                    nonlocal discussion_prompt_refused, answered_total
                     prompt = build_discussion_prompt(
                         _strategy, day.isoformat(), trades=_trades, fires=_fires,
                         gex=gex_series_note if isinstance(gex_series_note, GexSeriesNote) else None,
@@ -1817,13 +1854,14 @@ class Shadow:
                         # never logged with the matched text itself.
                         discussion_prompt_refused = True
                         return {}
-                    discussion_panel_asked = len(panel)
                     answers, (ci, co, cc) = self._ask_review_panel(
                         panel, _strategy, f"discussion_r{round_number}", prompt, day, now,
                         max_out_tokens=MAX_DISCUSSION_OUT_TOKENS)
+                    discussion_panel_asked = cc
                     total_in += ci or 0
                     total_out += co or 0
                     total_calls += cc
+                    answered_total += len(answers)
                     out: dict[str, str] = {}
                     for model_id, content in answers:
                         reply = clean_reply(model_id, content)
@@ -1848,6 +1886,24 @@ class Shadow:
                 log.error("the daily review's own per-strategy pass failed: %s",
                          strategy, exc_info=True)
                 continue
+
+        # DAILY-REVIEW-PAID-FALLBACK (17 Nov 2026): a ceiling the paid fallback's own ledger
+        # refused on is SAID, with the ledger's own reason, on the pass report -- never only
+        # in a log line -- and, when it left the whole night unanswered, in the failure.
+        refusal_note = ""
+        if self._daily_review_paid_refusals:
+            refusal_note = "; ".join(
+                f"{code}: {detail}" for code, detail in self._daily_review_paid_refusals.items())
+            report.errors.append(
+                f"daily_review: paid fallback refused by its own spend ledger ({refusal_note})")
+        if free_panel_empty and answered_total == 0:
+            # Nothing was written yet: a night with no answer from any model, free or paid,
+            # stays a failure to retry (QUIET-NIGHT-FIX), never a board of empty verdicts
+            # recorded as a successful day.
+            reason = ("no usable free model tonight and the paid fallback gave no answer"
+                      + (f" ({refusal_note})" if refusal_note else ""))
+            report.errors.append(f"daily_review: {reason}")
+            raise NoUsableDailyReviewPanel(reason)
 
         daily_review_discussion_board.write_board(
             discussion_board_path,
@@ -1908,8 +1964,23 @@ class Shadow:
         never on ``llm.sqlite3`` or on the council's own paid-panel file. Never
         retried when the free panel already returned at least one usable
         answer -- the fallback exists for a silent panel, not a second opinion
-        on an answer it already has."""
+        on an answer it already has.
+
+        DAILY-REVIEW-PAID-FALLBACK (17 Nov 2026): an EMPTY ``panel`` (the free pool
+        had no model at all tonight) is a silent panel too, so it goes straight to
+        the paid fallback, with ``calls`` counting only the paid calls made. A prompt
+        that trips :func:`leaks_account_state` is refused before either path and
+        nothing is sent."""
         text = redact(prompt, (self.key,) if self.key else ())
+        if leaks_account_state(text):
+            # DAILY-REVIEW-PAID-FALLBACK (17 Nov 2026): every prompt is public (CLAUDE.md
+            # section 3), and this function is now the one door to BOTH the free panel and
+            # the paid fallback, so the account-state backstop sits here, once, before
+            # either. Refused rather than scrubbed, the choice `leaks_account_state`'s own
+            # docstring states for every caller; the matched text is never logged.
+            log.warning("daily_review: a %s prompt for %s was refused by the account-state "
+                        "leak gate; nothing was sent", question, strategy)
+            return [], (0, 0, 0)
         answers: list[tuple[str, str]] = []
         total_in = total_out = 0
         for model in panel:
@@ -1965,6 +2036,10 @@ class Shadow:
             log.warning(
                 "daily_review: paid fallback model %s refused by its own spend "
                 "ledger (%s: %s)", model.model_id, reserved.refusal, reserved.detail)
+            # One line per refusal CODE, with the first detail seen: the detail's own
+            # numbers change call to call, and 200 lines saying the same thing say it once.
+            self._daily_review_paid_refusals.setdefault(
+                str(reserved.refusal), str(reserved.detail))
             return 0, "", None, None
         status, content, info = council_client.post_council_metered(
             self._council_egress, model, prompt, call_key=call_key,

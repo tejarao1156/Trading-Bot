@@ -207,6 +207,81 @@ request conflicts with one, say so before building.
   `tests/test_daily_review_nightly_gate.py`, `tests/test_daily_review_redaction.py`,
   `tests/test_daily_review_tokens.py`,
   `tests/test_daily_review_cannot_reach_the_live_desk.py`.
+- **Daily review: the paid fallback is reached when the free pool is empty
+  (DAILY-REVIEW-PAID-FALLBACK, 17 Nov 2026), paper account only.** The operator approved
+  this at 22:51 ET on 17 Nov 2026. The approval row read "Fix the daily LLM review with a
+  paid fallback (D11)", with the note "Needs your yes; at most $0.10 a day, $2.50 a month",
+  and his words were "yes to all".
+
+  **The cause, found in the sidecar log and the free-tier quota ledger (read only).** The
+  once-a-day review (`tbot.llm.daily_review`, run by the sidecar after the close) failed
+  every day from 9 Nov 2026 with `NoUsableDailyReviewPanel`. The paid fallback the operator
+  approved on 9 Nov (DAILY-REVIEW-GAPS: `tbot.llm.daily_review_paid_spend`,
+  `Shadow._post_daily_review_paid`) already existed and was tested, but it lived inside
+  `Shadow._ask_review_panel`. That function runs only when the free panel is non-empty and
+  answered nothing. `Shadow._run_daily_review` raised before any question was asked
+  whenever the free router offered no model at all (the QUIET-NIGHT-FIX of 15 Nov turned a
+  silent return into this raise, which made the failure visible but did not remove it). The
+  free router offers no model because the 04:00 ET parameter-council pass books 64 free-tier
+  requests every day against the 50-a-day allowance (`llm_council_quota.sqlite3`: 64 on 11,
+  12, 13, 16 and 17 Nov), so at 16:15 `QuotaLedger.available` says the daily cap is reached.
+  The sidecar log shows no chat call at 16:15, 16:16 or 16:17 on 16 and 17 Nov, only the
+  raise. `daily_review_nightly.json` read `failed`, 3 attempts, `NoUsableDailyReviewPanel`.
+  So the fallback never ran on the exact night it was built for.
+
+  **What changes (`src/tbot/llm/shadow.py` only).** (1) An empty free pool no longer raises.
+  Every question goes straight to the paid fallback, through the same `_ask_review_panel`
+  branch as before: `council_paid_models.resolve_paid_panel()` (the three confirmed models;
+  a `:batch` id stays structurally rejected in two places), reserved before the send and
+  settled from the real usage on the review's own ledger,
+  `llm_daily_review_paid.sqlite3`, never `llm.sqlite3` and never the council's paid file.
+  The fallback is still asked only when the free panel gave no usable answer.
+  (2) **The ceilings are $0.10 a day and $2.50 a month** (`daily_review_paid_spend`,
+  unchanged module constants, the 9 Nov values and Jev's own). When the ledger refuses a
+  call, the call is not sent, and the refusal code and detail (`DAY_USD`, `MONTH_USD`, and
+  the generic backstops) are said on the pass report and in the failure message, not only
+  in a log line. The structural worst case is 67 question-rounds at $0.0012071 =
+  $0.0809 a day, or about $1.70 over 21 sessions, so the month ceiling is not expected to
+  bind before the day ceiling does. (3) The failure stays visible. If the free pool was
+  empty and no paid model answered anything in the whole pass, `NoUsableDailyReviewPanel` is
+  still raised before any board is written, so the existing retry budget and the
+  `failed` gate state apply and an empty night is never written as a successful day.
+  (4) A board row's `panel_asked` is now the number of models actually asked for that
+  question (the free panel plus any paid calls), not `len(free panel)`. With an empty free
+  pool the old value would have read "3 answered of 0 asked". (5) `_ask_review_panel` now
+  refuses, before any send, a prompt that trips `leaks_account_state` (refused, never
+  scrubbed, the match never logged). This gap was real: this build's test found that a
+  closed-question prompt carrying an OCC symbol went to all three paid models. The
+  closed-question builders carry only counts and word buckets, so no live prompt is known to
+  trip it; the gate is a backstop, as the discussion prompt's own check already was.
+
+  **Inside the model boundary, unchanged.** No numeric field exists anywhere a model's reply
+  originates a value (`ParamCouncilAnswer`, `TooStrictAnswer`: a closed enum and a
+  160-character reason). A parse failure is not an answer (`parse_too_strict_reply` returns
+  `None`; `parse_reply` returns REVIEW). The module imports nothing new, so
+  `tests/test_model_layer_import_boundary.py` is unaffected. The review writes only its own
+  two board files and its own paid ledger, and nothing on the trading path reads them
+  (`tests/test_daily_review_cannot_reach_the_live_desk.py`). **Paper only, and enforced by
+  construction, not by a pin:** nothing here can reach a real order or a settings row.
+
+  **Not claimed.** That the paid models give a useful review. They were confirmed as
+  reachable and returning well-formed JSON on 9 Nov, never as giving a correct opinion. Each
+  night the review now uses the paid models, since the free pool is empty by 16:15 every day.
+  **Not fixed:** the cause of the empty free pool. The 04:00 council pass still spends more
+  than the free allowance, so the free tier is still unavailable to every later caller that
+  day. Both ceilings are module constants, not settings rows, as before: there is no profile
+  to pin, because nothing here is reachable from a real order. **Deployment:** the sidecar is
+  a separate OS process and loads `shadow.py` at start, so it must be restarted to pick this
+  up; the next review is due 15 minutes after the next close. **Rollback** needs no settings
+  row: revert the commit, which restores the early raise and the old `panel_asked`. To stop
+  the spend without reverting, remove the sidecar's credential (the same off switch the
+  council and the model-proposed books already use); `_ask_daily_review` then returns
+  before any question, so the review does not run and nothing is spent. That also stops the
+  council and Jev's advisory, which share the key.
+  Files: `src/tbot/llm/shadow.py`. Tests:
+  `tests/test_no_usable_free_panel_left_the_daily_review_failing_every_day.py`,
+  `tests/test_a_quiet_night_was_recorded_as_done_with_nothing_written.py` (an empty free pool
+  now raises only when the paid fallback also gives nothing).
 
 ## 4. Risk and money
 

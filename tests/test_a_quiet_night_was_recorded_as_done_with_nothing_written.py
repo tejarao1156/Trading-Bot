@@ -20,9 +20,12 @@ from __future__ import annotations
 
 import datetime as dt
 
+import httpx
+import respx
 from _jev_support import build_rig
 
 from tbot.llm import shadow as llm_shadow
+from tbot.llm.pinned import ENDPOINTS, Route
 from tbot.llm.shadow import (
     NoDailyReviewCredential,
     NoUsableDailyReviewPanel,
@@ -31,6 +34,7 @@ from tbot.llm.shadow import (
 
 AFTER_CLOSE = dt.datetime(2026, 10, 5, 16, 30, tzinfo=dt.timezone(dt.timedelta(hours=-4)))
 MON = dt.date(2026, 10, 5)
+CHAT_URL = ENDPOINTS[Route.CHAT]
 
 
 class _EmptyRouter:
@@ -56,15 +60,23 @@ def test_no_credential_tonight_raises_instead_of_returning_quietly(tmp_path, mon
 
 
 def test_zero_usable_free_models_raises_instead_of_returning_quietly(tmp_path, monkeypatch):
+    """DAILY-REVIEW-PAID-FALLBACK (17 Nov 2026): an empty free pool no longer raises the
+    moment it is seen -- the paid fallback is tried first
+    (``tests/test_no_usable_free_panel_left_the_daily_review_failing_every_day.py``). The
+    quiet-night guarantee this file names still holds for the night nothing answers at all:
+    free pool empty AND the paid panel down raises, never a quiet return. Every HTTP reply
+    here is a ``respx`` mock; no real model is called."""
     rig = build_rig(tmp_path, monkeypatch, now=AFTER_CLOSE)
     monkeypatch.setattr(llm_shadow, "FreeFirstRouter", _EmptyRouter)
     monkeypatch.setattr(rig.shadow.catalog, "refresh", lambda now: None)
 
     report = PassReport(at=AFTER_CLOSE)
-    try:
-        rig.shadow._run_daily_review(report, AFTER_CLOSE, MON)
-        raised = None
-    except NoUsableDailyReviewPanel as exc:
-        raised = exc
-    assert raised is not None, "an empty free candidate pool must raise, never return quietly"
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(CHAT_URL).mock(return_value=httpx.Response(503, json={"error": "down"}))
+        try:
+            rig.shadow._run_daily_review(report, AFTER_CLOSE, MON)
+            raised = None
+        except NoUsableDailyReviewPanel as exc:
+            raised = exc
+    assert raised is not None, "an empty free pool with a silent paid panel must raise"
     assert any("no usable free model" in e for e in report.errors), report.errors
