@@ -305,7 +305,7 @@ def test_a_forged_first_line_did_not_break_the_chain_of_the_second(tmp_path):
     first["registered_at"] = (T0 - minutes(500)).isoformat()
     forged = (prereg_store.canonical_line(first) + "\n").encode()
     _edit(tmp_path, lambda data: forged + data.splitlines(keepends=True)[1])
-    with pytest.raises(prereg_store.PreregistrationDamaged, match="chain|follow"):
+    with pytest.raises(prereg_store.PreregistrationDamaged, match=r"chain|follow"):
         prereg_store.read_registrations(tmp_path)
 
 

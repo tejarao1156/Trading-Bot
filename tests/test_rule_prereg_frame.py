@@ -33,7 +33,7 @@ def sessions_between(first: dt.date, last: dt.date) -> list[dt.date]:
 
 def row(day: dt.date, hh: int, mm: int, price: float) -> str:
     at = dt.datetime(day.year, day.month, day.day, hh, mm, tzinfo=ET).astimezone(dt.UTC)
-    px = int(round(price * 1e9))
+    px = round(price * 1e9)
     return f"{int(at.timestamp()) * 10**9},33,2,16244,{px},{px},{px},{px},100"
 
 
@@ -262,17 +262,29 @@ def test_a_marked_session_still_got_its_reading_and_its_reason(tmp_path):
 
 
 def test_a_held_session_was_left_out_of_the_cache_or_the_bar_files_listing(tmp_path, monkeypatch):
+    """A week-long bought file holds each of its five sessions; the tape file holds none."""
     cache = tmp_path / "cache"
     cache.mkdir()
     bars = tmp_path / "data" / "bars"
     bars.mkdir(parents=True)
     (bars / "webull-2026-09-28.jsonl").write_text("{}")
     (bars / "readme.txt").write_text("not a session")
-    fake = {dt.date(2025, 3, 10): types.SimpleNamespace(), dt.date(2025, 3, 11): None}
-    monkeypatch.setattr(opra_cache, "opra_sessions", lambda directory=None: fake)
+    def at(day, hh=14):                       # an instant on the day, in UTC
+        return dt.datetime(day.year, day.month, day.day, hh, 31, tzinfo=dt.UTC)
+
+    one_day = types.SimpleNamespace(schema="cbbo-1m", first_ts=at(dt.date(2025, 3, 10)),
+                                    last_ts=at(dt.date(2025, 3, 10), 20),
+                                    session_date=dt.date(2025, 3, 10))
+    week = types.SimpleNamespace(schema="cbbo-1m", first_ts=at(dt.date(2025, 3, 17)),
+                                 last_ts=at(dt.date(2025, 3, 21), 20),
+                                 session_date=dt.date(2025, 3, 17))
+    tape = types.SimpleNamespace(schema="ohlcv-1m", first_ts=at(dt.date(2025, 4, 1)),
+                                 last_ts=at(dt.date(2025, 4, 30)),
+                                 session_date=dt.date(2025, 4, 1))
+    monkeypatch.setattr(opra_cache, "discover", lambda directory=None: [one_day, week, tape])
     held = prereg_frame.held_sessions(cache, tmp_path / "data")
     assert held == {dt.date(2025, 3, 10): prereg_frame.HELD_QUOTES,
-                    dt.date(2025, 3, 11): prereg_frame.HELD_QUOTES,
+                    **{dt.date(2025, 3, 17 + i): prereg_frame.HELD_QUOTES for i in range(5)},
                     dt.date(2026, 9, 28): prereg_frame.HELD_BARS}
 
 

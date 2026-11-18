@@ -29,6 +29,13 @@ FORBIDDEN_TBOT = ("tbot.engine", "tbot.app", "tbot.capital", "tbot.broker", "tbo
                   "tbot.paper_trading.web", "tbot.llm", "tbot.storage.config_sync",
                   "tbot.storage.postgres", "tbot.storage.db", "tbot.data.databento",
                   "tbot.data.databento_cli", "tbot.data.webull_chain")
+"""What the three modules may not import themselves (read from their syntax trees)."""
+NEVER_LOADED = tuple(m for m in FORBIDDEN_TBOT
+                     if m not in ("tbot.storage.db", "tbot.storage.postgres", "tbot.broker"))
+"""What may not be loaded at all, however it is reached. The storage modules are left out: the
+rules package already imports them through ``tbot.config`` (checked by
+``test_rules_package_cannot_reach_the_live_desk``). ``tbot.broker`` is named below with its two
+allowed modules."""
 
 
 def _imports(path: pathlib.Path) -> list[str]:
@@ -73,9 +80,9 @@ def test_a_pre_registration_module_wrote_where_it_may_not(name):
             if label in {"write_text", "write_bytes", "unlink", "rmdir", "rename", "replace",
                          "remove", "rmtree"}:
                 writers.append((label, node.lineno))
-            if label == "open" and len(node.args) > 1 and isinstance(node.args[1], ast.Constant):
-                if set(str(node.args[1].value)) & set("wax+"):
-                    writers.append(("open", node.lineno))
+            if (label == "open" and len(node.args) > 1 and isinstance(node.args[1], ast.Constant)
+                    and set(str(node.args[1].value)) & set("wax+")):
+                writers.append(("open", node.lineno))
     if name == "prereg_store.py":
         assert all(label not in {"unlink", "rmdir", "rename", "replace", "remove", "rmtree"}
                    for label, _ in writers), writers
@@ -99,7 +106,8 @@ def test_importing_the_pre_registration_loads_nothing_that_can_spend_or_trade():
     assert pathlib.Path(report["where"]).resolve() == (SRC / "tbot" / "__init__.py").resolve()
     loaded = report["loaded"]
     bad = [m for m in loaded if m.startswith("tbot") and any(
-        m == f or m.startswith(f + ".") for f in (*FORBIDDEN_TBOT, "tbot.broker.simulator"))]
+        m == f or m.startswith(f + ".") for f in (*NEVER_LOADED, "tbot.broker.simulator",
+                                                  "tbot.broker.webull"))]
     assert bad == []
     assert "httpx" not in loaded
 

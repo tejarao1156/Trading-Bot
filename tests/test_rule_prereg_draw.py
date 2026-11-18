@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import itertools
 import random
 from fractions import Fraction
 
@@ -170,14 +171,15 @@ def test_a_session_with_no_prior_volatility_was_drawn():
 def test_a_cell_short_of_sessions_was_filled_by_guesswork():
     """A year with almost no high-volatility sessions gives its quota to the year's other
     quartiles, by the same hash, and the total still holds."""
-    quiet = frame(vol=lambda d: 0.9 if d.year == 2025 and d.month == 1 else
-                  0.3 + (hash_unit(d) * 0.4))
+    quiet = frame(vol=lambda d: 0.3 + hash_unit(d) * (0.12 if d.year == 2025 else 0.7))
     content = prereg.build_content(quiet, [], list_size=80)
     assert len(_sessions(content, "A")) == len(_sessions(content, "B")) == 80
     quotas = content["lists"]["quotas"]
     assert sum(quotas.values()) == 80
     cells = {c: len(days) for c, days in content["lists"]["A"]["by_cell"].items()}
     assert cells == quotas
+    assert _year_counts(_sessions(content, "A"))[2025] == 23          # the year keeps its share
+    assert not {"2025|Q3", "2025|Q4"} & set(quotas)                   # from the cells that exist
 
 
 def hash_unit(day):
@@ -227,7 +229,7 @@ def test_list_c_blocks_were_drawn_beside_each_other():
     order = [s.session.isoformat() for s in sorted(FRAME, key=lambda s: s.session)]
     starts = sorted(order.index(b["sessions"][0]) for b in CONTENT["lists"]["C"]["blocks"])
     assert all(b - a >= prereg.C_BLOCK_SESSIONS + prereg.C_GAP_SESSIONS
-               for a, b in zip(starts, starts[1:], strict=False)), starts
+               for a, b in itertools.pairwise(starts)), starts
 
 
 def test_list_c_blocks_all_came_from_one_volatility_state():
@@ -294,7 +296,12 @@ def test_the_pinned_fixture_moved():
     assert prereg.content_sha256(small) == PINNED["sha256"]
 
 
-PINNED = {"c_first3": [], "a_first5": [], "b_first5": [], "sha256": ""}
+PINNED = {
+    "c_first3": ["2023-12-04", "2023-12-05", "2023-12-06"],
+    "a_first5": ["2023-05-01", "2023-07-27", "2023-11-06", "2024-01-08", "2024-02-02"],
+    "b_first5": ["2023-05-05", "2023-06-28", "2023-10-04", "2024-04-02", "2024-07-02"],
+    "sha256": "913c8a0cb44eb1c28ec855a54ebbad66883622c2f686461d870107d0d565648f",
+}
 
 
 # ================================================== per-rule statements (R3c-B4)
@@ -393,11 +400,11 @@ def test_the_registered_futility_rule_was_left_to_the_code():
 # ============================================================================== time
 def test_the_window_months_were_counted_by_hand():
     assert prereg.months_by_year(prereg.FRAME_FIRST, prereg.FRAME_LAST) == MONTHS
-    assert (prereg.FRAME_FIRST, prereg.FRAME_LAST) == (dt.date(2023, 4, 1), dt.date(2026, 8, 31))
+    assert (dt.date(2023, 4, 1), dt.date(2026, 8, 31)) == (prereg.FRAME_FIRST, prereg.FRAME_LAST)
     assert FIRST >= prereg.FRAME_FIRST and LAST <= prereg.FRAME_LAST
 
 
 def test_the_two_header_only_definition_days_and_the_seen_block_are_named():
     assert dt.date(2024, 1, 16) in prereg.KNOWN_UNUSABLE
     assert dt.date(2024, 8, 5) in prereg.KNOWN_UNUSABLE
-    assert (prereg.SEEN_FIRST, prereg.SEEN_LAST) == (dt.date(2026, 8, 24), dt.date(2026, 11, 13))
+    assert (dt.date(2026, 8, 24), dt.date(2026, 11, 13)) == (prereg.SEEN_FIRST, prereg.SEEN_LAST)
