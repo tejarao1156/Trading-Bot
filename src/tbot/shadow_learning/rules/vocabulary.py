@@ -81,11 +81,13 @@ CONTROL_RULE_IDS: Mapping[str, str] = MappingProxyType({
     "long_term@base": "long_term",
     "opening_drive@base": "opening_drive",
     "macd_rsi@base": "macd_rsi",
+    **{rule_id: base for rule_id, (base, _direction) in bases.DESK_CONTROLS.items()},
 })
 """The copies of live strategies that may be registered as controls: rule id -> base.
 
-The ``signal_desk`` control has no entry: the file format names one signal desk signal per
-base, and the control runs all three, so it cannot be written down here yet (plan T1.5)."""
+The ``signal_desk@base`` control is six entries (plan T1.5, register R3a-F10): the file format
+names one signal desk signal per base, and the control runs the desk's three bar-only signals, each
+as itself and as its ``_inverted`` mirror (``bases.DESK_CONTROLS`` holds each stream's direction)."""
 
 DIRECTIONS = ("base", "inverse", "up", "down")
 """``base``: the side the base's own reading chooses. ``inverse``: the opposite side.

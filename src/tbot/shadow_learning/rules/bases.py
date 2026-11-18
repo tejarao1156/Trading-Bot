@@ -11,10 +11,18 @@ strategy down. Three uses, all in this package:
 * the ``exit_tuning_on_current_entries`` dead family asks whether a rule's exit differs
   from its base's own (``vocabulary``).
 
-Only ``long_term``, ``opening_drive`` and ``macd_rsi`` can be derived. The ``signal_desk``
-signals share one scoring loop and have no exit of their own to read, ``none`` and ``clock``
-have no strategy behind them: for those ``base_blocks`` returns ``None``, and a caller must
-treat that as unknown, never as equal.
+Only ``long_term``, ``opening_drive`` and ``macd_rsi`` can be derived by :func:`base_blocks`.
+``none`` and ``clock`` have no strategy behind them, and a rule on a ``signal_desk`` base is not
+filled from the desk's values (a model rule on a desk base is refused, ``interpret.plan_for``):
+for those ``base_blocks`` returns ``None``, and a caller must treat that as unknown, never as
+equal.
+
+The ``signal_desk@base`` control is the one place the desk's values are written down
+(:func:`control_blocks`, LEARNING-LOOP T1.5, register R3a-F10): the desk's three bar-only signals,
+each as itself and as the desk's own ``_inverted`` mirror, six rule files because the rule format
+names one signal per base. A control is the desk as the freeze runs it, so it is the one rule that
+may state them; the values come from the same keys ``app._candidate_universe`` and the exit
+ladder read.
 
 A key the configuration lacks makes the answer ``None`` too: a derived block is never built
 from a default that the freeze did not record.
@@ -22,13 +30,17 @@ from a default that the freeze did not record.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Any
 
 from tbot.config import DEFAULTS
 from tbot.shadow_learning.rules.frozen import FrozenConfig
 from tbot.storage.config_table import NEVER_SHARED
 
-__all__ = ["DERIVABLE_BASES", "LIVE_BASES", "SHORT_TERM_BASES", "base_blocks", "config_for"]
+__all__ = [
+    "DERIVABLE_BASES", "DESK_CONTROLS", "DESK_SIGNALS", "DESK_TENOR_FLOOR_DAYS", "LIVE_BASES",
+    "SHORT_TERM_BASES", "base_blocks", "config_for", "control_blocks",
+]
 
 DERIVABLE_BASES = ("long_term", "opening_drive", "macd_rsi")
 LIVE_BASES = ("opening_drive", "macd_rsi", "long_term", "signal_desk:momentum",
@@ -38,6 +50,22 @@ LIVE_BASES = ("opening_drive", "macd_rsi", "long_term", "signal_desk:momentum",
 SHORT_TERM_BASES = tuple(b for b in LIVE_BASES if b != "long_term")
 """The live bases built for a hold of an hour or so. ``long_term`` is left out: a contract of
 two weeks or more is its design, not a longer-dated version of something shorter."""
+
+DESK_SIGNALS = ("momentum", "mean_reversion", "macd_cross")
+"""The desk signals that read the chart and the data accuracy only, so a recorded minute can run
+them. ``conviction`` (news) and ``negative_gamma`` (gamma) are refused as bases."""
+
+DESK_CONTROLS: Mapping[str, tuple[str, str]] = MappingProxyType({
+    f"signal_desk_{signal}{'_inverted' if inverted else ''}@base":
+        (f"signal_desk:{signal}", "inverse" if inverted else "base")
+    for inverted in (False, True) for signal in DESK_SIGNALS})
+"""The six streams of the ``signal_desk@base`` control: rule id -> (entry base, entry direction).
+The desk fires each signal and its ``_inverted`` mirror (``signal_desk.propose_signal_desk``); the
+mirror is direction ``inverse``, which :func:`interpret.decide_entry` reads as the other side of
+the parent's reading and as nothing where the parent has no view."""
+
+DESK_TENOR_FLOOR_DAYS = 1
+"""R18: the desk never buys an option expiring today (``app._candidate_universe``'s ``tenor_floor``)."""
 
 TREND_TURN_BARS = 10
 """The closed 1-minute channel of the chart-reading exit (CLAUDE.md section 4, PROFIT-TURN)."""
@@ -120,3 +148,35 @@ def base_blocks(base: str, config: Mapping[str, Any]) -> dict[str, Any] | None:
     except (LookupError, TypeError, ValueError):
         return None
     return None
+
+
+def _desk_blocks(base: str, direction: str, c: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The blocks of one desk stream, or None for a base that is not one of the three."""
+    if base not in {f"signal_desk:{signal}" for signal in DESK_SIGNALS}:
+        return None
+    try:
+        return {
+            "entry": {"base": base, "direction": direction, "window": None, "conditions": []},
+            "instrument": _instrument(c, dte_min=DESK_TENOR_FLOOR_DAYS, dte_max=c["max_dte"],
+                                      cost_cap=c["max_cost_per_contract"]),
+            "exit": _short_exit(c),
+            "risk": {"max_open_lots": int(c["max_concurrent_positions"]),
+                     "entries_per_day": int(c["max_trades_per_day"]),
+                     "cooloff_minutes": round(float(c["reentry_after_profit_cooloff_minutes"]))},
+        }
+    except (LookupError, TypeError, ValueError):
+        return None
+
+
+def control_blocks(rule_id: str, base: str, config: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The blocks a control called ``rule_id`` on ``base`` must carry, or None when unknown.
+
+    A desk stream (:data:`DESK_CONTROLS`) is derived by :func:`_desk_blocks`, and ``base`` must be
+    the one its id names. Any other control is ``base``'s own :func:`base_blocks`.
+    """
+    stream = DESK_CONTROLS.get(rule_id)
+    if stream is None:
+        return base_blocks(base, config)
+    if stream[0] != base:
+        return None
+    return _desk_blocks(base, stream[1], config)

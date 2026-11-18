@@ -910,7 +910,7 @@ def _validate(raw: dict[str, Any], frozen: FrozenConfig | None,
             c.bad("status_wanted", f"control {rule_id} copies the {want} strategy, but the "
                   f"entry base is {base!r}")
         elif all(blocks[name] is not None for name in blocks):
-            derived = bases.base_blocks(want, config)
+            derived = bases.control_blocks(rule_id or "", want, config)
             if derived is None:
                 c.bad("status_wanted", f"the {want} strategy cannot be written from this "
                       "freeze, so a control for it cannot be checked")

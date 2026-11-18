@@ -19,6 +19,7 @@ from tbot.market_calendar import ET
 from tbot.storage.config_sync import AppliedRow
 from tbot.storage.db import connect, migrate
 from tbot.web.api import DashboardState, create_app
+from tests.rule_loop_fixture import make_loop_db
 
 BASE = dt.datetime(2026, 11, 2, 16, 10, tzinfo=ET)
 
@@ -45,6 +46,15 @@ def _force_paper_profile(monkeypatch):
 
 def _state(ledger, *, config: dict | None = None) -> DashboardState:
     return DashboardState(conn=ledger, config=config or {"long_term_stop_fraction": 0.20})
+
+
+def _approved_state(ledger, tmp_path, *, value=0.25) -> DashboardState:
+    """A dashboard whose configuration points at a loop database holding an approved,
+    complete-run promotion for `long_term_stop_fraction` = `value` -- what Apply needs since
+    LEARNING-LOOP T3.6 (17 Nov 2026). The refusal paths are proved in
+    `tests/test_long_term_apply_gate.py`."""
+    make_loop_db(tmp_path, value=value)
+    return _state(ledger, config={"long_term_stop_fraction": 0.20, "data_dir": str(tmp_path)})
 
 
 def _propose(conn, key="long_term_stop_fraction", *, current=0.20, proposed=0.25):
@@ -115,14 +125,42 @@ def test_dismiss_writes_the_resolution_and_no_settings_row(ledger):
         "dismissed")
 
 
-def test_apply_without_postgres_configured_is_a_refused_no_op_not_a_crash(ledger):
+def test_apply_over_http_worked_with_no_loop_database(ledger, tmp_path, monkeypatch):
+    """The route answers the gate's own reason, writes nothing, and never reaches the settings
+    writer -- here a stand-in that would say `written` if it were ever called."""
+    _propose(ledger)
+    called = []
+    monkeypatch.setattr("tbot.storage.config_sync._open_table", lambda: object())
+    monkeypatch.setattr("tbot.storage.config_sync.apply_tuned_row",
+                        lambda table, key, value, *, note, now=None: called.append(key)
+                        or AppliedRow(True, ()))
+    state = _state(ledger, config={"long_term_stop_fraction": 0.20, "data_dir": str(tmp_path)})
+    body = TestClient(create_app(state)).post(
+        "/api/long_term/council_proposals/long_term_stop_fraction/apply").json()
+    assert body["available"] is True
+    assert body["resolved"] is False
+    assert "rule loop" in body["note"]
+    assert called == []
+    assert ltpr.resolution_for(ledger, "long_term", "long_term_stop_fraction", 0.25) is None
+
+
+def test_dismiss_over_http_was_refused_by_the_gate(ledger, tmp_path):
+    """Dismiss never reads the loop database: it works with none."""
+    _propose(ledger)
+    state = _state(ledger, config={"long_term_stop_fraction": 0.20, "data_dir": str(tmp_path)})
+    body = TestClient(create_app(state)).post(
+        "/api/long_term/council_proposals/long_term_stop_fraction/dismiss").json()
+    assert body["resolved"] is True and body["outcome"] == "dismissed"
+
+
+def test_apply_without_postgres_configured_is_a_refused_no_op_not_a_crash(ledger, tmp_path):
     """No Postgres mock is supplied anywhere in this test -- `_open_table()`'s own
     `PostgresMirror` is genuinely unconfigured in this environment, so the real
     `apply_tuned_row` refuses by itself (`_reach`). This is the end-to-end proof that an
     unreachable settings backend fails closed, never open."""
     _propose(ledger)
     before_version, _ = tier_promotion.current_parameter_version(ledger, "long_term")
-    client = TestClient(create_app(_state(ledger)))
+    client = TestClient(create_app(_approved_state(ledger, tmp_path)))
     body = client.post(
         "/api/long_term/council_proposals/long_term_stop_fraction/apply").json()
     assert body["available"] is True
@@ -134,7 +172,7 @@ def test_apply_without_postgres_configured_is_a_refused_no_op_not_a_crash(ledger
 
 
 def test_apply_writes_through_and_bumps_the_version_when_the_write_succeeds(
-        ledger, monkeypatch):
+        ledger, monkeypatch, tmp_path):
     _propose(ledger)
     before_version, _ = tier_promotion.current_parameter_version(ledger, "long_term")
 
@@ -142,7 +180,7 @@ def test_apply_writes_through_and_bumps_the_version_when_the_write_succeeds(
     monkeypatch.setattr("tbot.storage.config_sync.apply_tuned_row",
                         lambda table, key, value, *, note, now=None: AppliedRow(True, ()))
 
-    client = TestClient(create_app(_state(ledger)))
+    client = TestClient(create_app(_approved_state(ledger, tmp_path)))
     body = client.post(
         "/api/long_term/council_proposals/long_term_stop_fraction/apply").json()
     assert body["available"] is True
@@ -156,12 +194,13 @@ def test_apply_writes_through_and_bumps_the_version_when_the_write_succeeds(
         "applied")
 
 
-def test_a_second_apply_on_the_same_resolved_proposal_is_a_refused_no_op(ledger, monkeypatch):
+def test_a_second_apply_on_the_same_resolved_proposal_is_a_refused_no_op(
+        ledger, monkeypatch, tmp_path):
     _propose(ledger)
     monkeypatch.setattr("tbot.storage.config_sync._open_table", lambda: object())
     monkeypatch.setattr("tbot.storage.config_sync.apply_tuned_row",
                         lambda table, key, value, *, note, now=None: AppliedRow(True, ()))
-    client = TestClient(create_app(_state(ledger)))
+    client = TestClient(create_app(_approved_state(ledger, tmp_path)))
     first = client.post(
         "/api/long_term/council_proposals/long_term_stop_fraction/apply").json()
     assert first["resolved"] is True

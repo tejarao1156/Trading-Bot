@@ -161,6 +161,11 @@ class Lot:
     exit_detail: str = ""
     sell_fees: float = 0.0
     price_basis: str = "recorded"
+    entry_spot: float | None = None
+    """The underlying's price when the lot filled, for the exit value record (the move since
+    entry). ``None`` when the row carried none: unknown is not zero."""
+    peak_bid: float | None = None
+    """The highest bid seen since the fill, kept by the exit recorder when one is attached."""
 
     @property
     def pnl(self) -> float | None:
@@ -382,6 +387,9 @@ class _Run:
     fires_today: int = 0
     last_sale_at: dt.datetime | None = None
     last_fire: tuple[dt.datetime, float | None] | None = None
+    last_fire_bet: str | None = None
+    """The side of ``last_fire`` (``up`` for a call, ``down`` for a put), read from the lot the
+    fill opened: the signal desk's refire gap holds a same-direction re-entry only."""
     cooled: dict[str, dt.datetime] = field(default_factory=dict)
     taken_signals: set[str] = field(default_factory=set)
     ladders: dict[int, ExitLadder] = field(default_factory=dict)
@@ -403,13 +411,20 @@ class _Run:
     """Control entries to decide, by observation instant: ``(entry, parent lot, parent right)``."""
     control_pending: list = field(default_factory=list)
     controls_planned: int = 0
+    observer: Any = None
+    """The exit recorder (``exit_record.ExitRecorder``) or ``None``; never set on a control run:
+    controls get no exit value record (plan T1.5)."""
+    run_out: bool = False
+    """True for a rule version that may only run its open lots out: no new entry is decided (a
+    retired rule, or the older version of a rule: a retire never closes a lot early)."""
 
     def rule_book(self, now: dt.datetime) -> interpret.RuleBook:
         return interpret.RuleBook(
             open_occ=frozenset(lot.occ for lot in self.open_lots), open_lots=len(self.open_lots),
             fires_today=self.fires_today, last_sale_at=self.last_sale_at,
             cooled={k: v for k, v in self.cooled.items() if v > now},
-            taken_signals=frozenset(self.taken_signals), last_fire=self.last_fire)
+            taken_signals=frozenset(self.taken_signals), last_fire=self.last_fire,
+            last_fire_bet=self.last_fire_bet)
 
     def held_cost(self) -> dict[str, float]:
         held: dict[str, float] = {}
@@ -510,12 +525,17 @@ def _macd_verdict(plan: interpret.Plan, lot: Lot, view: interpret.View, now: dt.
 
 # ------------------------------------------------------------------------- the loop proper
 def replay_session(frozen: inputs.FrozenInput, plans: list[interpret.Plan], state: CarryState, *,
-                   params: ReplayParams | None = None, allow_gap: bool = False) -> SessionResult:
+                   params: ReplayParams | None = None, allow_gap: bool = False,
+                   observer: Any = None, run_out: frozenset[str] = frozenset()) -> SessionResult:
     """Replay one session for every plan, carrying lots on ``state`` (which is updated).
 
     Sessions must be replayed in date order: a state whose last session is not the session
     before this one is refused (``allow_gap`` says the sessions in between are known to hold no
     recorded book and are being skipped on purpose). The caller saves ``state`` only on success.
+
+    ``observer`` (the nightly's exit recorder) is told of every priced observation of a rule's own
+    lots and of every observation's quotes; it changes no decision. ``run_out`` names rule keys
+    (:func:`rule_key`) that may manage their open lots and decide no new entry.
     """
     params = params or ReplayParams()
     if state.tier != frozen.tier:
@@ -543,6 +563,12 @@ def replay_session(frozen: inputs.FrozenInput, plans: list[interpret.Plan], stat
     cycle_s = float(plans[0].plain["cycle_seconds"]) if plans else 60.0
     gap_s = params.gap_cycles * cycle_s
     runs = [_start_run(p, k, state, frozen) for p, k in zip(plans, keys, strict=True)]
+    unknown = sorted(set(run_out) - set(keys))
+    if unknown:
+        raise ValueError(f"run_out names rule keys that are not in this replay: {unknown}")
+    for run in runs:
+        run.observer = observer
+        run.run_out = run.key in run_out
 
     r17_applies = session >= interpret.R17_APPLIED_FROM
     not_applied = [] if r17_applies else [
@@ -576,6 +602,8 @@ def replay_session(frozen: inputs.FrozenInput, plans: list[interpret.Plan], stat
                 view = views[run.plan.frozen_key] = interpret.build_view(
                     now=now, one_minute=one_minute, snapshot=chain, frozen=run.plan.frozen)
             _observe(run, obs, view, trail, r17_applies)
+        if observer is not None:
+            observer.after_observation(now, obs.snapshot.quotes)
 
     if last_spot is not None:
         state.spot_by_date[session.isoformat()] = last_spot
@@ -720,6 +748,9 @@ def _observe_rule(run: _Run, obs: inputs.Observation, view: interpret.View, trai
                 run.last_bid[lot.lot_no] = (now, row.bid)
         _manage_lot(run, lot, row, view, trail, now)
     _fill_pending(run, rows, now)
+    if run.run_out:
+        run.stage_counts["run_out_only"] += 1
+        return
     allowed, _why = can_submit_order(now)
     if not allowed:
         run.stage_counts["market_closed"] += 1
@@ -840,6 +871,9 @@ def _manage_lot(run: _Run, lot: Lot, row, view: interpret.View, trail: SpotTrail
         if holds:
             ladder.pending = None
             run.stage_counts["held_past_target"] += 1
+    if run.observer is not None and not run.is_control and row is not None:
+        run.observer.lot_point(rule_key=run.key, lot=lot, row=row, features=view.features.values,
+                               now=now, sold=bool(step.filled))
     if step.filled and row is not None:
         _close_lot(run, lot, at=now, bid=row.bid, reason=str(step.reason), basis="recorded",
                    detail=str(step.detail), sell_fees=round_trip_fees(
@@ -902,13 +936,15 @@ def _fill_pending(run: _Run, rows, now: dt.datetime) -> None:
               strike=row.strike, expiry=row.expiry, opened_at=now,
               opened_session=market_date(now), entry_ask=row.ask, entry_mid=row.mid,
               entry_spread=row.spread, buy_fees=buy_fees, counted=counted, mark_bid=row.ask,
-              mark_at=now)
+              mark_at=now,
+              entry_spot=row.spot if row.spot is not None and math.isfinite(row.spot) else None)
     run.state.next_lot_no += 1
     run.open_lots.append(lot)
     run.opened_lots.append(lot)
     _plan_controls(run, lot, now)
     run.fires_today += 1
     run.last_fire = (now, pending.fire_move)
+    run.last_fire_bet = "up" if lot.right == "C" else "down"
     if pending.signal_key:
         run.taken_signals.add(pending.signal_key)
 

@@ -4087,18 +4087,24 @@ function renderPositions(pos, acct, mk, fr, st){
       ? `marked from the ${chainAt} chain; this mark was ${durText(fm.effective_age_s)} old `
         +`at the ${checkAt} check (${fm.basis} mid)`
       : "no mark detail served";
-    // The mark's own age, served only while the held-position watch is publishing
-    // (`mark_age_s` is absent otherwise, and nothing is drawn). A watch mark older
-    // than the server's stale threshold is drawn as stale, never left looking live.
+    // The mark's own age, served for a watch mark and, since G13, for a cycle mark too (dated
+    // by the book it was read from, with the watch off as well). A mark older than the server's
+    // stale threshold is drawn as stale, never left looking live.
     // `mark_age_s` is the OLDER of the receipt age and the venue's own stamp of the quote
     // (`quote_age_s`); a quote with no usable stamp says so beside its age (`quote_stamp`).
     const wStamp=p.quote_stamp==="unstamped"?" · not stamped"
       :p.quote_stamp==="future"?" · stamped in the future":"";
-    const wAge=p.mark_age_s==null?""
+    // A mark with no known age is stale and says so: an unknown age is never drawn as nothing
+    // (G13). `mark_stale` is `null` for a lot with no mark at all, which draws "no price" alone.
+    const wAge=p.mark_age_s==null
+      ?(p.mark!=null&&p.mark_stale===true
+        ?` <span class="muted" style="font-size:9.5px;color:var(--warn)" title="${esc(p.mark_basis||"")}">age unknown</span>`:"")
       :` <span class="muted" style="font-size:9.5px${p.mark_stale?";color:var(--warn)":""}"`
-       +` title="marked at ${esc(p.marked_at||"an unrecorded time")}; received `
-       +`${esc(p.received_at||"-")}${p.quote_age_s==null?"":`; the quote's own stamp is `
-       +`${durText(p.quote_age_s)} old`}">`
+       +` title="${p.mark_source==="watch"
+         ?`marked at ${esc(p.marked_at||"an unrecorded time")}; received `
+          +`${esc(p.received_at||"-")}${p.quote_age_s==null?"":`; the quote's own stamp is `
+          +`${durText(p.quote_age_s)} old`}`
+         :`marked at ${esc(p.marked_at||"an unrecorded time")}; ${esc(p.mark_basis||"")}`}">`
        +`${p.mark_source==="watch"?"live ":""}${durText(p.mark_age_s)}${p.mark_stale?" old":""}`
        +`${wStamp}</span>`;
     // Which venue is holding this. `null` is a position replayed off a ledger
@@ -6581,8 +6587,8 @@ function ruleLoopAlerts(D,otherCause){
   // chose to act from day one, and silence here would read as a safety that does not exist.
   if(rl&&rl.available!==false&&rl.stale!==true&&rl.report){
     const chk=rlFailureCheck(rl.report.failure_check).long_term;
-    const st=chk&&typeof chk.status==="string"?chk.status:null;
-    if(st!=="ok"&&st!=="fired"&&st!=="insufficient"){
+    const chkStatus=chk&&typeof chk.status==="string"?chk.status:null;
+    if(chkStatus!=="ok"&&chkStatus!=="fired"&&chkStatus!=="insufficient"){
       small.push({head:"Automatic failure check not run",cls:"warn",link:"shadow",
         text:"the "+rl.session_date+" loop report says: "+((chk&&chk.detail)||"no failure check was reported")+". Nothing pauses long_term automatically."});
     }

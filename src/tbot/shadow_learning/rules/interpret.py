@@ -39,7 +39,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from tbot.compute.confidence import DataAccuracy
+from tbot.compute.confidence import ConfidenceReading, DataAccuracy
 from tbot.compute.contract_selection import DriveReading, drive_budget, select_contract
 from tbot.compute.regime import Regime
 from tbot.data.bars import Bar, BarSeries
@@ -68,7 +68,8 @@ from tbot.shadow_learning.rules.schema import Rule, canonical_json
 __all__ = [
     "DESK_ACCURACY_SCORE", "GATE_TABLES", "BaseReading", "EntryDecision", "ExitSpec", "GateNote",
     "HoldCondition", "NotReplayable", "Plan", "RuleBook", "View", "apply_exit_block",
-    "build_view", "decide_entry", "exit_rules_for_plan", "flatten_at", "gate_table",
+    "build_view", "decide_entry", "desk_signal_reading", "exit_rules_for_plan", "flatten_at",
+    "gate_table",
     "hold_while_holds", "is_target_reason", "long_term_profile_for", "pick_for_bet", "plan_for",
     "target_fraction_for", "unsupported_reason",
 ]
@@ -165,12 +166,44 @@ GATE_TABLES: Mapping[str, tuple[GateNote, ...]] = {
     ),
     "signal_desk": (
         _g("direction", "approximated",
-           "the three bar-only signals on a duck-typed view: the chart is read_regime on the "
-           f"closed five-minute bars, the accuracy is a declared constant ({DESK_ACCURACY_SCORE})"),
-        _g("picker", "approximated", "select_contract, not the desk's own picker: not as live"),
+           "the three bar-only signals (momentum, mean_reversion, macd_cross) on a view that holds "
+           "a chart and an accuracy and nothing else, which is all lab_signals reads: the chart is "
+           "read_regime on the closed five-minute bars (source webull), as the desk reads it"),
+        _g("inverted mirror", "replayed",
+           "each signal also runs as the desk's own _inverted mirror: entry direction inverse takes "
+           "the other side of the parent's reading, and nothing where the parent has no view"),
+        _g("accuracy", "approximated",
+           f"a declared constant, {DESK_ACCURACY_SCORE}, the lowest score that clears the desk's "
+           "own bar (DataAccuracy.is_tradeable). The live score is assess_data on a ChainSnapshot "
+           "and is not recorded, so it is not measured here: accuracy approximated"),
+        _g("picker", "approximated",
+           "select_contract with a synthetic DriveReading, vols None and offered None: not the "
+           "desk's own picker (rank_contracts, apply_volatility, the repricer), so not as live"),
+        _g("candidate universe", "approximated",
+           "the frozen delta band, a one-day tenor floor (R18), the cost cap and the spread cap, "
+           "with R6 run by the risk rules. The volatility surface is not rebuilt, so the "
+           "front-expiry event kink and the room left in a held contract are dropped. The decay "
+           "ceiling uses entry_decay_horizon_hours, the key the desk's own universe uses"),
+        _g("refire gap", "replayed",
+           "a same-direction re-entry of one stream waits signal_desk_refire_min_gap_min after the "
+           "stream's own last fill, as signal_desk._refire_held holds one tag; a change of "
+           "direction is never held. The live hold reads the whole ledger; this one is held within "
+           "the session, which is equal because the gap's bound (375 minutes) is shorter than any "
+           "overnight gap"),
+        _g("acting threshold", "dropped",
+           "the desk's confidence bar (learning_act_threshold), the chart cap and the capability "
+           "ceiling on a reading are not replayed: a stream buys on any reading its signal gives"),
+        _g("per-signal switch", "dropped",
+           "signal_desk_<signal>_enabled is not read: the control measures the signal, not the "
+           "switch"),
+        _g("desk switch and mode", "dropped",
+           "signal_desk_enabled and signal_desk_mode are not read: the replay is virtual"),
+        _g("money gate", "dropped", "real_money_refusal is not replayed: a replay places no order"),
+        _g("one account for six tags", "approximated",
+           "each stream has a book of its own. The live desk's six tags share one account, rotate "
+           "by the minute and the engine keeps the first of two intents that agree: not replayed"),
         _g("signal_desk:conviction and :negative_gamma", "dropped",
            "they need news and gamma readings the bot does not record; refused as bases"),
-        _g("acting threshold", "dropped", "the desk's confidence bar is not replayed"),
         *_COMMON_GATES,
     ),
     "none": (
@@ -347,8 +380,9 @@ def plan_for(rule: Rule, *, float_dollars: float | None = None) -> Plan:
     if base in ("opening_drive", "macd_rsi", "signal_desk"):
         labels.append(f"{base_full}: not as live (see the gate table)")
     if base == "signal_desk":
-        labels.append("signal_desk: the picker is select_contract and the accuracy is a "
-                      f"declared {DESK_ACCURACY_SCORE}")
+        labels.append("signal_desk: 3 bar-only signals, accuracy approximated (a declared "
+                      f"{DESK_ACCURACY_SCORE}, not measured); the picker is select_contract, "
+                      "not the desk's own")
     if plain.get("loser_cut_enabled") is True:
         labels.append("the loser cut is ON in the frozen config and is NOT replayed (it needs "
                       "the bid peak and the 300 s gap rule): not as live")
@@ -413,6 +447,9 @@ class RuleBook:
     taken_signals: frozenset[str] = frozenset()
     last_fire: tuple[dt.datetime, float | None] | None = None
     """The rule's latest entry today: when, and the move from the open it was taken on."""
+    last_fire_bet: str | None = None
+    """The side (``up`` or ``down``) of that entry, for the signal desk's same-direction refire
+    gap. ``None`` is unknown, and an unknown side holds nothing."""
 
     def cooled_at(self, now: dt.datetime) -> dict[str, dt.datetime]:
         return {occ: until for occ, until in self.cooled.items() if until > now}
@@ -487,14 +524,29 @@ def _desk_accuracy() -> DataAccuracy:
                         quotable_share=1.0, notes=["declared constant, not measured"])
 
 
+def desk_signal_reading(signal: str, chart: Regime, plain: Mapping[str, Any]
+                        ) -> ConfidenceReading | None:
+    """One of the desk's three bar-only signals (:data:`bases.DESK_SIGNALS`) on ``chart`` and the
+    declared accuracy, as the live desk's own ``reading_for`` gives it, or ``None`` for no view.
+
+    The one place the replay builds the desk's view: the ``signal_desk@base`` control reads it, and
+    so does the MACD-cross hit-rate record (``research.macd_cross_record``). A signal that needs
+    anything but the chart and the accuracy (``conviction``, ``negative_gamma``) is refused, never
+    given an invented input."""
+    if signal not in bases.DESK_SIGNALS:
+        raise ValueError(f"{signal!r} is not a bar-only desk signal ({bases.DESK_SIGNALS}): the "
+                         "others need readings the bot does not record")
+    desk = _DeskView(chart=chart, accuracy=_desk_accuracy())
+    return lab_signals.reading_for(
+        desk, signal,                                            # type: ignore[arg-type]
+        mean_reversion_rsi_low=float(plain["signal_desk_mean_reversion_rsi_low"]),
+        mean_reversion_rsi_high=float(plain["signal_desk_mean_reversion_rsi_high"]),
+        macd_cross_floor=float(plain["signal_desk_macd_cross_floor"]))
+
+
 def _signal_desk_reading(view: View, plan: Plan) -> BaseReading:
     base = f"signal_desk:{plan.signal}"
-    desk = _DeskView(chart=view.features.regime, accuracy=_desk_accuracy())
-    reading = lab_signals.reading_for(
-        desk, plan.signal,                                       # type: ignore[arg-type]
-        mean_reversion_rsi_low=float(plan.plain["signal_desk_mean_reversion_rsi_low"]),
-        mean_reversion_rsi_high=float(plan.plain["signal_desk_mean_reversion_rsi_high"]),
-        macd_cross_floor=float(plan.plain["signal_desk_macd_cross_floor"]))
+    reading = desk_signal_reading(plan.signal or "", view.features.regime, plan.plain)
     if reading is None or reading.direction not in ("up", "down"):
         return _no(base, f"{plan.signal} has no view on the closed five-minute chart")
     drive = DriveReading(
@@ -582,7 +634,8 @@ def _window_stage(plan: Plan, view: View) -> str | None:
     return None
 
 
-def _risk_stage(plan: Plan, view: View, book: RuleBook, reading: BaseReading) -> str | None:
+def _risk_stage(plan: Plan, view: View, book: RuleBook, reading: BaseReading,
+                bet: str | None = None) -> str | None:
     r = plan.risk
     if book.open_lots >= r["max_open_lots"]:
         return f"{book.open_lots} lot(s) open, the rule's limit is {r['max_open_lots']}"
@@ -597,6 +650,15 @@ def _risk_stage(plan: Plan, view: View, book: RuleBook, reading: BaseReading) ->
         return f"the signal {reading.signal_key} was already taken"
     if plan.base == "clock" and book.fires_today >= 1:
         return "the clock rule enters once, when its window opens"
+    if plan.base == "signal_desk" and book.last_fire is not None and bet is not None \
+            and book.last_fire_bet == bet:
+        # signal_desk._refire_held: one tag's same-direction re-entry waits; another side is new
+        # information and is never held
+        gap = float(plan.plain["signal_desk_refire_min_gap_min"])
+        waited = (view.now - book.last_fire[0]).total_seconds() / 60.0
+        if gap > 0 and waited < gap:
+            return (f"the last {bet} entry was {waited:.0f} minutes ago, the desk's refire gap "
+                    f"is {gap:g}")
     if plan.base == "opening_drive" and book.last_fire is not None:
         at, move = book.last_fire
         gap = float(plan.plain["drive_refire_min_gap_min"])
@@ -711,7 +773,7 @@ def decide_entry(plan: Plan, view: View, book: RuleBook) -> EntryDecision:
     if not holds:
         return EntryDecision("conditions", "; ".join(failed), reading=reading, bet=bet,
                              right=right)
-    why = _risk_stage(plan, view, book, reading)
+    why = _risk_stage(plan, view, book, reading, bet)
     if why is not None:
         return EntryDecision("risk", why, reading=reading, bet=bet, right=right)
     quote = _pick(plan, view, reading, bet, book)

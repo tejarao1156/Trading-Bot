@@ -724,6 +724,55 @@ def test_a_back_filled_mark_carries_the_age_of_its_book_now(app):
     assert latest["marks_detail"][occ].effective_age_s >= 2 * 3600
 
 
+def test_the_dashboard_could_not_tell_when_the_marks_ages_were_measured(app):
+    """G13 (17 Nov 2026). ``Mark.effective_age_s`` is a number of seconds measured at the instant
+    ``get_marks`` ran, and the dashboard held the number and not the instant: it dated a mark by
+    the cycle's own start, 15 to 28 s before the read, so every mark looked that much older, or,
+    with the cycle's instant used as it was, a mark from a dead book looked as new as the cycle.
+    The read's instant is published with the detail, so ``instant - effective_age_s`` is the
+    book's own date."""
+    occ = "TSLA260925C00400000"
+    _hold(app, occ)
+    ingested = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=80)
+    old = ChainSnapshot(source="webull_chain", snapshot_ts=ingested, ingest_ts=ingested,
+                        spot=400.0, quotes=[_book_quote(occ)])
+    latest = _closure(app.engine.marks, "latest")
+    latest.update(chain=old, recent=[old])
+    app.dashboard.marks_detail_at = None
+    before = dt.datetime.now(dt.UTC)
+    app.engine.marks()
+    after = dt.datetime.now(dt.UTC)
+    at = app.dashboard.marks_detail_at
+    assert at is not None and at.tzinfo is not None, "the read's instant was not published"
+    assert before <= at <= after
+    mark = app.dashboard.marks_detail[occ]
+    book_date = at - dt.timedelta(seconds=mark.effective_age_s)
+    assert abs((book_date - ingested).total_seconds()) < 2.0, (book_date, ingested)
+
+
+def test_a_later_get_marks_in_the_same_cycle_moved_the_instant_of_the_first(app):
+    """The detail's first write of a cycle wins (see below), and so does its instant: they are
+    one reading. A second call a second later must leave both as the first wrote them, or the
+    age measured at the first call would be dated from the second."""
+    occ = "TSLA260925C00400000"
+    _hold(app, occ)
+    now = dt.datetime.now(dt.UTC)
+    snap = ChainSnapshot(source="webull_chain", snapshot_ts=now, ingest_ts=now, spot=400.0,
+                         quotes=[_book_quote(occ)])
+    latest = _closure(app.engine.marks, "latest")
+    latest.update(chain=snap, recent=[snap])
+    app.engine.cycles = 11
+    app.engine.marks()
+    first_detail, first_at = app.dashboard.marks_detail, app.dashboard.marks_detail_at
+    time.sleep(1.05)
+    app.engine.marks()
+    assert app.dashboard.marks_detail is first_detail
+    assert app.dashboard.marks_detail_at == first_at
+    app.engine.cycles = 12
+    app.engine.marks()
+    assert app.dashboard.marks_detail_at > first_at
+
+
 # ------------- 42: "first write of a cycle wins" is keyed on the cycle
 def test_a_later_get_marks_in_the_same_cycle_erased_the_traded_contracts_basis(app):
     occ = "TSLA260925C00400000"

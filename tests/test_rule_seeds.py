@@ -2,10 +2,12 @@
 
 Each is a file the schema can express, with its stated reason. They are NOT registered by
 anyone yet: this test validates every one and registers them all into an empty store to
-prove the three controls, three candidates and two observed rules fit together (no
-duplicate hash, no cap exceeded). Left out, because the file format cannot say them yet:
-the ``signal_desk`` control and ``signal_desk@trendhold`` (the format names one signal per
-base; the control runs three) and the operator's own rule (set when he writes it).
+prove the nine controls, three candidates and two observed rules fit together (no
+duplicate hash, no cap exceeded). The nine controls are the three strategy copies and the
+``signal_desk@base`` control's six streams (the desk's three bar-only signals, each as itself and
+as its ``_inverted`` mirror: the format names one signal per base, so one file a stream; G12).
+Left out, because the file format cannot say it yet: ``signal_desk@trendhold`` (the format names
+one signal per base) and the operator's own rule (set when he writes it).
 """
 from __future__ import annotations
 
@@ -23,11 +25,14 @@ SEEDS = sorted(SEED_DIR.glob("*.json"))
 DEAD = real_dead_families()
 
 
-def test_the_seed_folder_holds_the_eight_files_the_schema_can_express():
+def test_the_seed_folder_holds_the_fourteen_files_the_schema_can_express():
     assert [p.stem for p in SEEDS] == sorted([
         "long_term@base", "opening_drive@base", "macd_rsi@base", "long_term@flat1540",
         "long_term@one_a_day", "long_term@trendhold", "opening_drive@trendhold",
-        "macd_rsi@trendhold"])
+        "macd_rsi@trendhold",
+        "signal_desk_momentum@base", "signal_desk_mean_reversion@base",
+        "signal_desk_macd_cross@base", "signal_desk_momentum_inverted@base",
+        "signal_desk_mean_reversion_inverted@base", "signal_desk_macd_cross_inverted@base"])
 
 
 @pytest.mark.parametrize("path", SEEDS, ids=lambda p: p.stem)
@@ -56,10 +61,10 @@ def test_only_the_one_a_day_seed_names_a_paper_setting():
     assert all(v is None for v in named.values())
 
 
-def test_the_seed_statuses_are_three_controls_three_candidates_two_observed():
+def test_the_seed_statuses_are_nine_controls_three_candidates_two_observed():
     from collections import Counter
     counts = Counter(json.loads(p.read_text())["status_wanted"] for p in SEEDS)
-    assert counts == {"control": 3, "candidate": 3, "observed": 2}
+    assert counts == {"control": 9, "candidate": 3, "observed": 2}
 
 
 def test_every_seed_registers_into_an_empty_store(tmp_path):
@@ -70,10 +75,10 @@ def test_every_seed_registers_into_an_empty_store(tmp_path):
                                   trials_json=trials, now=NOW)
         assert isinstance(done, store.Registration), (path.stem, getattr(done, "reason", ""))
     status = store.status(root, trials_json=trials)
-    assert (status.candidates, status.observed, status.controls) == (3, 2, 3)
-    assert status.trial_count.loop_trials == 5, "three controls are not trials"
+    assert (status.candidates, status.observed, status.controls) == (3, 2, 9)
+    assert status.trial_count.loop_trials == 5, "nine controls are not trials"
     assert status.problems == () and status.orphans == ()
-    assert len(store.registered_rules(root)) == 8
+    assert len(store.registered_rules(root)) == 14
 
 
 def test_the_trendhold_seeds_hold_while_the_trend_holds():

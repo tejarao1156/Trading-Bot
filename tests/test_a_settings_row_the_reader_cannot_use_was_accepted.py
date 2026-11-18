@@ -155,10 +155,23 @@ def test_a_negative_or_nan_commission_row_is_refused_too():
 # overlaid config to `fees.set_commission_per_contract`, a venue constructed
 # with `commission_per_contract=config[...]` -- is a reader the table *can*
 # reach, and the key no longer belongs in HOST_ONLY.
+#
+# `databento_budget_usd` has a second reader since G12 (17 Nov 2026): the rule loop's nightly
+# shows the guard dollars beside the spend it counts. It reads the key the way the fee schedule
+# does, `load_config(...)[key]` on the environment it was given, and never from the resolved
+# settings (`values`), which is where a settings row would be overlaid had the table not refused
+# it. The form is pinned in `_HOST_ONLY_READ_AS` below.
+_NIGHTLY = "shadow_learning/rules/research/nightly.py"
 _HOST_ONLY_READERS = {
     "commission_per_contract": {"broker/fees.py"},
-    "databento_budget_usd": {"data/databento_cli.py"},
+    "databento_budget_usd": {"data/databento_cli.py", _NIGHTLY},
 }
+_HOST_ONLY_READ_AS = {
+    ("commission_per_contract", "broker/fees.py"): ("is", "load_config()"),
+    ("databento_budget_usd", _NIGHTLY): ("starts with", "load_config("),
+}
+"""For a reader that is not simply the key's own CLI: what its read of the key must be. The fee
+schedule's is exactly ``load_config()``; the nightly hands ``load_config`` its own environment."""
 
 
 def _config_reads(key: str) -> dict[str, list[str]]:
@@ -204,8 +217,13 @@ def test_a_host_only_row_was_accepted_while_every_reader_took_load_config(key):
     reads = _config_reads(key)
     assert set(reads) <= _HOST_ONLY_READERS[key], reads
     assert reads, f"nothing reads {key}; it belongs in NOT_YET_READ"
-    if key == "commission_per_contract":
-        assert reads["broker/fees.py"] == ["load_config()"], reads
+    for (pinned_key, reader), (how, form) in _HOST_ONLY_READ_AS.items():
+        if pinned_key != key or reader not in reads:
+            continue
+        if how == "is":
+            assert reads[reader] == [form], reads
+        else:
+            assert all(target.startswith(form) for target in reads[reader]), reads
 
 
 def test_host_only_keys_are_neither_seeded_nor_left_in_the_table():

@@ -83,8 +83,14 @@ def _write_text(path: Path, text: str) -> None:
 def run_replay(*, session: dt.date, plans: Sequence[interpret.Plan], book_root: str | Path,
                data_dir: str | Path, out_dir: str | Path, now: dt.datetime,
                params: replay.ReplayParams | None = None, allow_gap: bool = False,
-               rerun: bool = False) -> RunResult:
-    """Freeze ``session``, replay ``plans`` on it, write the result and the new state."""
+               rerun: bool = False, frozen: inputs.FrozenInput | None = None,
+               observer: object | None = None,
+               run_out: frozenset[str] = frozenset()) -> RunResult:
+    """Freeze ``session``, replay ``plans`` on it, write the result and the new state.
+
+    ``frozen`` is the session's input when the caller froze it already (the nightly freezes once
+    to read the session's volatility and close, and must not read the book twice); it must be
+    this session's. ``observer`` and ``run_out`` go to :func:`replay.replay_session`."""
     why = inputs.refuse_in_forbidden_hours(now)
     if why is not None:
         raise RunRefused(why)
@@ -102,10 +108,13 @@ def run_replay(*, session: dt.date, plans: Sequence[interpret.Plan], book_root: 
         state = replay.load_state(before)
     else:
         state = replay.load_state(out / "state.json")
-    frozen = inputs.freeze_session(book_root=book_root, data_dir=data_dir, session=session)
+    if frozen is None:
+        frozen = inputs.freeze_session(book_root=book_root, data_dir=data_dir, session=session)
+    elif frozen.session != session:
+        raise RunRefused(f"the frozen input is for {frozen.session}, not {session}")
     started_from = copy.deepcopy(state)                   # replay_session updates ``state``
     result = replay.replay_session(frozen, list(plans), state, params=params,
-                                   allow_gap=allow_gap)
+                                   allow_gap=allow_gap, observer=observer, run_out=run_out)
     if not rerun:                                         # a refused or failed run saves nothing
         replay.save_state(started_from, before)
     result_path = out / f"{session.isoformat()}.replay.json"

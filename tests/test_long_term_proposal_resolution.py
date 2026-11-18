@@ -19,6 +19,7 @@ from tbot.learning import tier_promotion
 from tbot.market_calendar import ET
 from tbot.storage.config_sync import AppliedRow
 from tbot.storage.db import connect, migrate
+from tests.rule_loop_fixture import make_loop_db
 
 BASE = dt.datetime(2026, 11, 2, 16, 10, tzinfo=ET)
 
@@ -41,6 +42,15 @@ def _propose(conn, key="long_term_stop_fraction", *, current=0.20, proposed=0.25
         proposal = pt.Insufficient(strategy="long_term", key=key, independent_n=5,
                                    reason=reason or "only 5 independent trade(s); needs 20")
     pt.record_proposal(conn, proposal, now=BASE)
+
+
+def _approved(tmp_path, key="long_term_stop_fraction", *, value=0.25, current=0.20):
+    """The configuration an Apply needs since LEARNING-LOOP T3.6 (17 Nov 2026): a loop
+    database in `data_dir` that holds an approved, complete-run promotion for `(key, value)`.
+    The seven tests that expect an apply use it; the gate's own refusals are proved in
+    `tests/test_long_term_apply_gate.py`."""
+    make_loop_db(tmp_path, key=key, value=value)
+    return {key: current, "data_dir": str(tmp_path)}
 
 
 def _ok_apply_row(key, value, note):
@@ -130,11 +140,11 @@ def test_a_dismissed_proposal_cannot_be_dismissed_or_applied_again(ledger):
 
 
 # --------------------------------------------------------------------------- apply
-def test_resolve_proposal_apply_writes_through_apply_row_and_bumps_the_version(ledger):
+def test_resolve_proposal_apply_writes_through_apply_row_and_bumps_the_version(ledger, tmp_path):
     _propose(ledger, current=0.20, proposed=0.25)
     before_version, _ = tier_promotion.current_parameter_version(ledger, "long_term")
     out = ltpr.resolve_proposal(ledger, "long_term_stop_fraction", "apply",
-                                config={"long_term_stop_fraction": 0.20},
+                                config=_approved(tmp_path),
                                 apply_row=_ok_apply_row, now=BASE)
     assert isinstance(out, ltpr.Resolved)
     assert out.outcome == "applied"
@@ -146,11 +156,11 @@ def test_resolve_proposal_apply_writes_through_apply_row_and_bumps_the_version(l
     assert ltpr.resolution_for(ledger, "long_term", "long_term_stop_fraction", 0.25) == "applied"
 
 
-def test_resolve_proposal_apply_is_refused_when_the_settings_write_is_refused(ledger):
+def test_resolve_proposal_apply_is_refused_when_the_settings_write_is_refused(ledger, tmp_path):
     _propose(ledger, current=0.20, proposed=0.25)
     before_version, _ = tier_promotion.current_parameter_version(ledger, "long_term")
     out = ltpr.resolve_proposal(ledger, "long_term_stop_fraction", "apply",
-                                config={"long_term_stop_fraction": 0.20},
+                                config=_approved(tmp_path),
                                 apply_row=_refusing_apply_row, now=BASE)
     assert isinstance(out, ltpr.Refused)
     assert "Postgres" in out.reason
@@ -159,10 +169,10 @@ def test_resolve_proposal_apply_is_refused_when_the_settings_write_is_refused(le
     assert ltpr.resolution_for(ledger, "long_term", "long_term_stop_fraction", 0.25) is None
 
 
-def test_an_applied_proposal_cannot_be_applied_or_dismissed_again(ledger):
+def test_an_applied_proposal_cannot_be_applied_or_dismissed_again(ledger, tmp_path):
     _propose(ledger, current=0.20, proposed=0.25)
     ltpr.resolve_proposal(ledger, "long_term_stop_fraction", "apply",
-                          config={"long_term_stop_fraction": 0.20},
+                          config=_approved(tmp_path),
                           apply_row=_ok_apply_row, now=BASE)
     out = ltpr.resolve_proposal(ledger, "long_term_stop_fraction", "dismiss",
                                 config={"long_term_stop_fraction": 0.25},
@@ -171,7 +181,7 @@ def test_an_applied_proposal_cannot_be_applied_or_dismissed_again(ledger):
     assert "already been resolved" in out.reason
 
 
-def test_a_new_proposal_for_the_same_key_gets_a_fresh_resolution(ledger):
+def test_a_new_proposal_for_the_same_key_gets_a_fresh_resolution(ledger, tmp_path):
     """A different `proposed_value` for the same key is a different proposal: an old
     dismissal/apply must never block it."""
     _propose(ledger, current=0.20, proposed=0.25)
@@ -180,7 +190,7 @@ def test_a_new_proposal_for_the_same_key_gets_a_fresh_resolution(ledger):
                           apply_row=_never_called, now=BASE)
     _propose(ledger, current=0.20, proposed=0.30)       # a later nightly run, new value
     out = ltpr.resolve_proposal(ledger, "long_term_stop_fraction", "apply",
-                                config={"long_term_stop_fraction": 0.20},
+                                config=_approved(tmp_path, value=0.30),
                                 apply_row=_ok_apply_row, now=BASE)
     assert isinstance(out, ltpr.Resolved)
     assert out.outcome == "applied"

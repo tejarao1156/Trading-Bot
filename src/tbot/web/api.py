@@ -602,6 +602,13 @@ class CycleView:
     clusters: tuple[NewsCluster, ...] = ()
     marks: Mapping[str, float] = _EMPTY
     marks_detail: Mapping[str, Any] = _EMPTY
+    marks_detail_at: dt.datetime | None = None
+    """The instant ``marks_detail``'s ages were measured at (aware), or ``None`` when not published.
+
+    Each ``Mark.effective_age_s`` is a number of seconds counted back from the moment
+    ``get_marks`` ran, and that moment is later than the cycle's own ``at`` (the chain fetch sits
+    between them: 15 to 28 s on 17 Nov 2026). ``marks_detail_at - effective_age_s`` is the date of
+    the book a mark was read from. G13."""
     signals: tuple[Any, ...] = ()
     signals_at: object | None = None
     signals_threshold: float | None = None
@@ -820,6 +827,12 @@ def _capture_view(state: DashboardState, *, reads: int = 2) -> CycleView:
         clusters = tuple(getattr(state, "clusters", None) or ())
         snapshot = getattr(state, "snapshot", None)
         marks = getattr(state, "marks", None) or {}
+        # The INSTANT is read BEFORE the detail it dates. The writer (`get_marks`) sets the detail
+        # and then the instant, so a reader that catches it in between pairs, at worst, the new
+        # detail with the OLDER instant (ages counted back from an earlier moment: the mark looks
+        # older). Reading the detail first would pair the OLD ages with the NEW instant and date a
+        # mark YOUNGER than its book: 20 s served against a true 80 s (G13 review F1).
+        detail_at = getattr(state, "marks_detail_at", None)
         detail = getattr(state, "marks_detail", None) or {}
         history = tuple(getattr(state, "cycles", None) or ())
         cycle = history[-1] if history else None
@@ -831,6 +844,7 @@ def _capture_view(state: DashboardState, *, reads: int = 2) -> CycleView:
             clusters=clusters,
             marks=MappingProxyType(marks),
             marks_detail=MappingProxyType(detail),
+            marks_detail_at=detail_at,
             signals=tuple(getattr(state, "signals", None) or ()),
             signals_at=getattr(state, "signals_at", None),
             signals_threshold=getattr(state, "signals_threshold", None),
@@ -1101,7 +1115,7 @@ class DashboardState:
     strategy paused by hand (``long_term_mode`` not ``act``) would not show on the page until
     the 06:00 restart. **Writer / cycle.** ``Application._publish_live_tiers`` assigns it from
     ``Engine.promoted_strategies`` (the live settings re-read the engine itself uses) once a
-    cycle, at most every 30 seconds, after the tick, in its own ``try``: a failed read leaves
+    cycle, at most every 120 seconds, after the tick, in its own ``try``: a failed read leaves
     the previous value and its older ``live_tiers_at``, and never reaches a trading decision.
     The value is what ``Engine.promoted_strategies`` answers: the live settings, or the engine's
     own fallback (last local copy, then the boot copy) when they cannot be read.
@@ -1158,6 +1172,20 @@ class DashboardState:
     "provenance travels with every result" is unenforceable exactly where it
     matters most.
     """
+    marks_detail_at: dt.datetime | None = None
+    """The instant ``marks_detail`` was written, and so the instant its ``effective_age_s`` values
+    were measured at (G13, 17 Nov 2026).
+
+    **Writer / cycle.** ``get_marks`` in ``app.py`` assigns it with ``marks_detail``, in the same
+    ``if`` and AFTER it; ``_capture_view`` reads it BEFORE the detail. Together those two orders
+    mean a reader that catches the writer between assignments pairs the new detail with the older
+    instant, which dates a mark older, never younger (every one of the six interleavings is older
+    or the same; ``tests/test_a_stale_cycle_mark_was_called_fresh.py``). **Reader / visible.**
+    :func:`_marks_with_watch` dates each cycle mark by ``marks_detail_at - effective_age_s``;
+    ``/api/positions`` and ``/api/account`` serve the result as ``marked_at`` and ``mark_age_s``.
+    **Restart.** ``None`` until the first cycle writes it; a mark with no instant is dated from
+    the cycle's own instant instead (older than the truth by the fetch time, so on the safe side).
+    Nothing in the API writes it."""
 
     opening_drive: object | None = None
     """The last :class:`DriveReading`: whether the drive fired, and why not.
@@ -1411,11 +1439,13 @@ class DashboardState:
     **Writer:** ``Application._watch_tick`` (and ``_watch_status``), on the trading loop's thread
     between two cycles, through :meth:`publish_watch`: one rebind of an immutable object.
     **Reader:** ``/api/positions``, ``/api/account`` and ``/api/health``, which overlay it on the
-    cycle's marks through :func:`_marks_with_watch`; the page reads ``mark_age_s``,
-    ``mark_source``, ``mark_stale`` and ``mark_basis`` from the first. **Across a restart:** it is
-    ``None`` until the first tick, which is the unchanged payload -- nothing is persisted, and
-    nothing is relied on. ``None`` is also what ``held_watch_mode: off`` leaves for the life of
-    the process, so every payload is then exactly what it was before the watch existed.
+    cycle's marks through :func:`_marks_with_watch`: a contract takes the watch's mark only where
+    its DATED mark is newer than the cycle's dated mark for that contract. The page reads
+    ``mark_age_s``, ``mark_source``, ``mark_stale`` and ``mark_basis`` from the first.
+    **Across a restart:** it is ``None`` until the first tick -- nothing is persisted, and nothing
+    is relied on. ``None`` is also what ``held_watch_mode: off`` leaves for the life of the
+    process. Rows and the account carry the age keys either way (G13): with no watch every mark is
+    the cycle's, dated by its own book, and a stale one says so.
     """
 
     _view: CycleView | None = None
@@ -1588,7 +1618,8 @@ class DashboardState:
         ``snapshot``, ``clusters`` and the published view are exactly the cycle's, because the
         watch reads three contracts and a three-row book assigned there would blank every panel
         that reads a whole one. The overlay is applied on the way OUT, per request
-        (:func:`_marks_with_watch`), and only where the reading is newer than the cycle.
+        (:func:`_marks_with_watch`), and only for a contract whose dated watch mark is newer than
+        the cycle's dated mark of it.
         """
         self.watch = reading
         return reading
@@ -9642,90 +9673,187 @@ def _mandate_basis(pf) -> dict[str, Any] | None:
     }
 
 
-def _marks_with_watch(state: DashboardState, view: CycleView, now: dt.datetime):
-    """The marks a request should price the book with, and where each came from (HELD-WATCH-A).
+def _book_age_s(view: CycleView, symbol: str) -> float | None:
+    """The age ``Mark.effective_age_s`` gives a cycle's mark for ``symbol``, or ``None`` when unknown.
 
-    Returns ``(marks, meta)``. With nothing published by the watch -- ``held_watch_mode: off``,
-    or the first minute of a process -- ``marks`` is ``view.marks`` itself, the very same object,
-    and ``meta`` is ``None``: the payload is exactly what it was before the watch existed.
-
-    With a reading, a held contract takes the WATCH's mark only where the reading is NEWER than
-    the cycle the view describes (``reading.at > view.at``). A cycle that has since published
-    carries its own, later mark and wins by that comparison alone; a stopped watch's last mark
-    keeps its true, growing age and is replaced the moment the next cycle publishes. The cycle's
-    ``snapshot`` and every other part of the view are never replaced: this overlays prices on the
-    way out and nothing else. ``meta(symbol)`` answers the four fields a row carries:
-    ``marked_at`` (when this machine received the quote the mark is the mid of, or the cycle's
-    own instant), ``mark_age_s``, ``mark_source`` (``watch`` or ``cycle``) and ``mark_stale``.
-    Never raises.
+    That number is the engine's own, the one ``/api/freshness`` serves: the book's age for a
+    recorded mark, and the age of the correction spot for a shifted one (what now sets its level).
+    A contract with no detail row, a missing, non-numeric, negative, NaN or infinite age is
+    unknown: unknown is not fresh.
     """
-    watch = getattr(state, "watch", None)
-    if watch is None:
-        return view.marks, None
+    row = view.marks_detail.get(symbol) if view.marks_detail else None
+    age = getattr(row, "effective_age_s", None)
+    if isinstance(age, bool) or not isinstance(age, (int, float)):
+        return None
+    age = float(age)
+    return age if math.isfinite(age) and age >= 0.0 else None
+
+
+def _cycle_mark_date(view: CycleView, symbol: str,
+                     now: dt.datetime) -> tuple[dt.datetime | None, float | None]:
+    """``(dated, book_age_s)`` for a cycle's mark of ``symbol``, or ``(None, None)`` when unknown.
+
+    A cycle's mark is as old as the BOOK it was read from, not as old as the cycle (G13, 17 Nov
+    2026: for 69 cycles the held lots were marked off the 09:16 pre-open book, up to 4,933 s old,
+    and the page dated each mark with the cycle's own instant and called it fresh). The book's age
+    was measured when ``get_marks`` ran (``view.marks_detail_at``), so the book's date is that
+    instant minus the age. A view with no such instant falls back to the cycle's own instant,
+    which is EARLIER than the read, so the date is older than the truth and never younger. The
+    instant is capped at ``now``: a clock that ran ahead must not make a mark younger than the age
+    the engine measured ("a measurement makes the book look older, never younger", CLAUDE.md
+    sections 2 and 7).
+    """
+    age = _book_age_s(view, symbol)
+    base = view.marks_detail_at or view.at
+    if age is None or base is None or base.tzinfo is None:
+        return None, None
     try:
-        cycle_at = view.at
-        use_watch = watch.at is not None and (cycle_at is None or watch.at > cycle_at)
-        marks = dict(view.marks)
-        taken: dict[str, WatchedQuote | None] = {}
-        if use_watch:
-            for sym, value in watch.marks.items():
-                marks[sym] = value
-                taken[sym] = watch.quotes.get(sym)
+        return min(base, now) - dt.timedelta(seconds=age), age
+    except (OverflowError, ValueError):
+        return None, None
+
+
+def _watch_mark_dating(watch: WatchReading, quote: WatchedQuote | None,
+                       now: dt.datetime) -> tuple[dt.datetime, float, float | None]:
+    """``(dated, age_s, quote_age_s)`` for the watch's mark of one contract.
+
+    The mark is dated by the OLDER of when this machine received the quote and when the venue
+    says it last changed: the receipt time says when we ASKED, the venue's stamp is the only
+    measured evidence of the content's age, and "a measurement makes the book look older, never
+    younger" (CLAUDE.md sections 2, 7). A quote whose own stamp is older than the exits'
+    fresh-bid bound never arrives here (`judge_held_quote` makes it a gap).
+    """
+    received_age = max(0.0, (now - watch.at).total_seconds())
+    quoted_at = quote.quoted_at if quote is not None else None
+    quote_age = None if quoted_at is None else max(0.0, (now - quoted_at).total_seconds())
+    age = received_age if quote_age is None else max(received_age, quote_age)
+    dated = watch.at if quoted_at is None else min(watch.at, quoted_at)
+    return dated, age, quote_age
+
+
+def _marks_with_watch(state: DashboardState, view: CycleView, now: dt.datetime):
+    """The marks a request should price the book with, and where each came from (HELD-WATCH-A, G13).
+
+    Returns ``(marks, meta)``. ``meta(symbol)`` answers the keys a row carries: ``marked_at`` (the
+    instant the mark's price was quoted), ``mark_age_s``, ``mark_source`` (``watch`` or ``cycle``),
+    ``mark_stale``, and the watch's own ``received_at`` / ``quote_stamp`` / ``quote_age_s``, with
+    ``mark_basis`` in words. It is served with the watch OFF too: a cycle's mark is labelled with
+    its own age whether or not a watch exists (G13, 17 Nov 2026).
+
+    **Each mark is dated by its own book.** A cycle mark is dated ``marks_detail_at`` minus that
+    contract's ``Mark.effective_age_s`` (see :func:`_cycle_mark_date`), never by the cycle's own
+    instant: a cycle that ran a second ago on a book 80 minutes old has a mark 80 minutes old. A
+    mark whose age is unknown is stale with no age, never fresh. ``mark_stale`` is judged on that
+    age against twice the cycle length.
+
+    **Newer wins, per contract.** A held contract takes the WATCH's mark only where its date
+    (the older of receipt and the venue's stamp) is newer than the date of the cycle's mark for
+    that contract, or where the cycle's mark has no known date, or where the cycle has no mark for
+    it. It used to compare the watch's time with the cycle's own instant, so a cycle that
+    published a mark 80 minutes old replaced a watch mark seconds old. A stopped watch's last
+    mark keeps its true, growing age and is replaced the moment a cycle carries a newer one. The
+    cycle's ``snapshot`` and every other part of the view are never replaced: this overlays
+    prices on the way out and nothing else. A lot with no mark at all has no age (``None``) and no
+    stale flag: there is nothing to date; ``/api/account`` names it in ``unpriceable``.
+
+    With nothing published by the watch ``marks`` is ``view.marks`` itself, the very same object.
+    Never raises: a reading that is not a reading leaves the cycle's marks, labelled the
+    cycle's. Display only: no exit, order or engine code reads this.
+    """
+    cycle_at = view.at
+    try:
         cycle_stale_s = 2.0 * float(state.config.get("cycle_seconds", 60) or 60)
+    except Exception:                          # the label is display; its threshold has a default
+        cycle_stale_s = 120.0
+    watch = getattr(state, "watch", None)
+    marks: Mapping[str, float] = view.marks
+    taken: dict[str, WatchedQuote | None] = {}
+    if watch is not None:
+        try:
+            merged = dict(view.marks)
+            if watch.at is not None:
+                for sym, value in watch.marks.items():
+                    quote = watch.quotes.get(sym)
+                    if sym in view.marks:
+                        cycle_dated, _ = _cycle_mark_date(view, sym, now)
+                        watch_dated, _, _ = _watch_mark_dating(watch, quote, now)
+                        if cycle_dated is not None and not watch_dated > cycle_dated:
+                            continue            # the cycle's mark is as new as the watch's, or newer
+                    merged[sym] = value
+                    taken[sym] = quote
+            if taken:
+                marks = merged
+        except Exception:                   # the overlay is display; it never takes a panel down
+            log.exception("the held-watch overlay could not be applied; the cycle's marks stand")
+            watch, marks, taken = None, view.marks, {}
 
-        def meta(symbol: str) -> dict[str, Any]:
-            if symbol in taken:
-                q = taken[symbol]
-                received_age = max(0.0, (now - watch.at).total_seconds())
-                # The mark is dated by the OLDER of when this machine received the quote and
-                # when the venue says it last changed: the receipt time says when we ASKED, the
-                # venue's stamp is the only measured evidence of the content's age, and "a
-                # measurement makes the book look older, never younger" (CLAUDE.md sections 2,
-                # 7). A quote whose own stamp is older than the exits' fresh-bid bound never
-                # arrives here (`judge_held_quote` makes it a gap).
-                stamp = q.stamp if q is not None else "unstamped"
-                quote_age = (max(0.0, (now - q.quoted_at).total_seconds())
-                             if q is not None and q.quoted_at is not None else None)
-                age = received_age if quote_age is None else max(received_age, quote_age)
-                dated = (watch.at if quote_age is None or q is None or q.quoted_at is None
-                         else min(watch.at, q.quoted_at))
-                basis = (f"the venue's snapshot, received {watch.at.astimezone(ET):%H:%M:%S} ET "
-                         f"between cycles")
-                if q is not None:
-                    basis += f", bid {q.bid:.2f} / ask {q.ask:.2f}"
-                if stamp == "stamped" and q is not None and q.quoted_at is not None:
-                    changed = max(0.0, (watch.at - q.quoted_at).total_seconds())
-                    basis += (f"; the venue stamped the quote's last change {changed:.0f}s "
-                              f"before that, so the mark is dated by that stamp")
-                elif stamp == "future":
-                    basis += ("; the venue stamped this quote in the FUTURE of this machine's "
-                              "clock, a wrong stamp: its age is unknown and the age shown is "
-                              "only when it was received")
-                else:
-                    basis += ("; the venue did not stamp it, so its age is unknown and the age "
-                              "shown is only when it was received")
-                return {"marked_at": dated.isoformat(), "received_at": watch.at.isoformat(),
-                        "mark_age_s": round(age, 1), "mark_source": "watch",
-                        "mark_stale": age > WATCH_MARK_STALE_S, "quote_stamp": stamp,
-                        "quote_age_s": None if quote_age is None else round(quote_age, 1),
-                        "mark_basis": basis}
-            if cycle_at is None:
-                return {"marked_at": None, "received_at": None, "mark_age_s": None,
-                        "mark_source": "cycle", "mark_stale": None, "quote_stamp": None,
-                        "quote_age_s": None,
-                        "mark_basis": "no cycle has published a mark yet"}
-            age = max(0.0, (now - cycle_at).total_seconds())
-            return {"marked_at": cycle_at.isoformat(), "received_at": None,
-                    "mark_age_s": round(age, 1), "mark_source": "cycle",
-                    "mark_stale": age > cycle_stale_s, "quote_stamp": None,
-                    "quote_age_s": None,
-                    "mark_basis": (f"the cycle of {cycle_at.astimezone(ET):%H:%M:%S} ET; the "
-                                   f"watch has no publishable newer reading of this contract")}
+    def watch_meta(symbol: str) -> dict[str, Any]:
+        q = taken[symbol]
+        dated, age, quote_age = _watch_mark_dating(watch, q, now)
+        stamp = q.stamp if q is not None else "unstamped"
+        basis = (f"the venue's snapshot, received {watch.at.astimezone(ET):%H:%M:%S} ET "
+                 f"between cycles")
+        if q is not None:
+            basis += f", bid {q.bid:.2f} / ask {q.ask:.2f}"
+        if stamp == "stamped" and q is not None and q.quoted_at is not None:
+            changed = max(0.0, (watch.at - q.quoted_at).total_seconds())
+            basis += (f"; the venue stamped the quote's last change {changed:.0f}s "
+                      f"before that, so the mark is dated by that stamp")
+        elif stamp == "future":
+            basis += ("; the venue stamped this quote in the FUTURE of this machine's "
+                      "clock, a wrong stamp: its age is unknown and the age shown is "
+                      "only when it was received")
+        else:
+            basis += ("; the venue did not stamp it, so its age is unknown and the age "
+                      "shown is only when it was received")
+        return {"marked_at": dated.isoformat(), "received_at": watch.at.isoformat(),
+                "mark_age_s": round(age, 1), "mark_source": "watch",
+                "mark_stale": age > WATCH_MARK_STALE_S, "quote_stamp": stamp,
+                "quote_age_s": None if quote_age is None else round(quote_age, 1),
+                "mark_basis": basis}
 
-        return marks, meta
-    except Exception:                      # the overlay is display; it never takes a panel down
-        log.exception("the held-watch overlay could not be applied; the cycle's marks stand")
-        return view.marks, None
+    def cycle_meta(symbol: str) -> dict[str, Any]:
+        none = {"marked_at": None, "received_at": None, "mark_age_s": None,
+                "quote_stamp": None, "quote_age_s": None}
+        if symbol not in marks:
+            return {**none, "mark_source": None, "mark_stale": None,
+                    "mark_basis": "no mark for this contract from the cycle or the watch"}
+        if cycle_at is None:
+            # A mark with no cycle to date it by: unknown is stale, never fresh and never `None`.
+            return {**none, "mark_source": "cycle", "mark_stale": True,
+                    "mark_basis": ("no cycle has published a mark yet, so this mark has no "
+                                   "instant to be dated by: its age is unknown and it is called "
+                                   "stale")}
+        watch_note = ("the watch has no newer reading of this contract" if watch is not None
+                      else "the held-position watch is not publishing")
+        dated, book_age = _cycle_mark_date(view, symbol, now)
+        if dated is None:
+            return {**none, "mark_source": "cycle", "mark_stale": True,
+                    "mark_basis": (f"the cycle of {cycle_at.astimezone(ET):%H:%M:%S} ET; the age "
+                                   f"of the book it priced this contract from is unknown, so "
+                                   f"the mark is called stale and no age is shown; "
+                                   f"{watch_note}")}
+        age = max(0.0, (now - dated).total_seconds())
+        kind = getattr(view.marks_detail.get(symbol), "basis", None)
+        # By basis, because `effective_age_s` is the age of different things: the book for a
+        # recorded mark, the correction spot for a shifted one (G13 review F3).
+        source = "corrected to a spot print" if kind == "shifted" else "priced off a book"
+        return {**none, "marked_at": dated.isoformat(), "mark_age_s": round(age, 1),
+                "mark_source": "cycle", "mark_stale": age > cycle_stale_s,
+                "mark_basis": (f"the cycle of {cycle_at.astimezone(ET):%H:%M:%S} ET, {source} "
+                               f"that was {book_age:.0f}s old when the cycle read it, so dated "
+                               f"{dated.astimezone(ET):%H:%M:%S} ET; {watch_note}")}
+
+    def meta(symbol: str) -> dict[str, Any]:
+        try:
+            return watch_meta(symbol) if symbol in taken else cycle_meta(symbol)
+        except Exception:                   # a label is display; it never takes a panel down
+            log.exception("the age of the mark for %s could not be worked out", symbol)
+            return {"marked_at": None, "received_at": None, "mark_age_s": None,
+                    "mark_source": None, "mark_stale": True, "quote_stamp": None,
+                    "quote_age_s": None, "mark_basis": "the age of this mark could not be worked out"}
+
+    return marks, meta
 
 
 def _watch_health_row(state: DashboardState, now: dt.datetime) -> dict[str, Any] | None:
@@ -9930,8 +10058,9 @@ def create_app(state: DashboardState) -> FastAPI:
         # than take a read of its own.
         view = state.view
         now_ = dt.datetime.now(dt.UTC)
-        # HELD-WATCH-A: priced with the newer of the cycle's mark and the watch's. `marks` IS
-        # `view.marks` while the watch has published nothing.
+        # HELD-WATCH-A / G13: priced per contract with the fresher DATED mark, the cycle's (dated
+        # by its book) or the watch's. `marks` IS `view.marks` while the watch overlays nothing,
+        # and `wmeta` always answers: the age keys are served with the watch off too.
         marks, wmeta = _marks_with_watch(state, view, now_)
         # ONE read of the book, and every figure below comes from it. This used to
         # ask the portfolio seven questions in a row (`pf.float_equity`, `pf.cash`,
@@ -10017,17 +10146,24 @@ def create_app(state: DashboardState) -> FastAPI:
             "per_trade_cap": cap,
             "per_trade_cap_basis": cap_basis,
         }
-        if wmeta is not None:
-            # The book is exactly as old as its OLDEST mark: said once, beside the equity it
-            # qualifies, and only while the watch has published.
-            ages = [m for m in (wmeta(p.occ_symbol) for p in book.open_positions)
-                    if m.get("mark_age_s") is not None]
-            if ages:
-                oldest = max(ages, key=lambda m: m["mark_age_s"])
+        # The book is exactly as old as its OLDEST mark: said once, beside the equity it
+        # qualifies. Only the lots that HAVE a mark are dated (`unpriceable` names the rest),
+        # and a mark whose age is unknown makes the book's age unknown and stale: the oldest
+        # known age would understate it (G13).
+        metas = [wmeta(p.occ_symbol) for p in book.open_positions if p.occ_symbol in marks]
+        if metas:
+            unknown = [m for m in metas if m.get("mark_age_s") is None]
+            if unknown:
+                out["marked_at"] = None
+                out["mark_age_s"] = None
+                out["mark_source"] = unknown[0]["mark_source"]
+                out["mark_stale"] = True
+            else:
+                oldest = max(metas, key=lambda m: m["mark_age_s"])
                 out["marked_at"] = oldest["marked_at"]
                 out["mark_age_s"] = oldest["mark_age_s"]
                 out["mark_source"] = oldest["mark_source"]
-                out["mark_stale"] = any(m["mark_stale"] for m in ages)
+                out["mark_stale"] = any(m["mark_stale"] for m in metas)
         return out
 
     @app.get("/api/forecast")
@@ -10118,8 +10254,9 @@ def create_app(state: DashboardState) -> FastAPI:
                       else "ExitRules defaults (the engine is built with them)")
         multiple = float(state.config.get("target_friction_multiple", 10))
         now = dt.datetime.now(dt.UTC)
-        # HELD-WATCH-A: the newer of the cycle's mark and the watch's, per contract, with its own
-        # age. `marks` IS `view.marks` and `wmeta` is None while the watch has published nothing.
+        # HELD-WATCH-A / G13: the fresher DATED mark of the cycle's (dated by its book) and the
+        # watch's, per contract, each with its own age. `marks` IS `view.marks` while the watch
+        # overlays nothing, and `wmeta` always answers, so every row carries the age keys.
         marks, wmeta = _marks_with_watch(state, view, now)
 
         out = []
@@ -10360,10 +10497,9 @@ def create_app(state: DashboardState) -> FastAPI:
                 # picked it up and resolved it. Never set or cleared by this page.
                 "manual_close_pending": pos.occ_symbol in manual_close_pending,
             }
-            if wmeta is not None:
-                # `marked_at`, `mark_age_s`, `mark_source`, `mark_stale`, `mark_basis`: only
-                # while the watch has published, so the payload is otherwise unchanged.
-                row.update(wmeta(pos.occ_symbol))
+            # `marked_at`, `mark_age_s`, `mark_source`, `mark_stale`, `mark_basis` and the watch's
+            # own `received_at`, `quote_stamp`, `quote_age_s`: on every row, with the watch off too.
+            row.update(wmeta(pos.occ_symbol))
             out.append(row)
         return out
 
