@@ -24,15 +24,17 @@ record.
 
 **The lock.** After the first purchase row everything but the rule entries (and the tape files read,
 ``frame.source``) is fixed: the session lists, the tests and error rates, the draw, the purchase order,
-the frame, the notes, and every rule version already registered. A change to any of them is refused
-with :class:`ListsLocked`, and the reason names the purchase. A later registration may only add rules,
-and may record a rule's list C choice until a list C session is authorised. Before any purchase a
+the frame, the notes, and every rule entry already registered, field by field (an entry with the same
+hash and another statement of which lists apply to it is a rule judged on other terms). A change to any
+of them is refused with :class:`ListsLocked`, and the reason names the purchase. A later registration
+may only add rules, and may record a rule's list C choice until a list C session is authorised. Before any purchase a
 changed list is a correction: it is appended beside the first, and the first stays.
 
 **The guard.** :func:`check_purchase` refuses a purchase unless a registration exists whose time is
 before the purchase, and says which of the two failed. A purchase names one of the registered lists
 (``A``, ``B``, ``C`` the blocks, ``C-singles``, ``R1`` row 1, ``R4`` row 4) and only sessions on it (a
-session of a reserve counts), and a session is authorised once. :func:`authorise_purchase` does the
+session of a reserve counts), and a session is authorised once. List C is bought a block at a time:
+a purchase that names a session of a block names all 10 of its sessions. :func:`authorise_purchase` does the
 same under the lock, stamps the row with its own clock (never a caller's time), refuses a clock reading
 earlier than the newest registration or the newest purchase row, and writes the purchase row. Both are
 meant to be called by any purchase path before it spends; neither spends, reads the ledger or opens a
@@ -400,6 +402,15 @@ def _rule_map(content: Mapping[str, Any]) -> dict[tuple[str, int], Mapping[str, 
     return {(r["rule_id"], int(r["version"])): r for r in content["rules"]}
 
 
+_CHOICE = "list_c_choice"
+
+
+def _entry_text(entry: Mapping[str, Any], *, skip: str) -> str:
+    """A rule entry as canonical text without one field: the whole entry is locked after the first
+    purchase row, and the list C choice is locked only once list C is bought."""
+    return sc.canonical_json({k: v for k, v in entry.items() if k != skip})
+
+
 def _locked_sections(content: Mapping[str, Any]) -> dict[str, str]:
     """Each section a purchase locks, as canonical text. ``frame`` is taken without ``source``."""
     out: dict[str, str] = {}
@@ -429,18 +440,24 @@ def _decide(regs: Sequence[Registration], purchases: Sequence[PurchaseRow],
             if old.get(key) != new.get(key):
                 problems.append(labels.get(key, f"the {key} section"))
         old_rules, new_rules = _rule_map(latest.content), _rule_map(content)
-        gone = sorted(f"{rule_id} v{version}" for (rule_id, version), entry in old_rules.items()
-                      if (rule_id, version) not in new_rules
-                      or new_rules[(rule_id, version)]["hash"] != entry["hash"])
+        c_bought = any(row.list_name in C_LISTS for row in purchases)
+        gone, altered, moved = [], [], []
+        for key, entry in sorted(old_rules.items()):
+            name = f"{key[0]} v{key[1]}"
+            if key not in new_rules or new_rules[key]["hash"] != entry["hash"]:
+                gone.append(name)
+                continue
+            now_entry = new_rules[key]
+            if _entry_text(now_entry, skip=_CHOICE) != _entry_text(entry, skip=_CHOICE):
+                altered.append(name)             # any other field: what the rule is judged on
+            elif c_bought and now_entry.get(_CHOICE) != entry.get(_CHOICE):
+                moved.append(name)
         if gone:
             problems.append(f"the registered rule version(s) {', '.join(gone)}")
-        if any(row.list_name in C_LISTS for row in purchases):
-            moved = sorted(
-                f"{rule_id} v{version}" for (rule_id, version), entry in old_rules.items()
-                if (rule_id, version) in new_rules
-                and new_rules[(rule_id, version)].get("list_c_choice") != entry.get("list_c_choice"))
-            if moved:
-                problems.append(f"the list C choice of {', '.join(moved)}")
+        if altered:
+            problems.append(f"the registered rule entry of {', '.join(altered)}")
+        if moved:
+            problems.append(f"the list C choice of {', '.join(moved)}")
         if problems:
             raise ListsLocked(
                 f"refused: the first purchase row was written at {first.at.isoformat()} (row "
@@ -555,6 +572,19 @@ def _check(regs: Sequence[Registration], rows: Sequence[PurchaseRow], paths: _Pa
             f"session {again[0].isoformat()} was already authorised in purchase row "
             f"{done[again[0]]}: a session is authorised once, and a second purchase of it needs "
             "the operator, outside this guard")
+    if list_name == "C":
+        asked = set(sessions)
+        for item in registration.content["lists"]["C"]["blocks"]:
+            days = [dt.date.fromisoformat(iso) for iso in item["sessions"]]
+            have = [day for day in days if day in asked]
+            if have and len(have) != len(days):
+                missing = [day for day in days if day not in asked]
+                raise PurchaseRefused(
+                    f"list C is bought a block at a time: {have[0].isoformat()} is one of the "
+                    f"{len(days)} sessions of the block {days[0].isoformat()} to "
+                    f"{days[-1].isoformat()}, and {len(missing)} of them (from "
+                    f"{missing[0].isoformat()}) are missing from this purchase: a lot carried across "
+                    "a block is what list C tests")
     return registration
 
 
