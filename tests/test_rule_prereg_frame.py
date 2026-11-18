@@ -31,10 +31,10 @@ def sessions_between(first: dt.date, last: dt.date) -> list[dt.date]:
     return out
 
 
-def row(day: dt.date, hh: int, mm: int, price: float) -> str:
+def row(day: dt.date, hh: int, mm: int, price: float, instrument: int = 16244) -> str:
     at = dt.datetime(day.year, day.month, day.day, hh, mm, tzinfo=ET).astimezone(dt.UTC)
     px = round(price * 1e9)
-    return f"{int(at.timestamp()) * 10**9},33,2,16244,{px},{px},{px},{px},100"
+    return f"{int(at.timestamp()) * 10**9},33,2,{instrument},{px},{px},{px},{px},100"
 
 
 def write_tape(folder: Path, name: str, rows: list[str]) -> Path:
@@ -331,3 +331,60 @@ def test_the_loaded_window_was_not_april_2023_to_august_2026(tmp_path):
     assert next(s for s in frame if s.session == dt.date(2024, 1, 16)).exclusion
     assert next(s for s in frame if s.session == dt.date(2026, 8, 24)).exclusion
     assert source["tape_files"] and source["closes_read"] == len(steady())
+
+
+# ============================================================ the symbol of the tape (F12)
+def test_a_tape_file_of_another_symbol_was_read_as_tsla(tmp_path):
+    """The tape has no symbol column: its rows carry the vendor's instrument id. Both held files
+    carry only TSLA's. A file of another id is refused by name, not read as TSLA's closes."""
+    day = dt.date(2024, 3, 12)
+    folder = tmp_path / "cache"
+    write_tape(folder, "a" * 32, [row(day, 9, 30, 200.0, 777), row(day, 15, 59, 201.0, 777)])
+    with pytest.raises(prereg_frame.FrameError, match=r"instrument id 777.*TSLA"):
+        prereg_frame.read_tape_closes(folder, first=dt.date(2024, 3, 1),
+                                      last=dt.date(2024, 3, 28))
+    assert prereg_frame.TSLA_INSTRUMENT_ID == 16244
+
+
+def test_a_tape_file_that_mixed_two_symbols_was_read_as_tsla(tmp_path):
+    day = dt.date(2024, 3, 12)
+    folder = tmp_path / "cache"
+    write_tape(folder, "b" * 32, [*day_rows(day, 200.0), row(day, 15, 58, 50.0, 3)])
+    with pytest.raises(prereg_frame.FrameError, match="instrument id 3"):
+        prereg_frame.read_tape_closes(folder, first=dt.date(2024, 3, 1),
+                                      last=dt.date(2024, 3, 28))
+
+
+def test_a_row_outside_the_window_with_another_symbol_was_not_checked(tmp_path):
+    """Every row of the file is checked, the window's or not: the id of a file is one thing."""
+    old, day = dt.date(2019, 6, 3), dt.date(2024, 3, 12)
+    folder = tmp_path / "cache"
+    write_tape(folder, "c" * 32, [row(old, 10, 0, 5.0, 9), *day_rows(day, 200.0)])
+    with pytest.raises(prereg_frame.FrameError, match="instrument id 9"):
+        prereg_frame.read_tape_closes(folder, first=dt.date(2024, 3, 1),
+                                      last=dt.date(2024, 3, 28))
+
+
+# ================================================== the sessions of rows 1 and 4 (F7, F8)
+def test_the_recent_block_was_not_25_sessions():
+    recent = prereg_frame.recent_block_sessions()
+    assert recent == sessions_between(dt.date(2026, 10, 12), dt.date(2026, 11, 13))
+    assert len(recent) == 25 and (
+        dt.date(2026, 10, 12), dt.date(2026, 11, 13)) == (prereg.RECENT_FIRST, prereg.RECENT_LAST)
+
+
+def test_a_list_of_sessions_for_row_4_was_read_without_its_lines(tmp_path):
+    path = tmp_path / "row4.txt"
+    path.write_text("# sessions row 4 may buy\n2026-11-17\n\n2026-11-16 degraded\n")
+    assert prereg_frame.read_date_list(path, "the row 4 list") == [dt.date(2026, 11, 16),
+                                                                    dt.date(2026, 11, 17)]
+    path.write_text("")
+    assert prereg_frame.read_date_list(path, "the row 4 list") == []            # empty is allowed
+    path.write_text("2026-11-16\n2026-11-16\n")
+    with pytest.raises(prereg_frame.FrameError, match="twice"):
+        prereg_frame.read_date_list(path, "the row 4 list")
+    path.write_text("2026-11-16\nsoon\n")
+    with pytest.raises(prereg_frame.FrameError, match="line 2"):
+        prereg_frame.read_date_list(path, "the row 4 list")
+    with pytest.raises(prereg_frame.FrameError, match="the row 4 list"):
+        prereg_frame.read_date_list(tmp_path / "missing.txt", "the row 4 list")

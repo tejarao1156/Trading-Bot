@@ -8,10 +8,12 @@ date): the draw reads the frame's own order and nothing else.
 """
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import hashlib
 import itertools
 import random
+import statistics
 from fractions import Fraction
 
 import pytest
@@ -127,6 +129,7 @@ def test_the_hash_order_inside_a_cell_was_not_the_registered_one():
     list A takes positions 0, 2, 4 ... and list B positions 1, 3, 5 ... of the survivors."""
     salt = CONTENT["draw"]["salt"]
     taken = {d for block in CONTENT["lists"]["C"]["blocks"] for d in block["sessions"]}
+    taken |= {d for days in CONTENT["lists"]["C"]["singles"]["by_cell"].values() for d in days}
     cell = "2024|Q3"
     year, quartile = cell.split("|")
     cuts = CONTENT["frame"]["quartile_cuts"]
@@ -151,7 +154,7 @@ def test_a_held_or_studied_session_was_drawn():
         dt.date(2025, 5, 1), dt.date(2025, 5, 30))}
     content = prereg.build_content(frame(excluded={**held, **studied}), [], list_size=80)
     out = set(held) | set(studied)
-    for name in ("A", "B", "C"):
+    for name in ("A", "B", "C", "C-singles"):
         assert set(_sessions(content, name)).isdisjoint(out)
         assert prereg.list_members(content, name, include_reserve=True).isdisjoint(out)
     assert content["frame"]["excluded"] == {
@@ -162,7 +165,7 @@ def test_a_session_with_no_prior_volatility_was_drawn():
     """No reading is not a middle reading: the session is left out and counted by name."""
     blank = frame(vol=lambda d: None if d.month == 6 else 0.5 + (d.toordinal() % 7) / 100.0)
     content = prereg.build_content(blank, [], list_size=40)
-    for name in ("A", "B", "C"):
+    for name in ("A", "B", "C", "C-singles"):
         assert all(day.month != 6 for day in _sessions(content, name))
     assert content["frame"]["excluded"] == {prereg.NO_VOLATILITY: sum(
         1 for s in blank if s.rv20 is None)}
@@ -231,26 +234,51 @@ def test_list_c_blocks_were_drawn_beside_each_other():
     assert all(b - a >= 30 for a, b in itertools.pairwise(starts)), starts
 
 
-def _one_stretch(length):
-    """Only ``length`` consecutive sessions of 2024 may be drawn, all of one volatility."""
+def _stretch(length, vol):
+    """Only ``length`` consecutive sessions of 2024 may be drawn; ``vol(index)`` gives each one's
+    volatility."""
     days = [d for d in weekdays() if d.year == 2024][:length]
-    keep = set(days)
-    return frame(excluded={d: "held: bought quotes on disk" for d in weekdays() if d not in keep},
-                 vol=lambda d: 0.5)
+    where = {d: i for i, d in enumerate(days)}
+    return frame(excluded={d: "held: bought quotes on disk" for d in weekdays() if d not in where},
+                 vol=lambda d: vol(where[d]) if d in where else 0.5)
+
+
+def _plateaus(length):
+    """Three plateaus of volatility (low, middle, high): three blocks 30 apart can sit one in each."""
+    third = length // 3
+    return _stretch(length, lambda i: 0.3 if i < third else 0.5 if i < 2 * third else 0.8)
 
 
 def test_list_c_blocks_were_placed_beside_each_other_when_the_frame_had_no_room():
     """40 sessions hold two blocks 30 apart, never three: the draw refuses, it does not crowd."""
     with pytest.raises(prereg.DrawError, match="could be placed"):
-        prereg.build_content(_one_stretch(40), [], list_size=4)
+        prereg.build_content(_plateaus(40), [], list_size=4, c_singles=0)
 
 
 def test_list_c_blocks_in_a_tight_frame_were_not_thirty_sessions_apart():
-    content = prereg.build_content(_one_stretch(75), [], list_size=4)
-    order = [s.session.isoformat() for s in sorted(_one_stretch(75), key=lambda s: s.session)]
+    tight = _plateaus(75)
+    content = prereg.build_content(tight, [], list_size=4, c_singles=0)
+    order = [s.session.isoformat() for s in sorted(tight, key=lambda s: s.session)]
     starts = sorted(order.index(b["sessions"][0]) for b in content["lists"]["C"]["blocks"])
     assert len(starts) == 3
     assert all(b - a >= 30 for a, b in itertools.pairwise(starts)), starts
+
+
+def test_a_list_c_block_repeated_a_volatility_quartile_in_a_tight_frame():
+    """One volatility everywhere: every start is in the same quartile, so three blocks cannot be
+    drawn from three different ones. The draw refuses; it does not reuse a quartile in silence."""
+    flat = _stretch(75, lambda i: 0.5)
+    with pytest.raises(prereg.DrawError, match="different volatility quartile"):
+        prereg.build_content(flat, [], list_size=4, c_singles=0)
+
+
+def test_the_draw_took_the_first_block_that_fitted_instead_of_one_that_leaves_room():
+    """A greedy draw can put the first block where the others no longer fit: the plateau frame has
+    exactly one shape of answer (one block in each third), and it is found from every hash order."""
+    for salt in ("a", "b", "c", "d", "e", "f"):
+        content = prereg.build_content(_plateaus(75), [], list_size=4, c_singles=0, salt=salt)
+        cells = sorted(b["cell"] for b in content["lists"]["C"]["blocks"])
+        assert cells == ["2024|Q2", "2024|Q3", "2024|Q4"], (salt, cells)
 
 
 def test_the_list_c_numbers_were_changed():
@@ -272,9 +300,54 @@ def test_list_c_blocks_did_not_follow_the_months():
 
 def test_a_list_c_session_was_also_in_list_a_or_b():
     c = set(_sessions(CONTENT, "C"))
-    assert len(c) == 30
+    singles = set(_sessions(CONTENT, "C-singles"))
+    assert len(c) == 30 and len(singles) == 30
+    assert c.isdisjoint(singles)
     for name in ("A", "B"):
-        assert c.isdisjoint(prereg.list_members(CONTENT, name, include_reserve=True))
+        held = prereg.list_members(CONTENT, name, include_reserve=True)
+        assert c.isdisjoint(held) and singles.isdisjoint(held)
+    singles_reserve = prereg.list_members(CONTENT, "C-singles", include_reserve=True) - singles
+    assert singles_reserve and singles_reserve.isdisjoint(c | set(_sessions(CONTENT, "A")))
+
+
+# ============================== list C as 30 single stratified sessions (F1: R3c-B4, N9)
+def test_the_singles_variant_of_list_c_followed_no_months():
+    """30 single sessions over 9, 12, 12 and 8 months: the largest remainders give 6, 9, 9, 6."""
+    assert _year_counts(_sessions(CONTENT, "C-singles")) == {2023: 6, 2024: 9, 2025: 9, 2026: 6}
+    assert sum(CONTENT["lists"]["C"]["singles"]["quotas"].values()) == 30
+
+
+def test_the_singles_hash_order_was_not_the_registered_one():
+    salt = CONTENT["draw"]["salt"]
+    taken = {d for block in CONTENT["lists"]["C"]["blocks"] for d in block["sessions"]}
+    cuts = CONTENT["frame"]["quartile_cuts"]
+    singles = CONTENT["lists"]["C"]["singles"]
+    assert singles["by_cell"], "no singles were drawn"
+    for cell, quota in singles["quotas"].items():
+        year, quartile = cell.split("|")
+        pool = [s.session.isoformat() for s in FRAME
+                if s.session.isoformat() not in taken and s.session.year == int(year)
+                and sum(1 for cut in cuts if s.rv20 >= cut) + 1 == int(quartile[1])]
+        ordered = sorted(pool, key=lambda iso, cell=cell: int(hashlib.sha256(
+            f"{salt}|singles|{iso}|{cell}".encode()).hexdigest(), 16))
+        assert singles["by_cell"][cell] == ordered[:quota], cell
+        assert singles["reserve"][cell] == ordered[quota:2 * quota], cell
+
+
+def test_a_singles_quartile_was_over_drawn_inside_a_year():
+    counts: dict[tuple[int, str], int] = {}
+    for cell, n in CONTENT["lists"]["C"]["singles"]["quotas"].items():
+        year, quartile = cell.split("|")
+        counts[(int(year), quartile)] = n
+    for year in MONTHS:
+        row = [counts.get((year, f"Q{q}"), 0) for q in (1, 2, 3, 4)]
+        assert max(row) - min(row) <= 1, (year, row)
+
+
+def test_no_singles_were_drawn_when_none_were_asked_for():
+    content = prereg.build_content(FRAME, [], list_size=80, c_singles=0)
+    assert _sessions(content, "C-singles") == []
+    assert content["draw"]["c_singles"] == 0
 
 
 # ================================================================ determinism, the hash
@@ -446,3 +519,175 @@ def test_the_two_header_only_definition_days_and_the_seen_block_are_named():
     assert dt.date(2024, 1, 16) in prereg.KNOWN_UNUSABLE
     assert dt.date(2024, 8, 5) in prereg.KNOWN_UNUSABLE
     assert (dt.date(2026, 8, 24), dt.date(2026, 11, 13)) == (prereg.SEEN_FIRST, prereg.SEEN_LAST)
+
+
+# ============================================ the cap a thin cell puts on both lists (M21)
+def test_a_thin_cell_gave_list_a_more_than_list_b_can_have():
+    """A cell of 5 sessions can give 2 to each list (positions 0, 2 and 1, 3), never 5: with the
+    cap at the whole cell, list A took 3 of them and list B, short, took 2."""
+    high = {d for d in weekdays(dt.date(2025, 3, 3), dt.date(2025, 3, 7))}
+    thin = frame(vol=lambda d: 0.95 if d in high else 0.3 + hash_unit(d) * (
+        0.3 if d.year == 2025 else 0.7))
+    content = prereg.build_content(thin, [], list_size=80)
+    quotas = content["lists"]["quotas"]
+    assert "2025|Q4" in quotas and quotas["2025|Q4"] <= 2
+    assert len(_sessions(content, "A")) == len(_sessions(content, "B")) == 80
+    for cell, quota in quotas.items():
+        assert len(content["lists"]["A"]["by_cell"][cell]) == quota, cell
+        assert len(content["lists"]["B"]["by_cell"][cell]) == quota, cell
+
+
+# ============================ the cuts come from the sessions that may be drawn (M41)
+def test_the_quartile_cuts_included_the_sessions_that_are_never_drawn():
+    """Held and seen sessions are in the frame with their readings. They are not in the cuts: a
+    stretch of extreme readings that no list can hold would otherwise move every cell."""
+    extreme = {d: "held: bought quotes on disk" for d in weekdays(dt.date(2024, 1, 1),
+                                                                dt.date(2024, 6, 28))}
+    content = prereg.build_content(
+        frame(excluded=extreme, vol=lambda d: 5.0 if d in extreme else rv_of(d)), [], list_size=40)
+    readings = sorted(round(rv_of(s.session), 10) for s in frame() if s.session not in extreme)
+    assert content["frame"]["quartile_cuts"] == statistics.quantiles(readings, n=4,
+                                                                   method="inclusive")
+
+
+# ======================================== every test is in the tests hash (M48) and every list in the lists hash (M27)
+@pytest.mark.parametrize("key", sorted(CONTENT["tests"]))
+def test_the_tests_hash_ignored_a_test(key):
+    edited = {**CONTENT, "tests": {**CONTENT["tests"],
+                                   key: {**CONTENT["tests"][key], "an added line": 1}}}
+    assert prereg.tests_sha256(edited) != prereg.tests_sha256(CONTENT)
+    assert prereg.content_sha256(edited) != prereg.content_sha256(CONTENT)
+
+
+def _lists_with(change):
+    lists = copy.deepcopy(CONTENT["lists"])
+    change(lists)
+    return {**CONTENT, "lists": lists}
+
+
+@pytest.mark.parametrize("name,change", [
+    ("list B", lambda lists: lists["B"]["by_cell"].update(
+        {next(iter(lists["B"]["by_cell"])): ["2023-04-03"]})),
+    ("list C blocks", lambda lists: lists["C"]["blocks"][0].update({"cell": "2099|Q1"})),
+    ("list C singles", lambda lists: lists["C"]["singles"]["by_cell"].update(
+        {next(iter(lists["C"]["singles"]["by_cell"])): ["2023-04-03"]})),
+    ("reserve of A", lambda lists: lists["A"]["reserve"].update(
+        {next(iter(lists["A"]["reserve"])): ["2023-04-03"]})),
+    ("list R1", lambda lists: lists.update({"R1": ["2026-10-12"]})),
+    ("list R4", lambda lists: lists.update({"R4": ["2026-11-16"]})),
+    ("quotas", lambda lists: lists["quotas"].update({"2023|Q1": 99})),
+])
+def test_the_lists_hash_ignored_a_list(name, change):
+    assert prereg.lists_sha256(_lists_with(change)) != prereg.lists_sha256(CONTENT), name
+
+
+# ===================================================================== a reading that is not a number (M20)
+def test_a_volatility_that_is_not_a_number_was_drawn():
+    for bad in (float("nan"), float("inf")):
+        broken = [prereg.FrameSession(s.session, bad if i == 7 else s.rv20, s.exclusion)
+                  for i, s in enumerate(FRAME)]
+        with pytest.raises(prereg.DrawError, match="not a number"):
+            prereg.build_content(broken, [], list_size=8)
+
+
+# ========================================================= S1, the tape note, the variants
+def test_the_s1_tape_screen_was_not_registered():
+    s1 = CONTENT["tests"]["s1"]
+    assert s1["windows_floor"] == stats.MIN_INDEPENDENT == 30
+    assert s1["sessions_floor"] == stats.MIN_TRADING_DAYS == 15
+    assert "upper 95%" in s1["bound"]
+    assert "T2.5" in s1["hurdle"] and "not set" in s1["hurdle"]
+    assert "30 windows over 15 sessions" in s1["retire_when"]
+    assert s1["needs"] == gates.NOT_AVAILABLE["S1"]
+    assert "sealed" in s1["reads"]
+
+
+def test_the_record_did_not_say_what_the_tape_was_read_for():
+    assert CONTENT["frame"]["tape_use"] == (
+        "tape read to 31 Aug 2026 for volatility cells only; no outcome computed")
+    assert CONTENT["frame"]["tape_use"] == prereg.TAPE_USE
+
+
+def test_the_record_registered_one_list_c_and_not_the_other():
+    variants = CONTENT["draw"]["list_c_variants"]
+    assert variants["default"] == "blocks"
+    assert "three blocks of 10 consecutive sessions" in variants["blocks"]
+    assert "30 single stratified sessions" in variants["singles"]
+    assert "operator" in variants["choice"] and "before row 2" in variants["choice"]
+    row2 = next(r for r in CONTENT["purchase_order"] if r["row"] == "2")
+    assert "30 single" in row2["what"] and "blocks" in row2["what"]
+
+
+def test_a_rule_flat_by_the_close_was_given_one_list_c_only(frozen):
+    flat = prereg.rule_entry(_rule(frozen, "long_term@flat1540"))
+    assert flat["list_c_variants"] == ["blocks", "singles"] and flat["list_c_default"] == "blocks"
+    assert "30 single stratified sessions" in flat["evidence"]["list_c"]
+    assert flat["list_c_choice"] == {"variant": "blocks", "chosen_by": "default as built",
+                                     "words": None}
+    short = prereg.rule_entry(_rule(frozen, overnight=True, max_hold_minutes=14400))
+    assert short["list_c_variants"] == ["blocks"] and short["list_c_default"] == "blocks"
+    assert "single" not in short["evidence"]["list_c"]
+    long_hold = prereg.rule_entry(_rule(frozen, overnight=True, max_hold_minutes=64800))
+    assert long_hold["list_c_variants"] == [] and long_hold["list_c_default"] is None
+    assert long_hold["list_c_choice"] is None
+    control = prereg.rule_entry(_rule(frozen, "long_term@base"))
+    assert control["list_c_variants"] == [] and control["list_c_choice"] is None
+
+
+def test_the_hold_limit_unit_was_called_sessions_and_compared_in_days(frozen):
+    """gates.list_c_applicable compares calendar days (max_hold_minutes <= 10 x 1440). The record
+    says so, with the hold in the unit it was compared in and the sessions it can touch."""
+    entry = prereg.rule_entry(_rule(frozen, overnight=True, max_hold_minutes=64800))
+    assert entry["max_hold_calendar_days"] == 45
+    assert "calendar days" in entry["evidence"]["list_c_unit"]
+    assert "10 x 1440" in entry["evidence"]["list_c_unit"]
+    near = prereg.rule_entry(_rule(frozen, overnight=True, max_hold_minutes=17280))     # 12 days
+    assert near["max_hold_calendar_days"] == 12
+    assert near["evidence"]["list_c"].startswith("list C not applicable")
+    assert near["max_sessions_touched"] == 10           # a window of 13 calendar days holds 10 sessions
+    assert "12 calendar days" in near["evidence"]["list_c_unit"]
+    assert "at most 10 sessions" in near["evidence"]["list_c_unit"]
+
+
+# ======================================================= lists for rows 1 and 4, frame rows
+R1_DAYS = weekdays(dt.date(2026, 10, 12), dt.date(2026, 11, 13))
+R4_DAYS = [dt.date(2026, 11, 16), dt.date(2026, 11, 17)]
+
+
+def test_rows_1_and_4_had_no_registered_sessions():
+    content = prereg.build_content(FRAME, [], list_size=8, recent=R1_DAYS, drift=R4_DAYS)
+    assert _sessions(content, "R1") == R1_DAYS and len(R1_DAYS) == 25
+    assert _sessions(content, "R4") == R4_DAYS
+    assert prereg.list_members(content, "R1") == frozenset(R1_DAYS)
+    empty = prereg.build_content(FRAME, [], list_size=8)
+    assert _sessions(empty, "R1") == [] and _sessions(empty, "R4") == []
+
+
+def test_a_row_4_session_was_also_on_a_list_that_tests_a_rule():
+    for name in ("A", "B", "C", "C-singles"):
+        taken = _sessions(CONTENT, name)[0]
+        with pytest.raises(prereg.DrawError, match=f"also on list {name}"):
+            prereg.build_content(FRAME, [], list_size=80, drift=[taken])
+        with pytest.raises(prereg.DrawError, match=f"also on list {name}"):
+            prereg.build_content(FRAME, [], list_size=80, recent=[taken])
+
+
+def test_a_session_was_named_twice_for_row_1():
+    with pytest.raises(prereg.DrawError, match="twice"):
+        prereg.build_content(FRAME, [], list_size=8, recent=[R1_DAYS[0], R1_DAYS[0]])
+
+
+def test_the_frame_could_not_be_rebuilt_from_the_rows_it_was_hashed_as():
+    rows = prereg.frame_rows(FRAME)
+    assert hashlib.sha256(sc.canonical_json(rows).encode()).hexdigest() == (
+        CONTENT["frame"]["digest"])
+    again = prereg.build_content(prereg.frame_from_rows(rows), [], list_size=80)
+    assert again == CONTENT
+
+
+def test_a_list_name_that_is_not_registered_was_read():
+    for name in ("A", "B", "C", "C-singles", "R1", "R4"):
+        assert name in prereg.LIST_NAMES
+        prereg.list_sessions(CONTENT, name)
+    with pytest.raises(ValueError, match="C-singles"):
+        prereg.list_sessions(CONTENT, "D")
