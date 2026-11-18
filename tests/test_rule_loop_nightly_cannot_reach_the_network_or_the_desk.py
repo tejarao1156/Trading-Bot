@@ -17,7 +17,7 @@ import pytest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "src" / "tbot" / "shadow_learning" / "rules" / "research"
 NIGHTLY_MODULES = ("nightly.py", "stage_engine.py", "report.py", "loop_db.py", "gates.py",
-                   "exit_record.py", "macd_cross_record.py")
+                   "exit_record.py", "macd_cross_record.py", "learner.py", "drift.py")
 
 COVERED_BY_THE_PACKAGE_TEST = ("inputs.py", "replay.py", "runner.py")
 """Modules the nightly imports that are not in the list above. Their names are not in the static
