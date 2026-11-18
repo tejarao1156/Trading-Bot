@@ -1,0 +1,549 @@
+"""The warm tier's priority class: ``long_term``'s pick window is read first (item 9b, 18 Nov 2026).
+
+THE MISTAKE. ``long_term`` buys 14 to 90 day contracts, and from 22 days out every contract is WARM
+(the hot band is 0 to 21 days). The warm tier was one rotation, stalest first: R3's model has about
+942 warm symbols and about 95 answered a read, so a warm row was up to about 10 minutes old, and
+R9 refuses a row older than 300 s. ``long_term`` found stale or no contracts. Its own window (22 to
+90 days, ``abs(delta)`` 0.08 to 0.65) is about 218 of those symbols.
+
+THE FIX. The builder is told that window (``SelectionBand.priority_*``; ``app.py`` passes
+``long_term``'s). Of the 6 warm batches a read may ask, 3 are reserved for the priority class
+(:data:`WARM_PRIORITY_BATCHES`, 4/2 is the fallback), both classes stalest first, an empty class gives
+its slots back, and the request count does not change. The hot band is untouched and stays first.
+The age of the priority rows is logged on a line of its own. The ``webull_chain: hot ... warm a/b ...
+requests in Ns, age Ns`` line keeps its exact format, which the data-quality monitor parses.
+
+Nothing here touches a network: a fake reader, virtual time, one thread (serial dispatch).
+"""
+from __future__ import annotations
+
+import dataclasses
+import datetime as dt
+import logging
+import re
+from pathlib import Path
+
+import pytest
+
+import tbot.data.webull_chain as wc
+from tbot.compute.greeks import bs_delta
+from tbot.compute.timeto import market_date, years_to_expiry
+from tbot.data.webull_chain import (
+    COLD_IV,
+    SYMBOLS_PER_REQUEST,
+    WARM_PRIORITY_BATCHES,
+    WARM_REQUESTS_PER_CYCLE,
+    ListingRow,
+    SelectionBand,
+    StockPrint,
+    WebullChainBuilder,
+    select_universe,
+)
+from tests.test_webull_chain_builder import FakeReader, VendorAnswer, _q, _raw
+
+NOW = dt.datetime(2026, 9, 24, 14, 0, tzinfo=dt.UTC)      # Thu 10:00 ET
+ASOF = market_date(NOW)
+SPOT = 100.0
+HOT_DAYS = (1, 2, 3, 4, 7, 9, 11)          # inside the hot band: days 0 to 21
+WARM_DAYS = (25, 32, 39)                    # warm only: days 22 and over
+STRIKES = range(40, 161)
+# `long_term`'s window as app.py passes it: days 14 to 90, abs(delta) 0.08 to 0.65.
+WINDOW = dict(priority_min_dte=14, priority_max_dte=90, priority_delta_min=0.08,
+              priority_delta_max=0.65)
+# The monitor's own pattern (webull_quality_monitor.py:88, READ_OK), copied here so that this file
+# fails the build when the line stops matching it. The file lives outside this repository.
+MONITOR_READ_OK = re.compile(r"^webull_chain: hot (\d+)/(\d+) warm (\d+)/(\d+)\b.*?"
+                             r"(\d+) requests in ([\d.]+)s, age (-?\d+)s")
+
+
+def _occ(expiry: dt.date, right: str, strike: float) -> str:
+    return f"TSLA{expiry:%y%m%d}{right}{round(strike * 1000):08d}"
+
+
+def _listing(days=HOT_DAYS + WARM_DAYS, strikes=STRIKES) -> list[ListingRow]:
+    out = []
+    for d in days:
+        expiry = ASOF + dt.timedelta(days=d)
+        for k in strikes:
+            for right in "CP":
+                out.append(ListingRow(_occ(expiry, right, float(k)), "TSLA", expiry, right, float(k)))
+    return out
+
+
+def _delta_of(row: ListingRow, now: dt.datetime = NOW) -> float:
+    """What the builder estimates before it has an answer, and what the fake vendor answers: the
+    flat-volatility Black-Scholes delta at COLD_IV. The two agree, so a row's class does not move
+    when it is first answered."""
+    return abs(bs_delta(SPOT, row.strike, years_to_expiry(now, row.expiry), COLD_IV, row.right))
+
+
+@dataclasses.dataclass
+class World:
+    builder: WebullChainBuilder
+    reader: LossyReader
+    rows: list[ListingRow]
+    state: dict
+    asks: list      # (symbols passed in, request_cap, symbols actually asked), every _ask call
+
+    def read(self, minutes: float = 1.0):
+        """One chain read, ``minutes`` after the last (virtual time)."""
+        self.state["t"] += dt.timedelta(minutes=minutes)
+        self.reader.stock = StockPrint(price=SPOT, bid=SPOT - 0.1, ask=SPOT + 0.1,
+                                       quote_time=self.state["t"] - dt.timedelta(seconds=1))
+        return self.builder.fetch(self.state["t"])
+
+    def warm_calls(self):
+        return [a for a in self.asks if a[1] is not None]
+
+    def hot_calls(self):
+        return [a for a in self.asks if a[1] is None]
+
+
+class LossyReader(FakeReader):
+    """A fake reader; every ``lose_every``-th batch whose first symbol is in ``lossy`` is lost
+    (answered with nothing), the way a timed-out request is."""
+
+    def __init__(self, *a, lossy=frozenset(), lose_every=0, **k):
+        super().__init__(*a, **k)
+        self.lossy = lossy
+        self.lose_every = lose_every
+        self._seen = 0
+        self.options_requests = 0
+
+    def snapshot(self, symbols):
+        self.options_requests += 1
+        if self.lose_every and symbols and symbols[0] in self.lossy:
+            self._seen += 1
+            if self._seen % self.lose_every == 0:
+                self.snapshot_calls.append(list(symbols))
+                return {}
+        return super().snapshot(symbols)
+
+
+def _world(tmp_path: Path, sub: str, *, priority: bool = True, window: dict | None = None,
+           days=HOT_DAYS + WARM_DAYS, strikes=STRIKES, lose_every: int = 0,
+           warm_priority_batches: int | None = None, request_s: float | None = None,
+           budget_s: float = 10.0, **builder_kw) -> World:
+    rows = _listing(days, strikes)
+    state = {"t": NOW - dt.timedelta(minutes=1), "mono": 0.0}
+
+    def answer(row: ListingRow):
+        def make():
+            quote = _q(row.occ_symbol, "TSLA", row.expiry, row.right, row.strike,
+                       delta=_delta_of(row, state["t"]) * (1 if row.right == "C" else -1),
+                       iv=COLD_IV - wc.COLD_SKEW_MARGIN_IV)
+            return VendorAnswer(quote, state["t"] - dt.timedelta(seconds=2))
+        return make
+
+    warm_expiries = {ASOF + dt.timedelta(days=d) for d in days if d > 21}
+    lossy = frozenset(r.occ_symbol for r in rows if r.expiry in warm_expiries)
+    reader = LossyReader(listing_pages=[[_raw(r.occ_symbol) for r in rows]],
+                         answers={r.occ_symbol: answer(r) for r in rows}, lossy=lossy,
+                         lose_every=lose_every)
+    if request_s is not None:
+        reader.on_snapshot = lambda batch: state.__setitem__("mono", state["mono"] + request_s)
+    band = SelectionBand(hot_max_dte=21, warm_max_dte=90,
+                         **((window if window is not None else WINDOW) if priority else {}))
+    (tmp_path / sub).mkdir(parents=True, exist_ok=True)
+    builder = WebullChainBuilder(
+        reader, tmp_path / sub, rate_ledger_dir=tmp_path / sub / "rate", band=band,
+        clock=(lambda: state["mono"]) if request_s is not None else (lambda: 0.0),
+        wall_clock=lambda: state["t"], budget_s=budget_s,
+        warm_priority_batches=warm_priority_batches, **builder_kw)
+    asks: list = []
+    original = builder._ask
+
+    def spy(symbols, budget_left, now, *, request_cap):
+        answers, asked = original(symbols, budget_left, now, request_cap=request_cap)
+        asks.append((list(symbols), request_cap, list(asked)))
+        return answers, asked
+
+    builder._ask = spy
+    return World(builder, reader, rows, state, asks)
+
+
+def _priority_set(rows: list[ListingRow], window: dict = WINDOW) -> set[str]:
+    """The contracts inside the window, worked out here and not by the builder (days from the
+    market date, ``abs(delta)`` as the fake vendor answers it)."""
+    return {r.occ_symbol for r in rows
+            if window["priority_min_dte"] <= (r.expiry - ASOF).days <= window["priority_max_dte"]
+            and window["priority_delta_min"] <= _delta_of(r) <= window["priority_delta_max"]}
+
+
+def _warm_symbols(rows: list[ListingRow]) -> set[str]:
+    """The warm tier of the first read (what ``select_universe`` leaves after the hot band)."""
+    band = SelectionBand(hot_max_dte=21, warm_max_dte=90)
+    universe = select_universe(rows, SPOT, {}, NOW, [], band)
+    return {r.occ_symbol for r in universe.warm}
+
+
+# ================================================================== the model is the right size
+def test_the_model_is_the_size_r3_described():
+    """A sanity check on the fixture, so that the tests below mean something: a priority class of a
+    few hundred symbols (R3: 218) inside a warm tier of several hundred (R3: 942), more than the 60
+    symbols three batches ask, and a hot band of a few hundred (R3: about 350)."""
+    rows = _listing()
+    universe = select_universe(rows, SPOT, {}, NOW, [], SelectionBand(hot_max_dte=21, warm_max_dte=90))
+    warm = {r.occ_symbol for r in universe.warm}
+    prio = _priority_set(rows) & warm
+    assert 200 <= len(prio) <= 300, len(prio)
+    assert 600 <= len(warm) - len(prio) <= 900
+    assert 200 <= len(universe.hot) <= 400
+    assert len(prio) > 3 * SYMBOLS_PER_REQUEST * 2
+    assert WARM_PRIORITY_BATCHES == 3 and WARM_REQUESTS_PER_CYCLE == 6
+
+
+# ================================================================== the order of the warm batches
+def test_the_priority_band_was_not_read_first(tmp_path):
+    """The first read: of the 120 warm symbols asked, the first 60 (three batches) are inside the
+    window and the other 60 are not. Before the fix the warm tier was one list, stalest first, and
+    on a cold start that is symbol order: the near-dated rest came first and the window, which sits
+    in the later expiries, came after it."""
+    w = _world(tmp_path, "new")
+    assert w.read() is not None
+    prio = _priority_set(w.rows)
+    [(to_ask, cap, asked)] = w.warm_calls()
+    assert cap == WARM_REQUESTS_PER_CYCLE and len(to_ask) == 120
+    assert all(s in prio for s in to_ask[:60]), "a symbol outside the window took a reserved slot"
+    assert not any(s in prio for s in to_ask[60:]), "the rest of the warm tier got no slots"
+    assert asked == to_ask
+
+    # The control, the tier as it was: no window, no class. The first 60 are NOT all inside it.
+    old = _world(tmp_path, "old", priority=False)
+    assert old.read() is not None
+    [(old_ask, _cap, _asked)] = old.warm_calls()
+    assert not all(s in prio for s in old_ask[:60]), "the control already read the window first"
+
+
+def test_the_hot_band_lost_its_place_to_the_priority_band(tmp_path):
+    """The hot band is asked first and is the same list with or without the window, and nothing in
+    the window displaces a hot contract: no hot symbol is asked again as a warm one. With a budget
+    that lets only three warm requests go, those three are the first three PRIORITY batches, never
+    a rest batch, and never a hot one cut for them."""
+    new, old = _world(tmp_path, "n"), _world(tmp_path, "o", priority=False)
+    for w in (new, old):
+        assert w.read() is not None
+    hot_new = [a for a in new.asks if a[1] is None]
+    hot_old = [a for a in old.asks if a[1] is None]
+    assert hot_new and [a[0] for a in hot_new] == [a[0] for a in hot_old], "the hot band changed"
+    assert new.asks.index(new.warm_calls()[0]) > max(new.asks.index(a) for a in hot_new), \
+        "a warm call came before a hot call"
+    hot_symbols = {s for a in hot_new for s in a[0]}
+    warm_symbols = {s for a in new.warm_calls() for s in a[0]}
+    assert hot_symbols.isdisjoint(warm_symbols)
+
+    # A short budget. 1 s a request, 10 s: the probe, the hot band and then three warm requests.
+    short_new = _world(tmp_path, "sn", days=(1, 4, 11, 25, 32, 39), strikes=range(60, 141),
+                       request_s=1.0)
+    short_old = _world(tmp_path, "so", days=(1, 4, 11, 25, 32, 39), strikes=range(60, 141),
+                       request_s=1.0, priority=False)
+    for w in (short_new, short_old):
+        assert w.read() is not None
+    hot_requests = sum(-(-len(a[2]) // SYMBOLS_PER_REQUEST) for a in short_new.hot_calls())
+    assert hot_requests == sum(-(-len(a[2]) // SYMBOLS_PER_REQUEST) for a in short_old.hot_calls()), \
+        "the window cost the hot band a request"
+    prio = _priority_set(short_new.rows)
+    [(_to, _cap, asked)] = short_new.warm_calls()
+    assert 0 < len(asked) < 120, "the budget did not bind: the fixture is wrong"
+    assert all(s in prio for s in asked), "a short budget spent a request on the rest before the window"
+    [(_to, _cap, old_asked)] = short_old.warm_calls()
+    assert not all(s in prio for s in old_asked), "the control already asked the window first"
+
+
+def test_an_empty_priority_class_gave_its_slots_back(tmp_path):
+    """No contract inside the window (days 200 to 300) is the tier as it was: the same 120 warm
+    symbols in the same order. A class smaller than its quota gives the unused slots to the rest, and a
+    rest smaller than its quota gives them to the window; the total is always the same."""
+    nothing = _world(tmp_path, "none", window=dict(WINDOW, priority_min_dte=200, priority_max_dte=300))
+    plain = _world(tmp_path, "plain", priority=False)
+    for w in (nothing, plain):
+        assert w.read() is not None
+    assert nothing.warm_calls()[0][0] == plain.warm_calls()[0][0], \
+        "an empty window changed the order of the warm tier"
+
+    b = _world(tmp_path, "unit").builder
+    prio = [f"P{i:03d}" for i in range(100)]
+    rest = [f"R{i:03d}" for i in range(100)]
+    n = SYMBOLS_PER_REQUEST
+    assert b._warm_slice(prio, rest, 6) == prio[:60] + rest[:60]
+    assert b._warm_slice(prio[:10], rest, 6) == prio[:10] + rest[:110], "a short class kept its slots"
+    assert b._warm_slice(prio, rest[:10], 6) == prio[:110] + rest[:10], "a short rest kept its slots"
+    assert b._warm_slice([], rest, 6) == rest[:120]
+    assert b._warm_slice(prio, [], 6) == prio[:120]
+    assert b._warm_slice(prio[:5], rest[:5], 6) == prio[:5] + rest[:5]
+    assert b._warm_slice(prio, rest, 0) == []
+    for cap in range(0, 13):
+        for p in (0, 7, 100, 400):
+            for r in (0, 7, 100, 400):
+                got = b._warm_slice([f"P{i:03d}" for i in range(p)],
+                                    [f"R{i:03d}" for i in range(r)], cap)
+                assert len(got) <= cap * n, "more symbols than the warm cap allows"
+                assert len(got) == min(cap * n, p + r), "a slot was left unused with symbols waiting"
+                assert len(set(got)) == len(got)
+
+
+def test_a_priority_quota_starved_the_rest_of_the_warm_band(tmp_path):
+    """The window is bigger than its three batches (so it could take every slot), and the rest still
+    gets its three batches a read, every read, and is swept: each rest symbol is asked within a bounded
+    number of reads."""
+    w = _world(tmp_path, "starve")
+    prio = _priority_set(w.rows)
+    rest_seen: set[str] = set()
+    warm_rest = None
+    for reads in range(1, 9):
+        assert w.read() is not None
+        _to_ask, _cap, asked = w.warm_calls()[-1]
+        rest_asked = [s for s in asked if s not in prio]
+        assert len(rest_asked) >= 60, f"the rest got {len(rest_asked)} symbols on read {reads}"
+        rest_seen.update(rest_asked)
+        if warm_rest is None:
+            warm_rest = {s for s in _warm_symbols(w.rows) if s not in prio}
+    sweep_reads = -(-len(warm_rest) // 60)
+    assert len(rest_seen) >= min(len(warm_rest), 60 * 8) * 0.95, "the rest was asked the same symbols again"
+    assert sweep_reads >= 9, "the fixture's rest is too small to show the sweep"
+
+
+def test_the_warm_request_count_did_not_change(tmp_path):
+    """The priority class moves requests between symbols, never adds one: over five reads the option
+    requests are the same number with and without the window, read by read."""
+    new, old = _world(tmp_path, "cn"), _world(tmp_path, "co", priority=False)
+    counts = {"new": [], "old": []}
+    for _ in range(5):
+        for name, w in (("new", new), ("old", old)):
+            before = w.reader.options_requests
+            assert w.read() is not None
+            counts[name].append(w.reader.options_requests - before)
+    assert counts["new"] == counts["old"], counts
+    assert all(c > 0 for c in counts["new"])
+    for w in (new, old):
+        assert all(cap == WARM_REQUESTS_PER_CYCLE and len(to) <= 120 for to, cap, _a in w.warm_calls())
+
+
+def test_a_partial_priority_window_was_accepted():
+    """Refused with a reason, never completed: a window of one number is a caller's bug."""
+    with pytest.raises(ValueError):
+        SelectionBand(priority_min_dte=14)
+    with pytest.raises(ValueError):
+        SelectionBand(priority_min_dte=14, priority_max_dte=90, priority_delta_min=0.08)
+    with pytest.raises(ValueError):
+        SelectionBand(**dict(WINDOW, priority_min_dte=True))
+    assert not SelectionBand().has_priority and SelectionBand(**WINDOW).has_priority
+
+
+def test_an_inverted_priority_window_failed_the_boot_or_took_a_slot(tmp_path):
+    """Two ``long_term`` dials that each pass their own bounds can be inverted (``long_term_min_dte``
+    100 and ``long_term_max_dte`` 14 find no contract either). That must not fail the boot with a
+    ValueError, and it must not take a warm slot: the window holds no contract and the warm tier is
+    asked exactly as without a window."""
+    for window in (dict(WINDOW, priority_min_dte=100, priority_max_dte=14),
+                   dict(WINDOW, priority_delta_min=0.7, priority_delta_max=0.1)):
+        band = SelectionBand(hot_max_dte=21, warm_max_dte=90, **window)
+        assert band.has_priority
+        inverted = _world(tmp_path, f"inv{window['priority_min_dte']}{window['priority_delta_min']}",
+                          window=window)
+        plain = _world(tmp_path, f"plain{window['priority_min_dte']}{window['priority_delta_min']}",
+                       priority=False)
+        for w in (inverted, plain):
+            assert w.read() is not None
+        assert inverted.warm_calls()[0][0] == plain.warm_calls()[0][0]
+        assert inverted.builder.last_cycle_stats["prio_size"] == 0
+
+
+@pytest.mark.parametrize("bad", [-1, 7, 2.5, True, "3"])
+def test_a_bad_warm_priority_batch_count_was_accepted(bad, tmp_path):
+    with pytest.raises(ValueError):
+        WebullChainBuilder(FakeReader(), tmp_path, rate_ledger_dir=tmp_path / "rate",
+                           warm_priority_batches=bad)
+
+
+# ================================================================== the log
+def test_the_chain_log_line_no_longer_matches_the_monitor(tmp_path, caplog):
+    """The data-quality monitor reads ``webull_chain: hot a/b warm c/d ... N requests in Ts, age As``.
+    That line is written exactly as before (the monitor's own pattern matches it, with the numbers of
+    this read), once a read, and the priority age is a SEPARATE line that does not start like it, so
+    the monitor can neither lose the read nor take the new line for one."""
+    w = _world(tmp_path, "log")
+    with caplog.at_level(logging.INFO, logger="tbot.data.webull_chain"):
+        for _ in range(3):
+            assert w.read() is not None
+    messages = [r.getMessage() for r in caplog.records]
+    reads = [m for m in messages if m.startswith("webull_chain: hot ") and "warm" in m]
+    assert len(reads) == 3, reads
+    for m in reads:
+        found = MONITOR_READ_OK.match(m)
+        assert found, f"the read line no longer matches the monitor: {m!r}"
+        hot_ok, hot_asked, warm_ok, warm_asked, requests, _secs, age = found.groups()
+        assert int(hot_ok) <= int(hot_asked) and int(warm_ok) <= int(warm_asked)
+        assert int(requests) > 0 and int(age) >= 0
+        # the exact template, field by field
+        assert re.fullmatch(
+            r"webull_chain: hot \d+/\d+ warm \d+/\d+ tradeable \d+/\d+, \d+ requests in [\d.]+s, "
+            r"age -?\d+s \((?:measured_stamps|declared_delay): measured (?:\d+s|none), declared "
+            r"(?:\d+s|none)\), stock (?:\d+s|unstamped|none), spot [\d.]+", m), m
+    priority = [m for m in messages if m.startswith("webull_chain: warm priority")]
+    assert len(priority) == 3, "the age of the priority rows was not logged once a read"
+    for m in priority:
+        assert not MONITOR_READ_OK.match(m), "the monitor would read the priority line as a read"
+        assert re.fullmatch(
+            r"webull_chain: warm priority: asked \d+ of \d+, rows held \d+ of \d+, age \(vendor stamp\) "
+            r"p50 (?:\d+s|none) p90 (?:\d+s|none) max (?:\d+s|none), unstamped \d+", m), m
+        # not one of the monitor's error strings either
+        for error in ("rate limited (HTTP 429)", "fetch failed unexpectedly",
+                      "could not count a snapshot outcome", "a snapshot batch of"):
+            assert error not in m
+
+
+def test_no_window_wrote_no_priority_line(tmp_path, caplog):
+    """A caller that names no window gets the log it always had: no priority line, and stats that say
+    "no window" (a size of 0) and not an age of zero."""
+    w = _world(tmp_path, "nolog", priority=False)
+    with caplog.at_level(logging.INFO, logger="tbot.data.webull_chain"):
+        assert w.read() is not None
+    assert not [r for r in caplog.records if "warm priority" in r.getMessage()]
+    stats = w.builder.last_cycle_stats
+    assert stats["prio_size"] == 0 and stats["prio_age_p90_s"] is None and stats["prio_rows"] is None
+
+
+def test_the_priority_rows_age_was_not_in_the_cycle_stats(tmp_path):
+    """``last_cycle_stats`` carries the window's size, what was asked and answered, how many rows the
+    book holds, and the age of those rows by the vendor's own stamp (the age R9 reads): here the fake
+    vendor stamps every answer 2 s before the read it answers."""
+    w = _world(tmp_path, "stats")
+    assert w.read() is not None
+    stats = w.builder.last_cycle_stats
+    prio = _priority_set(w.rows)
+    warm = _warm_symbols(w.rows)
+    assert stats["prio_size"] == len(prio & warm)
+    assert stats["prio_asked"] == 60 and stats["prio_answered"] == 60
+    assert stats["prio_rows"] == 60, "the first read holds the 60 it asked"
+    # `_listing` answers are stamped 2 s before `read`'s clock (the fake stamps at answer time)
+    assert stats["prio_age_p50_s"] == stats["prio_age_p90_s"] == stats["prio_age_max_s"] == 2.0
+    assert stats["prio_unstamped"] == 0
+    # unknown is not zero: before the warm pass ran, or on a refused read, these are `None`
+    refused = _world(tmp_path, "refused")
+    refused.reader.lose_every = 0
+    refused.reader.answers = {}
+    assert refused.read() is None
+    r = refused.builder.last_cycle_stats
+    assert r["prio_asked"] is None and r["prio_rows"] is None and r["prio_age_p90_s"] is None
+
+
+# ================================================================== the model
+def _run_model(tmp_path, sub, *, priority, batches=None, reads=40, lose_every=10):
+    """40 reads a minute apart. One warm batch in ``lose_every`` is lost (R3: 95 of 105-120 warm
+    symbols answered a read). Returns the age of every window row in every book after read 15 (the
+    warm-up), by the vendor's own stamp, the age R9 reads."""
+    w = _world(tmp_path, sub, priority=priority, lose_every=lose_every,
+               warm_priority_batches=batches)
+    window = _priority_set(w.rows)
+    ages: list[float] = []
+    for i in range(reads):
+        book = w.read()
+        assert book is not None
+        if i >= 15:
+            held = {q.occ_symbol: q for q in book.quotes}
+            for sym in window:
+                q = held.get(sym)
+                # A window row the book does not hold at all is as bad as a stale one: R9 has no
+                # row to read and `long_term` finds no contract. It counts as older than any limit.
+                ages.append(float("inf") if q is None or q.quoted_at is None
+                            else (book.ingest_ts - q.quoted_at).total_seconds())
+    return sorted(ages), len(window)
+
+
+def _p90(values):
+    return values[min(len(values) - 1, -(-9 * len(values) // 10) - 1)]
+
+
+def test_the_warm_sweep_let_the_long_term_window_go_stale_for_ten_minutes(tmp_path):
+    """R3's model, on this fixture: a warm tier of about 1,000, the window about 250 of it, one warm
+    batch in ten lost. As the warm tier was (one rotation, stalest first) the window's rows are, at the
+    90th percentile, older than R9's 300 s limit. With the window read first, 3 of 6 batches, the
+    90th percentile is under 300 s. It is a MODEL; the live number is measured on 19 Nov."""
+    old_ages, size = _run_model(tmp_path, "old", priority=False)
+    new_ages, _ = _run_model(tmp_path, "new", priority=True)
+    assert 200 <= size <= 300
+    assert _p90(old_ages) > 300, f"the model no longer shows the old staleness: {_p90(old_ages)}"
+    assert _p90(new_ages) < 300, f"the window is still stale at the 90th percentile: {_p90(new_ages)}"
+    assert new_ages
+
+
+def test_the_rest_of_the_warm_tier_stayed_inside_its_retention(tmp_path):
+    """The price of the quota. The rest of the warm tier gets half the batches it had, so it is swept
+    more slowly; its rows must still be held (the cache keeps a row 900 s from its arrival). In this
+    model the books hold at least 90 percent of the warm tier on average after the warm-up. A fall
+    below it is the signal to try 4/2 the other way round (fewer for the window)."""
+    w = _world(tmp_path, "ret", lose_every=10)
+    warm = _warm_symbols(w.rows)
+    held: list[int] = []
+    for i in range(40):
+        book = w.read()
+        assert book is not None
+        if i >= 20:
+            held.append(sum(1 for q in book.quotes if q.occ_symbol in warm))
+    assert sum(held) / len(held) >= 0.90 * len(warm), (sum(held) / len(held), len(warm))
+
+
+# ================================================================== app.py hands the window in
+def _band_given_to_the_builder(tmp_path, monkeypatch, **env):
+    """Build the application with the chain armed and a fake reader, and return the ``band`` that
+    ``app.py`` handed the chain builder. The builder is the real one, wrapped to read its arguments."""
+    import tbot.app as app_module
+    from tests.test_webull_chain_wiring import _FakeReader
+    given = []
+
+    class _Spy(WebullChainBuilder):
+        def __init__(self, *args, **kwargs):
+            given.append(kwargs)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(app_module, "WebullChainBuilder", _Spy)
+    app = app_module.build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true",
+                            "TBOT_WEBULL_CHAIN": "1", **env}, quotes_source=_FakeReader())
+    try:
+        assert len(given) == 1, "the chain builder was not built once"
+        return given[0]["band"]
+    finally:
+        app.close()
+
+
+def test_the_long_term_window_never_reached_the_chain_builder(tmp_path, monkeypatch):
+    """On paper, with ``long_term_enabled``, the band ``app.py`` passes names ``long_term``'s own
+    pick window: its days (``long_term_min_dte`` to ``long_term_max_dte``) and the traded delta band
+    (``single_leg_delta_min`` to ``_max``), the values ``pick_contract`` selects with. The hot band
+    stays at 21 days and the warm band at ``chain_warm_max_dte``."""
+    from tbot.config import load_config
+    config = load_config({})
+    band = _band_given_to_the_builder(tmp_path, monkeypatch)
+    assert band.has_priority
+    assert band.priority_min_dte == config["long_term_min_dte"] == 14
+    assert band.priority_max_dte == config["long_term_max_dte"] == 90
+    assert band.priority_delta_min == config["single_leg_delta_min"] == 0.08
+    assert band.priority_delta_max == config["single_leg_delta_max"] == 0.65
+    assert band.hot_max_dte == 21 and band.warm_max_dte == config["chain_warm_max_dte"]
+
+
+def test_a_disabled_long_term_still_got_a_priority_window(tmp_path, monkeypatch):
+    """Nothing is read first for a strategy that is off: with ``long_term_enabled`` false the band
+    names no window and the warm tier is as it was."""
+    band = _band_given_to_the_builder(tmp_path, monkeypatch, TBOT_LONG_TERM_ENABLED="false")
+    assert not band.has_priority
+    assert band.priority_min_dte is None and band.priority_delta_max is None
+
+
+def test_a_prod_profile_got_a_priority_window(tmp_path, monkeypatch):
+    """A prod profile pins ``long_term_enabled`` off (``LONG_TERM_PINNED``), so it passes no window,
+    and its hot band stays at 45 days. Not a lock in this module: the window is empty there because
+    the strategy is."""
+    band = _band_given_to_the_builder(tmp_path, monkeypatch, TBOT_PROFILE="prod")
+    assert not band.has_priority
+    assert band.hot_max_dte == 45
+
+
+def test_the_priority_window_was_read_from_the_config_at_boot_only():
+    """The window is a value in the band, passed once when the builder is made; nothing in the
+    builder reads a config, an environment variable or a settings row."""
+    source = Path(wc.__file__).read_text()
+    assert "load_config" not in source
+    assert "from tbot.config" not in source and "import tbot.config" not in source
+    assert "from tbot.storage" not in source

@@ -139,6 +139,7 @@ __all__ = [
     "SYMBOLS_PER_REQUEST",
     "UNSTAMPED",
     "WARM_MAX_AGE_S",
+    "WARM_PRIORITY_BATCHES",
     "WARM_REQUESTS_PER_CYCLE",
     "WATCH_NOISE_RESERVE",
     "WATCH_SCANS_REMEMBERED",
@@ -327,6 +328,29 @@ of 24 a 60 s window, a 21-batch hot band left 3, so the same sweep took
 about ten cycles (WB-2 verifier round 4 measured 21 hot + 3 warm in steady
 state on the fixture); at 60 it leaves 39 and the six-batch ceiling still
 binds (39 well above 6, same as the 27 it left at the previous cap of 48)."""
+
+WARM_PRIORITY_BATCHES = 3
+"""Of the :data:`WARM_REQUESTS_PER_CYCLE` (6) warm batches a cycle may ask, how many are RESERVED for the
+priority class of the warm tier (item 9b, 18 Nov 2026): the contracts a caller's own window names, today
+``long_term``'s pick window (:class:`SelectionBand` ``priority_*``). The other three go to the rest of the
+warm tier. Both classes are still asked stalest first, an empty class gives its slots to the other, and the
+total never exceeds the warm cap, so the request count of a read does not change.
+
+**Why.** The 22-58 day warm band was read in one rotation, stalest first, and R3's model (942 warm symbols,
+about 95 answered a read) put a warm row up to about 10 minutes old, past R9's 300 s limit half the time, so
+``long_term`` found stale or no contracts. Its own window is about 218 symbols (a model, not a measurement):
+three batches a read is 60 symbols, a sweep of about 3.6 reads, inside 300 s at one read a minute. The rest
+(about 724) then gets 60 a read, a sweep of 12 reads, inside the 15 minute retention
+(:data:`WARM_MAX_AGE_S`); at the measured 10 percent timeouts and 12 percent reads that reach no warm batch
+it is about 15 reads, so some of the rest is lost to retention at times. **What reads the warm rows** (traced
+18 Nov 2026): GEX (``gex.priced_rows``) takes each row's own implied volatility, strike, side, expiry and the
+T-1 open interest and recomputes gamma at the book's spot; the volatility surface (``repricer.build_surface``)
+takes each row's implied volatility and moneyness; neither reads the quote stamp or filters on age, and the
+builder's own at-the-money volatility per expiry is a median over the cached rows within 10 percent of spot.
+So a warm row that is a few minutes older changes GEX only through a slowly moving implied volatility; a
+row the cache dropped (past :data:`WARM_MAX_AGE_S`) is a missing strike, which is the real cost of a slower
+rest sweep. **3/3 first; 4/2 is the fallback** (R3's advice): change this one number. Module-level, not a config dial, and not locked to paper in code (a prod profile pins
+``long_term_enabled`` off, so the priority window is empty there, but nothing here reads the profile)."""
 
 WARM_MAX_AGE_S = 900.0
 """A warm row is dropped from the cache once we have held it this long,
@@ -1152,6 +1176,38 @@ class SelectionBand:
     warm_delta_min: float = 0.007
     warm_delta_max: float = 0.70
     warm_max_dte: int = 60
+    priority_min_dte: int | None = None
+    priority_max_dte: int | None = None
+    priority_delta_min: float | None = None
+    priority_delta_max: float | None = None
+    """**The priority class of the warm tier (item 9b, 18 Nov 2026).** A window of days to expiry and
+    ``abs(delta)`` inside the warm tier, handed in by the caller (``app.py`` passes ``long_term``'s pick
+    window: ``long_term_min_dte`` to ``long_term_max_dte`` and ``single_leg_delta_min`` to ``_max``); this
+    module reads no config. A warm contract inside it is asked before the rest of the warm tier, with a
+    reserved share of the warm batches (:data:`WARM_PRIORITY_BATCHES`). All four, or none: none is the
+    tier as it was (one class, stalest first). A partial window is refused with a reason, never
+    completed; an inverted one (min above max) holds no contract, which is the tier as it was. The
+    delta is the builder's best known ``abs(delta)`` (a cached vendor value regardless of age, else the
+    Black-Scholes estimate, as :meth:`WebullChainBuilder._tradeable_band` reads it). It changes the ORDER
+    of warm requests only: never the hot band, never what is a hot contract, never the request count."""
+
+    def __post_init__(self) -> None:
+        window = (self.priority_min_dte, self.priority_max_dte,
+                  self.priority_delta_min, self.priority_delta_max)
+        given = [v is not None for v in window]
+        if any(given) and not all(given):
+            raise ValueError("SelectionBand: the priority window is all four of priority_min_dte, "
+                             "priority_max_dte, priority_delta_min, priority_delta_max, or none")
+        if isinstance(self.priority_min_dte, bool) or isinstance(self.priority_max_dte, bool):
+            raise ValueError("SelectionBand: priority_min_dte and priority_max_dte are whole days")
+        # An INVERTED window (min above max) is not refused: nothing can be inside it, so it names no
+        # contract and the warm tier is as it was. A boot must not fail on two dials that each pass
+        # their own bounds (`long_term_min_dte` 100, `long_term_max_dte` 14 find no contract either).
+
+    @property
+    def has_priority(self) -> bool:
+        """True when a priority window was given."""
+        return self.priority_min_dte is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1575,6 +1631,27 @@ def _checked_chain_retries(value: object) -> int:
     return value
 
 
+def _checked_warm_priority_batches(value: object) -> int:
+    """``value`` as a whole number from 0 to :data:`WARM_REQUESTS_PER_CYCLE`, or ``ValueError``.
+    Refused with a reason, never clamped."""
+    if (not isinstance(value, int) or isinstance(value, bool)
+            or not 0 <= value <= WARM_REQUESTS_PER_CYCLE):
+        raise ValueError(
+            f"webull chain: warm priority batches must be a whole number from 0 to "
+            f"{WARM_REQUESTS_PER_CYCLE}, not {value!r}")
+    return value
+
+
+def _percentile(sorted_values: Sequence[float], q: float) -> float | None:
+    """The nearest-rank ``q`` quantile (0 < q <= 1) of an already sorted list, or ``None`` when it
+    is empty. Nearest rank, so the figure is always a value that was observed."""
+    if not sorted_values:
+        return None
+    permille = round(q * 1000)               # whole numbers: no float error in ceil(q * n)
+    rank = max(1, (permille * len(sorted_values) + 999) // 1000)
+    return sorted_values[min(rank, len(sorted_values)) - 1]
+
+
 def _checked_chain_concurrency(value: object) -> int:
     """``value`` as a whole number from 1 to :data:`_MAX_CHAIN_CONCURRENCY`, or ``ValueError``.
 
@@ -1624,8 +1701,13 @@ class WebullChainBuilder:
         stock_requests_per_60s: int = STOCK_SNAPSHOT_REQUESTS_PER_60S,
         concurrency: int | None = None,
         retries: int | None = None,
+        warm_priority_batches: int | None = None,
     ) -> None:
         self._reader = reader
+        # 9b: of the warm batches a cycle may ask, how many are reserved for the band's priority
+        # class (`band.has_priority`). `None` reads the module constant NOW, like the two above.
+        self._warm_priority_batches = _checked_warm_priority_batches(
+            WARM_PRIORITY_BATCHES if warm_priority_batches is None else warm_priority_batches)
         # R4: how many option-snapshot requests `_ask` keeps in flight. `None` reads the module
         # constant NOW, so the rollback (the constant at 1, then a restart) needs nothing else.
         self._chain_concurrency = _checked_chain_concurrency(
@@ -1934,6 +2016,21 @@ class WebullChainBuilder:
             "hot_symbols": frozenset(hot_answers),
             "warm_asked": 0,
             "warm_answered": 0,
+            # 9b, the warm tier's priority class. `prio_size` is how many warm contracts the band's
+            # priority window named this read (0: it named none, or no window was given), `prio_asked`
+            # and `prio_answered` how many of them were asked and answered. All `None`, never `0`,
+            # until the warm pass has run (unknown is not zero). `prio_rows` is how many of them
+            # the book holds, and the three ages are over those rows by the VENDOR's own stamp at
+            # this read's ingest instant, which is what R9 reads (`None` when no row carries a usable
+            # stamp). `prio_unstamped` counts the rows whose stamp could not be used.
+            "prio_size": None,
+            "prio_asked": None,
+            "prio_answered": None,
+            "prio_rows": None,
+            "prio_age_p50_s": None,
+            "prio_age_p90_s": None,
+            "prio_age_max_s": None,
+            "prio_unstamped": None,
             "listing_size": len(listing),
             # `None`, never `0` (FU-2 round-2 verifier N1, "unknown is not
             # zero"): populated below, once this cycle's own answers have
@@ -1975,9 +2072,17 @@ class WebullChainBuilder:
         # answered: a probe symbol landing in the wider warm band -- an
         # expiry inside both the hot and warm DTE windows -- must not be
         # asked a second time here (point 3 again, from the warm side).
-        warm_targets = self._stalest_first(
-            [r.occ_symbol for r in universe.warm
-             if r.occ_symbol not in hot_answers], now)
+        #
+        # 9b (18 Nov 2026): the warm candidates are split into the band's PRIORITY class (a window
+        # the caller names; `long_term`'s pick window in app.py) and the rest, each stalest first.
+        # With no priority window the first class is empty and `rest_targets` is exactly the old
+        # `warm_targets`, so nothing changes for a caller that names none.
+        warm_open = [r for r in universe.warm if r.occ_symbol not in hot_answers]
+        prio_syms = self._priority_symbols(warm_open, ref_spot, now)
+        prio_targets = self._stalest_first(
+            [r.occ_symbol for r in warm_open if r.occ_symbol in prio_syms], now)
+        rest_targets = self._stalest_first(
+            [r.occ_symbol for r in warm_open if r.occ_symbol not in prio_syms], now)
         # HELD-WATCH-A: while a lot is held the warm sweep (wings and GEX only; no exit reads it)
         # yields its batches to the watch, which reads that lot between cycles from the same
         # window. Off by default in the constructor, so every other construction -- the tests, the
@@ -2010,7 +2115,7 @@ class WebullChainBuilder:
                 log.info("webull_chain: warm sweep %s (held_watch_suspend_warm): the held "
                          "position is read between cycles from the same request window",
                          "suspended while a lot is held" if suspended else "resumed, the book is flat")
-        warm_to_ask = warm_targets[: warm_cap * SYMBOLS_PER_REQUEST]
+        warm_to_ask = self._warm_slice(prio_targets, rest_targets, warm_cap)
         warm_answers, warm_asked = self._ask(
             warm_to_ask, budget_left, now,
             request_cap=warm_cap)
@@ -2033,6 +2138,9 @@ class WebullChainBuilder:
                                now)
         self.last_cycle_stats["warm_asked"] = len(warm_asked)
         self.last_cycle_stats["warm_answered"] = len(warm_answers)
+        self.last_cycle_stats["prio_size"] = len(prio_syms)
+        self.last_cycle_stats["prio_asked"] = sum(1 for s in warm_asked if s in prio_syms)
+        self.last_cycle_stats["prio_answered"] = sum(1 for s in warm_answers if s in prio_syms)
 
         # `hot_answers` was already learned from above, before the coverage
         # check. The warm cache is re-read every cycle, not only when freshly
@@ -2250,6 +2358,11 @@ class WebullChainBuilder:
             (f"{stock_age_s:.0f}s" if stock_age_s is not None
              else "unstamped" if stock_print is not None else "none"),
             spot)
+        # 9b: the age of the priority rows, on its OWN line. The line above is the data-quality
+        # monitor's (`webull_quality_monitor.py`, READ_OK, read for its hot/warm counts, request count
+        # and age) and keeps its exact format; this one starts differently and matches none of the
+        # monitor's patterns.
+        self._log_warm_priority(prio_syms, warm_only, ingest_ts)
 
         return ChainSnapshot(
             source=SOURCE_NAME,
@@ -2895,6 +3008,88 @@ class WebullChainBuilder:
                 ", ".join(e.isoformat() for e in still_missing[:3]),
                 COLD_IV)
         return answers
+
+    def _priority_symbols(self, warm_rows: Sequence[ListingRow], ref_spot: float,
+                          now: dt.datetime) -> frozenset[str]:
+        """The warm rows inside the band's priority window, or an empty set when it has none.
+
+        Inside the window when the days to expiry (from the market's own date, Eastern) are between
+        ``priority_min_dte`` and ``priority_max_dte`` and the best known ``abs(delta)`` is between
+        ``priority_delta_min`` and ``priority_delta_max``. The delta is read like
+        :meth:`_tradeable_band` reads it: a cached vendor value regardless of its age (``max_age_s=None``),
+        else the Black-Scholes estimate, so a row does not leave the class every time its cached delta ages
+        past :data:`DELTA_CACHE_MAX_AGE_S`. A row whose delta cannot be estimated is not in the class:
+        unknown is not inside the window (and :func:`select_universe` keeps such a row out of both tiers
+        anyway). Never a hot row: the caller passes only rows the hot band did not take. Pure."""
+        band = self._band
+        if not band.has_priority:
+            return frozenset()
+        asof = market_date(now)
+        out: set[str] = set()
+        for row in warm_rows:
+            dte = (row.expiry - asof).days
+            if not (band.priority_min_dte <= dte <= band.priority_max_dte):
+                continue
+            delta = _estimate_delta(row, ref_spot, now, self._last_delta,
+                                    self._atm_iv_by_expiry, max_age_s=None)
+            if delta is None:
+                continue
+            if band.priority_delta_min <= delta <= band.priority_delta_max:
+                out.add(row.occ_symbol)
+        return frozenset(out)
+
+    def _warm_slice(self, prio: list[str], rest: list[str], warm_cap: int) -> list[str]:
+        """The warm symbols to ask this cycle: at most ``warm_cap`` batches, the priority class first.
+
+        ``prio`` and ``rest`` are each already stalest first. The priority class gets up to its reserved
+        share of the batches (:data:`WARM_PRIORITY_BATCHES` of :data:`WARM_REQUESTS_PER_CYCLE`, rounded up,
+        scaled to ``warm_cap``), the rest gets the others, and an empty or short class gives its unused
+        symbols to the other, so the total is the same as it always was: ``warm_cap`` batches, never one
+        more. The priority symbols come first in the list, so a budget that ends mid-pass cuts the rest
+        before it cuts the priority class. With no priority class this is the old
+        ``rest[:warm_cap * SYMBOLS_PER_REQUEST]``."""
+        cap_syms = warm_cap * SYMBOLS_PER_REQUEST
+        reserved = -(-warm_cap * self._warm_priority_batches // WARM_REQUESTS_PER_CYCLE)
+        prio_take = min(len(prio), reserved * SYMBOLS_PER_REQUEST)
+        rest_take = min(len(rest), cap_syms - prio_take)
+        prio_take = min(len(prio), cap_syms - rest_take)
+        return prio[:prio_take] + rest[:rest_take]
+
+    def _log_warm_priority(self, prio_syms: frozenset[str], warm_only: Mapping[str, VendorQuote],
+                           ingest_ts: dt.datetime) -> None:
+        """Record, and log on its own line, how old the priority rows in this book are (9b).
+
+        Age is ``ingest_ts`` minus the row's own vendor stamp, the age R9 reads for the contract
+        (never the arrival time, never zero for a row that carries no usable stamp: that row is counted
+        as unstamped and left out of the percentiles). Written once a read that shipped a book, and
+        only when the band names a priority window and some warm row is inside it. Never raises."""
+        try:
+            stats = self.last_cycle_stats
+            if stats is None or not prio_syms:
+                return
+            rows = [a for s, a in warm_only.items() if s in prio_syms]
+            ages: list[float] = []
+            for a in rows:
+                stamp = _usable_stamp(a.quote_time, ingest_ts)
+                if stamp is not None:
+                    ages.append(max(0.0, (ingest_ts - stamp).total_seconds()))
+            ages.sort()
+            p50, p90 = _percentile(ages, 0.5), _percentile(ages, 0.9)
+            oldest = ages[-1] if ages else None
+            stats["prio_rows"] = len(rows)
+            stats["prio_age_p50_s"], stats["prio_age_p90_s"], stats["prio_age_max_s"] = p50, p90, oldest
+            stats["prio_unstamped"] = len(rows) - len(ages)
+
+            def show(v: float | None) -> str:
+                return "none" if v is None else f"{v:.0f}s"
+
+            log.info(
+                "webull_chain: warm priority: asked %d of %d, rows held %d of %d, age (vendor "
+                "stamp) p50 %s p90 %s max %s, unstamped %d",
+                stats["prio_asked"] or 0, len(prio_syms), len(rows), len(prio_syms), show(p50),
+                show(p90), show(oldest), len(rows) - len(ages))
+        except Exception:
+            log.warning("webull_chain: could not write the warm priority line")
 
     def _stalest_first(self, symbols: list[str], now: dt.datetime) -> list[str]:
         """Warm symbols ordered stalest-asked first; never-asked sorts as the
