@@ -7153,6 +7153,21 @@ class Engine:
         picks: dict[str, HeldRead] = {}
         for occ in sorted(set(needing)):
             read = result.reads.get(occ)
+            # A read is used for a lot only if the quote in it IS that lot's contract. The order is
+            # built from the read's quote and `broker.submit` takes the symbol off the quote, so a
+            # read filed under one contract but quoting another would send a SELL of the OTHER
+            # one. `HeldReader` cannot produce this (it keys by the venue row's own symbol and
+            # refuses a mismatch); this is the engine's own lock behind it (verifier note N1).
+            if read is not None and (read.occ_symbol != occ or (
+                    read.quote is not None and read.quote.occ_symbol != occ)):
+                log.warning("held read: the read filed under %s names %s (its quote is for %s); "
+                            "no sale off it", occ, read.occ_symbol,
+                            getattr(read.quote, "occ_symbol", None))
+                self._exit_stage_findings.append(
+                    f"HELD READ: the read filed under {occ} is for another contract "
+                    f"({getattr(read.quote, 'occ_symbol', None) or read.occ_symbol}); it was not "
+                    f"used and {occ} is held this cycle.")
+                continue
             age = held_read_age_s(read, wall_now)
             if age is not None and age <= bound:
                 picks[occ] = read

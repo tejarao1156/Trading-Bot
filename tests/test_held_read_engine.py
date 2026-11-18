@@ -28,7 +28,7 @@ from tbot.engine import Engine
 from tbot.market_calendar import ET
 from tbot.ops.health import CapabilityLadder, SourceRegistry
 from tbot.paper_trading.storage.long_term_log import LongTermLog
-from tbot.risk.exits import ExitRules
+from tbot.risk.exits import ExitRules, exit_limit
 from tbot.risk.portfolio import Portfolio
 from tests.legacy_friday import LEGACY_FRIDAY
 from tests.test_risk_rules import quote
@@ -143,7 +143,7 @@ def stale_history(age_s: float = 4929.0):
 
 def build(*, reads: Reads | None, mode: str = "act", clock: Clock | None = None,
           long_term: bool = True, venue: str = "simulator", marks=None, snap=None,
-          history=None, **cfg_extra) -> tuple[Engine, Portfolio, SpyBroker, dict]:
+          history=None, exit_rules: ExitRules | None = None, **cfg_extra) -> tuple[Engine, Portfolio, SpyBroker, dict]:
     pf = Portfolio(starting_cash=5000.0)
     opened = OPEN - dt.timedelta(days=5)
     bought(pf, OCC, PAID, opened, venue=venue)
@@ -157,7 +157,7 @@ def build(*, reads: Reads | None, mode: str = "act", clock: Clock | None = None,
         ladder=ladder_at(OPEN), portfolio=pf, broker=broker,
         config={**CFG, "held_read_mode": mode, **cfg_extra},
         fetch_news=lambda _now: [], fetch_chain=lambda _now: snap, propose=lambda *_: [],
-        exit_rules=ExitRules(), dry_run=False, marks=lambda: cycle_marks,
+        exit_rules=exit_rules or ExitRules(), dry_run=False, marks=lambda: cycle_marks,
         held_quotes=history if history is not None else stale_history(),
         held_reads=reads, host_clock=clock or Clock(),
         long_term_lot=((lambda pos: ltlog.lot_side(pos) is not None) if long_term else None))
@@ -244,7 +244,7 @@ def test_the_cycle_s_own_marks_were_rewritten_by_a_held_read():
 # ======================================================= what the read may not be sold on
 def test_a_held_read_stamped_in_the_future_was_sold_on():
     """A stamp ahead of the machine's clock reads as age 0, the freshest quote there could be, from
-    a clock that is wrong. Past the 5 s bound the read has NO age, and no age is no sale."""
+    a clock that is wrong. Past the 2 s bound the read has NO age, and no age is no sale."""
     reads = Reads(result_of(held_read(bid=7.00, ask=7.20, stamp_age_s=-20.0)))
     eng, pf, broker, _ = build(reads=reads)
     result = eng.tick(OPEN)
@@ -615,3 +615,85 @@ def test_a_second_lot_was_sold_on_a_read_that_aged_while_the_first_lots_order_wa
     eng.tick(OPEN)
     sold = [i.legs[0].quote.occ_symbol for i, _k in broker.submitted]
     assert sold == [OCC], f"the second lot was sold off a quote that was 33 s old: {sold}"
+
+
+# ================================== the sale itself: its limit and its interlock (verifier N1, N2)
+def test_a_read_filed_under_one_contract_but_quoting_another_sold_the_other_one():
+    """The order is built from the read's quote and ``broker.submit`` reads the symbol off the quote.
+    A read filed under OCC whose quote is for OCC2 must send no SELL at all: not of OCC2, which the
+    engine was never asked about, and not of OCC, whose real price it does not hold."""
+    wrong = held_read(bid=7.00, ask=7.20, occ=OCC2)                   # a quote for OCC2
+    reads = Reads(HeldReadResult(reads={OCC: wrong}, requests=1))
+    eng, pf, broker, _ = build(reads=reads)
+    result = eng.tick(OPEN)
+    assert reads.calls == [[OCC]], "the read was not sent, so this proved nothing"
+    assert not sold(broker), f"a SELL went out off a read for another contract: {broker.submitted}"
+    assert pf.positions[OCC].is_open
+    assert any("another contract" in e for e in result.errors), result.errors
+    # and the lot's own key disagreeing with its quote's, the other way round:
+    # the read's own key and its quote disagreeing, each way round:
+    key_only = dataclasses.replace(held_read(bid=7.00, ask=7.20, occ=OCC), occ_symbol=OCC2)
+    quote_only = dataclasses.replace(held_read(bid=7.00, ask=7.20, occ=OCC),
+                                     quote=held_read(bid=7.00, ask=7.20, occ=OCC2).quote)
+    for odd in (key_only, quote_only):
+        eng, pf, broker, _ = build(reads=Reads(HeldReadResult(reads={OCC: odd}, requests=1)))
+        eng.tick(OPEN)
+        assert not sold(broker) and pf.positions[OCC].is_open, odd
+
+
+def test_the_limit_of_a_sale_off_a_read_was_struck_off_the_bid_by_a_different_rule():
+    """A sale off a read goes through ``exit_limit`` like every other exit: the printed bid, rounded
+    in the direction that fills, with the SHIPPED concession (3 ticks, doubled on a must-fill rung)
+    -- not a bid minus a fraction of a cent, and not an unrounded number (verifier mutant E10)."""
+    rules = ExitRules(first_concession_ticks=3)                       # the paper default
+    reads = Reads(result_of(held_read(bid=7.00, ask=7.20)))
+    eng, _pf, broker, _ = build(reads=reads, exit_rules=rules)
+    eng.tick(OPEN)
+    intent, _key = broker.submitted[0]
+    limit = intent.limit_price
+    ticks = intent.meta["concession_ticks"]
+    assert ticks >= 3, f"the shipped concession was not applied: {ticks}"
+    assert intent.meta["printed_bid"] == 7.00
+    assert abs(limit * 100 - round(limit * 100)) < 1e-9, f"limit {limit} is not on a cent"
+    assert 0.85 * 7.00 <= limit < 7.00, f"limit {limit} is not under the printed bid by the concession"
+    assert limit == exit_limit(intent.legs[0].quote, "immediate", sellable=7.00, unfilled=0,
+                               concession_ticks=ticks), "the limit was not struck by exit_limit"
+
+
+def test_a_sale_off_a_read_did_not_release_the_standing_sell_first():
+    """Every exit takes the venue-resident standing sell off the lot BEFORE its own goes on (two
+    sells against one long contract is a naked short the moment the first fills). A sale off a read
+    is an exit like any other: it asks the release first, and a release the venue will not confirm
+    stops it for the cycle (verifier mutant E11)."""
+    order: list[str] = []
+
+    class Ordered(SpyBroker):
+        def submit(self, intent, key):
+            order.append("submit")
+            return super().submit(intent, key)
+
+    reads = Reads(result_of(held_read(bid=7.00, ask=7.20)))
+    eng, pf, broker, _ = build(reads=reads)
+    broker = Ordered(clock=OPEN)
+    eng.broker = broker
+    original = eng._release_before_exit
+
+    def spy(pos, now):
+        order.append("release")
+        return original(pos, now)
+
+    eng._release_before_exit = spy
+    eng.tick(OPEN)
+    assert order[:2] == ["release", "submit"], f"the standing sell was not released first: {order}"
+    assert pf.positions[OCC].is_open is False
+
+    # and a release that cannot be confirmed stops the sale: nothing is sent, the cycle says so
+    order.clear()
+    reads = Reads(result_of(held_read(bid=7.00, ask=7.20)))
+    eng, pf, _broker, _ = build(reads=reads)
+    broker = Ordered(clock=OPEN)
+    eng.broker = broker
+    eng._release_before_exit = lambda pos, now: "the standing sell could not be confirmed withdrawn"
+    eng.tick(OPEN)
+    assert order == [], f"a sale went out beside a standing sell that would not come off: {order}"
+    assert pf.positions[OCC].is_open
