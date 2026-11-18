@@ -526,9 +526,73 @@ def test_an_order_reached_a_venue_without_passing_through_the_engine():
         rel = path.relative_to(SRC).as_posix()
         if rel.startswith("broker/") or rel in ("llm/egress.py", "data/sources.py"):
             continue
-        if ".submit(" in path.read_text():
+        text = path.read_text()
+        if ".submit(" in text:
+            if rel in THREAD_POOL_ONLY and not _venue_submit_problems(text):
+                continue
             callers.add(rel)
     assert callers == {"engine.py", "shadow_learning/research/lab.py"}, callers
+
+
+# R4 (17 Nov 2026): the option-chain reader sends its price requests on a thread pool,
+# ``self._pool.submit(fn, *args)`` on a ``concurrent.futures.ThreadPoolExecutor``. That is
+# Python's executor starting a thread, not an order. The file is exempt only while every
+# ``.submit(`` in it is on ``self._pool``, ``self._pool`` is built as a ThreadPoolExecutor, and
+# the file imports nothing from ``tbot.broker``. Anything else puts it back in the set above.
+THREAD_POOL_ONLY = frozenset({"data/webull_chain.py"})
+
+
+def _venue_submit_problems(text):
+    """Why a file's ``.submit(`` calls might reach a venue; empty when every one is a thread pool."""
+    import ast
+    tree = ast.parse(text)
+    problems = []
+    pool_built = False
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
+            if any(n == "tbot.broker" or n.startswith("tbot.broker.") for n in names):
+                problems.append("imports tbot.broker")
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            fn = node.value.func
+            name = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", "")
+            for t in node.targets:
+                if (name == "ThreadPoolExecutor" and isinstance(t, ast.Attribute)
+                        and t.attr == "_pool" and getattr(t.value, "id", "") == "self"):
+                    pool_built = True
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "submit"):
+            recv = node.func.value
+            if not (isinstance(recv, ast.Attribute) and recv.attr == "_pool"
+                    and getattr(recv.value, "id", "") == "self"):
+                problems.append(f"submit on {ast.dump(recv)[:60]}")
+    if not pool_built:
+        problems.append("self._pool is not built as a ThreadPoolExecutor")
+    return problems
+
+
+def test_a_thread_pool_submit_was_read_as_a_path_to_a_venue():
+    """R4's chain reader starts request threads with ``self._pool.submit``; that is not an order."""
+    text = (SRC / "data" / "webull_chain.py").read_text()
+    assert ".submit(" in text
+    assert _venue_submit_problems(text) == []
+
+
+def test_a_venue_submit_hidden_in_the_chain_reader_is_still_caught():
+    """The exemption holds only for the thread pool: a venue call, a broker import, or a pool that
+    is not a ThreadPoolExecutor each puts the file back among the callers."""
+    base = (
+        "import concurrent.futures as cf\n"
+        "class R:\n"
+        "    def __init__(self):\n"
+        "        self._pool = cf.ThreadPoolExecutor(max_workers=2)\n"
+        "    def go(self, fn):\n"
+        "        return self._pool.submit(fn)\n"
+    )
+    assert _venue_submit_problems(base) == []
+    assert _venue_submit_problems(base + "    def buy(self, venue, o):\n        return venue.submit(o)\n")
+    assert _venue_submit_problems("from tbot.broker import webull\n" + base)
+    assert _venue_submit_problems(base.replace("cf.ThreadPoolExecutor", "make_venue"))
 
 
 def test_an_entry_was_submitted_before_the_risk_rules_ran():
