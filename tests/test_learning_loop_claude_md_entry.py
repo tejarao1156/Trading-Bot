@@ -160,10 +160,12 @@ def test_the_carry_rule_was_said_to_be_decided_when_he_was_never_asked():
 
 
 def test_the_decision_entry_for_d4_and_d5_left_out_a_part_the_file_demands():
-    """LEARNING-LOOP-D4-D5 (17 Nov 2026, 22:51 ET): his words as relayed, the reading said
+    """LEARNING-LOOP-D4-D5 (17 Nov 2026, 22:51 ET): his words as the chat shows them, the reading said
     plainly, what is decided, the pin, Not claimed, the rollback and the files."""
-    for needle in ("22:51 ET", "\"yes to all\"", "Batch B goes live (D19)",
-                   "needs your \"go batch B\" and answers to D4, D5",
+    for needle in ("22:51 ET", "\"yes to all\"",
+                   "| L1 | Batch B goes live | Tomorrow night; needs \"go batch B\" and your "
+                   "answers to D4 and D5 |",
+                   "To move a row into a build, say yes to it.",
                    "Bad-data sessions in the learning loop (in batch B). A session with bad data "
                    "is not judged. The money result of a trade that was open in it moves into the "
                    "next good session. CLAUDE.md section 5 says degraded periods are excluded. "
@@ -172,7 +174,7 @@ def test_the_decision_entry_for_d4_and_d5_left_out_a_part_the_file_demands():
                    "A reading, said plainly", "not his words about either rule",
                    "stated exception to the letter of \"Periods when the system was degraded are "
                    "excluded\"", "D5 (P28)", "D4 (P27)", "Paper only, and enforced",
-                   "**Not claimed.**", "**Rollback.**", "Files:", "His transcript was not opened"):
+                   "**Not claimed.**", "**Rollback.**", "Files:", "checked against the session transcript on 18 Nov 2026"):
         assert needle in DECISIONS, f"{needle!r} is missing from the D4/D5 entry"
     assert "That the carry rule is right" in DECISIONS
 

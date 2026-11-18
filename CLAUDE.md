@@ -1446,15 +1446,16 @@ request conflicts with one, say so before building.
 - **Learning-loop decisions D4 and D5, both "keep as built" (LEARNING-LOOP-D4-D5, 17 Nov 2026,
   22:51 ET), paper account only.** The plan's decisions P27 (the Apply gate never opens for
   `long_term` with today's code) and P28 (the degraded-session carry rule of T3.1) were raised on 17
-  Nov 2026 as open. The night's list of decisions called them D4 and D5. The words below are copied
-  from the account of that exchange relayed to the builder on 17 Nov 2026. His transcript was not
-  opened for this entry.
-  The list he answered had a row L1, "Batch B goes live (D19)", with the note `needs your "go
-  batch B" and answers to D4, D5`. D5 was put to him as: "Bad-data sessions in the learning loop
-  (in batch B). A session with bad data is not judged. The money result of a trade that was open in
-  it moves into the next good session. CLAUDE.md section 5 says degraded periods are excluded.
-  This design keeps the judgement out and keeps the money result. ... Keep as built?" (The dots
-  mark words the relay left out.) His answer, at 22:51 ET on 17 Nov 2026, was: "yes to all".
+  Nov 2026 as open. The night's list of decisions called them D4 and D5. The chat message he
+  answered (17 Nov 2026, 22:49 ET) listed rows L1 to L10. Its row L1 read: `| L1 | Batch B goes
+  live | Tomorrow night; needs "go batch B" and your answers to D4 and D5 |`, and the message said:
+  "To move a row into a build, say yes to it." The wording of D5 was not in that message. It is in
+  the night plan's decision list (docs/PLAN-2026-11-17-NIGHT-REVIEW-AND-NEXT.md, section 7, row
+  D5), a file he had opened in his editor that evening: "Bad-data sessions in the learning loop (in
+  batch B). A session with bad data is not judged. The money result of a trade that was open in it
+  moves into the next good session. CLAUDE.md section 5 says degraded periods are excluded. This
+  design keeps the judgement out and keeps the money result. ... Keep as built?" (The dots mark
+  words left out.) His answer, at 22:51 ET (22:50:57) on 17 Nov 2026, was: "yes to all".
 
   **A reading, said plainly.** "yes to all" is one answer to a whole list. He did not name D4 or
   D5 and did not write "keep". It is read as the answer keep as built to D5, which was put as a
@@ -1482,8 +1483,8 @@ request conflicts with one, say so before building.
   answer to a list, and this entry is a reading of it. That the carry rule is right, or that a
   carried money result is evidence of anything: the report still shows the carried, modelled and
   stale shares, and every result of the loop is an opinion of kind S. That the carry rule agrees
-  with the plain line in section 5: it is a stated exception. That any edge exists. That the
-  quotations match his transcript: they are copied from the relay.
+  with the plain line in section 5: it is a stated exception. That any edge exists.
+  The quotations above were checked against the session transcript on 18 Nov 2026.
 
   **Rollback.** Nothing was built or changed by the decision, so nothing is rolled back. Removing
   the carry rule needs a reviewed code change to `replay.py` and a new dated entry here. Opening
