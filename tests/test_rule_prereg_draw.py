@@ -228,8 +228,7 @@ def test_list_c_blocks_were_drawn_beside_each_other():
     """A block's prior 20 sessions are its stratum: blocks start 30 sessions or more apart."""
     order = [s.session.isoformat() for s in sorted(FRAME, key=lambda s: s.session)]
     starts = sorted(order.index(b["sessions"][0]) for b in CONTENT["lists"]["C"]["blocks"])
-    assert all(b - a >= prereg.C_BLOCK_SESSIONS + prereg.C_GAP_SESSIONS
-               for a, b in itertools.pairwise(starts)), starts
+    assert all(b - a >= 30 for a, b in itertools.pairwise(starts)), starts
 
 
 def _one_stretch(length):
@@ -251,8 +250,13 @@ def test_list_c_blocks_in_a_tight_frame_were_not_thirty_sessions_apart():
     order = [s.session.isoformat() for s in sorted(_one_stretch(75), key=lambda s: s.session)]
     starts = sorted(order.index(b["sessions"][0]) for b in content["lists"]["C"]["blocks"])
     assert len(starts) == 3
-    assert all(b - a >= prereg.C_BLOCK_SESSIONS + prereg.C_GAP_SESSIONS
-               for a, b in itertools.pairwise(starts)), starts
+    assert all(b - a >= 30 for a, b in itertools.pairwise(starts)), starts
+
+
+def test_the_list_c_numbers_were_changed():
+    """Three blocks of 10 consecutive sessions (plan T2.3), 20 sessions of room between them."""
+    assert (prereg.C_BLOCKS, prereg.C_BLOCK_SESSIONS, prereg.C_GAP_SESSIONS) == (3, 10, 20)
+    assert (prereg.LIST_SIZE_AB, prereg.RV_WINDOW) == (80, 20)
 
 
 def test_list_c_blocks_all_came_from_one_volatility_state():
