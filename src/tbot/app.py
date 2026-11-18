@@ -2974,6 +2974,10 @@ class Application:
             printed_bid=exit_snapshot.get("printed_bid"),
             quote_age_s=exit_snapshot.get("quote_age_s"),
             next_event_date=exit_snapshot.get("next_event_date"),
+            # LONG-TERM-SAME-DAY: the live engine's own flatten window at this cycle's clock, read
+            # whether or not a live lot is held (the entry-side hypothetical lots resolve against
+            # it too), so a hypothetical lot is sold the day it is bought, as the live one is.
+            close_before_end_min=self.engine.flatten_window_min(now),
             real_exit_reason=exit_snapshot.get("real_exit_reason"))
 
     def _run_parameter_candidates(self, now: dt.datetime, result: CycleResult) -> None:

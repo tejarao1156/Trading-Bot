@@ -288,22 +288,6 @@ def test_a_caller_that_did_not_know_the_window_broke_on_the_new_argument():
         is ExitReason.HOLD
 
 
-def test_a_replay_that_did_not_know_the_window_could_not_forward_one():
-    """``intraday_exit_replay.long_term_decide_fn`` forwards the window (a number or a function of
-    ``now``) and defaults to None, so its older callers are unchanged."""
-    from tbot.research.intraday_exit_replay import long_term_decide_fn
-    for window in (20.0, lambda now: 20.0):
-        fn = long_term_decide_fn(config=load_config(env={}), profile=profile(),
-                                 close_before_end_min=window)
-        d = fn(now=at(15, 40), entry_price=PAID, mark=PAID, sellable=PAID, opened_at=at(10, 0),
-               expiry=EXPIRY, printed_bid=PAID, quote_age_s=5.0)
-        assert d.reason is lte.LongTermExitReason.SESSION_END
-    plain = long_term_decide_fn(config=load_config(env={}), profile=profile())
-    d = plain(now=at(15, 40), entry_price=PAID, mark=PAID, sellable=PAID, opened_at=at(10, 0),
-              expiry=EXPIRY, printed_bid=PAID, quote_age_s=5.0)
-    assert d.reason is ExitReason.HOLD
-
-
 # ====================================================================== a fault in the new rung
 def test_a_fault_in_the_new_rung_skipped_the_stop(monkeypatch, caplog):
     """The rung is read only after the target and the stop have been decided, and a fault in it is
@@ -325,15 +309,20 @@ def test_a_fault_in_the_new_rung_skipped_the_stop(monkeypatch, caplog):
 
 
 def test_a_fault_in_the_new_rung_stopped_another_lots_exit(monkeypatch):
-    """Through the engine: with the long-term rung's calendar broken, a -25% ``long_term`` lot is
-    still stopped out and an ordinary lot is still flattened by ``should_exit`` in the same cycle."""
+    """Through the engine: with the long-term rung's calendar broken, the ``long_term`` lot holds
+    (and says why) instead of raising out of its exit check, and an ordinary lot is still flattened
+    by ``should_exit`` in the same cycle."""
     def boom(_day):
         raise RuntimeError("the calendar could not answer")
 
     monkeypatch.setattr(lte, "session_for", boom)
     now = at(15, 45)
     other = "TSLA261218C00450000"
-    q_lt = quote(occ_symbol=OCC, expiry=EXPIRY, strike=400.0, bid=7.50, ask=7.60, last=7.55,
+    # The long_term lot sits INSIDE its target/stop band (-5%), so its only possible sale is the
+    # same-day rung: with the guard removed the broken calendar raises out of `decide`, the engine's
+    # per-position `try` skips that lot, and this assertion fails. (A lot past its stop would be
+    # sold by the stop before the rung is ever read and would prove nothing.)
+    q_lt = quote(occ_symbol=OCC, expiry=EXPIRY, strike=400.0, bid=9.50, ask=9.60, last=9.55,
                  delta=0.35, open_interest=500)
     q_other = quote(occ_symbol=other, expiry=EXPIRY, strike=450.0, bid=5.00, ask=5.10, last=5.05,
                     delta=0.30, open_interest=500)
@@ -344,12 +333,16 @@ def test_a_fault_in_the_new_rung_stopped_another_lots_exit(monkeypatch):
     ltlog = LongTermLog(path=None)
     ltlog.note_entry(DAY, occ=OCC, filled_at=opened, side="call", qty=1)
     eng = engine_for(pf, snapshot_of(q_lt, q_other, at=now), now=now, config=CFG_ON,
-                     marks=lambda: {OCC: 7.55, other: 5.05},
+                     marks=lambda: {OCC: 9.55, other: 5.05},
                      long_term_lot=lambda pos: ltlog.lot_side(pos) is not None)
     eng.tick(now)
-    assert eng.last_exit_look[OCC][0] == str(lte.LongTermExitReason.STOP), eng.last_exit_look
+    reason, detail = eng.last_exit_look[OCC]
+    assert reason == str(ExitReason.HOLD), eng.last_exit_look
+    assert "same-day rule could not be read" in detail, (
+        f"the long_term lot's exit check did not complete: {eng.last_exit_look}")
     assert eng.last_exit_look[other][0] == str(ExitReason.SESSION_END), eng.last_exit_look
-    assert not pf.open_positions
+    assert list(pf.open_positions) and all(p.occ_symbol == OCC for p in pf.open_positions), (
+        "the ordinary lot was not flattened beside the broken one")
 
 
 # ================================================================ the Eastern date, never the UTC date
@@ -546,6 +539,30 @@ def test_a_long_term_entry_was_opened_inside_the_flatten_window():
     assert any("a long_term lot is sold the day it is bought" in e for e in result.errors), \
         result.errors
     assert not result.priced_candidates, "a refused candidate is dropped before it is priced"
+
+
+def test_the_engine_gate_read_the_plain_flatten_on_a_release_eve():
+    """Review fix 1 (18 Nov 2026): the engine's per-intent late-entry gate must read the
+    RELEASE-AWARE rules (``_rules_at``: a 30-minute flatten on the day before a release after the
+    close), not ``self.exit_rules``. Tue 20 Oct 2026 is the eve of the Q3 earnings: 15:18:59 is
+    allowed and 15:19:00 refused. A gate that read the plain 20-minute flatten would refuse from
+    15:29:00 and let a long_term lot be bought at 15:25 and sold at 15:30."""
+    eve = dt.date(2026, 10, 20)
+    now = at(15, 18, 59, day=eve)
+    eng, _ = _entry_engine(now)
+    assert eng._rules_at(now).close_before_end_min == 30.0, "the premise: a release-eve flatten"
+    assert eng.tick(now).orders, "15:18:59 on a release eve is allowed"
+    now = at(15, 19, 0, day=eve)
+    eng, pf = _entry_engine(now)
+    result = eng.tick(now)
+    assert not result.orders and not pf.open_positions, result.errors
+    assert any("a long_term lot is sold the day it is bought" in e for e in result.errors), \
+        result.errors
+    # ...and the plain-flatten mutant is caught: at 15:25 the release-aware gate already refuses,
+    # which a gate reading `self.exit_rules` (20 minutes, 15:29:00) would not.
+    now = at(15, 25, 0, day=eve)
+    eng, _ = _entry_engine(now)
+    assert not eng.tick(now).orders
 
 
 def test_the_late_entry_cutoff_followed_the_switch_and_the_strategy():

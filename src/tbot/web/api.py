@@ -9139,7 +9139,9 @@ def _strategy_status_rows(state: DashboardState) -> list[dict[str, Any]]:
         long_term_evidence = ("long_term_enabled=True and this process has a "
                                "long_term_log attached (the writer app.build() "
                                "wires the proposer to), so it can open and "
-                               "track a multi-week lot.")
+                               "track a lot (sold the same day while "
+                               "long_term_same_day_only is on; carried to its "
+                               "target, stop or max hold when it is off).")
     elif long_term_on:
         long_term_status = STRATEGY_BUILT_OFF
         long_term_evidence = ("long_term_enabled=True but no long_term_log is "
@@ -10393,6 +10395,8 @@ def create_app(state: DashboardState) -> FastAPI:
             max_hold_days = None
             days_held = None
             event_flatten_lead_days = None
+            hold_note = None
+            same_day_only = None
             if long_term_side is not None:
                 prof = long_term_profile_from_config(state.config)
                 target_price = _trigger_cent(entry, prof.take_profit_fraction, up=True)
@@ -10440,6 +10444,17 @@ def create_app(state: DashboardState) -> FastAPI:
                         days_held = None
                 max_hold_days = prof.max_hold_days
                 event_flatten_lead_days = prof.event_flatten_lead_days
+                # LONG-TERM-SAME-DAY (18 Nov 2026): with the rule on, the 45-day ceiling above is
+                # only a backstop, and the page must not read as a multi-week hold. The words come
+                # from the rules the engine uses (the 20-minute flatten window; the two days before
+                # a release flatten 10 minutes earlier), never a literal time.
+                same_day_only = bool(prof.same_day_only)
+                if same_day_only:
+                    window = ExitRules().close_before_end_min
+                    hold_note = (f"sold the same day, inside the last {window:g} minutes before the "
+                                 f"close ({window + ExitRules().pre_release_extra_flatten_min:g} "
+                                 f"before a release); the {prof.max_hold_days}-day hold is only a "
+                                 f"backstop")
 
             row = {
                 "symbol": pos.occ_symbol,
@@ -10501,6 +10516,10 @@ def create_app(state: DashboardState) -> FastAPI:
                 "max_hold_days": max_hold_days,
                 "days_held": round(days_held, 2) if days_held is not None else None,
                 "event_flatten_lead_days": event_flatten_lead_days,
+                # LONG-TERM-SAME-DAY: whether this lot is sold the day it is bought, and the words
+                # for the page's hold column. `None` for every lot that is not long_term's.
+                "same_day_only": same_day_only,
+                "hold_note": hold_note,
                 # Which strategy opened this lot, when known -- `None` for every lot no
                 # strategy-specific log claims (the ordinary drive/MACD-RSI/desk path).
                 "strategy": strategy_label,

@@ -108,6 +108,9 @@ def test_build_long_term_candidate_context_builds_a_real_context(tmp_path):
         # No long_term lot held this cycle -- exit-side fields stay None, never guessed.
         assert ctx.occ_symbol is None
         assert ctx.entry_price is None
+        # LONG-TERM-SAME-DAY (review fix 2): the flatten window is the live engine's own at this
+        # cycle's clock, served with NO lot held (the hypothetical entry lots resolve against it).
+        assert ctx.close_before_end_min == app.engine.flatten_window_min(NOW) == 20.0
     finally:
         app.close()
 

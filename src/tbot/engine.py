@@ -3821,6 +3821,16 @@ class Engine:
                           "exit ladder this cycle", getattr(pos, "occ_symbol", "?"))
             return False
 
+    def flatten_window_min(self, now: dt.datetime) -> float:
+        """The session-end flatten window in minutes before the close at ``now``: the exit
+        ladder's own ``close_before_end_min``, lengthened by the release-aware rules
+        (:meth:`_rules_at`: 20 normally, 30 on the two days before a release). The one reading the
+        long-term exit (:func:`tbot.paper_trading.risk.long_term_exits.decide`) and the
+        parameter-candidate test of it (``Application._build_long_term_candidate_context``) share,
+        so a hypothetical ``long_term`` lot is sold at the minute the live lot would be
+        (LONG-TERM-SAME-DAY). Never raises (``_rules_at`` logs and falls back)."""
+        return (self._rules_at(now) or ExitRules()).close_before_end_min
+
     def long_term_exit_snapshot(self) -> dict[str, object] | None:
         """The real exit-side inputs :meth:`_run_exits` computed THIS cycle for the one
         ``long_term`` lot it processed, or ``None`` when no ``long_term`` lot was processed
@@ -4749,8 +4759,7 @@ class Engine:
                             # ladder and the entry gate read (`_rules_at`: 20 normally, 30 on the
                             # two days before a release; the close itself is the exchange
                             # calendar's, so a half day flattens at 12:40). Never a literal.
-                            close_before_end_min=(
-                                self._rules_at(now) or ExitRules()).close_before_end_min,
+                            close_before_end_min=self.flatten_window_min(now),
                         )
                         # TRADE-LEARNING-LOOP Phase 4 wiring fix (9 Nov 2026): the real
                         # exit-side inputs the decision above was just computed from, kept
