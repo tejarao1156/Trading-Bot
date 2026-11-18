@@ -825,8 +825,14 @@ DEFAULTS: dict[str, Any] = {
     "held_watch_suspend_warm": True,
     # --- the held-contract read at the exit stage (HELD-WATCH-ACT, 17 Nov 2026) ---
     #
-    # The operator, 17 Nov 2026 22:51 ET, to the row "Change B: the stop and target act on the
-    # watcher's prices (D3)": "yes to all". On 17 Nov a `long_term` lot could neither stop out nor
+    # The chat message he answered (17 Nov 2026, 22:49 ET) listed rows L1 to L10; its row L2 read
+    # "Stop and target act on the watcher's prices | The next night after R4, with your yes (my
+    # advice: yes)". (The wording "Change B: ... (D3)" is the plan file's.) His answer, at 22:51 ET,
+    # was "yes to all": one answer to a whole table, READ as yes to L2 (CLAUDE.md section 4,
+    # HELD-WATCH-ACT, has the whole quotation and the reading). `act` is the shipped paper default
+    # on that reading; the research brief advised one session in shadow first, which is not
+    # followed: set `held_read_mode` to `shadow` for one session of logging first.
+    # On 17 Nov a `long_term` lot could neither stop out nor
     # take profit for 69 cycles in a row, because the chain scan was refused and `long_term_exits.
     # decide` sells only off a fresh PRINTED bid. This is the engine's own, in-cycle answer: when a
     # held `long_term` lot has no fresh chain quote, ONE batched read of the held contracts is sent

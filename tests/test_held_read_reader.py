@@ -178,6 +178,18 @@ def test_a_two_sided_stamped_answer_was_not_priced():
     assert result.latency_ms is not None and result.latency_ms >= 0.0
 
 
+def test_the_quote_of_a_read_carried_no_venue_stamp():
+    """A chain quote carries its own stamp (``OptionQuote.quoted_at``); the snapshot row keeps it
+    beside the quote. The read's quote must carry it too, or an exit retry's requote cannot be
+    compared with the quote in hand (``Engine._requoted`` refuses what it cannot show to be newer)."""
+    result = reader_of(Reader({OCC: answer(stamp_age_s=3.0)}), Limiter())([OCC])
+    read = result.reads[OCC]
+    assert read.stamp_at == NOW - dt.timedelta(seconds=3.0)
+    assert read.quote.quoted_at == read.stamp_at, "the read's quote carried no stamp"
+    unstamped = reader_of(Reader({OCC: answer(stamp=None)}), Limiter())([OCC]).reads[OCC]
+    assert unstamped.quote.quoted_at is None, "a stamp was invented for an unstamped quote"
+
+
 def test_an_unanswered_contract_was_given_a_price():
     result = reader_of(Reader({}), Limiter())([OCC])
     read = result.reads[OCC]
@@ -248,6 +260,14 @@ def test_a_clock_that_stepped_back_made_a_quote_younger():
     quote younger than it was when it arrived."""
     read = _read(stamp_ahead_s=-10.0)
     assert held_read_age_s(read, NOW - dt.timedelta(seconds=40)) == 10.0
+
+
+def test_a_stamp_three_seconds_ahead_of_the_clock_was_given_an_age():
+    """The bound is 2 s: of 3,110 held-quote observations on 16 and 17 Nov 2026 none was ahead of its
+    receipt, so a wider bound bought nothing and gave a wrong clock room to read as 'fresh'."""
+    assert MAX_STAMP_AHEAD_S == 2.0
+    assert held_read_age_s(_read(stamp_ahead_s=3.0), NOW) is None
+    assert held_read_age_s(_read(stamp_ahead_s=1.9), NOW) == 0.0
 
 
 def test_an_age_was_given_to_a_read_with_no_price_or_no_stamp_or_a_naive_clock():

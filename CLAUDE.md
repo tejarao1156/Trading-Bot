@@ -848,8 +848,15 @@ request conflicts with one, say so before building.
   `tests/test_long_term_trend_shadow_cannot_reach_the_live_desk.py`,
   `tests/test_engine_long_term_exit_snapshot.py` (extended).
   *Held-contract read at the exit stage, 2026-11-17 (HELD-WATCH-ACT), paper account only:* the
-  operator's words, 17 Nov 2026, 22:51 ET: the row read "Change B: the stop and target act on the
-  watcher's prices (D3)" and his answer was "yes to all". The problem it answers, measured on
+  operator's words, and a reading of them. The chat message he answered (17 Nov 2026, 22:49 ET)
+  listed rows L1 to L10 and said "To move a row into a build, say yes to it." Its row L2 read:
+  `| L2 | Stop and target act on the watcher's prices | The next night after R4, with your yes (my
+  advice: yes) |`. (The wording "Change B: ... (D3)" is the plan file's.) His answer, at 22:51 ET
+  (22:50:57), was: "yes to all". A reading, said plainly: that is one answer to a whole table, and
+  it is read as yes to L2. The row said the next night after R4; this was built the same night on
+  R4's code; his later "try getting this done by mng" (22:57 ET) is read as asking for that. That
+  is a reading, not his words about L2. The quotations were checked against the session transcript
+  on 18 Nov 2026. The problem it answers, measured on
   17 Nov 2026 (`docs/audit/research/held-watch-act-2026-11-17.md`): two `long_term` lots could neither
   stop out nor take profit for 69 cycles in a row, 09:30 to 10:38 ET. The chain scan was refused, the
   exit stage held only a quote 4,929 s old, and `long_term_exits.decide` sells only off a FRESH,
@@ -860,8 +867,8 @@ request conflicts with one, say so before building.
   30 s bound in 18 of 68 cycles, and the watch is silent exactly when the scan is failing (its gate
   holds while the shared reader counts a failure). `held_watch_mode: act` stays reserved and refused
   ("act is not built yet", unchanged): nothing here lets a tick call the exit code.
-  What changes: (1) a NEW key `held_read_mode`, `off` / `shadow` / `act`, paper default `act` (the
-  operator asked for this behaviour by name), beside `held_watch_mode` on purpose -- a row seeded at
+  What changes: (1) a NEW key `held_read_mode`, `off` / `shadow` / `act`, paper default `act` (a
+  reading of his yes to L2; the shadow-first advice below is not followed), beside `held_watch_mode` on purpose -- a row seeded at
   that key's old default `publish` would outrank a changed default, and a new key has no stale row;
   (2) at the top of `Engine._run_exits`, a held `long_term` lot at this broker's venue whose chain
   quote is missing or older than the exits' own fresh-bid bound (30 s) is read: ONE batched request
@@ -872,10 +879,13 @@ request conflicts with one, say so before building.
   both come from that one read -- never a stale mark beside a fresh spread, which fires a false stop
   (`test_a_stale_mark_was_paired_with_a_fresh_spread`) -- and the exit decision is the SAME
   `long_term_exits.decide`, the order is the SAME `broker.submit` in the SAME loop (one lot, one
-  order: `test_two_exit_orders_went_out_for_one_lot`); (4) it sells only off a read that is
-  two-sided, carries the venue's own stamp, has a stamp no more than 5 s ahead of this machine's
-  clock (the repo's general bound is 30 s and a stamp 29 s ahead reads as age 0; 0 of 1,288 held
-  quotes on 16 and 17 Nov had one), and whose age -- measured at the instant the decision is made,
+  order: `test_two_exit_orders_went_out_for_one_lot`). **It is not only the stop and the target that
+  can sell off a read:** the event flatten (EVENT_FLATTEN) and the max-hold ceiling (MAX_HOLD) in
+  that same function also sell off a fresh printed bid (`fresh_printed_bid`), so they act on a read
+  too; (4) it sells only off a read that is
+  two-sided, carries the venue's own stamp, has a stamp no more than 2 s ahead of this machine's
+  clock (the repo's general bound is 30 s and a stamp 29 s ahead reads as age 0; of 3,110 held-quote
+  observations on 16 and 17 Nov none was ahead of its receipt; the first build said 5 s), and whose age -- measured at the instant the decision is made,
   never at receipt and never at the cycle's start -- is at most the exits' 30 s. No bid, no stamp,
   a one-sided quote or a stamp that cannot be dated is no sale: unknown is not zero.
   **Not changed:** what the bot buys; the chain fetch (`webull_chain.py` is untouched; the builder's
@@ -930,8 +940,9 @@ request conflicts with one, say so before building.
   logged and decides nothing. `HELD_READ_ROLLBACK` and `standing_rollback_rows` keep an `off` or
   `shadow` row through a bare `config_sync --apply`; the built-in default IS `act`, so deleting the
   row re-seeds it. **Deployment order:** the key is new, so no stale row needs clearing by name;
-  merge, then start outside 09:30 to 16:00 ET. It acts from the first boot (the operator's choice);
-  set `shadow` first to watch it for a session.
+  merge, then start outside 09:30 to 16:00 ET. `act` is the shipped paper default (a reading of his
+  yes to L2); the research brief advised one session in shadow first, which is not followed; set
+  `held_read_mode` to `shadow` for one session of logging first.
   **Not claimed: any edge.** The one lot the brief replayed on 17 Nov (the 350 put: stop level
   crossed on 59% of ticks, first at 09:31, a sale at -$155 before fees, while holding did better
   in hindsight) is one lot and says only what the rule would have done; it is not evidence that the
@@ -939,7 +950,10 @@ request conflicts with one, say so before building.
   limits, said so the reviewer need not look for them:** a single wrong print within the stop distance
   can sell a lot -- the brief's confirmation rule for a stop (O2) is NOT built, so this still waits
   for the operator's decision; a quiet contract whose own stamp is older than 30 s gets no sale and
-  costs one request a cycle; the request window is the one R4 raised to 240 a minute (the section 2
+  costs one request a cycle; **expect about one request a minute for as long as a lot is held on a
+  degraded day** (on recent days 76 to 97% of the exit stage's rows had a chain quote older than
+  30 s), and the read is a BLOCKING call of up to 5 s (the reader's 2 s connect plus 3 s read
+  timeout) inside the exit stage, before any exit is decided; the request window is the one R4 raised to 240 a minute (the section 2
   entry says the vendor's own ceiling is not known to be that high, and "not claimed: that 240 is
   safe"), and a 429 opens the shared breaker for 900 s, which blinds the read and puts the lot back
   to HOLD; latency, answer rate

@@ -168,8 +168,10 @@ contract may sit on the cycle's mark more often than a fast one; the recorder's 
 
 ## The in-cycle read (HELD-WATCH-ACT, 17 Nov 2026): the engine's own read, not the watch's tick
 
-`held_watch_mode: act` stays reserved and refused. What the operator approved at 22:51 ET on 17 Nov
-2026 ("yes to all", to "Change B: the stop and target act on the watcher's prices (D3)") is built
+`held_watch_mode: act` stays reserved and refused. What the operator answered at 22:51 ET on 17 Nov
+2026 ("yes to all", to a chat table whose row L2 read "Stop and target act on the watcher's prices |
+The next night after R4, with your yes"; the wording "Change B: ... (D3)" is the plan file's; read as
+yes to L2, a reading and not his words about L2: CLAUDE.md section 4 has the full quotation) is built
 as a different thing, under a key of its own, `held_read_mode` (`off`, `shadow`, `act`; paper
 default `act`; a prod profile or any real-money credential runs `off`). Why not the watch's tick
 (option 1 of `docs/audit/research/held-watch-act-2026-11-17.md`): a tick is 8 to 190 s old at the
@@ -185,7 +187,7 @@ failing (its gate holds while the shared reader counts a failure). So the engine
 * **The price.** The lot's quote AND its mark both come from that one read (a stale level beside a
   fresh spread fires a false stop); the decision is the same `long_term_exits.decide`, the order is
   the same one `broker.submit` in the same loop, and the age is measured at the instant of the
-  decision, not at the receipt. Two-sided, stamped, stamp at most 5 s ahead of the clock, at most
+  decision, not at the receipt. Two-sided, stamped, stamp at most 2 s ahead of the clock, at most
   30 s old, or no sale.
 * **Not here.** No other strategy's lot is read. The cycle's own marks (equity, kill switch,
   drawdown) are unchanged. No confirmation rule for a stop (decision O2 of the brief, open). The

@@ -34,16 +34,17 @@ __all__ = [
     "held_read_age_s",
 ]
 
-MAX_STAMP_AHEAD_S = 5.0
+MAX_STAMP_AHEAD_S = 2.0
 """How far the venue's stamp may sit ahead of the instant the answer was received before the read
 has no age at all.
 
 The repo's general skew bound is 30 s (``tbot.data.quote.MAX_CLOCK_AHEAD_S``), and a stamp 29 s
 ahead of the machine's clock reads as age 0 -- the freshest quote there could be, from a clock that
-is wrong. For a SALE that is the optimistic reading of an unknown, so this read holds itself to 5 s.
-It costs nothing measured: 0 of 1,288 held-quote observations on 16 and 17 Nov 2026 carried a stamp
-ahead of the machine's clock. A stamp further ahead than this is unknown, and unknown means no sale
-(``test_a_held_read_stamped_in_the_future_was_sold_on``).
+is wrong. For a SALE that is the optimistic reading of an unknown, so this read holds itself to
+2 s. It costs nothing measured: of 3,110 held-quote observations on 16 and 17 Nov 2026, none was
+stamped ahead of its receipt. (It was 5 s in the first build; the adversarial review of 18 Nov 2026
+had the data for the tighter number.) A stamp further ahead than this is unknown, and unknown means
+no sale (``test_a_held_read_stamped_in_the_future_was_sold_on``).
 """
 
 

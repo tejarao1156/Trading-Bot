@@ -38,6 +38,7 @@ builder at the one wiring site in ``tbot.app``.
 """
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import logging
 import time
@@ -133,8 +134,15 @@ class HeldReader:
                 gap = "the answer was for a different contract"
             else:
                 gap = None
+            # The quote carries its own venue stamp, as a chain quote does (`OptionQuote.quoted_at`):
+            # the reader's snapshot row keeps the stamp beside the quote, not on it, and an exit
+            # retry's requote refuses an answer it cannot show to be newer than the quote in hand
+            # (`Engine._requoted`), which needs the stamp to be there to compare.
+            quote = answer.quote
+            if verdict.stamp_at is not None:
+                quote = dataclasses.replace(quote, quoted_at=verdict.stamp_at)
             reads[occ] = HeldRead(
-                occ_symbol=occ, received_at=received_at, quote=answer.quote,
+                occ_symbol=occ, received_at=received_at, quote=quote,
                 mark=verdict.mark if gap is None else None,
                 stamp_at=verdict.stamp_at, gap=gap)
         return HeldReadResult(reads=reads, requests=1, latency_ms=latency_ms)

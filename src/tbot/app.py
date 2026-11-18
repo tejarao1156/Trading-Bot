@@ -119,6 +119,7 @@ from tbot.data.events import (
     is_in_event_window,
 )
 from tbot.data.fetch import Fetcher
+from tbot.data.held_read import MAX_STAMP_AHEAD_S
 from tbot.data.news import SOCIAL_SOURCES, NewsCluster, NewsItem
 from tbot.data.quote import StockAnalysisQuoteClient
 from tbot.data.quote_overlay import apply_overlay as apply_quote_overlay
@@ -9640,7 +9641,7 @@ def _report_held_read(config: dict, built_in: dict, rows: dict, env,
                     f"counted on the shared option-snapshot window the scan and the watch count on "
                     f"({SNAPSHOT_REQUESTS_PER_60S} a minute since R4) and never waited for, skipped "
                     f"when the window has no room or a breaker is open); {what}, off the printed bid "
-                    f"of a two-sided quote the venue stamped (the stamp no more than 5s ahead of "
+                    f"of a two-sided quote the venue stamped (the stamp no more than {MAX_STAMP_AHEAD_S:.0f}s ahead of "
                     f"this machine's clock and no more than {bound:.0f}s old at the decision), "
                     f"through the same exit decision and the same order path as every other "
                     f"exit. No other strategy's lot is read. Values and where they came from: "

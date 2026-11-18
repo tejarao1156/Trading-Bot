@@ -1,7 +1,7 @@
 """HELD-WATCH-ACT (17 Nov 2026), the dial: ``held_read_mode`` at every door a prod host could use.
 
-``held_read_mode`` is ``off``, ``shadow`` or ``act`` (paper default ``act``: the operator asked for
-the behaviour by name). It is a NEW key beside ``held_watch_mode`` on purpose: a settings row seeded
+``held_read_mode`` is ``off``, ``shadow`` or ``act`` (paper default ``act``: a reading of his
+yes to L2, not his words about it). It is a NEW key beside ``held_watch_mode`` on purpose: a settings row seeded
 at that key's old default ``publish`` would outrank a changed default, and a key nobody has seen has
 no stale row to hold it off. A prod profile, or any real-money venue's credentials, runs ``off``
 whatever a row or a line says, and an unreadable value is read as ``off`` -- never the nearest mode.
@@ -119,7 +119,7 @@ def test_the_boot_line_named_the_value_and_the_source_of_the_mode(caplog):
     assert line.startswith("held read: ON, act."), line
     assert "held_read_mode='act' [default]" in line
     assert "may SELL a held long_term lot's stop or target" in line
-    assert "ONE batched read" in line and "30s" in line and "5s ahead" in line
+    assert "ONE batched read" in line and "30s" in line and "2s ahead" in line
     assert "No other strategy's lot is read" in line and "NOT a measured edge" in line
     from tbot.data.webull_chain import SNAPSHOT_REQUESTS_PER_60S
     assert f"({SNAPSHOT_REQUESTS_PER_60S} a minute since R4)" in line and "60-per-60s" not in line
@@ -236,3 +236,48 @@ def test_a_chain_builder_that_hid_its_request_window_left_the_read_unwired(tmp_p
                                 ExitRules(), read_only=False)
     assert reader is not None, "the real chain builder no longer carries the window the read counts on"
     assert reader._limiter is builder._snapshot_limiter
+
+
+def _entry() -> str:
+    text = " ".join((Path(__file__).resolve().parents[1] / "CLAUDE.md").read_text().split())
+    start = text.index("*Held-contract read at the exit stage, 2026-11-17 (HELD-WATCH-ACT)")
+    end = text.find(" - **", start + 1)
+    return text[start:] if end == -1 else text[start:end]
+
+
+def test_the_entry_quoted_the_plan_file_s_row_and_not_the_chat_row_he_answered():
+    """The operator answered a chat table (rows L1 to L10), not the plan file. The entry must quote
+    the chat row, say the "Change B ... (D3)" wording is the plan file's, say his answer is one
+    answer to a whole table read as yes to L2, and not say he asked for `act` by name."""
+    entry = _entry()
+    for words in (
+        'The chat message he answered (17 Nov 2026, 22:49 ET) listed rows L1 to L10',
+        'said "To move a row into a build, say yes to it."',
+        "`| L2 | Stop and target act on the watcher's prices | The next night after R4, with your "
+        "yes (my advice: yes) |`",
+        '(The wording "Change B: ... (D3)" is the plan file\'s.)',
+        'His answer, at 22:51 ET (22:50:57), was: "yes to all".',
+        "that is one answer to a whole table, and it is read as yes to L2.",
+        'his later "try getting this done by mng" (22:57 ET) is read as asking for that.',
+        "That is a reading, not his words about L2.",
+        "The quotations were checked against the session transcript on 18 Nov 2026.",
+        "`act` is the shipped paper default (a reading of his yes to L2); the research brief advised "
+        "one session in shadow first, which is not followed; set `held_read_mode` to `shadow` for "
+        "one session of logging first.",
+    ):
+        assert words in entry, f"the entry no longer says: {words!r}"
+    assert entry.count("Change B") == 1, "the plan file's wording is quoted as if it were his row"
+    assert "asked for this behaviour by name" not in entry
+    assert "the operator's choice" not in entry
+    root = Path(__file__).resolve().parents[1]
+    for rel in ("src/tbot/config.py", "docs/held-watch.md"):
+        text = " ".join((root / rel).read_text().split())
+        assert 'to the row "Change B' not in text, f"{rel} quotes the plan file's row as his"
+        assert "L2" in text and "yes to all" in text, rel
+
+
+def test_the_entry_said_the_event_flatten_and_the_max_hold_sell_off_a_read_too():
+    entry = _entry()
+    assert "EVENT_FLATTEN" in entry and "MAX_HOLD" in entry and "fresh_printed_bid" in entry
+    assert "about one request a minute" in entry and "BLOCKING call of up to 5 s" in entry
+    assert "76 to 97%" in entry

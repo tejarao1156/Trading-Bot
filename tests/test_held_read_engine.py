@@ -518,3 +518,100 @@ def test_a_quote_the_venue_stamped_a_minute_ago_was_sold_on():
     result = eng.tick(OPEN)
     assert api.calls == [[OCC]] and not sold(broker) and pf.positions[OCC].is_open
     assert any("61s" in e for e in result.errors), result.errors
+
+
+# ===================================== one lot's trouble must stay that lot's (review F2, F3)
+OCC2 = "TSLA261030C00410000"
+
+
+class SlowBroker(SpyBroker):
+    """The simulator; every order it is handed takes 8 s of the host's clock to come back."""
+
+    def __init__(self, hostclock, *a, **kw) -> None:
+        super().__init__(*a, **kw)
+        self.hostclock = hostclock
+
+    def submit(self, intent, key):
+        result = super().submit(intent, key)
+        self.hostclock.advance(8.0)
+        return result
+
+
+def _two_lot_engine(*, snapshot, marks, long_term_occs=(), reads=None, mode="act", clock=None,
+                    broker=None, held_quotes=None):
+    pf = Portfolio(starting_cash=5000.0)
+    opened = OPEN - dt.timedelta(days=5)
+    ltlog = LongTermLog(path=None)
+    for occ in (OCC, OCC2):
+        bought(pf, occ, PAID, opened)
+    for occ in long_term_occs:
+        ltlog.note_entry(opened.date(), occ=occ, filled_at=opened, side="call", qty=1)
+    broker = broker or SpyBroker(clock=OPEN)
+    eng = Engine(
+        ladder=ladder_at(OPEN), portfolio=pf, broker=broker,
+        config={**CFG, "held_read_mode": mode}, fetch_news=lambda _now: [],
+        fetch_chain=lambda _now: snapshot, propose=lambda *_: [], exit_rules=ExitRules(),
+        dry_run=False, marks=lambda: dict(marks),
+        held_quotes=held_quotes or (lambda missing: {}), held_reads=reads,
+        host_clock=clock or Clock(),
+        long_term_lot=((lambda pos: ltlog.lot_side(pos) is not None) if long_term_occs else None))
+    return eng, pf, broker
+
+
+def test_one_lot_s_malformed_quote_took_the_whole_exit_stage_down():
+    """The age of each lot's quote is worked out once, at the top of the exit stage (so the held read
+    and the loop read one number). It used to be worked out inside the per-position ``try``, so a
+    malformed quote skipped ONE lot; moved up, a naive stamp on lot 1 raised out of the whole stage
+    and lot 2's stop never sold -- with the read OFF, not only on. Lot 1 is skipped and said so; lot
+    2, whose bid is -67%, sells."""
+    naive = dt.datetime(2026, 9, 3, 10, 59, 50)                       # no zone: not a datetime
+    q1 = dataclasses.replace(chain_quote(OCC, bid=7.0, ask=7.2, last=7.1), quoted_at=naive)
+    q2 = dataclasses.replace(chain_quote(OCC2, strike=410.0, bid=3.0, ask=3.2, last=3.1),
+                             quoted_at=OPEN - dt.timedelta(seconds=2))
+    for mode in ("off", "act"):
+        eng, _pf, broker = _two_lot_engine(snapshot=snapshot_of(q1, q2),
+                                           marks={OCC: 7.1, OCC2: 3.1}, mode=mode)
+        result = eng.tick(OPEN)
+        sold = [i.legs[0].quote.occ_symbol for i, _k in broker.submitted]
+        assert not any(e.startswith("exits:") for e in result.errors), (mode, result.errors)
+        assert sold == [OCC2], (
+            f"mode {mode}: one lot's malformed quote took the whole exit stage down; lot 2's stop "
+            f"did not sell: {sold}")
+        assert any(OCC in line and "exit check raised" in line for line in result.exits), (
+            mode, result.exits)
+
+
+def test_a_read_that_broke_while_choosing_took_the_exit_stage_down():
+    """The read is a network call and new code. It raising anywhere, here in the code that sorts its
+    answer, must leave every lot priced as it was and say so: lot 2 (a shared-ladder lot at -67%)
+    still sells."""
+    q2 = dataclasses.replace(chain_quote(OCC2, strike=410.0, bid=3.0, ask=3.2, last=3.1),
+                             quoted_at=OPEN - dt.timedelta(seconds=2))
+    reads = Reads(HeldReadResult(reads=None, requests=1))             # `.get` on None: raises
+    eng, _pf, broker = _two_lot_engine(
+        snapshot=snapshot_of(q2), marks={OCC: 8.75, OCC2: 3.1}, long_term_occs=(OCC,), reads=reads)
+    result = eng.tick(OPEN)
+    sold = [i.legs[0].quote.occ_symbol for i, _k in broker.submitted]
+    assert reads.calls == [[OCC]], "the read was not sent, so this proved nothing"
+    assert not any(e.startswith("exits:") for e in result.errors), result.errors
+    assert sold == [OCC2], f"the read's failure took lot 2's stop down with it: {sold}"
+    assert any("HELD READ FAILED" in e for e in result.errors), result.errors
+
+
+def test_a_second_lot_was_sold_on_a_read_that_aged_while_the_first_lots_order_was_out():
+    """The age at the decision protects every lot, not only the first. Lot 1's read is 2 s old and
+    lot 2's 25 s old on arrival; lot 1's order takes 8 s to come back, so lot 2's quote is 33 s old
+    when ITS decision is made, past the exits' 30 s. (Review F3: the loop's own per-lot age was the
+    only thing that stopped lot 2 selling, and no test pinned it.)"""
+    clock = Clock()
+    reads = Reads(HeldReadResult(
+        reads={OCC: held_read(bid=7.00, ask=7.20, stamp_age_s=2.0, occ=OCC),
+               OCC2: held_read(bid=7.00, ask=7.20, stamp_age_s=25.0, occ=OCC2)},
+        requests=1, latency_ms=100.0))
+    eng, _pf, broker = _two_lot_engine(
+        snapshot=snapshot_of(chain_quote("TSLA261030C00500000", strike=500.0)),
+        marks={OCC: 8.75, OCC2: 8.75}, long_term_occs=(OCC, OCC2), reads=reads, clock=clock,
+        broker=SlowBroker(clock, clock=OPEN))
+    eng.tick(OPEN)
+    sold = [i.legs[0].quote.occ_symbol for i, _k in broker.submitted]
+    assert sold == [OCC], f"the second lot was sold off a quote that was 33 s old: {sold}"

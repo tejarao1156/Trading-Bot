@@ -4407,23 +4407,49 @@ class Engine:
         # tree (it is what left R9 unable to ever read a real measurement); and no quote at all this
         # cycle -- the position dropped out of every layer -- is unknown too, never assumed fresh off
         # the book it is not in.
+        #
+        # **Per lot, as it always was.** This used to run inside the per-position `try` below, so a
+        # malformed quote (a naive stamp, say) skipped that ONE lot's exit check and every other lot
+        # went on. Moved up here it must keep that isolation (the adversarial review of 18 Nov 2026,
+        # F2: one bad quote took the exit stage down, mode `off` included). So the age is computed
+        # per lot in its own `try`; a lot whose age cannot be computed is "unknown" (`None`: no
+        # fresh read, no sale off it), is logged, and its exception is kept in `age_errors` and
+        # re-raised at the original spot in the loop -- inside the per-position `try` -- so it is
+        # skipped exactly as it was, and its line says why.
         quote_ages: dict[str, float | None] = {}
+        age_errors: dict[str, Exception] = {}
         for held_lot in self.portfolio.open_positions:
             held_occ = held_lot.occ_symbol
-            held_quote = by_symbol.get(held_occ)
-            if held_occ in age_by_symbol:
-                _quote_age = age_by_symbol[held_occ]
-                quote_ages[held_occ] = None if math.isinf(_quote_age) else _quote_age
-            elif snapshot is not None and held_quote is not None:
-                # A SELL never acts on an age inferred from neighbours: an
-                # unstamped row keeps the whole book's oldest stamp
-                # (DATA-AGE-BAND), the band reading is for entries only.
-                quote_ages[held_occ] = snapshot.quote_age_for(
-                    held_quote, unstamped_scope="whole_book")
-            else:
+            try:
+                held_quote = by_symbol.get(held_occ)
+                if held_occ in age_by_symbol:
+                    _quote_age = age_by_symbol[held_occ]
+                    quote_ages[held_occ] = None if math.isinf(_quote_age) else _quote_age
+                elif snapshot is not None and held_quote is not None:
+                    # A SELL never acts on an age inferred from neighbours: an
+                    # unstamped row keeps the whole book's oldest stamp
+                    # (DATA-AGE-BAND), the band reading is for entries only.
+                    quote_ages[held_occ] = snapshot.quote_age_for(
+                        held_quote, unstamped_scope="whole_book")
+                else:
+                    quote_ages[held_occ] = None
+            except Exception as exc:
+                log.exception("the age of the quote held for %s could not be computed; this lot's "
+                              "exit check is skipped this cycle, every other lot goes on", held_occ)
                 quote_ages[held_occ] = None
-        held_picks = self._held_read_picks(now, by_symbol, quote_ages, age_by_symbol,
-                                           book_by_symbol, from_memory)
+                age_errors[held_occ] = exc
+        # The read is a network call and new code: it must never take the stage down either. On
+        # any failure there is no pick, the cycle says so, and every lot is priced as it was.
+        try:
+            held_picks = self._held_read_picks(now, by_symbol, quote_ages, age_by_symbol,
+                                               book_by_symbol, from_memory)
+        except Exception as exc:
+            log.exception("held read: picking the lots to read raised; every lot is priced off "
+                          "what it had this cycle")
+            self._exit_stage_findings.append(
+                f"HELD READ FAILED: choosing and reading the held lots raised "
+                f"{type(exc).__name__}; no lot was priced off a read this cycle.")
+            held_picks = {}
         exit_marks = marks
         if held_picks:
             exit_marks = {**marks, **{occ: pick.mark for occ, pick in held_picks.items()}}
@@ -4587,6 +4613,11 @@ class Engine:
                     # is "no age", which every exit rule reads as stale: no sale.
                     quote_age_s = held_read_age_s(held_pick, self._wall_now())
                 else:
+                    if pos.occ_symbol in age_errors:
+                        # The age of this lot's quote could not be computed above: the exit check
+                        # for THIS lot raises here, as it did when the age was computed here, and
+                        # the per-position handler below skips it and says why.
+                        raise age_errors[pos.occ_symbol]
                     quote_age_s = quote_ages.get(pos.occ_symbol)
                 # RECORD ONLY: this cycle's bid/ask/mark for this lot, off the exact
                 # `quote`/`mark` the exit decision below is about to use -- there was no
@@ -7147,13 +7178,18 @@ class Engine:
                  len(picks), "" if result.skipped is None else f"; skipped: {result.skipped}")
         if mode != "act":
             return {}
+        # Worked out first, applied after: nothing below can raise, so the four dicts are never
+        # left changed for some lots and not others.
+        labels: dict[str, str] = {}
+        for occ, read in picks.items():
+            age = held_read_age_s(read, wall_now)
+            labels[occ] = (f"webull held read {age:.0f}s measured"
+                           if age is not None else "webull held read")
         for occ, read in picks.items():
             by_symbol[occ] = read.quote
             age_by_symbol.pop(occ, None)
             from_memory.discard(occ)
-            age = held_read_age_s(read, wall_now)
-            book_by_symbol[occ] = (f"webull held read {age:.0f}s measured"
-                                   if age is not None else "webull held read")
+            book_by_symbol[occ] = labels[occ]
         return picks
 
     @staticmethod
