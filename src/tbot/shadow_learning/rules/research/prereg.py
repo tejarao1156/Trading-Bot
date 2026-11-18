@@ -195,7 +195,9 @@ def purchase_order() -> list[dict[str, str]]:
                               "close, the operator's choice before row 2"),
          "counted_cost": "about $7.80-10.50",
          "rule": (f"bought only when a candidate has its first S6 look with p at or below 0.05/{cap} "
-                  f"or t at least {gates.SECOND_LOOK_T}; a rule with no list C does not trigger it")},
+                  f"or t at least {gates.SECOND_LOOK_T}; a rule with no list C does not trigger it; "
+                  "list C is bought a block at a time: a purchase that names any session of a "
+                  "block names all 10")},
         {"row": "3", "what": "lists A and B", "counted_cost": "about $20",
          "rule": ("only if the counted price is $0.12 a session or less (80 or more a list); not at "
                   "the full price, where a list holds 26 sessions, under the 30 floor")},
