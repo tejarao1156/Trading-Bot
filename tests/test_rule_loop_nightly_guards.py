@@ -249,6 +249,116 @@ def test_a_readable_settings_cache_with_no_switch_row_stopped_the_nightly(tmp_pa
     assert n.read_switch(values).on is True and notes == []
 
 
+# ------------------------------------------------- real-money credentials (F1, G12 review)
+_SECRET = "never-print-this-value"
+
+
+@pytest.mark.parametrize("cache_text,env,venue", [
+    (None, {"TBOT_RULE_LOOP_ENABLED": "true", "HOOD_USERNAME": _SECRET}, "robinhood"),
+    ("{}", {"IBKR_ACCOUNT": _SECRET}, "ibkr"),
+    ('{"rule_loop_enabled": true}', {"ROBINHOOD_PASSWORD": _SECRET}, "robinhood"),
+    ("{}", {"TBOT_RULE_LOOP_ENABLED": "true", "TBOT_PROFILE": "paper",
+            "IB_GATEWAY_PORT": _SECRET}, "ibkr"),
+])
+def test_a_real_money_credential_left_the_nightly_switch_on(tmp_path, cache_text, env, venue):
+    """The bot runs as prod, and prod runs the loop OFF, when credentials for a real-money venue
+    are in its environment (``config.active_profile``). The nightly passed only the ``TBOT_*``
+    names to the resolver (``frozen.tbot_environment``), so ``enforce_profile`` never saw them and
+    the nightly read ON on a host the bot would call prod. The note names the venue, never the
+    value."""
+    cache = tmp_path / "config_cache.json"
+    if cache_text is not None:
+        cache.write_text(cache_text)
+    values, notes = n._resolved_values(_cfg(tmp_path, cache, env=env))
+    assert n.read_switch(values).on is False
+    assert values["profile"] == "prod"
+    text = " | ".join(notes)
+    assert venue in text and "present in the environment" in text and "OFF" in text
+    assert "only the names were looked at" in text
+    assert _SECRET not in text
+
+
+def test_a_real_money_credential_was_not_seen_by_the_nightly_run(tmp_path):
+    """The same, through ``run_nightly``: it says OFF, writes nothing and exits 0, and the line
+    carries no secret."""
+    cache = tmp_path / "config_cache.json"
+    cache.write_text("{}")
+    result = n.run_nightly(_cfg(tmp_path, cache, env={"HOOD_USERNAME": _SECRET}),
+                           now=et("2026-11-17", "18:00"), swap_free_mb=lambda: 8192.0)
+    text = "\n".join(result.lines)
+    assert result.exit_code == 0 and result.sessions == []
+    assert any(line.startswith("OFF:") for line in result.lines), result.lines
+    assert "robinhood" in text and _SECRET not in text
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["config_cache.json"]
+
+
+def test_an_empty_credential_name_switched_the_nightly_off(tmp_path):
+    """Over-correction guard: an unset variable arrives from a ``.env`` file as an empty string
+    and is absence (``config.real_money_venues``). It must not switch the nightly off."""
+    cache = tmp_path / "config_cache.json"
+    cache.write_text("{}")
+    values, notes = n._resolved_values(_cfg(tmp_path, cache, env={"HOOD_USERNAME": ""}))
+    assert n.read_switch(values).on is True and notes == []
+
+
+# -------------------------------------------- a refused rollback row (F8, G12 review)
+@pytest.mark.parametrize("row", ["false", "off", 0, None, "true", 1])
+def test_a_rollback_row_written_as_text_was_refused_and_the_switch_read_on(tmp_path, row):
+    """``rule_loop_enabled`` takes a real boolean. A row of the text ``"false"`` is refused by
+    ``validate_overlay``, the bot then runs its default (ON), and the nightly followed it: a
+    rollback row the operator wrote did not stop the nightly. A rollback row must always win: when
+    the refused rows name the switch, it reads OFF, with a note that says which row and why."""
+    cache = tmp_path / "config_cache.json"
+    cache.write_text(json.dumps({"rule_loop_enabled": row}))
+    values, notes = n._resolved_values(_cfg(tmp_path, cache))
+    assert n.read_switch(values).on is False
+    text = " | ".join(notes)
+    assert "rule_loop_enabled" in text and "refused" in text and "stays off" in text
+    assert "expected a boolean" in text
+
+
+def test_a_refused_rollback_row_lost_to_an_environment_line(tmp_path):
+    """The operator's environment line outranks a row the bot can read. A row it REFUSED is not
+    one it can read: the nightly cannot tell what the operator meant, so it stays off."""
+    cache = tmp_path / "config_cache.json"
+    cache.write_text('{"rule_loop_enabled": "false"}')
+    values, notes = n._resolved_values(_cfg(tmp_path, cache,
+                                            env={"TBOT_RULE_LOOP_ENABLED": "true"}))
+    assert n.read_switch(values).on is False
+    assert any("refused" in x for x in notes)
+
+
+def test_a_row_for_another_key_switched_the_nightly_off(tmp_path):
+    """Over-correction guard: a refused row for a key that is not the switch changes nothing
+    here. The bot's own boot reports it; this reading stays ON by the default."""
+    cache = tmp_path / "config_cache.json"
+    cache.write_text('{"max_dte": "ninety", "rule_promotion_gate_enabled": "yes"}')
+    values, notes = n._resolved_values(_cfg(tmp_path, cache))
+    assert n.read_switch(values).on is True and notes == []
+
+
+# ---------------------------------------------- a bad environment value (F9, G12 review)
+@pytest.mark.parametrize("env", [
+    {"TBOT_RULE_LOOP_ENABLED": "garbage"},
+    {"TBOT_CAPITAL": "abc"},
+    {"TBOT_RULE_LOOP_ENABLED": 1},
+])
+def test_a_bad_environment_value_crashed_the_nightly(tmp_path, env):
+    """A ``TBOT_*`` value the bot cannot parse raised ``ConfigError`` (or ``FrozenConfigError`` for
+    a value that is not text) out of ``run_nightly``. The run now says OFF and why, writes nothing
+    and exits 0: the bot's own boot is where that value is repaired."""
+    cache = tmp_path / "config_cache.json"
+    cache.write_text("{}")
+    result = n.run_nightly(_cfg(tmp_path, cache, env=env), now=et("2026-11-17", "18:00"),
+                           swap_free_mb=lambda: 8192.0)
+    text = "\n".join(result.lines)
+    assert result.exit_code == 0 and result.sessions == []
+    assert any(line.startswith("OFF:") for line in result.lines), result.lines
+    assert "configuration could not be resolved" in text and "TBOT_" in text
+    assert "Nothing was replayed and nothing was written" in text
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["config_cache.json"]
+
+
 # ---------------------------------------------------------------- the session to replay
 # A session D is FINAL only when BOTH hold: (1) it is 06:15 Eastern or later on the next TRADING day
 # after D (the exchange calendar), and (2) the bot has restarted since D's cutoff (its lock file is

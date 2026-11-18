@@ -17,7 +17,14 @@ import pytest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "src" / "tbot" / "shadow_learning" / "rules" / "research"
 NIGHTLY_MODULES = ("nightly.py", "stage_engine.py", "report.py", "loop_db.py", "gates.py",
-                   "exit_record.py")
+                   "exit_record.py", "macd_cross_record.py")
+
+COVERED_BY_THE_PACKAGE_TEST = ("inputs.py", "replay.py", "runner.py")
+"""Modules the nightly imports that are not in the list above. Their names are not in the static
+checks here, and each is covered by ``test_rules_package_cannot_reach_the_live_desk.py``, which
+imports every module of the package in a fresh interpreter and fails when a forbidden module
+loads. A module the nightly imports must be in one list or the other
+(``test_a_module_the_nightly_imports_was_left_out_of_both_boundary_lists``)."""
 
 NETWORK = {"socket", "ssl", "http", "urllib", "urllib3", "requests", "httpx", "aiohttp",
            "websocket", "websockets", "ftplib", "smtplib", "telnetlib", "xmlrpc"}
@@ -36,6 +43,28 @@ def _imports(path: pathlib.Path) -> list[str]:
             out.append(node.module)
             out.extend(f"{node.module}.{a.name}" for a in node.names)
     return out
+
+
+def test_a_module_the_nightly_imports_was_left_out_of_both_boundary_lists():
+    """G12 review F5: the nightly came to import ``macd_cross_record.py`` and the static checks
+    below never named it. Every module of this package that a listed module imports is in
+    ``NIGHTLY_MODULES`` (read for network libraries, the desk and processes) or in
+    ``COVERED_BY_THE_PACKAGE_TEST`` (loaded in a fresh interpreter by another test)."""
+    own = "tbot.shadow_learning.rules.research."
+    named = set(NIGHTLY_MODULES) | set(COVERED_BY_THE_PACKAGE_TEST)
+    missing: dict[str, list[str]] = {}
+    for name in NIGHTLY_MODULES:
+        for imported in _imports(PACKAGE / name):
+            if not imported.startswith(own):
+                continue
+            module = imported[len(own):].split(".")[0] + ".py"
+            if (PACKAGE / module).exists() and module not in named:
+                missing.setdefault(module, []).append(name)
+    assert missing == {}, (
+        f"modules the nightly imports that no boundary list names: {missing}")
+    assert set(NIGHTLY_MODULES).isdisjoint(COVERED_BY_THE_PACKAGE_TEST)
+    for module in COVERED_BY_THE_PACKAGE_TEST:
+        assert (PACKAGE / module).exists(), f"{module} is listed and is not in the package"
 
 
 @pytest.mark.parametrize("name", NIGHTLY_MODULES)

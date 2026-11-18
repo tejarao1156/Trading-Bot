@@ -31,7 +31,11 @@ missing key means OFF, and the output says so: a switch that is not there is nev
 settings cache that is missing or unreadable also means OFF (the operator's rollback row lives
 there, and a rollback row must always win): the run says "the nightly stays off until it can read
 the operator's settings", writes nothing and exits 0. An explicit ``TBOT_RULE_LOOP_ENABLED`` in the
-environment still works either way.
+environment still works either way. Three more cases read OFF, each with a stated reason: credentials
+for a real-money venue in the environment (the bot would run as prod, and prod runs the loop OFF;
+only the names are looked at), a settings row for the switch that the bot's own checks refuse (a
+text ``"false"``: the bot then runs its default, but a rollback row must always win), and an
+environment value the bot cannot parse (the run says so and exits 0 instead of raising).
 
 **What it reads and writes.** It reads the recorded book and bars (read only), the rule registry,
 and the live ledger ONLY through a backup copy (``research_daily.snapshot_ledger``) kept under its
@@ -73,7 +77,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from tbot.config import env_set_keys
+from tbot.config import (
+    PROD,
+    RULE_LOOP_PINNED,
+    ConfigError,
+    env_set_keys,
+    load_config,
+    real_money_venues,
+)
 from tbot.market_calendar import ET, is_trading_day, session_for
 from tbot.ops.instance_lock import lock_dir_for, lock_path_for
 from tbot.research import research_daily
@@ -234,17 +245,41 @@ def read_switch(values: Mapping[str, Any]) -> SwitchReading:
     return SwitchReading(False, f"rule_loop_enabled is {value!r}: the nightly is OFF")
 
 
+SWITCH_KEY = "rule_loop_enabled"
+
+
+def _names_key(complaint: str, key: str) -> bool:
+    """Whether a ``validate_overlay`` complaint is about ``key``: every complaint opens with the
+    key (or, for a refused ordering, the comma-separated keys) and a colon."""
+    return key in complaint.partition(":")[0].split(", ")
+
+
 def _resolved_values(cfg: NightlyConfig) -> tuple[Mapping[str, Any], list[str]]:
     """The configuration as the bot resolves it, without Postgres (the cached rows stand in).
 
     **A rollback row must always win.** ``rule_loop_enabled`` is ON by default on a paper profile,
     and the operator turns it off with a settings row, which only the settings cache carries. With
-    no readable cache (missing, unreadable, empty or not an object) that row cannot be seen, so the
-    switch is forced OFF and the note says why; reading it as the default would run the nightly
-    over a rollback. The environment line ``TBOT_RULE_LOOP_ENABLED`` is the operator's own word on
-    the command line and still works in both directions: an explicit true may turn the nightly on
-    with no cache, an explicit false turns it off. An empty value is no instruction
-    (``config.env_set_keys``). The profile pin still applies to whatever the environment says."""
+    no readable cache (missing, unreadable, an empty file or not an object) that row cannot be
+    seen, so the switch is forced OFF and the note says why; reading it as the default would run
+    the nightly over a rollback. (A readable cache of ``{}`` is a cache with no switch row: the
+    bot never writes one, but it holds no rollback, so the default applies.) A row for the switch
+    that the bot's own checks REFUSE (the text ``"false"``, which ``validate_overlay`` will not
+    take for a boolean) leaves the bot on its default, ON; the nightly cannot tell what the row
+    meant, so it forces OFF and says which row was refused and why, whatever the environment says.
+    The environment line ``TBOT_RULE_LOOP_ENABLED`` is the operator's own word on the command line
+    and still works in both directions for a row the bot can read, or no cache: an explicit true
+    may turn the nightly on with no cache, an explicit false turns it off. An empty value is no
+    instruction (``config.env_set_keys``).
+
+    **The profile pin applies to what the environment says, and to what it holds.** Credentials
+    for a real-money venue make the bot run as prod, and prod runs the loop OFF
+    (``config.RULE_LOOP_PINNED``). ``frozen.tbot_environment`` keeps only ``TBOT_*`` names, so
+    the resolver never sees such a credential; the venues are read here from the whole
+    environment (``config.real_money_venues``: the names only, never a value) and the pin is
+    applied after the resolution, over everything else.
+
+    Raises ``config.ConfigError`` for an environment value the bot cannot parse and
+    ``frozen.FrozenConfigError`` for one that is not text; :func:`run_nightly` reads both as OFF."""
     if cfg.switch_values is not None:
         return cfg.switch_values, []
     notes: list[str] = []
@@ -267,6 +302,18 @@ def _resolved_values(cfg: NightlyConfig) -> tuple[Mapping[str, Any], list[str]]:
             merged = {**merged, "rule_loop_enabled": False}
             notes.append(f"{base}; the nightly stays off until it can read the operator's "
                          "settings")
+    for complaint in resolved.rows_refused:
+        if _names_key(complaint, SWITCH_KEY):
+            merged = {**merged, SWITCH_KEY: False}
+            notes.append(f"a settings row for {SWITCH_KEY} was refused ({complaint}): the bot "
+                         "runs its default, but a rollback row must always win, so the nightly "
+                         "stays off until the row is fixed")
+    venues = real_money_venues(cfg.env)
+    if venues:
+        merged = {**merged, "profile": PROD, **RULE_LOOP_PINNED}
+        notes.append(f"credentials for {', '.join(venues)} are present in the environment (only "
+                     "the names were looked at): the bot would run as prod, and prod runs the "
+                     "loop OFF, so the nightly is OFF")
     return merged, notes
 
 
@@ -529,7 +576,12 @@ def run_nightly(cfg: NightlyConfig, *, now: dt.datetime,
         result.say(f"REFUSED: {why}")
         result.exit_code = EXIT_REFUSED
         return result
-    values, cfg_notes = _resolved_values(cfg)
+    try:
+        values, cfg_notes = _resolved_values(cfg)
+    except (ConfigError, fz.FrozenConfigError) as exc:
+        result.say(f"OFF: the configuration could not be resolved ({exc}); the nightly stays off "
+                   "until it can be. Nothing was replayed and nothing was written.")
+        return result
     for note in cfg_notes:
         result.say(f"note: {note}")
     switch = read_switch(values)
@@ -581,7 +633,7 @@ def _run_locked(cfg: NightlyConfig, *, now: dt.datetime, clock: Callable[[], dt.
     try:
         registry = load_registry(cfg.rules_root)
         _reconcile_retirements(conn, cfg, now, result)
-        spend, spend_notes = _spend(cfg, values)
+        spend, spend_notes = _spend(cfg)
         sessions, plan_notes = _pending_sessions(conn, cfg, registry, now)
         waiting = [n for n in plan_notes if n.startswith("waiting:")]
         result.lines.extend(f"WAITING: {n[len('waiting: '):]}" if n.startswith("waiting:")
@@ -663,8 +715,28 @@ def _reconcile_retirements(conn, cfg: NightlyConfig, now: dt.datetime,
             result.say(f"note: {exc}")
 
 
-def _spend(cfg: NightlyConfig, values: Mapping[str, Any]) -> tuple[dict[str, Any] | None,
-                                                                    list[str]]:
+def _databento_budget_usd(cfg: NightlyConfig) -> float | None:
+    """The Databento spend ceiling as THIS computer reads it, for the report's spend line.
+
+    ``databento_budget_usd`` is a host-only key (``config_table.HOST_ONLY``): its reader,
+    ``data/databento_cli.py``, takes ``load_config()`` on the host's own environment and never a
+    settings row, and the settings table refuses a row for it. It is read here the same way, by
+    ``load_config`` on the environment the nightly was given (the ``TBOT_*`` names only), and NOT
+    from the resolved ``values``: those are the settings chain, where a row would have been
+    overlaid had the table not refused it, and a read from them is a read a row could silently
+    change (``tests/test_a_settings_row_the_reader_cannot_use_was_accepted.py`` pins this form).
+    ``None`` when the environment cannot be parsed or holds no number: the report then shows no
+    guard, as it always did for a missing one."""
+    try:
+        budget = load_config(dict(fz.tbot_environment(cfg.env)))["databento_budget_usd"]
+    except (ConfigError, fz.FrozenConfigError, KeyError):
+        return None
+    if isinstance(budget, bool) or not isinstance(budget, (int, float)):
+        return None
+    return float(budget)
+
+
+def _spend(cfg: NightlyConfig) -> tuple[dict[str, Any] | None, list[str]]:
     """Counted bought-data dollars from a backup COPY of the live ledger, replaced each night."""
     if cfg.ledger_path is None:
         return None, ["the ledger was not named: spend is not shown"]
@@ -685,9 +757,8 @@ def _spend(cfg: NightlyConfig, values: Mapping[str, Any]) -> tuple[dict[str, Any
         return None, [f"the ledger copy has no spend table ({exc}): spend is not shown"]
     finally:
         conn.close()
-    guard = values.get("databento_budget_usd")
     return ({"counted_dollars": round(float(row[0]), 4),
-             "guard_dollars": float(guard) if isinstance(guard, (int, float)) else None}, [])
+             "guard_dollars": _databento_budget_usd(cfg)}, [])
 
 
 def _pending_sessions(conn, cfg: NightlyConfig, registry: Sequence[Registered],
@@ -771,7 +842,7 @@ def _macd_cross_summary(conn, day: dt.date) -> dict[str, Any]:
         records.append(doc.get("macd_cross") if isinstance(doc, dict) else None)
     try:
         return macd_cross_record.summarise(records)
-    except ValueError as exc:
+    except (ValueError, TypeError, AttributeError) as exc:    # a row a hand damaged
         return {"label": macd_cross_record.LABEL, "status": "insufficient", "windows": 0,
                 "horizon_minutes": macd_cross_record.HORIZON_MINUTES, "hit_rate": None,
                 "reads": f"insufficient: the session records could not be summed ({exc})",

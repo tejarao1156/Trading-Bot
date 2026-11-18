@@ -819,6 +819,37 @@ def test_a_failed_macd_cross_record_stopped_the_nightly(tmp_path, monkeypatch):
     assert any("macd_cross" in line for line in result.lines)
 
 
+_RIGHT = {"session": "2026-11-16", "horizon_minutes": 60, "bars_read": 390, "error": None,
+          "note": None, "crosses": [], "base": {"up": 3, "down": 2, "tie": 0}}
+
+
+@pytest.mark.parametrize("damaged", [
+    [1, 2],                                                    # the record is a list
+    {**_RIGHT, "crosses": [5]},                                # a cross that is not an object
+    {**_RIGHT, "crosses": ["hit"]},
+    {**_RIGHT, "base": {"up": None, "down": 2}},               # a count that is not a number
+    {**_RIGHT, "base": {"up": [1], "down": 2}},
+])
+def test_a_damaged_macd_cross_row_raised_into_the_report(tmp_path, damaged):
+    """Only this code writes the rows, but a row a hand damaged (a cross that is not an object, a
+    count that is not a number) raised ``AttributeError`` or ``TypeError`` out of
+    ``_write_report``, and the nightly stopped after its transaction had been committed. The
+    summary now reads such a row as a stated gap, as it always did a ``ValueError``."""
+    from tbot.shadow_learning.rules.research import loop_db
+
+    conn = loop_db.open_db(tmp_path)
+    try:
+        with loop_db.transaction(conn):
+            loop_db.insert_rows(conn, "session", [{
+                "session_date": "2026-11-16", "tier": "t", "recorded": 1, "judged": 1,
+                "notes_json": json.dumps({"macd_cross": damaged})}])
+        got = n._macd_cross_summary(conn, dt.date(2026, 11, 16))
+    finally:
+        conn.close()
+    assert got["status"] == "insufficient" and got["windows"] == 0 and got["hit_rate"] is None
+    assert "could not be summed" in got["reads"] and got["error"]
+
+
 def test_the_macd_cross_record_of_a_later_session_was_in_an_earlier_report(tmp_path):
     """Each session's report sums the sessions up to it: a report written for day one is not a
     report of day three."""
