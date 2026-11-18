@@ -186,9 +186,9 @@ def build_report(conn, inputs: ReportInputs, *, now: dt.datetime) -> dict[str, A
         "notes": [
             *inputs.notes,
             "carry rule (T3.1): a degraded session adds nothing to the clock and drops no P&L; "
-            "its change is carried into the next judged session's net. The operator's dated "
-            "decision and the CLAUDE.md note for it (P25) are not recorded yet: the rule is "
-            "built and labelled, not claimed as decided",
+            "its change is carried into the next judged session's net. Decided 17 Nov 2026 "
+            "(D5, decision P28): keep as built, read from the operator's \"yes to all\"; the "
+            "dated entry is in CLAUDE.md section 5, and it does not claim the rule is right",
             "stale_marks counts lots valued with no fresh bid: their change that session is taken "
             "as zero, never an invented price, so the dollars that came from stale prices are "
             "not separable; modelled_net is the dollars from modelled closes (intrinsic value)",

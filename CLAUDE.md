@@ -833,7 +833,8 @@ request conflicts with one, say so before building.
   on its own through the dashboard. Apply of a `long_term` proposal now also needs an approved
   promotion in the nightly rule loop's database (the LEARNING-LOOP entry at the end of this
   section). With today's code no approved promotion can match an Apply key, so Apply refuses
-  every `long_term` proposal (decision P27, open). The 20-trade floor to propose and the
+  every `long_term` proposal (decision P27, decided 17 Nov 2026: keep as built). The 20-trade
+  floor to propose and the
   30-trade floor to promote stand unchanged. The text above is left as the record of what was
   built on 7 Nov 2026.
 - **Shadow auto-promotion -- the ONE mechanism that may write a live settings row with no
@@ -941,7 +942,8 @@ request conflicts with one, say so before building.
   count" still holds, and the pop-up is now gated. Its Apply refuses unless the nightly rule loop's
   database holds an approved promotion for that exact key and value (the LEARNING-LOOP entry at
   the end of this section); with today's code none can match, so it refuses every `long_term`
-  proposal (decision P27, open). This mechanism's own writes are unchanged: shadow strategies only,
+  proposal (decision P27, decided 17 Nov 2026: keep as built). This mechanism's own writes are
+  unchanged: shadow strategies only,
   5 independent trades, never `long_term`. The automatic switch and pause planned for `long_term`
   (plan task T5.6) are NOT built or authorised by this amendment; each needs its own dated entry
   when built.
@@ -1306,8 +1308,8 @@ request conflicts with one, say so before building.
 - **The nightly learning loop and the Apply gate (LEARNING-LOOP, 17 Nov 2026), paper account
   only.** Two switches: `rule_loop_enabled` (the nightly loop) and `rule_promotion_gate_enabled`
   (the Apply gate). The plan is `docs/LEARNING-LOOP-PLAN-2026-11-16.md`. Its decisions are P1 to
-  P28; P27 and P28 were raised on 17 Nov 2026 and are open. Its review findings are in its
-  section 11.
+  P28; P27 and P28 were raised on 17 Nov 2026 and decided the same night, at 22:51 ET (the
+  entry after this one). Its review findings are in its section 11.
 
   **The operator's words, copied from the plan's section 5 ("Recorded" paragraphs).** About
   00:24 ET on 17 Nov 2026, asked about the open decisions, he chose "Accept all recommended".
@@ -1317,8 +1319,9 @@ request conflicts with one, say so before building.
   start implementating one by one once all research done and before that make sure all are added
   to plan and ready. and ping every 1min into the plan and update the status". Two of the decisions
   he accepted matter here. P5 is the Apply gate. P10 is the nightly runner, which he still has
-  to install himself. He was not asked about the degraded-session carry rule on its own (see
-  below). The plan holds his 16 Nov request only as a summary, so it is not quoted here.
+  to install himself. He was not asked about the degraded-session carry rule on its own until the
+  list he answered at 22:51 ET on 17 Nov 2026 (the entry after this one). The plan holds his 16
+  Nov request only as a summary, so it is not quoted here.
 
   **What the loop is (T3.1 to T3.4).** Each evening after the close, `scripts/rule_loop.py
   nightly` replays every registered rule and control on that session's recorded book and bars.
@@ -1332,7 +1335,8 @@ request conflicts with one, say so before building.
   of kind S: an opinion, not a measurement of profit. Section 3 stands: no number a model emits
   is a measurement.
 
-  **The degraded-session carry rule (T3.1): built and labelled, NOT decided.** A degraded
+  **The degraded-session carry rule (T3.1): built and labelled, then decided on 17 Nov 2026:
+  keep as built (D5, decision P28).** A degraded
   session is never judged and adds nothing to a rule's clock. But no P&L is dropped. Open lots
   keep their last valid bid. The change across a degraded session is carried into the next judged
   session's net. A lot that closes in a degraded session is counted in the next judged session. A
@@ -1348,14 +1352,14 @@ request conflicts with one, say so before building.
   from the recorded spot of its expiry day, also labelled `modelled`. A stale bid is never used as
   a fill. The report shows the share of net that came from carried, modelled and stale prices.
   These rules are built and labelled in `tbot.shadow_learning.rules.research.replay` (on
-  base_tsla); the nightly runs them each evening. They are NOT decided. Review finding
-  R3b-S12 asks for a dated operator decision on the carry rule, with its own entry in this file
-  (open as decision P28). He was never asked about it on its own: his 00:24 ET answer ("Accept
-  all recommended") came before round 3 returned R3b-S12, and his 00:40 ET P25 answer was about
-  the trial run. Until he decides, this is not an exception to "Periods when the system was
-  degraded are excluded". The builders' reason for the rule is that a lot held across a degraded
-  session still gains or loses, and dropping that change would leave a hole in the record. That
-  reason is not his.
+  base_tsla); the nightly runs them each evening. Review finding R3b-S12 asked for a dated
+  operator decision on the carry rule, with its own entry in this file. That decision was made at
+  22:51 ET on 17 Nov 2026 and is the entry after this one: it is a reading of his "yes to all",
+  not his words about this rule. Before it, he had never been asked about the rule on its own: his
+  00:24 ET answer ("Accept all recommended") came before round 3 returned R3b-S12, and his 00:40
+  ET P25 answer was about the trial run. The builders' reason for the rule is that a lot held
+  across a degraded session still gains or loses, and dropping that change would leave a hole in
+  the record. That reason was the builders' own.
 
   **The Apply gate (T3.6).** The dashboard's Apply for a `long_term` proposal
   (`tbot.learning.long_term_proposal_resolution.resolve_proposal`) now refuses unless the loop's
@@ -1367,8 +1371,8 @@ request conflicts with one, say so before building.
   `long_term_max_dte` or `long_term_max_fires_per_day`
   (`tbot.shadow_learning.rules.vocabulary.PAPER_SETTING_KEYS`). No approved promotion can match an
   Apply, so Apply refuses every `long_term` proposal until one of the two lists changes, and each
-  list changes only by a reviewed code change. The operator was told on 17 Nov 2026 (decision
-  P27, open). A test fails if the two lists ever meet, so this text must then be read again
+  list changes only by a reviewed code change. The operator was asked on 17 Nov 2026 (D4,
+  decision P27), and his answer is read as keep as built (the entry after this one). A test fails if the two lists ever meet, so this text must then be read again
   (`tests/test_the_gate_was_said_to_open_once_a_rule_passed_while_no_rule_can_carry_an_apply_key.py`).
   A rule passes S6 and has a `paper_setting`: the loop writes one `promotion` row. Only the
   operator's own command, `scripts/rule_loop.py approve <rule_id> --words "..."`, sets
@@ -1438,6 +1442,62 @@ request conflicts with one, say so before building.
   `tests/test_config_sync_set_notice.py`; changed: `tests/test_long_term_proposal_resolution.py`
   (4 tests changed), `tests/test_long_term_council_proposal_endpoints.py` (3 tests changed, 2
   added).
+
+- **Learning-loop decisions D4 and D5, both "keep as built" (LEARNING-LOOP-D4-D5, 17 Nov 2026,
+  22:51 ET), paper account only.** The plan's decisions P27 (the Apply gate never opens for
+  `long_term` with today's code) and P28 (the degraded-session carry rule of T3.1) were raised on 17
+  Nov 2026 as open. The night's list of decisions called them D4 and D5. The words below are copied
+  from the account of that exchange relayed to the builder on 17 Nov 2026. His transcript was not
+  opened for this entry.
+  The list he answered had a row L1, "Batch B goes live (D19)", with the note `needs your "go
+  batch B" and answers to D4, D5`. D5 was put to him as: "Bad-data sessions in the learning loop
+  (in batch B). A session with bad data is not judged. The money result of a trade that was open in
+  it moves into the next good session. CLAUDE.md section 5 says degraded periods are excluded.
+  This design keeps the judgement out and keeps the money result. ... Keep as built?" (The dots
+  mark words the relay left out.) His answer, at 22:51 ET on 17 Nov 2026, was: "yes to all".
+
+  **A reading, said plainly.** "yes to all" is one answer to a whole list. He did not name D4 or
+  D5 and did not write "keep". It is read as the answer keep as built to D5, which was put as a
+  yes-or-no question, and the same way to D4. That is the builders' reading of his words, not his
+  words about either rule.
+
+  **What is decided.** D5 (P28): the carry rule stays as built, in
+  `tbot.shadow_learning.rules.research.replay`. A degraded session is not judged and adds nothing
+  to a rule's clock. The money result of a lot that was open in it moves into the next judged
+  session (the paragraph above lists every part of the rule). This is now a stated exception to
+  the letter of "Periods when the system was degraded are excluded" (above): the degraded session
+  stays out of the judgement and out of the clock, and what is kept is the money result of a lot
+  that was already open. The paragraph above said "NOT decided"; it now says decided. D4 (P27): the
+  Apply gate stays as built. Apply refuses every `long_term` proposal, because the key lists Apply
+  takes and a rule's `paper_setting` may hold do not meet. Neither list changes by this decision.
+  The text that said each decision waited for him is updated in this file, in
+  `tbot.learning.long_term_proposal_resolution`, in `tbot.config` (comments) and in the loop's
+  report note.
+
+  **Paper only, and enforced.** Nothing here changes a switch. `RULE_LOOP_PINNED` still holds a
+  prod profile, or any real-money venue's credentials, at `rule_loop_enabled` false. The carry
+  rule runs only in the nightly replay, which places no order. The gate only restricts.
+
+  **Not claimed.** That "yes to all" was a considered answer to D4 or D5 on its own: it was one
+  answer to a list, and this entry is a reading of it. That the carry rule is right, or that a
+  carried money result is evidence of anything: the report still shows the carried, modelled and
+  stale shares, and every result of the loop is an opinion of kind S. That the carry rule agrees
+  with the plain line in section 5: it is a stated exception. That any edge exists. That the
+  quotations match his transcript: they are copied from the relay.
+
+  **Rollback.** Nothing was built or changed by the decision, so nothing is rolled back. Removing
+  the carry rule needs a reviewed code change to `replay.py` and a new dated entry here. Opening
+  the Apply gate for `long_term` needs one of the two key lists changed by a reviewed code change
+  (`tests/test_the_gate_was_said_to_open_once_a_rule_passed_while_no_rule_can_carry_an_apply_key.py`
+  then fails and the text must be read again), or the row `rule_promotion_gate_enabled` set to
+  false, as in the LEARNING-LOOP entry above.
+
+  Files: this file; `src/tbot/shadow_learning/rules/research/nightly.py` and `report.py` (the
+  sentences that said the rule was not decided); `src/tbot/config.py` and
+  `src/tbot/learning/long_term_proposal_resolution.py` (the comments that said P27 was open).
+  Tests: `tests/test_learning_loop_claude_md_entry.py` and
+  `tests/test_the_gate_was_said_to_open_once_a_rule_passed_while_no_rule_can_carry_an_apply_key.py`
+  (changed to the new text), `tests/test_rule_loop_report.py`.
 
 ## 6. Failure and resilience
 
@@ -1523,7 +1583,8 @@ request conflicts with one, say so before building.
 
   **The gate (T3.6) on the first of them.** Apply now also refuses unless the nightly rule loop's
   database holds an approved promotion for that exact key and value. With today's code none can
-  match, so Apply refuses every `long_term` proposal (section 5, decision P27, open). Reject and
+  match, so Apply refuses every `long_term` proposal (section 5, decision P27, decided 17 Nov
+  2026: keep as built). Reject and
   Sell are unchanged. The mechanism, the switch `rule_promotion_gate_enabled`, the pin and the
   rollback are in section 5 (the LEARNING-LOOP entry). The gate only restricts: it adds a refusal
   and opens no new way to act. Turning it off puts Apply back to what it was on 14 Nov 2026.

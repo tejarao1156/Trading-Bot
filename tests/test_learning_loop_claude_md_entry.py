@@ -37,6 +37,7 @@ def _bullet(section: str, lead: str) -> str:
 SECTION_5 = _section("## 5. Learning integrity", "## 6. Failure and resilience")
 SECTION_7 = _section("## 7. Interface", "## 8. Honesty")
 LOOP = _flat(_bullet(SECTION_5, "- **The nightly learning loop and the Apply gate"))
+DECISIONS = _flat(_bullet(SECTION_5, "- **Learning-loop decisions D4 and D5"))
 DASHBOARD = _flat(_bullet(SECTION_7, "- **Apply, Reject and Sell, documented at last"))
 
 
@@ -85,7 +86,8 @@ def test_an_operator_quotation_was_a_paraphrase():
 
 def test_the_degraded_session_carry_rule_was_left_out_of_the_entry():
     carry = LOOP[LOOP.index("The degraded-session carry rule"):LOOP.index("The Apply gate (T3.6)")]
-    for needle in ("NOT decided", "R3b-S12", "no P&L is dropped",
+    for needle in ("decided on 17 Nov 2026: keep as built (D5, decision P28)", "R3b-S12",
+                   "no P&L is dropped",
                    "carried into the next judged session's net",
                    "closes in a degraded session", "opened in a degraded session",
                    "not counted", "modelled", "intrinsic value", "zero when out of the money"):
@@ -124,9 +126,10 @@ def test_the_two_added_carry_rules_are_in_replay_py():
 
 def test_the_decision_range_in_the_entry_and_the_plan_snapshot_disagreed():
     """Finding N4: P27 and P28 are in no tracked file unless the plan snapshot holds them."""
-    assert ("Its decisions are P1 to P28; P27 and P28 were raised on 17 Nov 2026 and are open"
-            ) in LOOP
+    assert ("Its decisions are P1 to P28; P27 and P28 were raised on 17 Nov 2026 and decided the "
+            "same night, at 22:51 ET (the entry after this one)") in LOOP
     assert "Its decisions are P1 to P26" not in LOOP
+    assert "were raised on 17 Nov 2026 and are open" not in LOOP
     plan = _flat(PLAN)
     for row in ("| P27 | The Apply gate never opens for `long_term` with today's code: Apply takes "
                 "only `long_term_stop_fraction`, `long_term_take_profit_fraction`, "
@@ -143,16 +146,49 @@ def test_the_decision_range_in_the_entry_and_the_plan_snapshot_disagreed():
 
 def test_the_carry_rule_was_said_to_be_decided_when_he_was_never_asked():
     """He agreed the judging design as a whole (P6) before round 3 returned R3b-S12, which asks
-    for a dated decision of its own about this rule. His 00:40 ET P25 answer was the trial run.
-    The entry must say built and labelled, NOT decided, and must not call the rule an exception
-    to section 5 until he decides."""
-    assert "built and labelled, NOT decided" in LOOP
+    for a dated decision of its own about this rule. The decision came at 22:51 ET on 17 Nov 2026
+    as "yes to all" to a list whose row D5 put the rule. The entries must say that this is a
+    READING of that answer and not his words about the rule, and must keep the old claims out."""
+    assert "built and labelled, then decided on 17 Nov 2026: keep as built (D5, decision P28)" in LOOP
     assert "decision P28" in LOOP
-    assert ("Until he decides, this is not an exception to \"Periods when the system was "
-            "degraded are excluded\"") in LOOP
+    assert "built and labelled, NOT decided" not in LOOP
+    assert "Until he decides" not in LOOP
     assert "he agreed under P6" not in LOOP
     assert "This is a stated exception" not in LOOP
-    assert "He agreed the design as a whole" not in LOOP
+    assert "He was never asked about it on its own" not in LOOP
+    assert "is a reading of his \"yes to all\", not his words about this rule" in LOOP
+
+
+def test_the_decision_entry_for_d4_and_d5_left_out_a_part_the_file_demands():
+    """LEARNING-LOOP-D4-D5 (17 Nov 2026, 22:51 ET): his words as relayed, the reading said
+    plainly, what is decided, the pin, Not claimed, the rollback and the files."""
+    for needle in ("22:51 ET", "\"yes to all\"", "Batch B goes live (D19)",
+                   "needs your \"go batch B\" and answers to D4, D5",
+                   "Bad-data sessions in the learning loop (in batch B). A session with bad data "
+                   "is not judged. The money result of a trade that was open in it moves into the "
+                   "next good session. CLAUDE.md section 5 says degraded periods are excluded. "
+                   "This design keeps the judgement out and keeps the money result. ... Keep as "
+                   "built?",
+                   "A reading, said plainly", "not his words about either rule",
+                   "stated exception to the letter of \"Periods when the system was degraded are "
+                   "excluded\"", "D5 (P28)", "D4 (P27)", "Paper only, and enforced",
+                   "**Not claimed.**", "**Rollback.**", "Files:", "His transcript was not opened"):
+        assert needle in DECISIONS, f"{needle!r} is missing from the D4/D5 entry"
+    assert "That the carry rule is right" in DECISIONS
+
+
+def test_a_text_said_p27_or_p28_was_open_after_he_decided_them():
+    """The decision text was updated in every place that said each waited for him."""
+    for name in ("src/tbot/config.py", "src/tbot/learning/long_term_proposal_resolution.py",
+                 "CLAUDE.md"):
+        text = _flat((ROOT / name).read_text())
+        assert "decision P27, open" not in text, name
+        assert "(open as decision P28)" not in text, name
+    for name in ("src/tbot/shadow_learning/rules/research/report.py",
+                 "src/tbot/shadow_learning/rules/research/nightly.py"):
+        text = _flat((ROOT / name).read_text())
+        assert "not claimed as decided" not in text, name
+        assert "Decided 17 Nov 2026" in text or "decided on 17 Nov 2026" in text, name
 
 
 def test_the_entry_called_a_score_the_files_own_bar():

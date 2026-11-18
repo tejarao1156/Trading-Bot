@@ -32,7 +32,8 @@ so Apply refuses every ``long_term`` proposal.** This function takes only the ke
 ``long_term_take_profit_fraction``, ``long_term_target_dte``). A rule's ``paper_setting`` may hold
 only ``tbot.shadow_learning.rules.vocabulary.PAPER_SETTING_KEYS`` (``long_term_min_dte``,
 ``long_term_max_dte``, ``long_term_max_fires_per_day``). The two lists do not meet, and each
-changes only by a reviewed code change (decision P27, open; review finding F1;
+changes only by a reviewed code change (decision P27, decided 17 Nov 2026: keep as built; review
+finding F1;
 ``tests/test_the_gate_was_said_to_open_once_a_rule_passed_while_no_rule_can_carry_an_apply_key.py``
 fails if they ever do). Dismiss is never gated: it writes no setting. The gate sits between the
 dismiss branch and ``apply_row``, reads the loop database read-only before and outside any write
