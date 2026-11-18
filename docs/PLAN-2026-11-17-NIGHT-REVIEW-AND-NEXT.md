@@ -14,22 +14,113 @@ yesterday night. Tomorrow morning, and the new changes which we are planning for
 I want the plan to be ready. Once I give go, then you can start."
 
 **Started at 22:16 ET on your words "whever ur confident start building in parallel like yesterday".**
-Read as "go" without "Q1 yes": R4 is finished, reviewed and tested, but not put live. Add "Q1 yes"
-before step 5 starts (about 03:30 ET at the earliest) and R4 can still go live tonight. Defaults:
+**"Q1 yes" at 22:49 ET.** R4 goes live tonight if step 5 can start by 03:45 ET and every gate passes;
+otherwise it waits for tomorrow evening and D22. Defaults:
 all six triggers, no lock, cap 240, Sonnet 5.5 for every agent, no streaming test.
 
-### Live status (updated at each change)
+### Result of the night (written 18 Nov 02:25 ET)
 
-| # | Step | Status | Started (ET) | ETA (ET) | Note |
-|---|---|---|---|---|---|
-| 0 | Record your answer; boot log; backup; commit D | running | 22:16 | 22:30 | Answer recorded in `docs/BUILD-STATUS.md` (22:21). Boot log: profile paper. Backup `~/tbot-wt/backup-2026-11-17/`, integrity ok, 60 tables. Laptop on battery |
-| 1 | R4: finish (section 4.2) | building | 22:19 | about 23:30 | New builder (Sonnet 5.5); the first one cannot be resumed |
-| 2 | Batch B repair (section 4.4), then a verifier | building | 22:19 | about 00:20 | Builder (Sonnet 5.5) |
-| 3 | R4 review, then verifier | waiting for step 1 | — | about 01:00 | — |
-| 4 | `ll/r4-live`, rollback branch, full suite S2 | waiting for step 3 | — | about 04:00 | — |
-| 5, 5b | R4 live and night check | **not run: no "Q1 yes"** | — | — | Runs only if you add "Q1 yes" in time |
-| 7 | Tomorrow's tools, then a code review of them | building | 22:19 | about 23:45 | Builder (Sonnet 5.5); scripts are written and self-tested, not started |
-| 8 | Results into this plan; one message to you | waiting | — | after step 4 | — |
+| Item | Result |
+|---|---|
+| **Live now** | Commit J `01e42846` = R4 + batch B, since the restart at 02:02:53 ET (bot PID 27601). Market closed; both puts held |
+| R4 gates | Builder 22:59; review MERGE 23:30; verifier VERIFIED 23:48; full suite on R4 18,092 passed, 1 failed (a guard read the thread pool as an order path; fixed test-only, verified 00:35) |
+| Batch B gates | Repair 23:54; verifier VERIFIED WITH NOTES 00:08; its quotation note fixed 00:18 |
+| Full suite on J | 18,708 passed, 0 failed (00:29-01:59) |
+| Go-live | Safety timer 02:00; fast-forward 02:00:26; blue-green passed 02:02; restart 02:02:53; boot line `in flight 6, retries 2, cap 240 a minute`; 0 error lines |
+| Night check on real Webull | **Passed**: 02:03:56 (361/361 hot, 120/120 warm, 3.82 s) and 02:18:44 (360/360, 120/120, 2.46 s); old code took about 10 s |
+| Rollback for tomorrow | The one-line command of 5.3, unchanged; `ll/r4-rollback` = `c701e67e` (takes back R4 and batch B, to the code of 17 Nov) |
+| Tomorrow's tools | Monitor running for 18 Nov; verification board and validation board loops running; wake-up timers set |
+| Ready for after 16:05 today (06:35) | **L2** `66dd5c2e` (held-put stop/target on a fresh read; review, verifier, hardening); **L3** `21ff7851` (daily review paid fallback + the sidecar breaker fix; verified); **L8 group 1** `91271d02` (learner, first rules, drift check; the statistical flaw found and fixed, verified); **L8 group 2** `b04932b3` (pre-registration; verified). All go live together: one full suite on the joined commit, then a restart of the bot and the sidecar, then the second end-to-end test |
+| **First R4 verdict (09:46)** | **KEEP.** 16 of 16 session minutes usable (yesterday: 0 of the first 17). Hot coverage 100% every minute (335-375 contracts); reads 3.6-12.3 s; 6 in flight; 0-4 retries a read; 24-28 requests a minute (cap 240); 0 rate-limit lines; 0 pauses; 0 program errors. About 20 read timeouts in 09:30-09:47, each covered by a retry. The "N of M expiries read cheap only because of one day" warning is not new (13, 16 and 17 Nov too) |
+| **Both puts sold at 09:31 by their -20% stop** | With a fresh book (7 s old) the `long_term` stop could act for the first time since 16 Nov. TSLA 4 Dec $360 put: paid $9.90, sold $7.00, net **-$290.13**. TSLA 4 Dec $350 put: paid $7.55, sold $5.05, net **-$250.13**. Together **-$540.26** (paper). Both were already below their stop yesterday, when the refused book kept the stop blind. This is the designed rule acting, not a fault. The book is now flat, so `long_term` money is free again and it may open new lots today. The verification board's "both puts held" check now also accepts a recorded close |
+| Antigravity (06:36) | Its language server used about 3.2 processor cores at 06:36 (load about 20 with no test running). I lowered its priority (`renice 20`, PID 90661) so the bot gets the processor first; nothing was killed. Quitting and reopening Antigravity resets it. Please still quit it before 09:15 |
+| Your calls (any time today) | "L2 shadow first" if you want one session of logging before L2 can sell; before the first real pre-registration: list C as blocks or singles, and the row-4 session file; install the nightly LaunchAgent (5.4b); quit Antigravity before 09:15 |
+| End-to-end test (02:25-02:34) | **PASS WITH NOTES.** 54 of 54 API routes answer 200; page renders with no JavaScript error; both puts shown with their old price marked stale (G13 works); 0 error lines; the rollback line run 4 ways on a throw-away copy: it works, and it would have failed before the 02:25 fix; the 06:00 restart boots J; 14 of 14 seed rules validate |
+| Pre-market reads under load (found 04:45, checked 05:01) | From about 03:35 the chain reads were refused (14 of 18 reads 03:30-04:45; old code yesterday in the same window: 1 of 6). Load was 31-39: Antigravity about 157% CPU, file indexing about 155%, my test runs. With the tests paused (load 9-13) the 04:57 read was accepted in 1.63 s. One read, not a measurement. So R4 needs a quiet machine; the plan already gives it one from 09:15, and nothing heavy runs after 08:30 |
+| **Needs you (when you are up)** | **Quit Antigravity before 09:15** (it used about 1.5 processor cores at 04:45). Install the nightly learning loop's LaunchAgent (decision D10, answered "install"): the two commands are in section 5.4b below. Until then the nightly does not run after the close |
+| Streaming test (L4) | Connected; no data, because no market was open. A real answer needs a run in market hours and your word |
+
+### Live status
+
+This block is rewritten every minute by a script. I update the step list (status, start, note)
+at each change; the script recomputes % complete and the ETA each minute.
+**One change of order, 22:50 ET, so that R4 can make 03:45:** the full suite S2 starts as soon as
+step 1 ends, on commit D plus R4's head, while the review (step 3) runs. It counts only if the
+verifier approves that exact commit. If the review changes R4's code, S2 does not count, a second
+S2 does not fit, and R4 waits a night. While S2 runs, batch B runs no tests (one other test
+process at most, for the review).
+
+Rows L1 to L10 are the things discussed that are **not** built tonight, with when each can come
+and what it needs from you (details in sections 6 and 7). Say "yes" to a row's decision and I
+move it into the next night's build.
+**Your "yes to all" at 22:51 ET** is recorded in `docs/BUILD-STATUS.md`; each row now shows what it
+means for that item. L7 stays your own purchase decision.
+**Change at 22:58 ET, on your words "try getting this done by mng": batch B joins R4 tonight, if it is
+ready in time.**
+1. S2 (the full suite on R4 alone) runs as planned. It is the fallback.
+2. When the batch B verifier and the R4 verifier have both passed, I join them on commit D as commit
+   **J** (R4 plus batch B) and run one full suite on J. J starts only if it can start by 01:40 ET,
+   so that it ends before the 03:45 go-live limit.
+3. J passes: J goes live at step 5 (one restart, market closed), and step 5b checks it. J fails, or
+   cannot start by 01:40: R4 alone goes live as before, and batch B waits for tomorrow evening.
+4. The rollback stays "put back all of today's code" (your Q1): `ll/r4-rollback` takes back
+   everything after commit D, R4 and batch B together. Proof 4 is unchanged: the rollback's code is
+   exactly `fe16e3e4`, the code that passed every test today.
+5. Proof 2b then lists R4's files and batch B's files. The safety timer and `r4-checked.ok` use
+   the commit that went live.
+6. D4 and D5 are read as "keep as built" (your "yes to all"); D5's dated CLAUDE.md entry goes into
+   batch B before its review ends.
+L2 and L3 stay for tomorrow evening: L2 is a money-path change that needs its full review, and a
+third full suite does not fit tonight.
+
+**Your words at about 22:52 ET: "i wan t all to get done bt tmw mng".** What is done by tomorrow
+morning: R4 (live, if it passes by 03:45), tomorrow's tools, the streaming test (L4), the research
+(L9), and L2 and L3 built and reviewed. What is live only after 16:05 tomorrow: batch B (L1), L2
+and L3, joined with R4 into one commit with one full suite and one restart. Why not by morning:
+(1) a full test run takes about 2.5 hours and only one can run at a time on this computer; tonight's
+slot is R4's; (2) anything else on the live branch tonight breaks R4's prepared rollback; (3) your
+rule: nothing merges or restarts in market hours with your two puts open. L5 needs a clean day,
+L6 needs tomorrow's numbers, L7 is your purchase, L8 builds on batch B, L10 is your action.
+
+<!-- LIVE-STATUS:START -->
+**Last ping:** 2026-11-18 11:58:01 ET · **Live bot:** up (PID 12225) · **Laptop:** **on battery**, 74% · **Load:** 9.2 · **Test processes:** 0 · **Free disk:** 10 GB · **Free swap:** 0.8 GB
+
+**Overall: 86% complete, ETA 16:12 ET** (% and ETA are estimates: time used against each step's planned time; a running step shows at most 95% until it is done)
+
+| # | Step | Status | % complete | ETA (ET) | Agent activity | Note |
+|---|---|---|---|---|---|---|
+| 0 | Record your answer; boot log; backup; commit D | done | 100% | done 22:23 | — | Commit D `4353467e` (documents only); proof 1 passed; backup integrity ok |
+| 1 | R4: finish (section 4.2) | done | 100% | done 22:59 | quiet 778 min | Head 3a8f5585: 20 planted bugs all caught; both log lines; a real test defect fixed; ruff clean |
+| 2 | Batch B repair (4.4), then a verifier | done | 100% | done 00:18 | quiet 723 min | Verifier 00:08: VERIFIED WITH NOTES (11 defects put back, each test failed; guards still catch a dead live table and a hidden reader). Its quotation note fixed 00:18 (35096880): CLAUDE.md now quotes your chat row exactly |
+| 7 | Tomorrow's tools, then a code review of them | done | 100% | done 00:05 | quiet 714 min | All 10 review fixes; self-tests pass (monitor 92, timer 47 re-run by me at 00:05); runbook line identical to plan 5.3. Monitor for 18 Nov started 00:05 (--triggers 1-6 --restart-allowed yes); wake-up timers set for 06:07, 09:07, 09:20, 09:46:45, 10:33, 12:03, 14:03, 16:08. Safety timer starts at go-live |
+| 3 | R4 review, then a verifier | done | 100% | done 23:48 | quiet 729 min | Review MERGE (23:30); verifier VERIFIED WITH NOTES (23:48): 17 of 21 more planted bugs caught, the 4 others test gaps checked by running the code. Approved commit V = 3a8f5585, unchanged, so S2 counts |
+| 4 | S2: full suite on R4 alone (the fallback) | done | 100% | done 00:27 | — | S2 on R4: 18,092 passed, 1 failed (00:27): a guard read R4's thread-pool .submit as an order path. Guard fixed test-only (2572abde): it still fails on a planted venue submit, broker import or non-executor pool; narrow verifier 00:35: VERIFIED (4 planted order paths caught; only the test file changed). ll/r4-live 58fcedde, rollback ea524e54 (proofs passed) |
+| J | Join R4 + batch B (commit J), full suite on J | done | 100% | done 01:59 | — | Full suite on J 01e42846: 18,708 passed, 0 failed (00:29-01:59) |
+| 5 | R4 live and night check | done | 100% | done 02:20 | — | LIVE since 02:02:53 (PID 27601) on J 01e42846. Night check PASSED: read 1 02:03:56 (361/361, 120/120, 3.82 s, in flight 6), read 2 02:18:44 (360/360, 120/120, 2.46 s); 0 error-list lines. r4-checked.ok written 02:19:52; safety timer stopped (its dry run: nothing to do) |
+| V | Verification board for 15-17 Nov and tonight (docs/VERIFICATION-2026-11-18.md) | done | 100% | done 00:05 | quiet 714 min | Verification loop started 00:05; it rewrites docs/VERIFICATION-2026-11-18.md; heavy checks wait while a suite or the night check runs |
+| 8 | Results into this plan; one message to you | done | 100% | done 02:27 | — | Results written at the top of this file; proof 5 passed again 02:25 after ll/r4-rollback was moved to J's rollback (the old one could not fast-forward from J) |
+| E2E | Detailed end-to-end test of the live bot after the last merge, and the verification board all checked | done | 100% | done 02:34 | quiet 564 min | PASS WITH NOTES (02:25-02:34): 54/54 routes 200; page renders, no JS error; both puts with stale-marked old prices; 0 error lines; rollback line works 4 ways on a copy; 06:00 boots J; 14/14 seeds validate. Repeats tomorrow evening after L2, L3, L8 |
+| D1 | Diagnose: pre-market chain reads refused since about 03:35 (R4: 4 accepted, 14 refused, 03:30-04:45; old code yesterday: 5 and 1) | done | 100% | done 05:01 | — | Cause: machine load (load 31-39; Antigravity 157% CPU, file indexing about 155%). With test runs paused (load 9-13), the 04:57 read was accepted: 355/380 in 1.63 s, in flight 6. One clean read, not a measurement. Control for the open: all heavy work ends 08:30, nothing runs 09:15-16:05 except the monitor and read-only checks; please quit Antigravity before 09:15 |
+| M | Market day checks (plan 5.1): 06:07, 09:07, 09:20, 09:46, 10:33, 12:03, 14:03, 16:08 | running | 58% | 16:12 | — | 06:07 PASSED: the 06:00 restart booted J (PID 12225, 06:00:03); R4 boot line; 0 error lines; both puts held; proof 5 passed; load 11. 09:07 PASSED: bot up (same PID, same boot); HEAD 01e42846; proofs 4 and 5 pass; 0 error lines since 06:00; 0 rate-limit lines; monitor running (verdict file 09:06: "no verdict yet", judged from 09:46); both puts held; pre-open reads full (09:01: hot 371/371 in 5.64 s, 6 in flight, 0 retries); load 7.7. 09:20 DONE: no agent and no test running; pause file in place; the board loops do live read-only checks only. Antigravity's language server is still at about 3.5 cores (lowest priority, so the bot is served first); left as is, it is yours to quit. 09:46 VERDICT KEEP: 16 of 16 minutes usable, 100% hot coverage, 0 rate-limit, 0 pauses. 09:31: both puts sold by their -20% stop on a fresh book (net -$290.13 and -$250.13); the book is flat. 10:33 PASSED: 60 of 60 minutes usable; hot band full in 57 of 62 reads (lowest 94%); the 45-90 day band cut in 25 reads; about 2.4 timeouts a minute, all retried; first pause of the day at 10:33:09 (30 s); 0 rate-limit; 0 errors; book flat |
+| HR | Hourly market-hours validation reviews (LEARNING-LOOP-VALIDATION board) | ongoing | — | — | — | 10:15 review: board updated 10:08 (fresh), 40 green, 1 red, 3 orange. No new red. W4 now GREEN (changed): tuner, auto-promotion and earn-back all ran after the 17 Nov close (16:01), so the G11 fix works live. W5 red unchanged (daily review NoUsableDailyReviewPanel, now for 17 Nov; board 8.6 days old); L3 fixes it after 16:05. W15 and R4e orange only because no position is held since 09:31. Board's static 'Plan tasks not built' list is out of date (R4 and T3.x are live); left for after the close. 11:14 review: board updated 11:12 (fresh), 40 green, 1 red, 3 orange; no new red, no changed evidence (W5 unchanged; W15, R4e orange only because no lot is held) |
+| LT2 | Paper keeps trading: remove the two-losing-days halt on paper (his ask, 10:3x); prod keeps it. Build tonight | waiting | 0% | 11:58 | — | Not armed now (today is day 1: -$540 against the $200 line). A settings row cannot switch it off (bounds), so it is a code change. R7 (daily friction budget) is what blocks buying today |
+| LT1 | long_term: sell the same day (his rule, 10:30). Research now (read-only, Sonnet); build tonight after 16:05 as the paper default, prod pinned | waiting | 0% | 11:58 | — | 10:34: research started (brief docs/audit/research/long-term-same-day-and-rules-2026-11-18.md, by 15:30). Real record: same day 8 trades 7 wins +$1,348.91; overnight 6 trades 2 wins -$280.80 (n=14, insufficient) |
+| U1 | YOU: install the nightly learning loop's LaunchAgent (two commands, plan section 5.4b) | your action | — | — | — | Decision D10 was answered "install"; I am not allowed to install LaunchAgents. Until then the nightly does not run after the close |
+| L1 | Batch B goes live (D19) | approved | — | — | — | Tonight with R4 as commit J, if ready by 01:40 ET; otherwise tomorrow evening |
+| L2 | Change B: the stop and target act on the watcher's prices (D3) | done | 100% | done 05:33 | quiet 385 min | Ready: 66dd5c2e (on the live J). Review MERGE AFTER FIXES -> fixed; verifier VERIFIED WITH NOTES (nothing unsafe); last guard: a read must match its contract (can only stop a sale). 2,059 exit-family tests pass. Live tomorrow after 16:05 with L3 and L8 (default act; say "L2 shadow first" for one session of logging) |
+| L3 | Fix the daily LLM review with a paid fallback (D11) | done | 100% | done 01:13 | quiet 663 min | VERIFIED WITH NOTES (01:11): 16 of 16 put-back defects caught; ceilings hold across retries; the breaker closes after an outage; 1,303 related tests pass. Quote fixed to your exact chat row (01:13). Goes live tomorrow after 16:05 with batch B and L2: one full suite, then bot and sidecar restart |
+| L4 | Webull streaming test (D2) | done | 100% | done 02:23 | — | Ran 02:22-02:23: CONNECTED, subscribed TSLA and TSLA261204P00360000, 0 messages because no market was open. Not an answer yet: options stream only in the regular session, and a run then needs your word (a second consumer on the bot's key). Result file logs/webull-stream-probe-2026-11-18.json |
+| L5 | Higher request cap; read the chain every 20-30 s (change G, D14) | approved | — | — | — | After one clean day with R4 |
+| L6 | Narrower band; estimate then confirm (changes D, E; D15) | approved | — | — | — | Built only if R4 is not enough by 16:08 tomorrow |
+| L7 | Second data provider (change F, D12) | your purchase | — | — | — | Friday 20 Nov: I bring the numbers; you buy it yourself if you choose. I make no purchase or sign-up |
+| L8 | The rest of the learning loop (row K, about 18 tasks) | done | 100% | done 06:36 | quiet 342 min | Group 1 READY (91271d02). Group 2 READY (b04932b3; the whole-block rule now in the record text). Both reviewed, fixed and verified. Your calls before the first real pre-registration: list C blocks or singles; the row-4 session file. Next L8 groups (the automatic pause and switch T5.6; the models T4.x) after this evening's merge |
+| L9 | Read-only research H and I | done | 100% | done 23:14 | quiet 766 min | Two briefs in docs/audit/research/: the list grew with a new expiry (no action until R4 is measured); Webull history has no bid/ask, so it replaces no bought data |
+| L10 | Ask Webull support what changed on 10 Nov (D16) | your action | — | — | — | Ask Webull support this week |
+| L11 | The per-trade advisory panel (04:00 ET) uses 64 free model requests a day against a cap of 50 | later | — | — | — | Found by the L3 builder; source corrected by its review (not the council). A fix needs your word |
+| L12 | R4 follow-ups from its review: a 429 stops new requests at once; 3 test gaps; monitor pattern must not match "in flight 1" | later | — | — | — | First fix round after R4's first market day (a change tonight would void the full test run); the monitor pattern is fixed tonight. Also: tighten the thread-pool guard (a "from tbot import broker" or relative import, or a second class reusing the name _pool, would slip past it) |
+<!-- LIVE-STATUS:END -->
+
+
 
 
 **What you need to read:** section 0, section 4.0, sections 5.2 and 5.4, section 7, and for your
@@ -257,6 +348,19 @@ Rules for the whole night:
 - One full suite at a time. While a full suite runs: at most 1 other test process. Without a
   suite: at most 3. (A guard on this computer pauses the newest test process above 4.)
 - R4 has first claim on every test slot. Batch B work waits for it.
+- **Disk clean-up (your words at about 22:40 ET: "if mempry full remove unwanted files").** If disk free
+  falls under 10 GB, I delete, in this order, until it is above 15 GB: (1) finished full-suite
+  copies `~/tbot-wt/suite-*` (about 0.7 GB; never the one in use); (2) test copies of groups
+  already merged, `~/tbot-wt/scratch-g0` to `scratch-g11` and `scratch-g13` (about 0.4 GB);
+  (3) old agent folders under `.claude/worktrees/` (152 folders, 10 GB) whose files have no
+  uncommitted change, by `git worktree remove`: the branches and their commits stay. Never: the
+  database or its backup, the logs, anything under `~/.trading-bot`, any branch or commit, a
+  folder with uncommitted changes, or the 6.5-7 GB of duplicate data files (that is your
+  decision D6). Each deletion is written into this file. Deleting files does not free working
+  memory (RAM); for that, quitting Brave (about 1.5 GB) helps.
+- **Clean-up done, 18 Nov 02:24 ET (rule step 1, disk at 11 GB free):** deleted the finished full-suite
+  copies suite-01e42846, suite-0eac4416, suite-1ab571b9, suite-27036490, suite-279b0fe3, suite-2c9704a8, suite-360f9ee9, suite-ced29139, suite-fe16e3e4 (git exports; their result logs were kept in
+  `~/tbot-wt/reports/suite-logs/`).
 - A suite is stopped if disk free falls under 8 GB, or if it prints no progress for 15 minutes.
   Free swap under 400 MB is a warning that I watch; it does not stop a suite by itself.
 - Every time is read from the clock. On "go" a status table (step, status, ETA) goes to the top
@@ -443,6 +547,8 @@ entries after.
 - **The rollback branch is built now, before anything goes live.** In its own folder,
   `ll/r4-rollback` = `ll/r4-live` plus one commit that takes back exactly R4's copied commits (not
   D). It is used for every way back: tonight, by the safety timer, and tomorrow.
+  *Update 18 Nov 02:34 ET:* J (R4 + batch B) went live, so `ll/r4-rollback` now points to `c701e67e`,
+  which takes back R4 and batch B together (section 5.3).
 - **Proof 4** (the rollback's code is exactly today's tested code):
 
       git diff --exit-code --name-only fe16e3e4 ll/r4-rollback -- . ':(exclude)docs'
@@ -788,6 +894,14 @@ branch to the prepared commit, and one restart. Your "1. yes" allows the restart
     cd "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git" && [ "$(git rev-parse --abbrev-ref HEAD)" = base_tsla ] && { git merge-base --is-ancestor ll/r4-rollback HEAD || git merge --ff-only ll/r4-rollback; } && launchctl kickstart -k gui/501/ai.wybe.tbot && echo ROLLBACK-DONE
 
 Run it only when the verdict says ROLLBACK, or WAIT and its time has come, and only once.
+- After a rollback the boot log shows 2 `config row refused` warnings, for `rule_loop_enabled` and
+  `rule_promotion_gate_enabled` (today's code has no such settings). They are expected and are not
+  on the error list.
+- **Since 18 Nov 02:25 ET:** R4 went live together with batch B (commit J, `01e42846`). The branch
+  `ll/r4-rollback` now points to `c701e67e`: J plus one commit that restores commit D's tree. So the
+  line takes back R4 **and** batch B together, to exactly the code that passed every test on 17 Nov
+  (proof 4). The line itself is unchanged. (Its first target, `ea524e54`, took back R4 only and could
+  not be reached from J by a fast-forward.)
 - It first checks that the main checkout is on the live branch `base_tsla`.
 - If the code is already switched (for example by the safety timer at 05:30), it skips the
   switch and still restarts. The bot may still run R4 from memory.
@@ -803,6 +917,17 @@ Run it only when the verdict says ROLLBACK, or WAIT and its time has come, and o
   early. So the line is run at the moment the pause ends: the time HH:MM in the verdict.
 - The sidecar is not restarted.
 - Nothing else is built, merged or restarted in market hours.
+
+### 5.4b The nightly learning loop: two commands for you (decision D10)
+
+Run these in Terminal (from `docs/ops/README.md`; I am not allowed to install LaunchAgents):
+
+    cd "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git"
+    REPO="$PWD"; mkdir -p "$REPO/logs"; sed -e "s#__REPO__#$REPO#g" -e "s#__PYTHON__#$REPO/.venv/bin/python#g" -e "s#__LOGS__#$REPO/logs#g" docs/ops/ai.wybe.tbot.rule-loop-nightly.plist.template > ~/Library/LaunchAgents/ai.wybe.tbot.rule-loop-nightly.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/ai.wybe.tbot.rule-loop-nightly.plist
+
+It runs after the close, replays the rules on recorded sessions, writes only its own files, and
+places no order.
 
 ### 5.4 If I am not there tomorrow morning (this window was closed, or the computer slept)
 
