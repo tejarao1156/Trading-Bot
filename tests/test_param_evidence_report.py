@@ -201,6 +201,7 @@ def test_the_ledger_was_opened_for_writing(world):
 
 
 def test_a_missing_ledger_was_created_empty_instead_of_refused(tmp_path):
+    (tmp_path / "nowhere").mkdir()
     missing = tmp_path / "nowhere" / "tbot.sqlite3"
     with pytest.raises(sqlite3.OperationalError):
         rep.open_readonly(missing)
