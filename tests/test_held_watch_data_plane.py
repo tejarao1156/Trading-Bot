@@ -150,11 +150,19 @@ def _max_in_any_window(times: list[float], window_s: float = 60.0) -> int:
 
 def _builder(tmp_path: Path, reader, tl: Timeline, held, *, rate: Path | None = None,
              **kw) -> WebullChainBuilder:
-    kw.setdefault("snapshot_requests_per_60s", SNAPSHOT_REQUESTS_PER_60S)
+    """The chain builder at the SHIPPED window (240 since 17 Nov 2026). Other test files import
+    this one (``tests/test_held_watch_loop.py`` asserts the shipped cap), so it adds no window of
+    its own; the scenarios of THIS file, sized to a 60 window, use :func:`_builder_60`."""
     return WebullChainBuilder(
         reader, tmp_path, budget_s=600.0, clock=tl, wall_clock=tl.wall,
         rate_ledger_dir=rate if rate is not None else tmp_path / "rate",
         held_provider=lambda: held, **kw)
+
+
+def _builder_60(tmp_path: Path, reader, tl: Timeline, held, **kw) -> WebullChainBuilder:
+    """:func:`_builder` with the 60 window these scenarios are sized to, passed explicitly."""
+    kw.setdefault("snapshot_requests_per_60s", SNAPSHOT_REQUESTS_PER_60S)
+    return _builder(tmp_path, reader, tl, held, **kw)
 
 
 def _run(tmp_path: Path, shape: dict, *, cycles: int = 8, watch: bool = True,
@@ -167,7 +175,7 @@ def _run(tmp_path: Path, shape: dict, *, cycles: int = 8, watch: bool = True,
     held_syms = sorted(quotes)[100:100 + held]
     tl = Timeline()
     reader = WatchReader(tl, quotes, rows)
-    builder = _builder(tmp_path, reader, tl, held_syms,
+    builder = _builder_60(tmp_path, reader, tl, held_syms,
                        suspend_warm_while_held=suspend_warm,
                        watch_max_requests_per_60s=watch_cap)
     scan_counts: list[int] = []
@@ -391,7 +399,7 @@ def test_the_watch_stamped_a_request_with_the_cycle_s_start(tmp_path: Path):
     tl = Timeline()
     reader = WatchReader(tl, quotes, rows)
     held = sorted(quotes)[:2]
-    builder = _builder(tmp_path, reader, tl, held)
+    builder = _builder_60(tmp_path, reader, tl, held)
     assert builder.fetch(tl.wall()) is not None
     assert builder._cycle_started is not None, "the premise: the scan leaves its start behind"
 
@@ -414,7 +422,7 @@ def test_the_watch_counted_on_the_same_ledger_as_the_scan_and_a_restart(tmp_path
     held = sorted(quotes)[:2]
     tl = Timeline()
     shared = tmp_path / "rate"
-    a = _builder(tmp_path / "a", WatchReader(tl, quotes, rows), tl, held, rate=shared)
+    a = _builder_60(tmp_path / "a", WatchReader(tl, quotes, rows), tl, held, rate=shared)
     assert a.fetch(tl.wall()) is not None
     scan_requests = a._cycle_option_requests
     tl.t = 5.0
@@ -422,7 +430,7 @@ def test_the_watch_counted_on_the_same_ledger_as_the_scan_and_a_restart(tmp_path
         assert a.refresh(held, tl.wall()).option_requests == 1
         tl.t += 1.0
     # A candidate booted beside it, on its own data dir, with the same rate directory.
-    b = _builder(tmp_path / "b", WatchReader(tl, quotes, rows), tl, held, rate=shared)
+    b = _builder_60(tmp_path / "b", WatchReader(tl, quotes, rows), tl, held, rate=shared)
     seen = b._snapshot_limiter.remaining(tl.wall())
     assert seen == SNAPSHOT_REQUESTS_PER_60S - scan_requests - 3, (
         f"the candidate sees {seen} left; the scan's {scan_requests} and the watch's 3 are one "
@@ -459,7 +467,7 @@ def test_the_watch_spent_what_another_process_on_the_key_had_left_it(tmp_path: P
     tl = Timeline()
     shared = tmp_path / "rate"
     reader = WatchReader(tl, quotes, rows)
-    builder = _builder(tmp_path / "a", reader, tl, held, rate=shared)
+    builder = _builder_60(tmp_path / "a", reader, tl, held, rate=shared)
     assert builder.fetch(tl.wall()) is not None            # K = 21: share would be 12
     foreign = _RollingRequestLimiter(SNAPSHOT_REQUESTS_PER_60S, shared / "option_snapshot.json")
     tl.t = 3.0
@@ -483,7 +491,7 @@ def test_one_short_scan_opened_the_door_to_the_watch(tmp_path: Path):
     tl = Timeline()
     shared = tmp_path / "rate"
     reader = WatchReader(tl, quotes, rows)
-    builder = _builder(tmp_path / "a", reader, tl, held, rate=shared)
+    builder = _builder_60(tmp_path / "a", reader, tl, held, rate=shared)
     for n in range(3):
         tl.t = n * CYCLE_S
         builder.fetch(tl.wall())
@@ -511,7 +519,7 @@ def test_the_stock_print_spent_more_than_its_own_window(tmp_path: Path):
     held = sorted(quotes)[:2]
     tl = Timeline()
     reader = WatchReader(tl, quotes, rows)
-    builder = _builder(tmp_path, reader, tl, held, stock_requests_per_60s=3)
+    builder = _builder_60(tmp_path, reader, tl, held, stock_requests_per_60s=3)
     assert builder.fetch(tl.wall()) is not None
     for i in range(8):
         tl.t = 2.0 + i
@@ -545,7 +553,7 @@ def test_the_watch_asked_before_any_scan_had_told_it_what_the_scan_needs(tmp_pat
     rows, quotes = _book(**ROOMY)
     tl = Timeline()
     reader = WatchReader(tl, quotes, rows)
-    builder = _builder(tmp_path, reader, tl, [])
+    builder = _builder_60(tmp_path, reader, tl, [])
     r = builder.refresh(sorted(quotes)[:1], tl.wall())
     assert r.option_requests == 0 and "no scan has asked yet" in r.skipped
     assert reader.watch_at == []
@@ -555,7 +563,7 @@ def test_a_naive_instant_was_taken_as_utc_by_the_watch(tmp_path: Path):
     """A naive datetime is an error, not a default-to-UTC (CLAUDE.md section 1)."""
     rows, quotes = _book(**ROOMY)
     tl = Timeline()
-    builder = _builder(tmp_path, WatchReader(tl, quotes, rows), tl, [])
+    builder = _builder_60(tmp_path, WatchReader(tl, quotes, rows), tl, [])
     with pytest.raises(ValueError):
         builder.refresh(["TSLA261020C00300000"], dt.datetime(2026, 9, 24, 14, 0, 0))
 
@@ -566,7 +574,7 @@ def test_a_purpose_this_group_did_not_build_asked_the_venue(tmp_path: Path):
     rows, quotes = _book(**ROOMY)
     tl = Timeline()
     reader = WatchReader(tl, quotes, rows)
-    builder = _builder(tmp_path, reader, tl, [])
+    builder = _builder_60(tmp_path, reader, tl, [])
     assert builder.fetch(tl.wall()) is not None
     r = builder.refresh(sorted(quotes)[:1], tl.wall(), purpose="entry")
     assert r.option_requests == 0 and "not built" in r.skipped
@@ -589,7 +597,7 @@ def test_a_reader_with_no_watch_path_raised_inside_the_loop(tmp_path: Path):
             return StockPrint(price=350.0, bid=349.9, ask=350.1,
                               quote_time=tl.wall() - dt.timedelta(seconds=1))
 
-    builder = _builder(tmp_path, Plain(tl, listing_pages=[rows]), tl, [])
+    builder = _builder_60(tmp_path, Plain(tl, listing_pages=[rows]), tl, [])
     assert builder.fetch(tl.wall()) is not None
     r = builder.refresh(sorted(quotes)[:1], tl.wall())
     assert r.option_requests == 0 and r.skipped == "the reader has no watch path"
@@ -601,7 +609,7 @@ def test_the_watch_asked_a_reader_that_was_in_a_cooldown(tmp_path: Path):
     rows, quotes = _book(**ROOMY)
     tl = Timeline()
     reader = WatchReader(tl, quotes, rows)
-    builder = _builder(tmp_path, reader, tl, [])
+    builder = _builder_60(tmp_path, reader, tl, [])
     assert builder.fetch(tl.wall()) is not None
     reader.hold = "api.webull.com: breaker open (412s)"
     r = builder.refresh(sorted(quotes)[:1], tl.wall())
@@ -706,7 +714,7 @@ def test_the_venue_returned_a_contract_nobody_holds_and_it_was_published(tmp_pat
             out.update(self._answers([stranger]))
             return out
 
-    builder = _builder(tmp_path, Chatty(tl, quotes, rows), tl, held)
+    builder = _builder_60(tmp_path, Chatty(tl, quotes, rows), tl, held)
     assert builder.fetch(tl.wall()) is not None
     r = builder.refresh(held, tl.wall())
     assert set(r.answers) == set(held), sorted(r.answers)
@@ -721,7 +729,7 @@ def test_the_stock_print_was_asked_after_an_option_request_that_ate_the_gap(tmp_
     held = sorted(quotes)[:2]
     tl = Timeline()
     reader = WatchReader(tl, quotes, rows)
-    builder = _builder(tmp_path, reader, tl, held)
+    builder = _builder_60(tmp_path, reader, tl, held)
     assert builder.fetch(tl.wall()) is not None
 
     # An option request that takes 4 s of a 7 s budget leaves 3 s: no room for the stock print.
@@ -757,7 +765,7 @@ def test_the_stock_print_was_asked_after_an_option_request_that_returned_nothing
     held = sorted(quotes)[:2]
     tl = Timeline()
     reader = WatchReader(tl, quotes, rows)
-    builder = _builder(tmp_path, reader, tl, held)
+    builder = _builder_60(tmp_path, reader, tl, held)
     assert builder.fetch(tl.wall()) is not None
     reader.quotes = {}                                  # the venue answers nothing
     tl.t = 100.0
@@ -800,8 +808,8 @@ def test_a_429_on_the_watch_opened_the_breaker_for_nine_hundred_seconds_without_
     live = Vendor(tl, quotes, rows)
     cand = Vendor(tl, quotes, rows)
     shared = tmp_path / "rate"
-    a = _builder(tmp_path / "a", live, tl, held, rate=shared, watch_max_requests_per_60s=24)
-    b = _builder(tmp_path / "b", cand, tl, held, rate=shared)
+    a = _builder_60(tmp_path / "a", live, tl, held, rate=shared, watch_max_requests_per_60s=24)
+    b = _builder_60(tmp_path / "b", cand, tl, held, rate=shared)
     for n in range(7):
         start = n * CYCLE_S
         tl.t = start
