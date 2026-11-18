@@ -568,6 +568,26 @@ def test_student_t_quantile_matches_the_published_table(p, df, expected):
     assert rs.student_t_quantile(p, df) == pytest.approx(expected, abs=1e-4)
 
 
+@pytest.mark.parametrize(("t", "df", "expected"), [
+    (2.2281, 10, 0.025), (2.0452, 29, 0.025), (1.6991, 29, 0.05), (0.0, 7, 0.5),
+    (-2.2281, 10, 0.975), (-1.6991, 29, 0.95), (63.657, 1, 0.005)])
+def test_the_t_survival_function_disagreed_with_the_published_table(t, df, expected):
+    """The learner's session-clustered test takes its p from this, so a tail that is wrong on the
+    left, or at one degree of freedom, would give it a p that is too kind or too harsh."""
+    assert rs.student_t_sf(t, df) == pytest.approx(expected, abs=2e-4)
+
+
+@pytest.mark.parametrize(("p", "df"), [(0.9, 4), (0.975, 14), (0.6, 29), (0.01, 3)])
+def test_the_t_survival_function_was_not_the_inverse_of_the_quantile(p, df):
+    assert rs.student_t_sf(rs.student_t_quantile(p, df), df) == pytest.approx(1.0 - p, abs=1e-9)
+
+
+@pytest.mark.parametrize("t", [float("nan"), float("inf"), True, "2"])
+def test_a_t_survival_value_was_returned_for_a_statistic_that_is_not_a_number(t):
+    with pytest.raises(rs.StatsRefused):
+        rs.student_t_sf(t, 10)
+
+
 @pytest.mark.parametrize(("p", "df"), [(0.0, 5), (1.0, 5), (-0.1, 5), (0.5, 0), (0.5, 2.5)])
 def test_a_t_quantile_was_returned_for_arguments_outside_its_domain(p, df):
     with pytest.raises(rs.StatsRefused):

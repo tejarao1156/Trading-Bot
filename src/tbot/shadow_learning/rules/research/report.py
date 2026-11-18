@@ -24,6 +24,13 @@ forward test; S5 retired by an early-retire check; S6 judged; S7 is 0 (needs T5.
 from the bars with no slot, no rule and no judgement. The contract's keys are unchanged; the key is
 left out when no record was given.
 
+``learner`` and ``tier_drift`` are two more optional keys (tasks T3.3 and T3.8, group L8a), left out
+when none was given: ``learner`` is what the monthly learn-from-mistakes step has done (its last
+check, its last run, the number of splits ever tried), and ``tier_drift`` is the tier drift check
+(sessions held in the own book and in bought data, and how many the controls could be compared on;
+``insufficient`` under 30). ``mistakes`` is the nightly mistake report: a description of each rule's
+closed lots, or ``insufficient`` under 30 (``learner.mistake_text``).
+
 Nothing here reads the clock or opens a socket: ``now`` is passed in.
 """
 from __future__ import annotations
@@ -39,7 +46,7 @@ from pathlib import Path
 from typing import Any
 
 from tbot.market_calendar import ET
-from tbot.shadow_learning.rules.research import gates, stage_engine
+from tbot.shadow_learning.rules.research import gates, learner, stage_engine
 
 __all__ = [
     "REPORT_DIR", "REPORT_SCHEMA", "SIZE_CAP_BYTES", "ReportInputs", "build_report",
@@ -75,6 +82,12 @@ class ReportInputs:
     macd_cross_record: Mapping[str, Any] | None = None
     """The MACD-cross hit-rate record (``macd_cross_record.summarise``, T1.5): one more key of the
     report, a record with no slot and no judgement. ``None`` leaves the key out."""
+    learner: Mapping[str, Any] | None = None
+    """What the monthly learner step has done (``learner.summary``, T3.3): its last check, its last
+    run and the number of splits ever tried. ``None`` leaves the key out."""
+    tier_drift: Mapping[str, Any] | None = None
+    """The tier drift check (``drift.check``, T3.8): sessions held in both tiers and how many the
+    controls could be compared on; ``insufficient`` under 30. ``None`` leaves the key out."""
 
 
 def report_dir(out_dir: str | Path) -> Path:
@@ -154,11 +167,9 @@ def build_report(conn, inputs: ReportInputs, *, now: dt.datetime) -> dict[str, A
     mistakes = []
     for row in rows:
         if row["kind"] == "rule":
-            closed = _closed_lots_all(conn, row["rule_id"], row["version"], tier)
-            text = (f"insufficient: {closed} closed lots, floor {gates.CLOSED_LOT_FLOOR}"
-                    if closed < gates.CLOSED_LOT_FLOOR else
-                    f"{closed} closed lots: the mistake analyser (T3.3) is not built yet")
-            mistakes.append({"rule_id": row["rule_id"], "text": text})
+            # the nightly mistake report (T3.3): a description, "insufficient" under 30 closed lots
+            mistakes.append({"rule_id": row["rule_id"], "text": learner.mistake_text(
+                conn, row["rule_id"], row["version"], tier)})
     report: dict[str, Any] = {
         "schema": REPORT_SCHEMA,
         "session_date": session_iso,
@@ -203,6 +214,10 @@ def build_report(conn, inputs: ReportInputs, *, now: dt.datetime) -> dict[str, A
         report["growth"] = dict(inputs.growth)
     if inputs.macd_cross_record is not None:
         report["macd_cross_record"] = copy.deepcopy(dict(inputs.macd_cross_record))
+    if inputs.learner is not None:
+        report["learner"] = copy.deepcopy(dict(inputs.learner))
+    if inputs.tier_drift is not None:
+        report["tier_drift"] = copy.deepcopy(dict(inputs.tier_drift))
     return report
 
 
@@ -214,12 +229,6 @@ def _cutoff_iso(conn, session_iso: str) -> str | None:
     if row is None or not row[0]:
         return None
     return json.loads(row[0]).get("cutoff_utc")
-
-
-def _closed_lots_all(conn, rule_id: str, version: int, tier: str) -> int:
-    return int(conn.execute(
-        "SELECT COUNT(DISTINCT lot_no) FROM lot WHERE rule_id = ? AND version = ? AND tier = ? "
-        "AND status = 'closed' AND counted = 1", (rule_id, version, tier)).fetchone()[0])
 
 
 def _funnel(conn, inputs: ReportInputs) -> dict[str, int]:

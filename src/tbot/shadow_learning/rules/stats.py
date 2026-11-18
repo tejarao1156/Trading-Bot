@@ -91,6 +91,7 @@ __all__ = [
     "null_series",
     "smallest_detectable_effect",
     "student_t_quantile",
+    "student_t_sf",
     "studentised_bootstrap_p",
     "wilson_interval",
 ]
@@ -256,6 +257,17 @@ def _betainc(a: float, b: float, x: float) -> float:
 def _t_upper_tail(t: float, df: int) -> float:
     """P(T > t) for t >= 0 and ``df`` degrees of freedom."""
     return 0.5 * _betainc(df / 2.0, 0.5, df / (df + t * t))
+
+
+def student_t_sf(t: float, df: int) -> float:
+    """The survival function P(T > ``t``) of Student's t with ``df`` degrees of freedom, for any
+    real ``t`` (the exact incomplete-beta tail, never a normal approximation). A statistic that is
+    not finite is refused: an infinite t is a p of 0 or 1 only by a decision the caller makes."""
+    if isinstance(t, bool) or not isinstance(t, (int, float, np.floating)) or not math.isfinite(t):
+        raise StatsRefused(f"t must be a finite number, got {t!r}")
+    df = _whole(df, name="degrees of freedom", minimum=1)
+    tail = _t_upper_tail(abs(float(t)), df)
+    return tail if t >= 0.0 else 1.0 - tail
 
 
 def student_t_quantile(p: float, df: int) -> float:

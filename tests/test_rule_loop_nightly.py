@@ -888,3 +888,34 @@ def test_a_lock_stamped_in_the_future_made_every_session_final(tmp_path):
     assert result.exit_code == 0 and result.sessions == []
     assert any(line.startswith("WAITING:") and "later than now" in line for line in result.lines)
     assert site.db().execute("SELECT COUNT(*) FROM session").fetchone() == (0,)
+
+
+# ---------------------------------------------------- the learner step and the drift check (L8a)
+def test_the_nightly_report_dropped_the_tier_drift_check(night):
+    """T3.8: the report reads "insufficient" under 30 sessions. The bought-tier replay of the
+    controls is not built, so no session can be compared: the bought-data cache is not scanned
+    (a nightly scan of the vendor files would cost for nothing) and the line says so."""
+    body = json.loads((night["site"].out / "rule_loop" / "latest.json").read_text())
+    drift_ = body["tier_drift"]
+    assert drift_["status"] == "insufficient" and drift_["sessions"] == 0 and drift_["floor"] == 30
+    assert drift_["reads"].startswith("insufficient (0 sessions)")
+    assert "T1.4 bought.py) is not built" in drift_["reads"]
+    assert "the bought-data cache is not scanned" in drift_["reads"]
+    assert drift_["scanned"] is False
+    assert "never a pooled result" in drift_["label"]
+
+
+def test_the_nightly_report_dropped_the_learner_state_and_the_mistake_report(night):
+    """T3.3: below its floors the analyser writes ``insufficient`` to its own state file and
+    nothing else; the mistake report of each rule says so; the report carries the state."""
+    out = night["site"].out
+    state = json.loads((out / "rule_loop" / "learner_state.json").read_text())
+    assert state["runs"] == [] and state["tested_total"] == 0
+    assert state["last_check"]["status"] == "insufficient"
+    body = json.loads((out / "rule_loop" / "latest.json").read_text())
+    assert body["learner"]["splits_tried_total"] == 0
+    assert body["learner"]["last_check"]["status"] == "insufficient"
+    texts = {m["rule_id"]: m["text"] for m in body["mistakes"]}
+    assert texts["long_term@one_a_day"].startswith("insufficient: ")
+    assert "closed lots, floor 30" in texts["long_term@one_a_day"]
+    assert "not built" not in texts["long_term@one_a_day"]

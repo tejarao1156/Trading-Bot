@@ -57,6 +57,15 @@ modelled and stale prices. The carry rule was decided on 17 Nov 2026 (D5, decisi
 built, read from the operator's "yes to all" at 22:51 ET, which is a reading and not his words about
 the rule. CLAUDE.md section 5 holds the dated entry and says what is not claimed.
 
+**The monthly learner step** (T3.3, ``learner.py``). Once a night, before the replay, the analyser
+looks at the closed lots already in the loop database. Below its floors it writes the word
+``insufficient`` to its own state file (``<out_dir>/rule_loop/learner_state.json``) and nothing else;
+once they are met it acts at most once a calendar month, and a finding is a new version of one rule
+(origin ``learner``, registered as observed, no ``paper_setting``; held while its parent is in the
+forward test). It never fails the night. The
+nightly report also carries the tier drift check (T3.8, ``drift.py``): it reads the own book and the
+local bought-data cache, read only, and buys nothing.
+
 **Unreplayed sessions with no recording** (the bot was down, no judging-tier snapshot, no bars)
 are stored as skipped sessions with the reason; the next replay says the gap is known. A file that
 exists and cannot be read fails the run: the run is recorded failed and the nightly stops.
@@ -92,10 +101,13 @@ from tbot.research import research_daily
 from tbot.shadow_learning.rules import frozen as fz
 from tbot.shadow_learning.rules import interpret, stats, store
 from tbot.shadow_learning.rules import schema as sc
+from tbot.shadow_learning.rules import vocabulary as vocab
 from tbot.shadow_learning.rules.research import (
+    drift,
     exit_record,
     gates,
     inputs,
+    learner,
     loop_db,
     macd_cross_record,
     replay,
@@ -153,6 +165,13 @@ class NightlyConfig:
     switch_values: Mapping[str, Any] | None = None
     """The resolved configuration, when the caller has it (tests); otherwise it is resolved from
     ``env`` and ``config_cache``."""
+    dead_families_path: Path | None = None
+    """The research ledger's dead-family list, for the monthly learner step (T3.3). ``None`` or a
+    file that is not there: the learner finds nothing and says the list is not loaded."""
+    bought_cache: Path | None = None
+    """The local bought-data cache the tier drift check (T3.8) reads, read only. It is scanned only
+    when a bought-tier replay of the controls exists (none does yet: see ``_tier_drift``). ``None``:
+    no cache was named, and the drift check says so."""
 
 
 @dataclass
@@ -635,6 +654,8 @@ def _run_locked(cfg: NightlyConfig, *, now: dt.datetime, clock: Callable[[], dt.
         registry = load_registry(cfg.rules_root)
         _reconcile_retirements(conn, cfg, now, result)
         spend, spend_notes = _spend(cfg)
+        spend_notes = [*spend_notes, *_learner_step(conn, cfg, registry, now=now, clock=clock,
+                                                    swap_free_mb=swap_free_mb, result=result)]
         sessions, plan_notes = _pending_sessions(conn, cfg, registry, now)
         waiting = [n for n in plan_notes if n.startswith("waiting:")]
         result.lines.extend(f"WAITING: {n[len('waiting: '):]}" if n.startswith("waiting:")
@@ -682,6 +703,76 @@ def _run_locked(cfg: NightlyConfig, *, now: dt.datetime, clock: Callable[[], dt.
                           extra_notes=spend_notes, result=result)
     finally:
         conn.close()
+
+
+def _learner_step(conn, cfg: NightlyConfig, registry: Sequence[Registered], *,
+                  now: dt.datetime, clock: Callable[[], dt.datetime],
+                  swap_free_mb: Callable[[], float | None], result: NightlyResult) -> list[str]:
+    """The monthly learn-from-mistakes step (T3.3). It runs once a night and acts at most once a
+    calendar month (below its floors it writes only the word ``insufficient`` to its own state
+    file). It is a step between the replay's own steps: it never fails the night. Returns the notes
+    for the report. A re-run of one session (``--rerun``) skips it."""
+    if cfg.rerun_session is not None:
+        return []
+    why = stop_reason(clock(), started=now, budget_minutes=cfg.budget_minutes,
+                      swap_mb=swap_free_mb(), swap_floor_mb=cfg.swap_floor_mb)
+    if why is not None:
+        result.say(f"learner: not run tonight: {why}")
+        return [f"the monthly learner step did not run ({why}); it runs on a later night"]
+    dead: vocab.DeadFamilies | None = None
+    if cfg.dead_families_path is not None:
+        try:
+            dead = vocab.load_dead_families(cfg.dead_families_path)
+        except ValueError as exc:
+            result.say(f"learner: the dead-family list could not be read ({exc})")
+    try:
+        outcome = learner.run_monthly(
+            conn, out_dir=cfg.out_dir, rules_root=cfg.rules_root, trials_json=cfg.trials_json,
+            registry=[item.rule for item in registry], retired=stage_engine.retired_ids(conn),
+            dead_families=dead, tier=inputs.adapters.JUDGING_TIER, now=now)
+    except learner.LearnerStateDamaged as exc:
+        line = f"learner: STOPPED, its state file is damaged and is not reset: {exc}"
+    except Exception as exc:         # a failing stage is recorded and the night goes on (CLAUDE.md 6)
+        line = f"learner: FAILED ({type(exc).__name__}: {exc}); the replay below goes on"
+    else:
+        for text in outcome.lines():
+            result.say(text)
+        if outcome.status in ("finding", "already_ran") and outcome.finding is not None:
+            finding = outcome.finding
+            how = ("registered as observed" if outcome.registered
+                   else "moot: its parent was retired" if finding.get("moot")
+                   else "held: its parent is in the forward test" if finding.get("pending")
+                   else "NOT registered")
+            return [f"learner {outcome.month}: {outcome.status}; the finding is {how}"]
+        return []
+    result.say(line)
+    return [line]
+
+
+def _tier_drift(conn, cfg: NightlyConfig,
+                bought_replay: drift.TierReplay = drift.bought_tier_not_built) -> dict[str, Any]:
+    """The tier drift check (T3.8) for the report: the sessions held in both the own book and the
+    local bought data, and how many the controls could be compared on. Nothing is bought.
+
+    While the bought-tier replay of the controls does not exist (``drift.bought_tier_not_built``),
+    no session can be compared, so the bought-data cache is NOT scanned (a scan reads the end of
+    every cached file, and of a compressed one the whole file) and the report line says so. With a
+    replay, the cache is scanned. A failure of any part is said in the line: the report is written."""
+    unavailable = {"status": "insufficient", "sessions": 0, "floor": drift.FLOOR_SESSIONS,
+                   "label": drift.LABEL}
+    if bought_replay is drift.bought_tier_not_built:
+        return {**unavailable, "scanned": False, "reads": (
+            "insufficient (0 sessions): the bought-tier replay of the controls (T1.4 bought.py) "
+            "is not built, so the bought-data cache is not scanned and nothing can be compared")}
+    try:
+        bought, bought_note = drift.bought_sessions(cfg.bought_cache)
+        own_dates = drift.own_book_dates(cfg.book_root)
+        return drift.check(own_dates=own_dates, bought=bought, bought_note=bought_note,
+                           own=drift.own_replay_from_db(conn, inputs.adapters.JUDGING_TIER),
+                           bought_replay=bought_replay)
+    except Exception as exc:         # a failing add-on is said in the report; the report is written
+        return {**unavailable, "reads": f"insufficient (0 sessions): the drift check failed "
+                                        f"({type(exc).__name__}: {exc})"}
 
 
 def _failed_report_inputs(day: dt.date, why: str) -> dict[str, Any]:
@@ -1086,7 +1177,9 @@ def _write_report(conn, cfg: NightlyConfig, registry: Sequence[Registered], info
         canary_ok=stage_engine.canary_passed(conn), waits=info.get("waits", {}),
         not_replayable=info.get("not_replayable", {}), coverage=info.get("coverage"),
         spend=spend, notes=[*info.get("notes", []), *extra_notes], growth=growth, tier=tier,
-        macd_cross_record=_macd_cross_summary(conn, day))
+        macd_cross_record=_macd_cross_summary(conn, day),
+        learner=learner.summary(cfg.out_dir),
+        tier_drift=_tier_drift(conn, cfg))
     body = report.build_report(conn, inputs_, now=now)
     dated, _latest, trimmed = report.write_report(cfg.out_dir, body)
     result.report_path = dated

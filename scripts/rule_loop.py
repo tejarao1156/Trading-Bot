@@ -34,7 +34,11 @@ between steps at 09:00 or when free swap is under 1 GB, and does nothing unless 
 backup copy. Its carried state is kept in ``<out-dir>/rule_loop/nightly_state/``, apart from the
 ``replay`` command's folder (``rule_loop/replay/``), so a hand replay never moves the nightly's
 state. It is started by its own LaunchAgent (docs/ops/README.md), which the operator installs.
-``approve`` is the operator's: it sets ``approved = 1`` on an existing S6 promotion row and stores
+Before the replay it runs the monthly learn-from-mistakes step (T3.3: below its floors it writes only
+the word ``insufficient`` to ``<out-dir>/rule_loop/learner_state.json``; a finding is a new rule
+version, origin ``learner``, registered as observed) and the report carries the tier drift check
+(T3.8: the own book against the local bought-data cache, ``--bought-cache``, read only, nothing is
+bought). ``approve`` is the operator's: it sets ``approved = 1`` on an existing S6 promotion row and stores
 his words verbatim. No agent runs it.
 
 **The operator's own rule is registered by him, at a terminal.** ``register`` of a file with
@@ -173,6 +177,9 @@ def build_parser() -> argparse.ArgumentParser:
                               "session is final only after a restart that follows its close; "
                               "default: tbot.lock in the folder of the bot's sqlite_path, "
                               "TBOT_SQLITE_PATH from the bot's environment, else <data-dir>)")
+    nightly.add_argument("--bought-cache", default=None,
+                         help="the local bought-data cache the tier drift check reads, read only "
+                              "and never bought into (default: <data-dir>/databento_cache)")
     nightly.add_argument("--float", type=float, default=5000.0, dest="float_dollars",
                          help="the virtual float of each rule's book (default: %(default)s)")
     nightly.add_argument("--swap-floor-mb", type=float, default=1024.0,
@@ -446,7 +453,9 @@ def _nightly(out: TextIO, args: argparse.Namespace, env: Mapping[str, str] | Non
         ledger_path=Path(args.ledger) if args.ledger else data_dir / "tbot.sqlite3",
         bot_lock=Path(args.bot_lock) if args.bot_lock else None,
         float_dollars=args.float_dollars, swap_floor_mb=args.swap_floor_mb,
-        budget_minutes=args.budget_minutes, max_sessions=args.max_sessions, rerun_session=rerun)
+        budget_minutes=args.budget_minutes, max_sessions=args.max_sessions, rerun_session=rerun,
+        dead_families_path=Path(args.dead_families),
+        bought_cache=Path(args.bought_cache) if args.bought_cache else data_dir / "databento_cache")
     kwargs: dict[str, Any] = {}
     if swap_free_mb is not None:
         kwargs["swap_free_mb"] = swap_free_mb
