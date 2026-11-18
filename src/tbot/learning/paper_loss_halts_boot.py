@@ -30,22 +30,19 @@ import logging
 from collections.abc import Mapping
 from typing import Any
 
-from tbot.config import (
-    PAPER_FRICTION_BUDGET_PINNED,
-    PAPER_LOSS_HALTS_PINNED,
-    paper_loss_halts_off,
-    paper_r7_off,
-)
+from tbot.config import paper_loss_halts_off, paper_r7_off
 from tbot.storage.config_sync import value_sources
 
 log = logging.getLogger(__name__)
 
 __all__ = ["report_paper_loss_switches"]
 
-HALTS_KEY = next(iter(PAPER_LOSS_HALTS_PINNED))
-R7_KEY = next(iter(PAPER_FRICTION_BUDGET_PINNED))
-"""``paper_loss_halts_enabled`` and ``paper_friction_budget_enabled``, read from the pins so this
-file does not spell the keys a second time."""
+HALTS_KEY = "paper_loss_halts_enabled"
+R7_KEY = "paper_friction_budget_enabled"
+"""The two switches. Spelt here, as string constants, because this report READS them off the
+configuration (``config.get(key)``) and ``tests/test_config.py`` counts a DEFAULTS key as read only
+when some module other than ``config.py`` names it; ``test_the_boot_module_names_the_keys_the_pins_hold``
+holds them equal to the keys of the two pins."""
 
 
 def _source(key: str, config: Mapping[str, Any], built_in: Mapping[str, Any],

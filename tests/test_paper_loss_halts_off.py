@@ -675,6 +675,16 @@ def test_the_boot_said_on_when_the_switches_were_on_and_named_a_prod_pin(caplog)
     assert "[environment]" in halts
 
 
+def test_the_boot_module_names_the_keys_the_pins_hold():
+    """The report spells the two keys itself (so ``tests/test_config.py`` sees them read) and they
+    are the keys of the pins and of DEFAULTS, not a drifted copy."""
+    from tbot.learning import paper_loss_halts_boot as boot
+
+    assert boot.HALTS_KEY == next(iter(PAPER_LOSS_HALTS_PINNED)) == HALTS
+    assert boot.R7_KEY == next(iter(PAPER_FRICTION_BUDGET_PINNED)) == R7
+    assert boot.HALTS_KEY in DEFAULTS and boot.R7_KEY in DEFAULTS
+
+
 def test_a_failing_paper_loss_report_stopped_the_boot(caplog):
     with caplog.at_level(logging.ERROR):
         assert report_paper_loss_switches(load_config(env={}), None, {}, {}) == []
