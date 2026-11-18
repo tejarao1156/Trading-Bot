@@ -73,6 +73,7 @@ def pytest_configure(config):
     # drives the hooks by hand in a probe process; no option was given there.
     if config is None or not config.getoption("--network"):
         install_the_third_party_host_guard()
+    ship_the_paper_loss_switches_on_for_the_old_suite()
 
 
 def pytest_unconfigure(config):
@@ -81,6 +82,46 @@ def pytest_unconfigure(config):
     if module is not None:
         module.uninstall()
     uninstall_the_third_party_host_guard()
+    put_the_paper_loss_switches_back()
+
+
+PAPER_LOSS_SWITCHES = ("paper_loss_halts_enabled", "paper_friction_budget_enabled")
+"""PAPER-LOSS-HALTS-OFF (18 Nov 2026): the two paper-account switches, both False as shipped."""
+
+_shipped_paper_loss_switches: dict[str, object] = {}
+"""The two DEFAULTS as shipped (False), kept while the suite runs them True. Empty when the suite
+is not holding them."""
+
+
+def ship_the_paper_loss_switches_on_for_the_old_suite() -> None:
+    """Run the whole session with both paper-loss DEFAULTS True, from COLLECTION onward.
+
+    About sixty test files build the paper configuration at MODULE level
+    (``CFG = {**load_config(env={}), ...}``), which is evaluated at import, before any per-test
+    fixture can patch anything: a patch that lived only in a fixture left those constants carrying
+    the shipped False, and eighteen tests of the kill switch, the drawdown halt and the streak halt
+    silently tested a desk that never halts (found on the first run of PAPER-LOSS-HALTS-OFF). So the
+    two values are set here, in ``pytest_configure``, and put back in ``pytest_unconfigure``. The
+    one test that reads the shipped default asks for ``real_paper_loss_switches``.
+    """
+    try:
+        from tbot.config import DEFAULTS
+    except Exception:                  # a probe process with no tbot on its path: nothing to hold
+        return
+    for key in PAPER_LOSS_SWITCHES:
+        if key in DEFAULTS and key not in _shipped_paper_loss_switches:
+            _shipped_paper_loss_switches[key] = DEFAULTS[key]
+            DEFAULTS[key] = True
+
+
+def put_the_paper_loss_switches_back() -> None:
+    try:
+        from tbot.config import DEFAULTS
+    except Exception:
+        return
+    for key, value in _shipped_paper_loss_switches.items():
+        DEFAULTS[key] = value
+    _shipped_paper_loss_switches.clear()
 
 
 # ----------------------------------------- no test reaches a third-party host
@@ -1189,17 +1230,22 @@ def _the_paper_loss_switches_are_on_unless_a_test_asks(request, monkeypatch):
     ``paper_friction_budget_enabled`` False on paper. About sixty test files build the paper
     configuration with ``load_config(env={})`` and were written when the kill switch, the drawdown
     halt, the losing-days halt and R7 always ran; with the shipped False they would each test a
-    desk that never halts. So every test runs with both DEFAULTS True (the old behaviour, byte for
-    byte), unless the test requests ``real_paper_loss_switches`` or sets the key itself on the
-    configuration it builds. ``test_the_paper_default_still_halted_paper_trading`` reads the
-    shipped value so a mutant default of True is caught here, not hidden.
+    desk that never halts. So the whole session runs with both DEFAULTS True
+    (:func:`ship_the_paper_loss_switches_on_for_the_old_suite`, from collection, so module-level
+    configurations carry it too) and this fixture holds them True for the length of each test --
+    unless the test requests ``real_paper_loss_switches``, in which case it reads them as shipped, or
+    sets the key itself on the configuration it builds.
+    ``test_the_paper_default_still_halted_paper_trading`` reads the shipped value so a mutant default
+    of True is caught here, not hidden.
     """
-    if "real_paper_loss_switches" in request.fixturenames:
-        return
     from tbot.config import DEFAULTS
 
-    monkeypatch.setitem(DEFAULTS, "paper_loss_halts_enabled", True)
-    monkeypatch.setitem(DEFAULTS, "paper_friction_budget_enabled", True)
+    if "real_paper_loss_switches" in request.fixturenames:
+        for key in PAPER_LOSS_SWITCHES:
+            monkeypatch.setitem(DEFAULTS, key, _shipped_paper_loss_switches.get(key, DEFAULTS[key]))
+        return
+    for key in PAPER_LOSS_SWITCHES:
+        monkeypatch.setitem(DEFAULTS, key, True)
 
 
 @pytest.fixture(autouse=True)
