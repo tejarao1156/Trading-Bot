@@ -166,6 +166,31 @@ own recorded book had no quote update at all inside 60 s for 7% of the low-delta
 contract may sit on the cycle's mark more often than a fast one; the recorder's `quote_age_s` and
 `mark_gap` fields are what will say, after the first session that runs the watch.
 
+## The in-cycle read (HELD-WATCH-ACT, 17 Nov 2026): the engine's own read, not the watch's tick
+
+`held_watch_mode: act` stays reserved and refused. What the operator approved at 22:51 ET on 17 Nov
+2026 ("yes to all", to "Change B: the stop and target act on the watcher's prices (D3)") is built
+as a different thing, under a key of its own, `held_read_mode` (`off`, `shadow`, `act`; paper
+default `act`; a prod profile or any real-money credential runs `off`). Why not the watch's tick
+(option 1 of `docs/audit/research/held-watch-act-2026-11-17.md`): a tick is 8 to 190 s old at the
+exit stage, usable in 18 of 68 cycles on 17 Nov, and the watch is silent exactly when the scan is
+failing (its gate holds while the shared reader counts a failure). So the engine asks once, itself.
+
+* **When.** Only for a held `long_term` lot at this broker's venue whose chain quote is missing or
+  older than the exits' fresh-bid bound (30 s), inside the session. A healthy cycle sends nothing.
+* **What.** `Engine._held_read_picks`, at the top of `_run_exits`, calls `held_reads`
+  (`tbot.data.webull_held_read.HeldReader`): one batched option request on the shared reader
+  (`WebullQuotes.held_snapshot`, the watch's request behind a gate that holds only for an open
+  breaker), counted on the scan's own rolling window before it is sent and never waited for.
+* **The price.** The lot's quote AND its mark both come from that one read (a stale level beside a
+  fresh spread fires a false stop); the decision is the same `long_term_exits.decide`, the order is
+  the same one `broker.submit` in the same loop, and the age is measured at the instant of the
+  decision, not at the receipt. Two-sided, stamped, stamp at most 5 s ahead of the clock, at most
+  30 s old, or no sale.
+* **Not here.** No other strategy's lot is read. The cycle's own marks (equity, kill switch,
+  drawdown) are unchanged. No confirmation rule for a stop (decision O2 of the brief, open). The
+  dashboard's stale-mark labelling (Q1) is a separate change.
+
 ## Not built here (part B and later, named so nobody mistakes the key for it)
 
 `act` (the engine's exit action on a tick), `_exit_one`, `marks_from`, the confirmation rule, the

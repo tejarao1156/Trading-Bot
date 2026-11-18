@@ -45,7 +45,7 @@ from tbot.broker.base import (
     protective_client_order_id,
 )
 from tbot.compute.timeto import expiry_moment, market_date
-from tbot.config import PROD
+from tbot.config import HELD_READ_MODES, PROD
 from tbot.data.chain import ChainSnapshot
 from tbot.data.events import (
     TSLA_SCHEDULE,
@@ -53,6 +53,7 @@ from tbot.data.events import (
     macro_schedule_coverage,
     next_scheduled,
 )
+from tbot.data.held_read import HeldRead, HeldReadResult, held_read_age_s
 from tbot.data.news import NewsCluster, NewsItem, cluster_items, score_cluster
 from tbot.learning.tier_promotion import promoted_strategies as _promoted_strategies
 from tbot.learning.tier_promotion import strategy_group_of as _strategy_group_of
@@ -927,6 +928,25 @@ class Engine:
 
     Defaults to nothing, so an engine constructed without it behaves exactly as
     before. See :meth:`_safe_held_quotes` for why the exit path needs it.
+    """
+    held_reads: Callable[[list[str]], HeldReadResult] | None = None
+    """The in-cycle read of the held contracts that have no fresh chain quote, or ``None``.
+
+    HELD-WATCH-ACT (17 Nov 2026, paper account only). ``None`` (the default, and every
+    construction that does not name it: the tests, the lab, a replay, a reporting process, any
+    host whose ``held_read_mode`` is ``off`` or pinned off) means the exit stage is exactly what it
+    was. When wired (``app.build`` hands in a :class:`~tbot.data.webull_held_read.HeldReader`,
+    only for a mode other than ``off`` and never on a prod profile), :meth:`_run_exits` asks it
+    ONCE per cycle, just before the exit stage, for the ``long_term`` lots whose chain quote is
+    missing or older than the exits' own fresh-bid bound, and in mode ``act`` prices those lots'
+    exits off what comes back (:meth:`_held_read_picks`).
+
+    **Writer:** the :class:`HeldReader`, which sends one batched request on the shared Webull
+    reader and the shared request window. **Reader:** :meth:`_run_exits`, into the SAME
+    ``long_term_exits.decide`` and the SAME order path as every other exit -- there is no second
+    way to send an order. **Across a restart:** nothing is remembered and nothing needs to be: the
+    first cycle's read asks again. **Which venue:** only a lot this broker is the venue for
+    (:meth:`_venue_refusal`) is read.
     """
     fetch_bars: Callable[[dt.datetime], Any] | None = None
     """The CLOSED 1-minute bars of the underlying the chart-reading exit reads, or ``None``.
@@ -4366,6 +4386,47 @@ class Engine:
         by_symbol = self._held_quote_map(snapshot, now, remembered=from_memory,
                                          book_by_symbol=book_by_symbol,
                                          age_by_symbol=age_by_symbol)
+        # HELD-WATCH-ACT (17 Nov 2026): a `long_term` lot with no fresh chain quote is priced off
+        # ONE read of its own contract sent right here, before any exit is decided -- both its
+        # quote AND its mark come from that read (never a stale level beside a fresh spread), the
+        # exit decision below is the same `long_term_exits.decide` and the order path below is the
+        # same one, and with the mode `off`, no wiring, or no lot short of a fresh quote this is a
+        # no-op (`held_picks` empty, `exit_marks` IS `marks`).
+        #
+        # How old the quote each held lot would be sold off is, computed ONCE here and read twice:
+        # by the held read's "is this lot short of a fresh quote" test just below and by the
+        # per-position loop. (It used to be computed inside the loop; it is here so the one
+        # `quote_age_for` call this stage makes stays in this function, where the structural guard
+        # `test_every_exit_in_the_tree_reads_the_whole_book_age_of_an_unstamped_row` classifies it.)
+        # `quote_age_s` mirrors `age_by_symbol`'s own rule (`_held_quote_map`'s docstring): a
+        # history/remembered answer reads the age already computed for it (an unstamped one as
+        # "unknown", never as fresh); this cycle's own fresh snapshot quote reads its age through
+        # `ChainSnapshot.quote_age_for`, the *per-contract*, worse-of-book-and-vendor-stamp age --
+        # never the book's flat `data_age_s` alone, which is the exact spelling
+        # `test_every_order_intent_in_the_tree_reads_the_per_contract_age` refuses anywhere in this
+        # tree (it is what left R9 unable to ever read a real measurement); and no quote at all this
+        # cycle -- the position dropped out of every layer -- is unknown too, never assumed fresh off
+        # the book it is not in.
+        quote_ages: dict[str, float | None] = {}
+        for held_lot in self.portfolio.open_positions:
+            held_occ = held_lot.occ_symbol
+            held_quote = by_symbol.get(held_occ)
+            if held_occ in age_by_symbol:
+                _quote_age = age_by_symbol[held_occ]
+                quote_ages[held_occ] = None if math.isinf(_quote_age) else _quote_age
+            elif snapshot is not None and held_quote is not None:
+                # A SELL never acts on an age inferred from neighbours: an
+                # unstamped row keeps the whole book's oldest stamp
+                # (DATA-AGE-BAND), the band reading is for entries only.
+                quote_ages[held_occ] = snapshot.quote_age_for(
+                    held_quote, unstamped_scope="whole_book")
+            else:
+                quote_ages[held_occ] = None
+        held_picks = self._held_read_picks(now, by_symbol, quote_ages, age_by_symbol,
+                                           book_by_symbol, from_memory)
+        exit_marks = marks
+        if held_picks:
+            exit_marks = {**marks, **{occ: pick.mark for occ, pick in held_picks.items()}}
         # VAL-3 survivor 2: an exit line said what fired and what it fired on,
         # never how old the book behind it was. After Webull is armed,
         # `snapshot.source` flips between `webull_chain` (seconds old,
@@ -4499,7 +4560,7 @@ class Engine:
                                    "to close", book=book)
                     continue
                 quote = by_symbol.get(pos.occ_symbol)
-                mark = marks.get(pos.occ_symbol)
+                mark = exit_marks.get(pos.occ_symbol)
                 # Computed once and used twice, which is the whole point.
                 #
                 # This was built for the trigger and thrown away, and
@@ -4516,30 +4577,17 @@ class Engine:
                 # is computed every cycle, for every open position that
                 # reaches this point, through the exact functions the
                 # research replay's `ExitLadder.observe` calls -- one
-                # implementation. `quote_age_s` mirrors `age_by_symbol`'s own
-                # rule (`_held_quote_map`'s docstring): a history/remembered
-                # answer reads the age already computed for it (an unstamped
-                # one as "unknown", never as fresh); this cycle's own fresh
-                # snapshot quote reads its age through
-                # `ChainSnapshot.quote_age_for`, the *per-contract*,
-                # worse-of-book-and-vendor-stamp age -- never the book's flat
-                # `data_age_s` alone, which is the exact spelling
-                # `test_every_order_intent_in_the_tree_reads_the_per_contract_age`
-                # refuses anywhere in this tree (it is what left R9 unable to
-                # ever read a real measurement); and no quote at all this
-                # cycle -- the position dropped out of every layer -- is
-                # unknown too, never assumed fresh off the book it is not in.
-                if pos.occ_symbol in age_by_symbol:
-                    _quote_age = age_by_symbol[pos.occ_symbol]
-                    quote_age_s = None if math.isinf(_quote_age) else _quote_age
-                elif snapshot is not None and quote is not None:
-                    # A SELL never acts on an age inferred from neighbours: an
-                    # unstamped row keeps the whole book's oldest stamp
-                    # (DATA-AGE-BAND), the band reading is for entries only.
-                    quote_age_s = snapshot.quote_age_for(
-                        quote, unstamped_scope="whole_book")
+                # implementation. `quote_age_s` is the age computed above, in
+                # `quote_ages` (see the comment there).
+                held_pick = held_picks.get(pos.occ_symbol)
+                if held_pick is not None:
+                    # HELD-WATCH-ACT: the age of the venue's own stamp at THIS instant, the one
+                    # the decision is made at -- not at the instant the read was received, and
+                    # not at the cycle's start. `None` (no stamp, a stamp ahead of the clock)
+                    # is "no age", which every exit rule reads as stale: no sale.
+                    quote_age_s = held_read_age_s(held_pick, self._wall_now())
                 else:
-                    quote_age_s = None
+                    quote_age_s = quote_ages.get(pos.occ_symbol)
                 # RECORD ONLY: this cycle's bid/ask/mark for this lot, off the exact
                 # `quote`/`mark` the exit decision below is about to use -- there was no
                 # stored price between a position's entry and its exit before this. Its own
@@ -4808,6 +4856,14 @@ class Engine:
                 else:
                     self.last_exit_look[pos.occ_symbol] = (
                         str(decision.reason), decision.detail)
+                if held_pick is not None:
+                    # HELD-WATCH-ACT: where the operator looks (`/api/positions` serves this text
+                    # as `exit_detail`), say what the decision above was priced off.
+                    reason_text, detail_text = self.last_exit_look[pos.occ_symbol]
+                    self.last_exit_look[pos.occ_symbol] = (
+                        reason_text,
+                        detail_text + " | priced off " + (book_by_symbol.get(pos.occ_symbol)
+                                                          or "an in-cycle held read"))
                 if ((giveback_reading is not None or trend_verdict is not None
                         or macd_rsi_verdict is not None)
                         and not decision.should_close and self.exit_rules is not None):
@@ -6987,6 +7043,127 @@ class Engine:
         return (f"LOSING STREAK HALT: {record.reason or streak.describe()} "
                 f"(now: {len(streak.days)} day(s), "
                 f"${streak.total_lost:,.2f} lost)")
+
+    def _wall_now(self) -> dt.datetime:
+        """The host's wall clock (aware), through the same pair the sleep guard reads, so a test
+        steers it without sleeping. Never the cycle's ``now``: that is when the cycle started."""
+        return (self.host_clock or real_host_clock)()[0]
+
+    def _held_read_mode(self) -> str:
+        """``act``, ``shadow`` or ``off``: what this process does with an in-cycle held read.
+
+        Strict on purpose, at the engine as well as at the doors that already validate it
+        (:data:`tbot.config.HELD_READ_MODES`): only the exact lower-case string ``act`` or
+        ``shadow`` counts, a missing or unreadable value is ``off``, and a prod profile is ``off``
+        whatever the dict says -- the pin (``HELD_READ_PINNED``) is applied at every door, and this
+        is the second lock behind them.
+        """
+        if self.held_reads is None or self.config.get("profile") == PROD:
+            return "off"
+        mode = self.config.get("held_read_mode")
+        if type(mode) is str and mode in HELD_READ_MODES and mode != "off":
+            return mode
+        return "off"
+
+    def _held_read_picks(self, now: dt.datetime, by_symbol: dict,
+                         quote_ages: dict[str, float | None], age_by_symbol: dict[str, float],
+                         book_by_symbol: dict[str, str | None],
+                         from_memory: set[str]) -> dict[str, HeldRead]:
+        """Read the held contracts this cycle's book has no fresh quote for; return the usable ones.
+
+        HELD-WATCH-ACT (17 Nov 2026). ``{}`` -- and nothing asked, nothing logged, nothing
+        changed -- with the mode ``off`` or no reader wired, outside the exchange's session, and
+        when every ``long_term`` lot already has a chain quote within the exits' own fresh-bid
+        bound (``ExitRules.trail_max_quote_age_s``): a healthy cycle spends no request on this.
+
+        **Which lots.** An open LONG lot the ``long_term`` strategy opened, at a venue this broker
+        is the venue for (:meth:`_venue_refusal`), whose quote is missing or older than the bound.
+        No other strategy's lot is read: their exit ladder is untouched by this change.
+
+        **What a usable read is.** The venue answered two-sided, stamped, with the stamp no more
+        than :data:`~tbot.data.held_read.MAX_STAMP_AHEAD_S` ahead of the clock, and its age NOW is
+        within the bound. Anything else is a stated gap in the cycle's findings and the lot is
+        priced as it was: no sale off a price nobody can date.
+
+        **One source per lot.** For a usable read this fills ``by_symbol`` (the quote the sell is
+        priced off) and ``book_by_symbol`` (its provenance) from the read, drops the lot from the
+        history/remembered bookkeeping (``age_by_symbol``, ``from_memory``: it is no longer priced
+        off them), and the caller takes the MARK from the same read -- never a stale mark beside a
+        fresh spread, which fires a false stop.
+
+        In ``shadow`` the request is sent and logged and NOTHING is changed.
+        """
+        mode = self._held_read_mode()
+        if mode == "off" or self.exit_rules is None or not self._in_session(now):
+            return {}
+        bound = float(self.exit_rules.trail_max_quote_age_s)
+        needing: list[str] = []
+        for pos in self.portfolio.open_positions:
+            if pos.quantity <= 0 or not self._is_long_term_lot(pos):
+                continue
+            if self._venue_refusal(pos.occ_symbol) is not None:
+                continue
+            quote = by_symbol.get(pos.occ_symbol)
+            age = quote_ages.get(pos.occ_symbol)
+            if quote is not None and age is not None and 0.0 <= age <= bound:
+                continue                        # the book already has a fresh quote for it
+            needing.append(pos.occ_symbol)
+        if not needing:
+            return {}
+        try:
+            result = self.held_reads(sorted(set(needing)))
+        except Exception as exc:                # the reader never raises; a fake might
+            log.exception("held read: the reader raised; the exit stage prices off what it had")
+            self._exit_stage_findings.append(
+                f"HELD READ FAILED: the in-cycle read of {', '.join(sorted(set(needing)))} "
+                f"raised {type(exc).__name__}; no lot was priced off it this cycle.")
+            return {}
+        wall_now = self._wall_now()
+        picks: dict[str, HeldRead] = {}
+        for occ in sorted(set(needing)):
+            read = result.reads.get(occ)
+            age = held_read_age_s(read, wall_now)
+            if age is not None and age <= bound:
+                picks[occ] = read
+                continue
+            if result.skipped is not None:
+                why = f"nothing was asked ({result.skipped})"
+            elif read is None:
+                why = "the venue did not answer for it"
+            elif read.gap is not None:
+                why = read.gap
+            elif age is None:
+                why = ("the quote's stamp is missing, or is ahead of this machine's clock by more "
+                       "than the bound, so its age is unknown")
+            else:
+                why = f"its stamp is {age:.0f}s old, past the {bound:.0f}s the exits accept"
+            tag = "HELD READ" if mode == "act" else "HELD READ (shadow, decides nothing)"
+            self._exit_stage_findings.append(
+                f"{tag}: {occ} has no fresh chain quote and the in-cycle read gave nothing "
+                f"to sell on ({why}).")
+        log.info("held read (%s): %d lot(s) short of a fresh quote, %d request(s), %s ms, %d "
+                 "usable%s", mode, len(set(needing)), result.requests,
+                 "-" if result.latency_ms is None else f"{result.latency_ms:.0f}",
+                 len(picks), "" if result.skipped is None else f"; skipped: {result.skipped}")
+        if mode != "act":
+            return {}
+        for occ, read in picks.items():
+            by_symbol[occ] = read.quote
+            age_by_symbol.pop(occ, None)
+            from_memory.discard(occ)
+            age = held_read_age_s(read, wall_now)
+            book_by_symbol[occ] = (f"webull held read {age:.0f}s measured"
+                                   if age is not None else "webull held read")
+        return picks
+
+    @staticmethod
+    def _in_session(now: dt.datetime) -> bool:
+        """Is ``now`` inside the exchange's regular session (from the calendar, the Eastern date,
+        half-open ``[open, close)``)? The one question the in-cycle read asks of the clock: it
+        reads nothing outside the session, where the quotes are frozen and nothing is sold."""
+        local = now.astimezone(ET)
+        session = session_for(local.date())
+        return session is not None and session.contains(local)
 
     def _held_quote_map(self, snapshot: ChainSnapshot | None,
                         now: dt.datetime | None = None, *,

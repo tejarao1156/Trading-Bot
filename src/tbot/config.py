@@ -49,6 +49,9 @@ __all__ = [
     "EXIT_FILL_RANGES",
     "EXIT_FILL_ROLLBACK",
     "GIVEBACK_RANGES",
+    "HELD_READ_MODES",
+    "HELD_READ_PINNED",
+    "HELD_READ_ROLLBACK",
     "HELD_WATCH_ACT_REFUSAL",
     "HELD_WATCH_MODES",
     "HELD_WATCH_RANGES",
@@ -820,6 +823,29 @@ DEFAULTS: dict[str, Any] = {
     "held_watch_seconds": 5.0,
     "held_watch_max_requests_per_60s": 12,
     "held_watch_suspend_warm": True,
+    # --- the held-contract read at the exit stage (HELD-WATCH-ACT, 17 Nov 2026) ---
+    #
+    # The operator, 17 Nov 2026 22:51 ET, to the row "Change B: the stop and target act on the
+    # watcher's prices (D3)": "yes to all". On 17 Nov a `long_term` lot could neither stop out nor
+    # take profit for 69 cycles in a row, because the chain scan was refused and `long_term_exits.
+    # decide` sells only off a fresh PRINTED bid. This is the engine's own, in-cycle answer: when a
+    # held `long_term` lot has no fresh chain quote, ONE batched read of the held contracts is sent
+    # just before the exit stage and the lot is priced off it, through the SAME exit decision and
+    # the SAME order path as every other exit (`docs/audit/research/held-watch-act-2026-11-17.md`,
+    # option 2). It does not read the watch's last tick (a tick is 8 to 190 s old at the exit stage
+    # and the watch is silent exactly when the scan is failing), and it is not a second way to send
+    # an order.
+    #
+    #   held_read_mode   "act": the read prices the lot's exit. "shadow": the read is sent and
+    #       logged and decides nothing. "off": the exit stage is exactly what it was. A NEW key on
+    #       purpose, beside `held_watch_mode`: a row seeded at that key's old default `publish`
+    #       outranks a changed default, and a key nobody has seen has no stale row to hold it
+    #       off. Rows and TBOT_HELD_READ_MODE accept these three only; an unreadable one reads
+    #       `off`, never the nearest mode. Rollback is ONE row to SET (not to clear: the default
+    #       is `act`), then a restart -- `config_sync` keeps it (`HELD_READ_ROLLBACK`). A prod
+    #       profile, or any real-money venue's credentials, runs `off` whatever a row or a line
+    #       says (`HELD_READ_PINNED`).
+    "held_read_mode": "act",
     "chain_poll_seconds": 120,
     "news_poll_seconds": 60,
     # How many news feeds may be in flight at once, and the wall clock for the
@@ -2501,6 +2527,40 @@ default is ``publish``, so deleting the ``off`` row re-seeds it and silently und
 :func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it.
 """
 
+HELD_READ_MODES: tuple[str, ...] = ("off", "shadow", "act")
+"""The values ``held_read_mode`` may hold, from ANY source (HELD-WATCH-ACT, 17 Nov 2026).
+
+Declared once and read by every door: ``config_table.FORMATS`` (a shared settings row), the
+environment door (``TBOT_HELD_READ_MODE``), the prod pin and the engine. ``off`` reads nothing;
+``shadow`` sends the in-cycle read and logs what it said, and decides nothing; ``act`` prices a
+``long_term`` lot's exit off it. A word that is none of the three is NEVER read as the nearest one:
+it reads ``off``, the reading that can only sell less
+(``test_an_unreadable_held_read_mode_was_read_as_the_nearest_mode``).
+"""
+
+HELD_READ_PINNED: dict[str, Any] = {"held_read_mode": "off"}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (HELD-WATCH-ACT).
+
+The read makes a held lot sellable on a price the chain scan did not produce, which is the paper
+account's own decision (the operator's, 17 Nov 2026) and rests on no measured edge. A prod profile,
+or any real-money venue's credentials, runs it OFF at every door (a ``TBOT_*`` line, a settings row
+and the boot's own path). A separate dict from :data:`PROD_PINNED` on purpose, as
+:data:`LONG_TERM_PINNED` is: that one is held to an exact equality by
+``test_the_prod_pins_and_floors_come_from_the_documented_rollback``. :func:`enforce_profile` applies
+it after the environment AND after the settings table, judged by exact string equality so a
+``True``, a number or ``Act`` does not slip by.
+"""
+
+HELD_READ_ROLLBACK: dict[str, Any] = {"held_read_mode": "off"}
+"""The one row that puts the exit stage back exactly as it was (HELD-WATCH-ACT).
+
+A row to **keep**, not to clear: the built-in default is ``act``, so deleting the ``off`` row
+re-seeds it and silently undoes the rollback. The key is NEW, so no old default can have seeded a
+stale ``off`` and a row at this value is always the operator going back.
+:func:`standing_rollback_rows` names it (and a ``shadow`` row) so :mod:`tbot.storage.config_sync`
+leaves it through a bare ``--apply``. Then a restart.
+"""
+
 PROD_HELD_WATCH: dict[str, Any] = {
     "mode_ceiling": "publish",
     "seconds_floor": 5.0,
@@ -3777,6 +3837,15 @@ def _refuse_meaningless(env_name: str, key: str, value: Any) -> Any:
             return normal
         why = f"is not one of {list(CHART_GATE_MODES)}"
         replacement = DEFAULTS["chart_gate_mode"]
+    elif key == "held_read_mode":
+        # HELD-WATCH-ACT: an unreadable mode is NEVER read as the nearest real one. It is refused
+        # at ERROR and the read is OFF -- the exit stage as it was, the reading that can only sell
+        # less -- not `act` (the shipped default) and not `shadow`.
+        normal = str(value).strip().lower()
+        if normal in HELD_READ_MODES:
+            return normal
+        why = f"is not one of {list(HELD_READ_MODES)}"
+        replacement = "off"
     elif key == "held_watch_mode":
         # Two spellings are real and `act` is not one of them (HELD-WATCH-A). An unreadable mode
         # is read as OFF -- the loop as it was -- never as `publish`: a value the operator typed
@@ -3911,6 +3980,15 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # either and re-seed the paper default (True) under the rollback. A bool only, judged with `is`.
     for rollback in (RULE_LOOP_ROLLBACK, RULE_PROMOTION_GATE_ROLLBACK):
         kept |= frozenset(k for k, v in rollback.items() if k in rows and rows[k] is v)
+    # HELD-WATCH-ACT (17 Nov 2026): the way back is one row (`held_read_mode` off), a NEW key with
+    # no stale seeded copy, deliberate in either state of every switch above; a bare `--apply`
+    # would delete it and re-seed `act` under the operator's rollback. `shadow` is a deliberate
+    # row too (the read is sent and decides nothing). A string only, judged by exact equality, so
+    # `Off` or a number is not the operator going back.
+    kept |= frozenset(k for k, v in HELD_READ_ROLLBACK.items()
+                      if k in rows and type(rows[k]) is str and rows[k] == v)
+    if type(rows.get("held_read_mode")) is str and rows["held_read_mode"] == "shadow":
+        kept |= frozenset({"held_read_mode"})
     return kept | watch | exit_fill
 
 
@@ -4252,6 +4330,18 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r is the paper account's long-term strategy; using %r. The "
                     "operator's long-term rule runs on paper only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # HELD-WATCH-ACT (17 Nov 2026): the in-cycle held-contract read makes a held lot sellable
+        # on a price the chain scan did not produce. It is the paper account's own decision and
+        # rests on no measured edge, so a prod profile (or any real-money venue's credentials)
+        # runs it OFF at every door. Judged by exact string equality, so a `True`, a number or
+        # `Act` does not slip by.
+        for key, pinned in HELD_READ_PINNED.items():
+            if key in cfg and not (type(cfg[key]) is str and cfg[key] == pinned):
+                log.warning(
+                    "prod: %s=%r is the paper account's held-contract read; using %r. Selling "
+                    "a held lot off a read the chain scan did not produce is paper-only",
+                    key, cfg[key], pinned)
                 cfg[key] = pinned
         # R17-SAME-DAY (19 Oct 2026): opening R17's earnings blackout to same-day trades is the
         # paper account's own decision and rests on no measurement. A prod profile (or any

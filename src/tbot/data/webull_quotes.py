@@ -2741,6 +2741,29 @@ class WebullQuotes:
             return "the reader's breaker state could not be read"
         return None
 
+    def held_hold_reason(self) -> str | None:
+        """Why the engine's in-cycle held read must not ask the venue right now, or ``None``.
+
+        HELD-WATCH-ACT (17 Nov 2026). The sibling of :meth:`watch_hold_reason` with ONE reason
+        fewer, and the missing one is the point. The watch holds whenever the shared reader is
+        counting failures ("the cycle's own request is the probe"); the held read IS a cycle
+        request, sent right before the exit stage, and the cycles that need it are exactly the
+        ones whose scan has just timed out (75 scan timeouts in the 68 minutes the research
+        measured, 25 of 68 idle gaps with no watch tick at all). So it holds for the two reasons
+        that mean the host is saying no: the shared breaker is open (a 429 or a run of failures:
+        the scan's own cooldown, which this read does not shorten), or the watch's own transient
+        breaker is open. Never raises -- an unreadable state is a reason to wait.
+        """
+        try:
+            if self._breaker_open():
+                return self.breaker_reason() or "the reader's breaker is open"
+            if self._watch_breaker_open():
+                remaining = max(0.0, (self._watch_open_until or 0.0) - self._clock())
+                return f"{self._endpoint}: watch breaker open ({remaining:.0f}s)"
+        except Exception:
+            return "the reader's breaker state could not be read"
+        return None
+
     def _record_watch_success(self, source: str = "snapshot") -> None:
         """The host answered a watch request to ``source``. Closes the WATCH breaker only: an
         answer to a request the scan did not send is not evidence the shared reader's run is
@@ -2793,12 +2816,34 @@ class WebullQuotes:
         for a row with no bid or no ask): unknown is not a price. ONE failed request ends the
         call, so a struggling host is asked once per tick and never in a burst.
         """
+        return self._held_batches(symbols, self.watch_hold_reason)
+
+    def held_snapshot(self, symbols: list[str]) -> dict[str, Snapshot]:
+        """Quotes for these held OCC symbols, for the engine's in-cycle read. Never raises.
+
+        HELD-WATCH-ACT (17 Nov 2026). :meth:`watch_snapshot`'s request, byte for byte (the same
+        SDK call, the same row reader, the same watch-breaker bookkeeping: a timeout is this
+        path's alone, anything else goes through :meth:`_record_failure`, so a 429 still opens
+        the shared breaker for its full cooldown), behind :meth:`held_hold_reason` instead of
+        :meth:`watch_hold_reason`. That is the whole reason this method exists: the watch's gate
+        refuses while the shared reader is counting failures, which is the state of every cycle
+        whose scan has just timed out -- the cycles that need a price for a held lot. A symbol
+        the venue did not answer, or answered one-sidedly, is absent: unknown is not a price.
+        """
+        return self._held_batches(symbols, self.held_hold_reason)
+
+    def _held_batches(self, symbols: list[str],
+                      hold_reason: Callable[[], str | None]) -> dict[str, Snapshot]:
+        """The one request loop behind :meth:`watch_snapshot` and :meth:`held_snapshot`: one batch
+        of at most :data:`MAX_SYMBOLS_PER_REQUEST` at a time, each checked against ``hold_reason``
+        first, ONE failed request ending the call. Two gates, one loop, so the two paths cannot
+        drift in what they send or how a failure is booked."""
         if not symbols:
             return {}
         wanted = list(symbols)
         out: dict[str, Snapshot] = {}
         for i in range(0, len(wanted), MAX_SYMBOLS_PER_REQUEST):
-            if self.watch_hold_reason() is not None:
+            if hold_reason() is not None:
                 break
             batch = wanted[i:i + MAX_SYMBOLS_PER_REQUEST]
             sent_at = self._clock()

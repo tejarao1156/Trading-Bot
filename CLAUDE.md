@@ -730,6 +730,92 @@ request conflicts with one, say so before building.
   `tests/test_long_term_trend_shadow.py`, `tests/test_long_term_trend_shadow_app_wiring.py`,
   `tests/test_long_term_trend_shadow_cannot_reach_the_live_desk.py`,
   `tests/test_engine_long_term_exit_snapshot.py` (extended).
+  *Held-contract read at the exit stage, 2026-11-17 (HELD-WATCH-ACT), paper account only:* the
+  operator's words, 17 Nov 2026, 22:51 ET: the row read "Change B: the stop and target act on the
+  watcher's prices (D3)" and his answer was "yes to all". The problem it answers, measured on
+  17 Nov 2026 (`docs/audit/research/held-watch-act-2026-11-17.md`): two `long_term` lots could neither
+  stop out nor take profit for 69 cycles in a row, 09:30 to 10:38 ET. The chain scan was refused, the
+  exit stage held only a quote 4,929 s old, and `long_term_exits.decide` sells only off a FRESH,
+  PRINTED bid, so every cycle read HOLD. **Read in good faith, and said plainly: "the watcher's
+  prices" is built as the bot's own read of the same held contracts, through the same reader and the
+  same judge (`judge_held_quote`) the watch uses, sent inside the cycle -- not as the watch's last
+  tick.** The brief measured the tick option: a tick is 8 to 190 s old at the exit stage, it meets the
+  30 s bound in 18 of 68 cycles, and the watch is silent exactly when the scan is failing (its gate
+  holds while the shared reader counts a failure). `held_watch_mode: act` stays reserved and refused
+  ("act is not built yet", unchanged): nothing here lets a tick call the exit code.
+  What changes: (1) a NEW key `held_read_mode`, `off` / `shadow` / `act`, paper default `act` (the
+  operator asked for this behaviour by name), beside `held_watch_mode` on purpose -- a row seeded at
+  that key's old default `publish` would outrank a changed default, and a new key has no stale row;
+  (2) at the top of `Engine._run_exits`, a held `long_term` lot at this broker's venue whose chain
+  quote is missing or older than the exits' own fresh-bid bound (30 s) is read: ONE batched request
+  (`tbot.data.webull_held_read.HeldReader`, `Engine.held_reads`), sent before any exit is decided,
+  inside the session, counted on the scan's own rolling 60-per-60-s window BEFORE it goes, and
+  never waited for (a full window, an open breaker or no reader path is a stated skip); a healthy
+  cycle sends nothing, and the most one cycle sends is one request; (3) the lot's quote AND its mark
+  both come from that one read -- never a stale mark beside a fresh spread, which fires a false stop
+  (`test_a_stale_mark_was_paired_with_a_fresh_spread`) -- and the exit decision is the SAME
+  `long_term_exits.decide`, the order is the SAME `broker.submit` in the SAME loop (one lot, one
+  order: `test_two_exit_orders_went_out_for_one_lot`); (4) it sells only off a read that is
+  two-sided, carries the venue's own stamp, has a stamp no more than 5 s ahead of this machine's
+  clock (the repo's general bound is 30 s and a stamp 29 s ahead reads as age 0; 0 of 1,288 held
+  quotes on 16 and 17 Nov had one), and whose age -- measured at the instant the decision is made,
+  never at receipt and never at the cycle's start -- is at most the exits' 30 s. No bid, no stamp,
+  a one-sided quote or a stamp that cannot be dated is no sale: unknown is not zero.
+  **Not changed:** what the bot buys; the chain fetch (`webull_chain.py` is untouched; the builder's
+  request window is handed to the reader at the one wiring site in `app.py`); every other strategy's
+  lot (the shared ladder, including its optional rungs, is untouched: the brief's wider reading was
+  not built); the cycle's own marks (equity, the kill switch and the drawdown gate still read the
+  carried marks -- a separate step); `long_term_exits.decide` itself. `webull_quotes.py` was
+  touched for one reason: the watch's gate (`watch_hold_reason`) holds while the shared reader is
+  counting failures, which is the state of every cycle whose scan has just timed out -- the cycles
+  that need this read -- so `WebullQuotes.held_snapshot` is `watch_snapshot`'s request, byte for
+  byte (one shared loop, `_held_batches`), behind `held_hold_reason`, which holds only for an open
+  shared breaker or the watch path's own transient breaker. A 429 on it opens the shared breaker for
+  its full 900 s like any other request, and that blinds this read too.
+  **The four things.** Writer, and its cycle: `HeldReader`, once in the exit stage of a cycle that
+  has a `long_term` lot short of a fresh quote. Reader, and where it is seen: `Engine._run_exits`
+  (the decision, the order's `book` and `printed_bid` meta, the exit line, `last_exit_look` /
+  `/api/positions` `exit_detail`, `position_price_snapshot` with the read's own bid, ask, mark and
+  age, and `long_term_exit_snapshot` with its mark, sellable, printed bid and age), plus a finding on the cycle record whenever a read gave
+  nothing to sell on and a boot line that names the mode and its source. Across a restart: nothing is
+  remembered and nothing needs to be; the first cycle's read asks again, and the lot is rebuilt from
+  the ledger and reconciled with the venue before any decision as ever (not verified: a restart with
+  a `long_term` lot open, as the brief says; the standing OK covers a flat or closed book). Which
+  venue: only a lot this broker is the venue for (`_venue_refusal`) is read.
+  **Paper only, and enforced:** `HELD_READ_PINNED` runs a prod profile, or any real-money venue's
+  credentials, at `off` at every door (a `TBOT_*` line, a settings row, `enforce_profile` called
+  again after the table, the boot's own path), judged by exact string equality; `Engine` checks the
+  profile and the exact lower-case mode again, and `app.build` wires no reader for `off`, a prod
+  profile, a reporting process, no Webull reader or a builder with no window. An unreadable value
+  reads `off`, never the nearest mode. The boot logs, at every start, the mode, where it came from
+  and what the read may do. Exact boot line on the shipped paper default: `held read: ON, act. When
+  a held long_term lot has no chain quote fresher than 30s, ONE batched read of its contract is sent
+  just before the exit stage (...)`; its tail names the values and sources and "Rollback: set
+  held_read_mode to off, then restart."
+  **Rollback needs no deploy and is one row to SET, not clear:** `held_read_mode` `off` (or
+  `TBOT_HELD_READ_MODE=off`), then a restart. `shadow` is the middle way: the request is sent and
+  logged and decides nothing. `HELD_READ_ROLLBACK` and `standing_rollback_rows` keep an `off` or
+  `shadow` row through a bare `config_sync --apply`; the built-in default IS `act`, so deleting the
+  row re-seeds it. **Deployment order:** the key is new, so no stale row needs clearing by name;
+  merge, then start outside 09:30 to 16:00 ET. It acts from the first boot (the operator's choice);
+  set `shadow` first to watch it for a session.
+  **Not claimed: any edge.** The one lot the brief replayed on 17 Nov (the 350 put: stop level
+  crossed on 59% of ticks, first at 09:31, a sale at -$155 before fees, while holding did better
+  in hindsight) is one lot and says only what the rule would have done; it is not evidence that the
+  stop or the target is right, and it was a SELL the bot could not make before and now can. **Known
+  limits, said so the reviewer need not look for them:** a single wrong print within the stop distance
+  can sell a lot -- the brief's confirmation rule for a stop (O2) is NOT built, so this still waits
+  for the operator's decision; a quiet contract whose own stamp is older than 30 s gets no sale and
+  costs one request a cycle; the request window has no margin below the vendor's 60 (the section 2
+  entry) and a 429 blinds the read for 900 s, which puts the lot back to HOLD; latency, answer rate
+  and whether the one-batch request answers while the 20-symbol scan batches time out are inferred
+  from the watch's record and NOT measured live. Files: `src/tbot/data/held_read.py` (new),
+  `src/tbot/data/webull_held_read.py` (new), `src/tbot/data/webull_quotes.py`, `src/tbot/engine.py`
+  (`held_reads`, `_held_read_picks`, and `quote_ages`, the age each lot's quote is sold off, now computed once
+  at the top of `_run_exits` and read by both the read and the loop), `src/tbot/app.py` (`_build_held_reader`,
+  `_report_held_read`), `src/tbot/config.py`, `src/tbot/storage/config_table.py`. Tests:
+  `tests/test_held_read_engine.py`, `tests/test_held_read_reader.py`, `tests/test_held_read_quotes.py`,
+  `tests/test_held_read_config.py`.
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders
   through on a budget with room for fewer.

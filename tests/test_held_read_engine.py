@@ -1,0 +1,520 @@
+"""HELD-WATCH-ACT (17 Nov 2026): the stop and the target of a held ``long_term`` lot act on a read of
+the held contract sent inside the cycle, when the chain book has no fresh quote for it.
+
+On 17 Nov 2026 two ``long_term`` lots could neither stop out nor take profit for 69 cycles in a
+row: the chain scan was refused, the exit stage found only a quote 4,929 s old, and
+``long_term_exits.decide`` sells only off a fresh PRINTED bid. Every test here is named after a way
+the in-cycle read could have sold on a price nobody could date, paired a stale level with a fresh
+spread, spent a request it did not need, or become a second way to send an order. Everything runs
+against fakes and a fake clock: no network, no sleeping.
+
+NOT measured here, and said so: no edge, and no live latency. The one lot the research replayed on
+17 Nov is not evidence. These tests prove the wiring, the refusals and the seams.
+"""
+from __future__ import annotations
+
+import dataclasses
+import datetime as dt
+
+from tbot.broker.base import Fill
+from tbot.broker.simulator import SimulatedBroker
+from tbot.config import load_config
+from tbot.data.chain import ChainSnapshot
+from tbot.data.held_read import HeldRead, HeldReadResult
+from tbot.data.webull_chain import _RollingRequestLimiter
+from tbot.data.webull_held_read import HeldReader
+from tbot.data.webull_quotes import WebullQuotes
+from tbot.engine import Engine
+from tbot.market_calendar import ET
+from tbot.ops.health import CapabilityLadder, SourceRegistry
+from tbot.paper_trading.storage.long_term_log import LongTermLog
+from tbot.risk.exits import ExitRules
+from tbot.risk.portfolio import Portfolio
+from tests.legacy_friday import LEGACY_FRIDAY
+from tests.test_risk_rules import quote
+from tests.test_webull_quotes import LIVE_ROW
+
+OPEN = dt.datetime(2026, 9, 3, 11, 0, tzinfo=ET)               # 15:00 UTC, in session
+WALL = dt.datetime(2026, 9, 3, 15, 0, 20, tzinfo=dt.UTC)       # the host's clock, 20 s into the cycle
+OCC = "TSLA261030C00400000"
+EXPIRY = dt.date(2026, 10, 30)
+PAID = 9.00
+# long_term's own numbers at their shipped values: target +15% (10.35), stop -20% (7.20).
+CFG = {**load_config(env={}), **LEGACY_FRIDAY, "capital": 5000.0, "long_term_enabled": True}
+
+
+class Clock:
+    """The host's wall and monotonic clocks, moving together and only when told to."""
+
+    def __init__(self, wall: dt.datetime = WALL) -> None:
+        self.wall, self.mono = wall, 1000.0
+
+    def __call__(self):
+        return self.wall, self.mono
+
+    def advance(self, seconds: float) -> None:
+        self.wall += dt.timedelta(seconds=seconds)
+        self.mono += seconds
+
+
+class SpyBroker(SimulatedBroker):
+    """The simulator, counting every order it is handed."""
+
+    def __init__(self, *a, **kw) -> None:
+        super().__init__(*a, **kw)
+        self.submitted: list = []
+
+    def submit(self, intent, key):
+        self.submitted.append((intent, key))
+        return super().submit(intent, key)
+
+
+class Reads:
+    """A fake ``held_reads``: records every call and answers with what it was given."""
+
+    def __init__(self, result: HeldReadResult | None = None, *, clock: Clock | None = None,
+                 delay_s: float = 0.0, raises: Exception | None = None) -> None:
+        self.result = result
+        self.calls: list[list[str]] = []
+        self.clock, self.delay_s, self.raises = clock, delay_s, raises
+
+    def __call__(self, symbols):
+        self.calls.append(list(symbols))
+        if self.clock is not None and self.delay_s:
+            self.clock.advance(self.delay_s)     # the request takes time, as a real one does
+        if self.raises is not None:
+            raise self.raises
+        return self.result if self.result is not None else HeldReadResult(requests=1)
+
+
+def ladder_at(now: dt.datetime) -> CapabilityLadder:
+    reg = SourceRegistry()
+    reg.register("chain", critical=True, expected_gap_s=120)
+    reg.register("news", expected_gap_s=1080)
+    for name in reg.sources:
+        reg.get(name).record_success(now.astimezone(dt.UTC), content_ts=now.astimezone(dt.UTC))
+    lad = CapabilityLadder(reg)
+    lad.evaluate(now, market_open=True)
+    lad.evaluate(now, market_open=True)
+    return lad
+
+
+def bought(pf: Portfolio, occ: str, price: float, at: dt.datetime, *,
+           venue: str = "simulator") -> None:
+    pf.apply_fill(Fill(occ_symbol=occ, quantity=1, price=price, fees=0.0, filled_at=at,
+                       spread_at_fill=0.04, venue=venue),
+                  fill_key=f"buy-{occ}-{at.isoformat()}")
+
+
+def chain_quote(occ: str = OCC, **kw):
+    base = dict(occ_symbol=occ, expiry=EXPIRY, strike=400.0, bid=10.00, ask=10.10, last=10.05,
+                delta=0.35, open_interest=500)
+    base.update(kw)
+    return quote(**base)
+
+
+def snapshot_of(*quotes, at: dt.datetime = OPEN) -> ChainSnapshot:
+    return ChainSnapshot(source="webull_chain", snapshot_ts=at, ingest_ts=at, spot=372.80,
+                         quotes=list(quotes))
+
+
+def held_read(bid: float, ask: float, *, stamp_age_s: float = 2.0,
+              received: dt.datetime = WALL, occ: str = OCC, mark: float | None = ...,
+              stamp: bool = True) -> HeldRead:
+    """What the in-cycle read returns for one contract: the venue's own answer."""
+    stamped = received - dt.timedelta(seconds=stamp_age_s)
+    q = dataclasses.replace(chain_quote(occ, bid=bid, ask=ask, last=(bid + ask) / 2),
+                            quoted_at=stamped if stamp else None)
+    return HeldRead(occ_symbol=occ, received_at=received, quote=q,
+                    mark=(bid + ask) / 2 if mark is ... else mark,
+                    stamp_at=stamped if stamp else None)
+
+
+def result_of(read: HeldRead) -> HeldReadResult:
+    return HeldReadResult(reads={read.occ_symbol: read}, requests=1, latency_ms=800.0)
+
+
+def stale_history(age_s: float = 4929.0):
+    """The history layer's answer on 17 Nov: the 09:16 book's quote, carried for 69 cycles."""
+    old = dataclasses.replace(chain_quote(bid=8.00, ask=9.50, last=8.75),
+                              quoted_at=OPEN - dt.timedelta(seconds=age_s))
+    return lambda missing: {occ: old for occ in missing if occ == OCC}
+
+
+def build(*, reads: Reads | None, mode: str = "act", clock: Clock | None = None,
+          long_term: bool = True, venue: str = "simulator", marks=None, snap=None,
+          history=None, **cfg_extra) -> tuple[Engine, Portfolio, SpyBroker, dict]:
+    pf = Portfolio(starting_cash=5000.0)
+    opened = OPEN - dt.timedelta(days=5)
+    bought(pf, OCC, PAID, opened, venue=venue)
+    ltlog = LongTermLog(path=None)
+    ltlog.note_entry(opened.date(), occ=OCC, filled_at=opened, side="call", qty=1)
+    broker = SpyBroker(clock=OPEN)
+    cycle_marks = dict(marks if marks is not None else {OCC: 8.75})
+    if snap is None:
+        snap = snapshot_of(chain_quote("TSLA261030C00500000", strike=500.0))   # not the lot
+    eng = Engine(
+        ladder=ladder_at(OPEN), portfolio=pf, broker=broker,
+        config={**CFG, "held_read_mode": mode, **cfg_extra},
+        fetch_news=lambda _now: [], fetch_chain=lambda _now: snap, propose=lambda *_: [],
+        exit_rules=ExitRules(), dry_run=False, marks=lambda: cycle_marks,
+        held_quotes=history if history is not None else stale_history(),
+        held_reads=reads, host_clock=clock or Clock(),
+        long_term_lot=((lambda pos: ltlog.lot_side(pos) is not None) if long_term else None))
+    return eng, pf, broker, cycle_marks
+
+
+def sold(broker: SpyBroker) -> bool:
+    return len(broker.submitted) > 0
+
+
+# =================================================================== the mistake itself
+def test_a_stop_could_not_sell_for_eighty_minutes_because_the_chain_was_refused():
+    """17 Nov 2026, 09:30 to 10:38: the lot's stop was true on a fresh bid and nothing sold,
+    because the only quote the exit stage held was 4,929 s old. With the in-cycle read the stop
+    sells, once, off the read's printed bid; with the mode ``off`` the same cycle holds."""
+    clock = Clock()
+    reads = Reads(result_of(held_read(bid=7.00, ask=7.20)))       # -22.2% on a $9.00 lot
+    eng, pf, broker, _ = build(reads=reads, clock=clock)
+    result = eng.tick(OPEN)
+    assert reads.calls == [[OCC]], "the lot had no fresh chain quote and was not read"
+    assert sold(broker), f"the stop did not sell off a fresh read: {result.errors}"
+    assert pf.positions[OCC].is_open is False
+
+    off_reads = Reads(result_of(held_read(bid=7.00, ask=7.20)))
+    eng, pf, broker, _ = build(reads=off_reads, mode="off")
+    eng.tick(OPEN)
+    assert off_reads.calls == [] and not sold(broker) and pf.positions[OCC].is_open
+
+
+def test_a_target_could_not_sell_for_eighty_minutes_because_the_chain_was_refused():
+    """The other half of "stop and target": +15% is $10.35 on $9.00, and a printed bid of 10.50
+    sells it."""
+    reads = Reads(result_of(held_read(bid=10.50, ask=10.70)))
+    eng, pf, broker, _ = build(reads=reads)
+    eng.tick(OPEN)
+    assert sold(broker) and pf.positions[OCC].is_open is False
+    intent, _key = broker.submitted[0]
+    assert intent.meta["reason"].lower().endswith("target"), intent.meta["reason"]
+
+
+def test_every_sale_off_a_held_read_named_its_book():
+    """Provenance travels (CLAUDE.md section 4 "Not claimed" and VAL-3): the order says it was
+    priced off the held read, how old the quote was, and the exit line on the page says the same."""
+    reads = Reads(result_of(held_read(bid=7.00, ask=7.20, stamp_age_s=3.0)))
+    eng, _pf, broker, _ = build(reads=reads)
+    eng.tick(OPEN)
+    intent, _key = broker.submitted[0]
+    assert intent.meta["book"] == "webull held read 3s measured", intent.meta["book"]
+    assert intent.meta["printed_bid"] == 7.00
+    assert intent.legs[0].quote.bid == 7.00, "the order was struck off a different quote"
+    _reason, detail = eng.last_exit_look[OCC]
+    assert "priced off webull held read 3s measured" in detail, detail
+
+
+# ===================================================== the sources must not be mixed
+def test_a_stale_mark_was_paired_with_a_fresh_spread():
+    """The mark and the quote must come from ONE read. ``sellable = mark - (mid - bid)`` took the
+    LEVEL from the carried mark and the SPREAD from the read: a stale mark of 6.00 against a fresh
+    8.00 / 8.40 gave 5.80 and a false stop at -35.6% on a lot whose true bid is -11%."""
+    reads = Reads(result_of(held_read(bid=8.00, ask=8.40)))
+    eng, _pf, broker, cycle_marks = build(reads=reads, marks={OCC: 6.00})
+    result = eng.tick(OPEN)
+    assert not sold(broker), (
+        f"the lot sold off a stale mark beside a fresh spread: {result.exits} "
+        f"{[i.meta for i, _ in broker.submitted]}")
+    _reason, detail = eng.last_exit_look[OCC]
+    assert "$8.00" in detail, f"the decision was not priced off the read's own bid: {detail}"
+    assert cycle_marks == {OCC: 6.00}, "the cycle's own marks were rewritten by the held read"
+
+
+def test_the_cycle_s_own_marks_were_rewritten_by_a_held_read():
+    """The exit stage prices a lot off the read, and ONLY there. The marks dict the cycle hands it
+    is the one the protective stage, the drawdown gate, the kill switch and the entry rules read
+    next, and it must come back as it went in: equity and the halts are a separate step."""
+    reads = Reads(result_of(held_read(bid=8.00, ask=8.40)))
+    eng, _pf, _broker, _ = build(reads=reads, marks={OCC: 6.00})
+    marks = {OCC: 6.00}
+    eng._run_exits(OPEN, marks, snapshot_of(chain_quote("TSLA261030C00500000", strike=500.0)),
+                   None)
+    assert reads.calls == [[OCC]], "the read was not sent, so this proved nothing"
+    assert marks == {OCC: 6.00}, f"the cycle's marks were rewritten by the held read: {marks}"
+
+
+# ======================================================= what the read may not be sold on
+def test_a_held_read_stamped_in_the_future_was_sold_on():
+    """A stamp ahead of the machine's clock reads as age 0, the freshest quote there could be, from
+    a clock that is wrong. Past the 5 s bound the read has NO age, and no age is no sale."""
+    reads = Reads(result_of(held_read(bid=7.00, ask=7.20, stamp_age_s=-20.0)))
+    eng, pf, broker, _ = build(reads=reads)
+    result = eng.tick(OPEN)
+    assert reads.calls and not sold(broker) and pf.positions[OCC].is_open
+    assert any("HELD READ" in e and "ahead" in e for e in result.errors), result.errors
+
+
+def test_an_unstamped_held_read_was_sold_on():
+    reads = Reads(result_of(held_read(bid=7.00, ask=7.20, stamp=False, mark=7.10)))
+    eng, pf, broker, _ = build(reads=reads)
+    eng.tick(OPEN)
+    assert reads.calls and not sold(broker) and pf.positions[OCC].is_open
+
+
+def test_a_one_sided_held_read_was_sold_on():
+    """A zero bid is a printed nothing: not a price to sell at, and not a mark."""
+    one_sided = held_read(bid=0.0, ask=5.0, mark=2.5)
+    reads = Reads(result_of(one_sided))
+    eng, pf, broker, _ = build(reads=reads)
+    eng.tick(OPEN)
+    assert not sold(broker) and pf.positions[OCC].is_open
+    gap = HeldRead(occ_symbol=OCC, received_at=WALL, quote=one_sided.quote, mark=None,
+                   stamp_at=one_sided.stamp_at, gap="no two-sided quote")
+    reads = Reads(result_of(gap))
+    eng, pf, broker, _ = build(reads=reads)
+    result = eng.tick(OPEN)
+    assert not sold(broker) and any("no two-sided quote" in e for e in result.errors)
+
+
+def test_a_held_read_older_than_thirty_seconds_at_the_exit_stage_was_sold_on():
+    """The stamp was 25 s old when the answer arrived and the request took 8 s to come back: at
+    the instant the order is built the quote is 33 s old, past the exits' own 30 s bound."""
+    clock = Clock()
+    reads = Reads(result_of(held_read(bid=7.00, ask=7.20, stamp_age_s=25.0)),
+                  clock=clock, delay_s=8.0)
+    eng, pf, broker, _ = build(reads=reads, clock=clock)
+    result = eng.tick(OPEN)
+    assert reads.calls and not sold(broker) and pf.positions[OCC].is_open
+    assert any("HELD READ" in e and "33s old" in e for e in result.errors), result.errors
+
+
+def test_the_age_was_measured_at_the_cycle_start_and_not_at_the_exit_stage():
+    """The exit stage runs 15 to 28 s after the cycle's own ``now`` (measured on 17 Nov). A read
+    that was 20 s old when it arrived, with the clock then 15 s on, is 35 s old: aged from its
+    receipt, or from the cycle's start, it would have passed."""
+    clock = Clock()
+    received = clock.wall                                       # the read's own receipt
+    reads = Reads(result_of(held_read(bid=7.00, ask=7.20, stamp_age_s=20.0, received=received)),
+                  clock=clock, delay_s=15.0)
+    eng, pf, broker, _ = build(reads=reads, clock=clock)
+    eng.tick(OPEN)
+    assert not sold(broker) and pf.positions[OCC].is_open
+
+
+def test_a_read_that_raised_stopped_the_exit_stage():
+    reads = Reads(raises=RuntimeError("boom"))
+    eng, pf, broker, _ = build(reads=reads)
+    result = eng.tick(OPEN)
+    assert reads.calls and not sold(broker) and pf.positions[OCC].is_open
+    assert any("HELD READ FAILED" in e and "RuntimeError" in e for e in result.errors)
+    assert not any(e.startswith("exits:") for e in result.errors), result.errors
+
+
+def test_a_skipped_read_was_called_a_held_lot_with_a_price():
+    """A read that asked nothing (a breaker, a full window) says why, on the cycle's own record."""
+    reads = Reads(HeldReadResult(skipped="the shared option window has no request to spare"))
+    eng, _pf, broker, _ = build(reads=reads)
+    result = eng.tick(OPEN)
+    assert not sold(broker)
+    assert any("nothing was asked" in e and "no request to spare" in e for e in result.errors)
+
+
+# ============================================================== what it may not cost
+def test_a_healthy_cycle_spent_a_request_on_a_lot_the_book_already_quoted():
+    """The book quotes the lot fresh (stamped two seconds before the cycle): no request is sent
+    and the exit is decided off the book, exactly as it was."""
+    fresh = dataclasses.replace(chain_quote(bid=7.00, ask=7.20, last=7.10),
+                                quoted_at=OPEN - dt.timedelta(seconds=2))
+    reads = Reads(result_of(held_read(bid=10.50, ask=10.70)))
+    eng, _pf, broker, _ = build(reads=reads, snap=snapshot_of(fresh), marks={OCC: 7.10})
+    eng.tick(OPEN)
+    assert reads.calls == [], "a request was spent on a lot the chain already quoted"
+    assert sold(broker), "the stop did not sell off the book's own fresh bid"
+    intent, _key = broker.submitted[0]
+    assert intent.legs[0].quote.bid == 7.00
+    assert "webull held read" not in str(intent.meta["book"])
+
+
+def test_the_read_was_sent_for_a_lot_another_strategy_opened():
+    """Only a ``long_term`` lot is read: the shared ladder's own exit stays exactly as it was."""
+    reads = Reads(result_of(held_read(bid=7.00, ask=7.20)))
+    eng, _pf, _broker, _ = build(reads=reads, long_term=False)
+    eng.tick(OPEN)
+    assert reads.calls == []
+    # asked directly too, so the answer does not rest on where `tick` happens to return:
+    assert eng._held_read_picks(OPEN, {}, {}, {}, {}, set()) == {} and reads.calls == []
+
+
+def test_a_lot_at_another_venue_was_read_and_sold():
+    """The venue interlock refuses the sell; the read must not be spent on a lot this broker
+    cannot sell."""
+    reads = Reads(result_of(held_read(bid=7.00, ask=7.20)))
+    eng, pf, broker, _ = build(reads=reads, venue="webull")
+    eng.tick(OPEN)
+    assert reads.calls == [] and not sold(broker) and pf.positions[OCC].is_open
+    assert eng._held_read_picks(OPEN, {}, {}, {}, {}, set()) == {} and reads.calls == []
+
+
+def test_two_exit_orders_went_out_for_one_lot():
+    """One lot, one SELL, through the one ``broker.submit`` the exit loop has: the held read
+    prices the order, it is not a second way to send one."""
+    reads = Reads(result_of(held_read(bid=7.00, ask=7.20)))
+    eng, _pf, broker, _ = build(reads=reads)
+    eng.tick(OPEN)
+    assert len(broker.submitted) == 1, f"{len(broker.submitted)} orders for one lot"
+    intent, _key = broker.submitted[0]
+    assert intent.legs[0].side.name == "SELL" and intent.meta["exit"] is True
+    # and a second cycle on the now-flat book reads and sends nothing:
+    reads.calls.clear()
+    eng.tick(OPEN + dt.timedelta(minutes=1))
+    assert reads.calls == [] and len(broker.submitted) == 1
+
+
+def test_the_read_was_sent_outside_the_session():
+    """Quotes are frozen after the bell and nothing is sold: no request."""
+    reads = Reads(result_of(held_read(bid=7.00, ask=7.20)))
+    eng, _pf, _broker, _ = build(reads=reads)
+    after = OPEN.replace(hour=17, minute=30)
+    assert eng._held_read_picks(after, {}, {}, {}, {}, set()) == {}
+    assert reads.calls == []
+    # the control: the same call inside the session does read, so the line above proves the clock
+    # and not a lot that was never going to be read
+    assert eng._held_read_picks(OPEN, {}, {}, {}, {}, set()) and reads.calls == [[OCC]]
+
+
+# ==================================================================== the modes and pins
+def test_shadow_sent_the_request_and_sold_off_it():
+    """``shadow`` is the way to watch the read without trusting it: the request goes out and the
+    answer is logged, and the exit stage holds exactly as it did with the mode ``off``."""
+    reads = Reads(result_of(held_read(bid=7.00, ask=7.20)))
+    eng, pf, broker, _ = build(reads=reads, mode="shadow")
+    eng.tick(OPEN)
+    assert reads.calls == [[OCC]]
+    assert not sold(broker) and pf.positions[OCC].is_open
+
+
+def test_a_prod_profile_read_the_venue_in_the_engine():
+    """The second lock behind the config pin: a dict that says ``act`` on a prod profile reads
+    nothing, because the engine itself will not."""
+    reads = Reads(result_of(held_read(bid=7.00, ask=7.20)))
+    eng, pf, broker, _ = build(reads=reads, profile="prod")
+    eng.tick(OPEN)
+    assert reads.calls == [] and not sold(broker) and pf.positions[OCC].is_open
+    assert eng._held_read_picks(OPEN, {}, {}, {}, {}, set()) == {} and reads.calls == []
+
+
+def test_an_unreadable_held_read_mode_in_the_engine_was_read_as_a_real_mode():
+    for bad in ("Act", "on", "publish", "", None, True, 1):
+        reads = Reads(result_of(held_read(bid=7.00, ask=7.20)))
+        eng, _pf, broker, _ = build(reads=reads, mode=bad)
+        eng.tick(OPEN)
+        assert reads.calls == [] and not sold(broker), f"mode {bad!r} read the venue"
+
+
+def test_a_missing_reader_changed_the_exit_stage():
+    """No ``held_reads`` wired: every construction that never heard of the read."""
+    eng, pf, broker, _ = build(reads=None)
+    result = eng.tick(OPEN)
+    assert not sold(broker) and pf.positions[OCC].is_open
+    assert not any("HELD READ" in e for e in result.errors)
+
+
+def test_a_restart_left_a_held_lot_with_a_remembered_read():
+    """Nothing is carried in memory: a brand-new engine on the same book asks again, and prices
+    off the new answer. (The give-back and trail memory a restart loses is not this read's.)"""
+    first = Reads(result_of(held_read(bid=8.20, ask=8.60)))             # a hold: -8.9%
+    eng, _pf, broker, _ = build(reads=first)
+    eng.tick(OPEN)
+    assert first.calls == [[OCC]] and not sold(broker)
+    second = Reads(result_of(held_read(bid=7.00, ask=7.20)))
+    eng, pf, broker, _ = build(reads=second)
+    eng.tick(OPEN)
+    assert second.calls == [[OCC]] and sold(broker) and pf.positions[OCC].is_open is False
+
+
+def test_a_decision_the_read_did_not_touch_changed_with_the_mode():
+    """With the mode ``off`` or no reader, and with the read changing no lot, the exit stage's
+    decisions are the same bytes: ``act`` only ever changes a lot it actually read."""
+    for mode, reads in (("off", Reads(result_of(held_read(bid=8.20, ask=8.60)))),
+                        ("act", None)):
+        eng, _pf, broker, _ = build(reads=reads, mode=mode)
+        result = eng.tick(OPEN)
+        assert not sold(broker)
+        assert not any("HELD READ" in e for e in result.errors)
+        _reason, detail = eng.last_exit_look[OCC]
+        assert "priced off" not in detail
+
+
+# ============================================== the whole path, with the real classes
+class _VenueApi:
+    """The SDK's option-snapshot call, answering from a table and counting every request."""
+
+    def __init__(self, rows: dict[str, dict]) -> None:
+        self.rows, self.calls = rows, []
+
+    def get_option_snapshot(self, symbols, category):
+        self.calls.append(list(symbols))
+        return [self.rows[s] for s in symbols if s in self.rows]
+
+
+def _venue_row(bid: str, ask: str, *, stamp_age_s: float = 2.0) -> dict:
+    stamped = WALL - dt.timedelta(seconds=stamp_age_s)
+    return dict(LIVE_ROW, symbol=OCC, bid=bid, ask=ask, price=bid,
+                quote_time=int(stamped.timestamp() * 1000))
+
+
+def _real_path(rows: dict[str, dict], *, window_left: int | None = None):
+    """A real ``WebullQuotes`` over a fake SDK client, a real rolling request window, a real
+    ``HeldReader``, handed to a real ``Engine`` as ``held_reads``."""
+    api = _VenueApi(rows)
+    reader = WebullQuotes(app_key="k", app_secret="s")
+    reader._api = reader._instrument_api = reader._market_api = api
+    reader._clock = lambda: 1000.0
+    reader._wall_clock = lambda: WALL
+    limiter = _RollingRequestLimiter(60, None)
+    for _ in range(0 if window_left is None else 60 - window_left):
+        limiter.record(WALL)
+    held = HeldReader(reader, limiter, max_age_s=ExitRules().trail_max_quote_age_s,
+                      wall_clock=lambda: WALL, clock=lambda: 1000.0)
+    return api, reader, limiter, held
+
+
+def test_the_real_reader_and_the_real_window_sold_a_stop_end_to_end():
+    """The call path from the engine to the SDK and back, with nothing in it faked but the SDK's
+    own client: ``Engine._held_read_picks`` -> ``HeldReader`` -> the shared window ->
+    ``WebullQuotes.held_snapshot`` -> ``judge_held_quote`` -> ``held_read_age_s`` -> the exit."""
+    api, _reader, limiter, held = _real_path({OCC: _venue_row("7.00", "7.20")})
+    eng, pf, broker, _ = build(reads=held)
+    eng.tick(OPEN)
+    assert api.calls == [[OCC]], "the venue was not asked for the held contract, once"
+    assert limiter.remaining(WALL) == 59, "the request was not counted on the shared window"
+    assert len(broker.submitted) == 1 and pf.positions[OCC].is_open is False
+    intent, _key = broker.submitted[0]
+    assert intent.meta["printed_bid"] == 7.00 and intent.legs[0].quote.bid == 7.00
+    assert intent.meta["book"] == "webull held read 2s measured", intent.meta["book"]
+
+
+def test_a_full_window_or_an_open_breaker_sold_off_a_read_it_could_not_send():
+    """With no request to spare, or the shared breaker open, nothing is asked and nothing sells:
+    the lot is held, and the cycle's record says why."""
+    api, _reader, limiter, held = _real_path({OCC: _venue_row("7.00", "7.20")}, window_left=0)
+    eng, pf, broker, _ = build(reads=held)
+    result = eng.tick(OPEN)
+    assert api.calls == [] and not sold(broker) and pf.positions[OCC].is_open
+    assert any("no request to spare" in e for e in result.errors), result.errors
+
+    api, reader, limiter, held = _real_path({OCC: _venue_row("7.00", "7.20")})
+    reader._open_until = 1000.0 + 300.0
+    eng, pf, broker, _ = build(reads=held)
+    result = eng.tick(OPEN)
+    assert api.calls == [] and not sold(broker) and pf.positions[OCC].is_open
+    assert limiter.remaining(WALL) == 60, "a request that was never sent was counted"
+    assert any("breaker open" in e for e in result.errors), result.errors
+
+
+def test_a_quote_the_venue_stamped_a_minute_ago_was_sold_on():
+    """The venue answered at once, with a quote whose OWN stamp is 61 s old: a quiet contract.
+    Not a price the exit rules accept, so no sale -- and the reason is on the record."""
+    api, _reader, _limiter, held = _real_path({OCC: _venue_row("7.00", "7.20", stamp_age_s=61.0)})
+    eng, pf, broker, _ = build(reads=held)
+    result = eng.tick(OPEN)
+    assert api.calls == [[OCC]] and not sold(broker) and pf.positions[OCC].is_open
+    assert any("61s" in e for e in result.errors), result.errors

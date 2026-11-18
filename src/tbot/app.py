@@ -144,6 +144,7 @@ from tbot.data.webull_chain import (
     judge_held_quote,
     usable_quote_stamp,
 )
+from tbot.data.webull_held_read import HeldReader
 from tbot.data.webull_quotes import (
     CONNECT_TIMEOUT_S,
     MAX_SYMBOLS_PER_REQUEST,
@@ -9569,6 +9570,103 @@ def _report_held_watch(config: dict, built_in: dict, rows: dict, env,
         log.exception("could not report the held-position watch; trading is unaffected")
 
 
+def _build_held_reader(config: dict, builder: WebullChainBuilder | None, quotes: Any,
+                       exit_rules: ExitRules, *, read_only: bool) -> HeldReader | None:
+    """The in-cycle held-contract reader the engine is handed as ``held_reads``, or ``None`` --
+    which is the exit stage exactly as it was (HELD-WATCH-ACT, 17 Nov 2026).
+
+    ``None`` for mode ``off`` (the paper default is ``act``; a prod profile or any real-money
+    credential forces ``off`` upstream, in ``enforce_profile``, and this checks the profile again),
+    for a reporting process beside a live service (it must not read a venue the service is
+    rate-limited on), for a build with no Webull chain builder or no Webull reader (nothing to ask
+    with), and for a reader or a builder without the pieces the read needs. The request is counted
+    on the builder's own option-snapshot window (the one the scan and the watch count on, so the
+    same ledger other processes read): taken here, at the one wiring site, so the chain fetch
+    itself stays untouched. Never raises.
+    """
+    try:
+        mode = config.get("held_read_mode")
+        if (type(mode) is not str or mode not in ("act", "shadow")
+                or config.get("profile") == "prod" or read_only
+                or builder is None or quotes is None):
+            return None
+        limiter = getattr(builder, "_snapshot_limiter", None)
+        if (limiter is None or not callable(getattr(limiter, "remaining", None))
+                or not callable(getattr(limiter, "record", None))
+                or not callable(getattr(quotes, "held_snapshot", None))
+                or not callable(getattr(quotes, "held_hold_reason", None))):
+            log.error("held read: the Webull reader or the chain builder lacks what the in-cycle "
+                      "read needs; it is OFF this boot")
+            return None
+        return HeldReader(quotes, limiter,
+                          max_age_s=float(exit_rules.trail_max_quote_age_s))
+    except Exception:
+        log.exception("could not build the held-contract reader; the exit stage prices off the "
+                      "chain book alone")
+        return None
+
+
+HELD_READ_KEYS: tuple[str, ...] = ("held_read_mode",)
+"""The in-cycle read's key, in the shape the boot line shows it."""
+
+
+def _report_held_read(config: dict, built_in: dict, rows: dict, env,
+                      reader: HeldReader | None, *, builder_present: bool,
+                      read_only: bool) -> str:
+    """Say, at every boot, whether the in-cycle held read runs, what it may do, and where its
+    mode came from (HELD-WATCH-ACT, 17 Nov 2026); and why it is NOT running when it is not,
+    because a feature that is silently absent is the defect. The value and the SOURCE (default,
+    settings row, environment, or the prod profile that pinned it) are shown the way
+    ``_report_held_watch`` shows the watch's, and a source that asked for a mode the profile
+    replaced is said so, never shown as obeyed. Returns the line (for a test); never raises.
+    """
+    try:
+        sources = value_sources(HELD_READ_KEYS, built_in, rows, env=env)
+        for key in HELD_READ_KEYS:
+            asked = rows[key] if str(sources[key]).startswith("settings row") else built_in.get(key)
+            if key in config and asked is not None and config[key] != asked:
+                sources[key] = (f"{sources[key]}, asked {asked!r}, held to {config[key]!r} by the "
+                                f"{config.get('profile', '?')} profile")
+        values = "; ".join(f"{k}={config[k]!r} [{sources[k]}]" for k in HELD_READ_KEYS)
+        bound = float(ExitRules().trail_max_quote_age_s)
+        if reader is not None:
+            mode = config.get("held_read_mode")
+            what = ("it may SELL a held long_term lot's stop or target off that read"
+                    if mode == "act" else "it is sent and logged and decides nothing")
+            line = (f"held read: ON, {mode}. When a held long_term lot has no chain quote fresher "
+                    f"than {bound:.0f}s, ONE batched read of its contract is sent just before the "
+                    f"exit stage (at most one option request a cycle, none on a healthy cycle, "
+                    f"counted on the shared 60-per-60s window and never waited for, skipped when "
+                    f"the window has no room or a breaker is open); {what}, off the printed bid "
+                    f"of a two-sided quote the venue stamped (the stamp no more than 5s ahead of "
+                    f"this machine's clock and no more than {bound:.0f}s old at the decision), "
+                    f"through the same exit decision and the same order path as every other "
+                    f"exit. No other strategy's lot is read. Values and where they came from: "
+                    f"{values}. Paper only. NOT a measured edge. Rollback: set held_read_mode to "
+                    f"off, then restart.")
+        else:
+            mode = config.get("held_read_mode")
+            if mode == "off":
+                why = "held_read_mode is off"
+            elif config.get("profile") == "prod":
+                why = "this is a prod profile, which never reads a held lot off the in-cycle read"
+            elif read_only:
+                why = ("this is a reporting process, which must not read a venue the service is "
+                       "limited on")
+            elif not builder_present:
+                why = (f"held_read_mode is {mode!r} but there is no Webull chain builder in this "
+                       f"process, so there is nothing to ask with")
+            else:
+                why = f"held_read_mode {mode!r} could not be built in this process"
+            line = (f"held read: OFF ({why}); the exit stage prices off the chain book alone. "
+                    f"Values and where they came from: {values}")
+        log.info("%s", line)
+        return line
+    except Exception:
+        log.exception("could not report the held-contract read; trading is unaffected")
+        return ""
+
+
 def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
     """Say, at every boot, what the cost gate will actually refuse and where each number came from.
 
@@ -11476,6 +11574,11 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         """
         return apply_tuned_row(settings, key, value, note=note)
 
+    held_reader = _build_held_reader(config, webull_chain_builder, measured_quotes, exit_rules,
+                                     read_only=read_only)
+    _report_held_read(config, _built_in, _settings_rows, _merged_env, held_reader,
+                      builder_present=webull_chain_builder is not None, read_only=read_only)
+
     engine = Engine(
         ladder=CapabilityLadder(registry),
         portfolio=portfolio,
@@ -11513,6 +11616,10 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         known_order_key=_known_order_key,
         marks=get_marks,
         held_quotes=get_held_quotes,
+        # HELD-WATCH-ACT (17 Nov 2026): the in-cycle read of the held contracts that have no fresh
+        # chain quote. `None` (mode `off`, a prod profile, a reporting process, no Webull reader)
+        # leaves the exit stage exactly as it was.
+        held_reads=held_reader,
         # PROFIT-TURN: the closed 1-minute bars the chart-reading exit reads -- the Webull bar
         # book the opening drive already reads (`drive_input`), asked at the exit stage's own
         # clock, and only while that book is the one that DECIDES (mode `on`): in `shadow` it
