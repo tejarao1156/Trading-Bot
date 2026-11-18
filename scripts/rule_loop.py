@@ -15,6 +15,12 @@ only under the rules root (default ``~/.trading-bot/rules/``), for ``replay`` un
     python scripts/rule_loop.py nightly              # the nightly loop: replay, stage gates, report
     python scripts/rule_loop.py approve RULE --words "..."   # the operator approves an S6 pass
     python scripts/rule_loop.py canary               # the S6 canary (about an hour); S6 needs it
+    python scripts/rule_loop.py preregister          # DRY RUN of the pre-registration (T2.3)
+    python scripts/rule_loop.py preregister --write --root DIR
+                                                     # record it, append-only, under DIR
+    python scripts/rule_loop.py prereg-verify --root DIR   # re-check and redraw the registered lists
+    python scripts/rule_loop.py purchase-check --purpose "list C block 1" --list C --session DATE
+                                                     [--record --root DIR]
 
 ``parity`` asks the interpreter, at each real ``long_term`` entry in the ledger, what it would have
 bought, and prints the table (labelled a wiring check, not evidence).
@@ -40,6 +46,25 @@ version, origin ``learner``, registered as observed) and the report carries the 
 (T3.8: the own book against the local bought-data cache, ``--bought-cache``, read only, nothing is
 bought). ``approve`` is the operator's: it sets ``approved = 1`` on an existing S6 promotion row and stores
 his words verbatim. No agent runs it.
+
+``preregister`` (LEARNING-LOOP T2.3) hashes the registered rule versions, the tests and error rates and
+the session lists (A and B: single sessions of April 2023 - August 2026; C: three blocks of 10
+consecutive sessions, and ``C-singles``, 30 single stratified sessions, the other variant of list C;
+``R1`` and ``R4``, the sessions of rows 1 and 4 of the purchase order; all stratified by year and by
+prior-20-session volatility, held and studied sessions left out) into one SHA-256. It is a DRY RUN: it
+reads the registry, the cached tape and the exchange calendar and prints what it would hash, and the
+drift of the newest registered record from the code. It writes only with ``--write`` AND an explicit
+``--root``, ``--studied`` and ``--row4-sessions`` (an empty file is allowed for each: it says nothing
+was studied, row 4 buys nothing), and then only appends a line under ``<root>/preregistration/`` and
+keeps the frame rows in a hashed file: a second registration never rewrites the first, and a changed
+list, test, draw, purchase order or rule after the first purchase row is refused. The line hash it
+prints is to be committed to git before the first purchase row. ``prereg-verify`` re-checks the record
+and draws its lists again from the stored frame rows. ``purchase-check`` is the guard any purchase path
+calls before it spends: it refuses unless a pre-registration written before the purchase exists, a
+registered list (``--list``) and its sessions (``--session``) are named, and no session is repeated;
+``--record`` also writes the purchase row, stamped by the guard's own clock (``--at`` cannot be used
+with it). Neither command buys, calls the vendor or writes under ``~/.trading-bot`` by itself:
+``--root`` has no default for a write.
 
 **The operator's own rule is registered by him, at a terminal.** ``register`` of a file with
 ``origin: operator`` refuses to run unless a terminal is attached, and then asks him to type
@@ -87,6 +112,11 @@ from tbot.shadow_learning.rules.frozen import (
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = Path.home() / ".trading-bot"
 DEFAULT_DEAD_FAMILIES = ROOT / "docs" / "audit" / "research" / "dead-families.json"
+
+
+def default_loop_root() -> Path:
+    """The loop's own folder, ``~/.trading-bot/rule_loop``. Read by default, never written by default."""
+    return DATA_DIR / "rule_loop"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -215,6 +245,52 @@ def build_parser() -> argparse.ArgumentParser:
     canary.add_argument("--resamples", type=int, default=stats.S6_RESAMPLES,
                         help="bootstrap resamples of each decision (default: %(default)s, the "
                              "registered level; fewer never passes)")
+    pre = commands.add_parser(
+        "preregister", help="the pre-registration of rules, tests, error rates and session lists "
+                            "(T2.3): a DRY RUN unless --write and --root are both given")
+    pre.add_argument("--root", default=None, metavar="DIR",
+                     help="the loop's own folder; the record is <DIR>/preregistration/. Read for "
+                          "the dry run (default: ~/.trading-bot/rule_loop); required for --write")
+    pre.add_argument("--write", action="store_true",
+                     help="append the record under --root (never rewrites an earlier line)")
+    pre.add_argument("--tape-cache", default=str(DATA_DIR / "databento_cache"),
+                     help="the cache holding the ohlcv-1m tape, read only (default: %(default)s)")
+    pre.add_argument("--data-dir", default=str(DATA_DIR),
+                     help="the bot's data folder, whose bars/ names the recorded sessions, read "
+                          "only (default: %(default)s)")
+    pre.add_argument("--studied", default=None, metavar="FILE",
+                     help="sessions an earlier study used, one 'YYYY-MM-DD [reason]' per line; "
+                          "without it no session is left out as studied, and the output says so")
+    pre.add_argument("--row4-sessions", default=None, metavar="FILE",
+                     help="the sessions row 4 (the drift check and degraded days) may buy, one "
+                          "'YYYY-MM-DD [text]' per line; an empty file means row 4 buys nothing "
+                          "under this registration. Required for --write")
+    pre.add_argument("--list-size", type=int, default=80,
+                     help="sessions in each of lists A and B (default: %(default)s)")
+    verify = commands.add_parser(
+        "prereg-verify", help="re-check the pre-registration record and draw its lists again from "
+                              "the stored frame rows (read only)")
+    verify.add_argument("--root", default=None, metavar="DIR",
+                        help="the loop's own folder (default: ~/.trading-bot/rule_loop)")
+    check = commands.add_parser(
+        "purchase-check", help="the guard a purchase path calls: refuse unless a "
+                               "pre-registration written before the purchase exists")
+    check.add_argument("--root", default=None, metavar="DIR",
+                       help="the loop's own folder (default: ~/.trading-bot/rule_loop; required "
+                            "for --record)")
+    check.add_argument("--purpose", required=True, help="what the purchase is for, stated")
+    check.add_argument("--list", dest="list_name", default=None,
+                       choices=("A", "B", "C", "C-singles", "R1", "R4"),
+                       help="the registered list the sessions are bought for (required; C is the "
+                            "blocks, R1 row 1, R4 row 4)")
+    check.add_argument("--session", action="append", default=[], metavar="YYYY-MM-DD",
+                       help="a session to buy (with --list: it must be on that list); repeat")
+    check.add_argument("--at", default=None, metavar="ISO",
+                       help="read-only: ask whether a purchase at this time (with a timezone "
+                            "offset) would pass (default: now); refused with --record")
+    check.add_argument("--record", action="store_true",
+                       help="also write the purchase row, stamped by the guard's own clock (the "
+                            "first one locks the lists)")
     return parser
 
 
@@ -529,6 +605,203 @@ def _canary(out: TextIO, args: argparse.Namespace, now: dt.datetime) -> int:
     return 0 if standing else 1
 
 
+def _wrapped(out: TextIO, days: Sequence[str]) -> None:
+    for i in range(0, len(days), 10):
+        _say(out, f"          {' '.join(days[i:i + 10])}")
+
+
+GIT_NOTE = ("NOTE      commit this line hash to git, outside the loop's folder, before the first "
+            "purchase row: the record proves order, and nothing else protects its newest line")
+
+
+def _show_registration(out: TextIO, args: argparse.Namespace, content: Mapping[str, Any]) -> None:
+    from tbot.shadow_learning.rules.research import prereg
+
+    frame = content["frame"]
+    excluded = ", ".join(f"{why} ({n})" for why, n in frame["excluded"].items()) or "none"
+    source = frame["source"] or {}
+    _say(out, f"frame     {frame['sessions']} sessions, {frame['eligible']} eligible "
+              f"({frame['first']} to {frame['last']}); left out: {excluded}",
+         f"tape      {len(source.get('tape_files', []))} file(s), {source.get('closes_read', 0)} "
+         f"session closes read; {frame['tape_use']}",
+         f"          studied list: {Path(args.studied).name if args.studied else 'none given'}; "
+         f"row 4 list: {Path(args.row4_sessions).name if args.row4_sessions else 'none given'}",
+         f"          quartile cuts of the prior-{frame['rv_window']}-session volatility: "
+         + ", ".join(f"{cut:.4f}" for cut in frame["quartile_cuts"]))
+    notes = {"C": f" in {len(content['lists']['C']['blocks'])} blocks of "
+                  f"{content['draw']['c_block_sessions']}",
+             "C-singles": " (the other variant of list C, single stratified sessions)",
+             "R1": " (row 1, the recent block)", "R4": " (row 4)"}
+    for name in prereg.LIST_NAMES:
+        days = [d.isoformat() for d in prereg.list_sessions(content, name)]
+        _say(out, f"list {name}   {len(days)} sessions{notes.get(name, '')}:")
+        _wrapped(out, days)
+    for entry in content["rules"]:
+        _say(out, f"rule      {entry['rule_id']} v{entry['version']} ({entry['rule_type']}) "
+                  f"hash {entry['hash'][:12]}",
+             f"          lists A and B: {entry['evidence']['lists_a_b']}",
+             f"          list C: {entry['evidence']['list_c']}")
+        if entry["evidence"].get("list_c_unit"):
+            _say(out, f"          hold unit: {entry['evidence']['list_c_unit']}")
+    if not content["rules"]:
+        _say(out, "rules     none registered under the rules root")
+
+
+def _preregister(out: TextIO, args: argparse.Namespace, now: dt.datetime) -> int:
+    """Hash the registration; write it only with --write and the explicit --root, --studied and
+    --row4-sessions."""
+    from tbot.shadow_learning.rules.research import prereg, prereg_frame, prereg_store
+
+    if args.write:
+        if not args.root:
+            _say(out, "REFUSED: --write needs --root DIR: the record is never written to a "
+                      "default place")
+            return 1
+        if not args.studied:
+            _say(out, "REFUSED: --write needs --studied FILE: an empty file says no session was "
+                      "studied, and no option says nobody asked")
+            return 1
+        if not args.row4_sessions:
+            _say(out, "REFUSED: --write needs --row4-sessions FILE: its sessions are the only "
+                      "ones row 4 may buy under this registration; an empty file says none")
+            return 1
+    read_root = Path(args.root) if args.root else default_loop_root()
+    try:
+        entries = prereg.rule_entries(store.registered_rules(args.rules_root))
+    except store.RegistryDamaged as exc:
+        _say(out, f"REFUSED: the rules registry is damaged: {exc}")
+        return 1
+    try:
+        earlier = prereg_store.read_registrations(read_root)
+        first = prereg_store.first_purchase(read_root)
+    except prereg_store.PreregistrationDamaged as exc:
+        _say(out, f"REFUSED: the pre-registration record is damaged: {exc}")
+        return 1
+    registered = (frozenset().union(*(prereg.list_members(earlier[-1].content, name,
+                                                          include_reserve=True)
+                                      for name in ("A", "B", "C", "C-singles")))
+                  if earlier else frozenset())
+    try:
+        frame, source = prereg_frame.load_frame(args.tape_cache, args.data_dir, args.studied,
+                                                registered=registered)
+        row4 = (prereg_frame.read_date_list(args.row4_sessions, "the row 4 list")
+                if args.row4_sessions else [])
+    except prereg_frame.FrameError as exc:
+        _say(out, f"error: {exc}")
+        return 2
+    try:
+        content = prereg.build_content(frame, entries, list_size=args.list_size, source=source,
+                                       recent=prereg_frame.recent_block_sessions(), drift=row4)
+    except prereg.DrawError as exc:
+        _say(out, f"REFUSED: the lists cannot be drawn: {exc}")
+        return 1
+    _say(out, f"pre-registration {prereg.TASK}", f"sha256    {prereg.content_sha256(content)}",
+         f"lists     sha256 {prereg.lists_sha256(content)}",
+         f"tests     sha256 {prereg.tests_sha256(content)}")
+    _show_registration(out, args, content)
+    try:
+        plan = prereg_store.plan(read_root, content)
+    except prereg_store.PreregistrationDamaged as exc:
+        _say(out, f"REFUSED: the pre-registration record is damaged: {exc}")
+        return 1
+    _say(out, f"record    {len(earlier)} earlier registration(s) under {read_root}"
+              + (f", the newest sha256 {earlier[-1].content_sha256}" if earlier else ""),
+         "          first purchase row: none yet, so a changed list is still a correction"
+         if first is None else
+         f"          first purchase row: {first.at.isoformat()} (row {first.seq}: "
+         f"{first.purpose}), so the lists, the tests, the draw and every registered rule are locked")
+    if earlier:        # the REGISTERED tests against the code as it is now, not the record just built
+        _say(out, *[f"DRIFT     registration {earlier[-1].seq}: {line}"
+                    for line in prereg.drift_from_code(earlier[-1].content)])
+    if plan.kind == "refused":
+        _say(out, f"REFUSED: {plan.reason}")
+        return 1
+    if not args.write:
+        _say(out, f"{plan.reason}", "DRY RUN: nothing was written. To record it: --write --root "
+                                    "DIR --studied FILE --row4-sessions FILE")
+        return 0
+    try:
+        done = prereg_store.register(read_root, content, now=now,
+                                     frame_rows=prereg.frame_rows(frame))
+    except prereg_store.PreregistrationError as exc:
+        _say(out, f"REFUSED: {exc}")
+        return 1
+    if not done.appended:
+        _say(out, f"identical to registration {done.registration.seq}: nothing was written")
+        return 0
+    folder = read_root / prereg_store.DIRECTORY
+    _say(out, f"REGISTERED seq {done.registration.seq} at "
+              f"{done.registration.registered_at.isoformat()}",
+         f"sha256    {done.registration.content_sha256}",
+         f"line sha256 {done.registration.line_sha256}",
+         f"file      {folder / prereg_store.REGISTRATIONS}",
+         f"frame file  {folder / prereg_store.frame_file_name(content['frame']['digest'])}",
+         GIT_NOTE)
+    return 0
+
+
+def _prereg_verify(out: TextIO, args: argparse.Namespace) -> int:
+    """Re-check the record and draw its lists again from the stored frame rows. Read only."""
+    from tbot.shadow_learning.rules.research import prereg_store
+
+    read_root = Path(args.root) if args.root else default_loop_root()
+    try:
+        result = prereg_store.verify(read_root)
+    except prereg_store.PreregistrationDamaged as exc:
+        _say(out, f"REFUSED: the pre-registration record is damaged: {exc}")
+        return 1
+    if result.problems:
+        _say(out, *[f"PROBLEM: {line}" for line in result.problems])
+    else:
+        _say(out, f"VERIFIED {result.registrations} registration(s): the chains hold, each frame "
+                  "file hashes to its digest and the lists draw again from it as registered")
+    _say(out, *[f"DRIFT     {line}" for line in result.drift])
+    return 1 if result.problems else 0
+
+
+def _purchase_check(out: TextIO, args: argparse.Namespace, now: dt.datetime) -> int:
+    """The purchase guard from the command line. Read only unless --record (and --root)."""
+    from tbot.shadow_learning.rules.research import prereg_store
+
+    if args.record and not args.root:
+        _say(out, "REFUSED: --record needs --root DIR: a purchase row is never written to a "
+                  "default place")
+        return 1
+    if args.record and args.at is not None:
+        _say(out, "REFUSED: --at cannot be used with --record: a purchase row is stamped by the "
+                  "guard's own clock at the moment it is authorised, never by a time given to it")
+        return 1
+    if not args.list_name:
+        _say(out, "error: a purchase must name its list: pass --list A, B, C, C-singles, R1 or R4")
+        return 2
+    read_root = Path(args.root) if args.root else default_loop_root()
+    at = now if args.at is None else dt.datetime.fromisoformat(args.at)
+    if at.tzinfo is None:
+        raise ValueError("--at needs a timezone offset (for example +00:00 or -05:00)")
+    sessions = [dt.date.fromisoformat(day) for day in args.session]
+    try:
+        if args.record:
+            row = prereg_store.authorise_purchase(read_root, purpose=args.purpose,
+                                                  list_name=args.list_name, sessions=sessions,
+                                                  clock=lambda: now)
+            _say(out, f"OK: recorded purchase row {row.seq} (registration {row.registration_seq}, "
+                      f"sha256 {row.registration_sha256})",
+                 f"line sha256 {row.line_sha256}", GIT_NOTE)
+            return 0
+        registration = prereg_store.check_purchase(read_root, at=at, purpose=args.purpose,
+                                                   list_name=args.list_name, sessions=sessions)
+    except prereg_store.PreregistrationDamaged as exc:
+        _say(out, f"REFUSED: the pre-registration record is damaged: {exc}")
+        return 1
+    except prereg_store.PurchaseRefused as exc:
+        _say(out, f"REFUSED: {exc}")
+        return 1
+    _say(out, f"OK: registration {registration.seq} (sha256 {registration.content_sha256}) was "
+              f"written at {registration.registered_at.isoformat()}, before this purchase at "
+              f"{at.isoformat()}; nothing was written")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = None,
          now: dt.datetime | None = None, isatty: Callable[[], bool] | None = None,
          ask: Callable[[str], str] | None = None, out: TextIO | None = None,
@@ -562,6 +835,12 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
             return _approve(out, args, now, isatty, ask)
         if args.command == "canary":
             return _canary(out, args, now)
+        if args.command == "preregister":
+            return _preregister(out, args, now)
+        if args.command == "prereg-verify":
+            return _prereg_verify(out, args)
+        if args.command == "purchase-check":
+            return _purchase_check(out, args, now)
 
         dead = vocab.load_dead_families(args.dead_families)
         frozen = _freeze(args, env, now)
