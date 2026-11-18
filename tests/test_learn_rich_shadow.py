@@ -755,6 +755,13 @@ KNOWN_READERS = {
     "src/tbot/app.py": "the writer's seam: after the tick, after the real candidates",
     "src/tbot/storage/db.py": "the timestamp migration: signal-agnostic, restamps to UTC",
     "src/tbot/web/api.py": "/api/shadow: by_signal, counts, newest -- LIFTED excluded by name",
+    "src/tbot/web/trades_view.py": (
+        "the all-trades view (item 17, 18 Nov 2026): reads shadow_prediction row by row and "
+        "decides every counterfactual by NAME. A COUNTERFACTUAL_SIGNALS row is `what_if` "
+        "whatever its risk_allowed, never `shadow`; an own-tag row is `shadow` only when "
+        "risk_allowed is 1; `sources` is keyed per (table, kind) so a counterfactual row never "
+        "stands for the bot's own newest pick (the mistake "
+        "test_a_confidence_refusal_row_made_the_shadow_page_look_fresh names)"),
     "scripts/shadow_report.py": "the report: per signal, the block is its own",
     "src/tbot/learning/tier_promotion.py": (
         "the promotion gate: filters on the EXACT real strategy tags "

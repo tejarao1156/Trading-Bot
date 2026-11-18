@@ -133,6 +133,12 @@ PANELS = [
     # /api/drive_earn_back. `driveEarnBackHtml` always writes a sentence even when the endpoint
     # did not answer or it is not yet eligible.
     ("Drive earn-back",         "drive-earn-back",       False),
+    # ALL-TRADES (item 17, 18 Nov 2026): every trade made or would-have-made, from
+    # /api/all_trades, drawn twice from ONE read: long_term (paper fills and its what-ifs) on
+    # Paper Trading, every other strategy on Shadow/Learning. `allTradesHtml` always writes a
+    # sentence (the sources line at least, or "did not answer"), so neither may be blank.
+    ("All trades (shadow)",     "all-trades-shadow",     False),
+    ("All trades (paper)",      "all-trades-paper",      False),
     # Header chips drawn through `draw()`. Their text is set unconditionally (chip()), so a
     # blank one is the chip failing. c-ext, c-cal, c-view and the global strip are hidden
     # by design and are excused in the guard with their reasons instead.

@@ -315,7 +315,71 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
     # no pause on record). Without it the page's read of /api/rule_loop is a 404 and the strip
     # (rightly) says the automatic failure check cannot be confirmed.
     r["/api/rule_loop"] = RL.served(RL.report(now_et()[:10]))
+    # ALL-TRADES (item 17, 18 Nov 2026): the page reads /api/data/all_trades?days=5 on every
+    # refresh. Without a route here every real-browser test that asserts "no console error" fails
+    # on a 404. Synthetic, in the shape `tbot.web.trades_view.assemble` serves it.
+    r["/api/all_trades"] = all_trades_payload()
     return r
+
+
+def _at_counts(rows: int = 0, *, wins: int = 0, losses: int = 0, net=None, contracts: int = 0,
+               independent: int = 0, open_: int = 0) -> dict:
+    return {"rows": rows, "graded": wins + losses, "unknown": 0, "open": open_,
+            "contracts": contracts, "independent_n": independent, "independent_wins": wins,
+            "independent_losses": losses, "independent_net": net, "verdict": "insufficient",
+            "win_rate": None, "floor": 30, "excluded_degraded": 0, "rows_collapsed": 0}
+
+
+def _at_row(kind: str, strategy: str, *, result: str, pnl, gate=None, at=None) -> dict:
+    return {"kind": kind, "strategy": strategy, "signal": strategy,
+            "source_table": "shadow_prediction", "source_id": 1,
+            "at": at or now_et(minutes=30), "contract": "TSLA261120C00400000", "right": "call",
+            "strike": 400.0, "expiry": "2026-11-20", "dte": 2, "quantity": 1, "entry": 1.2,
+            "exit": 1.0 if result in ("win", "loss") else None, "exit_at": None, "due_at": None,
+            "pnl_dollars": pnl, "pnl_basis": "before fees, modelled from the recorded book",
+            "result": result, "gate": gate, "risk_allowed": gate is None, "independent": True,
+            "repeats": 3}
+
+
+def all_trades_payload() -> dict:
+    """A `/api/all_trades` body as `trades_view.assemble` serves it (synthetic numbers)."""
+    def blocks(**kinds) -> dict:
+        return {k: {"ok": True, "note": None, "counts": c, "rows": rows, "rows_omitted": 0}
+                for k, (c, rows) in kinds.items()}
+
+    strategies = [
+        {"name": "opening_drive", "kinds": blocks(
+            paper=(_at_counts(), []), shadow=(_at_counts(), []),
+            what_if=(_at_counts(100, wins=0, losses=4, net=-90.0, contracts=17, independent=4),
+                     [_at_row("what_if", "opening_drive", result="loss", pnl=-23.0,
+                              gate="CONFIDENCE_BELOW_THRESHOLD")]))},
+        {"name": "long_term", "kinds": blocks(
+            paper=(_at_counts(1, wins=1, net=12.0, contracts=1, independent=1),
+                   [dict(_at_row("paper", "long_term", result="win", pnl=12.0), repeats=1)]),
+            what_if=(_at_counts(), []))},
+    ]
+    return {
+        "available": True, "as_of": now_et(), "today": now_et()[:10], "floor": 30, "row_cap": 60,
+        "kinds": ["paper", "shadow", "what_if", "blocked"],
+        "pnl_basis": {"paper": "after fees, from the ledger"},
+        "days": [{"date": now_et()[:10], "is_today": True, "strategies": strategies,
+                  "excluded_degraded": 0,
+                  "ceilings": [{"label": "opening_drive confidence refusals",
+                                "key": "shadow_confidence_refusal_max_rows_per_day", "used": 100,
+                                "max": 100, "reached": True, "reached_at": now_et(minutes=20)}],
+                  "desk": {"ok": True, "note": None, "readings": 12, "with_intent": 0,
+                           "highest_confidence": 0.41, "highest_signal": "momentum", "cycles": 6},
+                  "refusals": {"ok": True, "note": None, "total": 40,
+                               "by_rule": [{"rule": "NO_CANDIDATE", "n": 30}]}}],
+        "degraded": {"ok": True, "note": None, "excluded_rows": 0, "windows": []},
+        "sources": [{"table": "shadow_prediction", "kind": "shadow", "label": "own picks",
+                     "ok": True, "note": None, "newest_row_at": now_et(minutes=30), "age_s": 1800.0,
+                     "rows_read": 0, "cadence_s": None, "cadence_note": "cadence not measured",
+                     "stale": None}],
+        "lab_note": "Strategy Lab trades are not listed here.",
+        "paper_note": "Paper rows are closed Webull round trips, after fees.",
+        "cycle": {"at": now_et(seconds=5), "age_s": 5.0, "cycle_seconds": 60.0, "stale": False},
+    }
 
 
 def watch_macd_rsi_payload() -> dict:

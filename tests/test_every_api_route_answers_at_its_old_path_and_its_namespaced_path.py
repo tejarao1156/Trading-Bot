@@ -56,6 +56,7 @@ PAGE_QUERIES = {
     "/api/trades": "?limit=200",
     "/api/cycles": "?limit=30",
     "/api/watch_macd_rsi": "?symbol=all",
+    "/api/all_trades": "?days=5",
 }
 
 #: FastAPI's own routes and the page itself: not data routes, never namespaced.
