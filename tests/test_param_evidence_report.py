@@ -321,7 +321,9 @@ def test_a_lot_with_no_recorded_bid_was_given_one(world):
         assert cells[5] == "n/a" and cells[8] == "n/a" and cells[9] == "n/a"
         after = _row(text, "## 4. After the exit", "2 ", source)
         assert after[4] == "no recorded bid" and after[7] == "no recorded bid"
-    assert "no recorded bid" in _row(text, "### 4a. By session", "2 ", "held_watch")[4]
+    by_session = [line for line in text.split("### 4a.", 1)[1].splitlines()
+                  if line.startswith("| 2 ") and "held_watch" in line]
+    assert by_session and all(line.count("no recorded bid") == 2 for line in by_session)
 
 
 def test_the_two_book_sources_were_pooled_or_an_unaged_row_was_a_price(world):
