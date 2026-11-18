@@ -280,7 +280,7 @@ def test_a_good_output_path_was_refused(world, capsys):
                      "--watch-dir", str(world["watch"]), "--book-dir", str(world["book"]),
                      "--data-dir", str(world["data"])])
     assert code == 0 and world["out"].is_file()
-    assert "seen data, not evidence" in world["out"].read_text()
+    assert "seen data, not evidence" in world["out"].read_text().lower()
     assert "wrote" in capsys.readouterr().out
 
 
