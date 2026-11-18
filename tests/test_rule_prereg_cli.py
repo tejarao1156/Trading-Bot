@@ -39,6 +39,7 @@ def _load():
 
 
 rule_loop = _load()
+REAL_DEFAULT_LOOP_ROOT = rule_loop.default_loop_root
 FRAME = frame()
 SOURCE = {"tape_files": [{"name": "t.bin", "bytes": 1, "sha256": "0" * 64,
                           "first": "2018-09-04T08:05:00+00:00",
@@ -46,6 +47,15 @@ SOURCE = {"tape_files": [{"name": "t.bin", "bytes": 1, "sha256": "0" * 64,
 
 
 seen_registered: list = []
+
+
+@pytest.fixture(autouse=True)
+def the_default_loop_folder_is_a_temporary_one(tmp_path, monkeypatch):
+    """A command that forgets its --root must land in a temporary folder, never in the operator's
+    real ``~/.trading-bot/rule_loop`` (a mutation run once wrote a synthetic registration there)."""
+    default = tmp_path / "default_loop_root"
+    monkeypatch.setattr(rule_loop, "default_loop_root", lambda: default)
+    return default
 
 
 @pytest.fixture(autouse=True)
@@ -103,10 +113,11 @@ def test_the_dry_run_hashed_something_else_than_the_write(home):
     assert sha_in(dry) == sha_in(wrote) == expected
 
 
-def test_preregister_wrote_without_a_root(home):
+def test_preregister_wrote_without_a_root(home, the_default_loop_folder_is_a_temporary_one):
     code, out = run(home, "preregister", "--write", "--list-size", "8")
     assert code == 1 and "REFUSED" in out and "--root" in out
     assert not home.loop.exists()
+    assert not the_default_loop_folder_is_a_temporary_one.exists()        # not the default either
 
 
 def test_preregister_defaults_were_not_a_dry_run_of_eighty_a_list():
@@ -270,7 +281,8 @@ def test_a_purchase_check_for_a_session_off_the_list_was_allowed(home):
     assert code == 0, out
 
 
-def test_a_purchase_check_wrote_a_row_without_the_record_flag(home):
+def test_a_purchase_check_wrote_a_row_without_the_record_flag(
+        home, the_default_loop_folder_is_a_temporary_one):
     run(home, "preregister", "--write", "--root", str(home.loop), "--list-size", "8")
     argv = ("purchase-check", "--root", str(home.loop), "--purpose", "list C block 1",
             "--at", "2026-11-19T20:00:00+00:00")
@@ -283,6 +295,7 @@ def test_a_purchase_check_wrote_a_row_without_the_record_flag(home):
     code, out = run(home, "purchase-check", "--purpose", "x", "--record",
                     "--at", "2026-11-19T20:00:00+00:00")
     assert code == 1 and "--root" in out
+    assert not the_default_loop_folder_is_a_temporary_one.exists()
 
 
 def test_a_purchase_check_took_a_naive_time(home):
@@ -295,7 +308,7 @@ def test_a_purchase_check_took_a_naive_time(home):
 def test_the_defaults_are_under_the_loops_own_folder():
     args = rule_loop.build_parser().parse_args(["purchase-check", "--purpose", "x"])
     assert args.root is None
-    assert rule_loop.default_loop_root() == pathlib.Path.home() / ".trading-bot" / "rule_loop"
+    assert REAL_DEFAULT_LOOP_ROOT() == pathlib.Path.home() / ".trading-bot" / "rule_loop"
 
 
 def test_the_record_a_dry_run_printed_was_valid_json(home):
