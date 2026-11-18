@@ -135,6 +135,8 @@ def world(tmp_path):
     watch = tmp_path / "inputs" / "held_watch"
     d9 = "2026-11-09"
     _write_watch(watch, d9, [
+        # before the open: a quote nobody could sell into, counted and never used
+        _tick(f"{d9}T08:00:00-05:00", [_c(OCC_A, 99.0, 99.5)], spot=500.0),
         _tick(f"{d9}T09:36:00-05:00", [_c(OCC_A, 7.10, 7.50)], spot=381.0),
         _tick(f"{d9}T09:50:00-05:00", [_c(OCC_A, 6.60, 7.00)], spot=379.0),
         _tick(f"{d9}T10:20:00-05:00", [_c(OCC_A, 8.20, 8.60)], spot=386.0),
@@ -155,6 +157,7 @@ def world(tmp_path):
 
     book = tmp_path / "inputs" / "parquet"
     _write_book(book, [
+        _book_row(OCC_A, et(d9, "07:30:00"), 0.01, 8.00, quote_age_s=3.0),     # before the open
         _book_row(OCC_A, et(d9, "09:40:00"), 7.00, 7.40, quote_age_s=5.0),
         _book_row(OCC_A, et(d9, "10:00:00"), 8.50, 8.90, quote_age_s=6.0, spot=387.0),
         _book_row(OCC_A, et(d9, "10:10:00"), 9.99, 10.10, quote_age_s=None),    # age unknown
@@ -296,15 +299,16 @@ def test_the_best_and_worst_while_held_were_not_the_extremes_of_fresh_printed_bi
     assert cells[5] == "+17.1%"                      # against 7.00 paid
     assert cells[6] == "6.60/7.00" and cells[7] == "11-09 09:50:00"
     assert cells[8] == "-5.7%"
-    # ten ticks read over the two sessions that have a file; 7 fresh printed bids (the 45 s old and
-    # the unstamped are counted as not fresh, the unanswered one as no answer)
-    assert "| held_watch | 10 | 7 | 2 | 1 | 0 | 11-10 15:00:00 |" in text
+    # eleven ticks read over the two sessions that have a file; 7 fresh printed bids (the 45 s old
+    # and the unstamped are counted as not fresh, the unanswered one as no answer, the 08:00 one
+    # as outside the session)
+    assert "| held_watch | 11 | 11 | 7 | 2 | 1 | 1 | 0 | 11-10 15:00:00 |" in text
 
 
 def test_modelled_values_sat_in_the_recorded_columns(world):
     text = _generate(world)
     cells = _row(text, "## 3. While held", "1 ", "held_watch")
-    assert cells[-1] == "6.00 / 0.00"                # intrinsic at spot 386 and 379, strike 380
+    assert cells[9] == "6.00 / 0.00"                 # intrinsic at spot 386 and 379, strike 380
     # the recorded bid columns carry bids only; changing the spot cannot change them
     assert cells[3] == "8.20/8.60"
     assert "Modelled intrinsic" in text and "MODELLED, not recorded" in text
@@ -332,7 +336,7 @@ def test_the_two_book_sources_were_pooled_or_an_unaged_row_was_a_price(world):
     webull = _row(text, "## 3. While held", "1 ", "option_book:webull_chain")
     assert webull[2] == "2"                          # 09:40 and 10:00; the unknown-age, the 45 s
     assert webull[3] == "8.50/8.90" and webull[4] == "11-09 10:00:00"   # old and the undated
-    assert webull[6] == "7.00/7.40"                  # rows are not prices
+    assert webull[6] == "7.00/7.40"                  # rows are not prices; nor is the 07:30 one
     nasdaq = _row(text, "## 3. While held", "1 ", "option_book:nasdaq_chain")
     assert nasdaq[2] == "1" and nasdaq[3] == "6.00/6.40"
     assert "refused (never placed at capture time)" in text
@@ -478,3 +482,36 @@ def test_the_report_changed_between_two_runs_on_the_same_inputs(world):
     first = _generate(world)
     second = _generate(world)
     assert first == second
+
+
+def test_a_quote_before_the_open_was_the_worst_bid_of_the_hold(world):
+    """The book holds rows stamped 07:30 ET with a 0.01 bid on an 8.00 ask. The hold's worst point
+    is a price someone could have sold into, so they are counted and never used."""
+    text = _generate(world)
+    watch = _row(text, "## 3. While held", "1 ", "held_watch")
+    assert watch[6] == "6.60/7.00"                   # not the 08:00 tick's 99.00
+    book = _row(text, "## 3. While held", "1 ", "option_book:webull_chain")
+    assert book[6] == "7.00/7.40"                    # not 0.01/8.00
+    assert rep.in_regular_session(et("2026-11-09", "09:30:00")) is True
+    assert rep.in_regular_session(et("2026-11-09", "09:29:59")) is False
+    assert rep.in_regular_session(et("2026-11-09", "16:00:00")) is False
+    assert rep.in_regular_session(et("2026-11-08", "11:00:00")) is False      # a Sunday
+    assert rep.in_regular_session(et("2026-11-26", "11:00:00")) is False      # Thanksgiving
+    assert rep.in_regular_session(et("2026-11-27", "12:59:59")) is True       # a half day
+    assert rep.in_regular_session(et("2026-11-27", "13:00:00")) is False
+
+
+def test_an_overnight_hold_was_called_covered_by_a_source_that_missed_a_session():
+    lot = rep.Lot(postmortem_id=7, occ=OCC_A, right="C", strike=380.0,
+                  expiry=dt.date(2026, 11, 27), quantity=1,
+                  opened_at=et("2026-11-10", "10:22:00"), closed_at=et("2026-11-11", "09:30:39"),
+                  status="partial", paid=9.0, sold=13.0, net=394.0)
+    prints = [rep.Print(at=et("2026-11-10", "11:00:00"), bid=9.5, ask=9.7, spot=385.0,
+                        source="held_watch")]
+    cov = rep.Coverage(label="held_watch", last_at=et("2026-11-10", "15:59:00"))
+    text = rep.build_report([lot], {OCC_A: prints}, cov, {}, {}, now=NOW)
+    cells = _row(text, "## 3. While held", "7 ", "held_watch")
+    assert cells[2] == "1"
+    assert cells[-1] == "no recorded bid on: 2026-11-11"
+    after = _row(text, "## 4. After the exit", "7 ", "held_watch")
+    assert after[-1].startswith("no print in the window; partial: recording ends 11-10 15:59:00 ET")

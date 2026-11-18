@@ -85,6 +85,7 @@ __all__ = [
     "build_report",
     "evidence_label",
     "extremes",
+    "in_regular_session",
     "intrinsic",
     "load_book_prints",
     "load_lots",
@@ -179,11 +180,26 @@ class Coverage:
     days_with_data: set[dt.date] = field(default_factory=set)
     days_without_file: list[dt.date] = field(default_factory=list)
     ticks: int = 0
+    """Held-watch ticks read (a tick holds one quote per asked contract). Zero for the book."""
+    quotes: int = 0
+    """Contract-level quotes examined, of the contracts this report asks about."""
     prints: int = 0
     not_fresh: int = 0
     no_answer: int = 0
+    outside_session: int = 0
     naive_or_torn: int = 0
     last_at: dt.datetime | None = None
+
+
+def in_regular_session(at: dt.datetime) -> bool:
+    """Whether an instant falls inside a regular exchange session (half-open ``[open, close)``).
+
+    Equity options trade the regular session only. A book row stamped 07:30 ET is a quote nobody
+    could sell into (measured on this host: one-sided or 0.01 bids on 8.00 asks), so it is counted
+    and left out of every extreme.
+    """
+    session = session_for(market_date(at))
+    return session is not None and session.open <= at < session.close
 
 
 # --------------------------------------------------------------------------- the three doors
@@ -322,9 +338,13 @@ def load_watch_prints(watch_dir: str | Path, days: Iterable[dt.date], symbols: I
                 for c in tick.get("contracts") or []:
                     if not isinstance(c, dict) or c.get("occ") not in wanted:
                         continue
+                    cov.quotes += 1
                     bid = _num(c.get("bid"))
                     if bid is None:
                         cov.no_answer += 1
+                        continue
+                    if not in_regular_session(at):
+                        cov.outside_session += 1
                         continue
                     age = _num(c.get("quote_age_s"))
                     fresh = (c.get("stamp") == "stamped" and age is not None
@@ -363,11 +383,14 @@ def load_book_prints(book_dir: str | Path, symbols: Sequence[str], start: dt.dat
             quote = obs.quote
             label = BOOK_SOURCE_PREFIX + quote.source
             cov = coverage.setdefault(label, Coverage(label=label))
-            cov.ticks += 1
+            cov.quotes += 1
             at = obs.at.astimezone(ET)
             cov.days_with_data.add(market_date(at))
             if cov.last_at is None or at > cov.last_at:
                 cov.last_at = at
+            if not in_regular_session(at):
+                cov.outside_session += 1
+                continue
             age = quote.quote_age_s
             fresh = (quote.two_sided and quote.bid is not None and quote.bid > 0.0
                      and age is not None and 0.0 <= age <= fresh_age_s)
@@ -515,13 +538,25 @@ def _prints_of(source: str, occ: str, watch: Mapping[str, list[Print]],
     return list(book.get(source, {}).get(occ, []))
 
 
-def _coverage_note(cov: Coverage | None, window: Window) -> str:
-    """Whether the window runs past the end of what this source recorded."""
+def _coverage_note(cov: Coverage | None, window: Window, n: int) -> str:
+    """Whether the window runs past the end of what this source recorded, and whether it holds
+    any print at all (a source can reach the window's end and still have nothing in it)."""
     if cov is None or cov.last_at is None:
         return "source recorded nothing"
+    head = "no print in the window; " if n == 0 else ""
     if window.end > cov.last_at:
-        return f"partial: recording ends {_et(cov.last_at)} ET, window ends {_et(window.end)} ET"
-    return "complete"
+        return (f"{head}partial: recording ends {_et(cov.last_at)} ET, window ends "
+                f"{_et(window.end)} ET")
+    return f"{head}recording reaches the window end"
+
+
+def _held_gaps(prints: Sequence[Print], held: Window) -> str:
+    """The sessions of a hold in which the source has no print inside the hold."""
+    have = {market_date(p.at) for p in prints if held.start <= p.at <= held.end}
+    missing = [d.isoformat() for d in held.sessions if d not in have]
+    if not missing:
+        return f"a print in each of {len(held.sessions)} session(s)"
+    return "no recorded bid on: " + ", ".join(missing)
 
 
 # --------------------------------------------------------------------------- the report
@@ -559,8 +594,13 @@ def build_report(lots: Sequence[Lot], watch: Mapping[str, list[Print]], watch_co
     w("| source | `held_watch` = the 5-second held-position record; `option_book:<source>` = the "
       "recorded option book (about one row a minute, placed at the instant it was true). The two "
       "are never pooled: each has its own row |")
+    w("| regular session | only prints inside an exchange session (09:30 to the close, the "
+      "calendar's own close on a half day) are used; a quote stamped before the open is counted "
+      "and left out |")
     w("| bid/ask | the bid at that instant and the ask beside it, so a bid on a wide market shows "
       "as one |")
+    w("| held_watch after the sale | the held-watch reads only while a lot is open, so it holds no "
+      "bid after the exit: the after-exit path comes from the recorded book alone |")
     w("| vs paid, vs sold | the bid against the lot's own fill price (ledger `fill` rows) |")
     w("| modelled intrinsic | MODELLED, not recorded: the intrinsic value at the recorded TSLA "
       "print of the same instant (call: spot minus strike; put: strike minus spot; not below 0). "
@@ -593,8 +633,8 @@ def build_report(lots: Sequence[Lot], watch: Mapping[str, list[Print]], watch_co
     held_rows: list[str] = []
     after_rows: list[str] = []
     session_rows: list[str] = []
-    best_vs_paid: list[float] = []
-    high_after_vs_sold: list[float] = []
+    best_vs_paid: dict[str, list[float]] = {src: [] for src in sources}
+    high_after_vs_sold: dict[str, list[float]] = {src: [] for src in sources}
     for lot in lots:
         held, after = windows_for(lot, post_sessions)
         for source in sources:
@@ -604,11 +644,12 @@ def build_report(lots: Sequence[Lot], watch: Mapping[str, list[Print]], watch_co
             held_rows.append(
                 f"| {_lot_name(lot)} | {source} | {n} | {_bid(best)} | {_et(best.at) if best else 'n/a'} | "
                 f"{_vs(best, lot.paid)} | {_bid(worst)} | {_et(worst.at) if worst else 'n/a'} | "
-                f"{_vs(worst, lot.paid)} | {_model(lot, best, worst)} |")
-            if source == WATCH_SOURCE and best is not None and lot.paid:
-                best_vs_paid.append((best.bid - lot.paid) / lot.paid * 100.0)
+                f"{_vs(worst, lot.paid)} | {_model(lot, best, worst)} | "
+                f"{_held_gaps(prints, held)} |")
+            if best is not None and lot.paid:
+                best_vs_paid[source].append((best.bid - lot.paid) / lot.paid * 100.0)
             n2, hi, lo = extremes(prints, after.start, after.end, after_start=True)
-            note = _coverage_note(cov, after)
+            note = _coverage_note(cov, after, n2)
             if after.capped_by_expiry:
                 note += "; window capped at expiry"
             after_rows.append(
@@ -616,8 +657,8 @@ def build_report(lots: Sequence[Lot], watch: Mapping[str, list[Print]], watch_co
                 f"{_et(hi.at) if hi else 'n/a'} | {_vs(hi, lot.sold)} | {_bid(lo)} | "
                 f"{_et(lo.at) if lo else 'n/a'} | {_vs(lo, lot.sold)} | {_model(lot, hi, lo)} | "
                 f"{note} |")
-            if source == WATCH_SOURCE and hi is not None and lot.sold:
-                high_after_vs_sold.append((hi.bid - lot.sold) / lot.sold * 100.0)
+            if hi is not None and lot.sold:
+                high_after_vs_sold[source].append((hi.bid - lot.sold) / lot.sold * 100.0)
             for day in after.sessions:
                 day_start = max(after.start, session_for(day).open.astimezone(ET))  # type: ignore[union-attr]
                 day_end = min(after.end, session_for(day).close.astimezone(ET))  # type: ignore[union-attr]
@@ -631,8 +672,8 @@ def build_report(lots: Sequence[Lot], watch: Mapping[str, list[Print]], watch_co
     w("## 3. While held: the best and the worst recorded printed bid")
     w("")
     w("| Lot | Source | n | Best bid/ask | at (ET) | vs paid | Worst bid/ask | at (ET) | vs paid | "
-      "Modelled intrinsic, best / worst |")
-    w("|---|---|---|---|---|---|---|---|---|---|")
+      "Modelled intrinsic, best / worst | Coverage of the hold |")
+    w("|---|---|---|---|---|---|---|---|---|---|---|")
     out.extend(held_rows)
     w("")
     w("n = recorded printed bids inside the hold. The first bid after the fill and the last "
@@ -656,16 +697,18 @@ def build_report(lots: Sequence[Lot], watch: Mapping[str, list[Print]], watch_co
 
     w("## 5. What the sources held (coverage, counted)")
     w("")
-    w("| Source | Ticks or rows read | Fresh printed bids used | Not fresh (counted, unused) | "
-      "No answer | Refused (naive stamp, torn line, unplaceable) | Last recorded (ET) |")
-    w("|---|---|---|---|---|---|---|")
+    w("| Source | Ticks read (watch only) | Quotes examined | Fresh printed bids used | "
+      "Not fresh (counted, unused) | No answer | Outside the regular session (unused) | "
+      "Refused (naive stamp, torn line) | Last recorded (ET) |")
+    w("|---|---|---|---|---|---|---|---|---|")
     for source in sources:
         c = cov_of.get(source)
         if c is None:
-            w(f"| {source} | 0 | 0 | 0 | 0 | 0 | none |")
+            w(f"| {source} | n/a | 0 | 0 | 0 | 0 | 0 | 0 | none |")
             continue
-        w(f"| {source} | {c.ticks} | {c.prints} | {c.not_fresh} | {c.no_answer} | "
-          f"{c.naive_or_torn} | {_et(c.last_at)} |")
+        ticks = str(c.ticks) if source == WATCH_SOURCE else "n/a"
+        w(f"| {source} | {ticks} | {c.quotes} | {c.prints} | {c.not_fresh} | {c.no_answer} | "
+          f"{c.outside_session} | {c.naive_or_torn} | {_et(c.last_at)} |")
     if watch_cov.days_without_file:
         days = ", ".join(d.isoformat() for d in watch_cov.days_without_file)
         w("")
@@ -685,22 +728,22 @@ def build_report(lots: Sequence[Lot], watch: Mapping[str, list[Print]], watch_co
     w(f"* n = {len(lots)} lots on {len(entry_days)} entry days.")
     no_watch = sum(1 for lot in lots if not watch.get(lot.occ))
     w(f"* Lots with no `held_watch` print at all (any day): {no_watch} of {len(lots)}.")
-    if best_vs_paid:
-        ordered = sorted(best_vs_paid)
-        w(f"* Best recorded `held_watch` bid while held, against paid: lowest "
-          f"{ordered[0]:+.1f}%, middle {ordered[len(ordered) // 2]:+.1f}%, highest "
-          f"{ordered[-1]:+.1f}% (n = {len(ordered)}).")
-    else:
-        w(f"* Best recorded `held_watch` bid while held, against paid: {NO_BID}.")
-    if high_after_vs_sold:
-        ordered = sorted(high_after_vs_sold)
-        above = sum(1 for x in ordered if x > 0.0)
-        w(f"* Highest recorded `held_watch` bid after the sale, against sold: lowest "
-          f"{ordered[0]:+.1f}%, middle {ordered[len(ordered) // 2]:+.1f}%, highest "
-          f"{ordered[-1]:+.1f}% (n = {len(ordered)}); above the sale price on {above}. Some "
-          f"windows are partial: see section 4's coverage column.")
-    else:
-        w(f"* Highest recorded `held_watch` bid after the sale, against sold: {NO_BID}.")
+    for source in sources:
+        for what, data, ref in (
+                ("best recorded bid while held, against paid", best_vs_paid[source], "paid"),
+                ("highest recorded bid after the sale, against sold",
+                 high_after_vs_sold[source], "sold")):
+            if not data:
+                w(f"* `{source}`, {what}: {NO_BID}.")
+                continue
+            ordered = sorted(data)
+            note = ""
+            if ref == "sold":
+                note = (f"; above the sale price on {sum(1 for x in ordered if x > 0.0)}. Some "
+                        f"windows are partial: see section 4's coverage column")
+            w(f"* `{source}`, {what}: lowest {ordered[0]:+.1f}%, middle "
+              f"{ordered[len(ordered) // 2]:+.1f}%, highest {ordered[-1]:+.1f}% "
+              f"(n = {len(ordered)} lots{note}).")
     w("")
     w("## 7. What this report is not")
     w("")
