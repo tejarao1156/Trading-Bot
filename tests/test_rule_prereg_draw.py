@@ -129,7 +129,9 @@ def test_the_hash_order_inside_a_cell_was_not_the_registered_one():
     list A takes positions 0, 2, 4 ... and list B positions 1, 3, 5 ... of the survivors."""
     salt = CONTENT["draw"]["salt"]
     taken = {d for block in CONTENT["lists"]["C"]["blocks"] for d in block["sessions"]}
-    taken |= {d for days in CONTENT["lists"]["C"]["singles"]["by_cell"].values() for d in days}
+    singles = CONTENT["lists"]["C"]["singles"]
+    taken |= {d for days in (*singles["by_cell"].values(), *singles["reserve"].values())
+              for d in days}
     cell = "2024|Q3"
     year, quartile = cell.split("|")
     cuts = CONTENT["frame"]["quartile_cuts"]

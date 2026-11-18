@@ -41,12 +41,17 @@ from tbot.research import opra_cache
 from tbot.shadow_learning.rules.research import prereg
 
 __all__ = [
-    "HELD_BARS", "HELD_QUOTES", "LAST_PRINT_WITHIN", "FrameError", "TapeCloses", "build_frame",
-    "exclusions", "held_sessions", "load_frame", "read_studied", "read_tape_closes",
+    "HELD_BARS", "HELD_QUOTES", "LAST_PRINT_WITHIN", "TSLA_INSTRUMENT_ID", "FrameError",
+    "TapeCloses", "build_frame", "exclusions", "held_sessions", "load_frame", "read_date_list",
+    "read_studied", "read_tape_closes", "recent_block_sessions",
 ]
 
 HELD_QUOTES = "held: bought option quotes on disk"
 HELD_BARS = "held: recorded book bars on disk"
+TSLA_INSTRUMENT_ID = 16244
+"""The vendor's instrument id carried by every row of both held tape files (2018-09-04 to 2026-09-16).
+The files have no symbol column and nothing here reads the vendor's symbology (no network), so the id
+is the one check that the tape is TSLA's: a file with another id is refused."""
 LAST_PRINT_WITHIN = dt.timedelta(minutes=5)
 """A session has a close only if its last print is this near the exchange close."""
 LOOKBACK_DAYS = 60
@@ -91,6 +96,10 @@ def _file_last_prints(path: Path, first: dt.date, last: dt.date,
     """For each session in ``first`` .. ``last`` the last regular-session print of one file."""
     out: dict[dt.date, tuple[dt.datetime, float]] = {}
     for bar in opra_cache.iter_underlying_bars(path):
+        if bar.instrument_id != TSLA_INSTRUMENT_ID:
+            raise FrameError(
+                f"the tape file {path.name} holds instrument id {bar.instrument_id}, not TSLA's "
+                f"{TSLA_INSTRUMENT_ID}: it is not read as TSLA's closes")
         if bar.close is None:
             continue
         utc_day = bar.minute_open.date()
@@ -214,17 +223,14 @@ def held_sessions(cache_dir: str | Path, data_dir: str | Path) -> dict[dt.date, 
     return held
 
 
-def read_studied(path: str | Path | None) -> dict[dt.date, str]:
-    """Sessions a study already used, from a text file of ``YYYY-MM-DD [reason]`` lines (blank
-    lines and ``#`` comments allowed). ``None`` is an empty list: the caller says so."""
-    if path is None:
-        return {}
-    file = Path(path)
+def _dated_lines(file: Path, label: str) -> list[tuple[dt.date, str]]:
+    """``(date, rest of the line)`` for each ``YYYY-MM-DD [text]`` line of a file; blank lines and
+    ``#`` comments are skipped."""
     try:
         text = file.read_text(encoding="utf-8")
     except OSError as exc:
-        raise FrameError(f"the studied-sessions list {file.name} cannot be read: {exc}") from exc
-    out: dict[dt.date, str] = {}
+        raise FrameError(f"{label} {file.name} cannot be read: {exc}") from exc
+    out: list[tuple[dt.date, str]] = []
     for number, raw in enumerate(text.splitlines(), start=1):
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -235,9 +241,36 @@ def read_studied(path: str | Path | None) -> dict[dt.date, str]:
         except ValueError as exc:
             raise FrameError(f"{file.name} line {number}: {token!r} is not a date "
                              "(YYYY-MM-DD)") from exc
-        out.setdefault(day, f"studied: {rest.strip()}" if rest.strip()
-                       else f"studied: listed in {file.name}")
+        out.append((day, rest.strip()))
     return out
+
+
+def read_studied(path: str | Path | None) -> dict[dt.date, str]:
+    """Sessions a study already used, from a text file of ``YYYY-MM-DD [reason]`` lines (blank
+    lines and ``#`` comments allowed). ``None`` is an empty list: the caller says so."""
+    if path is None:
+        return {}
+    file = Path(path)
+    out: dict[dt.date, str] = {}
+    for day, rest in _dated_lines(file, "the studied-sessions list"):
+        out.setdefault(day, f"studied: {rest}" if rest else f"studied: listed in {file.name}")
+    return out
+
+
+def read_date_list(path: str | Path, label: str) -> list[dt.date]:
+    """Sessions named in a text file of ``YYYY-MM-DD [text]`` lines, oldest first (the sessions of row
+    4). An empty file is an empty list; a session named twice is refused."""
+    file = Path(path)
+    days = [day for day, _ in _dated_lines(file, label)]
+    if len(set(days)) != len(days):
+        twice = sorted({d for d in days if days.count(d) > 1})
+        raise FrameError(f"{file.name}: {', '.join(d.isoformat() for d in twice)} is named twice")
+    return sorted(days)
+
+
+def recent_block_sessions() -> list[dt.date]:
+    """The exchange sessions of row 1, the recent block 12 Oct - 13 Nov 2026 (25 sessions)."""
+    return _sessions(prereg.RECENT_FIRST, prereg.RECENT_LAST)
 
 
 def load_frame(cache_dir: str | Path, data_dir: str | Path, studied_path: str | Path | None, *,
