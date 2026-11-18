@@ -30,7 +30,8 @@ The kill rule is the S5 early retire of the stage gates (`research/gates.py`). E
 * futility: at 50 exposure sessions, the mean session net is at or below zero;
 * safety net: from the 30th exposure session, the upper bound of the confidence sequence is under zero;
 * inactive: fewer than 15 of 60 judged sessions carry a lot;
-* S6 look 2 at 200 exposure sessions: not passed means retired.
+* S6 (the judgement): retired at look 1 (100 exposure sessions) if its t is under 1.28, at look 2
+  (200 exposure sessions) if not passed, and at once on a list C fail.
 
 Under 30 exposure sessions every figure reads "insufficient".
 

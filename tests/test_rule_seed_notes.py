@@ -7,16 +7,16 @@ mistake it guards.
 from __future__ import annotations
 
 import datetime as dt
-import inspect
 import json
 import pathlib
 import re
 
 import pytest
 
+from tbot.market_calendar import session_for
 from tbot.shadow_learning.rules import interpret
 from tbot.shadow_learning.rules import schema as sc
-from tbot.shadow_learning.rules.research import gates, stage_engine
+from tbot.shadow_learning.rules.research import gates, loop_db, stage_engine
 from tests._rule_loop_support import frozen_for_tests, real_dead_families
 
 SEED_DIR = pathlib.Path(__file__).resolve().parents[1] / "rules" / "seed"
@@ -43,7 +43,9 @@ def test_a_kill_rule_quoted_a_number_the_gates_no_longer_use(name):
     assert f"at {gates.FUTILITY_AT} exposure sessions" in kill
     assert f"from the {gates.SAFETY_FROM}th" in kill
     assert f"fewer than {gates.INACTIVE_EXPOSURE} of {gates.INACTIVE_JUDGED} judged sessions" in kill
-    assert "S6 look 2" in kill and gates.LOOK_AT[2] == 200
+    assert f"at look 1 if its t is under {gates.SECOND_LOOK_T}" in kill
+    assert "at look 2 if not passed" in kill and "at once on a list C fail" in kill
+    assert gates.LOOK_AT == {1: 100, 2: 200}
 
 
 def test_a_control_carried_a_kill_rule_or_a_stated_reason():
@@ -84,10 +86,35 @@ def test_a_seed_other_than_candidates_1_to_3_claimed_to_skip_s1_to_s3():
             assert "enters S4 directly" not in raw["stated_reason"], name
 
 
-def test_the_stage_engine_wrote_a_different_reason_for_a_candidate_than_the_seed_says():
-    """The nightly's own stage row for a registered candidate says the same thing the seed does."""
-    source = inspect.getsource(stage_engine._enter_registered)
-    assert "enters S4 without S1-S3" in source
+@pytest.mark.parametrize("name", CANDIDATES)
+def test_the_stage_row_a_candidate_seed_gets_said_something_else_than_the_seed_does(name, tmp_path):
+    """The stage row the nightly's gates write for a registered candidate, read back from the loop
+    database, says it entered S4 without S1-S3: the same thing the seed's own reason says."""
+    frozen = frozen_for_tests(tmp_path)
+    rule = sc.validate_rule(SEEDS[name], frozen=frozen, dead_families=real_dead_families())
+    assert isinstance(rule, sc.Rule), getattr(rule, "reason", "")
+    registered_at = dt.datetime(2026, 11, 30, 22, 0, tzinfo=dt.UTC)
+    day = dt.date(2026, 12, 1)
+    facts = stage_engine.RuleFacts(
+        rule_id=rule.rule_id, version=1, rule_hash=rule.rule_hash, origin="claude",
+        status_wanted="candidate", base=rule.base, overnight=bool(rule.data["exit"]["overnight"]),
+        max_hold_minutes=int(rule.data["exit"]["max_hold_minutes"]),
+        max_open_lots=int(rule.data["risk"]["max_open_lots"]), paper_setting=None,
+        registered_at=registered_at)
+    ctx = stage_engine.StageContext(
+        session=day, cutoff=session_for(day).close + dt.timedelta(minutes=5), run_id="run-1",
+        rules=[facts], trading_days=[day], list_c=lambda *_: None, resamples=300)
+    conn = loop_db.open_db(tmp_path / "loop")
+    try:
+        with loop_db.transaction(conn):
+            stage_engine.apply_stage_gates(conn, ctx, tier="webull_chain")
+        rows = stage_engine.stage_rows(conn, rule.rule_id, 1)
+    finally:
+        conn.close()
+    assert [r[1] for r in rows] == ["S4"]
+    assert "enters S4 without S1-S3" in rows[0][2]
+    assert "S1 and S2 need T2.5 and T2.4" in rows[0][2]
+    assert "enters S4 directly, without S1-S3" in SEEDS[name]["stated_reason"]
 
 
 def test_the_operators_own_rule_and_the_open_candidates_were_seeded():
