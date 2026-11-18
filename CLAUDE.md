@@ -81,6 +81,123 @@ request conflicts with one, say so before building.
   and `LISTING_REQUESTS_PER_60S` back to 48 in
   `src/tbot/data/webull_chain.py`, then restart. Evidence trail:
   `docs/audit/webull-rate-limits-2026-09-27.md` and commit `e5053c1`.
+  *Raised to 240, 17 Nov 2026, words written at 15:41 ET (paper account only, as the operator
+  authorised it; not locked to paper in code, see below; the history above stands, where it says
+  60 read "the value at that date").* The operator, told the limits (this code's own cap of 60 a
+  minute from his 27/28 Oct instruction; 300 on his current plan; 1,500 on Premium and 5
+  WebSocket connections) and asked at 15:29 ET whether to raise the cap step by step (60, then
+  120, then 300), wrote at 15:41 ET: "I'll get you the premium with that. Maybe you can hit
+  multiple times and get most of the things right." (`docs/BUILD-STATUS.md`, "In-session
+  authorisations"; the first version of this entry gave the time as "about 15:25 ET", which was
+  wrong). So `SNAPSHOT_REQUESTS_PER_60S` and `LISTING_REQUESTS_PER_60S`
+  (`src/tbot/data/webull_chain.py`) are **240**, in one step and not 120 first: 80 percent of
+  Webull's documented production limit of 300 per 60 s per endpoint for the Non-Display tier,
+  raised on 17 Oct 2026 (https://developer.webull.com/apis/docs/changelog/). **Evidence added
+  17 Nov 2026, 17:04 ET:** the operator's own Webull rate-limit page shows 1,500 requests a
+  minute for option snapshots and for the option contract list (`docs/BUILD-STATUS.md`, the note
+  of 17 Nov 22:21 ET). **The cap stays 240 anyway.** This is the first step; the next step needs
+  a measured day with no 429 and the operator's word, and nothing has run against the vendor at
+  this rate. **Risk:** a 429 opens the reader's breaker for 900 s, a quarter hour with no option
+  book and every held position unpriced; at 240 with six requests in flight and retries the scan
+  can now reach the cap in seconds, and a second process on the key (a restart's outgoing
+  process, a blue-green candidate) can still sum past it. **Not claimed: that 240 is safe, or
+  that the vendor's window is rolling.** **Rollback:** R4 is removed completely by a fast-forward
+  of the live branch to the prepared revert branch `ll/r4-rollback`, then a restart (caps
+  included: they go back to 60, the 27/28 Oct state; 48 is the one before). It is not "set both
+  constants back to 60": that edit would leave the rest of R4 in. The constants are module-level:
+  no settings-table row, no `TBOT_*` variable and **no prod pin**, so a real-money venue's
+  credentials would inherit the 240 unless this is revisited. Tests that pinned 60 now pin 240
+  with this reason (`tests/test_webull_chain_production_cap.py` and the files that read the
+  constant). The watch's option cap (`watch_bars.py`) and every limiter built at the constant's
+  default follow it.
+- **Webull chain concurrency (R4), 17 Nov 2026, authorised on a paper account; not locked to
+  paper in code.** The operator,
+  asked about the dead feed ("I see that issue all day. Can you check on it?"), was shown
+  this proposal, as he read it: "build R4 tonight, review it, and merge it after the close
+  with a restart. Tomorrow, with the bot running the new code, the data-quality monitor
+  measures it from the open, minute by minute. Rollback is one constant, back to one request
+  at a time." The risk was stated with it: "if Webull rate-limits (HTTP 429), the reader
+  pauses for 15 minutes with no option prices". The question was "Shall I go ahead with R4
+  that way?" and his answer, about 14:27 ET, was "yes" (`docs/BUILD-STATUS.md`, "In-session
+  authorisations"). The design then had 3 requests in flight and one retry. At 15:41 ET (the
+  time of his words; answering a 15:29 ET question), buying Webull's Premium plan, he widened
+  it: "I'll get you the premium with that. Maybe you can hit multiple times and get most of the
+  things right." So it ships with **6 requests in flight and up to 2 retries**, and the request
+  caps at 240 (see the request-rate entry above, which also holds the 17:04 ET evidence that his
+  Webull page shows 1,500 requests a minute; the cap stays 240).
+  **The rollback in that first proposal ("one constant, back to one request at a time") is no
+  longer the rollback.** R4 is now removed completely: a fast-forward of the live branch to the
+  prepared revert branch `ll/r4-rollback`, then a restart. That branch takes back every R4 commit,
+  caps included, so the bot runs the code it ran before R4. Setting `CHAIN_CONCURRENCY = 1`
+  by hand runs the old request loop but leaves the pool code, the breaker lock, the new reader
+  calls, the log lines and the 240 caps in the build; it is not the rollback. The command and
+  the conditions under which it is run: `docs/PLAN-2026-11-17-NIGHT-REVIEW-AND-NEXT.md` section 5.3.
+  **Not locked to paper in code, said plainly.** The words "paper account only" in the title
+  say where the operator authorised R4; they enforce nothing. `CHAIN_CONCURRENCY`,
+  `CHAIN_RETRIES` and the two request caps are module-level constants: no settings-table row, no
+  `TBOT_*` variable, and nothing in `enforce_profile`, `PROD_PINNED` or `PROD_CEILINGS` reads
+  them. A prod profile, or any real-money venue's credentials, would run the 6, the 2 and the
+  240 exactly as paper does, unlike most entries in this file ("Paper only, and enforced").
+  Locking it would be new code and its own tests; it has not been asked for.
+  **Why:** from 10 to 16 Nov the chain fetch refused 79 to 92 percent of the in-session
+  minutes, and more than 99 percent of those refusals were budget cuts: 15 to 19 batches of 20
+  symbols went one after another at 0.6 to 0.7 s each, a read timeout cost 3.0 s, the budget
+  is 10 s, and the log said only 60 to 200 of about 365 selected symbols were dispatched.
+  **What changes:** `WebullChainBuilder._ask` keeps `CHAIN_CONCURRENCY` (6) option-snapshot
+  requests in flight. Only the dispatcher thread (the one that runs `_ask`) checks the budget,
+  checks and records in the rate limiter, and counts outcomes toward the reader's breaker; a
+  worker thread only sends one request, so the limiter is never touched by two threads and the
+  check and the record of a batch are one step. A batch that returned nothing because it TIMED
+  OUT is asked again, up to `CHAIN_RETRIES` (2) times, after every fresh batch has gone, each
+  retry counted in the window like any request; no other failure is retried. Nothing new is
+  sent once the budget is gone, the window is spent, `request_cap` requests have gone or the
+  breaker is open. The cycle waits at most the budget plus one request's worst case, as before
+  (requests in flight overlap; each ends by its own read timeout). The book is assembled in
+  batch order, so the same answers give the same book. In `webull_quotes.py` the reader gains
+  `snapshot_attempt` (send one request, count nothing) and `settle_snapshot_attempt`; the SDK
+  clients are built once under a lock; the breaker counters change under a lock. **The breaker
+  rule:** outcomes are counted in the order the requests were SENT, never the order the answers
+  arrive, and counting stops once the breaker opens. So for the same sequence of answers the
+  breaker opens on the same third failure in a row as one request at a time, and no sooner
+  (`timeout, ok, timeout, timeout` is a count of 1, 0, 1, 2 and stays shut; counted as they
+  arrive it was 0, 1, 2, 3 and opened for 30 s). A request already in flight behind the opening
+  one keeps its rows but is not counted, so a stray answer cannot close a 429's 900 seconds.
+  A retry is a request and counts like one. A worker that raises (a fault in our own code or in
+  reading an answer; the reader turns every venue failure into a counted attempt) returns no rows
+  for its batch and is NOT counted toward the breaker, because a code fault says nothing about
+  whether the host answers; an earlier note and log line said it was "counted as that batch's
+  failure", which was wrong, and both now say what the code does. A reader without the two calls
+  is asked one batch at a time. **Two log lines**, both written by the builder from its own
+  values (`WebullChainBuilder.__init__` and `fetch`), never by `app.py`: at boot
+  `webull_chain: option snapshots at boot: in flight N, retries M, cap K a minute` (M is 0 at
+  one in flight), and at each read that sent an option request
+  `webull_chain: option snapshots this read: in flight N, retries used M, requests R` (N is the
+  most requests in flight at once, as the dispatcher counts them: sent and not yet collected; 1 on
+  the old loop; a read that sent no option request writes no line). **The separate R3 measured run was skipped
+  by his decision** (it needed a flat book and two `long_term` lots were open). The live
+  measurement is the next session, 18 Nov, with the bot running the new code, watched by the
+  data-quality monitor (`~/tbot-wt/webull_quality_monitor.py`); nothing here has run against the
+  vendor from more than one thread. **Risks:** a 429 opens the breaker for 900 s with no option
+  book and every held position unpriced, and the cap is no longer a small ceiling (240 a minute,
+  not 60): six in flight plus retries (at most 57 requests for a 19-batch hot band) fit inside it
+  with room, but a restart's second process on the key, or a fixed rather than rolling vendor
+  window, can still draw a 429. The vendor may queue or throttle parallel requests on one key.
+  The 3 s timeouts cluster in life; six in flight at once can all be caught by one slow spell,
+  and three failures in a row in send order open the breaker for 30 s (then 60, 120 ...), as they
+  did before. The SDK's per-request path was read and keeps no shared state, but it has never
+  been run from several threads against the venue. **Not claimed: that it restores 90 percent
+  coverage; today's model is a model.** The model (`tests/test_webull_chain_concurrency.py`):
+  365 hot symbols (19 batches), 0.8 s a request, two 3.0 s stalls, a 10 s budget; one request
+  at a time dispatches 10 of 19 batches and answers 180 of 365 symbols (49 percent, under the
+  90 percent floor); six in flight with two retries dispatch all 19, ask the two stalled ones
+  again and answer all 365 in 5.4 s with 21 requests. It assumes independent stalls, which the
+  log contradicts, and it says nothing about what the vendor does with parallel requests.
+  **They are module-level constants, not config dials:** no settings-table row and no `TBOT_*`
+  variable gates them (see "not locked to paper" above). Nothing to clear at deployment: merge
+  after the close, then restart. Files: `src/tbot/data/webull_chain.py`,
+  `src/tbot/data/webull_quotes.py`, `tests/conftest.py` (every other test builds the chain at 1
+  unless it asks). Tests: `tests/test_webull_chain_concurrency.py`,
+  `tests/test_webull_quotes_concurrency.py`, `tests/test_r4_claude_md_entry.py`.
 
 ## 3. The model boundary
 
@@ -919,7 +1036,8 @@ request conflicts with one, say so before building.
   on its own through the dashboard. Apply of a `long_term` proposal now also needs an approved
   promotion in the nightly rule loop's database (the LEARNING-LOOP entry at the end of this
   section). With today's code no approved promotion can match an Apply key, so Apply refuses
-  every `long_term` proposal (decision P27, open). The 20-trade floor to propose and the
+  every `long_term` proposal (decision P27, decided 17 Nov 2026: keep as built). The 20-trade
+  floor to propose and the
   30-trade floor to promote stand unchanged. The text above is left as the record of what was
   built on 7 Nov 2026.
 - **Shadow auto-promotion -- the ONE mechanism that may write a live settings row with no
@@ -1027,7 +1145,8 @@ request conflicts with one, say so before building.
   count" still holds, and the pop-up is now gated. Its Apply refuses unless the nightly rule loop's
   database holds an approved promotion for that exact key and value (the LEARNING-LOOP entry at
   the end of this section); with today's code none can match, so it refuses every `long_term`
-  proposal (decision P27, open). This mechanism's own writes are unchanged: shadow strategies only,
+  proposal (decision P27, decided 17 Nov 2026: keep as built). This mechanism's own writes are
+  unchanged: shadow strategies only,
   5 independent trades, never `long_term`. The automatic switch and pause planned for `long_term`
   (plan task T5.6) are NOT built or authorised by this amendment; each needs its own dated entry
   when built.
@@ -1392,8 +1511,8 @@ request conflicts with one, say so before building.
 - **The nightly learning loop and the Apply gate (LEARNING-LOOP, 17 Nov 2026), paper account
   only.** Two switches: `rule_loop_enabled` (the nightly loop) and `rule_promotion_gate_enabled`
   (the Apply gate). The plan is `docs/LEARNING-LOOP-PLAN-2026-11-16.md`. Its decisions are P1 to
-  P28; P27 and P28 were raised on 17 Nov 2026 and are open. Its review findings are in its
-  section 11.
+  P28; P27 and P28 were raised on 17 Nov 2026 and decided the same night, at 22:51 ET (the
+  entry after this one). Its review findings are in its section 11.
 
   **The operator's words, copied from the plan's section 5 ("Recorded" paragraphs).** About
   00:24 ET on 17 Nov 2026, asked about the open decisions, he chose "Accept all recommended".
@@ -1403,8 +1522,9 @@ request conflicts with one, say so before building.
   start implementating one by one once all research done and before that make sure all are added
   to plan and ready. and ping every 1min into the plan and update the status". Two of the decisions
   he accepted matter here. P5 is the Apply gate. P10 is the nightly runner, which he still has
-  to install himself. He was not asked about the degraded-session carry rule on its own (see
-  below). The plan holds his 16 Nov request only as a summary, so it is not quoted here.
+  to install himself. He was not asked about the degraded-session carry rule on its own until the
+  list he answered at 22:51 ET on 17 Nov 2026 (the entry after this one). The plan holds his 16
+  Nov request only as a summary, so it is not quoted here.
 
   **What the loop is (T3.1 to T3.4).** Each evening after the close, `scripts/rule_loop.py
   nightly` replays every registered rule and control on that session's recorded book and bars.
@@ -1418,7 +1538,8 @@ request conflicts with one, say so before building.
   of kind S: an opinion, not a measurement of profit. Section 3 stands: no number a model emits
   is a measurement.
 
-  **The degraded-session carry rule (T3.1): built and labelled, NOT decided.** A degraded
+  **The degraded-session carry rule (T3.1): built and labelled, then decided on 17 Nov 2026:
+  keep as built (D5, decision P28).** A degraded
   session is never judged and adds nothing to a rule's clock. But no P&L is dropped. Open lots
   keep their last valid bid. The change across a degraded session is carried into the next judged
   session's net. A lot that closes in a degraded session is counted in the next judged session. A
@@ -1434,14 +1555,14 @@ request conflicts with one, say so before building.
   from the recorded spot of its expiry day, also labelled `modelled`. A stale bid is never used as
   a fill. The report shows the share of net that came from carried, modelled and stale prices.
   These rules are built and labelled in `tbot.shadow_learning.rules.research.replay` (on
-  base_tsla); the nightly runs them each evening. They are NOT decided. Review finding
-  R3b-S12 asks for a dated operator decision on the carry rule, with its own entry in this file
-  (open as decision P28). He was never asked about it on its own: his 00:24 ET answer ("Accept
-  all recommended") came before round 3 returned R3b-S12, and his 00:40 ET P25 answer was about
-  the trial run. Until he decides, this is not an exception to "Periods when the system was
-  degraded are excluded". The builders' reason for the rule is that a lot held across a degraded
-  session still gains or loses, and dropping that change would leave a hole in the record. That
-  reason is not his.
+  base_tsla); the nightly runs them each evening. Review finding R3b-S12 asked for a dated
+  operator decision on the carry rule, with its own entry in this file. That decision was made at
+  22:51 ET on 17 Nov 2026 and is the entry after this one: it is a reading of his "yes to all",
+  not his words about this rule. Before it, he had never been asked about the rule on its own: his
+  00:24 ET answer ("Accept all recommended") came before round 3 returned R3b-S12, and his 00:40
+  ET P25 answer was about the trial run. The builders' reason for the rule is that a lot held
+  across a degraded session still gains or loses, and dropping that change would leave a hole in
+  the record. That reason was the builders' own.
 
   **The Apply gate (T3.6).** The dashboard's Apply for a `long_term` proposal
   (`tbot.learning.long_term_proposal_resolution.resolve_proposal`) now refuses unless the loop's
@@ -1453,8 +1574,8 @@ request conflicts with one, say so before building.
   `long_term_max_dte` or `long_term_max_fires_per_day`
   (`tbot.shadow_learning.rules.vocabulary.PAPER_SETTING_KEYS`). No approved promotion can match an
   Apply, so Apply refuses every `long_term` proposal until one of the two lists changes, and each
-  list changes only by a reviewed code change. The operator was told on 17 Nov 2026 (decision
-  P27, open). A test fails if the two lists ever meet, so this text must then be read again
+  list changes only by a reviewed code change. The operator was asked on 17 Nov 2026 (D4,
+  decision P27), and his answer is read as keep as built (the entry after this one). A test fails if the two lists ever meet, so this text must then be read again
   (`tests/test_the_gate_was_said_to_open_once_a_rule_passed_while_no_rule_can_carry_an_apply_key.py`).
   A rule passes S6 and has a `paper_setting`: the loop writes one `promotion` row. Only the
   operator's own command, `scripts/rule_loop.py approve <rule_id> --words "..."`, sets
@@ -1524,6 +1645,63 @@ request conflicts with one, say so before building.
   `tests/test_config_sync_set_notice.py`; changed: `tests/test_long_term_proposal_resolution.py`
   (4 tests changed), `tests/test_long_term_council_proposal_endpoints.py` (3 tests changed, 2
   added).
+
+- **Learning-loop decisions D4 and D5, both "keep as built" (LEARNING-LOOP-D4-D5, 17 Nov 2026,
+  22:51 ET), paper account only.** The plan's decisions P27 (the Apply gate never opens for
+  `long_term` with today's code) and P28 (the degraded-session carry rule of T3.1) were raised on 17
+  Nov 2026 as open. The night's list of decisions called them D4 and D5. The chat message he
+  answered (17 Nov 2026, 22:49 ET) listed rows L1 to L10. Its row L1 read: `| L1 | Batch B goes
+  live | Tomorrow night; needs "go batch B" and your answers to D4 and D5 |`, and the message said:
+  "To move a row into a build, say yes to it." The wording of D5 was not in that message. It is in
+  the night plan's decision list (docs/PLAN-2026-11-17-NIGHT-REVIEW-AND-NEXT.md, section 7, row
+  D5), a file he had opened in his editor that evening: "Bad-data sessions in the learning loop (in
+  batch B). A session with bad data is not judged. The money result of a trade that was open in it
+  moves into the next good session. CLAUDE.md section 5 says degraded periods are excluded. This
+  design keeps the judgement out and keeps the money result. ... Keep as built?" (The dots mark
+  words left out.) His answer, at 22:51 ET (22:50:57) on 17 Nov 2026, was: "yes to all".
+
+  **A reading, said plainly.** "yes to all" is one answer to a whole list. He did not name D4 or
+  D5 and did not write "keep". It is read as the answer keep as built to D5, which was put as a
+  yes-or-no question, and the same way to D4. That is the builders' reading of his words, not his
+  words about either rule.
+
+  **What is decided.** D5 (P28): the carry rule stays as built, in
+  `tbot.shadow_learning.rules.research.replay`. A degraded session is not judged and adds nothing
+  to a rule's clock. The money result of a lot that was open in it moves into the next judged
+  session (the paragraph above lists every part of the rule). This is now a stated exception to
+  the letter of "Periods when the system was degraded are excluded" (above): the degraded session
+  stays out of the judgement and out of the clock, and what is kept is the money result of a lot
+  that was already open. The paragraph above said "NOT decided"; it now says decided. D4 (P27): the
+  Apply gate stays as built. Apply refuses every `long_term` proposal, because the key lists Apply
+  takes and a rule's `paper_setting` may hold do not meet. Neither list changes by this decision.
+  The text that said each decision waited for him is updated in this file, in
+  `tbot.learning.long_term_proposal_resolution`, in `tbot.config` (comments) and in the loop's
+  report note.
+
+  **Paper only, and enforced.** Nothing here changes a switch. `RULE_LOOP_PINNED` still holds a
+  prod profile, or any real-money venue's credentials, at `rule_loop_enabled` false. The carry
+  rule runs only in the nightly replay, which places no order. The gate only restricts.
+
+  **Not claimed.** That "yes to all" was a considered answer to D4 or D5 on its own: it was one
+  answer to a list, and this entry is a reading of it. That the carry rule is right, or that a
+  carried money result is evidence of anything: the report still shows the carried, modelled and
+  stale shares, and every result of the loop is an opinion of kind S. That the carry rule agrees
+  with the plain line in section 5: it is a stated exception. That any edge exists.
+  The quotations above were checked against the session transcript on 18 Nov 2026.
+
+  **Rollback.** Nothing was built or changed by the decision, so nothing is rolled back. Removing
+  the carry rule needs a reviewed code change to `replay.py` and a new dated entry here. Opening
+  the Apply gate for `long_term` needs one of the two key lists changed by a reviewed code change
+  (`tests/test_the_gate_was_said_to_open_once_a_rule_passed_while_no_rule_can_carry_an_apply_key.py`
+  then fails and the text must be read again), or the row `rule_promotion_gate_enabled` set to
+  false, as in the LEARNING-LOOP entry above.
+
+  Files: this file; `src/tbot/shadow_learning/rules/research/nightly.py` and `report.py` (the
+  sentences that said the rule was not decided); `src/tbot/config.py` and
+  `src/tbot/learning/long_term_proposal_resolution.py` (the comments that said P27 was open).
+  Tests: `tests/test_learning_loop_claude_md_entry.py` and
+  `tests/test_the_gate_was_said_to_open_once_a_rule_passed_while_no_rule_can_carry_an_apply_key.py`
+  (changed to the new text), `tests/test_rule_loop_report.py`.
 
 ## 6. Failure and resilience
 
@@ -1609,7 +1787,8 @@ request conflicts with one, say so before building.
 
   **The gate (T3.6) on the first of them.** Apply now also refuses unless the nightly rule loop's
   database holds an approved promotion for that exact key and value. With today's code none can
-  match, so Apply refuses every `long_term` proposal (section 5, decision P27, open). Reject and
+  match, so Apply refuses every `long_term` proposal (section 5, decision P27, decided 17 Nov
+  2026: keep as built). Reject and
   Sell are unchanged. The mechanism, the switch `rule_promotion_gate_enabled`, the pin and the
   rollback are in section 5 (the LEARNING-LOOP entry). The gate only restricts: it adds a refusal
   and opens no new way to act. Turning it off puts Apply back to what it was on 14 Nov 2026.

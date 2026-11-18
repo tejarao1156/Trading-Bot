@@ -935,8 +935,12 @@ def test_a_cold_cycle_ignored_the_published_rate_limit(tmp_path):
     rows, answers = [], {}
     for days in range(5, 45, 4):  # ten expiries: needs more hot batches than the cap
         expiry = NOW.date() + dt.timedelta(days=days)  # batch's worth of hot
-        for strike in range(50, 651):
-            sym = f"TSLA{expiry:%y%m%d}C00{strike * 1000:06d}"
+        # Strikes every quarter dollar (every dollar while the cap was 60): at the cap of 240
+        # (17 Nov 2026) the hot band must still want MORE batches than the cap, or this test
+        # would pass with no limiter at all. The assertion below holds it to that.
+        for k in range(2401):
+            strike = 50 + k * 0.25
+            sym = f"TSLA{expiry:%y%m%d}C00{round(strike * 1000):06d}"
             rows.append(_raw(sym))
             answers[sym] = VendorAnswer(
                 _q(sym, "TSLA", expiry, "C", float(strike), delta=0.50),

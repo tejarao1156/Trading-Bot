@@ -243,9 +243,10 @@ def test_two_threads_checked_the_window_before_either_recorded(mwc, tmp_path, mo
 def test_a_full_cycle_at_the_production_cap_sent_more_than_sixty_when_parallel(
     mwc, tmp_path,
 ):
-    """The real 60-a-window cap, a book wide enough that only the cap can stop the cycle,
-    three requests at a time: exactly 60 requests, and 60 entries in the ledger. Not 61,
-    not 59 -- the cap is the vendor's ceiling and the serial path already reaches it."""
+    """The real a-window cap (60 until 17 Nov 2026, 240 since his words of 15:41 ET: the operator's
+    Premium decision, see ``SNAPSHOT_REQUESTS_PER_60S``), a book wide enough that only the cap
+    can stop the cycle, three requests at a time: exactly 240 requests, and 240 entries in the
+    ledger. Not 241, not 239 -- the cap is the ceiling and the serial path already reaches it."""
     rows, answers = _wide_hot_book()
     timeline = Timeline()
     reader = TimedReader(timeline, listing_pages=[rows], answers=answers, stock=_stock())
@@ -255,8 +256,8 @@ def test_a_full_cycle_at_the_production_cap_sent_more_than_sixty_when_parallel(
 
     builder.fetch(timeline.wall())
 
-    assert len(reader.snapshot_at) == 60
-    assert len(_ledger_entries(tmp_path)) == 60
+    assert len(reader.snapshot_at) == 240
+    assert len(_ledger_entries(tmp_path)) == 240
 
 
 def test_the_parallel_cycle_asked_different_batches_than_the_serial_one(mwc, tmp_path):

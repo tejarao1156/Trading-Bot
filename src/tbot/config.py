@@ -2391,7 +2391,8 @@ DEFAULTS: dict[str, Any] = {
     # `rule_promotion_gate_enabled`: Apply of a `long_term` proposal needs an approved promotion
     # row in the loop's database (T3.6, decision P5, covered by his "Accept all recommended" of 17
     # Nov 2026). With today's code no approved promotion can match an Apply key, so Apply refuses
-    # every `long_term` proposal (review finding F1; decision P27, open). ON for every profile.
+    # every `long_term` proposal (review finding F1; decision P27, decided 17 Nov 2026: keep as
+    # built). ON for every profile.
     # Off only removes a restriction: Apply then works as it did before
     # 17 Nov 2026, so paper may lift it, and `RULE_PROMOTION_GATE_PINNED` holds a prod profile
     # ON (a prod profile refuses Apply anyway). Rollback needs no deploy and is one row to SET,

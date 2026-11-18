@@ -94,6 +94,7 @@ four fields differently, :func:`_listing_kept` is the one place that changes.
 from __future__ import annotations
 
 import collections
+import concurrent.futures as cf
 import contextlib
 import datetime as dt
 import fcntl
@@ -122,6 +123,8 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "BUDGET_S",
+    "CHAIN_CONCURRENCY",
+    "CHAIN_RETRIES",
     "COLD_IV",
     "COLD_SKEW_MARGIN_IV",
     "DELTA_CACHE_MAX_AGE_S",
@@ -231,6 +234,78 @@ is broken, which is how an unnoticed change here would surface before the
 news poll started being dropped.
 """
 
+CHAIN_CONCURRENCY = 6
+"""How many option-snapshot requests one :meth:`WebullChainBuilder._ask` call keeps in flight
+at once (LEARNING-LOOP R4, 17 Nov 2026).
+
+**Why.** Since 10 Nov the live chain refused 79 to 92 percent of the in-session minutes. A
+cycle has 15 to 19 batches of :data:`SYMBOLS_PER_REQUEST`, the batches went one after another,
+a batch took 0.6 to 0.7 s and a read timeout took 3.0 s, and the cycle's budget is
+:data:`BUDGET_S` (10 s). The loop ran out of time before it asked the whole hot band: the log's
+"c of the selected symbols were actually dispatched" had c at 60 to 200 of about 365. With 6 in
+flight, 19 batches at 0.8 s need about 3 s, not 15.
+
+**3 became 6 at 15:41 ET the same day.** The operator, buying Webull's Premium plan, wrote at
+15:41 ET "I'll get you the premium with that. Maybe you can hit multiple times and get most of the
+things right." (see :data:`SNAPSHOT_REQUESTS_PER_60S`, raised from 60 to 240 by the same words;
+an earlier version of this note said "15:25 ET", which was wrong). The first design was 3 in flight
+and one retry.
+
+**What it does.** The dispatcher (the thread that runs ``_ask``) sends the batches in their
+existing order, up to this many at a time, each on a worker thread. The dispatcher alone checks
+the budget, checks and records in the rate limiter, and counts each outcome toward the reader's
+breaker, IN SEND ORDER. A worker only sends one request. A batch that came back with nothing
+because it TIMED OUT is asked again, up to :data:`CHAIN_RETRIES` times, after every fresh batch
+has gone, each retry counted in the window like any request, and only while the budget, the
+window, ``request_cap`` and the breaker allow. Nothing new is sent once the window is spent or
+the breaker is open. The book is assembled in batch order, so the same answers give the same
+book as one request at a time.
+
+**The wait is bounded.** A request is dispatched only while ``budget_left() > 0``, checked
+right before it leaves and after any wait for a free lane. Every request ends by its own read
+timeout. So the call returns at most one request's worst case after the last dispatch, the
+same bound as before (the budget plus one timeout); requests in flight overlap, their times do
+not add.
+
+**Rollback.** R4 is removed completely: a fast-forward of the live branch to the prepared revert
+branch ``ll/r4-rollback`` (it takes back every R4 commit, the caps included), then a restart. The
+command and its conditions: ``docs/PLAN-2026-11-17-NIGHT-REVIEW-AND-NEXT.md`` section 5.3. It is
+NOT "set this constant to 1": at 1, ``_ask`` is the old loop (one request at a time, on the loop's
+own thread, no pool and no retry; tests run at 1 unless they ask), but the pool code, the breaker
+lock, the reader's two new calls, the two log lines and the 240 caps stay in the build.
+
+**Not locked to paper in code.** The operator authorised R4 on a paper account; nothing enforces
+it. This is a module-level constant, not a config dial: no settings-table row, no ``TBOT_*``
+variable, and nothing in ``enforce_profile``, ``PROD_PINNED`` or ``PROD_CEILINGS`` reads it, like
+:data:`SNAPSHOT_REQUESTS_PER_60S`. A prod profile or a real-money venue's credentials would run the
+6 exactly as paper does. The builder's ``concurrency`` argument overrides it per builder (a whole
+number from 1 to 8; anything else is refused with a reason, never moved into range).
+
+**Not claimed:** that it restores 90 percent hot coverage. Nothing here has run against the
+vendor from more than one thread; the 3 s timeouts cluster in life and the model assumes they
+do not; the vendor may queue or throttle parallel requests on one key. The measurement is the
+next session, by the data-quality monitor. The window is :data:`SNAPSHOT_REQUESTS_PER_60S`
+(240 a minute, 80 percent of 300), and a 429 still opens the breaker for 900 s.
+"""
+
+CHAIN_RETRIES = 2
+"""How many times a batch whose request TIMED OUT and returned nothing is asked again (LEARNING-
+LOOP R4; 2 from 15:41 ET on 17 Nov 2026, the first design was 1). Each retry is a request: it is
+counted in the window and the cycle's counters, and goes only while the budget, the window,
+``request_cap`` and the breaker allow. No other failure is retried. Retries run only when
+:data:`CHAIN_CONCURRENCY` is above 1; at 1 the old loop runs and asks nothing twice. The worst
+cycle sends 19 hot batches and 2 retries of each, 57 requests, inside :data:`SNAPSHOT_REQUESTS_
+PER_60S`. The rollback is R4's complete removal (see :data:`CHAIN_CONCURRENCY`), not this
+constant; 0 keeps the pool and drops the retries. A module constant with no settings row and no
+prod pin, so NOT locked to paper in code, like :data:`CHAIN_CONCURRENCY`."""
+
+_MAX_CHAIN_CONCURRENCY = 8
+"""The most requests a builder may keep in flight. A value above it is refused. More than a
+handful in flight is outside anything R4 was reasoned for, whatever the window allows."""
+
+_MAX_CHAIN_RETRIES = 4
+"""The most retries a builder may be given per batch. A value above it is refused."""
+
 HOT_MIN_COVERAGE = 0.90
 """Below this fraction of the hot band answered, the cycle is refused outright
 rather than shipped as a partial book. A half-answered hot band is not "the
@@ -258,9 +333,40 @@ A dropped row is never shown younger than it is either way: the row a
 caller reads still carries its true vendor stamp via :func:`_stamped`,
 which this constant's retention decision never touches."""
 
-SNAPSHOT_REQUESTS_PER_60S = 60
+SNAPSHOT_REQUESTS_PER_60S = 240
 """Requests to the option-SNAPSHOT endpoint permitted in any rolling
-60-second window, hot and warm combined. Webull's confirmed production limit
+60-second window, hot and warm combined.
+
+**Raised from 60 to 240, 17 Nov 2026, words written at 15:41 ET, by operator decision,
+authorised on a paper account (LEARNING-LOOP R4).** The operator, told the limits (this
+code's own cap of 60 a minute from his 27/28 Oct instruction, 300 on his current plan, 1,500
+on Premium) and asked at 15:29 ET whether to raise the cap step by step (60, then 120, then
+300), wrote at 15:41 ET: "I'll get you the premium with that. Maybe you can hit multiple
+times and get most of the things right." (an earlier version of this note said "about 15:25
+ET", which was wrong). 240 is 80 percent of Webull's documented production limit of 300 per
+60 s per endpoint for the Non-Display tier, raised on 17 Oct 2026
+(https://developer.webull.com/apis/docs/changelog/), reached in one step, not 120 first.
+**Evidence added, 17 Nov 2026, 17:04 ET:** the operator's own Webull rate-limit page shows
+1,500 requests a minute for option snapshots and for the option contract list. **The cap stays
+240 anyway.** This is the FIRST step; the next step needs a measured day with no 429 (the
+data-quality monitor reads it from the bot's own log) and the operator's word. **Rollback:** R4
+is removed completely by a fast-forward of the live branch to the prepared revert branch
+``ll/r4-rollback`` (caps included: they go back to 60, the 27/28 Oct state described below; 48
+is the state before it), then a restart; setting this constant back to 60 by hand would leave
+the rest of R4 in. It is a module-level constant: no settings-table row, no ``TBOT_*`` variable
+and no prod pin, so it is NOT locked to paper in code and a real-money venue's credentials
+would inherit the 240 unless this is revisited. **The risk is
+the same one, only further from zero:** a 429 opens the reader's breaker for
+900 s, a quarter hour with no option book and every held position unpriced; with
+:data:`CHAIN_CONCURRENCY` requests in flight and retries, the cap is a ceiling the
+scan can now reach in seconds, and a second process on the key (a restart's
+outgoing process, a blue-green candidate) still sums past it. Nothing here has run
+against the vendor at this rate.
+
+What follows is the 27/28 Oct 2026 text, kept as the history of the decision it
+records; where it says 60 or 48, read "the value at that date".
+
+The earlier statement of the figure: Webull's confirmed production limit
 is 60 per 60 s per ``app_key`` per endpoint
 (``docs/audit/webull-rate-limits-2026-09-27.md``, quoting the vendor's rate
 limit page; 30 in sandbox).
@@ -351,11 +457,17 @@ WATCH_SCANS_REMEMBERED = 3
 short cycle (a breaker, a timeout, a cut batch) says little about what the next full one will ask,
 so a single small count must not open the door to the watch."""
 
-LISTING_REQUESTS_PER_60S = 60
+LISTING_REQUESTS_PER_60S = 240
 """The same cap, tracked independently, for the option-contract-LIST
-endpoint (confirmed 60 per 60 s in production as well), raised to the full
-confirmed 60 by the same operator decision (27/28 Oct 2026) that raised
-:data:`SNAPSHOT_REQUESTS_PER_60S`, and with the same margin removed -- see
+endpoint. Raised from 60 to 240 on 17 Nov 2026 by the same operator decision that
+raised :data:`SNAPSHOT_REQUESTS_PER_60S` (see that constant's own docstring for his
+words, the 300-per-endpoint production limit it is 80 percent of, the risk, the
+fact that this is the first step, the 17:04 ET page that shows 1,500 a minute for this
+endpoint while the cap stays 240, and the rollback, R4's complete removal; both
+constants move together). The text below is the 27/28 Oct 2026 record, kept as
+history: it was confirmed 60 per 60 s in production then, and was raised to the full
+confirmed 60 by the operator decision (27/28 Oct 2026) that first raised
+:data:`SNAPSHOT_REQUESTS_PER_60S`, with the same margin removed -- see
 that constant's own docstring for the operator's words, the risk this drops,
 and the rollback (both constants move together). Webull limits each endpoint
 separately (design section 10), so a busy cold listing page-through must
@@ -890,7 +1002,17 @@ class VendorQuote(Protocol):
 class ChainReader(Protocol):
     """The four operations this builder needs, exactly as design section 6
     names them. G1 implements this on the credentialed reader; every test here
-    implements it on a fake."""
+    implements it on a fake.
+
+    **Two more calls, optional (R4, 17 Nov 2026).** ``snapshot_attempt(symbols)`` sends ONE
+    request of at most :data:`SYMBOLS_PER_REQUEST` symbols and returns an attempt (it has
+    ``answers``, a dict keyed by symbol, and ``timed_out``, a bool) without counting anything
+    toward the reader's breaker; it must be safe from several threads. ``settle_snapshot_
+    attempt(attempt)`` counts one attempt toward the breaker; the builder calls it from ONE
+    thread, in the order the requests were sent. A reader that has both can be asked several
+    batches at once (:data:`CHAIN_CONCURRENCY`). A reader without them is always asked one
+    batch at a time, by ``snapshot`` alone. They are not part of the structural type below
+    because a duck-typed fake with the four calls above must keep satisfying it."""
 
     def snapshot(self, symbols: list[str]) -> dict[str, VendorQuote]:
         """Quotes for these OCC symbols, keyed by symbol. Never raises."""
@@ -1409,6 +1531,58 @@ def judge_held_quote(answer: VendorQuote, received_at: dt.datetime,
     return HeldQuoteVerdict(float(mid), stamp, stamp_at, age_s, None)
 
 
+# ------------------------------------------------------------------ parallel batches
+class _ThreadLanes:
+    """Up to ``width`` option-snapshot requests in flight, each on a worker thread.
+
+    The one place this module starts threads. A new one is made for each ``_ask`` call and
+    closed before it returns, so no worker outlives the call: the held-position watch (the
+    same thread, between cycles) never shares the rate limiter or the reader with one. Tests
+    replace it with a stand-in that runs on a clock they move by hand
+    (:attr:`WebullChainBuilder._new_lanes`).
+    """
+
+    def __init__(self, width: int) -> None:
+        self._pool = cf.ThreadPoolExecutor(max_workers=width, thread_name_prefix="chain-batch")
+
+    def start(self, fn: Callable[..., Any], *args: Any) -> cf.Future:
+        return self._pool.submit(fn, *args)
+
+    def wait_first(self, futures: set[cf.Future]) -> set[cf.Future]:
+        """Block until at least one of these is done, and return the ones that are."""
+        done, _pending = cf.wait(futures, return_when=cf.FIRST_COMPLETED)
+        return done
+
+    def close(self) -> None:
+        """Wait for every request in flight (each ends by its own read timeout), then stop."""
+        self._pool.shutdown(wait=True)
+
+
+def _checked_chain_retries(value: object) -> int:
+    """``value`` as a whole number from 0 to :data:`_MAX_CHAIN_RETRIES`, or ``ValueError``.
+    Refused with a reason, never clamped."""
+    if (not isinstance(value, int) or isinstance(value, bool)
+            or not 0 <= value <= _MAX_CHAIN_RETRIES):
+        raise ValueError(
+            f"webull chain: retries must be a whole number from 0 to "
+            f"{_MAX_CHAIN_RETRIES}, not {value!r}")
+    return value
+
+
+def _checked_chain_concurrency(value: object) -> int:
+    """``value`` as a whole number from 1 to :data:`_MAX_CHAIN_CONCURRENCY`, or ``ValueError``.
+
+    An int and not a bool: ``int(2.5)`` is 2 and ``int(True)`` is 1, so a value that is not a
+    whole number would run a different setting from the one written. Refused with a reason,
+    never clamped."""
+    if (not isinstance(value, int) or isinstance(value, bool)
+            or not 1 <= value <= _MAX_CHAIN_CONCURRENCY):
+        raise ValueError(
+            f"webull chain: concurrency must be a whole number from 1 to "
+            f"{_MAX_CHAIN_CONCURRENCY}, not {value!r}")
+    return value
+
+
 # ------------------------------------------------------------------ builder
 class WebullChainBuilder:
     """Builds one :class:`~tbot.data.chain.ChainSnapshot` per cycle from a
@@ -1442,8 +1616,19 @@ class WebullChainBuilder:
         watch_max_requests_per_60s: int = 12,
         watch_noise_reserve: int = WATCH_NOISE_RESERVE,
         stock_requests_per_60s: int = STOCK_SNAPSHOT_REQUESTS_PER_60S,
+        concurrency: int | None = None,
+        retries: int | None = None,
     ) -> None:
         self._reader = reader
+        # R4: how many option-snapshot requests `_ask` keeps in flight. `None` reads the module
+        # constant NOW, so the rollback (the constant at 1, then a restart) needs nothing else.
+        self._chain_concurrency = _checked_chain_concurrency(
+            CHAIN_CONCURRENCY if concurrency is None else concurrency)
+        # The lanes `_ask` uses when more than one request may be in flight; a test sets it.
+        self._chain_retries = _checked_chain_retries(
+            CHAIN_RETRIES if retries is None else retries)
+        self._new_lanes: Callable[[int], Any] = _ThreadLanes
+        self._ordered_warned = False
         self._data_dir = Path(data_dir)
         self._underlying = underlying
         self._band = band
@@ -1481,6 +1666,7 @@ class WebullChainBuilder:
         # the shared ledger still carries the window, the first scan re-teaches the reservation
         # its request count, and until then the watch is not asked to guess. --
         self._snapshot_cap = int(snapshot_requests_per_60s)
+        self._log_snapshot_boot()
         self._stock_limiter = _RollingRequestLimiter(
             stock_requests_per_60s,
             None if ledger_dir is None else ledger_dir / "stock_snapshot.json")
@@ -1493,6 +1679,10 @@ class WebullChainBuilder:
         # `_cycle_requests` but counting only that endpoint (the stock print and the listing are
         # other endpoints, other windows); `_scan_seq` says which scan the count belongs to.
         self._cycle_option_requests = 0
+        # R4: this scan's own account of how its option-snapshot requests went, for the one log line a
+        # read writes (`_log_snapshot_read`): the most requests in flight at once, and the retries sent.
+        self._cycle_peak_in_flight = 0
+        self._cycle_retries_used = 0
         self._scan_seq = 0
         self._k_seen_seq = 0
         self._scan_requests: collections.deque[int] = collections.deque(
@@ -1592,6 +1782,8 @@ class WebullChainBuilder:
         self.last_cycle_stats = None
         self._cycle_requests = 0
         self._cycle_option_requests = 0
+        self._cycle_peak_in_flight = 0
+        self._cycle_retries_used = 0
         self._scan_seq += 1
         try:
             result = self._fetch_uncached(now)
@@ -1619,6 +1811,9 @@ class WebullChainBuilder:
                 f"fetch failed unexpectedly ({type(exc).__name__}); "
                 "see the log")
             result = None
+        finally:
+            # R4: one line a read, whatever the read's outcome (a book, a refusal, a raise).
+            self._log_snapshot_read()
         self._memo_now = now
         self._memo_result = result
         self._memo_exc = None
@@ -2310,7 +2505,30 @@ class WebullChainBuilder:
         first claim on whatever the endpoint's rolling window still allows
         this cycle, and warm gets only what is left (design section 10's
         B1 fix: "hot takes priority, warm gets whatever remains").
+
+        **R4 (17 Nov 2026): one request at a time, or up to** :data:`CHAIN_CONCURRENCY`
+        **in flight.** At 1, or with a reader that lacks ``snapshot_attempt`` and
+        ``settle_snapshot_attempt``, this is :meth:`_ask_serial`, the loop as it always
+        was. Above 1 it is :meth:`_ask_parallel`. The signature and the two return values
+        are the same either way (``scripts/measure_webull_chain.py`` overrides this method
+        and a test fails the build if the signature drifts).
         """
+        if self._chain_concurrency > 1 and self._reader_counts_in_order():
+            return self._ask_parallel(symbols, budget_left, now, request_cap=request_cap)
+        before = self._cycle_option_requests
+        try:
+            return self._ask_serial(symbols, budget_left, now, request_cap=request_cap)
+        finally:
+            # For the read line only; `_ask_serial` itself is untouched by R4.
+            if self._cycle_option_requests > before:
+                self._cycle_peak_in_flight = max(self._cycle_peak_in_flight, 1)
+
+    def _ask_serial(
+        self, symbols: list[str], budget_left: Callable[[], float],
+        now: dt.datetime, *, request_cap: int | None,
+    ) -> tuple[dict[str, VendorQuote], list[str]]:
+        """The loop as it was before R4: one request at a time, on this thread. The rollback
+        (:data:`CHAIN_CONCURRENCY` at 1) runs exactly this."""
         out: dict[str, VendorQuote] = {}
         asked: list[str] = []
         batches = [symbols[i:i + SYMBOLS_PER_REQUEST]
@@ -2337,6 +2555,220 @@ class WebullChainBuilder:
             answered = self._reader.snapshot(batch)
             for sym, ans in answered.items():
                 out[sym] = ans
+        return out, asked
+
+    def _reader_has_ordered_calls(self) -> bool:
+        """True when the reader has ``snapshot_attempt`` and ``settle_snapshot_attempt``. Says
+        nothing and changes nothing (the boot line asks it; :meth:`_reader_counts_in_order`
+        adds the one-time warning)."""
+        reader = self._reader
+        return (callable(getattr(reader, "snapshot_attempt", None))
+                and callable(getattr(reader, "settle_snapshot_attempt", None)))
+
+    def _log_snapshot_boot(self) -> None:
+        """The boot line (R4): what this builder will really do with option-snapshot requests.
+
+        Written from the builder's OWN values, once, as the builder is made, so a log reader can
+        tell a build that runs the pool from one that fell back to one request at a time.
+        ``in flight`` is the number the dispatcher will keep, which is 1 when
+        :data:`CHAIN_CONCURRENCY` is 1 or the reader lacks ``snapshot_attempt`` and
+        ``settle_snapshot_attempt``; ``retries`` is the number of retries that can really happen,
+        which is 0 at 1 in flight (the old loop asks nothing twice); ``cap`` is the option-snapshot
+        window, requests a minute. Never raises: a log line must not stop a build."""
+        try:
+            wide = self._chain_concurrency > 1 and self._reader_has_ordered_calls()
+            in_flight = self._chain_concurrency if wide else 1
+            retries = self._chain_retries if wide else 0
+            note = ""
+            if self._chain_concurrency > 1 and not wide:
+                note = (f" (configured {self._chain_concurrency}; the reader cannot count in "
+                        "send order, so one request at a time)")
+            log.info("webull_chain: option snapshots at boot: in flight %d, retries %d, "
+                     "cap %d a minute%s", in_flight, retries, self._snapshot_cap, note)
+        except Exception:
+            log.warning("webull_chain: could not write the option-snapshot boot line")
+
+    def _log_snapshot_read(self) -> None:
+        """The read line (R4): how this read's option-snapshot requests went.
+
+        One line a read, written by :meth:`fetch` however the read ended: the most requests in
+        flight at once (sent and not yet collected by the dispatcher; 1 on the one-at-a-time
+        path), the retries the read used and the option requests it sent, retries included. Without it a log reader cannot tell the pool from the
+        old loop. A read that sent no option request (the breaker was open, the listing was
+        unreadable) has none to describe and writes nothing. Never raises."""
+        try:
+            if self._cycle_option_requests <= 0:
+                return
+            log.info("webull_chain: option snapshots this read: in flight %d, retries used %d, "
+                     "requests %d", self._cycle_peak_in_flight, self._cycle_retries_used,
+                     self._cycle_option_requests)
+        except Exception:
+            log.warning("webull_chain: could not write the option-snapshot read line")
+
+    def _reader_counts_in_order(self) -> bool:
+        """Does the reader have the two calls the breaker rule needs?
+
+        ``snapshot_attempt`` (send one request, count nothing) and
+        ``settle_snapshot_attempt`` (count it, from one thread, in send order). A reader
+        without them (a wrapper, a test fake) is asked one request at a time, and the log
+        says so once: parallel requests counted in the order they arrive can open the breaker
+        where one at a time would not."""
+        if self._reader_has_ordered_calls():
+            return True
+        if not self._ordered_warned:
+            self._ordered_warned = True
+            log.warning(
+                "webull_chain: CHAIN_CONCURRENCY is %d but the reader has no "
+                "snapshot_attempt/settle_snapshot_attempt; asking one batch at a time",
+                self._chain_concurrency)
+        return False
+
+    def _ask_parallel(
+        self, symbols: list[str], budget_left: Callable[[], float],
+        now: dt.datetime, *, request_cap: int | None,
+    ) -> tuple[dict[str, VendorQuote], list[str]]:
+        """:meth:`_ask` with up to :attr:`_chain_concurrency` requests in flight (R4).
+
+        **Threads.** This thread, the dispatcher, does everything except the request itself:
+        the budget check, the ``request_cap`` check, the breaker check, :attr:`_snapshot_limiter`
+        (``remaining`` then ``record``, one step, before the request leaves), the cycle's
+        counters, the retry decision and the counting of outcomes toward the reader's breaker.
+        A worker thread runs :meth:`ChainReader.snapshot_attempt` and nothing else. So the
+        limiter, the counters and every local below are touched by one thread; the worker's
+        own state is the reader's (its breaker lock, its client lock).
+
+        **Order.** Fresh batches are dispatched in batch order. A retry waits until every fresh
+        batch has gone, so a slow vendor never delays the rest of the band for one batch. Each
+        request gets a ticket in dispatch order. Outcomes are counted toward the breaker in
+        TICKET order, whatever order they arrive in, and counting stops once the breaker
+        opens: what is still in flight behind the opening request keeps its rows but is not
+        counted (the old loop would never have sent it, and a stray answer must not close a
+        429's 900 seconds). The breaker is therefore told what it was told one request at a
+        time, for the same sequence of answers.
+
+        **Retry.** A batch whose request TIMED OUT and returned nothing is asked again, up to
+        :attr:`_chain_retries` times (:data:`CHAIN_RETRIES`). A retry is a request: it is
+        counted in the window and the cycle's counters like any other, and only goes while the
+        budget, the window, ``request_cap`` and the breaker allow. Any other failure, an empty
+        answer included, is not retried.
+
+        **Stops.** Nothing new is dispatched once the budget is gone, the window is spent,
+        ``request_cap`` requests have gone or the breaker is open. Requests already in flight
+        finish on their own read timeout, so the call returns at most one request's worst case
+        after the last dispatch.
+
+        **A worker that raises** (``snapshot_attempt`` itself raising: the real reader turns every
+        venue failure into an attempt with ``error`` set, so this is a fault in our own code, in
+        reading an answer, or an oversize batch) returns no rows for that batch, is not asked
+        again and is NOT counted toward the reader's breaker: the breaker means "this host is not
+        answering", and a code fault says nothing about the host. Counting would let three such
+        faults open a pause that the dashboard reports as an outage. The other tickets are counted
+        in send order around it. The log line says so.
+
+        **The result** is assembled in batch order, so the same answers give the same book as
+        :meth:`_ask_serial`.
+        """
+        out: dict[str, VendorQuote] = {}
+        asked: list[str] = []
+        batches = [symbols[i:i + SYMBOLS_PER_REQUEST]
+                   for i in range(0, len(symbols), SYMBOLS_PER_REQUEST)]
+        if not batches:
+            return out, asked
+        width = self._chain_concurrency
+
+        def send(batch: list[str]) -> Any:
+            # The worker's whole job. A raise stops here: that batch returns no rows and is NOT
+            # counted toward the reader's breaker (see the docstring's "A worker that raises"). Only
+            # the type is logged, because the text of an exception from a credentialed call may
+            # carry a credential (the reader redacts its own).
+            try:
+                return self._reader.snapshot_attempt(batch)
+            except Exception as exc:
+                log.warning("webull_chain: a snapshot batch of %d raised %s; the batch returns "
+                            "no rows and is not counted toward the reader's breaker",
+                            len(batch), type(exc).__name__)
+                return None
+
+        answers: dict[int, dict[str, VendorQuote]] = {}      # batch index -> its rows
+        in_flight: dict[cf.Future, tuple[int, int]] = {}     # future -> (ticket, batch index)
+        finished: dict[int, Any] = {}                        # ticket -> attempt (None: raised)
+        retries: collections.deque[int] = collections.deque()
+        retried: dict[int, int] = {}   # batch index -> retries queued so far
+        next_fresh = 0          # the next batch that has not been sent
+        sent = 0                # requests this call has dispatched, retries included
+        next_count = 0          # the next ticket to count toward the breaker
+        breaker_opened = False  # once true, nothing more is counted and nothing more is sent
+        stop = False
+        lanes = self._new_lanes(width)
+        try:
+            while True:
+                while (not stop and len(in_flight) < width
+                       and (next_fresh < len(batches) or retries)):
+                    # Checked right before the request leaves, after any wait for a free lane.
+                    if budget_left() <= 0:
+                        stop = True
+                        break
+                    if request_cap is not None and sent >= request_cap:
+                        stop = True
+                        break
+                    if breaker_opened or self._reader.breaker_reason() is not None:
+                        stop = True
+                        break
+                    at = self._dispatch_instant(now)
+                    if self._snapshot_limiter.remaining(at) <= 0:
+                        # Honoured by not asking, never by sleeping (see `_ask_serial`).
+                        log.warning(
+                            "webull_chain: option-snapshot endpoint's rolling "
+                            "60s rate limit spent; %d of %d batches left unasked "
+                            "this cycle%s", len(batches) - next_fresh, len(batches),
+                            f" (and {len(retries)} retries not sent)" if retries else "")
+                        stop = True
+                        break
+                    if next_fresh < len(batches):
+                        index = next_fresh
+                        next_fresh += 1
+                        asked.extend(batches[index])
+                    else:
+                        index = retries.popleft()
+                        self._cycle_retries_used += 1
+                    self._snapshot_limiter.record(at)
+                    self._cycle_requests += 1
+                    self._cycle_option_requests += 1
+                    in_flight[lanes.start(send, batches[index])] = (sent, index)
+                    sent += 1
+                    self._cycle_peak_in_flight = max(self._cycle_peak_in_flight, len(in_flight))
+                if not in_flight:
+                    break
+                done = lanes.wait_first(set(in_flight))
+                for fut in sorted(done, key=lambda f: in_flight[f][0]):
+                    ticket, index = in_flight.pop(fut)
+                    try:
+                        attempt = fut.result()
+                    except Exception:     # `send` already turns a raise into None
+                        attempt = None
+                    finished[ticket] = attempt
+                    if attempt is None:
+                        continue
+                    if attempt.answers:
+                        answers.setdefault(index, {}).update(attempt.answers)
+                    elif attempt.timed_out and retried.get(index, 0) < self._chain_retries:
+                        retried[index] = retried.get(index, 0) + 1
+                        retries.append(index)
+                while next_count in finished:
+                    attempt = finished.pop(next_count)
+                    next_count += 1
+                    if attempt is None or breaker_opened:
+                        continue
+                    try:
+                        self._reader.settle_snapshot_attempt(attempt)
+                        breaker_opened = self._reader.breaker_reason() is not None
+                    except Exception as exc:
+                        log.warning("webull_chain: could not count a snapshot outcome toward "
+                                    "the breaker (%s)", type(exc).__name__)
+        finally:
+            lanes.close()
+        for index in sorted(answers):
+            out.update(answers[index])
         return out, asked
 
     # --------------------------------------------------------- cold probe

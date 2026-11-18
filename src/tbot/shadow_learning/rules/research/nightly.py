@@ -53,8 +53,9 @@ rule's clock and drops no P&L: the change across it is carried into the next jud
 a lot that closes in it is counted in that session, a lot OPENED in it is "not counted" with all its
 P&L. An out-of-band lot that cannot be priced is closed at the intrinsic value (zero when out of
 the money), labelled ``modelled``; the report shows the share of net that came from carried,
-modelled and stale prices. The carry rule is a dated operator decision still to be written into
-CLAUDE.md (P25): it is built and labelled here, and not claimed as decided.
+modelled and stale prices. The carry rule was decided on 17 Nov 2026 (D5, decision P28): keep as
+built, read from the operator's "yes to all" at 22:51 ET, which is a reading and not his words about
+the rule. CLAUDE.md section 5 holds the dated entry and says what is not claimed.
 
 **Unreplayed sessions with no recording** (the bot was down, no judging-tier snapshot, no bars)
 are stored as skipped sessions with the reason; the next replay says the gap is known. A file that

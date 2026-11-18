@@ -27,8 +27,9 @@ CAVEAT = (
     "hold only `long_term_min_dte`, `long_term_max_dte` or `long_term_max_fires_per_day` "
     "(`tbot.shadow_learning.rules.vocabulary.PAPER_SETTING_KEYS`). No approved promotion can "
     "match an Apply, so Apply refuses every `long_term` proposal until one of the two lists "
-    "changes, and each list changes only by a reviewed code change. The operator was told on 17 "
-    "Nov 2026 (decision P27, open)."
+    "changes, and each list changes only by a reviewed code change. The operator was asked on 17 "
+    "Nov 2026 (D4, decision P27), and his answer is read as keep as built (the entry after this "
+    "one)."
 )
 PROMISE = "until a loop rule passes all tests"
 

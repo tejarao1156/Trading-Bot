@@ -16,7 +16,7 @@ from macd_rsi_watch_support import MON, PREV, FakeCore, FakeQuotes, et, full_ses
 
 import tbot.app as app
 from tbot.data.watch_bars import RequestGate
-from tbot.data.webull_chain import WebullChainBuilder
+from tbot.data.webull_chain import SNAPSHOT_REQUESTS_PER_60S, WebullChainBuilder
 from tbot.data.webull_quotes import WebullQuotes
 from tbot.shadow_learning.research.macd_rsi_watcher import MacdRsiWatcher
 
@@ -81,14 +81,23 @@ def _chain_ledger(rate_dir, stamps):
     (rate_dir / "option_snapshot.json").write_text(json.dumps([[s, CHAIN_WRITER] for s in stamps]))
 
 
-def _two_scans(cycle, *, current=30):
-    """A model, not a measurement: one chain scan a minute, 30 sends 0.25 s apart, stamped
-    after the cycle start. The first 30 stamps are last cycle's scan, the rest this cycle's.
-    (The live stamps are the cycle start plus the seconds inside the scan, 0 to about 9 s,
-    and about 1.2 to 1.6 s behind the wall clock: independent verifier, 19 Oct 2026.)"""
+CAP = SNAPSHOT_REQUESTS_PER_60S
+"""The window the models below are sized to: the SHIPPED cap (240 since 17 Nov 2026, 60 before).
+The scans are scaled with it (half the window for the previous scan, so two scans at the cycle
+start count the whole window, as the 30 + 30 of 60 did), and what each test checks is unchanged."""
+PREVIOUS_SCAN = CAP // 2
+
+
+def _two_scans(cycle, *, current=PREVIOUS_SCAN, previous=PREVIOUS_SCAN):
+    """A model, not a measurement: one chain scan a minute, ``previous`` and ``current`` sends
+    packed into 7.5 s, stamped after the cycle start. The first ``previous`` stamps are last
+    cycle's scan, the rest this cycle's. (The live stamps are the cycle start plus the seconds
+    inside the scan, 0 to about 9 s, and about 1.2 to 1.6 s behind the wall clock: independent
+    verifier, 19 Oct 2026. At the cap of 60 the model sent 30 sends 0.25 s apart; the same 7.5 s
+    holds at any cap.)"""
     c = cycle.timestamp()
-    return ([c - 45 + i * 0.25 for i in range(30)]
-            + [c + 15 + i * 0.25 for i in range(current)])
+    return ([c - 45 + i * 7.5 / previous for i in range(previous)]
+            + [c + 15 + i * 7.5 / current for i in range(current)])
 
 
 def test_the_watcher_judged_the_chains_window_at_the_cycle_start_and_never_asked_in_session(
@@ -107,31 +116,30 @@ def test_the_watcher_judged_the_chains_window_at_the_cycle_start_and_never_asked
     watcher, quotes = _watcher(tmp_path, gate)
     watcher.run_cycle(cycle)
     assert {c["symbol"] for c in quotes.calls} == {"SPY", "QQQ"}
-    assert gate.chain_room(cycle) == 30
+    assert gate.chain_room(cycle) == CAP - PREVIOUS_SCAN
 
 
 def test_a_chain_that_really_used_its_window_still_made_the_watcher_yield(tmp_path):
-    """The wall clock is not a licence: a scan of 52 leaves 8 free (of 60), under the 12 needed.
-
-    (At the previous cap a scan of 40 left 8 of 48; raising the cap to 60 without the scan
-    growing means the scan now has to reach 52 of it to leave the watcher that same 8.)
+    """The wall clock is not a licence: a scan that leaves 8 free (of the cap) is under the 12
+    needed. (A scan of 40 at cap 48, of 52 at cap 60, of 232 at cap 240.)
     """
     cycle = et(MON, 10, 26, 0)
-    _chain_ledger(tmp_path / "rate", _two_scans(cycle, current=52))
+    _chain_ledger(tmp_path / "rate", _two_scans(cycle, current=CAP - 8))
     gate = RequestGate(tmp_path / "rate", clock=lambda: cycle + dt.timedelta(seconds=30))
     watcher, quotes = _watcher(tmp_path, gate)
     out = watcher.run_cycle(cycle)
     assert quotes.calls == []
-    assert "8 of 60 free" in out["symbols"]["SPY"]["skipped"]
+    assert f"8 of {CAP} free" in out["symbols"]["SPY"]["skipped"]
 
 
 def test_a_gate_clock_that_failed_was_not_a_licence_to_ask(tmp_path):
     """A clock that raises, returns a naive time or runs BEHIND the caller is not used: the
     caller's instant is, which can only count more of the chain's sends, never fewer. The chain
-    here is busy (this cycle's scan is 40): a clock 130 s BEHIND would judge a window that ends
-    before that scan and see 30 free, so it must not be used."""
+    here is busy (this cycle's scan is 40 at cap 60, 160 at cap 240: both scans over the whole
+    window): a clock 130 s BEHIND would judge a window that ends before that scan and see half of
+    it free, so it must not be used."""
     cycle = et(MON, 10, 26, 0)
-    _chain_ledger(tmp_path / "rate", _two_scans(cycle, current=40))
+    _chain_ledger(tmp_path / "rate", _two_scans(cycle, current=PREVIOUS_SCAN + 40))
 
     def boom():
         raise RuntimeError("no clock")
@@ -140,7 +148,7 @@ def test_a_gate_clock_that_failed_was_not_a_licence_to_ask(tmp_path):
     for clock in (boom, lambda: naive, lambda: cycle - dt.timedelta(seconds=130)):
         gate = RequestGate(tmp_path / "rate", clock=clock)
         assert gate.chain_room(cycle) == 0
-        assert "0 of 60 free" in (gate.check(cycle) or "")
+        assert f"0 of {CAP} free" in (gate.check(cycle) or "")
 
 
 def test_the_application_gave_the_watchers_gate_no_wall_clock(tmp_path):
@@ -221,10 +229,10 @@ def test_a_gate_clock_that_returned_a_non_datetime_was_not_screened(tmp_path):
     }
     for name, clock in clocks.items():
         rate = tmp_path / name.replace(" ", "-")
-        _chain_ledger(rate, _two_scans(cycle, current=40))
+        _chain_ledger(rate, _two_scans(cycle, current=PREVIOUS_SCAN + 40))
         gate = RequestGate(rate, clock=clock)
         assert gate.chain_room(cycle) == 0, name
-        assert "0 of 60 free" in (gate.check(cycle) or ""), name
+        assert f"0 of {CAP} free" in (gate.check(cycle) or ""), name
         gate.sent(cycle)                                   # stamped at the caller's instant
         stamps = [e[0] for e in json.loads((rate / "shadow_bars.json").read_text())]
         assert stamps == [cycle.timestamp()], name
