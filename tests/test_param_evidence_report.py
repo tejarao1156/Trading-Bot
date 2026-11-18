@@ -738,3 +738,13 @@ def test_a_lot_with_no_bid_at_all_was_left_without_a_note(world):
     text = _generate(world)
     assert "no recorded bid in any source while held; the sale (4.00)" in text
     assert "sold at 8.05, above" not in text       # lot A's best (8.20) is above its sale
+
+
+def test_a_tie_for_the_best_or_the_worst_bid_went_to_the_later_print():
+    """M19: ``extremes`` says a tie goes to the earlier print, for the best and for the worst."""
+    prints = [_pr("2026-11-09", "09:50:00", 6.0, 6.2), _pr("2026-11-09", "10:00:00", 8.0, 8.2),
+              _pr("2026-11-09", "10:30:00", 8.0, 8.3), _pr("2026-11-09", "10:45:00", 6.0, 6.4)]
+    n, best, worst = rep.extremes(prints, et("2026-11-09", "09:35:00"), et("2026-11-09", "11:00:00"))
+    assert n == 4
+    assert best.at == et("2026-11-09", "10:00:00") and best.ask == 8.2
+    assert worst.at == et("2026-11-09", "09:50:00") and worst.ask == 6.2
