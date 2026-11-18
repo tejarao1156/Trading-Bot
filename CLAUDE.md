@@ -209,9 +209,11 @@ request conflicts with one, say so before building.
   `tests/test_daily_review_cannot_reach_the_live_desk.py`.
 - **Daily review: the paid fallback is reached when the free pool is empty
   (DAILY-REVIEW-PAID-FALLBACK, 17 Nov 2026), paper account only.** The operator approved
-  this at 22:51 ET on 17 Nov 2026. The approval row read "Fix the daily LLM review with a
-  paid fallback (D11)", with the note "Needs your yes; at most $0.10 a day, $2.50 a month",
-  and his words were "yes to all".
+  this at 22:51 ET (22:50:57) on 17 Nov 2026. The chat row he answered read: `| L3 | Daily LLM
+  review fix (paid fallback) | Needs your yes; at most $0.10 a day |`, and his words were "yes
+  to all". The monthly ceiling of $2.50 is the existing module constant of 9 Nov 2026
+  (`daily_review_paid_spend.MONTH_CEILING_USD`, unchanged); the night plan's row D11 also
+  names it. The quotations were checked against the session transcript on 18 Nov 2026.
 
   **The cause, found in the sidecar log and the free-tier quota ledger (read only).** The
   once-a-day review (`tbot.llm.daily_review`, run by the sidecar after the close) failed

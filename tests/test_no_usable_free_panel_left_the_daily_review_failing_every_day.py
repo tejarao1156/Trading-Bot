@@ -218,8 +218,8 @@ def test_the_month_ceiling_refuses_the_paid_fallback_and_says_why(tmp_path, monk
 
 
 def test_the_ceilings_are_the_ones_the_operator_approved():
-    """$0.10 a day and $2.50 a month, his words 17 Nov 2026 ('at most $0.10 a day, $2.50 a
-    month')."""
+    """$0.10 a day (the row he approved on 17 Nov 2026 read 'at most $0.10 a day') and $2.50 a
+    month (the existing module constant of 9 Nov 2026, unchanged)."""
     assert daily_review_paid_spend.DAY_CEILING_USD == 0.10
     assert daily_review_paid_spend.MONTH_CEILING_USD == 2.50
     limits = daily_review_paid_spend.limits_for(MON)
