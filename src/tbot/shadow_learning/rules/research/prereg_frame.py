@@ -41,17 +41,24 @@ from tbot.research import opra_cache
 from tbot.shadow_learning.rules.research import prereg
 
 __all__ = [
-    "HELD_BARS", "HELD_QUOTES", "LAST_PRINT_WITHIN", "TSLA_INSTRUMENT_ID", "FrameError",
+    "HELD_BARS", "HELD_QUOTES", "LAST_PRINT_WITHIN", "TSLA_TAPE_FINGERPRINTS", "FrameError",
     "TapeCloses", "build_frame", "exclusions", "held_sessions", "load_frame", "read_date_list",
     "read_studied", "read_tape_closes", "recent_block_sessions",
 ]
 
 HELD_QUOTES = "held: bought option quotes on disk"
 HELD_BARS = "held: recorded book bars on disk"
-TSLA_INSTRUMENT_ID = 16244
-"""The vendor's instrument id carried by every row of both held tape files (2018-09-04 to 2026-09-16).
-The files have no symbol column and nothing here reads the vendor's symbology (no network), so the id
-is the one check that the tape is TSLA's: a file with another id is refused."""
+TSLA_TAPE_FINGERPRINTS = {
+    "a929db2dd93cec593d157db580f32cf9": "XNAS.ITCH ohlcv-1m TSLA 2018-09-01 to 2024-09-17",
+    "261cf2c7710d171152a62b72759596be": "XNAS.ITCH ohlcv-1m TSLA 2024-09-17 to 2026-09-17",
+}
+"""The tape files read as TSLA's, by the request fingerprint in their cache name
+(``timeseries.get_range.<fingerprint>.bin``). The files have no symbol column, and the vendor's
+instrument id is assigned afresh each day in the older file, so the symbol cannot be read from them.
+These two fingerprints are the two requests the vendor ledger (``databento_spend``, read from the
+backup of 19 Oct 2026) records with ``symbols = TSLA``; the same ledger records SPY and QQQ ohlcv-1m
+requests too, so a file of the same schema from another symbol is refused here, not merged into
+TSLA's closes."""
 LAST_PRINT_WITHIN = dt.timedelta(minutes=5)
 """A session has a close only if its last print is this near the exchange close."""
 LOOKBACK_DAYS = 60
@@ -95,14 +102,15 @@ def _file_last_prints(path: Path, first: dt.date, last: dt.date,
                       memo: dict[dt.date, Session | None]) -> dict[dt.date, tuple[dt.datetime, float]]:
     """For each session in ``first`` .. ``last`` the last regular-session print of one file."""
     out: dict[dt.date, tuple[dt.datetime, float]] = {}
+    ids: dict[dt.date, int] = {}
     for bar in opra_cache.iter_underlying_bars(path):
-        if bar.instrument_id != TSLA_INSTRUMENT_ID:
+        utc_day = bar.minute_open.date()
+        if ids.setdefault(utc_day, bar.instrument_id) != bar.instrument_id:
             raise FrameError(
-                f"the tape file {path.name} holds instrument id {bar.instrument_id}, not TSLA's "
-                f"{TSLA_INSTRUMENT_ID}: it is not read as TSLA's closes")
+                f"the tape file {path.name} holds two instrument ids on {utc_day.isoformat()} "
+                f"({ids[utc_day]} and {bar.instrument_id}): two symbols are mixed in one file")
         if bar.close is None:
             continue
-        utc_day = bar.minute_open.date()
         if utc_day < first or utc_day - dt.timedelta(days=1) > last:
             continue                       # the Eastern date is the UTC date or the day before
         day = bar.minute_open.astimezone(ET).date()
@@ -119,15 +127,29 @@ def _file_last_prints(path: Path, first: dt.date, last: dt.date,
     return out
 
 
-def read_tape_closes(cache_dir: str | Path, *, first: dt.date, last: dt.date) -> TapeCloses:
+_TAPE_NAME = re.compile(r"^timeseries\.get_range\.(?P<fp>[0-9a-f]{32})\.bin(\.gz)?$")
+
+
+def read_tape_closes(cache_dir: str | Path, *, first: dt.date, last: dt.date,
+                     accepted: Mapping[str, str] = TSLA_TAPE_FINGERPRINTS) -> TapeCloses:
     """Session closes from every ``ohlcv-1m`` file in ``cache_dir``, from 60 days before ``first``
-    to ``last``. Raises :class:`FrameError` when the folder holds no such file."""
+    to ``last``. Raises :class:`FrameError` when the folder holds no such file, or a file whose
+    request fingerprint is not in ``accepted`` (by default the two TSLA files): a file of another
+    symbol, which looks the same, is never merged into the closes."""
     root = Path(cache_dir)
     if not root.is_dir():
         raise FrameError(f"the tape cache {root.name!r} is not a folder")
     slices = opra_cache.underlying_slices(root)
     if not slices:
         raise FrameError(f"no ohlcv-1m tape file in {root.name}")
+    for item in slices:
+        match = _TAPE_NAME.match(item.path.name)
+        if match is None or match["fp"] not in accepted:
+            raise FrameError(
+                f"the tape file {item.path.name} is not known to be TSLA's: the symbol is not in "
+                "the file, only in the vendor ledger's record of the request (databento_spend, "
+                "symbols = TSLA). Add its fingerprint to TSLA_TAPE_FINGERPRINTS only after "
+                "reading it there")
     start = first - dt.timedelta(days=LOOKBACK_DAYS)
     memo: dict[dt.date, Session | None] = {}
     per_file: list[dict[dt.date, tuple[dt.datetime, float]]] = []
@@ -274,14 +296,16 @@ def recent_block_sessions() -> list[dt.date]:
 
 
 def load_frame(cache_dir: str | Path, data_dir: str | Path, studied_path: str | Path | None, *,
-               registered: Collection[dt.date] = ()
+               registered: Collection[dt.date] = (),
+               accepted: Mapping[str, str] = TSLA_TAPE_FINGERPRINTS
                ) -> tuple[list[prereg.FrameSession], dict[str, Any]]:
     """The whole window (April 2023 - August 2026) as frame sessions, and a record of what was read.
 
     ``registered`` are the sessions already on the registered lists (and their reserves). Once a list
     is bought its sessions are on disk and look held; they are not held out of the draw, or a second
     look at the same frame would draw other lists and no longer reproduce the record."""
-    tape = read_tape_closes(cache_dir, first=prereg.FRAME_FIRST, last=prereg.FRAME_LAST)
+    tape = read_tape_closes(cache_dir, first=prereg.FRAME_FIRST, last=prereg.FRAME_LAST,
+                            accepted=accepted)
     held = {day: why for day, why in held_sessions(cache_dir, data_dir).items()
             if day not in registered}
     skip = exclusions(held, read_studied(studied_path))

@@ -37,6 +37,16 @@ def row(day: dt.date, hh: int, mm: int, price: float, instrument: int = 16244) -
     return f"{int(at.timestamp()) * 10**9},33,2,{instrument},{px},{px},{px},{px},100"
 
 
+def fingerprints_in(folder: Path) -> dict[str, str]:
+    """The request fingerprints of the tape files in a test folder, accepted as the test's TSLA."""
+    return {p.name.split(".")[2]: "test tape" for p in folder.glob("timeseries.get_range.*.bin")}
+
+
+def read(folder: Path, **kw):
+    """``read_tape_closes`` with the folder's own files accepted (the pinned two are the real ones)."""
+    return prereg_frame.read_tape_closes(folder, accepted=fingerprints_in(folder), **kw)
+
+
 def write_tape(folder: Path, name: str, rows: list[str]) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"timeseries.get_range.{name}.bin"
@@ -59,7 +69,7 @@ def build(tmp_path, closes_by_day, *, first=dt.date(2024, 3, 1), last=dt.date(20
         rows += day_rows(day, close)
     folder = tmp_path / "cache"
     write_tape(folder, "a" * 32, rows)
-    tape = prereg_frame.read_tape_closes(folder, first=first, last=last)
+    tape = read(folder, first=first, last=last)
     return tape, prereg_frame.build_frame(tape, first=first, last=last,
                                           exclusions=exclusions or {})
 
@@ -89,7 +99,7 @@ def test_a_session_with_its_last_print_hours_before_the_close_had_a_close(tmp_pa
     day = dt.date(2024, 3, 12)
     folder = tmp_path / "cache"
     write_tape(folder, "b" * 32, [row(day, 9, 30, 200.0), row(day, 12, 0, 201.0)])
-    tape = prereg_frame.read_tape_closes(folder, first=dt.date(2024, 3, 1),
+    tape = read(folder, first=dt.date(2024, 3, 1),
                                          last=dt.date(2024, 3, 28))
     assert day not in tape.closes
 
@@ -100,7 +110,7 @@ def test_an_early_close_was_read_against_a_four_oclock_close(tmp_path):
     assert session_for(day).is_early_close
     folder = tmp_path / "cache"
     write_tape(folder, "c" * 32, [row(day, 9, 30, 200.0), row(day, 12, 59, 201.5)])
-    tape = prereg_frame.read_tape_closes(folder, first=dt.date(2023, 11, 1),
+    tape = read(folder, first=dt.date(2023, 11, 1),
                                          last=dt.date(2023, 11, 30))
     assert tape.closes[day] == pytest.approx(201.5)
 
@@ -110,7 +120,7 @@ def test_a_day_the_market_was_closed_gave_a_close(tmp_path):
     assert session_for(good_friday) is None
     folder = tmp_path / "cache"
     write_tape(folder, "d" * 32, [row(good_friday, 15, 59, 200.0)])
-    tape = prereg_frame.read_tape_closes(folder, first=dt.date(2024, 3, 1),
+    tape = read(folder, first=dt.date(2024, 3, 1),
                                          last=dt.date(2024, 3, 31))
     assert good_friday not in tape.closes
 
@@ -120,11 +130,11 @@ def test_two_tape_files_that_disagree_gave_a_close(tmp_path):
     folder = tmp_path / "cache"
     write_tape(folder, "e" * 32, day_rows(day, 200.0))
     write_tape(folder, "f" * 32, day_rows(day, 200.0))
-    agreeing = prereg_frame.read_tape_closes(folder, first=dt.date(2024, 3, 1),
+    agreeing = read(folder, first=dt.date(2024, 3, 1),
                                              last=dt.date(2024, 3, 28))
     assert agreeing.closes[day] == pytest.approx(200.0) and agreeing.conflicts == frozenset()
     write_tape(folder, "f" * 32, day_rows(day, 201.0))
-    clash = prereg_frame.read_tape_closes(folder, first=dt.date(2024, 3, 1),
+    clash = read(folder, first=dt.date(2024, 3, 1),
                                           last=dt.date(2024, 3, 28))
     assert day not in clash.closes and clash.conflicts == frozenset({day})
 
@@ -226,7 +236,7 @@ def test_a_tape_conflict_day_was_drawn(tmp_path):
     rows = [r for d, c in closes.items() for r in day_rows(d, c)]
     write_tape(folder, "1" * 32, rows)
     write_tape(folder, "2" * 32, day_rows(day, closes[day] + 1.0))
-    tape = prereg_frame.read_tape_closes(folder, first=dt.date(2024, 3, 1),
+    tape = read(folder, first=dt.date(2024, 3, 1),
                                          last=dt.date(2024, 3, 28))
     frame = prereg_frame.build_frame(tape, first=dt.date(2024, 3, 1), last=dt.date(2024, 3, 28),
                                      exclusions={})
@@ -311,7 +321,8 @@ def test_a_bought_list_session_was_held_out_of_the_next_draw(tmp_path, monkeypat
     mine, other = dt.date(2024, 3, 12), dt.date(2024, 3, 13)
     monkeypatch.setattr(prereg_frame, "held_sessions", lambda cache, data: {
         mine: prereg_frame.HELD_QUOTES, other: prereg_frame.HELD_QUOTES})
-    frame, _ = prereg_frame.load_frame(folder, tmp_path / "data", None, registered={mine})
+    frame, _ = prereg_frame.load_frame(folder, tmp_path / "data", None, registered={mine},
+                                       accepted=fingerprints_in(folder))
     by_day = {s.session: s for s in frame}
     assert by_day[mine].exclusion is None and by_day[other].exclusion == prereg_frame.HELD_QUOTES
 
@@ -322,7 +333,8 @@ def test_the_loaded_window_was_not_april_2023_to_august_2026(tmp_path):
     folder = tmp_path / "cache"
     rows = [r for d, c in steady().items() for r in day_rows(d, c)]
     write_tape(folder, "9" * 32, rows)
-    frame, source = prereg_frame.load_frame(folder, tmp_path / "data", None)
+    frame, source = prereg_frame.load_frame(folder, tmp_path / "data", None,
+                                            accepted=fingerprints_in(folder))
     assert frame[0].session == dt.date(2023, 4, 3) and frame[-1].session == dt.date(2026, 8, 31)
     assert [s.session for s in frame] == sessions_between(dt.date(2023, 4, 1),
                                                           dt.date(2026, 8, 31))
@@ -335,34 +347,60 @@ def test_the_loaded_window_was_not_april_2023_to_august_2026(tmp_path):
 
 # ============================================================ the symbol of the tape (F12)
 def test_a_tape_file_of_another_symbol_was_read_as_tsla(tmp_path):
-    """The tape has no symbol column: its rows carry the vendor's instrument id. Both held files
-    carry only TSLA's. A file of another id is refused by name, not read as TSLA's closes."""
+    """The tape has no symbol column and its instrument id is assigned afresh each day, so the symbol
+    is known only from the vendor ledger's record of the request. A file of the same schema whose
+    request fingerprint is not one of the two TSLA files is refused by name."""
     day = dt.date(2024, 3, 12)
     folder = tmp_path / "cache"
-    write_tape(folder, "a" * 32, [row(day, 9, 30, 200.0, 777), row(day, 15, 59, 201.0, 777)])
-    with pytest.raises(prereg_frame.FrameError, match=r"instrument id 777.*TSLA"):
-        prereg_frame.read_tape_closes(folder, first=dt.date(2024, 3, 1),
-                                      last=dt.date(2024, 3, 28))
-    assert prereg_frame.TSLA_INSTRUMENT_ID == 16244
+    write_tape(folder, "a" * 32, day_rows(day, 200.0))
+    with pytest.raises(prereg_frame.FrameError, match=r"is not known to be TSLA's"):
+        prereg_frame.read_tape_closes(folder, first=dt.date(2024, 3, 1), last=dt.date(2024, 3, 28))
+    assert read(folder, first=dt.date(2024, 3, 1), last=dt.date(2024, 3, 28)).closes
+
+
+def test_the_tape_files_accepted_as_tsla_are_the_two_the_ledger_names():
+    assert sorted(prereg_frame.TSLA_TAPE_FINGERPRINTS) == [
+        "261cf2c7710d171152a62b72759596be", "a929db2dd93cec593d157db580f32cf9"]
+    assert all("TSLA" in why and "ohlcv-1m" in why
+               for why in prereg_frame.TSLA_TAPE_FINGERPRINTS.values())
+
+
+def test_a_tape_file_named_otherwise_was_accepted_as_a_cache_file(tmp_path):
+    day = dt.date(2024, 3, 12)
+    folder = tmp_path / "cache"
+    folder.mkdir()
+    (folder / "something.bin").write_text(HEADER + "\n" + "\n".join(day_rows(day, 200.0)) + "\n")
+    with pytest.raises(prereg_frame.FrameError, match="not known to be TSLA's"):
+        read(folder, first=dt.date(2024, 3, 1), last=dt.date(2024, 3, 28))
 
 
 def test_a_tape_file_that_mixed_two_symbols_was_read_as_tsla(tmp_path):
+    """Two instrument ids on one day: another symbol's rows are in the file."""
     day = dt.date(2024, 3, 12)
     folder = tmp_path / "cache"
     write_tape(folder, "b" * 32, [*day_rows(day, 200.0), row(day, 15, 58, 50.0, 3)])
-    with pytest.raises(prereg_frame.FrameError, match="instrument id 3"):
-        prereg_frame.read_tape_closes(folder, first=dt.date(2024, 3, 1),
-                                      last=dt.date(2024, 3, 28))
+    with pytest.raises(prereg_frame.FrameError, match="two instrument ids"):
+        read(folder, first=dt.date(2024, 3, 1), last=dt.date(2024, 3, 28))
 
 
-def test_a_row_outside_the_window_with_another_symbol_was_not_checked(tmp_path):
-    """Every row of the file is checked, the window's or not: the id of a file is one thing."""
+def test_a_row_outside_the_window_with_a_second_symbol_was_not_checked(tmp_path):
+    """Every row of the file is checked, the window's or not."""
     old, day = dt.date(2019, 6, 3), dt.date(2024, 3, 12)
     folder = tmp_path / "cache"
-    write_tape(folder, "c" * 32, [row(old, 10, 0, 5.0, 9), *day_rows(day, 200.0)])
-    with pytest.raises(prereg_frame.FrameError, match="instrument id 9"):
-        prereg_frame.read_tape_closes(folder, first=dt.date(2024, 3, 1),
-                                      last=dt.date(2024, 3, 28))
+    write_tape(folder, "c" * 32, [row(old, 10, 0, 5.0, 9), row(old, 10, 1, 5.0, 8),
+                                  *day_rows(day, 200.0)])
+    with pytest.raises(prereg_frame.FrameError, match="two instrument ids"):
+        read(folder, first=dt.date(2024, 3, 1), last=dt.date(2024, 3, 28))
+
+
+def test_a_new_instrument_id_each_day_was_a_second_symbol(tmp_path):
+    """The older held file carries a different id on each day (one id a day): that is one symbol."""
+    folder = tmp_path / "cache"
+    rows = [r for i, d in enumerate(sessions_between(dt.date(2024, 3, 11), dt.date(2024, 3, 15)))
+            for r in (row(d, 9, 30, 200.0, 7000 + i), row(d, 15, 59, 201.0, 7000 + i))]
+    write_tape(folder, "d" * 32, rows)
+    tape = read(folder, first=dt.date(2024, 3, 11), last=dt.date(2024, 3, 15))
+    assert len(tape.closes) == 5
 
 
 # ================================================== the sessions of rows 1 and 4 (F7, F8)
