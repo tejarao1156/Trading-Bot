@@ -91,6 +91,7 @@ __all__ = [
     "load_lots",
     "load_watch_prints",
     "main",
+    "median",
     "open_readonly",
     "refuse_output_under",
     "run",
@@ -435,7 +436,7 @@ def windows_for(lot: Lot, post_sessions: int = POST_EXIT_SESSIONS) -> tuple[Wind
     expiry_at = expiry_moment(lot.expiry).astimezone(ET)
     held_end = min(lot.closed_at, expiry_at)
     held = Window(start=lot.opened_at, end=held_end,
-                  sessions=_sessions(lot.entry_day, lot.exit_day),
+                  sessions=_sessions(lot.entry_day, market_date(held_end)),
                   capped_by_expiry=lot.closed_at > expiry_at)
     last_day = session_after(lot.exit_day, post_sessions)
     after_end = session_for(last_day).close.astimezone(ET)  # type: ignore[union-attr]
@@ -483,6 +484,20 @@ def evidence_label(n_lots: int, n_entry_days: int) -> tuple[bool, str]:
 
 
 # --------------------------------------------------------------------------- formatting
+def median(values: Sequence[float]) -> float:
+    """The median: the middle value, or the mean of the two middle values when n is even.
+
+    (The upper-middle element, ``sorted(x)[n // 2]``, is not the median of an even count; the
+    first version of this report printed it under the word "middle".)
+    """
+    ordered = sorted(values)
+    n = len(ordered)
+    if n == 0:
+        raise ValueError("the median of nothing")
+    mid = n // 2
+    return ordered[mid] if n % 2 else (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
 def _et(ts: dt.datetime | None) -> str:
     return "n/a" if ts is None else ts.astimezone(ET).strftime("%m-%d %H:%M:%S")
 
@@ -633,6 +648,8 @@ def build_report(lots: Sequence[Lot], watch: Mapping[str, list[Print]], watch_co
     held_rows: list[str] = []
     after_rows: list[str] = []
     session_rows: list[str] = []
+    held_best: dict[int, dict[str, Extreme | None]] = {}
+    held_gap_text: dict[int, dict[str, str]] = {}
     best_vs_paid: dict[str, list[float]] = {src: [] for src in sources}
     high_after_vs_sold: dict[str, list[float]] = {src: [] for src in sources}
     for lot in lots:
@@ -641,6 +658,8 @@ def build_report(lots: Sequence[Lot], watch: Mapping[str, list[Print]], watch_co
             prints = _prints_of(source, lot.occ, watch, book)
             cov = cov_of.get(source)
             n, best, worst = extremes(prints, held.start, held.end)
+            held_best.setdefault(lot.postmortem_id, {})[source] = best
+            held_gap_text.setdefault(lot.postmortem_id, {})[source] = _held_gaps(prints, held)
             held_rows.append(
                 f"| {_lot_name(lot)} | {source} | {n} | {_bid(best)} | {_et(best.at) if best else 'n/a'} | "
                 f"{_vs(best, lot.paid)} | {_bid(worst)} | {_et(worst.at) if worst else 'n/a'} | "
@@ -680,6 +699,25 @@ def build_report(lots: Sequence[Lot], watch: Mapping[str, list[Print]], watch_co
       "before the sale count; a bid at one instant is one point, so the best and worst are the "
       "highest and lowest of what was recorded, not of what the market did between prints.")
     w("")
+    for lot in lots:
+        if lot.sold is None:
+            continue
+        bests = held_best.get(lot.postmortem_id, {})
+        recorded = {src: e.bid for src, e in bests.items() if e is not None}
+        if recorded and lot.sold > max(recorded.values()):
+            seen = "; ".join(f"{src} {bid:.2f}" for src, bid in sorted(recorded.items()))
+            gaps = "; ".join(f"{src}: {text}" for src, text in
+                             sorted(held_gap_text.get(lot.postmortem_id, {}).items())
+                             if text.startswith("no recorded bid"))
+            w(f"* **Lot {_lot_name(lot)} sold at {lot.sold:.2f}, above the best recorded bid of "
+              f"every source while held ({seen}).** The sale is a ledger fill; a bid at that "
+              f"level existed and was not recorded. The record is incomplete for this hold"
+              f"{' (' + gaps + ')' if gaps else ''}. Its best and worst above are not the hold's "
+              f"best and worst.")
+        elif not recorded:
+            w(f"* Lot {_lot_name(lot)}: no recorded bid in any source while held; the sale "
+              f"({lot.sold:.2f}) cannot be set beside one.")
+    w("")
 
     w("## 4. After the exit: the highest and the lowest recorded printed bid")
     w("")
@@ -687,6 +725,11 @@ def build_report(lots: Sequence[Lot], watch: Mapping[str, list[Print]], watch_co
       "at (ET) | vs sold | Modelled intrinsic, high / low | Coverage |")
     w("|---|---|---|---|---|---|---|---|---|---|---|---|")
     out.extend(after_rows)
+    w("")
+    w("The high is the maximum of the recorded bids in the window and \"vs sold\" sets it beside one "
+      "price, the sale. A maximum over many prints exceeds a single price more often than not, so "
+      "it is biased upward by construction. It is not what a better exit would have earned: no "
+      "exit sells at the maximum of a path it has not yet seen.")
     w("")
     w("### 4a. By session")
     w("")
@@ -739,10 +782,12 @@ def build_report(lots: Sequence[Lot], watch: Mapping[str, list[Print]], watch_co
             ordered = sorted(data)
             note = ""
             if ref == "sold":
-                note = (f"; above the sale price on {sum(1 for x in ordered if x > 0.0)}. Some "
+                note = (f"; above the sale price on {sum(1 for x in ordered if x > 0.0)}. That "
+                        f"count sets a window MAXIMUM beside a single price, so it is biased "
+                        f"upward by construction and says nothing about a better exit. Some "
                         f"windows are partial: see section 4's coverage column")
-            w(f"* `{source}`, {what}: lowest {ordered[0]:+.1f}%, middle "
-              f"{ordered[len(ordered) // 2]:+.1f}%, highest {ordered[-1]:+.1f}% "
+            w(f"* `{source}`, {what}: lowest {ordered[0]:+.1f}%, median "
+              f"{median(ordered):+.1f}%, highest {ordered[-1]:+.1f}% "
               f"(n = {len(ordered)} lots{note}).")
     w("")
     w("## 7. What this report is not")

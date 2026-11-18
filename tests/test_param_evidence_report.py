@@ -4,6 +4,25 @@
 Each test is named after the mistake it guards. Every database, held-watch file and parquet book
 here is built in a temp folder; the live ledger is never opened. The script is imported by path
 (it is not a package).
+
+Fix round, 18 Nov 2026 (the independent verifier's surviving mutants). Each is now killed by a named
+test, and none was left as "equivalent":
+
+* M06c, the book-side pre-open filter: the pre-open rows of the first fixture sat before the hold
+  began, so a window cut hid the missing filter. A pre-open row now sits INSIDE an after-exit window.
+* M06b, a one-sided or crossed book quote taken as a bid.
+* M02d, the explicit ``~/.trading-bot`` entry of ``main()``: needs ``TBOT_DATA_DIR`` set elsewhere,
+  otherwise the data-folder default protects the same path and hides the missing entry.
+* M10b, a weekday-only session list: needs a holiday inside a window.
+* M17, the put intrinsic; M18, a missing ask printed as ``0.00``.
+* M05 (no stamp check on a watch quote): the recorder writes a quote age only for a stamped quote, so
+  with real files the age test alone gives the same answer. It was not left as equivalent: the test
+  builds the record the recorder never writes (an age on an unstamped or future-stamped quote) and
+  requires the stamp to refuse it, because the script's own definition says "the venue stamped it".
+* M09b (the UTC entry date) cannot differ for an entry inside a session (14:30 to 21:00 UTC is one
+  Eastern date); it differs for an after-hours entry, so the test uses one.
+* M11b (no expiry cap on the hold) cannot differ unless a lot is closed after its contract expired,
+  which a settled-at-expiry lot recorded the next morning is; the test builds one.
 """
 
 from __future__ import annotations
@@ -138,6 +157,12 @@ def world(tmp_path):
         # before the open: a quote nobody could sell into, counted and never used
         _tick(f"{d9}T08:00:00-05:00", [_c(OCC_A, 99.0, 99.5)], spot=500.0),
         _tick(f"{d9}T09:36:00-05:00", [_c(OCC_A, 7.10, 7.50)], spot=381.0),
+        # a record the recorder never writes: an age on a quote that is not stamped. The script's
+        # definition ("the venue stamped it") must still refuse it.
+        _tick(f"{d9}T10:46:00-05:00",
+              [{"occ": OCC_A, "bid": 9.97, "ask": 10.0, "stamp": "unstamped", "quote_age_s": 2.0}]),
+        _tick(f"{d9}T10:47:00-05:00",
+              [{"occ": OCC_A, "bid": 9.98, "ask": 10.0, "stamp": "future", "quote_age_s": 3.0}]),
         _tick(f"{d9}T09:50:00-05:00", [_c(OCC_A, 6.60, 7.00)], spot=379.0),
         _tick(f"{d9}T10:20:00-05:00", [_c(OCC_A, 8.20, 8.60)], spot=386.0),
         # stamped but 45 s old: would be the best bid if it were used
@@ -151,6 +176,8 @@ def world(tmp_path):
         _tick(f"{d9}T11:30:00-05:00", [_c(OCC_A, 8.60, 8.70)], spot=385.0),
     ])
     _write_watch(watch, "2026-11-10", [
+        # before the open, INSIDE the after-exit window: must not be the high
+        _tick("2026-11-10T08:00:00-05:00", [_c(OCC_A, 99.0, 99.5)], spot=500.0),
         _tick("2026-11-10T09:40:00-05:00", [_c(OCC_A, 9.40, 9.50)], spot=391.0),
         _tick("2026-11-10T15:00:00-05:00", [_c(OCC_A, 7.20, 7.40)], spot=380.0),
     ])      # no file for 2026-11-11, the second session after the exit
@@ -163,9 +190,13 @@ def world(tmp_path):
         _book_row(OCC_A, et(d9, "10:10:00"), 9.99, 10.10, quote_age_s=None),    # age unknown
         _book_row(OCC_A, et(d9, "10:15:00"), 9.99, 10.10, quote_age_s=45.0),    # stale
         _book_row(OCC_A, et(d9, "10:16:00"), 9.99, 10.10, quote_age_s=3.0, data_age_s=None),
+        _book_row(OCC_A, et(d9, "10:20:00"), 12.00, None, quote_age_s=3.0),     # one-sided
+        _book_row(OCC_A, et(d9, "10:22:00"), 13.00, 12.00, quote_age_s=3.0),    # crossed
         _book_row(OCC_A, et(d9, "09:41:00"), 6.00, 6.40, quote_age_s=3.0,
                   source="nasdaq_chain"),
         _book_row(OCC_A, et("2026-11-10", "10:00:00"), 9.60, 9.70, quote_age_s=4.0),
+        # before the open, INSIDE the after-exit window: must not be the high
+        _book_row(OCC_A, et("2026-11-10", "07:30:00"), 50.00, 50.50, quote_age_s=3.0),
     ])
     return {"db": db, "data": data, "watch": watch, "book": book, "out": tmp_path / "out" / "r.md"}
 
@@ -299,10 +330,10 @@ def test_the_best_and_worst_while_held_were_not_the_extremes_of_fresh_printed_bi
     assert cells[5] == "+17.1%"                      # against 7.00 paid
     assert cells[6] == "6.60/7.00" and cells[7] == "11-09 09:50:00"
     assert cells[8] == "-5.7%"
-    # eleven ticks read over the two sessions that have a file; 7 fresh printed bids (the 45 s old
-    # and the unstamped are counted as not fresh, the unanswered one as no answer, the 08:00 one
-    # as outside the session)
-    assert "| held_watch | 11 | 11 | 7 | 2 | 1 | 1 | 0 | 11-10 15:00:00 |" in text
+    # fourteen ticks read over the two sessions that have a file; 7 fresh printed bids (the 45 s
+    # old, the unstamped and the future-stamped are counted as not fresh, the unanswered one as no
+    # answer, the two 08:00 ones as outside the session)
+    assert "| held_watch | 14 | 14 | 7 | 4 | 1 | 2 | 0 | 11-10 15:00:00 |" in text
 
 
 def test_modelled_values_sat_in_the_recorded_columns(world):
@@ -515,3 +546,195 @@ def test_an_overnight_hold_was_called_covered_by_a_source_that_missed_a_session(
     assert cells[-1] == "no recorded bid on: 2026-11-11"
     after = _row(text, "## 4. After the exit", "7 ", "held_watch")
     assert after[-1].startswith("no print in the window; partial: recording ends 11-10 15:59:00 ET")
+
+
+# ----------------------------------------------------------------------------- the fix round
+def _lot(**kw) -> rep.Lot:
+    base = {"postmortem_id": 7, "occ": OCC_A, "right": "C", "strike": 380.0,
+            "expiry": dt.date(2026, 12, 4), "quantity": 1,
+            "opened_at": et("2026-11-09", "09:35:00"), "closed_at": et("2026-11-09", "11:00:00"),
+            "status": "complete", "paid": 10.0, "sold": 11.0, "net": 100.0}
+    base.update(kw)
+    return rep.Lot(**base)
+
+
+def _pr(day: str, clock: str, bid: float, ask: float | None = None, spot: float | None = None,
+        source: str = "held_watch") -> rep.Print:
+    return rep.Print(at=et(day, clock), bid=bid, ask=ask, spot=spot, source=source)
+
+
+def test_a_pre_open_quote_inside_the_after_exit_window_was_the_high(world):
+    """M06c and M03c: the first fixture's pre-open rows sat before the hold began, so the cut of
+    the window hid a missing session filter. These sit inside the window after the exit."""
+    text = _generate(world)
+    watch = _row(text, "## 4. After the exit", "1 ", "held_watch")
+    assert watch[4] == "9.40/9.50"                   # not the 08:00 tick's 99.00
+    book = _row(text, "## 4. After the exit", "1 ", "option_book:webull_chain")
+    assert book[3] == "1"
+    assert book[4] == "9.60/9.70" and book[7] == "9.60/9.70"      # not the 07:30 row's 50.00
+    prints, cov, _skipped, _unplaced = rep.load_book_prints(
+        world["book"], [OCC_A, OCC_B], dt.date(2026, 11, 9), dt.date(2026, 11, 11))
+    assert cov["option_book:webull_chain"].outside_session == 2     # 11-09 07:30 and 11-10 07:30
+    assert all(p.at.hour >= 9 for p in prints["option_book:webull_chain"][OCC_A])
+
+
+def test_a_one_sided_or_crossed_book_quote_was_a_bid(world):
+    """M06b: a bid of 12.00 with no ask, and a crossed 13.00/12.00, would be the hold's best."""
+    prints, cov, _skipped, unplaced = rep.load_book_prints(
+        world["book"], [OCC_A, OCC_B], dt.date(2026, 11, 9), dt.date(2026, 11, 11))
+    webull = cov["option_book:webull_chain"]
+    assert [p.bid for p in prints["option_book:webull_chain"][OCC_A]] == [7.00, 8.50, 9.60]
+    assert webull.prints == 3 and webull.outside_session == 2
+    assert webull.not_fresh == 4          # unknown age, 45 s old, one-sided, crossed
+    assert unplaced == 1                  # the row with no stated age
+    text = _generate(world)
+    assert _row(text, "## 3. While held", "1 ", "option_book:webull_chain")[3] == "8.50/8.90"
+
+
+def test_the_stamp_was_not_checked_on_a_quote_that_carries_an_age(world):
+    """M05: an age on an unstamped or future-stamped quote is a record the recorder never writes;
+    the stamp must still refuse it (the 9.97 and 9.98 would be the hold's best)."""
+    text = _generate(world)
+    assert _row(text, "## 3. While held", "1 ", "held_watch")[3] == "8.20/8.60"
+
+
+def test_the_home_trading_bot_folder_was_protected_only_by_the_data_folder_default(
+        world, tmp_path, monkeypatch):
+    """M02d: with TBOT_DATA_DIR pointing elsewhere the data-folder default no longer names
+    ``~/.trading-bot``; only the explicit entry of ``main()`` does."""
+    home = tmp_path / "home"
+    (home / ".trading-bot").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("TBOT_DATA_DIR", str(tmp_path / "elsewhere"))
+    target = home / ".trading-bot" / "reports" / "r.md"
+    code = rep.main(["--db", str(world["db"]), "--out", str(target),
+                     "--watch-dir", str(world["watch"]), "--book-dir", str(world["book"]),
+                     "--data-dir", str(world["data"])])
+    assert code == 2
+    assert not target.parent.exists()
+
+
+def test_a_weekday_only_session_list_counted_thanksgiving():
+    """M10b: 26 Nov 2026 is a Thursday and the exchange is closed; a session list built from
+    weekdays would hold it, and would ask the calendar for a session that does not exist."""
+    lot = _lot(opened_at=et("2026-11-25", "09:40:00"), closed_at=et("2026-11-25", "10:30:00"))
+    _held, after = rep.windows_for(lot)
+    assert after.sessions == (dt.date(2026, 11, 25), dt.date(2026, 11, 27), dt.date(2026, 11, 30))
+    overnight = _lot(opened_at=et("2026-11-25", "10:00:00"), closed_at=et("2026-11-27", "10:00:00"))
+    held, _after = rep.windows_for(overnight)
+    assert held.sessions == (dt.date(2026, 11, 25), dt.date(2026, 11, 27))
+    prints = [_pr("2026-11-25", "11:00:00", 10.5, 10.6), _pr("2026-11-27", "09:45:00", 11.5, 11.6)]
+    cov = rep.Coverage(label="held_watch", last_at=et("2026-11-30", "16:00:00"))
+    text = rep.build_report([overnight], {OCC_A: prints}, cov, {}, {}, now=NOW)
+    assert "a print in each of 2 session(s)" in text
+    assert "2026-11-26" not in text
+
+
+def test_the_put_intrinsic_was_the_call_formula():
+    """M17: a put is worth strike minus spot, never below zero."""
+    assert rep.intrinsic("P", 350.0, 340.0) == 10.0
+    assert rep.intrinsic("P", 350.0, 360.0) == 0.0
+    assert rep.intrinsic("C", 380.0, 386.0) == 6.0
+    assert rep.intrinsic("C", 380.0, 379.0) == 0.0
+    assert rep.intrinsic("P", 350.0, None) is None
+    put = _lot(occ=OCC_B, right="P", strike=350.0)
+    prints = [_pr("2026-11-09", "10:00:00", 12.0, 12.2, spot=340.0),
+              _pr("2026-11-09", "10:30:00", 7.0, 7.2, spot=360.0)]
+    cov = rep.Coverage(label="held_watch", last_at=et("2026-11-09", "10:30:00"))
+    text = rep.build_report([put], {OCC_B: prints}, cov, {}, {}, now=NOW)
+    assert _row(text, "## 3. While held", "7 ", "held_watch")[9] == "10.00 / 0.00"
+
+
+def test_a_missing_ask_was_printed_as_zero(tmp_path):
+    """M18: a quote with a bid and no ask reads "8.50/no ask", never "8.50/0.00"."""
+    watch = tmp_path / "w"
+    _write_watch(watch, "2026-11-09", [_tick("2026-11-09T09:50:00-05:00", [_c(OCC_A, 8.5, None)])])
+    prints, cov = rep.load_watch_prints(watch, [dt.date(2026, 11, 9)], [OCC_A])
+    assert prints[OCC_A][0].bid == 8.5 and prints[OCC_A][0].ask is None
+    text = rep.build_report([_lot()], prints, cov, {}, {}, now=NOW)
+    cells = _row(text, "## 3. While held", "7 ", "held_watch")
+    assert cells[3] == "8.50/no ask" and cells[6] == "8.50/no ask"
+
+
+def test_the_utc_date_was_used_as_the_entry_date():
+    """M09b: 20:30 ET on 5 Nov is 01:30 UTC on 6 Nov. An after-hours entry is the only one whose
+    UTC date differs (14:30 to 21:00 UTC in a session is one Eastern date), so the entry-day count,
+    which the floor reads, must use the Eastern date."""
+    late = _lot(postmortem_id=1, opened_at=et("2026-11-05", "20:30:00"),
+                closed_at=et("2026-11-05", "21:00:00"))
+    morning = _lot(postmortem_id=2, opened_at=et("2026-11-06", "09:30:00"),
+                   closed_at=et("2026-11-06", "10:00:00"))
+    assert late.entry_day == dt.date(2026, 11, 5) and morning.entry_day == dt.date(2026, 11, 6)
+    text = rep.build_report([late, morning], {}, rep.Coverage(label="held_watch"), {}, {}, now=NOW)
+    assert "n = 2 lots on 2 entry days" in text
+
+
+def test_the_hold_ran_past_the_contracts_expiry():
+    """M11b: a lot settled at expiry and recorded on the next trading day has a close after the
+    contract's last moment; the hold ends at the expiry, and a print after it is not a bid."""
+    lot = _lot(occ="TSLA261120C00380000", expiry=dt.date(2026, 11, 20),
+               opened_at=et("2026-11-18", "09:40:00"), closed_at=et("2026-11-23", "09:35:00"),
+               status="partial")
+    held, _after = rep.windows_for(lot)
+    assert held.end == et("2026-11-20", "16:00:00") and held.capped_by_expiry is True
+    assert held.sessions[-1] == dt.date(2026, 11, 20)
+    prints = [_pr("2026-11-19", "11:00:00", 6.0), _pr("2026-11-23", "09:32:00", 5.0)]
+    n, best, worst = rep.extremes(prints, held.start, held.end)
+    assert n == 1 and best.bid == 6.0 and worst.bid == 6.0
+
+
+# ----------------------------------------------------------------------------- the wording
+def test_the_upper_middle_element_was_called_the_middle():
+    """With n = 4 the upper-middle element is the 3rd; the median is the mean of the 2nd and 3rd."""
+    assert rep.median([1.0, 2.0, 3.0, 4.0]) == 2.5
+    assert rep.median([5.0, 1.0, 3.0]) == 3.0
+    with pytest.raises(ValueError):
+        rep.median([])
+    lots = [_lot(postmortem_id=i, occ=f"TSLA261204C00{380 + i}000", strike=380.0 + i,
+                 opened_at=et(f"2026-11-{9 + i:02d}", "09:35:00"),
+                 closed_at=et(f"2026-11-{9 + i:02d}", "11:00:00"), paid=10.0, sold=10.5)
+            for i in range(1, 5)]
+    watch = {lot.occ: [_pr(f"2026-11-{9 + lot.postmortem_id:02d}", "10:00:00", 10.0 + k)]
+             for lot, k in zip(lots, (1.0, 2.0, 3.0, 5.0), strict=True)}
+    cov = rep.Coverage(label="held_watch", last_at=et("2026-11-13", "16:00:00"))
+    text = rep.build_report(lots, watch, cov, {}, {}, now=NOW)
+    assert "lowest +10.0%, median +25.0%, highest +50.0% (n = 4 lots)" in text
+    assert "middle" not in text.lower()
+
+
+def test_a_maximum_was_set_beside_one_price_without_saying_so(world):
+    text = _generate(world)
+    line = next(ln for ln in text.splitlines() if "highest recorded bid after the sale" in ln)
+    assert "above the sale price on" in line
+    assert "MAXIMUM" in line and "biased upward by construction" in line
+    after = text.split("## 4. After the exit", 1)[1].split("### 4a.", 1)[0]
+    assert "biased upward by construction" in after
+
+
+def test_a_sale_above_every_recorded_bid_was_left_unexplained():
+    """Lot 77 of the live record: sold 13.00 while the best recorded bids were 9.80 (watch) and
+    12.40 (book), and the watch has no file for the 11 Nov morning."""
+    lot = _lot(postmortem_id=77, occ="TSLA261127C00390000", strike=390.0,
+               expiry=dt.date(2026, 11, 27),
+               opened_at=et("2026-11-10", "10:22:58"), closed_at=et("2026-11-11", "09:30:39"),
+               paid=9.05, sold=13.00, status="partial")
+    watch = {lot.occ: [_pr("2026-11-10", "15:52:53", 9.80, 10.00)]}
+    book_prints = {"option_book:webull_chain": {lot.occ: [
+        _pr("2026-11-11", "09:30:21", 12.40, 13.60, source="option_book:webull_chain"),
+        _pr("2026-11-10", "10:48:53", 8.05, 8.45, source="option_book:webull_chain")]}}
+    wcov = rep.Coverage(label="held_watch", last_at=et("2026-11-10", "16:00:00"),
+                        days_without_file=[dt.date(2026, 11, 11)])
+    bcov = {"option_book:webull_chain": rep.Coverage(
+        label="option_book:webull_chain", last_at=et("2026-11-11", "10:00:00"))}
+    text = rep.build_report([lot], watch, wcov, book_prints, bcov, now=NOW)
+    note = next(ln for ln in text.splitlines() if ln.startswith("* **Lot 77"))
+    assert "sold at 13.00, above the best recorded bid of every source while held" in note
+    assert "held_watch 9.80" in note and "option_book:webull_chain 12.40" in note
+    assert "held_watch: no recorded bid on: 2026-11-11" in note
+    assert "record is incomplete for this hold" in note
+
+
+def test_a_lot_with_no_bid_at_all_was_left_without_a_note(world):
+    text = _generate(world)
+    assert "no recorded bid in any source while held; the sale (4.00)" in text
+    assert "sold at 8.05, above" not in text       # lot A's best (8.20) is above its sale
