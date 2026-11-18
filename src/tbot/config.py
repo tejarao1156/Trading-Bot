@@ -59,6 +59,8 @@ __all__ = [
     "LONG_TERM_PINNED",
     "LONG_TERM_RANGES",
     "LONG_TERM_ROLLBACK",
+    "LONG_TERM_SAME_DAY_PINNED",
+    "LONG_TERM_SAME_DAY_ROLLBACK",
     "MACD_RSI_PINNED",
     "MACD_RSI_RANGES",
     "MACD_RSI_ROLLBACK",
@@ -1790,6 +1792,23 @@ DEFAULTS: dict[str, Any] = {
     # flattens, WITHOUT the same-day-close exemption R17-SAME-DAY gives other proposers: a
     # multi-week hold cannot promise to be flat the same day a risk is identified. Bounds 1-10.
     "long_term_event_flatten_lead_days": 3,
+    # LONG-TERM-SAME-DAY (18 Nov 2026, paper account only; plan docs/PLAN-2026-11-18-EVENING-BUILD.md
+    # section 6.4, brief docs/audit/research/long-term-same-day-and-rules-2026-11-18.md). True: a
+    # `long_term` lot is sold the day it is bought -- `long_term_exits.decide`'s last rung
+    # (`LongTermExitReason.SESSION_END`) sells it inside the session-end flatten window (20 minutes
+    # before the close, 30 before a release, from the exchange calendar), and a lot that opened on
+    # an EARLIER Eastern day is sold at the first fresh printed bid. The target and the -20% stop
+    # keep their own labels (the rung is last). No new `long_term` entry is opened in the last 10
+    # minutes before the flatten (`LONG_TERM_LAST_ENTRY_BUFFER_MIN`). False is the old rule: a lot
+    # is carried overnight, to its target, its stop, the 45-day ceiling or the event flatten.
+    # **Not a measured edge**: this is the operator's risk rule; the replay on 20 days has no stable
+    # sign (brief section 2). **Paper only, and enforced**: `LONG_TERM_SAME_DAY_PINNED` holds a
+    # prod profile (or any real-money venue's credentials) at True -- the safer value, because the
+    # rule only adds a sale and removes overnight gap risk (moot while `long_term_enabled` is
+    # pinned off there). Rollback is one row to SET, not clear: `long_term_same_day_only` false
+    # (`LONG_TERM_SAME_DAY_ROLLBACK`; `standing_rollback_rows` keeps it), then a restart. The key
+    # is NEW: no stale settings row can outrank it.
+    "long_term_same_day_only": True,
     # --- TIER-PROMOTION (5 Nov 2026) --- docs/audit/research/dashboard-and-shadow-learning-
     # redesign-2026-11-05.md section 6. The operator: "right now one thing is working good
     # [long_term], so you'll be having that in the ... paper money, apart from it, everything
@@ -3101,6 +3120,30 @@ names them so :mod:`tbot.storage.config_sync` leaves them. The one row that stop
 ``long_term_enabled`` false, then a restart.
 """
 
+LONG_TERM_SAME_DAY_PINNED: dict[str, Any] = {"long_term_same_day_only": True}
+"""Keys a PROD profile runs at exactly this value, whatever any source says
+(LONG-TERM-SAME-DAY, 18 Nov 2026).
+
+Unlike :data:`LONG_TERM_PINNED`, which holds a switch OFF, this one holds the rule ON: the
+same-day sale only adds a sale and removes overnight gap risk, so ``True`` is the safer value for
+any real money. It is moot today (``long_term_enabled`` is already pinned OFF on prod); it is
+defence in depth, so that enabling the strategy on a real-money venue later cannot carry a lot
+overnight through a settings row or a ``TBOT_*`` line. A separate dict from :data:`PROD_PINNED` for
+the reason :data:`LONG_TERM_PINNED` is. :func:`enforce_profile` applies it after the environment
+AND after the settings table, judged with ``is not`` so a ``0``, a string or ``None`` is replaced
+by the real boolean.
+"""
+
+LONG_TERM_SAME_DAY_ROLLBACK: dict[str, Any] = {"long_term_same_day_only": False}
+"""The one row that puts ``long_term`` back to carrying a lot overnight (LONG-TERM-SAME-DAY).
+
+A row to **keep**, not to clear: the built-in default (``True``) IS the paper decision, so
+deleting the ``False`` row re-seeds ``True`` and silently undoes the rollback. The key is NEW, so
+no old default can have seeded a stale ``False`` and a row at this value is always the operator
+going back. :func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it.
+Only a paper profile can hold it (see :data:`LONG_TERM_SAME_DAY_PINNED`). Then a restart.
+"""
+
 PROPOSER_TIER_MODES: tuple[str, ...] = ("act", "shadow")
 """What ``opening_drive_mode``, ``macd_rsi_mode``, ``signal_desk_mode`` and ``long_term_mode``
 may hold, from ANY source (TIER-PROMOTION, 5 Nov 2026). ``act`` lets the strategy's candidates
@@ -3937,6 +3980,12 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # operator's decision.
     kept |= frozenset(k for k, v in LONG_TERM_ROLLBACK.items()
                       if k in rows and rows[k] == v)
+    # LONG-TERM-SAME-DAY (18 Nov 2026): the way back is one row (`long_term_same_day_only` false),
+    # a NEW key with no stale seeded copy; a bare `--apply` would delete it and re-seed True under
+    # the operator's rollback. A bool only, judged with `is`, so a `0` is not the operator going
+    # back.
+    kept |= frozenset(k for k, v in LONG_TERM_SAME_DAY_ROLLBACK.items()
+                      if k in rows and rows[k] is v)
     # R17-SAME-DAY (19 Oct 2026): the way back is one row (`earnings_blackout_mode` full), a NEW
     # key with no stale seeded copy; a bare `--apply` would delete it and re-seed `same_day`.
     kept |= frozenset(k for k, v in R17_ROLLBACK.items()
@@ -4337,6 +4386,16 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r is the paper account's long-term strategy; using %r. The "
                     "operator's long-term rule runs on paper only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # LONG-TERM-SAME-DAY (18 Nov 2026): the same-day sale only adds a sale and removes
+        # overnight gap risk, so a prod profile (or any real-money venue's credentials) holds it
+        # ON at every door. Judged with `is not`: a `0`, a string or `None` is replaced by the
+        # real boolean.
+        for key, pinned in LONG_TERM_SAME_DAY_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r would carry a long-term lot overnight; using %r. Only a paper "
+                    "profile may carry a long-term lot overnight", key, cfg[key], pinned)
                 cfg[key] = pinned
         # HELD-WATCH-ACT (17 Nov 2026): the in-cycle held-contract read makes a held lot sellable
         # on a price the chain scan did not produce. It is the paper account's own decision and

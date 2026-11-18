@@ -19,11 +19,15 @@ from tbot.shadow_learning.rules import schema as sc
 from tbot.shadow_learning.rules.research import gates, loop_db, stage_engine
 from tests._rule_loop_support import frozen_for_tests, real_dead_families
 
+SAME_DAY = {"long_term_same_day_only": True}
+"""The paper default. The loop's own tests freeze the rollback row (``tests/_rule_loop_support``); the live
+seeds are held against this one."""
+
 SEED_DIR = pathlib.Path(__file__).resolve().parents[1] / "rules" / "seed"
 NOTES = SEED_DIR / "NOTES.md"
 SEEDS = {p.stem: json.loads(p.read_text()) for p in sorted(SEED_DIR.glob("*.json"))}
 JUDGED = {name: raw for name, raw in SEEDS.items() if raw["status_wanted"] != "control"}
-CANDIDATES = ("long_term@flat1540", "long_term@one_a_day", "long_term@trendhold")
+CANDIDATES = ("long_term@one_a_day", "long_term@trendhold")
 DESK_TRENDHOLD = ("signal_desk_momentum@trendhold", "signal_desk_mean_reversion@trendhold",
                   "signal_desk_macd_cross@trendhold")
 
@@ -80,7 +84,7 @@ def test_a_candidate_copy_of_a_live_rule_did_not_say_it_enters_s4_directly(name)
     assert "correlated" in reason
 
 
-def test_a_seed_other_than_candidates_1_to_3_claimed_to_skip_s1_to_s3():
+def test_a_seed_other_than_candidates_2_and_3_claimed_to_skip_s1_to_s3():
     for name, raw in SEEDS.items():
         if name not in CANDIDATES and raw["status_wanted"] != "control":
             assert "enters S4 directly" not in raw["stated_reason"], name
@@ -90,7 +94,7 @@ def test_a_seed_other_than_candidates_1_to_3_claimed_to_skip_s1_to_s3():
 def test_the_stage_row_a_candidate_seed_gets_said_something_else_than_the_seed_does(name, tmp_path):
     """The stage row the nightly's gates write for a registered candidate, read back from the loop
     database, says it entered S4 without S1-S3: the same thing the seed's own reason says."""
-    frozen = frozen_for_tests(tmp_path)
+    frozen = frozen_for_tests(tmp_path, SAME_DAY)
     rule = sc.validate_rule(SEEDS[name], frozen=frozen, dead_families=real_dead_families())
     assert isinstance(rule, sc.Rule), getattr(rule, "reason", "")
     registered_at = dt.datetime(2026, 11, 30, 22, 0, tzinfo=dt.UTC)
@@ -120,7 +124,7 @@ def test_the_stage_row_a_candidate_seed_gets_said_something_else_than_the_seed_d
 def test_the_operators_own_rule_and_the_open_candidates_were_seeded():
     names = set(SEEDS)
     assert not any(name.startswith("operator") for name in names)
-    assert len([n for n in names if SEEDS[n]["status_wanted"] == "candidate"]) == 3
+    assert len([n for n in names if SEEDS[n]["status_wanted"] == "candidate"]) == 2
     assert all(SEEDS[n]["origin"] == "claude" and SEEDS[n]["operator_words"] is None
                for n in names)
 
@@ -143,7 +147,7 @@ def test_a_desk_trendhold_seed_tested_something_other_than_the_exit(name):
 
 @pytest.mark.parametrize("name", DESK_TRENDHOLD)
 def test_a_desk_trendhold_seed_was_not_replayable(name, tmp_path):
-    result = sc.validate_rule(SEEDS[name], frozen=frozen_for_tests(tmp_path),
+    result = sc.validate_rule(SEEDS[name], frozen=frozen_for_tests(tmp_path, SAME_DAY),
                               dead_families=real_dead_families())
     assert isinstance(result, sc.Rule), getattr(result, "reason", "")
     assert isinstance(interpret.plan_for(result), interpret.Plan)
@@ -186,7 +190,7 @@ def test_the_note_did_not_say_why_candidates_4_to_7_are_not_seeded():
     assert "## Not seeded, on purpose" in note
     assert "Candidate 4, the operator's own rule" in note
     assert "Candidates 5-7" in note and "S3 fills them" in note
-    assert "Candidates 1, 2 and 3 are copies of a live rule. They enter S4" in note
+    assert "Candidates 2 and 3 are copies of a live rule. They enter S4" in note
 
 
 def test_the_note_claimed_a_finding():

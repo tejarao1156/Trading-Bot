@@ -8,15 +8,15 @@ changes the live bot.
 
 | Group | Files | Status | What it tests |
 |---|---|---|---|
-| Controls (9) | `long_term@base`, `opening_drive@base`, `macd_rsi@base`, six `signal_desk_*@base` | control | The live strategies, as labelled in T1.5. Not counted as rules. They have no `stated_reason` and no kill rule: nothing is judged on them |
-| Candidate 1 | `long_term@flat1540` | candidate | The live rule, closed by 15:40. A hold-structure test, not a direction claim. No `paper_setting` (it needs new paper code, T5.4) |
+| Controls (9) | `long_term@base`, `opening_drive@base`, `macd_rsi@base`, six `signal_desk_*@base` | control | The live strategies, as labelled in T1.5. Not counted as rules. They have no `stated_reason` and no kill rule: nothing is judged on them. `long_term@base` is the same-day rule since 18 Nov 2026 (`exit.overnight` false, flat by 15:40), because it follows `long_term_same_day_only` |
+| Candidate 1 | none | released | It was long_term@flat1540, a hold-structure test of the live entries closed by 15:40. After LONG-TERM-SAME-DAY (18 Nov 2026) paper runs that rule, so the file equalled the base. It was deleted, and the slot is open |
 | Candidate 2 | `long_term@one_a_day` | candidate | One entry a day. Better in 4 of 4 replay sets (n=47). `paper_setting`: `long_term_max_fires_per_day` = 1 |
-| Candidate 3 | `long_term@trendhold` | candidate | `on_target: hold_while(trend5_with_position == true)`: the operator's stated exit rule |
-| Observed (5) | `opening_drive@trendhold`, `macd_rsi@trendhold`, `signal_desk_momentum@trendhold`, `signal_desk_mean_reversion@trendhold`, `signal_desk_macd_cross@trendhold` | observed | The intelligent exit on each shadow strategy: the operator's stated exit rule. The format names one signal per base, so the signal desk is three files |
+| Candidate 3 | `long_term@trendhold` | candidate | `on_target: hold_while(trend5_with_position == true)`: the operator's stated exit rule. Since 18 Nov 2026 the base is same-day and this file is still `exit.overnight` true, so against the base it differs in the hold as well as in the exit rung. It was not changed: it is the operator's question as filed |
+| Observed (6) | `opening_drive@trendhold`, `macd_rsi@trendhold`, `signal_desk_momentum@trendhold`, `signal_desk_mean_reversion@trendhold`, `signal_desk_macd_cross@trendhold`, `long_term@overnight` | observed | Five test the intelligent exit on each shadow strategy: the operator's stated exit rule. The format names one signal per base, so the signal desk is three files. `long_term@overnight` is the rule paper ran until 18 Nov 2026: a lot carried overnight to its target, its stop or the 45-day ceiling (`exit.overnight` true). It keeps the operator's overnight question testable. It has no `paper_setting`, and it is not a control: it is not the live rule |
 
-## Candidates 1-3 enter S4 directly
+## Candidates 2 and 3 enter S4 directly
 
-Candidates 1, 2 and 3 are copies of a live rule. They enter S4 (the forward test) without S1-S3.
+Candidates 2 and 3 are copies of a live rule. They enter S4 (the forward test) without S1-S3.
 Reason: S1 (tape screen) needs the cost surface (T2.5), and S2 (history) needs bought data (T2.4);
 neither exists, and a copy of a live rule has no new entry idea to screen. Each file says so in its
 `stated_reason`, and so does the stage row the nightly writes. They share one entry stream, so

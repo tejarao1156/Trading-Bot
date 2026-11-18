@@ -19,11 +19,27 @@ which prices a bid, and the ``ExitDecision``/``ExitReason`` TYPES every exit alr
 never the decision function itself -- so a defect here cannot reach ``should_exit`` and a change
 to ``should_exit`` cannot reach here.
 
-**No SESSION_END, ever, for a long-term lot.** This is the deliberate, stated departure from
-every other strategy in this bot, and the entire reason this is a separate module. A degraded or
-stale quote (no fresh printed bid) means "no sale this cycle", exactly the universal behaviour
-``fresh_printed_bid`` already gives every other strategy -- no new degraded-mode logic was
-invented here.
+**A long-term lot's SESSION_END is its own, and it is last (LONG-TERM-SAME-DAY, 18 Nov 2026).**
+Until 18 Nov 2026 this module had no session-end rung at all: a lot was carried overnight, to its
+target, its stop, the event flatten or the max-hold ceiling. The operator's risk rule since is that
+a ``long_term`` lot is sold the day it is bought (``long_term_same_day_only``, paper default True;
+plan ``docs/PLAN-2026-11-18-EVENING-BUILD.md`` section 6.4). It is built HERE, as this strategy's
+own :attr:`LongTermExitReason.SESSION_END`, and never by sending the lot back through
+``should_exit``: its step 4 flattens every OTHER strategy's lot unconditionally and must stay a
+function of its own arguments (``tests/test_long_term_exit_isolation.py``). The rung is the LAST one,
+after the target and the stop, so a lot at its target or its stop keeps its own label and, for the
+target, the 15-minute re-buy cool-off; SESSION_END is in neither cool-off set. It is due when the
+lot opened on an EARLIER Eastern day, or when ``now`` is inside the flatten window
+(``close_before_end_min`` minutes before the close, read from the exchange calendar, never a
+literal 16:00). A due lot with no fresh printed bid HOLDS and says so in its detail; a stale or
+modelled price is never a fill. A fault in the rung's own reading (a calendar that cannot answer)
+is logged and holds, and can never skip the target or the stop, which are decided first.
+``close_before_end_min=None`` means "no window": only the earlier-day half can fire, which is what
+every caller that does not know the window (the parameter-candidate test, the replays) gets.
+
+A degraded or stale quote (no fresh printed bid) means "no sale this cycle", exactly the universal
+behaviour ``fresh_printed_bid`` already gives every other strategy -- no new degraded-mode logic
+was invented here.
 
 **Precedence, cheapest and most decisive first:**
 
@@ -41,7 +57,13 @@ invented here.
 4. take-profit: a fresh, PRINTED bid (:func:`tbot.risk.exits.fresh_printed_bid`) at or above
    ``take_profit_fraction`` of the price paid -> sell.
 5. stop: the same fresh, printed bid at or below ``stop_fraction`` below the price paid -> sell.
-6. hold.
+6. same-day sale (only while ``long_term_same_day_only`` is on): the lot opened on an earlier
+   Eastern day, or ``now`` is inside the flatten window -> sell at the fresh printed bid.
+7. hold.
+
+The entry side of the same rule (no new ``long_term`` entry in the last
+:data:`LONG_TERM_LAST_ENTRY_BUFFER_MIN` minutes before the flatten) is
+:func:`too_late_for_a_long_term_entry`, called by the engine's candidate loop.
 
 **PAPER EXPERIMENT, NOT A MEASURED EDGE.** ``docs/audit/research/long-term-strategy.md`` Part A:
 every real (non-oracle) variant of this rule lost money on 21 real sessions, below the
@@ -53,21 +75,39 @@ max-hold ceiling are the builder's own addition, not the operator's literal inst
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import math
 from enum import StrEnum
 
-from tbot.market_calendar import ET
-from tbot.risk.exits import ExitDecision, ExitReason, ExitRules, fresh_printed_bid
+from tbot.market_calendar import ET, session_for
+from tbot.risk.exits import (
+    LONG_TERM_SESSION_END,
+    ExitDecision,
+    ExitReason,
+    ExitRules,
+    fresh_printed_bid,
+)
 
-__all__ = ["COOLOFF_AFTER_PROFIT", "COOLOFF_NEEDS_A_GAIN", "LongTermExitReason", "decide"]
+log = logging.getLogger(__name__)
+
+__all__ = ["COOLOFF_AFTER_PROFIT", "COOLOFF_NEEDS_A_GAIN", "LONG_TERM_LAST_ENTRY_BUFFER_MIN",
+           "LongTermExitReason", "decide", "too_late_for_a_long_term_entry"]
+
+LONG_TERM_LAST_ENTRY_BUFFER_MIN = 10
+"""Minutes added to the flatten window for a NEW ``long_term`` entry (LONG-TERM-SAME-DAY).
+
+Without it a lot bought at 15:35 is sold minutes later for a round trip of spread. The engine's own
+gate (:func:`tbot.risk.exits.too_late_to_open`) refuses every proposer from the flatten window plus
+one cycle; this one refuses ``long_term`` ten minutes earlier still, and only while the same-day
+rule is on. A module constant, not a settings key: it is a margin, not a tuning dial."""
 
 
 class LongTermExitReason(StrEnum):
-    """This strategy's OWN four reasons, deliberately NOT members of the shared
+    """This strategy's OWN five reasons, deliberately NOT members of the shared
     ``tbot.risk.exits.ExitReason`` -- adding them there broke
     ``tests/test_exits.py::test_every_exit_reason_can_actually_fire``, which asserts that every
     member of ``ExitReason`` has a worked example reachable through ``should_exit`` (``set(cases)
-    == set(ExitReason)``): these four can NEVER fire through ``should_exit``, by design, so they
+    == set(ExitReason)``): these five can NEVER fire through ``should_exit``, by design, so they
     must never be members of its enum. ``ExitDecision.reason`` is typed ``ExitReason`` but is not
     runtime-checked, so an :class:`ExitDecision` carrying one of these prints, compares (``is``,
     safely ``False`` against every ``ExitReason`` member) and serialises exactly like one that
@@ -83,6 +123,9 @@ class LongTermExitReason(StrEnum):
     STOP = "long_term_stop"
     MAX_HOLD = "long_term_max_hold"
     EVENT_FLATTEN = "long_term_event_flatten"
+    SESSION_END = LONG_TERM_SESSION_END
+    """The same-day sale (LONG-TERM-SAME-DAY). Its value is declared in ``tbot.risk.exits`` so that
+    ``MUST_FILL_REASONS`` can name it without importing this module."""
 
 
 COOLOFF_AFTER_PROFIT: frozenset[LongTermExitReason] = frozenset({LongTermExitReason.TARGET})
@@ -96,8 +139,10 @@ together at the two places a sale is remembered for the re-buy cool-off.
 
 Only ``TARGET``: a stop is a thesis the market falsified (the LOSS cooling-off holds it, for its
 own, longer window, the same shape every other strategy's stop already has) and ``MAX_HOLD``/
-``EVENT_FLATTEN`` are neither a profit nor a loss by construction -- they fire on the calendar,
-not on the price, so filing either as a "profit sale" would be a claim this reason never makes.
+``EVENT_FLATTEN``/``SESSION_END`` are neither a profit nor a loss by construction -- they fire on
+the calendar, not on the price, so filing any of them as a "profit sale" would be a claim this
+reason never makes (``SESSION_END`` is also last in ``decide``, so a lot at its target keeps the
+``TARGET`` label and this cool-off).
 """
 
 COOLOFF_NEEDS_A_GAIN: frozenset[LongTermExitReason] = frozenset({LongTermExitReason.TARGET})
@@ -118,10 +163,72 @@ def _require_aware(ts: dt.datetime | None, name: str) -> None:
         raise ValueError(f"{name} must be timezone-aware")
 
 
+def _same_day_due(prof: object, now: dt.datetime, opened_at: dt.datetime | None,
+                  close_before_end_min: float | None) -> str | None:
+    """Why a same-day sale is due for this lot now, or ``None`` when it is not.
+
+    Due when the profile says same-day and either the lot opened on an EARLIER Eastern date than
+    ``now``'s (the market's date is Eastern, never UTC: a lot bought at 20:05 UTC on 18 Nov is
+    the Eastern 15:05 of 18 Nov, not the 19th), or ``now`` is inside the flatten window:
+    ``close_before_end_min`` minutes or fewer before the exchange calendar's close for today, and
+    not yet past it. ``opened_at=None`` is due only inside the window (an unknown fill time is not
+    an old one); ``close_before_end_min=None`` is "no window". May raise (the calendar); the caller
+    answers a raise with a HOLD, never by letting it out."""
+    if not getattr(prof, "same_day_only", False):
+        return None
+    today = now.astimezone(ET).date()
+    if opened_at is not None:
+        entry_day = opened_at.astimezone(ET).date()
+        if entry_day < today:
+            return (f"the lot opened on {entry_day.isoformat()}, an earlier Eastern day than "
+                    f"{today.isoformat()}")
+    if close_before_end_min is not None:
+        session = session_for(today)
+        if session is not None:
+            minutes_to_close = (session.close - now).total_seconds() / 60.0
+            if 0.0 <= minutes_to_close <= close_before_end_min:
+                return (f"{minutes_to_close:.0f} minute(s) to the close, inside the "
+                        f"{close_before_end_min:g}-minute flatten window")
+    return None
+
+
+def too_late_for_a_long_term_entry(now: dt.datetime, rules: ExitRules | None,
+                                   config: object) -> bool:
+    """Is a NEW ``long_term`` entry refused at ``now`` because its same-day sale is too close?
+
+    The entry side of LONG-TERM-SAME-DAY: only while ``long_term_same_day_only`` is True, the
+    flatten window is widened by :data:`LONG_TERM_LAST_ENTRY_BUFFER_MIN` and one cycle is added, as
+    the engine's own :func:`tbot.risk.exits.too_late_to_open` adds it. With 60-second
+    cycles and the normal 20-minute flatten that refuses from 15:29:00 (the flatten is 15:40, the
+    buffer 10 minutes, the cycle one more); the 30-minute pre-release flatten, which ``rules``
+    already carries, refuses from 15:19:00. ``rules`` is the engine's own release-aware
+    ``_rules_at(now)``, so the half-day and pre-release timing is the other strategies' timing and
+    not a copy. Outside a session there is nothing to be late for (``False``, as
+    ``too_late_to_open`` answers). Raises ``ValueError`` on a naive ``now``."""
+    from tbot.paper_trading.compute.long_term import same_day_only_from_config
+
+    if not same_day_only_from_config(config):
+        return False
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("timestamps must be timezone-aware")
+    session = session_for(now.astimezone(ET).date())
+    if session is None:
+        return False
+    base = rules if rules is not None else ExitRules()
+    # The same arithmetic as `too_late_to_open` (the flatten window plus one cycle), done in whole
+    # seconds: its `hours * 60` leaves 31.000000000000004 for a 31-minute lead, so a window ending
+    # exactly on a cycle's second would refuse one cycle late (`test_a_long_term_entry_was_opened_
+    # inside_the_flatten_window`). Minutes before the close times 60 is exact for these inputs.
+    limit_s = ((base.close_before_end_min + LONG_TERM_LAST_ENTRY_BUFFER_MIN) * 60.0
+               + base.cycle_seconds)
+    return 0.0 <= (session.close - now).total_seconds() <= limit_s
+
+
 def decide(*, now: dt.datetime, entry_price: float, mark: float | None, sellable: float | None,
           opened_at: dt.datetime | None, expiry: dt.date | None, config: object,
           next_event_date: dt.date | None, printed_bid: float | None = None,
-          quote_age_s: float | None = None, profile: object = None) -> ExitDecision:
+          quote_age_s: float | None = None, profile: object = None,
+          close_before_end_min: float | None = None) -> ExitDecision:
     """The long-term strategy's exit verdict for one held lot, this cycle.
 
     ``config`` is the live configuration (a :class:`tbot.paper_trading.compute.long_term.LongTermProfile` is
@@ -129,7 +236,10 @@ def decide(*, now: dt.datetime, entry_price: float, mark: float | None, sellable
     ``printed_bid``/``quote_age_s`` are the SAME values ``Engine._run_exits`` already computes
     for ``should_exit`` (the printed bid off this cycle's quote, and its age); passing them here
     too is what lets this module reuse ``fresh_printed_bid`` safely rather than selling off a
-    modelled or stale price. Never raises outward for a bad ``config`` value (the profile reader
+    modelled or stale price. ``close_before_end_min`` is the flatten window in minutes before the
+    close (the engine passes its release-aware ``_rules_at(now).close_before_end_min``); ``None``,
+    the default, means "no window", so a caller that does not know it gets the earlier-day half of
+    the same-day rule only. Never raises outward for a bad ``config`` value (the profile reader
     falls back to the shipped default and logs once); DOES raise ``ValueError`` on a naive
     timestamp, exactly as ``should_exit`` does -- a naive clock is an error, not a default to
     UTC (CLAUDE.md section 1).
@@ -189,22 +299,50 @@ def decide(*, now: dt.datetime, entry_price: float, mark: float | None, sellable
 
     # 5/6. Take-profit, then stop -- both read off the SAME fresh, printed bid (never the mark
     # alone, and never a stale or modelled price): CLAUDE.md section 4, "the tier sells only off
-    # a fresh, printed bid".
+    # a fresh, printed bid". Both are decided BEFORE the same-day rung below is even read, so a
+    # fault in that rung cannot skip them (`test_a_fault_in_the_new_rung_skipped_the_stop`).
     bid = fresh_printed_bid(sellable, printed_bid, quote_age_s, _STALE_QUOTE)
+    if bid is not None:
+        gain_fraction = (bid - entry_price) / entry_price
+        if gain_fraction >= prof.take_profit_fraction:
+            return ExitDecision(
+                LongTermExitReason.TARGET,
+                f"fresh printed bid ${bid:.2f} is {gain_fraction:+.1%} of the ${entry_price:.2f} "
+                f"paid, at or above the {prof.take_profit_fraction:.0%} target")
+        if gain_fraction <= -prof.stop_fraction:
+            return ExitDecision(
+                LongTermExitReason.STOP,
+                f"fresh printed bid ${bid:.2f} is {gain_fraction:+.1%} of the ${entry_price:.2f} "
+                f"paid, at or below the -{prof.stop_fraction:.0%} stop", urgency="immediate")
+
+    # 7. Same-day sale (LONG-TERM-SAME-DAY): the LAST rung. A reading that raises is a HOLD that
+    # says so, never an exception out of this function: the engine's per-position `try` would
+    # otherwise skip this lot's whole exit check for the cycle.
+    due: str | None = None
+    unreadable = ""
+    try:
+        due = _same_day_due(prof, now, opened_at, close_before_end_min)
+    except Exception as exc:
+        log.exception("long_term same-day rule could not be read; the lot is held this cycle "
+                      "(the target and the stop were already decided)")
+        unreadable = (f"; the same-day rule could not be read ({type(exc).__name__}: {exc}), so "
+                      f"it did not sell this cycle")
+    if due is not None:
+        if bid is None:
+            return ExitDecision(
+                ExitReason.HOLD,
+                f"same-day sale due ({due}), no fresh printed bid to sell against this cycle; "
+                f"held, and asked again every cycle")
+        return ExitDecision(
+            LongTermExitReason.SESSION_END,
+            f"same-day sale: {due}; sold at the fresh printed bid ${bid:.2f}, "
+            f"{(bid - entry_price) / entry_price:+.1%} of the ${entry_price:.2f} paid",
+            urgency="immediate")
     if bid is None:
-        return ExitDecision(ExitReason.HOLD, "no fresh printed bid to sell against this cycle")
+        return ExitDecision(ExitReason.HOLD,
+                            "no fresh printed bid to sell against this cycle" + unreadable)
     gain_fraction = (bid - entry_price) / entry_price
-    if gain_fraction >= prof.take_profit_fraction:
-        return ExitDecision(
-            LongTermExitReason.TARGET,
-            f"fresh printed bid ${bid:.2f} is {gain_fraction:+.1%} of the ${entry_price:.2f} "
-            f"paid, at or above the {prof.take_profit_fraction:.0%} target")
-    if gain_fraction <= -prof.stop_fraction:
-        return ExitDecision(
-            LongTermExitReason.STOP,
-            f"fresh printed bid ${bid:.2f} is {gain_fraction:+.1%} of the ${entry_price:.2f} "
-            f"paid, at or below the -{prof.stop_fraction:.0%} stop", urgency="immediate")
     return ExitDecision(
         ExitReason.HOLD,
         f"fresh printed bid ${bid:.2f} is {gain_fraction:+.1%} of the ${entry_price:.2f} paid; "
-        f"inside the target/stop band")
+        f"inside the target/stop band" + unreadable)

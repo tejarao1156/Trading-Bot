@@ -40,7 +40,12 @@ EXPIRY = dt.date(2026, 11, 24)
 # (target_dte=28, stop_fraction=0.20, take_profit_fraction=0.15), exactly as the live bot does
 # when no settings row overrides a key.
 CFG: dict = {"max_spread_fraction": 0.05, "min_open_interest": 200,
-            "single_leg_delta_min": 0.08, "single_leg_delta_max": 0.65}
+            "single_leg_delta_min": 0.08, "single_leg_delta_max": 0.65,
+            # LONG-TERM-SAME-DAY (18 Nov 2026): the exit-side fixtures hold a lot for days, and a
+            # config with no `long_term_same_day_only` reads the shipped default (True), which sells
+            # such a lot at the first fresh bid whatever the stop and target keys say. These tests
+            # are about those two keys, so they pin the rollback row.
+            "long_term_same_day_only": False}
 
 
 @pytest.fixture()

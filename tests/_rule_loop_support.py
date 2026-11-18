@@ -103,7 +103,13 @@ def write_cache(tmp_path: Path, rows: dict[str, Any] | None = None) -> Path:
 
 def frozen_for_tests(tmp_path: Path, rows: dict[str, Any] | None = None,
                      env: dict[str, str] | None = None) -> fz.FrozenConfig:
-    return fz.build_frozen(env or {}, write_cache(tmp_path, rows), now=NOW)
+    """The freeze a rule is registered under. By default it carries the rollback row
+    ``long_term_same_day_only`` False, so ``long_term`` is the strategy these tests were written
+    against (a lot carried overnight); pass ``rows={"long_term_same_day_only": True}`` for the
+    paper default (see :data:`PRE_SAME_DAY_SEEDS`)."""
+    return fz.build_frozen(env or {},
+                           write_cache(tmp_path, {"long_term_same_day_only": False, **(rows or {})}),
+                           now=NOW)
 
 
 def write_trials(tmp_path: Path, n: int = 3) -> Path:
@@ -141,7 +147,21 @@ def one_a_day_setting() -> dict[str, Any]:
 
 SEED_DIR = Path(__file__).resolve().parents[1] / "rules" / "seed"
 
+PRE_SAME_DAY_SEEDS = Path(__file__).resolve().parent / "fixtures" / "rule_seeds_before_same_day"
+"""``long_term@base``, ``long_term@flat1540`` and ``long_term@one_a_day`` as they were before
+LONG-TERM-SAME-DAY (18 Nov 2026), when paper carried a lot overnight and the base said so
+(``exit.overnight`` true, 45 days). The live files in ``rules/seed`` now follow the key (the base is
+flat by 15:40, ``flat1540`` is deleted). Most of the loop's tests exercise its MACHINERY (the
+schema, the store, the replay, the gates) on a long_term strategy that carries a lot overnight and
+on one that does not; they keep doing so on these copies and on a freeze that pins
+``long_term_same_day_only`` False (:func:`frozen_for_tests`, ``make_frozen``). The live files are
+held by ``tests/test_rule_seeds.py`` and ``tests/test_long_term_same_day_learning_loop.py``."""
+
 
 def seed_rule(name: str) -> dict[str, Any]:
-    """A seed rule file as authored, e.g. ``seed_rule("long_term@base")`` (a valid control)."""
-    return json.loads((SEED_DIR / f"{name}.json").read_text())
+    """A seed rule file as authored, e.g. ``seed_rule("long_term@base")`` (a valid control).
+
+    The three files that changed with LONG-TERM-SAME-DAY are read from
+    :data:`PRE_SAME_DAY_SEEDS`; every other seed is the live file."""
+    old = PRE_SAME_DAY_SEEDS / f"{name}.json"
+    return json.loads((old if old.exists() else SEED_DIR / f"{name}.json").read_text())

@@ -2,8 +2,10 @@
 
 Each is a file the schema can express, with its stated reason. They are NOT registered by
 anyone yet: this test validates every one and registers them all into an empty store to
-prove the nine controls, three candidates and five observed rules fit together (no
-duplicate hash, no cap exceeded). The nine controls are the three strategy copies and the
+prove the nine controls, two candidates and six observed rules fit together (no
+duplicate hash, no cap exceeded). ``long_term@flat1540`` was deleted on 18 Nov 2026 (it equals the
+base once the same-day rule is the live rule) and ``long_term@overnight``, the rule paper ran
+before, was added as an observed rule. The nine controls are the three strategy copies and the
 ``signal_desk@base`` control's six streams (the desk's three bar-only signals, each as itself and
 as its ``_inverted`` mirror: the format names one signal per base, so one file a stream; G12).
 ``signal_desk@trendhold`` is three observed files for the same reason (L8a, T3.7). Not seeded: the
@@ -21,6 +23,10 @@ from tbot.shadow_learning.rules import intake, store
 from tbot.shadow_learning.rules import schema as sc
 from tests._rule_loop_support import NOW, frozen_for_tests, real_dead_families, write_trials
 
+SAME_DAY = {"long_term_same_day_only": True}
+"""The paper default. The loop's own tests freeze the rollback row (``tests/_rule_loop_support``); the live
+seeds are held against this one."""
+
 SEED_DIR = pathlib.Path(__file__).resolve().parents[1] / "rules" / "seed"
 SEEDS = sorted(SEED_DIR.glob("*.json"))
 DEAD = real_dead_families()
@@ -28,7 +34,7 @@ DEAD = real_dead_families()
 
 def test_the_seed_folder_holds_the_seventeen_files_the_schema_can_express():
     assert [p.stem for p in SEEDS] == sorted([
-        "long_term@base", "opening_drive@base", "macd_rsi@base", "long_term@flat1540",
+        "long_term@base", "opening_drive@base", "macd_rsi@base", "long_term@overnight",
         "long_term@one_a_day", "long_term@trendhold", "opening_drive@trendhold",
         "macd_rsi@trendhold", "signal_desk_momentum@trendhold",
         "signal_desk_mean_reversion@trendhold", "signal_desk_macd_cross@trendhold",
@@ -41,7 +47,7 @@ def test_the_seed_folder_holds_the_seventeen_files_the_schema_can_express():
 def test_a_seed_rule_was_refused_by_the_validator(path, tmp_path):
     raw = intake.read_rule_file(path)
     assert isinstance(raw, dict), raw
-    rule = sc.validate_rule(raw, frozen=frozen_for_tests(tmp_path), dead_families=DEAD)
+    rule = sc.validate_rule(raw, frozen=frozen_for_tests(tmp_path, SAME_DAY), dead_families=DEAD)
     assert isinstance(rule, sc.Rule), getattr(rule, "reason", "")
     assert rule.rule_id == path.stem and rule.version == 1 and rule.data["parent"] is None
     assert rule.origin == "claude" and "frozen_config" not in raw
@@ -63,21 +69,21 @@ def test_only_the_one_a_day_seed_names_a_paper_setting():
     assert all(v is None for v in named.values())
 
 
-def test_the_seed_statuses_are_nine_controls_three_candidates_five_observed():
+def test_the_seed_statuses_are_nine_controls_two_candidates_six_observed():
     from collections import Counter
     counts = Counter(json.loads(p.read_text())["status_wanted"] for p in SEEDS)
-    assert counts == {"control": 9, "candidate": 3, "observed": 5}
+    assert counts == {"control": 9, "candidate": 2, "observed": 6}
 
 
 def test_every_seed_registers_into_an_empty_store(tmp_path):
     root, trials = tmp_path / "rules", write_trials(tmp_path, 3)
-    frozen = frozen_for_tests(tmp_path)
+    frozen = frozen_for_tests(tmp_path, SAME_DAY)
     for path in SEEDS:
         done = intake.submit_file(path, root=root, frozen=frozen, dead_families=DEAD,
                                   trials_json=trials, now=NOW)
         assert isinstance(done, store.Registration), (path.stem, getattr(done, "reason", ""))
     status = store.status(root, trials_json=trials)
-    assert (status.candidates, status.observed, status.controls) == (3, 5, 9)
+    assert (status.candidates, status.observed, status.controls) == (2, 6, 9)
     assert status.trial_count.loop_trials == 8, "nine controls are not trials"
     assert status.problems == () and status.orphans == ()
     assert len(store.registered_rules(root)) == 17
@@ -90,6 +96,34 @@ def test_the_trendhold_seeds_hold_while_the_trend_holds():
         assert any(r["kind"] == "target" for r in raw["exit"]["rungs"])
 
 
-def test_the_flat_by_the_close_seed_is_flat_by_the_flatten_time():
-    raw = json.loads((SEED_DIR / "long_term@flat1540.json").read_text())
-    assert raw["exit"]["overnight"] is False and raw["exit"]["max_hold_minutes"] == 370
+def test_the_flat1540_seed_equalled_the_base_and_was_left_in_the_folder():
+    """``long_term@flat1540`` described the live rule once paper sold every lot the same day
+    (LONG-TERM-SAME-DAY, 18 Nov 2026): its blocks became the base's. A seed that equals the control
+    is a duplicate hash the store refuses, so its file is deleted, not kept."""
+    assert not (SEED_DIR / "long_term@flat1540.json").exists()
+    assert "long_term@flat1540" not in [p.stem for p in SEEDS]
+
+
+def test_the_base_is_flat_by_the_flatten_time_and_the_overnight_seed_is_not():
+    """The base follows ``long_term_same_day_only`` (true on paper): flat, 370 minutes after the
+    open. ``long_term@overnight`` is the rule paper ran before, an OBSERVED rule that carries a lot
+    overnight, so the operator's overnight question stays testable, with the same entry,
+    instrument and risk as the base."""
+    base = json.loads((SEED_DIR / "long_term@base.json").read_text())
+    overnight = json.loads((SEED_DIR / "long_term@overnight.json").read_text())
+    assert base["exit"]["overnight"] is False and base["exit"]["max_hold_minutes"] == 370
+    assert overnight["status_wanted"] == "observed" and overnight["paper_setting"] is None
+    assert overnight["exit"]["overnight"] is True
+    assert overnight["exit"]["max_hold_minutes"] == 45 * 1440
+    for block in ("entry", "instrument", "risk"):
+        assert overnight[block] == base[block], block
+    assert {k: v for k, v in overnight["exit"].items() if k not in ("overnight", "max_hold_minutes")} \
+        == {k: v for k, v in base["exit"].items() if k not in ("overnight", "max_hold_minutes")}
+
+
+def test_a_long_term_seed_still_wrote_the_overnight_hold_as_the_strategy():
+    """The one_a_day candidate carries a paper_setting, so the schema compares it with the base
+    written from the freeze: its exit block must be the base's, which is now the same-day one."""
+    base = json.loads((SEED_DIR / "long_term@base.json").read_text())
+    one_a_day = json.loads((SEED_DIR / "long_term@one_a_day.json").read_text())
+    assert one_a_day["exit"] == base["exit"]

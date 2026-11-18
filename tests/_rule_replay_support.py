@@ -177,11 +177,18 @@ def finite(x: float | None) -> bool:
 # ------------------------------------------------------------------ rules, chains, paths
 
 SEED_DIR = Path(__file__).resolve().parents[1] / "rules" / "seed"
+PRE_SAME_DAY_SEEDS = Path(__file__).resolve().parent / "fixtures" / "rule_seeds_before_same_day"
+"""See ``tests/_rule_loop_support.PRE_SAME_DAY_SEEDS``: three seeds as they were before 18 Nov 2026."""
 
 
 def make_frozen(**over) -> FrozenConfig:
-    """A frozen config from the shipped defaults, with ``over`` laid over them."""
+    """A frozen config from the shipped defaults, with ``over`` laid over them.
+
+    ``long_term_same_day_only`` is False unless ``over`` says otherwise: these tests exercise the
+    replay on a ``long_term`` that carries a lot overnight and on one that does not, as they were
+    written before LONG-TERM-SAME-DAY (18 Nov 2026); see ``_rule_loop_support.PRE_SAME_DAY_SEEDS``."""
     values = {k: v for k, v in DEFAULTS.items() if k not in NEVER_SHARED}
+    values["long_term_same_day_only"] = False
     values.update(over)
     return FrozenConfig(values)
 
@@ -192,7 +199,9 @@ def make_rule(seed: str, frozen: FrozenConfig | None = None, **blocks):
     ``blocks`` replaces a header field or merges into an object block: ``exit={"agree": 2}``
     changes that one key of the exit block; ``rule_id="x"`` replaces the header field.
     """
-    raw = json.loads((SEED_DIR / f"{seed}.json").read_text(encoding="utf-8"))
+    before = PRE_SAME_DAY_SEEDS / f"{seed}.json"
+    raw = json.loads(((before if before.exists() else SEED_DIR / f"{seed}.json")
+                      ).read_text(encoding="utf-8"))
     raw = copy.deepcopy(raw)
     if raw["status_wanted"] == "control" and set(blocks) - {"rule_id", "status_wanted"}:
         # a control copies a live strategy as the freeze runs it (G1's check); any changed block

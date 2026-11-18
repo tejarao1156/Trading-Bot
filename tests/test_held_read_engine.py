@@ -40,7 +40,12 @@ OCC = "TSLA261030C00400000"
 EXPIRY = dt.date(2026, 10, 30)
 PAID = 9.00
 # long_term's own numbers at their shipped values: target +15% (10.35), stop -20% (7.20).
-CFG = {**load_config(env={}), **LEGACY_FRIDAY, "capital": 5000.0, "long_term_enabled": True}
+CFG = {**load_config(env={}), **LEGACY_FRIDAY, "capital": 5000.0, "long_term_enabled": True,
+       # LONG-TERM-SAME-DAY (18 Nov 2026): the lot below is five days old by construction, so with
+       # the rule on (its paper default) it is sold at the first fresh bid whatever the stop and the
+       # target say. These tests are about the read feeding the STOP and the TARGET, so they keep the
+       # rollback row; the same-day sale off a read is pinned at the end of this file.
+       "long_term_same_day_only": False}
 
 
 class Clock:
@@ -697,3 +702,39 @@ def test_a_sale_off_a_read_did_not_release_the_standing_sell_first():
     eng.tick(OPEN)
     assert order == [], f"a sale went out beside a standing sell that would not come off: {order}"
     assert pf.positions[OCC].is_open
+
+
+# ================================================== the same-day sale off a held read (item 4)
+def test_a_due_same_day_sale_could_not_sell_off_a_held_read():
+    """LONG-TERM-SAME-DAY needs L2: the rung sells off the same fresh PRINTED bid the stop reads,
+    so when the chain book has no fresh quote the in-cycle read (``_held_read_picks``) can sell
+    it. The lot is five days old, so with the rule on it is overdue at +3% -- inside the target and
+    stop band -- and is sold once, labelled ``long_term_session_end``, at the read's printed bid. The
+    rule off (the rollback row) holds the identical cycle."""
+    reads = Reads(result_of(held_read(bid=9.30, ask=9.50)))        # +3.3% on $9.00: in the band
+    eng, pf, broker, _ = build(reads=reads, long_term_same_day_only=True,
+                               exit_rules=ExitRules(first_concession_ticks=3))
+    eng.tick(OPEN)
+    assert reads.calls == [[OCC]], "the overdue lot had no fresh chain quote and was not read"
+    assert sold(broker) and pf.positions[OCC].is_open is False
+    intent, _key = broker.submitted[0]
+    assert intent.meta["reason"] == "long_term_session_end", intent.meta
+    assert intent.meta["printed_bid"] == 9.30 and intent.meta["book"].startswith("webull held read")
+    assert intent.meta["concession_ticks"] == 6, "a must-fill sale: twice the shipped 3 ticks"
+
+    off = Reads(result_of(held_read(bid=9.30, ask=9.50)))
+    eng, pf, broker, _ = build(reads=off, long_term_same_day_only=False)
+    eng.tick(OPEN)
+    assert not sold(broker) and pf.positions[OCC].is_open
+
+
+def test_a_due_same_day_sale_with_no_fresh_read_sold_or_stayed_silent():
+    """No read answers and the only quote the exit stage holds is 4,929 s old: the due lot HOLDS,
+    and the cycle record (``last_exit_look``, served as ``exit_detail``) says a same-day sale is
+    due and why it did not go. Never a SESSION_END off the stale book."""
+    reads = Reads(HeldReadResult(requests=1))                       # the read came back empty
+    eng, pf, broker, _ = build(reads=reads, long_term_same_day_only=True)
+    eng.tick(OPEN)
+    assert not sold(broker) and pf.positions[OCC].is_open
+    reason, detail = eng.last_exit_look[OCC]
+    assert reason == "hold" and "same-day sale due" in detail and "no fresh printed bid" in detail

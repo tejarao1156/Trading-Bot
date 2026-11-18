@@ -813,7 +813,9 @@ def long_term_decide_fn(*, config: Mapping[str, object],
                         next_event_date: dt.date | Callable[[dt.datetime], dt.date | None]
                         | None = None,
                         profile: object = None,
-                        expiry: dt.date | None = None) -> DecideFn:
+                        expiry: dt.date | None = None,
+                        close_before_end_min: float | Callable[[dt.datetime], float | None]
+                        | None = None) -> DecideFn:
     """An exit function that runs the live ``long_term`` exit on a lot.
 
     Builds the call to :func:`tbot.paper_trading.risk.long_term_exits.decide`
@@ -830,6 +832,12 @@ def long_term_decide_fn(*, config: Mapping[str, object],
     * ``profile`` -- a ready :class:`~tbot.paper_trading.compute.long_term.LongTermProfile`,
       when the caller has one built from a hypothetical configuration.
     * ``expiry`` -- overrides the ladder's own expiry. ``None`` uses it.
+    * ``close_before_end_min`` -- the flatten window in minutes before the close that the live
+      engine hands ``decide`` (its release-aware ``_rules_at(now).close_before_end_min``), or a
+      function from the observation's ``now`` to it. Only a profile with ``same_day_only`` reads
+      it (LONG-TERM-SAME-DAY, 18 Nov 2026). ``None``, the default, means "no window": the
+      earlier-day half of the same-day rule can still fire, the window half cannot, which is what
+      a caller that does not know the window gets from ``decide`` itself.
 
     **The lot must be observed with a ``quote_age_s``.** ``decide`` sells (target,
     stop, max hold, event flatten) only off a fresh printed bid, and an unknown
@@ -859,12 +867,14 @@ def long_term_decide_fn(*, config: Mapping[str, object],
                 expiry: dt.date | None, printed_bid: float | None,
                 quote_age_s: float | None) -> ExitDecision:
         event = next_event_date(now) if callable(next_event_date) else next_event_date
+        window = (close_before_end_min(now) if callable(close_before_end_min)
+                  else close_before_end_min)
         return decide(
             now=now, entry_price=entry_price, mark=mark, sellable=sellable,
             opened_at=opened_at,
             expiry=fixed_expiry if fixed_expiry is not None else expiry,
             config=config, next_event_date=event, printed_bid=printed_bid,
-            quote_age_s=quote_age_s, profile=profile)
+            quote_age_s=quote_age_s, profile=profile, close_before_end_min=window)
 
     return _decide
 

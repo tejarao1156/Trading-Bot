@@ -108,6 +108,7 @@ __all__ = [
     "EXIT_CONCESSION_FLOOR_FRACTION",
     "EXIT_CONCESSION_PER_UNFILLED",
     "GAIN_REASONS",
+    "LONG_TERM_SESSION_END",
     "MIN_TICK",
     "MUST_FILL_REASONS",
     "THETA_BUDGET_DEFAULT",
@@ -2820,10 +2821,25 @@ below. It binds the tick term only. The per-unfilled ladder above
 evidence of a falling contract and keeps its own, deeper cap.
 """
 
-MUST_FILL_REASONS: frozenset[ExitReason] = frozenset(
+LONG_TERM_SESSION_END = "long_term_session_end"
+"""The value of ``tbot.paper_trading.risk.long_term_exits.LongTermExitReason.SESSION_END``, the
+``long_term`` strategy's own same-day sale (LONG-TERM-SAME-DAY, 18 Nov 2026).
+
+Declared HERE, as a plain string, because :data:`MUST_FILL_REASONS` must name it and this module
+may not import ``long_term_exits`` (that module already imports from this one, and the reverse
+import would cycle). ``long_term_exits`` builds its enum member from THIS constant, so the two
+cannot drift apart (``test_the_session_end_value_in_must_fill_is_the_enums``). Both reason enums are
+``StrEnum``, so ``LongTermExitReason.SESSION_END in MUST_FILL_REASONS`` is a plain string match."""
+
+MUST_FILL_REASONS: frozenset[ExitReason | str] = frozenset(
     {ExitReason.STOP, ExitReason.TRAIL, ExitReason.SESSION_END, ExitReason.EXPIRY,
-     ExitReason.UNPRICEABLE})
+     ExitReason.UNPRICEABLE, LONG_TERM_SESSION_END})
 """The rungs whose offer is conceded twice as far: the ones that exist to be out.
+
+``long_term``'s own same-day sale (:data:`LONG_TERM_SESSION_END`) is the one member that is not an
+:class:`ExitReason`: like the shared session-end flatten it has no better cycle, because its lot
+is carried overnight if the sale does not fill. Its stop (``long_term_stop``) is NOT a member and
+keeps its own concession, so no other paper exit changed.
 
 A stop fires because the contract is falling, so the bid at the venue is more likely a tick or
 two under the printed one than on any other rung; the session-end flatten, an expiry and an

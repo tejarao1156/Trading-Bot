@@ -2355,6 +2355,22 @@ class Engine:
                     f"{self._profit_cooloff_minutes():.0f}-minute window in which buying it "
                     f"back pays the spread again for the same thesis")
                 continue
+            # LONG-TERM-SAME-DAY (18 Nov 2026): while the same-day rule is on, no NEW long_term
+            # entry in the last `LONG_TERM_LAST_ENTRY_BUFFER_MIN` minutes before the flatten: a lot
+            # bought at 15:35 would be sold minutes later for a round trip of spread. Per intent
+            # (the strategy read from the intent's own tag, never a guess), because the engine's
+            # whole-tick gate above runs before `propose` and cannot tell one proposer from
+            # another. A refused candidate is dropped before `priced_candidates`, so it leaves
+            # no `long_term_prediction` row; the refusal is said in `result.errors`.
+            if (_strategy_group_of(intent.meta.get("strategy")) == LONG_TERM
+                    and long_term_exits.too_late_for_a_long_term_entry(
+                        now, self._rules_at(now), self.config)):
+                result.errors.append(
+                    f"no entry in {intent.legs[0].quote.occ_symbol}: a long_term lot is sold "
+                    f"the day it is bought, and the flatten window opens too soon "
+                    f"({long_term_exits.LONG_TERM_LAST_ENTRY_BUFFER_MIN} minutes of margin "
+                    f"before it), so the lot would be sold within minutes of its purchase")
+                continue
             # Recomputed for every candidate, not once per tick. Cash, buying
             # power and the day's friction all move as orders fill, so a single
             # snapshot of account state would let a whole tick's worth of trades
@@ -4716,6 +4732,13 @@ class Engine:
                             config=self.config, next_event_date=self._next_tesla_event_date(now),
                             printed_bid=(None if quote is None else getattr(quote, "bid", None)),
                             quote_age_s=quote_age_s,
+                            # LONG-TERM-SAME-DAY (18 Nov 2026): the flatten window in minutes
+                            # before the close, from the SAME release-aware rules the shared
+                            # ladder and the entry gate read (`_rules_at`: 20 normally, 30 on the
+                            # two days before a release; the close itself is the exchange
+                            # calendar's, so a half day flattens at 12:40). Never a literal.
+                            close_before_end_min=(
+                                self._rules_at(now) or ExitRules()).close_before_end_min,
                         )
                         # TRADE-LEARNING-LOOP Phase 4 wiring fix (9 Nov 2026): the real
                         # exit-side inputs the decision above was just computed from, kept

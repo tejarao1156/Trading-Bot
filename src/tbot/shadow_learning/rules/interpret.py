@@ -699,7 +699,12 @@ def long_term_profile_for(plan: Plan) -> LongTermProfile:
         base, min_dte=int(plan.instrument["dte_min"]), max_dte=int(plan.instrument["dte_max"]),
         max_cost_per_contract=float(plan.instrument["cost_cap"]),
         stop_fraction=plan.exit.stop_fraction, take_profit_fraction=take_profit,
-        max_hold_days=plan.exit.max_hold_minutes / 1440.0)
+        max_hold_days=plan.exit.max_hold_minutes / 1440.0,
+        # LONG-TERM-SAME-DAY (18 Nov 2026): the rule's own exit block decides whether a lot is
+        # sold the day it is bought, NOT the frozen config's `long_term_same_day_only`: a rule with
+        # `overnight: true` (long_term@overnight, long_term@trendhold) must still replay overnight
+        # whatever paper runs, and a rule with `overnight: false` is the same-day rule.
+        same_day_only=not plan.exit.overnight)
 
 
 def _long_term_pick(plan: Plan, quotes: Sequence[OptionQuote], bet: str, asof: dt.date,

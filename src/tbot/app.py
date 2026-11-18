@@ -168,6 +168,7 @@ from tbot.engine import (
 )
 from tbot.learning import shadow as shadow_loop
 from tbot.learning.earned import earned_confidence
+from tbot.learning.long_term_same_day_boot import report_long_term_same_day
 from tbot.learning.loop import LearningLoop
 from tbot.learning.parameter_candidates import LongTermCandidateContext
 from tbot.learning.parameter_candidates import run_tuner_candidates as _run_tuner_candidates
@@ -11548,6 +11549,9 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     _report_macd_rsi(config, _built_in, _settings_rows, _merged_env,
                      bar_stage_mode=bar_stage.mode)
     _report_manual_close(config, _built_in, _settings_rows, _merged_env)
+    # LONG-TERM-SAME-DAY (18 Nov 2026): the same-day sale's switch, with its value and its source.
+    # Never raises (it logs its own failure), like the reports around it.
+    report_long_term_same_day(config, _built_in, _settings_rows, _merged_env)
     _report_shadow_auto_promotion(config, _built_in, _settings_rows, _merged_env)
     # LEARNING-LOOP (17 Nov 2026): the nightly loop's and the Apply gate's switches, each with its
     # value and its source. Never raises (it logs its own failure), like the reports around it.

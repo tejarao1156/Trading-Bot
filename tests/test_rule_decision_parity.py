@@ -275,6 +275,9 @@ def _plan_with(provenance: dict) -> interpret.Plan:
     from tbot.shadow_learning.rules.frozen import FrozenConfig
     from tbot.storage.config_table import NEVER_SHARED
     values = {k: v for k, v in DEFAULTS.items() if k not in NEVER_SHARED}
+    # LONG-TERM-SAME-DAY (18 Nov 2026): `make_rule("long_term@base")` is the overnight copy in
+    # `PRE_SAME_DAY_SEEDS`, so the freeze pins the rollback row too (see `_rule_replay_support`).
+    values["long_term_same_day_only"] = False
     frozen = FrozenConfig(values, provenance=provenance)
     return interpret.plan_for(make_rule("long_term@base", frozen), float_dollars=FLOAT)
 
