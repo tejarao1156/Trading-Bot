@@ -137,6 +137,12 @@ def first_c(content=None):
     return prereg.list_sessions(content or expected(), "C")[0]
 
 
+def first_block(content=None):
+    """The 10 sessions of the first list C block: a block is bought whole."""
+    blocks = (content or expected())["lists"]["C"]["blocks"]
+    return [dt.date.fromisoformat(iso) for iso in blocks[0]["sessions"]]
+
+
 # ==================================================================== a dry run
 def test_preregister_wrote_without_the_flag(home, default_root):
     code, out = run(home, *dry_args(home))
@@ -220,7 +226,7 @@ def test_the_write_did_not_say_which_line_to_keep_outside_the_folder(home):
 def test_a_changed_list_after_a_purchase_was_written_by_the_command(home):
     run(home, *write_args(home))
     prereg_store.authorise_purchase(home.loop, purpose="list C block 1", list_name="C",
-                                    sessions=[first_c()], clock=lambda: LATER)
+                                    sessions=first_block(), clock=lambda: LATER)
     path = home.loop / "preregistration" / "registrations.jsonl"
     before = path.read_bytes()
     code, out = run(home, "preregister", "--write", "--root", str(home.loop), "--studied",
@@ -248,7 +254,7 @@ def test_the_dry_run_said_nothing_of_the_lock(home):
     assert "0 earlier registration(s)" in none and "first purchase row: none yet" in none
     run(home, *write_args(home))
     prereg_store.authorise_purchase(home.loop, purpose="list C block 1", list_name="C",
-                                    sessions=[first_c()], clock=lambda: LATER)
+                                    sessions=first_block(), clock=lambda: LATER)
     _, locked = run(home, *dry_args(home), now=LATER.replace(hour=LATER.hour + 1))
     assert "1 earlier registration(s)" in locked
     assert "first purchase row: 2026-11-17T19:30:00+00:00 (row 1: list C block 1)" in locked
@@ -324,7 +330,7 @@ def test_the_registered_gates_drifted_from_the_code_and_the_dry_run_said_nothing
 def test_the_drift_was_hidden_by_the_lock_that_refused_the_registration(home, monkeypatch):
     run(home, *write_args(home))
     prereg_store.authorise_purchase(home.loop, purpose="list C block 1", list_name="C",
-                                    sessions=[first_c()], clock=lambda: LATER)
+                                    sessions=first_block(), clock=lambda: LATER)
     monkeypatch.setattr(gates, "SECOND_LOOK_T", 1.5)
     code, out = run(home, *dry_args(home), now=LATER.replace(hour=LATER.hour + 1))
     assert code == 1 and "REFUSED" in out and "DRIFT" in out and "second_look_t" in out
@@ -356,9 +362,10 @@ def test_a_damaged_registry_was_drawn_from(home):
 
 # ==================================================================== purchase-check
 def check_args(home, name="C", day=None, *more):
-    day = day or first_c()
+    days = [day] if day else first_block() if name == "C" else [first_c()]
+    sessions = [arg for d in days for arg in ("--session", d.isoformat())]
     return ("purchase-check", "--root", str(home.loop), "--purpose", "list C", "--list", name,
-            "--session", day.isoformat(), *more)
+            *sessions, *more)
 
 
 def test_a_purchase_check_said_ok_with_no_registration(home, default_root):
@@ -432,6 +439,29 @@ def test_a_session_was_recorded_for_purchase_twice(home):
     assert run(home, *argv, now=LATER)[0] == 0
     code, out = run(home, *argv, now=LATER.replace(hour=LATER.hour + 1))
     assert code == 1 and "already authorised" in out
+
+
+def test_a_part_of_a_block_was_checked_as_a_block(home):
+    run(home, *write_args(home))
+    part = ("purchase-check", "--root", str(home.loop), "--purpose", "list C", "--list", "C",
+            "--session", first_block()[0].isoformat(), "--session", first_block()[1].isoformat())
+    code, out = run(home, *part, "--at", "2026-11-19T20:00:00+00:00")
+    assert code == 1 and "REFUSED" in out and "a block at a time" in out
+    code, out = run(home, *part, "--record", now=LATER)
+    assert code == 1 and "a block at a time" in out
+    assert prereg_store.first_purchase(home.loop) is None
+
+
+def test_a_blank_purpose_was_checked_by_the_command(home):
+    run(home, *write_args(home))
+    argv = ["purchase-check", "--root", str(home.loop), "--purpose", "  ", "--list", "C"]
+    for day in first_block():
+        argv += ["--session", day.isoformat()]
+    code, out = run(home, *argv, "--at", "2026-11-19T20:00:00+00:00")
+    assert code == 2 and "stated purpose" in out
+    code, out = run(home, *argv, "--record", now=LATER)
+    assert code == 2 and "stated purpose" in out
+    assert prereg_store.first_purchase(home.loop) is None
 
 
 def test_a_purchase_check_took_a_naive_time(home):

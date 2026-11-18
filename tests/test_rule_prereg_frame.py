@@ -426,3 +426,41 @@ def test_a_list_of_sessions_for_row_4_was_read_without_its_lines(tmp_path):
         prereg_frame.read_date_list(path, "the row 4 list")
     with pytest.raises(prereg_frame.FrameError, match="the row 4 list"):
         prereg_frame.read_date_list(tmp_path / "missing.txt", "the row 4 list")
+
+
+# ============================================ a studied session is in no list (Q10)
+def _wide_tape(folder: Path) -> None:
+    """A tape for the whole window with a volatility that varies by date (so every quartile has
+    sessions): two prints a session, closes moving by up to 4 percent."""
+    rows, price = [], 200.0
+    for day in sessions_between(dt.date(2023, 1, 2), dt.date(2026, 8, 31)):
+        digest = hashlib.sha256(f"move|{day.isoformat()}".encode()).digest()
+        unit = int.from_bytes(digest[:4], "big") / 2**32
+        price *= 1.0 + (unit - 0.5) * 0.08
+        rows += day_rows(day, price)
+    write_tape(folder, "7" * 32, rows)
+
+
+def test_a_studied_session_was_drawn_into_a_list(tmp_path):
+    """Through the loader and the draw: sessions named in the studied file are left out of every
+    list, reserves included, and the frame says why."""
+    folder = tmp_path / "cache"
+    _wide_tape(folder)
+    accepted = fingerprints_in(folder)
+    frame, _ = prereg_frame.load_frame(folder, tmp_path / "data", None, accepted=accepted)
+    base = prereg.build_content(frame, [], list_size=40)
+    studied = set()
+    for name in ("A", "B", "C", "C-singles"):
+        studied |= set(prereg.list_sessions(base, name)[:6])
+    studied |= set(prereg.list_members(base, "A", include_reserve=True))
+    assert len(studied) > 30
+    path = tmp_path / "studied.txt"
+    path.write_text("# the condor study\n" + "\n".join(
+        f"{d.isoformat()} the condor study" for d in sorted(studied)) + "\n")
+    frame2, _ = prereg_frame.load_frame(folder, tmp_path / "data", path, accepted=accepted)
+    marked = {s.session for s in frame2 if s.exclusion == "studied: the condor study"}
+    assert marked == studied
+    again = prereg.build_content(frame2, [], list_size=40)
+    for name in ("A", "B", "C", "C-singles"):
+        assert studied.isdisjoint(prereg.list_members(again, name, include_reserve=True)), name
+    assert again["frame"]["excluded"]["studied: the condor study"] == len(studied)

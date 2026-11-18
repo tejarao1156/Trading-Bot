@@ -50,17 +50,25 @@ def purchases(root):
     return path.read_bytes().splitlines(keepends=True) if path.exists() else []
 
 
+def block(content, index=0):
+    """The 10 sessions of list C block ``index``: a block is bought whole."""
+    return [dt.date.fromisoformat(iso) for iso in content["lists"]["C"]["blocks"][index]["sessions"]]
+
+
 def buy(root, n=10, *, name="C", index=0, content=CONTENT, purpose="list C block", sessions=None):
-    """Authorise one purchase at ``T0 + n minutes`` for session ``index`` of list ``name``."""
+    """Authorise one purchase at ``T0 + n minutes``: block ``index`` of list C, or session ``index``
+    of any other list."""
     if sessions is None:
-        sessions = [prereg.list_sessions(content, name)[index]]
+        sessions = block(content, index) if name == "C" else [
+            prereg.list_sessions(content, name)[index]]
     return prereg_store.authorise_purchase(root, purpose=purpose, list_name=name,
                                            sessions=sessions, clock=at(n))
 
 
 def check(root, n=10, *, name="C", index=0, content=CONTENT, sessions=None, purpose="list C block"):
     if sessions is None:
-        sessions = [prereg.list_sessions(content, name)[index]]
+        sessions = block(content, index) if name == "C" else [
+            prereg.list_sessions(content, name)[index]]
     return prereg_store.check_purchase(root, at=T0 + minutes(n), purpose=purpose, list_name=name,
                                        sessions=sessions)
 
@@ -222,6 +230,61 @@ def test_a_new_rule_registered_after_the_first_purchase_was_refused(tmp_path):
     assert done.appended and done.registration.seq == 2
 
 
+ENTRY = {"rule_type": "flat_by_close", "max_hold_minutes": 370, "max_open_lots": 5,
+         "variance_floor_sd": 250.0, "counted_as_trial": True,
+         "evidence": {"lists_a_b": "applicable: single sessions", "list_c": "applicable: blocks"},
+         "list_c_choice": {"variant": "blocks", "chosen_by": "default as built", "words": None}}
+
+
+@pytest.mark.parametrize("field,value", [
+    ("evidence", {"lists_a_b": "not applicable: say nothing", "list_c": "applicable: blocks"}),
+    ("rule_type", "overnight_holder"),
+    ("max_hold_minutes", 64800),
+    ("variance_floor_sd", 1.0),
+    ("counted_as_trial", False),
+    ("a_field_the_entry_never_had", "added"),
+])
+def test_a_registered_rule_entry_changed_after_the_first_purchase_row_with_its_hash_the_same(
+        tmp_path, field, value):
+    """The lock covers the whole entry, not only its hash: the same hash with another statement of
+    which lists apply to the rule is a rule judged on other terms than the ones registered."""
+    prereg_store.register(tmp_path, with_rules(CONTENT, rule_entry("r1", **ENTRY)), now=T0)
+    buy(tmp_path, 10)
+    edited = with_rules(CONTENT, rule_entry("r1", **{**ENTRY, field: value}))
+    with pytest.raises(prereg_store.ListsLocked, match="rule entry of r1 v1"):
+        prereg_store.register(tmp_path, edited, now=T0 + minutes(20))
+    assert prereg_store.plan(tmp_path, edited).kind == "refused"
+    assert len(lines(tmp_path)) == 1
+
+
+def test_a_registered_rule_entry_lost_a_field_after_the_first_purchase_row(tmp_path):
+    prereg_store.register(tmp_path, with_rules(CONTENT, rule_entry("r1", **ENTRY)), now=T0)
+    buy(tmp_path, 10)
+    thinner = with_rules(CONTENT, rule_entry("r1", **{k: v for k, v in ENTRY.items()
+                                                     if k != "evidence"}))
+    with pytest.raises(prereg_store.ListsLocked, match="rule entry of r1 v1"):
+        prereg_store.register(tmp_path, thinner, now=T0 + minutes(20))
+
+
+def test_a_rule_entry_was_changed_before_any_purchase_row_and_refused(tmp_path):
+    """Before a purchase a correction is a correction, whatever field it changes."""
+    prereg_store.register(tmp_path, with_rules(CONTENT, rule_entry("r1", **ENTRY)), now=T0)
+    done = prereg_store.register(
+        tmp_path, with_rules(CONTENT, rule_entry("r1", **{**ENTRY, "rule_type": "overnight_holder"})),
+        now=T0 + minutes(5))
+    assert done.appended
+
+
+def test_a_new_rule_added_beside_an_unchanged_one_after_the_first_purchase_row_was_refused(
+        tmp_path):
+    prereg_store.register(tmp_path, with_rules(CONTENT, rule_entry("r1", **ENTRY)), now=T0)
+    buy(tmp_path, 10)
+    done = prereg_store.register(
+        tmp_path, with_rules(CONTENT, rule_entry("r1", **ENTRY), rule_entry("r2", **ENTRY)),
+        now=T0 + minutes(20))
+    assert done.appended and done.registration.seq == 2
+
+
 def test_the_list_c_choice_moved_after_list_c_was_bought(tmp_path):
     """The operator may choose singles for a rule before row 2 (list C) is bought. Once a list C
     session is authorised the choice is fixed; a purchase of list A does not fix it."""
@@ -283,7 +346,7 @@ def test_a_purchase_at_or_before_the_registration_time_was_allowed(tmp_path):
         assert (T0 + minutes(n)).isoformat() in str(raised.value)
     assert prereg_store.check_purchase(
         tmp_path, at=T0 + dt.timedelta(microseconds=1), purpose="p", list_name="C",
-        sessions=prereg.list_sessions(CONTENT, "C")[:1]).seq == 1
+        sessions=block(CONTENT)).seq == 1
 
 
 def test_a_naive_purchase_time_was_taken_as_utc(tmp_path):
@@ -291,10 +354,10 @@ def test_a_naive_purchase_time_was_taken_as_utc(tmp_path):
     with pytest.raises(ValueError, match="timezone"):
         prereg_store.check_purchase(
             tmp_path, at=dt.datetime(2026, 11, 19, 3, 0), purpose="x", list_name="C",
-            sessions=prereg.list_sessions(CONTENT, "C")[:1])
+            sessions=block(CONTENT))
     with pytest.raises(ValueError, match="timezone"):
         prereg_store.authorise_purchase(
-            tmp_path, purpose="x", list_name="C", sessions=prereg.list_sessions(CONTENT, "C")[:1],
+            tmp_path, purpose="x", list_name="C", sessions=block(CONTENT),
             clock=lambda: dt.datetime(2026, 11, 19, 3, 0))
 
 
@@ -330,6 +393,37 @@ def test_a_purchase_for_a_session_not_on_the_list_was_allowed(tmp_path):
             check(tmp_path, 10, name=name, sessions=wrong)
     with pytest.raises(prereg_store.NotPreregistered, match="2020-03-16"):
         check(tmp_path, 10, name="A", sessions=[dt.date(2020, 3, 16)])
+
+
+def test_a_part_of_a_list_c_block_was_bought(tmp_path):
+    """A block is ten consecutive sessions bought as one: lots carried across it are what list C
+    tests, and a block bought in part is no block."""
+    prereg_store.register(tmp_path, CONTENT, now=T0)
+    whole = block(CONTENT, 0)
+    for part in (whole[:2], whole[:9], whole[1:], [whole[0], whole[-1]]):
+        with pytest.raises(prereg_store.PurchaseRefused, match="a block at a time") as raised:
+            check(tmp_path, 10, name="C", sessions=part)
+        assert whole[0].isoformat() in str(raised.value) and whole[-1].isoformat() in str(
+            raised.value)
+        with pytest.raises(prereg_store.PurchaseRefused, match="a block at a time"):
+            buy(tmp_path, 10, name="C", sessions=part)
+    assert purchases(tmp_path) == []
+    assert check(tmp_path, 10, name="C", sessions=whole).seq == 1
+    two = [*block(CONTENT, 0), *block(CONTENT, 1)]
+    assert buy(tmp_path, 11, name="C", sessions=two).seq == 1            # two whole blocks in one go
+
+
+def test_a_block_was_bought_whole_and_a_session_of_it_again(tmp_path):
+    prereg_store.register(tmp_path, CONTENT, now=T0)
+    buy(tmp_path, 10, index=0)
+    with pytest.raises(prereg_store.PurchaseRefused, match="already authorised in purchase row 1"):
+        buy(tmp_path, 11, name="C", sessions=block(CONTENT, 0)[:3])
+
+
+def test_a_session_of_list_c_singles_was_held_to_a_block(tmp_path):
+    """Singles are single sessions: the whole-block rule is list C's blocks only."""
+    prereg_store.register(tmp_path, CONTENT, now=T0)
+    assert buy(tmp_path, 10, name="C-singles", index=0).seq == 1
 
 
 def test_a_reserve_session_was_refused_as_if_it_were_off_the_list(tmp_path):
@@ -416,7 +510,7 @@ def test_the_guard_read_a_clock_that_was_not_the_machines(tmp_path, monkeypatch)
     prereg_store.register(tmp_path, CONTENT, now=T0)
     monkeypatch.setattr(prereg_store, "_utc_now", lambda: T0 + minutes(77))
     row = prereg_store.authorise_purchase(
-        tmp_path, purpose="x", list_name="C", sessions=prereg.list_sessions(CONTENT, "C")[:1])
+        tmp_path, purpose="x", list_name="C", sessions=block(CONTENT))
     assert row.at == T0 + minutes(77)
 
 
@@ -456,6 +550,31 @@ def test_the_same_session_was_authorised_twice(tmp_path):
     assert buy(tmp_path, 12, index=1).seq == 2
 
 
+def test_a_session_authorised_two_rows_earlier_was_authorised_again(tmp_path):
+    """The repeat is looked up in every earlier row, not only the last."""
+    prereg_store.register(tmp_path, CONTENT, now=T0)
+    buy(tmp_path, 10, index=0)                                  # row 1: block 0
+    buy(tmp_path, 11, name="A", index=0)                        # row 2
+    buy(tmp_path, 12, name="A", index=1)                        # row 3
+    with pytest.raises(prereg_store.PurchaseRefused, match="already authorised in purchase row 1"):
+        buy(tmp_path, 13, name="C", sessions=block(CONTENT, 0))
+    with pytest.raises(prereg_store.PurchaseRefused, match="already authorised in purchase row 2"):
+        buy(tmp_path, 13, name="A", index=0)
+    with pytest.raises(prereg_store.PurchaseRefused, match="already authorised in purchase row 2"):
+        check(tmp_path, 14, name="A", index=0)
+    assert len(purchases(tmp_path)) == 3
+
+
+def test_a_blank_purpose_was_authorised(tmp_path):
+    prereg_store.register(tmp_path, CONTENT, now=T0)
+    for blank in ("", "   ", "\n\t"):
+        with pytest.raises(ValueError, match="stated purpose"):
+            buy(tmp_path, 10, purpose=blank)
+        with pytest.raises(ValueError, match="stated purpose"):
+            check(tmp_path, 10, purpose=blank)
+    assert purchases(tmp_path) == []
+
+
 def test_a_session_was_named_twice_in_one_purchase(tmp_path):
     prereg_store.register(tmp_path, CONTENT, now=T0)
     day = prereg.list_sessions(CONTENT, "C")[0]
@@ -478,8 +597,7 @@ def test_a_refused_purchase_created_the_loops_folder(tmp_path):
     root = tmp_path / "rule_loop"
     with pytest.raises(prereg_store.PreregistrationMissing):
         prereg_store.authorise_purchase(
-            root, purpose="x", list_name="C", sessions=prereg.list_sessions(CONTENT, "C")[:1],
-            clock=at(10))
+            root, purpose="x", list_name="C", sessions=block(CONTENT), clock=at(10))
     assert not root.exists()
     prereg_store.register(root, CONTENT, now=T0)
     with pytest.raises(prereg_store.PurchaseRefused):
@@ -778,3 +896,33 @@ def test_two_threads_numbered_purchase_rows_with_a_gap(tmp_path):
     assert [r["seq"] for r in rows] == list(range(1, 9))
     assert [r["at"] for r in rows] == sorted(r["at"] for r in rows)
     assert len(prereg_store.read_purchases(tmp_path)) == 8
+
+
+def test_sixteen_threads_with_the_real_clock_numbered_purchase_rows_with_a_gap(tmp_path):
+    """The lock is what keeps 16 purchases at once in one numbered, chained log: without the file
+    lock several threads read the same rows and write the same number ("line 8 has seq 7")."""
+    singles = prereg.list_sessions(CONTENT, "C-singles")
+    for round_ in range(3):
+        root = tmp_path / f"round{round_}"
+        prereg_store.register(root, CONTENT, now=dt.datetime.now(dt.UTC) - dt.timedelta(hours=1))
+        barrier = threading.Barrier(16)
+        failures = []
+
+        def run(i, root=root, barrier=barrier, failures=failures, base=round_ * 16):
+            barrier.wait()
+            try:
+                prereg_store.authorise_purchase(root, purpose=f"p{i}", list_name="C-singles",
+                                                sessions=[singles[base % 14 + i]])
+            except Exception as exc:                     # a thread's failure is the test's
+                failures.append(repr(exc))
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(16)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert failures == [], failures
+        rows = prereg_store.read_purchases(root)
+        assert [r.seq for r in rows] == list(range(1, 17))
+        assert [r.at for r in rows] == sorted(r.at for r in rows)
+        assert len({d for r in rows for d in r.sessions}) == 16
