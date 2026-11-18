@@ -445,6 +445,43 @@ def test_a_retry_took_a_lane_before_a_fresh_batch(tmp_path):
     assert lanes.max_in_flight == 3
 
 
+def test_a_retry_was_sent_while_fresh_batches_were_still_waiting(tmp_path):
+    """The queue-jump. 8 batches, 3 lanes, every request 0.8 s. Batch 1 times out in the first
+    wave, so its retry is READY at the same instant as five fresh batches that have not gone yet.
+    Every fresh batch goes first, in batch order; the retry takes the last lane there is.
+
+    The older test above cannot see this: its timeout comes back after the last fresh batch has
+    left, so a retry that jumps the queue and one that waits are the same run. Planted bug
+    (mutation M15): ``if next_fresh < len(batches) and not retries`` took the retry first, so a
+    slow vendor delayed the rest of the band to retry one batch, and a budget that ran out
+    left fresh batches unasked while a retry went."""
+    clock = _Clock()
+    reader = ScriptReader(lambda n, batch: "timeout" if n == 1 else "ok")
+    b = _builder(reader, tmp_path, concurrency=3, clock=clock)
+    lanes = _sim(b, clock, duration_of=lambda a: 0.8)
+    _ask(b, _syms(160), clock=clock)
+    batches = [_syms(160)[i:i + 20] for i in range(0, 160, 20)]
+    assert reader.calls[:8] == batches, "a retry was sent before the fresh batches had all gone"
+    assert reader.calls[8:] == [batches[0]], "the retry was not sent last, once"
+    assert lanes.starts[:3] == [0.0] * 3 and lanes.starts[3:6] == [0.8] * 3, \
+        "a fresh batch waited for a free lane that a retry took"
+
+
+def test_a_retry_did_not_cost_a_fresh_batch_its_place_in_the_budget(tmp_path):
+    """The same queue-jump, seen from the budget. Every request takes 4 s, the budget is 10 s, 3
+    lanes: a wave leaves at 0, 4 and 8 s, nine requests. Batch 1 times out in the first wave.
+    All nine requests must be FRESH batches (the budget ends before a retry's turn): a retry that
+    went ahead would spend one of the nine on batch 1 and leave a fresh batch unasked."""
+    clock = _Clock()
+    reader = ScriptReader(lambda n, batch: "timeout" if n == 1 else "ok", took_s=4.0)
+    b = _builder(reader, tmp_path, concurrency=3, clock=clock)
+    _sim(b, clock, duration_of=lambda a: 4.0)
+    _out, asked = _ask(b, _syms(380), clock=clock, budget=10.0)
+    batches = [_syms(380)[i:i + 20] for i in range(0, 380, 20)]
+    assert reader.calls == batches[:9], "a retry took a fresh batch's place before the budget ended"
+    assert asked == _syms(180)
+
+
 def test_a_retry_was_sent_after_the_breaker_opened(tmp_path):
     """Three timeouts in a row open the breaker; the retries queued behind them are not sent."""
     clock = _Clock()
