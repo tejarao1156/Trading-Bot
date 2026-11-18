@@ -386,7 +386,8 @@ def test_the_chain_log_line_no_longer_matches_the_monitor(tmp_path, caplog):
         assert not MONITOR_READ_OK.match(m), "the monitor would read the priority line as a read"
         assert re.fullmatch(
             r"webull_chain: warm priority: asked \d+ of \d+, rows held \d+ of \d+, age \(vendor stamp\) "
-            r"p50 (?:\d+s|none) p90 (?:\d+s|none) max (?:\d+s|none), unstamped \d+", m), m
+            r"p50 (?:\d+s|none) p90 (?:\d+s|none) max (?:\d+s|none), fetched p90 (?:\d+s|none), "
+            r"unstamped \d+", m), m
         # not one of the monitor's error strings either
         for error in ("rate limited (HTTP 429)", "fetch failed unexpectedly",
                       "could not count a snapshot outcome", "a snapshot batch of"):
@@ -426,6 +427,130 @@ def test_the_priority_rows_age_was_not_in_the_cycle_stats(tmp_path):
     assert refused.read() is None
     r = refused.builder.last_cycle_stats
     assert r["prio_asked"] is None and r["prio_rows"] is None and r["prio_age_p90_s"] is None
+
+
+def _restamp(world, whens):
+    """Give some answers a vendor stamp of the test's choosing: ``whens[symbol]`` is a function of the
+    instant of the read that returns the ``quote_time`` (or ``None``)."""
+    for sym, when in whens.items():
+        original = world.reader.answers[sym]
+
+        def make(original=original, when=when):
+            return dataclasses.replace(original(), quote_time=when(world.state["t"]))
+
+        world.reader.answers[sym] = make
+
+
+def test_a_priority_row_without_a_usable_stamp_was_aged_at_zero(tmp_path, caplog):
+    """Unknown is not zero. A priority row whose vendor stamp is absent, naive (no zone) or ahead of this
+    machine's clock by more than the skew bound has an UNKNOWN age. It is counted as unstamped and left
+    out of the percentiles; it is not a row of age zero (which would pull p50 and p90 down and make the
+    window look fresher than it is), and it is still a row the book holds. The first 60 window
+    symbols are asked on the first read; the first three get the three bad stamps, the other 57 get
+    ages 13 to 69 s, so a zero in the list moves the 50th percentile."""
+    w = _world(tmp_path, "unstamped")
+    first = sorted(_priority_set(w.rows) & _warm_symbols(w.rows))[:60]
+    naive = dt.datetime(2026, 9, 24, 14, 0)
+    whens = {first[0]: lambda t: None, first[1]: lambda t: naive,
+             first[2]: lambda t: t + dt.timedelta(hours=1)}
+    whens.update({sym: (lambda t, i=i: t - dt.timedelta(seconds=10 + i))
+                  for i, sym in enumerate(first) if i >= 3})
+    _restamp(w, whens)
+    with caplog.at_level(logging.INFO, logger="tbot.data.webull_chain"):
+        assert w.read() is not None
+    stats = w.builder.last_cycle_stats
+    assert stats["prio_asked"] == 60 and stats["prio_rows"] == 60, "an unstamped row left the book"
+    assert stats["prio_unstamped"] == 3
+    assert (stats["prio_age_p50_s"], stats["prio_age_p90_s"], stats["prio_age_max_s"]) == (41.0, 64.0, 69.0)
+    line = [r.getMessage() for r in caplog.records if r.getMessage().startswith("webull_chain: warm priority")]
+    assert len(line) == 1 and "unstamped 3" in line[0] and "p50 41s p90 64s max 69s" in line[0], line
+
+    # Nothing usable at all: no percentile is invented. Every row is unstamped, the ages are None.
+    none = _world(tmp_path, "nostamp")
+    _restamp(none, {s: (lambda t: None) for s in sorted(_priority_set(none.rows) & _warm_symbols(none.rows))[:60]})
+    assert none.read() is not None
+    s = none.builder.last_cycle_stats
+    assert s["prio_rows"] == 60 and s["prio_unstamped"] == 60
+    assert s["prio_age_p50_s"] is None and s["prio_age_p90_s"] is None and s["prio_age_max_s"] is None
+
+
+def test_the_priority_window_used_the_utc_date_in_the_evening(tmp_path):
+    """The market's date is Eastern, never UTC (CLAUDE.md section 2). At 19:30 ET in November the UTC
+    date is already tomorrow. The window's days to expiry are counted from the Eastern date, so a
+    window of exactly 14 days holds the contract 14 Eastern days out, not 13 or 15. Counted from the UTC
+    date, the 14-day contract is read as 13 days (out) and the 15-day one as 14 (in): the window moves by
+    a day, the same mistake that priced every option one session short."""
+    evening = dt.datetime(2026, 11, 19, 0, 30, tzinfo=dt.UTC)        # Wed 18 Nov, 19:30 ET
+    assert evening.date() != market_date(evening), "the instant is not an Eastern evening"
+    asof = market_date(evening)
+    rows = {}
+    for days in (13, 14, 15):
+        expiry = asof + dt.timedelta(days=days)
+        rows[days] = ListingRow(_occ(expiry, "C", 100.0), "TSLA", expiry, "C", 100.0)
+    band = SelectionBand(hot_max_dte=21, warm_max_dte=90, priority_min_dte=14, priority_max_dte=14,
+                         priority_delta_min=0.0, priority_delta_max=1.0)
+    (tmp_path / "eve").mkdir()
+    builder = WebullChainBuilder(FakeReader(), tmp_path / "eve", rate_ledger_dir=tmp_path / "eve" / "rate",
+                                 band=band)
+    inside = builder._priority_symbols(list(rows.values()), SPOT, evening)
+    assert inside == {rows[14].occ_symbol}, sorted(inside)
+    # and at noon, when both dates agree, the same answer: the evening is not a special case
+    noon = dt.datetime(2026, 11, 18, 17, 0, tzinfo=dt.UTC)
+    assert noon.date() == market_date(noon)
+    assert builder._priority_symbols(list(rows.values()), SPOT, noon) == {rows[14].occ_symbol}
+
+
+def test_a_stamp_that_stopped_moving_looked_like_a_slow_rotation(tmp_path, caplog):
+    """The vendor-stamp age cannot tell a slow rotation (the window is asked too seldom) from a stamp
+    that stopped moving (the vendor re-serves the same quote time). The priority line also says when
+    each row was FETCHED (``fetched p90``, from the builder's own arrival clock). Here every answer
+    carries the same stamp 1,000 s before the first read, so the vendor age is 1,060 s at the second
+    read; but 60 rows arrived on the first read (60 s old) and 60 on the second (0 s old), so the
+    fetched p90 is 60 s: the rotation is fine and the stamp is the problem."""
+    w = _world(tmp_path, "stuck")
+    stuck = NOW - dt.timedelta(seconds=1000)
+    _restamp(w, {sym: (lambda t: stuck) for sym in _priority_set(w.rows)})
+    with caplog.at_level(logging.INFO, logger="tbot.data.webull_chain"):
+        for _ in range(2):
+            assert w.read() is not None
+    stats = w.builder.last_cycle_stats
+    assert stats["prio_rows"] == 120
+    assert stats["prio_age_p90_s"] == 1060.0 and stats["prio_age_max_s"] == 1060.0
+    assert stats["prio_fetched_p90_s"] == 60.0
+    line = [r.getMessage() for r in caplog.records if r.getMessage().startswith("webull_chain: warm priority")][-1]
+    assert "p90 1060s" in line and "fetched p90 60s" in line, line
+
+
+def test_a_row_with_no_arrival_time_was_given_a_fetched_age(tmp_path):
+    """A priority row in the book with no recorded arrival has an unknown fetched age: it is left out
+    of the fetched percentile, never counted as just fetched."""
+    w = _world(tmp_path, "noarrival")
+    assert w.read() is not None
+    for sym in list(w.builder._warm_received_at):
+        del w.builder._warm_received_at[sym]
+    stats = w.builder.last_cycle_stats
+    assert stats["prio_fetched_p90_s"] == 0.0           # the first read: every row arrived just now
+    builder = w.builder
+    builder._log_warm_priority(frozenset(w.builder._warm_cache), dict(builder._warm_cache),
+                               w.state["t"], w.state["t"])
+    assert builder.last_cycle_stats["prio_fetched_p90_s"] is None
+
+
+def test_a_truthy_long_term_enabled_that_is_not_true_got_a_priority_window(tmp_path, monkeypatch):
+    """Every other reader of ``long_term_enabled`` in ``app.py`` tests ``is True``, so a settings row
+    that holds a string (``"false"`` is truthy) or a number does not turn the strategy on. The
+    band must agree: it passes a window only for ``True``."""
+    import tbot.app as app_module
+    real_load = app_module.load_config
+
+    def load(env=None):
+        config = real_load(env)
+        config["long_term_enabled"] = "false"            # truthy, and not True
+        return config
+
+    monkeypatch.setattr(app_module, "load_config", load)
+    band = _band_given_to_the_builder(tmp_path, monkeypatch)
+    assert not band.has_priority
 
 
 # ================================================================== the model

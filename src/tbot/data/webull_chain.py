@@ -1187,9 +1187,10 @@ class SelectionBand:
     reserved share of the warm batches (:data:`WARM_PRIORITY_BATCHES`). All four, or none: none is the
     tier as it was (one class, stalest first). A partial window is refused with a reason, never
     completed; an inverted one (min above max) holds no contract, which is the tier as it was. The
-    delta is the builder's best known ``abs(delta)`` (a cached vendor value regardless of age, else the
-    Black-Scholes estimate, as :meth:`WebullChainBuilder._tradeable_band` reads it). It changes the ORDER
-    of warm requests only: never the hot band, never what is a hot contract, never the request count."""
+    delta is the builder's best known ``abs(delta)``: the vendor delta it still holds (it keeps one
+    :data:`DELTA_CACHE_MAX_AGE_S`, 600 s, after the answer arrived), else the Black-Scholes estimate. It
+    changes the ORDER of warm requests only: never the hot band, never what is a hot contract, never
+    the request count."""
 
     def __post_init__(self) -> None:
         window = (self.priority_min_dte, self.priority_max_dte,
@@ -2022,7 +2023,10 @@ class WebullChainBuilder:
             # until the warm pass has run (unknown is not zero). `prio_rows` is how many of them
             # the book holds, and the three ages are over those rows by the VENDOR's own stamp at
             # this read's ingest instant, which is what R9 reads (`None` when no row carries a usable
-            # stamp). `prio_unstamped` counts the rows whose stamp could not be used.
+            # stamp). `prio_fetched_p90_s` is the 90th percentile of how long ago those rows
+            # ARRIVED (this builder's own clock, `_warm_received_at`), so a vendor stamp that stopped
+            # moving (old stamp, recent arrival) can be told from a slow rotation (both old).
+            # `prio_unstamped` counts the rows whose stamp could not be used.
             "prio_size": None,
             "prio_asked": None,
             "prio_answered": None,
@@ -2030,6 +2034,7 @@ class WebullChainBuilder:
             "prio_age_p50_s": None,
             "prio_age_p90_s": None,
             "prio_age_max_s": None,
+            "prio_fetched_p90_s": None,
             "prio_unstamped": None,
             "listing_size": len(listing),
             # `None`, never `0` (FU-2 round-2 verifier N1, "unknown is not
@@ -2362,7 +2367,7 @@ class WebullChainBuilder:
         # monitor's (`webull_quality_monitor.py`, READ_OK, read for its hot/warm counts, request count
         # and age) and keeps its exact format; this one starts differently and matches none of the
         # monitor's patterns.
-        self._log_warm_priority(prio_syms, warm_only, ingest_ts)
+        self._log_warm_priority(prio_syms, warm_only, ingest_ts, now)
 
         return ChainSnapshot(
             source=SOURCE_NAME,
@@ -3015,12 +3020,17 @@ class WebullChainBuilder:
 
         Inside the window when the days to expiry (from the market's own date, Eastern) are between
         ``priority_min_dte`` and ``priority_max_dte`` and the best known ``abs(delta)`` is between
-        ``priority_delta_min`` and ``priority_delta_max``. The delta is read like
-        :meth:`_tradeable_band` reads it: a cached vendor value regardless of its age (``max_age_s=None``),
-        else the Black-Scholes estimate, so a row does not leave the class every time its cached delta ages
-        past :data:`DELTA_CACHE_MAX_AGE_S`. A row whose delta cannot be estimated is not in the class:
-        unknown is not inside the window (and :func:`select_universe` keeps such a row out of both tiers
-        anyway). Never a hot row: the caller passes only rows the hot band did not take. Pure."""
+        ``priority_delta_min`` and ``priority_delta_max``. The delta is the best one the builder has: the
+        vendor delta its cache still holds, else the Black-Scholes estimate at the learned at-the-money
+        volatility. The cache is not unlimited: :meth:`_prune_memory` drops each cached delta
+        :data:`DELTA_CACHE_MAX_AGE_S` (600 s) after its answer arrived, at the start of every read, so a row
+        last answered more than ten minutes ago is classified by the estimate, as :func:`select_universe`
+        classifies it. ``max_age_s=None`` here only means this method adds no age limit of its own to what
+        the cache holds (the way :meth:`_tradeable_band` reads it). A window row is asked every few
+        minutes, so its cached delta is normally the vendor's; a rest row's is often the estimate. A row
+        whose delta cannot be estimated is not in the class: unknown is not inside the window (and
+        :func:`select_universe` keeps such a row out of both tiers anyway). Never a hot row: the caller
+        passes only rows the hot band did not take. Pure."""
         band = self._band
         if not band.has_priority:
             return frozenset()
@@ -3056,28 +3066,36 @@ class WebullChainBuilder:
         return prio[:prio_take] + rest[:rest_take]
 
     def _log_warm_priority(self, prio_syms: frozenset[str], warm_only: Mapping[str, VendorQuote],
-                           ingest_ts: dt.datetime) -> None:
+                           ingest_ts: dt.datetime, now: dt.datetime) -> None:
         """Record, and log on its own line, how old the priority rows in this book are (9b).
 
-        Age is ``ingest_ts`` minus the row's own vendor stamp, the age R9 reads for the contract
-        (never the arrival time, never zero for a row that carries no usable stamp: that row is counted
-        as unstamped and left out of the percentiles). Written once a read that shipped a book, and
-        only when the band names a priority window and some warm row is inside it. Never raises."""
+        Two ages. The VENDOR-stamp age is ``ingest_ts`` minus the row's own stamp, the age R9 reads for
+        the contract; a row that carries no usable stamp is counted as unstamped and left out of the
+        percentiles (never zero). The FETCHED age is ``now`` minus the instant this builder received the
+        row (``_warm_received_at``): it says how long the rotation left the row, whatever its stamp says,
+        so a vendor stamp that stopped moving (old stamp, recent fetch) can be told from a slow rotation
+        (both old). A row with no recorded arrival has no fetched age and is left out of that figure.
+        Written once a read that shipped a book, and only when the band names a priority window and some
+        warm row is inside it. Never raises."""
         try:
             stats = self.last_cycle_stats
             if stats is None or not prio_syms:
                 return
-            rows = [a for s, a in warm_only.items() if s in prio_syms]
+            rows = {s: a for s, a in warm_only.items() if s in prio_syms}
             ages: list[float] = []
-            for a in rows:
+            for a in rows.values():
                 stamp = _usable_stamp(a.quote_time, ingest_ts)
                 if stamp is not None:
                     ages.append(max(0.0, (ingest_ts - stamp).total_seconds()))
             ages.sort()
+            fetched = sorted(max(0.0, (now - got).total_seconds()) for s in rows
+                             if (got := self._warm_received_at.get(s)) is not None)
             p50, p90 = _percentile(ages, 0.5), _percentile(ages, 0.9)
             oldest = ages[-1] if ages else None
+            fetched_p90 = _percentile(fetched, 0.9)
             stats["prio_rows"] = len(rows)
             stats["prio_age_p50_s"], stats["prio_age_p90_s"], stats["prio_age_max_s"] = p50, p90, oldest
+            stats["prio_fetched_p90_s"] = fetched_p90
             stats["prio_unstamped"] = len(rows) - len(ages)
 
             def show(v: float | None) -> str:
@@ -3085,9 +3103,9 @@ class WebullChainBuilder:
 
             log.info(
                 "webull_chain: warm priority: asked %d of %d, rows held %d of %d, age (vendor "
-                "stamp) p50 %s p90 %s max %s, unstamped %d",
+                "stamp) p50 %s p90 %s max %s, fetched p90 %s, unstamped %d",
                 stats["prio_asked"] or 0, len(prio_syms), len(rows), len(prio_syms), show(p50),
-                show(p90), show(oldest), len(rows) - len(ages))
+                show(p90), show(oldest), show(fetched_p90), len(rows) - len(ages))
         except Exception:
             log.warning("webull_chain: could not write the warm priority line")
 

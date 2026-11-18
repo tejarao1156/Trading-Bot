@@ -11009,7 +11009,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                         "priority_max_dte": int(config["long_term_max_dte"]),
                         "priority_delta_min": float(config["single_leg_delta_min"]),
                         "priority_delta_max": float(config["single_leg_delta_max"])}
-                       if config["long_term_enabled"] else {})),
+                       if config.get("long_term_enabled") is True else {})),
             )
         else:
             log.error("%s is set, but the shared Webull reader could not be "
