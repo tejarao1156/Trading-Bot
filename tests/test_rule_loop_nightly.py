@@ -892,13 +892,16 @@ def test_a_lock_stamped_in_the_future_made_every_session_final(tmp_path):
 
 # ---------------------------------------------------- the learner step and the drift check (L8a)
 def test_the_nightly_report_dropped_the_tier_drift_check(night):
-    """T3.8: the report says how many sessions the own book and the bought data share, and reads
-    "insufficient" under 30. This site names no bought-data cache, so there is none to compare."""
+    """T3.8: the report reads "insufficient" under 30 sessions. The bought-tier replay of the
+    controls is not built, so no session can be compared: the bought-data cache is not scanned
+    (a nightly scan of the vendor files would cost for nothing) and the line says so."""
     body = json.loads((night["site"].out / "rule_loop" / "latest.json").read_text())
     drift_ = body["tier_drift"]
     assert drift_["status"] == "insufficient" and drift_["sessions"] == 0 and drift_["floor"] == 30
     assert drift_["reads"].startswith("insufficient (0 sessions)")
-    assert "no bought-data cache was named" in drift_["reads"]
+    assert "T1.4 bought.py) is not built" in drift_["reads"]
+    assert "the bought-data cache is not scanned" in drift_["reads"]
+    assert drift_["scanned"] is False
     assert "never a pooled result" in drift_["label"]
 
 

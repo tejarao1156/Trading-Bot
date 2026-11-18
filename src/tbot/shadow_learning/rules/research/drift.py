@@ -25,6 +25,11 @@ picker's band, labelled computed (plan T1.4, ``bought.py``). That loop is not bu
 function that WOULD compare (:func:`check`) is complete and tested with a stand-in for the missing
 loop; building ``bought.py`` and passing it in is all that is left.
 
+Because nothing can be compared yet, **the nightly does not scan the bought-data cache at all**
+(``nightly._tier_drift``): a scan reads the end of every cached file, and the whole of a compressed
+one, every night, to report a number that cannot move. Its report line says the scan is skipped and
+why. Once a bought-tier replay exists and is passed to the check, the cache is scanned.
+
 **Not claimed:** that the two tiers agree or disagree. Today nothing is compared.
 
 Nothing here reads the clock, opens a socket, buys data or writes a file: it returns a report that

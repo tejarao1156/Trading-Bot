@@ -6,6 +6,7 @@ Nothing here touches ``~/.trading-bot``.
 """
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import json
 import random
@@ -149,10 +150,10 @@ def test_a_p_just_under_the_holm_line_was_not_a_candidate_on_a_first_run(world, 
             as_of=learner.as_of_cutoff(world.conn))[0]), learner.allowed_variables()))
     assert n_now >= 5
 
-    def stub(low, high, *, resamples, seed, sign=0):
-        return 4.0, 0.049 / n_now
+    def stub(low, high, *, sign=0):
+        return 4.0, 0.049 / n_now, 29
 
-    monkeypatch.setattr(learner, "permutation_p", stub)
+    monkeypatch.setattr(learner, "clustered_p", stub)
     out = world.run()
     assert out.family_size == n_now
     assert world.state()["runs"][-1]["candidates"], "p x family just under 0.05 is a candidate"
@@ -171,8 +172,8 @@ def test_a_split_tried_on_an_earlier_run_left_the_family(world, monkeypatch):
                                 "runs": [{"month": "2026-10", "tested": 40, "status": "no_finding",
                                           "at": "2026-10-31T22:00:00+00:00"}],
                                 "last_check": None}))
-    monkeypatch.setattr(learner, "permutation_p",
-                        lambda low, high, *, resamples, seed, sign=0: (4.0, 0.049 / n_now))
+    monkeypatch.setattr(learner, "clustered_p",
+                        lambda low, high, *, sign=0: (4.0, 0.049 / n_now, 29))
     out = world.run()
     assert out.family_size == n_now + 40
     run = world.state()["runs"][-1]
@@ -271,9 +272,7 @@ def test_the_split_boundary_read_an_outcome(world):
     assert windows.boundary == days[29]
     assert max(lot.opened_session for lot in windows.fit) == days[29]
     assert min(lot.opened_session for lot in windows.confirm) == days[30]
-    flipped = learner.split_windows([learner.ClosedLot(
-        lot.lot_no, lot.opened_session, lot.opened_at, lot.closed_at, -lot.pnl, lot.values)
-        for lot in lots])
+    flipped = learner.split_windows([dataclasses.replace(lot, pnl=-lot.pnl) for lot in lots])
     assert flipped.boundary == windows.boundary, "the boundary does not depend on P&L"
 
 
@@ -593,18 +592,18 @@ def test_the_last_judgeable_registration_was_not_about_10_aug_2027():
     assert dt.date(2027, 8, 5) <= last <= dt.date(2027, 8, 12), last
 
 
-def test_a_finding_after_the_last_judgeable_date_said_it_could_be_judged_in_the_period(world):
+def test_a_finding_after_the_last_judgeable_date_said_it_could_be_judged_in_the_period_at_best(world):
     build(world)
     late = dt.datetime(2027, 9, 1, 18, 0, tzinfo=NOW.tzinfo)
     # the lots are the same; only the month differs
     out = world.run(now=late)
-    assert out.finding is not None and out.finding["judgeable_in_period"] is False
+    assert out.finding is not None and out.finding["judgeable_in_period_at_best"] is False
 
 
-def test_a_finding_before_the_last_judgeable_date_said_it_could_not_be_judged_in_the_period(world):
+def test_a_finding_before_the_last_judgeable_date_said_it_could_not_be_judged_in_the_period_at_best(world):
     build(world)
     out = world.run()
-    assert out.finding["judgeable_in_period"] is True
+    assert out.finding["judgeable_in_period_at_best"] is True
 
 
 def test_the_run_record_did_not_say_why_no_exit_was_analysed(world):
@@ -634,7 +633,7 @@ def test_the_mistake_report_called_a_description_a_finding(world):
     rule = build(world, sessions=10, per_day=6)                 # 60 lots
     text = learner.mistake_text(world.conn, rule.rule_id, 1, TIER)
     assert text.startswith("60 closed lots (descriptive, not a finding)")
-    assert "net $" in text and "exits" in text and "30 lots a side" in text
+    assert "net $" in text and "exits" in text and "30 lots and 15 sessions a side" in text
 
 
 def test_the_mistake_report_with_no_session_did_not_say_so(world):

@@ -53,6 +53,7 @@ class World:
     parents: dict[str, sc.Rule] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
         self.out_dir = self.root / "out"
         self.rules_root = self.out_dir / "rules"
         self.trials = write_trials(self.root, 3)
@@ -87,7 +88,8 @@ class World:
              hold_days: int = 0, seed: int = 1, counted: int = 1, basis: str = "recorded",
              iv: Callable[[random.Random], float | None] | None = None,
              dte: Callable[[int, random.Random], int] | None = None,
-             cost: Callable[[random.Random], float] | None = None) -> None:
+             cost: Callable[[random.Random], float] | None = None,
+             gap_minutes: int = 10) -> None:
         """Closed lots for ``rule``: ``per_day`` a session, the entry delta cycling through
         :data:`DELTAS`. ``pnl(index, delta, day, rng)`` is the lot's whole net. A lot closes
         ``hold_days`` trading days after it opened (0 = the same session, an hour later)."""
@@ -99,10 +101,10 @@ class World:
                 no = self._lot_no.get(rule.rule_id, 0) + 1
                 self._lot_no[rule.rule_id] = no
                 delta = DELTAS[(no - 1) % len(DELTAS)]
-                opened = session_for(day).open + dt.timedelta(minutes=20 + 10 * k)
+                opened = session_for(day).open + dt.timedelta(minutes=20 + gap_minutes * k)
                 if hold_days:
                     close_day = every[every.index(day) + hold_days]
-                    closed = session_for(close_day).open + dt.timedelta(minutes=60 + 10 * k)
+                    closed = session_for(close_day).open + dt.timedelta(minutes=60 + gap_minutes * k)
                 else:
                     close_day = day
                     closed = opened + dt.timedelta(minutes=60)
@@ -133,13 +135,20 @@ class World:
             loop_db.insert_rows(self.conn, "lot", lot_rows)
             loop_db.insert_rows(self.conn, "exit_value", value_rows)
 
-    def run(self, *, now: dt.datetime = NOW, dead=REAL, retired: set[str] | None = None,
-            resamples: int = 2000) -> learner.LearnerOutcome:
+    def run(self, *, now: dt.datetime = NOW, dead=REAL, retired: set[str] | None = None
+            ) -> learner.LearnerOutcome:
         return learner.run_monthly(
             self.conn, out_dir=self.out_dir, rules_root=self.rules_root, trials_json=self.trials,
             registry=self.registry(), retired=retired or set(),
-            dead_families=real_dead_families() if dead is REAL else dead, tier=TIER, now=now,
-            resamples=resamples)
+            dead_families=real_dead_families() if dead is REAL else dead, tier=TIER, now=now)
+
+    def stage(self, rule: sc.Rule, stage: str, *, at: dt.datetime | None = None) -> None:
+        """A stage row for ``rule``'s version, as the nightly's stage gates write one."""
+        with loop_db.transaction(self.conn):
+            loop_db.insert_rows(self.conn, "stage", [{
+                "rule_id": rule.rule_id, "version": rule.version, "rule_hash": rule.rule_hash,
+                "stage": stage, "entered_at": loop_db.utc_iso(at or REGISTERED),
+                "reason": "a test"}])
 
     def state(self) -> dict:
         return json.loads(learner.state_path(self.out_dir).read_text())

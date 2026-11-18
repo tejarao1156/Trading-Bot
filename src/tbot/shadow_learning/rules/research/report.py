@@ -231,12 +231,6 @@ def _cutoff_iso(conn, session_iso: str) -> str | None:
     return json.loads(row[0]).get("cutoff_utc")
 
 
-def _closed_lots_all(conn, rule_id: str, version: int, tier: str) -> int:
-    return int(conn.execute(
-        "SELECT COUNT(DISTINCT lot_no) FROM lot WHERE rule_id = ? AND version = ? AND tier = ? "
-        "AND status = 'closed' AND counted = 1", (rule_id, version, tier)).fetchone()[0])
-
-
 def _funnel(conn, inputs: ReportInputs) -> dict[str, int]:
     ids = {(r.rule_id, r.version) for r in inputs.rules}
     reached = {s: set() for s in ("S0", "S3", "S4", "S5", "S6")}

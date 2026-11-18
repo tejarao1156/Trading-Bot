@@ -34,7 +34,7 @@ def config(world: World, **over) -> n.NightlyConfig:
     kw = dict(out_dir=world.out_dir, data_dir=world.root / "data", book_root=world.root / "book",
               rules_root=world.rules_root, trials_json=world.trials,
               config_cache=world.root / "config_cache.json",
-              dead_families_path=REAL_FORMAT_DEAD_FAMILIES, learner_resamples=2000)
+              dead_families_path=REAL_FORMAT_DEAD_FAMILIES)
     kw.update(over)
     return n.NightlyConfig(**kw)
 
@@ -123,7 +123,7 @@ def test_a_failing_drift_check_stopped_the_report(world, monkeypatch):
     def boom(**k):
         raise RuntimeError("a bug in the drift check")
     monkeypatch.setattr(n.drift, "check", boom)
-    out = n._tier_drift(world.conn, config(world), {}, "no cache")
+    out = n._tier_drift(world.conn, config(world), bought_replay=lambda day: {})
     assert out["status"] == "insufficient" and out["sessions"] == 0
     assert out["reads"].startswith("insufficient (0 sessions): the drift check failed")
     assert "RuntimeError" in out["reads"]
