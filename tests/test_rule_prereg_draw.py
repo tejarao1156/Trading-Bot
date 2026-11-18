@@ -312,6 +312,8 @@ def frozen(tmp_path_factory):
 
 def _rule(frozen, name="long_term@one_a_day", **exit_changes):
     raw = seed_rule(name)
+    if exit_changes:                  # a changed exit no longer equals the strategy: no paper setting
+        raw["paper_setting"] = None
     raw["exit"] = {**raw["exit"], **exit_changes}
     rule = sc.validate_rule(raw, frozen=frozen, dead_families=real_dead_families())
     assert isinstance(rule, sc.Rule), getattr(rule, "reason", "")
