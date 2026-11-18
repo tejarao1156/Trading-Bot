@@ -33,6 +33,7 @@ import pytest
 
 import tbot.data.webull_chain as wc
 import tbot.data.webull_quotes as wq
+from tbot.data.chain_router import SourceNotDue
 from tbot.data.webull_chain import WebullChainBuilder
 from tests.test_the_open_time_breaker import (
     _Api,
@@ -370,6 +371,28 @@ def test_a_worker_exception_text_reached_the_log(tmp_path, caplog):
     with caplog.at_level(logging.DEBUG):
         _ask(b, _syms(40))
     assert secret not in caplog.text
+
+
+def test_a_worker_exception_was_said_to_be_counted_toward_the_breaker_but_was_not(tmp_path, caplog):
+    """The log line and the code note said a worker that raises is "counted as that batch's
+    failure"; the dispatcher skips that batch BEFORE the count (``attempt is None``), so the
+    reader's breaker is never told. The code is right and the words were wrong: a raise is a
+    fault in our own code or in the parsing of an answer, not evidence about the host, and
+    three of them must not open a breaker that means "the host is dead" (the dashboard and the
+    capability ladder read it so). So the batch returns no rows, the other batches are counted
+    in send order around it, and the line says exactly that."""
+    clock = _Clock()
+    reader = ScriptReader(lambda n, batch: "raise" if n == 2 else "ok")
+    b = _builder(reader, tmp_path, concurrency=3, clock=clock)
+    _sim(b, clock)
+    with caplog.at_level(logging.WARNING, logger="tbot.data.webull_chain"):
+        out, asked = _ask(b, _syms(100), clock=clock)
+    assert reader.settled == [1, 3, 4, 5], "the raised batch was counted, or the others were not"
+    assert len(out) == 80 and asked == _syms(100)
+    said = [r.getMessage() for r in caplog.records if "a snapshot batch of" in r.getMessage()]
+    assert len(said) == 1 and "RuntimeError" in said[0]
+    assert "not counted toward the reader's breaker" in said[0]
+    assert "counted as that batch's failure" not in said[0], "the line says it was counted"
 
 
 # ============================================================ one counted retry
@@ -751,6 +774,155 @@ def test_parallel_opened_the_breaker_where_serial_order_would_not(tmp_path, monk
             assert state(q) == state(ref), f"diverged on {seq}"
             n_runs += 1
     assert n_runs == 4 + 16 + 64 + 256
+
+
+# ============================================================ the two log lines
+BOOT_LINE = "webull_chain: option snapshots at boot: in flight %d, retries %d, cap %d a minute"
+READ_LINE = "webull_chain: option snapshots this read: in flight %d, retries used %d, requests %d"
+_CHAIN_LOGGER = "tbot.data.webull_chain"
+
+
+def _said(caplog, needle):
+    return [r.getMessage() for r in caplog.records if needle in r.getMessage()]
+
+
+def test_the_boot_did_not_say_how_many_requests_would_be_in_flight(tmp_path, caplog):
+    """Once, when the builder is made, from the builder's OWN values (not the module constants):
+    how many requests it keeps in flight, how many retries can really happen, and the cap."""
+    with caplog.at_level(logging.INFO, logger=_CHAIN_LOGGER):
+        _builder(ScriptReader(), tmp_path, concurrency=4, retries=1, cap=100)
+    assert _said(caplog, "at boot") == [BOOT_LINE % (4, 1, 100)]
+
+
+def test_the_boot_line_counted_retries_that_cannot_happen_at_one_in_flight(tmp_path, caplog):
+    """At 1 the old loop runs and asks nothing twice, whatever ``retries`` holds: 0, not 2."""
+    with caplog.at_level(logging.INFO, logger=_CHAIN_LOGGER):
+        _builder(ScriptReader(), tmp_path, concurrency=1, retries=2)
+    assert _said(caplog, "at boot") == [BOOT_LINE % (1, 0, 240)]
+
+
+def test_the_boot_line_counted_lanes_a_reader_without_the_ordered_calls_cannot_use(
+    tmp_path, caplog,
+):
+    """A reader with no ``snapshot_attempt`` is always asked one batch at a time. The line says
+    1 and 0, and names the setting it did not use. (It does not use the phrase of the first
+    read's own warning, which the plan's error list counts.)"""
+    with caplog.at_level(logging.INFO, logger=_CHAIN_LOGGER):
+        _builder(OnlySnapshot(), tmp_path, concurrency=6, retries=2)
+    said = _said(caplog, "at boot")
+    assert len(said) == 1
+    assert said[0].startswith(BOOT_LINE % (1, 0, 240))
+    assert "configured 6" in said[0] and "asking one batch at a time" not in said[0]
+    assert not _said(caplog, "snapshot_attempt/settle_snapshot_attempt"), \
+        "the first read's own warning was moved to boot"
+
+
+def test_the_boot_line_read_the_shipped_constants_when_asked_for_nothing(
+    real_chain_concurrency, tmp_path, caplog,
+):
+    with caplog.at_level(logging.INFO, logger=_CHAIN_LOGGER):
+        WebullChainBuilder(ScriptReader(), tmp_path, rate_ledger_dir=tmp_path / "rate")
+    assert _said(caplog, "at boot") == [BOOT_LINE % (6, 2, 240)]
+
+
+def test_the_log_lines_were_written_in_app_py(tmp_path):
+    """Both lines belong to the builder (R4 stays apart from the staging change to ``app.py``):
+    the words are in ``webull_chain.py`` and nowhere in ``app.py``."""
+    import pathlib
+
+    chain_src = pathlib.Path(wc.__file__).read_text()
+    app_src = (pathlib.Path(wc.__file__).parent.parent / "app.py").read_text()
+    for words in ("option snapshots at boot", "option snapshots this read"):
+        assert words in chain_src
+        assert words not in app_src
+
+
+class OrderedFake(FakeReader):
+    """A fake reader for ``fetch`` with the two ordered calls. ``stall`` says which requests
+    time out: ``"first"`` the very first one sent, ``"all"`` every one, ``None`` none."""
+
+    def __init__(self, *a, stall=None, **k):
+        super().__init__(*a, **k)
+        self.stall = stall
+        self.attempts: list[list[str]] = []
+        self._l = threading.Lock()
+
+    def snapshot_attempt(self, symbols):
+        with self._l:
+            first = not self.attempts
+            self.attempts.append(list(symbols))
+        if self.stall == "all" or (self.stall == "first" and first):
+            return Att({}, timed_out=True, kind="timeout", error=TimeoutError())
+        return Att(self.snapshot(symbols))
+
+    def settle_snapshot_attempt(self, att):
+        pass
+
+
+def _fetch_book(tmp_path, sub, concurrency, **reader_kw):
+    rows, answers = [], {}
+    stamp = BOOK_NOW - dt.timedelta(seconds=2)
+    for strike in [60 + 0.5 * i for i in range(161)]:
+        for right in ("C", "P"):
+            sym = f"TSLA261020{right}00{int(strike * 1000):06d}"
+            rows.append(_raw(sym))
+            answers[sym] = VendorAnswer(
+                _q(sym, "TSLA", EXPIRY, right, strike, delta=0.50, iv=0.76), stamp)
+    reader = OrderedFake(listing_pages=[rows], answers=answers,
+                         stock=_stock({"t": BOOK_NOW}), **reader_kw)
+    (tmp_path / sub).mkdir()
+    b = WebullChainBuilder(
+        reader, tmp_path / sub, rate_ledger_dir=tmp_path / sub / "rate",
+        concurrency=concurrency, wall_clock=lambda: BOOK_NOW)
+    return b, reader
+
+
+def test_a_read_did_not_say_how_many_requests_were_in_flight_or_retried(tmp_path, caplog):
+    """One line a read, from the read itself: the most requests in flight at once, the retries
+    the read used and the option requests it sent (retries included). One request stalls and is
+    asked again, so: retries used 1, one request more than there are batches."""
+    b, reader = _fetch_book(tmp_path, "p", 6, stall="first")
+    with caplog.at_level(logging.INFO, logger=_CHAIN_LOGGER):
+        book = b.fetch(BOOK_NOW)
+    assert book is not None
+    batches = {tuple(a) for a in reader.attempts}
+    assert len(batches) >= 6, "the fixture is too small to keep 6 in flight"
+    assert len(reader.attempts) == len(batches) + 1
+    assert _said(caplog, "option snapshots this read") == [
+        READ_LINE % (6, 1, len(batches) + 1)]
+
+
+def test_a_read_at_one_in_flight_said_it_was_parallel(tmp_path, caplog):
+    """The old path is told from the new one by the line: at 1 it says in flight 1, no retries."""
+    b, reader = _fetch_book(tmp_path, "s", 1)
+    with caplog.at_level(logging.INFO, logger=_CHAIN_LOGGER):
+        book = b.fetch(BOOK_NOW)
+    assert book is not None and reader.attempts == []
+    assert len(reader.snapshot_calls) >= 6
+    assert _said(caplog, "option snapshots this read") == [
+        READ_LINE % (1, 0, len(reader.snapshot_calls))]
+
+
+def test_a_refused_read_said_nothing_about_its_requests(tmp_path, caplog):
+    """The read that is refused (every request stalls, coverage 0) is the one the line is for.
+    Retries used: two for each batch."""
+    b, reader = _fetch_book(tmp_path, "r", 6, stall="all")
+    with caplog.at_level(logging.INFO, logger=_CHAIN_LOGGER):
+        book = b.fetch(BOOK_NOW)
+    assert book is None
+    batches = {tuple(a) for a in reader.attempts}
+    assert len(reader.attempts) == 3 * len(batches)
+    assert _said(caplog, "option snapshots this read") == [
+        READ_LINE % (min(6, len(batches)), 2 * len(batches), 3 * len(batches))]
+
+
+def test_a_read_that_asked_nothing_wrote_a_read_line(tmp_path, caplog):
+    """A read the open breaker stopped before any request left has no requests to describe."""
+    b, reader = _fetch_book(tmp_path, "n", 6)
+    reader.breaker = "api.example: breaker open (30s)"
+    with caplog.at_level(logging.INFO, logger=_CHAIN_LOGGER), pytest.raises(SourceNotDue):
+        b.fetch(BOOK_NOW)
+    assert not _said(caplog, "option snapshots this read")
 
 
 # ============================================================ the model at today's latencies
