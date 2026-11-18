@@ -528,7 +528,8 @@ def test_an_order_reached_a_venue_without_passing_through_the_engine():
             continue
         text = path.read_text()
         if ".submit(" in text:
-            if rel in THREAD_POOL_ONLY and not _venue_submit_problems(text):
+            package = ".".join(["tbot", *rel.split("/")[:-1]])
+            if rel in THREAD_POOL_ONLY and not _venue_submit_problems(text, package):
                 continue
             callers.add(rel)
     assert callers == {"engine.py", "shadow_learning/research/lab.py"}, callers
@@ -537,37 +538,144 @@ def test_an_order_reached_a_venue_without_passing_through_the_engine():
 # R4 (17 Nov 2026): the option-chain reader sends its price requests on a thread pool,
 # ``self._pool.submit(fn, *args)`` on a ``concurrent.futures.ThreadPoolExecutor``. That is
 # Python's executor starting a thread, not an order. The file is exempt only while every
-# ``.submit(`` in it is on ``self._pool``, ``self._pool`` is built as a ThreadPoolExecutor, and
-# the file imports nothing from ``tbot.broker``. Anything else puts it back in the set above.
+# ``.submit(`` in it is on ``self._pool``, exactly one class owns an attribute named ``_pool`` and
+# builds it as a ThreadPoolExecutor, every submit sits in that class, and the file imports nothing
+# from ``tbot.broker`` in any spelling (absolute, ``from tbot import broker``, relative, dynamic).
+# Anything else puts it back in the set above. (Tightened 18 Nov 2026, item 13: the first version
+# let a relative or ``from tbot import broker`` import and a second class with a ``_pool`` through.)
 THREAD_POOL_ONLY = frozenset({"data/webull_chain.py"})
 
 
-def _venue_submit_problems(text):
-    """Why a file's ``.submit(`` calls might reach a venue; empty when every one is a thread pool."""
+def _is_broker_module(name):
+    return name == "tbot.broker" or name.startswith("tbot.broker.")
+
+
+def _dotted(node):
+    """``a.b.c`` for a chain of attribute reads on a name, else ``None``."""
+    import ast
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+        return ".".join(reversed(parts))
+    return None
+
+
+def _import_problems(node, package):
+    """What an import statement could bring in from ``tbot.broker``, by name or by position.
+
+    Judged on the ABSOLUTE module: a relative import is resolved against ``package`` (the dotted
+    package of the file the text came from, ``tbot.data`` for ``data/webull_chain.py``), and every
+    imported NAME is joined to its module (``from tbot import broker`` is ``tbot.broker``). A relative
+    import that leaves the package, and any star import, cannot be read and is a problem."""
+    import ast
+    if isinstance(node, ast.Import):
+        return ["imports tbot.broker" for a in node.names if _is_broker_module(a.name)]
+    problems = []
+    base = node.module or ""
+    if node.level:
+        parts = package.split(".") if package else []
+        keep = len(parts) - (node.level - 1)
+        if keep < 1:
+            return [f"a relative import ({'.' * node.level}{node.module or ''}) leaves the package"]
+        base = ".".join(parts[:keep] + ([node.module] if node.module else []))
+    for alias in node.names:
+        if alias.name == "*":
+            problems.append(f"a star import from {'.' * node.level}{node.module or ''}")
+            continue
+        if _is_broker_module(base) or _is_broker_module(f"{base}.{alias.name}"):
+            problems.append("imports tbot.broker")
+    return problems
+
+
+def _venue_submit_problems(text, package="tbot.data"):
+    """Why a file's ``.submit(`` calls might reach a venue; empty when every one is a thread pool.
+
+    Three things must all hold. (1) The file imports nothing from ``tbot.broker``, in any spelling:
+    absolute, ``from tbot import broker``, relative (resolved against ``package``), ``import tbot`` then
+    ``tbot.broker...``, ``__import__`` or ``importlib.import_module``. (2) Exactly ONE class has an
+    attribute named ``_pool`` and it is a ``ThreadPoolExecutor``; a second class with a ``_pool`` (a
+    venue called ``_pool`` passed both checks of the first version of this guard), a class-level or
+    annotated ``_pool``, one set from outside a class or by ``setattr`` is a problem. (3) Every
+    ``.submit(`` is on ``self._pool`` and sits inside the class that owns it."""
     import ast
     tree = ast.parse(text)
     problems = []
-    pool_built = False
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
-            if any(n == "tbot.broker" or n.startswith("tbot.broker.") for n in names):
-                problems.append("imports tbot.broker")
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
-            fn = node.value.func
+
+    class Walk(ast.NodeVisitor):
+        def __init__(self):
+            self.stack = []
+            self.owners = {}       # id(class) -> True
+            self.submit_classes = []
+
+        def visit_ClassDef(self, node):
+            self.stack.append(node)
+            self.generic_visit(node)
+            self.stack.pop()
+
+        def _pool_target(self, target, value):
+            named = ((isinstance(target, ast.Attribute) and target.attr == "_pool")
+                     or (isinstance(target, ast.Name) and target.id == "_pool" and self.stack))
+            if not named:
+                return
+            if not self.stack:
+                problems.append("_pool is set outside a class")
+                return
+            self.owners[id(self.stack[-1])] = True
+            fn = value.func if isinstance(value, ast.Call) else None
             name = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", "")
+            if name != "ThreadPoolExecutor":
+                problems.append("a _pool attribute is not a ThreadPoolExecutor")
+
+        def visit_Assign(self, node):
             for t in node.targets:
-                if (name == "ThreadPoolExecutor" and isinstance(t, ast.Attribute)
-                        and t.attr == "_pool" and getattr(t.value, "id", "") == "self"):
-                    pool_built = True
-        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "submit"):
-            recv = node.func.value
-            if not (isinstance(recv, ast.Attribute) and recv.attr == "_pool"
-                    and getattr(recv.value, "id", "") == "self"):
-                problems.append(f"submit on {ast.dump(recv)[:60]}")
-    if not pool_built:
+                self._pool_target(t, node.value)
+            self.generic_visit(node)
+
+        def visit_AnnAssign(self, node):
+            self._pool_target(node.target, node.value)
+            self.generic_visit(node)
+
+        def visit_Import(self, node):
+            problems.extend(_import_problems(node, package))
+
+        def visit_ImportFrom(self, node):
+            problems.extend(_import_problems(node, package))
+
+        def visit_Attribute(self, node):
+            dotted = _dotted(node)
+            if dotted is not None and _is_broker_module(dotted):
+                problems.append(f"reads {dotted}")
+            self.generic_visit(node)
+
+        def visit_Call(self, node):
+            fn = node.func
+            name = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", "")
+            if name in ("__import__", "import_module"):
+                problems.append(f"a dynamic import ({name})")
+            if (name == "setattr" and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
+                    and node.args[1].value == "_pool"):
+                problems.append("_pool is set with setattr")
+            if isinstance(fn, ast.Attribute) and fn.attr == "submit":
+                recv = fn.value
+                if (isinstance(recv, ast.Attribute) and recv.attr == "_pool"
+                        and getattr(recv.value, "id", "") == "self"):
+                    self.submit_classes.append(id(self.stack[-1]) if self.stack else None)
+                else:
+                    problems.append(f"submit on {ast.dump(recv)[:60]}")
+            self.generic_visit(node)
+
+    walk = Walk()
+    walk.visit(tree)
+    if not walk.owners:
         problems.append("self._pool is not built as a ThreadPoolExecutor")
+    elif len(walk.owners) > 1:
+        problems.append("more than one class has an attribute named _pool")
+    owner = next(iter(walk.owners)) if len(walk.owners) == 1 else None
+    if any(c != owner for c in walk.submit_classes):
+        problems.append("self._pool.submit sits outside the one class that owns _pool")
     return problems
 
 
@@ -575,24 +683,99 @@ def test_a_thread_pool_submit_was_read_as_a_path_to_a_venue():
     """R4's chain reader starts request threads with ``self._pool.submit``; that is not an order."""
     text = (SRC / "data" / "webull_chain.py").read_text()
     assert ".submit(" in text
-    assert _venue_submit_problems(text) == []
+    assert _venue_submit_problems(text, "tbot.data") == []
+
+
+_POOL_CLASS = (
+    "import concurrent.futures as cf\n"
+    "class R:\n"
+    "    def __init__(self):\n"
+    "        self._pool = cf.ThreadPoolExecutor(max_workers=2)\n"
+    "    def go(self, fn):\n"
+    "        return self._pool.submit(fn)\n"
+)
 
 
 def test_a_venue_submit_hidden_in_the_chain_reader_is_still_caught():
     """The exemption holds only for the thread pool: a venue call, a broker import, or a pool that
     is not a ThreadPoolExecutor each puts the file back among the callers."""
-    base = (
-        "import concurrent.futures as cf\n"
-        "class R:\n"
-        "    def __init__(self):\n"
-        "        self._pool = cf.ThreadPoolExecutor(max_workers=2)\n"
-        "    def go(self, fn):\n"
-        "        return self._pool.submit(fn)\n"
-    )
+    base = _POOL_CLASS
     assert _venue_submit_problems(base) == []
     assert _venue_submit_problems(base + "    def buy(self, venue, o):\n        return venue.submit(o)\n")
     assert _venue_submit_problems("from tbot.broker import webull\n" + base)
     assert _venue_submit_problems(base.replace("cf.ThreadPoolExecutor", "make_venue"))
+
+
+def test_a_relative_broker_import_slipped_past_the_pool_guard():
+    """The guard read only absolute imports of ``tbot.broker``. ``from ..broker import x`` in a file
+    under ``tbot/data/`` is the same module, and it passed. The relative import is now resolved
+    against the file's own package (``tbot.data``) before it is judged."""
+    base = _POOL_CLASS
+    for line in ("from ..broker import webull\n",
+                 "from ..broker.webull import WebullBroker\n",
+                 "from .. import broker\n",
+                 "from .. import broker as b\n",
+                 "from ... import broker\n",        # beyond the top of the package: unreadable
+                 "from ..broker.base import Fill as F\n"):
+        assert _venue_submit_problems(line + base), f"slipped past: {line.strip()}"
+    # And the harmless relative imports stay allowed, so the guard is not a blanket ban.
+    assert _venue_submit_problems("from .chain import ChainSnapshot\n" + base) == []
+    assert _venue_submit_problems("from ..compute.greeks import bs_delta\n" + base) == []
+    assert _venue_submit_problems("from .. import compute\n" + base) == []
+
+
+def test_a_from_tbot_import_broker_slipped_past_the_pool_guard():
+    """``from tbot import broker`` has the module name ``tbot`` and the broker in the imported
+    NAME, which the guard did not read. Attribute access through ``import tbot`` and a dynamic
+    import are the same hole by another spelling."""
+    base = _POOL_CLASS
+    for line in ("from tbot import broker\n",
+                 "from tbot import broker as b\n",
+                 "from tbot import config, broker\n",
+                 "import tbot.broker as b\n",
+                 "import tbot.broker.webull\n",
+                 "from tbot import *\n"):
+        assert _venue_submit_problems(line + base), f"slipped past: {line.strip()}"
+    assert _venue_submit_problems(
+        "import tbot\n" + base + "    def buy(self, o):\n        return tbot.broker.webull.go(o)\n")
+    assert _venue_submit_problems(
+        "import importlib\n" + base
+        + "    def buy(self):\n        return importlib.import_module('tbot.broker.webull')\n")
+    assert _venue_submit_problems(base + "    def buy(self):\n        return __import__('tbot.broker')\n")
+    assert _venue_submit_problems("from tbot import config\n" + base) == []
+    assert _venue_submit_problems("from tbot.data.chain import ChainSnapshot\n" + base) == []
+
+
+def test_a_second_class_with_a_pool_attribute_slipped_past_the_pool_guard():
+    """The guard saw "some class builds ``self._pool`` as a ThreadPoolExecutor" and "every submit is on
+    ``self._pool``". A SECOND class with its own ``_pool`` that is a venue satisfied both: its
+    ``self._pool.submit(order)`` was read as the thread pool of the first. Exactly one class may
+    own an attribute named ``_pool``, and every ``self._pool.submit`` must sit in that class."""
+    base = _POOL_CLASS
+    venue = ("class V:\n"
+             "    def __init__(self, venue):\n"
+             "        self._pool = venue\n"
+             "    def buy(self, o):\n"
+             "        return self._pool.submit(o)\n")
+    assert _venue_submit_problems(base + venue)
+    # a second REAL pool is still a second class with a `_pool`
+    second_pool = ("class W:\n"
+                   "    def __init__(self):\n"
+                   "        self._pool = cf.ThreadPoolExecutor(max_workers=1)\n"
+                   "    def go(self, fn):\n"
+                   "        return self._pool.submit(fn)\n")
+    assert _venue_submit_problems(base + second_pool)
+    # a class-level attribute and an annotated one are attributes named `_pool` too
+    assert _venue_submit_problems(base + "class X:\n    _pool = make_venue()\n")
+    assert _venue_submit_problems(base + "class Y:\n    _pool: object = make_venue()\n")
+    # a class that only SUBMITS on a `_pool` it does not own
+    assert _venue_submit_problems(base + "class Z:\n    def go(self, o):\n        return self._pool.submit(o)\n")
+    # a pool set from outside any class, and one set with setattr
+    assert _venue_submit_problems(base + "def wire(obj, venue):\n    obj._pool = venue\n")
+    assert _venue_submit_problems(base + "def wire(obj, venue):\n    setattr(obj, '_pool', venue)\n")
+    # and one class that builds the pool is still fine
+    assert _venue_submit_problems(base) == []
+    assert _venue_submit_problems(base + "class Other:\n    def go(self):\n        return 1\n") == []
 
 
 def test_an_entry_was_submitted_before_the_risk_rules_ran():

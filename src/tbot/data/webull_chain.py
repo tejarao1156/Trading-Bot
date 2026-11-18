@@ -306,6 +306,12 @@ handful in flight is outside anything R4 was reasoned for, whatever the window a
 _MAX_CHAIN_RETRIES = 4
 """The most retries a builder may be given per batch. A value above it is refused."""
 
+_RATE_LIMIT_KIND = "rate_limit"
+"""The ``kind`` the reader gives a request the venue answered with HTTP 429. This module may not import
+the credentialed reader, so it keeps its own copy of the word; ``tests/test_webull_chain_rate_limit_stop.py``
+fails the build if the copy and the reader's own constant ever differ. Read by :meth:`WebullChainBuilder.
+_ask_parallel`: a finished request of this kind stops every further send of that call (item 13, 18 Nov 2026)."""
+
 HOT_MIN_COVERAGE = 0.90
 """Below this fraction of the hot band answered, the cycle is refused outright
 rather than shipped as a partial book. A half-answered hot band is not "the
@@ -2653,9 +2659,19 @@ class WebullChainBuilder:
         answer included, is not retried.
 
         **Stops.** Nothing new is dispatched once the budget is gone, the window is spent,
-        ``request_cap`` requests have gone or the breaker is open. Requests already in flight
-        finish on their own read timeout, so the call returns at most one request's worst case
-        after the last dispatch.
+        ``request_cap`` requests have gone, the breaker is open, or a finished request was
+        answered with a rate limit (HTTP 429). Requests already in flight finish on their own read
+        timeout, so the call returns at most one request's worst case after the last dispatch.
+
+        **A rate-limit answer stops the sending at once (item 13, 18 Nov 2026).** The breaker is
+        told in TICKET order, so a 429 on request k is not counted until every request before it
+        has come back, and until then the breaker is still shut. Before this stop the dispatcher
+        sent fresh batches and queued retries in that gap, after the vendor had said stop. Now the
+        moment a finished request is a 429, nothing more is dispatched in this call and nothing is
+        retried (a retry queued earlier stays unsent). The requests already in flight finish, keep
+        their rows, and every outcome, the 429 included, is still counted in send order exactly as
+        before, so the breaker is told what it was always told. Not locked to paper in code, like
+        the rest of R4.
 
         **A worker that raises** (``snapshot_attempt`` itself raising: the real reader turns every
         venue failure into an attempt with ``error`` set, so this is a fault in our own code, in
@@ -2698,6 +2714,7 @@ class WebullChainBuilder:
         sent = 0                # requests this call has dispatched, retries included
         next_count = 0          # the next ticket to count toward the breaker
         breaker_opened = False  # once true, nothing more is counted and nothing more is sent
+        rate_limited = False    # once true (a finished request was a 429), nothing more is sent
         stop = False
         lanes = self._new_lanes(width)
         try:
@@ -2749,9 +2766,20 @@ class WebullChainBuilder:
                     finished[ticket] = attempt
                     if attempt is None:
                         continue
+                    if getattr(attempt, "kind", None) == _RATE_LIMIT_KIND and not rate_limited:
+                        # The vendor said stop. It is counted later, in send order, like any
+                        # outcome; but the sending stops NOW, not when the count reaches it.
+                        rate_limited = True
+                        stop = True
+                        log.warning(
+                            "webull_chain: a snapshot request was answered with a rate limit "
+                            "(HTTP 429); nothing more is sent this read (%d request(s) still "
+                            "in flight, %d retr%s not sent)", len(in_flight), len(retries),
+                            "y" if len(retries) == 1 else "ies")
                     if attempt.answers:
                         answers.setdefault(index, {}).update(attempt.answers)
-                    elif attempt.timed_out and retried.get(index, 0) < self._chain_retries:
+                    elif (attempt.timed_out and not rate_limited
+                          and retried.get(index, 0) < self._chain_retries):
                         retried[index] = retried.get(index, 0) + 1
                         retries.append(index)
                 while next_count in finished:
