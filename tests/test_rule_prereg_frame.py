@@ -74,7 +74,7 @@ def steady(factor=1.01):
 
 
 # =============================================================================== the closes
-def test_a_session_close_was_filed_under_the_utc_day_or_taken_from_after_hours(tmp_path):
+def test_an_after_hours_print_was_taken_as_the_close(tmp_path):
     """An 18:30 ET print is 23:30 UTC and a 20:30 ET print is 01:30 UTC of the NEXT date: neither
     is the session's close, and the next session is not given one."""
     day, nxt = dt.date(2024, 3, 12), dt.date(2024, 3, 13)
