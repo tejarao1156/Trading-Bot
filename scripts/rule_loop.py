@@ -646,10 +646,18 @@ def _preregister(out: TextIO, args: argparse.Namespace, now: dt.datetime) -> int
          f"tests     sha256 {prereg.tests_sha256(content)}")
     _show_registration(out, content)
     try:
+        earlier = prereg_store.read_registrations(read_root)
+        first = prereg_store.first_purchase(read_root)
         plan = prereg_store.plan(read_root, content)
     except prereg_store.PreregistrationDamaged as exc:
         _say(out, f"REFUSED: the pre-registration record is damaged: {exc}")
         return 1
+    _say(out, f"record    {len(earlier)} earlier registration(s) under {read_root}"
+              + (f", the newest sha256 {earlier[-1].content_sha256}" if earlier else ""),
+         "          first purchase row: none yet, so a changed list is still a correction"
+         if first is None else
+         f"          first purchase row: {first.at.isoformat()} (row {first.seq}: "
+         f"{first.purpose}), so the lists, the tests and every registered rule are locked")
     if plan.kind == "refused":
         _say(out, f"REFUSED: {plan.reason}")
         return 1

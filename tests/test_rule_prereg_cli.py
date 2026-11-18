@@ -152,6 +152,19 @@ def test_the_dry_run_hid_the_lists_it_would_register(home):
     assert "quartile cuts" in out
 
 
+def test_the_dry_run_said_nothing_of_the_lock(home):
+    _, none = run(home, "preregister", "--root", str(home.loop), "--list-size", "8")
+    assert "0 earlier registration(s)" in none and "first purchase row: none yet" in none
+    run(home, "preregister", "--write", "--root", str(home.loop), "--list-size", "8")
+    prereg_store.authorise_purchase(home.loop, at=NOW.replace(hour=NOW.hour + 1),
+                                    purpose="list C block 1")
+    _, locked = run(home, "preregister", "--root", str(home.loop), "--list-size", "8",
+                    now=NOW.replace(hour=NOW.hour + 2))
+    assert "1 earlier registration(s)" in locked
+    assert "first purchase row: 2026-11-17T19:30:00+00:00 (row 1: list C block 1)" in locked
+    assert "locked" in locked
+
+
 def test_the_dry_run_said_nothing_about_the_frame_it_drew_from(home):
     _, out = run(home, "preregister", "--list-size", "8")
     assert f"{len(FRAME)} sessions" in out and "eligible" in out
