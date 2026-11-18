@@ -81,30 +81,37 @@ request conflicts with one, say so before building.
   and `LISTING_REQUESTS_PER_60S` back to 48 in
   `src/tbot/data/webull_chain.py`, then restart. Evidence trail:
   `docs/audit/webull-rate-limits-2026-09-27.md` and commit `e5053c1`.
-  *Raised to 240, 17 Nov 2026 about 15:25 ET (paper account only; the history above stands,
-  where it says 60 read "the value at that date").* The operator, told the limits (this
-  code's own cap of 60 a minute from his 27/28 Oct instruction; 300 on his current plan;
-  1,500 on Premium and 5 WebSocket connections) and asked whether to raise the cap step by
-  step, wrote: "I'll get you the premium with that. Maybe you can hit multiple times and get
-  most of the things right." (`docs/BUILD-STATUS.md`, "In-session authorisations"). So
-  `SNAPSHOT_REQUESTS_PER_60S` and `LISTING_REQUESTS_PER_60S` (`src/tbot/data/webull_chain.py`)
-  are **240**: 80 percent of Webull's documented production limit of 300 per 60 s per endpoint
-  for the Non-Display tier, raised on 17 Oct 2026
-  (https://developer.webull.com/apis/docs/changelog/). The Premium plan's 1,500 a minute is
-  not confirmed per endpoint, so the cap does not go above 240. **This is the first step; the
-  next step needs a measured day with no 429.** **Risk:** a 429 opens the reader's breaker for
-  900 s, a quarter hour with no option book and every held position unpriced; at 240 with six
-  requests in flight and retries the scan can now reach the cap in seconds, and a second
-  process on the key (a restart's outgoing process, a blue-green candidate) can still sum past
-  it. Nothing has run against the vendor at this rate. **Not claimed: that 240 is safe, or
-  that the vendor's window is rolling.** **Rollback:** set both constants back to 60 in
-  `src/tbot/data/webull_chain.py` and restart (60 is the 27/28 Oct state, 48 the one before).
-  It is still a module-level constant: no settings-table row, no `TBOT_*` variable and no prod
-  pin, so a real-money venue's credentials would inherit the 240 unless this is revisited.
-  Tests that pinned 60 now pin 240 with this reason (`tests/test_webull_chain_production_cap.py`
-  and the files that read the constant). The watch's option cap (`watch_bars.py`) and every
-  limiter built at the constant's default follow it.
-- **Webull chain concurrency (R4), 17 Nov 2026, paper account only.** The operator,
+  *Raised to 240, 17 Nov 2026, words written at 15:41 ET (paper account only, as the operator
+  authorised it; not locked to paper in code, see below; the history above stands, where it says
+  60 read "the value at that date").* The operator, told the limits (this code's own cap of 60 a
+  minute from his 27/28 Oct instruction; 300 on his current plan; 1,500 on Premium and 5
+  WebSocket connections) and asked at 15:29 ET whether to raise the cap step by step (60, then
+  120, then 300), wrote at 15:41 ET: "I'll get you the premium with that. Maybe you can hit
+  multiple times and get most of the things right." (`docs/BUILD-STATUS.md`, "In-session
+  authorisations"; the first version of this entry gave the time as "about 15:25 ET", which was
+  wrong). So `SNAPSHOT_REQUESTS_PER_60S` and `LISTING_REQUESTS_PER_60S`
+  (`src/tbot/data/webull_chain.py`) are **240**, in one step and not 120 first: 80 percent of
+  Webull's documented production limit of 300 per 60 s per endpoint for the Non-Display tier,
+  raised on 17 Oct 2026 (https://developer.webull.com/apis/docs/changelog/). **Evidence added
+  17 Nov 2026, 17:04 ET:** the operator's own Webull rate-limit page shows 1,500 requests a
+  minute for option snapshots and for the option contract list (`docs/BUILD-STATUS.md`, the note
+  of 17 Nov 22:21 ET). **The cap stays 240 anyway.** This is the first step; the next step needs
+  a measured day with no 429 and the operator's word, and nothing has run against the vendor at
+  this rate. **Risk:** a 429 opens the reader's breaker for 900 s, a quarter hour with no option
+  book and every held position unpriced; at 240 with six requests in flight and retries the scan
+  can now reach the cap in seconds, and a second process on the key (a restart's outgoing
+  process, a blue-green candidate) can still sum past it. **Not claimed: that 240 is safe, or
+  that the vendor's window is rolling.** **Rollback:** R4 is removed completely by a fast-forward
+  of the live branch to the prepared revert branch `ll/r4-rollback`, then a restart (caps
+  included: they go back to 60, the 27/28 Oct state; 48 is the one before). It is not "set both
+  constants back to 60": that edit would leave the rest of R4 in. The constants are module-level:
+  no settings-table row, no `TBOT_*` variable and **no prod pin**, so a real-money venue's
+  credentials would inherit the 240 unless this is revisited. Tests that pinned 60 now pin 240
+  with this reason (`tests/test_webull_chain_production_cap.py` and the files that read the
+  constant). The watch's option cap (`watch_bars.py`) and every limiter built at the constant's
+  default follow it.
+- **Webull chain concurrency (R4), 17 Nov 2026, authorised on a paper account; not locked to
+  paper in code.** The operator,
   asked about the dead feed ("I see that issue all day. Can you check on it?"), was shown
   this proposal, as he read it: "build R4 tonight, review it, and merge it after the close
   with a restart. Tomorrow, with the bot running the new code, the data-quality monitor
@@ -112,10 +119,26 @@ request conflicts with one, say so before building.
   at a time." The risk was stated with it: "if Webull rate-limits (HTTP 429), the reader
   pauses for 15 minutes with no option prices". The question was "Shall I go ahead with R4
   that way?" and his answer, about 14:27 ET, was "yes" (`docs/BUILD-STATUS.md`, "In-session
-  authorisations"). The design then had 3 requests in flight and one retry. About 15:25 ET,
-  buying Webull's Premium plan, he widened it: "I'll get you the premium with that. Maybe you
-  can hit multiple times and get most of the things right." So it ships with **6 requests in
-  flight and up to 2 retries**, and the request caps at 240 (see the request-rate entry above).
+  authorisations"). The design then had 3 requests in flight and one retry. At 15:41 ET (the
+  time of his words; answering a 15:29 ET question), buying Webull's Premium plan, he widened
+  it: "I'll get you the premium with that. Maybe you can hit multiple times and get most of the
+  things right." So it ships with **6 requests in flight and up to 2 retries**, and the request
+  caps at 240 (see the request-rate entry above, which also holds the 17:04 ET evidence that his
+  Webull page shows 1,500 requests a minute; the cap stays 240).
+  **The rollback in that first proposal ("one constant, back to one request at a time") is no
+  longer the rollback.** R4 is now removed completely: a fast-forward of the live branch to the
+  prepared revert branch `ll/r4-rollback`, then a restart. That branch takes back every R4 commit,
+  caps included, so the bot runs the code it ran before R4. Setting `CHAIN_CONCURRENCY = 1`
+  by hand runs the old request loop but leaves the pool code, the breaker lock, the new reader
+  calls, the log lines and the 240 caps in the build; it is not the rollback. The command and
+  the conditions under which it is run: `docs/PLAN-2026-11-17-NIGHT-REVIEW-AND-NEXT.md` section 5.3.
+  **Not locked to paper in code, said plainly.** The words "paper account only" in the title
+  say where the operator authorised R4; they enforce nothing. `CHAIN_CONCURRENCY`,
+  `CHAIN_RETRIES` and the two request caps are module-level constants: no settings-table row, no
+  `TBOT_*` variable, and nothing in `enforce_profile`, `PROD_PINNED` or `PROD_CEILINGS` reads
+  them. A prod profile, or any real-money venue's credentials, would run the 6, the 2 and the
+  240 exactly as paper does, unlike most entries in this file ("Paper only, and enforced").
+  Locking it would be new code and its own tests; it has not been asked for.
   **Why:** from 10 to 16 Nov the chain fetch refused 79 to 92 percent of the in-session
   minutes, and more than 99 percent of those refusals were budget cuts: 15 to 19 batches of 20
   symbols went one after another at 0.6 to 0.7 s each, a read timeout cost 3.0 s, the budget
@@ -139,18 +162,28 @@ request conflicts with one, say so before building.
   (`timeout, ok, timeout, timeout` is a count of 1, 0, 1, 2 and stays shut; counted as they
   arrive it was 0, 1, 2, 3 and opened for 30 s). A request already in flight behind the opening
   one keeps its rows but is not counted, so a stray answer cannot close a 429's 900 seconds.
-  A retry is a request and counts like one. A reader without the two calls is asked one batch
-  at a time. **The separate R3 measured run was skipped by his decision** (it needed a flat
-  book and two `long_term` lots were open). The live measurement is the next session, 18 Nov,
-  with the bot running the new code, watched by the data-quality monitor
-  (`~/tbot-wt/webull_quality_monitor.py`); nothing here has run against the vendor from more
-  than one thread. **Risks:** a 429 opens the breaker for 900 s with no option book and every
-  held position unpriced, and the cap is no longer a small ceiling (240 a minute, not 60): six
-  in flight plus retries (at most 57 requests for a 19-batch hot band) fit inside it with room,
-  but a restart's second process on the key, or a fixed rather than rolling vendor window, can
-  still draw a 429. The vendor may queue or throttle parallel requests on one key. The 3 s
-  timeouts cluster in life; six in flight at once can all be caught by one slow spell, and
-  three failures in a row in send order open the breaker for 30 s (then 60, 120 ...), as they
+  A retry is a request and counts like one. A worker that raises (a fault in our own code or in
+  reading an answer; the reader turns every venue failure into a counted attempt) returns no rows
+  for its batch and is NOT counted toward the breaker, because a code fault says nothing about
+  whether the host answers; an earlier note and log line said it was "counted as that batch's
+  failure", which was wrong, and both now say what the code does. A reader without the two calls
+  is asked one batch at a time. **Two log lines**, both written by the builder from its own
+  values (`WebullChainBuilder.__init__` and `fetch`), never by `app.py`: at boot
+  `webull_chain: option snapshots at boot: in flight N, retries M, cap K a minute` (M is 0 at
+  one in flight), and at each read that sent an option request
+  `webull_chain: option snapshots this read: in flight N, retries used M, requests R` (N is the
+  most requests in flight at once, as the dispatcher counts them: sent and not yet collected; 1 on
+  the old loop; a read that sent no option request writes no line). **The separate R3 measured run was skipped
+  by his decision** (it needed a flat book and two `long_term` lots were open). The live
+  measurement is the next session, 18 Nov, with the bot running the new code, watched by the
+  data-quality monitor (`~/tbot-wt/webull_quality_monitor.py`); nothing here has run against the
+  vendor from more than one thread. **Risks:** a 429 opens the breaker for 900 s with no option
+  book and every held position unpriced, and the cap is no longer a small ceiling (240 a minute,
+  not 60): six in flight plus retries (at most 57 requests for a 19-batch hot band) fit inside it
+  with room, but a restart's second process on the key, or a fixed rather than rolling vendor
+  window, can still draw a 429. The vendor may queue or throttle parallel requests on one key.
+  The 3 s timeouts cluster in life; six in flight at once can all be caught by one slow spell,
+  and three failures in a row in send order open the breaker for 30 s (then 60, 120 ...), as they
   did before. The SDK's per-request path was read and keeps no shared state, but it has never
   been run from several threads against the venue. **Not claimed: that it restores 90 percent
   coverage; today's model is a model.** The model (`tests/test_webull_chain_concurrency.py`):
@@ -159,17 +192,12 @@ request conflicts with one, say so before building.
   90 percent floor); six in flight with two retries dispatch all 19, ask the two stalled ones
   again and answer all 365 in 5.4 s with 21 requests. It assumes independent stalls, which the
   log contradicts, and it says nothing about what the vendor does with parallel requests.
-  **Rollback:** set `CHAIN_CONCURRENCY = 1` in `src/tbot/data/webull_chain.py`, then restart. At
-  1, `_ask` is the old loop byte for byte: one request at a time on the loop's own thread, no
-  pool, no retry. (`CHAIN_RETRIES = 0` keeps the pool and drops the retries; the caps go back to
-  60 as the request-rate entry says.) **They are module-level constants, not config dials:**
-  no settings-table row and no `TBOT_*` variable gates them, and no prod profile pins them
-  (nothing in `enforce_profile`, `PROD_PINNED` or `PROD_CEILINGS` reads them), exactly as for
-  the request caps above. A real-money venue's credentials would inherit the 6, the 2 and the
-  240 unless this is revisited. Nothing to clear at deployment: merge after the close, then
-  restart. Files: `src/tbot/data/webull_chain.py`, `src/tbot/data/webull_quotes.py`,
-  `tests/conftest.py` (every other test builds the chain at 1 unless it asks). Tests:
-  `tests/test_webull_chain_concurrency.py`, `tests/test_webull_quotes_concurrency.py`.
+  **They are module-level constants, not config dials:** no settings-table row and no `TBOT_*`
+  variable gates them (see "not locked to paper" above). Nothing to clear at deployment: merge
+  after the close, then restart. Files: `src/tbot/data/webull_chain.py`,
+  `src/tbot/data/webull_quotes.py`, `tests/conftest.py` (every other test builds the chain at 1
+  unless it asks). Tests: `tests/test_webull_chain_concurrency.py`,
+  `tests/test_webull_quotes_concurrency.py`, `tests/test_r4_claude_md_entry.py`.
 
 ## 3. The model boundary
 

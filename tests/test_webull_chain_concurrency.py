@@ -5,12 +5,17 @@ minutes. A cycle has 15 to 19 batches of 20 symbols, the batches went one after 
 batch took 0.6 to 0.7 s and a timeout took 3.0 s, and the cycle's budget is 10 s. The loop ran
 out of time before it had asked the whole hot band.
 
-WHAT R4 DOES. ``WebullChainBuilder._ask`` keeps up to ``CHAIN_CONCURRENCY`` (3) requests in
+WHAT R4 DOES. ``WebullChainBuilder._ask`` keeps up to ``CHAIN_CONCURRENCY`` (6) requests in
 flight. Only the dispatcher thread (the one that runs ``_ask``) counts a request in the rate
 limiter, checks the budget, checks the window and counts an outcome toward the reader's
-breaker. A worker thread only sends one request. A batch that timed out gets ONE retry, counted
-in the window like any request, after every fresh batch has gone. ``CHAIN_CONCURRENCY = 1`` is
-the old loop, byte for byte, and is the rollback.
+breaker. A worker thread only sends one request. A batch that timed out gets up to
+``CHAIN_RETRIES`` (2) retries, each counted in the window like any request, after every fresh
+batch has gone. ``CHAIN_CONCURRENCY = 1`` is the old loop (the tests run at 1 unless they ask),
+but it is NOT the rollback: R4 is removed completely by a fast-forward to ``ll/r4-rollback``
+(CLAUDE.md, R4's entry). R4 is not locked to paper in code: nothing pins these constants on a
+prod profile. (The operator's words that widened R4 were written at 15:41 ET on 17 Nov 2026; his
+Webull page, seen at 17:04 ET, shows 1,500 requests a minute for option snapshots and for the
+option contract list, and the cap stays 240.)
 
 HOW THESE TESTS RUN. The scheduling tests use ``SimLanes``: the same dispatcher code, with the
 requests run at once and the clock moved by hand, so a "10 s budget" and "3 s timeouts" are
@@ -247,8 +252,10 @@ def _used(builder, cap: int = 240) -> int:
 
 # ============================================================ the constant and the rollback
 def test_the_default_chain_concurrency_was_not_six(real_chain_concurrency, tmp_path):
-    """6 in flight and 2 retries (the operator's 15:25 ET widening, 17 Nov 2026: 3 and 1 before),
-    and the window 240 a minute, 80 percent of Webull's 300 per endpoint."""
+    """6 in flight and 2 retries (the operator's widening, words written at 15:41 ET on 17 Nov
+    2026: 3 and 1 before), and the window 240 a minute, 80 percent of Webull's 300 per endpoint.
+    His Webull page (17:04 ET) shows 1,500 a minute for option snapshots and for the option
+    contract list; the cap stays 240 (the first step, one step and not 120 first)."""
     assert wc.CHAIN_CONCURRENCY == 6 and wc.CHAIN_RETRIES == 2
     assert wc.SNAPSHOT_REQUESTS_PER_60S == 240 and wc.LISTING_REQUESTS_PER_60S == 240
     b = WebullChainBuilder(ScriptReader(), tmp_path, rate_ledger_dir=tmp_path / "rate")

@@ -10,10 +10,13 @@ the full confirmed 60, for both endpoints, with no margin left below the
 vendor's own ceiling (see ``SNAPSHOT_REQUESTS_PER_60S``'s own docstring in
 ``webull_chain.py`` for the operator's words and the risk this drops).
 
-Raised again, 17 Nov 2026 about 15:25 ET, by operator decision: 60 to 240 (80 percent of
-Webull's documented 300 per endpoint; see ``SNAPSHOT_REQUESTS_PER_60S``'s own docstring for his
-words, the risk and the rollback to 60). Every test below that pinned 60 now pins 240 for that
-reason, and checks the same thing: the cap is exactly what the constant says, in real time.
+Raised again, 17 Nov 2026 (his words were written at 15:41 ET), by operator decision: 60 to 240
+(80 percent of Webull's documented 300 per endpoint; see ``SNAPSHOT_REQUESTS_PER_60S``'s own
+docstring for his words, the risk and the rollback, which is R4's complete removal, not a number).
+His Webull rate-limit page (17:04 ET) shows 1,500 requests a minute for option snapshots and for
+the option contract list; the cap stays 240. R4 is not locked to paper in code: nothing pins
+these constants on a prod profile. Every test below that pinned 60 now pins 240 for that reason,
+and checks the same thing: the cap is exactly what the constant says, in real time.
 
 A 429 opens the reader's breaker for 900 s (BREAKER_COOLDOWN_S), so the
 ceiling is never touched: the tests below prove the cap, the 60 s window in
@@ -183,8 +186,9 @@ def _max_in_any_window(times: list[float], window_s: float = 60.0) -> int:
 
 # ============================================================ the defaults
 def test_the_snapshot_cap_reached_240_the_first_step_toward_the_confirmed_limit(tmp_path: Path):
-    """Operator decision, 17 Nov 2026 about 15:25 ET ("I'll get you the premium with that. Maybe
-    you can hit multiple times and get most of the things right."): the cap moves from 60 (the
+    """Operator decision, 17 Nov 2026, words written at 15:41 ET ("I'll get you the premium with
+    that. Maybe you can hit multiple times and get most of the things right."; his Webull page
+    at 17:04 ET shows 1,500 a minute, and the cap stays 240): the cap moves from 60 (the
     27/28 Oct decision, 'put 60 hits per min as max') to 240, 80 percent of Webull's documented
     300 per 60 s per endpoint -- see ``SNAPSHOT_REQUESTS_PER_60S``'s own docstring. A builder
     made the way the app makes it -- no cap argument -- must send 240 in a window, not 60 and not

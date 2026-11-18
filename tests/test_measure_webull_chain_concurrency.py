@@ -243,7 +243,7 @@ def test_two_threads_checked_the_window_before_either_recorded(mwc, tmp_path, mo
 def test_a_full_cycle_at_the_production_cap_sent_more_than_sixty_when_parallel(
     mwc, tmp_path,
 ):
-    """The real a-window cap (60 until 17 Nov 2026 about 15:25 ET, 240 since: the operator's
+    """The real a-window cap (60 until 17 Nov 2026, 240 since his words of 15:41 ET: the operator's
     Premium decision, see ``SNAPSHOT_REQUESTS_PER_60S``), a book wide enough that only the cap
     can stop the cycle, three requests at a time: exactly 240 requests, and 240 entries in the
     ledger. Not 241, not 239 -- the cap is the ceiling and the serial path already reaches it."""

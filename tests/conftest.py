@@ -1174,9 +1174,9 @@ def real_chain_concurrency():
 def _the_chain_fetch_asks_one_batch_at_a_time_unless_a_test_asks(request, monkeypatch):
     """No test's result depends on the order parallel option-snapshot batches finish in.
 
-    R4 (17 Nov 2026) keeps ``CHAIN_CONCURRENCY`` (3) requests in flight in the chain
+    R4 (17 Nov 2026) keeps ``CHAIN_CONCURRENCY`` (6) requests in flight in the chain
     builder. A fake reader that records its calls in a list, or moves a fake clock inside a
-    call, is written for one request at a time; run from three threads it would give a
+    call, is written for one request at a time; run from several threads it would give a
     different order each run. So every test builds the builder at 1, which is the rollback
     and the old loop byte for byte, unless the test is about parallel batches. Those pass
     ``concurrency=`` to the builder themselves (``tests/test_webull_chain_concurrency.py``)
