@@ -182,13 +182,14 @@ GATE_TABLES: Mapping[str, tuple[GateNote, ...]] = {
         _g("candidate universe", "approximated",
            "the frozen delta band, a one-day tenor floor (R18), the cost cap and the spread cap, "
            "with R6 run by the risk rules. The volatility surface is not rebuilt, so the "
-           "front-expiry event kink and the room left in a held contract are dropped, and the "
-           "drive's decay horizon (entry_decay_horizon_hours) stands in for the desk's decay "
-           "ceiling (max_hold_hours): both one hour at the shipped values"),
+           "front-expiry event kink and the room left in a held contract are dropped. The decay "
+           "ceiling uses entry_decay_horizon_hours, the key the desk's own universe uses"),
         _g("refire gap", "replayed",
            "a same-direction re-entry of one stream waits signal_desk_refire_min_gap_min after the "
            "stream's own last fill, as signal_desk._refire_held holds one tag; a change of "
-           "direction is never held; same session only, as the live fills it reads"),
+           "direction is never held. The live hold reads the whole ledger; this one is held within "
+           "the session, which is equal because the gap's bound (375 minutes) is shorter than any "
+           "overnight gap"),
         _g("acting threshold", "dropped",
            "the desk's confidence bar (learning_act_threshold), the chart cap and the capability "
            "ceiling on a reading are not replayed: a stream buys on any reading its signal gives"),

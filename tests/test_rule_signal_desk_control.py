@@ -10,14 +10,16 @@ Every test is named after the mistake it guards.
 """
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import itertools
 import json
+import pathlib
 
 import pytest
 
 from tbot.compute.confidence import assess_data
-from tbot.config import DEFAULTS
+from tbot.config import DRIVE_TRIGGER_RANGES
 from tbot.market_calendar import session_for
 from tbot.shadow_learning.research import lab_signals
 from tbot.shadow_learning.rules import adapters, bases, exit_rules, interpret
@@ -185,10 +187,44 @@ def test_the_desk_control_came_from_a_key_the_freeze_did_not_record():
                                 broken) is None
 
 
-def test_the_desk_decay_ceiling_note_named_values_that_differ():
-    """The gate table says the drive's decay horizon stands in for the desk's hold hours because
-    the two are equal at the shipped values. If one moves, the note is wrong."""
-    assert DEFAULTS["entry_decay_horizon_hours"] == DEFAULTS["max_hold_hours"] == 1.0
+def _gate_note(gate: str) -> str:
+    return {g.gate: g.note for g in interpret.gate_table("signal_desk:momentum")}[gate]
+
+
+def test_the_desk_decay_ceiling_note_named_a_stand_in_the_desk_does_not_use():
+    """G12 review F2. The gate note said the drive's decay horizon "stands in for the desk's decay
+    ceiling (max_hold_hours)", and a test pinned the two keys equal. The live desk takes its decay
+    ceiling from ``entry_decay_horizon_hours`` itself, so nothing stands in for anything and the
+    two keys may differ without the replay being wrong."""
+    note = _gate_note("candidate universe")
+    assert "stands in" not in note and "max_hold_hours" not in note
+    assert "entry_decay_horizon_hours" in note and "the key the desk's own" in note
+
+
+def _calls_named(tree: ast.AST, name: str) -> list[ast.Call]:
+    return [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+            and (getattr(node.func, "id", None) == name
+                 or getattr(node.func, "attr", None) == name)]
+
+
+def test_the_desk_did_not_take_its_decay_ceiling_from_the_entry_decay_horizon():
+    """The premise of the note above, read from the live code: ``app`` hands the desk's
+    ``_candidate_universe`` exit rules whose ``max_hold_hours`` is
+    ``entry_decay_horizon_hours(config)``. If that call changes, the note is wrong again."""
+    tree = ast.parse((pathlib.Path(__file__).resolve().parents[1] / "src" / "tbot" / "app.py"
+                      ).read_text())
+    found = []
+    for call in _calls_named(tree, "_candidate_universe"):
+        for keyword in call.keywords:
+            if keyword.arg != "exit_rules" or not isinstance(keyword.value, ast.Call):
+                continue
+            for inner in _calls_named(keyword.value, "replace"):
+                for pair in inner.keywords:
+                    if (pair.arg == "max_hold_hours" and isinstance(pair.value, ast.Call)
+                            and getattr(pair.value.func, "id", None)
+                            == "entry_decay_horizon_hours"):
+                        found.append(call.lineno)
+    assert found, "no _candidate_universe call hands the desk entry_decay_horizon_hours"
 
 
 # ----------------------------------------------------------------- one view, built from bars
@@ -329,6 +365,22 @@ def test_the_desk_refire_gap_was_read_from_the_wrong_key_or_zeroed():
                                   _view(off, _surge(), 25), interpret.RuleBook(
         last_fire=(view.now - dt.timedelta(minutes=1), None), last_fire_bet="down", fires_today=1))
     assert free.enters, free.reason
+
+
+def test_the_desk_refire_note_said_the_live_hold_reads_only_the_session():
+    """G12 review F3. The note said the gap is held "same session only, as the live fills it
+    reads". The live desk reads the latest fill per tag from the WHOLE ledger
+    (``app._desk_fires_from_ledger``). The replay's session-only hold gives the same answer
+    because the gap's own bound is shorter than any overnight gap, and the note now says that
+    and the bound it rests on."""
+    note = _gate_note("refire gap")
+    assert "as the live fills it reads" not in note
+    assert "whole ledger" in note and "375" in note
+    high = DRIVE_TRIGGER_RANGES["signal_desk_refire_min_gap_min"][1]
+    assert f"{high:g}" in note
+    overnight = (dt.datetime.combine(DAY, dt.time(9, 30)) - dt.datetime.combine(
+        DAY - dt.timedelta(days=1), dt.time(16, 0))).total_seconds() / 60.0
+    assert high < overnight, "the premise of the note: no gap reaches into the next session"
 
 
 def test_the_refire_gap_was_applied_to_a_base_that_has_none():
