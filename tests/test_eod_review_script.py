@@ -108,6 +108,11 @@ def test_the_review_opened_the_database_for_writing(tmp_path):
     conn = er.open_readonly(db)
     try:
         assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
+        # the file itself is opened read-only: with query_only switched off the write still fails
+        conn.execute("PRAGMA query_only=0")
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("INSERT INTO capability_event (at, level, reason) VALUES ('x', 'L3', 'y')")
+        conn.execute("PRAGMA query_only=1")
         for statement in ("INSERT INTO capability_event (at, level, reason) VALUES ('x', 'L3', 'y')",
                           "DELETE FROM rejection", "CREATE TABLE eod_probe (x)"):
             with pytest.raises(sqlite3.OperationalError):

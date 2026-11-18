@@ -1050,6 +1050,18 @@ class Change:
             raise ValueError(f"{self.key!r} is not a shadow setting this review may track")
 
 
+def drop_degraded(rows: Sequence[PredictionRow], windows: Sequence[Any]) -> list[PredictionRow]:
+    """Rows whose outcome falls inside a degraded window are left out of any judged record: an outage
+    is not a market condition (CLAUDE.md section 5)."""
+    kept: list[PredictionRow] = []
+    for row in rows:
+        when = row.outcome_at
+        if when is not None and when.tzinfo is not None and any(w.covers(when) for w in windows):
+            continue
+        kept.append(row)
+    return kept
+
+
 def after_bump(rows: Sequence[PredictionRow], started_at: dt.datetime | None) -> list[PredictionRow]:
     """Rows at or after the change. A change is judged only on trades after it (CLAUDE.md section 5,
     point-in-time gating); with no change recorded every row counts."""
@@ -1254,7 +1266,7 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
     for row in rows:
         by_strategy.setdefault(strategy_of_row(row), []).append(row)
     funnels = build_funnels(rejections, load_macd_bars(conn, day), by_strategy)
-    since_bump = _since_bump(conn, day)
+    since_bump = _since_bump(conn, day, windows)
     bars = bar_set.bars if bar_set else ()
     legs = hindsight_legs(bars) if bars else []
     triggers = causal_triggers(bars) if bars else []
@@ -1263,7 +1275,8 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
     judged = []
     for change in previous_changes:
         started = _bump_or(conn, change)
-        judged.append((change, judge_change(_rows_since(conn, change.strategy, started, day), started)))
+        judged.append((change, judge_change(
+            drop_degraded(_rows_since(conn, change.strategy, started, day), windows), started)))
     hypotheses = hypothesis_lines(streams, funnels, quality, since_bump=since_bump, refusal_cap=refusal_cap)
     lines = list(notes)
     if bar_set is not None and bar_set.unmatched:
@@ -1296,7 +1309,8 @@ def _bump_or(conn: sqlite3.Connection, change: Change) -> dt.datetime:
     return change.changed_at
 
 
-def _since_bump(conn: sqlite3.Connection, day: dt.date) -> dict[str, dict[str, Any]]:
+def _since_bump(conn: sqlite3.Connection, day: dt.date,
+                windows: Sequence[Any] = ()) -> dict[str, dict[str, Any]]:
     from tbot.learning.tier_promotion import current_parameter_version
 
     out: dict[str, dict[str, Any]] = {}
@@ -1307,6 +1321,7 @@ def _since_bump(conn: sqlite3.Connection, day: dt.date) -> dict[str, dict[str, A
             rows = [r for r in load_shadow_predictions(conn, end=day) if r.signal in tags]
         except sqlite3.Error:
             continue
+        rows = drop_degraded(rows, windows)
         info = judge_change(rows, started)
         off, reasons = off_recommended(after_bump(rows, started), info["sessions"])
         info.update(off=off, off_reasons=reasons, started_at=started.isoformat() if started else None)

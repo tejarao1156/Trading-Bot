@@ -153,3 +153,16 @@ def test_the_changes_record_was_not_read_by_the_next_review():
         er.Change("opening_drive", "chart_cap", when, "r")
     with pytest.raises(ValueError):
         er.Change("opening_drive", "opening_drive_move_threshold", dt.datetime(2026, 11, 18, 17, 30), "r")
+
+
+def test_a_degraded_window_row_was_judged_as_a_trade_of_the_change():
+    from tbot.storage.shadow import DegradedWindow
+
+    bump = OPEN
+    rows = [prediction(at=bump + dt.timedelta(hours=2 * i), resolution="LOSS", pnl=-7.0, rid=i + 1)
+            for i in range(4)]
+    window = DegradedWindow(start=bump + dt.timedelta(hours=1, minutes=30), end=bump + dt.timedelta(hours=5, minutes=30),
+                            cycles=2, markers=("HOST GAP",), source="host_gap")
+    kept = er.drop_degraded(rows, [window])
+    assert [r.id for r in kept] == [1, 4]
+    assert er.judge_change(kept, bump)["independent_n"] == 2
