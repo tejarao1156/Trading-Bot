@@ -65,6 +65,7 @@ from tbot.config import (
     EXIT_FILL_RANGES,
     FRIDAY_RANGES,
     GIVEBACK_RANGES,
+    HELD_READ_MODES,
     HELD_WATCH_ACT_REFUSAL,
     HELD_WATCH_MODES,
     HELD_WATCH_RANGES,
@@ -248,6 +249,10 @@ FORMATS: dict[str, tuple[Callable[[str], bool], str]] = {
     # HELD-WATCH-A. Two modes exist. `act` is the name part B will give the engine acting on a
     # tick; it is not built, so a row for it is refused BY NAME and never read as `publish` (the
     # nearest mode that exists). The words are HELD_WATCH_ACT_REFUSAL's, and the tests read them.
+    # HELD-WATCH-ACT (17 Nov 2026): the in-cycle held-contract read. Three modes. A row of any
+    # other spelling ("Act", "on", "publish") is refused, never read as the nearest mode; `off` is
+    # the documented way back and a legal row. `enforce_profile` pins a prod profile to `off`.
+    "held_read_mode": (lambda v: v in HELD_READ_MODES, '"off", "shadow" or "act"'),
     "held_watch_mode": (
         lambda v: v in HELD_WATCH_MODES,
         f'"off" or "publish" -- {HELD_WATCH_ACT_REFUSAL}: "act" is reserved for the engine acting '
