@@ -45,7 +45,7 @@ from tbot.broker.base import (
     protective_client_order_id,
 )
 from tbot.compute.timeto import expiry_moment, market_date
-from tbot.config import HELD_READ_MODES, PROD
+from tbot.config import HELD_READ_MODES, PROD, paper_loss_halts_off, paper_r7_off
 from tbot.data.chain import ChainSnapshot
 from tbot.data.events import (
     TSLA_SCHEDULE,
@@ -1573,6 +1573,10 @@ class Engine:
     :meth:`exit_arms_health` and, each time a skip streak begins or a write is
     dropped, in the cycle's findings -- which is what reaches the rejection log."""
 
+    _paper_halt_readings: dict[str, bool] = field(default_factory=dict, repr=False)
+    """PAPER-LOSS-HALTS-OFF: for each loss halt, whether its last reading (taken while the switch is
+    off) was past its limit, so the log says it when that CHANGES and not every cycle. A log
+    helper's memory only; it never decides anything and is never persisted."""
     _exit_stage_findings: list[str] = field(default_factory=list)
     """Conditions the exit stage found this cycle, drained by :meth:`exit_findings`.
 
@@ -2382,7 +2386,14 @@ class Engine:
             # wrong moment and would book the fill on the wrong day near
             # midnight, detaching it from the budget it should count against.
             intent = replace(intent, submitted_at=now)
-            ctx = self._rule_context(now, marks, snapshot, term=term)
+            # PAPER-LOSS-HALTS-OFF: the tier of a would-be R7-exempt candidate is read ONCE here,
+            # for R7's predicate below and for the submission gate further down, so the two
+            # cannot disagree about one candidate (`promoted_strategies` re-reads the settings
+            # table). Any other candidate reads it at the gate, as it always did.
+            tier_blocked = (self._tier_blocks_submission(intent)
+                            if self._r7_off_candidate(intent) else None)
+            ctx = self._rule_context(now, marks, snapshot, term=term, intent=intent,
+                                     tier_blocked=tier_blocked)
             decision = evaluate(intent, ctx)
             result.decisions.append(decision)
             # Kept whether or not the risk rules allowed it, and before the
@@ -2402,7 +2413,8 @@ class Engine:
             # stopped). An intent for an open real position's own protective/exit order never
             # reaches this loop at all -- see `_run_exits` -- so a strategy demoted mid-session
             # still exits for real every lot it already holds.
-            if self._tier_blocks_submission(intent):
+            if (tier_blocked if tier_blocked is not None
+                    else self._tier_blocks_submission(intent)):
                 continue
             if self.dry_run:
                 continue
@@ -6954,9 +6966,17 @@ class Engine:
             equity = min(self.portfolio.float_equity(marks),
                         self.portfolio.float_equity({}))
             lost = self.portfolio.day_loss_fraction(day, equity=equity)
-            if lost >= fraction > 0:
-                return True, (f"kill switch: {lost:.1%} of equity lost today, "
-                              f"limit {fraction:.1%}")
+            past = lost >= fraction > 0
+            reading = (f"kill switch: {lost:.1%} of equity lost today, "
+                       f"limit {fraction:.1%}")
+            if paper_loss_halts_off(self.config):
+                # PAPER-LOSS-HALTS-OFF: the reading is taken and said in the log, and nothing
+                # halts: not "killed" for the ladder (L2_DEFENSIVE), not a cycle error (which
+                # `record_rejection` would turn into a refusal row).
+                self._note_off_reading("kill_switch", past, reading)
+                return False, ""
+            if past:
+                return True, reading
         except Exception:
             return False, ""
         return False, ""
@@ -6989,6 +7009,8 @@ class Engine:
             # A real configuration -- the lab, a replay, every test that does
             # not ask for one -- and not a halt that failed to fire.
             return None
+        if paper_loss_halts_off(self.config):
+            return self._drawdown_reading_only(marks)
         try:
             state = float_state(self.portfolio, self.config, marks)
             # `breached` first. `arm` refuses an undrawn book as well, and both
@@ -7065,6 +7087,8 @@ class Engine:
         """
         if self.consecutive_loss_halt is None:
             return None
+        if paper_loss_halts_off(self.config):
+            return self._streak_reading_only()
         try:
             streak = losing_streak(self.portfolio, self.config)
             # `breached` first. `arm` refuses an unqualified streak as well, and
@@ -7097,6 +7121,51 @@ class Engine:
         return (f"LOSING STREAK HALT: {record.reason or streak.describe()} "
                 f"(now: {len(streak.days)} day(s), "
                 f"${streak.total_lost:,.2f} lost)")
+
+    def _note_off_reading(self, name: str, past: bool, text: str) -> None:
+        """Say, in the log only, a loss halt's reading taken while its switch is OFF on paper.
+
+        INFO, and only when the answer to "is it past its limit?" CHANGES (and the first time it is
+        past): a reading that was said every cycle would be 390 lines a session of something that
+        halts nothing. Never an entry in ``result.errors``: ``record_rejection`` turns those into
+        refusal rows, and a reading is not a refusal (``test_a_halt_reading_became_a_refusal_row``).
+        """
+        last = self._paper_halt_readings.get(name)
+        self._paper_halt_readings[name] = past
+        if past and last is not True:
+            log.info("paper loss halts are OFF on paper, so the %s is only a reading and halts "
+                     "nothing: %s", name.replace("_", " "), text)
+        elif not past and last is True:
+            log.info("paper loss halts are OFF on paper: the %s reading is back inside its limit "
+                     "(%s)", name.replace("_", " "), text)
+
+    def _drawdown_reading_only(self, marks) -> None:
+        """The cumulative drawdown halt while ``paper_loss_halts_enabled`` is False: the reading,
+        and no halt. It does not arm and writes no latch; a latch file already armed is ignored
+        (and obeyed again the moment the switch is True). ``expire_acknowledgement`` keeps
+        running, so an acknowledgement does not outlive its episode while the halt is off. Never
+        raises and never returns a halt: an unreadable float split is logged, not a refusal."""
+        try:
+            state = float_state(self.portfolio, self.config, marks)
+            if not state.breached:
+                self.drawdown_halt.expire_acknowledgement(state)
+            self._note_off_reading("drawdown_halt", bool(state.breached),
+                                   f"DRAWDOWN: {state.describe()}")
+        except Exception:
+            log.exception("the drawdown reading could not be taken (the halt is off on paper)")
+        return None
+
+    def _streak_reading_only(self) -> None:
+        """The losing-streak halt while the switch is False: the reading, and no halt, no arm, no
+        latch write (not even ``land_pending``, which retries a latch write). Never raises."""
+        try:
+            streak = losing_streak(self.portfolio, self.config)
+            self._note_off_reading(
+                "losing_streak_halt", bool(streak.breached),
+                f"LOSING STREAK: {len(streak.days)} day(s), ${streak.total_lost:,.2f} lost")
+        except Exception:
+            log.exception("the losing-streak reading could not be taken (the halt is off on paper)")
+        return None
 
     def _wall_now(self) -> dt.datetime:
         """The host's wall clock (aware), through the same pair the sleep guard reads, so a test
@@ -8033,6 +8102,8 @@ class Engine:
         snapshot: ChainSnapshot | None,
         term: tuple[float | None, float | None,
                     tuple[tuple[dt.date, float], ...] | None] | None = None,
+        intent: OrderIntent | None = None,
+        tier_blocked: bool | None = None,
     ) -> RuleContext:
         """Everything the rules may consult, built in one place.
 
@@ -8040,10 +8111,22 @@ class Engine:
         place to be filled in and
         ``test_no_rule_context_producer_leaves_a_rule_unable_to_evaluate``
         fails the build when it is not.
+
+        ``intent`` (PAPER-LOSS-HALTS-OFF, 18 Nov 2026) is optional so a caller that builds a context
+        for no particular order (``tests/test_halts_book_exits.py``) is unchanged: it gets
+        ``r7_enforced`` True. With an intent, R7 is NOT enforced (``r7_enforced`` False) for exactly
+        one kind of candidate, the predicate of :meth:`_r7_off_candidate` plus a tier that is not
+        shadow. ``tier_blocked`` is that tier read, taken once per candidate by the caller; absent,
+        it is read here. A tier that cannot be told keeps R7 (fail closed).
         """
         front, baseline, curve = (
             term if term is not None
             else self._term_structure(snapshot, market_date(now)))
+        r7_enforced = True
+        if self._r7_off_candidate(intent):
+            if tier_blocked is None:
+                tier_blocked = self._tier_blocks_submission(intent)
+            r7_enforced = tier_blocked is not False
         return RuleContext(
             account=self._account_state(now, marks),
             config=self.config,
@@ -8052,7 +8135,22 @@ class Engine:
             front_iv=front,
             baseline_iv=baseline,
             iv_curve=curve,
+            r7_enforced=r7_enforced,
         )
+
+    def _r7_off_candidate(self, intent: OrderIntent | None) -> bool:
+        """The part of the R7-exemption predicate that needs no settings read: the switch is off
+        on a paper profile (:func:`tbot.config.paper_r7_off`), the intent's ``meta["strategy"]`` is
+        ``long_term`` (``meta`` may be None), and every leg is a buy. The tier ("not shadow") is
+        the other half, read by the caller. A promoted ``opening_drive`` or ``macd_rsi`` and the
+        untagged news path are never candidates, so they keep R7."""
+        if intent is None or not paper_r7_off(self.config):
+            return False
+        meta = getattr(intent, "meta", None) or {}
+        if meta.get("strategy") != LONG_TERM:
+            return False
+        legs = getattr(intent, "legs", None) or []
+        return bool(legs) and all(leg.side is Side.BUY for leg in legs)
 
     def _safe_marks(self, result: CycleResult) -> dict[str, float]:
         try:

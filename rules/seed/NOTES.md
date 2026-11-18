@@ -4,7 +4,7 @@ The `.json` files in this folder are the first rules of the loop. They are files
 rules: the operator registers them (`python scripts/rule_loop.py register <file>`). Nothing here
 changes the live bot.
 
-## What is here (17 files)
+## What is here (18 files)
 
 | Group | Files | Status | What it tests |
 |---|---|---|---|
@@ -12,7 +12,7 @@ changes the live bot.
 | Candidate 1 | none | released | It was long_term@flat1540, a hold-structure test of the live entries closed by 15:40. After LONG-TERM-SAME-DAY (18 Nov 2026) paper runs that rule, so the file equalled the base. It was deleted, and the slot is open |
 | Candidate 2 | `long_term@one_a_day` | candidate | One entry a day. Better in 4 of 4 replay sets (n=47). `paper_setting`: `long_term_max_fires_per_day` = 1 |
 | Candidate 3 | `long_term@trendhold` | candidate | `on_target: hold_while(trend5_with_position == true)`: the operator's stated exit rule. Since 18 Nov 2026 the base is same-day and this file is still `exit.overnight` true, so against the base it differs in the hold as well as in the exit rung. It was not changed: it is the operator's question as filed |
-| Observed (6) | `opening_drive@trendhold`, `macd_rsi@trendhold`, `signal_desk_momentum@trendhold`, `signal_desk_mean_reversion@trendhold`, `signal_desk_macd_cross@trendhold`, `long_term@overnight` | observed | Five test the intelligent exit on each shadow strategy: the operator's stated exit rule. The format names one signal per base, so the signal desk is three files. `long_term@overnight` is the rule paper ran until 18 Nov 2026: a lot carried overnight to its target, its stop or the 45-day ceiling (`exit.overnight` true). It keeps the operator's overnight question testable. It has no `paper_setting`, and it is not a control: it is not the live rule |
+| Observed (7) | `opening_drive@trendhold`, `macd_rsi@trendhold`, `signal_desk_momentum@trendhold`, `signal_desk_mean_reversion@trendhold`, `signal_desk_macd_cross@trendhold`, `long_term@overnight`, `long_term@target20` | observed | Five test the intelligent exit on each shadow strategy: the operator's stated exit rule. The format names one signal per base, so the signal desk is three files. `long_term@overnight` is the rule paper ran until 18 Nov 2026: a lot carried overnight to its target, its stop or the 45-day ceiling (`exit.overnight` true). It keeps the operator's overnight question testable. It has no `paper_setting`, and it is not a control: it is not the live rule. `long_term@target20` is the live same-day rule with a +20% take-profit (the operator's 27 Oct "10 or 20%"): a shadow test. In most replay sets under the same-day sale +20% was ahead of +15%, but about 60 variants were tried on the same 20 days (about three independent looks, all in-sample), so it is a hypothesis and not a finding |
 
 ## Candidates 2 and 3 enter S4 directly
 

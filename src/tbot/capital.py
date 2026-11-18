@@ -454,10 +454,19 @@ def _write(conn, cfg: dict, at: dt.datetime, emit, *, verb: str, amount_text: st
         room = (max(0, _floor_cents((before.realised_float_equity - before.halt_level) / frac) - 1)
                 if frac > 0 else 0)
         most = room + (0 if from_float else min(cents, reserve_avail))
+        from tbot.config import paper_loss_halts_off
+
+        # PAPER-LOSS-HALTS-OFF (18 Nov 2026): on a paper profile with the switch off nothing would
+        # arm today; the refusal stays (the halt arms the moment the switch is true, and always on
+        # prod), and says which of the two it is.
+        armed_by = ("arm the halt by accident -- the drawdown halt is OFF on paper "
+                    "(paper_loss_halts_enabled is false), so nothing would arm today, but it arms "
+                    "the moment that switch is true and always on prod"
+                    if paper_loss_halts_off(cfg) else "arm the halt by accident")
         raise Refused(
             f"refused: taking out {format_cents(cents)} would put realised float equity "
-            f"at or below the drawdown halt level ({_usd(after.halt_level)}) and arm "
-            f"the halt by accident. The most this would accept is about "
+            f"at or below the drawdown halt level ({_usd(after.halt_level)}) and "
+            f"{armed_by}. The most this would accept is about "
             f"{format_cents(most)}.")
 
     label = {"add": "deposit", "remove": "withdrawal (reserve first)",

@@ -81,6 +81,12 @@ class RuleContext:
     # than only the term structure's own front -- which may be an expiry
     # nobody can buy. See `Engine._term_structure`.
     iv_curve: tuple[tuple[dt.date, float], ...] | None = None
+    # PAPER-LOSS-HALTS-OFF (18 Nov 2026): False only for a real-tier `long_term` BUY on a paper
+    # profile whose `paper_friction_budget_enabled` switch is off, and ONLY `Engine._rule_context`
+    # ever sets it (the Strategy Lab, the replays and every hand-built context keep the default
+    # True, so they keep the old gate: ``tests/test_paper_loss_halts_off.py``). R7 then passes
+    # with "not enforced on paper" instead of judging the day's spend.
+    r7_enforced: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -606,6 +612,11 @@ def r7_friction_budget(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     ``daily_trading_budget`` so a drawn-down book can actually spend it is a
     ``config.py`` decision and belongs with the measurements there.
     """
+    if not ctx.r7_enforced:
+        # PAPER-LOSS-HALTS-OFF: a pass that SAYS it was not evaluated, like the other
+        # "not evaluated: ..." verdicts, so a refusal log or a shadow row never reads it as a
+        # budget that was checked and met.
+        return Verdict.ok("R7", "not enforced on paper")
     frac = ctx.config["daily_friction_budget_fraction"]
     # `capital` is the float, which never grows; `equity` is what is left of
     # it, marked. Whichever is smaller is the honest basis for a day's churn.

@@ -182,7 +182,7 @@ def test_the_note_listed_a_seed_that_is_not_there_or_missed_one():
     assert named <= set(SEEDS) | {"signal_desk@trendhold"}, named - set(SEEDS)
     for name in (*CANDIDATES, "opening_drive@trendhold", "macd_rsi@trendhold", *DESK_TRENDHOLD):
         assert name in note, name
-    assert "17 files" in note and len(SEEDS) == 17
+    assert "18 files" in note and len(SEEDS) == 18
 
 
 def test_the_note_did_not_say_why_candidates_4_to_7_are_not_seeded():

@@ -47,7 +47,7 @@ from tbot.compute.gex import compute_gex, gamma_profile, zero_gamma_level
 from tbot.compute.polarity import direction_for_cluster
 from tbot.compute.timeto import market_date
 from tbot.compute.watchlist import MIN_SAMPLE, Trigger
-from tbot.config import DEFAULTS, PAPER
+from tbot.config import DEFAULTS, PAPER, paper_loss_halts_off, paper_r7_off
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.events import (
     Timing,
@@ -9987,6 +9987,12 @@ def create_app(state: DashboardState) -> FastAPI:
             "drawdown_halt_fraction": state.config.get("drawdown_halt_fraction"),
             "kill_switch_daily_loss_fraction":
                 state.config.get("kill_switch_daily_loss_fraction"),
+            # PAPER-LOSS-HALTS-OFF (18 Nov 2026): whether the three loss halts and R7 are OFF on
+            # this paper profile, from the SAME fail-closed readers the engine uses. The limits
+            # chip above reads these so a 0.80 drawdown halt that stops nothing is not shown as a
+            # brake that is on.
+            "paper_halts_off": paper_loss_halts_off(state.config),
+            "paper_r7_off": paper_r7_off(state.config),
         }
 
     @app.get("/api/drawdown")
@@ -10005,16 +10011,23 @@ def create_app(state: DashboardState) -> FastAPI:
         """
         pf = state.portfolio
         halt = state.drawdown_halt
+        # PAPER-LOSS-HALTS-OFF (18 Nov 2026): said on every answer, from the same fail-closed
+        # readers the engine uses. While True the numbers below are READINGS: the engine does not
+        # arm, write or obey a latch, so `breached`, `latched` and `armed` describe a book or a
+        # file that stops nothing, and the page must not draw them as a halt.
+        paper_flags = {"paper_halts_off": paper_loss_halts_off(state.config),
+                       "paper_r7_off": paper_r7_off(state.config)}
         if pf is None:
             return {"available": False,
                     "why": "no book is published to this page yet",
-                    "clear_command": CLEAR_COMMAND}
+                    "clear_command": CLEAR_COMMAND, **paper_flags}
         fs = float_state(pf, state.config, state.view.marks)
         payload: dict[str, Any] = {
             "available": True,
             "clear_command": CLEAR_COMMAND,
             **fs.as_json(),
             "consecutive_losses": _streak_payload(state, pf),
+            **paper_flags,
         }
         if halt is None:
             # Not wired, and said so. An engine with the numbers and no latch
@@ -10145,6 +10158,11 @@ def create_app(state: DashboardState) -> FastAPI:
             "capital": capital_block,
             "per_trade_cap": cap,
             "per_trade_cap_basis": cap_basis,
+            # PAPER-LOSS-HALTS-OFF (18 Nov 2026): R7 is not enforced for a real-tier long_term buy
+            # on this paper profile, so `friction_budget` above is a measure, not a gate for that
+            # strategy. The page's friction bar reads these.
+            "paper_halts_off": paper_loss_halts_off(state.config),
+            "paper_r7_off": paper_r7_off(state.config),
         }
         # The book is exactly as old as its OLDEST mark: said once, beside the equity it
         # qualifies. Only the lots that HAVE a mark are dated (`unpriceable` names the rest),

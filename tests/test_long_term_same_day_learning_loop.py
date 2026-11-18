@@ -107,7 +107,8 @@ def test_a_rule_with_overnight_true_replayed_with_the_frozen_same_day_rule(tmp_p
     assert verdicts["long_term@trendhold"] is ExitReason.HOLD
 
 
-@pytest.mark.parametrize("name", ["long_term@base", "long_term@one_a_day", "long_term@overnight"])
+@pytest.mark.parametrize("name", ["long_term@base", "long_term@one_a_day", "long_term@overnight",
+                                  "long_term@target20"])
 def test_a_seed_rule_that_follows_the_key_was_refused_by_the_validator(name, tmp_path):
     raw = intake.read_rule_file(SEED_DIR / f"{name}.json")
     rule = sc.validate_rule(raw, frozen=frozen_for_tests(tmp_path, SAME_DAY), dead_families=real_dead_families())

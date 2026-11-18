@@ -1170,6 +1170,38 @@ def real_chain_concurrency():
     """
 
 
+@pytest.fixture
+def real_paper_loss_switches():
+    """Opt out of ``_the_paper_loss_switches_are_on_unless_a_test_asks``.
+
+    A test that is about the SHIPPED paper default of ``paper_loss_halts_enabled`` and
+    ``paper_friction_budget_enabled`` (False: the three loss halts and R7 for ``long_term`` are
+    off on paper, ``tests/test_paper_loss_halts_off.py``) requests this fixture and then reads them
+    as shipped. Nothing else should ask for it.
+    """
+
+
+@pytest.fixture(autouse=True)
+def _the_paper_loss_switches_are_on_unless_a_test_asks(request, monkeypatch):
+    """No existing test meets the paper account's OFF switches by accident.
+
+    PAPER-LOSS-HALTS-OFF (18 Nov 2026) ships ``paper_loss_halts_enabled`` and
+    ``paper_friction_budget_enabled`` False on paper. About sixty test files build the paper
+    configuration with ``load_config(env={})`` and were written when the kill switch, the drawdown
+    halt, the losing-days halt and R7 always ran; with the shipped False they would each test a
+    desk that never halts. So every test runs with both DEFAULTS True (the old behaviour, byte for
+    byte), unless the test requests ``real_paper_loss_switches`` or sets the key itself on the
+    configuration it builds. ``test_the_paper_default_still_halted_paper_trading`` reads the
+    shipped value so a mutant default of True is caught here, not hidden.
+    """
+    if "real_paper_loss_switches" in request.fixturenames:
+        return
+    from tbot.config import DEFAULTS
+
+    monkeypatch.setitem(DEFAULTS, "paper_loss_halts_enabled", True)
+    monkeypatch.setitem(DEFAULTS, "paper_friction_budget_enabled", True)
+
+
 @pytest.fixture(autouse=True)
 def _the_chain_fetch_asks_one_batch_at_a_time_unless_a_test_asks(request, monkeypatch):
     """No test's result depends on the order parallel option-snapshot batches finish in.

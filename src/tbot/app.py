@@ -103,7 +103,12 @@ from tbot.compute.shock import (
     read_shock,
 )
 from tbot.compute.timeto import market_date
-from tbot.config import DEFAULTS, DRIVE_TRIGGER_ROLLBACK, load_config
+from tbot.config import (
+    DEFAULTS,
+    DRIVE_TRIGGER_ROLLBACK,
+    load_config,
+    paper_loss_halts_off,
+)
 from tbot.data.bars import (
     BarSeries,
     StockAnalysisBarClient,
@@ -170,6 +175,7 @@ from tbot.learning import shadow as shadow_loop
 from tbot.learning.earned import earned_confidence
 from tbot.learning.long_term_same_day_boot import report_long_term_same_day
 from tbot.learning.loop import LearningLoop
+from tbot.learning.paper_loss_halts_boot import report_paper_loss_switches
 from tbot.learning.parameter_candidates import LongTermCandidateContext
 from tbot.learning.parameter_candidates import run_tuner_candidates as _run_tuner_candidates
 from tbot.learning.parameter_tuner import maybe_run_nightly as _maybe_run_tuner_nightly
@@ -11408,7 +11414,16 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # tape, and this is the one state where that reading is wrong and expensive.
     drawdown = DrawdownHalt(Path(config["data_dir"]) / DRAWDOWN_FILE)
     standing = drawdown.record()
-    if standing.halted:
+    if standing.halted and paper_loss_halts_off(config):
+        # PAPER-LOSS-HALTS-OFF: the latch file stands but the halt is off on paper, so the engine
+        # ignores it. Said plainly, at WARNING (not ERROR, not "starting HALTED": the desk is not
+        # halted), because a file that stops nothing is still a fact an operator must be able to
+        # read, and it is obeyed again the moment the switch is on.
+        log.warning("a drawdown halt file is armed (%s) but the loss halts are OFF on paper "
+                    "(paper_loss_halts_enabled is false): it is ignored and nothing is halted; it "
+                    "is obeyed again when the switch is true",
+                    standing.reason or standing.describe())
+    elif standing.halted:
         log.error("starting HALTED: %s", standing.reason or standing.describe())
 
     # The consecutive-losing-days latch, in its own file beside it. Two
@@ -11418,7 +11433,12 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # restart and quietly opens nothing looks exactly like a quiet tape.
     streak_halt = ConsecutiveLossHalt(Path(config["data_dir"]) / STREAK_FILE)
     streak_standing = streak_halt.record()
-    if streak_standing.halted:
+    if streak_standing.halted and paper_loss_halts_off(config):
+        log.warning("a losing-streak halt file is armed (%s) but the loss halts are OFF on paper "
+                    "(paper_loss_halts_enabled is false): it is ignored and nothing is halted; it "
+                    "is obeyed again when the switch is true",
+                    streak_standing.reason or streak_standing.describe())
+    elif streak_standing.halted:
         log.error("starting HALTED: %s",
                   streak_standing.reason or streak_standing.describe())
 
@@ -11552,6 +11572,9 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # LONG-TERM-SAME-DAY (18 Nov 2026): the same-day sale's switch, with its value and its source.
     # Never raises (it logs its own failure), like the reports around it.
     report_long_term_same_day(config, _built_in, _settings_rows, _merged_env)
+    # PAPER-LOSS-HALTS-OFF (18 Nov 2026): the two paper-loss switches (the three halts; R7 for
+    # long_term), the rules each covers, "off on paper" or "on", with value and source. Never raises.
+    report_paper_loss_switches(config, _built_in, _settings_rows, _merged_env)
     _report_shadow_auto_promotion(config, _built_in, _settings_rows, _merged_env)
     # LEARNING-LOOP (17 Nov 2026): the nightly loop's and the Apply gate's switches, each with its
     # value and its source. Never raises (it logs its own failure), like the reports around it.
@@ -11870,6 +11893,10 @@ def main(argv: list[str] | None = None) -> int:
         print("Lifting every approval halt that is standing, in turn. Each is "
               "printed in full before it is written, and the last line says "
               "whether anything is still shut.")
+        print("Note: on a paper host whose paper_loss_halts_enabled is false (the shipped "
+              "default) the bot already IGNORES these two files and nothing is shut; clearing "
+              "them removes what would be obeyed again if that switch were turned on. A prod "
+              "profile always obeys them.")
         for name, module in (("cumulative drawdown", drawdown),
                              ("consecutive losing days", losing_streak)):
             print(f"\n=== {name} halt ===")
@@ -12413,10 +12440,19 @@ def _print_status(app: Application) -> None:
               f"float (ratchets up; never funds a loss)")
         print(f"  float equity      ${split.realised_float_equity:,.2f} "
               f"realised -- what every risk rule sizes off")
-        if record is not None and record.halted:
+        if record is not None and record.halted and paper_loss_halts_off(cfg):
+            print(f"  drawdown halt     OFF on paper: a halt file is armed ({record.armed_at}) "
+                  f"and ignored; nothing is halted. It is obeyed again when "
+                  f"paper_loss_halts_enabled is true")
+        elif record is not None and record.halted:
             print(f"  DRAWDOWN HALT     armed {record.armed_at}. No position "
                   f"will be opened. Exits still run.")
             print(f"                    clear it with: {CLEAR_COMMAND}")
+        elif paper_loss_halts_off(cfg):
+            print(f"  drawdown halt     OFF on paper (a reading only): "
+                  f"${split.distance_to_halt:,.2f} of further realised loss reaches the "
+                  f"${split.halt_level:,.2f} level ({split.halt_fraction:.0%} of the float), "
+                  f"and halts nothing")
         else:
             print(f"  drawdown halt     not armed: ${split.distance_to_halt:,.2f} "
                   f"of further realised loss reaches the "
@@ -12431,10 +12467,18 @@ def _print_status(app: Application) -> None:
         streak = losing_streak(app.engine.portfolio, cfg)
         srec = (app.engine.consecutive_loss_halt.record()
                 if app.engine.consecutive_loss_halt is not None else None)
-        if srec is not None and srec.halted:
+        if srec is not None and srec.halted and paper_loss_halts_off(cfg):
+            print(f"  losing streak     OFF on paper: a halt file is armed ({srec.armed_at}) and "
+                  f"ignored; nothing is halted. It is obeyed again when "
+                  f"paper_loss_halts_enabled is true")
+        elif srec is not None and srec.halted:
             print(f"  STREAK HALT       armed {srec.armed_at}. No position "
                   f"will be opened. Exits still run.")
             print(f"                    clear it with: {STREAK_CLEAR_COMMAND}")
+        elif paper_loss_halts_off(cfg):
+            print(f"  losing streak     OFF on paper (a reading only): {len(streak.days)} of "
+                  f"{streak.required} consecutive traded day(s) at or past "
+                  f"{streak.fraction:.0%} of the float, and it halts nothing")
         else:
             print(f"  losing streak     not armed: {len(streak.days)} of "
                   f"{streak.required} consecutive traded day(s) at or past "

@@ -2,7 +2,7 @@
 
 Each is a file the schema can express, with its stated reason. They are NOT registered by
 anyone yet: this test validates every one and registers them all into an empty store to
-prove the nine controls, two candidates and six observed rules fit together (no
+prove the nine controls, two candidates and seven observed rules fit together (no
 duplicate hash, no cap exceeded). ``long_term@flat1540`` was deleted on 18 Nov 2026 (it equals the
 base once the same-day rule is the live rule) and ``long_term@overnight``, the rule paper ran
 before, was added as an observed rule. The nine controls are the three strategy copies and the
@@ -32,9 +32,10 @@ SEEDS = sorted(SEED_DIR.glob("*.json"))
 DEAD = real_dead_families()
 
 
-def test_the_seed_folder_holds_the_seventeen_files_the_schema_can_express():
+def test_the_seed_folder_holds_the_eighteen_files_the_schema_can_express():
     assert [p.stem for p in SEEDS] == sorted([
         "long_term@base", "opening_drive@base", "macd_rsi@base", "long_term@overnight",
+        "long_term@target20",
         "long_term@one_a_day", "long_term@trendhold", "opening_drive@trendhold",
         "macd_rsi@trendhold", "signal_desk_momentum@trendhold",
         "signal_desk_mean_reversion@trendhold", "signal_desk_macd_cross@trendhold",
@@ -69,10 +70,10 @@ def test_only_the_one_a_day_seed_names_a_paper_setting():
     assert all(v is None for v in named.values())
 
 
-def test_the_seed_statuses_are_nine_controls_two_candidates_six_observed():
+def test_the_seed_statuses_are_nine_controls_two_candidates_seven_observed():
     from collections import Counter
     counts = Counter(json.loads(p.read_text())["status_wanted"] for p in SEEDS)
-    assert counts == {"control": 9, "candidate": 2, "observed": 6}
+    assert counts == {"control": 9, "candidate": 2, "observed": 7}
 
 
 def test_every_seed_registers_into_an_empty_store(tmp_path):
@@ -83,10 +84,10 @@ def test_every_seed_registers_into_an_empty_store(tmp_path):
                                   trials_json=trials, now=NOW)
         assert isinstance(done, store.Registration), (path.stem, getattr(done, "reason", ""))
     status = store.status(root, trials_json=trials)
-    assert (status.candidates, status.observed, status.controls) == (2, 6, 9)
-    assert status.trial_count.loop_trials == 8, "nine controls are not trials"
+    assert (status.candidates, status.observed, status.controls) == (2, 7, 9)
+    assert status.trial_count.loop_trials == 9, "nine controls are not trials"
     assert status.problems == () and status.orphans == ()
-    assert len(store.registered_rules(root)) == 17
+    assert len(store.registered_rules(root)) == 18
 
 
 def test_the_trendhold_seeds_hold_while_the_trend_holds():
@@ -127,3 +128,18 @@ def test_a_long_term_seed_still_wrote_the_overnight_hold_as_the_strategy():
     base = json.loads((SEED_DIR / "long_term@base.json").read_text())
     one_a_day = json.loads((SEED_DIR / "long_term@one_a_day.json").read_text())
     assert one_a_day["exit"] == base["exit"]
+
+
+def test_the_target20_seed_differs_from_the_base_in_the_target_only():
+    """``long_term@target20`` (18 Nov 2026) is the live same-day rule with a +20% take-profit: an
+    OBSERVED rule (a shadow test, plan section 6.8), no ``paper_setting``, not a control. Every
+    block but ``exit.rungs`` equals ``long_term@base``'s."""
+    base = json.loads((SEED_DIR / "long_term@base.json").read_text())
+    raw = json.loads((SEED_DIR / "long_term@target20.json").read_text())
+    assert raw["status_wanted"] == "observed" and raw["paper_setting"] is None
+    assert raw["exit"]["rungs"] == [{"kind": "target", "fraction": 0.2}]
+    for block in ("entry", "instrument", "risk"):
+        assert raw[block] == base[block], block
+    assert {k: v for k, v in raw["exit"].items() if k != "rungs"} == \
+        {k: v for k, v in base["exit"].items() if k != "rungs"}
+    assert "Kill rule (S5, gates.py)" in raw["stated_reason"]
