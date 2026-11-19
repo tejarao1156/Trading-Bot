@@ -20,7 +20,7 @@ from tbot.storage.config_table import BOUNDS
 from tbot.storage.shadow import CONFIDENCE_REFUSAL_SIGNAL, DegradedWindow
 from tests.eod_review_fixture import DAY, OPEN, prediction
 
-GOOD = er.DayQuality(False, ())
+GOOD = er.DayQuality(False, (), 390, 0)
 SETTINGS = {k: DEFAULTS[k] for k in er.shadow_allow_list()}
 NOISE_WORDS = ("noisy", "no trades yet", "less noisy")
 
@@ -55,22 +55,71 @@ def _by_strategy(lines):
     return {h.strategy: h for h in lines}
 
 
-def test_a_degraded_day_produced_a_hypothesis():
-    """Coverage under 90 percent, or any minute at L2 or lower, gives facts and no tuning line."""
+def _minutes(first: int, last: int) -> list[dt.datetime]:
+    """Snapshot times, one per session minute from index ``first`` to ``last`` (exclusive)."""
+    return [OPEN + dt.timedelta(minutes=i, seconds=5) for i in range(first, last)]
+
+
+def _quality(snapshots, *, events=(), windows=()):
     session = session_for(DAY)
-    low = er.Coverage(390, 300, 317, 300 / 390)
-    ok = er.Coverage(390, 380, 380, 380 / 390)
-    assert er.day_quality(low, {"L3": 390.0}).degraded
-    assert er.day_quality(ok, {"L3": 389.0, "L2": 1.0}).degraded
-    assert er.day_quality(er.Coverage(390, 0, 0, None), {"L3": 390.0}).degraded       # unknown is not healthy
-    assert not er.day_quality(ok, {"L3": 390.0}).degraded                              # L3 is normal
-    assert not er.day_quality(ok, {"L4": 390.0}).degraded
+    return er.day_quality(session, er.snapshot_minute_set(snapshots, session), windows,
+                          er.bad_level_windows(list(events), session))
 
-    bad = er.day_quality(low, {"L3": 390.0})
+
+def test_a_day_with_three_bad_minutes_gave_no_tuning_lines():
+    """18 Nov 2026: 346 of 390 minutes had a book snapshot and 3 minutes sat at L0 and 3 at L2, and the review
+    wrote no tuning line. The operator: "it have to do it daily with what it got". Left-out minutes stay out of
+    the counts and each line says how many; only a day with under half its minutes usable gives facts only."""
+    session = session_for(DAY)
+    snapshots = _minutes(0, 390)
+    del snapshots[200:244]                                                  # 44 minutes with no snapshot
+    events = [(session.open - dt.timedelta(hours=1), "L3"), (session.open + dt.timedelta(minutes=10), "L0"),
+              (session.open + dt.timedelta(minutes=13), "L2"), (session.open + dt.timedelta(minutes=16), "L3")]
+    window = DegradedWindow(start=OPEN + dt.timedelta(minutes=300), end=OPEN + dt.timedelta(minutes=306),
+                            cycles=1, markers=("HOST GAP",), source="host_gap")
+    q = _quality(snapshots, events=events, windows=[window])
+    assert (q.no_snapshot_minutes, q.bad_level_minutes, q.window_minutes) == (44, 6, 6)
+    assert q.excluded_minutes == 56 and q.usable_minutes == 334 and not q.degraded
+    lines = er.hypothesis_lines(_samples(opening_drive=_sample("opening_drive", what_if=(5, 0, -112.0))),
+                                _funnels(), [_drive_stream()], q, settings=SETTINGS)
+    assert len(lines) == len(er.SHADOW_STRATEGIES)
+    for h in lines:
+        text = er.Hypothesis.line(h)
+        assert "Left out of the day: 56 of 390 session minutes left out" in text
+        assert "44 with no book snapshot, 6 at capability L0-L2, 6 inside a degraded window" in text
+        assert "prediction row(s) of this strategy" in text
+    # the rows inside the windows are left out of the strategy's own sample, and counted
+    rows = [prediction(at=OPEN + dt.timedelta(minutes=238 + 4 * i), rid=i + 1, pnl=-9.0, resolution="LOSS")
+            for i in range(3)]
+    sample = er.strategy_samples(rows, DAY, [window])["opening_drive"]
+    assert sample.excluded_rows == 2 and sample.n == 1
+
+
+def test_a_day_with_most_minutes_unusable_still_gives_facts_only():
+    """Under half of the session minutes usable (the line is `USABLE_MINUTES_FLOOR`): facts only."""
+    assert er.USABLE_MINUTES_FLOOR == 0.5
+    half = _quality(_minutes(0, 195))                                       # exactly half usable
+    assert half.usable_minutes == 195 and not half.degraded
+    under = _quality(_minutes(0, 194))
+    assert under.usable_minutes == 194 and under.degraded and "only 194 of 390" in under.reasons[0]
     args = (_samples(), _funnels(), [_drive_stream()])
-    assert er.hypothesis_lines(*args, bad, settings=SETTINGS) == []
-    assert len(er.hypothesis_lines(*args, GOOD, settings=SETTINGS)) == len(er.SHADOW_STRATEGIES)
-
+    assert er.hypothesis_lines(*args, under, settings=SETTINGS) == []
+    assert len(er.hypothesis_lines(*args, half, settings=SETTINGS)) == len(er.SHADOW_STRATEGIES)
+    # no snapshot at all is zero usable minutes: unknown is not healthy
+    assert _quality([]).degraded and _quality([]).usable_minutes == 0
+    # a whole session at capability L2 is unusable even with a snapshot every minute
+    session = session_for(DAY)
+    low = _quality(_minutes(0, 390), events=[(session.open - dt.timedelta(hours=1), "L2")])
+    assert low.bad_level_minutes == 390 and low.usable_minutes == 0 and low.degraded
+    # an overlap of three causes is counted once
+    window = DegradedWindow(start=OPEN, end=OPEN + dt.timedelta(minutes=60), cycles=1, markers=("X",),
+                            source="desk")
+    both = _quality(_minutes(30, 390), events=[(session.open - dt.timedelta(hours=1), "L2"),
+                                               (session.open + dt.timedelta(minutes=45), "L3")], windows=[window])
+    assert both.excluded_minutes == 60 and both.no_snapshot_minutes == 30 and both.bad_level_minutes == 45
+    # L3 and L4 are normal levels
+    assert er.bad_level_windows([(session.open - dt.timedelta(hours=1), "L3")], session) == []
+    assert er.bad_level_windows([(session.open - dt.timedelta(hours=1), "L4")], session) == []
     events = [(session.open - dt.timedelta(hours=1), "L3"), (session.open + dt.timedelta(minutes=100), "L2"),
               (session.open + dt.timedelta(minutes=110), "L3")]
     assert er.level_minutes(events, session) == pytest.approx({"L3": 380.0, "L2": 10.0})

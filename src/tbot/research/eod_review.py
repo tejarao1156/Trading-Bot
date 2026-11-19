@@ -12,10 +12,11 @@ on the key's grid and set it after the close with ``config_sync --set``.
 
 What it builds, in the order the report prints it:
 
-* **Quality first.** Coverage (minutes with a book snapshot against the session's minutes) and the
-  capability level. A day under 90 percent coverage, or at level L2 or lower for any part of the
-  session, is "degraded": the report gives facts and writes no hypothesis (CLAUDE.md section 5; L3
-  is the normal level on this host and is not degraded).
+* **Quality first.** The usable minutes of the session: a minute is left out when it has no book
+  snapshot, falls inside a degraded window or sits at capability L0 to L2 (L3 is the normal level here).
+  Left-out minutes and rows stay out of every count (CLAUDE.md section 5). The tuning lines are written from
+  the rest, each saying how much was left out; only a day with under half of its minutes usable gives
+  facts and no line.
 * **The funnel**, per strategy: for each cycle the first stage that stopped it. A rule is the SOLE
   blocker only when no other rule failed with it. Notes that lost their suffix to the 400-character
   clip are "unknown, text clipped", never a stage we guess at.
@@ -104,7 +105,6 @@ length may have lost its end."""
 UNKNOWN_CLIPPED = "unknown, text clipped"
 FLOOR_TRADES = 30
 FLOOR_SESSIONS = 15
-COVERAGE_FLOOR = 0.90
 INSUFFICIENT = "insufficient"
 DEGRADED_LEVELS = frozenset({"L0", "L1", "L2"})
 """Capability levels below the normal one. L3 is the normal level here (30 of 30 cycles on 18 Nov)
@@ -260,58 +260,134 @@ class Coverage:
                 f"({self.share:.0%}); {self.snapshots} snapshots")
 
 
-def book_coverage(snapshot_times: Sequence[dt.datetime], session: Session) -> Coverage:
-    """Distinct Eastern session minutes with at least one snapshot, against the session's minutes."""
-    minutes = session.minutes
+def snapshot_minute_set(snapshot_times: Sequence[dt.datetime], session: Session) -> set[dt.datetime]:
+    """The Eastern session minutes that have at least one book snapshot."""
     covered: set[dt.datetime] = set()
-    taken = 0
     for ts in snapshot_times:
         if ts.tzinfo is None:
             raise ValueError("a snapshot time must be timezone-aware")
         if session.open <= ts < session.close:
-            taken += 1
             covered.add(ts.astimezone(ET).replace(second=0, microsecond=0))
+    return covered
+
+
+def book_coverage(snapshot_times: Sequence[dt.datetime], session: Session) -> Coverage:
+    """Distinct Eastern session minutes with at least one snapshot, against the session's minutes."""
+    minutes = session.minutes
+    covered = snapshot_minute_set(snapshot_times, session)
+    taken = sum(1 for ts in snapshot_times if session.open <= ts < session.close)
     share = (len(covered) / minutes) if (minutes > 0 and taken > 0) else None
     return Coverage(minutes, len(covered), taken, share)
 
 
-def level_minutes(events: Sequence[tuple[dt.datetime, str]], session: Session) -> dict[str, float]:
-    """Minutes at each capability level inside the session. ``unknown`` is time before any event."""
+def _level_segments(events: Sequence[tuple[dt.datetime, str]],
+                    session: Session) -> list[tuple[dt.datetime, dt.datetime, str | None]]:
+    """``(start, end, level)`` spans of the session; ``level`` is ``None`` before any capability event."""
     ordered = sorted(events, key=lambda e: e[0])
-    out: dict[str, float] = {}
     level: str | None = None
     for at, name in ordered:
         if at <= session.open:
             level = name
+    out: list[tuple[dt.datetime, dt.datetime, str | None]] = []
     cursor = session.open
     for at, name in ordered:
         if at <= session.open:
             continue
         if at >= session.close:
             break
-        out[level or "unknown"] = out.get(level or "unknown", 0.0) + (at - cursor).total_seconds() / 60.0
+        out.append((cursor, at, level))
         cursor, level = at, name
-    out[level or "unknown"] = out.get(level or "unknown", 0.0) + (session.close - cursor).total_seconds() / 60.0
-    return {k: v for k, v in out.items() if v > 0}
+    out.append((cursor, session.close, level))
+    return [seg for seg in out if seg[1] > seg[0]]
+
+
+def level_minutes(events: Sequence[tuple[dt.datetime, str]], session: Session) -> dict[str, float]:
+    """Minutes at each capability level inside the session. ``unknown`` is time before any event."""
+    out: dict[str, float] = {}
+    for start, end, level in _level_segments(events, session):
+        out[level or "unknown"] = out.get(level or "unknown", 0.0) + (end - start).total_seconds() / 60.0
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class UnusableWindow:
+    """A span the day's counts leave out because the system ran below its normal capability level."""
+
+    start: dt.datetime
+    end: dt.datetime
+    source: str
+
+    def covers(self, when: dt.datetime) -> bool:
+        return self.start <= when <= self.end
+
+
+def bad_level_windows(events: Sequence[tuple[dt.datetime, str]], session: Session) -> list[UnusableWindow]:
+    """The spans of the session spent at capability L0 to L2 (L3 is the normal level here)."""
+    return [UnusableWindow(start, end, f"capability {level}")
+            for start, end, level in _level_segments(events, session) if level in DEGRADED_LEVELS]
+
+
+def session_minutes(session: Session) -> list[dt.datetime]:
+    """Every Eastern minute of the regular session, as the minute's start."""
+    return [session.open + dt.timedelta(minutes=i) for i in range(session.minutes)]
+
+
+def window_minute_set(windows: Sequence[Any], session: Session) -> set[dt.datetime]:
+    """The session minutes a window overlaps at all."""
+    one = dt.timedelta(minutes=1)
+    return {m for m in session_minutes(session) if any(w.start < m + one and w.end > m for w in windows)}
+
+
+USABLE_MINUTES_FLOOR = 0.5
+"""A WHOLE day gives facts only when under half of its session minutes are usable. The operator, 18 Nov
+2026 20:56 ET: "it have to do it daily with what it got", so a day with a few bad minutes still gets its
+tuning lines. The minutes that are not usable are STILL left out of every count (degraded windows, minutes
+at capability L0 to L2, minutes with no book snapshot): CLAUDE.md section 5, "Periods when the system was
+degraded are excluded", stands for those windows. Each line says how much was left out."""
 
 
 @dataclass(frozen=True, slots=True)
 class DayQuality:
+    """``degraded`` is the whole-day rule: True gives facts only and no tuning line."""
+
     degraded: bool
     reasons: tuple[str, ...]
+    session_minutes: int = 0
+    excluded_minutes: int = 0
+    no_snapshot_minutes: int = 0
+    bad_level_minutes: int = 0
+    window_minutes: int = 0
+
+    @property
+    def usable_minutes(self) -> int:
+        return self.session_minutes - self.excluded_minutes
+
+    @property
+    def excluded_text(self) -> str:
+        if not self.session_minutes:
+            return "the session minutes are unknown"
+        return (f"{self.excluded_minutes} of {self.session_minutes} session minutes left out "
+                f"({self.no_snapshot_minutes} with no book snapshot, {self.bad_level_minutes} at capability "
+                f"L0-L2, {self.window_minutes} inside a degraded window; an overlap is counted once)")
 
 
-def day_quality(coverage: Coverage, levels: Mapping[str, float]) -> DayQuality:
-    """Degraded when coverage is under 90 percent or unknown, or any minute sat at L0 to L2."""
-    reasons: list[str] = []
-    if coverage.share is None:
-        reasons.append("coverage could not be read, so the day cannot be called healthy")
-    elif coverage.share < COVERAGE_FLOOR:
-        reasons.append(f"coverage {coverage.share:.0%} is under {COVERAGE_FLOOR:.0%}")
-    low = {k: v for k, v in levels.items() if k in DEGRADED_LEVELS and v > 0}
-    if low:
-        reasons.append("capability at " + ", ".join(f"{k} for {v:.0f} min" for k, v in sorted(low.items())))
-    return DayQuality(bool(reasons), tuple(reasons))
+def day_quality(session: Session, covered: set[dt.datetime], windows: Sequence[Any],
+                bad_levels: Sequence[UnusableWindow]) -> DayQuality:
+    """The usable minutes of the day: those with a book snapshot, outside every degraded window and not at
+    capability L0 to L2. Under :data:`USABLE_MINUTES_FLOOR` of the session, the day is facts only; at or over
+    it, the lines are written from the usable part. No snapshot at all is zero usable minutes: unknown is not
+    healthy."""
+    every = set(session_minutes(session))
+    no_snapshot = every - covered
+    bad = window_minute_set(bad_levels, session)
+    windowed = window_minute_set(windows, session)
+    excluded = no_snapshot | bad | windowed
+    usable = len(every) - len(excluded)
+    degraded = not every or usable < USABLE_MINUTES_FLOOR * len(every)
+    reasons = ((f"only {usable} of {len(every)} session minutes are usable (under "
+                f"{USABLE_MINUTES_FLOOR:.0%}): {len(no_snapshot)} with no book snapshot, {len(bad)} at "
+                f"capability L0-L2, {len(windowed)} inside a degraded window",) if degraded else ())
+    return DayQuality(degraded, reasons, len(every), len(excluded), len(no_snapshot), len(bad), len(windowed))
 
 
 # ---------------------------------------------------------------------------- notes -> stages
@@ -525,7 +601,7 @@ def load_rejections(conn: sqlite3.Connection, day: dt.date) -> list[Rejection]:
 def load_macd_bars(conn: sqlite3.Connection, day: dt.date) -> list[dict[str, Any]]:
     try:
         rows = conn.execute(
-            "SELECT bar_ts, status, side, reason, outcome, outcome_detail, occ_symbol, entry_ask "
+            "SELECT bar_ts, closes_at, status, side, reason, outcome, outcome_detail, occ_symbol, entry_ask "
             "FROM macd_rsi_bar WHERE day = ? ORDER BY bar_ts", (day.isoformat(),)).fetchall()
     except sqlite3.Error:
         return []
@@ -1018,17 +1094,30 @@ OFF_AFTER_LOSING_SESSIONS = 3
 the operator can change (18 Nov 2026), said in every such line."""
 
 LOOSER_SIGN: dict[str, int] = {
-    # +1: raising the value lets more through (looser); -1: lowering it does.
-    "opening_drive_move_threshold": -1,           # a fire needs a move from the open past it
-    "macd_rsi_rsi_low": +1,                       # a CALL needs RSI at or under it
-    "macd_rsi_rsi_high": -1,                      # a PUT needs RSI at or over it
-    "macd_rsi_adx_flat": -1,                      # a signal with ADX under it is ignored as flat
-    "macd_rsi_cooloff_min": -1,                   # minutes before a sold contract may be bought again
-    "macd_rsi_last_signal_min": +1,               # the last session minute a signal may fire
-    "signal_desk_mean_reversion_rsi_low": +1,     # RSI at or under it reads up
-    "signal_desk_mean_reversion_rsi_high": -1,    # RSI at or over it reads down
-    "signal_desk_macd_cross_floor": +1,           # strength = floor + 0.55 x |histogram|
-    "shadow_confidence_refusal_max_rows_per_day": +1,   # rows the what-if recorder may write a day
+    # +1: raising the value lets more through (looser); -1: lowering it does. Each line cites the code that
+    # READS the key, checked 18 Nov 2026 (src/tbot/...); tests/test_eod_review_directions.py pins every one.
+    # shadow_learning/compute/opening_drive.py:1375  `if abs(move) + _MOVE_EPS < threshold: return no(...)`
+    "opening_drive_move_threshold": -1,
+    # shadow_learning/compute/macd_rsi.py:610  `call = (r.rsi <= profile.rsi_low and ...)`
+    "macd_rsi_rsi_low": +1,
+    # shadow_learning/compute/macd_rsi.py:612  `put = (r.rsi >= profile.rsi_high and ...)`
+    "macd_rsi_rsi_high": -1,
+    # shadow_learning/compute/macd_rsi.py:617  `if r.adx < profile.adx_flat:` the signal is ignored as flat
+    "macd_rsi_adx_flat": -1,
+    # app.py:7257  `if waited < cool: return blocked("cool-off ...")`
+    "macd_rsi_cooloff_min": -1,
+    # shadow_learning/compute/macd_rsi.py:257 and :584  `last = open + window_end_min`; `first <= slot_close <= last`
+    "macd_rsi_last_signal_min": +1,
+    # shadow_learning/research/lab_signals.py:259  `if r <= rsi_low: direction = "up"`
+    "signal_desk_mean_reversion_rsi_low": +1,
+    # shadow_learning/research/lab_signals.py:261  `elif r >= rsi_high: direction = "down"`
+    "signal_desk_mean_reversion_rsi_high": -1,
+    # shadow_learning/research/lab_signals.py:318  `strength = min(0.75, floor + min(1.0, hist) * 0.55)`. The floor
+    # is ADDED to a cross's strength, so a LOWER floor weakens every cross: 0.0 is the strictest value of the
+    # grid, not the lenient one (18 Nov: strengths 0.20-0.26 before the 14:19 ET change to 0.0, 0.01 after).
+    "signal_desk_macd_cross_floor": +1,
+    # learning/shadow.py:805  `if used >= ceiling: stats.rows_over_ceiling += 1` (no row is written)
+    "shadow_confidence_refusal_max_rows_per_day": +1,
 }
 """Which way each shadow key loosens, read from the code that uses it (``compute/macd_rsi.py``,
 ``research/lab_signals.py``, ``learning/shadow.py``). A test holds that every allow-list key has one."""
@@ -1111,6 +1200,8 @@ class Hypothesis:
     reason: str
     judge: str
     retire_rule: str
+    excluded: str = ""
+    """How much of the day was left out of the sample (minutes and rows), said in the line."""
 
     def __post_init__(self) -> None:
         if self.action not in ("loosen", "tighten", "keep", "off"):
@@ -1150,7 +1241,8 @@ class Hypothesis:
             head += (f"{self.action.upper()} one grid step: `{self.key}` from {self.current} to {self.value} "
                      f"(a step is {where}).")
         tail = "" if self.action == "keep" else " The operator sets it with config_sync --set after the close."
-        return (f"{head} Sample: {self.sample}. Evidence: {self.evidence}. Why: {self.reason}. "
+        left = f" Left out of the day: {self.excluded}." if self.excluded else ""
+        return (f"{head} Sample: {self.sample}.{left} Evidence: {self.evidence}. Why: {self.reason}. "
                 f"Judge: {self.judge}. Retire rule: {self.retire_rule}.{tail} This review sets nothing.")
 
 
@@ -1220,6 +1312,8 @@ class DaySample:
     what_if_net: float
     sessions: int
     recent: tuple[float, ...]
+    excluded_rows: int = 0
+    """The strategy's rows of the day that fell inside an excluded window and were left out."""
 
 
 def _independent_net(rows: Sequence[PredictionRow]) -> tuple[int, int, float]:
@@ -1237,6 +1331,8 @@ def strategy_samples(rows: Sequence[PredictionRow], day: dt.date, windows: Seque
     out: dict[str, DaySample] = {}
     for strategy in SHADOW_STRATEGIES:
         tags = _tags(strategy)
+        day_rows = [r for r in rows if r.market_date == day and strategy_of_row(r) == strategy]
+        excluded_rows = len(day_rows) - len(drop_degraded(day_rows, windows))
         kept_s = after_bump(kept, (bumps or {}).get(strategy))
         own = [r for r in kept_s if r.signal in tags and r.risk_allowed and is_graded(r)]
         by_day: dict[dt.date, list[PredictionRow]] = {}
@@ -1248,7 +1344,7 @@ def strategy_samples(rows: Sequence[PredictionRow], day: dt.date, windows: Seque
                    and kind_of_row(r) == "what_if"]
         wn, ww, wnet = _independent_net(what_if)
         out[strategy] = DaySample(strategy, n, wins, net, wn, ww, wnet, len(by_day),
-                                  tuple(v for _, v in nets[-OFF_AFTER_LOSING_SESSIONS:]))
+                                  tuple(v for _, v in nets[-OFF_AFTER_LOSING_SESSIONS:]), excluded_rows)
     return out
 
 
@@ -1307,8 +1403,9 @@ def hypothesis_lines(samples: Mapping[str, DaySample], funnels: Mapping[str, Fun
                      settings: Mapping[str, Any]) -> list[Hypothesis]:
     """One tuning line per shadow strategy, every day, from that day's trades whatever their number
     (the operator, 18 Nov 2026: "i have asked you to remove 30 trade limit ... it have to do it daily
-    with what it got"). None on a degraded day: an outage is not a market condition (CLAUDE.md
-    section 5, a separate rule he did not override).
+    with what it got"). None on a day with under half of its session minutes usable
+    (:data:`USABLE_MINUTES_FLOOR`); the degraded windows of every other day are left out of the sample and
+    each line says how much (CLAUDE.md section 5: periods when the system was degraded are excluded).
 
     The action: ``off`` when the strategy lost on each of its last 3 traded sessions; else ``tighten`` when
     it traded today and lost; ``keep`` when it traded and did not lose; ``loosen`` when it placed no trade,
@@ -1326,7 +1423,8 @@ def hypothesis_lines(samples: Mapping[str, DaySample], funnels: Mapping[str, Fun
         if sample.what_if_n:
             facts += "; would-be trades: " + sample_text(sample.what_if_n, sample.what_if_wins,
                                                          sample.what_if_net, 1)
-        common = dict(strategy=strategy, n=sample.n, wins=sample.wins, net=sample.net,
+        excluded = f"{quality.excluded_text}, and {sample.excluded_rows} prediction row(s) of this strategy"
+        common = dict(strategy=strategy, n=sample.n, wins=sample.wins, net=sample.net, excluded=excluded,
                       sessions=1,                      # the sample is that day's trades
                       judge="tomorrow's own trades after the change, on the same grading")
         revert = "revert the row if tomorrow's independent net is below zero"
@@ -1359,9 +1457,13 @@ def hypothesis_lines(samples: Mapping[str, DaySample], funnels: Mapping[str, Fun
             out.append(Hypothesis(action="keep", key=None, current=None, value=None, evidence=facts,
                                   reason=reason, retire_rule="none, nothing changed", **common))
             continue
+        lo, hi, _, _ = key_grid(key)
+        strict_end = lo if LOOSER_SIGN[key] > 0 else hi
+        at_strict = (direction == "loosen" and current == strict_end)
         out.append(Hypothesis(
             action=direction, key=key, current=current, value=value, evidence=facts,
-            reason=why + (f"; {caveat}" if caveat else ""), retire_rule=revert, **common))
+            reason=why + ("; it runs at the strictest end of its grid" if at_strict else "")
+            + (f"; {caveat}" if caveat else ""), retire_rule=revert, **common))
     return out
 
 
@@ -1548,19 +1650,25 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
     if session is None:
         raise ValueError(f"{day} is not a trading day")
     coverage = book_coverage(snapshot_times, session)
-    levels = level_minutes(load_capability_events(conn, day), session)
-    quality = day_quality(coverage, levels)
-    rejections = load_rejections(conn, day)
-    rows = load_day_predictions(conn, day)
+    events = load_capability_events(conn, day)
+    levels = level_minutes(events, session)
+    bad_levels = bad_level_windows(events, session)
     try:
         windows = all_degraded_windows(conn)
     except sqlite3.Error:
         windows = []
-    streams = group_streams(rows, windows)
+    quality = day_quality(session, snapshot_minute_set(snapshot_times, session), windows, bad_levels)
+    exclusion = [*windows, *bad_levels]
+    rejections = load_rejections(conn, day)
+    rows = load_day_predictions(conn, day)
+    streams = group_streams(rows, exclusion)
     by_strategy: dict[str, list[PredictionRow]] = {}
     for row in rows:
         by_strategy.setdefault(strategy_of_row(row), []).append(row)
-    funnels = build_funnels(rejections, load_macd_bars(conn, day), by_strategy)
+    usable_rejections = [r for r in rejections if not any(w.covers(r.as_of) for w in exclusion)]
+    usable_bars = [b for b in load_macd_bars(conn, day)
+                   if not any(w.covers(_aware(b.get("closes_at")) or session.open) for w in exclusion)]
+    funnels = build_funnels(usable_rejections, usable_bars, by_strategy)
     if settings is None:
         settings, settings_note = default_settings()
     bumps = _version_bumps(conn)
@@ -1568,7 +1676,7 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
         history = load_shadow_predictions(conn, end=day)
     except sqlite3.Error:
         history = []
-    samples = strategy_samples(history, day, windows, bumps)
+    samples = strategy_samples(history, day, exclusion, bumps)
     bars = bar_set.bars if bar_set else ()
     legs = hindsight_legs(bars) if bars else []
     triggers = causal_triggers(bars) if bars else []
@@ -1578,7 +1686,7 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
     for change in previous_changes:
         started = _bump_or(conn, change)
         judged.append((change, judge_change(
-            drop_degraded(_rows_since(conn, change.strategy, started, day), windows), started)))
+            drop_degraded(_rows_since(conn, change.strategy, started, day), exclusion), started)))
     hypotheses = hypothesis_lines(samples, funnels, streams, quality, settings=settings)
     lines = list(notes)
     if bar_set is not None and bar_set.unmatched:
@@ -1701,10 +1809,17 @@ def render_markdown(review: DayReview) -> str:
     w(f"- Capability level in the session: {lv} (L3 is the normal level here).")
     w(f"- Cycles with an R9 (quote too old) row: {review.cycles_with_r9}; cycles over the ingest budget: "
       f"{review.cycles_ingest_slow}.")
-    if review.quality.degraded:
-        w(f"- **DEGRADED DAY: facts only, no hypothesis.** {'; '.join(review.quality.reasons)}.")
+    q = review.quality
+    pct = f"{q.usable_minutes / q.session_minutes:.0%}" if q.session_minutes else "unknown"
+    w(f"- Left out of every count below: {q.excluded_text}. Usable: {q.usable_minutes} of {q.session_minutes} "
+      f"minutes ({pct}).")
+    if q.degraded:
+        w(f"- **FACTS ONLY: under {USABLE_MINUTES_FLOOR:.0%} of the session is usable, so no tuning line is "
+          f"written.** {'; '.join(q.reasons)}.")
     else:
-        w("- Not degraded: coverage and capability level were normal.")
+        w(f"- Tuning lines are written: at least {USABLE_MINUTES_FLOOR:.0%} of the session is usable. The "
+          "excluded minutes stay out of every count (CLAUDE.md section 5: periods when the system was degraded "
+          "are excluded).")
     for note in review.notes:
         w(f"- Note: {note}")
     w("")
@@ -1791,7 +1906,8 @@ def render_markdown(review: DayReview) -> str:
     w("")
     w(f"- {review.settings_note}")
     if review.quality.degraded:
-        w("- None: the day was degraded, so there is no tuning line. An outage is not a market condition.")
+        w("- None: under half of the session is usable, so this day gives facts only. An outage is not a "
+          "market condition.")
     for i, h in enumerate(review.hypotheses, 1):
         w(f"{i}. {Hypothesis.line(h)}")
     w("")
@@ -1800,8 +1916,9 @@ def render_markdown(review: DayReview) -> str:
       f"strategy per evening; a step is {GRID_FRACTION:.0%} of the key's BOUNDS range, from the value the bot runs on; "
       "each change is judged only on trades after its version bump; a failed shadow strategy is switched off by "
       "its `<strategy>_enabled` row and never deleted. The operator (18 Nov 2026): \"it have to do it daily with "
-      "what it got\", so no trade count blocks a line; the noise label says how much to trust it. A degraded "
-      "day is a separate rule and still gives facts only.")
+      "what it got\", so no trade count blocks a line; the noise label says how much to trust it. Degraded "
+      "windows are left out of the sample and each line says how much; only a day with under half of its minutes "
+      "usable gives facts only.")
     w("")
     w("### Paper (needs your word)")
     w("")

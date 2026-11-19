@@ -163,7 +163,8 @@ def test_the_report_gave_a_hindsight_leg_a_rule_section_and_a_degraded_day_a_hyp
     finally:
         ro.close()
     text = er.render_markdown(good)
-    assert "Not degraded" in text and "DEGRADED DAY" not in text
+    assert "Tuning lines are written" in text and "FACTS ONLY" not in text
+    assert "Left out of every count below: 0 of 390 session minutes left out" in text
     assert good.funnels["opening_drive"].stages["no_signal"] == 120
     section_a = text[text.index("### 4a"):text.index("### 4b")]
     section_b = text[text.index("### 4b"):text.index("## 5.")]
@@ -178,6 +179,7 @@ def test_the_report_gave_a_hindsight_leg_a_rule_section_and_a_degraded_day_a_hyp
     assert "settings: the code defaults" in section_5
 
     degraded = er.render_markdown(bad)
-    assert "DEGRADED DAY: facts only, no hypothesis" in degraded
+    assert "FACTS ONLY: under 50% of the session is usable" in degraded
     assert bad.quality.degraded and bad.hypotheses == []
-    assert "None: the day was degraded" in degraded
+    assert "None: under half of the session is usable" in degraded
+    assert "Left out of every count below: 290 of 390 session minutes left out" in degraded
