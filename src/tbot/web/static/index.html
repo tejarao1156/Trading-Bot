@@ -5323,7 +5323,7 @@ function atDayHtml(day,which,showMarket){
   for(const s of mine) for(const [key] of AT_KIND_ORDER){
     const b=s.kinds&&s.kinds[key]; if(b&&b.ok!==false&&b.counts) tot[key]=(tot[key]||0)+(Number(b.counts.rows)||0);
   }
-  const head=AT_KIND_ORDER.filter(([key])=>tot[key]).map(([key,label])=>`${label.toLowerCase()} ${tot[key]}`).join(" · ")||"nothing recorded";
+  const head=AT_KIND_ORDER.filter(([key])=>tot[key]).map(([key,label])=>`${esc(label.toLowerCase())} ${esc(String(tot[key]))}`).join(" · ")||"nothing recorded";
   let html=`<div style="margin-top:12px;border-top:1px solid var(--line,#333);padding-top:6px">`
     +`<div style="font-weight:600">${esc(day.date)}${day.is_today?" (today)":""} `
     +`<span class="muted" style="font-size:10.5px">${esc(head)}</span></div>`;
