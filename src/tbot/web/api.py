@@ -1264,10 +1264,6 @@ class DashboardState:
     which writes the rows after the tick, same as `confidence_refused`. Record-only: nothing that
     trades reads it, it holds no order intent, and it is cleared before every desk read."""
 
-    desk_shadow_stats: object | None = None
-    """The desk what-if recorder's in-process counters
-    (:class:`tbot.learning.shadow.DeskShadowStats`); reset by a restart."""
-
     arm_sessions_done: set = field(default_factory=set)
     """``{(market_date, right)}`` this process has already taken its look at: the drive fires
     every cycle, and one session is one observation. Process-local; the table's own primary

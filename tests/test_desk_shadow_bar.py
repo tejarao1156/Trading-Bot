@@ -482,3 +482,229 @@ def test_a_shadow_branch_handed_a_cleared_reading_staged_a_view(hot_view, cfg):
     assert staged(actable=0.78, shadow_bar=0.95, act_threshold=0.90) == [], "a bar over the shared bar"
     assert staged(actable=0.78, shadow_bar=float("nan"), act_threshold=0.90) == []
     assert staged(actable=0.78, shadow_bar=0.70, act_threshold=float("inf")) == []
+
+
+# ================================================= review fixes (item 19 review, 18 Nov 2026)
+def test_a_rotation_fault_cost_the_desks_real_intents(hot_view, cfg, monkeypatch):
+    """S1. The clock rotation of the staged views runs inside the desk every cycle. A raise there
+    must never reach the desk's own loop: the real intents are unchanged and the failure is
+    staged as a fault record."""
+    monkeypatch.setattr(desk_module, "_actable",
+                        lambda reading, chart_cap: 0.65 if reading.direction == "up" else 0.78)
+    base, base_note = _propose(hot_view, cfg, act_threshold=0.70, shadow_bar=None)
+    assert base, "the fixture must have real intents (the down views)"
+
+    def boom(*a, **k):
+        raise RuntimeError("rotation failed")
+
+    monkeypatch.setattr(desk_module, "_rotated_views", boom)
+    out: list = []
+    intents, note = _propose(hot_view, cfg, act_threshold=0.70, shadow_bar=0.60, shadow_out=out)
+    assert [i.meta["strategy"] for i in intents] == [i.meta["strategy"] for i in base]
+    assert note == base_note
+    views = [o for o in out if not hasattr(o, "cause")]
+    faults = [o for o in out if hasattr(o, "cause")]
+    assert len(views) == 3, "the what-if views are kept, unrotated, when the rotation fails"
+    assert faults and all("RuntimeError" in f.cause for f in faults)
+
+
+def test_the_desk_what_if_fault_log_was_not_throttled(hot_view, cfg, monkeypatch, caplog):
+    """S2. A persistent fault in the what-if pricing logged a traceback per failing view per
+    cycle (about 3 a minute, all day). Once per cause, like the recorder's `_logged_causes`; the
+    fault records still reach the recorder every time."""
+    import logging
+
+    real = desk_module._best_intent
+
+    def boom(reading, **kw):
+        if kw["act_threshold"] == 0.60:
+            raise RuntimeError("persistent fault")
+        return real(reading, **kw)
+
+    monkeypatch.setattr(desk_module, "_best_intent", boom)
+    monkeypatch.setattr(desk_module, "_actable", lambda reading, chart_cap: 0.65)
+    monkeypatch.setattr(desk_module, "_logged_shadow_causes", set())
+    caplog.set_level(logging.DEBUG)
+    faults = 0
+    for _ in range(5):
+        out: list = []
+        _propose(hot_view, cfg, act_threshold=0.70, shadow_bar=0.60, shadow_out=out)
+        faults += sum(1 for o in out if hasattr(o, "cause"))
+    tracebacks = [r for r in caplog.records if r.levelno >= logging.WARNING and r.exc_info]
+    assert len(tracebacks) == 1, f"{len(tracebacks)} tracebacks over 5 cycles"
+    assert faults == 5 * 6, "every failing view must still reach the recorder as a fault"
+
+
+def test_a_staging_fault_in_the_proposer_cost_the_cycle(hot_view, cfg, monkeypatch):
+    """The proposer's own guard, end to end through the real `_make_proposer` closure:
+    `stage_desk_shadow` raising leaves no stage and costs the cycle nothing."""
+    import tbot.app as app_mod
+    from tbot.engine import CycleResult
+    from tbot.web.api import DashboardState
+
+    monkeypatch.setattr(app_mod, "publish_view", lambda *a, **k: hot_view)
+    cfg2 = cfg | {"learning_act_threshold": 0.90}
+
+    def boom(*a, **k):
+        raise RuntimeError("stage failed")
+
+    monkeypatch.setattr(shadow_loop, "stage_desk_shadow", boom)
+    state = DashboardState(config=cfg2)
+    result = CycleResult(at=NOW, level=Level.L4_FULL, market_open=True)
+    intents = app_mod._make_proposer(cfg2, state)(hot_view.snapshot, [], result)
+    assert state.desk_shadow is None
+    assert not any(i.meta.get("strategy") in desk_module.LIVE_SIGNALS for i in intents)
+
+
+def test_a_what_if_view_reached_the_proposers_intents(hot_view, cfg, monkeypatch):
+    """End to end through the real `_make_proposer`: with the shadow bar on and off the proposer
+    returns the same intents and the same errors; a batch is staged only when on, stamped with
+    this cycle, and it holds no order."""
+    import tbot.app as app_mod
+    from tbot.engine import CycleResult
+    from tbot.web.api import DashboardState
+
+    monkeypatch.setattr(app_mod, "publish_view", lambda *a, **k: hot_view)
+    seen = {}
+    for label, enabled in (("on", True), ("off", False)):
+        cfg2 = cfg | {"learning_act_threshold": 0.90, "signal_desk_shadow_bar_enabled": enabled}
+        state = DashboardState(config=cfg2)
+        result = CycleResult(at=NOW, level=Level.L4_FULL, market_open=True)
+        intents = app_mod._make_proposer(cfg2, state)(hot_view.snapshot, [], result)
+        seen[label] = (sorted((i.meta.get("strategy"), i.limit_price) for i in intents),
+                       list(result.errors), state.desk_shadow)
+    assert seen["on"][0] == seen["off"][0]
+    assert seen["on"][1] == seen["off"][1]
+    assert seen["off"][2] is None
+    batch = seen["on"][2]
+    assert batch is not None and batch.rows
+    assert batch.act_threshold == 0.90 and batch.shadow_bar == 0.08
+    assert batch.cycle_at == NOW
+    assert not any(isinstance(r, OrderIntent) for r in batch.rows)
+
+
+def test_the_what_if_row_was_priced_at_the_mid_or_sized_by_the_desk(hot_view, cfg, tmp_path):
+    """S3. The row's entry price is the limit the desk would have offered (the ask, rounded the
+    way the desk rounds), never the mid, and its quantity is 1 whatever the desk's own sizing."""
+    views = _views(hot_view, cfg)
+    conn = _ledger(tmp_path)
+    shadow_loop.record_desk_shadow(conn, _batch(views), config=_paper())
+    rows = shadow_db.load_shadow_predictions(conn)
+    assert rows
+    by_occ = {v.quote.occ_symbol: v for v in views}
+    for r in rows:
+        view = next(v for v in views if v.quote.occ_symbol == r.occ_symbol)
+        assert r.entry_price == pytest.approx(view.limit_price)
+        assert r.mid is not None and r.entry_price != pytest.approx(r.mid), (
+            "the fixture's limit (the ask) must differ from the mid for this to prove anything")
+        assert r.quantity == 1
+    assert len(by_occ) == len(rows)
+
+
+def test_an_update_was_counted_against_the_days_ceiling(hot_view, cfg, tmp_path):
+    """S3. A replayed batch updates its rows and does not use the day's ceiling. With a ceiling
+    of 2: the batch (2 rows) is written, replayed (2 updates, nothing over the ceiling), and a
+    later batch's 2 rows are declined and counted."""
+    conn = _ledger(tmp_path)
+    config = _paper(shadow_signal_desk_max_rows_per_day=2)
+    stats = shadow_loop.DeskShadowStats()
+    views = _views(hot_view, cfg)
+    first = _batch(views, at=AT)
+    assert shadow_loop.record_desk_shadow(conn, first, config=config, stats=stats) == 2
+    assert shadow_loop.record_desk_shadow(conn, first, config=config, stats=stats) == 2
+    assert stats.rows_over_ceiling == 0, "an update was counted against the ceiling"
+    later = _batch(views, at=AT + dt.timedelta(minutes=1))
+    assert shadow_loop.record_desk_shadow(conn, later, config=config, stats=stats) == 0
+    assert stats.rows_over_ceiling == 2
+    assert len(shadow_db.load_shadow_predictions(conn)) == 2
+
+
+def test_the_call_site_rotation_never_ran(hot_view, cfg):
+    """S3. The staged views are rotated by the minute INSIDE `propose_signal_desk` (the helper
+    alone being right is not enough): the same readings a minute apart stage in a different
+    order, and the same minute gives the same order."""
+    orders = []
+    for minute in (0, 1, 2, 0):
+        view = build_view(hot_view.snapshot, [], now=NOW + dt.timedelta(minutes=minute),
+                          chart=_regime(Momentum.RISING, Extension.OVERBOUGHT, rsi=82))
+        out: list = []
+        propose_signal_desk(
+            view=view, rows=_rows(view, cfg), snapshot=view.snapshot, config=cfg, cap=250.0,
+            act_threshold=SHARED_BAR, chart_cap=1.0, level=Level.L4_FULL, venue_is_remote=None,
+            shadow_bar=0.60, shadow_out=out)
+        orders.append([v.tag for v in out])
+    assert all(len(o) == 6 for o in orders)
+    assert orders[0] != orders[1] != orders[2], "the staged order did not rotate by the minute"
+    assert orders[0] == orders[3]
+
+
+def test_the_desk_ceiling_was_logged_every_cycle(hot_view, cfg, tmp_path, caplog):
+    """S5. Hitting the day's ceiling is said once per market date (and the counter says how many
+    rows were declined), not every cycle and not never."""
+    import logging
+
+    import tbot.app as app_mod
+    from tbot.web.api import DashboardState
+
+    conn = _ledger(tmp_path)
+    app = app_mod.Application.__new__(app_mod.Application)
+    app.conn = conn
+    app.config = _paper(shadow_signal_desk_max_rows_per_day=2)
+    app.dashboard = DashboardState(config={"symbol": "TSLA"})
+
+    class _Engine:
+        last_snapshot = None
+    app.engine = _Engine()
+
+    class _Result:
+        def __init__(self, at):
+            self.priced_candidates = []
+            self.at = at
+
+    views = _views(hot_view, cfg)
+    caplog.set_level(logging.INFO)
+    for minute in range(4):
+        at = AT + dt.timedelta(minutes=minute)
+        app.dashboard.desk_shadow = _batch(views, at=at)
+        app._record_shadow_loop(_Result(at), None)
+    said = [r for r in caplog.records if "desk what-if" in r.getMessage()
+            and "ceiling" in r.getMessage()]
+    assert len(said) == 1, [r.getMessage() for r in said]
+    assert "2026-11-18" in said[0].getMessage() and "2" in said[0].getMessage()
+    # the next market date says it again
+    next_day = AT + dt.timedelta(days=1)
+    app.dashboard.desk_shadow = _batch(views, at=next_day)
+    app._record_shadow_loop(_Result(next_day), None)
+    app.dashboard.desk_shadow = _batch(views, at=next_day + dt.timedelta(minutes=1))
+    app._record_shadow_loop(_Result(next_day + dt.timedelta(minutes=1)), None)
+    app.dashboard.desk_shadow = _batch(views, at=next_day + dt.timedelta(minutes=2))
+    app._record_shadow_loop(_Result(next_day + dt.timedelta(minutes=2)), None)
+    said = [r for r in caplog.records if "desk what-if" in r.getMessage()
+            and "ceiling" in r.getMessage()]
+    assert len(said) == 2
+
+
+def test_the_desk_stats_counter_had_no_reader():
+    """S5. The recorder's in-process counters live on the Application (logged, not served), so
+    the dashboard carries no field nobody reads."""
+    from tbot.web.api import DashboardState
+
+    assert "desk_shadow_stats" not in DashboardState.__dataclass_fields__
+    assert "desk_shadow" in DashboardState.__dataclass_fields__
+
+
+def test_a_batch_held_two_views_on_one_contract(hot_view, cfg):
+    """Two views on one contract in one cycle can only ever keep one row (the table is unique on
+    `(cycle_at, occ_symbol)`): the batch holds the FIRST, in the desk's rotated order, so the
+    others are not written, queried or counted as declined by the ceiling."""
+    views = _views(hot_view, cfg)
+    assert len(views) == 6
+    batch = _batch(views)
+    assert batch is not None
+    assert [r.quote.occ_symbol for r in batch.rows] == sorted({v.quote.occ_symbol for v in views},
+                                                              key=[v.quote.occ_symbol for v in views].index)
+    assert len(batch.rows) == len({v.quote.occ_symbol for v in views}) == 2
+    firsts = {}
+    for v in views:
+        firsts.setdefault(v.quote.occ_symbol, v.tag)
+    assert {r.tag for r in batch.rows} == set(firsts.values())

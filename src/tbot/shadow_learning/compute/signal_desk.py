@@ -213,10 +213,13 @@ def propose_signal_desk(
     ``shadow_bar`` and ``shadow_out`` (DESK-SHADOW-BAR, 18 Nov 2026) are RECORD-ONLY. For a view
     that did not clear ``act_threshold`` and whose actable reading is at or over ``shadow_bar``
     (itself under ``act_threshold``), the contract the desk would pick at that lower bar is staged
-    as a plain :class:`DeskShadowView` in ``shadow_out``. No intent is built for it, nothing is
+    as a plain :class:`DeskShadowView` in ``shadow_out``. To price that pick the branch has
+    ``_best_intent`` build an ``OrderIntent`` in memory, reads its quote, limit and ages, and
+    DROPS it: it is never returned, never appended to ``intents``, never submitted. Nothing is
     added to the returned list, the note is unchanged, and the chart cap stays the one passed in.
-    A fault in that branch is caught inside it and staged as a :class:`DeskShadowFault`. Both
-    default to ``None``, which stages nothing. The bar is read by the caller, not here: a config
+    A fault in that branch (the pricing or the rotation of the staged views) is caught inside it
+    and staged as a :class:`DeskShadowFault`, its traceback logged once per cause. Both
+    parameters default to ``None``, which stages nothing. The bar is read by the caller, not here: a config
     key named in this module would join the strategy fingerprints (``promotion.PATH_KEYS``).
     """
     if not bool(config.get("signal_desk_enabled", True)):
@@ -363,10 +366,8 @@ def propose_signal_desk(
                     feature_row["underlying_age_s"] = intent.underlying_age_s
 
     intents = _rotated(intents, now=view.now)
-    if shadow_out is not None and len(shadow_out) > staged_from + 1:
-        # The same clock rotation the real intents get, so a later tag is not always the one
-        # that loses a collision on `(cycle_at, occ_symbol)` when the rows are written.
-        shadow_out[staged_from:] = _rotated_views(shadow_out[staged_from:], now=view.now)
+    if shadow_out is not None:
+        _rotate_staged(shadow_out, staged_from, now=view.now)
     prefix = "signal desk"
     if gate_refusal is not None:
         prefix += f" (paper-only, money-gated: {gate_refusal})"
@@ -491,6 +492,40 @@ def _rotated(intents: list[OrderIntent], *, now: dt.datetime) -> list[OrderInten
     return sorted(intents, key=key)
 
 
+_logged_shadow_causes: set[str] = set()
+"""Fault causes the what-if branch has already logged a traceback for, in this process: once per
+cause (the type of the exception), like the recorder's own ``_logged_causes``. A persistent fault
+logged one traceback per failing view per cycle, about three a minute all day."""
+
+
+def _rotate_staged(shadow_out: list, start: int, *, now: dt.datetime) -> None:
+    """Rotate this call's staged views (``shadow_out[start:]``) by the clock. Never raises: the
+    rotation runs inside the desk every cycle, so a fault here keeps the views in the order they
+    were staged and stages a :class:`DeskShadowFault`; it can never cost the desk its cycle."""
+    try:
+        if len(shadow_out) > start + 1:
+            # The same clock rotation the real intents get, so a later tag is not always the one
+            # that loses a collision on `(cycle_at, occ_symbol)` when the rows are written.
+            shadow_out[start:] = _rotated_views(shadow_out[start:], now=now)
+    except Exception as exc:
+        _log_shadow_fault("rotation", exc)
+        with contextlib.suppress(Exception):
+            shadow_out.append(DeskShadowFault(tag="(rotation)",
+                                              cause=f"{type(exc).__name__}: {exc}"[:200]))
+
+
+def _log_shadow_fault(what: str, exc: Exception, *, kind: str | None = None) -> None:
+    """Log a what-if branch fault with its traceback once per cause (the step, ``kind``, and the
+    exception's type); later ones at DEBUG."""
+    cause = f"{kind or what}:{type(exc).__name__}"
+    if cause not in _logged_shadow_causes:
+        _logged_shadow_causes.add(cause)
+        log.exception("signal desk: the what-if branch (%s) raised; the desk is unaffected, and "
+                      "this cause is not logged again at this level", what)
+    else:
+        log.debug("signal desk: the what-if branch (%s) raised again: %s", what, exc)
+
+
 def _rotated_views(views: list, *, now: dt.datetime) -> list:
     """This cycle's what-if views with the signal order rotated by the minute: the rule
     :func:`_rotated` applies to real intents, on the view's tag. A parent stays beside its mirror
@@ -540,8 +575,7 @@ def _stage_shadow_view(reading, *, actable: float, tag: str, into: list, shadow_
             limit_shift=None if shift is None else float(shift),
             quote_age_s=intent.quote_age_s, underlying_age_s=intent.underlying_age_s))
     except Exception as exc:
-        log.exception("signal desk: the what-if branch for %s raised; the desk is unaffected",
-                      tag)
+        _log_shadow_fault("pricing " + tag, exc, kind="pricing")
         with contextlib.suppress(Exception):       # a list that cannot grow costs the record only
             into.append(DeskShadowFault(tag=tag, cause=f"{type(exc).__name__}: {exc}"[:200]))
 

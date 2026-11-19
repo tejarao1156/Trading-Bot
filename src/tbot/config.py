@@ -2125,7 +2125,8 @@ DEFAULTS: dict[str, Any] = {
     # at or over `signal_desk_shadow_act_threshold` and under the shared bar is recorded as a
     # WHAT-IF row (signal `<tag>_below_bar`, refusing_rule BELOW_SHADOW_BAR) and graded after the
     # hold, so the operator can see in shadow which desk views would have won. RECORD-ONLY and ON
-    # on paper (record-only features ship ON): no intent, no order, no decision moves, the shared
+    # on paper (record-only features ship ON): no order, no decision moves (the desk prices the pick
+    # with an in-memory intent it then DROPS), the shared
     # bar and the chart cap are untouched, and the rows are outside the desk's own record by name.
     # **Paper only, and enforced**: `SIGNAL_DESK_SHADOW_BAR_PINNED` holds a prod profile (or any
     # real-money venue's credentials) at false. Rollback is this set to false (a row to KEEP, see

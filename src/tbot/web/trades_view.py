@@ -65,6 +65,7 @@ from tbot.data.chain import parse_occ_symbol
 from tbot.learning.shadow import (
     ARMS_DAILY_CEILING_KEY,
     CONFIDENCE_REFUSAL_DAILY_CEILING_KEY,
+    DESK_SHADOW_DAILY_CEILING_KEY,
     LIFTED_DAILY_CEILING_KEY,
     independent_rows,
 )
@@ -75,6 +76,7 @@ from tbot.storage.shadow import (
     ARM_SIGNALS,
     CONFIDENCE_REFUSAL_SIGNAL,
     COUNTERFACTUAL_SIGNALS,
+    DESK_BELOW_BAR_SIGNALS,
     LONG_TERM_PREDICTION_TABLE,
     LONG_TERM_SIGNAL,
     RICH_LIFTED_SIGNAL,
@@ -126,6 +128,9 @@ CEILINGS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
      (CONFIDENCE_REFUSAL_SIGNAL,)),
     ("opening_drive rich-expiry lifted", LIFTED_DAILY_CEILING_KEY, (RICH_LIFTED_SIGNAL,)),
     ("opening_drive arms", ARMS_DAILY_CEILING_KEY, tuple(ARM_SIGNALS)),
+    # DESK-SHADOW-BAR (item 19, 18 Nov 2026): ONE ceiling over the ten `<tag>_below_bar` names.
+    ("signal_desk what-if rows (below the shadow bar)", DESK_SHADOW_DAILY_CEILING_KEY,
+     tuple(DESK_BELOW_BAR_SIGNALS)),
 )
 
 MACD_BAR_CADENCE_S = 300.0
@@ -361,6 +366,11 @@ def _classify(row: PredictionRow, table: str) -> tuple[str, str, str | None] | N
         return (row.signal or LONG_TERM_SIGNAL, "what_if", row.refusing_rule)
     if row.signal == LONG_TERM_SIGNAL:
         return None
+    if row.signal in DESK_BELOW_BAR_SIGNALS:
+        # DESK-SHADOW-BAR (item 19): a desk view under the shared bar. Its own strategy, never the
+        # opening drive's: `COUNTERFACTUAL_SIGNALS` also holds these ten names, so this test
+        # comes first.
+        return ("signal_desk", "what_if", row.refusing_rule or row.signal)
     if row.signal in COUNTERFACTUAL_SIGNALS:
         return ("opening_drive", "what_if", row.refusing_rule or row.signal)
     strategy = strategy_group_of(row.signal) or row.signal or UNLABELLED

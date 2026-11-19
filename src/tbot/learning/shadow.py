@@ -863,7 +863,8 @@ def record_confidence_refusal(conn: sqlite3.Connection, batch: ConfidenceRefusal
 # lower bar (`tbot.shadow_learning.compute.signal_desk.DeskShadowView`); the recorder below writes
 # it as a `shadow_prediction` row of the counterfactual signal `<tag>_below_bar`, graded by
 # `resolve_due` unchanged. RECORD-ONLY, like the opening drive's confidence-refusal what-if above:
-# no intent, no order, no decision, price, size or refusal moves. The chart cap and the shared bar
+# the desk builds an `OrderIntent` in memory to price the pick and DROPS it (never returned,
+# submitted or appended), so no order, no decision, price, size or refusal moves. The chart cap and the shared bar
 # are not touched, and the rows are outside every strategy's own record by name.
 #
 # The three keys are read HERE and in `tbot.app`, never in the desk or the scoring modules: a key
@@ -954,11 +955,14 @@ class DeskShadowStats:
     cycles_written: int = 0
     rows_written: int = 0
     rows_collided: int = 0
-    """Declined because another signal already holds that `(cycle_at, occ_symbol)`."""
+    """Declined because ANOTHER strategy's row already holds that `(cycle_at, occ_symbol)` (two
+    desk views on one contract are reduced to the first when the batch is staged)."""
     rows_over_ceiling: int = 0
     failures: int = 0
     last_failure: str | None = None
     last_written_at: dt.datetime | None = None
+    ceiling_logged_for: dt.date | None = None
+    """The market date the day's ceiling was last SAID for (once a date, never every cycle)."""
 
 
 def stage_desk_shadow(views, *, cycle_at: dt.datetime, act_threshold: float,
@@ -973,6 +977,7 @@ def stage_desk_shadow(views, *, cycle_at: dt.datetime, act_threshold: float,
     """
     rows: list[DeskShadowRow] = []
     faults: list[str] = []
+    claimed: set[str] = set()
     try:
         for view in views:
             try:
@@ -987,6 +992,13 @@ def stage_desk_shadow(views, *, cycle_at: dt.datetime, act_threshold: float,
                     continue
                 if getattr(view, "quote", None) is None:
                     continue
+                if view.quote.occ_symbol in claimed:
+                    # Two views on one contract in one cycle: the table is unique on
+                    # `(cycle_at, occ_symbol)`, so only the FIRST (the desk stages them in its
+                    # clock-rotated order) could ever keep a row. Dropped here, so a certain
+                    # collision is not written, queried or counted against the day's ceiling.
+                    continue
+                claimed.add(view.quote.occ_symbol)
                 rows.append(DeskShadowRow(
                     signal=signal, tag=str(view.tag), direction=str(view.direction),
                     quote=view.quote, limit_price=price, confidence=score,
@@ -1051,6 +1063,13 @@ def record_desk_shadow(conn: sqlite3.Connection, batch: DeskShadowBatch, *, conf
                 signal=row.signal)
             if not is_update and used >= ceiling:
                 stats.rows_over_ceiling += 1
+                if stats.ceiling_logged_for != asof:
+                    stats.ceiling_logged_for = asof
+                    log.warning(
+                        "shadow loop: the desk what-if daily ceiling (%d rows, %s) was reached "
+                        "for %s; no more desk what-if rows are written that day (declined so "
+                        "far in this process: %d)", ceiling, DESK_SHADOW_DAILY_CEILING_KEY,
+                        asof, stats.rows_over_ceiling)
                 continue
             ok = shadow_db.record_shadow_candidate(
                 conn,

@@ -93,7 +93,7 @@ def report_desk_shadow_bar(config: Mapping[str, Any], built_in: Mapping[str, Any
                     f"over {bar:.2f} (a bar on the contract score) and under the shared acting "
                     f"bar {shared:.2f}, graded after the hold. The shared bar is unchanged and the "
                     f"chart cap is unchanged at {cap:.3f}. The rows are recorded, never ordered: "
-                    f"no intent, no order, and they never count as the desk's own record. A prod "
+                    f"nothing is sent to a venue, and they never count as the desk's own record. A prod "
                     f"profile keeps this off. To stop it, set {DESK_SHADOW_ENABLED_KEY} to false "
                     f"and restart. {values}")
         else:

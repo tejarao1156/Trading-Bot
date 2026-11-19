@@ -4237,11 +4237,13 @@ class Application:
             desk_batch = getattr(dash, "desk_shadow", None)
             if (result is not None and desk_batch is not None
                     and desk_batch.cycle_at == result.at):
-                desk_stats = getattr(dash, "desk_shadow_stats", None)
+                # The recorder's counters live on the Application (logged, not served): nothing
+                # reads them from the dashboard, so the dashboard carries no field for them.
+                desk_stats = getattr(self, "_desk_shadow_stats", None)
                 if desk_stats is None:
                     desk_stats = shadow_loop.DeskShadowStats()
                     with contextlib.suppress(Exception):
-                        dash.desk_shadow_stats = desk_stats
+                        self._desk_shadow_stats = desk_stats
                 written = shadow_loop.record_desk_shadow(
                     self.conn, desk_batch, config=config, stats=desk_stats)
                 if written:
