@@ -86,3 +86,34 @@ def test_the_coverage_counted_snapshots_and_not_minutes():
     assert (cov.session_minutes, cov.covered_minutes, cov.snapshots) == (390, 3, 4)
     assert cov.share == 3 / 390
     assert er.book_coverage([], session).share is None
+
+
+def test_the_trades_by_kind_section_was_drawn_without_its_kinds_apart():
+    """One line per strategy and kind, a block that could not be read said so, and the right and wrong
+    rows are named; nothing is pooled across kinds."""
+    row = {"contract": "TSLA261204P00360000", "pnl_dollars": -290.13, "at": "11:05", "gate": "stop",
+           "result": "loss", "repeats": 1}
+    win = {"contract": "TSLA261204C00400000", "pnl_dollars": 40.0, "at": "10:05", "gate": "target",
+           "result": "win", "repeats": 2}
+    payload = {"days": [{"strategies": [
+        {"name": "long_term", "kinds": {
+            "paper": {"ok": True, "counts": {"rows": 2, "contracts": 2, "independent_n": 2, "independent_wins": 1,
+                                             "independent_net": -250.13, "verdict": "insufficient",
+                                             "unknown": 0, "open": 0, "excluded_degraded": 0},
+                      "rows": [row, win]},
+            "what_if": {"ok": False, "note": "the table could not be read", "counts": None, "rows": []}}},
+        {"name": "macd_rsi", "kinds": {"blocked": {"ok": True, "counts": {"rows": 1, "bars": 70, "signals": 1},
+                                                   "rows": [{"contract": None, "side": "call", "at": "14:30",
+                                                             "gate": "no-contract"}]}}},
+        {"name": "signal_desk", "kinds": {"shadow": {"ok": True, "counts": {"rows": 0}, "rows": []}}},
+    ], "ceilings": [{"label": "confidence refusals", "used": 100, "max": 100, "reached": True,
+                     "reached_at": "14:09"}], "excluded_degraded": 3, "desk": {"ok": False}}]}
+    text = "\n".join(er.render_trades_by_kind(payload))
+    assert "long_term / paper: 2 rows" in text and "(insufficient)" in text and "net -$250.13" in text
+    assert "long_term / what_if: could not be read" in text
+    assert "right: TSLA261204C00400000 $40.00" in text and "wrong: TSLA261204P00360000 -$290.13" in text
+    assert "macd_rsi / blocked: 1 signals stopped" in text and "stopped: call at 14:30: no-contract" in text
+    assert "signal_desk: no row of any kind today" in text
+    assert "reached at 14:09 ET" in text and "3 rows were left out" in text
+    assert er.render_trades_by_kind(None) == ["trades by kind: not wired in this build"]
+    assert er.render_trades_by_kind({"days": []}) == ["trades by kind: the view returned no day"]

@@ -39,16 +39,21 @@ EXIT_REFUSED = 3
 REPO = Path(__file__).resolve().parents[1]
 
 
-def _trades_by_kind(conn: object, day: dt.date) -> list[str]:
+def _trades_by_kind(conn: object, day: dt.date, now: dt.datetime) -> list[str]:
     """The dashboard's Trades view for ``day``, from the one builder the page also calls. If the view is
-    not in this build the section says so; it never invents a count."""
+    not in this build, or cannot be built, the section says so; it never invents a count."""
     try:
-        from tbot.web.trades_view import build_day  # type: ignore[import-not-found]
+        from tbot.web.trades_view import build_day
     except ImportError:
         return er.render_trades_by_kind(None)
     try:
-        return er.render_trades_by_kind(build_day(conn, day))
-    except Exception as exc:                            # one section must not take the report down
+        from tbot.config import DEFAULTS
+        from tbot.storage.roundtrips import read_round_trips
+
+        read = read_round_trips(conn)                       # None when the ledger could not be read
+        trips = read[0] if read is not None else None
+        return er.render_trades_by_kind(build_day(conn, trips, day, now=now, config=dict(DEFAULTS)))
+    except Exception as exc:                                # one section must not take the report down
         return er.render_trades_by_kind(None, f"trades by kind: the view failed ({type(exc).__name__})")
 
 
@@ -158,7 +163,7 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
             resolver=lambda legs: er.opportunity_results(
                 legs, index, lambda keys: er.load_snapshots(book_root, day, keys)),
             refusal_cap=cap, previous_changes=kept,
-            trades_by_kind=_trades_by_kind(conn, day), notes=notes)
+            trades_by_kind=_trades_by_kind(conn, day, clock), notes=notes)
     finally:
         conn.close()
 

@@ -1226,21 +1226,79 @@ class DayReview:
     notes: Sequence[str]
 
 
+def _block_line(name: str, kind: str, block: Mapping[str, Any]) -> str:
+    if not block.get("ok", True):
+        return f"- {name} / {kind}: could not be read ({block.get('note')})"
+    counts = block.get("counts") or {}
+    if kind == "blocked":
+        return (f"- {name} / blocked: {counts.get('rows', 0)} signals stopped before a priced row, of "
+                f"{counts.get('signals', 0)} signals in {counts.get('bars', 0)} bars (no dollars: underlying move)")
+    win_rate = counts.get("win_rate")
+    return (f"- {name} / {kind}: {counts.get('rows', 0)} rows, {counts.get('contracts', 0)} contracts, "
+            f"{counts.get('independent_n', 0)} independent trades, {counts.get('independent_wins', 0)} wins, "
+            f"net {_money(counts.get('independent_net'))} ({counts.get('verdict', INSUFFICIENT)}"
+            f"{'' if win_rate is None else f', win rate {win_rate:.0%}'}); unknown {counts.get('unknown', 0)}, "
+            f"open {counts.get('open', 0)}, left out as degraded {counts.get('excluded_degraded', 0)}")
+
+
+def _best_worst(block: Mapping[str, Any], kind: str) -> list[str]:
+    rows = [r for r in (block.get("rows") or []) if isinstance(r, Mapping)]
+    if kind == "blocked":
+        return [f"  - stopped: {r.get('contract') or r.get('side') or 'no contract'} at {r.get('at')}: "
+                f"{r.get('gate')}" for r in rows[:3]]
+    graded = [r for r in rows if r.get("pnl_dollars") is not None]
+    graded.sort(key=lambda r: r["pnl_dollars"])
+    out: list[str] = []
+    for label, picks in (("right", [r for r in reversed(graded) if r["pnl_dollars"] > 0][:2]),
+                         ("wrong", [r for r in graded if r["pnl_dollars"] < 0][:2])):
+        for r in picks:
+            out.append(f"  - {label}: {r.get('contract')} {_money(r['pnl_dollars'])} at {r.get('at')} "
+                       f"({r.get('gate') or r.get('result')}, {r.get('repeats', 1)} row(s))")
+    return out
+
+
 def render_trades_by_kind(payload: Mapping[str, Any] | None, error: str | None = None) -> list[str]:
     """Lines for the "trades by kind" section from ``tbot.web.trades_view.build_day``'s payload.
 
-    ``None`` says so plainly: the view was not wired in this build. Kinds stay apart: one block per
-    kind, never a pooled total."""
+    ``None`` says so plainly: the view was not available. Kinds stay apart: one line per strategy and
+    kind, never a pooled total, and a block that could not be read says so instead of showing zero.
+    The best and worst graded rows of a block are listed as "right" and "wrong"."""
     if payload is None:
         return [error or "trades by kind: not wired in this build"]
+    days = payload.get("days")
+    day = days[0] if isinstance(days, Sequence) and days else None
+    if not isinstance(day, Mapping):
+        return ["trades by kind: the view returned no day"]
     lines: list[str] = []
-    kinds = payload.get("kinds") if isinstance(payload.get("kinds"), Mapping) else payload
-    for kind in ("paper", "shadow", "what_if", "blocked"):
-        block = kinds.get(kind) if isinstance(kinds, Mapping) else None
-        if block is None:
-            continue
-        lines.append(f"- {kind}: {json.dumps(block, default=str, sort_keys=True)[:1500]}")
-    return lines or ["trades by kind: the view returned no kinds"]
+    for strategy in day.get("strategies") or []:
+        name = str(strategy.get("name"))
+        kinds = strategy.get("kinds") or {}
+        shown = False
+        for kind in ("paper", "shadow", "what_if", "blocked"):
+            block = kinds.get(kind)
+            if not isinstance(block, Mapping):
+                continue
+            counts = block.get("counts") or {}
+            if block.get("ok", True) and not counts.get("rows"):
+                continue
+            lines.append(_block_line(name, kind, block))
+            lines.extend(_best_worst(block, kind))
+            shown = True
+        if not shown:
+            lines.append(f"- {name}: no row of any kind today")
+    for ceiling in day.get("ceilings") or []:
+        if isinstance(ceiling, Mapping) and ceiling.get("used"):
+            tail = (f"; reached at {ceiling.get('reached_at')} ET" if ceiling.get("reached")
+                    else ("" if ceiling.get("max") is not None else "; ceiling not read"))
+            lines.append(f"- writer ceiling, {ceiling.get('label')}: {ceiling.get('used')} of "
+                         f"{ceiling.get('max')} rows{tail}")
+    desk = day.get("desk") or {}
+    if desk.get("ok"):
+        lines.append(f"- desk readings: {desk.get('readings')} over {desk.get('cycles')} cycles; highest "
+                     f"confidence {desk.get('highest_confidence')} ({desk.get('highest_signal')}); readings are not trades")
+    if day.get("excluded_degraded"):
+        lines.append(f"- {day['excluded_degraded']} rows were left out of the counts above as degraded")
+    return lines or ["trades by kind: the view returned nothing for the day"]
 
 
 def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
@@ -1377,7 +1435,7 @@ def render_markdown(review: DayReview) -> str:
     w("")
     w("## 1. Data quality first")
     w("")
-    w(f"- Coverage: {review.coverage.describe()}.")
+    w(f"- Coverage: {Coverage.describe(review.coverage)}.")
     lv = ", ".join(f"{k} {v:.0f} min" for k, v in sorted(review.levels.items())) or "no capability events read"
     w(f"- Capability level in the session: {lv} (L3 is the normal level here).")
     w(f"- Cycles with an R9 (quote too old) row: {review.cycles_with_r9}; cycles over the ingest budget: "
@@ -1474,7 +1532,7 @@ def render_markdown(review: DayReview) -> str:
     elif not review.hypotheses:
         w("None from today's numbers.")
     for i, h in enumerate(review.hypotheses, 1):
-        w(f"{i}. {h.line()}")
+        w(f"{i}. {Hypothesis.line(h)}")
     w("")
     w("Rules of this step: shadow settings only (never a `long_term_*` key, a risk rule, "
       "`learning_act_threshold`, `chart_cap`, a prod-pinned key); one change per strategy per evening; each "
