@@ -366,3 +366,71 @@ def test_a_capped_record_was_drawn_as_no_picks_on_the_page(ledger):
     shadow = _render(payload, "shadow")
     assert "100 of 100 rows written" in shadow and "recording stopped at 11-18 14:09 ET" in shadow
     assert "not &quot;no picks&quot;" in shadow or 'not "no picks"' in shadow
+
+
+def test_the_shadow_totals_differed_from_the_stats_table_and_nothing_said_why(ledger):
+    """A strategy's own pick that a risk rule refused is a what-if here and not a shadow trade, so
+    the totals differ from the Shadow stats table above. One line says so, in the shadow panel
+    (item 17 review, S4; design decision 2)."""
+    payload = _seeded_payload(ledger)
+    assert "Shadow stats" in payload["shadow_totals_note"]
+    shadow, paper = _render(payload, "shadow"), _render(payload, "paper")
+    assert "differ from the Shadow stats table" in shadow
+    assert "differ from the Shadow stats table" not in paper
+
+
+def test_a_strategy_whose_rows_were_all_excluded_as_degraded_looked_like_no_trade(ledger):
+    """Every macd_rsi row of the day fell in a degraded window: the page says rows were left out
+    for degraded data, and does not say "no trade ... recorded" (item 17 review, S5)."""
+    from tests.all_trades_support import host_gap
+
+    conn, path = ledger
+    predict(conn, at=BASE, occ=occ(401), signal="macd_rsi", hold_h=1.0, resolution="LOSS", pnl=-9.0)
+    host_gap(conn, start=BASE + dt.timedelta(minutes=30), end=BASE + dt.timedelta(minutes=100))
+    ro = read_only(path)
+    try:
+        payload = trades_view.build(ro, [], now=CLOSE, days=1, stale_cycles=3, config=CFG)
+    finally:
+        ro.close()
+    html = _render(payload, "shadow")
+    section = html.split('>macd_rsi</div>')[1].split('<div style="margin:6px 0">')[0]
+    assert "1 row(s) left out for degraded data" in section, section[:400]
+    assert "no trade, what-if or blocked signal recorded" not in section
+    # a strategy with nothing at all still says so
+    assert "no trade, what-if or blocked signal recorded" in html.split('>signal_desk</div>')[1]
+
+
+def test_a_transient_failure_was_cached_for_the_whole_cycle(ledger, tmp_path, monkeypatch):
+    """A source that came back ok:false must be read again on the next request, not held for the
+    cycle; a complete read is held (item 17 review, S3)."""
+    from tbot.web.api import CycleView
+
+    conn, _ = ledger
+    _seed(conn)
+    good = connect(tmp_path / "good.sqlite3")
+    migrate(good)
+    _seed(good)
+    reads = []
+    real = trades_view.read_facts
+
+    def counting(ro, days):
+        reads.append(1)
+        return real(ro, days)
+
+    monkeypatch.setattr(trades_view, "read_facts", counting)
+    view = CycleView(published=True)
+    try:
+        healthy = DashboardState(config=dict(CFG), conn=good)
+        for _ in range(2):
+            assert web_api._all_trades_payload(healthy, view, CLOSE, 1)["available"] is True
+        assert len(reads) == 1, "a complete read should be held for the published view"
+        del reads[:]
+        conn.execute("DROP TABLE long_term_prediction")
+        conn.commit()
+        failing = DashboardState(config=dict(CFG), conn=conn)
+        for _ in range(2):
+            body = web_api._all_trades_payload(failing, view, CLOSE, 1)
+            assert any(s["ok"] is False for s in body["sources"])
+        assert len(reads) == 2, "a read with a failed source was held, so the failure would stay"
+    finally:
+        good.close()

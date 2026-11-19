@@ -1340,7 +1340,8 @@ const ET_PARTS=(v,opts)=>{
   const d=new Date(v); if(!v||isNaN(d)) return null;
   const f=new Intl.DateTimeFormat("en-US",{timeZone:"America/New_York",
     hour12:false,...opts}).formatToParts(d);
-  const g=t=>((f.find(p=>p.type===t)||{}).value||"").replace(/^24$/,"00");
+  // Midnight can print as hour "24"; only the HOUR is mapped (minute 24 and day 24 are real).
+  const g=t=>{ const v=((f.find(p=>p.type===t)||{}).value||""); return t==="hour"?v.replace(/^24$/,"00"):v; };
   return g;
 };
 function etStamp(v){
@@ -5293,7 +5294,11 @@ function atBlockHtml(kindKey,label,b){
       +`${esc(b.note||"could not be read")} — not zero, unknown</div>`;
   }
   const c=b.counts||{};
-  if(!c.rows) return "";
+  if(!c.rows){
+    // Every row of this kind fell in a degraded window: say so, never "nothing recorded".
+    return c.excluded_degraded
+      ?`<div class="muted" style="font-size:10.5px;margin:2px 0"><b>${esc(label)}</b> ${n(c.excluded_degraded)} row(s) left out for degraded data</div>`:"";
+  }
   const omitted=b.rows_omitted?` <span class="muted">(${esc(String(b.rows_omitted))} more not shown)</span>`:"";
   const other=b.other_venue?` <span class="muted">(${esc(String(b.other_venue))} non-Webull round trip(s) not shown)</span>`:"";
   const rows=(b.rows||[]).map(atRowHtml).join("");
@@ -5351,6 +5356,7 @@ function allTradesHtml(d,which){
   html+=dg.ok===false
     ?`<div class="cap warn">The degraded windows could not be read (${esc(dg.note||"unknown")}); nothing was left out as degraded.</div>`
     :`<div class="cap">${n(dg.excluded_rows)} row(s) left out because their outcome fell in a window when the bot could not act (${n((dg.windows||[]).length)} window(s) in view). Paper fills are never left out.</div>`;
+  if(showMarket&&d.shadow_totals_note) html+=`<div class="cap">${esc(d.shadow_totals_note)}</div>`;
   html+=`<div class="cap">Counts use only non-overlapping hold windows ("independent"); under ${n(d.floor)} independent trades a block says insufficient and shows no win rate. `
     +`Listed rows are every row, a repeat of one contract and gate inside one hold window shown once with ×N. ${esc(d.lab_note||"")}</div>`;
   html+=(d.days||[]).map(day=>atDayHtml(day,which,showMarket)).join("");

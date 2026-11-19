@@ -405,6 +405,22 @@ def test_a_paper_trip_with_no_strategy_name_vanished_from_the_page(ledger):
     assert find(out, DAY, "long_term", "paper")["counts"]["rows"] == 0
 
 
+def test_a_signal_desk_paper_trip_landed_in_its_own_sub_signal_block(ledger):
+    """A signal_desk fill is tagged with its sub-signal ("mean_reversion"); its shadow rows are
+    grouped by `strategy_group_of`. The paper trip must land in the same signal_desk block, not in
+    a block named after the sub-signal (item 17 review, S2)."""
+    conn, path = ledger
+    predict(conn, at=BASE, occ=occ(401), signal="mean_reversion")
+    out = _build(path, trips=[trip(strategy="mean_reversion", occ_symbol=occ(402),
+                                   closed=BASE + dt.timedelta(hours=3))])
+    names = [s["name"] for s in out["days"][0]["strategies"]]
+    assert "mean_reversion" not in names, names
+    assert find(out, DAY, "signal_desk", "paper")["counts"]["rows"] == 1
+    assert find(out, DAY, "signal_desk", "paper")["rows"][0]["signal"] == "mean_reversion", (
+        "the row keeps the raw tag the order carried")
+    assert [r["contract"] for r in find(out, DAY, "signal_desk", "shadow")["rows"]] == [occ(401)]
+
+
 def test_a_degraded_window_that_could_not_be_read_looked_like_a_healthy_day(ledger):
     """No windows read is not "no windows": the payload says nothing was excluded and why."""
     conn, path = ledger
