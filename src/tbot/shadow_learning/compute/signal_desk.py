@@ -50,6 +50,7 @@ beside them.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime as dt
 import logging
@@ -61,14 +62,15 @@ from tbot.compute.decision import apply_volatility, rank_contracts, sized_for_le
 from tbot.compute.marketview import MarketView, entry_limit
 from tbot.compute.money_gate import real_money_refusal
 from tbot.compute.repricer import reprice
-from tbot.data.chain import ChainSnapshot
+from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.risk.cost_gate import cost_gate, passes_cost_gate
 from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.shadow_learning.research.lab_signals import SIGNALS, reading_for
 
 log = logging.getLogger(__name__)
 
-__all__ = ["LIVE_SIGNALS", "SIGNAL_CONFIG_KEYS", "propose_signal_desk"]
+__all__ = ["LIVE_SIGNALS", "SIGNAL_CONFIG_KEYS", "DeskShadowFault", "DeskShadowView",
+           "propose_signal_desk"]
 
 
 LIVE_SIGNALS: tuple[str, ...] = tuple(name for name in SIGNALS if name != "clock")
@@ -120,6 +122,39 @@ one line of this dict is a ``KeyError`` on the next cycle.
 """
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class DeskShadowView:
+    """One WHAT-IF view (DESK-SHADOW-BAR, 18 Nov 2026): the contract the desk would have picked
+    for a view whose actable reading sits at or over the shadow bar and under the shared acting
+    bar. A plain record. It is not an ``OrderIntent``: it has no leg, no side and no quantity, it
+    is never returned by :func:`propose_signal_desk` and nothing that trades reads it."""
+
+    tag: str
+    direction: str
+    reading_confidence: float
+    """The signal's own raw claim, as ``readings_out`` records it."""
+    actable: float
+    """What the shared bar's comparison saw: the claim after the ladder ceiling and the chart cap."""
+    score: float
+    """The contract score at which the pick was actionable (``sig.confidence``): the number any
+    bar between the shadow bar and the shared bar can be applied to offline."""
+    quote: OptionQuote
+    limit_price: float
+    limit_basis: str | None
+    limit_shift: float | None
+    quote_age_s: float | None
+    underlying_age_s: float | None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class DeskShadowFault:
+    """A fault the what-if branch caught (it never raises into the desk). Travels in the same
+    out-list as the views so the recorder counts it; the desk's note is unchanged."""
+
+    tag: str
+    cause: str
+
+
 def propose_signal_desk(
     *,
     view: MarketView,
@@ -135,6 +170,8 @@ def propose_signal_desk(
     decision_features_out: list | None = None,
     last_fired: Mapping[str, tuple[dt.datetime, str]] | None = None,
     refire_min_gap_min: float = 0.0,
+    shadow_bar: float | None = None,
+    shadow_out: list | None = None,
 ) -> tuple[list[OrderIntent], str | None]:
     """Run every live signal once, independent of the news/chart thesis.
 
@@ -172,6 +209,18 @@ def propose_signal_desk(
     a row are filled in only if that tag actually produces a fired ``OrderIntent`` this
     cycle; otherwise they stay ``None``, matching that table's own "NULL when no intent
     fired" contract. ``None`` (the default) collects nothing, same as ``readings_out``.
+
+    ``shadow_bar`` and ``shadow_out`` (DESK-SHADOW-BAR, 18 Nov 2026) are RECORD-ONLY. For a view
+    that did not clear ``act_threshold`` and whose actable reading is at or over ``shadow_bar``
+    (itself under ``act_threshold``), the contract the desk would pick at that lower bar is staged
+    as a plain :class:`DeskShadowView` in ``shadow_out``. To price that pick the branch has
+    ``_best_intent`` build an ``OrderIntent`` in memory, reads its quote, limit and ages, and
+    DROPS it: it is never returned, never appended to ``intents``, never submitted. Nothing is
+    added to the returned list, the note is unchanged, and the chart cap stays the one passed in.
+    A fault in that branch (the pricing or the rotation of the staged views) is caught inside it
+    and staged as a :class:`DeskShadowFault`, its traceback logged once per cause. Both
+    parameters default to ``None``, which stages nothing. The bar is read by the caller, not here: a config
+    key named in this module would join the strategy fingerprints (``promotion.PATH_KEYS``).
     """
     if not bool(config.get("signal_desk_enabled", True)):
         return [], None
@@ -184,6 +233,7 @@ def propose_signal_desk(
     level_ceiling = float(getattr(level, "confidence_ceiling", 1.0))
     intents: list[OrderIntent] = []
     reports: list[str] = []
+    staged_from = len(shadow_out) if shadow_out is not None else 0
 
     for name in LIVE_SIGNALS:
         if not bool(config.get(SIGNAL_CONFIG_KEYS[name], True)):
@@ -270,6 +320,15 @@ def propose_signal_desk(
                 feature_row = _decision_feature_row(tag, reading, view)
                 decision_features_out.append(feature_row)
             if not cleared:
+                # RECORD-ONLY (DESK-SHADOW-BAR): a view under the shared bar may leave a plain
+                # what-if record. Never an intent, and never while the money gate is shut.
+                if (shadow_out is not None and shadow_bar is not None
+                        and gate_refusal is None):
+                    _stage_shadow_view(
+                        reading, actable=actable, tag=tag, into=shadow_out,
+                        shadow_bar=shadow_bar, act_threshold=act_threshold,
+                        rows=rows, view=view, snapshot=snapshot, config=config, cap=cap,
+                        chart_cap=chart_cap, level=level)
                 continue
             held = _refire_held(tag, reading.direction, now=view.now,
                                 last_fired=last_fired,
@@ -307,6 +366,8 @@ def propose_signal_desk(
                     feature_row["underlying_age_s"] = intent.underlying_age_s
 
     intents = _rotated(intents, now=view.now)
+    if shadow_out is not None:
+        _rotate_staged(shadow_out, staged_from, now=view.now)
     prefix = "signal desk"
     if gate_refusal is not None:
         prefix += f" (paper-only, money-gated: {gate_refusal})"
@@ -429,6 +490,94 @@ def _rotated(intents: list[OrderIntent], *, now: dt.datetime) -> list[OrderInten
         return rank.get(tag.removesuffix("_inverted"), n)
 
     return sorted(intents, key=key)
+
+
+_logged_shadow_causes: set[str] = set()
+"""Fault causes the what-if branch has already logged a traceback for, in this process: once per
+cause (the type of the exception), like the recorder's own ``_logged_causes``. A persistent fault
+logged one traceback per failing view per cycle, about three a minute all day."""
+
+
+def _rotate_staged(shadow_out: list, start: int, *, now: dt.datetime) -> None:
+    """Rotate this call's staged views (``shadow_out[start:]``) by the clock. Never raises: the
+    rotation runs inside the desk every cycle, so a fault here keeps the views in the order they
+    were staged and stages a :class:`DeskShadowFault`; it can never cost the desk its cycle."""
+    try:
+        if len(shadow_out) > start + 1:
+            # The same clock rotation the real intents get, so a later tag is not always the one
+            # that loses a collision on `(cycle_at, occ_symbol)` when the rows are written.
+            shadow_out[start:] = _rotated_views(shadow_out[start:], now=now)
+    except Exception as exc:
+        _log_shadow_fault("rotation", exc)
+        with contextlib.suppress(Exception):
+            shadow_out.append(DeskShadowFault(tag="(rotation)",
+                                              cause=f"{type(exc).__name__}: {exc}"[:200]))
+
+
+def _log_shadow_fault(what: str, exc: Exception, *, kind: str | None = None) -> None:
+    """Log a what-if branch fault with its traceback once per cause (the step, ``kind``, and the
+    exception's type); later ones at DEBUG."""
+    cause = f"{kind or what}:{type(exc).__name__}"
+    if cause not in _logged_shadow_causes:
+        _logged_shadow_causes.add(cause)
+        log.exception("signal desk: the what-if branch (%s) raised; the desk is unaffected, and "
+                      "this cause is not logged again at this level", what)
+    else:
+        log.debug("signal desk: the what-if branch (%s) raised again: %s", what, exc)
+
+
+def _rotated_views(views: list, *, now: dt.datetime) -> list:
+    """This cycle's what-if views with the signal order rotated by the minute: the rule
+    :func:`_rotated` applies to real intents, on the view's tag. A parent stays beside its mirror
+    and the order is reproducible from the clock alone."""
+    if len(views) < 2:
+        return views
+    n = len(LIVE_SIGNALS)
+    try:
+        offset = int(now.timestamp() // 60) % n
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return views
+    rank = {name: (i - offset) % n for i, name in enumerate(LIVE_SIGNALS)}
+    return sorted(views, key=lambda v: rank.get(str(getattr(v, "tag", "")).removesuffix("_inverted"), n))
+
+
+def _stage_shadow_view(reading, *, actable: float, tag: str, into: list, shadow_bar: float,
+                       act_threshold: float, rows: list, view: MarketView,
+                       snapshot: ChainSnapshot, config: dict, cap: float, chart_cap: float,
+                       level) -> None:
+    """Stage one what-if view, or nothing. RECORD-ONLY and never raises.
+
+    Stages only when ``shadow_bar <= actable < act_threshold`` and ``shadow_bar < act_threshold``,
+    so the shadow bar can only ADD records under the shared bar and can never change which real
+    intents exist. The contract is picked by :func:`_best_intent` unchanged (the same side filter,
+    R6 line, ranking, pricing and cost gate) with the shadow bar as its one ``act_threshold``, so
+    the bar reaches both comparisons that matter: ``rank_contracts`` and ``apply_volatility``.
+    ``chart_cap`` is the caller's, untouched. The intent ``_best_intent`` builds is read for its
+    quote, limit and ages and dropped.
+    """
+    try:
+        if not (math.isfinite(shadow_bar) and math.isfinite(act_threshold)
+                and shadow_bar < act_threshold and shadow_bar <= actable < act_threshold):
+            return
+        intent = _best_intent(
+            reading, tag=tag, rows=rows, view=view, snapshot=snapshot, config=config,
+            cap=cap, act_threshold=shadow_bar, chart_cap=chart_cap, level=level)
+        if intent is None:
+            return
+        meta = intent.meta or {}
+        shift = meta.get("limit_shift")
+        into.append(DeskShadowView(
+            tag=tag, direction=str(reading.direction),
+            reading_confidence=float(reading.confidence), actable=float(actable),
+            score=float(meta["confidence"]), quote=intent.legs[0].quote,
+            limit_price=float(intent.limit_price),
+            limit_basis=None if meta.get("limit_basis") is None else str(meta["limit_basis"]),
+            limit_shift=None if shift is None else float(shift),
+            quote_age_s=intent.quote_age_s, underlying_age_s=intent.underlying_age_s))
+    except Exception as exc:
+        _log_shadow_fault("pricing " + tag, exc, kind="pricing")
+        with contextlib.suppress(Exception):       # a list that cannot grow costs the record only
+            into.append(DeskShadowFault(tag=tag, cause=f"{type(exc).__name__}: {exc}"[:200]))
 
 
 def _best_intent(reading, *, tag: str, rows: list, view: MarketView,

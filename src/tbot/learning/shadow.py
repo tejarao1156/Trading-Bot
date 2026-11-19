@@ -74,6 +74,9 @@ __all__ = [
     "CONFIDENCE_REFUSAL_DAILY_CEILING_KEY",
     "CONFIDENCE_REFUSAL_ENABLED_KEY",
     "DEFAULT_EXIT_TOLERANCE_S",
+    "DESK_SHADOW_BAR_KEY",
+    "DESK_SHADOW_DAILY_CEILING_KEY",
+    "DESK_SHADOW_ENABLED_KEY",
     "LATE_BOOK_GRACE_S",
     "LIFTED_DAILY_CEILING_KEY",
     "LIFTED_ENABLED_KEY",
@@ -82,6 +85,9 @@ __all__ = [
     "ArmStats",
     "ConfidenceRefusalBatch",
     "ConfidenceRefusalStats",
+    "DeskShadowBatch",
+    "DeskShadowRow",
+    "DeskShadowStats",
     "ResolveSummary",
     "RichLiftedBatch",
     "RichLiftedRow",
@@ -89,15 +95,18 @@ __all__ = [
     "ShadowStats",
     "build_arm_batch",
     "decision_features",
+    "desk_shadow_bar",
     "exit_instant",
     "independent_n",
     "independent_rows",
     "record_arm_batch",
     "record_confidence_refusal",
+    "record_desk_shadow",
     "record_forward_cycle",
     "record_rich_lifted",
     "resolve_due",
     "stage_confidence_refusal",
+    "stage_desk_shadow",
     "stage_rich_lifted",
     "stats_for",
     "wilson_interval",
@@ -840,6 +849,267 @@ def record_confidence_refusal(conn: sqlite3.Connection, batch: ConfidenceRefusal
         else:
             log.debug("shadow loop: the confidence-refusal recorder failed again: %s", cause)
         return 0
+
+
+# =========================================================================
+# The signal desk's what-if rows (DESK-SHADOW-BAR, 18 Nov 2026)
+# =========================================================================
+#
+# The desk is a SHADOW strategy and, at the shared acting bar (0.33), it can never act: on 18 Nov
+# 0 of 164 desk rows reached a contract (the reading is cut by the chart cap, then the contract
+# score is about half of the reading). So it produced no shadow trades and nobody could see which of
+# its views would have won. The desk now stages, for each view whose actable reading is at or over a
+# lower SHADOW bar and under the shared bar, a plain record of the contract it would pick at that
+# lower bar (`tbot.shadow_learning.compute.signal_desk.DeskShadowView`); the recorder below writes
+# it as a `shadow_prediction` row of the counterfactual signal `<tag>_below_bar`, graded by
+# `resolve_due` unchanged. RECORD-ONLY, like the opening drive's confidence-refusal what-if above:
+# the desk builds an `OrderIntent` in memory to price the pick and DROPS it (never returned,
+# submitted or appended), so no order, no decision, price, size or refusal moves. The chart cap and the shared bar
+# are not touched, and the rows are outside every strategy's own record by name.
+#
+# The three keys are read HERE and in `tbot.app`, never in the desk or the scoring modules: a key
+# named there would join the strategy fingerprints (`promotion.PATH_KEYS`).
+
+DESK_SHADOW_ENABLED_KEY = "signal_desk_shadow_bar_enabled"
+DESK_SHADOW_BAR_KEY = "signal_desk_shadow_act_threshold"
+DESK_SHADOW_DAILY_CEILING_KEY = "shadow_signal_desk_max_rows_per_day"
+DESK_SHADOW_DEFAULT_DAILY_CEILING = 400
+"""About one row a cycle (390 cycles a session). The ten what-if names share ONE count, read from
+the table so a restart does not reset it; the day's row count is a lower bound on how often a view
+sat between the two bars, never the count itself."""
+
+
+def _is_paper_and_on(config: Mapping[str, object] | None) -> bool:
+    """The record-only switch is on AND this is provably the paper profile.
+
+    A second lock beside ``SIGNAL_DESK_SHADOW_BAR_PINNED`` (which holds the switch off on a prod
+    profile at every door): anything that cannot be proved paper reads as off, and the switch must
+    be the real boolean ``True`` (a ``1`` or a string is off).
+    """
+    return (config is not None and config.get("profile") == "paper"
+            and config.get(DESK_SHADOW_ENABLED_KEY) is True)
+
+
+def desk_shadow_bar(config: Mapping[str, object] | None, act_threshold: object) -> float | None:
+    """The desk's shadow bar for this run, or ``None`` when there is none.
+
+    ``None`` when the switch is off, when the profile is not provably paper, when the bar or the
+    shared bar is not a finite number, and when the bar is not strictly between zero and the
+    shared bar (a bar at or above it stages nothing: the shadow bar can only add records UNDER
+    the shared bar). Pure. Read once per boot by ``tbot.app._make_proposer``.
+    """
+    if not _is_paper_and_on(config):
+        return None
+    bar = config.get(DESK_SHADOW_BAR_KEY)
+    for value in (bar, act_threshold):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        if not math.isfinite(value):
+            return None
+    if not 0.0 < bar < act_threshold:
+        return None
+    return float(bar)
+
+
+@dataclass(frozen=True, slots=True)
+class DeskShadowRow:
+    """One what-if row, ready to write: a desk view's contract and the limit it would carry."""
+
+    signal: str
+    """The ``<tag>_below_bar`` name (:data:`tbot.storage.shadow.DESK_BELOW_BAR_SIGNALS`)."""
+    tag: str
+    direction: str
+    quote: OptionQuote
+    limit_price: float
+    confidence: float
+    """The contract score the pick was actionable at, so any later bar between the shadow bar and
+    the shared bar can be applied offline."""
+    reading_confidence: float
+    actable: float
+    limit_basis: str | None
+    limit_shift: float | None
+    quote_age_s: float | None
+    underlying_age_s: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class DeskShadowBatch:
+    """One cycle's desk what-if rows, staged by the proposer and written after the tick."""
+
+    cycle_at: dt.datetime
+    rows: tuple[DeskShadowRow, ...]
+    faults: tuple[str, ...]
+    """Faults the desk's what-if branch caught this cycle; the recorder counts them."""
+    act_threshold: float
+    shadow_bar: float
+    spot: float | None
+    spot_source: str | None
+
+
+@dataclass(slots=True)
+class DeskShadowStats:
+    """What the desk what-if recorder did since this process started: in-process, reset by a
+    restart (the durable counts are the rows)."""
+
+    cycles_staged: int = 0
+    cycles_written: int = 0
+    rows_written: int = 0
+    rows_collided: int = 0
+    """Declined because ANOTHER strategy's row already holds that `(cycle_at, occ_symbol)` (two
+    desk views on one contract are reduced to the first when the batch is staged)."""
+    rows_over_ceiling: int = 0
+    failures: int = 0
+    last_failure: str | None = None
+    last_written_at: dt.datetime | None = None
+    ceiling_logged_for: dt.date | None = None
+    """The market date the day's ceiling was last SAID for (once a date, never every cycle)."""
+
+
+def stage_desk_shadow(views, *, cycle_at: dt.datetime, act_threshold: float,
+                      shadow_bar: float, spot: float | None,
+                      spot_source: str | None) -> DeskShadowBatch | None:
+    """Turn the desk's staged records into one batch, or ``None`` when there is nothing to write.
+
+    ``views`` is the list ``propose_signal_desk(shadow_out=...)`` filled: ``DeskShadowView`` records
+    and ``DeskShadowFault`` records, read by attribute (this module may not import the desk). A
+    view with no finite positive limit, no quote, or a tag outside the desk's ten is skipped, never
+    written with an invented price. Pure and never raises: a record it cannot read is dropped.
+    """
+    rows: list[DeskShadowRow] = []
+    faults: list[str] = []
+    claimed: set[str] = set()
+    try:
+        for view in views:
+            try:
+                cause = getattr(view, "cause", None)
+                if cause is not None:
+                    faults.append(f"{getattr(view, 'tag', '?')}: {cause}"[:200])
+                    continue
+                signal = shadow_db.desk_below_bar_signal(str(view.tag))
+                price = _finite_or_none(view.limit_price)
+                score = _finite_or_none(view.score)
+                if signal is None or price is None or price <= 0.0 or score is None:
+                    continue
+                if getattr(view, "quote", None) is None:
+                    continue
+                if view.quote.occ_symbol in claimed:
+                    # Two views on one contract in one cycle: the table is unique on
+                    # `(cycle_at, occ_symbol)`, so only the FIRST (the desk stages them in its
+                    # clock-rotated order) could ever keep a row. Dropped here, so a certain
+                    # collision is not written, queried or counted against the day's ceiling.
+                    continue
+                claimed.add(view.quote.occ_symbol)
+                rows.append(DeskShadowRow(
+                    signal=signal, tag=str(view.tag), direction=str(view.direction),
+                    quote=view.quote, limit_price=price, confidence=score,
+                    reading_confidence=_finite_or_none(view.reading_confidence) or 0.0,
+                    actable=_finite_or_none(view.actable) or 0.0,
+                    limit_basis=view.limit_basis, limit_shift=_finite_or_none(view.limit_shift),
+                    quote_age_s=_finite_or_none(view.quote_age_s),
+                    underlying_age_s=_finite_or_none(view.underlying_age_s)))
+            except Exception:
+                log.debug("shadow loop: a desk what-if record could not be read", exc_info=True)
+    except Exception:
+        log.debug("shadow loop: the desk what-if records could not be staged", exc_info=True)
+        return None
+    if not rows and not faults:
+        return None
+    return DeskShadowBatch(
+        cycle_at=cycle_at, rows=tuple(rows), faults=tuple(faults),
+        act_threshold=_finite_or_none(act_threshold) or 0.0,
+        shadow_bar=_finite_or_none(shadow_bar) or 0.0, spot=spot, spot_source=spot_source)
+
+
+def record_desk_shadow(conn: sqlite3.Connection, batch: DeskShadowBatch, *, config: dict,
+                       stats: DeskShadowStats | None = None) -> int:
+    """Write one cycle's desk what-if rows. Never raises. Returns the rows written.
+
+    Bounded the way the sibling recorders are, on its own keys: ``signal_desk_shadow_bar_enabled``
+    (and a provably paper profile) and ``shadow_signal_desk_max_rows_per_day``, ONE count across the
+    ten what-if names read from ``shadow_prediction`` itself, so the ceiling survives a restart. A
+    count that cannot be read, or a ceiling that is not a whole number, writes nothing (a failure
+    is recorded): unknown is not zero, and nothing here is ever looser than it can prove.
+    Idempotent on ``(cycle_at, occ_symbol, signal)``: a replay updates the row and an update is
+    not counted against the day. Written through :func:`tbot.storage.shadow.record_shadow_candidate`
+    with ``risk_allowed=False`` and the refusing rule ``BELOW_SHADOW_BAR``, so ``resolve_due``
+    grades it unchanged and no reader of the desk's own record can mistake it for a trade.
+    """
+    stats = stats if stats is not None else DeskShadowStats()
+    written_now = 0
+    try:
+        if not _is_paper_and_on(config):
+            return 0
+        stats.cycles_staged += 1
+        for cause in batch.faults:
+            stats.failures += 1
+            stats.last_failure = cause[:200]
+        if not batch.rows:
+            return 0
+        ceiling = config.get(DESK_SHADOW_DAILY_CEILING_KEY, DESK_SHADOW_DEFAULT_DAILY_CEILING)
+        if isinstance(ceiling, bool) or not isinstance(ceiling, int):
+            raise RuntimeError(f"the daily row ceiling is not a whole number: {ceiling!r}")
+        if ceiling <= 0:
+            return 0
+        asof = market_date(batch.cycle_at)
+        used = 0
+        for name in shadow_db.DESK_BELOW_BAR_SIGNALS:
+            count = shadow_db.count_signal_rows(conn, name, asof)
+            if count is None:
+                raise RuntimeError("the day's desk what-if row count could not be read")
+            used += count
+        for row in batch.rows:
+            is_update = shadow_db.has_prediction(
+                conn, cycle_at=batch.cycle_at, occ_symbol=row.quote.occ_symbol,
+                signal=row.signal)
+            if not is_update and used >= ceiling:
+                stats.rows_over_ceiling += 1
+                if stats.ceiling_logged_for != asof:
+                    stats.ceiling_logged_for = asof
+                    log.warning(
+                        "shadow loop: the desk what-if daily ceiling (%d rows, %s) was reached "
+                        "for %s; no more desk what-if rows are written that day (declined so "
+                        "far in this process: %d)", ceiling, DESK_SHADOW_DAILY_CEILING_KEY,
+                        asof, stats.rows_over_ceiling)
+                continue
+            ok = shadow_db.record_shadow_candidate(
+                conn,
+                cycle_at=batch.cycle_at, market_date=asof, rank=1,
+                occ_symbol=row.quote.occ_symbol,
+                **shadow_db.candidate_columns(row.quote, asof),
+                entry_price=row.limit_price,
+                spot=batch.spot, spot_source=batch.spot_source,
+                signal=row.signal, confidence=row.confidence, hold_hours=hold_hours(config),
+                # Never confusable with a candidate a risk rule refused: the desk's own shared
+                # bar stopped it one stage earlier, and no risk rule ever saw it.
+                risk_allowed=False, refusing_rule=shadow_db.DESK_BELOW_BAR_RULE,
+                quantity=1, resolve_after=exit_instant(batch.cycle_at, config),
+                context={"limit_basis": row.limit_basis, "limit_shift": row.limit_shift},
+                features=decision_features({}, row.quote, quote_age_s=row.quote_age_s,
+                                           underlying_age_s=row.underlying_age_s))
+            if ok:
+                written_now += 1
+                stats.rows_written += 1
+                if not is_update:
+                    used += 1
+            else:
+                stats.rows_collided += 1
+        if written_now:
+            stats.cycles_written += 1
+            stats.last_written_at = batch.cycle_at
+        return written_now
+    except Exception as exc:
+        cause = f"{type(exc).__name__}: {exc}"
+        stats.failures += 1
+        stats.last_failure = cause[:200]
+        key = "desk_shadow:" + type(exc).__name__
+        if key not in _logged_causes:
+            _logged_causes.add(key)
+            log.warning("shadow loop: the desk what-if recorder failed (%s); the cycle is "
+                        "unaffected and this cause is not logged again at this level", cause,
+                        exc_info=True)
+        else:
+            log.debug("shadow loop: the desk what-if recorder failed again: %s", cause)
+        return written_now
 
 
 # =========================================================================

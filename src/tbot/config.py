@@ -98,6 +98,8 @@ __all__ = [
     "RUN_NOW_TRIGGER_ROLLBACK",
     "SHADOW_AUTO_PROMOTION_PINNED",
     "SHADOW_AUTO_PROMOTION_ROLLBACK",
+    "SIGNAL_DESK_SHADOW_BAR_PINNED",
+    "SIGNAL_DESK_SHADOW_BAR_ROLLBACK",
     "TREND_MODES",
     "TREND_ROLLBACK",
     "ZERO_MEANS_TSLA_DIAL",
@@ -2116,6 +2118,32 @@ DEFAULTS: dict[str, Any] = {
     # session), so this keeps a sample of the day, well under one row a minute; the day's row
     # count is a LOWER bound on how often the gate refused, never the count itself.
     "shadow_confidence_refusal_max_rows_per_day": 100,
+    # DESK-SHADOW-BAR (18 Nov 2026): the signal desk is a SHADOW strategy and, at the shared acting
+    # bar (`learning_act_threshold`, 0.33), it can never act: on 18 Nov 0 of 164 desk rows reached a
+    # contract (the reading is cut by the chart cap, then the contract score is about half of the
+    # reading). So it produced no shadow trades. With this on, a desk view whose actable reading is
+    # at or over `signal_desk_shadow_act_threshold` and under the shared bar is recorded as a
+    # WHAT-IF row (signal `<tag>_below_bar`, refusing_rule BELOW_SHADOW_BAR) and graded after the
+    # hold, so the operator can see in shadow which desk views would have won. RECORD-ONLY and ON
+    # on paper (record-only features ship ON): no order, no decision moves (the desk prices the pick
+    # with an in-memory intent it then DROPS), the shared
+    # bar and the chart cap are untouched, and the rows are outside the desk's own record by name.
+    # **Paper only, and enforced**: `SIGNAL_DESK_SHADOW_BAR_PINNED` holds a prod profile (or any
+    # real-money venue's credentials) at false. Rollback is this set to false (a row to KEEP, see
+    # `SIGNAL_DESK_SHADOW_BAR_ROLLBACK`), then a restart; rows already written stay and are graded.
+    # All three keys are NEW, so no stale settings row can outrank them.
+    "signal_desk_shadow_bar_enabled": True,
+    # The bar is on the CONTRACT SCORE (conviction x flow x data quality x ...), not on the
+    # reading: a reading of 0.26 becomes about 0.12 after flow (0.55 to 0.85) and data quality
+    # (0.88), and on 18 Nov the best contract score of any desk view was 0.198 (median 0.122). 0.08
+    # lets about 58 of 82 views reach a contract on that day's book. Range 0.05 to 0.33
+    # (`SIGNAL_DESK_RANGES`); a value at or above the shared bar stages nothing. Not in
+    # `TUNABLE_KEYS`: changing it must not reset signal_desk's parameter version or learning window.
+    "signal_desk_shadow_act_threshold": 0.08,
+    # A ceiling on NEW desk what-if rows per Eastern market date, one count across the ten
+    # `<tag>_below_bar` signals, read from the table so a restart does not reset it. About one row
+    # a cycle (390 a session).
+    "shadow_signal_desk_max_rows_per_day": 400,
     # --- the trade post-mortem (tbot.storage.postmortem, PM-2) ---
     # Why each closed round trip won or lost, split into the move, volatility,
     # time decay, spread and fees, from the option book already on disk. On by
@@ -2989,6 +3017,7 @@ SIGNAL_DESK_RANGES: dict[str, tuple[float, float]] = {
     "signal_desk_mean_reversion_rsi_low": (10.0, 45.0),
     "signal_desk_mean_reversion_rsi_high": (55.0, 90.0),
     "signal_desk_macd_cross_floor": (0.0, 0.70),
+    "signal_desk_shadow_act_threshold": (0.05, 0.33),
 }
 """CONSOLE-RELIABILITY (13 Nov 2026): signal_desk's first 2 real tunable signals
 (`mean_reversion`, `macd_cross`) -- deliberately NOT `momentum`/`negative_gamma`/
@@ -3499,6 +3528,29 @@ RULE_LOOP_SWITCHES: tuple[str, ...] = ("rule_loop_enabled", "rule_promotion_gate
 """Both learning-loop switches, in the order the boot line shows them
 (``tbot.learning.rule_loop_boot.report_rule_loop_switches``). One list, kept here so the boot
 line and the tests name the keys without spelling them a second time."""
+
+SIGNAL_DESK_SHADOW_BAR_PINNED: dict[str, Any] = {"signal_desk_shadow_bar_enabled": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (DESK-SHADOW-BAR,
+18 Nov 2026).
+
+The desk's what-if rows are the paper account's own research record. A prod profile, or any
+real-money venue's credentials, runs the switch OFF at every door, the same pattern
+:data:`RULE_LOOP_PINNED` uses. A separate dict from :data:`PROD_PINNED` for the same reason that
+one is. :func:`enforce_profile` applies it after the environment AND after the settings table,
+judged with ``is not`` so a ``1`` or a string does not slip by. ``tbot.learning.shadow.
+desk_shadow_bar`` and ``record_desk_shadow`` read a second lock of their own: anything that is not
+provably the paper profile reads as off.
+"""
+
+SIGNAL_DESK_SHADOW_BAR_ROLLBACK: dict[str, Any] = {"signal_desk_shadow_bar_enabled": False}
+"""The one row that turns the desk what-if rows off (DESK-SHADOW-BAR): the switch false.
+
+A row to **keep**, not to clear, for the reason :data:`RULE_LOOP_ROLLBACK`'s is: the built-in
+default (``True``) IS the paper decision, so deleting the ``False`` row re-seeds ``True`` and
+silently undoes the rollback. The key is NEW, so no old default can have seeded a stale
+``False``. :func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it.
+Rows already written stay on disk and are graded.
+"""
 
 SHADOW_AUTO_PROMOTION_ROLLBACK: dict[str, Any] = {"shadow_auto_promotion_enabled": False}
 """The one row that puts shadow auto-promotion back off (SHADOW-AUTO-PROMOTE): the switch
@@ -4128,6 +4180,11 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # either and re-seed the paper default (True) under the rollback. A bool only, judged with `is`.
     for rollback in (RULE_LOOP_ROLLBACK, RULE_PROMOTION_GATE_ROLLBACK):
         kept |= frozenset(k for k, v in rollback.items() if k in rows and rows[k] is v)
+    # DESK-SHADOW-BAR (18 Nov 2026): the way back is one row (the what-if switch false), a NEW key
+    # with no stale seeded copy; a bare `--apply` would delete it and re-seed the paper default
+    # (True) under the rollback. A bool only, judged with `is`.
+    kept |= frozenset(k for k, v in SIGNAL_DESK_SHADOW_BAR_ROLLBACK.items()
+                      if k in rows and rows[k] is v)
     # HELD-WATCH-ACT (17 Nov 2026): the way back is one row (`held_read_mode` off), a NEW key with
     # no stale seeded copy, deliberate in either state of every switch above; a bare `--apply`
     # would delete it and re-seed `act` under the operator's rollback. `shadow` is a deliberate
@@ -4582,6 +4639,15 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r would lift the Apply gate; using %r. Only a paper profile may "
                     "lift a restriction on Apply", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # DESK-SHADOW-BAR (18 Nov 2026): the desk's what-if rows are the paper account's own
+        # research record. A prod profile (or any real-money venue's credentials) runs the switch
+        # OFF at every door. Judged with `is not`: a `1` or a string is replaced.
+        for key, pinned in SIGNAL_DESK_SHADOW_BAR_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r is the paper account's desk what-if record; using %r. The "
+                    "desk records what-if rows on paper only", key, cfg[key], pinned)
                 cfg[key] = pinned
         # DRIVE-TRIGGER (13 Oct 2026): the earlier trigger and the one-minute re-entry gap are the
         # paper account's own decision. A FLOOR, because for both a higher number is the safer
