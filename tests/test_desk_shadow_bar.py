@@ -457,3 +457,28 @@ def test_decision_levels_ignored_the_shadow_keys():
                     "signal_desk_shadow_act_threshold": 0.05,
                     "shadow_signal_desk_max_rows_per_day": 1}
     assert decision_levels(moved) == decision_levels(base)
+
+
+def test_a_shadow_branch_handed_a_cleared_reading_staged_a_view(hot_view, cfg):
+    """The branch's own guard, tested on the helper directly (at the call site a cleared reading
+    never reaches it): a reading at or over the shared bar, or a shadow bar that is not strictly
+    under the shared bar, stages nothing; a reading between the bars stages."""
+    from tbot.shadow_learning.research.lab_signals import reading_for
+
+    reading = reading_for(hot_view, "conviction", invert=False, chart_cap=1.0)
+    assert reading is not None
+
+    def staged(*, actable, shadow_bar, act_threshold):
+        out: list = []
+        desk_module._stage_shadow_view(
+            reading, actable=actable, tag="conviction", into=out, shadow_bar=shadow_bar,
+            act_threshold=act_threshold, rows=_rows(hot_view, cfg), view=hot_view,
+            snapshot=hot_view.snapshot, config=cfg, cap=250.0, chart_cap=1.0, level=Level.L4_FULL)
+        return out
+
+    assert len(staged(actable=0.78, shadow_bar=0.70, act_threshold=0.90)) == 1, "the control"
+    assert staged(actable=0.80, shadow_bar=0.70, act_threshold=0.75) == [], "a cleared reading"
+    assert staged(actable=0.70, shadow_bar=0.70, act_threshold=0.70) == [], "a bar equal to the shared bar"
+    assert staged(actable=0.78, shadow_bar=0.95, act_threshold=0.90) == [], "a bar over the shared bar"
+    assert staged(actable=0.78, shadow_bar=float("nan"), act_threshold=0.90) == []
+    assert staged(actable=0.78, shadow_bar=0.70, act_threshold=float("inf")) == []
