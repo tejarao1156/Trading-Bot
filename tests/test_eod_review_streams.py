@@ -117,3 +117,14 @@ def test_the_trades_by_kind_section_was_drawn_without_its_kinds_apart():
     assert "reached at 14:09 ET" in text and "3 rows were left out" in text
     assert er.render_trades_by_kind(None) == ["trades by kind: not wired in this build"]
     assert er.render_trades_by_kind({"days": []}) == ["trades by kind: the view returned no day"]
+
+
+def test_the_trades_section_showed_a_stamp_with_microseconds():
+    payload = {"days": [{"strategies": [{"name": "opening_drive", "kinds": {"what_if": {
+        "ok": True, "counts": {"rows": 1, "verdict": "insufficient"},
+        "rows": [{"contract": "TSLA261120P00365000", "pnl_dollars": 105.0,
+                  "at": "2026-11-18T10:21:02.841484-05:00", "gate": "G", "repeats": 1}]}}}],
+        "ceilings": [{"label": "x", "used": 100, "max": 100, "reached": True,
+                      "reached_at": "2026-11-18T14:09:23.555388-05:00"}]}]}
+    text = "\n".join(er.render_trades_by_kind(payload))
+    assert "at 10:21 (G" in text and "reached at 14:09 ET" in text and ".841484" not in text

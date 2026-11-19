@@ -1226,6 +1226,16 @@ class DayReview:
     notes: Sequence[str]
 
 
+def _clock(value: object) -> str:
+    """``HH:MM`` ET of an ISO stamp from the Trades view; any other text is shown as it came."""
+    if isinstance(value, str):
+        try:
+            return f"{dt.datetime.fromisoformat(value).astimezone(ET):%H:%M}"
+        except ValueError:
+            return value
+    return str(value)
+
+
 def _block_line(name: str, kind: str, block: Mapping[str, Any]) -> str:
     if not block.get("ok", True):
         return f"- {name} / {kind}: could not be read ({block.get('note')})"
@@ -1244,7 +1254,7 @@ def _block_line(name: str, kind: str, block: Mapping[str, Any]) -> str:
 def _best_worst(block: Mapping[str, Any], kind: str) -> list[str]:
     rows = [r for r in (block.get("rows") or []) if isinstance(r, Mapping)]
     if kind == "blocked":
-        return [f"  - stopped: {r.get('contract') or r.get('side') or 'no contract'} at {r.get('at')}: "
+        return [f"  - stopped: {r.get('contract') or r.get('side') or 'no contract'} at {_clock(r.get('at'))}: "
                 f"{r.get('gate')}" for r in rows[:3]]
     graded = [r for r in rows if r.get("pnl_dollars") is not None]
     graded.sort(key=lambda r: r["pnl_dollars"])
@@ -1252,7 +1262,7 @@ def _best_worst(block: Mapping[str, Any], kind: str) -> list[str]:
     for label, picks in (("right", [r for r in reversed(graded) if r["pnl_dollars"] > 0][:2]),
                          ("wrong", [r for r in graded if r["pnl_dollars"] < 0][:2])):
         for r in picks:
-            out.append(f"  - {label}: {r.get('contract')} {_money(r['pnl_dollars'])} at {r.get('at')} "
+            out.append(f"  - {label}: {r.get('contract')} {_money(r['pnl_dollars'])} at {_clock(r.get('at'))} "
                        f"({r.get('gate') or r.get('result')}, {r.get('repeats', 1)} row(s))")
     return out
 
@@ -1288,7 +1298,7 @@ def render_trades_by_kind(payload: Mapping[str, Any] | None, error: str | None =
             lines.append(f"- {name}: no row of any kind today")
     for ceiling in day.get("ceilings") or []:
         if isinstance(ceiling, Mapping) and ceiling.get("used"):
-            tail = (f"; reached at {ceiling.get('reached_at')} ET" if ceiling.get("reached")
+            tail = (f"; reached at {_clock(ceiling.get('reached_at'))} ET" if ceiling.get("reached")
                     else ("" if ceiling.get("max") is not None else "; ceiling not read"))
             lines.append(f"- writer ceiling, {ceiling.get('label')}: {ceiling.get('used')} of "
                          f"{ceiling.get('max')} rows{tail}")
