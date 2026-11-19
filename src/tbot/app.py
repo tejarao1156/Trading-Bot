@@ -10989,10 +10989,27 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                 # keeps the original 45, unchanged by this mitigation. Revert: drop the
                 # conditional and `hot_max_dte` kwarg entirely (back to the dataclass default of
                 # 45 on every profile) and restart while flat.
+                #
+                # **Item 9b, 18 Nov 2026: the warm tier reads `long_term`'s pick window first.**
+                # From 22 days out every contract is warm, and the warm tier was one rotation, stalest
+                # first, so a warm row could be about 10 minutes old (R3's model) against R9's 300 s
+                # and `long_term` (14 to 90 days) found stale or no contracts. The band now carries
+                # the window `pick_contract` selects in: `long_term_min_dte` to `long_term_max_dte`
+                # and `single_leg_delta_min` to `_max`. Those warm contracts get 3 of the 6 warm
+                # batches (`WARM_PRIORITY_BATCHES`), the rest 3, both stalest first; no request is
+                # added and the hot band is untouched. Only while `long_term_enabled` (a prod profile
+                # pins it off, so prod passes no window); with it off the warm tier is as it was.
+                # Not locked to paper in code: nothing here reads the profile. Rollback: remove the
+                # second `**` expression below (the band then names no window) and restart.
                 band=SelectionBand(
                     warm_max_dte=int(config["chain_warm_max_dte"]),
                     **({"hot_max_dte": 21}
-                       if config.get("profile") != "prod" else {})),
+                       if config.get("profile") != "prod" else {}),
+                    **({"priority_min_dte": int(config["long_term_min_dte"]),
+                        "priority_max_dte": int(config["long_term_max_dte"]),
+                        "priority_delta_min": float(config["single_leg_delta_min"]),
+                        "priority_delta_max": float(config["single_leg_delta_max"])}
+                       if config.get("long_term_enabled") is True else {})),
             )
         else:
             log.error("%s is set, but the shared Webull reader could not be "
