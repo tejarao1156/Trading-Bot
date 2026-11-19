@@ -199,6 +199,120 @@ request conflicts with one, say so before building.
   unless it asks). Tests: `tests/test_webull_chain_concurrency.py`,
   `tests/test_webull_quotes_concurrency.py`, `tests/test_r4_claude_md_entry.py`.
 
+- **Webull chain, 18 Nov 2026: the warm band reads `long_term`'s window first (item 9b) and a 429
+  stops the sending at once (item 13); not locked to paper in code.** Two changes to
+  `WebullChainBuilder` and its one call site, built on R4 (the entry above) and live with the
+  restart of 18/19 Nov. **Not locked to paper in code, said plainly, as the R4 entry says of
+  itself:** there is no settings row, no `TBOT_*` variable and no pin for either. A prod profile, or
+  any real-money venue's credentials, would run both. For item 9b the only thing that keeps a prod
+  profile out is a pin that exists for another reason: `app.py` passes the window only while
+  `config.get("long_term_enabled") is True`, and a prod profile holds that key false
+  (`LONG_TERM_PINNED`). Item 13 has nothing of the kind.
+
+  **The operator's words.** Neither item has words of his own. On 18 Nov 2026 at 10:47 ET he
+  answered a table that listed item 9b (the table said "45-to-90-day contracts") with: "This looks
+  good. Did you plan anything for the learning? The above ones can add to a plan and do a research
+  on this. How do we automatically make it learn so that it gets the best parameters out of it, and
+  so that in your production it doesn't make any issue?" That is read as yes to item 9b, a reading:
+  he did not name it. The plan then narrowed the item (the hot band is 0 to 21 days and the listing
+  has no expiry from 59 to 92 days, so in practice the band is 22 to 58 days, plan section 2); the
+  narrowing was reported to him in the plan, not asked. At 10:55 ET he wrote: "Okay, so what you can
+  do is if something is missing from yesterday's and for yesterday's items, you can add to the plan
+  and still iterate it until you're confident. Just like every day." Item 13 came from the review
+  of R4 on 17 Nov (finding L12) and was outside the rows L1 to L10 that he answered "yes to all";
+  that sentence is the only word of his it rests on, and it asks for planning, not for a build. At
+  11:01 ET he wrote: "So you can start building during the trading hours. Not an issue." Both items
+  were built, reviewed and verified between 12:55 and 16:52 ET; nothing of either was merged, and
+  nothing of either ran in the bot, before tonight's restart.
+
+  **Item 9b, what changes.** From 22 days out every contract is warm, and the warm tier was one
+  rotation, stalest first. R3's model (942 warm symbols, about 95 answered a read) put a warm row up
+  to about 10 minutes old against R9's 300 seconds, so `long_term` (14 to 90 days, target 28) found
+  stale rows or none. `SelectionBand` gains an optional priority window
+  (`priority_min_dte`, `priority_max_dte`, `priority_delta_min`, `priority_delta_max`; all four or
+  none). `app.py` passes `long_term`'s own pick window (`long_term_min_dte` to `long_term_max_dte`,
+  `single_leg_delta_min` to `single_leg_delta_max`) in the one `band=SelectionBand(...)` hunk. Of the
+  6 warm batches a read, `WARM_PRIORITY_BATCHES` (3) are reserved for the window and 3 for the rest,
+  both stalest first; a class with no symbols gives its slots back; the total is still at most 6
+  batches, so the request count does not change. The hot band, its order and the 90% coverage floor
+  are untouched, and the window's symbols come first in the warm list, so a budget that ends in the
+  middle of a pass cuts the rest first. Split 4/2 is the fallback: one constant. With no window,
+  nothing changes. The age of the window's rows (the vendor stamp at ingest, the age R9 reads) goes
+  to its own log line: `webull_chain: warm priority: asked a of N, rows held r of N, age (vendor
+  stamp) p50 .. p90 .. max .., unstamped k`, with a `fetched p90` (how long ago the rows arrived, so
+  a vendor stamp that stopped moving can be told from a slow rotation), and into
+  `last_cycle_stats` (`prio_*`). The `webull_chain: hot a/b warm c/d tradeable ... requests in Ns,
+  age Ns` line keeps its exact format; a test pins it against the data-quality monitor's pattern.
+  A row with no usable stamp (none, naive or in the future) is counted as unstamped, kept, and left
+  out of the percentiles (unknown is not zero). The priority window's dates use the Eastern date.
+  R9 and every risk file are untouched. Traced before coding: GEX (`gex.priced_rows`) and the
+  volatility surface (`repricer.build_surface`) read each warm row's own IV, strike, side, expiry
+  and the T-1 open interest, never the quote stamp, and neither filters on age. A slower rest sweep
+  costs missing strikes (rows dropped past `WARM_MAX_AGE_S`), not stale ones.
+
+  **Item 13, what changes.** The breaker is told outcomes in send order (R4's breaker rule, which
+  does not change), so a 429 on request k was counted only after every earlier request had come
+  back, and in that gap the dispatcher kept sending fresh batches and queued retries after the
+  vendor had said stop (the R4 review's one should-fix). Now, when a finished request is a rate-limit
+  answer, `WebullChainBuilder._ask_parallel` sends nothing more in that call and retries nothing
+  (a retry queued earlier stays unsent). Requests already in flight finish, keep their rows, and are
+  counted in send order as before. It logs `webull_chain: a snapshot request was answered with a
+  rate limit (HTTP 429); nothing more is sent this read (N request(s) still in flight, M retr[y|ies]
+  not sent)`. The builder reads the answer's `kind` against its own copy of the word
+  (`_RATE_LIMIT_KIND`; it may not import the reader), and a test fails the build if the copy and the
+  reader's constant differ. The guard test of the chain reader's thread pool
+  (`tests/test_r17_same_day_nothing_held.py`, `_venue_submit_problems`) is tighter: it reads every
+  spelling of a broker import (`from tbot import broker`, relative imports, `import tbot` and
+  `import tbot as t`, `importlib`, `__import__`, `import_module`, `exec`, `eval`, `compile`,
+  `getattr(x, "broker")`, a string naming `tbot.broker`), and it requires exactly one class to own
+  `_pool`, with every submit inside that class.
+
+  **What the independent verifier found (16:52 ET, VERIFIED WITH NOTES).** Item 13: on 6,534 send
+  sequences the old and the new code leave the breaker in the same state in every one; after a 429
+  the new code sends nothing (the old code sent in 1,412 of them); rows already in flight are kept.
+  Item 9b: with no window the old and the new code are equal; the priority pass works as designed;
+  14 of 14 planted defects were caught; 327 tests passed. Two notes, both for the first live reads:
+  the priority pass costs about 0.11 ms a warm row (about 100 ms a read on the live host,
+  **unmeasured**), and no CLAUDE.md text came with the commits, which is why this entry is written at
+  the join.
+
+  **Not claimed.** That item 9b clears R9 on the live book. The model is one fixture (a 254-symbol
+  window inside 965 warm symbols, one warm batch in ten lost): the 90th percentile of the window's
+  row age was 422 s before and 242 s after (182 s with a 4/2 split). The live figure is the
+  measurement of 19 Nov; the acceptance line is the 90th percentile of the priority rows' age under
+  300 s, and it may not clear R9. A vendor stamp that stops moving is another possible cause of the
+  stale rows, and the `fetched p90` field exists to tell the two apart. That item 13 makes a 429
+  harmless: it stops new requests, but up to six already in flight still go out, a 429 still opens
+  the reader's breaker for 900 s (the R4 entry), and nothing here says what the vendor does with
+  parallel requests. The thread-pool guard proves that listed spellings are absent, not that no
+  path to a venue exists.
+
+  **Rollback.** No settings row exists, so the rollback is the branch, as the R4 entry says of R4:
+  a fast-forward of the live branch to a prepared revert branch, then a restart. R4's own
+  `ll/r4-rollback` (named in the R4 entry, kept there as history) cannot fast-forward from tonight's
+  merge. The prepared branches for tonight are named in the go-live record (`docs/BUILD-STATUS.md`);
+  the plan's names are `ll/m-rollback-tonight` (the code of `01e42846`: takes back every change
+  merged on 18 Nov, items 4, 5, 9b, 13 and 19 among them, and leaves R4 and last night's batch B)
+  and `ll/m-rollback-r4` (the code of `4353467e`: takes back tonight, R4 and last night's batch B).
+  Item 9b alone can also be taken back by removing the second `**` expression of the
+  `band=SelectionBand(...)` call in `app.py`, which is a code change and a restart, not a settings
+  row. Nothing to clear at deployment. Merge after the close, then restart.
+
+  Files: `src/tbot/data/webull_chain.py`, `src/tbot/app.py` (the one `band=` hunk),
+  `tests/test_webull_chain_priority_band.py`, `tests/test_webull_chain_rate_limit_stop.py`,
+  `tests/test_r17_same_day_nothing_held.py` (the pool guard), and
+  `tests/test_evening_18_nov_claude_md_entries.py` (this entry's wording). Tests named after the
+  mistake: `test_the_priority_band_was_not_read_first`,
+  `test_the_hot_band_lost_its_place_to_the_priority_band`,
+  `test_the_chain_log_line_no_longer_matches_the_monitor`,
+  `test_a_priority_row_without_a_usable_stamp_was_aged_at_zero`,
+  `test_the_priority_window_used_the_utc_date_in_the_evening`,
+  `test_a_stamp_that_stopped_moving_looked_like_a_slow_rotation`,
+  `test_a_rate_limit_answer_did_not_stop_the_dispatcher`,
+  `test_a_rate_limit_answer_was_retried`, `test_a_relative_broker_import_slipped_past_the_pool_guard`,
+  `test_a_from_tbot_import_broker_slipped_past_the_pool_guard`,
+  `test_a_second_class_with_a_pool_attribute_slipped_past_the_pool_guard`.
+
 ## 3. The model boundary
 
 - **Models generate hypotheses; code computes results.** No number a language
@@ -758,6 +872,13 @@ request conflicts with one, say so before building.
   and `long_term_max_fires_per_day` 1 (`LONG_TERM_ROLLBACK`; `standing_rollback_rows` keeps them
   through a bare `config_sync --apply`), then a restart. All eleven `long_term_*` keys are new,
   so nothing needs clearing by name at deployment. Detail, files and tests: `docs/long-term.md`.
+  *Amended 18 Nov 2026 (LONG-TERM-SAME-DAY, the bullet near the end of this section):* for paper,
+  from the restart of 18/19 Nov, a lot is sold the day it is bought. The hold of "from 2 weeks to 1
+  month, or more" above, and the sentence that this strategy has its own exit function "never
+  `should_exit`", describe the 27 Oct build. The same-day sale is a new last rung inside the same own
+  function (`long_term_exits.decide`); `should_exit` is still never called for `long_term`. The
+  45-day ceiling, the event flatten and the other dials stay as backstops, and one row
+  (`long_term_same_day_only` false) brings the overnight hold back.
   *Cap revert, 2026-10-27 (CAP-REVERT), supersedes FRIDAY-MODE's one-trade-a-day cap:* the
   operator's own words, 27 Oct 2026, superseding his 19 Oct ask: "if you make $10 trades per
   day, we'll make $120"; "try multiple different strategies at a time"; "Short term is
@@ -1087,6 +1208,272 @@ request conflicts with one, say so before building.
   `_report_held_read`), `src/tbot/config.py`, `src/tbot/storage/config_table.py`. Tests:
   `tests/test_held_read_engine.py`, `tests/test_held_read_reader.py`, `tests/test_held_read_quotes.py`,
   `tests/test_held_read_config.py`.
+- **`long_term` sells every lot the day it is bought (LONG-TERM-SAME-DAY, 18 Nov 2026), paper
+  account only.** For paper `long_term` this supersedes the 27 Oct 2026 hold of "from 2 weeks to 1
+  month, or more" (the LONG-TERM entry above; it stays as the record of what was built then and
+  carries a pointer here). It is a switch, `long_term_same_day_only`: the overnight rule is not
+  deleted. "The plan" in this entry and in the next three is
+  `docs/PLAN-2026-11-18-EVENING-BUILD.md`.
+
+  **The operator's words, 18 Nov 2026, Eastern time, copied from the session transcript.**
+  10:32 ET: "In the long term, what I have identified is, if you're doing overnight trading, if
+  you're not selling by the end of the day, next day morning it is not able to predict where the
+  market is going. So what you can do is, you can ignore, write a rule where it has to be sold in
+  that day. That's the one of the rule. And can do a research where what we can enhance in a long
+  term trade. What rules we can write for better efficient trading. And you can say to start
+  trading again."
+  11:22 ET: "but my question is, if you're holding overnight, you should be able to predict next
+  day's turn, right? But you're not able to do it. And you have to intelligently sell. These are
+  two rules. So you're saying that overnight trading made money, right?"
+  14:15 ET: "I mean to the strategies I ask you to tweak some parameters, right? So that it does
+  good. So right now the strategies are overnight trading is not working. So you have to turn it
+  off, right? Instead of removing, you have to turn it off, right? So that is what I'm trying to
+  say. And for MSCDR, the shadow, it was not even trading. I'm not sure what is happening. So I'm
+  talking about those."
+  14:18 ET: "No, just don't touch the paper trading long term. But in the long term, in the shadow,
+  you can touch it and make changes."
+  22:50 ET: "can you push the long term changes for paper aswell?"
+
+  **Four readings, said plainly.** (1) "you can say to start trading again" is read as "say when
+  trading starts again": nothing had halted the bot; R7 had blocked new buys that day.
+  (2) The 14:15 words are read as: overnight holding is turned off by a switch, not removed. The
+  rule is one row, and a shadow copy, `long_term@overnight`, keeps measuring overnight holds
+  (he was told this at 14:16 ET). ("MSCDR" is read as MACD/RSI, speech to text.) (3) The 14:18
+  words sit beside his shadow-trading asks of that minute, and they cut the other way: "don't touch
+  the paper trading long term". At 14:25 ET the bot asked him whether they also cancelled this
+  change and item 5, and said: "Until you answer, they're being built but nothing goes live." At
+  21:58 ET the chat listed "(a) or (b): put the paper long_term changes live tonight, or not", and
+  at 22:49 ET said "Without an answer I use (b): paper long_term stays as today." His 22:50 words
+  are read as (a). That is a reading: he wrote a question, not "(a)", and "push" is read as "make
+  live with tonight's restart" (nothing goes to GitHub). The 21:58 message listed this change and
+  item 5 together ("long_term sells the same day, and paper never stops for losses: built. These
+  change paper, so they wait for your (a) or (b)"), so the answer is read as covering both. The
+  14:18 words are not read as withdrawn by silence: they are read as answered by the later,
+  specific words. (4) At 11:22 ET he asked whether overnight trading made money. The plan's record
+  of the strategy it replaces is positive: 14 paper trades, 9 wins, +$1,068.11, of which the last
+  two (stop sales of 16 Nov puts) were -$540.26 (plan section 3).
+
+  **What changes.** (1) A last rung, `LongTermExitReason.SESSION_END` (`long_term_session_end`), in
+  `long_term_exits.decide`, after the target and the stop, which keep their own labels. A lot is
+  due when it opened on an earlier Eastern day (sold at the first fresh printed bid), or when now is
+  inside the session-end flatten window: `close_before_end_min` of the engine's release-aware
+  `_rules_at(now)`, 20 minutes before the close (15:40) normally, 30 before a release, and the
+  close itself comes from the exchange calendar, so a 13:00 half day flattens at 12:40
+  (`Engine.flatten_window_min`; never a literal time). A due lot with no fresh printed bid HOLDS;
+  the cycle record says "same-day sale due, no fresh printed bid"; it is asked again every cycle.
+  A fault in the rung's own reading holds and cannot skip the target or the stop. The in-cycle read
+  of HELD-WATCH-ACT (`held_read_mode` act, the paper default) can supply the bid. This is still
+  `long_term`'s own function: it never calls `should_exit`. (2) The sale is a must-fill offer: its
+  value, `LONG_TERM_SESSION_END`, joins `MUST_FILL_REASONS` (`risk/exits.py`), so the concession is
+  doubled like the shared session-end flatten's, because a sale that does not fill leaves the lot
+  overnight. The -20% stop keeps its own concession: no other paper exit changed. (3) No new
+  `long_term` entry in the last 10 minutes before the flatten (`LONG_TERM_LAST_ENTRY_BUFFER_MIN`),
+  per intent in the engine's candidate loop, only while the switch is on. With 60-second cycles it
+  refuses from 15:29:00 (15:19:00 before a release, 12:29:00 on a half day). A refused candidate
+  leaves no `long_term_prediction` row; the refusal is said in `result.errors`. Without it a lot
+  bought at 15:35 would be sold minutes later for a round trip of spread. (4) The learning loop
+  follows the key: the loop's `long_term` base is flat (370 minutes) while the key is on;
+  `long_term_profile_for` takes `same_day_only` from the rule's own `exit.overnight`, so a rule with
+  `overnight: true` still replays overnight; the seed `long_term@flat1540` equalled the new base and
+  is deleted; `long_term@overnight` is added as an observed rule; the hypothetical lots of the
+  parameter-candidate test resolve against the same flatten window. (5) The positions panel says
+  "sold the same day ..." for a `long_term` lot (`hold_note`, `same_day_only` in `/api/positions`),
+  not a multi-week hold; the 45-day maximum and the 3-day event flatten stay as backstops for a lot
+  whose sale did not fill.
+
+  **Paper only, and enforced, with the pin running the safe way.** The rule only adds a sale and
+  removes overnight gap risk, so a prod profile, or any real-money venue's credentials, is held at
+  **true** (`LONG_TERM_SAME_DAY_PINNED`, judged with `is not True`; applied after the environment
+  and the settings table). It is moot today: `long_term_enabled` is pinned off on prod
+  (`LONG_TERM_PINNED`). `LongTermProfile.same_day_only` defaults to False when a profile is built
+  directly (a test, a replay), and reads True from the paper configuration. A boot line
+  (`tbot.learning.long_term_same_day_boot`, one call in `app.build`) says the switch, its source,
+  the window, the entry margin and the backstops.
+
+  **Deployment.** The key is new: nothing is cleared by name. Merge after the close, restart while
+  flat. The first real same-day sale is Thursday 19 Nov at 15:40 ET (15:30 if a release is near),
+  and the first entry cut-off 15:29.
+
+  **Rollback needs no deploy.** One row to **set**, not clear: `long_term_same_day_only` false
+  (`LONG_TERM_SAME_DAY_ROLLBACK`; `standing_rollback_rows` keeps it through a bare `config_sync
+  --apply`), then a restart; dry-run first. **What the rollback does to the learning loop (review
+  note 3):** the loop's seed files `rules/seed/long_term@base.json` and
+  `rules/seed/long_term@one_a_day.json` are static and write the same-day exit
+  (`max_hold_minutes` 370, `overnight` false). With the row set to false the freeze runs the
+  overnight strategy, so the loop refuses both at registration ("must be the long_term strategy as
+  the freeze runs it"): **they become unregisterable.** `long_term@overnight` is the file that
+  matches the rolled-back strategy. This is by design (a control is the strategy as the freeze runs
+  it), not a defect: after a rollback, controls are registered from files written for it.
+
+  **Not claimed: any edge.** It is his risk rule, not a measurement. The evidence
+  (`docs/audit/research/long-term-same-day-and-rules-2026-11-18.md`, plan section 6.4): his 6 real
+  overnight trades, re-priced at their recorded 15:40 bids (a counterfactual, not real sales), come
+  to -$15.80 against -$280.80, $265 better; about $191 of that is the blind stop that
+  HELD-WATCH-ACT fixes on its own, so about $75 is left on n=6. The replay on 20 days has no stable
+  sign: with R7 modelled, overnight holding came out ahead (all days +$1,939 against -$56; dense days
+  +$1,276 against +$611), and paired on the lots the rule changes, same-day is $1,916 worse on all
+  days and $304 better on dense days. It cuts overnight winners too (the 11 Nov call, +$394.86). 3
+  of 88 replay lots were not sold at the flatten (no fresh bid, or an unfilled limit) and were
+  carried to the next fresh bid; spreads near the close were not studied. A sale that does not fill
+  before the bell leaves the lot overnight, and no code can fill a sell after 16:00. **Pooling:**
+  a learner that read `long_term` outcomes would blend overnight lots with same-day lots (section 5).
+  Nothing bumps the parameter version for this key and `strategy_parameter_version` held 0 rows
+  (plan 6.4), and no learner acts on `long_term` tonight (every proposal is insufficient; Apply
+  refuses every `long_term` proposal), so the risk is nil tonight; a code-level version marker is
+  not built. Any later reader of `long_term` outcomes must treat 19 Nov 2026 as a break.
+
+  Files: `src/tbot/paper_trading/risk/long_term_exits.py`, `src/tbot/paper_trading/compute/
+  long_term.py`, `src/tbot/risk/exits.py`, `src/tbot/engine.py`, `src/tbot/config.py`,
+  `src/tbot/learning/long_term_same_day_boot.py` (new), `src/tbot/learning/parameter_candidates.py`,
+  `src/tbot/app.py`, `src/tbot/web/api.py`, `src/tbot/web/static/index.html`,
+  `src/tbot/shadow_learning/rules/bases.py`, `src/tbot/shadow_learning/rules/interpret.py`,
+  `src/tbot/llm/strategy_rulebooks.py`, `rules/seed/`, `docs/long-term.md`. Tests:
+  `tests/test_long_term_same_day.py`, `tests/test_long_term_same_day_config.py`,
+  `tests/test_long_term_same_day_learning_loop.py`; changed with the reason:
+  `tests/test_long_term_exits_decide.py` and `tests/test_long_term_exit_isolation.py` (they pinned
+  "no SESSION_END, ever"), `tests/test_parameter_candidates_long_term.py`,
+  `tests/test_exit_ladder_takes_the_live_rung_inputs.py`; and
+  `tests/test_evening_18_nov_claude_md_entries.py` (this entry's wording). Named after the mistake:
+  `test_a_long_term_lot_was_carried_overnight_with_same_day_only_on`,
+  `test_the_same_day_sale_sold_off_a_stale_or_modelled_bid`,
+  `test_the_flatten_time_was_a_literal_not_the_calendars`,
+  `test_a_fault_in_the_new_rung_skipped_the_stop`,
+  `test_a_lot_bought_at_20_05_utc_read_as_an_earlier_day`,
+  `test_the_1540_sale_was_offered_at_the_small_concession`,
+  `test_a_long_term_entry_was_opened_inside_the_flatten_window`,
+  `test_the_engine_gate_read_the_plain_flatten_on_a_release_eve`,
+  `test_the_prod_profile_held_a_lot_overnight`.
+- **No loss-triggered halt on paper, and R7 off for `long_term` buys (PAPER-LOSS-HALTS-OFF,
+  18 Nov 2026), paper account only.** On paper the three rules that stop trading after a loss no
+  longer halt, and the day's friction budget (R7) no longer refuses a real-tier `long_term` buy.
+  It supersedes, on paper only: the halts as the paper account has run them until now; the
+  LONG-TERM-FIRES-10 entry's sentence that "the live R2/R15/R7 checks are unchanged and still apply
+  to every fill, up to 10 a day" (R7 no longer applies to a real-tier `long_term` buy); the learning
+  plan's P17 ("Pause new entries (Recommended)", 17 Nov 2026, about 00:00 ET) and P24 ("Dollar limit
+  + statistic (Recommended)", the $500 limit, about 00:40 ET), neither of which is built; and the
+  earlier ask recorded in `losing_streak.py`: "if you lose $250 two consecutive days, wait for my
+  approval to start again". Real money keeps all of them.
+
+  **The operator's words, 18 Nov 2026, Eastern time, copied from the session transcript.**
+  10:32 ET: "And other thing is that paper trading is just for trading, right? It shouldn't stop.
+  When we can remove that particular rule saying that two consecutive days something, right? Losing
+  or some money,"
+  12:00 ET: "I've told you in paper trading we don't need to write all these rules, but maybe for the
+  real money we can have these rules. For learning, I think it should be good, right? think if the
+  paper money fails, why is shadow learning stopped? Because it is anyway not reading anything. Why
+  did it stop?"
+  14:15 ET: "... So you have to turn it off, right? Instead of removing, you have to turn it off,
+  right? ..." (the whole message is in the entry above).
+  22:50 ET: "can you push the long term changes for paper aswell?"
+  His 14:18 words, "No, just don't touch the paper trading long term", and the reading of his 22:50
+  words as the answer (a) are set out in the entry above; they apply here in the same way, and so
+  does the 14:25 ET question to him whether the 14:18 words cancelled this change.
+
+  **Readings, said plainly.** At 10:32 ET he named one rule, the two-consecutive-days rule. With his
+  12:00 words ("in paper trading we don't need to write all these rules") it is read as all the rules
+  that stop trading altogether after a loss: the two-losing-days halt, the cumulative drawdown halt
+  and the daily kill switch (he named neither of the last two), and R7, the rule that had refused
+  buys on 9, 11, 12 and 18 Nov (169, 34, 13 and 64 refusals, plan section 2). The plan records that
+  he was told this reading at 12:02 ET. The per-trade limits stay: the -20% stop, the same-day
+  sale, the target, $1,000 a contract, R21's $2,000 envelope, R6, R9, R14, R16, R20, buying power,
+  the capability ladder and the flatten window. His 12:00 question about shadow learning is not
+  settled by this entry, except by the fix below.
+
+  **What changes.** Two switches, both False on paper: `paper_loss_halts_enabled` (the kill switch,
+  the drawdown halt and the two-losing-days halt) and `paper_friction_budget_enabled` (R7), so R7
+  can come back alone. A settings row could not do it: `config_table.BOUNDS` put zero outside the
+  range of all four fractions, so it is code. (1) With the first switch off on a paper profile,
+  `Engine._kill_switch`, `_drawdown_gate` and `_consecutive_loss_gate` take their reading, say it
+  in the log (once, when it crosses), and return "not halted": nothing goes into `result.errors`
+  (so no refusal row), nothing arms, no latch is written (not even `land_pending`), an armed latch
+  file is ignored and obeyed again when the switch is true, `expire_acknowledgement` keeps running,
+  and the kill switch no longer forces the exit ladder defensive. `/api/status`, `/api/drawdown`
+  and `/api/account` serve `paper_halts_off` and `paper_r7_off`; the page shows the numbers with
+  "off on paper" in place of a halt alert (red strip, rows and bar, "would stop" texts, limits chip,
+  friction bar). The boot's "starting HALTED" lines, `--status`, `--clear-halt`, `capital.py`'s
+  "armed by accident" refusal and `scripts/why_no_order.sh` say "off on paper". (2) R7 passes
+  "not enforced on paper" only for a BUY whose `meta.strategy` is `long_term`, that is not
+  tier-blocked, on a paper profile with the second switch off: a new `RuleContext.r7_enforced`
+  (default True) is set False only in `Engine._rule_context`. Shadow-tier candidates, a promoted
+  `opening_drive` or `macd_rsi`, the untagged news path, the Strategy Lab, the replays and the
+  nightly rule loop never set it, so they keep R7 (the Lab keeps grading books against the live
+  desk's prod-style gates). (3) One fail-closed reader per switch (`paper_loss_halts_off`,
+  `paper_r7_off`): off only when the value `is False` and the profile is paper; a missing or
+  misspelt profile reads as not paper.
+
+  **The R7 coupling, found by the review and fixed (commit `ee7ec742`).** With R7 off for
+  `long_term`, its buys skipped R7, but their friction still went into the day's shared tally
+  (`Portfolio.friction_by_day`) that every other strategy's R7 compares against. Two `long_term`
+  round trips could turn a shadow `opening_drive` candidate into an R7 refusal (`risk_allowed`
+  false) that R7 allowed before, and drop it out of every learner that reads `risk_allowed`: the
+  opposite of the point of his 12:00 question about shadow learning stopping. Now
+  `Engine._book_order` tallies the friction of `long_term` orders as it books them (entry, both
+  exit paths and discovered fills; the difference in the book's tally by day) and
+  `Engine._friction_other_strategies_see` leaves it out of `friction_spent_today`, only while R7 is
+  off on paper. With the switch on, or on prod, the
+  old shared budget is unchanged. A restart recovers the tally from the ledger's `long_term_fills`
+  view (`app._seed_r7_exempt_friction`, called in `build`; today's Eastern fills only; a read that
+  fails seeds nothing, which is the old, stricter behaviour). A discovered venue order with no
+  readable tag is not exempt (stricter).
+
+  **`long_term_prediction.risk_allowed` changes meaning at the restart, with no version bump.** From
+  the restart, a real-tier `long_term` candidate that R7 would have refused is recorded as allowed.
+  `tier_promotion` and `param_council_inputs` filter on that column. Nothing bumps a parameter
+  version for these switches and no learner acts on `long_term` tonight (see the entry above), so
+  nothing pools across the break tonight; any later reader of the column must treat 19 Nov 2026 as a
+  break. Shadow rows keep their meaning: no shadow trade becomes "allowed" because R7 is off.
+
+  **Paper only, and enforced.** `PAPER_LOSS_HALTS_PINNED` and `PAPER_FRICTION_BUDGET_PINNED` hold a
+  prod profile, or any real-money venue's credentials, at **true** at every door (the environment,
+  the settings table and the boot's own path), judged with `is not True`, so a `0`, a string or None
+  is replaced by the real boolean; the two readers are a second lock. **What real money keeps, said
+  exactly:** the pins hold the two switches, not the settings. The settings stay as the host sets
+  them: per the plan (6.5; the host's environment was not re-read for this entry),
+  `TBOT_CONSECUTIVE_LOSS_DAYS=30` here makes the two-losing-days halt unable to arm on any profile,
+  so on paper this entry changes nothing for the very rule he named at 10:32; and a zero in
+  `TBOT_DRAWDOWN_HALT_FRACTION` or in the kill-switch fraction would also switch that brake off on
+  prod. Prod ceilings for them need his word (plan decision 8) and are not built. Two boot lines
+  (`tbot.learning.paper_loss_halts_boot`, one call in `app.build`) name the four rules and say "off
+  on paper" or "on" with each switch's value and source.
+
+  **What it costs, said plainly (paper money).** Paper already ran loose brakes (plan 6.5): the kill
+  switch at 0.50 fires at about a third of the day's starting float equity (about $487 on $1,460),
+  and the drawdown halt at 0.80 is cumulative. With all three off, a bad day is bounded only by the
+  account's cash. **R7 is the bigger change in trade count:** it held `long_term` to about one entry
+  a day (a $50 budget against round trips of $40 to $45). Without it, R20's cap of 10 a day becomes
+  reachable for the first time: up to about $450 a day of spread on trades with no measured edge
+  (credence about 5%, an opinion). Each lot's loss is its -20% stop plus overshoot (the 17 Nov stops
+  sold at -29% and -33%). R21 caps open cost at $2,000 at any moment; the plan's worst case, 10
+  entries of $1,000 each losing 33%, is about $3,300 plus spread. Paper no longer rehearses the halts
+  that prod keeps. The halt settings themselves are unchanged, so a switch set back to true restores
+  them, and with the book already past a limit it arms on the first cycle, as designed. A later
+  automatic pause (plan task T5.6) needs its own dated entry and his word.
+
+  **Rollback needs no deploy.** Two rows to **set**, not clear: `paper_loss_halts_enabled` true and
+  `paper_friction_budget_enabled` true (`PAPER_LOSS_HALTS_ROLLBACK`,
+  `PAPER_FRICTION_BUDGET_ROLLBACK`; `standing_rollback_rows` keeps them through a bare `config_sync
+  --apply`), then a restart; dry-run first. Each switch comes back alone. Both keys are new, so
+  nothing is cleared by name at deployment. Merge after the close, then restart.
+
+  **Not claimed: any edge, or that this is safer.** It is paper money and his decision; the paper
+  account's bad-day bound is its cash, and the extra trades R7 used to refuse are trades with no
+  measured edge.
+
+  Files: `src/tbot/config.py`, `src/tbot/engine.py`, `src/tbot/risk/rules.py`,
+  `src/tbot/risk/drawdown.py` and `src/tbot/risk/losing_streak.py` (notes only), `src/tbot/capital.py`,
+  `src/tbot/learning/paper_loss_halts_boot.py` (new), `src/tbot/app.py`, `src/tbot/web/api.py`,
+  `src/tbot/web/static/index.html`, `scripts/why_no_order.sh`, `tests/conftest.py` (every other test
+  runs with both defaults True unless it asks, `real_paper_loss_switches`). Tests:
+  `tests/test_paper_loss_halts_off.py`, `tests/test_why_no_order_and_ten_seconds_scripts.py`, and
+  `tests/test_evening_18_nov_claude_md_entries.py` (this entry's wording). Named after the mistake:
+  `test_a_paper_halt_stopped_paper_trading`, `test_the_prod_profile_lost_its_kill_switch`,
+  `test_a_halt_reading_became_a_refusal_row`, `test_an_armed_latch_file_halted_paper`,
+  `test_r7_refused_a_paper_buy`, `test_a_shadow_tier_long_term_buy_lost_r7`,
+  `test_a_promoted_drive_lost_r7`, `test_prod_lost_r7`,
+  `test_the_reader_read_zero_or_a_string_as_off`, `test_a_missing_profile_read_as_paper`,
+  `test_long_term_friction_used_up_the_shadow_strategies_r7_budget`,
+  `test_a_restart_forgot_the_long_term_friction_already_booked`,
+  `test_the_api_hid_that_the_halts_are_off`, `test_a_rollback_row_did_not_bring_the_stops_back`.
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders
   through on a budget with room for fewer.
@@ -1856,6 +2243,195 @@ request conflicts with one, say so before building.
   Tests: `tests/test_learning_loop_claude_md_entry.py` and
   `tests/test_the_gate_was_said_to_open_once_a_rule_passed_while_no_rule_can_carry_an_apply_key.py`
   (changed to the new text), `tests/test_rule_loop_report.py`.
+
+- **Signal-desk what-if rows under the shared bar (DESK-SHADOW-BAR, 18 Nov 2026), paper account
+  only, record-only.** The operator's words, 18 Nov 2026, Eastern time, copied from the session
+  transcript. 14:18 ET: "and just try making the rules more lenient so that it trades will know
+  which is good and which is bad, right? At least make sure it trades for whatever it can, then
+  every day at the end of the day we'll make sure that we tune it so that so just write all the
+  rules for this shadow trading. It should trade all day, with whatever data, whatever rules it can
+  be, just add it. Doesn't matter if it lose or winning, so after one day we'll see all the rules.
+  Out of it we'll try to tune it, or if it's totally an failed one we can remove it, we can turn it
+  off, right?" And, 14:18 ET: "No, just don't touch the paper trading long term. But in the long
+  term, in the shadow, you can touch it and make changes." The second sentence is why no
+  `long_term*`, exit or engine file is edited here. Read as: make the shadow strategies produce
+  graded trades, and loosen nothing that could place an order (see below).
+
+  **What was wrong.** The signal desk is a SHADOW strategy (`signal_desk_mode` shadow) and at the
+  shared acting bar (`learning_act_threshold`, 0.33) it cannot act. It has two bars in series: one
+  on the reading (the chart cap holds a chart-carried reading at 0.264) and one on the contract
+  score, which is the reading times flow, data quality and the other factors, about half of it. On
+  18 Nov 0 of 164 desk rows (82 views and their 82 mirrors) reached a contract; the best contract
+  score of any view was 0.198 (median 0.122). So the desk produced no shadow trades and nobody
+  could see which of its views would have won. The shared bar is not lowered: it also gates intents
+  with no strategy tag, which are not tier-gated, so a lower value could reach paper.
+
+  **What changes.** A record-only branch in `propose_signal_desk` (`signal_desk.py`): for a view
+  that did not clear the shared bar and whose actable reading is at or over a shadow bar (itself
+  under the shared bar), the desk stages a plain frozen record (`DeskShadowView`) of the contract it
+  would pick at that lower bar, through the same side filter, R6 line, ranking, pricing and cost
+  gate as a real pick (`_best_intent`, with the shadow bar as its one bar, so it reaches both
+  `rank_contracts` and `apply_volatility`). The proposer (`app._make_proposer`) stages the batch
+  (`learning.shadow.stage_desk_shadow`); `Application._record_shadow_loop` writes it after the tick
+  (`record_desk_shadow`) as `shadow_prediction` rows of ten new signals `<tag>_below_bar`
+  (`conviction`, `momentum`, `mean_reversion`, `macd_cross`, `negative_gamma`, each with its
+  `_inverted` mirror), `risk_allowed` false, refusing rule `BELOW_SHADOW_BAR`, `confidence` the
+  contract score (so any bar between the shadow bar and 0.33 can be applied offline). `resolve_due`
+  grades them unchanged. Three new keys: `signal_desk_shadow_bar_enabled` (true on paper),
+  `signal_desk_shadow_act_threshold` (0.08, range 0.05 to 0.33; a bar on the CONTRACT score, not
+  the reading, because a reading of 0.26 is about 0.12 after flow and data quality) and
+  `shadow_signal_desk_max_rows_per_day` (400, one count across the ten names, read from the table;
+  no BOUNDS entry). **The drive's record (H2):** the opening drive's what-if record already existed
+  with a cap of 100 rows a market date (`shadow_confidence_refusal_max_rows_per_day`, an existing
+  key); one settings row sets it to 400 at tonight's restart, so the record runs all day. It is a
+  settings row, not a code change (no BOUNDS entry; read at boot; about 0.3 MB a day); the way back
+  is the same command with 100.
+
+  **What does not change.** `_best_intent` builds an `OrderIntent` in memory to price the what-if
+  pick; the branch reads its quote, limit and ages and DROPS it: it is never returned, never
+  appended to the desk's intent list and never submitted. `propose_signal_desk` still returns
+  exactly the intents and the note it returned (a test runs the same readings with the bar on and
+  off, and one runs the real `_make_proposer`). The shared bar, the chart cap (0.264, still the
+  value `decision_levels` computes; it is NOT loosened: it no longer excludes what-if rows only
+  because no order can exist for them), the cost gate (the multiple of 4, the $12 tier), every risk
+  rule, the tier mechanism, the news path, the opening drive, `macd_rsi` and `long_term` are
+  untouched; `engine.py`, `conviction.py`, `decision.py` and `decision_levels` are not edited, and
+  the bar is read in `app.py` and `learning/shadow.py`, never in `signal_desk.py`, so no strategy
+  fingerprint (`PATH_KEYS`) moves. The what-if names are in `COUNTERFACTUAL_SIGNALS` and in no
+  `STRATEGY_TAGS` list, so they never count as `signal_desk`'s own record, never feed
+  `tier_promotion`, `parameter_tuner`, shadow auto-promotion or earned confidence, and never make
+  `/api/shadow` look fresh. The keys are not in `TUNABLE_KEYS`. The all-trades view (item 17) lists
+  them as what-if rows by the shared `COUNTERFACTUAL_SIGNALS` list, in the `signal_desk` block, with
+  the daily ceiling beside the drive's.
+
+  **Paper only, and enforced.** `SIGNAL_DESK_SHADOW_BAR_PINNED` holds a prod profile, or any
+  real-money venue's credentials, at `signal_desk_shadow_bar_enabled` false whatever a row or a line
+  says (applied in `enforce_profile`, judged with `is not`); `desk_shadow_bar` and
+  `record_desk_shadow` add a second lock (anything not provably the paper profile reads as off); the
+  desk's money gate still stops staging where it stops the desk: it refuses a prod profile, and a
+  run with dry run off and no reading of the venue; it does NOT refuse a remote paper venue. A
+  fault in the new branch (the pricing, or the rotation of the staged views) is caught inside it,
+  its traceback is logged once per cause, and it is staged as a fault record the recorder counts;
+  it never changes the decision of the desk or of any other strategy.
+
+  **Boot line.** `desk_shadow_bar ON/OFF ...` with the value and source of the switch, the bar, the
+  shared bar, "the chart cap is unchanged at 0.264" and "recorded, never ordered"
+  (`tbot.learning.desk_shadow_bar_boot.report_desk_shadow_bar`, called in `app.build` after
+  `report_earnings_blackout`).
+
+  **Rollback.** No deploy: one row to **set**, not clear: `signal_desk_shadow_bar_enabled` false (or
+  `TBOT_SIGNAL_DESK_SHADOW_BAR_ENABLED=false`), then a restart; `standing_rollback_rows` keeps it
+  through a bare `config_sync --apply`. Rows already written stay and are graded. All three keys
+  are new, so nothing needs clearing by name at deployment.
+
+  **Not claimed: any edge.** At the shared bar 0 of 164 desk rows reached a contract; at 0.08 about
+  95 of 164 do on that day's book. That is a replay that does not model the volatility factor
+  (0.70 to 1.10), `reprice`, the event-kink filter or the risk rules: the brief's own range at a
+  bar of 0.10 is about 11 to 90 rows, depending on that factor
+  (`docs/audit/research/desk-shadow-bar-2026-11-18.md`). At 0.08 the desk is one stream with about
+  5 independent one-hour windows a day, so thirty independent trades take about six sessions at
+  best, and under 30 every result is "insufficient". **Coverage gap:** a view that clears the shadow
+  bar on its reading but whose best contract scores under it (or that has no contract in the
+  cost-gated book: 59 of 164 view-sides on 18 Nov) gets no row, so a missing row is not a measured
+  loss. Two views on one contract in one cycle keep one row (the first, in the clock-rotated
+  order). A what-if win or loss is a check of a hypothesis, not a measurement of the desk, and it
+  does not say the desk would win at 0.33. `mean_reversion` measured below chance earlier. A
+  hypothesis acted on by the operator's decision. The daily ceiling of 400 may bind before the close
+  if many views sit between the bars; the day's row count is a lower bound, and hitting it is
+  logged once a market date. The recorder's counters are in process (on the Application; the
+  dashboard has no field for them) and nothing serves them; the rows are the durable record.
+
+  Files: `src/tbot/shadow_learning/compute/signal_desk.py`, `src/tbot/learning/shadow.py`,
+  `src/tbot/learning/desk_shadow_bar_boot.py` (new), `src/tbot/storage/shadow.py`,
+  `src/tbot/storage/config_table.py`, `src/tbot/config.py`, `src/tbot/app.py`,
+  `src/tbot/web/api.py`, `src/tbot/web/trades_view.py`. Tests: `tests/test_desk_shadow_bar.py`,
+  `tests/test_desk_what_if_rows_are_counterfactual.py`, `tests/test_desk_shadow_bar_config.py`,
+  `tests/test_desk_shadow_bar_cannot_reach_the_live_desk.py`,
+  `tests/test_the_boot_never_reported_the_desk_shadow_bar.py`,
+  `tests/test_desk_what_if_rows_in_the_all_trades_view.py`, and
+  `tests/test_evening_18_nov_claude_md_entries.py` (this entry's wording).
+- **Correction to the 14:19 ET shadow settings of 18 Nov 2026 (one line).** At 14:19 ET
+  `signal_desk_macd_cross_floor` was set to 0.0 as a "lenient" value (his 14:18 words above). The
+  code ADDS the floor to a cross's strength (`strength = min(0.75, floor + min(1.0, hist) * 0.55)`,
+  `lab_signals.py`), so 0.0 is the STRICTEST value of its range, not the lenient one: the crosses'
+  strengths fell from between 0.20 and 0.26 to 0.01 after 14:19. Found by item 18's direction check, and set
+  back to its default, 0.20, at tonight's restart (`config_sync --set`, dry-run first). Shadow only;
+  the other eight 14:19 rows stand.
+- **Daily shadow tuning with no sample floor (SHADOW-DAILY-TUNING, 18 Nov 2026), shadow only. A
+  stated exception to the floor in the first bullet of this section.** The operator's words, copied
+  from the session transcript. 18 Nov 2026, 20:56 ET: "i have asked you to remove 30 trade limit
+  right it have to do it daily with what it got". 16 Nov 2026, 20:09 ET: "The main purpose of shadow
+  trading is it has to look at the market and just buys. I mean virtually, doesn't do it really,
+  whereas long-term trade, it does really with the paper money. So your main purpose is to enhance
+  look at the past trades, look at the strategy and how can we enhance it. No, you don't look at
+  the 30 trades. It is not even trading. How do I get 30 trades? invoke multiple agents and try
+  fixing or figuring out." 9 Nov 2026, 00:43 ET: "Don't wait on 20-30 trades for now. Let's put
+  that floor, but still you can do it." (The same message is quoted in SHADOW-AUTO-PROMOTE; the
+  second sentence is how a floor of 5, and not none, was chosen on 9 Nov, by his answer "Low floor,
+  e.g. 5 trades".) 18 Nov 2026, 14:18 ET: "Doesn't matter if it lose or winning, so after one day
+  we'll see all the rules. Out of it we'll try to tune it, or if it's totally an failed one we can
+  remove it, we can turn it off, right?"
+
+  **The conflict, stated.** The first bullet of this section says "Nothing adapts below its sample
+  floor. Thirty observations minimum, and a statistic below it is reported as insufficient, never as
+  a finding." TRADE-LEARNING-LOOP sets 20 to propose a nudge, and SHADOW-AUTO-PROMOTE sets 5 for its
+  own automatic writes. His words ask for a daily step from what a shadow strategy has, with no
+  floor. This entry grants that for ONE mechanism: the end-of-day review's tuning line for a shadow
+  strategy's own settings. Every other floor stands: SHADOW-AUTO-PROMOTE's 5 for its own writes, the
+  20 to propose, the 30 to promote or to call any result a finding, and every paper change.
+
+  **Why.** A floor of 30 on a strategy that does not trade means it never tunes. MACD/RSI traded once
+  in 20 sessions and the signal desk reached no contract on 18 Nov (plan section 3); at one trade
+  in 20 sessions, thirty trades is 600 sessions.
+
+  **What it is.** Each evening after the close, the end-of-day review (item 18: `scripts/eod_review.py`
+  and `src/tbot/research/eod_review.py`; on branch `ll/i18`, not bot-loaded, at `5d3810c3` when this
+  entry was written and joined only when its verifier passes; the first review was done by hand on
+  18 Nov, `docs/research/eod/2026-11-18-by-hand.md`) gives every shadow strategy (`opening_drive`,
+  `macd_rsi`, `signal_desk`) ONE line from that day's independent trades, whatever their number:
+  **loosen** one step of one key; **tighten** one step; **keep**; or **off** (the strategy's own
+  `<strategy>_enabled` row set to false, never a deletion; the default is after it lost on each of
+  its last 3 traded sessions, a default he can change). A strategy that runs in act mode is paper:
+  its line says "needs your word" and names no setting and no value. One step is 2% of the key's
+  BOUNDS range (the tuner's own dead zone). Each line carries its sample and a noise label: none
+  yet, "noisy" under 10 independent trades, "still noisy" under 30, "less noisy" from 30. No count
+  blocks a line. The value is code arithmetic on the key's grid and no model writes it (section 3);
+  which way a key loosens is read from the code that uses it (`LOOSER_SIGN`, pinned by a test, after
+  the 14:19 mistake above). Only keys on the shadow allow-list can be named: the shadow strategies'
+  own tunable keys, the shadow-only extras and each `<strategy>_enabled` row. Never a `long_term_*`
+  key, a risk rule, `learning_act_threshold`, `chart_cap`, a `lab_gates.NEVER_LOOSENED` key, or a
+  prod-pinned or prod-ceiling key (a test fails if the two lists meet). **The review sets nothing:**
+  it opens the ledger read-only and writes one report file; the builder sets the shadow rows after
+  the close with `config_sync --set` and reports them, on his words above, read as standing
+  permission for shadow rows (a reading). Each change is judged only on trades after its version
+  bump, and the next report lists earlier changes with what followed. A day with under half of its
+  minutes usable gives facts and no line; degraded minutes stay out of every count (the rule in
+  this section that degraded periods are excluded).
+
+  **Paper is unchanged.** Every paper change needs his word, one setting at a time. At 22:53 ET he
+  asked: "what all rules we are adding for shadow that does for paper as well right?" and at 22:55
+  ET: "can you add to paper aswell. same rules. what all you think they will work just add those.
+  if something is trail skip and just have it in shadow". Each shadow rule was judged a trial
+  ("trail" is read as "trial") and the bot told him at 22:55 ET that none goes to paper tonight; a
+  rule reaches paper only on his yes. This entry changes nothing on paper.
+
+  **Not claimed: any finding.** One day of 5 trades can point either way. On this file's own
+  figures (TRADE-LEARNING-LOOP), the win rate of a coin-flip strategy spans about 31 points at 10
+  trades and about 22 at 20; at 5 it is wider. A step taken on it is a decision, a hypothesis, not a
+  finding, and steps on daily noise can drift: that is why each change is judged after its bump.
+  The ledger lists MACD/RSI thresholds as a dead family (no edge found), so tuning them may only
+  chase noise. Nothing here is a promotion to paper. **Not locked to paper in code, said plainly:**
+  the review is a script outside the bot with no switch of its own. What keeps it off real money is
+  that it writes nothing itself, that the rows are set by hand on a paper host, and that its deny
+  list names every prod-pinned and prod-ceiling key. No profile check refuses a settings row it
+  names; that is not built.
+
+  **Rollback needs no deploy.** Stop running the review, or ignore its lines. A change it led to is
+  undone by one `config_sync --set` back to the value the line named as the old one, then a restart.
+  Files: `src/tbot/research/eod_review.py`, `scripts/eod_review.py`. Tests (on `ll/i18`):
+  `tests/test_eod_review_hypotheses.py`, `tests/test_eod_review_directions.py`,
+  `tests/test_eod_review_cannot_reach_the_live_desk.py`, `tests/test_eod_review_script.py`, and
+  `tests/test_evening_18_nov_claude_md_entries.py` (this entry's wording).
 
 ## 6. Failure and resilience
 
