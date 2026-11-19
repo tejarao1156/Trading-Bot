@@ -7159,6 +7159,9 @@ def _all_trades_payload(state: DashboardState, view: CycleView, now: dt.datetime
         lambda: _ro_read(state, lambda ro: trades_view.read_facts(ro, day_list)))
     if not ok:
         return {"available": False, "days": [], "note": facts}
+    if not facts.complete:
+        # A source that failed is read again on the next request, not held for the cycle.
+        state._ledger_cache.pop(f"all_trades:{days}", None)
     out = trades_view.build(None, trips if trips_ok else None, now=now, days=days,
                             stale_cycles=EXIT_ARMS_STALE_CYCLES, config=state.config,
                             facts=facts)

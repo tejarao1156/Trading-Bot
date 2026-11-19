@@ -377,6 +377,7 @@ def all_trades_payload() -> dict:
                      "rows_read": 0, "cadence_s": None, "cadence_note": "cadence not measured",
                      "stale": None}],
         "lab_note": "Strategy Lab trades are not listed here.",
+        "shadow_totals_note": "These totals differ from the Shadow stats table above.",
         "paper_note": "Paper rows are closed Webull round trips, after fees.",
         "cycle": {"at": now_et(seconds=5), "age_s": 5.0, "cycle_seconds": 60.0, "stale": False},
     }

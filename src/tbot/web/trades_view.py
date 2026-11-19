@@ -137,6 +137,8 @@ DESK_RESULT_NOTE = ("Desk readings are readings, not trades: a count line, never
                     "intent' is the readings that carried an order intent.")
 LAB_NOTE = ("Strategy Lab trades are not listed here; they are on the Strategy Lab section of "
             "the Shadow / Learning tab.")
+SHADOW_TOTALS_NOTE = ("These totals differ from the Shadow stats table above: a strategy's own pick "
+                      "that a risk rule refused is listed here as a what-if, not as a shadow trade.")
 REFUSALS_NOTE = "Market-wide: the refusal table records no strategy, so these are not split by one."
 
 
@@ -179,6 +181,14 @@ class Facts:
     refusals: _Read = field(default_factory=lambda: _Read(False))
     windows: _Read = field(default_factory=lambda: _Read(False))
     newest: dict[tuple[str, str], _Read] = field(default_factory=dict)
+
+    @property
+    def complete(self) -> bool:
+        """Every source answered. A read with a failed source is not held for the cycle: the route
+        reads again on the next request, so a transient failure does not stay (item 17 review, S3)."""
+        reads = (self.shadow, self.long_term, self.bars, self.desk, self.refusals, self.windows,
+                 *self.newest.values())
+        return bool(self.newest) and all(r.ok for r in reads)
 
 
 def session_days(now: dt.datetime, count: int) -> list[dt.date]:
@@ -462,9 +472,17 @@ def _prediction_block(items: list[_Item], *, excluded: int, source: _Read) -> di
             "rows_omitted": len(groups) - len(shown)}
 
 
-def _trip_strategy(trip: Any) -> str:
-    """The strategy a round trip's opening order named, or ``(unlabelled)``. Never dropped."""
+def _trip_signal(trip: Any) -> str:
+    """The raw tag a round trip's opening order carried, or ``(unlabelled)``. Never dropped."""
     return str((trip.why_bought or {}).get("strategy") or UNLABELLED)
+
+
+def _trip_strategy(trip: Any) -> str:
+    """The strategy GROUP of a round trip: a signal_desk fill is tagged "mean_reversion" and lands
+    in the signal_desk block beside its shadow rows, which are grouped the same way (item 17
+    review, S2). A tag no group claims keeps its own name."""
+    signal = _trip_signal(trip)
+    return strategy_group_of(signal) or signal
 
 
 def _paper_block(trips: Sequence[Any] | None, strategy: str, day: dt.date) -> dict[str, Any]:
@@ -491,7 +509,7 @@ def _paper_block(trips: Sequence[Any] | None, strategy: str, day: dt.date) -> di
     rows = []
     for t in real[:ROW_CAP]:
         rows.append({
-            "kind": "paper", "strategy": strategy, "signal": strategy,
+            "kind": "paper", "strategy": strategy, "signal": _trip_signal(t),
             "source_table": "fill", "source_id": t.exit_order_id,
             "at": _et(t.closed_at), "opened_at": _et(t.opened_at),
             "contract": t.occ_symbol, **_contract(t.occ_symbol), "dte": None,
@@ -818,7 +836,7 @@ def assemble(facts: Facts, trips: Sequence[Any] | None, *, now: dt.datetime,
                         for w in windows if lo is not None and w.end >= lo and w.start < hi],
         },
         "sources": _sources(facts, prepared, trips, now, stale_cycles, config),
-        "lab_note": LAB_NOTE,
+        "lab_note": LAB_NOTE, "shadow_totals_note": SHADOW_TOTALS_NOTE,
         "paper_note": ("Paper rows are closed Webull round trips, after fees, and are never "
                        "excluded as degraded. Open lots are on the Current trades panel."),
     }
