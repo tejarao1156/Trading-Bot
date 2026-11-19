@@ -35,6 +35,8 @@ __all__ = [
     "CONFIDENCE_REFUSAL_SIGNAL",
     "COUNTERFACTUAL_SIGNALS",
     "DEGRADED_JOIN_S",
+    "DESK_BELOW_BAR_RULE",
+    "DESK_BELOW_BAR_SIGNALS",
     "DESK_BLOCKED_MARKERS",
     "DETECTS",
     "HOST_GAP_DETECTS",
@@ -61,6 +63,7 @@ __all__ = [
     "count_arm_rows",
     "count_signal_rows",
     "degraded_windows",
+    "desk_below_bar_signal",
     "graded_by_signal",
     "has_prediction",
     "load_arm_sessions",
@@ -176,10 +179,43 @@ taken, on the cycle it first fired in a session, with the cost gate, the spread 
 rich-expiry skip lifted. One row per arm per session per direction. Never ``opening_drive``;
 every reader that must not see them excludes them by these names."""
 
-COUNTERFACTUAL_SIGNALS = (RICH_LIFTED_SIGNAL, *ARM_SIGNALS, CONFIDENCE_REFUSAL_SIGNAL)
+DESK_BELOW_BAR_SIGNALS = (
+    "conviction_below_bar", "conviction_inverted_below_bar",
+    "momentum_below_bar", "momentum_inverted_below_bar",
+    "mean_reversion_below_bar", "mean_reversion_inverted_below_bar",
+    "macd_cross_below_bar", "macd_cross_inverted_below_bar",
+    "negative_gamma_below_bar", "negative_gamma_inverted_below_bar",
+)
+"""The ``signal`` of a signal-desk WHAT-IF row (DESK-SHADOW-BAR, 18 Nov 2026): the contract the
+desk would have picked for a view whose actable reading is at or over the shadow bar and under
+the shared acting bar. One name per desk tag and per mirror, ``f"{tag}_below_bar"``.
+
+Literal here, never built from ``tbot.shadow_learning.compute.signal_desk.LIVE_SIGNALS``: the
+desk imports ``tier_promotion``, which imports the engine, so a storage import of the desk is a
+cycle waiting to happen. ``tests/test_desk_what_if_rows_are_counterfactual.py`` pins the ten
+names to the desk's own roster, so a signal added to the desk fails the build until it is added
+here. Never a name in any ``tier_promotion.STRATEGY_TAGS`` list: a what-if graded at a bar of
+0.08 must not count toward a desk that trades only at 0.33."""
+
+DESK_BELOW_BAR_RULE = "BELOW_SHADOW_BAR"
+"""The ``refusing_rule`` of a :data:`DESK_BELOW_BAR_SIGNALS` row. Not a risk rule's code --
+nothing in ``tbot.risk`` can emit it -- so a row carrying it can never be mistaken for a
+candidate a risk rule refused; it was never offered to a risk rule, because the desk's own
+shared bar stopped it one stage earlier."""
+
+COUNTERFACTUAL_SIGNALS = (RICH_LIFTED_SIGNAL, *ARM_SIGNALS, CONFIDENCE_REFUSAL_SIGNAL,
+                          *DESK_BELOW_BAR_SIGNALS)
 """Every signal that is a counterfactual: written, graded and read apart from the bot's own
 record. A reader of ``shadow_prediction`` that computes a statement about what the bot proposed
 excludes exactly these."""
+
+
+def desk_below_bar_signal(tag: str) -> str | None:
+    """The what-if signal name for one desk tag (``macd_cross`` -> ``macd_cross_below_bar``), or
+    ``None`` for a tag that is not one of the desk's ten. Never builds a name that is not in
+    :data:`DESK_BELOW_BAR_SIGNALS`."""
+    name = f"{tag}_below_bar"
+    return name if name in DESK_BELOW_BAR_SIGNALS else None
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,0 +1,459 @@
+"""DESK-SHADOW-BAR (item 19, 18 Nov 2026): the signal desk's what-if rows under the shared bar.
+
+The desk is a SHADOW strategy. At the shared acting bar (0.33) it can never act: on 18 Nov 0 of
+164 desk rows reached a contract, because the reading is cut by the chart cap and then the
+contract score is the reading times flow, data quality and the other factors (about half of it).
+So the desk produced no shadow trades and the operator could not see which of its views would
+have won. This builds a RECORD-ONLY branch: for a view whose actable reading is at or over a
+lower shadow bar and under the shared bar, the desk stages a plain record of the contract it would
+pick at that lower bar, and a recorder writes it as a ``shadow_prediction`` row of a counterfactual
+signal (``<tag>_below_bar``). No order intent is built, nothing is appended to what the desk
+returns, and no decision of any strategy moves.
+
+Each test is named after the mistake it prevents. The fixtures are ``test_signal_desk``'s: a hot
+chart (RSI 82) gives six views (conviction, momentum and mean_reversion, each with its mirror) at a
+reading of 0.78 and a contract score of 0.715, so a shared bar of 0.90 is not cleared and a shadow
+bar of 0.70 is.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import math
+
+import pytest
+from test_conviction import _regime
+from test_signal_desk import NOW, _rows, chain  # noqa: F401  (fixture)
+
+import tbot.shadow_learning.compute.signal_desk as desk_module
+from tbot.compute.marketview import build_view
+from tbot.compute.regime import Extension, Momentum
+from tbot.config import load_config
+from tbot.learning import shadow as shadow_loop
+from tbot.market_calendar import ET
+from tbot.ops.health import Level
+from tbot.risk.order import OrderIntent
+from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS, propose_signal_desk
+from tbot.storage import shadow as shadow_db
+from tbot.storage.db import connect, migrate
+
+SHARED_BAR = 0.90       # above the 0.78 readings: nothing clears, so nothing is a real intent
+SHADOW_BAR = 0.70       # under the 0.715 contract score and the 0.78 reading
+AT = dt.datetime(2026, 11, 18, 10, 30, tzinfo=ET)
+
+
+@pytest.fixture()
+def hot_view(chain):  # noqa: F811
+    """RSI 82, rising and overbought: conviction, momentum and mean_reversion (and each mirror)
+    all read, at 0.78, and score 0.715 on the two-contract chain."""
+    return build_view(chain, [], now=NOW, chart=_regime(Momentum.RISING, Extension.OVERBOUGHT,
+                                                          rsi=82))
+
+
+@pytest.fixture()
+def cfg():
+    return load_config({}) | {"learning_act_threshold": 0.20}
+
+
+def _propose(view, cfg, *, act_threshold=SHARED_BAR, shadow_bar=SHADOW_BAR, shadow_out=None,
+             chart_cap=1.0, level=Level.L4_FULL, venue_is_remote=None):
+    return propose_signal_desk(
+        view=view, rows=_rows(view, cfg), snapshot=view.snapshot, config=cfg, cap=250.0,
+        act_threshold=act_threshold, chart_cap=chart_cap, level=level,
+        venue_is_remote=venue_is_remote, shadow_bar=shadow_bar, shadow_out=shadow_out)
+
+
+def _paper(**over):
+    return load_config(env={}) | over
+
+
+def _ledger(tmp_path):
+    conn = connect(tmp_path / "tbot.sqlite3")
+    migrate(conn)
+    return conn
+
+
+def _batch(views, *, at=AT, config=None):
+    return shadow_loop.stage_desk_shadow(
+        views, cycle_at=at, act_threshold=SHARED_BAR, shadow_bar=SHADOW_BAR, spot=356.55,
+        spot_source="test")
+
+
+def _views(hot_view, cfg, **kw):
+    out: list = []
+    _propose(hot_view, cfg, shadow_out=out, **kw)
+    return out
+
+
+# ---------------------------------------------------------------- the row is written
+def test_a_desk_view_below_the_shadow_bar_wrote_a_what_if_row(hot_view, cfg, tmp_path):
+    """The whole point: a view under the shared bar and over the shadow bar became a
+    ``shadow_prediction`` row of its own counterfactual signal, through the real recorder."""
+    views = _views(hot_view, cfg)
+    assert {v.tag for v in views} == {
+        "conviction", "conviction_inverted", "momentum", "momentum_inverted",
+        "mean_reversion", "mean_reversion_inverted"}
+    batch = _batch(views)
+    assert batch is not None
+    conn = _ledger(tmp_path)
+    written = shadow_loop.record_desk_shadow(conn, batch, config=_paper())
+    # Two contracts exist (one call, one put): the first signal to claim a contract in a cycle
+    # keeps it, the other four collide on `(cycle_at, occ_symbol)`.
+    assert written == 2
+    rows = shadow_db.load_shadow_predictions(conn)
+    assert len(rows) == 2
+    assert {r.signal for r in rows} <= set(shadow_db.DESK_BELOW_BAR_SIGNALS)
+    for r in rows:
+        assert r.signal.endswith("_below_bar")
+        assert r.risk_allowed is False
+        assert r.refusing_rule == shadow_db.DESK_BELOW_BAR_RULE
+        assert r.entry_price is not None and r.entry_price > 0.0
+        assert r.confidence == pytest.approx(0.715, abs=0.01), (
+            "the row carries the contract score, so any bar between the shadow and the shared "
+            "bar can be applied offline")
+        assert r.resolved is False
+
+
+def test_a_desk_view_at_the_shared_bar_is_not_a_what_if(hot_view, cfg):
+    """A view that cleared the shared bar is a real intent, never also a what-if row."""
+    out: list = []
+    intents, _note = _propose(hot_view, cfg, act_threshold=0.20, shadow_out=out)
+    assert intents, "the fixture must have real intents at a shared bar of 0.20"
+    assert out == []
+
+
+# ------------------------------------------------------- no order, no change in decision
+def test_the_desk_shadow_bar_built_an_order_intent(hot_view, cfg):
+    """Design A: the what-if is a plain record. With the shadow bar on, the desk's return value
+    holds NO intent, and nothing staged is an ``OrderIntent`` or carries a leg."""
+    out: list = []
+    intents, _note = _propose(hot_view, cfg, shadow_out=out)
+    assert intents == [], "a view under the shared bar became an order intent"
+    assert out, "the fixture staged nothing, so this proved nothing"
+    for view in out:
+        assert not isinstance(view, OrderIntent)
+        assert not hasattr(view, "legs") and not hasattr(view, "quantity")
+
+
+def test_the_shadow_bar_changed_the_set_of_real_intents(hot_view, cfg):
+    """The bar can only ADD what-if records. Same readings with the bar on and off give the
+    identical real intents and the identical note, at a shared bar where some clear and some
+    do not."""
+    off_intents, off_note = _propose(hot_view, cfg, act_threshold=0.75, shadow_bar=None)
+    out: list = []
+    on_intents, on_note = _propose(hot_view, cfg, act_threshold=0.75, shadow_bar=0.70,
+                                   shadow_out=out)
+    key = lambda i: (i.meta["strategy"], i.limit_price, i.quantity,   # noqa: E731
+                     i.legs[0].quote.occ_symbol)
+    assert [key(i) for i in on_intents] == [key(i) for i in off_intents]
+    assert on_note == off_note
+
+
+def test_the_desk_note_changed_and_the_page_parser_broke(hot_view, cfg):
+    """`/api/signals` parses the desk line (`_DESK_DIRECTION`). The what-if branch must add no
+    text to it: the note is byte for byte the same with the shadow bar on or off."""
+    _intents, off_note = _propose(hot_view, cfg, shadow_bar=None)
+    out: list = []
+    _intents, on_note = _propose(hot_view, cfg, shadow_out=out)
+    assert out and on_note == off_note
+
+
+def test_a_shadow_bar_above_the_shared_bar_staged_a_row(hot_view, cfg):
+    """A bar at or above the shared bar stages nothing: the branch is only ever BELOW it."""
+    for bar in (SHARED_BAR, SHARED_BAR + 0.05, 1.0):
+        out: list = []
+        _propose(hot_view, cfg, shadow_bar=bar, shadow_out=out)
+        assert out == [], bar
+
+
+def test_the_two_comparisons_used_two_bars(hot_view, cfg):
+    """The shadow bar must reach BOTH comparisons: the reading (0.78) and the contract score
+    (`rank_contracts`, 0.715). A bar of 0.75 is under the reading and over the score: the view
+    passes the first and the contract is not actionable, so nothing is staged; 0.71 stages."""
+    over_score: list = []
+    _propose(hot_view, cfg, shadow_bar=0.75, shadow_out=over_score)
+    assert over_score == [], "the shadow bar reached the reading but not the contract score"
+    under_score: list = []
+    _propose(hot_view, cfg, shadow_bar=0.71, shadow_out=under_score)
+    assert len(under_score) == 6
+
+
+def test_a_what_if_was_staged_for_a_view_under_the_shadow_bar(hot_view, cfg):
+    """And a reading under the shadow bar itself stages nothing (0.78 < 0.79)."""
+    out: list = []
+    _propose(hot_view, cfg, shadow_bar=0.79, shadow_out=out)
+    assert out == []
+
+
+def test_the_shadow_branch_ran_on_a_money_gated_desk(hot_view, cfg):
+    """The desk's money gate stops the what-if branch too: a prod profile, or a live run with no
+    reading of the venue, stages nothing (and returns nothing real)."""
+    for gated in (cfg | {"profile": "prod"}, cfg | {"dry_run": False}):
+        out: list = []
+        intents, _note = _propose(hot_view, gated, shadow_out=out, venue_is_remote=None)
+        assert intents == [] and out == [], gated["profile"]
+    out = []
+    _propose(hot_view, cfg, shadow_out=out)
+    assert out, "the control: the same desk on paper stages what-if views"
+
+
+def test_the_shadow_bar_loosened_the_chart_cap(hot_view, cfg, monkeypatch):
+    """The chart cap is untouched. Every `rank_contracts` call the desk makes gets the cap the
+    proposer was given, the shadow bar is passed only as the bar, and the cap still binds what the
+    what-if sees: a chart-carried reading is held to 0.264, so its actable value and its contract
+    score stay at or under the cap. (A bar under the cap, 0.20, is what lets these rows exist; the
+    cap is not the barrier any more only because no order can follow.)"""
+    seen: list[tuple[float, float]] = []
+    real = desk_module.rank_contracts
+
+    def spy(*args, **kwargs):
+        seen.append((kwargs["chart_cap"], kwargs["act_threshold"]))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(desk_module, "rank_contracts", spy)
+    out: list = []
+    _propose(hot_view, cfg, chart_cap=0.264, shadow_bar=0.20, shadow_out=out)
+    assert out, "the what-if branch staged nothing, so this proved nothing"
+    assert seen and {cap for cap, _bar in seen} == {0.264}
+    assert {bar for _cap, bar in seen} == {0.20}
+    for view in out:
+        assert view.actable <= 0.264 + 1e-9, "the chart cap did not bind the what-if reading"
+        assert view.score <= 0.264 + 1e-9, "the chart cap did not bind the what-if score"
+    # a bar over the cap stages nothing for a chart-carried reading: the cap is not bypassed
+    over: list = []
+    _propose(hot_view, cfg, chart_cap=0.264, shadow_bar=0.30, shadow_out=over)
+    assert over == []
+
+
+# ------------------------------------------------- a fault never costs the cycle
+def test_a_fault_in_the_desk_what_if_recorder_stopped_the_cycle(hot_view, cfg, monkeypatch):
+    """The what-if branch runs inside the proposer's hot path every cycle. A raise there must be
+    logged and recorded, never propagated: the desk's real intents, its note and the other signals
+    are unchanged. Here the "up" views sit under the shared bar (so they are what-ifs) and every
+    what-if pricing call raises, while the "down" views clear the bar and are real intents."""
+    monkeypatch.setattr(desk_module, "_actable",
+                        lambda reading, chart_cap: 0.65 if reading.direction == "up" else 0.78)
+    real = desk_module._best_intent
+
+    def boom(reading, **kwargs):
+        if kwargs["act_threshold"] == 0.60:
+            raise RuntimeError("the what-if pricing failed")
+        return real(reading, **kwargs)
+
+    monkeypatch.setattr(desk_module, "_best_intent", boom)
+    base_intents, base_note = _propose(hot_view, cfg, act_threshold=0.70, shadow_bar=None)
+    assert base_intents, "the fixture must have real intents (the down views) for this to prove anything"
+    out: list = []
+    intents, note = _propose(hot_view, cfg, act_threshold=0.70, shadow_bar=0.60, shadow_out=out)
+    key = lambda i: (i.meta["strategy"], i.limit_price, i.legs[0].quote.occ_symbol)   # noqa: E731
+    assert [key(i) for i in intents] == [key(i) for i in base_intents]
+    assert note == base_note
+    faults = [o for o in out if hasattr(o, "cause")]
+    assert len(faults) == 3, "one fault record per up view"
+    assert all("RuntimeError" in f.cause for f in faults)
+
+
+def test_a_fault_staging_the_what_if_batch_raised(hot_view, cfg):
+    """`stage_desk_shadow` is called from the proposer: garbage in, never an exception."""
+    assert shadow_loop.stage_desk_shadow(
+        [object(), None, 3], cycle_at=AT, act_threshold=SHARED_BAR, shadow_bar=SHADOW_BAR,
+        spot=None, spot_source=None) is None
+
+
+def test_a_fault_in_the_recorder_raised_into_the_shadow_loop(hot_view, cfg, tmp_path):
+    """`record_desk_shadow` never raises, whatever the connection or the batch is. A closed
+    connection counts a failure and writes nothing."""
+    batch = _batch(_views(hot_view, cfg))
+    conn = _ledger(tmp_path)
+    conn.close()
+    stats = shadow_loop.DeskShadowStats()
+    assert shadow_loop.record_desk_shadow(conn, batch, config=_paper(), stats=stats) == 0
+    assert stats.failures >= 1 and stats.last_failure
+
+
+def test_a_staged_fault_reached_no_row_and_counted_as_a_failure(hot_view, cfg, tmp_path):
+    """A fault the desk recorded travels in the batch and is counted by the recorder."""
+    fault = desk_module.DeskShadowFault(tag="momentum", cause="RuntimeError: x")
+    batch = _batch([fault])
+    assert batch is not None and batch.rows == () and batch.faults
+    conn = _ledger(tmp_path)
+    stats = shadow_loop.DeskShadowStats()
+    assert shadow_loop.record_desk_shadow(conn, batch, config=_paper(), stats=stats) == 0
+    assert stats.failures == 1 and "RuntimeError" in (stats.last_failure or "")
+    assert shadow_db.load_shadow_predictions(conn) == []
+
+
+# --------------------------------------------------- the daily ceiling, read from the table
+def _ten_batches(hot_view, cfg, n):
+    views = _views(hot_view, cfg)
+    return [_batch(views, at=AT + dt.timedelta(minutes=i)) for i in range(n)]
+
+
+def test_the_desk_what_if_rows_ran_past_their_daily_cap(hot_view, cfg, tmp_path):
+    """Two rows a cycle, ceiling 5: the sixth row is declined, counted over the ceiling, and a
+    restart (a new stats object on the same table) does not reset the count."""
+    conn = _ledger(tmp_path)
+    config = _paper(shadow_signal_desk_max_rows_per_day=5)
+    stats = shadow_loop.DeskShadowStats()
+    for batch in _ten_batches(hot_view, cfg, 4):
+        shadow_loop.record_desk_shadow(conn, batch, config=config, stats=stats)
+    rows = shadow_db.load_shadow_predictions(conn)
+    assert len(rows) == 5
+    assert stats.rows_over_ceiling >= 3
+    # A restart: nothing in process remembers the count, the table does.
+    fresh = shadow_loop.DeskShadowStats()
+    later = _batch(_views(hot_view, cfg), at=AT + dt.timedelta(minutes=30))
+    assert shadow_loop.record_desk_shadow(conn, later, config=config, stats=fresh) == 0
+    assert len(shadow_db.load_shadow_predictions(conn)) == 5
+
+
+def test_an_unreadable_row_count_wrote_a_row(hot_view, cfg, tmp_path, monkeypatch):
+    """None is not zero: a count that cannot be read writes nothing (a ceiling that read an
+    unreadable table as an empty day would be no ceiling)."""
+    conn = _ledger(tmp_path)
+    monkeypatch.setattr(shadow_db, "count_signal_rows", lambda *a, **k: None)
+    stats = shadow_loop.DeskShadowStats()
+    batch = _batch(_views(hot_view, cfg))
+    assert shadow_loop.record_desk_shadow(conn, batch, config=_paper(), stats=stats) == 0
+    assert shadow_db.load_shadow_predictions(conn) == []
+    assert stats.failures >= 1
+
+
+@pytest.mark.parametrize("ceiling", [0, -3, None, "many"])
+def test_a_bad_ceiling_wrote_rows(hot_view, cfg, tmp_path, ceiling):
+    """A zero, negative or unreadable ceiling writes nothing: never a looser reading."""
+    conn = _ledger(tmp_path)
+    config = _paper(shadow_signal_desk_max_rows_per_day=ceiling)
+    shadow_loop.record_desk_shadow(conn, _batch(_views(hot_view, cfg)), config=config)
+    assert shadow_db.load_shadow_predictions(conn) == []
+
+
+def test_the_what_if_switch_off_wrote_a_row(hot_view, cfg, tmp_path):
+    conn = _ledger(tmp_path)
+    config = _paper(signal_desk_shadow_bar_enabled=False)
+    assert shadow_loop.record_desk_shadow(
+        conn, _batch(_views(hot_view, cfg)), config=config) == 0
+    assert shadow_db.load_shadow_predictions(conn) == []
+
+
+# ---------------------------------------------------------------- idempotency and honesty
+def test_a_below_bar_row_was_written_twice(hot_view, cfg, tmp_path):
+    """Idempotent on `(cycle_at, occ_symbol, signal)`: a replayed cycle updates, never
+    duplicates, and an update is not counted against the day's ceiling."""
+    conn = _ledger(tmp_path)
+    batch = _batch(_views(hot_view, cfg))
+    config = _paper(shadow_signal_desk_max_rows_per_day=2)
+    shadow_loop.record_desk_shadow(conn, batch, config=config)
+    shadow_loop.record_desk_shadow(conn, batch, config=config)
+    assert len(shadow_db.load_shadow_predictions(conn)) == 2
+
+
+def test_a_desk_view_with_no_priced_contract_became_a_row(hot_view, cfg):
+    """A view whose contract has no usable price is skipped: never a row with an invented one."""
+    views = _views(hot_view, cfg)
+    import dataclasses
+
+    for bad in (None, 0.0, -1.0, float("nan"), float("inf")):
+        broken = [dataclasses.replace(v, limit_price=bad) for v in views]
+        assert _batch(broken) is None, bad
+
+
+def test_a_naive_cycle_stamp_was_recorded(hot_view, cfg, tmp_path):
+    """A naive datetime is an error, not a default-to-UTC: nothing is written."""
+    conn = _ledger(tmp_path)
+    stats = shadow_loop.DeskShadowStats()
+    batch = _batch(_views(hot_view, cfg), at=dt.datetime(2026, 11, 18, 10, 30))
+    shadow_loop.record_desk_shadow(conn, batch, config=_paper(), stats=stats)
+    assert shadow_db.load_shadow_predictions(conn) == []
+
+
+def test_a_stage_outlived_its_cycle(hot_view, cfg, tmp_path):
+    """`Application._record_shadow_loop` writes the batch only when it was staged on THIS
+    cycle (`batch.cycle_at == result.at`), the way every sibling what-if does."""
+    import tbot.app as app_module
+    from tbot.web.api import DashboardState
+
+    conn = _ledger(tmp_path)
+    app = app_module.Application.__new__(app_module.Application)
+    app.conn = conn
+    app.config = _paper()
+    dash = DashboardState(config={"symbol": "TSLA"})
+    dash.desk_shadow = _batch(_views(hot_view, cfg), at=AT)
+    app.dashboard = dash
+
+    class _Engine:
+        last_snapshot = None
+    app.engine = _Engine()
+
+    class _Result:
+        def __init__(self, at):
+            self.priced_candidates = []
+            self.at = at
+
+    app._record_shadow_loop(_Result(AT + dt.timedelta(minutes=1)), None)   # a LATER cycle
+    assert shadow_db.load_shadow_predictions(conn) == [], "a stale stage was written"
+    app._record_shadow_loop(_Result(AT), None)                              # this cycle
+    assert len(shadow_db.load_shadow_predictions(conn)) == 2
+
+
+def test_the_rotation_kept_a_later_tag_from_losing_every_collision():
+    """Two views on the same side name the same contract and only the first keeps the row. The
+    staged order rotates by the minute (as the desk's real intents do), so a later tag in
+    `LIVE_SIGNALS` is not always the loser; and the same minute gives the same order."""
+    from types import SimpleNamespace
+
+    views = [SimpleNamespace(tag=t) for name in LIVE_SIGNALS for t in (name, f"{name}_inverted")]
+    firsts = set()
+    for minute in range(len(LIVE_SIGNALS)):
+        at = NOW + dt.timedelta(minutes=minute)
+        order = desk_module._rotated_views(views, now=at)
+        assert sorted(v.tag for v in order) == sorted(v.tag for v in views)
+        assert [v.tag for v in order] == [v.tag for v in desk_module._rotated_views(views, now=at)]
+        # a parent stays beside its mirror
+        names = [v.tag.removesuffix("_inverted") for v in order]
+        assert all(names[i] == names[i + 1] for i in range(0, len(names), 2))
+        firsts.add(order[0].tag.removesuffix("_inverted"))
+    assert firsts == set(LIVE_SIGNALS), "one signal led every cycle: list position, not merit"
+
+
+def test_the_what_if_record_is_finite_and_complete(hot_view, cfg):
+    for v in _views(hot_view, cfg):
+        assert v.direction in ("up", "down")
+        assert math.isfinite(v.limit_price) and v.limit_price > 0.0
+        assert math.isfinite(v.score) and SHADOW_BAR <= v.score < SHARED_BAR
+        assert math.isfinite(v.actable) and SHADOW_BAR <= v.actable < SHARED_BAR
+        assert v.quote.occ_symbol
+
+
+def test_the_proposer_passed_the_shared_bar_and_the_chart_cap_unchanged():
+    """The production call site hands the desk the SAME shared bar and chart cap
+    `decision_levels` computed (never a recomputed or lowered one), plus the shadow bar and the
+    out-list as their own keywords. A wiring check on `app._make_proposer`'s parse tree."""
+    import ast
+    import pathlib
+
+    tree = ast.parse((pathlib.Path(desk_module.__file__).parents[2] / "app.py").read_text())
+    maker = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                 and n.name == "_make_proposer")
+    call = next(n for n in ast.walk(maker) if isinstance(n, ast.Call)
+                and isinstance(n.func, ast.Name) and n.func.id == "propose_signal_desk")
+    kw = {k.arg: ast.unparse(k.value) for k in call.keywords}
+    assert kw["act_threshold"] == "act_threshold"
+    assert kw["chart_cap"] == "chart_cap"
+    assert kw["shadow_bar"] == "desk_bar"
+    assert kw["shadow_out"] == "desk_shadow_out"
+    assigns = {ast.unparse(a.targets[0]).strip("()"): ast.unparse(a.value) for a in ast.walk(maker)
+               if isinstance(a, ast.Assign) and len(a.targets) == 1}
+    assert assigns["chart_cap, act_threshold"] == "decision_levels(config)"
+    assert assigns["desk_bar"] == "shadow_loop.desk_shadow_bar(config, act_threshold)"
+
+
+def test_decision_levels_ignored_the_shadow_keys():
+    """`decision_levels` (the shared bar and the chart cap, which every other proposer reads) is
+    the same whatever the three shadow keys say."""
+    from tbot.app import decision_levels
+
+    base = load_config({})
+    moved = base | {"signal_desk_shadow_bar_enabled": False,
+                    "signal_desk_shadow_act_threshold": 0.05,
+                    "shadow_signal_desk_max_rows_per_day": 1}
+    assert decision_levels(moved) == decision_levels(base)

@@ -1255,6 +1255,19 @@ class DashboardState:
     """The confidence-refusal recorder's in-process counters
     (:class:`tbot.learning.shadow.ConfidenceRefusalStats`); reset by a restart."""
 
+    desk_shadow: object | None = None
+    """This cycle's :class:`tbot.learning.shadow.DeskShadowBatch`, or ``None`` (DESK-SHADOW-BAR,
+    18 Nov 2026).
+
+    Written by the proposer (``app._make_proposer``) on a cycle where a signal-desk view sat at or
+    over the shadow bar and under the shared acting bar; read by ``Application._record_shadow_loop``,
+    which writes the rows after the tick, same as `confidence_refused`. Record-only: nothing that
+    trades reads it, it holds no order intent, and it is cleared before every desk read."""
+
+    desk_shadow_stats: object | None = None
+    """The desk what-if recorder's in-process counters
+    (:class:`tbot.learning.shadow.DeskShadowStats`); reset by a restart."""
+
     arm_sessions_done: set = field(default_factory=set)
     """``{(market_date, right)}`` this process has already taken its look at: the drive fires
     every cycle, and one session is one observation. Process-local; the table's own primary
@@ -8675,6 +8688,14 @@ _SWITCH_WHAT: dict[str, str] = {
         "Places no order and moves no decision; rows are never mixed into the drive's own "
         "record or its freshness. On unless this is switched off; the per-day ceiling is "
         "shadow_confidence_refusal_max_rows_per_day."),
+    "signal_desk_shadow_bar_enabled": (
+        "Desk what-if rows: the signal desk, a shadow strategy that cannot act at the shared "
+        "bar, records the contract it would pick for each view whose reading is at or over "
+        "signal_desk_shadow_act_threshold and under that bar, as shadow rows (signals "
+        "<tag>_below_bar) graded after the hold. Places no order and moves no decision; the "
+        "shared bar and the chart cap are unchanged and the rows are never counted as the "
+        "desk's own record. Paper only. On unless this is switched off; the per-day ceiling is "
+        "shadow_signal_desk_max_rows_per_day."),
     "trade_postmortem_enabled": (
         "Trade post-mortem: explains each closed trade as move, volatility, decay, "
         "spread and fees."),

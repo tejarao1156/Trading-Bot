@@ -172,6 +172,7 @@ from tbot.engine import (
     ExitRequote,
 )
 from tbot.learning import shadow as shadow_loop
+from tbot.learning.desk_shadow_bar_boot import report_desk_shadow_bar
 from tbot.learning.earned import earned_confidence
 from tbot.learning.long_term_same_day_boot import report_long_term_same_day
 from tbot.learning.loop import LearningLoop
@@ -4227,6 +4228,27 @@ class Application:
                               result.at)
         except Exception:
             log.exception("shadow loop: confidence-refusal recording failed; cycle unaffected")
+        # DESK-SHADOW-BAR (18 Nov 2026): the signal desk's what-if rows staged on THIS cycle (views
+        # under the shared bar and over the shadow bar). After the real candidates, so a contract
+        # another strategy proposed keeps its row; its own guard so a failure cannot silence the
+        # resolution below.
+        try:
+            dash = getattr(self, "dashboard", None)
+            desk_batch = getattr(dash, "desk_shadow", None)
+            if (result is not None and desk_batch is not None
+                    and desk_batch.cycle_at == result.at):
+                desk_stats = getattr(dash, "desk_shadow_stats", None)
+                if desk_stats is None:
+                    desk_stats = shadow_loop.DeskShadowStats()
+                    with contextlib.suppress(Exception):
+                        dash.desk_shadow_stats = desk_stats
+                written = shadow_loop.record_desk_shadow(
+                    self.conn, desk_batch, config=config, stats=desk_stats)
+                if written:
+                    log.debug("shadow loop: %d desk what-if row(s) recorded for %s", written,
+                              result.at)
+        except Exception:
+            log.exception("shadow loop: desk what-if recording failed; cycle unaffected")
         try:
             root = config.get("parquet_dir") or ""
             if root:
@@ -8358,6 +8380,12 @@ def _make_proposer(config: dict, state: DashboardState,
     price, the size and the decision are all computed here.
     """
     chart_cap, act_threshold = decision_levels(config)
+    # DESK-SHADOW-BAR (18 Nov 2026): the signal desk's what-if bar, read once per boot HERE and not
+    # inside `signal_desk.py` (a key named there would join the strategy fingerprints). `None` when
+    # off, on a prod profile, or not under the shared bar. It is passed only to
+    # `propose_signal_desk`'s record-only branch; `decision_levels` above and every other
+    # proposer keep the shared bar and the chart cap unchanged.
+    desk_bar = shadow_loop.desk_shadow_bar(config, act_threshold)
 
     def propose(snapshot: ChainSnapshot, clusters: list[NewsCluster],
                 result: CycleResult) -> list[OrderIntent]:
@@ -8606,11 +8634,16 @@ def _make_proposer(config: dict, state: DashboardState,
         # belt and suspenders, so a defect in this desk's own setup code (not
         # a signal, the function around them) cannot cost the opening drive's
         # or the news path's candidates too. "A cycle never raises."
+        # RECORD-ONLY what-if views (DESK-SHADOW-BAR): cleared here, so a cycle that stages nothing
+        # leaves nothing, and stamped with this cycle when staged below.
+        state.desk_shadow = None
+        desk_shadow_out: list | None = [] if desk_bar is not None else None
         try:
             signal_desk_intents, signal_desk_note = propose_signal_desk(
                 view=view, rows=rows, snapshot=snapshot, config=config,
                 cap=cap, act_threshold=act_threshold, chart_cap=chart_cap,
                 level=result.level,
+                shadow_bar=desk_bar, shadow_out=desk_shadow_out,
                 venue_is_remote=(None if state.venue_status is None
                                  else bool(state.venue_status.remote)),
                 # Collected for grading, never for trading. See
@@ -8645,6 +8678,17 @@ def _make_proposer(config: dict, state: DashboardState,
                 [], f"signal desk crashed: {type(exc).__name__}")
         if signal_desk_note:
             result.errors.append(signal_desk_note)
+        # DESK-SHADOW-BAR: stage what the desk recorded under the shared bar. Its own guard, so a
+        # fault here costs this cycle's what-if rows and nothing the desk or any other strategy
+        # proposes ("a cycle never raises"). Written after the tick by `_record_shadow_loop`.
+        if desk_shadow_out:
+            try:
+                state.desk_shadow = shadow_loop.stage_desk_shadow(
+                    desk_shadow_out, cycle_at=result.at, act_threshold=act_threshold,
+                    shadow_bar=float(desk_bar), spot=snapshot.spot, spot_source=snapshot.source)
+            except Exception:
+                log.warning("shadow loop: could not stage the desk what-if rows; the cycle is "
+                            "unaffected", exc_info=True)
 
         # Cheapest ROUND TRIP first, and a round trip is spread plus decay.
         #
@@ -11585,6 +11629,10 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     report_rule_loop_switches(config, _built_in, _settings_rows, _merged_env)
     _report_tier_promotion(config, _built_in, _settings_rows, _merged_env)
     report_earnings_blackout(config, _built_in, _settings_rows, _merged_env)
+    # DESK-SHADOW-BAR (18 Nov 2026): the signal desk's what-if switch and bar, with value and source,
+    # after the earnings-blackout report so the lines group A adds above it do not move this one.
+    # Never raises (it logs its own failure), like the reports around it.
+    report_desk_shadow_bar(config, _built_in, _settings_rows, _merged_env)
     macd_exit_hook, macd_take_profit_hook = _macd_rsi_hooks(config, bar_stage, macd_runtime)
 
     def _refresh_promoted_strategies() -> dict[str, str]:

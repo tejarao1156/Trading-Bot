@@ -524,6 +524,7 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "signal_desk_mean_reversion_rsi_low": SIGNAL_DESK_RANGES["signal_desk_mean_reversion_rsi_low"],
     "signal_desk_mean_reversion_rsi_high": SIGNAL_DESK_RANGES["signal_desk_mean_reversion_rsi_high"],
     "signal_desk_macd_cross_floor": SIGNAL_DESK_RANGES["signal_desk_macd_cross_floor"],
+    "signal_desk_shadow_act_threshold": SIGNAL_DESK_RANGES["signal_desk_shadow_act_threshold"],
     # LONG-TERM (27 Oct 2026): the operator's long-term strategy on paper. Every numeric dial is
     # declared ONCE in `config.LONG_TERM_RANGES` and read by both doors (and by
     # `paper_trading.compute.long_term._RANGES`, which a test holds equal). The fire count is a whole number,
