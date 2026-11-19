@@ -39,7 +39,7 @@ from tbot.storage.config_table import NEVER_SHARED
 
 __all__ = [
     "DERIVABLE_BASES", "DESK_CONTROLS", "DESK_SIGNALS", "DESK_TENOR_FLOOR_DAYS", "LIVE_BASES",
-    "SHORT_TERM_BASES", "base_blocks", "config_for", "control_blocks",
+    "SAME_DAY_HOLD_MINUTES", "SHORT_TERM_BASES", "base_blocks", "config_for", "control_blocks",
 ]
 
 DERIVABLE_BASES = ("long_term", "opening_drive", "macd_rsi")
@@ -71,6 +71,12 @@ TREND_TURN_BARS = 10
 """The closed 1-minute channel of the chart-reading exit (CLAUDE.md section 4, PROFIT-TURN)."""
 
 _MINUTES_PER_DAY = 1440
+
+SAME_DAY_HOLD_MINUTES = 370
+"""The ``max_hold_minutes`` the ``long_term`` base writes while the same-day rule is on: the
+flatten's own 370 minutes after the open (15:40 Eastern), the number ``schema.FLATTEN_MINUTES``
+names. Declared here as well, not imported, because ``schema`` imports this module; a test holds
+the two equal (``test_the_shadow_base_rule_said_overnight_while_paper_flattened``)."""
 
 
 def config_for(frozen: FrozenConfig | None) -> Mapping[str, Any]:
@@ -110,6 +116,9 @@ def base_blocks(base: str, config: Mapping[str, Any]) -> dict[str, Any] | None:
     or None when they cannot be derived (see the module docstring)."""
     try:
         if base == "long_term":
+            same_day = config["long_term_same_day_only"]
+            if type(same_day) is not bool:
+                raise TypeError("long_term_same_day_only is not true or false")
             return {
                 "entry": _entry(base),
                 "instrument": _instrument(
@@ -118,8 +127,13 @@ def base_blocks(base: str, config: Mapping[str, Any]) -> dict[str, Any] | None:
                     cost_cap=config["long_term_max_cost_per_contract"]),
                 "exit": {
                     "stop_fraction": float(config["long_term_stop_fraction"]),
-                    "max_hold_minutes": int(config["long_term_max_hold_days"]) * _MINUTES_PER_DAY,
-                    "overnight": True,
+                    # LONG-TERM-SAME-DAY (18 Nov 2026): the base is the strategy as the bot runs
+                    # it, so it follows the key. Same-day: flat by the flatten's own minute.
+                    # Otherwise the 45-day ceiling and an overnight hold, as before.
+                    "max_hold_minutes": (SAME_DAY_HOLD_MINUTES if same_day else
+                                         int(config["long_term_max_hold_days"])
+                                         * _MINUTES_PER_DAY),
+                    "overnight": not same_day,
                     "rungs": [{"kind": "target", "fraction": "base"}],
                     "agree": 1,
                     "on_target": "sell",

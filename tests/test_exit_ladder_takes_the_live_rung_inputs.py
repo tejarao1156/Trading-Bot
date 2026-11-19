@@ -44,6 +44,11 @@ LONG_OCC = "TSLA261120C00400000"
 LT_CONFIG = {
     "long_term_take_profit_fraction": 0.15, "long_term_stop_fraction": 0.20,
     "long_term_max_hold_days": 45, "long_term_event_flatten_lead_days": 3,
+    # LONG-TERM-SAME-DAY (18 Nov 2026): these tests observe a lot for days and weeks to prove which
+    # inputs reach `decide` (the 45-day ceiling, the event flatten). With the rule on (its paper
+    # default) every such lot is sold at the first fresh bid of the next day, so they pin the
+    # rollback row, the old overnight carry. The new rule has its own tests.
+    "long_term_same_day_only": False,
 }
 """The long_term dials the tests assume, written out. Reading the host's own
 settings instead would let a ``TBOT_*`` override there move a test."""

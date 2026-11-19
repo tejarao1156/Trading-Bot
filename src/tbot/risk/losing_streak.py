@@ -87,6 +87,14 @@ See :func:`losing_streak`. In short: an Eastern date on which the book actually
 closed money out. A weekend does not break a streak, an untraded day does not
 break a streak, and a day that only opened a position does not break one
 either. Each is the *absence* of evidence, and absence is not a win.
+
+Off on paper (PAPER-LOSS-HALTS-OFF, 18 Nov 2026)
+------------------------------------------------
+On a PAPER profile whose ``paper_loss_halts_enabled`` is False (the shipped default),
+``Engine._consecutive_loss_gate`` takes :func:`losing_streak` as a reading, logs it, and does not
+arm or write this latch (not even ``land_pending``); a latch file already armed is ignored and
+obeyed again when the switch is True. A prod profile, or any real-money venue's credentials, is
+pinned True. This module changed only this note and no behaviour.
 """
 
 from __future__ import annotations

@@ -12,6 +12,7 @@ import math
 
 import pytest
 
+from tbot.config import DEFAULTS
 from tbot.shadow_learning.rules import frozen as fz
 from tbot.shadow_learning.rules import schema as sc
 from tbot.shadow_learning.rules import vocabulary as vocab
@@ -25,6 +26,17 @@ from tests._rule_loop_support import (
     seed_rule,
     with_path,
 )
+
+
+@pytest.fixture(autouse=True)
+def _the_overnight_long_term_world(monkeypatch):
+    """LONG-TERM-SAME-DAY (18 Nov 2026): a rule validated with no freeze at all is judged against
+    the CODE DEFAULTS (``bases.config_for(None)``), which now run ``long_term`` flat by 15:40. These
+    tests were written against the strategy that carries a lot overnight (the literal rule in
+    ``tests/_rule_loop_support`` and the seed copies in ``PRE_SAME_DAY_SEEDS``), so they pin the
+    rollback value for the length of each test. The live same-day base is held by
+    ``tests/test_rule_seeds.py`` and ``tests/test_long_term_same_day_learning_loop.py``."""
+    monkeypatch.setitem(DEFAULTS, "long_term_same_day_only", False)
 
 
 def refusal(raw, **kw):

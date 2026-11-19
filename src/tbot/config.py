@@ -59,6 +59,8 @@ __all__ = [
     "LONG_TERM_PINNED",
     "LONG_TERM_RANGES",
     "LONG_TERM_ROLLBACK",
+    "LONG_TERM_SAME_DAY_PINNED",
+    "LONG_TERM_SAME_DAY_ROLLBACK",
     "MACD_RSI_PINNED",
     "MACD_RSI_RANGES",
     "MACD_RSI_ROLLBACK",
@@ -70,6 +72,10 @@ __all__ = [
     "NAN_REFUSED_DOWNSTREAM",
     "OPENING_DRIVE_EARN_BACK_PINNED",
     "PAPER",
+    "PAPER_FRICTION_BUDGET_PINNED",
+    "PAPER_FRICTION_BUDGET_ROLLBACK",
+    "PAPER_LOSS_HALTS_PINNED",
+    "PAPER_LOSS_HALTS_ROLLBACK",
     "PREVIOUS_CAPS",
     "PROD",
     "PROD_CEILINGS",
@@ -103,6 +109,8 @@ __all__ = [
     "env_set_keys",
     "load_config",
     "local_database_path",
+    "paper_loss_halts_off",
+    "paper_r7_off",
     "real_money_venues",
     "standing_rollback_rows",
 ]
@@ -1251,6 +1259,35 @@ DEFAULTS: dict[str, Any] = {
     # It fires at n=2 by design -- see the module docstring on why the sample
     # floor does not apply to a risk control.
     "consecutive_loss_days": 2,
+    # --- PAPER-LOSS-HALTS-OFF (18 Nov 2026), paper account only --- plan
+    # docs/PLAN-2026-11-18-EVENING-BUILD.md section 6.5. Two switches, both False on paper: the
+    # operator, about 10:33 and 12:00 ET on 18 Nov 2026, asked that paper trading not stop (his
+    # words are copied in the CLAUDE.md entry the integrator writes).
+    #
+    # `paper_loss_halts_enabled` False: the three loss-triggered rules that stop trading
+    # altogether -- the daily kill switch (`kill_switch_daily_loss_fraction`), the cumulative
+    # drawdown halt (`drawdown_halt_fraction`) and the consecutive-losing-days halt -- compute their
+    # readings and show them in the log, the API and the page, and halt nothing: no refusal row, no
+    # latch armed or written, a latch file already armed is ignored (and obeyed again when the
+    # switch is True). A settings row cannot do this: `config_table.BOUNDS` put zero outside the
+    # allowed range for all four fractions, so it is code. R20, R21, R14, R16, the capability
+    # ladder and the flatten window still stop trading on paper.
+    #
+    # `paper_friction_budget_enabled` False: R7 (the day's bid-ask budget) is not enforced for a
+    # real-tier `long_term` BUY on a paper profile, and for nothing else -- a promoted
+    # `opening_drive` or `macd_rsi`, the untagged news path, a shadow-tier candidate, the Strategy
+    # Lab and the replays keep R7 (`RuleContext.r7_enforced`, set only by `Engine._rule_context`).
+    #
+    # **Paper only, and enforced**: `PAPER_LOSS_HALTS_PINNED` and `PAPER_FRICTION_BUDGET_PINNED`
+    # hold a prod profile (or any real-money venue's credentials) at True, judged with `is not
+    # True`; the readers `paper_loss_halts_off` / `paper_r7_off` are a second lock (off only when
+    # the value `is False` AND the profile is paper). Rollback needs no deploy and is one row each
+    # to SET, not clear: `paper_loss_halts_enabled` true, `paper_friction_budget_enabled` true
+    # (`PAPER_LOSS_HALTS_ROLLBACK`, `PAPER_FRICTION_BUDGET_ROLLBACK`; `standing_rollback_rows`
+    # keeps them), then a restart. Both keys are NEW: no stale row can outrank them. **Not claimed:
+    # any edge; what this costs is stated in the plan section 6.5 and the CLAUDE.md entry.**
+    "paper_loss_halts_enabled": False,
+    "paper_friction_budget_enabled": False,
     # --- the opening drive (F23), a lab strategy ---
     # Every number here is a policy, not a measurement, and the module docstring
     # in shadow_learning/compute/opening_drive.py says what the measurements actually were: an
@@ -1790,6 +1827,23 @@ DEFAULTS: dict[str, Any] = {
     # flattens, WITHOUT the same-day-close exemption R17-SAME-DAY gives other proposers: a
     # multi-week hold cannot promise to be flat the same day a risk is identified. Bounds 1-10.
     "long_term_event_flatten_lead_days": 3,
+    # LONG-TERM-SAME-DAY (18 Nov 2026, paper account only; plan docs/PLAN-2026-11-18-EVENING-BUILD.md
+    # section 6.4, brief docs/audit/research/long-term-same-day-and-rules-2026-11-18.md). True: a
+    # `long_term` lot is sold the day it is bought -- `long_term_exits.decide`'s last rung
+    # (`LongTermExitReason.SESSION_END`) sells it inside the session-end flatten window (20 minutes
+    # before the close, 30 before a release, from the exchange calendar), and a lot that opened on
+    # an EARLIER Eastern day is sold at the first fresh printed bid. The target and the -20% stop
+    # keep their own labels (the rung is last). No new `long_term` entry is opened in the last 10
+    # minutes before the flatten (`LONG_TERM_LAST_ENTRY_BUFFER_MIN`). False is the old rule: a lot
+    # is carried overnight, to its target, its stop, the 45-day ceiling or the event flatten.
+    # **Not a measured edge**: this is the operator's risk rule; the replay on 20 days has no stable
+    # sign (brief section 2). **Paper only, and enforced**: `LONG_TERM_SAME_DAY_PINNED` holds a
+    # prod profile (or any real-money venue's credentials) at True -- the safer value, because the
+    # rule only adds a sale and removes overnight gap risk (moot while `long_term_enabled` is
+    # pinned off there). Rollback is one row to SET, not clear: `long_term_same_day_only` false
+    # (`LONG_TERM_SAME_DAY_ROLLBACK`; `standing_rollback_rows` keeps it), then a restart. The key
+    # is NEW: no stale settings row can outrank it.
+    "long_term_same_day_only": True,
     # --- TIER-PROMOTION (5 Nov 2026) --- docs/audit/research/dashboard-and-shadow-learning-
     # redesign-2026-11-05.md section 6. The operator: "right now one thing is working good
     # [long_term], so you'll be having that in the ... paper money, apart from it, everything
@@ -3101,6 +3155,81 @@ names them so :mod:`tbot.storage.config_sync` leaves them. The one row that stop
 ``long_term_enabled`` false, then a restart.
 """
 
+LONG_TERM_SAME_DAY_PINNED: dict[str, Any] = {"long_term_same_day_only": True}
+"""Keys a PROD profile runs at exactly this value, whatever any source says
+(LONG-TERM-SAME-DAY, 18 Nov 2026).
+
+Unlike :data:`LONG_TERM_PINNED`, which holds a switch OFF, this one holds the rule ON: the
+same-day sale only adds a sale and removes overnight gap risk, so ``True`` is the safer value for
+any real money. It is moot today (``long_term_enabled`` is already pinned OFF on prod); it is
+defence in depth, so that enabling the strategy on a real-money venue later cannot carry a lot
+overnight through a settings row or a ``TBOT_*`` line. A separate dict from :data:`PROD_PINNED` for
+the reason :data:`LONG_TERM_PINNED` is. :func:`enforce_profile` applies it after the environment
+AND after the settings table, judged with ``is not`` so a ``0``, a string or ``None`` is replaced
+by the real boolean.
+"""
+
+LONG_TERM_SAME_DAY_ROLLBACK: dict[str, Any] = {"long_term_same_day_only": False}
+"""The one row that puts ``long_term`` back to carrying a lot overnight (LONG-TERM-SAME-DAY).
+
+A row to **keep**, not to clear: the built-in default (``True``) IS the paper decision, so
+deleting the ``False`` row re-seeds ``True`` and silently undoes the rollback. The key is NEW, so
+no old default can have seeded a stale ``False`` and a row at this value is always the operator
+going back. :func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it.
+Only a paper profile can hold it (see :data:`LONG_TERM_SAME_DAY_PINNED`). Then a restart.
+"""
+
+PAPER_LOSS_HALTS_PINNED: dict[str, Any] = {"paper_loss_halts_enabled": True}
+"""Keys a PROD profile runs at exactly this value, whatever any source says
+(PAPER-LOSS-HALTS-OFF, 18 Nov 2026).
+
+The kill switch, the cumulative drawdown halt and the consecutive-losing-days halt are the three
+controls that stop trading altogether after a loss. The operator took them off on the PAPER
+account only; a prod profile, or any real-money venue's credentials, keeps them ON at every door
+(a ``TBOT_*`` line, a settings row and the boot's own path), judged with ``is not`` so a ``0``, a
+string or ``None`` is replaced by the real boolean. A separate dict from :data:`PROD_PINNED` for
+the reason :data:`LONG_TERM_PINNED` is. The engine, the API and the boot line read the switch
+through :func:`paper_loss_halts_off`, which is a second lock behind this one.
+"""
+
+PAPER_FRICTION_BUDGET_PINNED: dict[str, Any] = {"paper_friction_budget_enabled": True}
+"""The same pin for R7, the day's bid-ask budget, kept apart so R7 can come back on its own
+(PAPER-LOSS-HALTS-OFF, 18 Nov 2026). Judged with ``is not``; read through :func:`paper_r7_off`."""
+
+PAPER_LOSS_HALTS_ROLLBACK: dict[str, Any] = {"paper_loss_halts_enabled": True}
+"""The one row that brings the three halts back on paper: the switch true, then a restart.
+
+A row to **keep**, not to clear: the key is NEW, so no old default can have seeded a stale
+``True``, and a row at this value is always the operator going back; a bare ``config_sync
+--apply`` would delete it and re-seed the paper default (False) under the rollback.
+:func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it. The halt
+settings themselves are untouched, so the switch restores them as they were."""
+
+PAPER_FRICTION_BUDGET_ROLLBACK: dict[str, Any] = {"paper_friction_budget_enabled": True}
+"""The one row that brings R7 back for ``long_term`` on paper: the switch true, then a restart.
+Kept through a bare ``config_sync --apply`` for the reason :data:`PAPER_LOSS_HALTS_ROLLBACK`'s is."""
+
+
+def paper_loss_halts_off(config: Mapping[str, Any]) -> bool:
+    """Whether the three loss-triggered halts are OFF for this configuration.
+
+    Fail-closed, and the one reader the engine, ``api.py`` and the boot line share: off only when
+    ``paper_loss_halts_enabled`` **is** ``False`` (a ``0``, an empty string, ``None`` or a missing
+    key is not) AND the profile **is** ``paper`` (a missing, misspelt or ``prod`` profile reads as
+    not paper). Anything else reads as ON, which is the state every real-money venue keeps. A
+    second lock behind :data:`PAPER_LOSS_HALTS_PINNED`, as ``Engine._held_read_mode`` is behind
+    ``HELD_READ_PINNED``."""
+    return (config.get("paper_loss_halts_enabled") is False
+            and config.get("profile") == PAPER)
+
+
+def paper_r7_off(config: Mapping[str, Any]) -> bool:
+    """Whether R7 (the day's friction budget) is OFF for real-tier ``long_term`` buys: the same
+    fail-closed reading as :func:`paper_loss_halts_off`, for ``paper_friction_budget_enabled``."""
+    return (config.get("paper_friction_budget_enabled") is False
+            and config.get("profile") == PAPER)
+
+
 PROPOSER_TIER_MODES: tuple[str, ...] = ("act", "shadow")
 """What ``opening_drive_mode``, ``macd_rsi_mode``, ``signal_desk_mode`` and ``long_term_mode``
 may hold, from ANY source (TIER-PROMOTION, 5 Nov 2026). ``act`` lets the strategy's candidates
@@ -3937,6 +4066,18 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # operator's decision.
     kept |= frozenset(k for k, v in LONG_TERM_ROLLBACK.items()
                       if k in rows and rows[k] == v)
+    # LONG-TERM-SAME-DAY (18 Nov 2026): the way back is one row (`long_term_same_day_only` false),
+    # a NEW key with no stale seeded copy; a bare `--apply` would delete it and re-seed True under
+    # the operator's rollback. A bool only, judged with `is`, so a `0` is not the operator going
+    # back.
+    kept |= frozenset(k for k, v in LONG_TERM_SAME_DAY_ROLLBACK.items()
+                      if k in rows and rows[k] is v)
+    # PAPER-LOSS-HALTS-OFF (18 Nov 2026): the way back is one row per switch (each set to True), both
+    # NEW keys with no stale seeded copy; a bare `--apply` would delete either and re-seed the paper
+    # default (False) under the rollback. A bool only, judged with `is`, so a `1` is not the
+    # operator going back.
+    for rollback in (PAPER_LOSS_HALTS_ROLLBACK, PAPER_FRICTION_BUDGET_ROLLBACK):
+        kept |= frozenset(k for k, v in rollback.items() if k in rows and rows[k] is v)
     # R17-SAME-DAY (19 Oct 2026): the way back is one row (`earnings_blackout_mode` full), a NEW
     # key with no stale seeded copy; a bare `--apply` would delete it and re-seed `same_day`.
     kept |= frozenset(k for k, v in R17_ROLLBACK.items()
@@ -4338,6 +4479,28 @@ def enforce_profile(cfg: dict[str, Any],
                     "prod: %s=%r is the paper account's long-term strategy; using %r. The "
                     "operator's long-term rule runs on paper only", key, cfg[key], pinned)
                 cfg[key] = pinned
+        # LONG-TERM-SAME-DAY (18 Nov 2026): the same-day sale only adds a sale and removes
+        # overnight gap risk, so a prod profile (or any real-money venue's credentials) holds it
+        # ON at every door. Judged with `is not`: a `0`, a string or `None` is replaced by the
+        # real boolean.
+        for key, pinned in LONG_TERM_SAME_DAY_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r would carry a long-term lot overnight; using %r. Only a paper "
+                    "profile may carry a long-term lot overnight", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # PAPER-LOSS-HALTS-OFF (18 Nov 2026): the three loss halts and R7 are off on the PAPER
+        # account only. A prod profile (or any real-money venue's credentials) holds both
+        # switches ON at every door, judged with `is not` so a `0`, a string or None is replaced
+        # by the real boolean.
+        for pins in (PAPER_LOSS_HALTS_PINNED, PAPER_FRICTION_BUDGET_PINNED):
+            for key, pinned in pins.items():
+                if key in cfg and cfg[key] is not pinned:
+                    log.warning(
+                        "prod: %s=%r would switch off a loss control; using %r. The loss halts "
+                        "and the daily friction budget are off on the paper account only",
+                        key, cfg[key], pinned)
+                    cfg[key] = pinned
         # HELD-WATCH-ACT (17 Nov 2026): the in-cycle held-contract read makes a held lot sellable
         # on a price the chain scan did not produce. It is the paper account's own decision and
         # rests on no measured edge, so a prod profile (or any real-money venue's credentials)

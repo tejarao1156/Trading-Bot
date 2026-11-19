@@ -583,6 +583,13 @@
     <div id="strategy-boxes-paper"></div>
   </section>
 
+  <!-- long_term's paper fills and its what-ifs (item 17, 18 Nov 2026), from /api/all_trades.
+       Read-only; its what-ifs are virtual, never fills. -->
+  <section class="s12" id="all-trades-paper-sec">
+    <h2>long_term: every paper fill and what-if <span class="tag" id="t-all-trades-paper"></span></h2>
+    <div id="all-trades-paper"></div>
+  </section>
+
   <!-- MACD/RSI (paper): the operator's own reversal rule (18 Oct 2026), one row per closed
        five-minute bar. A window onto /api/macd_rsi: no control, no recommendation, and nothing
        here can reach a trade. A DECISION to run the rule on paper, not a measured edge. -->
@@ -811,6 +818,13 @@
   <section class="s12" id="shadow-stats-sec">
     <h2 class="big">Shadow / learning, at a glance <span class="tag" id="t-shadow-stats"></span></h2>
     <div id="shadow-stats"></div>
+  </section>
+
+  <!-- Every trade, what-if and blocked signal (item 17, 18 Nov 2026): read from /api/all_trades,
+       today first and the four sessions before it. Four kinds, never blended. Read-only. -->
+  <section class="s12" id="all-trades-shadow-sec">
+    <h2 class="big">Every shadow trade, what-if and blocked signal <span class="tag" id="t-all-trades-shadow"></span></h2>
+    <div id="all-trades-shadow"></div>
   </section>
 
   <!-- The learning loop (LEARNING-LOOP T3.5): custom rules REPLAYED on recorded data and graded
@@ -1326,7 +1340,8 @@ const ET_PARTS=(v,opts)=>{
   const d=new Date(v); if(!v||isNaN(d)) return null;
   const f=new Intl.DateTimeFormat("en-US",{timeZone:"America/New_York",
     hour12:false,...opts}).formatToParts(d);
-  const g=t=>((f.find(p=>p.type===t)||{}).value||"").replace(/^24$/,"00");
+  // Midnight can print as hour "24"; only the HOUR is mapped (minute 24 and day 24 are real).
+  const g=t=>{ const v=((f.find(p=>p.type===t)||{}).value||""); return t==="hour"?v.replace(/^24$/,"00"):v; };
   return g;
 };
 function etStamp(v){
@@ -5229,6 +5244,130 @@ function driveEarnBackHtml(d){
     +'opening_drive_earn_back_override true</code></span>');
   return rows.map(r=>`<div style="font-size:10.5px;margin-bottom:3px">${r}</div>`).join("");
 }
+// All trades (item 17, 18 Nov 2026): every trade the bot made or would have made, read straight
+// from /api/all_trades, nothing computed here and nothing decided. Four kinds, never blended:
+// paper fills (real, after fees), shadow trades, what-ifs (a named gate stopped them, or they are
+// counterfactuals) and blocked signals (no priced row, so no dollars). The server draws the
+// "insufficient" line (under 30 independent trades there is no win rate on the wire at all), so a
+// null here is a dash and never a zero. Every server string goes through esc(). No control.
+const AT_KIND_ORDER=[["paper","Paper fills"],["shadow","Shadow trades"],
+  ["what_if","What-ifs"],["blocked","Blocked signals"]];
+function atWord(r){
+  return r==="win"?'<span class="pos">WIN</span>':r==="loss"?'<span class="neg">LOSS</span>'
+    :r==="open"?'<span class="muted">open</span>':r==="blocked"?'<span class="muted">blocked</span>'
+    :'<span class="muted">ungraded</span>';
+}
+function atCountsLine(kindKey,c){
+  if(!c) return "";
+  if(kindKey==="blocked"){
+    return `${n(c.rows)} blocked of ${n(c.signals)} signal(s) over ${n(c.bars)} bar(s)`;
+  }
+  const net=c.independent_net==null?"—":money(c.independent_net);
+  const verdict=c.verdict==="measured"
+    ?`win rate ${c.win_rate==null?"—":pct(c.win_rate)}`
+    :`insufficient: ${n(c.independent_n)} of ${n(c.floor)} independent`;
+  return `${n(c.rows)} row(s) · ${n(c.contracts)} contract(s) · ${n(c.independent_n)} independent · `
+    +`${n(c.independent_wins)} win(s), ${n(c.independent_losses)} loss(es) · net ${net} · ${verdict}`
+    +(c.open?` · ${n(c.open)} open`:"")
+    +(c.unknown?` · ${n(c.unknown)} ungraded`:"")
+    +(c.excluded_degraded?` · ${n(c.excluded_degraded)} left out as degraded`:"");
+}
+function atRowHtml(r){
+  const entry=r.entry==null?"—":Number(r.entry).toFixed(2);
+  const exit=r.exit==null?(r.result==="open"&&r.due_at?`due ${etStamp(r.due_at)}`:"—")
+    :Number(r.exit).toFixed(2);
+  const what=r.result==="blocked"
+    ?`${r.und_30m_bp==null?"—":Number(r.und_30m_bp).toFixed(1)} / ${r.und_60m_bp==null?"—":Number(r.und_60m_bp).toFixed(1)} bp`
+    :money(r.pnl_dollars);
+  const pcls=r.pnl_dollars>0?"pos":r.pnl_dollars<0?"neg":"";
+  const strike=r.strike==null?"":Number(r.strike).toFixed(2);
+  const reps=r.repeats>1?` <span class="muted" title="${esc(String(r.repeats))} rows of the same contract and gate in one hold window">×${esc(String(r.repeats))}</span>`:"";
+  return `<tr><td>${etStamp(r.at)}</td>`
+    +`<td>${esc(r.contract||r.side||"—")}${reps}<div class="muted" style="font-size:9.5px">${esc(r.right||"")} ${esc(strike)} ${esc(r.expiry||"")}</div></td>`
+    +`<td>${entry} → ${exit}</td><td class="${pcls}">${what}</td><td>${atWord(r.result)}</td>`
+    +`<td style="overflow-wrap:anywhere">${esc(r.gate||"")}</td></tr>`;
+}
+function atBlockHtml(kindKey,label,b){
+  if(!b) return "";
+  if(b.ok===false){
+    return `<div class="empty" style="color:var(--bad);text-align:left;padding:4px 0">${esc(label)}: `
+      +`${esc(b.note||"could not be read")} — not zero, unknown</div>`;
+  }
+  const c=b.counts||{};
+  if(!c.rows){
+    // Every row of this kind fell in a degraded window: say so, never "nothing recorded".
+    return c.excluded_degraded
+      ?`<div class="muted" style="font-size:10.5px;margin:2px 0"><b>${esc(label)}</b> ${n(c.excluded_degraded)} row(s) left out for degraded data</div>`:"";
+  }
+  const omitted=b.rows_omitted?` <span class="muted">(${esc(String(b.rows_omitted))} more not shown)</span>`:"";
+  const other=b.other_venue?` <span class="muted">(${esc(String(b.other_venue))} non-Webull round trip(s) not shown)</span>`:"";
+  const rows=(b.rows||[]).map(atRowHtml).join("");
+  return `<div style="margin:4px 0 8px"><div><b>${esc(label)}</b> `
+    +`<span class="muted" style="font-size:10.5px">${atCountsLine(kindKey,c)}</span>${omitted}${other}</div>`
+    +`<div style="overflow-x:auto"><table><thead><tr><th>Time</th><th>Contract</th>`
+    +`<th>In → out</th><th>${kindKey==="blocked"?"Underlying 30 / 60 min":"P&amp;L"}</th>`
+    +`<th>Result</th><th>Gate or why</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    +`<div class="muted" style="font-size:9.5px">${esc((b.rows&&b.rows[0]&&b.rows[0].pnl_basis)||"")}</div></div>`;
+}
+function atCeilingHtml(c){
+  if(!c||!c.used) return "";
+  const stopped=c.reached
+    ?` — recording stopped at ${c.reached_at?etStamp(c.reached_at):"—"}: picks after that are NOT recorded, so a quiet list below is not "no picks"`:"";
+  return `<div style="font-size:10.5px;color:${c.reached?"var(--warn)":"var(--dim)"}">${esc(c.label)}: `
+    +`${esc(String(c.used))} of ${c.max==null?"? (ceiling unreadable)":esc(String(c.max))} rows written${stopped}</div>`;
+}
+function atStrategyHtml(s){
+  const parts=AT_KIND_ORDER.map(([key,label])=>atBlockHtml(key,label,s.kinds&&s.kinds[key])).join("");
+  return `<div style="margin:6px 0"><div style="font-weight:600">${esc(s.name)}</div>`
+    +(parts||'<div class="muted" style="font-size:10.5px">no trade, what-if or blocked signal recorded (every source read answered)</div>')
+    +`</div>`;
+}
+function atDayHtml(day,which,showMarket){
+  const mine=(day.strategies||[]).filter(s=>(s.name==="long_term")===(which==="paper"));
+  const tot={};
+  for(const s of mine) for(const [key] of AT_KIND_ORDER){
+    const b=s.kinds&&s.kinds[key]; if(b&&b.ok!==false&&b.counts) tot[key]=(tot[key]||0)+(Number(b.counts.rows)||0);
+  }
+  const head=AT_KIND_ORDER.filter(([key])=>tot[key]).map(([key,label])=>`${esc(label.toLowerCase())} ${esc(String(tot[key]))}`).join(" · ")||"nothing recorded";
+  let html=`<div style="margin-top:12px;border-top:1px solid var(--line,#333);padding-top:6px">`
+    +`<div style="font-weight:600">${esc(day.date)}${day.is_today?" (today)":""} `
+    +`<span class="muted" style="font-size:10.5px">${esc(head)}</span></div>`;
+  if(showMarket) html+=(day.ceilings||[]).map(atCeilingHtml).join("");
+  html+=mine.map(atStrategyHtml).join("");
+  if(showMarket){
+    const d=day.desk, f=day.refusals;
+    if(d&&d.ok) html+=`<div class="muted" style="font-size:10.5px">desk readings: ${n(d.readings)}, ${n(d.with_intent)} with an intent`
+      +`${d.highest_confidence==null?"":`, highest confidence ${esc(String(d.highest_confidence))} (${esc(d.highest_signal||"")})`} — readings, not trades</div>`;
+    else if(d) html+=`<div class="empty" style="color:var(--bad);text-align:left;padding:2px 0">${esc(d.note||"desk readings could not be read")}</div>`;
+    if(f&&f.ok) html+=`<div class="muted" style="font-size:10.5px">refusals, market-wide (no strategy recorded): ${n(f.total)}`
+      +`${(f.by_rule||[]).length?" — "+(f.by_rule||[]).map(x=>`${esc(x.rule)} ${n(x.n)}`).join(", "):""}</div>`;
+    else if(f) html+=`<div class="empty" style="color:var(--bad);text-align:left;padding:2px 0">${esc(f.note||"refusals could not be read")}</div>`;
+  }
+  return html+`</div>`;
+}
+function allTradesHtml(d,which){
+  if(!d) return '<div class="muted" style="font-size:10px">/api/all_trades did not answer</div>';
+  if(d.available===false) return `<div class="empty">${esc(d.note||"all trades unavailable")}</div>`;
+  const showMarket=which!=="paper";
+  let html="";
+  if(d.cycle&&d.cycle.stale) html+=`<div class="cap warn">Not current: the bot's last check was `
+    +`${d.cycle.age_s==null?"never published":ago(d.cycle.age_s)+" ago"}; nothing below is newer.</div>`;
+  const dg=d.degraded||{};
+  html+=dg.ok===false
+    ?`<div class="cap warn">The degraded windows could not be read (${esc(dg.note||"unknown")}); nothing was left out as degraded.</div>`
+    :`<div class="cap">${n(dg.excluded_rows)} row(s) left out because their outcome fell in a window when the bot could not act (${n((dg.windows||[]).length)} window(s) in view). Paper fills are never left out.</div>`;
+  if(showMarket&&d.shadow_totals_note) html+=`<div class="cap">${esc(d.shadow_totals_note)}</div>`;
+  html+=`<div class="cap">Counts use only non-overlapping hold windows ("independent"); under ${n(d.floor)} independent trades a block says insufficient and shows no win rate. `
+    +`Listed rows are every row, a repeat of one contract and gate inside one hold window shown once with ×N. ${esc(d.lab_note||"")}</div>`;
+  html+=(d.days||[]).map(day=>atDayHtml(day,which,showMarket)).join("");
+  const sourceLines=(d.sources||[]).map(x=>{
+    const when=x.newest_row_at?`newest ${etStamp(x.newest_row_at)} (${ago(x.age_s)} old)`:"no row";
+    const flag=x.ok===false?` <span class="neg">${esc(x.note||"unread")}</span>`
+      :x.stale===true?' <span class="neg">NOT CURRENT</span>':x.stale===false?"":` <span class="muted">${esc(x.cadence_note||"")}</span>`;
+    return `<div class="muted" style="font-size:9.5px">${esc(x.label)} (${esc(x.table)}, ${esc(x.kind)}): ${when}${flag}</div>`;
+  }).join("");
+  return html+`<div style="margin-top:10px"><div class="muted" style="font-size:10px;font-weight:600">Sources</div>${sourceLines}</div>`;
+}
 // The learning loop's replay panel (LEARNING-LOOP T3.5): read straight from /api/rule_loop,
 // nothing computed here and nothing decided. Every figure is a virtual replay on recorded
 // data, never a paper trade; the label is in the heading, the first line and every row.
@@ -5944,9 +6083,19 @@ function renderProfileChip(st){
       ? `prod is running with drawdown ${pct(dd)} and daily ${pct(kill)}, both above the 30% ceiling`
       : `real-money limits: drawdown halt ${pct(dd)}, daily kill switch ${pct(kill)}`;
   }else{
-    chip(el,`paper — learning`,"");
-    el.title=`learning limits: drawdown halt ${pct(dd)}, daily kill switch ${pct(kill)}. `
-      +`Paper is allowed to lose more because its product is observations.`;
+    // PAPER-LOSS-HALTS-OFF: `st.paper_halts_off` is the SERVER's answer (the engine's own
+    // fail-closed reader). While it is true the two fractions are readings, not brakes, and a chip
+    // that quoted them as limits would describe stops that do not exist.
+    if(st.paper_halts_off===true){
+      chip(el,`paper — loss halts off`,"warn");
+      el.title=`learning limits, OFF on paper: the drawdown halt (${pct(dd)}) and the daily kill `
+        +`switch (${pct(kill)}) are readings only and stop nothing; the losing-days halt is off too. `
+        +`Prod keeps all three on.`;
+    }else{
+      chip(el,`paper — learning`,"");
+      el.title=`learning limits: drawdown halt ${pct(dd)}, daily kill switch ${pct(kill)}. `
+        +`Paper is allowed to lose more because its product is observations.`;
+    }
   }
 }
 
@@ -6070,8 +6219,14 @@ function renderAccount(acct){
     ...capitalAccountRows(acct)]);
   const sh=acct.friction_budget?Math.min(1,acct.friction_today/acct.friction_budget):0;
   $("frictionbar").style.width=(sh*100).toFixed(0)+"%";
-  $("frictionbar").style.background=sh>.9?"var(--bad)":sh>.6?"var(--warn)":"var(--accent)";
-  $("frictiontext").textContent=money(acct.friction_today)+" of "+money(acct.friction_budget);
+  // PAPER-LOSS-HALTS-OFF: with R7 off for long_term on paper the budget is a MEASURE of the day's
+  // spread, not a limit for that strategy, so a full bar is not drawn red or amber (a bar that
+  // looked like a wall would say a stop exists that does not).
+  const r7off=acct.paper_r7_off===true;
+  $("frictionbar").style.background=r7off?"var(--accent)"
+    :sh>.9?"var(--bad)":sh>.6?"var(--warn)":"var(--accent)";
+  $("frictiontext").textContent=money(acct.friction_today)+" of "+money(acct.friction_budget)
+    +(r7off?" — R7 is off for long_term on paper: a measure, not a limit for it":"");
   // One line under the float and the reserve, every amount a SERVED value:
   // `mandate_basis.shift.*` is the counted book's figure minus what the same
   // rows gave when simulated fills counted. If it moved the float equity, that
@@ -6188,22 +6343,29 @@ function renderDrawdown(d){
   // property that had in fact stopped the desk.
   const s=d.consecutive_losses||null;
   const sDays=s?(s.days||[]).length:0;
+  // PAPER-LOSS-HALTS-OFF: `d.paper_halts_off` is the SERVER's answer (the engine's own fail-closed
+  // reader). While true, `breached`, `armed` and `latched` describe a book or a file that stops
+  // nothing, so nothing below is coloured, bannered or worded as a halt: a reading, not a control.
+  const off=d.paper_halts_off===true;
+  const badIf=v=>(v&&!off)?"bad":"";
   const rows=[
     ["Float — committed to trading (start + added − taken out + reserve released)", money(d.float), ""],
     ["Reserve — profit set aside; only a release moves it back", money(d.reserve), d.reserve>=0.005?"pos":""],
     ["Float equity (realised) — what the rules size off", money(fe),
-     d.breached?"bad":near?"warn":""],
+     badIf(d.breached)||((near&&!off)?"warn":"")],
     ["Float equity (marked, open positions at last price)", money(mfe), ""],
-    ["Drawn down", (d.drawdown_fraction*100).toFixed(1)+"%", d.breached?"bad":near?"warn":""],
+    ["Drawn down", (d.drawdown_fraction*100).toFixed(1)+"%",
+     badIf(d.breached)||((near&&!off)?"warn":"")],
     ["Halt level ("+Math.round(d.halt_fraction*100)+"% of the float)", money(level), ""],
     ["Further realised loss before the halt", money(d.distance_to_halt),
-     d.breached?"bad":near?"warn":""],
+     badIf(d.breached)||((near&&!off)?"warn":"")],
   ];
+  if(off) rows.unshift(["Loss halts","OFF on paper — a reading, not a control: these numbers stop nothing","muted"]);
   if(s){
     // Shown even at zero, which is the point: "one losing day, and one is not
     // two" is what an operator needs BEFORE the second day, not after it.
     rows.push(["Losing days in a row", `${sDays} of ${s.required}`,
-               s.armed?"bad":(sDays>0?"warn":"")]);
+               (s.armed&&!off)?"bad":((sDays>0&&!off)?"warn":"")]);
     rows.push([`A losing day is a loss over ${(s.fraction*100).toFixed(0)}% of the float`,
                money(s.day_threshold_dollars), ""]);
   }
@@ -6224,7 +6386,8 @@ function renderDrawdown(d){
   const span=d.float-level;
   const left=disabled?1:(span>0?Math.max(0,Math.min(1,(fe-level)/span)):0);
   bar.style.width=(left*100).toFixed(1)+"%";
-  bar.style.background=(d.breached||d.armed||(s&&s.armed))?"var(--bad)"
+  bar.style.background=off?"var(--dim)"
+    :(d.breached||d.armed||(s&&s.armed))?"var(--bad)"
     :(disabled||near)?"var(--warn)":"var(--good)";
 
   // Two latches, each with its OWN clear command, and running the wrong one
@@ -6243,6 +6406,15 @@ function renderDrawdown(d){
     // would be this page asserting a safety property nobody built.
     notes.push((d.why||"no drawdown latch is wired")
       +" — these numbers are a reading, not a control.");
+  } else if(off){
+    // PAPER-LOSS-HALTS-OFF. Never "Not halted ... would stop new positions" (a stop that does not
+    // exist) and never a banner, even over an armed file: the engine ignores it while off.
+    notes.push(`The drawdown halt is OFF on paper (paper_loss_halts_enabled is false): the numbers `
+      +`above are a reading, not a control, and ${money(d.distance_to_halt)} of further realised `
+      +`loss would reach the level without stopping anything.`
+      +(d.armed?` A halt file is armed (${esc(String(d.armed_at||"").slice(0,19).replace("T"," "))} UTC) `
+          +`and is ignored; it is obeyed again when the switch is true.`:"")
+      +" Prod keeps this halt on.");
   } else if(disabled&&!d.armed){
     notes.push("The drawdown halt is DISABLED (drawdown_halt_fraction is 0): "
       +"no realised loss will stop new positions. The numbers above are a "
@@ -6289,6 +6461,10 @@ function renderDrawdown(d){
   } else if(s.latched===null){
     notes.push((s.why||"no losing-streak latch is wired")
       +" — the day count above is a reading, not a control.");
+  } else if(off){
+    notes.push(`The losing-streak halt is OFF on paper: ${sDays} of ${s.required} losing days in a row `
+      +`is a reading, not a control, and would stop nothing.`
+      +(s.armed?` A halt file is armed and is ignored; it is obeyed again when the switch is true.`:""));
   } else if(s.armed){
     banners.push(`<b>⚠ LOSING-STREAK HALT — NO NEW POSITION WILL BE OPENED</b><br>`
       +`${sDays} losing days in a row against a limit of ${s.required}. `
@@ -6659,6 +6835,13 @@ function globalAlerts(D){
   if(!dd||!dd.available){
     out.push({head:"HALT STATE UNKNOWN",cls:"warn",link:"paper",
       text:"/api/drawdown did not answer, so this page cannot say whether new positions are blocked."});
+  }else if(dd.paper_halts_off===true){
+    // PAPER-LOSS-HALTS-OFF: no red alert for a halt the engine does not obey. An armed file is
+    // said once, quietly, so it is not forgotten when the switch comes back on.
+    const sOff=dd.consecutive_losses;
+    if(dd.armed||(sOff&&sOff.armed))
+      out.push({head:"Loss halt file armed, ignored",quiet:true,link:"paper",
+        text:"a halt file is armed but the loss halts are off on paper, so nothing is stopped; it is obeyed again when paper_loss_halts_enabled is true."});
   }else{
     if(dd.armed)
       out.push({head:"DRAWDOWN HALT",cls:"dead",link:"paper",
@@ -8280,6 +8463,10 @@ async function refresh(){
   // strategy, drawn on both Paper Trading (long_term) and Shadow/Learning
   // (every other strategy plus the lab books) from this one read.
   D.sbx=await get("/api/shadow_learning/strategy_boxes");
+  // Every trade made or would-have-made (item 17, 18 Nov 2026): ONE read, drawn by two panels
+  // (long_term on Paper Trading, every other strategy on Shadow/Learning). Named `atr`, never
+  // `at`: `D.at` is the refresh clock the header and ~25 stamps read.
+  D.atr=await get("/api/data/all_trades?days=5");
   // Parameter-tuning proposals + demotion verdicts (TRADE-LEARNING-LOOP, 7 Nov 2026),
   // drawn only on the Shadow/Learning pane.
   D.pp=await get("/api/data/parameter_proposals");
@@ -8338,6 +8525,12 @@ function paint(D){
   });
   dr("shadow","strategy-boxes-shadow",()=>{
     $("strategy-boxes-shadow").innerHTML=strategyBoxesHtml(D.sbx,"shadow",D.pp);
+  });
+  dr("shadow","all-trades-shadow",()=>{
+    $("all-trades-shadow").innerHTML=allTradesHtml(D.atr,"shadow");
+  });
+  dr("paper","all-trades-paper",()=>{
+    $("all-trades-paper").innerHTML=allTradesHtml(D.atr,"paper");
   });
   dr("shadow","parameter-proposals",()=>{
     $("parameter-proposals").innerHTML=parameterProposalsHtml(D.pp);

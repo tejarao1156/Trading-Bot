@@ -83,6 +83,7 @@ __all__ = [
     "pick_contract",
     "profile_from_config",
     "read_direction",
+    "same_day_only_from_config",
 ]
 
 LONG_TERM = "long_term"
@@ -180,6 +181,12 @@ class LongTermProfile:
     max_hold_days: int
     max_fires_per_day: int
     event_flatten_lead_days: int
+    same_day_only: bool = False
+    """Sell every lot the day it is bought (LONG-TERM-SAME-DAY, 18 Nov 2026): ``long_term_exits.
+    decide`` gains its last rung and the engine refuses a new entry in the last minutes before the
+    flatten. **Defaults to False when a profile is built directly** (a test, a replay, a hand-built
+    value: those are the old overnight rule, unchanged); :func:`profile_from_config` reads the
+    configuration, whose paper default is True."""
 
 
 _RANGES: dict[str, tuple[float, float]] = {
@@ -200,6 +207,7 @@ never to whatever the bad value would have meant."""
 
 _FIRES_KEY = "long_term_max_fires_per_day"
 _FIRES_BOUND = 10
+_SAME_DAY_KEY = "long_term_same_day_only"
 
 _REPORTED: set[tuple[str, str]] = set()
 
@@ -233,6 +241,27 @@ def _fires_cap(config: Mapping) -> int:
     return min(int(raw), _FIRES_BOUND)
 
 
+def same_day_only_from_config(config: Mapping) -> bool:
+    """Whether ``config`` says a ``long_term`` lot is sold the day it is bought.
+
+    A strict bool. A key the configuration lacks, or a value that is not a bool, is read as the
+    SHIPPED default (True) and said once: the safer reading, the one that adds a sale, and the one
+    ``config.LONG_TERM_SAME_DAY_PINNED`` holds on a prod profile. ``in`` is asked first so a
+    frozen configuration (which raises on a missing key) answers the default too. Never raises."""
+    default = bool(DEFAULTS[_SAME_DAY_KEY])
+    try:
+        raw = config[_SAME_DAY_KEY] if _SAME_DAY_KEY in config else default  # noqa: SIM401 -- a frozen configuration's .get raises on a missing key
+    except Exception:
+        raw = default
+    if type(raw) is not bool:
+        if (_SAME_DAY_KEY, repr(raw)) not in _REPORTED:
+            _REPORTED.add((_SAME_DAY_KEY, repr(raw)))
+            log.error("%s=%r is not true or false; the long-term strategy uses the shipped %s "
+                      "instead", _SAME_DAY_KEY, raw, default)
+        return default
+    return raw
+
+
 def profile_from_config(config: Mapping) -> LongTermProfile:
     """The profile from ``config``. Never raises; a bad dial is the shipped default, a bad fires
     cap is zero entries."""
@@ -247,6 +276,7 @@ def profile_from_config(config: Mapping) -> LongTermProfile:
         max_hold_days=int(_number(config, "long_term_max_hold_days")),
         max_fires_per_day=_fires_cap(config),
         event_flatten_lead_days=int(_number(config, "long_term_event_flatten_lead_days")),
+        same_day_only=same_day_only_from_config(config),
     )
 
 

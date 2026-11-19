@@ -80,6 +80,36 @@ entries elsewhere, CLAUDE.md included, still name the paths they had before.
 | `long_term_max_hold_days` (builder's own addition) | `45` | -- | 14-90 |
 | `long_term_max_fires_per_day` | `2` | moot | 1-5 |
 | `long_term_event_flatten_lead_days` | `3` | -- | 1-10 |
+| `long_term_same_day_only` (18 Nov 2026, section 4b) | `True` | `True` (`LONG_TERM_SAME_DAY_PINNED`) | bool |
+
+## 4b. Same-day sale (LONG-TERM-SAME-DAY, 18 Nov 2026)
+
+Paper account only. Plan: `docs/PLAN-2026-11-18-EVENING-BUILD.md` section 6.4. This **supersedes,
+for paper `long_term`, the 27 Oct hold of "2 weeks to a month"**: with `long_term_same_day_only`
+True (the paper default) a lot is sold the day it is bought. The 45-day ceiling and the 3-day event
+flatten stay as backstops for a lot whose sale did not fill.
+
+* **Exit side.** `long_term_exits.decide` has a last rung, `LongTermExitReason.SESSION_END`
+  (`long_term_session_end`), after the target and the stop. It is due when the lot opened on an
+  earlier Eastern day (sold at the first fresh printed bid) or when `now` is inside the flatten
+  window (`close_before_end_min`: 20 minutes before the close, 30 on the two days before a
+  release, from the exchange calendar, so 12:40 on a 13:00 half day). A due lot with no fresh
+  printed bid HOLDS and its `exit_detail` says "same-day sale due, no fresh printed bid"; it is
+  asked again every cycle. A fault in the rung's own reading holds and says so, and cannot skip
+  the target or the stop. `close_before_end_min=None` means "no window" (the two callers in
+  `parameter_candidates.py` pass none). The sale is a must-fill offer (`MUST_FILL_REASONS`, twice
+  `exit_first_concession_ticks`); the -20% stop keeps its own concession.
+* **Entry side.** No new `long_term` entry in the last `LONG_TERM_LAST_ENTRY_BUFFER_MIN` (10)
+  minutes before the flatten, applied per intent in the engine's candidate loop while the switch is
+  True. With 60-second cycles it refuses from 15:29:00 (15:19:00 before a release, 12:29:00 on a half
+  day). A refused candidate leaves no `long_term_prediction` row.
+* **Learning loop.** `rules/bases.py` writes the `long_term` base from the key (same-day: flat by
+  the flatten's 370 minutes; otherwise the 45-day overnight hold); `long_term_profile_for` takes
+  `same_day_only` from the rule's own `exit.overnight`. `long_term@flat1540` equalled the new base and
+  was deleted; `long_term@overnight` (the rule paper ran before) is an observed rule.
+* **Rollback.** One row to SET: `long_term_same_day_only` false (`LONG_TERM_SAME_DAY_ROLLBACK`,
+  kept by `standing_rollback_rows`), then a restart. A prod profile holds the key at True.
+* **Not claimed: any edge.** The replay has no stable sign; this is the operator's risk rule.
 
 ## 5. Rollback
 

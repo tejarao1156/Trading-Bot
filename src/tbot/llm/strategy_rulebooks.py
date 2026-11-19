@@ -100,8 +100,11 @@ _RULEBOOKS: dict[str, str] = {
         "its daily fire cap is spent; or when nothing in the DTE/delta/cost/liquidity band "
         "survives, including a full capital envelope. Selling lives in a separate module "
         "(tbot.paper_trading.risk.long_term_exits): broadly a flat take-profit fraction "
-        "(default 15%) or stop fraction (default 20%), a 45-day max hold, and an early flatten "
-        "ahead of an earnings/deliveries event."
+        "(default 15%) or stop fraction (default 20%); while long_term_same_day_only is on (the "
+        "paper default since 18 Nov 2026) every lot is also sold the day it is bought, inside the "
+        "session-end flatten window, and no new entry opens in the last 10 minutes before it; a "
+        "45-day max hold and an early flatten ahead of an earnings/deliveries event remain as "
+        "backstops."
     ),
     "signal_desk": (
         "Runs five signal generators from the Strategy Lab's own research library, each also "

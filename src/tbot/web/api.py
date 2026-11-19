@@ -47,7 +47,7 @@ from tbot.compute.gex import compute_gex, gamma_profile, zero_gamma_level
 from tbot.compute.polarity import direction_for_cluster
 from tbot.compute.timeto import market_date
 from tbot.compute.watchlist import MIN_SAMPLE, Trigger
-from tbot.config import DEFAULTS, PAPER
+from tbot.config import DEFAULTS, PAPER, paper_loss_halts_off, paper_r7_off
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.events import (
     Timing,
@@ -6075,6 +6075,7 @@ def _shadow_pnl_payload(state: DashboardState, now: dt.datetime) -> dict[str, An
     not built here.
     """
     from tbot.learning.tier_promotion import STRATEGY_TAGS, promoted_strategies
+    from tbot.storage.shadow import COUNTERFACTUAL_SIGNALS
 
     if state.conn is None:
         return {"available": False, "note": "no ledger attached"}
@@ -6089,10 +6090,16 @@ def _shadow_pnl_payload(state: DashboardState, now: dt.datetime) -> dict[str, An
             "week": _shadow_pnl_window(ro, start=monday, end=today),
             "all_time": _shadow_pnl_window(ro, start=None, end=today),
         }
+        # The counterfactual rows (the drive's confidence refusals, the rich-lifted rows, the
+        # arms) are what-ifs, not shadow trades: counted here they raised the headline "Open"
+        # total past the sum of the per-strategy opens (23 against 1 on 18 Nov 2026, 22 of them
+        # what-if rows). `COUNTERFACTUAL_SIGNALS` is the one list of them (item 17, fix (a)).
+        marks = ",".join("?" for _ in COUNTERFACTUAL_SIGNALS)
         open_rows = ro.execute(
             "SELECT signal, COUNT(*) AS n FROM shadow_prediction "
             "WHERE resolved = 0 AND signal != 'long_term' "
-            "GROUP BY signal").fetchall()
+            f"AND (signal IS NULL OR signal NOT IN ({marks})) "
+            "GROUP BY signal", COUNTERFACTUAL_SIGNALS).fetchall()
         seen = {r["signal"] for r in windows["all_time"]["by_signal"]}
         # A strategy absent here is "no row in THIS table", never "did
         # nothing" -- CLAUDE.md section 2: unknown is not zero.
@@ -7108,6 +7115,62 @@ def _exit_arms_payload(state: DashboardState, view: CycleView,
     base["last_write_age_s"] = (round(max(0.0, (now - last).total_seconds()), 1)
                                 if last is not None else None)
     return base
+
+
+AllTradesDays = Annotated[int, Query(ge=1, le=10)]
+"""``?days=`` of ``/api/all_trades``: how many exchange sessions, newest first. Bounded like
+``Limit``: a request outside 1 to 10 is a 422."""
+
+
+def _all_trades_payload(state: DashboardState, view: CycleView, now: dt.datetime,
+                        days: int) -> dict[str, Any]:
+    """The body of ``GET /api/all_trades``. Never raises.
+
+    Item 17 (18 Nov 2026): every trade the bot made or would have made, in four kinds that are
+    never blended (:mod:`tbot.web.trades_view`). Two reads, kept apart on purpose:
+
+    * the paper round trips through ``read_round_trips(state.conn)``, OUTSIDE ``_ro_read``: it
+      takes ``write_lock()``, and inside the read-only block it would hold the dashboard's
+      private lock while it waited for the trading loop's write (the same reason ``/api/trades``
+      reads it there);
+    * every other table, in ONE ``_ro_read`` on the private read-only connection.
+
+    Both are cached per (published view, Eastern date) by :func:`_ledger_cached` and hold rows
+    and instants only: every age is computed here, per request, so a stalled loop cannot freeze
+    one. ``available: false`` with the reason in words when the ledger cannot be read, never an
+    empty list.
+    """
+    from tbot.web import trades_view
+
+    if state.conn is None:
+        return {"available": False, "days": [], "note": "no ledger attached; nothing to read"}
+    today = market_date(now)
+    day_list = trades_view.session_days(now, days)
+
+    def read_trips() -> tuple[bool, Any]:
+        read = read_round_trips(state.conn)
+        if read is None:
+            return False, "the trade ledger could not be read"
+        return True, read[0]
+
+    trips_ok, trips = _ledger_cached(state, "all_trades_trips", view, today, read_trips)
+    ok, facts = _ledger_cached(
+        state, f"all_trades:{days}", view, today,
+        lambda: _ro_read(state, lambda ro: trades_view.read_facts(ro, day_list)))
+    if not ok:
+        return {"available": False, "days": [], "note": facts}
+    if not facts.complete:
+        # A source that failed is read again on the next request, not held for the cycle.
+        state._ledger_cache.pop(f"all_trades:{days}", None)
+    out = trades_view.build(None, trips if trips_ok else None, now=now, days=days,
+                            stale_cycles=EXIT_ARMS_STALE_CYCLES, config=state.config,
+                            facts=facts)
+    cycle_s = _cycle_seconds(state.config)
+    age = (round(max(0.0, (now - view.at).total_seconds()), 1) if view.at is not None else None)
+    out["cycle"] = {"at": view.at.astimezone(ET).isoformat() if view.at is not None else None,
+                    "age_s": age, "cycle_seconds": cycle_s,
+                    "stale": bool(age is None or age > EXIT_ARMS_STALE_CYCLES * cycle_s)}
+    return out
 
 
 # ---- the pre-market call, as the panel draws it (PM-B) ----
@@ -9987,6 +10050,12 @@ def create_app(state: DashboardState) -> FastAPI:
             "drawdown_halt_fraction": state.config.get("drawdown_halt_fraction"),
             "kill_switch_daily_loss_fraction":
                 state.config.get("kill_switch_daily_loss_fraction"),
+            # PAPER-LOSS-HALTS-OFF (18 Nov 2026): whether the three loss halts and R7 are OFF on
+            # this paper profile, from the SAME fail-closed readers the engine uses. The limits
+            # chip above reads these so a 0.80 drawdown halt that stops nothing is not shown as a
+            # brake that is on.
+            "paper_halts_off": paper_loss_halts_off(state.config),
+            "paper_r7_off": paper_r7_off(state.config),
         }
 
     @app.get("/api/drawdown")
@@ -10005,16 +10074,23 @@ def create_app(state: DashboardState) -> FastAPI:
         """
         pf = state.portfolio
         halt = state.drawdown_halt
+        # PAPER-LOSS-HALTS-OFF (18 Nov 2026): said on every answer, from the same fail-closed
+        # readers the engine uses. While True the numbers below are READINGS: the engine does not
+        # arm, write or obey a latch, so `breached`, `latched` and `armed` describe a book or a
+        # file that stops nothing, and the page must not draw them as a halt.
+        paper_flags = {"paper_halts_off": paper_loss_halts_off(state.config),
+                       "paper_r7_off": paper_r7_off(state.config)}
         if pf is None:
             return {"available": False,
                     "why": "no book is published to this page yet",
-                    "clear_command": CLEAR_COMMAND}
+                    "clear_command": CLEAR_COMMAND, **paper_flags}
         fs = float_state(pf, state.config, state.view.marks)
         payload: dict[str, Any] = {
             "available": True,
             "clear_command": CLEAR_COMMAND,
             **fs.as_json(),
             "consecutive_losses": _streak_payload(state, pf),
+            **paper_flags,
         }
         if halt is None:
             # Not wired, and said so. An engine with the numbers and no latch
@@ -10145,6 +10221,11 @@ def create_app(state: DashboardState) -> FastAPI:
             "capital": capital_block,
             "per_trade_cap": cap,
             "per_trade_cap_basis": cap_basis,
+            # PAPER-LOSS-HALTS-OFF (18 Nov 2026): R7 is not enforced for a real-tier long_term buy
+            # on this paper profile, so `friction_budget` above is a measure, not a gate for that
+            # strategy. The page's friction bar reads these.
+            "paper_halts_off": paper_loss_halts_off(state.config),
+            "paper_r7_off": paper_r7_off(state.config),
         }
         # The book is exactly as old as its OLDEST mark: said once, beside the equity it
         # qualifies. Only the lots that HAVE a mark are dated (`unpriceable` names the rest),
@@ -12903,6 +12984,23 @@ def create_app(state: DashboardState) -> FastAPI:
             return {"available": False, "arms": None, "enabled": None,
                     "switched_off": False,
                     "note": f"the exit arms could not be read: {type(exc).__name__}"}
+
+    @app.get("/api/all_trades")
+    def all_trades(days: AllTradesDays = 5) -> dict[str, Any]:
+        """Every trade made or would-have-made, by kind, for the last ``days`` sessions.
+
+        Item 17. Four kinds, never blended: ``paper`` (real Webull round trips, after fees),
+        ``shadow`` (own picks the risk rules allowed), ``what_if`` (counterfactuals and picks a
+        named gate stopped) and ``blocked`` (signals that never reached a priced row). Independent
+        counts per day, "insufficient" under 30, degraded windows excluded and counted, capped
+        writers' ceilings and every source's own age. Read-only: no write path.
+        """
+        try:
+            return _all_trades_payload(state, state.view, dt.datetime.now(dt.UTC), days)
+        except Exception as exc:                    # a panel never raises
+            log.exception("all trades not readable")
+            return {"available": False, "days": [],
+                    "note": f"the trades could not be read: {type(exc).__name__}"}
 
     @app.get("/api/premarket")
     def premarket() -> dict[str, Any]:

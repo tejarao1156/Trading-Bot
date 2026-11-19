@@ -449,3 +449,4 @@ tbot.shadow_learning.rules.stats:student_t_quantile  # pending LEARNING-LOOP: us
 tbot.shadow_learning.rules.stats:studentised_bootstrap_p  # pending LEARNING-LOOP: used by the stage gates, task T3.2 (canary, confidence sequence, S6 p) and the history screen, task T2.6
 tbot.shadow_learning.rules.stats:wilson_interval  # pending LEARNING-LOOP: used by the stage gates, task T3.2 (canary, confidence sequence, S6 p) and the history screen, task T2.6
 tbot.shadow_learning.rules.stats:DetectableEffect  # pending LEARNING-LOOP: used by the stage gates, task T3.2 (canary, confidence sequence, S6 p) and the history screen, task T2.6
+tbot.web.trades_view:build_day  # pending G-I18: scripts/eod_review.py (item 18 of the 18 Nov 2026 evening plan) calls it, so the page and the end-of-day report run one function

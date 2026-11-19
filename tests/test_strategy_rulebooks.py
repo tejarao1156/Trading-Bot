@@ -188,6 +188,22 @@ def test_long_term_exit_defaults_match_the_rulebooks_broad_summary():
     assert DEFAULTS["long_term_max_hold_days"] == 45
 
 
+def test_long_term_rulebook_said_nothing_of_the_same_day_sale():
+    """LONG-TERM-SAME-DAY (18 Nov 2026): the rulebook the council reads must say paper sells every
+    lot the day it is bought, name the switch, and agree with the shipped default and the reason
+    enum; the 45-day hold stays named, as the backstop it now is."""
+    from tbot.paper_trading.risk.long_term_exits import (
+        LONG_TERM_LAST_ENTRY_BUFFER_MIN,
+        LongTermExitReason,
+    )
+    text = STRATEGY_RULEBOOKS["long_term"]
+    assert DEFAULTS["long_term_same_day_only"] is True
+    assert "long_term_same_day_only" in text and "sold the day it is bought" in text
+    assert f"last {LONG_TERM_LAST_ENTRY_BUFFER_MIN} minutes" in text
+    assert "45-day max hold" in text and "backstops" in text
+    assert LongTermExitReason.SESSION_END.value == "long_term_session_end"
+
+
 def test_signal_desk_excludes_clock_and_names_the_five_it_runs():
     """The rulebook names five generators and says nothing about a sixth. `LIVE_SIGNALS` is
     the module's own list of what it actually runs."""

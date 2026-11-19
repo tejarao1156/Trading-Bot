@@ -163,3 +163,32 @@ def test_the_parameter_council_says_unread_not_zero_without_the_long_term_table(
         {"long_term", "opening_drive"})
     assert "long_term" not in rows
     assert len(rows["opening_drive"]) == 1
+
+
+def test_the_all_trades_view_reads_long_term_from_its_own_table(ledger):
+    """The all-trades view (item 17, 18 Nov 2026) reads `long_term`'s what-ifs from
+    `long_term_prediction` and every other strategy from `shadow_prediction`. Pointed at the shared
+    table alone it would show `long_term` as having done nothing: "looked in the wrong table"."""
+    import sqlite3
+
+    from tbot.web import trades_view
+
+    conn, path = ledger
+    _seed(conn)
+    ro = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    ro.row_factory = sqlite3.Row
+    try:
+        out = trades_view.build(ro, [], now=OPENED + dt.timedelta(hours=6), days=1,
+                                stale_cycles=3, config={})
+    finally:
+        ro.close()
+    blocks = {s["name"]: s["kinds"] for s in out["days"][0]["strategies"]}
+    lt = blocks["long_term"]["what_if"]
+    assert sorted(r["contract"] for r in lt["rows"]) == [
+        "TSLA261204C00420000", "TSLA261204C00425000", "TSLA261204C00430000"]
+    assert {r["source_table"] for r in lt["rows"]} == {"long_term_prediction"}
+    od = blocks["opening_drive"]["shadow"]
+    assert [r["contract"] for r in od["rows"]] == ["TSLA261106C00435000"]
+    assert {r["source_table"] for r in od["rows"]} == {"shadow_prediction"}
+    sources = {(s["table"], s["kind"]): s for s in out["sources"]}
+    assert sources[("long_term_prediction", "what_if")]["rows_read"] == 3
