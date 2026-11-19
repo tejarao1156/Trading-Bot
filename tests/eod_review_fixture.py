@@ -14,7 +14,13 @@ from tbot.market_calendar import ET
 from tbot.research.eod_review import Bar
 from tbot.research.option_book_replay import BookQuote, BookSnapshot
 from tbot.storage.db import connect, migrate
-from tbot.storage.shadow import SHADOW_PREDICTION_TABLE, PredictionRow
+from tbot.storage.shadow import (
+    SHADOW_PREDICTION_TABLE,
+    PredictionRow,
+    prediction_table_for,
+    record_shadow_candidate,
+    resolve_prediction,
+)
 
 DAY = dt.date(2026, 11, 18)                         # Wednesday, a full session
 OPEN = dt.datetime(2026, 11, 18, 9, 30, tzinfo=ET)
@@ -23,13 +29,13 @@ AFTER_CLOSE = dt.datetime(2026, 11, 18, 17, 0, tzinfo=ET)
 
 
 def prediction(*, at: dt.datetime, hold_h: float = 1.0, occ: str = "TSLA261204C00400000",
-               signal: str = "opening_drive", risk_allowed: bool = True,
+               right: str = "C", signal: str = "opening_drive", risk_allowed: bool = True,
                refusing_rule: str | None = None, resolved: bool = True, resolution: str | None = "WIN",
                pnl: float | None = 10.0, table: str = SHADOW_PREDICTION_TABLE,
                rid: int = 1) -> PredictionRow:
     due = at + dt.timedelta(hours=hold_h)
     return PredictionRow(
-        id=rid, cycle_at=at, market_date=at.astimezone(ET).date(), rank=1, occ_symbol=occ, right="C",
+        id=rid, cycle_at=at, market_date=at.astimezone(ET).date(), rank=1, occ_symbol=occ, right=right,
         strike=400.0, expiry=dt.date(2026, 12, 4), dte=16, entry_price=1.3, bid=1.1, ask=1.3, mid=1.2,
         delta=0.3, gamma=0.01, theta=-0.5, vega=0.1, iv=0.5, spot=385.0, spot_source="t", signal=signal,
         confidence=0.5, hold_hours=hold_h, risk_allowed=risk_allowed, refusing_rule=refusing_rule,
@@ -114,3 +120,33 @@ def snapshot(quotes: list[BookQuote], *, key: str = "k1", source: str = "webull_
              at: dt.datetime | None = None) -> BookSnapshot:
     return BookSnapshot(taken_at=at or dt.datetime(2026, 11, 18, 15, 0, tzinfo=dt.UTC), snapshot_key=key,
                         source=source, session_date=DAY, quotes={q.occ_symbol: q for q in quotes})
+
+
+def seed(path: Path, fill) -> Path:
+    """Open the ledger with the bot's own connection, let ``fill(conn)`` write rows, and leave it in
+    rollback-journal mode with no side files."""
+    conn = connect(path)
+    fill(conn)
+    conn.commit()
+    conn.execute("PRAGMA journal_mode=DELETE")
+    conn.close()
+    return path
+
+
+def add_prediction(conn, *, at: dt.datetime, signal: str, refusing_rule: str | None = None,
+                   risk_allowed: bool = False, right: str = "P", occ: str = "TSLA261218P00350000",
+                   hold_h: float = 1.0, resolve: tuple[str, float] | None = None) -> None:
+    """One prediction row written by the bot's own writer (long_term rows land in their own table)."""
+    record_shadow_candidate(
+        conn, cycle_at=at, market_date=at.astimezone(ET).date(), rank=1, occ_symbol=occ, root="TSLA",
+        right=right, strike=350.0, expiry=dt.date(2026, 12, 18), dte=30, entry_price=9.2, bid=9.0, ask=9.2,
+        mid=9.1, delta=-0.3, gamma=0.01, theta=-0.1, vega=0.1, iv=0.5, spot=385.0, spot_source="t",
+        signal=signal, confidence=0.5, hold_hours=hold_h, risk_allowed=risk_allowed,
+        refusing_rule=refusing_rule, quantity=1, resolve_after=at + dt.timedelta(hours=hold_h))
+    if resolve is not None:
+        table = prediction_table_for(signal)
+        row = conn.execute(f"SELECT id FROM {table} WHERE cycle_at = ? AND occ_symbol = ?",
+                           (at.astimezone(dt.UTC).isoformat(), occ)).fetchone()
+        resolve_prediction(conn, int(row["id"]), exit_at=at + dt.timedelta(hours=hold_h), exit_price=9.0,
+                           exit_source="book", pnl_dollars=resolve[1], pnl_pct=None, resolution=resolve[0],
+                           table=table)

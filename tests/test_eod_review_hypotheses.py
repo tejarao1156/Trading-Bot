@@ -41,8 +41,8 @@ def _funnels(**stages: dict[str, int]) -> dict[str, er.Funnel]:
     return funnels
 
 
-def _sample(strategy: str, *, n=0, wins=0, net=0.0, what_if=(0, 0, 0.0), sessions=1, recent=()):
-    return er.DaySample(strategy, n, wins, net, *what_if, sessions, tuple(recent))
+def _sample(strategy: str, *, n=0, wins=0, net=0.0, what_if=(0, 0, 0.0), sessions=1, recent=(), worst=None):
+    return er.DaySample(strategy, n, wins, net, *what_if, sessions, tuple(recent), 0, 0, worst)
 
 
 def _samples(**overrides: er.DaySample) -> dict[str, er.DaySample]:
@@ -133,7 +133,7 @@ def test_a_shadow_line_was_written_without_its_sample_or_value():
         (_samples(opening_drive=_sample("opening_drive", what_if=(5, 0, -112.0))),
          _funnels(opening_drive={"refused_confidence": 110, "no_signal": 31}, signal_desk={"below_bar": 82}),
          [_drive_stream()]),
-        (_samples(macd_rsi=_sample("macd_rsi", n=2, wins=0, net=-30.0, recent=(-30.0,))),
+        (_samples(macd_rsi=_sample("macd_rsi", n=2, wins=0, net=-30.0, recent=(-30.0,), worst=("macd_rsi", "C"))),
          _funnels(macd_rsi={"no-signal": 70}), []),
         (_samples(signal_desk=_sample("signal_desk", n=1, wins=1, net=12.0, recent=(12.0,))), _funnels(), []),
         (_samples(), _funnels(), []),
@@ -228,11 +228,11 @@ def test_a_step_was_not_on_the_grid():
     assert er.key_grid("macd_rsi_rsi_low")[:3] == (lo, hi, pytest.approx(0.02 * (hi - lo)))
     assert er.next_value("macd_rsi_rsi_low", 30.0, "looser") == pytest.approx(30.7)
     assert er.next_value("macd_rsi_rsi_low", 30.0, "tighter") == pytest.approx(29.3)
-    assert er.next_value("opening_drive_move_threshold", 0.0015, "looser") == pytest.approx(0.00051, abs=1e-6)
+    assert er.next_value("opening_drive_move_threshold", 0.0015, "looser") == pytest.approx(0.00135)  # a tenth
     assert er.next_value("signal_desk_macd_cross_floor", 0.2, "looser") == pytest.approx(0.214)
     cap = er.next_value("shadow_confidence_refusal_max_rows_per_day", 100, "looser")
-    assert cap == 150 and isinstance(cap, int)                   # a count stays a whole number, a step of 50
-    assert er.next_value("shadow_confidence_refusal_max_rows_per_day", 100, "tighter") == 50
+    assert cap == 110 and isinstance(cap, int)                   # a count stays a whole number, a tenth of 100
+    assert er.next_value("shadow_confidence_refusal_max_rows_per_day", 100, "tighter") == 90
     assert "this review's own grid" in er.key_grid("shadow_confidence_refusal_max_rows_per_day")[3]
     # at the end of the grid there is no next value
     assert er.next_value("macd_rsi_rsi_low", hi, "looser") is None
@@ -250,7 +250,7 @@ def test_the_line_for_each_action_and_why_it_was_chosen():
     # the recorder hit its cap: the cap key, with the would-be trades as evidence
     assert lines["opening_drive"].action == "loosen"
     assert lines["opening_drive"].key == "shadow_confidence_refusal_max_rows_per_day"
-    assert lines["opening_drive"].value == 150
+    assert lines["opening_drive"].value == 110
     assert "would-be trades: n=5 independent, 0 wins" in lines["opening_drive"].evidence
     # views under the act bar: the floor, and the line says what the step cannot fix
     assert lines["signal_desk"].key == "signal_desk_macd_cross_floor"
@@ -267,8 +267,8 @@ def test_the_line_for_each_action_and_why_it_was_chosen():
                                               settings={}))
     assert unread["macd_rsi"].action == "keep" and "could not be read" in unread["macd_rsi"].reason
     lost = _by_strategy(er.hypothesis_lines(
-        _samples(macd_rsi=_sample("macd_rsi", n=3, wins=1, net=-20.0, recent=(5.0, -20.0))), _funnels(), [], GOOD,
-        settings=SETTINGS))
+        _samples(macd_rsi=_sample("macd_rsi", n=3, wins=1, net=-20.0, recent=(5.0, -20.0), worst=("macd_rsi", "C"))),
+        _funnels(), [], GOOD, settings=SETTINGS))
     assert lost["macd_rsi"].action == "tighten" and lost["macd_rsi"].value < lost["macd_rsi"].current
     won = _by_strategy(er.hypothesis_lines(
         _samples(macd_rsi=_sample("macd_rsi", n=3, wins=2, net=20.0, recent=(20.0,))), _funnels(), [], GOOD,

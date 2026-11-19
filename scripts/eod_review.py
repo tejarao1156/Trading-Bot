@@ -57,14 +57,17 @@ def _trades_by_kind(conn: object, day: dt.date, now: dt.datetime, settings: dict
 
 
 def _previous_changes(out_dir: Path, day: dt.date) -> list[er.Change]:
-    """The ``changes`` block of the newest earlier report in ``out_dir``."""
+    """The ``changes`` block of the newest earlier report in ``out_dir`` and of the report of ``day`` itself when
+    it is already there (a second run the same evening overwrites it, and must keep what it recorded)."""
     earlier = sorted(p for p in out_dir.glob("????-??-??.md") if p.stem < day.isoformat())
-    if not earlier:
-        return []
-    try:
-        return er.parse_changes(earlier[-1].read_text(encoding="utf-8"))
-    except OSError:
-        return []
+    paths = ([earlier[-1]] if earlier else []) + [out_dir / f"{day.isoformat()}.md"]
+    changes: list[er.Change] = []
+    for path in paths:
+        try:
+            changes.extend(er.parse_changes(path.read_text(encoding="utf-8")))
+        except OSError:
+            continue
+    return changes
 
 
 def _write_atomic(path: Path, text: str) -> None:
