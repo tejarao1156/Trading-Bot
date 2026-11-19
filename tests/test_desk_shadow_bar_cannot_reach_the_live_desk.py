@@ -69,7 +69,8 @@ def test_the_boot_report_and_the_recorder_import_no_order_path():
 def test_the_engine_does_not_import_the_recorder():
     """`engine.py` never imports the learning loop's recorder, so a staged what-if cannot be
     reached from the order path."""
-    for path in (SRC / "engine.py", *(SRC / "risk").glob("*.py")):
+    for path in (SRC / "engine.py", *(SRC / "risk").glob("*.py"),
+                 *(SRC / "paper_trading" / "risk").glob("*.py")):
         assert "tbot.learning.shadow" not in _imports(path), path
 
 

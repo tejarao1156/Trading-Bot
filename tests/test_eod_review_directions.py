@@ -120,7 +120,7 @@ def test_a_lower_macd_cross_floor_was_called_looser_but_weakened_every_cross(vie
     assert er.next_value(key, 0.0, "tighter") is None                      # 0.0 is already the strictest end
 
 
-# ------------------------------------------------------------------ macd_rsi (compute/macd_rsi.py)
+# ------------------------------------------------------------------ macd_rsi (shadow_learning/compute/macd_rsi.py)
 def test_a_higher_macd_rsi_rsi_low_was_called_looser_but_fired_less():
     """macd_rsi.py:610 `call = (r.rsi <= profile.rsi_low and ...)`: a HIGHER low fires more calls."""
     key = "macd_rsi_rsi_low"

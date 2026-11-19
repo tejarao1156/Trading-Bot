@@ -1125,8 +1125,8 @@ LOOSER_SIGN: dict[str, int] = {
     # learning/shadow.py:805  `if used >= ceiling: stats.rows_over_ceiling += 1` (no row is written)
     "shadow_confidence_refusal_max_rows_per_day": +1,
 }
-"""Which way each shadow key loosens, read from the code that uses it (``compute/macd_rsi.py``,
-``research/lab_signals.py``, ``learning/shadow.py``). A test holds that every allow-list key has one."""
+"""Which way each shadow key loosens, read from the code that uses it (``shadow_learning/compute/macd_rsi.py``,
+``shadow_learning/research/lab_signals.py``, ``learning/shadow.py``). A test holds that every allow-list key has one."""
 
 REVIEW_GRIDS: dict[str, tuple[float, float, float]] = {
     "shadow_confidence_refusal_max_rows_per_day": (1, 390, 50),

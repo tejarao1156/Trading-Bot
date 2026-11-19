@@ -762,6 +762,12 @@ KNOWN_READERS = {
         "risk_allowed is 1; `sources` is keyed per (table, kind) so a counterfactual row never "
         "stands for the bot's own newest pick (the mistake "
         "test_a_confidence_refusal_row_made_the_shadow_page_look_fresh names)"),
+    "src/tbot/research/eod_review.py": (
+        "the end-of-day review (item 18, 18 Nov 2026): reads shadow_prediction directly and "
+        "through trades_view.build_day. It decides every counterfactual by NAME: a "
+        "COUNTERFACTUAL_SIGNALS row (the rich-lifted row included) or a risk-refused row is a "
+        "what-if stream, never the strategy's own record (eod_review.py, the stream classifier); "
+        "its per-strategy samples count only own-tag rows with risk_allowed 1"),
     "scripts/shadow_report.py": "the report: per signal, the block is its own",
     "src/tbot/learning/tier_promotion.py": (
         "the promotion gate: filters on the EXACT real strategy tags "

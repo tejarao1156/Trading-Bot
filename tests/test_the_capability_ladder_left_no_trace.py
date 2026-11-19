@@ -449,6 +449,10 @@ ALLOWED_SCOPES = {
     "storage/health_log.py": {"<module>", "record_capability_event",
                               "capability_events"},
     "app.py": {"<module>", "_record_capability", "_print_status"},
+    # The end-of-day review (item 18, 18 Nov 2026): a read-only report script, not loaded by the
+    # bot and not on any order path. It reads the levels to LEAVE OUT the minutes at L0-L2 from its
+    # counts (CLAUDE.md section 5: degraded periods are excluded); it decides no trade.
+    "research/eod_review.py": {"<module>", "build_review", "load_capability_events"},
 }
 """The writer and the reader, and nothing else. ``<module>`` is the import and
 the SQL constant; a read planted at module level cannot run without a store."""
