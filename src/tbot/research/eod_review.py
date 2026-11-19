@@ -1327,7 +1327,7 @@ def hypothesis_lines(samples: Mapping[str, DaySample], funnels: Mapping[str, Fun
             facts += "; would-be trades: " + sample_text(sample.what_if_n, sample.what_if_wins,
                                                          sample.what_if_net, 1)
         common = dict(strategy=strategy, n=sample.n, wins=sample.wins, net=sample.net,
-                      sessions=max(sample.sessions, 1),
+                      sessions=1,                      # the sample is that day's trades
                       judge="tomorrow's own trades after the change, on the same grading")
         revert = "revert the row if tomorrow's independent net is below zero"
         if losing_sessions_in_a_row(sample.recent):
@@ -1350,8 +1350,8 @@ def hypothesis_lines(samples: Mapping[str, DaySample], funnels: Mapping[str, Fun
             value = next_value(key, current, "looser" if direction == "loosen" else "tighter")
         if key is None or value is None:
             if key is None:
-                reason = ("no tunable key stands in the way of its signal: it stopped downstream of its own "
-                          f"rule ({facts})")
+                reason = ("no tunable key stands in the way: it stopped downstream of its own rule, or the day "
+                          "has no bar to read")
             elif not isinstance(current, int | float) or isinstance(current, bool):
                 reason = f"the value `{key}` runs on could not be read, so no step is named"
             else:
