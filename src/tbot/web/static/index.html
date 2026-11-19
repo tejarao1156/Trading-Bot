@@ -5354,13 +5354,13 @@ function allTradesHtml(d,which){
   html+=`<div class="cap">Counts use only non-overlapping hold windows ("independent"); under ${n(d.floor)} independent trades a block says insufficient and shows no win rate. `
     +`Listed rows are every row, a repeat of one contract and gate inside one hold window shown once with ×N. ${esc(d.lab_note||"")}</div>`;
   html+=(d.days||[]).map(day=>atDayHtml(day,which,showMarket)).join("");
-  const src=(d.sources||[]).map(x=>{
+  const sourceLines=(d.sources||[]).map(x=>{
     const when=x.newest_row_at?`newest ${etStamp(x.newest_row_at)} (${ago(x.age_s)} old)`:"no row";
     const flag=x.ok===false?` <span class="neg">${esc(x.note||"unread")}</span>`
       :x.stale===true?' <span class="neg">NOT CURRENT</span>':x.stale===false?"":` <span class="muted">${esc(x.cadence_note||"")}</span>`;
     return `<div class="muted" style="font-size:9.5px">${esc(x.label)} (${esc(x.table)}, ${esc(x.kind)}): ${when}${flag}</div>`;
   }).join("");
-  return html+`<div style="margin-top:10px"><div class="muted" style="font-size:10px;font-weight:600">Sources</div>${src}</div>`;
+  return html+`<div style="margin-top:10px"><div class="muted" style="font-size:10px;font-weight:600">Sources</div>${sourceLines}</div>`;
 }
 // The learning loop's replay panel (LEARNING-LOOP T3.5): read straight from /api/rule_loop,
 // nothing computed here and nothing decided. Every figure is a virtual replay on recorded
