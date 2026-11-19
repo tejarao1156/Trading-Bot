@@ -74,6 +74,7 @@ API_NAMESPACE: dict[str, str] = {
     "/api/pnl": DATA,
     "/api/parameter_proposals": DATA,
     "/api/trades": DATA,
+    "/api/all_trades": DATA,
     "/api/money_confidence": DATA,
     "/api/webull": DATA,
     "/api/protection": DATA,

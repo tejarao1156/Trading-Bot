@@ -1253,6 +1253,7 @@ def test_every_shared_connection_read_in_the_request_path_is_under_the_write_loc
     whole = None                        # every function in the file
     scanned = {
         root / "web" / "api.py": whole,
+        root / "web" / "trades_view.py": whole,
         root / "storage" / "roundtrips.py": whole,
         root / "storage" / "ledger_join.py": whole,
         root / "storage" / "trades.py": whole,
