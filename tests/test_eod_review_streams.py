@@ -22,7 +22,7 @@ def test_an_overlapping_what_if_stream_was_summed_as_that_many_trades():
     assert stats.independent_n == len(independent_rows(rows)) == 2
     assert stats.independent_n < stats.graded
     assert stats.raw_net == round(sum(r.pnl_dollars for r in rows), 2)
-    assert stats.floor == er.INSUFFICIENT
+    assert stats.sample_note == "noisy"                      # a shadow stream: a noise label, not the floor word
 
 
 def test_a_row_with_no_recorded_exit_was_counted_as_a_loss():
@@ -128,3 +128,15 @@ def test_the_trades_section_showed_a_stamp_with_microseconds():
                       "reached_at": "2026-11-18T14:09:23.555388-05:00"}]}]}
     text = "\n".join(er.render_trades_by_kind(payload))
     assert "at 10:21 (G" in text and "reached at 14:09 ET" in text and ".841484" not in text
+
+
+def test_a_paper_stream_lost_its_floor_word_and_a_shadow_stream_kept_it():
+    """The 30-trade floor word stays on the paper strategy (`long_term`); a shadow stream carries a noise
+    label whatever its size (the operator, 18 Nov 2026)."""
+    rows = [prediction(at=OPEN + dt.timedelta(hours=2 * i), signal="long_term", risk_allowed=False,
+                       refusing_rule="R7", table="long_term_prediction", rid=i + 1) for i in range(6)]
+    paper = er.stream_stats("long_term", "what_if", "long_term proposals", rows)
+    assert paper.independent_n == 6 and paper.sample_note == er.INSUFFICIENT
+    shadow = er.stream_stats("macd_rsi", "shadow", "macd_rsi", rows)
+    assert shadow.sample_note == "noisy" and er.INSUFFICIENT not in shadow.sample_note
+    assert er.stream_stats("macd_rsi", "shadow", "macd_rsi", []).sample_note == "no trades yet"

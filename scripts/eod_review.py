@@ -39,7 +39,7 @@ EXIT_REFUSED = 3
 REPO = Path(__file__).resolve().parents[1]
 
 
-def _trades_by_kind(conn: object, day: dt.date, now: dt.datetime) -> list[str]:
+def _trades_by_kind(conn: object, day: dt.date, now: dt.datetime, settings: dict) -> list[str]:
     """The dashboard's Trades view for ``day``, from the one builder the page also calls. If the view is
     not in this build, or cannot be built, the section says so; it never invents a count."""
     try:
@@ -47,12 +47,11 @@ def _trades_by_kind(conn: object, day: dt.date, now: dt.datetime) -> list[str]:
     except ImportError:
         return er.render_trades_by_kind(None)
     try:
-        from tbot.config import DEFAULTS
         from tbot.storage.roundtrips import read_round_trips
 
         read = read_round_trips(conn)                       # None when the ledger could not be read
         trips = read[0] if read is not None else None
-        return er.render_trades_by_kind(build_day(conn, trips, day, now=now, config=dict(DEFAULTS)))
+        return er.render_trades_by_kind(build_day(conn, trips, day, now=now, config=settings))
     except Exception as exc:                                # one section must not take the report down
         return er.render_trades_by_kind(None, f"trades by kind: the view failed ({type(exc).__name__})")
 
@@ -140,10 +139,7 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
         kept.append(change)
 
     notes: list[str] = []
-    cap = _refusal_cap()
-    if cap is not None:
-        notes.append(f"the drive's what-if row cap ({cap}) is the code default; the settings table was "
-                     "not read, so a settings row that differs is not seen")
+    settings, settings_note = er.load_effective_settings(data_dir)
     book_root = data_dir / "parquet"
     index = er.book_snapshot_index(book_root, day)
     if not index:
@@ -162,8 +158,8 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
             conn, day, now=clock, snapshot_times=[t for t, _ in index], bar_set=bar_set,
             resolver=lambda legs: er.opportunity_results(
                 legs, index, lambda keys: er.load_snapshots(book_root, day, keys)),
-            refusal_cap=cap, previous_changes=kept,
-            trades_by_kind=_trades_by_kind(conn, day, clock), notes=notes)
+            settings=settings, settings_note=settings_note, previous_changes=kept,
+            trades_by_kind=_trades_by_kind(conn, day, clock, settings), notes=notes)
     finally:
         conn.close()
 
@@ -175,18 +171,6 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
         return EXIT_ERROR
     print(target)
     return EXIT_OK
-
-
-def _refusal_cap() -> int | None:
-    """The code default of the drive's what-if row cap. The settings table is not read here, so a
-    settings row that differs from the default is not seen (the report says which value it used)."""
-    try:
-        from tbot.config import DEFAULTS
-
-        value = DEFAULTS.get("shadow_confidence_refusal_max_rows_per_day")
-        return int(value) if isinstance(value, int | float) else None
-    except Exception:
-        return None
 
 
 if __name__ == "__main__":

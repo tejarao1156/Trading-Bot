@@ -171,6 +171,11 @@ def test_the_report_gave_a_hindsight_leg_a_rule_section_and_a_degraded_day_a_hyp
     assert "NOT A RULE" in text[text.index("### 4b"):text.index("### 4b") + 80]
     assert section_b.count("hindsight, not a rule") == len(good.legs) > 0
     assert "17:00 ET" in text
+    assert [h.strategy for h in good.hypotheses] == list(er.SHADOW_STRATEGIES)
+    section_5 = text[text.index("## 5."):text.index("## 6.")]
+    assert "Tuning lines for tomorrow" in section_5 and "Sample: n=0 independent" in section_5
+    assert "### Paper (needs your word)" in section_5 and "[long_term] paper: needs your word" in section_5
+    assert "settings: the code defaults" in section_5
 
     degraded = er.render_markdown(bad)
     assert "DEGRADED DAY: facts only, no hypothesis" in degraded
