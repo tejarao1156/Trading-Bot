@@ -233,6 +233,7 @@ def render_table(before: Figures, after: Figures | None) -> list[str]:
 
 def _halts_note(cfg: dict) -> list[str]:
     """Latched approval halts, read from their files. A read; nothing is written."""
+    from tbot.config import paper_loss_halts_off
     from tbot.risk.drawdown import CLEAR_COMMAND, DrawdownHalt
     from tbot.risk.drawdown import FILENAME as DRAWDOWN_FILE
     from tbot.risk.losing_streak import CLEAR_COMMAND as STREAK_CLEAR
@@ -241,12 +242,18 @@ def _halts_note(cfg: dict) -> list[str]:
 
     data_dir = Path(cfg["data_dir"])
     out = []
+    # PAPER-LOSS-HALTS-OFF (18 Nov 2026): on a paper profile with the switch off the bot IGNORES
+    # these files, so "a halt is latched" alone would say the desk is shut when it is not. The files
+    # stand and are obeyed again when the switch is true (and always on prod).
+    ignored = (" The loss halts are OFF on paper (paper_loss_halts_enabled is false), so the bot "
+               "ignores this file and nothing is halted; it is obeyed again when that switch is "
+               "true.") if paper_loss_halts_off(cfg) else ""
     try:
         if DrawdownHalt(data_dir / DRAWDOWN_FILE).record().halted:
-            out.append(f"A drawdown halt is latched. Adding money does not lift it; "
+            out.append(f"A drawdown halt is latched.{ignored} Adding money does not lift it; "
                        f"clear it with `{CLEAR_COMMAND}`.")
         if ConsecutiveLossHalt(data_dir / STREAK_FILE).record().halted:
-            out.append(f"A losing-streak halt is latched. Adding money does not lift "
+            out.append(f"A losing-streak halt is latched.{ignored} Adding money does not lift "
                        f"it; clear it with `{STREAK_CLEAR}`.")
     except Exception:                                  # pragma: no cover - guard
         out.append("The halt files could not be read.")

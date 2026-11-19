@@ -200,6 +200,21 @@ def _losing_book() -> Portfolio:
 
 HALT_CFG = dict(capital=500.0, max_position_fraction=0.50, drawdown_halt_fraction=0.50,
                 kill_switch_daily_loss_fraction=0.50)
+STREAK_CFG = {"consecutive_loss_days": 2, "consecutive_loss_day_fraction": 0.10, "capital": 500.0}
+
+
+def _arm_both_latch_files(data_dir) -> None:
+    """A drawdown file and a losing-streak file armed in ``data_dir``, under the names the
+    capital command, ``--status`` and the bot all read (an ``arm`` that is refused returns False
+    and writes nothing, so each is asserted)."""
+    from tbot.risk.drawdown import FILENAME as DRAWDOWN_FILE
+    from tbot.risk.losing_streak import FILENAME as STREAK_FILE
+
+    when = dt.datetime(2026, 10, 1, 15, 0, tzinfo=dt.UTC)
+    assert DrawdownHalt(data_dir / DRAWDOWN_FILE).arm(
+        float_state(_losing_book(), {**HALT_CFG}, {}), when)
+    assert ConsecutiveLossHalt(data_dir / STREAK_FILE).arm(
+        losing_streak(_losing_book(), dict(STREAK_CFG)), when)
 
 
 def test_a_paper_halt_stopped_paper_trading(tmp_path, snapshot):
@@ -288,38 +303,51 @@ def test_an_armed_latch_file_halted_paper(tmp_path, snapshot):
 def test_an_acknowledgement_outlived_its_episode_while_the_halts_were_off(tmp_path, snapshot):
     """``expire_acknowledgement`` keeps running while the halt is off, so a clear does not become a
     permanently lower halt level just because the switch was off when the book recovered."""
-    calls = []
+    calls: list[bool] = []
 
     class Spy(DrawdownHalt):
         def expire_acknowledgement(self, state):
             calls.append(state.breached)
             return super().expire_acknowledgement(state)
 
-        def arm(self, *a, **kw):
-            raise AssertionError("arm was called while the halts are off")
-
     pf = _book({MON: +50.0})
     _engine(pf, snapshot=snapshot, config={**HALT_CFG, HALTS: False},
             drawdown_halt=Spy(tmp_path / "d.json")).tick(STREAK_OPEN)
     assert calls and calls[0] is False, "expire_acknowledgement did not run while off"
-    off_breached = _book({FRI: -150.0, MON: -150.0})
-    _engine(off_breached, snapshot=snapshot, config={**HALT_CFG, HALTS: False},
-            drawdown_halt=Spy(tmp_path / "d2.json")).tick(STREAK_OPEN)       # must not arm
 
 
 def test_a_streak_latch_write_was_retried_while_the_halts_were_off(tmp_path, snapshot):
     """No latch write of any kind while off: not ``arm``, and not ``land_pending`` (which retries a
-    write the data directory once refused)."""
-    class Spy(ConsecutiveLossHalt):
+    write the data directory once refused). The spies RECORD their calls and the list is asserted
+    empty afterwards: a spy that raised inside the engine's never-raise ``try`` would be swallowed
+    and prove nothing (review fix 2, 18 Nov 2026: a mutant calling ``land_pending`` while off
+    survived the raising version)."""
+    calls: list[str] = []
+
+    class StreakSpy(ConsecutiveLossHalt):
         def arm(self, *a, **kw):
-            raise AssertionError("arm was called while the halts are off")
+            calls.append("streak.arm")
+            return super().arm(*a, **kw)
 
         def land_pending(self, *a, **kw):
-            raise AssertionError("land_pending wrote while the halts are off")
+            calls.append("streak.land_pending")
+            return super().land_pending(*a, **kw)
+
+    class DrawdownSpy(DrawdownHalt):
+        def arm(self, *a, **kw):
+            calls.append("drawdown.arm")
+            return super().arm(*a, **kw)
 
     for book in (_losing_book(), _book({MON: +50.0})):
-        _engine(book, streak=Spy(tmp_path / "s.json"), snapshot=snapshot,
-                config={**HALT_CFG, HALTS: False}).tick(STREAK_OPEN)
+        _engine(book, streak=StreakSpy(tmp_path / "s.json"), drawdown_halt=DrawdownSpy(
+            tmp_path / "d.json"), snapshot=snapshot,
+            config={**HALT_CFG, HALTS: False}).tick(STREAK_OPEN)
+    assert calls == [], f"a latch write happened while the halts are off: {calls}"
+    # the control: with the switch ON the same spies DO see the writes (they are not blind)
+    _engine(_losing_book(), streak=StreakSpy(tmp_path / "s2.json"),
+            drawdown_halt=DrawdownSpy(tmp_path / "d2.json"), snapshot=snapshot,
+            config={**HALT_CFG, HALTS: True}).tick(STREAK_OPEN)
+    assert "streak.arm" in calls and "drawdown.arm" in calls, calls
 
 
 def test_a_halt_that_could_not_be_read_stopped_a_desk_where_the_halts_are_off(tmp_path, snapshot):
@@ -398,6 +426,28 @@ def test_a_shadow_tier_long_term_buy_lost_r7():
     assert len(reads) == 1, f"the tier was read {len(reads)} times for one candidate"
 
 
+def test_a_real_tier_long_term_buy_read_its_tier_twice():
+    """The other half of "read ONCE": a real-tier ``long_term`` buy that R7 lets through goes on to
+    the tier gate, which must reuse the tier the R7 decision already read (the two cannot disagree
+    about one candidate while ``promoted_strategies`` re-reads the settings table). The earlier
+    test refuses the candidate at R7, so it never reaches that gate."""
+    eng, pf = _r7_engine("long_term")
+    reads = []
+    real = Engine._tier_blocks_submission
+
+    def counting(self, intent):
+        reads.append(1)
+        return real(self, intent)
+
+    Engine._tier_blocks_submission = counting
+    try:
+        result = eng.tick(OPEN)
+    finally:
+        Engine._tier_blocks_submission = real
+    assert result.orders and pf.open_positions, result.errors
+    assert len(reads) == 1, f"the tier was read {len(reads)} times for one allowed candidate"
+
+
 def test_a_promoted_drive_lost_r7():
     """A promoted ``opening_drive`` or ``macd_rsi`` and the untagged news path keep R7: R7 off
     reaches real-tier ``long_term`` buys and nothing else."""
@@ -466,6 +516,208 @@ def test_r7_judged_a_context_nobody_built_through_the_engine():
             if isinstance(node, ast.keyword) and node.arg == "r7_enforced":
                 producers.append(str(path.relative_to(SRC)))
     assert producers == ["engine.py"], producers
+
+
+# ============================= R7 off for long_term must not starve the OTHER strategies' R7 budget
+LT_A = quote(occ_symbol="TSLA260918C00405000", strike=405.0, bid=1.39, ask=1.41, last=1.40)
+LT_B = quote(occ_symbol="TSLA260918C00410000", strike=410.0, bid=1.39, ask=1.41, last=1.40)
+OD_Q = quote(occ_symbol="TSLA260918C00415000", strike=415.0, bid=1.39, ask=1.40, last=1.395)
+BUDGET_CFG = {**load_config(env={}), **LEGACY_FRIDAY, "capital": 5000.0,
+              "daily_friction_budget_fraction": 0.00125,       # $2.50 on a $2,000 book
+              HALTS: False, "opening_drive_mode": "shadow"}
+
+
+def _shared_budget_engine(r7_switch: bool, *, profile: str = "paper"):
+    def intent(q, strategy):
+        return OrderIntent(
+            legs=[Leg(quote=q, side=Side.BUY)], quantity=1, limit_price=round(q.ask + 0.01, 2),
+            submitted_at=OPEN, profit_target=q.round_trip_friction() * 10, quote_age_s=60.0,
+            underlying_age_s=5.0, meta={"strategy": strategy})
+
+    def propose(_s, _c, _r):
+        return [intent(LT_A, "long_term"), intent(LT_B, "long_term"),
+                intent(OD_Q, "opening_drive")]
+
+    pf = Portfolio(starting_cash=2000.0)
+    cfg = {**BUDGET_CFG, R7: r7_switch, "profile": profile}
+    eng = engine_for(pf, snapshot_of(LT_A, LT_B, OD_Q, at=OPEN), now=OPEN, config=cfg,
+                     propose=propose)
+    return eng, pf
+
+
+def _by_strategy(result) -> dict:
+    out: dict = {}
+    for intent, decision in result.priced_candidates:
+        r7 = next(v for v in decision.verdicts if v.rule == "R7")
+        out.setdefault(intent.meta["strategy"], []).append((decision.allowed, r7))
+    return out
+
+
+def test_long_term_friction_used_up_the_shadow_strategies_r7_budget():
+    """Review fix 1 (18 Nov 2026, BLOCKING for learning integrity): with R7 off for ``long_term``,
+    two ``long_term`` buys booked $2.00 of friction into the day's shared tally, and every other
+    strategy's R7 compared its round trip against that tally -- a $1.00 ``opening_drive`` candidate
+    against a $2.50 budget read 2 + 1 > 2.5 and was refused, so a shadow candidate that R7 allowed
+    before this change was recorded ``risk_allowed`` False and dropped out of the learners that read
+    it. The friction of the R7-exempt ``long_term`` fills is left out of what the others see."""
+    eng, pf = _shared_budget_engine(False)
+    result = eng.tick(OPEN)
+    day = OPEN.date()
+    assert len(result.orders) == 2 and len(pf.open_positions) == 2, result.errors
+    assert pf.friction_spent(day) == pytest.approx(2.0), "two long_term buys, $1.00 of friction each"
+    assert eng._r7_exempt_friction[day] == pytest.approx(2.0)
+    by = _by_strategy(result)
+    assert all(allowed and r7.detail == "not enforced on paper" for allowed, r7 in by["long_term"])
+    ((od_allowed, od_r7),) = by["opening_drive"]
+    assert od_allowed and od_r7.passed, (
+        f"long_term friction starved the shadow strategy's R7 budget: {od_r7}")
+    state = eng._account_state(OPEN, {})
+    assert state.friction_spent_today == pytest.approx(0.0), state.friction_spent_today
+
+
+def test_long_term_friction_kept_the_shared_budget_with_the_switch_on():
+    """The mirror: with R7 ON for ``long_term`` (the rollback row, and every prod profile) nothing is
+    left out. The second ``long_term`` buy is refused by R7 (1.00 + 2.00 > 2.50), the book's tally is
+    what every strategy sees, and the old shared budget is kept byte for byte."""
+    for profile, switch in (("paper", True), ("prod", False)):
+        eng, pf = _shared_budget_engine(switch, profile=profile)
+        result = eng.tick(OPEN)
+        day = OPEN.date()
+        by = _by_strategy(result)
+        first, second = by["long_term"]
+        assert first[0] is True and second[0] is False and "budget" in second[1].detail, (
+            profile, by["long_term"])
+        assert eng._account_state(OPEN, {}).friction_spent_today == pytest.approx(
+            pf.friction_spent(day)), profile
+        assert pf.friction_spent(day) == pytest.approx(1.0), profile
+
+
+def test_a_long_term_exit_left_its_friction_in_what_the_others_see(tmp_path):
+    """Both halves of a ``long_term`` round trip are exempt: the SELL's half-spread booked by the
+    engine on a long_term lot's same-day exit joins the exempt tally (the entry here was booked
+    directly, as a restart's replay would, and is not in it)."""
+    from tests.test_long_term_same_day import CFG_ON, _engine_with_lot, at
+
+    now = at(15, 45)
+    eng, pf = _engine_with_lot(now, opened=at(10, 0),
+                               config_extra={**{k: v for k, v in CFG_ON.items()}, R7: False,
+                                             HALTS: False})
+    entry_half = pf.friction_spent(now.date())
+    assert entry_half == pytest.approx(2.0)
+    eng.tick(now)
+    sale_half = pf.friction_spent(now.date()) - entry_half
+    assert sale_half > 0 and not pf.open_positions, "the same-day sale did not fill"
+    assert eng._r7_exempt_friction.get(now.date(), 0.0) == pytest.approx(sale_half)
+    assert eng._account_state(now, {}).friction_spent_today == pytest.approx(entry_half)
+
+
+def test_a_restart_forgot_the_long_term_friction_already_booked(tmp_path):
+    """The engine counts the exempt friction in memory; ``app._seed_r7_exempt_friction`` recovers
+    today's from the ledger's ``long_term_fills`` view (only long_term's fills, only today's,
+    ``abs(spread) * 100 * abs(qty) / 2`` each), never lowers a tally the process holds, and a read
+    that fails seeds nothing (the old, stricter behaviour)."""
+    import json as _json
+
+    from tbot.app import _seed_r7_exempt_friction
+    from tbot.storage.db import connect, migrate
+
+    conn = connect(tmp_path / "tbot.sqlite3")
+    migrate(conn)
+
+    def fill(order_id, meta, occ, qty, spread, filled_at):
+        conn.execute(
+            "INSERT OR IGNORE INTO option_contract (occ_symbol, underlying, expiry, strike, right,"
+            " root_symbol, first_seen, last_seen) VALUES (?,?,?,?,?,?,?,?)",
+            (occ, "TSLA", "2026-12-04", 420.0, "C", "TSLA", "2026-11-04", "2026-11-04"))
+        cid = conn.execute("SELECT contract_id FROM option_contract WHERE occ_symbol = ?",
+                           (occ,)).fetchone()[0]
+        conn.execute(
+            "INSERT INTO order_events (order_id, seq, event_type, payload_json, occurred_at,"
+            " recorded_at, idempotency_key, venue) VALUES (?,?,?,?,?,?,?,?)",
+            (order_id, 1, "filled", _json.dumps({"quantity": abs(qty), "meta": meta}), filled_at,
+             filled_at, f"{order_id}:1", "webull"))
+        conn.execute(
+            "INSERT INTO fill (order_id, contract_id, qty, price, fees, spread_at_fill, filled_at,"
+            " idempotency_key, venue) VALUES (?,?,?,?,?,?,?,?,?)",
+            (order_id, cid, qty, 5.0, 0.0, spread, filled_at, f"fill:{order_id}", "webull"))
+
+    today = "2026-11-04T15:00:05+00:00"                    # 10:00 Eastern on 4 Nov 2026
+    fill("lt-buy", {"strategy": "long_term"}, "TSLA261204C00420000", 2, 0.04, today)      # $4.00
+    fill("lt-sell", {"exit": True, "reason": "long_term_session_end"},
+         "TSLA261204C00420000", -2, 0.06, "2026-11-04T20:40:00+00:00")                    # $6.00
+    fill("od-buy", {"strategy": "opening_drive"}, "TSLA261106C00435000", 1, 0.10, today)  # not LT
+    fill("lt-old", {"strategy": "long_term"}, "TSLA261204C00425000", 1, 0.50,
+         "2026-11-03T15:00:05+00:00")                                                     # yesterday
+    conn.commit()
+
+    eng, _ = _shared_budget_engine(False)
+    now = dt.datetime(2026, 11, 4, 15, 30, tzinfo=dt.UTC)
+    _seed_r7_exempt_friction(eng, conn, now=now)
+    assert eng._r7_exempt_friction == {dt.date(2026, 11, 4): pytest.approx(10.0)}
+    eng.seed_r7_exempt_friction(dt.date(2026, 11, 4), 3.0)
+    assert eng._r7_exempt_friction[dt.date(2026, 11, 4)] == pytest.approx(10.0), "a seed lowered it"
+
+    broken, _ = _shared_budget_engine(False)
+    conn.execute("DROP VIEW long_term_fills")
+    _seed_r7_exempt_friction(broken, conn, now=now)
+    assert broken._r7_exempt_friction == {}, "an unreadable ledger must seed nothing"
+    conn.close()
+
+
+def test_a_long_term_exit_retry_left_its_friction_in_what_the_others_see():
+    """The in-cycle exit RETRY (a first offer that did not fill, the concession re-offered) books
+    through its own call, apart from the first offer's. A ``long_term`` lot sold on the retry must
+    note its friction like any other ``long_term`` order. The control is the same sale of a lot
+    that is not ``long_term``: nothing noted. (The lot is declared ``long_term`` only once an order
+    has gone to the venue, so the ordinary ladder still decides the sale and the test reaches the
+    booking of the retry, not the long_term exit function.)"""
+    from tests.test_exit_fill_venue_scenarios import Scene, fills_if_limit_at_or_under, requote
+
+    for is_long_term in (True, False):
+        s = Scene(fills_if_limit_at_or_under([1.33]), rq=requote(1.34, 1.35))
+        if is_long_term:
+            s.eng._is_long_term_lot = lambda pos, scene=s: bool(scene.venue.placed)
+        before = dict(s.pf.friction_by_day)
+        lines = s.cycle()
+        assert s.open_qty() == 0 and any("RETRY 1 of 1" in ln for ln in lines), lines
+        added = sum(s.pf.friction_by_day.values()) - sum(before.values())
+        assert added > 0.0, "the sale added no friction, so this test would prove nothing"
+        noted = sum(s.eng._r7_exempt_friction.values())
+        assert noted == pytest.approx(added if is_long_term else 0.0), (is_long_term, noted, added)
+
+
+def test_a_discovered_long_term_fill_left_its_friction_in_what_the_others_see():
+    """A fill the reconcile stage finds for an order this process placed keeps the order's intent;
+    when that intent says ``long_term`` its friction is noted like a submitted order's. A venue
+    order with no readable tag is not noted (the stricter direction: the others keep seeing it)."""
+    from tests.test_venue_discovery import OCC as DISC_OCC
+    from tests.test_venue_discovery import OPEN as DAY
+    from tests.test_venue_discovery import (
+        ScriptedVenue,
+        foreign_order,
+    )
+    from tests.test_venue_discovery import engine_for as discovery_engine
+    from tests.test_venue_discovery import (
+        quote as disc_quote,
+    )
+    from tests.test_venue_discovery import (
+        snapshot_of as disc_snapshot,
+    )
+
+    for tagged in (True, False):
+        found = foreign_order(order_id="e" * 32, qty=1, price=1.22)
+        if tagged:
+            meta = {**(found.intent.meta or {}), "strategy": "long_term"}
+            found = dataclasses.replace(found, intent=dataclasses.replace(found.intent, meta=meta))
+        venue = ScriptedVenue(clock=DAY, extra=[found])
+        cfg = {**load_config(env={}), R7: False, HALTS: False}
+        eng = discovery_engine(venue, snapshot=disc_snapshot(disc_quote(DISC_OCC)), config=cfg)
+        eng.tick(DAY + dt.timedelta(minutes=1))
+        day = DAY.date()
+        booked = eng.portfolio.friction_spent(day)
+        assert booked > 0.0, "the discovered fill added no friction: this test would prove nothing"
+        assert eng._r7_exempt_friction.get(day, 0.0) == pytest.approx(booked if tagged else 0.0)
+        assert eng._friction_other_strategies_see(day) == pytest.approx(0.0 if tagged else booked)
 
 
 # ====================================================================================== the API
@@ -707,6 +959,24 @@ def test_build_never_called_the_paper_loss_boot_report():
     assert statements[second] == statements[first] + 1
 
 
+def test_build_never_called_the_seed_of_the_long_term_friction():
+    """The same 'built, tested and never called' defect for ``_seed_r7_exempt_friction``: without
+    the call a restart forgets the morning's ``long_term`` friction and the other strategies' R7
+    carries it again. One statement of ``build``, with the arguments of ``_seed_todays_spend``,
+    right after it."""
+    tree = ast.parse((SRC / "app.py").read_text())
+    func = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "build")
+    calls = [n for n in ast.walk(func) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+             and n.func.id in ("_seed_todays_spend", "_seed_r7_exempt_friction")]
+    calls.sort(key=lambda n: n.lineno)
+    assert [c.func.id for c in calls] == ["_seed_todays_spend", "_seed_r7_exempt_friction"]
+    first, second = calls
+    assert [ast.unparse(a) for a in second.args] == [ast.unparse(a) for a in first.args]
+    assert [ast.unparse(k) for k in second.keywords] == [ast.unparse(k) for k in first.keywords]
+    statements = {s.value: i for i, s in enumerate(func.body) if isinstance(s, ast.Expr)}
+    assert statements[second] == statements[first] + 1
+
+
 def test_the_boot_log_said_nothing_about_the_paper_loss_switches(tmp_path, capsys,
                                                                  real_paper_loss_switches):
     """Start the real application (dry run, no network) and read what it logged: one line per
@@ -746,14 +1016,105 @@ def test_a_latch_file_armed_at_boot_said_starting_halted_on_a_desk_that_ignores_
             assert "ignored and nothing is halted" in err
 
 
+def _status_text(data_dir, switch: str, capsys, *, armed: bool) -> str:
+    """The text of ``--status`` on a real dry-run application, with the two latch files armed (or
+    not) in its data directory."""
+    from tbot.app import _print_status
+
+    if armed:
+        _arm_both_latch_files(data_dir)
+    with respx.mock(assert_all_called=False):
+        a = build({"TBOT_DATA_DIR": str(data_dir), "TBOT_DRY_RUN": "true",
+                   "TBOT_PAPER_LOSS_HALTS_ENABLED": switch})
+    try:
+        capsys.readouterr()
+        _print_status(a)
+        return capsys.readouterr().out
+    finally:
+        a.close()
+
+
+def test_the_status_said_a_latch_halted_the_desk_where_the_halts_are_off(tmp_path, capsys):
+    """``--status`` with a drawdown file and a losing-streak file armed: off on paper it says each
+    is ignored and nothing is halted; on, it says "DRAWDOWN HALT armed" / "STREAK HALT armed" and
+    gives the clear commands, and never "OFF on paper"."""
+    from tbot.risk.drawdown import CLEAR_COMMAND
+    from tbot.risk.losing_streak import CLEAR_COMMAND as STREAK_CLEAR
+
+    off = _status_text(tmp_path, "false", capsys, armed=True)
+    assert "drawdown halt     OFF on paper: a halt file is armed" in off, off
+    assert "losing streak     OFF on paper: a halt file is armed" in off, off
+    assert "and ignored; nothing is halted" in off, off
+    assert "DRAWDOWN HALT" not in off and "STREAK HALT" not in off, off
+    assert CLEAR_COMMAND not in off and STREAK_CLEAR not in off, off
+
+    on = _status_text(tmp_path, "true", capsys, armed=False)      # the files are still there
+    assert "DRAWDOWN HALT     armed" in on and "STREAK HALT       armed" in on, on
+    assert f"clear it with: {CLEAR_COMMAND}" in on and f"clear it with: {STREAK_CLEAR}" in on, on
+    assert "OFF on paper" not in on, on
+
+
+def test_the_status_said_not_armed_where_the_halts_are_off_and_a_reading_only(tmp_path, capsys):
+    """No latch file: off on paper ``--status`` says each halt is a reading only that halts
+    nothing; on, it says "not armed" as before and never "OFF on paper"."""
+    off = _status_text(tmp_path, "false", capsys, armed=False)
+    assert "drawdown halt     OFF on paper (a reading only)" in off, off
+    assert "losing streak     OFF on paper (a reading only)" in off, off
+    assert "and halts nothing" in off and "and it halts nothing" in off, off
+    assert "not armed" not in off, off
+
+    on = _status_text(tmp_path, "true", capsys, armed=False)
+    assert "drawdown halt     not armed" in on and "losing streak     not armed" in on, on
+    assert "OFF on paper" not in on, on
+
+
 # ================================================================================ other text
-def test_the_armed_by_accident_refusal_said_the_halt_was_live_on_a_desk_where_it_is_off():
-    """``capital.py``'s withdrawal refusal ("arm the halt by accident") says, with the halts off
-    on paper, that nothing would arm today but it does the moment the switch is true. The refusal
-    itself stays."""
-    text = (SRC / "capital.py").read_text()
-    assert "paper_loss_halts_off" in text and "arm the halt by accident" in text
-    assert "so nothing would arm today" in text and "always on prod" in text
+def test_the_armed_by_accident_refusal_said_the_halt_was_live_on_a_desk_where_it_is_off(tmp_path):
+    """``capital.py``'s withdrawal refusal ("arm the halt by accident"), RUN through the command:
+    with the halts off on paper it says nothing would arm today but it arms the moment the switch
+    is true and always on prod; with them on it keeps its old text. The refusal itself stands in
+    both (nothing is written). Prod is not run here: its own halt level differs, and
+    ``test_the_prod_profile_lost_its_kill_switch`` holds the switch."""
+    from tests._capital_cli_support import make_ledger, run_cli, table_rows
+    from tests._capital_support import SUNDAY_NOON
+
+    path = make_ledger(tmp_path)
+    cases = (({"TBOT_PAPER_LOSS_HALTS_ENABLED": "false"}, True),
+             ({"TBOT_PAPER_LOSS_HALTS_ENABLED": "true"}, False))
+    for env, says_off in cases:
+        code, text = run_cli(tmp_path, "remove", "650", "--from-float", now=SUNDAY_NOON, env=env)
+        assert code == 1 and "arm the halt by accident" in text, (env, text)
+        assert ("OFF on paper" in text) is says_off, (env, text)
+        assert ("so nothing would arm today" in text) is says_off, (env, text)
+        assert ("always on prod" in text) is says_off, (env, text)
+        assert table_rows(path) == [], "a refused withdrawal wrote a row"
+
+
+def test_a_latched_halt_note_said_the_desk_was_shut_on_a_desk_that_ignores_the_file(tmp_path):
+    """The capital command's note for a latched halt file (``_halts_note``), RUN through ``add``:
+    with the halts off on paper it says the file is ignored and nothing is halted, for the
+    drawdown halt AND the losing-streak halt, and keeps the original sentence and clear command;
+    with them on, and on prod, the note is the original one only."""
+    from tbot.risk.drawdown import CLEAR_COMMAND
+    from tbot.risk.losing_streak import CLEAR_COMMAND as STREAK_CLEAR
+    from tests._capital_cli_support import make_ledger, run_cli
+    from tests._capital_support import SUNDAY_NOON
+
+    make_ledger(tmp_path)
+    _arm_both_latch_files(tmp_path)
+    cases = (({"TBOT_PAPER_LOSS_HALTS_ENABLED": "false"}, True),
+             ({"TBOT_PAPER_LOSS_HALTS_ENABLED": "true"}, False),
+             ({"TBOT_PROFILE": "prod", "TBOT_PAPER_LOSS_HALTS_ENABLED": "false"}, False))
+    for env, ignored in cases:
+        code, text = run_cli(tmp_path, "add", "10", "--dry-run", now=SUNDAY_NOON, env=env)
+        flat = " ".join(text.split())
+        assert code == 0, (env, text)
+        assert "A drawdown halt is latched." in flat and "A losing-streak halt is latched." in flat
+        assert "Adding money does not lift it" in flat, (env, flat)
+        assert f"`{CLEAR_COMMAND}`" in flat and f"`{STREAK_CLEAR}`" in flat, (env, flat)
+        assert (flat.count("The loss halts are OFF on paper") == 2) is ignored, (env, flat)
+        assert ("ignores this file and nothing is halted" in flat) is ignored, (env, flat)
+        assert ("it is obeyed again when that switch is true" in flat) is ignored, (env, flat)
 
 
 def test_the_notes_in_the_halt_modules_changed_no_behaviour():
