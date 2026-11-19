@@ -567,9 +567,10 @@
     <div id="blockers"></div>
   </section>
 
-  <!-- Long-term strategy (LONG-TERM, 27 Oct 2026): the operator's "2 weeks to a month" rule.
-       A window onto /api/long_term: no control, no recommendation, and nothing here can reach
-       a trade. A DECISION to run the rule on paper, not a measured edge. -->
+  <!-- Long-term strategy (LONG-TERM, 27 Oct 2026; sold the same day since LONG-TERM-SAME-DAY,
+       18 Nov 2026, while long_term_same_day_only is on). A window onto /api/long_term: no control,
+       no recommendation, and nothing here can reach a trade. A DECISION to run the rule on paper,
+       not a measured edge. -->
   <section class="s12" id="longterm-sec">
     <h2>Long-term strategy (paper) <span class="tag" id="t-longterm"></span></h2>
     <div class="cap" id="longterm-cap">The operator decided to run this rule on paper money. This is not a measured edge.</div>
@@ -4088,13 +4089,18 @@ function renderPositions(pos, acct, mk, fr, st){
     const over=p.hours_held!=null&&p.max_hold_hours!=null
                &&p.hours_held>p.max_hold_hours;
     const extended=over&&p.exit_reason==="hold";
+    // LONG-TERM-SAME-DAY: a long_term lot has no hour clock (`max_hold_hours` is null), and while
+    // the same-day rule is on it is sold the day it is bought, so the column says that in the
+    // server's words (`hold_note`) rather than "/ ? h".
     const held=p.hours_held==null?"—"
       :`<span${extended?' style="color:var(--accent)"':over?' style="color:var(--warn)"':''}`
        +`${p.exit_detail?` title="${esc(p.exit_detail)}"`:""}>`
        +`${p.hours_held.toFixed(1)}</span>`
-       +`<span class="muted" style="font-size:9.5px"> / ${
+       +(p.same_day_only===true&&p.hold_note
+         ?`<span class="muted" style="font-size:9.5px"> h · ${esc(p.hold_note)}</span>`
+         :`<span class="muted" style="font-size:9.5px"> / ${
          p.max_hold_hours==null?"?":p.max_hold_hours.toFixed(1)} h${
-         extended?" · held on trend":""}</span>`;
+         extended?" · held on trend":""}</span>`);
     // Where the mark came from and how old it was: served on /api/freshness
     // for every held contract and drawn by nothing until now.
     const fm=marks.find(m=>m.occ_symbol===p.symbol);

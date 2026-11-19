@@ -606,10 +606,11 @@ def _troubled() -> dict:
          "effective_staleness_s": 1, "detail": "decoy"}]
     routes["/api/webull"] = {"connected": False, "checked_age_s": 400.0, "halted": True,
                              "halt_reason": REFUSAL_3, "detail": "list_order_open timed out"}
-    routes["/api/drawdown"] = {"breached": True, "latched": True,
+    routes["/api/drawdown"] = {"paper_halts_off": True, "breached": True, "latched": True,
                                "consecutive_losses": {"armed": True, "latched": True}}
     routes["/api/account"] = {"cash": 123.45, "float_equity": 678.9, "reserve": 12.5, "friction_today": 3.25,
-                              "friction_budget": 34.4, "open_positions": 2, "unlisted": 1}
+                              "friction_budget": 34.4, "paper_r7_off": True, "open_positions": 2,
+                              "unlisted": 1}
     routes["/api/refusals"] = {
         "today": {"by_rule": {"NO_CANDIDATE": 3, "R17_EVENT_BLACKOUT": 2}}, "writer": {"silent": True},
         "recent": [{"as_of": "2026-10-02T13:32:49+00:00", "rule_code": "CALENDAR_STALE", "detail": "noise"},
@@ -665,10 +666,13 @@ def test_the_why_no_order_view_dropped_a_field_it_exists_to_show(tmp_path):
     # 5: venue and halt (with its reason), drawdown and streak latches, and the whole account line
     venue, drawdown, account = _json_lines(got[5])
     assert venue == {"connected": False, "checked_age_s": 400.0, "halted": True, "halt_reason": REFUSAL_3}
-    assert drawdown == {"drawdown_breached": True, "drawdown_latched": True,
+    # PAPER-LOSS-HALTS-OFF (18 Nov 2026): a latch that is "armed" while the halts are OFF on paper
+    # halts nothing, and the account's friction budget is not enforced on a long_term buy; a view
+    # that dropped either flag read like a shut desk (item-5 review, fix 3).
+    assert drawdown == {"paper_halts_off": True, "drawdown_breached": True, "drawdown_latched": True,
                         "streak_armed": True, "streak_latched": True}
     assert account == {"cash": 123.45, "float_equity": 678.9, "reserve": 12.5, "friction_today": 3.25,
-                       "friction_budget": 34.4, "open_positions": 2}
+                       "friction_budget": 34.4, "paper_r7_off": True, "open_positions": 2}
     # 6: today's count by rule, whether the writer is silent, and the newest three refusal sentences
     refusals = [x.strip() for x in got[6] if x.strip()]
     assert refusals == [

@@ -96,8 +96,8 @@ flatten stay as backstops for a lot whose sale did not fill.
   release, from the exchange calendar, so 12:40 on a 13:00 half day). A due lot with no fresh
   printed bid HOLDS and its `exit_detail` says "same-day sale due, no fresh printed bid"; it is
   asked again every cycle. A fault in the rung's own reading holds and says so, and cannot skip
-  the target or the stop. `close_before_end_min=None` means "no window" (the two callers in
-  `parameter_candidates.py` pass none). The sale is a must-fill offer (`MUST_FILL_REASONS`, twice
+  the target or the stop. `close_before_end_min=None` means "no window" (only a hand-built context
+  passes none; the parameter-candidate test passes the engine's own window). The sale is a must-fill offer (`MUST_FILL_REASONS`, twice
   `exit_first_concession_ticks`); the -20% stop keeps its own concession.
 * **Entry side.** No new `long_term` entry in the last `LONG_TERM_LAST_ENTRY_BUFFER_MIN` (10)
   minutes before the flatten, applied per intent in the engine's candidate loop while the switch is
@@ -109,6 +109,20 @@ flatten stay as backstops for a lot whose sale did not fill.
   was deleted; `long_term@overnight` (the rule paper ran before) is an observed rule.
 * **Rollback.** One row to SET: `long_term_same_day_only` false (`LONG_TERM_SAME_DAY_ROLLBACK`,
   kept by `standing_rollback_rows`), then a restart. A prod profile holds the key at True.
+  **What the rollback does to the learning loop (review note, 18 Nov 2026):** the loop's seed files
+  `rules/seed/long_term@base.json` and `long_term@one_a_day.json` are static and write the SAME-DAY
+  exit (`max_hold_minutes` 370, `overnight` false). With the row set the freeze runs the overnight
+  strategy, so both files are refused at registration ("must be the long_term strategy as the
+  freeze runs it"); `long_term@overnight` is the file that matches the rolled-back strategy. This
+  is by design (a control is the strategy as the freeze runs it), not a defect: after a rollback,
+  register the controls from files written for it.
+* **Display.** The positions panel says "sold the same day ..." for a long_term lot while the rule
+  is on (`hold_note`), not a multi-week hold; the 45-day `max_hold_days` it still serves is the
+  backstop.
+* **Parameter candidates.** The hypothetical lots of the parameter-candidate test resolve against
+  the same flatten window the live engine uses (`Engine.flatten_window_min`,
+  `LongTermCandidateContext.close_before_end_min`), so a candidate lot bought at 10:00 is sold the
+  same day, as the live one is.
 * **Not claimed: any edge.** The replay has no stable sign; this is the operator's risk rule.
 
 ## 5. Rollback

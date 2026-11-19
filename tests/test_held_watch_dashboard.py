@@ -39,6 +39,9 @@ BASE_POSITION_KEYS = {
     # held, its event-flatten lead, and which strategy's lot this is -- `None` for every
     # ordinary lot, which has none of this strategy's own dials.
     "max_hold_days", "days_held", "event_flatten_lead_days", "strategy",
+    # LONG-TERM-SAME-DAY (18 Nov 2026): whether a long-term lot is sold the day it is bought, and
+    # the words for the hold column -- `None` for every ordinary lot.
+    "same_day_only", "hold_note",
     # OPERATOR-MANUAL-CLOSE (9 Nov 2026): read-only badge, true once an operator has run
     # `python -m tbot.ops.manual_close` for this symbol and the bot has not yet resolved it.
     "manual_close_pending",

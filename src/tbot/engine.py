@@ -1573,6 +1573,15 @@ class Engine:
     :meth:`exit_arms_health` and, each time a skip streak begins or a write is
     dropped, in the cycle's findings -- which is what reaches the rejection log."""
 
+    _r7_exempt_friction: dict[dt.date, float] = field(default_factory=dict, repr=False)
+    """PAPER-LOSS-HALTS-OFF (review fix 1, 18 Nov 2026): the friction a ``long_term`` order's fills
+    added to the book's day tally (``Portfolio.friction_by_day``), by Eastern day -- entry AND exit
+    halves of every ``long_term`` lot. While R7 is off for ``long_term`` on paper it is taken out of
+    the ``friction_spent_today`` the OTHER strategies' R7 reads, so a ``long_term`` round trip that
+    R7 no longer judges cannot use up their budget (and turn their candidates into R7 refusals,
+    which would drop them out of every learner that reads ``risk_allowed``). Mirrors F1 for R16.
+    Filled by :meth:`_book_order` as each order is booked, and seeded at boot from the ledger's
+    ``long_term_fills`` view (:meth:`seed_r7_exempt_friction`). Never decides a long_term order."""
     _paper_halt_readings: dict[str, bool] = field(default_factory=dict, repr=False)
     """PAPER-LOSS-HALTS-OFF: for each loss halt, whether its last reading (taken while the switch is
     off) was past its limit, so the log says it when that CHANGES and not every cycle. A log
@@ -2501,7 +2510,8 @@ class Engine:
                 # counted while `_observe_day` can still tell an inherited
                 # position from the one about to be added.
                 self._record_entry(order, now)
-                self.portfolio.apply_order(order)
+                self._book_order(order, r7_exempt=(
+                    (order.intent.meta or {}).get("strategy") == LONG_TERM))
                 self._record(order)
                 # The standing sell goes on the lot on the cycle that bought
                 # it, not the next one. **After the book, deliberately**: the
@@ -2851,6 +2861,12 @@ class Engine:
             self._charge_discovered_entry(pending, now,
                                           count_trade=first_booking)
             fill_keys: list[str | None] = [None] * len(fills)
+            # A discovered fill of THIS process's own long_term order (the order keeps its intent)
+            # adds to the R7-exempt tally like a submitted one; a venue order with no readable tag
+            # is not exempt (the stricter direction).
+            exempt = (getattr(getattr(order, "intent", None), "meta", None) or {}
+                      ).get("strategy") == LONG_TERM
+            before = dict(self.portfolio.friction_by_day) if exempt else None
             for i, _f in pending:
                 # Qualified by the cumulative this leg reaches, so a later,
                 # larger execution on the same leg is a different key.
@@ -2858,6 +2874,8 @@ class Engine:
                 if self.portfolio.apply_fill(fills[i], fill_key=key):
                     fill_keys[i] = key
                     self._note_discovery(result, order, fills[i], key)
+            if before is not None:
+                self._note_r7_exempt_friction(before)
             if any(fill_keys):
                 # Filed under the keys the book used, and only the legs it
                 # applied. The ledger used to write every leg under the
@@ -3821,6 +3839,16 @@ class Engine:
                           "exit ladder this cycle", getattr(pos, "occ_symbol", "?"))
             return False
 
+    def flatten_window_min(self, now: dt.datetime) -> float:
+        """The session-end flatten window in minutes before the close at ``now``: the exit
+        ladder's own ``close_before_end_min``, lengthened by the release-aware rules
+        (:meth:`_rules_at`: 20 normally, 30 on the two days before a release). The one reading the
+        long-term exit (:func:`tbot.paper_trading.risk.long_term_exits.decide`) and the
+        parameter-candidate test of it (``Application._build_long_term_candidate_context``) share,
+        so a hypothetical ``long_term`` lot is sold at the minute the live lot would be
+        (LONG-TERM-SAME-DAY). Never raises (``_rules_at`` logs and falls back)."""
+        return (self._rules_at(now) or ExitRules()).close_before_end_min
+
     def long_term_exit_snapshot(self) -> dict[str, object] | None:
         """The real exit-side inputs :meth:`_run_exits` computed THIS cycle for the one
         ``long_term`` lot it processed, or ``None`` when no ``long_term`` lot was processed
@@ -4749,8 +4777,7 @@ class Engine:
                             # ladder and the entry gate read (`_rules_at`: 20 normally, 30 on the
                             # two days before a release; the close itself is the exchange
                             # calendar's, so a half day flattens at 12:40). Never a literal.
-                            close_before_end_min=(
-                                self._rules_at(now) or ExitRules()).close_before_end_min,
+                            close_before_end_min=self.flatten_window_min(now),
                         )
                         # TRADE-LEARNING-LOOP Phase 4 wiring fix (9 Nov 2026): the real
                         # exit-side inputs the decision above was just computed from, kept
@@ -5173,7 +5200,7 @@ class Engine:
                     # and nothing is applied twice, while a leg only partly
                     # covered still books what is actually missing. See
                     # `Portfolio.apply_order`.
-                    booked = self.portfolio.apply_order(order)
+                    booked = self._book_order(order, r7_exempt=self._is_long_term_lot(pos))
                     self._record(order)
                     # `already_held` alone is not enough to call this cycle a
                     # non-fill. It is the coarse "any fraction of this leg's
@@ -5566,7 +5593,7 @@ class Engine:
                     already_held = bool(sent.fills) and all(
                         self.portfolio.booked_under(f"{sent.idempotency_key}:{i}")
                         for i in range(len(sent.fills)))
-                    booked = self.portfolio.apply_order(sent)
+                    booked = self._book_order(sent, r7_exempt=self._is_long_term_lot(pos))
                     self._record(sent)
                     if already_held and not booked:
                         self._retire_attempt(key)
@@ -8307,7 +8334,7 @@ class Engine:
             cash=cash,
             buying_power=max(cash, 0.0),
             account_type=self.config.get("account_type", "margin"),
-            friction_spent_today=self.portfolio.friction_spent(day),
+            friction_spent_today=self._friction_other_strategies_see(day),
             open_positions=len(open_positions),
             maintenance_excess=equity - held_at_market,
             trades_today=self.trades_today(now),
@@ -8316,6 +8343,45 @@ class Engine:
             spent_today=self.spent_today(now),
             held_cost_by_occ=held_cost_by_occ,
         )
+
+    def _friction_other_strategies_see(self, day: dt.date) -> float:
+        """The day's friction R7 compares a candidate's round trip against.
+
+        The book's whole tally (``Portfolio.friction_spent``), less -- ONLY while
+        ``paper_friction_budget_enabled`` is off on a paper profile (:func:`tbot.config.paper_r7_off`)
+        -- the friction of the ``long_term`` lots R7 no longer judges (:attr:`_r7_exempt_friction`).
+        With the switch on (the rollback, and every prod profile) this is exactly the old shared
+        budget. Floored at zero: a tally that could not be matched to the book never makes the
+        budget larger than the book's own."""
+        spent = self.portfolio.friction_spent(day)
+        if paper_r7_off(self.config):
+            spent -= self._r7_exempt_friction.get(day, 0.0)
+        return max(0.0, spent)
+
+    def seed_r7_exempt_friction(self, day: dt.date, friction: float) -> None:
+        """Tell the engine what an earlier process's ``long_term`` fills already added to ``day``'s
+        friction tally (read from the ledger at boot, like :meth:`seed_spend`). Never lowers a tally
+        this process already holds."""
+        self._r7_exempt_friction[day] = max(self._r7_exempt_friction.get(day, 0.0),
+                                            max(0.0, float(friction)))
+
+    def _book_order(self, order: PlacedOrder, *, r7_exempt: bool) -> int:
+        """``Portfolio.apply_order``, noting what it added to the day's friction tally when the
+        order is a ``long_term`` one (``r7_exempt``): the difference in the book's tally, by day,
+        so the figure is exactly what the book added, whatever the fills carried. Idempotent as
+        ``apply_order`` is (a fill already booked adds nothing, so notes nothing)."""
+        before = dict(self.portfolio.friction_by_day) if r7_exempt else None
+        booked = self.portfolio.apply_order(order)
+        if before is not None:
+            self._note_r7_exempt_friction(before)
+        return booked
+
+    def _note_r7_exempt_friction(self, before: dict[dt.date, float]) -> None:
+        after = self.portfolio.friction_by_day
+        for day, total in after.items():
+            added = total - before.get(day, 0.0)
+            if added > 0.0:
+                self._r7_exempt_friction[day] = self._r7_exempt_friction.get(day, 0.0) + added
 
     def _long_term_trades_today(self, now: dt.datetime) -> int:
         """R20's own counter (LONG-TERM, 27 Oct 2026): entries the long-term strategy has filled

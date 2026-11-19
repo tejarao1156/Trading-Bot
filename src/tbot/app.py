@@ -2974,6 +2974,10 @@ class Application:
             printed_bid=exit_snapshot.get("printed_bid"),
             quote_age_s=exit_snapshot.get("quote_age_s"),
             next_event_date=exit_snapshot.get("next_event_date"),
+            # LONG-TERM-SAME-DAY: the live engine's own flatten window at this cycle's clock, read
+            # whether or not a live lot is held (the entry-side hypothetical lots resolve against
+            # it too), so a hypothetical lot is sold the day it is bought, as the live one is.
+            close_before_end_min=self.engine.flatten_window_min(now),
             real_exit_reason=exit_snapshot.get("real_exit_reason"))
 
     def _run_parameter_candidates(self, now: dt.datetime, result: CycleResult) -> None:
@@ -8135,6 +8139,42 @@ def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
                  spent, day, len(entry_orders))
 
 
+def _seed_r7_exempt_friction(engine, conn, *, now: dt.datetime) -> None:
+    """Recover, from the ledger, the friction of today's ``long_term`` fills.
+
+    PAPER-LOSS-HALTS-OFF (review fix 1, 18 Nov 2026): while R7 is off for ``long_term`` on paper the
+    engine leaves that friction out of the budget the other strategies' R7 reads
+    (``Engine._friction_other_strategies_see``). The engine counts it in memory as it books each
+    fill, so a restart would forget it and the other strategies' R7 would again carry the
+    ``long_term`` round trips of the morning. The fills are on disk: the ledger's own
+    ``long_term_fills`` view names them, and the figure is what ``Portfolio.apply_fill`` added for
+    each (``abs(spread_at_fill) * 100 * abs(qty) / 2``, only when the spread is non-zero). A read
+    that fails seeds nothing, which is the old, stricter behaviour; never raises.
+    """
+    day = market_date(now)
+    try:
+        rows = conn.execute(
+            "SELECT qty, spread_at_fill, filled_at FROM long_term_fills "
+            "WHERE spread_at_fill IS NOT NULL AND spread_at_fill != 0").fetchall()
+    except Exception as exc:
+        log.warning("cannot read today's long_term friction from the ledger (%s); the other "
+                    "strategies' R7 carries it until it is next measured", type(exc).__name__)
+        return
+    total = 0.0
+    for qty, spread, filled_at in rows:
+        try:
+            at = dt.datetime.fromisoformat(str(filled_at))
+        except ValueError:
+            continue
+        if at.tzinfo is None or market_date(at) != day:
+            continue
+        total += abs(float(spread)) * 100.0 * abs(int(qty)) / 2.0
+    if total > 0:
+        engine.seed_r7_exempt_friction(day, total)
+        log.info("recovered $%.2f of long_term friction already booked on %s from the ledger", total,
+                 day)
+
+
 def _candidate_universe(view, *, config: dict, cap: float, exit_rules,
                         session: dt.date,
                         held_cost: Mapping[str, float] | None = None,
@@ -11713,6 +11753,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # What `get_marks` keys "the first write of a cycle" on. See there.
     latest["cycle_of"] = lambda: getattr(engine, "cycles", None)
     _seed_todays_spend(engine, conn, now=dt.datetime.now(dt.UTC))
+    _seed_r7_exempt_friction(engine, conn, now=dt.datetime.now(dt.UTC))
     _seed_profit_cooloff(engine, conn, now=dt.datetime.now(dt.UTC))
     dashboard.portfolio = engine.portfolio
     # `DashboardState.exit_rules`'s own docstring has named this exact line,

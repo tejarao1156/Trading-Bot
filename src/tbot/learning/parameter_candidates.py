@@ -724,6 +724,12 @@ class LongTermCandidateContext:
     printed_bid: float | None = None
     quote_age_s: float | None = None
     next_event_date: dt.date | None = None
+    close_before_end_min: float | None = None
+    """The session-end flatten window in minutes before the close at ``now``
+    (``Engine.flatten_window_min``), handed to ``long_term_exits.decide`` so a hypothetical lot is
+    sold the same day when ``long_term_same_day_only`` is on, as the live lot is
+    (LONG-TERM-SAME-DAY, review fix 2, 18 Nov 2026). ``None`` is "no window" (a hand-built
+    context): only the earlier-day half of the rule can fire."""
     real_exit_reason: str | None = None
     """``str(decision.reason)`` from the REAL cycle's own ``long_term_exits.decide`` call for
     this lot this cycle, or ``None`` when the book holds no long_term lot. A read-only
@@ -850,7 +856,7 @@ def _resolve_long_term_candidates(conn: sqlite3.Connection,
             now=context.now, entry_price=float(entry_price), mark=mark, sellable=sellable,
             opened_at=opened_at, expiry=quote.expiry, config=context.config,
             next_event_date=context.next_event_date, printed_bid=quote.bid,
-            quote_age_s=quote_age_s)
+            quote_age_s=quote_age_s, close_before_end_min=context.close_before_end_min)
         if not decision.should_close:
             continue
         bid_used = fresh_printed_bid(sellable, quote.bid, quote_age_s, ExitRules())
@@ -913,7 +919,8 @@ def _long_term_exit_candidate(conn: sqlite3.Connection, key: str, proposed_value
         now=context.now, entry_price=context.entry_price, mark=context.mark,
         sellable=context.sellable, opened_at=context.opened_at, expiry=context.expiry,
         config=hypothetical_config, next_event_date=context.next_event_date,
-        printed_bid=context.printed_bid, quote_age_s=context.quote_age_s)
+        printed_bid=context.printed_bid, quote_age_s=context.quote_age_s,
+        close_before_end_min=context.close_before_end_min)
     if not hyp_decision.should_close:
         return
     hyp_reason = str(hyp_decision.reason)
