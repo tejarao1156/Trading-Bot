@@ -85,15 +85,15 @@ def _lines(samples, funnels=None, streams=(), settings=None, quality=GOOD):
 
 
 # --------------------------------------------------------------------------------------- B1
-def test_a_degraded_window_row_was_counted_in_the_funnel(tmp_path):
-    """L2 from 10:30 to 11:00. Two long_term proposals stopped by R7 alone, one decided inside the window,
-    and the same for the engine's own refusal rows: the sentence "left out of every count" must be true of the
-    funnel, the sole-blocker count, the market-wide risk rows and the R9 and ingest counts."""
+def _b1_review(tmp_path):
+    """L2 from 10:30 to 11:00. Two long_term proposals stopped by R7 alone, one decided and graded inside the
+    window, and the same for the engine's own refusal rows."""
     def fill(conn):
         add_capability(conn, at=_at(-60), level="L3")
         add_capability(conn, at=_at(60), level="L2")
         add_capability(conn, at=_at(90), level="L3")
-        add_prediction(conn, at=_at(70), signal="long_term", refusing_rule="R7", occ="TSLA261218P00350000")
+        add_prediction(conn, at=_at(70), signal="long_term", refusing_rule="R7", occ="TSLA261218P00350000",
+                       hold_h=0.1)
         add_prediction(conn, at=_at(200), signal="long_term", refusing_rule="R7", occ="TSLA261218P00355000")
         for minute, contract in ((70, 1), (200, 2)):
             add_rejection(conn, at=_at(minute), code="R7", detail="friction", contract_id=contract)
@@ -102,15 +102,39 @@ def test_a_degraded_window_row_was_counted_in_the_funnel(tmp_path):
         for minute in (80, 210):
             add_rejection(conn, at=_at(minute), code="INGEST_SLOW", detail="over budget")
 
-    review = _review(seed(make_ledger(tmp_path / "t.sqlite3"), fill))
-    long_term = review.funnels["long_term"]
+    return _review(seed(make_ledger(tmp_path / "t.sqlite3"), fill))
+
+
+def test_a_degraded_window_row_was_counted_in_the_funnel(tmp_path):
+    """The sentence "left out of every count" must be true of the funnel and the sole-blocker count: the
+    proposal decided inside the window is not a blocker of the day."""
+    long_term = _b1_review(tmp_path).funnels["long_term"]
     assert long_term.refusing == {"R7": 1} and long_term.sole == {"R7": 1}
-    any_rules, sole = review.market_wide
+
+
+def test_a_degraded_window_risk_row_was_counted_market_wide(tmp_path):
+    any_rules, sole = _b1_review(tmp_path).market_wide
     assert dict(any_rules) == {"R7": 1, "R9": 1} and dict(sole) == {"R7": 1, "R9": 1}
+
+
+def test_a_degraded_window_cycle_was_counted_as_an_r9_cycle(tmp_path):
+    review = _b1_review(tmp_path)
     assert (review.cycles_with_r9, review.cycles_with_r9_all) == (1, 2)
     assert (review.cycles_ingest_slow, review.cycles_ingest_slow_all) == (1, 2)
-    text = er.render_markdown(review)
-    assert "1 in the usable part (2 in the whole session)" in text
+    assert "1 in the usable part (2 in the whole session)" in er.render_markdown(review)
+
+
+def test_a_row_decided_in_a_window_but_graded_after_it_was_counted():
+    """A decision made while the system was degraded is as suspect as an outcome it could not grade: a row is
+    left out when EITHER its decision time or its outcome time sits inside an excluded window."""
+    window = er.UnusableWindow(_at(60), _at(90), "capability L2")
+    decided_inside = prediction(at=_at(70), hold_h=2.0, rid=1)                      # outcome at 190: outside
+    graded_inside = prediction(at=_at(30), hold_h=0.75, rid=2)                      # decided at 30, outcome at 75
+    outside = prediction(at=_at(120), hold_h=1.0, rid=3)
+    assert er.row_excluded(decided_inside, [window]) and er.row_excluded(graded_inside, [window])
+    assert not er.row_excluded(outside, [window])
+    assert [r.id for r in er.drop_degraded([decided_inside, graded_inside, outside], [window])] == [3]
+    assert er.stream_stats("opening_drive", "shadow", "x", [decided_inside, outside], [window]).excluded_degraded == 1
 
 
 # --------------------------------------------------------------------------------------- B2
