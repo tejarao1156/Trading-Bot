@@ -1,0 +1,205 @@
+"""N16 (20 Nov 2026), page half: the Sell click and the positions chip say what the bot will do.
+
+**The mistake.** Until N16 the page said "Sell requested." and the chip said the bot "picks it up
+on its next cycle". With the fast lane on, the loop sees the request within about a second and
+offers the sale from an exit-only pass, so "next cycle" is false; with the lane off (the
+``manual_close_fast_lane`` row, or a loop that did not wire the poll) "Selling now" would be
+false. The route tells the page which it is: ``fast_lane`` in the Sell reply. The rows say what
+happened: ``manual_close_state`` (``requested`` | ``sent`` | ``failed``), ``manual_close_at``,
+``manual_close_detail`` on ``/api/positions``, and ``manual_close_recent`` on ``/api/account``
+keeps a sold lot's result after the position has left the table.
+
+Text only. No new control, form, input, route or POST (the page-wide lock tests are the proof, and
+they run with the whole page); every server string goes through ``esc()``.
+"""
+from __future__ import annotations
+
+import pytest
+
+from tests.page_harness import js, run_page
+
+SYMBOL = "TSLA261218P00355000"
+ROW = {"symbol": SYMBOL, "quantity": 1, "dte": 28, "cost_basis": 915.0, "bought_at": 9.15,
+       "mark": 8.95, "unrealised": -20.0, "venue": "webull", "hours_held": 1.5,
+       "max_hold_hours": None, "target_price": 10.5, "target_fraction": 0.15,
+       "stop_price": 7.3, "stop_fraction": 0.2, "progress": 0.1,
+       "target_basis": "+15% from the $9.15 entry", "strategy": "long_term"}
+REQUESTED_AT = "2026-11-20T15:41:02+00:00"
+REPLY_URL = f"/api/manual_close/{SYMBOL}/request"
+
+
+def _click(reply: dict | None, tmp_path) -> str:
+    """Run the page's own ``lcActClick`` for a Sell button and read the status span it wrote."""
+    return run_page(f"""
+      __responses={{{js(REPLY_URL)}: {js(reply)}}};
+      const btn={{disabled:false, getAttribute:k=>({{"data-key":{js(SYMBOL)},"data-action":"sell"}})[k]||null}};
+      await lcActClick.call(btn);
+      __out=__els[{js("lc-status-" + SYMBOL)}].textContent;
+    """, tmp_path=tmp_path)
+
+
+def _chip(tmp_path, row_extra: dict, *, acct=None, st=None, click_reply=None, pos=True) -> str:
+    """The positions table after an optional Sell click this page life."""
+    click = ""
+    if click_reply is not None:
+        click = f"""
+      __responses={{{js(REPLY_URL)}: {js(click_reply)}}};
+      await lcActClick.call({{disabled:false,
+        getAttribute:k=>({{"data-key":{js(SYMBOL)},"data-action":"sell"}})[k]||null}});"""
+    rows = [{**ROW, **row_extra}] if pos else []
+    return run_page(f"""{click}
+      renderPositions({js(rows)}, {js(acct if acct is not None else {"available": True})}, null, null,
+                      {js(st)});
+      __out=__els["positions"].innerHTML;
+    """, tmp_path=tmp_path)
+
+
+def _text(markup: str) -> str:
+    import html as htmllib
+    import re
+    return " ".join(htmllib.unescape(re.sub(r"<[^>]+>", " ", markup)).split())
+
+
+# ------------------------------------------------------------------------------ the click
+def test_the_page_said_sending_now_with_the_fast_lane_off(tmp_path):
+    """``fast_lane`` false: the request waits for the next cycle and the page must say so. True:
+    "Selling now". Absent (an older server): neither claim."""
+    off = _click({"resolved": True, "fast_lane": False}, tmp_path)
+    assert "queued for the next cycle" in off, off
+    assert "Selling now" not in off, "the fast lane is off and the page said it was selling now"
+
+    on = _click({"resolved": True, "fast_lane": True}, tmp_path)
+    assert "Selling now" in on, on
+    assert "next cycle" not in on, "the fast lane is on and the page said the sale waits a cycle"
+
+    unknown = _click({"resolved": True}, tmp_path)
+    assert unknown == "Sell requested.", unknown
+
+
+def test_a_refused_sell_still_said_why(tmp_path):
+    assert _click({"resolved": False, "note": "manual close is off on this profile"},
+                  tmp_path) == "manual close is off on this profile"
+    assert _click({"resolved": False}, tmp_path) == "refused"
+
+
+def test_a_hostile_note_in_the_sell_reply_stayed_text(tmp_path):
+    """The click answer is assigned with ``textContent`` (never parsed); the lock test pins that."""
+    note = "<img src=x onerror=alert(1)>"
+    assert _click({"resolved": False, "note": note}, tmp_path) == note
+
+
+# ------------------------------------------------------------------------- the chip, by state
+def test_the_chip_said_the_lane_the_last_click_was_told(tmp_path):
+    row = {"manual_close_pending": True, "manual_close_state": "requested",
+           "manual_close_at": REQUESTED_AT, "manual_close_detail": None}
+    off = _text(_chip(tmp_path, row, click_reply={"resolved": True, "fast_lane": False}))
+    assert "close requested" in off and "queued for the next cycle" in off, off
+    assert "Selling now" not in off
+    on = _text(_chip(tmp_path, row, click_reply={"resolved": True, "fast_lane": True}))
+    assert "Selling now" in on and "queued for the next cycle" not in on, on
+    # A page loaded after the click has no reply to read: it claims neither.
+    neutral = _text(_chip(tmp_path, row))
+    assert "close requested" in neutral
+    assert "Selling now" not in neutral and "queued for the next cycle" not in neutral, neutral
+
+
+def test_the_sell_status_text_still_said_next_cycle(tmp_path):
+    """An older server serves ``manual_close_pending`` and no state: the chip must not keep
+    promising 'the next cycle' (false with the fast lane on)."""
+    html = _chip(tmp_path, {"manual_close_pending": True})
+    assert "close requested" in html
+    assert "picks it up on its next cycle" not in html, "the old chip title survived N16"
+    assert "next cycle" not in _text(html)
+
+
+def test_a_sent_request_was_shown_as_still_pending(tmp_path):
+    row = {"manual_close_pending": True, "manual_close_state": "sent",
+           "manual_close_at": REQUESTED_AT, "manual_close_detail": "limit $8.60, 3 ticks under the bid"}
+    text = _text(_chip(tmp_path, row))
+    assert "Sell sent" in text and "not filled yet" in text and "offers it again" in text, text
+    assert "limit $8.60, 3 ticks under the bid" in text
+    assert "10:41:02 ET" in text, "the click time is drawn in Eastern time"
+
+
+def test_a_failed_request_said_the_cycle_would_sell_it_without_a_reason(tmp_path):
+    row = {"manual_close_pending": True, "manual_close_state": "failed",
+           "manual_close_at": REQUESTED_AT, "manual_close_detail": "no fresh read of the contract"}
+    text = _text(_chip(tmp_path, row))
+    assert "Not sent: no fresh read of the contract. The next cycle sells it." in text, text
+    blank = _text(_chip(tmp_path, {**row, "manual_close_detail": None}))
+    assert "Not sent: no reason was given. The next cycle sells it." in blank, blank
+
+
+def test_the_market_was_closed_and_the_chip_said_selling_now(tmp_path):
+    row = {"manual_close_pending": True, "manual_close_state": "requested",
+           "manual_close_at": REQUESTED_AT}
+    text = _text(_chip(tmp_path, row, st={"market_open": False},
+                       click_reply={"resolved": True, "fast_lane": True}))
+    assert "The market is closed. It sells at the next open." in text, text
+    assert "Selling now" not in text
+
+
+def test_a_hostile_detail_reached_the_page_as_markup(tmp_path):
+    evil = "<img src=x onerror=alert(1)>"
+    row = {"manual_close_pending": True, "manual_close_state": "failed",
+           "manual_close_at": REQUESTED_AT, "manual_close_detail": evil}
+    html = _chip(tmp_path, row)
+    assert evil not in html and "&lt;img" in html, html
+
+
+def test_no_pending_request_drew_no_chip_and_kept_the_button(tmp_path):
+    html = _chip(tmp_path, {"manual_close_pending": False, "manual_close_state": None})
+    assert "close requested" not in html and "Not sent" not in html and "Sell sent" not in html
+    assert 'data-action="sell"' in html, "the Sell button must stay while nothing is pending"
+    pending = _chip(tmp_path, {"manual_close_pending": True, "manual_close_state": "requested"})
+    assert 'data-action="sell"' not in pending, "the button and the chip must never both show"
+
+
+# ------------------------------------------------------------------- filled, after the lot left
+RECENT = [{"symbol": SYMBOL, "state": "filled", "requested_at": REQUESTED_AT,
+           "applied_at": "2026-11-20T15:41:43+00:00", "applied_price": 9.05, "seconds_to_fill": 41.0}]
+
+
+def test_the_sell_state_vanished_with_the_position(tmp_path):
+    """The position row is gone once the lot is sold, so 'filled' can only come from
+    ``manual_close_recent`` on ``/api/account``."""
+    html = _chip(tmp_path, {}, acct={"available": True, "manual_close_recent": RECENT}, pos=False)
+    text = _text(html)
+    assert "Nothing is open right now." in text
+    assert "Sold at $9.05, 41 s after your click" in text, text
+    assert "10:41:43 ET" in text, "the fill time is Eastern"
+
+
+def test_recent_sells_were_drawn_beside_open_positions_too(tmp_path):
+    html = _chip(tmp_path, {}, acct={"available": True, "manual_close_recent": RECENT})
+    assert "Sold at $9.05, 41 s after your click" in _text(html)
+
+
+def test_a_fill_with_no_seconds_was_drawn_with_an_invented_delay(tmp_path):
+    recent = [{**RECENT[0], "seconds_to_fill": None, "requested_at": None}]
+    text = _text(_chip(tmp_path, {}, acct={"available": True, "manual_close_recent": recent}, pos=False))
+    assert "Sold at $9.05" in text and "after your click" not in text, text
+
+
+@pytest.mark.parametrize("recent", [None, [], "nonsense", [None], [{"state": "filled"}]])
+def test_an_unusable_recent_list_drew_nothing_or_failed(tmp_path, recent):
+    acct = {"available": True}
+    if recent is not None:
+        acct["manual_close_recent"] = recent
+    text = _text(_chip(tmp_path, {}, acct=acct, pos=False))
+    assert "Nothing is open right now." in text and "Sold at" not in text
+
+
+def test_a_hostile_recent_symbol_reached_the_page_as_markup(tmp_path):
+    evil = "<img src=x onerror=alert(1)>"
+    recent = [{**RECENT[0], "symbol": evil}]
+    html = _chip(tmp_path, {}, acct={"available": True, "manual_close_recent": recent}, pos=False)
+    assert evil not in html
+
+
+def test_the_n16_text_added_no_control_route_or_post():
+    """The promise, named: the pinned lock test is the proof and runs with the page."""
+    from tests.test_dashboard_render import INDEX
+    from tests.test_no_control_exists_anywhere_on_the_page import violations
+
+    assert violations(INDEX.read_text(encoding="utf-8")) == []

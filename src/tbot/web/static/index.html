@@ -1265,14 +1265,76 @@ function mcAllChip(){
   return mcChipHtml(d.all,"all strategies'",d.bar,mcIsStale(d,Date.now(),pageCycleS),
     "this position's own strategy is not on /api/positions");
 }
-// OPERATOR-MANUAL-CLOSE: read-only badge. `true` once a manual close was requested for this
-// position (by CLI or, since LLM-CONSOLE Feature 7b, 14 Nov 2026, by this page's own Sell
-// button below) and the bot has not yet picked the request up and resolved it.
-function manualClosePendingChip(pending){
-  if(!pending) return "";
-  return ' <span class="mcchip" style="color:var(--warn)" '
-    +'title="a manual close was requested for this contract; the bot picks it up on its '
-    +'next cycle">close requested</span>';
+// OPERATOR-MANUAL-CLOSE: read-only badge. `manual_close_pending` is true once a manual close was
+// requested for this position (by CLI or, since LLM-CONSOLE Feature 7b, 14 Nov 2026, by this
+// page's own Sell button below) and the bot has not yet resolved it.
+//
+// N16 (20 Nov 2026), TEXT ONLY: the badge and the click answer say what the bot will do, from what
+// the server served, and claim nothing it did not serve. With the fast lane on the loop sees a
+// request within about a second; with it off the request waits for the next cycle. The Sell
+// route's reply carries `fast_lane`; the rows carry `manual_close_state` (requested | sent |
+// failed), `manual_close_at`, `manual_close_detail`; `/api/account` carries `manual_close_recent`
+// (a sold lot has left the table, so "filled" can only be read there). The last reply's lane is
+// kept per symbol in a Map for this page life only: after a reload the chip says "close requested"
+// and nothing about the lane, because unknown is not "selling now" and not "next cycle" either.
+// Every server string goes through esc(); no control, form, input or request is added.
+const sellLaneBySymbol=new Map();
+let pageMarketOpen=null;
+function rememberSellLane(symbol,reply){
+  if(reply&&typeof reply.fast_lane==="boolean") sellLaneBySymbol.set(String(symbol),reply.fast_lane);
+}
+function sellReplyWords(reply){
+  if(pageMarketOpen===false) return "Sell requested. The market is closed. It sells at the next open.";
+  if(reply&&reply.fast_lane===true) return "Selling now. The bot picks the request up within about a second.";
+  if(reply&&reply.fast_lane===false) return "Sell requested, queued for the next cycle.";
+  return "Sell requested.";
+}
+function manualCloseChipWords(p,marketOpen){
+  const kind=typeof p.manual_close_state==="string"?p.manual_close_state:null;
+  const clicked=p.manual_close_at?etTime(p.manual_close_at):"—";
+  const said=p.manual_close_detail==null?"":String(p.manual_close_detail);
+  if(kind==="failed") return "Not sent: "+(said||"no reason was given")+". The next cycle sells it.";
+  if(kind==="sent")
+    return "Sell sent"+(clicked==="—"?"":" (clicked "+clicked+")")+", not filled yet; the bot offers it again."
+      +(said?" "+said:"");
+  if(marketOpen===false) return "close requested: The market is closed. It sells at the next open.";
+  const lane=sellLaneBySymbol.get(String(p.symbol));
+  if(lane===true) return "close requested: Selling now";
+  if(lane===false) return "close requested: queued for the next cycle";
+  return "close requested";
+}
+function manualClosePendingChip(p,marketOpen){
+  if(!p||!p.manual_close_pending) return "";
+  const asked=p.manual_close_at?" at "+etTime(p.manual_close_at):"";
+  return ' <span class="mcchip" style="color:var(--warn)" title="'
+    +esc("a manual close was requested for this contract"+asked)+'">'
+    +esc(manualCloseChipWords(p,marketOpen))+'</span>';
+}
+// The result of your last Sell clicks, for a lot that has already left the table (N16). Rows in the
+// positions table's own tbody (no new element id). Draws `filled` and `expired` only: a request
+// still pending is the badge on its row. A missing price or delay is left out, never invented.
+function manualCloseRecentHtml(acct){
+  const list=acct&&Array.isArray(acct.manual_close_recent)?acct.manual_close_recent:[];
+  let out="";
+  for(const r of list){
+    if(!r||typeof r!=="object"||typeof r.symbol!=="string") continue;
+    const what=esc(occLabel(r.symbol));
+    let said=null;
+    if(r.state==="filled"){
+      let secs=typeof r.seconds_to_fill==="number"&&r.seconds_to_fill>=0?r.seconds_to_fill:null;
+      if(secs===null&&r.requested_at&&r.applied_at){
+        const d=(Date.parse(r.applied_at)-Date.parse(r.requested_at))/1000;
+        if(isFinite(d)&&d>=0) secs=d;
+      }
+      said=(r.applied_price==null?"Sold (the fill price was not recorded)":"Sold at "+money(r.applied_price))
+        +(secs===null?"":", "+n(Math.round(secs))+" s after your click")
+        +(r.applied_at?" ("+etTime(r.applied_at)+")":"")+".";
+    }else if(r.state==="expired"){
+      said="the close request expired and nothing was sold.";
+    }
+    if(said!==null) out+='<tr><td colspan="9" class="muted" style="font-size:10.5px">'+what+": "+esc(said)+"</td></tr>";
+  }
+  return out;
 }
 // The Sell button (LLM-CONSOLE Feature 7b, 14 Nov 2026): shown only while NO close is already
 // pending for this symbol (the badge above covers that state instead, never both at once).
@@ -4058,6 +4120,7 @@ function renderPositions(pos, acct, mk, fr, st){
   const tb=$("positions"), tag=$("t-pos"), tw=$("targetwhy");
   if(!tb) return;
   const row=(msg,style)=>`<tr><td colspan="9" class="empty"${style?` style="${style}"`:""}>${esc(msg)}</td></tr>`;
+  const mcOpen=st?st.market_open:null;
   if(pos==null){
     tb.innerHTML=row("Open positions did not answer — nothing here is current","color:var(--warn)");
     tag.textContent="no reading"; tw.innerHTML=""; return;
@@ -4070,6 +4133,7 @@ function renderPositions(pos, acct, mk, fr, st){
       : (acct==null
           ? row("no positions listed, and the account read did not answer, so whether the book is published is unknown","color:var(--warn)")
           : row("Nothing is open right now."));
+    tb.innerHTML+=manualCloseRecentHtml(acct);
     tag.textContent = acct&&acct.available===false ? "not published yet" : "nothing open";
     tw.innerHTML=""; return;
   }
@@ -4149,7 +4213,7 @@ function renderPositions(pos, acct, mk, fr, st){
     // written before the venue column existed: it reads "unknown", never
     // "simulator", because a label nobody recorded is not evidence that the
     // paper venue filled it.
-    return `<tr class="bs-HELD"><td title="${esc(p.symbol)}">${cname}${mcAllChip()}${manualClosePendingChip(p.manual_close_pending)}${manualCloseButtonHtml(p.symbol,p.manual_close_pending)}<br>${expiryCell(p.symbol, p.dte)}</td>`
+    return `<tr class="bs-HELD"><td title="${esc(p.symbol)}">${cname}${mcAllChip()}${manualClosePendingChip(p,mcOpen)}${manualCloseButtonHtml(p.symbol,p.manual_close_pending)}<br>${expiryCell(p.symbol, p.dte)}</td>`
       +`<td>${p.quantity}</td>`
       +`<td title="cost basis ${money(p.cost_basis)} for ${p.quantity} contract${p.quantity===1?"":"s"}">${money(p.bought_at)}</td>`
       +`<td title="${esc(p.mark_source==="watch"&&p.mark_basis?p.mark_basis:markTitle)}">${p.mark==null?'<span style="color:var(--warn)">no price</span>':money(p.mark)}${wAge}</td>`
@@ -4160,6 +4224,7 @@ function renderPositions(pos, acct, mk, fr, st){
       +`<td class="muted">${held}</td>`
       +`<td class="muted">${esc(p.venue||"unknown")}</td></tr>`;
   }).join("");
+  tb.innerHTML+=manualCloseRecentHtml(acct);
   tag.textContent=`${pos.length} open · ${money(cost)} at cost`;
   // Two separate sentences per position, because they used to be one number.
   // The first is the rule the engine exits on; the second is the cost gate that
@@ -8313,9 +8378,11 @@ async function lcActClick(){
       ? await fetch(`/api/manual_close/${key}/request`,{method:"POST"})
       : await fetch(`/api/long_term/council_proposals/${key}/${verb}`,{method:"POST"});
     const body=await r.json();
+    // N16: the Sell reply says which lane the request took (`fast_lane`); see sellReplyWords.
+    if(verb==="sell") rememberSellLane(key,body);
     if(status) status.textContent = (body&&body.resolved)
       ? (verb==="apply"?"Applied.":verb==="dismiss"?"Rejected."
-        :verb==="run_now"?"Requested — will run on the next cycle.":"Sell requested.")
+        :verb==="run_now"?"Requested — will run on the next cycle.":sellReplyWords(body))
       : ((body&&body.note)||"refused");
   }catch(e){
     if(status) status.textContent="request failed";
@@ -8597,6 +8664,7 @@ function paint(D){
   draw("gstrip",()=>renderGlobalStrip(D));
   if(n2t&&n2t.cycle_seconds>0) pageCycleS=Number(n2t.cycle_seconds);
   const marketOpen = st ? st.market_open : null;
+  pageMarketOpen=marketOpen;
   moneyConf=mc;
   dr("paper","mcbanner",()=>renderMoneyConfidence(mc,Date.now(),pageCycleS));
 
