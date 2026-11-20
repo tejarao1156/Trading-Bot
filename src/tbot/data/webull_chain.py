@@ -100,6 +100,7 @@ import datetime as dt
 import fcntl
 import json
 import logging
+import math
 import os
 import stat
 import statistics
@@ -1186,6 +1187,7 @@ class SelectionBand:
     priority_max_dte: int | None = None
     priority_delta_min: float | None = None
     priority_delta_max: float | None = None
+    priority_max_ask: float | None = None
     """**The priority class of the warm tier (item 9b, 18 Nov 2026).** A window of days to expiry and
     ``abs(delta)`` inside the warm tier, handed in by the caller (``app.py`` passes ``long_term``'s pick
     window: ``long_term_min_dte`` to ``long_term_max_dte`` and ``single_leg_delta_min`` to ``_max``); this
@@ -1196,7 +1198,17 @@ class SelectionBand:
     delta is the builder's best known ``abs(delta)``: the vendor delta it still holds (it keeps one
     :data:`DELTA_CACHE_MAX_AGE_S`, 600 s, after the answer arrived), else the Black-Scholes estimate. It
     changes the ORDER of warm requests only: never the hot band, never what is a hot contract, never
-    the request count."""
+    the request count.
+
+    **``priority_max_ask`` (N23 P3, 20 Nov 2026): the class leaves out contracts the account cannot afford.**
+    A price a share (``app.py`` passes ``long_term_max_cost_per_contract / 100 x 1.25``, 12.5 for the 1,000
+    dollar cap; this module reads no config). A window contract whose LAST CACHED answer, received within
+    :data:`WARM_MAX_AGE_S`, had an ask above it goes to the rest class instead of the priority one. A contract
+    with no cached answer, a row older than the retention, and a row with no ask stay in: unknown is not dear.
+    On 19 Nov about 107 of the window's 215 symbols were at or under 12.5. It changes the ORDER of warm
+    requests only: no new request, never the hot band, never the 90 percent floor. A contract that was dear a
+    few minutes ago and is cheap now waits for the rest class to reach it (about 12 reads) or for its row to
+    pass 900 s. ``None`` (the default) is the 9b order. Valid only with the window."""
 
     def __post_init__(self) -> None:
         window = (self.priority_min_dte, self.priority_max_dte,
@@ -1207,6 +1219,14 @@ class SelectionBand:
                              "priority_max_dte, priority_delta_min, priority_delta_max, or none")
         if isinstance(self.priority_min_dte, bool) or isinstance(self.priority_max_dte, bool):
             raise ValueError("SelectionBand: priority_min_dte and priority_max_dte are whole days")
+        if self.priority_max_ask is not None:
+            cap = self.priority_max_ask
+            if (isinstance(cap, bool) or not isinstance(cap, (int, float))
+                    or not math.isfinite(cap) or not cap > 0):
+                raise ValueError("SelectionBand: priority_max_ask is a positive, finite price a share, "
+                                 f"not {cap!r}")
+            if not any(given):
+                raise ValueError("SelectionBand: priority_max_ask needs the priority window")
         # An INVERTED window (min above max) is not refused: nothing can be inside it, so it names no
         # contract and the warm tier is as it was. A boot must not fail on two dials that each pass
         # their own bounds (`long_term_min_dte` 100, `long_term_max_dte` 14 find no contract either).
@@ -1854,6 +1874,8 @@ class WebullChainBuilder:
         self._warm_cache: dict[str, VendorQuote] = {}
         self._warm_last_asked: dict[str, dt.datetime] = {}
         self._warm_received_at: dict[str, dt.datetime] = {}
+        # N23 P3: how many window contracts the last `_priority_symbols` left to the rest class as dear.
+        self._last_prio_dear = 0
 
         # -- the per-cycle memo (design section 1, "a second fetch(now) with
         # the same now asks nothing") --
@@ -2051,6 +2073,10 @@ class WebullChainBuilder:
             "prio_age_max_s": None,
             "prio_fetched_p90_s": None,
             "prio_unstamped": None,
+            # N23 P3: how many window contracts were left to the rest class because their last cached
+            # answer was above the band's `priority_max_ask` (0 with no cap or no window; `None` until
+            # the warm pass has run).
+            "prio_dear": None,
             "listing_size": len(listing),
             # `None`, never `0` (FU-2 round-2 verifier N1, "unknown is not
             # zero"): populated below, once this cycle's own answers have
@@ -2159,6 +2185,7 @@ class WebullChainBuilder:
         self.last_cycle_stats["warm_asked"] = len(warm_asked)
         self.last_cycle_stats["warm_answered"] = len(warm_answers)
         self.last_cycle_stats["prio_size"] = len(prio_syms)
+        self.last_cycle_stats["prio_dear"] = self._last_prio_dear
         self.last_cycle_stats["prio_asked"] = sum(1 for s in warm_asked if s in prio_syms)
         self.last_cycle_stats["prio_answered"] = sum(1 for s in warm_answers if s in prio_syms)
 
@@ -3060,10 +3087,13 @@ class WebullChainBuilder:
         :func:`select_universe` keeps such a row out of both tiers anyway). Never a hot row: the caller
         passes only rows the hot band did not take. Pure."""
         band = self._band
+        self._last_prio_dear = 0
         if not band.has_priority:
             return frozenset()
         asof = market_date(now)
+        cap = band.priority_max_ask
         out: set[str] = set()
+        dear = 0
         for row in warm_rows:
             dte = (row.expiry - asof).days
             if not (band.priority_min_dte <= dte <= band.priority_max_dte):
@@ -3073,8 +3103,30 @@ class WebullChainBuilder:
             if delta is None:
                 continue
             if band.priority_delta_min <= delta <= band.priority_delta_max:
+                if cap is not None and self._known_dear(row.occ_symbol, cap, now):
+                    dear += 1          # N23 P3: it goes to the rest class
+                    continue
                 out.add(row.occ_symbol)
+        self._last_prio_dear = dear
         return frozenset(out)
+
+    def _known_dear(self, symbol: str, cap: float, now: dt.datetime) -> bool:
+        """True only when this builder HOLDS an answer for ``symbol`` that arrived within the warm cache's
+        retention (:attr:`_warm_max_age_s`, measured from when WE received it, as the prune does) and whose
+        ask is above ``cap`` (N23 P3). No cached answer, an answer older than the retention, an arrival we
+        did not record, an ask that is not a number and an ask of zero (a one-sided quote) are all UNKNOWN,
+        never dear. The cache is pruned after the classification of a read, so a row past the retention can
+        still be in it here: its age is checked, not assumed. Pure."""
+        answer = self._warm_cache.get(symbol)
+        got = self._warm_received_at.get(symbol)
+        if answer is None or got is None:
+            return False
+        if (now - got).total_seconds() > self._warm_max_age_s:
+            return False
+        ask = getattr(getattr(answer, "quote", None), "ask", None)
+        if isinstance(ask, bool) or not isinstance(ask, (int, float)) or not math.isfinite(ask):
+            return False
+        return ask > cap
 
     def _warm_slice(self, prio: list[str], rest: list[str], warm_cap: int) -> list[str]:
         """The warm symbols to ask this cycle: at most ``warm_cap`` batches, the priority class first.

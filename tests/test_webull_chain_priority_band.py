@@ -635,6 +635,168 @@ def test_the_rest_of_the_warm_tier_stayed_inside_its_retention(tmp_path):
     assert sum(held) / len(held) >= 0.85 * len(warm), (sum(held) / len(held), len(warm))
 
 
+# ================================================================== the price cap (N23 P3, 20 Nov 2026)
+CAP = 12.5          # `long_term_max_cost_per_contract` 1,000 / 100 x 1.25 (the integrator's app.py hunk)
+DEAR_ASK, CHEAP_ASK = 50.0, 5.0
+
+
+def _price(world, asks: dict) -> None:
+    """Give some answers an ask of the test's choosing (the fake vendor otherwise answers 1.10)."""
+    for sym, ask in asks.items():
+        original = world.reader.answers[sym]
+
+        def make(original=original, ask=ask):
+            a = original()
+            return dataclasses.replace(a, quote=dataclasses.replace(a.quote, ask=ask))
+
+        world.reader.answers[sym] = make
+
+
+def _capped_world(tmp_path, sub, *, cap=CAP, half_dear=True, **kw):
+    """A world whose window rows are priced: every other window symbol (sorted) is dear, the rest cheap.
+    Returns (world, window symbols in the warm tier, the dear ones)."""
+    window = dict(WINDOW, priority_max_ask=cap) if cap is not None else WINDOW
+    w = _world(tmp_path, sub, window=window, **kw)
+    warm_window = sorted(_priority_set(w.rows) & _warm_symbols(w.rows))
+    dear = set(warm_window[::2]) if half_dear else set()
+    _price(w, {s: (DEAR_ASK if s in dear else CHEAP_ASK) for s in warm_window})
+    return w, warm_window, dear
+
+
+def test_the_priority_class_spent_its_batches_on_contracts_nobody_could_afford(tmp_path):
+    """The mistake (data-coverage brief, P3): only about half of the window is a contract the account
+    could buy (the ask is under the long_term cap), yet every window symbol took a reserved slot. Run the
+    window round once (three reads of 80; the fourth asks the 14 never asked, then the stalest again).
+    With the cap, a symbol whose last answer (not older than 900 s) was dear is no longer in the class, so
+    the fourth read's 80 reserved slots hold none of them; without the cap they hold some."""
+    capped, window, dear = _capped_world(tmp_path, "cap")
+    free, _w, _d = _capped_world(tmp_path, "free", cap=None)
+    for w in (capped, free):
+        for _ in range(3):
+            assert w.read() is not None
+    known_dear = set()
+    for to_ask, _cap, _asked in capped.warm_calls():
+        known_dear |= {s for s in to_ask if s in dear}
+    assert len(known_dear) > 60, "the fixture asked too few dear contracts to show the cap"
+    for w in (capped, free):
+        assert w.read() is not None
+    fourth = capped.warm_calls()[-1][0][:PRIO_SYMS]
+    assert len(fourth) == PRIO_SYMS
+    assert not [s for s in fourth if s in known_dear], "a contract known to be dear took a reserved slot"
+    assert set(fourth) <= set(window), "a reserved slot went outside the window"
+    control = free.warm_calls()[-1][0][:PRIO_SYMS]
+    assert [s for s in control if s in known_dear], "the control (no cap) did not re-ask dear contracts"
+    assert capped.builder.last_cycle_stats["prio_dear"] == len(known_dear)
+    assert free.builder.last_cycle_stats["prio_dear"] == 0
+
+
+def test_an_unseen_contract_was_dropped_from_the_priority_class_as_too_dear(tmp_path):
+    """Unknown is not dear. A window symbol with no cached answer stays in the class whatever it will
+    cost: on the first read (empty cache) the whole window is in, nothing is dear, and the reserved
+    slots hold window symbols exactly as without a cap."""
+    capped, _window, _dear = _capped_world(tmp_path, "unseen")
+    free, _w, _d = _capped_world(tmp_path, "unseen_free", cap=None)
+    for w in (capped, free):
+        assert w.read() is not None
+    assert capped.builder.last_cycle_stats["prio_dear"] == 0
+    assert capped.warm_calls()[0][0] == free.warm_calls()[0][0], "an unseen contract left the class"
+    assert capped.builder.last_cycle_stats["prio_size"] == free.builder.last_cycle_stats["prio_size"]
+
+
+def test_a_dear_contract_stayed_out_of_every_batch_for_ever(tmp_path):
+    """A contract that was dear when last looked at is not lost to the book. (1) Its cached row is good
+    for 900 s: older than that it is unknown again and back in the class (the cache is only pruned AFTER
+    the read's classification, so the age is checked here, not assumed). (2) A row that is now cheap is
+    in the class again at once. (3) In the live loop the rest class re-asks it within the rotation."""
+    w, window, dear = _capped_world(tmp_path, "forever")
+    assert w.read() is not None
+    now = w.state["t"]
+    b = w.builder
+    rows = [r for r in w.rows if r.occ_symbol in set(window)]
+    sym = sorted(dear & set(b._warm_cache))[0]
+    asked_at = b._warm_received_at[sym]
+    assert asked_at == now and b._warm_cache[sym].quote.ask == DEAR_ASK
+    assert sym not in b._priority_symbols(rows, SPOT, now + dt.timedelta(seconds=1))
+    assert sym not in b._priority_symbols(rows, SPOT, asked_at + dt.timedelta(seconds=899))
+    assert sym in b._priority_symbols(rows, SPOT, asked_at + dt.timedelta(seconds=901)), \
+        "a row older than the cache's retention still kept a contract out of the class"
+    cheaper = dataclasses.replace(b._warm_cache[sym],
+                                  quote=dataclasses.replace(b._warm_cache[sym].quote, ask=CHEAP_ASK))
+    b._warm_cache[sym] = cheaper
+    assert sym in b._priority_symbols(rows, SPOT, now + dt.timedelta(seconds=1)), \
+        "a contract that is cheap now stayed out of the class"
+
+    # (3) the loop: a dear contract asked on read 1 is asked again by the rest class (or, once its
+    # row is 900 s old, by the class) inside 25 reads.
+    loop, _wnd, loop_dear = _capped_world(tmp_path, "forever_loop")
+    assert loop.read() is not None
+    victim = sorted(loop_dear & set(loop.builder._warm_cache))[0]
+    again = False
+    for _ in range(25):
+        assert loop.read() is not None
+        if victim in loop.warm_calls()[-1][2]:
+            again = True
+            break
+    assert again, "a contract that was dear once was never asked again"
+
+
+def test_a_window_with_no_cap_ordered_the_warm_tier_as_before(tmp_path):
+    """``priority_max_ask`` None (the default): the order of the warm tier is the 9b order byte for byte,
+    whatever the asks are. Two worlds, one with half the window dear and one with every ask cheap, both
+    with no cap, ask the same symbols in the same order for five reads."""
+    dear_world, _w, _d = _capped_world(tmp_path, "nocap_dear", cap=None)
+    cheap_world, _w2, _d2 = _capped_world(tmp_path, "nocap_cheap", cap=None, half_dear=False)
+    for _ in range(5):
+        assert dear_world.read() is not None and cheap_world.read() is not None
+    assert [a[0] for a in dear_world.warm_calls()] == [a[0] for a in cheap_world.warm_calls()]
+    assert SelectionBand(**WINDOW).priority_max_ask is None
+    assert dear_world.builder.last_cycle_stats["prio_dear"] == 0
+
+
+@pytest.mark.parametrize("bad", [0, 0.0, -1.0, float("nan"), float("inf"), True, "12.5"])
+def test_a_bad_priority_price_cap_was_accepted(bad):
+    """Refused with a reason, never moved into range."""
+    with pytest.raises(ValueError):
+        SelectionBand(**WINDOW, priority_max_ask=bad)
+
+
+def test_a_priority_price_cap_without_a_window_was_accepted():
+    """A cap on a class that does not exist is a caller's bug, as a partial window is."""
+    with pytest.raises(ValueError):
+        SelectionBand(priority_max_ask=12.5)
+    assert SelectionBand(**WINDOW, priority_max_ask=12.5).priority_max_ask == 12.5
+
+
+def test_a_zero_ask_was_called_dear(tmp_path):
+    """A cached row with no ask (0.0, the vendor's one-sided quote) is not a dear contract: unknown is
+    not dear, so it stays in the class."""
+    w, _window, _dear = _capped_world(tmp_path, "zero")
+    assert w.read() is not None
+    b = w.builder
+    sym = sorted(b._warm_cache)[0]
+    b._warm_cache[sym] = dataclasses.replace(
+        b._warm_cache[sym], quote=dataclasses.replace(b._warm_cache[sym].quote, ask=0.0))
+    assert b._known_dear(sym, CAP, w.state["t"]) is False
+
+
+def test_the_cost_cap_was_read_from_the_wrong_key(tmp_path, monkeypatch):
+    """JOIN TEST for the integrator's ``app.py`` hunk (N23 P3). The cap the band is given is the
+    ``long_term_max_cost_per_contract`` dial in dollars a contract, per share (/ 100), with 25 percent of
+    margin: 1,000 gives 12.5. It is passed only where the window is (``long_term_enabled`` true), so a prod
+    profile and a disabled ``long_term`` pass none. RED in the group's worktree until the join hunk is in."""
+    from tbot.config import load_config
+    config = load_config({})
+    band = _band_given_to_the_builder(tmp_path, monkeypatch)
+    assert band.priority_max_ask == pytest.approx(config["long_term_max_cost_per_contract"] / 100.0 * 1.25)
+    assert band.priority_max_ask == pytest.approx(12.5)
+    (tmp_path / "off").mkdir()
+    (tmp_path / "prod").mkdir()
+    off = _band_given_to_the_builder(tmp_path / "off", monkeypatch, TBOT_LONG_TERM_ENABLED="false")
+    assert off.priority_max_ask is None
+    prod = _band_given_to_the_builder(tmp_path / "prod", monkeypatch, TBOT_PROFILE="prod")
+    assert prod.priority_max_ask is None
+
+
 # ================================================================== app.py hands the window in
 def _band_given_to_the_builder(tmp_path, monkeypatch, **env):
     """Build the application with the chain armed and a fake reader, and return the ``band`` that
