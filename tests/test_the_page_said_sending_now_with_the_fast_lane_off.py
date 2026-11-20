@@ -276,6 +276,34 @@ def test_a_fill_with_no_seconds_was_drawn_with_an_invented_delay(tmp_path):
     assert "Recorded as sold at $9.05" in text and "after your click" not in text, text
 
 
+def test_the_page_computed_a_fill_delay_from_the_cycles_clock(tmp_path):
+    """Join risk (verifier note 3): ``applied_at`` is the resolving CYCLE's clock, not the sale, so a
+    delay taken from ``applied_at - requested_at`` is a delay from a different instant. G-spy serves
+    ``seconds_to_fill`` from the real fill row, or null when it is unknown: the page prints 'N s after
+    your click' from that field only, never from the two stamps."""
+    recent = [{**RECENT[0], "seconds_to_fill": None, "filled_at": None,
+               "requested_at": "2026-11-20T15:41:02+00:00", "applied_at": "2026-11-20T15:41:05+00:00"}]
+    text = _text(_chip(tmp_path, {}, acct={"available": True, "manual_close_recent": recent}, pos=False))
+    assert "3 s after your click" not in text and "after your click" not in text, text
+    assert "Recorded as sold at $9.05" in text and "(recorded 11-20 10:41 ET)" in text, text
+    served = [{**recent[0], "seconds_to_fill": 25.0}]
+    text = _text(_chip(tmp_path, {}, acct={"available": True, "manual_close_recent": served}, pos=False))
+    assert "25 s after your click" in text, "a served seconds_to_fill is drawn as served"
+
+
+def test_the_sale_time_was_drawn_from_the_cycles_clock_when_the_fill_time_was_served(tmp_path):
+    """G-spy serves ``filled_at``, the fill's own time. The stamp is the sale's when it is present
+    ('filled ...') and the resolution's ('recorded ...') only when it is not."""
+    recent = [{**RECENT[0], "filled_at": "2026-11-20T15:41:29+00:00",
+               "applied_at": "2026-11-20T15:41:43+00:00", "seconds_to_fill": 27.0}]
+    text = _text(_chip(tmp_path, {}, acct={"available": True, "manual_close_recent": recent}, pos=False))
+    assert "27 s after your click (filled 11-20 10:41 ET)" in text, text
+    assert "recorded 11-20" not in text
+    old_day = [{**recent[0], "filled_at": "2026-11-19T20:38:10+00:00", "seconds_to_fill": 40.0}]
+    text = _text(_chip(tmp_path, {}, acct={"available": True, "manual_close_recent": old_day}, pos=False))
+    assert "(filled 11-19 15:38 ET)" in text, "the sale time carries its date too"
+
+
 @pytest.mark.parametrize("recent", [None, [], "nonsense", [None], [{"state": "filled"}]])
 def test_an_unusable_recent_list_drew_nothing_or_failed(tmp_path, recent):
     acct = {"available": True}
