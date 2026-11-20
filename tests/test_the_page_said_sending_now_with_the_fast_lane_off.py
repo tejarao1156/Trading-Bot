@@ -121,13 +121,38 @@ def test_a_sent_request_was_shown_as_still_pending(tmp_path):
     assert "11-20 10:41 ET" in text, "the click time is drawn in Eastern time, with its date"
 
 
-def test_a_failed_request_said_the_cycle_would_sell_it_without_a_reason(tmp_path):
+def test_a_failed_request_promised_the_next_cycle_would_sell_it(tmp_path):
+    """P2: ``failed`` is "nothing went, or the venue refused": the frame 'The next cycle sells it'
+    is true for one reason only. The chip says what is known and promises nothing."""
     row = {"manual_close_pending": True, "manual_close_state": "failed",
            "manual_close_at": REQUESTED_AT, "manual_close_detail": "no fresh read of the contract"}
     text = _text(_chip(tmp_path, row))
-    assert "Not sent: no fresh read of the contract. The next cycle sells it." in text, text
+    assert "Not sold: no fresh read of the contract." in text, text
+    assert "next cycle sells it" not in text and "Not sent" not in text, text
     blank = _text(_chip(tmp_path, {**row, "manual_close_detail": None}))
-    assert "Not sent: no reason was given. The next cycle sells it." in blank, blank
+    assert "Not sold: no reason was given." in blank, blank
+    assert "next cycle sells it" not in blank
+
+
+def test_an_outcome_unknown_sale_read_as_a_plain_failure(tmp_path):
+    """P2: an order may exist when the submit raised; the engine will not send a second one. The
+    chip must say so, must not promise a sale, and must not double the full stop."""
+    row = {"manual_close_pending": True, "manual_close_state": "failed",
+           "manual_close_at": REQUESTED_AT,
+           "manual_close_detail": "submit failed: ReadTimeout; outcome unknown."}
+    text = _text(_chip(tmp_path, row))
+    assert "Not sold: submit failed: ReadTimeout; outcome unknown." in text, text
+    assert ".." not in text, "the engine's own full stop was doubled"
+    assert "An order may exist at the venue; check the positions list." in text, text
+    assert "next cycle sells it" not in text
+
+
+def test_a_venue_refusal_was_framed_as_a_sale_that_would_go_next_cycle(tmp_path):
+    row = {"manual_close_pending": True, "manual_close_state": "failed",
+           "manual_close_at": REQUESTED_AT, "manual_close_detail": "REFUSED: venue mismatch"}
+    text = _text(_chip(tmp_path, row))
+    assert "Not sold: REFUSED: venue mismatch." in text, text
+    assert "next cycle sells it" not in text and "order may exist" not in text, text
 
 
 def test_the_market_was_closed_and_the_chip_said_selling_now(tmp_path):

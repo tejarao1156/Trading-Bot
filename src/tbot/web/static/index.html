@@ -1295,7 +1295,13 @@ function manualCloseChipWords(p,marketOpen){
   const kind=typeof p.manual_close_state==="string"?p.manual_close_state:null;
   const clicked=p.manual_close_at?etStamp(p.manual_close_at):"—";
   const said=p.manual_close_detail==null?"":String(p.manual_close_detail);
-  if(kind==="failed") return "Not sent: "+(said||"no reason was given")+". The next cycle sells it.";
+  // `failed` is "nothing went, or the venue refused" (G-exit): a frame that promises the next cycle
+  // is true for one reason only. Say what is known, as the engine said it, and promise nothing. An
+  // "outcome unknown" submit may have left an order at the venue (the engine will not send a second
+  // one until the venue shows none), so only that case says to look.
+  if(kind==="failed")
+    return "Not sold: "+(said?said.replace(/[.\s]+$/,""):"no reason was given")+"."
+      +(/outcome unknown/i.test(said)?" An order may exist at the venue; check the positions list.":"");
   if(kind==="sent")
     return "Sell sent"+(clicked==="—"?"":" (clicked "+clicked+")")+", not filled yet; the bot offers it again."
       +(said?" "+said:"");
