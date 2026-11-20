@@ -30,6 +30,14 @@ nothing at all, whatever a settings row or a ``TBOT_`` line says
 component that only records, because a record-only component that can reach a real-money host is
 still a request on that account's key.
 
+**A request cannot hold the loop (N3b, 20 Nov 2026).** The two timeouts of the venue client bound
+single socket steps, not DNS, not the number of addresses tried and not a slow trickle of bytes. A
+request made through :class:`_WallDeadlineQuotes` waits at most ``bars_deadline_s`` (8 s, 15 s for a
+history of more than 200 bars) and at most the room the cycle has left; past that the loop moves on
+and the request is abandoned on its own daemon thread (one at a time). Module constants, not locked
+to paper in code: no prod pin and no settings row; the watcher itself is pinned off for real money
+(above). Rollback: ``bars_deadline_s=None`` (a code change) or revert the commit, then a restart.
+
 **The four things.** *Writer / cycle*: this class, once per cycle, called by the application after
 the tick (never before the TSLA exits), inside its own ``try``. *Reader*: ``/api/watch_macd_rsi``
 and the page. *Across a restart*: the day's file is the state (pending signals, open trades, caps
@@ -44,7 +52,10 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import math
 import os
+import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -80,9 +91,12 @@ from tbot.storage.watch_log import WatchLog
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "HISTORY_DEADLINE_FACTOR",
+    "MIN_REQUEST_ROOM_S",
     "PREMARKET_COUNT",
     "PREMARKET_FROM",
     "PREMARKET_RECORD_FROM",
+    "WATCHER_BARS_DEADLINE_S",
     "MacdRsiWatcher",
     "watcher_allowed",
 ]
@@ -101,6 +115,27 @@ the rest is the tail of the previous session."""
 _AFTER_CLOSE = dt.timedelta(minutes=10)
 """Cycles keep running this long after the bell so the books finalise and the last grades land."""
 
+WATCHER_BARS_DEADLINE_S = 8.0
+"""Wall seconds a pre-market bars request may take before the loop moves on (N3b): the connect
+timeout (2 s) plus the read timeout (3 s) plus 3 s for the DNS lookup and the TLS handshake, which
+neither timeout covers. A healthy request takes 0.5 to 2 s. A module constant, not a setting."""
+
+HISTORY_DEADLINE_FACTOR = 15.0 / 8.0
+"""A request for more than :data:`_HISTORY_ABOVE` bars (the pre-market history, 400 to 1,200 bars)
+waits this many times as long: 15 s at the default deadline."""
+
+_HISTORY_ABOVE = 200
+"""Bars. A request for more than this is a history request and gets the longer deadline."""
+
+MIN_REQUEST_ROOM_S = 2.0
+"""A pre-market request is not sent when the cycle has less room than this left (the deadline then
+has under a second to work with): the watcher records the skip and still runs its local work."""
+
+_ROOM_MARGIN_S = 1.0
+"""Kept free of the cycle's room when the deadline is cut to it."""
+
+_STUCK_ERROR_AFTER_S = 600.0
+"""An abandoned request still alive after this long is said once, as an ERROR."""
 
 
 def watcher_allowed(config: Mapping[str, Any], env: Mapping[str, str] | None = None
@@ -123,18 +158,154 @@ def watcher_allowed(config: Mapping[str, Any], env: Mapping[str, str] | None = N
     return True, ""
 
 
+class _Flight:
+    """One bars request running on its own daemon thread."""
+
+    __slots__ = ("abandoned", "error", "event", "started", "symbol", "value")
+
+    def __init__(self, symbol: str, started: float) -> None:
+        self.symbol = symbol
+        self.started = started
+        self.event = threading.Event()
+        self.abandoned = False
+        self.value: Any = None
+        self.error: Exception | None = None
+
+
+class _WallDeadlineQuotes:
+    """The venue reader with a WALL deadline on its record-only bars request (N3b).
+
+    **Why.** The reader's connect (2 s) and read (3 s) timeouts bound single socket steps. They do
+    not bound the DNS lookup, the number of addresses tried or a server that sends a byte every
+    3 s, so one request can hold the whole loop for minutes. A hung request cannot be stopped from
+    outside its thread; the only fix here is to STOP WAITING for it.
+
+    **How.** ``shadow_bars_fetch`` runs the real request on one daemon thread and waits for it for
+    at most the deadline (and at most the room the cycle has left, :attr:`room_s`, less a second).
+    On time it returns the answer, or re-raises the error the request raised, exactly as a direct
+    call would. Past the deadline it returns ``None`` and the request is abandoned: a late answer
+    is discarded (never written to any book), and the real method's own breaker bookkeeping, which
+    runs inside the request, still counts a real failure. **One request at a time:** while an
+    abandoned request is alive a new call returns ``None`` at once with :attr:`last_note` saying so;
+    no second request is sent and no threads pile up. Every other attribute passes through to the
+    reader (the breaker reason, the gate wiring). :attr:`last_call_started` says whether the last
+    call sent a request at all, so the cycle's "asked" count is true.
+
+    **Said, not silent.** One WARNING per episode (an episode ends when the abandoned request ends)
+    and one ERROR if an abandoned request lives over ten minutes. ``threading.Thread`` and
+    ``threading.Event`` only: no executor and none of its method names appear in this file
+    (``tests/test_r17_same_day_nothing_held.py`` fails on that text). It sends no order and no write: it calls
+    ``shadow_bars_fetch`` and nothing else.
+    """
+
+    def __init__(self, quotes: Any, *, deadline_s: float,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self._quotes = quotes
+        self._deadline_s = float(deadline_s)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._flight: _Flight | None = None
+        self._said_deadline = False
+        self._said_stuck = False
+        self.room_s: float | None = None
+        self.last_note: str | None = None
+        self.last_call_started = False
+
+    def __getattr__(self, name: str) -> Any:
+        # Only reached for a name this object does not have: everything else is the reader's.
+        if name.startswith("__") or name == "_quotes":
+            raise AttributeError(name)
+        return getattr(self._quotes, name)
+
+    def _deadline_for(self, count: int) -> float:
+        base = self._deadline_s * (HISTORY_DEADLINE_FACTOR if count > _HISTORY_ABOVE else 1.0)
+        room = self.room_s
+        if room is not None:
+            base = min(base, max(0.0, room - _ROOM_MARGIN_S))
+        return base
+
+    def shadow_bars_fetch(self, symbol: str, count: int = 200, *, now: dt.datetime,
+                          category: str = "US_STOCK", sessions: str = "RTH") -> Any:
+        self.last_note = None
+        self.last_call_started = False
+        with self._lock:
+            flight = self._flight
+            if flight is not None and flight.event.is_set():
+                if flight.abandoned:                       # the episode is over
+                    self._said_deadline = self._said_stuck = False
+                self._flight = flight = None
+            if flight is not None:
+                age = self._clock() - flight.started
+                self.last_note = f"previous request still in flight ({flight.symbol}, {age:.0f} s)"
+                if age > _STUCK_ERROR_AFTER_S and not self._said_stuck:
+                    self._said_stuck = True
+                    log.error("macd_rsi watcher: the abandoned bars request for %s is still "
+                              "running after %.0f s; the watcher asks for nothing until it ends",
+                              flight.symbol, age)
+                return None
+            deadline = self._deadline_for(int(count))      # before the slot is taken: it may raise
+            flight = _Flight(symbol, self._clock())
+            self._flight = flight
+            self.last_call_started = True
+
+        def work() -> None:
+            try:
+                flight.value = self._quotes.shadow_bars_fetch(
+                    symbol, count, now=now, category=category, sessions=sessions)
+            except Exception as exc:                       # re-raised in the caller's thread
+                flight.error = exc
+            finally:
+                flight.event.set()
+
+        try:
+            threading.Thread(target=work, name="macd-rsi-watcher-bars", daemon=True).start()
+        except BaseException:                  # no thread could be started: free the slot, say so
+            with self._lock:
+                if self._flight is flight:
+                    self._flight = None
+                self.last_call_started = False
+            raise
+        arrived = flight.event.wait(deadline)
+        with self._lock:
+            if not arrived and flight.event.is_set():      # it landed as the wait ended
+                arrived = True
+            if arrived:
+                if self._flight is flight:
+                    self._flight = None
+            else:
+                flight.abandoned = True
+                self.last_note = (f"no answer in {deadline:.1f} s; the loop moved on "
+                                  "(the request may still run)")
+                first = not self._said_deadline
+                self._said_deadline = True
+        if arrived:
+            if flight.error is not None:
+                raise flight.error
+            return flight.value
+        if first:
+            log.warning("macd_rsi watcher: the bars request for %s has not answered in %.1f s; "
+                        "the loop moved on (the request may still run)", symbol, deadline)
+        return None
+
+
 class MacdRsiWatcher:
     """One per process. It holds no market state of its own: everything is rebuilt from disk."""
 
     def __init__(self, *, quotes: Any, data_dir: str | Path, config: Mapping[str, Any],
                  env: Mapping[str, str] | None = None, gate: RequestGate | None = None,
                  watch_log: WatchLog | None = None, core_module: Any = None,
-                 tsla_bars: Callable[[dt.datetime], Sequence[Bar] | None] | None = None) -> None:
+                 tsla_bars: Callable[[dt.datetime], Sequence[Bar] | None] | None = None,
+                 bars_deadline_s: float | None = WATCHER_BARS_DEADLINE_S) -> None:
         """``tsla_bars(now)`` returns TSLA's final one-minute bars from the application's own
         bar book (``None`` or an empty list when it has none). It adds NO request: the learned
-        shadow profile reads the very tape the TSLA exits read, never a second copy."""
+        shadow profile reads the very tape the TSLA exits read, never a second copy.
+
+        ``bars_deadline_s`` is the wall deadline of a pre-market bars request (N3b; a history
+        request waits :data:`HISTORY_DEADLINE_FACTOR` times as long). ``None`` calls the reader
+        directly, as before N3b (tests and the rollback)."""
         self._tsla_bars = tsla_bars
-        self._quotes = quotes
+        self._quotes = (_WallDeadlineQuotes(quotes, deadline_s=bars_deadline_s)
+                        if quotes is not None and bars_deadline_s is not None else quotes)
         self._config = dict(config)
         self._env = env
         self._core = core_module
@@ -149,9 +320,17 @@ class MacdRsiWatcher:
         self.last_problem: str | None = None
 
     # ------------------------------------------------------------------ the cycle
-    def run_cycle(self, now: dt.datetime) -> dict[str, Any]:
-        """One cycle at the cycle clock ``now`` (aware). Never raises. Returns a summary."""
+    def run_cycle(self, now: dt.datetime, *, room_s: float | None = None) -> dict[str, Any]:
+        """One cycle at the cycle clock ``now`` (aware). Never raises. Returns a summary.
+
+        ``room_s`` is the time the loop has left in this cycle (N3a/N3b): a pre-market request
+        waits at most that less a second, and is not sent at all under
+        :data:`MIN_REQUEST_ROOM_S`; the local work always runs. ``None`` (the default) is no
+        limit beyond the request's own deadline."""
         summary: dict[str, Any] = {"ran": False, "why": None, "symbols": {}}
+        if isinstance(room_s, bool) or not isinstance(room_s, (int, float)) \
+                or not math.isfinite(room_s):
+            room_s = None        # a room that is not a number says nothing: no limit, not zero
         try:
             if not isinstance(now, dt.datetime) or now.tzinfo is None:
                 summary["why"] = "the cycle clock has no timezone; nothing ran"
@@ -174,10 +353,13 @@ class MacdRsiWatcher:
                 return summary
             summary["ran"] = True
             self.cycles += 1
+            if isinstance(self._quotes, _WallDeadlineQuotes):
+                self._quotes.room_s = room_s
             if now < session.open:
                 for symbol in WATCHED_SYMBOLS:
                     summary["symbols"][symbol] = self._guarded(
-                        symbol, lambda s=symbol: self._premarket_cycle(s, now, day, session))
+                        symbol, lambda s=symbol: self._premarket_cycle(
+                            s, now, day, session, room_s=room_s))
             else:
                 # In session the watcher sends no request (N13): TSLA's learned profile reads the
                 # application's own tape, and the pre-market look is recorded from memory.
@@ -301,7 +483,7 @@ class MacdRsiWatcher:
 
     # -------------------------------------------------------------- pre-market
     def _premarket_cycle(self, symbol: str, now: dt.datetime, day: dt.date,
-                         session: Any) -> dict[str, Any]:
+                         session: Any, *, room_s: float | None = None) -> dict[str, Any]:
         """One pre-market step for one symbol: at most ONE request.
 
         The first step of the day asks for the regular-session history (1,200 minutes, about 2.5
@@ -321,16 +503,24 @@ class MacdRsiWatcher:
         analysis: dict[str, Any] | None = None
         asked = False
         retry = dt.timedelta(seconds=60)
+        if skipped is None and room_s is not None and room_s < MIN_REQUEST_ROOM_S:
+            skipped = (f"the cycle has {max(room_s, 0.0):.1f} s left, under "
+                       f"{MIN_REQUEST_ROOM_S:.0f} s; no request this cycle")
         if skipped is None:
             history = self._pre_history.get((day, symbol))
             sessions, count = ("RTH", HISTORY_COUNT) if history is None else (
                 "PRE,RTH", PREMARKET_COUNT)
             fetch = self._quotes.shadow_bars_fetch(
                 symbol, count, now=now, category=category, sessions=sessions)
-            asked = True
-            self._gate.sent(now)
+            # A wall-deadline wrapper says whether it sent a request at all (an abandoned one still
+            # in flight sends none); a plain reader always did.
+            asked = bool(getattr(self._quotes, "last_call_started", True))
+            if asked:
+                self._gate.sent(now)
             if fetch is None:
-                why = self._quotes.shadow_bars_breaker_reason() or "the venue gave no answer"
+                why = (self._quotes.shadow_bars_breaker_reason()
+                       or getattr(self._quotes, "last_note", None)
+                       or "the venue gave no answer")
                 skipped = f"no answer: {why}"
             elif fetch.delay_minutes != 0:
                 skipped = (f"the feed declared a delay of {fetch.delay_minutes}; nothing is "
