@@ -2025,11 +2025,15 @@ request conflicts with one, say so before building.
   FILLING` within about a minute, and the 5% deepening per declined offer walks faster (E10). (5)
   `submit failed: ... an earlier order may still be live` and `submitted and NOT booked` are
   `outcome="failed"` although an order may exist at the venue. The words carry it, the next pass is
-  refused by `_exit_outcome_unknown`, and the loop resolves by the book (E12). **The page's extra
-  sentence "An order may exist at the venue" keys on the words "outcome unknown", which the
-  adapter's message ("may still be live at the venue and its state cannot be read") does not
-  contain. The two texts were read, not run together. The page shows the engine's words as served;
-  its own warning sentence may never appear.** (6) A stale `pending` row for a lot that is gone,
+  refused by `_exit_outcome_unknown`, and the loop resolves by the book (E12). The page's extra
+  sentence "An order may exist at the venue; check the positions list." is drawn for every engine
+  and adapter text that means an order may exist ("was sent and its outcome is unknown", "may still
+  be live at the venue and its state cannot be read", "was lost by this process", "submitted and NOT
+  booked", "no second sell is sent beside one that may still be live", and any "submit failed" text
+  that does not say "nothing was sent"), and not for a plain refusal (G-page commit `3fc83bac`; the
+  join verifier rendered the real texts through the real page script). The 200-character cut of the
+  served detail can end the adapter's cause text mid-sentence; the warning phrase sits in its first
+  110 characters. (6) A stale `pending` row for a lot that is gone,
   plus a re-buy of the same contract, sells the new lot, now in about 1 s instead of at the next
   cycle (E13): slice 2. (7) Each pass calls `broker.reconcile()` (an open-orders read and an
   order-history read) and, on a decline, the retry's order-detail budget. Nothing has run against

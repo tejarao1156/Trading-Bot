@@ -20,7 +20,6 @@ from __future__ import annotations
 import datetime as dt
 import json
 
-import pytest
 from macd_rsi_watch_support import MON, FakeQuotes, et, full_session, history, minutes
 
 from tbot.data.watch_bars import (
