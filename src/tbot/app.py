@@ -1187,6 +1187,194 @@ settings table, logs one INFO line and one WARNING per changed row, rewrites ``c
 and re-declares the cycle seconds. Two minutes leaves the page's 15-minute tier age bound
 (``TIER_MAX_AGE_S`` in the page) plenty of margin."""
 
+# --------------------------------------------------------------------------------------------
+# N2 and N3a (19 Nov 2026, docs/audit/research/loop-after-tick-budget-2026-11-19.md): the steps
+# after the tick, timed and budgeted. **Module constants, not locked to paper in code: no
+# settings row, no ``TBOT_*`` variable and no prod pin; a prod profile inherits them.** They only
+# skip record-only work on a late cycle, so there is nothing to pin. Rollback is a revert of the
+# G-loop commits and a restart (``TAIL_RESERVE_S`` very large turns the budget off).
+TAIL_RESERVE_S = 3.0
+"""Seconds of the cycle kept free at its end for the class A steps that follow and the idle wait."""
+
+TAIL_NETWORK_MIN_ROOM_S = 10.0
+"""A network step after the tick (the MACD/RSI watcher, the Postgres mirror) does not start with
+less room than this. The watcher's own request deadline is 8 s."""
+
+TAIL_LOCAL_MIN_ROOM_S = 4.0
+"""A resumable or optional LOCAL step after the tick does not start with less room than this."""
+
+TAIL_MAX_CONSECUTIVE_SKIPS = 5
+"""A RESUMABLE step (class B) skipped this many cycles in a row is run on the next one, under its
+own bounds, so a standing starvation cannot grow (the watcher's book re-asking up to 1,200 bars, the
+mirror falling behind). Optional steps (class O) have no cap: they are counted and said."""
+
+TAIL_MIN_CYCLE_S = TAIL_RESERVE_S + TAIL_NETWORK_MIN_ROOM_S + 2.0
+"""A cadence shorter than the reserve plus one network step's room has no tail to budget (every
+optional step would be skipped for ever), so the budget is off below it. The live cadence is 60 s."""
+
+LATE_LINE_TOLERANCE_S = 1.0
+"""The smallest lateness (seconds beyond ``cycle_seconds``) that writes the ``cycle_late:`` line."""
+
+MIN_FORCED_STAGE_S = 3.0
+"""The floor under the Postgres mirror's stage budget when the cycle has little room left, so a
+forced run of the mirror can still copy rows: ``PostgresMirror.stage_budget_s`` is clamped to
+``max(this, min(its own budget, room - 2))`` for the one call and put back after it."""
+
+CYCLE_LATE_TOP_STEPS = 6
+"""Steps named in the ``cycle_late:`` line (slowest first); the rest are counted."""
+
+CYCLE_LATE_TOP_SUBSTEPS = 3
+"""Sub-steps named under each step in the ``cycle_late:`` line."""
+
+CYCLE_TIMER_MAX_RECORDS = 400
+"""A timer left standing outside a cycle (a test, a raised cycle) cannot grow without bound."""
+
+
+def _tail_clock() -> float:
+    """The clock the tail's budget and the step timer read: the monotonic one. One function so a
+    test patches one name and moves every step's clock (``_settle_postmortems`` keeps its own
+    ``time.monotonic()``, which its pinned test patches through the ``time`` module)."""
+    return time.monotonic()
+
+
+def _tail_wall() -> float:
+    """The wall clock (epoch seconds), for the ``cycle_late:`` line's second clock."""
+    return time.time()
+
+
+def _tail_cpu() -> float:
+    """This thread's CPU seconds. Wall time far above it means the step waited (network, a lock,
+    the interpreter's lock, a starved process); the two together say which."""
+    return getattr(time, "thread_time", time.process_time)()
+
+
+@dataclass(frozen=True, slots=True)
+class _StepRecord:
+    name: str
+    parent: str | None
+    wall_s: float
+    cpu_s: float
+    after_tick: bool
+
+
+class _TimedStep:
+    """One ``with self._step(name):`` block. Never raises: a step that cannot be timed is not an
+    error, and an exception inside the block passes through untouched."""
+
+    __slots__ = ("_after", "_c0", "_name", "_parent", "_t0", "_timer")
+
+    def __init__(self, timer: _CycleTimer, name: str) -> None:
+        self._timer, self._name = timer, name
+        self._t0: float | None = None
+        self._c0 = 0.0
+        self._parent: str | None = None
+        self._after = False
+
+    def __enter__(self) -> _TimedStep:
+        try:
+            timer = self._timer
+            self._parent = timer.stack[-1] if timer.stack else None
+            self._after = timer.after_tick
+            timer.stack.append(self._name)
+            self._c0 = _tail_cpu()
+            self._t0 = _tail_clock()
+        except Exception:
+            self._t0 = None
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        try:
+            timer = self._timer
+            if timer.stack and timer.stack[-1] == self._name:
+                timer.stack.pop()
+            if self._t0 is not None:
+                wall = _tail_clock() - self._t0
+                cpu = _tail_cpu() - self._c0
+                if len(timer.records) < CYCLE_TIMER_MAX_RECORDS:
+                    timer.records.append(_StepRecord(self._name, self._parent, wall, cpu,
+                                                     self._after))
+                if self._name == "tick" and self._parent is None:
+                    timer.after_tick = True
+        except Exception:
+            pass
+        return False
+
+
+class _CycleTimer:
+    """The wall and CPU seconds of each step of ONE cycle, and the steps skipped for lack of time.
+
+    **Writer:** ``Application.run_once`` on the loop thread, through ``Application._step`` (a
+    ``with`` block around each stage; sub-steps nest by the blocks' own nesting). **Reader:** the
+    ``cycle_late:`` line at the end of a late cycle and ``Application.last_cycle_steps`` (tests and
+    a later page field). In memory only: nothing about it survives the cycle."""
+
+    def __init__(self) -> None:
+        self.started = _tail_clock()
+        self.started_wall = _tail_wall()
+        self.records: list[_StepRecord] = []
+        self.skipped: list[tuple[str, int]] = []
+        self.stack: list[str] = []
+        self.after_tick = False
+
+    def step(self, name: str) -> _TimedStep:
+        return _TimedStep(self, name)
+
+    def note_skip(self, name: str, streak: int) -> None:
+        self.skipped.append((name, streak))
+
+    def steps(self) -> list[tuple[str, float, float, str | None]]:
+        """``(name, wall_s, cpu_s, parent)`` for every step of the cycle, in the order they ended."""
+        return [(r.name, r.wall_s, r.cpu_s, r.parent) for r in self.records]
+
+    def describe(self, *, total_s: float, wall_s: float, cycle_s: float,
+                 watchdog_stalls: int | None, watchdog_idle_s: float | None,
+                 load: tuple[float, int] | None) -> str:
+        """The ``cycle_late:`` line: one sentence a reader can act on, slowest step first."""
+        began = dt.datetime.fromtimestamp(self.started_wall, ET)
+        late = max(0.0, total_s - cycle_s)
+        parts = [f"cycle_late: the cycle that began {began:%H:%M:%S} ET ran {total_s:.1f} s "
+                 f"against {cycle_s:.0f} s; the next cycle starts {late:.0f} s late."]
+        top = [r for r in self.records if r.parent is None]
+        tick = next((r for r in top if r.name == "tick"), None)
+        if tick is not None:
+            parts.append(f"Tick {tick.wall_s:.1f} s (cpu {tick.cpu_s:.1f} s).")
+        subs: dict[str, list[_StepRecord]] = {}
+        for r in self.records:
+            if r.parent is not None:
+                subs.setdefault(r.parent, []).append(r)
+
+        def describe_step(r: _StepRecord) -> str:
+            text = f"{r.name} {r.wall_s:.1f} s (cpu {r.cpu_s:.1f} s"
+            inner = sorted(subs.get(r.name, ()), key=lambda s: -s.wall_s)[:CYCLE_LATE_TOP_SUBSTEPS]
+            if inner:
+                text += "; " + ", ".join(f"{s.name} {s.wall_s:.1f} s" for s in inner)
+            return text + ")"
+
+        after = sorted((r for r in top if r.after_tick), key=lambda r: -r.wall_s)
+        if after:
+            shown = after[:CYCLE_LATE_TOP_STEPS]
+            text = ", ".join(describe_step(r) for r in shown)
+            rest = after[CYCLE_LATE_TOP_STEPS:]
+            if rest:
+                text += f"; others {len(rest)} steps {sum(r.wall_s for r in rest):.1f} s"
+            parts.append(f"After the tick, slowest first: {text}.")
+        before = sorted((r for r in top if not r.after_tick and r.name != "tick"),
+                        key=lambda r: -r.wall_s)[:CYCLE_LATE_TOP_STEPS]
+        if before:
+            parts.append("Before the tick: " + ", ".join(
+                f"{r.name} {r.wall_s:.1f} s" for r in before) + ".")
+        if self.skipped:
+            parts.append("Skipped for lack of time: " + ", ".join(
+                f"{n} ({k} in a row)" for n, k in self.skipped) + ".")
+        parts.append(f"Wall clock {wall_s:.1f} s, monotonic {total_s:.1f} s.")
+        if watchdog_stalls is not None:
+            idle = "" if watchdog_idle_s is None else f" (idle {watchdog_idle_s:.1f} s now)"
+            parts.append(f"Watchdog stalls {watchdog_stalls}{idle}.")
+        if load is not None:
+            parts.append(f"Load 1 min {load[0]:.1f} on {load[1]} cores.")
+        return " ".join(parts)
+
+
 _PAGE_READ = threading.local()
 """``quiet`` is set on a thread only while that thread is inside :func:`_quiet_page_read`."""
 
@@ -1624,6 +1812,17 @@ class Application:
     """The cycle clock of the last SUCCESSFUL live-tier read (:meth:`_publish_live_tiers`); it
     spaces the settings re-reads at least ``LIVE_TIERS_MIN_INTERVAL_S`` apart. A failed read
     does not set it, so the next cycle tries again."""
+    _cycle_timer: _CycleTimer | None = field(default=None, repr=False)
+    """The step timer of the cycle that is running (N2), or ``None`` between cycles. Set at the top
+    of :meth:`run_once`, cleared at its end and by :meth:`run`'s ``finally``; ``_step`` outside a
+    cycle is a no-op. In memory only."""
+    _tail_streaks: dict = field(default_factory=dict, repr=False)
+    """Step name -> cycles in a row it was skipped for lack of time (N3a). Reset by a cycle that
+    ran the step. In memory only: a restart starts every count again, and nothing needs to persist
+    (each skipped step resumes by its own cursor, gate or count)."""
+    last_cycle_steps: list = field(default_factory=list, repr=False)
+    """``(name, wall_s, cpu_s, parent)`` for every timed step of the last finished cycle (N2). Read
+    by tests and kept for a later page field; the log line is the reader tonight."""
 
     # ------------------------------------------------------------ persistence
     def save_checkpoint(self) -> None:
@@ -1685,11 +1884,108 @@ class Application:
         if self.supervisor is not None:
             self.supervisor.request_stop()
 
+    # ------------------------------------------------- the tail's step timer and budget (N2, N3a)
+    def _begin_cycle_timer(self) -> float | None:
+        """Start this cycle's step timer and return the tail's start (for the budget), or ``None``
+        when the clock cannot be read: a budget that cannot be read is a budget that is off.
+        Never raises."""
+        try:
+            timer = _CycleTimer()
+            self._cycle_timer = timer
+            return timer.started
+        except Exception:
+            self._cycle_timer = None
+            return None
+
+    def _step(self, name: str):
+        """``with self._step("watcher"):`` times a stage of the cycle (N2). Outside a cycle, or
+        with no timer (many tests build an ``Application`` with ``__new__``), it is a no-op.
+        Never raises."""
+        timer = getattr(self, "_cycle_timer", None)
+        return timer.step(name) if timer is not None else contextlib.nullcontext()
+
+    def _tail_room_s(self, started: float | None) -> float:
+        """Seconds of the cycle left for the steps after the tick: ``cycle_seconds`` less the time
+        used since ``started`` less :data:`TAIL_RESERVE_S`. ``math.inf`` (the budget is off) when
+        ``started`` is unknown, the cadence is not a positive number of at least
+        :data:`TAIL_MIN_CYCLE_S`, or anything cannot be read. Never raises."""
+        try:
+            if started is None:
+                return math.inf
+            cycle_s = float((getattr(self, "config", None) or {}).get("cycle_seconds") or 0.0)
+            if not cycle_s >= TAIL_MIN_CYCLE_S:
+                return math.inf
+            return cycle_s - (_tail_clock() - started) - TAIL_RESERVE_S
+        except Exception:
+            return math.inf
+
+    def _tail_may_run(self, name: str, started: float | None, *, need: float,
+                      resumable: bool = False, present: bool = True) -> bool:
+        """May the step ``name`` after the tick start now? ``True`` when the room is at least
+        ``need`` seconds, or when it is ``resumable`` and has been skipped
+        :data:`TAIL_MAX_CONSECUTIVE_SKIPS` cycles in a row (then it is forced, under its own bounds,
+        and the count starts again). A skip is counted and said in the ``cycle_late:`` line.
+
+        ``present=False`` (no watcher, no mirror): nothing to skip, so ``True`` and nothing is
+        counted. Class A steps never come here. Never raises: a guard that fails lets the step run.
+        """
+        try:
+            if not present:
+                return True
+            room = self._tail_room_s(started)
+            streaks = getattr(self, "_tail_streaks", None)
+            if streaks is None:
+                streaks = self._tail_streaks = {}
+            if room >= need:
+                streaks[name] = 0
+                return True
+            count = streaks.get(name, 0)
+            if resumable and count >= TAIL_MAX_CONSECUTIVE_SKIPS:
+                streaks[name] = 0
+                return True
+            streaks[name] = count + 1
+            timer = getattr(self, "_cycle_timer", None)
+            if timer is not None:
+                timer.note_skip(name, count + 1)
+            return False
+        except Exception:
+            return True
+
+    def _finish_cycle_timer(self) -> None:
+        """End of a cycle: keep the steps, and write the ONE ``cycle_late:`` line when the cycle ran
+        longer than its seconds by more than :data:`LATE_LINE_TOLERANCE_S`, or a step was skipped
+        for lack of time. A normal cycle writes nothing. Never raises."""
+        timer = getattr(self, "_cycle_timer", None)
+        self._cycle_timer = None
+        if timer is None:
+            return
+        try:
+            self.last_cycle_steps = timer.steps()
+            cycle_s = float((getattr(self, "config", None) or {}).get("cycle_seconds") or 0.0)
+            if not cycle_s > 0:
+                return
+            total = _tail_clock() - timer.started
+            if total - cycle_s <= LATE_LINE_TOLERANCE_S and not timer.skipped:
+                return
+            watchdog = getattr(self, "watchdog", None)
+            load: tuple[float, int] | None = None
+            with contextlib.suppress(OSError, AttributeError):
+                load = (os.getloadavg()[0], os.cpu_count() or 0)
+            log.warning("%s", timer.describe(
+                total_s=total, wall_s=_tail_wall() - timer.started_wall, cycle_s=cycle_s,
+                watchdog_stalls=getattr(watchdog, "stalls", None),
+                watchdog_idle_s=getattr(watchdog, "idle_s", None), load=load))
+        except Exception:
+            log.debug("the cycle's step line could not be written", exc_info=True)
+
     def run_once(self, now: dt.datetime | None = None) -> CycleResult:
         at = now or dt.datetime.now(dt.UTC)
         # The cycle's own stopwatch, for the one stage that must not add to a
         # cycle that is already late (`_settle_postmortems`).
         cycle_started = time.monotonic()
+        # N2/N3a: the step timer, and the tail's own start for the budget. Never raises; `None`
+        # means the budget is off for this cycle.
+        tail_started = self._begin_cycle_timer()
         # Both clocks, started the instant the cycle's clock is made (OPS-D1).
         # `time.monotonic()` above does not advance while the host sleeps, so
         # it cannot tell a cycle that ran for four seconds from one that slept
@@ -1702,7 +1998,8 @@ class Application:
             begin_cycle(at)
         # The loop's own rhythm: this cycle's start, measured against the last one.
         # Before the tick, so the ladder this cycle evaluates already reads it.
-        self._observe_cadence()
+        with self._step("cadence"):
+            self._observe_cadence()
         # The bar clock, FIRST, before anything that can raise (WB-D, design
         # 4.4): every read of the Webull book this cycle is made at this one
         # instant, so a failing rate refresh or bar refresh cannot leave a stale
@@ -1716,7 +2013,8 @@ class Application:
         # and fetches at most twice an Eastern date, so calling it here is the
         # cheap half of the fix; the expensive half was that nothing did.
         try:
-            refresh_rates(now=at)
+            with self._step("rates"):
+                refresh_rates(now=at)
         except Exception:
             # A cycle never raises. The curve falls back to its last good
             # value, which is what the lazy path was already relying on.
@@ -1726,7 +2024,8 @@ class Application:
         # before the chart is read so the chart and the drive see the same
         # book. Guarded inside the stage; never sleeps; never a second request.
         if self.bar_stage is not None:
-            self.bar_stage.refresh(at)
+            with self._step("bars"):
+                self.bar_stage.refresh(at)
         # The chart is read BEFORE the cycle, because the proposer reads
         # ``state.regime`` and this is the only thing that sets it. Refreshing
         # it afterwards left the first cycle with no chart read at all and every
@@ -1735,7 +2034,8 @@ class Application:
         # its own three-minute cadence, so this is not an extra request.
         if self.dashboard is not None and self.dashboard.regime_reader is not None:
             try:
-                self.dashboard.regime = self.dashboard.regime_reader()
+                with self._step("chart"):
+                    self.dashboard.regime = self.dashboard.regime_reader()
             except Exception:
                 # Cleared, not left standing. The guard used to keep the
                 # previous cycle's answer, so a vendor outage did not read as
@@ -1766,7 +2066,8 @@ class Application:
             self._quote_read_s = None
             try:
                 read_started = time.monotonic()
-                self.dashboard.quote = self.quote_reader()
+                with self._step("quote"):
+                    self.dashboard.quote = self.quote_reader()
                 self._quote_read_s = time.monotonic() - read_started
             except Exception:
                 log.exception("quote read failed; the cycle continues without it")
@@ -1784,7 +2085,8 @@ class Application:
         # that got this project 429'd off Yahoo on 2026-09-04.
         if self.spot_rotation is not None:
             try:
-                self.spot_rotation.poll(at)          # exactly one request
+                with self._step("spot"):
+                    self.spot_rotation.poll(at)      # exactly one request
                 if self.standby_stockanalysis_spot:
                     q = (getattr(self.dashboard, "quote", None)
                         if self.dashboard else None)
@@ -1811,7 +2113,8 @@ class Application:
         # `_venue_status` already turns a raising `health()` into a measured
         # disconnection rather than into silence.
         try:
-            status = self._venue_status(at)
+            with self._step("venue"):
+                status = self._venue_status(at)
         except Exception:
             log.exception("the venue check itself failed; this cycle has no "
                           "reading and the desk halts rather than assuming")
@@ -1823,16 +2126,19 @@ class Application:
         # tick, on this same thread (the one that books fills): the tick that
         # follows sizes every entry, the kill switch and the drawdown halt on the
         # new base. Never raises; with no new row it is one indexed SELECT.
-        self._apply_capital_events(at)
+        with self._step("capital"):
+            self._apply_capital_events(at)
 
         # A manual-close request the operator wrote since the last cycle, BEFORE the tick, so
         # the exit stage this cycle already has it (OPERATOR-MANUAL-CLOSE). Never raises; with
         # no pending row it is one indexed SELECT. `held_before` is captured on the SAME clock,
         # for the post-tick diff below -- what left the book this cycle, whatever closed it.
-        self._apply_manual_close_requests(at)
+        with self._step("manual_apply"):
+            self._apply_manual_close_requests(at)
         held_before = {p.occ_symbol for p in self.engine.portfolio.open_positions}
 
-        result = self.engine.tick(at)
+        with self._step("tick"):
+            result = self.engine.tick(at)
         log.info(result.summary())
         for err in result.errors:
             # `errors` also carries the engine's routine every-cycle notes (its own
@@ -1850,18 +2156,24 @@ class Application:
         held_after = {p.occ_symbol for p in self.engine.portfolio.open_positions}
         closed_now = held_before - held_after
         try:
-            self._resolve_manual_close_requests(at, closed_now)
+            with self._step("manual_resolve"):
+                self._resolve_manual_close_requests(at, closed_now)
         except Exception:
             log.exception("manual-close resolution failed; cycle unaffected")
         try:
-            self._record_post_exit_trace(at, closed_now)
+            with self._step("post_exit_trace"):
+                self._record_post_exit_trace(at, closed_now)
         except Exception:
             log.exception("post-exit trace failed; cycle unaffected")
 
         # Market-structure history. Without this there is nothing to ever ask
         # whether gamma or flow predicted anything, because there is no record.
+        # N3a: the Postgres mirror and the shadow resolution are the two slow, RESUMABLE parts of
+        # this stage, and they are moved to the end of the tail (below), behind a room check; the
+        # record itself (class A) stays here.
         try:
-            self._record_history(result)
+            with self._step("history"):
+                self._record_history(result, mirror=False, resolve=False)
         except Exception:
             log.exception("history write failed; cycle unaffected")
 
@@ -1872,7 +2184,8 @@ class Application:
         # the quote this cycle already fetched. In its own try so a failing stage is
         # logged and the cycle continues; with the switch off it is one comparison.
         try:
-            self._record_premarket(at)
+            with self._step("premarket"):
+                self._record_premarket(at)
         except Exception:
             log.exception("premarket recorder failed; cycle unaffected")
 
@@ -1882,7 +2195,8 @@ class Application:
         # engine returned before the proposer. Record-only: nothing that trades reads what it
         # writes, and a failing stage is logged while the cycle continues.
         try:
-            self._record_macd_rsi(result)
+            with self._step("macd_rsi"):
+                self._record_macd_rsi(result)
         except Exception:
             log.exception("MACD/RSI recorder failed; cycle unaffected")
 
@@ -1890,8 +2204,14 @@ class Application:
         # tick and after the strategy's own record, so the TSLA exits and entries have already run
         # and it can never delay them. At most one bars request per symbol, yielding to the chain.
         # In its own try so a failing watcher is logged and the cycle continues.
+        # N3a: class B (resumable, network): skipped with less than TAIL_NETWORK_MIN_ROOM_S left;
+        # the next request asks for the bars since its last success, so nothing is lost.
         try:
-            self._run_macd_rsi_watcher(at)
+            with self._step("watcher"):
+                if self._tail_may_run("watcher", tail_started, need=TAIL_NETWORK_MIN_ROOM_S,
+                                      resumable=True,
+                                      present=getattr(self, "macd_rsi_watcher", None) is not None):
+                    self._run_macd_rsi_watcher(at)
         except Exception:
             log.exception("MACD/RSI watcher failed; cycle unaffected")
 
@@ -1900,7 +2220,8 @@ class Application:
         # observability writes. Display only: nothing that trades reads what it
         # writes, it never raises, and it never makes a late cycle later.
         try:
-            self._settle_postmortems(at, cycle_started=cycle_started)
+            with self._step("postmortem"):
+                self._settle_postmortems(at, cycle_started=cycle_started)
         except Exception:
             log.exception("post-mortem failed; cycle unaffected")
 
@@ -1910,21 +2231,28 @@ class Application:
         # display-only and neither is on the decision path, so they run after
         # the tick and are guarded like everything else that is not trading.
         try:
-            self._record_observability(at)
+            with self._step("observability"):
+                self._record_observability(at)
         except Exception:
             log.exception("observability write failed; cycle unaffected")
 
         # What was considered and what stopped it. On a session with no fills
         # this is the only evidence the run produces.
-        self._record_refusals(at, result)
+        with self._step("refusals"):
+            self._record_refusals(at, result)
 
         # The Strategy Lab, fanned out from the view the proposer already built.
         # It runs here rather than inside the engine for the same reason
         # learning does: the experiment must not be able to delay or fail a
         # trading decision, and it reads the cycle's own view rather than
         # fetching anything of its own.
+        # N3a: class O (optional, local): skipped with less than TAIL_LOCAL_MIN_ROOM_S left. It
+        # reads the view staged on THIS cycle, so it cannot be deferred: a skip loses one lab
+        # sample, and the page says so (`lab missed`).
         try:
-            self._run_lab(at)
+            with self._step("lab"):
+                if self._tail_may_run("lab", tail_started, need=TAIL_LOCAL_MIN_ROOM_S):
+                    self._run_lab(at)
         except Exception:
             log.exception("strategy lab failed; trading unaffected")
 
@@ -1936,7 +2264,9 @@ class Application:
         # of its own. Writes only `strategy_parameter_candidate`; a candidate fire is never a
         # trade.
         try:
-            self._run_parameter_candidates(at, result)
+            with self._step("param_candidates"):
+                if self._tail_may_run("param_candidates", tail_started, need=TAIL_LOCAL_MIN_ROOM_S):
+                    self._run_parameter_candidates(at, result)
         except Exception:
             log.exception("parameter-candidate test failed; trading unaffected")
 
@@ -1946,7 +2276,8 @@ class Application:
         # which was already made before this runs. Right after the candidate test for the
         # same reason: it must never be able to delay or fail a trading decision.
         try:
-            self._record_long_term_giveback_shadow(at)
+            with self._step("giveback_shadow"):
+                self._record_long_term_giveback_shadow(at)
         except Exception:
             log.exception("long_term giveback shadow recording failed; trading unaffected")
 
@@ -1956,7 +2287,8 @@ class Application:
         # which was already made before this runs. Right after the give-back shadow for the
         # same reason: it must never be able to delay or fail a trading decision.
         try:
-            self._record_long_term_trend_shadow(at)
+            with self._step("trend_shadow"):
+                self._record_long_term_trend_shadow(at)
         except Exception:
             log.exception("long_term trend shadow recording failed; trading unaffected")
 
@@ -1964,7 +2296,8 @@ class Application:
         # learn must not stop the bot trading, and a failure to trade must not
         # stop it learning, so this is guarded and separate.
         try:
-            self._learn(at, result)
+            with self._step("learn"):
+                self._learn(at, result)
         except Exception:
             log.exception("learning failed; trading unaffected")
 
@@ -1976,7 +2309,10 @@ class Application:
         # Writes only `strategy_parameter_proposal` (a parameter_tuner.Proposal is never
         # applied) and its own tiny nightly-state file -- nothing a trading decision reads.
         try:
-            self._run_parameter_tuner_nightly(at)
+            with self._step("tuner_nightly"):
+                if self._tail_may_run("tuner_nightly", tail_started, need=TAIL_LOCAL_MIN_ROOM_S,
+                                      resumable=True):
+                    self._run_parameter_tuner_nightly(at)
         except Exception:
             log.exception("parameter-tuner nightly pass failed; trading unaffected")
 
@@ -1985,7 +2321,9 @@ class Application:
         # trading decision, and it builds no OrderIntent anywhere in its own module (enforced
         # by tests/test_vrp_shadow_cannot_reach_the_live_desk.py).
         try:
-            self._run_vrp_shadow(at)
+            with self._step("vrp_shadow"):
+                if self._tail_may_run("vrp_shadow", tail_started, need=TAIL_LOCAL_MIN_ROOM_S):
+                    self._run_vrp_shadow(at)
         except Exception:
             log.exception("VRP shadow arm failed; trading unaffected")
 
@@ -1996,14 +2334,20 @@ class Application:
         # docstring), paper only (`SHADOW_AUTO_PROMOTION_PINNED`), and never silent: every
         # switch-over is a `log.warning` plus a permanent, dashboard-visible row.
         try:
-            self._run_shadow_auto_promotion(at)
+            with self._step("auto_promotion"):
+                if self._tail_may_run("auto_promotion", tail_started, need=TAIL_LOCAL_MIN_ROOM_S,
+                                      resumable=True):
+                    self._run_shadow_auto_promotion(at)
         except Exception:
             log.exception("shadow-auto-promotion nightly pass failed; trading unaffected")
 
         # DRIVE-EARN-BACK (11 Nov 2026): once a trading day, log opening_drive's real
         # readiness to earn its way back -- never writes a settings row, never an order.
         try:
-            self._run_drive_earn_back_nightly(at)
+            with self._step("earn_back_nightly"):
+                if self._tail_may_run("earn_back_nightly", tail_started,
+                                      need=TAIL_LOCAL_MIN_ROOM_S, resumable=True):
+                    self._run_drive_earn_back_nightly(at)
         except Exception:
             log.exception("drive-earn-back nightly pass failed; trading unaffected")
 
@@ -2013,7 +2357,8 @@ class Application:
             # the engine's own live-settings re-read and assigns two dashboard fields; it
             # decides nothing (`tests/test_live_tier_publish.py`).
             try:
-                self._publish_live_tiers(at)
+                with self._step("publish_tiers"):
+                    self._publish_live_tiers(at)
             except Exception:
                 log.exception("live tier publish failed; trading unaffected")
             # The dashboard observes; it is never in the decision path, and a
@@ -2035,11 +2380,12 @@ class Application:
                 # Measured against this writer with 1ms of work in the gap,
                 # 35.17% of reads were torn and 35.16% were served that way.
                 # With one publish it is 0.01% and 0.00%.
-                self.dashboard.publish_cycle(
-                    result,
-                    marks=self.engine.marks(),
-                    snapshot=self.engine.last_snapshot,
-                    clusters=self.engine.last_clusters)
+                with self._step("publish"):
+                    self.dashboard.publish_cycle(
+                        result,
+                        marks=self.engine.marks(),
+                        snapshot=self.engine.last_snapshot,
+                        clusters=self.engine.last_clusters)
                 # The standing sells, as this cycle found them. `/api/protection`
                 # reads this and never calls the venue: the page polls every
                 # five seconds and a live call per refresh would put a network
@@ -2074,6 +2420,28 @@ class Application:
                 # before the tick, from the one round trip this cycle makes.
             except Exception:
                 log.exception("dashboard update failed; cycle unaffected")
+        # N3a: the two slow, RESUMABLE steps moved out of the history write run LAST, after every
+        # class A step and after the page has its numbers, each behind a room check. A skipped
+        # resolution leaves its predictions unresolved one more cycle (`resolve_due` takes everything
+        # due); a skipped mirror leaves its cursor where it was and copies from disk next cycle.
+        try:
+            with self._step("shadow_resolve"):
+                if self._tail_may_run("shadow_resolve", tail_started, need=TAIL_LOCAL_MIN_ROOM_S,
+                                      resumable=True,
+                                      present=getattr(self, "conn", None) is not None):
+                    self._resolve_shadow_due()
+        except Exception:
+            log.exception("shadow resolution failed; cycle unaffected")
+        try:
+            with self._step("mirror"):
+                if self._tail_may_run("mirror", tail_started, need=TAIL_NETWORK_MIN_ROOM_S,
+                                      resumable=True,
+                                      present=(getattr(self, "mirror", None) is not None
+                                               and getattr(self, "conn", None) is not None)):
+                    self._mirror_ledger(room_s=self._tail_room_s(tail_started))
+        except Exception:
+            log.exception("Postgres mirror failed; cycle unaffected")
+        self._finish_cycle_timer()
         return result
 
     # ------------------------------------------------------- live strategy tiers (T3.5)
@@ -2459,6 +2827,7 @@ class Application:
             finally:
                 self._cycle_running = False
                 self._iterations += 1
+                self._cycle_timer = None
             if self._stop or self._restart_loop:
                 break
             if self._watch_wanted(max_cycles):
@@ -3188,13 +3557,20 @@ class Application:
             log.info("drive-earn-back: opening_drive not yet eligible -- %s",
                      "; ".join(snapshot.reasons) or "no reason given")
 
-    def _record_history(self, result: CycleResult | None = None) -> None:
+    def _record_history(self, result: CycleResult | None = None, *, mirror: bool = True,
+                        resolve: bool = True) -> None:
         """Write the cycle to local disk, then copy what is new to Postgres.
 
         The mirror runs even on a cycle that fetched no chain. It used to be
         reached only through the snapshot write, so a session of cycles that
         produced refusals and no chain -- which is most of a quiet morning --
         mirrored nothing at all.
+
+        ``mirror`` and ``resolve`` (both default ``True``: every caller but ``run_once`` is as it
+        was) say whether this call also copies to Postgres and resolves the due shadow predictions.
+        ``run_once`` passes ``False`` for both (N3a, 19 Nov 2026) and runs each as its own step at
+        the END of the tail, behind a room check: they are the two slow, resumable parts of the
+        history stage. Each timed part is a sub-step of ``history`` for the N2 line.
 
         ``result`` is the tick this history belongs to, optional and defaulted
         to ``None`` so the existing call sites (tests included) that write
@@ -3210,12 +3586,14 @@ class Application:
             # snapshot no study of today will ever find.
             asof = market_date(snap.snapshot_ts)
             if self.conn is not None:
-                record_snapshot(self.conn, snap, asof)
+                with self._step("history.snapshot"):
+                    record_snapshot(self.conn, snap, asof)
             # The contracts themselves, to Parquet. Deliberately outside the
             # `conn is None` guard above: the per-contract record has nothing
             # to do with sqlite and must not be switched off by the absence of
             # a database it does not use.
-            self._record_option_book(snap, asof)
+            with self._step("history.option_book"):
+                self._record_option_book(snap, asof)
             # MARKET-DETAIL-LOG: the GEX-by-strike/flow-top/near-the-money-chain
             # detail `/api/market` computes from this SAME `snap` and serves over
             # HTTP, now also recorded durably (see that module's own docstring).
@@ -3226,20 +3604,29 @@ class Application:
             # snapshots are already in hand, never a new network call.
             if self.market_detail_log is not None:
                 prior = self.dashboard.snapshot if self.dashboard is not None else None
-                self.market_detail_log.record(snap, prior, asof)
+                with self._step("history.market_detail"):
+                    self.market_detail_log.record(snap, prior, asof)
         # The forward shadow loop. Its own `conn is None` guard, because unlike
         # the option book it is a SQLite table, not a Parquet file -- the
         # local primary store, not the Postgres mirror -- so it needs the
         # connection whether or not `snap` is present this cycle: a prediction
         # already recorded on a prior cycle can still be due for resolution
         # today even when this cycle fetched no chain at all.
-        self._record_shadow_loop(result, snap)
-        self._record_signal_readings(result, snap)
-        self._record_premarket_volume_flag(result)
-        self._record_news(result)
-        if self.conn is None:
+        with self._step("history.shadow_record"):
+            self._record_shadow_loop(result, snap, resolve=False)
+        if resolve:
+            with self._step("history.shadow_resolve"):
+                self._resolve_shadow_due()
+        with self._step("history.signal_readings"):
+            self._record_signal_readings(result, snap)
+        with self._step("history.premarket_volume"):
+            self._record_premarket_volume_flag(result)
+        with self._step("history.news"):
+            self._record_news(result)
+        if self.conn is None or not mirror:
             return
-        self._mirror_ledger()
+        with self._step("history.mirror"):
+            self._mirror_ledger()
 
     def _record_premarket(self, at: dt.datetime) -> None:
         """One cycle of the watch-only pre-market call. Record-only; ``run_once`` guards it.
@@ -4127,8 +4514,12 @@ class Application:
                           "unaffected")
 
     def _record_shadow_loop(self, result: CycleResult | None,
-                            snap: ChainSnapshot | None) -> None:
+                            snap: ChainSnapshot | None, *, resolve: bool = True) -> None:
         """Record this cycle's ranked candidates and score whatever is due.
+
+        ``resolve=False`` records only (N3a, 19 Nov 2026): ``run_once`` runs the resolution as its
+        own step at the end of the tail (:meth:`_resolve_shadow_due`), behind a room check. The
+        default is as it was.
 
         Never raises and never blocks a cycle: this runs from
         ``_record_history``, itself called only after ``engine.tick`` has
@@ -4251,6 +4642,20 @@ class Application:
                               result.at)
         except Exception:
             log.exception("shadow loop: desk what-if recording failed; cycle unaffected")
+        if resolve:
+            self._resolve_shadow_due()
+
+    def _resolve_shadow_due(self) -> None:
+        """Score the shadow predictions whose hold has come due (the second half of the shadow
+        loop's stage, moved out of :meth:`_record_shadow_loop` so ``run_once`` can run it last).
+
+        Never raises. Resumable: it takes everything due, so a skipped cycle's predictions are
+        resolved by the next one. Skipped with no ledger connection or ``shadow_loop_enabled``
+        false, exactly as the recording half is.
+        """
+        config = getattr(self, "config", None) or {}
+        if self.conn is None or not bool(config.get("shadow_loop_enabled", True)):
+            return
         try:
             root = config.get("parquet_dir") or ""
             if root:
@@ -4299,8 +4704,14 @@ class Application:
         except Exception:
             log.exception("option book write failed; cycle unaffected")
 
-    def _mirror_ledger(self) -> None:
+    def _mirror_ledger(self, room_s: float | None = None) -> None:
         """Copy the local store to Postgres, after local disk already has it.
+
+        ``room_s`` (N3a, 19 Nov 2026) is the room the cycle has left: the mirror's stage budget
+        (``PostgresMirror.stage_budget_s``, 21 s) is clamped for this one call to ``max(``
+        :data:`MIN_FORCED_STAGE_S`, ``min(its own budget, room_s - 2))`` and put back in a
+        ``finally``. The worst case is still the budget plus one statement (25 s): say so, do not
+        claim a hard bound. ``None`` is the call as it always was.
 
         Ordering matters and is the whole design: SQLite is written first and
         synchronously, Postgres second and best-effort. Supabase is a network
@@ -4331,7 +4742,13 @@ class Application:
         """
         if self.mirror is None:
             return
+        own_budget = None
         try:
+            current = getattr(self.mirror, "stage_budget_s", None)
+            if room_s is not None and math.isfinite(room_s) and current is not None:
+                self.mirror.stage_budget_s = max(MIN_FORCED_STAGE_S,
+                                                 min(float(current), room_s - 2.0))
+                own_budget = current
             self.mirror.mirror_local(self.conn)
             # An outage leaves rows in the queue that `config_table` wrote, and
             # the cheapest place to notice recovery is the next cycle that
@@ -4340,6 +4757,10 @@ class Application:
                 self.mirror.drain(limit=200)
         except Exception as exc:                     # never reaches the loop
             log.debug("mirror skipped this cycle: %s", type(exc).__name__)
+        finally:
+            if own_budget is not None:
+                with contextlib.suppress(Exception):
+                    self.mirror.stage_budget_s = own_budget
         # Published from the loop, never taken from a request: `status()` opens
         # the queue database, and a dashboard that polls every five seconds
         # would put that on the request path. The same rule the venue check
