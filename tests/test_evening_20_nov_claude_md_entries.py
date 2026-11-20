@@ -334,8 +334,9 @@ def test_the_chain_entry_said_the_wall_shipped_when_it_was_cut():
                   "**The integrator cut N4 at 13:51 ET on 20 Nov** (the integrator's decision, not "
                   "the operator's words) and carried it to Friday as plan row F-N4",
                   "the dispatcher still waits for its requests with no time limit",
-                  "The 103.9 s read of 18 Nov at 15:03 ET, and the 126 s read the integrator named "
-                  "(the integrator's figure, not checked here), are NOT fixed by this build",
+                  "The 103.9 s read of 18 Nov at 15:03 ET, and the 126 s gap",
+                  "between two cycles on 19 Nov at 11:06 ET",
+                  "its cause was not traced), are NOT fixed by this build",
                   "Nothing in it bounds a read",
                   "The work is kept whole on the branch `ll/n-chain` (head `a2a08ba2`)",
                   "a 429 opens the reader's breaker for 900 s, and the dispatcher waits with no time "
