@@ -299,6 +299,17 @@ SCHEMA = pa.schema([
     # dependency for a field that is empty on 99% of rows.
     ("field_sources", pa.string()),
     ("recorded_at", pa.timestamp("us", tz="UTC")),
+    # ---- fetched or carried (N22 a, 20 Nov 2026), record only ----
+    #
+    # `ingest_ts` is one instant for every row of a snapshot, and the Webull builder re-writes its warm cache
+    # into each snapshot, so a row fetched ten minutes ago carried the same `ingest_ts` as one fetched a
+    # second ago (43% of 19 Nov's session rows). These two say which is which. `fetched_at` is when the
+    # builder received the answer (this read's instant, or the earlier arrival of a cached copy) and
+    # `carried` is True for a copy that was not answered in this read. NULL in both on every row of every
+    # other source and on every row written before this column existed: unknown is not "fresh". Nothing
+    # reads them yet.
+    ("fetched_at", pa.timestamp("us", tz="UTC")),
+    ("carried", pa.bool_()),
 ])
 
 _FIELD_NAMES = tuple(f.name for f in SCHEMA)
@@ -433,6 +444,11 @@ def band_rows(snap: ChainSnapshot, asof: dt.date, *,
             "field_sources": (";".join(f"{f}={s}" for f, s in q.field_sources)
                               or None),
             "recorded_at": now,
+            # A producer that never says (every source but `webull_chain`) leaves both None, and None is
+            # NULL here: unknown is never "fresh". `carried` True is a fact (a copy) whether or not its
+            # arrival instant is known. `fetched_at` is the START of the read that fetched the row.
+            "fetched_at": q.fetched_at,
+            "carried": q.carried,
         })
     return rows
 
