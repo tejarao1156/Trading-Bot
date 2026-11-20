@@ -5501,35 +5501,51 @@ def _manual_close_recent(state: DashboardState, now: dt.datetime) -> list[dict[s
     """The last :data:`_MANUAL_CLOSE_RECENT_MAX` Sell requests of the last 24 hours, newest first
     (N16 slice 1), so "filled" stays on the page after the lot has left ``/api/positions``.
 
-    Each is ``{symbol, state, requested_at, applied_at, applied_price, seconds_to_fill}``;
-    ``state`` is ``requested`` (pending), ``filled`` (applied), ``expired`` or ``cancelled``. A
-    price the ledger never found is ``None``, never a guess. ``None`` when the table could not be
-    read (no ledger, no table, a failed read) and ``[]`` when it was read and holds nothing in the
-    window: unknown is not zero. Private read-only connection, no ``write_lock``.
+    Each is ``{symbol, state, requested_at, applied_at, applied_price, filled_at,
+    seconds_to_fill}``; ``state`` is ``requested`` (pending), ``filled`` (applied), ``expired`` or
+    ``cancelled``.
+
+    **``applied_at`` is the resolving CYCLE's clock** (the loop stamps it with the start of the
+    cycle that noticed the lot was gone), not the time of the sale: it can be before the click when
+    the click landed mid-cycle. The sale's own time is ``filled_at``, read from the ``fill`` row the
+    request is linked to (``fill_id``), and ``seconds_to_fill`` is ``filled_at`` less
+    ``requested_at``. With no fill linked, a link to no fill, an unreadable time or a fill that is
+    OLDER than the request, both are ``None``: an unknown figure is null, never clamped to zero
+    (CLAUDE.md section 2). A price the ledger never found is ``None``, never a guess. The whole
+    value is ``None`` when the table could not be read (no ledger, no table, a failed read) and
+    ``[]`` when it was read and holds nothing in the window. Private read-only connection, no
+    ``write_lock``.
     """
     def read(ro: sqlite3.Connection) -> list[tuple]:
         return [tuple(r) for r in ro.execute(
-            "SELECT occ_symbol, requested_at, status, applied_at, applied_price "
-            "FROM manual_close_request ORDER BY id DESC LIMIT 20").fetchall()]
+            "SELECT m.occ_symbol, m.requested_at, m.status, m.applied_at, m.applied_price, "
+            "f.filled_at FROM manual_close_request m "
+            "LEFT JOIN fill f ON f.fill_id = CAST(m.fill_id AS INTEGER) "
+            "ORDER BY m.id DESC LIMIT 20").fetchall()]
 
     ok, rows = _ro_read(state, read)
     if not ok:
         return None
     out: list[dict[str, Any]] = []
-    for occ, requested_text, status, applied_text, price in rows:
+    for occ, requested_text, status, applied_text, price, filled_text in rows:
         requested = _aware_iso(requested_text)
         if requested is None or requested < now - _MANUAL_CLOSE_RECENT_WINDOW:
             continue
-        applied = _aware_iso(applied_text) if status == "applied" else None
-        seconds = (round(max(0.0, (applied - requested).total_seconds()), 1)
-                   if applied is not None else None)
+        filled = _aware_iso(filled_text) if status == "applied" else None
+        seconds = None
+        if filled is not None and filled >= requested:
+            seconds = round((filled - requested).total_seconds(), 1)
+        else:
+            filled = None                    # a fill older than its request is not its sale
         usable = (isinstance(price, (int, float)) and not isinstance(price, bool)
                   and math.isfinite(price))
         out.append({
             "symbol": str(occ), "state": _MANUAL_CLOSE_STATE_NAMES.get(str(status), str(status)),
             "requested_at": str(requested_text),
             "applied_at": str(applied_text) if applied_text is not None else None,
-            "applied_price": float(price) if usable else None, "seconds_to_fill": seconds})
+            "applied_price": float(price) if usable else None,
+            "filled_at": filled.isoformat() if filled is not None else None,
+            "seconds_to_fill": seconds})
         if len(out) == _MANUAL_CLOSE_RECENT_MAX:
             break
     return out

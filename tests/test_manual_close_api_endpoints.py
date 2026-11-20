@@ -183,8 +183,27 @@ def _attempt(occ, phase, at, *, lane=True, limit=9.0, words="offered at $9.00, n
             "limit": limit, "words": words}
 
 
-def _with_request(tmp_path, *, requested_at=NOW, applied=None):
-    """A ledger with one open position and a pending request for it (optionally applied)."""
+def _sell_fill(conn, filled_at: dt.datetime, price: float = 8.95, occ: str = OCC) -> str:
+    """One SELL fill of ``occ`` in the ledger at ``filled_at``; returns its ``fill_id`` as the
+    request table stores it (text)."""
+    from tbot.storage.trades import _contract_id
+
+    at = filled_at.astimezone(dt.UTC).isoformat()
+    cid = _contract_id(conn, occ, "TSLA", at)
+    cur = conn.execute(
+        """INSERT INTO fill (order_id, contract_id, qty, price, fees, spread_at_fill,
+                             filled_at, idempotency_key, venue, spread_estimated)
+           VALUES ('sell-order', ?, -1, ?, 0.05, 0.04, ?, ?, 'webull', 0)""",
+        (cid, price, at, f"exit|{occ}|{at}"))
+    return str(cur.lastrowid)
+
+
+def _with_request(tmp_path, *, requested_at=NOW, applied=None, fill_at=None):
+    """A ledger with one open position and a pending request for it (optionally applied).
+
+    ``applied`` is ``(applied_at, price)``: the resolving CYCLE's clock and the price found.
+    ``fill_at`` (aware) adds a real SELL fill at that time and links it as the request's
+    ``fill_id``; without it the request resolves with no fill linked, as when none was found."""
     conn, path = _client(tmp_path)
     conn.close()
     add_open_position(path, occ=OCC)
@@ -193,8 +212,9 @@ def _with_request(tmp_path, *, requested_at=NOW, applied=None):
     if applied is not None:
         from tbot.storage.manual_close import mark_applied
 
+        fill_id = _sell_fill(conn, fill_at, applied[1]) if fill_at is not None else None
         assert mark_applied(conn, request_id=row.id, applied_at=applied[0],
-                            applied_price=applied[1], fill_id="f1")
+                            applied_price=applied[1], fill_id=fill_id)
     return conn, row
 
 
@@ -287,7 +307,8 @@ def test_the_sell_state_vanished_with_the_position(tmp_path):
     requested = now - dt.timedelta(minutes=3)
     conn, row = _with_request(
         tmp_path, requested_at=requested,
-        applied=(requested + dt.timedelta(seconds=9), 8.95))
+        applied=(requested + dt.timedelta(seconds=11), 8.95),     # the cycle that resolved it
+        fill_at=requested + dt.timedelta(seconds=9))              # the sale itself
     state = DashboardState(                      # the position is gone: an empty book
         config={"symbol": "TSLA", "capital": 1000.0, "dry_run": True,
                "max_chain_staleness_s": 1200},
@@ -300,7 +321,8 @@ def test_the_sell_state_vanished_with_the_position(tmp_path):
     assert one["symbol"] == OCC and one["state"] == "filled"
     assert one["requested_at"] == row.requested_at
     assert one["applied_price"] == 8.95
-    assert one["seconds_to_fill"] == 9.0
+    assert one["seconds_to_fill"] == 9.0                  # fill time less request time, not 11
+    assert one["applied_at"] == (requested + dt.timedelta(seconds=11)).isoformat()
 
 
 def test_manual_close_recent_listed_old_or_too_many_requests(tmp_path):
@@ -355,3 +377,81 @@ def test_the_sell_state_added_a_route_or_a_control():
     sell = sorted((r.path, tuple(sorted(r.methods))) for r in app.routes
                   if "manual_close" in getattr(r, "path", ""))
     assert sell == [("/api/manual_close/{occ_symbol}/request", ("POST",))]
+
+
+# ----------------------------------------------------- S1: seconds_to_fill is the FILL's time
+def _recent(conn):
+    return TestClient(create_app(_state(conn))).get("/api/account").json()["manual_close_recent"]
+
+
+def test_a_sale_the_cycle_stamped_before_the_click_read_as_zero_seconds(tmp_path):
+    """The mistake (found by the 20 Nov review): ``seconds_to_fill`` was the resolving cycle's
+    clock less the request time, clamped at zero. The loop stamps ``applied_at`` with the START of
+    the cycle that resolved the request, which can be before the click when the click landed
+    mid-cycle, so the figure read 0.0 for a sale that took 25 s. No fill is linked here: the
+    interval is unknown and is served as null, never as 0.0 and never as a clamped number."""
+    now = dt.datetime.now(dt.UTC)
+    requested = now - dt.timedelta(minutes=3)
+    conn, _row = _with_request(
+        tmp_path, requested_at=requested,
+        applied=(requested - dt.timedelta(seconds=3), 8.95))          # resolved "before" it was asked
+    one = _recent(conn)[0]
+    assert one["state"] == "filled" and one["applied_price"] == 8.95
+    assert one["seconds_to_fill"] is None, one
+    assert one["filled_at"] is None
+
+
+def test_the_seconds_to_fill_were_the_cycle_clock_and_not_the_fill_time(tmp_path):
+    """With a fill linked the figure is the fill's own time less the request time, whatever the
+    cycle clock says: here the cycle started 20 s before the click (applied_at is before it) and
+    the sale went out 25 s after it."""
+    now = dt.datetime.now(dt.UTC)
+    requested = now - dt.timedelta(minutes=3)
+    conn, _row = _with_request(
+        tmp_path, requested_at=requested,
+        applied=(requested - dt.timedelta(seconds=20), 8.95),
+        fill_at=requested + dt.timedelta(seconds=25))
+    one = _recent(conn)[0]
+    assert one["seconds_to_fill"] == 25.0, one
+    assert one["filled_at"] == (requested + dt.timedelta(seconds=25)).isoformat()
+    assert one["applied_at"] == (requested - dt.timedelta(seconds=20)).isoformat()   # the cycle's
+
+
+def test_a_late_cycle_clock_stood_in_for_the_fill_time(tmp_path):
+    """The other direction: the cycle that resolved the request ended 60 s after the click but the
+    sale itself was 4 s after it. The figure is 4.0, not 60.0."""
+    now = dt.datetime.now(dt.UTC)
+    requested = now - dt.timedelta(minutes=3)
+    conn, _row = _with_request(
+        tmp_path, requested_at=requested,
+        applied=(requested + dt.timedelta(seconds=60), 8.95),
+        fill_at=requested + dt.timedelta(seconds=4))
+    assert _recent(conn)[0]["seconds_to_fill"] == 4.0
+
+
+def test_a_fill_before_the_click_was_served_as_a_latency(tmp_path):
+    """A linked fill that is OLDER than the request cannot be this request's sale (a stale link or
+    a clock fault): the interval is negative, so it is unknown and served as null, never clamped
+    to zero."""
+    now = dt.datetime.now(dt.UTC)
+    requested = now - dt.timedelta(minutes=3)
+    conn, _row = _with_request(
+        tmp_path, requested_at=requested,
+        applied=(requested + dt.timedelta(seconds=5), 8.95),
+        fill_at=requested - dt.timedelta(seconds=7))
+    one = _recent(conn)[0]
+    assert one["seconds_to_fill"] is None, one
+
+
+def test_a_fill_id_that_points_at_no_fill_was_served_as_a_latency(tmp_path):
+    """The request names a fill that is not in the ledger (or one that is not a number): unknown,
+    null. The price the loop found is still served as it is."""
+    from tbot.storage.manual_close import mark_applied
+
+    now = dt.datetime.now(dt.UTC)
+    requested = now - dt.timedelta(minutes=3)
+    conn, row = _with_request(tmp_path, requested_at=requested)
+    assert mark_applied(conn, request_id=row.id, applied_at=requested + dt.timedelta(seconds=9),
+                        applied_price=8.95, fill_id="not-a-fill")
+    one = _recent(conn)[0]
+    assert one["seconds_to_fill"] is None and one["applied_price"] == 8.95
