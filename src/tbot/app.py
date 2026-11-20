@@ -1654,9 +1654,10 @@ class Application:
     """The MACD/RSI strategy's wiring (:class:`MacdRsiRuntime`), or ``None`` for a hand-built
     ``Application``: ``_record_macd_rsi`` then does nothing."""
     macd_rsi_watcher: MacdRsiWatcher | None = None
-    """The RECORD-ONLY MACD/RSI watcher (SPY and QQQ shadow trades, every symbol's pre-market look,
-    TSLA's second shadow profile), or ``None``: switched off, a prod profile, real-money
-    credentials, a reporting process or no Webull data reader.
+    """The RECORD-ONLY MACD/RSI watcher (TSLA only: its pre-market look from 08:00 ET and its
+    second shadow profile, ``learned_15m``; SPY and QQQ were removed on 20 Nov 2026, N13), or
+    ``None``: switched off, a prod profile, real-money credentials, a reporting process or no Webull
+    data reader.
     **Writer:** :func:`build`, once (:func:`_build_macd_rsi_watcher`). **Reader:**
     :meth:`_run_macd_rsi_watcher`, once a cycle after the tick, inside its own ``try``. **Visible:**
     ``GET /api/watch_macd_rsi`` and the MACD/RSI tab. **Across a restart:** nothing in it is relied
@@ -2303,9 +2304,10 @@ class Application:
         except Exception:
             log.exception("MACD/RSI recorder failed; cycle unaffected")
 
-        # The record-only MACD/RSI watcher (SPY/QQQ shadow trades, the pre-market look): AFTER the
-        # tick and after the strategy's own record, so the TSLA exits and entries have already run
-        # and it can never delay them. At most one bars request per symbol, yielding to the chain.
+        # The record-only MACD/RSI watcher (TSLA only: the pre-market look and the learned profile;
+        # SPY and QQQ were removed, N13): AFTER the tick and after the strategy's own record, so the
+        # TSLA exits and entries have already run and it can never delay them. It sends no request
+        # in session; before 09:30 at most one pre-market bars request, yielding to the chain.
         # In its own try so a failing watcher is logged and the cycle continues.
         # N3a: class B (resumable, network): skipped with less than TAIL_NETWORK_MIN_ROOM_S left;
         # the next request asks for the bars since its last success, so nothing is lost.
@@ -10426,7 +10428,8 @@ def _watch_tsla_bars(bar_stage, at: dt.datetime) -> list:
 
 def _build_macd_rsi_watcher(config: dict, quotes, chain_builder, bar_stage, *, read_only: bool,
                             env) -> MacdRsiWatcher | None:
-    """The record-only MACD/RSI watcher, or ``None`` -- which is the loop exactly as it was.
+    """The record-only MACD/RSI watcher (TSLA only since N13, 20 Nov 2026: SPY and QQQ were removed),
+    or ``None`` -- which is the loop exactly as it was.
 
     ``None`` when the switch is off, on a prod profile or with real-money credentials (the pin,
     :func:`tbot.shadow_learning.research.macd_rsi_watcher.watcher_allowed`), in a reporting process beside a live
@@ -10447,7 +10450,7 @@ def _build_macd_rsi_watcher(config: dict, quotes, chain_builder, bar_stage, *, r
         if quotes is None:
             log.warning("macd_rsi watcher: ON in the configuration but no Webull data reader was "
                         "built (no data credentials, or the venue is not armed), so it has nothing "
-                        "to ask: the SPY and QQQ pages will say NO DATA")
+                        "to ask: the TSLA pre-market look will have no data")
             return None
         if getattr(bar_stage, "mode", "off") == "off":
             # The host's bar switch is the one place that says "ask the venue for bars". Off means
@@ -10469,14 +10472,13 @@ def _build_macd_rsi_watcher(config: dict, quotes, chain_builder, bar_stage, *, r
         watcher = MacdRsiWatcher(
             quotes=quotes, data_dir=config["data_dir"], config=config, env=env, gate=gate,
             tsla_bars=lambda at: _watch_tsla_bars(bar_stage, at))
-        log.info("macd_rsi watcher: ON, record only (it places no order). SPY and QQQ shadow "
-                 "trades graded on the underlying in basis points (target %s bp, stop %s bp, "
-                 "cool-off %s min), a pre-market look for TSLA, SPY and QQQ from 08:00 ET, and "
-                 "TSLA's second shadow profile (learned_15m). At most one bars request per "
-                 "symbol per cycle, yielding to the TSLA chain. NOT a measured edge: "
-                 "docs/macd-rsi-pages.md",
-                 config.get("macd_rsi_watch_target_bp"), config.get("macd_rsi_watch_stop_bp"),
-                 config.get("macd_rsi_watch_cooloff_min"))
+        log.info("macd_rsi watcher: ON, record only (it places no order). It watches TSLA only: "
+                 "a pre-market look for TSLA from 08:00 ET and TSLA's second shadow profile "
+                 "(learned_15m, read off the bot's own TSLA bars, no request). SPY and QQQ were "
+                 "removed on 20 Nov 2026 (N13): no SPY or QQQ request, no SPY or QQQ shadow "
+                 "trade; their recorded files stay on disk. No bars request in session; before "
+                 "09:30 at most one pre-market request per cycle, yielding to the TSLA chain. "
+                 "NOT a measured edge: docs/macd-rsi-pages.md")
         return watcher
     except Exception:
         log.exception("could not build the MACD/RSI watcher; the loop runs without it")
@@ -11358,6 +11360,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         min_interval_s=float(config.get("spot_poll_min_interval_s",
                                         MIN_POLL_INTERVAL_S)))
     standby_pyth = _standby_on(_merged_env, TBOT_STANDBY_PYTH)
+    # Read before the Pyth warning below: what that warning says is true depends on it.
+    standby_stockanalysis = _standby_on(_merged_env, TBOT_STANDBY_STOCKANALYSIS)
     # Design §11.3: `0` removes Pyth entirely -- it is never constructed, so a
     # host with no key configured and a host that switched it off deliberately
     # both read the same way downstream ("no independent vote"), and neither
@@ -11368,11 +11372,27 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         spot_rotation.sources.append(pyth)
         spot_closers.append(pyth[1].close)
     elif not standby_pyth:
-        log.warning("%s=0: Pyth's independent spot vote is removed entirely. "
-                    "Design §3: with the rotation empty, `refusal_reason` "
-                    "reads every mark as uncorroborated and no mark is ever "
-                    "corrected.", TBOT_STANDBY_PYTH)
-    standby_stockanalysis = _standby_on(_merged_env, TBOT_STANDBY_STOCKANALYSIS)
+        # N14 (20 Nov 2026). The PREFIX is pinned: the go-live check counts it
+        # (`~/tbot-wt/phase1_spy_pyth.py`, `PYTH_OFF`). The tail used to say "with the rotation
+        # empty ... no mark is ever corrected", which is true only when the stockanalysis quote is
+        # off too: while the exchange is in session that quote is noted into the rotation each
+        # cycle and corroborates the spot (`_record_quote_spot`), so the old sentence overclaimed.
+        # It also said nothing of why the source is switched off: every request was refused
+        # (HTTP 403) from 28 Sep 2026, so it had corrected no mark since
+        # (docs/PLAN-2026-11-19-REMOVE-SPY-QQQ-PYTH.md).
+        if standby_stockanalysis:
+            rest = ("The independent reading the mark correction needs now comes from the "
+                    "stockanalysis quote noted into the rotation each cycle while the exchange is "
+                    "in session; with no fresh reading `refusal_reason` reads the mark as "
+                    "uncorroborated and nothing is corrected (design §3).")
+        else:
+            rest = ("The stockanalysis quote is off too, so the rotation holds no source at all: "
+                    "`refusal_reason` reads every mark as uncorroborated and no mark is corrected "
+                    "(design §3).")
+        log.warning("%s=0: Pyth's independent spot vote is removed entirely. It is never "
+                    "constructed and never asked. It was refused (HTTP 403) on every request from "
+                    "28 Sep 2026, so it has corrected no mark since (N14). %s",
+                    TBOT_STANDBY_PYTH, rest)
     if not standby_stockanalysis:
         log.warning("%s=0: the stockanalysis quote no longer votes in the spot "
                     "consensus (its five-minute/daily bar chart is unaffected).",
