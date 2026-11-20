@@ -30,7 +30,7 @@ import re
 import sqlite3
 import statistics
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, fields, replace
 from typing import Any
 
@@ -4945,6 +4945,20 @@ class Engine:
                         ExitReason.OPERATOR_MANUAL,
                         "operator requested a manual close via tbot.ops.manual_close",
                         urgency="immediate")
+                    if lane and (quote_age_s is None
+                                 or quote_age_s > float(self.exit_rules.trail_max_quote_age_s)):
+                        # N16: the read was fresh when it ARRIVED; the sale is decided NOW, and an
+                        # earlier lot's order in this pass may have taken seconds. The pass sells off
+                        # a quote no older than the exits' own bound at THIS instant, or not at all.
+                        self._manual_sent.pop(pos.occ_symbol, None)
+                        self._log_exit(
+                            closed, pos, decision,
+                            "no fresh read: the read is "
+                            + ("of unknown age" if quote_age_s is None
+                               else f"{quote_age_s:.0f}s old") + " at the moment of the sale, "
+                            f"past the {self.exit_rules.trail_max_quote_age_s:.0f}s the exits accept",
+                            venue=pos.venue, book=book_by_symbol.get(pos.occ_symbol, book))
+                        continue
                     if (not lane and quote is not None and held_pick is None
                             and (quote_age_s is None
                                  or quote_age_s > float(self.exit_rules.trail_max_quote_age_s))):
@@ -5692,7 +5706,7 @@ class Engine:
         return self._lane_result(occ, "failed", words)
 
     def run_requested_exits(self, now: dt.datetime,
-                            occ_symbols: list[str] | tuple[str, ...]) -> list[ExitResult]:
+                            occ_symbols: Iterable[str]) -> list[ExitResult]:
         """Sell the lots the operator asked to sell, now, without a cycle (N16, 20 Nov 2026).
 
         The Sell button's fast lane. On 19 Nov 2026 three real sales waited 25 to 47 s for the next

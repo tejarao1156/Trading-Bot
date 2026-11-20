@@ -37,6 +37,8 @@ from tests.test_held_read_engine import (
     WALL,
     Clock,
     SpyBroker,
+    _real_path,
+    _venue_row,
     chain_quote,
     held_read,
     ladder_at,
@@ -150,7 +152,10 @@ def make(*, reads: Reads | None, mode: str = "act", lane: bool | object = True,
          trace: Trace | None = None, exit_rules: ExitRules | None = None, reconciled: bool = True,
          dry_run: bool = False, chain=None, **cfg) -> tuple[Engine, Portfolio, LoggingBroker, Clock]:
     """An engine on a plain (shared-ladder) lot, with a Sell request pending for it."""
-    trace = trace if trace is not None else (reads.trace if reads is not None else Trace())
+    if trace is None:
+        trace = getattr(reads, "trace", None)
+    if trace is None:
+        trace = Trace()
     clock = clock or Clock()
     pf = Portfolio(starting_cash=5000.0)
     for occ in lots:
@@ -333,6 +338,82 @@ def test_a_read_that_aged_while_the_reconcile_ran_was_sold_on():
     eng, pf, broker, _ = make(reads=reads, clock=clock)
     out = eng.run_requested_exits(OPEN, [OCC])[0]
     assert sold(broker) == [] and pf.positions[OCC].is_open and out.outcome == "failed"
+
+
+# ================================================= the whole path, with the real classes
+def test_the_lane_sold_end_to_end_through_the_real_reader_and_window():
+    """The call path from the pass to the SDK and back with nothing faked but the SDK's own client:
+    ``run_requested_exits`` -> ``_run_exits`` -> ``_held_read_picks`` -> ``HeldReader`` -> the shared
+    request window -> ``WebullQuotes.held_snapshot`` -> the exit. ONE request, counted on the shared
+    window before it went, and a sale struck from the venue's bid."""
+    api, _reader, limiter, held = _real_path({OCC: _venue_row("9.00", "9.20")})
+    eng, pf, broker, _ = make(reads=held)
+    out = eng.run_requested_exits(OPEN, [OCC])[0]
+    assert api.calls == [[OCC]], "the venue was not asked for the held contract, once"
+    assert limiter.remaining(WALL) == 59, "the request was not counted on the shared window"
+    assert out.outcome == "closed" and out.read_requests == 1 and out.read_note == "ok", out
+    intent, _key = broker.submitted[0]
+    assert intent.meta["printed_bid"] == 9.00 and intent.meta["book"] == "webull held read 2s measured"
+    assert pf.positions[OCC].is_open is False
+
+
+def test_a_full_window_or_an_open_breaker_sold_from_the_lane_without_a_request():
+    """With no request to spare, or the shared breaker open, the reader asks nothing and the pass
+    sells nothing, and the attempt says which: the request stays pending and the cycle sells it."""
+    api, _reader, _limiter, held = _real_path({OCC: _venue_row("9.00", "9.20")}, window_left=0)
+    eng, pf, broker, _ = make(reads=held)
+    out = eng.run_requested_exits(OPEN, [OCC])[0]
+    assert api.calls == [] and sold(broker) == [] and pf.positions[OCC].is_open
+    assert out.outcome == "failed" and out.read_requests == 0, out
+    assert "no request to spare" in out.words and "no request to spare" in out.read_note, out
+
+    api, reader, limiter, held = _real_path({OCC: _venue_row("9.00", "9.20")})
+    reader._open_until = 1000.0 + 300.0
+    eng, pf, broker, _ = make(reads=held)
+    out = eng.run_requested_exits(OPEN, [OCC])[0]
+    assert api.calls == [] and sold(broker) == [] and pf.positions[OCC].is_open
+    assert limiter.remaining(WALL) == 60, "a request that was never sent was counted"
+    assert "breaker open" in out.words, out
+
+
+def test_a_quiet_contract_the_venue_stamped_a_minute_ago_was_sold_from_the_lane():
+    """The venue answered at once with a quote whose OWN stamp is 61 s old (a quiet contract): not a
+    price the exit rules accept, so the pass sends nothing and says how old it was."""
+    api, _reader, _limiter, held = _real_path({OCC: _venue_row("9.00", "9.20", stamp_age_s=61.0)})
+    eng, pf, broker, _ = make(reads=held)
+    out = eng.run_requested_exits(OPEN, [OCC])[0]
+    assert api.calls == [[OCC]] and sold(broker) == [] and pf.positions[OCC].is_open
+    assert out.outcome == "failed" and "61s" in out.words and out.read_requests == 1, out
+
+
+class SlowBroker(LoggingBroker):
+    """The simulator; every order it is handed takes 8 s of the host's clock to come back."""
+
+    def __init__(self, trace, hostclock, *a, **kw) -> None:
+        super().__init__(trace, *a, **kw)
+        self.hostclock = hostclock
+
+    def submit(self, intent, key):
+        result = super().submit(intent, key)
+        self.hostclock.advance(8.0)
+        return result
+
+
+def test_a_second_lot_was_sold_in_the_lane_on_a_read_that_aged_while_the_first_order_was_out():
+    """The age at the DECISION protects every lot, not only the first. Lot 1's read is 2 s old and
+    lot 2's 25 s old on arrival; lot 1's order takes 8 s to come back, so lot 2's quote is 33 s old
+    when its sale is decided, past the exits' 30 s: lot 2 is not sold from the pass."""
+    clock = Clock()
+    reads = Reads(HeldReadResult(
+        reads={OCC: held_read(bid=9.0, ask=9.2, stamp_age_s=2.0, occ=OCC),
+               OCC2: held_read(bid=9.0, ask=9.2, stamp_age_s=25.0, occ=OCC2)}, requests=1))
+    eng, pf, _b, _ = make(reads=reads, lots=(OCC, OCC2), clock=clock)
+    eng.broker = broker = SlowBroker(reads.trace, clock, clock=OPEN)
+    results = {r.occ_symbol: r for r in eng.run_requested_exits(OPEN, [OCC, OCC2])}
+    assert sold(broker) == [OCC], f"the second lot was sold off a quote that was 33 s old: {sold(broker)}"
+    assert results[OCC].outcome == "closed" and results[OCC2].outcome == "failed", results
+    assert "no fresh read" in results[OCC2].words and "33s" in results[OCC2].words
+    assert pf.positions[OCC2].is_open
 
 
 # ======================================================== the gates: when the pass must not run
