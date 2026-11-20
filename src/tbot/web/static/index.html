@@ -2885,8 +2885,10 @@ function strategySummaryTableHtml(names,sbx){
     return strategySummaryRowHtml(name,box);
   }).join("");
   return `<div style="margin-bottom:8px"><table><thead><tr><th>Strategy</th><th>Tier</th>`
-    +`<th>Today, W/L</th><th>This week, W/L</th><th>All time, W/L</th></tr></thead>`
-    +`<tbody>${rows}</tbody></table></div>`;
+    +`<th>Today, own W/L</th><th>This week, own W/L</th><th>All time, own W/L</th></tr></thead>`
+    +`<tbody>${rows}</tbody></table>`
+    +`<div class="muted" style="font-size:9.5px;margin-top:3px">own = this strategy's own trades only. `
+    +`What-if rows are never counted here; they are listed under All trades.</div></div>`;
 }
 function renderPaperStats(d, pl, sbx){
   const summary=strategySummaryTableHtml(["long_term"], sbx);
@@ -2953,7 +2955,19 @@ function renderPaperStats(d, pl, sbx){
 // trades it did and total wins... for that day and for the previous week and
 // overall... divide by strategy"). Reads ONLY /api/shadow_pnl's own served
 // numbers -- never a second computation of a win/net figure.
-function shadowPnlBlockHtml(spnl){
+// The what-if rows still open today, summed over the three shadow strategies from the SAME read the
+// all-trades section draws (N7). Any strategy that cannot be read makes the sum "not read": a
+// partial sum would be a smaller number that looked complete.
+function whatIfOpenHtml(atr){
+  let total=0;
+  for(const who of ["opening_drive","macd_rsi","signal_desk"]){
+    const w=atWhatIfBlock(atr,who);
+    if(w.why||!(Number(w.counts.open)>=0)) return "not read (the what-if rows are listed in the next section)";
+    total+=Number(w.counts.open);
+  }
+  return n(total)+" (listed in the next section; not counted above)"+atStaleTail(atr);
+}
+function shadowPnlBlockHtml(spnl,atr){
   if(!spnl) return '<div class="muted" style="font-size:10px;margin-top:6px">'
     +'/api/shadow_pnl did not answer — today/week detail is not current</div>';
   if(spnl.available===false) return `<div class="empty" style="margin-top:6px">`
@@ -2965,7 +2979,7 @@ function shadowPnlBlockHtml(spnl){
     if(!rows.length) return '<span class="muted">no graded shadow fire yet</span>';
     const n=rows.reduce((a,r)=>a+(r.n||0),0), wins=rows.reduce((a,r)=>a+(r.wins||0),0);
     const net=rows.reduce((a,r)=>a+(r.net_dollars||0),0);
-    return `${n} graded, ${wins} win${wins===1?"":"s"}, net ${money(net)}`;
+    return `${n} graded, ${wins} win${wins===1?"":"s"}, net ${money(net)} (own picks, before fees, from the recorded book; not fills)`;
   };
   const strategies=Object.keys(groups).sort();
   const openTotal=Object.values(openBy).reduce((a,b)=>a+(Number(b)||0),0);
@@ -2980,16 +2994,17 @@ function shadowPnlBlockHtml(spnl){
       +`<td>${open}</td><td>${cellHtml}</td></tr>`;
   }).join("");
   return `<div style="margin-top:8px"><dl class="kv" style="font-size:11px">`
-    +`<dt>Today</dt><dd>${windowLine(spnl.today)}</dd>`
-    +`<dt>This week</dt><dd>${windowLine(spnl.week)}</dd>`
-    +`<dt>All time</dt><dd>${windowLine(spnl.all_time)}</dd>`
-    +`<dt>Open (not yet graded)</dt><dd>${openTotal}</dd></dl>`
+    +`<dt>Today, modelled picks</dt><dd>${windowLine(spnl.today)}</dd>`
+    +`<dt>This week, modelled picks</dt><dd>${windowLine(spnl.week)}</dd>`
+    +`<dt>All time, modelled picks</dt><dd>${windowLine(spnl.all_time)}</dd>`
+    +`<dt>Own picks open (not yet graded)</dt><dd>${openTotal}</dd>`
+    +`<dt>What-if rows open today</dt><dd>${whatIfOpenHtml(atr)}</dd></dl>`
     +`<div class="scroll" style="max-height:160px;margin-top:6px">`
-    +`<table><thead><tr><th>Strategy</th><th>Tier</th><th>Open</th><th>Note</th></tr></thead>`
+    +`<table><thead><tr><th>Strategy</th><th>Tier</th><th>Own open</th><th>Note</th></tr></thead>`
     +`<tbody>${rows}</tbody></table></div></div>`;
 }
 
-function renderShadowStats(lr,spnl,sbx){
+function renderShadowStats(lr,spnl,sbx,atr){
   const box=$("shadow-stats"), tag=$("t-shadow-stats");
   if(!box) return;
   const summary=strategySummaryTableHtml(["opening_drive","macd_rsi","signal_desk"], sbx);
@@ -3003,7 +3018,7 @@ function renderShadowStats(lr,spnl,sbx){
   if(!keys.length){
     box.innerHTML=summary+'<div class="empty">'
       +(lr?"no strategy graded yet":"/api/learning did not answer — nothing here is current")+'</div>'
-      +shadowPnlBlockHtml(spnl);
+      +shadowPnlBlockHtml(spnl,atr);
     if(tag) tag.textContent="no reading";
     return;
   }
@@ -3020,12 +3035,16 @@ function renderShadowStats(lr,spnl,sbx){
     return `<tr><td>${esc(k)}</td><td>${n}</td>`
       +`<td>${rate==null?"—":pct(rate)}</td><td>${trend}</td></tr>`;
   });
-  if(tag) tag.textContent=`${totalN} graded trade${totalN===1?"":"s"} across ${keys.length} strateg${keys.length===1?"y":"ies"}`;
+  // N7: these are live-venue fills per PATH (a path is not always a strategy: signal_desk's is
+  // "mean_reversion"), a different record from the modelled picks in the block below.
+  if(tag) tag.textContent=`${totalN} live-fill trade${totalN===1?"":"s"} graded, across ${keys.length} path${keys.length===1?"":"s"} (not the modelled record below)`;
   box.innerHTML=summary+`<div class="scroll" style="max-height:200px">`
-    +`<table><thead><tr><th>Strategy</th><th>Trades</th><th>Win rate</th>`
+    +`<table><thead><tr><th>Strategy</th><th>Live-fill trades</th><th>Win rate</th>`
     +`<th>Trend vs. the 80% promotion bar</th></tr></thead><tbody>`
     +rows.join("")+`</tbody></table></div>`
-    +shadowPnlBlockHtml(spnl)
+    +`<div class="cap">Two records, not one: the table above is real live-venue fills; the block below is `
+    +`modelled top picks. What-if rows are in the next section.</div>`
+    +shadowPnlBlockHtml(spnl,atr)
     +`<div class="muted" style="font-size:10px;margin-top:6px">The automatic shadow-to-paper `
     +`promotion tracker (CLAUDE.md section 4) is a later build step, not this one. This table `
     +`reads the same per-strategy grading the table below already shows; the block above is `
@@ -5081,7 +5100,10 @@ function potentialLineHtml(p){
 // prior window of the same length (TRADE-TREND-SUMMARY, 7 Nov 2026) -- a
 // count straight from the server, never recomputed here. A window whose
 // prior period had none of that kind shows no percentage, not a 0%.
-const TREND_LABELS=[["day","Day"],["week","Week"],["two_weeks","2 Weeks"],["four_weeks","4 Weeks"]];
+// N7 (20 Nov 2026): the server's windows are TRAILING ones ending now (api.py _TREND_WINDOWS), not
+// the calendar day, so the first one is "Last 24 h": a close from 15:37 yesterday is still in it
+// at 10:00 today, which read as "Day: 0W / 1L" over a session with no trade.
+const TREND_LABELS=[["day","Last 24 h"],["week","Last 7 d"],["two_weeks","Last 14 d"],["four_weeks","Last 28 d"]];
 function trendLineHtml(trend){
   if(!trend) return "";
   const pct=(v)=>v==null?"":` <span class="muted">(${v>0?"+":""}${v}%)</span>`;
@@ -5091,7 +5113,9 @@ function trendLineHtml(trend){
       +`<span class="pos">${t.wins}W</span>${pct(t.win_change_pct)} / `
       +`<span class="neg">${t.losses}L</span>${pct(t.loss_change_pct)}</div>`;
   }).join("");
-  return rows?`<div style="display:grid;grid-template-columns:1fr 1fr;gap:1px 10px;margin:3px 0 2px">${rows}</div>`:"";
+  return rows?'<div class="muted" style="font-size:9.5px;margin-top:3px">own trades only; trailing windows ending now, '
+      +'not the calendar day (a close from late yesterday still counts in the last 24 h)</div>'
+    +`<div style="display:grid;grid-template-columns:1fr 1fr;gap:1px 10px;margin:3px 0 2px">${rows}</div>`:"";
 }
 // Per-strategy "Changes" column (queue item #3, 8 Nov 2026): every value the parameter
 // tuner has proposed or corrected for THIS strategy, read straight from the same
@@ -5130,13 +5154,62 @@ function potentialBlockHtml(name,box){
   }
   return potentialLineHtml(box.potential);
 }
-function strategyBoxHtml(name,box,pp){
+// N7 (20 Nov 2026): a shadow box counts only the strategy's OWN trades, so on a day when every
+// row is a what-if (a pick a gate refused, a desk view under the shared bar) it read "no trades"
+// beside 90 open rows. This line says what the all-trades read holds for the strategy TODAY.
+// Read from `atr` (/api/all_trades), already fetched every refresh: one `find` over today's row,
+// printed as served (never summed here: independent_net is the one dollar figure the route
+// computes, because summing re-scored rows counts one trade once per cycle). Muted, never warn:
+// "not read" is not an error and not zero. Text only: no control, no request.
+function atWhatIfBlock(atr,strategy){
+  if(!atr||atr.available===false) return {why:"not read"};
+  const days=Array.isArray(atr.days)?atr.days:[];
+  const day=days.find(d=>d&&d.is_today===true);
+  const rows=day&&Array.isArray(day.strategies)?day.strategies:[];
+  const one=rows.find(x=>x&&x.name===strategy);
+  const kinds=one&&one.kinds;
+  const blk=kinds&&kinds.what_if;
+  if(!blk||typeof blk!=="object") return {why:"not read"};
+  if(blk.ok===false) return {why:"could not be read",note:blk.note};
+  if(!blk.counts||typeof blk.counts!=="object") return {why:"not read"};
+  const bl=kinds.blocked&&kinds.blocked.counts;
+  return {counts:blk.counts,blocked:bl&&typeof bl.rows==="number"?bl.rows:0};
+}
+function atStaleTail(atr){
+  const cy=atr&&atr.cycle;
+  if(!cy||cy.stale!==true) return "";
+  return " · NOT CURRENT: the bot's last check was "+(cy.age_s==null?"never published":ago(cy.age_s)+" ago");
+}
+function whatIfTodayHtml(strategy,atr,box){
+  const wrap=t=>'<div class="muted" style="font-size:10.5px;margin-top:2px">'+t+'</div>';
+  const w=atWhatIfBlock(atr,strategy);
+  if(w.why==="could not be read")
+    return wrap("what-if today: could not be read ("+esc(w.note||"no reason given")+") — not zero"+atStaleTail(atr));
+  if(w.why) return wrap("what-if today: not read — not zero");
+  const c=w.counts, rows=Number(c.rows)||0;
+  const asOf=atr.as_of?" · as of "+esc(etStamp(atr.as_of)):"";
+  const tail=" (not this strategy's own record)";
+  const blocked=w.blocked>0
+    ?" · "+n(w.blocked)+(w.blocked===1?" blocked signal":" blocked signals")+" (no priced row, so no dollars)":"";
+  if(rows===0) return wrap("what-if today: none recorded"+blocked+tail+asOf+atStaleTail(atr));
+  let t="what-if today: "+n(c.rows)+" rows, "+n(c.graded)+" graded, "+n(c.open)+" open";
+  if(!(Number(c.graded)>0)) t+=" · no result yet (that is not zero dollars)";
+  else if(c.independent_net==null) t+=" · no independent result yet";
+  else t+=" · independent net "+money(c.independent_net)+" on "+n(c.independent_n)
+    +(Number(c.independent_n)===1?" trade":" trades")+", before fees";
+  if(Number(c.contracts)>0) t+=" · "+n(c.contracts)+(Number(c.contracts)===1?" contract":" contracts");
+  t+=blocked+tail;
+  const own=box&&box.summary&&box.summary.today;
+  if(own&&own.trades===0) t+=" · this box shows 0 own trades today because every row is a what-if";
+  return wrap(t+asOf+atStaleTail(atr));
+}
+function strategyBoxHtml(name,box,pp,atr){
   const tierTag=box.tier==="paper"
     ?'<span class="pos">paper</span>':'<span class="muted">shadow</span>';
   const openCount=Array.isArray(box.open)?box.open.length:0;
   const potentialHtml=potentialBlockHtml(name,box);
   const main=`<div style="font-weight:600">${esc(name)} ${tierTag} `
-    +`<span class="muted" style="font-size:10px">last trade `
+    +`<span class="muted" style="font-size:10px">last own trade `
     +`${box.last_trade_at?etStamp(box.last_trade_at):"none yet"}</span> `
     // Links to the LLM Console (LLM-CONSOLE, 13 Nov 2026) -- the one shape
     // `test_no_control_exists_anywhere_on_the_page.py` allows for an anchor outside the main
@@ -5146,9 +5219,10 @@ function strategyBoxHtml(name,box,pp){
     // that needs the per-strategy grouping Feature 6 builds.
     +`<a data-tab="llm-council" href="#llm-council" style="font-size:10px">LLM Console →</a></div>`
     +trendLineHtml(box.trend)
+    +(box.tier==="paper"?"":whatIfTodayHtml(name,atr,box))
     +(box.features_note?`<div class="muted" style="font-size:9.5px">${esc(box.features_note)}</div>`:"")
     +`<div style="margin-top:4px"><b>Potential</b> ${potentialHtml}</div>`
-    +`<div style="margin-top:4px"><b>Open (${openCount})</b> `
+    +`<div style="margin-top:4px"><b>Own open (${openCount})</b> `
     +(openCount?(`<div style="max-height:${TRADE_LIST_MAX_HEIGHT};overflow-y:auto">`
       +box.open.map(o=>`<div class="muted" style="font-size:10.5px">`
       +`${esc(o.occ_symbol)} opened ${etStamp(o.opened_at)} ${featureReadoutHtml(o.features)}</div>`).join("")+`</div>`)
@@ -5158,18 +5232,18 @@ function strategyBoxHtml(name,box,pp){
     // section 7, upstream/downstream sync) -- one merged list, using the
     // fuller of the two, reads better than two lists that mostly repeat each
     // other (DASH-DEDUP, 13 Nov 2026).
-    +`<div style="margin-top:4px"><b>Closed trades (last 30 days)</b> ${tradeListHtml(box.all)}</div>`;
+    +`<div style="margin-top:4px"><b>Own closed trades (last 30 days)</b> ${tradeListHtml(box.all)}</div>`;
   const changes=`<div><div class="muted" style="font-size:10px;font-weight:600">Changes</div>`
     +changesColumnHtml(name,pp)+`</div>`;
   return `<div class="card" style="border:1px solid var(--line,#333);border-radius:6px;padding:8px;margin-bottom:8px">`
     +`<div style="display:grid;grid-template-columns:1fr 150px;gap:10px">`
     +`<div>${main}</div>${changes}</div></div>`;
 }
-function strategyBoxesHtml(sbx,which,pp){
+function strategyBoxesHtml(sbx,which,pp,atr){
   if(!sbx) return '<div class="muted" style="font-size:10px">/api/strategy_boxes did not answer</div>';
   if(sbx.available===false) return `<div class="empty">${esc(sbx.note||"strategy boxes unavailable")}</div>`;
   const group=which==="paper"?(sbx.paper||{}):(sbx.shadow||{});
-  let html=Object.keys(group).sort().map(name=>strategyBoxHtml(name,group[name],pp)).join("");
+  let html=Object.keys(group).sort().map(name=>strategyBoxHtml(name,group[name],pp,atr)).join("");
   // Strategy Lab's own books are NOT re-listed here as a second set of cards:
   // the "Strategy lab" table (its own section, below) already shows every
   // book, and now carries each one's own trade history under a "trades"
@@ -8532,7 +8606,7 @@ function paint(D){
   // UI-8 step 1: the two top-of-tab stats panels. Pure reads over data already
   // in hand above -- no new fetch, no new backend.
   dr("paper","paper-stats",()=>renderPaperStats(tr,pl,D.sbx));
-  dr("shadow","shadow-stats",()=>renderShadowStats(lr,spnl,D.sbx));
+  dr("shadow","shadow-stats",()=>renderShadowStats(lr,spnl,D.sbx,D.atr));
 
   // Every renderer is drawn through `draw`: a panel that throws says so where
   // it failed and lets the rest of the page, and the header, be drawn.
@@ -8548,7 +8622,7 @@ function paint(D){
     $("strategy-boxes-paper").innerHTML=strategyBoxesHtml(D.sbx,"paper",D.pp);
   });
   dr("shadow","strategy-boxes-shadow",()=>{
-    $("strategy-boxes-shadow").innerHTML=strategyBoxesHtml(D.sbx,"shadow",D.pp);
+    $("strategy-boxes-shadow").innerHTML=strategyBoxesHtml(D.sbx,"shadow",D.pp,D.atr);
   });
   dr("shadow","all-trades-shadow",()=>{
     $("all-trades-shadow").innerHTML=allTradesHtml(D.atr,"shadow");
