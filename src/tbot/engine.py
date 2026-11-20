@@ -4810,27 +4810,18 @@ class Engine:
             if only is not None and pos.occ_symbol not in only:
                 continue                    # N16: not a lot the pass was asked about: untouched
             if lane:
-                # N16: NO ORDER from the pass off anything but a read of this very contract that is
-                # fresh at THIS instant -- the read was fresh when it ARRIVED, but the sale is decided
-                # now, and an earlier lot's order in this pass may have taken seconds. The cycle sells
-                # it as before; the attempt says why. Both refusals are here, BEFORE the counters
-                # below are popped: a pass that sent nothing leaves the cycle's counts as they were
-                # (review E4). And a lot nobody asked to sell is never decided by the pass, whatever
-                # a caller passed in `only` (review E9): the full ladder is not the pass's to run.
+                # N16: NO ORDER from the pass off anything but a read of this very contract. A lot
+                # with no usable read is skipped here, BEFORE the counters below are popped: a pass
+                # that sent nothing leaves the cycle's counts as they were (review E4). The read's AGE
+                # is tested later, at the decision (below), because the sale is decided at that
+                # instant, not when the read arrived. A lot nobody asked to sell is never decided by
+                # the pass, whatever a caller passed in `only` (review E9): the full ladder is not
+                # the pass's to run.
                 if pos.occ_symbol not in self.manual_close_requested:
                     continue
                 lane_pick = held_picks.get(pos.occ_symbol)
                 if lane_pick is None:
                     self._lane_no_read(pos, closed, book_by_symbol.get(pos.occ_symbol, book))
-                    continue
-                lane_age = held_read_age_s(lane_pick, self._wall_now())
-                if lane_age is None or lane_age > float(self.exit_rules.trail_max_quote_age_s):
-                    self._lane_no_read(
-                        pos, closed, book_by_symbol.get(pos.occ_symbol, book),
-                        why="the read is " + ("of unknown age" if lane_age is None
-                                              else f"{lane_age:.0f}s old")
-                        + " at the moment of the sale, past the "
-                        f"{self.exit_rules.trail_max_quote_age_s:.0f}s the exits accept")
                     continue
             # Per position, not per stage.
             #
@@ -4853,7 +4844,8 @@ class Engine:
             # out of it" went on being served every cycle after the rules said
             # hold (BLIND-RUN-A 2026-09-22, survivor 8).
             held_back = self._deferred_exit_cycles.pop(pos.occ_symbol, 0)
-            unsent = self._unsent_exit_cycles.pop(pos.occ_symbol, (0, ""))[0]
+            unsent_run = self._unsent_exit_cycles.pop(pos.occ_symbol, (0, ""))
+            unsent = unsent_run[0]
             # N16 (review E2): the limit and instant of the last offer belong to THIS attempt. Cleared
             # at the start of every attempt, cycle or pass, so one that sends nothing (held back by
             # the unknown-outcome guard, no quote, a refusal) never reports an earlier offer.
@@ -4966,6 +4958,22 @@ class Engine:
                         ExitReason.OPERATOR_MANUAL,
                         "operator requested a manual close via tbot.ops.manual_close",
                         urgency="immediate")
+                    if lane:
+                        # N16: the age is measured at the instant the decision is made (HELD-WATCH-ACT).
+                        # The check at the head of the loop came BEFORE this lot's position-price
+                        # snapshot write (a blocking ledger insert) and the rest of this iteration; this
+                        # is the same test, taken here. A refusal puts the counters popped at the head
+                        # back exactly as they were: a pass that sent nothing leaves them alone (E4).
+                        decision_stale = self._lane_stale_why(
+                            held_read_age_s(held_pick, self._wall_now()))
+                        if decision_stale is not None:
+                            if held_back:
+                                self._deferred_exit_cycles[pos.occ_symbol] = held_back
+                            if unsent:
+                                self._unsent_exit_cycles[pos.occ_symbol] = unsent_run
+                            self._lane_no_read(pos, closed, book_by_symbol.get(pos.occ_symbol, book),
+                                               why=decision_stale)
+                            continue
                     if (not lane and quote is not None and held_pick is None
                             and (quote_age_s is None
                                  or quote_age_s > float(self.exit_rules.trail_max_quote_age_s))):
@@ -5622,6 +5630,16 @@ class Engine:
         except Exception:
             log.exception("manual close: the attempt could not be recorded; the sale is "
                           "unaffected")
+
+    def _lane_stale_why(self, age_s: float | None) -> str | None:
+        """Why a read is too old to sell off at this instant, or ``None`` when it is not. ``age_s`` is
+        :func:`held_read_age_s` at the instant asked; ``None`` (no stamp, a stamp ahead of the clock)
+        is no age, which reads as stale: unknown is not fresh."""
+        bound = float(self.exit_rules.trail_max_quote_age_s)
+        if age_s is not None and age_s <= bound:
+            return None
+        return (f"the read is {'of unknown age' if age_s is None else f'{age_s:.0f}s old'} at the "
+                f"moment of the sale, past the {bound:.0f}s the exits accept")
 
     def _lane_no_read(self, pos, closed: list[str], book: str | None, *,
                       why: str | None = None) -> None:

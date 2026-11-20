@@ -591,6 +591,31 @@ def test_the_pass_wrote_lines_for_lots_it_was_not_asked_about():
     assert reads.calls == [[OCC]]
 
 
+def test_a_read_aged_between_the_loop_head_and_the_decision_was_sold_on():
+    """HELD-WATCH-ACT's rule, for the pass: the age is measured at the instant the decision is made.
+    The check at the head of the exit loop (before the counters are popped, E4) is not that instant:
+    the lot's position-price-snapshot write and the rest of its iteration come after it. Here the
+    read is 25 s old at the loop head and that write takes 8 s of the host's clock, so at the
+    decision it is 33 s old: nothing is sold, and the lot's counters still stand."""
+    clock = Clock()
+    reads = Reads(good_read(stamp_age_s=25.0))
+    eng, pf, broker, _ = make(reads=reads, clock=clock)
+
+    def slow_write(*_a, **_k):
+        clock.advance(8.0)
+
+    eng._record_position_price_snapshot = slow_write
+    eng._deferred_exit_cycles[OCC] = 2
+    eng._unsent_exit_cycles[OCC] = (2, "a sell rests on it")
+    out = eng.run_requested_exits(OPEN, [OCC])[0]
+    assert reads.calls == [[OCC]], "the loop head did not pass the 25 s read, so this proved nothing"
+    assert sold(broker) == [] and pf.positions[OCC].is_open, "a 33 s old read was sold on"
+    assert out.outcome == "failed" and "no fresh read" in out.words and "33s" in out.words, out
+    assert out.limit is None and out.order_at is None
+    assert eng._deferred_exit_cycles.get(OCC) == 2
+    assert eng._unsent_exit_cycles.get(OCC) == (2, "a sell rests on it")
+
+
 def test_a_lane_pass_decided_a_lot_nobody_asked_to_sell():
     """Review E9 (hardening). A lot reached under ``lane=True`` that is NOT in
     ``manual_close_requested`` must not be decided by the pass: it would run the FULL ladder
