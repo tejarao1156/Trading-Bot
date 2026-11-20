@@ -22,6 +22,8 @@ import itertools
 import logging
 import re
 import textwrap
+import threading
+import time
 import types
 
 import pytest
@@ -793,3 +795,70 @@ def test_a_stray_wait_bypassed_the_poll():
     waits = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
              and ast.unparse(n.func) == "self._wake.wait"]
     assert len(waits) == 3                                # the plain wait, the fallback, the slice
+
+
+# ======================================================= L1: the poll never waits on the shared lock
+def _hold_write_lock(seconds: float) -> threading.Thread:
+    """A second thread (a page poll on the shared connection) holds the process-wide write lock."""
+    from tbot.storage.db import write_lock
+
+    taken = threading.Event()
+
+    def hold() -> None:
+        with write_lock():
+            taken.set()
+            time.sleep(seconds)
+
+    thread = threading.Thread(target=hold, daemon=True)
+    thread.start()
+    assert taken.wait(2.0)
+    return thread
+
+
+def test_a_page_read_holding_the_write_lock_stretched_the_idle_gap(rig, monkeypatch):
+    """L1 (review, 20 Nov 2026): the 1 s poll took the process-wide ``write_lock()`` with an unbounded
+    wait on the loop thread, so a page panel holding it for 2.5 s across the cycle deadline made
+    ``_gap_wait(3.0)`` return after 5.11 s (3.01 s with the lane off): the next cycle, and every held
+    lot's exit check, started about 2 s late. The poll now waits at most ``LANE_LOCK_WAIT_S`` for the
+    lock, skips that poll when it cannot have it, and the gap ends at its own deadline. Real clock and
+    a real event, scaled down (a 0.2 s slice, a 0.6 s gap, a lock held 1.5 s)."""
+    monkeypatch.setattr(app_module, "LANE_POLL_S", 0.2)
+    r = rig()
+    r.app._wake = threading.Event()
+    r.app._lane_clock = lambda: (WALL0, time.monotonic())      # real seconds, an in-session wall
+    r.click(OCC)
+    holder = _hold_write_lock(1.5)
+    t0 = time.monotonic()
+    assert r.app._gap_wait(0.6) is False
+    elapsed = time.monotonic() - t0
+    holder.join(3.0)
+    assert elapsed < 0.6 + 0.3, (
+        f"the gap took {elapsed:.2f} s for a 0.6 s wait: a poll waited for the lock another thread "
+        f"held")
+    assert r.engine.passes == [], "a pass started while another thread held the lock"
+
+
+def test_a_poll_that_missed_the_lock_was_not_retried_a_second_later(rig, monkeypatch):
+    """The skipped poll is only skipped: with the lock free again the next slice's poll sells."""
+    monkeypatch.setattr(app_module, "LANE_POLL_S", 0.2)
+    r = rig()
+    r.app._wake = threading.Event()
+    r.app._lane_clock = lambda: (WALL0, time.monotonic())
+    r.click(OCC)
+    holder = _hold_write_lock(0.45)
+    assert r.app._gap_wait(1.5) is False
+    holder.join(3.0)
+    assert len(r.engine.passes) >= 1, "the poll never ran again once the lock was free"
+
+
+def test_the_pass_read_the_table_while_another_thread_held_the_lock(rig):
+    """``_run_sell_lane`` reads the table and picks the requests up under the same bounded lock: with
+    the lock held elsewhere it returns at once with no pass, and says nothing is wrong."""
+    r = rig()
+    r.click(OCC)
+    holder = _hold_write_lock(1.0)
+    t0 = time.monotonic()
+    assert r.app._run_sell_lane("poll") == []
+    assert time.monotonic() - t0 < app_module.LANE_LOCK_WAIT_S + 0.3
+    holder.join(3.0)
+    assert r.engine.passes == []

@@ -1401,6 +1401,28 @@ LANE_WARN_EVERY_S = 60.0
 LANE_WORDS_MAX = 200
 """The longest ``words`` the lane's log line carries."""
 
+LANE_LOCK_WAIT_S = 0.2
+"""The most the lane's poll waits for the process-wide ``write_lock()`` (L1, review of 20 Nov 2026).
+The page's panels take the same lock on the shared connection, and one held for 2.5 s across the cycle
+deadline stretched the idle gap from 3.01 s to 5.11 s. A poll that cannot have the lock in this time is
+skipped and made again one slice later (the engine's own exit-arms flush has the same rule:
+``EXIT_ARMS_FLUSH_BUDGET_S``)."""
+
+
+@contextlib.contextmanager
+def _bounded_write_lock(wait_s: float):
+    """``with _bounded_write_lock(0.2) as got:`` holds the shared write lock for the block when ``got``
+    is true, and holds nothing when the lock could not be had within ``wait_s`` (the block must then do
+    nothing that needs it). The lock is reentrant, so reads inside the block that take it again do not
+    wait."""
+    lock = write_lock()
+    got = lock.acquire(timeout=max(0.0, wait_s))
+    try:
+        yield got
+    finally:
+        if got:
+            lock.release()
+
 
 def _lane_line(result: Any, *, requested_at: dt.datetime | None, seen_at: dt.datetime | None,
                trigger: str) -> str:
@@ -3045,6 +3067,8 @@ class Application:
                 return self._wake.wait(remaining)
             if self._wake.wait(min(LANE_POLL_S, remaining)):
                 return True
+            if deadline - self._gap_clock()[1] <= 0.0:
+                return False                    # the deadline is reached: no poll at the boundary
             self._poll_sell_lane("poll")
 
     def _lane_warn(self, message: str) -> None:
@@ -3091,9 +3115,12 @@ class Application:
             last = getattr(self, "_lane_last_pass_mono", None)
             if last is not None and 0.0 <= mono - last < LANE_MIN_GAP_S:
                 return False
-            pending = manual_close_pending_by_symbol(self.conn, strict=True)
-            if not pending or not self._lane_candidates(pending, mono, exclude):
-                return False
+            with _bounded_write_lock(LANE_LOCK_WAIT_S) as got:
+                if not got:
+                    return False                # another thread holds the lock: poll again next slice
+                pending = manual_close_pending_by_symbol(self.conn, strict=True)
+                if not pending or not self._lane_candidates(pending, mono, exclude):
+                    return False
             return bool(self._run_sell_lane(trigger, exclude=exclude))
         except Exception:
             self._lane_warn("sell lane: the poll raised; the next cycle sells the request as before")
@@ -3118,11 +3145,16 @@ class Application:
             if getattr(self, "read_only", False) or getattr(self, "conn", None) is None:
                 return results
             wall, mono = self._gap_clock()
-            pending = manual_close_pending_by_symbol(self.conn, strict=True)
-            symbols = self._lane_candidates(pending, mono, exclude)
-            if not symbols:
-                return results
-            self._apply_manual_close_requests(wall, quiet=True)
+            # The read and the first pickup share one BOUNDED hold of the write lock (the pickup takes
+            # it again, reentrantly): another thread holding it means no pass now, not a wait (L1).
+            with _bounded_write_lock(LANE_LOCK_WAIT_S) as got:
+                if not got:
+                    return results
+                pending = manual_close_pending_by_symbol(self.conn, strict=True)
+                symbols = self._lane_candidates(pending, mono, exclude)
+                if not symbols:
+                    return results
+                self._apply_manual_close_requests(wall, quiet=True)
             held_before = {p.occ_symbol for p in self.engine.portfolio.open_positions}
             memory = self._lane_memory
             for occ in symbols:
@@ -3135,6 +3167,10 @@ class Application:
             except Exception:
                 log.exception("sell lane: the engine's exit-only pass raised; the next cycle sells "
                               "the request as before")
+            # From here on the steps are NOT bounded on the lock, on purpose (L1): the pass has already
+            # taken the same lock for its own order writes, and a resolution skipped here is lost (the
+            # next cycle's `closed_now` diff is empty), which would leave a sold lot's request pending
+            # and sell a later re-buy of the same contract.
             after = self._gap_clock()[0]
             closed_now = held_before - {p.occ_symbol for p in self.engine.portfolio.open_positions}
             try:
