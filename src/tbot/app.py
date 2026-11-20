@@ -1938,6 +1938,11 @@ class Application:
     _lane_last_pass_mono: float | None = field(default=None, repr=False)
     """Monotonic instant of the last pass (or of a cycle that handled a request): ``LANE_MIN_GAP_S``
     is counted from it."""
+    _lane_gap_passes: list = field(default_factory=list, repr=False)
+    """``(trigger, symbols, started, ended)`` (gap-clock monotonic seconds) of every gap-time pass since
+    the last cycle started, so a cycle that STARTS late because a pass ran past its deadline can say so
+    (L9: the ``cycle_late:`` line measures only ``run_once``'s own duration). The checkpoint's pass is
+    inside the cycle and is a timed step (``sell_lane``), so it is not listed here."""
     _lane_declined: set = field(default_factory=set, repr=False)
     """Request ids the lane left to the cycle for lack of room (:data:`LANE_MIN_ROOM_S`) this cycle, so
     the line that says so is written once per request and cycle. Cleared at each cycle start."""
@@ -2950,6 +2955,7 @@ class Application:
         # process for as long as it lived, ~1,440 results a day at 60s.
         results: list[CycleResult] = []
         done = 0
+        cycle_due: float | None = None
         while not self._stop and not self._restart_loop:
             if max_cycles is not None and done >= max_cycles:
                 break
@@ -2959,6 +2965,8 @@ class Application:
                 self._woke_early = False
                 if not (self._stop or self._restart_loop):
                     self._wake.clear()
+            # L9: a cycle that starts late because a Sell pass ran past its deadline says so.
+            self._note_cycle_start_lateness(cycle_due)
             started = time.monotonic()
             self._cycle_running = True
             try:
@@ -2982,6 +2990,11 @@ class Application:
                 break
             # N16 (T2b): a Sell click that landed during the cycle's tail is sold right now, before
             # the idle gap's own 1 s poll. One look at the request table; a no-op with the lane off.
+            # When the next cycle is due, on the gap clock (the one the lane's passes are timed on).
+            try:
+                cycle_due = self._gap_clock()[1] + max(0.0, interval - (time.monotonic() - started))
+            except Exception:
+                cycle_due = None
             self._poll_sell_lane("after-cycle",
                                  room_s=interval - (time.monotonic() - started))
             if self._watch_wanted(max_cycles):
@@ -3208,6 +3221,9 @@ class Application:
             except Exception:
                 log.exception("sell lane: the engine's exit-only pass raised; the next cycle sells "
                               "the request as before")
+            gap_passes = getattr(self, "_lane_gap_passes", None)
+            if trigger != "checkpoint" and gap_passes is not None:
+                gap_passes.append((trigger, list(symbols), mono, self._gap_clock()[1]))
             # From here on the steps are NOT bounded on the lock, on purpose (L1): the pass has already
             # taken the same lock for its own order writes, and a resolution skipped here is lost (the
             # next cycle's `closed_now` diff is empty), which would leave a sold lot's request pending
@@ -3239,6 +3255,35 @@ class Application:
             self._lane_warn("sell lane: the pass wrapper raised; the next cycle sells the request "
                             "as before")
             return results
+
+    def _note_cycle_start_lateness(self, due: float | None) -> None:
+        """At a cycle's start: if it starts more than :data:`LATE_LINE_TOLERANCE_S` after it was ``due``
+        (a gap-clock monotonic reading) and a Sell-lane pass ran in the idle gap, say so in ONE WARNING
+        that names the pass (L9, review of 20 Nov 2026): N2's ``cycle_late:`` line measures only the
+        cycle's own duration, so without this a cycle delayed by a gap pass explained nothing. A late
+        start with no pass is not this line's business. Clears the pass list. Never raises."""
+        try:
+            passes = list(self._lane_gap_passes)
+            self._lane_gap_passes.clear()
+            if due is None or not passes:
+                return
+            now = self._gap_clock()[1]
+            late = now - due
+            if late <= LATE_LINE_TOLERANCE_S:
+                return
+            parts = []
+            explained = 0.0
+            for trigger, symbols, began, ended in passes:
+                explained += max(0.0, ended - max(began, due))
+                parts.append(f"{trigger} {', '.join(symbols)} for {ended - began:.1f} s (it began "
+                             f"{due - began:+.1f} s before the cycle was due)")
+            due_wall = dt.datetime.now(ET) - dt.timedelta(seconds=late)
+            log.warning("cycle_late: the cycle due at %s ET started %.1f s late. A Sell-lane pass in the "
+                        "idle gap explains %.1f s of it: %s. The pass is not a cycle and is not cut "
+                        "short; the lane's own timing line has its steps.",
+                        f"{due_wall:%H:%M:%S}", late, explained, "; ".join(parts))
+        except Exception:
+            log.debug("the late-start line could not be written", exc_info=True)
 
     def _sell_lane_checkpoint(self, handed: frozenset, room_s: float | None = None) -> None:
         """The checkpoint right after the tick (trigger ``checkpoint``): a click that landed after

@@ -1021,3 +1021,42 @@ def test_the_last_idle_slice_overshot_a_fractional_deadline(rig):
         f"the idle wait ended at {r.clock.t}: the last slice was not trimmed to the remainder")
     assert r.wake.waits[-1] == pytest.approx(0.37, abs=0.005), r.wake.waits[-3:]
     assert max(r.wake.waits) <= LANE_POLL_S + 1e-9
+
+
+# ================================================== L9: a cycle made late by a gap pass says so
+def test_a_gap_pass_made_the_next_cycle_late_and_nothing_said_so(rig, lines):
+    """L9 (review, 20 Nov 2026): the ``cycle_late:`` line measures the duration of ``run_once``, so a
+    cycle that STARTS late because a Sell pass ran past the deadline wrote nothing (its own duration was
+    normal) and N2 could not explain it. A pass that started 9 s before the deadline and ran 12 s now
+    gives the late cycle one WARNING that names the pass: the trigger, the symbol and its seconds."""
+    r = rig(pass_s=12.0, close=True)
+    r.click_at(51.0)
+    starts = _run_cycles(r, 2)
+    assert starts[1] == pytest.approx(63.0, abs=0.5), starts
+    late = [m for m in lines if m.startswith("cycle_late:") and "Sell-lane pass" in m]
+    assert len(late) == 1, lines
+    text = late[0]
+    assert "started 3.0 s late" in text or "started 3.1 s late" in text or "started 2.9 s late" in text, text
+    assert "poll" in text and OCC in text and "12.0 s" in text, text
+
+
+def test_a_gap_pass_inside_the_gap_wrote_a_late_line(rig, lines):
+    """A pass that ends before the deadline makes nothing late: no line. A late cycle with no pass is
+    N2's own business (the duration line), not this one."""
+    r = rig(pass_s=5.0, close=True)
+    r.click_at(20.0)
+    _run_cycles(r, 2)
+    assert not [m for m in lines if "Sell-lane pass" in m], lines
+    assert len(r.engine.passes) == 1
+
+
+def test_a_checkpoint_pass_is_a_step_of_the_cycle_not_a_gap_pass(rig, lines):
+    """The checkpoint runs inside ``run_once``: N2's step timer already names it (``sell_lane``), so it
+    is not counted as a gap pass and does not write the gap line."""
+    r = rig(close=True)
+    r.quiet_stages()
+    r.engine.during_tick = lambda: r.click(OCC)
+    r.app.run_once(WALL0)
+    assert len(r.engine.passes) == 1
+    assert r.app._lane_gap_passes == [], "a checkpoint pass was counted as a gap pass"
+    assert any(step[0] == "sell_lane" for step in r.app.last_cycle_steps)
