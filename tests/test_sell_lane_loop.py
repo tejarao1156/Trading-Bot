@@ -1,0 +1,795 @@
+"""N16 slice 1 (19 Nov 2026): the loop's part of "the Sell button acts at once".
+
+Today a Sell click waits for the next cycle (25, 34 and 47 s on 19 Nov), then for the chain read
+before the exit stage. The loop now reads the manual-close request table every second inside its idle
+wait while a lot is held, and a pending request runs an exit-only pass (``Engine.run_requested_exits``,
+which the exit group writes) on the loop's own thread. The Sell NEVER wakes the loop: a bare
+``_wake.set()`` would run cycles back to back. The pass is not a cycle, so the next cycle keeps its
+deadline.
+
+Nothing here sleeps or sends a request: the wake event and the clock are fakes, the engine is a stand-in
+with the interface the plan fixes (``run_requested_exits(now, occ_symbols) -> list[ExitResult]``,
+``manual_close_attempts``, ``manual_close_refresh``), and the ledger is a real, tiny SQLite file. Every
+test is named after a way the lane goes wrong.
+"""
+from __future__ import annotations
+
+import ast
+import dataclasses
+import datetime as dt
+import inspect
+import itertools
+import logging
+import re
+import textwrap
+import types
+
+import pytest
+
+import tbot.app as app_module
+from tbot.app import (
+    LANE_MAX_READ_ATTEMPTS,
+    LANE_MIN_GAP_S,
+    LANE_POLL_S,
+    Application,
+    HeldWatch,
+    _lane_line,
+)
+from tbot.broker.base import Fill
+from tbot.engine import CycleResult
+from tbot.ops.health import Level
+from tbot.risk.portfolio import Portfolio
+from tbot.storage.db import connect, migrate
+from tbot.storage.manual_close import insert_request, load_requests
+from tbot.storage.trades import _contract_id
+from tbot.web.api import DashboardState
+from tests.test_held_watch_loop import Builder, Clock, Wake
+
+OCC = "TSLA261204P00360000"
+OCC2 = "TSLA261204P00350000"
+#: 10:00 ET on Fri 20 Nov 2026: inside the session.
+WALL0 = dt.datetime(2026, 11, 20, 15, 0, 0, tzinfo=dt.UTC)
+#: 17:00 ET the same day: after the close.
+AFTER_CLOSE = dt.datetime(2026, 11, 20, 22, 0, 0, tzinfo=dt.UTC)
+
+#: Every stage of ``run_once`` that is not under test here, as a no-op.
+QUIET_STAGES = (
+    "_record_history", "_record_premarket", "_record_macd_rsi", "_run_macd_rsi_watcher",
+    "_settle_postmortems", "_record_observability", "_record_refusals", "_run_lab",
+    "_run_parameter_candidates", "_record_long_term_giveback_shadow",
+    "_record_long_term_trend_shadow", "_learn", "_run_parameter_tuner_nightly", "_run_vrp_shadow",
+    "_run_shadow_auto_promotion", "_run_drive_earn_back_nightly", "_resolve_shadow_due",
+    "_mirror_ledger", "_apply_capital_events", "_observe_cadence", "_publish_live_tiers")
+
+
+@pytest.fixture(autouse=True)
+def _no_signal_handlers(monkeypatch):
+    monkeypatch.setattr(app_module.signal, "signal", lambda *a, **k: None)
+
+
+def _cycle_result() -> CycleResult:
+    return CycleResult(at=WALL0, level=Level.L4_FULL, market_open=True, news_items=0,
+                       clusters=0, candidates=0)
+
+
+# ---------------------------------------------------------------- the fakes
+@dataclasses.dataclass(frozen=True, slots=True)
+class FakeExitResult:
+    """The plan's ``ExitResult`` fields (the exit group's dataclass is the real one)."""
+
+    occ_symbol: str
+    outcome: str = "failed"
+    words: str = "no fresh read: the next cycle sells it"
+    limit: float | None = None
+    reconcile_ran: bool = False
+    reconcile_at: dt.datetime | None = None
+    read_requests: int = 0
+    read_note: str = ""
+    read_at: dt.datetime | None = None
+    order_at: dt.datetime | None = None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class FakeAttempt:
+    """The plan's ``ManualAttempt`` fields."""
+
+    request_symbol: str
+    phase: str
+    at: dt.datetime
+    lane: bool
+    limit: float | None
+    words: str
+
+
+class HookWake(Wake):
+    """The held-watch tests' fake event, plus: a hook runs after each wait that moved the clock (a
+    click arrives while the loop waits), and ``sets`` counts every ``set`` (a stop or a bare wake)."""
+
+    def __init__(self, clock: Clock) -> None:
+        super().__init__(clock)
+        self.sets = 0
+        self.hooks: list = []
+
+    def wait(self, timeout=None) -> bool:
+        out = super().wait(timeout)
+        if not out:
+            for hook in list(self.hooks):
+                hook(self.clock.t)
+        return out
+
+    def set(self) -> None:
+        self.sets += 1
+        super().set()
+
+
+class LaneEngine:
+    """What the loop reads from the engine, with the exit group's interface. ``pass_s`` is how long a
+    pass takes on the fake clock; ``close`` makes the pass close its lots (the book loses them)."""
+
+    def __init__(self, portfolio: Portfolio, clock: Clock, *, pass_s: float = 5.0,
+                 mode: str | None = "act", close: bool = False) -> None:
+        self.portfolio = portfolio
+        self.clock = clock
+        self.broker = types.SimpleNamespace(venue="webull")
+        self.held_reads = object()
+        self.mode = mode
+        self.pass_s = pass_s
+        self.close = close
+        self.manual_close_requested = frozenset()
+        self.manual_close_refresh = None
+        self.manual_close_attempts: dict = {}
+        self.last_exit_look: dict = {}
+        self.last_snapshot = None
+        self.last_clusters: list = []
+        self.passes: list[tuple[float, list[str], frozenset]] = []
+        self.in_tick = False
+        self.passed_inside_tick = False
+        self.on_pass = None
+        self.during_tick = None
+        self.tick_s = 0.0
+
+    def _held_read_mode(self) -> str | None:
+        return self.mode
+
+    def run_requested_exits(self, now, occ_symbols):
+        self.passes.append((self.clock.t, list(occ_symbols), self.manual_close_requested))
+        self.passed_inside_tick = self.passed_inside_tick or self.in_tick
+        if self.on_pass is not None:
+            self.on_pass()
+        self.clock.t += self.pass_s
+        out = []
+        for occ in occ_symbols:
+            self.manual_close_attempts[occ] = FakeAttempt(
+                occ, "failed", self.clock.host_clock()[0], True, None, "no fresh read")
+            out.append(FakeExitResult(occ))
+        if self.close:
+            for pos in list(self.portfolio.open_positions):
+                if pos.occ_symbol in occ_symbols:
+                    self.portfolio.apply_fill(
+                        Fill(occ_symbol=pos.occ_symbol, quantity=-pos.quantity, price=1.5,
+                             fees=0.1, filled_at=self.clock.host_clock()[0], spread_at_fill=0.1,
+                             venue="webull"), fill_key=f"close-{pos.occ_symbol}")
+        return out
+
+    # the cycle-side surface `run_once` reads
+    def begin_cycle(self, at):
+        return None
+
+    def tick(self, at):
+        self.in_tick = True
+        try:
+            if self.during_tick is not None:
+                self.during_tick()
+            self.clock.t += self.tick_s
+        finally:
+            self.in_tick = False
+        return CycleResult(at=at, level=Level.L4_FULL, market_open=True, news_items=0,
+                           clusters=0, candidates=0)
+
+    def marks(self):
+        return {}
+
+    def protection_readings(self):
+        return {}
+
+
+class Rig:
+    """A hand-built ``Application`` with a real ledger, a fake clock and one held lot per symbol."""
+
+    def __init__(self, tmp_path, monkeypatch, *, held=(OCC,), config_extra=None, with_watch=False,
+                 pass_s=5.0, mode="act", close=False, wall=WALL0) -> None:
+        self.clock = Clock(base=wall)
+        self.wake = HookWake(self.clock)
+        self.conn = connect(tmp_path / f"t{id(self)}.sqlite3")
+        migrate(self.conn)
+        pf = Portfolio(starting_cash=5000.0)
+        for occ in held:
+            pf.apply_fill(Fill(occ_symbol=occ, quantity=1, price=1.0, fees=0.1, filled_at=wall,
+                               spread_at_fill=0.1, venue="webull"))
+        self.engine = LaneEngine(pf, self.clock, pass_s=pass_s, mode=mode, close=close)
+        config = {"cycle_seconds": 60.0, "host_sleep_gap_s": 20.0, "manual_close_fast_lane": True,
+                  "manual_close_enabled": True, "profile": "paper", **(config_extra or {})}
+        state = DashboardState(config={"symbol": "TSLA", "capital": 5000.0, "cycle_seconds": 60},
+                               portfolio=pf)
+        self.app = Application(config=config, engine=self.engine, fetcher=None, registry=None,
+                               dashboard=state, conn=self.conn)
+        self.app._wake = self.wake
+        self.app._lane_clock = self.clock.host_clock
+        self.app._lane_loop_ok = True
+        self.builder = None
+        if with_watch:
+            self.builder = Builder(self.clock)
+            self.app.held_watch = HeldWatch(
+                builder=self.builder, mode="publish", seconds=5.0, max_requests_per_60s=12,
+                suspend_warm=True, recorder=None, host_clock=self.clock.host_clock)
+        monkeypatch.setattr(app_module, "refresh_rates", lambda **k: None)
+
+    def click(self, occ: str = OCC) -> int:
+        """The route's one INSERT, stamped with the fake wall clock."""
+        wall = self.clock.host_clock()[0]
+        request = insert_request(self.conn, occ_symbol=occ, requested_at=wall, source="dashboard")
+        self.conn.commit()
+        return request.id
+
+    def click_at(self, t: float, occ: str = OCC) -> None:
+        """A click that arrives once the fake clock reaches ``t`` (once)."""
+        done: list[float] = []
+
+        def hook(now: float) -> None:
+            if now >= t and not done:
+                done.append(now)
+                self.click(occ)
+
+        self.wake.hooks.append(hook)
+
+    def quiet_stages(self) -> None:
+        for name in QUIET_STAGES:
+            setattr(self.app, name, lambda *a, **k: None)
+        self.app._venue_status = lambda at: None
+
+
+@pytest.fixture()
+def rig(tmp_path, monkeypatch):
+    made: list[Rig] = []
+
+    def make(**kw) -> Rig:
+        r = Rig(tmp_path, monkeypatch, **kw)
+        made.append(r)
+        return r
+
+    yield make
+    for r in made:
+        r.conn.close()
+
+
+@pytest.fixture()
+def lines():
+    """Every message the application's own logger writes (``build`` can drop a caplog handler)."""
+    seen: list[str] = []
+
+    class _Keep(logging.Handler):
+        def emit(self, record):
+            seen.append(record.getMessage())
+
+    handler = _Keep(level=logging.DEBUG)
+    old = app_module.log.level
+    app_module.log.addHandler(handler)
+    app_module.log.setLevel(logging.DEBUG)
+    yield seen
+    app_module.log.removeHandler(handler)
+    app_module.log.setLevel(old)
+
+
+def _run_cycles(r: Rig, n: int) -> list[float]:
+    """``Application.run`` for ``n`` cycles of the fake (a cycle costs no fake time; a stop on the
+    last one). Returns the fake clock at each cycle's start."""
+    starts: list[float] = []
+
+    def run_once(now=None):
+        starts.append(r.clock.t)
+        if len(starts) == n:
+            r.app.request_stop()
+        return _cycle_result()
+
+    r.app.run_once = run_once                          # type: ignore[method-assign]
+    r.app.run(max_cycles=None)
+    return starts
+
+
+# ================================================================== the click is seen at once
+def test_a_sell_click_waited_for_the_next_cycle(rig):
+    """The mistake: a click at 10 s into a 60 s gap waited for the next cycle start (and then for its
+    chain read). The pass runs within a second of the click, the loop does not return early, and the
+    next cycle starts at the ORIGINAL deadline."""
+    r = rig(close=True)                                   # the sale closes the lot: one pass is enough
+    r.click_at(10.0)
+    starts = _run_cycles(r, 2)
+    assert len(r.engine.passes) == 1, r.engine.passes
+    t_pass, symbols, handed = r.engine.passes[0]
+    assert symbols == [OCC]
+    assert 10.0 <= t_pass <= 10.0 + LANE_POLL_S + 1e-9, (
+        f"the pass ran at {t_pass}: the click landed at 10.0 and the poll is {LANE_POLL_S}s")
+    assert handed == frozenset({OCC}), "the engine was not handed the request before the pass"
+    assert starts[0] == 0.0 and 59.0 <= starts[1] <= 60.0 + 1e-9, (
+        f"the next cycle started at {starts[1]}, not at its own deadline: the pass moved it")
+
+
+def test_the_poll_ran_cycles_back_to_back(rig):
+    """The mistake the design avoids: waking the loop for a Sell. ``_watch_period`` returns on a set,
+    the event stays set, and every gap after it returns at once: cycles run back to back. Here a Sell
+    arrives in each of three gaps and the lane runs for each: ``_wake`` is never set by a Sell, every
+    cycle starts a full minute after the last, and the idle wait is never cut short."""
+    r = rig()
+    for t in (10.0, 70.0, 130.0):
+        r.click_at(t)
+
+    def resolve_after_pass():
+        r.conn.execute("UPDATE manual_close_request SET status='applied' WHERE status='pending'")
+        r.conn.commit()
+
+    r.engine.on_pass = resolve_after_pass
+    starts = _run_cycles(r, 4)
+    assert len(r.engine.passes) == 3, r.engine.passes
+    assert r.wake.sets == 1, f"a Sell set the wake event ({r.wake.sets} sets; one is the final stop)"
+    gaps = [b - a for a, b in itertools.pairwise(starts)]
+    assert all(59.0 <= g <= 60.0 + 1e-9 for g in gaps), f"cycles were not a minute apart: {starts}"
+
+
+def test_the_watch_gap_polled_the_table_and_kept_the_cadence(rig):
+    """The same, inside the held-position watch's gap (``_watch_period`` waits in 5 s ticks): the lane
+    cuts the waits into 1 s slices, the watch still ticks, and the gap ends at the deadline."""
+    r = rig(with_watch=True)                              # the pass does not close the lot
+    r.clock.t = 10.0
+    r.click_at(20.0)
+    r.app._watch_until(60.0)
+    assert r.clock.t == pytest.approx(60.0, abs=0.01), "a pass moved the next cycle's start"
+    assert 1 <= len(r.engine.passes) <= LANE_MAX_READ_ATTEMPTS
+    assert 20.0 <= r.engine.passes[0][0] <= 21.0 + 1e-9
+    assert r.wake.sets == 0
+    assert len(r.builder.calls) >= 3, "the watch stopped reading the held contracts"
+
+
+def test_a_sell_request_set_the_wake_event(rig):
+    """The wake event is the stop event too. A request row never sets it, and the lane's wait returns
+    False (not a wake) at the timeout even though a pass ran inside it."""
+    r = rig(close=True)
+    r.click_at(3.0)
+    assert r.app._gap_wait(20.0) is False
+    assert len(r.engine.passes) == 1
+    assert r.wake.sets == 0 and r.wake.is_set() is False
+
+
+def test_with_the_fast_lane_off_the_gap_was_the_plain_wait(rig, monkeypatch):
+    """Equivalence: with the switch off the idle wait is ONE ``wait`` of the cycle's remainder (the
+    held-watch tests count them), and the request table is not read at all."""
+    def boom(*a, **k):
+        raise AssertionError("the request table was read with the fast lane off")
+
+    monkeypatch.setattr(app_module, "manual_close_pending_by_symbol", boom)
+    r = rig(config_extra={"manual_close_fast_lane": False})
+    r.click_at(10.0)
+    starts = _run_cycles(r, 2)
+    assert len(r.wake.waits) == 1, r.wake.waits
+    assert 59.0 < r.wake.waits[0] <= 60.0
+    assert r.engine.passes == [] and starts[1] == pytest.approx(60.0, abs=1.0)
+
+
+@pytest.mark.parametrize("why, kw", [
+    ("no lot is held", {"held": ()}),
+    ("the exchange is shut", {"wall": AFTER_CLOSE}),
+    ("the read is in shadow", {"mode": "shadow"}),
+    ("the read is off", {"mode": "off"}),
+])
+def test_the_gap_polled_when_the_lane_could_not_sell(rig, monkeypatch, why, kw):
+    """The poll runs only when a pass could act: a lot held, the exchange in session, the read in
+    ``act``. Otherwise the wait is the plain one: a poll that cannot sell is a SELECT a second for
+    nothing."""
+    def boom(*a, **k):
+        raise AssertionError(f"the request table was polled ({why})")
+
+    monkeypatch.setattr(app_module, "manual_close_pending_by_symbol", boom)
+    r = rig(**kw)
+    assert r.app._lane_poll_on() is False, why
+    assert r.app._gap_wait(30.0) is False
+    assert r.wake.waits == [30.0], r.wake.waits
+
+
+def test_the_lane_ran_on_a_finite_run(rig):
+    """``--once``, ``--cycles N`` and a test calling ``run_once`` asked for a count and read what came
+    back: the lane is for the service (an indefinite run)."""
+    r = rig()
+    r.app._lane_loop_ok = True                            # whatever an earlier run left behind
+    r.app.run_once = lambda now=None: _cycle_result()     # type: ignore[method-assign]
+    r.click_at(5.0)
+    r.app.run(max_cycles=1)
+    assert r.app._lane_loop_ok is False
+    assert r.engine.passes == [], "a finite run polled the request table"
+    assert len(r.wake.waits) == 1, r.wake.waits
+
+    r2 = rig()
+    r2.app._lane_loop_ok = False
+    _run_cycles(r2, 1)
+    assert r2.app._lane_loop_ok is True, "an indefinite run did not turn the lane on"
+
+
+def test_a_stop_asked_during_a_pass_was_lost(rig):
+    """A stop (SIGTERM) arrives while the pass runs: it sets the event and the flag. The wait ends at
+    once afterwards and no second pass starts."""
+    r = rig()
+    r.click_at(2.0)
+    r.engine.on_pass = lambda: r.app.request_stop()
+    assert r.app._gap_wait(60.0) is True, "the wait ignored the stop asked during the pass"
+    assert len(r.engine.passes) == 1
+
+
+def test_the_deadline_moved_by_a_pass(rig):
+    """A pass that starts with 2 s left runs past the deadline (the next cycle starts late by the rest
+    of the pass: said, not hidden) and the wait returns at once afterwards: it never waits another
+    slice, and the pass is the only thing that made it longer than the deadline."""
+    r = rig(pass_s=5.0)
+    r.clock.t = 57.0
+    r.click_at(58.0)
+    assert r.app._gap_wait(3.0) is False
+    assert r.clock.t == pytest.approx(63.0), r.clock.t
+    assert len(r.engine.passes) == 1
+
+
+# ===================================================================== the limits of a pass
+def test_a_wake_storm_sent_a_request_a_second(rig):
+    """Ten pending requests and a hundred polls: ONE pass takes all ten symbols; at least
+    ``LANE_MIN_GAP_S`` between passes; at most ``LANE_MAX_READ_ATTEMPTS`` passes per request; then
+    the lane leaves them to the cycle."""
+    held = tuple(f"TSLA2612{d:02d}P00350000" for d in range(11, 21))
+    r = rig(held=held)
+    for occ in held:
+        r.click(occ)
+    assert r.app._gap_wait(100.0) is False
+    times = [t for t, _s, _h in r.engine.passes]
+    assert len(times) == LANE_MAX_READ_ATTEMPTS, times
+    assert all(b - a >= LANE_MIN_GAP_S for a, b in itertools.pairwise(times)), times
+    assert all(sorted(s) == sorted(held) for _t, s, _h in r.engine.passes), (
+        "a pass did not take every pending symbol at once")
+    # a cycle clears the memory: the next minute gets its passes again
+    r.engine.passes.clear()
+    r.app._lane_memory.clear()
+    r.clock.t += 10.0
+    assert r.app._gap_wait(10.0) is False
+    assert len(r.engine.passes) >= 1
+
+
+def test_a_second_click_ran_a_second_pass_a_second_later(rig):
+    """The gap between passes is global, not only per request: a second click one second after a pass
+    (another lot) waits for ``LANE_MIN_GAP_S`` from the first pass. A flood of different symbols
+    cannot spin the venue path either."""
+    r = rig(held=(OCC, OCC2), pass_s=0.5)
+    r.click_at(3.0, OCC)
+    r.click_at(4.0, OCC2)
+    assert r.app._gap_wait(30.0) is False
+    times = [t for t, _s, _h in r.engine.passes]
+    assert len(times) >= 2, times
+    assert times[1] - times[0] >= LANE_MIN_GAP_S - 1e-9, (
+        f"a second pass ran {times[1] - times[0]:.1f}s after the first: {times}")
+    assert r.engine.passes[1][1] == [OCC2, OCC] or r.engine.passes[1][1] == [OCC, OCC2]
+
+
+def test_the_lane_candidates_ignored_the_excluded_lot(rig):
+    """The checkpoint excludes the symbols the cycle's own exit stage saw (it just offered them)."""
+    r = rig(held=(OCC, OCC2))
+    r.click(OCC)
+    r.click(OCC2)
+    pending = {q.occ_symbol: q for q in load_requests(r.conn, status="pending")}
+    assert r.app._lane_candidates(pending, 0.0) == sorted([OCC, OCC2])
+    assert r.app._lane_candidates(pending, 0.0, frozenset({OCC})) == [OCC2]
+    assert r.app._lane_candidates({OCC: pending[OCC]}, 0.0, frozenset({OCC})) == []
+    held_elsewhere = {"TSLA990101P00100000": pending[OCC]}
+    assert r.app._lane_candidates(held_elsewhere, 0.0) == [], "a symbol not held here was a candidate"
+
+
+def test_a_stop_was_already_asked_when_the_poll_looked(rig):
+    """After a stop (or a restart request) no pass starts, from any trigger: the process is going down
+    and a pass is an order path."""
+    r = rig()
+    r.click(OCC)
+    r.app._stop = True
+    assert r.app._poll_sell_lane("after-cycle") is False
+    r.app._stop = False
+    r.app._restart_loop = True
+    assert r.app._poll_sell_lane("checkpoint") is False
+    assert r.engine.passes == []
+    r.app._restart_loop = False
+    assert r.app._poll_sell_lane("poll") is True
+
+
+def test_the_lane_memory_outlived_the_cycle(rig):
+    """The per-request pass counts are per cycle: a request that used its passes gets them again
+    each minute, because ``run_once`` clears the memory at its start."""
+    r = rig()
+    r.quiet_stages()
+    r.app._lane_memory[7] = [LANE_MAX_READ_ATTEMPTS, 0.0]
+    r.app.run_once(WALL0)
+    assert r.app._lane_memory == {}
+
+
+def test_the_lane_offered_a_lot_the_cycle_had_just_offered(rig):
+    """The checkpoint after the tick sells a click that landed after the cycle's pickup; it must not
+    sell again a request the cycle's own exit stage saw (the cycle attempted it a second ago)."""
+    r = rig()
+    r.quiet_stages()
+    r.click(OCC)
+    r.app._apply_manual_close_requests(WALL0)         # the pre-tick pickup saw it ...
+    assert r.engine.manual_close_requested == frozenset({OCC})
+    r.app.run_once(WALL0)                              # ... and so did the cycle's exit stage
+    assert r.engine.passes == [], (
+        "the checkpoint offered again, in the same second, a lot the cycle had just offered")
+
+
+def test_a_click_during_a_cycle_waited_for_the_whole_minute(rig):
+    """A click written DURING the tick (after the pre-tick pickup) used to wait for the next cycle's
+    pickup: a minute. The checkpoint right after the tick sells it: one pass, after the tick and never
+    inside it."""
+    r = rig()
+    r.quiet_stages()
+    r.engine.tick_s = 15.0
+    r.engine.during_tick = lambda: r.click(OCC)
+    r.app.run_once(WALL0)
+    assert len(r.engine.passes) == 1, r.engine.passes
+    t_pass = r.engine.passes[0][0]
+    assert t_pass == pytest.approx(15.0), (
+        f"the pass ran at {t_pass}: right after the 15 s tick is expected, not a cycle later")
+    assert r.engine.passed_inside_tick is False, "the pass ran inside the tick"
+
+
+def test_a_click_after_the_cycles_checkpoint_waited_for_the_cycle_after(rig, lines):
+    """A click that lands during the cycle's TAIL is sold right after the cycle (before the gap's
+    first poll slice): ``run`` calls the lane once after the cycle, and the trigger in the line says
+    so."""
+    r = rig()
+    r.click(OCC)
+    assert r.app._poll_sell_lane("after-cycle") is True
+    assert len(r.engine.passes) == 1
+    assert any("trigger after-cycle" in m for m in lines), lines
+
+    r2 = rig()
+    r2.click(OCC)                                         # written in the cycle's tail
+    starts = _run_cycles(r2, 2)
+    assert r2.engine.passes[0][0] == 0.0, (
+        f"the first pass ran at {r2.engine.passes[0][0]}: before the gap's first poll slice (1.0) "
+        f"is expected, from the post-cycle check")
+    assert starts[0] == 0.0
+
+
+# ===================================================== the pass leaves the books as a cycle does
+def test_a_lane_sale_started_no_post_exit_trace_and_no_resolution(rig):
+    """A close in the lane starts no post-exit trace (the next cycle's ``closed_now`` is empty) and
+    resolves no request unless the wrapper does it: the request row stays ``pending`` and a later
+    re-buy of the same contract would be sold. The wrapper marks the row ``applied`` with the fill
+    price and seeds the trace window once, with no sample."""
+    r = rig(close=True)
+    request_id = r.click(OCC)
+
+    def write_the_sale_fill() -> None:
+        at = r.clock.host_clock()[0] + dt.timedelta(seconds=3)
+        cid = _contract_id(r.conn, OCC, "TSLA", at.isoformat())
+        r.conn.execute(
+            "INSERT INTO fill (order_id, contract_id, qty, price, fees, spread_at_fill, filled_at, "
+            "idempotency_key, venue, spread_estimated) VALUES ('lane-sale', ?, -1, 1.5, 0.1, 0.1, "
+            "?, 'lane-sale:0', 'webull', 0)", (cid, at.isoformat()))
+        r.conn.commit()
+
+    r.engine.on_pass = write_the_sale_fill
+    results = r.app._run_sell_lane("poll")
+    assert len(results) == 1
+    stored = next(q for q in load_requests(r.conn) if q.id == request_id)
+    assert stored.status == "applied", f"the lane left the request {stored.status}"
+    assert stored.applied_price == pytest.approx(1.5)
+    assert OCC in r.app._post_exit_tracked, "a lane close started no post-exit trace"
+    assert r.conn.execute("SELECT COUNT(*) FROM post_exit_price_trace WHERE occ_symbol=?",
+                          (OCC,)).fetchone()[0] == 0, "the lane sampled the cycle's old book"
+    assert r.engine.manual_close_requested == frozenset(), (
+        "the engine still holds a request that was resolved")
+
+
+def test_the_sell_state_had_no_writer(rig):
+    """The writer half of the join: after a pass the dashboard state holds ``manual_close_attempts``
+    as plain dicts (the page's route never imports the engine) with ``at`` as an ISO string, and
+    ``manual_close_fast_lane`` says whether the lane is on and wired."""
+    r = rig()
+    r.click(OCC)
+    r.app._run_sell_lane("poll")
+    attempts = r.app.dashboard.manual_close_attempts
+    assert set(attempts) == {OCC}
+    row = attempts[OCC]
+    assert set(row) == {"request_symbol", "phase", "at", "lane", "limit", "words"}, row
+    assert row["phase"] == "failed" and row["lane"] is True and row["limit"] is None
+    assert dt.datetime.fromisoformat(row["at"]).tzinfo is not None, "`at` is not an aware instant"
+    assert r.app.dashboard.manual_close_fast_lane is True
+    assert r.app.dashboard.exit_looks == {}
+
+    off = rig(config_extra={"manual_close_fast_lane": False})
+    off.app._publish_manual_close_state()
+    assert off.app.dashboard.manual_close_fast_lane is False, (
+        "the page was told the fast lane is on while the switch is off")
+
+
+def test_the_cycle_published_the_sell_state_too(rig):
+    """The state is also copied after each CYCLE (beside the exit looks), so an attempt the cycle's
+    own exit stage made reaches the page, not only a lane pass's."""
+    r = rig()
+    r.quiet_stages()
+    r.engine.manual_close_attempts[OCC] = FakeAttempt(OCC, "sent", WALL0, False, 9.05, "offered")
+    r.app.run_once(WALL0)
+    assert r.app.dashboard.manual_close_attempts[OCC]["phase"] == "sent"
+    assert r.app.dashboard.manual_close_attempts[OCC]["lane"] is False
+    assert r.app.dashboard.manual_close_fast_lane is True
+
+
+def test_the_lane_run_when_the_switch_was_not_exactly_true(rig):
+    """``manual_close_fast_lane`` is judged by exact boolean, as the pin is: ``1``, ``"true"`` and a
+    missing key are off."""
+    for value in (1, "true", "True", None, 0, "", [True]):
+        r = rig(config_extra={"manual_close_fast_lane": value})
+        assert r.app._fast_lane_wired() is False, repr(value)
+    r = rig(config_extra={"manual_close_enabled": 1})
+    assert r.app._fast_lane_wired() is False
+    r = rig()
+    assert r.app._fast_lane_wired() is True
+
+
+def test_the_prod_profile_ran_the_fast_lane(rig):
+    """The app wires no lane for a prod profile whatever the switch says, installs no hook on the
+    engine, tells the page ``False``, and the idle wait is the plain one."""
+    r = rig(config_extra={"profile": "prod"})
+    assert r.app._fast_lane_wired() is False and r.app._lane_poll_on() is False
+    r.app._wire_manual_close_lane()
+    assert r.engine.manual_close_refresh is None
+    assert r.app.dashboard.manual_close_fast_lane is False
+    r.click(OCC)
+    assert r.app._gap_wait(30.0) is False
+    assert r.engine.passes == [] and r.wake.waits == [30.0]
+
+
+def test_a_reporting_process_ran_the_fast_lane(rig):
+    r = rig()
+    r.app.read_only = True
+    assert r.app._fast_lane_wired() is False
+
+
+def test_the_lane_ran_with_the_read_in_shadow_or_off_mode(rig):
+    """The pass prices off the held read: in ``shadow`` the read decides nothing and in ``off`` there
+    is none, so there is no lane (the engine refuses too; this is the app's own lock)."""
+    for mode in ("shadow", "off", "Act", "", None):
+        r = rig(mode=mode)
+        assert r.app._fast_lane_wired() is False, repr(mode)
+    r = rig()
+    r.engine.held_reads = None
+    assert r.app._fast_lane_wired() is False
+    r = rig()
+    r.engine.run_requested_exits = None             # an engine with no exit-only pass
+    assert r.app._fast_lane_wired() is False, "the lane was wired to an engine with no pass"
+
+
+def test_the_engine_hook_was_never_set(rig):
+    """T0: the engine's re-read hook is set at boot when the lane is wired (and only then), and it
+    picks up a request written after the pre-tick pickup."""
+    r = rig()
+    assert r.engine.manual_close_refresh is None
+    r.app._wire_manual_close_lane()
+    assert r.engine.manual_close_refresh is not None
+    assert r.app.dashboard.manual_close_fast_lane is True
+    r.click(OCC)
+    assert r.engine.manual_close_requested == frozenset()
+    r.engine.manual_close_refresh()
+    assert r.engine.manual_close_requested == frozenset({OCC})
+    off = rig(config_extra={"manual_close_fast_lane": False})
+    off.engine.manual_close_refresh = lambda: None
+    off.app._wire_manual_close_lane()
+    assert off.engine.manual_close_refresh is None, "a switched-off lane left the hook installed"
+
+
+def test_the_refresh_hook_shouted_every_second(rig, lines):
+    """The quiet pickup logs the "handed to the exit stage" line when the set CHANGES, not at every
+    call: a lot waiting for its sale is not announced once a second."""
+    r = rig()
+    r.click(OCC)
+    for _ in range(3):
+        r.app._apply_manual_close_requests(WALL0, quiet=True)
+    assert len([m for m in lines if "handed to the exit stage" in m]) == 1, lines
+    r.app._apply_manual_close_requests(WALL0)             # the cycle's own call stays loud
+    assert len([m for m in lines if "handed to the exit stage" in m]) == 2
+
+
+# ============================================================ the timing line (pinned)
+LANE_LINE = re.compile(
+    r"manual close lane: (?P<occ>\S+) click (?P<click>\d\d:\d\d:\d\d\.\d{3}), "
+    r"seen (?P<seen>[+-]\d+\.\ds|unknown), "
+    r"(?:reconcile (?P<rec>[+-]\d+\.\d)s \(ran\)|reconcile skipped), "
+    r"read (?:(?P<read>[+-]\d+\.\d)s|none) \((?P<n>\d+) requests?, (?P<note>.*?)\), "
+    r"order (?:(?P<order>[+-]\d+\.\d)s|none), "
+    r"outcome (?P<outcome>closed|sent|failed): (?P<words>.*), "
+    r"trigger (?P<trigger>poll|checkpoint|after-cycle)$")
+
+
+def _matches(line: str) -> re.Match:
+    m = LANE_LINE.match(line)
+    assert m is not None, f"the lane line no longer matches the monitor's pattern: {line!r}"
+    return m
+
+
+def test_the_lane_log_line_no_longer_matches_the_monitor():
+    """The line is read by Friday's measurement (the click-to-order p50 and max): pin its format."""
+    click = dt.datetime(2026, 11, 20, 15, 30, 29, 450000, tzinfo=dt.UTC)       # 10:30:29.450 ET
+
+    def at(s: float) -> dt.datetime:
+        return click + dt.timedelta(seconds=s)
+
+    full = FakeExitResult(OCC, "closed", "filled at 9.05", 9.05, True, at(3.1), 1, "ok", at(3.7),
+                          at(5.6))
+    line = _lane_line(full, requested_at=click, seen_at=at(0.4), trigger="poll")
+    m = _matches(line)
+    assert m["occ"] == OCC and m["click"] == "10:30:29.450" and m["seen"] == "+0.4s"
+    assert m["rec"] == "+3.1" and m["read"] == "+3.7" and m["n"] == "1" and m["note"] == "ok"
+    assert m["order"] == "+5.6" and m["outcome"] == "closed" and m["trigger"] == "poll"
+    assert m["words"] == "filled at 9.05"
+
+    skipped = FakeExitResult(OCC, "failed", "no fresh read: the next cycle sells it", None, False,
+                             None, 0, "skipped: breaker open (25s)", None, None)
+    line2 = _lane_line(skipped, requested_at=click, seen_at=at(0.4), trigger="checkpoint")
+    m2 = _matches(line2)
+    assert "reconcile skipped" in line2 and m2["read"] is None and m2["n"] == "0"
+    assert m2["order"] is None and m2["note"] == "skipped: breaker open (25s)"
+    assert m2["trigger"] == "checkpoint"
+    assert "+0.0s" not in line2, "a step that did not happen was printed as zero seconds"
+
+    unknown = _lane_line(skipped, requested_at=None, seen_at=None, trigger="after-cycle")
+    assert "click unknown" in unknown and "seen unknown" in unknown, unknown
+    long_words = _lane_line(dataclasses.replace(full, words="x" * 500), requested_at=click,
+                            seen_at=at(0.1), trigger="poll")
+    assert len(_matches(long_words)["words"]) <= app_module.LANE_WORDS_MAX
+    assert "\n" not in _lane_line(dataclasses.replace(full, words="a\nb"), requested_at=click,
+                                  seen_at=at(0.1), trigger="poll")
+
+
+def test_the_lane_wrote_no_line_for_a_pass(rig, lines):
+    """One timing line per lot per pass, at INFO, built from the engine's result."""
+    r = rig()
+    r.click(OCC)
+    r.app._run_sell_lane("poll")
+    mine = [m for m in lines if m.startswith("manual close lane:")]
+    assert len(mine) == 1, lines
+    _matches(mine[0])
+
+
+# ===================================================== not a second path to trading (AST)
+def test_the_fast_lane_built_a_second_order_path():
+    """The app's half of the lane has no order code: no ``submit`` call, no ``OrderIntent``, no broker
+    import or attribute. The one order call is ``Engine._run_exits``'s ``broker.submit``."""
+    names = ("_run_sell_lane", "_poll_sell_lane", "_sell_lane_checkpoint", "_gap_wait",
+             "_lane_candidates", "_manual_close_refresh", "_publish_manual_close_state",
+             "_wire_manual_close_lane", "_fast_lane_wired", "_lane_poll_on")
+    for name in names:
+        tree = ast.parse(textwrap.dedent(inspect.getsource(getattr(Application, name))))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute):
+                assert node.attr not in ("submit", "broker", "place_order"), (name, node.attr)
+            if isinstance(node, ast.Name):
+                assert node.id not in ("OrderIntent", "broker"), (name, node.id)
+            assert not isinstance(node, (ast.Import, ast.ImportFrom)), (name, "an import")
+
+
+def test_the_lane_set_the_wake_event_in_its_source():
+    """``_wake`` is waited on by the lane's methods and never set or cleared by them."""
+    for name in ("_run_sell_lane", "_poll_sell_lane", "_sell_lane_checkpoint", "_gap_wait"):
+        src = inspect.getsource(getattr(Application, name))
+        assert "_wake.set" not in src and "_wake.clear" not in src, name
+
+
+def test_a_stray_wait_bypassed_the_poll():
+    """The three idle-wait sites call ``_gap_wait`` and nothing else waits on the event in the gap:
+    a stray ``self._wake.wait`` would bypass the poll."""
+    for name in ("_watch_until", "_watch_period", "run"):
+        src = inspect.getsource(getattr(Application, name))
+        assert "self._wake.wait" not in src and "self._gap_wait(" in src, name
+    tree = ast.parse(textwrap.dedent(inspect.getsource(Application._gap_wait)))
+    waits = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+             and ast.unparse(n.func) == "self._wake.wait"]
+    assert len(waits) == 3                                # the plain wait, the fallback, the slice

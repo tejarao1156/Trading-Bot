@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import dataclasses
 import datetime as dt
 import json
 import logging
@@ -106,6 +107,7 @@ from tbot.compute.timeto import market_date
 from tbot.config import (
     DEFAULTS,
     DRIVE_TRIGGER_ROLLBACK,
+    PROD,
     load_config,
     paper_loss_halts_off,
 )
@@ -1375,6 +1377,73 @@ class _CycleTimer:
         return " ".join(parts)
 
 
+# --------------------------------------------------------------------------------------------
+# N16 slice 1 (19 Nov 2026, docs/audit/research/instant-sell-2026-11-19.md): the Sell lane's loop
+# part. **Module constants, not locked to paper in code**: the switch that decides whether any of
+# this runs is ``manual_close_fast_lane`` (paper default on, pinned off on a prod profile,
+# ``MANUAL_CLOSE_FAST_LANE_PINNED``; G-exit's config hunk), and ``_fast_lane_wired`` re-checks it.
+LANE_POLL_S = 1.0
+"""The idle wait is cut into slices this long, and the manual-close request table is read after each
+(only while a lot is held, the exchange is in session and the fast lane is wired). The Sell never
+sets ``Application._wake``: that would run cycles back to back (a bare wake of the idle wait)."""
+
+LANE_MIN_GAP_S = 5.0
+"""At least this long between two passes of the Sell lane (a flood of clicks cannot spin the venue
+path), and the cycle's own exit stage counts as one."""
+
+LANE_MAX_READ_ATTEMPTS = 2
+"""Passes one request gets in a cycle before the lane leaves it to the cycle (which sells it as it
+always did, now also through the in-cycle read). The count is cleared at each cycle start."""
+
+LANE_WARN_EVERY_S = 60.0
+"""A poll that fails is logged at most this often (it runs once a second)."""
+
+LANE_WORDS_MAX = 200
+"""The longest ``words`` the lane's log line carries."""
+
+
+def _lane_line(result: Any, *, requested_at: dt.datetime | None, seen_at: dt.datetime | None,
+               trigger: str) -> str:
+    """The one timing line of a Sell-lane pass for ONE lot, built from the engine's ``ExitResult``
+    (N16, instant-sell brief section 3.8), so Friday's click-to-order time can be measured from the
+    log. Every offset is from the request's ``requested_at`` (the click).
+
+    ``manual close lane: <occ> click HH:MM:SS.mmm, seen +0.4s, reconcile +3.1s (ran) | reconcile
+    skipped, read +3.7s (1 request, ok) | read none (0 requests, skipped: <why>), order +5.6s |
+    order none, outcome closed|sent|failed: <words>, trigger poll|checkpoint|after-cycle``
+
+    A step that did not happen says so (unknown is not zero): it never prints ``+0.0s``. Pinned by
+    ``tests/test_sell_lane_loop.py`` against the pattern the data monitor reads. Never raises.
+    """
+    try:
+        def offset(at: dt.datetime | None) -> str | None:
+            if at is None or requested_at is None:
+                return None
+            return f"{(at - requested_at).total_seconds():+.1f}s"
+
+        occ = str(getattr(result, "occ_symbol", "?"))
+        click = ("unknown" if requested_at is None else
+                 f"{requested_at.astimezone(ET):%H:%M:%S}.{requested_at.microsecond // 1000:03d}")
+        seen = offset(seen_at)
+        reconcile_at = offset(getattr(result, "reconcile_at", None))
+        if getattr(result, "reconcile_ran", False) and reconcile_at is not None:
+            reconcile = f"reconcile {reconcile_at} (ran)"
+        else:
+            reconcile = "reconcile skipped"
+        requests = int(getattr(result, "read_requests", 0) or 0)
+        note = " ".join(str(getattr(result, "read_note", "") or "none").split())
+        read_at = offset(getattr(result, "read_at", None))
+        read = (f"read {read_at if read_at is not None else 'none'} "
+                f"({requests} request{'' if requests == 1 else 's'}, {note})")
+        order_at = offset(getattr(result, "order_at", None))
+        words = " ".join(str(getattr(result, "words", "") or "").split())[:LANE_WORDS_MAX]
+        return (f"manual close lane: {occ} click {click}, seen {seen if seen is not None else 'unknown'}, "
+                f"{reconcile}, {read}, order {order_at if order_at is not None else 'none'}, "
+                f"outcome {getattr(result, 'outcome', '?')}: {words}, trigger {trigger}")
+    except Exception:
+        return f"manual close lane: the timing line could not be built, trigger {trigger}"
+
+
 _PAGE_READ = threading.local()
 """``quiet`` is set on a thread only while that thread is inside :func:`_quiet_page_read`."""
 
@@ -1823,6 +1892,23 @@ class Application:
     last_cycle_steps: list = field(default_factory=list, repr=False)
     """``(name, wall_s, cpu_s, parent)`` for every timed step of the last finished cycle (N2). Read
     by tests and kept for a later page field; the log line is the reader tonight."""
+    _lane_loop_ok: bool = False
+    """True only inside :meth:`run` of an INDEFINITE run (``max_cycles`` is ``None``): the Sell lane
+    (N16) is for the service. A finite run (``--once``, ``--cycles N``, a test calling ``run_once``)
+    asked for a count and reads what came back, so it never polls or runs a pass."""
+    _lane_clock: HostClock | None = field(default=None, repr=False)
+    """The host clock the lane reads (wall and monotonic together), or ``None`` for the held
+    watch's own clock and then the real one. A test steers time through this."""
+    _lane_memory: dict = field(default_factory=dict, repr=False)
+    """Request id -> ``[passes, not_before]`` (monotonic seconds): the lane's per-request limits.
+    Cleared at each cycle start. In memory only: a restart forgets it, and the first pass after a
+    restart is the cycle's (the engine refuses a pass until it has reconciled)."""
+    _lane_last_pass_mono: float | None = field(default=None, repr=False)
+    """Monotonic instant of the last pass (or of a cycle that handled a request): ``LANE_MIN_GAP_S``
+    is counted from it."""
+    _lane_warned_mono: float | None = field(default=None, repr=False)
+    """Monotonic instant of the last warning from the poll, so a failing poll (once a second) is
+    said once a minute, not 60 times (the 56,669-warnings pattern)."""
 
     # ------------------------------------------------------------ persistence
     def save_checkpoint(self) -> None:
@@ -1986,6 +2072,11 @@ class Application:
         # N2/N3a: the step timer, and the tail's own start for the budget. Never raises; `None`
         # means the budget is off for this cycle.
         tail_started = self._begin_cycle_timer()
+        # N16: the Sell lane's per-request pass counts are per cycle (a request gets its passes
+        # again each minute); in memory only.
+        lane_memory = getattr(self, "_lane_memory", None)
+        if lane_memory:
+            lane_memory.clear()
         # Both clocks, started the instant the cycle's clock is made (OPS-D1).
         # `time.monotonic()` above does not advance while the host sleeps, so
         # it cannot tell a cycle that ran for four seconds from one that slept
@@ -2165,6 +2256,18 @@ class Application:
                 self._record_post_exit_trace(at, closed_now)
         except Exception:
             log.exception("post-exit trace failed; cycle unaffected")
+
+        # N16 (T2): the Sell lane's checkpoint, right after the tick and the two calls above (so the
+        # request table and the book already say what this cycle did). A click that landed after the
+        # pre-tick pickup and after the engine's re-read is sold now, not a minute later. A no-op with
+        # the lane off. Never inside the tick: the tick has returned. The set the exit stage saw is
+        # excluded, so one cycle does not offer the same lot twice in a second.
+        try:
+            with self._step("sell_lane"):
+                self._sell_lane_checkpoint(
+                    frozenset(getattr(self.engine, "manual_close_requested", None) or ()))
+        except Exception:
+            log.exception("sell lane checkpoint failed; cycle unaffected")
 
         # Market-structure history. Without this there is nothing to ever ask
         # whether gamma or flow predicted anything, because there is no record.
@@ -2405,6 +2508,9 @@ class Application:
                 # renders one consistent cycle's answers instead of a dict the
                 # trading thread may be rewriting mid-request.
                 self.dashboard.exit_looks = dict(self.engine.last_exit_look)
+                # N16: what the page reads about a Sell (the engine's attempts, as plain dicts, and
+                # whether the fast lane is on), beside the exit looks. Never raises.
+                self._publish_manual_close_state()
                 # How far the stock is expected to move, from the intraday
                 # series already in hand -- rescaled from its own interval,
                 # which was verified at 0.1% error against sqrt(time) over 501
@@ -2793,6 +2899,10 @@ class Application:
 
         interval = float(self.config["cycle_seconds"])
         self._start_wake_watcher(max_cycles)
+        # N16: the Sell lane is for the service (an indefinite run). A finite run asked for a count
+        # and reads what came back, so it never polls the request table or runs a pass.
+        self._lane_loop_ok = max_cycles is None
+        self._wire_manual_close_lane()
         # Kept only for a FINITE run, whose caller asked for a count and reads
         # what came back. An indefinite run is the service: `_supervised`
         # discards the list, and appending every CycleResult -- decisions,
@@ -2830,6 +2940,9 @@ class Application:
                 self._cycle_timer = None
             if self._stop or self._restart_loop:
                 break
+            # N16 (T2b): a Sell click that landed during the cycle's tail is sold right now, before
+            # the idle gap's own 1 s poll. One look at the request table; a no-op with the lane off.
+            self._poll_sell_lane("after-cycle")
             if self._watch_wanted(max_cycles):
                 # HELD-WATCH-A: the idle gap, spent reading the held contracts. It returns only
                 # at the deadline, on a stop or a restart request, and after waiting out whatever
@@ -2837,8 +2950,10 @@ class Application:
                 self._watch_until(started + interval)
                 continue
             # Interruptible: a stop asked for between cycles ends the wait now,
-            # rather than a full cadence later. See `_wake`.
-            self._wake.wait(max(0.0, interval - (time.monotonic() - started)))
+            # rather than a full cadence later. See `_wake`. `_gap_wait` is exactly this one
+            # `_wake.wait(remainder)` unless the Sell lane is on (N16), when it is the same wait in
+            # 1 s slices that also look for a Sell request (it never wakes the loop).
+            self._gap_wait(max(0.0, interval - (time.monotonic() - started)))
         if self._restart_loop:
             # Spent here, by the loop it was aimed at, so the supervisor's next
             # call to `run` proceeds. A shutdown is never cleared this way: a
@@ -2848,6 +2963,272 @@ class Application:
                 self._wake.clear()
             log.warning("loop restart requested; handing back to the supervisor")
         return results
+
+    # ------------------------------------------------------ the Sell lane (N16, slice 1)
+    # The loop's part of "the Sell button acts at once" (docs/audit/research/instant-sell-2026-11-19.md
+    # sections 2.5, 3.2, 3.7, 3.8). The route only writes its request row, as before. While a lot is
+    # held and the exchange is in session, the idle wait is cut into 1 s slices and the request table
+    # is read after each; a pending request for a held lot runs an exit-only pass
+    # (``Engine.run_requested_exits``: reconcile, ONE forced held-contract read, then the same exit
+    # stage for those lots), on this thread, between cycles, never inside a tick. The Sell NEVER sets
+    # ``_wake`` (that would run cycles back to back), and a pass is not a cycle: it calls no
+    # ``begin_cycle``, no cadence look and no proposer, so the next cycle keeps its deadline (and may
+    # start late by the length of the pass). Nothing in this section places an order: the order code
+    # is ``Engine._run_exits``'s one ``broker.submit``.
+    def _gap_clock(self) -> tuple[dt.datetime, float]:
+        """The host clock pair (aware wall, monotonic seconds) the lane and the gap wait read: the
+        test-steered clock, else the held watch's own, else the real one. Never raises past a bad
+        clock: a caller wraps it."""
+        clock = getattr(self, "_lane_clock", None)
+        if clock is None:
+            hw = getattr(self, "held_watch", None)
+            clock = hw.host_clock if hw is not None else real_host_clock
+        return clock()
+
+    def _fast_lane_wired(self) -> bool:
+        """Is the Sell fast lane on AND wired in this process? The static half of the question
+        (:meth:`_lane_poll_on` adds the moment: a lot held, the exchange open, an indefinite run).
+
+        True only when: this is not a reporting process and has a ledger connection;
+        ``manual_close_fast_lane`` and ``manual_close_enabled`` are both exactly ``True``; the profile
+        is not prod; the engine has the exit-only pass, a held-contract reader and the read mode
+        ``act`` (in ``shadow`` the pass is off: a price from a read that decides nothing is a
+        contradiction). Cheap, never raises, and reads ``config`` BEFORE it touches the engine, so a
+        host with the switch off asks the engine nothing."""
+        try:
+            if getattr(self, "read_only", False) or getattr(self, "conn", None) is None:
+                return False
+            config = getattr(self, "config", None) or {}
+            if config.get("manual_close_fast_lane") is not True:
+                return False
+            if config.get("manual_close_enabled") is not True or config.get("profile") == PROD:
+                return False
+            engine = self.engine
+            if not callable(getattr(engine, "run_requested_exits", None)):
+                return False
+            if getattr(engine, "held_reads", None) is None:
+                return False
+            return engine._held_read_mode() == "act"
+        except Exception:
+            return False
+
+    def _lane_poll_on(self) -> bool:
+        """Should the idle wait poll the request table right now? :meth:`_fast_lane_wired`, an
+        indefinite run (:attr:`_lane_loop_ok`), the exchange in session and at least one long lot
+        held at this venue. Never raises."""
+        try:
+            if not getattr(self, "_lane_loop_ok", False) or not self._fast_lane_wired():
+                return False
+            if _watch_exchange_note(self._gap_clock()[0]) is not None:
+                return False
+            return bool(self._watch_symbols())
+        except Exception:
+            return False
+
+    def _gap_wait(self, timeout: float) -> bool:
+        """The loop's idle wait: ``True`` for a real wake (a stop, a restart, a host wake), ``False``
+        at the timeout. With the lane off it is exactly ``self._wake.wait(timeout)``: one call, the
+        same argument (``tests/test_held_watch_loop.py`` counts them). With the lane on the wait is
+        cut into :data:`LANE_POLL_S` slices and the request table is read after each; the deadline is
+        the ORIGINAL one (a pass that took 5 s leaves 5 s less to wait), so the next cycle does not
+        move. A Sell request is never a wake: it runs the lane and the wait goes on."""
+        if not self._lane_poll_on():
+            return self._wake.wait(timeout)
+        deadline = self._gap_clock()[1] + float(timeout)
+        while True:
+            remaining = deadline - self._gap_clock()[1]
+            if remaining <= 0.0:
+                return False
+            if not self._lane_poll_on():
+                return self._wake.wait(remaining)
+            if self._wake.wait(min(LANE_POLL_S, remaining)):
+                return True
+            self._poll_sell_lane("poll")
+
+    def _lane_warn(self, message: str) -> None:
+        """A lane fault, logged at most once a :data:`LANE_WARN_EVERY_S` (the poll runs 1/s)."""
+        try:
+            mono = self._gap_clock()[1]
+        except Exception:
+            mono = None
+        last = getattr(self, "_lane_warned_mono", None)
+        if mono is not None and last is not None and 0.0 <= mono - last < LANE_WARN_EVERY_S:
+            log.debug("%s (repeated)", message, exc_info=True)
+            return
+        self._lane_warned_mono = mono
+        log.exception("%s", message)
+
+    def _lane_candidates(self, pending: Mapping[str, Any], mono: float,
+                         exclude: frozenset = frozenset()) -> list[str]:
+        """The pending requests the lane may sell now: a held long lot at this venue, not excluded,
+        not given up (:data:`LANE_MAX_READ_ATTEMPTS` passes this cycle) and not inside its own
+        :data:`LANE_MIN_GAP_S`. Sorted, so a pass is deterministic."""
+        held = set(self._watch_symbols())
+        memory = getattr(self, "_lane_memory", None) or {}
+        out: list[str] = []
+        for occ in sorted(pending):
+            if occ not in held or occ in exclude:
+                continue
+            passes, not_before = memory.get(pending[occ].id, (0, 0.0))
+            if passes >= LANE_MAX_READ_ATTEMPTS or mono < not_before:
+                continue
+            out.append(occ)
+        return out
+
+    def _poll_sell_lane(self, trigger: str, *, exclude: frozenset = frozenset()) -> bool:
+        """One look at the request table; a pass (:meth:`_run_sell_lane`) when a request for a held
+        lot is pending and the lane's limits allow one. ``True`` if a pass ran. Cheap when nothing
+        is pending (two indexed reads under the ledger lock). Never raises.
+
+        ``trigger`` is ``poll`` (the idle wait's slice), ``checkpoint`` (right after the tick) or
+        ``after-cycle`` (right after the cycle's tail); it is in the timing line."""
+        try:
+            if self._stop or self._restart_loop or not self._lane_poll_on():
+                return False
+            mono = self._gap_clock()[1]
+            last = getattr(self, "_lane_last_pass_mono", None)
+            if last is not None and 0.0 <= mono - last < LANE_MIN_GAP_S:
+                return False
+            pending = manual_close_pending_by_symbol(self.conn, strict=True)
+            if not pending or not self._lane_candidates(pending, mono, exclude):
+                return False
+            return bool(self._run_sell_lane(trigger, exclude=exclude))
+        except Exception:
+            self._lane_warn("sell lane: the poll raised; the next cycle sells the request as before")
+            return False
+
+    def _run_sell_lane(self, trigger: str, *, exclude: frozenset = frozenset()) -> list:
+        """Sell the pending requests for held lots, now, without a cycle: the wrapper of
+        ``Engine.run_requested_exits`` (instant-sell brief section 3.7). Never raises. Returns the
+        engine's ``ExitResult`` list (``[]`` when there was nothing to do or the pass was refused).
+
+        In this order: pick up the pending rows (the engine sells a symbol only if it is in
+        ``manual_close_requested``); the book before; the pass; the book after; resolve the
+        requests whose lot left the book (``applied`` with the real fill price); seed the post-exit
+        trace (WITHOUT a sample: the book is the cycle's old snapshot; without this call a lane close
+        starts no trace, because the next cycle's diff is empty); pick up again (the engine's set now
+        holds only what is still pending); publish the engine's exit looks and Sell attempts; one
+        timing line per lot. The pass counts against each request's :data:`LANE_MAX_READ_ATTEMPTS`
+        BEFORE it is made, so a pass that raises still counts. This function has no order code (a
+        test fails the build if it names a submit, an order intent or a broker)."""
+        results: list = []
+        try:
+            if getattr(self, "read_only", False) or getattr(self, "conn", None) is None:
+                return results
+            wall, mono = self._gap_clock()
+            pending = manual_close_pending_by_symbol(self.conn, strict=True)
+            symbols = self._lane_candidates(pending, mono, exclude)
+            if not symbols:
+                return results
+            self._apply_manual_close_requests(wall, quiet=True)
+            held_before = {p.occ_symbol for p in self.engine.portfolio.open_positions}
+            memory = self._lane_memory
+            for occ in symbols:
+                entry = memory.setdefault(pending[occ].id, [0, 0.0])
+                entry[0] += 1
+                entry[1] = mono + LANE_MIN_GAP_S
+            self._lane_last_pass_mono = mono
+            try:
+                results = list(self.engine.run_requested_exits(wall, symbols))
+            except Exception:
+                log.exception("sell lane: the engine's exit-only pass raised; the next cycle sells "
+                              "the request as before")
+            after = self._gap_clock()[0]
+            closed_now = held_before - {p.occ_symbol for p in self.engine.portfolio.open_positions}
+            try:
+                self._resolve_manual_close_requests(after, closed_now)
+            except Exception:
+                log.exception("sell lane: manual-close resolution failed; the cycle resolves it")
+            try:
+                self._record_post_exit_trace(wall, closed_now, sample=False)
+            except Exception:
+                log.exception("sell lane: the post-exit trace could not be seeded")
+            self._apply_manual_close_requests(after, quiet=True)
+            self._publish_manual_close_state(exit_looks=True)
+            by_symbol = {getattr(r, "occ_symbol", None): r for r in results}
+            for occ in symbols:
+                request = pending[occ]
+                result = by_symbol.get(occ)
+                if result is None:
+                    log.info("manual close lane: %s ran no pass (the engine returned no result), "
+                             "trigger %s", occ, trigger)
+                    continue
+                log.info("%s", _lane_line(result, requested_at=request.instant, seen_at=wall,
+                                          trigger=trigger))
+            return results
+        except Exception:
+            self._lane_warn("sell lane: the pass wrapper raised; the next cycle sells the request "
+                            "as before")
+            return results
+
+    def _sell_lane_checkpoint(self, handed: frozenset) -> None:
+        """The checkpoint right after the tick (trigger ``checkpoint``): a click that landed after
+        the cycle's own pickup (and after the engine's re-read at the top of its exit stage) is sold
+        now and not a minute later. ``handed`` is the set the cycle's exit stage saw: a request it
+        already attempted is left to the poll (after :data:`LANE_MIN_GAP_S`), so one cycle does not
+        offer the same lot twice in the same second. Never raises."""
+        try:
+            if not self._lane_poll_on():
+                return
+            if handed:
+                self._lane_last_pass_mono = self._gap_clock()[1]
+            self._poll_sell_lane("checkpoint", exclude=frozenset(handed))
+        except Exception:
+            self._lane_warn("sell lane: the checkpoint raised; the next cycle sells the request "
+                            "as before")
+
+    def _manual_close_refresh(self) -> None:
+        """The engine's ``manual_close_refresh`` hook (T0): called at the top of ``_run_exits`` so
+        this cycle's exit stage sees a click that landed after the pre-tick pickup. The same pickup,
+        quiet unless the set changed. Never raises."""
+        try:
+            self._apply_manual_close_requests(dt.datetime.now(dt.UTC), quiet=True)
+        except Exception:
+            log.debug("manual-close refresh failed", exc_info=True)
+
+    def _publish_manual_close_state(self, *, exit_looks: bool = False) -> None:
+        """Copy what the page reads about a Sell to the dashboard state: the engine's per-lot Sell
+        attempts as plain dicts (``{occ: {**asdict(attempt), "at": iso}}``; the page's route never
+        imports the engine) and whether the fast lane is on and wired. ``exit_looks=True`` (a lane
+        pass) also republishes the engine's exit looks, copied. Never raises."""
+        dash = getattr(self, "dashboard", None)
+        if dash is None:
+            return
+        try:
+            engine = self.engine
+            if exit_looks:
+                dash.exit_looks = dict(engine.last_exit_look)
+            attempts = getattr(engine, "manual_close_attempts", None)
+            if attempts is not None:
+                out: dict[str, dict] = {}
+                for occ, attempt in dict(attempts).items():
+                    row = dataclasses.asdict(attempt) if dataclasses.is_dataclass(attempt) \
+                        else dict(attempt)
+                    at = row.get("at")
+                    row["at"] = at.isoformat() if hasattr(at, "isoformat") else at
+                    out[occ] = row
+                dash.manual_close_attempts = out
+            dash.manual_close_fast_lane = self._fast_lane_wired()
+        except Exception:
+            log.exception("the Sell state could not be published to the page")
+
+    def _wire_manual_close_lane(self) -> None:
+        """Hand the engine its T0 hook and tell the page whether the fast lane is on, once at boot
+        (``build``) and again when :meth:`run` starts. ``DashboardState.manual_close_fast_lane`` is
+        true only when the switch is on AND the lane is wired (the Sell route's ``fast_lane``).
+        With the lane not wired the engine's hook is cleared. Never raises."""
+        try:
+            wired = self._fast_lane_wired()
+            engine = self.engine
+            if wired:
+                engine.manual_close_refresh = self._manual_close_refresh
+            elif getattr(engine, "manual_close_refresh", None) is not None:
+                engine.manual_close_refresh = None
+            dash = getattr(self, "dashboard", None)
+            if dash is not None:
+                dash.manual_close_fast_lane = wired
+        except Exception:
+            log.debug("the Sell lane could not be wired", exc_info=True)
 
     # ------------------------------------------------------ the held-position watch
     # HELD-WATCH-A (docs/held-watch.md). The ONE gap in the loop is the wait after a cycle; while
@@ -2967,7 +3348,7 @@ class Application:
             self._watch_log_period()
         remaining = deadline - hw.host_clock()[1]
         if remaining > 0.0 and not (self._stop or self._restart_loop):
-            self._wake.wait(remaining)
+            self._gap_wait(remaining)
 
     def _watch_period(self, deadline: float) -> None:
         hw = self.held_watch
@@ -2980,7 +3361,7 @@ class Application:
                 return                      # the last seconds are the plain wait's
             if self._watch_gate() is not None:
                 return
-            if self._wake.wait(min(hw.seconds, remaining - hw.stop_before_cycle_s)):
+            if self._gap_wait(min(hw.seconds, remaining - hw.stop_before_cycle_s)):
                 return                      # a stop or a restart: `run` reads the flag
             wall, mono = hw.host_clock()
             hidden = hidden_seconds(last_wall, last_mono, wall, mono)
@@ -3815,8 +4196,12 @@ class Application:
                         "entries are sized on it from this cycle")
 
     # ---------------------------------------------------------- manual close
-    def _apply_manual_close_requests(self, at: dt.datetime) -> None:
+    def _apply_manual_close_requests(self, at: dt.datetime, *, quiet: bool = False) -> None:
         """Pick up pending manual-close requests, BEFORE the tick. Never raises.
+
+        ``quiet=True`` (N16: the engine's T0 re-read and the Sell lane's two pickups) logs the
+        "handed to the exit stage" line only when the set CHANGED, so a lot waiting for its sale is
+        not announced every second.
 
         OPERATOR-MANUAL-CLOSE. ``python -m tbot.ops.manual_close`` writes a row from another
         process; the running bot picks it up here, once, on its next cycle -- the same shape
@@ -3852,8 +4237,9 @@ class Application:
                         "applied, and the next cycle tries again",
                         f"{type(exc).__name__}: {exc}")
             return
+        previous = getattr(self.engine, "manual_close_requested", None)
         self.engine.manual_close_requested = frozenset(pending)
-        if pending:
+        if pending and not (quiet and previous == frozenset(pending)):
             log.warning("manual close: %d pending request(s) handed to the exit stage this "
                         "cycle: %s", len(pending), ", ".join(sorted(pending)))
 
@@ -3900,8 +4286,14 @@ class Application:
                     "with no matching fill found -- the price is unknown, not zero")
 
     # -------------------------------------------------------- post-exit trace
-    def _record_post_exit_trace(self, at: dt.datetime, closed_now: set[str]) -> None:
+    def _record_post_exit_trace(self, at: dt.datetime, closed_now: set[str], *,
+                                sample: bool = True) -> None:
         """Keep sampling a closed position's book for a BOUNDED window after it left it.
+
+        ``sample=False`` (N16: the Sell lane's close) only SEEDS the window for ``closed_now`` and
+        takes no sample: the lane runs between cycles, when ``Engine.last_snapshot`` is the last
+        cycle's old book, and the next cycle's own call samples it. Without the seed a lane close
+        starts no trace at all (the next cycle's ``closed_now`` is empty).
 
         OPERATOR-MANUAL-CLOSE part B. Applies to every closed position, not only a manual
         close: the question "was selling there a good call, in hindsight" is the same one
@@ -3934,7 +4326,7 @@ class Application:
                 "closed_at": at, "exit_price": exit_price, "exit_reason": reason,
                 "cutoff": cutoff,
             }
-        if not self._post_exit_tracked:
+        if not sample or not self._post_exit_tracked:
             return
         snapshot = self.engine.last_snapshot
         by_symbol = ({q.occ_symbol: q for q in snapshot.quotes}
@@ -8223,6 +8615,80 @@ def _report_manual_close(config: dict, built_in: dict, rows: dict, env) -> str:
         log.exception("could not report manual close; trading is unaffected")
 
 
+MANUAL_CLOSE_FAST_LANE_KEYS: tuple[str, ...] = ("manual_close_fast_lane",)
+"""The Sell fast lane's one key (N16, 19 Nov 2026), in the shape the boot line shows it."""
+
+
+def _report_manual_close_fast_lane(config: dict, built_in: dict, rows: dict, env, *,
+                                   reader_present: bool, read_only: bool,
+                                   lane_in_engine: bool = True) -> str:
+    """Say, at every boot, whether a Sell click acts at once (the fast lane) and where that answer
+    came from; and, when it does NOT, why and that a Sell then waits for the next cycle. A second
+    line, beside :func:`_report_manual_close` (which is unchanged: it names the switch that allows a
+    manual close at all). Returns the line (for a test); never raises.
+
+    ON means: the loop polls the request table every second while a lot is held and the exchange is
+    in session, and a pending request runs an exit-only pass priced off ONE fresh held-contract read
+    (no chain, no news, not a cycle). It needs the held read to be wired and in ``act`` mode: with the
+    read off, or in ``shadow``, the lane is off and the line says so.
+    """
+    try:
+        sources = value_sources(MANUAL_CLOSE_FAST_LANE_KEYS, built_in, rows, env=env)
+        for key in MANUAL_CLOSE_FAST_LANE_KEYS:
+            asked = built_in.get(key)
+            if str(sources[key]).startswith("settings row"):
+                asked = rows[key]
+            elif sources[key] == "environment":
+                raw = (env or {}).get(f"TBOT_{key.upper()}")
+                asked = str(raw).strip().lower() in ("1", "true", "yes", "on")
+            if key in config and asked is not None and config[key] != asked:
+                sources[key] = (f"{sources[key]}, asked {asked!r}, held to {config[key]!r} by the "
+                                f"{config.get('profile', '?')} profile")
+        values = "; ".join(f"{k}={config.get(k)!r} [{sources[k]}]"
+                           for k in MANUAL_CLOSE_FAST_LANE_KEYS)
+        why: str | None
+        if read_only:
+            why = "this is a reporting process, which must not read a venue the service is limited on"
+        elif config.get("profile") == PROD:
+            why = "this is a prod profile, which keeps it off"
+        elif config.get("manual_close_fast_lane") is not True:
+            why = "manual_close_fast_lane is not true"
+        elif config.get("manual_close_enabled") is not True:
+            why = "manual_close_enabled is false, so no manual close is allowed at all"
+        elif not lane_in_engine:
+            why = "the engine has no exit-only pass in this build"
+        elif not reader_present:
+            why = (f"the held-contract read is not running (held_read_mode is "
+                   f"{config.get('held_read_mode')!r}); the lane prices its sale off that read")
+        elif config.get("held_read_mode") != "act":
+            why = (f"held_read_mode is {config.get('held_read_mode')!r}, not act: a price from a read "
+                   f"that decides nothing cannot sell")
+        else:
+            why = None
+        if why is None:
+            line = ("manual_close fast lane ON. A Sell click is seen within about one second while a "
+                    "lot is held and the exchange is in session (the loop reads the request table "
+                    f"every {LANE_POLL_S:.0f}s inside its idle wait; the Sell never wakes the loop), "
+                    "and sold by an exit-only pass priced off ONE fresh held-contract read: no chain "
+                    "read, no news, not a cycle, the same exit decision and the same order path as "
+                    f"every other exit. At most {LANE_MAX_READ_ATTEMPTS} passes a minute for one "
+                    f"click, at least {LANE_MIN_GAP_S:.0f}s apart; with no fresh read nothing is "
+                    "sent from the pass and the next cycle sells it as before. Paper only: a prod "
+                    f"profile keeps it off. Values and sources: {values}. NOT a promise of a time: "
+                    "the estimate is 5 to 7 s, measured on Friday. Rollback: set "
+                    "manual_close_fast_lane to false, then restart")
+        else:
+            line = (f"manual_close fast lane OFF ({why}). A Sell click waits for the next cycle (up "
+                    f"to a minute) and is sold by that cycle's exit stage, as before. Values and "
+                    f"sources: {values}. To start it, set manual_close_fast_lane to true and "
+                    f"restart")
+        log.info("%s", line)
+        return line
+    except Exception:
+        log.exception("could not report the Sell fast lane; trading is unaffected")
+        return ""
+
+
 SHADOW_AUTO_PROMOTION_BOOT_KEYS: tuple[str, ...] = ("shadow_auto_promotion_enabled",)
 """The one key this feature is made of (SHADOW-AUTO-PROMOTE, CLAUDE.md section 5). Found
 missing a boot line during the Opus end-to-end integration audit, 10 Nov 2026 -- the same
@@ -10158,7 +10624,8 @@ def _report_held_read(config: dict, built_in: dict, rows: dict, env,
                     f"of a two-sided quote the venue stamped (the stamp no more than {MAX_STAMP_AHEAD_S:.0f}s ahead of "
                     f"this machine's clock and no more than {bound:.0f}s old at the decision), "
                     f"through the same exit decision and the same order path as every other "
-                    f"exit. No other strategy's lot is read. Values and where they came from: "
+                    f"exit. No other strategy's lot is read, except a lot with a pending Sell request "
+                    f"while manual_close_fast_lane is on (N16). Values and where they came from: "
                     f"{values}. Paper only. NOT a measured edge. Rollback: set held_read_mode to "
                     f"off, then restart.")
         else:
@@ -12136,6 +12603,10 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                                      read_only=read_only)
     _report_held_read(config, _built_in, _settings_rows, _merged_env, held_reader,
                       builder_present=webull_chain_builder is not None, read_only=read_only)
+    # N16: the Sell fast lane's own boot line (ON, or OFF and why), right after the read it depends on.
+    _report_manual_close_fast_lane(config, _built_in, _settings_rows, _merged_env,
+                                   reader_present=held_reader is not None, read_only=read_only,
+                                   lane_in_engine=hasattr(Engine, "run_requested_exits"))
 
     engine = Engine(
         ladder=CapabilityLadder(registry),
@@ -12315,7 +12786,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         config, measured_quotes, webull_chain_builder, bar_stage, read_only=read_only,
         env=_merged_env)
 
-    return Application(
+    app = Application(
         held_watch=held_watch,
         macd_rsi_watcher=macd_rsi_watcher,
         watchdog=Watchdog(timeout_s=watchdog_timeout_s(config)),
@@ -12341,6 +12812,10 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                                  mirror.close, option_book.flush,
                                  *agent_closers,
                                  *spot_closers])
+    # N16: hand the engine its re-read hook and tell the page whether the Sell fast lane is on and
+    # wired, at boot (and again when `run` starts). Never raises.
+    app._wire_manual_close_lane()
+    return app
 
 
 def _lock_dir_for(cfg: dict) -> str:
