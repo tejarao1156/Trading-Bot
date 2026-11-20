@@ -329,28 +329,34 @@ about ten cycles (WB-2 verifier round 4 measured 21 hot + 3 warm in steady
 state on the fixture); at 60 it leaves 39 and the six-batch ceiling still
 binds (39 well above 6, same as the 27 it left at the previous cap of 48)."""
 
-WARM_PRIORITY_BATCHES = 3
+WARM_PRIORITY_BATCHES = 4
 """Of the :data:`WARM_REQUESTS_PER_CYCLE` (6) warm batches a cycle may ask, how many are RESERVED for the
 priority class of the warm tier (item 9b, 18 Nov 2026): the contracts a caller's own window names, today
-``long_term``'s pick window (:class:`SelectionBand` ``priority_*``). The other three go to the rest of the
+``long_term``'s pick window (:class:`SelectionBand` ``priority_*``). The other two go to the rest of the
 warm tier. Both classes are still asked stalest first, an empty class gives its slots to the other, and the
 total never exceeds the warm cap, so the request count of a read does not change.
 
-**Why.** The 22-58 day warm band was read in one rotation, stalest first, and R3's model (942 warm symbols,
-about 95 answered a read) put a warm row up to about 10 minutes old, past R9's 300 s limit half the time, so
-``long_term`` found stale or no contracts. Its own window is about 218 symbols (a model, not a measurement):
-three batches a read is 60 symbols, a sweep of about 3.6 reads, inside 300 s at one read a minute. The rest
-(about 724) then gets 60 a read, a sweep of 12 reads, inside the 15 minute retention
-(:data:`WARM_MAX_AGE_S`); at the measured 10 percent timeouts and 12 percent reads that reach no warm batch
-it is about 15 reads, so some of the rest is lost to retention at times. **What reads the warm rows** (traced
-18 Nov 2026): GEX (``gex.priced_rows``) takes each row's own implied volatility, strike, side, expiry and the
-T-1 open interest and recomputes gamma at the book's spot; the volatility surface (``repricer.build_surface``)
-takes each row's implied volatility and moneyness; neither reads the quote stamp or filters on age, and the
-builder's own at-the-money volatility per expiry is a median over the cached rows within 10 percent of spot.
-So a warm row that is a few minutes older changes GEX only through a slowly moving implied volatility; a
-row the cache dropped (past :data:`WARM_MAX_AGE_S`) is a missing strike, which is the real cost of a slower
-rest sweep. **3/3 first; 4/2 is the fallback** (R3's advice): change this one number. Module-level, not a config dial, and not locked to paper in code (a prod profile pins
-``long_term_enabled`` off, so the priority window is empty there, but nothing here reads the profile)."""
+**4 since the 20 Nov 2026 build (N5), 3 before.** Item 9b shipped 3/3 on 18 Nov and named 4/2 as the
+fallback (R3's advice: change this one number). Measured on 19 Nov (09:31 to 10:49, 70 ``warm priority``
+lines): the median of the per-read 90th percentile of the window's age by the vendor stamp was 487 s (367 s
+before 10:06, 605 s after), against R9's 300 s; the ``fetched p90`` followed it within 10 s, so the cause is the
+rotation and not a vendor stamp that stopped moving; and 42 percent of the reads after 10:06 asked no priority
+symbol at all, because the hot band took the whole 10 s budget before the warm pass. The brief's model
+(``docs/audit/research/chain-read-deadline-and-warm-split-2026-11-19.md`` section 4.3; calibrated at 3/3: 360 s
+against 367 s measured, 645 s against 605 s) puts the window's 90th percentile at about 265 s at 4/2 when
+every read asks the warm tier, and about 480 s when only 58 percent do. **Not claimed: that 4/2 clears 300 s.**
+It is expected to help, not to clear 300 s in the minutes the hot band takes the budget (the binding input is
+the share of reads that reach the warm pass, which no split changes). **The price:** the rest class (about 724
+symbols: wings and GEX strikes) is swept 40 a read instead of 60, so the model holds about 62 to 36 percent of it
+inside the 15 minute retention (:data:`WARM_MAX_AGE_S`) against 77 to 54 percent at 3/3. A row the cache dropped
+is a missing strike, not a stale one. **What reads the warm rows** (traced 18 Nov 2026): GEX
+(``gex.priced_rows``) takes each row's own implied volatility, strike, side, expiry and the T-1 open interest
+and recomputes gamma at the book's spot; the volatility surface (``repricer.build_surface``) takes each row's
+implied volatility and moneyness; neither reads the quote stamp or filters on age, and the builder's own
+at-the-money volatility per expiry is a median over the cached rows within 10 percent of spot. **Rollback:** this
+one number back to 3, then a restart (two pinned tests move with it). Module-level, not a config dial, and not
+locked to paper in code (a prod profile pins ``long_term_enabled`` off, so the priority window is empty there,
+but nothing here reads the profile)."""
 
 WARM_MAX_AGE_S = 900.0
 """A warm row is dropped from the cache once we have held it this long,

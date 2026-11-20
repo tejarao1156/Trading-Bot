@@ -7,9 +7,10 @@ R9 refuses a row older than 300 s. ``long_term`` found stale or no contracts. It
 90 days, ``abs(delta)`` 0.08 to 0.65) is about 218 of those symbols.
 
 THE FIX. The builder is told that window (``SelectionBand.priority_*``; ``app.py`` passes
-``long_term``'s). Of the 6 warm batches a read may ask, 3 are reserved for the priority class
-(:data:`WARM_PRIORITY_BATCHES`, 4/2 is the fallback), both classes stalest first, an empty class gives
-its slots back, and the request count does not change. The hot band is untouched and stays first.
+``long_term``'s). Of the 6 warm batches a read may ask, 4 are reserved for the priority class
+(:data:`WARM_PRIORITY_BATCHES`; it was 3 until the 20 Nov 2026 build, N5: 4/2 is the fallback R3 and
+the operator named), both classes stalest first, an empty class gives its slots back, and the request
+count does not change. The hot band is untouched and stays first.
 The age of the priority rows is logged on a line of its own. The ``webull_chain: hot ... warm a/b ...
 requests in Ns, age Ns`` line keeps its exact format, which the data-quality monitor parses.
 
@@ -48,6 +49,7 @@ HOT_DAYS = (1, 2, 3, 4, 7, 9, 11)          # inside the hot band: days 0 to 21
 WARM_DAYS = (25, 32, 39)                    # warm only: days 22 and over
 STRIKES = range(40, 161)
 # `long_term`'s window as app.py passes it: days 14 to 90, abs(delta) 0.08 to 0.65.
+PRIO_SYMS, REST_SYMS = 80, 40               # 4 and 2 batches of 20 (N5, 20 Nov 2026; it was 60 and 60)
 WINDOW = dict(priority_min_dte=14, priority_max_dte=90, priority_delta_min=0.08,
               priority_delta_max=0.65)
 # The monitor's own pattern (webull_quality_monitor.py:88, READ_OK), copied here so that this file
@@ -180,8 +182,8 @@ def _warm_symbols(rows: list[ListingRow]) -> set[str]:
 # ================================================================== the model is the right size
 def test_the_model_is_the_size_r3_described():
     """A sanity check on the fixture, so that the tests below mean something: a priority class of a
-    few hundred symbols (R3: 218) inside a warm tier of several hundred (R3: 942), more than the 60
-    symbols three batches ask, and a hot band of a few hundred (R3: about 350)."""
+    few hundred symbols (R3: 218) inside a warm tier of several hundred (R3: 942), more than the 80
+    symbols four batches ask, and a hot band of a few hundred (R3: about 350)."""
     rows = _listing()
     universe = select_universe(rows, SPOT, {}, NOW, [], SelectionBand(hot_max_dte=21, warm_max_dte=90))
     warm = {r.occ_symbol for r in universe.warm}
@@ -189,14 +191,14 @@ def test_the_model_is_the_size_r3_described():
     assert 200 <= len(prio) <= 300, len(prio)
     assert 600 <= len(warm) - len(prio) <= 900
     assert 200 <= len(universe.hot) <= 400
-    assert len(prio) > 3 * SYMBOLS_PER_REQUEST * 2
-    assert WARM_PRIORITY_BATCHES == 3 and WARM_REQUESTS_PER_CYCLE == 6
+    assert len(prio) > 4 * SYMBOLS_PER_REQUEST * 2
+    assert WARM_PRIORITY_BATCHES == 4 and WARM_REQUESTS_PER_CYCLE == 6
 
 
 # ================================================================== the order of the warm batches
 def test_the_priority_band_was_not_read_first(tmp_path):
-    """The first read: of the 120 warm symbols asked, the first 60 (three batches) are inside the
-    window and the other 60 are not. Before the fix the warm tier was one list, stalest first, and
+    """The first read: of the 120 warm symbols asked, the first 80 (four batches; three before the
+    20 Nov 2026 build, N5) are inside the window and the other 40 are not. Before the fix the warm tier was one list, stalest first, and
     on a cold start that is symbol order: the near-dated rest came first and the window, which sits
     in the later expiries, came after it."""
     w = _world(tmp_path, "new")
@@ -204,21 +206,22 @@ def test_the_priority_band_was_not_read_first(tmp_path):
     prio = _priority_set(w.rows)
     [(to_ask, cap, asked)] = w.warm_calls()
     assert cap == WARM_REQUESTS_PER_CYCLE and len(to_ask) == 120
-    assert all(s in prio for s in to_ask[:60]), "a symbol outside the window took a reserved slot"
-    assert not any(s in prio for s in to_ask[60:]), "the rest of the warm tier got no slots"
+    assert all(s in prio for s in to_ask[:PRIO_SYMS]), "a symbol outside the window took a reserved slot"
+    assert not any(s in prio for s in to_ask[PRIO_SYMS:]), "the rest of the warm tier got no slots"
     assert asked == to_ask
 
     # The control, the tier as it was: no window, no class. The first 60 are NOT all inside it.
     old = _world(tmp_path, "old", priority=False)
     assert old.read() is not None
     [(old_ask, _cap, _asked)] = old.warm_calls()
-    assert not all(s in prio for s in old_ask[:60]), "the control already read the window first"
+    assert not all(s in prio for s in old_ask[:PRIO_SYMS]), "the control already read the window first"
 
 
 def test_the_hot_band_lost_its_place_to_the_priority_band(tmp_path):
     """The hot band is asked first and is the same list with or without the window, and nothing in
     the window displaces a hot contract: no hot symbol is asked again as a warm one. With a budget
-    that lets only three warm requests go, those three are the first three PRIORITY batches, never
+    that lets only three warm requests go, those three are the first three PRIORITY batches (of the four
+    reserved), never
     a rest batch, and never a hot one cut for them."""
     new, old = _world(tmp_path, "n"), _world(tmp_path, "o", priority=False)
     for w in (new, old):
@@ -265,7 +268,7 @@ def test_an_empty_priority_class_gave_its_slots_back(tmp_path):
     prio = [f"P{i:03d}" for i in range(100)]
     rest = [f"R{i:03d}" for i in range(100)]
     n = SYMBOLS_PER_REQUEST
-    assert b._warm_slice(prio, rest, 6) == prio[:60] + rest[:60]
+    assert b._warm_slice(prio, rest, 6) == prio[:PRIO_SYMS] + rest[:REST_SYMS]
     assert b._warm_slice(prio[:10], rest, 6) == prio[:10] + rest[:110], "a short class kept its slots"
     assert b._warm_slice(prio, rest[:10], 6) == prio[:110] + rest[:10], "a short rest kept its slots"
     assert b._warm_slice([], rest, 6) == rest[:120]
@@ -283,8 +286,8 @@ def test_an_empty_priority_class_gave_its_slots_back(tmp_path):
 
 
 def test_a_priority_quota_starved_the_rest_of_the_warm_band(tmp_path):
-    """The window is bigger than its three batches (so it could take every slot), and the rest still
-    gets its three batches a read, every read, and is swept: each rest symbol is asked within a bounded
+    """The window is bigger than its four batches (so it could take every slot), and the rest still
+    gets its two batches a read, every read, and is swept: each rest symbol is asked within a bounded
     number of reads."""
     w = _world(tmp_path, "starve")
     prio = _priority_set(w.rows)
@@ -294,12 +297,12 @@ def test_a_priority_quota_starved_the_rest_of_the_warm_band(tmp_path):
         assert w.read() is not None
         _to_ask, _cap, asked = w.warm_calls()[-1]
         rest_asked = [s for s in asked if s not in prio]
-        assert len(rest_asked) >= 60, f"the rest got {len(rest_asked)} symbols on read {reads}"
+        assert len(rest_asked) >= REST_SYMS, f"the rest got {len(rest_asked)} symbols on read {reads}"
         rest_seen.update(rest_asked)
         if warm_rest is None:
             warm_rest = {s for s in _warm_symbols(w.rows) if s not in prio}
-    sweep_reads = -(-len(warm_rest) // 60)
-    assert len(rest_seen) >= min(len(warm_rest), 60 * 8) * 0.95, "the rest was asked the same symbols again"
+    sweep_reads = -(-len(warm_rest) // REST_SYMS)
+    assert len(rest_seen) >= min(len(warm_rest), REST_SYMS * 8) * 0.95, "the rest was asked the same symbols again"
     assert sweep_reads >= 9, "the fixture's rest is too small to show the sweep"
 
 
@@ -415,8 +418,8 @@ def test_the_priority_rows_age_was_not_in_the_cycle_stats(tmp_path):
     prio = _priority_set(w.rows)
     warm = _warm_symbols(w.rows)
     assert stats["prio_size"] == len(prio & warm)
-    assert stats["prio_asked"] == 60 and stats["prio_answered"] == 60
-    assert stats["prio_rows"] == 60, "the first read holds the 60 it asked"
+    assert stats["prio_asked"] == PRIO_SYMS and stats["prio_answered"] == PRIO_SYMS
+    assert stats["prio_rows"] == PRIO_SYMS, "the first read holds the 80 it asked"
     # `_listing` answers are stamped 2 s before `read`'s clock (the fake stamps at answer time)
     assert stats["prio_age_p50_s"] == stats["prio_age_p90_s"] == stats["prio_age_max_s"] == 2.0
     assert stats["prio_unstamped"] == 0
@@ -449,7 +452,7 @@ def test_a_priority_row_without_a_usable_stamp_was_aged_at_zero(tmp_path, caplog
     symbols are asked on the first read; the first three get the three bad stamps, the other 57 get
     ages 13 to 69 s, so a zero in the list moves the 50th percentile."""
     w = _world(tmp_path, "unstamped")
-    first = sorted(_priority_set(w.rows) & _warm_symbols(w.rows))[:60]
+    first = sorted(_priority_set(w.rows) & _warm_symbols(w.rows))[:PRIO_SYMS]
     naive = dt.datetime(2026, 9, 24, 14, 0)
     whens = {first[0]: lambda t: None, first[1]: lambda t: naive,
              first[2]: lambda t: t + dt.timedelta(hours=1)}
@@ -459,18 +462,19 @@ def test_a_priority_row_without_a_usable_stamp_was_aged_at_zero(tmp_path, caplog
     with caplog.at_level(logging.INFO, logger="tbot.data.webull_chain"):
         assert w.read() is not None
     stats = w.builder.last_cycle_stats
-    assert stats["prio_asked"] == 60 and stats["prio_rows"] == 60, "an unstamped row left the book"
+    assert stats["prio_asked"] == PRIO_SYMS and stats["prio_rows"] == PRIO_SYMS, \
+        "an unstamped row left the book"
     assert stats["prio_unstamped"] == 3
-    assert (stats["prio_age_p50_s"], stats["prio_age_p90_s"], stats["prio_age_max_s"]) == (41.0, 64.0, 69.0)
+    assert (stats["prio_age_p50_s"], stats["prio_age_p90_s"], stats["prio_age_max_s"]) == (51.0, 82.0, 89.0)
     line = [r.getMessage() for r in caplog.records if r.getMessage().startswith("webull_chain: warm priority")]
-    assert len(line) == 1 and "unstamped 3" in line[0] and "p50 41s p90 64s max 69s" in line[0], line
+    assert len(line) == 1 and "unstamped 3" in line[0] and "p50 51s p90 82s max 89s" in line[0], line
 
     # Nothing usable at all: no percentile is invented. Every row is unstamped, the ages are None.
     none = _world(tmp_path, "nostamp")
-    _restamp(none, {s: (lambda t: None) for s in sorted(_priority_set(none.rows) & _warm_symbols(none.rows))[:60]})
+    _restamp(none, {s: (lambda t: None) for s in sorted(_priority_set(none.rows) & _warm_symbols(none.rows))[:PRIO_SYMS]})
     assert none.read() is not None
     s = none.builder.last_cycle_stats
-    assert s["prio_rows"] == 60 and s["prio_unstamped"] == 60
+    assert s["prio_rows"] == PRIO_SYMS and s["prio_unstamped"] == PRIO_SYMS
     assert s["prio_age_p50_s"] is None and s["prio_age_p90_s"] is None and s["prio_age_max_s"] is None
 
 
@@ -505,7 +509,7 @@ def test_a_stamp_that_stopped_moving_looked_like_a_slow_rotation(tmp_path, caplo
     that stopped moving (the vendor re-serves the same quote time). The priority line also says when
     each row was FETCHED (``fetched p90``, from the builder's own arrival clock). Here every answer
     carries the same stamp 1,000 s before the first read, so the vendor age is 1,060 s at the second
-    read; but 60 rows arrived on the first read (60 s old) and 60 on the second (0 s old), so the
+    read; but 80 rows arrived on the first read (60 s old) and 80 on the second (0 s old), so the
     fetched p90 is 60 s: the rotation is fine and the stamp is the problem."""
     w = _world(tmp_path, "stuck")
     stuck = NOW - dt.timedelta(seconds=1000)
@@ -514,7 +518,7 @@ def test_a_stamp_that_stopped_moving_looked_like_a_slow_rotation(tmp_path, caplo
         for _ in range(2):
             assert w.read() is not None
     stats = w.builder.last_cycle_stats
-    assert stats["prio_rows"] == 120
+    assert stats["prio_rows"] == 2 * PRIO_SYMS
     assert stats["prio_age_p90_s"] == 1060.0 and stats["prio_age_max_s"] == 1060.0
     assert stats["prio_fetched_p90_s"] == 60.0
     line = [r.getMessage() for r in caplog.records if r.getMessage().startswith("webull_chain: warm priority")][-1]
@@ -583,8 +587,9 @@ def _p90(values):
 def test_the_warm_sweep_let_the_long_term_window_go_stale_for_ten_minutes(tmp_path):
     """R3's model, on this fixture: a warm tier of about 1,000, the window about 250 of it, one warm
     batch in ten lost. As the warm tier was (one rotation, stalest first) the window's rows are, at the
-    90th percentile, older than R9's 300 s limit. With the window read first, 3 of 6 batches, the
-    90th percentile is under 300 s. It is a MODEL; the live number is measured on 19 Nov."""
+    90th percentile, older than R9's 300 s limit. With the window read first, 4 of 6 batches (3 of 6
+    until the 20 Nov 2026 build), the 90th percentile is under 300 s. It is a MODEL; the live number is
+    measured, and on 19 Nov at 3/3 it was a median of 487 s."""
     old_ages, size = _run_model(tmp_path, "old", priority=False)
     new_ages, _ = _run_model(tmp_path, "new", priority=True)
     assert 200 <= size <= 300
@@ -593,11 +598,32 @@ def test_the_warm_sweep_let_the_long_term_window_go_stale_for_ten_minutes(tmp_pa
     assert new_ages
 
 
+def test_the_priority_window_was_not_swept_inside_300s(tmp_path):
+    """N5 (20 Nov 2026): 4 priority batches of 6, 3 before. With every read asking the warm tier and
+    one warm batch in ten lost, one read a minute, the 90th percentile of the window's age is under
+    300 s at 4/2 and lower than at 3/3. On THIS fixture it is 242 s at 3/3 and 182 s at 4/2 (the design
+    brief's calibrated model gives about 360 s and 265 s: another fixture, the same direction). It is a
+    model; it does not say the live window clears 300 s when the hot band takes the whole budget in 4
+    reads in 10 (the design's phase 2: about 480 s at 4/2), which is why Friday's ``warm priority`` lines
+    decide and not this test."""
+    three, _ = _run_model(tmp_path, "b3", priority=True, batches=3)
+    four, size = _run_model(tmp_path, "b4", priority=True, batches=4)
+    assert WARM_PRIORITY_BATCHES == 4, "the shipped split is not 4/2"
+    assert 200 <= size <= 300
+    assert _p90(four) <= 300, f"one pass of the window was not swept inside 300 s: {_p90(four)}"
+    assert _p90(four) < _p90(three), (_p90(four), _p90(three))
+    # the shipped default is the 4/2 of the model, not a number this test passed in
+    shipped, _ = _run_model(tmp_path, "b_default", priority=True)
+    assert shipped == four
+
+
 def test_the_rest_of_the_warm_tier_stayed_inside_its_retention(tmp_path):
-    """The price of the quota. The rest of the warm tier gets half the batches it had, so it is swept
-    more slowly; its rows must still be held (the cache keeps a row 900 s from its arrival). In this
-    model the books hold at least 90 percent of the warm tier on average after the warm-up. A fall
-    below it is the signal to try 4/2 the other way round (fewer for the window)."""
+    """The price of the quota. The rest of the warm tier gets a third of the batches (two of six), so
+    it is swept more slowly; its rows must still be mostly held (the cache keeps a row 900 s from its
+    arrival). On this fixture the books hold 98 percent of the warm tier on average after the warm-up at
+    3/3 and 90 percent at 4/2 (the design brief's model on its own fixture: 95 and 87). The bar moves from
+    90 to 85 percent: the price of N5, said here and in CLAUDE.md. A lost strike is a missing row, never a
+    stale one. A fall below 85 percent is the signal to go back to 3/3."""
     w = _world(tmp_path, "ret", lose_every=10)
     warm = _warm_symbols(w.rows)
     held: list[int] = []
@@ -606,7 +632,7 @@ def test_the_rest_of_the_warm_tier_stayed_inside_its_retention(tmp_path):
         assert book is not None
         if i >= 20:
             held.append(sum(1 for q in book.quotes if q.occ_symbol in warm))
-    assert sum(held) / len(held) >= 0.90 * len(warm), (sum(held) / len(held), len(warm))
+    assert sum(held) / len(held) >= 0.85 * len(warm), (sum(held) / len(held), len(warm))
 
 
 # ================================================================== app.py hands the window in
