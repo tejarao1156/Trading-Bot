@@ -369,3 +369,22 @@ def test_the_room_skip_did_not_survive_the_rollback_argument(tmp_path):
     assert quotes.calls == [] and "under 2 s" in out["symbols"]["TSLA"]["skipped"]
     out, _ = _cycle(watcher, PRE + dt.timedelta(seconds=70), room_s=None)
     assert len(quotes.calls) == 1 and out["symbols"]["TSLA"]["asked"] is True
+
+
+def test_the_wall_deadline_clock_was_the_wall_clock(tmp_path):
+    """The deadline itself is ``Event.wait`` (monotonic); the injected clock only dates "in flight
+    N s" and the ten-minute ERROR. It must still be a monotonic clock: an NTP step on the wall
+    clock would print a wrong age and fire or hide that ERROR (S5, 20 Nov review)."""
+    import inspect
+
+    default = inspect.signature(mrw._WallDeadlineQuotes.__init__).parameters["clock"].default
+    assert default is time.monotonic
+    assert mrw._WallDeadlineQuotes(HangingQuotes(), deadline_s=1.0)._clock is time.monotonic
+    assert _watcher_clock_of_a_default_watcher(tmp_path) is time.monotonic
+
+
+def _watcher_clock_of_a_default_watcher(tmp_path):
+    watcher = MacdRsiWatcher(quotes=HangingQuotes(), data_dir=tmp_path,
+                             config={"macd_rsi_watch_enabled": True}, env={},
+                             gate=RequestGate(tmp_path / "rate"))
+    return watcher._quotes._clock
