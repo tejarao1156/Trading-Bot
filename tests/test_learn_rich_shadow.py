@@ -743,9 +743,15 @@ def test_the_rich_lifted_recorder_is_called_from_the_cycle_not_merely_built():
     rec = next(n for n in cls.body if isinstance(n, ast.FunctionDef)
                and n.name == "_record_shadow_loop")
     c = calls(rec)
-    assert "record_rich_lifted" in c and "resolve_due" in c
-    assert c["record_forward_cycle"] < c["record_rich_lifted"] < c["resolve_due"], (
+    # N3a (20 Nov 2026) moved the grading call out of `_record_shadow_loop` into its own method,
+    # `_resolve_shadow_due`, which the loop still calls last (and `run_once` calls at the end of the
+    # tail): the call the test follows is that one, and the method holds `resolve_due`.
+    assert "record_rich_lifted" in c and "_resolve_shadow_due" in c
+    assert c["record_forward_cycle"] < c["record_rich_lifted"] < c["_resolve_shadow_due"], (
         "the counterfactual must be written after the real candidates and before the grading")
+    resolver = next(n for n in cls.body if isinstance(n, ast.FunctionDef)
+                    and n.name == "_resolve_shadow_due")
+    assert "resolve_due" in calls(resolver)
 
 
 # ====================================== every reader of shadow_prediction
