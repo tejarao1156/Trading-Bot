@@ -457,6 +457,25 @@ def test_a_second_lot_was_sold_in_the_lane_on_a_read_that_aged_while_the_first_o
     assert pf.positions[OCC2].is_open
 
 
+def test_a_pass_that_refused_a_lot_at_decision_time_reset_its_alarm_counters():
+    """Review E4. A pass that sends nothing leaves the cycle's counters as they were. The refusal at
+    DECISION time (lot 2's read aged past 30 s while lot 1's order was out) came after the counters
+    were popped, so it silently deleted lot 2's "EXIT NOT SENT" and "held back" runs."""
+    clock = Clock()
+    reads = Reads(HeldReadResult(
+        reads={OCC: held_read(bid=9.0, ask=9.2, stamp_age_s=2.0, occ=OCC),
+               OCC2: held_read(bid=9.0, ask=9.2, stamp_age_s=25.0, occ=OCC2)}, requests=1))
+    eng, _pf, _b, _ = make(reads=reads, lots=(OCC, OCC2), clock=clock)
+    eng.broker = broker = SlowBroker(reads.trace, clock, clock=OPEN)
+    eng._deferred_exit_cycles[OCC2] = 2
+    eng._unsent_exit_cycles[OCC2] = (2, "a sell rests on it")
+    results = {r.occ_symbol: r for r in eng.run_requested_exits(OPEN, [OCC, OCC2])}
+    assert sold(broker) == [OCC] and "33s" in results[OCC2].words, "lot 2 was not refused at decision"
+    assert eng._deferred_exit_cycles.get(OCC2) == 2, "the held-back run of lot 2 was reset"
+    assert eng._unsent_exit_cycles.get(OCC2) == (2, "a sell rests on it"), (
+        "the not-sent run of lot 2 was reset")
+
+
 # ======================================================== the gates: when the pass must not run
 def test_the_lane_ran_with_the_read_in_shadow_or_off_mode():
     """``shadow`` is "sent, logged, decides nothing": a price from a read that decides nothing is a

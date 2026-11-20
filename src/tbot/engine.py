@@ -4809,12 +4809,26 @@ class Engine:
         for pos in list(self.portfolio.open_positions):
             if only is not None and pos.occ_symbol not in only:
                 continue                    # N16: not a lot the pass was asked about: untouched
-            if lane and held_picks.get(pos.occ_symbol) is None:
-                # N16: NO ORDER from the pass off anything but a fresh read of this very contract.
-                # The cycle sells it as before; the attempt says why. (Before the counters below
-                # are popped: a pass that sent nothing leaves the cycle's counts as they were.)
-                self._lane_no_read(pos, closed, book_by_symbol.get(pos.occ_symbol, book))
-                continue
+            if lane:
+                # N16: NO ORDER from the pass off anything but a read of this very contract that is
+                # fresh at THIS instant -- the read was fresh when it ARRIVED, but the sale is decided
+                # now, and an earlier lot's order in this pass may have taken seconds. The cycle sells
+                # it as before; the attempt says why. Both refusals are here, BEFORE the counters
+                # below are popped: a pass that sent nothing leaves the cycle's counts as they were
+                # (review E4).
+                lane_pick = held_picks.get(pos.occ_symbol)
+                if lane_pick is None:
+                    self._lane_no_read(pos, closed, book_by_symbol.get(pos.occ_symbol, book))
+                    continue
+                lane_age = held_read_age_s(lane_pick, self._wall_now())
+                if lane_age is None or lane_age > float(self.exit_rules.trail_max_quote_age_s):
+                    self._lane_no_read(
+                        pos, closed, book_by_symbol.get(pos.occ_symbol, book),
+                        why="the read is " + ("of unknown age" if lane_age is None
+                                              else f"{lane_age:.0f}s old")
+                        + " at the moment of the sale, past the "
+                        f"{self.exit_rules.trail_max_quote_age_s:.0f}s the exits accept")
+                    continue
             # Per position, not per stage.
             #
             # This loop was unguarded, so one position whose quote is malformed
@@ -4949,20 +4963,6 @@ class Engine:
                         ExitReason.OPERATOR_MANUAL,
                         "operator requested a manual close via tbot.ops.manual_close",
                         urgency="immediate")
-                    if lane and (quote_age_s is None
-                                 or quote_age_s > float(self.exit_rules.trail_max_quote_age_s)):
-                        # N16: the read was fresh when it ARRIVED; the sale is decided NOW, and an
-                        # earlier lot's order in this pass may have taken seconds. The pass sells off
-                        # a quote no older than the exits' own bound at THIS instant, or not at all.
-                        self._manual_sent.pop(pos.occ_symbol, None)
-                        self._log_exit(
-                            closed, pos, decision,
-                            "no fresh read: the read is "
-                            + ("of unknown age" if quote_age_s is None
-                               else f"{quote_age_s:.0f}s old") + " at the moment of the sale, "
-                            f"past the {self.exit_rules.trail_max_quote_age_s:.0f}s the exits accept",
-                            venue=pos.venue, book=book_by_symbol.get(pos.occ_symbol, book))
-                        continue
                     if (not lane and quote is not None and held_pick is None
                             and (quote_age_s is None
                                  or quote_age_s > float(self.exit_rules.trail_max_quote_age_s))):
@@ -5620,12 +5620,13 @@ class Engine:
             log.exception("manual close: the attempt could not be recorded; the sale is "
                           "unaffected")
 
-    def _lane_no_read(self, pos, closed: list[str], book: str | None) -> None:
-        """The pass has no fresh read of this lot: no order, and the line says why."""
+    def _lane_no_read(self, pos, closed: list[str], book: str | None, *,
+                      why: str | None = None) -> None:
+        """The pass has no fresh read of this lot: no order, and the line says why. ``why`` is given
+        when the read exists but is too old at the moment of the sale; else it is the read's own."""
         occ = pos.occ_symbol
         trace = self._last_read_trace
-        why = None
-        if trace is not None:
+        if why is None and trace is not None:
             why = trace.why.get(occ) or (f"nothing was asked ({trace.skipped})"
                                          if trace.skipped else None)
         self._manual_sent.pop(occ, None)
