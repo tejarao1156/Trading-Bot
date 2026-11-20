@@ -1006,3 +1006,18 @@ def test_the_pass_was_called_with_a_naive_or_stale_now(rig):
     r.engine.run_requested_exits(WALL0 - dt.timedelta(hours=1), [OCC])
     assert len(r.engine.now_errors) == 2
     r.engine.now_errors.clear()                            # these two were on purpose
+
+
+# =================================================================== L3: the last slice is trimmed
+def test_the_last_idle_slice_overshot_a_fractional_deadline(rig):
+    """L3 (review, 20 Nov 2026): every deadline in the tests was a whole number of seconds, so an untrimmed
+    last slice (``wait(LANE_POLL_S)`` instead of ``wait(min(LANE_POLL_S, remaining))``) landed on it and
+    the mutant survived. The real cycle's remainder is never whole (``interval - elapsed``): with 59.37 s
+    to wait the last slice is 0.37 s, and the wait ends at the deadline, not up to a second after it."""
+    r = rig()
+    assert r.app._lane_poll_on() is True
+    assert r.app._gap_wait(59.37) is False
+    assert r.clock.t == pytest.approx(59.37, abs=0.005), (
+        f"the idle wait ended at {r.clock.t}: the last slice was not trimmed to the remainder")
+    assert r.wake.waits[-1] == pytest.approx(0.37, abs=0.005), r.wake.waits[-3:]
+    assert max(r.wake.waits) <= LANE_POLL_S + 1e-9
