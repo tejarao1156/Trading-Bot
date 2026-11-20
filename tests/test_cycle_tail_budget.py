@@ -413,3 +413,30 @@ def test_the_mirror_was_still_inside_the_history_write_with_no_room_check():
     assert sig.parameters["resolve"].default is True
     src = inspect.getsource(Application.run_once)
     assert "mirror=False" in src and "resolve=False" in src
+
+
+def test_the_mirror_ran_with_no_connection(monkeypatch):
+    """L12 (review, 20 Nov 2026): ``_tail_may_run(present=False)`` returns True ("nothing to skip"), so the
+    mirror step's BODY ran with a mirror and no ledger connection (the old code returned before
+    mirroring: ``if self.conn is None: return``). ``mirror_local(None)`` raised inside ``_mirror_ledger``'s
+    own try and was logged at DEBUG. The body now runs only when there is a mirror AND a connection."""
+    seen: list[object] = []
+
+    class Mirror:
+        stage_budget_s = 21.0
+
+        def mirror_local(self, conn):
+            seen.append(conn)
+
+        def pending(self):
+            return False
+
+    rig = Rig(monkeypatch, tick_s=10.0, mirror=False)
+    del rig.app._mirror_ledger                          # the real method
+    rig.app.mirror = Mirror()
+    rig.app.conn = None
+    rig.cycle()
+    assert seen == [], "the mirror was handed no connection"
+    rig.app.conn = object()
+    rig.cycle()
+    assert len(seen) == 1 and seen[0] is rig.app.conn

@@ -2586,10 +2586,13 @@ class Application:
             log.exception("shadow resolution failed; cycle unaffected")
         try:
             with self._step("mirror"):
-                if self._tail_may_run("mirror", tail_started, need=TAIL_NETWORK_MIN_ROOM_S,
-                                      resumable=True,
-                                      present=(getattr(self, "mirror", None) is not None
-                                               and getattr(self, "conn", None) is not None)):
+                # The body needs a mirror AND a ledger connection (the old `_record_history` returned
+                # before mirroring with no connection): `present=False` only means "nothing to skip".
+                mirror_present = (getattr(self, "mirror", None) is not None
+                                  and getattr(self, "conn", None) is not None)
+                if mirror_present and self._tail_may_run(
+                        "mirror", tail_started, need=TAIL_NETWORK_MIN_ROOM_S, resumable=True,
+                        present=mirror_present):
                     self._mirror_ledger(room_s=self._tail_room_s(tail_started))
         except Exception:
             log.exception("Postgres mirror failed; cycle unaffected")
