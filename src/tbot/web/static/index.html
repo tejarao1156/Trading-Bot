@@ -1272,11 +1272,12 @@ function mcAllChip(){
 // N16 (20 Nov 2026), TEXT ONLY: the badge and the click answer say what the bot will do, from what
 // the server served, and claim nothing it did not serve. With the fast lane on the loop sees a
 // request within about a second; with it off the request waits for the next cycle. The Sell
-// route's reply carries `fast_lane`; the rows carry `manual_close_state` (requested | sent |
+// route's reply carries `fast_lane` ("Sending now (fast lane)": the pass can still fail, so the page
+// never says it is selling); the rows carry `manual_close_state` (requested | sent |
 // failed), `manual_close_at`, `manual_close_detail`; `/api/account` carries `manual_close_recent`
 // (a sold lot has left the table, so "filled" can only be read there). The last reply's lane is
 // kept per symbol in a Map for this page life only: after a reload the chip says "close requested"
-// and nothing about the lane, because unknown is not "selling now" and not "next cycle" either.
+// and nothing about the lane, because unknown is not "sending now" and not "next cycle" either.
 // Every server string goes through esc(); no control, form, input or request is added. A time here
 // is always etStamp (MM-DD HH:MM ET), never a bare clock time: a request can wait overnight and the
 // recent list spans 24 hours, so a bare time reads as today's (CLAUDE.md sections 1 and 7).
@@ -1287,7 +1288,7 @@ function rememberSellLane(symbol,reply){
 }
 function sellReplyWords(reply){
   if(pageMarketOpen===false) return "Sell requested. The market is closed. It sells at the next open.";
-  if(reply&&reply.fast_lane===true) return "Selling now. The bot picks the request up within about a second.";
+  if(reply&&reply.fast_lane===true) return "Sending now (fast lane). The bot sees the request within about a second.";
   if(reply&&reply.fast_lane===false) return "Sell requested, queued for the next cycle.";
   return "Sell requested.";
 }
@@ -1320,7 +1321,7 @@ function manualCloseChipWords(p,marketOpen){
   if(said) return "close requested: "+said;
   if(marketOpen===false) return "close requested: The market is closed. It sells at the next open.";
   const lane=sellLaneBySymbol.get(String(p.symbol));
-  if(lane===true) return "close requested: Selling now";
+  if(lane===true) return "close requested: Sending now (fast lane)";
   if(lane===false) return "close requested: queued for the next cycle";
   return "close requested";
 }
@@ -1347,11 +1348,14 @@ function manualCloseRecentHtml(acct){
         const d=(Date.parse(r.applied_at)-Date.parse(r.requested_at))/1000;
         if(isFinite(d)&&d>=0) secs=d;
       }
-      said=(r.applied_price==null?"Sold (the fill price was not recorded)":"Sold at "+money(r.applied_price))
+      // `applied_at` is when the request was RESOLVED (a cycle resolves with its own clock), not
+      // necessarily the fill: so "recorded as sold", and the stamp is "recorded", never "sold at".
+      said=(r.applied_price==null?"Recorded as sold (the fill price was not recorded)":"Recorded as sold at "+money(r.applied_price))
         +(secs===null?"":", "+n(Math.round(secs))+" s after your click")
-        +(r.applied_at?" ("+etStamp(r.applied_at)+")":"")+".";
+        +(r.applied_at?" (recorded "+etStamp(r.applied_at)+")":"")+".";
     }else if(r.state==="expired"){
-      said="the close request expired and nothing was sold.";
+      // An expired request does not prove nothing sold: a stop or the same-day rule may have sold the lot.
+      said="the close request expired; whether the lot was sold is not recorded here.";
     }
     if(said!==null) out+='<tr><td colspan="9" class="muted" style="font-size:10.5px">'+what+": "+esc(said)+"</td></tr>";
   }
@@ -2958,6 +2962,10 @@ function strategySummaryRowHtml(name,box){
     +`<td>${strategySummaryWindowCellHtml(s&&s.week)}</td>`
     +`<td>${strategySummaryWindowCellHtml(s&&s.all_time)}</td></tr>`;
 }
+// The headings of the two sections that list what-if rows (the captions below point at them by name;
+// a test pins both against the page's own <h2> text).
+const AT_SHADOW_TITLE="Every shadow trade, what-if and blocked signal";
+const AT_PAPER_TITLE="long_term: every paper fill and what-if";
 function strategySummaryTableHtml(names,sbx){
   if(!sbx) return '<div class="muted" style="font-size:10px">/api/strategy_boxes did not answer</div>';
   if(sbx.available===false) return `<div class="empty">${esc(sbx.note||"strategy boxes unavailable")}</div>`;
@@ -2969,7 +2977,8 @@ function strategySummaryTableHtml(names,sbx){
     +`<th>Today, own W/L</th><th>This week, own W/L</th><th>All time, own W/L</th></tr></thead>`
     +`<tbody>${rows}</tbody></table>`
     +`<div class="muted" style="font-size:9.5px;margin-top:3px">own = this strategy's own trades only. `
-    +`What-if rows are never counted here; they are listed under All trades.</div></div>`;
+    +`What-if rows are never counted here; they are listed in the section "`
+    +(names.includes("long_term")?AT_PAPER_TITLE:AT_SHADOW_TITLE)+`".</div></div>`;
 }
 function renderPaperStats(d, pl, sbx){
   const summary=strategySummaryTableHtml(["long_term"], sbx);
@@ -3043,10 +3052,11 @@ function whatIfOpenHtml(atr){
   let total=0;
   for(const who of ["opening_drive","macd_rsi","signal_desk"]){
     const w=atWhatIfBlock(atr,who);
-    if(w.why||w.counts.open==null||!(Number(w.counts.open)>=0)) return "not read (the what-if rows are listed in the next section)";
+    if(w.why||w.counts.open==null||!(Number(w.counts.open)>=0))
+      return "not read (the what-if rows are listed in the section "+AT_SHADOW_TITLE+")";
     total+=Number(w.counts.open);
   }
-  return n(total)+" (listed in the next section; not counted above)"+atStaleTail(atr);
+  return n(total)+" (listed in the section "+AT_SHADOW_TITLE+"; not counted above)"+atStaleTail(atr);
 }
 function shadowPnlBlockHtml(spnl,atr){
   if(!spnl) return '<div class="muted" style="font-size:10px;margin-top:6px">'
@@ -3124,7 +3134,7 @@ function renderShadowStats(lr,spnl,sbx,atr){
     +`<th>Trend vs. the 80% promotion bar</th></tr></thead><tbody>`
     +rows.join("")+`</tbody></table></div>`
     +`<div class="cap">Two records, not one: the table above is real live-venue fills; the block below is `
-    +`modelled top picks. What-if rows are in the next section.</div>`
+    +`modelled top picks. What-if rows are listed in the section "${AT_SHADOW_TITLE}".</div>`
     +shadowPnlBlockHtml(spnl,atr)
     +`<div class="muted" style="font-size:10px;margin-top:6px">The automatic shadow-to-paper `
     +`promotion tracker (CLAUDE.md section 4) is a later build step, not this one. This table `
@@ -5295,7 +5305,7 @@ function whatIfTodayHtml(strategy,atr,box){
   if(Number(c.contracts)>0) t+=" · "+n(c.contracts)+(Number(c.contracts)===1?" contract":" contracts");
   t+=blocked+tail;
   const own=box&&box.summary&&box.summary.today;
-  if(own&&own.trades===0) t+=" · this box shows 0 own trades today because every row is a what-if";
+  if(own&&own.trades===0) t+=" · 0 own trades today: these rows are what-ifs, not trades";
   return wrap(t+asOf+atStaleTail(atr));
 }
 function strategyBoxHtml(name,box,pp,atr){

@@ -84,9 +84,12 @@ def test_the_shadow_box_read_no_trades_while_what_ifs_were_open(tmp_path):
     assert "warn" not in html and "did not answer" not in html
 
 
-def test_the_box_said_it_showed_no_own_trade_because_every_row_was_a_what_if(tmp_path):
+def test_the_box_named_the_wrong_cause_for_its_zero_own_trades(tmp_path):
+    """P9b: 'shows 0 own trades today because every row is a what-if' named a cause that is not the
+    cause (the strategy placed no own trade). It says what is true: 0 own trades, rows are what-ifs."""
     html = draw_box(tmp_path, "opening_drive", box(), atr_with("opening_drive", _counts()))
-    assert "0 own trades today" in html and "every row is a what-if" in html, html
+    assert "0 own trades today: these rows are what-ifs, not trades" in html, html
+    assert "because every row is a what-if" not in html
     with_own = box(summary={"today": {"wins": 1, "losses": 0, "trades": 1},
                             "week": {"wins": 1, "losses": 0, "trades": 1},
                             "all_time": {"wins": 1, "losses": 0, "trades": 1}})
@@ -215,6 +218,27 @@ def test_own_trade_counts_did_not_say_they_were_own_trades_only(tmp_path):
     assert "never counted here" in html and "own = this strategy" in html, html
 
 
+SHADOW_TITLE = "Every shadow trade, what-if and blocked signal"
+PAPER_TITLE = "long_term: every paper fill and what-if"
+
+
+def test_the_caption_named_a_section_that_does_not_exist(tmp_path):
+    """P9c: the caption pointed at 'All trades'; no section has that title. It names the real
+    section of the tab it is drawn on, and the titles are pinned against the page's own headings."""
+    from tests.test_dashboard_render import INDEX
+
+    page = INDEX.read_text(encoding="utf-8")
+    assert f"<h2 class=\"big\">{SHADOW_TITLE} " in page and f"<h2>{PAPER_TITLE} " in page, (
+        "a section was renamed: the captions that name it must follow")
+    shadow = {"available": True, "shadow": {"opening_drive": box()}, "paper": {}}
+    paper = {"available": True, "paper": {"long_term": box(tier="paper")}, "shadow": {}}
+    on_shadow = run_page(f"__out=strategySummaryTableHtml(['opening_drive'], {js(shadow)});", tmp_path=tmp_path)
+    on_paper = run_page(f"__out=strategySummaryTableHtml(['long_term'], {js(paper)});", tmp_path=tmp_path)
+    assert SHADOW_TITLE in on_shadow and PAPER_TITLE not in on_shadow
+    assert PAPER_TITLE in on_paper and SHADOW_TITLE not in on_paper
+    assert "All trades" not in on_shadow and "All trades" not in on_paper
+
+
 # -------------------------------------------------------------------- (d) 36 against 472
 LR = {"path_performance": {"opening_drive": {"n": 31, "wins": 9}, "mean_reversion": {"n": 1, "wins": 0},
                            "macd_rsi": {"n": 1, "wins": 0}, "long_term": {"n": 3, "wins": 2}}}
@@ -268,6 +292,7 @@ def test_the_glance_block_read_open_zero_while_what_ifs_were_open(tmp_path):
         "the own-picks number is pinned to /api/shadow_pnl open_by_signal and stays 0")
     assert "What-if rows open today</dt><dd>92 " in html, html
     assert "not counted above" in html
+    assert SHADOW_TITLE in html and "next section" not in html, "the glance block must name the section"
     assert "<th>Own open</th>" in html and "<th>Open</th>" not in html
 
 

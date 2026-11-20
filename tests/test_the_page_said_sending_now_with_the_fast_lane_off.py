@@ -3,7 +3,7 @@
 **The mistake.** Until N16 the page said "Sell requested." and the chip said the bot "picks it up
 on its next cycle". With the fast lane on, the loop sees the request within about a second and
 offers the sale from an exit-only pass, so "next cycle" is false; with the lane off (the
-``manual_close_fast_lane`` row, or a loop that did not wire the poll) "Selling now" would be
+``manual_close_fast_lane`` row, or a loop that did not wire the poll) "Sending now" would be
 false. The route tells the page which it is: ``fast_lane`` in the Sell reply. The rows say what
 happened: ``manual_close_state`` (``requested`` | ``sent`` | ``failed``), ``manual_close_at``,
 ``manual_close_detail`` on ``/api/positions``, and ``manual_close_recent`` on ``/api/account``
@@ -63,13 +63,15 @@ def _text(markup: str) -> str:
 # ------------------------------------------------------------------------------ the click
 def test_the_page_said_sending_now_with_the_fast_lane_off(tmp_path):
     """``fast_lane`` false: the request waits for the next cycle and the page must say so. True:
-    "Selling now". Absent (an older server): neither claim."""
+    "Sending now (fast lane)": the pass can still fail (no fresh read), so the page never says it is
+    selling (P9). Absent (an older server): neither claim."""
     off = _click({"resolved": True, "fast_lane": False}, tmp_path)
     assert "queued for the next cycle" in off, off
-    assert "Selling now" not in off, "the fast lane is off and the page said it was selling now"
+    assert "Sending now" not in off, "the fast lane is off and the page said it was sending now"
 
     on = _click({"resolved": True, "fast_lane": True}, tmp_path)
-    assert "Selling now" in on, on
+    assert "Sending now (fast lane)" in on, on
+    assert "Selling now" not in on, "the pass can fail: the page may not say it is selling"
     assert "next cycle" not in on, "the fast lane is on and the page said the sale waits a cycle"
 
     unknown = _click({"resolved": True}, tmp_path)
@@ -94,13 +96,14 @@ def test_the_chip_said_the_lane_the_last_click_was_told(tmp_path):
            "manual_close_at": REQUESTED_AT, "manual_close_detail": None}
     off = _text(_chip(tmp_path, row, click_reply={"resolved": True, "fast_lane": False}))
     assert "close requested" in off and "queued for the next cycle" in off, off
-    assert "Selling now" not in off
+    assert "Sending now" not in off
     on = _text(_chip(tmp_path, row, click_reply={"resolved": True, "fast_lane": True}))
-    assert "Selling now" in on and "queued for the next cycle" not in on, on
+    assert "Sending now (fast lane)" in on and "queued for the next cycle" not in on, on
+    assert "Selling now" not in on
     # A page loaded after the click has no reply to read: it claims neither.
     neutral = _text(_chip(tmp_path, row))
     assert "close requested" in neutral
-    assert "Selling now" not in neutral and "queued for the next cycle" not in neutral, neutral
+    assert "Sending now" not in neutral and "queued for the next cycle" not in neutral, neutral
 
 
 def test_the_sell_status_text_still_said_next_cycle(tmp_path):
@@ -207,8 +210,7 @@ def test_a_later_request_for_the_same_contract_showed_an_old_lane(tmp_path):
                            return __els["positions"].innerHTML; }};
       __out={{first: draw([{js(pending)}]), between: draw([{js(gone)}]), later: draw([{js(pending)}])}};
     """, tmp_path=tmp_path)
-    import re
-    assert re.search(r"(Selling|Sending) now", _text(out["first"])), (
+    assert "Sending now (fast lane)" in _text(out["first"]), (
         "the click's own lane is shown while it is pending")
     later = _text(out["later"])
     assert "close requested" in later
@@ -229,7 +231,7 @@ def test_the_market_was_closed_and_the_chip_said_selling_now(tmp_path):
     text = _text(_chip(tmp_path, row, st={"market_open": False},
                        click_reply={"resolved": True, "fast_lane": True}))
     assert "The market is closed. It sells at the next open." in text, text
-    assert "Selling now" not in text
+    assert "Sending now" not in text and "Selling now" not in text
 
 
 def test_a_hostile_detail_reached_the_page_as_markup(tmp_path):
@@ -259,19 +261,19 @@ def test_the_sell_state_vanished_with_the_position(tmp_path):
     html = _chip(tmp_path, {}, acct={"available": True, "manual_close_recent": RECENT}, pos=False)
     text = _text(html)
     assert "Nothing is open right now." in text
-    assert "Sold at $9.05, 41 s after your click" in text, text
+    assert "Recorded as sold at $9.05, 41 s after your click" in text, text
     assert "11-20 10:41 ET" in text, "the fill time is Eastern, with its date"
 
 
 def test_recent_sells_were_drawn_beside_open_positions_too(tmp_path):
     html = _chip(tmp_path, {}, acct={"available": True, "manual_close_recent": RECENT})
-    assert "Sold at $9.05, 41 s after your click" in _text(html)
+    assert "Recorded as sold at $9.05, 41 s after your click" in _text(html)
 
 
 def test_a_fill_with_no_seconds_was_drawn_with_an_invented_delay(tmp_path):
     recent = [{**RECENT[0], "seconds_to_fill": None, "requested_at": None}]
     text = _text(_chip(tmp_path, {}, acct={"available": True, "manual_close_recent": recent}, pos=False))
-    assert "Sold at $9.05" in text and "after your click" not in text, text
+    assert "Recorded as sold at $9.05" in text and "after your click" not in text, text
 
 
 @pytest.mark.parametrize("recent", [None, [], "nonsense", [None], [{"state": "filled"}]])
@@ -281,6 +283,24 @@ def test_an_unusable_recent_list_drew_nothing_or_failed(tmp_path, recent):
         acct["manual_close_recent"] = recent
     text = _text(_chip(tmp_path, {}, acct=acct, pos=False))
     assert "Nothing is open right now." in text and "Sold at" not in text
+
+
+def test_a_recorded_resolution_was_called_the_fill_time(tmp_path):
+    """P9d: ``applied_at`` is the instant the request was RESOLVED (the cycle path resolves with the
+    cycle's clock), so the page must not call it the fill time."""
+    text = _text(_chip(tmp_path, {}, acct={"available": True, "manual_close_recent": RECENT}, pos=False))
+    assert "(recorded 11-20 10:41 ET)" in text, text
+    assert "Sold at" not in text, "the row said the sale happened at the time the request resolved"
+
+
+def test_an_expired_request_said_nothing_was_sold(tmp_path):
+    """P9e: an expired request does not prove nothing sold (a stop may have sold the lot)."""
+    recent = [{**RECENT[0], "state": "expired", "applied_at": None, "applied_price": None,
+               "seconds_to_fill": None}]
+    text = _text(_chip(tmp_path, {}, acct={"available": True, "manual_close_recent": recent}, pos=False))
+    assert "the close request expired" in text, text
+    assert "nothing was sold" not in text and "not sold" not in text.lower(), text
+    assert "whether the lot was sold is not recorded here" in text
 
 
 def test_a_hostile_recent_symbol_reached_the_page_as_markup(tmp_path):
