@@ -330,3 +330,42 @@ def test_a_room_that_was_not_a_number_was_read_as_no_room(tmp_path):
         out, _ = _cycle(watcher, PRE, room_s=bad)
         assert out["symbols"]["TSLA"]["asked"] is True, bad
         assert len(quotes.calls) == 1, bad
+
+
+# ------------------------------------------- S2: the documented rollback is the old direct call
+def test_the_rollback_argument_still_wrapped_the_reader(tmp_path):
+    """``bars_deadline_s=None`` is the documented rollback of N3b: the reader is called directly,
+    on the loop's own thread, exactly as before. If that argument ever builds a wrapper (with a
+    default deadline, say) this fails: the hung fake request then returns at the deadline instead of
+    holding the cycle, and the call runs on a worker thread."""
+    quotes = HangingQuotes()
+    watcher = _watcher(tmp_path, quotes, bars_deadline_s=None)
+    assert watcher._quotes is quotes, "the rollback argument still wrapped the reader"
+    box: dict = {}
+    loop = threading.Thread(target=lambda: box.update(out=watcher.run_cycle(PRE)), daemon=True)
+    loop.start()
+    loop.join(1.0)
+    try:
+        assert loop.is_alive(), "the cycle returned while the request hung: a deadline was applied"
+        assert quotes.started.is_set() and quotes.threads == [loop], \
+            "the request was not made on the loop's own thread"
+    finally:
+        quotes.release.set()
+        loop.join(5.0)
+    assert not loop.is_alive() and box["out"]["symbols"]["TSLA"]["asked"] is True
+    # and the default argument is the wrapper (the other half: the rollback is a real switch)
+    assert isinstance(_watcher(tmp_path / "d", HangingQuotes(), bars_deadline_s=8.0)._quotes,
+                      mrw._WallDeadlineQuotes)
+
+
+def test_the_room_skip_did_not_survive_the_rollback_argument(tmp_path):
+    """The under-2-s skip is N3a's (``room_s``) and is NOT part of the ``bars_deadline_s=None``
+    rollback: it stays. Said here so the CLAUDE.md entry does not claim the old behaviour comes
+    back in full (S2, 20 Nov review)."""
+    quotes = HangingQuotes()
+    quotes.hang = False
+    watcher = _watcher(tmp_path, quotes, bars_deadline_s=None)
+    out, _ = _cycle(watcher, PRE, room_s=1.5)
+    assert quotes.calls == [] and "under 2 s" in out["symbols"]["TSLA"]["skipped"]
+    out, _ = _cycle(watcher, PRE + dt.timedelta(seconds=70), room_s=None)
+    assert len(quotes.calls) == 1 and out["symbols"]["TSLA"]["asked"] is True

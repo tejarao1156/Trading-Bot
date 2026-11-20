@@ -37,6 +37,11 @@ history of more than 200 bars) and at most the room the cycle has left; past tha
 and the request is abandoned on its own daemon thread (one at a time). Module constants, not locked
 to paper in code: no prod pin and no settings row; the watcher itself is pinned off for real money
 (above). Rollback: ``bars_deadline_s=None`` (a code change) or revert the commit, then a restart.
+``bars_deadline_s=None`` restores the direct call of the reader on the loop's own thread
+(``test_the_rollback_argument_still_wrapped_the_reader``) and nothing else: the ``room_s`` skip
+(a pre-market request is not sent with under :data:`MIN_REQUEST_ROOM_S` left) belongs to the tail
+budget (N3a), is not part of that rollback and stays
+(``test_the_room_skip_did_not_survive_the_rollback_argument``).
 
 **The four things.** *Writer / cycle*: this class, once per cycle, called by the application after
 the tick (never before the TSLA exits), inside its own ``try``. *Reader*: ``/api/watch_macd_rsi``
@@ -302,7 +307,8 @@ class MacdRsiWatcher:
 
         ``bars_deadline_s`` is the wall deadline of a pre-market bars request (N3b; a history
         request waits :data:`HISTORY_DEADLINE_FACTOR` times as long). ``None`` calls the reader
-        directly, as before N3b (tests and the rollback)."""
+        directly, as before N3b (tests and the rollback); the ``room_s`` skip of :meth:`run_cycle`
+        still applies, because it is not part of that rollback."""
         self._tsla_bars = tsla_bars
         self._quotes = (_WallDeadlineQuotes(quotes, deadline_s=bars_deadline_s)
                         if quotes is not None and bars_deadline_s is not None else quotes)
