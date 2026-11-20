@@ -1060,3 +1060,24 @@ def test_a_checkpoint_pass_is_a_step_of_the_cycle_not_a_gap_pass(rig, lines):
     assert len(r.engine.passes) == 1
     assert r.app._lane_gap_passes == [], "a checkpoint pass was counted as a gap pass"
     assert any(step[0] == "sell_lane" for step in r.app.last_cycle_steps)
+
+
+# ================================================================ L5: exactly the paper profile
+def test_the_app_gate_let_a_profile_that_was_not_paper_run_the_lane(rig):
+    """L5 (review, 20 Nov 2026): the app's gate excluded only ``profile == "prod"`` while the engine
+    requires exactly ``"paper"``. A profile that is neither (missing, misspelt, a different case) would
+    have told the page the lane is on and polled every second while the engine refused every pass. The
+    app now asks the engine's question: exactly ``"paper"``."""
+    for profile in (None, "", "papr", "Paper", "PAPER", " paper", "paper ", "staging", 0, ["paper"]):
+        r = rig(config_extra={"profile": profile})
+        assert r.app._fast_lane_wired() is False, repr(profile)
+        assert r.app._lane_poll_on() is False, repr(profile)
+        r.app._publish_manual_close_state()
+        assert r.app.dashboard.manual_close_fast_lane is False, repr(profile)
+        r.click(OCC)
+        assert r.app._gap_wait(5.0) is False
+        assert r.engine.passes == [], repr(profile)
+    missing = rig()
+    del missing.app.config["profile"]
+    assert missing.app._fast_lane_wired() is False
+    assert rig(config_extra={"profile": "paper"}).app._fast_lane_wired() is True

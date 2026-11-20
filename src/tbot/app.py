@@ -107,6 +107,7 @@ from tbot.compute.timeto import market_date
 from tbot.config import (
     DEFAULTS,
     DRIVE_TRIGGER_ROLLBACK,
+    PAPER,
     PROD,
     load_config,
     paper_loss_halts_off,
@@ -3055,7 +3056,9 @@ class Application:
             config = getattr(self, "config", None) or {}
             if config.get("manual_close_fast_lane") is not True:
                 return False
-            if config.get("manual_close_enabled") is not True or config.get("profile") == PROD:
+            # Exactly the paper profile, as the engine's own gate asks (L5): "not prod" would let a
+            # missing or misspelt profile tell the page the lane is on while the engine refuses.
+            if config.get("manual_close_enabled") is not True or config.get("profile") != PAPER:
                 return False
             engine = self.engine
             if not callable(getattr(engine, "run_requested_exits", None)):
@@ -8778,6 +8781,9 @@ def _report_manual_close_fast_lane(config: dict, built_in: dict, rows: dict, env
             why = "this is a reporting process, which must not read a venue the service is limited on"
         elif config.get("profile") == PROD:
             why = "this is a prod profile, which keeps it off"
+        elif config.get("profile") != PAPER:
+            why = (f"this is not the paper profile (profile {config.get('profile')!r}); the lane "
+                   f"runs on exactly the paper profile")
         elif config.get("manual_close_fast_lane") is not True:
             why = "manual_close_fast_lane is not true"
         elif config.get("manual_close_enabled") is not True:

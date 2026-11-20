@@ -96,6 +96,15 @@ def test_the_boot_line_named_the_source_and_the_reason_when_off(monkeypatch):
         assert "To start it, set manual_close_fast_lane to true and restart" in line, line
 
 
+def test_the_boot_line_said_nothing_of_a_profile_that_was_not_paper():
+    """L5: a profile that is neither paper nor prod is OFF, and the line says which profile it saw."""
+    line = _say(_config(profile="papr"))
+    assert line.startswith("manual_close fast lane OFF ("), line
+    assert "not the paper profile" in line and "'papr'" in line, line
+    line = _say({k: v for k, v in _config().items() if k != "profile"})
+    assert line.startswith("manual_close fast lane OFF (") and "not the paper profile" in line, line
+
+
 def test_the_boot_line_said_a_prod_pin_was_obeyed_and_why():
     prod = _config(profile="prod", **{KEY: False})
     built_in = {**prod, KEY: True}
