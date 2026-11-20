@@ -321,6 +321,36 @@ def test_the_lane_sold_off_a_stale_or_unstamped_read():
     assert "RuntimeError" in out.read_note, out.read_note
 
 
+def test_the_lane_sold_off_a_book_quote_when_the_forced_read_gave_nothing():
+    """"No fresh read, no order", pinned on the NO-SALE side (review E1). The lot HAS a book quote:
+    a 2 s old one from the last cycle's snapshot (inside the 30 s a cycle accepts without a read), or a
+    119 s old one from the history layer. The forced read gives nothing usable (a breaker, an empty
+    answer, a stamp 45 s old, a reader that raised). The pass must send NO SELL: a lot with a book
+    quote and no read must not fall through to the book. (Without the skip at the head of the exit
+    loop the 2 s old snapshot quote was sold off, and only a words assertion noticed.)"""
+    fresh = dataclasses.replace(chain_quote(OCC, bid=9.50, ask=9.70, last=9.60),
+                                quoted_at=OPEN - dt.timedelta(seconds=2))
+    old = dataclasses.replace(chain_quote(OCC, bid=9.50, ask=9.70, last=9.60),
+                              quoted_at=OPEN - dt.timedelta(seconds=119))
+    gave_nothing = {
+        "a breaker": Reads(HeldReadResult(skipped="breaker open (25s)")),
+        "an empty answer": Reads(HeldReadResult(requests=1)),
+        "a stamp 45 s old": Reads(good_read(stamp_age_s=45.0)),
+        "a reader that raised": Reads(raises=RuntimeError("boom")),
+    }
+    for name, reads in gave_nothing.items():
+        for book, kwargs in (("a 2 s old snapshot quote", {}),
+                             ("a 119 s old history quote",
+                              {"history": lambda missing, q=old: {OCC: q}})):
+            eng, pf, broker, _ = make(reads=reads, **kwargs)
+            if not kwargs:
+                eng.last_snapshot = snapshot_of(fresh)
+            out = eng.run_requested_exits(OPEN, [OCC])[0]
+            assert sold(broker) == [], f"{name} with {book}: the pass sold off the book"
+            assert pf.positions[OCC].is_open and out.outcome == "failed", (name, book, out)
+            assert "no fresh read" in out.words, (name, book, out.words)
+
+
 def test_a_skipped_read_was_not_said_on_the_attempt():
     """The page says WHY the lane did not sell: the reader's own reason travels to the attempt."""
     eng, _pf, _broker, _ = make(reads=Reads(HeldReadResult(skipped="breaker open (25s)")))
