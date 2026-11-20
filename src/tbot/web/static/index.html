@@ -1299,6 +1299,20 @@ function pruneSellLanes(pos){
   for(const key of Array.from(sellLaneBySymbol.keys()))
     if(!pos.some(q=>q&&q.symbol===key&&q.manual_close_pending)) sellLaneBySymbol.delete(key);
 }
+// The engine's and the Webull adapter's own words for "an order may exist" (copied from
+// `engine.py` `_run_exits` and its retry path and `broker/webull.py` `submit`): "submit failed: ..."
+// (a raise out of the submit: the place may have gone through), "... was sent and its outcome is
+// unknown", "... may still be live at the venue and its state cannot be read", "... was lost by this
+// process", "submitted and NOT booked: ..." (a VenueMismatch after the order went out), and the next
+// pass's "... no second sell is sent beside one that may still be live". A text that says it sent
+// nothing ("... nothing was sent") and a plain refusal (REFUSED, NOT SENT, no quote, dry run) are not
+// among them. Unknown text is not read as "nothing exists": the engine's words are shown either way.
+const ORDER_MAY_EXIST_WORDS=/outcome (?:is )?unknown|may still be live|state cannot be read|lost by this process|NOT booked|submit failed/i;
+const NOTHING_SENT_WORDS=/nothing was sent|nothing sent/i;
+function orderMayExist(words){
+  const t=String(words==null?"":words);
+  return ORDER_MAY_EXIST_WORDS.test(t)&&!NOTHING_SENT_WORDS.test(t);
+}
 function manualCloseChipWords(p,marketOpen){
   const kind=typeof p.manual_close_state==="string"?p.manual_close_state:null;
   const clicked=p.manual_close_at?etStamp(p.manual_close_at):"—";
@@ -1309,7 +1323,7 @@ function manualCloseChipWords(p,marketOpen){
   // one until the venue shows none), so only that case says to look.
   if(kind==="failed")
     return "Not sold: "+(said?said.replace(/[.\s]+$/,""):"no reason was given")+"."
-      +(/outcome unknown/i.test(said)?" An order may exist at the venue; check the positions list.":"");
+      +(orderMayExist(said)?" An order may exist at the venue; check the positions list.":"");
   // `sent`: an order went out and the lot is still open. The engine's words say what happened (a
   // partial fill, a cancelled offer): show them as they are, never a frame that contradicts them.
   if(kind==="sent")

@@ -194,6 +194,71 @@ def test_an_outcome_unknown_sale_read_as_a_plain_failure(tmp_path):
     assert "next cycle sells it" not in text
 
 
+COID = "9f3a1c5e7b2d4086a1c3e5f70912b4d6"          # 32 hex characters: the adapter's client_order_id shape
+WARNING = "An order may exist at the venue; check the positions list."
+
+# Every text below is copied from the source that writes it (``engine.py`` ``_run_exits`` and the
+# retry path, ``broker/webull.py`` ``submit``), word for word, with the variable parts filled in.
+ORDER_MAY_EXIST = [
+    # webull.py: the place, every poll and the cancel all failed
+    f"submit failed: BrokerError: webull: order {COID} was sent and its outcome is unknown "
+    "(cause: ReadTimeout: HTTPSConnectionPool(host='api.webull.com', port=443): Read timed out.)",
+    # webull.py: a decision whose fate was never established is asked again
+    f"submit failed: BrokerError: webull: order {COID} may still be live at the venue and its "
+    "state cannot be read; refusing to place a second order for this decision",
+    # webull.py: the venue's own record settled a lost order as filled
+    f"submit failed: BrokerError: webull: order {COID} was lost by this process and the venue's "
+    "own record settled it as FILLED with 1 of 1 filled. Its fills reach the book through reconcile",
+    # engine.py: a raw exception out of the submit
+    "submit failed: ReadTimeout: HTTPSConnectionPool(host='api.webull.com', port=443): Read timed out.",
+    # engine.py, the retry path prefixes the same words
+    f"RETRY 1 submit failed: BrokerError: webull: order {COID} may still be live at the venue and "
+    "its state cannot be read; refusing to place a second order for this decision",
+    # engine.py: a VenueMismatch after the order was placed
+    "submitted and NOT booked: the fill named webull and the position is held at simulator",
+    "RETRY 2 submitted and NOT booked: the fill named webull and the position is held at simulator",
+    # engine.py: the next pass, while an earlier exit's outcome is unknown
+    "NOT SENT: an earlier exit on this contract raised at submit and its outcome is unknown, and the "
+    "venue still shows a sell resting on it; no second sell is sent beside one that may still be live",
+    "RETRY 1 not sent: the venue's open orders could not be read; no second sell is sent beside one "
+    "that may still be live",
+]
+PLAIN_REFUSALS = [
+    # webull.py: nothing was sent, said so
+    "submit failed: BrokerError: webull: 3.2s left in the cycle is not enough to place an order and "
+    "still cancel it; nothing was sent",
+    "REFUSED: BOOK SHORT; this bot only sells to close",
+    "REFUSED: held at simulator, this process is wired to webull",
+    "REFUSED by the venue: insufficient buying power",
+    "NOT SENT: the venue returned an order this book already holds (TB1); the position is still open "
+    "and the exit is re-proposed next cycle",
+    "no fresh read: no usable read of the contract",
+    "dry run",
+]
+
+
+@pytest.mark.parametrize("words", ORDER_MAY_EXIST)
+def test_the_chip_missed_that_an_order_may_exist(tmp_path, words):
+    """The warning appeared only for the words 'outcome unknown', which neither the engine nor the
+    Webull adapter writes ('its outcome is unknown', 'may still be live at the venue and its state
+    cannot be read', 'submit failed', 'submitted and NOT booked'). Each real text where an order may
+    exist must carry it, and the engine's own words are shown as served."""
+    row = {"manual_close_pending": True, "manual_close_state": "failed",
+           "manual_close_at": REQUESTED_AT, "manual_close_detail": words}
+    text = _text(_chip(tmp_path, row))
+    assert WARNING in text, text
+    assert "next cycle sells it" not in text
+
+
+@pytest.mark.parametrize("words", PLAIN_REFUSALS)
+def test_a_plain_refusal_was_said_to_leave_an_order(tmp_path, words):
+    """The other side: a refusal that sent nothing says so without the warning."""
+    row = {"manual_close_pending": True, "manual_close_state": "failed",
+           "manual_close_at": REQUESTED_AT, "manual_close_detail": words}
+    text = _text(_chip(tmp_path, row))
+    assert text.count("Not sold: ") == 1 and "order may exist" not in text, text
+
+
 def test_a_venue_refusal_was_framed_as_a_sale_that_would_go_next_cycle(tmp_path):
     row = {"manual_close_pending": True, "manual_close_state": "failed",
            "manual_close_at": REQUESTED_AT, "manual_close_detail": "REFUSED: venue mismatch"}
