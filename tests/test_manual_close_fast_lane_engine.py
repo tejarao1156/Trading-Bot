@@ -134,6 +134,16 @@ class RaisingBroker(LoggingBroker):
         return self.raised
 
 
+class RestingAfterDecline(DecliningBroker):
+    """Declines the first offers like :class:`DecliningBroker`; ``rest`` says whether a sell now shows
+    as resting at the venue (which, with an unknown outcome on the lot, blocks every later send)."""
+
+    rest = False
+
+    def resting_sell_on_contract(self, occ):
+        return self.rest
+
+
 def _bought(pf: Portfolio, occ: str, *, qty: int = 1, venue: str = "simulator") -> None:
     opened = OPEN - HELD
     pf.apply_fill(Fill(occ_symbol=occ, quantity=qty, price=PAID, fees=0.0, filled_at=opened,
@@ -827,6 +837,66 @@ def test_the_pass_blanked_the_long_term_snapshots_the_cycle_still_had_to_read():
     assert eng._long_term_exit_snapshot == {"x": 1}
     assert eng._long_term_giveback_shadow == {"y": 2}
     assert eng._long_term_trend_shadow == {"z": 3}
+
+
+# ======================================== an attempt that sent nothing reports no earlier offer
+def _declined_then_held_back(*, lane_wired: bool):
+    """A lot whose first offer (8.85) was declined, and whose NEXT attempt is held back by the
+    unknown-outcome guard (an earlier submit's fate is unknown and a sell shows as resting)."""
+    reads = Reads(good_read()) if lane_wired else None
+    eng, pf, _b, _ = make(reads=reads, lane=lane_wired)
+    eng.broker = broker = RestingAfterDecline(Trace(), 1, clock=OPEN)
+    snap = snapshot_of(chain_quote(OCC, bid=9.00, ask=9.20, last=9.10))
+    eng._run_exits(OPEN, {OCC: 9.10}, snap, None)
+    first = eng.manual_close_attempts[OCC]
+    assert first.phase == "sent" and first.limit == pytest.approx(8.85), first
+    broker.rest = True
+    eng._exit_outcome_unknown.add(OCC)
+    return eng, pf, broker, snap, reads
+
+
+def test_a_cycle_attempt_that_sent_nothing_reported_the_limit_of_an_earlier_offer():
+    """Review E2. ``_manual_sent`` (the limit and the instant of the last offer) was cleared only by
+    the pass. Cycle 1 offers 8.85 and is declined; cycle 2 is refused ("no second sell is sent beside
+    one that may still be live"): its attempt read ``failed`` with ``limit`` 8.85, so the page showed
+    an offer that did not go out."""
+    eng, pf, broker, snap, _reads = _declined_then_held_back(lane_wired=False)
+    sent_before = len(broker.submitted)
+    eng._run_exits(OPEN, {OCC: 9.10}, snap, None)
+    attempt = eng.manual_close_attempts[OCC]
+    assert len(broker.submitted) == sent_before and pf.positions[OCC].is_open, "a second sell went"
+    assert attempt.phase == "failed" and "NOT SENT" in attempt.words, attempt
+    assert attempt.limit is None, f"the attempt reported an offer that did not go out: {attempt}"
+
+
+def test_a_lane_attempt_that_sent_nothing_reported_the_limit_of_an_earlier_offer():
+    """The same, through the pass: the held-back pass sends nothing, so its result and its attempt carry
+    no limit and no order instant (the G-loop timing line prints ``order +x.xs`` from ``order_at``)."""
+    eng, pf, broker, _snap, reads = _declined_then_held_back(lane_wired=True)
+    sent_before = len(broker.submitted)
+    out = eng.run_requested_exits(OPEN, [OCC])[0]
+    assert reads.calls, "the pass did not read, so this proved nothing"
+    assert len(broker.submitted) == sent_before and pf.positions[OCC].is_open, "a second sell went"
+    assert out.outcome == "failed" and "NOT SENT" in out.words, out
+    assert out.limit is None and out.order_at is None, (
+        f"the pass reported an offer that did not go out: {out}")
+    assert eng.manual_close_attempts[OCC].limit is None
+
+
+def test_a_pass_whose_exit_stage_raised_reported_the_limit_of_an_earlier_offer():
+    """The pass clears the lot's last-offer note BEFORE it runs the exit stage, so a stage that raised
+    before its loop cannot leave an earlier offer's limit on the result."""
+    eng, _pf, broker, _ = make(reads=Reads(good_read()))
+    eng._manual_sent[OCC] = (8.85, WALL)               # an offer made by an earlier attempt
+
+    def broken(*_a, **_k):
+        raise RuntimeError("the exit stage raised")
+
+    eng._run_exits = broken
+    out = eng.run_requested_exits(OPEN, [OCC])[0]
+    assert sold(broker) == [] and out.outcome == "failed", out
+    assert out.limit is None and out.order_at is None, out
+    assert eng.manual_close_attempts[OCC].limit is None
 
 
 # ================================================= the cycle's own path: refresh, read, record

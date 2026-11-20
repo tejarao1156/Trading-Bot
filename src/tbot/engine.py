@@ -4837,6 +4837,10 @@ class Engine:
             # hold (BLIND-RUN-A 2026-09-22, survivor 8).
             held_back = self._deferred_exit_cycles.pop(pos.occ_symbol, 0)
             unsent = self._unsent_exit_cycles.pop(pos.occ_symbol, (0, ""))[0]
+            # N16 (review E2): the limit and instant of the last offer belong to THIS attempt. Cleared
+            # at the start of every attempt, cycle or pass, so one that sends nothing (held back by
+            # the unknown-outcome guard, no quote, a refusal) never reports an earlier offer.
+            self._manual_sent.pop(pos.occ_symbol, None)
             try:
                 if pos.quantity < 0:
                     # **This bot only ever sells to close.** A short in this
