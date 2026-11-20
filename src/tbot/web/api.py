@@ -1078,6 +1078,26 @@ class DashboardState:
     a coin, and the band was measured at 79.66% realised against 80% claimed.
     """
 
+    manual_close_attempts: dict[str, dict] = field(default_factory=dict)
+    """``{occ_symbol: attempt}``: the engine's last attempt to sell each lot an operator asked to
+    sell, as PLAIN dicts (N16 slice 1, 20 Nov 2026).
+
+    **Writer / cycle.** ``Application`` copies ``Engine.manual_close_attempts`` here after each
+    exit-first pass and after each cycle (beside ``exit_looks``), converting every record to
+    ``{"request_symbol", "phase" ("sent" | "failed"), "at" (ISO text, aware), "lane" (bool),
+    "limit" (float or None), "words" (text, at most 200 characters)}``. **Reader / visible.**
+    ``/api/positions`` rows: ``manual_close_state``, ``manual_close_at`` and
+    ``manual_close_detail``. **Restart.** Memory only: ``{}`` until the first pass, and the pending
+    request on disk reads ``requested`` meanwhile. This module reads the dicts and never imports
+    the engine (a handle on the object that sells would be a second path to trading). An entry
+    that cannot be read says nothing about the sale. Nothing in the API writes it.
+    """
+    manual_close_fast_lane: bool = False
+    """Whether a Sell is sent within seconds: ``True`` only when the ``manual_close_fast_lane``
+    switch is on AND the loop's poll is wired (the application publishes it once, at boot).
+    Served as ``fast_lane`` in the Sell route's reply so the page can word its answer. ``False``
+    until published: unknown is not "sending now". Nothing in the API writes it."""
+
     exit_looks: dict[str, tuple[str, str]] = field(default_factory=dict)
     """``{occ_symbol: (reason, detail)}`` from the engine's last exit check.
 
@@ -5396,19 +5416,123 @@ def _read_postmortems_or_fail(ro: sqlite3.Connection) -> dict[str, dict]:
     return rows
 
 
-def _manual_close_pending_symbols(state: DashboardState) -> frozenset[str]:
-    """OCC symbols with a ``pending`` ``manual_close_request`` row, for the read-only badge
-    ``/api/positions`` serves (OPERATOR-MANUAL-CLOSE). Read on the dashboard's own private
-    read-only connection (:func:`_ro_read`), never the shared one; ``frozenset()`` on a read
-    that fails, so an unreadable table shows no badge rather than crashing the request.
+def _manual_close_pending_requests(state: DashboardState) -> dict[str, str]:
+    """``{occ_symbol: requested_at}`` for every ``pending`` ``manual_close_request`` row, for the
+    read-only badge and the Sell state ``/api/positions`` serves (OPERATOR-MANUAL-CLOSE, N16).
+    Read on the dashboard's own private read-only connection (:func:`_ro_read`), never the shared
+    one, and without ``write_lock``: one SELECT of a few rows. ``{}`` on a read that fails, so an
+    unreadable table shows no badge rather than crashing the request.
     """
-    def read(ro: sqlite3.Connection) -> frozenset[str]:
-        from tbot.storage.manual_close import pending_by_symbol
-
-        return frozenset(pending_by_symbol(ro, strict=True))
+    def read(ro: sqlite3.Connection) -> dict[str, str]:
+        rows = ro.execute("SELECT occ_symbol, requested_at FROM manual_close_request "
+                          "WHERE status = 'pending'").fetchall()
+        return {str(r[0]): str(r[1]) for r in rows}
 
     ok, result = _ro_read(state, read)
-    return result if ok else frozenset()
+    return result if ok else {}
+
+
+_MANUAL_CLOSE_DETAIL_MAX = 200
+"""The most characters of an attempt's words the page is sent (the engine bounds them the same)."""
+
+_MANUAL_CLOSE_PHASES = ("sent", "failed")
+"""The two phases an attempt can be in. Anything else is not a Sell state."""
+
+_MANUAL_CLOSE_RECENT_MAX = 5
+_MANUAL_CLOSE_RECENT_WINDOW = dt.timedelta(hours=24)
+_MANUAL_CLOSE_STATE_NAMES = {"pending": "requested", "applied": "filled", "expired": "expired",
+                             "cancelled": "cancelled"}
+
+
+def _aware_iso(value: Any) -> dt.datetime | None:
+    """``value`` (ISO text or an aware datetime) as an aware instant, else ``None``. A naive
+    stamp is not read as UTC by assumption (CLAUDE.md section 1)."""
+    if isinstance(value, dt.datetime):
+        parsed = value
+    elif isinstance(value, str):
+        try:
+            parsed = dt.datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    else:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _manual_close_requested_detail(state: DashboardState, now: dt.datetime) -> str:
+    """Why a request that no attempt has answered yet is still waiting, in plain words."""
+    session = session_for(market_date(now))
+    if session is None or not session.open <= now < session.close:
+        return "the market is closed; the sale is sent at the next open"
+    if state.manual_close_fast_lane:
+        return "recorded; the fast lane sends it within seconds, or the next cycle does"
+    return "recorded; the fast lane is off, so the next cycle sends it"
+
+
+def _manual_close_sell_state(state: DashboardState, occ_symbol: str,
+                             pending: dict[str, str], now: dt.datetime
+                             ) -> tuple[str | None, str | None, str | None]:
+    """``(state, requested_at, detail)`` of one open lot's Sell, or all ``None`` (N16, slice 1).
+
+    A lot with no pending request has no Sell state: an attempt left in memory for it belongs to a
+    request that is gone. With a pending request the state is ``sent`` or ``failed`` when the
+    engine's last attempt for the lot is at or after the request (an older one belongs to an
+    earlier request for the same contract) and ``requested`` otherwise. An attempt that cannot be
+    read (no known phase, no aware time, not a dict) says nothing about the sale: the state stays
+    ``requested``. Unknown is not "sent".
+    """
+    requested_text = pending.get(occ_symbol)
+    if requested_text is None:
+        return None, None, None
+    requested = _aware_iso(requested_text)
+    attempt = (state.manual_close_attempts or {}).get(occ_symbol)
+    if requested is not None and isinstance(attempt, dict):
+        at = _aware_iso(attempt.get("at"))
+        phase = attempt.get("phase")
+        if phase in _MANUAL_CLOSE_PHASES and at is not None and at >= requested:
+            words = attempt.get("words")
+            detail = (words.strip()[:_MANUAL_CLOSE_DETAIL_MAX] or None
+                      if isinstance(words, str) else None)
+            return phase, requested_text, detail
+    return "requested", requested_text, _manual_close_requested_detail(state, now)
+
+
+def _manual_close_recent(state: DashboardState, now: dt.datetime) -> list[dict[str, Any]] | None:
+    """The last :data:`_MANUAL_CLOSE_RECENT_MAX` Sell requests of the last 24 hours, newest first
+    (N16 slice 1), so "filled" stays on the page after the lot has left ``/api/positions``.
+
+    Each is ``{symbol, state, requested_at, applied_at, applied_price, seconds_to_fill}``;
+    ``state`` is ``requested`` (pending), ``filled`` (applied), ``expired`` or ``cancelled``. A
+    price the ledger never found is ``None``, never a guess. ``None`` when the table could not be
+    read (no ledger, no table, a failed read) and ``[]`` when it was read and holds nothing in the
+    window: unknown is not zero. Private read-only connection, no ``write_lock``.
+    """
+    def read(ro: sqlite3.Connection) -> list[tuple]:
+        return [tuple(r) for r in ro.execute(
+            "SELECT occ_symbol, requested_at, status, applied_at, applied_price "
+            "FROM manual_close_request ORDER BY id DESC LIMIT 20").fetchall()]
+
+    ok, rows = _ro_read(state, read)
+    if not ok:
+        return None
+    out: list[dict[str, Any]] = []
+    for occ, requested_text, status, applied_text, price in rows:
+        requested = _aware_iso(requested_text)
+        if requested is None or requested < now - _MANUAL_CLOSE_RECENT_WINDOW:
+            continue
+        applied = _aware_iso(applied_text) if status == "applied" else None
+        seconds = (round(max(0.0, (applied - requested).total_seconds()), 1)
+                   if applied is not None else None)
+        usable = (isinstance(price, (int, float)) and not isinstance(price, bool)
+                  and math.isfinite(price))
+        out.append({
+            "symbol": str(occ), "state": _MANUAL_CLOSE_STATE_NAMES.get(str(status), str(status)),
+            "requested_at": str(requested_text),
+            "applied_at": str(applied_text) if applied_text is not None else None,
+            "applied_price": float(price) if usable else None, "seconds_to_fill": seconds})
+        if len(out) == _MANUAL_CLOSE_RECENT_MAX:
+            break
+    return out
 
 
 def _post_exit_traces_for(state: DashboardState, trips: Sequence) -> dict:
@@ -10245,6 +10369,10 @@ def create_app(state: DashboardState) -> FastAPI:
             # strategy. The page's friction bar reads these.
             "paper_halts_off": paper_loss_halts_off(state.config),
             "paper_r7_off": paper_r7_off(state.config),
+            # N16 slice 1 (20 Nov 2026): the last five Sell requests of the last 24 hours, so a
+            # sale that is "filled" stays on the page after its lot has left /api/positions.
+            # `None` means the table could not be read; `[]` means read, none.
+            "manual_close_recent": _manual_close_recent(state, now_),
         }
         # The book is exactly as old as its OLDEST mark: said once, beside the equity it
         # qualifies. Only the lots that HAVE a mark are dated (`unpriceable` names the rest),
@@ -10372,7 +10500,7 @@ def create_app(state: DashboardState) -> FastAPI:
         # ``tests/test_no_control_exists_anywhere_on_the_page.py``). ``{}`` on a read that
         # fails, so a pending request a reader could not confirm reads as "no badge", never
         # as a crash of the whole positions list.
-        manual_close_pending = _manual_close_pending_symbols(state)
+        manual_close_pending = _manual_close_pending_requests(state)
         # F3 (28 Oct 2026): which lots are this strategy's own, read the SAME way
         # `tbot.paper_trading.web.long_term_view.payload` already does -- `LongTermLog.lot_side`, never
         # raising. `None` with no runtime wired (the strategy off, or a hand-built state),
@@ -10380,6 +10508,8 @@ def create_app(state: DashboardState) -> FastAPI:
         long_term_log = getattr(state, "long_term_log", None)
         for pos in pf.open_positions:
             look = looks.get(pos.occ_symbol)
+            sell_state, sell_at, sell_detail = _manual_close_sell_state(
+                state, pos.occ_symbol, manual_close_pending, now)
             mark = marks.get(pos.occ_symbol)
             quote = by_symbol.get(pos.occ_symbol)
             friction = quote.round_trip_friction() if quote else None
@@ -10613,6 +10743,12 @@ def create_app(state: DashboardState) -> FastAPI:
                 # ``python -m tbot.ops.manual_close`` for this symbol and the bot has not yet
                 # picked it up and resolved it. Never set or cleared by this page.
                 "manual_close_pending": pos.occ_symbol in manual_close_pending,
+                # N16 slice 1 (20 Nov 2026): where that request stands -- `requested`, `sent` or
+                # `failed` (`None` with no pending request), when it was written, and the engine's
+                # own words (or why it still waits). Text only; the page adds no control.
+                "manual_close_state": sell_state,
+                "manual_close_at": sell_at,
+                "manual_close_detail": sell_detail,
             }
             # `marked_at`, `mark_age_s`, `mark_source`, `mark_stale`, `mark_basis` and the watch's
             # own `received_at`, `quote_stamp`, `quote_age_s`: on every row, with the watch off too.
@@ -13271,10 +13407,16 @@ def create_app(state: DashboardState) -> FastAPI:
         """The Sell button (LLM-CONSOLE Feature 7b, 14 Nov 2026): queue a manual close of
         `occ_symbol` through the exact write path `python -m tbot.ops.manual_close` itself
         already uses. See `_resolve_manual_close_request`'s own docstring for the full
-        discussion. Writing a request does not sell anything itself; the running bot picks it
-        up on its own next cycle, exactly as a CLI-written request already does.
+        discussion. Writing a request does not sell anything itself: the running bot picks it up
+        through the same table a CLI-written request uses, within seconds when its fast lane is
+        on (``fast_lane`` in the reply) and on its next cycle otherwise. The reply says which.
         """
-        return _resolve_manual_close_request(state, occ_symbol)
+        reply = _resolve_manual_close_request(state, occ_symbol)
+        # N16 slice 1: whether a Sell is sent within seconds (the switch is on AND the loop's
+        # poll is wired, published by the application at boot), so the page words its answer
+        # from the server and not from a guess. A flag only: nothing here wakes the loop.
+        reply["fast_lane"] = bool(state.manual_close_fast_lane)
+        return reply
 
     @app.post("/api/run_now_request")
     def run_now_request(strategy: str | None = Query(default=None)) -> dict[str, Any]:

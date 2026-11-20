@@ -16,6 +16,7 @@ import datetime as dt
 from fastapi.testclient import TestClient
 
 from tbot.market_calendar import ET
+from tbot.risk.portfolio import Portfolio
 from tbot.storage.db import connect, migrate
 from tbot.storage.manual_close import insert_request, pending_by_symbol
 from tbot.storage.post_exit_trace import insert_sample
@@ -167,3 +168,190 @@ def test_manual_close_request_is_idempotent_on_a_second_click(tmp_path):
     assert second["resolved"] is False
     assert "already pending" in second["note"]
     assert len(pending_by_symbol(conn, strict=True)) == 1
+
+
+# ---------------------------------------------------------------------------------------------
+# N16 slice 1 (20 Nov 2026): what the page is told about a Sell, state only. The fields are text
+# and numbers; no control and no route is added. The writer of ``manual_close_attempts`` is the
+# application (it copies ``Engine.manual_close_attempts`` as plain dicts after each pass and each
+# cycle); this module reads them and never imports the engine.
+# ---------------------------------------------------------------------------------------------
+def _attempt(occ, phase, at, *, lane=True, limit=9.0, words="offered at $9.00, not filled"):
+    """The dict shape the application publishes for one attempt: ``dataclasses.asdict`` of the
+    engine's ``ManualAttempt`` with ``at`` converted to ISO text by the publisher."""
+    return {"request_symbol": occ, "phase": phase, "at": at.isoformat(), "lane": lane,
+            "limit": limit, "words": words}
+
+
+def _with_request(tmp_path, *, requested_at=NOW, applied=None):
+    """A ledger with one open position and a pending request for it (optionally applied)."""
+    conn, path = _client(tmp_path)
+    conn.close()
+    add_open_position(path, occ=OCC)
+    conn = connect(path)
+    row = insert_request(conn, occ_symbol=OCC, requested_at=requested_at, source="dashboard")
+    if applied is not None:
+        from tbot.storage.manual_close import mark_applied
+
+        assert mark_applied(conn, request_id=row.id, applied_at=applied[0],
+                            applied_price=applied[1], fill_id="f1")
+    return conn, row
+
+
+def test_a_pending_request_with_no_attempt_showed_no_state(tmp_path):
+    conn, row = _with_request(tmp_path)
+    state = _state(conn)
+    body = TestClient(create_app(state)).get("/api/positions").json()
+    assert body[0]["manual_close_state"] == "requested"
+    assert body[0]["manual_close_at"] == row.requested_at
+    assert isinstance(body[0]["manual_close_detail"], str) and body[0]["manual_close_detail"]
+    assert body[0]["manual_close_pending"] is True               # the older reader's field stays
+
+
+def test_the_sell_state_had_no_writer(tmp_path):
+    """The application writes ``DashboardState.manual_close_attempts`` (plain dicts); a ``sent``
+    and a ``failed`` attempt must reach the row with the attempt's own words and nothing else."""
+    conn, _row = _with_request(tmp_path)
+    state = _state(conn)
+    later = NOW + dt.timedelta(seconds=7)
+    state.manual_close_attempts = {OCC: _attempt(OCC, "sent", later, words="offered at $9.00 "
+                                                 "at 10:00:07, not filled; offering again")}
+    row = TestClient(create_app(state)).get("/api/positions").json()[0]
+    assert row["manual_close_state"] == "sent"
+    assert row["manual_close_detail"] == "offered at $9.00 at 10:00:07, not filled; offering again"
+
+    state.manual_close_attempts = {OCC: _attempt(OCC, "failed", later, limit=None,
+                                                 words="no fresh read; the cycle sells it")}
+    row = TestClient(create_app(state)).get("/api/positions").json()[0]
+    assert row["manual_close_state"] == "failed"
+    assert row["manual_close_detail"] == "no fresh read; the cycle sells it"
+    assert row["manual_close_at"]                                 # still the request's own time
+
+
+def test_a_position_with_no_request_showed_a_sell_state(tmp_path):
+    """An attempt left in memory for a lot nobody asked to sell (a request that was cancelled, or
+    a lot opened again on the same contract) is not a sell state: with no pending request the
+    row says nothing."""
+    conn, path = _client(tmp_path)
+    conn.close()
+    add_open_position(path, occ=OCC)
+    conn = connect(path)
+    state = _state(conn)
+    state.manual_close_attempts = {OCC: _attempt(OCC, "sent", NOW)}
+    row = TestClient(create_app(state)).get("/api/positions").json()[0]
+    assert row["manual_close_state"] is None
+    assert row["manual_close_at"] is None and row["manual_close_detail"] is None
+    assert row["manual_close_pending"] is False
+
+
+def test_an_attempt_from_an_earlier_request_was_shown_for_a_new_one(tmp_path):
+    """The attempt is older than the pending request, so it belongs to an earlier request for the
+    same contract: the new request reads ``requested``, never ``sent``."""
+    conn, _row = _with_request(tmp_path)
+    state = _state(conn)
+    state.manual_close_attempts = {OCC: _attempt(OCC, "sent", NOW - dt.timedelta(minutes=30))}
+    row = TestClient(create_app(state)).get("/api/positions").json()[0]
+    assert row["manual_close_state"] == "requested"
+
+
+def test_an_unreadable_attempt_was_shown_as_sent(tmp_path):
+    """Unknown is not zero: a published attempt with no phase, a phase the page does not know, or
+    a time that cannot be read says nothing about the sale, so the row stays ``requested``."""
+    conn, _row = _with_request(tmp_path)
+    state = _state(conn)
+    later = NOW + dt.timedelta(seconds=5)
+    for bad in ({"phase": None, "at": later.isoformat(), "words": "x"},
+                {"phase": "filled", "at": later.isoformat(), "words": "x"},
+                {"phase": "sent", "at": "yesterday", "words": "x"},
+                {"phase": "sent", "at": "2026-10-05T10:00:05", "words": "x"},     # naive
+                {"phase": "sent", "words": "x"},
+                "not a dict", None):
+        state.manual_close_attempts = {OCC: bad}
+        row = TestClient(create_app(state)).get("/api/positions").json()[0]
+        assert row["manual_close_state"] == "requested", bad
+
+
+def test_a_long_attempt_text_reached_the_page_unbounded(tmp_path):
+    conn, _row = _with_request(tmp_path)
+    state = _state(conn)
+    state.manual_close_attempts = {OCC: _attempt(OCC, "failed", NOW + dt.timedelta(seconds=5),
+                                                 words="x" * 900)}
+    row = TestClient(create_app(state)).get("/api/positions").json()[0]
+    assert len(row["manual_close_detail"]) <= 200
+
+
+def test_the_sell_state_vanished_with_the_position(tmp_path):
+    """The lot is gone from ``/api/positions`` once it is sold, so "filled" can only come from
+    ``/api/account``'s ``manual_close_recent``."""
+    now = dt.datetime.now(dt.UTC)
+    requested = now - dt.timedelta(minutes=3)
+    conn, row = _with_request(
+        tmp_path, requested_at=requested,
+        applied=(requested + dt.timedelta(seconds=9), 8.95))
+    state = DashboardState(                      # the position is gone: an empty book
+        config={"symbol": "TSLA", "capital": 1000.0, "dry_run": True,
+               "max_chain_staleness_s": 1200},
+        portfolio=Portfolio(starting_cash=1000.0), conn=conn)
+    client = TestClient(create_app(state))
+    assert client.get("/api/positions").json() == []
+    recent = client.get("/api/account").json()["manual_close_recent"]
+    assert len(recent) == 1
+    one = recent[0]
+    assert one["symbol"] == OCC and one["state"] == "filled"
+    assert one["requested_at"] == row.requested_at
+    assert one["applied_price"] == 8.95
+    assert one["seconds_to_fill"] == 9.0
+
+
+def test_manual_close_recent_listed_old_or_too_many_requests(tmp_path):
+    now = dt.datetime.now(dt.UTC)
+    conn, _path = _client(tmp_path)
+    for i in range(7):                               # seven requests in the last day, oldest first
+        insert_request(conn, occ_symbol=f"TSLA2610{10 + i}C00380000",
+                       requested_at=now - dt.timedelta(hours=3) + dt.timedelta(minutes=10 * i),
+                       source="dashboard")
+    insert_request(conn, occ_symbol="TSLA261009P00300000",
+                   requested_at=now - dt.timedelta(hours=49), source="cli")   # two days old, last id
+    recent = TestClient(create_app(_state(conn))).get("/api/account").json()["manual_close_recent"]
+    assert len(recent) == 5
+    assert [r["state"] for r in recent] == ["requested"] * 5
+    assert all(r["symbol"] != "TSLA261009P00300000" for r in recent)
+    # newest first: the last five written of the seven
+    assert [r["symbol"] for r in recent] == [f"TSLA2610{10 + i}C00380000" for i in (6, 5, 4, 3, 2)]
+
+
+def test_manual_close_recent_read_an_unreadable_ledger_as_no_requests():
+    """Unknown is not zero: no ledger attached is ``None`` ("could not be read"), and a ledger
+    with no recent request is ``[]`` ("read, none")."""
+    unread = TestClient(create_app(DashboardState(
+        config={"symbol": "TSLA", "capital": 1000.0}, portfolio=Portfolio(starting_cash=1000.0),
+        conn=None)))
+    assert unread.get("/api/account").json()["manual_close_recent"] is None
+
+
+def test_manual_close_recent_read_a_table_with_no_request_as_unreadable(tmp_path):
+    conn, _path = _client(tmp_path)
+    body = TestClient(create_app(_state(conn))).get("/api/account").json()
+    assert body["manual_close_recent"] == []
+
+
+def test_the_sell_reply_did_not_say_whether_the_fast_lane_was_on(tmp_path):
+    conn, path = _client(tmp_path)
+    conn.close()
+    add_open_position(path, occ=OCC)
+    conn = connect(path)
+    state = _state(conn)
+    reply = TestClient(create_app(state)).post(f"/api/manual_close/{OCC}/request").json()
+    assert reply["resolved"] is True and reply["fast_lane"] is False       # the default: not wired
+    # published true by the application at boot (the switch is on AND the poll is wired)
+    state.manual_close_fast_lane = True
+    refused = TestClient(create_app(state)).post(f"/api/manual_close/{OCC}/request").json()
+    assert refused["resolved"] is False and refused["fast_lane"] is True   # a second click
+
+
+def test_the_sell_state_added_a_route_or_a_control():
+    """No new route: the Sell state is fields on two existing GET routes and a key in one reply."""
+    app = create_app(DashboardState(conn=None))
+    sell = sorted((r.path, tuple(sorted(r.methods))) for r in app.routes
+                  if "manual_close" in getattr(r, "path", ""))
+    assert sell == [("/api/manual_close/{occ_symbol}/request", ("POST",))]
