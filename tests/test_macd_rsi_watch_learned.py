@@ -417,8 +417,15 @@ def test_a_second_learned_signal_opened_while_one_was_open_or_inside_the_cooloff
                            for why in reasons.values()), reasons
     assert any("already open" in why for why in reasons.values())
     assert any("cool-off" in why for why in reasons.values())
-    assert [r["status"] for r in opens if r["entry_ts"] > et(DAY, 13, 45).isoformat()] \
-        and opens[-1]["status"] in ("opened", "blocked")
+    # the first trade is opened at 11:45 and sold by the two-hour limit at 13:45; the signal whose
+    # entry is that very minute is inside the cool-off; the 14:00 signal is the first one opened
+    by_entry = {r["entry_ts"]: r for r in opens}
+    assert by_entry[et(DAY, 11, 45).isoformat()]["status"] == "opened"
+    sale = _rows(tmp_path, "shadow_exit")[0]
+    assert sale["exit_reason"] == "max-hold" and sale["exit_ts"] == et(DAY, 13, 45).isoformat()
+    assert by_entry[et(DAY, 13, 45).isoformat()]["status"] == "blocked"
+    assert "cool-off" in by_entry[et(DAY, 13, 45).isoformat()]["reason"]
+    assert by_entry[et(DAY, 14, 0).isoformat()]["status"] == "opened", by_entry
 
 
 def _pending(tmp_path, bars, *closes):
