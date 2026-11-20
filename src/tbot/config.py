@@ -67,6 +67,8 @@ __all__ = [
     "MACD_RSI_WATCH_PINNED",
     "MACD_RSI_WATCH_RANGES",
     "MACD_RSI_WATCH_ROLLBACK",
+    "MANUAL_CLOSE_FAST_LANE_PINNED",
+    "MANUAL_CLOSE_FAST_LANE_ROLLBACK",
     "MANUAL_CLOSE_PINNED",
     "MANUAL_CLOSE_ROLLBACK",
     "NAN_REFUSED_DOWNSTREAM",
@@ -2221,6 +2223,26 @@ DEFAULTS: dict[str, Any] = {
     # `TBOT_MANUAL_CLOSE_ENABLED=false`), then a restart; the key is NEW, so no stale row
     # from an old default can outrank it.
     "manual_close_enabled": True,
+    # --- the Sell button acts at once (N16, 20 Nov 2026, paper account only) ---
+    # The operator, 19 Nov 2026 12:01:30 ET: "cell is taking around 1 minute to sell ... It has to
+    # be instant". Three real sales that day waited 25, 34 and 47 s for the next cycle and then 12 to
+    # 17 s inside it. With this switch on, while a lot is held the loop reads the request table once
+    # a second inside its idle wait, and a pending request runs an exit-only pass
+    # (`Engine.run_requested_exits`): NOT a cycle (no chain, no news, no entries), priced by ONE
+    # forced held-contract read, sent through the SAME `_run_exits` and the SAME `broker.submit` as
+    # every other exit. No fresh read means no order from the pass: the next cycle sells as before.
+    # The switch also covers the engine's top-of-exit-stage refresh of the request set (T0) and the
+    # in-cycle held read of a Sell lot of any strategy (`Engine._held_read_picks`).
+    #
+    # **Paper only, and enforced:** a prod profile, or any real-money venue's credentials, runs this
+    # `False` whatever a row or a line says (`MANUAL_CLOSE_FAST_LANE_PINNED`), applied in
+    # `enforce_profile` like `MANUAL_CLOSE_PINNED` beside it, and checked again where the engine and
+    # the loop read it. It needs `manual_close_enabled` true and `held_read_mode` act as well.
+    #
+    # Rollback is one row to **set**, not clear: `manual_close_fast_lane` False (or
+    # `TBOT_MANUAL_CLOSE_FAST_LANE=false`), then a restart; the key is NEW, so no stale row from an
+    # old default can outrank it. A Sell then waits for the next cycle, exactly as it did.
+    "manual_close_fast_lane": True,
     # --- the watch-only pre-market call (tbot.learning.premarket, PM-A; wired by PM-C) ---
     # Records one morning call (UP / DOWN / NO CALL) in the five minutes before the open
     # and grades it against the first 15 minutes, from inputs the loop already holds:
@@ -3127,6 +3149,21 @@ replaced exactly as :data:`MACD_RSI_WATCH_PINNED` already is."""
 
 MANUAL_CLOSE_ROLLBACK: dict[str, Any] = {"manual_close_enabled": False}
 """The row that stops manual close: a row to **keep**, not to clear, because the shipped default
+(ON, paper only) is the decision and deleting a ``False`` row would re-seed it
+(:func:`standing_rollback_rows`). The key is NEW, so a row at this value is always the operator
+going back. Then restart."""
+
+MANUAL_CLOSE_FAST_LANE_PINNED: dict[str, Any] = {"manual_close_fast_lane": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (N16, 20 Nov 2026).
+
+The fast lane sends a real order within seconds of a click, from a pass that is not a cycle. It is
+the paper account's own convenience and rests on no measurement, so a prod profile (or any
+real-money venue's credentials) runs it OFF at every door: the environment, the settings table and
+:func:`enforce_profile` called again. Judged with ``is not``, so a ``1``, a string or ``None`` is
+replaced by the real boolean, exactly as :data:`MANUAL_CLOSE_PINNED` is."""
+
+MANUAL_CLOSE_FAST_LANE_ROLLBACK: dict[str, Any] = {"manual_close_fast_lane": False}
+"""The row that stops the fast lane: a row to **keep**, not to clear, because the shipped default
 (ON, paper only) is the decision and deleting a ``False`` row would re-seed it
 (:func:`standing_rollback_rows`). The key is NEW, so a row at this value is always the operator
 going back. Then restart."""
@@ -4111,6 +4148,9 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # Manual close (OPERATOR-MANUAL-CLOSE, 9 Nov 2026): the same reasoning, one row, a NEW key.
     kept |= frozenset(k for k, v in MANUAL_CLOSE_ROLLBACK.items()
                       if k in rows and rows[k] is v)
+    # The Sell button acts at once (N16, 20 Nov 2026): the same reasoning, one row, a NEW key.
+    kept |= frozenset(k for k, v in MANUAL_CLOSE_FAST_LANE_ROLLBACK.items()
+                      if k in rows and rows[k] is v)
     # LONG-TERM (27 Oct 2026): the way back is four rows (`long_term_enabled` false; its
     # capital, per-contract cap and daily cap at their floors), deliberate in either state of
     # every switch above for the chart gate's reason: all four keys are NEW, no old default can
@@ -4524,6 +4564,14 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r is the paper account's manual-close CLI; using %r. Manual "
                     "close runs on paper only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # N16 (20 Nov 2026): the fast lane sends a real order within seconds of a click, from a
+        # pass that is not a cycle. OFF on prod at every door, judged with `is not`.
+        for key, pinned in MANUAL_CLOSE_FAST_LANE_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r is the paper account's instant Sell; using %r. The fast lane "
+                    "runs on paper only", key, cfg[key], pinned)
                 cfg[key] = pinned
         # LONG-TERM (27 Oct 2026): the operator's long-term strategy is the paper account's own
         # decision and has shown no edge (every real variant lost money on 21 sessions, Part A
