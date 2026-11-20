@@ -6817,8 +6817,10 @@ function globalAlerts(D){
     // The loop's own rhythm. A host that sleeps leaves a heartbeat that is fresh after
     // every wake, so "live" alone cannot say the session was lost (6 of the 10 sessions
     // to 16 Oct 2026). The sentence is the one /api/status serves; this only draws it.
-    // `asleep` is red, `late` and a gap already closed today are amber, and an answer
-    // the server could not give is amber too: never calm.
+    // `asleep` is red, `late` and a closed gap are amber, and an answer the server could not
+    // give is amber too: never calm. A closed gap's sentence carries its own date when it is
+    // not from today (N1, 20 Nov 2026), and the server drops it 30 minutes into the next
+    // session (date and calendar, never an age): this only draws the sentence it was given.
     const cad=st.cadence;
     if(cad){
       const words=String(cad.message||"");
