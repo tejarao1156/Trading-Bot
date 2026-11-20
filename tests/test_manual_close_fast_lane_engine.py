@@ -584,7 +584,8 @@ def test_the_pass_wrote_lines_for_lots_it_was_not_asked_about():
     line written for it (a "no fresh read" line for a lot nobody asked about would read as a
     failed Sell on the next page)."""
     reads = Reads(good_read())
-    eng, _pf, _broker, _ = make(reads=reads, lots=(OCC, OCC2), requested=(OCC,))
+    # OCC2 is a requested Sell too, but this pass was not asked about it (`only` is the caller's list)
+    eng, _pf, _broker, _ = make(reads=reads, lots=(OCC, OCC2), requested=(OCC, OCC2))
     lines = eng._run_exits(OPEN, {}, None, 0.0, only=frozenset({OCC}), lane=True)
     assert lines and all(line.startswith(OCC) for line in lines), lines
     assert reads.calls == [[OCC]]
