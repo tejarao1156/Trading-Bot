@@ -10,9 +10,11 @@ pattern ``python -m tbot.capital`` already uses for money the operator moves by 
 the rows that are acceptable to write or resolve -- pure functions of the row, so the CLI and the
 live pickup agree on what a row means. It does not decide whether a position SHOULD be closed;
 it only records that the operator asked for one to be, by occ_symbol. ``Engine._run_exits`` (via
-``Engine.manual_close_requested``, set once a cycle by ``Application``) is the only reader that
-turns a pending row into a real order, and it does so through the exact same order-submission
-code path every other exit reason already uses -- never a second, parallel way to sell.
+``Engine.manual_close_requested``, set by ``Application`` once a cycle and, since N16 on 20 Nov
+2026, about once a second while a lot is held and the market is open, for the exit-only pass
+``Engine.run_requested_exits``) is the only reader that turns a pending row into a real order, and
+it does so through the exact same order-submission code path every other exit reason already
+uses -- never a second, parallel way to sell.
 
 * **The natural key is ``occ_symbol``, for 'pending' rows.** A second manual-close request for a
   contract that already has one pending is refused by :func:`insert_request` before it ever
