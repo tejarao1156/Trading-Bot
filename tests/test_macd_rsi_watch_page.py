@@ -492,3 +492,38 @@ def test_the_macd_rsi_panel_is_drawn_from_the_page_refresh():
     # UI-8's own two-tab cut stands; 8 Nov added two more, deliberately, on top of it
     # (LLM Council, Data) -- not a regrowth of the twelve this cut removed.
     assert 'const TABS=["paper","shadow","llm-council","data"]' in code
+
+
+# ------------------------------------------------------------------ N13 (20 Nov 2026): TSLA only
+def _tsla_only_payload():
+    """``/api/watch_macd_rsi?symbol=all`` as it is served after the SPY and QQQ removal: the same
+    dict keyed by symbol, with TSLA the only key."""
+    from tests.ui7_routes import watch_macd_rsi_payload
+
+    body = watch_macd_rsi_payload()
+    body["symbols"] = {"TSLA": body["symbols"]["TSLA"]}
+    return body
+
+
+def test_the_page_said_spy_and_qqq_are_shadow_only_after_they_left_the_watcher(tmp_path):
+    """N13: the watcher asks for TSLA only. The page may not say two symbols are 'shadow only', say
+    a note found no form of the rule surviving 'on SPY and QQQ either', or tell the reader that
+    'SPY and QQQ equal TSLA' in the profile caption. It must still be a dict keyed by symbol."""
+    from tests.test_dashboard_render import INDEX, script_code
+
+    page = INDEX.read_text(encoding="utf-8")
+    markup = re.sub(r"<!--.*?-->", "", page, flags=re.S)
+    sec = re.search(r'<section class="s12" id="mw-sec-tsla">.*?</section>', markup, re.S).group(0)
+    assert not re.search(r"\b(SPY|QQQ)\b", sec), "the TSLA MACD/RSI section still names SPY or QQQ"
+    assert "shadow only" not in _text(sec)
+    assert "PAPER EXPERIMENT, NOT A MEASURED EDGE" in _text(sec) and "No profit is promised" in _text(sec)
+
+    code = script_code()
+    renderers = code[code.index("function mwLiveHtml"):code.index("let llmCouncilData")]
+    assert not re.search(r"\b(SPY|QQQ)\b", renderers), "a MACD/RSI renderer still names SPY or QQQ"
+
+    drawn = _draw(_tsla_only_payload(), tmp_path, "TSLA")
+    text = _text(drawn["html"] + " " + drawn["note"] + " " + drawn["asof"])
+    assert not re.search(r"\b(SPY|QQQ)\b", text), text
+    assert "Profile values in force for TSLA" in text
+    assert "TSLA" in drawn["tag"] and "no reading" not in drawn["tag"]

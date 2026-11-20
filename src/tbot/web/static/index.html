@@ -980,19 +980,17 @@
     <div class="muted" style="font-size:10px;margin-top:6px" id="premarket-note"></div>
   </section>
 
-  <!-- The record-only MACD/RSI watcher's own learned profile for TSLA (the
-       SPY/QQQ pages it also serves are cut below -- see macd_rsi_watch.py).
+  <!-- The record-only MACD/RSI watcher's own learned profile for TSLA. The watcher asks for TSLA
+       only (N13, 20 Nov 2026: SPY and QQQ were removed at the operator's word); the endpoint still
+       serves a dict keyed by symbol and this page draws its TSLA key.
        A WINDOW, NOT A CONSOLE: nothing here acts on the bot. The rule is a
        PAPER EXPERIMENT with no measured edge, and the first thing on the page
        says so, in the markup, before any data has loaded. -->
-  <!-- One page per symbol (TSLA, SPY, QQQ) for the operator's MACD + RSI reversal rule. A WINDOW,
-       NOT A CONSOLE: nothing here acts on the bot. The rule is a PAPER EXPERIMENT with no measured
-       edge, and the first thing on the page says so, in the markup, before any data has loaded. -->
   <section class="s12" id="mw-sec-tsla">
     <h2>TSLA: MACD / RSI <span class="tag" id="t-mw-tsla"></span></h2>
     <div class="cap warn" id="mw-static-tsla"><b>PAPER EXPERIMENT, NOT A MEASURED EDGE.</b> The operator decided to run this
       rule on the paper account. On 8 years of TSLA bars none of 12 pre-registered forms of it made money net of costs.
-      A research note of 19 Oct found no form of it that survives modelled costs on SPY and QQQ either. SPY and QQQ are shadow only: no order exists for them. No profit is promised.</div>
+      No profit is promised.</div>
     <div class="cap" id="mw-asof-tsla">No reading yet</div>
     <div id="mw-body-tsla"></div>
     <div class="muted" style="font-size:10px;margin-top:6px" id="mw-note-tsla"></div>
@@ -7873,11 +7871,11 @@ function renderNewsFeed(nw){
   }).join("")+(items.length>FEED_MAX?`<div class="muted" style="font-size:10px">${items.length-FEED_MAX} older stories not shown here; the columns below list them.</div>`:"");
 }
 
-// ---- MACD / RSI, one page per symbol (/api/watch_macd_rsi). Display only: every figure is served
-// by the endpoint, which reads the files the record-only watcher writes; this draws it and decides
-// nothing. The symbol shown is chosen by the URL hash (#mwatch/spy), the same navigation the tabs
-// use: a link changes which symbol is drawn and nothing else. The rule is a PAPER EXPERIMENT with
-// no measured edge, and this panel says so first, in the markup and in every payload.
+// ---- MACD / RSI (/api/watch_macd_rsi). Display only: every figure is served by the endpoint, which
+// reads the files the record-only watcher writes; this draws it and decides nothing. The payload is
+// a dict keyed by symbol and the page draws the key it is asked for ("TSLA": the watcher asks for
+// TSLA only since N13, 20 Nov 2026). The rule is a PAPER EXPERIMENT with no measured edge, and this
+// panel says so first, in the markup and in every payload.
 const MW_STATE_CLS={LIVE:"pos",STALE:"neg",CLOSED:"muted","PRE-MARKET":"","NO DATA":"neg"};
 const mwNum=(v,d=2)=>(v==null||!isFinite(Number(v)))?"—":Number(v).toFixed(d);
 const mwBp=v=>(v==null||!isFinite(Number(v)))?"—":(Number(v)>=0?"+":"")+Number(v).toFixed(1)+" bp";
@@ -7911,8 +7909,7 @@ function mwProfileHtml(p){
   const pr=p.profile||{}, sp=p.shadow_params||{};
   const rows=Object.entries(pr).filter(([k])=>k!=="symbol").map(([k,v])=>[esc(k.replace(/_/g," ")),esc(String(v))]);
   Object.entries(sp).forEach(([k,v])=>rows.push([esc("shadow "+k.replace(/_/g," ")),esc(String(v))]));
-  return `<div class="cap">Profile values in force for ${esc(p.symbol)}`
-    +` (the one rule, set per symbol; SPY and QQQ equal TSLA until a per-symbol value says otherwise).</div>`
+  return `<div class="cap">Profile values in force for ${esc(p.symbol)} (the one rule).</div>`
     +mwRows(["Value","Setting"],rows,"No profile has been written yet.");
 }
 function mwSignalsHtml(p){
