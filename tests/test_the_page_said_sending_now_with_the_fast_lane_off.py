@@ -1,7 +1,7 @@
 """N16 (20 Nov 2026), page half: the Sell click and the positions chip say what the bot will do.
 
 **The mistake.** Until N16 the page said "Sell requested." and the chip said the bot "picks it up
-on its next cycle". With the fast lane on, the loop sees the request within about a second and
+on its next cycle". With the fast lane on, the loop sees the request within seconds and
 offers the sale from an exit-only pass, so "next cycle" is false; with the lane off (the
 ``manual_close_fast_lane`` row, or a loop that did not wire the poll) "Sending now" would be
 false. The route tells the page which it is: ``fast_lane`` in the Sell reply. The rows say what
@@ -76,6 +76,15 @@ def test_the_page_said_sending_now_with_the_fast_lane_off(tmp_path):
 
     unknown = _click({"resolved": True}, tmp_path)
     assert unknown == "Sell requested.", unknown
+
+
+def test_the_click_promised_a_second_the_loop_cannot_promise(tmp_path):
+    """Verifier note 2: the plan's estimate is 5-7 s to the sale (Q13: p50 at most 6 s, max at most
+    12 s, measured Friday), and a click during a tick waits for the tick. G-spy's own detail says
+    'within seconds'. The click answer says no more than that."""
+    on = _click({"resolved": True, "fast_lane": True}, tmp_path)
+    assert "within seconds" in on, on
+    assert "about a second" not in on and "within a second" not in on, on
 
 
 def test_a_refused_sell_still_said_why(tmp_path):

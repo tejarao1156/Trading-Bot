@@ -1271,7 +1271,7 @@ function mcAllChip(){
 //
 // N16 (20 Nov 2026), TEXT ONLY: the badge and the click answer say what the bot will do, from what
 // the server served, and claim nothing it did not serve. With the fast lane on the loop sees a
-// request within about a second; with it off the request waits for the next cycle. The Sell
+// request within seconds (5-7 s to the sale is the estimate, unmeasured until Friday); with it off the request waits for the next cycle. The Sell
 // route's reply carries `fast_lane` ("Sending now (fast lane)": the pass can still fail, so the page
 // never says it is selling); the rows carry `manual_close_state` (requested | sent |
 // failed), `manual_close_at`, `manual_close_detail`; `/api/account` carries `manual_close_recent` (each entry: symbol, state, requested_at, applied_at, applied_price, filled_at, seconds_to_fill)
@@ -1288,7 +1288,7 @@ function rememberSellLane(symbol,reply){
 }
 function sellReplyWords(reply){
   if(pageMarketOpen===false) return "Sell requested. The market is closed. It sells at the next open.";
-  if(reply&&reply.fast_lane===true) return "Sending now (fast lane). The bot sees the request within about a second.";
+  if(reply&&reply.fast_lane===true) return "Sending now (fast lane). The bot sees the request within seconds.";
   if(reply&&reply.fast_lane===false) return "Sell requested, queued for the next cycle.";
   return "Sell requested.";
 }
