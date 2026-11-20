@@ -390,7 +390,7 @@ def test_the_chain_log_line_no_longer_matches_the_monitor(tmp_path, caplog):
         assert re.fullmatch(
             r"webull_chain: warm priority: asked \d+ of \d+, rows held \d+ of \d+, age \(vendor stamp\) "
             r"p50 (?:\d+s|none) p90 (?:\d+s|none) max (?:\d+s|none), fetched p90 (?:\d+s|none), "
-            r"unstamped \d+", m), m
+            r"unstamped \d+, warm rows held \d+ of \d+", m), m
         # not one of the monitor's error strings either
         for error in ("rate limited (HTTP 429)", "fetch failed unexpectedly",
                       "could not count a snapshot outcome", "a snapshot batch of"):
@@ -430,6 +430,36 @@ def test_the_priority_rows_age_was_not_in_the_cycle_stats(tmp_path):
     assert refused.read() is None
     r = refused.builder.last_cycle_stats
     assert r["prio_asked"] is None and r["prio_rows"] is None and r["prio_age_p90_s"] is None
+
+
+def test_the_price_of_the_split_to_the_rest_of_the_warm_tier_was_not_logged(tmp_path, caplog):
+    """C5 of the review. 4/2 gives the rest of the warm tier a third of the batches; whether that costs the
+    book its wings and its GEX strikes was invisible, because only the window was logged. The warm
+    priority line (appended to, never reshaped: the monitor reads the ``hot ...`` line) and
+    ``last_cycle_stats`` now say how many warm rows the book holds of how many the tier has."""
+    w = _world(tmp_path, "price")
+    warm = _warm_symbols(w.rows)
+    with caplog.at_level(logging.INFO, logger="tbot.data.webull_chain"):
+        for _ in range(3):
+            book = w.read()
+            assert book is not None
+    stats = w.builder.last_cycle_stats
+    held = sum(1 for q in book.quotes if q.occ_symbol in warm)
+    assert stats["warm_tier_size"] == len(warm) and stats["warm_rows_held"] == held
+    assert 0 < held < len(warm), "the fixture's tier is too small to show a price"
+    line = [r.getMessage() for r in caplog.records if r.getMessage().startswith("webull_chain: warm priority")][-1]
+    assert line.endswith(f", warm rows held {held} of {len(warm)}"), line
+    # unknown is not zero: a refused read never reached the warm pass
+    refused = _world(tmp_path, "price_refused")
+    refused.reader.answers = {}
+    assert refused.read() is None
+    r = refused.builder.last_cycle_stats
+    assert r["warm_tier_size"] is None and r["warm_rows_held"] is None
+    # no window: the numbers are still recorded (the line is the window's, so none is written)
+    plain = _world(tmp_path, "price_plain", priority=False)
+    assert plain.read() is not None
+    assert plain.builder.last_cycle_stats["warm_tier_size"] == len(warm)
+    assert plain.builder.last_cycle_stats["warm_rows_held"] == 120
 
 
 def _restamp(world, whens):
@@ -623,7 +653,14 @@ def test_the_rest_of_the_warm_tier_stayed_inside_its_retention(tmp_path):
     arrival). On this fixture the books hold 98 percent of the warm tier on average after the warm-up at
     3/3 and 90 percent at 4/2 (the design brief's model on its own fixture: 95 and 87). The bar moves from
     90 to 85 percent: the price of N5, said here and in CLAUDE.md. A lost strike is a missing row, never a
-    stale one. A fall below 85 percent is the signal to go back to 3/3."""
+    stale one. A fall below 85 percent is the signal to go back to 3/3.
+
+    **What this bar does NOT say (review C5).** Every read in this fixture reaches the warm pass. On 19 Nov
+    about 42 percent of the reads after 10:06 did not (the hot band took the whole budget), and the review's
+    model at 58 percent of reads reaching warm gives about 0.66 held at 3/3 and 0.54 at 4/2 (a model, not
+    a measurement): this bar guards an optimistic case and says nothing about the live figure. The live
+    figure is ``warm_rows_held`` of ``warm_tier_size`` on the ``warm priority`` line and in
+    ``last_cycle_stats``, which Friday reads."""
     w = _world(tmp_path, "ret", lose_every=10)
     warm = _warm_symbols(w.rows)
     held: list[int] = []

@@ -2077,6 +2077,12 @@ class WebullChainBuilder:
             # answer was above the band's `priority_max_ask` (0 with no cap or no window; `None` until
             # the warm pass has run).
             "prio_dear": None,
+            # C5 (review, 20 Nov 2026): what the 4/2 split costs the REST of the warm tier. `warm_tier_size`
+            # is how many contracts the selected warm tier has, `warm_rows_held` how many of them the
+            # shipped book carries (cached rows included, fresh or carried). Both `None` until the warm pass
+            # has run and a book is being shipped; set whether or not the band names a priority window.
+            "warm_tier_size": None,
+            "warm_rows_held": None,
             "listing_size": len(listing),
             # `None`, never `0` (FU-2 round-2 verifier N1, "unknown is not
             # zero"): populated below, once this cycle's own answers have
@@ -2186,6 +2192,7 @@ class WebullChainBuilder:
         self.last_cycle_stats["warm_answered"] = len(warm_answers)
         self.last_cycle_stats["prio_size"] = len(prio_syms)
         self.last_cycle_stats["prio_dear"] = self._last_prio_dear
+        self.last_cycle_stats["warm_tier_size"] = len(universe.warm)
         self.last_cycle_stats["prio_asked"] = sum(1 for s in warm_asked if s in prio_syms)
         self.last_cycle_stats["prio_answered"] = sum(1 for s in warm_answers if s in prio_syms)
 
@@ -2232,6 +2239,7 @@ class WebullChainBuilder:
             if a.quote_time is not None
             and _usable_stamp(a.quote_time, ingest_ts) is None]
         self.last_cycle_stats["unusable_stamps_dropped"] = len(unusable_stamps)
+        self.last_cycle_stats["warm_rows_held"] = len(warm_only)
         if unusable_stamps:
             aware = [s for s in unusable_stamps if s.tzinfo is not None]
             log.warning(
@@ -3181,11 +3189,15 @@ class WebullChainBuilder:
             def show(v: float | None) -> str:
                 return "none" if v is None else f"{v:.0f}s"
 
+            # Appended (C5): the line keeps every earlier field in its place; the last two say how many
+            # warm rows the whole book holds of the tier, the price of the split to the rest class.
+            held, tier = stats.get("warm_rows_held"), stats.get("warm_tier_size")
             log.info(
                 "webull_chain: warm priority: asked %d of %d, rows held %d of %d, age (vendor "
-                "stamp) p50 %s p90 %s max %s, fetched p90 %s, unstamped %d",
+                "stamp) p50 %s p90 %s max %s, fetched p90 %s, unstamped %d, warm rows held %s of %s",
                 stats["prio_asked"] or 0, len(prio_syms), len(rows), len(prio_syms), show(p50),
-                show(p90), show(oldest), show(fetched_p90), len(rows) - len(ages))
+                show(p90), show(oldest), show(fetched_p90), len(rows) - len(ages),
+                "none" if held is None else held, "none" if tier is None else tier)
         except Exception:
             log.warning("webull_chain: could not write the warm priority line")
 
