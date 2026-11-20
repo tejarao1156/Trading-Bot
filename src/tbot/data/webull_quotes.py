@@ -1912,10 +1912,12 @@ is 1200"; Webull's raw reference says 1200 "(M1 supports up to 1650)". The two
 sources disagree (design F4), so the LOWER one is used until a read-only probe
 settles it (CLAUDE.md section 8)."""
 
-SHADOW_BARS_CATEGORIES = ("US_STOCK", "US_ETF")
-"""The venue categories the record-only bars lane may ask for. ``US_ETF`` is SPY and QQQ
-(`docs/audit/webull-premarket-probe-2026-10-05.json`: HTTP 200, ``delay_minutes`` 0, 200 rows
-each); ``US_STOCK`` is TSLA. Anything else is not asked."""
+SHADOW_BARS_CATEGORIES = ("US_STOCK",)
+"""The venue categories the record-only bars lane may ask for. ``US_STOCK`` is TSLA, the one
+symbol the MACD/RSI watcher still asks about (its pre-market look). ``US_ETF``, which was SPY and
+QQQ (`docs/audit/webull-premarket-probe-2026-10-05.json`), was removed on 20 Nov 2026 (N13): the
+operator does not want the watcher on SPY or QQQ, and a category that is not listed is not asked,
+whoever calls. Anything else is not asked."""
 
 SHADOW_BARS_SESSIONS = ("RTH", "PRE,RTH")
 """``RTH`` sends exactly the request the TSLA bars book sends (no session field). ``PRE,RTH``
@@ -2153,9 +2155,9 @@ class WebullQuotes:
         # lives at the vendor and is re-read by the first chain build after a
         # restart. Written by `stock_snapshot`, read by `vendor_open`.
         self._stock_prints: dict[str, tuple[StockPrint, dt.datetime]] = {}
-        # The record-only bars lane (MACD-RSI watcher: SPY, QQQ and TSLA's pre-market) gets its
+        # The record-only bars lane (the MACD-RSI watcher's TSLA pre-market look) gets its
         # OWN breaker, apart from `_bar_*` (the TSLA bars book) and `_failures` (the chain). A 429
-        # sent for a symbol nobody trades must never silence the bars the TSLA exits and the
+        # sent for a record-only look must never silence the bars the TSLA exits and the
         # MACD/RSI rule read: `test_a_watcher_429_opened_the_tsla_breaker` guards this.
         self._shadow_bars_failures = 0
         self._shadow_bars_open_until: float | None = None
@@ -3256,13 +3258,13 @@ class WebullQuotes:
 
         **Why a method of its own and not ``stock_bars_fetch``.** ``stock_bars_fetch`` is the
         TSLA bars book's reader, with the TSLA bars breaker: one HTTP 429 on it shuts the bars
-        the exits and the MACD/RSI rule read for 900 s. The watcher asks about SPY and QQQ,
-        which nothing trades, so it must be able to fail without ever touching that breaker.
+        the exits and the MACD/RSI rule read for 900 s. The watcher's pre-market look is a
+        record-only request, so it must be able to fail without ever touching that breaker.
         This method shares the credentialed client, the host and the body parser (one HTTP
         client, no new host) and shares NO failure state:
         ``test_a_watcher_429_opened_the_tsla_breaker``.
 
-        ``category`` is the venue's (``US_ETF`` for SPY and QQQ); anything outside
+        ``category`` is the venue's (``US_STOCK`` for TSLA); anything outside
         :data:`SHADOW_BARS_CATEGORIES` is not asked. ``sessions`` ``RTH`` is the request the TSLA
         book sends; ``PRE,RTH`` adds the venue's ``trading_sessions`` and keeps the rows the
         venue tags ``PRE`` as well (the pre-market analysis; the series then holds extended-hours

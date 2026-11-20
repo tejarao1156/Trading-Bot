@@ -53,6 +53,7 @@ def _row(**over) -> dict:
         "greeks_source": "vendor", "greeks_solved_at": None, "solved_rate": None,
         "solved_rate_source": None, "quoted_at": QUOTED_AT, "quote_age_s": 30.0,
         "field_sources": None, "recorded_at": taken,
+        "fetched_at": None, "carried": None,
     }
     row.update(over)
     return row

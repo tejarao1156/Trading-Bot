@@ -92,6 +92,7 @@ def _row(*, true_at: dt.datetime, bid: float | None, ask: float | None,
         "quoted_at": true_at if age_is_measured else None,
         "quote_age_s": age_s if age_is_measured else None,
         "field_sources": None, "recorded_at": taken,
+        "fetched_at": None, "carried": None,
     }
 
 

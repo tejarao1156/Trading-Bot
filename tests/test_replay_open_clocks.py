@@ -92,6 +92,7 @@ def _row(*, ingest: dt.datetime, und: float, occ: str, bid: float | None,
         "greeks_source": "vendor", "greeks_solved_at": None, "solved_rate": None,
         "solved_rate_source": None, "quoted_at": None, "quote_age_s": None,
         "field_sources": None, "recorded_at": ingest,
+        "fetched_at": None, "carried": None,
     }
 
 

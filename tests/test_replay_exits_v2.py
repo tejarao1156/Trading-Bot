@@ -228,6 +228,7 @@ def _book_row(*, true_at: dt.datetime, spot: float | None, bid: float = 2.00,
         "solved_rate": 0.04, "solved_rate_source": "treasury",
         "quoted_at": None, "quote_age_s": None,
         "field_sources": None, "recorded_at": taken,
+        "fetched_at": None, "carried": None,
     }
 
 

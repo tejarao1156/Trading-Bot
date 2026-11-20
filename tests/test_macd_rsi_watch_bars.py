@@ -133,10 +133,6 @@ def test_the_watcher_asked_for_a_category_it_does_not_watch():
         assert category_for(gone) is None, gone
 
 
-@pytest.mark.skipif(
-    "US_ETF" in SHADOW_BARS_CATEGORIES,
-    reason="pending G-chain's N13 edit of webull_quotes.py: SHADOW_BARS_CATEGORIES still lists "
-           "US_ETF in this worktree; the test runs at the join")
 def test_the_watcher_lane_asked_for_an_etf_category():
     """The lane's own list of categories is the last door: with SPY and QQQ gone (N13, 20 Nov
     2026) the ETF category is not asked, whoever calls, so a future edit cannot revive the request

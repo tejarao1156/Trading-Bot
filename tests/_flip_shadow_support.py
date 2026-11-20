@@ -300,6 +300,7 @@ def _row(s: Snap, symbol: str, *, day: dt.date, source: str | None = None) -> di
         "greeks_source": "vendor", "greeks_solved_at": None, "solved_rate": None,
         "solved_rate_source": None, "quoted_at": None, "quote_age_s": q.age,
         "field_sources": None, "recorded_at": s.ingest,
+        "fetched_at": None, "carried": None,
     }
 
 

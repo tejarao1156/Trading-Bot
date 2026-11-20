@@ -12160,6 +12160,10 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                 # next session), the rest get the remainder, both stalest first; no request is
                 # added and the hot band is untouched. Only while `long_term_enabled` (a prod profile
                 # pins it off, so prod passes no window); with it off the warm tier is as it was.
+                # N23 P3, 20 Nov 2026: a window contract whose last cached ask (received within 900 s)
+                # is above `long_term_max_cost_per_contract` / 100 x 1.25 goes to the rest class:
+                # it orders requests only and never prices a trade or an exit. Rollback of P3 alone:
+                # remove the `priority_max_ask` key below and restart.
                 # Not locked to paper in code: nothing here reads the profile. Rollback: remove the
                 # second `**` expression below (the band then names no window) and restart.
                 band=SelectionBand(
@@ -12169,7 +12173,9 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                     **({"priority_min_dte": int(config["long_term_min_dte"]),
                         "priority_max_dte": int(config["long_term_max_dte"]),
                         "priority_delta_min": float(config["single_leg_delta_min"]),
-                        "priority_delta_max": float(config["single_leg_delta_max"])}
+                        "priority_delta_max": float(config["single_leg_delta_max"]),
+                        "priority_max_ask": float(config["long_term_max_cost_per_contract"])
+                        / 100.0 * 1.25}
                        if config.get("long_term_enabled") is True else {})),
             )
         else:

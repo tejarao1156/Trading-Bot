@@ -263,6 +263,7 @@ def _row(s: S, occ: str, *, day: dt.date, source: str | None = None) -> dict:
         "greeks_source": "vendor", "greeks_solved_at": None, "solved_rate": None,
         "solved_rate_source": None, "quoted_at": None, "quote_age_s": s.quote_age_s,
         "field_sources": None, "recorded_at": s.ingest,
+        "fetched_at": None, "carried": None,
     }
 
 
