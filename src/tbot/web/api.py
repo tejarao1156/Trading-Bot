@@ -10317,6 +10317,11 @@ def create_app(state: DashboardState) -> FastAPI:
         budget = basis * float(state.config.get("daily_friction_budget_fraction", 0))
         cap, cap_basis = _per_trade_cap(state, book, marks)
         try:
+            manual_close_recent = _manual_close_recent(state, now_)
+        except Exception:                    # a Sell hint never takes the account panel down
+            log.exception("the manual_close_recent block of /api/account could not be built")
+            manual_close_recent = None       # an explicit unknown, never [] ("no sales")
+        try:
             capital_block = _capital_block(state, pf, book, marks)
         except Exception:                    # an extra block never takes the account panel down
             log.exception("the capital block of /api/account could not be built")
@@ -10387,7 +10392,7 @@ def create_app(state: DashboardState) -> FastAPI:
             # N16 slice 1 (20 Nov 2026): the last five Sell requests of the last 24 hours, so a
             # sale that is "filled" stays on the page after its lot has left /api/positions.
             # `None` means the table could not be read; `[]` means read, none.
-            "manual_close_recent": _manual_close_recent(state, now_),
+            "manual_close_recent": manual_close_recent,
         }
         # The book is exactly as old as its OLDEST mark: said once, beside the equity it
         # qualifies. Only the lots that HAVE a mark are dated (`unpriceable` names the rest),

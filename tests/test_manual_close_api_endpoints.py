@@ -455,3 +455,23 @@ def test_a_fill_id_that_points_at_no_fill_was_served_as_a_latency(tmp_path):
                         applied_price=8.95, fill_id="not-a-fill")
     one = _recent(conn)[0]
     assert one["seconds_to_fill"] is None and one["applied_price"] == 8.95
+
+
+# ------------------------------------------------ S6: the Sell hint never takes the account down
+def test_a_failed_sell_read_took_the_account_panel_down(tmp_path, monkeypatch):
+    """An unforeseen failure in the new ``manual_close_recent`` read must not raise out of
+    ``/api/account`` (cash, equity and the friction bar share that route), and must not read as
+    ``[]`` ("no sales"): it is an explicit unknown, ``null``, and the rest of the panel is served."""
+    from tbot.web import api as api_mod
+
+    conn, _path = _client(tmp_path)
+
+    def boom(state, now):
+        raise RuntimeError("an unforeseen value in a hand-written row")
+
+    monkeypatch.setattr(api_mod, "_manual_close_recent", boom)
+    resp = TestClient(create_app(_state(conn))).get("/api/account")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["available"] is True and "cash" in body and "equity" in body
+    assert body["manual_close_recent"] is None
