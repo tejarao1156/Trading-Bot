@@ -1647,7 +1647,9 @@ class Engine:
     """OCC symbols the operator asked, via ``python -m tbot.ops.manual_close``, to be closed now.
 
     OPERATOR-MANUAL-CLOSE (9 Nov 2026, paper account only). *Writer:* ``Application``, once per
-    cycle, BEFORE the exit stage runs: it reads every ``status='pending'`` row of
+    cycle, BEFORE the exit stage runs (and, since N16 on 20 Nov 2026, again just before each
+    exit-only pass, and through :attr:`manual_close_refresh` at the top of a cycle's exit stage):
+    it reads every ``status='pending'`` row of
     ``manual_close_request`` through its own DB connection (``Engine`` holds none) and sets this
     attribute whole -- never mutated in place, so a cycle that reads it mid-iteration never sees
     a half-built set. *Reader:* :meth:`_run_exits`, at the top of each position's own handling,

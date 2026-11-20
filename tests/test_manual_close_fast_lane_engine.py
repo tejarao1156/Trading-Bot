@@ -259,6 +259,22 @@ def test_a_manual_sale_was_priced_off_a_two_minute_old_quote():
     assert intent.limit_price == pytest.approx(8.85), intent.limit_price   # 3 ticks of $0.05
 
 
+def test_the_lane_trusted_a_book_quote_that_was_not_old_enough_to_read():
+    """The read is FORCED in the pass: a book quote only 2 s old (inside the 30 s bound a cycle
+    accepts without a read) is not trusted either, because the pass has no cycle's own book behind
+    it and a quote that fresh may still be one print behind the venue. The sale is struck from the
+    read's bid (9.00), not the book's (9.50)."""
+    fresh = dataclasses.replace(chain_quote(OCC, bid=9.50, ask=9.70, last=9.60),
+                                quoted_at=OPEN - dt.timedelta(seconds=2))
+    reads = Reads(good_read(bid=9.00, ask=9.20))
+    eng, _pf, broker, _ = make(reads=reads)
+    eng.last_snapshot = snapshot_of(fresh)
+    eng.run_requested_exits(OPEN, [OCC])
+    assert reads.calls == [[OCC]], "a 2 s old book quote was trusted without the forced read"
+    intent, _key = broker.submitted[0]
+    assert intent.meta["printed_bid"] == 9.00 and intent.meta["book"].startswith("webull held read")
+
+
 def test_a_manual_sale_in_a_cycle_named_the_age_of_the_quote_it_was_sold_off():
     """In a normal cycle the manual rung still sells off the book (the lane is off), but the finding
     names the age: "priced off a quote 119s old". Reporting only; the order goes."""
@@ -420,6 +436,29 @@ def test_a_lot_nobody_asked_to_sell_was_sold_by_the_pass():
     assert by[OCC].outcome == "closed" and by[OCC2].outcome == "failed", by
     assert "no pending" in by[OCC2].words, by[OCC2].words
     assert eng._unfilled_exit_cycles[OCC2] == 4 and eng._unsent_exit_cycles[OCC2][0] == 3
+
+
+def test_the_pass_wrote_lines_for_lots_it_was_not_asked_about():
+    """``only`` keeps every other lot out of the loop entirely: not read, not sold, and no exit
+    line written for it (a "no fresh read" line for a lot nobody asked about would read as a
+    failed Sell on the next page)."""
+    reads = Reads(good_read())
+    eng, _pf, _broker, _ = make(reads=reads, lots=(OCC, OCC2), requested=(OCC,))
+    lines = eng._run_exits(OPEN, {}, None, 0.0, only=frozenset({OCC}), lane=True)
+    assert lines and all(line.startswith(OCC) for line in lines), lines
+    assert reads.calls == [[OCC]]
+
+
+def test_the_book_was_not_asked_whether_the_lot_was_gone():
+    """The book is the authority on ``closed``: a line that says ``closed`` over a lot still held is
+    ``sent``; a lot that is gone is ``closed`` whatever its last line said (a stop sold it)."""
+    eng, pf, _broker, _ = make(reads=Reads(good_read()))
+    line = f"{OCC} operator_manual: x [closed] @simulator"
+    assert eng._manual_verdict(OCC, [line])[0] == "sent"
+    pf.apply_fill(Fill(occ_symbol=OCC, quantity=-1, price=9.5, fees=0.0, filled_at=OPEN,
+                       spread_at_fill=0.04, venue="simulator"), fill_key="sold-by-a-stop")
+    failed = f"{OCC} operator_manual: x [no quote to sell against] @simulator"
+    assert eng._manual_verdict(OCC, [failed])[0] == "closed"
 
 
 def test_a_lot_the_caller_did_not_name_was_sold_by_the_pass():
@@ -646,6 +685,8 @@ def test_a_host_sleep_inside_the_pass_sent_an_order():
     assert out.outcome == "failed"
     assert eng.reconciled is False, "the next cycle was not made to reconcile first"
     assert OCC not in eng._exit_outcome_unknown, "a refusal made before the send was called unknown"
+    assert OCC not in eng._deferred_exit_cycles, (
+        "a send the clock guard refused was counted as an exit held back by a standing sell")
 
 
 def test_the_pass_did_not_restore_the_cycles_stopwatch():

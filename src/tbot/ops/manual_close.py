@@ -13,13 +13,20 @@ imports nothing from here.
     python -m tbot.ops.manual_close SYMBOL [--reason TEXT] [--dry-run]
     python -m tbot.ops.manual_close --list
 
-Writing a request does not sell anything by itself. The running bot picks it up on its next
-cycle (about a minute, no restart) through ``Application._apply_manual_close_requests``, which
-hands it to ``Engine.manual_close_requested``; the exit stage then short-circuits that one lot
-straight to ``ExitReason.OPERATOR_MANUAL`` and sells it through the EXACT same order-building
-code every other exit reason already uses -- never a second, parallel way to submit a sell
-order. A restart replays nothing special here: the row stays ``pending`` on disk and is picked
-up again on the next cycle after boot.
+Writing a request does not sell anything by itself. The running bot reads the table through
+``Application._apply_manual_close_requests`` and hands the symbol to
+``Engine.manual_close_requested``; the exit stage then short-circuits that one lot straight to
+``ExitReason.OPERATOR_MANUAL`` and sells it through the EXACT same order-building code every
+other exit reason already uses -- never a second, parallel way to submit a sell order.
+
+**When.** While the market is open and the bot holds a lot, the loop looks at the table about
+once a second (N16, 20 Nov 2026, switch ``manual_close_fast_lane``, paper only) and runs an
+exit-only pass for the requested lot (``Engine.run_requested_exits``): the venue is reconciled,
+the contract is read once, and the sale goes out, within seconds. When the pass cannot run (the
+switch is off, the read gave no fresh price, the market is closed, the bot has just restarted)
+the request waits for the next cycle (about a minute, no restart), which sells it as it always
+did. A restart replays nothing special here: the row stays ``pending`` on disk and is picked up
+again after boot.
 
 It is safe while the bot runs: a write is one ``BEGIN IMMEDIATE`` transaction of a few rows
 against the bot's five-second busy timeout; ``--list`` and ``--dry-run`` open the ledger
@@ -169,8 +176,9 @@ def _request(conn: sqlite3.Connection, cfg: dict, at: dt.datetime, emit, *,
         return 0
     emit(f"recorded: manual-close request #{row.id} for {occ_symbol}, requested "
          f"{row.requested_at}" + (f", reason: {reason}" if reason else "") +
-         ". The bot applies it on its next cycle (about a minute); a restart replays "
-         "nothing special -- the row stays pending until the bot picks it up.")
+         ". While the market is open the bot sells it within seconds; otherwise at its "
+         "next cycle (about a minute). A restart replays nothing special -- the row stays "
+         "pending until the bot picks it up.")
     return 0
 
 
