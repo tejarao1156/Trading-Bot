@@ -1,7 +1,8 @@
 """The CLAUDE.md entries written at the join of 20 Nov 2026, held to his words and to the code.
 
-Four entries went in at the join: the Webull chain's wall, the 4/2 warm split, the fetched-at and
-carried flag and the cost-capped warm window (N4, N5, N22 a, N23 P3, section 2); the MACD/RSI
+Four entries went in at the join: the Webull chain's 4/2 warm split, the fetched-at and carried
+flag and the cost-capped warm window, with the read wall (N4) built and CUT (N5, N22 a, N23 P3,
+N4 cut, section 2); the MACD/RSI
 watcher without SPY and QQQ and its request wall (N13, N3b, section 2); the late-cycle line and the
 after-tick budget (N2, N3a, section 2); and the Sell button's fast lane (N16 slice 1, section 4).
 Four older texts gained a dated line and none was rewritten: the R4 sentence about the wait (a
@@ -171,7 +172,7 @@ def _joined(path: str, marker: str) -> bool:
 
 
 JOINED = {
-    "G-chain": _joined("src/tbot/data/webull_chain.py", "CHAIN_WALL_MARGIN_S"),
+    "G-chain": _joined("src/tbot/data/webull_chain.py", "priority_max_ask"),
     "G-spy": _joined("src/tbot/shadow_learning/research/macd_rsi_watcher.py",
                      "WATCHER_BARS_DEADLINE_S"),
     "G-loop": _joined("src/tbot/app.py", "LANE_POLL_S"),
@@ -201,7 +202,7 @@ def test_a_quotation_was_dated_with_the_wrong_clock():
     stamps = {
         "chain": ("10:42:47 ET", "13:19:09 ET", "13:23:15 ET", "14:06:50 ET", "14:09:52 ET",
                   "10:23:57 ET", "10:40:24 ET", "11:54:39 ET", "01:12:23 ET", "01:15 ET",
-                  "10:15:45 ET", "10:20:19 ET", "10:43:14 ET", "14:07:16 ET"),
+                  "10:15:45 ET", "10:20:19 ET", "10:43:14 ET", "14:07:16 ET", "13:51 ET"),
         "watcher": ("11:07:28 ET", "11:18:29 ET", "11:24:23 ET", "11:41:46 ET", "10:23:57 ET",
                     "11:07:04 ET"),
         "loop": ("10:07:09 ET", "10:42:47 ET", "10:23:57 ET", "10:15:45 ET", "11:07:04 ET"),
@@ -287,8 +288,7 @@ def test_the_chain_entry_said_it_was_locked_to_paper_when_the_code_does_not_lock
     assert "**Not locked to paper in code, said plainly.**" in LOOP
     assert "(not locked to paper in code, said plainly: no row, no `TBOT_*` variable)" in SELL
     config_source = _source("src/tbot/config.py")
-    for name in ("WARM_PRIORITY_BATCHES", "CHAIN_WALL_MARGIN_S", "SLOW_REQUEST_S", "WAIT_SLICE_S",
-                 "STALL_LAG_S", "WATCHER_BARS_DEADLINE_S", "HISTORY_DEADLINE_FACTOR",
+    for name in ("WARM_PRIORITY_BATCHES", "WATCHER_BARS_DEADLINE_S", "HISTORY_DEADLINE_FACTOR",
                  "MIN_REQUEST_ROOM_S", "TAIL_RESERVE_S", "TAIL_NETWORK_MIN_ROOM_S",
                  "TAIL_LOCAL_MIN_ROOM_S", "TAIL_MAX_CONSECUTIVE_SKIPS", "LATE_LINE_TOLERANCE_S",
                  "MIN_FORCED_STAGE_S", "LANE_POLL_S", "LANE_MIN_GAP_S", "LANE_MAX_READ_ATTEMPTS",
@@ -297,60 +297,74 @@ def test_the_chain_entry_said_it_was_locked_to_paper_when_the_code_does_not_lock
 
 
 def test_the_r4_sentence_was_deleted_instead_of_corrected():
-    """The wrong sentence stays, with a pointer, and a dated correction line follows the entry."""
+    """The wrong sentence stays, with a pointer, and a dated correction line follows the entry. The
+    correction says the fix (N4) was cut and carried to Friday, and does not describe a wall as
+    shipped."""
     sentence = ("The cycle waits at most the budget plus one request's worst case, as before "
                 "(requests in flight overlap; each ends by its own read timeout).")
     assert sentence in R4
     assert sentence + " [This sentence is wrong. See the correction of 20 Nov 2026 at the end of " \
                       "this entry.]" in R4
-    assert "*Correction, 20 Nov 2026 (N4).*" in R4
-    assert "is wrong, and it stays here as the record of what was written on 17 Nov" in R4
+    start = R4.index("*Correction, 20 Nov 2026 (N4, cut).*")
+    correction = R4[start:]
+    assert "is wrong for the code as it runs, and it stays here as the record of what was written " \
+           "on 17 Nov" in correction
     assert "a DNS lookup has no timeout, a trickle of bytes never trips a read timeout, and a host " \
-           "pause stops every thread" in R4
-    assert R4.index(sentence) < R4.index("*Correction, 20 Nov 2026 (N4).*")
+           "pause stops every thread" in correction
+    assert "on 18 Nov at 15:03 ET one read took 103.9 s" in correction
+    assert "It was cut from that night's build and is carried to Friday as plan row F-N4" in correction
+    assert "Until it is built the sentence stays wrong and nothing bounds a read" in correction
+    for shipped in ("now bounds the wait", "The wall that now", "what happens at it"):
+        assert shipped not in correction, shipped
+    assert R4.index(sentence) < start
 
 
-def test_the_breaker_corner_was_claimed_never_earlier():
-    """The builder's hand-off says an abandoned request's late failure gives "a later breaker,
-    never an earlier one". A failure counted after the success behind it reset the streak leaves
-    the streak one higher than R4's send order, so one failure sooner is possible. The entry says
-    so and does not repeat the claim."""
-    assert "**One corner is not proven.**" in CHAIN
-    assert "so the breaker can open one failure sooner than R4's rule" in CHAIN
-    assert "The builder's hand-off calls this \"a later breaker, never an earlier one\". This entry " \
-           "does not repeat that claim" in CHAIN
-    assert "The breaker never opens earlier than" not in CHAIN
-    assert "a 429 holds the breaker for 900 s whatever came before it" in CHAIN
-    assert "Nothing more is sent after a 429, as the 18 Nov entry says" in CHAIN
-
-
-def test_the_abandoned_worker_limit_and_the_private_names_were_left_out():
-    for words in ("never more than 6 requests are inside the reader at once, abandoned ones counted",
-                  "There is no age limit that frees a lane, on purpose",
-                  "`concurrent.futures.thread._threads_queues` and `threading._shutdown_locks`",
-                  "the old behaviour (the exit waits) stands",
-                  "`test_a_stuck_worker_delayed_the_interpreter_exit` fails",
-                  "`last_refusal` says the limit is ours and not the vendor's",
-                  "The wall is longer than the engine's 15 s ingest budget",
-                  "so a read that hits the wall always skips news",
-                  "The contract listing pages, the stock snapshot", "the one-at-a-time path",
-                  "Item 12 (keep the connection open, a longer timeout) is not built"):
+def test_the_chain_entry_said_the_wall_shipped_when_it_was_cut():
+    """N4 was built, verified twice and cut at 13:51 ET on 20 Nov (the integrator's decision). The
+    entry describes only what joined, says N4 is not in the build, says why, and says the long reads
+    are not fixed. Held to the code: no wall, no abandon logic and no header lane is on the tree."""
+    for words in ("**N4, the read wall, was built, verified twice and CUT. It is not in this build.**",
+                  "The first independent verifier's report reads NOT VERIFIED",
+                  "The second reads VERIFIED WITH NOTES: both rules held, and the notes are the cost",
+                  "the new code sent 90 requests to the hung host where R4 sends 36",
+                  "because it has no back-off ladder there",
+                  "An abandoned half-open probe closed the breaker optimistically, so the next read "
+                  "sent 6 requests where R4 sends 0",
+                  "The held-read and watch gates were released after a wall",
+                  "**The integrator cut N4 at 13:51 ET on 20 Nov** (the integrator's decision, not "
+                  "the operator's words) and carried it to Friday as plan row F-N4",
+                  "the dispatcher still waits for its requests with no time limit",
+                  "The 103.9 s read of 18 Nov at 15:03 ET, and the 126 s read the integrator named "
+                  "(the integrator's figure, not checked here), are NOT fixed by this build",
+                  "Nothing in it bounds a read",
+                  "The work is kept whole on the branch `ll/n-chain` (head `a2a08ba2`)",
+                  "a 429 opens the reader's breaker for 900 s, and the dispatcher waits with no time "
+                  "limit", "That any change here makes Webull faster, or bounds a read"):
         assert words in CHAIN, words
+    for gone in ("`CHAIN_WALL_MARGIN_S` (10 s", "snapshot timing: requests R", "abandoned ticket (a)",
+                 "`EDGE_HEADERS` (`Date`", "never more than 6 requests are inside the reader",
+                 "**One corner is not proven.**"):
+        assert gone not in CHAIN, f"the chain entry describes cut code again: {gone}"
+    chain_source = _source("src/tbot/data/webull_chain.py")
+    quotes_source = _source("src/tbot/data/webull_quotes.py")
+    for name in ("CHAIN_WALL_MARGIN_S", "_drain_abandoned", "end_failure_run", "SLOW_REQUEST_S",
+                 "WAIT_SLICE_S", "STALL_LAG_S", "def abandon("):
+        assert name not in chain_source, f"webull_chain.py holds {name}: N4 is back, rewrite the entry"
+    for name in ("EDGE_HEADERS", "end_failure_run"):
+        assert name not in quotes_source, f"webull_quotes.py holds {name}: N4 is back"
+    assert not (ROOT / "tests" / "test_webull_chain_read_deadline.py").exists()
 
 
 def test_the_monitors_lines_were_said_to_have_changed():
     """The three lines the data-quality monitor reads, and `hot coverage`, are byte for byte as
-    before. The new lines are the entry's own. The warm priority line only gains a tail."""
-    assert "**The monitor's lines are unchanged:**" in CHAIN
-    for words in ("`hot ... requests in`", "`option snapshots this read`",
-                  "`option snapshots at boot`", "`hot coverage`", "`READ_OK`",
-                  "`webull_chain: snapshot timing: requests R", "`webull_chain: slow snapshot request",
-                  "`webull_chain: chain read wall reached (Ns)",
-                  "`webull_chain: snapshot response headers: ..`",
-                  "`EDGE_HEADERS` (`Date`, `Age`, `X-Cache`, `Via`",
-                  "The `warm priority` line gains `, warm rows held H of T` at its end",
-                  "never by `app.py`"):
+    before. The warm priority line only gains a tail (`warm rows held H of T`)."""
+    for words in ("`warm rows held H of T` at the end of the `warm priority` line",
+                  "The three lines the data-quality monitor reads, and `hot coverage`, are byte for "
+                  "byte as before"):
         assert words in CHAIN, words
+    source = _source("src/tbot/data/webull_chain.py")
+    assert "warm priority: asked %d of %d, rows held %d of %d" in source
+    assert "unstamped %d, warm rows held %s of %s" in source
 
 
 def test_n22_was_written_as_a_fix_of_the_readers():
@@ -374,10 +388,11 @@ def test_p3_and_n5_numbers_were_written_without_their_model_label():
                   "(722 s to 662 s, still more than twice R9's 300 s)", "(0.66 to 0.54)",
                   "a missing strike, not a stale one", "Q5, more warm requests per read, is not built",
                   "`SelectionBand.priority_max_ask`", "$12.50", "(unknown is not dear)",
-                  "It changes the ORDER only. It sends no new request",
-                  "`test_the_cost_cap_was_read_from_the_wrong_key` was written to fail until it is "
-                  "there", "a model fitted to one day", "**Not claimed.** That the wall or any "
-                  "change here makes Webull faster",
+                  "It changes the ORDER only. It sends no new request, and it never prices a trade or "
+                  "an exit",
+                  "`test_the_cost_cap_was_read_from_the_wrong_key` pins it", "a model fitted to one day", "**Not claimed.** That any change here "
+                  "makes Webull faster, or bounds a read",
+                  "`last_cycle_stats[\"prio_dear\"]` says how many rows P3 moved. It is not logged",
                   "That data arrives all day: his 14:06:50 ET question has the answer no"):
         assert words in CHAIN, words
 
@@ -400,7 +415,13 @@ def test_the_rollbacks_were_written_as_settings_rows_when_they_are_branches():
     assert "P3 alone is one key: remove `priority_max_ask` from the `app.py` hunk, then restart" \
         in CHAIN
     assert "Both are a code change and a restart, not a settings row" in CHAIN
-    assert "Revert N3b (`59675ed8`) FIRST and N13 (`97bf95c9`) second" in WATCHER
+    for words in ("`git revert --no-commit` with ALL the commits of the item",
+                  "N3b only: `378b777b ccaa4c5c 59675ed8` (clean)",
+                  "N3b and N13: `2c7dc0cc 378b777b ccaa4c5c 59675ed8 97bf95c9` (clean, 15 files)",
+                  "`git revert 59675ed8` alone CONFLICTS",
+                  "not on the join head"):
+        assert words in WATCHER, words
+    assert "N3b alone reverts cleanly" not in WATCHER
     assert "`bars_deadline_s=None` is NOT the full rollback of N3" in WATCHER
     assert "The `room_s` skip belongs to N3a and survives it" in WATCHER
     assert "N2 and N3a are one commit on the group's branch (`ffc08df8`) and revert on their own" \
@@ -470,8 +491,18 @@ def test_the_sell_entry_hid_its_known_limits():
                   "Its cost is not measured on the live host",
                   "A 429 on the pass's read opens the shared breaker for 900 s",
                   "**Not built.** Slice 2", "**Not claimed:** that the Sell is \"instant\"",
-                  "the join verifier of the plan (B16v) has not run as this is written"):
+                  "**After a lane pass, the resolve and the second pickup wait for the shared write "
+                  "lock with no bound**", "(the loop verifier's note N-1)",
+                  "measured +1.6 to +4.5 s with a 10 s hold",
+                  "The baseline cycle's own pre-tick pickup of the request table has the same "
+                  "unbounded wait", "Carried to Friday as plan row F-L1b",
+                  "**The 8 s room rule bounds a slow pass but does not remove it** (the loop "
+                  "verifier's note N-2)", "can still end up to about 8 s past the deadline",
+                  "The result of the plan's join verifier (B16v) is not part of this entry",
+                  "the independent verifiers' reports for the exit part (at `b2595f89`) and for the "
+                  "loop part both read VERIFIED WITH NOTES"):
         assert words in SELL, words
+    assert "has not run as this is written" not in SELL
 
 
 def test_the_watcher_entry_said_spy_and_qqq_were_traded():
@@ -485,8 +516,19 @@ def test_the_watcher_entry_said_spy_and_qqq_were_traded():
                   "the watcher was not the slow step",
                   "there was no HTTP 429 on 17, 18 or 19 Nov",
                   "`MACD_RSI_WATCH_PINNED` holds `macd_rsi_watch_enabled` false on a prod profile",
-                  "`watcher_allowed` refuses a prod profile and any real-money credentials"):
+                  "`watcher_allowed` refuses a prod profile and any real-money credentials",
+                  "**The deadline is 15 s, never 8 s.**",
+                  "After N13 every request the watcher sends is for more than 200 bars (1,200 for "
+                  "the history, 400 for each look), so the 15 s deadline applies to all of them",
+                  "the 8 s base is never the deadline in production",
+                  "the verifier measured a hung request holding a cycle 15.02 s",
+                  "With `room_s` the wait is the smaller of 15 s and `room_s` less 1 s",
+                  "the guard test `test_the_watcher_lane_asked_for_an_etf_category` no longer skips: "
+                  "it fails if `US_ETF` returns"):
         assert words in WATCHER, words
+    for stale in ("`WATCHER_BARS_DEADLINE_S` is 8 s", "waits on an event for 8 s", "a request waits 8 s",
+                  "FIRST and N13"):
+        assert stale not in WATCHER, f"the watcher entry says {stale!r} again"
     assert cfg.MACD_RSI_WATCH_PINNED == {"macd_rsi_watch_enabled": False}
 
 
@@ -506,30 +548,48 @@ def test_the_loop_entry_said_the_budget_could_skip_a_step_that_must_run():
 @needs("G-chain")
 def test_the_chain_constants_were_not_the_ones_the_entry_names():
     """Read from the source text: tests/conftest.py sets CHAIN_CONCURRENCY to 1 at run time for
-    every test that does not ask for the real value."""
+    every test that does not ask for the real value. Only what joined is named: N5, N22 (a), P3."""
     from tbot.data.chain import OptionQuote
-    from tbot.data.webull_quotes import EDGE_HEADERS
     from tbot.storage.option_book import SCHEMA
 
     source = _source("src/tbot/data/webull_chain.py")
-    for line in ("WARM_PRIORITY_BATCHES = 4", "BUDGET_S = 10.0", "CHAIN_WALL_MARGIN_S = 6.0",
-                 "CHAIN_CONCURRENCY = 6", "SLOW_REQUEST_S = 5.0", "WAIT_SLICE_S = 1.0",
-                 "STALL_LAG_S = 1.5", "WARM_MAX_AGE_S = 900.0"):
+    for line in ("WARM_PRIORITY_BATCHES = 4", "CHAIN_CONCURRENCY = 6", "WARM_MAX_AGE_S = 900.0"):
         assert re.search(rf"^{re.escape(line)}$", source, re.M), line
-    assert EDGE_HEADERS == ("Date", "Age", "X-Cache", "Via")
     assert [f.name for f in SCHEMA][-2:] == ["fetched_at", "carried"]
     fields = OptionQuote.__dataclass_fields__
     assert fields["fetched_at"].default is None and fields["carried"].default is None
     assert re.search(r"^    priority_max_ask: float \| None = None$", source, re.M)
-    for words in ("(10 s + 6 s = 16 s)", "`WAIT_SLICE_S` (1 s)", "(5 s)", "`CHAIN_CONCURRENCY` (6)",
-                  "`WARM_PRIORITY_BATCHES` was 3 and is 4"):
+    for words in ("`WARM_PRIORITY_BATCHES` was 3 and is 4",
+                  "`OptionQuote.fetched_at` and `OptionQuote.carried`",
+                  "`carried` is `True` for a warm row copied from an earlier read",
+                  "and `None` for a source that never says",
+                  "so a source that never says is NULL in the book",
+                  "`SelectionBand.priority_max_ask`"):
         assert words in CHAIN, words
+    assert "warm_tier_size" in source and "warm_rows_held" in source and "prio_dear" in source
+
+
+def test_the_priority_cap_was_not_the_one_the_entry_names():
+    """`app.build` passes `long_term_max_cost_per_contract` / 100 x 1.25, in the second `**`
+    expression of the `band=` call, only while `long_term_enabled` is true."""
+    app_source = _source("src/tbot/app.py")
+    assert '"priority_max_ask": float(config["long_term_max_cost_per_contract"])' in app_source
+    assert "/ 100.0 * 1.25}" in app_source
+    assert float(cfg.DEFAULTS["long_term_max_cost_per_contract"]) / 100.0 * 1.25 == 12.5
+    assert "(the $1,000 cap gives $12.50)" in CHAIN
+
+
+def test_every_group_the_entries_describe_is_on_this_tree():
+    """The entries describe the joined build. A group left out of the join (N4 was cut inside
+    G-chain: its entry says so) must be said in its entry, and this file must then be edited. With
+    all four joined no code tie above is skipped."""
+    assert JOINED == {"G-chain": True, "G-spy": True, "G-loop": True, "G-page": True}, JOINED
 
 
 @needs("G-spy")
 def test_the_watcher_constants_were_not_the_ones_the_entry_names():
     source = _source("src/tbot/shadow_learning/research/macd_rsi_watcher.py")
-    assert re.search(r"^WATCHER_BARS_DEADLINE_S = 8\.0$", source, re.M)
+    assert re.search(r"^WATCHER_BARS_DEADLINE_S = 8\.0$", source, re.M)  # the base, never the deadline
     assert re.search(r"^HISTORY_DEADLINE_FACTOR = 15\.0 / 8\.0$", source, re.M)
     assert re.search(r"^MIN_REQUEST_ROOM_S = 2\.0$", source, re.M)
     compute = _source("src/tbot/shadow_learning/compute/macd_rsi_watch.py")
@@ -537,9 +597,13 @@ def test_the_watcher_constants_were_not_the_ones_the_entry_names():
     assert re.search(r"^SHADOW_SYMBOLS(?:: tuple\[str, \.\.\.\])? = \(\)$", compute, re.M)
     bars = _source("src/tbot/data/watch_bars.py")
     assert '"TSLA": "US_STOCK"' in bars and "class ShadowBarReader" not in bars
-    for words in ("`WATCHER_BARS_DEADLINE_S` is 8 s", "`HISTORY_DEADLINE_FACTOR` is 15/8",
+    assert 8.0 * (15.0 / 8.0) == 15.0
+    for words in ("`HISTORY_DEADLINE_FACTOR` (15/8) lengthens the deadline of any request for more "
+                  "than 200 bars to 15 s, from the base `WATCHER_BARS_DEADLINE_S` (8 s)",
                   "`MIN_REQUEST_ROOM_S` is 2 s"):
         assert words in WATCHER, words
+    quotes_source = _source("src/tbot/data/webull_quotes.py")
+    assert re.search(r'^SHADOW_BARS_CATEGORIES = \("US_STOCK",\)$', quotes_source, re.M)
 
 
 @needs("G-loop")
@@ -603,7 +667,7 @@ def test_an_entry_was_filed_under_the_wrong_section():
                             at("- **Loop timing, 20 Nov 2026:"))
     assert at("- **Webull chain concurrency (R4)") < nine_b < chain < watcher < loop \
         < at("## 3. The model boundary")
-    assert at("*Correction, 20 Nov 2026 (N4).*") < nine_b
+    assert at("*Correction, 20 Nov 2026 (N4, cut).*") < nine_b
     halts = at("- **No loss-triggered halt on paper")
     sell = at("- **The Sell button sells within seconds")
     assert at("*Held-contract read at the exit stage") < at("*Amended 20 Nov 2026 (N16 slice 1, the "
@@ -627,8 +691,7 @@ def test_an_entry_promised_profit_or_left_out_its_not_claimed_line():
 
 
 NEW_FILES = {
-    "tests/test_webull_chain_read_deadline.py", "tests/test_chain_fetched_carried_flag.py",
-    "tests/test_webull_snapshot_headers.py", "tests/test_macd_rsi_watch_spy_qqq_removed.py",
+    "tests/test_chain_fetched_carried_flag.py", "tests/test_macd_rsi_watch_spy_qqq_removed.py",
     "tests/test_macd_rsi_watch_wall_deadline.py", "tests/test_cycle_tail_budget.py",
     "tests/test_cycle_step_timing_line.py", "tests/test_join_n3a_room_s.py",
     "tests/test_sell_lane_loop.py", "tests/test_the_boot_never_reported_the_manual_close_fast_lane.py",
