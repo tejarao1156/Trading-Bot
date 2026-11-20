@@ -4815,7 +4815,10 @@ class Engine:
                 # now, and an earlier lot's order in this pass may have taken seconds. The cycle sells
                 # it as before; the attempt says why. Both refusals are here, BEFORE the counters
                 # below are popped: a pass that sent nothing leaves the cycle's counts as they were
-                # (review E4).
+                # (review E4). And a lot nobody asked to sell is never decided by the pass, whatever
+                # a caller passed in `only` (review E9): the full ladder is not the pass's to run.
+                if pos.occ_symbol not in self.manual_close_requested:
+                    continue
                 lane_pick = held_picks.get(pos.occ_symbol)
                 if lane_pick is None:
                     self._lane_no_read(pos, closed, book_by_symbol.get(pos.occ_symbol, book))

@@ -590,6 +590,27 @@ def test_the_pass_wrote_lines_for_lots_it_was_not_asked_about():
     assert reads.calls == [[OCC]]
 
 
+def test_a_lane_pass_decided_a_lot_nobody_asked_to_sell():
+    """Review E9 (hardening). A lot reached under ``lane=True`` that is NOT in
+    ``manual_close_requested`` must not be decided by the pass: it would run the FULL ladder
+    (``should_exit``, trail, give-back) off a fresh read. ``run_requested_exits`` cannot let that
+    happen today (it checks the set twice); the exit loop does not trust that. Here the read says
+    4.00 on a 9.00 lot (-56%, a stop under the ordinary ladder): nothing is sold, no line is written,
+    and the lot's counters stay."""
+    reads = Reads(HeldReadResult(reads={OCC: held_read(bid=4.00, ask=4.20, occ=OCC)}, requests=1))
+    eng, pf, broker, _ = make(reads=reads, requested=())
+    eng._unsent_exit_cycles[OCC] = (2, "no quote to sell against")
+    lines = eng._run_exits(OPEN, {}, None, 0.0, only=frozenset({OCC}), lane=True)
+    assert sold(broker) == [] and pf.positions[OCC].is_open, f"the ladder sold it: {lines}"
+    assert lines == [], lines
+    assert eng._unsent_exit_cycles[OCC] == (2, "no quote to sell against")
+    # the control: the same read with the lot REQUESTED is a requested sale, not a ladder decision
+    eng, pf, broker, _ = make(reads=Reads(HeldReadResult(
+        reads={OCC: held_read(bid=4.00, ask=4.20, occ=OCC)}, requests=1)))
+    eng._run_exits(OPEN, {}, None, 0.0, only=frozenset({OCC}), lane=True)
+    assert [i.meta["reason"] for i, _k in broker.submitted] == ["operator_manual"]
+
+
 def test_the_book_was_not_asked_whether_the_lot_was_gone():
     """The book is the authority on ``closed``: a line that says ``closed`` over a lot still held is
     ``sent``; a lot that is gone is ``closed`` whatever its last line said (a stop sold it)."""
