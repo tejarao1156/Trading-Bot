@@ -3043,7 +3043,7 @@ function whatIfOpenHtml(atr){
   let total=0;
   for(const who of ["opening_drive","macd_rsi","signal_desk"]){
     const w=atWhatIfBlock(atr,who);
-    if(w.why||!(Number(w.counts.open)>=0)) return "not read (the what-if rows are listed in the next section)";
+    if(w.why||w.counts.open==null||!(Number(w.counts.open)>=0)) return "not read (the what-if rows are listed in the next section)";
     total+=Number(w.counts.open);
   }
   return n(total)+" (listed in the next section; not counted above)"+atStaleTail(atr);
@@ -5271,7 +5271,10 @@ function whatIfTodayHtml(strategy,atr,box){
   if(w.why==="could not be read")
     return wrap("what-if today: could not be read ("+esc(w.note||"no reason given")+") — not zero"+atStaleTail(atr));
   if(w.why) return wrap("what-if today: not read — not zero");
-  const c=w.counts, rows=Number(c.rows)||0;
+  const c=w.counts;
+  // A counts object with no `rows` is unknown, not zero: only a served 0 is "none recorded" (P8).
+  if(c.rows==null||!isFinite(Number(c.rows))) return wrap("what-if today: not read — not zero");
+  const rows=Number(c.rows);
   const asOf=atr.as_of?" · as of "+esc(etStamp(atr.as_of)):"";
   const tail=" (not this strategy's own record)";
   const blocked=w.blocked>0
@@ -5280,8 +5283,15 @@ function whatIfTodayHtml(strategy,atr,box){
   let t="what-if today: "+n(c.rows)+" rows, "+n(c.graded)+" graded, "+n(c.open)+" open";
   if(!(Number(c.graded)>0)) t+=" · no result yet (that is not zero dollars)";
   else if(c.independent_net==null) t+=" · no independent result yet";
-  else t+=" · independent net "+money(c.independent_net)+" on "+n(c.independent_n)
-    +(Number(c.independent_n)===1?" trade":" trades")+", before fees";
+  else{
+    // CLAUDE.md section 5: under 30 independent observations a figure is "insufficient", under 10 "noisy".
+    const nInd=Number(c.independent_n), floor=Number(c.floor)>0?Number(c.floor):30;
+    const under=c.verdict==="insufficient"||(isFinite(nInd)&&nInd<floor);
+    t+=" · independent net "+money(c.independent_net)+" on "+n(c.independent_n)
+      +(nInd===1?" trade":" trades")+", before fees"
+      +(!under?"":!isFinite(nInd)?" (insufficient: the number of independent trades was not served)"
+        :" ("+(nInd<10?"noisy and ":"")+"insufficient: "+n(nInd)+" of "+n(floor)+" independent trades)");
+  }
   if(Number(c.contracts)>0) t+=" · "+n(c.contracts)+(Number(c.contracts)===1?" contract":" contracts");
   t+=blocked+tail;
   const own=box&&box.summary&&box.summary.today;

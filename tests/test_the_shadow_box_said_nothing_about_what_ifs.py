@@ -106,6 +106,31 @@ def test_a_what_if_line_with_no_rows_said_zero_instead_of_none(tmp_path):
     assert "what-if today: none recorded" in html and "not this strategy" in html
 
 
+def test_a_counts_object_with_no_rows_read_as_none_recorded(tmp_path):
+    """P8: ``Number(undefined)||0`` drew unknown as zero. A counts object that carries no ``rows``
+    is not read; only a served ``rows: 0`` is "none recorded"."""
+    for counts in ({}, {"rows": None}, {"graded": 3, "open": 2}):
+        html = draw_box(tmp_path, "opening_drive", box(), atr_with("opening_drive", counts))
+        assert "what-if today: not read — not zero" in html, (counts, html)
+        assert "none recorded" not in html and " rows, " not in html, counts
+    zero = draw_box(tmp_path, "opening_drive", box(), atr_with("opening_drive", _counts(0, 0, 0, 0, 0, None)))
+    assert "what-if today: none recorded" in zero
+
+
+def test_a_what_if_dollar_figure_under_the_floor_said_nothing_about_the_sample(tmp_path):
+    """P8 (CLAUDE.md section 5): under 30 independent observations a figure is 'insufficient', and
+    under 10 'noisy'. The line printed 'independent net -$86.00 on 1 trade' with no such word."""
+    one = draw_box(tmp_path, "opening_drive", box(), atr_with("opening_drive", _counts(n=1)))
+    assert "independent net -$86.00 on 1 trade, before fees" in one
+    assert "noisy and insufficient: 1 of 30 independent trades" in one, one
+    twelve = draw_box(tmp_path, "opening_drive", box(), atr_with("opening_drive", _counts(n=12)))
+    assert "insufficient: 12 of 30 independent trades" in twelve and "noisy" not in twelve, twelve
+    enough = _counts(n=30)
+    enough["verdict"] = "measured"
+    ok = draw_box(tmp_path, "opening_drive", box(), atr_with("opening_drive", enough))
+    assert "insufficient" not in ok and "noisy" not in ok, ok
+
+
 def test_a_blocked_macd_rsi_signal_was_not_counted_anywhere(tmp_path):
     html = draw_box(tmp_path, "macd_rsi", box(),
                     atr_with("macd_rsi", _counts(0, 0, 0, 0, 0, None), blocked=1))
@@ -246,12 +271,18 @@ def test_the_glance_block_read_open_zero_while_what_ifs_were_open(tmp_path):
     assert "<th>Own open</th>" in html and "<th>Open</th>" not in html
 
 
-@pytest.mark.parametrize("atr", [None, {"available": False}, "partial"])
+@pytest.mark.parametrize("atr", [None, {"available": False}, "partial", "no open count"])
 def test_the_glance_block_drew_an_unread_what_if_count_as_zero(tmp_path, atr):
     if atr == "partial":
         atr = atr_with("opening_drive", _counts(),
                        others={"macd_rsi": (None, False),
                                "signal_desk": (_counts(41, 1, 40, 11, 1, -101.0), True)})
+    elif atr == "no open count":                  # P8: a null count is not a zero count
+        no_open = _counts(41, 1, 40, 11, 1, -101.0)
+        no_open["open"] = None
+        atr = atr_with("opening_drive", _counts(),
+                       others={"macd_rsi": (_counts(0, 0, 0, 0, 0, None), True),
+                               "signal_desk": (no_open, True)})
     html = _stats(tmp_path, atr=atr)["html"]
     assert "What-if rows open today</dt><dd>not read" in html, html
     assert "<dd>0 (listed" not in html
