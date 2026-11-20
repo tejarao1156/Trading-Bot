@@ -3162,7 +3162,9 @@ class Application:
                         room_s: float | None = None) -> bool:
         """One look at the request table; a pass (:meth:`_run_sell_lane`) when a request for a held
         lot is pending and the lane's limits allow one. ``True`` if a pass ran. Cheap when nothing
-        is pending (two indexed reads under the ledger lock). Never raises.
+        is pending: a ``sqlite_master`` check and a scan of the small ``manual_close_request`` table
+        (one row per click, nothing prunes it yet; the partial unique index serves ``occ_symbol``, not
+        ``status``), under the ledger lock taken with a bound (:data:`LANE_LOCK_WAIT_S`). Never raises.
 
         ``trigger`` is ``poll`` (the idle wait's slice), ``checkpoint`` (right after the tick) or
         ``after-cycle`` (right after the cycle's tail); it is in the timing line.

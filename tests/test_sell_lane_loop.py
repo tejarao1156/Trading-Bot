@@ -1120,3 +1120,29 @@ def test_the_stop_join_comment_still_said_the_gap_cannot_hold_a_stop():
     (typical 5 to 7 s, worst about 16 s): a stop during one can reach the join timeout. The comment says so."""
     doc = inspect.getsource(app_module).split("SERVE_STOP_JOIN_S = 15.0", 1)[1].split("\n\n\n", 1)[0]
     assert "Sell-lane pass" in doc and "not interruptible" in doc, doc
+
+
+# ========================================================================== L6: the wording of the cost
+def test_the_poll_was_called_an_indexed_read():
+    """L6 (review, 20 Nov 2026): ``EXPLAIN QUERY PLAN`` shows ``SCAN manual_close_request`` for the poll's
+    ``WHERE status = ?`` (the partial unique index is on ``occ_symbol WHERE status='pending'`` and cannot
+    serve it) and ``table_present`` scans ``sqlite_master``. The table has one row per click and stays
+    tiny, so the cost is small, but the text must not say "indexed". It says what the read is."""
+    for fn in (Application._poll_sell_lane, Application._run_sell_lane):
+        assert "indexed" not in (inspect.getdoc(fn) or ""), fn.__name__
+    doc = inspect.getdoc(Application._poll_sell_lane) or ""
+    assert "scan" in doc and "small" in doc, doc
+    # the claim is true: the plan really scans (a table that grew a usable index would make this text stale)
+    import tempfile
+    from pathlib import Path
+
+    from tbot.storage.db import connect, migrate
+
+    with tempfile.TemporaryDirectory() as d:
+        conn = connect(Path(d) / "t.sqlite3")
+        migrate(conn)
+        plan = " ".join(str(r[-1]) for r in conn.execute(
+            "EXPLAIN QUERY PLAN SELECT id, occ_symbol FROM manual_close_request WHERE status = ?",
+            ("pending",)))
+        conn.close()
+    assert "SCAN" in plan.upper(), plan
