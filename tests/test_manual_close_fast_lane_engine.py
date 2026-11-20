@@ -17,6 +17,7 @@ import ast
 import dataclasses
 import datetime as dt
 import inspect
+import logging
 import textwrap
 import types
 
@@ -808,6 +809,57 @@ def test_a_host_sleep_inside_the_pass_sent_an_order():
     assert OCC not in eng._exit_outcome_unknown, "a refusal made before the send was called unknown"
     assert OCC not in eng._deferred_exit_cycles, (
         "a send the clock guard refused was counted as an exit held back by a standing sell")
+
+
+def test_a_host_sleep_note_inside_the_pass_was_lost():
+    """Review E3, deviation 1: what the pass finds outside any cycle's record goes to the NEXT cycle's
+    record (``_late_venue_findings``), as every late venue finding does. A host sleep inside the
+    pass (the read took ten minutes of wall time and none of monotonic) is written by the clock guard
+    onto the pass's own result; if that is not forwarded, the sleep is reported nowhere."""
+    clock = SleepyClock()
+
+    class SleepingReads(Reads):
+        def __call__(self, symbols):
+            result = super().__call__(symbols)
+            clock.sleep(600.0)
+            return result
+
+    reads = SleepingReads(good_read(received=clock.wall + dt.timedelta(seconds=600)))
+    eng, _pf, broker, _ = make(reads=reads, clock=clock)
+    eng.run_requested_exits(OPEN, [OCC])
+    assert sold(broker) == []
+    assert any("slept" in finding.lower() for finding in eng._late_venue_findings), (
+        f"the host sleep was reported nowhere: {eng._late_venue_findings}")
+
+
+def test_a_venue_finding_of_the_passes_reconcile_was_lost():
+    """The other source of ``stub.errors``: what the pass's own discovery found (a fill nobody here
+    decided, a sell of a contract this book does not hold) reaches the next cycle's record."""
+    reads = Reads(good_read())
+    eng, _pf, _broker, _ = make(reads=reads)
+
+    def discovered(found, result, now, snapshot):
+        result.errors.append("the venue executed a sell of TSLA261030C00999000 nobody here decided")
+
+    eng._book_discovered = discovered
+    eng.run_requested_exits(OPEN, [OCC])
+    assert any("nobody here decided" in finding for finding in eng._late_venue_findings), (
+        eng._late_venue_findings)
+
+
+def test_the_passes_own_findings_leaked_into_the_next_cycles_record(caplog):
+    """The exit stage's findings made INSIDE the pass (here: the forced read gave nothing) are logged
+    at WARNING and dropped, so they do not read as the next cycle's; a finding that was already
+    waiting from before the pass is left exactly where it was."""
+    reads = Reads(HeldReadResult(skipped="breaker open (25s)"))
+    eng, _pf, _broker, _ = make(reads=reads)
+    eng._exit_stage_findings.append("HELD ON A STALE BOOK: an earlier finding, not the pass's")
+    with caplog.at_level(logging.WARNING, logger="tbot.engine"):
+        eng.run_requested_exits(OPEN, [OCC])
+    assert eng._exit_stage_findings == ["HELD ON A STALE BOOK: an earlier finding, not the pass's"], (
+        f"the pass left its own findings for the next cycle: {eng._exit_stage_findings}")
+    assert any("manual close lane: HELD READ" in record.getMessage() and "breaker open" in
+               record.getMessage() for record in caplog.records), [r.getMessage() for r in caplog.records]
 
 
 def test_the_pass_did_not_restore_the_cycles_stopwatch():
