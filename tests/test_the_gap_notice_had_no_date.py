@@ -191,6 +191,32 @@ def test_a_weekend_restart_gap_was_hidden_before_any_session_had_run():
     assert mon.snapshot(et(2026, 11, 16, 10, 0)).last_gap is None
 
 
+def test_a_gap_across_two_days_was_worded_with_times_only_in_the_banner():
+    """P7: while the state is ``asleep`` or ``late`` the page draws ``cad.message``, not
+    ``last_gap.notice``, so the dated wording never reached the page for the first three cycles
+    after the gap: '(15:58 to 09:31 ET)' read as one afternoon."""
+    host = FakeHost(et(2026, 11, 18, 15, 58))
+    mon = CadenceMonitor(CONFIG, clock=host, power=fixed_power("ac"))
+    mon.observe(host()[0])                                  # 15:58 Wed
+    host.sleep(17.5 * 3600 + 3 * 60, awake_s=1.0)           # 09:31 Thu
+    mon.observe(host()[0])
+    snap = mon.snapshot(et(2026, 11, 19, 9, 31, 30))
+    assert snap.state == "asleep" and snap.message, snap
+    assert "(Wed 18 Nov 15:58 to Thu 19 Nov 09:31 ET)" in snap.message, snap.message
+    assert "the bot ran again at Thu 19 Nov 09:31 ET" in snap.message, snap.message
+
+
+def test_a_same_day_gap_kept_the_times_only_banner():
+    host = FakeHost(et(2026, 11, 19, 10, 4))
+    mon = CadenceMonitor(CONFIG, clock=host, power=fixed_power("ac"))
+    mon.observe(host()[0])
+    host.sleep(41 * 60, awake_s=1.0)
+    mon.observe(host()[0])
+    snap = mon.snapshot(host()[0])
+    assert "(10:04 to 10:45 ET)" in snap.message and "the bot ran again at 10:45 ET" in snap.message
+    assert "Nov" not in snap.message
+
+
 def test_a_gap_keeps_its_message_for_the_log_line():
     """``Gap.message()`` with its default arguments is what the WARNING and the cycle record
     use: it stays time-only."""

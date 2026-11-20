@@ -1082,9 +1082,15 @@ class CadenceMonitor:
                         f"every {span_text(self.th.period_s)}; it is running late and "
                         f"its reading of the market is that old{stake}{withheld}")
         else:
-            text = (f"the bot ran again at {_et(held.end)} ET after "
+            # A gap across the close or the night reads "15:58 to 09:31" as one afternoon:
+            # each end then carries its day (the page draws this sentence, not the notice,
+            # while the state is late or asleep).
+            across = _market_day(held.start) != _market_day(held.end)
+            began, ended = ((_et_dated(held.start), _et_dated(held.end)) if across
+                            else (_et(held.start), _et(held.end)))
+            text = (f"the bot ran again at {ended} ET after "
                     f"{span_text(held.in_session_s)} with no cycle "
-                    f"({_et(held.start)} to {_et(held.end)} ET); the market and any "
+                    f"({began} to {ended} ET); the market and any "
                     f"open position were not watched in that time{stake}{withheld}")
         power = self.power.read()
         if power.lid == "closed":
