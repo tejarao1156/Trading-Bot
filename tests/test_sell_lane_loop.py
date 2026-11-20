@@ -145,6 +145,8 @@ class LaneEngine:
         self.last_snapshot = None
         self.last_clusters: list = []
         self.passes: list[tuple[float, list[str], frozenset]] = []
+        self.now_errors: list[str] = []
+        self.hook_calls = 0
         self.in_tick = False
         self.passed_inside_tick = False
         self.on_pass = None
@@ -155,6 +157,13 @@ class LaneEngine:
         return self.mode
 
     def run_requested_exits(self, now, occ_symbols):
+        # the engine's precondition on `now`: an aware instant, and the host's current one (the pass
+        # judges a read's age against it). Collected, not raised: the app catches a raise from the pass
+        # and a raise here would hide the defect; the `rig` teardown asserts none was collected.
+        if not isinstance(now, dt.datetime) or now.tzinfo is None:
+            self.now_errors.append(f"naive or missing now: {now!r}")
+        elif abs((now - self.clock.host_clock()[0]).total_seconds()) > 1.0:
+            self.now_errors.append(f"stale now: {now!r} against {self.clock.host_clock()[0]!r}")
         self.passes.append((self.clock.t, list(occ_symbols), self.manual_close_requested))
         self.passed_inside_tick = self.passed_inside_tick or self.in_tick
         if self.on_pass is not None:
@@ -183,6 +192,11 @@ class LaneEngine:
         try:
             if self.during_tick is not None:
                 self.during_tick()
+            # the engine calls its T0 hook from inside the tick (the top of `_run_exits`): it may only
+            # re-read the request table, never run a pass
+            if self.manual_close_refresh is not None:
+                self.hook_calls += 1
+                self.manual_close_refresh()
             self.clock.t += self.tick_s
         finally:
             self.in_tick = False
@@ -263,6 +277,7 @@ def rig(tmp_path, monkeypatch):
     yield make
     for r in made:
         r.conn.close()
+        assert r.engine.now_errors == [], r.engine.now_errors
 
 
 @pytest.fixture()
@@ -955,3 +970,39 @@ def test_the_last_slice_polled_the_table_at_the_deadline(rig):
     r.app._poll_sell_lane = lambda trigger, **kw: polls.append(r.clock.t)    # type: ignore
     assert r.app._gap_wait(3.0) is False
     assert polls == [1.0, 2.0], polls
+
+
+# ============================================================= L2: nothing runs a pass inside the tick
+def test_the_engine_hook_ran_a_pass_inside_the_tick(rig):
+    """L2 (review, 20 Nov 2026): the engine calls ``manual_close_refresh`` from INSIDE ``tick`` (the top of
+    its exit stage). A later edit that made the hook, or any helper reached from the tick, run a pass
+    would make the exit stage recurse into itself, and the suite stayed green because the fake tick never
+    called the hook. The fake tick now calls it: it picks the request up (``manual_close_requested``) and
+    runs no pass."""
+    r = rig()
+    r.quiet_stages()
+    r.app._wire_manual_close_lane()
+    assert r.engine.manual_close_refresh is not None
+    r.engine.during_tick = lambda: r.click(OCC)
+    r.app.run_once(WALL0)
+    assert r.engine.hook_calls == 1, "the fake tick never called the engine's hook"
+    assert r.engine.passed_inside_tick is False, "a pass ran inside the tick"
+    assert r.engine.passes == [], (
+        "the checkpoint offered a lot the cycle's own exit stage had just been handed by the hook")
+    assert r.engine.manual_close_requested == frozenset({OCC}), "the hook did not pick the click up"
+
+
+def test_the_pass_was_called_with_a_naive_or_stale_now(rig):
+    """The pass is handed an aware, current instant: ``run_requested_exits`` judges every read's age
+    against it, and a naive datetime is an error. The fake engine collects a bad ``now``; the fixture
+    teardown fails on any."""
+    r = rig()
+    r.click(OCC)
+    r.clock.t = 7.0
+    assert r.app._run_sell_lane("poll")
+    assert r.engine.now_errors == []
+    # the check itself works: a stale or naive instant is collected
+    r.engine.run_requested_exits(dt.datetime(2026, 1, 1), [OCC])
+    r.engine.run_requested_exits(WALL0 - dt.timedelta(hours=1), [OCC])
+    assert len(r.engine.now_errors) == 2
+    r.engine.now_errors.clear()                            # these two were on purpose
