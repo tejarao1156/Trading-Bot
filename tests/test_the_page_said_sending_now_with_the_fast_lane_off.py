@@ -118,7 +118,7 @@ def test_a_sent_request_was_shown_as_still_pending(tmp_path):
     text = _text(_chip(tmp_path, row))
     assert "Sell sent" in text and "not filled yet" in text and "offers it again" in text, text
     assert "limit $8.60, 3 ticks under the bid" in text
-    assert "10:41:02 ET" in text, "the click time is drawn in Eastern time"
+    assert "11-20 10:41 ET" in text, "the click time is drawn in Eastern time, with its date"
 
 
 def test_a_failed_request_said_the_cycle_would_sell_it_without_a_reason(tmp_path):
@@ -167,7 +167,7 @@ def test_the_sell_state_vanished_with_the_position(tmp_path):
     text = _text(html)
     assert "Nothing is open right now." in text
     assert "Sold at $9.05, 41 s after your click" in text, text
-    assert "10:41:43 ET" in text, "the fill time is Eastern"
+    assert "11-20 10:41 ET" in text, "the fill time is Eastern, with its date"
 
 
 def test_recent_sells_were_drawn_beside_open_positions_too(tmp_path):
@@ -203,3 +203,28 @@ def test_the_n16_text_added_no_control_route_or_post():
     from tests.test_no_control_exists_anywhere_on_the_page import violations
 
     assert violations(INDEX.read_text(encoding="utf-8")) == []
+
+
+# ------------------------------------------------------------- P1: a list that spans days is dated
+def test_yesterdays_sale_read_the_next_morning_had_no_date(tmp_path):
+    """``manual_close_recent`` covers the last 24 hours, so a sale from 15:38 ET yesterday read at
+    10:00 today must carry its date (CLAUDE.md 1 and 7). It printed ``(15:38:10 ET)`` with none and
+    read as today's sale."""
+    recent = [{**RECENT[0], "requested_at": "2026-11-19T20:37:30+00:00",
+               "applied_at": "2026-11-19T20:38:10+00:00", "seconds_to_fill": 40.0}]
+    text = _text(_chip(tmp_path, {}, acct={"available": True, "manual_close_recent": recent}, pos=False))
+    assert "11-19 15:38 ET" in text, text
+    assert "15:38:10 ET" not in text, "a bare time on a 24-hour list reads as today"
+
+
+def test_a_request_waiting_overnight_showed_a_bare_clock_time(tmp_path):
+    """A click at 16:20 ET waits for the open: the next morning its chip and its title must say
+    which day it was clicked."""
+    row = {"manual_close_pending": True, "manual_close_state": "sent",
+           "manual_close_at": "2026-11-19T21:20:00+00:00", "manual_close_detail": None}
+    html = _chip(tmp_path, row)
+    assert "11-19 16:20 ET" in _text(html), _text(html)
+    assert "16:20:00 ET" not in html
+    waiting = _chip(tmp_path, {**row, "manual_close_state": "requested"})
+    assert "requested for this contract at 11-19 16:20 ET" in waiting, waiting
+    assert "16:20:00 ET" not in waiting

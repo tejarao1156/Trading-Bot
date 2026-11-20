@@ -1277,7 +1277,9 @@ function mcAllChip(){
 // (a sold lot has left the table, so "filled" can only be read there). The last reply's lane is
 // kept per symbol in a Map for this page life only: after a reload the chip says "close requested"
 // and nothing about the lane, because unknown is not "selling now" and not "next cycle" either.
-// Every server string goes through esc(); no control, form, input or request is added.
+// Every server string goes through esc(); no control, form, input or request is added. A time here
+// is always etStamp (MM-DD HH:MM ET), never a bare clock time: a request can wait overnight and the
+// recent list spans 24 hours, so a bare time reads as today's (CLAUDE.md sections 1 and 7).
 const sellLaneBySymbol=new Map();
 let pageMarketOpen=null;
 function rememberSellLane(symbol,reply){
@@ -1291,7 +1293,7 @@ function sellReplyWords(reply){
 }
 function manualCloseChipWords(p,marketOpen){
   const kind=typeof p.manual_close_state==="string"?p.manual_close_state:null;
-  const clicked=p.manual_close_at?etTime(p.manual_close_at):"—";
+  const clicked=p.manual_close_at?etStamp(p.manual_close_at):"—";
   const said=p.manual_close_detail==null?"":String(p.manual_close_detail);
   if(kind==="failed") return "Not sent: "+(said||"no reason was given")+". The next cycle sells it.";
   if(kind==="sent")
@@ -1305,7 +1307,7 @@ function manualCloseChipWords(p,marketOpen){
 }
 function manualClosePendingChip(p,marketOpen){
   if(!p||!p.manual_close_pending) return "";
-  const asked=p.manual_close_at?" at "+etTime(p.manual_close_at):"";
+  const asked=p.manual_close_at?" at "+etStamp(p.manual_close_at):"";
   return ' <span class="mcchip" style="color:var(--warn)" title="'
     +esc("a manual close was requested for this contract"+asked)+'">'
     +esc(manualCloseChipWords(p,marketOpen))+'</span>';
@@ -1328,7 +1330,7 @@ function manualCloseRecentHtml(acct){
       }
       said=(r.applied_price==null?"Sold (the fill price was not recorded)":"Sold at "+money(r.applied_price))
         +(secs===null?"":", "+n(Math.round(secs))+" s after your click")
-        +(r.applied_at?" ("+etTime(r.applied_at)+")":"")+".";
+        +(r.applied_at?" ("+etStamp(r.applied_at)+")":"")+".";
     }else if(r.state==="expired"){
       said="the close request expired and nothing was sold.";
     }
