@@ -2360,7 +2360,7 @@ class Application:
                 if self._tail_may_run("watcher", tail_started, need=TAIL_NETWORK_MIN_ROOM_S,
                                       resumable=True,
                                       present=getattr(self, "macd_rsi_watcher", None) is not None):
-                    self._run_macd_rsi_watcher(at)
+                    self._run_macd_rsi_watcher(at, room_s=self._tail_room_s(tail_started))
         except Exception:
             log.exception("MACD/RSI watcher failed; cycle unaffected")
 
@@ -2661,12 +2661,20 @@ class Application:
         self._live_tiers_read_at = at
 
     # ------------------------------------------------------------- MACD/RSI (paper)
-    def _run_macd_rsi_watcher(self, at: dt.datetime) -> None:
+    def _run_macd_rsi_watcher(self, at: dt.datetime, *, room_s: float | None = None) -> None:
         """One watcher cycle at the cycle clock, or nothing when there is no watcher. The watcher
-        never raises (it catches its own stages); the caller's ``try`` is the second line."""
+        never raises (it catches its own stages); the caller's ``try`` is the second line.
+
+        ``room_s`` (N3a, the join hunk) is the room the tail budget left in this cycle: the watcher's
+        pre-market request waits at most that less a second and is not sent under
+        ``MIN_REQUEST_ROOM_S``. ``None`` or an infinite room (the budget is off) is the call as it
+        was."""
         watcher = self.macd_rsi_watcher
         if watcher is not None:
-            watcher.run_cycle(at)
+            if room_s is None or not math.isfinite(room_s):
+                watcher.run_cycle(at)
+            else:
+                watcher.run_cycle(at, room_s=room_s)
 
     def _record_macd_rsi(self, result) -> None:
         """The MACD/RSI strategy's record for this cycle: the bar's row, the signal's outcome, the
