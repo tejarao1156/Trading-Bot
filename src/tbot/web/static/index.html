@@ -1291,6 +1291,13 @@ function sellReplyWords(reply){
   if(reply&&reply.fast_lane===false) return "Sell requested, queued for the next cycle.";
   return "Sell requested.";
 }
+// A remembered lane belongs to ONE request. A repaint that shows its symbol is no longer pending
+// (the lot was sold, or the request resolved) forgets it, so a later request for the same contract
+// cannot read the old lane.
+function pruneSellLanes(pos){
+  for(const key of Array.from(sellLaneBySymbol.keys()))
+    if(!pos.some(q=>q&&q.symbol===key&&q.manual_close_pending)) sellLaneBySymbol.delete(key);
+}
 function manualCloseChipWords(p,marketOpen){
   const kind=typeof p.manual_close_state==="string"?p.manual_close_state:null;
   const clicked=p.manual_close_at?etStamp(p.manual_close_at):"—";
@@ -1307,6 +1314,10 @@ function manualCloseChipWords(p,marketOpen){
   if(kind==="sent")
     return "Sell sent"+(clicked==="—"?"":" (clicked "+clicked+")")+"."
       +(said?" "+said:" No fill is recorded yet.");
+  // `requested`: the route serves the reason it is still waiting, from live state (the fast lane
+  // on or off, the market closed): that wins, and it is all a reloaded page or a CLI request has.
+  // The lane the last click was told is only a fallback for a server that serves no detail.
+  if(said) return "close requested: "+said;
   if(marketOpen===false) return "close requested: The market is closed. It sells at the next open.";
   const lane=sellLaneBySymbol.get(String(p.symbol));
   if(lane===true) return "close requested: Selling now";
@@ -4131,6 +4142,7 @@ function renderPositions(pos, acct, mk, fr, st){
   if(!tb) return;
   const row=(msg,style)=>`<tr><td colspan="9" class="empty"${style?` style="${style}"`:""}>${esc(msg)}</td></tr>`;
   const mcOpen=st?st.market_open:null;
+  if(Array.isArray(pos)) pruneSellLanes(pos);
   if(pos==null){
     tb.innerHTML=row("Open positions did not answer — nothing here is current","color:var(--warn)");
     tag.textContent="no reading"; tw.innerHTML=""; return;

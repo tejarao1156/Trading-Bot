@@ -167,6 +167,62 @@ def test_a_venue_refusal_was_framed_as_a_sale_that_would_go_next_cycle(tmp_path)
     assert "next cycle sells it" not in text and "order may exist" not in text, text
 
 
+FAST = "recorded; the fast lane sends it within seconds, or the next cycle does"
+SLOW = "recorded; the fast lane is off, so the next cycle sends it"
+
+
+def test_a_reloaded_page_said_nothing_about_when_the_sale_would_go(tmp_path):
+    """P4: the route serves ``manual_close_detail`` for a ``requested`` Sell from live state. After a
+    reload, or for a request made by the CLI, the chip said only 'close requested'."""
+    row = {"manual_close_pending": True, "manual_close_state": "requested",
+           "manual_close_at": REQUESTED_AT, "manual_close_detail": FAST}
+    text = _text(_chip(tmp_path, row))
+    assert "close requested: " + FAST in text, text
+    slow = _text(_chip(tmp_path, {**row, "manual_close_detail": SLOW}))
+    assert "close requested: " + SLOW in slow, slow
+
+
+def test_an_old_lane_outranked_the_served_detail(tmp_path):
+    """P4: a click told the page 'fast lane'; the bot then restarted with the lane off and the route
+    now serves SLOW. The live detail wins; the remembered lane is only a fallback."""
+    row = {"manual_close_pending": True, "manual_close_state": "requested",
+           "manual_close_at": REQUESTED_AT, "manual_close_detail": SLOW}
+    text = _text(_chip(tmp_path, row, click_reply={"resolved": True, "fast_lane": True}))
+    assert SLOW in text, text
+    assert "Sending now" not in text and "Selling now" not in text, text
+
+
+def test_a_later_request_for_the_same_contract_showed_an_old_lane(tmp_path):
+    """P4: the remembered lane survived the fill, so a LATER request for the same contract (a
+    re-bought OCC symbol, a CLI request) read the old lane. A repaint that shows the symbol is no
+    longer pending forgets it."""
+    pending = {**ROW, "manual_close_pending": True, "manual_close_state": "requested",
+               "manual_close_at": REQUESTED_AT, "manual_close_detail": None}
+    gone = {**ROW, "manual_close_pending": False, "manual_close_state": None}
+    out = run_page(f"""
+      __responses={{{js(REPLY_URL)}: {js({"resolved": True, "fast_lane": True})}}};
+      await lcActClick.call({{disabled:false,
+        getAttribute:k=>({{"data-key":{js(SYMBOL)},"data-action":"sell"}})[k]||null}});
+      const draw=(rows)=>{{ renderPositions(rows, {{available:true}}, null, null, null);
+                           return __els["positions"].innerHTML; }};
+      __out={{first: draw([{js(pending)}]), between: draw([{js(gone)}]), later: draw([{js(pending)}])}};
+    """, tmp_path=tmp_path)
+    import re
+    assert re.search(r"(Selling|Sending) now", _text(out["first"])), (
+        "the click's own lane is shown while it is pending")
+    later = _text(out["later"])
+    assert "close requested" in later
+    assert "Sending now" not in later and "Selling now" not in later, later
+
+
+def test_a_hostile_requested_detail_reached_the_page_as_markup(tmp_path):
+    evil = "<img src=x onerror=alert(1)>"
+    row = {"manual_close_pending": True, "manual_close_state": "requested",
+           "manual_close_at": REQUESTED_AT, "manual_close_detail": evil}
+    html = _chip(tmp_path, row)
+    assert evil not in html and "&lt;img" in html, html
+
+
 def test_the_market_was_closed_and_the_chip_said_selling_now(tmp_path):
     row = {"manual_close_pending": True, "manual_close_state": "requested",
            "manual_close_at": REQUESTED_AT}
