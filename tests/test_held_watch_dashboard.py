@@ -45,6 +45,10 @@ BASE_POSITION_KEYS = {
     # OPERATOR-MANUAL-CLOSE (9 Nov 2026): read-only badge, true once an operator has run
     # `python -m tbot.ops.manual_close` for this symbol and the bot has not yet resolved it.
     "manual_close_pending",
+    # N16 slice 1 (20 Nov 2026): where an operator's Sell stands, as text for the page --
+    # `requested`, `sent` or `failed` (`None` with no pending request), the time the request was
+    # written, and the engine's own words or the lane's reason. Display only.
+    "manual_close_state", "manual_close_at", "manual_close_detail",
 }
 WATCH_KEYS = {"marked_at", "mark_age_s", "mark_source", "mark_stale", "mark_basis",
               "received_at", "quote_stamp", "quote_age_s"}

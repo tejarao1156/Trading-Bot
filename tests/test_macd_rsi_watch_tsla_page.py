@@ -121,8 +121,8 @@ def test_the_tsla_page_lost_what_happened_to_each_signal(tmp_path, monkeypatch):
 
 def test_the_tsla_page_through_the_endpoint_carried_the_traded_record(tmp_path, monkeypatch):
     """End to end through ``payload``: TSLA's signals and fills come from its own record, the
-    watcher's files for TSLA hold only the pre-market look and the learned profile, and SPY's page
-    on the same request shows none of TSLA's fills."""
+    watcher's files for TSLA hold only the pre-market look and the learned profile, and TSLA is the
+    only page served (N13, 20 Nov 2026: SPY and QQQ were removed)."""
     from freezegun import freeze_time
 
     ours = _trip("TSLA261030P00345000", at(FRIDAY, 10, 5), at(FRIDAY, 10, 15), 3.2, 3.6)
@@ -133,10 +133,15 @@ def test_the_tsla_page_through_the_endpoint_carried_the_traded_record(tmp_path, 
             return api_mod._macd_rsi_tsla_view(state, day, NOW)
 
         every = view.payload_all({}, tmp_path / "data", NOW, traded_provider=traded)
-    tsla, spy = every["symbols"]["TSLA"], every["symbols"]["SPY"]
+    assert set(every["symbols"]) == {"TSLA"}, "a page other than TSLA's is served"
+    tsla = every["symbols"]["TSLA"]
     assert tsla["mode"] == "traded" and tsla["live"]["state"] == "LIVE"
     assert tsla["traded"]["rows"][0]["contract"] == "TSLA261030P00345000"
     assert [s["status"] for s in tsla["signals"]] == ["flat-ignored", "signal", "signal"]
-    assert "TSLA261030P00345000" not in json.dumps(spy)
-    assert spy["mode"] == "shadow" and "traded" not in spy
     assert tsla["learned"]["name"] == "learned_15m" and tsla["trades"] is None
+    # a symbol that is no longer watched is refused, and never reaches the trading path's view
+    asked = []
+    gone = view.payload({}, tmp_path / "data", "SPY", NOW,
+                        traded_provider=lambda s, d: asked.append(s) or {"rows": []})
+    assert gone["available"] is False and "not a watched symbol" in gone["note"] and asked == []
+    assert "TSLA261030P00345000" not in json.dumps(gone)

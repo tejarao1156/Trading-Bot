@@ -1078,6 +1078,28 @@ class DashboardState:
     a coin, and the band was measured at 79.66% realised against 80% claimed.
     """
 
+    manual_close_attempts: dict[str, dict] = field(default_factory=dict)
+    """``{occ_symbol: attempt}``: the engine's last attempt to sell each lot an operator asked to
+    sell, as PLAIN dicts (N16 slice 1, 20 Nov 2026).
+
+    **Writer / cycle.** ``Application`` copies ``Engine.manual_close_attempts`` here after each
+    exit-first pass and after each cycle (beside ``exit_looks``), converting every record to
+    ``{"request_symbol", "phase" ("sent" | "failed"), "at" (ISO text, aware), "lane" (bool),
+    "limit" (float or None), "words" (text, at most 200 characters)}``. **Reader / visible.**
+    ``/api/positions`` rows: ``manual_close_state``, ``manual_close_at`` and
+    ``manual_close_detail``. **Restart.** Memory only: ``{}`` until the first pass, and the pending
+    request on disk reads ``requested`` meanwhile. This module reads the dicts and never imports
+    the engine (a handle on the object that sells would be a second path to trading). An entry
+    that cannot be read says nothing about the sale. Nothing in the API writes it.
+    """
+    manual_close_fast_lane: bool | None = None
+    """Whether a Sell is sent within seconds: ``True`` only when the ``manual_close_fast_lane``
+    switch is on AND the loop's poll is wired, ``False`` when the application knows it is not (the
+    application publishes it once, at boot). Served as ``fast_lane`` in the Sell route's reply so
+    the page can word its answer. ``None`` until published, and served as ``null``: unknown is
+    neither "sending now" nor "queued for the next cycle", and the page then says plain "Sell
+    requested." Nothing in the API writes it."""
+
     exit_looks: dict[str, tuple[str, str]] = field(default_factory=dict)
     """``{occ_symbol: (reason, detail)}`` from the engine's last exit check.
 
@@ -5396,19 +5418,142 @@ def _read_postmortems_or_fail(ro: sqlite3.Connection) -> dict[str, dict]:
     return rows
 
 
-def _manual_close_pending_symbols(state: DashboardState) -> frozenset[str]:
-    """OCC symbols with a ``pending`` ``manual_close_request`` row, for the read-only badge
-    ``/api/positions`` serves (OPERATOR-MANUAL-CLOSE). Read on the dashboard's own private
-    read-only connection (:func:`_ro_read`), never the shared one; ``frozenset()`` on a read
-    that fails, so an unreadable table shows no badge rather than crashing the request.
+def _manual_close_pending_requests(state: DashboardState) -> dict[str, str]:
+    """``{occ_symbol: requested_at}`` for every ``pending`` ``manual_close_request`` row, for the
+    read-only badge and the Sell state ``/api/positions`` serves (OPERATOR-MANUAL-CLOSE, N16).
+    Read on the dashboard's own private read-only connection (:func:`_ro_read`), never the shared
+    one, and without ``write_lock``: one SELECT of a few rows. ``{}`` on a read that fails, so an
+    unreadable table shows no badge rather than crashing the request.
     """
-    def read(ro: sqlite3.Connection) -> frozenset[str]:
-        from tbot.storage.manual_close import pending_by_symbol
-
-        return frozenset(pending_by_symbol(ro, strict=True))
+    def read(ro: sqlite3.Connection) -> dict[str, str]:
+        rows = ro.execute("SELECT occ_symbol, requested_at FROM manual_close_request "
+                          "WHERE status = 'pending'").fetchall()
+        return {str(r[0]): str(r[1]) for r in rows}
 
     ok, result = _ro_read(state, read)
-    return result if ok else frozenset()
+    return result if ok else {}
+
+
+_MANUAL_CLOSE_DETAIL_MAX = 200
+"""The most characters of an attempt's words the page is sent (the engine bounds them the same)."""
+
+_MANUAL_CLOSE_PHASES = ("sent", "failed")
+"""The two phases an attempt can be in. Anything else is not a Sell state."""
+
+_MANUAL_CLOSE_RECENT_MAX = 5
+_MANUAL_CLOSE_RECENT_WINDOW = dt.timedelta(hours=24)
+_MANUAL_CLOSE_STATE_NAMES = {"pending": "requested", "applied": "filled", "expired": "expired",
+                             "cancelled": "cancelled"}
+
+
+def _aware_iso(value: Any) -> dt.datetime | None:
+    """``value`` (ISO text or an aware datetime) as an aware instant, else ``None``. A naive
+    stamp is not read as UTC by assumption (CLAUDE.md section 1)."""
+    if isinstance(value, dt.datetime):
+        parsed = value
+    elif isinstance(value, str):
+        try:
+            parsed = dt.datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    else:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _manual_close_requested_detail(state: DashboardState, now: dt.datetime) -> str:
+    """Why a request that no attempt has answered yet is still waiting, in plain words."""
+    session = session_for(market_date(now))
+    if session is None or not session.open <= now < session.close:
+        return "the market is closed; the sale is sent at the next open"
+    flag = state.manual_close_fast_lane
+    if flag is True:
+        return "recorded; the fast lane sends it within seconds, or the next cycle does"
+    if flag is False:
+        return "recorded; the fast lane is off, so the next cycle sends it"
+    return "recorded; the bot sends it when it next looks for requests"   # unknown: no claim
+
+
+def _manual_close_sell_state(state: DashboardState, occ_symbol: str,
+                             pending: dict[str, str], now: dt.datetime
+                             ) -> tuple[str | None, str | None, str | None]:
+    """``(state, requested_at, detail)`` of one open lot's Sell, or all ``None`` (N16, slice 1).
+
+    A lot with no pending request has no Sell state: an attempt left in memory for it belongs to a
+    request that is gone. With a pending request the state is ``sent`` or ``failed`` when the
+    engine's last attempt for the lot is at or after the request (an older one belongs to an
+    earlier request for the same contract) and ``requested`` otherwise. An attempt that cannot be
+    read (no known phase, no aware time, not a dict) says nothing about the sale: the state stays
+    ``requested``. Unknown is not "sent".
+    """
+    requested_text = pending.get(occ_symbol)
+    if requested_text is None:
+        return None, None, None
+    requested = _aware_iso(requested_text)
+    attempt = (state.manual_close_attempts or {}).get(occ_symbol)
+    if requested is not None and isinstance(attempt, dict):
+        at = _aware_iso(attempt.get("at"))
+        phase = attempt.get("phase")
+        if phase in _MANUAL_CLOSE_PHASES and at is not None and at >= requested:
+            words = attempt.get("words")
+            detail = (words.strip()[:_MANUAL_CLOSE_DETAIL_MAX] or None
+                      if isinstance(words, str) else None)
+            return phase, requested_text, detail
+    return "requested", requested_text, _manual_close_requested_detail(state, now)
+
+
+def _manual_close_recent(state: DashboardState, now: dt.datetime) -> list[dict[str, Any]] | None:
+    """The last :data:`_MANUAL_CLOSE_RECENT_MAX` Sell requests of the last 24 hours, newest first
+    (N16 slice 1), so "filled" stays on the page after the lot has left ``/api/positions``.
+
+    Each is ``{symbol, state, requested_at, applied_at, applied_price, filled_at,
+    seconds_to_fill}``; ``state`` is ``requested`` (pending), ``filled`` (applied), ``expired`` or
+    ``cancelled``.
+
+    **``applied_at`` is the resolving CYCLE's clock** (the loop stamps it with the start of the
+    cycle that noticed the lot was gone), not the time of the sale: it can be before the click when
+    the click landed mid-cycle. The sale's own time is ``filled_at``, read from the ``fill`` row the
+    request is linked to (``fill_id``), and ``seconds_to_fill`` is ``filled_at`` less
+    ``requested_at``. With no fill linked, a link to no fill, an unreadable time or a fill that is
+    OLDER than the request, both are ``None``: an unknown figure is null, never clamped to zero
+    (CLAUDE.md section 2). A price the ledger never found is ``None``, never a guess. The whole
+    value is ``None`` when the table could not be read (no ledger, no table, a failed read) and
+    ``[]`` when it was read and holds nothing in the window. Private read-only connection, no
+    ``write_lock``.
+    """
+    def read(ro: sqlite3.Connection) -> list[tuple]:
+        return [tuple(r) for r in ro.execute(
+            "SELECT m.occ_symbol, m.requested_at, m.status, m.applied_at, m.applied_price, "
+            "f.filled_at FROM manual_close_request m "
+            "LEFT JOIN fill f ON f.fill_id = CAST(m.fill_id AS INTEGER) "
+            "ORDER BY m.id DESC LIMIT 20").fetchall()]
+
+    ok, rows = _ro_read(state, read)
+    if not ok:
+        return None
+    out: list[dict[str, Any]] = []
+    for occ, requested_text, status, applied_text, price, filled_text in rows:
+        requested = _aware_iso(requested_text)
+        if requested is None or requested < now - _MANUAL_CLOSE_RECENT_WINDOW:
+            continue
+        filled = _aware_iso(filled_text) if status == "applied" else None
+        seconds = None
+        if filled is not None and filled >= requested:
+            seconds = round((filled - requested).total_seconds(), 1)
+        else:
+            filled = None                    # a fill older than its request is not its sale
+        usable = (isinstance(price, (int, float)) and not isinstance(price, bool)
+                  and math.isfinite(price))
+        out.append({
+            "symbol": str(occ), "state": _MANUAL_CLOSE_STATE_NAMES.get(str(status), str(status)),
+            "requested_at": str(requested_text),
+            "applied_at": str(applied_text) if applied_text is not None else None,
+            "applied_price": float(price) if usable else None,
+            "filled_at": filled.isoformat() if filled is not None else None,
+            "seconds_to_fill": seconds})
+        if len(out) == _MANUAL_CLOSE_RECENT_MAX:
+            break
+    return out
 
 
 def _post_exit_traces_for(state: DashboardState, trips: Sequence) -> dict:
@@ -8694,13 +8839,13 @@ _SWITCH_WHAT: dict[str, str] = {
         "is worse than a plain hold. To stop this rule, set the settings row "
         "macd_rsi_indicator_exit_enabled to false, and then restart."),
     "macd_rsi_watch_enabled": (
-        "MACD/RSI pages and SPY/QQQ watcher. This switch controls one record-only watcher. The "
-        "watcher places no order. It reads SPY and QQQ one-minute bars on the Webull bars path. "
-        "It asks the MACD/RSI rule about each closed five-minute bar. It records a shadow trade "
-        "for each signal. The shadow trade is graded on the underlying, in basis points. From "
-        "08:00 ET it also records a pre-market look for TSLA, SPY and QQQ. The MACD/RSI tab "
-        "shows all of this. The watcher uses at most one bars request for each symbol in each "
-        "cycle. It yields when the TSLA chain needs the request window. A prod profile always "
+        "MACD/RSI page watcher (TSLA only). This switch controls one record-only watcher. The "
+        "watcher places no order. From 08:00 ET it records a pre-market look for TSLA, with one "
+        "bars request every five minutes before the open. In session it sends no request: it "
+        "reads the bot's own TSLA bars for TSLA's second, record-only profile (learned_15m), "
+        "and records a shadow trade for each signal, graded on the underlying in basis points. "
+        "SPY and QQQ were removed on 20 Nov 2026. The MACD/RSI tab shows all of this. The "
+        "watcher yields when the TSLA chain needs the request window. A prod profile always "
         "sets this switch to OFF. A settings row cannot change this. The operator decided to "
         "run this rule. This is NOT a measured edge. To stop the watcher, set the settings row "
         "macd_rsi_watch_enabled to false, and then restart."),
@@ -9241,21 +9386,20 @@ def _strategy_status_rows(state: DashboardState) -> list[dict[str, Any]]:
 
     watch_on = _strategy_cfg_bool(cfg, "macd_rsi_watch_enabled")
     rows.append({
-        "name": "macd_rsi_watch_spy_qqq",
-        "description": ("Watches SPY and QQQ for the same MACD/RSI reversal "
-                         "signal and records what a trade would have done. "
-                         "It never places a real SPY or QQQ order."),
+        "name": "macd_rsi_watch",
+        "description": ("Records TSLA's pre-market MACD/RSI look and what a "
+                         "second, learned profile would have done. It "
+                         "places no order. SPY and QQQ were removed on "
+                         "20 Nov 2026."),
         # Always built_off, at either value of the flag: the watcher
         # (`MacdRsiWatcher`) is wired into the cycle and "places no order" by
-        # app.py's own comment, and no code path anywhere in this repository
-        # submits a real SPY or QQQ order, so no setting of this flag can
-        # make this row LIVE.
+        # app.py's own comment, and nothing it writes is read by anything
+        # that decides, so no setting of this flag can make this row LIVE.
         "status": STRATEGY_BUILT_OFF,
         "evidence": (f"macd_rsi_watch_enabled={watch_on!r}; wired into the "
-                     "cycle every tick (app._run_macd_rsi_watcher), but the "
-                     "live trading path has no order route for SPY or QQQ at "
-                     "all -- record-only by construction, not by this "
-                     "switch."),
+                     "cycle every tick (app._run_macd_rsi_watcher), but it "
+                     "is record-only by construction, not by this switch: "
+                     "it has no order route at all."),
     })
 
     giveback_on = _strategy_cfg_bool(cfg, "giveback_enabled")
@@ -10178,6 +10322,11 @@ def create_app(state: DashboardState) -> FastAPI:
         budget = basis * float(state.config.get("daily_friction_budget_fraction", 0))
         cap, cap_basis = _per_trade_cap(state, book, marks)
         try:
+            manual_close_recent = _manual_close_recent(state, now_)
+        except Exception:                    # a Sell hint never takes the account panel down
+            log.exception("the manual_close_recent block of /api/account could not be built")
+            manual_close_recent = None       # an explicit unknown, never [] ("no sales")
+        try:
             capital_block = _capital_block(state, pf, book, marks)
         except Exception:                    # an extra block never takes the account panel down
             log.exception("the capital block of /api/account could not be built")
@@ -10245,6 +10394,10 @@ def create_app(state: DashboardState) -> FastAPI:
             # strategy. The page's friction bar reads these.
             "paper_halts_off": paper_loss_halts_off(state.config),
             "paper_r7_off": paper_r7_off(state.config),
+            # N16 slice 1 (20 Nov 2026): the last five Sell requests of the last 24 hours, so a
+            # sale that is "filled" stays on the page after its lot has left /api/positions.
+            # `None` means the table could not be read; `[]` means read, none.
+            "manual_close_recent": manual_close_recent,
         }
         # The book is exactly as old as its OLDEST mark: said once, beside the equity it
         # qualifies. Only the lots that HAVE a mark are dated (`unpriceable` names the rest),
@@ -10372,7 +10525,7 @@ def create_app(state: DashboardState) -> FastAPI:
         # ``tests/test_no_control_exists_anywhere_on_the_page.py``). ``{}`` on a read that
         # fails, so a pending request a reader could not confirm reads as "no badge", never
         # as a crash of the whole positions list.
-        manual_close_pending = _manual_close_pending_symbols(state)
+        manual_close_pending = _manual_close_pending_requests(state)
         # F3 (28 Oct 2026): which lots are this strategy's own, read the SAME way
         # `tbot.paper_trading.web.long_term_view.payload` already does -- `LongTermLog.lot_side`, never
         # raising. `None` with no runtime wired (the strategy off, or a hand-built state),
@@ -10380,6 +10533,8 @@ def create_app(state: DashboardState) -> FastAPI:
         long_term_log = getattr(state, "long_term_log", None)
         for pos in pf.open_positions:
             look = looks.get(pos.occ_symbol)
+            sell_state, sell_at, sell_detail = _manual_close_sell_state(
+                state, pos.occ_symbol, manual_close_pending, now)
             mark = marks.get(pos.occ_symbol)
             quote = by_symbol.get(pos.occ_symbol)
             friction = quote.round_trip_friction() if quote else None
@@ -10613,6 +10768,12 @@ def create_app(state: DashboardState) -> FastAPI:
                 # ``python -m tbot.ops.manual_close`` for this symbol and the bot has not yet
                 # picked it up and resolved it. Never set or cleared by this page.
                 "manual_close_pending": pos.occ_symbol in manual_close_pending,
+                # N16 slice 1 (20 Nov 2026): where that request stands -- `requested`, `sent` or
+                # `failed` (`None` with no pending request), when it was written, and the engine's
+                # own words (or why it still waits). Text only; the page adds no control.
+                "manual_close_state": sell_state,
+                "manual_close_at": sell_at,
+                "manual_close_detail": sell_detail,
             }
             # `marked_at`, `mark_age_s`, `mark_source`, `mark_stale`, `mark_basis` and the watch's
             # own `received_at`, `quote_stamp`, `quote_age_s`: on every row, with the watch off too.
@@ -13058,15 +13219,17 @@ def create_app(state: DashboardState) -> FastAPI:
                     "note": f"the pre-market call could not be read: {type(exc).__name__}"}
 
     @app.get("/api/watch_macd_rsi")
-    def watch_macd_rsi(symbol: str = "SPY") -> dict[str, Any]:
+    def watch_macd_rsi(symbol: str = "TSLA") -> dict[str, Any]:
         """One symbol's MACD/RSI page: live RSI/MACD/ADX on closed 5-minute bars, today's signals
         and what happened to each, the (shadow) trades, the pre-market look and the tallies.
+        TSLA is the only watched symbol since 20 Nov 2026 (N13: SPY and QQQ were removed), so it
+        is the default; any other symbol answers ``available: false``.
 
         The writer is ``MacdRsiWatcher`` (once a cycle, after the tick; record only); this reads the
         files it writes under ``<data_dir>/macd_rsi_watch/`` and the clock, nothing else. A symbol
         with no file is ``NO DATA``, a stale bar is ``STALE``, and a tally below 30 sessions is
-        ``INSUFFICIENT``. ``symbol=all`` answers for the three symbols at once (the dashboard's one
-        read a refresh). Carries the paper-experiment line: the rule has shown no measured edge.
+        ``INSUFFICIENT``. ``symbol=all`` answers for every watched symbol at once (the dashboard's
+        one read a refresh). Carries the paper-experiment line: the rule has shown no measured edge.
         Read-only: one GET, no write path, and no field a trading path could act on.
         """
         try:
@@ -13076,7 +13239,7 @@ def create_app(state: DashboardState) -> FastAPI:
             now = dt.datetime.now(dt.UTC)
 
             def traded(_symbol: str, day: dt.date) -> dict[str, Any]:
-                # Asked for TSLA only: the trading path's own record. SPY and QQQ never reach it.
+                # Asked for TSLA only: the trading path's own record.
                 return _macd_rsi_tsla_view(state, day, now)
 
             if str(symbol).strip().lower() == "all":
@@ -13271,10 +13434,18 @@ def create_app(state: DashboardState) -> FastAPI:
         """The Sell button (LLM-CONSOLE Feature 7b, 14 Nov 2026): queue a manual close of
         `occ_symbol` through the exact write path `python -m tbot.ops.manual_close` itself
         already uses. See `_resolve_manual_close_request`'s own docstring for the full
-        discussion. Writing a request does not sell anything itself; the running bot picks it
-        up on its own next cycle, exactly as a CLI-written request already does.
+        discussion. Writing a request does not sell anything itself: the running bot picks it up
+        through the same table a CLI-written request uses, within seconds when its fast lane is
+        on (``fast_lane`` in the reply) and on its next cycle otherwise. The reply says which.
         """
-        return _resolve_manual_close_request(state, occ_symbol)
+        reply = _resolve_manual_close_request(state, occ_symbol)
+        # N16 slice 1: whether a Sell is sent within seconds (the switch is on AND the loop's
+        # poll is wired, published by the application at boot), so the page words its answer
+        # from the server and not from a guess. `null` until the application has published it
+        # (S7). A flag only: nothing here wakes the loop.
+        flag = state.manual_close_fast_lane
+        reply["fast_lane"] = flag if isinstance(flag, bool) else None
+        return reply
 
     @app.post("/api/run_now_request")
     def run_now_request(strategy: str | None = Query(default=None)) -> dict[str, Any]:

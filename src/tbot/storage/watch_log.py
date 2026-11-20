@@ -11,9 +11,10 @@ retried cycle writes nothing twice. **Degraded periods.** A cycle that did not a
 ``cycle`` row saying why (``skipped``); it is never an empty gap.
 
 ``<data_dir>/macd_rsi_watch/<SYMBOL>-<YYYY-MM-DD>.jsonl``: the date is the EASTERN market date
-(at 21:34 Eastern the UTC date is already tomorrow). Each symbol is its own file, so SPY and QQQ
-rows can never be read as TSLA's, and none of it is ever written into the bar files
-(``<data_dir>/bars/``), which belong to the bar book.
+(at 21:34 Eastern the UTC date is already tomorrow). Each symbol is its own file, so one symbol's
+rows can never be read as another's, and none of it is ever written into the bar files
+(``<data_dir>/bars/``), which belong to the bar book. TSLA is the only symbol written since
+20 Nov 2026 (N13); the SPY and QQQ files of earlier days stay on disk as history.
 
 Append-only and torn-line tolerant: a line is written whole, after the previous one ended in a
 newline; a torn last line (a killed process) is skipped on read and counted, never a reason to stop.

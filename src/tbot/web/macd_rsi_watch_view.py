@@ -1,14 +1,14 @@
 """The MACD/RSI page's data: one payload per symbol, read from the watcher's files. Read-only.
 
 **Reader of** ``tbot.shadow_learning.research.macd_rsi_watcher`` (writer, once per cycle, through
-``tbot.storage.watch_log``). Served by ``GET /api/watch_macd_rsi?symbol=SPY`` and drawn by the
+``tbot.storage.watch_log``). Served by ``GET /api/watch_macd_rsi?symbol=TSLA`` and drawn by the
 MACD/RSI tab of the dashboard. It reads files and the clock it is handed; it holds no bot object,
 imports no broker and no order type, and writes nothing: the dashboard cannot act on the bot.
 
 **Stale is visibly stale.** ``live_state`` is ``LIVE`` only in session, with a watcher cycle that
 is recent AND a newest final one-minute bar that is recent. The bar's own age decides, not the
 cycle's: a watcher that runs on time over a feed that stopped is STALE
-(``test_a_stale_spy_bar_was_shown_as_live``). Outside the session the state is ``CLOSED`` and the
+(``test_a_stale_spy_bar_was_shown_as_live``, named for the symbol it was first written for). Outside the session the state is ``CLOSED`` and the
 age is as of the last bar.
 
 **Unknown is not zero.** A symbol with no file is ``NO DATA``, not an empty table of zeros; a
@@ -335,9 +335,7 @@ def payload(config: Mapping[str, Any] | None, data_dir: str | Path | None, symbo
         "paper_experiment": PAPER_EXPERIMENT_LINE,
         "evidence": {"doc": EVIDENCE_DOC,
                      "line": "Evidence: 0 of 12 pre-registered forms made money on 8 years of "
-                             "TSLA bars. For SPY and QQQ the research note of 19 Oct "
-                             "(docs/audit/research/macd-rsi-spy-qqq-2026-10-19.md) found no "
-                             "form that survives modelled costs."},
+                             "TSLA bars."},
         "symbols": list(WATCHED_SYMBOLS),
     }
     if sym not in WATCHED_SYMBOLS:
@@ -443,8 +441,8 @@ def payload(config: Mapping[str, Any] | None, data_dir: str | Path | None, symbo
 def payload_all(config: Mapping[str, Any] | None, data_dir: str | Path | None, now: dt.datetime,
                 *, traded_provider: Callable[[str, dt.date], Mapping[str, Any]] | None = None
                 ) -> dict[str, Any]:
-    """The three pages in one answer, so the dashboard makes ONE extra read a refresh and not
-    three: ``{"available": ..., "symbols": {"TSLA": payload, "SPY": payload, "QQQ": payload}}``.
+    """Every watched symbol's page in one answer, so the dashboard makes ONE extra read a refresh:
+    ``{"available": ..., "symbols": {"TSLA": payload}}`` (TSLA alone since 20 Nov 2026, N13).
     Each entry is exactly what :func:`payload` gives for that symbol, so one symbol that cannot be
     read is ``available: false`` in its own entry and never takes the others with it.
     """
