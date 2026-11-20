@@ -779,6 +779,35 @@ def test_a_zero_ask_was_called_dear(tmp_path):
     assert b._known_dear(sym, CAP, w.state["t"]) is False
 
 
+@pytest.mark.parametrize("ask", [None, float("nan"), float("inf"), True, "50", object()])
+def test_an_unknown_ask_was_called_dear(tmp_path, ask):
+    """C4 of the review (mutant M6b). An ask that is not a number (None, NaN, infinity, a bool, a string,
+    anything else) is UNKNOWN, never dear: the contract stays in the class. A fake that treats it as dear
+    would cap a contract on data nobody has."""
+    w, _window, _dear = _capped_world(tmp_path, "unknownask")
+    assert w.read() is not None
+    b = w.builder
+    sym = sorted(b._warm_cache)[0]
+    quote = dataclasses.replace(b._warm_cache[sym].quote, ask=ask)
+    b._warm_cache[sym] = dataclasses.replace(b._warm_cache[sym], quote=quote)
+    assert b._known_dear(sym, CAP, w.state["t"]) is False
+
+
+def test_a_row_with_no_recorded_arrival_was_called_known(tmp_path):
+    """C4 (mutant M6c). A cached answer whose arrival this builder did not record has an unknown age, and
+    unknown is not young: it is not "known dear" however dear its ask, so its contract stays in the class
+    (the prune drops such a row for the same reason)."""
+    w, window, dear = _capped_world(tmp_path, "noarrival_dear")
+    assert w.read() is not None
+    b = w.builder
+    sym = sorted(dear & set(b._warm_cache))[0]
+    assert b._warm_cache[sym].quote.ask == DEAR_ASK and b._known_dear(sym, CAP, w.state["t"]) is True
+    del b._warm_received_at[sym]
+    assert b._known_dear(sym, CAP, w.state["t"]) is False
+    rows = [r for r in w.rows if r.occ_symbol in set(window)]
+    assert sym in b._priority_symbols(rows, SPOT, w.state["t"] + dt.timedelta(seconds=1))
+
+
 def test_the_cost_cap_was_read_from_the_wrong_key(tmp_path, monkeypatch):
     """JOIN TEST for the integrator's ``app.py`` hunk (N23 P3). The cap the band is given is the
     ``long_term_max_cost_per_contract`` dial in dollars a contract, per share (/ 100), with 25 percent of
