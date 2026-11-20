@@ -1463,6 +1463,14 @@ def _stamped(answer: VendorQuote,
     return replace(answer.quote, quoted_at=stamp)
 
 
+def _provenance(quote: OptionQuote, fetched_at: dt.datetime | None, carried: bool) -> OptionQuote:
+    """``quote`` with N22 (a)'s record-only provenance: when this builder received the answer, and
+    whether the row is a copy carried from an earlier read. Changes no price, size, greek or stamp."""
+    if quote.fetched_at == fetched_at and quote.carried == carried:
+        return quote
+    return replace(quote, fetched_at=fetched_at, carried=carried)
+
+
 # ------------------------------------------------------- the held-position watch
 @dataclass(frozen=True, slots=True)
 class WatchRefresh:
@@ -2269,8 +2277,20 @@ class WebullChainBuilder:
         # not the quote alone -- is what a later cycle re-reads, and this
         # function is the only place that turns an answer into a stamped
         # quote.
-        hot_quotes = [_stamped(a, ingest_ts) for a in hot_answers.values()]
-        warm_quotes = [_stamped(a, ingest_ts) for a in warm_only.values()]
+        #
+        # N22 (a), 20 Nov 2026, record only: each row also says whether it was FETCHED in this read or is
+        # a copy CARRIED from the warm cache. A hot row, and a warm row answered in this read, were
+        # fetched at this read's own instant; a cached warm row that was not answered now is a copy, and
+        # its `fetched_at` is when it arrived (`_warm_received_at`, `None` when that is not known: never
+        # this read's instant). The vendor stamp above is untouched, and nothing in the decision path
+        # reads the two fields.
+        hot_quotes = [_provenance(_stamped(a, ingest_ts), now, False)
+                      for a in hot_answers.values()]
+        warm_quotes = [
+            _provenance(_stamped(a, ingest_ts),
+                        now if sym in warm_answers else self._warm_received_at.get(sym),
+                        sym not in warm_answers)
+            for sym, a in warm_only.items()]
         all_quotes = [q for q in (*hot_quotes, *warm_quotes) if q.is_standard]
 
         spot = implied_spot(hot_quotes, snapshot_ts, reference=ref_spot)
