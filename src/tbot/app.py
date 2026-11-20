@@ -3096,6 +3096,20 @@ class Application:
         deadline (the plain idle wait)."""
         if not self._lane_poll_on():
             return self._wake.wait(timeout)
+        began = time.monotonic()
+        try:
+            return self._gap_wait_lane(timeout, cycle_deadline)
+        except Exception:
+            # L11: the `Event.wait` this replaces could not raise, and `run` has no `try` around the
+            # idle wait: a fault in the lane's clock must not end the loop. Fall back to one plain wait
+            # of what was left (measured on the real clock: the lane's own clock is the thing that failed).
+            self._lane_warn("sell lane: the idle wait's clock failed; the rest of the gap is the plain "
+                            "wait")
+            return self._wake.wait(max(0.0, float(timeout) - (time.monotonic() - began)))
+
+    def _gap_wait_lane(self, timeout: float, cycle_deadline: float | None) -> bool:
+        """The lane's sliced wait (:meth:`_gap_wait` with the lane on). May raise on a clock fault:
+        the caller falls back to the plain wait."""
         deadline = self._gap_clock()[1] + float(timeout)
         if cycle_deadline is None:
             cycle_deadline = deadline
@@ -13385,7 +13399,10 @@ SERVE_STOP_JOIN_S = 15.0
 
 Inside launchd's default twenty-second ``ExitTimeOut`` (the plist sets none),
 after which SIGTERM becomes SIGKILL. The wait between cycles is interruptible,
-so this is only ever spent on a cycle that is actually running.
+so this is spent on a cycle that is actually running, **or on a Sell-lane pass in
+the idle gap** (N16, 20 Nov 2026: a pass is not interruptible, typical 5 to 7 s and
+worst about 16 s, so a stop that arrives during one can reach this timeout; the next
+boot reconciles with the venue before any decision).
 """
 
 

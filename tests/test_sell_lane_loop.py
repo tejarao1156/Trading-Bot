@@ -808,10 +808,14 @@ def test_a_stray_wait_bypassed_the_poll():
     for name in ("_watch_until", "_watch_period", "run"):
         src = inspect.getsource(getattr(Application, name))
         assert "self._wake.wait" not in src and "self._gap_wait(" in src, name
-    tree = ast.parse(textwrap.dedent(inspect.getsource(Application._gap_wait)))
-    waits = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
-             and ast.unparse(n.func) == "self._wake.wait"]
-    assert len(waits) == 3                                # the plain wait, the fallback, the slice
+    waits = []
+    for fn in (Application._gap_wait, Application._gap_wait_lane):
+        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+        waits += [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                  and ast.unparse(n.func) == "self._wake.wait"]
+    # the plain wait, the clock-fault fallback (L11), the fallback when the lane turns off mid-wait, and
+    # the slice
+    assert len(waits) == 4
 
 
 # ======================================================= L1: the poll never waits on the shared lock
@@ -1081,3 +1085,38 @@ def test_the_app_gate_let_a_profile_that_was_not_paper_run_the_lane(rig):
     del missing.app.config["profile"]
     assert missing.app._fast_lane_wired() is False
     assert rig(config_extra={"profile": "paper"}).app._fast_lane_wired() is True
+
+
+# ============================================================ L11: a clock fault and the stop comment
+def test_a_clock_that_failed_ended_the_run_loop(rig):
+    """L11 (review, 20 Nov 2026): ``_gap_wait`` read its clock without a guard and ``run`` has no ``try``
+    around the idle wait, so a clock that raised (it does not, today) would have ended the loop and handed
+    a restart to the supervisor; the ``Event.wait`` it replaced could not raise. A clock that fails during
+    the lane's wait now falls back to one plain wait of what was left, and nothing is raised."""
+    r = rig()
+    reads = {"n": 0}
+    good = r.clock.host_clock
+
+    def flaky():
+        reads["n"] += 1
+        if reads["n"] > 6:
+            raise RuntimeError("the host clock fell over")
+        return good()
+
+    r.app._lane_clock = flaky
+    assert r.app._gap_wait(30.0) is False                  # must not raise
+    assert reads["n"] > 6, "the clock was never made to fail inside the wait"
+    assert r.wake.sets == 0
+
+    broken = rig()
+    broken.app._lane_clock = lambda: 1 / 0
+    assert broken.app._gap_wait(12.0) is False
+    assert broken.wake.waits == [12.0], broken.wake.waits   # the plain wait: one call, the same argument
+
+
+def test_the_stop_join_comment_still_said_the_gap_cannot_hold_a_stop():
+    """``SERVE_STOP_JOIN_S``'s comment said the wait between cycles is interruptible, "so this is only
+    ever spent on a cycle that is actually running". A Sell pass in the idle gap is not interruptible
+    (typical 5 to 7 s, worst about 16 s): a stop during one can reach the join timeout. The comment says so."""
+    doc = inspect.getsource(app_module).split("SERVE_STOP_JOIN_S = 15.0", 1)[1].split("\n\n\n", 1)[0]
+    assert "Sell-lane pass" in doc and "not interruptible" in doc, doc
