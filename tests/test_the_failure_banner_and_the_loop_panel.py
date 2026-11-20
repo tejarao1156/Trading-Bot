@@ -18,6 +18,7 @@ Each test is named after the mistake it prevents:
 """
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import re
 from pathlib import Path
@@ -37,6 +38,15 @@ TIERS_ACT = {"opening_drive": "paper", "macd_rsi": "paper", "signal_desk": "pape
 SCOPE = ("No new long_term paper trades; shadow and replay tests continue. "
          "Open trades keep their exits.")
 RESUME = "python -m tbot.storage.config_sync --set long_term_mode='\"act\"'"
+# N6 (20 Nov 2026): what the "Automatic failure check not run" items now say. No automatic pause
+# exists (plan task T5.6 is not built), so the old sentence "Nothing pauses long_term
+# automatically while there is no loop report" implied that a report would bring one.
+NO_PAUSE = "No automatic pause exists yet (plan task T5.6 is not built)"
+NO_PAUSE_TAIL_START = NO_PAUSE + ", so a loop report would not add one."
+OLD_PAUSE_SENTENCE = "Nothing pauses long_term automatically"
+HALTS_OFF = "The paper loss halts are off on paper (your decision of 18 Nov 2026)."
+KEEPS = ("Each long_term lot keeps its own stop, its target and its same-day sale "
+         "(while long_term_same_day_only is on).")
 
 
 def go(tmp_path, routes, body=STRIP, *, tab=None):
@@ -255,7 +265,9 @@ def test_a_stale_report_looked_fresh(tmp_path):
     assert "the 2026-11-13 session&#39;s report was due by 11-14 10:00 ET" in html, (
         "the item names the DUE session and its deadline, not the latest completed session")
     assert "2026-11-16" not in html
-    assert "Nothing pauses long_term automatically while there is no loop report" in html
+    assert ("so the shadow rule replays on this page are out of date. " + NO_PAUSE_TAIL_START) in html, (
+        "N6: the stale item says the replays are old and that no pause exists, not that a pause is waiting")
+    assert OLD_PAUSE_SENTENCE not in html
 
 
 @pytest.mark.parametrize("name, rl", [
@@ -295,7 +307,8 @@ def test_a_fresh_report_whose_check_never_ran_was_quiet(tmp_path, fc, said):
     hidden, html = go(tmp_path, S.routes(**{"/api/rule_loop": RL.served(doc)}))
     assert hidden is False and "Automatic failure check not run" in html, html
     assert 'class="gs warn"' in html and "gs big" not in html
-    assert ("the 2026-10-01 loop report says: " + said + ". Nothing pauses long_term automatically.") in html
+    assert ("the 2026-10-01 loop report says: " + said + ". " + NO_PAUSE_TAIL_START) in html
+    assert OLD_PAUSE_SENTENCE not in html
     assert "fails open" not in html
 
 
@@ -319,8 +332,182 @@ def test_the_flat_failure_check_reaches_the_panel_in_either_shape(tmp_path):
 def test_the_unavailable_report_items_say_nothing_pauses_not_fails_open(tmp_path):
     missing = RL.served(None, available=False, note="no loop report has been written yet")
     _, html = go(tmp_path, S.routes(**{"/api/rule_loop": missing}))
-    assert "Nothing pauses long_term automatically while there is no loop report." in html
+    assert NO_PAUSE in html and OLD_PAUSE_SENTENCE not in html
     assert "fails open" not in html
+
+
+def _unlit_cases():
+    """The four 'Automatic failure check not run' items: not answered, missing, stale, and a
+    fresh report whose check never ran."""
+    missing = RL.served(None, available=False, note="no loop report has been written yet")
+    stale = RL.served(RL.report("2026-11-12"), stale=True)
+    stale["due_session"] = "2026-11-13"
+    stale["due_by"] = "2026-11-14T15:00:00+00:00"
+    fresh = RL.served(RL.report("2026-10-01", failure_check=G8_NOT_RUN))
+    return {"not answered": None, "missing": missing, "stale": stale, "fresh, check not run": fresh}
+
+
+@pytest.mark.parametrize("name", ["not answered", "missing", "stale", "fresh, check not run"])
+def test_the_alert_implied_a_pause_that_does_not_exist(tmp_path, name):
+    """N6: no automatic pause is built (plan task T5.6), so a loop report would not add one.
+    Each item says that, says what still protects a long_term lot, and says the paper loss
+    halts are off only while the page has read ``paper_halts_off`` true."""
+    rl = _unlit_cases()[name]
+    for halts_off in (True, False):
+        routes = S.routes(**{"/api/drawdown": S.drawdown(paper_halts_off=halts_off)})
+        if rl is None:
+            del routes["/api/rule_loop"]
+        else:
+            routes["/api/rule_loop"] = rl
+        hidden, html = go(tmp_path, routes)
+        assert hidden is False and "Automatic failure check not run" in html, (name, html)
+        assert NO_PAUSE in html, (name, html)
+        assert OLD_PAUSE_SENTENCE not in html, "the old sentence implied a report would pause long_term"
+        assert KEEPS in html and "stop" in html and "target" in html and "same-day sale" in html
+        assert ("paper loss halts are off on paper" in html) is halts_off, (name, halts_off)
+        assert 'class="gs warn"' in html and "gs big" not in html
+    no_drawdown = S.routes()
+    del no_drawdown["/api/drawdown"]
+    if rl is None:
+        del no_drawdown["/api/rule_loop"]
+    else:
+        no_drawdown["/api/rule_loop"] = rl
+    _, html = go(tmp_path, no_drawdown)
+    assert "paper loss halts are off" not in html, (
+        "unknown is not true: with no drawdown read the page must not say the halts are off")
+    assert NO_PAUSE in html
+
+
+@pytest.mark.parametrize("name, drawdown", [
+    ("no paper_halts_off key", S.drawdown()),
+    ("paper_halts_off null", S.drawdown(paper_halts_off=None)),
+    ("an unavailable read that still carries true", {**S.drawdown(paper_halts_off=True), "available": False}),
+    ("a truthy string", S.drawdown(paper_halts_off="true")),
+])
+def test_the_alert_said_the_halts_were_off_without_reading_that_they_were(tmp_path, name, drawdown):
+    """Unknown is not true: the halts sentence needs an AVAILABLE drawdown read whose
+    ``paper_halts_off`` is exactly true. Survivors N6-e (``!==false``) and N6-f (no ``available``
+    check) of the verifier's mutation run."""
+    routes = S.routes(**{"/api/drawdown": drawdown})
+    del routes["/api/rule_loop"]
+    _, html = go(tmp_path, routes)
+    assert NO_PAUSE in html, name
+    assert "paper loss halts are off" not in html, name
+
+
+def test_the_unconfirmed_report_item_is_unchanged(tmp_path):
+    """The one item that never said a pause was waiting keeps its words."""
+    unconfirmed = RL.served(RL.report("2026-10-01"), stale=None)
+    unconfirmed["stale_reason"] = "the clock is odd"
+    hidden, html = go(tmp_path, S.routes(**{"/api/rule_loop": unconfirmed}))
+    assert hidden is False and "Automatic failure check not confirmed" in html
+    assert "this page cannot tell whether the loop report is current (the clock is odd)." in html
+    assert "No automatic pause exists yet" not in html
+
+
+VIEW = "web/rule_loop_view.py"
+_WRITE_ATTRS = {"write_text", "write_bytes", "write", "writelines", "dump", "touch", "unlink",
+                "rename", "mkdir", "rmdir", "symlink_to", "chmod"}
+_WRITE_IMPORTS = {"tempfile", "shutil"}
+
+
+def _write_mode(call):
+    """True when an ``open(...)``/``.open(...)`` call names a mode that can write."""
+    mode = None
+    if len(call.args) >= (2 if isinstance(call.func, ast.Name) else 1):
+        arg = call.args[1 if isinstance(call.func, ast.Name) else 0]
+        mode = arg.value if isinstance(arg, ast.Constant) else "?"
+    for kw in call.keywords:
+        if kw.arg == "mode":
+            mode = kw.value.value if isinstance(kw.value, ast.Constant) else "?"
+    return isinstance(mode, str) and (mode == "?" or any(c in mode for c in "wax+"))
+
+
+def t56_offenders(files):
+    """Why the page's 'No automatic pause exists yet' is no longer true, from ``{relative path:
+    source}`` of ``src/tbot``. T5.6 would (a) add the ``paper_auto_switch_enabled`` setting, (b) write
+    ``paper_auto_switch_state.json``: by its name, by the existing ``PAUSE_STATE_FILE`` /
+    ``PAUSE_SCHEMA`` constants (the natural way), or (c) write from inside ``web/rule_loop_view.py``
+    itself (today a pure reader: no write call, no ``open`` for writing)."""
+    out = []
+    for rel, text in sorted(files.items()):
+        if "paper_auto_switch_enabled" in text:
+            out.append((rel, "defines or reads the paper_auto_switch_enabled setting"))
+        if rel != VIEW:
+            if "paper_auto_switch_state.json" in text or "paper_auto_switch/1" in text:
+                out.append((rel, "names the automatic-pause state file or its schema (a writer?)"))
+            if re.search(r"\b(PAUSE_STATE_FILE|PAUSE_SCHEMA)\b", text):
+                out.append((rel, "uses the rule_loop_view PAUSE_STATE_FILE / PAUSE_SCHEMA constant"))
+            continue
+        for node in ast.walk(ast.parse(text)):
+            if isinstance(node, ast.Call):
+                fn = node.func
+                name = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", "")
+                if (isinstance(fn, ast.Attribute) and fn.attr in _WRITE_ATTRS) or (
+                        name == "open" and _write_mode(node)) or (
+                        isinstance(fn, ast.Attribute) and fn.attr in ("replace", "rename")
+                        and isinstance(fn.value, ast.Name) and fn.value.id == "os"):
+                    out.append((rel, f"a write call ({name}) in the view that only reads"))
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                mods = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                        else [node.module or ""])
+                if _WRITE_IMPORTS & {m.split(".")[0] for m in mods}:
+                    out.append((rel, "imports a module that writes files"))
+    return out
+
+
+def _tree():
+    from tests.test_dashboard_render import INDEX
+
+    src = INDEX.parents[2]                                  # .../src/tbot
+    return {p.relative_to(src).as_posix(): p.read_text(encoding="utf-8")
+            for p in sorted(src.rglob("*.py"))}
+
+
+def test_the_page_said_no_pause_exists_after_one_was_built():
+    """The sentence 'No automatic pause exists yet' is a claim about the code. When plan task
+    T5.6 lands (a writer of the pause state file, or the switch setting) the page must be
+    rewritten, so this fails the build the day it does (the pattern of the Apply-gate guard)."""
+    assert "No automatic pause exists yet" in PAGE
+    offenders = t56_offenders(_tree())
+    assert not offenders, (
+        "T5.6 exists: rewrite noPauseTail in the page (and the N6 wording) - " + repr(offenders))
+
+
+_NEW_MODULE = "learning/auto_switch.py"
+
+
+@pytest.mark.parametrize("source, why", [
+    ("from tbot.web.rule_loop_view import PAUSE_STATE_FILE\n"
+     "def go(d):\n    (d / PAUSE_STATE_FILE).write_text('{}')\n", "constant"),
+    ("import tbot.web.rule_loop_view as v\nNAME = v.PAUSE_SCHEMA\n", "schema constant"),
+    ("def go(d):\n    (d / 'paper_auto_switch_state.json').write_text('{}')\n", "literal file name"),
+    ("DEFAULTS = {'paper_auto_switch_enabled': False}\n", "setting"),
+])
+def test_a_pause_writer_slipped_past_the_t56_guard(source, why):
+    """P6: the guard saw the literal setting and the literal file name only. A writer that reuses
+    the EXISTING constants (the natural way) passed, and the page kept saying no pause exists."""
+    assert t56_offenders({_NEW_MODULE: source}), why
+
+
+def test_a_pause_writer_inside_the_rule_loop_view_slipped_past_the_t56_guard():
+    base = _tree()[VIEW]
+    assert t56_offenders({VIEW: base}) == [], "the view is a pure reader today"
+    for added in ("\ndef _w(p):\n    p.write_text('{}')\n",
+                  "\ndef _w(p):\n    with open(p, 'w') as f:\n        f.write('{}')\n",
+                  "\ndef _w(p):\n    open(p, mode='a').close()\n",
+                  "\nimport os\n\ndef _w(a, b):\n    os.replace(a, b)\n",
+                  "\nimport tempfile\n"):
+        assert t56_offenders({VIEW: base + added}), added
+
+
+def test_a_reader_was_called_a_pause_writer():
+    """The other side: reads (and ``str.replace``) in the view are not writes."""
+    base = _tree()[VIEW]
+    for added in ("\ndef _r(p):\n    return open(p).read()\n",
+                  "\ndef _r(p):\n    return open(p, 'r').read().replace('a', 'b')\n",
+                  "\ndef _r(p):\n    return p.read_text()\n"):
+        assert t56_offenders({VIEW: base + added}) == [], added
 
 
 def test_the_retired_rules_are_listed_beside_a_standing_cause_only(tmp_path):

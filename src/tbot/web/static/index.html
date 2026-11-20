@@ -980,19 +980,17 @@
     <div class="muted" style="font-size:10px;margin-top:6px" id="premarket-note"></div>
   </section>
 
-  <!-- The record-only MACD/RSI watcher's own learned profile for TSLA (the
-       SPY/QQQ pages it also serves are cut below -- see macd_rsi_watch.py).
+  <!-- The record-only MACD/RSI watcher's own learned profile for TSLA. The watcher asks for TSLA
+       only (N13, 20 Nov 2026: SPY and QQQ were removed at the operator's word); the endpoint still
+       serves a dict keyed by symbol and this page draws its TSLA key.
        A WINDOW, NOT A CONSOLE: nothing here acts on the bot. The rule is a
        PAPER EXPERIMENT with no measured edge, and the first thing on the page
        says so, in the markup, before any data has loaded. -->
-  <!-- One page per symbol (TSLA, SPY, QQQ) for the operator's MACD + RSI reversal rule. A WINDOW,
-       NOT A CONSOLE: nothing here acts on the bot. The rule is a PAPER EXPERIMENT with no measured
-       edge, and the first thing on the page says so, in the markup, before any data has loaded. -->
   <section class="s12" id="mw-sec-tsla">
     <h2>TSLA: MACD / RSI <span class="tag" id="t-mw-tsla"></span></h2>
     <div class="cap warn" id="mw-static-tsla"><b>PAPER EXPERIMENT, NOT A MEASURED EDGE.</b> The operator decided to run this
       rule on the paper account. On 8 years of TSLA bars none of 12 pre-registered forms of it made money net of costs.
-      A research note of 19 Oct found no form of it that survives modelled costs on SPY and QQQ either. SPY and QQQ are shadow only: no order exists for them. No profit is promised.</div>
+      No profit is promised.</div>
     <div class="cap" id="mw-asof-tsla">No reading yet</div>
     <div id="mw-body-tsla"></div>
     <div class="muted" style="font-size:10px;margin-top:6px" id="mw-note-tsla"></div>
@@ -1267,14 +1265,117 @@ function mcAllChip(){
   return mcChipHtml(d.all,"all strategies'",d.bar,mcIsStale(d,Date.now(),pageCycleS),
     "this position's own strategy is not on /api/positions");
 }
-// OPERATOR-MANUAL-CLOSE: read-only badge. `true` once a manual close was requested for this
-// position (by CLI or, since LLM-CONSOLE Feature 7b, 14 Nov 2026, by this page's own Sell
-// button below) and the bot has not yet picked the request up and resolved it.
-function manualClosePendingChip(pending){
-  if(!pending) return "";
-  return ' <span class="mcchip" style="color:var(--warn)" '
-    +'title="a manual close was requested for this contract; the bot picks it up on its '
-    +'next cycle">close requested</span>';
+// OPERATOR-MANUAL-CLOSE: read-only badge. `manual_close_pending` is true once a manual close was
+// requested for this position (by CLI or, since LLM-CONSOLE Feature 7b, 14 Nov 2026, by this
+// page's own Sell button below) and the bot has not yet resolved it.
+//
+// N16 (20 Nov 2026), TEXT ONLY: the badge and the click answer say what the bot will do, from what
+// the server served, and claim nothing it did not serve. With the fast lane on the loop sees a
+// request within seconds (5-7 s to the sale is the estimate, unmeasured until Friday); with it off the request waits for the next cycle. The Sell
+// route's reply carries `fast_lane` ("Sending now (fast lane)": the pass can still fail, so the page
+// never says it is selling); the rows carry `manual_close_state` (requested | sent |
+// failed), `manual_close_at`, `manual_close_detail`; `/api/account` carries `manual_close_recent` (each entry: symbol, state, requested_at, applied_at, applied_price, filled_at, seconds_to_fill)
+// (a sold lot has left the table, so "filled" can only be read there). The last reply's lane is
+// kept per symbol in a Map for this page life only: after a reload the chip says "close requested"
+// and nothing about the lane, because unknown is not "sending now" and not "next cycle" either.
+// Every server string goes through esc(); no control, form, input or request is added. A time here
+// is always etStamp (MM-DD HH:MM ET), never a bare clock time: a request can wait overnight and the
+// recent list spans 24 hours, so a bare time reads as today's (CLAUDE.md sections 1 and 7).
+const sellLaneBySymbol=new Map();
+let pageMarketOpen=null;
+function rememberSellLane(symbol,reply){
+  if(reply&&typeof reply.fast_lane==="boolean") sellLaneBySymbol.set(String(symbol),reply.fast_lane);
+}
+function sellReplyWords(reply){
+  if(pageMarketOpen===false) return "Sell requested. The market is closed. It sells at the next open.";
+  if(reply&&reply.fast_lane===true) return "Sending now (fast lane). The bot sees the request within seconds.";
+  if(reply&&reply.fast_lane===false) return "Sell requested, queued for the next cycle.";
+  return "Sell requested.";
+}
+// A remembered lane belongs to ONE request. A repaint that shows its symbol is no longer pending
+// (the lot was sold, or the request resolved) forgets it, so a later request for the same contract
+// cannot read the old lane.
+function pruneSellLanes(pos){
+  for(const key of Array.from(sellLaneBySymbol.keys()))
+    if(!pos.some(q=>q&&q.symbol===key&&q.manual_close_pending)) sellLaneBySymbol.delete(key);
+}
+// The engine's and the Webull adapter's own words for "an order may exist" (copied from
+// `engine.py` `_run_exits` and its retry path and `broker/webull.py` `submit`): "submit failed: ..."
+// (a raise out of the submit: the place may have gone through), "... was sent and its outcome is
+// unknown", "... may still be live at the venue and its state cannot be read", "... was lost by this
+// process", "submitted and NOT booked: ..." (a VenueMismatch after the order went out), and the next
+// pass's "... no second sell is sent beside one that may still be live". A text that says it sent
+// nothing ("... nothing was sent") and a plain refusal (REFUSED, NOT SENT, no quote, dry run) are not
+// among them. Unknown text is not read as "nothing exists": the engine's words are shown either way.
+const ORDER_MAY_EXIST_WORDS=/outcome (?:is )?unknown|may still be live|state cannot be read|lost by this process|NOT booked|submit failed/i;
+const NOTHING_SENT_WORDS=/nothing was sent|nothing sent/i;
+function orderMayExist(words){
+  const t=String(words==null?"":words);
+  return ORDER_MAY_EXIST_WORDS.test(t)&&!NOTHING_SENT_WORDS.test(t);
+}
+function manualCloseChipWords(p,marketOpen){
+  const kind=typeof p.manual_close_state==="string"?p.manual_close_state:null;
+  const clicked=p.manual_close_at?etStamp(p.manual_close_at):"—";
+  const said=p.manual_close_detail==null?"":String(p.manual_close_detail);
+  // `failed` is "nothing went, or the venue refused" (G-exit): a frame that promises the next cycle
+  // is true for one reason only. Say what is known, as the engine said it, and promise nothing. An
+  // "outcome unknown" submit may have left an order at the venue (the engine will not send a second
+  // one until the venue shows none), so only that case says to look.
+  if(kind==="failed")
+    return "Not sold: "+(said?said.replace(/[.\s]+$/,""):"no reason was given")+"."
+      +(orderMayExist(said)?" An order may exist at the venue; check the positions list.":"");
+  // `sent`: an order went out and the lot is still open. The engine's words say what happened (a
+  // partial fill, a cancelled offer): show them as they are, never a frame that contradicts them.
+  if(kind==="sent")
+    return "Sell sent"+(clicked==="—"?"":" (clicked "+clicked+")")+"."
+      +(said?" "+said:" No fill is recorded yet.");
+  // `requested`: the route serves the reason it is still waiting, from live state (the fast lane
+  // on or off, the market closed): that wins, and it is all a reloaded page or a CLI request has.
+  // The lane the last click was told is only a fallback for a server that serves no detail.
+  if(said) return "close requested: "+said;
+  if(marketOpen===false) return "close requested: The market is closed. It sells at the next open.";
+  const lane=sellLaneBySymbol.get(String(p.symbol));
+  if(lane===true) return "close requested: Sending now (fast lane)";
+  if(lane===false) return "close requested: queued for the next cycle";
+  return "close requested";
+}
+function manualClosePendingChip(p,marketOpen){
+  if(!p||!p.manual_close_pending) return "";
+  const asked=p.manual_close_at?" at "+etStamp(p.manual_close_at):"";
+  return ' <span class="mcchip" style="color:var(--warn)" title="'
+    +esc("a manual close was requested for this contract"+asked)+'">'
+    +esc(manualCloseChipWords(p,marketOpen))+'</span>';
+}
+// The result of your last Sell clicks, for a lot that has already left the table (N16). Rows in the
+// positions table's own tbody (no new element id). Draws `filled` and `expired` only: a request
+// still pending is the badge on its row. A missing price or delay is left out, never invented.
+function manualCloseRecentHtml(acct){
+  const list=acct&&Array.isArray(acct.manual_close_recent)?acct.manual_close_recent:[];
+  let out="";
+  for(const r of list){
+    if(!r||typeof r!=="object"||typeof r.symbol!=="string") continue;
+    const what=esc(occLabel(r.symbol));
+    let said=null;
+    if(r.state==="filled"){
+      // The delay is the SERVER's `seconds_to_fill` (the fill row's own time less the request time) or
+      // nothing: `applied_at` is the resolving cycle's clock, not the sale, so a delay taken from
+      // the two stamps is a delay from a different instant. The stamp is the sale's own `filled_at`
+      // when it is served, and the resolution's "recorded" time when it is not.
+      const secs=typeof r.seconds_to_fill==="number"&&r.seconds_to_fill>=0?r.seconds_to_fill:null;
+      const when=r.filled_at?" (filled "+etStamp(r.filled_at)+")"
+        :r.applied_at?" (recorded "+etStamp(r.applied_at)+")":"";
+      // `applied_at` is when the request was RESOLVED (a cycle resolves with its own clock), not
+      // necessarily the fill: so "recorded as sold", and the stamp is "recorded", never "sold at".
+      said=(r.applied_price==null?"Recorded as sold (the fill price was not recorded)":"Recorded as sold at "+money(r.applied_price))
+        +(secs===null?"":", "+n(Math.round(secs))+" s after your click")
+        +when+".";
+    }else if(r.state==="expired"){
+      // An expired request does not prove nothing sold: a stop or the same-day rule may have sold the lot.
+      said="the close request expired; whether the lot was sold is not recorded here.";
+    }
+    if(said!==null) out+='<tr><td colspan="9" class="muted" style="font-size:10.5px">'+what+": "+esc(said)+"</td></tr>";
+  }
+  return out;
 }
 // The Sell button (LLM-CONSOLE Feature 7b, 14 Nov 2026): shown only while NO close is already
 // pending for this symbol (the badge above covers that state instead, never both at once).
@@ -2877,6 +2978,10 @@ function strategySummaryRowHtml(name,box){
     +`<td>${strategySummaryWindowCellHtml(s&&s.week)}</td>`
     +`<td>${strategySummaryWindowCellHtml(s&&s.all_time)}</td></tr>`;
 }
+// The headings of the two sections that list what-if rows (the captions below point at them by name;
+// a test pins both against the page's own <h2> text).
+const AT_SHADOW_TITLE="Every shadow trade, what-if and blocked signal";
+const AT_PAPER_TITLE="long_term: every paper fill and what-if";
 function strategySummaryTableHtml(names,sbx){
   if(!sbx) return '<div class="muted" style="font-size:10px">/api/strategy_boxes did not answer</div>';
   if(sbx.available===false) return `<div class="empty">${esc(sbx.note||"strategy boxes unavailable")}</div>`;
@@ -2885,8 +2990,11 @@ function strategySummaryTableHtml(names,sbx){
     return strategySummaryRowHtml(name,box);
   }).join("");
   return `<div style="margin-bottom:8px"><table><thead><tr><th>Strategy</th><th>Tier</th>`
-    +`<th>Today, W/L</th><th>This week, W/L</th><th>All time, W/L</th></tr></thead>`
-    +`<tbody>${rows}</tbody></table></div>`;
+    +`<th>Today, own W/L</th><th>This week, own W/L</th><th>All time, own W/L</th></tr></thead>`
+    +`<tbody>${rows}</tbody></table>`
+    +`<div class="muted" style="font-size:9.5px;margin-top:3px">own = this strategy's own trades only. `
+    +`What-if rows are never counted here; they are listed in the section "`
+    +(names.includes("long_term")?AT_PAPER_TITLE:AT_SHADOW_TITLE)+`".</div></div>`;
 }
 function renderPaperStats(d, pl, sbx){
   const summary=strategySummaryTableHtml(["long_term"], sbx);
@@ -2953,7 +3061,20 @@ function renderPaperStats(d, pl, sbx){
 // trades it did and total wins... for that day and for the previous week and
 // overall... divide by strategy"). Reads ONLY /api/shadow_pnl's own served
 // numbers -- never a second computation of a win/net figure.
-function shadowPnlBlockHtml(spnl){
+// The what-if rows still open today, summed over the three shadow strategies from the SAME read the
+// all-trades section draws (N7). Any strategy that cannot be read makes the sum "not read": a
+// partial sum would be a smaller number that looked complete.
+function whatIfOpenHtml(atr){
+  let total=0;
+  for(const who of ["opening_drive","macd_rsi","signal_desk"]){
+    const w=atWhatIfBlock(atr,who);
+    if(w.why||w.counts.open==null||!(Number(w.counts.open)>=0))
+      return "not read (the what-if rows are listed in the section "+AT_SHADOW_TITLE+")";
+    total+=Number(w.counts.open);
+  }
+  return n(total)+" (listed in the section "+AT_SHADOW_TITLE+"; not counted above)"+atStaleTail(atr);
+}
+function shadowPnlBlockHtml(spnl,atr){
   if(!spnl) return '<div class="muted" style="font-size:10px;margin-top:6px">'
     +'/api/shadow_pnl did not answer — today/week detail is not current</div>';
   if(spnl.available===false) return `<div class="empty" style="margin-top:6px">`
@@ -2965,7 +3086,7 @@ function shadowPnlBlockHtml(spnl){
     if(!rows.length) return '<span class="muted">no graded shadow fire yet</span>';
     const n=rows.reduce((a,r)=>a+(r.n||0),0), wins=rows.reduce((a,r)=>a+(r.wins||0),0);
     const net=rows.reduce((a,r)=>a+(r.net_dollars||0),0);
-    return `${n} graded, ${wins} win${wins===1?"":"s"}, net ${money(net)}`;
+    return `${n} graded, ${wins} win${wins===1?"":"s"}, net ${money(net)} (own picks, before fees, from the recorded book; not fills)`;
   };
   const strategies=Object.keys(groups).sort();
   const openTotal=Object.values(openBy).reduce((a,b)=>a+(Number(b)||0),0);
@@ -2980,16 +3101,17 @@ function shadowPnlBlockHtml(spnl){
       +`<td>${open}</td><td>${cellHtml}</td></tr>`;
   }).join("");
   return `<div style="margin-top:8px"><dl class="kv" style="font-size:11px">`
-    +`<dt>Today</dt><dd>${windowLine(spnl.today)}</dd>`
-    +`<dt>This week</dt><dd>${windowLine(spnl.week)}</dd>`
-    +`<dt>All time</dt><dd>${windowLine(spnl.all_time)}</dd>`
-    +`<dt>Open (not yet graded)</dt><dd>${openTotal}</dd></dl>`
+    +`<dt>Today, modelled picks</dt><dd>${windowLine(spnl.today)}</dd>`
+    +`<dt>This week, modelled picks</dt><dd>${windowLine(spnl.week)}</dd>`
+    +`<dt>All time, modelled picks</dt><dd>${windowLine(spnl.all_time)}</dd>`
+    +`<dt>Own picks open (not yet graded)</dt><dd>${openTotal}</dd>`
+    +`<dt>What-if rows open today</dt><dd>${whatIfOpenHtml(atr)}</dd></dl>`
     +`<div class="scroll" style="max-height:160px;margin-top:6px">`
-    +`<table><thead><tr><th>Strategy</th><th>Tier</th><th>Open</th><th>Note</th></tr></thead>`
+    +`<table><thead><tr><th>Strategy</th><th>Tier</th><th>Own open</th><th>Note</th></tr></thead>`
     +`<tbody>${rows}</tbody></table></div></div>`;
 }
 
-function renderShadowStats(lr,spnl,sbx){
+function renderShadowStats(lr,spnl,sbx,atr){
   const box=$("shadow-stats"), tag=$("t-shadow-stats");
   if(!box) return;
   const summary=strategySummaryTableHtml(["opening_drive","macd_rsi","signal_desk"], sbx);
@@ -3003,7 +3125,7 @@ function renderShadowStats(lr,spnl,sbx){
   if(!keys.length){
     box.innerHTML=summary+'<div class="empty">'
       +(lr?"no strategy graded yet":"/api/learning did not answer — nothing here is current")+'</div>'
-      +shadowPnlBlockHtml(spnl);
+      +shadowPnlBlockHtml(spnl,atr);
     if(tag) tag.textContent="no reading";
     return;
   }
@@ -3020,12 +3142,16 @@ function renderShadowStats(lr,spnl,sbx){
     return `<tr><td>${esc(k)}</td><td>${n}</td>`
       +`<td>${rate==null?"—":pct(rate)}</td><td>${trend}</td></tr>`;
   });
-  if(tag) tag.textContent=`${totalN} graded trade${totalN===1?"":"s"} across ${keys.length} strateg${keys.length===1?"y":"ies"}`;
+  // N7: these are live-venue fills per PATH (a path is not always a strategy: signal_desk's is
+  // "mean_reversion"), a different record from the modelled picks in the block below.
+  if(tag) tag.textContent=`${totalN} live-fill trade${totalN===1?"":"s"} graded, across ${keys.length} path${keys.length===1?"":"s"} (not the modelled record below)`;
   box.innerHTML=summary+`<div class="scroll" style="max-height:200px">`
-    +`<table><thead><tr><th>Strategy</th><th>Trades</th><th>Win rate</th>`
+    +`<table><thead><tr><th>Strategy</th><th>Live-fill trades</th><th>Win rate</th>`
     +`<th>Trend vs. the 80% promotion bar</th></tr></thead><tbody>`
     +rows.join("")+`</tbody></table></div>`
-    +shadowPnlBlockHtml(spnl)
+    +`<div class="cap">Two records, not one: the table above is real live-venue fills; the block below is `
+    +`modelled top picks. What-if rows are listed in the section "${AT_SHADOW_TITLE}".</div>`
+    +shadowPnlBlockHtml(spnl,atr)
     +`<div class="muted" style="font-size:10px;margin-top:6px">The automatic shadow-to-paper `
     +`promotion tracker (CLAUDE.md section 4) is a later build step, not this one. This table `
     +`reads the same per-strategy grading the table below already shows; the block above is `
@@ -4041,6 +4167,8 @@ function renderPositions(pos, acct, mk, fr, st){
   const tb=$("positions"), tag=$("t-pos"), tw=$("targetwhy");
   if(!tb) return;
   const row=(msg,style)=>`<tr><td colspan="9" class="empty"${style?` style="${style}"`:""}>${esc(msg)}</td></tr>`;
+  const mcOpen=st?st.market_open:null;
+  if(Array.isArray(pos)) pruneSellLanes(pos);
   if(pos==null){
     tb.innerHTML=row("Open positions did not answer — nothing here is current","color:var(--warn)");
     tag.textContent="no reading"; tw.innerHTML=""; return;
@@ -4053,6 +4181,7 @@ function renderPositions(pos, acct, mk, fr, st){
       : (acct==null
           ? row("no positions listed, and the account read did not answer, so whether the book is published is unknown","color:var(--warn)")
           : row("Nothing is open right now."));
+    tb.innerHTML+=manualCloseRecentHtml(acct);
     tag.textContent = acct&&acct.available===false ? "not published yet" : "nothing open";
     tw.innerHTML=""; return;
   }
@@ -4132,7 +4261,7 @@ function renderPositions(pos, acct, mk, fr, st){
     // written before the venue column existed: it reads "unknown", never
     // "simulator", because a label nobody recorded is not evidence that the
     // paper venue filled it.
-    return `<tr class="bs-HELD"><td title="${esc(p.symbol)}">${cname}${mcAllChip()}${manualClosePendingChip(p.manual_close_pending)}${manualCloseButtonHtml(p.symbol,p.manual_close_pending)}<br>${expiryCell(p.symbol, p.dte)}</td>`
+    return `<tr class="bs-HELD"><td title="${esc(p.symbol)}">${cname}${mcAllChip()}${manualClosePendingChip(p,mcOpen)}${manualCloseButtonHtml(p.symbol,p.manual_close_pending)}<br>${expiryCell(p.symbol, p.dte)}</td>`
       +`<td>${p.quantity}</td>`
       +`<td title="cost basis ${money(p.cost_basis)} for ${p.quantity} contract${p.quantity===1?"":"s"}">${money(p.bought_at)}</td>`
       +`<td title="${esc(p.mark_source==="watch"&&p.mark_basis?p.mark_basis:markTitle)}">${p.mark==null?'<span style="color:var(--warn)">no price</span>':money(p.mark)}${wAge}</td>`
@@ -4143,6 +4272,7 @@ function renderPositions(pos, acct, mk, fr, st){
       +`<td class="muted">${held}</td>`
       +`<td class="muted">${esc(p.venue||"unknown")}</td></tr>`;
   }).join("");
+  tb.innerHTML+=manualCloseRecentHtml(acct);
   tag.textContent=`${pos.length} open · ${money(cost)} at cost`;
   // Two separate sentences per position, because they used to be one number.
   // The first is the rule the engine exits on; the second is the cost gate that
@@ -5081,7 +5211,10 @@ function potentialLineHtml(p){
 // prior window of the same length (TRADE-TREND-SUMMARY, 7 Nov 2026) -- a
 // count straight from the server, never recomputed here. A window whose
 // prior period had none of that kind shows no percentage, not a 0%.
-const TREND_LABELS=[["day","Day"],["week","Week"],["two_weeks","2 Weeks"],["four_weeks","4 Weeks"]];
+// N7 (20 Nov 2026): the server's windows are TRAILING ones ending now (api.py _TREND_WINDOWS), not
+// the calendar day, so the first one is "Last 24 h": a close from 15:37 yesterday is still in it
+// at 10:00 today, which read as "Day: 0W / 1L" over a session with no trade.
+const TREND_LABELS=[["day","Last 24 h"],["week","Last 7 d"],["two_weeks","Last 14 d"],["four_weeks","Last 28 d"]];
 function trendLineHtml(trend){
   if(!trend) return "";
   const pct=(v)=>v==null?"":` <span class="muted">(${v>0?"+":""}${v}%)</span>`;
@@ -5091,7 +5224,9 @@ function trendLineHtml(trend){
       +`<span class="pos">${t.wins}W</span>${pct(t.win_change_pct)} / `
       +`<span class="neg">${t.losses}L</span>${pct(t.loss_change_pct)}</div>`;
   }).join("");
-  return rows?`<div style="display:grid;grid-template-columns:1fr 1fr;gap:1px 10px;margin:3px 0 2px">${rows}</div>`:"";
+  return rows?'<div class="muted" style="font-size:9.5px;margin-top:3px">own trades only; trailing windows ending now, '
+      +'not the calendar day (a close from late yesterday still counts in the last 24 h)</div>'
+    +`<div style="display:grid;grid-template-columns:1fr 1fr;gap:1px 10px;margin:3px 0 2px">${rows}</div>`:"";
 }
 // Per-strategy "Changes" column (queue item #3, 8 Nov 2026): every value the parameter
 // tuner has proposed or corrected for THIS strategy, read straight from the same
@@ -5130,13 +5265,72 @@ function potentialBlockHtml(name,box){
   }
   return potentialLineHtml(box.potential);
 }
-function strategyBoxHtml(name,box,pp){
+// N7 (20 Nov 2026): a shadow box counts only the strategy's OWN trades, so on a day when every
+// row is a what-if (a pick a gate refused, a desk view under the shared bar) it read "no trades"
+// beside 90 open rows. This line says what the all-trades read holds for the strategy TODAY.
+// Read from `atr` (/api/all_trades), already fetched every refresh: one `find` over today's row,
+// printed as served (never summed here: independent_net is the one dollar figure the route
+// computes, because summing re-scored rows counts one trade once per cycle). Muted, never warn:
+// "not read" is not an error and not zero. Text only: no control, no request.
+function atWhatIfBlock(atr,strategy){
+  if(!atr||atr.available===false) return {why:"not read"};
+  const days=Array.isArray(atr.days)?atr.days:[];
+  const day=days.find(d=>d&&d.is_today===true);
+  const rows=day&&Array.isArray(day.strategies)?day.strategies:[];
+  const one=rows.find(x=>x&&x.name===strategy);
+  const kinds=one&&one.kinds;
+  const blk=kinds&&kinds.what_if;
+  if(!blk||typeof blk!=="object") return {why:"not read"};
+  if(blk.ok===false) return {why:"could not be read",note:blk.note};
+  if(!blk.counts||typeof blk.counts!=="object") return {why:"not read"};
+  const bl=kinds.blocked&&kinds.blocked.counts;
+  return {counts:blk.counts,blocked:bl&&typeof bl.rows==="number"?bl.rows:0};
+}
+function atStaleTail(atr){
+  const cy=atr&&atr.cycle;
+  if(!cy||cy.stale!==true) return "";
+  return " · NOT CURRENT: the bot's last check was "+(cy.age_s==null?"never published":ago(cy.age_s)+" ago");
+}
+function whatIfTodayHtml(strategy,atr,box){
+  const wrap=t=>'<div class="muted" style="font-size:10.5px;margin-top:2px">'+t+'</div>';
+  const w=atWhatIfBlock(atr,strategy);
+  if(w.why==="could not be read")
+    return wrap("what-if today: could not be read ("+esc(w.note||"no reason given")+") — not zero"+atStaleTail(atr));
+  if(w.why) return wrap("what-if today: not read — not zero");
+  const c=w.counts;
+  // A counts object with no `rows` is unknown, not zero: only a served 0 is "none recorded" (P8).
+  if(c.rows==null||!isFinite(Number(c.rows))) return wrap("what-if today: not read — not zero");
+  const rows=Number(c.rows);
+  const asOf=atr.as_of?" · as of "+esc(etStamp(atr.as_of)):"";
+  const tail=" (not this strategy's own record)";
+  const blocked=w.blocked>0
+    ?" · "+n(w.blocked)+(w.blocked===1?" blocked signal":" blocked signals")+" (no priced row, so no dollars)":"";
+  if(rows===0) return wrap("what-if today: none recorded"+blocked+tail+asOf+atStaleTail(atr));
+  let t="what-if today: "+n(c.rows)+" rows, "+n(c.graded)+" graded, "+n(c.open)+" open";
+  if(!(Number(c.graded)>0)) t+=" · no result yet (that is not zero dollars)";
+  else if(c.independent_net==null) t+=" · no independent result yet";
+  else{
+    // CLAUDE.md section 5: under 30 independent observations a figure is "insufficient", under 10 "noisy".
+    const nInd=Number(c.independent_n), floor=Number(c.floor)>0?Number(c.floor):30;
+    const under=c.verdict==="insufficient"||(isFinite(nInd)&&nInd<floor);
+    t+=" · independent net "+money(c.independent_net)+" on "+n(c.independent_n)
+      +(nInd===1?" trade":" trades")+", before fees"
+      +(!under?"":!isFinite(nInd)?" (insufficient: the number of independent trades was not served)"
+        :" ("+(nInd<10?"noisy and ":"")+"insufficient: "+n(nInd)+" of "+n(floor)+" independent trades)");
+  }
+  if(Number(c.contracts)>0) t+=" · "+n(c.contracts)+(Number(c.contracts)===1?" contract":" contracts");
+  t+=blocked+tail;
+  const own=box&&box.summary&&box.summary.today;
+  if(own&&own.trades===0) t+=" · 0 own trades today: these rows are what-ifs, not trades";
+  return wrap(t+asOf+atStaleTail(atr));
+}
+function strategyBoxHtml(name,box,pp,atr){
   const tierTag=box.tier==="paper"
     ?'<span class="pos">paper</span>':'<span class="muted">shadow</span>';
   const openCount=Array.isArray(box.open)?box.open.length:0;
   const potentialHtml=potentialBlockHtml(name,box);
   const main=`<div style="font-weight:600">${esc(name)} ${tierTag} `
-    +`<span class="muted" style="font-size:10px">last trade `
+    +`<span class="muted" style="font-size:10px">last own trade `
     +`${box.last_trade_at?etStamp(box.last_trade_at):"none yet"}</span> `
     // Links to the LLM Console (LLM-CONSOLE, 13 Nov 2026) -- the one shape
     // `test_no_control_exists_anywhere_on_the_page.py` allows for an anchor outside the main
@@ -5146,9 +5340,10 @@ function strategyBoxHtml(name,box,pp){
     // that needs the per-strategy grouping Feature 6 builds.
     +`<a data-tab="llm-council" href="#llm-council" style="font-size:10px">LLM Console →</a></div>`
     +trendLineHtml(box.trend)
+    +(box.tier==="paper"?"":whatIfTodayHtml(name,atr,box))
     +(box.features_note?`<div class="muted" style="font-size:9.5px">${esc(box.features_note)}</div>`:"")
     +`<div style="margin-top:4px"><b>Potential</b> ${potentialHtml}</div>`
-    +`<div style="margin-top:4px"><b>Open (${openCount})</b> `
+    +`<div style="margin-top:4px"><b>Own open (${openCount})</b> `
     +(openCount?(`<div style="max-height:${TRADE_LIST_MAX_HEIGHT};overflow-y:auto">`
       +box.open.map(o=>`<div class="muted" style="font-size:10.5px">`
       +`${esc(o.occ_symbol)} opened ${etStamp(o.opened_at)} ${featureReadoutHtml(o.features)}</div>`).join("")+`</div>`)
@@ -5158,18 +5353,18 @@ function strategyBoxHtml(name,box,pp){
     // section 7, upstream/downstream sync) -- one merged list, using the
     // fuller of the two, reads better than two lists that mostly repeat each
     // other (DASH-DEDUP, 13 Nov 2026).
-    +`<div style="margin-top:4px"><b>Closed trades (last 30 days)</b> ${tradeListHtml(box.all)}</div>`;
+    +`<div style="margin-top:4px"><b>Own closed trades (last 30 days)</b> ${tradeListHtml(box.all)}</div>`;
   const changes=`<div><div class="muted" style="font-size:10px;font-weight:600">Changes</div>`
     +changesColumnHtml(name,pp)+`</div>`;
   return `<div class="card" style="border:1px solid var(--line,#333);border-radius:6px;padding:8px;margin-bottom:8px">`
     +`<div style="display:grid;grid-template-columns:1fr 150px;gap:10px">`
     +`<div>${main}</div>${changes}</div></div>`;
 }
-function strategyBoxesHtml(sbx,which,pp){
+function strategyBoxesHtml(sbx,which,pp,atr){
   if(!sbx) return '<div class="muted" style="font-size:10px">/api/strategy_boxes did not answer</div>';
   if(sbx.available===false) return `<div class="empty">${esc(sbx.note||"strategy boxes unavailable")}</div>`;
   const group=which==="paper"?(sbx.paper||{}):(sbx.shadow||{});
-  let html=Object.keys(group).sort().map(name=>strategyBoxHtml(name,group[name],pp)).join("");
+  let html=Object.keys(group).sort().map(name=>strategyBoxHtml(name,group[name],pp,atr)).join("");
   // Strategy Lab's own books are NOT re-listed here as a second set of cards:
   // the "Strategy lab" table (its own section, below) already shows every
   // book, and now carries each one's own trade history under a "trades"
@@ -6680,6 +6875,20 @@ let stripItems=[], stripWatch=null;
 // A pause that was NOT written says PAUSE NOT APPLIED and never claims trading stopped. Nothing
 // here decides: every sentence is built from a field an endpoint served.
 const PAUSE_TAIL="shadow and replay tests continue. Open trades keep their exits.";
+// N6 (20 Nov 2026): what is TRUE while no loop report can pause anything. No automatic pause is
+// built (plan task T5.6): the old sentence "Nothing pauses long_term automatically while there is
+// no loop report" said a report would bring one, and it would not. Each part is said only while
+// it is true: the halts sentence needs the page to have READ paper_halts_off (unknown is not
+// true), and the same-day sale names the setting that turns it off. A test fails the build the
+// day T5.6 lands (test_the_page_said_no_pause_exists_after_one_was_built). No apostrophes.
+function noPauseTail(D){
+  const dd=D&&D.dd;
+  const halts=(dd&&dd.available!==false&&dd.paper_halts_off===true)
+    ?" The paper loss halts are off on paper (your decision of 18 Nov 2026).":"";
+  return " No automatic pause exists yet (plan task T5.6 is not built), so a loop report would not add one."
+    +halts
+    +" Each long_term lot keeps its own stop, its target and its same-day sale (while long_term_same_day_only is on).";
+}
 const TIER_MAX_AGE_S=900;        // a tier the cycle has not re-read for 15 minutes is unknown
 const SWITCH_NOTICE_MS=7*86400*1000;
 function modeCommand(strategy,mode){
@@ -6751,16 +6960,18 @@ function ruleLoopAlerts(D,otherCause){
     small.push({head:"LONG_TERM TIER UNKNOWN",cls:"warn",link:"paper",
       text:"the bot has not published a current live strategy tier, so this page cannot say whether long_term is paused."});
   }
-  // R3b-S3: if the loop dies, the pause can never fire, and nothing else would say so.
+  // R3b-S3 asked for this item so that a dead loop could not hide a pause that never fires. No pause
+  // is built (T5.6), so that reason is void until it is; the item still says the loop has not run, is
+  // old, or cannot be confirmed, and the tail says what is true (noPauseTail).
   if(!rl){
     small.push({head:"Automatic failure check not run",cls:"warn",link:"shadow",
-      text:"/api/rule_loop did not answer, so this page cannot say whether the nightly loop has run. Nothing pauses long_term automatically while there is no loop report."});
+      text:"/api/rule_loop did not answer, so this page cannot say whether the nightly loop has run."+noPauseTail(D)});
   }else if(rl.available===false){
     small.push({head:"Automatic failure check not run",cls:"warn",link:"shadow",
-      text:"no complete loop report is available ("+(rl.note||"no reason given")+"). Nothing pauses long_term automatically while there is no loop report."});
+      text:"no complete loop report is available ("+(rl.note||"no reason given")+"), so this page shows no shadow rule replays."+noPauseTail(D)});
   }else if(rl.stale===true){
     small.push({head:"Automatic failure check not run since "+rl.session_date,cls:"warn",link:"shadow",
-      text:"the newest loop report is for that session; the "+(rl.due_session||"latest")+" session's report was due by "+etStamp(rl.due_by)+". Nothing pauses long_term automatically while there is no loop report."});
+      text:"the newest loop report is for that session; the "+(rl.due_session||"latest")+" session's report was due by "+etStamp(rl.due_by)+", so the shadow rule replays on this page are out of date."+noPauseTail(D)});
   }else if(rl.stale===null){
     small.push({head:"Automatic failure check not confirmed",cls:"warn",link:"shadow",
       text:"this page cannot tell whether the loop report is current ("+(rl.stale_reason||"no reason given")+")."});
@@ -6772,7 +6983,7 @@ function ruleLoopAlerts(D,otherCause){
     const chkStatus=chk&&typeof chk.status==="string"?chk.status:null;
     if(chkStatus!=="ok"&&chkStatus!=="fired"&&chkStatus!=="insufficient"){
       small.push({head:"Automatic failure check not run",cls:"warn",link:"shadow",
-        text:"the "+rl.session_date+" loop report says: "+((chk&&chk.detail)||"no failure check was reported")+". Nothing pauses long_term automatically."});
+        text:"the "+rl.session_date+" loop report says: "+((chk&&chk.detail)||"no failure check was reported")+"."+noPauseTail(D)});
     }
   }
   if(ap&&ap.state==="unreadable"){
@@ -6817,8 +7028,10 @@ function globalAlerts(D){
     // The loop's own rhythm. A host that sleeps leaves a heartbeat that is fresh after
     // every wake, so "live" alone cannot say the session was lost (6 of the 10 sessions
     // to 16 Oct 2026). The sentence is the one /api/status serves; this only draws it.
-    // `asleep` is red, `late` and a gap already closed today are amber, and an answer
-    // the server could not give is amber too: never calm.
+    // `asleep` is red, `late` and a closed gap are amber, and an answer the server could not
+    // give is amber too: never calm. A closed gap's sentence carries its own date when it is
+    // not from today (N1, 20 Nov 2026), and the server drops it 30 minutes into the next
+    // session (date and calendar, never an age): this only draws the sentence it was given.
     const cad=st.cadence;
     if(cad){
       const words=String(cad.message||"");
@@ -7781,11 +7994,11 @@ function renderNewsFeed(nw){
   }).join("")+(items.length>FEED_MAX?`<div class="muted" style="font-size:10px">${items.length-FEED_MAX} older stories not shown here; the columns below list them.</div>`:"");
 }
 
-// ---- MACD / RSI, one page per symbol (/api/watch_macd_rsi). Display only: every figure is served
-// by the endpoint, which reads the files the record-only watcher writes; this draws it and decides
-// nothing. The symbol shown is chosen by the URL hash (#mwatch/spy), the same navigation the tabs
-// use: a link changes which symbol is drawn and nothing else. The rule is a PAPER EXPERIMENT with
-// no measured edge, and this panel says so first, in the markup and in every payload.
+// ---- MACD / RSI (/api/watch_macd_rsi). Display only: every figure is served by the endpoint, which
+// reads the files the record-only watcher writes; this draws it and decides nothing. The payload is
+// a dict keyed by symbol and the page draws the key it is asked for ("TSLA": the watcher asks for
+// TSLA only since N13, 20 Nov 2026). The rule is a PAPER EXPERIMENT with no measured edge, and this
+// panel says so first, in the markup and in every payload.
 const MW_STATE_CLS={LIVE:"pos",STALE:"neg",CLOSED:"muted","PRE-MARKET":"","NO DATA":"neg"};
 const mwNum=(v,d=2)=>(v==null||!isFinite(Number(v)))?"—":Number(v).toFixed(d);
 const mwBp=v=>(v==null||!isFinite(Number(v)))?"—":(Number(v)>=0?"+":"")+Number(v).toFixed(1)+" bp";
@@ -7819,8 +8032,7 @@ function mwProfileHtml(p){
   const pr=p.profile||{}, sp=p.shadow_params||{};
   const rows=Object.entries(pr).filter(([k])=>k!=="symbol").map(([k,v])=>[esc(k.replace(/_/g," ")),esc(String(v))]);
   Object.entries(sp).forEach(([k,v])=>rows.push([esc("shadow "+k.replace(/_/g," ")),esc(String(v))]));
-  return `<div class="cap">Profile values in force for ${esc(p.symbol)}`
-    +` (the one rule, set per symbol; SPY and QQQ equal TSLA until a per-symbol value says otherwise).</div>`
+  return `<div class="cap">Profile values in force for ${esc(p.symbol)} (the one rule).</div>`
     +mwRows(["Value","Setting"],rows,"No profile has been written yet.");
 }
 function mwSignalsHtml(p){
@@ -8224,9 +8436,11 @@ async function lcActClick(){
       ? await fetch(`/api/manual_close/${key}/request`,{method:"POST"})
       : await fetch(`/api/long_term/council_proposals/${key}/${verb}`,{method:"POST"});
     const body=await r.json();
+    // N16: the Sell reply says which lane the request took (`fast_lane`); see sellReplyWords.
+    if(verb==="sell") rememberSellLane(key,body);
     if(status) status.textContent = (body&&body.resolved)
       ? (verb==="apply"?"Applied.":verb==="dismiss"?"Rejected."
-        :verb==="run_now"?"Requested — will run on the next cycle.":"Sell requested.")
+        :verb==="run_now"?"Requested — will run on the next cycle.":sellReplyWords(body))
       : ((body&&body.note)||"refused");
   }catch(e){
     if(status) status.textContent="request failed";
@@ -8508,13 +8722,14 @@ function paint(D){
   draw("gstrip",()=>renderGlobalStrip(D));
   if(n2t&&n2t.cycle_seconds>0) pageCycleS=Number(n2t.cycle_seconds);
   const marketOpen = st ? st.market_open : null;
+  pageMarketOpen=marketOpen;
   moneyConf=mc;
   dr("paper","mcbanner",()=>renderMoneyConfidence(mc,Date.now(),pageCycleS));
 
   // UI-8 step 1: the two top-of-tab stats panels. Pure reads over data already
   // in hand above -- no new fetch, no new backend.
   dr("paper","paper-stats",()=>renderPaperStats(tr,pl,D.sbx));
-  dr("shadow","shadow-stats",()=>renderShadowStats(lr,spnl,D.sbx));
+  dr("shadow","shadow-stats",()=>renderShadowStats(lr,spnl,D.sbx,D.atr));
 
   // Every renderer is drawn through `draw`: a panel that throws says so where
   // it failed and lets the rest of the page, and the header, be drawn.
@@ -8530,7 +8745,7 @@ function paint(D){
     $("strategy-boxes-paper").innerHTML=strategyBoxesHtml(D.sbx,"paper",D.pp);
   });
   dr("shadow","strategy-boxes-shadow",()=>{
-    $("strategy-boxes-shadow").innerHTML=strategyBoxesHtml(D.sbx,"shadow",D.pp);
+    $("strategy-boxes-shadow").innerHTML=strategyBoxesHtml(D.sbx,"shadow",D.pp,D.atr);
   });
   dr("shadow","all-trades-shadow",()=>{
     $("all-trades-shadow").innerHTML=allTradesHtml(D.atr,"shadow");
