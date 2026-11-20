@@ -32,6 +32,7 @@ import tbot.app as app_module
 from tbot.app import (
     LANE_MAX_READ_ATTEMPTS,
     LANE_MIN_GAP_S,
+    LANE_MIN_ROOM_S,
     LANE_POLL_S,
     Application,
     HeldWatch,
@@ -425,13 +426,14 @@ def test_a_stop_asked_during_a_pass_was_lost(rig):
 
 
 def test_the_deadline_moved_by_a_pass(rig):
-    """A pass that starts with 2 s left runs past the deadline (the next cycle starts late by the rest
-    of the pass: said, not hidden) and the wait returns at once afterwards: it never waits another
-    slice, and the pass is the only thing that made it longer than the deadline."""
-    r = rig(pass_s=5.0)
-    r.clock.t = 57.0
-    r.click_at(58.0)
-    assert r.app._gap_wait(3.0) is False
+    """A slow pass that starts with enough room (9 s left, the margin is 8) can still run past the
+    deadline (the next cycle starts late by the rest of the pass, at most about ``LANE_MIN_ROOM_S``
+    when the pass is the worst case: said, not hidden) and the wait returns at once afterwards: it never
+    waits another slice, and the pass is the only thing that made it longer than the deadline."""
+    r = rig(pass_s=12.0)
+    r.clock.t = 50.0
+    r.click_at(51.0)
+    assert r.app._gap_wait(10.0) is False
     assert r.clock.t == pytest.approx(63.0), r.clock.t
     assert len(r.engine.passes) == 1
 
@@ -846,7 +848,7 @@ def test_a_poll_that_missed_the_lock_was_not_retried_a_second_later(rig, monkeyp
     r.app._lane_clock = lambda: (WALL0, time.monotonic())
     r.click(OCC)
     holder = _hold_write_lock(0.45)
-    assert r.app._gap_wait(1.5) is False
+    assert r.app._gap_wait(1.5, cycle_deadline=time.monotonic() + 100.0) is False
     holder.join(3.0)
     assert len(r.engine.passes) >= 1, "the poll never ran again once the lock was free"
 
@@ -862,3 +864,94 @@ def test_the_pass_read_the_table_while_another_thread_held_the_lock(rig):
     assert time.monotonic() - t0 < app_module.LANE_LOCK_WAIT_S + 0.3
     holder.join(3.0)
     assert r.engine.passes == []
+
+
+# ================================================================ L10: a pass needs room
+def test_a_click_in_the_last_seconds_delayed_every_other_lots_exit_check(rig):
+    """L10 (review, 20 Nov 2026): a request that arrived in the last seconds of the gap got a 5 to 16 s
+    pass that pushed the next cycle (and every other lot's stop and target check) back by that long,
+    although the next cycle's own exit stage sells the lot at its start. A gap pass now needs
+    ``LANE_MIN_ROOM_S`` before the cycle's deadline: a click 5 s before it starts no pass and the next
+    cycle starts on time; a click 15 s before it still gets one."""
+    r = rig(close=True)
+    r.click_at(55.0)
+    starts = _run_cycles(r, 2)
+    assert r.engine.passes == [], f"a pass started 5 s before the deadline: {r.engine.passes}"
+    assert starts[1] == pytest.approx(60.0, abs=1.0), starts
+
+    r2 = rig(close=True)
+    r2.click_at(45.0)
+    _run_cycles(r2, 2)
+    assert len(r2.engine.passes) == 1, "a click 15 s before the deadline got no pass"
+
+
+def test_a_click_in_the_watch_gaps_last_seconds_started_a_pass(rig):
+    """The same inside the held-position watch's gap, where each ``_gap_wait`` is only one tick long:
+    the room is the CYCLE's, not the tick's (a room taken from the tick's own wait would refuse every
+    pass in watch mode)."""
+    r = rig(with_watch=True, close=True)
+    r.clock.t = 10.0
+    r.click_at(54.0)
+    r.app._watch_until(60.0)
+    assert r.engine.passes == [], r.engine.passes
+    assert r.clock.t == pytest.approx(60.0, abs=0.01)
+
+    r2 = rig(with_watch=True, close=True)
+    r2.clock.t = 10.0
+    r2.click_at(30.0)
+    r2.app._watch_until(60.0)
+    assert len(r2.engine.passes) == 1, "the watch's gap sold nothing 30 s before the deadline"
+
+
+def test_the_checkpoint_ran_a_pass_with_the_cycle_already_over(rig):
+    """The checkpoint after a tick that ended at 55 of 60 s starts no pass (it would delay the tail and
+    the next cycle); the cycle's own exit stage sells at the next cycle's start. A 20 s tick still does."""
+    for tick_s, expect in ((55.0, 0), (20.0, 1)):
+        r = rig(close=True)
+        r.quiet_stages()
+        monkey_clock = r.clock
+        r.engine.tick_s = tick_s
+        r.engine.during_tick = lambda rr=r: rr.click(OCC)
+        r.app._tail_room_s = lambda started, c=monkey_clock: 60.0 - c.t - app_module.TAIL_RESERVE_S
+        r.app.run_once(WALL0)
+        assert len(r.engine.passes) == expect, (tick_s, r.engine.passes)
+
+
+def test_the_post_cycle_check_ran_a_pass_with_no_room(rig):
+    """``poll`` and ``after-cycle`` take the cycle's seconds left as ``room_s``; under
+    ``LANE_MIN_ROOM_S`` nothing starts, over it a pass does. ``run`` passes the room to its own check."""
+    r = rig()
+    r.click(OCC)
+    assert r.app._poll_sell_lane("after-cycle", room_s=LANE_MIN_ROOM_S - 0.5) is False
+    assert r.engine.passes == []
+    assert r.app._poll_sell_lane("after-cycle", room_s=LANE_MIN_ROOM_S + 0.5) is True
+    assert re.search(r'_poll_sell_lane\(\s*"after-cycle",\s*room_s=', inspect.getsource(Application.run))
+
+
+def test_a_declined_pass_was_said_every_second(rig, lines):
+    """A request left to the cycle for lack of room is said ONCE per request and cycle, not on every
+    one-second poll (the 56,669-warnings pattern)."""
+    r = rig()
+    r.click(OCC)
+    for _ in range(5):
+        assert r.app._poll_sell_lane("poll", room_s=3.0) is False
+    said = [m for m in lines if "left to the cycle" in m]
+    assert len(said) == 1, lines
+    assert OCC in said[0] and "3" in said[0]
+
+
+def test_the_room_margin_is_a_stated_constant():
+    """8 s: a typical pass is 5 to 7 s (the brief's estimate); the slow case (about 16 s) can still
+    overrun by about 8 s, which is the bound this puts on the lateness."""
+    assert LANE_MIN_ROOM_S == 8.0
+
+
+def test_the_last_slice_polled_the_table_at_the_deadline(rig):
+    """A poll right at the deadline can sell nothing (the room rule refuses it) and could still wait
+    for the lock: ``_gap_wait`` makes no poll once the deadline is reached. A 3 s wait polls twice
+    (after the first and the second slice), not three times."""
+    r = rig()
+    polls: list[float] = []
+    r.app._poll_sell_lane = lambda trigger, **kw: polls.append(r.clock.t)    # type: ignore
+    assert r.app._gap_wait(3.0) is False
+    assert polls == [1.0, 2.0], polls

@@ -1401,6 +1401,15 @@ LANE_WARN_EVERY_S = 60.0
 LANE_WORDS_MAX = 200
 """The longest ``words`` the lane's log line carries."""
 
+LANE_MIN_ROOM_S = 8.0
+"""A gap-time (or checkpoint, or post-cycle) pass starts only with at least this many seconds left before
+the next cycle's deadline (L10, review of 20 Nov 2026). The pass is not a cycle: one that runs past the
+deadline delays the next cycle and with it every OTHER lot's stop and target check, while the next cycle's
+own exit stage (the T0 re-read and the in-cycle forced read) sells the requested lot at its start anyway.
+8 s because a typical pass is 5 to 7 s (the instant-sell brief's estimate): it fits whole; the slow case
+(about 16 s) can still run past the deadline by about 8 s, which is the bound this puts on the lateness.
+Not measured: Friday's lane lines are the measurement."""
+
 LANE_LOCK_WAIT_S = 0.2
 """The most the lane's poll waits for the process-wide ``write_lock()`` (L1, review of 20 Nov 2026).
 The page's panels take the same lock on the shared connection, and one held for 2.5 s across the cycle
@@ -1929,6 +1938,9 @@ class Application:
     _lane_last_pass_mono: float | None = field(default=None, repr=False)
     """Monotonic instant of the last pass (or of a cycle that handled a request): ``LANE_MIN_GAP_S``
     is counted from it."""
+    _lane_declined: set = field(default_factory=set, repr=False)
+    """Request ids the lane left to the cycle for lack of room (:data:`LANE_MIN_ROOM_S`) this cycle, so
+    the line that says so is written once per request and cycle. Cleared at each cycle start."""
     _lane_warned_mono: float | None = field(default=None, repr=False)
     """Monotonic instant of the last warning from the poll, so a failing poll (once a second) is
     said once a minute, not 60 times (the 56,669-warnings pattern)."""
@@ -2100,6 +2112,9 @@ class Application:
         lane_memory = getattr(self, "_lane_memory", None)
         if lane_memory:
             lane_memory.clear()
+        lane_declined = getattr(self, "_lane_declined", None)
+        if lane_declined:
+            lane_declined.clear()
         # Both clocks, started the instant the cycle's clock is made (OPS-D1).
         # `time.monotonic()` above does not advance while the host sleeps, so
         # it cannot tell a cycle that ran for four seconds from one that slept
@@ -2288,7 +2303,8 @@ class Application:
         try:
             with self._step("sell_lane"):
                 self._sell_lane_checkpoint(
-                    frozenset(getattr(self.engine, "manual_close_requested", None) or ()))
+                    frozenset(getattr(self.engine, "manual_close_requested", None) or ()),
+                    room_s=self._tail_room_s(tail_started) + TAIL_RESERVE_S)
         except Exception:
             log.exception("sell lane checkpoint failed; cycle unaffected")
 
@@ -2966,7 +2982,8 @@ class Application:
                 break
             # N16 (T2b): a Sell click that landed during the cycle's tail is sold right now, before
             # the idle gap's own 1 s poll. One look at the request table; a no-op with the lane off.
-            self._poll_sell_lane("after-cycle")
+            self._poll_sell_lane("after-cycle",
+                                 room_s=interval - (time.monotonic() - started))
             if self._watch_wanted(max_cycles):
                 # HELD-WATCH-A: the idle gap, spent reading the held contracts. It returns only
                 # at the deadline, on a stop or a restart request, and after waiting out whatever
@@ -3049,16 +3066,23 @@ class Application:
         except Exception:
             return False
 
-    def _gap_wait(self, timeout: float) -> bool:
+    def _gap_wait(self, timeout: float, *, cycle_deadline: float | None = None) -> bool:
         """The loop's idle wait: ``True`` for a real wake (a stop, a restart, a host wake), ``False``
         at the timeout. With the lane off it is exactly ``self._wake.wait(timeout)``: one call, the
         same argument (``tests/test_held_watch_loop.py`` counts them). With the lane on the wait is
         cut into :data:`LANE_POLL_S` slices and the request table is read after each; the deadline is
         the ORIGINAL one (a pass that took 5 s leaves 5 s less to wait), so the next cycle does not
-        move. A Sell request is never a wake: it runs the lane and the wait goes on."""
+        move. A Sell request is never a wake: it runs the lane and the wait goes on.
+
+        ``cycle_deadline`` (a reading of the same monotonic clock) is when the NEXT CYCLE is due, for
+        the lane's room rule (:data:`LANE_MIN_ROOM_S`): the held watch waits in 5 s ticks, so the
+        room is the cycle's and not this wait's own. ``None`` means this wait ends at the cycle
+        deadline (the plain idle wait)."""
         if not self._lane_poll_on():
             return self._wake.wait(timeout)
         deadline = self._gap_clock()[1] + float(timeout)
+        if cycle_deadline is None:
+            cycle_deadline = deadline
         while True:
             remaining = deadline - self._gap_clock()[1]
             if remaining <= 0.0:
@@ -3069,7 +3093,7 @@ class Application:
                 return True
             if deadline - self._gap_clock()[1] <= 0.0:
                 return False                    # the deadline is reached: no poll at the boundary
-            self._poll_sell_lane("poll")
+            self._poll_sell_lane("poll", room_s=cycle_deadline - self._gap_clock()[1])
 
     def _lane_warn(self, message: str) -> None:
         """A lane fault, logged at most once a :data:`LANE_WARN_EVERY_S` (the poll runs 1/s)."""
@@ -3101,13 +3125,18 @@ class Application:
             out.append(occ)
         return out
 
-    def _poll_sell_lane(self, trigger: str, *, exclude: frozenset = frozenset()) -> bool:
+    def _poll_sell_lane(self, trigger: str, *, exclude: frozenset = frozenset(),
+                        room_s: float | None = None) -> bool:
         """One look at the request table; a pass (:meth:`_run_sell_lane`) when a request for a held
         lot is pending and the lane's limits allow one. ``True`` if a pass ran. Cheap when nothing
         is pending (two indexed reads under the ledger lock). Never raises.
 
         ``trigger`` is ``poll`` (the idle wait's slice), ``checkpoint`` (right after the tick) or
-        ``after-cycle`` (right after the cycle's tail); it is in the timing line."""
+        ``after-cycle`` (right after the cycle's tail); it is in the timing line.
+
+        ``room_s`` is the seconds left before the next cycle is due (``None``: not known, no rule).
+        Under :data:`LANE_MIN_ROOM_S` no pass starts: the request is left to the cycle, whose exit stage
+        sells it at its start; said once per request and cycle (L10)."""
         try:
             if self._stop or self._restart_loop or not self._lane_poll_on():
                 return False
@@ -3119,8 +3148,20 @@ class Application:
                 if not got:
                     return False                # another thread holds the lock: poll again next slice
                 pending = manual_close_pending_by_symbol(self.conn, strict=True)
-                if not pending or not self._lane_candidates(pending, mono, exclude):
+                candidates = self._lane_candidates(pending, mono, exclude) if pending else []
+                if not candidates:
                     return False
+            if room_s is not None and room_s < LANE_MIN_ROOM_S:
+                declined = getattr(self, "_lane_declined", None)
+                if declined is None:
+                    declined = self._lane_declined = set()
+                fresh = [occ for occ in candidates if pending[occ].id not in declined]
+                declined.update(pending[occ].id for occ in candidates)
+                if fresh:
+                    log.info("sell lane: %s left to the cycle: %.0f s remain before it is due, a "
+                             "pass needs %.0f s (the cycle's own exit stage sells it at its start)",
+                             ", ".join(fresh), max(0.0, room_s), LANE_MIN_ROOM_S)
+                return False
             return bool(self._run_sell_lane(trigger, exclude=exclude))
         except Exception:
             self._lane_warn("sell lane: the poll raised; the next cycle sells the request as before")
@@ -3199,18 +3240,20 @@ class Application:
                             "as before")
             return results
 
-    def _sell_lane_checkpoint(self, handed: frozenset) -> None:
+    def _sell_lane_checkpoint(self, handed: frozenset, room_s: float | None = None) -> None:
         """The checkpoint right after the tick (trigger ``checkpoint``): a click that landed after
         the cycle's own pickup (and after the engine's re-read at the top of its exit stage) is sold
         now and not a minute later. ``handed`` is the set the cycle's exit stage saw: a request it
         already attempted is left to the poll (after :data:`LANE_MIN_GAP_S`), so one cycle does not
-        offer the same lot twice in the same second. Never raises."""
+        offer the same lot twice in the same second. ``room_s`` is the seconds of the cycle left (the
+        room rule of :data:`LANE_MIN_ROOM_S`: a tick that ended at 55 of 60 s leaves the sale to the
+        next cycle's own exit stage). Never raises."""
         try:
             if not self._lane_poll_on():
                 return
             if handed:
                 self._lane_last_pass_mono = self._gap_clock()[1]
-            self._poll_sell_lane("checkpoint", exclude=frozenset(handed))
+            self._poll_sell_lane("checkpoint", exclude=frozenset(handed), room_s=room_s)
         except Exception:
             self._lane_warn("sell lane: the checkpoint raised; the next cycle sells the request "
                             "as before")
@@ -3386,7 +3429,7 @@ class Application:
             self._watch_log_period()
         remaining = deadline - hw.host_clock()[1]
         if remaining > 0.0 and not (self._stop or self._restart_loop):
-            self._gap_wait(remaining)
+            self._gap_wait(remaining, cycle_deadline=deadline)
 
     def _watch_period(self, deadline: float) -> None:
         hw = self.held_watch
@@ -3399,7 +3442,8 @@ class Application:
                 return                      # the last seconds are the plain wait's
             if self._watch_gate() is not None:
                 return
-            if self._gap_wait(min(hw.seconds, remaining - hw.stop_before_cycle_s)):
+            if self._gap_wait(min(hw.seconds, remaining - hw.stop_before_cycle_s),
+                              cycle_deadline=deadline):
                 return                      # a stop or a restart: `run` reads the flag
             wall, mono = hw.host_clock()
             hidden = hidden_seconds(last_wall, last_mono, wall, mono)
