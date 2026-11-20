@@ -422,9 +422,8 @@ def watch_macd_rsi_payload() -> dict:
                 "rule": "CALL only.", "signals": [], "trades": [], "latest_bar": None,
                 "n_signals": 0, "n_closed": 0, "tally_note": ""}}
 
-    return {"available": True, "paper_experiment": line,
-            "symbols": {"TSLA": one("TSLA", "traded"), "SPY": one("SPY", "shadow"),
-                        "QQQ": one("QQQ", "shadow")}}
+    # N13 (20 Nov 2026): SPY and QQQ were removed, so the endpoint serves TSLA's page alone.
+    return {"available": True, "paper_experiment": line, "symbols": {"TSLA": one("TSLA", "traded")}}
 
 
 def macd_rsi_payload() -> dict:

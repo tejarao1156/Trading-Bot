@@ -1,8 +1,8 @@
 """The watcher against the REAL core (``tbot.shadow_learning.compute.macd_rsi``), not the local fake.
 
-The other tests hand the watcher a fake with the core's names. These run the same flow on the
-core's own synthetic tapes (``tests/macd_rsi_support.py``, which searches for a path on which the
-operator's CALL rule truly fires), so a drift between the fake and the real entry point cannot hide.
+The other tests hand the watcher a fake with the core's names. These check the names and
+signatures the watcher calls, and the pre-market look on the core's own synthetic tapes
+(``tests/macd_rsi_support.py``), so a drift between the fake and the real entry point cannot hide.
 """
 from __future__ import annotations
 
@@ -10,27 +10,16 @@ import datetime as dt
 import inspect
 
 import pytest
-from macd_rsi_support import SIGNAL_DAY, bucket_close, one_minute, signal_tape
-from macd_rsi_watch_support import FakeQuotes
+from macd_rsi_support import SIGNAL_DAY, one_minute, signal_tape
 
-from tbot.data.watch_bars import RequestGate
 from tbot.shadow_learning.compute import macd_rsi as real_core
 from tbot.shadow_learning.compute import macd_rsi_watch as mw
-from tbot.shadow_learning.research.macd_rsi_watcher import MacdRsiWatcher
-from tbot.storage.watch_log import WatchLog
 
 
 def _tape():
     tape = signal_tape("call")
     sessions = [*tape.sessions[:-1], (SIGNAL_DAY, list(tape.full_today))]
     return tape, one_minute(sessions)
-
-
-def _run(watcher, start, end, step_s=60):
-    now = start
-    while now <= end:
-        watcher.run_cycle(now)
-        now += dt.timedelta(seconds=step_s)
 
 
 def test_the_core_entry_points_the_watcher_calls_have_the_signatures_it_assumes():
@@ -48,35 +37,10 @@ def test_the_core_entry_points_the_watcher_calls_have_the_signatures_it_assumes(
     assert mw.core() is real_core
 
 
-def test_a_spy_signal_on_the_real_core_became_a_shadow_trade(tmp_path):
-    tape, bars = _tape()
-    close = bucket_close(SIGNAL_DAY, tape.fires_at)
-    quotes = FakeQuotes({"SPY": bars, "QQQ": bars})
-    watcher = MacdRsiWatcher(quotes=quotes, data_dir=tmp_path,
-                             config={"macd_rsi_watch_enabled": True}, env={},
-                             gate=RequestGate(tmp_path / "rate"))
-    _run(watcher, close - dt.timedelta(minutes=3), close + dt.timedelta(minutes=25))
-
-    log = WatchLog(tmp_path)
-    rows = log.read_day("SPY", SIGNAL_DAY)
-    signals = [r for r in rows if r["kind"] == "shadow_signal"]
-    assert [r["side"] for r in signals] == ["call"], signals
-    assert signals[0]["closes_at"] == close.isoformat()
-    assert signals[0]["rsi"] <= 30.0 and signals[0]["hist"] < 0.0 and signals[0]["adx"] >= 20.0
-    opens = [r for r in rows if r["kind"] == "shadow_open"]
-    assert len(opens) == 1 and opens[0]["status"] == "opened", opens
-    by_ts = {b.ts: b for b in bars}
-    assert opens[0]["entry_ts"] == close.isoformat()
-    assert opens[0]["entry_px"] == by_ts[close].open        # the minute AFTER the signal bar
-    bar_rows = [r for r in rows if r["kind"] == "bar" and r["status"] == "signal"]
-    assert len(bar_rows) == 1 and bar_rows[0]["side"] == "call"
-    # the page reads the same rows
-    from tbot.web import macd_rsi_watch_view as view
-
-    page = view.payload({}, tmp_path, "SPY", close + dt.timedelta(minutes=10))
-    assert page["signals"][0]["side"] == "call" and page["trades"][0]["entry_px"] == opens[0]["entry_px"]
-    # QQQ saw no signal on its own (identical) bars only because it is a different symbol file
-    assert not [r for r in log.read_day("TSLA", SIGNAL_DAY) if r["kind"] == "shadow_open"]
+# (``test_a_spy_signal_on_the_real_core_became_a_shadow_trade`` went with the SPY and QQQ session
+# profile on 20 Nov 2026, N13: no live code calls the core's entry rule for a shadow trade any more.
+# The one shadow profile left, TSLA's ``learned_15m``, runs on the REAL core in
+# ``test_macd_rsi_watch_learned.py``, end to end.)
 
 
 def test_the_premarket_look_on_the_real_core_stated_the_indicators_at_the_previous_close(tmp_path):

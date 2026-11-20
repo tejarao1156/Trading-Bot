@@ -8818,13 +8818,13 @@ _SWITCH_WHAT: dict[str, str] = {
         "is worse than a plain hold. To stop this rule, set the settings row "
         "macd_rsi_indicator_exit_enabled to false, and then restart."),
     "macd_rsi_watch_enabled": (
-        "MACD/RSI pages and SPY/QQQ watcher. This switch controls one record-only watcher. The "
-        "watcher places no order. It reads SPY and QQQ one-minute bars on the Webull bars path. "
-        "It asks the MACD/RSI rule about each closed five-minute bar. It records a shadow trade "
-        "for each signal. The shadow trade is graded on the underlying, in basis points. From "
-        "08:00 ET it also records a pre-market look for TSLA, SPY and QQQ. The MACD/RSI tab "
-        "shows all of this. The watcher uses at most one bars request for each symbol in each "
-        "cycle. It yields when the TSLA chain needs the request window. A prod profile always "
+        "MACD/RSI page watcher (TSLA only). This switch controls one record-only watcher. The "
+        "watcher places no order. From 08:00 ET it records a pre-market look for TSLA, with one "
+        "bars request every five minutes before the open. In session it sends no request: it "
+        "reads the bot's own TSLA bars for TSLA's second, record-only profile (learned_15m), "
+        "and records a shadow trade for each signal, graded on the underlying in basis points. "
+        "SPY and QQQ were removed on 20 Nov 2026. The MACD/RSI tab shows all of this. The "
+        "watcher yields when the TSLA chain needs the request window. A prod profile always "
         "sets this switch to OFF. A settings row cannot change this. The operator decided to "
         "run this rule. This is NOT a measured edge. To stop the watcher, set the settings row "
         "macd_rsi_watch_enabled to false, and then restart."),
@@ -9365,21 +9365,20 @@ def _strategy_status_rows(state: DashboardState) -> list[dict[str, Any]]:
 
     watch_on = _strategy_cfg_bool(cfg, "macd_rsi_watch_enabled")
     rows.append({
-        "name": "macd_rsi_watch_spy_qqq",
-        "description": ("Watches SPY and QQQ for the same MACD/RSI reversal "
-                         "signal and records what a trade would have done. "
-                         "It never places a real SPY or QQQ order."),
+        "name": "macd_rsi_watch",
+        "description": ("Records TSLA's pre-market MACD/RSI look and what a "
+                         "second, learned profile would have done. It "
+                         "places no order. SPY and QQQ were removed on "
+                         "20 Nov 2026."),
         # Always built_off, at either value of the flag: the watcher
         # (`MacdRsiWatcher`) is wired into the cycle and "places no order" by
-        # app.py's own comment, and no code path anywhere in this repository
-        # submits a real SPY or QQQ order, so no setting of this flag can
-        # make this row LIVE.
+        # app.py's own comment, and nothing it writes is read by anything
+        # that decides, so no setting of this flag can make this row LIVE.
         "status": STRATEGY_BUILT_OFF,
         "evidence": (f"macd_rsi_watch_enabled={watch_on!r}; wired into the "
-                     "cycle every tick (app._run_macd_rsi_watcher), but the "
-                     "live trading path has no order route for SPY or QQQ at "
-                     "all -- record-only by construction, not by this "
-                     "switch."),
+                     "cycle every tick (app._run_macd_rsi_watcher), but it "
+                     "is record-only by construction, not by this switch: "
+                     "it has no order route at all."),
     })
 
     giveback_on = _strategy_cfg_bool(cfg, "giveback_enabled")
@@ -13194,15 +13193,17 @@ def create_app(state: DashboardState) -> FastAPI:
                     "note": f"the pre-market call could not be read: {type(exc).__name__}"}
 
     @app.get("/api/watch_macd_rsi")
-    def watch_macd_rsi(symbol: str = "SPY") -> dict[str, Any]:
+    def watch_macd_rsi(symbol: str = "TSLA") -> dict[str, Any]:
         """One symbol's MACD/RSI page: live RSI/MACD/ADX on closed 5-minute bars, today's signals
         and what happened to each, the (shadow) trades, the pre-market look and the tallies.
+        TSLA is the only watched symbol since 20 Nov 2026 (N13: SPY and QQQ were removed), so it
+        is the default; any other symbol answers ``available: false``.
 
         The writer is ``MacdRsiWatcher`` (once a cycle, after the tick; record only); this reads the
         files it writes under ``<data_dir>/macd_rsi_watch/`` and the clock, nothing else. A symbol
         with no file is ``NO DATA``, a stale bar is ``STALE``, and a tally below 30 sessions is
-        ``INSUFFICIENT``. ``symbol=all`` answers for the three symbols at once (the dashboard's one
-        read a refresh). Carries the paper-experiment line: the rule has shown no measured edge.
+        ``INSUFFICIENT``. ``symbol=all`` answers for every watched symbol at once (the dashboard's
+        one read a refresh). Carries the paper-experiment line: the rule has shown no measured edge.
         Read-only: one GET, no write path, and no field a trading path could act on.
         """
         try:
@@ -13212,7 +13213,7 @@ def create_app(state: DashboardState) -> FastAPI:
             now = dt.datetime.now(dt.UTC)
 
             def traded(_symbol: str, day: dt.date) -> dict[str, Any]:
-                # Asked for TSLA only: the trading path's own record. SPY and QQQ never reach it.
+                # Asked for TSLA only: the trading path's own record.
                 return _macd_rsi_tsla_view(state, day, now)
 
             if str(symbol).strip().lower() == "all":

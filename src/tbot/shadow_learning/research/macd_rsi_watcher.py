@@ -1,13 +1,20 @@
-"""The record-only MACD/RSI watcher: SPY and QQQ shadow trades, and every symbol's pre-market look.
+"""The record-only MACD/RSI watcher: TSLA's pre-market look and TSLA's second, record-only profile.
 
-**What it does, once per cycle, after the tick.** For SPY and QQQ it keeps a real-time one-minute
-bar book of its own (``tbot.data.watch_bars``), asks the core's rule (``tbot.shadow_learning.compute.macd_rsi``)
-about the newest closed five-minute bar, and records the answer; a CALL or PUT becomes a SHADOW
-trade (``tbot.shadow_learning.compute.macd_rsi_watch``: entry at the next minute's open, exits by the stop, the
-target, the core's indicator exit and the 15:40 flatten) graded on the underlying in basis points.
-From 08:00 ET to the bell it records, for TSLA, SPY and QQQ, the state of RSI / MACD / ADX at the
-previous close and what the rule would look for at the open. Everything goes to
-``<data_dir>/macd_rsi_watch/`` (``tbot.storage.watch_log``) and is read by
+**SPY and QQQ were removed on 20 Nov 2026 (N13).** The operator, 19 Nov 2026 11:07 ET: "I don't
+want that to trade for spy and qqq, right? Add to a plan, remove it." The watcher no longer keeps a
+bar book per symbol, no longer asks the venue for SPY or QQQ bars and no longer records shadow
+trades for them. In session it sends NO request at all. The stored SPY and QQQ files under
+``<data_dir>/macd_rsi_watch/`` and ``<data_dir>/bars/`` stay on disk as history.
+``test_the_watcher_still_asked_for_spy_and_qqq_bars`` holds this with a fake clock.
+
+**What it does, once per cycle, after the tick.** From 08:00 ET to the bell it records, for TSLA,
+the state of RSI / MACD / ADX at the previous close and what the rule would look for at the open
+(one bars request every five minutes before the open; none after). In session it runs TSLA's second,
+record-only profile (``learned_15m``, ``tbot.shadow_learning.compute.macd_rsi_watch``): it reads the
+application's own TSLA tape (no request), asks the learned rule about the newest closed 15-minute
+bar, and records the answer; a CALL becomes a SHADOW trade (entry at the next minute's open, exits by
+the rule's own exit, the target, two hours and the 15:40 flatten) graded on the underlying in basis
+points. Everything goes to ``<data_dir>/macd_rsi_watch/`` (``tbot.storage.watch_log``) and is read by
 ``GET /api/watch_macd_rsi`` and the MACD/RSI tab.
 
 **It cannot trade.** It imports no broker, no order type, no risk engine and no intent; it holds a
@@ -26,9 +33,8 @@ still a request on that account's key.
 **The four things.** *Writer / cycle*: this class, once per cycle, called by the application after
 the tick (never before the TSLA exits), inside its own ``try``. *Reader*: ``/api/watch_macd_rsi``
 and the page. *Across a restart*: the day's file is the state (pending signals, open trades, caps
-and grades are rebuilt from it), the books seed from their own bar files, and the pre-market look
-is asked again at once. *Per venue / symbol*: every row, file and book carries its symbol; the
-category is ``US_ETF`` for SPY and QQQ and ``US_STOCK`` for TSLA.
+and grades are rebuilt from it) and the pre-market look is asked again at once. *Per venue /
+symbol*: every row and file carries its symbol; the category is ``US_STOCK`` for TSLA.
 
 **A cycle never raises.** :meth:`run_cycle` catches everything; a symbol that fails is recorded and
 the next one still runs.
@@ -49,14 +55,12 @@ from tbot.data.watch_bars import (
     HISTORY_COUNT,
     PREMARKET_EVERY_S,
     RequestGate,
-    build_book,
     category_for,
 )
 from tbot.market_calendar import ET, session_for
 from tbot.shadow_learning.compute.macd_rsi_watch import (
     LEARNED_NAME,
     SHADOW_HORIZONS_MIN,
-    SHADOW_SYMBOLS,
     WATCHED_SYMBOLS,
     check_caps,
     core,
@@ -70,9 +74,7 @@ from tbot.shadow_learning.compute.macd_rsi_watch import (
     profile_for,
     profile_view,
     scan_exit,
-    signal_row,
 )
-from tbot.storage.bar_book import BarBook
 from tbot.storage.watch_log import WatchLog
 
 log = logging.getLogger(__name__)
@@ -100,6 +102,7 @@ _AFTER_CLOSE = dt.timedelta(minutes=10)
 """Cycles keep running this long after the bell so the books finalise and the last grades land."""
 
 
+
 def watcher_allowed(config: Mapping[str, Any], env: Mapping[str, str] | None = None
                     ) -> tuple[bool, str]:
     """``(True, "")`` when the watcher may run, else ``(False, why)``.
@@ -121,12 +124,11 @@ def watcher_allowed(config: Mapping[str, Any], env: Mapping[str, str] | None = N
 
 
 class MacdRsiWatcher:
-    """One per process. Holds a book per shadow symbol; everything else is rebuilt from disk."""
+    """One per process. It holds no market state of its own: everything is rebuilt from disk."""
 
     def __init__(self, *, quotes: Any, data_dir: str | Path, config: Mapping[str, Any],
                  env: Mapping[str, str] | None = None, gate: RequestGate | None = None,
-                 watch_log: WatchLog | None = None, bar_recorder: BarBook | None = None,
-                 core_module: Any = None,
+                 watch_log: WatchLog | None = None, core_module: Any = None,
                  tsla_bars: Callable[[dt.datetime], Sequence[Bar] | None] | None = None) -> None:
         """``tsla_bars(now)`` returns TSLA's final one-minute bars from the application's own
         bar book (``None`` or an empty list when it has none). It adds NO request: the learned
@@ -138,9 +140,6 @@ class MacdRsiWatcher:
         self._core = core_module
         self.log = watch_log if watch_log is not None else WatchLog(data_dir)
         self._gate = gate if gate is not None else RequestGate()
-        recorder = bar_recorder if bar_recorder is not None else BarBook(data_dir)
-        self._books = {s: build_book(s, quotes, data_dir, recorder=recorder)
-                       for s in SHADOW_SYMBOLS}
         self._params = params_from_config(self._config)
         self._premarket_next: dict[str, dt.datetime] = {}
         self._premarket_last: dict[tuple[dt.date, str], dict[str, Any]] = {}
@@ -180,9 +179,8 @@ class MacdRsiWatcher:
                     summary["symbols"][symbol] = self._guarded(
                         symbol, lambda s=symbol: self._premarket_cycle(s, now, day, session))
             else:
-                for symbol in SHADOW_SYMBOLS:
-                    summary["symbols"][symbol] = self._guarded(
-                        symbol, lambda s=symbol: self._session_cycle(s, now, day, session))
+                # In session the watcher sends no request (N13): TSLA's learned profile reads the
+                # application's own tape, and the pre-market look is recorded from memory.
                 if self._tsla_bars is not None:
                     summary["symbols"]["TSLA"] = self._guarded(
                         "TSLA", lambda: self._learned_cycle("TSLA", now, day))
@@ -206,54 +204,6 @@ class MacdRsiWatcher:
         return self._core if self._core is not None else core()
 
     # ------------------------------------------------------------- in session
-    def _session_cycle(self, symbol: str, now: dt.datetime, day: dt.date,
-                       session: Any) -> dict[str, Any]:
-        book = self._books[symbol]
-        c = self._c()
-        profile = profile_for(symbol, self._config, core_module=c)
-        cycle: dict[str, Any] = {"asked": False, "skipped": None, "problem": None,
-                                 "count": None, "answered": None}
-        skipped = self._gate.check(now)
-        if skipped is not None:
-            cycle["skipped"] = skipped
-        else:
-            outcome = book.refresh(now)
-            cycle.update(asked=outcome.asked, count=outcome.count, answered=outcome.answered,
-                         problem=outcome.problem)
-            if outcome.asked:
-                self._gate.sent(now)
-        series = book.trading_series("1m", now)
-        bars = list(series.bars) if series is not None else []
-        labelled = book.series("1m", now)
-        decision = c.evaluate_bars(bars, profile, now)
-        row = decision.record()
-        if row:
-            self.log.append(symbol, day, "bar", f"bar|{row['bar_ts'].astimezone(ET).isoformat()}"
-                            f"|{decision.status}", {**row, "profile": "base"})
-        sig = signal_row(decision)
-        if sig is not None:
-            self.log.append(symbol, day, "shadow_signal", f"sig|{sig['signal_key']}",
-                            {**sig, "profile": "base"})
-        self._advance_shadow(symbol, day, now, bars, profile, c)
-        cycle["chain_room"] = self._gate.chain_room(now)
-        newest = labelled.newest_final_ts
-        self.log.append(symbol, day, "cycle", f"cycle|{now.astimezone(ET).isoformat()}", {
-            **cycle, "status": decision.status, "side": decision.side,
-            "newest_final_1m": newest, "n_final_1m": len(bars)})
-        self.log.write_latest(symbol, {
-            "symbol": symbol, "phase": "session", "cycle_at": now, "day": day.isoformat(),
-            "cycle": cycle, "newest_final_1m": newest, "n_final_1m": len(bars),
-            "bars_usable": labelled.usable, "bars_why": labelled.reason,
-            "bars_delay_minutes": labelled.delay_minutes, "bars_source": labelled.source,
-            "decision": {
-                "status": decision.status, "side": decision.side, "reason": decision.reason,
-                "in_window": decision.in_window, "slot_ts": decision.slot_ts,
-                "reading": _reading_view(decision.reading)},
-            "profile": profile_view(profile), "shadow_params": _params_view(self._params),
-            "premarket": self._premarket_for(symbol, day),
-            "breaker": self._quotes.shadow_bars_breaker_reason()})
-        return {"asked": cycle["asked"], "skipped": cycle["skipped"], "status": decision.status}
-
     def _learned_cycle(self, symbol: str, now: dt.datetime, day: dt.date) -> dict[str, Any]:
         """TSLA's SECOND, record-only profile (``learned_15m``), beside the live one.
 
@@ -340,10 +290,8 @@ class MacdRsiWatcher:
                        if blocked else
                        {**base, "status": "opened", "reason": None, **fields,
                         "option_estimate": None,
-                        "option_note": "no option quote is read for a shadow trade (a SPY or QQQ "
-                                       "chain would cost 193-247 requests a minute against a "
-                                       "window of 48), so there is no option price; the grade is "
-                                       "the underlying's",
+                        "option_note": "no option quote is read for a shadow trade, so there is no "
+                                       "option price; the grade is the underlying's",
                         "target_bp": self._params.target_bp,
                         "stop_bp": (spec.stop_bp if spec is not None else self._params.stop_bp)})
             self.log.append(symbol, day, "shadow_open", f"open|{key}", row)
@@ -407,7 +355,8 @@ class MacdRsiWatcher:
         self._premarket_next[symbol] = now + retry
         last = self._premarket_for(symbol, day)
         self.log.append(symbol, day, "cycle", f"cycle|{now.astimezone(ET).isoformat()}", {
-            "asked": asked, "skipped": skipped, "phase": "premarket"})
+            "asked": asked, "skipped": skipped, "phase": "premarket",
+            "chain_room": self._gate.chain_room(now)})
         self.log.write_latest(symbol, {
             "symbol": symbol, "phase": "premarket", "cycle_at": now, "day": day.isoformat(),
             "cycle": {"skipped": skipped}, "premarket": last,
@@ -437,13 +386,6 @@ class MacdRsiWatcher:
                         "symbol": symbol, "indicators": None, "premarket": None, "look_for": []}
         self.log.append(symbol, day, "premarket", f"premarket|{day.isoformat()}", analysis)
         self._premarket_done.add((day, symbol))
-
-
-def _reading_view(reading: Any) -> dict[str, Any]:
-    names = ("state", "why", "bar_ts", "closes_at", "age_s", "n_bars", "holes", "close", "rsi",
-             "rsi_prev", "macd", "signal", "hist", "hist_prev", "hist_prev2", "adx", "move_pct",
-             "move_mult")
-    return {n: getattr(reading, n, None) for n in names}
 
 
 def _params_view(params: Any) -> dict[str, float]:

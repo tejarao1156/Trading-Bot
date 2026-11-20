@@ -170,6 +170,17 @@ def test_the_learned_rule_read_a_bar_outside_the_signal_window():
     assert d["status"] == "out-of-window" and d["side"] is None
 
 
+def test_a_learned_reading_with_one_closed_bar_raised():
+    """The mistake (found 20 Nov 2026 while testing N13): with a single closed 15-minute bar the
+    RSI series has one value, ``r[-2]`` raised ``IndexError``, and the cycle logged a stack every
+    minute until a second bar closed. It is warming, said as such, never an exception."""
+    one_bar = [b for b in full_session(DAY, lambda ts: 100.0) if b.ts < et(DAY, 9, 45)]
+    now = et(DAY, 9, 45, 10)
+    got = mw.learned_reading(_served(one_bar, now), now)
+    assert got["state"] == "warming" and "1 closed 15-minute bars" in got["why"]
+    assert mw.learned_decision(_served(one_bar, now), now)["status"] == "warming"
+
+
 def test_the_learned_warmup_was_not_measured():
     """The default 180-bar warm-up cannot be met by 15-minute bars (the book holds 130). Seventy
     bars give an RSI within a point of a 700-bar run on random walks: the measurement the
@@ -302,14 +313,170 @@ def test_the_learned_profile_ran_in_the_live_profile_s_rows_or_asked_the_venue(t
 
 def test_the_learned_profile_ran_without_a_tsla_tape(tmp_path):
     """No provider (a hand-built watcher, or the bar book is off): the learned unit does not run
-    and the SPY/QQQ half is untouched. A tape that raises never escapes the cycle."""
-    watcher = MacdRsiWatcher(quotes=FakeQuotes({}), data_dir=tmp_path,
+    and, since N13 (20 Nov 2026), nothing else does in session: no symbol, no request. A tape that
+    raises never escapes the cycle."""
+    quotes = FakeQuotes({})
+    watcher = MacdRsiWatcher(quotes=quotes, data_dir=tmp_path,
                              config={"macd_rsi_watch_enabled": True}, env={},
                              gate=RequestGate(tmp_path / "rate"))
     out = watcher.run_cycle(et(DAY, 11, 0, 10))
-    assert "TSLA" not in out["symbols"] and set(out["symbols"]) == {"SPY", "QQQ"}
+    assert out["ran"] is True and out["symbols"] == {} and quotes.calls == []
     broken = MacdRsiWatcher(quotes=FakeQuotes({}), data_dir=tmp_path / "b",
                             config={"macd_rsi_watch_enabled": True}, env={},
                             gate=RequestGate(tmp_path / "rate"), tsla_bars=lambda now: 1 / 0)
     out = broken.run_cycle(et(DAY, 11, 0, 10))
     assert out["symbols"]["TSLA"] == {"error": "ZeroDivisionError"}
+
+
+# ----------------------------------------------------------- the shadow-trade state machine
+# These were first written for the SPY and QQQ session profile (the "base" rule). N13 (20 Nov 2026)
+# removed that profile; the state machine is the same code (`_advance_shadow`), and the only shadow
+# trades left are this profile's, so its tests are written against it. Reasons: the entry minute,
+# restart idempotence, the order of "settle the open trade, then resolve the pending signals", the
+# one-at-a-time cap, the cool-off, and the order-field scan.
+def _rows(tmp_path, kind):
+    return [r for r in WatchLog(tmp_path).read_day("TSLA", DAY)
+            if r["kind"] == kind and r.get("profile") == "learned_15m"]
+
+
+def _drive(watcher, start, end, step_s=60):
+    now = start
+    while now <= end:
+        watcher.run_cycle(now)
+        now += dt.timedelta(seconds=step_s)
+
+
+def test_a_learned_trade_filled_on_its_signal_bar(tmp_path):
+    """The entry is the OPEN of the one-minute bar stamped at the signal bar's close (the first
+    minute after it), read only once that minute is final: not the signal bar's close and not a
+    minute inside the signal bar, and not written before the entry minute is final."""
+    bars = _falling()
+    close, _signal = _first_signal(bars)
+    watcher, _ = _watcher(tmp_path, bars)
+    first_open_seen = None
+    now = close - dt.timedelta(minutes=3) + dt.timedelta(seconds=10)
+    while now <= close + dt.timedelta(minutes=8):
+        watcher.run_cycle(now)
+        if first_open_seen is None and _rows(tmp_path, "shadow_open"):
+            first_open_seen = now
+        now += dt.timedelta(seconds=30)
+    opens = _rows(tmp_path, "shadow_open")
+    assert len(opens) == 1 and opens[0]["status"] == "opened"
+    by_ts = {b.ts: b for b in bars}
+    assert opens[0]["entry_ts"] == close.isoformat()
+    assert opens[0]["entry_px"] == by_ts[close].open
+    assert first_open_seen is not None and first_open_seen >= close + ONE, (
+        f"the entry was written at {first_open_seen}, before its minute was over")
+    assert opens[0]["option_estimate"] is None and "no option quote is read" in opens[0]["option_note"]
+    assert "SPY" not in opens[0]["option_note"] and "QQQ" not in opens[0]["option_note"]
+
+
+def test_a_learned_trade_graded_end_to_end_and_survived_a_restart(tmp_path):
+    """The process dies mid-trade; the next one finishes it. The same clocks again write nothing
+    twice, and one uninterrupted run reaches the same exit."""
+    bars = _falling()
+    first, _ = _watcher(tmp_path, bars)
+    _drive(first, et(DAY, 9, 31, 10), et(DAY, 12, 30, 10))
+    first = None                                                    # the process dies mid-trade
+    again, _ = _watcher(tmp_path, bars)
+    _drive(again, et(DAY, 12, 31, 10), et(DAY, 15, 55, 10))
+
+    exits = _rows(tmp_path, "shadow_exit")
+    assert [r["exit_reason"] for r in exits] == ["max-hold", "flatten"], exits
+    grades = {(r["signal_key"], r["horizon_min"]): r for r in _rows(tmp_path, "shadow_grade")}
+    assert any(g["grade"] == "done" for (_k, h), g in grades.items() if h == 30)
+    assert any(g["grade"] == "done" for (_k, h), g in grades.items() if h == 60)
+
+    kinds = ("bar", "shadow_signal", "shadow_open", "shadow_exit", "shadow_grade", "cycle")
+    counts = {k: len(_rows(tmp_path, k)) for k in kinds}
+    third, _ = _watcher(tmp_path, bars)
+    _drive(third, et(DAY, 12, 31, 10), et(DAY, 15, 55, 10))
+    assert {k: len(_rows(tmp_path, k)) for k in kinds if k != "cycle"} == {
+        k: v for k, v in counts.items() if k != "cycle"}, "a repeated clock wrote a row twice"
+
+    solo_dir = tmp_path / "solo"
+    solo, _ = _watcher(solo_dir, bars)
+    _drive(solo, et(DAY, 9, 31, 10), et(DAY, 15, 55, 10))
+    solo_exits = [r for r in WatchLog(solo_dir).read_day("TSLA", DAY)
+                  if r["kind"] == "shadow_exit" and r.get("profile") == "learned_15m"]
+    assert [(r["exit_ts"], r["exit_px"]) for r in solo_exits] == [
+        (r["exit_ts"], r["exit_px"]) for r in exits]
+
+
+def test_a_second_learned_signal_opened_while_one_was_open_or_inside_the_cooloff(tmp_path):
+    """One position at a time, and 15 minutes after a sale before the next entry. On a steady fall
+    the rule signals every bar: the first is opened, the rest are RECORDED as blocked with the
+    reason (never traded), and the first entry past the sale and the cool-off is opened again."""
+    bars = _falling()
+    watcher, _ = _watcher(tmp_path, bars)
+    _drive(watcher, et(DAY, 9, 31, 10), et(DAY, 14, 30, 10))
+    opens = sorted(_rows(tmp_path, "shadow_open"), key=lambda r: r["entry_ts"])
+    assert opens[0]["status"] == "opened"
+    reasons = {r["entry_ts"]: r["reason"] for r in opens if r["status"] == "blocked"}
+    assert reasons and all(("already open" in why) or ("cool-off" in why)
+                           for why in reasons.values()), reasons
+    assert any("already open" in why for why in reasons.values())
+    assert any("cool-off" in why for why in reasons.values())
+    assert [r["status"] for r in opens if r["entry_ts"] > et(DAY, 13, 45).isoformat()] \
+        and opens[-1]["status"] in ("opened", "blocked")
+
+
+def _pending(tmp_path, bars, *closes):
+    """Write each signal the way the watcher does (the learned rule's own row), as a process that
+    recorded it and then died would have left it."""
+    log = WatchLog(tmp_path)
+    keys = []
+    for close in closes:
+        decision = _decide(bars, close)
+        assert decision["status"] == "signal", (close, decision["status"])
+        row = mw.learned_signal_row(decision)
+        assert log.append("TSLA", DAY, "shadow_signal", f"sig|{row['signal_key']}",
+                          {**row, "profile": "learned_15m"})
+        keys.append(row["signal_key"])
+    return keys
+
+
+def test_a_restart_that_caught_up_blocked_a_signal_behind_a_trade_it_had_already_sold(tmp_path):
+    """A process that was down finds one signal pending whose entry is two hours later than the
+    last open trade's sale. The open trade is settled BEFORE the pending signal is resolved, so
+    the new entry is opened and not blocked as 'a position is already open'."""
+    bars = _falling()
+    keys = _pending(tmp_path, bars, et(DAY, 11, 45))
+    watcher, _ = _watcher(tmp_path, bars)
+    watcher.run_cycle(et(DAY, 11, 50, 10))                     # the first trade is opened
+    assert [r["status"] for r in _rows(tmp_path, "shadow_open")] == ["opened"]
+    late = _pending(tmp_path, bars, et(DAY, 14, 0))
+    watcher.run_cycle(et(DAY, 14, 5, 10))                      # one cycle catches up two hours
+    watcher.run_cycle(et(DAY, 14, 5, 40))
+    opens = {r["signal_key"]: r for r in _rows(tmp_path, "shadow_open")}
+    assert opens[keys[0]]["status"] == "opened"
+    assert opens[late[0]]["status"] == "opened", opens[late[0]]
+    exits = _rows(tmp_path, "shadow_exit")
+    assert exits[0]["exit_reason"] == "max-hold" and exits[0]["signal_key"] == keys[0]
+
+
+def test_a_second_pending_signal_was_blocked_by_a_trade_opened_in_the_same_cycle(tmp_path):
+    """Both signals are pending and every minute is final. The first is opened and its exit is
+    decided at once (the two-hour limit has passed), so the second must find it sold (entry past
+    the cool-off) and be opened too."""
+    bars = _falling()
+    keys = _pending(tmp_path, bars, et(DAY, 11, 45), et(DAY, 14, 0))
+    watcher, _ = _watcher(tmp_path, bars)
+    watcher.run_cycle(et(DAY, 14, 5, 10))
+    watcher.run_cycle(et(DAY, 14, 5, 40))
+    statuses = {r["signal_key"]: r["status"] for r in _rows(tmp_path, "shadow_open")}
+    assert statuses[keys[0]] == "opened" and statuses[keys[1]] == "opened", statuses
+
+
+def test_a_learned_row_carried_an_order_intent_field(tmp_path):
+    bars = _falling()
+    watcher, _ = _watcher(tmp_path, bars)
+    _drive(watcher, et(DAY, 9, 31, 10), et(DAY, 14, 30, 10))
+    forbidden = {"limit", "limit_price", "quantity", "qty", "order", "order_id", "intent",
+                 "occ_symbol", "contract", "account", "tif"}
+    seen = 0
+    for kind in ("shadow_signal", "shadow_open", "shadow_exit", "shadow_grade", "bar"):
+        for row in _rows(tmp_path, kind):
+            seen += 1
+            assert not forbidden & set(row), (kind, forbidden & set(row))
+    assert seen > 10

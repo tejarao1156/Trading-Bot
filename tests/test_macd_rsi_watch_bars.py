@@ -1,33 +1,37 @@
-"""The watcher's bars lane: SPY and QQQ bars on the TSLA bars path, without touching TSLA.
+"""The watcher's bars lane (the record-only lane of the venue reader) and its request gate.
 
 Every test is named after the way it goes wrong, and each was mutation-proven: reinstate the defect
 and the named test fails (the mutants are listed in ``docs/macd-rsi-pages.md``).
 
-The mistakes: a SPY bar written into the TSLA bar file (the two would then interleave in one
-series); the watcher taking request-window room the TSLA chain needs; a 429 on a symbol nobody trades
-opening the breaker the TSLA bars and the exits read through; the ETF category not being sent.
+The mistakes: the watcher taking request-window room the TSLA chain needs; a 429 on the watcher's
+request opening the breaker the TSLA bars and the exits read through; a category the watcher does
+not watch being asked for.
+
+**N13 (20 Nov 2026) changed this file.** SPY and QQQ were removed from the watcher. It keeps no bar
+book any more, so the tests of the per-symbol book (a SPY bar written into the TSLA bar file) and
+of the ETF category went with it; the lane tests now run on the one request the watcher still sends,
+TSLA's pre-market look (``US_STOCK``, ``PRE,RTH``). The recorded venue answer of 5 Oct is the ETF
+body the parser was first tested on: the parser does not depend on the category, so it is read here
+as ``US_STOCK``. The stored SPY and QQQ bar files stay on disk, and the TSLA serve reader still must
+not read them (below).
 """
 from __future__ import annotations
 
 import datetime as dt
 import json
 
-from macd_rsi_watch_support import MON, PREV, FakeQuotes, et, full_session, minutes
+import pytest
+from macd_rsi_watch_support import MON, FakeQuotes, et, full_session, history, minutes
 
 from tbot.data.watch_bars import (
     MIN_OPTION_ROOM,
     OWN_CAP_PER_60S,
     RequestGate,
-    ShadowBarReader,
-    build_book,
     category_for,
-    source_for,
 )
-from tbot.data.webull_bars import WebullBarBook
 from tbot.data.webull_chain import SNAPSHOT_REQUESTS_PER_60S, _RollingRequestLimiter
-from tbot.data.webull_quotes import WebullQuotes
+from tbot.data.webull_quotes import SHADOW_BARS_CATEGORIES, WebullQuotes
 from tbot.market_calendar import ET
-from tbot.storage.bar_book import BarBook
 
 _NOW = dt.datetime.now(dt.UTC).replace(microsecond=0) + dt.timedelta(hours=6)
 
@@ -43,17 +47,18 @@ def _row(ts: dt.datetime, close: float, session: str = "RTH") -> dict:
 
 
 class _Market:
-    """Stands in for the SDK market client. SPY is rate limited; TSLA answers."""
+    """Stands in for the SDK market client. The watcher's pre-market request (``PRE,RTH``) is rate
+    limited; the TSLA bars book's own request (no ``trading_sessions``) answers."""
 
-    def __init__(self, spy_status: int | None = 429) -> None:
+    def __init__(self, watcher_status: int | None = 429) -> None:
         self.calls: list[tuple] = []
-        self.spy_status = spy_status
+        self.watcher_status = watcher_status
 
     def get_batch_history_bar(self, symbols, category, timespan, count="200",
                               real_time_required=None, trading_sessions=None,
                               start_time=None, end_time=None):
         self.calls.append((tuple(symbols), category, trading_sessions))
-        if symbols == ["SPY"] and self.spy_status == 429:
+        if trading_sessions == "PRE,RTH" and self.watcher_status == 429:
             raise _RateLimited("too many requests")
         return [_row(_NOW - dt.timedelta(seconds=90), 300.0)]
 
@@ -70,13 +75,14 @@ def _quotes(market: _Market | None = None) -> tuple[WebullQuotes, _Market]:
 
 # ------------------------------------------------------------------------------- breaker
 def test_a_watcher_429_opened_the_tsla_breaker():
-    """A single HTTP 429 on a SPY request must open the watcher lane's own breaker and nothing
-    else. The TSLA bars (the exits and the MACD/RSI rule read them) and the option chain keep
-    working. Reinstate the defect -- count the watcher's failure on the TSLA bars breaker -- and
-    TSLA is blind for 900 s because of a symbol nobody trades."""
+    """A single HTTP 429 on the watcher's pre-market request must open the watcher lane's own
+    breaker and nothing else. The TSLA bars (the exits and the MACD/RSI rule read them) and the
+    option chain keep working. Reinstate the defect -- count the watcher's failure on the TSLA bars
+    breaker -- and TSLA is blind for 900 s because of a record-only look."""
     q, market = _quotes()
+    pre = dict(now=_NOW, category="US_STOCK", sessions="PRE,RTH")
 
-    assert q.shadow_bars_fetch("SPY", 200, now=_NOW, category="US_ETF") is None
+    assert q.shadow_bars_fetch("TSLA", 200, **pre) is None
     assert q.shadow_bars_breaker_reason() is not None, "the lane's own breaker did not open"
     assert "429" in q.shadow_bars_breaker_reason()
 
@@ -87,14 +93,14 @@ def test_a_watcher_429_opened_the_tsla_breaker():
     assert tsla is not None and tsla.series is not None, "TSLA's bars stopped working"
 
     before = len(market.calls)
-    assert q.shadow_bars_fetch("QQQ", 200, now=_NOW, category="US_ETF") is None
+    assert q.shadow_bars_fetch("TSLA", 200, **pre) is None
     assert len(market.calls) == before, "the shut lane still sent a request"
 
 
 def test_the_watcher_lane_closes_when_it_is_answered_again():
-    q, _market = _quotes(_Market(spy_status=None))
+    q, _market = _quotes(_Market(watcher_status=None))
     q._shadow_bars_failures = 2
-    got = q.shadow_bars_fetch("SPY", 200, now=_NOW, category="US_ETF")
+    got = q.shadow_bars_fetch("TSLA", 200, now=_NOW, category="US_STOCK")
     assert got is not None
     assert q._shadow_bars_failures == 0 and q.shadow_bars_breaker_reason() is None
 
@@ -107,42 +113,55 @@ def test_three_watcher_failures_in_a_row_shut_only_the_watcher_lane():
     q = WebullQuotes(app_key="k", app_secret="s")
     q._market_api = _Boom()
     for _ in range(2):
-        assert q.shadow_bars_fetch("SPY", 5, now=_NOW, category="US_ETF") is None
+        assert q.shadow_bars_fetch("TSLA", 5, now=_NOW, category="US_STOCK") is None
         assert q.shadow_bars_breaker_reason() is None        # two are not three
-    assert q.shadow_bars_fetch("SPY", 5, now=_NOW, category="US_ETF") is None
+    assert q.shadow_bars_fetch("TSLA", 5, now=_NOW, category="US_STOCK") is None
     assert q.shadow_bars_breaker_reason() is not None
     assert q._bar_breaker_open() is False and q._breaker_open() is False
 
 
 # --------------------------------------------------------------------------- the category
-def test_a_spy_bar_request_asked_the_stock_category():
-    """SPY and QQQ are ETFs: the venue category is US_ETF (the 5 Oct probe answered 200 with
-    delay 0 on it). Asking US_STOCK would have been an unmeasured request."""
-    q, market = _quotes(_Market(spy_status=None))
-    q.shadow_bars_fetch("SPY", 200, now=_NOW, category="US_ETF")
+def test_the_watcher_asked_for_a_category_it_does_not_watch():
+    """The watcher's universe is ``SYMBOL_CATEGORY``: TSLA, ``US_STOCK``. SPY and QQQ (``US_ETF``)
+    were removed on 20 Nov 2026 (N13), so no category is found for them, and the one request the
+    watcher still sends names the stock category."""
+    q, market = _quotes(_Market(watcher_status=None))
     q.shadow_bars_fetch("TSLA", 200, now=_NOW, category="US_STOCK")
-    assert [c[1] for c in market.calls] == ["US_ETF", "US_STOCK"]
-    assert category_for("SPY") == "US_ETF" and category_for("QQQ") == "US_ETF"
-    assert category_for("TSLA") == "US_STOCK" and category_for("AAPL") is None
-    reader = ShadowBarReader(q, "US_ETF")
-    reader.stock_bars_fetch("QQQ", 10, now=_NOW)
-    assert market.calls[-1][1] == "US_ETF"
+    assert [c[1] for c in market.calls] == ["US_STOCK"]
+    assert category_for("TSLA") == "US_STOCK"
+    for gone in ("SPY", "QQQ", "AAPL", "", None):
+        assert category_for(gone) is None, gone
+
+
+@pytest.mark.skipif(
+    "US_ETF" in SHADOW_BARS_CATEGORIES,
+    reason="pending G-chain's N13 edit of webull_quotes.py: SHADOW_BARS_CATEGORIES still lists "
+           "US_ETF in this worktree; the test runs at the join")
+def test_the_watcher_lane_asked_for_an_etf_category():
+    """The lane's own list of categories is the last door: with SPY and QQQ gone (N13, 20 Nov
+    2026) the ETF category is not asked, whoever calls, so a future edit cannot revive the request
+    by naming it. The reader's constant is G-chain's file; this test activates once its edit joins."""
+    q, market = _quotes(_Market(watcher_status=None))
+    assert q.shadow_bars_fetch("SPY", 200, now=_NOW, category="US_ETF") is None
+    assert q.shadow_bars_fetch("QQQ", 200, now=_NOW, category="US_ETF", sessions="PRE,RTH") is None
+    assert market.calls == []
+    assert SHADOW_BARS_CATEGORIES == ("US_STOCK",)
 
 
 def test_a_category_or_session_the_lane_does_not_know_was_asked():
-    q, market = _quotes(_Market(spy_status=None))
-    assert q.shadow_bars_fetch("SPY", 5, now=_NOW, category="OPTION") is None
-    assert q.shadow_bars_fetch("SPY", 5, now=_NOW, category="US_ETF", sessions="POST") is None
-    assert q.shadow_bars_fetch("", 5, now=_NOW, category="US_ETF") is None
+    q, market = _quotes(_Market(watcher_status=None))
+    assert q.shadow_bars_fetch("TSLA", 5, now=_NOW, category="OPTION") is None
+    assert q.shadow_bars_fetch("TSLA", 5, now=_NOW, category="US_STOCK", sessions="POST") is None
+    assert q.shadow_bars_fetch("", 5, now=_NOW, category="US_STOCK") is None
     assert market.calls == []
 
 
 def test_the_watcher_lane_sent_a_session_field_for_the_plain_request():
     """``RTH`` is exactly the request the TSLA book sends (no ``trading_sessions``); only the
     pre-market look adds it."""
-    q, market = _quotes(_Market(spy_status=None))
-    q.shadow_bars_fetch("SPY", 5, now=_NOW, category="US_ETF")
-    q.shadow_bars_fetch("SPY", 5, now=_NOW, category="US_ETF", sessions="PRE,RTH")
+    q, market = _quotes(_Market(watcher_status=None))
+    q.shadow_bars_fetch("TSLA", 5, now=_NOW, category="US_STOCK")
+    q.shadow_bars_fetch("TSLA", 5, now=_NOW, category="US_STOCK", sessions="PRE,RTH")
     assert [c[2] for c in market.calls] == [None, "PRE,RTH"]
 
 
@@ -162,54 +181,20 @@ def test_a_pre_market_row_was_kept_or_dropped_by_its_tag_and_the_clock():
 
     q = WebullQuotes(app_key="k", app_secret="s")
     q._market_api = _M()
-    both = q.shadow_bars_fetch("SPY", 50, now=now, category="US_ETF", sessions="PRE,RTH")
+    both = q.shadow_bars_fetch("TSLA", 50, now=now, category="US_STOCK", sessions="PRE,RTH")
     assert sorted(b.close for b in both.series.bars) == [1.0, 4.0]
-    plain = q.shadow_bars_fetch("SPY", 50, now=now, category="US_ETF")
+    plain = q.shadow_bars_fetch("TSLA", 50, now=now, category="US_STOCK")
     assert [b.close for b in plain.series.bars] == [4.0]
 
 
 # ----------------------------------------------------------------------------- the bar files
-def _drive(book: WebullBarBook, quotes: FakeQuotes, start: dt.datetime, n: int) -> None:
-    for i in range(n):
-        book.refresh(start + dt.timedelta(seconds=60 * i))
-
-
-def test_a_spy_bar_was_written_into_the_tsla_bar_file(tmp_path):
-    """TSLA's bars are in ``bars/webull-<date>.jsonl``. SPY's must be in
-    ``bars/webull-SPY-<date>.jsonl`` and never in TSLA's: one file, one symbol, one source."""
-    day = MON
-    px = {"TSLA": lambda ts: 440.0 + (ts.minute % 7) * 0.1,
-          "SPY": lambda ts: 770.0 + (ts.minute % 5) * 0.2}
-    bars = {s: minutes(day, (9, 30), (10, 30), f) for s, f in px.items()}
-    quotes = FakeQuotes(bars)
-    recorder = BarBook(tmp_path)
-
-    tsla = WebullBarBook(ShadowBarReader(quotes, "US_STOCK"), symbol="TSLA", recorder=recorder,
-                         source="webull")
-    spy = build_book("SPY", quotes, tmp_path, recorder=recorder)
-    assert spy is not None and spy.source == source_for("SPY") == "webull-SPY"
-    start = et(day, 10, 5, 10)
-    _drive(tsla, quotes, start, 8)
-    _drive(spy, quotes, start, 8)
-
-    tsla_file = tmp_path / "bars" / f"webull-{day.isoformat()}.jsonl"
-    spy_file = tmp_path / "bars" / f"webull-SPY-{day.isoformat()}.jsonl"
-    assert tsla_file.exists() and spy_file.exists()
-    symbols_in_tsla = {json.loads(line).get("symbol")
-                       for line in tsla_file.read_text().splitlines() if line.strip()}
-    symbols_in_spy = {json.loads(line).get("symbol")
-                      for line in spy_file.read_text().splitlines() if line.strip()}
-    assert symbols_in_tsla - {None} == {"TSLA"}, symbols_in_tsla
-    assert "SPY" not in symbols_in_tsla, "a SPY bar was written into the TSLA bar file"
-    assert symbols_in_spy - {None} == {"SPY"}, symbols_in_spy
-    # and the TSLA book's own series holds TSLA prices only
-    served = tsla.series("1m", start + dt.timedelta(minutes=8)).bars.bars
-    assert served and all(b.close < 500 for b in served)
-
-
+# (the per-symbol bar book and its "a SPY bar written into the TSLA bar file" test went with the
+# book itself on 20 Nov 2026, N13; the watcher now writes no bar file at all, which
+# ``test_the_watcher_wrote_a_spy_or_qqq_file_or_a_bar_file`` holds)
 def test_the_tsla_serve_reader_read_a_spy_bar_file(tmp_path):
     """The dashboard's TSLA bars panel globs ``webull-????-??-??.jsonl``; a SPY or QQQ file must
-    not match, or the TSLA panel would show a SPY serve line as TSLA's."""
+    not match, or the TSLA panel would show a SPY serve line as TSLA's. The files of the days before
+    20 Nov 2026 (N13) stay on disk, so this still matters."""
     from tbot.web.api import _read_bars_serve
 
     root = tmp_path / "bars"
@@ -226,11 +211,6 @@ def test_the_history_count_is_the_readers_maximum():
     from tbot.data.webull_quotes import BAR_COUNT_MAX
 
     assert HISTORY_COUNT == BAR_COUNT_MAX == 1200
-
-
-def test_a_book_for_a_symbol_nobody_watches_was_built():
-    assert build_book("AAPL", FakeQuotes({}), "/nonexistent") is None
-    assert build_book("SPY", None, "/nonexistent") is None
 
 
 # -------------------------------------------------------------------------- the request gate
@@ -320,36 +300,37 @@ def test_a_gate_asked_with_a_naive_clock(tmp_path):
 
 
 def test_the_request_budget_is_one_per_symbol_per_cycle(tmp_path):
-    """Measured over a whole session of 60-second cycles: no cycle sends more than one bars
-    request per symbol, and a repeated cycle clock sends none."""
+    """Measured over a whole morning of 60-second cycles: no cycle sends more than one bars request
+    (TSLA's pre-market look; since N13 nothing else is asked), a repeated cycle clock sends none,
+    and in session the watcher sends none at all."""
     from macd_rsi_watch_support import FakeCore
 
     from tbot.shadow_learning.research.macd_rsi_watcher import MacdRsiWatcher
 
-    bars = {s: full_session(MON, lambda ts: 500.0 + (ts.minute % 3) * 0.05) for s in ("SPY", "QQQ")}
-    for s in bars:                                   # one earlier session is enough here
-        bars[s] = full_session(PREV[-1], lambda ts: 500.0) + bars[s]
+    bars = {"TSLA": history(lambda ts: 500.0) + minutes(MON, (4, 0), (9, 30), lambda ts: 501.0)
+            + full_session(MON, lambda ts: 500.0 + (ts.minute % 3) * 0.05)}
     quotes = FakeQuotes(bars)
     watcher = MacdRsiWatcher(quotes=quotes, data_dir=tmp_path,
                              config={"macd_rsi_watch_enabled": True}, env={},
                              gate=RequestGate(tmp_path / "rate"), core_module=FakeCore())
     per_cycle: list[int] = []
-    now = et(MON, 9, 31, 10)
+    now = et(MON, 8, 0, 10)
     cycles = 0
     while now < et(MON, 10, 46):
         before = len(quotes.calls)
         watcher.run_cycle(now)
         watcher.run_cycle(now)                      # the same clock again asks nothing
         asked = quotes.calls[before:]
-        assert len([c for c in asked if c["symbol"] == "SPY"]) <= 1
-        assert len([c for c in asked if c["symbol"] == "QQQ"]) <= 1
-        assert {c["symbol"] for c in asked} <= {"SPY", "QQQ"}
+        assert {c["symbol"] for c in asked} <= {"TSLA"}
+        assert len(asked) <= 1
+        if now >= et(MON, 9, 30):
+            assert asked == [], "a bars request was sent in session"
         per_cycle.append(len(asked))
         now += dt.timedelta(seconds=60)
         cycles += 1
-    assert max(per_cycle) <= 2 and sum(per_cycle) <= 2 * cycles
-    assert sum(per_cycle) >= cycles, "the watcher asked less than once a cycle: it is not live"
-    assert {c["category"] for c in quotes.calls} == {"US_ETF"}
+    assert max(per_cycle) <= 1 and sum(per_cycle) <= cycles
+    assert sum(per_cycle) >= 15, "the pre-market look asked less than every five minutes"
+    assert {c["category"] for c in quotes.calls} == {"US_STOCK"}
 
 
 # ------------------------------------------------------------- a REAL recorded venue answer
@@ -365,19 +346,21 @@ def test_a_recorded_venue_answer_with_pre_market_rows_was_read_wrongly():
     fixture = json.loads((Path(__file__).parent / "fixtures"
                           / "webull_etf_bars_pre_rth_recorded_2026-10-05.json").read_text())
     body = fixture["body"]["result"]
-    assert [g["symbol"] for g in body] == ["SPY", "QQQ"] and fixture["category"] == "US_ETF"
+    assert [g["symbol"] for g in body] == ["SPY", "QQQ"] and fixture["category"] == "US_ETF"   # as recorded
     now = et(dt.date(2026, 10, 5), 8, 50)                   # five minutes after the answer
 
     class Market:
         def get_batch_history_bar(self, symbols, category, timespan, count="200",
                                   real_time_required=None, trading_sessions=None,
                                   start_time=None, end_time=None):
-            assert category == "US_ETF" and trading_sessions in (None, "PRE,RTH")
+            # the body was recorded for the ETF category; the lane now asks only US_STOCK (N13)
+            # and the parser below does not depend on the category
+            assert category == "US_STOCK" and trading_sessions in (None, "PRE,RTH")
             return {"result": [g for g in body if g["symbol"] in symbols]}
 
     q = WebullQuotes(app_key="k", app_secret="s")
     q._market_api = Market()
-    got = q.shadow_bars_fetch("SPY", 200, now=now, category="US_ETF", sessions="PRE,RTH")
+    got = q.shadow_bars_fetch("SPY", 200, now=now, category="US_STOCK", sessions="PRE,RTH")
     assert got is not None and got.delay_minutes == 0.0 and got.series is not None
     rows = next(g for g in body if g["symbol"] == "SPY")["result"]
     bars = got.series.bars
@@ -389,10 +372,10 @@ def test_a_recorded_venue_answer_with_pre_market_rows_was_read_wrongly():
     for b in bars[:5] + bars[-5:]:
         row = by_et[b.ts.astimezone(ET).isoformat()]
         assert b.close == float(row["close"]) and b.open == float(row["open"])
-    plain = q.shadow_bars_fetch("SPY", 200, now=now, category="US_ETF")
+    plain = q.shadow_bars_fetch("SPY", 200, now=now, category="US_STOCK")
     assert plain is not None and plain.series is None, "the RTH path read pre-market rows"
     # the other symbol in the same answer is not SPY's
-    qqq = q.shadow_bars_fetch("QQQ", 200, now=now, category="US_ETF", sessions="PRE,RTH")
+    qqq = q.shadow_bars_fetch("QQQ", 200, now=now, category="US_STOCK", sessions="PRE,RTH")
     assert qqq.series.bars[-1].close != bars[-1].close
     # and the pre-market look over the real rows: nothing from a previous session was served, so it
     # says so rather than inventing indicators, and it summarises the real pre-market minutes
