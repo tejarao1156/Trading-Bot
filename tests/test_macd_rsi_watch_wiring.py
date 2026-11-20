@@ -197,7 +197,7 @@ def test_the_watcher_ran_before_the_tsla_exits_or_raised_into_the_cycle(tmp_path
             return real_record(result)
 
         class Stub:
-            def run_cycle(self, at):
+            def run_cycle(self, at, **kw):          # N3a: the loop may pass ``room_s`` (join hunk)
                 order.append(("watcher", at))
                 return {}
 
@@ -213,7 +213,7 @@ def test_the_watcher_ran_before_the_tsla_exits_or_raised_into_the_cycle(tmp_path
         assert order.index("record") < order.index(watcher_calls[0])
 
         class Boom:
-            def run_cycle(self, at):
+            def run_cycle(self, at, **kw):
                 raise RuntimeError("the watcher blew up")
 
         app.macd_rsi_watcher = Boom()
