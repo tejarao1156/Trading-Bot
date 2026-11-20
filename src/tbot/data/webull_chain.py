@@ -1464,8 +1464,9 @@ def _stamped(answer: VendorQuote,
 
 
 def _provenance(quote: OptionQuote, fetched_at: dt.datetime | None, carried: bool) -> OptionQuote:
-    """``quote`` with N22 (a)'s record-only provenance: when this builder received the answer, and
-    whether the row is a copy carried from an earlier read. Changes no price, size, greek or stamp."""
+    """``quote`` with N22 (a)'s record-only provenance: the start instant of the read that fetched the
+    answer (:attr:`OptionQuote.fetched_at`), and whether the row is a copy carried from an earlier read.
+    Changes no price, size, greek or stamp."""
     if quote.fetched_at == fetched_at and quote.carried == carried:
         return quote
     return replace(quote, fetched_at=fetched_at, carried=carried)
@@ -2280,9 +2281,10 @@ class WebullChainBuilder:
         #
         # N22 (a), 20 Nov 2026, record only: each row also says whether it was FETCHED in this read or is
         # a copy CARRIED from the warm cache. A hot row, and a warm row answered in this read, were
-        # fetched at this read's own instant; a cached warm row that was not answered now is a copy, and
-        # its `fetched_at` is when it arrived (`_warm_received_at`, `None` when that is not known: never
-        # this read's instant). The vendor stamp above is untouched, and nothing in the decision path
+        # fetched at this read's own START instant (`now`, as `_warm_received_at` is, not the moment the
+        # answer arrived); a cached warm row that was not answered now is a copy, and its `fetched_at` is
+        # the start of the read that fetched it (`_warm_received_at`, `None` when that is not known:
+        # never this read's instant). The vendor stamp above is untouched, and nothing in the decision path
         # reads the two fields.
         hot_quotes = [_provenance(_stamped(a, ingest_ts), now, False)
                       for a in hot_answers.values()]

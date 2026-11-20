@@ -108,10 +108,11 @@ def test_a_cached_warm_copy_was_stored_as_a_fresh_reading(tmp_path):
 
 
 def test_a_source_that_never_says_was_written_as_not_carried(tmp_path):
-    """Unknown is not zero. A Cboe, Nasdaq or Yahoo quote has no ``fetched_at`` and ``carried`` at its
-    default False; that False is not a measurement, so the book stores NULL in both columns for it."""
+    """Unknown is not zero. A Cboe, Nasdaq or Yahoo quote has no ``fetched_at`` and ``carried`` None (C9 of the
+    review: in memory too, not only in the book; the first version defaulted to False, which a reader
+    of ``q.carried`` alone would read as "fetched fresh"), so the book stores NULL in both columns for it."""
     q = _quote()
-    assert q.fetched_at is None and q.carried is False
+    assert q.fetched_at is None and q.carried is None
     rows = band_rows(_snap([q]), BOOK_ASOF)
     assert len(rows) == 1
     assert rows[0]["fetched_at"] is None and rows[0]["carried"] is None, \
@@ -132,13 +133,14 @@ def test_a_copy_with_an_unknown_arrival_was_stored_as_not_carried():
 
 
 def test_the_two_new_fields_have_the_defaults_the_interface_names():
-    """``OptionQuote.fetched_at`` None and ``OptionQuote.carried`` False by default (the interface
-    table of the 19 Nov plan), so every existing producer is unchanged and the quote stays frozen and
-    hashable."""
+    """``OptionQuote.fetched_at`` None and ``OptionQuote.carried`` None by default: unknown is not False
+    (C9 of the review; the 19 Nov plan's interface table said ``bool = False``, changed on the
+    coordinator's word), so every existing producer is unchanged, the quote stays frozen and hashable, and
+    a producer that never says reads as "unknown" in memory and in the book."""
     fields = {f.name: f for f in dataclasses.fields(OptionQuote)}
-    assert fields["fetched_at"].default is None and fields["carried"].default is False
+    assert fields["fetched_at"].default is None and fields["carried"].default is None
     q = _quote()
-    assert q.fetched_at is None and q.carried is False
+    assert q.fetched_at is None and q.carried is None
     hash(q)
     with pytest.raises(dataclasses.FrozenInstanceError):
         q.carried = True  # type: ignore[misc]
@@ -161,3 +163,22 @@ def test_an_older_book_file_without_the_two_columns_was_skipped_as_unreadable(tm
     asked = load_option_book(tmp_path, columns=["delta", "carried"])
     assert len(asked) == 1 and "carried" in asked.columns
     assert not whole.attrs["skipped_files"]
+
+
+def test_a_parsed_cboe_quote_read_as_not_carried(snapshot):
+    """C9: every quote of the captured Cboe book says nothing about being fetched or carried, in memory:
+    ``carried`` is None and ``fetched_at`` None, never ``carried`` False."""
+    assert snapshot.quotes
+    assert all(q.carried is None and q.fetched_at is None for q in snapshot.quotes)
+    rows = band_rows(snapshot, dt.date(2026, 9, 3))
+    assert rows and all(r["carried"] is None and r["fetched_at"] is None for r in rows)
+
+
+def test_fetched_at_was_the_instant_the_answer_arrived(tmp_path):
+    """C9: ``fetched_at`` is the read's START instant (the cycle's ``now``, the clock ``_warm_received_at``
+    already uses), not the instant the answer came back, which can be up to the 16 s wall later. The
+    test fixes the meaning: every row fetched in a read carries that read's ``now`` exactly."""
+    w = _world(tmp_path, "start")
+    book = w.read()
+    assert book is not None
+    assert {q.fetched_at for q in book.quotes} == {w.state["t"]}

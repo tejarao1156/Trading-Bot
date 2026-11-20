@@ -296,25 +296,30 @@ class OptionQuote:
     """
 
     fetched_at: dt.datetime | None = None
-    """When THIS source received the answer these numbers came from, or ``None`` when the producer does
-    not say (N22 a, 20 Nov 2026; record only).
+    """The START INSTANT of the read this row's answer was fetched in, as this builder's clock has it, or
+    ``None`` when the producer does not say (N22 a, 20 Nov 2026; record only).
 
+    **Exactly: the cycle's ``now``, not the instant the answer arrived.** An answer can arrive up to the
+    chain wall (16 s) after the read began; this is the same convention ``WebullChainBuilder._warm_received_at``
+    already has, which is why a carried copy's ``fetched_at`` is the start of the read that fetched it.
     Not the vendor's stamp (:attr:`quoted_at`: when the venue says the quote was true) and not the book's
-    ``ingest_ts`` (when the snapshot was assembled): the instant the builder got the answer back. For a row
-    answered in the read that built the snapshot it is that read's own instant; for a copy held in a cache
-    from an earlier read (:attr:`carried`) it is the earlier arrival, which is the whole point: a row fetched
-    ten minutes ago and re-written with this read's ``ingest_ts`` is told apart from a fresh one by this
-    field. Timezone-aware or absent, like :attr:`quoted_at`. Only ``webull_chain`` sets it. ``None`` means
-    unknown, never "just now": every other source in this tree leaves it ``None``, and the option book then
-    records NULL, not a measurement. No decision reads it yet (the readers are carried to a later build)."""
+    ``ingest_ts`` (when the snapshot was assembled). A row answered in the read that built the snapshot has
+    that read's instant; a copy held in a cache from an earlier read (:attr:`carried`) has the earlier read's,
+    which is the whole point: a row fetched ten minutes ago and re-written with this read's ``ingest_ts``
+    is told apart from a fresh one by this field. Timezone-aware or absent, like :attr:`quoted_at`. Only
+    ``webull_chain`` sets it. ``None`` means unknown, never "just now": every other source in this tree
+    leaves it ``None``, and the option book then records NULL. No decision reads it yet (the readers are
+    carried to a later build). ``quote_overlay`` keeps it while it merges fields from another source
+    (:attr:`field_sources` says which)."""
 
-    carried: bool = False
+    carried: bool | None = None
     """True when this row is a copy of an answer fetched in an EARLIER read, held in the builder's warm cache
-    and written into this snapshot again (N22 a, 20 Nov 2026; record only).
-
-    False is only meaningful beside a :attr:`fetched_at` that is not ``None``: a producer that never says
-    leaves the default False and ``fetched_at`` ``None``, and the option book stores NULL for it. On 19 Nov 43
-    percent of the session's book rows were such copies carrying a fresh ``ingest_ts``
+    and written into this snapshot again; False when it was fetched in the read that built the snapshot;
+    **None when the producer does not say** (N22 a, 20 Nov 2026; record only). Every source but
+    ``webull_chain`` leaves it None, and so does the option book (NULL): unknown is not False, and a reader
+    of ``q.carried`` alone must not read "not carried" off a source that never said (review C9; the first
+    version defaulted to False and the 19 Nov plan's interface table said ``bool = False``). On 19 Nov 43
+    percent of the session's book rows were copies carrying a fresh ``ingest_ts``
     (``docs/research/frozen-quote-check-2026-11-19.md``)."""
 
     # ---- derived, and deliberately not stored twice ----

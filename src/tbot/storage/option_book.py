@@ -444,12 +444,11 @@ def band_rows(snap: ChainSnapshot, asof: dt.date, *,
             "field_sources": (";".join(f"{f}={s}" for f, s in q.field_sources)
                               or None),
             "recorded_at": now,
-            # A producer that never says (every source but `webull_chain`) leaves `fetched_at` None and
-            # `carried` at its default False. That False is not a measurement: NULL, never "fresh". A
-            # True is always a fact (a copy), whether or not its arrival instant is known.
+            # A producer that never says (every source but `webull_chain`) leaves both None, and None is
+            # NULL here: unknown is never "fresh". `carried` True is a fact (a copy) whether or not its
+            # arrival instant is known. `fetched_at` is the START of the read that fetched the row.
             "fetched_at": q.fetched_at,
-            "carried": (True if q.carried
-                        else (False if q.fetched_at is not None else None)),
+            "carried": q.carried,
         })
     return rows
 
