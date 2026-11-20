@@ -152,7 +152,7 @@ request conflicts with one, say so before building.
   retry counted in the window like any request; no other failure is retried. Nothing new is
   sent once the budget is gone, the window is spent, `request_cap` requests have gone or the
   breaker is open. The cycle waits at most the budget plus one request's worst case, as before
-  (requests in flight overlap; each ends by its own read timeout). The book is assembled in
+  (requests in flight overlap; each ends by its own read timeout). [This sentence is wrong. See the correction of 20 Nov 2026 at the end of this entry.] The book is assembled in
   batch order, so the same answers give the same book. In `webull_quotes.py` the reader gains
   `snapshot_attempt` (send one request, count nothing) and `settle_snapshot_attempt`; the SDK
   clients are built once under a lock; the breaker counters change under a lock. **The breaker
@@ -198,6 +198,14 @@ request conflicts with one, say so before building.
   `src/tbot/data/webull_quotes.py`, `tests/conftest.py` (every other test builds the chain at 1
   unless it asks). Tests: `tests/test_webull_chain_concurrency.py`,
   `tests/test_webull_quotes_concurrency.py`, `tests/test_r4_claude_md_entry.py`.
+
+  *Correction, 20 Nov 2026 (N4).* The sentence above, "The cycle waits at most the budget plus one
+  request's worst case, as before (requests in flight overlap; each ends by its own read timeout)",
+  is wrong, and it stays here as the record of what was written on 17 Nov. The reader's 2 s and 3 s
+  timeouts bound each socket operation, not a request: a DNS lookup has no timeout, a trickle of
+  bytes never trips a read timeout, and a host pause stops every thread. R4's dispatcher waited with
+  no time limit, and on 18 Nov at 15:03 ET one read took 103.9 s. The wall that now bounds the wait,
+  what happens at it and what it does not cover are in the entry "Webull chain, 20 Nov 2026" below.
 
 - **Webull chain, 18 Nov 2026: the warm band reads `long_term`'s window first (item 9b) and a 429
   stops the sending at once (item 13); not locked to paper in code.** Two changes to
@@ -312,6 +320,420 @@ request conflicts with one, say so before building.
   `test_a_rate_limit_answer_was_retried`, `test_a_relative_broker_import_slipped_past_the_pool_guard`,
   `test_a_from_tbot_import_broker_slipped_past_the_pool_guard`,
   `test_a_second_class_with_a_pool_attribute_slipped_past_the_pool_guard`.
+
+  *Amended 20 Nov 2026 (N5 and N23 P3; the entry "Webull chain, 20 Nov 2026" below).*
+  `WARM_PRIORITY_BATCHES` is 4, not 3: of the 6 warm batches a read may send, 4 go to the window and
+  2 to the rest. That is the 4/2 fallback this entry names. One more ordering rule keeps a window
+  contract that costs more than the cap out of the priority class. The text above stays as the
+  record of 18 Nov.
+
+- **Webull chain, 20 Nov 2026: a wall on the read (N4), the warm split 4/2 (N5), a fetched-at and
+  carried flag on every quote (N22 a) and a warm window that leaves out what the account cannot buy
+  (N23 P3); not locked to paper in code.**
+
+  **The operator's words (Eastern time, copied from the session transcript).** 19 Nov 2026, 10:42:47
+  ET: "i foiund some gaps fix all those and add to plan" 13:19:09 ET: "Can you check this might not
+  be the data issue? Can you check, because after if the Tesla is not moving much and the prices
+  might not change much, right? So you are seeing the same price, that might be one of the issue.
+  You can check on that." 13:23:15 ET: "Can you check if it's really a data issue? Can you check on
+  this and can you do an internet research on why this is happening?" 14:06:50 ET: "So you're saying
+  that if we fix that, we'll be getting the data all day without any issues." 14:09:52 ET: "Can you
+  add this to the plan, that need to be go today evening, post market close? And do enough research
+  on this, how do we fix this?" 20 Nov 2026, 10:23:57 ET, his answer to the bot's 01:15 ET question
+  of what his "startr" (01:12:23 ET) should do: "complete all today and once done safe merge".
+  10:40:24 ET: "do safe merge oif possiblwe" 11:54:39 ET: "complete all and do safe merges" The 20
+  Nov words are recorded under "In-session authorisations" in `docs/BUILD-STATUS.md`. Everything
+  here was built in market hours under them, at the lowest priority. The merge and the one restart
+  wait for after 16:05 ET, with the book flat.
+
+  **Readings, said plainly.** (1) "fix all those" (10:42:47 ET) came after the fixes the bot had
+  listed at 10:15:45 ET (A the gap alert's date, B the log that names the late step, C the budget
+  for the record-only steps, D the chain read and its total time, E the wording of one alert, H the
+  shadow-box labels) and, at 10:20:19 ET, item 9b's warm split as a one-constant code change on his
+  word. The bot's reply at 10:43:14 ET read his words as yes to A to E, G, H and the warm split.
+  That is a reading: he named no letter, and not N4 or N5. (2) His 13:19:09 ET question is the N22
+  question: is a quiet, unchanged price read as old? (3) His 14:06:50 ET words are a question, not
+  an order. The bot answered no at 14:07:16 ET: its fixes limit what Webull's slowness costs us,
+  they bring in no new data and they promise none. (4) "this" in his 14:09:52 ET words is read as
+  the data-coverage problem of that day. The N23 package is that reading. (5) His 10:23:57 ET answer
+  is read as a bare "go", as `docs/BUILD-STATUS.md` records it. A bare go takes the right-hand
+  column of the plan's decisions. It does NOT build N23 P1 and P2 (plan decision Q11). It adds no
+  warm requests (Q5), no fresh-picks rule for `long_term` (Q15) and no 30 s entry bound (Q16).
+
+  **N4: a wall on the option read (`WebullChainBuilder._ask_parallel`).** R4's dispatcher waited for
+  its requests with no time limit. On 18 Nov at 15:03 ET one read took 103.9 s. The dispatcher now
+  waits at most `BUDGET_S` plus `CHAIN_WALL_MARGIN_S` (10 s + 6 s = 16 s), measured from the start
+  of the chain fetch on the monotonic clock, in slices of `WAIT_SLICE_S` (1 s). At the wall it keeps
+  the rows that had arrived, abandons the requests still in flight and sends nothing queued (no
+  retry, no fresh batch). The rows of an abandoned request are dropped even if it answers later. The
+  margin is 6 s because the reader's 2 s connect and 3 s read timeouts bound each socket operation
+  and not a request: a DNS lookup has no timeout, a trickle of bytes never trips a read timeout, and
+  a host pause stops every thread. Item 12 (keep the connection open, a longer timeout) is not
+  built: 873 of the 875 timeouts of 18 Nov said `read timeout=3.0`, which is a wait for the vendor's
+  answer.
+
+  **An abandoned worker is still a request inside the reader.** A thread that waits on a socket
+  cannot be killed. So a read sizes its sends to `CHAIN_CONCURRENCY` (6) minus the abandoned workers
+  still running: never more than 6 requests are inside the reader at once, abandoned ones counted.
+  With no lane left it sends nothing and says so once, and `last_refusal` says the limit is ours and
+  not the vendor's. There is no age limit that frees a lane, on purpose: dropping a worker that
+  still runs would put more than 6 inside the reader. The log names the oldest abandoned worker's
+  age, so one that never ends can be seen. A request still running when the dispatch loop is left
+  for any reason, an exception included, is abandoned and never waited for.
+
+  **A 429 anywhere stops the sending; the breaker keeps R4's send-order rule.** Outcomes are counted
+  in send order and the count stops at the first abandoned ticket. Three exceptions, none of which
+  closes an open breaker. (a) A rate-limit answer that finished BEHIND the abandoned ticket is
+  counted at once, at the wall, because a 429 holds the breaker for 900 s whatever came before it.
+  Nothing more is sent after a 429, as the 18 Nov entry says. (b) The last finished success behind
+  the abandoned ticket resets the failure streak. (c) An abandoned request that has ended is counted
+  once, answer or failure, at the start of the next parallel ask (the hot or the warm ask of the
+  same read; not at all if no ask is made), and only while the breaker is closed. The reviewer's
+  scenario is pinned: two timeouts and a stuck request that later answers, then ONE timeout in the
+  next read, did open the breaker for 30 s where send order keeps it shut, and no longer does
+  (`test_the_failure_streak_was_not_reset_by_a_late_success_of_an_abandoned_request`). **One corner
+  is not proven.** A request that was abandoned and ends in failure is counted when it ends, after
+  the success behind it has reset the streak. There the streak can be one higher than R4's
+  send-order count, so the breaker can open one failure sooner than R4's rule. The builder's
+  hand-off calls this "a later breaker, never an earlier one". This entry does not repeat that
+  claim: the count above says otherwise. The price of a wrong open is 30 s with no option book, then
+  60 and 120 on repeats.
+
+  **Detached at exit.** An abandoned worker is detached from the interpreter's exit joins, so a
+  stuck worker does not hold a shutdown or a blue-green restart (a child interpreter with a worker
+  stuck for 25 s exited in about 1 s, not 25.5 s). That uses two PRIVATE standard-library names,
+  `concurrent.futures.thread._threads_queues` and `threading._shutdown_locks` (Python 3.12 here). If
+  a Python upgrade moves them, the code logs one warning, the old behaviour (the exit waits) stands,
+  and `test_a_stuck_worker_delayed_the_interpreter_exit` fails.
+
+  **What the wall does not cover.** The contract listing pages, the stock snapshot (cycle thread, no
+  deadline: the 04:31 ET read of 18 Nov took 47 s and sent 0 requests) and the one-at-a-time path
+  (`CHAIN_CONCURRENCY` 1: no wall, no new line). The wall is longer than the engine's 15 s ingest
+  budget (that budget runs from the start of the tick, the wall from the start of the chain fetch),
+  so a read that hits the wall always skips news.
+
+  **New log lines**, all written by the builder from its own values, never by `app.py`.
+  `webull_chain: snapshot timing: requests R (ok a, failed b, abandoned c), sent->end p50 .. p90 ..
+  max .., dispatcher lag max Ws over K stall(s), wall hit yes|no, outcomes <letters in send order>,
+  longest failure run M, breaker none|opened at ticket k|already open, window rows too dear D`. Up
+  to 10 `webull_chain: slow snapshot request: ticket ..` warnings for requests over `SLOW_REQUEST_S`
+  (5 s). `webull_chain: chain read wall reached (Ns); N request(s) abandoned, M retr(y|ies) not
+  sent`. `webull_chain: snapshot response headers: ..`, only when an answer carried one of
+  `EDGE_HEADERS` (`Date`, `Age`, `X-Cache`, `Via`: an allow-list, lower-case names, printable ASCII,
+  80 characters; nothing else is ever kept, so a credential in a header cannot reach the log,
+  `test_a_response_header_with_a_credential_reached_the_log`). The headers come from the response
+  already in hand: no extra request. The `warm priority` line gains `, warm rows held H of T` at its
+  end. **The monitor's lines are unchanged:** the three pinned lines (`hot ... requests in`, `option
+  snapshots this read`, `option snapshots at boot`) and `hot coverage` are byte for byte as before,
+  and a test matches the data-quality monitor's `READ_OK` against them.
+
+  **N5: the warm split goes from 3/3 to 4/2.** `WARM_PRIORITY_BATCHES` was 3 and is 4. Of the 6 warm
+  batches a read may send, 4 go to the priority window of the 18 Nov entry and 2 to the rest of the
+  warm tier, both stalest first. The count of requests does not change. On 19 Nov, from 09:31 to
+  10:49 ET, the 70 `warm priority` lines had a median 90th-percentile age of 487 s against R9's 300
+  s. The `fetched p90` field stood within 10 s of it, so the cause is the rotation and not a vendor
+  stamp that stopped moving. After 10:06 ET, 42% of the reads asked no priority symbol at all,
+  because the hot band used the whole budget. The brief's model puts the window's p90 age at about
+  265 s if every read reached the warm pass, and about 480 s at 58%, the live reach rate. At that
+  rate the review's model gains about 60 s (722 s to 662 s, still more than twice R9's 300 s) and
+  loses about 12 points of retention in the rest of the warm tier (0.66 to 0.54): a missing strike,
+  not a stale one. The price is now in the log (`warm rows held H of T`) and in `last_cycle_stats`
+  (`warm_tier_size`, `warm_rows_held`). Q5, more warm requests per read, is not built.
+
+  **N22 (a): every quote and every option-book row says when it was fetched and whether it was
+  carried. Record only.** `OptionQuote.fetched_at` and `OptionQuote.carried`
+  (`src/tbot/data/chain.py`), and two columns at the end of the option-book schema
+  (`src/tbot/storage/option_book.py`). `fetched_at` is the START instant of the read that fetched
+  the answer (the cycle's `now`, the clock `_warm_received_at` already uses). It is not the instant
+  the answer arrived, which can be up to the wall later. `carried` is `True` for a warm row copied
+  from an earlier read (its `fetched_at` is then that row's `_warm_received_at`, or `None` when
+  unknown, never `now`), `False` for a row answered in this read, and `None` for a source that never
+  says (Cboe, Nasdaq, Yahoo, and every older file). Unknown is not "not carried": the plan's table
+  said `bool = False`, and the fix round made it `None`. Older option-book files read back with both
+  columns empty (tested). **Why:** the warm cache (`_warm_cache`, kept up to 900 s,
+  `WARM_MAX_AGE_S`) wrote the same old copy into the option book at every read, under a fresh
+  `ingest_ts`. On 19 Nov 97.8% of the warm rows were frozen, against 0.14% of rows fetched fresh.
+  Webull's own `quote_time` ("last update time of the bid/ask quote") moves on 99.8% of fresh rows
+  whose price did not change. So 43% of that day's session rows were copies with a fresh `ingest_ts`
+  (`docs/research/frozen-quote-check-2026-11-19.md`,
+  `docs/research/webull-frozen-quotes-web-2026-11-19.md`). **Not built, on purpose:** a rule that
+  treats an unchanged quote as current. It would pass 15-minute-old copies. R9 and the 30 s
+  fresh-bid rule stand. **No reader reads the new columns.** The replay, `resolve_due`, the
+  end-of-day review, shadow pricing, the learning loop and the minute record still read `ingest_ts`.
+  The audit of those readers is gap audit rank 4, carried to a later build. Until then a recorded
+  book mixes carried and fresh rows with no mark in any reader, and the end-of-day review and the
+  loop report of the first night are labelled provisional.
+
+  **N23 P3: the warm window leaves out contracts that cost more than the cap.**
+  `SelectionBand.priority_max_ask` (valid only with the window; a positive, finite number). A window
+  row goes from the priority class to the rest class only when this builder holds an answer for it,
+  received within `WARM_MAX_AGE_S`, whose ask is above the cap. No cache, an answer older than 900
+  s, no recorded arrival, an ask of zero or one that is not a number: the row stays in the priority
+  class (unknown is not dear). It changes the ORDER only. It sends no new request. `app.build`
+  passes `float(config["long_term_max_cost_per_contract"]) / 100.0 * 1.25` (the $1,000 cap gives
+  $12.50), in the second `**` expression of the `band=SelectionBand(...)` call, only while
+  `long_term_enabled` is true. The integrator adds that one key at the join;
+  `test_the_cost_cap_was_read_from_the_wrong_key` was written to fail until it is there. The
+  data-coverage brief counts about 107 of 215 window symbols at or under that cap, and models the
+  window's 90th-percentile age at about 255 s with P3 alone, against 435 s: a model fitted to one
+  day. `last_cycle_stats["prio_dear"]` and the words `window rows too dear N` on the timing line say
+  how many rows P3 moved.
+
+  **Not built: N23 P1 and P2.** P1 (the breaker opens after 8 timeouts in a row, not 3) and P2 (the
+  held read may still go while the shared pause is open for timeouts only) change R4's breaker. They
+  need his word (decision Q11), and a bare go does not give it. The breaker, `held_hold_reason` and
+  `tests/conftest.py` are untouched.
+
+  **Not locked to paper in code, said plainly, as the R4 entry says of itself.**
+  `WARM_PRIORITY_BATCHES`, `CHAIN_WALL_MARGIN_S`, `SLOW_REQUEST_S`, `WAIT_SLICE_S` and `STALL_LAG_S`
+  are module-level constants in `src/tbot/data/webull_chain.py`. There is no settings-table row and
+  no `TBOT_*` variable, and nothing in `enforce_profile`, `PROD_PINNED` or `PROD_CEILINGS` reads
+  them. A prod profile, or any real-money venue's credentials, would run them as paper does. N22 (a)
+  and the headers are record only. P3 moves the order of requests and no money.
+
+  **Risks.** A 429 still opens the reader's breaker for 900 s: the wall and the stop after a 429
+  limit what comes after it, not the 429. Abandoned workers can leak sockets, bounded by the 6. A
+  worker that never ends keeps its lane until the process restarts, by design. Rows that arrive late
+  are dropped (one or two batches, in a rare event). The breaker corner above. The private
+  standard-library names. Nothing here has run against the vendor.
+
+  **Not claimed.** That the wall or any change here makes Webull faster: the timeouts are the
+  vendor's server, and these changes bound what they cost us. That the cause of the 103.9 s read is
+  proven: the evidence is a correlation with the host's power log, and the new timing line is the
+  proof, to be read in the first live session. That 4/2 brings the window under R9's 300 s: the
+  model says 265 to 480 s, and the live figure is a measurement not yet taken. That P3 lowers the
+  measured age: it is a model on one day. That data arrives all day: his 14:06:50 ET question has
+  the answer no, said above. **Read in the first live session:** the `snapshot timing` lines (wall
+  hits, dispatcher stalls, the outcome strings), the `slow snapshot request` lines, the `snapshot
+  response headers` line (any `Age` above 0 or `X-Cache` `Hit`), and the `warm priority` p90 at 4/2
+  with the reads that asked 0 symbols.
+
+  **Rollback.** No settings row exists, so the rollback is the branch, as the R4 entry says of R4: a
+  fast-forward of the live branch to a prepared rollback branch (the join head plus revert commits,
+  so the fast-forward cannot refuse), then a restart. The branch's name is in the go-live record
+  (`docs/BUILD-STATUS.md`). N5 alone is one constant: set `WARM_PRIORITY_BATCHES` back to 3, then
+  restart. P3 alone is one key: remove `priority_max_ask` from the `app.py` hunk, then restart. Both
+  are a code change and a restart, not a settings row. Nothing to clear at deployment. Merge after
+  the close, then restart while flat.
+
+  Files: `src/tbot/data/webull_chain.py`, `src/tbot/data/webull_quotes.py` (`EDGE_HEADERS`,
+  `SnapshotAttempt.headers`), `src/tbot/data/chain.py`, `src/tbot/storage/option_book.py`,
+  `src/tbot/app.py` (the one `band=` key, the integrator's), the nine test-support files that write
+  every option-book column by name (patched at the join),
+  `tests/test_webull_chain_read_deadline.py`, `tests/test_chain_fetched_carried_flag.py`,
+  `tests/test_webull_snapshot_headers.py`, `tests/test_webull_chain_priority_band.py`,
+  `tests/test_webull_chain_concurrency.py`, `tests/test_r4_claude_md_entry.py` (reads the R4 text,
+  which this entry extends) and `tests/test_evening_20_nov_claude_md_entries.py` (this entry's
+  wording; `tests/test_evening_18_nov_claude_md_entries.py` moves its pin of `WARM_PRIORITY_BATCHES`
+  from 3 to 4). Tests named after the mistake:
+  `test_one_chain_read_ran_a_hundred_seconds_past_its_budget`,
+  `test_a_stuck_request_blocked_the_dispatcher_with_no_deadline`,
+  `test_a_stuck_worker_held_the_real_read_past_its_wall`,
+  `test_a_read_sent_more_than_the_authorised_requests_while_abandoned_ones_ran`,
+  `test_a_rate_limit_answer_behind_an_abandoned_request_sent_more`,
+  `test_the_failure_streak_was_not_reset_by_a_late_success_of_an_abandoned_request`,
+  `test_a_stuck_worker_delayed_the_interpreter_exit`,
+  `test_the_cap_refusal_looked_like_a_vendor_failure`,
+  `test_a_cached_warm_copy_was_stored_as_a_fresh_reading`,
+  `test_a_parsed_cboe_quote_read_as_not_carried`,
+  `test_the_priority_class_spent_its_batches_on_contracts_nobody_could_afford`,
+  `test_an_unknown_ask_was_called_dear`, `test_the_priority_window_was_not_swept_inside_300s`,
+  `test_the_price_of_the_split_to_the_rest_of_the_warm_tier_was_not_logged`,
+  `test_the_cost_cap_was_read_from_the_wrong_key`.
+
+- **MACD/RSI watcher, 20 Nov 2026: SPY and QQQ removed (N13) and a wall on its bars request (N3b);
+  record only; not locked to paper in code.**
+
+  **The operator's words (Eastern time, copied from the session transcript).** 19 Nov 2026, 11:07:28
+  ET: "Can you do spy and qqq from this? I don't want that to trade for spy and qqq, right? Add to a
+  plan, remove it. Research and add to a plan." 11:18:29 ET: "Can you check if you're doing unwanted
+  hits apart from tsla? Or we are just using tsla, or spy qqq, are we using that as well? If you're
+  using that, can you plan to remove them?" 11:24:23 ET: "Can you do a detail the plan on removing
+  these things? Once a plan, and make sure you're 100% sure it's ready to until you're 100% sure.
+  Once done, let me know. We can start removing and do a safe restart." 11:41:46 ET: "So running spy
+  and QQ causing the rate limits. Can you check on that?" 20 Nov 2026, 10:23:57 ET: "complete all
+  today and once done safe merge" (a bare go, as the chain entry above reads it; the 10:40:24 ET and
+  11:54:39 ET words of the same day are in that entry).
+
+  **Readings, said plainly.** (1) "this" in his 11:07:28 ET words is the SPY and QQQ part of the
+  MACD/RSI watcher. The bot had named it at 10:15:45 ET as the source of one delay of 18 Nov, and at
+  11:07:04 ET it corrected that: the watcher did not cause most of the missed cycles. (2) "I don't
+  want that to trade for spy and qqq" is read as: do not watch SPY and QQQ. They never traded. The
+  watcher recorded shadow trades for them, graded on the underlying in basis points, and sent about
+  780 bars requests a day at the most. No order for them ever existed. (3) "unwanted hits" (11:18:29
+  ET) is read as requests to the vendor. The bot's check at 11:20 ET found that, apart from TSLA,
+  Webull is asked only for SPY and QQQ. (4) "We can start removing and do a safe restart" (11:24:23
+  ET) was read as a plan with two phases: phase 1 the same day (a settings row and one restart),
+  phase 2 in code. **Phase 1 did not run:** the 14:30 ET cut-off passed with a lot open, the laptop
+  on battery and no go. It is dropped. N13 is phase 2, in code, applied at the single go-live.
+
+  **N13: what changes.** `WATCHED_SYMBOLS` is `("TSLA",)` and `SHADOW_SYMBOLS` is `()`
+  (`src/tbot/shadow_learning/compute/macd_rsi_watch.py`). The watcher's session path is gone: no bar
+  book, no bar files, no shadow trades for SPY or QQQ, no request in session. `signal_row`,
+  `ShadowBarReader`, `build_book` and `source_for` are deleted. `SYMBOL_CATEGORY` is `{"TSLA":
+  "US_STOCK"}` (`src/tbot/data/watch_bars.py`). What stays: TSLA's pre-market look (one bars request
+  every five minutes from 08:00 ET to the open) and TSLA's second shadow profile `learned_15m`,
+  which reads the bot's own tape and sends no request. The stored SPY and QQQ day files and bar
+  files stay on disk. The 12 inert per-symbol dials in `config.py` stay (removing them is a reviewed
+  change plus a by-name clear of any seeded row). The page's shadow-symbol machinery is unreachable
+  and kept; it is deleted with its tests on a later night. `/api/watch_macd_rsi` serves TSLA by
+  default and answers `available: false` for any other symbol; its strategy row is renamed
+  `macd_rsi_watch_spy_qqq` to `macd_rsi_watch`. `SHADOW_BARS_CATEGORIES` in
+  `src/tbot/data/webull_quotes.py` becomes `("US_STOCK",)`: a one-constant edit applied at the join.
+  The bars lane has no symbol allow-list, so "a category that is not listed is not asked" is true
+  for `US_ETF` only after that edit. A latent fault was fixed on the way: `learned_reading` with one
+  closed 15-minute bar raised `IndexError` every cycle. The boot line keeps its pinned words
+  `macd_rsi watcher: ON, record only` and now says TSLA only. N14 (the dead pyth source) has no
+  entry here: only its warning text changed in `app.py`, and the `.env` line `TBOT_STANDBY_PYTH=0`
+  is his to write (plan decision Q1).
+
+  **N3b: a wall on the watcher's bars request**
+  (`src/tbot/shadow_learning/research/macd_rsi_watcher.py`). `_WallDeadlineQuotes` runs the request
+  on ONE daemon thread. The cycle waits on an event for the smaller of the deadline and `room_s`
+  less 1 s. On time it returns the answer, or re-raises the request's own error. Past the deadline
+  it returns `None`, abandons the request and discards a late answer. There is one slot: while an
+  abandoned request lives, a new call returns `None` at once and sends nothing (`previous request
+  still in flight (TSLA, 203 s)`). `WATCHER_BARS_DEADLINE_S` is 8 s, `HISTORY_DEADLINE_FACTOR` is
+  15/8 (a request for more than 200 bars waits 15 s) and `MIN_REQUEST_ROOM_S` is 2 s.
+  `MacdRsiWatcher.run_cycle(now, *, room_s=None)`: with `room_s` under 2 s it sends no request and
+  still runs its local work. A `room_s` that is not a number (NaN, a string, a bool, infinity) reads
+  as no limit, not as zero. The loop passes `room_s` from N3a's tail budget (the loop entry below).
+  One warning per episode, one error past 600 s.
+
+  **Not locked to paper in code, said plainly.** The three constants above are module-level
+  constants: no settings row, no `TBOT_*` variable and no prod pin of their own. N13 has no switch
+  at all. What keeps the watcher off real money is older and separate: `MACD_RSI_WATCH_PINNED` holds
+  `macd_rsi_watch_enabled` false on a prod profile, and `watcher_allowed` refuses a prod profile and
+  any real-money credentials. The watcher places no order and no module of it may (the guard tests
+  are unchanged).
+
+  **Rollback.** No settings row, so the rollback is the branch. Revert N3b (`59675ed8`) FIRST and
+  N13 (`97bf95c9`) second: reverting N13 after N3b conflicts in `macd_rsi_watcher.py`, and N3b alone
+  reverts cleanly. After a revert of N13 the watcher asks for SPY and QQQ again.
+  `bars_deadline_s=None` is NOT the full rollback of N3: it restores the direct call of the reader
+  on the loop's own thread and nothing else. The `room_s` skip belongs to N3a and survives it.
+  `macd_rsi_watch_enabled` false still stops the whole watcher, TSLA's parts included. Nothing to
+  clear at deployment.
+
+  **Known limits.** N3b abandons the WAIT, not the thread. An abandoned request can hold the shared
+  SDK build lock if it is the first caller to build the data client. The first caller after the
+  07:00 boot is the watcher's 08:00 request, so a DNS hang there can block the first chain scan at
+  09:30 for as long as it hangs. Before N3b the same hang blocked the loop itself, so this is a
+  limit of the fix and not a regression. After N13 the watcher asks one request every five minutes
+  before the open, and N3b protects only that. The learned profile is still coupled to the bars
+  lane: `run_cycle` says "no Webull data reader" when `quotes` is `None`, though `learned_15m` needs
+  none.
+
+  **Not claimed.** That removing SPY and QQQ fixes the missed cycles: in 3 of the 5 gaps of 18 Nov
+  the watcher was not the slow step. That it lowers the timeouts: there was no HTTP 429 on 17, 18 or
+  19 Nov (0, 0 and 0 to 11:41 ET), the SPY and QQQ requests use a different endpoint, and they ran
+  at about 1.5 a minute against about 22 option requests. The bot answered his 11:41:46 ET question
+  with exactly that. The removal ends about 600 requests a day (780 at the most) and one possible
+  freeze of the loop, which is not proven. N3b cannot be shown against the 18 Nov gap, because the
+  in-session request no longer exists. Nothing here has run against the vendor or the live bot.
+  **Live proof:** the first watcher request after the go-live restart is TSLA's pre-market look, and
+  no new `bars/webull-SPY-*` or `webull-QQQ-*` file appears (the plan's check F1).
+
+  Files: `src/tbot/shadow_learning/research/macd_rsi_watcher.py`,
+  `src/tbot/shadow_learning/compute/macd_rsi_watch.py`, `src/tbot/data/watch_bars.py`,
+  `src/tbot/data/webull_quotes.py` (the one constant), `src/tbot/web/api.py`,
+  `src/tbot/web/macd_rsi_watch_view.py` (text), `src/tbot/storage/watch_log.py` (text),
+  `src/tbot/app.py` (wording, and the `room_s` hunk of the loop entry),
+  `tests/test_macd_rsi_watch_spy_qqq_removed.py`, `tests/test_macd_rsi_watch_wall_deadline.py`,
+  `tests/test_macd_rsi_watch_learned.py`, and `tests/test_evening_20_nov_claude_md_entries.py` (this
+  entry's wording). Tests named after the mistake:
+  `test_the_watcher_still_asked_for_spy_and_qqq_bars`,
+  `test_the_watcher_wrote_a_spy_or_qqq_file_or_a_bar_file`,
+  `test_a_hung_watcher_request_held_the_loop_for_minutes`,
+  `test_a_second_watcher_request_was_sent_while_the_first_still_hung`,
+  `test_the_rollback_argument_still_wrapped_the_reader`,
+  `test_a_learned_reading_with_one_closed_bar_raised`.
+
+- **Loop timing, 20 Nov 2026: a line that names the step that made a cycle late (N2) and a time
+  budget for the record-only steps after the tick (N3a); not locked to paper in code.**
+
+  **The operator's words (Eastern time, copied from the session transcript).** 19 Nov 2026, 10:07:09
+  ET, under two dashboard alerts he pasted (the missed-cycles notice and the "Automatic failure
+  check not run" notice): "see shadow i see this error on dahborad plan to what is issue" 10:42:47
+  ET: "i foiund some gaps fix all those and add to plan" 20 Nov 2026, 10:23:57 ET: "complete all
+  today and once done safe merge" (a bare go, as the chain entry above reads it).
+
+  **Readings, said plainly.** The first words ask for a plan about the cause of the alerts. At
+  10:15:45 ET the bot proposed fixes A to E and H. B was a log that names the step that made a cycle
+  late, and C was a budget that stops the record-only steps from delaying the next cycle. The bot
+  read "fix all those" (10:42:47 ET) as yes to A to E, G and H and to item 9b's warm split. That is
+  a reading: he named neither N2 nor N3. At 11:07:04 ET the bot corrected itself: in 3 of the 5 gaps
+  of 18 Nov the time had gone into the history write and the Postgres mirror (44 to 60 s, against 5
+  to 12 s in the next normal cycle), and the SPY and QQQ watcher took only 1 to 9 s there. So N2
+  comes first, to name the slow step, and N3 alone would not have prevented those three gaps.
+
+  **N2: a line when a cycle starts late (`src/tbot/app.py`).** `_CycleTimer` and `_TimedStep` time
+  every stage of `run_once`, in wall seconds and in thread CPU seconds, with nested sub-steps
+  (`history.snapshot`, `history.option_book`, `history.market_detail`, `history.shadow_record`,
+  `history.signal_readings`, `history.premarket_volume`, `history.news`). A cycle that ran over its
+  `cycle_seconds` by more than `LATE_LINE_TOLERANCE_S` (1 s), or skipped a step for lack of time,
+  writes ONE WARNING that starts `cycle_late:`. It gives the cycle's start in ET, the total against
+  `cycle_seconds`, the tick, the six slowest steps after the tick with their slowest sub-steps, the
+  steps before the tick, the steps skipped (with "N in a row"), BOTH clocks (wall and monotonic),
+  the watchdog's stall count and idle seconds, and the one-minute load on N cores. A normal cycle
+  writes nothing. `Application.last_cycle_steps` keeps the steps. The plan asked to check that the
+  300 s watchdog thread starts: `_run_loop` and `_serve` each start `_watch(app)` exactly once, and
+  a test says so. The line's format is `_CycleTimer.describe`. Not built: the `faulthandler` stall
+  tracer (N2b, optional).
+
+  **N3a: a time budget for the steps after the tick.** `_tail_room_s` is `cycle_seconds` less the
+  time used less `TAIL_RESERVE_S` (3 s). `_tail_may_run` guards two classes. Class B steps use the
+  network: the MACD/RSI watcher and the Postgres mirror need `TAIL_NETWORK_MIN_ROOM_S` (10 s). Class
+  O steps are local and optional: the Strategy Lab, the parameter candidates, the VRP step, the
+  three nightly gates and the shadow resolution need `TAIL_LOCAL_MIN_ROOM_S` (4 s). **What is never
+  skipped (class A):** the manual-close resolve, the post-exit trace, the history record, the
+  pre-market record, the MACD/RSI record, observability, the refusal rows, both shadow recorders,
+  `_learn` and `publish`. No reconcile, held read, kill switch, drawdown reading, ledger write or
+  history write is behind the budget. A step that was skipped `TAIL_MAX_CONSECUTIVE_SKIPS` (5)
+  cycles in a row is forced. **Forced means one bounded attempt, not catch-up:** the mirror's forced
+  run gets `max(MIN_FORCED_STAGE_S, room - 2)` (3 s at the least), about one fortieth of the old
+  throughput under a standing starvation, so the backlog grows and `mirror_status.behind_rows` shows
+  it (local disk is primary). The watcher's forced run with under 2 s of room sends no request
+  (N3b's `room_s` rule) and does local work only. The mirror and the shadow resolution now run LAST,
+  after `publish`. The mirror clamps `PostgresMirror.stage_budget_s` for the call and restores it in
+  a `finally`; the worst case stays "the budget plus one statement", so this is not a hard bound.
+  The budget is off when the clock or the configuration cannot be read, when `cycle_seconds` is not
+  positive, and when it is under `TAIL_MIN_CYCLE_S` (15 s): a shorter cadence has no tail to budget.
+  The post-mortem step keeps its own older check. **The join hunk** (the integrator's):
+  `_run_macd_rsi_watcher(self, at, *, room_s=None)` calls `watcher.run_cycle(at)` when `room_s` is
+  `None` or infinite, and `watcher.run_cycle(at, room_s=room_s)` otherwise; `run_once` passes
+  `self._tail_room_s(tail_started)`.
+
+  **A consequence, said plainly.** The shadow resolution moved after `publish`. The in-cycle
+  learners (`_run_parameter_candidates`, `_learn`, the three nightly gates and `earn_back`) now read
+  a resolution about one cycle (about a minute) older. A once-a-day nightly pass loses the
+  predictions that come due in the very cycle it runs in, and reads them the next day. A failing
+  `_record_history` no longer skips the mirror for that cycle.
+
+  **Not locked to paper in code, said plainly.** Every constant above is a module-level constant in
+  `app.py`: no settings row, no `TBOT_*` variable and no prod pin. The budget has no switch. A prod
+  profile inherits it and the line. Neither step places an order or reads one.
+
+  **Rollback.** No settings row, so the rollback is the branch: a fast-forward of the live branch to
+  a prepared rollback branch, then a restart, as in the entries above. N2 and N3a are one commit on
+  the group's branch (`ffc08df8`) and revert on their own. Nothing to clear at deployment.
+
+  **Not claimed.** That N2 and N3a remove every late cycle. They bound the known paths. N3a does not
+  bound the local database steps inside `_record_history`: the 44 to 70 s stall of 18 Nov sat before
+  the mirror line, and the log could not split it. N2 names the step on the next late cycle. N2's
+  duration line does not see a gap pass (the Sell entry in section 4): a cycle that starts late
+  because a Sell pass ran past its deadline writes a `cycle_late:` line only because that pass is
+  named in it. Nothing here has run against the live bot.
+
+  Files: `src/tbot/app.py`, `tests/test_cycle_tail_budget.py`,
+  `tests/test_cycle_step_timing_line.py`, `tests/test_join_n3a_room_s.py` (the join hunk's test),
+  `tests/test_macd_rsi_watch_wiring.py` (its stubs take `room_s`), and
+  `tests/test_evening_20_nov_claude_md_entries.py` (this entry's wording). Tests named after the
+  mistake: `test_a_late_cycle_did_not_say_which_step_was_slow`,
+  `test_record_only_steps_pushed_the_next_cycle_late`, `test_a_resumable_step_was_starved_for_ever`,
+  `test_a_skipped_mirror_lost_rows`, `test_the_mirror_got_more_time_than_the_cycle_had_left`,
+  `test_the_watchdog_thread_was_never_started`,
+  `test_a_hung_watcher_request_held_the_loop_for_minutes` (N3b, above).
 
 ## 3. The model boundary
 
@@ -1208,6 +1630,13 @@ request conflicts with one, say so before building.
   `_report_held_read`), `src/tbot/config.py`, `src/tbot/storage/config_table.py`. Tests:
   `tests/test_held_read_engine.py`, `tests/test_held_read_reader.py`, `tests/test_held_read_quotes.py`,
   `tests/test_held_read_config.py`.
+
+  *Amended 20 Nov 2026 (N16 slice 1, the entry "The Sell button sells within seconds" below in this
+  section).* The line above, that every other strategy's lot is untouched, no longer holds for one
+  case. With `manual_close_fast_lane` on, a lot of ANY strategy that has a pending Sell request is
+  read the same way: once, in `act` mode only, by a cycle's exit stage and by the exit-only pass.
+  Nothing else here changes: the held reader, the 30 s bound, the 2 s stamp bound, the request
+  window and the 900 s breaker are the same.
 - **`long_term` sells every lot the day it is bought (LONG-TERM-SAME-DAY, 18 Nov 2026), paper
   account only.** For paper `long_term` this supersedes the 27 Oct 2026 hold of "from 2 weeks to 1
   month, or more" (the LONG-TERM entry above; it stays as the record of what was built then and
@@ -1474,6 +1903,213 @@ request conflicts with one, say so before building.
   `test_long_term_friction_used_up_the_shadow_strategies_r7_budget`,
   `test_a_restart_forgot_the_long_term_friction_already_booked`,
   `test_the_api_hid_that_the_halts_are_off`, `test_a_rollback_row_did_not_bring_the_stops_back`.
+- **The Sell button sells within seconds: the fast lane (N16 slice 1, 20 Nov 2026), paper account
+  only.**
+
+  **The operator's words (Eastern time, copied from the session transcript).** 19 Nov 2026, 12:01:30
+  ET: "and I observed that cell is taking around 1 minute to sell. That will change a lot of
+  priority. It has to be instant. How can we do that? Can you add that to the plan as well? What all
+  you think, just add the plan. So that once the market closes, then we can start working on it."
+  10:23:12 ET: "i dont see sell button in ui" 20 Nov 2026, 10:23:57 ET, his answer to the bot's
+  01:15 ET question of what his "startr" (01:12:23 ET) should do: "complete all today and once done
+  safe merge". 10:40:24 ET: "do safe merge oif possiblwe" 11:54:39 ET: "complete all and do safe
+  merges" The 20 Nov words are recorded under "In-session authorisations" in `docs/BUILD-STATUS.md`.
+  This was built in market hours under them, at the lowest priority, with every gate of the plan.
+  The merge and the one restart wait for after 16:05 ET, with the book flat.
+
+  **Readings, said plainly.** "cell" is read as "Sell" (speech to text), and "Sell" as the Sell
+  button of the Paper tab (section 7). "It has to be instant" is not a number. The plan's first
+  target was under 5 s. The brief's estimate is 5 to 7 s when a click lands while the loop waits, 1
+  to 4 s after a cycle, and longer inside a long step. Plan decision Q13 takes the default: measure
+  in the first live session against a median of at most 6 s and a maximum of at most 12 s, from the
+  stamps of each click. He set no number. "That will change a lot of priority" is read as: N16 goes
+  first in the order of reviews and verifiers. "So that once the market closes, then we can start
+  working on it" asked for the work after the close; his 10:23:57 ET words, read as a bare go,
+  allowed the build in the session. His 10:23:12 ET words are read as asking for a second Sell
+  button in the "Current trades" table. That button, a confirm step, a click after the close and a
+  pause on re-buying after a manual sale are the four open questions of Q13. A bare go does not
+  decide them, and none is built.
+
+  **Why.** On 19 Nov three real Sell clicks waited 25, 34 and 47 s for the next cycle, then 12 to 17
+  s inside it. Of 30 held-contract reads, 5 were sent and 25 were skipped by a pause. The 12:02 ET
+  sale was priced off a Webull quote 119 s old (the plan's N16 row,
+  `docs/PLAN-2026-11-19-EVENING-BUILD.md`, and the brief it names).
+
+  **The engine (`src/tbot/engine.py`).** `Engine.run_requested_exits(now, occ_symbols)` is an
+  exit-only pass. It is not a cycle: no chain read, no news, no entry, no ladder walk for lots
+  nobody asked about. It reconciles with the venue, reads the requested contract ONCE (the
+  HELD-WATCH-ACT reader, forced, counted in the scan's own request window), and sells through the
+  SAME `_run_exits` loop and the SAME `broker.submit` as every other exit, with the same limit and
+  concession. `OPERATOR_MANUAL` is still not a must-fill reason, and `risk/exits.py` is untouched.
+  It returns one `ExitResult` per symbol and never raises. **No fresh read, no order from the
+  pass:** the next cycle sells as before. The pass sells a lot only if the loop names it AND
+  `engine.manual_close_requested` holds it (two locks), the lot is long and this broker is its
+  venue. It is refused, with a sentence the page can show and with nothing read or sent, unless ALL
+  of these hold: the switch is exactly `True`; `manual_close_enabled` is exactly `True`; the profile
+  is exactly `paper` (a missing or mistyped profile is off); a held reader is wired and
+  `held_read_mode` is exactly `act`; the run is not a dry run; the engine has reconciled since the
+  last restart or host sleep; `now` is inside the exchange's regular session; the capability ladder
+  may close; the venue is not halted. Right after a restart the first pass is refused for want of a
+  reconcile, and the first cycle sells. The pass has its own stopwatch and restores the cycle's. It
+  does not count a cycle and does not set `_wake`.
+
+  **The read is judged at the moment of each sale.** A read may be at most 30 s old (the exits'
+  `trail_max_quote_age_s`) at the instant of the lot's decision, measured from the read's own venue
+  stamp, never from receipt and never from the head of the loop (`Engine._lane_stale_why`). A read
+  with no stamp, a stamp ahead of the clock, or a quote that is not two-sided is no sale
+  (`_read_is_two_sided`: a finite bid above zero and an ask at or above it). Unknown is not fresh. A
+  refusal at that point puts the lot's alarm counters back exactly. **The first build was wrong
+  here.** It measured the age at the head of the exit loop, with a ledger write between that test
+  and the decision, and the verifier's question showed that a read 25 s old at the head could be
+  sold on at 33 s (`test_a_read_aged_between_the_loop_head_and_the_decision_was_sold_on`). The check
+  now sits at the decision. `_read_is_two_sided` also applies to `long_term`'s in-cycle reads, a
+  tightening: the reader already refused such a quote, so nothing changes live.
+
+  **A cycle, with the switch on.** At the top of the exit stage a hook, `manual_close_refresh`,
+  re-reads the request table. A lot of ANY strategy with a pending Sell request is then read like a
+  `long_term` lot (one request, `act` mode only) and sold off that read. This amends
+  HELD-WATCH-ACT's "every other strategy's lot ... is untouched" (see the dated pointer at the end
+  of that entry). A cycle that still sells a requested lot off a book quote older than 30 s, because
+  its forced read also failed, adds the finding `MANUAL SALE: ... priced off a quote Ns old`. That
+  finding is written whether or not the switch is on, and it only reports.
+
+  **The loop (`src/tbot/app.py`).** `Application._gap_wait` replaces the three idle waits. With the
+  lane off it is exactly `self._wake.wait(timeout)`. With the lane on it waits in slices of
+  `LANE_POLL_S` (1 s) and reads the request table after each, against the ORIGINAL deadline. The
+  lane is on only when the switch, `manual_close_enabled` and the profile are exactly as the engine
+  requires, the process is not a reporting one, a ledger and an engine with the pass and a held
+  reader exist, and `held_read_mode` is `act`. It polls only while a long lot is held, the exchange
+  is in session and the run has no end. `Application._run_sell_lane` wraps the pass: it picks up the
+  request rows, takes the book, runs the pass, takes the book again, resolves a request as `applied`
+  with the real fill price ONLY for a lot that left the book (the book decides, not the pass's
+  `outcome`), seeds the post-exit trace, picks up again and publishes the page's state. **The Sell
+  never sets `_wake`:** a wake would run cycles back to back. A checkpoint after each tick (it
+  leaves out the lots the cycle's own exit stage saw) and a check after each cycle also run a pass.
+  Limits: at least `LANE_MIN_GAP_S` (5 s) between passes; at most `LANE_MAX_READ_ATTEMPTS` (2)
+  passes for one request in one cycle; a pass starts only with `LANE_MIN_ROOM_S` (8 s) left before
+  the next cycle is due, and otherwise the cycle sells the request at its start and one line per
+  request and cycle says so; the poll takes the shared `write_lock()` with a bound of
+  `LANE_LOCK_WAIT_S` (0.2 s) and skips that poll when it cannot (a page read that held the lock had
+  stretched a 0.6 s gap to 1.5 s, `test_a_page_read_holding_the_write_lock_stretched_the_idle_gap`).
+  The resolve after a pass waits for the lock with no bound, on purpose: a skipped resolve is lost,
+  and the request of a sold lot would stay pending. The poll is a scan of the small
+  `manual_close_request` table, one row per click and never pruned until slice 2. It is not "an
+  indexed read": the query plan says SCAN. Its cost is not measured on the live host.
+
+  **A pass in the gap is not a cycle.** It can make the next cycle start late by its own length:
+  typically 5 to 7 s (the brief's estimate), at the worst about 16 s, and the room rule bounds the
+  overrun at about 8 s. A stop request during a pass waits for it (the join timeout is 15 s). A
+  cycle that starts late because a gap pass ran past its deadline writes a `cycle_late:` line that
+  names the pass (the loop entry in section 2). The lane writes one timing line per lot: `manual
+  close lane: <occ> click HH:MM:SS.mmm, seen +x.xs, reconcile ..., read ..., order ..., outcome
+  closed|sent|failed: ..., trigger poll|checkpoint|after-cycle`. A test pins its format with a
+  regular expression. The integrator adds the same expression to the validation board's checker.
+
+  **The page (display only).** `/api/positions` rows gain `manual_close_state` (`requested`, `sent`,
+  `failed` or null), `manual_close_at` and `manual_close_detail`. `/api/account` gains
+  `manual_close_recent`, the last 5 requests of the last 24 h. Its `applied_at` is the clock of the
+  cycle that noticed the lot gone and can be before the click; the sale's own time is `filled_at`,
+  read from the linked fill, and `seconds_to_fill` is null when it is unknown, never 0.0. The Sell
+  route's reply gains `fast_lane`: true, false, or null until the application has published it. The
+  chip says `Sending now (fast lane)`, never "Selling now", and "within seconds". **No new route,
+  control or POST:** `WRITE_ROUTES_EXCEPTED` is unchanged and the page-lock tests needed no pin
+  change. The dashboard stays read-only in the sense of section 7: the route queues a request and
+  calls no broker.
+
+  **Not a second path to trading that bypasses the risk engine.** The pass uses the same
+  `_run_exits` loop and the same `broker.submit` as every other exit. An AST test
+  (`test_the_fast_lane_built_a_second_order_path`) fails the build if the pass gets an order site of
+  its own, and another fails it if the loop's lane methods name `submit`, `OrderIntent` or the
+  broker. The verifier counted `broker.submit(` three times and `OrderIntent(` once in `engine.py`,
+  before and after. Every order the pass can send has reason `operator_manual` and SELL legs only.
+  It is refused off the paper profile.
+
+  **Paper only, and enforced.** `manual_close_fast_lane` is `True` on paper.
+  `MANUAL_CLOSE_FAST_LANE_PINNED` holds it `False` on a prod profile, or with any real-money venue's
+  credentials, at every door: the environment, the settings table and `enforce_profile` called
+  again. It is judged with `is not`, so a `1`, a string or `None` is replaced by the real boolean.
+  The engine and the loop each check the exact values again: three locks. The `LANE_*` constants are
+  module-level constants (not locked to paper in code, said plainly: no row, no `TBOT_*` variable),
+  but they act only while the switch is on, and the switch is pinned off on prod. The switch also
+  needs `manual_close_enabled` true and `held_read_mode` `act`.
+
+  **Boot lines.** `manual_close fast lane ON. A Sell click is seen within about one second ...` or
+  `manual_close fast lane OFF (<why>). A Sell click waits for the next cycle ...`, with the value
+  and the source of each switch and the rollback. The held-read boot line keeps `No other strategy's
+  lot is read` and gains the clause `, except a lot with a pending Sell request while
+  manual_close_fast_lane is on (N16)`.
+
+  **Rollback needs no deploy and is one row to SET, not clear:** `manual_close_fast_lane` false (or
+  `TBOT_MANUAL_CLOSE_FAST_LANE=false`), then a restart. A Sell then waits for the next cycle, as it
+  did. `MANUAL_CLOSE_FAST_LANE_ROLLBACK` keeps a `False` row through a bare `config_sync --apply`
+  (`standing_rollback_rows`, judged with `is`): the built-in default IS `True`, so deleting the row
+  would re-seed it. **What the row does not undo:** with the switch off a cycle is identical to the
+  code before N16 in orders, decisions, exits and engine log lines (the verifier compared 13
+  scenarios field by field), with ONE exception, the `MANUAL SALE` finding. The tightened
+  `_read_is_two_sided`, the cycles' memory of the attempts and the loop changes of N2 and N3a have
+  no switch. The full removal of N16 is the branch: a fast-forward to the prepared rollback branch
+  (named in the go-live record, `docs/BUILD-STATUS.md`), then a restart. **Deployment:** the key is
+  new, so nothing is cleared by name. Merge after the close, then restart while flat.
+  `held_read_mode` must be `act` (the paper default).
+
+  **Known limits, said so the reviewer need not look for them.** The E-numbers are the findings of
+  the exit group's review; its report is not in the repository. (1) **The one stale-priced Sell path
+  that remains** (finding E7, and the verifier's first note). A CYCLE that sells a requested lot
+  after its forced read also failed (the breaker open, the window full, a 429, the venue silent)
+  still sells off a book quote of any age, at a limit of the bid less 3 ticks. The plan accepted it
+  ("the cycle sells as today"). The 12:02 ET sale of 19 Nov is that case, now reached only when the
+  read fails. It is a decision for him, not a defect, and he has not acknowledged it. (2) The
+  decision-time 30 s check protects each lot's FIRST offer. The retry inside a pass re-prices off
+  `exit_requote` or the held-read quote with no age check; its limit is strictly below the declined
+  offer (E6). (3) A pass whose own reconcile raised still reads and sells, as `tick` does after the
+  first reconcile (E8). (4) A pass counts as a cycle for the alarms `_unfilled_exit_cycles` and
+  `_unsent_exit_cycles`. One click (two passes and the cycle's own attempt) can raise `EXIT NOT
+  FILLING` within about a minute, and the 5% deepening per declined offer walks faster (E10). (5)
+  `submit failed: ... an earlier order may still be live` and `submitted and NOT booked` are
+  `outcome="failed"` although an order may exist at the venue. The words carry it, the next pass is
+  refused by `_exit_outcome_unknown`, and the loop resolves by the book (E12). **The page's extra
+  sentence "An order may exist at the venue" keys on the words "outcome unknown", which the
+  adapter's message ("may still be live at the venue and its state cannot be read") does not
+  contain. The two texts were read, not run together. The page shows the engine's words as served;
+  its own warning sentence may never appear.** (6) A stale `pending` row for a lot that is gone,
+  plus a re-buy of the same contract, sells the new lot, now in about 1 s instead of at the next
+  cycle (E13): slice 2. (7) Each pass calls `broker.reconcile()` (an open-orders read and an
+  order-history read) and, on a decline, the retry's order-detail budget. Nothing has run against
+  the vendor (E15). (8) A 429 on the pass's read opens the shared breaker for 900 s, which blinds
+  the read and puts the lot back to the cycle. (9) After a click the page cannot date a stalled
+  `sent` or `failed` line: it shows the request's time, not the attempt's.
+
+  **Not built.** Slice 2 (`mark_expired`, the cleanup of stale requests, the reconcile-skip rule R)
+  and the lane thread, which is the only hard bound on the time a pass can take. N15, a give-back
+  rung for `long_term`, is not built: a bare go does not take Q12. **Not claimed:** that the Sell is
+  "instant", or that the median is 6 s; the 5 to 7 s is the design's estimate and no click has run
+  against the vendor. That a sale fills: the offer is a limit order, and a sell that does not fill
+  before 16:00 ET leaves the lot open. Any edge. That the join is verified: the independent
+  verifier's report for the exit group alone reads VERIFIED WITH NOTES at `b2595f89`, and the join
+  verifier of the plan (B16v) has not run as this is written.
+
+  Files: `src/tbot/config.py`, `src/tbot/engine.py`, `src/tbot/ops/manual_close.py`,
+  `src/tbot/storage/manual_close.py` (strings only), `src/tbot/app.py`, `src/tbot/web/api.py`,
+  `src/tbot/web/static/index.html`, `tests/test_manual_close_fast_lane_config.py`,
+  `tests/test_manual_close_fast_lane_engine.py`, `tests/test_held_read_engine.py`,
+  `tests/test_manual_close_cli.py`, `tests/test_sell_lane_loop.py`,
+  `tests/test_the_boot_never_reported_the_manual_close_fast_lane.py`,
+  `tests/test_manual_close_api_endpoints.py`,
+  `tests/test_the_page_said_sending_now_with_the_fast_lane_off.py`, and
+  `tests/test_evening_20_nov_claude_md_entries.py` (this entry's wording). Tests named after the
+  mistake: `test_a_sell_click_waited_for_the_next_cycle`,
+  `test_a_requested_sale_waited_for_the_chain_read`,
+  `test_a_manual_sale_was_priced_off_a_two_minute_old_quote`,
+  `test_the_lane_sold_off_a_stale_or_unstamped_read`,
+  `test_the_lane_sold_off_a_book_quote_when_the_forced_read_gave_nothing`,
+  `test_two_orders_went_out_for_one_lot_after_a_wake`,
+  `test_a_click_after_the_pickup_was_missed_by_this_cycles_exit_stage`,
+  `test_the_lane_ran_with_the_read_in_shadow_or_off_mode`,
+  `test_the_prod_profile_ran_the_fast_lane`,
+  `test_a_click_in_the_last_seconds_delayed_every_other_lots_exit_check`,
+  `test_the_sell_reply_did_not_say_whether_the_fast_lane_was_on`,
+  `test_a_sale_the_cycle_stamped_before_the_click_read_as_zero_seconds`,
+  `test_the_page_said_sending_now_with_the_fast_lane_off`.
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders
   through on a budget with room for fewer.
@@ -2527,6 +3163,15 @@ request conflicts with one, say so before building.
   setting that the engine then reads at its own restart or its own next cycle; it places no
   order. Sell queues a request that the exit path executes. Neither route calls a broker. The
   lock tests fail the build if a fifth write route or a different control appears.
+
+  *Amended 20 Nov 2026 (N16 slice 1; the entry "The Sell button sells within seconds" in section
+  4).* The Sell paragraph above says the bot picks the request up on its next cycle. That is the 14
+  Nov build. On the paper profile, with `manual_close_fast_lane` on, the loop now sees a pending
+  request within about a second while a lot is held and the exchange is in session, and an exit-only
+  pass sells it off one fresh read. The route is the same: it queues a request and calls no broker.
+  No route and no control was added, and the page's text for the click and for the state of a
+  request is display only. A prod profile keeps the switch off (`MANUAL_CLOSE_FAST_LANE_PINNED`),
+  and the Sell is refused there as before. The history above stays as written.
 
 ## 8. Honesty
 
