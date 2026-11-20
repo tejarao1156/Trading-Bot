@@ -738,3 +738,50 @@ def test_a_due_same_day_sale_with_no_fresh_read_sold_or_stayed_silent():
     assert not sold(broker) and pf.positions[OCC].is_open
     reason, detail = eng.last_exit_look[OCC]
     assert reason == "hold" and "same-day sale due" in detail and "no fresh printed bid" in detail
+
+
+# ============================== a Sell lot of any strategy is read in the cycle (N16, 20 Nov 2026)
+def test_a_manual_lot_of_another_strategy_was_not_read_in_the_cycle():
+    """19 Nov 12:02: a Sell on a shared-ladder lot was struck from a 119 s old history quote, because
+    only a ``long_term`` lot got the in-cycle read. With ``manual_close_fast_lane`` on, a lot with a
+    PENDING Sell request is read too, whatever strategy opened it; a lot without one is not (the
+    test at ``test_the_read_was_sent_for_a_lot_another_strategy_opened`` stays true for it); and the
+    switch off, the ``shadow`` mode, a prod profile and no request each leave it unread."""
+    reads = Reads(result_of(held_read(bid=7.00, ask=7.20)))
+    eng, _pf, _broker, _ = build(reads=reads, long_term=False)
+    eng.manual_close_requested = frozenset({OCC})
+    assert eng._held_read_picks(OPEN, {}, {}, {}, {}, set()) != {} and reads.calls == [[OCC]]
+
+    for name, kw, requested in (
+            ("no request", {}, frozenset()),
+            ("the switch off", {"manual_close_fast_lane": False}, frozenset({OCC})),
+            ("shadow mode", {"mode": "shadow"}, frozenset({OCC})),
+            ("a prod profile", {"profile": "prod"}, frozenset({OCC})),
+            ("manual close off", {"manual_close_enabled": False}, frozenset({OCC})),
+            ("another symbol", {}, frozenset({OCC2}))):
+        reads = Reads(result_of(held_read(bid=7.00, ask=7.20)))
+        eng, _pf, _broker, _ = build(reads=reads, long_term=False, **kw)
+        eng.manual_close_requested = requested
+        assert eng._held_read_picks(OPEN, {}, {}, {}, {}, set()) == {} and reads.calls == [], name
+
+
+def test_a_cycle_sold_a_sell_lot_off_the_old_book_when_the_read_was_allowed():
+    """The whole cycle: a pending Sell on a shared-ladder lot whose only quote is 4,929 s old is
+    sold off the in-cycle read (bid 7.00, labelled as a held read), once. With the switch off the same
+    cycle sells off the OLD quote and reads nothing: the rollback is exactly the old behaviour."""
+    reads = Reads(result_of(held_read(bid=7.00, ask=7.20)))
+    eng, _pf, broker, _ = build(reads=reads, long_term=False)
+    eng.manual_close_requested = frozenset({OCC})
+    eng.tick(OPEN)
+    assert reads.calls == [[OCC]] and len(broker.submitted) == 1
+    intent, _key = broker.submitted[0]
+    assert intent.meta["reason"] == "operator_manual"
+    assert intent.meta["printed_bid"] == 7.00 and intent.meta["book"].startswith("webull held read")
+
+    reads = Reads(result_of(held_read(bid=7.00, ask=7.20)))
+    eng, _pf, broker, _ = build(reads=reads, long_term=False, manual_close_fast_lane=False)
+    eng.manual_close_requested = frozenset({OCC})
+    eng.tick(OPEN)
+    assert reads.calls == [] and len(broker.submitted) == 1
+    intent, _key = broker.submitted[0]
+    assert intent.meta["printed_bid"] == 8.00, "the switch off did not price off the old book"

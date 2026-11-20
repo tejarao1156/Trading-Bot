@@ -26,6 +26,7 @@ import contextlib
 import datetime as dt
 import logging
 import math
+import re
 import sqlite3
 import statistics
 import time
@@ -45,7 +46,7 @@ from tbot.broker.base import (
     protective_client_order_id,
 )
 from tbot.compute.timeto import expiry_moment, market_date
-from tbot.config import HELD_READ_MODES, PROD, paper_loss_halts_off, paper_r7_off
+from tbot.config import HELD_READ_MODES, PAPER, PROD, paper_loss_halts_off, paper_r7_off
 from tbot.data.chain import ChainSnapshot
 from tbot.data.events import (
     TSLA_SCHEDULE,
@@ -163,7 +164,9 @@ __all__ = [
     "CycleResult",
     "Engine",
     "ExitRequote",
+    "ExitResult",
     "HostSleptError",
+    "ManualAttempt",
 ]
 
 
@@ -196,6 +199,154 @@ class HostSleptError(BrokerError):
     :meth:`Engine._offer_budget`, on :meth:`Engine._clear_to_send`'s word,
     immediately before one.
     """
+
+
+# ------------------------------------------------------- the Sell button acts at once (N16)
+_WORDS_MAX = 200
+"""The most characters any sentence a Sell attempt carries to the page may have."""
+
+_BRACKET = re.compile(r" \[(.*)\] @\S*(?: \(book .*\))?\s*$", re.S)
+"""The outcome text inside the brackets of a line :meth:`Engine._log_exit` wrote."""
+
+_RETRY_PREFIX = re.compile(
+    r"^RETRY \d+ of \d+ at \$[0-9.]+ against .*? \(tick term \d+, the offer declined was "
+    r"\$[0-9.]+\): (?P<rest>.*)$", re.S)
+"""What :meth:`Engine._retry_exit_in_cycle` puts before the outcome of a retried offer."""
+
+
+def _cap_words(text: str) -> str:
+    """At most :data:`_WORDS_MAX` characters, with the cut shown."""
+    return text if len(text) <= _WORDS_MAX else text[:_WORDS_MAX - 3] + "..."
+
+
+def _bracket_text(line: str) -> str:
+    """The outcome text of one exit line (``"{occ} {what} [{outcome}] @{venue}"``), else the line."""
+    found = _BRACKET.search(line)
+    return found.group(1) if found else line
+
+
+def _outcome_kind(text: str) -> str:
+    """``closed``, ``sent`` or ``failed`` for one outcome text, from the engine's own words.
+
+    Only the exact words ``closed`` (the order sold what it asked), ``PARTIAL...`` and ``did not
+    fill; cancelled`` (an order went out and part or none of it sold) say an order went to the
+    venue. Everything else -- ``REFUSED``, ``NOT SENT``, ``no quote``, ``submit failed``, ``dry
+    run``, ``no fresh read``, and any text nobody has seen before -- is ``failed``: unknown text is
+    never read as a sale.
+    """
+    retried = _RETRY_PREFIX.match(text)
+    if retried is not None:
+        text = retried.group("rest")
+    if text == "closed":
+        return "closed"
+    if text.startswith("PARTIAL") or text == "did not fill; cancelled":
+        return "sent"
+    return "failed"
+
+
+def _judge_exit_lines(lines: list[str], *, still_open: bool | None) -> tuple[str, str]:
+    """``(outcome, text)`` of what one lot's exit lines say, with the book's word on ``closed``.
+
+    ``still_open`` is the BOOK's answer (``None`` when the caller has no book to ask): a lot that has
+    left the book is ``closed`` whatever a line says (a stop or the venue may have sold it), and a
+    line that says ``closed`` over a lot still in the book is only ``sent``: an order went out and
+    the book did not take the sale. An order that went out counts even when a later line says the
+    retry did not go.
+    """
+    parsed = [(_outcome_kind(text), text) for text in (_bracket_text(line) for line in lines)]
+    offered = [(kind, text) for kind, text in parsed if kind != "failed"]
+    if still_open is False:
+        return "closed", (offered[-1][1] if offered else "left the book")
+    if offered:
+        kind, text = offered[-1]
+        return ("sent" if kind == "closed" and still_open else kind), text
+    return "failed", (parsed[-1][1] if parsed else "no exit line was written for it")
+
+
+def _attempt_words(outcome: str, text: str, limit: float | None) -> str:
+    """The sentence the page shows for one attempt: at most :data:`_WORDS_MAX` characters."""
+    offer = f" at ${limit:.2f}" if limit is not None else ""
+    if outcome == "closed":
+        return _cap_words(f"sold; the offer was ${limit:.2f}" if limit is not None else "sold")
+    if outcome == "sent":
+        if text.startswith("PARTIAL"):
+            head = text.split(";", 1)[0].removeprefix("PARTIAL: ")
+            return _cap_words(f"{head}; the rest is still open (offered{offer})")
+        if _outcome_kind(text) == "sent":
+            return _cap_words(f"offered{offer}; not filled (cancelled)")
+        return _cap_words(f"an order went out{offer} and the lot is still open")
+    return _cap_words(text)
+
+
+@dataclass(frozen=True, slots=True)
+class ManualAttempt:
+    """One attempt to sell a lot the operator asked to sell, from the exit-only pass or a cycle.
+
+    N16 (20 Nov 2026). Kept in :attr:`Engine.manual_close_attempts` keyed by the OCC symbol, one
+    entry per open lot, replaced by each attempt and dropped when the lot leaves the book. The app
+    copies it to the dashboard state; the page shows ``words``. ``phase`` is ``sent`` (an order went
+    to the venue and the lot is still open) or ``failed`` (nothing went, or the venue refused);
+    a lot that closed has no attempt. ``at`` is aware, from the host's wall clock; ``limit`` is the
+    last offer's limit or ``None``; ``words`` is at most 200 characters; ``lane`` says whether the
+    pass (not a cycle) made it.
+    """
+
+    request_symbol: str
+    phase: str
+    at: dt.datetime
+    lane: bool
+    limit: float | None
+    words: str
+
+
+@dataclass(frozen=True, slots=True)
+class ExitResult:
+    """What :meth:`Engine.run_requested_exits` did for one requested lot (N16, 20 Nov 2026).
+
+    ``outcome`` is ``closed`` (the lot is out of the book), ``sent`` (an order went out and the lot
+    is still open) or ``failed`` (no order went, or the venue refused). ``words`` is at most 200
+    characters. The instants are aware, from the host's wall clock, and ``None`` when that step did
+    not happen: ``reconcile_at`` is when the reconcile returned (or failed), ``read_at`` when the
+    read returned, ``order_at`` the moment just before the last offer was handed to the broker.
+    ``read_requests`` is the number of option-snapshot requests the read really sent (0 when it was
+    skipped); ``read_note`` is ``ok``, ``skipped: <why>`` or why this lot had no usable answer.
+    """
+
+    occ_symbol: str
+    outcome: str
+    words: str
+    limit: float | None = None
+    reconcile_ran: bool = False
+    reconcile_at: dt.datetime | None = None
+    read_requests: int = 0
+    read_note: str = ""
+    read_at: dt.datetime | None = None
+    order_at: dt.datetime | None = None
+
+    @classmethod
+    def from_line(cls, line: str, *, still_open: bool | None = None, **fields: Any) -> ExitResult:
+        """The result an exit line (:meth:`Engine._log_exit`'s text) says, as one pure function.
+
+        ``still_open`` is the book's word on whether the lot is still held (see
+        :func:`_judge_exit_lines`); the other fields are the pass's own timings.
+        """
+        outcome, text = _judge_exit_lines([line], still_open=still_open)
+        occ = line.split(" ", 1)[0]
+        return cls(occ_symbol=occ, outcome=outcome, words=_attempt_words(outcome, text, None),
+                   **fields)
+
+
+@dataclass(frozen=True, slots=True)
+class _ReadTrace:
+    """What the last in-cycle held read did, kept so the exit-only pass can report it (N16)."""
+
+    requests: int
+    skipped: str | None
+    at: dt.datetime | None
+    why: dict[str, str]
+    """Per lot that was asked: why no usable answer came back (empty for a lot that did)."""
+    ok: frozenset[str]
+    """The lots whose answer was usable."""
 
 
 PROTECTIVE_ORDERS_KEY = "protective_orders_enabled"
@@ -1512,6 +1663,30 @@ class Engine:
     caller is reachable until `Application` is wired" property every other operator override in
     this file already carries at its default.
     """
+    manual_close_attempts: dict[str, ManualAttempt] = field(default_factory=dict, repr=False)
+    """What the last attempt to sell each requested lot did (N16, 20 Nov 2026), by OCC symbol.
+
+    *Writer:* this engine, after every attempt to sell a lot named in :attr:`manual_close_requested`,
+    whether made by :meth:`run_requested_exits` (``lane`` true) or by a cycle's exit stage; one entry
+    per open lot, replaced by each attempt, dropped when the lot leaves the book (a lot that closed
+    has none). *Reader:* ``Application`` copies it to the dashboard state after each pass and each
+    cycle, and ``/api/positions`` shows ``manual_close_state``, ``manual_close_detail`` from it.
+    *Across a restart:* gone, and nothing needs it: the request row is still ``pending`` on disk and
+    the first pass after a restart is refused (``reconciled`` is false) so the first cycle sells it.
+    *Which venue:* only a lot this broker is the venue for is ever attempted.
+    """
+    manual_close_refresh: Callable[[], None] | None = field(default=None, repr=False)
+    """Re-reads the pending Sell requests into :attr:`manual_close_requested`, or ``None`` (N16).
+
+    Set by ``Application`` and called at the top of a CYCLE's exit stage (never in the pass, which
+    its caller has refreshed), only while the fast lane is on, inside a ``try``: a click that landed
+    after the cycle's pre-tick pickup is sold by this cycle's exit stage and not by the next one.
+    """
+    _last_read_trace: _ReadTrace | None = field(default=None, repr=False)
+    """What the last :meth:`_held_read_picks` did, for the pass's report; ``None`` before one ran."""
+    _manual_sent: dict[str, tuple[float | None, dt.datetime]] = field(default_factory=dict,
+                                                                      repr=False)
+    """For a requested lot: the limit and the wall instant of the last offer handed to the broker."""
     exit_arms_enabled: bool = False
     """The exit-arms SHADOW switch (``config["exit_arms_enabled"]``, EA-2).
 
@@ -4403,8 +4578,15 @@ class Engine:
 
     def _run_exits(self, now: dt.datetime, marks: dict[str, float],
                    snapshot: ChainSnapshot | None,
-                   started: float | None = None) -> list[str]:
+                   started: float | None = None, *, only: frozenset[str] | None = None,
+                   lane: bool = False) -> list[str]:
         """Close what should be closed. Never gated by the entry rules.
+
+        ``only`` and ``lane`` are for the exit-only pass (:meth:`run_requested_exits`, N16, 20 Nov
+        2026) and nothing else: ``only`` limits the loop to those symbols (every other lot keeps its
+        counters, its memory and its findings), and ``lane`` says this is not a cycle -- the in-cycle
+        read of the named lots is FORCED, and a lot with no usable read is skipped with no order,
+        never sold off an older book quote. The defaults are every caller's behaviour as it was.
 
         Before this existed the engine only ever bought. Every position was held
         to expiry, and since the affordable universe is entirely out of the
@@ -4419,9 +4601,24 @@ class Engine:
         # actually runs, never carried over from a prior one -- a cycle that holds no
         # long_term lot (or never reaches the is_long_term branch below) must report "no
         # exit-side context this cycle", never a stale position's data.
-        self._long_term_exit_snapshot = None
-        self._long_term_giveback_shadow = None
-        self._long_term_trend_shadow = None
+        # Not in the exit-only pass (N16): it runs between cycles, and must not blank what the last
+        # cycle left for the app to read back. The pass sells only requested (manual) lots, which
+        # never reach the long_term branch that fills these.
+        if not lane:
+            self._long_term_exit_snapshot = None
+            self._long_term_giveback_shadow = None
+            self._long_term_trend_shadow = None
+            # N16 (T0): a click that landed after the cycle's pre-tick pickup is sold by THIS exit
+            # stage. Before the held read below, which reads the set. Never raises.
+            if self.manual_close_refresh is not None and self._fast_lane_on():
+                try:
+                    self.manual_close_refresh()
+                except Exception:
+                    log.exception("manual close: refreshing the request set at the top of the exit "
+                                  "stage failed; the stage goes on with the set it had")
+        manual_at_start = [p.occ_symbol for p in self.portfolio.open_positions
+                           if p.occ_symbol in self.manual_close_requested
+                           and (only is None or p.occ_symbol in only)]
         closed: list[str] = []
         # A held contract this cycle's source does not quote is still a held
         # contract, and it is the one most in need of an exit.
@@ -4498,13 +4695,18 @@ class Engine:
         # any failure there is no pick, the cycle says so, and every lot is priced as it was.
         try:
             held_picks = self._held_read_picks(now, by_symbol, quote_ages, age_by_symbol,
-                                               book_by_symbol, from_memory)
+                                               book_by_symbol, from_memory, restrict=only,
+                                               force=(only or frozenset()) if lane else frozenset())
         except Exception as exc:
             log.exception("held read: picking the lots to read raised; every lot is priced off "
                           "what it had this cycle")
             self._exit_stage_findings.append(
                 f"HELD READ FAILED: choosing and reading the held lots raised "
                 f"{type(exc).__name__}; no lot was priced off a read this cycle.")
+            self._last_read_trace = _ReadTrace(
+                0, None, self._wall_now(),
+                {occ: f"choosing and reading raised {type(exc).__name__}"
+                 for occ in (only or ())}, frozenset())
             held_picks = {}
         exit_marks = marks
         if held_picks:
@@ -4551,6 +4753,8 @@ class Engine:
         # would be without this loop -- it only names a condition that used
         # to have no name at all.
         for pos in self.portfolio.open_positions:
+            if only is not None and pos.occ_symbol not in only:
+                continue
             age = age_by_symbol.get(pos.occ_symbol)
             if age is None or age <= STALE_HELD_QUOTE_FINDING_S:
                 continue
@@ -4571,6 +4775,13 @@ class Engine:
         for occ in [o for o in self._unsent_exit_cycles if o not in held_now]:
             self._unsent_exit_cycles.pop(occ, None)
         self._exit_outcome_unknown &= held_now
+        # N16: an attempt to sell a lot, and the offer it last made, mean nothing once the lot has
+        # left the book (sold by this request, a stop or the venue): a re-buy of the same contract
+        # starts clean.
+        for occ in [o for o in self.manual_close_attempts if o not in held_now]:
+            self.manual_close_attempts.pop(occ, None)
+        for occ in [o for o in self._manual_sent if o not in held_now]:
+            self._manual_sent.pop(occ, None)
         # The trail's own per-position state (section S2), forgotten the same
         # way and for the same reason: a contract that leaves the book and is
         # later reopened -- the same OCC symbol, a new lot -- must start with
@@ -4594,6 +4805,14 @@ class Engine:
         for lot_key in [k for k in self._giveback_states if k not in held_lots]:
             self._giveback_states.pop(lot_key, None)
         for pos in list(self.portfolio.open_positions):
+            if only is not None and pos.occ_symbol not in only:
+                continue                    # N16: not a lot the pass was asked about: untouched
+            if lane and held_picks.get(pos.occ_symbol) is None:
+                # N16: NO ORDER from the pass off anything but a fresh read of this very contract.
+                # The cycle sells it as before; the attempt says why. (Before the counters below
+                # are popped: a pass that sent nothing leaves the cycle's counts as they were.)
+                self._lane_no_read(pos, closed, book_by_symbol.get(pos.occ_symbol, book))
+                continue
             # Per position, not per stage.
             #
             # This loop was unguarded, so one position whose quote is malformed
@@ -4724,6 +4943,18 @@ class Engine:
                         ExitReason.OPERATOR_MANUAL,
                         "operator requested a manual close via tbot.ops.manual_close",
                         urgency="immediate")
+                    if (not lane and quote is not None and held_pick is None
+                            and (quote_age_s is None
+                                 or quote_age_s > float(self.exit_rules.trail_max_quote_age_s))):
+                        # N16, reporting only: the manual rung tests no age (19 Nov 12:02, a quote
+                        # 119 s old), so a cycle that sells a requested lot off an old book says so.
+                        age_text = ("of unknown age" if quote_age_s is None
+                                    else f"{quote_age_s:.0f}s old")
+                        self._exit_stage_findings.append(
+                            f"MANUAL SALE: {pos.occ_symbol} is priced off a quote {age_text}, "
+                            f"older than the {self.exit_rules.trail_max_quote_age_s:.0f}s the exit "
+                            f"rules accept for a sale, because no read of the contract was taken "
+                            f"this cycle.")
                 else:
                     try:
                         trail_stop, trail_sized = self._trail_step(
@@ -5166,6 +5397,8 @@ class Engine:
                     # an exit is never refused for want of time, because the
                     # alternative is a stop that does not get sent.
                     self._offer_budget(started, floor=EXIT_BUDGET_FLOOR_S)
+                    if manual_close:
+                        self._manual_sent[pos.occ_symbol] = (intent.limit_price, self._wall_now())
                     order = self.broker.submit(intent, key)
                     order = self._cancel_remainder(order)
                     self._attempt_settled(key, order)
@@ -5309,9 +5542,15 @@ class Engine:
                 self._log_exit(closed, pos, None,
                                f"exit check raised: {type(exc).__name__}: {exc}",
                                book=book_by_symbol.get(pos.occ_symbol, book))
-        if self.exit_arms_enabled:
+        if not lane:
+            # N16: what each requested lot's attempt did, for the page. (The pass records its own
+            # in `run_requested_exits`, which knows the lots it skipped before the loop.)
+            self._note_manual_attempts(closed, manual_at_start, lane=False)
+        if self.exit_arms_enabled and not lane:
             # After every sell of this cycle has gone out: resolve the lots that
             # closed and carry out the shadow's writes. Never raises.
+            # (Not in the exit-only pass: the next cycle's settle finds the closed lot in the
+            # book it reads, and the shadow never costs a requested sale time.)
             try:
                 self._exit_arms_settle(now, started)
             except Exception as exc:
@@ -5319,6 +5558,291 @@ class Engine:
                               "unaffected")
                 self._exit_arms_failed("settle", exc)
         return closed
+
+    # ------------------------------------------------ the exit-only pass (N16, 20 Nov 2026)
+    def _still_in_book(self, occ: str) -> bool:
+        """Is ``occ`` an open position in this book, whichever side?"""
+        pos = self.portfolio.positions.get(occ)
+        return pos is not None and pos.is_open
+
+    def _is_open_long(self, occ: str) -> bool:
+        pos = self.portfolio.positions.get(occ)
+        return pos is not None and pos.is_open and pos.quantity > 0
+
+    def _note_manual_attempt(self, occ: str, outcome: str, words: str, *, lane: bool,
+                             limit: float | None) -> None:
+        """Record one attempt for the page (:class:`ManualAttempt`); a lot that closed has none."""
+        if outcome == "closed":
+            self.manual_close_attempts.pop(occ, None)
+            return
+        self.manual_close_attempts[occ] = ManualAttempt(
+            request_symbol=occ, phase="sent" if outcome == "sent" else "failed",
+            at=self._wall_now(), lane=lane, limit=limit, words=_cap_words(words))
+
+    def _manual_verdict(self, occ: str, lines: list[str]) -> tuple[str, str]:
+        """``(outcome, words)`` for one requested lot, from the exit lines it wrote and the book."""
+        outcome, text = _judge_exit_lines(lines, still_open=self._still_in_book(occ))
+        sent = self._manual_sent.get(occ)
+        return outcome, _attempt_words(outcome, text, sent[0] if sent else None)
+
+    def _note_manual_attempts(self, lines: list[str], occs: list[str], *, lane: bool) -> None:
+        """After a cycle's exit loop: what each requested lot's attempt did. Never raises."""
+        try:
+            for occ in occs:
+                mine = [line for line in lines if line.split(" ", 1)[0] == occ]
+                if not mine:
+                    continue
+                outcome, words = self._manual_verdict(occ, mine)
+                sent = self._manual_sent.get(occ)
+                self._note_manual_attempt(occ, outcome, words, lane=lane,
+                                          limit=sent[0] if sent else None)
+        except Exception:
+            log.exception("manual close: the attempt could not be recorded; the sale is "
+                          "unaffected")
+
+    def _lane_no_read(self, pos, closed: list[str], book: str | None) -> None:
+        """The pass has no fresh read of this lot: no order, and the line says why."""
+        occ = pos.occ_symbol
+        trace = self._last_read_trace
+        why = None
+        if trace is not None:
+            why = trace.why.get(occ) or (f"nothing was asked ({trace.skipped})"
+                                         if trace.skipped else None)
+        self._manual_sent.pop(occ, None)
+        self._log_exit(closed, pos, None, f"no fresh read: {why or 'no read was taken for it'}",
+                       venue=pos.venue, book=book)
+
+    def _lane_refusal(self, now: dt.datetime) -> str | None:
+        """Why the exit-only pass may not run at all right now, or ``None``. The first that fails.
+
+        Strict, and every one a sentence the page can show: the switch, the paper profile and
+        ``manual_close_enabled`` (:meth:`_fast_lane_on`, asked as three questions so the page can
+        say which), a held read in ``act`` mode (a price from a read that decides nothing is a
+        contradiction), not a dry run, a venue that has been reconciled since the last restart or
+        host sleep, the exchange's regular session, a capability level that may close, and a venue
+        that is reachable. It never calls ``ladder.evaluate`` (stateful hysteresis): it reads the
+        level the last cycle set.
+        """
+        cfg = self.config
+        if getattr(now, "tzinfo", None) is None:
+            return "the time given to the pass has no time zone"
+        if cfg.get("manual_close_fast_lane") is not True:
+            return "the quick lane is off (manual_close_fast_lane)"
+        if cfg.get("profile") != PAPER:
+            return "the quick lane runs on the paper profile only"
+        if cfg.get("manual_close_enabled") is not True:
+            return "manual close is off (manual_close_enabled)"
+        if self.held_reads is None:
+            return "no held read is wired, so the quick lane has no price"
+        mode = self._held_read_mode()
+        if mode != "act":
+            return f"the held read is {mode}, not act, so the quick lane has no price"
+        if self.dry_run:
+            return "dry run: nothing is sent"
+        if self.exit_rules is None:
+            return "no exit rules are wired"
+        if not self.reconciled:
+            return ("the venue has not been reconciled since the last restart or host sleep; "
+                    "the next cycle does that first")
+        if not self._in_session(now):
+            return "the market is not in its regular session"
+        level = getattr(self.ladder, "level", None)
+        if not (isinstance(level, Level) and level.may_close):
+            return f"the capability level is {level}: nothing may be sent"
+        halt = self._venue_halt(now)
+        if halt is not None:
+            return f"the venue is halted: {halt}"
+        return None
+
+    def _lane_lot_refusal(self, occ: str) -> str | None:
+        """Why the pass may not sell this symbol, or ``None``: it must be named by a pending request
+        handed to the engine, be an open LONG lot in this book, and be held at this broker's venue."""
+        if occ not in self.manual_close_requested:
+            return "no pending Sell request for it is handed to the engine"
+        if not self._is_open_long(occ):
+            return "it is not an open long lot in this book"
+        return self._venue_refusal(occ)
+
+    def _lane_result(self, occ: str, outcome: str, words: str, *, limit: float | None = None,
+                     order_at: dt.datetime | None = None, trace: _ReadTrace | None = None,
+                     reconcile_ran: bool = False,
+                     reconcile_at: dt.datetime | None = None) -> ExitResult:
+        """One lot's :class:`ExitResult`, with the read's numbers from ``trace`` (if one was taken)."""
+        if trace is None:
+            requests, note, read_at = 0, "no read was made", None
+        else:
+            requests, read_at = trace.requests, trace.at
+            if occ in trace.ok:
+                note = "ok"
+            elif trace.skipped:
+                note = f"skipped: {trace.skipped}"
+            else:
+                note = trace.why.get(occ, "no usable answer")
+        return ExitResult(
+            occ_symbol=occ, outcome=outcome, words=_cap_words(words), limit=limit,
+            reconcile_ran=reconcile_ran, reconcile_at=reconcile_at, read_requests=requests,
+            read_note=_cap_words(note), read_at=read_at, order_at=order_at)
+
+    def _lane_failed(self, occ: str, words: str) -> ExitResult:
+        """The pass sent nothing for ``occ``: say why on its attempt (if it is held) and result."""
+        if self._still_in_book(occ):
+            self._note_manual_attempt(occ, "failed", words, lane=True, limit=None)
+        return self._lane_result(occ, "failed", words)
+
+    def run_requested_exits(self, now: dt.datetime,
+                            occ_symbols: list[str] | tuple[str, ...]) -> list[ExitResult]:
+        """Sell the lots the operator asked to sell, now, without a cycle (N16, 20 Nov 2026).
+
+        The Sell button's fast lane. On 19 Nov 2026 three real sales waited 25 to 47 s for the next
+        cycle and 12 to 17 s inside it (the chain read, the news, the reconcile); the 12:02 sale was
+        struck from a quote 119 s old. This is an exit-only pass: the reconcile (the venue is
+        authoritative about what exists), ONE forced held-contract read, then
+        :meth:`_run_exits` for those lots -- the same decision (``OPERATOR_MANUAL``, urgency
+        immediate), the same ``exit_limit`` and concession, the same ``broker.submit``, the same
+        guards (``_exit_outcome_unknown``, the release before the exit, the venue interlock, the
+        idempotency key). It has NO order code of its own (a test fails the build if this body
+        contains ``.submit(``, ``OrderIntent(`` or a broker import) and NO entry code.
+
+        **Not a cycle.** No ``begin_cycle``, no cycle count, no cadence look, no chain, no news, no
+        proposer, no ladder evaluation: the next cycle keeps its deadline and may start late by the
+        length of the pass. The pass arms its OWN stopwatch (:class:`CycleWatch`) and restores the
+        cycle's in ``finally``: ``_clear_to_send`` reads ``self._watch``, which belongs to the last
+        cycle, and a stale one would blame a host sleep in the idle gap on a finished cycle.
+
+        **No fresh read, no order.** A lot whose forced read is skipped (a breaker, a full window),
+        unanswered, stamped over 30 s ago at the instant of the decision, unstamped or one-sided is
+        NOT sold from the pass, whatever its book quote says; the attempt says why and the request
+        stays ``pending``, so the next cycle sells it as it always did.
+
+        **The caller** (``Application``, the loop's own thread, never inside a tick) has refreshed
+        :attr:`manual_close_requested` from the request table just before: a symbol is sold only if
+        it is BOTH in ``occ_symbols`` and in that set, an open long lot here, at this venue. Gates
+        (:meth:`_lane_refusal`) end the pass with every symbol ``failed`` and a stated reason.
+
+        Returns one :class:`ExitResult` per distinct symbol, in the order given. Never raises
+        (``BaseException`` excepted); the attempts are in :attr:`manual_close_attempts`.
+        """
+        wanted = list(dict.fromkeys(occ_symbols))
+        if not wanted:
+            return []
+        try:
+            refusal = self._lane_refusal(now)
+            if refusal is not None:
+                return [self._lane_failed(occ, refusal) for occ in wanted]
+            results: dict[str, ExitResult] = {}
+            lots: list[str] = []
+            for occ in wanted:
+                why = self._lane_lot_refusal(occ)
+                if why is None:
+                    lots.append(occ)
+                else:
+                    results[occ] = self._lane_failed(occ, why)
+            if lots:
+                results.update(self._lane_run(now, lots))
+            return [results[occ] for occ in wanted]
+        except Exception as exc:
+            log.exception("the exit-only pass failed; the next cycle sells the request as before")
+            return [self._lane_failed(occ, f"the pass raised {type(exc).__name__}: {exc}")
+                    for occ in wanted]
+
+    def _lane_run(self, now: dt.datetime, lots: list[str]) -> dict[str, ExitResult]:
+        """The pass's own stopwatch around :meth:`_lane_body`; restored in ``finally``."""
+        saved = (self._watch, self._watch_result)
+        stub = CycleResult(at=now.astimezone(ET), level=self.ladder.level, market_open=True)
+        started = time.monotonic()
+        findings_from = len(self._exit_stage_findings)
+        try:
+            try:
+                self._watch = CycleWatch(self.host_clock or real_host_clock, now,
+                                         gap_threshold_s(self.config))
+            except Exception:
+                self._watch = None
+                log.exception("the host clock guard could not start the exit-only pass's "
+                              "stopwatch; the pass goes on without it")
+            self._watch_result = stub
+            return self._lane_body(now, lots, started, stub)
+        finally:
+            self._watch, self._watch_result = saved
+            # What the pass found outside any cycle's record: the venue findings of its reconcile
+            # (a fill nobody here decided, a stale clock) go to the NEXT cycle's record, as every
+            # late venue finding does; the exit stage's own findings are logged here and dropped
+            # (the attempts carry the reason), so they do not read as the next cycle's.
+            self._late_venue_findings.extend(stub.errors)
+            self._forgive_refused_exits()
+            findings = self._exit_stage_findings[findings_from:]
+            del self._exit_stage_findings[findings_from:]
+            for finding in findings:
+                log.warning("manual close lane: %s", finding)
+
+    def _lane_body(self, now: dt.datetime, lots: list[str], started: float,
+                   stub: CycleResult) -> dict[str, ExitResult]:
+        """Steps 4, 4a and 5 of :meth:`tick` for ``lots`` only: reconcile, read, exit."""
+        reconciled_now = False
+        found: list[PlacedOrder] = []
+        try:
+            self._offer_budget(started, sending=False)
+            found = list(self.broker.reconcile() or [])
+            reconciled_now = True
+        except Exception as exc:
+            # As tick does for every reconcile after the first: a finding, and the pass goes on,
+            # because a venue hiccup must not be able to stop a requested sale.
+            log.exception("the exit-only pass's reconcile failed; the pass goes on")
+            self._late_venue_findings.append(f"reconcile: {type(exc).__name__}: {exc}")
+        timing = {"reconcile_ran": reconciled_now, "reconcile_at": self._wall_now()}
+        try:
+            self._book_discovered(found, stub, now, self.last_snapshot)
+        except Exception as exc:
+            log.exception("venue fill discovery failed in the exit-only pass; the book is unchanged")
+            stub.errors.append(f"discovery: {type(exc).__name__}: {exc}")
+        if self._stale_cycle(stub, "after the venue was reconciled"):
+            return {occ: self._lane_result(
+                occ, "failed", "the host slept while the pass ran: nothing was sent, and the next "
+                "cycle reconciles with the venue first", **timing) for occ in lots}
+        try:
+            self._refresh_protection(now, stub, reconciled=reconciled_now)
+        except Exception as exc:
+            log.exception("the protection map could not be built in the exit-only pass")
+            self.protection = {}
+            stub.errors.append(f"protection: {type(exc).__name__}: {exc}")
+        out: dict[str, ExitResult] = {}
+        # What the venue reported may have closed a lot (a stop, a sale by hand): it needs no order.
+        for occ in [o for o in lots if not self._still_in_book(o)]:
+            out[occ] = self._lane_result(
+                occ, "closed", "it left the book while the venue was reconciled: no order was sent",
+                **timing)
+        remaining: list[str] = []
+        for occ in lots:
+            if occ in out:
+                continue
+            why = self._lane_lot_refusal(occ)
+            if why is None:
+                remaining.append(occ)
+            else:
+                out[occ] = self._lane_failed(occ, why)
+        if not remaining:
+            return out
+        self._last_read_trace = None
+        for occ in remaining:
+            self._manual_sent.pop(occ, None)
+        try:
+            lines = self._run_exits(now, {}, self.last_snapshot, started,
+                                    only=frozenset(remaining), lane=True)
+        except Exception as exc:
+            log.exception("the exit stage raised inside the exit-only pass")
+            lines = [f"{occ} not evaluated [exit stage raised {type(exc).__name__}] @-"
+                     for occ in remaining]
+        trace = self._last_read_trace
+        for occ in remaining:
+            mine = [line for line in lines if line.split(" ", 1)[0] == occ]
+            outcome, words = self._manual_verdict(occ, mine)
+            sent = self._manual_sent.get(occ)
+            limit, order_at = sent if sent else (None, None)
+            self._note_manual_attempt(occ, outcome, words, lane=True, limit=limit)
+            out[occ] = self._lane_result(occ, outcome, words, limit=limit, order_at=order_at,
+                                         trace=trace, **timing)
+            if outcome == "closed":
+                self._manual_sent.pop(occ, None)
+        return out
 
     def _unpriceable_notice(self, unpriceable: list[str]) -> str:
         """Which contracts have no mark, and for how many cycles.
@@ -5587,6 +6111,8 @@ class Engine:
                         # The size the window was checked for: `_offer_budget` has just handed
                         # the adapter the whole of what the cycle has left (its ceiling, 8 s).
                         self.broker.set_cycle_budget(budget)
+                    if occ in self.manual_close_requested:
+                        self._manual_sent[occ] = (limit, self._wall_now())      # N16
                     sent = self.broker.submit(intent, key)
                     sent = self._cancel_remainder(sent)
                     self._attempt_settled(key, sent)
@@ -7215,10 +7741,35 @@ class Engine:
             return mode
         return "off"
 
+    def _fast_lane_on(self) -> bool:
+        """Is the Sell button's fast lane on for this process (N16, 20 Nov 2026)?
+
+        Strict on purpose, at the engine as well as at the doors that already validate it
+        (``MANUAL_CLOSE_FAST_LANE_PINNED``): the switch and ``manual_close_enabled`` must each BE
+        ``True`` (a ``1`` or ``"true"`` is not), and the profile must BE ``paper`` (a missing,
+        mistyped or ``prod`` profile is not). It covers the pass, the top-of-exit-stage refresh and
+        the in-cycle read of a Sell lot; with it false each is exactly what it was before N16.
+        """
+        cfg = self.config
+        return (cfg.get("manual_close_fast_lane") is True
+                and cfg.get("manual_close_enabled") is True
+                and cfg.get("profile") == PAPER)
+
+    @staticmethod
+    def _read_is_two_sided(read: HeldRead) -> bool:
+        """Does the read's quote carry a real two-sided market (a finite bid above zero, an ask at
+        or above it)? ``HeldReader`` only gives a mark for one; the engine does not take that on
+        trust for a SALE, because a SELL limit is struck off this bid."""
+        quote = getattr(read, "quote", None)
+        bid, ask = getattr(quote, "bid", None), getattr(quote, "ask", None)
+        return (isinstance(bid, (int, float)) and isinstance(ask, (int, float))
+                and math.isfinite(bid) and math.isfinite(ask) and bid > 0.0 and ask >= bid)
+
     def _held_read_picks(self, now: dt.datetime, by_symbol: dict,
                          quote_ages: dict[str, float | None], age_by_symbol: dict[str, float],
                          book_by_symbol: dict[str, str | None],
-                         from_memory: set[str]) -> dict[str, HeldRead]:
+                         from_memory: set[str], *, restrict: frozenset[str] | None = None,
+                         force: frozenset[str] = frozenset()) -> dict[str, HeldRead]:
         """Read the held contracts this cycle's book has no fresh quote for; return the usable ones.
 
         HELD-WATCH-ACT (17 Nov 2026). ``{}`` -- and nothing asked, nothing logged, nothing
@@ -7228,7 +7779,10 @@ class Engine:
 
         **Which lots.** An open LONG lot the ``long_term`` strategy opened, at a venue this broker
         is the venue for (:meth:`_venue_refusal`), whose quote is missing or older than the bound.
-        No other strategy's lot is read: their exit ladder is untouched by this change.
+        No other strategy's lot is read: their exit ladder is untouched by this change -- except a
+        lot with a pending Sell request (N16), while the fast lane is on and the mode is ``act``.
+        ``restrict`` limits the read to those symbols and ``force`` reads them whatever age their
+        book quote has: the exit-only pass passes both (:meth:`run_requested_exits`).
 
         **What a usable read is.** The venue answered two-sided, stamped, with the stamp no more
         than :data:`~tbot.data.held_read.MAX_STAMP_AHEAD_S` ahead of the clock, and its age NOW is
@@ -7244,18 +7798,29 @@ class Engine:
         In ``shadow`` the request is sent and logged and NOTHING is changed.
         """
         mode = self._held_read_mode()
+        self._last_read_trace = None
         if mode == "off" or self.exit_rules is None or not self._in_session(now):
             return {}
         bound = float(self.exit_rules.trail_max_quote_age_s)
+        # A Sell lot of ANY strategy is read like a long_term lot, but only while the fast lane is on
+        # and the read decides something (`act`): in `shadow` no request is spent on a price nobody
+        # sells off.
+        sell_lots = (self.manual_close_requested
+                     if mode == "act" and self._fast_lane_on() else frozenset())
         needing: list[str] = []
         for pos in self.portfolio.open_positions:
-            if pos.quantity <= 0 or not self._is_long_term_lot(pos):
+            if restrict is not None and pos.occ_symbol not in restrict:
+                continue
+            if pos.quantity <= 0:
+                continue
+            forced = pos.occ_symbol in force
+            if not (forced or pos.occ_symbol in sell_lots or self._is_long_term_lot(pos)):
                 continue
             if self._venue_refusal(pos.occ_symbol) is not None:
                 continue
             quote = by_symbol.get(pos.occ_symbol)
             age = quote_ages.get(pos.occ_symbol)
-            if quote is not None and age is not None and 0.0 <= age <= bound:
+            if not forced and quote is not None and age is not None and 0.0 <= age <= bound:
                 continue                        # the book already has a fresh quote for it
             needing.append(pos.occ_symbol)
         if not needing:
@@ -7267,9 +7832,14 @@ class Engine:
             self._exit_stage_findings.append(
                 f"HELD READ FAILED: the in-cycle read of {', '.join(sorted(set(needing)))} "
                 f"raised {type(exc).__name__}; no lot was priced off it this cycle.")
+            self._last_read_trace = _ReadTrace(
+                0, None, self._wall_now(),
+                {occ: f"the reader raised {type(exc).__name__}" for occ in set(needing)},
+                frozenset())
             return {}
         wall_now = self._wall_now()
         picks: dict[str, HeldRead] = {}
+        whys: dict[str, str] = {}
         for occ in sorted(set(needing)):
             read = result.reads.get(occ)
             # A read is used for a lot only if the quote in it IS that lot's contract. The order is
@@ -7286,9 +7856,11 @@ class Engine:
                     f"HELD READ: the read filed under {occ} is for another contract "
                     f"({getattr(read.quote, 'occ_symbol', None) or read.occ_symbol}); it was not "
                     f"used and {occ} is held this cycle.")
+                whys[occ] = (f"the read is for another contract "
+                             f"({getattr(read.quote, 'occ_symbol', None) or read.occ_symbol})")
                 continue
             age = held_read_age_s(read, wall_now)
-            if age is not None and age <= bound:
+            if age is not None and age <= bound and self._read_is_two_sided(read):
                 picks[occ] = read
                 continue
             if result.skipped is not None:
@@ -7300,16 +7872,26 @@ class Engine:
             elif age is None:
                 why = ("the quote's stamp is missing, or is ahead of this machine's clock by more "
                        "than the bound, so its age is unknown")
-            else:
+            elif age > bound:
                 why = f"its stamp is {age:.0f}s old, past the {bound:.0f}s the exits accept"
+            else:
+                why = "its quote is not two-sided (no bid above zero, or the ask is under it)"
+            whys[occ] = why
             tag = "HELD READ" if mode == "act" else "HELD READ (shadow, decides nothing)"
-            self._exit_stage_findings.append(
-                f"{tag}: {occ} has no fresh chain quote and the in-cycle read gave nothing "
-                f"to sell on ({why}).")
+            if occ in force:
+                self._exit_stage_findings.append(
+                    f"{tag}: {occ} is a requested Sell and the read sent for it gave nothing "
+                    f"to sell on ({why}).")
+            else:
+                self._exit_stage_findings.append(
+                    f"{tag}: {occ} has no fresh chain quote and the in-cycle read gave nothing "
+                    f"to sell on ({why}).")
         log.info("held read (%s): %d lot(s) short of a fresh quote, %d request(s), %s ms, %d "
                  "usable%s", mode, len(set(needing)), result.requests,
                  "-" if result.latency_ms is None else f"{result.latency_ms:.0f}",
                  len(picks), "" if result.skipped is None else f"; skipped: {result.skipped}")
+        self._last_read_trace = _ReadTrace(
+            int(result.requests or 0), result.skipped, wall_now, whys, frozenset(picks))
         if mode != "act":
             return {}
         # Worked out first, applied after: nothing below can raise, so the four dicts are never
