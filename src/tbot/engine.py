@@ -4640,7 +4640,7 @@ class Engine:
         age_by_symbol: dict[str, float] = {}
         by_symbol = self._held_quote_map(snapshot, now, remembered=from_memory,
                                          book_by_symbol=book_by_symbol,
-                                         age_by_symbol=age_by_symbol)
+                                         age_by_symbol=age_by_symbol, quiet=lane)
         # HELD-WATCH-ACT (17 Nov 2026): a `long_term` lot with no fresh chain quote is priced off
         # ONE read of its own contract sent right here, before any exit is decided -- both its
         # quote AND its mark come from that read (never a stale level beside a fresh spread), the
@@ -5633,8 +5633,10 @@ class Engine:
             why = trace.why.get(occ) or (f"nothing was asked ({trace.skipped})"
                                          if trace.skipped else None)
         self._manual_sent.pop(occ, None)
-        self._log_exit(closed, pos, None, f"no fresh read: {why or 'no read was taken for it'}",
-                       venue=pos.venue, book=book)
+        why = why or "no read was taken for it"
+        log.info("manual close lane: no fresh read for %s (%s); it is not sold from the pass now; "
+                 "the next cycle decides it", occ, why)
+        self._log_exit(closed, pos, None, f"no fresh read: {why}", venue=pos.venue, book=book)
 
     def _lane_refusal(self, now: dt.datetime) -> str | None:
         """Why the exit-only pass may not run at all right now, or ``None``. The first that fails.
@@ -7946,7 +7948,8 @@ class Engine:
                         allow_remembered: bool = True,
                         remembered: set[str] | None = None,
                         book_by_symbol: dict[str, str | None] | None = None,
-                        age_by_symbol: dict[str, float] | None = None
+                        age_by_symbol: dict[str, float] | None = None,
+                        quiet: bool = False
                         ) -> dict:
         """This cycle's quote for every contract the book holds, if there is one.
 
@@ -8044,7 +8047,7 @@ class Engine:
         source = getattr(snapshot, "source", None)
         clock = now or stamp
         if missing and allow_remembered:
-            for occ, hist_quote in self._safe_held_quotes(missing).items():
+            for occ, hist_quote in self._safe_held_quotes(missing, quiet=quiet).items():
                 out.setdefault(occ, hist_quote)
                 age = self._history_quote_age_s(hist_quote, clock)
                 if book_by_symbol is not None:
@@ -8792,11 +8795,14 @@ class Engine:
             result.errors.append(f"marks: {type(exc).__name__}: {exc}")
             return {}
 
-    def _safe_held_quotes(self, missing: list[str]) -> dict:
+    def _safe_held_quotes(self, missing: list[str], *, quiet: bool = False) -> dict:
         """Quotes for held contracts the current snapshot does not carry.
 
         Never raises. A fallback that could take down the exit stage would be
-        worse than the gap it fills.
+        worse than the gap it fills. ``quiet`` is for the exit-only pass (N16): it prices a requested
+        lot off a forced read of its own and never off this fallback, so "held and quoted by no recent
+        snapshot: it cannot be exited this cycle" would read as a fault on every Sell click, for lots
+        the pass does not decide at all. The pass says what it means in its own words instead.
         """
         try:
             found = self.held_quotes(list(missing)) or {}
@@ -8805,7 +8811,7 @@ class Engine:
             return {}
         out = {occ: q for occ, q in found.items() if occ in set(missing)}
         for occ in missing:
-            if occ not in out:
+            if occ not in out and not quiet:
                 log.warning("%s is held and quoted by no recent snapshot: it "
                             "cannot be exited this cycle", occ)
         return out

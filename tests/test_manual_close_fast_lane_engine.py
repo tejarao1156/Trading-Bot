@@ -612,6 +612,48 @@ def test_a_lane_pass_decided_a_lot_nobody_asked_to_sell():
     assert [i.meta["reason"] for i, _k in broker.submitted] == ["operator_manual"]
 
 
+NO_SNAPSHOT_WARNING = "quoted by no recent snapshot"
+
+
+def test_a_sell_click_logged_a_fault_for_lots_it_never_decided(caplog):
+    """The cycle's held-quote map logs "<occ> is held and quoted by no recent snapshot: it cannot be
+    exited this cycle" for every held lot the book does not quote. In an exit-only pass that read as a
+    fault on EVERY Sell click: for the lots the pass does not decide at all, and for the requested lot
+    before its forced read lands. The pass is silent about the first and words the second in lane
+    terms ("no fresh read ...; it is not sold from the pass now; the next cycle decides it"). The
+    cycle's own warning, wording and behaviour are unchanged (the control at the end)."""
+    reads = Reads(good_read())
+    eng, _pf, broker, _ = make(reads=reads, lots=(OCC, OCC2), requested=(OCC,))
+    with caplog.at_level(logging.INFO, logger="tbot.engine"):
+        eng.run_requested_exits(OPEN, [OCC])
+    assert sold(broker) == [OCC]
+    noisy = [r.getMessage() for r in caplog.records if NO_SNAPSHOT_WARNING in r.getMessage()]
+    assert noisy == [], f"the pass logged a fault for a lot it never decided: {noisy}"
+
+    # the requested lot's forced read gave nothing: said in lane terms, at INFO, not as a fault
+    caplog.clear()
+    eng, _pf, broker, _ = make(reads=Reads(HeldReadResult(skipped="breaker open (25s)")),
+                               lots=(OCC, OCC2), requested=(OCC,))
+    with caplog.at_level(logging.INFO, logger="tbot.engine"):
+        eng.run_requested_exits(OPEN, [OCC])
+    assert sold(broker) == []
+    messages = [r.getMessage() for r in caplog.records]
+    assert not [m for m in messages if NO_SNAPSHOT_WARNING in m], messages
+    lane_words = [r for r in caplog.records if "manual close lane: no fresh read for" in r.getMessage()]
+    assert lane_words and lane_words[0].levelno == logging.INFO, messages
+    assert OCC in lane_words[0].getMessage() and OCC2 not in lane_words[0].getMessage()
+    assert "the next cycle decides it" in lane_words[0].getMessage()
+    assert "breaker open" in lane_words[0].getMessage()
+
+    # the control: a CYCLE's exit stage still says what it always said, for every lot it cannot quote
+    caplog.clear()
+    eng, _pf, _broker, _ = make(reads=None, lane=False, lots=(OCC, OCC2), requested=())
+    with caplog.at_level(logging.INFO, logger="tbot.engine"):
+        eng._run_exits(OPEN, {OCC: 9.10, OCC2: 9.10}, None, None)
+    cycle_noise = [r.getMessage() for r in caplog.records if NO_SNAPSHOT_WARNING in r.getMessage()]
+    assert len(cycle_noise) == 2 and all("cannot be exited this cycle" in m for m in cycle_noise)
+
+
 def test_the_book_was_not_asked_whether_the_lot_was_gone():
     """The book is the authority on ``closed``: a line that says ``closed`` over a lot still held is
     ``sent``; a lot that is gone is ``closed`` whatever its last line said (a stop sold it)."""
