@@ -11996,8 +11996,10 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                 # first, so a warm row could be about 10 minutes old (R3's model) against R9's 300 s
                 # and `long_term` (14 to 90 days) found stale or no contracts. The band now carries
                 # the window `pick_contract` selects in: `long_term_min_dte` to `long_term_max_dte`
-                # and `single_leg_delta_min` to `_max`. Those warm contracts get 3 of the 6 warm
-                # batches (`WARM_PRIORITY_BATCHES`), the rest 3, both stalest first; no request is
+                # and `single_leg_delta_min` to `_max`. Those warm contracts get
+                # `WARM_PRIORITY_BATCHES` of the 6 warm batches (3 of 6 on 18 Nov; **4 of 6 since N5,
+                # 20 Nov 2026**, so 4 and 2: not expected to reach R9's 300 s alone, measured the
+                # next session), the rest get the remainder, both stalest first; no request is
                 # added and the hot band is untouched. Only while `long_term_enabled` (a prod profile
                 # pins it off, so prod passes no window); with it off the warm tier is as it was.
                 # Not locked to paper in code: nothing here reads the profile. Rollback: remove the
