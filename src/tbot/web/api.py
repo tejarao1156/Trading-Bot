@@ -1092,11 +1092,13 @@ class DashboardState:
     the engine (a handle on the object that sells would be a second path to trading). An entry
     that cannot be read says nothing about the sale. Nothing in the API writes it.
     """
-    manual_close_fast_lane: bool = False
+    manual_close_fast_lane: bool | None = None
     """Whether a Sell is sent within seconds: ``True`` only when the ``manual_close_fast_lane``
-    switch is on AND the loop's poll is wired (the application publishes it once, at boot).
-    Served as ``fast_lane`` in the Sell route's reply so the page can word its answer. ``False``
-    until published: unknown is not "sending now". Nothing in the API writes it."""
+    switch is on AND the loop's poll is wired, ``False`` when the application knows it is not (the
+    application publishes it once, at boot). Served as ``fast_lane`` in the Sell route's reply so
+    the page can word its answer. ``None`` until published, and served as ``null``: unknown is
+    neither "sending now" nor "queued for the next cycle", and the page then says plain "Sell
+    requested." Nothing in the API writes it."""
 
     exit_looks: dict[str, tuple[str, str]] = field(default_factory=dict)
     """``{occ_symbol: (reason, detail)}`` from the engine's last exit check.
@@ -5464,9 +5466,12 @@ def _manual_close_requested_detail(state: DashboardState, now: dt.datetime) -> s
     session = session_for(market_date(now))
     if session is None or not session.open <= now < session.close:
         return "the market is closed; the sale is sent at the next open"
-    if state.manual_close_fast_lane:
+    flag = state.manual_close_fast_lane
+    if flag is True:
         return "recorded; the fast lane sends it within seconds, or the next cycle does"
-    return "recorded; the fast lane is off, so the next cycle sends it"
+    if flag is False:
+        return "recorded; the fast lane is off, so the next cycle sends it"
+    return "recorded; the bot sends it when it next looks for requests"   # unknown: no claim
 
 
 def _manual_close_sell_state(state: DashboardState, occ_symbol: str,
@@ -13436,8 +13441,10 @@ def create_app(state: DashboardState) -> FastAPI:
         reply = _resolve_manual_close_request(state, occ_symbol)
         # N16 slice 1: whether a Sell is sent within seconds (the switch is on AND the loop's
         # poll is wired, published by the application at boot), so the page words its answer
-        # from the server and not from a guess. A flag only: nothing here wakes the loop.
-        reply["fast_lane"] = bool(state.manual_close_fast_lane)
+        # from the server and not from a guess. `null` until the application has published it
+        # (S7). A flag only: nothing here wakes the loop.
+        flag = state.manual_close_fast_lane
+        reply["fast_lane"] = flag if isinstance(flag, bool) else None
         return reply
 
     @app.post("/api/run_now_request")

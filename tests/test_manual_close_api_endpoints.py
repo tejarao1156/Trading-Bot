@@ -358,17 +358,30 @@ def test_manual_close_recent_read_a_table_with_no_request_as_unreadable(tmp_path
 
 
 def test_the_sell_reply_did_not_say_whether_the_fast_lane_was_on(tmp_path):
+    """Until the application publishes the flag the reply says ``null`` (unknown); a published
+    ``True`` or ``False`` is served as it is. The page then says plain "Sell requested." for the
+    unknown and words the other two from the flag. (S7, 20 Nov review: the default was ``False``,
+    which the page reads as the claim "queued for the next cycle" about a lane nobody measured.)"""
     conn, path = _client(tmp_path)
     conn.close()
     add_open_position(path, occ=OCC)
     conn = connect(path)
     state = _state(conn)
+    assert DashboardState().manual_close_fast_lane is None            # the default is unknown
     reply = TestClient(create_app(state)).post(f"/api/manual_close/{OCC}/request").json()
-    assert reply["resolved"] is True and reply["fast_lane"] is False       # the default: not wired
+    assert reply["resolved"] is True and reply["fast_lane"] is None
     # published true by the application at boot (the switch is on AND the poll is wired)
     state.manual_close_fast_lane = True
     refused = TestClient(create_app(state)).post(f"/api/manual_close/{OCC}/request").json()
     assert refused["resolved"] is False and refused["fast_lane"] is True   # a second click
+    state.manual_close_fast_lane = False
+    again = TestClient(create_app(state)).post(f"/api/manual_close/{OCC}/request").json()
+    assert again["fast_lane"] is False
+    # a value that is not a boolean is not a claim
+    for junk in (1, "yes", 0, "", [], object()):
+        state.manual_close_fast_lane = junk
+        got = TestClient(create_app(state)).post(f"/api/manual_close/{OCC}/request").json()
+        assert got["fast_lane"] is None, junk
 
 
 def test_the_sell_state_added_a_route_or_a_control():
@@ -475,3 +488,21 @@ def test_a_failed_sell_read_took_the_account_panel_down(tmp_path, monkeypatch):
     body = resp.json()
     assert body["available"] is True and "cash" in body and "equity" in body
     assert body["manual_close_recent"] is None
+
+
+def test_an_unknown_fast_lane_was_worded_as_off():
+    """The waiting sentence of a request no attempt has answered: with the flag unknown it makes no
+    claim about the lane (S7); ``True`` and ``False`` word themselves; a closed market says so
+    whatever the flag is."""
+    from tbot.web.api import _manual_close_requested_detail as detail
+
+    in_session = dt.datetime(2026, 10, 20, 11, 0, tzinfo=ET)
+    unknown = detail(DashboardState(), in_session)
+    on = detail(DashboardState(manual_close_fast_lane=True), in_session)
+    off = detail(DashboardState(manual_close_fast_lane=False), in_session)
+    assert "fast lane is off" not in unknown and "within seconds" not in unknown
+    assert "within seconds" in on and "fast lane is off" in off
+    assert len({unknown, on, off}) == 3
+    closed = dt.datetime(2026, 10, 20, 17, 0, tzinfo=ET)
+    for flag in (None, True, False):
+        assert "market is closed" in detail(DashboardState(manual_close_fast_lane=flag), closed)
