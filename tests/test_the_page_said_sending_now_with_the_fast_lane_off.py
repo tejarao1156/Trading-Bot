@@ -114,11 +114,23 @@ def test_the_sell_status_text_still_said_next_cycle(tmp_path):
 
 def test_a_sent_request_was_shown_as_still_pending(tmp_path):
     row = {"manual_close_pending": True, "manual_close_state": "sent",
-           "manual_close_at": REQUESTED_AT, "manual_close_detail": "limit $8.60, 3 ticks under the bid"}
+           "manual_close_at": REQUESTED_AT, "manual_close_detail": "offered at $8.60; not filled (cancelled)"}
     text = _text(_chip(tmp_path, row))
-    assert "Sell sent" in text and "not filled yet" in text and "offers it again" in text, text
-    assert "limit $8.60, 3 ticks under the bid" in text
+    assert "Sell sent (clicked 11-20 10:41 ET). offered at $8.60; not filled (cancelled)" in text, text
     assert "11-20 10:41 ET" in text, "the click time is drawn in Eastern time, with its date"
+    blank = _text(_chip(tmp_path, {**row, "manual_close_detail": None}))
+    assert "Sell sent (clicked 11-20 10:41 ET). No fill is recorded yet." in blank, blank
+
+
+def test_a_partial_fill_sale_was_called_not_filled_yet(tmp_path):
+    """P3: the chip opened every ``sent`` with 'not filled yet; the bot offers it again' and then
+    appended the engine's words, so a partial fill read 'not filled yet ... 1 of 2 sold'."""
+    row = {"manual_close_pending": True, "manual_close_state": "sent",
+           "manual_close_at": REQUESTED_AT,
+           "manual_close_detail": "1 of 2 sold; the rest is still open (offered at $8.60)"}
+    text = _text(_chip(tmp_path, row))
+    assert "1 of 2 sold; the rest is still open (offered at $8.60)" in text, text
+    assert "not filled yet" not in text and "offers it again" not in text, text
 
 
 def test_a_failed_request_promised_the_next_cycle_would_sell_it(tmp_path):

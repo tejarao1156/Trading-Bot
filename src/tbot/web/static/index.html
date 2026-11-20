@@ -1302,9 +1302,11 @@ function manualCloseChipWords(p,marketOpen){
   if(kind==="failed")
     return "Not sold: "+(said?said.replace(/[.\s]+$/,""):"no reason was given")+"."
       +(/outcome unknown/i.test(said)?" An order may exist at the venue; check the positions list.":"");
+  // `sent`: an order went out and the lot is still open. The engine's words say what happened (a
+  // partial fill, a cancelled offer): show them as they are, never a frame that contradicts them.
   if(kind==="sent")
-    return "Sell sent"+(clicked==="—"?"":" (clicked "+clicked+")")+", not filled yet; the bot offers it again."
-      +(said?" "+said:"");
+    return "Sell sent"+(clicked==="—"?"":" (clicked "+clicked+")")+"."
+      +(said?" "+said:" No fill is recorded yet.");
   if(marketOpen===false) return "close requested: The market is closed. It sells at the next open.";
   const lane=sellLaneBySymbol.get(String(p.symbol));
   if(lane===true) return "close requested: Selling now";
