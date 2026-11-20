@@ -30,6 +30,17 @@ NOW = et(MON, 11, 0, 30)
 DAY = MON
 
 
+@pytest.fixture(autouse=True)
+def _the_view_still_reads_a_symbol_that_was_once_watched(monkeypatch):
+    """N13 (20 Nov 2026): SPY and QQQ are no longer watched, so ``WATCHED_SYMBOLS`` is ("TSLA",) and
+    ``SHADOW_SYMBOLS`` is empty. The view's shadow-symbol machinery (the live/stale judgement from
+    the watcher's files, the shadow trades and the 30-session tally) is carried, not deleted
+    tonight, and these tests keep exercising it on a symbol the files name SPY or QQQ: the view is
+    generic over the two constants. Removing the machinery and these tests is a separate change."""
+    monkeypatch.setattr(view, "WATCHED_SYMBOLS", ("TSLA", "SPY", "QQQ"))
+    monkeypatch.setattr(view, "SHADOW_SYMBOLS", ("SPY", "QQQ"))
+
+
 def _reading(bar_ts=None, **over):
     bar_ts = bar_ts or et(MON, 10, 50)
     base = {"state": "ok", "why": "", "bar_ts": bar_ts.isoformat(),
@@ -340,7 +351,7 @@ def test_the_macd_rsi_endpoint_is_get_only_and_never_raises(tmp_path, monkeypatc
         got = client.get("/api/watch_macd_rsi", params={"symbol": "SPY"})
         assert got.status_code == 200 and got.json()["symbol"] == "SPY"
         assert client.get("/api/watch_macd_rsi", params={"symbol": "NOPE"}).json()["available"] is False
-        assert client.get("/api/watch_macd_rsi").json()["symbol"] == "SPY"      # the default
+        assert client.get("/api/watch_macd_rsi").json()["symbol"] == "TSLA"     # the default (N13)
 
         every = client.get("/api/watch_macd_rsi", params={"symbol": "all"}).json()
         assert set(every["symbols"]) == {"TSLA", "SPY", "QQQ"} and every["available"] is True
