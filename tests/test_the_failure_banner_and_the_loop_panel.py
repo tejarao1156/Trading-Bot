@@ -378,6 +378,23 @@ def test_the_alert_implied_a_pause_that_does_not_exist(tmp_path, name):
     assert NO_PAUSE in html
 
 
+@pytest.mark.parametrize("name, drawdown", [
+    ("no paper_halts_off key", S.drawdown()),
+    ("paper_halts_off null", S.drawdown(paper_halts_off=None)),
+    ("an unavailable read that still carries true", {**S.drawdown(paper_halts_off=True), "available": False}),
+    ("a truthy string", S.drawdown(paper_halts_off="true")),
+])
+def test_the_alert_said_the_halts_were_off_without_reading_that_they_were(tmp_path, name, drawdown):
+    """Unknown is not true: the halts sentence needs an AVAILABLE drawdown read whose
+    ``paper_halts_off`` is exactly true. Survivors N6-e (``!==false``) and N6-f (no ``available``
+    check) of the verifier's mutation run."""
+    routes = S.routes(**{"/api/drawdown": drawdown})
+    del routes["/api/rule_loop"]
+    _, html = go(tmp_path, routes)
+    assert NO_PAUSE in html, name
+    assert "paper loss halts are off" not in html, name
+
+
 def test_the_unconfirmed_report_item_is_unchanged(tmp_path):
     """The one item that never said a pause was waiting keeps its words."""
     unconfirmed = RL.served(RL.report("2026-10-01"), stale=None)

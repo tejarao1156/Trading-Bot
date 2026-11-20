@@ -182,6 +182,16 @@ def test_a_what_if_line_with_a_hostile_note_reached_the_page_as_markup(tmp_path)
     assert evil not in html and "&lt;img" in html, html
 
 
+def test_the_paper_box_drew_a_what_if_line(tmp_path):
+    """Shadow only, as asked: the long_term paper box has what-if rows too (59 against 2 fills) but
+    its record is the paper fills, so it carries no what-if line (verifier survivor N7-v)."""
+    atr = atr_with("opening_drive", _counts())
+    paper = draw_box(tmp_path, "long_term", box(tier="paper"), atr)
+    assert "what-if today" not in paper, paper
+    shadow = draw_box(tmp_path, "opening_drive", box(), atr)
+    assert "what-if today" in shadow
+
+
 def test_the_what_if_line_did_not_replace_the_boxes_own_numbers(tmp_path):
     """The own-record lines keep their numbers and gain 'own' in their labels."""
     own = box(open=[{"occ_symbol": "TSLA261120C00400000", "opened_at": "2026-11-20T15:00:00+00:00",

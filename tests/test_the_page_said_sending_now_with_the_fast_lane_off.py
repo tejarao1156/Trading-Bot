@@ -87,6 +87,29 @@ def test_the_click_promised_a_second_the_loop_cannot_promise(tmp_path):
     assert "about a second" not in on and "within a second" not in on, on
 
 
+def test_the_click_answer_ignored_a_closed_market(tmp_path):
+    """The chip said the market was closed; the click answer, which reads the page's own
+    ``paint``-set market flag, was untested. A Sell clicked after 16:00 waits for the open: the
+    answer must not say 'Sending now'."""
+    from tests import ui3_support as S
+    from tests.ui7_support import status
+
+    def answer(market_open: bool) -> str:
+        routes = S.routes(**{"/api/status": status(market_open=market_open)})
+        routes[REPLY_URL] = {"resolved": True, "fast_lane": True}
+        return run_page(f"""
+          __responses={js(routes)};
+          await refresh();
+          await lcActClick.call({{disabled:false,
+            getAttribute:k=>({{"data-key":{js(SYMBOL)},"data-action":"sell"}})[k]||null}});
+          __out=__els[{js("lc-status-" + SYMBOL)}].textContent;
+        """, tmp_path=tmp_path)
+
+    closed = answer(False)
+    assert closed == "Sell requested. The market is closed. It sells at the next open.", closed
+    assert answer(True).startswith("Sending now (fast lane)"), "an open market lost the lane words"
+
+
 def test_a_refused_sell_still_said_why(tmp_path):
     assert _click({"resolved": False, "note": "manual close is off on this profile"},
                   tmp_path) == "manual close is off on this profile"
@@ -313,31 +336,35 @@ def test_the_sale_time_was_drawn_from_the_cycles_clock_when_the_fill_time_was_se
     assert "(filled 11-19 15:38 ET)" in text, "the sale time carries its date too"
 
 
-@pytest.mark.parametrize("recent", [None, [], "nonsense", [None], [{"state": "filled"}]])
+_UNUSABLE = [None, [], "nonsense", [None], ["x"], [{"state": "filled"}],
+             [{"state": "filled", "applied_price": 9.05, "seconds_to_fill": 10.0}],   # no symbol
+             [{"symbol": 7, "state": "filled", "applied_price": 9.05}]]                # symbol not text
+
+
+@pytest.mark.parametrize("recent", _UNUSABLE)
 def test_an_unusable_recent_list_drew_nothing_or_failed(tmp_path, recent):
     acct = {"available": True}
     if recent is not None:
         acct["manual_close_recent"] = recent
     text = _text(_chip(tmp_path, {}, acct=acct, pos=False))
-    assert "Nothing is open right now." in text and "Sold at" not in text
+    assert text == "Nothing is open right now.", text
+    assert "Recorded as sold" not in text and "null" not in text
 
 
-def test_a_recorded_resolution_was_called_the_fill_time(tmp_path):
-    """P9d: ``applied_at`` is the instant the request was RESOLVED (the cycle path resolves with the
-    cycle's clock), so the page must not call it the fill time."""
-    text = _text(_chip(tmp_path, {}, acct={"available": True, "manual_close_recent": RECENT}, pos=False))
-    assert "(recorded 11-20 10:41 ET)" in text, text
-    assert "Sold at" not in text, "the row said the sale happened at the time the request resolved"
-
-
-def test_an_expired_request_said_nothing_was_sold(tmp_path):
-    """P9e: an expired request does not prove nothing sold (a stop may have sold the lot)."""
-    recent = [{**RECENT[0], "state": "expired", "applied_at": None, "applied_price": None,
-               "seconds_to_fill": None}]
-    text = _text(_chip(tmp_path, {}, acct={"available": True, "manual_close_recent": recent}, pos=False))
-    assert "the close request expired" in text, text
-    assert "nothing was sold" not in text and "not sold" not in text.lower(), text
-    assert "whether the lot was sold is not recorded here" in text
+def test_requested_and_cancelled_recent_entries_were_drawn(tmp_path):
+    """G-spy also serves ``requested`` (the row on the lot says it) and ``cancelled``; the sold-lot
+    list draws neither, and nothing in their place ('null', an empty row)."""
+    recent = [{**RECENT[0], "state": "requested", "applied_at": None, "applied_price": None,
+               "seconds_to_fill": None, "filled_at": None},
+              {**RECENT[0], "state": "cancelled", "applied_at": None, "applied_price": None,
+               "seconds_to_fill": None, "filled_at": None},
+              {**RECENT[0], "state": None}, {**RECENT[0], "state": "something-new"}]
+    html = _chip(tmp_path, {}, acct={"available": True, "manual_close_recent": recent}, pos=False)
+    assert _text(html) == "Nothing is open right now.", _text(html)
+    assert html.count('class="muted" style="font-size:10.5px"') == 0, "an extra row was drawn"
+    mixed = _chip(tmp_path, {}, acct={"available": True, "manual_close_recent": recent + RECENT}, pos=False)
+    assert mixed.count('class="muted" style="font-size:10.5px"') == 1, "only the filled entry is a row"
+    assert _text(mixed).count("Recorded as sold") == 1
 
 
 def test_a_hostile_recent_symbol_reached_the_page_as_markup(tmp_path):
