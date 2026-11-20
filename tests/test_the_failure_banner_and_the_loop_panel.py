@@ -18,6 +18,7 @@ Each test is named after the mistake it prevents:
 """
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import re
 from pathlib import Path
@@ -387,24 +388,109 @@ def test_the_unconfirmed_report_item_is_unchanged(tmp_path):
     assert "No automatic pause exists yet" not in html
 
 
+VIEW = "web/rule_loop_view.py"
+_WRITE_ATTRS = {"write_text", "write_bytes", "write", "writelines", "dump", "touch", "unlink",
+                "rename", "mkdir", "rmdir", "symlink_to", "chmod"}
+_WRITE_IMPORTS = {"tempfile", "shutil"}
+
+
+def _write_mode(call):
+    """True when an ``open(...)``/``.open(...)`` call names a mode that can write."""
+    mode = None
+    if len(call.args) >= (2 if isinstance(call.func, ast.Name) else 1):
+        arg = call.args[1 if isinstance(call.func, ast.Name) else 0]
+        mode = arg.value if isinstance(arg, ast.Constant) else "?"
+    for kw in call.keywords:
+        if kw.arg == "mode":
+            mode = kw.value.value if isinstance(kw.value, ast.Constant) else "?"
+    return isinstance(mode, str) and (mode == "?" or any(c in mode for c in "wax+"))
+
+
+def t56_offenders(files):
+    """Why the page's 'No automatic pause exists yet' is no longer true, from ``{relative path:
+    source}`` of ``src/tbot``. T5.6 would (a) add the ``paper_auto_switch_enabled`` setting, (b) write
+    ``paper_auto_switch_state.json``: by its name, by the existing ``PAUSE_STATE_FILE`` /
+    ``PAUSE_SCHEMA`` constants (the natural way), or (c) write from inside ``web/rule_loop_view.py``
+    itself (today a pure reader: no write call, no ``open`` for writing)."""
+    out = []
+    for rel, text in sorted(files.items()):
+        if "paper_auto_switch_enabled" in text:
+            out.append((rel, "defines or reads the paper_auto_switch_enabled setting"))
+        if rel != VIEW:
+            if "paper_auto_switch_state.json" in text or "paper_auto_switch/1" in text:
+                out.append((rel, "names the automatic-pause state file or its schema (a writer?)"))
+            if re.search(r"\b(PAUSE_STATE_FILE|PAUSE_SCHEMA)\b", text):
+                out.append((rel, "uses the rule_loop_view PAUSE_STATE_FILE / PAUSE_SCHEMA constant"))
+            continue
+        for node in ast.walk(ast.parse(text)):
+            if isinstance(node, ast.Call):
+                fn = node.func
+                name = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", "")
+                if (isinstance(fn, ast.Attribute) and fn.attr in _WRITE_ATTRS) or (
+                        name == "open" and _write_mode(node)) or (
+                        isinstance(fn, ast.Attribute) and fn.attr in ("replace", "rename")
+                        and isinstance(fn.value, ast.Name) and fn.value.id == "os"):
+                    out.append((rel, f"a write call ({name}) in the view that only reads"))
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                mods = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                        else [node.module or ""])
+                if _WRITE_IMPORTS & {m.split(".")[0] for m in mods}:
+                    out.append((rel, "imports a module that writes files"))
+    return out
+
+
+def _tree():
+    from tests.test_dashboard_render import INDEX
+
+    src = INDEX.parents[2]                                  # .../src/tbot
+    return {p.relative_to(src).as_posix(): p.read_text(encoding="utf-8")
+            for p in sorted(src.rglob("*.py"))}
+
+
 def test_the_page_said_no_pause_exists_after_one_was_built():
     """The sentence 'No automatic pause exists yet' is a claim about the code. When plan task
     T5.6 lands (a writer of the pause state file, or the switch setting) the page must be
     rewritten, so this fails the build the day it does (the pattern of the Apply-gate guard)."""
-    from tests.test_dashboard_render import INDEX
-
-    src = INDEX.parents[2]                                  # .../src/tbot
     assert "No automatic pause exists yet" in PAGE
-    offenders = []
-    for path in sorted(src.rglob("*.py")):
-        text = path.read_text(encoding="utf-8")
-        rel = path.relative_to(src).as_posix()
-        if "paper_auto_switch_enabled" in text:
-            offenders.append((rel, "defines or reads the paper_auto_switch_enabled setting"))
-        if "paper_auto_switch_state.json" in text and rel != "web/rule_loop_view.py":
-            offenders.append((rel, "names the automatic-pause state file (a writer?)"))
+    offenders = t56_offenders(_tree())
     assert not offenders, (
         "T5.6 exists: rewrite noPauseTail in the page (and the N6 wording) - " + repr(offenders))
+
+
+_NEW_MODULE = "learning/auto_switch.py"
+
+
+@pytest.mark.parametrize("source, why", [
+    ("from tbot.web.rule_loop_view import PAUSE_STATE_FILE\n"
+     "def go(d):\n    (d / PAUSE_STATE_FILE).write_text('{}')\n", "constant"),
+    ("import tbot.web.rule_loop_view as v\nNAME = v.PAUSE_SCHEMA\n", "schema constant"),
+    ("def go(d):\n    (d / 'paper_auto_switch_state.json').write_text('{}')\n", "literal file name"),
+    ("DEFAULTS = {'paper_auto_switch_enabled': False}\n", "setting"),
+])
+def test_a_pause_writer_slipped_past_the_t56_guard(source, why):
+    """P6: the guard saw the literal setting and the literal file name only. A writer that reuses
+    the EXISTING constants (the natural way) passed, and the page kept saying no pause exists."""
+    assert t56_offenders({_NEW_MODULE: source}), why
+
+
+def test_a_pause_writer_inside_the_rule_loop_view_slipped_past_the_t56_guard():
+    base = _tree()[VIEW]
+    assert t56_offenders({VIEW: base}) == [], "the view is a pure reader today"
+    for added in ("\ndef _w(p):\n    p.write_text('{}')\n",
+                  "\ndef _w(p):\n    with open(p, 'w') as f:\n        f.write('{}')\n",
+                  "\ndef _w(p):\n    open(p, mode='a').close()\n",
+                  "\nimport os\n\ndef _w(a, b):\n    os.replace(a, b)\n",
+                  "\nimport tempfile\n"):
+        assert t56_offenders({VIEW: base + added}), added
+
+
+def test_a_reader_was_called_a_pause_writer():
+    """The other side: reads (and ``str.replace``) in the view are not writes."""
+    base = _tree()[VIEW]
+    for added in ("\ndef _r(p):\n    return open(p).read()\n",
+                  "\ndef _r(p):\n    return open(p, 'r').read().replace('a', 'b')\n",
+                  "\ndef _r(p):\n    return p.read_text()\n"):
+        assert t56_offenders({VIEW: base + added}) == [], added
 
 
 def test_the_retired_rules_are_listed_beside_a_standing_cause_only(tmp_path):
