@@ -6680,6 +6680,20 @@ let stripItems=[], stripWatch=null;
 // A pause that was NOT written says PAUSE NOT APPLIED and never claims trading stopped. Nothing
 // here decides: every sentence is built from a field an endpoint served.
 const PAUSE_TAIL="shadow and replay tests continue. Open trades keep their exits.";
+// N6 (20 Nov 2026): what is TRUE while no loop report can pause anything. No automatic pause is
+// built (plan task T5.6): the old sentence "Nothing pauses long_term automatically while there is
+// no loop report" said a report would bring one, and it would not. Each part is said only while
+// it is true: the halts sentence needs the page to have READ paper_halts_off (unknown is not
+// true), and the same-day sale names the setting that turns it off. A test fails the build the
+// day T5.6 lands (test_the_page_said_no_pause_exists_after_one_was_built). No apostrophes.
+function noPauseTail(D){
+  const dd=D&&D.dd;
+  const halts=(dd&&dd.available!==false&&dd.paper_halts_off===true)
+    ?" The paper loss halts are off on paper (your decision of 18 Nov 2026).":"";
+  return " No automatic pause exists yet (plan task T5.6 is not built), so a loop report would not add one."
+    +halts
+    +" Each long_term lot keeps its own stop, its target and its same-day sale (while long_term_same_day_only is on).";
+}
 const TIER_MAX_AGE_S=900;        // a tier the cycle has not re-read for 15 minutes is unknown
 const SWITCH_NOTICE_MS=7*86400*1000;
 function modeCommand(strategy,mode){
@@ -6751,16 +6765,18 @@ function ruleLoopAlerts(D,otherCause){
     small.push({head:"LONG_TERM TIER UNKNOWN",cls:"warn",link:"paper",
       text:"the bot has not published a current live strategy tier, so this page cannot say whether long_term is paused."});
   }
-  // R3b-S3: if the loop dies, the pause can never fire, and nothing else would say so.
+  // R3b-S3 asked for this item so that a dead loop could not hide a pause that never fires. No pause
+  // is built (T5.6), so that reason is void until it is; the item still says the loop has not run, is
+  // old, or cannot be confirmed, and the tail says what is true (noPauseTail).
   if(!rl){
     small.push({head:"Automatic failure check not run",cls:"warn",link:"shadow",
-      text:"/api/rule_loop did not answer, so this page cannot say whether the nightly loop has run. Nothing pauses long_term automatically while there is no loop report."});
+      text:"/api/rule_loop did not answer, so this page cannot say whether the nightly loop has run."+noPauseTail(D)});
   }else if(rl.available===false){
     small.push({head:"Automatic failure check not run",cls:"warn",link:"shadow",
-      text:"no complete loop report is available ("+(rl.note||"no reason given")+"). Nothing pauses long_term automatically while there is no loop report."});
+      text:"no complete loop report is available ("+(rl.note||"no reason given")+"), so this page shows no shadow rule replays."+noPauseTail(D)});
   }else if(rl.stale===true){
     small.push({head:"Automatic failure check not run since "+rl.session_date,cls:"warn",link:"shadow",
-      text:"the newest loop report is for that session; the "+(rl.due_session||"latest")+" session's report was due by "+etStamp(rl.due_by)+". Nothing pauses long_term automatically while there is no loop report."});
+      text:"the newest loop report is for that session; the "+(rl.due_session||"latest")+" session's report was due by "+etStamp(rl.due_by)+", so the shadow rule replays on this page are out of date."+noPauseTail(D)});
   }else if(rl.stale===null){
     small.push({head:"Automatic failure check not confirmed",cls:"warn",link:"shadow",
       text:"this page cannot tell whether the loop report is current ("+(rl.stale_reason||"no reason given")+")."});
@@ -6772,7 +6788,7 @@ function ruleLoopAlerts(D,otherCause){
     const chkStatus=chk&&typeof chk.status==="string"?chk.status:null;
     if(chkStatus!=="ok"&&chkStatus!=="fired"&&chkStatus!=="insufficient"){
       small.push({head:"Automatic failure check not run",cls:"warn",link:"shadow",
-        text:"the "+rl.session_date+" loop report says: "+((chk&&chk.detail)||"no failure check was reported")+". Nothing pauses long_term automatically."});
+        text:"the "+rl.session_date+" loop report says: "+((chk&&chk.detail)||"no failure check was reported")+"."+noPauseTail(D)});
     }
   }
   if(ap&&ap.state==="unreadable"){
