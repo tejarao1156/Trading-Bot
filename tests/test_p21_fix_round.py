@@ -363,7 +363,8 @@ def test_the_new_switch_texts_claimed_more_than_the_code_does():
     assert "at the latest" not in same_day and "tries to sell every lot the day it is bought" in same_day
     assert "no fresh printed bid" in same_day and "overnight" in same_day, same_day
     fast = _SWITCH_WHAT["manual_close_fast_lane"]
-    assert "with no fresh read" in fast and "next cycle" in fast and "sells the lot off one fresh read" not in fast, fast
+    assert "With no fresh read the pass sends nothing" in fast and "the next cycle sells the lot" in fast, fast
+    assert "sells the lot off one fresh read" not in fast, fast
     enabled = _SWITCH_WHAT["long_term_enabled"]
     assert "buys one TSLA call or put" not in enabled and "14 to 90 days" not in enabled, enabled
     assert "long_term_max_fires_per_day" in enabled and "long_term_min_dte" in enabled, enabled
