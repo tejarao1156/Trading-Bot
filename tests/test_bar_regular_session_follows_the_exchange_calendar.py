@@ -186,3 +186,37 @@ def test_a_calendar_failure_was_logged_once_per_date_not_once_per_bar(monkeypatc
         assert _bar(dt.date(2026, 11, 18), 10, 0).is_regular_session is True
         said = [r for r in caplog.records if "could not place" in r.getMessage()]
         assert len(said) == 2, [r.getMessage() for r in caplog.records]
+
+
+def test_the_fallback_marked_a_weekend_bar_as_regular_session(monkeypatch):
+    """M8 of the G2 review: with the calendar down the old clock window was used for EVERY date, so a
+    Saturday 10:00 bar read as regular session (the brief: a weekend is never in session). The fallback now
+    keeps the window for a weekday only. A holiday cannot be told without the calendar and keeps the window
+    (stated, no worse than before)."""
+    import tbot.market_calendar as mc
+
+    def broken(day):
+        raise ValueError("calendar unavailable")
+
+    monkeypatch.setattr(mc, "session_for", broken)
+    assert _bar(SATURDAY, 10, 0).is_regular_session is False
+    assert _bar(dt.date(2026, 11, 22), 10, 0).is_regular_session is False      # a Sunday
+    assert _bar(dt.date(2026, 11, 20), 10, 0).is_regular_session is True       # a Friday: the old window
+    assert _bar(dt.date(2026, 11, 20), 17, 0).is_regular_session is False
+
+
+def test_the_fallback_judged_the_weekend_on_the_bars_own_eastern_day(monkeypatch):
+    """Friday 21:00 Eastern is Saturday 02:00 UTC: the weekday is the Eastern one, never the UTC one."""
+    import tbot.market_calendar as mc
+
+    def broken(day):
+        raise ValueError("calendar unavailable")
+
+    monkeypatch.setattr(mc, "session_for", broken)
+    friday_evening_utc = Bar(ts=dt.datetime(2026, 11, 21, 2, 0, tzinfo=dt.UTC), open=1, high=1, low=1,
+                             close=1, volume=1)
+    assert friday_evening_utc.ts.astimezone(ET).date() == dt.date(2026, 11, 20)
+    assert friday_evening_utc.is_regular_session is False        # 21:00 on a Friday: outside the window
+    saturday_morning_utc = Bar(ts=dt.datetime(2026, 11, 21, 15, 0, tzinfo=dt.UTC), open=1, high=1, low=1,
+                               close=1, volume=1)                 # Saturday 10:00 Eastern
+    assert saturday_morning_utc.is_regular_session is False

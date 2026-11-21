@@ -151,9 +151,12 @@ class Bar:
 
         When the calendar cannot place the date (an error from the library, a
         stamp it cannot read) the answer is the old 09:30-16:00 clock window and
-        the failure is logged once per date. That is a stated assumption, not a
-        silent one: it is exactly what every date got before, so a calendar
-        outage cannot remove a working chart read.
+        the failure is logged once per date, with one change: a Saturday or a
+        Sunday (the bar's own Eastern day) is never in session, calendar or not.
+        That is a stated assumption, not a silent one: for a weekday it is exactly
+        what every date got before, so a calendar outage cannot remove a working
+        chart read. A holiday cannot be told without the calendar and keeps the
+        window.
         """
         local = self.ts.astimezone(ET)
         try:
@@ -164,7 +167,10 @@ class Bar:
                 _CALENDAR_FAILURES_LOGGED.add(day)
                 log.warning("bar session: the exchange calendar could not place "
                             "%s (%s: %s); using the 09:30-16:00 clock window "
-                            "for that date", day, type(exc).__name__, exc)
+                            "for that date (a weekend is never in session)",
+                            day, type(exc).__name__, exc)
+            if local.weekday() >= 5:
+                return False  # a weekend is never in session, calendar or not (M8 of the G2 review)
             t = local.time()
             return dt.time(9, 30) <= t < dt.time(16, 0)
         if bounds is None:
