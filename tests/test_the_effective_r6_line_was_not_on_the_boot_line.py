@@ -20,6 +20,7 @@ import pytest
 
 from tbot.app import _report_cost_gate
 from tbot.config import DEFAULTS, load_config
+from tbot.paper_trading.compute.long_term import profile_from_config
 from tbot.risk.cost_gate import cost_gate, cost_gate_reading, long_term_spread_line
 
 
@@ -56,12 +57,48 @@ def test_the_line_is_the_line_r6_applies(tp, mult):
     assert cost_gate(over, ask, config, stated_target=target, long_term=True).ok is False
 
 
-@pytest.mark.parametrize("bad", [None, 0, -0.1, float("nan"), float("inf"), True, "0.15"])
-def test_an_unreadable_take_profit_is_unknown_not_a_line(bad):
-    """Unknown is not zero: the sentence says so and the fraction is None."""
+OUT_OF_RANGE = [0.9, 0.0, 0, -0.1, None, float("nan"), float("inf"), True, "0.15", "abc", 0.04, 0.31]
+
+
+@pytest.mark.parametrize("bad", OUT_OF_RANGE)
+def test_the_boot_line_read_a_take_profit_r6_does_not_apply(bad):
+    """M4 of the G2 review: the line was built from the RAW setting while R6 judges the entry against
+    ``profile_from_config(config).take_profit_fraction``, which is the shipped 15 percent for a value outside
+    0.05 to 0.30, for zero, negatives, None, strings and NaN. A raw 0.9 printed 22.50% for a line R6 holds at
+    3.75%. The line is now built from the profile the entry is priced with, and R6 itself holds it on both
+    sides: a round trip at the line passes, a cent over it does not, with the target built the way
+    ``_long_term_intents`` builds it (``take_profit_fraction * ask * 100``)."""
     config = {**load_config({}), "long_term_take_profit_fraction": bad}
+    applied = profile_from_config(config).take_profit_fraction
+    assert applied == pytest.approx(0.15), "the premise: R6's input falls back to the shipped value"
     line = long_term_spread_line(config)
-    assert line["fraction"] is None and "unknown" in line["text"]
+    assert line["fraction"] == pytest.approx(applied / config["target_friction_multiple"]) == pytest.approx(0.0375)
+    ask = 4.10
+    premium = ask * 100.0
+    target = applied * ask * 100.0
+    at = premium * line["fraction"]
+    assert cost_gate(at, ask, config, stated_target=target, long_term=True).ok is True
+    assert cost_gate(at + 0.05, ask, config, stated_target=target, long_term=True).ok is False
+
+
+@pytest.mark.parametrize("bad", [0.9, 0.0, None, float("nan")])
+def test_the_boot_log_and_the_reading_say_the_line_r6_applies(bad, caplog):
+    """The two readers of the line (the boot log and the Switches payload's ``cost_gate`` reading) agree
+    for the four values the reviewer named, and the sentence says the setting was not used."""
+    config = {**load_config({}), "long_term_take_profit_fraction": bad}
+    with caplog.at_level(logging.INFO, logger="tbot"):
+        _report_cost_gate(config, dict(config), {}, {})
+    said = [r.getMessage() for r in caplog.records if "long_term R6 spread line" in r.getMessage()]
+    assert len(said) == 1 and "3.75%" in said[0], said
+    assert "22.50%" not in said[0]
+    reading = cost_gate_reading(config, None)["long_term_spread_line"]
+    assert reading["fraction"] == pytest.approx(0.0375) and reading["text"] == said[0]
+    assert "not used" in reading["text"], reading["text"]
+
+
+def test_a_take_profit_in_range_says_nothing_about_a_fallback():
+    line = long_term_spread_line({**load_config({}), "long_term_take_profit_fraction": 0.20})
+    assert line["fraction"] == pytest.approx(0.05) and "not used" not in line["text"]
 
 
 def test_a_zero_multiple_is_unknown_not_a_line():

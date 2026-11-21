@@ -862,32 +862,44 @@ def _friday_reading(config: Mapping[str, Any], sources: Mapping[str, str] | None
 def long_term_spread_line(config: Mapping[str, Any]) -> dict[str, Any]:
     """The effective R6 line for a ``long_term`` entry, as a share of the premium (L-C7; READING ONLY).
 
-    R6 judges a ``long_term`` entry against its OWN target, ``long_term_take_profit_fraction`` of the
-    premium (``cost_gate(long_term=True)``: the ladder's +50% rung and the quick-profit tier do not
-    apply), at ``target_friction_multiple``. A round trip clears when ``friction * multiple <= target``,
-    that is, when ``friction / premium <= take_profit_fraction / multiple``: 3.75 percent of the premium
-    at the shipped 15 percent and 4. The boot log and the Switches page said only the fixed dollar line
-    ($3.00, the quick-profit tier over the multiple), which does not bind a ``long_term`` contract: the
-    20 Nov review found the percentage line was the one that refused $1,000 contracts.
+    R6 judges a ``long_term`` entry against its OWN target (``cost_gate(long_term=True)``): the take-profit
+    fraction the entry is priced with, at ``target_friction_multiple``. A round trip clears when
+    ``friction * multiple <= target``, that is, when ``friction / premium <= take_profit_fraction /
+    multiple``: 3.75 percent of the premium at the shipped 15 percent and 4. The boot log and the Switches
+    page said only the fixed dollar line ($3.00, the quick-profit tier over the multiple), which does not
+    bind a ``long_term`` contract: the 20 Nov review found the percentage line was the one that refused
+    $1,000 contracts.
+
+    **The fraction is the profile's, never the raw setting (M4 of the G2 review).** The entry's target is
+    ``profile_from_config(config).take_profit_fraction * ask * 100`` (``app._long_term_intents``), and that
+    reader falls back to the shipped 15 percent for a value outside 0.05 to 0.30, for zero, negatives, None,
+    strings and NaN, and logs the garbage value once. A raw 0.9 used to print a 22.50 percent line for a
+    line R6 holds at 3.75. When the setting is not the value in use the sentence says so.
 
     This function decides nothing and is called by no rule: it is the same arithmetic as
     :func:`cost_gate`, written out for display, and ``tests/test_the_effective_r6_line_was_not_on_the_boot_line.py``
     holds it to that function at the line, on both sides. ``fraction`` is ``None`` (and the sentence says
-    why) when either input is missing, not finite or not positive: unknown is not zero.
+    why) only when the multiple is not a positive number: unknown is not zero.
     """
+    from tbot.paper_trading.compute.long_term import profile_from_config
+
     mult = _multiple(config)
+    tp = float(profile_from_config(config).take_profit_fraction)
     raw = config.get("long_term_take_profit_fraction", DEFAULTS["long_term_take_profit_fraction"])
-    tp = (float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool)
-          and math.isfinite(raw) and raw > 0 else None)
-    if tp is None or not math.isfinite(mult) or mult <= 0:
+    in_use = (isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw)
+              and float(raw) == tp)
+    if not math.isfinite(mult) or mult <= 0:
         return {"fraction": None, "take_profit_fraction": tp, "multiple": mult,
-                "text": ("long_term R6 spread line: unknown (the take-profit fraction or the "
-                         "friction multiple is not a positive number)")}
+                "text": ("long_term R6 spread line: unknown (the friction multiple is not a positive "
+                         "number)")}
     line = tp / mult
+    note = ("" if in_use else
+            f"; the setting {raw!r} is not used (outside 0.05 to 0.30 or not a number), the strategy "
+            f"takes the shipped {tp * 100:g}%")
     return {"fraction": line, "take_profit_fraction": tp, "multiple": mult,
             "text": (f"long_term R6 spread line: a round trip may cost at most {line * 100:.2f}% of "
                      f"the premium ({tp * 100:g}% take-profit / multiple {mult:g}); on a $1,000 "
-                     f"contract that is ${line * 1000:.2f} of friction")}
+                     f"contract that is ${line * 1000:.2f} of friction{note}")}
 
 
 def cost_gate_reading(config: Mapping[str, Any],
