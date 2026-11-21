@@ -6438,6 +6438,23 @@ function capitalAccountRows(acct){
   }
   return rows;
 }
+// UIS-2 (20 Nov 2026): the age of the OLDEST mark the equity rests on, beside the number. The API
+// serves `mark_age_s`, `mark_stale` and `mark_source` on /api/account whenever a held lot has a mark
+// (api.py, "the book is exactly as old as its OLDEST mark"); the Equity row drew the number alone, so
+// a four-minute-old mark read as live. A key that is ABSENT with a lot held is "not served", never
+// "fresh"; a flat book has no mark to date and says nothing; a null age is "age unknown" and stale.
+function equityMarkAge(acct){
+  const held=Number(acct.open_positions)||0;
+  if(!("mark_age_s" in acct)){
+    return held>0?' <span class="muted" style="font-size:9.5px;color:var(--warn)">mark age not served</span>':"";
+  }
+  const stale=acct.mark_stale===true;
+  const live=acct.mark_source==="watch"?"live ":"";
+  const text=acct.mark_age_s==null?"mark age unknown":(live+durText(acct.mark_age_s)+" old");
+  const title=acct.marked_at?`oldest mark taken at ${etStamp(acct.marked_at)}`:"the oldest mark has no recorded time";
+  return ` <span class="muted" style="font-size:9.5px${stale||acct.mark_age_s==null?";color:var(--warn)":""}" `
+    +`title="${esc(title)}">${text}${stale?" · stale":""}</span>`;
+}
 function renderAccount(acct){
   const dl=$("account");
   if(!acct||!acct.available){
@@ -6484,7 +6501,7 @@ function renderAccount(acct){
       +(fb.label!=null ? esc(fb.label) : "basis label not served by this process yet")
       +`</span>` : "";
   const unpriced=(acct.unpriceable||[]).length;
-  kv(dl,[["Equity",money(acct.equity)
+  kv(dl,[["Equity",money(acct.equity)+equityMarkAge(acct)
         +(realOnly?' <span class="muted">counts Webull paper fills only</span>':"")],
     ["Cash",money(acct.cash)],
     ...pnlRows,

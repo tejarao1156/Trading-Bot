@@ -5,6 +5,8 @@ what it drew. None greps the page for a substring (see page_harness.py).
 Every payload below is built by hand from the shape the API serves today;
 where a text is written by the API, the test imports it from the API.
 """
+import re
+
 from tests.page_harness import js, run_page
 
 MINUS = "\N{MINUS SIGN}"       # the page draws its minus as U+2212
@@ -226,3 +228,35 @@ __out={{none: freshSummary({js(fresh)}),
         "a correction that moved no mark was drawn as a $0.00 correction on a held contract"
     assert "no mark was corrected" in out["none"]
     assert "$0.40 on one held contract" in out["some"]
+
+
+# ------------------------------------------------------------------ UIS-2
+def _account(**kw):
+    acct = {"available": True, "equity": 3280.57, "cash": 1280.57, "fees_paid": 11.43,
+            "realised_pnl": 1292.0, "open_positions": 2, "unpriceable": [],
+            "friction_today": 10.0, "friction_budget": 50.0, "float_equity": 2000.0,
+            "reserve": 1280.57}
+    acct.update(kw)
+    return acct
+
+
+def _equity_cell(tmp_path, acct):
+    out = _run(tmp_path, f"renderAccount({js(acct)}); __out=__els['account'].innerHTML;")
+    return re.search(r">Equity</dt><dd[^>]*>(.*?)</dd>", out, re.S).group(1)
+
+
+def test_the_equity_was_drawn_without_the_age_the_api_served(tmp_path):
+    """`/api/account` serves the age of the oldest mark behind the equity and whether it is
+    stale; the Equity row drew the number alone, so a four-minute-old mark read as live."""
+    stale = _equity_cell(tmp_path, _account(mark_age_s=252.0, mark_stale=True,
+                                            mark_source="cycle", marked_at="2026-11-20T15:56:00-05:00"))
+    assert "4 min old" in stale and "stale" in stale, stale
+    fresh = _equity_cell(tmp_path, _account(mark_age_s=9.0, mark_stale=False, mark_source="watch"))
+    assert "9 s old" in fresh and "stale" not in fresh, fresh
+    unknown = _equity_cell(tmp_path, _account(mark_age_s=None, mark_stale=True,
+                                              mark_source="cycle"))
+    assert "age unknown" in unknown, "an unknown mark age was drawn as nothing"
+    flat = _equity_cell(tmp_path, _account(open_positions=0))
+    assert "old" not in flat and "unknown" not in flat, "a flat book has no mark to date"
+    unserved = _equity_cell(tmp_path, _account(open_positions=2))
+    assert "mark age not served" in unserved, "an API without the field read as a fresh book"
