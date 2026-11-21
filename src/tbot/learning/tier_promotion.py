@@ -75,7 +75,6 @@ __all__ = [
     "strategy_group_of",
     "strategy_outcomes_since_version",
     "tier_from_mode",
-    "what_if_rows_not_filled",
 ]
 
 # ---------------------------------------------------------------------- strategy groups
@@ -414,16 +413,6 @@ def _split_by_filled_entry(conn: sqlite3.Connection, strategy: str,
             del candidates[best[1]]
             kept.append(row)
     return kept, unfilled
-
-
-def what_if_rows_not_filled(conn: sqlite3.Connection, strategy: str) -> int:
-    """How many resolved what-if rows of ``strategy``'s CURRENT window had no filled entry order
-    and so are not graded trades (LEARN-3). 0 for a strategy that places no order from a shadow
-    row. For a reason text or a report that says what was left out and how much."""
-    if strategy not in STRATEGY_TAGS:
-        raise ValueError(f"{strategy!r} is not a known strategy ({sorted(STRATEGY_TAGS)})")
-    _, started_at = current_parameter_version(conn, strategy)
-    return len(_split_graded_rows(conn, strategy, window_start=started_at)[1])
 
 
 def _graded_rows(conn: sqlite3.Connection, strategy: str, *,

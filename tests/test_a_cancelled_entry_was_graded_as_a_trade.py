@@ -66,7 +66,7 @@ def test_a_cancelled_entry_was_graded_as_a_trade(conn):
         "only the row whose entry order filled is a trade")
     snap = tp.compute_eligibility(conn, "long_term", now=AT + dt.timedelta(hours=8))
     assert snap.trades == 1
-    assert tp.what_if_rows_not_filled(conn, "long_term") == 2
+    assert snap.unfilled_what_if == 2, "the cancelled order's row and the row with no order"
 
 
 def test_a_shadow_strategy_never_needs_an_order(conn):
@@ -75,7 +75,8 @@ def test_a_shadow_strategy_never_needs_an_order(conn):
                 pnl_dollars=5.0)
     assert len(tp.strategy_outcomes_since_version(conn, "opening_drive")) == 1
     assert len(tp.strategy_outcomes_since_version(conn, "macd_rsi")) == 1
-    assert tp.what_if_rows_not_filled(conn, "opening_drive") == 0
+    snap = tp.compute_eligibility(conn, "opening_drive", now=AT + dt.timedelta(hours=8))
+    assert snap.unfilled_what_if == 0
 
 
 def test_another_strategys_filled_order_did_not_make_a_long_term_row_a_trade(conn):
