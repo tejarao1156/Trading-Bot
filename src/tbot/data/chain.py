@@ -346,7 +346,20 @@ class OptionQuote:
     call a failed solve a measurement (``iv_known`` is the flag that says the solve failed there). A source
     that starts to say sets all three beside the value. No reader reads them yet; ``quote_overlay`` keeps
     whatever the quote it merges into carried, so an overlaid greek set (``field_sources`` names it) leaves
-    them as they were."""
+    them as they were.
+
+    A published NaN or infinity is NOT a published greek: the producer sets the flag False for one (the
+    float is whatever it always was)."""
+
+    last_known: bool | None = None
+    """Whether :attr:`last` is a TRADE price the vendor published, or a stand-in (DATA-8 review S5, 21 Nov
+    2026; record only). **False** when the producer built ``last`` from something that is not a last trade:
+    the Webull parse reads ``price or close or 0.0``, so with no usable ``price`` the float is the PREVIOUS
+    CLOSE (a positive number) or the stand-in 0.0, and a close is not a last trade. ``True`` when ``last`` is
+    the vendor's own finite, positive price. **None when the producer does not say** (every other source),
+    and the book then judges the float alone (finite and above zero). The float itself never changes
+    (``compute.contracts`` reads ``q.mid or q.last`` and ``compute.flow`` reads ``q.last``): only the option
+    book reads this, and stores NULL in ``last`` when it is False."""
 
     # ---- derived, and deliberately not stored twice ----
     def source_of(self, field: str) -> str | None:

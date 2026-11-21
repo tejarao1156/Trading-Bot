@@ -100,6 +100,52 @@ def test_a_null_greek_was_called_published(greek):
     assert getattr(q, f"{greek}_known") is False
 
 
+@pytest.mark.parametrize("greek", GREEKS)
+@pytest.mark.parametrize("raw", ["nan", float("nan"), "inf", float("inf"), "-inf"])
+def test_a_published_nan_greek_was_called_published(greek, raw):
+    """``_f`` turns the text "nan" into a float NaN, which is not ``None``: the flag read True for a figure
+    that is not a number. A published NaN or infinity is not a published greek."""
+    q = _from_webull(_webull_row(**{greek: raw}))
+    assert getattr(q, f"{greek}_known") is False, f"{greek}={raw!r} was reported as published"
+    for other in GREEKS:
+        if other != greek:
+            assert getattr(q, f"{other}_known") is True
+
+
+def test_yesterdays_close_was_stored_as_a_last_trade():
+    """Review S5. The Webull parse reads ``last`` as ``price or close or 0.0``. When the vendor has no
+    trade price the float is the PREVIOUS CLOSE, a positive number, and the writer kept it as a price. A
+    close is not a last trade: the float stays what it was (nothing that reads a quote changes), the quote
+    says it is not a trade price, and the book stores NULL."""
+    row = _webull_row(price=None, close=4.2)
+    q = _from_webull(row)
+    assert q.last == 4.2, "the float must not move: readers of a quote still get the close"
+    assert q.last_known is False
+    [stored] = band_rows(_snap([q]), ASOF)
+    assert stored["last"] is None, "yesterday's close was stored as the last trade"
+
+    for variant in (_webull_row(price=0.0, close=4.2), _webull_row(price="nan", close=4.2),
+                    _webull_row(price=None, close=None), _webull_row(price=-1.0, close=4.2)):
+        v = _from_webull(variant)
+        assert v.last_known is False
+        assert band_rows(_snap([v]), ASOF)[0]["last"] is None
+
+
+def test_a_published_trade_price_was_dropped_for_the_close():
+    """The control: a published price is the last, whatever the close is, and is stored."""
+    q = _from_webull(_webull_row(price=9.7, close=4.2))
+    assert q.last == 9.7 and q.last_known is True
+    assert band_rows(_snap([q]), ASOF)[0]["last"] == 9.7
+
+
+def test_a_source_that_never_says_its_last_was_stored_as_not_a_trade():
+    """Cboe, Nasdaq, Yahoo leave ``last_known`` None: the book keeps its price as before (and a zero
+    is still NULL by the rule above)."""
+    q = _quote(last=8.31)
+    assert q.last_known is None
+    assert band_rows(_snap([q]), ASOF)[0]["last"] == 8.31
+
+
 def test_a_source_that_never_says_was_stored_as_having_published_its_greeks():
     """Cboe, Nasdaq and Yahoo do not set the three flags: ``None``, stored as NULL. Never True: a
     default of True would say every greek of a failed Nasdaq solve was a measurement."""
@@ -227,7 +273,7 @@ def test_the_vendors_name_for_a_stamp_was_a_trade_time():
 def test_the_new_fields_are_defaulted_and_last_in_the_quote():
     """Constructing a quote the old way still works, and the fields come after every existing one."""
     names = list(OptionQuote.__dataclass_fields__)
-    assert names[-3:] == list(FLAGS)
-    assert all(OptionQuote.__dataclass_fields__[f].default is None for f in FLAGS)
+    assert names[-4:] == [*FLAGS, "last_known"]
+    assert all(OptionQuote.__dataclass_fields__[f].default is None for f in (*FLAGS, "last_known"))
     q = dataclasses.replace(_quote(), delta_known=False)
     assert q.delta_known is False and q.gamma_known is None
