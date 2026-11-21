@@ -82,9 +82,12 @@ def test_the_tracer_is_armed_once_after_the_tick_and_cancelled_at_the_end(monkey
     real_arm = app_module.faulthandler.dump_traceback_later
     real_cancel = app_module.faulthandler.cancel_dump_traceback_later
 
+    armed_with: list[tuple] = []
+
     def arm(timeout, repeat=False, file=None, exit=False):
+        # Recorded, not asserted here: the guard around this call would swallow an assertion.
         rig.calls.append("ARM")
-        assert timeout == SHORT and repeat is False and exit is False
+        armed_with.append((timeout, repeat, exit))
         return real_arm(timeout, repeat=repeat, file=file, exit=exit)
 
     def cancel():
@@ -96,6 +99,7 @@ def test_the_tracer_is_armed_once_after_the_tick_and_cancelled_at_the_end(monkey
     rig.cycle()
 
     calls = rig.calls
+    assert armed_with == [(SHORT, False, False)], armed_with     # one dump, never repeating, no exit
     assert calls.count("ARM") == 1, calls
     assert calls.index("ARM") < calls.index("_record_history"), "armed after the first tail step"
     assert calls.index("ARM") > calls.index("_apply_manual_close_requests"), "armed before the tick"
