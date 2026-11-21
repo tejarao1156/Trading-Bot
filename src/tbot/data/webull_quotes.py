@@ -1919,6 +1919,15 @@ QQQ (`docs/audit/webull-premarket-probe-2026-10-05.json`), was removed on 20 Nov
 operator does not want the watcher on SPY or QQQ, and a category that is not listed is not asked,
 whoever calls. Anything else is not asked."""
 
+SHADOW_BARS_SYMBOLS = ("TSLA",)
+"""The symbols the record-only bars lane may ask for: TSLA, the one symbol the MACD/RSI watcher
+still watches (N13, 20 Nov 2026). The lane had a list of categories and no list of symbols, so
+``shadow_bars_fetch("SPY", category="US_STOCK")`` would still have reached the SDK, and the
+operator does not want SPY or QQQ requests. Matched exactly, with no case folding or trimming: a
+symbol that is not on the list is refused, never corrected. To watch another symbol, add it here in
+a reviewed change; ``tbot.data.watch_bars.SYMBOL_CATEGORY`` is the watcher's own map and must agree
+(``tests/test_the_watcher_lane_asked_for_a_symbol_other_than_tsla.py``)."""
+
 SHADOW_BARS_SESSIONS = ("RTH", "PRE,RTH")
 """``RTH`` sends exactly the request the TSLA bars book sends (no session field). ``PRE,RTH``
 adds the venue's ``trading_sessions`` parameter (the 5 Oct probe sent it and the venue tagged
@@ -3254,7 +3263,7 @@ class WebullQuotes:
     def shadow_bars_fetch(self, symbol: str, count: int = 200, *,
                           now: dt.datetime, category: str = "US_STOCK",
                           sessions: str = "RTH") -> BarFetch | None:
-        """One 1-minute bars request for the RECORD-ONLY watcher: any symbol, its own breaker.
+        """One 1-minute bars request for the RECORD-ONLY watcher: TSLA only, its own breaker.
 
         **Why a method of its own and not ``stock_bars_fetch``.** ``stock_bars_fetch`` is the
         TSLA bars book's reader, with the TSLA bars breaker: one HTTP 429 on it shuts the bars
@@ -3264,8 +3273,9 @@ class WebullQuotes:
         client, no new host) and shares NO failure state:
         ``test_a_watcher_429_opened_the_tsla_breaker``.
 
-        ``category`` is the venue's (``US_STOCK`` for TSLA); anything outside
-        :data:`SHADOW_BARS_CATEGORIES` is not asked. ``sessions`` ``RTH`` is the request the TSLA
+        ``symbol`` must be on :data:`SHADOW_BARS_SYMBOLS` (TSLA) and ``category`` is the venue's
+        (``US_STOCK`` for TSLA); anything outside :data:`SHADOW_BARS_CATEGORIES` is not asked, and
+        a symbol that is not listed is refused before any request. ``sessions`` ``RTH`` is the request the TSLA
         book sends; ``PRE,RTH`` adds the venue's ``trading_sessions`` and keeps the rows the
         venue tags ``PRE`` as well (the pre-market analysis; the series then holds extended-hours
         minutes, which the rule itself never reads). ``None`` when nothing was read: an empty
@@ -3274,7 +3284,8 @@ class WebullQuotes:
         never retries.
         """
         _require_aware(now, "now")
-        if not symbol or category not in SHADOW_BARS_CATEGORIES \
+        if not symbol or symbol not in SHADOW_BARS_SYMBOLS \
+                or category not in SHADOW_BARS_CATEGORIES \
                 or sessions not in SHADOW_BARS_SESSIONS:
             return None
         if self._shadow_bars_breaker_open():

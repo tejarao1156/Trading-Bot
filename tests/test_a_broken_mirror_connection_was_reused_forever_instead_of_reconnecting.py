@@ -89,6 +89,11 @@ def test_the_next_connect_dials_fresh_after_a_query_broke_the_link():
     ``connect()`` must attempt a real dial rather than reusing nothing."""
     mirror = _mirror_with_broken_connection()
     mirror._query("SELECT 1")  # breaks the link, per the test above
+    # A drop now holds the next dial off `retry_base_s` (review D2, 20 Nov 2026), so a link that
+    # dials fine and then dies is not redialled in every cycle; the cycle that follows is a
+    # `retry_base_s` later. What this test guards is unchanged: the dead object is not reused.
+    import time
+    mirror.clock = lambda: time.monotonic() + mirror.retry_base_s + 1.0
 
     with patch("psycopg.connect") as fake_connect:
         fake_connect.side_effect = OSError("still no network")
