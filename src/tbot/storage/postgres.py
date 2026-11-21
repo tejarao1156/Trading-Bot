@@ -353,29 +353,50 @@ def _utc_now() -> dt.datetime:
     return dt.datetime.now(dt.UTC)
 
 
+_LINK_SQLSTATES = ("08", "57P01", "57P02", "57P03", "XX")
+"""The SQLSTATEs that say the CONNECTION is gone: class 08 (connection exception), 57P01 to 57P03
+(admin shutdown, crash shutdown, cannot connect now) and class XX (internal error: a pooler that
+lost its backend says this). Every other SQLSTATE is the server ANSWERING on a live link, however
+unwelcome the answer (``QueryCanceled`` 57014, ``DiskFull`` 53100, ``DeadlockDetected`` 40P01,
+``LockNotAvailable`` 55P03, a row too big 54000, a refused value 22/23, a missing object 42)."""
+
+_LINK_SEVERITIES = ("FATAL", "PANIC")
+"""A server error whose own severity says the backend ended the session (an idle-in-transaction
+timeout 25P03, an idle-session timeout 57P05): the connection is gone whatever its class."""
+
+
 def _link_error(exc: BaseException) -> bool:
-    """Whether a failed statement says the *connection* is bad, not the row.
+    """Whether a failed statement says the *connection* is bad, not the row or the statement.
 
-    **Postgres answering "no" is a live link** (a refused value, a missing
-    column or table: the session is fine and the row is the problem). What is not
-    a live link: a transport or session error. Those are psycopg's
-    ``OperationalError`` and ``InterfaceError`` (which carry the live messages
-    ``Can't assign requested address`` and ``another command is already in
-    progress``), any ``OSError`` (a cut socket, a timeout), and, for an error
-    class this does not know, the words those errors use.
+    **A server that answered is a live link.** In psycopg 3 ``OperationalError`` is also the parent
+    of codes Postgres sends on a healthy connection (``QueryCanceled``, ``DiskFull``,
+    ``DeadlockDetected``, ``LockNotAvailable``, ``ProgramLimitExceeded``), so the class is not
+    evidence by itself. The rule, in order:
 
-    Live 20 Nov 2026 (OPS-1 = RULES-9): the mirror asked ``.closed`` and nothing
-    else, psycopg left ``.closed`` False on a poisoned connection, and it was
-    kept, and read "connected", for 4 hours. Wrong in the other direction costs
-    one redial; wrong in this one cost the night. A data error (SQLSTATE class
-    22), an integrity violation (23) or a missing object (42) is never a link
-    error here, so a poison row is still stepped over and not retried for ever.
+    1. an ``OSError`` or ``EOFError`` (a cut socket, the 10 s statement cut's ``TimeoutError``): dead;
+    2. an error that carries a SQLSTATE came from the server: dead only for a connection class
+       (:data:`_LINK_SQLSTATES`) or a FATAL or PANIC severity (:data:`_LINK_SEVERITIES`), live
+       otherwise;
+    3. an error with NO SQLSTATE did not come from the server. psycopg's ``OperationalError`` and
+       ``InterfaceError`` are the client's word for a broken session (they carry the live messages
+       ``Can't assign requested address`` and ``another command is already in progress``), and for
+       an error class this module does not know, the words those messages use.
+
+    Live 20 Nov 2026 (OPS-1 = RULES-9): the mirror asked ``.closed`` and nothing else, psycopg left
+    ``.closed`` False on a poisoned connection, and it was kept, and read "connected", for four
+    hours. Wrong in the other direction is not free either (review D1): a cancelled multi-row INSERT
+    used to be split by the per-row fallback and copied, and a ``DiskFull`` drain used to keep its
+    connection; calling those a dead link stopped the batch, redialled every cycle and copied
+    nothing.
     """
-    state = str(getattr(exc, "sqlstate", "") or "")
-    if state[:2] in ("22", "23", "42"):
-        return False
     if isinstance(exc, OSError | EOFError):
         return True
+    state = str(getattr(exc, "sqlstate", "") or "")
+    if state:
+        if state.startswith(_LINK_SQLSTATES):
+            return True
+        severity = getattr(getattr(exc, "diag", None), "severity_nonlocalized", None)
+        return str(severity or "").upper() in _LINK_SEVERITIES
     if any(c.__name__ in _LINK_ERROR_CLASSES for c in type(exc).__mro__):
         return True
     text = str(exc).lower()
