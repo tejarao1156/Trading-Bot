@@ -3557,7 +3557,8 @@ def _unpriced_symbols(book, marks: Mapping[str, float] | None) -> list[str]:
     return sorted(set(book.unpriceable(marks)))
 
 
-def _webull_mandate(state: DashboardState, positions: list[dict]) -> dict[str, Any]:
+def _webull_mandate(state: DashboardState, positions: list[dict],
+                    marks: Mapping[str, float] | None = None) -> dict[str, Any]:
     """The operator's $1,000, and what is left of it.
 
     ``capital`` is the mandate from configuration -- the money the operator said
@@ -3576,6 +3577,13 @@ def _webull_mandate(state: DashboardState, positions: list[dict]) -> dict[str, A
     field rather than folded into ``committed`` or ignored. Folding them in
     would attribute another venue's risk to this one; ignoring them would make
     ``remaining`` overstate what is free.
+
+    ``marks`` (P-5, UIS-3, 21 Nov 2026) is the mapping every other panel of the same request was priced
+    with: the fresher DATED mark per contract, the cycle's or the held watch's
+    (:func:`_marks_with_watch`). ``equity`` and ``float_equity`` here used the cycle's marks alone while
+    ``/api/positions`` and ``/api/account`` used the watch's, so two panels priced one lot two ways. With no
+    mapping given the cycle's marks are used, exactly as before. Display only: the engine's drawdown and
+    kill-switch gates read the cycle's marks (see ``/api/drawdown``, which says so).
     """
     pf = state.portfolio
     # ONE instant. `Portfolio.book` is the account at one moment and its own
@@ -3597,7 +3605,8 @@ def _webull_mandate(state: DashboardState, positions: list[dict]) -> dict[str, A
     if book is not None:
         elsewhere = sum(p.cost_basis() for p in book.open_positions
                         if not _is_webull(p.venue))
-    marks = state.view.marks
+    if marks is None:
+        marks = state.view.marks
     # api-1#5: named, not hidden inside `equity`'s at-cost fallback. See
     # `_unpriced_symbols`.
     unpriced = _unpriced_symbols(book, marks)
@@ -3713,7 +3722,8 @@ def _venue_halt(state: DashboardState) -> dict[str, Any]:
     return {"halted": False, "reason": None, "basis": None}
 
 
-def _webull_positions(state: DashboardState) -> list[dict[str, Any]]:
+def _webull_positions(state: DashboardState, marks: Mapping[str, float] | None = None,
+                      wmeta=None) -> list[dict[str, Any]]:
     """Open positions this venue is holding, priced off one cycle's marks.
 
     ``state.view.marks`` rather than ``state.marks``: read twice from the live
@@ -3721,10 +3731,11 @@ def _webull_positions(state: DashboardState) -> list[dict[str, Any]]:
     how much of the mandate is committed must not mark half its book on one
     cycle and half on another.
     """
-    return _positions_where(state, lambda venue: _is_webull(venue))
+    return _positions_where(state, lambda venue: _is_webull(venue), marks, wmeta)
 
 
-def _unrecorded_venue_positions(state: DashboardState) -> list[dict[str, Any]]:
+def _unrecorded_venue_positions(state: DashboardState, marks: Mapping[str, float] | None = None,
+                                wmeta=None) -> list[dict[str, Any]]:
     """Open positions whose venue was never recorded, flagged as such.
 
     Not Webull's -- nobody can say that -- and not this process's either, so a
@@ -3733,23 +3744,35 @@ def _unrecorded_venue_positions(state: DashboardState) -> list[dict[str, Any]]:
     ``app._held_away_venues`` contradicts by counting exactly these as held
     away (BLIND-RUN-BCD-W5, survivor 0).
     """
-    rows = _positions_where(state, _venue_unrecorded)
+    rows = _positions_where(state, _venue_unrecorded, marks, wmeta)
     for row in rows:
         row["venue_unknown"] = True
     return rows
 
 
-def _positions_where(state: DashboardState, keep) -> list[dict[str, Any]]:
+def _positions_where(state: DashboardState, keep, marks: Mapping[str, float] | None = None,
+                     wmeta=None) -> list[dict[str, Any]]:
+    """Open positions of one kind of venue, priced with ONE mapping.
+
+    P-5 (UIS-3, 21 Nov 2026): ``marks`` and ``wmeta`` are what :func:`_marks_with_watch` returned for the request
+    (the fresher DATED mark per contract, and the age keys that say whose it is). The Webull table priced a lot off
+    the cycle while ``/api/positions`` priced the same lot off the watch. With neither given the cycle's marks are
+    used and no age key is added, exactly as before."""
     pf = state.portfolio
     if pf is None:
         return []
-    marks = state.view.marks
+    if marks is None:
+        marks = state.view.marks
     out = []
     for pos in pf.open_positions:
         if not keep(pos.venue):
             continue
         mark = marks.get(pos.occ_symbol)
+        age = ({k: v for k, v in wmeta(pos.occ_symbol).items()
+                if k in ("mark_source", "mark_age_s", "mark_stale", "marked_at")}
+               if wmeta is not None else {})
         out.append({
+            **age,
             "symbol": pos.occ_symbol,
             "quantity": pos.quantity,
             "entry": pos.avg_cost,
@@ -10428,6 +10451,42 @@ def _marks_with_watch(state: DashboardState, view: CycleView, now: dt.datetime):
     return marks, meta
 
 
+def _drawdown_marks_note(state: DashboardState, pf, now: dt.datetime) -> dict[str, Any]:
+    """Where the Drawdown panel's marked figures came from, for ``/api/drawdown`` (P-5, UIS-3, 21 Nov 2026).
+
+    The engine's drawdown and kill-switch gates read the CYCLE's marks, so the panel's marked float equity is
+    priced off them as well and this panel is NOT repriced off the held watch: a drawdown drawn off the watch
+    beside a gate that reads the cycle would show a number the gate does not use. Instead it says so: the cycle's
+    instant, the age of the oldest held lot's mark (each dated by its own book, :func:`_cycle_mark_date`), the
+    lots whose mark has no known age (unknown is not zero), and the lots for which the watch holds a NEWER mark
+    that the gate does not use. Display only; never raises."""
+    view = state.view
+    out: dict[str, Any] = {"basis": "cycle", "cycle_at": view.at.isoformat() if view.at else None,
+                           "oldest_age_s": None, "unknown_age": [], "watch_newer": [], "held": 0,
+                           "note": ("the halt and the kill switch are judged on the cycle's own marks, so the "
+                                    "marked figures here are too; the held watch's newer prices are not used")}
+    try:
+        held = [p.occ_symbol for p in pf.open_positions]
+        out["held"] = len(held)
+        ages = []
+        watch = getattr(state, "watch", None)
+        for sym in held:
+            dated, age = _cycle_mark_date(view, sym, now)
+            if dated is None or age is None:
+                out["unknown_age"].append(sym)
+            else:
+                ages.append(max(0.0, (now - dated).total_seconds()))
+            if (watch is not None and watch.at is not None and sym in watch.marks
+                    and (dated is None or _watch_mark_dating(watch, watch.quotes.get(sym), now)[0] > dated)):
+                out["watch_newer"].append(sym)
+        out["oldest_age_s"] = round(max(ages), 1) if ages else None
+    except Exception:                          # a note is display; it never takes the panel down
+        log.exception("the Drawdown panel's mark note could not be worked out")
+        out["oldest_age_s"] = None
+        out["unreadable"] = True
+    return out
+
+
 def _watch_health_row(state: DashboardState, now: dt.datetime) -> dict[str, Any] | None:
     """The watch as one more row of ``/api/health``, or ``None`` when it never published.
 
@@ -10598,6 +10657,9 @@ def create_app(state: DashboardState) -> FastAPI:
             "available": True,
             "clear_command": CLEAR_COMMAND,
             **fs.as_json(),
+            # P-5 (UIS-3): the gate reads the CYCLE's marks, so this panel does too, and says so: where they
+            # came from, how old they are, and whether the held watch has newer prices that the gate does not use.
+            "marks": _drawdown_marks_note(state, pf, dt.datetime.now(dt.UTC)),
             "consecutive_losses": _streak_payload(state, pf),
             **paper_flags,
         }
@@ -11835,7 +11897,10 @@ def create_app(state: DashboardState) -> FastAPI:
         """
         status = state.venue_status
         venue, venue_basis = _venue_in_play(state)
-        positions = _webull_positions(state)
+        # P-5 (UIS-3): ONE mapping for the held table, the stranded list and the mandate's equity, the same
+        # fresher-dated mark per contract that /api/positions and /api/account use.
+        marks, wmeta = _marks_with_watch(state, state.view, dt.datetime.now(dt.UTC))
+        positions = _webull_positions(state, marks, wmeta)
         trades = _webull_trades(state, limit)
         halt = _venue_halt(state)
         # What a halt is actually costing. Not a count -- the symbol, the size
@@ -11843,7 +11908,7 @@ def create_app(state: DashboardState) -> FastAPI:
         # operator can act on and "TSLA260918C00380000 x1, $200 at cost" is.
         # Including positions whose venue was never recorded: they may be
         # held here, and a halt that cannot say so must not drop them.
-        stranded = (positions + _unrecorded_venue_positions(state)
+        stranded = (positions + _unrecorded_venue_positions(state, marks, wmeta)
                     if halt["halted"] else [])
         stranded_cost = round(sum(p["cost_basis"] for p in stranded
                                   if p["cost_basis"] is not None), 2)
@@ -11898,7 +11963,7 @@ def create_app(state: DashboardState) -> FastAPI:
                 " position lives at the venue and no simulator can sell it."
                 " The bot recovers by itself: the check is retaken every"
                 " cycle."),
-            "mandate": _webull_mandate(state, positions),
+            "mandate": _webull_mandate(state, positions, marks),
             "positions": positions,
             "trades": trades["trades"],
             "trades_available": trades["available"],

@@ -3542,6 +3542,16 @@ function balanceAge(w){
     : ` · ${t}`;
 }
 
+// P-5 (UIS-3): the same mark, and the same age words, as the Positions table. A watch mark says so ("live"); a mark of
+// unknown age says "age unknown" and is never drawn as fresh. An older server answer carries no age keys: nothing is drawn.
+function webullMarkAge(p){
+  if(!p||p.mark==null||p.mark_source==null) return "";
+  if(p.mark_age_s==null)
+    return p.mark_stale===true?' <span class="muted" style="font-size:9.5px;color:var(--warn)">age unknown</span>':"";
+  return ` <span class="muted" style="font-size:9.5px${p.mark_stale?";color:var(--warn)":""}"`
+    +` title="marked at ${esc(p.marked_at||"an unrecorded time")}">`
+    +`${p.mark_source==="watch"?"live ":""}${durText(p.mark_age_s)}${p.mark_stale?" old":""}</span>`;
+}
 function renderWebull(w){
   const pb=$("webullpos"); if(!pb) return;
   const tb=$("webulltrades"), chipEl=$("c-webull"), det=$("webulldetail"),
@@ -3668,7 +3678,7 @@ function renderWebull(w){
   pb.innerHTML = pos.length ? pos.map(p=>
       `<tr><td title="${esc(String(p.symbol||""))}">${esc(occLabel(p.symbol))}</td><td>${p.quantity}</td>`
       +`<td>${money(p.entry)}</td>`
-      +`<td>${p.mark==null?'<span style="color:var(--warn)">unpriced</span>':money(p.mark)}</td>`
+      +`<td>${p.mark==null?'<span style="color:var(--warn)">unpriced</span>':money(p.mark)}${webullMarkAge(p)}</td>`
       +`<td class="muted">${money(p.cost_basis)}</td>`
       +`<td class="${p.unrealised>0?'pos':p.unrealised<0?'neg':''}">`
         +`${p.unrealised==null?"—":money(p.unrealised)}</td></tr>`
@@ -6999,6 +7009,22 @@ function renderDrawdown(d){
     ["Further realised loss before the halt", money(d.distance_to_halt),
      badIf(d.breached)||((near&&!off)?"warn":"")],
   ];
+  // P-5 (W2-PAGE, UIS-3, 21 Nov 2026): the marked float equity above is priced off the CYCLE's marks because that is
+  // what the engine's halt and kill switch read. It is not repriced off the held watch (a number the gate does not
+  // use). Say where the marks came from, how old, and that a newer watch price exists and is not used.
+  const mkNote=d.marks;
+  if(mkNote&&typeof mkNote==="object"){
+    const unk=Array.isArray(mkNote.unknown_age)?mkNote.unknown_age:[], newer=Array.isArray(mkNote.watch_newer)?mkNote.watch_newer:[];
+    const ageTxt=mkNote.unreadable===true?"the marks' age could not be worked out"
+      :!mkNote.held?"nothing is held"
+      :mkNote.oldest_age_s==null?"age unknown"
+      :durText(mkNote.oldest_age_s)+" old (the oldest held lot)";
+    rows.push(["Marked from",
+      esc(`the cycle of ${mkNote.cycle_at?etTime(mkNote.cycle_at):"an unrecorded time"}; ${ageTxt}`
+        +(mkNote.oldest_age_s!=null&&unk.length?`; ${unk.length} lot${unk.length>1?"s":""} with a mark of age unknown`:"")
+        +(newer.length?`; the held watch has a newer price for ${newer.length} lot${newer.length>1?"s":""}, not used by the halt`:"")),
+      (unk.length||mkNote.unreadable===true||mkNote.oldest_age_s==null&&mkNote.held)?"warn":""]);
+  }
   if(off) rows.unshift(["Loss halts","OFF on paper — a reading, not a control: these numbers stop nothing","muted"]);
   if(s){
     // Shown even at zero, which is the point: "one losing day, and one is not
