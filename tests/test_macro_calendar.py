@@ -22,6 +22,7 @@ from tbot.data.events import (
     TSLA_SCHEDULE,
     earnings_coverage,
     is_in_event_window,
+    macro_family,
 )
 
 # The real zone, not a fixed offset. A hardcoded UTC-4 passed every test in
@@ -182,30 +183,73 @@ def test_a_rate_decision_is_never_mistaken_for_an_earnings_date():
                 "earnings coverage picked up the FOMC date"
 
 
-# The day each year's rows were read from their publisher. A row says when ITS OWN
-# source was read: the 2026 rows on 2026-09-15, the 2027 FOMC rows on 2026-11-20
-# (the Fed's page, "Last Update: November 18, 2026"). The test asserted the 2026
-# read date on every row, so a row read later had to lie about when it was read.
-# A year with no entry here fails with the instruction to add one.
-_READ_ON = {2026: "2026-09-15", 2027: "2026-11-20"}
+# The day each (year, family)'s rows were read from their publisher. A row says when ITS OWN
+# source was read: the 2026 rows on 2026-09-15, the 2027 FOMC rows on 2026-11-20 (the Fed's
+# page, "Last Update: November 18, 2026"). The test asserted the 2026 read date on every row,
+# so a row read later had to lie about when it was read.
+#
+# Keyed by year AND family, not by year alone: the 2027 BLS rows will be read by a person on
+# another day than the 2027 FOMC rows, and one date per year could hold only one of them (the
+# review's finding C3: the honest row failed, and the instruction to "edit _READ_ON[2027]"
+# would have failed the FOMC rows instead). When the BLS rows land, add
+# (2027, "CPI") and (2027, "jobs report") with the day they were read.
+_READ_ON = {
+    (2026, "FOMC"): "2026-09-15",
+    (2026, "CPI"): "2026-09-15",
+    (2026, "jobs report"): "2026-09-15",
+    (2027, "FOMC"): "2026-11-20",
+}
 _READ_DATE = re.compile(r"read 20\d\d-\d\d-\d\d")
+
+
+def _source_problem(e, read_on) -> str | None:
+    """Why this row's source is not honest about when it was read, or None."""
+    if not (e.source and len(e.source) > 30):
+        return f"{e.name} has no usable source"
+    if not any(h in e.source for h in ("federalreserve.gov", "bls.gov")):
+        return f"{e.name}: source does not name a primary publisher"
+    if not _READ_DATE.search(e.source):
+        return f"{e.name}: source does not say when it was read"
+    key = (e.when.year, macro_family(e))
+    day = read_on.get(key)
+    if day is None:
+        return (f"{e.name}: no read date is recorded for {key}; add the day those rows "
+                f"were read to _READ_ON")
+    if f"read {day}" not in e.source:
+        return f"{e.name}: source does not carry its own read date, {day}"
+    return None
 
 
 def test_every_macro_date_carries_the_source_it_was_read_from():
     """Four literal datetimes that gate money had to name their provenance, and
     thirty-two more do not get an exemption."""
     for e in MACRO_SCHEDULE:
-        assert e.source and len(e.source) > 30, f"{e.name} has no usable source"
-        assert any(h in e.source for h in ("federalreserve.gov", "bls.gov")), \
-            f"{e.name}: source does not name a primary publisher"
-        assert _READ_DATE.search(e.source), \
-            f"{e.name}: source does not say when it was read"
-        read_on = _READ_ON.get(e.when.year)
-        assert read_on is not None, (
-            f"{e.name}: no read date is recorded for {e.when.year} rows; add "
-            f"the day they were read to _READ_ON")
-        assert f"read {read_on}" in e.source, (
-            f"{e.name}: source does not carry its own read date, {read_on}")
+        problem = _source_problem(e, _READ_ON)
+        assert problem is None, problem
+
+
+def test_rows_of_one_year_read_on_two_days_are_both_honest():
+    """The case the per-year map could not hold: the 2027 FOMC rows read on one day and the
+    2027 BLS rows read by a person on another. Each passes against its own family's date, and
+    a BLS row that carries the FOMC rows' date, or a family with no entry, does not."""
+    from tbot.data.events import ScheduledEvent
+
+    read_on = {**_READ_ON, (2027, "CPI"): "2026-12-02"}
+
+    def row(name, when, source):
+        return ScheduledEvent(name, when, "macro", source=source, confirmed=True)
+
+    fomc = next(e for e in MACRO_SCHEDULE if e.when.year == 2027)
+    cpi = row("CPI Jan 2027", dt.datetime(2027, 1, 13, 8, 30, tzinfo=ET),
+              "bls.gov/schedule/news_release/cpi.htm, read 2026-12-02 by the operator in a browser")
+    assert _source_problem(fomc, read_on) is None
+    assert _source_problem(cpi, read_on) is None
+    wrong_day = row("CPI Jan 2027", cpi.when,
+                    "bls.gov/schedule/news_release/cpi.htm, read 2026-11-20 by the operator")
+    assert "does not carry its own read date" in _source_problem(wrong_day, read_on)
+    jobs = row("jobs report Jan 2027", dt.datetime(2027, 1, 8, 8, 30, tzinfo=ET),
+               "bls.gov/schedule/news_release/empsit.htm, read 2026-12-02 by the operator")
+    assert "no read date is recorded" in _source_problem(jobs, read_on)
 
 
 # The statement days of the Fed's 2027 calendar, as the Fed's page lists them
