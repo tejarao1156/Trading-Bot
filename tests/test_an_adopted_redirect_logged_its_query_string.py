@@ -84,3 +84,94 @@ def test_a_403_hold_logged_the_query_string_of_the_url_it_held(fetcher, caplog):
 ])
 def test_the_loggable_form_of_a_url_names_host_and_path_only(url, expected):
     assert fetch_module._loggable_url(url) == expected
+
+
+# ================================================================= review S3: httpx's own log line
+def _every_record_text(caplog) -> list[tuple[str, int, str]]:
+    return [(r.name, r.levelno, r.getMessage() + (r.exc_text or "")) for r in caplog.records]
+
+
+@respx.mock
+def test_httpx_logged_the_query_string_of_every_request(fetcher, caplog):
+    """Review S3 of the W2-SCHEMA branch. D7 stopped the bot's own two lines, but httpx logs every
+    request it makes at INFO, on its own logger, with the whole URL: ``HTTP Request: GET
+    https://www.fool.com/a/feeds/foolwatch?apikey=foolwatch-feed "HTTP/1.1 200 OK"``, on every poll of
+    that feed, and the test above reads only ``tbot.data.fetch``. One real ``Fetcher.get`` through httpx
+    (the 301, then the adopted target, then a plain query URL), every logger at DEBUG: no record at any
+    level or from any logger carries the query string.
+
+    The line itself must stay: ``scripts/check_webull_bars_session.py`` reads ``HTTP Request:`` lines
+    (host and path, and the status) to count requests to the old bar sources and 429s, and
+    ``test_llm_gate_secrets.py::test_the_model_gate_silenced_the_bots_request_log`` pins that the bot
+    keeps them. So the fix removes the query and keeps the line (setting the logger to WARNING would blind
+    both)."""
+    plain = "https://feeds.example.test/rss?token=s3cret-token"
+    respx.get(ASKED).mock(return_value=httpx.Response(301, headers={"Location": TARGET}))
+    respx.get(TARGET).mock(return_value=httpx.Response(200, content=RSS))
+    respx.get(plain.split("?")[0]).mock(return_value=httpx.Response(200, content=RSS))
+    with caplog.at_level(logging.DEBUG):
+        caplog.set_level(logging.DEBUG, logger="httpx")
+        assert fetcher.get(ASKED, source="motley_fool", now=T0).ok
+        assert fetcher.get(plain, source="globenewswire", now=T0).ok
+    records = _every_record_text(caplog)
+    httpx_lines = [t for name, _lv, t in records if name == "httpx"]
+    assert httpx_lines, "the test saw no httpx record: it cannot show the leak is closed"
+    for name, level, text in records:
+        assert SECRET not in text and "apikey" not in text, (name, level, text)
+        assert "s3cret-token" not in text and "token=" not in text, (name, level, text)
+    # the line is kept, with the host, the path and the status the check script reads
+    assert any("HTTP Request: GET https://www.fool.com/a/feeds/foolwatch " in t and "200 OK" in t
+               for t in httpx_lines), httpx_lines
+    assert any("301 Moved Permanently" in t and ASKED in t for t in httpx_lines), httpx_lines
+
+
+def test_the_request_line_still_matches_the_session_checks_pattern(caplog):
+    """The check script's own pattern, imported from it (never typed here), still matches the line
+    httpx writes once the query is gone."""
+    import importlib.util
+    import pathlib
+
+    path = pathlib.Path(__file__).resolve().parent.parent / "scripts" / "check_webull_bars_session.py"
+    spec = importlib.util.spec_from_file_location("check_webull_bars_session_s3", path)
+    module = importlib.util.module_from_spec(spec)
+    import sys
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    with respx.mock:
+        respx.get("https://query1.finance.yahoo.com/v8/finance/chart/TSLA").mock(
+            return_value=httpx.Response(200, content=b"{}"))
+        with caplog.at_level(logging.INFO, logger="httpx"), httpx.Client() as client:
+            client.get("https://query1.finance.yahoo.com/v8/finance/chart/TSLA?interval=5m&key=k1")
+    [line] = [r.getMessage() for r in caplog.records if r.name == "httpx"]
+    found = module._HTTP.match(line)
+    assert found is not None and "key=k1" not in line
+    assert module._YAHOO_BARS.search(found.group(2)), "the old-source check reads host and path only"
+
+
+def test_the_redaction_is_installed_once_however_often_the_module_loads():
+    import importlib
+
+    import tbot.data.fetch as module
+    marked = [f for f in logging.getLogger("httpx").filters if getattr(f, "tbot_redacts_queries", False)]
+    assert len(marked) == 1
+    importlib.reload(module)
+    marked = [f for f in logging.getLogger("httpx").filters if getattr(f, "tbot_redacts_queries", False)]
+    assert len(marked) == 1, "a reload stacked a second filter"
+
+
+@pytest.mark.parametrize("text, expected", [
+    ('HTTP Request: GET https://h.test/a?k=v "HTTP/1.1 200 OK"',
+     'HTTP Request: GET https://h.test/a "HTTP/1.1 200 OK"'),
+    ("redirect to http://h.test/a/b?x=1&y=2#frag done", "redirect to http://h.test/a/b#frag done"),
+    ("no url here, a question? yes", "no url here, a question? yes"),
+    ("two https://a.test/x?k=1 and https://b.test/y?k=2", "two https://a.test/x and https://b.test/y"),
+])
+def test_the_filter_drops_a_query_and_nothing_else(text, expected):
+    record = logging.LogRecord("httpx", logging.INFO, __file__, 1, text, None, None)
+    assert fetch_module._RedactQueryFilter().filter(record) is True
+    assert record.getMessage() == expected
+
+
+def test_a_path_parameter_was_logged():
+    """``urlsplit().path`` keeps ``;key=value`` path parameters, which is where a token can ride too."""
+    assert fetch_module._loggable_url("https://h.test/a;jsessionid=abc/b?k=v") == "https://h.test/a"

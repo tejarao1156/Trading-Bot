@@ -28,6 +28,7 @@ import email.utils
 import logging
 import math
 import random
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -107,7 +108,47 @@ def _loggable_url(url: str) -> str:
     except ValueError:
         return "<unreadable url>"
     host = parts.netloc.rpartition("@")[2]
-    return urlunsplit((parts.scheme, host, parts.path, "", ""))
+    # `urlsplit` leaves ";key=value" path parameters in the path, and a token can ride there too.
+    return urlunsplit((parts.scheme, host, parts.path.split(";")[0], "", ""))
+
+
+_URL_WITH_QUERY = re.compile(r"""(https?://[^\s"'?#]+)\?[^\s"'#]*""")
+
+
+class _RedactQueryFilter(logging.Filter):
+    """Drops the query string from any URL in a log record (DATA-8 review S3, 21 Nov 2026).
+
+    ``httpx`` logs every request it makes at INFO on its OWN logger, with the whole URL:
+    ``HTTP Request: GET https://www.fool.com/a/feeds/foolwatch?apikey=... "HTTP/1.1 200 OK"``, on every
+    poll of that feed. :func:`_loggable_url` only governs this module's lines. The record is rewritten,
+    not dropped: the session check script under ``scripts/`` counts ``HTTP Request:`` lines by host, path and
+    status, and ``tests/test_llm_gate_secrets.py`` pins that the bot keeps the line, so setting the
+    logger to WARNING would blind both. Never raises, never drops a record."""
+
+    tbot_redacts_queries = True
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            text = record.getMessage()
+            if "?" in text:
+                clean = _URL_WITH_QUERY.sub(r"\1", text)
+                if clean != text:
+                    record.msg, record.args = clean, ()
+        except Exception:                     # a logging filter must never break the caller
+            pass
+        return True
+
+
+def _redact_httpx_queries() -> None:
+    """Install :class:`_RedactQueryFilter` on the ``httpx`` logger, once however often this module is
+    loaded. A logger-level filter survives ``logging.basicConfig(force=True)``, which replaces handlers
+    and not filters, so ``app.configure_logging`` needs no change."""
+    logger = logging.getLogger("httpx")
+    if not any(getattr(f, "tbot_redacts_queries", False) for f in logger.filters):
+        logger.addFilter(_RedactQueryFilter())
+
+
+_redact_httpx_queries()
 
 
 def _permanent_target(resp: httpx.Response, asked: str) -> str | None:
