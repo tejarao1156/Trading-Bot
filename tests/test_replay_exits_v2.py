@@ -230,6 +230,7 @@ def _book_row(*, true_at: dt.datetime, spot: float | None, bid: float = 2.00,
         "field_sources": None, "recorded_at": taken,
         "fetched_at": None, "carried": None,
         "session_phase": None, "book_scope": None,
+        "delta_known": None, "gamma_known": None, "theta_known": None,
     }
 
 

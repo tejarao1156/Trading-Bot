@@ -265,6 +265,7 @@ def _row(s: S, occ: str, *, day: dt.date, source: str | None = None) -> dict:
         "field_sources": None, "recorded_at": s.ingest,
         "fetched_at": None, "carried": None,
         "session_phase": None, "book_scope": None,
+        "delta_known": None, "gamma_known": None, "theta_known": None,
     }
 
 

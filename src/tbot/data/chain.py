@@ -231,6 +231,15 @@ class OptionQuote:
     this dates one trade, and conflating the two is the mistake ``parse_cboe``
     already refuses to make; the change is that the stamp is now written down
     rather than dropped.
+
+    **On Webull, read it as the vendor price stamp, not as the time of a trade**
+    (DATA-8, 21 Nov 2026). ``last_trade_time`` moves like a quote stamp there: 915
+    of 3,096 pre-market rows carried a "last trade" after 07:00, when no option
+    trades, and in the one row captured live it was byte-identical to
+    ``quote_time``. So it dates the vendor's price, whatever the price is. The
+    field and the option-book column keep the name ``last_trade_at``: 13 test files
+    and the parquet history carry it, and a rename would orphan them. ``None`` is
+    unknown, as ever.
     """
 
     quoted_at: dt.datetime | None = None
@@ -321,6 +330,23 @@ class OptionQuote:
     version defaulted to False and the 19 Nov plan's interface table said ``bool = False``). On 19 Nov 43
     percent of the session's book rows were copies carrying a fresh ``ingest_ts``
     (``docs/research/frozen-quote-check-2026-11-19.md``)."""
+
+    delta_known: bool | None = None
+    gamma_known: bool | None = None
+    theta_known: bool | None = None
+    """Whether the vendor PUBLISHED this greek, or the float is the stand-in ``0.0`` (DATA-8, 21 Nov 2026;
+    record only). The same shape as ``vega_known`` and ``iv_known``, and for the same reason: a vendor that
+    sent no delta and a vendor that sent a delta of zero read the same in the float, and in the option book.
+
+    **Tri-state, and ``None`` is the default.** ``True`` and ``False`` are set only by a producer that can
+    tell, which is the Webull quote parser (``quote_from_snapshot``, from the presence of the key). Every other source
+    (Cboe, Nasdaq, Yahoo, the replays) leaves them ``None`` -- it never said -- and the option book stores
+    NULL for it, never True. The default is not ``True`` on purpose: Nasdaq solves its delta, gamma and
+    theta from an implied volatility and writes zeros when the solve refuses, so a default of True would
+    call a failed solve a measurement (``iv_known`` is the flag that says the solve failed there). A source
+    that starts to say sets all three beside the value. No reader reads them yet; ``quote_overlay`` keeps
+    whatever the quote it merges into carried, so an overlaid greek set (``field_sources`` names it) leaves
+    them as they were."""
 
     # ---- derived, and deliberately not stored twice ----
     def source_of(self, field: str) -> str | None:

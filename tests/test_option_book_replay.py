@@ -65,7 +65,7 @@ CFG = ReplayConfig(
 
 _ADDED_AFTER_39 = ("quoted_at", "quote_age_s", "field_sources", "iv_known",
                    "greeks_solved_at", "fetched_at", "carried", "session_phase",
-                   "book_scope")
+                   "book_scope", "delta_known", "gamma_known", "theta_known")
 """Every column that joined `SCHEMA` after the 39-column files already on disk were
 written. Appended to when a column is, so the count test below follows."""
 _NARROW = pa.schema([f for f in SCHEMA if f.name not in _ADDED_AFTER_39])
@@ -115,6 +115,7 @@ def _row(*, true_at: dt.datetime, bid: float | None, ask: float | None,
         "field_sources": field_sources, "recorded_at": taken,
         "fetched_at": None, "carried": None,
         "session_phase": None, "book_scope": None,
+        "delta_known": None, "gamma_known": None, "theta_known": None,
     }
 
 

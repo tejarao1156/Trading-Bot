@@ -302,6 +302,7 @@ def _row(s: Snap, symbol: str, *, day: dt.date, source: str | None = None) -> di
         "field_sources": None, "recorded_at": s.ingest,
         "fetched_at": None, "carried": None,
         "session_phase": None, "book_scope": None,
+        "delta_known": None, "gamma_known": None, "theta_known": None,
     }
 
 

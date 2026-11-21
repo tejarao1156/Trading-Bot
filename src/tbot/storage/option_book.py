@@ -124,6 +124,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import logging
+import math
 import os
 import re
 import threading
@@ -211,11 +212,19 @@ SCHEMA = pa.schema([
     # already refuses to invent. The refusal is information: it says this
     # contract could not have been priced at this instant.
     ("mid", pa.float64()),
+    # NULL when the vendor sent no last price (DATA-8, 21 Nov 2026). Every parser writes the stand-in 0.0
+    # for "no last", which a trade cannot be (the smallest tick is $0.01), and 7,761 rows stored it as a
+    # price. `OptionQuote.last` stays a float, so nothing that reads a quote changes; only this column says
+    # unknown. Rows written before this carry the 0.0.
     ("last", pa.float64()),
     # When that last trade happened, per the vendor. NULL on a source that does
     # not stamp its rows. On the captured Cboe book 4,216 of 4,720 rows carry
     # one and they run weeks old -- which is the single cheapest way for a
     # backtest to tell a live quote from a relic.
+    #
+    # On Webull read it as the vendor price stamp, not as the time of a trade (DATA-8, 21 Nov 2026):
+    # `last_trade_time` moves like a quote stamp there (915 of 3,096 pre-market rows carried a "last
+    # trade" after 07:00). The column keeps its name; 13 test files and the parquet history carry it.
     #
     # Microseconds, matching the other three timestamp columns, even though
     # Cboe's stamps are whole seconds. A second-resolution column looked like a
@@ -321,6 +330,16 @@ SCHEMA = pa.schema([
     # and every row written before this column existed. Unknown is never `full`. No reader reads them yet.
     ("session_phase", pa.string()),
     ("book_scope", pa.string()),
+    # ---- which greeks the vendor published (DATA-8, 21 Nov 2026), record only ----
+    #
+    # `delta`, `gamma` and `theta` are stored as 0.0 when the vendor sent none, as `vega` and `iv` are,
+    # and a stored zero cannot say whether the vendor published it. These say. True / False only where the
+    # producer can tell (the Webull quote parser, from the presence of the key); NULL for a source that never says
+    # (Cboe, Nasdaq, Yahoo, the replays) and for every row written before this column existed. Never True
+    # by default. No reader reads them yet.
+    ("delta_known", pa.bool_()),
+    ("gamma_known", pa.bool_()),
+    ("theta_known", pa.bool_()),
 ])
 
 _FIELD_NAMES = tuple(f.name for f in SCHEMA)
@@ -391,8 +410,8 @@ def band_rows(snap: ChainSnapshot, asof: dt.date, *,
     greeks_source = getattr(snap, "greeks_source", None)
     greeks_solved_at = getattr(snap, "greeks_solved_at", None)
     # DATA-2: one phase and one scope per snapshot, derived once here and repeated on its rows.
-    session_phase = snap.session_phase
-    book_scope = snap.book_scope
+    session_phase = getattr(snap, "session_phase", None)
+    book_scope = getattr(snap, "book_scope", None)
     rate_source = snap.solved_rate_source
     rates = snap.solved_rates
     rows: list[dict[str, Any]] = []
@@ -412,7 +431,7 @@ def band_rows(snap: ChainSnapshot, asof: dt.date, *,
             "bid_size": q.bid_size,
             "ask_size": q.ask_size,
             "mid": q.mid,
-            "last": q.last,
+            "last": _known_last(q.last),
             "last_trade_at": q.last_trade_at,
             "volume": q.volume,
             "volume_known": q.volume_known,
@@ -465,8 +484,23 @@ def band_rows(snap: ChainSnapshot, asof: dt.date, *,
             "carried": q.carried,
             "session_phase": session_phase,
             "book_scope": book_scope,
+            # None is NULL: a producer that never says (every source but the Webull quote parser) is not True.
+            "delta_known": q.delta_known,
+            "gamma_known": q.gamma_known,
+            "theta_known": q.theta_known,
         })
     return rows
+
+
+def _known_last(last: object) -> float | None:
+    """``last`` as the book stores it: the price, or ``None`` when the vendor sent none.
+
+    Every parser writes ``0.0`` for "no last price" (NaN where a replay has none), and a trade cannot
+    print at zero or below, so a value that is not a finite number above zero is unknown, not a price
+    (DATA-8). The smallest real print, $0.01, is kept. Pure; never raises."""
+    if isinstance(last, bool) or not isinstance(last, (int, float)):
+        return None
+    return float(last) if math.isfinite(last) and last > 0 else None
 
 
 def _in_band(q: OptionQuote, asof: dt.date, lo: float, hi: float,

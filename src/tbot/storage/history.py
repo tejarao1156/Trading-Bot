@@ -161,7 +161,7 @@ def _chain_summary_row(snap: ChainSnapshot, cycle_s: float | None) -> tuple:
             # DATA-2 (v23, record only): which part of the day the bot received the book, and how much
             # of what its producer selected the book holds. NULL = unknown (a source that never says,
             # a calendar that could not answer): never 'session', never 'full'.
-            snap.session_phase, snap.book_scope)
+            getattr(snap, "session_phase", None), getattr(snap, "book_scope", None))
 
 
 def _gex_row(snap: ChainSnapshot, asof: dt.date,
@@ -203,7 +203,7 @@ def _gex_row(snap: ChainSnapshot, asof: dt.date,
             flip, front.call_wall if front else None,
             front.put_wall if front else None, snap.source,
             g.oi_asof.isoformat() if g.oi_asof else None, utcnow_iso(),
-            snap.session_phase, snap.book_scope)
+            getattr(snap, "session_phase", None), getattr(snap, "book_scope", None))
 
 
 def record_snapshot(conn: sqlite3.Connection, snap: ChainSnapshot,

@@ -94,6 +94,7 @@ def _row(*, ingest: dt.datetime, und: float, occ: str, bid: float | None,
         "field_sources": None, "recorded_at": ingest,
         "fetched_at": None, "carried": None,
         "session_phase": None, "book_scope": None,
+        "delta_known": None, "gamma_known": None, "theta_known": None,
     }
 
 

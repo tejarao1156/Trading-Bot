@@ -1375,6 +1375,9 @@ def quote_from_snapshot(row: dict) -> Snapshot | None:
     oi = _f(row, "open_interest")
     vega = _f(row, "vega")
     iv = _f(row, "imp_vol")
+    # DATA-8: the three greeks that had no flag. Presence, exactly as `vega` and `iv` above: a key the
+    # vendor omitted (or sent with no value) is absent, and a published zero is a measurement.
+    delta, gamma, theta = _f(row, "delta"), _f(row, "gamma"), _f(row, "theta")
     # `*_known` is how this book distinguishes "the vendor said zero" from "the
     # vendor did not say". Both render as 0.0 in the float; only the flag can
     # tell a downstream reader which it is looking at.
@@ -1388,15 +1391,20 @@ def quote_from_snapshot(row: dict) -> Snapshot | None:
             volume=volume or 0.0,
             open_interest=oi or 0.0,
             iv=iv or 0.0,
-            delta=_f(row, "delta") or 0.0,
-            gamma=_f(row, "gamma") or 0.0,
-            theta=_f(row, "theta") or 0.0,
+            delta=delta or 0.0,
+            gamma=gamma or 0.0,
+            theta=theta or 0.0,
             vega=vega or 0.0,
             volume_known=volume is not None,
             open_interest_known=oi is not None,
             iv_known=iv is not None,
             vega_known=vega is not None,
+            # The vendor's price stamp: `last_trade_time` moves with the quote on this venue
+            # (DATA-8), so it is stored as it came, under its old name.
             last_trade_at=_when(row, "last_trade_time"),
+            delta_known=delta is not None,
+            gamma_known=gamma is not None,
+            theta_known=theta is not None,
         ),
         quote_time=_when(row, "quote_time"),
         delay_minutes=_f(row, "delay_minutes"),

@@ -1117,6 +1117,7 @@ def _prow(ingest: dt.datetime, occ: str, *, source: str = "webull_chain", age: f
         "quoted_at": None, "quote_age_s": age, "field_sources": None, "recorded_at": ingest,
         "fetched_at": None, "carried": None,
         "session_phase": None, "book_scope": None,
+        "delta_known": None, "gamma_known": None, "theta_known": None,
     }
 
 
