@@ -107,6 +107,20 @@ def test_a_lost_warm_batch_left_the_scope_full(tmp_path):
     assert third is not None and third.book_scope == "full"
 
 
+def test_the_scope_changed_something_else_in_the_snapshot(tmp_path, monkeypatch):
+    """The live chain path runs every cycle, so the old and the new snapshot must be equal field by
+    field: two identical worlds, one with the scope computation switched off (as the code before this
+    build), differ in ``book_scope`` and in nothing else, quotes included."""
+    import tbot.data.webull_chain as wc
+
+    _, new = _read_at(tmp_path, "new", SESSION, days=SMALL_HOT + SMALL_WARM, strikes=SMALL_STRIKES)
+    monkeypatch.setattr(wc, "_book_scope", lambda selected, held: None)
+    _, old = _read_at(tmp_path, "old", SESSION, days=SMALL_HOT + SMALL_WARM, strikes=SMALL_STRIKES)
+    assert old.book_scope is None and new.book_scope == "full"
+    assert dataclasses.replace(new, book_scope=None) == old
+    assert len(new.quotes) == len(old.quotes) > 0
+
+
 def test_a_source_that_never_says_was_given_a_scope():
     """Cboe, Nasdaq, Yahoo and every replay build a snapshot with no scope: it stays None (unknown)."""
     assert _snap([_quote()]).book_scope is None
