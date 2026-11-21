@@ -94,7 +94,47 @@ def test_the_root_ruff_gate_skipped_without_ruff():
 
 
 def test_the_root_ruff_gate_found_no_ruff_in_the_test_interpreter():
-    """This interpreter has ruff (a dev dependency); if it does not, this is where it is said."""
-    assert _ruff() is not None, (
-        "`python -m ruff` did not answer in the test interpreter; install the dev set "
-        "(pip install '.[dev]')")
+    """This interpreter has ruff (a dev dependency); if it does not, this is where it is said. It follows
+    the same rule as the gate itself (``_require_ruff``): a failure with the install hint, and a skip only
+    under the explicit opt-out, so the opt-out turns the whole suite green (review L1, 21 Nov 2026: this
+    test used to assert on its own and stayed red under ``TBOT_ALLOW_SKIP_ROOT_RUFF=1``)."""
+    assert _require_ruff(_ruff(), dict(os.environ)), "a present ruff is a command"
+
+
+# --------------------------------------------- the opt-out turns the suite green (review L1, 21 Nov 2026)
+def _nested_gate(tmp_path, *, opt_out: bool) -> tuple[int, dict[str, int]]:
+    """Run the two gate tests in a child pytest whose interpreter has NO ruff: a package called ``ruff``
+    that exits 1 is put first on ``PYTHONPATH`` (the shadow the reviewer used), so ``python -m ruff
+    --version`` fails. Returns the child's exit code and its counts of failed, skipped and passed."""
+    import re
+
+    shadow = tmp_path / "shadow" / "ruff"
+    shadow.mkdir(parents=True)
+    (shadow / "__init__.py").write_text("")
+    (shadow / "__main__.py").write_text("import sys\nsys.exit(1)\n")
+    env = {k: v for k, v in os.environ.items() if k != ALLOW_SKIP}
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(tmp_path / "shadow"), *[p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]])
+    if opt_out:
+        env[ALLOW_SKIP] = "1"
+    me = pathlib.Path(__file__).resolve()
+    done = subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider",     # addopts already holds -q
+         f"{me}::test_the_root_ruff_check_was_not_clean",
+         f"{me}::test_the_root_ruff_gate_found_no_ruff_in_the_test_interpreter"],
+        cwd=ROOT, env=env, capture_output=True, text=True, check=False, timeout=300)
+    counts = {word: int(n) for n, word in re.findall(r"(\d+) (failed|skipped|passed)", done.stdout)}
+    return done.returncode, counts
+
+
+def test_the_ruff_opt_out_left_the_suite_red(tmp_path):
+    """The documented opt-out must turn the suite green on a host with no ruff, not only the first test of
+    the file: with ``TBOT_ALLOW_SKIP_ROOT_RUFF=1`` both gate tests skip (nothing is red); without it both
+    fail (the gate is not passed by not running)."""
+    code, counts = _nested_gate(tmp_path / "with_opt_out", opt_out=True)
+    assert (code, counts.get("failed", 0)) == (0, 0), (
+        f"with {ALLOW_SKIP}=1 and no ruff the child suite is still red: exit {code}, {counts}")
+    assert counts.get("skipped") == 2, counts
+    code, counts = _nested_gate(tmp_path / "without_opt_out", opt_out=False)
+    assert code != 0 and counts.get("failed") == 2, (
+        f"with no ruff and no opt-out both gate tests must fail: exit {code}, {counts}")
