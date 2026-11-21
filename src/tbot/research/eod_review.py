@@ -2333,6 +2333,8 @@ class DayReview:
     (F-19a). Attribution only."""
     desk_silence: Sequence[str] = ()
     """One line per desk signal: why it was silent, from the per-day count (S-C7)."""
+    big_moves: Sequence[str] = ()
+    """The day's big fast moves of the underlying, from the shadow record (PD-2). Record only."""
     mirror: Sequence[str] = ()
     """The Postgres mirror's failure windows of the day, from the bot's log (RD20-5)."""
     postmortem: Sequence[str] = ()
@@ -2635,6 +2637,52 @@ def desk_silence_lines(rows: Sequence[Any] | None) -> list[str]:
     return out
 
 
+def load_big_moves(conn: sqlite3.Connection, day: dt.date) -> list[Any]:
+    """The Eastern ``day``'s recorded big fast moves (PD-2), oldest first. Raises ``sqlite3.Error`` when the table cannot
+    be read."""
+    from tbot.storage import big_moves
+
+    return big_moves.load_day(conn, day)
+
+
+def _signed(value: float) -> str:
+    return f"{value:+.1f}%"
+
+
+def big_move_lines(moves: Sequence[Any] | None) -> list[str]:
+    """The day's big fast moves of the underlying (PD-2, 21 Nov 2026): a 3-sigma 5-minute move or a 5% move in 30
+    minutes, with the next 30 minutes and what ``long_term`` did. **Record only, a measurement toward a decision and not
+    a finding:** the pump-and-dump study's lead (a partial reversal after such a move) is post hoc on one regime, its
+    family is dead until a new data tier, and nothing here changes a rule. A move inside a degraded window is shown and
+    labelled, never counted as a market event (an outage is not a market condition). ``None`` says the table could not
+    be read."""
+    head = "**Big fast moves of the underlying (PD-2)**"
+    if moves is None:
+        return [f"{head}: the move record could not be read, so no figure is shown."]
+    if not moves:
+        return [f"{head}: no big fast move recorded for this day (a build before PD-2 records none, so a day it did not "
+                "run is not a measured zero)."]
+    clean = sum(1 for m in moves if m.quality == "clean")
+    degraded = sum(1 for m in moves if m.quality == "degraded")
+    unknown = sum(1 for m in moves if m.quality == "unknown")
+    tally = [f"{clean} clean", *([f"{degraded} degraded"] if degraded else []), *([f"{unknown} of unknown quality"] if unknown else [])]
+    out = [f"{head}: {len(moves)} big fast move(s) ({', '.join(tally)}). Record only, one regime, post hoc: a measurement "
+           "toward the decision on PD-3 and PD-4, not a finding. A degraded move is shown and not counted as a market "
+           "event (an outage is not a market condition)."]
+    for m in sorted(moves, key=lambda move: (move.triggered_at, move.trigger)):
+        window = "5 min" if m.trigger == "sigma5m" else "30 min"
+        size = f"{m.direction} {abs(m.move_pct):.1f}% in {window}" + (f", {m.sigma_mult:.1f} sigma" if m.sigma_mult is not None else "")
+        if m.spot_plus_30m is None:
+            after = "next 30 minutes not known (the tape has no bar then)"
+        else:
+            after = f"next 30 minutes {_signed((m.spot_plus_30m / m.spot_at_trigger - 1.0) * 100.0)}"
+        lt = "long_term not read" if m.long_term_action is None else f"long_term: {m.long_term_action}"
+        label = "" if m.quality == "clean" else f" [{m.quality}]"
+        out.append(f"  - {m.triggered_at.astimezone(ET):%H:%M} ET{label}: {size} ({m.trigger}) at ${m.spot_at_trigger:.2f}; "
+                   f"{after}; {lt}.")
+    return out
+
+
 def _clock(value: object) -> str:
     """``HH:MM`` ET of an ISO stamp from the Trades view; any other text is shown as it came."""
     if isinstance(value, str):
@@ -2817,6 +2865,7 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
     fill_spreads = _read(failed, "fill", lambda: load_fill_spreads(conn, day), None)
     desk_also = _read(failed, "shadow_prediction_also", lambda: load_desk_also(conn, day), None)
     desk_silence = _read(failed, "signal_desk_silence", lambda: load_desk_silence(conn, day), None)
+    big_moves = _read(failed, "big_move_record", lambda: load_big_moves(conn, day), None)
     bars = bar_set.bars if bar_set else ()
     legs = hindsight_legs(bars) if bars else []
     triggers = causal_triggers(bars) if bars else []
@@ -2859,6 +2908,7 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
         desk_also=desk_also_lines(desk_also, rows_written=sum(
             s.rows for s in streams if s.strategy == "signal_desk" and s.kind == "what_if")),
         desk_silence=desk_silence_lines(desk_silence),
+        big_moves=big_move_lines(big_moves),
         postmortem=postmortem_gap_lines(paper, unreadable="trade_postmortem" in failed),
         excursions=excursion_lines(conn, day, round_trips, settings),
         cancels=cancel_lines(entry_orders),
@@ -3068,6 +3118,10 @@ def render_markdown(review: DayReview) -> str:
     for line in review.desk_silence:
         w(line)
     if review.desk_silence:
+        w("")
+    for line in review.big_moves:
+        w(line)
+    if review.big_moves:
         w("")
     anyr, sole = review.market_wide
     w("Risk-rule rows with no strategy recorded (the `rejection` table has no strategy column): "
