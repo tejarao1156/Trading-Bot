@@ -205,3 +205,18 @@ def test_the_carry_is_resolved_before_the_pre_tick_pickup():
     carry = text.index("_lane_unresolved")
     apply_at = text.index("self._apply_manual_close_requests(")
     assert carry < apply_at
+
+
+def test_a_carried_symbol_held_again_was_resolved_and_traced(rig):
+    """The guard ``carried - held_now`` (review mutant M5: a carry that includes a symbol held again
+    survived). A symbol in the carry whose contract is held at the cycle's top was bought again: its
+    pending request is a NEW request for the new lot and must stay pending, no post-exit trace may start
+    for a lot that is open, and the carry is cleared either way."""
+    r = rig()                                            # the lot is held
+    r.click(OCC)
+    r.app._lane_unresolved = {OCC}
+    r.quiet_stages()
+    r.app.run_once(WALL0)
+    assert _statuses(r) == ["pending"], "a request for a lot held now was resolved by a stale carry"
+    assert OCC not in r.app._post_exit_tracked, "a post-exit trace started for an open lot"
+    assert r.app._lane_unresolved == set()

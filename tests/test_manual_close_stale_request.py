@@ -318,3 +318,51 @@ def test_the_cleanup_failing_left_the_old_behaviour(rig, monkeypatch, caplog):
         r.app._apply_manual_close_requests(LATER)
     assert r.engine.manual_close_requested == frozenset({OCC})
     assert _status(r) == ["pending"]
+
+
+# ------------------------------------------------ M5 of the G2 review: the values are pinned, not derived
+def test_the_stale_constants_are_the_values_the_review_accepted():
+    """Pinned BY VALUE. The tests above take their boundaries from the constants, so a constant changed to
+    0 or to a huge number moved the boundary with it and nothing failed (review mutants M5: 10 to 0 and to
+    1000, 300 to 0 and to 1e9 all survived). These two literals, and the boundary tests below that use
+    plain seconds, are what hold them."""
+    assert app_module.MANUAL_CLOSE_STALE_AFTER_S == 300.0
+    assert app_module.MANUAL_CLOSE_REBUY_MARGIN_S == 10.0
+
+
+def test_a_request_for_a_gone_lot_expires_between_299_and_301_seconds(rig):
+    """Rule 1 at its edge, in plain seconds: a request 299 s old is left alone, 301 s old is expired."""
+    r = rig()
+    _click(r, WALL0 + dt.timedelta(seconds=5))
+    _sell(r, WALL0 + dt.timedelta(seconds=30))
+    r.app._apply_manual_close_requests(WALL0 + dt.timedelta(seconds=5 + 299))
+    assert _status(r) == ["pending"], "expired before 300 s: the age constant is too small"
+    r.app._apply_manual_close_requests(WALL0 + dt.timedelta(seconds=5 + 301))
+    assert _status(r) == ["expired"], "not expired after 300 s: the age constant is too large"
+
+
+def test_a_lot_opened_9_seconds_after_the_click_is_the_requests_and_11_seconds_is_not(rig):
+    """Rule 2 at its edge, in plain seconds."""
+    for later_s, expect in ((9, "pending"), (11, "expired")):
+        r = rig(held=())
+        click_at = WALL0 + dt.timedelta(seconds=100)
+        _buy(r, click_at + dt.timedelta(seconds=later_s), key=f"buy-{later_s}")
+        _click(r, click_at)
+        r.app._apply_manual_close_requests(click_at + dt.timedelta(seconds=30))
+        assert _status(r) == [expect], (later_s, _status(r))
+
+
+def test_a_lot_with_a_naive_open_time_was_judged_as_utc(rig):
+    """A lot whose ``opened_at`` carries no zone belongs to no session: it must not crash the pickup and
+    must not expire a valid request (review mutant: a naive stamp judged as UTC survived). The stamp here
+    is an hour AFTER the click, so any reading of it as an instant would expire the row."""
+    import types
+
+    r = rig()
+    _click(r, WALL0 + dt.timedelta(seconds=5))
+    naive = (WALL0 + dt.timedelta(hours=1)).replace(tzinfo=None)
+    lot = types.SimpleNamespace(occ_symbol=OCC, quantity=1, venue="webull", opened_at=naive)
+    r.engine.portfolio = types.SimpleNamespace(open_positions=[lot])
+    r.app._apply_manual_close_requests(LATER)
+    assert _status(r) == ["pending"]
+    assert r.engine.manual_close_requested == frozenset({OCC})

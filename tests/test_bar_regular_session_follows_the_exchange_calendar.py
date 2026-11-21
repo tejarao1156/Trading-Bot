@@ -27,8 +27,10 @@ def _fresh_calendar_cache():
     """The helper caches by date. A test that patches the calendar must not see
     another test's answer, and must not leave its own behind."""
     bars_module._regular_bounds.cache_clear()
+    bars_module._CALENDAR_FAILURES_LOGGED.clear()
     yield
     bars_module._regular_bounds.cache_clear()
+    bars_module._CALENDAR_FAILURES_LOGGED.clear()
 
 
 def _bar(day: dt.date, hh: int, mm: int, tz=ET) -> Bar:
@@ -163,3 +165,24 @@ def test_a_date_the_calendar_cannot_place_never_raises(monkeypatch):
     weird = Bar(ts=dt.datetime(1500, 1, 1, 10, 0, tzinfo=ET), open=1, high=1, low=1,
                 close=1, volume=1)
     assert isinstance(weird.is_regular_session, bool)
+
+
+def test_a_calendar_failure_was_logged_once_per_date_not_once_per_bar(monkeypatch, caplog):
+    """The claim in the property's docstring ("logged once per date") had no test (review mutant M5:
+    logging on every call survived). Five bars on one date make one WARNING; a second date makes a second."""
+    import logging
+
+    import tbot.market_calendar as mc
+
+    def broken(day):
+        raise ValueError("calendar unavailable")
+
+    monkeypatch.setattr(mc, "session_for", broken)
+    with caplog.at_level(logging.WARNING, logger="tbot.data.bars"):
+        for minute in range(5):
+            assert _bar(FULL_DAY, 10, minute).is_regular_session is True
+        said = [r for r in caplog.records if "could not place" in r.getMessage()]
+        assert len(said) == 1, [r.getMessage() for r in caplog.records]
+        assert _bar(dt.date(2026, 11, 18), 10, 0).is_regular_session is True
+        said = [r for r in caplog.records if "could not place" in r.getMessage()]
+        assert len(said) == 2, [r.getMessage() for r in caplog.records]
