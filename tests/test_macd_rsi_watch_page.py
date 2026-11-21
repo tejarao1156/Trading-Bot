@@ -398,7 +398,8 @@ def test_the_macd_rsi_panel_is_drawn_from_the_page_refresh():
     code = script_code()
     refresh = code.split("async function refresh(")[1].split("function paint(")[0]
     assert refresh.count("/api/shadow_learning/watch_macd_rsi") == 1
-    assert 'D.mw=await get("/api/shadow_learning/watch_macd_rsi?symbol=all")' in refresh
+    # P-16 (21 Nov 2026): the Shadow tab's own read is made through `getOn` (once a minute while that tab is not shown)
+    assert 'D.mw=await getOn("shadow","watch_macd_rsi",()=>get("/api/shadow_learning/watch_macd_rsi?symbol=all"))' in refresh
     paint = code.split("function paint(")[1]
     assert re.search(r'dr\("shadow","mw-body-tsla",\(\)=>renderMacdWatch\(D\.mw,"TSLA"\)\)',
                      paint)

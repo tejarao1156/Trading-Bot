@@ -42,7 +42,7 @@ __responses={{'/api/status':{js(STATUS)}}};
 currentTab={js(tab)};
 for(let i=0;i<{refreshes};i++){{
   await refresh();
-  for(const c of TAB_READS.values()) c.at-={age_between_ms};
+  for(const c of TAB_READS.values()) c.readAt-={age_between_ms};
 }}
 __out=Object.fromEntries({js(list(paths))}.map(p=>[p, __fetches[__legacyOf[p]||p]||0]));""", tmp_path=tmp_path)
 
@@ -101,7 +101,7 @@ def test_a_tab_opened_on_old_figures_said_nothing_of_their_age(tmp_path):
 __responses={{'/api/status':{js(STATUS)}}};
 currentTab="paper";
 await refresh();
-for(const c of TAB_READS.values()) c.at-=40000;       // read 40 s ago
+for(const c of TAB_READS.values()) c.readAt-=40000;       // read 40 s ago
 await refresh();                                       // a poll that did not read the tab again
 currentTab="shadow";
 paint(lastD);

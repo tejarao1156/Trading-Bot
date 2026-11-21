@@ -7394,7 +7394,7 @@ const TAB_SLOW_EVERY_MS=60000;
 const TAB_READS=new Map();
 function tabAgesMs(nowMs){
   const out={};
-  for(const {tab,at} of TAB_READS.values()) out[tab]=Math.max(out[tab]||0,nowMs-at);
+  for(const {tab,readAt} of TAB_READS.values()) out[tab]=Math.max(out[tab]||0,nowMs-readAt);
   return out;
 }
 function tabAgeBanners(D){
@@ -9290,8 +9290,8 @@ async function refresh(){
   const tabAtStart=currentTab, startedMs=Date.now();
   const getOn=(tab,key,read)=>{
     const kept=TAB_READS.get(key);
-    if(tabAtStart!=null&&tabAtStart!==tab&&kept&&startedMs-kept.at<TAB_SLOW_EVERY_MS) return Promise.resolve(kept.value);
-    return read().then(v=>{ TAB_READS.set(key,{tab,at:Date.now(),value:v}); return v; });
+    if(tabAtStart!=null&&tabAtStart!==tab&&kept&&startedMs-kept.readAt<TAB_SLOW_EVERY_MS) return Promise.resolve(kept.value);
+    return read().then(v=>{ TAB_READS.set(key,{tab,readAt:Date.now(),value:v}); return v; });
   };
   // Three batches, and every input of the pair region (status, account,
   // positions, market, potential, freshness) is read in the FIRST, so the two
