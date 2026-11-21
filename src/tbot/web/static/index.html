@@ -3134,8 +3134,9 @@ function strategySummaryTableHtml(names,sbx){
   return `<div style="margin-bottom:8px"><table><thead><tr><th>Strategy</th><th>Tier</th>`
     +`<th>Today, own W/L</th><th>This week, own W/L</th><th>All time, own W/L</th></tr></thead>`
     +`<tbody>${rows}</tbody></table>`
-    +`<div class="muted" style="font-size:9.5px;margin-top:3px">own = this strategy's own trades only. `
-    +`What-if rows are never counted here; they are listed in the section "`
+    +`<div class="muted" style="font-size:9.5px;margin-top:3px">own = this strategy's own trades only`
+    +(names.includes("long_term")?"":`, every graded row: a row that resolved inside an outage window is counted here (the "modelled picks" block below removes those)`)
+    +`. What-if rows are never counted here; they are listed in the section "`
     +(names.includes("long_term")?AT_PAPER_TITLE:AT_SHADOW_TITLE)+`".</div></div>`;
 }
 function renderPaperStats(d, pl, sbx){
@@ -3243,7 +3244,14 @@ function shadowPnlBlockHtml(spnl,atr){
     if(!rows.length) return '<span class="muted">no graded shadow fire yet</span>';
     const n=rows.reduce((a,r)=>a+(r.n||0),0), wins=rows.reduce((a,r)=>a+(r.wins||0),0);
     const net=rows.reduce((a,r)=>a+(r.net_dollars||0),0);
-    return `${n} graded, ${wins} win${wins===1?"":"s"}, net ${money(net)} (own picks, before fees, from the recorded book; not fills)`;
+    // P-8 (UI-N24, 21 Nov 2026): the strategy table counts EVERY graded row; this block removes the rows that resolved
+    // inside an outage window (section 5: an outage is not a market condition) and does not count a removed strategy.
+    // Said in words, with the counts the server served. An older server serves neither key: nothing is claimed.
+    const out=w.outage_rows_removed, hid=Array.isArray(w.removed_strategies)?w.removed_strategies:[];
+    const tail=(out>0?`; ${out} row${out===1?"":"s"} that resolved inside an outage window removed`:"")
+      +hid.filter(h=>h&&Number(h.n)>0).map(h=>`; ${esc(String(h.signal))} (${esc(String(h.removed||"removed"))}), ${Number(h.n)} graded `
+        +`row${Number(h.n)===1?"":"s"}, not counted`).join("");
+    return `${n} graded, ${wins} win${wins===1?"":"s"}, net ${money(net)} (own picks, before fees, from the recorded book; not fills)`+tail;
   };
   const strategies=Object.keys(groups).sort();
   const openTotal=Object.values(openBy).reduce((a,b)=>a+(Number(b)||0),0);

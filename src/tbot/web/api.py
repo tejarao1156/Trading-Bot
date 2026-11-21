@@ -6407,16 +6407,28 @@ def _shadow_pnl_window(conn, *, start: dt.date | None, end: dt.date) -> dict[str
     from tbot.storage.shadow import COUNTERFACTUAL_SIGNALS, graded_by_signal
 
     record = graded_by_signal(conn, start=start, end=end)
+    shown = [r for r in record.by_signal
+             if r.signal not in COUNTERFACTUAL_SIGNALS and r.signal != "long_term"
+             and r.signal not in _REMOVED_SIGNALS]
     by_signal = [
         {"signal": r.signal, "n": r.n, "wins": r.wins, "losses": r.losses,
          "unknown": r.unknown, "net_dollars": r.net_dollars,
          "sessions": r.sessions, "effective_n": r.effective_n,
-         "independent_wins": r.independent_wins, "win_rate": r.win_rate}
-        for r in record.by_signal
-        if r.signal not in COUNTERFACTUAL_SIGNALS and r.signal != "long_term"
+         "independent_wins": r.independent_wins, "win_rate": r.win_rate,
+         "excluded_degraded": r.excluded_degraded}
+        for r in shown
     ]
+    # P-8 (UI-N24, 21 Nov 2026): the totals of this payload no longer count a REMOVED strategy (strategy_space,
+    # 12 Nov 2026), which the strategy table never lists, and say how many rows resolved inside an outage window
+    # and were removed (CLAUDE.md section 5), which the table counts. 478 against 473 was exactly 12 outage rows
+    # less 7 strategy_space rows. `excluded_degraded` below is the unchanged ledger-wide total (every signal,
+    # what-if and long_term rows included); `outage_rows_removed` is the part that belongs to the signals shown.
+    removed = [{"signal": r.signal, "removed": _REMOVED_SIGNALS[r.signal], "n": r.n, "wins": r.wins}
+               for r in record.by_signal if r.signal in _REMOVED_SIGNALS]
     return {"by_signal": by_signal, "rows_read": record.rows_read,
-            "excluded_degraded": record.excluded_degraded}
+            "excluded_degraded": record.excluded_degraded,
+            "outage_rows_removed": sum(r.excluded_degraded for r in shown),
+            "removed_strategies": removed}
 
 
 def _shadow_pnl_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
