@@ -242,3 +242,33 @@ def test_an_unparsed_reply_was_shown_as_discussion(tmp_path):
     assert "The strategy took no trade" in m4 and "did not parse" not in m4, "a real reply was hidden"
     visible = re.sub(r'title="[^"]*"', "", out.split("<details>")[1])
     assert "{" not in visible and "&quot;" not in visible, f"raw JSON is still drawn as text: {visible}"
+
+
+# ------------------------------------------------------------------ LEARN-1 (reader)
+def test_the_learner_dropped_impaired_lessons_without_saying_so(tmp_path):
+    """Page half. The writer (G4, `calibration.annotate_dropped`) puts `lessons`, `impaired` and
+    `impaired_net` on every `path_performance` row; 13 of 29 long_term lessons were dropped as degraded and
+    nothing on the page said so. A row from a bot that does not serve the keys says "not served"."""
+    row = {"n": 10, "wins": 5, "needs": 20, "verdict": "insufficient", "net_after_costs": 12.5,
+           "venue_recovered": 0, "set_aside": 0}
+    lr = {"path_performance": {
+        "long_term": {**row, "lessons": 29, "impaired": 13, "impaired_net": -184.0},
+        "macd_rsi": {**row, "lessons": 3, "impaired": 0, "impaired_net": 0.0},
+        "signal_desk": {**row, "lessons": 8, "impaired": 2, "impaired_net": None},
+        "opening_drive": row}}
+    out = _run(tmp_path, f"""
+__responses={{'/api/status':{js(STATUS)}, '/api/learning':{js(lr)}}};
+await refresh();
+__out=__els['learnpaths'].innerHTML;
+""")
+
+    def cell(path):
+        html = out[out.index(f"<td>{path}</td>"):]
+        return html[:html.index("</tr>")]
+
+    assert "13 of 29 lessons dropped as degraded" in cell("long_term")
+    assert "-$184.00" in cell("long_term"), cell("long_term")
+    assert "3 lessons, none dropped as degraded" in cell("macd_rsi")
+    assert "2 of 8 lessons dropped as degraded" in cell("signal_desk")
+    assert "what they made is unknown" in cell("signal_desk")
+    assert "not served" in cell("opening_drive") and "none dropped" not in cell("opening_drive")

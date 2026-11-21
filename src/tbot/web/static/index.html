@@ -9465,12 +9465,24 @@ function paint(D){
         const disHtml=dis>0
           ?`<div class="neg">${dis} venue disagreement(s) between the lesson `
             +`log and the fill ledger</div>`:"";
+        // LEARN-1 (20 Nov 2026): the learner drops every lesson taken while the system was degraded (an
+        // outage is not a market condition, CLAUDE.md section 5) and said so nowhere: 13 of 29 `long_term`
+        // lessons were dropped as `impaired` with nothing on the page. The path row now serves `lessons`,
+        // `impaired` and `impaired_net` (what the dropped lessons made, from the ledger; null when unknown).
+        // A row without them (an older bot) says "not served", never "none dropped".
+        const lessonsKnown=v.lessons!=null&&v.impaired!=null;
+        const droppedHtml=!lessonsKnown
+          ? '<div class="muted">lessons dropped as degraded: not served</div>'
+          : Number(v.impaired)>0
+            ? `<div style="color:var(--warn)">${Number(v.impaired)} of ${Number(v.lessons)} lessons dropped as degraded and not used`
+              +(v.impaired_net==null?" (what they made is unknown)":` (they made ${money(v.impaired_net)})`)+`</div>`
+            : `<div class="muted">${Number(v.lessons)} lessons, none dropped as degraded</div>`;
         return `<tr><td>${esc(k)}</td><td>${wins}/${n}</td>`
           +`<td class="${netCls}" title="${esc(why)}">${money(net)}`
           +(net==null&&why?` <span class="muted">${esc(why)}</span>`:"")
           +`</td><td class="muted">${prov.length?esc(prov.join("; "))
               :provKnown?"all recorded in their own lesson":"provenance not recorded"}`
-          +`${disHtml}</td><td>${verdict}</td></tr>`;
+          +`${disHtml}${droppedHtml}</td><td>${verdict}</td></tr>`;
       }).join("");
     }
   }
