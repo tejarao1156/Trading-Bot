@@ -13,6 +13,7 @@ go wrong, and the largest of those is over-blocking.
 from __future__ import annotations
 
 import datetime as dt
+import re
 
 import pytest
 
@@ -79,6 +80,44 @@ def test_an_0830_release_window_closes_before_the_opening_bell(day):
             f"{h:02d}:{m:02d} blocked on a pre-open release day"
 
 
+# The most of ONE calendar year's weekdays that macro windows may touch.
+#
+# Why 0.15, and why it is a share of one year: a macro window is intraday (the
+# test below caps it at three hours) and refuses entries only inside itself, so
+# the share of weekdays it touches is just "how many release days a year there
+# are". The full 2026 calendar (8 FOMC, 12 CPI, 12 jobs reports) touches 32 of
+# 261 weekdays, 12.3%. 0.15 leaves room for the BLS calendar of a later year to
+# differ a little from that one, and it sits far under the 41% the day-granularity
+# blackout would cost, which is the failure this test exists to catch.
+#
+# It was a count of the blocked days of EVERY row divided by the weekdays of 2026
+# alone. That is right while the file holds one year, and wrong the moment it holds
+# two: the eight 2027 FOMC rows made it 40 of 261, 15.3%, and the test went red for
+# a calendar that blocks 3% of 2027. A window of 2027 is a window of 2027's year.
+MACRO_MAX_SHARE_OF_A_YEAR = 0.15
+
+
+def _weekdays_in(year: int) -> int:
+    day, n = dt.date(year, 1, 1), 0
+    while day.year == year:
+        n += day.weekday() < 5
+        day += dt.timedelta(days=1)
+    return n
+
+
+def _blocked_share_by_year(schedule) -> dict[int, tuple[int, int]]:
+    """``{year: (weekdays a macro window touches, weekdays in that year)}``."""
+    blocked: dict[int, set[dt.date]] = {}
+    for e in schedule:
+        start, end = e.window()
+        d = start.date()
+        while d <= end.date():
+            if d.weekday() < 5:
+                blocked.setdefault(d.year, set()).add(d)
+            d += dt.timedelta(days=1)
+    return {y: (len(days), _weekdays_in(y)) for y, days in sorted(blocked.items())}
+
+
 def test_the_macro_calendar_does_not_eat_the_trading_year():
     """The failure this design exists to avoid, asserted as a number.
 
@@ -87,23 +126,33 @@ def test_the_macro_calendar_does_not_eat_the_trading_year():
     weekdays: 41% of the year, on a bot whose measured problem is that it trades
     too little. R17's spanning half against deliveries already cost 11 of 13
     candidates in one live session; this would be the same error much larger.
+
+    Counted per calendar year (see `MACRO_MAX_SHARE_OF_A_YEAR`).
     """
-    blocked = set()
     for e in MACRO_SCHEDULE:
         start, end = e.window()
         assert end - start <= dt.timedelta(hours=3), (
             f"{e.name}: a {end - start} macro window is a day blackout in "
             f"disguise")
-        d = start.date()
-        while d <= end.date():
-            if d.weekday() < 5:
-                blocked.add(d)
-            d += dt.timedelta(days=1)
+    shares = _blocked_share_by_year(MACRO_SCHEDULE)
+    assert 2026 in shares, shares
+    for year, (blocked, weekdays) in shares.items():
+        assert blocked / weekdays < MACRO_MAX_SHARE_OF_A_YEAR, (
+            f"{year}: {blocked} of {weekdays} weekdays touched -- too much of "
+            f"the year")
 
-    weekdays = sum(1 for i in range(365)
-                   if (dt.date(2026, 1, 1) + dt.timedelta(days=i)).weekday() < 5)
-    assert len(blocked) / weekdays < 0.15, (
-        f"{len(blocked)} of {weekdays} weekdays touched -- too much of the year")
+
+def test_a_year_of_day_blackouts_still_fails_the_per_year_limit():
+    """The per-year count must not be a way to stop failing. The same 2026 rows
+    with the old two-days-before, one-day-after window are over the limit."""
+    from dataclasses import replace
+
+    day_blackout = [
+        replace(e, blackout_before=dt.timedelta(days=2),
+                blackout_after=dt.timedelta(days=1))
+        for e in MACRO_SCHEDULE if e.when.year == 2026]
+    blocked, weekdays = _blocked_share_by_year(day_blackout)[2026]
+    assert blocked / weekdays > MACRO_MAX_SHARE_OF_A_YEAR, (blocked, weekdays)
 
 
 def test_macro_events_do_not_trigger_the_earnings_blackout():
@@ -133,6 +182,15 @@ def test_a_rate_decision_is_never_mistaken_for_an_earnings_date():
                 "earnings coverage picked up the FOMC date"
 
 
+# The day each year's rows were read from their publisher. A row says when ITS OWN
+# source was read: the 2026 rows on 2026-09-15, the 2027 FOMC rows on 2026-11-20
+# (the Fed's page, "Last Update: November 18, 2026"). The test asserted the 2026
+# read date on every row, so a row read later had to lie about when it was read.
+# A year with no entry here fails with the instruction to add one.
+_READ_ON = {2026: "2026-09-15", 2027: "2026-11-20"}
+_READ_DATE = re.compile(r"read 20\d\d-\d\d-\d\d")
+
+
 def test_every_macro_date_carries_the_source_it_was_read_from():
     """Four literal datetimes that gate money had to name their provenance, and
     thirty-two more do not get an exemption."""
@@ -140,7 +198,14 @@ def test_every_macro_date_carries_the_source_it_was_read_from():
         assert e.source and len(e.source) > 30, f"{e.name} has no usable source"
         assert any(h in e.source for h in ("federalreserve.gov", "bls.gov")), \
             f"{e.name}: source does not name a primary publisher"
-        assert "2026-09-15" in e.source, f"{e.name}: source does not say when it was read"
+        assert _READ_DATE.search(e.source), \
+            f"{e.name}: source does not say when it was read"
+        read_on = _READ_ON.get(e.when.year)
+        assert read_on is not None, (
+            f"{e.name}: no read date is recorded for {e.when.year} rows; add "
+            f"the day they were read to _READ_ON")
+        assert f"read {read_on}" in e.source, (
+            f"{e.name}: source does not carry its own read date, {read_on}")
 
 
 def test_the_company_calendar_is_unchanged():
