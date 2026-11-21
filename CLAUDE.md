@@ -3695,16 +3695,38 @@ fails if a cited `src/` file is missing.
 
   **Rollback.** No settings row. LEARN-5: set `EXIT_EARLY_GRACE_S` (defined once in
   `src/tbot/storage/shadow.py`; `tbot.learning.shadow` re-exports it) to 900, which restores the old window
-  (a hold under 900 s is then still clamped at the entry: revert `06cebd9a` too), then restart. S-C3: set
-  `REFUSAL_DETAIL_CHARS` back to 400 and revert H5. RD20-1: revert `5e08e820` (the page then counts lots as
-  independent again; G1's label falls back to the old line when `lots` is absent). The rest: revert the
-  commit of its item (`2abaeef7` RULES-7, `ae096171` S-C10, `9342086e` UI-N10, `e82547e3` GA-D22,
-  `ee00d574` S-C3, `8b2c7f0a` and `995602e5` S-C2, `9a608a41` RD20-5, `292d433e` RD20-2, `a2f3646e` RD20-3,
-  `eef2fe8f` RD20-4, `857f61c8` S-C4, `fddcee04` LEARN-5, `77dc1a10` its marker, `0c45406f` its nearest
-  rule, `d77765cf` GA-C17, `0b746ad0` GA-C22); `6ef853f5` touches three items and is reverted first.
-  **Deployment:** restart the bot after the join and after H4 and H5. The independent verifier's verdict
-  (21 Nov) was VERIFIED WITH NOTES: with H4, H5, their test patch and the fixture patch applied the
-  guards are green and the dead-symbol list is clean.
+  (a hold under 900 s is then still clamped at the entry: `06cebd9a` reverts clean on its own), then
+  restart. S-C3: set `REFUSAL_DETAIL_CHARS` back to 400; `app.py` reads it through hunk H5, so it follows.
+  **The rest does not revert one commit at a time.** The group's commits edit the same files in sequence
+  (`eod_review.py`, `learning/shadow.py` and their tests): tried on the join head, 18 of the 20 commits this
+  entry first named conflict alone, `5e08e820` (RD20-1) and `6ef853f5` included; only `9342086e` (UI-N10),
+  `06cebd9a` and the hunks commit `a7700b58` are clean alone. Revert newest first and stop at the item you
+  want out: `166e49a2 a7700b58 7c36e346 0e7b8f9d b8e29041 011d1e17 06cebd9a 1138b4d4 0c45406f 77dc1a10
+  579393d9 71ab03d8 e24f9be8 6ef853f5 fddcee04 0b746ad0 d77765cf 857f61c8 eef2fe8f a2f3646e 292d433e
+  9a608a41 995602e5 8b2c7f0a 5e08e820 ee00d574 e82547e3 9342086e ae096171 2abaeef7`. The whole run is clean
+  on the join head. Where the items sit in it: `a7700b58` is H4 and H5 and goes with the group, and `166e49a2`
+  (the integrator's allowance below) goes with RD20-3 or any longer run; `7c36e346` V10, `0e7b8f9d` V5,
+  `b8e29041` V4, `011d1e17` V9, `06cebd9a` V7, `1138b4d4` V6, `0c45406f` V3 and `77dc1a10` V1 are the review
+  fixes; `579393d9`, `71ab03d8`, `e24f9be8` are housekeeping; `6ef853f5` is the real-data fix of three items;
+  then `fddcee04` LEARN-5, `0b746ad0` GA-C22, `d77765cf` GA-C17, `857f61c8` S-C4, `eef2fe8f` RD20-4,
+  `a2f3646e` RD20-3, `292d433e` RD20-2, `9a608a41` RD20-5, `995602e5` and `8b2c7f0a` S-C2, `5e08e820`
+  RD20-1, `ee00d574` S-C3, `e82547e3` GA-D22, `9342086e` UI-N10, `ae096171` S-C10, `2abaeef7` RULES-7. To
+  take RD20-1 out, revert the run down to and including `5e08e820` (the page then counts lots as independent
+  again; G1's label falls back to the old line when `lots` is absent). `6ef853f5` is not reverted "first": it
+  conflicts alone. **Deployment:** restart the bot after the join and after H4 and H5. The independent
+  verifier's verdict (21 Nov) was VERIFIED WITH NOTES: with H4, H5, their test patch and the fixture patch
+  applied the guards are green and the dead-symbol list is clean.
+
+  **The allowance of `166e49a2`, and the full suite.** `tests/test_nothing_reads_the_position_price_snapshot.py`
+  says no SQL SELECT reads `position_price_snapshot` outside its own module, and RD20-3's excursion table
+  (`src/tbot/research/eod_review.py`) reads it. The integrator's `166e49a2` allows ONE offline research
+  reader, named, and pins it to its isolation guard: `test_every_allowed_research_reader_is_cut_off_from_the_desk`
+  fails if that guard weakens, and a SELECT anywhere else still fails. The review never feeds a decision (its
+  guard proves that no live order module imports it and that it imports no order submit or settings write).
+  The full suite on the join head found it: 20,496 passed and 2 failed, the guard
+  `test_no_sql_select_against_the_table_exists_outside_its_own_module` (fixed by `166e49a2`) and
+  `test_the_default_breaker_clock_counts_the_time_the_machine_slept` (environmental: the host's clock offset
+  after the reboot; it fails at the base too, see the money entry).
 
   Files: `src/tbot/research/eod_review.py`, `scripts/eod_review.py`, `src/tbot/web/trades_view.py`,
   `src/tbot/learning/shadow.py`, `src/tbot/storage/shadow.py`,

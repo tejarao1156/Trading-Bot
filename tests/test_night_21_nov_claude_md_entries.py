@@ -1132,6 +1132,9 @@ class Revert:
         return " ".join(self.commits)
 
 
+# The G3 commits on the join, newest first, from the hunks commit (H4, H5) down: the whole group.
+G3_GROUP = ("a7700b58", "7c36e346", "0e7b8f9d", "b8e29041", "011d1e17", "06cebd9a", "1138b4d4", "0c45406f", "77dc1a10", "579393d9", "71ab03d8", "e24f9be8", "6ef853f5", "fddcee04", "0b746ad0", "d77765cf", "857f61c8", "eef2fe8f", "a2f3646e", "292d433e", "9a608a41", "995602e5", "8b2c7f0a", "5e08e820", "ee00d574", "e82547e3", "9342086e", "ae096171", "2abaeef7")
+
 ROLLBACKS: dict[str, list[Revert]] = {
     "mirror": [Revert(("bebc357b", "47831d7f", "b4562e30", "9393cd5f", "b9d3dd6e", "ed98e5e5"))],
     "polite": [Revert(("92de1f61", "b5c0eacc", "0072e0a4")), Revert(("fe583d9f",))],
@@ -1147,6 +1150,12 @@ ROLLBACKS: dict[str, list[Revert]] = {
               Revert(("d960fc80", "4052e5da", "dc90db32", "f372e92e", "523a6d9b", "befb56fd", "14990bf7",
                       "6b30b8e4", "b591423a", "ca71a3e2", "c11be47c", "22aee480", "9e3d1815", "da618d6a",
                       "88222504", "929a1c94"))],
+    "review": [Revert(("166e49a2", *G3_GROUP)),
+               Revert(("166e49a2", "a7700b58", "7c36e346", "0e7b8f9d", "b8e29041", "011d1e17", "06cebd9a",
+                       "1138b4d4", "0c45406f", "77dc1a10", "579393d9", "71ab03d8", "e24f9be8", "6ef853f5",
+                       "fddcee04", "0b746ad0", "d77765cf", "857f61c8", "eef2fe8f", "a2f3646e", "292d433e",
+                       "9a608a41", "995602e5", "8b2c7f0a", "5e08e820")),
+               Revert(("06cebd9a",)), Revert(("9342086e",)), Revert(("a7700b58",))],
     "small": [Revert(("db886661",)), Revert(("370439f2",)), Revert(("280416c8",)), Revert(("d629ad93",)),
               Revert(("a6110cea",)), Revert(("6c08a1b4",)),
               Revert(("5de349d3", "4671a114", "5a51028a"))],
@@ -1157,6 +1166,9 @@ WRONG_ORDERS: tuple[Revert, ...] = (
     Revert(("ed98e5e5", "b9d3dd6e", "9393cd5f", "b4562e30", "47831d7f", "bebc357b")),   # mirror, oldest first
     Revert(("c5d398b8", "a2a2e5ba")),                                   # rank 7, oldest first
     Revert(("5a51028a",)),                                              # DATA-9 without its two later commits
+    Revert(("5e08e820",)),                                              # RD20-1 alone (T3)
+    Revert(("6ef853f5",)),                                              # the real-data fix "first" (T3)
+    Revert(("2abaeef7",)),                                              # RULES-7 alone (T3)
     Revert(("da618d6a",)),                                              # F-L1b alone (T2)
     Revert(("b591423a",)),                                              # L-C6 alone, rule R sits on it (T2)
     Revert(("f372e92e", "c11be47c", "9e3d1815")),                       # slice 2a, the first text (T2)
@@ -1280,3 +1292,30 @@ def test_the_money_rollback_line_said_one_commit_per_item():
                   "Eastern day cannot fail"):
         assert words in entry, words
     assert "(not tried in a scratch clone)" not in entry and "one commit per item, newest first" not in entry
+
+
+def test_the_review_rollback_line_said_each_item_reverts_alone():
+    """T3: 18 of the 20 commits the first line named conflict alone. The line says so, gives the run, and
+    states the allowance of the join's `166e49a2` and the full-suite facts the integrator gave."""
+    entry = NIGHT["review"]
+    for words in ("**The rest does not revert one commit at a time.**",
+                  "18 of the 20 commits this entry first named conflict alone, `5e08e820` (RD20-1) and "
+                  "`6ef853f5` included",
+                  "only `9342086e` (UI-N10), `06cebd9a` and the hunks commit `a7700b58` are clean alone",
+                  "Revert newest first and stop at the item you want out:", "The whole run is clean on the join head",
+                  "To take RD20-1 out, revert the run down to and including `5e08e820`",
+                  "`6ef853f5` is not reverted \"first\": it conflicts alone",
+                  "**The allowance of `166e49a2`, and the full suite.**",
+                  "allows ONE offline research reader, named, and pins it to its isolation guard",
+                  "`test_every_allowed_research_reader_is_cut_off_from_the_desk`",
+                  "20,496 passed and 2 failed",
+                  "`test_no_sql_select_against_the_table_exists_outside_its_own_module` (fixed by `166e49a2`)",
+                  "`test_the_default_breaker_clock_counts_the_time_the_machine_slept` (environmental: the host's "
+                  "clock offset after the reboot; it fails at the base too, see the money entry)"):
+        assert words in entry, words
+    assert "`6ef853f5` touches three items and is reverted first" not in entry
+    guard = _source("tests/test_nothing_reads_the_position_price_snapshot.py")
+    assert "RESEARCH_READERS" in guard and "def test_every_allowed_research_reader_is_cut_off_from_the_desk" in guard
+    assert "def test_no_sql_select_against_the_table_exists_outside_its_own_module" in guard
+    assert "def test_the_default_breaker_clock_counts_the_time_the_machine_slept" in _source(
+        "tests/test_the_breaker_survives_sleep_and_dns.py")
