@@ -1627,7 +1627,15 @@ NEWS_SOURCES: list[SourceSpec] = [
     SourceSpec("inside_evs",
                "https://insideevs.com/rss/make/tesla/",
                parse_rss, expected_gap_s=603600, sparse=True,
-               note="Tesla-specific trade press; sparse, judged on request success"),
+               min_interval_s=6_036.0,
+               note=("Tesla-specific trade press; sparse, judged on request "
+                     "success. The floor is expected_gap_s / 100 (about 100 "
+                     "minutes): on 20 Nov 2026 the 30-second default asked this "
+                     "feed 663 to 965 times, each a full 200 with no 304, for a "
+                     "feed that delivered 36 items in 30 days (gap hunt DATA-6). "
+                     "A fresh article is seen at most that late, against the "
+                     "90-minute half-life of the recency term; this outlet "
+                     "corroborates, it does not lead.")),
     SourceSpec("cleantechnica",
                "https://cleantechnica.com/tag/tesla/feed/",
                parse_rss, expected_gap_s=224_100, sparse=True,
@@ -1642,7 +1650,14 @@ NEWS_SOURCES: list[SourceSpec] = [
     SourceSpec("motley_fool",
                "https://www.fool.com/feeds/index.aspx",
                parse_rss, expected_gap_s=3600,
-               note="broad market commentary; low reliability prior"),
+               note=("broad market commentary; low reliability prior. This "
+                     "address answers 301 to /a/feeds/foolwatch?apikey="
+                     "foolwatch-feed (the host's own redirect, no key of ours) "
+                     "and the old URL stays here on purpose: the Fetcher "
+                     "adopts a permanent redirect once its target answers 200 "
+                     "(DATA-6, 20 Nov 2026: 661 to 962 redirects in a day, "
+                     "each followed by a second request), and falls back to "
+                     "this URL if the target ever fails.")),
     SourceSpec("bing_news",
                "https://www.bing.com/news/search?q=Tesla+TSLA&format=RSS",
                parse_rss, expected_gap_s=30600,
