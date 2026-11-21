@@ -28,13 +28,16 @@ degraded-period exclusion. What it reads instead, directly off
 maps its tag onto its own name one-for-one; there is no second tag to mirror),
 ``resolved = 1`` and ``risk_allowed = 1``, with ``cycle_at`` at or before this
 proposal's own ``proposed_at`` (point-in-time: CLAUDE.md section 5) -- the count
-of DISTINCT ``market_date`` values among those rows. It does not cut at the
-strategy's current parameter-version start and does not exclude degraded
-periods, so on a strategy that has been tuned before this number can run a
+of DISTINCT ``market_date`` values among those rows. Apart from ``long_term``
+(below), it does not cut at the strategy's current parameter-version start, and it
+does not exclude degraded periods, so on a strategy that has been tuned before this number can run a
 little wide of the tuner's own window. It is informational only (CLAUDE.md
 section 3/5: a council verdict here never applies anything), so this gap is
 disclosed rather than closed by re-deriving logic this module is not allowed to
-import.
+import. ``None`` -- never a guessed 0 -- when ``shadow_prediction`` or its
+required columns cannot be read; a true zero (the table reads fine and finds no
+matching row) is reported as ``0``, never folded into "unknown" (CLAUDE.md
+section 2).
 
 **``long_term`` is the one strategy read more narrowly (L-5 (b), 21 Nov 2026).** Its rows
 count only when a filled entry order of that strategy exists for the same contract within
@@ -43,10 +46,7 @@ since 20 Nov), and only from the strategy's current ``strategy_parameter_version
 when it has one (the cut ``strategy_outcomes_since_version`` makes, and the one the
 19 Nov 2026 break rests on, GR-5). Both cuts are this module's own read-only SQL, written
 beside the tuner's rather than imported from it. Rows exist but the order ledger cannot be
-read: ``None``, never a count (unknown is not zero). A missing version table is no cut. ``None`` -- never a guessed 0 -- when ``shadow_prediction`` or its
-required columns cannot be read; a true zero (the table reads fine and finds no
-matching row) is reported as ``0``, never folded into "unknown" (CLAUDE.md
-section 2).
+read: ``None``, never a count (unknown is not zero). A missing version table is no cut.
 
 WRITER / CYCLE: ``tbot.learning.parameter_tuner``, on its own nightly cycle (not
 this process's); ``shadow_prediction`` is written by every live/shadow proposer's
