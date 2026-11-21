@@ -22,8 +22,14 @@ CAUSE = ("OperationalError: sending query and params failed: could not receive d
          "Can't assign requested address")
 
 
+CONTINUATION = "\nSSL SYSCALL error: Can't assign requested address\nanother command is already in progress\n)"
+
+
 def _failure(at: dt.datetime, table: str, rows: int = 3) -> str:
-    return f"{at:%Y-%m-%d %H:%M:%S} ET WARNING " + er.MIRROR_FAILURE_FORMAT % (table, rows, rows, f"{table}: {CAUSE}")
+    """The failing line as the bot's log holds it: the driver's error text spans lines, so the format's closing
+    parenthesis is on a later line (the real log of 20 Nov, 1,288 failing lines, none ending in a parenthesis)."""
+    first = er.MIRROR_FAILURE_FORMAT % (table, rows, rows, f"{table}: {CAUSE}")
+    return f"{at:%Y-%m-%d %H:%M:%S} ET WARNING " + first.removesuffix(")") + CONTINUATION
 
 
 def _connected(at: dt.datetime, queued: int | None = None) -> str:
@@ -125,3 +131,20 @@ def test_the_report_carried_the_mirror_windows_in_its_data_quality_section(tmp_p
     section = text.split("## 2.")[0]
     assert "Postgres mirror: 2 failure window(s)" in section, section
     assert "00:31:02 to 05:59:47 ET" in section and "recovered at 06:00:12 ET" in section
+
+
+def test_a_host_asleep_between_two_runs_of_failures_was_two_outages(tmp_path):
+    """On 20 Nov the mirror failed at 00:31, said nothing for 40 minutes and failed again from 01:11 to 05:59: one
+    outage, with the recovery at 06:00. A line that says the mirror works between two runs makes two windows."""
+    one = tmp_path / "one.log"
+    one.write_text("\n".join([_failure(_at(0, 31, 36), "fill"), _failure(_at(1, 11, 26), "fill"),
+                              _failure(_at(5, 59, 35), "fill"), _connected(_at(6, 0, 12), queued=321), ""]),
+                   encoding="utf-8")
+    (window,) = er.scan_log(one, DAY).mirror_windows
+    assert (window.first, window.last, window.lines, window.recovered_at) == (
+        _at(0, 31, 36), _at(5, 59, 35), 3, _at(6, 0, 12))
+    two = tmp_path / "two.log"
+    two.write_text("\n".join([_failure(_at(0, 31, 36), "fill"), _connected(_at(0, 50, 0)),
+                              _failure(_at(1, 11, 26), "fill"), _connected(_at(6, 0, 12)), ""]), encoding="utf-8")
+    first, second = er.scan_log(two, DAY).mirror_windows
+    assert first.recovered_at == _at(0, 50, 0) and second.recovered_at == _at(6, 0, 12)

@@ -73,3 +73,34 @@ def test_the_report_carried_the_fill_spread_line(tmp_path):
     finally:
         ro.close()
     assert "Fill spreads" in er.render_markdown(review)
+
+
+def test_a_spread_of_another_strategys_fill_counted_in_the_long_term_figure(tmp_path):
+    def fill(conn):
+        _fill(conn, 0, qty=1, spread=0.20)          # order o<day>-0: a long_term lot's entry
+        _fill(conn, 1, qty=-1, spread=0.40)         # order o<day>-1: its exit
+        _fill(conn, 2, qty=1, spread=0.02)          # another strategy's cheap entry
+        _fill(conn, 3, qty=-1, spread=0.04)
+    ro = er.open_readonly(seed(make_ledger(tmp_path / "t.sqlite3"), fill))
+    try:
+        mine = {f"o{DAY}-0", f"o{DAY}-1"}
+        restricted = "\n".join(er.fill_spread_lines(ro, DAY, mine))
+        every = "\n".join(er.fill_spread_lines(ro, DAY))
+    finally:
+        ro.close()
+    assert "the paper long_term lots' fills" in restricted and "entry mean $0.20 (n=1), exit mean $0.40 (n=1)" in restricted
+    assert "every Webull paper fill" in every and "entry mean $0.11 (n=2), exit mean $0.22 (n=2)" in every
+
+
+def test_the_long_term_order_ids_came_from_the_round_trips():
+    from tbot.storage.roundtrips import RoundTrip
+
+    def trip(strategy, venue, entry, exit_):
+        return RoundTrip(occ_symbol="X", quantity=1, entry_price=1.0, exit_price=1.0, entry_fees=0.0, exit_fees=0.0,
+                         opened_at=dt.datetime(2026, 11, 18, 10, 0, tzinfo=ET),
+                         closed_at=dt.datetime(2026, 11, 18, 10, 30, tzinfo=ET), why_bought={"strategy": strategy},
+                         why_sold={}, entry_venue=venue, exit_venue=venue, entry_order_id=entry, exit_order_id=exit_)
+    ids = er.long_term_order_ids([trip("long_term", "webull", "e1", "x1"), trip("opening_drive", "webull", "e2", "x2"),
+                                  trip("long_term", "simulator", "e3", "x3"), trip("long_term", "webull", "e4", None)])
+    assert ids == {"e1", "x1", "e4"}
+    assert er.long_term_order_ids(None) is None

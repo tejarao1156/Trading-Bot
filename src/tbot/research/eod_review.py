@@ -46,7 +46,7 @@ import re
 import sqlite3
 import urllib.parse
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -1820,27 +1820,29 @@ def what_if_gradient_lines(today: Sequence[PredictionRow], through: Sequence[Pre
             *_gradient_block(f"Through {day:%a %d %b}, every graded drive what-if row", through, features)]
 
 
-def load_fill_spreads(conn: sqlite3.Connection, day: dt.date) -> list[tuple[str, float | None, dt.date]]:
-    """``(side, spread, Eastern date)`` for every Webull fill through ``day``: ``buy`` for a positive quantity,
+def load_fill_spreads(conn: sqlite3.Connection, day: dt.date) -> list[tuple[str, float | None, dt.date, str]]:
+    """``(side, spread, Eastern date, order id)`` for every Webull fill through ``day``: ``buy`` for a positive quantity,
     ``sell`` for a negative one, and the spread at the fill in dollars a share, ``None`` when it was not recorded or
     was an estimate (a spread measured against a later quote, not the book the decision was priced from).
     Raises ``sqlite3.Error``."""
-    out: list[tuple[str, float | None, dt.date]] = []
-    for row in conn.execute("SELECT qty, spread_at_fill, spread_estimated, filled_at FROM fill WHERE venue = 'webull'"):
+    out: list[tuple[str, float | None, dt.date, str]] = []
+    for row in conn.execute("SELECT order_id, qty, spread_at_fill, spread_estimated, filled_at FROM fill "
+                            "WHERE venue = 'webull'"):
         at = _aware(row["filled_at"])
         if at is None or at.astimezone(ET).date() > day or not row["qty"]:
             continue
         spread = row["spread_at_fill"]
         usable = (isinstance(spread, int | float) and math.isfinite(spread) and spread >= 0
                   and not row["spread_estimated"])
-        out.append(("buy" if row["qty"] > 0 else "sell", float(spread) if usable else None, at.astimezone(ET).date()))
+        out.append(("buy" if row["qty"] > 0 else "sell", float(spread) if usable else None, at.astimezone(ET).date(),
+                    str(row["order_id"])))
     return out
 
 
-def _spread_block(label: str, fills: Sequence[tuple[str, float | None, dt.date]]) -> str:
-    entry = [s for side, s, _ in fills if side == "buy" and s is not None]
-    exit_ = [s for side, s, _ in fills if side == "sell" and s is not None]
-    left_out = sum(1 for _, s, _ in fills if s is None)
+def _spread_block(label: str, fills: Sequence[tuple[str, float | None, dt.date, str]]) -> str:
+    entry = [f[1] for f in fills if f[0] == "buy" and f[1] is not None]
+    exit_ = [f[1] for f in fills if f[0] == "sell" and f[1] is not None]
+    left_out = sum(1 for f in fills if f[1] is None)
     if not entry and not exit_:
         return f"{label}: no Webull fill with a spread" + (f" ({left_out} estimated or missing spread(s) left out)" if left_out else "")
     mean_in = sum(entry) / len(entry) if entry else None
@@ -1857,21 +1859,39 @@ def _spread_block(label: str, fills: Sequence[tuple[str, float | None, dt.date]]
     return text + "."
 
 
-def spread_lines(fills: Sequence[tuple[str, float | None, dt.date]] | None, day: dt.date) -> list[str]:
+def spread_lines(fills: Sequence[tuple[str, float | None, dt.date, str]] | None, day: dt.date,
+                 order_ids: Collection[str] | None = None) -> list[str]:
     """Entry and exit spread at the fill, for the day and through it (GA-C17, 19 Nov 2026: the exit paid $0.386 a
     share against $0.214 at entry, 1.8 times, n=21 each; 1.35 times without the three open-gap exits the same-day rule
     removes). **Report only:** a passive order is the one way to pay less and is a dead family
-    (``passive_limit_orders``); nothing here proposes a change. ``None`` says the fills could not be read."""
-    head = "Fill spreads (Webull paper fills, spread at the fill in dollars a share, report only)"
+    (``passive_limit_orders``); nothing here proposes a change. ``None`` says the fills could not be read.
+
+    ``order_ids`` restricts the figures to the orders of the paper ``long_term`` lots (the audit's own definition,
+    n=21 each on 19 Nov); without it every Webull fill counts, the cheap contracts of October among them."""
+    which = ("the paper long_term lots' fills" if order_ids is not None else "every Webull paper fill")
+    head = f"Fill spreads ({which}, spread at the fill in dollars a share, report only)"
     if fills is None:
         return [f"{head}: the fills could not be read, so no spread is shown."]
-    return [head + ":", f"  - {_spread_block('Today, ' + format(day, '%a %d %b'), [f for f in fills if f[2] == day])}",
-            f"  - {_spread_block('Through ' + format(day, '%a %d %b') + ', every fill', fills)}"]
+    chosen = [f for f in fills if order_ids is None or f[3] in order_ids]
+    return [head + ":", f"  - {_spread_block('Today, ' + format(day, '%a %d %b'), [f for f in chosen if f[2] == day])}",
+            f"  - {_spread_block('Through ' + format(day, '%a %d %b') + ', every one', chosen)}"]
 
 
-def fill_spread_lines(conn: sqlite3.Connection, day: dt.date) -> list[str]:
+def fill_spread_lines(conn: sqlite3.Connection, day: dt.date, order_ids: Collection[str] | None = None) -> list[str]:
     """:func:`spread_lines` of the ledger's fills. Raises ``sqlite3.Error``."""
-    return spread_lines(load_fill_spreads(conn, day), day)
+    return spread_lines(load_fill_spreads(conn, day), day, order_ids)
+
+
+def long_term_order_ids(trips: Sequence[Any] | None) -> set[str] | None:
+    """The entry and exit order ids of the paper ``long_term`` lots closed on the Webull venue, or ``None`` when the
+    round trips were not read (the spread line then counts every Webull fill and says so)."""
+    if trips is None:
+        return None
+    ids: set[str] = set()
+    for t in trips:
+        if getattr(t, "venue", None) == "webull" and str((t.why_bought or {}).get("strategy") or "") == "long_term":
+            ids.update(str(o) for o in (t.entry_order_id, t.exit_order_id) if o)
+    return ids
 
 
 def _is_overnight(trip: Any) -> bool:
@@ -2313,11 +2333,15 @@ MIRROR_COPIED_FORMAT = "mirrored %d local rows to Postgres"
 review reads. ``tests/test_eod_review_mirror_windows.py`` fails when the producing code stops writing them."""
 
 MIRROR_FAILURE_PATTERN = (r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ET +WARNING +mirror stopped on (\S+): "
-                          r"(\d+) of (\d+) rows refused \((.*)\)\s*$")
+                          r"(\d+) of (\d+) rows refused \((.*)$")
+"""The failing line's first line. The driver's error text spans several lines, so the closing parenthesis of the
+format is on a later line of the log (checked on the log of 20 Nov: 1,288 failing lines, none ending in ``)``); the
+cause is what the first line holds after the table name."""
 _MIRROR_UP = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ET +INFO +(?:Postgres mirror connected|mirrored \d+ local rows to Postgres)")
 MIRROR_WINDOW_GAP_S = 900.0
-"""Two failing lines further apart than this are two windows. The mirror retries every cycle and the failing
-passes of 20 Nov came every 15 seconds, so a quarter hour of silence is a recovery, not a pause."""
+"""Two failing lines further apart than this are two runs. Runs with no recovery line between them are merged into one
+window (a host asleep for 40 minutes said nothing and was not recovered), so the gap only matters when a recovery line
+sits in it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -2341,8 +2365,9 @@ def _log_stamp(text: str) -> dt.datetime:
 
 def mirror_windows_from(fails: Sequence[tuple[dt.datetime, str, str]], ups: Sequence[dt.datetime],
                         gap_s: float = MIRROR_WINDOW_GAP_S) -> list[MirrorWindow]:
-    """Group failing lines ``(at, table, cause)`` into windows (a gap over ``gap_s`` starts a new one) and attach
-    each window's recovery from ``ups``, the stamps of the lines that say the mirror works."""
+    """Group failing lines ``(at, table, cause)`` into windows and attach each window's recovery from ``ups``, the
+    stamps of the lines that say the mirror works. A gap over ``gap_s`` starts a new run of lines, and two runs with
+    no ``ups`` line between them (the same recovery) are one window: one outage."""
     ordered = sorted(fails, key=lambda f: f[0])
     groups: list[list[tuple[dt.datetime, str, str]]] = []
     for item in ordered:
@@ -2350,13 +2375,23 @@ def mirror_windows_from(fails: Sequence[tuple[dt.datetime, str, str]], ups: Sequ
             groups[-1].append(item)
         else:
             groups.append([item])
-    out = []
+    out: list[MirrorWindow] = []
     for group in groups:
         last = group[-1][0]
         after = [u for u in ups if u > last]
-        out.append(MirrorWindow(
+        window = MirrorWindow(
             first=group[0][0], last=last, lines=len(group), tables=tuple(sorted({g[1] for g in group})),
-            cause=group[-1][2], recovered_at=min(after) if after else None))
+            cause=group[-1][2], recovered_at=min(after) if after else None)
+        if out and out[-1].recovered_at == window.recovered_at:
+            # Two runs of failing lines with no line between them that says the mirror works are ONE outage: on 20
+            # Nov the mirror failed at 00:31, said nothing for 40 minutes (the host slept) and failed again from
+            # 01:11 to 05:59, with no recovery until the 06:00 restart.
+            before = out.pop()
+            window = MirrorWindow(
+                first=before.first, last=window.last, lines=before.lines + window.lines,
+                tables=tuple(sorted(set(before.tables) | set(window.tables))), cause=window.cause,
+                recovered_at=window.recovered_at)
+        out.append(window)
     return out
 
 
@@ -2399,7 +2434,7 @@ def scan_log(path: str | Path | None, day: dt.date) -> LogFacts:
                 elif "mirror stopped on" in line:
                     match = failure.match(line.rstrip("\n"))
                     if match is not None:
-                        table, err = match.group(2), match.group(5)
+                        table, err = match.group(2), match.group(5).rstrip(")")
                         cause = err[len(table) + 2:] if err.startswith(f"{table}: ") else err
                         fails.append((_log_stamp(match.group(1)), table, cause[:200]))
                 elif "Postgres mirror connected" in line or "local rows to Postgres" in line:
@@ -2449,14 +2484,18 @@ def what_if_silence_lines(funnels: Mapping[str, Funnel], streams: Sequence[Strea
     clipped = funnel.stages.get(UNKNOWN_CLIPPED, 0) if funnel is not None else 0
     rows = sum(s.rows for s in streams if s.strategy == "opening_drive" and s.label == CONFIDENCE_REFUSAL_SIGNAL)
     silent = max(fires - rows, 0)
+    most = max(fires + clipped - rows, 0)
+    count = f"{silent} cycles with a fire and no row" if not clipped else (
+        f"{silent} to {most} cycles with a fire and no row")
     head = (f"**opening_drive what-if recorder**: {fires} cycles where the drive fired and the confidence gate "
-            f"refused it, {rows} with a row, {silent} cycles with a fire and no row")
+            f"refused it, {rows} with a row, {count}")
     if rows > fires:
         head += " (more rows than fires: the stage notes of some cycles were not read)"
     if clipped:
-        head += f". {clipped} more note(s) were clipped, so they are not counted as fires"
+        head += (f". {clipped} more note(s) were clipped at the ledger's limit and may or may not be fires, so the "
+                 "count is a range")
     out = [head + "."]
-    if not silent:
+    if not silent and not clipped:
         return out
     if log is None or not log.read:
         why = log.note if log is not None and log.note else "no log was given"
@@ -2469,8 +2508,9 @@ def what_if_silence_lines(funnels: Mapping[str, Funnel], streams: Sequence[Strea
                    "without S-C2 wrote none), so the reasons are unknown, not zero.")
         return out
     reasons = ", ".join(f"{k} {n}" for k, n in sorted(log.no_row.items(), key=lambda kv: (-kv[1], kv[0])))
-    tail = f"; {max(silent - named, 0)} have no reason line" if named != silent else ""
-    out.append(f"  - Why, from the recorder's own log lines ({named} of the {silent} cycles): {reasons}{tail}.")
+    total = f"{silent} to {most}" if clipped else f"{silent}"
+    tail = f"; {max(silent - named, 0)} have no reason line" if (named != silent and not clipped) else ""
+    out.append(f"  - Why, from the recorder's own log lines ({named} of the {total} cycles): {reasons}{tail}.")
     return out
 
 
@@ -2701,7 +2741,8 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
             [r for r in drop_degraded(history, [*exclusion, *prior_windows])
              if strategy_of_row(r) == "opening_drive" and kind_of_row(r) == "what_if"],
             move_features, day),
-        spreads=spread_lines(fill_spreads, day), break_even=break_even_lines(round_trips, day))
+        spreads=spread_lines(fill_spreads, day, long_term_order_ids(round_trips)),
+        break_even=break_even_lines(round_trips, day))
 
 
 def _bump_or(conn: sqlite3.Connection, change: Change) -> dt.datetime:

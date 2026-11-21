@@ -63,8 +63,8 @@ def test_a_day_with_no_fire_and_no_row_said_so_and_a_clipped_note_was_not_a_fire
     quiet = "\n".join(er.what_if_silence_lines(_funnels(0), [], None))
     assert "0 cycles" in quiet and "no row" in quiet
     clipped = "\n".join(er.what_if_silence_lines(_funnels(10, clipped=7), [_stream(4)], None))
-    assert "10 cycles" in clipped and "6 cycles with a fire and no row" in clipped, clipped
-    assert "7 more" in clipped and "clipped" in clipped, clipped
+    assert "10 cycles" in clipped and "6 to 13 cycles with a fire and no row" in clipped, clipped   # 10-4 .. 17-4
+    assert "7 more" in clipped and "clipped" in clipped and "count is a range" in clipped, clipped
 
 
 def test_more_rows_than_fires_was_not_a_negative_silence():
