@@ -440,8 +440,12 @@ def compute_eligibility(conn: sqlite3.Connection, strategy: str, *,
     pnl_values = [r.pnl_dollars if r.pnl_dollars is not None else 0.0 for r in graded]
     avg_pnl = (sum(pnl_values) / len(pnl_values)) if pnl_values else None
 
+    # Both ends on the Eastern market date (CLAUDE.md section 1; LEARN-9, 20 Nov 2026). The
+    # window start is a tz-aware instant stored in UTC or Eastern; its bare ``.date()`` is the
+    # UTC date when it is stored in UTC, which is the NEXT day from 20:00 Eastern on, and the
+    # clock started a day late for any bump or first fire after that hour.
     today = market_date(now)
-    trading_days = _trading_days_elapsed(window_start.date(), today)
+    trading_days = _trading_days_elapsed(market_date(window_start), today)
 
     reasons: list[str] = []
     if trading_days < MIN_TRADING_DAYS:
