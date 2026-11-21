@@ -1530,3 +1530,18 @@ def test_small_inaccuracies_of_count_and_source_were_left_in_the_entries():
     assert cfg.DEFAULTS["drive_refire_min_move_change_when_chart_agrees"] == 0.0015
     for table in (cfg.LONG_TERM_SAME_DAY_PINNED, cfg.PAPER_LOSS_HALTS_PINNED):
         assert True in table.values()
+
+
+def test_the_correction_and_the_float_were_written_as_measured_when_they_were_not_re_read():
+    """T16: what this writer could not re-check from a clone is said so, and the R4 cooldown caveat is there."""
+    chain = CHAIN_20
+    for words in ("the log line the brief quotes says `not asking again for 60s`, and the R4 entry gives 30 s for "
+                  "a first opening, so this would be a second opening in a row; not re-checked here",
+                  "the longest start-to-start gap between 09:30 and 16:00 ET that day was 61 s",
+                  "(the restart of 21:33 ET on 20 Nov is outside the session)",
+                  "so the times and the 61 s are not re-measured here"):
+        assert words in chain, words
+    assert "confirmed by its refuter in `docs/research/gap-hunt-2026-11-20/refute-B.md`, and not re-measured here" \
+        in FRIDAY_AMENDED
+    assert (ROOT / "docs/research/gap-hunt-2026-11-20/refute-B.md").exists()
+    assert "the branch `ll/p21-w2-money` fixes it and is not in this join" in NIGHT["review"]

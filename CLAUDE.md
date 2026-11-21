@@ -557,13 +557,16 @@ fails if a cited `src/` file is missing.
   Nov. The 126 s is the distance between two `option snapshots this read` log lines, 11:06:19 and
   11:08:25. The cycles themselves started 60 to 61 s apart (11:04:11, 11:05:11, 11:06:11, 11:07:12,
   11:08:12). The 11:07 cycle ran on time. It sent no option request because the reader's breaker was
-  open (three timeouts in a row at 11:06:16 held it for 60 s), and a read that sends no option
+  open (three timeouts in a row at 11:06:16: the log line the brief quotes says `not asking again for 60s`, and the
+  R4 entry gives 30 s for a first opening, so this would be a second opening in a row; not re-checked here),
+  and a read that sends no option
   request writes no `option snapshots this read` line (see the 18 Nov entry above). **No cycle was
-  late on 19 Nov:** the longest start-to-start gap that day was 61 s, and on 20 Nov it was 61 s
-  too. The late cycles in the record are on 18 Nov (the longest, 321 s, from 15:26:17), and N2,
+  late on 19 Nov:** the longest start-to-start gap between 09:30 and 16:00 ET that day was 61 s, and on 20
+  Nov it was 61 s too (the restart of 21:33 ET on 20 Nov is outside the session). The late cycles in the record are on 18 Nov (the longest, 321 s, from 15:26:17), and N2,
   N3b and F-N4 are about them. Do not cite 126 s as a measure of a late cycle. The 103.9 s read of
   18 Nov at 15:03 ET stands as written. Source: the bot's log, read for the research brief of 21
-  Nov 2026 (the brief `ROW47-unknown-gaps-2026-11-21.md` in `docs/audit/research/`, local only). Pinned by
+  Nov 2026 (the brief `ROW47-unknown-gaps-2026-11-21.md` in `docs/audit/research/`, local only); the log
+  and the brief were not re-read for this correction, so the times and the 61 s are not re-measured here. Pinned by
   `tests/test_night_21_nov_claude_md_entries.py`.
 
   *Amended 21 Nov 2026 (gap audit rank 7, G5 DATA; record only).* One INFO line is added to the
@@ -1358,7 +1361,8 @@ fails if a cited `src/` file is missing.
   the note "operator: bring the book to $2,000 total (2026-11-03), replaces the earlier $5,000
   Friday-mode plan". So the float is $2,000 and the $4,000 deposit was never made (boot log of 20
   Nov, 21:33 ET: `replayed 2 capital event(s): float $2000.00`; `/api/status` reads capital 1000
-  and float 2000). The `capital` setting still reads 1,000, and the risk rules that size against
+  and float 2000; the event and the boot line are the gap hunt's figures, confirmed by its refuter in
+  `docs/research/gap-hunt-2026-11-20/refute-B.md`, and not re-measured here). The `capital` setting still reads 1,000, and the risk rules that size against
   the book read the float. A reader who follows the deployment order above would deposit $4,000
   by mistake. **A reading:** his words give the amount; that the event replaces the $5,000 plan is
   the note's own sentence, written by the bot with the event, not his. The text above stays as the
@@ -3700,7 +3704,8 @@ fails if a cited `src/` file is missing.
   is NOT changed here (G2's file): `long_term_exits.decide` compares `(bid - entry) / entry >=
   take_profit_fraction` in floating point, so a fresh bid exactly at +15% can miss the target (entry 8.00,
   bid 9.20 gives 0.1499999999999999); the bot then sells on the next tick up. It is carried to the next
-  money build.
+  money build (the branch `ll/p21-w2-money` fixes it and is not in this join: edit this sentence the day it
+  joins).
 
   **Not locked to paper in code, said plainly.** `EXIT_EARLY_GRACE_S`, `REFUSAL_DETAIL_CHARS` and the
   review's constants are module-level: no settings row, no `TBOT_*` variable, no prod pin. The review is a
