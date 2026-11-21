@@ -1248,8 +1248,10 @@ def noise_label(n: int) -> str:
 
 
 def sample_text(n: int, wins: int, net: float, sessions: int) -> str:
+    """A shadow or what-if sample. Its dollars are modelled from the recorded book with no fee in any row (GA-D22,
+    20 Nov 2026: 369 of 369 rows), so the sentence says "before fees"; the paper net is after fees."""
     days = "one day" if sessions <= 1 else f"{sessions} days"
-    return f"n={n} independent, {wins} wins, net {_money(net)}: {days}, {noise_label(n)}"
+    return f"n={n} independent, {wins} wins, net {_money(net)} before fees: {days}, {noise_label(n)}"
 
 
 ACTIONS = ("loosen", "tighten", "keep", "off", "already_off", "paper")
@@ -1673,7 +1675,7 @@ def paper_lines(paper_closed: Sequence[Mapping[str, Any]], funnel: Funnel | None
     else:
         net = [r.get("net") for r in paper_closed if r.get("net") is not None]
         unknown = len(paper_closed) - len(net)
-        today = (f"{len(paper_closed)} closed trade(s), net {_money(round(sum(net), 2))}" if paper_closed
+        today = (f"{len(paper_closed)} closed trade(s), net {_money(round(sum(net), 2))} after fees" if paper_closed
                  else "no closed trade")
         if unknown:
             today += f" ({unknown} with no recorded net)"
@@ -1763,6 +1765,12 @@ def _clock(value: object) -> str:
     return str(value)
 
 
+def _fee_basis(kind: str) -> str:
+    """"after fees" for the paper ledger, "before fees" for every modelled kind (the Trades view's own
+    ``PNL_BASIS``: shadow and what-if rows carry no fee; GA-D22)."""
+    return "after fees" if kind == "paper" else "before fees"
+
+
 def _block_line(name: str, kind: str, block: Mapping[str, Any]) -> str:
     if not block.get("ok", True):
         return f"- {name} / {kind}: could not be read ({block.get('note')})"
@@ -1775,7 +1783,7 @@ def _block_line(name: str, kind: str, block: Mapping[str, Any]) -> str:
              else counts.get("verdict", INSUFFICIENT))
     return (f"- {name} / {kind}: {counts.get('rows', 0)} rows, {counts.get('contracts', 0)} contracts, "
             f"{counts.get('independent_n', 0)} independent trades, {counts.get('independent_wins', 0)} wins, "
-            f"net {_money(counts.get('independent_net'))} ({label}"
+            f"net {_money(counts.get('independent_net'))} {_fee_basis(kind)} ({label}"
             f"{'' if win_rate is None else f', win rate {win_rate:.0%}'}); unknown {counts.get('unknown', 0)}, "
             f"open {counts.get('open', 0)}, left out as degraded {counts.get('excluded_degraded', 0)}")
 
@@ -1791,7 +1799,8 @@ def _best_worst(block: Mapping[str, Any], kind: str) -> list[str]:
     for label, picks in (("right", [r for r in reversed(graded) if r["pnl_dollars"] > 0][:2]),
                          ("wrong", [r for r in graded if r["pnl_dollars"] < 0][:2])):
         for r in picks:
-            out.append(f"  - {label}: {r.get('contract')} {_money(r['pnl_dollars'])} at {_clock(r.get('at'))} "
+            out.append(f"  - {label}: {r.get('contract')} {_money(r['pnl_dollars'])} {_fee_basis(kind)} "
+                       f"at {_clock(r.get('at'))} "
                        f"({r.get('gate') or r.get('result')}, {r.get('repeats', 1)} row(s))")
     return out
 
@@ -2083,11 +2092,11 @@ def render_markdown(review: DayReview) -> str:
         w("Paper (real orders, after fees, from the post-mortem record):")
         for row in review.paper_closed:
             w(f"- {row.get('strategy') or 'unattributed'} {row.get('occ_symbol')}: net {_money(row.get('net'))} "
-              f"({row.get('status')})")
+              f"after fees ({row.get('status')})")
     else:
         w("Paper: no closed real trade today.")
     w("")
-    w("| Strategy | Kind | Stream | Rows | Contracts | Independent n | Wins | Net (independent) | Raw net (overlapping, overstates) | Unknown | Open | Left out (excluded window) | Sample |")
+    w("| Strategy | Kind | Stream | Rows | Contracts | Independent n | Wins | Net before fees (independent) | Raw net before fees (overlapping, overstates) | Unknown | Open | Left out (excluded window) | Sample |")
     w("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for s in review.streams:
         w(f"| {s.strategy} | {s.kind} | {s.label} | {s.rows} | {s.contracts} | {s.independent_n} | "

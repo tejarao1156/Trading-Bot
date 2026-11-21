@@ -167,7 +167,7 @@ def test_a_trade_count_blocked_a_shadow_line():
         text = er.sample_text(n, 0, -1.0, 1)
         assert f"n={n} independent" in text and "one day" in text and text.endswith(label)
     five = er.sample_text(5, 0, -112.0, 1)
-    assert five == "n=5 independent, 0 wins, net -$112.00: one day, noisy"
+    assert five == "n=5 independent, 0 wins, net -$112.00 before fees: one day, noisy"       # GA-D22
     assert er.sample_text(12, 6, 40.0, 3).endswith("3 days, still noisy")
     for n in (0, 1, 2, 5, 40):
         samples = _samples(opening_drive=_sample("opening_drive", n=n, wins=0, net=-5.0 if n else 0.0,
