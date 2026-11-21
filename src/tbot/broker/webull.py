@@ -221,6 +221,7 @@ import math
 import os
 import re
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
@@ -375,6 +376,11 @@ SUBMIT_BUDGET_S = 8.0
 A ceiling, not an allowance: :meth:`set_cycle_budget` lowers it to whatever is
 actually left in the cycle, and the engine calls that before every submit.
 """
+
+TIMING_KEPT = 256
+"""How many orders' timing (:meth:`WebullBroker.order_timing`) the adapter keeps in memory, newest
+last. The ledger row, written when the order is recorded, is the durable copy; this only has to last
+from the end of ``submit`` to the engine's ``on_order`` call, and across a later settle (PAPER-3)."""
 
 MIN_SUBMIT_BUDGET_S = 1.0
 """Below this there is no point starting: there would be no time to cancel.
@@ -2257,6 +2263,10 @@ class WebullBroker(Broker):
 
         self._orders: dict[str, PlacedOrder] = {}
         self._by_key: dict[str, str] = {}
+        self._timing: OrderedDict[str, dict[str, object]] = OrderedDict()
+        """PAPER-3 (21 Nov 2026): what this process knows about each order's real life, by client order
+        id, newest last, at most :data:`TIMING_KEPT` of them (memory only). Written by :meth:`submit` and
+        :meth:`_settle_unknown`, read by :meth:`order_timing`. Record only."""
         self._contracts: dict[str, dict[str, str]] = {}
         self._unsettled: set[str] = set()
         """Client order ids whose fate this process could not establish.
@@ -2868,6 +2878,7 @@ class WebullBroker(Broker):
             # the path every entry and every exit actually takes (round 2
             # B2 -- only the protective-only surface counted before this).
             self._venue_budget.record("place")
+            self._note_timing(coid, sent_at=self.now().isoformat())
             resp = self._api().place_order(self._account_id, [payload])
             order = self._read_response(resp, intent, idempotency_key, coid, ts)
             while order is None or not order.is_terminal:
@@ -2879,10 +2890,19 @@ class WebullBroker(Broker):
             failure = exc
         finally:
             if may_exist and (order is None or not order.is_terminal):
+                self._note_timing(
+                    coid, cancel_requested_at=self.now().isoformat(),
+                    cancel_cause=(
+                        f"the place or a poll raised {type(failure).__name__}; cancelled so "
+                        f"nothing is left working" if failure is not None else
+                        f"no terminal status inside the submit budget ({budget:g} s less the "
+                        f"{self._cancel_reserve_s:g} s kept for the cancel); cancelled so "
+                        f"nothing is left working"))
                 order = self._cancel_and_confirm(
                     coid, intent, idempotency_key, ts, order, deadline)
 
         if order is not None and order.is_terminal:
+            self._finish_timing(coid, order)
             if failure is not None:
                 # Handed back all the same: a timeout on the place is not proof
                 # nothing landed, and this adapter cannot tell a place that did
@@ -2996,6 +3016,7 @@ class WebullBroker(Broker):
                                              deadline)
         if order is None or not order.is_terminal:
             return None
+        self._finish_timing(coid, order)
         if coid not in self._discovered_with_fills:
             self._record(order)
             return order
@@ -5931,6 +5952,54 @@ class WebullBroker(Broker):
         self._orders[coid] = order
         self._recovered[key] = coid
         self._forget_unsettled(coid)
+
+    # ------------------------------------------------------------ order timing (PAPER-3)
+    def _note_timing(self, coid: str, **fields: object) -> None:
+        """Remember what happened to ``coid`` and when (ISO text from the adapter's own clock). Added
+        to what is known, never replacing the send time; bounded by :data:`TIMING_KEPT`. Record only
+        and never raises: a clock or a dict that failed must not touch a submit."""
+        try:
+            entry = self._timing.get(coid)
+            if entry is None:
+                entry = self._timing[coid] = {}
+                while len(self._timing) > TIMING_KEPT:
+                    self._timing.popitem(last=False)
+            else:
+                self._timing.move_to_end(coid)
+            for name, value in fields.items():
+                if name == "sent_at" and "sent_at" in entry:
+                    continue                    # the first send is THE send
+                entry[name] = value
+        except Exception:
+            log.debug("order timing could not be noted for %s", coid, exc_info=True)
+
+    def _finish_timing(self, coid: str, order: PlacedOrder) -> None:
+        """The order reached a terminal state: note when this process saw it, the adapter's reading of
+        the venue's last status, and how long it rested since the send. Never raises."""
+        try:
+            now = self.now()
+            fields: dict[str, object] = {
+                "terminal_at": now.isoformat(),
+                "venue_status": str(getattr(order.status, "value", order.status)),
+            }
+            sent = (self._timing.get(coid) or {}).get("sent_at")
+            if isinstance(sent, str):
+                fields["rested_s"] = (now - dt.datetime.fromisoformat(sent)).total_seconds()
+            self._note_timing(coid, **fields)
+        except Exception:
+            log.debug("order timing could not be finished for %s", coid, exc_info=True)
+
+    def order_timing(self, order_id: str) -> dict[str, object] | None:
+        """What this process knows about one order's real life, or ``None`` (PAPER-3, 21 Nov 2026).
+
+        ``sent_at`` (the adapter's clock just before the place call), ``terminal_at`` (when it saw a
+        terminal state), ``rested_s`` (the two apart), ``venue_status`` (the adapter's reading of the
+        venue's last status) and, for an order the adapter cancelled, ``cancel_requested_at`` and
+        ``cancel_cause``. A copy: nothing outside changes what is kept. ``None`` for an order this
+        process never sent (a discovered one, after a restart): unknown is not a time. The ledger gets
+        it through ``record_order(timing=...)``, in the payload, never in ``occurred_at``."""
+        entry = self._timing.get(order_id)
+        return dict(entry) if entry is not None else None
 
     def _recovered_answer(self, key: str, coid: str) -> PlacedOrder:
         """What ``submit`` may hand back for a decision the venue settled.

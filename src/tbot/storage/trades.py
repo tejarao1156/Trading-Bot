@@ -38,6 +38,7 @@ import json
 import logging
 import math
 import sqlite3
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -296,7 +297,7 @@ def _atomic(conn: sqlite3.Connection, name: str):
 
 
 def record_order(conn: sqlite3.Connection, order: PlacedOrder, *,
-                 underlying: str = "TSLA") -> bool:
+                 underlying: str = "TSLA", timing: Mapping[str, object] | None = None) -> bool:
     """Write one order and its fills. Idempotent; never raises.
 
     The order event and every fill go in under a single lock so a reader can
@@ -309,6 +310,15 @@ def record_order(conn: sqlite3.Connection, order: PlacedOrder, *,
     id rides on the event payload: it is the identifier a venue cancels and
     queries by, and holding it only in process memory loses it at exactly the
     restart that makes `reconcile` necessary.
+
+    **``timing`` (PAPER-3, 21 Nov 2026) rides in the payload and never in ``occurred_at``.** The
+    order's stamp column is the cycle's clock (``order.submitted_at``), because LEARN-3 pairs an entry
+    order with its ``long_term`` prediction row by that stamp inside 2 s; the real send to the venue is
+    7 to 17 s later. What the adapter knows about the order's real life (``sent_at``, ``terminal_at``,
+    ``rested_s``, ``venue_status``, and for a cancel ``cancel_requested_at`` and ``cancel_cause``) is
+    written as the payload's ``timing`` object beside ``meta``. ``None`` (the simulator, a discovered
+    order, an old caller) writes no ``timing`` key: unknown is not a time. Record only: nothing reads it
+    back into a decision.
     """
     now = utcnow_iso()
     try:
@@ -332,6 +342,7 @@ def record_order(conn: sqlite3.Connection, order: PlacedOrder, *,
                      "venue": order.venue,
                      "venue_order_id": order.venue_order_id,
                      "meta": order.intent.meta,
+                     **({"timing": dict(timing)} if timing else {}),
                  }, default=str),
                  order.submitted_at.isoformat(), now, order.idempotency_key,
                  order.venue),

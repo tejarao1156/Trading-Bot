@@ -8149,6 +8149,19 @@ def _opening_drive_intents(
     )]
 
 
+def _order_timing_of(broker, order) -> dict | None:
+    """What ``broker`` knows about ``order``'s real life (``order_timing``), or ``None``: the simulator,
+    a discovered order and a broker with no such reader know nothing, and a reader that raises must not
+    cost the ledger its row (PAPER-3, 21 Nov 2026). Never raises."""
+    try:
+        reader = getattr(broker, "order_timing", None)
+        return reader(order.order_id) if callable(reader) else None
+    except Exception:
+        log.debug("the broker's timing for order %s could not be read", getattr(order, "order_id", "?"),
+                  exc_info=True)
+        return None
+
+
 UNRECORDED_ORDER_WITH_FILLS = (
     "order %s (%s) not recorded in the trade ledger: the book holds fills a restart will not "
     "replay until the venue reports them again")
@@ -12955,7 +12968,10 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
             # entry reads the identical `result.level`.
             _note_discovered_decision(conn, order, ladder=engine.ladder,
                                       underlying=config["symbol"])
-        if not record_order(conn, order, underlying=config["symbol"]):
+        # PAPER-3: when the adapter really sent it, how long it rested and why a cancel happened, in
+        # the payload beside `meta` (never in `occurred_at`, which stays the cycle clock).
+        if not record_order(conn, order, underlying=config["symbol"],
+                            timing=_order_timing_of(getattr(engine, "broker", None), order)):
             # `record_order` only logs a WARNING and returns False; that result used to be thrown
             # away here, which left one WARNING as the whole record. What it means depends on the
             # order: with fills, the book has applied them and the ledger has not (PAPER-1).
