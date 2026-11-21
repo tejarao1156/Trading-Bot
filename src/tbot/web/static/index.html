@@ -3274,7 +3274,10 @@ function renderProtection(p){
 // The eight cells of one row, lifted out of renderProtection so a test can run
 // it over a real payload rather than grep the template it lives in.
 function protectionCells(r){
-  return `<td>${esc(String(r.symbol||"").slice(-9))}</td>`
+  // UI-N3 (20 Nov 2026): the contract is drawn as `occLabel` (strike, right, expiry); the cell
+  // used to show the LAST NINE CHARACTERS of the symbol, so a 12/18 and a 01/15 put at the same
+  // strike read alike. The full symbol stays in the title.
+  return `<td title="${esc(String(r.symbol||""))}">${esc(occLabel(r.symbol))}</td>`
     +`<td>${r.quantity_held==null?"—":r.quantity_held}</td>`
     // WHICH BOOK. The protective id digests the venue name, so a reading taken
     // somewhere else says nothing about this position however good its state
@@ -3496,7 +3499,7 @@ function renderWebull(w){
   // ---- what is held here
   const pos=w.positions||[];
   pb.innerHTML = pos.length ? pos.map(p=>
-      `<tr><td>${esc(String(p.symbol||"").slice(-9))}</td><td>${p.quantity}</td>`
+      `<tr><td title="${esc(String(p.symbol||""))}">${esc(occLabel(p.symbol))}</td><td>${p.quantity}</td>`
       +`<td>${money(p.entry)}</td>`
       +`<td>${p.mark==null?'<span style="color:var(--warn)">unpriced</span>':money(p.mark)}</td>`
       +`<td class="muted">${money(p.cost_basis)}</td>`
@@ -3545,7 +3548,7 @@ function renderWebull(w){
   }else{
     tb.innerHTML=trades.map(t=>{
       const net=t.net;
-      return `<tr><td>${esc(String(t.symbol||"").slice(-9))}</td>${leg(t.entry||{})}`
+      return `<tr><td title="${esc(String(t.symbol||""))}">${esc(occLabel(t.symbol))}</td>${leg(t.entry||{})}`
         +`<td class="muted">—</td></tr>`
         +`<tr><td class="muted" title="${esc(t.closed_by||"")}">↳ ${esc(exitReasonLabel(t.closed_by||"unknown"))}</td>${leg(t.exit||{})}`
         +`<td class="${net>0?'pos':net<0?'neg':''}">${signed(net)}</td></tr>`

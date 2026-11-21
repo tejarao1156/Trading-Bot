@@ -94,3 +94,39 @@ __out={{obj: potentialLineHtml({js(MACD_LAST)}),
     assert "bar_ts" not in out["obj"] and "closes_at" not in out["obj"]
     assert "outside the entry window" in out["obj"] and "the session is over" in out["obj"], out["obj"]
     assert "$300 put 12/18" in out["row"] and "21%" in out["row"], out["row"]
+
+
+# ------------------------------------------------------------------ UI-N3
+SEP_PUT = "TSLA261218P00300000"      # a 300 put expiring 12/18
+JAN_PUT = "TSLA270115P00300000"      # a 300 put expiring 01/15: the same last nine characters
+
+
+def test_two_contracts_with_one_strike_looked_identical_in_the_webull_table(tmp_path):
+    leg = {"side": "buy", "quantity": 1, "limit": 5.0, "fill": 5.0, "fees": 0.02,
+           "status": "filled", "venue_order_id": "o1"}
+    w = {"venue": "webull", "connection": "connected", "mandate": {"capital": 1000},
+         "positions": [{"symbol": SEP_PUT, "quantity": 1, "entry": 5.0, "mark": 5.1,
+                        "cost_basis": 500.0, "unrealised": 10.0},
+                       {"symbol": JAN_PUT, "quantity": 1, "entry": 6.0, "mark": 6.1,
+                        "cost_basis": 600.0, "unrealised": 10.0}],
+         "trades": [{"symbol": SEP_PUT, "entry": leg, "exit": {**leg, "side": "sell"},
+                     "net": 3.0, "closed_by": "target"},
+                    {"symbol": JAN_PUT, "entry": leg, "exit": {**leg, "side": "sell"},
+                     "net": -3.0, "closed_by": "stop"}]}
+    out = _run(tmp_path, f"""
+renderWebull({js(w)});
+__out={{pos: __els['webullpos'].innerHTML, trades: __els['webulltrades'].innerHTML}};
+""")
+    for name, html in out.items():
+        assert "$300 put 12/18" in html and "$300 put 01/15" in html, (
+            f"{name}: two different contracts read alike: {html[:400]}")
+        assert f'title="{SEP_PUT}"' in html and f'title="{JAN_PUT}"' in html, (
+            f"{name}: the full contract symbol is gone from the cell")
+        assert "P00300000</td>" not in html, f"{name}: still the last nine characters"
+
+
+def test_the_protection_table_read_nine_characters_of_the_contract(tmp_path):
+    row = {"symbol": JAN_PUT, "quantity_held": 1, "state": "working", "venue": "webull",
+           "stop_price": 4.0, "limit_price": 3.9, "quantity": 1}
+    out = _run(tmp_path, f"__out=protectionCells({js(row)});")
+    assert "$300 put 01/15" in out and f'title="{JAN_PUT}"' in out
