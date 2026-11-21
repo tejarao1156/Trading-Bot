@@ -1121,7 +1121,7 @@
        fetch, ever, on this tab. -->
   <div class="pane" id="pane-data" data-pane="data" role="region" aria-label="Data">
   <section class="s12">
-    <h2>Gamma exposure, the book total <span class="tag">from the live chain snapshot</span></h2>
+    <h2>Gamma exposure, the book total <span class="tag" id="data-gex-tag">chain snapshot, age not read yet</span></h2>
     <div class="cap" id="data-gex-note">No reading yet</div>
     <dl class="kv" id="data-gex"></dl>
   </section>
@@ -9075,12 +9075,25 @@ function renderLlmConsole(d){
 // ---- Data: the GEX totals, the per-contract option-flow detail and (8 Nov 2026) the
 // strike-by-strike chain table /api/market already serves but no panel drew. All three
 // reuse the SAME /api/market read (the `mk` passed in here) -- no second fetch.
+// P-6 (W2-PAGE, UI-N6, 21 Nov 2026): the Data tab called a 42-minute-old chain "live". The age is the header chip's
+// own: the floor `age_at_least_s` (never the assumed claim alone), "≥" when the age is assumed and not measured,
+// the snapshot's own read time, and STALE when the server says so. Unknown is a word, never "live".
+function dataChainAge(mk){
+  const measured=mk.age_is_measured!==false;
+  const secs=mk.age_at_least_s!=null?mk.age_at_least_s:mk.data_age_s;
+  const at=mk.snapshot_ts?etTime(mk.snapshot_ts):null;
+  if(secs==null||!isFinite(secs))
+    return {text:"chain snapshot, age unknown"+(at?` (read ${at})`:""), stale:true};
+  return {text:`chain snapshot ${measured?"":"\u2265"}${durText(secs)} old${at?`, read ${at}`:""}${mk.stale===true?" \u00b7 STALE":""}`,
+          stale:mk.stale===true};
+}
 function renderDataTab(mk){
   const gexNote=$("data-gex-note"), gexDl=$("data-gex");
   const flowNote=$("data-flow-note"), flowTag=$("data-flow-tag"), flowDl=$("data-flow");
   const flowRows=$("data-flow-rows");
   const chainNote=$("data-chain-note"), chainTag=$("data-chain-tag"), chainRows=$("data-chain-rows");
   const kv=(label,val)=>`<dt>${esc(label)}</dt><dd>${val}</dd>`;
+  const flowMissing=why=>`\u2014 <span class="muted" style="font-size:10.5px">${esc(why||"no reason was served")}</span>`;
   if(!mk||!mk.available){
     if(gexNote){
       gexNote.textContent = mk?"no chain snapshot this cycle"
@@ -9106,6 +9119,8 @@ function renderDataTab(mk){
       +"gamma-by-strike chart.";
     gexNote.className="cap";
   }
+  const dAge=dataChainAge(mk), gexTag=$("data-gex-tag");
+  if(gexTag){ gexTag.textContent=dAge.text; gexTag.className="tag"+(dAge.stale?" warn":""); }
   const g=mk.gex||null;
   gexDl.innerHTML = g
     ? kv("Net GEX",mm(g.net))+kv("Call GEX",mm(g.call))+kv("Put GEX",mm(g.put))
@@ -9117,13 +9132,14 @@ function renderDataTab(mk){
 
   const f=mk.flow||null;
   if(flowTag) flowTag.textContent = f&&f.kind
-    ? (f.kind==="interval"?"between the last two reads":"cumulative for the session")
-    : "";
+    ? (f.kind==="interval"?"between the last two reads":"cumulative for the session")+" \u00b7 "+dAge.text
+    : dAge.text;
   if(flowNote) flowNote.textContent="Market context from the option chain — not the bot's trades.";
   flowDl.innerHTML = f
     ? kv("Call volume",k(f.call_volume))+kv("Put volume",k(f.put_volume))
-      +kv("Put/call ratio",f.put_call_ratio==null?"—":f.put_call_ratio.toFixed(2))
-      +kv("Call premium share",pct(f.call_premium_share))
+      // P-6: a value the book cannot form says WHY (the server's `*_why`); a bare dash is never drawn.
+      +kv("Put/call ratio",f.put_call_ratio==null?flowMissing(f.put_call_ratio_why):f.put_call_ratio.toFixed(2))
+      +kv("Call premium share",f.call_premium_share==null?flowMissing(f.call_premium_share_why):pct(f.call_premium_share))
       +kv("Total premium",mm(f.total_premium))
     : kv("—","no flow block served this cycle");
   const top=(f&&Array.isArray(f.top))?f.top:[];
@@ -9146,13 +9162,16 @@ function renderDataTab(mk){
     ? (ch.expiry+" ("+ch.dte+"d), within "+pct(ch.band)+" of spot")
     : "";
   const chRows=(ch&&Array.isArray(ch.rows))?ch.rows:[];
+  // P-6: an expiry whose moment (16:00 Eastern of its date) has passed is not drawn; the server says which was left out.
+  const gone=(ch&&Array.isArray(ch.expired_hidden)&&ch.expired_hidden.length)
+    ? " The expiry "+ch.expired_hidden.join(", ")+" has ended and is not shown." : "";
   if(chainNote){
-    chainNote.textContent = !ch ? "no chain block served this cycle"
+    chainNote.textContent = (!ch ? "no chain block served this cycle"
       : !ch.expiry ? "no tradeable expiry left in this chain"
       : !chRows.length ? "no strikes in the near-the-money band this cycle"
       : "Open interest, volume, implied volatility and delta for the nearest "
         +"tradeable expiry, both sides, from the same chain snapshot as the "
-        +"panels above.";
+        +"panels above.")+gone;
     chainNote.className = "cap"+((!ch||!ch.expiry)?" warn":"");
   }
   const maxOi=chRows.reduce((m,r)=>{

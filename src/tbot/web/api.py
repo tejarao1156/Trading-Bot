@@ -45,7 +45,7 @@ from tbot.compute.flow import compute_flow, interval_flow
 from tbot.compute.freshmark import refusal_reason
 from tbot.compute.gex import compute_gex, gamma_profile, zero_gamma_level
 from tbot.compute.polarity import direction_for_cluster
-from tbot.compute.timeto import market_date
+from tbot.compute.timeto import expiry_moment, market_date
 from tbot.compute.watchlist import MIN_SAMPLE, Trigger
 from tbot.config import DEFAULTS, PAPER, paper_loss_halts_off, paper_r7_off
 from tbot.data.chain import ChainSnapshot, OptionQuote
@@ -6010,6 +6010,27 @@ def _refusal_ledger_extras(state: DashboardState, view: CycleView,
                    "silent": unrecorded >= 1},
         "today_note": None,
     }
+
+
+# ---- the Data tab's option flow: why a value is missing (P-6, UI-N6, 21 Nov 2026) ----
+
+def _flow_missing_reasons(f) -> tuple[str | None, str | None]:
+    """``(put_call_ratio_why, call_premium_share_why)``: the reason each is ``None``, or ``None`` when it is not.
+
+    The same conditions as ``FlowTable.put_call_volume_ratio`` and ``call_premium_share`` (``compute/flow.py``): a
+    side whose volume the source did not publish (unknown is not zero), no call volume to divide by, or no premium
+    at all. The page drew a bare dash for all three."""
+    unknown = ""
+    cu, pu = getattr(f, "call_volume_unknown", 0), getattr(f, "put_volume_unknown", 0)
+    if cu or pu:
+        unknown = (f"the source did not publish a volume for {cu} call and {pu} put contract(s), so none is "
+                   f"formed: an unknown volume is not a zero")
+    ratio = share = None
+    if f.put_call_volume_ratio is None:
+        ratio = unknown or "no call contract traded in this book, so there is no call volume to divide the puts by"
+    if f.call_premium_share is None:
+        share = unknown or "no contract in this book has traded, so total premium is 0 and there is no share"
+    return ratio, share
 
 
 # ---- blockers: the gate the only strategy that trades faces (P-3, UIS-8, 21 Nov 2026) ----
@@ -12096,7 +12117,8 @@ def create_app(state: DashboardState) -> FastAPI:
                     flow_kind = "interval"
             except ValueError:
                 pass  # sources/ordering/date mismatch: keep the fallback
-        age = _chain_age_fields(state, snap, dt.datetime.now(dt.UTC))
+        now_ = dt.datetime.now(dt.UTC)
+        age = _chain_age_fields(state, snap, now_)
         # UI-8, Data tab expansion (8 Nov 2026): the strike-by-strike detail
         # `gex["by_strike"]` and `flow["top"]` never carried -- a reader cannot
         # look up a strike's own open interest, volume or implied volatility in
@@ -12110,7 +12132,13 @@ def create_app(state: DashboardState) -> FastAPI:
         # interest/IV for reports `None` on that field, exactly as
         # `flow["top"]` already does above.
         chain_band = 0.08
-        chain_expiries = [e for e in snap.expiries() if e >= asof]
+        # P-6 (UI-N6, 21 Nov 2026): an expiry whose MOMENT (16:00 Eastern of its own date, `expiry_moment`) has
+        # passed is not drawn: the 0DTE expiry that ended at 16:00 was still the "nearest tradeable" one for the
+        # rest of the evening. Judged on the moment, never on a UTC date (it is already tomorrow at 20:00 Eastern).
+        # What was left out is served, so the page says so.
+        listed = [e for e in snap.expiries() if e >= asof]
+        chain_expiries = [e for e in listed if expiry_moment(e) > now_]
+        expired_hidden = [e.isoformat() for e in listed if expiry_moment(e) <= now_]
         chain_expiry = chain_expiries[0] if chain_expiries else None
         chain_rows: list[dict[str, Any]] = []
         if chain_expiry is not None:
@@ -12225,6 +12253,8 @@ def create_app(state: DashboardState) -> FastAPI:
                 "call_volume": f.call_volume, "put_volume": f.put_volume,
                 "put_call_ratio": f.put_call_volume_ratio,
                 "call_premium_share": f.call_premium_share,
+                # P-6 (UI-N6): why a value is missing, or None when it is not. The page drew a bare dash.
+                **dict(zip(("put_call_ratio_why", "call_premium_share_why"), _flow_missing_reasons(f), strict=True)),
                 "total_premium": f.total_premium,
                 "top": [
                     # Unpublished is None, not the stand-in 0.0 (survivor 59).
@@ -12243,6 +12273,7 @@ def create_app(state: DashboardState) -> FastAPI:
                 "dte": (chain_expiry - asof).days if chain_expiry else None,
                 "band": chain_band,
                 "rows": chain_rows,
+                "expired_hidden": expired_hidden,
             },
         }
 
