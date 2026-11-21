@@ -1096,3 +1096,48 @@ def test_an_override_without_an_entry_was_pinned_to_other_values_than_the_entry_
         assert words in entry, words
     for doc in ("docs/chart-gate.md", "docs/drive-trigger.md", "docs/exit-fill.md", "docs/macd-rsi.md"):
         assert f"`{doc}`" in entry and (ROOT / doc).exists(), doc
+
+
+NIGHT["long_term_rows"] = _sub("*Amended 21 Nov 2026 (the four rollback rows, PAPER-6 and GA-C4):*")
+
+
+def test_the_long_term_rollback_text_named_the_capital_row_as_a_stop_again():
+    """Only `long_term_enabled` false is an off switch of the four rollback rows (R21 reads a capital
+    of 0 as no envelope). The amendment says so and the defaults it names are the code's."""
+    from tbot import config as cfg
+    from tbot.risk import rules as risk_rules
+
+    entry = NIGHT["long_term_rows"]
+    assert cfg.LONG_TERM_ROLLBACK == {"long_term_enabled": False, "long_term_capital_dollars": 0,
+                                      "long_term_max_cost_per_contract": 10, "long_term_max_fires_per_day": 1}
+    d = cfg.DEFAULTS
+    assert (d["long_term_enabled"], d["long_term_capital_dollars"], d["long_term_max_cost_per_contract"],
+            d["long_term_max_fires_per_day"], d["long_term_stop_fraction"]) == (True, 2000, 1000, 10, 0.20)
+    assert hasattr(risk_rules, "r21_long_term_capital_envelope")
+    for words in ("**Of the four, only `long_term_enabled` false is an off switch.**",
+                  "R21 reads a `long_term_capital_dollars` of 0 as no envelope",
+                  "`long_term_mode` not `act` (the tier switch of section 5) also stops new entries",
+                  "the stop fraction is 0.20", "The text above stays as the record of 27 Oct"):
+        assert words in entry, words
+    old = _sub("*Long-term strategy, 2026-10-27 (LONG-TERM)")
+    assert "Rollback needs no deploy and is four rows to **set**" in old
+
+
+def test_a_night_entry_was_filed_under_the_wrong_section():
+    """Section 1: the bars entry. Section 2: after the Loop timing entry, the small fixes and the log
+    pointer. Section 4: the money entry after the Sell entry, then the five overrides. Section 5: the
+    review after SHADOW-DAILY-TUNING, then the learner fixes. Section 6: the mirror. Section 7: the page,
+    after the Sell pointer. Section 8: polite polling after the terms bullet."""
+    at = CLAUDE.index
+    assert at("## 1. Time and dates") < at(BARS_LEAD) < at("## 2. Data honesty")
+    assert at("- **Loop timing, 20 Nov 2026") < at(SMALL_LEAD) < at("- **Log lines that a reader parses") \
+        < at("## 3. The model boundary")
+    assert at("*Amended 21 Nov 2026 (gap audit rank 7") < at("- **MACD/RSI watcher, 20 Nov 2026") \
+        < at("*Amended 21 Nov 2026 (row 30b") < at("- **Loop timing, 20 Nov 2026")
+    assert at("- **The Sell button sells within seconds") < at("*Amended 21 Nov 2026 (slice 2a built") \
+        < at(MONEY_LEAD) < at(FIVE_LEAD) < at("- **Account state is recomputed") < at("## 5. Learning integrity")
+    assert at("- **Daily shadow tuning with no sample floor (SHADOW-DAILY-TUNING") \
+        < at("*Amended 21 Nov 2026 (RULES-7") < at(REVIEW_LEAD) < at(LEARN_LEAD) < at("## 6. Failure and resilience")
+    assert at("- **A cycle never raises.**") < at(MIRROR_LEAD) < at("## 7. Interface")
+    assert at("- **Apply, Reject and Sell, documented at last") < at(PAGE_LEAD) < at("## 8. Honesty")
+    assert at("- **Terms of service are respected.**") < at(POLITE_LEAD) < at("## Working practice")

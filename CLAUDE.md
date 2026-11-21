@@ -1462,6 +1462,15 @@ fails if a cited `src/` file is missing.
   function (`long_term_exits.decide`); `should_exit` is still never called for `long_term`. The
   45-day ceiling, the event flatten and the other dials stay as backstops, and one row
   (`long_term_same_day_only` false) brings the overnight hold back.
+  *Amended 21 Nov 2026 (the four rollback rows, PAPER-6 and GA-C4):* the rollback sentence above says
+  four rows to set. **Of the four, only `long_term_enabled` false is an off switch.** R21 reads a
+  `long_term_capital_dollars` of 0 as no envelope, so that row alone removes the $2,000 cap and does not
+  stop the strategy. A `long_term_max_cost_per_contract` of 10 refuses almost every contract but is not a
+  switch either. `long_term_mode` not `act` (the tier switch of section 5) also stops new entries and is not
+  one of the four. Set the four rows together. The shipped defaults are on, $2,000, $1,000 and 10 entries a
+  day (LONG-TERM-FIRES-10); the stop fraction is 0.20 (this entry's 25% was the first guess). The comment
+  and the docstring of `config.py` say the same since 21 Nov (the G4 entry in section 5); the table of
+  `docs/long-term.md` still says 0.25 and 2. The text above stays as the record of 27 Oct.
   *Cap revert, 2026-10-27 (CAP-REVERT), supersedes FRIDAY-MODE's one-trade-a-day cap:* the
   operator's own words, 27 Oct 2026, superseding his 19 Oct ask: "if you make $10 trades per
   day, we'll make $120"; "try multiple different strategies at a time"; "Short term is
