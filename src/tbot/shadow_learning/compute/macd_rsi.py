@@ -582,12 +582,7 @@ def evaluate_bars(one_minute: Sequence[Bar], profile: MacdRsiProfile,
                     // BAR_S)
         slot_close = session.open + dt.timedelta(seconds=BAR_S * slots) if slots >= 1 else None
     if slot_close is None or not (first <= slot_close <= last):
-        if local >= session.close:
-            # After the close no slot is read at all, so ``slot_close`` is None; it is not "before the window"
-            # (UI-N10, 20 Nov 2026: the page said "before the 09:35 ET window" all evening).
-            why = (f"after the close ({session.close.astimezone(ET):%H:%M} ET): no bar is read until the next "
-                   f"session's {first.astimezone(ET):%H:%M} ET window (the first bar close the rule reads)")
-        elif slot_close is None or slot_close < first:
+        if slot_close is None or slot_close < first:
             why = (f"before the {first.astimezone(ET):%H:%M} ET window "
                    f"(the first bar close the rule reads)")
         else:

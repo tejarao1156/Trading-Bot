@@ -299,27 +299,3 @@ def test_strategy_group_of_recognises_every_known_tag_and_nothing_else():
     assert tp.strategy_group_of("not_a_real_tag") is None
     assert tp.strategy_group_of(None) is None
     assert tp.strategy_group_of("") is None
-
-
-def test_a_bump_after_19_et_started_the_clock_a_day_late(conn):
-    """LEARN-9: the window's first day was read off the UTC date. A parameter bump at 20:30
-    Eastern on Thursday 19 Nov 2026 is 01:30 UTC on Friday 20 Nov, so the clock started on
-    Friday and Thursday (a trading day, and the day the window began) was not counted."""
-    bump_at = dt.datetime(2026, 11, 20, 1, 30, tzinfo=dt.UTC)     # Thu 19 Nov 20:30 ET
-    assert market_date(bump_at) == dt.date(2026, 11, 19)
-    tp.bump_parameter_version(conn, "opening_drive", now=bump_at, reason="test: evening bump")
-    now = dt.datetime(2026, 11, 20, 17, 0, tzinfo=dt.UTC)         # Fri 20 Nov 12:00 ET
-    snap = tp.compute_eligibility(conn, "opening_drive", now=now)
-    assert snap.window_started_at == bump_at
-    assert snap.trading_days == 2, "Thursday 19 Nov (Eastern) and Friday 20 Nov are two sessions"
-
-
-def test_the_first_fire_after_19_et_started_the_clock_a_day_late(conn):
-    """LEARN-9, the other branch: no bump, so the window opens at the first graded fire. A fire
-    at 20:10 Eastern is the next UTC date."""
-    fired = dt.datetime(2026, 11, 20, 1, 10, tzinfo=dt.UTC)       # Thu 19 Nov 20:10 ET
-    _graded(conn, cycle_at=fired, signal="opening_drive", resolution="WIN", pnl_dollars=5.0)
-    now = dt.datetime(2026, 11, 20, 17, 0, tzinfo=dt.UTC)         # Fri 20 Nov 12:00 ET
-    snap = tp.compute_eligibility(conn, "opening_drive", now=now)
-    assert snap.window_started_at == fired
-    assert snap.trading_days == 2

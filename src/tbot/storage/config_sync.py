@@ -72,14 +72,12 @@ from typing import Any
 
 from tbot.compute.timeto import market_date
 from tbot.config import (
-    ACKNOWLEDGED_SHADOW_ROWS,
     DEFAULTS,
     ENV_OVERRIDES,
     OLD_KEY_ROLLBACKS,
     OLD_KEY_SINCE,
     PROD,
     AutoPromotedRow,
-    acknowledgement_notes,
     auto_promoted_rows,
     enforce_profile,
     env_set_keys,
@@ -334,13 +332,6 @@ def describe(drifted: Mapping[str, tuple[Any, Any]], *,
                 f"nothing to do) OR a copy an earlier boot seeded (then the new value is NOT "
                 f"running), and a value cannot say which. A bare --apply keeps it. If it was "
                 f"seeded, clear it by name: {remedy_for(key)}")
-        elif key in kept and key in ACKNOWLEDGED_SHADOW_ROWS:
-            # S-C11 / L3 of the G4 review (20 Nov 2026): a deliberate setting, not a rollback. The
-            # sentence below is the generic one for a rollback row, which is false for these ten.
-            out.append(
-                f"{key}: the settings table says {row!r} and the built-in configuration says "
-                f"{built_in!r}; this is a deliberate setting, {ACKNOWLEDGED_SHADOW_ROWS[key][1]}. "
-                f"Nothing to clear. To go back, set or clear it by name: {remedy_for(key)}")
         elif key in kept:
             out.append(
                 f"{key}: the settings table says {row!r} and the built-in configuration "
@@ -380,19 +371,6 @@ def value_sources(keys: Iterable[str], config: Mapping[str, Any],
 
 
 # ------------------------------------------------------------------ merging
-_NAMED_ONCE: set[tuple[str, str, str]] = set()
-"""What this process has already said at INFO about a deliberate row (S-C11): ``(kind, key, value)``.
-Per process, so once per boot. Tests that count INFO lines per call clear it."""
-
-
-def _first_time(stamp: tuple[str, str, str]) -> bool:
-    """``True`` the first time ``stamp`` is seen in this process, and remembers it."""
-    if stamp in _NAMED_ONCE:
-        return False
-    _NAMED_ONCE.add(stamp)
-    return True
-
-
 def apply_overlay(config: Mapping[str, Any], overlay: Mapping[str, Any], *,
                   env: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Merge the settings table over the configuration, out loud.
@@ -448,20 +426,8 @@ def apply_overlay(config: Mapping[str, Any], overlay: Mapping[str, Any], *,
         for key, line in zip(sorted(drifted),
                              describe(drifted, deliberate=kept, auto_promoted=promoted),
                              strict=True):
-            if key in promoted or (key in kept and key not in OLD_KEY_ROLLBACKS):
-                # A deliberate row is named ONCE per process (the boot), not on every read: the
-                # refresh runs this every cycle through `Engine.promoted_strategies`. A row whose
-                # value changes is a different row and is named again. This also quiets the other
-                # INFO rows (documented rollbacks, auto-promoted rows) after their first line.
-                if _first_time(("row", key, repr(drifted[key][0]))):
-                    log.info("%s", line)
-            else:
-                log.warning("%s", line)
-        # L4 of the G4 review: an acknowledged row that no longer matches is named once at INFO,
-        # so a stale list is visible and the row's WARNING is not the only word about it.
-        for key, note in sorted(acknowledgement_notes(usable, config).items()):
-            if _first_time(("note", key, repr(usable[key]))):
-                log.info("%s", note)
+            (log.info if key in promoted or (key in kept and key not in OLD_KEY_ROLLBACKS)
+             else log.warning)("%s", line)
         merged.update(usable)
         offered = set(usable)
     except Exception as exc:                        # pragma: no cover - guard

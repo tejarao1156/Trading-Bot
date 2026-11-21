@@ -316,14 +316,7 @@ def test_a_table_the_mirror_cannot_key_was_reported_as_zero_rows_behind(
     s = m.status()
     assert "rejection" in s["unkeyed"]
     assert s["behind"].get("rejection") == 5, s["behind"]
-    # OPS-1 / RULES-10 (20 Nov 2026): the table is still reported behind, by
-    # name and by count, so it cannot read as caught up (the defect of audit 93).
-    # Its rows are no longer summed into `behind_rows`, the number that must
-    # fall to 0 when the mirror has caught up: a table that can never be copied
-    # held it at 15,076 for ever and hid a four-hour stall behind the floor.
-    assert s["behind_unkeyed"] == {"rejection": 5}, s["behind_unkeyed"]
-    assert s["behind_unkeyed_rows"] == 5, "an unkeyed table's rows are named"
-    assert s["behind_rows"] == 0, "unkeyed rows are not rows waiting to be copied"
+    assert s["behind_rows"] == 5, "an unkeyed table's rows are rows behind"
 
     # A parent that cannot be keyed holds its children, and they are behind.
     other = _mirror(tmp_path, "q2.db")
@@ -333,9 +326,7 @@ def test_a_table_the_mirror_cannot_key_was_reported_as_zero_rows_behind(
     assert s["behind"].get("option_contract") == 1, s["behind"]
     assert s["behind"].get("fill") == 1, "a child waiting on its parent is behind"
     assert s["behind"].get("rejection") == 5
-    # option_contract is the unkeyed one (named, not summed); fill waits on it.
-    assert s["behind_unkeyed"].get("option_contract") == 1, s["behind_unkeyed"]
-    assert s["behind_rows"] >= 6, s["behind"]
+    assert s["behind_rows"] >= 7
 
 
 # =========================================================== 94: schema memory

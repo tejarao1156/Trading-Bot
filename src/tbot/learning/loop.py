@@ -52,13 +52,10 @@ from pathlib import Path
 
 from tbot.learning.attribution import attribute
 from tbot.learning.calibration import (
-    DROPPED_KEYS,
     GRADED,
-    MANUAL_KEYS,
     MEASURED_NET_SOURCES,
     SOURCE_WRITER_FIXED_AT,
     Calibration,
-    annotate_dropped,
     calibrate,
     grade_paths,
     graded_for_path,
@@ -1086,9 +1083,6 @@ class LearningLoop:
             fill_errors=self._fill_errors(),
             confidence_of={d: e["confidence"] for d, e in self._entry.items()},
             round_trip_net=self.round_trip_net(ledger),
-            # LEARN-4: the exit cause of each round trip, from the same ledger, so a manual Sell
-            # is counted apart from the strategy's own exits. Record only.
-            exit_reason_of=self.exit_reasons(ledger),
             venue_of=venue_of,
             # The same ledger, asked a THIRD question: not what a decision
             # made, nor where it executed, but whether the ledger has a round
@@ -1318,32 +1312,6 @@ class LearningLoop:
                 "applied": bool(apply)}
 
     @staticmethod
-    def exit_reasons(conn) -> dict[str, str] | None:
-        """``{decision_id: exit reason}`` from the fill ledger, or ``None`` with no readable store
-        (LEARN-4).
-
-        The reason is the ``meta.reason`` of the order that closed the round trip (the exit
-        ladder's own word: ``long_term_target``, ``long_term_stop``, ``operator_manual`` ...), read
-        through the same join as :meth:`round_trip_net`. A decision whose exit order carries no
-        reason (the join says ``unknown``) is left OUT of the map: it is unknown, never a reason.
-        A decision that several lots closed has its LAST lot's reason (``_one_decision``), so a
-        count of manual closes made from this map is a lower bound for those decisions.
-        ``None`` rather than ``{}`` for the reason :meth:`round_trip_net` gives."""
-        if conn is None:
-            return None
-        from tbot.storage.ledger_join import join_round_trips
-
-        join = join_round_trips(conn)
-        if not join.available:
-            return None
-        out: dict[str, str] = {}
-        for did, trip in join.by_decision.items():
-            reason = (trip.why_sold or {}).get("reason")
-            if isinstance(reason, str) and reason and reason != "unknown":
-                out[did] = reason
-        return out
-
-    @staticmethod
     def round_trip_net(conn) -> dict[str, float] | None:
         """``{decision_id: net}`` from the fill ledger, or ``None`` with no store.
 
@@ -1456,15 +1424,12 @@ class LearningLoop:
             # filters would be two answers, and a key that moves on evidence
             # the measurement never saw cannot tell a replay from a new
             # measurement -- the one property a key is for.
-            resolved = self.withhold_cross_venue(
-                self.reflections.resolved, self.cross_venue_artifacts(ledger))
-            usable = [r for r in resolved if r.usable_for_learning]
+            usable = [r for r in self.withhold_cross_venue(
+                          self.reflections.resolved,
+                          self.cross_venue_artifacts(ledger))
+                      if r.usable_for_learning]
             fresh = grade_paths(usable, round_trip_net=net_by,
-                                venue_of=venues, ledger_tier_of=tiers,
-                                exit_reason_of=self.exit_reasons(ledger))
-            # LEARN-1: the same record-only counters `calibrate` writes (lessons, impaired,
-            # impaired_net), from the FULL list, so a fresh row and a stored one say the same.
-            annotate_dropped(fresh, resolved, round_trip_net=net_by)
+                                venue_of=venues, ledger_tier_of=tiers)
             stamp = (now or dt.datetime.now(dt.UTC)).isoformat()
             changed = False
             for path in list(cal.path_performance):
@@ -1475,14 +1440,6 @@ class LearningLoop:
                         "measurement; it is kept rather than deleted", path)
             for path, entry in fresh.items():
                 stored = cal.path_performance.get(path) or {}
-                if path in cal.path_performance:
-                    # LEARN-1: bring the record-only counters of a row written before they
-                    # existed up to date, in memory, WITHOUT calling it a restatement: the
-                    # measurement is unchanged, and the equality check below must not read a
-                    # missing counter as a changed net (a "correction" of a row to itself).
-                    for key in (*DROPPED_KEYS, *MANUAL_KEYS):
-                        if key not in stored or stored[key] != entry.get(key):
-                            stored[key] = entry.get(key)
                 if entry.get("net_after_costs") is None:
                     report["unmeasurable"].append(path)
                     continue

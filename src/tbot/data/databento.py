@@ -439,15 +439,10 @@ class DatabentoClient:
 
     def _ledger_row(self, endpoint: str, params: Mapping[str, Any],
                     estimate: float) -> tuple[Any, ...]:
-        """The columns every ledger row for one request shares.
-
-        The window is written as aware UTC text (:func:`_ledger_stamp`). What is SENT is not
-        touched: the request's fingerprint names the cache file, and a different parameter
-        spelling would re-buy a download already held.
-        """
+        """The columns every ledger row for one request shares."""
         return (endpoint, _fingerprint(endpoint, params), params.get("dataset"),
                 params.get("schema"), str(params.get("symbols", ""))[:200],
-                _ledger_stamp(params.get("start", "")), _ledger_stamp(params.get("end", "")),
+                str(params.get("start", "")), str(params.get("end", "")),
                 estimate, estimate * self._margin)
 
     def _insert_refused(self, row: tuple[Any, ...], detail: str) -> None:
@@ -706,34 +701,6 @@ def _human(nbytes: float) -> str:
     if abs(nbytes) >= 1024**3:
         return f"{nbytes / 1024**3:.1f} GiB"
     return f"{nbytes / 1e6:.1f} MB"
-
-
-def _ledger_stamp(value: Any) -> str:
-    """One end of a request window as the ledger records it: aware UTC text, as the vendor read it.
-
-    DATA-9 (20 Nov 2026): 24 of 125 windows in ``databento_spend`` had no zone. Ids 1-6 are
-    ``2026-09-16T13:30`` (a time with no offset, bought before ``timeseries_params`` refused one),
-    ids 44-61 are ``2018-09-04`` (a bare calendar day, which ``timeseries_params`` still sends as
-    typed). Every NEW row now carries an offset. The vendor reads an unmarked time as UTC (its
-    documentation: "Assumes UTC as timezone unless otherwise specified"), so a time with no offset
-    is recorded as that time in UTC and a bare day as that day's UTC midnight. That records how the
-    vendor read the request; it does not decide a zone for whoever typed it (CLAUDE.md section 1: a
-    naive datetime is an error, and ``timeseries_params`` still refuses one). Text that is not a time
-    at all is kept as it came and not turned into a date: unknown is not zero. **The 24 old rows are
-    not rewritten** -- the ledger is the record of what was bought. The vendor's documented reading
-    applies to what they were sent as, but what each was TYPED as was not verified.
-    """
-    if isinstance(value, dt.datetime):
-        when = value
-    else:
-        text = str(value).strip()
-        try:
-            when = dt.datetime.fromisoformat(text)
-        except ValueError:
-            return str(value)
-    if when.tzinfo is None or when.utcoffset() is None:
-        when = when.replace(tzinfo=dt.UTC)
-    return when.astimezone(dt.UTC).isoformat()
 
 
 def _parse_stamp(value: Any) -> dt.datetime | None:

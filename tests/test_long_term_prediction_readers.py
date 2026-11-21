@@ -16,7 +16,6 @@ from __future__ import annotations
 import datetime as dt
 
 import pytest
-from _entry_order_support import record_entry_order
 
 from tbot.learning import tier_promotion
 from tbot.llm import daily_review_inputs, jev_trade_inputs, param_council_inputs
@@ -48,8 +47,6 @@ def _resolved(conn, *, signal: str, occ: str, minute: int, pnl: float = 25.0,
         resolve_after=at + dt.timedelta(hours=1), exit_at=at + dt.timedelta(hours=1),
         exit_price=9.30, exit_source="snap", pnl_dollars=pnl, pnl_pct=pnl / 905.0,
         resolution="WIN" if pnl > 0 else "LOSS")
-    if signal == "long_term" and allowed:
-        record_entry_order(conn, occ=occ, at=at)    # LEARN-3: a filled entry order makes it a trade
 
 
 def _seed(conn) -> None:

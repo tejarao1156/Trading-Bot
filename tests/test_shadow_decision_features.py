@@ -312,15 +312,11 @@ since OPENING-DRIVE-SHADOW-GAP (9 Nov 2026), from `record_confidence_refusal` to
 no longer `_decision_features`, for exactly that second caller), and -- same file -- the display
 reader `load_decision_features` (RAW-FEATURE-CAPTURE-DISPLAY, 8 Nov 2026)."""
 
-DISPLAY_READERS = {"src/tbot/web/api.py", "src/tbot/research/eod_review.py"}
+DISPLAY_READERS = {"src/tbot/web/api.py"}
 """Read-only dashboard display code that joins `load_decision_features`'s output onto a trade
 entry for `GET /api/strategy_boxes` (`_feature_readout`, `_shadow_strategy_box`). This is a
 per-trade READOUT for a human to look at, never an input to any decision -- CLAUDE.md section 7
-(the dashboard cannot act) already guards the direction this could go wrong in.
-
-`tbot.research.eod_review` (S-C4, 20 Nov 2026) reads `od_move` of the drive's what-if rows into a
-REPORT table by size of move: the review writes one report file, sets no value, and no tuning line
-reads the table (`tests/test_eod_review_what_if_gradient.py::test_the_gradient_never_reached_a_tuning_line`)."""
+(the dashboard cannot act) already guards the direction this could go wrong in."""
 
 TUNER_READERS = {"src/tbot/learning/parameter_tuner.py"}
 """`_opening_drive_move_threshold_target` (8 Nov 2026), the first real

@@ -339,9 +339,6 @@ from tbot.storage.manual_close import (
     mark_applied as mark_manual_close_applied,
 )
 from tbot.storage.manual_close import (
-    mark_expired as mark_manual_close_expired,
-)
-from tbot.storage.manual_close import (
     pending_by_symbol as manual_close_pending_by_symbol,
 )
 from tbot.storage.market_detail_log import MarketDetailLog
@@ -353,7 +350,6 @@ from tbot.storage.postmortem import RETRY_AFTER_S as POSTMORTEM_RETRY_S
 from tbot.storage.postmortem import settle_postmortems
 from tbot.storage.roundtrips import SIMULATED_VENUES
 from tbot.storage.sessions import record_exchange_session, recorded_session
-from tbot.storage.shadow import REFUSAL_DETAIL_CHARS
 from tbot.storage.trades import (
     account_curve,
     load_fills,
@@ -1415,20 +1411,6 @@ own exit stage (the T0 re-read and the in-cycle forced read) sells the requested
 (about 16 s) can still run past the deadline by about 8 s, which is the bound this puts on the lateness.
 Not measured: Friday's lane lines are the measurement."""
 
-MANUAL_CLOSE_STALE_AFTER_S = 300.0
-"""N16 slice 2a (20 Nov 2026): a ``pending`` Sell request for a contract the book no longer holds is
-``expired`` at the first pickup after it is this old. A module constant, not locked to paper in code:
-it acts only on a request row, and the dashboard and the CLI write one only on the paper profile
-(``MANUAL_CLOSE_PINNED``). 300 s because a click and the pickup that sees its lot can race by a cycle
-or two, and a request whose lot left the book in this very cycle is resolved ``applied`` by the cycle's
-own diff first."""
-
-MANUAL_CLOSE_REBUY_MARGIN_S = 10.0
-"""N16 slice 2a: a request is not for the lot held now when that lot was opened more than this many
-seconds AFTER the request was written. The margin covers a venue fill stamp a little ahead of this
-host's clock (a lot is stamped by its own fill, a request by the host's wall clock) and a click in the
-same second as the fill; a re-buy comes a cycle or more after the lot it replaces."""
-
 LANE_LOCK_WAIT_S = 0.2
 """The most the lane's poll waits for the process-wide ``write_lock()`` (L1, review of 20 Nov 2026).
 The page's panels take the same lock on the shared connection, and one held for 2.5 s across the cycle
@@ -1965,17 +1947,6 @@ class Application:
     _lane_declined: set = field(default_factory=set, repr=False)
     """Request ids the lane left to the cycle for lack of room (:data:`LANE_MIN_ROOM_S`) this cycle, so
     the line that says so is written once per request and cycle. Cleared at each cycle start."""
-    _lane_unresolved: set = field(default_factory=set, repr=False)
-    """Symbols a Sell-lane pass saw leave the book whose resolution the lane could not make (F-L1b): the
-    post-pass steps (resolve the request, seed the post-exit trace, pick the table up again) wait at most
-    :data:`LANE_LOCK_WAIT_S` for the shared write lock, and on a miss the symbols are kept here. The next
-    cycle resolves them at its top, BEFORE its own pickup, then clears the set. A lane close is not in
-    the next cycle's ``closed_now`` diff (the lane closed it), so without this a sold lot's request would
-    stay ``pending`` and sell a later re-buy of the same contract. In memory only: a restart forgets it
-    (the row stays ``pending`` on disk; slice 2a's cleanup resolves it)."""
-    _stale_warned_mono: float | None = field(default=None, repr=False)
-    """Monotonic instant of the last traceback from a failed stale-request expiry (slice 2a, M6), so the
-    lane's once-a-second poll writes one a minute and not 60."""
     _lane_warned_mono: float | None = field(default=None, repr=False)
     """Monotonic instant of the last warning from the poll, so a failing poll (once a second) is
     said once a minute, not 60 times (the 56,669-warnings pattern)."""
@@ -2297,24 +2268,8 @@ class Application:
         # the exit stage this cycle already has it (OPERATOR-MANUAL-CLOSE). Never raises; with
         # no pending row it is one indexed SELECT. `held_before` is captured on the SAME clock,
         # for the post-tick diff below -- what left the book this cycle, whatever closed it.
-        # F-L1b: first, resolve what the Sell lane's last pass(es) closed and could not resolve under a
-        # busy ledger lock (`_lane_unresolved`): its price comes from the ledger, and the pickup below
-        # must not hand the engine a request for a lot that is gone. Never raises.
-        held_now = {p.occ_symbol for p in self.engine.portfolio.open_positions}
-        unresolved = getattr(self, "_lane_unresolved", None)
-        carried = (set(unresolved) - held_now) if unresolved else set()
-        if unresolved:
-            unresolved.clear()
-        if carried:
-            try:
-                with self._step("manual_carry"):
-                    self._resolve_manual_close_requests(at, carried)
-            except Exception:
-                log.exception("sell lane: the carried manual-close resolution failed; the cycle's "
-                              "own resolve tries again")
         with self._step("manual_apply"):
-            self._apply_manual_close_requests(
-                at, lock_wait_s=LANE_LOCK_WAIT_S if self._fast_lane_wired() else None)
+            self._apply_manual_close_requests(at)
         held_before = {p.occ_symbol for p in self.engine.portfolio.open_positions}
 
         with self._step("tick"):
@@ -2334,7 +2289,7 @@ class Application:
         # stages below: resolving a pending manual-close request, and starting (or
         # continuing) the bounded post-exit price trace for EVERY close, manual or not.
         held_after = {p.occ_symbol for p in self.engine.portfolio.open_positions}
-        closed_now = (held_before - held_after) | (carried - held_after)
+        closed_now = held_before - held_after
         try:
             with self._step("manual_resolve"):
                 self._resolve_manual_close_requests(at, closed_now)
@@ -3279,13 +3234,11 @@ class Application:
             with _bounded_write_lock(LANE_LOCK_WAIT_S) as got:
                 if not got:
                     return results
-                # The pickup first (slice 2a): it expires a request that is not for a lot held now, so
-                # the candidates below are read from the table AFTER that cleanup.
-                self._apply_manual_close_requests(wall, quiet=True)
                 pending = manual_close_pending_by_symbol(self.conn, strict=True)
                 symbols = self._lane_candidates(pending, mono, exclude)
                 if not symbols:
                     return results
+                self._apply_manual_close_requests(wall, quiet=True)
             held_before = {p.occ_symbol for p in self.engine.portfolio.open_positions}
             memory = self._lane_memory
             for occ in symbols:
@@ -3301,32 +3254,21 @@ class Application:
             gap_passes = getattr(self, "_lane_gap_passes", None)
             if trigger != "checkpoint" and gap_passes is not None:
                 gap_passes.append((trigger, list(symbols), mono, self._gap_clock()[1]))
-            # F-L1b (20 Nov 2026): the three steps that follow (resolve the request, seed the trace, pick
-            # the table up again) wait for the shared write lock at most LANE_LOCK_WAIT_S, like the poll
-            # (L1). They were unbounded: a page panel holding the lock for 10 s made the next cycle (and
-            # every other lot's stop and target check) start 1.6 to 4.5 s late. A resolution the bound
-            # cuts is NOT dropped (the next cycle's `closed_now` diff would not hold it: the lane closed
-            # the lot): the symbols are kept in `_lane_unresolved` and the next cycle resolves them at its
-            # top, before its own pickup. Without that a sold lot's request would stay `pending` and sell
-            # a later re-buy of the same contract.
+            # From here on the steps are NOT bounded on the lock, on purpose (L1): the pass has already
+            # taken the same lock for its own order writes, and a resolution skipped here is lost (the
+            # next cycle's `closed_now` diff is empty), which would leave a sold lot's request pending
+            # and sell a later re-buy of the same contract.
             after = self._gap_clock()[0]
             closed_now = held_before - {p.occ_symbol for p in self.engine.portfolio.open_positions}
-            with _bounded_write_lock(LANE_LOCK_WAIT_S) as got:
-                if got:
-                    try:
-                        self._resolve_manual_close_requests(after, closed_now)
-                    except Exception:
-                        log.exception("sell lane: manual-close resolution failed; the cycle resolves it")
-                    try:
-                        self._record_post_exit_trace(wall, closed_now, sample=False)
-                    except Exception:
-                        log.exception("sell lane: the post-exit trace could not be seeded")
-                    self._apply_manual_close_requests(after, quiet=True)
-                elif closed_now:
-                    self._lane_unresolved |= set(closed_now)
-                    log.info("sell lane: the ledger lock was busy for %.1f s after the pass; the "
-                             "resolution of %s is left to the next cycle's start",
-                             LANE_LOCK_WAIT_S, ", ".join(sorted(closed_now)))
+            try:
+                self._resolve_manual_close_requests(after, closed_now)
+            except Exception:
+                log.exception("sell lane: manual-close resolution failed; the cycle resolves it")
+            try:
+                self._record_post_exit_trace(wall, closed_now, sample=False)
+            except Exception:
+                log.exception("sell lane: the post-exit trace could not be seeded")
+            self._apply_manual_close_requests(after, quiet=True)
             self._publish_manual_close_state(exit_looks=True)
             by_symbol = {getattr(r, "occ_symbol", None): r for r in results}
             for occ in symbols:
@@ -3396,8 +3338,7 @@ class Application:
         this cycle's exit stage sees a click that landed after the pre-tick pickup. The same pickup,
         quiet unless the set changed. Never raises."""
         try:
-            self._apply_manual_close_requests(dt.datetime.now(dt.UTC), quiet=True,
-                                              lock_wait_s=LANE_LOCK_WAIT_S)
+            self._apply_manual_close_requests(dt.datetime.now(dt.UTC), quiet=True)
         except Exception:
             log.debug("manual-close refresh failed", exc_info=True)
 
@@ -4412,20 +4353,12 @@ class Application:
                         "entries are sized on it from this cycle")
 
     # ---------------------------------------------------------- manual close
-    def _apply_manual_close_requests(self, at: dt.datetime, *, quiet: bool = False,
-                                     lock_wait_s: float | None = None) -> None:
+    def _apply_manual_close_requests(self, at: dt.datetime, *, quiet: bool = False) -> None:
         """Pick up pending manual-close requests, BEFORE the tick. Never raises.
 
         ``quiet=True`` (N16: the engine's T0 re-read and the Sell lane's two pickups) logs the
         "handed to the exit stage" line only when the set CHANGED, so a lot waiting for its sale is
         not announced every second.
-
-        ``lock_wait_s`` (F-L1b, 20 Nov 2026): when a number, the read waits at most that long for the
-        shared write lock and on a miss changes nothing (the engine keeps the set it holds; a later
-        read tries again). ``None`` -- the default, and the only value with the fast lane off -- is
-        the unbounded wait this function always had. The cycle's own pre-tick pickup and the engine's
-        T0 re-read pass the bound while the lane is wired: a page panel holding the lock must not
-        hold the cycle.
 
         OPERATOR-MANUAL-CLOSE. ``python -m tbot.ops.manual_close`` writes a row from another
         process; the running bot picks it up here, once, on its next cycle -- the same shape
@@ -4454,115 +4387,18 @@ class Application:
             # carries, and the request itself stays `pending` on disk either way -- turning the
             # switch back on picks it up again rather than losing it silently.
             return
-        bound = (_bounded_write_lock(lock_wait_s) if lock_wait_s is not None
-                 else contextlib.nullcontext(True))
-        with bound as got:
-            if not got:
-                log.info("manual close: the ledger lock was busy for %.1f s; the request table "
-                         "was not read this time and the engine keeps the requests it holds",
-                         float(lock_wait_s))
-                return
-            try:
-                pending = manual_close_pending_by_symbol(self.conn, strict=True)
-            except Exception as exc:
-                log.warning("manual-close requests could not be read this cycle (%s); none "
-                            "applied, and the next cycle tries again",
-                            f"{type(exc).__name__}: {exc}")
-                return
-            pending = self._expire_stale_manual_close_requests(at, pending)
-            previous = getattr(self.engine, "manual_close_requested", None)
-            self.engine.manual_close_requested = frozenset(pending)
-            if pending and not (quiet and previous == frozenset(pending)):
-                log.warning("manual close: %d pending request(s) handed to the exit stage this "
-                            "cycle: %s", len(pending), ", ".join(sorted(pending)))
-
-    def _expire_stale_manual_close_requests(self, at: dt.datetime, pending: dict) -> dict:
-        """Expire the pending requests that cannot be for a lot held now; return the rest. Never raises.
-
-        N16 slice 2a (20 Nov 2026). A request is resolved ``applied`` when its lot leaves the book in a
-        cycle's own diff or in a lane pass. When that resolution is lost (a restart between the close
-        and the resolve, a write that failed) the row stays ``pending`` for a lot that is gone, and the
-        day the same contract is bought again the pickup hands the engine the symbol and the NEW lot is
-        sold, within about a second on the fast lane, for a request about an older lot (the instant-sell
-        brief, section 3.6). Two rules, each ending in ``expired`` (no price, no fill: unknown is not
-        zero):
-
-        1. the contract is not held, and the request is older than :data:`MANUAL_CLOSE_STALE_AFTER_S`;
-        2. the contract is held, but the lot was opened more than :data:`MANUAL_CLOSE_REBUY_MARGIN_S`
-           after the request was written (a lot's ``opened_at`` is reset when a flat contract is bought
-           again), so the request is about an earlier lot.
-
-        A request that cannot be dated, a lot with no aware ``opened_at`` and a symbol the Sell lane has
-        closed and not yet resolved (:attr:`_lane_unresolved`: the cycle's top resolves it, with its
-        price) are left as they are. A fault in one row leaves that row pending, as before this
-        function existed, and says so.
-        """
-        out = dict(pending)
         try:
-            held = {p.occ_symbol: p for p in self.engine.portfolio.open_positions}
-            carried = set(getattr(self, "_lane_unresolved", None) or ())
-            for occ in sorted(pending):
-                request = pending[occ]
-                if occ in carried or request.id is None:
-                    continue
-                instant = request.instant
-                if instant is None:
-                    continue
-                lot = held.get(occ)
-                if lot is None:
-                    age = (at - instant).total_seconds()
-                    if age < MANUAL_CLOSE_STALE_AFTER_S:
-                        continue
-                    why = (f"its lot is no longer held ({age:.0f} s after the request) and no "
-                           f"resolution was recorded")
-                else:
-                    opened = getattr(lot, "opened_at", None)
-                    if not isinstance(opened, dt.datetime) or opened.tzinfo is None:
-                        continue
-                    later = (opened - instant).total_seconds()
-                    if later <= MANUAL_CLOSE_REBUY_MARGIN_S:
-                        continue
-                    why = (f"the lot now held was opened {later:.0f} s AFTER the request was "
-                           f"written, so it is not the lot the request was about")
-                try:
-                    with write_lock():
-                        done = mark_manual_close_expired(self.conn, request_id=request.id,
-                                                         expired_at=at)
-                except Exception:
-                    self._stale_expiry_failed(occ)
-                    continue
-                if done:
-                    del out[occ]
-                    log.warning("manual close: the request for %s (requested %s) expired: %s. No "
-                                "resolution was recorded for it, so no price or fill is attached to the "
-                                "request; if its lot was sold, that sale is in the ledger's fills.",
-                                occ, request.requested_at, why)
-        except Exception:
-            log.exception("manual close: the stale-request check failed; the pickup goes on as "
-                          "before")
-            return dict(pending)
-        return out
-
-    def _stale_expiry_failed(self, occ: str) -> None:
-        """One failed expiry, logged with its traceback at most once per :data:`LANE_WARN_EVERY_S` (the
-        lane polls once a second while a request for a held lot is a candidate and every poll runs the
-        cleanup: a write that kept failing wrote an ERROR and a traceback each time, the 56,669-warnings
-        pattern). The other failures in that minute go to DEBUG. Called from an ``except``. Never raises."""
-        try:
-            try:
-                mono = self._gap_clock()[1]
-            except Exception:
-                mono = None
-            last = getattr(self, "_stale_warned_mono", None)
-            if mono is not None and last is not None and 0.0 <= mono - last < LANE_WARN_EVERY_S:
-                log.debug("manual close: the stale request for %s could not be expired (repeated)", occ,
-                          exc_info=True)
-                return
-            self._stale_warned_mono = mono
-            log.exception("manual close: the stale request for %s could not be expired; it stays "
-                          "pending", occ)
-        except Exception:
-            pass
+            pending = manual_close_pending_by_symbol(self.conn, strict=True)
+        except Exception as exc:
+            log.warning("manual-close requests could not be read this cycle (%s); none "
+                        "applied, and the next cycle tries again",
+                        f"{type(exc).__name__}: {exc}")
+            return
+        previous = getattr(self.engine, "manual_close_requested", None)
+        self.engine.manual_close_requested = frozenset(pending)
+        if pending and not (quiet and previous == frozenset(pending)):
+            log.warning("manual close: %d pending request(s) handed to the exit stage this "
+                        "cycle: %s", len(pending), ", ".join(sorted(pending)))
 
     def _resolve_manual_close_requests(self, at: dt.datetime, closed_now: set[str]) -> None:
         """Mark a pending request ``applied`` once its contract has actually left the book.
@@ -7137,14 +6973,11 @@ def _median_move(hold_hours: float) -> float:
     return _MEDIAN_5M_MOVE * math.sqrt(max(bars, 1e-9))
 
 
-_REFUSAL_DETAIL_CHARS = REFUSAL_DETAIL_CHARS
+_REFUSAL_DETAIL_CHARS = 400
 """How much of a refusal sentence survives into the ledger: ``Application._record_refusals``
 clips ``detail`` at this, and the refusals panel shows what the ledger kept. A sentence the
 operator must read whole is built to fit it with the rule that bound FIRST, so that a clip can
-only ever take counts and never the answer. **One value, named once** (S-C3, 20 Nov 2026): it is
-``tbot.storage.shadow.REFUSAL_DETAIL_CHARS`` (1,000; it was 400, which cut 72% of the drive's
-notes), which the end-of-day review reads as its own ``CLIP_LIMIT``. ``record_rejection``'s natural
-key holds ``as_of`` beside the detail, so a longer cut cannot duplicate a row."""
+only ever take counts and never the answer."""
 
 
 def _no_contract_reason(reading, snapshot: ChainSnapshot, *,
@@ -7564,13 +7397,7 @@ def _stage_confidence_refusal(
     refusing, not a replica of the real pricing step.
     """
     try:
-        # S-C2 (20 Nov 2026): this cycle is a FIRE the confidence gate refused. Every exit below says why no
-        # candidate was staged, so a cycle with a fire and no row names its reason (counted and logged by
-        # `shadow_loop`, which never raises).
-        shadow_loop.note_confidence_fire(state, at=result.at)
         if not bool(config.get(shadow_loop.CONFIDENCE_REFUSAL_ENABLED_KEY, True)):
-            shadow_loop.note_confidence_no_row(
-                state, at=result.at, reason=shadow_loop.WHATIF_SWITCH_OFF)
             return
         vols = view.vols if view is not None else None
         budget = drive_budget(config, affordable_cap(
@@ -7602,20 +7429,13 @@ def _stage_confidence_refusal(
                                 held=held, cooled_off=cooled,
                                 float_in_force=_float_in_force(state))
         if quote is None:
-            shadow_loop.note_confidence_no_row(
-                state, at=result.at, reason=shadow_loop.WHATIF_NO_CONTRACT)
             return
         state.confidence_refused = shadow_loop.stage_confidence_refusal(
             quote, price_of=_price_of, cycle_at=result.at, confidence=confidence,
             act_threshold=act_threshold, earned_reason=earned_reason,
             drive_meta=_drive_meta(reading), spot=snapshot.spot,
             spot_source=snapshot.source)
-        if state.confidence_refused is None:
-            shadow_loop.note_confidence_no_row(
-                state, at=result.at, reason=shadow_loop.WHATIF_NOT_PRICED)
-    except Exception as exc:
-        shadow_loop.note_confidence_no_row(
-            state, at=result.at, reason=f"{shadow_loop.WHATIF_STAGE_ERROR}: {type(exc).__name__}")
+    except Exception:
         log.warning("shadow loop: could not stage the confidence-refusal candidate; the "
                     "cycle is unaffected", exc_info=True)
 
@@ -8606,33 +8426,6 @@ def _long_term_direction(*, config: dict, bar_stage, venue_status,
                                     venue_is_remote=venue_is_remote)
 
 
-CHAIN_HOT_MAX_DTE_PAPER = 21
-"""The hot band's last day to expiry on a non-prod profile: the value ``build`` hands the chain builder
-(``SelectionBand(hot_max_dte=21)``, 17 Nov 2026 mitigation). A prod profile keeps the dataclass's own
-default (45). Read ONLY by :func:`_chain_book_tier`, which labels an order's quote; the band itself is
-built where it always was, and ``tests/test_an_entry_order_left_no_trace_of_the_quote_it_was_priced_from.py``
-builds the application and fails if the two ever differ."""
-
-
-def _chain_book_tier(source: str | None, dte: int | None, config: Mapping[str, Any]) -> str | None:
-    """``"hot"`` or ``"warm"``: the tier of the chain book a contract with ``dte`` days to expiry sits
-    in, for the record on an entry order (RD20-4, 20 Nov 2026). ``None`` when the book is not the Webull
-    chain (no other source has tiers: unknown is not hot) or the days are not a count.
-
-    The comparison is the builder's own (``0 <= dte <= band.hot_max_dte``, ``webull_chain``). Record
-    only: nothing reads it back into a decision. Never raises."""
-    try:
-        if source != WEBULL_CHAIN_SOURCE_NAME:
-            return None
-        if isinstance(dte, bool) or not isinstance(dte, int) or dte < 0:
-            return None
-        hot_max = (SelectionBand().hot_max_dte if config.get("profile") == "prod"
-                   else CHAIN_HOT_MAX_DTE_PAPER)
-        return "hot" if dte <= hot_max else "warm"
-    except Exception:
-        return None
-
-
 def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: dict,
                        state: DashboardState, log: LongTermLog, asof: dt.date,
                        bar_stage=None) -> list[OrderIntent]:
@@ -8696,7 +8489,6 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
         return []
     cost = long_term_contract_cost(quote)
     target = profile.take_profit_fraction * quote.ask * 100.0
-    quote_age = snapshot.quote_age_for(quote)
     intent = OrderIntent(
         legs=[Leg(quote=quote, side=Side.BUY)],
         quantity=1,
@@ -8705,7 +8497,7 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
         limit_price=quote.ask,
         submitted_at=snapshot.ingest_ts,
         profit_target=target,
-        quote_age_s=quote_age,
+        quote_age_s=snapshot.quote_age_for(quote),
         underlying_age_s=underlying_age_s(snapshot, state, result.at),
         meta={"strategy": LONG_TERM, "carried_by": LONG_TERM, "event_class": LONG_TERM,
               "direction": direction,
@@ -8734,19 +8526,7 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
                             "target_dte": profile.target_dte, "delta": quote.delta,
                             "cost": cost, "spread_fraction": quote.spread_fraction,
                             "fires_today": fires, "fires_cap": cap,
-                            "why": direction_reading.why,
-                            # RD20-4 (20 Nov 2026), record only: what the order was priced from, so
-                            # cancels per fill by quote age and by chain tier can be read from
-                            # `order_events` (the intent's own `quote_age_s` is an attribute and never
-                            # reached the payload). `quote_stamp` is `OptionQuote.fetched_at` (the start of
-                            # the read that fetched the row) as ISO text; `carried` is the quote's flag as
-                            # it is (None: the source never says, not "not carried"); `book_tier` is None
-                            # for any book but the Webull chain.
-                            "quote_age_s": quote_age,
-                            "quote_stamp": (quote.fetched_at.isoformat()
-                                            if quote.fetched_at is not None else None),
-                            "carried": quote.carried,
-                            "book_tier": _chain_book_tier(snapshot.source, quote.dte(asof), config)},
+                            "why": direction_reading.why},
               "factors": {LONG_TERM: 1.0}},
     )
     say(f"proposed {quote.occ_symbol} at ${quote.ask:.2f} (direction {direction}, cost "
@@ -8892,19 +8672,10 @@ def _report_macd_rsi(config: dict, built_in: dict, rows: dict, env, *,
                                 f"by the {config.get('profile', '?')} profile")
         on = config.get("macd_rsi_enabled") is True
         values = "; ".join(f"{k}={config.get(k)!r} [{sources[k]}]" for k in MACD_RSI_BOOT_KEYS)
-        # LEARN-8 (20 Nov 2026): the words follow `macd_rsi_mode`. The line said "on PAPER money" and
-        # "Every order goes through the risk rules" at every boot, including the shipped default, where
-        # the mode is shadow and no order is sent. Only the exact string "act" sends orders (the same
-        # reading `tier_from_mode` gives everywhere else); anything else is read as shadow.
-        mode = config.get("macd_rsi_mode")
-        acts = mode == "act"
         if on:
             exit_state = "ON" if config.get("macd_rsi_indicator_exit_enabled") is True else "OFF"
-            who = ("The bot runs the operator's MACD/RSI rule on PAPER money. " if acts else
-                   "The bot runs the operator's MACD/RSI rule as a SHADOW strategy. "
-                   f"macd_rsi_mode is {mode!r} and only 'act' sends orders, so the bot sends no order. "
-                   "It records each signal and each refusal as a graded what-if. ")
-            rule = (
+            text = (
+                "ON. The bot runs the operator's MACD/RSI rule on PAPER money. "
                 "The rule reads the newest closed five-minute bar. "
                 f"It makes a CALL when RSI(14) is at or under {config.get('macd_rsi_rsi_low')}. "
                 "The MACD histogram must be under zero and must have just turned up. "
@@ -8915,40 +8686,26 @@ def _report_macd_rsi(config: dict, built_in: dict, rows: dict, env, *,
                 f"{config.get('macd_rsi_last_signal_min')} minutes after the open "
                 "(09:35 to 15:00 ET by default). "
                 "The bot uses the contract selection of the opening drive. "
-                f"It skips expiries under {config.get('macd_rsi_min_dte')} days. ")
-            if acts:
-                orders = (
-                    "Every order goes through the risk rules. "
-                    f"The limit is {config.get('macd_rsi_max_fires_per_day')} entries a day "
-                    "and one open position. "
-                    "The bot sells a lot at a fresh printed bid "
-                    f"${config.get('macd_rsi_take_profit_dollars')} a contract above the price paid. "
-                    f"The indicator exit is {exit_state}. "
-                    "It sells a lot in profit when RSI crosses "
-                    f"{config.get('macd_rsi_rsi_exit')} or the histogram turns. "
-                    "This is a decision to run the operator's rule on paper. ")
-                r17 = (
-                    "Rule R17 guards the TSLA report of 21 Oct 2026, after the close. "
-                    "In full mode it refuses all orders from 19 to 22 Oct. "
-                    "In same-day mode (the paper default) it refuses only from 14:00 ET on 21 Oct "
-                    "until the report. The R17 boot line says which mode runs. "
-                    "The bot records the signals and the refusals in both modes. ")
-            else:
-                orders = (
-                    f"The cap is {config.get('macd_rsi_max_fires_per_day')} entries a day. "
-                    f"The take-profit dial is ${config.get('macd_rsi_take_profit_dollars')} "
-                    f"and the indicator exit is {exit_state}. "
-                    "Both are settings for a real lot, which exists only if macd_rsi_mode is act. "
-                    "This is a decision to run the operator's rule as a shadow strategy. ")
-                r17 = ""
-            text = (
-                "ON. " + who + rule + orders
-                + "It is NOT a measured edge. "
+                f"It skips expiries under {config.get('macd_rsi_min_dte')} days. "
+                "Every order goes through the risk rules. "
+                f"The limit is {config.get('macd_rsi_max_fires_per_day')} entries a day "
+                "and one open position. "
+                "The bot sells a lot at a fresh printed bid "
+                f"${config.get('macd_rsi_take_profit_dollars')} a contract above the price paid. "
+                f"The indicator exit is {exit_state}. "
+                "It sells a lot in profit when RSI crosses "
+                f"{config.get('macd_rsi_rsi_exit')} or the histogram turns. "
+                "This is a decision to run the operator's rule on paper. "
+                "It is NOT a measured edge. "
                 "The repository study of a near rule found no edge. "
                 "That study gave +0.58 bp at 30 minutes (t +0.25). "
                 "Its exit on reversal gave -4.77 bp (t -1.68). "
-                + r17
-                + "To stop the rule, set macd_rsi_enabled to false and restart")
+                "Rule R17 guards the TSLA report of 21 Oct 2026, after the close. "
+                "In full mode it refuses all orders from 19 to 22 Oct. "
+                "In same-day mode (the paper default) it refuses only from 14:00 ET on 21 Oct "
+                "until the report. The R17 boot line says which mode runs. "
+                "The bot records the signals and the refusals in both modes. "
+                "To stop the rule, set macd_rsi_enabled to false and restart")
         else:
             text = ("OFF. The bot makes no proposal and no record. "
                     "The exit hooks do not exist. "
@@ -9312,25 +9069,6 @@ def _refusal_code(err: str) -> str:
         # engine's own openings, so a sentence that merely mentions them stays
         # where it was.
         return "EXIT_BLOCKED"
-    if err.startswith(("HELD READ:", "HELD READ FAILED")):
-        # UIS-6 (20 Nov 2026). The exit stage's own finding that a held lot had no fresh quote and the
-        # in-cycle read gave nothing to sell on (act mode), or that the read raised. It sat under
-        # NO_CANDIDATE, "nothing worth buying", on 18 session cycles of 20 Nov while a lot could not be
-        # sold: the same family as the lines above, anchored on the engine's own opening.
-        return "EXIT_BLOCKED"
-    if err.startswith("HELD READ ("):
-        # The shadow-mode variant, "HELD READ (shadow, decides nothing): ...". It blocks no exit
-        # (nothing is sold off it in that mode): a step that produced nothing, so STAGE_ERROR.
-        return "STAGE_ERROR"
-    if err.startswith("no chain snapshot"):
-        # `Engine._why_not_opening` when the cycle had no book at all: a step that failed, not a
-        # market with nothing worth buying.
-        return "STAGE_ERROR"
-    if "the entry filled nothing" in err:
-        # An entry order the venue finished with no fill (`Engine` writes "<occ>: the entry filled
-        # nothing -- ..."). Its own code: it is not "nothing worth buying", it is an order that did not
-        # fill. The plain name is `web.api._SYNTHETIC_REFUSALS["ENTRY_NOT_FILLED"]`.
-        return "ENTRY_NOT_FILLED"
     if err.startswith("HELD ON A STALE BOOK"):
         # Its own code, and deliberately not EXIT_BLOCKED: WO-G's finding is
         # visibility only -- the exit is still evaluated and sent, priced off a
@@ -9435,17 +9173,6 @@ def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
     counted, summed the same way -- buy legs at `price * 100 * quantity`. Read
     failures are not fatal: an unreadable ledger leaves the day unmeasured,
     which is where it was before this function existed.
-
-    **A ``long_term`` entry is left out, exactly as the live path leaves it out (RULES-2, 20 Nov
-    2026).** ``Engine._record_entry`` returns before it charges anything when the order's
-    ``meta["strategy"]`` is ``long_term``: that strategy has its own daily cap (R20) and its own
-    envelope (R21), and its fills must not use up the trade count or the dollar budget the OTHER
-    proposers' R16 reads (F1, 28 Oct 2026). This seed read every buy fill of the day, so after any
-    restart on a day with a ``long_term`` buy the opening drive and MACD/RSI saw a budget and a count
-    the live process would never have shown them. The ledger's own ``long_term_fills`` view names
-    those orders (the way ``_seed_r7_exempt_friction`` finds them for R7). A read of the view that
-    fails leaves nothing out: every fill is counted, the old and stricter reading (R16 restrains, it
-    never loosens), and the log says so.
     """
     day = market_date(now)
     try:
@@ -9456,17 +9183,6 @@ def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
         log.warning("cannot read today's spend from the ledger (%s); R16 will "
                     "fall back to open exposure", type(exc).__name__)
         return
-    long_term_orders: set[str] | None
-    try:
-        long_term_orders = {str(r[0]) for r in conn.execute(
-            "SELECT DISTINCT order_id FROM long_term_fills WHERE qty > 0").fetchall()}
-    except Exception as exc:
-        long_term_orders = None
-        log.warning("cannot tell which of today's fills are long_term (%s); every fill is "
-                    "counted against R16 (the stricter reading) until the next restart that can",
-                    type(exc).__name__)
-    left_out: set[str] = set()
-    left_out_spend = 0.0
     spent = 0.0
     # Entry ORDERS, not fills and not contracts: `Engine._charge_entry` counts
     # one trade per order however many pieces it filled in, and the book counts
@@ -9484,21 +9200,14 @@ def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
                       "measured from the ledger", fill.occ_symbol)
             return
         if market_date(at) == day:
-            if long_term_orders is not None and str(order_id) in long_term_orders:
-                left_out.add(str(order_id))
-                left_out_spend += fill.price * 100.0 * fill.quantity
-                continue
             spent += fill.price * 100.0 * fill.quantity
             entry_orders.add(str(order_id))
     engine.seed_spend(day, spent, entries=len(entry_orders))
-    if spent > 0 or left_out:
+    if spent > 0:
         log.info("recovered $%.2f of premium already committed on %s from the "
                  "ledger, across %d entry order(s); R16 and the trade limit "
-                 "continue from there rather than from zero%s",
-                 spent, day, len(entry_orders),
-                 (f"; {len(left_out)} long_term entry order(s) (${left_out_spend:,.2f}) left out, "
-                  f"as the live path leaves them out (R20 and R21 count them)")
-                 if left_out else "")
+                 "continue from there rather than from zero",
+                 spent, day, len(entry_orders))
 
 
 def _seed_r7_exempt_friction(engine, conn, *, now: dt.datetime) -> None:
@@ -11146,10 +10855,6 @@ def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
                  config.get("quick_profit_fraction"), sources["quick_profit_fraction"])
         if reading["problem"]:
             log.error("%s", reading["problem"])
-        # L-C7 (20 Nov 2026): the line that binds a long_term entry is a share of the premium, not
-        # the fixed dollar ceiling above. Display only; the arithmetic is R6's own. Its own prefix, not
-        # "cost gate:": `tests/test_quick_profit_fix_ceiling.py` pins ONE line with that prefix at boot.
-        log.info("%s", reading["long_term_spread_line"]["text"])
         # FRIDAY-MODE (19 Oct 2026): the six keys the operator moved, each with its source, and
         # -- at ERROR when a row still holds the old default, at WARNING for any other
         # disagreement -- the ONE command that clears them by name. A row seeded from the old

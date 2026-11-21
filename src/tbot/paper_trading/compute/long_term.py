@@ -63,7 +63,6 @@ from tbot.config import DEFAULTS
 from tbot.data.bars import BarSeries
 from tbot.data.chain import OptionQuote
 from tbot.market_calendar import ET, session_for
-from tbot.risk.long_term_take_profit import TAKE_PROFIT_KEY, TAKE_PROFIT_RANGE, take_profit_fraction
 
 log = logging.getLogger(__name__)
 
@@ -196,7 +195,7 @@ _RANGES: dict[str, tuple[float, float]] = {
     "long_term_min_dte": (1.0, 120.0),
     "long_term_target_dte": (14.0, 90.0),
     "long_term_max_dte": (14.0, 120.0),
-    TAKE_PROFIT_KEY: TAKE_PROFIT_RANGE,
+    "long_term_take_profit_fraction": (0.05, 0.30),
     "long_term_stop_fraction": (0.10, 0.50),
     "long_term_max_hold_days": (14.0, 90.0),
     "long_term_event_flatten_lead_days": (1.0, 10.0),
@@ -225,20 +224,6 @@ def _number(config: Mapping, key: str) -> float:
                       "shipped %s instead", key, raw, low, high, default)
         return default
     return float(raw)
-
-
-def _take_profit(config: Mapping) -> float:
-    """The take-profit fraction, read by the leaf function the cost gate's display shares (one source for the
-    value: ``tbot.risk.long_term_take_profit``). A value it does not use is reported here, once, in the words
-    :func:`_number` uses for every other dial."""
-    def report(raw: object, default: float) -> None:
-        if (TAKE_PROFIT_KEY, repr(raw)) not in _REPORTED:
-            _REPORTED.add((TAKE_PROFIT_KEY, repr(raw)))
-            low, high = _RANGES[TAKE_PROFIT_KEY]
-            log.error("%s=%r is not a number from %s to %s; the long-term strategy uses the "
-                      "shipped %s instead", TAKE_PROFIT_KEY, raw, low, high, default)
-
-    return take_profit_fraction(config, report)
 
 
 def _fires_cap(config: Mapping) -> int:
@@ -286,7 +271,7 @@ def profile_from_config(config: Mapping) -> LongTermProfile:
         min_dte=int(_number(config, "long_term_min_dte")),
         target_dte=int(_number(config, "long_term_target_dte")),
         max_dte=int(_number(config, "long_term_max_dte")),
-        take_profit_fraction=_take_profit(config),
+        take_profit_fraction=_number(config, "long_term_take_profit_fraction"),
         stop_fraction=_number(config, "long_term_stop_fraction"),
         max_hold_days=int(_number(config, "long_term_max_hold_days")),
         max_fires_per_day=_fires_cap(config),

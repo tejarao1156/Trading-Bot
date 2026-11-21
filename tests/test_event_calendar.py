@@ -292,14 +292,9 @@ def test_the_calendar_disagreed_with_the_bots_own():
 
 
 def test_two_copies_of_the_2026_bls_dates_drifted_apart():
-    """The reverse direction: a 2026 BLS or FOMC row the bot has no entry for.
-
-    The bot's side is the 2026 rows only, as `mine` is and as the sibling test above
-    already filters. `MACRO_SCHEDULE` holds the 2027 FOMC rows too, and `EVENTS` is the
-    research list of 2026: counting the 2027 rows made the two sets differ by exactly
-    them. The 2027 rows are pinned in `tests/test_macro_calendar.py`."""
+    """The reverse direction: a 2026 BLS or FOMC row the bot has no entry for."""
     bot = {("fomc" if m.name.startswith("FOMC") else "cpi" if m.name.startswith("CPI")
-            else "jobs", m.when.date()) for m in MACRO_SCHEDULE if m.when.year == 2026}
+            else "jobs", m.when.date()) for m in MACRO_SCHEDULE}
     mine = {(e.kind, e.release_date) for e in EVENTS
             if e.kind in ("fomc", "cpi", "jobs") and e.release_date.year == 2026}
     assert mine == bot

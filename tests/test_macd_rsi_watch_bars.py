@@ -329,7 +329,7 @@ def test_the_request_budget_is_one_per_symbol_per_cycle(tmp_path):
 
 
 # ------------------------------------------------------------- a REAL recorded venue answer
-def test_a_recorded_venue_answer_with_pre_market_rows_was_read_wrongly(monkeypatch):
+def test_a_recorded_venue_answer_with_pre_market_rows_was_read_wrongly():
     """The one real answer in the repository for SPY and QQQ with ``trading_sessions`` set to
     ``PRE,RTH`` (the 5 Oct read-only probe, 08:46 ET, category ``US_ETF``, count 200). At that
     hour the last 200 minutes are ALL pre-market rows, newest first: the answer holds no regular
@@ -353,11 +353,6 @@ def test_a_recorded_venue_answer_with_pre_market_rows_was_read_wrongly(monkeypat
             assert category == "US_STOCK" and trading_sessions in (None, "PRE,RTH")
             return {"result": [g for g in body if g["symbol"] in symbols]}
 
-    # The lane now refuses any symbol but TSLA (row 30b, `SHADOW_BARS_SYMBOLS`). The recorded body
-    # is SPY's and QQQ's, and this test reads it through the real parser, so the list is widened for
-    # this test alone; nothing in the product asks for these two.
-    import tbot.data.webull_quotes as wq
-    monkeypatch.setattr(wq, "SHADOW_BARS_SYMBOLS", ("TSLA", "SPY", "QQQ"))
     q = WebullQuotes(app_key="k", app_secret="s")
     q._market_api = Market()
     got = q.shadow_bars_fetch("SPY", 200, now=now, category="US_STOCK", sessions="PRE,RTH")

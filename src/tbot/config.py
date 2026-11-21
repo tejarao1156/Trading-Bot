@@ -1788,10 +1788,7 @@ DEFAULTS: dict[str, Any] = {
     # and is four rows to SET, not clear: `long_term_enabled` false, `long_term_capital_dollars`
     # 0, `long_term_max_cost_per_contract` 10 and `long_term_max_fires_per_day` 1
     # (`LONG_TERM_ROLLBACK`); `standing_rollback_rows` keeps them from a bare
-    # `config_sync --apply`, because the shipped defaults ARE the decision. **Of the four rows,
-    # only `long_term_enabled` false is an off switch** (then a restart; `long_term_mode` not `act`,
-    # the tier switch, also stops new entries, and is not one of the four): R21 reads a capital of 0
-    # as NO envelope, so that row alone REMOVES the cap, it does not stop an entry (PAPER-6).
+    # `config_sync --apply`, because the shipped defaults ARE the decision.
     "long_term_enabled": True,
     # The strategy's overall capital envelope, in dollars (the operator's "$2,000 dollars at
     # place"): a DECLARED sizing ceiling for the picker, not a reservation of money -- the
@@ -1888,22 +1885,16 @@ DEFAULTS: dict[str, Any] = {
     "macd_rsi_mode": "shadow",
     "signal_desk_mode": "shadow",
     "long_term_mode": "act",
-    # --- the MACD/RSI pages and the watcher (19 Oct 2026) --- docs/macd-rsi-pages.md.
-    # **TSLA only since N13 (20 Nov 2026).** The watcher no longer reads SPY or QQQ: its symbols
-    # are `WATCHED_SYMBOLS` = ("TSLA",), it records no shadow trade for them and sends no bars
-    # request for them in session, and the twelve `macd_rsi_spy_*` / `macd_rsi_qqq_*` dials
-    # below are INERT (no live cycle reads them; they stay because removing them is a reviewed change
-    # plus a by-name clear of any seeded settings row). The paragraph that follows is the record
-    # of what was built on 19 Oct, when it read SPY and QQQ.
+    # --- the MACD/RSI pages and the SPY/QQQ watcher (19 Oct 2026) --- docs/macd-rsi-pages.md.
     # The operator, 19 Oct 2026: "for each Tesla uh, QQQ and that, just create a page with these
     # things. And what all trades they are doing, just like the Tesla doing"; "just have a basic
     # ... main logic and use it for all the different things ... tweak it for each stock"; "In a
     # market opens, start from the pre-market, do an analysis on MACD, RSI, and what need to be
-    # buying"; "Things should be real-time data." What was built: a RECORD-ONLY watcher that read
+    # buying"; "Things should be real-time data." What is built: a RECORD-ONLY watcher that reads
     # SPY and QQQ one-minute bars through the Webull bars path (its own breaker and files, gated
-    # on the shared request window), asked the core's rule about each closed five-minute bar,
-    # recorded a SHADOW trade (no order exists) graded on the underlying in basis points, and
-    # recorded every symbol's pre-market look from 08:00 ET. **NOT A MEASURED EDGE**: the 18 Oct
+    # on the shared request window), asks the core's rule about each closed five-minute bar,
+    # records a SHADOW trade (no order exists) graded on the underlying in basis points, and
+    # records every symbol's pre-market look from 08:00 ET. **NOT A MEASURED EDGE**: the 18 Oct
     # study found none on TSLA and the 19 Oct note found none on SPY or QQQ; it runs because the
     # operator decided to run it. Paper only and enforced (`MACD_RSI_WATCH_PINNED`); rollback is
     # ONE row to SET: `macd_rsi_watch_enabled` false, then a restart. All keys are NEW.
@@ -1914,7 +1905,6 @@ DEFAULTS: dict[str, Any] = {
     "macd_rsi_watch_target_bp": 15.0,
     "macd_rsi_watch_stop_bp": 15.0,
     "macd_rsi_watch_cooloff_min": 15.0,
-    # INERT since N13 (20 Nov 2026): the watcher is TSLA only and no live cycle reads these twelve.
     # Per-symbol dials for the six numbers a profile may differ in. 0.0 means "the same as TSLA's
     # `macd_rsi_<dial>`" -- the default, because the 19 Oct SPY/QQQ research note found no
     # per-symbol profile with evidence. A value other than 0.0 must lie inside the TSLA dial's own
@@ -3220,23 +3210,15 @@ LONG_TERM_ROLLBACK: dict[str, Any] = {
     "long_term_max_cost_per_contract": 10.0,
     "long_term_max_fires_per_day": 1,
 }
-"""The rows that put the bot back as it was (LONG-TERM): the entry off, its capital row at 0, its
+"""The rows that put the bot back as it was (LONG-TERM): the entry off, its capital at zero, its
 per-contract cap at the floor (moot once disabled) and its daily cap at the floor.
 
-**Of the four rows, only ``long_term_enabled`` false is an off switch** (then a restart); it is
-the one of them that stops a new entry. (``long_term_mode`` not ``act``, the tier switch, also
-stops new entries, and is not one of the four rows.) The capital row is NOT a stop: R21
-(:func:`tbot.risk.rules.r21_long_term_capital_envelope`) reads a zero or a missing
-``long_term_capital_dollars`` as no envelope, so that row set to 0 on its own REMOVES the
-$2,000 cap instead of ending the strategy (PAPER-6, gap hunt of 20 Nov 2026). The per-contract
-cap at 10 refuses almost every contract by cost and the daily cap at 1 allows one entry a day;
-neither is the off switch either, and the four rows go together.
-
 Rows to **keep**, not to clear, for the reason :data:`MACD_RSI_ROLLBACK`'s are: the built-in
-defaults (ON, $2,000, $1,000, 10) ARE the paper decision, so deleting a row re-seeds it and
+defaults (ON, $2,000, $1,000, 2) ARE the paper decision, so deleting a row re-seeds it and
 silently undoes the rollback. All four keys are NEW, so no old default can have seeded a stale
 copy and a row at this value is always the operator going back. :func:`standing_rollback_rows`
-names them so :mod:`tbot.storage.config_sync` leaves them.
+names them so :mod:`tbot.storage.config_sync` leaves them. The one row that stops a new entry is
+``long_term_enabled`` false, then a restart.
 """
 
 LONG_TERM_SAME_DAY_PINNED: dict[str, Any] = {"long_term_same_day_only": True}
@@ -4108,125 +4090,6 @@ def _refuse_meaningless(env_name: str, key: str, value: Any) -> Any:
     return replacement
 
 
-_DECIDED_18_NOV_1419 = (
-    "set by hand on 18 Nov 2026 at 14:19 ET, the operator's words of 14:18 ET: \"try making the "
-    "rules more lenient so that it trades ... It should trade all day, with whatever data\" "
-    "(CLAUDE.md DESK-SHADOW-BAR and SHADOW-DAILY-TUNING); acknowledged only while the "
-    "strategy's mode is shadow")
-
-ACKNOWLEDGED_SHADOW_ROWS: dict[str, tuple[Any, str]] = {
-    "macd_rsi_rsi_low": (45.0, _DECIDED_18_NOV_1419),
-    "macd_rsi_rsi_high": (55.0, _DECIDED_18_NOV_1419),
-    "macd_rsi_adx_flat": (5.0, _DECIDED_18_NOV_1419),
-    "macd_rsi_cooloff_min": (0.0, _DECIDED_18_NOV_1419),
-    "macd_rsi_last_signal_min": (385.0, _DECIDED_18_NOV_1419),
-    "macd_rsi_max_fires_per_day": (15, _DECIDED_18_NOV_1419),
-    "signal_desk_mean_reversion_rsi_low": (45.0, _DECIDED_18_NOV_1419),
-    "signal_desk_mean_reversion_rsi_high": (55.0, _DECIDED_18_NOV_1419),
-    "shadow_confidence_refusal_max_rows_per_day": (
-        400, "item 19 H2, 18 Nov 2026: the opening drive's what-if record runs all day; the way "
-             "back is the same command with 100 (CLAUDE.md DESK-SHADOW-BAR)"),
-    "news_cluster_enabled": (
-        False, "2 Nov 2026, the operator: \"we can ignore news for now\" "
-               "(SENSITIVITY-1102-NEWS); paper only, a prod profile pins it True"),
-}
-"""Settings rows that differ from the built-in default ON PURPOSE, each at exactly the value the
-operator chose, with the reason (S-C11, gap hunt of 20 Nov 2026; GA-B2 of 19 Nov).
-
-Before this list the boot-time overlay and the per-cycle refresh warned about every one of these
-ten rows as stale ("Clear it with ...") on every cycle: about 305 WARNING lines a day each, 53% of
-all WARNING lines, so a real warning was lost in them, and an agent or a person who followed the
-advice would have cleared a deliberate row. A row is acknowledged only while it holds THIS value:
-the same key at another value is a new decision nobody has acknowledged, and is warned about as
-before. :func:`standing_rollback_rows` includes them, so :mod:`tbot.storage.config_sync` says each is
-kept on purpose (INFO, nothing to clear) and a bare ``--apply`` leaves it.
-
-Not a rollback and not a pin: it changes no value and no default, and it gates nothing. **Every
-``--set`` of one of these keys needs this list edited in the same change** (the operator reverts the
-row, or a shadow tuning step moves it): nothing enforces that, so an entry that no longer matches
-is named once at INFO (:func:`acknowledgement_notes`, logged by ``config_sync.apply_overlay``) and
-its row is warned about as stale again. Every key must be a real setting whose default differs
-(``tests/test_ten_shadow_rows_were_named_every_boot.py``).
-
-**Two conditions beyond the value.** (1) A dial of ``macd_rsi`` or ``signal_desk`` is acknowledged
-only while that strategy's mode is ``shadow`` (``_ACKNOWLEDGED_WHILE_SHADOW``), in the row, the
-environment and the built-in default alike: set to ``act`` the lenient dials drive real paper
-orders, and the row must come back into view, so it is no longer called deliberate. (2) The
-acknowledgement is **profile-blind**, like every other kept row (:func:`standing_rollback_rows`): on
-a prod profile the same ten rows are said to be deliberate and a bare ``--apply`` leaves them, so a
-prod-host command cannot delete the paper host's rows from the shared table. It changes no value:
-``news_cluster_enabled`` is still forced to True by ``PROD_PINNED``; ``macd_rsi_enabled`` is pinned
-off and the desk refuses prod, so the dials are inert there; ``macd_rsi_max_fires_per_day`` 15 is
-above prod's default of 10 and not in ``PROD_CEILINGS``, inert only because the strategy is off."""
-
-_ACKNOWLEDGED_WHILE_SHADOW: dict[str, str] = {
-    "macd_rsi_rsi_low": "macd_rsi_mode",
-    "macd_rsi_rsi_high": "macd_rsi_mode",
-    "macd_rsi_adx_flat": "macd_rsi_mode",
-    "macd_rsi_cooloff_min": "macd_rsi_mode",
-    "macd_rsi_last_signal_min": "macd_rsi_mode",
-    "macd_rsi_max_fires_per_day": "macd_rsi_mode",
-    "signal_desk_mean_reversion_rsi_low": "signal_desk_mode",
-    "signal_desk_mean_reversion_rsi_high": "signal_desk_mode",
-}
-"""Acknowledged key to the mode key whose value must be ``shadow`` for the acknowledgement to
-stand (L5 of the G4 review, 20 Nov 2026). The two others (the what-if record cap and the news
-switch) place no order whatever any mode is, and have no entry."""
-
-
-def _strategy_is_shadow(mode_key: str, config: Mapping[str, Any] | None,
-                        rows: Mapping[str, Any]) -> bool:
-    """``True`` only when every source that speaks to ``mode_key`` says exactly ``shadow``: the
-    configuration (built-in default and environment), and a settings row if there is one. Any
-    other word, in any source, withdraws the acknowledgement (the environment and a row can each
-    win, and this does not need to know which)."""
-    seen = [(config or {}).get(mode_key, DEFAULTS.get(mode_key))]
-    if mode_key in rows:
-        seen.append(rows[mode_key])
-    return all(type(v) is str and v == "shadow" for v in seen)
-
-
-def acknowledged_shadow_rows(rows: Mapping[str, Any],
-                             config: Mapping[str, Any] | None = None) -> dict[str, str]:
-    """``{key: reason}`` of the rows in ``rows`` that hold exactly the acknowledged value
-    (:data:`ACKNOWLEDGED_SHADOW_ROWS`) and, for a dial of a strategy, while that strategy is in
-    ``shadow`` mode. Same type and equal: a ``1`` is not an acknowledged ``True`` and a ``45`` is
-    not an acknowledged ``45.0``. ``config`` is the built-in configuration with the environment
-    applied (what :func:`standing_rollback_rows` is given); ``None`` means the shipped defaults."""
-    out: dict[str, str] = {}
-    for key, (value, reason) in ACKNOWLEDGED_SHADOW_ROWS.items():
-        if key not in rows or type(rows[key]) is not type(value) or rows[key] != value:
-            continue
-        mode_key = _ACKNOWLEDGED_WHILE_SHADOW.get(key)
-        if mode_key is not None and not _strategy_is_shadow(mode_key, config, rows):
-            continue
-        out[key] = reason
-    return out
-
-
-def acknowledgement_notes(rows: Mapping[str, Any],
-                          config: Mapping[str, Any] | None = None) -> dict[str, str]:
-    """``{key: sentence}`` for every acknowledged key that has a row and is NOT acknowledged:
-    the row no longer holds the acknowledged value, or its strategy is no longer in shadow mode.
-    For one INFO line per boot, so a list that went stale is visible and the operator is not told
-    to clear a tuned row without a word (L4 of the G4 review, 20 Nov 2026)."""
-    standing = acknowledged_shadow_rows(rows, config)
-    notes: dict[str, str] = {}
-    for key, (value, _reason) in ACKNOWLEDGED_SHADOW_ROWS.items():
-        if key not in rows or key in standing:
-            continue
-        mode_key = _ACKNOWLEDGED_WHILE_SHADOW.get(key)
-        if type(rows[key]) is type(value) and rows[key] == value and mode_key is not None:
-            notes[key] = (f"acknowledged row {key} = {value!r} is no longer acknowledged: "
-                          f"{mode_key} is not `shadow`, so it is warned about as stale again "
-                          f"(ACKNOWLEDGED_SHADOW_ROWS in tbot.config)")
-        else:
-            notes[key] = (f"acknowledged row {key} is now {rows[key]!r}, not the acknowledged "
-                          f"{value!r}: update ACKNOWLEDGED_SHADOW_ROWS in tbot.config in the same "
-                          f"change that set it, or clear the row")
-    return notes
-
-
 def standing_rollback_rows(config: Mapping[str, Any],
                            rows: Mapping[str, Any]) -> frozenset[str]:
     """The settings rows that ARE the documented rollback, and are kept on purpose.
@@ -4371,10 +4234,6 @@ def standing_rollback_rows(config: Mapping[str, Any],
                       if k in rows and type(rows[k]) is str and rows[k] == v)
     if type(rows.get("held_read_mode")) is str and rows["held_read_mode"] == "shadow":
         kept |= frozenset({"held_read_mode"})
-    # S-C11 (20 Nov 2026): the deliberate shadow rows, each at the value the operator chose. Not a
-    # rollback; kept for the same two reasons: said as deliberate, never advised for clearing, and
-    # left alone by a bare `--apply`.
-    kept |= frozenset(acknowledged_shadow_rows(rows, config))
     return kept | watch | exit_fill
 
 

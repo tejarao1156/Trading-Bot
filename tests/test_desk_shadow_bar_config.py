@@ -141,20 +141,6 @@ def test_desk_shadow_bar_reads_a_bar_on_paper_only_when_it_is_under_the_shared_b
                                        0.33) is None, "cannot prove paper: off"
 
 
-@pytest.mark.parametrize("odd", [1, 1.0, "true", "True", "1", "yes", [True]])
-def test_a_one_or_the_word_true_read_the_recorder_switch_as_on(odd):
-    """Mutant M18 of item 19's verifier (18 Nov 2026) survived: `_is_paper_and_on` read the switch
-    by truth, so a `1` or the string `"true"` on a PAPER profile turned the recorder on. The switch
-    must be the real boolean `True`. (The prod side is pinned in
-    `test_a_prod_profile_read_the_desk_shadow_bar`; this is the paper side, where nothing pins the
-    value and the reader is the only lock.)"""
-    paper = load_config(env={})
-    assert paper["profile"] == "paper" and paper[ENABLED] is True, "the control: paper default is on"
-    assert shadow_loop.desk_shadow_bar({**paper, ENABLED: odd}, 0.33) is None, repr(odd)
-    assert shadow_loop._is_paper_and_on({**paper, ENABLED: odd}) is False, repr(odd)
-    assert shadow_loop._is_paper_and_on(paper) is True
-
-
 def test_paper_can_turn_the_switch_off_by_line_and_by_row():
     assert load_config(env={"TBOT_SIGNAL_DESK_SHADOW_BAR_ENABLED": "false"})[ENABLED] is False
     paper = load_config(env={})

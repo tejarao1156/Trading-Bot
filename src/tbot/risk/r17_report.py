@@ -25,50 +25,19 @@ from collections.abc import Mapping
 from typing import Any
 
 from tbot.config import R17_ROLLBACK
-from tbot.data.events import (
-    SAME_DAY_AUTHORISED_THROUGH,
-    earnings_blackout_mode,
-    earnings_coverage,
-    same_day_cutoff,
-)
-from tbot.market_calendar import ET, session_for
+from tbot.data.events import earnings_blackout_mode, earnings_coverage, same_day_cutoff
+from tbot.market_calendar import ET
 from tbot.storage.config_sync import value_sources
 
 log = logging.getLogger(__name__)
 
-__all__ = ["KEY", "earnings_blackout_reading", "full_blackout_reason", "report_earnings_blackout"]
+__all__ = ["KEY", "earnings_blackout_reading", "report_earnings_blackout"]
 
 KEY = "earnings_blackout_mode"
 
 
 def _stamp(moment: dt.datetime) -> str:
     return moment.astimezone(ET).strftime("%a %d %b %Y %H:%M ET")
-
-
-def full_blackout_reason(event: Any) -> str:
-    """Why ``same_day_cutoff`` gave ``event`` no cut-off, so the full blackout applies. Text only.
-
-    Said in the order ``same_day_cutoff`` decides in, so the reason named is the one that
-    function actually applied: not an earnings report; dated after the one report the allowance
-    was approved for (``SAME_DAY_AUTHORISED_THROUGH``); landing inside its own day's session.
-    It was one sentence, "This report is not after the close", and it was wrong for the 27 Jan
-    2027 report: 16:05 ET is after the close, and the cause is the allowance that ended on
-    22 Oct 2026 (RULES-1, 20 Nov 2026). ``tests/test_the_r17_text_named_the_wrong_reason_for_the_
-    full_blackout.py`` checks each reason against ``same_day_cutoff`` itself. No rule reads this.
-    """
-    local = event.when.astimezone(ET)
-    if event.kind != "earnings":
-        return ("Same-day mode lifts the blackout for earnings reports only, so the full "
-                "blackout applies to this event")
-    if local.date() > SAME_DAY_AUTHORISED_THROUGH:
-        return (f"The same-day allowance was approved for one earlier report and ended on "
-                f"{SAME_DAY_AUTHORISED_THROUGH:%a %d %b %Y}; this report is dated "
-                f"{local:%a %d %b %Y} and gets the full blackout until the operator renews it")
-    session = session_for(local.date())
-    if session is not None and event.when < session.close:
-        return (f"This report lands at {local:%H:%M} ET, inside that day's session (it closes "
-                f"at {session.close.astimezone(ET):%H:%M} ET), so the full blackout applies to it")
-    return "No same-day cut-off can be named for this report, so the full blackout applies to it"
 
 
 def _asked(config: Mapping[str, Any], built_in: Mapping[str, Any], rows: Mapping[str, Any],
@@ -115,12 +84,9 @@ def earnings_blackout_reading(config: Mapping[str, Any], built_in: Mapping[str, 
             event_text += (f". Its window runs from {_stamp(window_start)} to "
                            f"{_stamp(window_end)}")
         if mode == "same_day":
-            if cutoff is not None:
-                cut = f"New positions stop at {_stamp(cutoff)} and stay refused until the report"
-            elif event is not None:
-                cut = full_blackout_reason(event)
-            else:
-                cut = "With no event named there is no same-day cut-off to state"
+            cut = (f"New positions stop at {_stamp(cutoff)} and stay refused until the report"
+                   if cutoff is not None else
+                   "This report is not after the close, so the full blackout applies to it")
             text = ("SAME-DAY. Inside the earnings window R17 allows a new position, except on "
                     "the report day from 14:00 ET until the report. The session-end flatten "
                     "closes every lot the same day (15:40 ET; 15:30 ET on the two days before a "

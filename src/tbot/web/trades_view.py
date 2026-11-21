@@ -68,7 +68,6 @@ from tbot.learning.shadow import (
     DESK_SHADOW_DAILY_CEILING_KEY,
     LIFTED_DAILY_CEILING_KEY,
     independent_rows,
-    independent_windows,
 )
 from tbot.learning.tier_promotion import STRATEGY_TAGS, strategy_group_of
 from tbot.market_calendar import ET, session_for
@@ -497,14 +496,7 @@ def _trip_strategy(trip: Any) -> str:
 
 
 def _paper_block(trips: Sequence[Any] | None, strategy: str, day: dt.date) -> dict[str, Any]:
-    """Real Webull round trips closed on ``day`` for ``strategy``. After fees, never excluded.
-
-    **Lots and independent windows are two numbers (RD20-1, 20 Nov 2026).** ``lots`` is every closed real lot and
-    ``lots_wins``, ``lots_losses`` and ``lots_net`` are the real money. ``independent_n`` counts WINDOWS: a lot is
-    independent only when its hold window does not overlap the previous kept lot's, by the repository's own
-    :func:`tbot.learning.shadow.independent_rows` (8 lots were called "8 independent trades" on 20 Nov). The
-    ``independent_wins``, ``independent_losses`` and ``independent_net`` are those windows' lots, and the floor word
-    ("insufficient" under 30) is judged on the windows."""
+    """Real Webull round trips closed on ``day`` for ``strategy``. After fees, never excluded."""
     if trips is None:
         return {"ok": False, "note": "the trade ledger could not be read", "counts": None,
                 "rows": [], "rows_omitted": 0, "other_venue": None}
@@ -512,21 +504,16 @@ def _paper_block(trips: Sequence[Any] | None, strategy: str, day: dt.date) -> di
     real = [t for t in mine if t.venue == "webull"]
     mine.sort(key=lambda t: t.closed_at, reverse=True)
     real.sort(key=lambda t: t.closed_at, reverse=True)
-    kept = independent_windows(real, opened=lambda t: t.opened_at, closed=lambda t: t.closed_at)
-    kept_ids = {id(t) for t in kept}
-    lots_wins = sum(1 for t in real if t.won)
-    wins = sum(1 for t in kept if t.won)
-    enough = len(kept) >= FLOOR
+    wins = sum(1 for t in real if t.won)
+    enough = len(real) >= FLOOR
     counts = {
         "rows": len(real), "graded": len(real), "unknown": 0, "open": 0,
         "contracts": len({t.occ_symbol for t in real}),
-        "lots": len(real), "lots_wins": lots_wins, "lots_losses": len(real) - lots_wins,
-        "lots_net": _round(sum(t.net for t in real), 2) if real else None,
-        "independent_n": len(kept), "independent_wins": wins,
-        "independent_losses": len(kept) - wins,
-        "independent_net": _round(sum(t.net for t in kept), 2) if kept else None,
+        "independent_n": len(real), "independent_wins": wins,
+        "independent_losses": len(real) - wins,
+        "independent_net": _round(sum(t.net for t in real), 2) if real else None,
         "verdict": "measured" if enough else "insufficient",
-        "win_rate": _round(wins / len(kept), 4) if enough else None,
+        "win_rate": _round(wins / len(real), 4) if enough else None,
         "floor": FLOOR, "excluded_degraded": 0, "rows_collapsed": 0,
     }
     rows = []
@@ -541,7 +528,7 @@ def _paper_block(trips: Sequence[Any] | None, strategy: str, day: dt.date) -> di
             "pnl_dollars": _round(t.net, 2), "pnl_basis": PNL_BASIS["paper"],
             "result": "win" if t.won else "loss",
             "gate": (t.why_sold or {}).get("reason"), "risk_allowed": True,
-            "independent": id(t) in kept_ids, "repeats": 1,
+            "independent": True, "repeats": 1,
             "held_minutes": _round(t.held_minutes, 1),
         })
     return {"ok": True, "note": None, "counts": counts, "rows": rows,

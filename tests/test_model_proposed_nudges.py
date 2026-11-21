@@ -9,7 +9,6 @@ point-in-time-gated batch of resolved shadow trades) applies here too.
 import datetime as dt
 
 import pytest
-from _entry_order_support import record_entry_order
 
 from tbot.learning import model_proposed_nudges as mpn
 from tbot.learning import parameter_tuner as pt
@@ -52,8 +51,6 @@ def _predict(conn, *, at, occ, signal="opening_drive", hold_h=1.0,
     resolve_prediction(conn, int(row["id"]), exit_at=due, exit_price=1.0,
                        exit_source="book", pnl_dollars=pnl, pnl_pct=0.25,
                        resolution=resolution, table=table)
-    if signal == "long_term":
-        record_entry_order(conn, occ=occ, at=at)    # LEARN-3: a filled entry order makes it a trade
 
 
 def _independent_batch(conn, strategy, n, *, pnl=10.0, resolution="WIN"):

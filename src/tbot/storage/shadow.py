@@ -39,7 +39,6 @@ __all__ = [
     "DESK_BELOW_BAR_SIGNALS",
     "DESK_BLOCKED_MARKERS",
     "DETECTS",
-    "EXIT_EARLY_GRACE_S",
     "HOST_GAP_DETECTS",
     "HOST_GAP_MARKER",
     "LONG_TERM_FEATURES_TABLE",
@@ -47,7 +46,6 @@ __all__ = [
     "LONG_TERM_SIGNAL",
     "LONG_TERM_SIZING_TABLE",
     "PREDICTION_TABLES",
-    "REFUSAL_DETAIL_CHARS",
     "RICH_LIFTED_SIGNAL",
     "RICH_SKIP_RULE",
     "SHADOW_PREDICTION_TABLE",
@@ -169,25 +167,6 @@ was never a data problem, just an unrecorded one. Its own signal name, never ``o
 for the same reason :data:`RICH_LIFTED_SIGNAL` is one: so every per-signal reader of this table
 keeps the real strategy's record apart from this counterfactual by construction."""
 
-EXIT_EARLY_GRACE_S = 120.0
-"""How far BEFORE the due time a book snapshot may sit and still be "the exit" of a graded what-if (LEARN-5, 20 Nov
-2026). Two cycles at the 60 s cadence. ``tbot.learning.shadow.resolve_due`` grades only inside
-``[-EXIT_EARLY_GRACE_S, +tolerance]`` seconds of the due time; :attr:`PredictionRow.graded_before_hold_ended` reads
-the same constant. It lives here, beside the row, so the grading window and the marker cannot drift apart.
-Rollback: set it to ``DEFAULT_EXIT_TOLERANCE_S`` (900), which restores the old symmetric window exactly."""
-
-REFUSAL_DETAIL_CHARS = 1000
-"""How much of a refusal or stage sentence the ledger's ``rejection.detail`` keeps (S-C3, 20 Nov 2026).
-
-It was 400, and 72% of the drive's notes (259 of 361 cycles on 20 Nov, 227 of 335 on 19 Nov) were longer, so the
-end-of-day review read them as "unknown, text clipped". The longest drive sentence in the log of 18 to 20 Nov
-was 685 characters, so 1,000 keeps the whole sentence with room for a longer chart clause. **One value, named
-once:** ``tbot.app._REFUSAL_DETAIL_CHARS`` is this constant (hunk H5) and the review's ``CLIP_LIMIT`` is this
-constant. ``rejection``'s natural key holds ``as_of`` (the cycle's own clock) beside the detail, so a longer cut
-cannot duplicate a row: a retry cuts at one length and writes the same key, and a restart does not re-emit an earlier
-cycle's notes. Every ledger written before the raise holds notes cut at exactly 400, which the
-review still reads as clipped (``eod_review.LEGACY_CLIP_LIMIT``)."""
-
 CONFIDENCE_REFUSAL_RULE = "CONFIDENCE_BELOW_THRESHOLD"
 """The ``refusing_rule`` of a :data:`CONFIDENCE_REFUSAL_SIGNAL` row. Not a risk rule's code --
 nothing in ``tbot.risk`` can emit it -- so a row carrying it can never be mistaken for a
@@ -280,25 +259,6 @@ class PredictionRow:
     table: str = SHADOW_PREDICTION_TABLE
     """Which table this row was read from (:data:`PREDICTION_TABLES`). ``id`` numbers each
     table on its own, so ``(table, id)`` -- never ``id`` alone -- names one row."""
-
-    @property
-    def graded_before_hold_ended(self) -> bool:
-        """True when the row was graded on a snapshot more than :data:`EXIT_EARLY_GRACE_S` before its hold ended.
-
-        **The marker of a break in the what-if series (LEARN-5, 20 Nov 2026).** Rows graded before the build that
-        carries LEARN-5 were graded on the snapshot nearest the due time within plus or minus 900 s, so one could be
-        graded up to 15 minutes early (``long_term_prediction`` row 1595: due 15:32:02, graded on 15:20:13, +110%). Rows
-        graded after it never are. A row for which this is true was therefore graded by the OLD rule and would be graded
-        differently, or ``UNKNOWN``, by the new one; a reader that pools old and new grades (tier promotion, the tuner,
-        the council inputs) can filter on it instead of guessing. ``False`` when the row has no exit time: unknown is
-        not early. Read-only; no learner reads it yet.
-        """
-        if self.exit_at is None or self.resolve_after is None:
-            return False
-        try:
-            return self.exit_at < self.resolve_after - dt.timedelta(seconds=EXIT_EARLY_GRACE_S)
-        except TypeError:                                   # a naive stamp on one side: not placed, not marked
-            return False
 
     @property
     def outcome_at(self) -> dt.datetime | None:

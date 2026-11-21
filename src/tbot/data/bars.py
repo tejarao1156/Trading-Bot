@@ -22,7 +22,6 @@ import datetime as dt
 import logging
 import math
 from dataclasses import dataclass, field
-from functools import lru_cache
 
 import httpx
 
@@ -99,26 +98,6 @@ class _StockAnalysisBreaker:
                      "failures", SA_BREAKER_COOLDOWN_S, self._failures)
 
 
-@lru_cache(maxsize=4096)
-def _regular_bounds(day: dt.date) -> tuple[dt.datetime, dt.datetime] | None:
-    """``(open, close)`` of the exchange session on ``day``, or ``None`` when the
-    exchange was shut (a weekend or a holiday).
-
-    Cached per date: a series is thousands of bars and the calendar read is a
-    pandas row lookup (about 0.1 ms), so asking once per bar would cost a visible
-    part of a cycle. A calendar failure raises here and is NOT cached.
-    """
-    from tbot.market_calendar import session_for
-
-    session = session_for(day)
-    if session is None:
-        return None
-    return session.open, session.close
-
-
-_CALENDAR_FAILURES_LOGGED: set[dt.date] = set()
-
-
 @dataclass(frozen=True, slots=True)
 class Bar:
     """One bar. The timestamp is the bar's OPEN, matching the vendor convention."""
@@ -136,47 +115,13 @@ class Bar:
 
     @property
     def is_regular_session(self) -> bool:
-        """Whether this bar falls inside its own trading day's regular session.
+        """Whether this bar falls inside 09:30-16:00 Eastern.
 
         Yahoo includes pre-market and after-hours bars. Leaving them in turns 78
         bars a day into far more and corrupts any time-of-day statistic.
-
-        **The session is the exchange calendar's, never a clock window
-        (CLAUDE.md section 1, RULES-8).** It was 09:30-16:00 for every date, so
-        on a 13:00 early close (Fri 27 Nov 2026, Thu 24 Dec 2026) a bar stamped
-        14:00 read as regular session, and on a day the exchange is shut (Fri 25
-        Dec 2026, a weekend) a bar stamped 10:00 did too. The bar's stamp is its
-        OPEN, so the close is exclusive: a bar opening at 13:00 on an early-close
-        day is not in the session. On a full day the answer is the old one.
-
-        When the calendar cannot place the date (an error from the library, a
-        stamp it cannot read) the answer is the old 09:30-16:00 clock window and
-        the failure is logged once per date, with one change: a Saturday or a
-        Sunday (the bar's own Eastern day) is never in session, calendar or not.
-        That is a stated assumption, not a silent one: for a weekday it is exactly
-        what every date got before, so a calendar outage cannot remove a working
-        chart read. A holiday cannot be told without the calendar and keeps the
-        window.
         """
-        local = self.ts.astimezone(ET)
-        try:
-            bounds = _regular_bounds(local.date())
-        except Exception as exc:  # advisory: the property never raised before
-            day = local.date()
-            if day not in _CALENDAR_FAILURES_LOGGED:
-                _CALENDAR_FAILURES_LOGGED.add(day)
-                log.warning("bar session: the exchange calendar could not place "
-                            "%s (%s: %s); using the 09:30-16:00 clock window "
-                            "for that date (a weekend is never in session)",
-                            day, type(exc).__name__, exc)
-            if local.weekday() >= 5:
-                return False  # a weekend is never in session, calendar or not (M8 of the G2 review)
-            t = local.time()
-            return dt.time(9, 30) <= t < dt.time(16, 0)
-        if bounds is None:
-            return False  # the exchange was shut that day
-        opened, closed = bounds
-        return opened <= local < closed
+        t = self.session_time
+        return dt.time(9, 30) <= t < dt.time(16, 0)
 
 
 @dataclass(slots=True)

@@ -50,19 +50,17 @@ read only there.
 
 from __future__ import annotations
 
-import contextlib
 import datetime as dt
 import logging
 import math
-import re
 import sqlite3
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from tbot.compute.timeto import market_date
 from tbot.data.chain import OptionQuote
 from tbot.engine import CycleResult
-from tbot.market_calendar import ET, session_for
+from tbot.market_calendar import session_for
 from tbot.risk.exits import ExitRules
 from tbot.risk.order import OrderIntent
 from tbot.storage import shadow as shadow_db
@@ -79,19 +77,9 @@ __all__ = [
     "DESK_SHADOW_BAR_KEY",
     "DESK_SHADOW_DAILY_CEILING_KEY",
     "DESK_SHADOW_ENABLED_KEY",
-    "EXIT_EARLY_GRACE_S",
     "LATE_BOOK_GRACE_S",
     "LIFTED_DAILY_CEILING_KEY",
     "LIFTED_ENABLED_KEY",
-    "WHATIF_CEILING_ZERO",
-    "WHATIF_COLLIDED",
-    "WHATIF_NOT_PRICED",
-    "WHATIF_NO_CONTRACT",
-    "WHATIF_OVER_CEILING",
-    "WHATIF_RECORDER_DID_NOT_RUN",
-    "WHATIF_RECORDER_FAILED",
-    "WHATIF_STAGE_ERROR",
-    "WHATIF_SWITCH_OFF",
     "ArmBatch",
     "ArmRow",
     "ArmStats",
@@ -100,7 +88,6 @@ __all__ = [
     "DeskShadowBatch",
     "DeskShadowRow",
     "DeskShadowStats",
-    "NoRowLine",
     "ResolveSummary",
     "RichLiftedBatch",
     "RichLiftedRow",
@@ -110,13 +97,8 @@ __all__ = [
     "decision_features",
     "desk_shadow_bar",
     "exit_instant",
-    "format_no_row_line",
     "independent_n",
     "independent_rows",
-    "independent_windows",
-    "note_confidence_fire",
-    "note_confidence_no_row",
-    "parse_no_row_line",
     "record_arm_batch",
     "record_confidence_refusal",
     "record_desk_shadow",
@@ -163,24 +145,12 @@ still well inside one session, so nothing waits overnight for a snapshot that
 is never coming."""
 
 DEFAULT_EXIT_TOLERANCE_S = 900.0
-"""How far AFTER the target exit instant an option-book snapshot may sit and
+"""How far from the target exit instant an option-book snapshot may sit and
 still count as "the exit". Fifteen minutes: generous against the 60-second
 cadence the recorder writes on, but not unbounded -- a bot that restarted six
 times in four days will have gaps in its book, and a prediction whose nearest
-snapshot is an hour away is not resolved, it is guessed. Before the instant the
-window is :data:`EXIT_EARLY_GRACE_S` (two cycles), not this (LEARN-5, 20 Nov
-2026: it was symmetric, and a "1-hour hold" was graded up to 15 minutes early).
-Outside the window the outcome is ``UNKNOWN``, never estimated and never
-dropped."""
-
-EXIT_EARLY_GRACE_S = shadow_db.EXIT_EARLY_GRACE_S
-"""How far BEFORE the due time a snapshot may sit and still count as "the exit" (LEARN-5, 20 Nov 2026): two cycles at
-the 60 s cadence. The value lives in :mod:`tbot.storage.shadow` beside :attr:`PredictionRow.graded_before_hold_ended`,
-which reads the same constant; this is the same object under the grader's name. The tolerance above still holds for a
-snapshot AFTER the due time. Without this a "1-hour hold" was graded on a snapshot up to 15 minutes before the hold
-ended (``long_term_prediction`` row 1595: due 15:32:02, graded on 15:20:13, +110%, the largest what-if win in the
-sample). A snapshot earlier than this is not the exit: the prediction waits for the book to reach the due time, as it
-does for a book not yet written, and is scored ``UNKNOWN`` when the book has passed the window with nothing in it."""
+snapshot is an hour away is not resolved, it is guessed. Outside the window the
+outcome is ``UNKNOWN``, never estimated and never dropped."""
 
 
 def hold_hours(config: dict) -> float:
@@ -769,58 +739,6 @@ class ConfidenceRefusalStats:
     failures: int = 0
     last_failure: str | None = None
     last_written_at: dt.datetime | None = None
-    fires_seen: int = 0
-    """Cycles where the drive fired and the confidence gate refused it (S-C2, 20 Nov 2026): each is one FIRE, and
-    each ends in exactly one outcome, a row written or a reason in :attr:`no_row`."""
-    no_row: dict[str, int] = field(default_factory=dict)
-    """Why a fire left no row: reason (the ``WHATIF_*`` names) to cycles."""
-    naive_clock: int = 0
-    """Fires refused because the clock they came with had no time zone (never guessed into a day)."""
-    _open: dt.datetime | None = field(default=None, repr=False)
-    _by_day: dict[dt.date, list[int]] = field(default_factory=dict, repr=False)
-    """Eastern date to ``[fires, rows, no_row]``."""
-
-    def _day(self, at: dt.datetime) -> list[int]:
-        return self._by_day.setdefault(market_date(at), [0, 0, 0])
-
-    def note_fire(self, at: dt.datetime) -> None:
-        """A cycle where the drive fired and was refused at the confidence gate. A fire still open from an
-        earlier cycle is settled first, as "the recorder did not run" (nothing ever said what became of it)."""
-        if at.tzinfo is None:
-            self.naive_clock += 1
-            return
-        if self._open == at:
-            return
-        if self._open is not None:
-            self._settle(self._open, WHATIF_RECORDER_DID_NOT_RUN)
-        self._open = at
-        self.fires_seen += 1
-        self._day(at)[0] += 1
-
-    def note_no_row(self, at: dt.datetime, reason: str) -> None:
-        """The fire of cycle ``at`` leaves no row, and ``reason`` is why. One INFO line says so."""
-        self._settle(at, reason)
-
-    def _settle(self, at: dt.datetime, reason: str | None) -> None:
-        """Close the fire of cycle ``at`` with a row (``reason`` None) or with a reason. A cycle that never
-        noted its fire (a direct call of the recorder) is opened first, so fires always equal outcomes."""
-        if at.tzinfo is None:
-            self.naive_clock += 1
-            return
-        if self._open != at:
-            self.note_fire(at)
-        self._open = None
-        day = self._day(at)
-        if reason is None:
-            day[1] += 1
-            return
-        day[2] += 1
-        self.no_row[reason] = self.no_row.get(reason, 0) + 1
-        log.info("%s", format_no_row_line(at, reason, fires_today=day[0], rows_today=day[1]))
-
-    def fires_today(self, day: dt.date) -> int:
-        """Fires counted on the Eastern date ``day`` (the INFO line carries the same figure)."""
-        return self._by_day.get(day, [0, 0, 0])[0]
 
     def as_dict(self) -> dict:
         return {
@@ -830,84 +748,7 @@ class ConfidenceRefusalStats:
             "failures": self.failures, "last_failure": self.last_failure,
             "last_written_at": (self.last_written_at.isoformat()
                                 if self.last_written_at is not None else None),
-            "fires_seen": self.fires_seen, "no_row": dict(self.no_row), "naive_clock": self.naive_clock,
         }
-
-
-WHATIF_NO_CONTRACT = "no contract selected"
-WHATIF_NOT_PRICED = "the contract could not be priced"
-WHATIF_SWITCH_OFF = "the recorder is switched off (shadow_confidence_refusal_enabled false)"
-WHATIF_STAGE_ERROR = "the stage raised"
-WHATIF_OVER_CEILING = "the day's row ceiling was reached"
-WHATIF_CEILING_ZERO = "the row ceiling is zero"
-WHATIF_COLLIDED = "another strategy already holds that contract at that cycle"
-WHATIF_RECORDER_FAILED = "the recorder failed"
-WHATIF_RECORDER_DID_NOT_RUN = "the recorder did not run for that cycle"
-"""Why a fire left no row (S-C2). ``WHATIF_STAGE_ERROR`` and ``WHATIF_RECORDER_FAILED`` are followed by ``: `` and the
-exception's class name. Hunk H4 of ``INTEGRATOR-HUNKS.md`` raises the first four in ``app._stage_confidence_refusal``."""
-
-_NO_ROW_TEXT = ("what-if recorder: no row for the opening_drive confidence refusal of {at:%Y-%m-%d %H:%M:%S} ET: "
-                "{reason} (fires today {fires}, rows today {rows})")
-_NO_ROW_PATTERN = re.compile(
-    r"what-if recorder: no row for the opening_drive confidence refusal of "
-    r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ET: (.+) \(fires today (\d+), rows today (\d+)\)\s*$")
-
-
-def format_no_row_line(at: dt.datetime, reason: str, *, fires_today: int, rows_today: int) -> str:
-    """The one INFO line a cycle with a fire and no row writes. The review parses it with
-    :func:`parse_no_row_line`; both read the same template, so the two cannot drift."""
-    return _NO_ROW_TEXT.format(at=at.astimezone(ET), reason=reason, fires=fires_today, rows=rows_today)
-
-
-@dataclass(frozen=True, slots=True)
-class NoRowLine:
-    at: dt.datetime
-    reason: str
-    fires_today: int
-    rows_today: int
-
-
-def parse_no_row_line(line: str) -> NoRowLine | None:
-    """The cycle, reason and day's counts of a :func:`format_no_row_line` line, or ``None`` for any other text.
-    The bot's own prefix (date, ``ET``, level) before the sentence is ignored."""
-    match = _NO_ROW_PATTERN.search(line or "")
-    if match is None:
-        return None
-    try:
-        at = dt.datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=ET)
-    except ValueError:
-        return None
-    return NoRowLine(at, match.group(2), int(match.group(3)), int(match.group(4)))
-
-
-def _funnel_stats(state) -> ConfidenceRefusalStats | None:
-    """The state's recorder counters, made on first use. ``None`` when the state cannot carry them."""
-    stats = getattr(state, "confidence_refused_stats", None)
-    if stats is None:
-        stats = ConfidenceRefusalStats()
-        with contextlib.suppress(Exception):
-            state.confidence_refused_stats = stats
-    return stats if getattr(state, "confidence_refused_stats", None) is stats else None
-
-
-def note_confidence_fire(state, *, at: dt.datetime) -> None:
-    """Called by the proposer when the drive fired and the confidence gate refused it. Never raises."""
-    try:
-        stats = _funnel_stats(state)
-        if stats is not None:
-            stats.note_fire(at)
-    except Exception:
-        log.debug("what-if recorder: a fire could not be counted", exc_info=True)
-
-
-def note_confidence_no_row(state, *, at: dt.datetime, reason: str) -> None:
-    """Called by the proposer when its stage left no candidate for the cycle, with the reason. Never raises."""
-    try:
-        stats = _funnel_stats(state)
-        if stats is not None:
-            stats.note_no_row(at, reason)
-    except Exception:
-        log.debug("what-if recorder: a no-row reason could not be counted", exc_info=True)
 
 
 def stage_confidence_refusal(quote: OptionQuote, *, price_of, cycle_at: dt.datetime,
@@ -956,13 +797,11 @@ def record_confidence_refusal(conn: sqlite3.Connection, batch: ConfidenceRefusal
     stats = stats if stats is not None else ConfidenceRefusalStats()
     try:
         if not bool(config.get(CONFIDENCE_REFUSAL_ENABLED_KEY, True)):
-            stats.note_no_row(batch.cycle_at, WHATIF_SWITCH_OFF)
             return 0
         stats.cycles_staged += 1
         ceiling = int(config.get(CONFIDENCE_REFUSAL_DAILY_CEILING_KEY,
                                  CONFIDENCE_REFUSAL_DEFAULT_DAILY_CEILING))
         if ceiling <= 0:
-            stats.note_no_row(batch.cycle_at, WHATIF_CEILING_ZERO)
             return 0
         asof = market_date(batch.cycle_at)
         is_update = shadow_db.has_prediction(
@@ -974,7 +813,6 @@ def record_confidence_refusal(conn: sqlite3.Connection, batch: ConfidenceRefusal
                 raise RuntimeError("the day's confidence-refusal row count could not be read")
             if used >= ceiling:
                 stats.rows_over_ceiling += 1
-                stats.note_no_row(batch.cycle_at, WHATIF_OVER_CEILING)
                 return 0
         ok = shadow_db.record_shadow_candidate(
             conn,
@@ -995,17 +833,13 @@ def record_confidence_refusal(conn: sqlite3.Connection, batch: ConfidenceRefusal
             stats.cycles_written += 1
             stats.rows_written += 1
             stats.last_written_at = batch.cycle_at
-            stats._settle(batch.cycle_at, None)
             return 1
         stats.rows_collided += 1
-        stats.note_no_row(batch.cycle_at, WHATIF_COLLIDED)
         return 0
     except Exception as exc:
         cause = f"{type(exc).__name__}: {exc}"
         stats.failures += 1
         stats.last_failure = cause[:200]
-        with contextlib.suppress(Exception):
-            stats.note_no_row(batch.cycle_at, f"{WHATIF_RECORDER_FAILED}: {type(exc).__name__}")
         key = "confidence_refusal:" + type(exc).__name__
         if key not in _logged_causes:
             _logged_causes.add(key)
@@ -1516,9 +1350,6 @@ class ResolveSummary:
 
     Not resolved and not unknown -- a third answer, and the honest one. See
     :data:`LATE_BOOK_GRACE_S`."""
-    early_skipped: int = 0
-    """Predictions whose only snapshot inside the tolerance was more than :data:`EXIT_EARLY_GRACE_S` before the due
-    time. They are not graded on it (they wait, or score ``UNKNOWN``); the count says how often that happened."""
 
 
 def _book_has_passed(rows, resolve_after: dt.datetime,
@@ -1552,16 +1383,8 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
     """Score every prediction whose hold has elapsed. Never raises.
 
     For each one, the option book is asked for the snapshot nearest
-    ``resolve_after`` on that contract's own ``occ_symbol`` **inside the
-    one-sided window** from :data:`EXIT_EARLY_GRACE_S` (120 s) before it to
-    ``tolerance_s`` (900 s) after it (LEARN-5, 20 Nov 2026; the window was
-    symmetric, plus or minus ``tolerance_s``, and graded a "1-hour hold" on a
-    snapshot up to 15 minutes before the hold ended). A snapshot earlier than
-    the grace is not the exit: the prediction waits for the book, or scores
-    ``UNKNOWN`` once the book has passed the window, and is counted in
-    :attr:`ResolveSummary.early_skipped`. **Rows graded before this rule keep
-    their grade**; :attr:`tbot.storage.shadow.PredictionRow.graded_before_hold_ended`
-    marks them. When one exists the exit price is the **bid** -- crossing
+    ``resolve_after`` on that contract's own ``occ_symbol``, within
+    ``tolerance_s``. When one exists the exit price is the **bid** -- crossing
     the spread on a sale, never the mid -- and the outcome is WIN or LOSS by
     the sign of the realised dollar P&L. When none exists the prediction is
     resolved to ``UNKNOWN``: scored (so it stops being re-checked every cycle)
@@ -1582,7 +1405,7 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
     from tbot.storage.option_book import load_option_book
 
     pending = shadow_db.pending_predictions(conn, now)
-    resolved = wins = losses = unknown = deferred = early_skipped = 0
+    resolved = wins = losses = unknown = deferred = 0
     # One row that cannot be placed on the timeline must not stop the rest
     # being scored. `min`/`max` below compared every `resolve_after` at once,
     # so a single naive (or unparsed, None) stamp among aware ones raised
@@ -1619,25 +1442,14 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
         if book is not None and len(book):
             rows = book[book["occ_symbol"] == pred.occ_symbol]
             if len(rows):
-                # Signed seconds from the due time. The window is one-sided where it matters (LEARN-5): at most
-                # EXIT_EARLY_GRACE_S before the due time, at most `tolerance_s` after it.
-                signed = (rows["snapshot_ts"] - pred.resolve_after).dt.total_seconds()
-                # ... and never before the entry: a hold shorter than the grace (``exit_instant`` returns the entry
-                # itself inside the flatten window) reaches back at most to the cycle that made the prediction.
-                try:
-                    early_s = min(EXIT_EARLY_GRACE_S, max((pred.resolve_after - pred.cycle_at).total_seconds(), 0.0))
-                except TypeError:                       # a naive entry stamp: the grace alone (never raise)
-                    early_s = EXIT_EARLY_GRACE_S
-                inside = signed[(signed >= -early_s) & (signed <= tolerance_s)]
-                if len(inside):
-                    idx = inside.abs().idxmin()
+                deltas = (rows["snapshot_ts"] - pred.resolve_after).abs()
+                idx = deltas.idxmin()
+                if deltas.loc[idx].total_seconds() <= tolerance_s:
                     row = rows.loc[idx]
                     if row["bid"] is not None and not _is_nan(row["bid"]):
                         exit_price = float(row["bid"])
                         exit_source = str(row["snapshot_key"])
                         exit_at = row["snapshot_ts"].to_pydatetime()
-                elif (signed.abs() <= tolerance_s).any():
-                    early_skipped += 1                  # only a snapshot too early to be the exit was near
 
         if exit_price is None:
             # "The book has nothing for this instant" and "the book has not
@@ -1682,10 +1494,7 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
             wins += 1
         else:
             losses += 1
-    if early_skipped:
-        log.info("shadow loop: %d prediction(s) had only a snapshot more than %.0f s before their hold ended; "
-                 "not graded on it (LEARN-5)", early_skipped, EXIT_EARLY_GRACE_S)
-    return ResolveSummary(resolved, wins, losses, unknown, deferred, early_skipped)
+    return ResolveSummary(resolved, wins, losses, unknown, deferred)
 
 
 def _is_nan(x: object) -> bool:
@@ -1847,34 +1656,6 @@ def independent_rows(rows) -> list:
             kept.append(r)
             frontier = r.resolve_after
     return kept
-
-
-@dataclass(frozen=True, slots=True)
-class _HoldWindow:
-    """One item's hold window, shaped the way :func:`independent_rows` reads a row."""
-
-    cycle_at: object
-    resolve_after: object
-    item: object
-
-
-def independent_windows(items, *, opened, closed) -> list:
-    """The items whose hold windows are independent, by the SAME rule as :func:`independent_rows`.
-
-    RD20-1 (20 Nov 2026): a paper lot is independent only when its hold window does not overlap the previous
-    kept lot's. ``opened`` and ``closed`` say how to read an item's window (a round trip's ``opened_at`` and
-    ``closed_at``, a post-mortem row's two stamps); the sweep itself is :func:`independent_rows`, never a second
-    copy of it. An item whose window cannot be read (a missing stamp, a naive one) is left out of the kept set
-    and is never read as a zero-length window; it is still an item of the caller's own count of lots.
-    Returns the kept items themselves, in the sweep's order (earliest end first).
-    """
-    windows = []
-    for item in items:
-        try:
-            windows.append(_HoldWindow(opened(item), closed(item), item))
-        except (KeyError, TypeError, ValueError, AttributeError):
-            continue                                    # an item that cannot say when it was held
-    return [w.item for w in independent_rows(windows)]
 
 
 def stats_for(rows) -> ShadowStats:

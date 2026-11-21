@@ -59,10 +59,7 @@ HELD = _between("*Held-contract read at the exit stage, 2026-11-17 (HELD-WATCH-A
                 "- **`long_term` sells every lot the day it is bought")
 SECTION_7 = CLAUDE[CLAUDE.index("## 7. Interface"):CLAUDE.index("## 8. Honesty")]
 SELL_PARAGRAPH = SECTION_7[SECTION_7.index("- **Apply, Reject and Sell, documented at last"):]
-# The pointer ends at the next top-level bullet of section 7 (a later entry may follow it).
-_POINTER_FROM = SELL_PARAGRAPH.index("*Amended 20 Nov 2026 (N16 slice 1")
-_POINTER_TO = SELL_PARAGRAPH.find("\n- **", _POINTER_FROM)
-SELL_POINTER = _flat(SELL_PARAGRAPH[_POINTER_FROM:_POINTER_TO if _POINTER_TO != -1 else None])
+SELL_POINTER = _flat(SELL_PARAGRAPH[SELL_PARAGRAPH.index("*Amended 20 Nov 2026 (N16 slice 1"):])
 
 # Every quotation below is a whole message of his, or a stretch of one, on the day in its name
 # (Eastern time). The text is what the transcript holds, typos included.

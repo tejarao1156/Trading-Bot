@@ -81,7 +81,6 @@ something else did. Every public function is total.
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import datetime as dt
 import logging
@@ -747,8 +746,8 @@ class GapView:
     the day words a notice from an earlier day starts with, and whether its two ends
     need their own dates."""
 
-    day: dt.date | None         # the Eastern market date of the cycle that closed it
-    is_today: bool | None       # None: the reading could not be dated (PG-P11)
+    day: dt.date                # the Eastern market date of the cycle that closed it
+    is_today: bool
     day_words: str | None       # "yesterday, Wed 18 Nov", "Fri 13 Nov" or None
     dated: bool                 # start and end fall on different Eastern days
 
@@ -773,9 +772,6 @@ def _gap_view(g: Gap, at: dt.datetime, sess: Session | None) -> GapView | None:
     the cycle that closed the gap and ``today`` that of ``at``, both through
     ``_market_day``: the UTC date is already tomorrow from 19:00 or 20:00 ET.
 
-    * a reading that cannot be dated at all (a naive ``at``, a gap stamp with no zone):
-      shown, undated, with ``is_today`` and, for a stamp with no zone, ``day`` left ``None``.
-      Unknown is not "an earlier day" and not a date guessed from the host's zone (PG-P11).
     * ``day >= today`` (a later date is clock skew: show it): shown, undated.
     * ``day < today``: shown, dated, while no trading session has run since ``day``, up
       to 30 minutes (``WINDOW_S``, the page's own window) after today's open; for as long
@@ -809,12 +805,8 @@ def _gap_view(g: Gap, at: dt.datetime, sess: Session | None) -> GapView | None:
     except Exception as exc:
         _say_once("gap-notice", f"the missed-cycles notice could not be dated "
                   f"({type(exc).__name__}); it is shown as it is")
-        # Total, and honest: the gap's own date only when its stamp carries a zone (a naive
-        # `astimezone` would read the host's zone, and "is today" is not known here).
-        day = None
-        with contextlib.suppress(Exception):
-            day = _market_day(g.end)
-        return GapView(day=day, is_today=None, day_words=None, dated=False)
+        return GapView(day=g.end.astimezone(ET).date(), is_today=False, day_words=None,
+                       dated=False)
 
 
 # ---------------------------------------------------------------------- monitor
@@ -1062,8 +1054,7 @@ class CadenceMonitor:
             "wall_s": round(g.wall_s, 1), "in_session_s": round(g.in_session_s, 1),
             "state": page_state(g.state), "entries_blocked": g.entries_blocked,
             "after_restart": g.after_restart,
-            "date_et": None if view.day is None else view.day.isoformat(),
-            "is_today": view.is_today,
+            "date_et": view.day.isoformat(), "is_today": view.is_today,
             "day_words": view.day_words,
             "notice": (f"{prefix}{g.message(dated=view.dated)}: exits and entries were "
                        f"not evaluated in that time, and nothing was watching any open "

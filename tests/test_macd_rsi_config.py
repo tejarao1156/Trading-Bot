@@ -374,17 +374,11 @@ def test_the_switch_page_had_no_words_for_the_macd_rsi_switches():
         what = row["what"].lower()
         assert "no description" not in what, f"{key} is undescribed"
         assert row["state"] == "ON" and row["env"] == f"TBOT_{key.upper()}"
-        for phrase in ("not a measured edge", "-4.77", f"{key} to false",
+        for phrase in ("paper money only", "not a measured edge", "-4.77", f"{key} to false",
                        "restart", "prod profile always sets this switch to off"):
             assert phrase in what, (key, phrase)
-    # UI-N8 (20 Nov 2026): the master text is built from the running configuration. At the shipped
-    # default `macd_rsi_mode` is shadow, so it must NOT say "paper money only" (the rule places no
-    # order there); the indicator-exit text is still static and still says it.
-    assert "paper money only" in rows["macd_rsi_indicator_exit_enabled"]["what"].lower()
-    assert "paper money only" not in rows["macd_rsi_enabled"]["what"].lower()
-    assert "shadow strategy" in rows["macd_rsi_enabled"]["what"].lower()
     master = rows["macd_rsi_enabled"]["what"]
-    for phrase in ("+0.58 bp", "t +0.25", "r17", "earnings_blackout_mode is", "09:35",
+    for phrase in ("+0.58 bp", "t +0.25", "r17", "mon 19", "thu 22 oct", "fri 23 oct", "09:35",
                    "$30", "quick-profit", "macd_rsi_take_profit_dollars", "macd_rsi_min_dte",
                    "macd_rsi_max_fires_per_day"):
         assert phrase in master.lower(), phrase

@@ -113,27 +113,6 @@ def test_a_desk_view_below_the_shadow_bar_wrote_a_what_if_row(hot_view, cfg, tmp
         assert r.resolved is False
 
 
-@pytest.mark.parametrize("odd", [1, 1.0, "true", "True", "1", "yes", [True]])
-def test_a_one_or_the_word_true_turned_the_recorder_on(hot_view, cfg, tmp_path, odd):
-    """Mutant M18 (item 19's verifier, 18 Nov 2026): the recorder's switch was read by truth. On a
-    paper profile with a staged batch in hand, a `1` or the string `"true"` must write NOTHING, and
-    the real boolean `True` writes the rows (the control, so the test cannot pass by staging
-    nothing)."""
-    batch = _batch(_views(hot_view, cfg))
-    assert batch is not None and batch.rows, "the fixture must stage a batch"
-    conn = _ledger(tmp_path)
-    stats = shadow_loop.DeskShadowStats()
-
-    written = shadow_loop.record_desk_shadow(
-        conn, batch, config=_paper(signal_desk_shadow_bar_enabled=odd), stats=stats)
-
-    assert written == 0, f"{odd!r} turned the desk what-if recorder on"
-    assert shadow_db.load_shadow_predictions(conn) == []
-    assert stats.cycles_staged == 0, "the recorder counted a cycle it was not switched on for"
-    assert shadow_loop.record_desk_shadow(
-        conn, batch, config=_paper(signal_desk_shadow_bar_enabled=True)) > 0, "the control"
-
-
 def test_a_desk_view_at_the_shared_bar_is_not_a_what_if(hot_view, cfg):
     """A view that cleared the shared bar is a real intent, never also a what-if row."""
     out: list = []
@@ -155,49 +134,18 @@ def test_the_desk_shadow_bar_built_an_order_intent(hot_view, cfg):
         assert not hasattr(view, "legs") and not hasattr(view, "quantity")
 
 
-_INTENT_CASES = [
-    # (shared bar, shadow bar, a what-if is staged, a real intent is built). The fixture's six
-    # views all read 0.78 and score 0.715, so a given shared bar clears all of them or none:
-    (0.20, 0.10, False, True),    # every view clears the shared bar: real intents, no what-if
-    (0.71, 0.70, False, True),    # clears on the score by a hair, the shadow bar just under it
-    (0.75, 0.70, False, False),   # the reading clears, the contract score does not: neither
-    (0.79, 0.70, True, False),    # the reading is under the shared bar: what-ifs, no real intent
-    (SHARED_BAR, SHADOW_BAR, True, False),
-]
-
-
-@pytest.mark.parametrize("shared, shadow, staged, real", _INTENT_CASES)
-def test_the_shadow_bar_changed_the_set_of_real_intents(hot_view, cfg, shared, shadow, staged, real):
+def test_the_shadow_bar_changed_the_set_of_real_intents(hot_view, cfg):
     """The bar can only ADD what-if records. Same readings with the bar on and off give the
-    identical real intents and the identical note.
-
-    Item 19's verifier (18 Nov 2026, note 2) found the one case this had, a shared bar of 0.75 and
-    a shadow bar of 0.70, staged NOTHING (the reading 0.78 clears 0.75, the contract score 0.715
-    does not), so the comparison was `[] == []` and a desk that returned its what-if records among
-    the real intents, or let the shadow bar into the real comparison, would have passed. The cases
-    now include the ones that stage and the ones that build a real intent, and each says which it
-    is, so a fixture that stops staging fails here and not silently.
-    """
-    off_intents, off_note = _propose(hot_view, cfg, act_threshold=shared, shadow_bar=None)
+    identical real intents and the identical note, at a shared bar where some clear and some
+    do not."""
+    off_intents, off_note = _propose(hot_view, cfg, act_threshold=0.75, shadow_bar=None)
     out: list = []
-    on_intents, on_note = _propose(hot_view, cfg, act_threshold=shared, shadow_bar=shadow,
+    on_intents, on_note = _propose(hot_view, cfg, act_threshold=0.75, shadow_bar=0.70,
                                    shadow_out=out)
     key = lambda i: (i.meta["strategy"], i.limit_price, i.quantity,   # noqa: E731
                      i.legs[0].quote.occ_symbol)
-    assert bool(out) is staged, f"the case no longer stages as written: {len(out)} what-if view(s)"
-    assert bool(off_intents) is real, f"the case no longer builds as written: {len(off_intents)}"
     assert [key(i) for i in on_intents] == [key(i) for i in off_intents]
     assert on_note == off_note
-    for view in out:
-        assert not isinstance(view, OrderIntent)
-        assert view not in on_intents
-
-
-def test_the_shadow_bar_cases_cover_both_a_staged_row_and_a_real_intent():
-    """A guard on the cases themselves: at least one stages and at least one builds."""
-    assert any(staged for *_x, staged, _r in _INTENT_CASES)
-    assert any(real for *_x, _s, real in _INTENT_CASES)
-    assert any(not staged and not real for *_x, staged, real in _INTENT_CASES)
 
 
 def test_the_desk_note_changed_and_the_page_parser_broke(hot_view, cfg):

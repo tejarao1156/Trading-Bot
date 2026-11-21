@@ -121,7 +121,6 @@ from tbot.llm.daily_review_inputs import (
     MarketDetailSummary,
     PriceActionNote,
     ReviewInputsDoor,
-    last_completed_session_day,
     market_detail_summary,
     trades_today_for,
 )
@@ -1433,7 +1432,7 @@ class Shadow:
             proposed_at=row.proposed_at, verdict=verdict, panel_asked=asked,
             all_answers=answers, reviewed_at=now)
 
-    def _council_full_context(self, row: ProposedRow, day: dt.date | None) -> tuple[
+    def _council_full_context(self, row: ProposedRow, day: dt.date) -> tuple[
             Mapping[str, str], str | None, str | None]:
         """Assembles the three pieces of real context the RUN-COUNCIL-NOW override adds:
         every live strategy's recent real trade history (:func:`strategy_trade_summary`,
@@ -1443,10 +1442,6 @@ class Shadow:
         value -- the one thing besides the OCC symbol this override still never sends
         onto the wire). Each piece degrades to an honest "not available" on its own if
         unreadable; one missing piece never blocks the others.
-
-        ``day`` is the SESSION the market line describes (the last completed one, chosen by
-        :meth:`_council_ask_panel`), and the line names it. ``None``, or a session with no rows,
-        gives no line: unknown is not a flat day.
         """
         door = ReviewInputsDoor(self.ledger.path)
         summaries: dict[str, str] = {}
@@ -1458,13 +1453,12 @@ class Shadow:
                      for t in trades]
             summaries[strategy] = strategy_trade_summary(strategy, tuples)
 
-        price = door.price_action(day) if day is not None else None
+        price = door.price_action(day)
         market_summary = (
-            f"TSLA's last completed regular session ({day.strftime('%a %d %b')}): opened "
-            f"{price.open_spot:.2f}, high {price.high_spot:.2f}, low "
+            f"TSLA opened {price.open_spot:.2f}, high {price.high_spot:.2f}, low "
             f"{price.low_spot:.2f}, closed {price.close_spot:.2f} "
             f"({'+' if (price.pct_move or 0) >= 0 else ''}{price.pct_move:.2f}% within "
-            f"that session)."
+            f"the session)."
             if isinstance(price, PriceActionNote) and price.pct_move is not None else None)
 
         history_door = ProposalHistoryDoor(self.ledger.path)
@@ -1498,10 +1492,7 @@ class Shadow:
         prompt -- the same backstop :meth:`_run_daily_review` already has on its own
         enriched prompt, which this one lacked until now.
         """
-        # L1 of the G4 review (20 Nov 2026): the council runs before today's open, so the market
-        # context is the last COMPLETED session, not "today" (which has no row yet).
-        market_day = last_completed_session_day(now) if now is not None else day
-        trade_summaries, market_summary, trend = self._council_full_context(row, market_day)
+        trade_summaries, market_summary, trend = self._council_full_context(row, day)
         prompt = build_prompt(
             row.strategy, row.key, row.current_value, row.proposed_value,
             trading_days_spanned=row.trading_days_spanned, independent_n=row.independent_n,
@@ -1889,15 +1880,12 @@ class Shadow:
                     total_in += ci or 0
                     total_out += co or 0
                     total_calls += cc
+                    answered_total += len(answers)
                     out: dict[str, str] = {}
                     for model_id, content in answers:
                         reply = clean_reply(model_id, content)
                         if reply is not None:
                             out[model_id] = reply.text
-                    # Only a reply with words is an answer (LEARN-7): a model that sent "{}" or
-                    # '{"": {"": ""}}' says nothing, and counting it here let a night in which
-                    # nobody said anything read as a night that was answered.
-                    answered_total += len(out)
                     return out
 
                 final_replies_by_model, rounds_run = run_discussion_rounds(ask_round)

@@ -265,11 +265,8 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
          "price": 0.8, "venue": "simulator", "closed_at": "2026-09-22T09:32:41-04:00",
          "class": "explained", "today": False, "reason": "cross_venue",
          "held_at": ["webull"], "note": "n"}]}
-    # `market_open` is True here: this is the IN-SESSION fixture. The saved pre-UI-7 payload says
-    # False (it was captured after a close), and since UI-N5 (20 Nov 2026) the page reads that as
-    # "market closed" and drops the "Binding now" line.
     r["/api/blockers"] = {**r["/api/blockers"], "binding_factor": "news",
-                          "verdict": "News is the binding factor.", "market_open": True}
+                          "verdict": "News is the binding factor."}
     # UI-3: the Graphs tab's TSLA series. Not served in this fixture, which is
     # exactly what a bot process older than the endpoint answers (the page draws
     # "not served", never a line).
@@ -333,15 +330,6 @@ def _at_counts(rows: int = 0, *, wins: int = 0, losses: int = 0, net=None, contr
             "win_rate": None, "floor": 30, "excluded_degraded": 0, "rows_collapsed": 0}
 
 
-def _at_paper_counts(rows: int = 0, *, wins: int = 0, losses: int = 0, net=None, contracts: int = 0,
-                     independent: int = 0, open_: int = 0) -> dict:
-    """The paper block's counts: the real totals of every lot (``lots*``) beside the independent windows
-    (RD20-1, 20 Nov 2026: ``independent_n`` counts non-overlapping hold windows)."""
-    return {**_at_counts(rows, wins=wins, losses=losses, net=net, contracts=contracts,
-                         independent=independent, open_=open_),
-            "lots": rows, "lots_wins": wins, "lots_losses": losses, "lots_net": net}
-
-
 def _at_row(kind: str, strategy: str, *, result: str, pnl, gate=None, at=None) -> dict:
     return {"kind": kind, "strategy": strategy, "signal": strategy,
             "source_table": "shadow_prediction", "source_id": 1,
@@ -361,12 +349,12 @@ def all_trades_payload() -> dict:
 
     strategies = [
         {"name": "opening_drive", "kinds": blocks(
-            paper=(_at_paper_counts(), []), shadow=(_at_counts(), []),
+            paper=(_at_counts(), []), shadow=(_at_counts(), []),
             what_if=(_at_counts(100, wins=0, losses=4, net=-90.0, contracts=17, independent=4),
                      [_at_row("what_if", "opening_drive", result="loss", pnl=-23.0,
                               gate="CONFIDENCE_BELOW_THRESHOLD")]))},
         {"name": "long_term", "kinds": blocks(
-            paper=(_at_paper_counts(1, wins=1, net=12.0, contracts=1, independent=1),
+            paper=(_at_counts(1, wins=1, net=12.0, contracts=1, independent=1),
                    [dict(_at_row("paper", "long_term", result="win", pnl=12.0), repeats=1)]),
             what_if=(_at_counts(), []))},
     ]

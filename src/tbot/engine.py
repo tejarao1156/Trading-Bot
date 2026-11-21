@@ -1686,9 +1686,6 @@ class Engine:
     """
     _last_read_trace: _ReadTrace | None = field(default=None, repr=False)
     """What the last :meth:`_held_read_picks` did, for the pass's report; ``None`` before one ran."""
-    _manual_verdict_noted: dict[str, dt.datetime | None] = field(default_factory=dict, repr=False)
-    """Contract -> the ``opened_at`` of the lot whose rule verdict was already logged beside its manual
-    Sell (L-C6): one line per lot, however many attempts the sale takes."""
     _manual_sent: dict[str, tuple[float | None, dt.datetime]] = field(default_factory=dict,
                                                                       repr=False)
     """For a requested lot: the limit and the wall instant of the last offer handed to the broker."""
@@ -4961,10 +4958,6 @@ class Engine:
                         ExitReason.OPERATOR_MANUAL,
                         "operator requested a manual close via tbot.ops.manual_close",
                         urgency="immediate")
-                    # L-C6: what the strategy's own rules would have said, as ONE log line (record only).
-                    self._note_rules_verdict_beside_manual_sale(
-                        pos, now=now, mark=mark, sellable=sellable, quote=quote,
-                        quote_age_s=quote_age_s)
                     if lane:
                         # N16: the age is measured at the instant the decision is made (HELD-WATCH-ACT).
                         # The check at the head of the loop came BEFORE this lot's position-price
@@ -5795,40 +5788,6 @@ class Engine:
             log.exception("the exit-only pass failed; the next cycle sells the request as before")
             return [self._lane_failed(occ, f"the pass raised {type(exc).__name__}: {exc}")
                     for occ in wanted]
-
-    def _note_rules_verdict_beside_manual_sale(self, pos, *, now: dt.datetime, mark: float | None,
-                                               sellable: float | None, quote,
-                                               quote_age_s: float | None) -> None:
-        """L-C6 (20 Nov 2026, record only): write ONE line saying what the strategy's own exit rules
-        would have decided for a ``long_term`` lot the operator is selling by hand, so a later reader
-        can tell a Sell that cut a winner short from one that beat the stop (the 20 Nov review had
-        3 Sells and no way to say what the rule would have done).
-
-        The line is the verdict of :func:`tbot.paper_trading.risk.long_term_exits.decide`, called with
-        the inputs the non-manual branch gives it, on the data this sale is priced from (a read the
-        pass took, or the cycle's quote). It decides nothing: the manual rung's decision was built before
-        this runs and is never replaced, a fault here is a DEBUG line and the sale goes on, and a lot of
-        another strategy gets no line (``should_exit`` takes inputs this branch does not compute). One
-        line per lot (:attr:`_manual_verdict_noted`), not per attempt. It is NOT the ``manual close lane:``
-        timing line, whose pinned format is untouched. Never raises."""
-        try:
-            if not self._is_long_term_lot(pos):
-                return
-            if self._manual_verdict_noted.get(pos.occ_symbol, "unset") == pos.opened_at:
-                return
-            self._manual_verdict_noted[pos.occ_symbol] = pos.opened_at
-            would = long_term_exits.decide(
-                now=now, entry_price=pos.avg_cost, mark=mark, sellable=sellable,
-                opened_at=pos.opened_at,
-                expiry=quote.expiry if quote else _expiry_from_occ(pos.occ_symbol),
-                config=self.config, next_event_date=self._next_tesla_event_date(now),
-                printed_bid=(None if quote is None else getattr(quote, "bid", None)),
-                quote_age_s=quote_age_s, close_before_end_min=self.flatten_window_min(now))
-            log.info("manual close rule verdict: %s: the strategy's own rules would say %s (%s). The "
-                     "operator's Sell is what runs; this line is a record and nothing was decided "
-                     "from it.", pos.occ_symbol, would.reason, " ".join(str(would.detail).split())[:160])
-        except Exception:
-            log.debug("the rule verdict beside a manual Sell could not be computed", exc_info=True)
 
     def _lane_run(self, now: dt.datetime, lots: list[str]) -> dict[str, ExitResult]:
         """The pass's own stopwatch around :meth:`_lane_body`; restored in ``finally``."""
