@@ -3303,6 +3303,83 @@ fails if a cited `src/` file is missing.
 - **Terms of service are respected.** Sources that prohibit automated access are
   disabled by default with the reason stated in code.
 
+- **Polite polling, and StockTwits off (DATA-6, F-SW1, 20-21 Nov 2026).** News and sentiment feeds
+  only. Group G5 DATA.
+
+  **The operator's words (Eastern time, copied from the session transcript on 21 Nov 2026).**
+  20 Nov 2026, 14:25:45 ET: "and all the gaps ou found in last 3 days add all and check later if any
+  fixed". 21:10:40 ET: "just do it, dont have to wait do reaseach and find all gaps". 22:06:19 ET:
+  "start implementation". 23:56:30 ET: "complete evetything dont ask for muy permission once agents are
+  free continue with remianing work". **Readings, said plainly.** (1) The first two messages are read
+  as the order to find every gap and add it to the plan. The gap hunt of that evening
+  (`docs/research/gap-hunt-2026-11-20/`) found the rows below, and he named none of them. (2) "start
+  implementation" is read as the go for the phase B rows of `docs/PLAN-2026-11-20-EVENING-BUILD.md`
+  only: the rows that need no word of his. The bot's reply of 22:07:49 ET said so. (3) His 23:56:30 ET
+  words are read as: go on with the rest of phase B and the second wave without asking; a change of a
+  paper setting still needs his word, one setting at a time (the bot's reply of 23:56:50 ET said so).
+  No gate was skipped: tests first, an adversarial review, a fix round, an independent verifier, then
+  the join.
+
+  **What was wrong.** The bot's log of 20 Nov counted 661 requests to `fool.com` that were answered
+  301 and then asked again at the new address (the redirect was never adopted), 663 full 200 answers
+  from a trade-press feed that the ledger shows gave 36 items in 30 days (a `sparse` spec with an
+  expected gap of 603,600 s, asked every minute), and 47 requests to a host that answered 403.
+  StockTwits was asked 472 times on 20 Nov at the 60 s floor and 738 rows were stored; its terms bar
+  automated extraction without written approval and none is on record (LF-2). Section 8 says terms of
+  service are respected, and "Working practice" says to honour a delay by not asking.
+
+  **What changes (`src/tbot/data/fetch.py`, `src/tbot/data/sources.py`).** (1) A permanent redirect
+  (301 or 308, same host, a target that answers 200) is adopted for the rest of the run
+  (`Fetcher._adopted`). A 302 or 307, a target that answers anything but 200 (the `pr_newswire` case: a
+  301 to a 404) and a target on another host are never adopted. A 4xx from an adopted target drops the
+  adoption; a 5xx or a timeout does not. (2) A URL that answers 403 is held: 900 s, doubling for each 403
+  in a row, to a cap of 86,400 s (`FORBIDDEN_HOLD_BASE_S`, `FORBIDDEN_HOLD_CAP_S`), per URL and in
+  memory only (the 06:00 restart asks afresh). A tier-one feed (`news.TIER1`) gets a first hold of 120 s
+  (`TIER_ONE_FORBIDDEN_HOLD_S`), so one transient 403 costs it two minutes of silence and not fifteen.
+  A held call is not asked: it returns a failed result with status 0, records no failure and does not
+  sleep. It is NOT a not-due skip, because a not-due result keeps a shared host's turn in `fetch_news`
+  and one forbidden member would starve its neighbours. (3) `inside_evs` has `min_interval_s` 6,036 s
+  (`expected_gap_s / 100`, the gap hunt's rule), so a fresh article from it can be seen up to about 100
+  minutes late. Measured on the live ledger for the last 30 days: 38 news clusters had an `inside_evs`
+  member, in 13 of them two or more origins agreed, in 1 `inside_evs` was what made it two (peak
+  confidence 0.114), and none reached a decision or an order. (4) `stocktwits` is `enabled=False`, its
+  note starts `DISABLED` with the reason, and its row did not move in the list.
+
+  **Not claimed.** That any feed's content changes. That the `fool.com` redirect target's terms or
+  robots were read: no network call was allowed, and its address carries the host's own
+  `apikey=foolwatch-feed` (the adopted address is logged at INFO with its query string; review finding
+  D7, one line, not done). That a feed that answers 403 reads DEAD sooner: a non-tier-one feed reads
+  DEGRADED for up to 45 minutes before DEAD, because failures are recorded only when it is asked. That
+  tier one pays nothing for the hold: a tier-one feed that keeps answering 403 reads DEAD at minute 6
+  where it read DEAD at minute 2 before, and a block that ends at minute 14 is noticed at minute 21
+  against minute 17 (the verifier ran every tier-one source for 6 hours: it is asked 8 times where it
+  was asked 26, and never more often than before). That the 100-minute floor costs nothing if a
+  news-driven strategy trades: two non-tier-one origins can carry a story to the bar, and corroboration
+  is the news path to a trade. The count above is what happened, not a claim that the path could not
+  trade; re-measure before any news-driven strategy trades. That `not_a_tesla_app` (769 s by the same
+  rule) and `cleantechnica` (2,241 s) need a change: not asked. With StockTwits off, the pre-market call
+  record's `social_up`, `social_down` and `social_unclear` read 0 where "source off" is the truth
+  (record only: social clusters never vote).
+
+  **Not locked to paper in code, said plainly.** The fetcher and the source list have no profile logic
+  and no switch of their own; they run as written on every profile. Nothing here reaches an order.
+
+  **Rollback.** `inside_evs`: remove its `min_interval_s` argument (the spec default is 30 s).
+  StockTwits: `enabled=True`, only after written approval, and with the parser fix F-D2. The 403 hold and
+  the adoption are code: revert, newest first, `92de1f61 b5c0eacc 0072e0a4` (then `fetch.py` equals the
+  base and `sources.py` keeps only the StockTwits difference); StockTwits alone is `fe583d9f`, clean. No
+  settings row. **Deployment:** restart the bot. The independent verifier's verdict (21 Nov, 00:21 ET)
+  was VERIFIED WITH NOTES.
+
+  Files: `src/tbot/data/fetch.py`, `src/tbot/data/sources.py`. Tests:
+  `tests/test_a_permanent_redirect_was_followed_on_every_poll.py`,
+  `tests/test_stocktwits_shipped_enabled_with_no_reason.py`,
+  `tests/test_a_transient_403_blinded_a_tier_one_feed_for_fifteen_minutes.py`. Tests named after the
+  mistake: `test_a_permanent_redirect_was_followed_on_every_poll`,
+  `test_a_forbidden_feed_kept_its_shared_hosts_turn_for_ever`,
+  `test_a_seven_day_feed_was_polled_every_minute`, `test_stocktwits_shipped_enabled_with_no_reason`,
+  `test_a_transient_403_blinded_a_tier_one_feed_for_fifteen_minutes`.
+
 ---
 
 ## Working practice

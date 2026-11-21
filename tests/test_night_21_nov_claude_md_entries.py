@@ -569,3 +569,44 @@ def test_every_group_the_night_entries_describe_is_on_this_tree():
     """RED on any tree where a group is not joined. The entries describe the joined build; a group
     left out of the join must be said in its entry and this file edited."""
     assert JOINED == {"G1": True, "G2": True, "G3": True, "G4": True, "G5": True}, JOINED
+
+
+POLITE_LEAD = "- **Polite polling, and StockTwits off (DATA-6, F-SW1, 20-21 Nov 2026).**"
+NIGHT["polite"] = _entry(POLITE_LEAD, section_end="## Working practice")
+NIGHT_STANDARD.add("polite")
+ROLLBACK_COMMITS["polite"] = ("92de1f61", "b5c0eacc", "0072e0a4", "fe583d9f")
+
+
+@needs("G5")
+def test_the_polite_polling_entry_named_a_constant_the_fetcher_does_not_have():
+    entry = NIGHT["polite"]
+    fetch = _source("src/tbot/data/fetch.py")
+    for line in ("FORBIDDEN_HOLD_BASE_S = 900.0", "FORBIDDEN_HOLD_CAP_S = 86_400.0",
+                 "TIER_ONE_FORBIDDEN_HOLD_S = 120.0"):
+        assert re.search(rf"^{re.escape(line)}", fetch, re.M), line
+    sources = _source("src/tbot/data/sources.py")
+    assert "min_interval_s=6_036.0" in sources and "expected_gap_s=603600" in sources
+    assert 603600 / 100 == 6036
+    for words in ("`FORBIDDEN_HOLD_BASE_S`, `FORBIDDEN_HOLD_CAP_S`", "`TIER_ONE_FORBIDDEN_HOLD_S`",
+                  "A held call is not asked", "It is NOT a not-due skip",
+                  "38 news clusters had an `inside_evs` member",
+                  "in 1 `inside_evs` was what made it two (peak confidence 0.114), and none reached a "
+                  "decision or an order",
+                  "a non-tier-one feed reads DEGRADED for up to 45 minutes before DEAD",
+                  "reads DEAD at minute 6 where it read DEAD at minute 2 before",
+                  "it is asked 8 times where it was asked 26",
+                  "**Not locked to paper in code, said plainly.**",
+                  "(the adopted address is logged at INFO with its query string; review finding D7, one "
+                  "line, not done)"):
+        assert words in entry, words
+    assert "661 requests to `fool.com`" in entry and "663 full 200 answers" in entry
+    assert "StockTwits was asked 472 times on 20 Nov" in entry
+
+
+@needs("G5")
+def test_stocktwits_was_called_off_when_the_source_list_still_asks_it():
+    from tbot.data.sources import NEWS_SOURCES
+
+    spec = next(s for s in NEWS_SOURCES if s.name == "stocktwits")
+    assert spec.enabled is False
+    assert spec.note.startswith("DISABLED")
