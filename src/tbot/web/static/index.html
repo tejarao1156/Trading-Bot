@@ -8020,12 +8020,30 @@ function renderHomePositions(pos,acct,st,mk,pt){
     const pc=u!=null&&cost>0?` <span class="muted" style="font-size:9.5px">${u>=0?"+":"−"}${Math.abs(u/cost*100).toFixed(0)}%</span>`:"";
     return `<tr class="bs-HELD"><td title="${esc(p.symbol)}">${esc(occLabel(p.symbol))}</td><td>${esc(p.quantity)}</td>`
       +`<td>${money(p.bought_at)}</td>`
-      +`<td>${p.mark==null?'<span style="color:var(--warn)">no price</span>':money(p.mark)}</td>`
+      +`<td>${p.mark==null?'<span style="color:var(--warn)">no price</span>':money(p.mark)+homeMarkAge(p)}</td>`
       +`<td class="${u>0?"pos":u<0?"neg":""}">${u==null?"—":signed(u)}${pc}</td>`
       +`<td class="muted">${p.hours_held==null?"—":p.hours_held.toFixed(1)+" h"}</td></tr>`;
   }).join("");
   tag.textContent=`${pos.length} open · unrealised ${known?signed(sum):"unknown (a price is missing)"}`;
-  note.textContent="Marked at the last chain price, not realised: it is not in any total above.";
+  // UIS-4: where each mark came from, from the rows' own `mark_source`, never a constant. The note
+  // said "the last chain price" for every lot, including a lot marked at the venue's own quote.
+  const srcs=new Set(pos.filter(p=>p.mark!=null).map(p=>p.mark_source||"unknown"));
+  const from=[...srcs].map(x=>x==="cycle"?"the last chain price":x==="watch"?"a venue quote read by the watch":"a source not recorded");
+  note.textContent=`Marked at ${from.length?from.join(" and "):"no price"} (the age of each mark is beside it), `
+    +`not realised: it is not in any total above.`;
+}
+// UIS-4 (20 Nov 2026): Home drew a lot's mark with no age, so a four-minute-old chain price read as
+// current. The row's own `mark_age_s`/`mark_stale`/`mark_source` (the same fields the Open positions
+// table reads) are drawn beside it: an age with its words, amber when stale, "age unknown" for a
+// null age, and "age not served" when the field is absent from the row altogether (an older API).
+function homeMarkAge(p){
+  if(!("mark_age_s" in p))
+    return ' <span class="muted" style="font-size:9.5px;color:var(--warn)">age not served</span>';
+  if(p.mark_age_s==null)
+    return ' <span class="muted" style="font-size:9.5px;color:var(--warn)">age unknown</span>';
+  const stale=p.mark_stale===true;
+  return ` <span class="muted" style="font-size:9.5px${stale?";color:var(--warn)":""}">`
+    +`${p.mark_source==="watch"?"live ":""}${durText(p.mark_age_s)} old${stale?" · stale":""}</span>`;
 }
 function renderGraphs(D){
   const put=(id,html)=>{ const el=$(id); if(el) el.innerHTML=html; };

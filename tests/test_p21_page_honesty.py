@@ -260,3 +260,40 @@ def test_the_equity_was_drawn_without_the_age_the_api_served(tmp_path):
     assert "old" not in flat and "unknown" not in flat, "a flat book has no mark to date"
     unserved = _equity_cell(tmp_path, _account(open_positions=2))
     assert "mark age not served" in unserved, "an API without the field read as a fresh book"
+
+
+# ------------------------------------------------------------------ UIS-4
+def _home_row(**kw):
+    row = {"symbol": "TSLA261218P00300000", "quantity": 1, "cost_basis": 500.0, "bought_at": 5.0,
+           "mark": 8.13, "unrealised": -12.5, "hours_held": 1.0, "mark_age_s": 252.0,
+           "mark_stale": True, "mark_source": "cycle", "marked_at": "2026-11-20T15:56:00-05:00"}
+    row.update(kw)
+    return row
+
+
+def _draw_home(tmp_path, rows):
+    return _run(tmp_path, f"""
+renderHomePositions({js(rows)}, {{available:true}}, null, null, null);
+__out={{rows: __els['homepos'].innerHTML, note: __els['homepos-note'].textContent}};
+""")
+
+
+def test_home_positions_drew_a_four_minute_old_mark_as_current(tmp_path):
+    old = _draw_home(tmp_path, [_home_row()])
+    assert "4 min old" in old["rows"], "the mark's age was not drawn on Home"
+    assert 'color:var(--warn)' in old["rows"].split("4 min old")[0].rsplit("<span", 1)[1], \
+        "a stale mark was not drawn as stale"
+    assert "last chain price" in old["note"] and "age" in old["note"]
+    live = _draw_home(tmp_path, [_home_row(mark_age_s=3.0, mark_stale=False, mark_source="watch")])
+    assert "3 s old" in live["rows"] and "live" in live["rows"]
+    assert "last chain price" not in live["note"], \
+        "a venue quote was described as the last chain price"
+    assert "venue quote" in live["note"]
+    unknown = _draw_home(tmp_path, [_home_row(mark_age_s=None, mark_stale=True)])
+    assert "age unknown" in unknown["rows"]
+    unserved = _draw_home(tmp_path, [{k: v for k, v in _home_row().items()
+                                      if not k.startswith("mark_") and k != "marked_at"}])
+    assert "age not served" in unserved["rows"], "an API without the age drew an unaged mark"
+    mixed = _draw_home(tmp_path, [_home_row(), _home_row(mark_source="watch", mark_age_s=2.0,
+                                                          mark_stale=False)])
+    assert "chain price" in mixed["note"] and "venue quote" in mixed["note"]
