@@ -1737,6 +1737,23 @@ def _lab_due(result: object, snapshot: object, previous_snapshot: object,
     return may_close is True
 
 
+def _mirror_unkeyed_clause(mirror: Mapping[str, Any]) -> str:
+    """" (plus N rows of tables with no unique index that are never copied: names)", or "" when none (P-13, D5).
+
+    ``behind_rows`` counts only rows the mirror CAN copy; a table with no unique index in Postgres (``gex_levels``:
+    15,076 rows) can never be copied and is named in ``behind_unkeyed`` with its rows in ``behind_unkeyed_rows``
+    (``PostgresMirror.status``). The features row said "LIVE ... 0 rows behind" beside it. A status without the keys
+    (an older mirror) claims nothing."""
+    try:
+        rows_ = int(mirror.get("behind_unkeyed_rows") or 0)
+        names = ", ".join(sorted(str(t) for t in (mirror.get("behind_unkeyed") or {})))
+    except (TypeError, ValueError):
+        return ""
+    if rows_ <= 0:
+        return ""
+    return (f" (plus {rows_} rows of tables with no unique index that are never copied: {names})")
+
+
 def _derived_feature_rows(
         state: DashboardState) -> dict[str, tuple[str, str | None, str]]:
     """Registry rows read off this process, keyed by feature name.
@@ -1817,13 +1834,13 @@ def _derived_feature_rows(
             rows["Postgres storage"] = (
                 DOWN, today,
                 f"enabled and NOT CONNECTED: {mirror.get('last_error') or 'no error recorded'}; "
-                f"{mirror.get('behind_rows', 0)} rows behind; the local ledger is "
-                f"unaffected and the mirror catches up from disk when it returns")
+                f"{mirror.get('behind_rows', 0)} rows behind{_mirror_unkeyed_clause(mirror)}; "
+                f"the local ledger is unaffected and the mirror catches up from disk when it returns")
         else:
             rows["Postgres storage"] = (
                 "LIVE", today,
                 f"{counted} mirrored behind a local queue, "
-                f"{mirror.get('behind_rows', 0)} rows behind, "
+                f"{mirror.get('behind_rows', 0)} rows behind{_mirror_unkeyed_clause(mirror)}, "
                 f"{mirror.get('dropped', 0)} dropped; SQLite remains the "
                 f"system of record")
 
