@@ -1972,6 +1972,9 @@ class Application:
     the next cycle's ``closed_now`` diff (the lane closed it), so without this a sold lot's request would
     stay ``pending`` and sell a later re-buy of the same contract. In memory only: a restart forgets it
     (the row stays ``pending`` on disk; slice 2a's cleanup resolves it)."""
+    _stale_warned_mono: float | None = field(default=None, repr=False)
+    """Monotonic instant of the last traceback from a failed stale-request expiry (slice 2a, M6), so the
+    lane's once-a-second poll writes one a minute and not 60."""
     _lane_warned_mono: float | None = field(default=None, repr=False)
     """Monotonic instant of the last warning from the poll, so a failing poll (once a second) is
     said once a minute, not 60 times (the 56,669-warnings pattern)."""
@@ -4525,19 +4528,40 @@ class Application:
                         done = mark_manual_close_expired(self.conn, request_id=request.id,
                                                          expired_at=at)
                 except Exception:
-                    log.exception("manual close: the stale request for %s could not be expired; "
-                                  "it stays pending", occ)
+                    self._stale_expiry_failed(occ)
                     continue
                 if done:
                     del out[occ]
-                    log.warning("manual close: the request for %s (requested %s) expired: %s. "
-                                "Nothing was sold for it and no price is recorded.",
+                    log.warning("manual close: the request for %s (requested %s) expired: %s. No "
+                                "resolution was recorded for it, so no price or fill is attached to the "
+                                "request; if its lot was sold, that sale is in the ledger's fills.",
                                 occ, request.requested_at, why)
         except Exception:
             log.exception("manual close: the stale-request check failed; the pickup goes on as "
                           "before")
             return dict(pending)
         return out
+
+    def _stale_expiry_failed(self, occ: str) -> None:
+        """One failed expiry, logged with its traceback at most once per :data:`LANE_WARN_EVERY_S` (the
+        lane polls once a second while a request for a held lot is a candidate and every poll runs the
+        cleanup: a write that kept failing wrote an ERROR and a traceback each time, the 56,669-warnings
+        pattern). The other failures in that minute go to DEBUG. Called from an ``except``. Never raises."""
+        try:
+            try:
+                mono = self._gap_clock()[1]
+            except Exception:
+                mono = None
+            last = getattr(self, "_stale_warned_mono", None)
+            if mono is not None and last is not None and 0.0 <= mono - last < LANE_WARN_EVERY_S:
+                log.debug("manual close: the stale request for %s could not be expired (repeated)", occ,
+                          exc_info=True)
+                return
+            self._stale_warned_mono = mono
+            log.exception("manual close: the stale request for %s could not be expired; it stays "
+                          "pending", occ)
+        except Exception:
+            pass
 
     def _resolve_manual_close_requests(self, at: dt.datetime, closed_now: set[str]) -> None:
         """Mark a pending request ``applied`` once its contract has actually left the book.

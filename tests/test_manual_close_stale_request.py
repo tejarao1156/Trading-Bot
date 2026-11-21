@@ -288,7 +288,11 @@ def test_the_cleanup_says_what_it_did(rig, lines):
     r.app._apply_manual_close_requests(LATER)
     said = [m for m in lines if "expired" in m and OCC in m]
     assert len(said) == 1, lines
-    assert "nothing was sold" in said[0].lower(), said[0]
+    # M6 of the G2 review: the line said "Nothing was sold for it", which is false when the lane sold the
+    # lot and only the resolution was lost (a restart, a failed write): the row says expired and the lot was
+    # sold. It now says what is known: no resolution was recorded, and where a sale would be.
+    assert "nothing was sold" not in said[0].lower(), said[0]
+    assert "no resolution was recorded" in said[0] and "ledger's fills" in said[0], said[0]
 
 
 def test_an_application_built_without_the_carry_field_still_picked_the_request_up(rig, caplog):
@@ -366,3 +370,50 @@ def test_a_lot_with_a_naive_open_time_was_judged_as_utc(rig):
     r.app._apply_manual_close_requests(LATER)
     assert _status(r) == ["pending"]
     assert r.engine.manual_close_requested == frozenset({OCC})
+
+
+def test_the_cli_list_said_nothing_was_sold_for_an_expired_request(rig):
+    """The same sentence in ``python -m tbot.ops.manual_close --list``: an ``expired`` row can hide a sale
+    whose resolution was lost, so the list must not claim there was none."""
+    from tbot.ops.manual_close import _list
+
+    r = rig()
+    rid = _click(r, WALL0)
+    mark_expired(r.conn, request_id=rid, expired_at=LATER)
+    out: list[str] = []
+    _list(r.conn, out.append)
+    text = " ".join(out)
+    assert "expired" in text and OCC in text
+    assert "nothing was sold" not in text.lower(), text
+    assert "no resolution was recorded" in text and "ledger's fills" in text, text
+
+
+def test_a_failing_expiry_logged_a_traceback_every_poll(rig, monkeypatch, caplog):
+    """The lane polls once a second while a request for a held lot is a candidate, and every poll runs the
+    pickup and its cleanup. A write that keeps failing logged an ERROR with a traceback each time (the
+    56,669-warnings pattern). One traceback per ``LANE_WARN_EVERY_S`` (60 s), the rest at DEBUG; a new
+    traceback after the minute."""
+    r = rig(held=())
+    click_at = WALL0
+    _click(r, click_at)
+    _buy(r, WALL0 + dt.timedelta(hours=1))            # a request for an older lot: rule 2 applies
+
+    def boom(*a, **k):
+        raise RuntimeError("the ledger write failed")
+
+    monkeypatch.setattr(app_module, "mark_manual_close_expired", boom)
+    at = WALL0 + dt.timedelta(hours=1, minutes=1)
+
+    def tracebacks() -> int:
+        return len([x for x in caplog.records if x.levelno >= logging.ERROR and x.exc_info
+                    and "could not be expired" in x.getMessage()])
+
+    with caplog.at_level(logging.DEBUG, logger="tbot"):
+        for _ in range(6):
+            r.app._apply_manual_close_requests(at, quiet=True)
+            r.clock.t += 1.0
+        assert tracebacks() == 1, tracebacks()
+        r.clock.t += 61.0
+        r.app._apply_manual_close_requests(at, quiet=True)
+        assert tracebacks() == 2, tracebacks()
+    assert _status(r) == ["pending"], "a failed expiry changed the row"

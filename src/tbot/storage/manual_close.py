@@ -201,7 +201,7 @@ def mark_applied(conn: sqlite3.Connection, *, request_id: int, applied_at: dt.da
 
 
 def mark_expired(conn: sqlite3.Connection, *, request_id: int, expired_at: dt.datetime) -> bool:
-    """Resolve one ``pending`` row as ``expired``: no sale was made for it and none will be.
+    """Resolve one ``pending`` row as ``expired``: no resolution was recorded for it and none will be.
 
     Returns whether a row was actually changed. ``expired_at`` is stored in ``applied_at`` (the column
     that says when the row was resolved); ``applied_price`` and ``fill_id`` stay ``NULL`` (unknown is
