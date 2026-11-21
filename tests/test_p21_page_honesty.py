@@ -130,3 +130,43 @@ def test_the_protection_table_read_nine_characters_of_the_contract(tmp_path):
            "stop_price": 4.0, "limit_price": 3.9, "quantity": 1}
     out = _run(tmp_path, f"__out=protectionCells({js(row)});")
     assert "$300 put 01/15" in out and f'title="{JAN_PUT}"' in out
+
+
+# ------------------------------------------------------- UI-N4 and UI-N20
+def _trip(day, net, *, counted=True, artifact=None, symbol="TSLA261218P00300000"):
+    return {"occ_symbol": symbol, "closed_at": f"2026-{day}T15:40:00-05:00", "net": net,
+            "artifact": artifact, "counted": counted,
+            "why_sold": {"reason": "stop", "detail": ""}}
+
+
+def test_the_losing_trade_list_hid_the_recent_losses(tmp_path):
+    """/api/trades answers NEWEST first; the list reversed it, so a 220 px box opened on
+    September and the 18 and 19 Nov losses sat 50 rows down."""
+    served = {"available": True,
+              "trades": [_trip("11-19", -190.13), _trip("11-18", -250.13),
+                         _trip("09-14", -5.0)]}
+    out = _run(tmp_path, f"""
+renderPaperStats({js(served)}, null, null);
+__out=__els['paper-losers'].innerHTML;
+""")
+    assert out.index("11-19") < out.index("11-18") < out.index("09-14"), \
+        "the losing-trade list is not newest first"
+
+
+def test_the_at_a_glance_count_included_the_simulator_trade(tmp_path):
+    """The header counted 96 closed trades and this panel 97: the one simulated round trip
+    (`counted` false, held apart by the mandate) was in its count."""
+    served = {"available": True,
+              "trades": [_trip("11-19", 40.0), _trip("11-18", -250.13),
+                         _trip("11-17", -65.08, counted=False)]}
+    out = _run(tmp_path, f"""
+renderPaperStats({js(served)}, null, null);
+__out={{box: __els['paper-stats'].innerHTML, tag: __els['t-paper-stats'].textContent,
+       losers: __els['paper-losers'].innerHTML}};
+""")
+    assert "<dt>Trades" in out["box"] and "<dd>2</dd>" in out["box"], out["box"]
+    assert "<dd>3</dd>" not in out["box"]
+    assert out["tag"].startswith("2 closed round trips")
+    assert "1 simulated round trip" in out["box"], "the held-apart trade was not named"
+    assert "11-17" not in out["losers"], "a simulated loss was listed as this account's"
+    assert "all strategies" in out["box"], "the totals do not say whose trades they count"

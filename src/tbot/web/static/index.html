@@ -489,7 +489,7 @@
     <h2 class="big">Paper trading, at a glance <span class="tag" id="t-paper-stats"></span></h2>
     <div id="paper-stats"></div>
     <div class="scroll" style="max-height:220px" id="paper-losers-wrap">
-      <table><thead><tr><th>Losing trade</th><th>Closed</th><th>Net</th><th>Why it lost</th></tr></thead>
+      <table><thead><tr><th>Losing trade (newest first)</th><th>Closed</th><th>Net</th><th>Why it lost</th></tr></thead>
         <tbody id="paper-losers"></tbody></table>
     </div>
   </section>
@@ -3012,9 +3012,18 @@ function renderPaperStats(d, pl, sbx){
     if(lb) lb.innerHTML="";
     return;
   }
-  const rows=(d.trades||[]).filter(t=>t&&!t.artifact);   // held-apart artifacts are not this account's trades
+  // UI-N20 (20 Nov 2026): a simulated round trip is `counted:false` (held apart from the totals;
+  // the simulator is its own counterparty). It used to be in this count, so this panel read 97
+  // closed trades beside the header's 96.
+  const served=(d.trades||[]).filter(t=>t&&!t.artifact);   // held-apart artifacts are not this account's trades
+  const simulated=served.filter(t=>t.counted===false);
+  const rows=served.filter(t=>t.counted!==false);
+  const simNote=simulated.length
+    ? `<div class="muted" style="font-size:10px;margin-top:3px">Not counted here: ${simulated.length} simulated `
+      +`round trip${simulated.length===1?"":"s"}, ${signed(simulated.reduce((a,t)=>a+(Number(t.net)||0),0))} `
+      +`(a simulator is its own counterparty, held apart from the totals).</div>` : "";
   if(!rows.length){
-    box.innerHTML=summary+'<div class="empty">no closed trades yet</div>';
+    box.innerHTML=summary+'<div class="empty">no closed trades yet</div>'+simNote;
     if(tag) tag.textContent="none closed yet";
     if(lb) lb.innerHTML="";
     return;
@@ -3025,15 +3034,21 @@ function renderPaperStats(d, pl, sbx){
   const wins=rows.filter(t=>Number(t.net)>0).length;
   const losers=rows.filter(t=>!(Number(t.net)>0));
   tag && (tag.textContent=`${rows.length} closed round trip${rows.length===1?"":"s"} · click-for-why detail is in the trade table below`);
+  // The totals below count every strategy's trades, not only the one row of the table above. The
+  // route serves the newest `limit` trips, so say so when its own count is larger than what was read.
+  const readAll=d.count==null||Number(d.count)<=(d.trades||[]).length;
   box.innerHTML=summary+`<dl class="kv">`
-    +`<dt>Trades</dt><dd>${rows.length}</dd>`
+    +`<dt>Trades (all strategies, ${readAll?"all time":`newest ${(d.trades||[]).length} of ${Number(d.count)} read`})</dt><dd>${rows.length}</dd>`
     +`<dt>Won</dt><dd class="pos">${wins}</dd>`
     +`<dt>Lost or flat</dt><dd class="${losers.length?'neg':''}">${losers.length}</dd>`
     +`<dt>Win rate</dt><dd>${rows.length?pct(wins/rows.length):"—"}</dd>`
-    +`</dl>`;
+    +`</dl>`+simNote;
   if(lb){
+    // `/api/trades` answers newest first. This list reversed it, so the 220 px box opened on the
+    // September losses and the large recent ones sat 50 rows down (UI-N4, 20 Nov 2026).
+    // Sorted here by the parsed closing instant, so the order does not depend on the route's.
     lb.innerHTML=losers.length
-      ? losers.slice().reverse().map(t=>{
+      ? losers.slice().sort((a,b)=>(Date.parse(b.closed_at)||0)-(Date.parse(a.closed_at)||0)).map(t=>{
           const sold=t.why_sold||{};
           return `<tr><td>${esc(occLabel(t.occ_symbol))}</td>`
             +`<td class="muted">${esc(etStamp(t.closed_at))}</td>`
