@@ -35,6 +35,51 @@ fails if a cited `src/` file is missing.
 - **Holidays and early closes come from the exchange calendar.** Never a
   hard-coded list. July 3 2026 is a full closure, not the half day a casual
   reading assumes, and 2026 has exactly two 13:00 closes.
+- **Bar sessions follow the exchange calendar (RULES-8, 20-21 Nov 2026).** A data filter. Group G2 MONEY.
+
+  **The operator's words (Eastern time, copied from the session transcript on 21 Nov 2026).**
+  20 Nov 2026, 14:25:45 ET: "and all the gaps ou found in last 3 days add all and check later if any
+  fixed". 21:10:40 ET: "just do it, dont have to wait do reaseach and find all gaps". 22:06:19 ET:
+  "start implementation". 23:56:30 ET: "complete evetything dont ask for muy permission once agents are
+  free continue with remianing work". **Readings, said plainly.** (1) The first two messages are read
+  as the order to find every gap and add it to the plan. The gap hunt of that evening
+  (`docs/research/gap-hunt-2026-11-20/`) found the rows below, and he named none of them. (2) "start
+  implementation" is read as the go for the phase B rows of `docs/PLAN-2026-11-20-EVENING-BUILD.md`
+  only: the rows that need no word of his. The bot's reply of 22:07:49 ET said so. (3) His 23:56:30 ET
+  words are read as: go on with the rest of phase B and the second wave without asking; a change of a
+  paper setting still needs his word, one setting at a time (the bot's reply of 23:56:50 ET said so).
+  No gate was skipped: tests first, an adversarial review, a fix round, an independent verifier, then
+  the join.
+
+  `Bar.is_regular_session` (`src/tbot/data/bars.py`) asked whether a bar's Eastern clock time was inside
+  09:30 to 16:00, for every date. A 14:00 bar on a 13:00 early close (Fri 27 Nov and Thu 24 Dec 2026) and a
+  10:00 bar on a closed day (Fri 25 Dec, a weekend) read as regular session. It now asks
+  `tbot.market_calendar.session_for` (cached per date). A bar stamp is its OPEN, so the close is
+  exclusive: the 13:00 bar of a 13:00 close is out, the 12:55 five-minute bar and the 12:59 one-minute bar
+  are in. On a full day the answer is identical, proved minute for minute on one day and over 20
+  consecutive full sessions. When the calendar cannot place a date, the old 09:30 to 16:00 window is the
+  stated fallback for a weekday, logged once per date; a Saturday or a Sunday is never in session,
+  calendar or not (review finding M8). Every reader of the property (13 modules: the opening drive,
+  `long_term`'s direction, the engine's trend verdict, the rule features, the nightly replay, the MACD cross
+  record, the Kronos replay, the forecast and regime readers, the page) is unedited. A naive bar stamp is
+  still read as host-local time, as `session_time` did before; section 1 calls a naive time an error, and
+  no producer writes one.
+
+  **Not locked to paper in code, said plainly.** It is a data filter with no switch and no profile check;
+  it applies to every profile. **Not claimed:** any edge, or that a decision changes before 27 Nov (full
+  days are identical); that the Webull reader needed it (it filters by its own session tag, so live was
+  inert). **Rollback:** no settings row; revert `929a1c94` and `dc90db32` (newest first). **Deployment:**
+  restart the bot. The independent verifier's verdicts were NOT VERIFIED (a different item of this group,
+  fixed) and then VERIFIED WITH NOTES; of this item it found two equivalent mutants and no gap.
+
+  Files: `src/tbot/data/bars.py`, `tests/test_bar_regular_session_follows_the_exchange_calendar.py`.
+  Tests named after the mistake: `test_an_early_close_bar_read_as_regular_session`,
+  `test_an_early_close_eve_bar_read_as_regular_session`,
+  `test_a_bar_on_a_closed_day_read_as_regular_session`,
+  `test_a_date_the_calendar_cannot_place_never_raises`,
+  `test_the_calendar_was_asked_once_per_day_not_once_per_bar`,
+  `test_the_fallback_marked_a_weekend_bar_as_regular_session`,
+  `test_a_calendar_failure_was_logged_once_per_date_not_once_per_bar`.
 
 ## 2. Data honesty
 
@@ -2264,6 +2309,180 @@ fails if a cited `src/` file is missing.
   `test_the_sell_reply_did_not_say_whether_the_fast_lane_was_on`,
   `test_a_sale_the_cycle_stamped_before_the_click_read_as_zero_seconds`,
   `test_the_page_said_sending_now_with_the_fast_lane_off`.
+
+  *Amended 21 Nov 2026 (slice 2a built, rule R built and REVERTED, F-L1b built; the G2 entry below).*
+  Four statements of this entry change. The text above stays as the record of 20 Nov; the files and the
+  tests of the new work are in the G2 entry that follows. (1) "**Not built.** Slice 2 (`mark_expired`, the
+  cleanup of stale requests, the reconcile-skip rule R) and the lane thread": **slice 2a is built**
+  (`mark_expired` and the cleanup of stale requests). **Rule R (slice 2b), the reconcile skip, was built
+  and REVERTED on 21 Nov 2026** (built `ca71a3e2`, reverted `14990bf7`). It would have let the pass send a
+  `SELL_TO_CLOSE` limit on a book up to 10 s old. The order is close-only by instruction (the adapter,
+  `src/tbot/broker/webull.py`, derives `position_intent` from the leg's side, so every SELL it can send
+  carries `SELL_TO_CLOSE`, and `SELL_TO_OPEN` appears nowhere in `src/tbot/broker/`, `engine.py` or
+  `app.py`). But what the paper venue does with a `SELL_TO_CLOSE` on a contract the account no longer holds
+  is NOT VERIFIED anywhere in this repository: the repository's own research of 13 Oct 2026 says so in
+  words, and the vendor's saved reference documents only a position-existence check. The adapter and the
+  engine are written on the premise that a second sell is a naked short. A faster Sell is not worth that,
+  so the pass reconciles first, as in slice 1. The code and its tests are on the local branch
+  `ll/p21-money-2b-parked` (head `6b30b8e4`). Bringing it back needs one `SELL_TO_CLOSE` limit on a flat
+  contract measured at the paper venue first, with the bot stopped. The saving (2 to 3 s a pass) was the
+  brief's estimate and was never measured. **Not built:** rule R and the lane thread, which is the only
+  hard bound on the time a pass can take. (2) Known limit (6) (E13), a stale pending request plus a re-buy
+  of the same contract "sells the new lot, now in about 1 s instead of at the next cycle": closed by slice
+  2a. A pending request for a contract the book does not hold, or for a lot opened more than 10 s after the
+  request was written, is expired at the next pickup (an expired row can hide a sale whose resolution was
+  lost). (3) Known limit (10) (the loop verifier's N-1), "Carried to Friday as plan row F-L1b": built. The
+  lane's post-pass steps, the engine's T0 re-read and, only with the fast lane wired, the cycle's pre-tick
+  pickup wait at most 0.2 s for the shared write lock, and a resolution the bound cut is carried to the next
+  cycle's top. Known limit (11) stands. (4) The lane wrapper now runs the pickup and the stale-request
+  cleanup before it reads the candidates: one extra read of the request table per entry of the wrapper; the
+  cost is not measured on the live host. A click, a `Sell` route and a request row are as before; the page
+  and the route are unchanged.
+
+- **Restart seed, a bounded lock for the Sell lane, stale Sell requests, the entry order's quote record,
+  a rule verdict beside a manual Sell and the R6 spread line (G2 MONEY, 20-21 Nov 2026), paper account
+  only.** Group G2 MONEY. It amends "The Sell button sells within seconds" above (the dated amendment at
+  the end of that entry). Bar sessions (RULES-8) are in section 1.
+
+  **The operator's words (Eastern time, copied from the session transcript on 21 Nov 2026).**
+  20 Nov 2026, 14:25:45 ET: "and all the gaps ou found in last 3 days add all and check later if any
+  fixed". 21:10:40 ET: "just do it, dont have to wait do reaseach and find all gaps". 22:06:19 ET:
+  "start implementation". 23:56:30 ET: "complete evetything dont ask for muy permission once agents are
+  free continue with remianing work". **Readings, said plainly.** (1) The first two messages are read
+  as the order to find every gap and add it to the plan. The gap hunt of that evening
+  (`docs/research/gap-hunt-2026-11-20/`) found the rows below, and he named none of them. (2) "start
+  implementation" is read as the go for the phase B rows of `docs/PLAN-2026-11-20-EVENING-BUILD.md`
+  only: the rows that need no word of his. The bot's reply of 22:07:49 ET said so. (3) His 23:56:30 ET
+  words are read as: go on with the rest of phase B and the second wave without asking; a change of a
+  paper setting still needs his word, one setting at a time (the bot's reply of 23:56:50 ET said so).
+  No gate was skipped: tests first, an adversarial review, a fix round, an independent verifier, then
+  the join.
+
+  **What changes.** (1) RULES-2 (`src/tbot/app.py`, `_seed_todays_spend`): after a restart the seed put
+  every buy fill of the day, `long_term` fills included, into R16's day budget and trade count, where
+  `Engine._record_entry` keeps `long_term` out in the live process. The boot of 20 Nov seeded $6,200 over 8
+  entry orders against a $1,500 budget and a 15-trade cap. A restart inside a session on a day `long_term`
+  bought would have made R16 refuse every other proposer for the rest of the day (the three shadow
+  proposers would get `risk_allowed` false with R16, which every learner reads). The seed now reads the
+  ledger's `long_term_fills` view, as `_seed_r7_exempt_friction` does for R7, and leaves those orders out;
+  the boot line says how many orders and how many dollars. A view read that fails leaves nothing out (every
+  fill counted: the old and stricter reading) and warns. **Observed and not changed:**
+  `Engine._charge_discovered_entry` still charges a discovered `long_term` fill against R16, and
+  `Engine._opened_on` counts a CLOSED `long_term` position (the hook answers only for an open lot), so the
+  book half of `trades_today` still counts closed `long_term` lots, live and after a restart alike. The
+  review found 7 and 8 `long_term` entries on 19 and 20 Nov against `max_trades_per_day` 15; no other
+  proposer has acted since 4 Nov, so the cost today is nil, and it becomes real the day the drive or
+  MACD/RSI act again. Carried to the next money build (its first row).
+  (2) F-L1b: the lane's post-pass resolve, trace seed and second pickup, the engine's T0 re-read and (only
+  while the fast lane is wired) the cycle's pre-tick pickup wait at most `LANE_LOCK_WAIT_S` (0.2 s) for the
+  shared write lock. A resolution the bound cuts is kept in `Application._lane_unresolved`, and the next
+  cycle resolves it at its top, before its own pickup, and seeds its post-exit trace. With the switch off the
+  pre-tick pickup is unbounded, as before N16. The carry is in memory only: a restart between the close and
+  the next cycle loses it, the row stays `pending`, and slice 2a's cleanup then expires it (no price).
+  (3) Slice 2a: `storage.manual_close.mark_expired`, and `Application._expire_stale_manual_close_requests`
+  inside every pickup (the cycle's, the T0 re-read and the lane's two). A pending request is expired in two
+  cases. Rule 1: the contract is not held and the request is older than `MANUAL_CLOSE_STALE_AFTER_S`
+  (300 s). Rule 2: the contract is held but the lot was opened more than `MANUAL_CLOSE_REBUY_MARGIN_S`
+  (10 s) after the request was written (`Portfolio.apply_fill` resets `opened_at` on a re-buy). An expired
+  row carries no price and no fill. Left alone: an undated request, a lot with no aware `opened_at`, and a
+  symbol in `_lane_unresolved`. **Rule 2 is the build's own addition to the plan; the review kept it.** Its
+  evidence: `opened_at` moves only on a full close and a re-buy (a late add-on and a partial sale leave it);
+  the Sell route refuses a click unless the lot is in a fresh ledger replay, so a valid click follows the
+  lot's fill; on the live ledger 0 of 197 fills were stamped more than 2 s ahead of the host's clock
+  (median -0.5 s), against the 10 s margin; without the rule a restart (the carry is in memory) leaves the
+  re-buy case open. Since 21 Nov `_run_sell_lane` runs the pickup and this cleanup before it reads the
+  candidates (at base it ran the pickup only after a candidate was found): one extra read of the small
+  request table per entry of the wrapper (a poll that found a candidate, the checkpoint, the after-cycle
+  check); the poll's own once-a-second read is unchanged; the cost is not measured on the live host.
+  (4) Slice 2b, rule R, the reconcile skip, was built, reviewed and REVERTED (the amendment to the Sell
+  entry says why). Nothing of it is on the build. (5) RD20-4: `meta["long_term"]` of an entry order gains
+  `quote_age_s`, `quote_stamp` (`OptionQuote.fetched_at`), `carried` and `book_tier` (`hot` or `warm`,
+  `webull_chain` only, against the builder's own hot band: `CHAIN_HOT_MAX_DTE_PAPER` 21 days on paper, 45 on
+  prod; the plan said 45). Record only: nothing reads them back into a decision, and the order is priced as
+  before. `quote_age_s` is the age the order was gated on: for a book that never stamps its rows it is the
+  declared delay (900 s), so read `quote_stamp` null with `quote_age_s` 900 as "declared, not measured".
+  `book_tier` follows the days-to-expiry half only; the builder's hot tier also needs a delta of 0.06 to
+  0.70, and every `long_term` pick (delta 0.08 to 0.65 by default) is inside it, so a tuned delta window
+  wider than that would mislabel. The reader is the end-of-day review (G3; absent keys read "unknown").
+  (6) L-C6, record only: in the manual branch of `Engine._run_exits` the engine computes
+  `long_term_exits.decide` for a `long_term` lot being sold by hand and writes one INFO line per lot, `manual
+  close rule verdict: <occ>: the strategy's own rules would say <reason> (<detail>). The operator's Sell is
+  what runs; this line is a record and nothing was decided from it.` The manual decision is built first and
+  never replaced; a fault is a DEBUG line and the sale goes on; a lot of another strategy gets no line.
+  (7) L-C7, a reading only: `tbot.risk.cost_gate.long_term_spread_line`, the key `long_term_spread_line` in
+  `cost_gate_reading` and one boot INFO line, `long_term R6 spread line: a round trip may cost at most 3.75%
+  of the premium (15% take-profit / multiple 4); on a $1,000 contract that is $37.50 of friction`. It is
+  R6's arithmetic written out for display (`take_profit_fraction / multiple`), with the fraction taken from
+  `src/tbot/risk/long_term_take_profit.py`, a leaf module that `profile_from_config` also calls, so the
+  line is the one R6 applies: the shipped 15% for a setting outside 0.05 to 0.30, for zero, negatives,
+  None, strings, booleans and NaN, and the sentence says "the setting 0.9 is not used". No rule calls it. The
+  Switches payload serves `cost_gate.long_term_spread_line`; the page has no reader for it yet.
+
+  **What the verifiers found.** The first verdict was NOT VERIFIED, with one blocking regression: the first
+  form of (7) imported `tbot.paper_trading.compute.long_term` into `tbot.risk.cost_gate`, which is in the
+  import closure of `tbot.engine`, and three import-closure guards that say shadow auto-promotion and the
+  model-proposed nudges cannot reach `long_term` went red. The leaf module (`d960fc80`) is the fix. The
+  second verdict, of 21 Nov at 13:30 ET, was VERIFIED WITH NOTES: the guards are green, the fix is
+  behaviour-neutral (a differential over 28 settings, byte for byte), and the order-path counts equal the
+  base (`broker.submit(` 3 and `OrderIntent(` 2 in `engine.py`, 0 and 4 in `app.py`). **A lesson, said
+  plainly:** the regression run of the first fix had 569 tests and none of the guards named
+  `*cannot_reach*`, `*boundary*` or `*import*`; a fix round must run every import-closure guard.
+
+  **Not claimed.** That the cycle never starts late behind a page read: other steps wait on the same lock
+  with no bound (history writes, the mirror, the exit loop's own ledger inserts). That rule 2 is exact: its
+  10 s margin is a judgement, and the residual (five reads in a row miss the 0.2 s lock and the same
+  contract is re-bought in that time) was rated negligible, with a hardening that needs the lot's
+  `opened_at` remembered per symbol, not built. That an `expired` row means nothing was sold: it can hide a
+  sale whose resolution was lost (the lot was sold, the row says `expired`, no price is attached; the sale
+  is in the ledger's fills, and the log line and the CLI say so). `find_closing_fill` returns the most recent
+  sale, which after a re-buy can be another lot's, so a lost resolution is not recovered as `applied`.
+  Rule 1 also expires a request when the BOOK is wrong (a ledger that failed to replay boots flat); the
+  operator re-clicks once the book is right. A carried lot's post-exit trace starts at the next cycle's time,
+  up to about 60 s after the sale (record only). That the restart seed lets R16 bind the other proposers as
+  he wants (his words on the caps are in the CAP-REVERT entry); only that the seed and the live path agree
+  on dollars and on entry orders. That `book_tier` is right for a tuned delta window (above). That 3.75% is
+  the right spread line: it is the product of two dials. Not built from the same review, carried on: a
+  closed `long_term` lot is still counted in `trades_today` (M3 b); a recovery of `applied` with the real
+  fill for a lost resolution; the lane thread. A test gap of the verifier (R2): no fixture pairs a quote with
+  no `fetched_at` and a non-zero book age, so two mutants of the RD20-4 age survive; the case is a Cboe,
+  Nasdaq or Yahoo quote, and `long_term` runs on the Webull chain. One test of `tests/test_the_breaker_survives_sleep_and_dns.py` (the default
+  breaker clock counts the time the machine slept) fails on this host at base and at this build alike (a
+  5.5 s offset between two macOS clocks after a boot): it is the host, not the build.
+
+  **Not locked to paper in code, said plainly.** None of the constants (`LANE_LOCK_WAIT_S`,
+  `MANUAL_CLOSE_STALE_AFTER_S`, `MANUAL_CLOSE_REBUY_MARGIN_S`, `CHAIN_HOT_MAX_DTE_PAPER`) is a setting or a
+  pin. What keeps each off real money is older: `long_term` is pinned off on a prod profile
+  (`LONG_TERM_PINNED`), so the seed's view is empty there; every bounded read of the lane is lane-only and
+  sits behind the three locks of the fast lane (`MANUAL_CLOSE_FAST_LANE_PINNED`, the engine's profile check,
+  the loop's); the expiry acts on request rows, which a prod profile cannot write (`MANUAL_CLOSE_PINNED`),
+  and returns before it reads them when `manual_close_enabled` is false. The seed has no profile check of
+  its own. No order site was added to `engine.py` or `app.py`.
+
+  **Rollback.** No settings row, one commit per item, newest first (not tried in a scratch clone):
+  RULES-2 `88222504`; F-L1b `da618d6a`; slice 2a `f372e92e`, `c11be47c`, `9e3d1815`; RD20-4 `4052e5da`,
+  `22aee480`; L-C6 `b591423a`; L-C7 `d960fc80`, `befb56fd`, `6b30b8e4`. `manual_close_fast_lane` false
+  removes the lane and with it every bound but the carry's, which is inert without a pass. Slice 2b: built
+  `ca71a3e2`, reverted `14990bf7`, parked on the local branch `ll/p21-money-2b-parked`. **Deployment:**
+  restart the bot after the join; nothing to clear.
+
+  Files: `src/tbot/app.py`, `src/tbot/engine.py`, `src/tbot/storage/manual_close.py`,
+  `src/tbot/ops/manual_close.py`, `src/tbot/risk/cost_gate.py`, `src/tbot/risk/long_term_take_profit.py`,
+  `src/tbot/paper_trading/compute/long_term.py`. Tests:
+  `tests/test_a_restart_counted_long_term_fills_against_r16.py`,
+  `tests/test_sell_lane_bounded_write_lock.py`, `tests/test_manual_close_stale_request.py`,
+  `tests/test_an_entry_order_left_no_trace_of_the_quote_it_was_priced_from.py`,
+  `tests/test_a_manual_sell_left_no_trace_of_the_rules_verdict.py`,
+  `tests/test_the_effective_r6_line_was_not_on_the_boot_line.py`, and the changed
+  `tests/test_long_term_decision_features.py` (it pins 13 `meta["long_term"]` keys, where it pinned 9).
+  Tests named after the mistake: `test_a_restart_counted_long_term_fills_against_r16`,
+  `test_the_post_pass_resolve_held_the_next_cycle_behind_a_page_read`,
+  `test_a_request_for_a_lot_already_gone_sold_the_next_one_bought`,
+  `test_a_carried_symbol_held_again_was_resolved_and_traced`,
+  `test_a_failing_expiry_logged_a_traceback_every_poll`,
+  `test_an_unstamped_quote_was_recorded_as_zero_seconds_old`,
+  `test_the_tier_helper_agrees_with_the_band_the_application_builds`,
+  `test_a_manual_sell_left_no_trace_of_the_rules_verdict`,
+  `test_the_effective_r6_line_was_not_on_the_boot_line`.
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders
   through on a budget with room for fewer.

@@ -917,3 +917,90 @@ def test_the_page_entry_said_hunks_h1_and_h2_were_applied_when_they_were_not():
     if "the entry filled nothing" not in app or "ENTRY_NOT_FILLED" not in app:
         pytest.skip("hunks H1/H2 of app.py are not applied on this tree")
     assert "macd_rsi_mode" in app
+
+
+BARS_LEAD = "- **Bar sessions follow the exchange calendar (RULES-8, 20-21 Nov 2026).**"
+NIGHT["bars"] = _entry(BARS_LEAD, section_end="## 2. Data honesty")
+NIGHT_STANDARD.add("bars")
+MONEY_LEAD = "- **Restart seed, a bounded lock for the Sell lane, stale Sell requests"
+NIGHT["money"] = _entry(MONEY_LEAD, section_end="## 5. Learning integrity")
+NIGHT_STANDARD.add("money")
+NIGHT["amend_sell"] = _para("*Amended 21 Nov 2026 (slice 2a built, rule R built and REVERTED, F-L1b built; "
+                            "the G2 entry below).*")
+ROLLBACK_COMMITS["bars"] = ("929a1c94", "dc90db32")
+ROLLBACK_COMMITS["money"] = ("88222504", "da618d6a", "f372e92e", "c11be47c", "9e3d1815", "4052e5da",
+                             "22aee480", "b591423a", "d960fc80", "befb56fd", "6b30b8e4", "ca71a3e2",
+                             "14990bf7")
+ROLLBACK_COMMITS["amend_sell"] = ("ca71a3e2", "14990bf7", "6b30b8e4")
+
+
+def test_the_sell_entry_was_amended_without_keeping_its_old_words():
+    """The 20 Nov words stay as the record, and the amendment follows the entry. The pins of the 20
+    Nov entry test about the Sell entry's limits therefore hold unchanged."""
+    sell = _entry("- **The Sell button sells within seconds", section_end="## 5. Learning integrity")
+    for old in ("**Not built.** Slice 2 (`mark_expired`, the cleanup of stale requests, the reconcile-skip "
+                "rule R) and the lane thread", "Carried to Friday as plan row F-L1b",
+                "sells the new lot, now in about 1 s instead of at the next cycle"):
+        assert old in sell, old
+    amend = NIGHT["amend_sell"]
+    for words in ("**slice 2a is built**",
+                  "**Rule R (slice 2b), the reconcile skip, was built and REVERTED on 21 Nov 2026** "
+                  "(built `ca71a3e2`, reverted `14990bf7`)",
+                  "NOT VERIFIED anywhere in this repository",
+                  "`SELL_TO_OPEN` appears nowhere in `src/tbot/broker/`, `engine.py` or `app.py`",
+                  "`ll/p21-money-2b-parked` (head `6b30b8e4`)",
+                  "needs one `SELL_TO_CLOSE` limit on a flat contract measured at the paper venue first",
+                  "**Not built:** rule R and the lane thread",
+                  "closed by slice 2a", "Known limit (11) stands",
+                  "The text above stays as the record of 20 Nov"):
+        assert words in amend, words
+    assert amend.index("The text above stays") < amend.index("(1)")
+    # No file or test of the group is named inside the Sell entry: the entry test of 20 Nov reads
+    # every file and test name in it, and the new work is described in the entry that follows.
+    assert not re.search(r"`(?:tests)/test_(?:manual_close_stale|sell_lane_bounded|a_restart_counted)", amend)
+
+
+def test_the_night_build_added_an_order_site():
+    """No order site was added by the night build. Counted on the tree, as the verifiers counted."""
+    engine, app = _source("src/tbot/engine.py"), _source("src/tbot/app.py")
+    assert (engine.count("broker.submit("), engine.count("OrderIntent(")) == (3, 2)
+    assert (app.count("broker.submit("), app.count("OrderIntent(")) == (0, 4)
+    assert "LANE_RECONCILE_SKIP_S" not in engine + app
+    assert "_note_reconcile_ok" not in engine and "_reconcile_skip_why" not in engine
+
+
+@needs("G2")
+def test_the_money_entry_named_a_constant_or_a_module_the_code_does_not_have():
+    from tbot.risk import cost_gate, long_term_take_profit
+
+    app = _source("src/tbot/app.py")
+    for line in ("MANUAL_CLOSE_STALE_AFTER_S = 300.0", "MANUAL_CLOSE_REBUY_MARGIN_S = 10.0",
+                 "CHAIN_HOT_MAX_DTE_PAPER = 21", "LANE_LOCK_WAIT_S = 0.2"):
+        assert re.search(rf"^{re.escape(line)}$", app, re.M), line
+    assert long_term_take_profit.TAKE_PROFIT_RANGE == (0.05, 0.30)
+    leaf = _source("src/tbot/risk/long_term_take_profit.py")
+    assert "tbot.paper_trading" not in "\n".join(
+        line for line in leaf.splitlines() if line.lstrip().startswith(("import ", "from ")))
+    assert hasattr(cost_gate, "long_term_spread_line")
+    bars = _source("src/tbot/data/bars.py")
+    assert "session_for" in bars and "def _regular_bounds(" in bars
+    for words in ("`tbot.risk.cost_gate.long_term_spread_line`",
+                  "`src/tbot/risk/long_term_take_profit.py`, a leaf module that `profile_from_config` also "
+                  "calls", "**Observed and not changed:**",
+                  "**Rule 2 is the build's own addition to the plan; the review kept it.**",
+                  "0 of 197 fills were stamped more than 2 s ahead of the host's clock",
+                  "The first verdict was NOT VERIFIED, with one blocking regression",
+                  "VERIFIED WITH NOTES: the guards are green",
+                  "`broker.submit(` 3 and `OrderIntent(` 2 in `engine.py`, 0 and 4 in `app.py`",
+                  "**A lesson, said plainly:**", "an `expired` row means nothing was sold",
+                  "it is the host, not the build",
+                  "Slice 2b: built `ca71a3e2`, reverted `14990bf7`, parked on the local branch "
+                  "`ll/p21-money-2b-parked`",
+                  "**Not locked to paper in code, said plainly.**",
+                  "No order site was added to `engine.py` or `app.py`"):
+        assert words in NIGHT["money"], words
+    for words in ("Every reader of the property (13 modules:",
+                  "A naive bar stamp is still read as host-local time",
+                  "a Saturday or a Sunday is never in session, calendar or not (review finding M8)",
+                  "**Not locked to paper in code, said plainly.**"):
+        assert words in NIGHT["bars"], words
