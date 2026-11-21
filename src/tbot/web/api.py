@@ -8917,6 +8917,80 @@ _SWITCH_WHAT: dict[str, str] = {
     "llm_jev_raise_enabled": (
         "Jev may raise: NOT BUILT. A model may make the bot do less, never more, so "
         "nothing reads this and changing it does nothing."),
+    # UI-N9 (20 Nov 2026): the 20 switches that said "no description has been written", each one
+    # sentence group from the dated entry of CLAUDE.md or the comment in config.py that built it.
+    "paper_loss_halts_enabled": (
+        "Loss halts on paper. Off is the paper default. The daily kill switch, the drawdown "
+        "halt and the two-losing-days halt then do not stop trading. On makes all three halt. A "
+        "prod profile always sets this switch to ON."),
+    "paper_friction_budget_enabled": (
+        "R7 day friction budget on paper. Off is the paper default. R7 then does not refuse a "
+        "long_term buy. Every other strategy keeps R7. A prod profile always sets this switch "
+        "to ON."),
+    "trend_strength_enabled": (
+        "Trend strength, record only. It records ADX(14) from the five-minute chart beside the "
+        "opening drive's reading. It gates no entry and chooses no direction."),
+    "long_term_enabled": (
+        "Long-term strategy, paper money only. It buys one TSLA call or put 14 to 90 days out, "
+        "and has its own exit rules. A prod profile always sets this switch to OFF."),
+    "long_term_same_day_only": (
+        "Same-day sale for long_term. On sells every lot the day it is bought, at the latest in "
+        "the session-end flatten window. Off carries a lot to its target, its stop or its "
+        "45-day limit. A prod profile always sets this switch to ON."),
+    "capability_events_enabled": (
+        "Capability record. It writes each change of the capability level, and the reason, to "
+        "the ledger. The page and --status read it. It only records."),
+    "manual_close_enabled": (
+        "Sell request. It lets an operator queue the close of one open lot. The bot sells the "
+        "lot through its own exit path. A prod profile always sets this switch to OFF."),
+    "manual_close_fast_lane": (
+        "Fast lane for a Sell request. The loop sees the request within seconds, and an "
+        "exit-only pass sells the lot off one fresh read. Off makes the request wait for the "
+        "next cycle. It needs manual_close_enabled and held_read_mode act. A prod profile always "
+        "sets this switch to OFF."),
+    "premarket_recorder_enabled": (
+        "Pre-market recorder. It records a gap reading before the open. It ships OFF because "
+        "its price source is not a live Webull feed. It only records."),
+    "news_widened_direction_enabled": (
+        "Widened news direction. On lets the wider headline wording decide the direction of a "
+        "news story. Off keeps the old rules and records the wider reading beside them. Put "
+        "the line in .env, because a settings row cannot change it."),
+    "news_cluster_enabled": (
+        "News path. On lets clustered news stories propose entries. Off ignores the news path. "
+        "A prod profile always sets this switch to ON."),
+    "llm_shadow_enabled": (
+        "Model layer, shadow. A model reads and grades beside the bot. It never changes what "
+        "the bot buys, sells or sizes. It does nothing until the sidecar has its key. Only the "
+        "host can set it."),
+    "llm_preopen_enabled": (
+        "Model layer, pre-open hours. On lets the shadow layer call a model from "
+        "llm_window_start_et (04:00 ET) before the open. Off starts its window at the open. It "
+        "places no order. Only the host can set it."),
+    "llm_mimo_enabled": (
+        "Model layer, MiMo reader. It lets the shadow layer ask the MiMo model. It places no "
+        "order. Only the host can set it."),
+    "llm_jev_enabled": (
+        "Model layer, Jev reader. It lets the shadow layer ask the Jev model. It places no "
+        "order. Only the host can set it."),
+    "shadow_auto_promotion_enabled": (
+        "Shadow auto-promotion. Once a day, a tested change to opening_drive or macd_rsi that "
+        "cleared 5 independent trades is written to the settings table. It never changes "
+        "long_term. A prod profile always sets this switch to OFF."),
+    "run_now_trigger_enabled": (
+        "Run now. One click on the LLM Council page asks the council, the tuner and shadow "
+        "auto-promotion to run on the next cycle. A prod profile always sets this switch to OFF."),
+    "rule_loop_enabled": (
+        "Nightly learning loop. After the close it replays every registered rule on the day's "
+        "record and writes only its own files. It places no order. A prod profile always sets "
+        "this switch to OFF."),
+    "rule_promotion_gate_enabled": (
+        "Apply gate. Apply of a long_term proposal needs an approved promotion in the nightly "
+        "loop's database. Off puts Apply back as it was on 14 Nov 2026. A prod profile always "
+        "sets this switch to ON."),
+    "opening_drive_earn_back_override": (
+        "Opening drive earn-back override. On lets the opening drive act below its confidence "
+        "bar. Only an operator sets it, by hand, after reading the readiness line. A prod "
+        "profile always sets this switch to OFF."),
 }
 
 def _switch_number(cfg: Mapping[str, Any], key: str) -> float | None:

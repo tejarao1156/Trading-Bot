@@ -135,3 +135,37 @@ def test_the_built_switch_text_was_not_simple_technical_english():
         for sentence in re.split(r"(?<=\.)\s+(?=[A-Z])", text.strip()):
             limit = 20 if sentence.startswith("To ") else 25
             assert len(sentence.split()) <= limit, (cfg, len(sentence.split()), sentence)
+
+
+# ------------------------------------------------------------------ UI-N9
+def test_a_served_switch_had_no_description():
+    """20 of the page's switches said "no description has been written for this switch yet",
+    among them the loss halts, the same-day rule, the Sell button and its fast lane."""
+    from tbot.web.api import _SWITCH_WHAT
+
+    body = _client({}).get("/api/switches").json()
+    nameless = [r["name"] for r in body["rows"]
+                if r["kind"] == "config" and "no description has been written" in r["what"]]
+    assert not nameless, f"{len(nameless)} switches have no description: {nameless}"
+    for name in ("manual_close_fast_lane", "long_term_same_day_only", "paper_loss_halts_enabled",
+                 "paper_friction_budget_enabled", "rule_loop_enabled"):
+        assert name in _SWITCH_WHAT and len(_SWITCH_WHAT[name].split()) >= 8, name
+
+
+def test_the_new_switch_descriptions_were_not_simple_technical_english():
+    import re
+
+    from tbot.web.api import _SWITCH_WHAT
+
+    for name in ("paper_loss_halts_enabled", "paper_friction_budget_enabled", "trend_strength_enabled",
+                 "long_term_enabled", "long_term_same_day_only", "capability_events_enabled",
+                 "manual_close_enabled", "manual_close_fast_lane", "premarket_recorder_enabled",
+                 "news_widened_direction_enabled", "news_cluster_enabled", "llm_shadow_enabled",
+                 "llm_preopen_enabled", "llm_mimo_enabled", "llm_jev_enabled",
+                 "shadow_auto_promotion_enabled", "run_now_trigger_enabled", "rule_loop_enabled",
+                 "rule_promotion_gate_enabled", "opening_drive_earn_back_override"):
+        text = _SWITCH_WHAT[name]
+        assert ";" not in text and "—" not in text, name
+        for sentence in re.split(r"(?<=\.)\s+(?=[A-Z])", text.strip()):
+            limit = 20 if sentence.startswith("To ") else 25
+            assert len(sentence.split()) <= limit, (name, len(sentence.split()), sentence)
