@@ -141,6 +141,8 @@ def _list(conn: sqlite3.Connection, emit) -> int:
         if r.status == "applied":
             state += (f" at {r.applied_price:.2f}" if r.applied_price is not None
                       else " (no matching fill found -- the price is unknown)")
+        if r.status == "expired":
+            state += " (nothing was sold for it: its lot was gone, or a later lot is not the one asked about)"
         emit(f"  #{r.id}  {r.occ_symbol:<24} requested {r.requested_at}  [{state}]"
              + (f"  reason: {r.reason}" if r.reason else ""))
     return 0

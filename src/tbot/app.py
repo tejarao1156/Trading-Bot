@@ -339,6 +339,9 @@ from tbot.storage.manual_close import (
     mark_applied as mark_manual_close_applied,
 )
 from tbot.storage.manual_close import (
+    mark_expired as mark_manual_close_expired,
+)
+from tbot.storage.manual_close import (
     pending_by_symbol as manual_close_pending_by_symbol,
 )
 from tbot.storage.market_detail_log import MarketDetailLog
@@ -1410,6 +1413,20 @@ own exit stage (the T0 re-read and the in-cycle forced read) sells the requested
 8 s because a typical pass is 5 to 7 s (the instant-sell brief's estimate): it fits whole; the slow case
 (about 16 s) can still run past the deadline by about 8 s, which is the bound this puts on the lateness.
 Not measured: Friday's lane lines are the measurement."""
+
+MANUAL_CLOSE_STALE_AFTER_S = 300.0
+"""N16 slice 2a (20 Nov 2026): a ``pending`` Sell request for a contract the book no longer holds is
+``expired`` at the first pickup after it is this old. A module constant, not locked to paper in code:
+it acts only on a request row, and the dashboard and the CLI write one only on the paper profile
+(``MANUAL_CLOSE_PINNED``). 300 s because a click and the pickup that sees its lot can race by a cycle
+or two, and a request whose lot left the book in this very cycle is resolved ``applied`` by the cycle's
+own diff first."""
+
+MANUAL_CLOSE_REBUY_MARGIN_S = 10.0
+"""N16 slice 2a: a request is not for the lot held now when that lot was opened more than this many
+seconds AFTER the request was written. The margin covers a venue fill stamp a little ahead of this
+host's clock (a lot is stamped by its own fill, a request by the host's wall clock) and a click in the
+same second as the fill; a re-buy comes a cycle or more after the lot it replaces."""
 
 LANE_LOCK_WAIT_S = 0.2
 """The most the lane's poll waits for the process-wide ``write_lock()`` (L1, review of 20 Nov 2026).
@@ -3258,11 +3275,13 @@ class Application:
             with _bounded_write_lock(LANE_LOCK_WAIT_S) as got:
                 if not got:
                     return results
+                # The pickup first (slice 2a): it expires a request that is not for a lot held now, so
+                # the candidates below are read from the table AFTER that cleanup.
+                self._apply_manual_close_requests(wall, quiet=True)
                 pending = manual_close_pending_by_symbol(self.conn, strict=True)
                 symbols = self._lane_candidates(pending, mono, exclude)
                 if not symbols:
                     return results
-                self._apply_manual_close_requests(wall, quiet=True)
             held_before = {p.occ_symbol for p in self.engine.portfolio.open_positions}
             memory = self._lane_memory
             for occ in symbols:
@@ -4446,11 +4465,79 @@ class Application:
                             "applied, and the next cycle tries again",
                             f"{type(exc).__name__}: {exc}")
                 return
+            pending = self._expire_stale_manual_close_requests(at, pending)
             previous = getattr(self.engine, "manual_close_requested", None)
             self.engine.manual_close_requested = frozenset(pending)
             if pending and not (quiet and previous == frozenset(pending)):
                 log.warning("manual close: %d pending request(s) handed to the exit stage this "
                             "cycle: %s", len(pending), ", ".join(sorted(pending)))
+
+    def _expire_stale_manual_close_requests(self, at: dt.datetime, pending: dict) -> dict:
+        """Expire the pending requests that cannot be for a lot held now; return the rest. Never raises.
+
+        N16 slice 2a (20 Nov 2026). A request is resolved ``applied`` when its lot leaves the book in a
+        cycle's own diff or in a lane pass. When that resolution is lost (a restart between the close
+        and the resolve, a write that failed) the row stays ``pending`` for a lot that is gone, and the
+        day the same contract is bought again the pickup hands the engine the symbol and the NEW lot is
+        sold, within about a second on the fast lane, for a request about an older lot (the instant-sell
+        brief, section 3.6). Two rules, each ending in ``expired`` (no price, no fill: unknown is not
+        zero):
+
+        1. the contract is not held, and the request is older than :data:`MANUAL_CLOSE_STALE_AFTER_S`;
+        2. the contract is held, but the lot was opened more than :data:`MANUAL_CLOSE_REBUY_MARGIN_S`
+           after the request was written (a lot's ``opened_at`` is reset when a flat contract is bought
+           again), so the request is about an earlier lot.
+
+        A request that cannot be dated, a lot with no aware ``opened_at`` and a symbol the Sell lane has
+        closed and not yet resolved (:attr:`_lane_unresolved`: the cycle's top resolves it, with its
+        price) are left as they are. A fault in one row leaves that row pending, as before this
+        function existed, and says so.
+        """
+        out = dict(pending)
+        try:
+            held = {p.occ_symbol: p for p in self.engine.portfolio.open_positions}
+            carried = set(self._lane_unresolved)
+            for occ in sorted(pending):
+                request = pending[occ]
+                if occ in carried or request.id is None:
+                    continue
+                instant = request.instant
+                if instant is None:
+                    continue
+                lot = held.get(occ)
+                if lot is None:
+                    age = (at - instant).total_seconds()
+                    if age < MANUAL_CLOSE_STALE_AFTER_S:
+                        continue
+                    why = (f"its lot is no longer held ({age:.0f} s after the request) and no "
+                           f"resolution was recorded")
+                else:
+                    opened = getattr(lot, "opened_at", None)
+                    if not isinstance(opened, dt.datetime) or opened.tzinfo is None:
+                        continue
+                    later = (opened - instant).total_seconds()
+                    if later <= MANUAL_CLOSE_REBUY_MARGIN_S:
+                        continue
+                    why = (f"the lot now held was opened {later:.0f} s AFTER the request was "
+                           f"written, so it is not the lot the request was about")
+                try:
+                    with write_lock():
+                        done = mark_manual_close_expired(self.conn, request_id=request.id,
+                                                         expired_at=at)
+                except Exception:
+                    log.exception("manual close: the stale request for %s could not be expired; "
+                                  "it stays pending", occ)
+                    continue
+                if done:
+                    del out[occ]
+                    log.warning("manual close: the request for %s (requested %s) expired: %s. "
+                                "Nothing was sold for it and no price is recorded.",
+                                occ, request.requested_at, why)
+        except Exception:
+            log.exception("manual close: the stale-request check failed; the pickup goes on as "
+                          "before")
+            return dict(pending)
+        return out
 
     def _resolve_manual_close_requests(self, at: dt.datetime, closed_now: set[str]) -> None:
         """Mark a pending request ``applied`` once its contract has actually left the book.
