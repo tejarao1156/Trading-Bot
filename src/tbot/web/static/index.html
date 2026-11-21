@@ -6311,14 +6311,14 @@ function renderSwitchModes(modes){
     const age=Number(r.live_age_s);
     const live=r.live===true
       ? `<div class="muted">live tier${r.live_age_s!=null&&isFinite(age)?`, read ${Math.round(age)} s ago`:""}</div>`:"";
-    const note=r.note?`<div style="color:var(--warn)">${esc(r.note)}</div>`:"";
+    const drift=r.note?`<div style="color:var(--warn)">${esc(r.note)}</div>`:"";
     const lines=Array.isArray(r.change_lines)?r.change_lines:[];
     const back=r.rollback
       ? `<div>Way back: <code>${esc(r.rollback)}</code></div>`
       : `<div class="muted">No single line puts this back. ${esc(r.rollback_note||"")}</div>`;
     const each=lines.map(c=>`<div><code>${esc(c.line)}</code> <span class="muted">${esc(c.says)}</span></div>`).join("");
     return `<tr><td title="${esc(r.env||"")}">${esc(r.name)}</td><td class="${cls}">${esc(shown)}${live}</td>`
-      +`<td class="muted swsrc">${esc(r.source)}${note}</td>`
+      +`<td class="muted swsrc">${esc(r.source)}${drift}</td>`
       +`<td class="muted swwhat">${esc(r.what||"")} <span>Legal values: ${esc((r.legal||[]).join(", "))}. `
       +`Built-in: ${esc(String(r.default))}.</span></td>`
       +`<td class="swline">${back}${each}</td></tr>`;
