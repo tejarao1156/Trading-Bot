@@ -13,7 +13,9 @@ and its test fails.
 """
 from __future__ import annotations
 
+import ast
 import datetime as dt
+from pathlib import Path
 
 import pytest
 from _entry_order_support import record_entry_order
@@ -195,3 +197,205 @@ def test_the_all_trades_view_reads_long_term_from_its_own_table(ledger):
     assert {r["source_table"] for r in od["rows"]} == {"shadow_prediction"}
     sources = {(s["table"], s["kind"]): s for s in out["sources"]}
     assert sources[("long_term_prediction", "what_if")]["rows_read"] == 3
+
+
+# --------------------------------------------------------------------------------------------------
+# GR-5 option C (21 Nov 2026): a reviewed list of every reader, so a new one cannot arrive unread.
+#
+# `long_term_prediction.risk_allowed` changed meaning at the 19 Nov 2026 restart (06:18:23 ET: R7 off
+# for a real-tier `long_term` buy; the same-day sale). CLAUDE.md says every reader of `long_term`
+# outcomes "must treat 19 Nov 2026 as a break", and no code said which readers there were. A module
+# that reads the table, or reads the strategy's outcomes through a shared function, is found below by
+# the syntax tree (never by a grep that a docstring or a comment can fool) and must be in
+# `REVIEWED_READERS` with a stated treatment of the break. A reader added later fails the build until
+# someone has decided what it does with 19 Nov, which is the one thing the five G4/G5 readers each
+# had to be asked by hand.
+# --------------------------------------------------------------------------------------------------
+
+REPO = Path(__file__).resolve().parents[1]
+
+TABLE_NAME = "long_term_prediction"
+TABLE_CONSTANTS = frozenset({"LONG_TERM_PREDICTION_TABLE", "LONG_TERM_SHADOW_TABLE",
+                             "LONG_TERM_TABLE", "PREDICTION_TABLES"})
+"""Every spelling of the table's name a module may import or define. A copy defined in a module that
+may not import the storage layer (``tbot.llm``) is found by its string, not its name."""
+OUTCOME_ACCESSORS = frozenset({"strategy_outcomes_since_version", "compute_eligibility",
+                               "demotion_verdict", "propose_nudge", "prediction_table_for",
+                               "_graded_rows", "_split_graded_rows"})
+"""The shared functions that return a strategy's graded rows, or a number made from them, so a module
+that calls one reads ``long_term_prediction`` without naming it (``tier_promotion`` routes each
+strategy's tags to its table with ``prediction_table_for``)."""
+
+OWNER = "owner of the table"
+CUT = "cut by the strategy's parameter version"
+ONE_DAY = "reads one market date at a time"
+DISPLAY = "display only"
+OPEN = "pools both regimes today (open)"
+OTHER = "reads another strategy only"
+NO_OUTCOME = "reads no outcome and no risk_allowed"
+TREATMENTS = frozenset({OWNER, CUT, ONE_DAY, DISPLAY, OPEN, OTHER, NO_OUTCOME})
+
+REVIEWED_READERS: dict[str, tuple[str, str]] = {
+    "src/tbot/storage/shadow.py": (
+        OWNER,
+        "Writes and loads the rows and routes each signal to its table. It applies no meaning of its "
+        "own: every row keeps its own cycle_at, so each reader below decides what it does across "
+        "19 Nov 2026."),
+    "src/tbot/learning/tier_promotion.py": (
+        CUT,
+        "_graded_rows drops risk_allowed false rows, and every count made through it starts at the "
+        "strategy's current parameter version. long_term has no version row until the go-live step "
+        "writes one at 2026-11-19T11:18:23Z (GR-5 option A: one ledger write, by the integrator, "
+        "flat, once); before it the count pools both regimes "
+        "(tests/test_long_term_outcomes_pooled_across_the_19_nov_break.py)."),
+    "src/tbot/learning/parameter_tuner.py": (
+        CUT,
+        "propose_nudge and demotion_verdict take strategy_outcomes_since_version, so the 20-trade "
+        "floor and the verdict follow the same cut. Apply still refuses every long_term proposal "
+        "(decision P27)."),
+    "src/tbot/learning/model_proposed_nudges.py": (
+        CUT,
+        "Checks a model's nudge against strategy_outcomes_since_version: the same cut. A model never "
+        "writes the number (CLAUDE.md section 3)."),
+    "src/tbot/web/api.py": (
+        CUT,
+        "Shows demotion_verdict and independent_n per strategy, the numbers the tuner reads, so the "
+        "panels follow the cut. Display only. It also calls compute_eligibility for opening_drive."),
+    "src/tbot/shadow_learning/learning/drive_earn_back.py": (
+        OTHER,
+        "Calls compute_eligibility for opening_drive only, so long_term rows are never asked for "
+        "and 19 Nov 2026 does not matter to it."),
+    "src/tbot/llm/param_council_inputs.py": (
+        OPEN,
+        "Counts the distinct days of resolved, risk-allowed long_term rows before a council proposal, "
+        "with no version window: a day before 19 Nov 2026 and a day after it count alike (GR-5 row "
+        "6). Advisory input only: the council never gates a trade."),
+    "src/tbot/llm/daily_review_inputs.py": (
+        ONE_DAY,
+        "funnel, confidence_refusals and shadow_fires read one market_date. The break matters only "
+        "for a multi-day look-back, which must carry the 19 Nov 2026 date (GR-5 row 7; the DR-6a "
+        "look-back is not built)."),
+    "src/tbot/llm/jev_trade_inputs.py": (
+        NO_OUTCOME,
+        "Reads rank-1 candidate rows for the advisory panel: no risk_allowed and no outcome."),
+    "src/tbot/research/eod_review.py": (
+        ONE_DAY,
+        "Labels the table's rows per day. Its tuning lines are for the three shadow strategies only "
+        "(SHADOW_STRATEGIES), so long_term is never tuned from them (GR-5 row 9)."),
+    "src/tbot/web/trades_view.py": (
+        DISPLAY,
+        "Shows every row with its own gate. A window that spans 19 Nov 2026 mixes the two meanings "
+        "in one total, and no label says so yet (GR-5 row 8; no wave-2 item builds it)."),
+}
+"""``{path from the repository root: (treatment, what it does across 19 Nov 2026)}``.
+
+Modules GR-5 names that the scan does not (and so are not listed): ``shadow_auto_promotion`` excludes
+``long_term`` three ways and names neither the table nor an accessor; ``learning/shadow.py``
+(``resolve_due``) and the storage loaders write an outcome through ``storage/shadow.py`` and read
+nothing across days. Other ``long_term`` OUTCOME readers that do not touch this table
+(``recent_closed_trades`` over ``trade_postmortem``, the replay of the nightly rule loop) are GR-5
+section 4.2's, not this list's."""
+
+
+def find_long_term_prediction_readers(root: Path) -> dict[str, set[str]]:
+    """``{path relative to root: evidence}`` for every ``.py`` file under ``src`` and ``scripts`` that
+    names the ``long_term_prediction`` table in code or reaches its rows through an outcome accessor.
+
+    Read from the syntax tree: a docstring, a bare string statement or a comment that only TALKS about
+    the table is not a reader. A string constant in code (an SQL text, a copy of the name), an imported
+    or defined table constant, and a call of an accessor are."""
+    found: dict[str, set[str]] = {}
+    for base in ("src", "scripts"):
+        for path in sorted((root / base).rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            prose = {id(n.value) for n in ast.walk(tree)
+                     if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)
+                     and isinstance(n.value.value, str)}
+            evidence: set[str] = set()
+            for node in ast.walk(tree):
+                if (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                        and id(node) not in prose and TABLE_NAME in node.value):
+                    evidence.add(f"names {TABLE_NAME!r} in code")
+                names = ()
+                if isinstance(node, ast.Name):
+                    names = (node.id,)
+                elif isinstance(node, ast.Attribute):
+                    names = (node.attr,)
+                elif isinstance(node, (ast.alias, ast.FunctionDef, ast.AsyncFunctionDef)):
+                    names = (node.name,)
+                evidence.update(f"uses {name}" for name in names
+                                if name in TABLE_CONSTANTS or name in OUTCOME_ACCESSORS)
+            if evidence:
+                found[path.relative_to(root).as_posix()] = evidence
+    return found
+
+
+def test_a_new_long_term_prediction_reader_was_not_reviewed():
+    """A module that reads ``long_term_prediction`` (or a strategy's graded outcomes) and is not in
+    ``REVIEWED_READERS`` fails the build. Add it with what it does across 19 Nov 2026."""
+    found = find_long_term_prediction_readers(REPO)
+    unreviewed = {path: sorted(why) for path, why in found.items() if path not in REVIEWED_READERS}
+    assert not unreviewed, (
+        "these modules read `long_term_prediction` rows and nobody has said how they treat the "
+        "19 Nov 2026 break (R7 off, same-day sale): add each to REVIEWED_READERS with a treatment "
+        f"and a sentence: {unreviewed}")
+
+
+def test_a_reviewed_long_term_prediction_reader_no_longer_reads_it():
+    """A listed module that no longer reads the table is a stale entry: the list would say a reviewed
+    reader exists where none does, and a later reader of the same name would inherit the review."""
+    found = find_long_term_prediction_readers(REPO)
+    stale = sorted(path for path in REVIEWED_READERS if path not in found)
+    assert not stale, f"listed, but the scan finds no read of the table or its outcomes in: {stale}"
+
+
+def test_every_reviewed_long_term_prediction_reader_says_how_it_treats_the_19_nov_break():
+    for path, entry in REVIEWED_READERS.items():
+        assert (REPO / path).is_file(), f"{path} is not a file of this repository"
+        treatment, sentence = entry
+        assert treatment in TREATMENTS, (path, treatment)
+        assert len(sentence.split()) >= 10, f"{path}: say what it does across 19 Nov 2026"
+
+
+def test_a_reader_called_cut_by_the_version_did_not_go_through_the_version_cut():
+    """``CUT`` is a claim about structure: the module takes its counts through one of the functions that
+    start at the strategy's parameter version. A module that reads the rows with its own SQL cannot be
+    called cut, and one that goes through the cut cannot be called open."""
+    cutting = {"strategy_outcomes_since_version", "compute_eligibility", "demotion_verdict",
+               "propose_nudge", "_graded_rows", "_split_graded_rows"}
+    found = find_long_term_prediction_readers(REPO)
+    for path, (treatment, _sentence) in REVIEWED_READERS.items():
+        used = {why.removeprefix("uses ") for why in found.get(path, set())}
+        if treatment == CUT:
+            assert used & cutting, f"{path} is called CUT but calls no function that cuts: {used}"
+        if treatment == OPEN:
+            assert not used & cutting, f"{path} goes through the cut but is called OPEN: {used}"
+
+
+def test_the_readers_that_still_pool_both_regimes_are_the_known_ones():
+    """The open list, pinned: GR-5 row 6 only. Closing one moves its entry to CUT in the same commit."""
+    open_ones = sorted(path for path, (treatment, _) in REVIEWED_READERS.items() if treatment == OPEN)
+    assert open_ones == ["src/tbot/llm/param_council_inputs.py"]
+
+
+def test_the_reader_scan_reads_code_not_prose(tmp_path):
+    """The scan is the guard's eyes. A planted tree: SQL text, an imported constant and a call are
+    found; a docstring, a bare string statement and a comment that only talk about the table are not."""
+    src = tmp_path / "src" / "pkg"
+    src.mkdir(parents=True)
+    (tmp_path / "scripts").mkdir()
+    (src / "sql.py").write_text('ROWS = "SELECT * FROM long_term_prediction"\n')
+    (src / "constant.py").write_text("from tbot.storage.shadow import LONG_TERM_PREDICTION_TABLE\n")
+    (src / "call.py").write_text(
+        "def f(c):\n    return strategy_outcomes_since_version(c, 'long_term')\n")
+    (src / "prose.py").write_text(
+        '"""Reads long_term_prediction."""\n'
+        "# long_term_prediction, in a comment\n"
+        "X = 1\n"
+        '"""long_term_prediction, a bare string under X"""\n'
+        "def g():\n"
+        '    """strategy_outcomes_since_version in a docstring"""\n')
+    (tmp_path / "scripts" / "tool.py").write_text("t = 'long_term_prediction'\n")
+    found = find_long_term_prediction_readers(tmp_path)
+    assert sorted(found) == ["scripts/tool.py", "src/pkg/call.py", "src/pkg/constant.py",
+                             "src/pkg/sql.py"]
