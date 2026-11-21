@@ -19,13 +19,20 @@ operator changes next week. This module builds that copy and carries it.
    stays.
 
 ``tests/test_rule_frozen_config_parity.py`` holds this chain equal to
-``tbot.storage.config_sync.apply_overlay`` on the same inputs. This package may not import
+``tbot.storage.config_sync.apply_overlay`` plus ``app.build``'s two post-overlay changes (step 6)
+on the same inputs. This package may not import
 ``config_sync`` (an isolation test forbids it), so the chain is written out here.
 
-**Not replicated, said plainly.** ``app.build`` makes a few changes after the overlay that are
-not part of this chain: the staleness clamp on ``max_chain_staleness_s`` (design D3), the
-derived ``exit_arms_enabled``, and a capital re-based from the capital ledger. A replay that
-needs one of them must read it from its own source.
+6. The two changes ``app.build`` makes after the overlay (RULES-3, 20 Nov 2026), by
+   :func:`apply_boot_derivations`: the staleness clamp on ``max_chain_staleness_s`` (design D3:
+   ``min`` of the value and :data:`LIVE_ENTRY_MAX_AGE_S`, 300 s) and the derived
+   ``exit_arms_enabled`` (the bool of ``exit_arms_shadow_enabled``). Before this the loop replayed
+   R9 at the row's 1,200 s while the live bot refuses a quote older than 300 s, so a virtual
+   ``long_term`` entry could use a quote the live bot would have refused.
+
+**Not replicated, said plainly.** ``app.build`` makes one more change after the overlay that is
+not part of this chain: a capital re-based from the capital ledger. A replay that needs it must
+read it from its own source (``plan_for`` says its float out loud).
 
 **What is stored.** Every resolved key EXCEPT the never-shared ones (paths, credentials,
 identity and mode flags, ``config_table.NEVER_SHARED``), so a credential cannot reach a rule
@@ -61,13 +68,21 @@ from tbot.config import (
 from tbot.storage.config_table import NEVER_SHARED, _check_relations, validate_overlay
 
 __all__ = [
-    "DECLARED_CONSTANTS", "FROZEN_SCHEMA", "REPLAY_HOST_VALUES", "VENUE_IS_REMOTE",
-    "FrozenConfig", "FrozenConfigError", "MissingConfigKey", "ResolvedConfig",
-    "build_frozen", "parse_env_file", "read_settings_cache", "resolve_config",
-    "tbot_environment",
+    "DECLARED_CONSTANTS", "FROZEN_SCHEMA", "LIVE_ENTRY_MAX_AGE_S", "REPLAY_HOST_VALUES",
+    "VENUE_IS_REMOTE", "FrozenConfig", "FrozenConfigError", "MissingConfigKey", "ResolvedConfig",
+    "apply_boot_derivations", "build_frozen", "parse_env_file", "read_settings_cache",
+    "resolve_config", "tbot_environment",
 ]
 
 FROZEN_SCHEMA = 1
+
+LIVE_ENTRY_MAX_AGE_S = 300.0
+"""The oldest chain a live entry may use, in seconds (design D3: ``5 * WEBULL_CHAIN_EXPECTED_GAP_S``).
+
+Restates (does not import) ``tbot.app.WEBULL_ENTRY_MAX_AGE_S``, which ``app.build`` applies as
+``min(max_chain_staleness_s, WEBULL_ENTRY_MAX_AGE_S)`` AFTER the settings overlay: this package
+may not import ``tbot.app``. ``tests/test_rule_frozen_config_parity.py`` fails the build if the two
+differ, or if ``app.build`` stops applying the clamp."""
 
 VENUE_IS_REMOTE = True
 """What the live call site passes for the paper venue (``bool(venue_status.remote)``, True for
@@ -233,6 +248,29 @@ class ResolvedConfig:
     key_sources: dict[str, str]
 
 
+def apply_boot_derivations(values: Mapping[str, Any]) -> dict[str, Any]:
+    """``values`` with the two changes ``app.build`` makes after the settings overlay (RULES-3).
+
+    * ``max_chain_staleness_s`` is ``min(value, LIVE_ENTRY_MAX_AGE_S)``: only ever lowered, and
+      the type of the stored value is kept (an int stays an int, so the freeze's own type check
+      still holds). A value that is not a finite number is left alone, as ``min`` leaves it.
+    * ``exit_arms_enabled`` is ``bool(exit_arms_shadow_enabled)``, so the old key says what is
+      running.
+
+    Idempotent: a frozen config that already carries the clamp comes back unchanged, and a freeze
+    made before this existed (the rule files hold 1,200) is read at 300 by the replay."""
+    out = dict(values)
+    staleness = out.get("max_chain_staleness_s")
+    if isinstance(staleness, (int, float)) and not isinstance(staleness, bool):
+        clamped = min(staleness, LIVE_ENTRY_MAX_AGE_S)
+        if isinstance(staleness, int) and clamped == int(clamped):
+            clamped = int(clamped)
+        out["max_chain_staleness_s"] = clamped
+    if "exit_arms_shadow_enabled" in out:
+        out["exit_arms_enabled"] = bool(out["exit_arms_shadow_enabled"])
+    return out
+
+
 def resolve_config(env: Mapping[str, str], rows: Mapping[str, Any]) -> ResolvedConfig:
     """Run the bot's configuration chain on ``env`` and the cached ``rows``. Never reads
     ``os.environ`` and never logs: ``load_config`` and ``enforce_profile`` may."""
@@ -269,6 +307,13 @@ def resolve_config(env: Mapping[str, str], rows: Mapping[str, Any]) -> ResolvedC
             key_sources[key] = "environment"
         else:
             key_sources[key] = "profile clamp"
+    # The bot's own two changes after the overlay (step 6): made last, with the source said.
+    derived = apply_boot_derivations(merged)
+    for key, why in (("max_chain_staleness_s", "staleness clamp (design D3)"),
+                     ("exit_arms_enabled", "derived from exit_arms_shadow_enabled")):
+        if key in derived and derived[key] != merged.get(key):
+            key_sources[key] = why
+    merged = derived
     return ResolvedConfig(
         merged=merged, rows_accepted=accepted, rows_refused=tuple(complaints),
         rows_dropped_for_environment=dropped, orderings_refused=tuple(ordering_complaints),

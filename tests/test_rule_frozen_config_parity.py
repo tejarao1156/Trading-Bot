@@ -51,12 +51,20 @@ def test_the_frozen_chain_differed_from_apply_overlay(name, tmp_path, caplog):
     with caplog.at_level(logging.CRITICAL):
         expected = apply_overlay(base, accepted, env=env)
     got = fz.resolve_config(env, rows).merged
+    # app.build's two changes after the overlay (RULES-3) are in the frozen chain too: compared
+    # on their own below against the bot's own constant, and left out of THIS comparison.
+    for key in ("max_chain_staleness_s", "exit_arms_enabled"):
+        got.pop(key), expected.pop(key)
     assert got == expected
 
 
 def test_the_frozen_chain_differed_from_apply_overlay_when_there_are_no_rows(tmp_path):
     env = {"TBOT_DATA_DIR": str(tmp_path)}
-    assert fz.resolve_config(env, {}).merged == apply_overlay(load_config(env), {}, env=env)
+    got = fz.resolve_config(env, {}).merged
+    expected = apply_overlay(load_config(env), {}, env=env)
+    for key in ("max_chain_staleness_s", "exit_arms_enabled"):
+        got.pop(key), expected.pop(key)
+    assert got == expected
 
 
 def test_the_parity_cases_were_not_all_the_same_answer():
@@ -68,3 +76,32 @@ def test_the_parity_cases_were_not_all_the_same_answer():
                and k not in ("data_dir", "sqlite_path", "parquet_dir")):
             moved += 1
     assert moved >= 10
+
+
+# ------------------------------------------------------------- app.build's own two changes (RULES-3)
+def _after_app_build(expected: dict) -> dict:
+    """``apply_overlay``'s result with the two changes ``app.build`` makes next. The clamp's number
+    is ``tbot.app.WEBULL_ENTRY_MAX_AGE_S`` itself, never a typed one; the second is the line in
+    ``app.build`` (``tests/test_the_loop_replayed_r9_at_1200_seconds.py`` holds that source line)."""
+    from tbot import app as app_module
+
+    out = dict(expected)
+    out["max_chain_staleness_s"] = min(out["max_chain_staleness_s"],
+                                       app_module.WEBULL_ENTRY_MAX_AGE_S)
+    out["exit_arms_enabled"] = bool(out["exit_arms_shadow_enabled"])
+    return out
+
+
+POST_OVERLAY_CASES = {**CASES, "a staleness row": ({}, {"max_chain_staleness_s": 900}),
+                      "a shadow switch row": ({}, {"exit_arms_shadow_enabled": False})}
+
+
+@pytest.mark.parametrize("name", sorted(POST_OVERLAY_CASES))
+def test_the_frozen_chain_differed_from_app_builds_post_overlay_config(name, tmp_path, caplog):
+    env, rows = POST_OVERLAY_CASES[name]
+    env = {**env, "TBOT_DATA_DIR": str(tmp_path)}
+    base = load_config(env)
+    accepted, _ = validate_overlay(dict(rows), base)
+    with caplog.at_level(logging.CRITICAL):
+        expected = _after_app_build(apply_overlay(base, accepted, env=env))
+    assert fz.resolve_config(env, rows).merged == expected
