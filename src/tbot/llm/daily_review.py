@@ -233,12 +233,26 @@ def aggregate_too_strict(strategy: str, all_answers: Sequence[tuple[str, TooStri
 
     ``all_answers`` is every model that answered cleanly (never the count asked, and
     never a model whose reply did not parse -- see :func:`parse_too_strict_reply`).
+
+    **"Unclear" is not "no"** (GA-D17 / UI-17, gap hunt of 20 Nov 2026). ``NOT_TOO_STRICT`` is a
+    conclusion and needs :data:`MIN_PANEL_ANSWERED` models that actually decided (said yes or no).
+    This counted only the yes answers, so a panel of two "unclear" replies read as
+    ``NOT_TOO_STRICT`` (5 of 5 unclear answers gave two such verdicts on 19 and 20 Nov): unknown
+    read as no. An answer of "unclear" counts toward whether the panel answered at all and toward
+    nothing else; a panel with fewer than the floor of decided answers, and not enough yes answers
+    to reach the threshold, is ``INSUFFICIENT_PANEL``. Enough yes answers still reach
+    ``TOO_STRICT`` whatever else the panel said.
     """
     if len(all_answers) < MIN_PANEL_ANSWERED:
         return FunnelCheck.INSUFFICIENT_PANEL
     threshold = too_strict_threshold_for(strategy)
     yes_count = sum(1 for _, answer in all_answers if answer.verdict is YesNo.YES)
-    return FunnelCheck.TOO_STRICT if yes_count >= threshold else FunnelCheck.NOT_TOO_STRICT
+    if yes_count >= threshold:
+        return FunnelCheck.TOO_STRICT
+    decided = sum(1 for _, answer in all_answers if answer.verdict is not YesNo.UNCLEAR)
+    if decided < MIN_PANEL_ANSWERED:
+        return FunnelCheck.INSUFFICIENT_PANEL
+    return FunnelCheck.NOT_TOO_STRICT
 
 
 _KEY_RE_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
