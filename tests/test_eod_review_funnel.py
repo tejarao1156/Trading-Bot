@@ -19,9 +19,9 @@ def _rej(minute: int, code: str, detail: str, contract_id: int | None = None) ->
 
 
 def test_a_clipped_refusal_was_counted_as_no_reason():
-    """A 400-character note that lost its refusal clause says nothing about why: it is stage
+    """A note cut at the ledger's limit (``CLIP_LIMIT``, S-C3) that lost its refusal clause says nothing about why: it is stage
     "unknown, text clipped", never "refused" and never silently "fired"."""
-    clipped = (READ_REFUSAL.split("; and")[0] + "; chart agrees " + "5m webull closed bars " * 40)[:er.CLIP_LIMIT]
+    clipped = (READ_REFUSAL.split("; and")[0] + "; chart agrees " + "5m webull closed bars " * 120)[:er.CLIP_LIMIT]
     assert len(clipped) == er.CLIP_LIMIT
     assert er.classify_drive(clipped) == (er.UNKNOWN_CLIPPED, False)
     assert er.classify_drive(READ_REFUSAL) == ("refused_confidence", True)

@@ -20,6 +20,7 @@ from tests.eod_review_fixture import (
     OPEN,
     add_capability,
     add_rejection,
+    fixture_log,
     make_ledger,
     random_walk,
 )
@@ -60,8 +61,8 @@ def test_the_review_ran_in_market_hours():
 def test_the_script_refused_in_market_hours_and_wrote_nothing(tmp_path, capsys):
     script = _script()
     out = tmp_path / "out"
-    rc = script.main(["--date", "2026-11-17", "--data-dir", str(tmp_path), "--out-dir", str(out)],
-                     now=dt.datetime(2026, 11, 18, 10, 0, tzinfo=ET))
+    rc = script.main(["--date", "2026-11-17", "--data-dir", str(tmp_path), "--out-dir", str(out),
+                      "--log", str(fixture_log(tmp_path))], now=dt.datetime(2026, 11, 18, 10, 0, tzinfo=ET))
     assert rc == script.EXIT_REFUSED
     assert "REFUSED" in capsys.readouterr().out
     assert not out.exists()
@@ -87,7 +88,7 @@ def test_the_review_wrote_more_than_its_one_file(tmp_path, capsys):
     make_ledger(data / "tbot.sqlite3")
     out = tmp_path / "out"
     before = _tree(data)
-    rc = script.main(["--date", "2026-11-18", "--data-dir", str(data), "--out-dir", str(out)], now=AFTER_CLOSE)
+    rc = script.main(["--date", "2026-11-18", "--data-dir", str(data), "--out-dir", str(out), "--log", str(fixture_log(tmp_path))], now=AFTER_CLOSE)
     assert rc == script.EXIT_OK
     assert sorted(p.name for p in out.iterdir()) == ["2026-11-18.md"], "one report file and no temp file"
     assert _tree(data) == before, "the data directory changed"
@@ -95,11 +96,12 @@ def test_the_review_wrote_more_than_its_one_file(tmp_path, capsys):
     assert printed == str(out / "2026-11-18.md")
     text = (out / "2026-11-18.md").read_text(encoding="utf-8")
     assert "Generated 17:00 ET, 0 rows still open" in text
+    assert "Per-lot excursions" in text and "Paper cost breakdowns" in text      # RD20-2 and RD20-3 are in the report
     assert "trades by kind" in text.lower() and "not wired in this build" not in text
     # the session that has not closed is refused, and nothing is written for it
-    rc = script.main(["--date", "2026-11-19", "--data-dir", str(data), "--out-dir", str(out)], now=AFTER_CLOSE)
+    rc = script.main(["--date", "2026-11-19", "--data-dir", str(data), "--out-dir", str(out), "--log", str(fixture_log(tmp_path))], now=AFTER_CLOSE)
     assert rc == script.EXIT_ERROR and sorted(p.name for p in out.iterdir()) == ["2026-11-18.md"]
-    rc = script.main(["--date", "2026-11-21", "--data-dir", str(data), "--out-dir", str(out)], now=AFTER_CLOSE)
+    rc = script.main(["--date", "2026-11-21", "--data-dir", str(data), "--out-dir", str(out), "--log", str(fixture_log(tmp_path))], now=AFTER_CLOSE)
     assert rc == script.EXIT_ERROR                                      # a Saturday is not a session
 
 
@@ -183,3 +185,45 @@ def test_the_report_gave_a_hindsight_leg_a_rule_section_and_a_degraded_day_a_hyp
     assert bad.quality.degraded and bad.hypotheses == []
     assert "None: under half of the session is usable" in degraded
     assert "290 of 390 session minutes left out" in degraded
+
+
+def test_the_review_script_read_the_bots_log_for_the_recorders_reasons(tmp_path):
+    from tbot.learning import shadow as shadow_loop
+
+    script = _script()
+    data = tmp_path / "data"
+    data.mkdir()
+    make_ledger(data / "tbot.sqlite3")
+    at = dt.datetime(2026, 11, 18, 10, 15, tzinfo=ET)
+    log = tmp_path / "tbot.err.log"
+    log.write_text(f"2026-11-18 10:15:03 ET INFO {shadow_loop.format_no_row_line(at, shadow_loop.WHATIF_NO_CONTRACT, fires_today=4, rows_today=0)}\n",
+                   encoding="utf-8")
+    out = tmp_path / "out"
+    rc = script.main(["--date", "2026-11-18", "--data-dir", str(data), "--out-dir", str(out), "--log", str(log)],
+                     now=AFTER_CLOSE)
+    assert rc == script.EXIT_OK
+    assert log.read_text(encoding="utf-8").count("\n") == 1, "the review wrote to the log it read"
+    text = (out / "2026-11-18.md").read_text(encoding="utf-8")
+    assert "the bot's log was not read" not in text
+    # a missing log is said in the report, never a silent zero
+    rc = script.main(["--date", "2026-11-18", "--data-dir", str(data), "--out-dir", str(out),
+                      "--log", str(tmp_path / "missing.log")], now=AFTER_CLOSE)
+    assert rc == script.EXIT_OK
+    assert "the bot's log was not read" in (out / "2026-11-18.md").read_text(encoding="utf-8")
+
+
+def test_a_script_test_read_the_machines_real_log():
+    """Every argument list of the review's script tests that names ``--data-dir`` also names ``--log`` (review finding
+    V9). The script's default log is ``<repo>/logs/tbot.err.log``: run from the live checkout, a test that left it out
+    scanned the machine's real 238 MB log. The lists that are splats of a ``base`` list are checked where ``base`` is made."""
+    import ast
+
+    assert 'REPO / "logs" / "tbot.err.log"' in SCRIPT.read_text(encoding="utf-8"), "the premise: the default is the real log"
+    offenders = []
+    for path in sorted((ROOT / "tests").glob("test_eod_review_*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.List):
+                words = {e.value for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)}
+                if "--data-dir" in words and "--log" not in words:
+                    offenders.append(f"{path.name}:{node.lineno}")
+    assert not offenders, f"script argument lists with no --log: {offenders}"

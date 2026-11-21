@@ -18,8 +18,8 @@ What it builds, in the order the report prints it:
   the rest, each saying how much was left out; only a day with under half of its minutes usable gives
   facts and no line.
 * **The funnel**, per strategy: for each cycle the first stage that stopped it. A rule is the SOLE
-  blocker only when no other rule failed with it. Notes that lost their suffix to the 400-character
-  clip are "unknown, text clipped", never a stage we guess at.
+  blocker only when no other rule failed with it. Notes that lost their suffix to the ledger's clip
+  (``CLIP_LIMIT``: 1,000 characters since S-C3, 400 before) are "unknown, text clipped", never a stage we guess at.
 * **What each strategy did**, as streams of recorded predictions kept apart by kind. A raw sum of
   overlapping rows overstates (100 rows were 4 independent trades), so every stream shows the
   independent count from ``tbot.learning.shadow.independent_rows`` and says "insufficient" under
@@ -46,17 +46,18 @@ import re
 import sqlite3
 import urllib.parse
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from tbot.learning.shadow import independent_rows
+from tbot.learning.shadow import independent_rows, independent_windows, parse_no_row_line
 from tbot.market_calendar import ET, Session, is_trading_day, session_for
 from tbot.storage.shadow import (
     CONFIDENCE_REFUSAL_SIGNAL,
     COUNTERFACTUAL_SIGNALS,
     LONG_TERM_PREDICTION_TABLE,
+    REFUSAL_DETAIL_CHARS,
     SHADOW_PREDICTION_TABLE,
     PredictionRow,
     all_degraded_windows,
@@ -99,9 +100,14 @@ GUARD_END = dt.time(16, 5)
 ``tbot.research.research_daily.refusal``, kept here as its own copy: that module drags in a
 subprocess runner this review does not need)."""
 
-CLIP_LIMIT = 400
-"""``rejection.detail`` is cut at 400 characters when written (``app.py``). A note of exactly this
-length may have lost its end."""
+CLIP_LIMIT = REFUSAL_DETAIL_CHARS
+"""``rejection.detail`` is cut at this many characters when written (``app.py``; one value, named once in
+``tbot.storage.shadow``, S-C3, 20 Nov 2026). A note of exactly this length may have lost its end."""
+
+LEGACY_CLIP_LIMIT = 400
+"""The cut before S-C3. Every ledger written before the raise holds notes cut at exactly 400, so a note of
+exactly 400 characters is still read as possibly clipped. A whole note that happens to be 400 long is then
+"unknown, text clipped", which is the conservative side: never a stage guessed at."""
 
 UNKNOWN_CLIPPED = "unknown, text clipped"
 FLOOR_TRADES = 30
@@ -160,15 +166,58 @@ def shadow_allow_list() -> frozenset[str]:
     return frozenset(keys)
 
 
+PINNED_KEYS_THE_REVIEW_MAY_TUNE = {
+    "opening_drive_move_threshold": (
+        "a prod FLOOR (DRIVE_PROD_FLOORS, 0.003): a prod profile never runs the drive's trigger below it, "
+        "so a looser paper value is the one lever of a shadow strategy and cannot reach a prod profile"),
+    "macd_rsi_enabled": (
+        "pinned off on a prod profile (MACD_RSI_PINNED): the review's 'off' action sets it false on a "
+        "shadow strategy, the safe direction, and a prod profile cannot turn the strategy on"),
+}
+"""The two keys of the shadow allow-list that a prod profile also pins, floors or caps (RULES-7, 20 Nov
+2026). The pin acts on a prod profile and a paper value is free, so these stay on the allow-list; every
+other pinned, floored or capped key is on the deny list. A new overlap between the allow-list and a pin
+fails ``tests/test_eod_review_deny_list.py`` until a reason is written here."""
+
+_PIN_TABLE_SUFFIX = "_PINNED"
+_PIN_TABLE_NAMES = frozenset({"PROD_CEILINGS", "PROD_FLOORS", "DRIVE_PROD_FLOORS"})
+
+
+def pin_table_names() -> frozenset[str]:
+    """The names of every ``tbot.config`` dict that holds a prod pin, floor or ceiling: each module-level
+    ``*_PINNED`` dict, ``PROD_CEILINGS``, ``PROD_FLOORS`` and ``DRIVE_PROD_FLOORS``. Read from the module,
+    so a ``*_PINNED`` dict added later is found without an edit here. **A pin dict with another name is not found**
+    (the guard ``tests/test_eod_review_deny_list.py`` uses the same naming rule, so it would not see one either);
+    ``test_the_deny_list_sentence_named_a_pin_dict_the_code_does_not_find`` pins the rule exactly. ``PROD_HELD_WATCH``
+    is left out: its keys (``mode_ceiling`` and the like) are not setting names."""
+    import tbot.config as config
+
+    return frozenset(
+        name for name, value in vars(config).items()
+        if isinstance(value, dict) and (name.endswith(_PIN_TABLE_SUFFIX) or name in _PIN_TABLE_NAMES))
+
+
+def pinned_keys() -> frozenset[str]:
+    """Every setting key a prod profile pins, floors or caps (the keys of :func:`pin_table_names`)."""
+    import tbot.config as config
+
+    keys: set[str] = set()
+    for name in pin_table_names():
+        keys.update(k for k in getattr(config, name) if isinstance(k, str))
+    return frozenset(keys)
+
+
 def deny_list() -> frozenset[str]:
     """Settings no shadow hypothesis may name: every ``long_term_*`` key, everything in
-    ``lab_gates.NEVER_LOOSENED``, the prod-pinned and prod-ceiling keys, the risk rules' keys,
-    ``learning_act_threshold`` and ``chart_cap``."""
-    from tbot.config import DEFAULTS, PROD_CEILINGS, PROD_PINNED
+    ``lab_gates.NEVER_LOOSENED``, every key a prod profile pins, floors or caps (all ``*_PINNED``
+    dicts, ``PROD_CEILINGS``, ``PROD_FLOORS``, ``DRIVE_PROD_FLOORS``) except the two named in
+    :data:`PINNED_KEYS_THE_REVIEW_MAY_TUNE`, the risk rules' keys, ``learning_act_threshold`` and
+    ``chart_cap``."""
+    from tbot.config import DEFAULTS
     from tbot.learning.tier_promotion import TUNABLE_KEYS
     from tbot.shadow_learning.research.lab_gates import NEVER_LOOSENED
 
-    keys: set[str] = set(NEVER_LOOSENED) | set(PROD_PINNED) | set(PROD_CEILINGS)
+    keys: set[str] = set(NEVER_LOOSENED) | (pinned_keys() - set(PINNED_KEYS_THE_REVIEW_MAY_TUNE))
     keys |= RISK_RULE_KEYS | LIVE_DESK_KEYS
     keys |= {k for k in DEFAULTS if k.startswith("long_term_")}
     keys |= set(TUNABLE_KEYS.get("long_term", ()))
@@ -420,7 +469,9 @@ class Rejection:
 
 
 def is_clipped(detail: str) -> bool:
-    return len(detail) >= CLIP_LIMIT
+    """True when the note's length is exactly a cut the ledger ever made (``CLIP_LIMIT``, or the older
+    ``LEGACY_CLIP_LIMIT``): such a note may have lost its end. A note of any other length is whole."""
+    return len(detail) in (CLIP_LIMIT, LEGACY_CLIP_LIMIT)
 
 
 def strategy_of(detail: str) -> str | None:
@@ -439,7 +490,8 @@ def strategy_of(detail: str) -> str | None:
 
 def classify_drive(detail: str) -> tuple[str, bool]:
     """``(stage, read)`` for an opening-drive note. ``read`` is False when the stage is not in the
-    text. A fire note cut at 400 characters before its refusal clause is ``UNKNOWN_CLIPPED``: it may
+    text. A fire note cut at the ledger's limit (``CLIP_LIMIT``, or ``LEGACY_CLIP_LIMIT`` on an older ledger) before its
+    refusal clause is ``UNKNOWN_CLIPPED``: it may
     have been refused, or not, and a guess would invent a reason."""
     if "is inside the +/-" in detail:
         return "no_signal", True
@@ -759,8 +811,8 @@ def load_paper_closed(conn: sqlite3.Connection, day: dt.date) -> list[dict[str, 
     """Real closed trades of the day from ``trade_postmortem``. ``net`` stays ``None`` when unknown. Raises
     ``sqlite3.Error`` when the table cannot be read."""
     rows = conn.execute(
-        "SELECT strategy, occ_symbol, quantity, opened_at, closed_at, net, status, venue "
-        "FROM trade_postmortem WHERE market_date = ? ORDER BY closed_at", (day.isoformat(),)).fetchall()
+        "SELECT strategy, occ_symbol, quantity, opened_at, closed_at, net, status, venue, why, entry_gap_s, "
+        "exit_gap_s FROM trade_postmortem WHERE market_date = ? ORDER BY closed_at", (day.isoformat(),)).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -1207,8 +1259,10 @@ def noise_label(n: int) -> str:
 
 
 def sample_text(n: int, wins: int, net: float, sessions: int) -> str:
+    """A shadow or what-if sample. Its dollars are modelled from the recorded book with no fee in any row (GA-D22,
+    20 Nov 2026: 369 of 369 rows), so the sentence says "before fees"; the paper net is after fees."""
     days = "one day" if sessions <= 1 else f"{sessions} days"
-    return f"n={n} independent, {wins} wins, net {_money(net)}: {days}, {noise_label(n)}"
+    return f"n={n} independent, {wins} wins, net {_money(net)} before fees: {days}, {noise_label(n)}"
 
 
 ACTIONS = ("loosen", "tighten", "keep", "off", "already_off", "paper")
@@ -1461,7 +1515,28 @@ def _act_bar_holds_every_view(settings: Mapping[str, Any]) -> str | None:
         return None
     return (f"every view stayed under the act bar ({bar:g}) and, under live money, the chart cap holds a "
             f"chart-carried view to {ceiling:.3g} ({CHART_CAP_RATIO:g} x the bar), so no step of a desk setting can "
-            "lift one over it; that needs a code change (a shadow-only act threshold), not a setting")
+            f"lift one over it; {_desk_shadow_bar_state(settings)}")
+
+
+def _desk_shadow_bar_state(settings: Mapping[str, Any]) -> str:
+    """The desk's own shadow bar (DESK-SHADOW-BAR, 18 Nov 2026), said as the settings read. It is a setting and a
+    record-only one: a view under the act bar that reaches it is written as a what-if row, never ordered. The
+    sentence used to say a shadow-only threshold "needs a code change"; it was built. The key names come from
+    ``tbot.learning.shadow`` (the guard ``tests/test_desk_shadow_bar_config.py`` lets those literals live only in the
+    files it lists)."""
+    from tbot.learning.shadow import DESK_SHADOW_BAR_KEY, DESK_SHADOW_ENABLED_KEY
+
+    switch = settings.get(DESK_SHADOW_ENABLED_KEY)
+    bar = settings.get(DESK_SHADOW_BAR_KEY)
+    bar_text = f"{bar:g}" if isinstance(bar, int | float) and not isinstance(bar, bool) else "unread"
+    if switch is True:
+        return (f"the desk's shadow bar is ON ({DESK_SHADOW_BAR_KEY} {bar_text}): a view under the act "
+                "bar that reaches it is already recorded as a what-if row, record only")
+    if switch is False:
+        return (f"the desk's shadow bar is OFF ({DESK_SHADOW_ENABLED_KEY} false); turning it on is a setting "
+                f"that records those views as what-if rows from {DESK_SHADOW_BAR_KEY} {bar_text}, record only")
+    return (f"the desk's shadow bar ({DESK_SHADOW_ENABLED_KEY} and {DESK_SHADOW_BAR_KEY}) is a "
+            "setting that records such views as what-if rows; its value was not read")
 
 
 def _choose(strategy: str, direction: str, sample: DaySample, funnel: Funnel | None,
@@ -1605,17 +1680,566 @@ def hypothesis_lines(samples: Mapping[str, DaySample], funnels: Mapping[str, Fun
     return out
 
 
+def paper_windows(paper_closed: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """The paper lots whose hold windows are independent (RD20-1, 20 Nov 2026): a lot counts only when its hold
+    window does not overlap the previous kept lot's, by ``tbot.learning.shadow.independent_rows``. A lot whose
+    two stamps cannot be read is left out of the kept set (and is still a lot)."""
+    def stamp(key: str):
+        def read(row: Mapping[str, Any]) -> dt.datetime:
+            value = _aware(row.get(key))
+            if value is None:
+                raise ValueError(key)                   # no usable stamp: not a window
+            return value
+        return read
+
+    return independent_windows(paper_closed, opened=stamp("opened_at"), closed=stamp("closed_at"))
+
+
+def _why_text(raw: object) -> str:
+    """The reasons a post-mortem stored (a JSON list of sentences), exactly as stored."""
+    if raw is None or raw == "":
+        return "no reason stored"
+    try:
+        value = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return str(raw)
+    if isinstance(value, list):
+        return "; ".join(str(v) for v in value) or "no reason stored"
+    return str(value)
+
+
+def _gap_text(label: str, gap: object) -> str:
+    if isinstance(gap, int | float) and not isinstance(gap, bool) and math.isfinite(gap):
+        return f"{label} quote {gap:.0f} s before the fill"
+    return f"{label} gap not recorded"
+
+
+def postmortem_gap_lines(paper_closed: Sequence[Mapping[str, Any]], unreadable: bool = False) -> list[str]:
+    """The paper lots whose cost breakdown is missing or partial, with the reason each post-mortem stored (RD20-2,
+    20 Nov 2026: 3 of 15 same-day lots were ``unavailable`` because the nearest earlier quote was older than the
+    post-mortem's ceiling, and the review counted them complete). The net of such a lot is still right: it comes
+    from the fills. Only the move, decay and spread split is missing."""
+    if unreadable:
+        return ["Paper cost breakdowns: the post-mortems could not be read, so none is called complete."]
+    if not paper_closed:
+        return ["Paper cost breakdowns: no closed lot, so no post-mortem."]
+    counts = Counter(str(r.get("status") or "unknown") for r in paper_closed)
+    head = (f"Paper cost breakdowns (post-mortem): {len(paper_closed)} closed lot(s): {counts.get('complete', 0)} "
+            f"complete, {counts.get('partial', 0)} partial, {counts.get('unavailable', 0)} unavailable")
+    other = {k: n for k, n in counts.items() if k not in ("complete", "partial", "unavailable")}
+    if other:
+        head += ", " + ", ".join(f"{n} {k}" for k, n in sorted(other.items()))
+    gaps = [r for r in paper_closed if r.get("status") != "complete"]
+    if not gaps:
+        return [head + "; no unavailable or partial post-mortem."]
+    out = [head + "."]
+    for r in gaps:
+        net = r.get("net")
+        net_text = f"net {_money(net)}" if isinstance(net, int | float) else "net not recorded"
+        out.append(f"  - {r.get('occ_symbol')} ({r.get('status')}): {net_text}; {_gap_text('entry', r.get('entry_gap_s'))}, "
+                   f"{_gap_text('exit', r.get('exit_gap_s'))}; {_why_text(r.get('why'))}.")
+    out.append("  - The net of these lots is still right (it comes from the fills); only the move, decay and spread "
+               "split is missing. The post-mortem's quote-gap ceiling is not widened by this report: that is the "
+               "operator's decision.")
+    return out
+
+
+MOVE_BUCKETS = ((0.005, "under 0.5%"), (0.01, "0.5% to 1%"), (0.02, "1% to 2%"), (0.03, "2% to 3%"),
+                (math.inf, "3% or more"))
+"""Upper bound (exclusive) and label of each size-of-move bucket of the drive's what-if table (S-C4). A move exactly
+on an edge goes to the larger bucket; the sign is the side and is ignored here."""
+
+
+def move_bucket(move: object) -> str | None:
+    """The bucket of a move from the open (a fraction, signed), or ``None`` when it is missing or not a finite number."""
+    if isinstance(move, bool) or not isinstance(move, int | float) or not math.isfinite(move):
+        return None
+    size = abs(float(move))
+    return next(label for bound, label in MOVE_BUCKETS if size < bound)
+
+
+def load_move_features(conn: sqlite3.Connection) -> dict[tuple[dt.datetime, str, str], float]:
+    """``(cycle_at, occ_symbol, signal) -> od_move`` for every opening-drive feature row with a move. The move is
+    the fraction of the official open at the fire (``shadow_decision_features.od_move``). Raises ``sqlite3.Error``."""
+    out: dict[tuple[dt.datetime, str, str], float] = {}
+    for row in conn.execute("SELECT cycle_at, occ_symbol, signal, od_move FROM shadow_decision_features "
+                            "WHERE od_move IS NOT NULL"):
+        at = _aware(row["cycle_at"])
+        if at is not None and isinstance(row["od_move"], int | float):
+            out[(at, str(row["occ_symbol"]), str(row["signal"]))] = float(row["od_move"])
+    return out
+
+
+def _gradient_block(label: str, rows: Sequence[PredictionRow],
+                    features: Mapping[tuple[dt.datetime, str, str], float]) -> list[str]:
+    graded = [r for r in rows if is_graded(r)]
+    if not graded:
+        return [f"{label}: no graded drive what-if row."]
+    cells: dict[str, list[PredictionRow]] = {}
+    unknown = 0
+    for r in graded:
+        move = features.get((r.cycle_at.astimezone(dt.UTC), r.occ_symbol, r.signal))
+        bucket = move_bucket(move)
+        if bucket is None:
+            unknown += 1
+            continue
+        cells.setdefault(bucket, []).append(r)
+
+    def windows(group: Sequence[PredictionRow]) -> tuple[int, int, float]:
+        kept = independent_rows(group)
+        return len(kept), sum(1 for r in kept if (r.pnl_dollars or 0.0) > 0), round(
+            sum(r.pnl_dollars or 0.0 for r in kept), 2)
+
+    out = [f"{label}: {len(graded)} graded row(s)."]
+    for _, name in MOVE_BUCKETS:
+        group = cells.get(name)
+        if not group:
+            continue
+        wins = sum(1 for r in group if (r.pnl_dollars or 0.0) > 0)
+        n_win, k_win, net_win = windows(group)
+        calls = [r for r in group if r.right == "C"]
+        puts = [r for r in group if r.right == "P"]
+        out.append(
+            f"  - {name}: {len(group)} row{'' if len(group) == 1 else 's'} ({wins} W / {len(group) - wins} L), raw net "
+            f"{_money(round(sum(r.pnl_dollars or 0.0 for r in group), 2))}, {n_win} independent "
+            f"window{'' if n_win == 1 else 's'} ({k_win} win{'' if k_win == 1 else 's'}), independent net "
+            f"{_money(net_win)} ({noise_label(n_win)}); calls {len(calls)} row{'' if len(calls) == 1 else 's'} "
+            f"({windows(calls)[0]} window(s)), puts {len(puts)} row{'' if len(puts) == 1 else 's'} "
+            f"({windows(puts)[0]} window(s)).")
+    if unknown:
+        out.append(f"  - {unknown} row(s) with no recorded move are not in any bucket.")
+    return out
+
+
+def what_if_gradient_lines(today: Sequence[PredictionRow], through: Sequence[PredictionRow],
+                           features: Mapping[tuple[dt.datetime, str, str], float] | None,
+                           day: dt.date) -> list[str]:
+    """The drive's graded what-if rows by size of move at the fire and by side, for the day and through the day
+    (S-C4, 20 Nov 2026). Raw rows overstate (overlapping holds), so each bucket also shows its independent windows,
+    swept on the bucket's own rows. **Evidence for a record, never a tuning sample:** five buckets are a forking path
+    that was looked at without correction, the days are one regime, and nothing in the review's tuning rule reads this."""
+    head = ("What-if gradient: the drive's graded what-if rows by size of move from the open at the fire and by side "
+            "(evidence, never a tuning sample; five buckets are a forking path; one regime; before fees)")
+    if features is None:
+        return [f"{head}: the decision features could not be read, so no row is placed in a bucket."]
+    return [head + ".", *_gradient_block(f"Today, {day:%a %d %b}", today, features),
+            *_gradient_block(f"Through {day:%a %d %b}, every graded drive what-if row", through, features)]
+
+
+def load_fill_spreads(conn: sqlite3.Connection, day: dt.date) -> list[tuple[str, float | None, dt.date, str]]:
+    """``(side, spread, Eastern date, order id)`` for every Webull fill through ``day``: ``buy`` for a positive quantity,
+    ``sell`` for a negative one, and the spread at the fill in dollars a share, ``None`` when it was not recorded or
+    was an estimate (a spread measured against a later quote, not the book the decision was priced from).
+    Raises ``sqlite3.Error``."""
+    out: list[tuple[str, float | None, dt.date, str]] = []
+    for row in conn.execute("SELECT order_id, qty, spread_at_fill, spread_estimated, filled_at FROM fill "
+                            "WHERE venue = 'webull'"):
+        at = _aware(row["filled_at"])
+        if at is None or at.astimezone(ET).date() > day or not row["qty"]:
+            continue
+        spread = row["spread_at_fill"]
+        usable = (isinstance(spread, int | float) and math.isfinite(spread) and spread >= 0
+                  and not row["spread_estimated"])
+        out.append(("buy" if row["qty"] > 0 else "sell", float(spread) if usable else None, at.astimezone(ET).date(),
+                    str(row["order_id"])))
+    return out
+
+
+def _spread_block(label: str, fills: Sequence[tuple[str, float | None, dt.date, str]]) -> str:
+    entry = [f[1] for f in fills if f[0] == "buy" and f[1] is not None]
+    exit_ = [f[1] for f in fills if f[0] == "sell" and f[1] is not None]
+    left_out = sum(1 for f in fills if f[1] is None)
+    if not entry and not exit_:
+        return f"{label}: no Webull fill with a spread" + (f" ({left_out} estimated or missing spread(s) left out)" if left_out else "")
+    mean_in = sum(entry) / len(entry) if entry else None
+    mean_out = sum(exit_) / len(exit_) if exit_ else None
+    text = (f"{label}: entry mean {'$' + format(mean_in, '.2f') if mean_in is not None else 'not read'} (n={len(entry)}), "
+            f"exit mean {'$' + format(mean_out, '.2f') if mean_out is not None else 'not read'} (n={len(exit_)})")
+    if mean_in and mean_out is not None:
+        text += f", exit {mean_out / mean_in:.1f} times entry"
+        text += f"; half of each side is about ${(mean_in + mean_out) / 2 * 100:.2f} a round trip a contract"
+    else:
+        text += "; no ratio (a side is missing or its mean is zero)"
+    if left_out:
+        text += f"; {left_out} estimated or missing spread(s) left out"
+    return text + "."
+
+
+def spread_lines(fills: Sequence[tuple[str, float | None, dt.date, str]] | None, day: dt.date,
+                 order_ids: Collection[str] | None = None) -> list[str]:
+    """Entry and exit spread at the fill, for the day and through it (GA-C17, 19 Nov 2026: the exit paid $0.386 a
+    share against $0.214 at entry, 1.8 times, n=21 each; 1.35 times without the three open-gap exits the same-day rule
+    removes). **Report only:** a passive order is the one way to pay less and is a dead family
+    (``passive_limit_orders``); nothing here proposes a change. ``None`` says the fills could not be read.
+
+    ``order_ids`` restricts the figures to the orders of the paper ``long_term`` lots (the audit's own definition,
+    n=21 each on 19 Nov); without it every Webull fill counts, the cheap contracts of October among them."""
+    which = ("the paper long_term lots' fills" if order_ids is not None else "every Webull paper fill")
+    head = f"Fill spreads ({which}, spread at the fill in dollars a share, report only)"
+    if fills is None:
+        return [f"{head}: the fills could not be read, so no spread is shown."]
+    chosen = [f for f in fills if order_ids is None or f[3] in order_ids]
+    return [head + ":", f"  - {_spread_block('Today, ' + format(day, '%a %d %b'), [f for f in chosen if f[2] == day])}",
+            f"  - {_spread_block('Through ' + format(day, '%a %d %b') + ', every one', chosen)}"]
+
+
+def long_term_order_ids(trips: Sequence[Any] | None) -> set[str] | None:
+    """The entry and exit order ids of the paper ``long_term`` lots closed on the Webull venue, or ``None`` when the
+    round trips were not read (the spread line then counts every Webull fill and says so)."""
+    if trips is None:
+        return None
+    ids: set[str] = set()
+    for t in trips:
+        if getattr(t, "venue", None) == "webull" and str((t.why_bought or {}).get("strategy") or "") == "long_term":
+            ids.update(str(o) for o in (t.entry_order_id, t.exit_order_id) if o)
+    return ids
+
+
+def _is_overnight(trip: Any) -> bool:
+    """A lot opened on an earlier Eastern day than the one it closed on."""
+    return trip.opened_at.astimezone(ET).date() != trip.closed_at.astimezone(ET).date()
+
+
+def _lot_stats(label: str, lots: Sequence[Any], days: int | None = None) -> str:
+    """Wins, losses, average win and loss, the break-even win rate and the actual one for ``lots``, with the number
+    of independent hold windows beside the lots (RD20-1) and the floor word judged on the windows."""
+    if not lots:
+        return f"{label}: no lot."
+    wins = [t.net for t in lots if t.won]
+    losses = [-t.net for t in lots if not t.won]
+    windows = len(independent_windows(lots, opened=lambda t: t.opened_at, closed=lambda t: t.closed_at))
+    span = f" on {days} day{'' if days == 1 else 's'}" if days is not None else ""
+    text = (f"{label}: {len(lots)} lot{'' if len(lots) == 1 else 's'}{span}, {len(wins)} win{'' if len(wins) == 1 else 's'}, "
+            f"{len(losses)} loss{'' if len(losses) == 1 else 'es'}")
+    if wins and losses:
+        avg_win, avg_loss = sum(wins) / len(wins), sum(losses) / len(losses)
+        text += (f"; average win {_money(round(avg_win, 2))}, average loss {_money(round(avg_loss, 2))}; break-even "
+                 f"win rate {avg_loss / (avg_win + avg_loss):.1%} (the win rate at which these two averages net zero; "
+                 "not a forecast)")
+    elif wins:
+        text += f"; average win {_money(round(sum(wins) / len(wins), 2))}; no loser, so no break-even win rate"
+    elif losses:
+        text += f"; average loss {_money(round(sum(losses) / len(losses), 2))}; no winner, so no break-even win rate"
+    text += (f"; actual win rate {len(wins) / len(lots):.0%}; {windows} independent window{'' if windows == 1 else 's'} "
+             f"({floor_word(windows, 1)})")
+    return text + "."
+
+
+def break_even_lines(trips: Sequence[Any] | None, day: dt.date) -> list[str]:
+    """Break-even win rate, actual win rate and the operator Sells' net for the paper ``long_term`` lots, for the day
+    and leave-one-day-out (every other day) side by side (GA-C22, 19 Nov 2026). Overnight lots are a different
+    strategy and are left out of every figure and counted once, apart. Lots are those closed on the Webull venue and
+    tagged ``long_term``; the net is after fees. Evidence for a record: under 30 independent windows every figure is
+    insufficient, and a day's break-even rests on its own few lots."""
+    head = ("Break-even and operator Sells (paper long_term lots after fees; overnight lots are left out of every "
+            "figure and counted last; leave-one-day-out = every other day)")
+    if trips is None:
+        return [f"{head}: not read (no round trips were given)."]
+    mine = [t for t in trips if getattr(t, "venue", None) == "webull"
+            and str((t.why_bought or {}).get("strategy") or "") == "long_term"]
+    if not mine:
+        return [f"{head}: no closed long_term lot."]
+    same_day = [t for t in mine if not _is_overnight(t)]
+    overnight = [t for t in mine if _is_overnight(t)]
+    today = [t for t in same_day if t.closed_on == day]
+    other = [t for t in same_day if t.closed_on != day]
+
+    def operator(lots: Sequence[Any]) -> list[Any]:
+        return [t for t in lots if str((t.why_sold or {}).get("reason") or "") == OPERATOR_SELL_REASON]
+
+    def sells(lots: Sequence[Any]) -> str:
+        chosen = operator(lots)
+        return f"{len(chosen)} lot{'' if len(chosen) == 1 else 's'}, net {_money(round(sum(t.net for t in chosen), 2))}"
+
+    out = [head + ":",
+           f"  - {_lot_stats('Today, ' + format(day, '%a %d %b'), today)}",
+           f"  - {_lot_stats('Every other day', other, len({t.closed_on for t in other}))}",
+           f"  - Operator Sells (each lot sold at its own bid): today {sells(today)}; every other day {sells(other)}."]
+    if overnight:
+        out.append(f"  - Overnight lots, left out: {len(overnight)} lot{'' if len(overnight) == 1 else 's'}, net "
+                   f"{_money(round(sum(t.net for t in overnight), 2))}.")
+    return out
+
+
+ENTRY_QUOTE_KEYS = ("quote_age_s", "quote_stamp", "carried", "book_tier")
+"""The keys G2's writer adds to ``meta.long_term`` of an entry order (RD20-4, 20 Nov 2026): how old the chain row's
+quote was at the pick, its stamp, whether the row was a carried warm-cache copy, and the band it came from (``hot``
+or ``warm``). An order written before that build has none of them and reads "unknown"."""
+
+QUOTE_AGE_BUCKETS = ((30.0, "30 s or less"), (120.0, "31 to 120 s"), (300.0, "121 to 300 s"),
+                     (math.inf, "over 300 s"))
+"""Upper bound (inclusive) and label of each quote-age bucket: the exits' 30 s bound, the post-mortem's two-cycle
+120 s, R9's 300 s."""
+
+_ENTRY_FILLED = frozenset({"filled", "partially_filled"})
+_ENTRY_CANCELLED = frozenset({"cancelled", "expired"})
+
+
+def load_entry_orders(conn: sqlite3.Connection, day: dt.date) -> list[dict[str, Any]]:
+    """The ``long_term`` ENTRY orders of the Eastern ``day`` on the Webull paper venue, from ``order_events``: the
+    ledger's word for the order's end (``filled``, ``cancelled`` ...) and the ``meta.long_term`` keys of
+    :data:`ENTRY_QUOTE_KEYS`, ``None`` where an older order never wrote them. An exit order, another strategy's order,
+    a simulator order and another day's order are left out. Raises ``sqlite3.Error`` when the table cannot be read.
+
+    **One entry per ORDER, not per event** (review finding V10). An order written more than once (a partial fill, then
+    the fill; an acceptance, then the fill) is one order: its end is the LAST event it has, and its keys come from the
+    latest event that carried ``meta.long_term`` (the later event may carry no meta at all). Today every order has one
+    event, so the count was right by accident."""
+    lo = (dt.datetime.combine(day, dt.time(0, 0), tzinfo=ET) - dt.timedelta(days=1)).astimezone(dt.UTC).isoformat()
+    hi = (dt.datetime.combine(day + dt.timedelta(days=2), dt.time(0, 0), tzinfo=ET)).astimezone(dt.UTC).isoformat()
+    rows = conn.execute(
+        "SELECT order_id, event_type, payload_json, occurred_at, venue FROM order_events "
+        "WHERE recorded_at >= ? AND recorded_at < ? ORDER BY event_id", (lo, hi)).fetchall()
+    last_event: dict[str, str] = {}
+    entries: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if row["venue"] != "webull":
+            continue
+        order_id = str(row["order_id"])
+        last_event[order_id] = str(row["event_type"])
+        at = _aware(row["occurred_at"])
+        try:
+            meta = (json.loads(row["payload_json"]) or {}).get("meta") or {}
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if at is None or not isinstance(meta, dict) or meta.get("exit") or meta.get("strategy") != "long_term":
+            continue
+        detail = meta.get("long_term")
+        detail = detail if isinstance(detail, dict) else {}
+        first = entries.get(order_id, {}).get("at", at)
+        entries[order_id] = {"order_id": order_id, "at": first, **{key: detail.get(key) for key in ENTRY_QUOTE_KEYS}}
+    return [{**entry, "event": last_event[order_id]} for order_id, entry in entries.items()
+            if entry["at"].astimezone(ET).date() == day]
+
+
+def _orders(n: int) -> str:
+    return f"{n} order" + ("" if n == 1 else "s")
+
+
+def _age_bucket(value: object) -> str:
+    """The quote-age bucket label, or ``unknown`` for a missing, non-numeric, negative or non-finite age."""
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) or value < 0:
+        return "unknown"
+    return next(label for bound, label in QUOTE_AGE_BUCKETS if value <= bound)
+
+
+def cancel_lines(orders: Sequence[Mapping[str, Any]] | None) -> list[str]:
+    """Entry orders, fills and cancels by quote age and by band (RD20-4's reader). ``None`` says the table could
+    not be read. An order with no age or band key counts under "unknown", never as fresh and never as zero."""
+    head = "Entry orders (long_term)"
+    if orders is None:
+        return [f"{head}: the order events could not be read, so no cancel figure is shown."]
+    if not orders:
+        return [f"{head}: no long_term entry order on this day."]
+
+    def tally(group: Sequence[Mapping[str, Any]]) -> str:
+        filled = sum(1 for o in group if o["event"] in _ENTRY_FILLED)
+        cancelled = sum(1 for o in group if o["event"] in _ENTRY_CANCELLED)
+        return f"{_orders(len(group))}, {filled} filled, {cancelled} cancelled"
+
+    filled = sum(1 for o in orders if o["event"] in _ENTRY_FILLED)
+    cancelled = sum(1 for o in orders if o["event"] in _ENTRY_CANCELLED)
+    rejected = sum(1 for o in orders if o["event"] == "rejected")
+    ratio = (f"{cancelled / filled:.1f} cancels a fill" if filled else
+             ("no fill" if cancelled else "no cancel"))
+    out = [f"{head}: {len(orders)} entry order{'' if len(orders) == 1 else 's'}, {filled} filled, {cancelled} "
+           f"cancelled, {rejected} rejected ({ratio})."]
+    if not any(o.get("quote_age_s") is not None or o.get("book_tier") is not None for o in orders):
+        out.append(f"  - none of the {len(orders)} entry orders carries quote_age_s or book_tier (written only by a "
+                   "build that carries RD20-4), so cancels by quote age and by band are unknown, not zero.")
+        return out
+    by_age: dict[str, list[Mapping[str, Any]]] = {}
+    for o in orders:
+        by_age.setdefault(_age_bucket(o.get("quote_age_s")), []).append(o)
+    parts = [f"{label}: {tally(by_age.get(label, []))}" for _, label in QUOTE_AGE_BUCKETS]
+    parts.append(f"unknown: {tally(by_age.get('unknown', []))}")
+    out.append("  - By the age of the quote at the pick: " + "; ".join(parts) + ".")
+    by_band: dict[str, list[Mapping[str, Any]]] = {}
+    for o in orders:
+        tier = o.get("book_tier")
+        by_band.setdefault(tier if tier in ("hot", "warm") else "unknown", []).append(o)
+    band = [f"{name if name != 'unknown' else 'band unknown'}: {tally(by_band[name])}"
+            for name in ("hot", "warm", "unknown") if name in by_band]
+    out.append("  - By band: " + "; ".join(band) + ".")
+    carried = Counter("yes" if o.get("carried") is True else "no" if o.get("carried") is False else "not stated"
+                      for o in orders)
+    out.append(f"  - Priced off a carried (cached) warm copy: {carried.get('yes', 0)} yes, {carried.get('no', 0)} no, "
+               f"{carried.get('not stated', 0)} not stated.")
+    return out
+
+
+OPERATOR_SELL_REASON = "operator_manual"
+"""``ExitReason.OPERATOR_MANUAL.value``: the reason an order carries when the operator's Sell closed the lot. Typed
+here because the review does not import the exit code; ``tests/test_eod_review_excursions.py`` compares the two."""
+
+FRESH_QUOTE_AGE_S = 30.0
+"""The exits' own bound on a bid they sell off (``ExitRules.trail_max_quote_age_s``): a bid with no age, a negative
+age or an age over this is not a bid a rule may act on. Typed here (the review does not import the exit code);
+``tests/test_eod_review_excursions.py`` compares it with the rule's value."""
+
+
+def _fraction(settings: Mapping[str, Any], key: str, *, upper: float | None = None) -> float | None:
+    """A finite fraction from the effective settings, or ``None``: an unreadable value is never guessed."""
+    value = settings.get(key)
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) or value <= 0:
+        return None
+    if upper is not None and value >= upper:
+        return None
+    return float(value)
+
+
+def _pct(value: float) -> str:
+    return f"{value:+.1%}"
+
+
+def _clock_et(at: dt.datetime) -> str:
+    return f"{at.astimezone(ET):%H:%M:%S} ET"
+
+
+def _lot_line(trip: Any, samples: Sequence[tuple[dt.datetime, float | None, float | None]],
+              after: Sequence[tuple[float, float | None]], stop: float | None, target: float | None) -> tuple[str, float | None]:
+    """One lot's line, and its distance to the stop line in fractions of the price paid (``None`` when unknown)."""
+    entry = float(trip.entry_price)
+    strategy = str((trip.why_bought or {}).get("strategy") or "unattributed")
+    reason = str((trip.why_sold or {}).get("reason") or "unknown")
+    operator = reason == OPERATOR_SELL_REASON
+    sold = (f"{'sold by the operator Sell' if operator else 'sold'} at ${trip.exit_price:.2f} "
+            f"({_pct((trip.exit_price - entry) / entry)}) at {_clock_et(trip.closed_at)}"
+            f"{'' if operator else f' ({reason})'}")
+    head = f"  - {trip.occ_symbol} ({strategy}), paid ${entry:.2f}, held {trip.held_minutes:.0f} min, {sold}"
+    if not samples:
+        return head + "; no position snapshot was recorded for this lot, so its path is unknown.", None
+    bids = [(at, bid, age) for at, bid, age in samples if bid is not None]
+    parts = [f"{len(samples)} sample(s), {len(bids)} with a bid"]
+    gap: float | None = None
+    if bids:
+        low = min(bids, key=lambda b: b[1])
+        high = max(bids, key=lambda b: b[1])
+        low_text = f"low ${low[1]:.2f} ({_pct((low[1] - entry) / entry)}) at {_clock_et(low[0])}"
+        if stop is not None:
+            line = entry * (1.0 - stop)
+            gap = (low[1] - line) / entry
+            where = (f"${low[1] - line:.2f} above it" if low[1] > line else f"${line - low[1]:.2f} through it")
+            low_text += f", stop line ${line:.2f} (-{stop:.0%}): the low sat {where}"
+        parts.append(low_text)
+        parts.append(f"high ${high[1]:.2f} ({_pct((high[1] - entry) / entry)})")
+    if target is not None:
+        fresh = [(at, bid) for at, bid, age in bids
+                 if age is not None and 0.0 <= age <= FRESH_QUOTE_AGE_S and (bid - entry) / entry >= target]
+        if fresh:
+            at, bid = min(fresh, key=lambda f: f[0])
+            parts.append(f"first fresh printed bid at the target ${bid:.2f} ({_pct((bid - entry) / entry)}) at "
+                         f"{_clock_et(at)}, sold {max((trip.closed_at - at).total_seconds(), 0.0):.0f} s later")
+        else:
+            parts.append("no fresh printed bid reached the target before the sale")
+        if operator:
+            level = entry * (1.0 + target)
+            reached = [(minutes, bid) for minutes, bid in after if bid is not None and (bid - entry) / entry >= target]
+            if reached:
+                minutes, bid = min(reached, key=lambda r: r[0])
+                parts.append(f"after the sale the bid first reached the target level ${level:.2f} at ${bid:.2f}, "
+                             f"{minutes:.0f} min later (hindsight, not a fill)")
+            elif after:
+                parts.append(f"after the sale the bid did not reach the target level ${level:.2f} in {len(after)} "
+                             "sample(s) (hindsight, not a fill)")
+            else:
+                parts.append("no post-exit sample was recorded, so the rule path after the sale is unknown")
+    elif strategy != "long_term":
+        parts.append(f"the stop and target rules of {strategy} are not read here")
+    return head + "; " + "; ".join(parts) + ".", gap
+
+
+def excursion_lines(conn: sqlite3.Connection, day: dt.date, trips: Sequence[Any] | None,
+                    settings: Mapping[str, Any]) -> list[str]:
+    """Per paper lot closed on ``day``: how near it came to its stop, how high it went, when a fresh printed bid
+    first stood at the target and how long the sale took, and for an operator Sell where the bid went after it
+    (RD20-3, 20 Nov 2026). Read from ``position_price_snapshot`` (the lot's own bids while held) and
+    ``post_exit_price_trace``. The lines are hindsight about a path, never a fill and never a rule: the stop and
+    target levels are the ``long_term`` exit rules' own (``long_term_stop_fraction``,
+    ``long_term_take_profit_fraction``), read from the effective settings and never guessed."""
+    head = "Per-lot excursions (bids while held; after-sale bids are hindsight, not a fill)"
+    if trips is None:
+        return [f"{head}: not read (no round trips were given)."]
+    lots = sorted((t for t in trips if getattr(t, "venue", None) == "webull" and t.closed_on == day),
+                  key=lambda t: t.closed_at)
+    if not lots:
+        return [f"{head}: no closed lot."]
+    stop = _fraction(settings, "long_term_stop_fraction", upper=1.0)
+    target = _fraction(settings, "long_term_take_profit_fraction")
+    try:
+        lo = min(t.opened_at for t in lots).astimezone(dt.UTC).isoformat()
+        hi = (max(t.closed_at for t in lots) + dt.timedelta(minutes=1)).astimezone(dt.UTC).isoformat()
+        occs = sorted({t.occ_symbol for t in lots})
+        marks = ",".join("?" for _ in occs)
+        snap_rows = conn.execute(
+            f"SELECT occ_symbol, cycle_at, bid, quote_age_s FROM position_price_snapshot "
+            f"WHERE occ_symbol IN ({marks}) AND cycle_at >= ? AND cycle_at <= ? ORDER BY cycle_at",
+            (*occs, lo, hi)).fetchall()
+        post_rows = conn.execute(
+            f"SELECT occ_symbol, closed_at, minutes_since_exit, bid FROM post_exit_price_trace "
+            f"WHERE occ_symbol IN ({marks}) AND closed_at >= ? AND closed_at <= ? ORDER BY minutes_since_exit",
+            (*occs, lo, hi)).fetchall()
+    except sqlite3.Error as exc:
+        return [f"{head}: could not be read ({type(exc).__name__}: {exc}); nothing is shown as zero."]
+    snaps: dict[str, list[tuple[dt.datetime, float | None, float | None]]] = {}
+    for r in snap_rows:
+        at = _aware(r["cycle_at"])
+        if at is not None:
+            snaps.setdefault(r["occ_symbol"], []).append((at, r["bid"], r["quote_age_s"]))
+    posts: dict[str, list[tuple[dt.datetime, float, float | None]]] = {}
+    for r in post_rows:
+        closed = _aware(r["closed_at"])
+        if closed is not None:
+            posts.setdefault(r["occ_symbol"], []).append((closed, float(r["minutes_since_exit"]), r["bid"]))
+    out = [f"{head}: {len(lots)} closed lot(s)"
+           + ("" if stop is not None else "; the stop fraction was not readable, so no stop line is drawn")
+           + ("" if target is not None else "; the take-profit fraction was not readable, so no target is read")
+           + "."]
+    nearest: tuple[float, str] | None = None
+    for trip in lots:
+        mine = [(at, bid, age) for at, bid, age in snaps.get(trip.occ_symbol, [])
+                if trip.opened_at - dt.timedelta(minutes=1) <= at <= trip.closed_at]
+        after = [(minutes, bid) for closed, minutes, bid in posts.get(trip.occ_symbol, [])
+                 if abs((closed - trip.closed_at).total_seconds()) <= 120.0]
+        is_long_term = str((trip.why_bought or {}).get("strategy") or "") == "long_term"
+        line, gap = _lot_line(trip, mine, after, stop if is_long_term else None, target if is_long_term else None)
+        out.append(line)
+        if gap is not None and (nearest is None or gap < nearest[0]):
+            nearest = (gap, trip.occ_symbol)
+    if nearest is not None and stop is not None:
+        out.append(f"  - nearest to its stop: {nearest[1]}, its lowest bid sat {nearest[0]:+.1%} of the price paid "
+                   f"from the -{stop:.0%} line.")
+    return out
+
+
+def _lots(n: int) -> str:
+    return f"{n} closed lot" + ("" if n == 1 else "s")
+
+
 def paper_lines(paper_closed: Sequence[Mapping[str, Any]], funnel: Funnel | None,
                 unreadable: bool = False) -> list[str]:
     """Paper (``long_term``) is not tuned by this review: the line says what happened and that it needs
-    the operator's word. No key and no value is ever named for a paper setting."""
+    the operator's word. No key and no value is ever named for a paper setting.
+
+    Lots and independent windows are shown side by side (RD20-1): 8 lots held at the same time are not 8
+    independent trades, and the floor word is judged on the windows."""
     if unreadable:
         today = "the closed trades could not be read"
     else:
         net = [r.get("net") for r in paper_closed if r.get("net") is not None]
         unknown = len(paper_closed) - len(net)
-        today = (f"{len(paper_closed)} closed trade(s), net {_money(round(sum(net), 2))}" if paper_closed
-                 else "no closed trade")
+        if not paper_closed:
+            today = "no closed trade"
+        else:
+            kept = paper_windows(paper_closed)
+            kept_net = [r.get("net") for r in kept if r.get("net") is not None]
+            if kept:
+                windows = (f"{len(kept)} independent window{'' if len(kept) == 1 else 's'} "
+                           f"({floor_word(len(kept), 1)}), net {_money(round(sum(kept_net), 2))} for the windows only")
+            else:
+                windows = "no independent window could be read"
+            today = (f"{_lots(len(paper_closed))}, net {_money(round(sum(net), 2))} after fees for the lots; "
+                     f"{windows}")
         if unknown:
             today += f" ({unknown} with no recorded net)"
     blockers = ""
@@ -1692,6 +2316,198 @@ class DayReview:
     trades_by_kind: Sequence[str]
     bar_source: str | None
     notes: Sequence[str]
+    what_if_silence: Sequence[str] = ()
+    """Lines on the drive's what-if recorder: fires, rows and cycles with a fire and no row (S-C2)."""
+    mirror: Sequence[str] = ()
+    """The Postgres mirror's failure windows of the day, from the bot's log (RD20-5)."""
+    postmortem: Sequence[str] = ()
+    """The paper lots whose cost breakdown is missing or partial, with the stored reason (RD20-2)."""
+    excursions: Sequence[str] = ()
+    """The per-lot excursion and rule-path table (RD20-3)."""
+    cancels: Sequence[str] = ()
+    """Entry orders, fills and cancels by quote age and band (RD20-4's reader)."""
+    gradient: Sequence[str] = ()
+    """The drive's what-if rows by size of move and side (S-C4)."""
+    spreads: Sequence[str] = ()
+    """Entry and exit spread at the fill (GA-C17)."""
+    break_even: Sequence[str] = ()
+    """Break-even win rate and operator-Sell net, the day against every other day (GA-C22)."""
+
+
+# ---------------------------------------------------------------------------- the bot's own log
+
+MIRROR_FAILURE_FORMAT = "mirror stopped on %s: %d of %d rows refused (%s)"
+MIRROR_CONNECTED_TEXT = "Postgres mirror connected"
+MIRROR_COPIED_FORMAT = "mirrored %d local rows to Postgres"
+"""The three sentences of ``tbot.storage.postgres`` (and ``app.py``, for the connected line with a queue size) the
+review reads. ``tests/test_eod_review_mirror_windows.py`` fails when the producing code stops writing them."""
+
+MIRROR_FAILURE_PATTERN = (r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ET +WARNING +mirror stopped on (\S+): "
+                          r"(\d+) of (\d+) rows refused \((.*)$")
+"""The failing line's first line. The driver's error text spans several lines, so the closing parenthesis of the
+format is on a later line of the log (checked on the log of 20 Nov: 1,288 failing lines, none ending in ``)``); the
+cause is what the first line holds after the table name."""
+_MIRROR_UP = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ET +INFO +(?:Postgres mirror connected|mirrored \d+ local rows to Postgres)")
+
+
+@dataclass(frozen=True, slots=True)
+class MirrorWindow:
+    """One run of ``mirror stopped`` lines in the bot's log: the local ledger kept every row, only the copy stopped."""
+
+    first: dt.datetime
+    last: dt.datetime
+    lines: int
+    tables: tuple[str, ...]
+    cause: str
+    """The last failing line's own cause, after its table name."""
+    recovered_at: dt.datetime | None
+    """The first line after ``last`` that says the mirror is connected or copied rows; ``None`` when the day's
+    log holds none."""
+
+
+def _log_stamp(text: str) -> dt.datetime:
+    return dt.datetime.strptime(text, "%Y-%m-%d %H:%M:%S").replace(tzinfo=ET)
+
+
+def mirror_windows_from(fails: Sequence[tuple[dt.datetime, str, str]], ups: Sequence[dt.datetime]) -> list[MirrorWindow]:
+    """Group failing lines ``(at, table, cause)`` into windows and attach each window's recovery from ``ups``, the
+    stamps of the lines that say the mirror works. **One outage is the failing lines that share a recovery**: the
+    first line of ``ups`` after each failing line. Two runs with no ``ups`` line between them are one window, however
+    far apart (on 20 Nov the mirror failed at 00:31, said nothing for 40 minutes while the host slept and failed again
+    from 01:11 to 05:59, with no recovery until the 06:00 restart); a line that says the mirror works between two
+    failures, however close, makes two. There is no gap constant: the recovery line is the only rule."""
+    out: list[MirrorWindow] = []
+    ordered_ups = sorted(ups)
+    for at, table, cause in sorted(fails, key=lambda f: f[0]):
+        recovered = next((u for u in ordered_ups if u > at), None)
+        if out and out[-1].recovered_at == recovered:
+            before = out.pop()
+            out.append(MirrorWindow(first=before.first, last=at, lines=before.lines + 1,
+                                    tables=tuple(sorted({*before.tables, table})), cause=cause,
+                                    recovered_at=recovered))
+        else:
+            out.append(MirrorWindow(first=at, last=at, lines=1, tables=(table,), cause=cause,
+                                    recovered_at=recovered))
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class LogFacts:
+    """What the bot's own log says about one Eastern day, read line by line and only for that day's stamps.
+
+    ``read`` is False when no log was given or it could not be opened: every fact below is then unknown, never
+    zero, and ``note`` says why."""
+
+    read: bool
+    note: str | None = None
+    no_row: Mapping[str, int] = field(default_factory=dict)
+    """Why the drive's what-if recorder left no row, by reason, from its own INFO lines (S-C2)."""
+    mirror_windows: Sequence[MirrorWindow] = ()
+    """The Postgres mirror's failure windows of the day (RD20-5), clipped to the day's own lines."""
+    mirror_lines_total: int = 0
+    mirror_lines_in_session: int = 0
+
+
+def scan_log(path: str | Path | None, day: dt.date) -> LogFacts:
+    """Read ``path`` once, for the lines stamped with ``day`` (Eastern, ``YYYY-MM-DD ... ET``). Read-only; never
+    raises. An unreadable byte is replaced, not fatal."""
+    if path is None:
+        return LogFacts(read=False, note="no log file was given")
+    prefix = f"{day.isoformat()} "
+    no_row: Counter[str] = Counter()
+    fails: list[tuple[dt.datetime, str, str]] = []
+    ups: list[dt.datetime] = []
+    failure = re.compile(MIRROR_FAILURE_PATTERN)
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if not line.startswith(prefix):
+                    continue
+                if "what-if recorder: no row for" in line:
+                    parsed = parse_no_row_line(line)
+                    if parsed is not None:
+                        no_row[parsed.reason] += 1
+                elif "mirror stopped on" in line:
+                    match = failure.match(line.rstrip("\n"))
+                    if match is not None:
+                        table, err = match.group(2), match.group(5).rstrip(")")
+                        cause = err[len(table) + 2:] if err.startswith(f"{table}: ") else err
+                        fails.append((_log_stamp(match.group(1)), table, cause[:200]))
+                elif "Postgres mirror connected" in line or "local rows to Postgres" in line:
+                    match = _MIRROR_UP.match(line)
+                    if match is not None:
+                        ups.append(_log_stamp(match.group(1)))
+    except OSError as exc:
+        return LogFacts(read=False, note=f"the log could not be read ({type(exc).__name__})")
+    session = session_for(day)
+    in_session = (sum(1 for at, _, _ in fails if session.open <= at < session.close)
+                  if session is not None else 0)
+    return LogFacts(read=True, no_row=dict(no_row), mirror_windows=tuple(mirror_windows_from(fails, ups)),
+                    mirror_lines_total=len(fails), mirror_lines_in_session=in_session)
+
+
+def mirror_lines(log: LogFacts | None) -> list[str]:
+    """The Postgres mirror's failure windows for the daily record (RD20-5). Local disk is the primary store
+    (CLAUDE.md section 6), so a failing mirror loses no trade record; the lines say how long the copy was down
+    and when it came back, which the daily record never said (20 Nov: 1,236 lines from 00:31 to 06:00 ET)."""
+    if log is None or not log.read:
+        why = log.note if log is not None and log.note else "no log was given"
+        return [f"Postgres mirror: not read ({why}). Local disk is primary; a failing mirror affects no trade."]
+    if not log.mirror_windows:
+        return ["Postgres mirror: no failure line in the log for this day. Local disk is primary."]
+    out = [f"Postgres mirror: {len(log.mirror_windows)} failure window(s), {log.mirror_lines_total} failure line(s), "
+           f"{log.mirror_lines_in_session} in session. Local disk is primary, so no trade is affected; the copy "
+           "to Postgres was behind for as long as a window lasts."]
+    for w in log.mirror_windows:
+        tables = ", ".join(w.tables)
+        back = (f"recovered at {w.recovered_at:%H:%M:%S} ET" if w.recovered_at is not None
+                else "no recovery line after it in this day's log (never recovered that day, or the log ends)")
+        out.append(f"  - {w.first:%H:%M:%S} to {w.last:%H:%M:%S} ET: {w.lines} failing line(s) on {tables}; "
+                   f"cause (last line): {w.cause}; {back}.")
+    return out
+
+
+def what_if_silence_lines(funnels: Mapping[str, Funnel], streams: Sequence[StreamStats],
+                          log: LogFacts | None) -> list[str]:
+    """The drive's what-if recorder, in cycles (S-C2, 20 Nov 2026: 339 fires, 14 rows, nothing said why).
+
+    A FIRE is a cycle where the drive fired and was refused at the confidence gate (the funnel's
+    ``refused_confidence`` stage); a note cut at the ledger's limit is not counted as one. A ROW is a cycle with a
+    row of the confidence-refusal signal. The difference is the cycles with a fire and no row. The reasons come
+    from the recorder's own log lines; with no log, or lines older than this build, they are unknown."""
+    funnel = funnels.get("opening_drive")
+    fires = funnel.stages.get("refused_confidence", 0) if funnel is not None else 0
+    clipped = funnel.stages.get(UNKNOWN_CLIPPED, 0) if funnel is not None else 0
+    rows = sum(s.rows for s in streams if s.strategy == "opening_drive" and s.label == CONFIDENCE_REFUSAL_SIGNAL)
+    silent = max(fires - rows, 0)
+    most = max(fires + clipped - rows, 0)
+    count = f"{silent} cycles with a fire and no row" if not clipped else (
+        f"{silent} to {most} cycles with a fire and no row")
+    head = (f"**opening_drive what-if recorder**: {fires} cycles where the drive fired and the confidence gate "
+            f"refused it, {rows} with a row, {count}")
+    if rows > fires:
+        head += " (more rows than fires: the stage notes of some cycles were not read)"
+    if clipped:
+        head += (f". {clipped} more note(s) were clipped at the ledger's limit and may or may not be fires, so the "
+                 "count is a range")
+    out = [head + "."]
+    if not silent and not clipped:
+        return out
+    if log is None or not log.read:
+        why = log.note if log is not None and log.note else "no log was given"
+        out.append(f"  - Why: not read ({why}); the recorder's reasons are in the bot's log lines "
+                   "\"what-if recorder: no row for ...\", written only by a build that carries S-C2.")
+        return out
+    named = sum(log.no_row.values())
+    if not named:
+        out.append("  - Why: the log has no \"what-if recorder: no row for ...\" line for this day (a build "
+                   "without S-C2 wrote none), so the reasons are unknown, not zero.")
+        return out
+    reasons = ", ".join(f"{k} {n}" for k, n in sorted(log.no_row.items(), key=lambda kv: (-kv[1], kv[0])))
+    total = f"{silent} to {most}" if clipped else f"{silent}"
+    tail = f"; {max(silent - named, 0)} have no reason line" if (named != silent and not clipped) else ""
+    out.append(f"  - Why, from the recorder's own log lines ({named} of the {total} cycles): {reasons}{tail}.")
+    return out
 
 
 def _clock(value: object) -> str:
@@ -1704,6 +2520,12 @@ def _clock(value: object) -> str:
     return str(value)
 
 
+def _fee_basis(kind: str) -> str:
+    """"after fees" for the paper ledger, "before fees" for every modelled kind (the Trades view's own
+    ``PNL_BASIS``: shadow and what-if rows carry no fee; GA-D22)."""
+    return "after fees" if kind == "paper" else "before fees"
+
+
 def _block_line(name: str, kind: str, block: Mapping[str, Any]) -> str:
     if not block.get("ok", True):
         return f"- {name} / {kind}: could not be read ({block.get('note')})"
@@ -1714,9 +2536,18 @@ def _block_line(name: str, kind: str, block: Mapping[str, Any]) -> str:
     win_rate = counts.get("win_rate")
     label = (noise_label(int(counts.get("independent_n") or 0)) if name in SHADOW_STRATEGIES
              else counts.get("verdict", INSUFFICIENT))
+    if kind == "paper" and counts.get("lots") is not None:
+        # RD20-1: lots (real money) and independent windows (the sample) side by side, never one for the other
+        n_lots, n_win = int(counts.get("lots") or 0), int(counts.get("independent_n") or 0)
+        return (f"- {name} / paper: {n_lots} lot{'' if n_lots == 1 else 's'}, {n_win} independent "
+                f"window{'' if n_win == 1 else 's'}, {counts.get('independent_wins', 0)} wins of the windows, "
+                f"lots {_money(counts.get('lots_net'))} after fees, windows {_money(counts.get('independent_net'))} "
+                f"after fees ({label}"
+                f"{'' if win_rate is None else f', win rate {win_rate:.0%}'}); {counts.get('lots_wins', 0)} of "
+                f"{n_lots} lots won, open {counts.get('open', 0)}")
     return (f"- {name} / {kind}: {counts.get('rows', 0)} rows, {counts.get('contracts', 0)} contracts, "
             f"{counts.get('independent_n', 0)} independent trades, {counts.get('independent_wins', 0)} wins, "
-            f"net {_money(counts.get('independent_net'))} ({label}"
+            f"net {_money(counts.get('independent_net'))} {_fee_basis(kind)} ({label}"
             f"{'' if win_rate is None else f', win rate {win_rate:.0%}'}); unknown {counts.get('unknown', 0)}, "
             f"open {counts.get('open', 0)}, left out as degraded {counts.get('excluded_degraded', 0)}")
 
@@ -1732,7 +2563,8 @@ def _best_worst(block: Mapping[str, Any], kind: str) -> list[str]:
     for label, picks in (("right", [r for r in reversed(graded) if r["pnl_dollars"] > 0][:2]),
                          ("wrong", [r for r in graded if r["pnl_dollars"] < 0][:2])):
         for r in picks:
-            out.append(f"  - {label}: {r.get('contract')} {_money(r['pnl_dollars'])} at {_clock(r.get('at'))} "
+            out.append(f"  - {label}: {r.get('contract')} {_money(r['pnl_dollars'])} {_fee_basis(kind)} "
+                       f"at {_clock(r.get('at'))} "
                        f"({r.get('gate') or r.get('result')}, {r.get('repeats', 1)} row(s))")
     return out
 
@@ -1812,7 +2644,9 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
                  settings: Mapping[str, Any] | None = None, settings_note: str = "",
                  previous_changes: Sequence[Change] = (),
                  trades_by_kind: Sequence[str] = ("trades by kind: not wired in this build",),
-                 notes: Sequence[str] = (), top_legs: int = 5) -> DayReview:
+                 notes: Sequence[str] = (), top_legs: int = 5,
+                 log_facts: LogFacts | None = None,
+                 round_trips: Sequence[Any] | None = None) -> DayReview:
     """Assemble the day. ``conn`` is a read-only connection; nothing here writes. Every count and every sample is
     taken from the usable part of the day: rows and cycles decided or graded inside a degraded window, at
     capability L0-L2 or in a minute with no book snapshot are left out of all of them."""
@@ -1853,6 +2687,9 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
                      if (earlier := session_for(d)) is not None for w in bad_level_windows(events, earlier)]
     samples = strategy_samples(history, day, [*exclusion, *prior_windows], bumps)
     paper = _read(failed, "trade_postmortem", lambda: load_paper_closed(conn, day), [])
+    entry_orders = _read(failed, "order_events", lambda: load_entry_orders(conn, day), None)
+    move_features = _read(failed, "shadow_decision_features", lambda: load_move_features(conn), None)
+    fill_spreads = _read(failed, "fill", lambda: load_fill_spreads(conn, day), None)
     bars = bar_set.bars if bar_set else ()
     legs = hindsight_legs(bars) if bars else []
     triggers = causal_triggers(bars) if bars else []
@@ -1890,7 +2727,18 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
         triggers=triggers, results=results, market_wide=market_wide_risk(usable_rejections),
         hypotheses=hypotheses, changes=list(previous_changes), judged_changes=judged,
         samples=samples, settings_note=settings_note, trades_by_kind=trades_by_kind,
-        bar_source=bar_set.source if bar_set else None, notes=lines)
+        bar_source=bar_set.source if bar_set else None, notes=lines,
+        what_if_silence=what_if_silence_lines(funnels, streams, log_facts), mirror=mirror_lines(log_facts),
+        postmortem=postmortem_gap_lines(paper, unreadable="trade_postmortem" in failed),
+        excursions=excursion_lines(conn, day, round_trips, settings),
+        cancels=cancel_lines(entry_orders),
+        gradient=what_if_gradient_lines(
+            [r for r in by_strategy.get("opening_drive", []) if kind_of_row(r) == "what_if"],
+            [r for r in drop_degraded(history, [*exclusion, *prior_windows])
+             if strategy_of_row(r) == "opening_drive" and kind_of_row(r) == "what_if"],
+            move_features, day),
+        spreads=spread_lines(fill_spreads, day, long_term_order_ids(round_trips)),
+        break_even=break_even_lines(round_trips, day))
 
 
 def _bump_or(conn: sqlite3.Connection, change: Change) -> dt.datetime:
@@ -1997,6 +2845,8 @@ def render_markdown(review: DayReview) -> str:
           f"{review.cycles_ingest_slow} in the usable part ({review.cycles_ingest_slow_all} in the whole session).")
     for name, why in review.failed_reads.items():
         w(f"- **Could not be read: `{name}`** ({why}). Nothing that rests on it is shown as zero.")
+    for line in review.mirror:
+        w(f"- {line}" if not line.startswith("  ") else line)
     q = review.quality
     pct = f"{q.usable_minutes / q.session_minutes:.0%}" if q.session_minutes else "unknown"
     w(f"- Left out of every count below (rows, cycles, samples and the funnel: those decided or graded in the "
@@ -2021,14 +2871,30 @@ def render_markdown(review: DayReview) -> str:
     if "trade_postmortem" in review.failed_reads:
         w("Paper: the closed trades could not be read (`trade_postmortem`), so no figure is shown for them.")
     elif review.paper_closed:
-        w("Paper (real orders, after fees, from the post-mortem record):")
+        kept = paper_windows(review.paper_closed)
+        w("Paper (real orders, after fees, from the post-mortem record): "
+          f"{_lots(len(review.paper_closed))} and {len(kept)} independent hold window"
+          f"{'' if len(kept) == 1 else 's'} ({floor_word(len(kept), 1)}; a lot counts as independent only when "
+          "its hold does not overlap the previous kept lot's).")
         for row in review.paper_closed:
             w(f"- {row.get('strategy') or 'unattributed'} {row.get('occ_symbol')}: net {_money(row.get('net'))} "
-              f"({row.get('status')})")
+              f"after fees ({row.get('status')})")
     else:
         w("Paper: no closed real trade today.")
+    for line in review.postmortem:
+        w(line if line.startswith("  ") else f"- {line}")
+    for line in review.excursions:
+        w(line if line.startswith("  ") else f"- {line}")
+    for line in review.cancels:
+        w(line if line.startswith("  ") else f"- {line}")
+    for line in review.gradient:
+        w(line if line.startswith("  ") else f"- {line}")
+    for line in review.spreads:
+        w(line if line.startswith("  ") else f"- {line}")
+    for line in review.break_even:
+        w(line if line.startswith("  ") else f"- {line}")
     w("")
-    w("| Strategy | Kind | Stream | Rows | Contracts | Independent n | Wins | Net (independent) | Raw net (overlapping, overstates) | Unknown | Open | Left out (excluded window) | Sample |")
+    w("| Strategy | Kind | Stream | Rows | Contracts | Independent n | Wins | Net before fees (independent) | Raw net before fees (overlapping, overstates) | Unknown | Open | Left out (excluded window) | Sample |")
     w("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for s in review.streams:
         w(f"| {s.strategy} | {s.kind} | {s.label} | {s.rows} | {s.contracts} | {s.independent_n} | "
@@ -2046,7 +2912,8 @@ def render_markdown(review: DayReview) -> str:
     w("## 3. Why it did not trade (the funnel)")
     w("")
     w("The first stage that stopped each cycle, in the code's order. Cycles are those in the usable part of the "
-      f"session with at least one `rejection` row. A note of {CLIP_LIMIT} characters that lost its end is \"{UNKNOWN_CLIPPED}\" "
+      f"session with at least one `rejection` row. A note of exactly {LEGACY_CLIP_LIMIT} (older ledgers) or {CLIP_LIMIT} "
+      f"characters may have lost its end and is \"{UNKNOWN_CLIPPED}\" "
       "and is not guessed at. A rule is the sole blocker only when no other rule failed with it.")
     w("")
     for strategy in STRATEGIES:
@@ -2059,6 +2926,10 @@ def render_markdown(review: DayReview) -> str:
             sole = ", ".join(f"{k} {n}" for k, n in sorted(f.sole.items())) or "none"
             anyr = ", ".join(f"{k} {n}" for k, n in sorted(f.refusing.items()))
             w(f"  - Risk rules, from {f.prediction_rows} prediction rows: failed {anyr}; sole blocker: {sole}.")
+        w("")
+    for line in review.what_if_silence:
+        w(line)
+    if review.what_if_silence:
         w("")
     anyr, sole = review.market_wide
     w("Risk-rule rows with no strategy recorded (the `rejection` table has no strategy column): "

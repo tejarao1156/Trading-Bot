@@ -150,3 +150,12 @@ def add_prediction(conn, *, at: dt.datetime, signal: str, refusing_rule: str | N
         resolve_prediction(conn, int(row["id"]), exit_at=at + dt.timedelta(hours=hold_h), exit_price=9.0,
                            exit_source="book", pnl_dollars=resolve[1], pnl_pct=None, resolution=resolve[0],
                            table=table)
+
+
+def fixture_log(directory: Path) -> Path:
+    """A small log file for ``scripts/eod_review.py --log``. A script test that omits ``--log`` reads the default,
+    ``<repo>/logs/tbot.err.log``: from the live checkout that is the machine's real log, 238 MB scanned per call (review
+    finding V9). Every call of ``main([...])`` in the review's tests passes this file instead."""
+    path = directory / "fixture.err.log"
+    path.write_text("2026-11-18 10:00:00 ET INFO    mirrored 4 local rows to Postgres\n", encoding="utf-8")
+    return path
