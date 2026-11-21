@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
+import re
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -210,6 +212,19 @@ def test_the_all_trades_view_reads_long_term_from_its_own_table(ledger):
 # `REVIEWED_READERS` with a stated treatment of the break. A reader added later fails the build until
 # someone has decided what it does with 19 Nov: until now that question was asked of each reader by
 # hand, in a research brief (GR-5), and nothing made the next reader answer it.
+#
+# WHAT THE SCAN SEES: in every `.py` file under `src/` and `scripts/`, a string constant in code that holds
+# the table's name in any letter case (SQL text, a copy of the name, `"LONG_TERM_PREDICTION_TABLE"` in a
+# `getattr`), a name built from constants by `+` or by `"sep".join([...])`, an import, definition or use of
+# one of the four table constants, a call or definition of a shared outcome function; and the table's name
+# in any `.sql` or `.sh` file under the same two folders. A docstring, a bare string statement and a comment
+# are prose and do not count.
+# WHAT IT CANNOT SEE, said plainly: a name built at run time (an f-string such as
+# `f"... FROM {name}_prediction"`, a `%` or `.format` template, a value read from a file or a setting); a
+# `getattr` or `importlib` call whose argument is not a constant; a loop over `sqlite_master` that picks the
+# table by a pattern; a reader written in any other file type or outside `src/` and `scripts/`; and a read
+# through a function that is not in OUTCOME_ACCESSORS. The scan is a tripwire for the next honest reader, not
+# a proof that none exists.
 # --------------------------------------------------------------------------------------------------
 
 REPO = Path(__file__).resolve().parents[1]
@@ -238,6 +253,10 @@ NO_OUTCOME = "reads no outcome and no risk_allowed"
 TREATMENTS = frozenset({OWNER, CUT, CUT_OWN, ONE_DAY, DISPLAY, OPEN, OTHER, NO_OUTCOME})
 
 REVIEWED_READERS: dict[str, tuple[str, str]] = {
+    "src/tbot/storage/schema.sql": (
+        OWNER,
+        "Creates the table and its indexes. DDL only: it reads no row and gives no row a meaning, and "
+        "the column risk_allowed is where the 19 Nov 2026 break shows."),
     "src/tbot/storage/shadow.py": (
         OWNER,
         "Writes and loads the rows and routes each signal to its table. It applies no meaning of its "
@@ -311,36 +330,81 @@ def _names_in_code(path: Path, needle: str) -> bool:
                and needle in n.value for n in ast.walk(tree))
 
 
-def find_long_term_prediction_readers(root: Path) -> dict[str, set[str]]:
-    """``{path relative to root: evidence}`` for every ``.py`` file under ``src`` and ``scripts`` that
-    names the ``long_term_prediction`` table in code or reaches its rows through an outcome accessor.
+KEY_CODE = f"names {TABLE_NAME!r} in code"
+KEY_TEXT = f"names {TABLE_NAME!r} in a text file"
+TABLE_RE = re.compile(re.escape(TABLE_NAME), re.IGNORECASE)
+TEXT_SUFFIXES = (".sql", ".sh")
 
-    Read from the syntax tree: a docstring, a bare string statement or a comment that only TALKS about
-    the table is not a reader. A string constant in code (an SQL text, a copy of the name), an imported
-    or defined table constant, and a call of an accessor are."""
-    found: dict[str, set[str]] = {}
+
+def _fold(node: ast.AST) -> str | None:
+    """The string a node evaluates to when it is built from constants alone: a constant, ``a + b``, an
+    f-string with no replacement field, ``"sep".join([...])`` of such strings. ``None`` otherwise."""
+    if isinstance(node, ast.Constant):
+        return node.value if isinstance(node.value, str) else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _fold(node.left), _fold(node.right)
+        return left + right if left is not None and right is not None else None
+    if isinstance(node, ast.JoinedStr):
+        parts = [_fold(v) for v in node.values]
+        return "".join(parts) if all(p is not None for p in parts) else None
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "join"
+            and len(node.args) == 1 and isinstance(node.args[0], (ast.List, ast.Tuple))):
+        sep = _fold(node.func.value)
+        items = [_fold(e) for e in node.args[0].elts]
+        return sep.join(items) if sep is not None and all(i is not None for i in items) else None
+    return None
+
+
+def _python_evidence(tree: ast.AST) -> Counter:
+    """Counts of what one module does with the table, from its syntax tree (see the header above)."""
+    prose = {id(n.value) for n in ast.walk(tree)
+             if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)
+             and isinstance(n.value.value, str)}
+    evidence: Counter = Counter()
+
+    def visit(node: ast.AST) -> None:
+        if id(node) in prose:
+            return
+        if isinstance(node, (ast.Constant, ast.BinOp, ast.JoinedStr, ast.Call)):
+            text = _fold(node)
+            if text is not None:                  # built from constants: judged once, as a whole
+                if TABLE_RE.search(text):
+                    evidence[KEY_CODE] += 1
+                return
+        name = None
+        if isinstance(node, ast.Name):
+            name = node.id
+        elif isinstance(node, ast.Attribute):
+            name = node.attr
+        elif isinstance(node, (ast.alias, ast.FunctionDef, ast.AsyncFunctionDef)):
+            name = node.name
+        if name in TABLE_CONSTANTS or name in OUTCOME_ACCESSORS:
+            evidence[f"uses {name}"] += 1
+        for child in ast.iter_child_nodes(node):
+            visit(child)
+
+    visit(tree)
+    return evidence
+
+
+def find_long_term_prediction_readers(root: Path) -> dict[str, dict[str, int]]:
+    """``{path relative to root: {evidence: how many times}}`` for every file under ``src`` and ``scripts``
+    that names the ``long_term_prediction`` table or reaches its rows through an outcome accessor. What
+    the scan sees and what it cannot see is written in the header above this section."""
+    found: dict[str, dict[str, int]] = {}
     for base in ("src", "scripts"):
-        for path in sorted((root / base).rglob("*.py")):
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-            prose = {id(n.value) for n in ast.walk(tree)
-                     if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)
-                     and isinstance(n.value.value, str)}
-            evidence: set[str] = set()
-            for node in ast.walk(tree):
-                if (isinstance(node, ast.Constant) and isinstance(node.value, str)
-                        and id(node) not in prose and TABLE_NAME in node.value):
-                    evidence.add(f"names {TABLE_NAME!r} in code")
-                names = ()
-                if isinstance(node, ast.Name):
-                    names = (node.id,)
-                elif isinstance(node, ast.Attribute):
-                    names = (node.attr,)
-                elif isinstance(node, (ast.alias, ast.FunctionDef, ast.AsyncFunctionDef)):
-                    names = (node.name,)
-                evidence.update(f"uses {name}" for name in names
-                                if name in TABLE_CONSTANTS or name in OUTCOME_ACCESSORS)
+        for path in sorted((root / base).rglob("*")):
+            if not path.is_file():
+                continue
+            evidence: Counter = Counter()
+            if path.suffix == ".py":
+                evidence = _python_evidence(ast.parse(path.read_text(encoding="utf-8"), filename=str(path)))
+            elif path.suffix in TEXT_SUFFIXES:
+                hits = len(TABLE_RE.findall(path.read_text(encoding="utf-8", errors="replace")))
+                if hits:
+                    evidence[KEY_TEXT] = hits
             if evidence:
-                found[path.relative_to(root).as_posix()] = evidence
+                found[path.relative_to(root).as_posix()] = dict(evidence)
     return found
 
 
@@ -348,7 +412,7 @@ def test_a_new_long_term_prediction_reader_was_not_reviewed():
     """A module that reads ``long_term_prediction`` (or a strategy's graded outcomes) and is not in
     ``REVIEWED_READERS`` fails the build. Add it with what it does across 19 Nov 2026."""
     found = find_long_term_prediction_readers(REPO)
-    unreviewed = {path: sorted(why) for path, why in found.items() if path not in REVIEWED_READERS}
+    unreviewed = {path: why for path, why in found.items() if path not in REVIEWED_READERS}
     assert not unreviewed, (
         "these modules read `long_term_prediction` rows and nobody has said how they treat the "
         "19 Nov 2026 break (R7 off, same-day sale): add each to REVIEWED_READERS with a treatment "
@@ -380,7 +444,7 @@ def test_a_reader_called_cut_by_the_version_did_not_go_through_the_version_cut()
                "_split_graded_rows"}
     found = find_long_term_prediction_readers(REPO)
     for path, (treatment, _sentence) in REVIEWED_READERS.items():
-        used = {why.removeprefix("uses ") for why in found.get(path, set())}
+        used = {why.removeprefix("uses ") for why in found.get(path, {})}
         if treatment == CUT:
             assert used & cutting, f"{path} is called CUT but calls no function that cuts: {used}"
         if treatment == OPEN:
@@ -419,3 +483,52 @@ def test_the_reader_scan_reads_code_not_prose(tmp_path):
     found = find_long_term_prediction_readers(tmp_path)
     assert sorted(found) == ["scripts/tool.py", "src/pkg/call.py", "src/pkg/constant.py",
                              "src/pkg/sql.py"]
+
+
+# ---------------------------------------------- the scan, broadened (review L3, 21 Nov 2026)
+def _planted(tmp_path, files: dict[str, str]) -> dict:
+    for rel, text in files.items():
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+    return find_long_term_prediction_readers(tmp_path)
+
+
+@pytest.mark.parametrize("label, text", [
+    ("concatenation", 'T = "long_term_" + "prediction"\n'),
+    ("a three-part concatenation", 'T = "long" + "_term_" + "prediction"\n'),
+    ("a join of constants", 'T = "_".join(["long_term", "prediction"])\n'),
+    ("a join of a tuple", 'T = "".join(("long_term_", "prediction"))\n'),
+    ("upper case SQL", 'Q = "SELECT * FROM LONG_TERM_PREDICTION WHERE risk_allowed = 1"\n'),
+    ("a getattr of the constant's name", 'T = getattr(shadow, "LONG_TERM_PREDICTION_TABLE")\n'),
+    ("an f-string with a constant table", 'Q = f"SELECT * FROM long_term_prediction WHERE id = {i}"\n'),
+])
+def test_the_reader_scan_found_a_read_the_first_scan_missed(tmp_path, label, text):
+    found = _planted(tmp_path, {"src/pkg/reader.py": text})
+    assert list(found) == ["src/pkg/reader.py"], f"the scan did not see {label}"
+
+
+def test_the_reader_scan_found_a_read_in_a_sql_or_shell_file(tmp_path):
+    found = _planted(tmp_path, {
+        "src/pkg/view.sql": "CREATE VIEW v AS SELECT * FROM long_term_prediction;\n",
+        "scripts/report.sh": 'sqlite3 "$DB" "select count(*) from LONG_TERM_PREDICTION"\n',
+        "scripts/notes.txt": "long_term_prediction is mentioned in a text file the scan does not read\n",
+        "scripts/other.sql": "SELECT 1;\n"})
+    assert sorted(found) == ["scripts/report.sh", "src/pkg/view.sql"]
+
+
+def test_a_folded_name_is_counted_once_not_once_per_part(tmp_path):
+    found = _planted(tmp_path, {"src/pkg/reader.py": 'T = "long_term_" + "pre" + "diction"\nU = "long_term_prediction"\n'})
+    assert found["src/pkg/reader.py"] == {KEY_CODE: 2}
+
+
+def test_the_reader_scan_still_reads_prose_as_prose(tmp_path):
+    """Folding and case-insensitivity must not turn a docstring, a comment or a bare string into a read."""
+    found = _planted(tmp_path, {"src/pkg/prose.py": (
+        '"""Reads LONG_TERM_PREDICTION."""\n'
+        "# long_term_prediction in a comment\n"
+        "X = 1\n"
+        '"long_term_prediction, a bare string under X"\n'
+        "def g():\n"
+        '    """long_term_prediction in a docstring"""\n')})
+    assert found == {}
