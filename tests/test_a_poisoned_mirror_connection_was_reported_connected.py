@@ -114,10 +114,13 @@ def test_a_poisoned_connection_was_reused_by_the_next_cycle(
     for i in range(3):
         _trade(ledger, OCC[i], i)
     dials = _dial(monkeypatch, bad, good)
+    clock = {"t": 0.0}
     m = _mirror(tmp_path)
+    m.clock = lambda: clock["t"]    # a drop holds the next dial off `retry_base_s` (review D2)
 
     m.mirror_local(ledger)
     assert good.one("SELECT count(*) FROM fill")[0] == 0
+    clock["t"] += m.retry_base_s + 1.0
     m.mirror_local(ledger)
 
     assert dials["n"] == 2, "the second cycle reused the poisoned connection"

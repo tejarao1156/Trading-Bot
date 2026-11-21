@@ -1207,14 +1207,22 @@ class PostgresMirror:
         self._last_statement_ok = True
 
     def _drop_dead_link(self, exc: BaseException) -> None:
-        """Forget a connection a statement just proved bad, and say so once."""
+        """Forget a connection a statement just proved bad, and hold off redialling it.
+
+        One WARNING per DROP (not per episode), and at most one drop per ``retry_base_s``: a link
+        that dials fine and then kills every statement used to be dialled again by ``mirror_local``
+        and by ``drain`` in every cycle, because ``connect()`` zeroes ``_retry_at`` on a dial that
+        merely succeeds. The statement-cut path (``_execute_bounded``) already held off one
+        ``retry_base_s``; so does this (review D2, 20 Nov 2026).
+        """
         self._last_statement_ok = False
         self._note_error(f"{type(exc).__name__}: {exc}")
         if self._was_connected:
             log.warning("Postgres mirror lost; the trade record is on local disk "
-                        "only until it returns, and the next cycle dials fresh "
-                        "(%s)", type(exc).__name__)
+                        "only until it returns, and the next dial is held off "
+                        "%.0fs (%s)", self.retry_base_s, type(exc).__name__)
         self._was_connected = False
+        self._retry_at = self.clock() + self.retry_base_s
         self.close()
 
     def _execute_bounded(self, cur: Any, sql: str, params: Any = None) -> None:
