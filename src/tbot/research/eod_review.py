@@ -1738,6 +1738,104 @@ def postmortem_gap_lines(paper_closed: Sequence[Mapping[str, Any]], unreadable: 
     return out
 
 
+ENTRY_QUOTE_KEYS = ("quote_age_s", "quote_stamp", "carried", "book_tier")
+"""The keys G2's writer adds to ``meta.long_term`` of an entry order (RD20-4, 20 Nov 2026): how old the chain row's
+quote was at the pick, its stamp, whether the row was a carried warm-cache copy, and the band it came from (``hot``
+or ``warm``). An order written before that build has none of them and reads "unknown"."""
+
+QUOTE_AGE_BUCKETS = ((30.0, "30 s or less"), (120.0, "31 to 120 s"), (300.0, "121 to 300 s"),
+                     (math.inf, "over 300 s"))
+"""Upper bound (inclusive) and label of each quote-age bucket: the exits' 30 s bound, the post-mortem's two-cycle
+120 s, R9's 300 s."""
+
+_ENTRY_FILLED = frozenset({"filled", "partially_filled"})
+_ENTRY_CANCELLED = frozenset({"cancelled", "expired"})
+
+
+def load_entry_orders(conn: sqlite3.Connection, day: dt.date) -> list[dict[str, Any]]:
+    """The ``long_term`` ENTRY orders of the Eastern ``day`` on the Webull paper venue, from ``order_events``: the
+    ledger's word for the order's end (``filled``, ``cancelled`` ...) and the ``meta.long_term`` keys of
+    :data:`ENTRY_QUOTE_KEYS`, ``None`` where an older order never wrote them. An exit order, another strategy's order,
+    a simulator order and another day's order are left out. Raises ``sqlite3.Error`` when the table cannot be read."""
+    lo = (dt.datetime.combine(day, dt.time(0, 0), tzinfo=ET) - dt.timedelta(days=1)).astimezone(dt.UTC).isoformat()
+    hi = (dt.datetime.combine(day + dt.timedelta(days=2), dt.time(0, 0), tzinfo=ET)).astimezone(dt.UTC).isoformat()
+    out: list[dict[str, Any]] = []
+    rows = conn.execute(
+        "SELECT order_id, event_type, payload_json, occurred_at, venue FROM order_events "
+        "WHERE recorded_at >= ? AND recorded_at < ? ORDER BY event_id", (lo, hi)).fetchall()
+    for row in rows:
+        at = _aware(row["occurred_at"])
+        if at is None or at.astimezone(ET).date() != day or row["venue"] != "webull":
+            continue
+        try:
+            meta = (json.loads(row["payload_json"]) or {}).get("meta") or {}
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if not isinstance(meta, dict) or meta.get("exit") or meta.get("strategy") != "long_term":
+            continue
+        detail = meta.get("long_term")
+        detail = detail if isinstance(detail, dict) else {}
+        out.append({"order_id": row["order_id"], "at": at, "event": str(row["event_type"]),
+                    **{key: detail.get(key) for key in ENTRY_QUOTE_KEYS}})
+    return out
+
+
+def _orders(n: int) -> str:
+    return f"{n} order" + ("" if n == 1 else "s")
+
+
+def _age_bucket(value: object) -> str:
+    """The quote-age bucket label, or ``unknown`` for a missing, non-numeric, negative or non-finite age."""
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) or value < 0:
+        return "unknown"
+    return next(label for bound, label in QUOTE_AGE_BUCKETS if value <= bound)
+
+
+def cancel_lines(orders: Sequence[Mapping[str, Any]] | None) -> list[str]:
+    """Entry orders, fills and cancels by quote age and by band (RD20-4's reader). ``None`` says the table could
+    not be read. An order with no age or band key counts under "unknown", never as fresh and never as zero."""
+    head = "Entry orders (long_term)"
+    if orders is None:
+        return [f"{head}: the order events could not be read, so no cancel figure is shown."]
+    if not orders:
+        return [f"{head}: no long_term entry order on this day."]
+
+    def tally(group: Sequence[Mapping[str, Any]]) -> str:
+        filled = sum(1 for o in group if o["event"] in _ENTRY_FILLED)
+        cancelled = sum(1 for o in group if o["event"] in _ENTRY_CANCELLED)
+        return f"{_orders(len(group))}, {filled} filled, {cancelled} cancelled"
+
+    filled = sum(1 for o in orders if o["event"] in _ENTRY_FILLED)
+    cancelled = sum(1 for o in orders if o["event"] in _ENTRY_CANCELLED)
+    rejected = sum(1 for o in orders if o["event"] == "rejected")
+    ratio = (f"{cancelled / filled:.1f} cancels a fill" if filled else
+             ("no fill" if cancelled else "no cancel"))
+    out = [f"{head}: {len(orders)} entry order{'' if len(orders) == 1 else 's'}, {filled} filled, {cancelled} "
+           f"cancelled, {rejected} rejected ({ratio})."]
+    if not any(o.get("quote_age_s") is not None or o.get("book_tier") is not None for o in orders):
+        out.append(f"  - none of the {len(orders)} entry orders carries quote_age_s or book_tier (written only by a "
+                   "build that carries RD20-4), so cancels by quote age and by band are unknown, not zero.")
+        return out
+    by_age: dict[str, list[Mapping[str, Any]]] = {}
+    for o in orders:
+        by_age.setdefault(_age_bucket(o.get("quote_age_s")), []).append(o)
+    parts = [f"{label}: {tally(by_age.get(label, []))}" for _, label in QUOTE_AGE_BUCKETS]
+    parts.append(f"unknown: {tally(by_age.get('unknown', []))}")
+    out.append("  - By the age of the quote at the pick: " + "; ".join(parts) + ".")
+    by_band: dict[str, list[Mapping[str, Any]]] = {}
+    for o in orders:
+        tier = o.get("book_tier")
+        by_band.setdefault(tier if tier in ("hot", "warm") else "unknown", []).append(o)
+    band = [f"{name if name != 'unknown' else 'band unknown'}: {tally(by_band[name])}"
+            for name in ("hot", "warm", "unknown") if name in by_band]
+    out.append("  - By band: " + "; ".join(band) + ".")
+    carried = Counter("yes" if o.get("carried") is True else "no" if o.get("carried") is False else "not stated"
+                      for o in orders)
+    out.append(f"  - Priced off a carried (cached) warm copy: {carried.get('yes', 0)} yes, {carried.get('no', 0)} no, "
+               f"{carried.get('not stated', 0)} not stated.")
+    return out
+
+
 OPERATOR_SELL_REASON = "operator_manual"
 """``ExitReason.OPERATOR_MANUAL.value``: the reason an order carries when the operator's Sell closed the lot. Typed
 here because the review does not import the exit code; ``tests/test_eod_review_excursions.py`` compares the two."""
@@ -1994,6 +2092,8 @@ class DayReview:
     """The paper lots whose cost breakdown is missing or partial, with the stored reason (RD20-2)."""
     excursions: Sequence[str] = ()
     """The per-lot excursion and rule-path table (RD20-3)."""
+    cancels: Sequence[str] = ()
+    """Entry orders, fills and cancels by quote age and band (RD20-4's reader)."""
 
 
 # ---------------------------------------------------------------------------- the bot's own log
@@ -2343,6 +2443,7 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
                      if (earlier := session_for(d)) is not None for w in bad_level_windows(events, earlier)]
     samples = strategy_samples(history, day, [*exclusion, *prior_windows], bumps)
     paper = _read(failed, "trade_postmortem", lambda: load_paper_closed(conn, day), [])
+    entry_orders = _read(failed, "order_events", lambda: load_entry_orders(conn, day), None)
     bars = bar_set.bars if bar_set else ()
     legs = hindsight_legs(bars) if bars else []
     triggers = causal_triggers(bars) if bars else []
@@ -2383,7 +2484,8 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
         bar_source=bar_set.source if bar_set else None, notes=lines,
         what_if_silence=what_if_silence_lines(funnels, streams, log_facts), mirror=mirror_lines(log_facts),
         postmortem=postmortem_gap_lines(paper, unreadable="trade_postmortem" in failed),
-        excursions=excursion_lines(conn, day, round_trips, settings))
+        excursions=excursion_lines(conn, day, round_trips, settings),
+        cancels=cancel_lines(entry_orders))
 
 
 def _bump_or(conn: sqlite3.Connection, change: Change) -> dt.datetime:
@@ -2529,6 +2631,8 @@ def render_markdown(review: DayReview) -> str:
     for line in review.postmortem:
         w(line if line.startswith("  ") else f"- {line}")
     for line in review.excursions:
+        w(line if line.startswith("  ") else f"- {line}")
+    for line in review.cancels:
         w(line if line.startswith("  ") else f"- {line}")
     w("")
     w("| Strategy | Kind | Stream | Rows | Contracts | Independent n | Wins | Net before fees (independent) | Raw net before fees (overlapping, overstates) | Unknown | Open | Left out (excluded window) | Sample |")
