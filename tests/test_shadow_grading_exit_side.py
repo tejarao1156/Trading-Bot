@@ -149,3 +149,37 @@ def test_an_early_snapshot_nearer_than_a_late_one_won(conn, book, tmp_path):  # 
     shadow_loop.resolve_due(conn, str(tmp_path), now=exit_at + dt.timedelta(minutes=5))
     row = shadow_db.load_shadow_predictions(conn)[0]
     assert row.exit_price == 2.00 and row.exit_at == exit_at - dt.timedelta(seconds=10)
+
+
+# ---------------------------------------------------------------------------- V7: never before the entry
+
+
+def test_a_short_hold_was_graded_on_a_snapshot_from_before_its_entry(conn, book, tmp_path):  # noqa: F811
+    """``exit_instant`` returns the entry itself for a candidate inside the flatten window, so a hold can be a few
+    seconds long. The early side of the window (120 s) then reached before the ENTRY, and a snapshot from before the
+    prediction existed could be its exit (the old window reached 900 s). The early side is the shorter of the grace and
+    the hold: never before the entry. 0 of 3,455 live rows had such a hold on 20 Nov; this makes it impossible."""
+    from tests.eod_review_fixture import add_prediction
+
+    add_prediction(conn, at=AT, signal="opening_drive", risk_allowed=True, occ=OCC, right="C", hold_h=60.0 / 3600.0)
+    row = shadow_db.load_shadow_predictions(conn)[0]
+    assert row.resolve_after == AT + dt.timedelta(seconds=60), "the premise: a hold of 60 seconds"
+    now = AT + dt.timedelta(seconds=200)
+    _write_book(book, at=AT - dt.timedelta(seconds=30), occ=OCC, bid=5.00, ask=5.40)   # 90 s before the due time: inside
+    held = shadow_loop.resolve_due(conn, str(tmp_path), now=now)                       # 120 s, but before the entry
+    assert held.resolved == 0 and held.deferred == 1, "graded on a snapshot from before the prediction existed"
+    assert shadow_db.load_shadow_predictions(conn)[0].exit_price is None
+    _write_book(book, at=AT + dt.timedelta(seconds=20), occ=OCC, bid=2.00, ask=2.40)   # after the entry, 40 s early
+    done = shadow_loop.resolve_due(conn, str(tmp_path), now=now)
+    assert done.resolved == 1
+    got = shadow_db.load_shadow_predictions(conn)[0]
+    assert got.exit_price == 2.00 and got.exit_at == AT + dt.timedelta(seconds=20)
+
+
+def test_a_snapshot_at_the_entry_instant_was_the_earliest_exit_of_a_short_hold(conn, book, tmp_path):  # noqa: F811
+    from tests.eod_review_fixture import add_prediction
+
+    add_prediction(conn, at=AT, signal="opening_drive", risk_allowed=True, occ=OCC, right="C", hold_h=60.0 / 3600.0)
+    _write_book(book, at=AT, occ=OCC, bid=2.00, ask=2.40)
+    done = shadow_loop.resolve_due(conn, str(tmp_path), now=AT + dt.timedelta(seconds=200))
+    assert done.resolved == 1 and shadow_db.load_shadow_predictions(conn)[0].exit_price == 2.00

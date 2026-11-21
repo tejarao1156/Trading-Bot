@@ -1622,7 +1622,13 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
                 # Signed seconds from the due time. The window is one-sided where it matters (LEARN-5): at most
                 # EXIT_EARLY_GRACE_S before the due time, at most `tolerance_s` after it.
                 signed = (rows["snapshot_ts"] - pred.resolve_after).dt.total_seconds()
-                inside = signed[(signed >= -EXIT_EARLY_GRACE_S) & (signed <= tolerance_s)]
+                # ... and never before the entry: a hold shorter than the grace (``exit_instant`` returns the entry
+                # itself inside the flatten window) reaches back at most to the cycle that made the prediction.
+                try:
+                    early_s = min(EXIT_EARLY_GRACE_S, max((pred.resolve_after - pred.cycle_at).total_seconds(), 0.0))
+                except TypeError:                       # a naive entry stamp: the grace alone (never raise)
+                    early_s = EXIT_EARLY_GRACE_S
+                inside = signed[(signed >= -early_s) & (signed <= tolerance_s)]
                 if len(inside):
                     idx = inside.abs().idxmin()
                     row = rows.loc[idx]
