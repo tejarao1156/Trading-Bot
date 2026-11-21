@@ -17,6 +17,7 @@ import contextlib
 import copy
 import dataclasses
 import datetime as dt
+import faulthandler
 import json
 import logging
 import logging.handlers
@@ -1222,6 +1223,15 @@ optional step would be skipped for ever), so the budget is off below it. The liv
 LATE_LINE_TOLERANCE_S = 1.0
 """The smallest lateness (seconds beyond ``cycle_seconds``) that writes the ``cycle_late:`` line."""
 
+TAIL_TRACE_AFTER_S = 25.0
+"""N2b (21 Nov 2026): if the steps after the tick are still running this many seconds after the tick
+returned, ``faulthandler`` writes the stack of EVERY thread to stderr (the log). A healthy tail is 3 to
+10 s (``docs/audit/research/loop-after-tick-budget-2026-11-19.md`` section 7.2), the cycle is 60 s.
+It shows a wait in ``getaddrinfo``, on the shared write lock or in sqlite, and what the dashboard
+thread does at the same moment: the one thing ``cycle_late:`` cannot say about a step that never ends.
+Diagnostic only. A module constant, not a setting; nothing to pin on a prod profile (it places no
+order and changes no decision). Rollback: revert the commit."""
+
 MIN_FORCED_STAGE_S = 3.0
 """The floor under the Postgres mirror's stage budget when the cycle has little room left, so a
 forced run of the mirror can still copy rows: ``PostgresMirror.stage_budget_s`` is clamped to
@@ -2045,6 +2055,7 @@ class Application:
         """Start this cycle's step timer and return the tail's start (for the budget), or ``None``
         when the clock cannot be read: a budget that cannot be read is a budget that is off.
         Never raises."""
+        self._disarm_tail_tracer()               # a cycle that never reached its end left none armed
         try:
             timer = _CycleTimer()
             self._cycle_timer = timer
@@ -2059,6 +2070,32 @@ class Application:
         Never raises."""
         timer = getattr(self, "_cycle_timer", None)
         return timer.step(name) if timer is not None else contextlib.nullcontext()
+
+    def _arm_tail_tracer(self) -> bool:
+        """Arm the stall tracer (N2b): after :data:`TAIL_TRACE_AFTER_S` seconds ``faulthandler``
+        dumps every thread's stack to stderr, unless :meth:`_disarm_tail_tracer` ran first. A new
+        call replaces an armed one. ``True`` when armed. **Never raises**, because it runs inside the
+        loop and a guard that raises there is a stopped loop: a ``sys.stderr`` with no real file
+        descriptor (a captured or replaced stream) is refused here, before ``faulthandler`` sees it,
+        and anything else it raises is swallowed. Diagnostic only; it changes no decision."""
+        try:
+            after = float(TAIL_TRACE_AFTER_S)
+            if not (after > 0.0 and math.isfinite(after)):
+                return False
+            stream = sys.stderr
+            stream.fileno()                      # no descriptor: io.UnsupportedOperation, below
+            faulthandler.dump_traceback_later(after, repeat=False, file=stream, exit=False)
+            return True
+        except Exception:
+            return False
+
+    def _disarm_tail_tracer(self) -> None:
+        """Cancel the stall tracer (N2b). Never raises; a no-op when nothing is armed."""
+        try:
+            faulthandler.cancel_dump_traceback_later()
+        except Exception:
+            return None
+        return None
 
     def _tail_room_s(self, started: float | None) -> float:
         """Seconds of the cycle left for the steps after the tick: ``cycle_seconds`` less the time
@@ -2110,7 +2147,9 @@ class Application:
     def _finish_cycle_timer(self) -> None:
         """End of a cycle: keep the steps, and write the ONE ``cycle_late:`` line when the cycle ran
         longer than its seconds by more than :data:`LATE_LINE_TOLERANCE_S`, or a step was skipped
-        for lack of time. A normal cycle writes nothing. Never raises."""
+        for lack of time. A normal cycle writes nothing. Also cancels the stall tracer (N2b), first and
+        whatever else happens. Never raises."""
+        self._disarm_tail_tracer()
         timer = getattr(self, "_cycle_timer", None)
         self._cycle_timer = None
         if timer is None:
@@ -2319,6 +2358,9 @@ class Application:
 
         with self._step("tick"):
             result = self.engine.tick(at)
+        # N2b: the tail begins here. If it is still running TAIL_TRACE_AFTER_S from now the log gets
+        # every thread's stack; `_finish_cycle_timer` cancels it. Never raises.
+        self._arm_tail_tracer()
         log.info(result.summary())
         for err in result.errors:
             # `errors` also carries the engine's routine every-cycle notes (its own
