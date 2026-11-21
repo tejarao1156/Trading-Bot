@@ -118,17 +118,32 @@ def test_the_macro_calendar_goes_red_before_it_runs_out():
         f"calendar year's FOMC and BLS dates before then")
 
 
+def _first_family_end() -> ScheduledEvent:
+    """The last row of whichever family's last row comes FIRST: the moment the calendar
+    first has a family with nothing left ahead. (`max(e.when for e in MACRO_SCHEDULE)` is the
+    LAST family's end: the CPI and jobs rows had been stale for months by then, so a test
+    built on it held for any alarm, the union one included; review finding C5.)"""
+    last_of: dict[str, ScheduledEvent] = {}
+    for e in MACRO_SCHEDULE:
+        family = macro_family(e)
+        if family not in last_of or e.when > last_of[family].when:
+            last_of[family] = e
+    return min(last_of.values(), key=lambda e: e.when)
+
+
 def test_the_macro_calendar_alarm_is_not_vacuous():
     """The alarm above reads the wall clock, so today it is green by
-    construction and proves nothing on its own. This pins the boundary: blind
-    one second after the last entry, red `_LEAD_DAYS - 1` days before that."""
-    last = max(e.when for e in MACRO_SCHEDULE)
-    assert not macro_schedule_coverage(last + dt.timedelta(seconds=1)).covered, (
-        "the calendar must go blind the instant its last entry passes")
-    fires_at = last - dt.timedelta(days=_LEAD_DAYS - 1)
-    assert not macro_schedule_coverage(fires_at + dt.timedelta(days=_LEAD_DAYS)).covered, (
-        f"the alarm must be red by {fires_at:%Y-%m-%d}, which is "
-        f"{_LEAD_DAYS - 1} days before the calendar runs out")
+    construction and proves nothing on its own. This pins the boundary on the real
+    calendar: covered one second before the first family's last release, blind from
+    that release on, naming that family's last row, and still blind a day later."""
+    first = _first_family_end()
+    assert macro_schedule_coverage(first.when - dt.timedelta(seconds=1)).covered, (
+        f"the calendar was already blind before {first.name}")
+    after = macro_schedule_coverage(first.when + dt.timedelta(seconds=1))
+    assert not after.covered, (
+        "the calendar must go blind the instant the first family's last entry passes")
+    assert first.name in after.gap, after.gap
+    assert not macro_schedule_coverage(first.when + dt.timedelta(days=1)).covered
 
 
 # --------------------------------------------- each family is judged on its own
