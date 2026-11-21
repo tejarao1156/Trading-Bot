@@ -1505,3 +1505,13 @@ def test_the_tuning_amendment_said_both_lists_when_it_meant_the_pins_and_the_all
         assert words in entry, words
     assert "Two keys are on both lists on purpose" not in entry
     assert "except two that stay on the shadow allow-list" in NIGHT["review"]
+
+
+def test_a_title_said_paper_account_only_when_nothing_pins_it():
+    """T13: "paper account only" in a title enforces nothing (the R4 entry's own lesson). The G2 and G4
+    entries have no `*_PINNED` row for their constants, and say so in their bodies."""
+    for name in ("money", "learn"):
+        title = NIGHT[name][:420]
+        assert "not locked to paper in code" in title, name
+        assert "paper account only" not in title, name
+        assert "**Not locked to paper in code, said plainly.**" in NIGHT[name], name

@@ -2356,8 +2356,8 @@ fails if a cited `src/` file is missing.
   and the route are unchanged.
 
 - **Restart seed, a bounded lock for the Sell lane, stale Sell requests, the entry order's quote record,
-  a rule verdict beside a manual Sell and the R6 spread line (G2 MONEY, 20-21 Nov 2026), paper account
-  only.** Group G2 MONEY. It amends "The Sell button sells within seconds" above (the dated amendment at
+  a rule verdict beside a manual Sell and the R6 spread line (G2 MONEY, 20-21 Nov 2026); not locked to paper
+  in code.** Group G2 MONEY. It amends "The Sell button sells within seconds" above (the dated amendment at
   the end of that entry). Bar sessions (RULES-8) are in section 1.
 
   **The operator's words (Eastern time, copied from the session transcript on 21 Nov 2026).**
@@ -3769,8 +3769,8 @@ fails if a cited `src/` file is missing.
   `test_the_review_said_a_shadow_bar_needed_code`,
   `test_the_reading_said_before_the_window_after_the_close`.
 
-- **Learner fixes of the 20 Nov 2026 gap hunt (G4 LEARN, built the night of 20-21 Nov), paper account only,
-  record only except where stated.**
+- **Learner fixes of the 20 Nov 2026 gap hunt (G4 LEARN, built the night of 20-21 Nov), record only except where stated;
+  not locked to paper in code.**
 
   **The operator's words (Eastern time, copied from the session transcript on 21 Nov 2026).**
   20 Nov 2026, 14:25:45 ET: "and all the gaps ou found in last 3 days add all and check later if any
