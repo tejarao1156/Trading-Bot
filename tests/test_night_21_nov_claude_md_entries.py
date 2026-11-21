@@ -1515,3 +1515,18 @@ def test_a_title_said_paper_account_only_when_nothing_pins_it():
         assert "not locked to paper in code" in title, name
         assert "paper account only" not in title, name
         assert "**Not locked to paper in code, said plainly.**" in NIGHT[name], name
+
+
+def test_small_inaccuracies_of_count_and_source_were_left_in_the_entries():
+    """T15: three phrases the reviewer found loose."""
+    assert "`long_term_max_fires_per_day` 1 still allows one entry a day" in NIGHT["long_term_rows"]
+    five = NIGHT["five"]
+    assert "the one pin of `PROD_PINNED` held to a true (other pin dictionaries hold a true too, for their own " \
+           "switches)" in five
+    assert "(0.15% when the chart passes, 0.30% otherwise: `drive_refire_min_move_change`)" in five
+    assert "on each new 0.15% extension of a move" not in five
+    from tbot import config as cfg
+    assert cfg.DEFAULTS["drive_refire_min_move_change"] == 0.003
+    assert cfg.DEFAULTS["drive_refire_min_move_change_when_chart_agrees"] == 0.0015
+    for table in (cfg.LONG_TERM_SAME_DAY_PINNED, cfg.PAPER_LOSS_HALTS_PINNED):
+        assert True in table.values()

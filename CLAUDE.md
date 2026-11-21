@@ -1473,7 +1473,7 @@ fails if a cited `src/` file is missing.
   four rows to set. **Of the four, only `long_term_enabled` false is an off switch.** R21 reads a
   `long_term_capital_dollars` of 0 as no envelope, so that row alone removes the $2,000 cap and does not
   stop the strategy. A `long_term_max_cost_per_contract` of 10 refuses almost every contract but is not a
-  switch either. `long_term_mode` not `act` (the tier switch of section 5) also stops new entries and is not
+  switch either, and `long_term_max_fires_per_day` 1 still allows one entry a day. `long_term_mode` not `act` (the tier switch of section 5) also stops new entries and is not
   one of the four. Set the four rows together. The shipped defaults are on, $2,000, $1,000 and 10 entries a
   day (LONG-TERM-FIRES-10); the stop fraction is 0.20 (this entry's 25% was the first guess). The comment
   and the docstring of `config.py` say the same since 21 Nov (the G4 entry in section 5); the table of
@@ -2560,8 +2560,8 @@ fails if a cited `src/` file is missing.
   a message sent while a turn ran: "Can you remove that 30-minute file gap?" The word "file" is read as
   "fire" (speech to text; the code's note says the misheard word was "gap", which the transcript does not
   show). It is read as the order to take the 30-minute re-fire gap out. What
-  the removed gap allows: a second and later lot on each new 0.15% extension of a move in the same direction
-  (a pyramid into strength); the other limits (R15's five position slots, R2's share, R16's daily cap) still
+  the removed gap allows: a second and later lot on each new extension of a move in the same direction (0.15% when the chart
+  passes, 0.30% otherwise: `drive_refire_min_move_change`), a pyramid into strength; the other limits (R15's five position slots, R2's share, R16's daily cap) still
   bound it. **Paper only, and enforced:** `DRIVE_PROD_FLOORS` holds a prod profile at no less than 0.003, 30
   and 30. **Rollback:** the rows `opening_drive_move_threshold` 0.0030 and `drive_refire_min_gap_min` 30
   (`DRIVE_TRIGGER_ROLLBACK`), then a restart. The key is old, so a settings row seeded at the old value
@@ -2614,7 +2614,8 @@ fails if a cited `src/` file is missing.
   ACKNOWLEDGED_SHADOW_ROWS`). With it false, `build_view` skips the news-scoring loop and takes the direction
   from the structural reading, then from the chart alone; the blackout and the capability ceiling still
   reach every path. **Paper only, and enforced:** `PROD_PINNED` holds a prod profile at true, the
-  pre-override behaviour, which is why this is the one pin held to a true. **Rollback:** the row
+  pre-override behaviour, which is why this is the one pin of `PROD_PINNED` held to a true (other pin
+  dictionaries hold a true too, for their own switches). **Rollback:** the row
   `news_cluster_enabled` true (or clear the row), then a restart. **Not claimed:** any edge. His further
   words in the same message ("news only when we have sudden news that it will go up") are not built.
   Files: `src/tbot/config.py`, `docs/chart-gate.md`, `docs/drive-trigger.md`, `docs/exit-fill.md`,
