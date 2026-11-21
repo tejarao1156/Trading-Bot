@@ -6146,7 +6146,7 @@ function renderLab(d,mpb,sbx){
     return `<tr><td>${b.book}${bar?" "+bar:""}${origin?" "+origin:""}`
       +labBookDetailHtml(labBooks[b.book])+`</td><td class="muted">${sig}</td>`
       +`<td>${b.trades}</td>`
-      +`<td style="color:${col}">${net>=0?"+":""}$${Math.abs(net).toFixed(2)}</td>`
+      +`<td style="color:${col}">${net>0?"+":""}${money(net)}</td>`
       +`<td>${b.open_positions}</td><td>${money(b.equity||0)}</td>`
       +`<td>${verdict}</td>`
       +`<td class="muted" style="font-size:10px">${esc(b.why||"")}</td></tr>`;
