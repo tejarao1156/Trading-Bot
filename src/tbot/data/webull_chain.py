@@ -3395,9 +3395,11 @@ class WebullChainBuilder:
             # `q.delta == q.delta` excludes NaN. `q.delta != 0.0` excludes
             # the reader's own "field omitted" sentinel (CLAUDE.md, "unknown
             # is not zero"): G1's reader builds `delta=_f(row, "delta") or
-            # 0.0` with no `delta_known` flag, so an omitted vendor delta and
-            # a genuinely-zero delta are indistinguishable at this boundary
-            # -- and a real option's delta is never exactly 0.0 while it has
+            # 0.0`, so an omitted vendor delta and a genuinely-zero delta
+            # are the same FLOAT at this boundary. (Since DATA-8, 21 Nov
+            # 2026, the quote also carries `delta_known`, and says which it
+            # was; this cache rule reads the float, as it always did, and
+            # is unchanged.) A real option's delta is never exactly 0.0 while it has
             # any time value. Caching the sentinel would let ONE cycle's
             # missing field silently demote a still-near-the-money contract
             # out of the hot band on the NEXT cycle (`_estimate_delta` prefers
