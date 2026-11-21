@@ -1645,7 +1645,8 @@ function renderBlockers(bl){
     const isNews=x.name==="news";
     // UI-N18 (20 Nov 2026): the chart factor is a MULTIPLIER on the product (1.05 = x1.05), not a share:
     // "105%" read as a probability above certainty.
-    const chartMult=x.name==="chart"&&x.value!=null&&Number(x.value)>1;
+    // P10 (review): every chart value is a multiplier (0.70 to 1.10), not only one above 1.
+    const chartMult=x.name==="chart"&&x.value!=null&&isFinite(Number(x.value));
     if(pct==null){
       return `<div style="margin:4px 0">
         <div style="display:flex;align-items:center;gap:7px">
