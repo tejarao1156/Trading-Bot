@@ -1637,13 +1637,17 @@ function reachLine(bl){
 
 // P-3 (W2-PAGE, UIS-8, 21 Nov 2026): the panel explained the news funnel, which is not the gate the only strategy
 // that places paper orders faces. `/api/blockers` now serves `long_term_gate`: the newest refusal of each risk rule
-// that refuses a long_term buy (R6, R14, R15, R20, R21), read from the refusal ledger. It is drawn FIRST. A rule's
+// that the server lists for a long_term buy (R6, R14, R15, R20, R21; not every rule that can refuse it), read from the refusal ledger. It is drawn FIRST. A rule's
 // text is the engine's own, drawn through esc(). A refusal whose text names no strategy (R14, R15) says so: it is
 // never called a long_term refusal. An unreadable ledger is "unknown", never "no refusal".
 function longTermGateHtml(g){
+  // W6: the heading names the rules the server lists and says there are others. Other rules (R2, R9, R17, no candidate)
+  // refuse long_term too and are not read here, so "each risk rule it faces" was a claim the panel did not meet.
+  const codes=(g&&Array.isArray(g.rules))?g.rules.map(r=>r&&r.rule_code).filter(Boolean):[];
   const head='<div style="margin-bottom:6px;font-size:11.5px"><b>Why long_term did not buy</b> '
     +'<span class="muted" style="font-size:10.5px">(the only strategy that places paper orders: the newest refusal '
-    +'of each risk rule it faces)</span></div>';
+    +(codes.length?`of each of these rules: ${codes.map(esc).join(", ")}`:"of the rules listed here")
+    +'. Other rules can refuse it too and are not listed here)</span></div>';
   if(g===undefined||g===null)
     return head+'<div class="muted" style="margin-bottom:8px;font-size:10.5px">the bot did not serve the long_term '
       +'refusals (not served), so this page cannot say which rule is refusing it.</div>';

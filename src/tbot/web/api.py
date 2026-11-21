@@ -6111,7 +6111,9 @@ LONG_TERM_GATE_RULES = ("R6", "R14", "R15", "R20", "R21")
 is the path of an untagged news candidate; ``long_term`` takes its direction from the opening-drive move rule and
 meets these. R6 (the cost gate), R20 (its own daily cap) and R21 (its $2,000 capital envelope) name long-term in
 their refusal text; R14 (buying power) and R15 (open positions) refuse every proposer and name none. The reason
-is read from the ledger's refusal table, which is where the engine records it."""
+is read from the ledger's refusal table, which is where the engine records it. **Not every rule that can refuse a
+long_term buy**: the live ledger also holds R2, R9, R17 and NO_CANDIDATE refusals of it, which this panel does not
+read; the page's heading says so (W6)."""
 
 
 def _refusal_names_long_term(detail: object) -> bool:

@@ -168,3 +168,22 @@ def test_a_refusal_that_says_long_term_was_not_recognised(code):
 def test_a_refusal_that_names_no_strategy_was_recognised_as_long_terms(code):
     from tbot.web.api import _refusal_names_long_term
     assert not _refusal_names_long_term(_real_refusals()[code]), code
+
+
+def test_the_long_term_gate_panel_claimed_every_rule(tmp_path):
+    """W6 (REVIEW.md): the heading said "the newest refusal of each risk rule it faces" while the panel listed five rules.
+    The live ledger also holds refusals of long_term by R2, R9, R17 and NO_CANDIDATE, so the panel did not show "each".
+    The heading now names the rules it lists (the server's own list) and says other rules can refuse it and are not
+    listed."""
+    refusals = _real_refusals()
+    html = _drawn(tmp_path, _served(tmp_path, refusals))
+    assert "each risk rule it faces" not in html, "the heading claims every rule"
+    head = html[:html.index("</div>")]
+    for code in LONG_TERM_GATE_RULES:
+        assert code in head, f"{code} is listed on the panel and not named in its heading: {head}"
+    assert "Other rules can refuse it too and are not listed here" in head, head
+
+
+def test_a_gate_with_no_refusals_still_named_the_rules_it_lists(tmp_path):
+    html = _drawn(tmp_path, _served(tmp_path, None))
+    assert "each risk rule it faces" not in html and "not listed here" in html, html
