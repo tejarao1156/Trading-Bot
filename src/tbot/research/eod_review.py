@@ -160,15 +160,56 @@ def shadow_allow_list() -> frozenset[str]:
     return frozenset(keys)
 
 
+PINNED_KEYS_THE_REVIEW_MAY_TUNE = {
+    "opening_drive_move_threshold": (
+        "a prod FLOOR (DRIVE_PROD_FLOORS, 0.003): a prod profile never runs the drive's trigger below it, "
+        "so a looser paper value is the one lever of a shadow strategy and cannot reach a prod profile"),
+    "macd_rsi_enabled": (
+        "pinned off on a prod profile (MACD_RSI_PINNED): the review's 'off' action sets it false on a "
+        "shadow strategy, the safe direction, and a prod profile cannot turn the strategy on"),
+}
+"""The two keys of the shadow allow-list that a prod profile also pins, floors or caps (RULES-7, 20 Nov
+2026). The pin acts on a prod profile and a paper value is free, so these stay on the allow-list; every
+other pinned, floored or capped key is on the deny list. A new overlap between the allow-list and a pin
+fails ``tests/test_eod_review_deny_list.py`` until a reason is written here."""
+
+_PIN_TABLE_SUFFIX = "_PINNED"
+_PIN_TABLE_NAMES = frozenset({"PROD_CEILINGS", "PROD_FLOORS", "DRIVE_PROD_FLOORS"})
+
+
+def pin_table_names() -> frozenset[str]:
+    """The names of every ``tbot.config`` dict that holds a prod pin, floor or ceiling: each module-level
+    ``*_PINNED`` dict, ``PROD_CEILINGS``, ``PROD_FLOORS`` and ``DRIVE_PROD_FLOORS``. Read from the module,
+    so a pin dict added later is found without an edit here. ``PROD_HELD_WATCH`` is left out: its keys
+    (``mode_ceiling`` and the like) are not setting names."""
+    import tbot.config as config
+
+    return frozenset(
+        name for name, value in vars(config).items()
+        if isinstance(value, dict) and (name.endswith(_PIN_TABLE_SUFFIX) or name in _PIN_TABLE_NAMES))
+
+
+def pinned_keys() -> frozenset[str]:
+    """Every setting key a prod profile pins, floors or caps (the keys of :func:`pin_table_names`)."""
+    import tbot.config as config
+
+    keys: set[str] = set()
+    for name in pin_table_names():
+        keys.update(k for k in getattr(config, name) if isinstance(k, str))
+    return frozenset(keys)
+
+
 def deny_list() -> frozenset[str]:
     """Settings no shadow hypothesis may name: every ``long_term_*`` key, everything in
-    ``lab_gates.NEVER_LOOSENED``, the prod-pinned and prod-ceiling keys, the risk rules' keys,
-    ``learning_act_threshold`` and ``chart_cap``."""
-    from tbot.config import DEFAULTS, PROD_CEILINGS, PROD_PINNED
+    ``lab_gates.NEVER_LOOSENED``, every key a prod profile pins, floors or caps (all ``*_PINNED``
+    dicts, ``PROD_CEILINGS``, ``PROD_FLOORS``, ``DRIVE_PROD_FLOORS``) except the two named in
+    :data:`PINNED_KEYS_THE_REVIEW_MAY_TUNE`, the risk rules' keys, ``learning_act_threshold`` and
+    ``chart_cap``."""
+    from tbot.config import DEFAULTS
     from tbot.learning.tier_promotion import TUNABLE_KEYS
     from tbot.shadow_learning.research.lab_gates import NEVER_LOOSENED
 
-    keys: set[str] = set(NEVER_LOOSENED) | set(PROD_PINNED) | set(PROD_CEILINGS)
+    keys: set[str] = set(NEVER_LOOSENED) | (pinned_keys() - set(PINNED_KEYS_THE_REVIEW_MAY_TUNE))
     keys |= RISK_RULE_KEYS | LIVE_DESK_KEYS
     keys |= {k for k in DEFAULTS if k.startswith("long_term_")}
     keys |= set(TUNABLE_KEYS.get("long_term", ()))
