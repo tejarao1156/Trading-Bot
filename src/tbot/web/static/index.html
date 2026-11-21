@@ -5432,6 +5432,10 @@ function potentialBlockHtml(name,box){
     return '<span class="muted">see "What it ranked this cycle" above for '
       +'the desk\'s full per-signal reads</span>';
   }
+  // UIS-7 (20 Nov 2026): a null potential with a served `potential_note` means the feed is not wired,
+  // which is not the same as a quiet cycle.
+  if(box.potential==null&&box.potential_note)
+    return `<span class="muted" style="color:var(--warn)">${esc(String(box.potential_note))}</span>`;
   return potentialLineHtml(box.potential);
 }
 // N7 (20 Nov 2026): a shadow box counts only the strategy's OWN trades, so on a day when every

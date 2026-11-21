@@ -6770,6 +6770,14 @@ def _strategy_boxes_payload(
 
     long_term_box = _long_term_box(state, now)
     long_term_box["potential"] = carried.get("long_term")
+    # UIS-7 (20 Nov 2026): `carried` is built from the ranked-signals list, and the long_term proposer's
+    # pick is never a ranked signal (its `carried_by` is on the ORDER meta). So this was null on every
+    # cycle and the page drew "no candidate this cycle", an idle state, on 318 cycles of 20 Nov when the
+    # strategy proposed a contract. Unknown (never wired) is said as such, not as a quiet cycle.
+    if long_term_box["potential"] is None:
+        long_term_box["potential_note"] = (
+            "not wired: the long_term proposer's pick is not published to this page (the ranked-signal "
+            "list this box reads is the news and desk path's), so a quiet cycle and a missing feed look alike")
     long_term_box["tier"] = tiers.get("long_term", "paper")
 
     lab_books: dict[str, Any] = {}
