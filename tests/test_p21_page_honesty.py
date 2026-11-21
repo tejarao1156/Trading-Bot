@@ -170,3 +170,29 @@ __out={{box: __els['paper-stats'].innerHTML, tag: __els['t-paper-stats'].textCon
     assert "1 simulated round trip" in out["box"], "the held-apart trade was not named"
     assert "11-17" not in out["losers"], "a simulated loss was listed as this account's"
     assert "all strategies" in out["box"], "the totals do not say whose trades they count"
+
+
+# ------------------------------------------------------------------ UI-N5
+BLOCKERS = {"factors": [{"name": "news", "value": 0.10, "why": "best story 10%"},
+                        {"name": "data", "value": 0.9, "why": "chain fresh"}],
+            "binding_factor": "news", "verdict": "news is the weakest factor",
+            "current_best": 0.10, "threshold": 0.33, "market_open": False}
+
+
+def test_the_blockers_panel_said_news_was_binding_after_the_close(tmp_path):
+    out = _run(tmp_path, f"""
+renderBlockers({js(BLOCKERS)});
+const closed={{html: __els['blockers'].innerHTML, tag: __els['t-block'].textContent}};
+renderBlockers({js({**BLOCKERS, "market_open": True})});
+const open_={{html: __els['blockers'].innerHTML, tag: __els['t-block'].textContent}};
+renderBlockers({js({**BLOCKERS, "market_open": None})});
+__out={{closed, open_, unknown: {{html: __els['blockers'].innerHTML}}}};
+""")
+    assert "Market closed" in out["closed"]["html"], "the closed market was not said"
+    assert "Binding now" not in out["closed"]["html"], \
+        "after the close the panel still read as a live funnel"
+    assert "last reading of the session" in out["closed"]["html"]
+    assert out["closed"]["tag"].startswith("market closed"), out["closed"]["tag"]
+    assert "Binding now" in out["open_"]["html"] and out["open_"]["tag"] == "10% of 33% needed"
+    assert "Binding now" in out["unknown"]["html"] and "Market closed" not in out["unknown"]["html"], \
+        "an unknown market state was read as closed"

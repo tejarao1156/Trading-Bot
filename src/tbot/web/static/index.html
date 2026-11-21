@@ -1636,13 +1636,22 @@ function renderBlockers(bl){
     </div>`;
   }).join("");
   const best=factorPct(bl.current_best), th=factorPct(bl.threshold)??75;
-  $("t-block").textContent = best==null ? "not measurable"
+  // UI-N5 (20 Nov 2026): `market_open` is the last cycle's own flag. Only an explicit false is
+  // "closed": null (no cycle yet) is unknown and keeps the old reading.
+  const closed=bl.market_open===false;
+  $("t-block").textContent = closed ? "market closed — last reading of the session"
+    : best==null ? "not measurable"
     : best>=th ? "clear to trade" : `${best}% of ${th}% needed`;
   // The SERVER's own answer leads. The panel this replaced ("Why not trading")
   // was the only reader of `verdict` and `binding_factor`, and it was empty
   // exactly when its question mattered. Two titles, two questions: this one is
   // NOW (the binding factor this check); the refusals panel is RECORDED.
-  const lead = (bl.binding_factor||bl.verdict)
+  const lead = closed
+    ? `<div style="margin-bottom:6px;font-size:11.5px"><b>Market closed: nothing opens.</b> `
+      +`The figures below are the last reading of the session`
+      +(bl.binding_factor?`; the weakest factor then was <b>${esc(String(bl.binding_factor))}</b>`:"")
+      +`.</div>`
+    : (bl.binding_factor||bl.verdict)
     ? `<div style="margin-bottom:6px;font-size:11.5px">Binding now: `
       +`<b>${esc(String(bl.binding_factor||"unmeasured"))}</b></div>`
       +(bl.verdict?`<div class="muted" style="margin-bottom:8px;font-size:10.5px">`
