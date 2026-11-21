@@ -32,7 +32,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -92,6 +92,22 @@ _PERMANENT_REDIRECTS = (301, 308)
 
 class _DeadlineExceeded(Exception):
     """The body did not finish arriving inside the attempt's wall clock."""
+
+
+def _loggable_url(url: str) -> str:
+    """The form of a URL a log line may carry: scheme, host and path.
+
+    The query string is where a feed puts its key (``.../foolwatch?apikey=...``, the adopted
+    target of DATA-6, was written to the log at every adoption), so it is left out, with any
+    user-info and any fragment. A URL that cannot be read is named as unreadable and not echoed.
+    Only the log line changes: the request, the adoption and the cache key keep the full URL.
+    """
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "<unreadable url>"
+    host = parts.netloc.rpartition("@")[2]
+    return urlunsplit((parts.scheme, host, parts.path, "", ""))
 
 
 def _permanent_target(resp: httpx.Response, asked: str) -> str | None:
@@ -597,7 +613,8 @@ class Fetcher:
                         self._adopted[url] = moved_to
                         log.info("fetch: %s moved permanently to %s and that "
                                  "answered 200; asking it directly for the rest "
-                                 "of this run", url, moved_to)
+                                 "of this run", _loggable_url(url),
+                                 _loggable_url(moved_to))
                 return FetchResult(url, 200, content, elapsed_s=elapsed)
 
             last_error = f"HTTP {status}"
@@ -626,7 +643,7 @@ class Fetcher:
             hold = min(base * 2.0 ** min(n - 1, 16), FORBIDDEN_HOLD_CAP_S)
             self._forbidden_until[url] = self.hold_clock() + hold
         log.warning("fetch: %s answered 403 (number %d in a row); not asked "
-                    "again for %.0fs", url, n, hold)
+                    "again for %.0fs", _loggable_url(url), n, hold)
 
     def _forgive(self, url: str) -> None:
         """Any answer that is not a 403 ends the hold. Caller holds the lock."""
