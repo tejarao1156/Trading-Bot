@@ -1007,9 +1007,9 @@ class PostgresMirror:
     _last_statement_ok: bool | None = None
     """How the last statement through ``_execute`` ended: ``True`` it was
     answered (a refusal about a row is an answer), ``False`` the link failed it,
-    ``None`` none yet on this connection. ``status()['connected']`` reads it, so
-    "connected" means the last statement worked and not only "the driver has not
-    marked the object closed"."""
+    ``None`` none yet on this connection. Served as ``status()['last_statement_ok']``;
+    ``connected`` does not read it (a link error closes the connection, which is what
+    makes ``connected`` False)."""
     wall_now: Callable[[], dt.datetime] = _utc_now
     """The wall clock ``status()`` ages ``last_write_at`` against. Injectable."""
 
@@ -2327,12 +2327,16 @@ class PostgresMirror:
         ``behind`` is the number that matters and ``pending`` is not: the tail
         never queues, so a mirror that is 3,000 rows behind has an empty queue.
 
-        **``connected`` means the last statement worked**, not "the driver has
-        not marked its object closed": psycopg leaves ``.closed`` False for
-        several ways a socket dies, and on 20 Nov 2026 the page said connected
-        for four hours while every statement failed (OPS-1 = RULES-9). A link
-        error now drops the connection (``_execute``), and a connection whose
-        last statement the link failed reads False here even if one is still held.
+        **``connected`` means a connection is held that no statement has found
+        dead**, not "the driver has not marked its object closed": psycopg leaves
+        ``.closed`` False for several ways a socket dies, and on 20 Nov 2026 the
+        page said connected for four hours while every statement failed (OPS-1 =
+        RULES-9). A link error drops the connection at once (``_execute``), so a
+        dead link reads False here as soon as a statement meets it. It is NOT
+        "a statement has worked": a fresh dial reads connected before its first
+        statement. ``last_statement_ok`` says which it is: ``None`` (none yet on
+        this connection), ``True`` (answered; a refused row is an answer) or
+        ``False`` (the link failed it; kept until the next dial).
 
         **``behind_rows`` counts only rows that can be copied.** A table with no
         unique key in Postgres is refused by design (``unkeyed``) and never
@@ -2346,8 +2350,8 @@ class PostgresMirror:
         return {
             "enabled": self.enabled,
             "connected": self._conn is not None
-                         and not getattr(self._conn, "closed", True)
-                         and self._last_statement_ok is not False,
+                         and not getattr(self._conn, "closed", True),
+            "last_statement_ok": self._last_statement_ok,
             "pending": self.pending(),
             "dropped": self.dropped,
             "dead_letter": self.dead_letters(),
