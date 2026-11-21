@@ -35,6 +35,8 @@ from tbot.storage.ledger_join import SIMULATED, SIMULATED_VENUES
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "MANUAL_EXIT_REASON",
+    "MANUAL_KEYS",
     "MIN_BAND_SAMPLE",
     "MIN_CLASS_SAMPLE",
     "MIN_SOURCE_SAMPLE",
@@ -662,6 +664,7 @@ def grade_paths(usable: list[Reflection], *,
                 round_trip_net: dict[str, float] | None = None,
                 venue_of: dict[str, str] | None = None,
                 ledger_tier_of: dict[str, str] | None = None,
+                exit_reason_of: dict[str, str] | None = None,
                 ) -> dict[str, dict]:
     """How each evidence path is actually doing, one tier only.
 
@@ -737,11 +740,45 @@ def grade_paths(usable: list[Reflection], *,
     # cannot.
     return _grade(tier_by_path(usable, venue_of=venue_of,
                                ledger_tier_of=ledger_tier_of),
-                  round_trip_net=round_trip_net)
+                  round_trip_net=round_trip_net, exit_reason_of=exit_reason_of)
 
 
 DROPPED_KEYS = ("lessons", "impaired", "impaired_net")
 """The keys :func:`annotate_dropped` adds to a ``path_performance`` row (LEARN-1)."""
+
+MANUAL_EXIT_REASON = "operator_manual"
+"""The ``meta.reason`` the exit order of a lot the operator closed with the Sell button carries.
+Spelled out here, not imported from ``tbot.risk.exits`` (``ExitReason.OPERATOR_MANUAL``): the
+learner does not import the exit ladder. ``tests/test_a_manual_sell_was_pooled_with_the_strategys_
+own_exit.py`` fails the build if the two words differ."""
+
+MANUAL_KEYS = ("manual", "manual_net", "exit_unknown")
+"""The keys :func:`_grade` puts on a ``path_performance`` row for the exit cause (LEARN-4):
+``manual`` (graded lots closed by a manual Sell), ``manual_net`` (what those lots made, from the
+ledger) and ``exit_unknown`` (graded lots whose exit cause the ledger does not carry, so
+``manual`` is a lower bound while it is above zero). All three are ``None`` when no exit causes
+were supplied: unknown is not zero."""
+
+
+def _manual_counts(rows: list[Reflection], exit_reason_of: dict[str, str] | None,
+                   round_trip_net: dict[str, float] | None
+                   ) -> tuple[int | None, float | None, int | None]:
+    """``(manual, manual_net, exit_unknown)`` over the lots a path row grades (LEARN-4).
+
+    Counted in lots, the unit of the row's ``lots`` (not of its independent-window ``n``). Record
+    only: nothing here changes which lesson is graded. ``manual_net`` is ``None`` when any manual
+    lot has no round trip in the ledger (a partial sum looks like a measurement of the whole), and
+    ``0.0`` when no lot is manual."""
+    if exit_reason_of is None:
+        return None, None, None
+    manual_lots = [r for r in rows if exit_reason_of.get(r.decision_id) == MANUAL_EXIT_REASON]
+    unknown = sum(1 for r in rows if not exit_reason_of.get(r.decision_id))
+    if not manual_lots:
+        return 0, 0.0, unknown
+    if round_trip_net is None or any(r.decision_id not in round_trip_net for r in manual_lots):
+        return len(manual_lots), None, unknown
+    return (len(manual_lots), round(sum(round_trip_net[r.decision_id] for r in manual_lots), 2),
+            unknown)
 
 
 def annotate_dropped(entries: dict[str, dict], resolved: list[Reflection], *,
@@ -787,7 +824,8 @@ def annotate_dropped(entries: dict[str, dict], resolved: list[Reflection], *,
 
 
 def _grade(tiered: dict[str, dict], *,
-           round_trip_net: dict[str, float] | None) -> dict[str, dict]:
+           round_trip_net: dict[str, float] | None,
+           exit_reason_of: dict[str, str] | None = None) -> dict[str, dict]:
     """:func:`grade_paths` over a tiering already made, so one is made once."""
     from tbot.research.metrics import wilson_interval
 
@@ -838,7 +876,10 @@ def _grade(tiered: dict[str, dict], *,
         else:
             net, net_source = round(sum(joined), 2), "ledger"
         set_aside = {b: bucket[b] for b in SET_ASIDE_BUCKETS}
+        manual, manual_net, exit_unknown = _manual_counts(rows, exit_reason_of, round_trip_net)
         entry = {"n": len(indep), "wins": wins, "lots": len(rows),
+                 # LEARN-4: how many of the graded lots a manual Sell closed (record only).
+                 "manual": manual, "manual_net": manual_net, "exit_unknown": exit_unknown,
                  "net_after_costs": net,
                  "net_source": net_source, "ledgered": len(joined),
                  "priced": len(priced),
@@ -883,6 +924,7 @@ def calibrate(
     venue_of: dict[str, str] | None = None,
     ledger_tier_of: dict[str, str] | None = None,
     legacy_before: dt.datetime | None = None,
+    exit_reason_of: dict[str, str] | None = None,
 ) -> Calibration:
     """Derive learned values from resolved outcomes.
 
@@ -926,6 +968,10 @@ def calibrate(
     12 do. See :func:`grade_paths` for the breakdown of which six and why one
     of them stays out.
 
+    ``exit_reason_of`` maps a decision id to the ``meta.reason`` of the order that closed it, read
+    from the same ledger join (``LearningLoop.exit_reasons``). It only feeds the record-only
+    ``manual`` counters of each path row (LEARN-4); ``None`` leaves them ``None``.
+
     ``legacy_before`` is the instant the source WRITER was fixed
     (:data:`SOURCE_WRITER_FIXED_AT`; the one production caller passes it). A
     lesson that carries a name which is not a source is reported in
@@ -961,7 +1007,8 @@ def calibrate(
     # see `LearningLoop.restate_path_performance`. One definition there too.
     classified = _classified(usable, venue_of=venue_of,
                              ledger_tier_of=ledger_tier_of)
-    graded_paths = _grade(_tier(classified), round_trip_net=round_trip_net)
+    graded_paths = _grade(_tier(classified), round_trip_net=round_trip_net,
+                          exit_reason_of=exit_reason_of)
     # LEARN-1: say how many lessons the usable filter dropped, per path. Record only.
     annotate_dropped(graded_paths, reflections, round_trip_net=round_trip_net)
     cal.path_performance.update(graded_paths)
