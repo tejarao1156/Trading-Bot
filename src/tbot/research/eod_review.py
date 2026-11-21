@@ -1820,6 +1820,60 @@ def what_if_gradient_lines(today: Sequence[PredictionRow], through: Sequence[Pre
             *_gradient_block(f"Through {day:%a %d %b}, every graded drive what-if row", through, features)]
 
 
+def load_fill_spreads(conn: sqlite3.Connection, day: dt.date) -> list[tuple[str, float | None, dt.date]]:
+    """``(side, spread, Eastern date)`` for every Webull fill through ``day``: ``buy`` for a positive quantity,
+    ``sell`` for a negative one, and the spread at the fill in dollars a share, ``None`` when it was not recorded or
+    was an estimate (a spread measured against a later quote, not the book the decision was priced from).
+    Raises ``sqlite3.Error``."""
+    out: list[tuple[str, float | None, dt.date]] = []
+    for row in conn.execute("SELECT qty, spread_at_fill, spread_estimated, filled_at FROM fill WHERE venue = 'webull'"):
+        at = _aware(row["filled_at"])
+        if at is None or at.astimezone(ET).date() > day or not row["qty"]:
+            continue
+        spread = row["spread_at_fill"]
+        usable = (isinstance(spread, int | float) and math.isfinite(spread) and spread >= 0
+                  and not row["spread_estimated"])
+        out.append(("buy" if row["qty"] > 0 else "sell", float(spread) if usable else None, at.astimezone(ET).date()))
+    return out
+
+
+def _spread_block(label: str, fills: Sequence[tuple[str, float | None, dt.date]]) -> str:
+    entry = [s for side, s, _ in fills if side == "buy" and s is not None]
+    exit_ = [s for side, s, _ in fills if side == "sell" and s is not None]
+    left_out = sum(1 for _, s, _ in fills if s is None)
+    if not entry and not exit_:
+        return f"{label}: no Webull fill with a spread" + (f" ({left_out} estimated or missing spread(s) left out)" if left_out else "")
+    mean_in = sum(entry) / len(entry) if entry else None
+    mean_out = sum(exit_) / len(exit_) if exit_ else None
+    text = (f"{label}: entry mean {'$' + format(mean_in, '.2f') if mean_in is not None else 'not read'} (n={len(entry)}), "
+            f"exit mean {'$' + format(mean_out, '.2f') if mean_out is not None else 'not read'} (n={len(exit_)})")
+    if mean_in and mean_out is not None:
+        text += f", exit {mean_out / mean_in:.1f} times entry"
+        text += f"; half of each side is about ${(mean_in + mean_out) / 2 * 100:.2f} a round trip a contract"
+    else:
+        text += "; no ratio (a side is missing or its mean is zero)"
+    if left_out:
+        text += f"; {left_out} estimated or missing spread(s) left out"
+    return text + "."
+
+
+def spread_lines(fills: Sequence[tuple[str, float | None, dt.date]] | None, day: dt.date) -> list[str]:
+    """Entry and exit spread at the fill, for the day and through it (GA-C17, 19 Nov 2026: the exit paid $0.386 a
+    share against $0.214 at entry, 1.8 times, n=21 each; 1.35 times without the three open-gap exits the same-day rule
+    removes). **Report only:** a passive order is the one way to pay less and is a dead family
+    (``passive_limit_orders``); nothing here proposes a change. ``None`` says the fills could not be read."""
+    head = "Fill spreads (Webull paper fills, spread at the fill in dollars a share, report only)"
+    if fills is None:
+        return [f"{head}: the fills could not be read, so no spread is shown."]
+    return [head + ":", f"  - {_spread_block('Today, ' + format(day, '%a %d %b'), [f for f in fills if f[2] == day])}",
+            f"  - {_spread_block('Through ' + format(day, '%a %d %b') + ', every fill', fills)}"]
+
+
+def fill_spread_lines(conn: sqlite3.Connection, day: dt.date) -> list[str]:
+    """:func:`spread_lines` of the ledger's fills. Raises ``sqlite3.Error``."""
+    return spread_lines(load_fill_spreads(conn, day), day)
+
+
 ENTRY_QUOTE_KEYS = ("quote_age_s", "quote_stamp", "carried", "book_tier")
 """The keys G2's writer adds to ``meta.long_term`` of an entry order (RD20-4, 20 Nov 2026): how old the chain row's
 quote was at the pick, its stamp, whether the row was a carried warm-cache copy, and the band it came from (``hot``
@@ -2178,6 +2232,8 @@ class DayReview:
     """Entry orders, fills and cancels by quote age and band (RD20-4's reader)."""
     gradient: Sequence[str] = ()
     """The drive's what-if rows by size of move and side (S-C4)."""
+    spreads: Sequence[str] = ()
+    """Entry and exit spread at the fill (GA-C17)."""
 
 
 # ---------------------------------------------------------------------------- the bot's own log
@@ -2529,6 +2585,7 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
     paper = _read(failed, "trade_postmortem", lambda: load_paper_closed(conn, day), [])
     entry_orders = _read(failed, "order_events", lambda: load_entry_orders(conn, day), None)
     move_features = _read(failed, "shadow_decision_features", lambda: load_move_features(conn), None)
+    fill_spreads = _read(failed, "fill", lambda: load_fill_spreads(conn, day), None)
     bars = bar_set.bars if bar_set else ()
     legs = hindsight_legs(bars) if bars else []
     triggers = causal_triggers(bars) if bars else []
@@ -2575,7 +2632,8 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
             [r for r in by_strategy.get("opening_drive", []) if kind_of_row(r) == "what_if"],
             [r for r in drop_degraded(history, [*exclusion, *prior_windows])
              if strategy_of_row(r) == "opening_drive" and kind_of_row(r) == "what_if"],
-            move_features, day))
+            move_features, day),
+        spreads=spread_lines(fill_spreads, day))
 
 
 def _bump_or(conn: sqlite3.Connection, change: Change) -> dt.datetime:
@@ -2725,6 +2783,8 @@ def render_markdown(review: DayReview) -> str:
     for line in review.cancels:
         w(line if line.startswith("  ") else f"- {line}")
     for line in review.gradient:
+        w(line if line.startswith("  ") else f"- {line}")
+    for line in review.spreads:
         w(line if line.startswith("  ") else f"- {line}")
     w("")
     w("| Strategy | Kind | Stream | Rows | Contracts | Independent n | Wins | Net before fees (independent) | Raw net before fees (overlapping, overstates) | Unknown | Open | Left out (excluded window) | Sample |")
