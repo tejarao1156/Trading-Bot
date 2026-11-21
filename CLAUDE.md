@@ -2516,8 +2516,8 @@ fails if a cited `src/` file is missing.
   `docs/drive-trigger.md`, `docs/exit-fill.md`, `docs/macd-rsi.md`), with the words of his that the code
   cites, copied from the session transcript on 21 Nov 2026 (Eastern time). **It decides nothing and changes
   nothing:** no default, pin or settings row moved. **Readings, said plainly:** each message is read as
-  the instruction for the thing the code names; he named no key. Where the code cites words that this
-  transcript does not hold, the paragraph says so. Each override is paper only and enforced by a pin
+  the instruction for the thing the code names; he named no key. Every quotation was found in the
+  transcript, in messages he typed or sent while a turn ran. Each override is paper only and enforced by a pin
   dictionary in `config.py`, so a prod profile, or any real-money venue's credentials, runs the old value
   whatever a row or a line says. None of these claims an edge. Verified for this entry: the quotations (a
   test finds each in a message of his at the time given), the paper defaults, the pins and the rollback
@@ -2542,17 +2542,21 @@ fails if a cited `src/` file is missing.
   numbers 0.003 and `drive_refire_directional` false. **Rollback:** the row `chart_gate_mode` `veto`, or
   `chart_gate_enabled` false, then a restart; `CHART_GATE_ROLLBACK` keeps its rows through a bare
   `config_sync --apply`. **Not claimed:** the code says it: "**No chart indicator has been shown to have an
-  edge on this bot's trades**". The code also quotes "We can increase number of trades, right?" as his; no
-  message with those words is in this transcript.
+  edge on this bot's trades**". The code also quotes "We can increase number of trades, right?" as his.
+  It is in the transcript, in a message he sent while a turn ran (13 Oct 2026, 13:20:37 ET): "There's no
+  fixed profit. We can increase number of trades, right? Even if we get 23 dollars profit, and if we do 10
+  profitable trades, we'll make three hundred trades, right? We had 300 dollars, right?" It is read as a
+  wish for more entries; he did not say how.
 
   **DRIVE-TRIGGER (13 Oct 2026).** His words, 13 Oct 2026, 20:15:14 ET: "That 0.3% is too much, right? That
   will make you a lot of money. You have to understand where will that move. Before it moves, you have to
   buy." and "I don't want it to move after it moved." `opening_drive_move_threshold` is 0.0015 (0.15%) on
   paper and 0.0030 on prod; `drive_refire_min_gap_min` is 1.0 on paper (the floor of its bound, never 0: a
   zero re-opens the 15 Sep 2026 defect, one-minute cycles firing on one reading) and 30 on prod;
-  `signal_desk_refire_min_gap_min` stays 30, the desk's own gap. The code's note says he also asked on 13 Oct
-  that the 30-minute gap be removed, in a message where speech to text wrote another word for "gap": no
-  message with that request was found in this transcript, so that half rests on the note, as a reading. What
+  `signal_desk_refire_min_gap_min` stays 30, the desk's own gap. He also asked, on 13 Oct 2026 at 20:20:59 ET, in
+  a message sent while a turn ran: "Can you remove that 30-minute file gap?" The word "file" is read as
+  "fire" (speech to text; the code's note says the misheard word was "gap", which the transcript does not
+  show). It is read as the order to take the 30-minute re-fire gap out. What
   the removed gap allows: a second and later lot on each new 0.15% extension of a move in the same direction
   (a pyramid into strength); the other limits (R15's five position slots, R2's share, R16's daily cap) still
   bound it. **Paper only, and enforced:** `DRIVE_PROD_FLOORS` holds a prod profile at no less than 0.003, 30

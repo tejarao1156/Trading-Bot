@@ -103,20 +103,29 @@ def _transcript() -> pathlib.Path | None:
     return found[0] if found else None
 
 
-def _message_text(record: dict) -> str | None:
-    """The text of one of his typed messages, or None for any other record."""
-    kind = record.get("type")
-    if kind == "queue-operation":
-        content = record.get("content")
-        return content if record.get("operation") == "enqueue" and isinstance(content, str) else None
-    if kind != "user":
-        return None
-    content = (record.get("message") or {}).get("content")
+def _text_of(content) -> str | None:
     if isinstance(content, str):
         return content
     if isinstance(content, list) and all(isinstance(x, dict) and x.get("type") == "text" for x in content):
         return "\n".join(x.get("text", "") for x in content)
     return None
+
+
+def _message_text(record: dict) -> str | None:
+    """The text of one of his messages, or None for any other record. He sends a message in one of three
+    shapes: typed between turns (a `user` record), or sent while a turn runs, which the harness records as
+    a `queue-operation` `enqueue` and as an `attachment` of type `queued_command`. A reader of `user`
+    records alone missed two messages of 13 Oct 2026 (finding T6 of the review)."""
+    kind = record.get("type")
+    if kind == "queue-operation":
+        content = record.get("content")
+        return content if record.get("operation") == "enqueue" and isinstance(content, str) else None
+    if kind == "attachment":
+        attachment = record.get("attachment") or {}
+        return _text_of(attachment.get("prompt")) if attachment.get("type") == "queued_command" else None
+    if kind != "user":
+        return None
+    return _text_of((record.get("message") or {}).get("content"))
 
 
 def _found_in_transcript(mm: mmap.mmap, words: str, stamp: str) -> bool:
@@ -131,7 +140,9 @@ def _found_in_transcript(mm: mmap.mmap, words: str, stamp: str) -> bool:
         if start not in seen_lines:
             seen_lines.add(start)
             head = mm[start:start + 3000]
-            if b'"type":"user"' in head or b'"type":"queue-operation"' in head:
+            is_message = (b'"type":"user"' in head or b'"type":"queue-operation"' in head
+                          or b'"queued_command"' in mm[start:min(end, start + 20000)])
+            if is_message:
                 try:
                     record = json.loads(mm[start:end])
                 except ValueError:
@@ -1002,6 +1013,11 @@ QUOTES.update({
         "stop all tasks what you are doing excep tteh macd and rsi search and running now are 6 right "
         "stop them and make the code stable if it is working or not and impkmenet macd and rsi then "
         "merge to main branch make it stable", "2026-10-18 23:47:16"),
+    "13 Oct 13:20:37 increase number of trades": (
+        "There's no fixed profit. We can increase number of trades, right? Even if we get 23 dollars "
+        "profit, and if we do 10 profitable trades, we'll make three hundred trades, right? We had 300 "
+        "dollars, right?", "2026-10-13 13:20:37"),
+    "13 Oct 20:20:59 file gap": ("Can you remove that 30-minute file gap?", "2026-10-13 20:20:59"),
     "2 Nov 10:52:28 remove news": (
         "Can you remove that news and just work on just the graphs?", "2026-11-02 10:52:28"),
     "2 Nov 10:52:28 ignore news": ("we can ignore news for now", "2026-11-02 10:52:28"),
@@ -1014,7 +1030,6 @@ def test_a_quotation_of_the_five_overrides_was_edited_into_a_paraphrase():
         if name.split(" ")[0:2] in (["13", "Oct"], ["18", "Oct"], ["2", "Nov"]):
             assert f'"{_flat(words)}"' in entry or _flat(words) in entry, name
             assert stamp.split(" ")[1] + " ET" in entry, f"{name}: {stamp}"
-    assert "no message with those words is in this transcript" in entry
 
 
 def test_an_override_without_an_entry_was_pinned_to_other_values_than_the_entry_says():
@@ -1369,3 +1384,37 @@ def test_the_page_rollback_line_said_revert_the_items_commits():
                   "H1 and H2 are `app.py` hunks and need one"):
         assert words in entry, words
     assert "Revert the item's commits and restart" not in entry
+
+
+def test_a_quotation_said_to_be_missing_from_the_transcript_was_in_it():
+    """T6: two messages he sent while a turn ran are not `user` records. The entry quotes both, the reader
+    finds them, and the entry no longer says the transcript does not hold them."""
+    entry = NIGHT["five"]
+    for name in ("13 Oct 13:20:37 increase number of trades", "13 Oct 20:20:59 file gap"):
+        words, stamp = QUOTES[name]
+        assert f'"{words}"' in entry, name
+        assert stamp.split(" ")[1] + " ET" in entry, stamp
+    for stale in ("no message with those words is in this transcript",
+                  "no message with that request was found in this transcript",
+                  "Where the code cites words that this transcript does not hold, the paragraph says so"):
+        assert stale not in entry, stale
+    for words in ("Every quotation was found in the transcript, in messages he typed or sent while a turn ran.",
+                  "in a message he sent while a turn ran (13 Oct 2026, 13:20:37 ET)",
+                  "It is read as a wish for more entries; he did not say how",
+                  "The word \"file\" is read as \"fire\" (speech to text; the code's note says the misheard word "
+                  "was \"gap\", which the transcript does not show)",
+                  "It is read as the order to take the 30-minute re-fire gap out"):
+        assert words in entry, words
+
+
+def test_the_transcript_reader_missed_a_message_sent_while_a_turn_ran():
+    """The reader reads the three shapes of a message of his. Built records, not the file."""
+    queued_list = {"type": "attachment", "timestamp": "2026-10-13T17:20:37.107Z",
+                   "attachment": {"type": "queued_command", "prompt": [{"type": "text", "text": "a b"}]}}
+    queued_text = {"type": "attachment", "attachment": {"type": "queued_command", "prompt": "c d"}}
+    enqueue = {"type": "queue-operation", "operation": "enqueue", "content": "e f"}
+    removed = {"type": "queue-operation", "operation": "remove", "content": "e f"}
+    other = {"type": "attachment", "attachment": {"type": "hook_success", "prompt": "no"}}
+    typed = {"type": "user", "message": {"content": "g h"}}
+    assert [_message_text(r) for r in (queued_list, queued_text, enqueue, removed, other, typed)] == [
+        "a b", "c d", "e f", None, None, "g h"]
