@@ -651,7 +651,10 @@ ROUTINE_CYCLE_NOTES = (
     # `ast`, not typed there), so a producer that changes its wording fails that test.
     "no news cluster above the",                  # compute/marketview.py, build_view
     "expiries read cheap only because of",        # compute/marketview.py, the realised-vol guard
-    "the drive goes ahead",                       # shadow_learning/compute/opening_drive.py, chart gate
+    # shadow_learning/compute/opening_drive.py, the chart gate's record-only VETO note. Anchored on the
+    # veto words and not on its closing "the drive goes ahead": the "chart could not be read" note ends
+    # with the same words and is a feed gap, which stays a cycle error (review M5, 21 Nov 2026).
+    "would have vetoed this",
     "long_term: proposed ",                       # app._long_term_intents, say()
     "long_term: not ordered, ",
     "long_term: no order, ",

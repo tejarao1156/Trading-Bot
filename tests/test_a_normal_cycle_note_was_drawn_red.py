@@ -126,10 +126,12 @@ def test_a_normal_cycle_note_was_drawn_red_app_proposers(producer):
 @pytest.mark.parametrize("path,phrase", [
     (MARKETVIEW, "no news cluster above the"),
     (MARKETVIEW, "expiries read cheap only because of"),
-    (OPENING_DRIVE, "the drive goes ahead"),
+    (OPENING_DRIVE, "would have vetoed this"),
 ])
 def test_a_normal_cycle_note_was_drawn_red_view_and_drive_notes(path, phrase):
-    """The two ``build_view`` notes and the chart gate's note, each rendered from its producer."""
+    """The two ``build_view`` notes and the chart gate's record-only VETO note, each rendered from its
+    producer. (The stem was ``the drive goes ahead`` until the review of 21 Nov, M5: that phrase ends
+    BOTH the veto note and the "chart could not be read" note, so it also hid a feed gap.)"""
     found = _strings_containing(path, phrase)
     assert found, f"{path.name} no longer writes {phrase!r}: the producer's wording moved"
     drawn_red = [t for t in found if not _is_routine_cycle_note(t)]
@@ -153,6 +155,9 @@ def _real_fault_notes() -> list[str]:
         (ENGINE, "HELD READ:"),
         (ENGINE, "the entry filled nothing"),
         (APP, "signal desk crashed"),
+        # M5 (review, 21 Nov 2026): the chart gate's "could not be read" notes are a feed gap, in
+        # the record-only wording ("...; the drive goes ahead") and in the enforced one.
+        (OPENING_DRIVE, "chart could not be read"),
     ]:
         found = _strings_containing(path, phrase)
         assert found, f"{path.name} no longer writes {phrase!r}"
@@ -173,6 +178,47 @@ def test_a_real_fault_stayed_red_in_the_engine_list():
     assert len(notes) >= 7, notes
     counted_routine = [n for n in notes if _is_routine_cycle_note(n)]
     assert not counted_routine, counted_routine
+
+
+# Real lines of the live log (``logs/tbot.err.log``), copied as measured records.
+REAL_FEED_GAP_2_NOV = (
+    "opening drive -0.27% from the open: -0.27% from the 404.74 open clears +/-0.15% on a webull 1m bar "
+    "1.9 minutes old; chart gate (record only, not enforced): the 5m webull chart could not be read (the "
+    "previous closed bar is missing (the two newest are Mon 14:15 then Mon 14:35 ET), so a bar-to-bar "
+    "change cannot be read); the drive goes ahead, and the opening drive's 0.19 is below the 0.33 "
+    "threshold this desk is acting at (opening_drive: lower bound 18.6% does not clear the 50.0% base "
+    "rate over the same windows -- this is the market, not the rule)")
+REAL_VETO_20_NOV = (
+    "opening drive -1.10% from the open: -1.10% from the 370.22 open clears +/-0.15% on a webull 1m bar "
+    "1.3 minutes old; chart gate (record only, not enforced) would have vetoed this down move; the drive "
+    "goes ahead (5m webull, 312 closed bars, newest Thu 15:55, the previous session's last bar): (a) the "
+    "MACD histogram is +0.041 (previous +0.110), not below zero, and the opening drive's 0.19 is below "
+    "the 0.33 threshold this desk is acting at (opening_drive: lower bound 18.6% does not clear the "
+    "50.0% base rate over the same windows -- this is the market, not the rule)")
+
+
+def test_a_feed_gap_note_was_drawn_as_a_routine_note():
+    """M5: the 2 Nov 14:41:05 line (5 lines in the log) says the five-minute chart could not be read: a
+    feed gap, a cycle error. It carries the same closing words as the veto note, which is routine."""
+    assert not _is_routine_cycle_note(REAL_FEED_GAP_2_NOV)
+    assert _is_routine_cycle_note(REAL_VETO_20_NOV)
+
+
+# Real drive lines that GA-B1 still leaves red (review M6, stated in the hand-off): the drive's other
+# account of a cycle. They are routine in kind and are NOT classified here; this pins that the two
+# stems above did not widen to "opening drive" and swallow them with a feed gap.
+REAL_DRIVE_CHART_AGREES_14_OCT = (
+    "opening drive -0.94% from the open: -0.94% from the 371.10 open clears +/-0.15% on a webull 1m bar "
+    "1.9 minutes old; chart agrees (5m webull, 314 closed bars, newest 09:35 closed 0.9 min ago): MACD "
+    "histogram -0.160 (previous +0.058), close 367.60 below its 20-bar EMA 370.34, RSI 32.0 over 25, and "
+    "no contract: 0 left after the rich-expiry skip (1046 reached it; least rich: 19 Oct is +10.2 pts "
+    "over realised, the band is +9)")
+REAL_DRIVE_INSIDE_THRESHOLD = "opening drive +0.06% from the open: +0.06% is inside the +/-0.15% threshold"
+
+
+def test_the_drives_other_routine_account_is_still_a_cycle_error_ga_b1_is_partial():
+    assert not _is_routine_cycle_note(REAL_DRIVE_CHART_AGREES_14_OCT)
+    assert not _is_routine_cycle_note(REAL_DRIVE_INSIDE_THRESHOLD)
 
 
 def test_the_macd_rsi_exception_note_stayed_an_error_beside_its_routine_notes():
