@@ -867,3 +867,61 @@ def test_a_partly_read_day_said_found_none(tmp_path):
     assert "sigma5m move was read" in with_moves, with_moves
     plain = "\n".join(er.big_move_lines([], _cov()))
     assert "found none" in plain and "sigma5m" not in plain
+
+
+class _CountingLock:
+    """A stand-in for the shared write lock that counts how deep it is held."""
+
+    def __init__(self):
+        import threading
+
+        self._lock = threading.RLock()
+        self.depth = 0
+        self.entered = 0
+
+    def __call__(self):
+        return self
+
+    def __enter__(self):
+        self._lock.acquire()
+        self.depth += 1
+        self.entered += 1
+        return self
+
+    def __exit__(self, *exc):
+        self.depth -= 1
+        self._lock.release()
+
+
+def test_the_pass_read_the_shared_connection_without_the_lock(tmp_path, conn, monkeypatch):
+    """N1: the other readers of the shared connection hold ``write_lock()`` (two threads on one connection return torn
+    rows). ``read_open_long_term_lots`` and ``all_degraded_windows`` read it from the loop's tail while a page request can be
+    on the same connection."""
+    import tbot.storage.shadow as shadow_module
+
+    lock = _CountingLock()
+    monkeypatch.setattr(bm, "write_lock", lock)
+    held_during = {}
+    real_windows = shadow_module.all_degraded_windows
+
+    def spy(c, **kw):
+        held_during["windows"] = lock.depth
+        return real_windows(c, **kw)
+    monkeypatch.setattr(shadow_module, "all_degraded_windows", spy)
+    real_lots = bm.read_open_long_term_lots
+
+    def spy_lots(c):
+        before = lock.entered              # the lock is taken INSIDE the reader, so count how often it was entered during the call
+        out = real_lots(c)
+        held_during["lots"] = lock.entered - before
+        return out
+    monkeypatch.setattr(bm, "read_open_long_term_lots", spy_lots)
+    data = _data_dir(tmp_path)
+    assert bm.maybe_run_nightly(conn, {"data_dir": str(data)}, now=SESSION.close + dt.timedelta(minutes=1)) is not None
+    assert held_during.get("windows", 0) >= 1, "all_degraded_windows ran without the shared lock"
+    assert held_during.get("lots", 0) >= 1, "read_open_long_term_lots ran without the shared lock"
+    assert lock.depth == 0, "the lock was left held"
+    direct = _CountingLock()
+    monkeypatch.setattr(bm, "write_lock", direct)
+    monkeypatch.setattr(bm, "read_open_long_term_lots", real_lots)
+    assert bm.read_open_long_term_lots(conn) == [] and direct.entered >= 1

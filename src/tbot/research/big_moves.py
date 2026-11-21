@@ -54,6 +54,7 @@ from typing import Any
 
 from tbot.market_calendar import ET, Session, session_for
 from tbot.storage import big_moves as store
+from tbot.storage.db import write_lock
 
 log = logging.getLogger(__name__)
 
@@ -273,9 +274,10 @@ def read_open_long_term_lots(conn: sqlite3.Connection) -> list[OpenLot] | None:
     A contract is open while its entry fills exceed its exit fills; its open time is the first entry fill after the last
     moment it was flat. ``None`` when the ledger could not be read (unknown is not "none open"). Read only."""
     try:
-        rows = conn.execute(
-            "SELECT c.occ_symbol, f.qty, f.filled_at FROM long_term_fills f "
-            "JOIN option_contract c ON c.contract_id = f.contract_id ORDER BY f.fill_id").fetchall()
+        with write_lock():          # the shared connection: a page request on it at the same time returns torn rows
+            rows = conn.execute(
+                "SELECT c.occ_symbol, f.qty, f.filled_at FROM long_term_fills f "
+                "JOIN option_contract c ON c.contract_id = f.contract_id ORDER BY f.fill_id").fetchall()
     except sqlite3.Error as exc:
         log.warning("big moves: the open long_term lots could not be read: %s", exc)
         return None
@@ -560,7 +562,8 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: Mapping[str, Any], *, no
         from tbot.storage.shadow import all_degraded_windows
 
         try:
-            windows: Sequence[Any] | None = all_degraded_windows(conn)
+            with write_lock():      # shared connection, like every other reader of it
+                windows: Sequence[Any] | None = all_degraded_windows(conn)
         except sqlite3.Error:
             windows = None
         read = read_round_trips(conn)
