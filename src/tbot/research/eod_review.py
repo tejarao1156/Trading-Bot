@@ -808,8 +808,8 @@ def load_paper_closed(conn: sqlite3.Connection, day: dt.date) -> list[dict[str, 
     """Real closed trades of the day from ``trade_postmortem``. ``net`` stays ``None`` when unknown. Raises
     ``sqlite3.Error`` when the table cannot be read."""
     rows = conn.execute(
-        "SELECT strategy, occ_symbol, quantity, opened_at, closed_at, net, status, venue "
-        "FROM trade_postmortem WHERE market_date = ? ORDER BY closed_at", (day.isoformat(),)).fetchall()
+        "SELECT strategy, occ_symbol, quantity, opened_at, closed_at, net, status, venue, why, entry_gap_s, "
+        "exit_gap_s FROM trade_postmortem WHERE market_date = ? ORDER BY closed_at", (day.isoformat(),)).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -1689,6 +1689,55 @@ def paper_windows(paper_closed: Sequence[Mapping[str, Any]]) -> list[Mapping[str
     return independent_windows(paper_closed, opened=stamp("opened_at"), closed=stamp("closed_at"))
 
 
+def _why_text(raw: object) -> str:
+    """The reasons a post-mortem stored (a JSON list of sentences), exactly as stored."""
+    if raw is None or raw == "":
+        return "no reason stored"
+    try:
+        value = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return str(raw)
+    if isinstance(value, list):
+        return "; ".join(str(v) for v in value) or "no reason stored"
+    return str(value)
+
+
+def _gap_text(label: str, gap: object) -> str:
+    if isinstance(gap, int | float) and not isinstance(gap, bool) and math.isfinite(gap):
+        return f"{label} quote {gap:.0f} s before the fill"
+    return f"{label} gap not recorded"
+
+
+def postmortem_gap_lines(paper_closed: Sequence[Mapping[str, Any]], unreadable: bool = False) -> list[str]:
+    """The paper lots whose cost breakdown is missing or partial, with the reason each post-mortem stored (RD20-2,
+    20 Nov 2026: 3 of 15 same-day lots were ``unavailable`` because the nearest earlier quote was older than the
+    post-mortem's ceiling, and the review counted them complete). The net of such a lot is still right: it comes
+    from the fills. Only the move, decay and spread split is missing."""
+    if unreadable:
+        return ["Paper cost breakdowns: the post-mortems could not be read, so none is called complete."]
+    if not paper_closed:
+        return ["Paper cost breakdowns: no closed lot, so no post-mortem."]
+    counts = Counter(str(r.get("status") or "unknown") for r in paper_closed)
+    head = (f"Paper cost breakdowns (post-mortem): {len(paper_closed)} closed lot(s): {counts.get('complete', 0)} "
+            f"complete, {counts.get('partial', 0)} partial, {counts.get('unavailable', 0)} unavailable")
+    other = {k: n for k, n in counts.items() if k not in ("complete", "partial", "unavailable")}
+    if other:
+        head += ", " + ", ".join(f"{n} {k}" for k, n in sorted(other.items()))
+    gaps = [r for r in paper_closed if r.get("status") != "complete"]
+    if not gaps:
+        return [head + "; no unavailable or partial post-mortem."]
+    out = [head + "."]
+    for r in gaps:
+        net = r.get("net")
+        net_text = f"net {_money(net)}" if isinstance(net, int | float) else "net not recorded"
+        out.append(f"  - {r.get('occ_symbol')} ({r.get('status')}): {net_text}; {_gap_text('entry', r.get('entry_gap_s'))}, "
+                   f"{_gap_text('exit', r.get('exit_gap_s'))}; {_why_text(r.get('why'))}.")
+    out.append("  - The net of these lots is still right (it comes from the fills); only the move, decay and spread "
+               "split is missing. The post-mortem's quote-gap ceiling is not widened by this report: that is the "
+               "operator's decision.")
+    return out
+
+
 def _lots(n: int) -> str:
     return f"{n} closed lot" + ("" if n == 1 else "s")
 
@@ -1797,6 +1846,8 @@ class DayReview:
     """Lines on the drive's what-if recorder: fires, rows and cycles with a fire and no row (S-C2)."""
     mirror: Sequence[str] = ()
     """The Postgres mirror's failure windows of the day, from the bot's log (RD20-5)."""
+    postmortem: Sequence[str] = ()
+    """The paper lots whose cost breakdown is missing or partial, with the stored reason (RD20-2)."""
 
 
 # ---------------------------------------------------------------------------- the bot's own log
@@ -2183,7 +2234,8 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
         hypotheses=hypotheses, changes=list(previous_changes), judged_changes=judged,
         samples=samples, settings_note=settings_note, trades_by_kind=trades_by_kind,
         bar_source=bar_set.source if bar_set else None, notes=lines,
-        what_if_silence=what_if_silence_lines(funnels, streams, log_facts), mirror=mirror_lines(log_facts))
+        what_if_silence=what_if_silence_lines(funnels, streams, log_facts), mirror=mirror_lines(log_facts),
+        postmortem=postmortem_gap_lines(paper, unreadable="trade_postmortem" in failed))
 
 
 def _bump_or(conn: sqlite3.Connection, change: Change) -> dt.datetime:
@@ -2326,6 +2378,8 @@ def render_markdown(review: DayReview) -> str:
               f"after fees ({row.get('status')})")
     else:
         w("Paper: no closed real trade today.")
+    for line in review.postmortem:
+        w(line if line.startswith("  ") else f"- {line}")
     w("")
     w("| Strategy | Kind | Stream | Rows | Contracts | Independent n | Wins | Net before fees (independent) | Raw net before fees (overlapping, overstates) | Unknown | Open | Left out (excluded window) | Sample |")
     w("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
