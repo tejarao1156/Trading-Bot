@@ -9610,6 +9610,88 @@ def _earnings_blackout_detail(cfg: Mapping[str, Any], rows_table: Mapping[str, A
         return f"the R17 earnings window mode could not be read: {type(exc).__name__}"
 
 
+# ---- the string modes of the Switches page (P-14, RULES-13, 21 Nov 2026) ----
+
+_MODE_KEYS = ("long_term_mode", "opening_drive_mode", "macd_rsi_mode", "signal_desk_mode", "held_read_mode",
+              "held_watch_mode", "exit_trend_mode", "chart_gate_mode", "earnings_blackout_mode")
+"""The nine string settings the Switches page listed none of. ``tests/test_p21w2_switch_string_modes.py`` fails the
+build when ``config_table.FORMATS`` gains a mode that is not here."""
+
+
+def _mode_legal() -> dict[str, tuple[str, ...]]:
+    from tbot import config as c
+
+    return {"long_term_mode": tuple(c.PROPOSER_TIER_MODES), "opening_drive_mode": tuple(c.PROPOSER_TIER_MODES),
+            "macd_rsi_mode": tuple(c.PROPOSER_TIER_MODES), "signal_desk_mode": tuple(c.PROPOSER_TIER_MODES),
+            "held_read_mode": tuple(c.HELD_READ_MODES), "held_watch_mode": tuple(c.HELD_WATCH_MODES),
+            "exit_trend_mode": tuple(c.TREND_MODES), "chart_gate_mode": tuple(c.CHART_GATE_MODES),
+            "earnings_blackout_mode": tuple(c.EARNINGS_BLACKOUT_MODES)}
+
+
+_MODE_LEGAL: dict[str, tuple[str, ...]] = _mode_legal()
+"""Each mode's legal values: ``tbot.config``'s own tuples, which ``config_table.FORMATS`` validates against."""
+
+_MODE_ROLLBACK: dict[str, str] = {
+    "long_term_mode": "shadow", "opening_drive_mode": "shadow", "macd_rsi_mode": "shadow",
+    "signal_desk_mode": "shadow", "held_read_mode": "off", "held_watch_mode": "off", "exit_trend_mode": "off",
+    "chart_gate_mode": "record", "earnings_blackout_mode": "full"}
+"""The documented way back for each mode (the dated entries of CLAUDE.md sections 3 to 7): ``shadow`` for the
+four strategies, ``off`` for the held reads and the chart-reading exit, ``full`` for the earnings blackout, and
+``record`` for the chart gate (its paper default: it records the verdict and refuses nothing)."""
+
+_MODE_WHAT: dict[str, str] = {
+    "long_term_mode": "act: long_term may place a paper order. shadow: it reads the market and records graded "
+                      "what-ifs and places none.",
+    "opening_drive_mode": "act: the opening drive may place a paper order. shadow: it records graded what-ifs and "
+                          "places none.",
+    "macd_rsi_mode": "act: the MACD/RSI rule may place a paper order. shadow: each signal is graded as a "
+                     "what-if and no order is sent.",
+    "signal_desk_mode": "act: the signal desk may place a paper order. shadow: it records graded what-ifs and "
+                        "places none.",
+    "held_read_mode": "off: no in-cycle read of a held lot. shadow: the read is sent and logged and decides "
+                      "nothing. act: a long_term lot, or a lot with a Sell request, with no fresh chain quote is "
+                      "read once before the exit stage and may be sold off that read.",
+    "held_watch_mode": "off: no watch between cycles. publish: the watch reads the held contracts between cycles "
+                       "and publishes their marks. It places no order. act is reserved and refused.",
+    "exit_trend_mode": "off, shadow or act: the chart-reading exit. act sells a lot in profit when the closed "
+                       "one-minute bars break their own channel against it, never a loss.",
+    "chart_gate_mode": "off: no chart veto. record: the chart's verdict is recorded and nothing is refused. "
+                       "veto: a disagreeing or unreadable chart is refused.",
+    "earnings_blackout_mode": "full: R17 refuses every new position inside the earnings window. same_day: R17 "
+                              "allows a same-day entry for the one authorised report (paper only)."}
+
+
+def _switch_modes(cfg: Mapping[str, Any], pinned: Collection[str], rows_table: Mapping[str, Any] | None
+                  ) -> list[dict[str, Any]]:
+    """One row per string mode: its value, where it was set, the legal values and the line that puts it back.
+
+    A value that is not EXACTLY one of the legal strings (the way ``config_table.FORMATS`` and every reader judge it)
+    is ``UNREADABLE`` and is shown as it is (``raw``), never read as the nearest mode: unknown is not "shadow". Never
+    raises."""
+    out: list[dict[str, Any]] = []
+    for key in _MODE_KEYS:
+        legal = _MODE_LEGAL[key]
+        raw = cfg.get(key) if key in cfg else None
+        readable = isinstance(raw, str) and raw in legal
+        if key in pinned:
+            source = "environment"
+        elif readable and rows_table is not None and key in rows_table and rows_table[key] == raw:
+            source = "settings table"
+        elif readable and raw == DEFAULTS.get(key):
+            source = "default"
+        elif readable:
+            source = "unknown origin (not the built-in default, not set in the environment)"
+        else:
+            source = "unknown"
+        out.append({
+            "name": key, "env": f"TBOT_{key.upper()}", "kind": "mode",
+            "state": raw if readable else "UNREADABLE", "value": raw if readable else None,
+            "raw": None if readable else repr(raw)[:60],
+            "source": source, "default": DEFAULTS.get(key), "legal": list(legal),
+            "rollback": f"TBOT_{key.upper()}={_MODE_ROLLBACK[key]}", "what": _MODE_WHAT[key]})
+    return out
+
+
 def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
     """The body of ``GET /api/switches``. Never raises.
 
@@ -9701,6 +9783,8 @@ def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
     return {
         "available": True, "rows": rows, "counts": counts,
         "groups": _switch_groups(rows),
+        # P-14 (RULES-13): the nine string modes, which no boolean row can show.
+        "modes": _switch_modes(cfg, pinned, rows_table),
         "settings_copy_note": table_note,
         "cost_gate": _cost_gate_payload(cfg, env, rows_table),
         "computed_at": now.isoformat(),

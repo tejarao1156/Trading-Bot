@@ -771,6 +771,7 @@
     <div class="cap" id="switches-asof">No reading yet</div>
     <div class="cap" id="costgate"></div>
     <div id="switches"></div>
+    <div id="switch-modes"></div>
     <div class="muted" style="font-size:10px;margin-top:6px" id="switches-note"></div>
   </section>
 
@@ -6271,7 +6272,35 @@ function renderSwitches(d){
     : table("Every switch",null,"",rest));
   box.innerHTML=parts.length?parts.join(""):alone("/api/switches served no switch","color:var(--warn)");
   note.textContent=String(d.note||"")+(d.settings_copy_note?` Settings table: ${d.settings_copy_note}.`:"");
+  renderSwitchModes(d.modes);
   renderCostGate(d.cost_gate);
+}
+// P-14 (RULES-13, 21 Nov 2026): the nine string modes the boolean tables cannot show. Server-decided: the value, where it
+// was set, the legal values and the line that puts it back. A value that is not exactly a legal one is "unreadable" and is
+// shown as it is, never as the nearest mode. An older server answer serves no `modes`: the page says so.
+function renderSwitchModes(modes){
+  const el=$("switch-modes"); if(!el) return;
+  if(!Array.isArray(modes)){
+    el.innerHTML='<div class="cap warn">The string modes (whether a strategy places an order, the held reads, the earnings blackout) '
+      +'were not served by this bot, so they are not shown.</div>';
+    return;
+  }
+  const line=r=>{
+    const unreadable=r.state==="UNREADABLE";
+    const cls=unreadable?"sw-unknown":"sw-on";
+    const shown=unreadable?`unreadable: ${r.raw==null?"no value":r.raw}`:r.state;
+    return `<tr><td title="${esc(r.env||"")}">${esc(r.name)}</td><td class="${cls}">${esc(shown)}</td>`
+      +`<td class="muted swsrc">${esc(r.source)}</td>`
+      +`<td class="muted swwhat">${esc(r.what||"")} <span>Legal values: ${esc((r.legal||[]).join(", "))}. `
+      +`Built-in: ${esc(String(r.default))}.</span></td>`
+      +`<td class="swline"><code>${esc(r.rollback)}</code></td></tr>`;
+  };
+  el.innerHTML=`<div class="swgroup"><h3>String modes <span class="tag">${modes.length} settings</span></h3>`
+    +`<div class="cap">These are settings with a fixed set of words, not on-off switches. One row or one line sets each; `
+    +`a value that is not exactly a legal word is shown as unreadable.</div>`
+    +`<div class="scroll swbox"><table><thead><tr class="swcols"><th>Mode</th><th>Value</th><th>Set by</th>`
+    +`<th class="swl">What it does</th><th class="swl">To put it back, put this line in .env</th></tr></thead><tbody>`
+    +modes.map(line).join("")+`</tbody></table></div></div>`;
 }
 
 // The cost gate's effective friction ceiling and the source of each of the override's four

@@ -93,6 +93,8 @@ PANELS = [
     ("Exit arms",           "exitarms",     False),
     ("Exit arms state",     "exitarms-state", False),
     ("Switches",            "switches",     False),
+    # P-14 (RULES-13): the nine string modes under the boolean tables; it always writes a table or a sentence.
+    ("Switch modes",        "switch-modes", False),
     # DASH-PANELS. Each says "switched off", "not recorded", "could not be read" or
     # "did not answer" in words when it has nothing to draw, so none of them may be blank:
     # the pre-market call (PM-B) and the opening-drive chip, which says "stale Ns" when the
