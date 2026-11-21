@@ -6633,9 +6633,12 @@ function capitalAccountRows(acct){
   if(acct.long_term_cap!==undefined){
     const lt=acct.long_term_cap;
     rows.push(["long_term per-contract cap",
-      lt==null||chN(lt.per_contract)==null
+      lt==null
         ? '<span class="muted">not available</span>'
-        : `${money(lt.per_contract)} <span class="muted">(long_term's own cap, inside its own envelope ${money(lt.envelope)}`
+        // P14 (review): `per_contract` or `envelope` null with the other served is "no ceiling" (R2 reads a zero cap
+        // as none, R21 a zero envelope), never "$0.00".
+        : `${chN(lt.per_contract)==null?"no ceiling":money(lt.per_contract)} <span class="muted">(long_term's own cap, `
+          +`inside ${chN(lt.envelope)==null?"no envelope":"its own envelope "+money(lt.envelope)}`
           +`${lt.enabled===false?"; long_term is OFF":""}; the row above is the shared proposers' cap)</span>`]);
   }
   return rows;

@@ -408,3 +408,32 @@ def test_a_trend_percentage_on_five_trades_carried_no_insufficient_word(tmp_path
     assert "(+10% vs prior 7 d)" in thirty and "insufficient" not in thirty.split("Last 7 d")[1], \
         "a window of 30 trades was marked insufficient"
     assert "under 30 trades" in out, "the caption does not say what insufficient means here"
+
+
+# ============================================================ P14: a zero cap was drawn "$0.00" (R2 reads it as no ceiling)
+def test_a_zero_long_term_cap_was_drawn_as_zero_dollars(tmp_path):
+    """R2 reads a `long_term_max_cost_per_contract` of zero, absent or not finite as NO ceiling
+    (`per_contract_ceiling`), and R21 reads a zero envelope as none. The row served and drew "$0.00"."""
+    from fastapi.testclient import TestClient
+
+    from tbot.risk.portfolio import per_contract_ceiling
+    from tbot.web.api import DashboardState, _long_term_cap, create_app
+    from tests.test_manual_close_api_endpoints import _state, _with_request
+
+    zero = {"long_term_enabled": True, "long_term_max_cost_per_contract": 0.0, "long_term_capital_dollars": 2000.0}
+    assert per_contract_ceiling({**zero}, key="long_term_max_cost_per_contract") == float("inf"), \
+        "R2 no longer reads a zero cap as no ceiling; re-read this finding"
+    assert _long_term_cap(zero) == {"enabled": True, "per_contract": None, "envelope": 2000.0}
+    assert _long_term_cap({**zero, "long_term_capital_dollars": 0.0})["envelope"] is None
+    assert _long_term_cap({**zero, "long_term_max_cost_per_contract": -5.0})["per_contract"] is None
+    assert _long_term_cap({**zero, "long_term_max_cost_per_contract": "soon"}) is None, "unreadable stays unreadable"
+
+    conn, _row = _with_request(tmp_path)
+    state: DashboardState = _state(conn)
+    state.config = {**state.config, **zero}
+    body = TestClient(create_app(state)).get("/api/account").json()
+    assert body["long_term_cap"]["per_contract"] is None
+    out = _run(tmp_path, f"renderAccount({js({**body, 'available': True})}); __out=__els['account'].innerHTML;")
+    cell = re.search(r">long_term per-contract cap</dt><dd[^>]*>(.*?)</dd>", out, re.S).group(1)
+    assert "no ceiling" in cell and "$0.00" not in cell, cell
+    assert "envelope $2,000.00" in cell, cell

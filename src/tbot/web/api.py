@@ -10040,8 +10040,12 @@ def _long_term_cap(config: Mapping[str, Any] | None) -> dict[str, Any] | None:
     envelope = number("long_term_capital_dollars")
     if per_contract is None or envelope is None:
         return None
+    # P14 (review, 21 Nov 2026): R2 reads a per-contract cap of zero (or less) as NO ceiling
+    # (`per_contract_ceiling`) and R21 reads a zero envelope as none, so `None` here means "no ceiling" and
+    # is not drawn as "$0.00". An unreadable dial is the whole value `None`, above.
     return {"enabled": cfg.get("long_term_enabled", DEFAULTS.get("long_term_enabled")) is True,
-            "per_contract": per_contract, "envelope": envelope}
+            "per_contract": per_contract if per_contract > 0 else None,
+            "envelope": envelope if envelope > 0 else None}
 
 
 def _trades_capital(state: DashboardState, ordered: Sequence, limit: int) -> dict[str, Any]:
