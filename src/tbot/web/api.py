@@ -5042,8 +5042,12 @@ def _fee_basis_now() -> dict[str, Any]:
         return {
             "basis": str(basis) if basis is not None else None,
             "measured": bool(measured),
-            "venue_fee_per_contract": round(
-                float(getattr(sched, "venue_fee_per_contract", 0.0) or 0.0), 4),
+            # P4 (review, 21 Nov 2026): the rate is served only for a MEASURED basis. For the published
+            # schedule it is a default 0.0, not a reading, and the page drew "$0.00 a contract": unknown
+            # became zero. `None` says "no rate was established".
+            "venue_fee_per_contract": (
+                round(float(getattr(sched, "venue_fee_per_contract", 0.0) or 0.0), 4)
+                if measured else None),
             # The page prints THIS, so it can never say "measured" about a rate
             # the note beside it calls INFERRED. `measured` stays True (it is
             # pinned, and the enum's own naming is not this module's to change);

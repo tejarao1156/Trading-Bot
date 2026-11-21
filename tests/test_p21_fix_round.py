@@ -204,3 +204,35 @@ def test_the_switch_text_said_the_page_reads_the_capability_record():
                if "capability_event(" in p.read_text(encoding="utf-8")
                or "FROM capability_event" in p.read_text(encoding="utf-8")]
     assert not readers, f"a page file now reads the capability record ({readers}); the text may say so again"
+
+
+# ============================================================ P4: an unmeasured fee basis drew "$0.00 a contract"
+def test_an_unmeasured_fee_basis_drew_zero_dollars_a_contract(tmp_path, monkeypatch):
+    """For the published-schedule basis the server serves `venue_fee_per_contract: 0.0`, a default and not a
+    reading; the page printed "published schedule only ($0.00 a contract)", though the server's own note says an
+    unmeasured venue "is not the same as charging nothing". Unknown became zero."""
+    from tbot.broker import fees
+    from tbot.web import api
+    from tests.test_p21_page_honesty import _account
+
+    class _Schedule:
+        basis = next(b for b in fees.FeeBasis if b != fees.FeeBasis.VENUE_MEASURED)
+        venue_fee_per_contract = 0.0
+
+    monkeypatch.setattr(fees, "schedule_for", lambda day: _Schedule())
+    unmeasured = api._fee_basis_now()
+    assert unmeasured["measured"] is False
+    assert unmeasured["venue_fee_per_contract"] is None, "a default 0.0 was served as the venue's rate"
+
+    def cell(basis):
+        out = _run(tmp_path, f"renderAccount({js(_account(fee_basis=basis))}); __out=__els['account'].innerHTML;")
+        return re.search(r">Fees paid, every venue</dt><dd[^>]*>(.*?)</dd>", out, re.S).group(1)
+
+    for served in (unmeasured, {**unmeasured, "venue_fee_per_contract": 0.0}):
+        text = cell(served)
+        assert "published schedule only" in text, text
+        assert "$0.00 a contract" not in text and "a contract)" not in text, text
+        assert "rate unknown" in text, text
+    inferred = cell({"basis": "venue_measured", "measured": True, "label": "venue rate, inferred",
+                     "note": "n", "venue_fee_per_contract": 0.02})
+    assert "venue rate, inferred ($0.02 a contract)" in inferred
