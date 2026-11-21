@@ -29,7 +29,7 @@ from tbot.data.events import (
 # 08:45 it built was really 07:45 and fell outside the window it was asserting
 # on. "Every timestamp is timezone-aware" is not satisfied by picking one of the
 # two offsets and hoping the test dates stay on that side of the DST change.
-from tbot.market_calendar import ET
+from tbot.market_calendar import ET, is_trading_day
 
 
 def test_the_fomc_statement_tomorrow_is_known():
@@ -206,6 +206,148 @@ def test_every_macro_date_carries_the_source_it_was_read_from():
             f"the day they were read to _READ_ON")
         assert f"read {read_on}" in e.source, (
             f"{e.name}: source does not carry its own read date, {read_on}")
+
+
+# The statement days of the Fed's 2027 calendar, as the Fed's page lists them
+# (federalreserve.gov/monetarypolicy/fomccalendars.htm, "2027 FOMC Meetings", read
+# 2026-11-20 23:58 ET, page last updated 2026-11-18): eight two-day meetings, the
+# statement on the second day. Typed here on purpose: this pins the data, and the
+# data is what the Fed published.
+FOMC_2027 = [dt.date(2027, 1, 27), dt.date(2027, 3, 17), dt.date(2027, 4, 28),
+             dt.date(2027, 6, 9), dt.date(2027, 7, 28), dt.date(2027, 9, 15),
+             dt.date(2027, 10, 27), dt.date(2027, 11, 17)]
+
+
+def test_the_2027_fomc_statements_are_in_the_calendar():
+    """The calendar ended at the CPI of 10 Dec 2026: from 11 Dec the bot would have
+    traded into a rate decision with no refusal and logged CALENDAR_STALE every cycle."""
+    rows = [e for e in MACRO_SCHEDULE
+            if e.name.startswith("FOMC") and e.when.year == 2027]
+    assert sorted(e.when.date() for e in rows) == FOMC_2027
+    for e in rows:
+        assert e.kind == "macro" and e.confirmed is True
+        assert e.when.tzinfo is not None, f"{e.name}: a naive timestamp"
+        assert e.when.astimezone(ET).time() == dt.time(14, 0), (
+            f"{e.name}: not 14:00 on the Eastern clock")
+        assert e.when.weekday() == 2, f"{e.name}: not a Wednesday"
+        assert is_trading_day(e.when.date()), (
+            f"{e.name}: not a trading day on the exchange calendar")
+        assert is_trading_day(e.when.date() - dt.timedelta(days=1)), (
+            f"{e.name}: the first day of the meeting is not a trading day")
+        # The same window every FOMC statement has: 30 min before, 90 after.
+        assert e.window() == (e.when - dt.timedelta(minutes=30),
+                              e.when + dt.timedelta(minutes=90)), e.name
+        assert "federalreserve.gov" in e.source and "tentative" in e.source, e.name
+        assert str(e.when.year) in e.name, (
+            f"{e.name}: the name must carry the year, or it repeats a 2026 name")
+
+
+def test_the_october_2027_meeting_carries_the_pages_own_caveat():
+    """The Fed's page labels 26-27 Oct 2027 a "Monetary Policy Strategy Meeting" and does
+    not say a normal statement follows. The row is an ordinary statement day, with the
+    doubt written on it, not left for someone to rediscover."""
+    row = next(e for e in MACRO_SCHEDULE if e.when.date() == dt.date(2027, 10, 27))
+    assert "Monetary Policy Strategy Meeting" in row.note
+    others = [e for e in MACRO_SCHEDULE
+              if e.name.startswith("FOMC") and e is not row]
+    assert all("Strategy" not in e.note for e in others)
+
+
+def test_a_2027_statement_name_does_not_repeat_a_2026_name():
+    names = [e.name for e in MACRO_SCHEDULE]
+    assert len(names) == len(set(names))
+
+
+def test_the_2026_fomc_rows_did_not_move():
+    """Adding a year must not touch the year already read."""
+    got = sorted(e.when.date() for e in MACRO_SCHEDULE
+                 if e.name.startswith("FOMC") and e.when.year == 2026)
+    assert got == [dt.date(2026, m, d) for m, d in
+                   ((1, 28), (3, 18), (4, 29), (6, 17), (7, 29), (9, 16),
+                    (10, 28), (12, 9))]
+
+
+def test_no_2027_cpi_or_jobs_row_was_invented():
+    """bls.gov refused automated access on 2026-11-20 and none of its 2027 dates
+    was read. Unknown is not a date: the BLS rows end in December 2026."""
+    bls = [e for e in MACRO_SCHEDULE if not e.name.startswith("FOMC")]
+    assert bls and all(e.when.year == 2026 for e in bls)
+    assert max(e.when for e in bls if e.name.startswith("CPI")).date() == dt.date(2026, 12, 10)
+    assert max(e.when for e in bls if e.name.startswith("jobs report")).date() == dt.date(2026, 12, 4)
+
+
+# (clock time, inside the FOMC window?) around one statement day. The window is 30
+# minutes before the 14:00 statement to 90 after it, both ends included.
+_AROUND_A_STATEMENT = [((9, 31), False), ((13, 29), False), ((13, 30), True),
+                       ((14, 0), True), ((14, 30), True), ((15, 30), True),
+                       ((15, 31), False)]
+
+
+def test_each_2027_statement_refuses_new_entries_from_1330_to_1530_and_no_other_time():
+    """What R17 reads (`is_in_event_window`) for the new rows: the same window the 2026
+    statements have, on the eight statement days, and nothing on the day outside it."""
+    rows = [e for e in MACRO_SCHEDULE
+            if e.name.startswith("FOMC") and e.when.year == 2027]
+    assert len(rows) == 8
+    for e in rows:
+        day = e.when.date()
+        for (h, m), inside in _AROUND_A_STATEMENT:
+            t = dt.datetime(day.year, day.month, day.day, h, m, tzinfo=ET)
+            got = is_in_event_window(t, schedule=MACRO_SCHEDULE)
+            assert (got is not None and got.name == e.name) == inside, (
+                f"{e.name} at {h:02d}:{m:02d}: {got and got.name}")
+
+
+def test_r17_refuses_a_new_position_inside_each_2027_statement_window():
+    """The rule itself, not just the window function, on every 2027 statement day. The
+    27 Jan statement shares its day with Tesla's Q4 2026 earnings entry, whose window R17
+    also refuses on, so there the answer is a refusal for either reason."""
+    from tbot.risk.rules import r17_no_premium_across_earnings
+    from tests.test_risk_rules import ctx, single_leg
+
+    rows = [e for e in MACRO_SCHEDULE
+            if e.name.startswith("FOMC") and e.when.year == 2027]
+    for e in rows:
+        day = e.when.date()
+        for h, m in ((13, 30), (14, 0), (14, 30), (15, 30)):
+            t = dt.datetime(day.year, day.month, day.day, h, m, tzinfo=ET)
+            v = r17_no_premium_across_earnings(single_leg(), ctx(now=t, asof=day))
+            assert not v.passed, f"{e.name} at {h:02d}:{m:02d}: a new position was allowed"
+            if day != dt.date(2027, 1, 27):
+                assert "release window" in v.detail, (e.name, v.detail)
+
+
+def test_the_real_alarm_does_not_call_the_fomc_calendar_stale_after_10_dec_2026():
+    """With the 2027 statements in, the FOMC family runs to 17 Nov 2027: from the CPI of
+    10 Dec 2026 the alarm names CPI and the jobs report and not the FOMC calendar."""
+    from tbot.data.events import macro_schedule_coverage
+
+    for when in (dt.datetime(2026, 12, 10, 8, 31, tzinfo=ET),
+                 dt.datetime(2027, 1, 15, 12, 0, tzinfo=ET)):
+        gap = macro_schedule_coverage(when).gap
+        assert "[CPI]" in gap and "[jobs report]" in gap and "[FOMC]" not in gap, gap
+    after_fomc = macro_schedule_coverage(dt.datetime(2027, 11, 17, 14, 1, tzinfo=ET)).gap
+    assert "[FOMC]" in after_fomc and "FOMC statement Nov 17 2027" in after_fomc
+
+
+def test_the_2027_rows_block_no_time_before_27_jan_2027():
+    """Adding the 2027 rows changes no refusal before the first statement: the earliest
+    window any of them opens is 27 Jan 2027 13:30 ET, and every day from now to the day
+    before gives the same answer with and without them."""
+    from tbot.data.events import TSLA_SCHEDULE
+
+    new_rows = [e for e in MACRO_SCHEDULE if e.when.year == 2027]
+    assert min(e.window()[0] for e in new_rows) == dt.datetime(2027, 1, 27, 13, 30, tzinfo=ET)
+    without = TSLA_SCHEDULE + [e for e in MACRO_SCHEDULE if e.when.year != 2027]
+    with_rows = TSLA_SCHEDULE + MACRO_SCHEDULE
+    day = dt.date(2026, 11, 21)
+    while day <= dt.date(2027, 1, 26):
+        for h, m in ((0, 0), (8, 30), (9, 31), (13, 30), (14, 0), (15, 30), (23, 59)):
+            t = dt.datetime(day.year, day.month, day.day, h, m, tzinfo=ET)
+            a = is_in_event_window(t, schedule=without)
+            b = is_in_event_window(t, schedule=with_rows)
+            assert (a and a.name) == (b and b.name), (t, a, b)
+        day += dt.timedelta(days=1)
 
 
 def test_the_company_calendar_is_unchanged():

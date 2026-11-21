@@ -335,6 +335,26 @@ _FOMC_SOURCE = (
     "the second day. The 14:00 ET release time is the Fed's long-standing "
     "practice, not a figure on that page, which is why `confirmed` is True for "
     "the DATE and this note carries the caveat on the MINUTE")
+# The 2027 rows were read on 2026-11-20 at 23:58 ET from the same Fed page, after it was
+# last updated on 2026-11-18. The page ends with "Each meeting date is tentative until
+# confirmed at the meeting immediately preceding it", so a 2027 date can still move: read
+# the page again after each meeting. The `confirmed` flag follows the 2026 rows (the DATE
+# was read off the Fed's own calendar) and the caveat on tentativeness lives here.
+_FOMC_SOURCE_2027 = (
+    "federalreserve.gov/monetarypolicy/fomccalendars.htm, read 2026-11-20 (page last "
+    "updated 2026-11-18): the 2027 calendar lists eight two-day meetings with the "
+    "statement released on the second day. The Fed calls each date tentative until "
+    "confirmed at the meeting before it. The 14:00 ET release time is the Fed's "
+    "long-standing practice, not a figure on that page, which is why `confirmed` is "
+    "True for the DATE and this note carries the caveat on the MINUTE")
+_FOMC_SOURCES = {2026: _FOMC_SOURCE, 2027: _FOMC_SOURCE_2027}
+# What the page says about one meeting beyond its date. Keyed by (year, month, day).
+_FOMC_CAVEATS = {
+    (2027, 10, 27): (
+        "; the Fed's page labels the 26-27 Oct 2027 meeting a \"Monetary Policy Strategy "
+        "Meeting\" and does not say whether an ordinary 14:00 statement follows, so it is "
+        "treated as an ordinary statement day: read the page again after the Sep meeting"),
+}
 _BLS_CPI_SOURCE = (
     "bls.gov/schedule/news_release/cpi.htm, read 2026-09-15: every 2026 CPI "
     "release is published for 08:30 ET")
@@ -371,14 +391,22 @@ not about a rate decision. Applying the day-granularity blackout to these
 calendars would block 41% of the trading year.
 """
 
-def _fomc(month: int, day: int) -> ScheduledEvent:
-    """One FOMC statement. 14:00 ET, the second day of a two-day meeting."""
+def _fomc(month: int, day: int, year: int = 2026) -> ScheduledEvent:
+    """One FOMC statement. 14:00 ET, the second day of a two-day meeting.
+
+    The 2026 names carry no year ("FOMC statement Oct 28"): tests and the page read them
+    by name. Every other year's carry it ("FOMC statement Oct 27 2027"), so a later year
+    never repeats an earlier name. A year with no source in `_FOMC_SOURCES` raises at
+    import: a row must say which page it was read from.
+    """
+    date = dt.date(year, month, day)
     return ScheduledEvent(
-        f"FOMC statement {dt.date(2026, month, day):%b %-d}",
-        dt.datetime(2026, month, day, 14, 0, tzinfo=ET),
-        "macro", source=_FOMC_SOURCE, confirmed=True,
+        f"FOMC statement {date:%b %-d}" + ("" if year == 2026 else f" {year}"),
+        dt.datetime(year, month, day, 14, 0, tzinfo=ET),
+        "macro", source=_FOMC_SOURCES[year], confirmed=True,
         blackout_before=_FOMC_BEFORE, blackout_after=_FOMC_AFTER,
-        note="statement 14:00 ET, press conference 14:30; no new entries inside")
+        note=("statement 14:00 ET, press conference 14:30; no new entries inside"
+              + _FOMC_CAVEATS.get((year, month, day), "")))
 
 
 def _bls(name: str, month: int, day: int, source: str) -> ScheduledEvent:
@@ -394,6 +422,16 @@ MACRO_SCHEDULE: list[ScheduledEvent] = [
     # Statement released on the second day of each two-day meeting.
     *(_fomc(m, d) for m, d in
       ((1, 28), (3, 18), (4, 29), (6, 17), (7, 29), (9, 16), (10, 28), (12, 9))),
+    # 2027: read from the Fed's page on 2026-11-20 (`_FOMC_SOURCE_2027`). There is no
+    # December 2027 meeting on it; the next one after 17 Nov 2027 is 25-26 Jan 2028.
+    *(_fomc(m, d, 2027) for m, d in
+      ((1, 27), (3, 17), (4, 28), (6, 9), (7, 28), (9, 15), (10, 27), (11, 17))),
+    # CPI and the jobs report: 2026 only, on purpose. bls.gov refused automated retrieval
+    # on 2026-11-20 (HTTP 403, robots.txt included) and no 2027 date has been read, so
+    # none is written. Unknown is not a date. The per-family alarm
+    # (`macro_schedule_coverage`) names the jobs calendar from 2026-12-04 08:30 ET and the
+    # CPI calendar from 2026-12-10 08:30 ET until a person reads the two BLS pages in a
+    # browser and adds the rows, each sourced with the day it was read.
     *(_bls(f"CPI {dt.date(2026, m, d):%b}", m, d, _BLS_CPI_SOURCE) for m, d in
       ((1, 13), (2, 13), (3, 11), (4, 10), (5, 12), (6, 10),
        (7, 14), (8, 12), (9, 11), (10, 14), (11, 10), (12, 10))),
