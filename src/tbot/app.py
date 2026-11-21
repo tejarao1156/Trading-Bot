@@ -1947,6 +1947,14 @@ class Application:
     _lane_declined: set = field(default_factory=set, repr=False)
     """Request ids the lane left to the cycle for lack of room (:data:`LANE_MIN_ROOM_S`) this cycle, so
     the line that says so is written once per request and cycle. Cleared at each cycle start."""
+    _lane_unresolved: set = field(default_factory=set, repr=False)
+    """Symbols a Sell-lane pass saw leave the book whose resolution the lane could not make (F-L1b): the
+    post-pass steps (resolve the request, seed the post-exit trace, pick the table up again) wait at most
+    :data:`LANE_LOCK_WAIT_S` for the shared write lock, and on a miss the symbols are kept here. The next
+    cycle resolves them at its top, BEFORE its own pickup, then clears the set. A lane close is not in
+    the next cycle's ``closed_now`` diff (the lane closed it), so without this a sold lot's request would
+    stay ``pending`` and sell a later re-buy of the same contract. In memory only: a restart forgets it
+    (the row stays ``pending`` on disk; slice 2a's cleanup resolves it)."""
     _lane_warned_mono: float | None = field(default=None, repr=False)
     """Monotonic instant of the last warning from the poll, so a failing poll (once a second) is
     said once a minute, not 60 times (the 56,669-warnings pattern)."""
@@ -2268,8 +2276,24 @@ class Application:
         # the exit stage this cycle already has it (OPERATOR-MANUAL-CLOSE). Never raises; with
         # no pending row it is one indexed SELECT. `held_before` is captured on the SAME clock,
         # for the post-tick diff below -- what left the book this cycle, whatever closed it.
+        # F-L1b: first, resolve what the Sell lane's last pass(es) closed and could not resolve under a
+        # busy ledger lock (`_lane_unresolved`): its price comes from the ledger, and the pickup below
+        # must not hand the engine a request for a lot that is gone. Never raises.
+        held_now = {p.occ_symbol for p in self.engine.portfolio.open_positions}
+        unresolved = getattr(self, "_lane_unresolved", None)
+        carried = (set(unresolved) - held_now) if unresolved else set()
+        if unresolved:
+            unresolved.clear()
+        if carried:
+            try:
+                with self._step("manual_carry"):
+                    self._resolve_manual_close_requests(at, carried)
+            except Exception:
+                log.exception("sell lane: the carried manual-close resolution failed; the cycle's "
+                              "own resolve tries again")
         with self._step("manual_apply"):
-            self._apply_manual_close_requests(at)
+            self._apply_manual_close_requests(
+                at, lock_wait_s=LANE_LOCK_WAIT_S if self._fast_lane_wired() else None)
         held_before = {p.occ_symbol for p in self.engine.portfolio.open_positions}
 
         with self._step("tick"):
@@ -2289,7 +2313,7 @@ class Application:
         # stages below: resolving a pending manual-close request, and starting (or
         # continuing) the bounded post-exit price trace for EVERY close, manual or not.
         held_after = {p.occ_symbol for p in self.engine.portfolio.open_positions}
-        closed_now = held_before - held_after
+        closed_now = (held_before - held_after) | (carried - held_after)
         try:
             with self._step("manual_resolve"):
                 self._resolve_manual_close_requests(at, closed_now)
@@ -3254,21 +3278,32 @@ class Application:
             gap_passes = getattr(self, "_lane_gap_passes", None)
             if trigger != "checkpoint" and gap_passes is not None:
                 gap_passes.append((trigger, list(symbols), mono, self._gap_clock()[1]))
-            # From here on the steps are NOT bounded on the lock, on purpose (L1): the pass has already
-            # taken the same lock for its own order writes, and a resolution skipped here is lost (the
-            # next cycle's `closed_now` diff is empty), which would leave a sold lot's request pending
-            # and sell a later re-buy of the same contract.
+            # F-L1b (20 Nov 2026): the three steps that follow (resolve the request, seed the trace, pick
+            # the table up again) wait for the shared write lock at most LANE_LOCK_WAIT_S, like the poll
+            # (L1). They were unbounded: a page panel holding the lock for 10 s made the next cycle (and
+            # every other lot's stop and target check) start 1.6 to 4.5 s late. A resolution the bound
+            # cuts is NOT dropped (the next cycle's `closed_now` diff would not hold it: the lane closed
+            # the lot): the symbols are kept in `_lane_unresolved` and the next cycle resolves them at its
+            # top, before its own pickup. Without that a sold lot's request would stay `pending` and sell
+            # a later re-buy of the same contract.
             after = self._gap_clock()[0]
             closed_now = held_before - {p.occ_symbol for p in self.engine.portfolio.open_positions}
-            try:
-                self._resolve_manual_close_requests(after, closed_now)
-            except Exception:
-                log.exception("sell lane: manual-close resolution failed; the cycle resolves it")
-            try:
-                self._record_post_exit_trace(wall, closed_now, sample=False)
-            except Exception:
-                log.exception("sell lane: the post-exit trace could not be seeded")
-            self._apply_manual_close_requests(after, quiet=True)
+            with _bounded_write_lock(LANE_LOCK_WAIT_S) as got:
+                if got:
+                    try:
+                        self._resolve_manual_close_requests(after, closed_now)
+                    except Exception:
+                        log.exception("sell lane: manual-close resolution failed; the cycle resolves it")
+                    try:
+                        self._record_post_exit_trace(wall, closed_now, sample=False)
+                    except Exception:
+                        log.exception("sell lane: the post-exit trace could not be seeded")
+                    self._apply_manual_close_requests(after, quiet=True)
+                elif closed_now:
+                    self._lane_unresolved |= set(closed_now)
+                    log.info("sell lane: the ledger lock was busy for %.1f s after the pass; the "
+                             "resolution of %s is left to the next cycle's start",
+                             LANE_LOCK_WAIT_S, ", ".join(sorted(closed_now)))
             self._publish_manual_close_state(exit_looks=True)
             by_symbol = {getattr(r, "occ_symbol", None): r for r in results}
             for occ in symbols:
@@ -3338,7 +3373,8 @@ class Application:
         this cycle's exit stage sees a click that landed after the pre-tick pickup. The same pickup,
         quiet unless the set changed. Never raises."""
         try:
-            self._apply_manual_close_requests(dt.datetime.now(dt.UTC), quiet=True)
+            self._apply_manual_close_requests(dt.datetime.now(dt.UTC), quiet=True,
+                                              lock_wait_s=LANE_LOCK_WAIT_S)
         except Exception:
             log.debug("manual-close refresh failed", exc_info=True)
 
@@ -4353,12 +4389,20 @@ class Application:
                         "entries are sized on it from this cycle")
 
     # ---------------------------------------------------------- manual close
-    def _apply_manual_close_requests(self, at: dt.datetime, *, quiet: bool = False) -> None:
+    def _apply_manual_close_requests(self, at: dt.datetime, *, quiet: bool = False,
+                                     lock_wait_s: float | None = None) -> None:
         """Pick up pending manual-close requests, BEFORE the tick. Never raises.
 
         ``quiet=True`` (N16: the engine's T0 re-read and the Sell lane's two pickups) logs the
         "handed to the exit stage" line only when the set CHANGED, so a lot waiting for its sale is
         not announced every second.
+
+        ``lock_wait_s`` (F-L1b, 20 Nov 2026): when a number, the read waits at most that long for the
+        shared write lock and on a miss changes nothing (the engine keeps the set it holds; a later
+        read tries again). ``None`` -- the default, and the only value with the fast lane off -- is
+        the unbounded wait this function always had. The cycle's own pre-tick pickup and the engine's
+        T0 re-read pass the bound while the lane is wired: a page panel holding the lock must not
+        hold the cycle.
 
         OPERATOR-MANUAL-CLOSE. ``python -m tbot.ops.manual_close`` writes a row from another
         process; the running bot picks it up here, once, on its next cycle -- the same shape
@@ -4387,18 +4431,26 @@ class Application:
             # carries, and the request itself stays `pending` on disk either way -- turning the
             # switch back on picks it up again rather than losing it silently.
             return
-        try:
-            pending = manual_close_pending_by_symbol(self.conn, strict=True)
-        except Exception as exc:
-            log.warning("manual-close requests could not be read this cycle (%s); none "
-                        "applied, and the next cycle tries again",
-                        f"{type(exc).__name__}: {exc}")
-            return
-        previous = getattr(self.engine, "manual_close_requested", None)
-        self.engine.manual_close_requested = frozenset(pending)
-        if pending and not (quiet and previous == frozenset(pending)):
-            log.warning("manual close: %d pending request(s) handed to the exit stage this "
-                        "cycle: %s", len(pending), ", ".join(sorted(pending)))
+        bound = (_bounded_write_lock(lock_wait_s) if lock_wait_s is not None
+                 else contextlib.nullcontext(True))
+        with bound as got:
+            if not got:
+                log.info("manual close: the ledger lock was busy for %.1f s; the request table "
+                         "was not read this time and the engine keeps the requests it holds",
+                         float(lock_wait_s))
+                return
+            try:
+                pending = manual_close_pending_by_symbol(self.conn, strict=True)
+            except Exception as exc:
+                log.warning("manual-close requests could not be read this cycle (%s); none "
+                            "applied, and the next cycle tries again",
+                            f"{type(exc).__name__}: {exc}")
+                return
+            previous = getattr(self.engine, "manual_close_requested", None)
+            self.engine.manual_close_requested = frozenset(pending)
+            if pending and not (quiet and previous == frozenset(pending)):
+                log.warning("manual close: %d pending request(s) handed to the exit stage this "
+                            "cycle: %s", len(pending), ", ".join(sorted(pending)))
 
     def _resolve_manual_close_requests(self, at: dt.datetime, closed_now: set[str]) -> None:
         """Mark a pending request ``applied`` once its contract has actually left the book.
