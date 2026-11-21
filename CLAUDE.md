@@ -58,10 +58,13 @@ fails if a cited `src/` file is missing.
 - **Missing data must never become invented data.** Return `None` or an explicit
   sentinel that instructs downstream not to estimate.
 - **Webull request-rate ceiling, 27/28 Oct 2026, paper account only.** The
-  operator's own words, terse and typo-laden: "puy 60 hitd prt min as max",
-  read in good faith as "put 60 hits per min as max" -- the rate-limit figure
-  he had said earlier he would supply ("I will give you rate limit... once I
-  give you you can start on it"). Webull's own confirmed production limit
+  operator's own words, terse and typo-laden: "puy 60 hitd prt min as max"
+  (28 Oct 2026, 01:41:22 ET), read in good faith as "put 60 hits per min as max" --
+  the rate-limit figure he had said earlier he would supply: "I wil give you rate limit"
+  (27 Oct, 23:32:34 ET) and, eleven seconds later, "Once i gvae you you can start on it"
+  (23:32:45 ET). *Corrected 21 Nov 2026 (RULES-6): the first version joined those two
+  messages into one sentence and mended their spelling inside quote marks.* Webull's own
+  confirmed production limit
   (`docs/audit/webull-rate-limits-2026-09-27.md`, quoting the vendor's own
   rate-limits page) is 60 requests per 60 s per `app_key` per endpoint, for
   both the option-snapshot and the option-contract-list endpoints that the
@@ -1433,10 +1436,12 @@ fails if a cited `src/` file is missing.
   `tests/test_long_term_giveback_shadow_cannot_reach_the_live_desk.py`,
   `tests/test_engine_long_term_exit_snapshot.py` (extended).
   *Trend/reversal shadow, both sides, 2026-11-11 (LONG-TERM-TREND-SHADOW), paper account only:*
-  the operator's own words, 11 Nov 2026: "once the market goes up, this is the second one, when
+  the operator's own words, 10 Nov 2026 (09:08:38 ET and 09:12:24 ET; the build was on
+  11 Nov, and the date of his words was first written as 11 Nov: corrected 21 Nov 2026,
+  RULES-6): "once the market goes up, this is the second one, when
   the market goes up, you are still losses, and market goes up, you have to sell it, understand
   this reversing, then sell it, and you can buy in the bottom right. What do you do about it?",
-  and, asked to have this researched before anything was built: "can you understand this
+  and, asked to have this researched before anything was built: "Can you understand this
   research on this and fix these?" Research found the mechanism the operator is describing
   already exists -- `tbot.risk.exits.donchian_trend_verdict` ("TR-DON(N)") reads TSLA's own
   closed 1-minute bars and calls a reversal on a new N-bar channel break -- but it is wired only
@@ -1747,8 +1752,10 @@ fails if a cited `src/` file is missing.
   to every fill, up to 10 a day" (R7 no longer applies to a real-tier `long_term` buy); the learning
   plan's P17 ("Pause new entries (Recommended)", 17 Nov 2026, about 00:00 ET) and P24 ("Dollar limit
   + statistic (Recommended)", the $500 limit, about 00:40 ET), neither of which is built; and the
-  earlier ask recorded in `losing_streak.py`: "if you lose $250 two consecutive days, wait for my
-  approval to start again". Real money keeps all of them.
+  earlier ask that `losing_streak.py` records in a cleaned wording. His words of 14 Sep 2026,
+  13:02:06 ET, were "If you lose 250$ two consicuktive days. Then wait for my approval to start
+  again." (*Corrected 21 Nov 2026, RULES-6: the first version quoted the file's wording as his.*)
+  Real money keeps all of them.
 
   **The operator's words, 18 Nov 2026, Eastern time, copied from the session transcript.**
   10:32 ET: "And other thing is that paper trading is just for trading, right? It shouldn't stop.
@@ -2118,10 +2125,11 @@ fails if a cited `src/` file is missing.
 - **Data provenance travels with every result** and tiers are never blended.
   Modelled prices must never be quoted as recorded ones.
 - **Per-strategy parameter tuning -- propose, never apply (TRADE-LEARNING-LOOP,
-  7 Nov 2026, paper account only).** The operator's own words, across several
-  turns: "can you look for these strategies and how we can integrate learning
-  loop for this as well... everything has to be a different learning loop for
-  each and everything... it has to improve itself." What existed before this:
+  7 Nov 2026, paper account only).** The operator's own words, 7 Nov 2026,
+  14:22:34 ET: "for these strategies can you look and how we can integrate learning loop for
+  this as well. So everything has to be a different learning loop for each and everything" and
+  "It has to be improve itself, right?" (*Corrected 21 Nov 2026, RULES-6: the first version
+  reordered and cut his words inside quote marks.*) What existed before this:
   the only live automatic learning (`tbot.learning.calibration.calibrate`) is
   global -- news-source reliability, confidence-band floors, event-class
   direction -- never a strategy's own rules; confirmed by grep, zero references
@@ -2307,8 +2315,10 @@ fails if a cited `src/` file is missing.
   (plan task T5.6) are NOT built or authorised by this amendment; each needs its own dated entry
   when built.
 - **opening_drive earn-back readiness, visible but never self-applying (DRIVE-EARN-BACK,
-  11 Nov 2026), paper account only.** The operator's own words, this session: "What I did or
-  what I declared .md files for the question number one, and just make this happen" -- give
+  11 Nov 2026), paper account only.** The operator's own words, 10 Nov 2026, 09:12:24 ET: "What I did or
+  what I declared.md files for the question number one, and just make this happen"
+  (*corrected 21 Nov 2026, RULES-6: the first version gave no date and put a space before
+  ".md"; speech to text wrote "declared.md"*) -- give
   `opening_drive` (locked out of real trading since 29 Oct 2026, 32% win rate) a real path to
   earn its way back, using whatever this codebase has already declared for this shape of
   decision, never a new, one-off scheme.
@@ -2471,9 +2481,18 @@ fails if a cited `src/` file is missing.
   operator's own explicit, confirmed instruction, this session: every review should carry
   each live strategy's real recent trade history (win/loss, real P&L, real options Greeks)
   and TSLA's real day performance, not a redacted bucket. **Not a novel override** --
-  `daily_review_discussion.py` already carries an identical, dated 9 Nov 2026 override for
-  a different prompt ("stop bucketing and send the real trade P&L, the real GEX series and
-  the real decision-time readings, by name"); this entry reuses that proven pattern.
+  `daily_review_discussion.py` already carries a dated 9 Nov 2026 override for a different
+  prompt. **Corrected 21 Nov 2026 (RULES-6):** the words this entry first put in quote marks
+  there ("stop bucketing and send the real trade P&L, the real GEX series and the real
+  decision-time readings, by name") are that file's own paraphrase. No message of his holds
+  them. The words of his that bear on it are, on 9 Nov 2026: 16:54:53 ET, "you can send all the
+  last 30 days records and say that something like this, right? All the data, whatever it has";
+  17:43:23 ET, "you can send all the rows and columns" and "And you can also give the market
+  data, right?"; 17:47:55 ET, "we have to provide it with maximum data, useful data as
+  possible. I mean, we have to send Tesla how Tesla performed today, and all the gex value, how
+  it changed, and something like minute-to-minute data". That they override section 3's
+  "Redact before sending" is a reading of them, not a sentence of his. This entry reuses that
+  pattern.
 
   **What changed.** `param_council.build_prompt` gained three new optional parameters,
   each pre-formatted text the CALLER builds (never a database object `param_council.py`

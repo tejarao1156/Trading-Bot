@@ -232,3 +232,111 @@ def _commit_exists(sha: str) -> bool | None:
         return None
     kind = _git("cat-file", "-t", sha)
     return kind == "commit" if kind is not None else None
+
+
+def _sub(lead: str) -> str:
+    """An italic sub-entry (two-space indent, ``*Name, date ...``) or a bullet, from ``lead`` to the
+    next one of either kind, flattened."""
+    begin = CLAUDE.index(lead)
+    stop = re.compile(r"\n  \*[A-Z]|\n- \*\*|\n## ")
+    found = stop.search(CLAUDE, begin + 1)
+    return _flat(CLAUDE[begin:found.start() if found else len(CLAUDE)])
+
+
+# ---------------------------------------------------------------------------------------------
+# RULES-6: words in quote marks that were not what he wrote, or were dated wrong.
+# ---------------------------------------------------------------------------------------------
+QUOTES.update({
+    "27 Oct rate limit 1": ("I wil give you rate limit", "2026-10-27 23:32:34"),
+    "27 Oct rate limit 2": ("Once i gvae you you can start on it", "2026-10-27 23:32:45"),
+    "28 Oct sixty a minute": ("puy 60 hitd prt min as max", "2026-10-28 01:41:22"),
+    "14 Sep two losing days": (
+        "If you lose 250$ two consicuktive days. Then wait for my approval to start again.",
+        "2026-09-14 13:02:06"),
+    "10 Nov market goes up": (
+        "once the market goes up, this is the second one, when the market goes up, you are still "
+        "losses, and market goes up, you have to sell it, understand this reversing, then sell it, "
+        "and you can buy in the bottom right. What do you do about it?", "2026-11-10 09:08:38"),
+    "10 Nov fix these": ("Can you understand this research on this and fix these?",
+                         "2026-11-10 09:12:24"),
+    "10 Nov declared md": (
+        "What I did or what I declared.md files for the question number one, and just make this "
+        "happen", "2026-11-10 09:12:24"),
+    "9 Nov 16:54 last 30 days": (
+        "you can send all the last 30 days records and say that something like this, right? All "
+        "the data, whatever it has", "2026-11-09 16:54:53"),
+    "9 Nov 17:43 rows and columns": ("you can send all the rows and columns", "2026-11-09 17:43:23"),
+    "9 Nov 17:43 market data": ("And you can also give the market data, right?", "2026-11-09 17:43:23"),
+    "9 Nov 17:47 maximum data": (
+        "we have to provide it with maximum data, useful data as possible. I mean, we have to send "
+        "Tesla how Tesla performed today, and all the gex value, how it changed, and something like "
+        "minute-to-minute data", "2026-11-09 17:47:55"),
+    "7 Nov learning loop": (
+        "for these strategies can you look and how we can integrate learning loop for this as "
+        "well. So everything has to be a different learning loop for each and everything",
+        "2026-11-07 14:22:34"),
+    "7 Nov improve itself": ("It has to be improve itself, right?", "2026-11-07 14:22:34"),
+})
+
+RATE_CEILING = _entry("- **Webull request-rate ceiling, 27/28 Oct 2026", section_end="## 3. The model boundary")
+TREND_SHADOW = _sub("*Trend/reversal shadow, both sides, 2026-11-11 (LONG-TERM-TREND-SHADOW)")
+LOSS_HALTS = _entry("- **No loss-triggered halt on paper", section_end="## 5. Learning integrity")
+FULL_CONTEXT = _entry("- **Full real context in the council's own prompt (RUN-COUNCIL-NOW",
+                      section_end="## 4. Risk and money" if False else "## 6. Failure and resilience")
+TUNING_LOOP = _entry("- **Per-strategy parameter tuning -- propose, never apply (TRADE-LEARNING-LOOP",
+                     section_end="## 6. Failure and resilience")
+EARN_BACK = _entry("- **opening_drive earn-back readiness", section_end="## 6. Failure and resilience")
+
+RULES_6_WHERE = {
+    "27 Oct rate limit 1": RATE_CEILING, "27 Oct rate limit 2": RATE_CEILING,
+    "28 Oct sixty a minute": RATE_CEILING, "14 Sep two losing days": LOSS_HALTS,
+    "10 Nov market goes up": TREND_SHADOW, "10 Nov fix these": TREND_SHADOW,
+    "10 Nov declared md": EARN_BACK, "9 Nov 16:54 last 30 days": FULL_CONTEXT,
+    "9 Nov 17:43 rows and columns": FULL_CONTEXT, "9 Nov 17:43 market data": FULL_CONTEXT,
+    "9 Nov 17:47 maximum data": FULL_CONTEXT, "7 Nov learning loop": TUNING_LOOP,
+    "7 Nov improve itself": TUNING_LOOP,
+}
+
+
+def test_a_quotation_of_his_was_edited_into_a_paraphrase():
+    """Each corrected quotation is in the entry that relies on it, character for character, and
+    under the stamp of its message."""
+    for name, entry in RULES_6_WHERE.items():
+        words, stamp = QUOTES[name]
+        assert _flat(words) in entry, f"{name!r} is no longer quoted exactly where it is relied on"
+        hhmmss = stamp.split(" ")[1]
+        assert hhmmss + " ET" in entry or hhmmss[:5] + " ET" in entry, f"{name!r}: {hhmmss} is missing"
+
+
+def test_a_misquote_of_his_words_was_left_in_quote_marks():
+    """The five quotations RULES-6 found, and the two found while checking them, are corrected and
+    say so. The old wording may stay only as the thing that was wrong."""
+    assert '"I will give you rate limit... once I give you you can start on it"' not in RATE_CEILING
+    assert "*Corrected 21 Nov 2026 (RULES-6): the first version joined those two messages into " \
+           "one sentence and mended their spelling inside quote marks.*" in RATE_CEILING
+    assert 'earlier ask recorded in `losing_streak.py`: "if you lose $250' not in LOSS_HALTS
+    assert "that `losing_streak.py` records in a cleaned wording" in LOSS_HALTS
+    assert "(*Corrected 21 Nov 2026, RULES-6: the first version quoted the file's wording as his.*)" \
+        in LOSS_HALTS
+    assert '"can you look for these strategies and how we can integrate' not in TUNING_LOOP
+    assert "Corrected 21 Nov 2026, RULES-6: the first version reordered and cut his words inside quote marks" \
+        in TUNING_LOOP
+    assert "declared .md files" not in EARN_BACK
+    assert "corrected 21 Nov 2026, RULES-6: the first version gave no date" in EARN_BACK
+    assert "corrected 21 Nov 2026, RULES-6" in TREND_SHADOW and "the operator's own words, 11 Nov 2026" \
+        not in TREND_SHADOW
+    assert "the operator's own words, 10 Nov 2026 (09:08:38 ET and 09:12:24 ET" in TREND_SHADOW
+
+
+def test_a_paraphrase_was_still_presented_as_his_override():
+    """RUN-COUNCIL-NOW quoted a docstring's paraphrase as his words of 9 Nov. It now says no message
+    of his holds them, gives the words that do bear on it, and calls the override a reading."""
+    for words in ('("stop bucketing and send the real trade P&L, the real GEX series and the real '
+                  'decision-time readings, by name") are that file\'s own paraphrase',
+                  "No message of his holds them", "**Corrected 21 Nov 2026 (RULES-6):**",
+                  "That they override section 3's \"Redact before sending\" is a reading of them, not a "
+                  "sentence of his"):
+        assert words in FULL_CONTEXT, words
+    assert "an identical, dated 9 Nov 2026 override" not in FULL_CONTEXT
+    paraphrase = _source("src/tbot/llm/daily_review_discussion.py")
+    assert "stop bucketing" in paraphrase, "the paraphrase left the source: say so in the entry"
