@@ -385,3 +385,56 @@ __out={{blocked: heads(blocked,{{}}), ok: heads(ok,{{}}), closed: heads(blocked,
     assert not [a for a in out["closed"] if a["head"] == "A HELD LOT CANNOT BE SOLD NOW"], \
         "after the close every lot has no fresh bid; that is not an alert"
     assert not [a for a in out["nopos"] if a["head"] == "A HELD LOT CANNOT BE SOLD NOW"]
+
+
+# ------------------------------------------------- UI-N13, UI-N22 and UI-N23
+def test_a_loss_count_change_was_shown_as_a_gain(tmp_path):
+    """"5L (+150%)" under a strategy box reads as a gain on five losses. The percentage is the
+    change in the COUNT against the window of the same length just before, and the lists below the
+    trend cover 30 days while its longest window is 28."""
+    trend = {"day": {"wins": 8, "losses": 0, "win_change_pct": 100, "loss_change_pct": -100},
+             "week": {"wins": 12, "losses": 5, "win_change_pct": 140, "loss_change_pct": 150},
+             "two_weeks": {"wins": 1, "losses": 1, "win_change_pct": None, "loss_change_pct": None},
+             "four_weeks": {"wins": 21, "losses": 8, "win_change_pct": 20, "loss_change_pct": 14}}
+    out = _run(tmp_path, f"__out=trendLineHtml({js(trend)});")
+    assert "(+150% vs prior 7 d)" in out and "(+140% vs prior 7 d)" in out, out
+    assert "(-100% vs prior 24 h)" in out and "(+14% vs prior 28 d)" in out, out
+    assert "not a return" in out, "the percentages were not said to be counts"
+    assert "30 days" in out, "the 28-day window and the 30-day list were not reconciled"
+    # A window with no prior period still draws no percentage, and no words for one.
+    two = out[out.index("Last 14 d"):out.index("Last 28 d")]
+    assert "%" not in two and "vs prior" not in two
+
+
+def test_one_trade_was_shown_as_at_or_above_the_80_percent_bar(tmp_path):
+    """macd_rsi had 1 live-fill trade, a win: the table read "100% ... at or above the 80% bar",
+    a bar the repository judges only from 30 trades (section 5: below it a statistic is insufficient)."""
+    lr = {"path_performance": {"macd_rsi": {"n": 1, "wins": 1},
+                               "long_term": {"n": 40, "wins": 36},
+                               "opening_drive": {"n": 30, "wins": 10}}}
+    out = _run(tmp_path, f"""
+renderShadowStats({js(lr)}, null, null, null);
+__out=__els['shadow-stats'].innerHTML;
+""")
+    one = out[out.index("<td>macd_rsi</td>"):]
+    one = one[:one.index("</tr>")]
+    assert "at or above the 80% bar" not in one, "1 trade was judged against the bar"
+    assert "insufficient" in one and "1 of 30" in one, one
+    forty = out[out.index("<td>long_term</td>"):]
+    assert "at or above the 80% bar" in forty[:forty.index("</tr>")], "a measured row lost its verdict"
+    thirty = out[out.index("<td>opening_drive</td>"):]
+    assert "below the 80% bar" in thirty[:thirty.index("</tr>")]
+
+
+def test_the_shadow_footnote_said_the_tables_agree(tmp_path):
+    """The footnote said this table "reads the same per-strategy grading the table below already
+    shows". It does not: it counts live-venue fills per path, the block above counts modelled
+    picks, and the page itself says they are two records."""
+    lr = {"path_performance": {"macd_rsi": {"n": 3, "wins": 1}}}
+    out = _run(tmp_path, f"""
+renderShadowStats({js(lr)}, null, null, null);
+__out=__els['shadow-stats'].innerHTML;
+""")
+    assert "reads the same per-strategy grading" not in out, "the footnote still says the tables agree"
+    assert "same statistics" not in out
+    assert "different records" in out and "not expected to agree" in out

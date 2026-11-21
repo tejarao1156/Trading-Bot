@@ -3154,6 +3154,7 @@ function shadowPnlBlockHtml(spnl,atr){
     +`<tbody>${rows}</tbody></table></div></div>`;
 }
 
+const SHADOW_BAR_FLOOR=30;     // tier_promotion.MIN_TRADES: the promotion bar is judged from 30 trades
 function renderShadowStats(lr,spnl,sbx,atr){
   const box=$("shadow-stats"), tag=$("t-shadow-stats");
   if(!box) return;
@@ -3179,7 +3180,10 @@ function renderShadowStats(lr,spnl,sbx,atr){
     totalN+=n;
     const rate=n>0?wins/n:null;
     const BAR=0.80;
+    // UI-N23 (20 Nov 2026): the 80% bar is judged from SHADOW_BAR_FLOOR trades (section 5: below the
+    // floor a statistic is insufficient, never a finding). One trade at 100% read "at or above the 80% bar".
     const trend = rate==null ? '<span class="muted">not enough graded yet</span>'
+      : n<SHADOW_BAR_FLOOR ? `<span class="muted">insufficient: ${n} of ${SHADOW_BAR_FLOOR} trades, the bar is not judged yet</span>`
       : rate>=BAR ? `<span class="pos">at or above the 80% bar</span>`
       : `<span class="muted">below the 80% bar, by ${((BAR-rate)*100).toFixed(0)} points</span>`;
     return `<tr><td>${esc(k)}</td><td>${n}</td>`
@@ -3195,10 +3199,13 @@ function renderShadowStats(lr,spnl,sbx,atr){
     +`<div class="cap">Two records, not one: the table above is real live-venue fills; the block below is `
     +`modelled top picks. What-if rows are listed in the section "${AT_SHADOW_TITLE}".</div>`
     +shadowPnlBlockHtml(spnl,atr)
-    +`<div class="muted" style="font-size:10px;margin-top:6px">The automatic shadow-to-paper `
-    +`promotion tracker (CLAUDE.md section 4) is a later build step, not this one. This table `
-    +`reads the same per-strategy grading the table below already shows; the block above is `
-    +`/api/shadow_pnl's own today/week/all-time split, same statistics, never recomputed.</div>`;
+    // UI-N22 (20 Nov 2026): the old footnote said this table "reads the same per-strategy grading the
+    // table below already shows" and that the block above uses the "same statistics". It does not: the
+    // table counts live-venue fills per path (/api/learning), the block counts modelled picks
+    // (/api/shadow_pnl), and the cap line above already says they are two records.
+    +`<div class="muted" style="font-size:10px;margin-top:6px">These are different records and are not expected `
+    +`to agree. The table above counts live-venue fills per path (from /api/learning). The block above it counts `
+    +`modelled picks (from /api/shadow_pnl), by today, this week and all time. Neither is recomputed here.</div>`;
 }
 
 // ---- The standing sell.
@@ -5345,18 +5352,26 @@ function potentialEntryText(e){
 // N7 (20 Nov 2026): the server's windows are TRAILING ones ending now (api.py _TREND_WINDOWS), not
 // the calendar day, so the first one is "Last 24 h": a close from 15:37 yesterday is still in it
 // at 10:00 today, which read as "Day: 0W / 1L" over a session with no trade.
-const TREND_LABELS=[["day","Last 24 h"],["week","Last 7 d"],["two_weeks","Last 14 d"],["four_weeks","Last 28 d"]];
+// The third item is what each window's percentage is measured against (UI-N13, 20 Nov 2026): the
+// change in the COUNT against the window of the same length just before it. "5L (+150%)" read as a
+// gain on five losses.
+const TREND_LABELS=[["day","Last 24 h","prior 24 h"],["week","Last 7 d","prior 7 d"],
+  ["two_weeks","Last 14 d","prior 14 d"],["four_weeks","Last 28 d","prior 28 d"]];
 function trendLineHtml(trend){
   if(!trend) return "";
-  const pct=(v)=>v==null?"":` <span class="muted">(${v>0?"+":""}${v}%)</span>`;
-  const rows=TREND_LABELS.map(([key,heading])=>{
+  const pct=(v,against)=>v==null?"":` <span class="muted">(${v>0?"+":""}${v}% vs ${against})</span>`;
+  const rows=TREND_LABELS.map(([key,heading,against])=>{
     const t=trend[key]; if(!t) return "";
     return `<div class="muted" style="font-size:10px">${heading}: `
-      +`<span class="pos">${t.wins}W</span>${pct(t.win_change_pct)} / `
-      +`<span class="neg">${t.losses}L</span>${pct(t.loss_change_pct)}</div>`;
+      +`<span class="pos">${t.wins}W</span>${pct(t.win_change_pct,against)} / `
+      +`<span class="neg">${t.losses}L</span>${pct(t.loss_change_pct,against)}</div>`;
   }).join("");
+  // UI-N13: the percentage is the change in the COUNT, said in words. The longest window is 28 days
+  // and the trade lists under it cover 30, so the caption says both rather than let them look alike.
   return rows?'<div class="muted" style="font-size:9.5px;margin-top:3px">own trades only; trailing windows ending now, '
-      +'not the calendar day (a close from late yesterday still counts in the last 24 h)</div>'
+      +'not the calendar day (a close from late yesterday still counts in the last 24 h). A percentage is the change in '
+      +'the count against the window of the same length just before it, not a return. The trade lists below cover the '
+      +'last 30 days; the longest window here is 28.</div>'
     +`<div style="display:grid;grid-template-columns:1fr 1fr;gap:1px 10px;margin:3px 0 2px">${rows}</div>`:"";
 }
 // Per-strategy "Changes" column (queue item #3, 8 Nov 2026): every value the parameter
