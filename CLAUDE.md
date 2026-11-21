@@ -10,6 +10,15 @@ After Action Review (the aar-loop skill, .claude/skills/aar-loop).
 When a request touches an area below, apply the rule without being asked. When a
 request conflicts with one, say so before building.
 
+**Two notes on citations (21 Nov 2026).** Files under `docs/audit/` are local only:
+`.gitignore` excludes that folder, so a fresh clone cannot open the evidence files that
+entries cite from it. Code moved into `src/tbot/paper_trading/` and
+`src/tbot/shadow_learning/` after most entries below were written. An older entry that
+names a module as `tbot.compute.long_term`, `tbot.risk.long_term_exits` or
+`tbot.learning.<name>` names the module by its old place; the six file paths that were
+wrong (gap hunt RULES-5) are corrected in the Files lines. `tests/test_night_21_nov_claude_md_entries.py`
+fails if a cited `src/` file is missing.
+
 ---
 
 ## 1. Time and dates
@@ -751,7 +760,7 @@ request conflicts with one, say so before building.
   having no credential IS the off switch; to remove a specific proposal,
   delete its `model_proposed_book` row by `book_id` (the table is new,
   local-disk only, not mirrored to Postgres, per section 6). Files:
-  `src/tbot/learning/model_proposed_books.py`, `src/tbot/storage/schema.sql`
+  `src/tbot/shadow_learning/learning/model_proposed_books.py`, `src/tbot/storage/schema.sql`
   (new table), `src/tbot/app.py` (the wiring above), `tests/
   test_model_proposed_books.py`, `tests/
   test_model_proposed_books_cannot_reach_the_live_desk.py`.
@@ -1392,7 +1401,7 @@ request conflicts with one, say so before building.
   regardless. Rollback needs no deploy and is one row to **set**, not clear:
   `long_term_max_fires_per_day` 1 (`LONG_TERM_ROLLBACK`, unchanged by this edit), then a restart;
   reverting the ceiling itself back to 5 needs a code change, not a settings row. Files:
-  `src/tbot/compute/long_term.py`, `src/tbot/storage/config_table.py`, `src/tbot/config.py`.
+  `src/tbot/paper_trading/compute/long_term.py`, `src/tbot/storage/config_table.py`, `src/tbot/config.py`.
   Tests: `tests/test_long_term_config.py`, `tests/test_long_term_compute.py`.
   *Give-back shadow, 2026-11-10 (LONG-TERM-GIVEBACK-SHADOW), paper account only:* the operator's
   own words, repeated across several nights: "I did not able to identify the reversals and
@@ -1417,7 +1426,7 @@ request conflicts with one, say so before building.
   pin. Rollback needs no deploy: there is nothing live to roll back, since this module cannot
   write anything but its own evidence table (`tests/
   test_long_term_giveback_shadow_cannot_reach_the_live_desk.py`). Files:
-  `src/tbot/learning/long_term_giveback_shadow.py`, `src/tbot/storage/schema.sql` (new table),
+  `src/tbot/paper_trading/learning/long_term_giveback_shadow.py`, `src/tbot/storage/schema.sql` (new table),
   `src/tbot/engine.py` (`_long_term_giveback_shadow`, `long_term_giveback_shadow()`),
   `src/tbot/app.py` (`_record_long_term_giveback_shadow`). Tests: `tests/
   test_long_term_giveback_shadow.py`, `tests/test_long_term_giveback_shadow_app_wiring.py`,
@@ -1464,7 +1473,7 @@ request conflicts with one, say so before building.
   enforced:** `exit_trend_mode` is already a paper-only key on a prod profile (unchanged by this
   build); nothing here changes its own pin, and this module cannot write anything but its own
   evidence table (`tests/test_long_term_trend_shadow_cannot_reach_the_live_desk.py`). Rollback
-  needs no deploy: nothing live to roll back. Files: `src/tbot/learning/long_term_trend_shadow.py`,
+  needs no deploy: nothing live to roll back. Files: `src/tbot/paper_trading/learning/long_term_trend_shadow.py`,
   `src/tbot/storage/schema.sql` (new table), `src/tbot/engine.py` (`_long_term_trend_shadow`,
   `long_term_trend_shadow()`), `src/tbot/app.py` (`_record_long_term_trend_shadow`). Tests:
   `tests/test_long_term_trend_shadow.py`, `tests/test_long_term_trend_shadow_app_wiring.py`,
@@ -2277,7 +2286,7 @@ request conflicts with one, say so before building.
   already wrote; that value stands until a human changes it again, the same "the switch is
   the off switch, not a time machine" property every other override here already has.
 
-  Files: `src/tbot/learning/shadow_auto_promotion.py` (new); `src/tbot/storage/
+  Files: `src/tbot/shadow_learning/learning/shadow_auto_promotion.py` (new); `src/tbot/storage/
   config_sync.py` (`apply_tuned_row`/`AppliedRow`, new); `src/tbot/storage/schema.sql`
   (`strategy_parameter_auto_promotion`, new table); `src/tbot/config.py`
   (`shadow_auto_promotion_enabled`, `SHADOW_AUTO_PROMOTION_PINNED`,
@@ -2351,7 +2360,7 @@ request conflicts with one, say so before building.
   (`OPENING_DRIVE_EARN_BACK_PINNED`). The key is new, so no stale settings row seeded from an
   old default can outrank it. Rollback needs no deploy and is one row to **set**, not clear:
   `opening_drive_earn_back_override` false (it already is, by default), then a restart.
-  Files: `src/tbot/learning/drive_earn_back.py` (new), `src/tbot/config.py`
+  Files: `src/tbot/shadow_learning/learning/drive_earn_back.py` (new), `src/tbot/config.py`
   (`opening_drive_earn_back_override`, `OPENING_DRIVE_EARN_BACK_PINNED`), `src/tbot/app.py`
   (`_run_drive_earn_back_nightly`, and the one-line gate bypass in `_opening_drive_intents`),
   `src/tbot/web/api.py` (`GET /api/drive_earn_back`), `src/tbot/web/static/index.html` (the
