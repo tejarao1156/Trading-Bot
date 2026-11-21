@@ -574,7 +574,7 @@ fails if a cited `src/` file is missing.
   empty vendor answer and a worker that raised are not told apart, so the line does not say "lost".
   **Not claimed:** why a batch came back empty; the age and the survivors of the pick (they are in the
   order meta of RD20-4, section 4, because the pick is made outside the builder). **Rollback:** no
-  settings row; revert `a2a2e5ba` and then `c5d398b8` (newest first: oldest first conflicts). Test:
+  settings row; revert `a2a2e5ba c5d398b8` (newest first: oldest first conflicts). Test:
   `tests/test_a_lost_warm_batch_left_no_record.py` (`test_a_lost_warm_batch_left_no_record`,
   `test_the_warm_batches_line_matches_none_of_the_monitors_patterns`).
 

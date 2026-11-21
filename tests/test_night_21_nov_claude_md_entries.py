@@ -21,6 +21,7 @@ Each test is named after the mistake it prevents.
 """
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import json
 import mmap
@@ -444,12 +445,10 @@ STANDARD_READINGS = (
     "then the join")
 NIGHT: dict[str, str] = {}
 NIGHT_STANDARD: set[str] = set()   # entries that carry the standard words paragraph
-ROLLBACK_COMMITS: dict[str, tuple[str, ...]] = {}  # entry -> commits its rollback line names
 
 MIRROR_LEAD = "- **Postgres mirror: a dead link drops the connection; a server that answered does not"
 NIGHT["mirror"] = _entry(MIRROR_LEAD, section_end="## 7. Interface")
 NIGHT_STANDARD.add("mirror")
-ROLLBACK_COMMITS["mirror"] = ("bebc357b", "47831d7f", "b4562e30", "9393cd5f", "b9d3dd6e", "ed98e5e5")
 
 
 def test_the_mirror_entry_said_the_link_error_rule_was_broader_than_it_is():
@@ -554,17 +553,6 @@ def test_a_night_entry_named_a_test_that_does_not_exist():
         assert len(missing) < len(names), "no test the entries name exists on this tree"
 
 
-def test_a_rollback_line_named_a_commit_that_does_not_exist():
-    for name, commits in ROLLBACK_COMMITS.items():
-        entry = NIGHT[name]
-        for sha in commits:
-            assert sha in entry, f"{name}: the rollback line no longer names {sha}"
-            found = _commit_exists(sha)
-            if found is None:
-                pytest.skip("this is not a git checkout that holds the branch objects")
-            assert found, f"{name}: {sha} is not a commit"
-
-
 def test_every_group_the_night_entries_describe_is_on_this_tree():
     """RED on any tree where a group is not joined. The entries describe the joined build; a group
     left out of the join must be said in its entry and this file edited."""
@@ -574,7 +562,6 @@ def test_every_group_the_night_entries_describe_is_on_this_tree():
 POLITE_LEAD = "- **Polite polling, and StockTwits off (DATA-6, F-SW1, 20-21 Nov 2026).**"
 NIGHT["polite"] = _entry(POLITE_LEAD, section_end="## Working practice")
 NIGHT_STANDARD.add("polite")
-ROLLBACK_COMMITS["polite"] = ("92de1f61", "b5c0eacc", "0072e0a4", "fe583d9f")
 
 
 @needs("G5")
@@ -613,9 +600,7 @@ def test_stocktwits_was_called_off_when_the_source_list_still_asks_it():
 
 
 NIGHT["chain_rank7"] = _para("*Amended 21 Nov 2026 (gap audit rank 7, G5 DATA; record only).*")
-ROLLBACK_COMMITS["chain_rank7"] = ("a2a2e5ba", "c5d398b8")
 NIGHT["watcher_30b"] = _para("*Amended 21 Nov 2026 (row 30b, G5 DATA).*")
-ROLLBACK_COMMITS["watcher_30b"] = ("b262858e",)
 
 
 @needs("G5")
@@ -665,8 +650,6 @@ def test_the_watcher_entry_still_said_the_bars_lane_had_no_symbol_list():
 SMALL_LEAD = "- **Small fixes of the night build, 20-21 Nov 2026 (G5 DATA:"
 NIGHT["small"] = _entry(SMALL_LEAD, section_end="## 3. The model boundary")
 NIGHT_STANDARD.add("small")
-ROLLBACK_COMMITS["small"] = ("db886661", "370439f2", "280416c8", "d629ad93", "a6110cea", "6c08a1b4",
-                             "5de349d3", "4671a114", "5a51028a")
 
 
 @needs("G5")
@@ -699,10 +682,6 @@ NIGHT_STANDARD.add("review")
 NIGHT["tuning_amendment"] = _para("*Amended 21 Nov 2026 (RULES-7, G3 REVIEW;")
 NIGHT["log_pointer"] = _entry("- **Log lines that a reader parses (21 Nov 2026, a pointer).**",
                               section_end="## 3. The model boundary")
-ROLLBACK_COMMITS["review"] = ("06cebd9a", "5e08e820", "2abaeef7", "ae096171", "9342086e", "e82547e3",
-                              "ee00d574", "8b2c7f0a", "995602e5", "9a608a41", "292d433e", "a2f3646e",
-                              "eef2fe8f", "857f61c8", "fddcee04", "77dc1a10", "0c45406f", "d77765cf",
-                              "0b746ad0", "6ef853f5")
 QUOTES["20 Nov 13:43:45 daily review"] = (
     "1. i want you to look at all the stratgies how it perfirmed yuesterday and make necessary "
     "enhancements to the rules 2. next you have to storage in the repo on what all gaps you found for "
@@ -793,10 +772,6 @@ NIGHT["learn"] = _entry(LEARN_LEAD, section_end="## 6. Failure and resilience")
 NIGHT_STANDARD.add("learn")
 NIGHT["amend_tuning_loop"] = _para("*Amended 21 Nov 2026 (LEARN-3 and LEARN-5; the G4 and G3 entries at the end of this section).*")
 NIGHT["amend_same_day"] = _para("*Amended 21 Nov 2026 (the break list; LEARN-3 and LEARN-5, the entries in section 5).*")
-ROLLBACK_COMMITS["learn"] = ("23ba1311", "347771b2", "ae088d85", "f1258204", "9532b3ca", "191b91db",
-                             "b3090634", "982d21fd", "b2973bb1", "0a1e6cf1", "8d8ea6a8", "79a12a87",
-                             "722af3f0", "dcf3e26b", "f64b7062", "cb803e8e", "4e48307a", "994823c5",
-                             "e8635244", "02036c7f")
 
 
 @needs("G4")
@@ -864,7 +839,6 @@ def test_the_break_amendments_named_one_break_when_there_are_three():
 PAGE_LEAD = "- **Dashboard honesty, 20-21 Nov 2026 night build (G1 PAGE), display only.**"
 NIGHT["page"] = _entry(PAGE_LEAD, section_end="## 8. Honesty")
 NIGHT_STANDARD.add("page")
-ROLLBACK_COMMITS["page"] = ("646e23e6", "351c4300", "2b81093f", "a0a4fbdc", "3e1ce31e", "5e08e820")
 QUOTES["20 Nov 16:39:40 ui changes"] = (
     "i asked about some ui chanegs right did you look into it and found issues and added to build plan",
     "2026-11-20 16:39:40")
@@ -927,11 +901,6 @@ NIGHT["money"] = _entry(MONEY_LEAD, section_end="## 5. Learning integrity")
 NIGHT_STANDARD.add("money")
 NIGHT["amend_sell"] = _para("*Amended 21 Nov 2026 (slice 2a built, rule R built and REVERTED, F-L1b built; "
                             "the G2 entry below).*")
-ROLLBACK_COMMITS["bars"] = ("929a1c94", "dc90db32")
-ROLLBACK_COMMITS["money"] = ("88222504", "da618d6a", "f372e92e", "c11be47c", "9e3d1815", "4052e5da",
-                             "22aee480", "b591423a", "d960fc80", "befb56fd", "6b30b8e4", "ca71a3e2",
-                             "14990bf7")
-ROLLBACK_COMMITS["amend_sell"] = ("ca71a3e2", "14990bf7", "6b30b8e4")
 
 
 def test_the_sell_entry_was_amended_without_keeping_its_old_words():
@@ -1141,3 +1110,129 @@ def test_a_night_entry_was_filed_under_the_wrong_section():
     assert at("- **A cycle never raises.**") < at(MIRROR_LEAD) < at("## 7. Interface")
     assert at("- **Apply, Reject and Sell, documented at last") < at(PAGE_LEAD) < at("## 8. Honesty")
     assert at("- **Terms of service are respected.**") < at(POLITE_LEAD) < at("## Working practice")
+
+
+# ---------------------------------------------------------------------------------------------
+# Rollback lines (finding T14 of the review). A rollback line that names commits is a promise that
+# `git revert --no-commit <them>` applies. Each sequence an entry states is APPLIED here, in a
+# throwaway shared clone of this repository checked out at HEAD, so a wrong order or an
+# incomplete set fails the build. (The first version only checked that the commits exist; it
+# passed while five rollback lines did not apply.)
+# ---------------------------------------------------------------------------------------------
+@dataclasses.dataclass(frozen=True)
+class Revert:
+    """One stated revert sequence."""
+    commits: tuple[str, ...]
+    after: str = ""                     # a `git rev-list --no-merges` range whose commits follow ``commits``
+    settle: tuple[str, ...] = ()        # paths whose conflict the entry says to settle with `git rm -f`
+    same_as: tuple[tuple[str, str], ...] = ()   # (ref, path): the path equals the ref's text afterwards
+
+    def stated(self) -> str:
+        """How the entry states it: the hashes in order, or the command that lists the rest."""
+        return " ".join(self.commits)
+
+
+ROLLBACKS: dict[str, list[Revert]] = {
+    "mirror": [Revert(("bebc357b", "47831d7f", "b4562e30", "9393cd5f", "b9d3dd6e", "ed98e5e5"))],
+    "polite": [Revert(("92de1f61", "b5c0eacc", "0072e0a4")), Revert(("fe583d9f",))],
+    "chain_rank7": [Revert(("a2a2e5ba", "c5d398b8"))],
+    "watcher_30b": [Revert(("b262858e",))],
+    "small": [Revert(("db886661",)), Revert(("370439f2",)), Revert(("280416c8",)), Revert(("d629ad93",)),
+              Revert(("a6110cea",)), Revert(("6c08a1b4",)),
+              Revert(("5de349d3", "4671a114", "5a51028a"))],
+}
+# Sequences the old text stated, which do NOT apply. The harness must see each fail.
+WRONG_ORDERS: tuple[Revert, ...] = (
+    Revert(("929a1c94", "dc90db32")),                                   # bar sessions, oldest first (T1)
+    Revert(("ed98e5e5", "b9d3dd6e", "9393cd5f", "b4562e30", "47831d7f", "bebc357b")),   # mirror, oldest first
+    Revert(("c5d398b8", "a2a2e5ba")),                                   # rank 7, oldest first
+    Revert(("5a51028a",)),                                              # DATA-9 without its two later commits
+)
+
+
+def _clean_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
+def _in(cwd: pathlib.Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=300,
+                          env=_clean_env())
+
+
+@pytest.fixture(scope="module")
+def throwaway_clone(tmp_path_factory):
+    """A shared clone of this repository at HEAD. Skips, with the reason, when there is no repository."""
+    if not (ROOT / ".git").exists():
+        pytest.skip("not a git checkout (no .git): the revert sequences cannot be applied")
+    try:
+        head = _in(ROOT, "rev-parse", "HEAD")
+        if head.returncode != 0:
+            pytest.skip("git cannot read HEAD here")
+        where = tmp_path_factory.mktemp("rollback") / "clone"
+        made = subprocess.run(["git", "clone", "--shared", "--no-checkout", "-q", str(ROOT), str(where)],
+                              capture_output=True, text=True, timeout=300, env=_clean_env())
+        if made.returncode != 0:
+            pytest.skip(f"git clone --shared failed: {made.stderr.strip()[:120]}")
+        got = _in(where, "checkout", "--detach", "-q", head.stdout.strip())
+        if got.returncode != 0:
+            pytest.skip(f"could not check out HEAD in the clone: {got.stderr.strip()[:120]}")
+    except (OSError, subprocess.SubprocessError) as exc:
+        pytest.skip(f"git is not usable here: {exc}")
+    return where, head.stdout.strip()
+
+
+def _try_revert(clone: pathlib.Path, head: str, rev: Revert) -> tuple[bool, str]:
+    """Apply the sequence on a clean HEAD. True when it applies as the entry says, else the reason."""
+    _in(clone, "revert", "--quit")
+    _in(clone, "reset", "--hard", "-q", head)
+    _in(clone, "clean", "-fdq")
+    commits = list(rev.commits)
+    if rev.after:
+        listed = _in(clone, "rev-list", "--no-merges", rev.after)
+        if listed.returncode != 0 or not listed.stdout.split():
+            return False, f"git rev-list --no-merges {rev.after} gave nothing"
+        commits += listed.stdout.split()
+    missing = [c for c in commits if _in(clone, "cat-file", "-e", f"{c}^{{commit}}").returncode != 0]
+    if missing:
+        return False, f"not commits here: {missing[:3]}"
+    done = _in(clone, "revert", "--no-commit", *commits)
+    if done.returncode != 0:
+        unmerged = set(_in(clone, "diff", "--name-only", "--diff-filter=U").stdout.split())
+        if unmerged != set(rev.settle):
+            return False, f"conflict in {sorted(unmerged)}; the entry settles {sorted(rev.settle)}"
+        _in(clone, "rm", "-f", "-q", *rev.settle)
+        if _in(clone, "diff", "--name-only", "--diff-filter=U").stdout.strip():
+            return False, "still unmerged after the settle step"
+    for ref, path in rev.same_as:
+        if _in(clone, "diff", "--quiet", ref, "--", path).returncode != 0:
+            return False, f"{path} is not the text of {ref} afterwards"
+    return True, "applies"
+
+
+def _sequences():
+    return [(name, rev) for name, revs in ROLLBACKS.items() for rev in revs]
+
+
+@pytest.mark.parametrize("name,rev", _sequences(), ids=lambda v: v if isinstance(v, str) else v.stated()[:24])
+def test_a_stated_revert_order_did_not_apply(name, rev, throwaway_clone):
+    """Each sequence the entry states is applied to a clean copy of HEAD, and the entry names it in the
+    order tested (a multi-commit sequence as one run of hashes, newest first)."""
+    clone, head = throwaway_clone
+    entry = NIGHT[name]
+    if rev.after:
+        assert f"`git rev-list --no-merges {rev.after}`" in entry, (name, rev.after)
+        assert rev.stated() in entry, (name, rev.stated())
+    else:
+        assert rev.stated() in entry, f"{name}: the entry no longer states `{rev.stated()}`"
+    ok, why = _try_revert(clone, head, rev)
+    assert ok, f"{name}: `git revert --no-commit {rev.stated()}` {why}"
+
+
+def test_the_rollback_harness_cannot_see_a_wrong_order(throwaway_clone):
+    """The harness must FAIL a sequence that does not apply. These are orders the first text stated (the
+    bar sessions' is finding T1 of the review): each conflicts, and the harness says so."""
+    clone, head = throwaway_clone
+    for rev in WRONG_ORDERS:
+        ok, why = _try_revert(clone, head, rev)
+        assert not ok, f"the harness passed a wrong order: {rev.stated()}"
+        assert "conflict" in why, why
