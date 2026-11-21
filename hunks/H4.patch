@@ -1,0 +1,38 @@
+--- a/src/tbot/app.py
++++ b/src/tbot/app.py
+@@ -7397,7 +7397,13 @@
+     refusing, not a replica of the real pricing step.
+     """
+     try:
++        # S-C2 (20 Nov 2026): this cycle is a FIRE the confidence gate refused. Every exit below says why no
++        # candidate was staged, so a cycle with a fire and no row names its reason (counted and logged by
++        # `shadow_loop`, which never raises).
++        shadow_loop.note_confidence_fire(state, at=result.at)
+         if not bool(config.get(shadow_loop.CONFIDENCE_REFUSAL_ENABLED_KEY, True)):
++            shadow_loop.note_confidence_no_row(
++                state, at=result.at, reason=shadow_loop.WHATIF_SWITCH_OFF)
+             return
+         vols = view.vols if view is not None else None
+         budget = drive_budget(config, affordable_cap(
+@@ -7429,13 +7435,20 @@
+                                 held=held, cooled_off=cooled,
+                                 float_in_force=_float_in_force(state))
+         if quote is None:
++            shadow_loop.note_confidence_no_row(
++                state, at=result.at, reason=shadow_loop.WHATIF_NO_CONTRACT)
+             return
+         state.confidence_refused = shadow_loop.stage_confidence_refusal(
+             quote, price_of=_price_of, cycle_at=result.at, confidence=confidence,
+             act_threshold=act_threshold, earned_reason=earned_reason,
+             drive_meta=_drive_meta(reading), spot=snapshot.spot,
+             spot_source=snapshot.source)
+-    except Exception:
++        if state.confidence_refused is None:
++            shadow_loop.note_confidence_no_row(
++                state, at=result.at, reason=shadow_loop.WHATIF_NOT_PRICED)
++    except Exception as exc:
++        shadow_loop.note_confidence_no_row(
++            state, at=result.at, reason=f"{shadow_loop.WHATIF_STAGE_ERROR}: {type(exc).__name__}")
+         log.warning("shadow loop: could not stage the confidence-refusal candidate; the "
+                     "cycle is unaffected", exc_info=True)
+ 
