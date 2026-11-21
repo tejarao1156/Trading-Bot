@@ -79,3 +79,16 @@ def test_the_two_allow_listed_pinned_keys_are_the_only_exemption_and_say_why():
     for key, reason in er.PINNED_KEYS_THE_REVIEW_MAY_TUNE.items():
         assert key in allow and key not in deny
         assert len(reason) > 40, key
+
+
+def test_the_deny_list_sentence_named_a_pin_dict_the_code_does_not_find():
+    """The CLAUDE.md sentence says which pin dicts the review finds: every module-level dict whose name ends in
+    ``_PINNED``, plus ``PROD_CEILINGS``, ``PROD_FLOORS`` and ``DRIVE_PROD_FLOORS``, and nothing else. A pin dict with
+    another name would be missed by the code AND by the test above (both use this naming rule), so the rule is pinned
+    here exactly and a dict outside it is named as not found (review finding V5)."""
+    named = {name for name, value in vars(config).items() if isinstance(value, dict) and name.endswith("_PINNED")}
+    assert er.pin_table_names() == frozenset(named | {"PROD_CEILINGS", "PROD_FLOORS", "DRIVE_PROD_FLOORS"})
+    assert "PROD_HELD_WATCH" not in er.pin_table_names(), "its keys (mode_ceiling ...) are not setting names"
+    assert len(named) >= 15, "the premise: the config module has its *_PINNED dicts"
+    doc = er.pin_table_names.__doc__ or ""
+    assert "another name" in doc and "not found" in doc, "the docstring must say what the rule cannot find"

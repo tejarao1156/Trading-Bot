@@ -186,8 +186,10 @@ _PIN_TABLE_NAMES = frozenset({"PROD_CEILINGS", "PROD_FLOORS", "DRIVE_PROD_FLOORS
 def pin_table_names() -> frozenset[str]:
     """The names of every ``tbot.config`` dict that holds a prod pin, floor or ceiling: each module-level
     ``*_PINNED`` dict, ``PROD_CEILINGS``, ``PROD_FLOORS`` and ``DRIVE_PROD_FLOORS``. Read from the module,
-    so a pin dict added later is found without an edit here. ``PROD_HELD_WATCH`` is left out: its keys
-    (``mode_ceiling`` and the like) are not setting names."""
+    so a ``*_PINNED`` dict added later is found without an edit here. **A pin dict with another name is not found**
+    (the guard ``tests/test_eod_review_deny_list.py`` uses the same naming rule, so it would not see one either);
+    ``test_the_deny_list_sentence_named_a_pin_dict_the_code_does_not_find`` pins the rule exactly. ``PROD_HELD_WATCH``
+    is left out: its keys (``mode_ceiling`` and the like) are not setting names."""
     import tbot.config as config
 
     return frozenset(
