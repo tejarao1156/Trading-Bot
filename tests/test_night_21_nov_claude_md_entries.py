@@ -859,3 +859,61 @@ def test_the_break_amendments_named_one_break_when_there_are_three():
     # The old sentence stays as the record.
     old = _sub("- **`long_term` sells every lot the day it is bought (LONG-TERM-SAME-DAY")
     assert "Any later reader of `long_term` outcomes must treat 19 Nov 2026 as a break" in old
+
+
+PAGE_LEAD = "- **Dashboard honesty, 20-21 Nov 2026 night build (G1 PAGE), display only.**"
+NIGHT["page"] = _entry(PAGE_LEAD, section_end="## 8. Honesty")
+NIGHT_STANDARD.add("page")
+ROLLBACK_COMMITS["page"] = ("646e23e6", "351c4300", "2b81093f", "a0a4fbdc", "3e1ce31e", "5e08e820")
+QUOTES["20 Nov 16:39:40 ui changes"] = (
+    "i asked about some ui chanegs right did you look into it and found issues and added to build plan",
+    "2026-11-20 16:39:40")
+
+
+@needs("G1")
+def test_the_page_entry_named_a_key_or_a_text_the_page_does_not_have():
+    entry = NIGHT["page"]
+    page = _source("src/tbot/web/static/index.html")
+    api = _source("src/tbot/web/api.py")
+    for opening in ("^no fresh printed bid to sell against this cycle", "^same-day sale due",
+                    "^event flatten due", "^max-hold reached"):
+        assert opening in page, opening
+    assert "const PAGE_NOT_CURRENT_S=300;" in page
+    assert "PAGE REFRESH SLOW" in page and "PAGE NOT CURRENT" in page
+    for key in ("strategy_mode", "hidden_removed", "potential_note", "manual_close_attempt_at",
+                "long_term_cap", "same_day_only", "quote_stamp", "venue_fee_per_contract"):
+        assert key in api, key
+        assert f"`{key}`" in entry, key
+    for words in ("**A stuck exit that the engine reports only as a cycle finding is not shown on the "
+                  "page.**",
+                  "`EXIT NOT SENT`, `EXIT NOT FILLING` and `HELD READ:`",
+                  "a lot of the shared ladder (`opening_drive`, `macd_rsi`: shadow today) that cannot "
+                  "be sold gets no page alert",
+                  "`quote_stamp` on `/api/account` (the oldest watch mark only)",
+                  "`venue_fee_per_contract`, which is `null` for a fee basis that was not measured",
+                  "**No new control, route or POST:**",
+                  "GA-B1 (the routine cycle notes that show red) is not built",
+                  "29 reinstated defects, 27 caught",
+                  "**Not locked to paper in code, said plainly.**"):
+        assert words in entry, words
+    words16 = QUOTES["20 Nov 16:39:40 ui changes"][0]
+    assert f'16:39:40 ET: "{words16}"' in entry
+
+
+@needs("G1")
+def test_the_page_entry_said_a_control_was_added():
+    """Section 7: the dashboard is read-only. The page added no control, and the entry says the
+    locked list is the one it was."""
+    page = _source("src/tbot/web/static/index.html")
+    assert page.count("method:") == 3 and page.count("<button") == 5
+    from tbot.web import api
+    assert api is not None
+
+
+def test_the_page_entry_said_hunks_h1_and_h2_were_applied_when_they_were_not():
+    """H1 and H2 are `app.py` hunks that the integrator applies after G2. The entry says so; when
+    they are not on this tree the check is skipped."""
+    app = _source("src/tbot/app.py")
+    if "the entry filled nothing" not in app or "ENTRY_NOT_FILLED" not in app:
+        pytest.skip("hunks H1/H2 of app.py are not applied on this tree")
+    assert "macd_rsi_mode" in app

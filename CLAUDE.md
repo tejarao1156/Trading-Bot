@@ -3710,6 +3710,117 @@ fails if a cited `src/` file is missing.
   request is display only. A prod profile keeps the switch off (`MANUAL_CLOSE_FAST_LANE_PINNED`),
   and the Sell is refused there as before. The history above stays as written.
 
+- **Dashboard honesty, 20-21 Nov 2026 night build (G1 PAGE), display only.** The page and the three
+  payloads that feed it stop saying something false. No new button, form, input, route or POST.
+
+  **The operator's words (Eastern time, copied from the session transcript on 21 Nov 2026).**
+  20 Nov 2026, 14:25:45 ET: "and all the gaps ou found in last 3 days add all and check later if any
+  fixed". 21:10:40 ET: "just do it, dont have to wait do reaseach and find all gaps". 22:06:19 ET:
+  "start implementation". 23:56:30 ET: "complete evetything dont ask for muy permission once agents are
+  free continue with remianing work". **Readings, said plainly.** (1) The first two messages are read
+  as the order to find every gap and add it to the plan. The gap hunt of that evening
+  (`docs/research/gap-hunt-2026-11-20/`) found the rows below, and he named none of them. (2) "start
+  implementation" is read as the go for the phase B rows of `docs/PLAN-2026-11-20-EVENING-BUILD.md`
+  only: the rows that need no word of his. The bot's reply of 22:07:49 ET said so. (3) His 23:56:30 ET
+  words are read as: go on with the rest of phase B and the second wave without asking; a change of a
+  paper setting still needs his word, one setting at a time (the bot's reply of 23:56:50 ET said so).
+  No gate was skipped: tests first, an adversarial review, a fix round, an independent verifier, then
+  the join.
+  The rows come from the live audit of the dashboard, `docs/research/ui-audit-2026-11-20.md`, and from the
+  gap hunt. The question of his behind the audit is of 20 Nov 2026, 16:39:40 ET: "i asked about some ui
+  chanegs right did you look into it and found issues and added to build plan".
+
+  **What changes.** (1) A loss on the Strategy Lab shows its minus sign (UI-N1). The held-lot stop reads
+  -20%, and a mark at or past the target says "at the target" or "past the target by $x", not a negative
+  "to go" (UIS-1). (2) The potential-entry line never draws JSON; it words the MACD/RSI reading, a ranked
+  signal row or a desk entry, or says "an entry the page has no wording for" (UI-N2). (3) Webull positions,
+  trades and protection cells show strike, right and expiry (UI-N3). The losing list is newest first, the
+  at-a-glance count leaves out simulator trips and names them, and the totals say "all strategies" (UI-N4,
+  UI-N20). With the market closed the blockers panel says "Market closed: nothing opens" (UI-N5). (4) Equity,
+  Home marks and the price chip carry their age, or say "age unknown" or "mark age not served"; a mark from
+  the watch is drawn "live" only when its quote carries the venue's stamp, and "received 3 s ago · not
+  stamped" otherwise (UIS-2, UIS-4, P5). (5) A refused or failed Sell keeps its words per symbol for 60 s,
+  in a plain Map with no new element id and no control (UIS-12). A Sell request in the state `unknown` (an
+  unreadable request table) draws "Sell state unknown", never "sent" (F-S8, row 30a). (6) **A held lot that
+  cannot be sold.** The row and the strip item "A HELD LOT CANNOT BE SOLD NOW" (in session only) draw the
+  engine's own words, judged only on the text before the first " | " of `exit_detail`, against four
+  anchored, case-sensitive openings that `long_term_exits.decide` writes (`EXIT_BLOCKED_OPENINGS`: no fresh
+  printed bid, same-day sale due, event flatten due, max-hold reached), plus `exit_reason` `VENUE MISMATCH`
+  and `BOOK SHORT` (UIS-5, fixed after review finding P1). The first build matched the healthy tail "priced
+  off webull held read ..." and the give-back note, and would have shown the alert on most cycles of a
+  degraded day. (7) The catalogue calls `opening_drive`, `macd_rsi` and `long_term` LIVE only when their
+  `*_mode` is `act` (UI-N7); `/api/macd_rsi` and `/api/watch_macd_rsi` serve `strategy_mode`, and the
+  Paper-tab MACD/RSI block says shadow or paper by it (UI-N11). The MACD/RSI switch text is a template
+  filled from the running configuration (UI-N8); 20 switches have a plain description (UI-N9); the DEAD
+  FEED strip says why and what it stops (N24, P6). (8) The mirror cell counts only keyed tables as behind,
+  names the unkeyed tables, says STALLED, and draws `last_write_age_s` or "last write unknown" (UIS-13; the
+  mirror entry in section 6). (9) A removed strategy is not drawn as live or listed as a proposal
+  (`removed`, `hidden_removed`; UI-N12, F-UI2). Trend percentages say "vs prior 7 d" and a window under 30
+  trades says "insufficient" (UI-N13, UI-N22, UI-N23, P11). A refresh still inside its budget says "PAGE
+  REFRESH SLOW", and "PAGE NOT CURRENT" above 300 s of page age (UI-N25, P7). Other rows: UIS-7, UIS-9
+  (text), UIS-14, F-UI1 (wording only), UI-N17, UI-N18, LEARN-1 and RD20-1 readers, PAPER-4 (a zero cap is
+  "no ceiling", not "$0.00"). **New served keys, all additive:** `strategy_mode`, `hidden_removed`,
+  `removed`, `potential_note`, `manual_close_attempt_at`, `long_term_cap`, `same_day_only`, `quote_stamp`
+  on `/api/account` (the oldest watch mark only), and `venue_fee_per_contract`, which is `null` for a fee
+  basis that was not measured. Two keys can now be null or new: `manual_close_pending` is null for an
+  unreadable request table, and `manual_close_state` can be `unknown`. Two readers draw keys that other
+  groups add (`lessons`, `impaired`, `impaired_net` from G4; `lots*` from G3) and tolerate their absence.
+  Two hunks of `app.py` (hunks H1 and H2, applied by the integrator after G2 because G2 owns that file):
+  H1 files the exit stage's "HELD READ:" lines under `EXIT_BLOCKED` (act mode), the shadow variant
+  "HELD READ (" and "no chain snapshot" under `STAGE_ERROR`, and "the entry filled nothing" under the new
+  `ENTRY_NOT_FILLED`, where all four sat under `NO_CANDIDATE` ("nothing worth buying"); H2 makes the
+  MACD/RSI boot line follow `macd_rsi_mode`, so the shipped shadow default no longer says "on PAPER money".
+  **No new control, route or POST:** `WRITE_ROUTES_EXCEPTED` and the page-lock tests are unchanged and
+  green; section 7's read-only rule stands.
+
+  **Not claimed.** That every false text on the page is gone: GA-B1 (the routine cycle notes that show red)
+  is not built, it changes `engine.py` and a second list in `api.py`. **A stuck exit that the engine reports
+  only as a cycle finding is not shown on the page.** After P1, `EXIT NOT SENT`, `EXIT NOT FILLING` and
+  `HELD READ:` (they live in the cycle's errors, never in `exit_detail`) draw no row line and no strip
+  item, so a lot of the shared ladder (`opening_drive`, `macd_rsi`: shadow today) that cannot be sold gets
+  no page alert. The alert covers only the four `long_term` openings, `VENUE MISMATCH` and `BOOK SHORT`.
+  Reading the cycle errors on the page is new work, not built. That F-UI1 shows the itemised fees: it is a
+  wording change, because a `Fill` has no field that says whether its fee was itemised. That the MACD/RSI
+  block's place is settled: it stays in the Paper pane under a neutral heading, and the plan's question
+  whether it belongs in the Shadow pane is open (P13). That a blocked lot's row says its own words only: a
+  tail after " | " can still follow the opening (verifier note 2; a test gap, no wrong behaviour today). That
+  four switch texts are tight: the checks read them against `CLAUDE.md` and `config.py`, and only the
+  `long_term_same_day_only` text was mutated. That anything ran against a live session, a held lot or the
+  vendor: the tests run the served script in node against canned payloads, and the verifier's headless
+  Chromium render used the repository's fixtures (52 checks passed: four tabs, no page error, no non-GET
+  request, markup in `exit_detail` and the mirror texts drawn as text) and one read-only GET of the live
+  `/api/resilience`.
+
+  **Not locked to paper in code, said plainly.** The page has no switch and no profile check of its own;
+  it draws what the payloads serve, on every profile.
+
+  **Rollback.** No settings row. The commits are one per item (`git log` of the group's branch lists
+  them); the P1 fix is `646e23e6` with its test `351c4300`, the mirror cell's fix `2b81093f`, the first
+  mirror cell `a0a4fbdc`, the RD20-1 label `3e1ce31e`. Revert the item's commits and restart the dashboard
+  process; the bot needs no restart for the page and the payloads. H1 and H2 are `app.py` hunks and
+  revert with the integrator's join commit of them. **Join conditions:** RD20-1's label (`3e1ce31e`) joins
+  with G3's `5e08e820`; without it the page prints the windows' net as "net". The independent verifier's
+  verdict (21 Nov, 13:10 ET) was VERIFIED WITH NOTES: 29 reinstated defects, 27 caught, and the 2 survivors
+  are behaviourally equivalent today.
+
+  Files: `src/tbot/web/api.py`, `src/tbot/web/static/index.html`, `src/tbot/web/macd_rsi_watch_view.py`,
+  `src/tbot/paper_trading/web/long_term_view.py`, `src/tbot/app.py` (H1, H2). Tests:
+  `tests/test_p21_page_honesty.py`, `tests/test_p21_page_api_texts.py`,
+  `tests/test_p21_page_macd_dead_feed.py`, `tests/test_p21_page_stretch.py`,
+  `tests/test_p21_page_refusal_labels.py`, `tests/test_p21_fix_round.py`,
+  `tests/test_p21_hunks_h1_h2.py`, `tests/p21_exit_texts.py`. Tests named after the mistake:
+  `test_a_losing_lab_book_net_was_shown_without_its_minus_sign`,
+  `test_the_stop_cell_said_plus_twenty_percent`, `test_a_mark_past_the_target_said_minus_dollars_to_go`,
+  `test_a_lot_priced_off_a_working_held_read_raised_the_cannot_be_sold_alert`,
+  `test_a_giveback_waiting_note_on_a_shared_ladder_lot_was_called_unsellable`,
+  `test_the_page_matched_words_that_are_cycle_findings_not_exit_detail`,
+  `test_the_mirror_cell_hid_a_table_missing_in_postgres`,
+  `test_an_unstamped_watch_quote_was_drawn_as_live`,
+  `test_an_unmeasured_fee_basis_drew_zero_dollars_a_contract`,
+  `test_the_equity_was_drawn_without_the_age_the_api_served`,
+  `test_a_slow_refresh_read_as_page_not_current`,
+  `test_a_held_read_failure_was_filed_as_nothing_worth_buying`.
+
 ## 8. Honesty
 
 - **Profit is never promised.** The objective is maximum expectancy under strict
