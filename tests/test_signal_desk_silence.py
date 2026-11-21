@@ -235,6 +235,17 @@ def test_the_desk_staged_no_reason_for_a_silent_signal(quiet_view, cfg):  # noqa
     assert got["mean_reversion"][0] == "rsi_inside_band"
 
 
+@pytest.mark.parametrize("which", ["hot", "quiet"])
+def test_the_desk_staged_a_mirrors_entry_as_well_as_its_parents(which, hot_view, quiet_view, cfg):  # noqa: F811
+    """Wave-2 review R10: the recorder's dedupe (one entry per signal and code per cycle) hid a desk that staged the mirror's
+    ``read`` entry too. The desk itself stages exactly one entry per signal, under the signal's own name."""
+    out: list = []
+    _propose(hot_view if which == "hot" else quiet_view, cfg, shadow_out=out, keep_silence=True)
+    tags = sorted(e.tag for e in out if isinstance(e, desk.DeskSilence))
+    assert tags == sorted(LIVE_SIGNALS), tags
+    assert not [t for t in tags if t.endswith("_inverted")]
+
+
 def test_a_signal_with_a_reading_was_counted_silent(hot_view, cfg):  # noqa: F811
     out: list = []
     _propose(hot_view, cfg, shadow_out=out, keep_silence=True)
