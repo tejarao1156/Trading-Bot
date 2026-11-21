@@ -1004,3 +1004,95 @@ def test_the_money_entry_named_a_constant_or_a_module_the_code_does_not_have():
                   "a Saturday or a Sunday is never in session, calendar or not (review finding M8)",
                   "**Not locked to paper in code, said plainly.**"):
         assert words in NIGHT["bars"], words
+
+
+FIVE_LEAD = "- **Five paper-only overrides that stood in force with no dated entry"
+NIGHT["five"] = _entry(FIVE_LEAD, section_end="## 5. Learning integrity")
+QUOTES.update({
+    "13 Oct 13:20:20 graphs": (
+        "It has to look into the graphs it has to look into graphs and everything before it makes trade",
+        "2026-10-13 13:20:20"),
+    "13 Oct 13:20:20 going down": (
+        "whenever you think it is going up and if you think that it's going down you have to sell it",
+        "2026-10-13 13:20:20"),
+    "13 Oct 20:20:35 not able to buy": (
+        "If it is not able to buy, then there's an issue with your thing, right?", "2026-10-13 20:20:35"),
+    "13 Oct 20:15:14 too much": (
+        "That 0.3% is too much, right? That will make you a lot of money. You have to understand where "
+        "will that move. Before it moves, you have to buy.", "2026-10-13 20:15:14"),
+    "13 Oct 20:15:14 after it moved": ("I don't want it to move after it moved.", "2026-10-13 20:15:14"),
+    "13 Oct 20:15:14 right time": (
+        "didn't exit in the right time as well when it go profit", "2026-10-13 20:15:14"),
+    "18 Oct 23:22:11 macd rsi": (
+        "just use macd rsi to buy a sell the options you can make money out of it", "2026-10-18 23:22:11"),
+    "18 Oct 23:22:11 flat": ("detect when flat and ignore.", "2026-10-18 23:22:11"),
+    "18 Oct 23:29:41 implement": (
+        "dont implement all just implement this macd and rsi end to end to make money",
+        "2026-10-18 23:29:41"),
+    "18 Oct 23:47:16 stop all": (
+        "stop all tasks what you are doing excep tteh macd and rsi search and running now are 6 right "
+        "stop them and make the code stable if it is working or not and impkmenet macd and rsi then "
+        "merge to main branch make it stable", "2026-10-18 23:47:16"),
+    "2 Nov 10:52:28 remove news": (
+        "Can you remove that news and just work on just the graphs?", "2026-11-02 10:52:28"),
+    "2 Nov 10:52:28 ignore news": ("we can ignore news for now", "2026-11-02 10:52:28"),
+})
+
+
+def test_a_quotation_of_the_five_overrides_was_edited_into_a_paraphrase():
+    entry = NIGHT["five"]
+    for name, (words, stamp) in QUOTES.items():
+        if name.split(" ")[0:2] in (["13", "Oct"], ["18", "Oct"], ["2", "Nov"]):
+            assert f'"{_flat(words)}"' in entry or _flat(words) in entry, name
+            assert stamp.split(" ")[1] + " ET" in entry, f"{name}: {stamp}"
+    assert "no message with those words is in this transcript" in entry
+
+
+def test_an_override_without_an_entry_was_pinned_to_other_values_than_the_entry_says():
+    """The entry names paper defaults, prod pins and rollback dictionaries. Each is read from
+    `config.py`, so a change of a pin or a default fails here and the entry must be rewritten."""
+    from tbot import config as cfg
+
+    entry = NIGHT["five"]
+    d = cfg.DEFAULTS
+    assert (d["chart_gate_enabled"], d["chart_gate_mode"]) == (True, "record")
+    assert (d["chart_gate_rsi_ceiling"], d["chart_gate_rsi_floor"], d["chart_gate_ema_period"]) == (75.0, 25.0, 20.0)
+    assert (d["drive_refire_gap_chart_agrees_min"], d["drive_refire_min_move_change"],
+            d["drive_refire_min_move_change_when_chart_agrees"]) == (10.0, 0.003, 0.0015)
+    assert cfg.CHART_GATE_PINNED == {
+        "chart_gate_enabled": False, "chart_gate_mode": "veto", "drive_refire_gap_chart_agrees_min": 30.0,
+        "drive_refire_min_move_change": 0.003, "drive_refire_min_move_change_when_chart_agrees": 0.003,
+        "drive_refire_directional": False}
+    assert (d["opening_drive_move_threshold"], d["drive_refire_min_gap_min"],
+            d["signal_desk_refire_min_gap_min"]) == (0.0015, 1.0, 30.0)
+    assert cfg.DRIVE_PROD_FLOORS == {"opening_drive_move_threshold": 0.003, "drive_refire_min_gap_min": 30.0,
+                                     "signal_desk_refire_min_gap_min": 30.0}
+    assert cfg.DRIVE_TRIGGER_ROLLBACK == {"opening_drive_move_threshold": 0.003, "drive_refire_min_gap_min": 30.0}
+    assert (d["exit_first_concession_ticks"], d["exit_retry_max_in_cycle"]) == (3, 1)
+    assert cfg.EXIT_FILL_PINNED == {"exit_first_concession_ticks": 0, "exit_retry_max_in_cycle": 0}
+    assert cfg.EXIT_FILL_ROLLBACK == cfg.EXIT_FILL_PINNED
+    assert (d["macd_rsi_enabled"], d["macd_rsi_mode"], d["macd_rsi_indicator_exit_enabled"]) == (True, "shadow", True)
+    assert (d["macd_rsi_rsi_low"], d["macd_rsi_rsi_high"], d["macd_rsi_take_profit_dollars"],
+            d["macd_rsi_max_fires_per_day"], d["macd_rsi_min_dte"], d["macd_rsi_rsi_exit"]) == (
+                30.0, 70.0, 30.0, 10, 5, 50.0)
+    assert cfg.MACD_RSI_PINNED == {"macd_rsi_enabled": False, "macd_rsi_indicator_exit_enabled": False}
+    assert cfg.MACD_RSI_ROLLBACK == cfg.MACD_RSI_PINNED
+    assert d["news_cluster_enabled"] is True and cfg.PROD_PINNED["news_cluster_enabled"] is True
+    assert "news_cluster_enabled" in cfg.ACKNOWLEDGED_SHADOW_ROWS \
+        and cfg.ACKNOWLEDGED_SHADOW_ROWS["news_cluster_enabled"][0] is False
+    for env in ({"TBOT_PROFILE": "prod"},):
+        prod = cfg.load_config(env=env)
+        assert prod["chart_gate_enabled"] is False and prod["chart_gate_mode"] == "veto"
+        assert (prod["exit_first_concession_ticks"], prod["exit_retry_max_in_cycle"]) == (0, 0)
+        assert prod["macd_rsi_enabled"] is False and prod["news_cluster_enabled"] is True
+        assert prod["opening_drive_move_threshold"] >= 0.003 and prod["drive_refire_min_gap_min"] >= 30.0
+    for words in ("**CHART-GATE (13-14 Oct 2026).**", "**DRIVE-TRIGGER (13 Oct 2026).**",
+                  "**EXIT-FILL (13 Oct 2026).**", "**MACD-RSI (18 Oct 2026).**",
+                  "**SENSITIVITY-1102-NEWS (2 Nov 2026).**", "**It decides nothing and changes nothing:**",
+                  "`CHART_GATE_PINNED`", "`DRIVE_PROD_FLOORS`", "`EXIT_FILL_PINNED`", "`MACD_RSI_PINNED`",
+                  "`PROD_PINNED`", "so that half rests on the note, as a reading",
+                  "No chart indicator has been shown to have an edge on this bot's trades",
+                  "the repository's own study of a near rule found no edge"):
+        assert words in entry, words
+    for doc in ("docs/chart-gate.md", "docs/drive-trigger.md", "docs/exit-fill.md", "docs/macd-rsi.md"):
+        assert f"`{doc}`" in entry and (ROOT / doc).exists(), doc

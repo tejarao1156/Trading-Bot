@@ -2483,6 +2483,107 @@ fails if a cited `src/` file is missing.
   `test_the_tier_helper_agrees_with_the_band_the_application_builds`,
   `test_a_manual_sell_left_no_trace_of_the_rules_verdict`,
   `test_the_effective_r6_line_was_not_on_the_boot_line`.
+- **Five paper-only overrides that stood in force with no dated entry (CHART-GATE, DRIVE-TRIGGER, EXIT-FILL,
+  MACD-RSI, SENSITIVITY-1102-NEWS; gap hunt RULES-4, written 21 Nov 2026), paper account only.** The gap
+  hunt of 20 Nov found each of them live, each with a prod pin, and none with an entry in this file. This
+  entry records them as they are in `src/tbot/config.py` and in their own notes (`docs/chart-gate.md`,
+  `docs/drive-trigger.md`, `docs/exit-fill.md`, `docs/macd-rsi.md`), with the words of his that the code
+  cites, copied from the session transcript on 21 Nov 2026 (Eastern time). **It decides nothing and changes
+  nothing:** no default, pin or settings row moved. **Readings, said plainly:** each message is read as
+  the instruction for the thing the code names; he named no key. Where the code cites words that this
+  transcript does not hold, the paragraph says so. Each override is paper only and enforced by a pin
+  dictionary in `config.py`, so a prod profile, or any real-money venue's credentials, runs the old value
+  whatever a row or a line says. None of these claims an edge. Verified for this entry: the quotations (a
+  test finds each in a message of his at the time given), the paper defaults, the pins and the rollback
+  rows (a test reads them from `config.py`). Not verified: the effect of any override on a result.
+
+  **CHART-GATE (13-14 Oct 2026).** His words, 13 Oct 2026, 13:20:20 ET: "It has to look into the graphs it
+  has to look into graphs and everything before it makes trade" and "whenever you think it is going up and
+  if you think that it's going down you have to sell it". The drive had fired on one input, the move from
+  the open clearing 0.30%. With the gate on, after the move clears and before a contract is chosen, it reads
+  the five-minute chart from CLOSED bars only: the MACD(12,26,9) histogram has the move's sign and has not
+  shrunk, the last close is on the move's side of its EMA (`chart_gate_ema_period` 20 bars), and RSI(14) is
+  not exhausted (`chart_gate_rsi_ceiling` 75 going up, `chart_gate_rsi_floor` 25 going down). On paper
+  `chart_gate_enabled` is true and `chart_gate_mode` is `record`: the chart is read and the verdict is
+  recorded, and it never turns a fire into a refusal. `veto` is the 13 Oct form (a vetoed or unreadable chart
+  refuses). Paper ships `record` since 14 Oct on his words of 13 Oct, 20:20:35 ET: "If it is not able to buy,
+  then there's an issue with your thing, right?" and the measured replay in the code's note (the veto
+  proposed 36% to 51% fewer entries, refused 70% of the readable ones and passed the entries that did
+  worse): a decision, not a finding. A re-entry after a fire waits `drive_refire_gap_chart_agrees_min` (10
+  minutes) when the gate is on and has just passed, 30 otherwise; `drive_refire_min_move_change` is 0.003 and
+  `drive_refire_min_move_change_when_chart_agrees` 0.0015. **Paper only, and enforced:** `CHART_GATE_PINNED`
+  holds a prod profile at `chart_gate_enabled` false, `chart_gate_mode` `veto`, the gap 30, both move-change
+  numbers 0.003 and `drive_refire_directional` false. **Rollback:** the row `chart_gate_mode` `veto`, or
+  `chart_gate_enabled` false, then a restart; `CHART_GATE_ROLLBACK` keeps its rows through a bare
+  `config_sync --apply`. **Not claimed:** the code says it: "**No chart indicator has been shown to have an
+  edge on this bot's trades**". The code also quotes "We can increase number of trades, right?" as his; no
+  message with those words is in this transcript.
+
+  **DRIVE-TRIGGER (13 Oct 2026).** His words, 13 Oct 2026, 20:15:14 ET: "That 0.3% is too much, right? That
+  will make you a lot of money. You have to understand where will that move. Before it moves, you have to
+  buy." and "I don't want it to move after it moved." `opening_drive_move_threshold` is 0.0015 (0.15%) on
+  paper and 0.0030 on prod; `drive_refire_min_gap_min` is 1.0 on paper (the floor of its bound, never 0: a
+  zero re-opens the 15 Sep 2026 defect, one-minute cycles firing on one reading) and 30 on prod;
+  `signal_desk_refire_min_gap_min` stays 30, the desk's own gap. The code's note says he also asked on 13 Oct
+  that the 30-minute gap be removed, in a message where speech to text wrote another word for "gap": no
+  message with that request was found in this transcript, so that half rests on the note, as a reading. What
+  the removed gap allows: a second and later lot on each new 0.15% extension of a move in the same direction
+  (a pyramid into strength); the other limits (R15's five position slots, R2's share, R16's daily cap) still
+  bound it. **Paper only, and enforced:** `DRIVE_PROD_FLOORS` holds a prod profile at no less than 0.003, 30
+  and 30. **Rollback:** the rows `opening_drive_move_threshold` 0.0030 and `drive_refire_min_gap_min` 30
+  (`DRIVE_TRIGGER_ROLLBACK`), then a restart. The key is old, so a settings row seeded at the old value
+  outranks the new default; the boot names it. **Not claimed:** the code says "NO EDGE IS CLAIMED"; on 13
+  Oct the first order came at 12:59 because the contract funnel found no contract, so an earlier trigger
+  moves a fire by minutes at most and may add noise entries.
+
+  **EXIT-FILL (13 Oct 2026).** His words, 13 Oct 2026, 20:15:14 ET: "didn't exit in the right time as well
+  when it go profit". The first offer of an exit the rules have already decided is placed
+  `exit_first_concession_ticks` ticks under the printed bid (3 on paper; a must-fill rung twice that; never
+  under 85% of the bid and never above it), and `exit_retry_max_in_cycle` (1 on paper) lets the engine
+  re-read the freshest printed bid and offer once more, further down, when the venue declines at the
+  deadline and the cycle has time, only after the previous order is confirmed terminal and the venue says
+  nothing rests on the contract (never two live sells on one lot). The code's evidence: the +$12 tier fired
+  twice on lot TSLA261014C00380000 on a fresh printed bid ($1.40, then $1.38); both sells were struck at the
+  bid and cancelled at the 5.5 s deadline; the lot sold at $1.12 by the clock, -$14; of 37 real-time Webull
+  exit orders 11 were cancelled unfilled, and a limit at the printed bid filled 20 of 28. **Paper only, and
+  enforced:** `EXIT_FILL_PINNED` holds a prod profile at 0 and 0. **Rollback:** both rows 0
+  (`EXIT_FILL_ROLLBACK`), then a restart. **Not claimed:** that it changes what comes back (a marketable sell
+  executes at the venue's best bid; on the paper venue 13 of 13 sells that filled under the printed bid
+  filled above their limit), and what `docs/exit-fill.md` says it does not claim.
+
+  **MACD-RSI (18 Oct 2026).** His words, 18 Oct 2026, 23:22:11 ET: "just use macd rsi to buy a sell the
+  options you can make money out of it" and "detect when flat and ignore."; 23:29:41 ET: "dont implement
+  all just implement this macd and rsi end to end to make money"; 23:47:16 ET: "stop all tasks what you
+  are doing excep tteh macd and rsi search and running now are 6 right stop them and make the code stable
+  if it is working or not and impkmenet macd and rsi then merge to main branch make it stable". The
+  override is that the bot runs his rule as a proposer of its own: a CALL when RSI(14) is at or under
+  `macd_rsi_rsi_low` (30) and the MACD histogram is under zero and has just turned up, a PUT when RSI is at
+  or over `macd_rsi_rsi_high` (70) and the histogram is over zero and has just turned down, and a signal
+  ignored while ADX(14) is under `macd_rsi_adx_flat`; a take-profit of
+  `macd_rsi_take_profit_dollars` ($30), at most `macd_rsi_max_fires_per_day` (10) entries, expiries of at
+  least `macd_rsi_min_dte` (5) days, and an indicator exit (`macd_rsi_indicator_exit_enabled`, at
+  `macd_rsi_rsi_exit` 50). `macd_rsi_enabled` is true and `macd_rsi_mode` is `shadow`, so it places no order
+  and records graded what-ifs; only `act` sends orders (the tier switch of section 5). **Paper only, and
+  enforced:** `MACD_RSI_PINNED` holds a prod profile at `macd_rsi_enabled` false and
+  `macd_rsi_indicator_exit_enabled` false. **Rollback:** both rows false (`MACD_RSI_ROLLBACK`), then a
+  restart. **Not claimed:** the boot line says it: the repository's own study of a near rule found no edge
+  (+0.58 bp at 30 minutes, t +0.25; its exit on reversal -4.77 bp, t -1.68). The watcher that records
+  TSLA's five-minute readings is the N13 entry; the lenient shadow dials of 18 Nov are the
+  DESK-SHADOW-BAR and SHADOW-DAILY-TUNING entries; the paper values above are the built-in defaults.
+
+  **SENSITIVITY-1102-NEWS (2 Nov 2026).** His words, 2 Nov 2026, 10:52:28 ET: "Can you remove that news and
+  just work on just the graphs?" and "we can ignore news for now". `news_cluster_enabled` has the built-in
+  default true; the paper settings row is false (a deliberate row, one of the ten of `config.
+  ACKNOWLEDGED_SHADOW_ROWS`). With it false, `build_view` skips the news-scoring loop and takes the direction
+  from the structural reading, then from the chart alone; the blackout and the capability ceiling still
+  reach every path. **Paper only, and enforced:** `PROD_PINNED` holds a prod profile at true, the
+  pre-override behaviour, which is why this is the one pin held to a true. **Rollback:** the row
+  `news_cluster_enabled` true (or clear the row), then a restart. **Not claimed:** any edge. His further
+  words in the same message ("news only when we have sudden news that it will go up") are not built.
+  Files: `src/tbot/config.py`, `docs/chart-gate.md`, `docs/drive-trigger.md`, `docs/exit-fill.md`,
+  `docs/macd-rsi.md`. Tests: `tests/test_night_21_nov_claude_md_entries.py`
+  (`test_an_override_without_an_entry_was_pinned_to_other_values_than_the_entry_says`).
+
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders
   through on a budget with room for fewer.
