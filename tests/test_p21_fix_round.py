@@ -187,3 +187,20 @@ def test_the_mirror_cell_hid_a_table_missing_in_postgres(tmp_path):
                                                  behind_unkeyed_rows=0,
                                                  unkeyed={"fill": "no such table in Postgres"}))
     assert "color:#5fd97a" not in empty_missing and "no such table in Postgres" in empty_missing
+
+
+# ============================================================ P3: the capability record has no page reader
+def test_the_switch_text_said_the_page_reads_the_capability_record():
+    """"The page and --status read it." The page does not: `--status` (`app.py`) and the end-of-day review
+    (`research/eod_review.py`) read the `capability_event` table, and nothing in `web/` or the page does."""
+    from tbot.web.api import _SWITCH_WHAT
+
+    text = _SWITCH_WHAT["capability_events_enabled"]
+    assert "page" not in text.lower(), text
+    assert "--status" in text and "end-of-day review" in text, text
+    served = ROOT / "src" / "tbot" / "web"
+    files = [*served.glob("*.py"), served / "static" / "index.html"]
+    readers = [p.name for p in files
+               if "capability_event(" in p.read_text(encoding="utf-8")
+               or "FROM capability_event" in p.read_text(encoding="utf-8")]
+    assert not readers, f"a page file now reads the capability record ({readers}); the text may say so again"

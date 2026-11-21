@@ -8980,7 +8980,8 @@ _SWITCH_WHAT: dict[str, str] = {
         "45-day limit. A prod profile always sets this switch to ON."),
     "capability_events_enabled": (
         "Capability record. It writes each change of the capability level, and the reason, to "
-        "the ledger. The page and --status read it. It only records."),
+        "the ledger. Only the --status command and the end-of-day review read it. It only "
+        "records."),
     "manual_close_enabled": (
         "Sell request. It lets an operator queue the close of one open lot. The bot sells the "
         "lot through its own exit path. A prod profile always sets this switch to OFF."),
