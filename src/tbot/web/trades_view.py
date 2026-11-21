@@ -238,15 +238,26 @@ def _newest_instant(ro: sqlite3.Connection, sql: str, column: str) -> dt.datetim
     return _parse(row[column]) if row is not None else None
 
 
-def _best_outcome_column(ro: sqlite3.Connection) -> str:
-    """``, best_outcome`` when the ledger has the column (v23), else nothing: a read-only ledger a build before v23
-    migrated has none, and the page reads by ``outcome`` then (S-C8). Asked with a SELECT that names the column, so the
-    view still has no statement that is not a SELECT."""
+_BARS_SQL = (
+    "SELECT day, bar_ts, closes_at, status, side, reason, outcome, outcome_detail, "
+    "occ_symbol, ret_30m_bp, ret_60m_bp, grade_30m, grade_60m "
+    "FROM macd_rsi_bar WHERE day >= ? AND day <= ? ORDER BY bar_ts")
+_BARS_SQL_WITH_BEST = (
+    "SELECT day, bar_ts, closes_at, status, side, reason, outcome, outcome_detail, "
+    "occ_symbol, ret_30m_bp, ret_60m_bp, grade_30m, grade_60m, best_outcome "
+    "FROM macd_rsi_bar WHERE day >= ? AND day <= ? ORDER BY bar_ts")
+"""The two ways the bar rows are read: with ``best_outcome`` (v23 and later) and without (a read-only ledger a build before
+v23 migrated). Whole constants, so the view's guard still sees only SELECTs."""
+
+
+def _has_best_outcome(ro: sqlite3.Connection) -> bool:
+    """Whether the ledger has ``macd_rsi_bar.best_outcome`` (S-C8). Asked with a SELECT that names the column; the
+    dashboard may start before the bot migrates, and the page then reads by ``outcome``."""
     try:
         ro.execute("SELECT best_outcome FROM macd_rsi_bar LIMIT 0")
     except sqlite3.OperationalError:
-        return ""
-    return ", best_outcome"
+        return False
+    return True
 
 
 def read_facts(ro: sqlite3.Connection, days: Sequence[dt.date]) -> Facts:
@@ -262,9 +273,7 @@ def read_facts(ro: sqlite3.Connection, days: Sequence[dt.date]) -> Facts:
     facts.long_term = _try("long_term_prediction", lambda: load_shadow_predictions(
         ro, start=first, end=last, table=LONG_TERM_PREDICTION_TABLE))
     facts.bars = _try("macd_rsi_bar", lambda: [dict(r) for r in ro.execute(
-        "SELECT day, bar_ts, closes_at, status, side, reason, outcome, outcome_detail, "
-        "occ_symbol, ret_30m_bp, ret_60m_bp, grade_30m, grade_60m{best} "
-        "FROM macd_rsi_bar WHERE day >= ? AND day <= ? ORDER BY bar_ts".format(best=_best_outcome_column(ro)),
+        _BARS_SQL_WITH_BEST if _has_best_outcome(ro) else _BARS_SQL,
         (first.isoformat(), last.isoformat())).fetchall()])
     facts.desk = _try("signal_desk_decision_features", lambda: [dict(r) for r in ro.execute(
         "SELECT market_date, cycle_at, signal_name, confidence, quote_age_s "
