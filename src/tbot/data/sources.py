@@ -1633,9 +1633,18 @@ NEWS_SOURCES: list[SourceSpec] = [
                      "minutes): on 20 Nov 2026 the 30-second default asked this "
                      "feed 663 to 965 times, each a full 200 with no 304, for a "
                      "feed that delivered 36 items in 30 days (gap hunt DATA-6). "
-                     "A fresh article is seen at most that late, against the "
-                     "90-minute half-life of the recency term; this outlet "
-                     "corroborates, it does not lead.")),
+                     "A fresh article is seen at most that late (up to 100 "
+                     "minutes of corroboration delay, against the 90-minute "
+                     "half-life of the recency term); this outlet corroborates, "
+                     "it does not lead. Measured read-only on the live ledger, "
+                     "20 Nov 2026, last 30 days (review D9): 38 news clusters "
+                     "had an inside_evs member, 13 had two or more distinct "
+                     "origins, inside_evs made it two in 1 (peak confidence "
+                     "0.11), one cluster reached 0.44 (inside_evs was its last "
+                     "arrival, two hours after the first member), and NO news "
+                     "cluster reached a decision or an order (40 buys: "
+                     "long_term 29, opening_drive 10, macd_rsi 1). Re-measure "
+                     "before a news-driven strategy trades.")),
     SourceSpec("cleantechnica",
                "https://cleantechnica.com/tag/tesla/feed/",
                parse_rss, expected_gap_s=224_100, sparse=True,
