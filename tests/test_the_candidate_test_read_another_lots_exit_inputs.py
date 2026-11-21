@@ -64,7 +64,7 @@ def _lot(occ: str, entry: float, bid: float, *, now: dt.datetime = NOW) -> pc.Lo
 
 def _context_with_lots(*lots: pc.LongTermCandidateContext) -> dict:
     """The context dict ``_run_parameter_candidates`` builds: the base context is the LAST lot's (what
-    the singular accessor served), and ``lots`` carries every lot."""
+    the old single-lot snapshot served), and ``lots`` carries every lot."""
     import dataclasses
 
     base = dataclasses.replace(lots[-1], lots=tuple(lots))

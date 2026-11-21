@@ -3939,7 +3939,7 @@ class Application:
         read-only call to :func:`tbot.paper_trading.compute.long_term.pick_contract` with the real
         (unmodified) config, solely to learn what the real cycle would have picked, never a
         second fetch and never anything that could itself place an order. Exit-side fields
-        come from :meth:`tbot.engine.Engine.long_term_exit_snapshot`, the real inputs
+        come from :meth:`tbot.engine.Engine.long_term_exit_snapshots`, the real inputs
         ``Engine._run_exits`` already computed this cycle for the one ``long_term`` lot it
         processed, if any -- ``None`` fields when the book holds no ``long_term`` lot this
         cycle, never guessed.
@@ -8171,8 +8171,9 @@ def _order_timing_of(broker, order) -> dict | None:
     a discovered order and a broker with no such reader know nothing, and a reader that raises must not
     cost the ledger its row (PAPER-3, 21 Nov 2026). Never raises."""
     try:
-        reader = getattr(broker, "order_timing", None)
-        return reader(order.order_id) if callable(reader) else None
+        if not callable(getattr(broker, "order_timing", None)):
+            return None                      # the simulator, a stand-in: nothing known
+        return broker.order_timing(order.order_id)
     except Exception:
         log.debug("the broker's timing for order %s could not be read", getattr(order, "order_id", "?"),
                   exc_info=True)

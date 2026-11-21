@@ -6,9 +6,7 @@ ever open at a time". It is not true: 5 of the 15 entries on 19 and 20 Nov were 
 ``long_term`` lot was open (open cost reached $1,550). With two lots only the one processed last was
 ever tested, and the first lot's inputs were lost for the cycle.
 
-Now one snapshot per open lot, keyed by OCC (``Engine.long_term_exit_snapshots``); the singular
-accessor stays for callers that want one lot and returns a coherent lot (its own numbers, never a
-mix of two).
+Now one snapshot per open lot, keyed by OCC (``Engine.long_term_exit_snapshots``), the one reader.
 """
 import datetime as dt
 
@@ -60,23 +58,12 @@ def test_a_second_long_term_lot_overwrote_the_first_ones_exit_snapshot():
     assert a["real_exit_reason"] is not None and b["real_exit_reason"] is not None
 
 
-def test_the_singular_accessor_served_one_coherent_lot_never_a_mix():
-    """With several lots open ``long_term_exit_snapshot`` is the lot processed last (as before),
-    and every field is that lot's own."""
-    eng, _a, _b = _two_lots()
-    eng.tick(OPEN)
-    one = eng.long_term_exit_snapshot()
-    assert one is not None
-    assert one == eng.long_term_exit_snapshots()[one["occ_symbol"]]
-
-
 def test_the_snapshots_do_not_survive_a_cycle_where_run_exits_is_skipped():
     eng, *_ = _two_lots()
     eng.tick(OPEN)
     assert len(eng.long_term_exit_snapshots()) == 2
     eng.tick(OPEN.replace(hour=21, minute=0))            # after the close: `_run_exits` is skipped
     assert eng.long_term_exit_snapshots() == {}
-    assert eng.long_term_exit_snapshot() is None
 
 
 def test_no_long_term_hook_left_no_snapshots():

@@ -657,19 +657,6 @@ ROUTINE_CYCLE_NOTES = (
     "long_term: no order, ",
     "long_term: no contract",
 )
-ROUTINE_CYCLE_PATTERNS = (
-    r"^macd_rsi: (?:call|put) signal \S+: (?:no order|not ordered|proposed )",
-)
-"""Routine notes that need a pattern, not a substring (GA-B1, 21 Nov 2026), as regular-expression
-text, matched with ``re.search``.
-
-The MACD/RSI proposer's account of each signal is ``macd_rsi: <call|put> signal <key>: not ordered, ...``
-(or ``no order, ...`` or ``proposed ...``), where the key is an ISO stamp and the side
-(``2026-11-20T10:31:00-05:00|call``: it HAS colons, so it is matched as ``\S+``, not ``[^:]+``). It shares
-its ``macd_rsi: `` prefix with the proposer's own exception note, ``macd_rsi: <ExceptionName>: ...``, which
-is a real fault and must stay an error. A substring on ``macd_rsi: `` would hide the fault; the pattern
-needs the side, `` signal <key>: `` and one of the three routine verbs. Must be kept identical to
-``tbot.web.api.NORMAL_CYCLE_PATTERNS`` (hunk H7)."""
 """Entries this engine puts on ``CycleResult.errors`` that are not failures.
 
 ``tick`` has one list to record on, so declining to open inside the
@@ -698,6 +685,20 @@ failure, worded differently on purpose -- ``"signal desk crashed: ..."`` --
 so that one specific case still counts: the desk no longer working at all is
 exactly the kind of thing this token should still light for.
 """
+
+ROUTINE_CYCLE_PATTERNS = (
+    r"^macd_rsi: (?:call|put) signal \S+: (?:no order|not ordered|proposed )",
+)
+r"""Routine notes that need a pattern, not a substring (GA-B1, 21 Nov 2026), as regular-expression
+text, matched with ``re.search``.
+
+The MACD/RSI proposer's account of each signal is ``macd_rsi: <call|put> signal <key>: not ordered, ...``
+(or ``no order, ...`` or ``proposed ...``), where the key is an ISO stamp and the side
+(``2026-11-20T10:31:00-05:00|call``: it HAS colons, so it is matched as ``\S+``, not ``[^:]+``). It shares
+its ``macd_rsi: `` prefix with the proposer's own exception note, ``macd_rsi: <ExceptionName>: ...``, which
+is a real fault and must stay an error. A substring on ``macd_rsi: `` would hide the fault; the pattern
+needs the side, `` signal <key>: `` and one of the three routine verbs. Must be kept identical to
+``tbot.web.api.NORMAL_CYCLE_PATTERNS`` (hunk H7)."""
 
 
 def _is_routine_cycle_note(entry: str) -> bool:
@@ -1820,8 +1821,7 @@ class Engine:
     **One entry per open lot (PAPER-5, 21 Nov 2026).** This was one dict that each lot overwrote,
     under a comment that said at most one ``long_term`` lot is ever open. It is not true: 5 of the 15
     entries on 19 and 20 Nov were bought with another lot open, so only the lot processed last was
-    ever offered to the candidate test. The singular reader :meth:`long_term_exit_snapshot` stays for
-    a caller that wants one lot.
+    ever offered to the candidate test. The one reader is :meth:`long_term_exit_snapshots`.
 
     Before this existed, these were local variables inside :meth:`_run_exits`'s own
     per-position loop, read by nothing outside it: ``Application._run_parameter_candidates``
@@ -1957,7 +1957,7 @@ class Engine:
         # found 9 Nov 2026): `_run_exits` only runs `if acting.may_close`, so a cycle where
         # that gate is False -- the real repro was 21:00 ET, well after the close -- would
         # otherwise keep serving a STALE snapshot from whenever `_run_exits` last actually
-        # ran, through `long_term_exit_snapshot()`, to anything that reads it (the parameter-
+        # ran, through `long_term_exit_snapshots()`, to anything that reads it (the parameter-
         # candidate handler). Reset here, unconditionally, so "this cycle has no fresh
         # snapshot" is always the honest default; `_run_exits` resets it again at its own
         # top, which is harmless and keeps that function correct standing alone.
@@ -4100,17 +4100,6 @@ class Engine:
         context per lot to ``tbot.learning.parameter_candidates``'s ``long_term`` candidate handler.
         """
         return {occ: dict(snap) for occ, snap in self._long_term_exit_snapshots.items()}
-
-    def long_term_exit_snapshot(self) -> dict[str, object] | None:
-        """ONE lot's exit-side inputs: the ``long_term`` lot :meth:`_run_exits` processed LAST this
-        cycle, or ``None`` when it processed none. Every field is that lot's own. With several lots
-        open the others are not here -- that was the defect (PAPER-5); use
-        :meth:`long_term_exit_snapshots`. Kept for a caller that wants a single lot (TRADE-LEARNING-LOOP
-        Phase 4 wiring fix, 9 Nov 2026). A plain accessor, never a mutation.
-        """
-        if not self._long_term_exit_snapshots:
-            return None
-        return dict(next(reversed(self._long_term_exit_snapshots.values())))
 
     def long_term_giveback_shadow(self) -> dict[str, object] | None:
         """The real give-back reading (:class:`tbot.risk.exits.GivebackReading`, already
