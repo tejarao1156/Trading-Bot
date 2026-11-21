@@ -204,3 +204,27 @@ def test_a_closed_long_term_lot_marked_the_day_unmeasured(ledger):
     engine.seed_long_term_entries([(LT_OCC, EARLIER)])
     assert engine.spent_today(OPEN) == 0.0, "the day was marked unmeasured by a closed long_term lot"
     assert engine.trades_today(OPEN) == 0
+
+
+def test_control_the_book_half_still_counts_a_closed_lot_of_another_strategy(ledger):
+    """The book half (``_opened_on``) is the only count here: a replayed book with NO seed, so the
+    entry-order count (``_entries_by_day``) is empty and cannot mask it. A closed drive lot is a
+    trade, a closed long_term lot beside it is not. Skipping every closed position (too wide a
+    fix) fails this; skipping none (the defect) fails the long_term half."""
+    from tbot.storage.trades import rebuild_portfolio
+
+    _order(ledger, 1, DRIVE_OCC, EARLIER, strategy="opening_drive", price=7.00)
+    _order(ledger, 2, DRIVE_OCC, EARLIER + dt.timedelta(minutes=20), strategy=None, price=7.20,
+           side=Side.SELL, exit_reason="target")
+    _order(ledger, 3, LT_OCC, EARLIER + dt.timedelta(minutes=2), strategy=LONG_TERM, price=5.00)
+    _order(ledger, 4, LT_OCC, EARLIER + dt.timedelta(minutes=25), strategy=None, price=5.50,
+           side=Side.SELL, exit_reason="long_term_target")
+    portfolio = rebuild_portfolio(ledger, 10_000.0)
+    assert not portfolio.positions[DRIVE_OCC].is_open and not portfolio.positions[LT_OCC].is_open
+    engine = Engine(ladder=ladder_at(OPEN), portfolio=portfolio,
+                    broker=SimulatedBroker(clock=OPEN), config=_cfg(),
+                    fetch_news=lambda _now: [], fetch_chain=lambda _now: None,
+                    propose=lambda *_: [], exit_rules=ExitRules(), dry_run=False, marks=dict)
+    engine.seed_long_term_entries([(LT_OCC, EARLIER + dt.timedelta(minutes=2))])
+    assert engine._entries_by_day.get(OPEN.date(), 0) == 0
+    assert engine.trades_today(OPEN) == 1
