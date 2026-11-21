@@ -1502,7 +1502,25 @@ def _act_bar_holds_every_view(settings: Mapping[str, Any]) -> str | None:
         return None
     return (f"every view stayed under the act bar ({bar:g}) and, under live money, the chart cap holds a "
             f"chart-carried view to {ceiling:.3g} ({CHART_CAP_RATIO:g} x the bar), so no step of a desk setting can "
-            "lift one over it; that needs a code change (a shadow-only act threshold), not a setting")
+            f"lift one over it; {_desk_shadow_bar_state(settings)}")
+
+
+def _desk_shadow_bar_state(settings: Mapping[str, Any]) -> str:
+    """The desk's own shadow bar (DESK-SHADOW-BAR, 18 Nov 2026), said as the settings read. It is a setting
+    and a record-only one: a view under the act bar that reaches it is written as a what-if row, never
+    ordered. The sentence used to say a shadow-only threshold "needs a code change"; it was built."""
+    switch = settings.get("signal_desk_shadow_bar_enabled")
+    bar = settings.get("signal_desk_shadow_act_threshold")
+    bar_text = f"{bar:g}" if isinstance(bar, int | float) and not isinstance(bar, bool) else "unread"
+    if switch is True:
+        return (f"the desk's shadow bar is ON (signal_desk_shadow_act_threshold {bar_text}): a view under the act "
+                "bar that reaches it is already recorded as a what-if row, record only")
+    if switch is False:
+        return ("the desk's shadow bar is OFF (signal_desk_shadow_bar_enabled false); turning it on is a setting "
+                f"that records those views as what-if rows from signal_desk_shadow_act_threshold "
+                f"{bar_text}, record only")
+    return ("the desk's shadow bar (signal_desk_shadow_bar_enabled and signal_desk_shadow_act_threshold) is a "
+            "setting that records such views as what-if rows; its value was not read")
 
 
 def _choose(strategy: str, direction: str, sample: DaySample, funnel: Funnel | None,

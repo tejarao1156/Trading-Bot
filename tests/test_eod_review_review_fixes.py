@@ -293,7 +293,9 @@ def test_a_loosen_step_was_repeated_when_the_act_bar_held_every_view():
     with_bar = {**SETTINGS, "learning_act_threshold": 0.33, "chart_cap": 0.35}
     h = _lines(_samples(), held, settings=with_bar)["signal_desk"]
     assert h.action == "keep" and h.key is None
-    assert "act bar" in h.reason and "chart cap" in h.reason and "code change" in h.reason
+    # S-C10 (20 Nov 2026): the shadow bar exists (DESK-SHADOW-BAR), so the line no longer says "code change"
+    assert "act bar" in h.reason and "chart cap" in h.reason and "code change" not in h.reason
+    assert "signal_desk_shadow_act_threshold" in h.reason and "what-if" in h.reason
     assert "0.264" in h.reason                                  # 0.8 x the 0.33 bar: the most a chart view can reach
     # the bar is unknown: nothing says the step cannot help, so the step is still named, with its caveat
     unknown_bar = {k: v for k, v in SETTINGS.items() if k not in ("learning_act_threshold", "chart_cap")}
