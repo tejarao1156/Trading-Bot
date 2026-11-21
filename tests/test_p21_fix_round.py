@@ -96,6 +96,15 @@ def test_a_blocked_opening_the_long_term_rules_write_was_not_flagged(tmp_path, w
     assert _alerts(tmp_path, [row], market_open=False) == [], "after the close no quote is fresh: not an alert"
 
 
+def test_the_blocked_openings_were_matched_case_insensitively(tmp_path):
+    """The first pattern had an `i` flag, which is how `held read` matched the engine's label. The openings
+    `decide` writes are matched exactly: an upper-case copy of one is not the engine's text and raises nothing."""
+    for which, own in _blocked_openings().items():
+        row = _held_row(exit_reason="hold", exit_detail=own.upper())
+        assert not _warning_rows(_draw_positions(tmp_path, [row])), which
+        assert _alerts(tmp_path, [row]) == [], which
+
+
 def test_a_blocked_opening_was_added_to_long_term_exits_and_the_page_never_learned_it():
     """The four openings above are every place `decide` writes "no fresh printed bid". A fifth must fail here, so
     that the page's list of openings (`EXIT_BLOCKED_OPENINGS`) is extended with it."""
