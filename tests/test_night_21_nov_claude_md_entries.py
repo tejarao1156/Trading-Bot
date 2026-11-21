@@ -413,3 +413,159 @@ def test_the_126_second_gap_was_called_a_gap_between_two_cycles():
                   "The 103.9 s read of 18 Nov at 15:03 ET stands as written"):
         assert words in correction, words
     assert start > CHAIN_20.index("`test_the_cost_cap_was_read_from_the_wrong_key`")
+
+
+# ---------------------------------------------------------------------------------------------
+# The entries of the night. NIGHT maps a name to the flattened text of the entry (or of the dated
+# amendment). The checks over every entry (his words, files, tests, rollback commits) are at the end.
+# ---------------------------------------------------------------------------------------------
+QUOTES.update({
+    "20 Nov 14:25:45 all the gaps": (
+        "and all the gaps ou found in last 3 days add all and check later if any fixed",
+        "2026-11-20 14:25:45"),
+    "20 Nov 21:10:40 just do it": (
+        "just do it, dont have to wait do reaseach and find all gaps", "2026-11-20 21:10:40"),
+    "20 Nov 22:06:19 start implementation": ("start implementation", "2026-11-20 22:06:19"),
+    "20 Nov 23:56:30 complete everything": (
+        "complete evetything dont ask for muy permission once agents are free continue with "
+        "remianing work", "2026-11-20 23:56:30"),
+})
+STANDARD = ("20 Nov 14:25:45 all the gaps", "20 Nov 21:10:40 just do it",
+            "20 Nov 22:06:19 start implementation", "20 Nov 23:56:30 complete everything")
+STANDARD_READINGS = (
+    "**The operator's words (Eastern time, copied from the session transcript on 21 Nov 2026).**",
+    "The first two messages are read as the order to find every gap and add it to the plan",
+    "\"start implementation\" is read as the go for the phase B rows of "
+    "`docs/PLAN-2026-11-20-EVENING-BUILD.md` only: the rows that need no word of his",
+    "The bot's reply of 22:07:49 ET said so",
+    "a change of a paper setting still needs his word, one setting at a time (the bot's reply of "
+    "23:56:50 ET said so)",
+    "No gate was skipped: tests first, an adversarial review, a fix round, an independent verifier, "
+    "then the join")
+NIGHT: dict[str, str] = {}
+NIGHT_STANDARD: set[str] = set()   # entries that carry the standard words paragraph
+ROLLBACK_COMMITS: dict[str, tuple[str, ...]] = {}  # entry -> commits its rollback line names
+
+MIRROR_LEAD = "- **Postgres mirror: a dead link drops the connection; a server that answered does not"
+NIGHT["mirror"] = _entry(MIRROR_LEAD, section_end="## 7. Interface")
+NIGHT_STANDARD.add("mirror")
+ROLLBACK_COMMITS["mirror"] = ("bebc357b", "47831d7f", "b4562e30", "9393cd5f", "b9d3dd6e", "ed98e5e5")
+
+
+def test_the_mirror_entry_said_the_link_error_rule_was_broader_than_it_is():
+    """A server that answered is a live link. The entry says which errors drop the connection, and
+    the constants and the status keys it names are the ones in `postgres.py`."""
+    entry = NIGHT["mirror"]
+    for words in ("A server that ANSWERED (a cancelled statement, disk full, a deadlock, a row too big, a "
+                  "refused value) is a live link and does not drop it",
+                  "`_LINK_SQLSTATES`: 08, 57P01 to 57P03, XX", "or a FATAL or PANIC severity",
+                  "one WARNING per drop, and at most one drop a minute, not one per episode",
+                  "a table MISSING in Postgres stays in it (the first build had hidden it: review finding D4)",
+                  "`connected` means a connection is held that no statement has found dead",
+                  "**The FATAL rule has no bound of its own.**",
+                  "the verifier's run of 30 cycles dialled 5 times with the hold-off and 31 times without it",
+                  "**Not locked to paper in code, said plainly.**",
+                  "a statement the settings table makes on the mirror's connection outside `_execute`"):
+        assert words in entry, words
+    for stale in ("one WARNING per episode", "`connected` means the last statement worked"):
+        assert stale not in entry, stale
+    source = _source("src/tbot/storage/postgres.py")
+    assert '_LINK_SQLSTATES = ("08", "57P01", "57P02", "57P03", "XX")' in source
+    assert re.search(r"^    retry_base_s: float = 60\.0$", source, re.M)
+    for key in ("last_write_age_s", "last_statement_ok", "behind_unkeyed", "behind_unkeyed_rows"):
+        assert f'"{key}"' in source, key
+    assert 'NO_UNIQUE_INDEX = "no unique index on"' in source
+
+
+def test_the_features_row_text_was_written_as_if_the_unkeyed_hunk_were_applied():
+    """The entry says hunk D5 is not applied. When `web/api.py` prints `behind_unkeyed_rows`, the
+    sentence is stale and must be rewritten."""
+    api = _source("src/tbot/web/api.py")
+    said_not_applied = "at the writing of this entry it is not applied" in NIGHT["mirror"]
+    assert said_not_applied == ("behind_unkeyed_rows" not in api), \
+        "hunk D5 changed in api.py: rewrite the 'Postgres storage' sentence of the mirror entry"
+
+
+# ---------------------------------------------------------------------------------------------
+# Checks over every entry of the night.
+# ---------------------------------------------------------------------------------------------
+def test_a_night_entry_left_out_his_words_or_the_readings():
+    """Each full entry quotes the go and the standing words, says each is a reading, and carries a
+    Not claimed, a Rollback, a Files and a Tests line (the file's style)."""
+    assert NIGHT_STANDARD
+    for name in sorted(NIGHT_STANDARD):
+        entry = NIGHT[name]
+        for key in STANDARD:
+            words, stamp = QUOTES[key]
+            assert f'"{words}"' in entry, f"{name}: {key} is not quoted exactly"
+            assert stamp.split(" ")[1] + " ET" in entry, f"{name}: {stamp} is missing"
+        for text in STANDARD_READINGS:
+            assert text in entry, f"{name}: {text[:60]}"
+        for text in ("**Not claimed", "Rollback", "Files: `", "Tests"):
+            assert text in entry, f"{name}: no {text!r}"
+
+
+def test_a_night_entry_promised_profit():
+    for name, entry in NIGHT.items():
+        for bad in ("guarantee", "will make money", "profitable strategy", "proves an edge"):
+            assert bad not in entry.lower(), (name, bad)
+
+
+def _named_paths(text: str) -> set[str]:
+    return set(re.findall(r"`((?:src|tests|scripts|docs)/[A-Za-z0-9_./-]+\.[a-z]+)`", text))
+
+
+# New files that a group adds, which the entries name. They are on the tree once the group joins.
+G2_NEW_FILES = {
+    "tests/test_bar_regular_session_follows_the_exchange_calendar.py",
+    "tests/test_a_restart_counted_long_term_fills_against_r16.py",
+    "tests/test_sell_lane_bounded_write_lock.py", "tests/test_manual_close_stale_request.py",
+    "tests/test_an_entry_order_left_no_trace_of_the_quote_it_was_priced_from.py",
+    "tests/test_a_manual_sell_left_no_trace_of_the_rules_verdict.py",
+    "tests/test_the_effective_r6_line_was_not_on_the_boot_line.py",
+    "src/tbot/risk/long_term_take_profit.py",
+}
+
+
+def test_a_night_entry_named_a_file_that_does_not_exist():
+    """Every file an entry of the night names is on the tree. Files under `docs/audit/` are local
+    only (the note at the top of CLAUDE.md). A file a group adds counts once that group is joined."""
+    named: set[str] = set()
+    for entry in NIGHT.values():
+        named |= _named_paths(entry)
+    assert len(named) >= 5, named
+    pending = G2_NEW_FILES if not JOINED["G2"] else set()
+    missing = sorted(p for p in named
+                     if not (ROOT / p).exists() and p not in pending and not p.startswith("docs/audit/"))
+    assert not missing, f"the entries of the night name files that are not on the tree: {missing}"
+
+
+def test_a_night_entry_named_a_test_that_does_not_exist():
+    """Each `test_...` name an entry lists is a function in a test file some entry names."""
+    text = " ".join(NIGHT.values())
+    names = set(re.findall(r"`(test_[a-z0-9_]+)`", text))
+    files = [ROOT / p for p in _named_paths(text) if p.startswith("tests/")]
+    corpus = "\n".join(f.read_text() for f in files if f.exists())
+    missing = sorted(n for n in names if f"def {n}(" not in corpus)
+    if all(JOINED.values()):
+        assert not missing, f"the entries name tests that no named file defines: {missing}"
+    else:
+        # A name in a file of a group that is not joined cannot be found yet.
+        assert len(missing) < len(names), "no test the entries name exists on this tree"
+
+
+def test_a_rollback_line_named_a_commit_that_does_not_exist():
+    for name, commits in ROLLBACK_COMMITS.items():
+        entry = NIGHT[name]
+        for sha in commits:
+            assert sha in entry, f"{name}: the rollback line no longer names {sha}"
+            found = _commit_exists(sha)
+            if found is None:
+                pytest.skip("this is not a git checkout that holds the branch objects")
+            assert found, f"{name}: {sha} is not a commit"
+
+
+def test_every_group_the_night_entries_describe_is_on_this_tree():
+    """RED on any tree where a group is not joined. The entries describe the joined build; a group
+    left out of the join must be said in its entry and this file edited."""
+    assert JOINED == {"G1": True, "G2": True, "G3": True, "G4": True, "G5": True}, JOINED

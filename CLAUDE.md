@@ -3122,6 +3122,89 @@ fails if a cited `src/` file is missing.
   cannot consume the cycle budget.
 - **A cycle never raises.** A failing stage is recorded and the loop continues.
 
+- **Postgres mirror: a dead link drops the connection; a server that answered does not (OPS-1 = RULES-9,
+  20-21 Nov 2026).** Secondary copy only (section 6: local disk is primary). Group G5 DATA.
+
+  **The operator's words (Eastern time, copied from the session transcript on 21 Nov 2026).**
+  20 Nov 2026, 14:25:45 ET: "and all the gaps ou found in last 3 days add all and check later if any
+  fixed". 21:10:40 ET: "just do it, dont have to wait do reaseach and find all gaps". 22:06:19 ET:
+  "start implementation". 23:56:30 ET: "complete evetything dont ask for muy permission once agents are
+  free continue with remianing work". **Readings, said plainly.** (1) The first two messages are read
+  as the order to find every gap and add it to the plan. The gap hunt of that evening
+  (`docs/research/gap-hunt-2026-11-20/`) found the rows below, and he named none of them. (2) "start
+  implementation" is read as the go for the phase B rows of `docs/PLAN-2026-11-20-EVENING-BUILD.md`
+  only: the rows that need no word of his. The bot's reply of 22:07:49 ET said so. (3) His 23:56:30 ET
+  words are read as: go on with the rest of phase B and the second wave without asking; a change of a
+  paper setting still needs his word, one setting at a time (the bot's reply of 23:56:50 ET said so).
+  No gate was skipped: tests first, an adversarial review, a fix round, an independent verifier, then
+  the join.
+
+  **What was wrong.** On 20 Nov the mirror copied nothing from 17:05 until the 21:33 restart while
+  `/api/resilience` said `connected: true` (the last copy was at 17:05:38 ET, the first failure at
+  17:12:51, `mirror stopped on option_contract ... Can't assign requested address`). The same
+  signature is in the log of 29 Oct, 2 Nov, 17 Nov and 18 Nov, each ending at the 06:00 restart. The
+  trigger was probably the host's network; the log cannot prove it. The defect is that the code never
+  dropped the connection: psycopg leaves `.closed` False for several ways a socket dies, and four
+  paths (`_send`, `_apply_schema`, `_mirror_local`, `_drain`) asked only that.
+
+  **What changes (`src/tbot/storage/postgres.py`).** `_execute` wraps every mirror statement. It
+  drops the connection when the statement shows a dead link: `OSError` or `EOFError` (a cut socket, a
+  timeout); an error from the client with no SQLSTATE (psycopg's `OperationalError` or
+  `InterfaceError`, "another command is already in progress", "Can't assign requested address"); an
+  error with a connection-class SQLSTATE (`_LINK_SQLSTATES`: 08, 57P01 to 57P03, XX); or a FATAL or
+  PANIC severity. A server that ANSWERED (a cancelled statement, disk full, a deadlock, a row too big,
+  a refused value) is a live link and does not drop it: the per-row fallback and the queue still step
+  over what the server refuses. A drop stops the batch and the schema script and holds the next dial
+  off `retry_base_s` (60 s): one WARNING per drop, and at most one drop a minute, not one per episode.
+  `status()` adds `last_write_age_s`, `last_statement_ok`, `behind_unkeyed` and `behind_unkeyed_rows`.
+  `behind_rows` now counts only rows that can be copied: a table with no unique index (`gex_levels`:
+  15,076 rows that are never copied, RULES-10) leaves it and is named in `behind_unkeyed`; a table
+  MISSING in Postgres stays in it (the first build had hidden it: review finding D4). `behind` still
+  lists every table. `connected` means a connection is held that no statement has found dead;
+  `last_statement_ok` (None, true or false) says whether a statement has run on it. No new network
+  call; what is mirrored is unchanged. One pinned test changed on purpose,
+  `test_a_table_the_mirror_cannot_key_was_reported_as_zero_rows_behind`: it asserted that unkeyed rows
+  were summed into `behind_rows`; it now asserts they are named and counted apart (the defect of audit
+  93, an unkeyed table reading as caught up, is still guarded).
+
+  **The page.** G1's mirror cell reads these keys (the dashboard entry in section 7): it draws
+  `behind_rows` as the keyed lag when `behind_unkeyed_rows` is served, names the unkeyed tables, says
+  STALLED, and draws `last_write_age_s`. The "Postgres storage" row of the features table
+  (`src/tbot/web/api.py`) prints `behind_rows` only: hunk D5 of G5's hand-off adds the unkeyed rows to
+  it, and at the writing of this entry it is not applied.
+
+  **Not claimed.** That the mirror then never stalls: a dead network still stalls it, and the page now
+  says so. That `connected` is evidence that a statement worked: a fresh dial reads connected before its
+  first statement, so read `last_statement_ok`. That `last_write_age_s` is the age of any row reaching
+  Postgres: it is the age of the last ledger-tail copy, `drain` and `write` do not advance it, and it is
+  None after each restart until the first copy. That `gex_levels` is mirrored: its unique index changes
+  the shared Postgres and needs the operator (plan row NB). That a statement the settings table makes
+  on the mirror's connection outside `_execute` (`config_table._from_postgres`, `purge_excluded`,
+  `config_sync.clear_rows`) drops a dead link by itself: the next mirror statement does. **The FATAL
+  rule has no bound of its own.** It rests on the hold-off: the verifier's run of 30 cycles dialled 5
+  times with the hold-off and 31 times without it. A later edit that removes the hold-off brings the
+  loop back; `test_a_dropped_mirror_connection_was_redialled_every_cycle` guards it.
+
+  **Not locked to paper in code, said plainly.** The mirror has no profile logic and no switch; it runs
+  as written on every profile. It places no order and reads no setting.
+
+  **Rollback.** No settings row. Revert, newest first: `bebc357b 47831d7f b4562e30 9393cd5f b9d3dd6e
+  ed98e5e5` (the verifier tried it in a scratch clone: clean, and `postgres.py` equals the base; `b9d3dd6e`
+  alone conflicts). **Deployment:** restart the bot; nothing to clear. The verdict of the independent
+  verifier (21 Nov, 00:21 ET) was VERIFIED WITH NOTES.
+
+  Files: `src/tbot/storage/postgres.py`. Tests: `tests/test_a_poisoned_mirror_connection_was_reported_connected.py`,
+  `tests/test_a_server_answer_was_taken_for_a_dead_link.py`,
+  `tests/test_a_dropped_mirror_connection_was_redialled_every_cycle.py`,
+  `tests/test_a_statement_that_died_on_the_wire_left_the_link_in_place.py`,
+  `tests/test_a_table_missing_in_postgres_read_as_zero_rows_behind.py` and the changed
+  `tests/test_the_mirror_disagreed_with_the_ledger_it_copies.py`. Tests named after the mistake:
+  `test_a_poisoned_mirror_connection_was_reported_connected`,
+  `test_a_server_answer_was_taken_for_a_dead_link`,
+  `test_a_dropped_mirror_connection_was_redialled_every_cycle`,
+  `test_a_statement_that_died_on_the_wire_left_the_link_in_place`,
+  `test_a_table_missing_in_postgres_read_as_zero_rows_behind`.
+
 ## 7. Interface
 
 - **The dashboard is read-only.** An interface that can act on the bot is a
