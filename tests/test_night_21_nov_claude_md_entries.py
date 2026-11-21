@@ -1464,3 +1464,16 @@ def test_the_chart_gate_text_said_ten_minutes_bind_and_named_one_of_two_rollback
                   "`drive_refire_directional` false"):
         assert words in entry, words
     assert "(10 minutes) when the gate is on and has just passed, 30 otherwise" not in entry
+
+
+def test_the_small_fixes_entry_said_the_risk_diff_was_one_file_at_the_join():
+    """T10: true of G5's commit, false on the join head, where G2 adds two files under `risk/`."""
+    entry = NIGHT["small"]
+    assert "in G5's commit `db886661` the only file of `src/tbot/risk/` is `r17_report.py`; the join also holds " \
+           "G2's additive `cost_gate.py` and `long_term_take_profit.py`, section 4" in entry
+    assert "the diff of `src/tbot/risk/` is that one file" not in entry
+    shown = _in(ROOT, "show", "--stat", "--format=", "db886661")
+    if shown.returncode != 0:
+        pytest.skip("git cannot show db886661 here")
+    assert [ln.split("|")[0].strip() for ln in shown.stdout.splitlines() if "src/tbot/risk/" in ln] == [
+        "src/tbot/risk/r17_report.py"]

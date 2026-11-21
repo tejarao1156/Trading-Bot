@@ -826,8 +826,9 @@ fails if a cited `src/` file is missing.
   ET, after the 16:00 close. The real reason is that the one-report allowance of R17-SAME-DAY ended on
   Thu 22 Oct 2026 (`SAME_DAY_AUTHORISED_THROUGH`). The new `full_blackout_reason(event)` names the
   reason in the order `same_day_cutoff` decides in: not an earnings report; dated after the allowance;
-  lands inside the session. **Text only:** `same_day_cutoff` and every rule are untouched (the diff of
-  `src/tbot/risk/` is that one file). (2) DATA-9 (`src/tbot/data/databento.py`): `_ledger_stamp` writes
+  lands inside the session. **Text only:** `same_day_cutoff` and every rule are untouched (in G5's commit
+  `db886661` the only file of `src/tbot/risk/` is `r17_report.py`; the join also holds G2's additive
+  `cost_gate.py` and `long_term_take_profit.py`, section 4). (2) DATA-9 (`src/tbot/data/databento.py`): `_ledger_stamp` writes
   each ledger window as aware UTC text, recorded "as the vendor read it": a bare day is that day's UTC
   midnight, an unmarked time is recorded as the vendor reads it, text that is not a time is kept as
   typed. What is SENT to the vendor is unchanged, so every request fingerprint and cache file is the
