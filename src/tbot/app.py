@@ -8892,10 +8892,19 @@ def _report_macd_rsi(config: dict, built_in: dict, rows: dict, env, *,
                                 f"by the {config.get('profile', '?')} profile")
         on = config.get("macd_rsi_enabled") is True
         values = "; ".join(f"{k}={config.get(k)!r} [{sources[k]}]" for k in MACD_RSI_BOOT_KEYS)
+        # LEARN-8 (20 Nov 2026): the words follow `macd_rsi_mode`. The line said "on PAPER money" and
+        # "Every order goes through the risk rules" at every boot, including the shipped default, where
+        # the mode is shadow and no order is sent. Only the exact string "act" sends orders (the same
+        # reading `tier_from_mode` gives everywhere else); anything else is read as shadow.
+        mode = config.get("macd_rsi_mode")
+        acts = mode == "act"
         if on:
             exit_state = "ON" if config.get("macd_rsi_indicator_exit_enabled") is True else "OFF"
-            text = (
-                "ON. The bot runs the operator's MACD/RSI rule on PAPER money. "
+            who = ("The bot runs the operator's MACD/RSI rule on PAPER money. " if acts else
+                   "The bot runs the operator's MACD/RSI rule as a SHADOW strategy. "
+                   f"macd_rsi_mode is {mode!r} and only 'act' sends orders, so the bot sends no order. "
+                   "It records each signal and each refusal as a graded what-if. ")
+            rule = (
                 "The rule reads the newest closed five-minute bar. "
                 f"It makes a CALL when RSI(14) is at or under {config.get('macd_rsi_rsi_low')}. "
                 "The MACD histogram must be under zero and must have just turned up. "
@@ -8906,26 +8915,40 @@ def _report_macd_rsi(config: dict, built_in: dict, rows: dict, env, *,
                 f"{config.get('macd_rsi_last_signal_min')} minutes after the open "
                 "(09:35 to 15:00 ET by default). "
                 "The bot uses the contract selection of the opening drive. "
-                f"It skips expiries under {config.get('macd_rsi_min_dte')} days. "
-                "Every order goes through the risk rules. "
-                f"The limit is {config.get('macd_rsi_max_fires_per_day')} entries a day "
-                "and one open position. "
-                "The bot sells a lot at a fresh printed bid "
-                f"${config.get('macd_rsi_take_profit_dollars')} a contract above the price paid. "
-                f"The indicator exit is {exit_state}. "
-                "It sells a lot in profit when RSI crosses "
-                f"{config.get('macd_rsi_rsi_exit')} or the histogram turns. "
-                "This is a decision to run the operator's rule on paper. "
-                "It is NOT a measured edge. "
+                f"It skips expiries under {config.get('macd_rsi_min_dte')} days. ")
+            if acts:
+                orders = (
+                    "Every order goes through the risk rules. "
+                    f"The limit is {config.get('macd_rsi_max_fires_per_day')} entries a day "
+                    "and one open position. "
+                    "The bot sells a lot at a fresh printed bid "
+                    f"${config.get('macd_rsi_take_profit_dollars')} a contract above the price paid. "
+                    f"The indicator exit is {exit_state}. "
+                    "It sells a lot in profit when RSI crosses "
+                    f"{config.get('macd_rsi_rsi_exit')} or the histogram turns. "
+                    "This is a decision to run the operator's rule on paper. ")
+                r17 = (
+                    "Rule R17 guards the TSLA report of 21 Oct 2026, after the close. "
+                    "In full mode it refuses all orders from 19 to 22 Oct. "
+                    "In same-day mode (the paper default) it refuses only from 14:00 ET on 21 Oct "
+                    "until the report. The R17 boot line says which mode runs. "
+                    "The bot records the signals and the refusals in both modes. ")
+            else:
+                orders = (
+                    f"The cap is {config.get('macd_rsi_max_fires_per_day')} entries a day. "
+                    f"The take-profit dial is ${config.get('macd_rsi_take_profit_dollars')} "
+                    f"and the indicator exit is {exit_state}. "
+                    "Both are settings for a real lot, which exists only if macd_rsi_mode is act. "
+                    "This is a decision to run the operator's rule as a shadow strategy. ")
+                r17 = ""
+            text = (
+                "ON. " + who + rule + orders
+                + "It is NOT a measured edge. "
                 "The repository study of a near rule found no edge. "
                 "That study gave +0.58 bp at 30 minutes (t +0.25). "
                 "Its exit on reversal gave -4.77 bp (t -1.68). "
-                "Rule R17 guards the TSLA report of 21 Oct 2026, after the close. "
-                "In full mode it refuses all orders from 19 to 22 Oct. "
-                "In same-day mode (the paper default) it refuses only from 14:00 ET on 21 Oct "
-                "until the report. The R17 boot line says which mode runs. "
-                "The bot records the signals and the refusals in both modes. "
-                "To stop the rule, set macd_rsi_enabled to false and restart")
+                + r17
+                + "To stop the rule, set macd_rsi_enabled to false and restart")
         else:
             text = ("OFF. The bot makes no proposal and no record. "
                     "The exit hooks do not exist. "
@@ -9289,6 +9312,25 @@ def _refusal_code(err: str) -> str:
         # engine's own openings, so a sentence that merely mentions them stays
         # where it was.
         return "EXIT_BLOCKED"
+    if err.startswith(("HELD READ:", "HELD READ FAILED")):
+        # UIS-6 (20 Nov 2026). The exit stage's own finding that a held lot had no fresh quote and the
+        # in-cycle read gave nothing to sell on (act mode), or that the read raised. It sat under
+        # NO_CANDIDATE, "nothing worth buying", on 18 session cycles of 20 Nov while a lot could not be
+        # sold: the same family as the lines above, anchored on the engine's own opening.
+        return "EXIT_BLOCKED"
+    if err.startswith("HELD READ ("):
+        # The shadow-mode variant, "HELD READ (shadow, decides nothing): ...". It blocks no exit
+        # (nothing is sold off it in that mode): a step that produced nothing, so STAGE_ERROR.
+        return "STAGE_ERROR"
+    if err.startswith("no chain snapshot"):
+        # `Engine._why_not_opening` when the cycle had no book at all: a step that failed, not a
+        # market with nothing worth buying.
+        return "STAGE_ERROR"
+    if "the entry filled nothing" in err:
+        # An entry order the venue finished with no fill (`Engine` writes "<occ>: the entry filled
+        # nothing -- ..."). Its own code: it is not "nothing worth buying", it is an order that did not
+        # fill. The plain name is `web.api._SYNTHETIC_REFUSALS["ENTRY_NOT_FILLED"]`.
+        return "ENTRY_NOT_FILLED"
     if err.startswith("HELD ON A STALE BOOK"):
         # Its own code, and deliberately not EXIT_BLOCKED: WO-G's finding is
         # visibility only -- the exit is still evaluated and sent, priced off a
