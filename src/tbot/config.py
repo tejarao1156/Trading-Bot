@@ -1788,7 +1788,9 @@ DEFAULTS: dict[str, Any] = {
     # and is four rows to SET, not clear: `long_term_enabled` false, `long_term_capital_dollars`
     # 0, `long_term_max_cost_per_contract` 10 and `long_term_max_fires_per_day` 1
     # (`LONG_TERM_ROLLBACK`); `standing_rollback_rows` keeps them from a bare
-    # `config_sync --apply`, because the shipped defaults ARE the decision.
+    # `config_sync --apply`, because the shipped defaults ARE the decision. **Only
+    # `long_term_enabled` false is the off switch** (then a restart): R21 reads a capital of 0 as
+    # NO envelope, so that row alone REMOVES the cap, it does not stop an entry (PAPER-6).
     "long_term_enabled": True,
     # The strategy's overall capital envelope, in dollars (the operator's "$2,000 dollars at
     # place"): a DECLARED sizing ceiling for the picker, not a reservation of money -- the
@@ -1885,16 +1887,22 @@ DEFAULTS: dict[str, Any] = {
     "macd_rsi_mode": "shadow",
     "signal_desk_mode": "shadow",
     "long_term_mode": "act",
-    # --- the MACD/RSI pages and the SPY/QQQ watcher (19 Oct 2026) --- docs/macd-rsi-pages.md.
+    # --- the MACD/RSI pages and the watcher (19 Oct 2026) --- docs/macd-rsi-pages.md.
+    # **TSLA only since N13 (20 Nov 2026).** The watcher no longer reads SPY or QQQ: its symbols
+    # are `WATCHED_SYMBOLS` = ("TSLA",), it records no shadow trade for them and sends no bars
+    # request for them in session, and the twelve `macd_rsi_spy_*` / `macd_rsi_qqq_*` dials
+    # below are INERT (no live cycle reads them; they stay because removing them is a reviewed change
+    # plus a by-name clear of any seeded settings row). The paragraph that follows is the record
+    # of what was built on 19 Oct, when it read SPY and QQQ.
     # The operator, 19 Oct 2026: "for each Tesla uh, QQQ and that, just create a page with these
     # things. And what all trades they are doing, just like the Tesla doing"; "just have a basic
     # ... main logic and use it for all the different things ... tweak it for each stock"; "In a
     # market opens, start from the pre-market, do an analysis on MACD, RSI, and what need to be
-    # buying"; "Things should be real-time data." What is built: a RECORD-ONLY watcher that reads
+    # buying"; "Things should be real-time data." What was built: a RECORD-ONLY watcher that read
     # SPY and QQQ one-minute bars through the Webull bars path (its own breaker and files, gated
-    # on the shared request window), asks the core's rule about each closed five-minute bar,
-    # records a SHADOW trade (no order exists) graded on the underlying in basis points, and
-    # records every symbol's pre-market look from 08:00 ET. **NOT A MEASURED EDGE**: the 18 Oct
+    # on the shared request window), asked the core's rule about each closed five-minute bar,
+    # recorded a SHADOW trade (no order exists) graded on the underlying in basis points, and
+    # recorded every symbol's pre-market look from 08:00 ET. **NOT A MEASURED EDGE**: the 18 Oct
     # study found none on TSLA and the 19 Oct note found none on SPY or QQQ; it runs because the
     # operator decided to run it. Paper only and enforced (`MACD_RSI_WATCH_PINNED`); rollback is
     # ONE row to SET: `macd_rsi_watch_enabled` false, then a restart. All keys are NEW.
@@ -1905,6 +1913,7 @@ DEFAULTS: dict[str, Any] = {
     "macd_rsi_watch_target_bp": 15.0,
     "macd_rsi_watch_stop_bp": 15.0,
     "macd_rsi_watch_cooloff_min": 15.0,
+    # INERT since N13 (20 Nov 2026): the watcher is TSLA only and no live cycle reads these twelve.
     # Per-symbol dials for the six numbers a profile may differ in. 0.0 means "the same as TSLA's
     # `macd_rsi_<dial>`" -- the default, because the 19 Oct SPY/QQQ research note found no
     # per-symbol profile with evidence. A value other than 0.0 must lie inside the TSLA dial's own
@@ -3210,15 +3219,22 @@ LONG_TERM_ROLLBACK: dict[str, Any] = {
     "long_term_max_cost_per_contract": 10.0,
     "long_term_max_fires_per_day": 1,
 }
-"""The rows that put the bot back as it was (LONG-TERM): the entry off, its capital at zero, its
+"""The rows that put the bot back as it was (LONG-TERM): the entry off, its capital row at 0, its
 per-contract cap at the floor (moot once disabled) and its daily cap at the floor.
 
+**Only ``long_term_enabled`` false is the off switch** (then a restart); it is the one row that
+stops a new entry. The capital row is NOT a stop: R21
+(:func:`tbot.risk.rules.r21_long_term_capital_envelope`) reads a zero or a missing
+``long_term_capital_dollars`` as no envelope, so that row set to 0 on its own REMOVES the
+$2,000 cap instead of ending the strategy (PAPER-6, gap hunt of 20 Nov 2026). The per-contract
+cap at 10 refuses almost every contract by cost and the daily cap at 1 allows one entry a day;
+neither is the off switch either, and the four rows go together.
+
 Rows to **keep**, not to clear, for the reason :data:`MACD_RSI_ROLLBACK`'s are: the built-in
-defaults (ON, $2,000, $1,000, 2) ARE the paper decision, so deleting a row re-seeds it and
+defaults (ON, $2,000, $1,000, 10) ARE the paper decision, so deleting a row re-seeds it and
 silently undoes the rollback. All four keys are NEW, so no old default can have seeded a stale
 copy and a row at this value is always the operator going back. :func:`standing_rollback_rows`
-names them so :mod:`tbot.storage.config_sync` leaves them. The one row that stops a new entry is
-``long_term_enabled`` false, then a restart.
+names them so :mod:`tbot.storage.config_sync` leaves them.
 """
 
 LONG_TERM_SAME_DAY_PINNED: dict[str, Any] = {"long_term_same_day_only": True}
