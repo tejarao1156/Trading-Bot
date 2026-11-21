@@ -159,3 +159,17 @@ def test_a_changed_headline_cost_the_cycle_its_news_write(conn):
     summary = news_store.record_cycle(conn, changed, [], now=LATER)
     assert summary.ok and summary.failed_rows == 0
     assert conn.execute("SELECT COUNT(*) FROM news_item WHERE title_changed_at IS NOT NULL").fetchone()[0] == 50
+
+
+def test_title_changed_at_was_read_as_a_headline_change(conn):
+    """Wave-2 review R9: the column is named for the title but also moves on a stamp-only change (the 1,090 cnbc rows are
+    re-stamps). It is "the item was re-sent changed", not "the headline changed": a real headline change is
+    ``first_title IS NOT NULL AND first_title != title``. Both readings are pinned here so the difference cannot be lost."""
+    _write(conn, _item("same headline", T0), now=T0)
+    _write(conn, _item("same headline", LATER), now=T0 + dt.timedelta(minutes=2))
+    row = _row(conn)
+    assert row["title_changed_at"] is not None and row["first_title"] == row["title"], "a re-stamp, not a retitle"
+    _write(conn, _item("another headline", LATER), now=T0 + dt.timedelta(minutes=9))
+    row = _row(conn)
+    assert row["first_title"] != row["title"], "the way to ask whether the headline itself changed"
+    assert row["title_changed_at"] == (T0 + dt.timedelta(minutes=2)).isoformat(), "the first change, a re-stamp"

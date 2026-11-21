@@ -120,7 +120,10 @@ ON CONFLICT(news_id) DO UPDATE SET
 # re-stamped item (cnbc: 1,090 of 2,520 rows since 1 Oct) without the first
 # headline being lost. `title_changed_at` is the first time a re-read changed
 # the title or moved a stamp the item already had (`excluded.recorded_at` is
-# this sighting's time); it is kept once set. A stamp that ARRIVES for an item
+# this sighting's time); it is kept once set. **Read it as "the item was re-sent
+# changed", not "the headline changed"**: a stamp-only move sets it too (the
+# 1,090 cnbc rows are re-stamps). A headline change is `first_title IS NOT NULL
+# AND first_title != title`. A stamp that ARRIVES for an item
 # first seen without one is not a change of an instant, and a re-read with no
 # stamp changes nothing. A row written before v23 has NULL `first_*`: it never
 # knew them and is not handed the current title as if it were its first (unknown
