@@ -213,3 +213,59 @@ def test_the_poll_load_code_added_a_control():
     for forbidden in ("<button", "<form", "<input", "method:", "body:", "headers:", "addEventListener", ".onclick="):
         assert forbidden not in block, forbidden
     assert len(re.findall(r"addEventListener\(", page)) == 1, "the page lock allows exactly one listener"
+
+
+# ============================================================ W5: one poll timer, however often the tab is hidden and shown
+POLLING = "__timers.filter(t=>t.kind==='timeout'&&t.f===tick).length"
+
+
+def test_every_hide_and_show_left_another_poll_timer_running(tmp_path):
+    """W5 (REVIEW.md): a hidden poll arms a 60 s timer; the watchdog restarts the poll with a direct `tick()` when the tab
+    is shown, and that tick arms a 5 s timer beside the 60 s one that was never cleared. Each hide and show left one more
+    chain polling the bot's own process. The page now keeps ONE handle and clears it before every arm and every direct
+    restart, so the count of pending poll timers is one after any number of cycles."""
+    out = run_page(f"""
+__responses={{'/api/status':{js(STATUS)}}};
+await __settle(); await __settle();                                  // the page's own load-time refresh ends
+const counts=[];
+for(let i=0;i<5;i++){{
+  document.hidden=true;  await tick();                               // a hidden poll arms the 60 s timer
+  document.hidden=false; watchRefresh(Date.now());                   // the watchdog restarts the poll
+  await __settle(); await __settle(); await __settle();
+  counts.push({POLLING});
+}}
+__out={{counts}};""", tmp_path=tmp_path, boot={"/api/status": STATUS})
+    assert out["counts"] == [1, 1, 1, 1, 1], f"pending poll timers after each hide/show cycle: {out['counts']}"
+
+
+def test_a_stale_timer_started_a_second_poll_chain(tmp_path):
+    """The timer the watchdog's direct restart replaced cannot fire later. Each pending poll timer is fired in turn, with the
+    refresh it starts allowed to finish: one timer is pending, one poll is made, one timer is left. (With a second chain
+    alive, the stale 60 s timer starts a poll of its own and re-arms.)"""
+    out = run_page(f"""
+__responses={{'/api/status':{js(STATUS)}}};
+await __settle(); await __settle();
+for(let i=0;i<3;i++){{
+  document.hidden=true;  await tick();
+  document.hidden=false; watchRefresh(Date.now());
+  await __settle(); await __settle(); await __settle();
+}}
+const key=__legacyOf["/api/data/status"]||"/api/data/status";
+const before=__fetches[key]||0;
+const due=__timers.filter(t=>t.kind==="timeout"&&t.f===tick);
+let fired=0;
+for(const t of due){{
+  if(!__timers.includes(t)) continue;
+  __timers.splice(__timers.indexOf(t),1); t.f(); fired++;
+  await __settle(); await __settle(); await __settle();
+}}
+__out={{due:due.length, fired, polls:(__fetches[key]||0)-before, pending:{POLLING}}};""", tmp_path=tmp_path, boot={"/api/status": STATUS})
+    assert out["due"] == 1 and out["fired"] == 1 and out["polls"] == 1 and out["pending"] == 1, out
+
+
+def test_the_page_never_started_a_poll_it_could_not_cancel():
+    """Every `setTimeout(tick` is preceded by a `clearTimeout(pollTimer)` and its result kept in `pollTimer`."""
+    page = PAGE.read_text(encoding="utf-8")
+    assert re.findall(r"setTimeout\(tick", page) == ["setTimeout(tick"], "the page arms the poll in more than one place"
+    assert "pollTimer=setTimeout(tick" in page and page.count("clearTimeout(pollTimer)") >= 2, \
+        "the poll timer handle is not kept and cleared"

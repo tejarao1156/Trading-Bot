@@ -9947,15 +9947,20 @@ let refreshing=false, lastOk=0, refreshStarted=0, refreshEnded=0, lastFail=null;
 const REFRESH_STALE_S=20, REFRESH_EVERY_MS=5000;
 const PAGE_NOT_CURRENT_S=300;     // R9's limit on a chain book (max_chain_staleness_s, clamped to 300 s)
 const REFRESH_BUDGET_S=3*READ_TIMEOUT_MS/1000+15;
+// ONE poll timer (P-16 W5): the watchdog restarts a poll that chose the hidden 60 s delay with a direct `tick()`, and that
+// tick arms its own timer; without a handle the 60 s one stayed pending beside it and each hide and show added a chain.
+let pollTimer=0;
 async function tick(){
   if(refreshing) return;
+  clearTimeout(pollTimer); pollTimer=0;                                    // a direct restart cancels the pending one
   refreshing=true; refreshStarted=Date.now(); lastFail=null;
   try{ await refresh(); }
   catch(e){ lastFail="a panel failed to draw"; /* the loop must not stop */ }
   finally{
     refreshing=false; refreshEnded=Date.now();
     lastDelayHidden=nextRefreshDelay()===HIDDEN_REFRESH_EVERY_MS;
-    setTimeout(tick,nextRefreshDelay());
+    clearTimeout(pollTimer);
+    pollTimer=setTimeout(tick,nextRefreshDelay());
   }
 }
 // P-16 F2 (21 Nov 2026): a hidden tab polls every minute, not every 5 s. The watchdog below (every second) restarts the

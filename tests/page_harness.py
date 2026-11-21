@@ -83,8 +83,12 @@ globalThis.fetch=(p)=>{
 // the page scheduled, so the page's OWN bootstrap is what a test exercises.
 const __realSetTimeout=globalThis.setTimeout;
 const __timers=[];
-globalThis.setInterval=(f,ms)=>{ __timers.push({kind:"interval", f, ms}); return __timers.length; };
-globalThis.setTimeout=(f,ms)=>{ __timers.push({kind:"timeout", f, ms}); return __timers.length; };
+let __timerSeq=0;
+globalThis.setInterval=(f,ms)=>{ const id=++__timerSeq; __timers.push({kind:"interval", f, ms, id}); return id; };
+globalThis.setTimeout=(f,ms)=>{ const id=++__timerSeq; __timers.push({kind:"timeout", f, ms, id}); return id; };
+// A cleared timer is no longer pending: a test counts what is still scheduled (P-16 W5).
+globalThis.clearTimeout=(id)=>{ const i=__timers.findIndex(t=>t.kind==="timeout"&&t.id===id); if(i>=0) __timers.splice(i,1); };
+globalThis.clearInterval=(id)=>{ const i=__timers.findIndex(t=>t.kind==="interval"&&t.id===id); if(i>=0) __timers.splice(i,1); };
 function __fire(kind){
   const due=__timers.filter(t=>t.kind===kind);
   if(kind==="timeout") for(const t of due) __timers.splice(__timers.indexOf(t),1);
