@@ -29,6 +29,16 @@ ENGINE_PATH = SRC / "engine.py"
 # (`Engine._record_position_price_snapshot`, called from `Engine._run_exits`).
 ALLOWED_IMPORTERS = {MODULE_PATH, ENGINE_PATH}
 
+# ONE offline research reader is allowed (RD20-3, 21 Nov 2026): the end-of-day review reads a lot's own
+# recorded bids, read-only and after the close, to report each lot's excursion. This is the "future
+# research question" the table exists for. It never feeds a decision: its own guard proves that no live
+# order module imports it (directly or transitively) and that it imports no order submit or settings write.
+# A reader is allowed ONLY with such a guard, pinned by
+# `test_every_allowed_research_reader_is_cut_off_from_the_desk` below.
+RESEARCH_READERS = {
+    SRC / "research" / "eod_review.py": ROOT / "tests" / "test_eod_review_cannot_reach_the_live_desk.py",
+}
+
 _READ = re.compile(
     rf"\bSELECT\b[^;]*?\bFROM\s+[\"'`]?{TABLE}\b", re.IGNORECASE | re.DOTALL)
 
@@ -87,7 +97,7 @@ def test_should_exit_takes_no_argument_shaped_like_this_table():
 def test_no_sql_select_against_the_table_exists_outside_its_own_module():
     hits = []
     for path in _py_files():
-        if path == MODULE_PATH:
+        if path == MODULE_PATH or path in RESEARCH_READERS:
             continue
         if _READ.search(path.read_text()):
             hits.append(str(path.relative_to(SRC)))
@@ -112,3 +122,18 @@ def test_the_dashboard_never_mentions_the_table():
     web = [*(SRC / "web").rglob("*.py"), *(SRC / "paper_trading" / "web").rglob("*.py")]
     hits = [str(p.relative_to(SRC)) for p in sorted(web) if TABLE in p.read_text()]
     assert not hits, f"the dashboard/web layer mentions {TABLE}: {hits}"
+
+
+def test_every_allowed_research_reader_is_cut_off_from_the_desk():
+    """An allowed reader must keep the guard that proves it cannot reach an order, a risk decision or a
+    settings write; removing that guard (or the reader's import checks) fails here, so the allowance
+    cannot outlive its reason."""
+    for reader, guard in RESEARCH_READERS.items():
+        assert reader.exists(), f"allowed reader is gone: {reader}"
+        assert guard.exists(), f"{reader.name} is allowed to read {TABLE} only with its isolation guard {guard.name}"
+        text = guard.read_text()
+        for needle in ("def test_no_live_order_module_imports_the_eod_review_directly",
+                       "def test_no_live_order_module_transitively_imports_the_eod_review",
+                       "def test_the_review_imports_no_order_submit_and_no_settings_write"):
+            assert needle in text, f"{guard.name} lost {needle}"
+        assert TABLE not in "".join(p.read_text() for p in (SRC / "risk").rglob("*.py")), "the risk layer reads it"

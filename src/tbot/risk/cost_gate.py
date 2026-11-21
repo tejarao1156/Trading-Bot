@@ -57,6 +57,7 @@ from tbot.risk.exits import (
     entry_decay_horizon_hours,
     quick_profit_target,
 )
+from tbot.risk.long_term_take_profit import take_profit_fraction
 
 __all__ = [
     "BOOT_ERROR_CEILING_DOLLARS",
@@ -71,6 +72,7 @@ __all__ = [
     "cost_gate",
     "cost_gate_reading",
     "friction_ceiling",
+    "long_term_spread_line",
     "passes_cost_gate",
     "single_leg_target",
 ]
@@ -858,6 +860,49 @@ def _friday_reading(config: Mapping[str, Any], sources: Mapping[str, str] | None
     }
 
 
+def long_term_spread_line(config: Mapping[str, Any]) -> dict[str, Any]:
+    """The effective R6 line for a ``long_term`` entry, as a share of the premium (L-C7; READING ONLY).
+
+    R6 judges a ``long_term`` entry against its OWN target (``cost_gate(long_term=True)``): the take-profit
+    fraction the entry is priced with, at ``target_friction_multiple``. A round trip clears when
+    ``friction * multiple <= target``, that is, when ``friction / premium <= take_profit_fraction /
+    multiple``: 3.75 percent of the premium at the shipped 15 percent and 4. The boot log and the Switches
+    page said only the fixed dollar line ($3.00, the quick-profit tier over the multiple), which does not
+    bind a ``long_term`` contract: the 20 Nov review found the percentage line was the one that refused
+    $1,000 contracts.
+
+    **The fraction is the profile's, never the raw setting (M4 of the G2 review).** The entry's target is
+    ``profile_from_config(config).take_profit_fraction * ask * 100`` (``app._long_term_intents``), and that
+    reader takes the value from :func:`tbot.risk.long_term_take_profit.take_profit_fraction`, the leaf function this
+    display calls too (one source; ``cost_gate`` must not import ``tbot.paper_trading``: it is inside the import
+    closure the shadow guards walk). It falls back to the shipped 15 percent for a value outside 0.05 to 0.30, for zero, negatives, None,
+    strings and NaN, and logs the garbage value once. A raw 0.9 used to print a 22.50 percent line for a
+    line R6 holds at 3.75. When the setting is not the value in use the sentence says so.
+
+    This function decides nothing and is called by no rule: it is the same arithmetic as
+    :func:`cost_gate`, written out for display, and ``tests/test_the_effective_r6_line_was_not_on_the_boot_line.py``
+    holds it to that function at the line, on both sides. ``fraction`` is ``None`` (and the sentence says
+    why) only when the multiple is not a positive number: unknown is not zero.
+    """
+    mult = _multiple(config)
+    tp = take_profit_fraction(config)
+    raw = config.get("long_term_take_profit_fraction", DEFAULTS["long_term_take_profit_fraction"])
+    in_use = (isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw)
+              and float(raw) == tp)
+    if not math.isfinite(mult) or mult <= 0:
+        return {"fraction": None, "take_profit_fraction": tp, "multiple": mult,
+                "text": ("long_term R6 spread line: unknown (the friction multiple is not a positive "
+                         "number)")}
+    line = tp / mult
+    note = ("" if in_use else
+            f"; the setting {raw!r} is not used (outside 0.05 to 0.30 or not a number), the strategy "
+            f"takes the shipped {tp * 100:g}%")
+    return {"fraction": line, "take_profit_fraction": tp, "multiple": mult,
+            "text": (f"long_term R6 spread line: a round trip may cost at most {line * 100:.2f}% of "
+                     f"the premium ({tp * 100:g}% take-profit / multiple {mult:g}); on a $1,000 "
+                     f"contract that is ${line * 1000:.2f} of friction{note}")}
+
+
 def cost_gate_reading(config: Mapping[str, Any],
                       sources: Mapping[str, str] | None = None, *,
                       remedy: Callable[..., str] | None = None) -> dict[str, Any]:
@@ -929,6 +974,7 @@ def cost_gate_reading(config: Mapping[str, Any],
         "problem": problem,
         "error_below_dollars": BOOT_ERROR_CEILING_DOLLARS,
         "what": dict(_WHAT),
+        "long_term_spread_line": long_term_spread_line(config),
         "caps": _caps_reading(config, sources, remedy),
         "friday": _friday_reading(config, sources, remedy),
         "entry_decay": _entry_decay_reading(config, sources),
