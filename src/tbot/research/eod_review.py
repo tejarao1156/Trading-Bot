@@ -2569,8 +2569,9 @@ def desk_also_lines(also: Sequence[tuple[str, str | None]] | None, *, rows_writt
                                                         key=lambda kv: (-kv[1], kv[0])))
     return [f"{head} (attribution only, from `shadow_prediction_also`; never a second graded row and not a count of "
             f"trades): {len(also)} attempts, {rows_written} rows written. {split}.",
-            f"  - By desk signal: {by_signal}. The displaced view points at the same contract, entry quote and exit "
-            "time as the row that holds it, so the desk's per-signal record is understated in size, not biased in sign."]
+            f"  - By desk signal: {by_signal}. Not measured whether the displaced views differ from the kept ones. A displaced "
+            "view is a cycle in which another row held the contract (the opening drive's, where the count above says so), so "
+            "the desk's graded record may leave that regime out."]
 
 
 DESK_SIGNAL_ORDER = ("conviction", "momentum", "mean_reversion", "macd_cross", "negative_gamma")

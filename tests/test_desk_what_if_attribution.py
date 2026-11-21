@@ -1,7 +1,8 @@
 """F-19a (rule review of 20 Nov 2026; research 21 Nov): 37% of the signal desk's what-if attempts lost their row to a
 drive row. ``shadow_prediction`` is unique on ``(cycle_at, occ_symbol)``; the desk writes last, so on a cycle where
 the opening drive's confidence-refusal row already holds a contract the desk's view of the same contract was declined
-and nothing said it had pointed there. The desk's per-signal record is understated, never biased.
+and nothing said it had pointed there. Whether the displaced views differ from the kept ones is NOT measured: a displaced view is a cycle in which another row,
+mostly the opening drive's, held the contract, so the desk's graded record may leave that regime out.
 
 The fix is attribution only: a side table ``shadow_prediction_also`` holds the displaced desk signal, its contract
 score and the signal that holds the row. It is written in the collision branch, read by the review's "also on a drive
@@ -141,7 +142,8 @@ def test_a_row_the_ceiling_declined_was_called_displaced(hot_view, cfg, tmp_path
     stats = shadow_loop.DeskShadowStats()
     shadow_loop.record_desk_shadow(conn, batch, config=_paper(shadow_signal_desk_max_rows_per_day=1), stats=stats)
     # the ceiling is 1: the first row (the contract the drive holds) was tried and collided; the second was written
-    assert _also(conn) != [] or stats.rows_over_ceiling >= 0
+    assert len(_also(conn)) == 1 and stats.rows_collided == 1 and stats.rows_written == 1, (
+        "the colliding row below the ceiling was not attributed, or the free row was not written")
     later = _batch(_views(hot_view, cfg), at=AT + dt.timedelta(minutes=1))
     _drive_on(conn, later.rows[0].quote.occ_symbol, at=AT + dt.timedelta(minutes=1))
     before = len(_also(conn))
@@ -217,6 +219,20 @@ def test_the_review_had_no_also_on_a_drive_row_line(tmp_path):
     assert "5 attempts" in text and "3 rows written" in text, text
     assert "attribution only" in text and "never a second graded row" in text, text
     assert f"{desk[0]} 2" in text and f"{desk[2]} 2" in text, text
+
+
+def test_the_review_called_an_unmeasured_record_not_biased(tmp_path):
+    """R1 of the wave-2 review: the line said the desk record is "understated in size, not biased in sign" and nobody measured
+    that. A displaced view is a cycle in which another row, mostly the drive's, held the contract, so the graded record may
+    leave that regime out. The line says what is known and that the rest is not measured."""
+    desk = shadow_db.DESK_BELOW_BAR_SIGNALS
+
+    def fill(conn):
+        _put_also(conn, 0, signal=desk[0], held_by=CONFIDENCE_REFUSAL_SIGNAL)
+    text = "\n".join(_line(tmp_path, fill))
+    assert "biased" not in text and "understated" not in text, text
+    assert "Not measured whether the displaced views differ from the kept ones" in text, text
+    assert "may leave that regime out" in text and "opening drive" in text, text
 
 
 def test_a_day_with_no_displaced_attempt_said_so(tmp_path):
