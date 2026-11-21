@@ -5204,16 +5204,49 @@ function potentialLineHtml(p){
   // failure is caught one level up, before this box is even built
   // (`strategyBoxesHtml`'s own `sbx==null`/`sbx.available===false` checks).
   if(p==null) return '<span class="muted">no candidate this cycle</span>';
+  // UI-N2 (20 Nov 2026): an object used to be drawn as `JSON.stringify(p).slice(0,160)`, so the
+  // MACD/RSI box printed {"bar_ts":"2026-11-20T15:55:00-05:00",...} to the reader. No branch here
+  // draws JSON any more: a shape the page has no wording for says so and names its keys.
   if(Array.isArray(p)){
     if(!p.length) return '<span class="muted">no candidate this cycle</span>';
     return p.slice(0,3).map(e=>`<div class="muted" style="font-size:10.5px">`
-      +esc(e.symbol||e.label||e.tag||e.occ_symbol||JSON.stringify(e).slice(0,60))+`</div>`).join("");
+      +esc(potentialEntryText(e))+`</div>`).join("");
   }
   if(typeof p==="object"){
-    const txt=JSON.stringify(p);
-    return `<div class="muted" style="font-size:10.5px">${esc(txt.length>160?txt.slice(0,160)+"…":txt)}</div>`;
+    return `<div class="muted" style="font-size:10.5px">${esc(potentialEntryText(p))}</div>`;
   }
   return `<div class="muted" style="font-size:10.5px">${esc(String(p))}</div>`;
+}
+// What `Decision.status` of the MACD/RSI rule means, in the words of the rule's own docstring
+// (shadow_learning/compute/macd_rsi.py DECISION_STATUSES). `reason` is the rule's own sentence and
+// is printed as served.
+const MACD_STATUS_WORDS={"signal":"signal","flat-ignored":"a flat reading, ignored",
+  "no-signal":"no signal","warming":"no signal: not enough bars yet","stale":"no signal: the bars are stale",
+  "gap":"no signal: too many bars missing","no-bars":"no signal: no bars served",
+  "out-of-window":"no signal: outside the entry window"};
+// One potential entry as a sentence. Three shapes reach this box: the MACD/RSI rule's last
+// reading (`status`, `reason`, `side`, `closes_at`), a ranked signal row (`symbol`, `direction`,
+// `confidence`), and a desk or other entry that names itself (`symbol`/`label`/`tag`).
+function potentialEntryText(e){
+  // Plain text, not markup: the caller passes it through esc(). Built by concatenation, not by a
+  // template, because the page's escape scan (test_no_server_authored_string_reaches_innerhtml_
+  // unescaped) reads every `${}` of a served field as markup headed for innerHTML.
+  if(e==null||typeof e!=="object") return String(e==null?"no entry":e);
+  if(typeof e.status==="string"){
+    const word=MACD_STATUS_WORDS[e.status]||("status "+e.status);
+    return word+(e.side?" ("+e.side+")":"")+(e.reason?" \u2014 "+e.reason:"")
+      +(e.closes_at?" \u00b7 bar closed "+etTime(e.closes_at):"");
+  }
+  const name=e.symbol||e.occ_symbol;
+  if(name&&(e.direction!=null||e.confidence!=null)){
+    const pct=e.confidence==null?"":" \u00b7 "+(Number(e.confidence)*100).toFixed(0)+"%";
+    const blk=Array.isArray(e.blockers)&&e.blockers.length?" \u00b7 blocked: "+e.blockers.join("; "):"";
+    return (occLabel(name)+" "+(e.direction||"")+pct+(e.action?" \u00b7 "+e.action:"")+blk)
+      .replace(/\s+/g," ").trim();
+  }
+  const label=e.label||e.tag||name;
+  if(label) return String(label);
+  return "an entry the page has no wording for (fields: "+(Object.keys(e).slice(0,6).join(", ")||"none")+")";
 }
 // Win/loss trend, day/week/2-week/4-week, each against the immediately
 // prior window of the same length (TRADE-TREND-SUMMARY, 7 Nov 2026) -- a

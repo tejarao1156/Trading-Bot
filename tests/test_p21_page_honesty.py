@@ -71,3 +71,26 @@ def test_a_mark_past_the_target_said_minus_dollars_to_go(tmp_path):
     assert "past the target by $0.21" in out
     below = _draw_positions(tmp_path, [_held_row(mark=5.50)])
     assert "$0.25 to go" in below, "a mark below the target lost its distance"
+
+
+# ------------------------------------------------------------------ UI-N2
+MACD_LAST = {"bar_ts": "2026-11-20T15:55:00-05:00", "closes_at": "2026-11-20T16:00:00-05:00",
+             "status": "out-of-window", "side": None,
+             "reason": "the session is over: the last bar closed at 16:00"}
+
+
+def test_the_potential_line_printed_raw_json(tmp_path):
+    out = _run(tmp_path, f"""
+__out={{obj: potentialLineHtml({js(MACD_LAST)}),
+       row: potentialLineHtml({js({"symbol": "TSLA261218P00300000", "direction": "bearish",
+                                   "confidence": 0.21, "carried_by": "opening_drive",
+                                   "action": "hold", "blockers": ["below the bar"]})}),
+       arr: potentialLineHtml([{{"unknown_key": 1}}]),
+       other: potentialLineHtml({{"a": 1, "b": [2]}})}};
+""")
+    for name, html in out.items():
+        assert "{" not in html and "&quot;" not in html, \
+            f"{name}: raw JSON in the Potential line: {html}"
+    assert "bar_ts" not in out["obj"] and "closes_at" not in out["obj"]
+    assert "outside the entry window" in out["obj"] and "the session is over" in out["obj"], out["obj"]
+    assert "$300 put 12/18" in out["row"] and "21%" in out["row"], out["row"]
