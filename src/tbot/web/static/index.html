@@ -808,6 +808,7 @@
   </div>
   </div>
   <div class="pane" id="pane-shadow" data-pane="shadow" role="region" aria-label="Shadow / Learning">
+  <div class="cap warn" id="tab-age-shadow" hidden></div>
   <!-- UI-8 step 1: the top-of-tab summary for the shadow/learning tier -- trade
        count per strategy and the trend toward or away from the 80% promotion
        bar (CLAUDE.md section 5's sample floor, and the plan's section 6 rule,
@@ -1036,6 +1037,7 @@
        and applies nothing; CLAUDE.md section 5 (TRADE-LEARNING-LOOP) keeps every nudge at
        propose-never-apply, and this panel's own verdict changes no setting either. -->
   <div class="pane" id="pane-llm-council" data-pane="llm-council" role="region" aria-label="LLM Council">
+  <div class="cap warn" id="tab-age-llm-council" hidden></div>
   <section class="s12">
     <h2>LLM Council <span class="tag">parameter-tuning review, advisory only</span></h2>
     <div id="lc-run-now" style="margin-bottom:8px"></div>
@@ -7386,6 +7388,26 @@ function applyTab(){
 // when they are opened (onHashChange), so the cost of a refresh does not grow
 // with the number of tabs.
 function want(tab){ return currentTab==null||tab==="paper"||tab===currentTab; }
+// P-16 F3: the last answer of every route drawn on one tab only, with when it was read and for which tab. `tabAgesMs` is the
+// age of the OLDEST of a tab's reads at `nowMs`; `tabAgeBanners` says it on the shown tab when it is older than two polls.
+const TAB_SLOW_EVERY_MS=60000;
+const TAB_READS=new Map();
+function tabAgesMs(nowMs){
+  const out={};
+  for(const {tab,at} of TAB_READS.values()) out[tab]=Math.max(out[tab]||0,nowMs-at);
+  return out;
+}
+function tabAgeBanners(D){
+  for(const tab of ["shadow","llm-council"]){
+    const el=$("tab-age-"+tab); if(!el) continue;
+    const age=D&&D.tabAgeMs?D.tabAgeMs[tab]:null;
+    if(currentTab===tab&&age!=null&&age>2*REFRESH_EVERY_MS){
+      el.hidden=false;
+      el.textContent=`The figures on this tab were read ${durText(age/1000)} ago. A tab that is not shown is read once a `
+        +"minute; this one is read again within a few seconds.";
+    }else{ el.hidden=true; el.textContent=""; }
+  }
+}
 function onHashChange(){
   applyTab();
   if(lastD) paint(lastD);
@@ -9260,6 +9282,17 @@ function renderDataTab(mk){
 }
 
 async function refresh(){
+  // P-16 F3 (21 Nov 2026): the routes drawn on ONE tab only are read every poll while that tab is shown, and once a
+  // minute (TAB_SLOW_EVERY_MS) while it is not; the last answer is kept in TAB_READS and is the one drawn when the tab is
+  // opened (opening a tab sends nothing: the page lock). The shown tab says how old its figures are until the next poll
+  // reads them again (`D.tabAgeMs`, `tabAgeBanners`). A read that failed is kept as the failure it was. With no tab
+  // (no window) everything is read every poll, as before. The tab is read once, at the start.
+  const tabAtStart=currentTab, startedMs=Date.now();
+  const getOn=(tab,key,read)=>{
+    const kept=TAB_READS.get(key);
+    if(tabAtStart!=null&&tabAtStart!==tab&&kept&&startedMs-kept.at<TAB_SLOW_EVERY_MS) return Promise.resolve(kept.value);
+    return read().then(v=>{ TAB_READS.set(key,{tab,at:Date.now(),value:v}); return v; });
+  };
   // Three batches, and every input of the pair region (status, account,
   // positions, market, potential, freshness) is read in the FIRST, so the two
   // columns and the caption come from one read. They can still straddle a
@@ -9277,7 +9310,7 @@ async function refresh(){
     get("/api/data/regime"),get("/api/data/potential?limit=400"),get("/api/data/freshness")]);
   const [bl,rs,wl,ft,lb,pl,tr,qt,wb]=await Promise.all([get("/api/data/blockers"),
     get("/api/data/resilience"),get("/api/data/watchlist"),get("/api/data/features"),
-    get("/api/shadow_learning/lab"),get("/api/data/pnl"),get("/api/data/trades?limit=200"),
+    getOn("shadow","lab",()=>get("/api/shadow_learning/lab")),get("/api/data/pnl"),get("/api/data/trades?limit=200"),
     get("/api/data/quote"),get("/api/data/webull")]);
   // The daily research run (scripts/research_daily.py's report): one more read, started
   // with the third batch and awaited after it, drawn from D.rd by its own panel.
@@ -9288,13 +9321,13 @@ async function refresh(){
   // Every endpoint the API serves is fetched by exactly one panel.
   // tests/test_dashboard_render.py enumerates the routes so a new one cannot
   // quietly join the ones that were served and read by nothing.
-  const [sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm,spnl]=await Promise.all([get("/api/shadow_learning/signals"),
+  const [sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm,spnl]=await Promise.all([getOn("shadow","signals",()=>get("/api/shadow_learning/signals")),
     get("/api/data/precedent"),get("/api/data/refusals"),get("/api/data/router"),
     get("/api/shadow_learning/opening_drive"),get("/api/data/drawdown"),
     get("/api/data/protection"),get("/api/data/forecast"),get("/api/data/news_to_trade"),
-    get("/api/shadow_learning/shadow"),get("/api/data/money_confidence"),get("/api/data/intraday"),
-    get("/api/shadow_learning/exit_arms"),get("/api/data/cost_alternatives"),get("/api/data/switches"),
-    get("/api/data/event_study"),get("/api/data/premarket"),get("/api/shadow_learning/shadow_pnl")]);
+    getOn("shadow","shadow",()=>get("/api/shadow_learning/shadow")),get("/api/data/money_confidence"),get("/api/data/intraday"),
+    getOn("shadow","exit_arms",()=>get("/api/shadow_learning/exit_arms")),get("/api/data/cost_alternatives"),get("/api/data/switches"),
+    get("/api/data/event_study"),getOn("shadow","premarket",()=>get("/api/data/premarket")),getOn("shadow","shadow_pnl",()=>get("/api/shadow_learning/shadow_pnl"))]);
   const rd=await rdRead;
   const mr=await mrRead;
   // Everything this refresh read, held together with the instant it finished:
@@ -9308,11 +9341,11 @@ async function refresh(){
   // more read, drawn by the Shadow/Learning panel AND by the global strip's failure banner.
   D.rl=await get("/api/shadow_learning/rule_loop");
   // The MACD/RSI pages tab: ONE read that answers for all three symbols, drawn only on that tab.
-  D.mw=await get("/api/shadow_learning/watch_macd_rsi?symbol=all");
+  D.mw=await getOn("shadow","watch_macd_rsi",()=>get("/api/shadow_learning/watch_macd_rsi?symbol=all"));
   // Long-term strategy (LONG-TERM, 27 Oct 2026): one more read, drawn on Home beside MACD/RSI.
   D.lt=await get("/api/paper_trading/long_term");
   // The Features tab's strategy/feature catalogue: one more read, drawn only on that tab.
-  D.ss=await get("/api/data/strategy_status");
+  D.ss=await getOn("shadow","strategy_status",()=>get("/api/data/strategy_status"));
   // Per-strategy boxes (6 Nov 2026): potential/open/closed/all, one box per
   // strategy, drawn on both Paper Trading (long_term) and Shadow/Learning
   // (every other strategy plus the lab books) from this one read.
@@ -9326,23 +9359,24 @@ async function refresh(){
   D.pp=await get("/api/data/parameter_proposals");
   // Shadow auto-promotion audit trail (SHADOW-AUTO-PROMOTE, 9 Nov 2026), drawn only on the
   // Shadow/Learning pane, beside the parameter proposals it is the automatic half of.
-  D.sap=await get("/api/shadow_learning/shadow_auto_promotions");
+  D.sap=await getOn("shadow","shadow_auto_promotions",()=>get("/api/shadow_learning/shadow_auto_promotions"));
   // opening_drive earn-back readiness (DRIVE-EARN-BACK, 11 Nov 2026), drawn only on the
   // Shadow/Learning pane, beside the shadow auto-promotion audit trail it sits next to.
-  D.deb=await get("/api/shadow_learning/drive_earn_back");
+  D.deb=await getOn("shadow","drive_earn_back",()=>get("/api/shadow_learning/drive_earn_back"));
   // Model-proposed Strategy Lab books, active and rejected alike (audit
   // 2026-11-07 section 3.7), drawn only on the Shadow/Learning pane beside
   // the lab table.
-  D.mpb=await get("/api/shadow_learning/model_proposed_books");
+  D.mpb=await getOn("shadow","model_proposed_books",()=>get("/api/shadow_learning/model_proposed_books"));
   // The LLM Council tab: the nightly parameter-council review, drawn only on that tab.
-  D.llm=await get("/api/data/llm_council");
+  D.llm=await getOn("llm-council","llm_council",()=>get("/api/data/llm_council"));
   // The daily review's own small panel on the same tab: the once-a-day,
   // end-of-session per-strategy read-back (/api/daily_review).
-  D.drv=await get("/api/data/daily_review");
+  D.drv=await getOn("llm-council","daily_review",()=>get("/api/data/daily_review"));
   // The LLM Console (LLM-CONSOLE, 13 Nov 2026): the per-strategy, per-day merge of the two
   // boards above plus the tuner's proposals/demotion verdict and auto-promotion history,
   // drawn only on the same LLM Council tab, beside the two panels it merges.
-  D.lc=await get("/api/data/llm_console");
+  D.lc=await getOn("llm-council","llm_console",()=>get("/api/data/llm_console"));
+  D.tabAgeMs=tabAgesMs(startedMs);
   lastD=D;
   paint(D);
 }
@@ -9354,6 +9388,7 @@ function paint(D){
     sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm,spnl}=D;
   const dr=(tab,id,fn,kind)=>{ if(want(tab)) draw(id,fn,kind); };
   draw("gstrip",()=>renderGlobalStrip(D));
+  draw("tab-age-shadow",()=>tabAgeBanners(D));
   if(n2t&&n2t.cycle_seconds>0) pageCycleS=Number(n2t.cycle_seconds);
   const marketOpen = st ? st.market_open : null;
   pageMarketOpen=marketOpen;
@@ -9898,9 +9933,23 @@ async function tick(){
   refreshing=true; refreshStarted=Date.now(); lastFail=null;
   try{ await refresh(); }
   catch(e){ lastFail="a panel failed to draw"; /* the loop must not stop */ }
-  finally{ refreshing=false; refreshEnded=Date.now(); setTimeout(tick,REFRESH_EVERY_MS); }
+  finally{
+    refreshing=false; refreshEnded=Date.now();
+    lastDelayHidden=nextRefreshDelay()===HIDDEN_REFRESH_EVERY_MS;
+    setTimeout(tick,nextRefreshDelay());
+  }
+}
+// P-16 F2 (21 Nov 2026): a hidden tab polls every minute, not every 5 s. The watchdog below (every second) restarts the
+// poll the moment the tab is visible again; no listener is added (the page lock allows exactly one). A page whose scheduler
+// stopped is NOT restarted by it: only a poll that chose the hidden delay is.
+const HIDDEN_REFRESH_EVERY_MS=60000;
+let lastDelayHidden=false;
+function nextRefreshDelay(){
+  return (typeof document!=="undefined"&&document.hidden===true)?HIDDEN_REFRESH_EVERY_MS:REFRESH_EVERY_MS;
 }
 function watchRefresh(now){
+  if(typeof document!=="undefined"&&document.hidden===true) return;     // nobody is looking: it speaks on return
+  if(lastDelayHidden&&!refreshing){ lastDelayHidden=false; tick(); }     // visible again after a hidden delay
   if(!lastOk) return;
   const age=(now-lastOk)/1000;
   if(age<=REFRESH_STALE_S) return;
