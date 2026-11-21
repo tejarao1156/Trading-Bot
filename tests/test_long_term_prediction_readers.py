@@ -252,65 +252,108 @@ OTHER = "reads another strategy only"
 NO_OUTCOME = "reads no outcome and no risk_allowed"
 TREATMENTS = frozenset({OWNER, CUT, CUT_OWN, ONE_DAY, DISPLAY, OPEN, OTHER, NO_OUTCOME})
 
-REVIEWED_READERS: dict[str, tuple[str, str]] = {
+REVIEWED_READERS: dict[str, tuple[str, str, dict[str, int]]] = {
     "src/tbot/storage/schema.sql": (
         OWNER,
         "Creates the table and its indexes. DDL only: it reads no row and gives no row a meaning, and "
-        "the column risk_allowed is where the 19 Nov 2026 break shows."),
+        "the column risk_allowed is where the 19 Nov 2026 break shows.",
+        {"names 'long_term_prediction' in a text file": 5},
+    ),
     "src/tbot/storage/shadow.py": (
         OWNER,
         "Writes and loads the rows and routes each signal to its table. It applies no meaning of its "
         "own: every row keeps its own cycle_at, so each reader below decides what it does across "
-        "19 Nov 2026."),
+        "19 Nov 2026.",
+        {
+            "names 'long_term_prediction' in code": 5,
+            "uses LONG_TERM_PREDICTION_TABLE": 10,
+            "uses PREDICTION_TABLES": 6,
+            "uses prediction_table_for": 6,
+        },
+    ),
     "src/tbot/learning/tier_promotion.py": (
         CUT,
         "_graded_rows drops risk_allowed false rows, and every count made through it starts at the "
         "strategy's current parameter version. long_term has no version row until the go-live step "
         "writes one at 2026-11-19T11:18:23Z (GR-5 option A: one ledger write, by the integrator, "
         "flat, once); before it the count pools both regimes "
-        "(tests/test_long_term_outcomes_pooled_across_the_19_nov_break.py)."),
+        "(tests/test_long_term_outcomes_pooled_across_the_19_nov_break.py).",
+        {
+            "uses _graded_rows": 2,
+            "uses _split_graded_rows": 5,
+            "uses compute_eligibility": 1,
+            "uses prediction_table_for": 2,
+            "uses strategy_outcomes_since_version": 1,
+            "uses strategy_unfilled_what_if_since_version": 1,
+        },
+    ),
     "src/tbot/learning/parameter_tuner.py": (
         CUT,
         "propose_nudge and demotion_verdict take strategy_outcomes_since_version, so the 20-trade "
         "floor and the verdict follow the same cut. Apply still refuses every long_term proposal "
-        "(decision P27)."),
+        "(decision P27).",
+        {
+            "uses demotion_verdict": 1,
+            "uses propose_nudge": 2,
+            "uses strategy_outcomes_since_version": 3,
+            "uses strategy_unfilled_what_if_since_version": 2,
+        },
+    ),
     "src/tbot/learning/model_proposed_nudges.py": (
         CUT,
         "Checks a model's nudge against strategy_outcomes_since_version: the same cut. A model never "
-        "writes the number (CLAUDE.md section 3)."),
+        "writes the number (CLAUDE.md section 3).",
+        {"uses strategy_outcomes_since_version": 3},
+    ),
     "src/tbot/web/api.py": (
         CUT,
         "Shows demotion_verdict and independent_n per strategy, the numbers the tuner reads, so the "
-        "panels follow the cut. Display only. It also calls compute_eligibility for opening_drive."),
+        "panels follow the cut. Display only. It also calls compute_eligibility for opening_drive.",
+        {"uses compute_eligibility": 2, "uses demotion_verdict": 4},
+    ),
     "src/tbot/shadow_learning/learning/drive_earn_back.py": (
         OTHER,
         "Calls compute_eligibility for opening_drive only, so long_term rows are never asked for "
-        "and 19 Nov 2026 does not matter to it."),
+        "and 19 Nov 2026 does not matter to it.",
+        {"uses compute_eligibility": 2},
+    ),
     "src/tbot/llm/param_council_inputs.py": (
         CUT_OWN,
         "Counts the distinct days of long_term rows before a council proposal: only rows whose entry "
         "order filled (LEARN-3), and only from the strategy's current parameter version on, read by "
         "its own SQL because tbot.llm may not import the learner (L-5 (b); GR-5 row 6). Until the "
         "go-live step writes the long_term version row, a day before 19 Nov 2026 and a day after it "
-        "count alike. Advisory input only: the council never gates a trade."),
+        "count alike. Advisory input only: the council never gates a trade.",
+        {"names 'long_term_prediction' in code": 1, "uses LONG_TERM_SHADOW_TABLE": 3},
+    ),
     "src/tbot/llm/daily_review_inputs.py": (
         ONE_DAY,
         "funnel, confidence_refusals and shadow_fires read one market_date. The break matters only "
         "for a multi-day look-back, which must carry the 19 Nov 2026 date (GR-5 row 7; the DR-6a "
-        "look-back is not built)."),
+        "look-back is not built).",
+        {"names 'long_term_prediction' in code": 1, "uses LONG_TERM_PREDICTION_TABLE": 2},
+    ),
     "src/tbot/llm/jev_trade_inputs.py": (
         NO_OUTCOME,
-        "Reads rank-1 candidate rows for the advisory panel: no risk_allowed and no outcome."),
+        "Reads rank-1 candidate rows for the advisory panel: no risk_allowed and no outcome.",
+        {"names 'long_term_prediction' in code": 1, "uses LONG_TERM_TABLE": 3},
+    ),
     "src/tbot/research/eod_review.py": (
         ONE_DAY,
         "Labels the table's rows per day. Its tuning lines are for the three shadow strategies only "
-        "(SHADOW_STRATEGIES), so long_term is never tuned from them (GR-5 row 9)."),
+        "(SHADOW_STRATEGIES), so long_term is never tuned from them (GR-5 row 9).",
+        {"names 'long_term_prediction' in code": 1, "uses LONG_TERM_PREDICTION_TABLE": 4},
+    ),
     "src/tbot/web/trades_view.py": (
         DISPLAY,
         "Shows every row with its own gate. A window that spans 19 Nov 2026 mixes the two meanings "
-        "in one total, and no label says so yet (GR-5 row 8; no wave-2 item builds it)."),
+        "in one total, and no label says so yet (GR-5 row 8; no wave-2 item builds it).",
+        {"names 'long_term_prediction' in code": 3, "uses LONG_TERM_PREDICTION_TABLE": 12},
+    ),
 }
-"""``{path from the repository root: (treatment, what it does across 19 Nov 2026)}``.
+"""``{path from the repository root: (treatment, what it does across 19 Nov 2026, the evidence)}``. The evidence
+is the exact count of each kind of read the scan finds in the module (a copy of what the scan returns, pinned by
+equality: a new read in a listed module changes it and fails ``test_a_listed_reader_gained_a_read_nobody_reviewed``).
 
 Modules GR-5 names that the scan does not (and so are not listed): ``shadow_auto_promotion`` excludes
 ``long_term`` three ways and names neither the table nor an accessor; ``learning/shadow.py``
@@ -430,7 +473,7 @@ def test_a_reviewed_long_term_prediction_reader_no_longer_reads_it():
 def test_every_reviewed_long_term_prediction_reader_says_how_it_treats_the_19_nov_break():
     for path, entry in REVIEWED_READERS.items():
         assert (REPO / path).is_file(), f"{path} is not a file of this repository"
-        treatment, sentence = entry
+        treatment, sentence, _evidence = entry
         assert treatment in TREATMENTS, (path, treatment)
         assert len(sentence.split()) >= 10, f"{path}: say what it does across 19 Nov 2026"
 
@@ -443,7 +486,7 @@ def test_a_reader_called_cut_by_the_version_did_not_go_through_the_version_cut()
                "propose_nudge", "strategy_unfilled_what_if_since_version", "_graded_rows",
                "_split_graded_rows"}
     found = find_long_term_prediction_readers(REPO)
-    for path, (treatment, _sentence) in REVIEWED_READERS.items():
+    for path, (treatment, _sentence, _evidence) in REVIEWED_READERS.items():
         used = {why.removeprefix("uses ") for why in found.get(path, {})}
         if treatment == CUT:
             assert used & cutting, f"{path} is called CUT but calls no function that cuts: {used}"
@@ -458,7 +501,7 @@ def test_a_reader_called_cut_by_the_version_did_not_go_through_the_version_cut()
 def test_the_readers_that_still_pool_both_regimes_are_the_known_ones():
     """The open list, pinned: empty since L-5 (b) closed GR-5 row 6 (the council's day count). A reader
     added as OPEN, or one that stops cutting, changes this list in the same commit."""
-    open_ones = sorted(path for path, (treatment, _) in REVIEWED_READERS.items() if treatment == OPEN)
+    open_ones = sorted(path for path, (treatment, *_rest) in REVIEWED_READERS.items() if treatment == OPEN)
     assert open_ones == []
 
 
@@ -532,3 +575,33 @@ def test_the_reader_scan_still_reads_prose_as_prose(tmp_path):
         "def g():\n"
         '    """long_term_prediction in a docstring"""\n')})
     assert found == {}
+
+
+# --------------------------- each listed module's reads, pinned by equality (review L2, 21 Nov 2026)
+def test_a_listed_reader_gained_a_read_nobody_reviewed():
+    """The list says not only WHICH modules read ``long_term_prediction`` but what each one may do: the
+    third element of every entry is the exact evidence the scan finds in it, with counts. A module that
+    gains a raw SQL read, a use of a table constant or a call of an outcome function (the review planted a
+    string constant at the end of five listed modules, and the
+    list stayed green) now fails until its entry is changed, by someone who has said what the new read does
+    across 19 Nov 2026."""
+    found = find_long_term_prediction_readers(REPO)
+    drift = {path: {"reviewed": evidence, "found": found.get(path, {})}
+             for path, (_t, _s, evidence) in REVIEWED_READERS.items() if found.get(path) != evidence}
+    assert not drift, (
+        "a listed module reads the table or its outcomes differently from what was reviewed; if the new "
+        f"read is right, say so in its entry (evidence and sentence): {drift}")
+
+
+def test_a_second_raw_read_in_a_module_that_already_names_the_table_changed_its_evidence(tmp_path):
+    """The planted-tree proof of the count: a module that already holds one raw read and gains a second is
+    not the same module to the guard (a set of kinds would have passed it)."""
+    one = _planted(tmp_path / "one", {"src/pkg/m.py": 'Q = "SELECT * FROM long_term_prediction"\n'})
+    two = _planted(tmp_path / "two", {"src/pkg/m.py": (
+        'Q = "SELECT * FROM long_term_prediction"\n'
+        'R = "SELECT * FROM long_term_prediction WHERE risk_allowed = 1"\n')})
+    assert one["src/pkg/m.py"] == {KEY_CODE: 1} and two["src/pkg/m.py"] == {KEY_CODE: 2}
+    uses_one = _planted(tmp_path / "u1", {"src/pkg/m.py": "x = LONG_TERM_PREDICTION_TABLE\n"})
+    uses_two = _planted(tmp_path / "u2", {"src/pkg/m.py": (
+        "x = LONG_TERM_PREDICTION_TABLE\ny = f'SELECT * FROM {LONG_TERM_PREDICTION_TABLE}'\n")})
+    assert uses_one != uses_two
