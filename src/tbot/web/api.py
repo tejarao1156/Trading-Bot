@@ -8866,9 +8866,9 @@ _SWITCH_WHAT: dict[str, str] = {
         "OFF. A settings row cannot change this. The operator decided to run this rule. This is "
         "NOT a measured edge. The 8-year study of this repository found +0.58 bp at 30 minutes "
         "(t +0.25) for a similar entry. The same study found -4.77 bp (t -1.68) for a "
-        "sell-on-reversal exit. Rule R17 is the earnings blackout, and it applies to every "
-        "order. To stop this strategy, set the settings row macd_rsi_enabled to false, and "
-        "then restart. {r17_detail}"),
+        "sell-on-reversal exit. Rule R17 is the event blackout, for earnings and deliveries. "
+        "It applies to every order. To stop this strategy, set the settings row "
+        "macd_rsi_enabled to false, and then restart. {r17_detail}"),
     "macd_rsi_indicator_exit_enabled": (
         "MACD/RSI indicator exit. This switch controls one sell rule. This rule runs on paper "
         "money only. The rule applies only to lots that the MACD/RSI strategy opened. The "
@@ -9065,7 +9065,10 @@ def _macd_rsi_switch_text(cfg: Mapping[str, Any]) -> str:
     def clock(minutes: float | None) -> str | None:
         if minutes is None:
             return None
-        return (dt.datetime(2000, 1, 3, 9, 30) + dt.timedelta(minutes=minutes)).strftime("%H:%M")
+        try:
+            return (dt.datetime(2000, 1, 3, 9, 30) + dt.timedelta(minutes=minutes)).strftime("%H:%M")
+        except (OverflowError, ValueError):       # P8: a dial of 1e13 minutes is not a clock time
+            return None
 
     first = clock(_switch_number(cfg, "macd_rsi_first_signal_min"))
     last = clock(_switch_number(cfg, "macd_rsi_last_signal_min"))
@@ -9088,11 +9091,16 @@ def _macd_rsi_switch_text(cfg: Mapping[str, Any]) -> str:
                          "sends orders.")
 
     blackout = cfg.get("earnings_blackout_mode", DEFAULTS.get("earnings_blackout_mode"))
+    from tbot.data.events import SAME_DAY_AUTHORISED_THROUGH as through
+
+    last = f"{through.day} {through:%b %Y}"
+    # P8 (review, 21 Nov 2026): the same_day allowance covered ONE report (`SAME_DAY_AUTHORISED_THROUGH`); after it
+    # `same_day_cutoff` returns none, so a later report gets the full blackout in both modes.
     r17 = (f"earnings_blackout_mode is {blackout if isinstance(blackout, str) and blackout else 'unreadable'}. "
            "In full mode, R17 refuses every new position inside an earnings window. In same_day "
            "mode, it refuses only from 14:00 ET on the report day until the report. The "
-           "session-end flatten then closes every lot the same day. The allowance in same_day "
-           "mode covered one report only, on 22 Oct 2026.")
+           f"session-end flatten then closes every lot the same day. The same_day allowance ended with the "
+           f"report of {last}. For a report after {last} the full blackout applies in both modes.")
     target = _switch_number(cfg, "macd_rsi_take_profit_dollars")
     return _SWITCH_WHAT["macd_rsi_enabled"].format(
         mode_sentence=mode_sentence, window_sentence=window,

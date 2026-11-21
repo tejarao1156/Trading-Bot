@@ -322,3 +322,32 @@ __out={slow, old, justUnder: stripWatch.head};
     assert out["old"]["head"] == "PAGE NOT CURRENT", out["old"]
     assert "waiting on the API" in out["old"]["text"] and "last good read 5m ago" in out["old"]["text"], out["old"]
     assert out["justUnder"] == "PAGE REFRESH SLOW", "the limit is R9's 300 s, not less"
+
+
+# ============================================================ P8: the MACD/RSI switch text: R17 scope, later reports, "never raises"
+def _macd_switch_text(**cfg):
+    from tests.test_p21_page_api_texts import _switch_what
+
+    return _switch_what({"macd_rsi_enabled": True, **cfg})
+
+
+def test_the_switch_text_called_r17_the_earnings_blackout_and_kept_the_allowance_for_a_later_report():
+    """R17 covers earnings AND deliveries, and the same_day allowance covered one report only: for a report dated
+    after `SAME_DAY_AUTHORISED_THROUGH` (22 Oct 2026) the full blackout applies in both modes. The text said "the
+    earnings blackout" and implied same_day mode still lets a later report through from 14:00."""
+    from tbot.data.events import SAME_DAY_AUTHORISED_THROUGH as through
+
+    text = _macd_switch_text(earnings_blackout_mode="same_day")
+    assert "event blackout" in text and "earnings and deliveries" in text, text
+    assert "the earnings blackout" not in text
+    last = f"{through.day} {through:%b %Y}"
+    assert f"after {last} the full blackout applies in both modes" in text, text
+    assert f"on {last}" not in text.replace(f"after {last}", ""), "the allowance date was kept as a present rule"
+
+
+def test_the_switch_text_builder_raised_on_a_huge_dial():
+    """`_macd_rsi_switch_text` says "Never raises"; a window of 1e13 minutes raised OverflowError out of the clock
+    arithmetic. A dial that cannot be turned into a clock time is "unreadable", like a dial that is not a number."""
+    for value in (1e13, -9e9, float("1e308")):
+        text = _macd_switch_text(macd_rsi_last_signal_min=value)
+        assert "The entry window is unreadable" in text, (value, text)
