@@ -4,7 +4,7 @@ THE MISTAKE. The hand-off and the proposed CLAUDE.md text said "the two new colu
 `gex_levels` reach the shared Postgres by themselves; the other tables are local only". That is the row
 copy. The DDL of EVERY table in ``schema.sql`` is applied to Postgres on every boot (``apply_schema``), and
 ``_add_missing_columns`` adds every declared column a table that already exists there lacks. So the first
-boot creates the three new tables and the one index in the shared database, and sends nine ALTERs:
+boot creates the four new tables and the one index in the shared database, and sends nine ALTERs:
 ``chain_summary`` 2, ``gex_levels`` 2, ``news_item`` 3, ``macd_rsi_bar`` 2. The operator decides on that
 sentence, so it is pinned here against the repo's fake Postgres (a v22-shaped remote, this code).
 
@@ -69,7 +69,7 @@ def test_the_mirror_change_was_described_as_two_columns(tmp_path, monkeypatch):
 
     created = {m.group(1) for s in _statements(pg, "CREATE TABLE")
                if (m := re.match(r"\s*CREATE TABLE(?: IF NOT EXISTS)? (\w+)", s, re.I))}
-    assert set(V23_NEW_TABLES) <= created, "the three new tables are not created in the shared database"
+    assert set(V23_NEW_TABLES) <= created, "the four new tables are not created in the shared database"
     indexes = [s for s in _statements(pg, "CREATE INDEX") if "ix_shadow_prediction_also_day" in s]
     assert len(indexes) == 1
     assert not [s for s in _statements(pg, "ALTER TABLE") if "DROP" in s.upper()], "the mirror only adds"
