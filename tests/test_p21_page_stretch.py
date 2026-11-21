@@ -289,5 +289,6 @@ def test_the_page_called_five_windows_eight_independent_trades(tmp_path):
     assert "5 independent window(s) (2 won, 3 lost, net -$60.25)" in out["new"], out["new"]
     assert "insufficient: 5 of 30 independent windows" in out["new"]
     assert "8 independent" not in out["new"]
-    assert "8 independent" in out["old"], "the old line changed for a payload without lots"
+    assert "8 row(s)" in out["old"] and "5 independent \u00b7" in out["old"] and "lot(s)" not in out["old"], \
+        "the old line changed for a payload without lots"
     assert "lot(s)" not in out["shadow"], "another kind was relabelled"
