@@ -172,4 +172,3 @@ def test_a_data_tab_text_was_drawn_as_markup(tmp_path):
     # the chain note and the tags are written through `textContent`, which a browser never parses as markup
     page = PAGE.read_text(encoding="utf-8")
     assert "chainNote.textContent = (" in page and "gexTag.textContent=dAge.text" in page
-
