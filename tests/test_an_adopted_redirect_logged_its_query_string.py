@@ -162,14 +162,75 @@ def test_the_redaction_is_installed_once_however_often_the_module_loads():
 @pytest.mark.parametrize("text, expected", [
     ('HTTP Request: GET https://h.test/a?k=v "HTTP/1.1 200 OK"',
      'HTTP Request: GET https://h.test/a "HTTP/1.1 200 OK"'),
-    ("redirect to http://h.test/a/b?x=1&y=2#frag done", "redirect to http://h.test/a/b#frag done"),
     ("no url here, a question? yes", "no url here, a question? yes"),
     ("two https://a.test/x?k=1 and https://b.test/y?k=2", "two https://a.test/x and https://b.test/y"),
+    ("a plain https://h.test/a/b needs no change", "a plain https://h.test/a/b needs no change"),
 ])
 def test_the_filter_drops_a_query_and_nothing_else(text, expected):
     record = logging.LogRecord("httpx", logging.INFO, __file__, 1, text, None, None)
     assert fetch_module._RedactQueryFilter().filter(record) is True
     assert record.getMessage() == expected
+
+
+# verifier note 4 (W2-SCHEMA): the httpx filter used its own regex and cut the QUERY only. It now runs each URL
+# through ``_loggable_url``, the bot's own sanitiser, so user-info, a ";key=value" path parameter and a
+# fragment go too. One test per form, each through a real logger.
+FORMS = {
+    "a query string": ("https://h.test/a/b?apikey=SECRETQ&x=1", "https://h.test/a/b", "SECRETQ"),
+    "user-info": ("https://user:SECRETU@h.test:8443/a/b", "https://h.test:8443/a/b", "SECRETU"),
+    "a ;key=value path parameter": ("https://h.test/a;jsessionid=SECRETP/b", "https://h.test/a", "SECRETP"),
+    "a fragment": ("https://h.test/a/b#SECRETF", "https://h.test/a/b", "SECRETF"),
+    "all of them together": ("https://u:SECRETU@h.test/a;k=SECRETP?q=SECRETQ#SECRETF", "https://h.test/a",
+                             "SECRET"),
+}
+
+# every logger the installed httpx and httpcore emit on (read from their source below, so a new child
+# logger in a library upgrade turns the coverage test red)
+LOGGERS = ("httpx", "httpcore", "httpcore.http11", "httpcore.http2", "httpcore.connection",
+           "httpcore.proxy", "httpcore.socks")
+
+
+@pytest.mark.parametrize("name", LOGGERS)
+@pytest.mark.parametrize("form", list(FORMS))
+def test_a_url_form_the_httpx_filter_left_in_the_log(caplog, name, form):
+    url, expected, secret = FORMS[form]
+    logger = logging.getLogger(name)
+    with caplog.at_level(logging.DEBUG, logger=name):
+        logger.info('HTTP Request: GET %s "HTTP/1.1 200 OK"', url)
+        logger.debug("send_request_headers.started request=<Request [b'GET']> url=%s", url)
+    texts = [r.getMessage() for r in caplog.records if r.name == name]
+    assert len(texts) == 2
+    for text in texts:
+        assert secret not in text, (name, form, text)
+        assert expected in text, (name, form, text)
+
+
+def test_the_filter_and_the_bots_own_lines_use_one_sanitiser():
+    """The same URL, the same words, whichever path writes the line."""
+    for url, expected, _secret in FORMS.values():
+        record = logging.LogRecord("httpx", logging.INFO, __file__, 1, "GET %s done", (url,), None)
+        fetch_module._RedactQueryFilter().filter(record)
+        assert record.getMessage() == f"GET {fetch_module._loggable_url(url)} done" == f"GET {expected} done"
+
+
+def test_a_logger_httpx_or_httpcore_emits_on_has_no_redaction():
+    """Every ``logging.getLogger("httpx...")`` or ``("httpcore...")`` in the installed libraries carries the
+    filter. A child logger added by an upgrade fails here, not in the log."""
+    import pathlib
+    import re
+
+    import httpcore
+    import httpx
+
+    found: set[str] = set()
+    for package in (httpx, httpcore):
+        for path in pathlib.Path(package.__file__).parent.rglob("*.py"):
+            found.update(re.findall(r'getLogger\(\s*["\'](http(?:x|core)[\w.]*)["\']', path.read_text()))
+    assert {"httpx", "httpcore.http11", "httpcore.connection"} <= found, found
+    for name in sorted(found):
+        marked = [f for f in logging.getLogger(name).filters if getattr(f, "tbot_redacts_queries", False)]
+        assert marked, f"the logger {name!r} emits in the installed libraries and has no URL redaction"
+        assert name in LOGGERS, f"{name!r} is not in this test's LOGGERS list: add it"
 
 
 def test_a_path_parameter_was_logged():

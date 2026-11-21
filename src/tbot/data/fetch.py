@@ -112,11 +112,19 @@ def _loggable_url(url: str) -> str:
     return urlunsplit((parts.scheme, host, parts.path.split(";")[0], "", ""))
 
 
-_URL_WITH_QUERY = re.compile(r"""(https?://[^\s"'?#]+)\?[^\s"'#]*""")
+_URL_IN_TEXT = re.compile(r"""https?://[^\s"'<>]+""")
+
+
+def _redact_urls(text: str) -> str:
+    """``text`` with every URL in it reduced to what :func:`_loggable_url` allows: scheme, host and path
+    (no query, user-info, fragment or ``;key=value`` path parameter). The one sanitiser, shared by this
+    module's own log lines and the ``httpx`` filter below, so the two cannot disagree."""
+    return _URL_IN_TEXT.sub(lambda found: _loggable_url(found.group(0)), text)
 
 
 class _RedactQueryFilter(logging.Filter):
-    """Drops the query string from any URL in a log record (DATA-8 review S3, 21 Nov 2026).
+    """Reduces every URL in a log record to scheme, host and path (DATA-8 review S3 and the verifier's note 4,
+    21 Nov 2026), with the same sanitiser as :func:`_loggable_url`.
 
     ``httpx`` logs every request it makes at INFO on its OWN logger, with the whole URL:
     ``HTTP Request: GET https://www.fool.com/a/feeds/foolwatch?apikey=... "HTTP/1.1 200 OK"``, on every
@@ -130,8 +138,8 @@ class _RedactQueryFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             text = record.getMessage()
-            if "?" in text:
-                clean = _URL_WITH_QUERY.sub(r"\1", text)
+            if "://" in text:
+                clean = _redact_urls(text)
                 if clean != text:
                     record.msg, record.args = clean, ()
         except Exception:                     # a logging filter must never break the caller
@@ -139,13 +147,22 @@ class _RedactQueryFilter(logging.Filter):
         return True
 
 
+_REDACTED_LOGGERS = ("httpx", "httpcore", "httpcore.http11", "httpcore.http2", "httpcore.connection",
+                     "httpcore.proxy", "httpcore.socks")
+"""Every logger the installed ``httpx`` and ``httpcore`` emit on. ``httpx`` has one, ``httpcore`` five children
+that trace at DEBUG (host and port, the request's method; no URL today). A filter on a parent logger does not
+see a child's records, so each is named; ``tests/test_an_adopted_redirect_logged_its_query_string.py`` reads the
+installed libraries' source and fails if one emits on a logger that is not in this list."""
+
+
 def _redact_httpx_queries() -> None:
-    """Install :class:`_RedactQueryFilter` on the ``httpx`` logger, once however often this module is
-    loaded. A logger-level filter survives ``logging.basicConfig(force=True)``, which replaces handlers
-    and not filters, so ``app.configure_logging`` needs no change."""
-    logger = logging.getLogger("httpx")
-    if not any(getattr(f, "tbot_redacts_queries", False) for f in logger.filters):
-        logger.addFilter(_RedactQueryFilter())
+    """Install :class:`_RedactQueryFilter` on every logger in :data:`_REDACTED_LOGGERS`, once however often
+    this module is loaded. A logger-level filter survives ``logging.basicConfig(force=True)``, which replaces
+    handlers and not filters, so ``app.configure_logging`` needs no change."""
+    for name in _REDACTED_LOGGERS:
+        logger = logging.getLogger(name)
+        if not any(getattr(f, "tbot_redacts_queries", False) for f in logger.filters):
+            logger.addFilter(_RedactQueryFilter())
 
 
 _redact_httpx_queries()
