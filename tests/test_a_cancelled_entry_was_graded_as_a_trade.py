@@ -1,9 +1,14 @@
 """LEARN-3 (gap hunt, 20 Nov 2026), named after the mistake: the learners counted every
 ``long_term_prediction`` row that cleared the risk rules as a graded trade, whether or not the
 venue ever filled the entry order. Of 60 such rows 29 had a filled order, 29 a cancelled one and 2
-no order at all; the 18 independent windows the tuner reported held 12 filled and 6 cancelled
-orders. A cancelled order is a price that ran away from the limit, and the what-if row assumes the
+no order at all; of the 18 old independent windows 12 held a filled order and 6 a cancelled one.
+A cancelled order is a price that ran away from the limit, and the what-if row assumes the
 fill at that stale limit, so those rows won 79% against 55% for the filled ones.
+
+The change of the tuner's own numbers, measured on the live ledger on 20 Nov 2026 (G4 review, L2):
+graded rows 59 become 29, independent windows 18 become 17 (not 12: the dropped rows no longer
+block their neighbours' windows), wins of those windows 8 of 18 become 9 of 17, and 31 resolved
+rows are left out. The tuner is 3 windows from its floor of 20 (it was 2); Apply stays refused.
 
 A ``long_term`` row now counts only when a filled entry order of that strategy exists for the same
 contract at the same instant (within ``ENTRY_MATCH_TOLERANCE_S``). The other strategies place no

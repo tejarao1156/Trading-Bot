@@ -59,10 +59,12 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "ENTRY_MATCH_TOLERANCE_S",
+    "FILLED_ENTRY_DEFINITION",
     "MIN_AVG_PNL_DOLLARS",
     "MIN_TRADES",
     "MIN_TRADING_DAYS",
     "MIN_WIN_RATE",
+    "RISK_ALLOWED_DEFINITION",
     "STRATEGIES",
     "STRATEGY_MODE_KEYS",
     "STRATEGY_OF_TUNABLE_KEY",
@@ -72,6 +74,7 @@ __all__ = [
     "bump_parameter_version",
     "compute_eligibility",
     "current_parameter_version",
+    "definition_of",
     "promoted_strategies",
     "strategy_group_of",
     "strategy_outcomes_since_version",
@@ -236,7 +239,17 @@ on average, over its whole graded window."""
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class EligibilitySnapshot:
-    """One strategy's promotion eligibility, computed fresh -- never stored, never cached."""
+    """One strategy's promotion eligibility, computed fresh -- never stored, never cached.
+
+    **``trades`` for ``long_term`` changed meaning (LEARN-3).** From Mon 23 Nov 2026 16:00 ET (the
+    first tuner pass after the 20/21 Nov go-live restart) a ``long_term`` graded trade is a
+    prediction row whose entry order FILLED; before it, every risk-allowed resolved row counted.
+    On the live ledger of 20 Nov that is 59 graded rows becoming 29 (win rate 67.8% becoming
+    55.2%) and the tuner's independent windows 18 becoming 17, so a series of ``trades`` or of
+    ``independent_n`` is NOT visibly broken across the date, and the proposal history keeps no
+    definition version. ``trade_definition`` says which definition this count was made under;
+    ``unfilled_what_if`` how many rows were left out.
+    """
 
     strategy: str
     parameter_version: int
@@ -257,6 +270,10 @@ class EligibilitySnapshot:
     """How many resolved ``long_term`` what-if rows of this window had no filled entry order and
     are NOT in ``trades`` (LEARN-3). 0 for a strategy that places no real order from a shadow
     row. A count of rows, never of trades."""
+    trade_definition: str = "risk_allowed_resolved"
+    """What ``trades`` counts: :data:`FILLED_ENTRY_DEFINITION` for a strategy that places an order
+    from its prediction row (``long_term``, from the 23 Nov 2026 break), else
+    :data:`RISK_ALLOWED_DEFINITION`."""
 
 
 def current_parameter_version(conn: sqlite3.Connection, strategy: str
@@ -324,6 +341,16 @@ def strategy_outcomes_since_version(conn: sqlite3.Connection,
     second reader -- ``tbot.learning.parameter_tuner`` -- reuses it rather than re-deriving
     point-in-time gating a second time, which CLAUDE.md section 5 treats as the one rule a
     second implementation is most likely to get subtly wrong.
+
+    **A break in the ``long_term`` series (LEARN-3).** From Mon 23 Nov 2026 16:00 ET (the first
+    tuner pass after the 20/21 Nov go-live restart) a ``long_term`` graded trade here is a row
+    whose entry order FILLED; before it, every risk-allowed row counted, filled or not. Measured
+    on the live ledger on 20 Nov, the same rows give 18 independent windows and 8 wins under the old
+    definition and 17 windows and 9 wins under the new one (59 graded rows become 29; 31 resolved
+    rows are left out): the series is NOT visibly broken, and ``strategy_parameter_proposal_history``
+    keeps no definition version, so a later reader cannot tell the two apart. Read nothing across
+    that date as one series. ``compute_eligibility(...).trade_definition`` says which definition a
+    count was made under. The other strategies are unchanged.
     """
     if strategy not in STRATEGY_TAGS:
         raise ValueError(f"{strategy!r} is not a known strategy ({sorted(STRATEGY_TAGS)})")
@@ -333,16 +360,30 @@ def strategy_outcomes_since_version(conn: sqlite3.Connection,
 
 ENTRY_MATCH_TOLERANCE_S = 2.0
 """How far apart, in seconds, a ``long_term`` prediction row and its entry order may be and still
-be the same fire (LEARN-3). Measured on the live ledger on 20 Nov 2026: 59 of 60 rows with
-``risk_allowed`` set sat at 0.0 s from an order for the same contract (the row and the order are
-written from one cycle's clock); the one exception was 60.16 s from another order, and that row
-had no order of its own."""
+be the same fire (LEARN-3). Measured on the live ledger on 20 Nov 2026: all 29 filled entry orders
+matched a row at exactly 0.0 s (the row and the order are written from one cycle's clock), and so
+did 30 cancelled ones; the one risk-allowed row that had no order of its own was 60.16 s from
+another order for the same contract."""
+
+FILLED_ENTRY_DEFINITION = "filled_entry"
+"""``EligibilitySnapshot.trade_definition`` of a strategy whose graded trade is a prediction row
+with a filled entry order (:data:`ORDER_PLACING_STRATEGIES`, from the 23 Nov 2026 break)."""
+
+RISK_ALLOWED_DEFINITION = "risk_allowed_resolved"
+"""``EligibilitySnapshot.trade_definition`` of every other strategy, and of ``long_term`` before the
+break: a resolved prediction row that cleared the risk rules."""
 
 ORDER_PLACING_STRATEGIES: frozenset[str] = frozenset({"long_term"})
 """The strategies whose prediction rows stand for a real (paper) entry order, so a row is a trade
 only if that order filled. Spelled out, not imported from ``tbot.paper_trading.compute.long_term``
 (see :data:`STRATEGY_TAGS`). The shadow strategies place no order from a shadow row: their rows
 are what-ifs by design and are counted as they always were."""
+
+
+def definition_of(strategy: str) -> str:
+    """The definition of a graded trade ``strategy``'s counts are made under (LEARN-3)."""
+    return FILLED_ENTRY_DEFINITION if strategy in ORDER_PLACING_STRATEGIES else (
+        RISK_ALLOWED_DEFINITION)
 
 
 def _filled_entry_orders(conn: sqlite3.Connection, strategy: str
@@ -538,7 +579,7 @@ def compute_eligibility(conn: sqlite3.Connection, strategy: str, *,
             trading_days=0, trades=0, wins=0, losses=0, unknown=0, win_rate=None,
             avg_pnl_dollars=None, eligible=False,
             reasons=("no graded shadow fire has been recorded for this strategy yet",),
-            unfilled_what_if=len(probe_unfilled))
+            unfilled_what_if=len(probe_unfilled), trade_definition=definition_of(strategy))
 
     graded = [r for r in probe_rows if r.resolution in ("WIN", "LOSS")]
     unknown = len(probe_rows) - len(graded)
@@ -574,4 +615,5 @@ def compute_eligibility(conn: sqlite3.Connection, strategy: str, *,
         strategy=strategy, parameter_version=version, window_started_at=window_start,
         trading_days=trading_days, trades=trades, wins=wins, losses=losses, unknown=unknown,
         win_rate=win_rate, avg_pnl_dollars=avg_pnl, eligible=not reasons,
-        reasons=tuple(reasons), unfilled_what_if=len(probe_unfilled))
+        reasons=tuple(reasons), unfilled_what_if=len(probe_unfilled),
+        trade_definition=definition_of(strategy))
