@@ -9631,13 +9631,16 @@ def _mode_legal() -> dict[str, tuple[str, ...]]:
 _MODE_LEGAL: dict[str, tuple[str, ...]] = _mode_legal()
 """Each mode's legal values: ``tbot.config``'s own tuples, which ``config_table.FORMATS`` validates against."""
 
-_MODE_ROLLBACK: dict[str, str] = {
-    "long_term_mode": "shadow", "opening_drive_mode": "shadow", "macd_rsi_mode": "shadow",
+_MODE_ROLLBACK: dict[str, str | None] = {
+    "long_term_mode": None, "opening_drive_mode": "shadow", "macd_rsi_mode": "shadow",
     "signal_desk_mode": "shadow", "held_read_mode": "off", "held_watch_mode": "off", "exit_trend_mode": "off",
-    "chart_gate_mode": "record", "earnings_blackout_mode": "full"}
-"""The documented way back for each mode (the dated entries of CLAUDE.md sections 3 to 7): ``shadow`` for the
-four strategies, ``off`` for the held reads and the chart-reading exit, ``full`` for the earnings blackout, and
-``record`` for the chart gate (its paper default: it records the verdict and refuses nothing)."""
+    "chart_gate_mode": "veto", "earnings_blackout_mode": "full"}
+"""The documented way back for each mode (the dated entries of CLAUDE.md sections 3 to 7): ``shadow`` for the three
+strategies that ship in shadow, ``off`` for the held reads and the chart-reading exit, ``full`` for the earnings
+blackout, and ``veto`` for the chart gate (``config.py``: "The one row back is `chart_gate_mode` veto";
+``docs/chart-gate.md``). ``record`` is the paper default, so a line that said ``record`` changed nothing (W2).
+``long_term_mode`` has NO way back through this key: ``shadow`` would STOP paper trading of ``long_term``; its
+rollback is four other rows (``config.LONG_TERM_ROLLBACK``), said in ``rollback_note``."""
 
 _MODE_WHAT: dict[str, str] = {
     "long_term_mode": "act: long_term may place a paper order. shadow: it reads the market and records graded "
@@ -9653,43 +9656,167 @@ _MODE_WHAT: dict[str, str] = {
                       "read once before the exit stage and may be sold off that read.",
     "held_watch_mode": "off: no watch between cycles. publish: the watch reads the held contracts between cycles "
                        "and publishes their marks. It places no order. act is reserved and refused.",
-    "exit_trend_mode": "off, shadow or act: the chart-reading exit. act sells a lot in profit when the closed "
-                       "one-minute bars break their own channel against it, never a loss.",
-    "chart_gate_mode": "off: no chart veto. record: the chart's verdict is recorded and nothing is refused. "
-                       "veto: a disagreeing or unreadable chart is refused.",
+    "exit_trend_mode": "off: the chart-reading exit is not used. shadow: its verdict is computed and recorded, and "
+                       "nothing is sold on it. act: a lot in profit is sold when the closed one-minute bars break "
+                       "their own channel against it, never a loss.",
+    "chart_gate_mode": "off: the chart is not read. record: the chart's verdict is recorded and nothing is refused. "
+                       "veto: a disagreeing or unreadable chart is refused. chart_gate_enabled is the master "
+                       "switch: false is off whatever this mode says (the boolean row above).",
     "earnings_blackout_mode": "full: R17 refuses every new position inside the earnings window. same_day: R17 "
                               "allows a same-day entry for the one authorised report (paper only)."}
 
+_MODE_VALUE_SAYS: dict[str, dict[str, str]] = {
+    "long_term_mode": {
+        "act": "long_term may place a paper order.",
+        "shadow": "long_term places no order: it pauses paper trading of long_term and only records graded what-ifs."},
+    "opening_drive_mode": {
+        "act": "the opening drive may place a paper order.",
+        "shadow": "the opening drive places no order and records graded what-ifs."},
+    "macd_rsi_mode": {
+        "act": "the MACD/RSI rule may place a paper order.",
+        "shadow": "the MACD/RSI rule places no order; each signal is graded as a what-if."},
+    "signal_desk_mode": {
+        "act": "the signal desk may place a paper order.",
+        "shadow": "the signal desk places no order and records graded what-ifs."},
+    "held_read_mode": {
+        "off": "no in-cycle read of a held lot; the exit stage sells only off the chain quote it already has.",
+        "shadow": "the read is sent and logged and decides nothing.",
+        "act": "a long_term lot, or a lot with a Sell request, with no fresh chain quote is read once before the "
+               "exit stage and may be sold off that read."},
+    "held_watch_mode": {
+        "off": "no watch between cycles.",
+        "publish": "the watch reads the held contracts between cycles and publishes their marks; it places no "
+                   "order."},
+    "exit_trend_mode": {
+        "off": "the chart-reading exit is not used.",
+        "shadow": "its verdict is computed and recorded and nothing is sold on it.",
+        "act": "a lot in profit is sold when the closed one-minute bars break their own channel against it, never "
+               "a loss."},
+    "chart_gate_mode": {
+        "off": "the chart is not read.",
+        "record": "the chart's verdict is recorded and nothing is refused (the paper default).",
+        "veto": "a disagreeing or unreadable chart refuses the entry."},
+    "earnings_blackout_mode": {
+        "full": "R17 refuses every new position inside the earnings window.",
+        "same_day": "R17 allows a same-day entry for the one authorised report (paper only)."}}
+"""What each legal value of each mode does, in the words of the dated entries, so a line the page offers never
+changes more than it says (W2). ``tests/test_p21w2_switch_string_modes.py`` fails when a legal value has no line."""
 
-def _switch_modes(cfg: Mapping[str, Any], pinned: Collection[str], rows_table: Mapping[str, Any] | None
-                  ) -> list[dict[str, Any]]:
-    """One row per string mode: its value, where it was set, the legal values and the line that puts it back.
+_TIER_WORD = {"paper": "act", "shadow": "shadow"}
+"""A live tier is ``paper`` or ``shadow`` (``tier_from_mode``); the mode word that makes it is ``act`` or ``shadow``."""
+
+
+def _strategy_of_mode_key() -> dict[str, str]:
+    try:
+        from tbot.learning.tier_promotion import STRATEGY_MODE_KEYS
+
+        return {key: strategy for strategy, key in STRATEGY_MODE_KEYS.items()}
+    except Exception:                                  # pragma: no cover - a panel never raises
+        return {}
+
+
+def _live_age_s(live: Mapping[str, Any] | None, now: dt.datetime | None) -> float | None:
+    """Seconds since the live tiers were read, from the request's own clock when it has one."""
+    if not isinstance(live, Mapping):
+        return None
+    try:
+        as_of = live.get("as_of")
+        if now is not None and isinstance(as_of, str):
+            then = dt.datetime.fromisoformat(as_of)
+            if then.tzinfo is not None and now.tzinfo is not None:
+                return round((now - then).total_seconds(), 1)
+        age = live.get("age_s")
+        return round(float(age), 1) if isinstance(age, (int, float)) and not isinstance(age, bool) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _switch_modes(cfg: Mapping[str, Any], pinned: Collection[str], rows_table: Mapping[str, Any] | None,
+                  live: Mapping[str, Any] | None = None, now: dt.datetime | None = None) -> list[dict[str, Any]]:
+    """One row per string mode: its value, where it was set, the legal values and the lines that set each.
 
     A value that is not EXACTLY one of the legal strings (the way ``config_table.FORMATS`` and every reader judge it)
-    is ``UNREADABLE`` and is shown as it is (``raw``), never read as the nearest mode: unknown is not "shadow". Never
-    raises."""
+    is ``UNREADABLE`` and is shown as it is (``raw``), never read as the nearest mode: unknown is not "shadow".
+
+    **The four strategy modes are the LIVE tiers (W1).** ``cfg`` is the boot copy: a pause written to the settings
+    table while the bot runs changes the engine's tier at the next cycle and never ``cfg``. ``live`` is what
+    ``/api/status`` serves (``_strategy_tiers_payload``: the tier the engine would apply now). With a live tier the row
+    shows its word (``paper`` is ``act``) and says the boot word where it differs; with none read yet the row shows
+    the boot value and says so, and says a settings-table row that disagrees. Never raises."""
     out: list[dict[str, Any]] = []
+    of_key = _strategy_of_mode_key()
+    tiers = live.get("tiers") if isinstance(live, Mapping) else None
+    tiers = tiers if isinstance(tiers, Mapping) else None
+    age = _live_age_s(live, now)
     for key in _MODE_KEYS:
         legal = _MODE_LEGAL[key]
-        raw = cfg.get(key) if key in cfg else None
-        readable = isinstance(raw, str) and raw in legal
+        boot = cfg.get(key) if key in cfg else None
+        boot_ok = isinstance(boot, str) and boot in legal
+        row_value = rows_table.get(key) if isinstance(rows_table, Mapping) and key in rows_table else None
         if key in pinned:
             source = "environment"
-        elif readable and rows_table is not None and key in rows_table and rows_table[key] == raw:
+        elif boot_ok and row_value == boot:
             source = "settings table"
-        elif readable and raw == DEFAULTS.get(key):
+        elif boot_ok and boot == DEFAULTS.get(key):
             source = "default"
-        elif readable:
+        elif boot_ok:
             source = "unknown origin (not the built-in default, not set in the environment)"
         else:
             source = "unknown"
+        note = ""
+        strategy = of_key.get(key)
+        tier = tiers.get(strategy) if tiers is not None and strategy is not None else None
+        is_live = tier is not None
+        if is_live:
+            word = _TIER_WORD.get(tier) if isinstance(tier, str) else None
+            readable = word is not None
+            raw = word if readable else tier
+            shown_age = f", read {age:g} s ago" if age is not None else ""
+            source = f"live tier (what /api/status serves{shown_age})"
+            if not boot_ok:
+                note = (f"The boot copy of this setting is {repr(boot)[:60]}, not a legal word; the live tier is "
+                        f"{tier}.")
+            elif boot != word:
+                said = (f"{tier} ({word})" if word != tier else tier) if readable else repr(tier)[:60]
+                note = (f"The boot copy of this setting says {boot}; the live tier is {said}. "
+                        f"The live tier is the one the engine applies.")
+        else:
+            readable = boot_ok
+            raw = boot
+            if strategy is not None:
+                source = f"boot value ({source}; the live tier has not been read yet)"
+            if boot_ok and isinstance(row_value, str) and row_value in legal and row_value != boot:
+                when = ("The bot re-reads a strategy's tier from the settings while it runs, so the row may already be "
+                        "in force; its live tier has not been read yet." if strategy is not None else
+                        "This mode is read when the bot starts, so the row takes effect at the next restart.")
+                note = f"The settings table row says {row_value}; the boot copy shown here says {boot}. {when}"
         out.append({
             "name": key, "env": f"TBOT_{key.upper()}", "kind": "mode",
             "state": raw if readable else "UNREADABLE", "value": raw if readable else None,
             "raw": None if readable else repr(raw)[:60],
             "source": source, "default": DEFAULTS.get(key), "legal": list(legal),
-            "rollback": f"TBOT_{key.upper()}={_MODE_ROLLBACK[key]}", "what": _MODE_WHAT[key]})
+            "live": is_live, "live_age_s": age if is_live else None, "note": note,
+            "rollback": (f"TBOT_{key.upper()}={_MODE_ROLLBACK[key]}" if _MODE_ROLLBACK[key] is not None else None),
+            "rollback_note": _mode_rollback_note(key),
+            "change_lines": [{"value": v, "line": f"TBOT_{key.upper()}={v}", "says": _MODE_VALUE_SAYS[key][v]}
+                             for v in legal],
+            "what": _MODE_WHAT[key]})
     return out
+
+
+def _mode_rollback_note(key: str) -> str:
+    """Why a mode has no single way-back line, and what its rollback is instead (``long_term_mode`` only)."""
+    if key != "long_term_mode":
+        return ""
+    try:
+        from tbot import config as c
+
+        rows = ", ".join(f"{k} {str(v).lower() if isinstance(v, bool) else v}"
+                         for k, v in c.LONG_TERM_ROLLBACK.items())
+    except Exception:                                  # pragma: no cover - a panel never raises
+        rows = "see LONG_TERM_ROLLBACK in config.py"
+    return ("shadow here would stop paper trading of long_term, not put a setting back. The documented rollback of "
+            f"the strategy is four other rows: {rows}.")
 
 
 def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
@@ -9784,7 +9911,7 @@ def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
         "available": True, "rows": rows, "counts": counts,
         "groups": _switch_groups(rows),
         # P-14 (RULES-13): the nine string modes, which no boolean row can show.
-        "modes": _switch_modes(cfg, pinned, rows_table),
+        "modes": _switch_modes(cfg, pinned, rows_table, _strategy_tiers_payload(state), now),
         "settings_copy_note": table_note,
         "cost_gate": _cost_gate_payload(cfg, env, rows_table),
         "computed_at": now.isoformat(),

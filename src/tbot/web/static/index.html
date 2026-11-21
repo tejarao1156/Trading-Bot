@@ -233,7 +233,7 @@
   /* The "not explained" list on Graphs: every row visible, no box to clip it. */
   .notexplained{overflow-x:auto}
   /* Switches panel (UI-2b). */
-  .sw-on{color:var(--good)}.sw-off{color:var(--dim)}.sw-unknown{color:var(--warn);font-weight:700}
+  .sw-on{color:var(--good)}.sw-off{color:var(--dim)}.sw-unknown{color:var(--warn);font-weight:700}.swmode{font-weight:600}
   td.swline{text-align:left;white-space:nowrap}td.swline code{font-size:10.5px;color:var(--fg)}
   td.swwhat{text-align:left;white-space:normal;min-width:220px}
   /* One table for each strategy (SEGREGATION step 4): a title, the rule that says which
@@ -6294,19 +6294,32 @@ function renderSwitchModes(modes){
   }
   const line=r=>{
     const unreadable=r.state==="UNREADABLE";
-    const cls=unreadable?"sw-unknown":"sw-on";
+    // A mode word is not an on-off state: "off" and "shadow" are drawn in the same neutral colour as "act" (W8). Only an
+    // unreadable value is drawn as a warning.
+    const cls=unreadable?"sw-unknown":"swmode";
     const shown=unreadable?`unreadable: ${r.raw==null?"no value":r.raw}`:r.state;
-    return `<tr><td title="${esc(r.env||"")}">${esc(r.name)}</td><td class="${cls}">${esc(shown)}</td>`
-      +`<td class="muted swsrc">${esc(r.source)}</td>`
+    const age=Number(r.live_age_s);
+    const live=r.live===true
+      ? `<div class="muted">live tier${r.live_age_s!=null&&isFinite(age)?`, read ${Math.round(age)} s ago`:""}</div>`:"";
+    const note=r.note?`<div style="color:var(--warn)">${esc(r.note)}</div>`:"";
+    const lines=Array.isArray(r.change_lines)?r.change_lines:[];
+    const back=r.rollback
+      ? `<div>Way back: <code>${esc(r.rollback)}</code></div>`
+      : `<div class="muted">No single line puts this back. ${esc(r.rollback_note||"")}</div>`;
+    const each=lines.map(c=>`<div><code>${esc(c.line)}</code> <span class="muted">${esc(c.says)}</span></div>`).join("");
+    return `<tr><td title="${esc(r.env||"")}">${esc(r.name)}</td><td class="${cls}">${esc(shown)}${live}</td>`
+      +`<td class="muted swsrc">${esc(r.source)}${note}</td>`
       +`<td class="muted swwhat">${esc(r.what||"")} <span>Legal values: ${esc((r.legal||[]).join(", "))}. `
       +`Built-in: ${esc(String(r.default))}.</span></td>`
-      +`<td class="swline"><code>${esc(r.rollback)}</code></td></tr>`;
+      +`<td class="swline">${back}${each}</td></tr>`;
   };
   el.innerHTML=`<div class="swgroup"><h3>String modes <span class="tag">${modes.length} settings</span></h3>`
-    +`<div class="cap">These are settings with a fixed set of words, not on-off switches. One row or one line sets each; `
-    +`a value that is not exactly a legal word is shown as unreadable.</div>`
+    +`<div class="cap">These are settings with a fixed set of words, not on-off switches. One row or one line sets each. `
+    +`The four strategy modes show the live tier the bot is using now. The loader lower-cases a word and replaces one it `
+    +`does not know with a safe word (and logs an error), so a typo in a TBOT_ line shows the replacement here, set by `
+    +`the environment. A value is shown as unreadable only when this process holds something that is not a legal word.</div>`
     +`<div class="scroll swbox"><table><thead><tr class="swcols"><th>Mode</th><th>Value</th><th>Set by</th>`
-    +`<th class="swl">What it does</th><th class="swl">To put it back, put this line in .env</th></tr></thead><tbody>`
+    +`<th class="swl">What it does</th><th class="swl">Lines for .env (each says what it does)</th></tr></thead><tbody>`
     +modes.map(line).join("")+`</tbody></table></div></div>`;
 }
 
