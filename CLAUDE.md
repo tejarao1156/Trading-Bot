@@ -3813,8 +3813,9 @@ fails if a cited `src/` file is missing.
   `NOT_TOO_STRICT`; `NOT_TOO_STRICT` needs two answers that decided. (9) S-C11: ten settings rows that
   differ from the default on purpose (`config.ACKNOWLEDGED_SHADOW_ROWS`, each at its value) are said as
   deliberate at INFO, once per boot, each with its own dated reason, and kept by a bare `--apply`, instead
-  of a stale-row WARNING every cycle (about 305 a day each, 53% of all WARNING lines;
-  `config_sync.apply_overlay` and `describe`). A row at another value, or a dial of `macd_rsi` or
+  of a stale-row WARNING every cycle (the gap register's figure, GA-B2: 11 settings warnings repeating 305
+  times a day each, 53% of the WARNING lines; not re-measured here; `config_sync.apply_overlay` and
+  `describe`). A row at another value, or a dial of `macd_rsi` or
   `signal_desk` whose strategy is set to `act`, is warned about as before, and one INFO line per boot names
   an entry that no longer matches. The once-per-boot memory (`config_sync._NAMED_ONCE`) also quiets the
   other INFO rows (documented rollbacks, auto-promoted rows) after their first line. The acknowledgement
@@ -3848,20 +3849,27 @@ fails if a cited `src/` file is missing.
   changed (the verifier compared `DEFAULTS`, `BOUNDS` and every pin dictionary of the base and this build:
   0 differences).
 
-  **Rollback.** No settings row and no switch: the commits, one per item, reverted with `git revert
-  --no-commit`. LEARN-9 `23ba1311`; LEARN-7 `347771b2` and `ae088d85`; PAPER-6 `f1258204`; RULES-3
-  `9532b3ca`; LEARN-3 `191b91db`, `b3090634`, `982d21fd`, `b2973bb1`, `0a1e6cf1`; LEARN-1 `8d8ea6a8`;
-  DATA-1 `79a12a87` and `722af3f0`; S-C11 `dcf3e26b`, `f64b7062`, `cb803e8e`, `4e48307a`; GA-D17 `994823c5`;
-  LEARN-4 `e8635244`; wording `02036c7f`. LEARN-3 alone is one function (`_split_by_filled_entry`
-  returning `(rows, [])`). S-C11 alone is deleting `ACKNOWLEDGED_SHADOW_ROWS` entries. **Deployment:** the
+  **Rollback.** No settings row and no switch; `git revert --no-commit`. The items are not independent
+  (each sequence below was applied to a clean copy of the join head, and the entry test does it again).
+  Alone and clean: RULES-3 `9532b3ca`; GA-D17 `994823c5`; the wording commit `02036c7f`. Items of several
+  commits revert newest first: LEARN-7 `ae088d85 347771b2`; LEARN-3 `0a1e6cf1 b2973bb1 982d21fd b3090634
+  191b91db`; S-C11 `4e48307a cb803e8e f64b7062 dcf3e26b`. The wording commit `02036c7f` also edits LEARN-9,
+  PAPER-6, LEARN-1, LEARN-4 and DATA-1, so it goes FIRST for any of them: LEARN-9 `02036c7f 23ba1311`;
+  PAPER-6 `02036c7f f1258204`; LEARN-4 `02036c7f e8635244`; LEARN-1 `02036c7f e8635244 8d8ea6a8` (LEARN-4
+  sits on LEARN-1); DATA-1 `02036c7f 722af3f0 79a12a87`. All 20 commits revert clean newest first:
+  `0a1e6cf1 ae088d85 02036c7f 4e48307a cb803e8e b2973bb1 722af3f0 982d21fd f64b7062 b3090634 e8635244
+  994823c5 dcf3e26b 79a12a87 8d8ea6a8 191b91db 9532b3ca f1258204 347771b2 23ba1311`. LEARN-3 alone is also
+  one function (`_split_by_filled_entry` returning `(rows, [])`); S-C11 alone is also deleting
+  `ACKNOWLEDGED_SHADOW_ROWS` entries. **Deployment:** the
   sidecar is a separate process and must be restarted for LEARN-7, DATA-1 and GA-D17 (`src/tbot/llm/`;
   it adds two imports, `tbot.compute.timeto` and `tbot.market_calendar`, both on the allowed list of the
   model-boundary test); the bot, for LEARN-9, LEARN-3, LEARN-1, LEARN-4, PAPER-6 and S-C11; the nightly
   loop applies RULES-3 from its first run. Nothing to clear. The independent verifier's verdict (21 Nov)
-  was VERIFIED WITH NOTES: 50 reinstated defects, 42 caught; the seven survivors are gaps in what a test
-  pins (the two wires of LEARN-4 in `recalibrate` and `restate_path_performance`, the `write_lock` around
-  the order read, the inclusive close of the DATA-1 window, and three of smaller weight), and one is an
-  equivalent mutant.
+  was VERIFIED WITH NOTES: 49 reinstated defects (50 runs with the control), 42 caught, 7 survive. Six are
+  gaps in what a test pins (the two LEARN-4 wires in `recalibrate` and `restate_path_performance`, the word
+  `unknown` kept in `exit_reasons`, the `write_lock` around the order read, the inclusive close of the DATA-1
+  window, and the value key of the once-per-boot memory) and one is an equivalent mutant (today taken as the
+  UTC date in `last_completed_session_day`).
 
   Files: `src/tbot/learning/tier_promotion.py`, `src/tbot/learning/calibration.py`,
   `src/tbot/learning/loop.py`, `src/tbot/shadow_learning/rules/frozen.py`,
