@@ -753,6 +753,82 @@ fails if a cited `src/` file is missing.
   `test_the_watchdog_thread_was_never_started`,
   `test_a_hung_watcher_request_held_the_loop_for_minutes` (N3b, above).
 
+- **Small fixes of the night build, 20-21 Nov 2026 (G5 DATA: RULES-1, DATA-9, LINT-1, PG-P11, three
+  canaries and two test repairs).** Text, a ledger column, the lint gate and tests. Group G5 DATA.
+
+  **The operator's words (Eastern time, copied from the session transcript on 21 Nov 2026).**
+  20 Nov 2026, 14:25:45 ET: "and all the gaps ou found in last 3 days add all and check later if any
+  fixed". 21:10:40 ET: "just do it, dont have to wait do reaseach and find all gaps". 22:06:19 ET:
+  "start implementation". 23:56:30 ET: "complete evetything dont ask for muy permission once agents are
+  free continue with remianing work". **Readings, said plainly.** (1) The first two messages are read
+  as the order to find every gap and add it to the plan. The gap hunt of that evening
+  (`docs/research/gap-hunt-2026-11-20/`) found the rows below, and he named none of them. (2) "start
+  implementation" is read as the go for the phase B rows of `docs/PLAN-2026-11-20-EVENING-BUILD.md`
+  only: the rows that need no word of his. The bot's reply of 22:07:49 ET said so. (3) His 23:56:30 ET
+  words are read as: go on with the rest of phase B and the second wave without asking; a change of a
+  paper setting still needs his word, one setting at a time (the bot's reply of 23:56:50 ET said so).
+  No gate was skipped: tests first, an adversarial review, a fix round, an independent verifier, then
+  the join.
+
+  **What changes, one line each.** (1) RULES-1 (`src/tbot/risk/r17_report.py`): the R17 boot line and the
+  Switches text said "This report is not after the close" for the 27 Jan 2027 report, which is at 16:05
+  ET, after the 16:00 close. The real reason is that the one-report allowance of R17-SAME-DAY ended on
+  Thu 22 Oct 2026 (`SAME_DAY_AUTHORISED_THROUGH`). The new `full_blackout_reason(event)` names the
+  reason in the order `same_day_cutoff` decides in: not an earnings report; dated after the allowance;
+  lands inside the session. **Text only:** `same_day_cutoff` and every rule are untouched (the diff of
+  `src/tbot/risk/` is that one file). (2) DATA-9 (`src/tbot/data/databento.py`): `_ledger_stamp` writes
+  each ledger window as aware UTC text, recorded "as the vendor read it": a bare day is that day's UTC
+  midnight, an unmarked time is recorded as the vendor reads it, text that is not a time is kept as
+  typed. What is SENT to the vendor is unchanged, so every request fingerprint and cache file is the
+  same (a test pins it). The 24 old rows are not rewritten. (3) LINT-1: `ruff check` at the root exits 0.
+  `test_selfcheck.py` had two import-style fixes; two frozen research scripts under
+  `docs/research/scripts/` get named `per-file-ignores` for six style codes (E401, E701, E702, F841, I001,
+  B023), not an exclude, so they still reproduce what `docs/research` quotes and an undefined name in them
+  still fails. (4) PG-P11 (`src/tbot/ops/cadence.py`): a gap whose stamp cannot be placed is still shown,
+  without day words; its date comes only from an aware stamp, else `None`, and `is_today` is `None`.
+  `/api/status` `cadence.last_gap` may now carry `is_today: null` and `date_et: null`; the page reads only
+  `.notice`. Latent: every stamp the monitor builds is aware. (5) Three canaries: the engine built from
+  `load_config(env={})` alone keeps proposing after a loss (paper) and halts (prod); the chain builder
+  from its module defaults holds six requests in the reader at once; and a fresh interpreter's `DEFAULTS`
+  and chain constants equal the suite's, except two documented differences. (6) Row 55 and row 7 are test
+  repairs: a path compared resolved under a linked `HOME`; and the test that the shadow bar changed the
+  set of real intents had compared `[] == []` at its one case (it now runs five cases, and a mutant that
+  lets the shadow bar into the real comparison passes the old shape and fails two of the new cases).
+
+  **Not claimed.** That the old Databento rows ARE UTC: the helper records a window as the vendor read
+  it and does not decide a zone for the typist, and what each old row was typed as was not verified
+  (section 1 calls a naive time an error; no ledger column is read by a decision). That the defaults
+  canary guards the shipped source: it compares this process with a fresh interpreter on the same source,
+  so a change to `DEFAULTS` inside `config.py` passes it by design; it names the key when a fixture or
+  `tests/conftest.py` leaves the suite in another world. The root-ruff test skips when `python -m ruff`
+  is not installed in the test interpreter, and fails on any other group's lint error: run it last.
+  RULES-1 does not change what R17 does.
+
+  **Not locked to paper in code, said plainly.** None of these has a setting or a pin; none reaches an
+  order.
+
+  **Rollback.** No settings row; each item is its own commit: RULES-1 `db886661`; LINT-1 `370439f2`;
+  PG-P11 `280416c8`; the canaries `d629ad93`; row 55 `a6110cea`; row 7 `6c08a1b4`; DATA-9 newest first
+  `5de349d3 4671a114 5a51028a` (`5a51028a` alone conflicts with the commits on top of it). **Deployment:**
+  restart the bot for RULES-1 and PG-P11.
+
+  Files: `src/tbot/risk/r17_report.py`, `src/tbot/data/databento.py`, `src/tbot/ops/cadence.py`,
+  `pyproject.toml`, `test_selfcheck.py`. Tests:
+  `tests/test_the_r17_text_named_the_wrong_reason_for_the_full_blackout.py`,
+  `tests/test_a_databento_window_was_stored_without_a_zone.py`,
+  `tests/test_the_root_ruff_check_was_not_clean.py`,
+  `tests/test_an_undated_gap_showed_no_earlier_day_prefix.py`,
+  `tests/test_canary_paper_halts_at_shipped_defaults.py`,
+  `tests/test_canary_chain_shipped_concurrency.py`,
+  `tests/test_canary_suite_defaults_match_shipped.py`,
+  `tests/test_rehearse_open_script.py`, `tests/test_desk_shadow_bar.py`. Tests named after the mistake:
+  `test_the_r17_text_named_the_wrong_reason_for_the_full_blackout`,
+  `test_a_databento_window_was_stored_without_a_zone`, `test_the_root_ruff_check_was_not_clean`,
+  `test_an_undated_gap_showed_no_earlier_day_prefix`,
+  `test_the_shipped_paper_desk_was_halted_by_a_loss`,
+  `test_the_shipped_chain_read_held_one_request_at_a_time`,
+  `test_the_suite_ran_in_a_world_the_bot_does_not`.
+
 ## 3. The model boundary
 
 - **Models generate hypotheses; code computes results.** No number a language

@@ -660,3 +660,34 @@ def test_the_watcher_entry_still_said_the_bars_lane_had_no_symbol_list():
     callers = [p for p in (ROOT / "src").rglob("*.py")
                if "shadow_bars_fetch(" in p.read_text() and p.name not in ("webull_quotes.py",)]
     assert [p.name for p in callers] == ["macd_rsi_watcher.py"], callers
+
+
+SMALL_LEAD = "- **Small fixes of the night build, 20-21 Nov 2026 (G5 DATA:"
+NIGHT["small"] = _entry(SMALL_LEAD, section_end="## 3. The model boundary")
+NIGHT_STANDARD.add("small")
+ROLLBACK_COMMITS["small"] = ("db886661", "370439f2", "280416c8", "d629ad93", "a6110cea", "6c08a1b4",
+                             "5de349d3", "4671a114", "5a51028a")
+
+
+@needs("G5")
+def test_the_small_fixes_entry_named_a_rule_or_a_line_the_code_does_not_have():
+    entry = NIGHT["small"]
+    from tbot.data.events import SAME_DAY_AUTHORISED_THROUGH
+    assert dt.date(2026, 10, 22) == SAME_DAY_AUTHORISED_THROUGH
+    assert "Thu 22 Oct 2026 (`SAME_DAY_AUTHORISED_THROUGH`)" in entry
+    assert dt.date(2026, 10, 22).strftime("%a") == "Thu"
+    assert "def full_blackout_reason(" in _source("src/tbot/risk/r17_report.py")
+    databento = _source("src/tbot/data/databento.py")
+    assert "def _ledger_stamp(" in databento and "def ledger_stamp(" not in databento
+    toml = _source("pyproject.toml")
+    for code in ("E401", "E701", "E702", "F841", "I001", "B023"):
+        assert code in toml, code
+    assert "docs/research/scripts/indicator_edge.py" in toml
+    for words in ("**Text only:** `same_day_cutoff` and every rule are untouched",
+                  "recorded \"as the vendor read it\"",
+                  "so a change to `DEFAULTS` inside `config.py` passes it by design",
+                  "what each old row was typed as was not verified",
+                  "RULES-1 does not change what R17 does",
+                  "`5a51028a` alone conflicts with the commits on top of it"):
+        assert words in entry, words
+    assert "is_today: null" in entry and "date_et: null" in entry
