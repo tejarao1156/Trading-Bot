@@ -1874,6 +1874,72 @@ def fill_spread_lines(conn: sqlite3.Connection, day: dt.date) -> list[str]:
     return spread_lines(load_fill_spreads(conn, day), day)
 
 
+def _is_overnight(trip: Any) -> bool:
+    """A lot opened on an earlier Eastern day than the one it closed on."""
+    return trip.opened_at.astimezone(ET).date() != trip.closed_at.astimezone(ET).date()
+
+
+def _lot_stats(label: str, lots: Sequence[Any], days: int | None = None) -> str:
+    """Wins, losses, average win and loss, the break-even win rate and the actual one for ``lots``, with the number
+    of independent hold windows beside the lots (RD20-1) and the floor word judged on the windows."""
+    if not lots:
+        return f"{label}: no lot."
+    wins = [t.net for t in lots if t.won]
+    losses = [-t.net for t in lots if not t.won]
+    windows = len(independent_windows(lots, opened=lambda t: t.opened_at, closed=lambda t: t.closed_at))
+    span = f" on {days} day{'' if days == 1 else 's'}" if days is not None else ""
+    text = (f"{label}: {len(lots)} lot{'' if len(lots) == 1 else 's'}{span}, {len(wins)} win{'' if len(wins) == 1 else 's'}, "
+            f"{len(losses)} loss{'' if len(losses) == 1 else 'es'}")
+    if wins and losses:
+        avg_win, avg_loss = sum(wins) / len(wins), sum(losses) / len(losses)
+        text += (f"; average win {_money(round(avg_win, 2))}, average loss {_money(round(avg_loss, 2))}; break-even "
+                 f"win rate {avg_loss / (avg_win + avg_loss):.1%} (the win rate at which these two averages net zero; "
+                 "not a forecast)")
+    elif wins:
+        text += f"; average win {_money(round(sum(wins) / len(wins), 2))}; no loser, so no break-even win rate"
+    elif losses:
+        text += f"; average loss {_money(round(sum(losses) / len(losses), 2))}; no winner, so no break-even win rate"
+    text += (f"; actual win rate {len(wins) / len(lots):.0%}; {windows} independent window{'' if windows == 1 else 's'} "
+             f"({floor_word(windows, 1)})")
+    return text + "."
+
+
+def break_even_lines(trips: Sequence[Any] | None, day: dt.date) -> list[str]:
+    """Break-even win rate, actual win rate and the operator Sells' net for the paper ``long_term`` lots, for the day
+    and leave-one-day-out (every other day) side by side (GA-C22, 19 Nov 2026). Overnight lots are a different
+    strategy and are left out of every figure and counted once, apart. Lots are those closed on the Webull venue and
+    tagged ``long_term``; the net is after fees. Evidence for a record: under 30 independent windows every figure is
+    insufficient, and a day's break-even rests on its own few lots."""
+    head = ("Break-even and operator Sells (paper long_term lots after fees; overnight lots are left out of every "
+            "figure and counted last; leave-one-day-out = every other day)")
+    if trips is None:
+        return [f"{head}: not read (no round trips were given)."]
+    mine = [t for t in trips if getattr(t, "venue", None) == "webull"
+            and str((t.why_bought or {}).get("strategy") or "") == "long_term"]
+    if not mine:
+        return [f"{head}: no closed long_term lot."]
+    same_day = [t for t in mine if not _is_overnight(t)]
+    overnight = [t for t in mine if _is_overnight(t)]
+    today = [t for t in same_day if t.closed_on == day]
+    other = [t for t in same_day if t.closed_on != day]
+
+    def operator(lots: Sequence[Any]) -> list[Any]:
+        return [t for t in lots if str((t.why_sold or {}).get("reason") or "") == OPERATOR_SELL_REASON]
+
+    def sells(lots: Sequence[Any]) -> str:
+        chosen = operator(lots)
+        return f"{len(chosen)} lot{'' if len(chosen) == 1 else 's'}, net {_money(round(sum(t.net for t in chosen), 2))}"
+
+    out = [head + ":",
+           f"  - {_lot_stats('Today, ' + format(day, '%a %d %b'), today)}",
+           f"  - {_lot_stats('Every other day', other, len({t.closed_on for t in other}))}",
+           f"  - Operator Sells (each lot sold at its own bid): today {sells(today)}; every other day {sells(other)}."]
+    if overnight:
+        out.append(f"  - Overnight lots, left out: {len(overnight)} lot{'' if len(overnight) == 1 else 's'}, net "
+                   f"{_money(round(sum(t.net for t in overnight), 2))}.")
+    return out
+
+
 ENTRY_QUOTE_KEYS = ("quote_age_s", "quote_stamp", "carried", "book_tier")
 """The keys G2's writer adds to ``meta.long_term`` of an entry order (RD20-4, 20 Nov 2026): how old the chain row's
 quote was at the pick, its stamp, whether the row was a carried warm-cache copy, and the band it came from (``hot``
@@ -2234,6 +2300,8 @@ class DayReview:
     """The drive's what-if rows by size of move and side (S-C4)."""
     spreads: Sequence[str] = ()
     """Entry and exit spread at the fill (GA-C17)."""
+    break_even: Sequence[str] = ()
+    """Break-even win rate and operator-Sell net, the day against every other day (GA-C22)."""
 
 
 # ---------------------------------------------------------------------------- the bot's own log
@@ -2633,7 +2701,7 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
             [r for r in drop_degraded(history, [*exclusion, *prior_windows])
              if strategy_of_row(r) == "opening_drive" and kind_of_row(r) == "what_if"],
             move_features, day),
-        spreads=spread_lines(fill_spreads, day))
+        spreads=spread_lines(fill_spreads, day), break_even=break_even_lines(round_trips, day))
 
 
 def _bump_or(conn: sqlite3.Connection, change: Change) -> dt.datetime:
@@ -2785,6 +2853,8 @@ def render_markdown(review: DayReview) -> str:
     for line in review.gradient:
         w(line if line.startswith("  ") else f"- {line}")
     for line in review.spreads:
+        w(line if line.startswith("  ") else f"- {line}")
+    for line in review.break_even:
         w(line if line.startswith("  ") else f"- {line}")
     w("")
     w("| Strategy | Kind | Stream | Rows | Contracts | Independent n | Wins | Net before fees (independent) | Raw net before fees (overlapping, overstates) | Unknown | Open | Left out (excluded window) | Sample |")
