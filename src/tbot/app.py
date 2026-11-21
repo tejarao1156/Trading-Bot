@@ -8137,6 +8137,33 @@ def _opening_drive_intents(
     )]
 
 
+UNRECORDED_ORDER_WITH_FILLS = (
+    "order %s (%s) not recorded in the trade ledger: the book holds fills a restart will not "
+    "replay until the venue reports them again")
+"""The ERROR for an order WITH fills that the ledger could not file (the book applied them): true, and
+the reason it stays an ERROR."""
+
+UNRECORDED_ORDER_NO_FILLS = (
+    "order %s (%s) filled nothing and its order event was not recorded in the trade ledger; the "
+    "book and every fill are unaffected")
+"""The WARNING for an order with NO fill that the ledger could not file (PAPER-1, 21 Nov 2026). The
+ERROR above was written for every unrecorded order and said fills a restart will not replay for a
+cancelled buy that filled nothing (live, 20 Nov 11:44 ET). `record_order` already treats a second
+write of an order already on file, with the same word and no fill, as the same fact (True): what
+reaches here is a different word for the same order, or a ledger that could not be read or written."""
+
+
+def _report_unrecorded_order(order) -> None:
+    """Say, at the right level, that ``record_order`` returned False for ``order``. Never raises."""
+    try:
+        text = UNRECORDED_ORDER_WITH_FILLS if getattr(order, "fills", None) else \
+            UNRECORDED_ORDER_NO_FILLS
+        log.log(logging.ERROR if getattr(order, "fills", None) else logging.WARNING, text,
+                getattr(order, "idempotency_key", "?"), getattr(order, "order_id", "?"))
+    except Exception:
+        log.debug("could not report an unrecorded order", exc_info=True)
+
+
 def _discovered_lessons(orders) -> list[tuple]:
     """``(order, first_new_fill, quantity)`` for each discovered ENTRY to learn.
 
@@ -8153,8 +8180,13 @@ def _discovered_lessons(orders) -> list[tuple]:
     for order in orders:
         meta = getattr(order.intent, "meta", None) or {}
         if meta.get("reconciled") or "confidence" not in meta:
-            log.info("a fill discovered at the venue on %s carries no recorded "
-                     "belief, so no lesson is written for it", order.order_id)
+            if order.fills:
+                log.info("a fill discovered at the venue on %s carries no recorded "
+                         "belief, so no lesson is written for it", order.order_id)
+            else:
+                # A discovered order that filled nothing (a cancelled buy) discovered no fill.
+                log.info("an order discovered at the venue on %s filled nothing and carries no "
+                         "recorded belief, so no lesson is written for it", order.order_id)
             continue
         keys = tuple(getattr(order, "fill_keys", ()) or ())
         new = [f for i, f in enumerate(order.fills or ())
@@ -12912,14 +12944,10 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
             _note_discovered_decision(conn, order, ladder=engine.ladder,
                                       underlying=config["symbol"])
         if not record_order(conn, order, underlying=config["symbol"]):
-            # The book has applied this order's fills and the ledger has not,
-            # so a restart replays a book without them. `record_order` only
-            # logs a WARNING and returns False; that result used to be thrown
-            # away here, which left one WARNING as the whole record.
-            log.error("order %s (%s) not recorded in the trade ledger: the book "
-                      "holds fills a restart will not replay until the venue "
-                      "reports them again", order.idempotency_key,
-                      order.order_id)
+            # `record_order` only logs a WARNING and returns False; that result used to be thrown
+            # away here, which left one WARNING as the whole record. What it means depends on the
+            # order: with fills, the book has applied them and the ledger has not (PAPER-1).
+            _report_unrecorded_order(order)
 
     def _known_order_key(order_id: str) -> str | None:
         """What key this ledger already filed a venue order under, if any.
