@@ -348,6 +348,12 @@ def test_the_bots_tape_reader_and_the_reviews_read_one_file_two_ways(tmp_path):
 
 
 # ------------------------------------------------------------------------------------------ the pass
+@pytest.fixture(autouse=True)
+def _every_test_hears_the_pass_say_its_errors_once(monkeypatch):
+    """The pass logs a standing fault once per process; each test starts with nothing said."""
+    monkeypatch.setattr(bm, "_SAID", set(), raising=False)
+
+
 @pytest.fixture()
 def conn(tmp_path):
     c = connect(tmp_path / "tbot.sqlite3")
@@ -807,3 +813,44 @@ def test_the_coverage_row_took_a_word_it_does_not_define_or_a_naive_stamp(conn):
     assert len(got.detail) == store.COVERAGE_DETAIL_CHARS
     conn.execute("DROP TABLE big_move_coverage")
     assert store.record_coverage(conn, DAY, status="ran", moves=0, tape_rows=0, detail=None, ran_at=stamp) is False
+
+
+# ------------------------------------------------------------------------------------------ second verification
+def test_the_marker_followed_the_configured_data_dir_and_never_the_real_home(tmp_path, conn, monkeypatch):
+    """N5 of the second verification: a file ``big_moves_nightly.json`` appeared in the LIVE data folder. The marker is written to
+    ``<config["data_dir"]>/big_moves_nightly.json`` and nowhere else, whatever HOME is."""
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    data = _data_dir(tmp_path)
+    note = bm.maybe_run_nightly(conn, {"data_dir": str(data)}, now=SESSION.close + dt.timedelta(minutes=1))
+    assert note is not None
+    assert (data / bm.STATE_FILE).is_file()
+    assert not home.exists() and not (home / ".trading-bot").exists(), "something was written under HOME"
+    assert bm.last_run_date(data) == DAY
+
+
+def test_a_config_with_no_data_dir_fell_back_to_the_real_home(tmp_path, conn, monkeypatch, caplog):
+    """N5, the cause: ``config.get("data_dir") or Path.home() / ".trading-bot"``. A call with no ``data_dir`` in its config (a
+    probe, a test) wrote the marker into the live bot's data folder. There is no fallback: with no data directory nothing is
+    covered, nothing is written anywhere and the error is logged."""
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    for config in ({}, {"data_dir": ""}, {"data_dir": None}, {"data_dir": 5}):
+        with caplog.at_level(logging.ERROR):
+            assert bm.maybe_run_nightly(conn, config, now=SESSION.close + dt.timedelta(minutes=1)) is None, config
+    assert "no data_dir" in caplog.text
+    assert not home.exists(), "a pass with no data directory wrote under HOME"
+    assert store.load_day(conn, DAY) == [] and _coverage(conn) is None
+
+
+def test_the_big_move_modules_name_no_real_data_folder():
+    """N5: neither module may spell the live data folder or ask for the home directory (the cause was a fallback to it)."""
+    from pathlib import Path
+
+    import tbot.research.big_moves as research_module
+    import tbot.storage.big_moves as storage_module
+
+    for module in (research_module, storage_module):
+        text = Path(module.__file__).read_text(encoding="utf-8")
+        for banned in (".trading-bot", "Path.home", "expanduser", "os.environ"):
+            assert banned not in text, (module.__name__, banned)

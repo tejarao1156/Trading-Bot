@@ -507,6 +507,17 @@ def _closed_sessions(after: dt.date | None, now: dt.datetime) -> list[dt.date]:
     return sorted(out)
 
 
+_SAID: set[str] = set()
+
+
+def _say_once(key: str, text: str) -> None:
+    """Log an error the first time this process meets it, never again: the pass is called every cycle and a standing fault must
+    not write a line (or a traceback) a minute."""
+    if key not in _SAID:
+        _SAID.add(key)
+        log.error("%s", text)
+
+
 def maybe_run_nightly(conn: sqlite3.Connection, config: Mapping[str, Any], *, now: dt.datetime) -> str | None:
     """Cover the next closed session this pass has not covered. Returns the pass's one-line note, or ``None`` when nothing
     is due. Never raises: a naive ``now`` is an error that is logged and covers nothing (never read as UTC), and any other
@@ -528,7 +539,11 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: Mapping[str, Any], *, no
             log.error("big moves: the pass was called with a naive clock; nothing is covered (a naive time is never read "
                       "as UTC)")
             return None
-        data_dir = config.get("data_dir") or str(Path.home() / ".trading-bot")
+        data_dir = config.get("data_dir")
+        if not isinstance(data_dir, str) or not data_dir:
+            _say_once("no-data-dir", "big moves: the configuration has no data_dir; nothing is covered and nothing is written "
+                      "(there is no fallback to a default folder: the marker follows the configured data directory only)")
+            return None
         state = _read_state(data_dir)
         done = last_run_date(data_dir)
         pending = _closed_sessions(done, now)
@@ -571,7 +586,9 @@ def _count_failed_attempt(config: Mapping[str, Any], why: str, *, target: dt.dat
     if target is None:
         return None
     try:
-        data_dir = config.get("data_dir") or str(Path.home() / ".trading-bot")
+        data_dir = config.get("data_dir")
+        if not isinstance(data_dir, str) or not data_dir:
+            return None
         state = _read_state(data_dir)
         key = target.isoformat()
         n = state["attempts"].get(key, 0) + 1
