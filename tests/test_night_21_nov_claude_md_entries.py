@@ -610,3 +610,53 @@ def test_stocktwits_was_called_off_when_the_source_list_still_asks_it():
     spec = next(s for s in NEWS_SOURCES if s.name == "stocktwits")
     assert spec.enabled is False
     assert spec.note.startswith("DISABLED")
+
+
+NIGHT["chain_rank7"] = _para("*Amended 21 Nov 2026 (gap audit rank 7, G5 DATA; record only).*")
+ROLLBACK_COMMITS["chain_rank7"] = ("a2a2e5ba", "c5d398b8")
+NIGHT["watcher_30b"] = _para("*Amended 21 Nov 2026 (row 30b, G5 DATA).*")
+ROLLBACK_COMMITS["watcher_30b"] = ("b262858e",)
+
+
+@needs("G5")
+def test_the_warm_batches_line_was_said_to_say_lost_or_to_change_a_request():
+    """The new line says "no row returned", not "lost". It sends and changes nothing. The keys and the
+    format the amendment names are the ones in `webull_chain.py`."""
+    entry = NIGHT["chain_rank7"]
+    source = _source("src/tbot/data/webull_chain.py")
+    for key in ("warm_batches_sent", "warm_batches_answered", "warm_batches_no_row", "prio_batches_sent",
+                "prio_batches_no_row", "rest_asked", "rest_answered", "rest_batches_sent",
+                "rest_batches_no_row", "rest_rows"):
+        assert f"`{key}`" in entry, key
+        assert f'"{key}": None' in source, key
+    assert "webull_chain: warm batches: sent %d, answered %d, no row returned %d; priority: " in source
+    for words in ("Ten new `last_cycle_stats` keys", "each is `None` until the warm pass has run",
+                  "changes no order of asking, no cap, no concurrency, no retry, no timeout and no "
+                  "breaker", "byte for byte as before",
+                  "a timeout, an empty vendor answer and a worker that raised are not told apart, so the "
+                  "line does not say \"lost\"", "(newest first: oldest first conflicts)",
+                  "`test_the_warm_batches_line_matches_none_of_the_monitors_patterns`"):
+        assert words in entry, words
+    assert "lost" not in re.findall(r"warm batches: sent[^\"]*", source)[0]
+
+
+@needs("G5")
+def test_the_watcher_entry_still_said_the_bars_lane_had_no_symbol_list():
+    entry = NIGHT["watcher_30b"]
+    quotes = _source("src/tbot/data/webull_quotes.py")
+    assert re.search(r'^SHADOW_BARS_SYMBOLS = \("TSLA",\)$', quotes, re.M)
+    assert "symbol not in SHADOW_BARS_SYMBOLS" in quotes
+    for words in ("The bars lane has no symbol allow-list",
+                  "The lane now lists its symbols. `SHADOW_BARS_SYMBOLS` is `(\"TSLA\",)`",
+                  "returns `None` before any request for any other symbol: an exact match, no case "
+                  "folding, and nothing counted against the breaker",
+                  "The text above stays as the record of 20 Nov",
+                  "**Not locked to paper in code, said plainly:**",
+                  "only `macd_rsi_watcher.py` calls this function, with \"TSLA\""):
+        assert words in entry, words
+    # The old sentence is still in the entry, as the record, and the old pin of the 20 Nov test holds.
+    assert "a category that is not listed is not asked" in _entry(
+        "- **MACD/RSI watcher, 20 Nov 2026:", section_end="## 3. The model boundary")
+    callers = [p for p in (ROOT / "src").rglob("*.py")
+               if "shadow_bars_fetch(" in p.read_text() and p.name not in ("webull_quotes.py",)]
+    assert [p.name for p in callers] == ["macd_rsi_watcher.py"], callers

@@ -515,6 +515,24 @@ fails if a cited `src/` file is missing.
   Nov 2026 (the brief `ROW47-unknown-gaps-2026-11-21.md` in `docs/audit/research/`, local only). Pinned by
   `tests/test_night_21_nov_claude_md_entries.py`.
 
+  *Amended 21 Nov 2026 (gap audit rank 7, G5 DATA; record only).* One INFO line is added to the
+  chain's log, written by `_log_warm_batches` once in a read that ships a book: `webull_chain: warm
+  batches: sent S, answered A, no row returned N; priority: asked, answered, batches, no row
+  returned; rest: asked, answered, batches, no row returned; rows held: priority P, rest R`. Ten new
+  `last_cycle_stats` keys carry the same counts (`warm_batches_sent`, `warm_batches_answered`,
+  `warm_batches_no_row`, `prio_batches_sent`, `prio_batches_no_row`, `rest_asked`, `rest_answered`,
+  `rest_batches_sent`, `rest_batches_no_row`, `rest_rows`); each is `None` until the warm pass has run
+  (unknown is not zero). The line sends no request and changes no order of asking, no cap, no
+  concurrency, no retry, no timeout and no breaker. The three lines the data-quality monitor reads, and
+  `hot coverage`, are byte for byte as before, and the new line matches none of the monitor's patterns (a
+  test copies them). "No row returned" means that none of a batch's symbols came back: a timeout, an
+  empty vendor answer and a worker that raised are not told apart, so the line does not say "lost".
+  **Not claimed:** why a batch came back empty; the age and the survivors of the pick (they are in the
+  order meta of RD20-4, section 4, because the pick is made outside the builder). **Rollback:** no
+  settings row; revert `a2a2e5ba` and then `c5d398b8` (newest first: oldest first conflicts). Test:
+  `tests/test_a_lost_warm_batch_left_no_record.py` (`test_a_lost_warm_batch_left_no_record`,
+  `test_the_warm_batches_line_matches_none_of_the_monitors_patterns`).
+
 - **MACD/RSI watcher, 20 Nov 2026: SPY and QQQ removed (N13) and a wall on its bars request (N3b);
   record only; not locked to paper in code.**
 
@@ -633,6 +651,21 @@ fails if a cited `src/` file is missing.
   `test_a_second_watcher_request_was_sent_while_the_first_still_hung`,
   `test_the_rollback_argument_still_wrapped_the_reader`,
   `test_a_learned_reading_with_one_closed_bar_raised`.
+
+  *Amended 21 Nov 2026 (row 30b, G5 DATA).* One sentence of this entry no longer holds: "The bars
+  lane has no symbol allow-list, so "a category that is not listed is not asked" is true for `US_ETF`
+  only: `shadow_bars_fetch("SPY", category="US_STOCK")` would still reach the SDK, and nothing calls
+  it." The lane now lists its symbols. `SHADOW_BARS_SYMBOLS` is `("TSLA",)` in
+  `src/tbot/data/webull_quotes.py`, and `shadow_bars_fetch` returns `None` before any request for any
+  other symbol: an exact match, no case folding, and nothing counted against the breaker. The one
+  existing test that reads the recorded SPY and QQQ answer through the real parser widens the list for
+  itself with `monkeypatch`. The text above stays as the record of 20 Nov. **Not locked to paper in
+  code, said plainly:** the list is a module constant, with no setting and no pin, as the other
+  constants of this entry are. **Not claimed:** that nothing else can reach the bars endpoint; only
+  `macd_rsi_watcher.py` calls this function, with "TSLA". **Rollback:** revert `b262858e` (clean on its
+  own). Tests: `tests/test_the_watcher_lane_asked_for_a_symbol_other_than_tsla.py` and the changed
+  `tests/test_macd_rsi_watch_bars.py`; `test_the_watcher_lane_asked_for_a_symbol_other_than_tsla` is
+  named after the mistake.
 
 - **Loop timing, 20 Nov 2026: a line that names the step that made a cycle late (N2) and a time
   budget for the record-only steps after the tick (N3a); not locked to paper in code.**
