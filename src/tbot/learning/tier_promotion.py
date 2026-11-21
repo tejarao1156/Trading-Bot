@@ -47,6 +47,7 @@ from collections.abc import Mapping
 from tbot.compute.timeto import market_date
 from tbot.market_calendar import is_trading_day
 from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS
+from tbot.storage.db import write_lock
 from tbot.storage.shadow import (
     PredictionRow,
     all_degraded_windows,
@@ -354,14 +355,18 @@ def _filled_entry_orders(conn: sqlite3.Connection, strategy: str
     ``meta.strategy`` (an exit order carries none, and another strategy's order is not this
     one's). ``None`` is "unknown", which the caller must not read as "filled"."""
     try:
-        found = conn.execute(
-            "SELECT e.order_id, c.occ_symbol, e.occurred_at "
-            "  FROM fill f "
-            "  JOIN order_events e ON e.order_id = f.order_id AND e.seq = 0 "
-            "  JOIN option_contract c ON c.contract_id = f.contract_id "
-            " WHERE f.qty > 0 AND json_valid(e.payload_json) "
-            "   AND json_extract(e.payload_json, '$.meta.strategy') = ?",
-            (strategy,)).fetchall()
+        # Under the write lock, as every other reader of the ledger's shared connection is
+        # (`ledger_join._decision_of_order`: two statements on one connection at once gave rows
+        # with the wrong shape). Reentrant, so a caller that holds it already is not blocked.
+        with write_lock():
+            found = conn.execute(
+                "SELECT e.order_id, c.occ_symbol, e.occurred_at "
+                "  FROM fill f "
+                "  JOIN order_events e ON e.order_id = f.order_id AND e.seq = 0 "
+                "  JOIN option_contract c ON c.contract_id = f.contract_id "
+                " WHERE f.qty > 0 AND json_valid(e.payload_json) "
+                "   AND json_extract(e.payload_json, '$.meta.strategy') = ?",
+                (strategy,)).fetchall()
     except sqlite3.Error:
         log.warning("tier_promotion: the order ledger could not be read, so no %s prediction "
                     "row can be shown to have had a filled entry order; none is counted",
