@@ -8565,6 +8565,33 @@ def _long_term_direction(*, config: dict, bar_stage, venue_status,
                                     venue_is_remote=venue_is_remote)
 
 
+CHAIN_HOT_MAX_DTE_PAPER = 21
+"""The hot band's last day to expiry on a non-prod profile: the value ``build`` hands the chain builder
+(``SelectionBand(hot_max_dte=21)``, 17 Nov 2026 mitigation). A prod profile keeps the dataclass's own
+default (45). Read ONLY by :func:`_chain_book_tier`, which labels an order's quote; the band itself is
+built where it always was, and ``tests/test_an_entry_order_left_no_trace_of_the_quote_it_was_priced_from.py``
+builds the application and fails if the two ever differ."""
+
+
+def _chain_book_tier(source: str | None, dte: int | None, config: Mapping[str, Any]) -> str | None:
+    """``"hot"`` or ``"warm"``: the tier of the chain book a contract with ``dte`` days to expiry sits
+    in, for the record on an entry order (RD20-4, 20 Nov 2026). ``None`` when the book is not the Webull
+    chain (no other source has tiers: unknown is not hot) or the days are not a count.
+
+    The comparison is the builder's own (``0 <= dte <= band.hot_max_dte``, ``webull_chain``). Record
+    only: nothing reads it back into a decision. Never raises."""
+    try:
+        if source != WEBULL_CHAIN_SOURCE_NAME:
+            return None
+        if isinstance(dte, bool) or not isinstance(dte, int) or dte < 0:
+            return None
+        hot_max = (SelectionBand().hot_max_dte if config.get("profile") == "prod"
+                   else CHAIN_HOT_MAX_DTE_PAPER)
+        return "hot" if dte <= hot_max else "warm"
+    except Exception:
+        return None
+
+
 def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: dict,
                        state: DashboardState, log: LongTermLog, asof: dt.date,
                        bar_stage=None) -> list[OrderIntent]:
@@ -8628,6 +8655,7 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
         return []
     cost = long_term_contract_cost(quote)
     target = profile.take_profit_fraction * quote.ask * 100.0
+    quote_age = snapshot.quote_age_for(quote)
     intent = OrderIntent(
         legs=[Leg(quote=quote, side=Side.BUY)],
         quantity=1,
@@ -8636,7 +8664,7 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
         limit_price=quote.ask,
         submitted_at=snapshot.ingest_ts,
         profit_target=target,
-        quote_age_s=snapshot.quote_age_for(quote),
+        quote_age_s=quote_age,
         underlying_age_s=underlying_age_s(snapshot, state, result.at),
         meta={"strategy": LONG_TERM, "carried_by": LONG_TERM, "event_class": LONG_TERM,
               "direction": direction,
@@ -8665,7 +8693,19 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
                             "target_dte": profile.target_dte, "delta": quote.delta,
                             "cost": cost, "spread_fraction": quote.spread_fraction,
                             "fires_today": fires, "fires_cap": cap,
-                            "why": direction_reading.why},
+                            "why": direction_reading.why,
+                            # RD20-4 (20 Nov 2026), record only: what the order was priced from, so
+                            # cancels per fill by quote age and by chain tier can be read from
+                            # `order_events` (the intent's own `quote_age_s` is an attribute and never
+                            # reached the payload). `quote_stamp` is `OptionQuote.fetched_at` (the start of
+                            # the read that fetched the row) as ISO text; `carried` is the quote's flag as
+                            # it is (None: the source never says, not "not carried"); `book_tier` is None
+                            # for any book but the Webull chain.
+                            "quote_age_s": quote_age,
+                            "quote_stamp": (quote.fetched_at.isoformat()
+                                            if quote.fetched_at is not None else None),
+                            "carried": quote.carried,
+                            "book_tier": _chain_book_tier(snapshot.source, quote.dte(asof), config)},
               "factors": {LONG_TERM: 1.0}},
     )
     say(f"proposed {quote.occ_symbol} at ${quote.ask:.2f} (direction {direction}, cost "
