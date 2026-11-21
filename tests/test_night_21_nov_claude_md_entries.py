@@ -1548,3 +1548,22 @@ def test_the_correction_and_the_float_were_written_as_measured_when_they_were_no
         in FRIDAY_AMENDED
     assert (ROOT / "docs/research/gap-hunt-2026-11-20/refute-B.md").exists()
     assert "the branch `ll/p21-w2-money` fixes it and is not in this join" in NIGHT["review"]
+
+
+def test_the_data4_entry_was_not_written():
+    """DATA-4 (2027 FOMC rows, per-family macro alarm): the entry exists in section 4, names its real files and tests,
+    says plainly that no BLS date was added, and gives the first refusal it changes."""
+    start = CLAUDE.index("*Macro calendar 2027 and the per-family alarm (DATA-4, 21 Nov 2026)")
+    entry = CLAUDE[start:CLAUDE.index("*Long-term strategy, 2026-10-27 (LONG-TERM)", start)]
+    for words in ("\"start implementation\" (Fri 20 Nov 2026, 22:06:19 ET)", "Wed 17 Mar 2027 13:30 ET",
+                  "Not added: any CPI or jobs-report date for 2027", "from 08:30:00 on Fri 4 Dec 2026",
+                  "Not locked to paper in code"):
+        assert words in " ".join(entry.split()), words
+    for path in ("src/tbot/data/events.py", "tests/test_macro_calendar.py",
+                 "tests/test_macro_schedule_running_out_had_no_coverage_check.py", "tests/test_event_calendar.py",
+                 "tests/test_calendar_coverage_check_had_no_caller_in_the_trading_loop.py"):
+        assert f"`{path}`" in entry and (ROOT / path).exists(), path
+    for name in ("test_fomc_rows_silenced_the_cpi_calendar_alarm", "test_fomc_rows_silenced_the_jobs_calendar_alarm",
+                 "test_the_two_family_alarm_sentence_fits_in_a_refusal_row"):
+        assert name in entry
+        assert any(name in f.read_text() for f in (ROOT / "tests").glob("test_*.py")), name

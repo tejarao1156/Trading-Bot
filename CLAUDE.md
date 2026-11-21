@@ -1404,6 +1404,58 @@ fails if a cited `src/` file is missing.
   (`SAME_DAY_AUTHORISED_THROUGH` 22 Oct 2026, from his "Tue and Wed until 14:00 and Thu"): a
   later report gets the full blackout until the operator renews it. Detail, trace and tests:
   `docs/r17-same-day.md`.
+  *Macro calendar 2027 and the per-family alarm (DATA-4, 21 Nov 2026), not locked to paper in code:* the operator's words, Eastern
+  time: "start implementation" (Fri 20 Nov 2026, 22:06:19 ET), read as the go for the phase B rows of
+  `docs/PLAN-2026-11-20-EVENING-BUILD.md`, of which this is one. A reading: he named neither the calendar nor DATA-4. The
+  FOMC rows need no decision of his; the BLS rows do (below).
+  **What was wrong.** `MACRO_SCHEDULE` held 2026 only, and its last entry was the CPI of Thu 10 Dec 2026. The next FOMC statement,
+  Wed 27 Jan 2027, had no row, and from 10 Dec 08:30 ET the engine would have logged `CALENDAR_STALE` on every cycle.
+  **What changes.** (1) Eight 2027 FOMC statement rows, read from `federalreserve.gov/monetarypolicy/fomccalendars.htm` on
+  20 Nov 2026 at 23:58 ET (the page's "Last Update" is 18 Nov 2026): 27 Jan, 17 Mar, 28 Apr, 9 Jun, 28 Jul, 15 Sep, 27 Oct,
+  17 Nov 2027, 14:00 ET, `confirmed` true for the DATE, source and caveat in each row (`_FOMC_SOURCE_2027`). Each row's
+  window is the 2026 window (13:30 to 15:30 ET, R17's macro branch refuses a new position inside it). **The first refusal these
+  rows change is Wed 17 Mar 2027 13:30 ET:** the 27 Jan statement shares its day with Tesla's Q4 2026 earnings entry, whose
+  window already refuses all of it in both `earnings_blackout_mode` values (`SAME_DAY_AUTHORISED_THROUGH` is 22 Oct 2026). **On
+  today's calendar the rows change no allow/refuse minute at all:** R17 already refuses every new position from Thu 28 Jan 2027
+  16:06 ET because the Tesla earnings schedule ends at its unconfirmed Q4 2026 entry; the rows change only the reason text on the
+  seven 2027 windows after that, and bite the day that schedule is refreshed. (2) `macro_schedule_coverage` judges each family
+  (FOMC, CPI, jobs report) on its own. It asked whether ANY macro entry was ahead; with the FOMC rows alone in a second year that
+  read "covered to Nov 2027" and silenced the alarm for the CPI and jobs calendars, which end in December 2026
+  (`test_fomc_rows_silenced_the_cpi_calendar_alarm`). The alarm now names each family that ran out, in one short clause each and
+  one how-to-clear hint, under one `CALENDAR_STALE:` prefix (387 characters for CPI and jobs; the refusal row keeps 1,000
+  characters since G3's H5, and both families sit inside the first 400), and fires when the FIRST family ends: from 08:30:00 on Fri 4 Dec 2026 (jobs), six days before the CPI of 10 Dec.
+  (3) Tests: the trading-year share of weekdays a macro window may touch is counted per calendar year (same 0.15 limit; a full
+  year is 32 of 261, 12.3 percent); each row's source must carry the read date of its own year and family; the 2026-only
+  research-list comparison reads the 2026 rows; the real calendar's gap is pinned in one section of the coverage test file that
+  is deleted when the BLS rows land.
+  **Not added: any CPI or jobs-report date for 2027.** bls.gov answered a neutral fetch with HTTP 403 on 20 Nov 2026 (robots.txt
+  included) and none of its 2027 dates was read. Unknown is not a date. Those two calendars end on 4 Dec and 10 Dec 2026, and
+  the alarm says so. A person reads `bls.gov/schedule/news_release/cpi.htm` and `.../empsit.htm` in a browser and sends the
+  dates (or approves the Internet Archive route; the 3 Oct 2026 brief's open decision). Each row's source then says who read
+  it and when. This is the operator's to settle before 4 Dec.
+  **Not claimed.** That the 2027 dates are final: the Fed calls each tentative until confirmed at the meeting before it, and
+  the rows are `confirmed` true, which is what stops the alarm from noticing a meeting that moved; nothing reminds anyone to
+  read the page again after each meeting. That 14:00 ET is the 2027 release minute: it is the Fed's practice, not a figure
+  on that page, and no statement page was fetched. That 27 Oct 2027 carries an ordinary statement: the page labels it a
+  "Monetary Policy Strategy Meeting". That the 13:30 to 15:30 window is right or measured: it is the 2026 choice, unchanged
+  (`MACRO_NOTE`). That anything warns before 4 Dec: every macro row is `confirmed`, so no lead-time warning exists, and the
+  first notice is the first stale cycle. Any edge. **Not locked to paper in code:** the calendar and R17's macro branch apply to
+  every profile, as they did; there is no settings row. **Known effects, from 08:30:00 on 4 Dec 2026 until the BLS rows exist:**
+  the engine writes the macro `CALENDAR_STALE` line on every cycle (about 8,640 extra WARNING lines and refusal rows over the six
+  days to 10 Dec, and `errors 1` on every cycle summary); the page's calendar chip shows the lapse; the flip shadow reads the
+  sessions of 4, 7, 8 and 9 Dec as `event_status_unknown` (record only; the stratum is derived at read time and reverts when the
+  rows land). None refuses an order.
+  **Rollback needs no settings row.** Revert the commits from the top down, newest first, as far as you want to go: the nine
+  commits of the branch are listed in `HANDOFF.md` section 1; the rows are `ae24167d`, and the fix commits above it depend on them
+  (revert those first). Reverting the alarm while the rows stay puts the silenced-alarm mistake back, and its tests fail. There is
+  nothing to clear at deployment; merge, then restart at any time (no decision changes before 17 Mar 2027 13:30 ET).
+  Files: `src/tbot/data/events.py`, `tests/test_macro_calendar.py`, `tests/test_macro_schedule_running_out_had_no_coverage_check.py`,
+  `tests/test_event_calendar.py`, `tests/test_calendar_coverage_check_had_no_caller_in_the_trading_loop.py`. Tests named after the
+  mistake: `test_fomc_rows_silenced_the_cpi_calendar_alarm`, `test_fomc_rows_silenced_the_jobs_calendar_alarm`,
+  `test_a_passed_row_with_no_family_name_is_stale_beside_a_future_fomc_row`,
+  `test_the_two_family_alarm_sentence_fits_in_a_refusal_row`, `test_rows_of_one_year_read_on_two_days_are_both_honest`,
+  `test_the_macro_calendar_alarm_is_not_vacuous`, `test_the_macro_calendar_does_not_eat_the_trading_year` (per year),
+  `test_two_copies_of_the_2026_bls_dates_drifted_apart`.
   *Long-term strategy, 2026-10-27 (LONG-TERM), paper account only:* the operator's words, as he
   wrote them: "looks like the strategies which we're using is not working. Let's go for
   long-term strategy where you can buy max, you can use per contract as $1,000 and we can have
