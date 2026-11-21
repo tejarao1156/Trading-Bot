@@ -44,6 +44,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from tbot.compute.timeto import market_date
 from tbot.llm.jev_inputs import Unreadable
 from tbot.market_calendar import session_for
 
@@ -70,6 +71,7 @@ __all__ = [
     "ShadowFireNote",
     "Unreadable",
     "gex_regime_of",
+    "last_completed_session_day",
     "market_detail_summary",
     "move_bucket_of",
     "opening_drive_fires_on",
@@ -221,6 +223,31 @@ def _aware_instant(text: object) -> dt.datetime | None:
     except ValueError:
         return None
     return parsed if parsed.tzinfo is not None else None
+
+
+def last_completed_session_day(now: dt.datetime) -> dt.date | None:
+    """The date of the last regular session that is COMPLETE at ``now``, from the exchange
+    calendar, or ``None`` when none is found within two weeks (L1 of the G4 review, 20 Nov 2026).
+
+    ``now`` is today's session once ``now`` is at or after its close; before the open and during
+    the session it is the session before (a Monday gives the Friday, the day after a holiday gives
+    the session before it, a half day closes at 13:00). The council runs once a trading day on the
+    first pass after midnight Eastern, and ``price_action(today)`` read a day that had not
+    happened: no row, no market line. A caller that runs outside the session asks this for the day
+    to summarise and names that day in what it says. A naive ``now`` is an error, never UTC
+    (CLAUDE.md section 1)."""
+    if now.tzinfo is None:
+        raise ValueError("last_completed_session_day: now must be tz-aware")
+    today = market_date(now)
+    session = session_for(today)
+    if session is not None and now >= session.close:
+        return today
+    cursor = today - dt.timedelta(days=1)
+    for _ in range(14):
+        if session_for(cursor) is not None:
+            return cursor
+        cursor -= dt.timedelta(days=1)
+    return None
 
 
 def _finite(value: object) -> float | None:
