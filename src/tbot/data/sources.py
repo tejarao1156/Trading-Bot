@@ -39,11 +39,13 @@ from tbot.data.fetch import (
     BOT_USER_AGENT,
     BROWSER_COMPATIBLE_USER_AGENT,
     SEC_USER_AGENT,
+    TIER_ONE_FORBIDDEN_HOLD_S,
     Fetcher,
     FetchResult,
 )
 from tbot.data.news import (
     _REDIRECTOR_HOSTS,
+    TIER1,
     NewsItem,
     TimestampKind,
     TimestampPrecision,
@@ -2339,7 +2341,9 @@ def _poll_one(fetcher: Fetcher, spec: SourceSpec,
     # worth keeping.
     streak_before = _EMPTY_STREAK.get(spec.name, 0)
     result = fetcher.get(spec.url, source=spec.name, headers=spec.headers,
-                         now=now, conditional=streak_before == 0)
+                         now=now, conditional=streak_before == 0,
+                         forbidden_hold_s=(TIER_ONE_FORBIDDEN_HOLD_S if spec.name in TIER1
+                                           else None))
     if result.not_due or not result.ok:
         return result, None
     if result.unchanged and streak_before == 0:

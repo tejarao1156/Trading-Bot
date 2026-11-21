@@ -79,6 +79,11 @@ _NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 # about its neighbours. In memory only, so a restart (06:00 daily) asks afresh.
 FORBIDDEN_HOLD_BASE_S = 900.0
 FORBIDDEN_HOLD_CAP_S = 86_400.0
+# The tier-one wires (`news.TIER1`: halts, 8-K, NHTSA) are the feeds that matter inside a session, so
+# their FIRST hold is shorter and doubles to the same cap: after one transient 403 they are asked again
+# in two minutes, not fifteen, and a feed that keeps saying 403 reads DEAD at minute 6, not 45 (review
+# D8). The caller names the base (`get(..., forbidden_hold_s=...)`); this module does not know tiers.
+TIER_ONE_FORBIDDEN_HOLD_S = 120.0
 
 # Hops that say "this address has moved for good". 302 and 307 are temporary and
 # are never adopted.
@@ -394,8 +399,12 @@ class Fetcher:
         headers: dict[str, str] | None = None,
         now: dt.datetime | None = None,
         conditional: bool = True,
+        forbidden_hold_s: float | None = None,
     ) -> FetchResult:
         """Fetch one URL, updating health and the breaker.
+
+        ``forbidden_hold_s`` is the first hold after a 403 for THIS call's URL
+        (default :data:`FORBIDDEN_HOLD_BASE_S`); each further 403 in a row doubles it.
 
         Never raises on a network failure. A dead source is a state the system
         handles, not an exception that unwinds a trading cycle.
@@ -598,7 +607,7 @@ class Fetcher:
                 with self._lock:
                     self._adopted.pop(url, None)
             if status == 403:
-                self._forbid(url)
+                self._forbid(url, forbidden_hold_s)
             break
 
         with self._lock:
@@ -608,13 +617,13 @@ class Fetcher:
         return FetchResult(url, 0, None, error=last_error)
 
     # ----------------------------------------------------------------- utils
-    def _forbid(self, url: str) -> None:
+    def _forbid(self, url: str, base_s: float | None = None) -> None:
         """A 403: do not ask this URL again for a while, longer each time."""
+        base = FORBIDDEN_HOLD_BASE_S if not base_s or base_s <= 0 else float(base_s)
         with self._lock:
             n = self._forbidden_count.get(url, 0) + 1
             self._forbidden_count[url] = n
-            hold = min(FORBIDDEN_HOLD_BASE_S * 2.0 ** min(n - 1, 16),
-                       FORBIDDEN_HOLD_CAP_S)
+            hold = min(base * 2.0 ** min(n - 1, 16), FORBIDDEN_HOLD_CAP_S)
             self._forbidden_until[url] = self.hold_clock() + hold
         log.warning("fetch: %s answered 403 (number %d in a row); not asked "
                     "again for %.0fs", url, n, hold)
