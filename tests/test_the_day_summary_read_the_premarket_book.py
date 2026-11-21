@@ -1,6 +1,6 @@
 """DATA-1 (gap hunt, 20 Nov 2026), named after the mistake: the day summaries the council and the
 daily review send to the paid models (``ReviewInputsDoor.price_action``, ``gex_series`` and
-``chain_health``) read the UTC DATE of ``snapshot_ts``, not the regular session. From 20:00 Eastern
+``chain_health``) read the UTC DATE of ``snapshot_ts``, not the regular session. From 19:00 EST (20:00 EDT)
 the UTC date is already tomorrow, so a day's "open", "high", "low", "close", its GEX open and close
 and its gamma regime came from the 07:30 pre-open book and the after-close and evening partial
 books (hot band plus 120 warm only), and the prompt still said "within the session".

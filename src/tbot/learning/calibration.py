@@ -765,7 +765,9 @@ def _manual_counts(rows: list[Reflection], exit_reason_of: dict[str, str] | None
                    ) -> tuple[int | None, float | None, int | None]:
     """``(manual, manual_net, exit_unknown)`` over the lots a path row grades (LEARN-4).
 
-    Counted in lots, the unit of the row's ``lots`` (not of its independent-window ``n``). Record
+    Counted in lots, the unit of the row's ``lots`` (not of its independent-window ``n``). A
+    decision that several lots closed carries its LAST lot's exit reason (``LearningLoop.
+    exit_reasons``), so ``manual`` is a lower bound on those; a one-lot decision is exact. Record
     only: nothing here changes which lesson is graded. ``manual_net`` is ``None`` when any manual
     lot has no round trip in the ledger (a partial sum looks like a measurement of the whole), and
     ``0.0`` when no lot is manual."""
@@ -792,7 +794,10 @@ def annotate_dropped(entries: dict[str, dict], resolved: list[Reflection], *,
     "restates" a row to itself. In place. Keys added to each row that exists:
 
     ``lessons``
-        every resolved lesson of the path (``carried_by``), whatever happened to it.
+        every resolved lesson of the path (``carried_by``), whatever happened to it: provisional
+        marks of positions still open and lessons of other venue tiers are in it too. So the number
+        of lessons USED is ``lots`` (with the set-aside counts), never ``lessons - impaired``; the
+        two agree on a row only when nothing else was left out.
     ``impaired``
         how many of them were taken while the system was degraded and so are not used
         (:attr:`Reflection.impaired`; CLAUDE.md section 5: an outage is not a market condition).

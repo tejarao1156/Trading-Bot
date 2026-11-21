@@ -1326,7 +1326,8 @@ class LearningLoop:
         ladder's own word: ``long_term_target``, ``long_term_stop``, ``operator_manual`` ...), read
         through the same join as :meth:`round_trip_net`. A decision whose exit order carries no
         reason (the join says ``unknown``) is left OUT of the map: it is unknown, never a reason.
-        A decision that several lots closed has its LAST lot's reason (``_one_decision``).
+        A decision that several lots closed has its LAST lot's reason (``_one_decision``), so a
+        count of manual closes made from this map is a lower bound for those decisions.
         ``None`` rather than ``{}`` for the reason :meth:`round_trip_net` gives."""
         if conn is None:
             return None

@@ -683,8 +683,8 @@ class ReviewInputsDoor:
         (open to close, both inclusive), oldest first. ``[]`` for a day with no session.
 
         DATA-1 (gap hunt, 20 Nov 2026): these readers filtered ``snapshot_ts`` on the UTC DATE of
-        ``day``, which from 20:00 Eastern is already tomorrow and starts at 19:00 Eastern the day
-        before, so a day's open, high, low and close came from the 07:30 pre-open book and from
+        ``day``, which from 19:00 EST (20:00 EDT) is already tomorrow and starts at 19:00 EST
+        (20:00 EDT) the day before, so a day's open, high, low and close came from the 07:30 pre-open book and from
         the after-close and evening partial books (the hot band plus 120 warm contracts). The
         window is the Eastern session, never a UTC date, read as ``gex_greeks_summary`` reads it:
         rows are fetched on a padded date range and kept by their PARSED instant, so the offset a

@@ -1788,9 +1788,10 @@ DEFAULTS: dict[str, Any] = {
     # and is four rows to SET, not clear: `long_term_enabled` false, `long_term_capital_dollars`
     # 0, `long_term_max_cost_per_contract` 10 and `long_term_max_fires_per_day` 1
     # (`LONG_TERM_ROLLBACK`); `standing_rollback_rows` keeps them from a bare
-    # `config_sync --apply`, because the shipped defaults ARE the decision. **Only
-    # `long_term_enabled` false is the off switch** (then a restart): R21 reads a capital of 0 as
-    # NO envelope, so that row alone REMOVES the cap, it does not stop an entry (PAPER-6).
+    # `config_sync --apply`, because the shipped defaults ARE the decision. **Of the four rows,
+    # only `long_term_enabled` false is an off switch** (then a restart; `long_term_mode` not `act`,
+    # the tier switch, also stops new entries, and is not one of the four): R21 reads a capital of 0
+    # as NO envelope, so that row alone REMOVES the cap, it does not stop an entry (PAPER-6).
     "long_term_enabled": True,
     # The strategy's overall capital envelope, in dollars (the operator's "$2,000 dollars at
     # place"): a DECLARED sizing ceiling for the picker, not a reservation of money -- the
@@ -3222,8 +3223,9 @@ LONG_TERM_ROLLBACK: dict[str, Any] = {
 """The rows that put the bot back as it was (LONG-TERM): the entry off, its capital row at 0, its
 per-contract cap at the floor (moot once disabled) and its daily cap at the floor.
 
-**Only ``long_term_enabled`` false is the off switch** (then a restart); it is the one row that
-stops a new entry. The capital row is NOT a stop: R21
+**Of the four rows, only ``long_term_enabled`` false is an off switch** (then a restart); it is
+the one of them that stops a new entry. (``long_term_mode`` not ``act``, the tier switch, also
+stops new entries, and is not one of the four rows.) The capital row is NOT a stop: R21
 (:func:`tbot.risk.rules.r21_long_term_capital_envelope`) reads a zero or a missing
 ``long_term_capital_dollars`` as no envelope, so that row set to 0 on its own REMOVES the
 $2,000 cap instead of ending the strategy (PAPER-6, gap hunt of 20 Nov 2026). The per-contract
