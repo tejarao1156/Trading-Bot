@@ -183,3 +183,28 @@ def test_the_report_gave_a_hindsight_leg_a_rule_section_and_a_degraded_day_a_hyp
     assert bad.quality.degraded and bad.hypotheses == []
     assert "None: under half of the session is usable" in degraded
     assert "290 of 390 session minutes left out" in degraded
+
+
+def test_the_review_script_read_the_bots_log_for_the_recorders_reasons(tmp_path):
+    from tbot.learning import shadow as shadow_loop
+
+    script = _script()
+    data = tmp_path / "data"
+    data.mkdir()
+    make_ledger(data / "tbot.sqlite3")
+    at = dt.datetime(2026, 11, 18, 10, 15, tzinfo=ET)
+    log = tmp_path / "tbot.err.log"
+    log.write_text(f"2026-11-18 10:15:03 ET INFO {shadow_loop.format_no_row_line(at, shadow_loop.WHATIF_NO_CONTRACT, fires_today=4, rows_today=0)}\n",
+                   encoding="utf-8")
+    out = tmp_path / "out"
+    rc = script.main(["--date", "2026-11-18", "--data-dir", str(data), "--out-dir", str(out), "--log", str(log)],
+                     now=AFTER_CLOSE)
+    assert rc == script.EXIT_OK
+    assert log.read_text(encoding="utf-8").count("\n") == 1, "the review wrote to the log it read"
+    text = (out / "2026-11-18.md").read_text(encoding="utf-8")
+    assert "the bot's log was not read" not in text
+    # a missing log is said in the report, never a silent zero
+    rc = script.main(["--date", "2026-11-18", "--data-dir", str(data), "--out-dir", str(out),
+                      "--log", str(tmp_path / "missing.log")], now=AFTER_CLOSE)
+    assert rc == script.EXIT_OK
+    assert "the bot's log was not read" in (out / "2026-11-18.md").read_text(encoding="utf-8")

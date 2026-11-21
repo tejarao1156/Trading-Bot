@@ -4,8 +4,8 @@
     ./.venv/bin/python scripts/eod_review.py                     # the last closed session
     ./.venv/bin/python scripts/eod_review.py --date 2026-11-18   # a named session
 
-It reads the ledger ``mode=ro`` (``query_only``), the day's recorded bars and the option book, and
-writes ONE file: ``docs/research/eod/<date>.md`` (or ``<out-dir>/<date>.md``), by a temporary file and
+It reads the ledger ``mode=ro`` (``query_only``), the day's recorded bars and the option book, the bot's own
+log (``--log``, once, only the day's lines) and writes ONE file: ``docs/research/eod/<date>.md`` (or ``<out-dir>/<date>.md``), by a temporary file and
 a rename. It prints the path. It sets no value, writes no row and never touches the data directory.
 The logic and the tests live in ``tbot.research.eod_review``; this file is the command.
 
@@ -88,6 +88,9 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
                         help="the bot's data directory; opened read-only")
     parser.add_argument("--out-dir", default=str(REPO / "docs" / "research" / "eod"),
                         help="where the one report file is written")
+    parser.add_argument("--log", default=str(REPO / "logs" / "tbot.err.log"),
+                        help="the bot's own log, read once and only for the day's lines (the what-if "
+                             "recorder's reasons, the mirror's failure windows); a missing file is said in the report")
     parser.add_argument("--record-change", nargs=4, action="append", default=[],
                         metavar=("STRATEGY", "KEY", "WHEN_ISO", "RETIRE_RULE"),
                         help="record a shadow setting the operator changed, so the next review judges it")
@@ -155,6 +158,10 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
     except er.MixedBarSources as exc:
         notes.append(f"bars refused: {exc}")
 
+    log_path = Path(args.log).expanduser()
+    log_facts = er.scan_log(log_path if log_path.is_file() else None, day)
+    if not log_facts.read:
+        notes.append(f"the bot's log was not read ({log_facts.note if log_path.is_file() else f'no file at {log_path}'})")
     conn = er.open_readonly(ledger)
     try:
         review = er.build_review(
@@ -162,7 +169,7 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
             resolver=lambda legs: er.opportunity_results(
                 legs, index, lambda keys: er.load_snapshots(book_root, day, keys)),
             settings=settings, settings_note=settings_note, previous_changes=kept,
-            trades_by_kind=_trades_by_kind(conn, day, clock, settings), notes=notes)
+            trades_by_kind=_trades_by_kind(conn, day, clock, settings), notes=notes, log_facts=log_facts)
     finally:
         conn.close()
 

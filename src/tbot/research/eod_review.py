@@ -51,7 +51,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from tbot.learning.shadow import independent_rows, independent_windows
+from tbot.learning.shadow import independent_rows, independent_windows, parse_no_row_line
 from tbot.market_calendar import ET, Session, is_trading_day, session_for
 from tbot.storage.shadow import (
     CONFIDENCE_REFUSAL_SIGNAL,
@@ -1793,6 +1793,82 @@ class DayReview:
     trades_by_kind: Sequence[str]
     bar_source: str | None
     notes: Sequence[str]
+    what_if_silence: Sequence[str] = ()
+    """Lines on the drive's what-if recorder: fires, rows and cycles with a fire and no row (S-C2)."""
+
+
+# ---------------------------------------------------------------------------- the bot's own log
+
+@dataclass(frozen=True, slots=True)
+class LogFacts:
+    """What the bot's own log says about one Eastern day, read line by line and only for that day's stamps.
+
+    ``read`` is False when no log was given or it could not be opened: every fact below is then unknown, never
+    zero, and ``note`` says why."""
+
+    read: bool
+    note: str | None = None
+    no_row: Mapping[str, int] = field(default_factory=dict)
+    """Why the drive's what-if recorder left no row, by reason, from its own INFO lines (S-C2)."""
+
+
+def scan_log(path: str | Path | None, day: dt.date) -> LogFacts:
+    """Read ``path`` once, for the lines stamped with ``day`` (Eastern, ``YYYY-MM-DD ... ET``). Read-only; never
+    raises. An unreadable byte is replaced, not fatal."""
+    if path is None:
+        return LogFacts(read=False, note="no log file was given")
+    prefix = f"{day.isoformat()} "
+    no_row: Counter[str] = Counter()
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if not line.startswith(prefix):
+                    continue
+                if "what-if recorder: no row for" in line:
+                    parsed = parse_no_row_line(line)
+                    if parsed is not None:
+                        no_row[parsed.reason] += 1
+    except OSError as exc:
+        return LogFacts(read=False, note=f"the log could not be read ({type(exc).__name__})")
+    return LogFacts(read=True, no_row=dict(no_row))
+
+
+def what_if_silence_lines(funnels: Mapping[str, Funnel], streams: Sequence[StreamStats],
+                          log: LogFacts | None) -> list[str]:
+    """The drive's what-if recorder, in cycles (S-C2, 20 Nov 2026: 339 fires, 14 rows, nothing said why).
+
+    A FIRE is a cycle where the drive fired and was refused at the confidence gate (the funnel's
+    ``refused_confidence`` stage); a note cut at the ledger's limit is not counted as one. A ROW is a cycle with a
+    row of the confidence-refusal signal. The difference is the cycles with a fire and no row. The reasons come
+    from the recorder's own log lines; with no log, or lines older than this build, they are unknown."""
+    funnel = funnels.get("opening_drive")
+    fires = funnel.stages.get("refused_confidence", 0) if funnel is not None else 0
+    clipped = funnel.stages.get(UNKNOWN_CLIPPED, 0) if funnel is not None else 0
+    rows = sum(s.rows for s in streams if s.strategy == "opening_drive" and s.label == CONFIDENCE_REFUSAL_SIGNAL)
+    silent = max(fires - rows, 0)
+    head = (f"**opening_drive what-if recorder**: {fires} cycles where the drive fired and the confidence gate "
+            f"refused it, {rows} with a row, {silent} cycles with a fire and no row")
+    if rows > fires:
+        head += " (more rows than fires: the stage notes of some cycles were not read)"
+    if clipped:
+        head += f". {clipped} more note(s) were clipped, so they are not counted as fires"
+    out = [head + "."]
+    if not silent:
+        return out
+    if log is None or not log.read:
+        why = log.note if log is not None and log.note else "no log was given"
+        out.append(f"  - Why: not read ({why}); the recorder's reasons are in the bot's log lines "
+                   "\"what-if recorder: no row for ...\", written only by a build that carries S-C2.")
+        return out
+    named = sum(log.no_row.values())
+    if not named:
+        out.append("  - Why: the log has no \"what-if recorder: no row for ...\" line for this day (a build "
+                   "without S-C2 wrote none), so the reasons are unknown, not zero.")
+        return out
+    reasons = ", ".join(f"{k} {n}" for k, n in sorted(log.no_row.items(), key=lambda kv: (-kv[1], kv[0])))
+    tail = f"; {max(silent - named, 0)} have no reason line" if named != silent else ""
+    out.append(f"  - Why, from the recorder's own log lines ({named} of the {silent} cycles): {reasons}{tail}.")
+    return out
 
 
 def _clock(value: object) -> str:
@@ -1929,7 +2005,8 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
                  settings: Mapping[str, Any] | None = None, settings_note: str = "",
                  previous_changes: Sequence[Change] = (),
                  trades_by_kind: Sequence[str] = ("trades by kind: not wired in this build",),
-                 notes: Sequence[str] = (), top_legs: int = 5) -> DayReview:
+                 notes: Sequence[str] = (), top_legs: int = 5,
+                 log_facts: LogFacts | None = None) -> DayReview:
     """Assemble the day. ``conn`` is a read-only connection; nothing here writes. Every count and every sample is
     taken from the usable part of the day: rows and cycles decided or graded inside a degraded window, at
     capability L0-L2 or in a minute with no book snapshot are left out of all of them."""
@@ -2007,7 +2084,8 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
         triggers=triggers, results=results, market_wide=market_wide_risk(usable_rejections),
         hypotheses=hypotheses, changes=list(previous_changes), judged_changes=judged,
         samples=samples, settings_note=settings_note, trades_by_kind=trades_by_kind,
-        bar_source=bar_set.source if bar_set else None, notes=lines)
+        bar_source=bar_set.source if bar_set else None, notes=lines,
+        what_if_silence=what_if_silence_lines(funnels, streams, log_facts))
 
 
 def _bump_or(conn: sqlite3.Connection, change: Change) -> dt.datetime:
@@ -2181,6 +2259,10 @@ def render_markdown(review: DayReview) -> str:
             sole = ", ".join(f"{k} {n}" for k, n in sorted(f.sole.items())) or "none"
             anyr = ", ".join(f"{k} {n}" for k, n in sorted(f.refusing.items()))
             w(f"  - Risk rules, from {f.prediction_rows} prediction rows: failed {anyr}; sole blocker: {sole}.")
+        w("")
+    for line in review.what_if_silence:
+        w(line)
+    if review.what_if_silence:
         w("")
     anyr, sole = review.market_wide
     w("Risk-rule rows with no strategy recorded (the `rejection` table has no strategy column): "

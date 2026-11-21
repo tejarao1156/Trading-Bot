@@ -50,17 +50,19 @@ read only there.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import logging
 import math
+import re
 import sqlite3
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from tbot.compute.timeto import market_date
 from tbot.data.chain import OptionQuote
 from tbot.engine import CycleResult
-from tbot.market_calendar import session_for
+from tbot.market_calendar import ET, session_for
 from tbot.risk.exits import ExitRules
 from tbot.risk.order import OrderIntent
 from tbot.storage import shadow as shadow_db
@@ -80,6 +82,15 @@ __all__ = [
     "LATE_BOOK_GRACE_S",
     "LIFTED_DAILY_CEILING_KEY",
     "LIFTED_ENABLED_KEY",
+    "WHATIF_CEILING_ZERO",
+    "WHATIF_COLLIDED",
+    "WHATIF_NOT_PRICED",
+    "WHATIF_NO_CONTRACT",
+    "WHATIF_OVER_CEILING",
+    "WHATIF_RECORDER_DID_NOT_RUN",
+    "WHATIF_RECORDER_FAILED",
+    "WHATIF_STAGE_ERROR",
+    "WHATIF_SWITCH_OFF",
     "ArmBatch",
     "ArmRow",
     "ArmStats",
@@ -88,6 +99,7 @@ __all__ = [
     "DeskShadowBatch",
     "DeskShadowRow",
     "DeskShadowStats",
+    "NoRowLine",
     "ResolveSummary",
     "RichLiftedBatch",
     "RichLiftedRow",
@@ -97,9 +109,13 @@ __all__ = [
     "decision_features",
     "desk_shadow_bar",
     "exit_instant",
+    "format_no_row_line",
     "independent_n",
     "independent_rows",
     "independent_windows",
+    "note_confidence_fire",
+    "note_confidence_no_row",
+    "parse_no_row_line",
     "record_arm_batch",
     "record_confidence_refusal",
     "record_desk_shadow",
@@ -740,6 +756,63 @@ class ConfidenceRefusalStats:
     failures: int = 0
     last_failure: str | None = None
     last_written_at: dt.datetime | None = None
+    fires_seen: int = 0
+    """Cycles where the drive fired and the confidence gate refused it (S-C2, 20 Nov 2026): each is one FIRE, and
+    each ends in exactly one outcome, a row written or a reason in :attr:`no_row`."""
+    no_row: dict[str, int] = field(default_factory=dict)
+    """Why a fire left no row: reason (the ``WHATIF_*`` names) to cycles."""
+    naive_clock: int = 0
+    """Fires refused because the clock they came with had no time zone (never guessed into a day)."""
+    _open: dt.datetime | None = field(default=None, repr=False)
+    _by_day: dict[dt.date, list[int]] = field(default_factory=dict, repr=False)
+    """Eastern date to ``[fires, rows, no_row]``."""
+
+    def _day(self, at: dt.datetime) -> list[int]:
+        return self._by_day.setdefault(market_date(at), [0, 0, 0])
+
+    def note_fire(self, at: dt.datetime) -> None:
+        """A cycle where the drive fired and was refused at the confidence gate. A fire still open from an
+        earlier cycle is settled first, as "the recorder did not run" (nothing ever said what became of it)."""
+        if at.tzinfo is None:
+            self.naive_clock += 1
+            return
+        if self._open == at:
+            return
+        if self._open is not None:
+            self._settle(self._open, WHATIF_RECORDER_DID_NOT_RUN)
+        self._open = at
+        self.fires_seen += 1
+        self._day(at)[0] += 1
+
+    def note_no_row(self, at: dt.datetime, reason: str) -> None:
+        """The fire of cycle ``at`` leaves no row, and ``reason`` is why. One INFO line says so."""
+        self._settle(at, reason)
+
+    def _settle(self, at: dt.datetime, reason: str | None) -> None:
+        """Close the fire of cycle ``at`` with a row (``reason`` None) or with a reason. A cycle that never
+        noted its fire (a direct call of the recorder) is opened first, so fires always equal outcomes."""
+        if at.tzinfo is None:
+            self.naive_clock += 1
+            return
+        if self._open != at:
+            self.note_fire(at)
+        self._open = None
+        day = self._day(at)
+        if reason is None:
+            day[1] += 1
+            return
+        day[2] += 1
+        self.no_row[reason] = self.no_row.get(reason, 0) + 1
+        log.info("%s", format_no_row_line(at, reason, fires_today=day[0], rows_today=day[1]))
+
+    def fires_today(self, day: dt.date) -> int:
+        return self._by_day.get(day, [0, 0, 0])[0]
+
+    def rows_today(self, day: dt.date) -> int:
+        return self._by_day.get(day, [0, 0, 0])[1]
+
+    def no_row_today(self, day: dt.date) -> int:
+        return self._by_day.get(day, [0, 0, 0])[2]
 
     def as_dict(self) -> dict:
         return {
@@ -749,7 +822,84 @@ class ConfidenceRefusalStats:
             "failures": self.failures, "last_failure": self.last_failure,
             "last_written_at": (self.last_written_at.isoformat()
                                 if self.last_written_at is not None else None),
+            "fires_seen": self.fires_seen, "no_row": dict(self.no_row), "naive_clock": self.naive_clock,
         }
+
+
+WHATIF_NO_CONTRACT = "no contract selected"
+WHATIF_NOT_PRICED = "the contract could not be priced"
+WHATIF_SWITCH_OFF = "the recorder is switched off (shadow_confidence_refusal_enabled false)"
+WHATIF_STAGE_ERROR = "the stage raised"
+WHATIF_OVER_CEILING = "the day's row ceiling was reached"
+WHATIF_CEILING_ZERO = "the row ceiling is zero"
+WHATIF_COLLIDED = "another strategy already holds that contract at that cycle"
+WHATIF_RECORDER_FAILED = "the recorder failed"
+WHATIF_RECORDER_DID_NOT_RUN = "the recorder did not run for that cycle"
+"""Why a fire left no row (S-C2). ``WHATIF_STAGE_ERROR`` and ``WHATIF_RECORDER_FAILED`` are followed by ``: `` and the
+exception's class name. Hunk H4 of ``INTEGRATOR-HUNKS.md`` raises the first four in ``app._stage_confidence_refusal``."""
+
+_NO_ROW_TEXT = ("what-if recorder: no row for the opening_drive confidence refusal of {at:%Y-%m-%d %H:%M:%S} ET: "
+                "{reason} (fires today {fires}, rows today {rows})")
+_NO_ROW_PATTERN = re.compile(
+    r"what-if recorder: no row for the opening_drive confidence refusal of "
+    r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ET: (.+) \(fires today (\d+), rows today (\d+)\)\s*$")
+
+
+def format_no_row_line(at: dt.datetime, reason: str, *, fires_today: int, rows_today: int) -> str:
+    """The one INFO line a cycle with a fire and no row writes. The review parses it with
+    :func:`parse_no_row_line`; both read the same template, so the two cannot drift."""
+    return _NO_ROW_TEXT.format(at=at.astimezone(ET), reason=reason, fires=fires_today, rows=rows_today)
+
+
+@dataclass(frozen=True, slots=True)
+class NoRowLine:
+    at: dt.datetime
+    reason: str
+    fires_today: int
+    rows_today: int
+
+
+def parse_no_row_line(line: str) -> NoRowLine | None:
+    """The cycle, reason and day's counts of a :func:`format_no_row_line` line, or ``None`` for any other text.
+    The bot's own prefix (date, ``ET``, level) before the sentence is ignored."""
+    match = _NO_ROW_PATTERN.search(line or "")
+    if match is None:
+        return None
+    try:
+        at = dt.datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=ET)
+    except ValueError:
+        return None
+    return NoRowLine(at, match.group(2), int(match.group(3)), int(match.group(4)))
+
+
+def _funnel_stats(state) -> ConfidenceRefusalStats | None:
+    """The state's recorder counters, made on first use. ``None`` when the state cannot carry them."""
+    stats = getattr(state, "confidence_refused_stats", None)
+    if stats is None:
+        stats = ConfidenceRefusalStats()
+        with contextlib.suppress(Exception):
+            state.confidence_refused_stats = stats
+    return stats if getattr(state, "confidence_refused_stats", None) is stats else None
+
+
+def note_confidence_fire(state, *, at: dt.datetime) -> None:
+    """Called by the proposer when the drive fired and the confidence gate refused it. Never raises."""
+    try:
+        stats = _funnel_stats(state)
+        if stats is not None:
+            stats.note_fire(at)
+    except Exception:
+        log.debug("what-if recorder: a fire could not be counted", exc_info=True)
+
+
+def note_confidence_no_row(state, *, at: dt.datetime, reason: str) -> None:
+    """Called by the proposer when its stage left no candidate for the cycle, with the reason. Never raises."""
+    try:
+        stats = _funnel_stats(state)
+        if stats is not None:
+            stats.note_no_row(at, reason)
+    except Exception:
+        log.debug("what-if recorder: a no-row reason could not be counted", exc_info=True)
 
 
 def stage_confidence_refusal(quote: OptionQuote, *, price_of, cycle_at: dt.datetime,
@@ -798,11 +948,13 @@ def record_confidence_refusal(conn: sqlite3.Connection, batch: ConfidenceRefusal
     stats = stats if stats is not None else ConfidenceRefusalStats()
     try:
         if not bool(config.get(CONFIDENCE_REFUSAL_ENABLED_KEY, True)):
+            stats.note_no_row(batch.cycle_at, WHATIF_SWITCH_OFF)
             return 0
         stats.cycles_staged += 1
         ceiling = int(config.get(CONFIDENCE_REFUSAL_DAILY_CEILING_KEY,
                                  CONFIDENCE_REFUSAL_DEFAULT_DAILY_CEILING))
         if ceiling <= 0:
+            stats.note_no_row(batch.cycle_at, WHATIF_CEILING_ZERO)
             return 0
         asof = market_date(batch.cycle_at)
         is_update = shadow_db.has_prediction(
@@ -814,6 +966,7 @@ def record_confidence_refusal(conn: sqlite3.Connection, batch: ConfidenceRefusal
                 raise RuntimeError("the day's confidence-refusal row count could not be read")
             if used >= ceiling:
                 stats.rows_over_ceiling += 1
+                stats.note_no_row(batch.cycle_at, WHATIF_OVER_CEILING)
                 return 0
         ok = shadow_db.record_shadow_candidate(
             conn,
@@ -834,13 +987,17 @@ def record_confidence_refusal(conn: sqlite3.Connection, batch: ConfidenceRefusal
             stats.cycles_written += 1
             stats.rows_written += 1
             stats.last_written_at = batch.cycle_at
+            stats._settle(batch.cycle_at, None)
             return 1
         stats.rows_collided += 1
+        stats.note_no_row(batch.cycle_at, WHATIF_COLLIDED)
         return 0
     except Exception as exc:
         cause = f"{type(exc).__name__}: {exc}"
         stats.failures += 1
         stats.last_failure = cause[:200]
+        with contextlib.suppress(Exception):
+            stats.note_no_row(batch.cycle_at, f"{WHATIF_RECORDER_FAILED}: {type(exc).__name__}")
         key = "confidence_refusal:" + type(exc).__name__
         if key not in _logged_causes:
             _logged_causes.add(key)
