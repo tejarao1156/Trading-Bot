@@ -4188,7 +4188,10 @@ function renderPositions(pos, acct, mk, fr, st){
   const marks=(fr&&Array.isArray(fr.marks))?fr.marks:[];
   const chainAt = mk&&mk.snapshot_ts ? etTime(mk.snapshot_ts) : "an unrecorded time";
   const checkAt = st&&st.view&&st.view.cycle_at ? etTime(st.view.cycle_at) : "the last";
-  const frac=v=>v==null?"":`<span class="muted" style="font-size:9.5px"> ${v>0?"+":"−"}${Math.abs(v*100).toFixed(0)}%</span>`;
+  // `below` is for a trigger that sits UNDER the price paid. The API serves the stop as a
+  // positive fraction (0.20 = a stop at 20% below the entry), so drawing its sign from the
+  // value printed "+20%" beside a stop that is a loss (UIS-1, 20 Nov 2026).
+  const frac=(v,below)=>v==null?"":`<span class="muted" style="font-size:9.5px"> ${below||v<0?"−":"+"}${Math.abs(v*100).toFixed(0)}%</span>`;
   let cost=0;
   tb.innerHTML=pos.map(p=>{
     cost+=Number(p.cost_basis)||0;
@@ -4199,7 +4202,12 @@ function renderPositions(pos, acct, mk, fr, st){
     // at a $3.52 mark whose real target was $3.78 -- $26 a contract still to
     // come, shown as arrived.
     const togo=p.target_price!=null&&p.mark!=null
-      ? `<div class="muted" style="font-size:9.5px">${money(p.target_price-p.mark)} to go</div>`:"";
+      ? `<div class="muted" style="font-size:9.5px">${
+          // A mark at or above the target has no distance left to go. It drew "-$0.21 to go",
+          // a negative distance that reads as a loss (UIS-1, 20 Nov 2026).
+          p.target_price-p.mark>0 ? `${money(p.target_price-p.mark)} to go`
+          : p.target_price-p.mark===0 ? "at the target"
+          : `past the target by ${money(p.mark-p.target_price)}`}</div>`:"";
     const bar=p.progress!=null?`<div class="bar" style="height:5px;margin-top:2px">
       <i style="width:${(p.progress*100).toFixed(0)}%"></i></div>`:"";
     // QUICK-PROFIT: the first exit to fire on a winner, on the BID. Absent (null) when the
@@ -4268,7 +4276,7 @@ function renderPositions(pos, acct, mk, fr, st){
       +`<td class="${p.unrealised>0?'pos':p.unrealised<0?'neg':''}">${p.unrealised==null?"—":money(p.unrealised)}</td>`
       +`<td style="color:var(--accent)">${p.target_price==null?"—":money(p.target_price)}`
         +`${frac(p.target_fraction)}${bar}${togo}${quick}</td>`
-      +`<td class="neg">${p.stop_price==null?"—":money(p.stop_price)}${frac(p.stop_fraction)}</td>`
+      +`<td class="neg">${p.stop_price==null?"—":money(p.stop_price)}${frac(p.stop_fraction,true)}</td>`
       +`<td class="muted">${held}</td>`
       +`<td class="muted">${esc(p.venue||"unknown")}</td></tr>`;
   }).join("");
