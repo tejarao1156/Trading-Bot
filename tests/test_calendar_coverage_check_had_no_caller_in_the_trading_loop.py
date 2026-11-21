@@ -37,7 +37,7 @@ import pytest
 import tbot.engine as engine_module
 from tbot.broker.simulator import SimulatedBroker
 from tbot.config import load_config
-from tbot.data.events import MACRO_SCHEDULE, TSLA_SCHEDULE, EarningsCoverage
+from tbot.data.events import MACRO_SCHEDULE, TSLA_SCHEDULE, EarningsCoverage, macro_family
 from tbot.engine import Engine
 from tbot.market_calendar import ET
 from tbot.ops.health import CapabilityLadder, SourceRegistry
@@ -63,7 +63,14 @@ def _deliveries_runs_out_at() -> dt.datetime:
 
 
 def _macro_runs_out_at() -> dt.datetime:
-    return max(e.when for e in MACRO_SCHEDULE)
+    """When the macro calendar FIRST has a family with nothing ahead (the alarm judges each of
+    FOMC, CPI and the jobs report on its own). `max(e.when ...)` is the last family's end,
+    long after the others were stale, so it proved nothing about any one family."""
+    last_of: dict[str, dt.datetime] = {}
+    for e in MACRO_SCHEDULE:
+        family = macro_family(e)
+        last_of[family] = max(e.when, last_of.get(family, e.when))
+    return min(last_of.values())
 
 
 def _fresh_ladder(now: dt.datetime) -> CapabilityLadder:
