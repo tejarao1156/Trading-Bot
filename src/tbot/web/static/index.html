@@ -6569,6 +6569,16 @@ function capitalAccountRows(acct){
         : `${money(acct.float_equity)} → ${money(acct.per_trade_cap)}`
           +(acct.per_trade_cap_basis?` <span class="muted">(${esc(acct.per_trade_cap_basis)})</span>`:"")]);
   }
+  // PAPER-4 (20 Nov 2026): the row above is the shared proposers' cap. long_term buys up to its own
+  // per-contract cap inside its own envelope; the panel said only the smaller number.
+  if(acct.long_term_cap!==undefined){
+    const lt=acct.long_term_cap;
+    rows.push(["long_term per-contract cap",
+      lt==null||chN(lt.per_contract)==null
+        ? '<span class="muted">not available</span>'
+        : `${money(lt.per_contract)} <span class="muted">(its own cap inside its own envelope ${money(lt.envelope)}`
+          +`${lt.enabled===false?"; long_term is OFF":""}; the cap above does not apply to it)</span>`]);
+  }
   return rows;
 }
 // UIS-2 (20 Nov 2026): the age of the OLDEST mark the equity rests on, beside the number. The API

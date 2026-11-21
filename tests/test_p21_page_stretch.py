@@ -146,3 +146,32 @@ def test_a_failed_pending_sell_read_said_no_pending_sell(tmp_path):
     assert "could not be read" in row["manual_close_detail"]
     chip = _run(tmp_path, f"__out=manualClosePendingChip({js({'symbol': occ, **row})}, true);")
     assert "could not be read" in chip, chip
+
+
+# ------------------------------------------------------------------ PAPER-4
+def test_the_account_panel_said_800_for_a_1000_dollar_cap(tmp_path):
+    """The Account row "Trading base -> per-trade cap" is the shared proposers' cap ($800 on a $2,000
+    float). `long_term` buys up to its own `long_term_max_cost_per_contract` ($1,000) inside its own
+    $2,000 envelope, and the panel never said so."""
+    from tests.test_manual_close_api_endpoints import _state, _with_request
+
+    conn, _row = _with_request(tmp_path)
+    state = _state(conn)
+    state.config = {**state.config, "long_term_enabled": True, "long_term_max_cost_per_contract": 1000.0,
+                    "long_term_capital_dollars": 2000.0, "max_position_fraction": 0.4}
+    body = TestClient(create_app(state)).get("/api/account").json()
+    cap = body["long_term_cap"]
+    assert cap == {"enabled": True, "per_contract": 1000.0, "envelope": 2000.0}, cap
+    state.config = {**state.config, "long_term_max_cost_per_contract": "soon"}
+    unread = TestClient(create_app(state)).get("/api/account").json()
+    assert unread["long_term_cap"] is None, "an unreadable cap was served as a number"
+    drawn = _run(tmp_path, f"""
+renderAccount({js({**body, "available": True})});
+const a=__els['account'].innerHTML;
+renderAccount({js({**unread, "available": True})});
+__out={{a, unread: __els['account'].innerHTML}};
+""")
+    assert "long_term per-contract cap" in drawn["a"]
+    assert "$1,000.00" in drawn["a"].split("long_term per-contract cap")[1].split("</dd>")[0]
+    assert "envelope $2,000.00" in drawn["a"]
+    assert "long_term per-contract cap" in drawn["unread"] and "not available" in drawn["unread"]

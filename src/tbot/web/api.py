@@ -10010,6 +10010,24 @@ def _per_trade_cap(state: DashboardState, book, marks) -> tuple[float | None, st
     return round(cap, 2), f"{frac:.0%} of the ${base:,.2f} trading base{ceiling}"
 
 
+def _long_term_cap(config: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """``long_term``'s own per-contract cap and capital envelope from the running configuration."""
+    cfg = config or {}
+
+    def number(key: str) -> float | None:
+        value = cfg.get(key, DEFAULTS.get(key))
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            return None
+        return float(value)
+
+    per_contract = number("long_term_max_cost_per_contract")
+    envelope = number("long_term_capital_dollars")
+    if per_contract is None or envelope is None:
+        return None
+    return {"enabled": cfg.get("long_term_enabled", DEFAULTS.get("long_term_enabled")) is True,
+            "per_contract": per_contract, "envelope": envelope}
+
+
 def _trades_capital(state: DashboardState, ordered: Sequence, limit: int) -> dict[str, Any]:
     """The running balance, the capital rows and the order they sit in, for ``/api/trades``.
 
@@ -10624,6 +10642,10 @@ def create_app(state: DashboardState) -> FastAPI:
             "capital": capital_block,
             "per_trade_cap": cap,
             "per_trade_cap_basis": cap_basis,
+            # PAPER-4 (20 Nov 2026): `per_trade_cap` is the shared proposers' cap. `long_term` buys up to
+            # its own per-contract cap inside its own envelope, which the panel never said. `None` when a
+            # dial cannot be read as a number: a cap is not a figure to invent.
+            "long_term_cap": _long_term_cap(state.config),
             # PAPER-LOSS-HALTS-OFF (18 Nov 2026): R7 is not enforced for a real-tier long_term buy
             # on this paper profile, so `friction_budget` above is a measure, not a gate for that
             # strategy. The page's friction bar reads these.
