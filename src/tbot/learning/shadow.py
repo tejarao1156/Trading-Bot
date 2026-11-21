@@ -79,6 +79,7 @@ __all__ = [
     "DESK_SHADOW_BAR_KEY",
     "DESK_SHADOW_DAILY_CEILING_KEY",
     "DESK_SHADOW_ENABLED_KEY",
+    "EXIT_EARLY_GRACE_S",
     "LATE_BOOK_GRACE_S",
     "LIFTED_DAILY_CEILING_KEY",
     "LIFTED_ENABLED_KEY",
@@ -168,6 +169,14 @@ cadence the recorder writes on, but not unbounded -- a bot that restarted six
 times in four days will have gaps in its book, and a prediction whose nearest
 snapshot is an hour away is not resolved, it is guessed. Outside the window the
 outcome is ``UNKNOWN``, never estimated and never dropped."""
+
+EXIT_EARLY_GRACE_S = 120.0
+"""How far BEFORE the due time a snapshot may sit and still count as "the exit" (LEARN-5, 20 Nov 2026). Two cycles at
+the 60 s cadence: a snapshot a cycle early is the same hold to within a cycle. The tolerance above still holds for a
+snapshot AFTER the due time. Without this a "1-hour hold" was graded on a snapshot up to 15 minutes before the hold
+ended (``long_term_prediction`` row 1595: due 15:32:02, graded on 15:20:13, +110%, the largest what-if win in the
+sample). A snapshot earlier than this is not the exit: the prediction waits for the book to reach the due time, as it
+does for a book not yet written, and is scored ``UNKNOWN`` when the book has passed the window with nothing in it."""
 
 
 def hold_hours(config: dict) -> float:
@@ -1508,6 +1517,9 @@ class ResolveSummary:
 
     Not resolved and not unknown -- a third answer, and the honest one. See
     :data:`LATE_BOOK_GRACE_S`."""
+    early_skipped: int = 0
+    """Predictions whose only snapshot inside the tolerance was more than :data:`EXIT_EARLY_GRACE_S` before the due
+    time. They are not graded on it (they wait, or score ``UNKNOWN``); the count says how often that happened."""
 
 
 def _book_has_passed(rows, resolve_after: dt.datetime,
@@ -1563,7 +1575,7 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
     from tbot.storage.option_book import load_option_book
 
     pending = shadow_db.pending_predictions(conn, now)
-    resolved = wins = losses = unknown = deferred = 0
+    resolved = wins = losses = unknown = deferred = early_skipped = 0
     # One row that cannot be placed on the timeline must not stop the rest
     # being scored. `min`/`max` below compared every `resolve_after` at once,
     # so a single naive (or unparsed, None) stamp among aware ones raised
@@ -1600,14 +1612,19 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
         if book is not None and len(book):
             rows = book[book["occ_symbol"] == pred.occ_symbol]
             if len(rows):
-                deltas = (rows["snapshot_ts"] - pred.resolve_after).abs()
-                idx = deltas.idxmin()
-                if deltas.loc[idx].total_seconds() <= tolerance_s:
+                # Signed seconds from the due time. The window is one-sided where it matters (LEARN-5): at most
+                # EXIT_EARLY_GRACE_S before the due time, at most `tolerance_s` after it.
+                signed = (rows["snapshot_ts"] - pred.resolve_after).dt.total_seconds()
+                inside = signed[(signed >= -EXIT_EARLY_GRACE_S) & (signed <= tolerance_s)]
+                if len(inside):
+                    idx = inside.abs().idxmin()
                     row = rows.loc[idx]
                     if row["bid"] is not None and not _is_nan(row["bid"]):
                         exit_price = float(row["bid"])
                         exit_source = str(row["snapshot_key"])
                         exit_at = row["snapshot_ts"].to_pydatetime()
+                elif (signed.abs() <= tolerance_s).any():
+                    early_skipped += 1                  # only a snapshot too early to be the exit was near
 
         if exit_price is None:
             # "The book has nothing for this instant" and "the book has not
@@ -1652,7 +1669,10 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
             wins += 1
         else:
             losses += 1
-    return ResolveSummary(resolved, wins, losses, unknown, deferred)
+    if early_skipped:
+        log.info("shadow loop: %d prediction(s) had only a snapshot more than %.0f s before their hold ended; "
+                 "not graded on it (LEARN-5)", early_skipped, EXIT_EARLY_GRACE_S)
+    return ResolveSummary(resolved, wins, losses, unknown, deferred, early_skipped)
 
 
 def _is_nan(x: object) -> bool:
