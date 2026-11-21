@@ -523,3 +523,38 @@ def test_the_silence_count_never_reached_the_ledger_through_the_application(quie
 def test_the_review_listed_the_desk_signals_in_an_order_the_desk_does_not_have():
     """The review may not import the desk, so it names the five signals itself: the list is the desk's own, in its order."""
     assert tuple(er.DESK_SIGNAL_ORDER) == tuple(LIVE_SIGNALS)
+
+
+# ------------------------------------------------------------------------------------------ the record must not stop the bot
+def test_a_renamed_regime_parameter_stopped_the_bot_booting():
+    """Wave-2 review R8: ``lab_signals`` read ``read_regime``'s signature at import time, and ``signal_desk`` (so ``app``) imports
+    it, so a record-only feature could stop the bot from starting if a parameter of ``read_regime`` were renamed. The import
+    must survive; the reason text then names the line without a number. Run in a child process: the module is imported
+    against a ``read_regime`` that has no ``overbought`` and no ``flat_band``."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import tbot
+
+    src = str(Path(tbot.__file__).resolve().parents[1])
+    code = (
+        f"import sys; sys.path.insert(0, {src!r})\n"
+        "import tbot.compute.regime as r\n"
+        "def read_regime(series, *, now=None, period=14): raise RuntimeError('not called')\n"
+        "r.read_regime = read_regime\n"
+        "import tbot.shadow_learning.research.lab_signals as lab\n"
+        "assert lab._regime_line('overbought') is None and lab._regime_line('flat_band') is None\n"
+        "print('imported')\n")
+    done = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0 and "imported" in done.stdout, done.stderr[-800:]
+
+
+def test_the_reason_text_without_the_regime_lines_said_a_made_up_number(quiet_view, monkeypatch):
+    """With the lines unreadable the text says "the chart's own overbought line", never a typed 70."""
+    monkeypatch.setattr(lab, "_regime_line", lambda name: None)
+    code, text = silence_reason(quiet_view, "momentum")
+    assert code == "rsi_below_overbought" and "RSI 52" in text and "overbought line" in text and "70" not in text, text
+    view = _with(quiet_view, chart=_chart(78.0, Momentum.FLAT, Extension.OVERBOUGHT, hist=0.004))
+    code, text = silence_reason(view, "momentum")
+    assert code == "momentum_not_rising" and "flat band" in text, text

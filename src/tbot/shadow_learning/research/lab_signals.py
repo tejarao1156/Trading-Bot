@@ -629,10 +629,15 @@ SILENCE_UNKNOWN_CODES = (
 was not tradeable, a gamma read with no flip level, a signal that raised, and a ``None`` no reason here explains
 (``unexplained``: a rule changed without its reason)."""
 
-_OVERBOUGHT = float(inspect.signature(read_regime).parameters["overbought"].default)
-_FLAT_BAND = float(inspect.signature(read_regime).parameters["flat_band"].default)
-"""The chart's own lines, read from ``read_regime``'s signature, the one place they are written, so a text that quotes
-a line cannot quote an old one."""
+def _regime_line(name: str) -> float | None:
+    """The chart's own line (``overbought`` or ``flat_band``), read from ``read_regime``'s signature, the one place it is
+    written, so a text that quotes a line cannot quote an old one. Read when a reason is built, never at import: this module
+    is imported by the desk and so by the application, and a record-only feature must not be able to stop the bot from
+    starting if a parameter is renamed. ``None`` when it cannot be read (the text then names the line without a number)."""
+    try:
+        return float(inspect.signature(read_regime).parameters[name].default)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
 
 
 def _fmt(value: object, spec: str = ".3f") -> str:
@@ -678,12 +683,15 @@ def _momentum_silence(view) -> tuple[str, str] | None:
     if rsi is None:
         return "chart_unknown", "the chart carried no RSI value"
     if chart.extension is not Extension.OVERBOUGHT:
+        line = _regime_line("overbought")
+        where = "at its own overbought line" if line is None else f"at RSI {line:.0f} or more"
         return ("rsi_below_overbought",
-                f"RSI {rsi:.0f} ({chart.extension}); the chart reads up only at RSI {_OVERBOUGHT:.0f} or more "
-                "with rising momentum")
+                f"RSI {rsi:.0f} ({chart.extension}); the chart reads up only {where} with rising momentum")
+    band = _regime_line("flat_band")
+    needs = "more than the chart's own flat band" if band is None else f"more than +{band}"
     return ("momentum_not_rising",
             f"RSI {rsi:.0f} is overbought but momentum is {chart.momentum} (MACD histogram "
-            f"{_fmt(getattr(chart, 'macd_histogram', None), '+.3f')}; rising needs more than +{_FLAT_BAND})")
+            f"{_fmt(getattr(chart, 'macd_histogram', None), '+.3f')}; rising needs {needs})")
 
 
 def _negative_gamma_silence(view) -> tuple[str, str] | None:
