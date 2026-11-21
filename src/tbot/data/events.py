@@ -37,6 +37,7 @@ from tbot.market_calendar import ET, is_trading_day, session_for
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "MACRO_FAMILIES",
     "MACRO_NOTE",
     "MACRO_SCHEDULE",
     "SAME_DAY_AUTHORISED_THROUGH",
@@ -52,6 +53,7 @@ __all__ = [
     "earnings_blackout_mode",
     "earnings_coverage",
     "is_in_event_window",
+    "macro_family",
     "macro_schedule_coverage",
     "next_scheduled",
     "same_day_cutoff",
@@ -850,31 +852,97 @@ _MACRO_REFRESH = (
     "MACRO_SCHEDULE is built one calendar year at a time from the Fed and BLS "
     "release calendars (see its own comment); extend it with the next year's "
     "dates")
+# What clears one family, said in its own alarm. The BLS pages refuse automated
+# requests (HTTP 403, 2026-11-20), so a person reads them in a browser and writes the
+# day they were read into each row's source.
+_MACRO_REFRESH_BY_FAMILY = {
+    "FOMC": (
+        "To clear it, extend MACRO_SCHEDULE with the next year's FOMC statements, read from "
+        "federalreserve.gov/monetarypolicy/fomccalendars.htm"),
+    "CPI": (
+        "To clear it, extend MACRO_SCHEDULE with the next year's CPI releases, read from "
+        "bls.gov/schedule/news_release/cpi.htm in a browser (bls.gov refuses "
+        "automated requests) and sourced with the day they were read"),
+    "jobs report": (
+        "To clear it, extend MACRO_SCHEDULE with the next year's jobs reports, read from "
+        "bls.gov/schedule/news_release/empsit.htm in a browser (bls.gov refuses "
+        "automated requests) and sourced with the day they were read"),
+}
+
+
+MACRO_FAMILIES: tuple[str, ...] = ("FOMC", "CPI", "jobs report")
+"""The three release calendars inside ``MACRO_SCHEDULE``, named by the start of an entry's
+name (``FOMC statement Oct 28``, ``CPI Oct``, ``jobs report Oct``): the same three prefixes
+`tbot.research.event_study.existing_windows` reads."""
+
+_OTHER_MACRO = "other macro"
+
+
+def macro_family(event: ScheduledEvent) -> str:
+    """Which release calendar a macro entry belongs to. A name that starts with none of
+    `MACRO_FAMILIES` is ``"other macro"``: still judged, on its own, never skipped."""
+    for family in MACRO_FAMILIES:
+        if event.name.startswith(family):
+            return family
+    return _OTHER_MACRO
 
 
 def macro_schedule_coverage(now: dt.datetime,
                             schedule: list[ScheduledEvent] | None = None, *,
                             quiet: bool = False) -> EarningsCoverage:
-    """Whether ``MACRO_SCHEDULE`` still has an FOMC/CPI/jobs entry ahead of
-    ``now``.
+    """Whether every release calendar in ``MACRO_SCHEDULE`` still has an entry ahead of
+    ``now``: the FOMC statements, the CPI releases and the jobs reports, each judged on
+    its own (`MACRO_FAMILIES`, `macro_family`).
 
-    ``MACRO_SCHEDULE`` is 2026 only (see its own definition): eight FOMC
-    statements and twenty-four BLS releases, and nothing beyond
-    2026-12-10. Once ``now`` passes that last entry, ``is_in_event_window``
-    and ``classify_timing``'s macro branch both quietly stop finding any
-    release -- which reads exactly like a quiet macro calendar rather than an
-    unrefreshed one, the same silent failure earnings had before
-    ``earnings_coverage`` existed. This does not gate R17: the macro window is
-    deliberately narrow rather than a full halt (a day-granularity blackout
-    applied to FOMC/CPI/jobs blocks 41% of the trading year, see
-    ``MACRO_NOTE``), so running this calendar dry must not, and does not,
-    refuse a single order by itself. It exists to be checked, the same way the
-    earnings alarm is: see
-    ``test_the_macro_calendar_goes_red_before_it_runs_out``.
+    ``MACRO_SCHEDULE`` is built one calendar year at a time, and the three families do
+    not run out together: the FOMC rows can go on into a second year while the BLS rows
+    have not been read yet. This asked "is there ANY macro entry ahead" of all three at
+    once, so the eight 2027 FOMC statements, added alone, made the whole calendar read
+    as covered to November 2027 and the alarm for the CPI and jobs calendars, which end
+    in December 2026, never fired. Now one family at a time: the calendar is covered
+    only while every family present in it has an entry ahead, the gap names each family
+    that has run out and the entry it ended at, and the covered answer is the earliest
+    release ahead, as before.
+
+    A family is judged when it is IN the schedule handed in; the real calendar holds all
+    three, and `test_every_family_of_the_real_calendar_is_one_the_alarm_names` fails the
+    build if one is deleted. An entry whose name starts with none of the three is judged
+    as ``"other macro"``, never skipped.
+
+    Once ``now`` passes a family's last entry, ``is_in_event_window`` and
+    ``classify_timing``'s macro branch both quietly stop finding that family's releases
+    -- which reads exactly like a quiet macro calendar rather than an unrefreshed one,
+    the same silent failure earnings had before ``earnings_coverage`` existed. This does
+    not gate R17: the macro window is deliberately narrow rather than a full halt (a
+    day-granularity blackout applied to FOMC/CPI/jobs blocks 41% of the trading year,
+    see ``MACRO_NOTE``), so running this calendar dry must not, and does not, refuse a
+    single order by itself. It exists to be checked, the same way the earnings alarm is:
+    see ``test_the_macro_calendar_goes_red_before_it_runs_out``.
     """
     schedule = MACRO_SCHEDULE if schedule is None else schedule
-    return _schedule_coverage(now, "macro", schedule, _MACRO_REFRESH,
-                              quiet=quiet)
+    families: dict[str, list[ScheduledEvent]] = {}
+    for e in schedule:
+        if e.kind == "macro":
+            families.setdefault(macro_family(e), []).append(e)
+    if not families:
+        # Nothing to split: the shared check says "holds no macro announcement at all".
+        return _schedule_coverage(now, "macro", schedule, _MACRO_REFRESH, quiet=quiet)
+    results = [
+        (family, _schedule_coverage(
+            now, "macro", families[family],
+            _MACRO_REFRESH_BY_FAMILY.get(family, _MACRO_REFRESH), quiet=quiet))
+        for family in (*MACRO_FAMILIES, _OTHER_MACRO) if family in families]
+    stale = [(family, c) for family, c in results if not c.covered]
+    if stale:
+        # One CALENDAR_STALE prefix however many families ran out: the refusal log files
+        # the line by it (`app._refusal_code`).
+        return EarningsCoverage(None, _CALENDAR_STALE_PREFIX + "; ".join(
+            f"[{family}] {c.gap.removeprefix(_CALENDAR_STALE_PREFIX)}"
+            for family, c in stale))
+    return EarningsCoverage(
+        min((c.event for _, c in results), key=lambda e: e.when),
+        lead_time_warning=" ".join(
+            c.lead_time_warning for _, c in results if c.lead_time_warning))
 
 
 SAME_DAY_ENTRY_CUTOFF = dt.time(14, 0)
