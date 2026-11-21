@@ -472,3 +472,43 @@ def test_the_report_carried_the_silence_lines(tmp_path):
     finally:
         ro.close()
     assert "momentum: silent 1 of 1 cycles" in er.render_markdown(review)
+
+
+# ------------------------------------------------------------------------------------------ through the application
+def test_the_silence_count_never_reached_the_ledger_through_the_application(quiet_view, cfg, conn):  # noqa: F811
+    """The writer is called by ``Application._record_shadow_loop`` after the tick, the way every desk what-if is (no
+    ``app.py`` hunk): a batch staged on THIS cycle is counted; one staged on an earlier cycle is not."""
+    import tbot.app as app_module
+    from tbot.web.api import DashboardState
+
+    out: list = []
+    _propose(quiet_view, cfg, shadow_out=out, act_threshold=0.20, shadow_bar=0.05, keep_silence=True)
+    app = app_module.Application.__new__(app_module.Application)
+    app.conn = conn
+    app.config = _paper()
+    dash = DashboardState(config={"symbol": "TSLA"})
+    dash.desk_shadow = shadow_loop.stage_desk_shadow(out, cycle_at=AT, act_threshold=0.2, shadow_bar=0.05, spot=356.55,
+                                                    spot_source="t")
+    app.dashboard = dash
+
+    class _Engine:
+        last_snapshot = None
+    app.engine = _Engine()
+
+    class _Result:
+        def __init__(self, at):
+            self.priced_candidates = []
+            self.at = at
+
+    app._record_shadow_loop(_Result(AT + dt.timedelta(minutes=1)), None)          # a LATER cycle: a stale stage
+    assert store.load_day(conn, AT.astimezone(ET).date()) == [], "a stale stage was counted"
+    app._record_shadow_loop(_Result(AT), None)                                      # this cycle
+    rows = store.load_day(conn, AT.astimezone(ET).date())
+    assert {r.signal for r in rows} == set(LIVE_SIGNALS) and all(r.n == 1 for r in rows)
+    app._record_shadow_loop(_Result(AT), None)                                      # the same cycle again: one sighting
+    assert all(r.n == 1 for r in store.load_day(conn, AT.astimezone(ET).date()))
+
+
+def test_the_review_listed_the_desk_signals_in_an_order_the_desk_does_not_have():
+    """The review may not import the desk, so it names the five signals itself: the list is the desk's own, in its order."""
+    assert tuple(er.DESK_SIGNAL_ORDER) == tuple(LIVE_SIGNALS)

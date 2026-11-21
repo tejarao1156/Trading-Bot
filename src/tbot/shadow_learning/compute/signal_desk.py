@@ -239,13 +239,13 @@ def propose_signal_desk(
     added to the returned list, the note is unchanged, and the chart cap stays the one passed in.
     A fault in that branch (the pricing or the rotation of the staged views) is caught inside it
     and staged as a :class:`DeskShadowFault`, its traceback logged once per cause. Both
-    parameters default to ``None``, which stages nothing.
+    parameters default to ``None``, which stages nothing. The bar is read by the caller, not here: a config
+    key named in this module would join the strategy fingerprints (``promotion.PATH_KEYS``).
 
     **Why silent (S-C7, record only).** With ``shadow_out`` given, ONE :class:`DeskSilence` per signal per cycle is staged
     after the views (so the views keep their order): ``read`` when the signal had a reading, ``off`` when its switch is
     off, ``error`` when it raised, otherwise ``lab_signals.silence_reason``'s code and text for why it read nothing. A
-    fault in the reason is caught and staged as an ``error`` entry; it never changes a reading, an intent or the note. The bar is read by the caller, not here: a config
-    key named in this module would join the strategy fingerprints (``promotion.PATH_KEYS``).
+    fault in the reason is caught and staged as an ``error`` entry; it never changes a reading, an intent or the note.
     """
     if not bool(config.get("signal_desk_enabled", True)):
         return [], None
