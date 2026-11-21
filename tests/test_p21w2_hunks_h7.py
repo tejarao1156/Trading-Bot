@@ -51,7 +51,7 @@ def test_a_normal_cycle_note_was_drawn_red(producer):
 @pytest.mark.parametrize("path,phrase", [
     (MARKETVIEW, "no news cluster above the"),
     (MARKETVIEW, "expiries read cheap only because of"),
-    (OPENING_DRIVE, "the drive goes ahead"),
+    (OPENING_DRIVE, "would have vetoed this"),
 ])
 def test_a_normal_cycle_note_was_drawn_red_view_and_drive_notes(path, phrase):
     found = _strings_containing(path, phrase)
