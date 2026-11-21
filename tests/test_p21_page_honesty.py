@@ -196,3 +196,33 @@ __out={{closed, open_, unknown: {{html: __els['blockers'].innerHTML}}}};
     assert "Binding now" in out["open_"]["html"] and out["open_"]["tag"] == "10% of 33% needed"
     assert "Binding now" in out["unknown"]["html"] and "Market closed" not in out["unknown"]["html"], \
         "an unknown market state was read as closed"
+
+
+# ------------------------------------------------------------------ UI-N14
+def test_the_realised_label_did_not_say_gross(tmp_path):
+    """`book.realised_pnl` is before fees (the Account panel's own row says so); the Webull box
+    called it plain "Realised" beside "Fees paid", and the two panels read $1,292.00 and
+    $1,280.57 for the same book."""
+    out = _run(tmp_path, """
+renderWebull({venue:'webull', connection:'connected', positions:[], trades:[],
+  mandate:{capital:1000, realised:1292.0, fees_paid:11.43}});
+__out=__els['webullmandate'].innerHTML;
+""")
+    row = out[out.index("Realised"):]
+    row = row[:row.index("</dt>")]
+    assert "before fees" in row, row
+    assert "whole book" in row, "the earlier scope wording was lost"
+
+
+def test_the_correction_row_said_zero_dollars_on_one_held_contract_with_nothing_held(tmp_path):
+    fresh = {"book_age_s": 60, "book_age_is_measured": True, "marks": [],
+             "shifted_count": 0, "largest_divergence_dollars": 0.0,
+             "correction_available": True}
+    out = _run(tmp_path, f"""
+__out={{none: freshSummary({js(fresh)}),
+       some: freshSummary({js({**fresh, "shifted_count": 2, "largest_divergence_dollars": 0.4})})}};
+""")
+    assert "$0.00 on one held contract" not in out["none"], \
+        "a correction that moved no mark was drawn as a $0.00 correction on a held contract"
+    assert "no mark was corrected" in out["none"]
+    assert "$0.40 on one held contract" in out["some"]

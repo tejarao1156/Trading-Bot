@@ -3492,7 +3492,10 @@ function renderWebull(w){
     // WHOLE BOOK, every venue -- `pf.realised_pnl`. It used to be labelled
     // plain "Realised" inside the Webull box and disagreed with the Account
     // panel's per-venue figure with nothing saying why (survivor 37).
-    ["Realised — whole book, all venues (the per-venue split is in Account)",
+    // UI-N14 (20 Nov 2026): `book.realised_pnl` is BEFORE fees (the Account panel's own row says
+    // "Realised, before fees"); the fees sit on the next row. Unlabelled, this read $1,292.00 beside
+    // the Account panel's $1,280.57 for the same book.
+    ["Realised, before fees — whole book, all venues (the per-venue split, after fees, is in Account)",
      money(m.realised), m.realised>0?"pos":m.realised<0?"bad":""],
     ["Fees paid", money(m.fees_paid), ""],
   ];
@@ -3813,7 +3816,10 @@ function freshSummary(f){
     +`<dt>fills priced by</dt><dd>${esc(f.fill_basis||"not established")}</dd>`
     +`<dt>independent quote</dt><dd>${f.independent_quote==null?"—"
       :"$"+Number(f.independent_quote).toFixed(2)}</dd>`
+    // `largest_divergence_dollars` is 0.0 when NO mark was shifted (the API's `max(..., default=0.0)`),
+    // which read as "$0.00 on one held contract" even with nothing held (UI-N14, 20 Nov 2026).
     +`<dt>largest correction</dt><dd>${f.largest_divergence_dollars==null?"—"
+      :f.shifted_count===0?"no mark was corrected"
       :"$"+Number(f.largest_divergence_dollars).toFixed(2)+" on one held contract"}</dd>`;
 }
 
