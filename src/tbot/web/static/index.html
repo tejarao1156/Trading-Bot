@@ -9172,7 +9172,10 @@ function paint(D){
   if(mk&&mk.available){
     if(mk.realtime_spot!=null){
       const n=(mk.realtime_sources||[]).length;
-      chip($("c-spot"),"TSLA "+money(mk.realtime_spot)+(n>1?" · "+n+" sources":" · live"));
+      // UIS-14 (20 Nov 2026): "live" beside one uncorroborated source read as a cross-checked price. The
+      // word says how many sources answered, and that one is not cross-checked.
+      chip($("c-spot"),"TSLA "+money(mk.realtime_spot)
+        +(n>1?" · "+n+" sources":n===1?" · live, 1 source, not cross-checked":" · live, source not named"));
       const el=$("c-spot");
       if(el) el.title=(mk.realtime_sources||[]).join(", ")
         +(mk.realtime_disagreement!=null

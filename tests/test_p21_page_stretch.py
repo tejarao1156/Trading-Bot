@@ -73,3 +73,24 @@ def test_the_router_ceiling_and_the_staleness_clamp_named_different_numbers(tmp_
     assert unread == producer_text, "an unreadable limit must not invent a number"
     plain = api_mod._chain_ceiling_note("using webull_chain at 90% quality", {"max_chain_staleness_s": 300.0})
     assert plain == "using webull_chain at 90% quality"
+
+
+# ------------------------------------------------------------------ UIS-14
+def test_the_spot_chip_said_live_for_one_uncorroborated_source(tmp_path):
+    market = {"available": True, "spot": 363.0, "realtime_spot": 363.03,
+              "realtime_sources": ["stockanalysis"], "realtime_disagreement": None,
+              "data_age_s": 10, "age_at_least_s": 10, "age_is_measured": True, "stale": False}
+
+    def chip(mk):
+        return _run(tmp_path, f"""
+__responses={{'/api/status':{js(STATUS)}, '/api/market':{js(mk)}}};
+await refresh();
+__out=__els['c-spot'].textContent;
+""")
+
+    one = chip(market)
+    assert "1 source" in one and "not cross-checked" in one, one
+    two = chip({**market, "realtime_sources": ["pyth", "stockanalysis"], "realtime_disagreement": 0.02})
+    assert "2 sources" in two and "not cross-checked" not in two, two
+    none_named = chip({**market, "realtime_sources": []})
+    assert "source not named" in none_named, none_named
