@@ -1738,6 +1738,150 @@ def postmortem_gap_lines(paper_closed: Sequence[Mapping[str, Any]], unreadable: 
     return out
 
 
+OPERATOR_SELL_REASON = "operator_manual"
+"""``ExitReason.OPERATOR_MANUAL.value``: the reason an order carries when the operator's Sell closed the lot. Typed
+here because the review does not import the exit code; ``tests/test_eod_review_excursions.py`` compares the two."""
+
+FRESH_QUOTE_AGE_S = 30.0
+"""The exits' own bound on a bid they sell off (``ExitRules.trail_max_quote_age_s``): a bid with no age, a negative
+age or an age over this is not a bid a rule may act on. Typed here (the review does not import the exit code);
+``tests/test_eod_review_excursions.py`` compares it with the rule's value."""
+
+
+def _fraction(settings: Mapping[str, Any], key: str, *, upper: float | None = None) -> float | None:
+    """A finite fraction from the effective settings, or ``None``: an unreadable value is never guessed."""
+    value = settings.get(key)
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) or value <= 0:
+        return None
+    if upper is not None and value >= upper:
+        return None
+    return float(value)
+
+
+def _pct(value: float) -> str:
+    return f"{value:+.1%}"
+
+
+def _clock_et(at: dt.datetime) -> str:
+    return f"{at.astimezone(ET):%H:%M:%S} ET"
+
+
+def _lot_line(trip: Any, samples: Sequence[tuple[dt.datetime, float | None, float | None]],
+              after: Sequence[tuple[float, float | None]], stop: float | None, target: float | None) -> tuple[str, float | None]:
+    """One lot's line, and its distance to the stop line in fractions of the price paid (``None`` when unknown)."""
+    entry = float(trip.entry_price)
+    strategy = str((trip.why_bought or {}).get("strategy") or "unattributed")
+    reason = str((trip.why_sold or {}).get("reason") or "unknown")
+    operator = reason == OPERATOR_SELL_REASON
+    sold = (f"{'sold by the operator Sell' if operator else 'sold'} at ${trip.exit_price:.2f} "
+            f"({_pct((trip.exit_price - entry) / entry)}) at {_clock_et(trip.closed_at)}"
+            f"{'' if operator else f' ({reason})'}")
+    head = f"  - {trip.occ_symbol} ({strategy}), paid ${entry:.2f}, held {trip.held_minutes:.0f} min, {sold}"
+    if not samples:
+        return head + "; no position snapshot was recorded for this lot, so its path is unknown.", None
+    bids = [(at, bid, age) for at, bid, age in samples if bid is not None]
+    parts = [f"{len(samples)} sample(s), {len(bids)} with a bid"]
+    gap: float | None = None
+    if bids:
+        low = min(bids, key=lambda b: b[1])
+        high = max(bids, key=lambda b: b[1])
+        low_text = f"low ${low[1]:.2f} ({_pct((low[1] - entry) / entry)}) at {_clock_et(low[0])}"
+        if stop is not None:
+            line = entry * (1.0 - stop)
+            gap = (low[1] - line) / entry
+            where = (f"${low[1] - line:.2f} above it" if low[1] > line else f"${line - low[1]:.2f} through it")
+            low_text += f", stop line ${line:.2f} (-{stop:.0%}): the low sat {where}"
+        parts.append(low_text)
+        parts.append(f"high ${high[1]:.2f} ({_pct((high[1] - entry) / entry)})")
+    if target is not None:
+        fresh = [(at, bid) for at, bid, age in bids
+                 if age is not None and 0.0 <= age <= FRESH_QUOTE_AGE_S and (bid - entry) / entry >= target]
+        if fresh:
+            at, bid = min(fresh, key=lambda f: f[0])
+            parts.append(f"first fresh printed bid at the target ${bid:.2f} ({_pct((bid - entry) / entry)}) at "
+                         f"{_clock_et(at)}, sold {max((trip.closed_at - at).total_seconds(), 0.0):.0f} s later")
+        else:
+            parts.append("no fresh printed bid reached the target before the sale")
+        if operator:
+            level = entry * (1.0 + target)
+            reached = [(minutes, bid) for minutes, bid in after if bid is not None and (bid - entry) / entry >= target]
+            if reached:
+                minutes, bid = min(reached, key=lambda r: r[0])
+                parts.append(f"after the sale the bid first reached the target level ${level:.2f} at ${bid:.2f}, "
+                             f"{minutes:.0f} min later (hindsight, not a fill)")
+            elif after:
+                parts.append(f"after the sale the bid did not reach the target level ${level:.2f} in {len(after)} "
+                             "sample(s) (hindsight, not a fill)")
+            else:
+                parts.append("no post-exit sample was recorded, so the rule path after the sale is unknown")
+    elif strategy != "long_term":
+        parts.append(f"the stop and target rules of {strategy} are not read here")
+    return head + "; " + "; ".join(parts) + ".", gap
+
+
+def excursion_lines(conn: sqlite3.Connection, day: dt.date, trips: Sequence[Any] | None,
+                    settings: Mapping[str, Any]) -> list[str]:
+    """Per paper lot closed on ``day``: how near it came to its stop, how high it went, when a fresh printed bid
+    first stood at the target and how long the sale took, and for an operator Sell where the bid went after it
+    (RD20-3, 20 Nov 2026). Read from ``position_price_snapshot`` (the lot's own bids while held) and
+    ``post_exit_price_trace``. The lines are hindsight about a path, never a fill and never a rule: the stop and
+    target levels are the ``long_term`` exit rules' own (``long_term_stop_fraction``,
+    ``long_term_take_profit_fraction``), read from the effective settings and never guessed."""
+    head = "Per-lot excursions (bids while held; after-sale bids are hindsight, not a fill)"
+    if trips is None:
+        return [f"{head}: not read (no round trips were given)."]
+    lots = sorted((t for t in trips if getattr(t, "venue", None) == "webull" and t.closed_on == day),
+                  key=lambda t: t.closed_at)
+    if not lots:
+        return [f"{head}: no closed lot."]
+    stop = _fraction(settings, "long_term_stop_fraction", upper=1.0)
+    target = _fraction(settings, "long_term_take_profit_fraction")
+    try:
+        lo = min(t.opened_at for t in lots).astimezone(dt.UTC).isoformat()
+        hi = (max(t.closed_at for t in lots) + dt.timedelta(minutes=1)).astimezone(dt.UTC).isoformat()
+        occs = sorted({t.occ_symbol for t in lots})
+        marks = ",".join("?" for _ in occs)
+        snap_rows = conn.execute(
+            f"SELECT occ_symbol, cycle_at, bid, quote_age_s FROM position_price_snapshot "
+            f"WHERE occ_symbol IN ({marks}) AND cycle_at >= ? AND cycle_at <= ? ORDER BY cycle_at",
+            (*occs, lo, hi)).fetchall()
+        post_rows = conn.execute(
+            f"SELECT occ_symbol, closed_at, minutes_since_exit, bid FROM post_exit_price_trace "
+            f"WHERE occ_symbol IN ({marks}) AND closed_at >= ? AND closed_at <= ? ORDER BY minutes_since_exit",
+            (*occs, lo, hi)).fetchall()
+    except sqlite3.Error as exc:
+        return [f"{head}: could not be read ({type(exc).__name__}: {exc}); nothing is shown as zero."]
+    snaps: dict[str, list[tuple[dt.datetime, float | None, float | None]]] = {}
+    for r in snap_rows:
+        at = _aware(r["cycle_at"])
+        if at is not None:
+            snaps.setdefault(r["occ_symbol"], []).append((at, r["bid"], r["quote_age_s"]))
+    posts: dict[str, list[tuple[dt.datetime, float, float | None]]] = {}
+    for r in post_rows:
+        closed = _aware(r["closed_at"])
+        if closed is not None:
+            posts.setdefault(r["occ_symbol"], []).append((closed, float(r["minutes_since_exit"]), r["bid"]))
+    out = [f"{head}: {len(lots)} closed lot(s)"
+           + ("" if stop is not None else "; the stop fraction was not readable, so no stop line is drawn")
+           + ("" if target is not None else "; the take-profit fraction was not readable, so no target is read")
+           + "."]
+    nearest: tuple[float, str] | None = None
+    for trip in lots:
+        mine = [(at, bid, age) for at, bid, age in snaps.get(trip.occ_symbol, [])
+                if trip.opened_at - dt.timedelta(minutes=1) <= at <= trip.closed_at]
+        after = [(minutes, bid) for closed, minutes, bid in posts.get(trip.occ_symbol, [])
+                 if abs((closed - trip.closed_at).total_seconds()) <= 120.0]
+        is_long_term = str((trip.why_bought or {}).get("strategy") or "") == "long_term"
+        line, gap = _lot_line(trip, mine, after, stop if is_long_term else None, target if is_long_term else None)
+        out.append(line)
+        if gap is not None and (nearest is None or gap < nearest[0]):
+            nearest = (gap, trip.occ_symbol)
+    if nearest is not None and stop is not None:
+        out.append(f"  - nearest to its stop: {nearest[1]}, its lowest bid sat {nearest[0]:+.1%} of the price paid "
+                   f"from the -{stop:.0%} line.")
+    return out
+
+
 def _lots(n: int) -> str:
     return f"{n} closed lot" + ("" if n == 1 else "s")
 
@@ -1848,6 +1992,8 @@ class DayReview:
     """The Postgres mirror's failure windows of the day, from the bot's log (RD20-5)."""
     postmortem: Sequence[str] = ()
     """The paper lots whose cost breakdown is missing or partial, with the stored reason (RD20-2)."""
+    excursions: Sequence[str] = ()
+    """The per-lot excursion and rule-path table (RD20-3)."""
 
 
 # ---------------------------------------------------------------------------- the bot's own log
@@ -2155,7 +2301,8 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
                  previous_changes: Sequence[Change] = (),
                  trades_by_kind: Sequence[str] = ("trades by kind: not wired in this build",),
                  notes: Sequence[str] = (), top_legs: int = 5,
-                 log_facts: LogFacts | None = None) -> DayReview:
+                 log_facts: LogFacts | None = None,
+                 round_trips: Sequence[Any] | None = None) -> DayReview:
     """Assemble the day. ``conn`` is a read-only connection; nothing here writes. Every count and every sample is
     taken from the usable part of the day: rows and cycles decided or graded inside a degraded window, at
     capability L0-L2 or in a minute with no book snapshot are left out of all of them."""
@@ -2235,7 +2382,8 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
         samples=samples, settings_note=settings_note, trades_by_kind=trades_by_kind,
         bar_source=bar_set.source if bar_set else None, notes=lines,
         what_if_silence=what_if_silence_lines(funnels, streams, log_facts), mirror=mirror_lines(log_facts),
-        postmortem=postmortem_gap_lines(paper, unreadable="trade_postmortem" in failed))
+        postmortem=postmortem_gap_lines(paper, unreadable="trade_postmortem" in failed),
+        excursions=excursion_lines(conn, day, round_trips, settings))
 
 
 def _bump_or(conn: sqlite3.Connection, change: Change) -> dt.datetime:
@@ -2379,6 +2527,8 @@ def render_markdown(review: DayReview) -> str:
     else:
         w("Paper: no closed real trade today.")
     for line in review.postmortem:
+        w(line if line.startswith("  ") else f"- {line}")
+    for line in review.excursions:
         w(line if line.startswith("  ") else f"- {line}")
     w("")
     w("| Strategy | Kind | Stream | Rows | Contracts | Independent n | Wins | Net before fees (independent) | Raw net before fees (overlapping, overstates) | Unknown | Open | Left out (excluded window) | Sample |")

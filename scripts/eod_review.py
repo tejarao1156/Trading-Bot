@@ -56,6 +56,18 @@ def _trades_by_kind(conn: object, day: dt.date, now: dt.datetime, settings: dict
         return er.render_trades_by_kind(None, f"trades by kind: the view failed ({type(exc).__name__})")
 
 
+def _round_trips(conn: object) -> list | None:
+    """The ledger's round trips (the lot's price paid and its exit), read once for the excursion table. ``None``
+    when the ledger could not be read or the reader is not in this build: the section then says "not read"."""
+    try:
+        from tbot.storage.roundtrips import read_round_trips
+
+        read = read_round_trips(conn)
+    except Exception:                                       # one section must not take the report down
+        return None
+    return read[0] if read is not None else None
+
+
 def _previous_changes(out_dir: Path, day: dt.date) -> list[er.Change]:
     """The ``changes`` block of the newest earlier report in ``out_dir`` and of the report of ``day`` itself when
     it is already there (a second run the same evening overwrites it, and must keep what it recorded)."""
@@ -169,7 +181,8 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
             resolver=lambda legs: er.opportunity_results(
                 legs, index, lambda keys: er.load_snapshots(book_root, day, keys)),
             settings=settings, settings_note=settings_note, previous_changes=kept,
-            trades_by_kind=_trades_by_kind(conn, day, clock, settings), notes=notes, log_facts=log_facts)
+            trades_by_kind=_trades_by_kind(conn, day, clock, settings), notes=notes, log_facts=log_facts,
+            round_trips=_round_trips(conn))
     finally:
         conn.close()
 

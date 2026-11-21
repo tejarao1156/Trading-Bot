@@ -95,6 +95,7 @@ def test_the_review_wrote_more_than_its_one_file(tmp_path, capsys):
     assert printed == str(out / "2026-11-18.md")
     text = (out / "2026-11-18.md").read_text(encoding="utf-8")
     assert "Generated 17:00 ET, 0 rows still open" in text
+    assert "Per-lot excursions" in text and "Paper cost breakdowns" in text      # RD20-2 and RD20-3 are in the report
     assert "trades by kind" in text.lower() and "not wired in this build" not in text
     # the session that has not closed is refused, and nothing is written for it
     rc = script.main(["--date", "2026-11-19", "--data-dir", str(data), "--out-dir", str(out)], now=AFTER_CLOSE)
