@@ -2349,7 +2349,7 @@ fails if a cited `src/` file is missing.
   brief's estimate and was never measured. **Not built:** rule R and the lane thread, which is the only
   hard bound on the time a pass can take. (2) Known limit (6) (E13), a stale pending request plus a re-buy
   of the same contract "sells the new lot, now in about 1 s instead of at the next cycle": closed by slice
-  2a. A pending request for a contract the book has not held for 300 s after the request was written, or for a
+  2a. A pending request for a contract the book does not hold, once the request is 300 s old or older, or for a
   lot opened more than 10 s after the request was written, is expired at the next pickup (an expired row
   can hide a sale whose resolution was lost). (3) Known limit (10) (the loop verifier's N-1), "Carried to Friday as plan row F-L1b": built. The
   lane's post-pass steps, the engine's T0 re-read and, only with the fast lane wired, the cycle's pre-tick
