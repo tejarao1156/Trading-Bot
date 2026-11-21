@@ -5,13 +5,15 @@ The gap hunt of 20 Nov 2026 read `databento_spend.start_at` and `end_at`: ids 1-
 ids 44-61 are `2018-09-04` (bare calendar days, which `timeseries_params` still passes through to
 the vendor as typed), ids 123-125 carry `+00:00`. CLAUDE.md section 1: "Every timestamp is
 timezone-aware. A naive datetime is an error, not a default-to-UTC." The table is the record of what
-was bought, and the zone of 24 windows was a matter of guessing.
+was bought, and the zone of 24 windows was not written down.
 
 What is fixed is what the LEDGER writes. The request itself is untouched (the vendor still receives
 a bare date as typed, because the request's fingerprint names the cache file, and changing it would
-re-buy every cached download). The vendor reads an unmarked time as UTC (its own documentation:
-"Assumes UTC as timezone unless otherwise specified"), so a bare day is written as that day's UTC
-midnight and an unmarked time as the same time in UTC, both with the offset spelled out.
+re-buy every cached download). The ledger records a window as the vendor read it: the vendor reads an
+unmarked time as UTC (its own documentation: "Assumes UTC as timezone unless otherwise specified"),
+so a bare day is recorded as that day's UTC midnight and an unmarked time as the same time in UTC,
+both with the offset spelled out. That is a record of the vendor's reading, not a zone chosen for the
+typist, and it is not a check of what the 24 old rows were typed as.
 """
 from __future__ import annotations
 
@@ -120,3 +122,18 @@ def test_the_ledger_fix_changed_the_request_sent_to_the_vendor(conn):
 
     assert door.sent == [params]
     assert door.sent[0]["start"] == "2026-09-11" and door.sent[0]["end"] == "2026-09-17"
+
+
+def test_the_databento_wording_claimed_the_old_rows_were_utc():
+    """Review D11 (20 Nov 2026): "the 24 old rows are UTC" is an inference from the vendor's
+    documentation, not a check of what was typed, and the ledger helper records a window "as the
+    vendor read it" -- it does not decide a zone for the typist (CLAUDE.md section 1: a naive
+    datetime is an error, not a default). The words say what is known and no more."""
+    from tbot.data.databento import _ledger_stamp
+
+    doc = " ".join(_ledger_stamp.__doc__.split())
+    assert "they are UTC" not in doc and "applies to them too" not in doc
+    assert "as the vendor read it" in doc
+    assert "not verified" in doc
+    module = " ".join(__doc__.split())
+    assert "was a matter of guessing" not in module

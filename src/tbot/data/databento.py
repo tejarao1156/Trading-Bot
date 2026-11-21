@@ -709,18 +709,19 @@ def _human(nbytes: float) -> str:
 
 
 def _ledger_stamp(value: Any) -> str:
-    """One end of a request window as the ledger records it: aware UTC text.
+    """One end of a request window as the ledger records it: aware UTC text, as the vendor read it.
 
     DATA-9 (20 Nov 2026): 24 of 125 windows in ``databento_spend`` had no zone. Ids 1-6 are
     ``2026-09-16T13:30`` (a time with no offset, bought before ``timeseries_params`` refused one),
     ids 44-61 are ``2018-09-04`` (a bare calendar day, which ``timeseries_params`` still sends as
     typed). Every NEW row now carries an offset. The vendor reads an unmarked time as UTC (its
     documentation: "Assumes UTC as timezone unless otherwise specified"), so a time with no offset
-    is written as that time in UTC and a bare day as that day's UTC midnight. That is how the
-    request was read, not a guess about what the typist meant. Text that is not a time at all is
-    kept as it came and not turned into a date: unknown is not zero. **The 24 old rows are not
-    rewritten** -- the ledger is the record of what was bought, and the reading above applies to
-    them too: they are UTC.
+    is recorded as that time in UTC and a bare day as that day's UTC midnight. That records how the
+    vendor read the request; it does not decide a zone for whoever typed it (CLAUDE.md section 1: a
+    naive datetime is an error, and ``timeseries_params`` still refuses one). Text that is not a time
+    at all is kept as it came and not turned into a date: unknown is not zero. **The 24 old rows are
+    not rewritten** -- the ledger is the record of what was bought. The vendor's documented reading
+    applies to what they were sent as, but what each was TYPED as was not verified.
     """
     if isinstance(value, dt.datetime):
         when = value
