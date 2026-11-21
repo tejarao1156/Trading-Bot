@@ -6657,10 +6657,16 @@ function renderAccount(acct){
   // account-level figure across 24 fills, not read per fill; the SERVER says so
   // in `label`, and this prints it -- a fee tag that said "measured" beside a
   // note that said "inferred" contradicted itself in one row.
+  // F-UI1 (20 Nov 2026): the tag sat beside the TOTAL as "venue rate, inferred", which reads as if the $11.43
+  // were an inferred figure. The label describes the per-contract rate used to ESTIMATE a fee before a fill;
+  // the total is the fee booked on each fill. The page says which is which, and shows the rate when it is served.
+  const feeRate=fb&&fb.venue_fee_per_contract!=null&&isFinite(Number(fb.venue_fee_per_contract))
+    ? " ("+money(fb.venue_fee_per_contract)+" a contract)" : "";
   const feeTag = (fb&&fb.basis)
     ? ` <span class="muted" title="${esc(fb.note||"")}">`
-      +(fb.label!=null ? esc(fb.label) : "basis label not served by this process yet")
-      +`</span>` : "";
+      +"rate used to estimate a fee before a fill: "
+      +(fb.label!=null ? esc(fb.label)+feeRate : "basis label not served by this process yet")
+      +` · this total is the fee booked on each fill</span>` : "";
   const unpriced=(acct.unpriceable||[]).length;
   kv(dl,[["Equity",money(acct.equity)+equityMarkAge(acct)
         +(realOnly?' <span class="muted">counts Webull paper fills only</span>':"")],

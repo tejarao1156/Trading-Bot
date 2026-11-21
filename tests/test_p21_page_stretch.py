@@ -292,3 +292,27 @@ def test_the_page_called_five_windows_eight_independent_trades(tmp_path):
     assert "8 row(s)" in out["old"] and "5 independent \u00b7" in out["old"] and "lot(s)" not in out["old"], \
         "the old line changed for a payload without lots"
     assert "lot(s)" not in out["shadow"], "another kind was relabelled"
+
+
+# ------------------------------------------------------------------ F-UI1
+def test_the_fee_label_said_inferred_for_an_itemised_fee(tmp_path):
+    """"Fees paid, every venue $11.43  venue rate, inferred" read as if the total were an inferred figure. The label
+    describes the per-contract rate used to ESTIMATE a fee before a fill (served as `venue_fee_per_contract`);
+    the total is the fee booked on each fill. Both are said. The label itself is still the server's words."""
+    from tests.test_p21_page_honesty import _account
+
+    acct = _account(fee_basis={"basis": "venue_measured", "measured": True, "label": "venue rate, inferred",
+                               "note": "INFERRED", "venue_fee_per_contract": 0.02})
+
+    def fees_cell(a):
+        out = _run(tmp_path, f"renderAccount({js(a)}); __out=__els['account'].innerHTML;")
+        return re.search(r">Fees paid, every venue</dt><dd[^>]*>(.*?)</dd>", out, re.S).group(1)
+
+    cell = fees_cell(acct)
+    assert "$11.43" in cell and "venue rate, inferred ($0.02 a contract)" in cell, cell
+    assert "rate used to estimate a fee before a fill" in cell
+    assert "this total is the fee booked on each fill" in cell
+    sched = fees_cell({**acct, "fee_basis": {"basis": "published", "measured": False,
+                                             "label": "published schedule only", "note": "n"}})
+    assert "published schedule only" in sched and "inferred" not in sched and "a contract)" not in sched
+    assert "basis label not served" in fees_cell({**acct, "fee_basis": {"basis": "x", "measured": True}})
