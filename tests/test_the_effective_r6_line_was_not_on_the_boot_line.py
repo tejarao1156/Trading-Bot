@@ -22,6 +22,7 @@ from tbot.app import _report_cost_gate
 from tbot.config import DEFAULTS, load_config
 from tbot.paper_trading.compute.long_term import profile_from_config
 from tbot.risk.cost_gate import cost_gate, cost_gate_reading, long_term_spread_line
+from tbot.risk.long_term_take_profit import TAKE_PROFIT_KEY, TAKE_PROFIT_RANGE, take_profit_fraction
 
 
 def test_the_effective_r6_line_was_not_on_the_boot_line(caplog):
@@ -122,3 +123,70 @@ def test_the_new_function_decides_nothing():
     users = sorted(str(p.relative_to(root)) for p in root.rglob("*.py")
                    if "long_term_spread_line(" in p.read_text() and p.name != "cost_gate.py")
     assert users == [], f"something besides the cost gate's own reading calls it: {users}"
+
+
+# ----------------------------------------- second fix round: one source for the value, no import of long_term
+def _imports_of(path):
+    """Every module an ``import`` or ``from ... import`` statement names, at any depth (function level too)."""
+    import ast
+    import pathlib
+
+    tree = ast.parse(pathlib.Path(path).read_text())
+    names: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names += [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names.append(node.module)
+            names += [f"{node.module}.{a.name}" for a in node.names]
+    return names
+
+
+@pytest.mark.parametrize("module", ["tbot.risk.cost_gate", "tbot.risk.long_term_take_profit"])
+def test_the_spread_line_reached_long_terms_module_through_an_import(module):
+    """The verifier's blocking finding: M4's fix put a function-level import of
+    ``tbot.paper_trading.compute.long_term`` into ``tbot.risk.cost_gate``. ``cost_gate`` is inside the import
+    closure of ``tbot.engine`` and so of shadow auto-promotion and the model-proposed nudges, whose guards say
+    they can never reach ``long_term``'s order path (three tests went red). Neither the cost gate nor the leaf
+    module that holds the take-profit clamp may import anything under ``tbot.paper_trading``, at any depth."""
+    import importlib
+
+    path = importlib.import_module(module).__file__
+    named = [n for n in _imports_of(path) if n.startswith("tbot.paper_trading")]
+    assert named == [], f"{module} imports {named}"
+
+
+@pytest.mark.parametrize("value", [*OUT_OF_RANGE, 0.05, 0.12, 0.30])
+def test_the_profile_and_the_display_read_one_take_profit(value):
+    """One source for the value: ``profile_from_config`` (which prices the entry) and the display both call
+    the leaf's ``take_profit_fraction``, so they cannot give two numbers for one setting."""
+    config = {**load_config({}), "long_term_take_profit_fraction": value}
+    leaf = take_profit_fraction(config)
+    assert profile_from_config(config).take_profit_fraction == leaf
+    assert long_term_spread_line(config)["take_profit_fraction"] == leaf
+
+
+def test_the_take_profit_range_has_one_home():
+    """The leaf's range is the settings-row bound, the environment's bound and the profile reader's own lock."""
+    from tbot.config import LONG_TERM_RANGES
+    from tbot.paper_trading.compute import long_term as lt
+    from tbot.storage.config_table import BOUNDS
+
+    assert TAKE_PROFIT_KEY == "long_term_take_profit_fraction"
+    assert TAKE_PROFIT_RANGE == LONG_TERM_RANGES[TAKE_PROFIT_KEY] == BOUNDS[TAKE_PROFIT_KEY] == lt._RANGES[TAKE_PROFIT_KEY]
+    assert TAKE_PROFIT_RANGE == (0.05, 0.30)
+
+
+def test_the_garbage_take_profit_is_still_reported_once_by_the_profile(caplog):
+    """The error ``profile_from_config`` writes for a value it does not use is unchanged (same words, once per
+    value), now that the clamp lives in the leaf."""
+    from tbot.paper_trading.compute import long_term as lt
+
+    lt._REPORTED.discard(("long_term_take_profit_fraction", repr(0.77)))
+    config = {**load_config({}), "long_term_take_profit_fraction": 0.77}
+    with caplog.at_level(logging.ERROR):
+        profile_from_config(config)
+        profile_from_config(config)
+    said = [r.getMessage() for r in caplog.records if "long_term_take_profit_fraction=0.77" in r.getMessage()]
+    assert len(said) == 1, said
+    assert "is not a number from 0.05 to 0.3" in said[0] and "uses the shipped 0.15 instead" in said[0], said[0]

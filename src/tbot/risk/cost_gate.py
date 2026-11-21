@@ -57,6 +57,7 @@ from tbot.risk.exits import (
     entry_decay_horizon_hours,
     quick_profit_target,
 )
+from tbot.risk.long_term_take_profit import take_profit_fraction
 
 __all__ = [
     "BOOT_ERROR_CEILING_DOLLARS",
@@ -872,7 +873,9 @@ def long_term_spread_line(config: Mapping[str, Any]) -> dict[str, Any]:
 
     **The fraction is the profile's, never the raw setting (M4 of the G2 review).** The entry's target is
     ``profile_from_config(config).take_profit_fraction * ask * 100`` (``app._long_term_intents``), and that
-    reader falls back to the shipped 15 percent for a value outside 0.05 to 0.30, for zero, negatives, None,
+    reader takes the value from :func:`tbot.risk.long_term_take_profit.take_profit_fraction`, the leaf function this
+    display calls too (one source; ``cost_gate`` must not import ``tbot.paper_trading``: it is inside the import
+    closure the shadow guards walk). It falls back to the shipped 15 percent for a value outside 0.05 to 0.30, for zero, negatives, None,
     strings and NaN, and logs the garbage value once. A raw 0.9 used to print a 22.50 percent line for a
     line R6 holds at 3.75. When the setting is not the value in use the sentence says so.
 
@@ -881,10 +884,8 @@ def long_term_spread_line(config: Mapping[str, Any]) -> dict[str, Any]:
     holds it to that function at the line, on both sides. ``fraction`` is ``None`` (and the sentence says
     why) only when the multiple is not a positive number: unknown is not zero.
     """
-    from tbot.paper_trading.compute.long_term import profile_from_config
-
     mult = _multiple(config)
-    tp = float(profile_from_config(config).take_profit_fraction)
+    tp = take_profit_fraction(config)
     raw = config.get("long_term_take_profit_fraction", DEFAULTS["long_term_take_profit_fraction"])
     in_use = (isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw)
               and float(raw) == tp)
