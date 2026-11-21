@@ -334,6 +334,54 @@ def _row_level(exc: BaseException) -> bool:
     return str(getattr(exc, "sqlstate", "") or "")[:2] in _ROW_LEVEL
 
 
+_LINK_ERROR_CLASSES = frozenset({"OperationalError", "InterfaceError"})
+"""psycopg's own classes for "the session or the transport is broken", matched by
+name so this module still imports without the driver (an absent psycopg turns the
+mirror off at ``connect``; it must not break the boot)."""
+
+_LINK_ERROR_WORDS = (
+    "another command is already in progress",
+    "connection is closed", "connection already closed",
+    "server closed the connection", "could not send data", "could not receive data",
+    "can't assign requested address", "connection reset", "broken pipe",
+    "connection timed out", "network is unreachable", "no route to host",
+    "eof detected", "ssl syscall", "terminating connection",
+)
+
+
+def _utc_now() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
+
+
+def _link_error(exc: BaseException) -> bool:
+    """Whether a failed statement says the *connection* is bad, not the row.
+
+    **Postgres answering "no" is a live link** (a refused value, a missing
+    column or table: the session is fine and the row is the problem). What is not
+    a live link: a transport or session error. Those are psycopg's
+    ``OperationalError`` and ``InterfaceError`` (which carry the live messages
+    ``Can't assign requested address`` and ``another command is already in
+    progress``), any ``OSError`` (a cut socket, a timeout), and, for an error
+    class this does not know, the words those errors use.
+
+    Live 20 Nov 2026 (OPS-1 = RULES-9): the mirror asked ``.closed`` and nothing
+    else, psycopg left ``.closed`` False on a poisoned connection, and it was
+    kept, and read "connected", for 4 hours. Wrong in the other direction costs
+    one redial; wrong in this one cost the night. A data error (SQLSTATE class
+    22), an integrity violation (23) or a missing object (42) is never a link
+    error here, so a poison row is still stepped over and not retried for ever.
+    """
+    state = str(getattr(exc, "sqlstate", "") or "")
+    if state[:2] in ("22", "23", "42"):
+        return False
+    if isinstance(exc, OSError | EOFError):
+        return True
+    if any(c.__name__ in _LINK_ERROR_CLASSES for c in type(exc).__mro__):
+        return True
+    text = str(exc).lower()
+    return any(word in text for word in _LINK_ERROR_WORDS)
+
+
 _QUEUE_TABLE_LEVEL = {"42P01", "42501"}
 """A queued row refused because its table is missing or not ours to write: the
 table is wrong, not the row, so the row is kept for when it is fixed."""
@@ -935,6 +983,14 @@ class PostgresMirror:
     _was_connected: bool = False
     _stalls: int = 0
     """Consecutive statements that missed the deadline; backs the breaker off."""
+    _last_statement_ok: bool | None = None
+    """How the last statement through ``_execute`` ended: ``True`` it was
+    answered (a refusal about a row is an answer), ``False`` the link failed it,
+    ``None`` none yet on this connection. ``status()['connected']`` reads it, so
+    "connected" means the last statement worked and not only "the driver has not
+    marked the object closed"."""
+    wall_now: Callable[[], dt.datetime] = _utc_now
+    """The wall clock ``status()`` ages ``last_write_at`` against. Injectable."""
 
     def __post_init__(self) -> None:
         if self.dsn is None:
@@ -983,6 +1039,7 @@ class PostgresMirror:
             self._bound_statements(self._conn)
             self.failed_connects = 0
             self._retry_at = 0.0
+            self._last_statement_ok = None
             # A new backend may be a new schema. What Postgres has is asked on
             # every connection rather than remembered across one, because a
             # reconnect is exactly where a migration would have landed -- and a
@@ -1107,6 +1164,39 @@ class PostgresMirror:
         self._pg_columns = self._pg_unique = None
 
     def _execute(self, cur: Any, sql: str, params: Any = None) -> None:
+        """Every mirror statement, bounded, and its outcome told to the link.
+
+        A statement the link failed drops the connection here, at the one place
+        every statement of the mirror passes (``_query``, ``_insert``,
+        ``_insert_many``, the schema script and the column ALTERs), so no caller
+        has to remember to ask ``.closed``: psycopg leaves it False for several
+        ways a socket dies, and a connection kept after one stalled the mirror
+        for hours on five nights (OPS-1 = RULES-9). The exception is re-raised
+        unchanged: each caller still decides what the failure means for its own
+        rows.
+        """
+        try:
+            self._execute_bounded(cur, sql, params)
+        except Exception as exc:
+            if _link_error(exc):
+                self._drop_dead_link(exc)
+            else:
+                self._last_statement_ok = True    # the server answered
+            raise
+        self._last_statement_ok = True
+
+    def _drop_dead_link(self, exc: BaseException) -> None:
+        """Forget a connection a statement just proved bad, and say so once."""
+        self._last_statement_ok = False
+        self._note_error(f"{type(exc).__name__}: {exc}")
+        if self._was_connected:
+            log.warning("Postgres mirror lost; the trade record is on local disk "
+                        "only until it returns, and the next cycle dials fresh "
+                        "(%s)", type(exc).__name__)
+        self._was_connected = False
+        self.close()
+
+    def _execute_bounded(self, cur: Any, sql: str, params: Any = None) -> None:
         """``cur.execute``, cut off after ``statement_timeout_s``.
 
         A timer shuts the connection's socket down if the statement is still
@@ -1261,7 +1351,7 @@ class PostgresMirror:
                 self._schema_next[digest] = i
                 self._schema_failed[digest] = failed
                 return False
-            if getattr(self._conn, "closed", False):
+            if self._link_down():
                 # The link went mid-script; a new connection starts it again.
                 return False
             try:
@@ -1271,6 +1361,12 @@ class PostgresMirror:
                 failed += 1
                 self._note_error(f"schema: {exc}")
                 log.error("mirror schema statement failed: %s", exc)
+                if self._link_down():
+                    # A dead link fails every statement left in the script the
+                    # same way; the next connection starts it again.
+                    self._schema_next[digest] = i
+                    self._schema_failed[digest] = failed
+                    return False
         if not self._add_missing_columns(sql):
             self._schema_next[digest] = len(statements)
             self._schema_failed[digest] = failed
@@ -1300,8 +1396,7 @@ class PostgresMirror:
         if have is None:
             # Unasked is not "nothing missing": said not finished, so it is
             # asked again rather than recorded as done.
-            return not self._out_of_time() and not getattr(
-                self._conn, "closed", False)
+            return not self._out_of_time() and not self._link_down()
         added = 0
         for table, columns in declared_columns(sql).items():
             if table not in have:
@@ -1321,6 +1416,8 @@ class PostgresMirror:
                     self._note_error(f"alter {table}.{name}: {exc}")
                     log.warning("could not add %s.%s to the mirror: %s",
                                 table, name, type(exc).__name__)
+                    if self._link_down():
+                        return False
         if added:
             log.info("mirror schema caught up: %d column(s) added", added)
         return True
@@ -1331,7 +1428,7 @@ class PostgresMirror:
             if digest in self._schema_done:
                 continue
             self._apply_schema(digest, resume=True)
-            if self._out_of_time() or getattr(self._conn, "closed", False):
+            if self._out_of_time() or self._link_down():
                 return False
         return True
 
@@ -1492,7 +1589,7 @@ class PostgresMirror:
                 continue
             key = self._key_for(spec)
             if key is None:
-                if getattr(self._conn, "closed", False):
+                if self._link_down():
                     # The link went mid-probe. Nine more probes on a dead
                     # connection would each overwrite the reason with "the
                     # connection is closed", and the reason is what the panel
@@ -1601,8 +1698,7 @@ class PostgresMirror:
             "SELECT " + ", ".join(f'"{c}"' for c in identity)
             + f' FROM "{spec.table}" WHERE "{key}" = %s', (row["_k"],))
         if there is None:
-            if not self._out_of_time() and not getattr(self._conn, "closed",
-                                                       False):
+            if not self._out_of_time() and not self._link_down():
                 self.stalled[spec.table] = (
                     "could not check the mirror holds this ledger; not copied")
             return False
@@ -1852,7 +1948,7 @@ class PostgresMirror:
                 continue
             except Exception as exc:
                 self._note_error(f"{spec.table}: {type(exc).__name__}: {exc}")
-                if getattr(self._conn, "closed", False):
+                if self._link_down() or _link_error(exc):
                     self.close()
                     return _STOP
             refused: list[BaseException] = []
@@ -1866,7 +1962,7 @@ class PostgresMirror:
                     refused.append(exc)
                     self._note_error(
                         f"{spec.table}: {type(exc).__name__}: {exc}")
-                    if getattr(self._conn, "closed", False):
+                    if self._link_down() or _link_error(exc):
                         self.close()
                         return _STOP
             lone_bad_row = len(refused) == 1 and _row_level(refused[0])
@@ -2140,7 +2236,7 @@ class PostgresMirror:
                     except Exception as exc:
                         self._note_error(
                             f"drain {table}: {type(exc).__name__}: {exc}")
-                        if getattr(self._conn, "closed", False):
+                        if self._link_down() or _link_error(exc):
                             log.info("drain stopped at row %d, link lost: %s",
                                      rid, type(exc).__name__)
                             self.close()
@@ -2178,6 +2274,19 @@ class PostgresMirror:
             log.info("mirrored %d queued rows to Postgres", sent)
         return sent
 
+    def _last_write_age_s(self) -> float | None:
+        """Seconds since a row last reached Postgres; ``None`` when never, or
+        when the stamp cannot be read. Never 0 for "unknown"."""
+        if not self.last_write_at:
+            return None
+        try:
+            then = dt.datetime.fromisoformat(self.last_write_at)
+            if then.tzinfo is None:
+                return None              # a naive stamp is not a time
+            return max(0.0, (self.wall_now() - then).total_seconds())
+        except (ValueError, TypeError):
+            return None
+
     def status(self) -> dict:
         """Everything an operator needs to tell a working mirror from a hope.
 
@@ -2188,11 +2297,28 @@ class PostgresMirror:
 
         ``behind`` is the number that matters and ``pending`` is not: the tail
         never queues, so a mirror that is 3,000 rows behind has an empty queue.
+
+        **``connected`` means the last statement worked**, not "the driver has
+        not marked its object closed": psycopg leaves ``.closed`` False for
+        several ways a socket dies, and on 20 Nov 2026 the page said connected
+        for four hours while every statement failed (OPS-1 = RULES-9). A link
+        error now drops the connection (``_execute``), and a connection whose
+        last statement the link failed reads False here even if one is still held.
+
+        **``behind_rows`` counts only rows that can be copied.** A table with no
+        unique key in Postgres is refused by design (``unkeyed``) and never
+        catches up; its rows were summed in, so ``behind_rows`` could not reach 0
+        (``gex_levels``, 15,076 rows, RULES-10) and a real stall hid in the
+        permanent floor. They are named in ``behind_unkeyed`` and
+        ``behind_unkeyed_rows`` instead, and ``behind`` still lists every table.
         """
+        unkeyed_behind = {t: n for t, n in self.backlog.items()
+                          if t in self.unkeyed and n}
         return {
             "enabled": self.enabled,
             "connected": self._conn is not None
-                         and not getattr(self._conn, "closed", True),
+                         and not getattr(self._conn, "closed", True)
+                         and self._last_statement_ok is not False,
             "pending": self.pending(),
             "dropped": self.dropped,
             "dead_letter": self.dead_letters(),
@@ -2200,13 +2326,17 @@ class PostgresMirror:
             "failed_connects": self.failed_connects,
             "retry_in_s": max(0.0, self._retry_at - self.clock()),
             "last_write_at": self.last_write_at,
+            "last_write_age_s": self._last_write_age_s(),
             "last_error": self.last_error,
             "last_error_at": self.last_error_at,
             "copied": self.copied,
             "rejected": self.rejected,
             "resent": self.resent,
             "behind": dict(self.backlog),
-            "behind_rows": sum(self.backlog.values()),
+            "behind_rows": sum(n for t, n in self.backlog.items()
+                               if t not in self.unkeyed),
+            "behind_unkeyed": unkeyed_behind,
+            "behind_unkeyed_rows": sum(unkeyed_behind.values()),
             # Said rather than hidden: a partial copy that looks complete is the
             # failure this whole module is being fixed for.
             "dropped_columns": dict(self.dropped_columns),
