@@ -272,3 +272,22 @@ __out=__els['learnpaths'].innerHTML;
     assert "2 of 8 lessons dropped as degraded" in cell("signal_desk")
     assert "what they made is unknown" in cell("signal_desk")
     assert "not served" in cell("opening_drive") and "none dropped" not in cell("opening_drive")
+
+
+# ------------------------------------------------------------------ RD20-1 (label)
+def test_the_page_called_five_windows_eight_independent_trades(tmp_path):
+    """Page half. The writer (G3, `trades_view._paper_block`) serves `lots` (8 overlapping real lots) beside
+    `independent_n` (5 hold windows); the line said "8 independent". Both numbers are drawn, in words. A payload
+    without `lots` (an older bot) keeps the old line."""
+    paper = {"rows": 8, "contracts": 8, "lots": 8, "lots_wins": 3, "lots_losses": 5, "lots_net": -120.5,
+             "independent_n": 5, "independent_wins": 2, "independent_losses": 3, "independent_net": -60.25,
+             "verdict": "insufficient", "floor": 30, "open": 0, "unknown": 0}
+    old = {k: v for k, v in paper.items() if not k.startswith("lots")}
+    out = _run(tmp_path, f"__out={{new: atCountsLine('paper', {js(paper)}), old: atCountsLine('paper', {js(old)}), "
+                         f"shadow: atCountsLine('shadow', {js(paper)})}};")
+    assert "8 lot(s) (3 won, 5 lost, net -$120.50)" in out["new"], out["new"]
+    assert "5 independent window(s) (2 won, 3 lost, net -$60.25)" in out["new"], out["new"]
+    assert "insufficient: 5 of 30 independent windows" in out["new"]
+    assert "8 independent" not in out["new"]
+    assert "8 independent" in out["old"], "the old line changed for a payload without lots"
+    assert "lot(s)" not in out["shadow"], "another kind was relabelled"

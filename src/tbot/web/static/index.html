@@ -5657,6 +5657,21 @@ function atCountsLine(kindKey,c){
     return `${n(c.rows)} blocked of ${n(c.signals)} signal(s) over ${n(c.bars)} bar(s)`;
   }
   const net=c.independent_net==null?"—":money(c.independent_net);
+  // RD20-1 (label, 20 Nov 2026): for real paper fills the server now serves `lots` (every closed lot, the real
+  // money) beside `independent_n` (hold WINDOWS: a lot is independent only when its window does not overlap
+  // the last kept one). 8 overlapping lots were drawn "8 independent" on 20 Nov, against 5 windows. Both are
+  // drawn, side by side, in words. A server that does not serve `lots` keeps the old line.
+  if(kindKey==="paper"&&c.lots!=null){
+    const lnet=c.lots_net==null?"—":money(c.lots_net);
+    const wverdict=c.verdict==="measured"
+      ?`win rate ${c.win_rate==null?"—":pct(c.win_rate)}`
+      :`insufficient: ${n(c.independent_n)} of ${n(c.floor)} independent windows`;
+    return `${n(c.lots)} lot(s) (${n(c.lots_wins)} won, ${n(c.lots_losses)} lost, net ${lnet}) · ${n(c.contracts)} contract(s) · `
+      +`${n(c.independent_n)} independent window(s) (${n(c.independent_wins)} won, ${n(c.independent_losses)} lost, net ${net}) · ${wverdict}`
+      +(c.open?` · ${n(c.open)} open`:"")
+      +(c.unknown?` · ${n(c.unknown)} ungraded`:"")
+      +(c.excluded_degraded?` · ${n(c.excluded_degraded)} left out as degraded`:"");
+  }
   const verdict=c.verdict==="measured"
     ?`win rate ${c.win_rate==null?"—":pct(c.win_rate)}`
     :`insufficient: ${n(c.independent_n)} of ${n(c.floor)} independent`;
