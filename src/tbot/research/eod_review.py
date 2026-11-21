@@ -51,7 +51,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from tbot.learning.shadow import independent_rows
+from tbot.learning.shadow import independent_rows, independent_windows
 from tbot.market_calendar import ET, Session, is_trading_day, session_for
 from tbot.storage.shadow import (
     CONFIDENCE_REFUSAL_SIGNAL,
@@ -1674,17 +1674,49 @@ def hypothesis_lines(samples: Mapping[str, DaySample], funnels: Mapping[str, Fun
     return out
 
 
+def paper_windows(paper_closed: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """The paper lots whose hold windows are independent (RD20-1, 20 Nov 2026): a lot counts only when its hold
+    window does not overlap the previous kept lot's, by ``tbot.learning.shadow.independent_rows``. A lot whose
+    two stamps cannot be read is left out of the kept set (and is still a lot)."""
+    def stamp(key: str):
+        def read(row: Mapping[str, Any]) -> dt.datetime:
+            value = _aware(row.get(key))
+            if value is None:
+                raise ValueError(key)                   # no usable stamp: not a window
+            return value
+        return read
+
+    return independent_windows(paper_closed, opened=stamp("opened_at"), closed=stamp("closed_at"))
+
+
+def _lots(n: int) -> str:
+    return f"{n} closed lot" + ("" if n == 1 else "s")
+
+
 def paper_lines(paper_closed: Sequence[Mapping[str, Any]], funnel: Funnel | None,
                 unreadable: bool = False) -> list[str]:
     """Paper (``long_term``) is not tuned by this review: the line says what happened and that it needs
-    the operator's word. No key and no value is ever named for a paper setting."""
+    the operator's word. No key and no value is ever named for a paper setting.
+
+    Lots and independent windows are shown side by side (RD20-1): 8 lots held at the same time are not 8
+    independent trades, and the floor word is judged on the windows."""
     if unreadable:
         today = "the closed trades could not be read"
     else:
         net = [r.get("net") for r in paper_closed if r.get("net") is not None]
         unknown = len(paper_closed) - len(net)
-        today = (f"{len(paper_closed)} closed trade(s), net {_money(round(sum(net), 2))} after fees" if paper_closed
-                 else "no closed trade")
+        if not paper_closed:
+            today = "no closed trade"
+        else:
+            kept = paper_windows(paper_closed)
+            kept_net = [r.get("net") for r in kept if r.get("net") is not None]
+            if kept:
+                windows = (f"{len(kept)} independent window{'' if len(kept) == 1 else 's'} "
+                           f"({floor_word(len(kept), 1)}), net {_money(round(sum(kept_net), 2))} for the windows only")
+            else:
+                windows = "no independent window could be read"
+            today = (f"{_lots(len(paper_closed))}, net {_money(round(sum(net), 2))} after fees for the lots; "
+                     f"{windows}")
         if unknown:
             today += f" ({unknown} with no recorded net)"
     blockers = ""
@@ -1789,6 +1821,15 @@ def _block_line(name: str, kind: str, block: Mapping[str, Any]) -> str:
     win_rate = counts.get("win_rate")
     label = (noise_label(int(counts.get("independent_n") or 0)) if name in SHADOW_STRATEGIES
              else counts.get("verdict", INSUFFICIENT))
+    if kind == "paper" and counts.get("lots") is not None:
+        # RD20-1: lots (real money) and independent windows (the sample) side by side, never one for the other
+        n_lots, n_win = int(counts.get("lots") or 0), int(counts.get("independent_n") or 0)
+        return (f"- {name} / paper: {n_lots} lot{'' if n_lots == 1 else 's'}, {n_win} independent "
+                f"window{'' if n_win == 1 else 's'}, {counts.get('independent_wins', 0)} wins of the windows, "
+                f"lots {_money(counts.get('lots_net'))} after fees, windows {_money(counts.get('independent_net'))} "
+                f"after fees ({label}"
+                f"{'' if win_rate is None else f', win rate {win_rate:.0%}'}); {counts.get('lots_wins', 0)} of "
+                f"{n_lots} lots won, open {counts.get('open', 0)}")
     return (f"- {name} / {kind}: {counts.get('rows', 0)} rows, {counts.get('contracts', 0)} contracts, "
             f"{counts.get('independent_n', 0)} independent trades, {counts.get('independent_wins', 0)} wins, "
             f"net {_money(counts.get('independent_net'))} {_fee_basis(kind)} ({label}"
@@ -2097,7 +2138,11 @@ def render_markdown(review: DayReview) -> str:
     if "trade_postmortem" in review.failed_reads:
         w("Paper: the closed trades could not be read (`trade_postmortem`), so no figure is shown for them.")
     elif review.paper_closed:
-        w("Paper (real orders, after fees, from the post-mortem record):")
+        kept = paper_windows(review.paper_closed)
+        w("Paper (real orders, after fees, from the post-mortem record): "
+          f"{_lots(len(review.paper_closed))} and {len(kept)} independent hold window"
+          f"{'' if len(kept) == 1 else 's'} ({floor_word(len(kept), 1)}; a lot counts as independent only when "
+          "its hold does not overlap the previous kept lot's).")
         for row in review.paper_closed:
             w(f"- {row.get('strategy') or 'unattributed'} {row.get('occ_symbol')}: net {_money(row.get('net'))} "
               f"after fees ({row.get('status')})")

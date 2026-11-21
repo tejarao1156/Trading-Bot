@@ -99,6 +99,7 @@ __all__ = [
     "exit_instant",
     "independent_n",
     "independent_rows",
+    "independent_windows",
     "record_arm_batch",
     "record_confidence_refusal",
     "record_desk_shadow",
@@ -1656,6 +1657,34 @@ def independent_rows(rows) -> list:
             kept.append(r)
             frontier = r.resolve_after
     return kept
+
+
+@dataclass(frozen=True, slots=True)
+class _HoldWindow:
+    """One item's hold window, shaped the way :func:`independent_rows` reads a row."""
+
+    cycle_at: object
+    resolve_after: object
+    item: object
+
+
+def independent_windows(items, *, opened, closed) -> list:
+    """The items whose hold windows are independent, by the SAME rule as :func:`independent_rows`.
+
+    RD20-1 (20 Nov 2026): a paper lot is independent only when its hold window does not overlap the previous
+    kept lot's. ``opened`` and ``closed`` say how to read an item's window (a round trip's ``opened_at`` and
+    ``closed_at``, a post-mortem row's two stamps); the sweep itself is :func:`independent_rows`, never a second
+    copy of it. An item whose window cannot be read (a missing stamp, a naive one) is left out of the kept set
+    and is never read as a zero-length window; it is still an item of the caller's own count of lots.
+    Returns the kept items themselves, in the sweep's order (earliest end first).
+    """
+    windows = []
+    for item in items:
+        try:
+            windows.append(_HoldWindow(opened(item), closed(item), item))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue                                    # an item that cannot say when it was held
+    return [w.item for w in independent_rows(windows)]
 
 
 def stats_for(rows) -> ShadowStats:
