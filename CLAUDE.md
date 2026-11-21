@@ -1166,6 +1166,19 @@ fails if a cited `src/` file is missing.
   setting), then a flat blue-green restart; the boot names any stale row. Detail,
   writers, readers and restart behaviour: `docs/friday-mode.md`. Every other
   rule in this section stands.
+  *Amended 4 Nov 2026 (the float, RULES-11; written 21 Nov 2026):* the capital of $5,000 above,
+  and the deposit `python -m tbot.capital add 4000 --allow-large` in its deployment order, are not
+  what ran. On 3 Nov 2026, 13:48:50 ET, the operator wrote: "Make the money to 2000$ add more
+  money". The capital ledger holds one event for it, dated 4 Nov 2026: `add`, 47,975 cents, with
+  the note "operator: bring the book to $2,000 total (2026-11-03), replaces the earlier $5,000
+  Friday-mode plan". So the float is $2,000 and the $4,000 deposit was never made (boot log of 20
+  Nov, 21:33 ET: `replayed 2 capital event(s): float $2000.00`; `/api/status` reads capital 1000
+  and float 2000). The `capital` setting still reads 1,000, and the risk rules that size against
+  the book read the float. A reader who follows the deployment order above would deposit $4,000
+  by mistake. **A reading:** his words give the amount; that the event replaces the $5,000 plan is
+  the note's own sentence, written by the bot with the event, not his. The text above stays as the
+  record of 19 Oct 2026. **Not claimed:** that $2,000 is the right amount. Text only: nothing
+  moved in code or in a setting. Pinned by `tests/test_night_21_nov_claude_md_entries.py`.
   *R17 same-day, 2026-10-19 (R17-SAME-DAY), paper account only:* Tesla reports Q3 2026 on Wed
   21 Oct 2026 after the close, and R17 refused every new position from Sun 18 Oct 16:05 to Thu
   22 Oct 16:05 ET. The operator, told that Tue 20 Oct sat inside it, chose "Open R17 on paper,
@@ -1307,6 +1320,16 @@ fails if a cited `src/` file is missing.
   by name (`python -m tbot.storage.config_sync --apply max_trades_per_day
   opening_drive_max_fires_per_day macd_rsi_max_fires_per_day`), then start. **Not claimed:** any
   edge or profit; this restores the prior cadence, it is not a new strategy.
+  *Amended 21 Nov 2026 (the value in force, RULES-12):* the paragraph above says
+  `macd_rsi_max_fires_per_day` reads 10 "on paper and on prod alike". The built-in default is 10
+  and stays 10 on prod. On paper the settings table holds a row of 15 (the bound is 1 to 15). It
+  is one of the eight shadow rows set at 14:19 ET on 18 Nov 2026 under his words of 14:18 ET,
+  which the DESK-SHADOW-BAR entry in section 5 quotes. `macd_rsi` is a shadow strategy, so the
+  row sends no order. The boot now names it as deliberate: it is one of the ten rows of
+  `ACKNOWLEDGED_SHADOW_ROWS` in `src/tbot/config.py` (G4, S-C11), with that dated reason, and
+  not a stale row to clear. If `macd_rsi_mode` were set to `act`, the row would be a stale-row
+  WARNING again and the cap would be 15 until the row is cleared. The text above stays as the
+  record of 27 Oct 2026. Pinned by `tests/test_night_21_nov_claude_md_entries.py`.
   *Strategy space, 2026-11-03 (STRATEGY-SPACE), paper account only:* the operator's words, as he
   wrote them (full verbatim transcript, times UTC: `docs/strategy-space.md` section 11): "all the
   50 strategies which I called from internet. ... I want you to validate those end-to-end, make

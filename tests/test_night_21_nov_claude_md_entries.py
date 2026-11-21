@@ -340,3 +340,48 @@ def test_a_paraphrase_was_still_presented_as_his_override():
     assert "an identical, dated 9 Nov 2026 override" not in FULL_CONTEXT
     paraphrase = _source("src/tbot/llm/daily_review_discussion.py")
     assert "stop bucketing" in paraphrase, "the paraphrase left the source: say so in the entry"
+
+
+# ---------------------------------------------------------------------------------------------
+# RULES-11 and RULES-12: two entries that said something the live bot does not do.
+# ---------------------------------------------------------------------------------------------
+QUOTES["3 Nov two thousand"] = ("Make the money to 2000$ add more money", "2026-11-03 13:48:50")
+FRIDAY_AMENDED = _sub("*Amended 4 Nov 2026 (the float, RULES-11; written 21 Nov 2026):*")
+CAP_AMENDED = _sub("*Amended 21 Nov 2026 (the value in force, RULES-12):*")
+
+
+def test_friday_mode_still_told_the_reader_to_deposit_four_thousand():
+    """The $5,000 plan was replaced on 4 Nov by a ledger event that brought the book to $2,000. The
+    entry says so in a dated line, in his words, and says the replacement sentence is the note's."""
+    words = QUOTES["3 Nov two thousand"][0]
+    assert f'On 3 Nov 2026, 13:48:50 ET, the operator wrote: "{words}"' in FRIDAY_AMENDED
+    for text in ("dated 4 Nov 2026: `add`, 47,975 cents",
+                 "\"operator: bring the book to $2,000 total (2026-11-03), replaces the earlier $5,000 "
+                 "Friday-mode plan\"", "the $4,000 deposit was never made",
+                 "`replayed 2 capital event(s): float $2000.00`",
+                 "A reader who follows the deployment order above would deposit $4,000 by mistake",
+                 "that the event replaces the $5,000 plan is the note's own sentence",
+                 "The text above stays as the record of 19 Oct 2026", "**Not claimed:**"):
+        assert text in FRIDAY_AMENDED, text
+    friday = _sub("*Friday mode, 2026-10-19 (FRIDAY-MODE)")
+    assert "`python -m tbot.capital add 4000 --allow-large`" in _flat(
+        CLAUDE[CLAUDE.index("*Friday mode, 2026-10-19 (FRIDAY-MODE)"):CLAUDE.index("*Amended 4 Nov 2026 (the float")])
+    assert friday  # the old entry is still there
+
+
+def test_the_macd_rsi_fire_cap_text_and_the_live_value_disagreed():
+    """CAP-REVERT said 10 on paper and prod. The paper row is 15 and the code acknowledges it."""
+    from tbot import config as cfg
+
+    assert cfg.DEFAULTS["macd_rsi_max_fires_per_day"] == 10
+    default, reason = cfg.ACKNOWLEDGED_SHADOW_ROWS["macd_rsi_max_fires_per_day"]
+    assert default == 15 and "18 Nov" in reason
+    assert cfg.DEFAULTS["macd_rsi_mode"] == "shadow"
+    from tbot.storage.config_table import BOUNDS
+    assert BOUNDS["macd_rsi_max_fires_per_day"] == (1, 15)
+    for text in ("The built-in default is 10 and stays 10 on prod",
+                 "On paper the settings table holds a row of 15 (the bound is 1 to 15)",
+                 "one of the eight shadow rows set at 14:19 ET on 18 Nov 2026",
+                 "one of the ten rows of `ACKNOWLEDGED_SHADOW_ROWS` in `src/tbot/config.py`",
+                 "a stale-row WARNING again", "The text above stays as the record of 27 Oct 2026"):
+        assert text in CAP_AMENDED, text
