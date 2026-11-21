@@ -42,9 +42,9 @@ def _predict(conn, *, at, occ, signal, resolution="WIN", pnl=40.0):
                        pnl_pct=0.25, resolution=resolution, table="shadow_prediction")
 
 
-@pytest.fixture()
-def served(tmp_path):
-    """opening_drive: 3 rows clean, 2 resolving inside one outage window; strategy_space: 2 clean rows."""
+def _serve(tmp_path, extra_outage_signals=()):
+    """opening_drive: 3 rows clean, 2 resolving inside one outage window; strategy_space: 2 clean rows. Each signal in
+    `extra_outage_signals` adds one more row resolving inside the same window (a what-if row, a long_term row)."""
     conn = connect(tmp_path / "tbot.sqlite3")
     migrate(conn)
     outage_from = BASE + dt.timedelta(days=1, hours=4)
@@ -59,6 +59,16 @@ def served(tmp_path):
         due = at + dt.timedelta(hours=2)
         assert outage_from <= due <= outage_from + dt.timedelta(minutes=29), "the premise: inside the window"
         _predict(conn, at=at, occ=f"TSLA261120C005{k:02d}000", signal="opening_drive", resolution="LOSS", pnl=-30.0)
+    for k, signal in enumerate(extra_outage_signals):
+        at = outage_from - dt.timedelta(hours=2) + dt.timedelta(minutes=5 * k + 12)
+        assert outage_from <= at + dt.timedelta(hours=2) <= outage_from + dt.timedelta(minutes=29)
+        occ = f"TSLA261120C007{k:02d}000"
+        # `record_shadow_candidate` routes a long_term candidate to its own table (SEGREGATION Group E); a row the
+        # shadow table still holds from before that is written as another signal and renamed, as the old rows were.
+        _predict(conn, at=at, occ=occ, signal="opening_drive" if signal == "long_term" else signal,
+                 resolution="LOSS", pnl=-20.0)
+        if signal == "long_term":
+            conn.execute("UPDATE shadow_prediction SET signal = 'long_term' WHERE occ_symbol = ?", (occ,))
     for k in range(2):
         _predict(conn, at=BASE + dt.timedelta(hours=1, minutes=10 * k), occ=f"TSLA261120C006{k:02d}000",
                  signal=REMOVED)
@@ -69,6 +79,12 @@ def served(tmp_path):
     with freeze_time((BASE + dt.timedelta(days=3)).astimezone(dt.UTC)):
         pnl = client.get("/api/shadow_pnl").json()
         boxes = client.get("/api/strategy_boxes").json()
+    return pnl, boxes, conn
+
+
+@pytest.fixture()
+def served(tmp_path):
+    pnl, boxes, conn = _serve(tmp_path)
     yield pnl, boxes
     conn.close()
 
@@ -156,3 +172,22 @@ def test_a_removed_strategy_text_was_drawn_as_markup(tmp_path, served):
         {"signal": "<img src=x onerror=alert(1)>", "removed": "<b>x</b>", "n": 1, "wins": 0}]})
     block = _draw(tmp_path, hostile)
     assert "<img" not in block and "<b>x</b>" not in block
+
+
+def test_the_outage_count_was_the_whole_ledgers_and_not_the_signals_shown(tmp_path):
+    """W7 (REVIEW.md): `outage_rows_removed` counted `record.excluded_degraded`, the ledger-wide total, in a mutant that
+    survived because the fixture held outage rows of the shown signals only. A what-if row and a `long_term` row that
+    resolve inside the same window are removed from the ledger-wide count and belong to no shown signal: the page says how
+    many rows of the signals it shows were removed, which is the number that reconciles with the strategy table."""
+    from tbot.storage.shadow import CONFIDENCE_REFUSAL_SIGNAL
+
+    pnl, boxes, conn = _serve(tmp_path, extra_outage_signals=(CONFIDENCE_REFUSAL_SIGNAL, "long_term"))
+    try:
+        window = pnl["all_time"]
+        assert window["excluded_degraded"] == 4, \
+            f"the premise: four rows resolved inside the window, ledger-wide ({window['excluded_degraded']})"
+        assert window["outage_rows_removed"] == 2, \
+            "the count of removed rows included rows of a what-if or long_term signal the block never shows"
+        assert _table_total(boxes) == _block_total(pnl) + window["outage_rows_removed"]
+    finally:
+        conn.close()

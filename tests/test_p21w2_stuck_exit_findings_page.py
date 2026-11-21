@@ -255,3 +255,25 @@ def test_every_stuck_exit_stem_is_in_the_page_list(name):
         encoding="utf-8")
     assert f'stem:"{name}"' in page, name
 
+
+
+def test_a_stuck_exit_row_line_was_drawn_as_markup(tmp_path):
+    """W7 (REVIEW.md): two mutants survived, `esc()` removed from the row line's text and from its title (the cycle-alert
+    strip had a markup test; the row line did not). The hostile finding carries a tag in its words and a quote that would
+    close the title attribute."""
+    hostile = (f"EXIT NOT SENT: {HELD} -- <img src=x onerror=alert(1)> Latest reason: <b>x</b> \"><i>t</i>.")
+    rows = [{"symbol": HELD, "quantity": 1, "dte": 3, "cost_basis": 228.0, "bought_at": 2.28, "mark": 1.0,
+             "unrealised": -128.0, "venue": "webull", "hours_held": 2.0, "max_hold_hours": 1.0,
+             "target_price": 3.0, "target_fraction": 0.3, "stop_price": 1.0, "stop_fraction": 0.5,
+             "progress": 0.0, "strategy": "opening_drive", "exit_reason": "hold", "exit_detail": "holding"}]
+    out = _run(tmp_path, f"""
+renderPositions({js(rows)}, {{available:true}}, null, null, null, {js([_cycle_row([hostile])])});
+__out=__els["positions"].innerHTML;
+""")
+    line = re.findall(r'<tr class="bs-HELD"><td colspan="9"[^>]*>.*?</td></tr>', out, re.S)
+    assert line and "EXIT NOT SENT" in line[0], "the premise: the finding was drawn on the lot's row"
+    for markup in ("<img", "<b>x</b>", "<i>t</i>"):
+        assert markup not in out, f"{markup} reached the page as markup"
+    assert "&lt;img" in line[0], "the words were not escaped"
+    assert 'title="EXIT NOT SENT' in line[0] and "&quot;" in line[0].split('title="', 1)[1].split(">", 1)[0], \
+        "the hover text was not escaped (a quote closed the attribute)"
