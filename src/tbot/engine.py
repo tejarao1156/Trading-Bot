@@ -299,14 +299,6 @@ class ManualAttempt:
     words: str
 
 
-LANE_RECONCILE_SKIP_S = 10.0
-"""Rule R (N16 slice 2b, 20 Nov 2026; the instant-sell brief, section 3.2): the exit-only pass skips its own
-reconcile when this engine's last SUCCESSFUL reconcile ended this many seconds ago or less, on BOTH of the
-host's clocks. A module constant, not locked to paper in code: the pass is refused off the paper profile
-(``_lane_refusal``) and runs only with ``manual_close_fast_lane`` on. Rollback: set it to ``-1.0`` (the rule
-then never holds) or revert the commit; there is no settings row."""
-
-
 @dataclass(frozen=True, slots=True)
 class ExitResult:
     """What :meth:`Engine.run_requested_exits` did for one requested lot (N16, 20 Nov 2026).
@@ -1697,13 +1689,6 @@ class Engine:
     _manual_verdict_noted: dict[str, dt.datetime | None] = field(default_factory=dict, repr=False)
     """Contract -> the ``opened_at`` of the lot whose rule verdict was already logged beside its manual
     Sell (L-C6): one line per lot, however many attempts the sale takes."""
-    _last_reconcile_ok_mono: float | None = field(default=None, repr=False)
-    """The host's monotonic clock when the last SUCCESSFUL reconcile returned (``tick`` step 4 or the
-    exit-only pass), or ``None`` (rule R, :data:`LANE_RECONCILE_SKIP_S`). A failed reconcile leaves it."""
-    _last_reconcile_ok_wall: dt.datetime | None = field(default=None, repr=False)
-    """The host's wall clock at the same instant. Rule R needs both: the monotonic clock stops while the
-    host sleeps, so a click that wakes the loop an hour after the last cycle would otherwise read 'a few
-    seconds since the reconcile'."""
     _manual_sent: dict[str, tuple[float | None, dt.datetime]] = field(default_factory=dict,
                                                                       repr=False)
     """For a requested lot: the limit and the wall instant of the last offer handed to the broker."""
@@ -2252,7 +2237,6 @@ class Engine:
                 found = list(self.broker.reconcile() or [])
                 self.reconciled = True
                 reconciled_now = True
-                self._note_reconcile_ok()
             except Exception as exc:
                 result.errors.append(f"reconcile: {type(exc).__name__}: {exc}")
                 if first_reconcile:
@@ -5846,49 +5830,6 @@ class Engine:
         except Exception:
             log.debug("the rule verdict beside a manual Sell could not be computed", exc_info=True)
 
-    def _note_reconcile_ok(self) -> None:
-        """Remember, on both host clocks, that a reconcile just returned (rule R). Never raises."""
-        try:
-            wall, mono = (self.host_clock or real_host_clock)()
-            self._last_reconcile_ok_wall, self._last_reconcile_ok_mono = wall, mono
-        except Exception:
-            self._last_reconcile_ok_wall = self._last_reconcile_ok_mono = None
-            log.debug("the reconcile instant could not be noted", exc_info=True)
-
-    def _reconcile_skip_why(self, lots: Iterable[str] = ()) -> str | None:
-        """``None`` when the pass must reconcile; a sentence when rule R lets it skip (N16 slice 2b).
-
-        Skips only when the last successful reconcile is known and BOTH the monotonic and the wall gap
-        since it are between 0 and :data:`LANE_RECONCILE_SKIP_S` seconds. Anything unknown (no reconcile
-        noted, a clock that cannot be read, a wall clock that moved back, a gap over the limit) reconciles.
-
-        **Two narrowings on the safe side of the brief's rule** (it says only the gap): a pass whose lot
-        has an exit offer handed to the broker AFTER that reconcile (``_manual_sent``), or an exit whose
-        outcome is unknown (``_exit_outcome_unknown``), reconciles. The reconcile is what finds a sell that
-        filled late at the venue; a second sell beside one that has filled is the naked short the whole
-        interlock exists to prevent, so the skip is only for lots nothing has been sent for since the
-        venue was last asked. Never raises."""
-        try:
-            mono0, wall0 = self._last_reconcile_ok_mono, self._last_reconcile_ok_wall
-            if mono0 is None or wall0 is None:
-                return None
-            for occ in lots:
-                if occ in self._exit_outcome_unknown:
-                    return None
-                sent = self._manual_sent.get(occ)
-                if sent is not None and sent[1] >= wall0:
-                    return None
-            wall, mono = (self.host_clock or real_host_clock)()
-            gap_mono = mono - mono0
-            gap_wall = (wall - wall0).total_seconds()
-            limit = LANE_RECONCILE_SKIP_S
-            if not (0.0 <= gap_mono <= limit and 0.0 <= gap_wall <= limit):
-                return None
-            return (f"rule R: the pass's own reconcile was skipped: the last one ended {gap_wall:.1f} s "
-                    f"ago (monotonic {gap_mono:.1f} s), inside the {limit:.0f} s the rule allows")
-        except Exception:
-            return None
-
     def _lane_run(self, now: dt.datetime, lots: list[str]) -> dict[str, ExitResult]:
         """The pass's own stopwatch around :meth:`_lane_body`; restored in ``finally``."""
         saved = (self._watch, self._watch_result)
@@ -5920,35 +5861,21 @@ class Engine:
 
     def _lane_body(self, now: dt.datetime, lots: list[str], started: float,
                    stub: CycleResult) -> dict[str, ExitResult]:
-        """Steps 4, 4a and 5 of :meth:`tick` for ``lots`` only: reconcile, read, exit.
-
-        **Rule R (slice 2b).** When the cycle's own reconcile (or an earlier pass's) ended
-        :data:`LANE_RECONCILE_SKIP_S` seconds ago or less, the pass does not ask the venue again: it
-        keeps that reconcile's discovery and the protection map built from it, and goes to the read.
-        The exit's own interlock (:meth:`_release_before_exit`) still asks the venue whether a sell
-        rests on the contract just before it sends. In the idle gap the last reconcile is older and the
-        pass reconciles."""
-        skip_why = self._reconcile_skip_why(lots)
+        """Steps 4, 4a and 5 of :meth:`tick` for ``lots`` only: reconcile, read, exit."""
         reconciled_now = False
         found: list[PlacedOrder] = []
-        if skip_why is None:
-            try:
-                self._offer_budget(started, sending=False)
-                found = list(self.broker.reconcile() or [])
-                reconciled_now = True
-                self._note_reconcile_ok()
-            except Exception as exc:
-                # As tick does for every reconcile after the first: a finding, and the pass goes on,
-                # because a venue hiccup must not be able to stop a requested sale.
-                log.exception("the exit-only pass's reconcile failed; the pass goes on")
-                self._late_venue_findings.append(f"reconcile: {type(exc).__name__}: {exc}")
-            timing = {"reconcile_ran": reconciled_now, "reconcile_at": self._wall_now()}
-        else:
-            log.info("sell lane: %s", skip_why)
-            timing = {"reconcile_ran": False, "reconcile_at": None}
         try:
-            if skip_why is None:
-                self._book_discovered(found, stub, now, self.last_snapshot)
+            self._offer_budget(started, sending=False)
+            found = list(self.broker.reconcile() or [])
+            reconciled_now = True
+        except Exception as exc:
+            # As tick does for every reconcile after the first: a finding, and the pass goes on,
+            # because a venue hiccup must not be able to stop a requested sale.
+            log.exception("the exit-only pass's reconcile failed; the pass goes on")
+            self._late_venue_findings.append(f"reconcile: {type(exc).__name__}: {exc}")
+        timing = {"reconcile_ran": reconciled_now, "reconcile_at": self._wall_now()}
+        try:
+            self._book_discovered(found, stub, now, self.last_snapshot)
         except Exception as exc:
             log.exception("venue fill discovery failed in the exit-only pass; the book is unchanged")
             stub.errors.append(f"discovery: {type(exc).__name__}: {exc}")
@@ -5956,13 +5883,12 @@ class Engine:
             return {occ: self._lane_result(
                 occ, "failed", "the host slept while the pass ran: nothing was sent, and the next "
                 "cycle reconciles with the venue first", **timing) for occ in lots}
-        if skip_why is None:
-            try:
-                self._refresh_protection(now, stub, reconciled=reconciled_now)
-            except Exception as exc:
-                log.exception("the protection map could not be built in the exit-only pass")
-                self.protection = {}
-                stub.errors.append(f"protection: {type(exc).__name__}: {exc}")
+        try:
+            self._refresh_protection(now, stub, reconciled=reconciled_now)
+        except Exception as exc:
+            log.exception("the protection map could not be built in the exit-only pass")
+            self.protection = {}
+            stub.errors.append(f"protection: {type(exc).__name__}: {exc}")
         out: dict[str, ExitResult] = {}
         # What the venue reported may have closed a lot (a stop, a sale by hand): it needs no order.
         for occ in [o for o in lots if not self._still_in_book(o)]:
