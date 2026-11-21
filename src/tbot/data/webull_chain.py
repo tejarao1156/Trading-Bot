@@ -2078,20 +2078,20 @@ class WebullChainBuilder:
             # the warm pass has run).
             "prio_dear": None,
             # R1 (gap audit rank 7, record only): the warm batches this read sent, how many were
-            # answered and how many were LOST (a batch with no answer at all, as a timed-out request
-            # is), in all and by class. A class counts a batch once if the batch holds any of its
+            # answered (at least one row came back) and how many returned NO ROW (a timed-out request,
+            # an empty vendor answer or a worker that raised: not told apart), in all and by class. A class counts a batch once if the batch holds any of its
             # symbols, so a batch that straddles the two classes is counted in both and once in the
             # totals. All `None` until the warm pass has run and a book is being shipped (unknown is
             # not zero); see `_log_warm_batches`.
             "warm_batches_sent": None,
             "warm_batches_answered": None,
-            "warm_batches_lost": None,
+            "warm_batches_no_row": None,
             "prio_batches_sent": None,
-            "prio_batches_lost": None,
+            "prio_batches_no_row": None,
             "rest_asked": None,
             "rest_answered": None,
             "rest_batches_sent": None,
-            "rest_batches_lost": None,
+            "rest_batches_no_row": None,
             "rest_rows": None,
             # C5 (review, 20 Nov 2026): what the 4/2 split costs the REST of the warm tier. `warm_tier_size`
             # is how many contracts the selected warm tier has, `warm_rows_held` how many of them the
@@ -2447,7 +2447,7 @@ class WebullChainBuilder:
         # and age) and keeps its exact format; this one starts differently and matches none of the
         # monitor's patterns.
         self._log_warm_priority(prio_syms, warm_only, ingest_ts, now)
-        # R1: the warm batches this read sent, answered and lost, by class, on a line of their own.
+        # R1: the warm batches this read sent, answered and returned no row, by class, on a line of their own.
         # Record only: it reads what the pass already did and sends nothing.
         self._log_warm_batches(warm_asked, warm_answers, prio_syms, warm_only)
 
@@ -3222,15 +3222,18 @@ class WebullChainBuilder:
 
     def _log_warm_batches(self, warm_asked: Sequence[str], warm_answers: Mapping[str, VendorQuote],
                           prio_syms: frozenset[str], warm_only: Mapping[str, VendorQuote]) -> None:
-        """Record, and log on its own line, which warm batches this read lost (R1, record only).
+        """Record, and log on its own line, which warm batches returned no row (R1, record only).
 
         The warm pass asks its symbols in batches of :data:`SYMBOLS_PER_REQUEST`, the priority class
         first. ``warm_asked`` is every symbol of every batch that was really sent, in batch order, so
         slicing it by the batch size gives the batches back. A batch is ANSWERED when any of its
-        symbols came back, and LOST when none did (the shape of a timed-out request). The existing
+        symbols came back, and returned NO ROW when none did. That is the shape of a timed-out request,
+        but it is also an empty (valid) vendor answer and a worker that raised: this method cannot tell
+        them apart, so the line says "no row returned" and not "lost" or "timed out". A batch with at
+        least one row is answered, however many of its symbols are missing. The existing
         ``warm priority`` line says how many priority symbols were asked and how many rows are held;
-        it cannot say whether the ones not answered were lost whole, which is the question the rotation
-        and the 4/2 split are judged on (``docs/research/stale-candidates-and-between-cycle-exits-
+        it cannot say whether the ones not answered came from a batch that returned nothing, which is
+        the question the rotation and the 4/2 split are judged on (``docs/research/stale-candidates-and-between-cycle-exits-
         2026-11-19.md``, R1). A class counts a batch once if the batch holds any of its symbols, so a
         batch that straddles the two classes is counted in both, and once in the totals.
         ``rest rows`` and ``priority rows`` are the warm rows the shipped book holds of each class.
@@ -3244,13 +3247,13 @@ class WebullChainBuilder:
                 return
             batches = [list(warm_asked[i:i + SYMBOLS_PER_REQUEST])
                        for i in range(0, len(warm_asked), SYMBOLS_PER_REQUEST)]
-            sent = lost = 0
-            by_class = {"priority": {"asked": 0, "answered": 0, "batches": 0, "lost": 0},
-                        "rest": {"asked": 0, "answered": 0, "batches": 0, "lost": 0}}
+            sent = empty = 0
+            by_class = {"priority": {"asked": 0, "answered": 0, "batches": 0, "empty": 0},
+                        "rest": {"asked": 0, "answered": 0, "batches": 0, "empty": 0}}
             for batch in batches:
                 got = sum(1 for sym in batch if sym in warm_answers)
                 sent += 1
-                lost += 0 if got else 1
+                empty += 0 if got else 1
                 for name in ("priority", "rest"):
                     mine = [sym for sym in batch if (sym in prio_syms) == (name == "priority")]
                     if not mine:
@@ -3259,22 +3262,22 @@ class WebullChainBuilder:
                     row["asked"] += len(mine)
                     row["answered"] += sum(1 for sym in mine if sym in warm_answers)
                     row["batches"] += 1
-                    row["lost"] += 0 if got else 1
+                    row["empty"] += 0 if got else 1
             prio, rest = by_class["priority"], by_class["rest"]
             held_prio = sum(1 for sym in warm_only if sym in prio_syms)
             stats["warm_batches_sent"] = sent
-            stats["warm_batches_answered"] = sent - lost
-            stats["warm_batches_lost"] = lost
-            stats["prio_batches_sent"], stats["prio_batches_lost"] = prio["batches"], prio["lost"]
+            stats["warm_batches_answered"] = sent - empty
+            stats["warm_batches_no_row"] = empty
+            stats["prio_batches_sent"], stats["prio_batches_no_row"] = prio["batches"], prio["empty"]
             stats["rest_asked"], stats["rest_answered"] = rest["asked"], rest["answered"]
-            stats["rest_batches_sent"], stats["rest_batches_lost"] = rest["batches"], rest["lost"]
+            stats["rest_batches_sent"], stats["rest_batches_no_row"] = rest["batches"], rest["empty"]
             stats["rest_rows"] = len(warm_only) - held_prio
             log.info(
-                "webull_chain: warm batches: sent %d, answered %d, lost %d; priority: asked %d, "
-                "answered %d, batches %d, lost %d; rest: asked %d, answered %d, batches %d, "
-                "lost %d; rows held: priority %d, rest %d",
-                sent, sent - lost, lost, prio["asked"], prio["answered"], prio["batches"],
-                prio["lost"], rest["asked"], rest["answered"], rest["batches"], rest["lost"],
+                "webull_chain: warm batches: sent %d, answered %d, no row returned %d; priority: "
+                "asked %d, answered %d, batches %d, no row returned %d; rest: asked %d, answered %d, "
+                "batches %d, no row returned %d; rows held: priority %d, rest %d",
+                sent, sent - empty, empty, prio["asked"], prio["answered"], prio["batches"],
+                prio["empty"], rest["asked"], rest["answered"], rest["batches"], rest["empty"],
                 held_prio, len(warm_only) - held_prio)
         except Exception:
             log.warning("webull_chain: could not write the warm batches line")

@@ -1,12 +1,17 @@
-"""A warm batch the vendor never answered left no record (gap audit rank 7, R-B12c R1; 20 Nov 2026).
+"""A warm batch that returned no row left no record (gap audit rank 7, R-B12c R1; 20 Nov 2026).
 
 The stale-candidates research of 19 Nov: the priority window's rows were older than R9's 300 s on
 25 percent of `long_term` picks, and the log could not say WHY. The ``warm priority`` line says how
 many priority symbols were asked and how many rows are held, never whether the ones not answered
-were lost whole (a timed-out batch) or were simply absent from an answered one, and nothing said it
-per class (priority and rest). So a change to the rotation or to the 4/2 split (N5) could not be
-judged from the log. This adds one record-only line per read, ``webull_chain: warm batches``, and
-the matching ``last_cycle_stats`` keys.
+came from a batch that returned nothing at all or were simply absent from an answered one, and
+nothing said it per class (priority and rest). This adds one record-only line per read,
+``webull_chain: warm batches``, and the matching ``last_cycle_stats`` keys.
+
+**The words.** "no row returned" means a batch whose request produced no row for ANY of its symbols:
+a timed-out request, an empty (valid) vendor answer, or a worker that raised. The builder does not
+tell these apart in the line (``_ask_parallel`` knows ``attempt.timed_out``; the line does not use
+it), so it does not say "lost" or "timed out". A batch with at least one row is "answered", however
+many of its symbols are missing.
 
 It sends no request and changes no order of asking. The data-quality monitor's three lines and
 ``hot coverage`` are untouched and the new line matches none of the monitor's patterns.
@@ -26,9 +31,10 @@ from tests.test_webull_chain_priority_band import (
 )
 
 LINE = re.compile(
-    r"webull_chain: warm batches: sent (\d+), answered (\d+), lost (\d+); priority: asked (\d+), "
-    r"answered (\d+), batches (\d+), lost (\d+); rest: asked (\d+), answered (\d+), batches (\d+), "
-    r"lost (\d+); rows held: priority (\d+), rest (\d+)")
+    r"webull_chain: warm batches: sent (\d+), answered (\d+), no row returned (\d+); priority: "
+    r"asked (\d+), answered (\d+), batches (\d+), no row returned (\d+); rest: asked (\d+), "
+    r"answered (\d+), batches (\d+), no row returned (\d+); rows held: priority (\d+), "
+    r"rest (\d+)")
 
 
 class _Recording(LossyReader):
@@ -76,11 +82,11 @@ def test_a_lost_warm_batch_left_no_record(tmp_path, caplog):
             warm_sent = [b for b in sent_now if set(b) <= set(warm_asked)]
             warm_lost = [b for b in lost_now if set(b) <= set(warm_asked)]
             assert stats["warm_batches_sent"] == len(warm_sent), stats
-            assert stats["warm_batches_lost"] == len(warm_lost), stats
+            assert stats["warm_batches_no_row"] == len(warm_lost), stats
             assert stats["warm_batches_answered"] == len(warm_sent) - len(warm_lost)
             lost_syms = {s for b in warm_lost for s in b}
-            assert stats["prio_batches_lost"] == sum(1 for b in warm_lost if set(b) & prio)
-            assert stats["rest_batches_lost"] == sum(1 for b in warm_lost if set(b) - prio)
+            assert stats["prio_batches_no_row"] == sum(1 for b in warm_lost if set(b) & prio)
+            assert stats["rest_batches_no_row"] == sum(1 for b in warm_lost if set(b) - prio)
             assert stats["rest_asked"] == sum(1 for s in warm_asked if s not in prio)
             assert stats["rest_answered"] == sum(
                 1 for s in warm_asked if s not in prio and s not in lost_syms)
@@ -140,7 +146,7 @@ def test_a_read_that_asked_no_warm_batch_said_so(tmp_path, caplog):
         assert w.read() is not None
     stats = w.builder.last_cycle_stats
     assert w.warm_calls()[-1][2] == [], "the fixture still asked warm batches"
-    assert stats["warm_batches_sent"] == 0 and stats["warm_batches_lost"] == 0
+    assert stats["warm_batches_sent"] == 0 and stats["warm_batches_no_row"] == 0
     assert stats["warm_batches_answered"] == 0
     (line,) = _lines(caplog)
     assert LINE.fullmatch(line).group(1) == "0"
@@ -158,12 +164,94 @@ def test_a_refused_read_wrote_no_warm_batches_line(tmp_path, caplog):
     assert stats is None or stats["warm_batches_sent"] is None
 
 
-@pytest.mark.parametrize("key", ["warm_batches_sent", "warm_batches_answered", "warm_batches_lost",
-                                 "prio_batches_sent", "prio_batches_lost", "rest_asked",
-                                 "rest_answered", "rest_batches_sent", "rest_batches_lost",
+@pytest.mark.parametrize("key", ["warm_batches_sent", "warm_batches_answered", "warm_batches_no_row",
+                                 "prio_batches_sent", "prio_batches_no_row", "rest_asked",
+                                 "rest_answered", "rest_batches_sent", "rest_batches_no_row",
                                  "rest_rows"])
 def test_the_new_stats_keys_exist_from_the_start_as_none(key, tmp_path):
     w = _world(tmp_path, "keys", request_s=4.0, budget_s=2.0)
     w.read()
     stats = w.builder.last_cycle_stats
     assert stats is not None and key in stats
+
+
+# ------------------------------------------------- the review's two surviving mutants (D10)
+class _HalfAnswering(LossyReader):
+    """Some warm batches are answered by HALF their symbols, some by none, some in full. Records
+    what each request actually returned, so the line is checked against the reader's own record."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.sent: list[list[str]] = []
+        self.returned: list[set[str]] = []
+        self._n = 0
+
+    def snapshot(self, symbols):
+        full = super().snapshot(symbols)
+        if symbols and symbols[0] in self.lossy:
+            self._n += 1
+            if self._n % 3 == 0:
+                full = {}
+            elif self._n % 3 == 1:
+                full = {s: a for i, (s, a) in enumerate(full.items()) if i % 2 == 0}
+        self.sent.append(list(symbols))
+        self.returned.append(set(full))
+        return full
+
+
+def _world_half(tmp_path):
+    w = _world(tmp_path, "half")
+    w.reader.__class__ = _HalfAnswering
+    w.reader.sent, w.reader.returned, w.reader._n = [], [], 0
+    return w
+
+
+def test_a_half_answered_batch_was_counted_as_lost(tmp_path, caplog):
+    """Mutant W1 (a batch counted as lost when ANY symbol is unanswered) survived 16 of 16: the
+    lossy reader only ever lost whole batches. A batch that returned half its symbols is ANSWERED;
+    only a batch that returned nothing is counted as returning no row."""
+    w = _world_half(tmp_path)
+    prio = _priority_set(w.rows)
+    saw_half = saw_empty = False
+    with caplog.at_level(logging.INFO, logger="tbot.data.webull_chain"):
+        for _ in range(4):
+            start = len(w.reader.sent)
+            assert w.read() is not None
+            warm_asked = set(w.warm_calls()[-1][2])
+            pairs = [(b, r) for b, r in zip(w.reader.sent[start:], w.reader.returned[start:],
+                                            strict=True) if set(b) <= warm_asked]
+            stats = w.builder.last_cycle_stats
+            empty = [b for b, r in pairs if not r]
+            half = [b for b, r in pairs if r and len(r) < len(b)]
+            saw_half |= bool(half)
+            saw_empty |= bool(empty)
+            assert stats["warm_batches_sent"] == len(pairs)
+            assert stats["warm_batches_no_row"] == len(empty), (
+                f"{len(half)} half-answered batch(es) were counted as returning no row")
+            assert stats["warm_batches_answered"] == len(pairs) - len(empty)
+            assert stats["prio_batches_no_row"] == sum(1 for b in empty if set(b) & prio)
+            assert stats["rest_batches_no_row"] == sum(1 for b in empty if set(b) - prio)
+            got = set().union(*(r for _b, r in pairs)) if pairs else set()
+            assert stats["rest_asked"] == len(warm_asked - prio)
+            assert stats["rest_answered"] == len((warm_asked - prio) & got)
+            assert stats["prio_asked"] == len(warm_asked & prio)
+            assert stats["prio_answered"] == len(warm_asked & prio & got)
+    assert saw_half and saw_empty, "the fixture must produce both a half-answered and an empty batch"
+
+
+def test_rest_rows_counted_the_priority_rows_too(tmp_path, caplog):
+    """Mutant W2 (`rest_rows` counting the priority rows as well) survived 16 of 16: the `rows held`
+    figures were checked for their shape, not their value. They are now compared with the rows the
+    builder really holds, worked out here from its warm cache and the hot answers."""
+    w = _world_half(tmp_path)
+    prio = _priority_set(w.rows)
+    with caplog.at_level(logging.INFO, logger="tbot.data.webull_chain"):
+        for _ in range(4):
+            assert w.read() is not None
+            held = set(w.builder._warm_cache) - set(w.builder.last_cycle_stats["hot_symbols"])
+            expect_prio, expect_rest = len(held & prio), len(held - prio)
+            assert expect_prio > 0 and expect_rest > 0, "the fixture holds rows of both classes"
+            stats = w.builder.last_cycle_stats
+            assert stats["rest_rows"] == expect_rest, "rest_rows is not the rest class's rows"
+            line = LINE.fullmatch(_lines(caplog)[-1])
+            assert (int(line.group(12)), int(line.group(13))) == (expect_prio, expect_rest)
