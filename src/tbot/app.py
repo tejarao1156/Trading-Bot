@@ -3971,23 +3971,35 @@ class Application:
                 real_quote = None
             real_entry_occ_symbol = getattr(real_quote, "occ_symbol", None)
 
-        exit_snapshot = self.engine.long_term_exit_snapshot() or {}
-        return LongTermCandidateContext(
-            now=now, asof=asof, config=self.config, snapshot=snapshot, direction=direction,
-            held=held, cooled_off=cooled, real_entry_occ_symbol=real_entry_occ_symbol,
-            occ_symbol=exit_snapshot.get("occ_symbol"),
-            entry_price=exit_snapshot.get("entry_price"),
-            quantity=exit_snapshot.get("quantity", 1) or 1,
-            mark=exit_snapshot.get("mark"), sellable=exit_snapshot.get("sellable"),
-            opened_at=exit_snapshot.get("opened_at"), expiry=exit_snapshot.get("expiry"),
-            printed_bid=exit_snapshot.get("printed_bid"),
-            quote_age_s=exit_snapshot.get("quote_age_s"),
-            next_event_date=exit_snapshot.get("next_event_date"),
-            # LONG-TERM-SAME-DAY: the live engine's own flatten window at this cycle's clock, read
-            # whether or not a live lot is held (the entry-side hypothetical lots resolve against
-            # it too), so a hypothetical lot is sold the day it is bought, as the live one is.
-            close_before_end_min=self.engine.flatten_window_min(now),
-            real_exit_reason=exit_snapshot.get("real_exit_reason"))
+        # One context per open lot (PAPER-5, 21 Nov 2026): the engine keeps every lot's exit
+        # inputs, and two lots were open together on 5 of 15 entries on 19-20 Nov. The entry side is
+        # shared; the flat exit fields of the returned context are the LAST lot's (what a
+        # single-lot caller always read) and `lots` carries each lot on its own inputs.
+        lot_snapshots = list(self.engine.long_term_exit_snapshots().values())
+
+        def _context_for(exit_snapshot: Mapping[str, Any]) -> LongTermCandidateContext:
+            return LongTermCandidateContext(
+                now=now, asof=asof, config=self.config, snapshot=snapshot, direction=direction,
+                held=held, cooled_off=cooled, real_entry_occ_symbol=real_entry_occ_symbol,
+                occ_symbol=exit_snapshot.get("occ_symbol"),
+                entry_price=exit_snapshot.get("entry_price"),
+                quantity=exit_snapshot.get("quantity", 1) or 1,
+                mark=exit_snapshot.get("mark"), sellable=exit_snapshot.get("sellable"),
+                opened_at=exit_snapshot.get("opened_at"), expiry=exit_snapshot.get("expiry"),
+                printed_bid=exit_snapshot.get("printed_bid"),
+                quote_age_s=exit_snapshot.get("quote_age_s"),
+                next_event_date=exit_snapshot.get("next_event_date"),
+                # LONG-TERM-SAME-DAY: the live engine's own flatten window at this cycle's clock,
+                # read whether or not a live lot is held (the entry-side hypothetical lots resolve
+                # against it too), so a hypothetical lot is sold the day it is bought, as the live
+                # one is.
+                close_before_end_min=self.engine.flatten_window_min(now),
+                real_exit_reason=exit_snapshot.get("real_exit_reason"))
+
+        if not lot_snapshots:
+            return _context_for({})
+        return replace(_context_for(lot_snapshots[-1]),
+                       lots=tuple(_context_for(s) for s in lot_snapshots))
 
     def _run_parameter_candidates(self, now: dt.datetime, result: CycleResult) -> None:
         """TRADE-LEARNING-LOOP Phase 4: test every ``status='proposed'`` parameter-tuner

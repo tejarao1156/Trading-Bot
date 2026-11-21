@@ -735,18 +735,35 @@ class LongTermCandidateContext:
     this lot this cycle, or ``None`` when the book holds no long_term lot. A read-only
     comparison value."""
 
+    lots: tuple[LongTermCandidateContext, ...] = ()
+    """EVERY open long_term lot's own context this cycle (PAPER-5, 21 Nov 2026): this context's
+    entry side and exit fields, with each lot's exit inputs in place of the flat fields above. The
+    flat exit-side fields stay the last lot's (what a single-lot caller always read); the exit test
+    runs on each of these. Empty for a hand-built context (every older caller) and for a cycle that
+    holds no long_term lot: the exit test then runs on the flat fields, as it always did. Two lots
+    were open together on 5 of 15 entries on 19-20 Nov, and only the lot processed last was tested."""
+
 
 def _long_term_record_fire(conn: sqlite3.Connection, *, key: str, proposed_value: float,
                            cycle_at: dt.datetime, occ_symbol: str | None,
                            direction: str | None, entry_price: float | None, quantity: int,
                            status: str, resolution: str | None = None,
                            pnl_dollars: float | None = None,
-                           resolved_at: dt.datetime | None = None) -> None:
+                           resolved_at: dt.datetime | None = None,
+                           keep_another_lots_row: bool = False) -> None:
     """Idempotent write to ``strategy_parameter_candidate`` for ``long_term``. A resubmitted
     fire for the same ``(strategy, key, proposed_value, cycle_at)`` REPLACES the row, never
     piling up beside it. Separate from :func:`record_candidate_fire` above because an exit-side
     fire resolves IMMEDIATELY (status, resolution, pnl_dollars and resolved_at all set in the
-    same write) where that generic helper always writes ``status='open'``."""
+    same write) where that generic helper always writes ``status='open'``.
+
+    **``keep_another_lots_row`` (PAPER-5, 21 Nov 2026), set by the exit side.** The table's unique key
+    has no contract in it, so two lots that both fire on the same cycle, key and value land on one key:
+    the second would REPLACE the first lot's row, losing it (and the first lot, with no row left, would
+    fire again a cycle later). With the flag a row that belongs to a DIFFERENT contract is left alone:
+    the second lot's fire is not written this cycle, and because its own "already fired" check finds
+    no row it fires on the next cycle, on that cycle's inputs. Putting the contract into the unique
+    key is a schema change and not this group's."""
     if cycle_at.tzinfo is None:
         raise ValueError("_long_term_record_fire: cycle_at must be timezone-aware")
     cycle_at_iso = cycle_at.astimezone(dt.UTC).isoformat()
@@ -763,7 +780,9 @@ def _long_term_record_fire(conn: sqlite3.Connection, *, key: str, proposed_value
             "entry_price=excluded.entry_price, quantity=excluded.quantity, "
             "status=excluded.status, resolution=excluded.resolution, "
             "pnl_dollars=excluded.pnl_dollars, resolved_at=excluded.resolved_at, "
-            "recorded_at=excluded.recorded_at",
+            "recorded_at=excluded.recorded_at"
+            + (" WHERE strategy_parameter_candidate.occ_symbol IS excluded.occ_symbol"
+               if keep_another_lots_row else ""),
             (LONG_TERM, key, float(proposed_value), cycle_at_iso,
              market_date(cycle_at).isoformat(), occ_symbol, direction,
              entry_price, int(quantity), status, resolution, pnl_dollars, resolved_iso,
@@ -937,7 +956,7 @@ def _long_term_exit_candidate(conn: sqlite3.Connection, key: str, proposed_value
         conn, key=key, proposed_value=proposed_value, cycle_at=context.now,
         occ_symbol=context.occ_symbol, direction=None, entry_price=context.entry_price,
         quantity=quantity, status="resolved", resolution=resolution, pnl_dollars=pnl,
-        resolved_at=context.now)
+        resolved_at=context.now, keep_another_lots_row=True)
 
 
 def _long_term_candidate_handler(conn: sqlite3.Connection, config: dict, now: dt.datetime,
@@ -969,7 +988,15 @@ def _long_term_candidate_handler(conn: sqlite3.Connection, config: dict, now: dt
         if key in ENTRY_KEYS:
             _long_term_entry_candidate(conn, key, float(proposed_value), ctx)
         elif key in EXIT_KEYS:
-            _long_term_exit_candidate(conn, key, float(proposed_value), ctx)
+            # Each open lot on its own inputs (PAPER-5); its own try, so one lot's fault cannot
+            # skip another's test.
+            for lot_ctx in (getattr(ctx, "lots", ()) or (ctx,)):
+                try:
+                    _long_term_exit_candidate(conn, key, float(proposed_value), lot_ctx)
+                except Exception:
+                    log.exception("long_term exit candidate failed for key=%r lot=%r; no real "
+                                  "position or order is affected", key,
+                                  getattr(lot_ctx, "occ_symbol", None))
     except Exception:
         log.exception("long_term candidate handler failed for key=%r; no real position or "
                       "order is affected", key)

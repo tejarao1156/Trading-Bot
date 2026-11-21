@@ -1807,14 +1807,21 @@ class Engine:
     is appended on each cycle the book is short and drained on each read.
     """
 
-    _long_term_exit_snapshot: dict[str, object] | None = field(default=None, repr=False)
+    _long_term_exit_snapshots: dict[str, dict[str, object]] = field(
+        default_factory=dict, repr=False)
     """TRADE-LEARNING-LOOP Phase 4 wiring fix (9 Nov 2026): the real exit-side inputs
-    :meth:`_run_exits` already computed THIS cycle for the one ``long_term`` lot it
-    processed, if any -- ``occ_symbol``/``entry_price``/``quantity``/``mark``/``sellable``/
-    ``opened_at``/``expiry``/``printed_bid``/``quote_age_s``/``next_event_date``/
-    ``real_exit_reason`` -- re-established every cycle (reset to ``None`` at the top of
-    :meth:`_run_exits`, set only inside the ``is_long_term`` branch), never accumulated
-    across cycles.
+    :meth:`_run_exits` already computed THIS cycle for each ``long_term`` lot it
+    processed, keyed by contract (OCC symbol) -- ``occ_symbol``/``entry_price``/``quantity``/``mark``/
+    ``sellable``/``opened_at``/``expiry``/``printed_bid``/``quote_age_s``/``next_event_date``/
+    ``real_exit_reason`` -- re-established every cycle (reset to ``{}`` at the top of
+    :meth:`tick` and of :meth:`_run_exits`, filled only inside the ``is_long_term`` branch), never
+    accumulated across cycles.
+
+    **One entry per open lot (PAPER-5, 21 Nov 2026).** This was one dict that each lot overwrote,
+    under a comment that said at most one ``long_term`` lot is ever open. It is not true: 5 of the 15
+    entries on 19 and 20 Nov were bought with another lot open, so only the lot processed last was
+    ever offered to the candidate test. The singular reader :meth:`long_term_exit_snapshot` stays for
+    a caller that wants one lot.
 
     Before this existed, these were local variables inside :meth:`_run_exits`'s own
     per-position loop, read by nothing outside it: ``Application._run_parameter_candidates``
@@ -1822,7 +1829,7 @@ class Engine:
     parameter_candidates._long_term_candidate_handler``) real exit-side context, so that
     handler's exit-side test (``_long_term_exit_candidate``) was a documented no-op (see that
     module's own comment, "Wiring (not done by this build, stated plainly rather than
-    rushed)"). :meth:`long_term_exit_snapshot` is the one reader -- a plain accessor, read
+    rushed)". :meth:`long_term_exit_snapshots` is the reader -- a plain accessor, read
     once per cycle by ``Application._build_long_term_candidate_context``, never written to
     from outside this class. Read-only data about a decision ALREADY MADE this cycle; nothing
     here can change which contract is held or what price it sells at.
@@ -1836,7 +1843,7 @@ class Engine:
     :class:`tbot.risk.exits.GivebackReading`). Re-established every cycle (reset to ``None``
     at the top of :meth:`tick`, set only inside the ``is_long_term`` branch of
     :meth:`_run_exits`), never accumulated across cycles -- the identical pattern
-    :attr:`_long_term_exit_snapshot` already established.
+    :attr:`_long_term_exit_snapshots` already established.
 
     Before this existed, :meth:`_giveback_reading`'s own return value was computed (it has no
     strategy check; ``giveback_enabled`` is position-generic) and then discarded for a
@@ -1954,7 +1961,7 @@ class Engine:
         # candidate handler). Reset here, unconditionally, so "this cycle has no fresh
         # snapshot" is always the honest default; `_run_exits` resets it again at its own
         # top, which is harmless and keeps that function correct standing alone.
-        self._long_term_exit_snapshot = None
+        self._long_term_exit_snapshots = {}
         # LONG-TERM-GIVEBACK-SHADOW: the same reset, for the same reason -- a cycle where
         # `_run_exits` does not run (market closed) must not keep serving a stale reading.
         self._long_term_giveback_shadow = None
@@ -4062,19 +4069,28 @@ class Engine:
         (LONG-TERM-SAME-DAY). Never raises (``_rules_at`` logs and falls back)."""
         return (self._rules_at(now) or ExitRules()).close_before_end_min
 
-    def long_term_exit_snapshot(self) -> dict[str, object] | None:
-        """The real exit-side inputs :meth:`_run_exits` computed THIS cycle for the one
-        ``long_term`` lot it processed, or ``None`` when no ``long_term`` lot was processed
-        this cycle (the strategy off, nothing held, or ``_run_exits`` itself never ran --
-        see :attr:`_long_term_exit_snapshot`'s own docstring).
+    def long_term_exit_snapshots(self) -> dict[str, dict[str, object]]:
+        """The real exit-side inputs :meth:`_run_exits` computed THIS cycle for EVERY ``long_term``
+        lot it processed, by contract (PAPER-5, 21 Nov 2026); ``{}`` when no ``long_term`` lot was
+        processed this cycle (the strategy off, nothing held, or ``_run_exits`` itself never ran --
+        see :attr:`_long_term_exit_snapshots`'s own docstring).
 
-        The ONE public reader of :attr:`_long_term_exit_snapshot` (TRADE-LEARNING-LOOP Phase
-        4 wiring fix, 9 Nov 2026) -- a plain accessor, never a mutation. Called from
-        ``Application._build_long_term_candidate_context``, which hands the result to
-        ``tbot.learning.parameter_candidates``'s ``long_term`` candidate handler through
-        ``context["long_term_context"]``.
+        Copies: a plain accessor, never a mutation, so nothing that reads it can change what the
+        engine kept. Called from ``Application._build_long_term_candidate_context``, which hands one
+        context per lot to ``tbot.learning.parameter_candidates``'s ``long_term`` candidate handler.
         """
-        return self._long_term_exit_snapshot
+        return {occ: dict(snap) for occ, snap in self._long_term_exit_snapshots.items()}
+
+    def long_term_exit_snapshot(self) -> dict[str, object] | None:
+        """ONE lot's exit-side inputs: the ``long_term`` lot :meth:`_run_exits` processed LAST this
+        cycle, or ``None`` when it processed none. Every field is that lot's own. With several lots
+        open the others are not here -- that was the defect (PAPER-5); use
+        :meth:`long_term_exit_snapshots`. Kept for a caller that wants a single lot (TRADE-LEARNING-LOOP
+        Phase 4 wiring fix, 9 Nov 2026). A plain accessor, never a mutation.
+        """
+        if not self._long_term_exit_snapshots:
+            return None
+        return dict(next(reversed(self._long_term_exit_snapshots.values())))
 
     def long_term_giveback_shadow(self) -> dict[str, object] | None:
         """The real give-back reading (:class:`tbot.risk.exits.GivebackReading`, already
@@ -4643,7 +4659,7 @@ class Engine:
         # cycle left for the app to read back. The pass sells only requested (manual) lots, which
         # never reach the long_term branch that fills these.
         if not lane:
-            self._long_term_exit_snapshot = None
+            self._long_term_exit_snapshots = {}
             self._long_term_giveback_shadow = None
             self._long_term_trend_shadow = None
             # N16 (T0): a click that landed after the cycle's pre-tick pickup is sold by THIS exit
@@ -5084,13 +5100,13 @@ class Engine:
                         # TRADE-LEARNING-LOOP Phase 4 wiring fix (9 Nov 2026): the real
                         # exit-side inputs the decision above was just computed from, kept
                         # for `Application._build_long_term_candidate_context` to read back
-                        # this same cycle -- see `_long_term_exit_snapshot`'s own docstring.
-                        # At most one long_term lot is ever open at a time (R20/the capital
-                        # envelope); a second one in the same cycle would overwrite this,
-                        # which is the same "one row, the schema's own shape" limitation
-                        # `parameter_candidates._pick_strategy_space_flip` already states for
-                        # an analogous case.
-                        self._long_term_exit_snapshot = {
+                        # this same cycle -- see `_long_term_exit_snapshots`'s own docstring.
+                        # More than one long_term lot can be open at once (5 of 15 entries on
+                        # 19-20 Nov were bought with another lot open; R21 caps the open COST,
+                        # not the count), so one snapshot per lot, keyed by contract (PAPER-5,
+                        # 21 Nov 2026). The comment that stood here said at most one lot is ever
+                        # open and a second would overwrite the first, which is what happened.
+                        self._long_term_exit_snapshots[pos.occ_symbol] = {
                             "occ_symbol": pos.occ_symbol,
                             "entry_price": pos.avg_cost,
                             "quantity": pos.quantity,
