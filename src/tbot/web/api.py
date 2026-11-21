@@ -5853,7 +5853,11 @@ _SYNTHETIC_REFUSALS: dict[str, str] = {
     "LOSING_STREAK_HALT": "the losing-streak halt is standing, so nothing new is opened",
     "VENUE_FILL": "the venue reported a fill this process did not place",
     "VENUE_MISMATCH": "the book and the venue disagree about a position",
-    "EXIT_BLOCKED": "an exit or a standing sell could not be sent",
+    "EXIT_BLOCKED": ("an exit or a standing sell could not be sent, or a held lot had no fresh "
+                     "quote to sell on"),
+    # UIS-6 (20 Nov 2026): an entry order the venue finished with no fill. Written by
+    # `app._refusal_code` (hunk H1); the line sat under NO_CANDIDATE, "nothing worth buying".
+    "ENTRY_NOT_FILLED": "an entry order was sent and the venue filled nothing, so nothing was bought",
     "STALE_BOOK": "a position was held on an old option chain",
     "CALENDAR_STALE": ("the event calendar ran out of dates; it refused nothing, "
                        "but the list needs refreshing"),
