@@ -1139,6 +1139,14 @@ ROLLBACKS: dict[str, list[Revert]] = {
     "watcher_30b": [Revert(("b262858e",))],
     "bars": [Revert(("dc90db32", "929a1c94"), settle=("tests/test_bar_regular_session_follows_the_exchange_calendar.py",),
                     same_as=(("99493c58", "src/tbot/data/bars.py"),))],
+    "money": [Revert(("88222504",)), Revert(("4052e5da", "22aee480")),
+              Revert(("d960fc80", "befb56fd", "6b30b8e4")),
+              Revert(("dc90db32", "f372e92e", "523a6d9b", "c11be47c", "9e3d1815")),
+              Revert(("dc90db32", "f372e92e", "523a6d9b", "c11be47c", "9e3d1815", "da618d6a")),
+              Revert(("14990bf7", "b591423a", "ca71a3e2")),
+              Revert(("d960fc80", "4052e5da", "dc90db32", "f372e92e", "523a6d9b", "befb56fd", "14990bf7",
+                      "6b30b8e4", "b591423a", "ca71a3e2", "c11be47c", "22aee480", "9e3d1815", "da618d6a",
+                      "88222504", "929a1c94"))],
     "small": [Revert(("db886661",)), Revert(("370439f2",)), Revert(("280416c8",)), Revert(("d629ad93",)),
               Revert(("a6110cea",)), Revert(("6c08a1b4",)),
               Revert(("5de349d3", "4671a114", "5a51028a"))],
@@ -1149,6 +1157,9 @@ WRONG_ORDERS: tuple[Revert, ...] = (
     Revert(("ed98e5e5", "b9d3dd6e", "9393cd5f", "b4562e30", "47831d7f", "bebc357b")),   # mirror, oldest first
     Revert(("c5d398b8", "a2a2e5ba")),                                   # rank 7, oldest first
     Revert(("5a51028a",)),                                              # DATA-9 without its two later commits
+    Revert(("da618d6a",)),                                              # F-L1b alone (T2)
+    Revert(("b591423a",)),                                              # L-C6 alone, rule R sits on it (T2)
+    Revert(("f372e92e", "c11be47c", "9e3d1815")),                       # slice 2a, the first text (T2)
 )
 
 
@@ -1252,3 +1263,20 @@ def test_the_bar_rollback_line_hid_the_conflict_it_settles():
                   "found one equivalent mutant", "its note 4 says"):
         assert words in entry, words
     assert "revert `929a1c94` and `dc90db32`" not in entry
+
+
+def test_the_money_rollback_line_said_one_commit_per_item():
+    """T2: the first line said every item reverts alone, newest first, not tried. Four of six did not."""
+    entry = NIGHT["money"]
+    for words in ("The commits of this group are not independent: each sequence below was applied to a clean "
+                  "copy of the join head (the entry test does it again)",
+                  "Slice 2a reverts only as a run, newest first:",
+                  "F-L1b goes only with slice 2a:", "L-C6 `b591423a` conflicts alone",
+                  "(the first and the last cancel, so rule R stays out and only the L-C6 line goes)",
+                  "The whole group reverts clean, newest first, 16 commits:",
+                  "it does NOT remove the stale-request expiry of slice 2a",
+                  "R3, the single source of the take-profit value rests on value tests",
+                  "note 3, the RULES-2 file has no untagged BUY", "note 4, the weekend test named for the "
+                  "Eastern day cannot fail"):
+        assert words in entry, words
+    assert "(not tried in a scratch clone)" not in entry and "one commit per item, newest first" not in entry

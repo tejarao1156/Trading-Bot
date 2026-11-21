@@ -2458,9 +2458,12 @@ fails if a cited `src/` file is missing.
   on dollars and on entry orders. That `book_tier` is right for a tuned delta window (above). That 3.75% is
   the right spread line: it is the product of two dials. Not built from the same review, carried on: a
   closed `long_term` lot is still counted in `trades_today` (M3 b); a recovery of `applied` with the real
-  fill for a lost resolution; the lane thread. A test gap of the verifier (R2): no fixture pairs a quote with
-  no `fetched_at` and a non-zero book age, so two mutants of the RD20-4 age survive; the case is a Cboe,
-  Nasdaq or Yahoo quote, and `long_term` runs on the Webull chain. One test of `tests/test_the_breaker_survives_sleep_and_dns.py` (the default
+  fill for a lost resolution; the lane thread. Test gaps of the verifiers, none of which changes a decision: R2, no fixture pairs a quote with no
+  `fetched_at` and a non-zero book age, so two mutants of the RD20-4 age survive (the case is a Cboe, Nasdaq
+  or Yahoo quote, and `long_term` runs on the Webull chain); R3, the single source of the take-profit value
+  rests on value tests and not on structure, so a profile that goes back to its own copy of the clamp passes
+  (it gives the same numbers); note 3, the RULES-2 file has no untagged BUY (the existing view test holds it);
+  note 4, the weekend test named for the Eastern day cannot fail. One test of `tests/test_the_breaker_survives_sleep_and_dns.py` (the default
   breaker clock counts the time the machine slept) fails on this host at base and at this build alike (a
   5.5 s offset between two macOS clocks after a boot): it is the host, not the build.
 
@@ -2473,12 +2476,20 @@ fails if a cited `src/` file is missing.
   and returns before it reads them when `manual_close_enabled` is false. The seed has no profile check of
   its own. No order site was added to `engine.py` or `app.py`.
 
-  **Rollback.** No settings row, one commit per item, newest first (not tried in a scratch clone):
-  RULES-2 `88222504`; F-L1b `da618d6a`; slice 2a `f372e92e`, `c11be47c`, `9e3d1815`; RD20-4 `4052e5da`,
-  `22aee480`; L-C6 `b591423a`; L-C7 `d960fc80`, `befb56fd`, `6b30b8e4`. `manual_close_fast_lane` false
-  removes the lane and with it every bound but the carry's, which is inert without a pass. Slice 2b: built
-  `ca71a3e2`, reverted `14990bf7`, parked on the local branch `ll/p21-money-2b-parked`. **Deployment:**
-  restart the bot after the join; nothing to clear.
+  **Rollback.** No settings row. The commits of this group are not independent: each sequence below was
+  applied to a clean copy of the join head (the entry test does it again). Alone and clean: RULES-2
+  `88222504`; RD20-4 `4052e5da 22aee480`; L-C7 `d960fc80 befb56fd 6b30b8e4`. Slice 2a reverts only as a run,
+  newest first: `dc90db32 f372e92e 523a6d9b c11be47c 9e3d1815` (`dc90db32` is the RULES-8 weekend fix, so
+  this also takes it out; `523a6d9b` is a test commit that pins RULES-8, slice 2a and the lock). F-L1b goes
+  only with slice 2a: `dc90db32 f372e92e 523a6d9b c11be47c 9e3d1815 da618d6a`. L-C6 `b591423a` conflicts
+  alone; `14990bf7 b591423a ca71a3e2` is clean (the first and the last cancel, so rule R stays out and only
+  the L-C6 line goes). The whole group reverts clean, newest first, 16 commits: `d960fc80 4052e5da dc90db32
+  f372e92e 523a6d9b befb56fd 14990bf7 6b30b8e4 b591423a ca71a3e2 c11be47c 22aee480 9e3d1815 da618d6a
+  88222504 929a1c94`. `manual_close_fast_lane` false removes the lane and with it every bound but the
+  carry's, which is inert without a pass; it does NOT remove the stale-request expiry of slice 2a, which runs
+  inside every pickup while `manual_close_enabled` is true. Slice 2b: built `ca71a3e2`, reverted `14990bf7`,
+  parked on the local branch `ll/p21-money-2b-parked`. **Deployment:** restart the bot after the join;
+  nothing to clear.
 
   Files: `src/tbot/app.py`, `src/tbot/engine.py`, `src/tbot/storage/manual_close.py`,
   `src/tbot/ops/manual_close.py`, `src/tbot/risk/cost_gate.py`, `src/tbot/risk/long_term_take_profit.py`,
