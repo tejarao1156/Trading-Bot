@@ -169,3 +169,71 @@ def test_the_new_switch_descriptions_were_not_simple_technical_english():
         for sentence in re.split(r"(?<=\.)\s+(?=[A-Z])", text.strip()):
             limit = 20 if sentence.startswith("To ") else 25
             assert len(sentence.split()) <= limit, (name, len(sentence.split()), sentence)
+
+
+# ------------------------------------------------------------------ UI-N12 + F-UI2
+def _shadow_rows():
+    def row(signal, label, age_s, n=5):
+        return {"signal": signal, "label": label, "n": n, "effective_n": 3, "sessions": 2,
+                "verdict": "insufficient", "independent_wins": None, "interval": None, "unknown": 0,
+                "excluded_degraded": 0, "undated": 0, "last_graded_at": "2026-11-20T10:00:00-05:00",
+                "last_graded_age_s": age_s}
+    return [row("strategy_space", "strategy_space", 1388224.9, 7),
+            row("mean_reversion", "Pull-back (RSI)", 5462259.2),
+            row("macd_rsi", "macd_rsi", 12487.3, 3)]
+
+
+def test_a_removed_strategy_was_still_listed_in_top_picks(tmp_path):
+    """"Top picks, graded" listed every signal ever graded: strategy_space (removed 12 Nov 2026) and
+    the Pull-back signal (last graded 63 days ago) beside the live picks, all drawn alike."""
+    rows = _shadow_rows()
+    for r in rows:      # the API marks a removed strategy; the page reads the mark
+        r["removed"] = "removed 12 Nov 2026" if r["signal"] == "strategy_space" else None
+    served = {"available": True, "hold_hours": 1.0, "floor": 30, "by_signal": rows,
+              "provenance": "modelled", "definition": "d"}
+    out = run_page(f"""
+renderShadow({js(served)});
+__out=__els['shadow'].innerHTML;
+""", tmp_path=tmp_path)
+    assert "removed 12 Nov 2026" in out, "a removed strategy was drawn like a live pick"
+    assert "no new grade for 63 days" in out, "a signal with no grade for two months looked live"
+    live = out.index("macd_rsi")
+    assert live < out.index("Pull-back (RSI)") < out.index("strategy_space"), \
+        "live picks do not come first"
+    live_row = out[out.rindex("<tr", 0, live):out.index("</tr>", live)]
+    assert "removed" not in live_row and "no new grade" not in live_row
+
+
+def test_the_api_marked_no_signal_as_removed():
+    """The mark the page reads is served by the API, from one named table of removed strategies."""
+    from tbot.web import api as api_mod
+
+    assert api_mod._REMOVED_SIGNALS.get("strategy_space") == "removed 12 Nov 2026"
+
+
+def test_two_old_strategy_space_rows_were_listed_as_proposals(tmp_path):
+    """/api/parameter_proposals served every stored row, including two for strategy_space, a
+    strategy removed on 12 Nov. The rows are not deleted (the table is the record); they are not
+    listed as proposals, and the count of what was left out is served and drawn."""
+    from tbot.storage.db import connect, migrate
+
+    conn = connect(tmp_path / "ledger.sqlite3")
+    migrate(conn)
+    now = dt.datetime(2026, 11, 20, 12, 0, tzinfo=dt.UTC).isoformat()
+    for strategy, key in (("long_term", "long_term_stop_fraction"),
+                          ("strategy_space", "strategy_space_bound_z"),
+                          ("strategy_space", "strategy_space_min_trades")):
+        conn.execute(
+            "INSERT INTO strategy_parameter_proposal (strategy, key, current_value, proposed_value,"
+            " measured_target, independent_n, status, reason, proposed_at, recorded_at, source)"
+            " VALUES (?, ?, 0.2, 0.25, 0.25, 22, 'proposed', '', ?, ?, 'test')",
+            (strategy, key, now, now))
+    conn.commit()
+    client = TestClient(create_app(DashboardState(config={}, conn=conn)))
+    body = client.get("/api/parameter_proposals").json()
+    assert body["available"] is True, body
+    assert {p["strategy"] for p in body["proposals"]} == {"long_term"}
+    assert body["hidden_removed"] == {"strategy_space": 2}
+    drawn = run_page(f"__out=parameterProposalsHtml({js(body)});", tmp_path=tmp_path)
+    assert "strategy_space" in drawn and "2" in drawn and "not listed" in drawn
+    assert "long_term/long_term_stop_fraction" in drawn

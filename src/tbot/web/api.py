@@ -6007,6 +6007,11 @@ def _orphan_orders(orphans: list[dict], today: dt.date) -> list[dict[str, Any]]:
 
 # ---- signals: what each signal read, and when ----
 
+# Signals whose strategy no longer exists, with the words the page draws beside them (UI-N12, 20 Nov
+# 2026). "Top picks, graded" lists every signal ever graded, and `strategy_space` (removed on 12 Nov
+# 2026) was drawn like a live pick. Its rows are history and stay in the ledger.
+_REMOVED_SIGNALS: dict[str, str] = {"strategy_space": "removed 12 Nov 2026"}
+
 _SIGNAL_LABELS: dict[str, str] = {
     "conviction": "News strength",
     "momentum": "Momentum",
@@ -6833,6 +6838,7 @@ def _shadow_payload(state: DashboardState, view: CycleView,
         last = r.resolved_to
         return {
             "signal": r.signal, "label": _signal_label(r.signal),
+            "removed": _REMOVED_SIGNALS.get(r.signal),
             "n": r.n, "effective_n": r.effective_n, "sessions": r.sessions,
             "verdict": "measured" if enough else "insufficient",
             # Below the floor no win/loss split exists on the wire at all, so
@@ -11371,7 +11377,15 @@ def create_app(state: DashboardState) -> FastAPI:
 
             def read(ro) -> dict[str, Any]:
                 proposals = []
+                # UI-N12 / F-UI2 (20 Nov 2026): a row of a strategy that no longer exists
+                # (`strategy_space`, removed 12 Nov) is not listed as a proposal. The row is NOT
+                # deleted: the table is the record. The count of what was left out is served, so the
+                # page can say it.
+                hidden_removed: dict[str, int] = {}
                 for r in proposal_rows(ro):
+                    if r["strategy"] not in STRATEGY_TAGS:
+                        hidden_removed[r["strategy"]] = hidden_removed.get(r["strategy"], 0) + 1
+                        continue
                     row = dict(r)
                     row["history"] = [dict(h) for h in
                                       proposal_history_for(ro, r["strategy"], r["key"])]
@@ -11382,7 +11396,8 @@ def create_app(state: DashboardState) -> FastAPI:
                     demotions[strategy] = {"verdict": verdict.value,
                                            "reasons": list(reasons),
                                            "independent_n": n}
-                return {"proposals": proposals, "demotions": demotions}
+                return {"proposals": proposals, "demotions": demotions,
+                        "hidden_removed": hidden_removed}
 
             ok, result = _ro_read(state, read)
             if not ok:

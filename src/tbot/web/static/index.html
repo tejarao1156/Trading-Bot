@@ -4386,6 +4386,7 @@ function renderPositions(pos, acct, mk, fr, st){
 // the hold. A COUNTERFACTUAL on modelled prices, never an outcome; below the
 // thirty non-overlapping holds the floor names, the server serves no win/loss
 // split at all, so nothing here can be a finding the sample does not support.
+const TOP_PICKS_QUIET_DAYS=7;
 function renderShadow(d){
   const tb=$("shadow"); if(!tb) return;
   const plural=(k,one,many)=>`${k} ${k===1?one:(many||one+"s")}`;
@@ -4414,7 +4415,14 @@ function renderShadow(d){
   const floor=Number(d.floor)||30;
   const sig=Array.isArray(d.by_signal)?d.by_signal:[];
   const cyc=pageCycleS>0?pageCycleS:60;
-  tb.innerHTML = sig.length ? sig.map(r=>{
+  // UI-N12 (20 Nov 2026): the table lists every signal ever graded. A signal of a REMOVED strategy
+  // (`removed`, served) and one with no new grade for a week or more (a quiet signal, not
+  // necessarily a fault) are marked and drawn after the live picks, never alike.
+  const quietDays=r=>r.last_graded_age_s!=null&&r.last_graded_age_s>TOP_PICKS_QUIET_DAYS*86400
+    ?Math.floor(r.last_graded_age_s/86400):null;
+  const rank=r=>r.removed?2:quietDays(r)!=null?1:0;
+  const sigSorted=sig.map((r,i)=>[r,i]).sort((a,b)=>rank(a[0])-rank(b[0])||a[1]-b[1]).map(x=>x[0]);
+  tb.innerHTML = sig.length ? sigSorted.map(r=>{
     const enough = r.verdict!=="insufficient" && r.independent_wins!=null && r.interval;
     const result = enough
       ? `would have made money in ${r.independent_wins} of ${r.effective_n} non-overlapping `
@@ -4423,7 +4431,9 @@ function renderShadow(d){
       : "not enough yet";
     const aside=[r.excluded_degraded>0?`${r.excluded_degraded} in outages`:"",
                  r.undated>0?`${r.undated} undated`:""].filter(Boolean).join(" · ");
-    return `<tr><td>${esc(r.label||r.signal)}</td><td>${r.n}</td>`
+    const mark=r.removed?` <span class="muted" style="font-size:9.5px">(${esc(r.removed)}, history)</span>`
+      :quietDays(r)!=null?` <span class="muted" style="font-size:9.5px;color:var(--warn)">(no new grade for ${quietDays(r)} days)</span>`:"";
+    return `<tr${rank(r)?' class="muted"':""}><td>${esc(r.label||r.signal)}${mark}</td><td>${r.n}</td>`
       +`<td>${r.effective_n} of ${floor}</td><td>${r.sessions}</td>`
       +`<td style="text-align:left;font-size:10.5px">${esc(result)}</td>`
       +`<td class="muted">${r.unknown}</td><td class="muted">${esc(aside||"—")}</td>`
@@ -5524,8 +5534,14 @@ function parameterProposalsHtml(d){
           +`${p.independent_n} independent trade(s))`
         :`insufficient -- ${esc(p.reason||"")}`)+`</div>`).join("")
     :'<span class="muted">no proposals yet -- the scheduled proposer is not wired in yet</span>';
+  // F-UI2 (20 Nov 2026): rows of a removed strategy are not listed (the API serves their count).
+  const hidden=d.hidden_removed&&typeof d.hidden_removed==="object"?Object.entries(d.hidden_removed):[];
+  const hiddenNote=hidden.length
+    ?`<div class="muted" style="font-size:10px;margin-top:4px">${hidden.reduce((a,[,c])=>a+(Number(c)||0),0)} old row(s) of `
+      +`removed strategies are not listed (kept in the ledger): `
+      +hidden.map(([name,c])=>`${esc(name)} ${Number(c)||0}`).join(", ")+`.</div>`:"";
   return `<div><b>Demotion verdicts, live</b>${demoRows?`<div style="margin-top:4px">${demoRows}</div>`:""}</div>`
-    +`<div style="margin-top:8px"><b>Parameter proposals</b><div style="margin-top:4px">${propRows}</div></div>`;
+    +`<div style="margin-top:8px"><b>Parameter proposals</b><div style="margin-top:4px">${propRows}</div>${hiddenNote}</div>`;
 }
 // Shadow auto-promotion audit trail (SHADOW-AUTO-PROMOTE, 9 Nov 2026): read straight from
 // /api/shadow_auto_promotions, nothing computed here. Empty is the correct, honest state
