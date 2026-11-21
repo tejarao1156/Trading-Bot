@@ -1,44 +1,46 @@
 diff --git a/src/tbot/web/api.py b/src/tbot/web/api.py
-index f37370f..4544c93 100644
+index f37370f..e60e9cf 100644
 --- a/src/tbot/web/api.py
 +++ b/src/tbot/web/api.py
-@@ -99,6 +99,7 @@ from tbot.ops.health import SourceRegistry
- from tbot.paper_trading.compute.long_term import (
-     profile_from_config as long_term_profile_from_config,
+@@ -101,7 +101,12 @@ from tbot.paper_trading.compute.long_term import (
  )
-+from tbot.paper_trading.risk.long_term_exits import EDGE_TOLERANCE
  from tbot.risk.cost_gate import cost_gate
  from tbot.risk.drawdown import CLEAR_COMMAND, float_state
- from tbot.risk.exits import ExitRules, quick_profit_target, trading_hours_between
-@@ -668,7 +669,8 @@ class CycleView:
-         }
+-from tbot.risk.exits import ExitRules, quick_profit_target, trading_hours_between
++from tbot.risk.exits import (
++    EDGE_TOLERANCE,
++    ExitRules,
++    quick_profit_target,
++    trading_hours_between,
++)
+ from tbot.risk.losing_streak import (
+     CLEAR_COMMAND as STREAK_CLEAR_COMMAND,
+ )
+@@ -678,10 +683,13 @@ def _trigger_cent(entry: float, fraction: float, *, up: bool) -> float | None:
+     that failure moved onto the screen -- the operator watches the mark reach
+     the printed number and waits for an exit that cannot come.
  
+-    It is not hypothetical at the cent, and it is not hypothetical at the float
+-    either. ``should_exit`` compares ``(mark - entry) / entry >= fraction``, so
+-    on the real 2026-09-10 entry of $2.52 a mark of exactly $3.78 gives
+-    0.4999999999999999 and holds; $3.79 fires. On an entry of $1.11 the exact
++    It is not hypothetical at the cent, and it was not hypothetical at the float
++    either. ``should_exit`` compared ``(mark - entry) / entry >= fraction``, so
++    on the real 2026-09-10 entry of $2.52 a mark of exactly $3.78 gave
++    0.4999999999999999 and held; $3.79 fired. Since 21 Nov 2026 the engine
++    compares to within ``EDGE_TOLERANCE`` (the shared ladder, and
++    ``long_term_exits.decide`` with the same number), so $3.78 fires, and this
++    function steps with the same margin. On an entry of $1.11 the exact
+     target is $1.6650 and the nearest cent, $1.66, is 0.45 of a cent below the
+     trigger.
  
--def _trigger_cent(entry: float, fraction: float, *, up: bool) -> float | None:
-+def _trigger_cent(entry: float, fraction: float, *, up: bool,
-+                  tolerance: float = 0.0) -> float | None:
-     """The first whole cent at which the exit rule actually fires.
- 
-     Rounded in the direction that fires, never to the nearest tick, and for the
-@@ -701,7 +703,7 @@ def _trigger_cent(entry: float, fraction: float, *, up: bool) -> float | None:
+@@ -701,7 +709,8 @@ def _trigger_cent(entry: float, fraction: float, *, up: bool) -> float | None:
      for _ in range(3):
          price = cents / 100.0
          change = (price - entry) / entry
 -        if (change >= fraction) if up else (change <= -fraction):
-+        if (change >= fraction - tolerance) if up else (change <= -fraction + tolerance):
++        if ((change >= fraction - EDGE_TOLERANCE) if up
++                else (change <= -fraction + EDGE_TOLERANCE)):
              return price
          cents += 1 if up else -1
      return price
-@@ -10918,8 +10920,10 @@ def create_app(state: DashboardState) -> FastAPI:
-             same_day_only = None
-             if long_term_side is not None:
-                 prof = long_term_profile_from_config(state.config)
--                target_price = _trigger_cent(entry, prof.take_profit_fraction, up=True)
--                stop_price = _trigger_cent(entry, prof.stop_fraction, up=False)
-+                target_price = _trigger_cent(entry, prof.take_profit_fraction, up=True,
-+                                             tolerance=EDGE_TOLERANCE)
-+                stop_price = _trigger_cent(entry, prof.stop_fraction, up=False,
-+                                           tolerance=EDGE_TOLERANCE)
-                 target_gain = ((target_price - entry) * 100.0 * size
-                                if target_price is not None else None)
-                 progress = None

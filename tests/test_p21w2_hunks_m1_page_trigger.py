@@ -7,19 +7,23 @@ $8.00 it showed a target of $9.21 and a stop of $6.39 while the code now sells a
 a displayed trigger one cent past the point where the exit fires, which is the mistake
 ``_trigger_cent``'s own docstring says it exists to prevent.
 
-The hunk (``src/tbot/web/api.py``):
+The hunk (``src/tbot/web/api.py``), three lines of code and one docstring paragraph:
 
-1. ``_trigger_cent(entry, fraction, *, up, tolerance=0.0)``; its stepping test becomes
-   ``(change >= fraction - tolerance) if up else (change <= -fraction + tolerance)``.
-2. The ``long_term_side`` branch passes the module's own margin:
-   ``_trigger_cent(entry, prof.take_profit_fraction, up=True, tolerance=EDGE_TOLERANCE)`` and the
-   same for the stop (``from tbot.paper_trading.risk.long_term_exits import EDGE_TOLERANCE``).
-   The shared-ladder callers keep ``tolerance=0.0``: ``should_exit`` was not changed.
+1. ``from tbot.risk.exits import EDGE_TOLERANCE, ExitRules, ...`` (the module already imports from
+   there).
+2. ``_trigger_cent``'s stepping test becomes
+   ``(change >= fraction - EDGE_TOLERANCE) if up else (change <= -fraction + EDGE_TOLERANCE)``, for
+   EVERY caller: the shared ladder (LADDER-EDGE, ``tbot.risk.exits.EDGE_TOLERANCE``) and the
+   ``long_term`` branch (``long_term_exits.EDGE_TOLERANCE``, the same number, pinned equal by
+   ``tests/test_a_mark_at_exactly_the_ladder_target_missed_the_target.py``).
+3. The docstring paragraph that said ``should_exit`` holds at $3.78 is updated.
+
+The same hunk makes ``tests/test_dashboard_truth.py`` (edited in the LADDER-EDGE commit: its two tests
+pinned the old miss, 2.52 -> 3.78 holds and the page shows 3.79) green again. Until it is applied those
+two tests and 2 of the 6 cases below are RED.
 
 The patch file is ``hunks/H-M1-page-trigger.patch`` (checked with ``git apply --check`` on the
-group's head; with it applied, this file, ``tests/test_positions_panel_long_term_lot.py`` and
-``tests/test_dashboard_truth.py`` pass: 40 tests in a scratch copy). The oracle is ``decide``
-itself, never a typed number.
+group's head). The oracle is ``decide`` itself, never a typed number.
 """
 import datetime as dt
 
