@@ -530,7 +530,7 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: Mapping[str, Any], *, no
             return None
         data_dir = config.get("data_dir") or str(Path.home() / ".trading-bot")
         state = _read_state(data_dir)
-        done = state["last_run_date"]
+        done = last_run_date(data_dir)
         pending = _closed_sessions(done, now)
         if not pending:
             return None
