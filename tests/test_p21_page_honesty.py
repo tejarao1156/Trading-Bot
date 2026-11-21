@@ -342,38 +342,38 @@ __out=__els["positions"].innerHTML;
 
 
 # ------------------------------------------------------------------ UIS-5
-BLOCKED_DETAIL = ("same-day sale due (inside the last 20 minutes before the close), no fresh "
-                  "printed bid to sell against this cycle; held, and asked again every cycle")
-HELD_READ_DETAIL = ("HELD READ: TSLA261218P00300000 has no fresh chain quote and the in-cycle "
-                    "read gave nothing to sell on (api.webull.com: breaker open)")
+# The lot's words come from the code that writes them (tests/p21_exit_texts.py), not from typed strings.
+def _row_words(html: str) -> list[str]:
+    return re.findall(r'<tr class="bs-HELD"><td colspan="9"[^>]*>.*?</td></tr>', html, re.S)
 
 
 def test_a_lot_with_no_fresh_bid_showed_no_words_on_its_row(tmp_path):
     """The engine's own words for a lot that cannot be sold (`exit_detail`) were drawn only as a
     hover title on the hours number: nothing on the row, nothing in the alert strip, and a phone
     has no hover. 18 session cycles on 20 Nov had a lot held with no way to sell it."""
-    blocked = _draw_positions(tmp_path, [_held_row(exit_reason="hold", exit_detail=BLOCKED_DETAIL)])
-    visible = blocked.replace('title="' + BLOCKED_DETAIL + '"', "")
-    assert "no fresh printed bid" in visible, "the blocked lot's words are not on its row"
-    held_read = _draw_positions(tmp_path, [_held_row(exit_reason="hold", exit_detail=HELD_READ_DETAIL)])
-    assert "nothing to sell on" in held_read.replace('title="' + HELD_READ_DETAIL + '"', "")
-    ordinary = _draw_positions(tmp_path, [_held_row(
-        exit_reason="hold",
-        exit_detail="fresh printed bid $5.10 is +2.0% of the $5.00 paid; inside the target/stop band")])
-    assert "inside the target/stop band" not in ordinary.replace(
-        'title="fresh printed bid $5.10 is +2.0% of the $5.00 paid; inside the target/stop band"', ""), \
+    from tests.p21_exit_texts import blocked_openings, healthy_hold, target_detail
+
+    for which, own in blocked_openings().items():
+        words = _row_words(_draw_positions(tmp_path, [_held_row(exit_reason="hold", exit_detail=own)]))
+        assert len(words) == 1 and "no fresh printed bid" in words[0], (which, words)
+    ordinary = healthy_hold()
+    assert not _row_words(_draw_positions(tmp_path, [_held_row(exit_reason="hold", exit_detail=ordinary)])), \
         "an ordinary hold drew a warning line"
-    sold = _draw_positions(tmp_path, [_held_row(exit_reason="target", exit_detail="bid at the target")])
-    assert "bid at the target" in sold.replace('title="bid at the target"', ""), \
+    sold = target_detail()
+    words = _row_words(_draw_positions(tmp_path, [_held_row(exit_reason="target", exit_detail=sold)]))
+    assert len(words) == 1 and "target" in words[0].lower(), \
         "a lot whose exit has fired was not said to be selling"
 
 
 def test_a_lot_that_cannot_be_sold_raised_nothing_in_the_alert_strip(tmp_path):
+    from tests.p21_exit_texts import blocked_openings, healthy_hold
+
+    blocked = blocked_openings()["same-day sale"]
     out = _run(tmp_path, f"""
 const base={{st:{{market_open:true, run_state:"live", live:true}}, dd:{{available:true}},
             wb:{{halted:false}}, mk:{{available:true}}}};
-const blocked=[{js(_held_row(exit_reason="hold", exit_detail=BLOCKED_DETAIL))}];
-const ok=[{js(_held_row(exit_reason="hold", exit_detail="fresh printed bid $5.10 inside the target/stop band"))}];
+const blocked=[{js(_held_row(exit_reason="hold", exit_detail=blocked))}];
+const ok=[{js(_held_row(exit_reason="hold", exit_detail=healthy_hold()))}];
 const heads=(pos,st)=>globalAlerts({{...base, st:{{...base.st, ...st}}, pos}}).map(a=>({{head:a.head, text:a.text||""}}));
 __out={{blocked: heads(blocked,{{}}), ok: heads(ok,{{}}), closed: heads(blocked,{{market_open:false}}),
        nopos: heads(null,{{}})}};

@@ -4255,16 +4255,33 @@ function renderPotential(d, posOk){
   $("potlegend").innerHTML=buyLegend({
     threshold:d.threshold, dry_run:d.dry_run, may_open:d.may_open}, false);
 }
-// UIS-5 (20 Nov 2026): the engine's own words for a lot that is held and cannot be sold -- "same-day
-// sale due, no fresh printed bid", "EXIT NOT SENT", "EXIT NOT FILLING", "HELD READ: ... nothing to
-// sell on" -- are served as `exit_detail` (and `exit_reason`). They were drawn only as a hover title
-// on the hours number, so on 20 Nov a lot that could not be sold sat 18 session minutes with
-// nothing on its row and nothing in the strip, and a phone has no hover.
-const EXIT_BLOCKED_RE=/no fresh|NOT SENT|NOT FILLING|HELD READ|nothing to sell on|VENUE MISMATCH|BOOK SHORT/i;
+// UIS-5 (20 Nov 2026), fixed after review (21 Nov 2026, P1): the words of a held lot that cannot be sold. They
+// were drawn only as a hover title on the hours number, so on 20 Nov a lot that could not be sold sat 18
+// session minutes with nothing on its row and nothing in the strip, and a phone has no hover.
+//
+// `exit_detail` is the lot's OWN decision text, then " | " and what the engine appends: " | priced off webull
+// held read 7s measured" when the in-cycle held read WORKED (engine.py), and the give-back note (" | giveback:
+// waiting for a fresh printed bid (no fresh printed bid this cycle)"). The first version tested the whole
+// string, case-insensitively, for "no fresh" and "held read", so a healthy lot got "A HELD LOT CANNOT BE SOLD
+// NOW". Only the text BEFORE the first " | " is judged, and only against the openings
+// `long_term_exits.decide` really writes for a lot it holds for want of a fresh printed bid (tests/
+// test_p21_fix_round.py reads them off the producing code and fails when a fifth one appears).
+// `EXIT NOT SENT`, `EXIT NOT FILLING` and `HELD READ:` are cycle findings, not `exit_detail`: not matched here.
+const EXIT_BLOCKED_OPENINGS=[
+  /^no fresh printed bid to sell against this cycle/,
+  /^same-day sale due \(.*\), no fresh printed bid/,
+  /^event flatten due \(.*\) but no fresh printed bid/,
+  /^max-hold reached \(.*\) but no fresh printed bid/];
+function exitOwnText(p){
+  const d=p&&typeof p.exit_detail==="string"?p.exit_detail:"";
+  const i=d.indexOf(" | ");
+  return i<0?d:d.slice(0,i);
+}
 function exitBlocked(p){
   if(!p) return false;
-  return (typeof p.exit_detail==="string"&&EXIT_BLOCKED_RE.test(p.exit_detail))
-    ||p.exit_reason==="VENUE MISMATCH"||p.exit_reason==="BOOK SHORT";
+  if(p.exit_reason==="VENUE MISMATCH"||p.exit_reason==="BOOK SHORT") return true;
+  const own=exitOwnText(p);
+  return EXIT_BLOCKED_OPENINGS.some(re=>re.test(own));
 }
 // The sentence for a lot's row. A reason other than "hold" is a rung that has fired (a sale is in
 // flight), so it is drawn too. An ordinary hold is not: its words stay in the hover.
@@ -4279,7 +4296,9 @@ function exitWords(p){
   const reason=p.exit_reason, detail=typeof p.exit_detail==="string"?p.exit_detail:"";
   if(!exitBlocked(p)&&(reason==null||reason==="hold")) return "";
   const head=reason==null||reason==="hold"?"":exitReasonLabel(reason)+": ";
-  const text=detail?(detail.length>220?detail.slice(0,220)+"…":detail):"no detail was recorded";
+  // A blocked lot says its own words only; a rung that has fired says the whole text.
+  const said=exitBlocked(p)&&reason==="hold"?exitOwnText(p):detail;
+  const text=said?(said.length>220?said.slice(0,220)+"…":said):"no detail was recorded";
   return head+text;
 }
 // The left column of the pair: what is held, and the exit that fires. It says
