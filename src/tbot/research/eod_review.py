@@ -2328,6 +2328,9 @@ class DayReview:
     notes: Sequence[str]
     what_if_silence: Sequence[str] = ()
     """Lines on the drive's what-if recorder: fires, rows and cycles with a fire and no row (S-C2)."""
+    desk_also: Sequence[str] = ()
+    """The signal desk's what-if attempts that lost their row to another row, from the attribution side table
+    (F-19a). Attribution only."""
     mirror: Sequence[str] = ()
     """The Postgres mirror's failure windows of the day, from the bot's log (RD20-5)."""
     postmortem: Sequence[str] = ()
@@ -2520,6 +2523,52 @@ def what_if_silence_lines(funnels: Mapping[str, Funnel], streams: Sequence[Strea
     return out
 
 
+def load_desk_also(conn: sqlite3.Connection, day: dt.date) -> list[tuple[str, str | None]]:
+    """``(desk signal, signal of the row that holds the contract)`` of every desk what-if attempt of the Eastern ``day``
+    that lost its row to another row (F-19a). The holder is ``None`` when it was not recorded. Raises
+    ``sqlite3.Error`` when the table cannot be read: the caller says "could not be read", never an empty day."""
+    return [(str(row["signal"]), None if row["held_by_signal"] is None else str(row["held_by_signal"]))
+            for row in conn.execute(
+                "SELECT signal, held_by_signal FROM shadow_prediction_also WHERE market_date = ? "
+                "ORDER BY cycle_at, occ_symbol, signal", (day.isoformat(),))]
+
+
+def _holder_family(holder: str | None) -> str:
+    """Which family of row held the contract: the opening drive's (its own rows and every counterfactual named for it),
+    another desk what-if, or another strategy's row. ``None`` is not recorded, never guessed."""
+    from tbot.storage.shadow import DESK_BELOW_BAR_SIGNALS
+
+    if holder is None:
+        return "holder not recorded"
+    if holder in DESK_BELOW_BAR_SIGNALS:
+        return "another desk row"
+    if holder.startswith("opening_drive"):
+        return "also on a drive row"
+    return "another strategy's row"
+
+
+def desk_also_lines(also: Sequence[tuple[str, str | None]] | None, *, rows_written: int) -> list[str]:
+    """The signal desk's displaced what-if attempts (F-19a, 21 Nov 2026): the desk writes after the drive and a contract
+    holds one row a cycle, so 37% of its attempts lost the row to a drive row. The line says how many, to whom, and for
+    which desk signal. **Attribution only:** the displaced view is never a second graded row (it would count one trade
+    twice), the key is not widened, and nothing here is a count of trades. ``None`` says the table could not be read."""
+    head = "**signal_desk what-if attempts that lost their row to another row**"
+    if also is None:
+        return [f"{head}: the attribution table could not be read, so no figure is shown."]
+    if not also:
+        return [f"{head}: none recorded for this day ({rows_written} what-if rows written); a build before F-19a "
+                "records none, so this is not a measured zero for such a day."]
+    families = Counter(_holder_family(holder) for _, holder in also)
+    order = ("also on a drive row", "another desk row", "another strategy's row", "holder not recorded")
+    split = ", ".join(f"{name}: {families[name]}" for name in order if families.get(name))
+    by_signal = ", ".join(f"{k} {n}" for k, n in sorted(Counter(signal for signal, _ in also).items(),
+                                                        key=lambda kv: (-kv[1], kv[0])))
+    return [f"{head} (attribution only, from `shadow_prediction_also`; never a second graded row and not a count of "
+            f"trades): {len(also)} attempts, {rows_written} rows written. {split}.",
+            f"  - By desk signal: {by_signal}. The displaced view points at the same contract, entry quote and exit "
+            "time as the row that holds it, so the desk's per-signal record is understated in size, not biased in sign."]
+
+
 def _clock(value: object) -> str:
     """``HH:MM`` ET of an ISO stamp from the Trades view; any other text is shown as it came."""
     if isinstance(value, str):
@@ -2700,6 +2749,7 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
     entry_orders = _read(failed, "order_events", lambda: load_entry_orders(conn, day), None)
     move_features = _read(failed, "shadow_decision_features", lambda: load_move_features(conn), None)
     fill_spreads = _read(failed, "fill", lambda: load_fill_spreads(conn, day), None)
+    desk_also = _read(failed, "shadow_prediction_also", lambda: load_desk_also(conn, day), None)
     bars = bar_set.bars if bar_set else ()
     legs = hindsight_legs(bars) if bars else []
     triggers = causal_triggers(bars) if bars else []
@@ -2739,6 +2789,8 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
         samples=samples, settings_note=settings_note, trades_by_kind=trades_by_kind,
         bar_source=bar_set.source if bar_set else None, notes=lines,
         what_if_silence=what_if_silence_lines(funnels, streams, log_facts), mirror=mirror_lines(log_facts),
+        desk_also=desk_also_lines(desk_also, rows_written=sum(
+            s.rows for s in streams if s.strategy == "signal_desk" and s.kind == "what_if")),
         postmortem=postmortem_gap_lines(paper, unreadable="trade_postmortem" in failed),
         excursions=excursion_lines(conn, day, round_trips, settings),
         cancels=cancel_lines(entry_orders),
@@ -2940,6 +2992,10 @@ def render_markdown(review: DayReview) -> str:
     for line in review.what_if_silence:
         w(line)
     if review.what_if_silence:
+        w("")
+    for line in review.desk_also:
+        w(line)
+    if review.desk_also:
         w("")
     anyr, sole = review.market_wide
     w("Risk-rule rows with no strategy recorded (the `rejection` table has no strategy column): "

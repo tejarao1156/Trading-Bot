@@ -504,6 +504,10 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
                 if claimed:
                     _release_arm_slot(conn, market_date=market_date, signal=signal,
                                       right=right)
+                if signal in DESK_BELOW_BAR_SIGNALS:
+                    _record_displaced_desk_view(
+                        conn, cycle_at=cycle_at, occ_symbol=occ_symbol, signal=str(signal),
+                        market_date=market_date, confidence=confidence, table=table, now=now)
                 return False
             if context is not None:
                 _write_context(conn, cycle_at=cycle_at, occ_symbol=occ_symbol,
@@ -531,6 +535,33 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
             except sqlite3.Error:
                 pass
         return False
+
+
+def _record_displaced_desk_view(conn: sqlite3.Connection, *, cycle_at: dt.datetime, occ_symbol: str,
+                                signal: str, market_date: dt.date, confidence: float | None,
+                                table: str, now: str) -> None:
+    """F-19a (21 Nov 2026): a desk what-if whose ``(cycle_at, occ_symbol)`` another row already holds leaves ATTRIBUTION
+    only: "this desk signal also pointed at that contract in that cycle", with the signal of the row that holds it.
+
+    Never a second graded row (it would count one trade twice) and the key is never widened: the side table has no
+    entry, exit or result and nothing resolves it. Called under the write lock from the collision branch of
+    :func:`record_shadow_candidate`; it is an annotation, so its failure is logged at debug and costs nothing (the
+    caller reports the collision exactly as before). Idempotent on ``(cycle_at, occ_symbol, signal)``: a retried cycle
+    updates its row. ``held_by_signal`` is NULL when the holder cannot be read (unknown is not "a drive row")."""
+    try:
+        holder = conn.execute(
+            f"SELECT signal FROM {table} WHERE cycle_at = ? AND occ_symbol = ?",
+            (cycle_at.isoformat(), occ_symbol)).fetchone()
+        conn.execute(
+            """INSERT INTO shadow_prediction_also
+                 (cycle_at, occ_symbol, signal, market_date, confidence, held_by_signal, recorded_at)
+               VALUES (?,?,?,?,?,?,?)
+               ON CONFLICT(cycle_at, occ_symbol, signal) DO UPDATE SET
+                 confidence = excluded.confidence, held_by_signal = excluded.held_by_signal""",
+            (cycle_at.isoformat(), occ_symbol, signal, market_date.isoformat(), _number(confidence),
+             None if holder is None else holder[0], now))
+    except sqlite3.Error as exc:
+        log.debug("shadow prediction attribution not recorded for %s at %s: %s", occ_symbol, cycle_at.isoformat(), exc)
 
 
 def _claim_arm_slot(conn: sqlite3.Connection, *, cycle_at: dt.datetime, occ_symbol: str,
