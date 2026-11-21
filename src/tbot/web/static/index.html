@@ -887,7 +887,7 @@
   <section class="s6">
     <h2>How each strategy is grading
       <span class="tag">per path, live venue fills only</span></h2>
-    <table><thead><tr><th>Strategy</th><th>W/N</th><th>Net</th>
+    <table><thead><tr><th>Strategy</th><th>Right on direction</th><th>Net</th>
       <th>Sample</th><th>State</th></tr></thead>
       <tbody id="learnpaths"></tbody></table>
     <!-- What the startup restatement changed in the primary store. It runs
@@ -3184,7 +3184,7 @@ function renderPaperStats(d, pl, sbx){
     +`<dt>Trades (all strategies, ${readAll?"all time":`newest ${(d.trades||[]).length} of ${Number(d.count)} read`})</dt><dd>${rows.length}</dd>`
     +`<dt>Won</dt><dd class="pos">${wins}</dd>`
     +`<dt>Lost or flat</dt><dd class="${losers.length?'neg':''}">${losers.length}</dd>`
-    +`<dt>Win rate</dt><dd>${rows.length?pct(wins/rows.length):"—"}</dd>`
+    +`<dt>Win rate (ledger: closed lots with a net above zero)</dt><dd>${rows.length?pct(wins/rows.length):"—"}</dd>`
     +`</dl>`+simNote;
   if(lb){
     // `/api/trades` answers newest first. This list reversed it, so the 220 px box opened on the
@@ -3305,17 +3305,18 @@ function renderShadowStats(lr,spnl,sbx,atr){
     // UI-N23 (20 Nov 2026): the 80% bar is judged from SHADOW_BAR_FLOOR trades (section 5: below the
     // floor a statistic is insufficient, never a finding). One trade at 100% read "at or above the 80% bar".
     const trend = rate==null ? '<span class="muted">not enough graded yet</span>'
-      : n<SHADOW_BAR_FLOOR ? `<span class="muted">insufficient: ${n} of ${SHADOW_BAR_FLOOR} trades, the bar is not judged yet</span>`
+      : n<SHADOW_BAR_FLOOR ? `<span class="muted">insufficient: ${n} of ${SHADOW_BAR_FLOOR} windows, the bar is not judged yet</span>`
       : rate>=BAR ? `<span class="pos">at or above the 80% bar</span>`
       : `<span class="muted">below the 80% bar, by ${((BAR-rate)*100).toFixed(0)} points</span>`;
-    return `<tr><td>${esc(k)}</td><td>${n}</td>`
+    return `<tr><td>${esc(k)}</td><td>${n}${v.lots==null?"":` <span class="muted">(${Number(v.lots)} lots)</span>`}</td>`
       +`<td>${rate==null?"—":pct(rate)}</td><td>${trend}</td></tr>`;
   });
   // N7: these are live-venue fills per PATH (a path is not always a strategy: signal_desk's is
   // "mean_reversion"), a different record from the modelled picks in the block below.
-  if(tag) tag.textContent=`${totalN} live-fill trade${totalN===1?"":"s"} graded, across ${keys.length} path${keys.length===1?"":"s"} (not the modelled record below)`;
+  // P-9: `n` counts independent WINDOWS (concurrent lots are one trial), so the tag says windows, never trades.
+  if(tag) tag.textContent=`${totalN} live-fill window${totalN===1?"":"s"} graded, across ${keys.length} path${keys.length===1?"":"s"} (not the modelled record below)`;
   box.innerHTML=summary+`<div class="scroll" style="max-height:200px">`
-    +`<table><thead><tr><th>Strategy</th><th>Live-fill trades</th><th>Win rate</th>`
+    +`<table><thead><tr><th>Strategy</th><th>Live-fill windows</th><th>Right on direction</th>`
     +`<th>Trend vs. the 80% promotion bar</th></tr></thead><tbody>`
     +rows.join("")+`</tbody></table></div>`
     +`<div class="cap">Two records, not one: the table above is real live-venue fills; the block below is `
@@ -9701,8 +9702,11 @@ function paint(D){
         const net=v.net_after_costs==null?null:Number(v.net_after_costs);
         const netCls=net==null?"muted":(net>0?"pos":"neg");
         const floor=n+needs;
+        // P-9 (UI-N21): one name per thing. `n` is INDEPENDENT WINDOWS, `lots` is rows; `wins` is "was right on
+        // direction" (Outcome.was_right_directionally), not a profit. An insufficient row says how far it is from the
+        // floor and carries no verdict colour.
         const verdict=v.verdict==="insufficient"
-          ? `<span class="muted">${n}/${floor} graded</span>`
+          ? `<span class="muted">insufficient: ${n} of ${floor} windows graded</span>`
           : esc(String(v.verdict||""));
         // Why it is unknown, where the dash is. A dash with no reason beside
         // it reads as a rendering fault rather than as a finding.
@@ -9765,9 +9769,10 @@ function paint(D){
           ? '<div class="muted">lessons dropped as degraded: not served</div>'
           : Number(v.impaired)>0
             ? `<div style="color:var(--warn)">${Number(v.impaired)} of ${Number(v.lessons)} lessons dropped as degraded and not used`
-              +(v.impaired_net==null?" (what they made is unknown)":` (they made ${money(v.impaired_net)})`)+`</div>`
+              +(v.impaired_net==null?" (what they made is unknown)":` (they made ${signed(v.impaired_net)})`)+`</div>`
             : `<div class="muted">${Number(v.lessons)} lessons, none dropped as degraded</div>`;
-        return `<tr><td>${esc(k)}</td><td>${wins}/${n}</td>`
+        const lotsHtml=v.lots==null?"":`<div class="muted">${Number(v.lots)} lots</div>`;
+        return `<tr><td>${esc(k)}</td><td>${wins} of ${n} windows right on direction${lotsHtml}</td>`
           +`<td class="${netCls}" title="${esc(why)}">${money(net)}`
           +(net==null&&why?` <span class="muted">${esc(why)}</span>`:"")
           +`</td><td class="muted">${prov.length?esc(prov.join("; "))
