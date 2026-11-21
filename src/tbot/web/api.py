@@ -2785,6 +2785,7 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
     gate nobody can act on, and a caveated number is not the same claim as an
     uncaveated one.
     """
+    from tbot.learning.promotion import ALL_PATHS
     from tbot.research.readiness import assess_readiness
 
     def entry_date(loop, decision_id: str) -> dt.date | None:
@@ -3063,24 +3064,21 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
                 f"toward the sample and toward no trading day; dating a trade by "
                 f"when it was graded is what let one restart report three "
                 f"sessions as one")
-        # One trial, and the reason is that this record was not SELECTED.
+        # P-10 (LEARN-10, 21 Nov 2026): the deflation is the number of paths the promotion gate counts, not one.
         #
-        # The Sidak correction and the noise benchmark both deflate a result
-        # chosen as the best of N. The desk chose nothing: it ran one
-        # configuration continuously. `state.n_trials` is the whole
-        # `TrialRegistry` count -- on the live machine 81 keys, 24 lab books
-        # plus 57 rows left behind by earlier rosters and schema changes, which
-        # `TrialRegistry.record` deliberately never collapses -- so the desk's
-        # own record was being penalised for a search it did not run, and every
-        # book the lab gained raised the bar for the desk as well. Computed at
-        # the live count: on a symmetric 50% payoff at thirty trades the bound
-        # must clear 0.50, which needs 21 of 30 wins at one trial, 24 at
-        # twenty-four and 25 at eighty-one. There is no reset by design, which
-        # is right for the lab and a category error for the desk.
-        #
-        # The registry count still belongs to the lab, where a book genuinely
-        # is one of N, and `LabBook.readiness` still passes it.
-        v = assess_readiness(trades, n_trials=1, starting_capital=capital)
+        # This block used to say the record was not SELECTED -- "the desk chose nothing: it ran one configuration
+        # continuously" -- and pass `n_trials=1`. That was written on 19 Sep. The desk's rules have been changed by
+        # decision more than six times since 5 Oct and the record pools the opening drive, `long_term`, `mean_reversion`
+        # and `macd_rsi` lots into one, so "the only configuration the desk has run" is no longer true, and one trial
+        # is the weakest deflation there is. The promotion gate (`promotion.assess_paths`) counts every path a producer
+        # can stamp, `len(promotion.ALL_PATHS)`; this page now counts the same, imported and never retyped. It is
+        # still NOT the lab's registry count (`state.n_trials`: 81 keys, 24 books plus 57 rows left behind by earlier
+        # rosters, which is the lab's search and not the desk's), and it is not a per-strategy, per-rule-version trial
+        # count: what a trial is, is the operator's to define, so the note below says the record is not corrected for
+        # the rule changes. No gate reads this: it changes what the page quotes, and `summary()` quotes the first
+        # failure, so the first line can change the day this merges.
+        n_trials = len(ALL_PATHS)
+        v = assess_readiness(trades, n_trials=n_trials, starting_capital=capital)
 
         # **Which way the tier split moved the headline, said out loud.**
         #
@@ -3105,7 +3103,7 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
         # verdict. A cycle never raises, and neither does this.
         if len(tier_counts) > 1 and all_tier_curve:
             try:
-                blended = assess_readiness(all_tier_curve, n_trials=1,
+                blended = assess_readiness(all_tier_curve, n_trials=n_trials,
                                            starting_capital=capital)
                 pts = [(v.win_rate, v.breakeven), (blended.win_rate,
                                                    blended.breakeven)]
@@ -3174,9 +3172,11 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
                           f"priced reflection(s) were in the population before "
                           f"it failed"]}
     notes = [*notes, *v.notes,
-             f"judged at one configuration and against the ${capital:,.2f} "
-             f"float: this record was not selected from a search, it is the "
-             f"only configuration the desk has run"]
+             f"judged against the ${capital:,.2f} float and deflated for "
+             f"{v.n_trials} trials, the paths the promotion gate counts "
+             f"(tbot.learning.promotion.ALL_PATHS): one pooled record of every "
+             f"strategy and rule version, not corrected for the rule changes "
+             f"within them"]
     return {
         "ready": v.ready, "trades": v.trades, "trading_days": v.trading_days,
         "win_rate": v.win_rate, "wilson_low": v.wilson_low,

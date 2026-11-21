@@ -3818,8 +3818,11 @@ function renderReadiness(v){
     ["Trades", count(v.trades, 30)],
     ["Separate sessions", count(v.trading_days, 15)],
     ["Win rate", `${pctOf(v.win_rate)} against a ${pctOf(v.breakeven)} breakeven`],
-    ["Wilson 95% low", `${pctOf(v.wilson_low)} (margin ${v.margin==null?"—"
-      :(v.margin*100).toFixed(1)+" pts"})`],
+    // P-10 (LEARN-10): the bound and the break-even it has to clear, in ONE row, with the gap in words.
+    ["Wilson 95% low", `${pctOf(v.wilson_low)} low bound against a ${pctOf(v.breakeven)} break-even`
+      +(v.margin==null?"":v.margin<0?` (short by ${(-v.margin*100).toFixed(1)} pts)`
+        :` (clears it by ${(v.margin*100).toFixed(1)} pts)`)],
+    ["Configurations counted", v.n_trials==null?"—":String(Number(v.n_trials))],
     ["Net after costs", money(v.net_after_costs)],
     ["After a 10% slippage haircut", money(v.net_after_haircut)],
     ["Maximum drawdown", pctOf(v.max_drawdown)],
