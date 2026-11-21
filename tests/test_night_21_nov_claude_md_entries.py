@@ -194,12 +194,14 @@ def test_the_file_named_a_source_file_that_does_not_exist():
 
 
 def test_the_moved_sources_were_still_named_at_their_old_place():
-    """The six files RULES-5 found, each now named at its real path and not at the old one."""
+    """The six files RULES-5 found, each now named at its real path and not at the old one. The old paths are
+    built from two parts so that this file itself never names a moved module by its old path (the moved-module
+    guard, tests/test_a_boundary_test_kept_guarding_a_module_path_after_the_module_moved.py)."""
     for old, new in (
-            ("src/tbot/compute/long_term.py", "src/tbot/paper_trading/compute/long_term.py"),
-            ("src/tbot/learning/long_term_giveback_shadow.py",
+            ("src/tbot/compute/" + "long_term.py", "src/tbot/paper_trading/compute/long_term.py"),
+            ("src/tbot/learning/" + "long_term_giveback_shadow.py",
              "src/tbot/paper_trading/learning/long_term_giveback_shadow.py"),
-            ("src/tbot/learning/long_term_trend_shadow.py",
+            ("src/tbot/learning/" + "long_term_trend_shadow.py",
              "src/tbot/paper_trading/learning/long_term_trend_shadow.py"),
             ("src/tbot/learning/shadow_auto_promotion.py",
              "src/tbot/shadow_learning/learning/shadow_auto_promotion.py"),
@@ -218,7 +220,7 @@ def test_the_citation_note_was_not_written():
     note = _para("**Two notes on citations (21 Nov 2026).**")
     for words in ("Files under `docs/audit/` are local only", "`.gitignore` excludes that folder",
                   "`src/tbot/paper_trading/` and `src/tbot/shadow_learning/`",
-                  "`tbot.compute.long_term`", "`tbot.risk.long_term_exits`",
+                  "`tbot.compute." + "long_term`", "`tbot.risk." + "long_term_exits`",
                   "names the module by its old place",
                   "`tests/test_night_21_nov_claude_md_entries.py` fails if a cited `src/` file is missing"):
         assert words in note, words

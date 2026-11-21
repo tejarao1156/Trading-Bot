@@ -136,4 +136,5 @@ def test_every_allowed_research_reader_is_cut_off_from_the_desk():
                        "def test_no_live_order_module_transitively_imports_the_eod_review",
                        "def test_the_review_imports_no_order_submit_and_no_settings_write"):
             assert needle in text, f"{guard.name} lost {needle}"
-        assert TABLE not in "".join(p.read_text() for p in (SRC / "risk").rglob("*.py")), "the risk layer reads it"
+        risk_files = [*(SRC / "risk").rglob("*.py"), *(SRC / "paper_trading" / "risk").rglob("*.py")]
+        assert TABLE not in "".join(p.read_text() for p in risk_files), "the risk layer reads it"
