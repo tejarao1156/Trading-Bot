@@ -2650,7 +2650,32 @@ def _signed(value: float) -> str:
     return f"{value:+.1f}%"
 
 
-def big_move_lines(moves: Sequence[Any] | None) -> list[str]:
+def load_big_coverage(conn: sqlite3.Connection, day: dt.date) -> Any:
+    """The Eastern ``day``'s PD-2 coverage row, or ``None`` when the pass left none. Raises ``sqlite3.Error`` when the
+    table cannot be read."""
+    from tbot.storage import big_moves
+
+    return big_moves.load_coverage(conn, day)
+
+
+def _coverage_phrase(coverage: Any, *, unread: bool) -> str:
+    """Whether the PD-2 pass covered the day, in words. An empty move list means different things for each answer."""
+    if unread:
+        return "coverage could not be read, so whether the pass ran is not known"
+    if coverage is None:
+        return ("no coverage row: the pass did not run for this day, or this is a day from before PD-2; this is not a "
+                "measured zero")
+    if coverage.status == "ran":
+        bars = "" if coverage.tape_rows is None else f" and read {coverage.tape_rows} stored bars"
+        return f"the pass ran{bars}"
+    if coverage.status == "no_tape":
+        why = f": {coverage.detail}" if coverage.detail else ""
+        return f"not covered, no usable stored tape{why}; no move is claimed either way"
+    found = "" if coverage.moves is None else f" {coverage.moves} move(s)"
+    return f"the write failed: the pass found{found or ' moves'} and could not write them (none is on record)"
+
+
+def big_move_lines(moves: Sequence[Any] | None, coverage: Any = None, *, coverage_unread: bool = False) -> list[str]:
     """The day's big fast moves of the underlying (PD-2, 21 Nov 2026): a 3-sigma 5-minute move or a 5% move in 30
     minutes, with the next 30 minutes and what ``long_term`` did. **Record only, a measurement toward a decision and not
     a finding:** the pump-and-dump study's lead (a partial reversal after such a move) is post hoc on one regime, its
@@ -2660,14 +2685,16 @@ def big_move_lines(moves: Sequence[Any] | None) -> list[str]:
     head = "**Big fast moves of the underlying (PD-2)**"
     if moves is None:
         return [f"{head}: the move record could not be read, so no figure is shown."]
+    where = _coverage_phrase(coverage, unread=coverage_unread)
     if not moves:
-        return [f"{head}: no big fast move recorded for this day (a build before PD-2 records none, so a day it did not "
-                "run is not a measured zero)."]
+        if coverage is not None and coverage.status == "ran" and not coverage_unread:
+            return [f"{head}: no big fast move on this day ({where} and found none)."]
+        return [f"{head}: no big fast move recorded for this day ({where})."]
     clean = sum(1 for m in moves if m.quality == "clean")
     degraded = sum(1 for m in moves if m.quality == "degraded")
     unknown = sum(1 for m in moves if m.quality == "unknown")
     tally = [f"{clean} clean", *([f"{degraded} degraded"] if degraded else []), *([f"{unknown} of unknown quality"] if unknown else [])]
-    out = [f"{head}: {len(moves)} big fast move(s) ({', '.join(tally)}). Record only, one regime, post hoc: a measurement "
+    out = [f"{head}: {len(moves)} big fast move(s) ({', '.join(tally)}; {where}). Record only, one regime, post hoc: a measurement "
            "toward the decision on PD-3 and PD-4, not a finding. A degraded move is shown and not counted as a market "
            "event (an outage is not a market condition)."]
     for m in sorted(moves, key=lambda move: (move.triggered_at, move.trigger)):
@@ -2867,6 +2894,7 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
     desk_also = _read(failed, "shadow_prediction_also", lambda: load_desk_also(conn, day), None)
     desk_silence = _read(failed, "signal_desk_silence", lambda: load_desk_silence(conn, day), None)
     big_moves = _read(failed, "big_move_record", lambda: load_big_moves(conn, day), None)
+    big_coverage = _read(failed, "big_move_coverage", lambda: load_big_coverage(conn, day), False)
     bars = bar_set.bars if bar_set else ()
     legs = hindsight_legs(bars) if bars else []
     triggers = causal_triggers(bars) if bars else []
@@ -2909,7 +2937,8 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
         desk_also=desk_also_lines(desk_also, rows_written=sum(
             s.rows for s in streams if s.strategy == "signal_desk" and s.kind == "what_if")),
         desk_silence=desk_silence_lines(desk_silence),
-        big_moves=big_move_lines(big_moves),
+        big_moves=big_move_lines(big_moves, None if big_coverage is False else big_coverage,
+                                 coverage_unread=big_coverage is False),
         postmortem=postmortem_gap_lines(paper, unreadable="trade_postmortem" in failed),
         excursions=excursion_lines(conn, day, round_trips, settings),
         cancels=cancel_lines(entry_orders),

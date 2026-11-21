@@ -105,14 +105,15 @@ def test_the_big_move_modules_import_no_order_path():
 
 
 def test_the_big_move_modules_write_only_their_own_table():
-    """Every SQL write in either module names ``big_move_record``; the pass writes nothing else to the ledger."""
+    """Every SQL write in either module names ``big_move_record`` or ``big_move_coverage`` (the per-session coverage row); the
+    pass writes nothing else to the ledger."""
     for path in FILES:
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
                 continue
             for match in WRITE_SQL.finditer(node.value):
                 if match.group(1).upper().startswith(("INSERT", "REPLACE", "DELETE", "UPDATE", "DROP", "ALTER", "CREATE")):
-                    assert "big_move_record" in node.value, (path.name, node.value[:80])
+                    assert "big_move_record" in node.value or "big_move_coverage" in node.value, (path.name, node.value[:80])
 
 
 def test_the_pass_has_no_network_and_no_order_vocabulary():

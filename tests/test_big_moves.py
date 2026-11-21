@@ -210,22 +210,96 @@ def _trip(occ: str, opened: dt.datetime, closed: dt.datetime, strategy: str = "l
     return SimpleNamespace(occ_symbol=occ, opened_at=opened, closed_at=closed, why_bought={"strategy": strategy})
 
 
+def _knowable(move):
+    """The instant the move can be seen: the close of the trigger's bar, one minute after its open stamp."""
+    return move.triggered_at + dt.timedelta(minutes=1)
+
+
 def test_what_long_term_did_was_read_from_another_strategys_lot_or_called_nothing_when_unread():
     move = bm.detect(_closes(DAY, _jump(_noise(390), at=200, minutes=25, pct=6.0)), scale=0.0004)[0]
-    t = move.triggered_at
+    t = _knowable(move)
     trips = [_trip("TSLA261218P00330000", t + dt.timedelta(minutes=4), t + dt.timedelta(minutes=50)),
              _trip("TSLA261218C00400000", t - dt.timedelta(minutes=40), t + dt.timedelta(minutes=10)),
              _trip("TSLA261218C00410000", t - dt.timedelta(minutes=90), t + dt.timedelta(minutes=90)),
              _trip("TSLA261218C00420000", t + dt.timedelta(minutes=5), t + dt.timedelta(minutes=6), strategy="opening_drive")]
-    text = bm.long_term_action(trips, move)
+    text = bm.long_term_action(trips, move, open_lots=[])
     direction_word = "with" if move.direction == "up" else "against"
     assert "opened a put at" in text and f"{'against' if move.direction == 'up' else 'with'} the move" in text, text
     assert "closed a call at" in text and "held a call through" in text and direction_word in text, text
     assert "opening_drive" not in text and text.count("opened") == 1, text
-    twice = bm.long_term_action([trips[2], _trip("TSLA261218C00415000", t - dt.timedelta(minutes=80), t + dt.timedelta(minutes=80))], move)
+    twice = bm.long_term_action([trips[2], _trip("TSLA261218C00415000", t - dt.timedelta(minutes=80), t + dt.timedelta(minutes=80))],
+                                move, open_lots=[])
     assert twice.count("held a call through") == 1 and "x2" in twice, "two lots held through were said as one, or said twice"
-    assert bm.long_term_action([], move) == "no long_term lot opened, closed or held in the window"
-    assert bm.long_term_action(None, move) is None, "an unreadable ledger is unknown, not 'did nothing'"
+    assert bm.long_term_action([], move, open_lots=[]) == "no long_term lot opened, closed or held in the window"
+    assert bm.long_term_action(None, move, open_lots=[]) is None, "an unreadable ledger is unknown, not 'did nothing'"
+
+
+def test_a_lot_opened_in_the_minute_before_the_move_could_be_seen_was_said_to_follow_it():
+    """R4 of the wave-2 review: the window began at the bar's OPEN stamp, one minute before the move is knowable (the bar's
+    close). A lot opened inside that minute was opened before anyone could see the move."""
+    move = bm.detect(_closes(DAY, _jump(_noise(390), at=200, minutes=25, pct=6.0)), scale=0.0004)[0]
+    inside = _trip("TSLA261218P00330000", move.triggered_at + dt.timedelta(seconds=30), move.triggered_at + dt.timedelta(hours=2))
+    at_close = _trip("TSLA261218P00331000", _knowable(move), move.triggered_at + dt.timedelta(hours=2))
+    assert "opened a put" not in bm.long_term_action([inside], move, open_lots=[]), "a lot opened before the move was knowable"
+    assert "opened a put" in bm.long_term_action([at_close], move, open_lots=[])
+    last = _knowable(move) + dt.timedelta(minutes=bm.FORWARD_MIN)
+    edge = _trip("TSLA261218P00332000", last, last + dt.timedelta(hours=1))
+    late = _trip("TSLA261218P00333000", last + dt.timedelta(seconds=1), last + dt.timedelta(hours=1))
+    assert "opened a put" in bm.long_term_action([edge], move, open_lots=[])
+    assert "opened a put" not in bm.long_term_action([late], move, open_lots=[])
+
+
+def test_an_open_lot_was_read_as_no_long_term_lot():
+    """R4: ``read_round_trips`` returns closed trips only, so a lot still open when the pass ran read "no long_term lot
+    opened, closed or held". An open lot is said as an open lot; with the open lots unread the text says so."""
+    move = bm.detect(_closes(DAY, _jump(_noise(390), at=200, minutes=25, pct=6.0)), scale=0.0004)[0]
+    t = _knowable(move)
+    opened = bm.OpenLot("TSLA261218P00330000", t + dt.timedelta(minutes=3))
+    held = bm.OpenLot("TSLA261218C00400000", t - dt.timedelta(hours=1))
+    later = bm.OpenLot("TSLA261218C00410000", t + dt.timedelta(hours=2))
+    unknown = bm.OpenLot("TSLA261218C00420000", None)
+    text = bm.long_term_action([], move, open_lots=[opened, held, later, unknown])
+    assert "opened a put at" in text and ", still open" in text, text
+    assert "held a call through" in text and text.count("still open") == 2, text
+    assert "unknown open time" in text, text
+    assert "TSLA261218C00410000" not in text and "no long_term lot" not in text, text
+    unread = bm.long_term_action([], move, open_lots=None)
+    assert "open lots were not read" in unread and "no long_term lot" not in unread, unread
+
+
+def _ledger_fill(conn, order_id: str, occ: str, qty: int, at: dt.datetime, meta: dict) -> None:
+    """One filled order as the ledger keeps it (an ``accepted`` event, a ``filled`` event with the intent's meta, the fill)."""
+    stamp = at.isoformat()
+    for seq, kind, payload in ((0, "accepted", {"quantity": abs(qty)}), (1, "filled", {"quantity": abs(qty), "meta": meta})):
+        conn.execute("INSERT INTO order_events (order_id, seq, event_type, payload_json, occurred_at, recorded_at, "
+                     "idempotency_key, venue) VALUES (?,?,?,?,?,?,?,?)",
+                     (order_id, seq, kind, json.dumps(payload), stamp, stamp, f"{order_id}:{seq}", "webull"))
+    conn.execute("INSERT OR IGNORE INTO option_contract (occ_symbol, underlying, expiry, strike, right, root_symbol, "
+                 "first_seen, last_seen) VALUES (?,?,?,?,?,?,?,?)",
+                 (occ, "TSLA", "2026-12-18", 330.0, occ[10], "TSLA", "2026-11-04", "2026-11-04"))
+    contract_id = conn.execute("SELECT contract_id FROM option_contract WHERE occ_symbol = ?", (occ,)).fetchone()[0]
+    conn.execute("INSERT INTO fill (order_id, contract_id, qty, price, fees, filled_at, idempotency_key, venue) "
+                 "VALUES (?,?,?,?,?,?,?,?)", (order_id, contract_id, qty, 5.0, 0.65, stamp, f"fill:{order_id}", "webull"))
+
+
+def test_the_open_long_term_lots_were_read_from_the_ledger(conn):
+    """The open lots come from the ``long_term_fills`` view: entry fills above exit fills, opened at the first entry after the
+    contract was last flat. Another strategy's fills and a closed lot are not open."""
+    at = OPEN + dt.timedelta(minutes=30)
+    lt = {"strategy": "long_term"}
+    sell = {"exit": True, "reason": "long_term_target"}
+    _ledger_fill(conn, "a-buy", "TSLA261218P00330000", 1, at, lt)                                  # open
+    _ledger_fill(conn, "b-buy", "TSLA261218C00400000", 1, at, lt)                                  # closed again
+    _ledger_fill(conn, "b-sell", "TSLA261218C00400000", -1, at + dt.timedelta(minutes=5), sell)
+    _ledger_fill(conn, "c-buy", "TSLA261218C00410000", 1, at, {"strategy": "opening_drive"})        # another strategy's
+    _ledger_fill(conn, "d-buy1", "TSLA261218C00420000", 1, at, lt)                                 # re-opened after being flat
+    _ledger_fill(conn, "d-sell", "TSLA261218C00420000", -1, at + dt.timedelta(minutes=1), sell)
+    _ledger_fill(conn, "d-buy2", "TSLA261218C00420000", 1, at + dt.timedelta(minutes=9), lt)
+    lots = bm.read_open_long_term_lots(conn)
+    assert {l.occ_symbol: l.opened_at for l in lots} == {          # noqa: E741
+        "TSLA261218P00330000": at, "TSLA261218C00420000": at + dt.timedelta(minutes=9)}, lots
+    conn.execute("DROP VIEW long_term_fills")
+    assert bm.read_open_long_term_lots(conn) is None, "an unreadable ledger was read as no open lot"
 
 
 # ------------------------------------------------------------------------------------------ the loader
@@ -292,9 +366,10 @@ def _day_with_a_move(tmp_path):
 
 def test_a_big_fast_move_in_the_stored_tape_was_not_written_to_the_ledger(tmp_path, conn):
     folder, _path = _day_with_a_move(tmp_path)
-    written, note = bm.run_day(conn, folder, DAY, windows=[], trips=[])
+    result = bm.run_day(conn, folder, DAY, windows=[], trips=[], open_lots=[])
     rows = store.load_day(conn, DAY)
-    assert written == len(rows) >= 2 and "big move" in note, (written, note)
+    assert result.written == len(rows) >= 2 and "big move" in result.note, result
+    assert result.status == "ran" and result.found == len(rows)
     by_trigger = {r.trigger: r for r in rows}
     assert set(by_trigger) == {"sigma5m", "pct30m"}
     for row in rows:
@@ -306,8 +381,8 @@ def test_a_big_fast_move_in_the_stored_tape_was_not_written_to_the_ledger(tmp_pa
 
 def test_a_rerun_of_the_day_wrote_the_moves_twice(tmp_path, conn):
     folder, _path = _day_with_a_move(tmp_path)
-    first, _note = bm.run_day(conn, folder, DAY, windows=[], trips=[])
-    second, _note = bm.run_day(conn, folder, DAY, windows=[], trips=[])
+    first = bm.run_day(conn, folder, DAY, windows=[], trips=[], open_lots=[]).written
+    second = bm.run_day(conn, folder, DAY, windows=[], trips=[], open_lots=[]).written
     assert first >= 2 and second == 0 and len(store.load_day(conn, DAY)) == first
 
 
@@ -344,36 +419,89 @@ def test_the_move_record_accepted_a_naive_stamp_or_a_word_it_does_not_define(con
            dataclasses.replace(good, trigger="whatever"), dataclasses.replace(good, quality="fine"),
            dataclasses.replace(good, direction="sideways")]
     with caplog.at_level(logging.WARNING):
-        assert store.record_moves(conn, bad) == 0
+        assert store.record_moves(conn, bad) == 0, "a refused row is not a failed write"
     assert store.load_day(conn, DAY) == []
 
 
-def test_a_failed_move_write_raised_into_the_pass(conn):
+def test_a_failed_move_write_was_called_an_empty_replay(conn):
     conn.execute("DROP TABLE big_move_record")
     good = store.BigMoveRow(day=DAY, trigger="pct30m", started_at=OPEN, triggered_at=OPEN + dt.timedelta(minutes=30),
                             direction="up", move_pct=5.2, sigma_mult=None, spot_at_trigger=420.0, spot_plus_30m=None,
                             spot_plus_30m_at=None, quality="clean", tape_source=None, long_term_action=None)
-    assert store.record_moves(conn, [good]) == 0
+    assert store.record_moves(conn, [good]) is None, "a failed write read as 0 rows, the same as an empty replay"
+
+
+def _coverage(conn, day=DAY):
+    return store.load_coverage(conn, day)
 
 
 def test_a_day_with_no_tape_or_a_mixed_tape_wrote_a_move(tmp_path, conn):
     folder = tmp_path / "bars"
     folder.mkdir()
-    assert bm.run_day(conn, folder, DAY, windows=[], trips=[])[0] == 0
-    assert "no stored tape" in bm.run_day(conn, folder, DAY, windows=[], trips=[])[1]
+    missing = bm.run_day(conn, folder, DAY, windows=[], trips=[])
+    assert missing.written is None and missing.status == "no_tape" and "no stored tape" in missing.note
     _write_tape(folder / f"webull-{DAY.isoformat()}.jsonl", _closes(DAY, _noise(20)), extra_tier=True)
-    written, note = bm.run_day(conn, folder, DAY, windows=[], trips=[])
-    assert written == 0 and "tape refused" in note
-    assert bm.run_day(conn, folder, dt.date(2026, 11, 21), windows=[], trips=[]) == (0, "2026-11-21: not a session")
+    refused = bm.run_day(conn, folder, DAY, windows=[], trips=[])
+    assert refused.status == "no_tape" and "tape refused" in refused.note and store.load_day(conn, DAY) == []
+    assert bm.run_day(conn, folder, dt.date(2026, 11, 21), windows=[], trips=[]).note == "2026-11-21: not a session"
+
+
+def test_a_day_the_pass_covered_and_a_day_it_did_not_cover_read_the_same(tmp_path, conn):
+    """R2 of the wave-2 review: a day with no move wrote no row, so "ran and found none", "did not run" and "write failed"
+    were the same empty day. One coverage row per session says which."""
+    folder = tmp_path / "bars"
+    folder.mkdir()
+    _prior_sessions(folder, DAY)
+    _write_tape(folder / f"webull-{DAY.isoformat()}.jsonl", _closes(DAY, _noise(390)))             # a quiet day
+    quiet = bm.run_day(conn, folder, DAY, windows=[], trips=[], open_lots=[])
+    assert quiet.status == "ran" and quiet.found == 0 and quiet.written == 0
+    got = _coverage(conn)
+    assert got is not None and (got.status, got.moves, got.tape_rows) == ("ran", 0, 390), got
+    assert store.load_day(conn, DAY) == [], "a quiet day wrote a move"
+    assert _coverage(conn, DAY - dt.timedelta(days=1)) is None, "a day the pass never ran has no row"
+
+
+def test_a_short_or_missing_tape_was_called_a_covered_day(tmp_path, conn):
+    folder = tmp_path / "bars"
+    folder.mkdir()
+    _write_tape(folder / f"webull-{DAY.isoformat()}.jsonl", _closes(DAY, _noise(bm.MIN_TAPE_BARS - 1)))
+    short = bm.run_day(conn, folder, DAY, windows=[], trips=[])
+    got = _coverage(conn)
+    assert short.status == "no_tape" and got is not None and got.status == "no_tape", got
+    assert got.moves is None and got.tape_rows == bm.MIN_TAPE_BARS - 1 and "too few" in (got.detail or ""), got
+    other = DAY - dt.timedelta(days=1)
+    bm.run_day(conn, folder, other, windows=[], trips=[])
+    gone = _coverage(conn, other)
+    assert gone is not None and gone.status == "no_tape" and gone.tape_rows == 0 and gone.moves is None, gone
+
+
+def test_a_failed_move_write_was_marked_covered(tmp_path, conn):
+    folder, _path = _day_with_a_move(tmp_path)
+    conn.execute("DROP TABLE big_move_record")
+    failed = bm.run_day(conn, folder, DAY, windows=[], trips=[], open_lots=[])
+    assert failed.status == "write_failed" and failed.written is None and failed.found and failed.found >= 2, failed
+    got = _coverage(conn)
+    assert got is not None and got.status == "write_failed" and got.moves == failed.found, got
+
+
+def test_a_later_good_pass_replaced_a_write_failed_row(tmp_path, conn):
+    folder, _path = _day_with_a_move(tmp_path)
+    conn.execute("ALTER TABLE big_move_record RENAME TO big_move_record_away")
+    assert bm.run_day(conn, folder, DAY, windows=[], trips=[], open_lots=[]).status == "write_failed"
+    conn.execute("ALTER TABLE big_move_record_away RENAME TO big_move_record")
+    ok = bm.run_day(conn, folder, DAY, windows=[], trips=[], open_lots=[])
+    got = _coverage(conn)
+    assert ok.status == "ran" and got is not None and got.status == "ran" and got.moves == ok.found, got
 
 
 def test_a_day_with_too_few_prior_sessions_read_a_sigma_move(tmp_path, conn):
     folder = tmp_path / "bars"
     folder.mkdir()
     _write_tape(folder / f"webull-{DAY.isoformat()}.jsonl", _closes(DAY, _jump(_noise(390), at=200, minutes=25, pct=6.0)))
-    written, note = bm.run_day(conn, folder, DAY, windows=[], trips=[])
-    assert {r.trigger for r in store.load_day(conn, DAY)} == {"pct30m"} and written == 1
-    assert "scale is unknown" in note
+    result = bm.run_day(conn, folder, DAY, windows=[], trips=[], open_lots=[])
+    assert {r.trigger for r in store.load_day(conn, DAY)} == {"pct30m"} and result.written == 1
+    assert "scale is unknown" in result.note
+    assert "scale was unknown" in (_coverage(conn).detail or ""), "the coverage row did not say the sigma trigger was off"
 
 
 def test_a_prior_session_from_another_source_made_the_scale(tmp_path, conn):
@@ -387,13 +515,13 @@ def test_a_prior_session_from_another_source_made_the_scale(tmp_path, conn):
         _write_tape(folder / f"webull-{cursor.isoformat()}.jsonl", _closes(cursor, _noise(390)), source="other")
         made += 1
     _write_tape(folder / f"webull-{DAY.isoformat()}.jsonl", _closes(DAY, _jump(_noise(390), at=200, minutes=25, pct=6.0)))
-    assert "scale is unknown" in bm.run_day(conn, folder, DAY, windows=[], trips=[])[1], "tiers were blended in one scale"
+    assert "scale is unknown" in bm.run_day(conn, folder, DAY, windows=[], trips=[]).note, "tiers were blended in one scale"
 
 
 def test_a_degraded_window_over_a_move_was_counted_as_a_market_event_in_the_ledger(tmp_path, conn):
     folder, _path = _day_with_a_move(tmp_path)
     window = SimpleNamespace(start=OPEN + dt.timedelta(minutes=190), end=OPEN + dt.timedelta(minutes=215))
-    bm.run_day(conn, folder, DAY, windows=[window], trips=[])
+    bm.run_day(conn, folder, DAY, windows=[window], trips=[], open_lots=[])
     assert {r.quality for r in store.load_day(conn, DAY)} == {"degraded"}
 
 
@@ -419,8 +547,17 @@ def test_the_nightly_pass_ran_before_the_close_or_twice_in_a_day(tmp_path, conn)
     assert bm.last_run_date(data) == DAY
     assert bm.maybe_run_nightly(conn, config, now=SESSION.close + dt.timedelta(minutes=30)) is None
     assert len(store.load_day(conn, DAY)) >= 2
-    with pytest.raises(ValueError):
-        bm.maybe_run_nightly(conn, config, now=dt.datetime(2026, 11, 18, 17, 0))
+    assert _coverage(conn) is not None and _coverage(conn).status == "ran"
+
+
+def test_a_naive_clock_raised_out_of_the_pass_that_says_it_never_raises(tmp_path, conn, caplog):
+    """R7 of the wave-2 review: the docstring said "never raises" while a naive ``now`` raised ValueError. A naive time is
+    still never read as UTC: nothing is covered and the error is logged."""
+    config = {"data_dir": str(tmp_path / "data")}
+    with caplog.at_level(logging.ERROR):
+        assert bm.maybe_run_nightly(conn, config, now=dt.datetime(2026, 11, 18, 17, 0)) is None
+    assert "naive clock" in caplog.text
+    assert bm.last_run_date(tmp_path / "data") is None
 
 
 def test_a_pass_missed_at_the_close_was_never_made_up(tmp_path, conn):
@@ -433,6 +570,47 @@ def test_a_pass_missed_at_the_close_was_never_made_up(tmp_path, conn):
     assert note is not None and note.startswith(f"{DAY}:"), note
     assert len(store.load_day(conn, DAY)) >= 2 and bm.last_run_date(data) == DAY
     assert bm.maybe_run_nightly(conn, config, now=next_morning + dt.timedelta(minutes=5)) is None
+
+
+def test_two_missed_closes_made_up_only_the_latest(tmp_path, conn):
+    """R3 of the wave-2 review: marker on Mon 16 Nov, the bot down for the closes of Tue 17 and Wed 18, restarted Thu 19
+    07:00. The pass covered Wed and then Thu, and Tue 17 never ran. Every closed session after the marker is covered, oldest
+    first, one per call (so a call costs one session's tape), at most the last five."""
+    data = tmp_path / "data"
+    (data / "bars").mkdir(parents=True)
+    config = {"data_dir": str(data)}
+    monday = dt.date(2026, 11, 16)
+    bm._write_state(data, {"last_run_date": monday, "attempts": {}})
+    thursday = dt.datetime(2026, 11, 19, 7, 0, tzinfo=ET)
+    covered = []
+    for _ in range(5):
+        note = bm.maybe_run_nightly(conn, config, now=thursday)
+        if note is None:
+            break
+        covered.append(note[:10])
+    assert covered == ["2026-11-17", "2026-11-18"], covered
+    assert [_coverage(conn, dt.date(2026, 11, d)).status for d in (17, 18)] == ["no_tape", "no_tape"]
+    assert bm.last_run_date(data) == dt.date(2026, 11, 18)
+    thursday_close = session_for(dt.date(2026, 11, 19)).close + dt.timedelta(minutes=2)
+    assert bm.maybe_run_nightly(conn, config, now=thursday_close).startswith("2026-11-19")
+
+
+def test_a_long_outage_made_up_every_session_since_the_marker(tmp_path, conn):
+    """At most the last five sessions are made up, and the note says how many older ones were left."""
+    data = tmp_path / "data"
+    (data / "bars").mkdir(parents=True)
+    config = {"data_dir": str(data)}
+    bm._write_state(data, {"last_run_date": dt.date(2026, 10, 1), "attempts": {}})
+    now = dt.datetime(2026, 11, 20, 17, 0, tzinfo=ET)
+    notes = []
+    for _ in range(9):
+        note = bm.maybe_run_nightly(conn, config, now=now)
+        if note is None:
+            break
+        notes.append(note)
+    assert len(notes) == bm.MAX_CATCH_UP_SESSIONS, notes
+    assert [n[:10] for n in notes] == ["2026-11-16", "2026-11-17", "2026-11-18", "2026-11-19", "2026-11-20"]
+    assert "older missed session(s) not covered" in notes[0] and all("older missed" not in n for n in notes[1:])
 
 
 def test_the_pass_ran_every_day_of_a_weekend(tmp_path, conn):
@@ -455,8 +633,79 @@ def test_the_nightly_pass_marked_the_day_after_it_failed(tmp_path, conn, monkeyp
     data = tmp_path / "data"
     (data / "bars").mkdir(parents=True)
     monkeypatch.setattr(bm, "run_day", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
-    assert bm.maybe_run_nightly(conn, {"data_dir": str(data)}, now=SESSION.close + dt.timedelta(minutes=1)) is None
+    note = bm.maybe_run_nightly(conn, {"data_dir": str(data)}, now=SESSION.close + dt.timedelta(minutes=1))
+    assert note is not None and "attempt 1 of" in note
     assert bm.last_run_date(data) is None, "a failed pass must be tried again by the next cycle"
+
+
+def test_a_failed_move_write_marked_the_session_done(tmp_path, conn):
+    """R2: when the write fails the marker stays where it was (the next cycle tries again) and a ``write_failed`` coverage
+    row says so."""
+    data = _data_dir(tmp_path)
+    config = {"data_dir": str(data)}
+    conn.execute("ALTER TABLE big_move_record RENAME TO big_move_record_away")
+    note = bm.maybe_run_nightly(conn, config, now=SESSION.close + dt.timedelta(minutes=1))
+    assert note is not None and "attempt 1 of" in note and "the write failed" in note, note
+    assert bm.last_run_date(data) is None and _coverage(conn).status == "write_failed"
+    conn.execute("ALTER TABLE big_move_record_away RENAME TO big_move_record")
+    again = bm.maybe_run_nightly(conn, config, now=SESSION.close + dt.timedelta(minutes=2))
+    assert again is not None and "row(s) written" in again and bm.last_run_date(data) == DAY
+    assert _coverage(conn).status == "ran" and len(store.load_day(conn, DAY)) >= 2
+
+
+def test_a_deterministic_fault_was_retried_every_cycle_for_ever(tmp_path, conn, monkeypatch, caplog):
+    """R7: a failing pass is retried by the next cycle, but at most MAX_ATTEMPTS times per session; then it is given up (one
+    ERROR) and the marker moves on."""
+    data = tmp_path / "data"
+    (data / "bars").mkdir(parents=True)
+    calls = []
+
+    def boom(*a, **k):
+        calls.append(1)
+        raise RuntimeError("a deterministic fault")
+    monkeypatch.setattr(bm, "run_day", boom)
+    config = {"data_dir": str(data)}
+    now = SESSION.close + dt.timedelta(minutes=1)
+    notes = []
+    with caplog.at_level(logging.ERROR):
+        for minute in range(8):
+            notes.append(bm.maybe_run_nightly(conn, config, now=now + dt.timedelta(minutes=minute)))
+    assert len(calls) == bm.MAX_ATTEMPTS, f"the pass was tried {len(calls)} times"
+    assert [n for n in notes if n][-1].endswith(f"gave up after {bm.MAX_ATTEMPTS} attempts (the pass raised)"), notes
+    assert caplog.text.count("gave up on") == 1
+    assert bm.last_run_date(data) == DAY, "the marker did not move past a session given up on"
+    assert all(n is None for n in notes[bm.MAX_ATTEMPTS:]), notes
+
+
+def test_the_attempt_count_survived_a_restart(tmp_path, conn, monkeypatch):
+    data = tmp_path / "data"
+    (data / "bars").mkdir(parents=True)
+    monkeypatch.setattr(bm, "run_day", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    config = {"data_dir": str(data)}
+    now = SESSION.close + dt.timedelta(minutes=1)
+    bm.maybe_run_nightly(conn, config, now=now)
+    bm.maybe_run_nightly(conn, config, now=now + dt.timedelta(minutes=1))
+    bm._MEMORY.clear()                                                  # a restart: only the marker file is left
+    assert bm._read_state(data)["attempts"] == {DAY.isoformat(): 2}
+    last = bm.maybe_run_nightly(conn, config, now=now + dt.timedelta(minutes=2))
+    assert last is not None and "gave up" in last
+
+
+def test_a_marker_that_could_not_be_written_was_swallowed_and_the_pass_repeated(tmp_path, conn, caplog):
+    """R7: ``_mark_run`` swallowed OSError, so an unwritable data directory re-ran the whole pass every cycle with nothing
+    said. The error is logged and this process remembers the session as covered."""
+    data = tmp_path / "data"
+    (data / "bars").mkdir(parents=True)
+    config = {"data_dir": str(data)}
+    now = SESSION.close + dt.timedelta(minutes=1)
+    for name in ("big_moves_nightly.json",):
+        (data / name).mkdir()                                            # os.replace onto a directory fails
+    with caplog.at_level(logging.WARNING):
+        first = bm.maybe_run_nightly(conn, config, now=now)
+        second = bm.maybe_run_nightly(conn, config, now=now + dt.timedelta(minutes=1))
+    assert first is not None and second is None, "the pass ran again because its marker could not be written"
+    assert "could not be written" in caplog.text and "marker" in caplog.text
+    assert bm.last_run_date(data) == DAY
 
 
 # ------------------------------------------------------------------------------------------ the review line
@@ -469,14 +718,20 @@ def _row(**over):
     return store.BigMoveRow(**base)
 
 
+def _cov(status="ran", moves=0, tape_rows=390, detail=None):
+    return store.CoverageRow(day=DAY, ran_at=OPEN + dt.timedelta(hours=7), status=status, moves=moves, tape_rows=tape_rows,
+                             detail=detail)
+
+
 def test_the_review_had_no_line_on_the_big_moves():
     text = "\n".join(er.big_move_lines([
         _row(),
         _row(trigger="sigma5m", sigma_mult=3.4, move_pct=1.1, triggered_at=OPEN + dt.timedelta(minutes=60),
              started_at=OPEN + dt.timedelta(minutes=55), spot_plus_30m=None, spot_plus_30m_at=None),
         _row(quality="degraded", triggered_at=OPEN + dt.timedelta(minutes=300), started_at=OPEN + dt.timedelta(minutes=270)),
-    ]))
+    ], _cov(moves=3)))
     assert "3 big fast move(s)" in text and "2 clean" in text and "1 degraded" in text, text
+    assert "the pass ran and read 390 stored bars" in text, text
     assert "up 5.4% in 30 min" in text and "3.4 sigma" in text, text
     assert "next 30 minutes -0.5%" in text, text
     assert "next 30 minutes not known" in text, text
@@ -484,28 +739,71 @@ def test_the_review_had_no_line_on_the_big_moves():
     assert "an outage is not a market condition" in text, text
 
 
-def test_a_day_with_no_big_move_said_so_and_an_unread_table_said_unread(tmp_path):
-    assert "no big fast move recorded" in "\n".join(er.big_move_lines([]))
+def test_the_review_said_the_same_for_a_quiet_day_a_day_not_run_and_a_failed_write():
+    """R2: an empty day means three different things and the line says which."""
+    quiet = "\n".join(er.big_move_lines([], _cov()))
+    assert "the pass ran and read 390 stored bars and found none" in quiet, quiet
+    never = "\n".join(er.big_move_lines([], None))
+    assert "no coverage row" in never and "not a measured zero" in never, never
+    failed = "\n".join(er.big_move_lines([], _cov(status="write_failed", moves=2)))
+    assert "the write failed" in failed and "2 move(s)" in failed and "none is on record" in failed, failed
+    no_tape = "\n".join(er.big_move_lines([], _cov(status="no_tape", moves=None, tape_rows=0, detail="no stored tape")))
+    assert "not covered, no usable stored tape: no stored tape" in no_tape and "either way" in no_tape, no_tape
+    unread = "\n".join(er.big_move_lines([], None, coverage_unread=True))
+    assert "coverage could not be read" in unread and "found none" not in unread, unread
     assert "could not be read" in "\n".join(er.big_move_lines(None))
 
+
+def test_a_day_with_no_big_move_said_so_and_an_unread_table_said_unread(tmp_path):
     def fill(c):
         c.execute("DROP TABLE big_move_record")
+        c.execute("DROP TABLE big_move_coverage")
     ro = er.open_readonly(seed(make_ledger(tmp_path / "x.sqlite3"), fill))
     try:
         review = er.build_review(ro, DAY, now=AFTER_CLOSE, snapshot_times=[OPEN + dt.timedelta(minutes=i) for i in range(5)],
                                  bar_set=None)
     finally:
         ro.close()
-    assert "big_move_record" in review.failed_reads
+    assert "big_move_record" in review.failed_reads and "big_move_coverage" in review.failed_reads
+    assert any("could not be read" in line for line in review.big_moves)
 
 
 def test_the_report_carried_the_big_move_line(tmp_path):
     def fill(c):
         store.record_moves(c, [_row()])
+        store.record_coverage(c, DAY, status="ran", moves=1, tape_rows=390, detail=None, ran_at=OPEN + dt.timedelta(hours=7))
     ro = er.open_readonly(seed(make_ledger(tmp_path / "y.sqlite3"), fill))
     try:
         review = er.build_review(ro, DAY, now=AFTER_CLOSE, snapshot_times=[OPEN + dt.timedelta(minutes=i, seconds=5)
                                                                            for i in range(390)], bar_set=None)
     finally:
         ro.close()
-    assert "1 big fast move(s)" in er.render_markdown(review)
+    text = er.render_markdown(review)
+    assert "1 big fast move(s)" in text and "the pass ran and read 390 stored bars" in text
+
+
+def test_a_quiet_day_the_pass_ran_read_as_a_day_with_no_record_in_the_report(tmp_path):
+    def fill(c):
+        store.record_coverage(c, DAY, status="ran", moves=0, tape_rows=390, detail=None, ran_at=OPEN + dt.timedelta(hours=7))
+    ro = er.open_readonly(seed(make_ledger(tmp_path / "z.sqlite3"), fill))
+    try:
+        review = er.build_review(ro, DAY, now=AFTER_CLOSE, snapshot_times=[OPEN + dt.timedelta(minutes=i, seconds=5)
+                                                                           for i in range(390)], bar_set=None)
+    finally:
+        ro.close()
+    assert "found none" in "\n".join(review.big_moves), review.big_moves
+
+
+# ------------------------------------------------------------------------------------------ the coverage store
+def test_the_coverage_row_took_a_word_it_does_not_define_or_a_naive_stamp(conn):
+    stamp = OPEN + dt.timedelta(hours=7)
+    assert store.record_coverage(conn, DAY, status="fine", moves=0, tape_rows=1, detail=None, ran_at=stamp) is False
+    assert store.record_coverage(conn, DAY, status="ran", moves=0, tape_rows=1, detail=None,
+                                 ran_at=dt.datetime(2026, 11, 18, 17, 0)) is False
+    assert _coverage(conn) is None
+    assert store.record_coverage(conn, DAY, status="ran", moves=None, tape_rows=None, detail="x" * 999, ran_at=stamp)
+    got = _coverage(conn)
+    assert got.moves is None and got.tape_rows is None, "unknown was stored as zero"
+    assert len(got.detail) == store.COVERAGE_DETAIL_CHARS
+    conn.execute("DROP TABLE big_move_coverage")
+    assert store.record_coverage(conn, DAY, status="ran", moves=0, tape_rows=0, detail=None, ran_at=stamp) is False

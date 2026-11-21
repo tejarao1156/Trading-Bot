@@ -59,6 +59,8 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "BigMove",
+    "DayPass",
+    "OpenLot",
     "TapeDay",
     "detect",
     "last_run_date",
@@ -67,6 +69,7 @@ __all__ = [
     "maybe_run_nightly",
     "minute_scale",
     "quality_of",
+    "read_open_long_term_lots",
     "run_day",
 ]
 
@@ -82,6 +85,16 @@ MIN_PRIOR_RETURNS = 380
 what a normal 5 minutes is."""
 MAX_TAPE_HOLES = 2
 """Missing minutes inside a move's window and next 30 minutes beyond which the tape is not trusted."""
+MIN_TAPE_BARS = 60
+"""Fewer stored bars than this is "too short to judge" (``no_tape`` in the coverage record): a 30-minute window and the next
+30 minutes need an hour of tape before any move can be read."""
+MAX_ATTEMPTS = 3
+"""Attempts the pass makes at one session before it gives up on it (a pass that fails is retried by the next cycle; a
+deterministic fault must not be retried, and logged, every minute for ever)."""
+MAX_CATCH_UP_SESSIONS = 5
+"""How many missed closed sessions a restart makes up. Older ones are left (and said)."""
+BAR_MIN = 1
+"""A bar's close is this many minutes after its open stamp: a move is knowable then, not at its stamp."""
 STATE_FILE = "big_moves_nightly.json"
 
 
@@ -245,54 +258,140 @@ def quality_of(move: BigMove, windows: Sequence[Any] | None, tape_times: Sequenc
     return "degraded" if expected - present > MAX_TAPE_HOLES else "clean"
 
 
-def long_term_action(trips: Sequence[Any] | None, move: BigMove) -> str | None:
-    """What ``long_term`` did from the move's trigger to :data:`FORWARD_MIN` minutes after it, from the ledger's round
-    trips: a lot it opened (side, time, and whether that was with or against the move), one it closed, one it held
-    through. ``None`` when the trips could not be read (unknown is not "did nothing")."""
+@dataclass(frozen=True, slots=True)
+class OpenLot:
+    """A ``long_term`` lot that is still open: its contract and when it was opened (``None`` when the ledger's stamp could
+    not be placed)."""
+
+    occ_symbol: str
+    opened_at: dt.datetime | None
+
+
+def read_open_long_term_lots(conn: sqlite3.Connection) -> list[OpenLot] | None:
+    """The ``long_term`` lots still open in the ledger, from its ``long_term_fills`` view (``read_round_trips`` returns
+    CLOSED trips only, so a lot still open when the pass runs, for example a same-day sale that did not fill, is read here).
+    A contract is open while its entry fills exceed its exit fills; its open time is the first entry fill after the last
+    moment it was flat. ``None`` when the ledger could not be read (unknown is not "none open"). Read only."""
+    try:
+        rows = conn.execute(
+            "SELECT c.occ_symbol, f.qty, f.filled_at FROM long_term_fills f "
+            "JOIN option_contract c ON c.contract_id = f.contract_id ORDER BY f.fill_id").fetchall()
+    except sqlite3.Error as exc:
+        log.warning("big moves: the open long_term lots could not be read: %s", exc)
+        return None
+    held: dict[str, int] = {}
+    opened: dict[str, dt.datetime | None] = {}
+    for occ_symbol, qty, filled_at in rows:
+        try:
+            when: dt.datetime | None = dt.datetime.fromisoformat(filled_at)
+        except (TypeError, ValueError):
+            when = None
+        if when is not None and when.tzinfo is None:
+            when = None                                    # a naive stamp is not placed by guessing a zone
+        before = held.get(occ_symbol, 0)
+        held[occ_symbol] = before + int(qty or 0)
+        if before <= 0 < held[occ_symbol]:
+            opened[occ_symbol] = when
+    return [OpenLot(occ, opened.get(occ)) for occ, n in sorted(held.items()) if n > 0]
+
+
+def long_term_action(trips: Sequence[Any] | None, move: BigMove, *, open_lots: Sequence[OpenLot] | None) -> str | None:
+    """What ``long_term`` did in the 30 minutes after the move was KNOWABLE, from the ledger.
+
+    The window opens at the bar's close (:data:`BAR_MIN` minute after the trigger's open stamp: a lot opened inside that
+    minute was opened before the move could be seen) and runs :data:`FORWARD_MIN` minutes. Closed trips say a lot it opened
+    (side, time, with or against the move), one it closed, one it held through; ``open_lots`` (from
+    :func:`read_open_long_term_lots`) says the same of a lot that is still open, as an open lot. ``None`` when the trips
+    could not be read (unknown is not "did nothing"); with ``open_lots`` unread the text says so instead of claiming no lot."""
     if trips is None:
         return None
     from tbot.data.chain import parse_occ_symbol
 
-    start, end = move.triggered_at, move.triggered_at + dt.timedelta(minutes=FORWARD_MIN)
+    start = move.triggered_at + dt.timedelta(minutes=BAR_MIN)
+    end = start + dt.timedelta(minutes=FORWARD_MIN)
+
+    def side_of(occ_symbol: str) -> str:
+        try:
+            return "call" if parse_occ_symbol(occ_symbol)[2] == "C" else "put"
+        except ValueError:
+            return "contract"
+
+    def with_move(side: str) -> str:
+        return "with" if (side == "call") == (move.direction == "up") else "against"
+
     notes: list[str] = []
     for trip in sorted(trips, key=lambda t: t.opened_at):
         if (getattr(trip, "why_bought", None) or {}).get("strategy") != "long_term":
             continue
-        try:
-            side = "call" if parse_occ_symbol(trip.occ_symbol)[2] == "C" else "put"
-        except ValueError:
-            side = "contract"
-        with_move = (side == "call") == (move.direction == "up")
-        opened_in, closed_in = start <= trip.opened_at <= end, start <= trip.closed_at <= end
-        if opened_in:
-            notes.append(f"opened a {side} at {trip.opened_at.astimezone(ET):%H:%M} "
-                         f"({'with' if with_move else 'against'} the move)")
-        if closed_in:
+        side = side_of(trip.occ_symbol)
+        if start <= trip.opened_at <= end:
+            notes.append(f"opened a {side} at {trip.opened_at.astimezone(ET):%H:%M} ({with_move(side)} the move)")
+        if start <= trip.closed_at <= end:
             notes.append(f"closed a {side} at {trip.closed_at.astimezone(ET):%H:%M}")
         if trip.opened_at < start and trip.closed_at > end:
-            notes.append(f"held a {side} through ({'with' if with_move else 'against'} the move)")
+            notes.append(f"held a {side} through ({with_move(side)} the move)")
+    for lot in open_lots or ():
+        side = side_of(lot.occ_symbol)
+        if lot.opened_at is None:
+            notes.append(f"an open {side} lot of unknown open time")
+        elif lot.opened_at > end:
+            continue
+        elif lot.opened_at >= start:
+            notes.append(f"opened a {side} at {lot.opened_at.astimezone(ET):%H:%M} ({with_move(side)} the move), still open")
+        else:
+            notes.append(f"held a {side} through ({with_move(side)} the move), still open")
+    unread = "" if open_lots is not None else "; open lots were not read"
     if not notes:
+        if open_lots is None:
+            return "no closed long_term lot opened, closed or held in the window; open lots were not read"
         return "no long_term lot opened, closed or held in the window"
     counted = Counter(notes)
-    return "; ".join(note if n == 1 else f"{note} x{n}" for note, n in counted.items())
+    return "; ".join(note if n == 1 else f"{note} x{n}" for note, n in counted.items()) + unread
+
+
+@dataclass(frozen=True, slots=True)
+class DayPass:
+    """What one session's pass did: the status written to ``big_move_coverage`` (``ran``, ``no_tape``, ``write_failed``),
+    the moves found, the rows written (``None`` when the ledger could not be written), the stored bars read and a one-line
+    note."""
+
+    day: dt.date
+    status: str
+    found: int | None
+    written: int | None
+    tape_rows: int | None
+    note: str
 
 
 def run_day(conn: sqlite3.Connection, bars_dir: str | Path, day: dt.date, *, windows: Sequence[Any] | None,
-            trips: Sequence[Any] | None) -> tuple[int, str]:
-    """Detect and record one session's big moves. Returns ``(rows written, a one-line note)``. Never raises.
+            trips: Sequence[Any] | None, open_lots: Sequence[OpenLot] | None = None,
+            now: dt.datetime | None = None) -> DayPass:
+    """Detect and record one session's big moves, and leave its coverage row (``ran``, ``no_tape`` or ``write_failed``:
+    R2 of the wave-2 review, so an empty day in ``big_move_record`` can be told from a day the pass did not cover). Never
+    raises (the ledger writes log their own failures).
 
     The tape is ``bars_dir / f"webull-{day}.jsonl"``; the scale comes from the previous :data:`PRIOR_SESSIONS`
-    sessions' files of the same source. A day with no tape, or a tape that mixes tiers, writes nothing and says so."""
+    sessions' files of the same source. A session with no tape, a tape that mixes tiers or one shorter than
+    :data:`MIN_TAPE_BARS` is ``no_tape``: no move is claimed either way."""
+    stamp = now if now is not None and now.tzinfo is not None else dt.datetime.now(dt.UTC)
     session = session_for(day)
     if session is None:
-        return 0, f"{day}: not a session"
+        return DayPass(day, "no_tape", None, None, None, f"{day}: not a session")
     folder = Path(bars_dir)
+
+    def no_tape(why: str, rows: int | None) -> DayPass:
+        store.record_coverage(conn, day, status="no_tape", moves=None, tape_rows=rows, detail=why, ran_at=stamp)
+        return DayPass(day, "no_tape", None, None, rows, f"{day}: {why}")
+
     try:
         today = load_final_closes(folder / f"webull-{day.isoformat()}.jsonl", session=session)
     except MixedTapeSources as exc:
-        return 0, f"{day}: tape refused ({exc})"
+        return no_tape(f"tape refused ({exc})", None)
     if not today.closes:
-        return 0, f"{day}: no stored tape, so no move is read"
+        return no_tape("no stored tape, so no move is read", 0)
+    if len(today.closes) < MIN_TAPE_BARS:
+        return no_tape(f"the stored tape has {len(today.closes)} bars, too few to judge (at least {MIN_TAPE_BARS})",
+                       len(today.closes))
     prior: list[tuple[tuple[dt.datetime, float], ...]] = []
     cursor, looked = day, 0
     while len(prior) < PRIOR_SESSIONS and looked < 14:
@@ -315,67 +414,133 @@ def run_day(conn: sqlite3.Connection, bars_dir: str | Path, day: dt.date, *, win
         move_pct=m.move_pct, sigma_mult=m.sigma_mult, spot_at_trigger=m.spot_at_trigger,
         spot_plus_30m=m.spot_plus_30m, spot_plus_30m_at=m.spot_plus_30m_at,
         quality=quality_of(m, windows, times), tape_source=today.source,
-        long_term_action=long_term_action(trips, m)) for m in moves]
+        long_term_action=long_term_action(trips, m, open_lots=open_lots)) for m in moves]
     written = store.record_moves(conn, rows)
     note = (f"{day}: {len(moves)} big move(s) on {len(today.closes)} bars"
-            + ("" if scale is not None else "; the 1-minute scale is unknown (too few prior sessions), so no sigma5m move was read"))
-    return written, note
+            + ("" if scale is not None else
+               "; the 1-minute scale is unknown (too few prior sessions), so no sigma5m move was read"))
+    if written is None:
+        store.record_coverage(conn, day, status="write_failed", moves=len(moves), tape_rows=len(today.closes),
+                              detail=f"{len(moves)} move(s) found and not written", ran_at=stamp)
+        return DayPass(day, "write_failed", len(moves), None, len(today.closes), note + "; the write failed")
+    store.record_coverage(conn, day, status="ran", moves=len(moves), tape_rows=len(today.closes),
+                          detail=None if scale is not None else "the 1-minute scale was unknown: no sigma5m move was read",
+                          ran_at=stamp)
+    return DayPass(day, "ran", len(moves), written, len(today.closes), note)
 
 
-def last_run_date(data_dir: str | Path) -> dt.date | None:
-    """The market date this pass last ran for, from its own once-a-day marker, or ``None``."""
+# ------------------------------------------------------------------------------------------ the once-a-session pass
+_MEMORY: dict[str, dict[str, Any]] = {}
+"""The pass's state as this process knows it, by data directory. The marker file is the record that survives a restart; this
+keeps a marker that could not be written from being retried every cycle for the rest of the process's life."""
+
+
+def _empty_state() -> dict[str, Any]:
+    return {"last_run_date": None, "attempts": {}}
+
+
+def _read_state(data_dir: str | Path) -> dict[str, Any]:
+    """The pass's state: the marker file and this process's memory, whichever is further on (the later ``last_run_date``,
+    the larger attempt count per session)."""
+    state = _empty_state()
+    sources: list[Mapping[str, Any]] = []
     try:
         raw = json.loads((Path(data_dir) / STATE_FILE).read_text(encoding="utf-8"))
-        return dt.date.fromisoformat(str(raw.get("last_run_date")))
-    except (OSError, ValueError, TypeError, AttributeError):
-        return None
+        if isinstance(raw, dict):
+            sources.append(raw)
+    except (OSError, ValueError, TypeError):
+        pass
+    sources.append(_MEMORY.get(str(data_dir), {}))
+    for raw in sources:
+        try:
+            when = dt.date.fromisoformat(str(raw.get("last_run_date")))
+        except (ValueError, TypeError):
+            when = None
+        if when is not None and (state["last_run_date"] is None or when > state["last_run_date"]):
+            state["last_run_date"] = when
+        attempts = raw.get("attempts")
+        if isinstance(attempts, dict):
+            for day, n in attempts.items():
+                if isinstance(day, str) and isinstance(n, int) and n > state["attempts"].get(day, 0):
+                    state["attempts"][day] = n
+    return state
 
 
-def _mark_run(data_dir: str | Path, day: dt.date) -> None:
-    import contextlib
+def _write_state(data_dir: str | Path, state: Mapping[str, Any]) -> bool:
+    """Keep the state in memory and write the marker file. A write error is REPORTED (logged), not swallowed; the memory
+    copy still stops the pass from being repeated in this process."""
     import os
     import tempfile
 
+    payload = {"last_run_date": None if state["last_run_date"] is None else state["last_run_date"].isoformat(),
+               "attempts": dict(state["attempts"])}
+    _MEMORY[str(data_dir)] = payload
     path = Path(data_dir) / STATE_FILE
-    with contextlib.suppress(OSError):
+    try:
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=STATE_FILE + ".")
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump({"last_run_date": day.isoformat()}, handle)
+            json.dump(payload, handle)
         os.replace(tmp, path)
+    except OSError as exc:
+        log.warning("big moves: the once-a-day marker %s could not be written (%s); this process will not repeat the "
+                    "pass, a restart may", path, exc)
+        return False
+    return True
 
 
-def _latest_closed_session(now: dt.datetime) -> dt.date | None:
-    """The date of the most recent session that has closed at ``now`` (within the last 10 days), or ``None``."""
+def last_run_date(data_dir: str | Path) -> dt.date | None:
+    """The market date the pass has covered up to (the marker file or this process's memory, the later), or ``None``."""
+    return _read_state(data_dir)["last_run_date"]
+
+
+def _closed_sessions(after: dt.date | None, now: dt.datetime) -> list[dt.date]:
+    """The sessions that have closed at ``now`` and come after ``after`` (all of the last 10 days when ``after`` is
+    ``None``), oldest first."""
     day = now.astimezone(ET).date()
-    for _ in range(10):
+    out: list[dt.date] = []
+    for _ in range(14):
         session = session_for(day)
-        if session is not None and session.close <= now:
-            return day
+        if session is not None and session.close <= now and (after is None or day > after):
+            out.append(day)
         day -= dt.timedelta(days=1)
-    return None
+    return sorted(out)
 
 
 def maybe_run_nightly(conn: sqlite3.Connection, config: Mapping[str, Any], *, now: dt.datetime) -> str | None:
-    """Once per session, after its close, record that session's big moves. Returns the pass's one-line note, or ``None``
-    when nothing is due (no session has closed yet that this pass has not covered). Never raises.
+    """Cover the next closed session this pass has not covered. Returns the pass's one-line note, or ``None`` when nothing
+    is due. Never raises: a naive ``now`` is an error that is logged and covers nothing (never read as UTC), and any other
+    fault is logged and leaves the session to be retried.
 
-    The session is the most recent one whose close has passed: at 16:05 it is today's; at 07:05 the next morning, after a
-    restart overnight, it is yesterday's (a pass missed at the close is made up, as the review is run for a missed day),
-    and over a weekend it is Friday's, once. Called from ``Application._run_big_moves_nightly`` (hunk H9), which logs the
-    note at INFO and does nothing else. The once-a-day marker (``big_moves_nightly.json`` in the data directory) is written
-    only after the pass ran, so a pass that failed is tried again by the next cycle. Reads the ledger and the stored tape;
-    writes only ``big_move_record`` and the marker."""
-    if now.tzinfo is None:
-        raise ValueError("maybe_run_nightly: now must be tz-aware")
-    target = _latest_closed_session(now)
-    if target is None:
-        return None
-    data_dir = config.get("data_dir") or str(Path.home() / ".trading-bot")
-    done = last_run_date(data_dir)
-    if done is not None and done >= target:
-        return None
+    **Every missed closed session is covered, oldest first, one per call** (at most the last
+    :data:`MAX_CATCH_UP_SESSIONS`; with no marker yet, only the latest): at 16:05 the session is today's; after a restart
+    that lost one or more closes, each later call covers the next, so a pass missed at a close is made up and no call costs
+    more than one session's tape. Older sessions than the last five are left, and the note says so. **Attempts are capped:**
+    a pass that fails (an exception, or the moves could not be written) leaves the marker where it was and is retried by the
+    next cycle, at most :data:`MAX_ATTEMPTS` times per session; then it is given up (logged at ERROR once) and the marker
+    moves on, so a deterministic fault is not retried every minute. A marker that cannot be written is logged, and the memory
+    copy keeps this process from repeating a covered session. Called from ``Application._run_big_moves_nightly`` (hunk H9),
+    which logs the note at INFO and does nothing else. Reads the ledger and the stored tape; writes only ``big_move_record``,
+    ``big_move_coverage`` and the marker."""
+    target: dt.date | None = None
     try:
+        if now.tzinfo is None:
+            log.error("big moves: the pass was called with a naive clock; nothing is covered (a naive time is never read "
+                      "as UTC)")
+            return None
+        data_dir = config.get("data_dir") or str(Path.home() / ".trading-bot")
+        state = _read_state(data_dir)
+        done = state["last_run_date"]
+        pending = _closed_sessions(done, now)
+        if not pending:
+            return None
+        skipped = 0
+        if done is None:
+            pending = pending[-1:]
+        elif len(pending) > MAX_CATCH_UP_SESSIONS:
+            skipped = len(pending) - MAX_CATCH_UP_SESSIONS
+            pending = pending[-MAX_CATCH_UP_SESSIONS:]
+        target = pending[0]
         from tbot.storage.roundtrips import read_round_trips
         from tbot.storage.shadow import all_degraded_windows
 
@@ -385,9 +550,39 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: Mapping[str, Any], *, no
             windows = None
         read = read_round_trips(conn)
         trips = None if read is None else read[0]
-        written, note = run_day(conn, Path(data_dir) / "bars", target, windows=windows, trips=trips)
+        result = run_day(conn, Path(data_dir) / "bars", target, windows=windows, trips=trips,
+                         open_lots=read_open_long_term_lots(conn), now=now)
     except Exception:
         log.exception("big moves: the nightly record failed; trading unaffected")
+        return _count_failed_attempt(config, "the pass raised", target=target)
+    if result.status == "write_failed":
+        return _count_failed_attempt(config, result.note, target=target)
+    state["last_run_date"] = target
+    state["attempts"].pop(target.isoformat(), None)
+    _write_state(data_dir, state)
+    tail = f"; {skipped} older missed session(s) not covered" if skipped else ""
+    return f"{result.note}; {result.written or 0} row(s) written{tail}"
+
+
+def _count_failed_attempt(config: Mapping[str, Any], why: str, *, target: dt.date | None) -> str | None:
+    """One failed attempt at ``target``: counted (marker file and memory), and given up after :data:`MAX_ATTEMPTS`, when the
+    marker moves past the session so the pass is not retried every cycle. ``None`` when no session was chosen yet. Never
+    raises."""
+    if target is None:
         return None
-    _mark_run(data_dir, target)
-    return f"{note}; {written} row(s) written"
+    try:
+        data_dir = config.get("data_dir") or str(Path.home() / ".trading-bot")
+        state = _read_state(data_dir)
+        key = target.isoformat()
+        n = state["attempts"].get(key, 0) + 1
+        state["attempts"][key] = n
+        if n >= MAX_ATTEMPTS:
+            log.error("big moves: gave up on %s after %d attempts (%s); the session has no big-move record", key, n, why)
+            state["last_run_date"] = target
+            _write_state(data_dir, state)
+            return f"{key}: gave up after {n} attempts ({why})"
+        _write_state(data_dir, state)
+        return f"{key}: attempt {n} of {MAX_ATTEMPTS} failed ({why}); the next cycle tries again"
+    except Exception:
+        log.exception("big moves: could not count a failed attempt")
+        return None
