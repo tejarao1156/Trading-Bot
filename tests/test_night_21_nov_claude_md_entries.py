@@ -1445,3 +1445,22 @@ def test_the_macd_rsi_paper_values_were_called_the_defaults_when_paper_runs_six_
                   "`macd_rsi_last_signal_min` 385 and `macd_rsi_max_fires_per_day` 15"):
         assert words in entry, words
     assert "the paper values above are the built-in defaults" not in entry
+
+
+def test_the_chart_gate_text_said_ten_minutes_bind_and_named_one_of_two_rollback_rows():
+    """T9: the re-entry wait is the smaller of the two gaps, one minute on paper; the rollback is two rows."""
+    from tbot import config as cfg
+
+    assert cfg.CHART_GATE_ROLLBACK == {"chart_gate_enabled": False, "drive_refire_directional": False}
+    assert cfg.DEFAULTS["drive_refire_directional"] is True
+    assert (cfg.DEFAULTS["drive_refire_min_gap_min"], cfg.DEFAULTS["drive_refire_gap_chart_agrees_min"]) == (1.0, 10.0)
+    assert "NEVER longer than the base" in _source("src/tbot/shadow_learning/compute/opening_drive.py")
+    entry = NIGHT["five"]
+    for words in ("waits `drive_refire_min_gap_min`, or `drive_refire_gap_chart_agrees_min` (10 minutes) when that "
+                  "is shorter, if the gate is on and has just passed",
+                  "so the wait is one minute and the 10-minute number does not bind; on prod it is 30 and the gate "
+                  "is off",
+                  "the two rows of `CHART_GATE_ROLLBACK`, `chart_gate_enabled` false and "
+                  "`drive_refire_directional` false"):
+        assert words in entry, words
+    assert "(10 minutes) when the gate is on and has just passed, 30 otherwise" not in entry

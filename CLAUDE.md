@@ -2535,13 +2535,15 @@ fails if a cited `src/` file is missing.
   refuses). Paper ships `record` since 14 Oct on his words of 13 Oct, 20:20:35 ET: "If it is not able to buy,
   then there's an issue with your thing, right?" and the measured replay in the code's note (the veto
   proposed 36% to 51% fewer entries, refused 70% of the readable ones and passed the entries that did
-  worse): a decision, not a finding. A re-entry after a fire waits `drive_refire_gap_chart_agrees_min` (10
-  minutes) when the gate is on and has just passed, 30 otherwise; `drive_refire_min_move_change` is 0.003 and
-  `drive_refire_min_move_change_when_chart_agrees` 0.0015. **Paper only, and enforced:** `CHART_GATE_PINNED`
+  worse): a decision, not a finding. A re-entry after a fire waits `drive_refire_min_gap_min`, or
+  `drive_refire_gap_chart_agrees_min` (10 minutes) when that is shorter, if the gate is on and has just
+  passed. On paper `drive_refire_min_gap_min` is 1.0 (DRIVE-TRIGGER below), so the wait is one minute and the
+  10-minute number does not bind; on prod it is 30 and the gate is off. `drive_refire_min_move_change` is
+  0.003 and `drive_refire_min_move_change_when_chart_agrees` 0.0015. **Paper only, and enforced:** `CHART_GATE_PINNED`
   holds a prod profile at `chart_gate_enabled` false, `chart_gate_mode` `veto`, the gap 30, both move-change
-  numbers 0.003 and `drive_refire_directional` false. **Rollback:** the row `chart_gate_mode` `veto`, or
-  `chart_gate_enabled` false, then a restart; `CHART_GATE_ROLLBACK` keeps its rows through a bare
-  `config_sync --apply`. **Not claimed:** the code says it: "**No chart indicator has been shown to have an
+  numbers 0.003 and `drive_refire_directional` false. **Rollback:** the row `chart_gate_mode` `veto`, or the two
+  rows of `CHART_GATE_ROLLBACK`, `chart_gate_enabled` false and `drive_refire_directional` false, then a
+  restart; `CHART_GATE_ROLLBACK` keeps its rows through a bare `config_sync --apply`. **Not claimed:** the code says it: "**No chart indicator has been shown to have an
   edge on this bot's trades**". The code also quotes "We can increase number of trades, right?" as his.
   It is in the transcript, in a message he sent while a turn ran (13 Oct 2026, 13:20:37 ET): "There's no
   fixed profit. We can increase number of trades, right? Even if we get 23 dollars profit, and if we do 10
