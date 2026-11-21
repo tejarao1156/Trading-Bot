@@ -3,6 +3,7 @@
 Each test runs the served script in node (tests/page_harness.py) or reads the served payload.
 """
 import datetime as dt
+import re
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -220,3 +221,24 @@ __out={slow, failed, stopped: {head: stripWatch.head, cls: stripWatch.cls}};
     assert "waiting on the API" in out["slow"]["text"] and out["slow"]["cls"] == "warn"
     assert out["failed"]["head"] == "PAGE NOT CURRENT" and out["failed"]["cls"] == "dead"
     assert out["stopped"]["head"] == "PAGE NOT CURRENT" and out["stopped"]["cls"] == "dead"
+
+
+# ------------------------------------------------------------------ UI-N17
+def test_an_unparsed_reply_was_shown_as_discussion(tmp_path):
+    """Two of the three paid models' replies did not parse and the board stored the raw text, which
+    the console drew as the discussion: `{"": "Discussion of ...", "": "Summary of Findings"}`, `{}`."""
+    day = {"market_date": "2026-11-19", "discussion": {"prior_note": None, "replies": [
+        {"model_id": "m1", "text": '{"": "Discussion of opening_drive Strategy", "": "Summary of Findings"}'},
+        {"model_id": "m2", "text": "{}"},
+        {"model_id": "m3", "text": '{"": {"": ""}, "": {"": ""}}'},
+        {"model_id": "m4", "text": "The strategy took no trade; the gate was not too strict."},
+        {"model_id": "m5", "text": '{"verdict": "keep"'},       # cut off: still not prose
+        {"model_id": "m6", "text": ""}]}}
+    out = _run(tmp_path, f"__out=lcDayRowHtml('opening_drive', {js(day)}, false, null);")
+    for model in ("m1", "m2", "m3", "m5", "m6"):
+        reply = out.split(f"<b>{model}</b>")[1].split("</div>")[0]
+        assert "reply did not parse" in reply, f"{model}: an unparsed reply was drawn as the discussion"
+    m4 = out.split("<b>m4</b>")[1].split("</div>")[0]
+    assert "The strategy took no trade" in m4 and "did not parse" not in m4, "a real reply was hidden"
+    visible = re.sub(r'title="[^"]*"', "", out.split("<details>")[1])
+    assert "{" not in visible and "&quot;" not in visible, f"raw JSON is still drawn as text: {visible}"

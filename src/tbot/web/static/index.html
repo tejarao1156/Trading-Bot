@@ -8653,6 +8653,20 @@ function lcPromotionsText(promos){
   return promos.map(p=>esc(p.key||"?")+": "+Number(p.old_value)+" → "+Number(p.new_value))
     .join("; ");
 }
+// UI-N17 (20 Nov 2026): the board stores a model's raw reply when it does not parse, and the console drew
+// it as the discussion: {"": "Discussion of ...", "": "Summary of Findings"}, {}, {"": {"": ""}}. A reply
+// that is empty, or looks like JSON but is an empty object, has an empty key, holds only empty values or
+// does not parse, is "did not parse". Prose is never judged.
+function replyUnparsed(text){
+  const t=String(text==null?"":text).trim();
+  if(!t) return true;
+  if(t[0]!=="{") return false;
+  let o; try{ o=JSON.parse(t); }catch(e){ return true; }
+  if(o==null||typeof o!=="object"||Array.isArray(o)) return false;
+  const keys=Object.keys(o);
+  if(!keys.length||keys.includes("")) return true;
+  return Object.values(o).every(v=>v===""||v==null||(typeof v==="object"&&replyUnparsed(JSON.stringify(v))));
+}
 function lcDayRowHtml(strategy,day,isToday,gate){
   const trades = day.trades_today==null ? "—" : Number(day.trades_today);
   const reviewVerdict = day.review ? drQuestionHtml(day.review.trades_question)
@@ -8666,7 +8680,9 @@ function lcDayRowHtml(strategy,day,isToday,gate){
   if(priorNote) detailBits.push('<div class="muted" style="font-size:10px">continuing from a '
     +'prior day\'s note: &ldquo;'+esc(priorNote)+'&rdquo;</div>');
   detailBits.push(replies.length
-    ? replies.map(r=>`<div><b>${esc(r.model_id||"?")}</b>: ${esc(r.text||"")}</div>`).join("")
+    ? replies.map(r=>replyUnparsed(r.text)
+        ? `<div class="muted"><b>${esc(r.model_id||"?")}</b>: <span title="${esc(String(r.text||"").slice(0,300))}">reply did not parse (the model's raw reply is kept on the board)</span></div>`
+        : `<div><b>${esc(r.model_id||"?")}</b>: ${esc(r.text||"")}</div>`).join("")
     : '<div class="muted">no discussion recorded</div>');
   return `<tr><td class="muted" style="font-size:10px">${esc(day.market_date||"—")}</td>`
     +`<td>${esc(strategy)}</td>`
