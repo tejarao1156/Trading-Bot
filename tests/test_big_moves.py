@@ -925,3 +925,14 @@ def test_the_pass_read_the_shared_connection_without_the_lock(tmp_path, conn, mo
     monkeypatch.setattr(bm, "write_lock", direct)
     monkeypatch.setattr(bm, "read_open_long_term_lots", real_lots)
     assert bm.read_open_long_term_lots(conn) == [] and direct.entered >= 1
+
+
+def test_the_open_lots_were_not_read_suffix_was_dropped():
+    """N2: when the open lots could not be read, a text that names a lot must still say they were not read (R4c of the
+    reviewer's mutants: the suffix could be removed and every test passed)."""
+    move = bm.detect(_closes(DAY, _jump(_noise(390), at=200, minutes=25, pct=6.0)), scale=0.0004)[0]
+    t = _knowable(move)
+    trips = [_trip("TSLA261218P00330000", t + dt.timedelta(minutes=4), t + dt.timedelta(minutes=50))]
+    text = bm.long_term_action(trips, move, open_lots=None)
+    assert text.startswith("opened a put at") and text.endswith("; open lots were not read"), text
+    assert "open lots were not read" not in bm.long_term_action(trips, move, open_lots=[])
