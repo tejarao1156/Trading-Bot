@@ -1,0 +1,41 @@
+base (live rows) 2026-11-18 2 -324
+base (live rows) 2026-11-19 6 131
+base (live rows) 2026-11-20 8 887
+SUMMARY base (live rows) n 16 net 694 wins 12 worst -196 per day [-324, 131, 887] stops 3 targets 9 sess 4 max deployed 1897 max lots 2
+          day                  occ right                          entry_t  entry_px        cost                           exit_t    exit_px       reason         net  dte   delta       spr
+0  2026-11-20  TSLA261218P00305000     P 2026-11-20 15:13:41.958450+00:00  4.151101  415.110093 2026-11-20 15:24:45.008603+00:00   4.825697       target   67.329625   28 -0.1170  0.036810
+1  2026-11-20  TSLA261218P00330000     P 2026-11-20 14:38:35.319353+00:00  8.486090  848.609031 2026-11-20 15:25:40.698899+00:00   9.850000       target  136.260969   28 -0.2157  0.037037
+2  2026-11-20  TSLA270115P00300000     P 2026-11-20 15:26:42.836691+00:00  8.470975  847.097543 2026-11-20 16:52:01.357026+00:00   9.752172       target  127.989695   56 -0.1688  0.030030
+3  2026-11-20  TSLA261218P00300000     P 2026-11-20 16:28:59.254181+00:00  5.407390  540.739002 2026-11-20 17:02:58.534643+00:00   6.300000       target   89.130998   28 -0.1444  0.037736
+4  2026-11-20  TSLA261224P00315000     P 2026-11-20 16:53:59.118452+00:00  9.827204  982.720414 2026-11-20 19:26:22.749472+00:00  11.600000       target  177.149586   34 -0.2261  0.031088
+5  2026-11-20  TSLA261218P00300000     P 2026-11-20 17:28:06.044377+00:00  6.828573  682.857298 2026-11-20 20:14:24.850847+00:00   7.928172       target  109.829870   28 -0.1687  0.037736
+6  2026-11-20  TSLA261218P00310000     P 2026-11-20 19:28:19.631156+00:00  9.900000  990.000000 2026-11-20 20:40:34.489152+00:00  10.952654  session_end  105.135403   28 -0.2360  0.030769
+7  2026-11-20  TSLA261218P00305000     P 2026-11-20 20:14:24.850847+00:00  9.067362  906.736205 2026-11-20 20:40:34.489152+00:00   9.810902  session_end   74.223971   28 -0.2165  0.022346
+cap 500 + env 1000 2026-11-18 2 -87
+cap 500 + env 1000 2026-11-19 6 185
+cap 500 + env 1000 2026-11-20 7 454
+SUMMARY cap 500 + env 1000 n 15 net 553 wins 12 worst -101 per day [-87, 185, 454] stops 1 targets 10 sess 4 max deployed 905 max lots 2
+cap 500 alone 2026-11-18 4 -232
+cap 500 alone 2026-11-19 9 249
+cap 500 alone 2026-11-20 10 607
+SUMMARY cap 500 alone n 23 net 624 wins 17 worst -101 per day [-232, 249, 607] stops 2 targets 14 sess 7 max deployed 1459 max lots 4
+stop 0.25 2026-11-18 1 -147
+stop 0.25 2026-11-19 6 87
+stop 0.25 2026-11-20 8 887
+SUMMARY stop 0.25 n 15 net 827 wins 11 worst -235 per day [-147, 87, 887] stops 1 targets 9 sess 5 max deployed 1897 max lots 2
+gate-first picker 2026-11-18 3 -292
+gate-first picker 2026-11-19 10 12
+gate-first picker 2026-11-20 8 163
+SUMMARY gate-first picker n 21 net -117 wins 12 worst -205 per day [-292, 12, 163] stops 7 targets 10 sess 4 max deployed 1371 max lots 2
+delay first entry 15 2026-11-18 1 -142
+delay first entry 15 2026-11-19 5 277
+delay first entry 15 2026-11-20 8 889
+SUMMARY delay first entry 15 n 14 net 1024 wins 12 worst -196 per day [-142, 277, 889] stops 1 targets 9 sess 4 max deployed 1636 max lots 2
+max_dte 21 (hot only) 2026-11-18 4 -392
+max_dte 21 (hot only) 2026-11-19 8 -154
+max_dte 21 (hot only) 2026-11-20 7 208
+SUMMARY max_dte 21 (hot only) n 19 net -338 wins 9 worst -205 per day [-392, -154, 208] stops 8 targets 8 sess 3 max deployed 1525 max lots 2
+target_dte 21 2026-11-18 4 -392
+target_dte 21 2026-11-19 8 -16
+target_dte 21 2026-11-20 6 177
+SUMMARY target_dte 21 n 18 net -231 wins 9 worst -205 per day [-392, -16, 177] stops 7 targets 7 sess 4 max deployed 1525 max lots 2

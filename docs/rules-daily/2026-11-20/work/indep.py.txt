@@ -1,0 +1,47 @@
+import sqlite3,collections,sys
+p=__import__("os").path.expanduser("~/.trading-bot/tbot.sqlite3")
+c=sqlite3.connect(f"file:{p}?mode=ro",uri=True); c.execute("PRAGMA query_only=ON"); c.row_factory=sqlite3.Row
+def indep(rows):
+    rows=[r for r in rows if r['resolution'] in ('WIN','LOSS')]
+    rows.sort(key=lambda r:(r['resolve_after'],r['cycle_at']))
+    kept=[];last=None
+    for r in rows:
+        if last is None or r['cycle_at']>=last:
+            kept.append(r); last=r['resolve_after']
+    return kept
+def summ(rows):
+    k=indep(rows)
+    w=sum(1 for r in k if r['resolution']=='WIN'); net=sum(r['pnl_dollars'] or 0 for r in k)
+    raw=[r for r in rows if r['resolution'] in ('WIN','LOSS')]
+    return dict(rows=len(rows),graded=len(raw),rawW=sum(1 for r in raw if r['resolution']=='WIN'),rawnet=round(sum(r['pnl_dollars'] or 0 for r in raw)),indep=len(k),wins=w,net=round(net))
+def q(where,args=()):
+    return c.execute("select * from shadow_prediction where "+where,args).fetchall()
+DESK=('mean_reversion_below_bar','mean_reversion_inverted_below_bar','macd_cross_below_bar','macd_cross_inverted_below_bar')
+DRIVE=('opening_drive_confidence_refused',)
+days=["2026-11-12","2026-11-13","2026-11-16","2026-11-17","2026-11-18","2026-11-19","2026-11-20"]
+print("DRIVE what-if by day")
+for d in days:
+    print(d,summ(q("market_date=? and signal='opening_drive_confidence_refused'",(d,))))
+for lab,ds in (("19-20",days[-2:]),("16-20",days[2:]),("12-20",days),("10-20",None)):
+    if ds: rows=[r for d in ds for r in q("market_date=? and signal='opening_drive_confidence_refused'",(d,))]
+    else: rows=q("signal='opening_drive_confidence_refused'")
+    # independent per day (the repo sweeps the whole list; overnight rows never overlap)
+    print("drive",lab,summ(rows))
+print("DESK what-if as one stream, and by name")
+for d in days[-2:]:
+    print(d,'one stream',summ([r for s in DESK for r in q("market_date=? and signal=?",(d,s))]))
+    for s in DESK: print('  ',s,summ(q("market_date=? and signal=?",(d,s))))
+rows=[r for s in DESK for r in q("signal=?",(s,))]
+print("desk 19-20 one stream",summ(rows))
+# unresolved rows
+print(c.execute("select signal,count(*) from shadow_prediction where market_date='2026-11-20' and resolved=0 group by 1").fetchall())
+print("by hour of drive rows 20 Nov")
+import datetime as dt
+cnt=collections.Counter()
+for r in q("market_date='2026-11-20' and signal='opening_drive_confidence_refused'"):
+    t=dt.datetime.fromisoformat(r['cycle_at']); cnt[(t.hour-5,t.minute//30*30)]+=1
+print(sorted(cnt.items()))
+last=c.execute("select max(cycle_at) from shadow_prediction where market_date='2026-11-20' and signal='opening_drive_confidence_refused'").fetchone()[0]
+print('last drive row',last)
+last=c.execute("select max(cycle_at) from shadow_prediction where market_date='2026-11-20' and signal like '%below_bar'").fetchone()[0]
+print('last desk row',last)

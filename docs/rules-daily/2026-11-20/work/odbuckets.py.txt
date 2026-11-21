@@ -1,0 +1,28 @@
+import sqlite3,collections,sys
+sys.path.insert(0,'<scratchpad>/rules-daily/work')
+p=__import__("os").path.expanduser("~/.trading-bot/tbot.sqlite3")
+c=sqlite3.connect(f"file:{p}?mode=ro",uri=True); c.execute("PRAGMA query_only=ON"); c.row_factory=sqlite3.Row
+rows=c.execute("""select p.id,p.cycle_at,p.resolve_after,p.resolution,p.pnl_dollars,p."right" rt,f.od_move,p.market_date
+ from shadow_prediction p join shadow_decision_features f on f.cycle_at=p.cycle_at and f.occ_symbol=p.occ_symbol and f.signal=p.signal
+ where p.signal='opening_drive_confidence_refused' and p.market_date>='2026-11-12'""").fetchall()
+print('joined',len(rows),'of',c.execute("select count(*) from shadow_prediction where signal='opening_drive_confidence_refused' and market_date>='2026-11-12'").fetchone()[0])
+def indep(rs):
+    rs=[r for r in rs if r['resolution'] in ('WIN','LOSS')]
+    rs.sort(key=lambda r:(r['resolve_after'],r['cycle_at']))
+    k=[];last=None
+    for r in rs:
+        if last is None or r['cycle_at']>=last: k.append(r); last=r['resolve_after']
+    return k
+def b(m):
+    a=abs(m)*100
+    return '<0.5' if a<0.5 else '0.5-1' if a<1 else '1-2' if a<2 else '2-3' if a<3 else '>=3'
+def summ(rs):
+    k=indep(rs); raw=[r for r in rs if r['resolution'] in ('WIN','LOSS')]
+    return f"rows {len(raw)} (W {sum(1 for r in raw if r['resolution']=='WIN')}) | windows {len(k)} wins {sum(1 for r in k if r['resolution']=='WIN')} net {round(sum(r['pnl_dollars'] for r in k))}"
+for lab,sel in (('12-20 Nov',rows),('20 Nov only',[r for r in rows if r['market_date']=='2026-11-20']),('19 Nov only',[r for r in rows if r['market_date']=='2026-11-19'])):
+    print(lab)
+    for name in ('<0.5','0.5-1','1-2','2-3','>=3'):
+        print('  ',name,summ([r for r in sel if b(r['od_move'])==name]))
+    print('   under 1%:',summ([r for r in sel if abs(r['od_move'])*100<1]),'| 1% or more:',summ([r for r in sel if abs(r['od_move'])*100>=1]))
+# fires between 0.15% and 0.165%
+print('rows with |move| in [0.15,0.165)%:',sum(1 for r in rows if 0.15<=abs(r['od_move'])*100<0.165),'; in [0.15,0.5)%:',sum(1 for r in rows if 0.15<=abs(r['od_move'])*100<0.5))

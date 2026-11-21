@@ -1,0 +1,53 @@
+import sqlite3,json,os,datetime as dt,statistics as st,sys
+p=__import__("os").path.expanduser("~/.trading-bot/tbot.sqlite3")
+c=sqlite3.connect(f"file:{p}?mode=ro",uri=True); c.execute("PRAGMA query_only=ON"); c.row_factory=sqlite3.Row
+def load(day):
+    bars={}
+    for l in open(os.path.expanduser(f'~/.trading-bot/bars/webull-{day}.jsonl')):
+        try: r=json.loads(l)
+        except: continue
+        if r.get('kind')=='version' and r.get('interval')=='1m' and r.get('symbol')=='TSLA': bars[r['bar_ts']]=r
+    out={}
+    for k,v in bars.items():
+        t=dt.datetime.fromisoformat(k); out[t]=v
+    return out
+res=[]
+for day in ("2026-11-19","2026-11-20"):
+    bars=load(day)
+    rows=c.execute("select event_id,event_type,payload_json,occurred_at from order_events where occurred_at>=? and occurred_at<? order by event_id",(day+"T00:00",day+"T23:59:59")).fetchall()
+    for r in rows:
+        pl=json.loads(r['payload_json']); m=pl.get('meta') or {}
+        if m.get('strategy')!='long_term': continue
+        t=dt.datetime.fromisoformat(r['occurred_at'])
+        direction=m.get('direction'); lt=m.get('long_term') or {}
+        # closed bars: minute floor of t minus 1 min
+        tm=t.replace(second=0,microsecond=0)
+        def px(tt):
+            b=bars.get(tt.astimezone(dt.timezone(dt.timedelta(hours=-5))))
+            return b['c'] if b else None
+        # bar_ts keys have -05:00 offset; match by converting
+        def px2(tt):
+            for k,v in bars.items():
+                if k==tt: return v['c']
+            return None
+        p0=px2(tm-dt.timedelta(minutes=1)); p3=px2(tm-dt.timedelta(minutes=4)); p6=px2(tm-dt.timedelta(minutes=7))
+        if p0 is None or p3 is None: continue
+        sign=-1 if direction=='down' else 1   # adverse = underlying moving into the option's favour -> option ask rising
+        # for a put, a falling underlying makes the ask rise: adverse for a stale-ask limit
+        mv3=(p0/p3-1)*100*(-sign)   # positive = underlying moved in the option's favour (ask up) over 3 min
+        res.append((day,r['occurred_at'][11:19],r['event_type'],direction,lt.get('dte'),round(mv3,3),pl.get('limit_price')))
+canc=[x for x in res if x[2]=='cancelled']; fil=[x for x in res if x[2]=='filled']
+for lab,g in (('cancelled',canc),('filled',fil)):
+    v=[x[5] for x in g]
+    print(lab,len(g),'mean 3-min move in the option favour %',round(st.mean(v),3),'median',round(st.median(v),3),'share>0.1%',round(sum(1 for a in v if a>0.1)/len(v)*100),'%')
+# by day
+for day in ("2026-11-19","2026-11-20"):
+    for lab in ('cancelled','filled'):
+        v=[x[5] for x in res if x[0]==day and x[2]==lab]
+        print(day,lab,len(v),round(st.mean(v),3) if v else None)
+for x in res: 
+    if x[0]=='2026-11-20': print(x)
+import math
+a=[x[5] for x in canc]; b=[x[5] for x in fil]
+ma,mb=st.mean(a),st.mean(b); va,vb=st.variance(a),st.variance(b)
+t=(ma-mb)/math.sqrt(va/len(a)+vb/len(b)); print('Welch t',round(t,2),'n',len(a),len(b),'sd',round(va**.5,3),round(vb**.5,3))

@@ -43,3 +43,39 @@ Written by /aar-loop after each session's After Action Review. Read this file be
 - Actual: Its five tape scripts loaded both files with no date mask: all 251 sealed sessions (2025-09-17 to 2026-09-16) were read, so the one-time final-year test is spent for clock, first-move and distance-from-open rules. The refuter re-ran the tests on a masked loader.
 - Why: My brief did not name the seal. Fix plan proposed (a standard paragraph in every tape-reading brief; a loader that refuses unmasked reads), not applied.
 - tags: research,sealed-data,briefs,fix-proposed
+
+## 2026-11-20 -- A test that matches text written by other code (an adapter, the engine, the API) must take its strings from that code: import the constant or read the real texts from the source. Never type the expected text into the test.
+- Expected: The page's 'an order may exist' warning (N16) shows for every engine and adapter text that means an order may be live.
+- Actual: On 20 Nov the page test passed on a string the builder invented ('outcome unknown'); none of the 9 real texts matched the page's pattern until commit 3fc83bac.
+- Why: The test and the pattern were written from the same wrong guess, so the test could not fail. Fix applied in code (3fc83bac); rule for briefs proposed (n-common-brief.md), not applied.
+- tags: testing,page,fix-proposed
+
+## 2026-11-20 -- Every builder, reviewer and verifier brief must say: put shell text only in quoted here-documents (<<'EOF'), and never run a writing command with the live checkout as the working directory.
+- Expected: A verifier only reads the live checkout and writes its report in its own worktree.
+- Actual: On 20 Nov the G-loop verifier wrote its report through an unquoted here-document from the live checkout; words of the report ran as commands there. Checked after: git status showed only the known docs, caches unchanged, the bot fine.
+- Why: An unquoted here-document expands backticks and dollar signs. Tonight's gap-hunt brief has the rule; adding it to ~/tbot-wt/n-common-brief.md is proposed, not applied.
+- tags: agents,shell,live-checkout,fix-proposed
+
+## 2026-11-20 -- After two fix rounds in which each fix moves the defect somewhere else, cut the item from the night's build and carry it to a design round. Do not start a third patch on a money path.
+- Expected: N4 (the 16 s chain read wall) is fixed in one review round and joins the 20 Nov build.
+- Actual: Round 1: the breaker could open earlier than R4's send-order rule (11 of 300 sequences). Round 2: both rules held, but a hung host got 90 requests against R4's 36 and an abandoned probe closed the breaker. N4 was cut at 13:51 ET and carried as F-N4; the rest of the join went live.
+- Why: Each patch changed the breaker counting, which shares state with R4's send-order rule; the design, not the code, was wrong. Context lesson (systematic-debugging's three-fix rule, applied at two on a money path).
+- tags: process,fix-rounds,chain
+
+## 2026-11-20 -- A guard that refuses work while a marker file exists must ignore a marker older than the job it marks can run, and print 'stale marker' on the row it holds back.
+- Expected: The validation board's heavy checks (test groups, browser checks) run each evening outside market hours.
+- Actual: ~/tbot-wt/r4-night-check.running (0 bytes, 18 Nov 08:30) blocked every heavy check until 20 Nov 21:41; 19 rows kept results from 17-18 Nov with no sign. Found by the gap hunt (OPS-2).
+- Why: board_gate._default_heavy_guard refused on the file's existence only. Fix applied 20 Nov 21:41: a marker older than 6 h is ignored, heavy checks wait for mains power with that reason, the marker moved to r4-night-check.running.stale-2026-11-20.
+- tags: ops,board,fix-applied
+
+## 2026-11-20 -- When a plan step has a start time (the 16:05 full suite), arm a timer for it when the plan is written (a ScheduleWakeup or Monitor at that minute). Do not rely on attention during other work.
+- Expected: The full suite on the join head starts at 16:05 ET, right after the close.
+- Actual: On 20 Nov it started at 16:40 and ended 17:01; I told the operator 'the audit starts 15:50' at 16:40. The merge then waited for mains power until his 21:1x words.
+- Why: Several agents' reports arrived around 16:00 and no timer was armed for 16:05. Fix proposed: every dated plan step gets a wake-up armed in the same turn; not applied.
+- tags: process,timing,fix-proposed
+
+## 2026-11-20 -- Run the GET-only headless render of the live dashboard (every tab, console errors, non-GET count) in every evening review, as a standing plan row, not only when the operator asks.
+- Expected: UI issues are found by the evening review before the operator sees them.
+- Actual: On 20 Nov the operator asked at 16:39:40 ET whether his UI changes were looked at; the live audit then found 20 new issues (UI-N1 to UI-N20). Tonight's render after the go-live also showed a 'PAGE NOT CURRENT' header while three refuters read the API (cause not confirmed).
+- Why: The plan had page code reviews but no live render row. Fix proposed: a 'live render' row in each day's plan template; not applied.
+- tags: dashboard,process,fix-proposed
