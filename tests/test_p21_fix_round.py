@@ -390,3 +390,21 @@ def test_the_chart_factor_below_one_was_drawn_as_a_percent(tmp_path):
         got = labels(drawn(value))
         assert word in got and "10%" in got, (value, got)
         assert not [g for g in got if g.endswith("%") and g != "10%"], (value, got)
+
+
+# ============================================================ P11: trend percentages carried no sample floor
+def test_a_trend_percentage_on_five_trades_carried_no_insufficient_word(tmp_path):
+    """"5L (+150% vs prior 7 d)" is a count change over a handful of trades: a statistic below the 30-trade floor
+    (CLAUDE.md section 5) drawn with no "insufficient". UI-N23 got the floor on the 80% bar; the trend line did not."""
+    trend = {"day": {"wins": 8, "losses": 0, "win_change_pct": 100, "loss_change_pct": -100},
+             "week": {"wins": 12, "losses": 5, "win_change_pct": 140, "loss_change_pct": 150},
+             "two_weeks": {"wins": 20, "losses": 10, "win_change_pct": 50, "loss_change_pct": 25},
+             "four_weeks": {"wins": 21, "losses": 8, "win_change_pct": 20, "loss_change_pct": None}}
+    out = _run(tmp_path, f"__out=trendLineHtml({js(trend)});")
+    assert "(+150% vs prior 7 d · insufficient)" in out and "(+140% vs prior 7 d · insufficient)" in out, out
+    assert "(+100% vs prior 24 h · insufficient)" in out, "a window of 8 trades was not marked"
+    thirty = _run(tmp_path, f"""__out=trendLineHtml({js({
+        "week": {"wins": 25, "losses": 5, "win_change_pct": 10, "loss_change_pct": 20}})});""")
+    assert "(+10% vs prior 7 d)" in thirty and "insufficient" not in thirty.split("Last 7 d")[1], \
+        "a window of 30 trades was marked insufficient"
+    assert "under 30 trades" in out, "the caption does not say what insufficient means here"

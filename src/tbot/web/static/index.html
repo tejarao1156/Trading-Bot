@@ -5433,18 +5433,22 @@ const TREND_LABELS=[["day","Last 24 h","prior 24 h"],["week","Last 7 d","prior 7
   ["two_weeks","Last 14 d","prior 14 d"],["four_weeks","Last 28 d","prior 28 d"]];
 function trendLineHtml(trend){
   if(!trend) return "";
-  const pct=(v,against)=>v==null?"":` <span class="muted">(${v>0?"+":""}${v}% vs ${against})</span>`;
+  // P11 (review, 21 Nov 2026): a window of fewer than SHADOW_BAR_FLOOR (30) trades is a statistic below its sample
+  // floor (CLAUDE.md section 5); its percentage is drawn with "insufficient", as UI-N23 did for the 80% bar.
+  const pct=(v,against,thin)=>v==null?"":` <span class="muted">(${v>0?"+":""}${v}% vs ${against}${thin?" \u00b7 insufficient":""})</span>`;
   const rows=TREND_LABELS.map(([key,heading,against])=>{
     const t=trend[key]; if(!t) return "";
+    const thin=(Number(t.wins)||0)+(Number(t.losses)||0)<SHADOW_BAR_FLOOR;
     return `<div class="muted" style="font-size:10px">${heading}: `
-      +`<span class="pos">${t.wins}W</span>${pct(t.win_change_pct,against)} / `
-      +`<span class="neg">${t.losses}L</span>${pct(t.loss_change_pct,against)}</div>`;
+      +`<span class="pos">${t.wins}W</span>${pct(t.win_change_pct,against,thin)} / `
+      +`<span class="neg">${t.losses}L</span>${pct(t.loss_change_pct,against,thin)}</div>`;
   }).join("");
   // UI-N13: the percentage is the change in the COUNT, said in words. The longest window is 28 days
   // and the trade lists under it cover 30, so the caption says both rather than let them look alike.
   return rows?'<div class="muted" style="font-size:9.5px;margin-top:3px">own trades only; trailing windows ending now, '
       +'not the calendar day (a close from late yesterday still counts in the last 24 h). A percentage is the change in '
-      +'the count against the window of the same length just before it, not a return. The trade lists below cover the '
+      +'the count against the window of the same length just before it, not a return. A window under 30 trades is '
+      +'insufficient: its percentage is not a finding. The trade lists below cover the '
       +'last 30 days; the longest window here is 28.</div>'
     +`<div style="display:grid;grid-template-columns:1fr 1fr;gap:1px 10px;margin:3px 0 2px">${rows}</div>`:"";
 }

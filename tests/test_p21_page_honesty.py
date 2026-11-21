@@ -398,8 +398,9 @@ def test_a_loss_count_change_was_shown_as_a_gain(tmp_path):
              "two_weeks": {"wins": 1, "losses": 1, "win_change_pct": None, "loss_change_pct": None},
              "four_weeks": {"wins": 21, "losses": 8, "win_change_pct": 20, "loss_change_pct": 14}}
     out = _run(tmp_path, f"__out=trendLineHtml({js(trend)});")
-    assert "(+150% vs prior 7 d)" in out and "(+140% vs prior 7 d)" in out, out
-    assert "(-100% vs prior 24 h)" in out and "(+14% vs prior 28 d)" in out, out
+    # (windows under 30 trades also carry "insufficient": P11, tests/test_p21_fix_round.py)
+    assert "(+150% vs prior 7 d" in out and "(+140% vs prior 7 d" in out, out
+    assert "(-100% vs prior 24 h" in out and "(+14% vs prior 28 d" in out, out
     assert "not a return" in out, "the percentages were not said to be counts"
     assert "30 days" in out, "the 28-day window and the 30-day list were not reconciled"
     # A window with no prior period still draws no percentage, and no words for one.
