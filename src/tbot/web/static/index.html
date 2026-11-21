@@ -2413,10 +2413,33 @@ function mirrorCell(m){
   if(!m.connected)
     return `<span style="color:#ff6b6b">disconnected — ${esc(m.last_error||"no error recorded")}</span>`
       +(m.behind_rows?` <span class="muted">${Number(m.behind_rows)} behind</span>`:"");
-  const warn=(Number(m.behind_rows)||0)>0||(Number(m.dropped)||0)>0;
-  return `<span style="color:${warn?"#ff9d3d":"#5fd97a"}">connected</span> `
-    +`<span class="muted">${Number(m.behind_rows)||0} behind · `
-    +`${Number(m.dropped)||0} dropped</span>`;
+  // UIS-13 (20 Nov 2026): "connected, 15094 behind" was amber for days. 15,075 of those rows are a table
+  // with no unique key (it is never copied, so it never reaches zero), and a real stall since 17:05 ET
+  // was served (`stalled`, `last_write_at`) and not drawn. Everything here is served: the page counts only
+  // the KEYED tables as behind, names the unkeyed ones, says which tables are stalled and how long ago the
+  // mirror last wrote. `last_write_age_s` is used when the status serves it, else the age is worked out from
+  // `last_write_at`; neither is "last write unknown", never a silent 0.
+  const unkeyed=m.unkeyed&&typeof m.unkeyed==="object"?m.unkeyed:{};
+  const behindMap=m.behind&&typeof m.behind==="object"?m.behind:null;
+  const keyedBehind=behindMap
+    ? Object.entries(behindMap).filter(([t])=>!(t in unkeyed)).reduce((a,[,c])=>a+(Number(c)||0),0)
+    : Number(m.behind_rows)||0;
+  const stalled=m.stalled&&typeof m.stalled==="object"?Object.entries(m.stalled):[];
+  let age=null;
+  if(m.last_write_age_s!=null&&isFinite(Number(m.last_write_age_s))) age=Number(m.last_write_age_s);
+  else if(m.last_write_at){ const t=Date.parse(m.last_write_at); if(!isNaN(t)) age=Math.max(0,(Date.now()-t)/1000); }
+  const warn=keyedBehind>0||(Number(m.dropped)||0)>0;
+  const colour=stalled.length?"#ff6b6b":warn?"#ff9d3d":"#5fd97a";
+  const stallTitle=stalled.map(([t,why])=>`${t}: ${why}`).join("\n");
+  const unkeyedNames=Object.keys(unkeyed);
+  const unkeyedNote=unkeyedNames.length
+    ? ` · <span title="${esc(unkeyedNames.map(t=>t+": "+unkeyed[t]).join("\n"))}">not copied (no unique key): `
+      +unkeyedNames.map(t=>esc(t)+(behindMap&&behindMap[t]!=null?` (${Number(behindMap[t]).toLocaleString("en-US")} local rows)`:"")).join(", ")+`</span>`
+    : "";
+  return `<span style="color:${colour}"${stalled.length?` title="${esc(stallTitle)}"`:""}>connected`
+    +(stalled.length?`, STALLED on ${stalled.map(([t])=>esc(t)).join(", ")}`:"")+`</span> `
+    +`<span class="muted">${keyedBehind} behind · ${Number(m.dropped)||0} dropped · `
+    +`last write ${age==null?"unknown":esc(durText(age))+" ago"}${unkeyedNote}</span>`;
 }
 
 function renderResilience(rs){

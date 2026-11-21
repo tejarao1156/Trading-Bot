@@ -144,3 +144,48 @@ renderMacdWatch({{symbols:{{TSLA:{js(_tsla_payload(recent_bars=[]))}}}}}, "TSLA"
 __out=__els['mw-body-tsla'].innerHTML;
 """)
     assert "No five-minute reading yet" in bare, "with no bars the old words must stay"
+
+
+# ------------------------------------------------------------------ UIS-13: the mirror cell
+REAL_STALL = {
+    "enabled": True, "connected": True, "dropped": 0, "last_error": None,
+    "last_write_at": "2026-11-20T22:05:38+00:00", "behind_rows": 15094,
+    "behind": {"option_contract": 19, "fill": 0, "gex_levels": 15075},
+    "unkeyed": {"gex_levels": "no unique index on snapshot_key"},
+    "stalled": {"option_contract": "OperationalError: Can't assign requested address",
+                "fill": "waiting on option_contract"}}
+
+
+def _mirror(tmp_path, m, now_iso="2026-11-21T03:20:00+00:00"):
+    return _run(tmp_path, f"""
+const realNow=Date.now; Date.now=()=>Date.parse({js(now_iso)});
+__out=mirrorCell({js(m)});
+Date.now=realNow;
+""")
+
+
+def test_the_mirror_cell_hid_a_stall_behind_a_permanent_behind_count(tmp_path):
+    """The cell read "connected, 15094 behind" amber, as it had for days: 15,075 of those rows are a
+    table with no unique key (never copied), and the real stall since 17:05 ET was not drawn."""
+    out = _mirror(tmp_path, REAL_STALL)
+    assert "STALLED" in out and "option_contract" in out and "fill" in out, out
+    assert "15094" not in out and "15,094" not in out, "the permanent count was still the headline"
+    assert "19 behind" in out, "the keyed tables' own count was not drawn"
+    assert "gex_levels" in out and "15,075" in out and "no unique key" in out, \
+        "the unkeyed table was not named"
+    assert "last write 5 h 14 min ago" in out, out        # 22:05:38 UTC to 03:20 UTC
+    healthy = _mirror(tmp_path, {**REAL_STALL, "stalled": {}, "behind": {"option_contract": 0,
+                                                                         "gex_levels": 15075}})
+    assert "STALLED" not in healthy and "0 behind" in healthy
+    assert "color:#5fd97a" in healthy, "a mirror with nothing behind was not green"
+    assert "gex_levels" in healthy, "the unkeyed table vanished from a healthy cell"
+
+
+def test_the_mirror_cell_used_the_age_the_status_served_and_never_a_silent_zero(tmp_path):
+    served = _mirror(tmp_path, {**REAL_STALL, "stalled": {}, "behind": {"option_contract": 0},
+                                "last_write_age_s": 95.0})
+    assert "last write 1 min ago" in served, served
+    unknown = _mirror(tmp_path, {**REAL_STALL, "stalled": {}, "last_write_at": None})
+    assert "last write unknown" in unknown
+    old_api = _mirror(tmp_path, {"enabled": True, "connected": True, "behind_rows": 4, "dropped": 0})
+    assert "4 behind" in old_api and "STALLED" not in old_api
