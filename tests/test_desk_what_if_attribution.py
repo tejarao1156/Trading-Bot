@@ -33,7 +33,7 @@ from tbot.research import eod_review as er
 from tbot.storage import shadow as shadow_db
 from tbot.storage.shadow import CONFIDENCE_REFUSAL_SIGNAL
 from tests.all_trades_support import predict
-from tests.eod_review_fixture import AFTER_CLOSE, make_ledger, seed
+from tests.eod_review_fixture import AFTER_CLOSE, OPEN, add_prediction, make_ledger, seed
 
 PREDICTION_SIBLINGS = ("shadow_prediction", "shadow_prediction_context", "shadow_decision_features",
                        "shadow_sizing_overlay")
@@ -267,3 +267,27 @@ def test_the_report_carried_the_attribution_line(tmp_path):
     finally:
         ro.close()
     assert "also on a drive row: 1" in er.render_markdown(review)
+
+
+def test_the_also_line_said_zero_what_if_rows_written_on_a_day_that_had_105(tmp_path):
+    """D2 of the second verification: the F-19a line took ``rows_written`` from the streams of ``strategy == "signal_desk"``, but
+    ``strategy_of_row`` returns the signal's own name for a what-if row, so the figure was always 0 (the real review said
+    "0 what-if rows written" on 19 and 20 Nov, which had 110 and 105). It is the day's count of desk what-if rows."""
+    desk = shadow_db.DESK_BELOW_BAR_SIGNALS
+
+    def fill(conn):
+        for n, signal in enumerate((desk[0], desk[0], desk[2], desk[3])):
+            add_prediction(conn, at=OPEN + dt.timedelta(minutes=30 * n), signal=signal, risk_allowed=False,
+                           refusing_rule=shadow_db.DESK_BELOW_BAR_RULE, occ=f"TSLA261218P00{350 + n}000",
+                           resolve=("LOSS", -5.0))
+        add_prediction(conn, at=OPEN + dt.timedelta(minutes=200), signal="opening_drive", risk_allowed=True,
+                       occ="TSLA261218C00400000", resolve=("WIN", 7.0))                 # another strategy's row: not counted
+        _put_also(conn, 0, signal=desk[0], held_by=CONFIDENCE_REFUSAL_SIGNAL)
+    ro = er.open_readonly(seed(make_ledger(tmp_path / "d2.sqlite3"), fill))
+    try:
+        review = er.build_review(ro, DAY, now=AFTER_CLOSE, snapshot_times=[OPEN + dt.timedelta(minutes=i, seconds=5)
+                                                                           for i in range(390)], bar_set=None)
+    finally:
+        ro.close()
+    text = "\n".join(review.desk_also)
+    assert "4 rows written" in text and "0 rows written" not in text, text

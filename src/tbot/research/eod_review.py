@@ -56,6 +56,7 @@ from tbot.market_calendar import ET, Session, is_trading_day, session_for
 from tbot.storage.shadow import (
     CONFIDENCE_REFUSAL_SIGNAL,
     COUNTERFACTUAL_SIGNALS,
+    DESK_BELOW_BAR_SIGNALS,
     LONG_TERM_PREDICTION_TABLE,
     REFUSAL_DETAIL_CHARS,
     SHADOW_PREDICTION_TABLE,
@@ -2540,8 +2541,6 @@ def load_desk_also(conn: sqlite3.Connection, day: dt.date) -> list[tuple[str, st
 def _holder_family(holder: str | None) -> str:
     """Which family of row held the contract: the opening drive's (its own rows and every counterfactual named for it),
     another desk what-if, or another strategy's row. ``None`` is not recorded, never guessed."""
-    from tbot.storage.shadow import DESK_BELOW_BAR_SIGNALS
-
     if holder is None:
         return "holder not recorded"
     if holder in DESK_BELOW_BAR_SIGNALS:
@@ -2935,7 +2934,7 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
         bar_source=bar_set.source if bar_set else None, notes=lines,
         what_if_silence=what_if_silence_lines(funnels, streams, log_facts), mirror=mirror_lines(log_facts),
         desk_also=desk_also_lines(desk_also, rows_written=sum(
-            s.rows for s in streams if s.strategy == "signal_desk" and s.kind == "what_if")),
+            1 for r in rows if r.signal in DESK_BELOW_BAR_SIGNALS)),
         desk_silence=desk_silence_lines(desk_silence),
         big_moves=big_move_lines(big_moves, None if big_coverage is False else big_coverage,
                                  coverage_unread=big_coverage is False),
