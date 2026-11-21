@@ -13,6 +13,7 @@ never touch it.
 import datetime as dt
 
 import pytest
+from _entry_order_support import record_entry_order
 
 from tbot.learning import model_proposed_nudges as mpn
 from tbot.market_calendar import ET
@@ -52,6 +53,7 @@ def _independent_long_term_batch(conn, n):
         resolve_prediction(conn, int(row["id"]), exit_at=due, exit_price=1.0,
                           exit_source="book", pnl_dollars=10.0, pnl_pct=0.25,
                           resolution="WIN", table="long_term_prediction")
+        record_entry_order(conn, occ=occ, at=at)    # LEARN-3: a filled entry order makes it a trade
 
 
 def _write_resolved_candidates(conn, *, key, proposed_value, n):

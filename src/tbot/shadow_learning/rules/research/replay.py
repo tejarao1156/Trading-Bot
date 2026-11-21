@@ -83,6 +83,7 @@ from tbot.risk.order import AccountState
 from tbot.risk.rules import RULES, RuleContext, evaluate
 from tbot.shadow_learning.compute import macd_rsi as macd_rsi_strategy
 from tbot.shadow_learning.rules import adapters, interpret
+from tbot.shadow_learning.rules.frozen import apply_boot_derivations
 from tbot.shadow_learning.rules.research import controls, inputs
 
 __all__ = [
@@ -434,7 +435,10 @@ class _Run:
 
 
 def _replay_config(plan: interpret.Plan) -> ReplayConfig:
-    plain = plan.plain
+    # The configuration the risk rules read is the bot's own AFTER app.build's two changes
+    # (RULES-3): R9 at the live 300 s, not at a frozen row's 1,200 s. Applied here as well as at
+    # the freeze because a rule registered before that fix still carries 1,200.
+    plain = apply_boot_derivations(plan.plain)
     return ReplayConfig(
         max_cost_per_contract=float(plain["max_cost_per_contract"]),
         min_premium=float(plain["min_premium"]),

@@ -40,12 +40,14 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import logging
 import sqlite3
 from collections.abc import Mapping
 
 from tbot.compute.timeto import market_date
 from tbot.market_calendar import is_trading_day
 from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS
+from tbot.storage.db import write_lock
 from tbot.storage.shadow import (
     PredictionRow,
     all_degraded_windows,
@@ -53,11 +55,16 @@ from tbot.storage.shadow import (
     prediction_table_for,
 )
 
+log = logging.getLogger(__name__)
+
 __all__ = [
+    "ENTRY_MATCH_TOLERANCE_S",
+    "FILLED_ENTRY_DEFINITION",
     "MIN_AVG_PNL_DOLLARS",
     "MIN_TRADES",
     "MIN_TRADING_DAYS",
     "MIN_WIN_RATE",
+    "RISK_ALLOWED_DEFINITION",
     "STRATEGIES",
     "STRATEGY_MODE_KEYS",
     "STRATEGY_OF_TUNABLE_KEY",
@@ -67,6 +74,7 @@ __all__ = [
     "bump_parameter_version",
     "compute_eligibility",
     "current_parameter_version",
+    "definition_of",
     "promoted_strategies",
     "strategy_group_of",
     "strategy_outcomes_since_version",
@@ -231,7 +239,17 @@ on average, over its whole graded window."""
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class EligibilitySnapshot:
-    """One strategy's promotion eligibility, computed fresh -- never stored, never cached."""
+    """One strategy's promotion eligibility, computed fresh -- never stored, never cached.
+
+    **``trades`` for ``long_term`` changed meaning (LEARN-3).** From Mon 23 Nov 2026 16:00 ET (the
+    first tuner pass after the 20/21 Nov go-live restart) a ``long_term`` graded trade is a
+    prediction row whose entry order FILLED; before it, every risk-allowed resolved row counted.
+    On the live ledger of 20 Nov that is 59 graded rows becoming 29 (win rate 67.8% becoming
+    55.2%) and the tuner's independent windows 18 becoming 17, so a series of ``trades`` or of
+    ``independent_n`` is NOT visibly broken across the date, and the proposal history keeps no
+    definition version. ``trade_definition`` says which definition this count was made under;
+    ``unfilled_what_if`` how many rows were left out.
+    """
 
     strategy: str
     parameter_version: int
@@ -248,6 +266,14 @@ class EligibilitySnapshot:
     eligible: bool
     reasons: tuple[str, ...]
     """Why NOT eligible, one sentence per unmet criterion. Empty when eligible."""
+    unfilled_what_if: int = 0
+    """How many resolved ``long_term`` what-if rows of this window had no filled entry order and
+    are NOT in ``trades`` (LEARN-3). 0 for a strategy that places no real order from a shadow
+    row. A count of rows, never of trades."""
+    trade_definition: str = "risk_allowed_resolved"
+    """What ``trades`` counts: :data:`FILLED_ENTRY_DEFINITION` for a strategy that places an order
+    from its prediction row (``long_term``, from the 23 Nov 2026 break), else
+    :data:`RISK_ALLOWED_DEFINITION`."""
 
 
 def current_parameter_version(conn: sqlite3.Connection, strategy: str
@@ -315,6 +341,16 @@ def strategy_outcomes_since_version(conn: sqlite3.Connection,
     second reader -- ``tbot.learning.parameter_tuner`` -- reuses it rather than re-deriving
     point-in-time gating a second time, which CLAUDE.md section 5 treats as the one rule a
     second implementation is most likely to get subtly wrong.
+
+    **A break in the ``long_term`` series (LEARN-3).** From Mon 23 Nov 2026 16:00 ET (the first
+    tuner pass after the 20/21 Nov go-live restart) a ``long_term`` graded trade here is a row
+    whose entry order FILLED; before it, every risk-allowed row counted, filled or not. Measured
+    on the live ledger on 20 Nov, the same rows give 18 independent windows and 8 wins under the old
+    definition and 17 windows and 9 wins under the new one (59 graded rows become 29; 31 resolved
+    rows are left out): the series is NOT visibly broken, and ``strategy_parameter_proposal_history``
+    keeps no definition version, so a later reader cannot tell the two apart. Read nothing across
+    that date as one series. ``compute_eligibility(...).trade_definition`` says which definition a
+    count was made under. The other strategies are unchanged.
     """
     if strategy not in STRATEGY_TAGS:
         raise ValueError(f"{strategy!r} is not a known strategy ({sorted(STRATEGY_TAGS)})")
@@ -322,12 +358,124 @@ def strategy_outcomes_since_version(conn: sqlite3.Connection,
     return _graded_rows(conn, strategy, window_start=started_at)
 
 
+ENTRY_MATCH_TOLERANCE_S = 2.0
+"""How far apart, in seconds, a ``long_term`` prediction row and its entry order may be and still
+be the same fire (LEARN-3). Measured on the live ledger on 20 Nov 2026: all 29 filled entry orders
+matched a row at exactly 0.0 s (the row and the order are written from one cycle's clock), and so
+did 30 cancelled ones; the one risk-allowed row that had no order of its own was 60.16 s from
+another order for the same contract."""
+
+FILLED_ENTRY_DEFINITION = "filled_entry"
+"""``EligibilitySnapshot.trade_definition`` of a strategy whose graded trade is a prediction row
+with a filled entry order (:data:`ORDER_PLACING_STRATEGIES`, from the 23 Nov 2026 break)."""
+
+RISK_ALLOWED_DEFINITION = "risk_allowed_resolved"
+"""``EligibilitySnapshot.trade_definition`` of every other strategy, and of ``long_term`` before the
+break: a resolved prediction row that cleared the risk rules."""
+
+ORDER_PLACING_STRATEGIES: frozenset[str] = frozenset({"long_term"})
+"""The strategies whose prediction rows stand for a real (paper) entry order, so a row is a trade
+only if that order filled. Spelled out, not imported from ``tbot.paper_trading.compute.long_term``
+(see :data:`STRATEGY_TAGS`). The shadow strategies place no order from a shadow row: their rows
+are what-ifs by design and are counted as they always were."""
+
+
+def definition_of(strategy: str) -> str:
+    """The definition of a graded trade ``strategy``'s counts are made under (LEARN-3)."""
+    return FILLED_ENTRY_DEFINITION if strategy in ORDER_PLACING_STRATEGIES else (
+        RISK_ALLOWED_DEFINITION)
+
+
+def _filled_entry_orders(conn: sqlite3.Connection, strategy: str
+                         ) -> dict[str, list[dt.datetime]] | None:
+    """``{occ_symbol: [submitted_at, ...]}`` of every order of ``strategy`` that has an entry fill
+    (a fill of quantity above zero), or ``None`` when the ledger cannot be read.
+
+    One order is one entry, however many partial fills it has. The contract comes from the fill's
+    own contract row, never from a headline text. The strategy is the order's own
+    ``meta.strategy`` (an exit order carries none, and another strategy's order is not this
+    one's). ``None`` is "unknown", which the caller must not read as "filled"."""
+    try:
+        # Under the write lock, as every other reader of the ledger's shared connection is
+        # (`ledger_join._decision_of_order`: two statements on one connection at once gave rows
+        # with the wrong shape). Reentrant, so a caller that holds it already is not blocked.
+        with write_lock():
+            found = conn.execute(
+                "SELECT e.order_id, c.occ_symbol, e.occurred_at "
+                "  FROM fill f "
+                "  JOIN order_events e ON e.order_id = f.order_id AND e.seq = 0 "
+                "  JOIN option_contract c ON c.contract_id = f.contract_id "
+                " WHERE f.qty > 0 AND json_valid(e.payload_json) "
+                "   AND json_extract(e.payload_json, '$.meta.strategy') = ?",
+                (strategy,)).fetchall()
+    except sqlite3.Error:
+        log.warning("tier_promotion: the order ledger could not be read, so no %s prediction "
+                    "row can be shown to have had a filled entry order; none is counted",
+                    strategy, exc_info=True)
+        return None
+    by_occ: dict[str, list[dt.datetime]] = {}
+    seen: set[str] = set()
+    for order_id, occ, occurred_at in found:
+        if order_id in seen:
+            continue
+        seen.add(order_id)
+        try:
+            at = dt.datetime.fromisoformat(occurred_at)
+        except (TypeError, ValueError):
+            continue
+        if at.tzinfo is None:
+            continue
+        by_occ.setdefault(occ, []).append(at)
+    return by_occ
+
+
+def _split_by_filled_entry(conn: sqlite3.Connection, strategy: str,
+                           rows: list[PredictionRow]
+                           ) -> tuple[list[PredictionRow], list[PredictionRow]]:
+    """``(rows that had a filled entry order, rows that did not)``, for a strategy that places
+    orders from its prediction rows; every row is "filled" for one that does not.
+
+    A row matches an order for the same contract no more than :data:`ENTRY_MATCH_TOLERANCE_S`
+    away, and one order is the entry of one row (the nearest first), so two what-if rows of one
+    cycle cannot both be one order's trade. An unreadable ledger matches nothing: unknown is not
+    a trade. Cancelled orders and rows with no order at all are the second list."""
+    if strategy not in ORDER_PLACING_STRATEGIES:
+        return rows, []
+    orders = _filled_entry_orders(conn, strategy)
+    if orders is None:
+        return [], list(rows)
+    kept: list[PredictionRow] = []
+    unfilled: list[PredictionRow] = []
+    for row in sorted(rows, key=lambda r: r.cycle_at):
+        candidates = orders.get(row.occ_symbol, [])
+        best = None
+        for index, at in enumerate(candidates):
+            gap = abs((at - row.cycle_at).total_seconds())
+            if gap <= ENTRY_MATCH_TOLERANCE_S and (best is None or gap < best[0]):
+                best = (gap, index)
+        if best is None:
+            unfilled.append(row)
+        else:
+            del candidates[best[1]]
+            kept.append(row)
+    return kept, unfilled
+
+
 def _graded_rows(conn: sqlite3.Connection, strategy: str, *,
                  window_start: dt.datetime | None) -> list[PredictionRow]:
+    """See :func:`_split_graded_rows`: the rows that count."""
+    return _split_graded_rows(conn, strategy, window_start=window_start)[0]
+
+
+def _split_graded_rows(conn: sqlite3.Connection, strategy: str, *,
+                       window_start: dt.datetime | None
+                       ) -> tuple[list[PredictionRow], list[PredictionRow]]:
     """Every row counted toward ``strategy``'s eligibility: this strategy's own tag(s), inside
     the current parameter window, cleared the same entry gates a real order would, resolved,
     and not inside a period CLAUDE.md section 5 says is excluded (an outage is not a market
-    condition).
+    condition). For ``long_term``, the one strategy that places a real order from a prediction
+    row, a row is a trade only if its entry order FILLED (LEARN-3, 20 Nov 2026); the second list
+    returned is the rows that passed every other test and had no filled entry order.
 
     Pre-filtered at the SQL/date layer by ``load_shadow_predictions(start=...)`` for the common
     case (a window spanning many days), then cut exactly at ``window_start``'s own instant here
@@ -371,7 +519,7 @@ def _graded_rows(conn: sqlite3.Connection, strategy: str, *,
             # An outage is not a market condition (CLAUDE.md section 5).
             continue
         kept.append(row)
-    return kept
+    return _split_by_filled_entry(conn, strategy, kept)
 
 
 def _trading_days_elapsed(window_start_date: dt.date, today: dt.date) -> int:
@@ -415,21 +563,23 @@ def compute_eligibility(conn: sqlite3.Connection, strategy: str, *,
     # self-consistent definition of "this strategy's activity has begun" rather than two that
     # could disagree.
     probe_start = bumped_at
-    probe_rows = _graded_rows(conn, strategy, window_start=probe_start)
+    probe_rows, probe_unfilled = _split_graded_rows(conn, strategy, window_start=probe_start)
     if not probe_rows and probe_start is None:
         window_start = None
     elif probe_start is not None:
         window_start = probe_start
     else:
         window_start = min(r.cycle_at for r in probe_rows)
-        probe_rows = _graded_rows(conn, strategy, window_start=window_start)
+        probe_rows, probe_unfilled = _split_graded_rows(conn, strategy,
+                                                        window_start=window_start)
 
     if window_start is None:
         return EligibilitySnapshot(
             strategy=strategy, parameter_version=version, window_started_at=None,
             trading_days=0, trades=0, wins=0, losses=0, unknown=0, win_rate=None,
             avg_pnl_dollars=None, eligible=False,
-            reasons=("no graded shadow fire has been recorded for this strategy yet",))
+            reasons=("no graded shadow fire has been recorded for this strategy yet",),
+            unfilled_what_if=len(probe_unfilled), trade_definition=definition_of(strategy))
 
     graded = [r for r in probe_rows if r.resolution in ("WIN", "LOSS")]
     unknown = len(probe_rows) - len(graded)
@@ -440,8 +590,12 @@ def compute_eligibility(conn: sqlite3.Connection, strategy: str, *,
     pnl_values = [r.pnl_dollars if r.pnl_dollars is not None else 0.0 for r in graded]
     avg_pnl = (sum(pnl_values) / len(pnl_values)) if pnl_values else None
 
+    # Both ends on the Eastern market date (CLAUDE.md section 1; LEARN-9, 20 Nov 2026). The
+    # window start is a tz-aware instant stored in UTC or Eastern; its bare ``.date()`` is the
+    # UTC date when it is stored in UTC, which is the NEXT day from 19:00 EST (20:00 EDT) on, and
+    # the clock started a day late for any bump or first fire after that hour.
     today = market_date(now)
-    trading_days = _trading_days_elapsed(window_start.date(), today)
+    trading_days = _trading_days_elapsed(market_date(window_start), today)
 
     reasons: list[str] = []
     if trading_days < MIN_TRADING_DAYS:
@@ -461,4 +615,5 @@ def compute_eligibility(conn: sqlite3.Connection, strategy: str, *,
         strategy=strategy, parameter_version=version, window_started_at=window_start,
         trading_days=trading_days, trades=trades, wins=wins, losses=losses, unknown=unknown,
         win_rate=win_rate, avg_pnl_dollars=avg_pnl, eligible=not reasons,
-        reasons=tuple(reasons))
+        reasons=tuple(reasons), unfilled_what_if=len(probe_unfilled),
+        trade_definition=definition_of(strategy))

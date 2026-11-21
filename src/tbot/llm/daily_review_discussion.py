@@ -57,6 +57,7 @@ only thing a caller does with a :class:`DiscussionReply` is write it to
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -157,17 +158,71 @@ class DiscussionReply:
                              f"the limit is {REPLY_MAX_CHARS}")
 
 
+_PLACEHOLDERS = frozenset({"n/a", "na", "n.a.", "none", "null", "nil", "undefined", "empty",
+                           "-", "--", "\u2014"})
+"""Whole values (after stripping and lower-casing) that stand for "nothing to say" (L9 of the G4
+review). Exact matches only: "None of the above is wrong" is a sentence."""
+
+
+def _real_text(value: object) -> bool:
+    """A string with a letter or digit that is not a placeholder."""
+    if not isinstance(value, str):
+        return False
+    stripped = value.strip()
+    return (any(ch.isalnum() for ch in stripped)
+            and stripped.lower() not in _PLACEHOLDERS)
+
+
+def has_words(text: str) -> bool:
+    """``True`` when ``text`` carries something a human reader would call an answer.
+
+    LEARN-7 (gap hunt, 20 Nov 2026): a reply of ``{}`` or ``{"": {"": ""}}`` is valid JSON with
+    no words in it, and "any non-empty text" counted it as an answer. L9 of the G4 review (the
+    same night): ``{"macd_rsi": ""}``, ``{"macd_rsi": null}``, ``{"macd_rsi": "N/A"}`` and a bare
+    ``N/A`` or ``null`` say nothing either: a key is a label, not a reply. So:
+
+    * text that parses as JSON is read by its VALUES (an object's keys are labels and do not
+      count): it has words when some string value has a letter or digit and is not a placeholder
+      (:data:`_PLACEHOLDERS`), or some value is a number or a boolean;
+    * any other text has words when it has a letter or digit and is not a placeholder as a whole.
+
+    This is NOT a parser of the reply into anything: it asks only whether there is something to
+    read, and reads nothing out of it (the module's safety property, the absence of a parser, is
+    untouched).
+    """
+    if not isinstance(text, str):
+        return False
+    try:
+        parsed = json.loads(text)
+    except (ValueError, RecursionError):
+        return _real_text(text)
+    stack = [parsed]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, (bool, int, float)) or _real_text(item):
+            return True
+    return False
+
+
 def clean_reply(model_id: str, raw: str) -> DiscussionReply | None:
-    """A model's raw reply content, capped and stripped, or ``None`` for an empty
-    one. There is no "malformed" case to detect here the way the closed questions
-    have one -- any non-empty text IS a usable reply, by this module's own design
-    (see the module docstring: the absence of a parser is the point)."""
+    """A model's raw reply content, capped and stripped, or ``None`` for an empty one or one
+    with no words in it (:func:`has_words`: ``{}``, ``{"": {"": ""}}``, ``...``). There is no
+    "malformed" case to detect here the way the closed questions have one -- any text with at
+    least one letter or digit IS a usable reply, by this module's own design (see the module
+    docstring: the absence of a parser is the point). A reply with no words is "no answer":
+    it is not counted, not fed to the next round and not part of the stability test."""
     if not isinstance(model_id, str) or not model_id:
         return None
     if not isinstance(raw, str):
         return None
     text = raw.strip()
     if not text:
+        return None
+    if not has_words(text):
         return None
     return DiscussionReply(model_id, text[:REPLY_MAX_CHARS])
 
@@ -370,7 +425,7 @@ def discussion_is_stable(previous: Mapping[str, str], current: Mapping[str, str]
     call.
 
     ``True`` only when every model that answered in ``current`` answered in ``previous``
-    too, and gave the IDENTICAL text (after stripping incidental leading/trailing
+    too (a reply with no words is no answer: LEARN-7), and gave the IDENTICAL text (after stripping incidental leading/trailing
     whitespace) both times -- the cheapest honest reading of "nobody's wording moved,
     so the round added nothing." A model answering in one round but not the other counts as
     a change, never a silent drop. ``False`` for an empty ``current`` (nothing to call
@@ -385,6 +440,12 @@ def discussion_is_stable(previous: Mapping[str, str], current: Mapping[str, str]
     analogue of the same idea: stable wording, not a stable closed answer, because a closed
     answer does not exist here to compare.
     """
+    # LEARN-7: a reply with no words ("{}", '{"": {"": ""}}') is no answer, so it is not part
+    # of the comparison. Two identical empty rounds are not "stable"; they are two rounds in
+    # which nobody said anything. :func:`clean_reply` already drops such a reply before it gets
+    # here, and this is the second lock for a caller that hands in raw text.
+    current = {m: t for m, t in current.items() if has_words(t)}
+    previous = {m: t for m, t in previous.items() if has_words(t)}
     if not current or not previous:
         return False
     if set(current) != set(previous):
