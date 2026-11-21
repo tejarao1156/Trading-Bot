@@ -9338,28 +9338,52 @@ def _strategy_status_rows(state: DashboardState) -> list[dict[str, Any]]:
     cfg = state.config or {}
     rows: list[dict[str, Any]] = []
 
+    from tbot.learning.tier_promotion import STRATEGY_MODE_KEYS, tier_from_mode
+
+    def _acts(strategy: str) -> bool:
+        """Whether this strategy's mode may place an order (UI-N7, 20 Nov 2026): the exact string
+        "act", read the way every other reader of the tier reads it (`tier_from_mode`). The
+        catalogue read only `<strategy>_enabled`, so opening_drive and macd_rsi, which run in
+        shadow mode and place no order, were drawn as LIVE."""
+        key = STRATEGY_MODE_KEYS[strategy]
+        return tier_from_mode(cfg.get(key, DEFAULTS.get(key))) == "paper"
+
+    def _shadow_evidence(strategy: str, enabled_key: str) -> str:
+        key = STRATEGY_MODE_KEYS[strategy]
+        return (f"{enabled_key}=True but {key}={cfg.get(key, DEFAULTS.get(key))!r}: it reads the "
+                "market and records graded what-ifs; it places no order at this tier.")
+
     opening_drive_on = _strategy_cfg_bool(cfg, "opening_drive_enabled")
+    opening_drive_acts = opening_drive_on and _acts("opening_drive")
     rows.append({
         "name": "opening_drive",
         "description": ("Buys a TSLA call or put just after the open when "
                          "price, volume and option flow agree on a "
                          "direction."),
-        "status": STRATEGY_LIVE if opening_drive_on else STRATEGY_BUILT_OFF,
-        "evidence": f"opening_drive_enabled={opening_drive_on!r} in the running config.",
+        "status": STRATEGY_LIVE if opening_drive_acts else STRATEGY_BUILT_OFF,
+        "evidence": (f"opening_drive_enabled={opening_drive_on!r} in the running config."
+                     if not opening_drive_on or opening_drive_acts
+                     else _shadow_evidence("opening_drive", "opening_drive_enabled")),
     })
 
     macd_rsi_on = _strategy_cfg_bool(cfg, "macd_rsi_enabled")
+    macd_rsi_acts = macd_rsi_on and _acts("macd_rsi")
     rows.append({
         "name": "macd_rsi",
         "description": ("Trades TSLA options off a MACD/RSI reversal signal "
                          "on 5-minute bars."),
-        "status": STRATEGY_LIVE if macd_rsi_on else STRATEGY_BUILT_OFF,
-        "evidence": f"macd_rsi_enabled={macd_rsi_on!r} in the running config.",
+        "status": STRATEGY_LIVE if macd_rsi_acts else STRATEGY_BUILT_OFF,
+        "evidence": (f"macd_rsi_enabled={macd_rsi_on!r} in the running config."
+                     if not macd_rsi_on or macd_rsi_acts
+                     else _shadow_evidence("macd_rsi", "macd_rsi_enabled")),
     })
 
     long_term_on = _strategy_cfg_bool(cfg, "long_term_enabled")
     long_term_wired = getattr(state, "long_term_log", None) is not None
-    if long_term_on and long_term_wired:
+    if long_term_on and long_term_wired and not _acts("long_term"):
+        long_term_status = STRATEGY_BUILT_OFF
+        long_term_evidence = _shadow_evidence("long_term", "long_term_enabled")
+    elif long_term_on and long_term_wired:
         long_term_status = STRATEGY_LIVE
         long_term_evidence = ("long_term_enabled=True and this process has a "
                                "long_term_log attached (the writer app.build() "
@@ -9378,8 +9402,14 @@ def _strategy_status_rows(state: DashboardState) -> list[dict[str, Any]]:
         long_term_evidence = f"long_term_enabled={long_term_on!r} in the running config."
     rows.append({
         "name": "long_term",
-        "description": ("Holds a TSLA call or put for 2 to 4+ weeks, aiming "
-                         "for a 15% gain, instead of trading same-day."),
+        # UI-N7 (20 Nov 2026): the 27 Oct text ("2 to 4+ weeks ... instead of trading same-day") was
+        # false from the restart of 18/19 Nov, when long_term_same_day_only came on (the paper default).
+        "description": (
+            "Buys a TSLA call or put 14 to 90 days out, aiming for a 15% gain, and sells it the "
+            "same day (long_term_same_day_only is on)."
+            if _strategy_cfg_bool(cfg, "long_term_same_day_only") else
+            "Holds a TSLA call or put for 2 to 4+ weeks, aiming for a 15% gain, instead of "
+            "trading same-day (long_term_same_day_only is off)."),
         "status": long_term_status,
         "evidence": long_term_evidence,
     })

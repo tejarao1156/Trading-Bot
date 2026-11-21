@@ -5806,7 +5806,13 @@ function renderLongTerm(d){
     tag.textContent="not available"; return;
   }
   tag.textContent=(d.enabled?"ON":"OFF")+" · "+String(d.n_open||0)+" open";
-  cap.textContent=String(d.paper_experiment||"PAPER EXPERIMENT, NOT A MEASURED EDGE.");
+  // UI-N7: the served caption is the 27 Oct text ("multi-week"). While the same-day rule is on (served
+  // as `same_day_only`, true/false/null), say what the hold is today. Null is unknown: nothing added.
+  cap.textContent=String(d.paper_experiment||"PAPER EXPERIMENT, NOT A MEASURED EDGE.")
+    +(d.same_day_only===true
+      ? " TODAY'S HOLD: each lot is sold the day it is bought (long_term_same_day_only is on), so "
+        +"\"multi-week\" above describes the 27 Oct design, not what runs now."
+      : "");
   const R=[];
   const add=(a,b)=>R.push(`<dt>${esc(a)}</dt><dd>${esc(String(b))}</dd>`);
   add("Switch (paper only)", d.enabled?"ON":"OFF");
