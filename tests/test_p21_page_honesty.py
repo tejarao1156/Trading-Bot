@@ -297,3 +297,45 @@ def test_home_positions_drew_a_four_minute_old_mark_as_current(tmp_path):
     mixed = _draw_home(tmp_path, [_home_row(), _home_row(mark_source="watch", mark_age_s=2.0,
                                                           mark_stale=False)])
     assert "chain price" in mixed["note"] and "venue quote" in mixed["note"]
+
+
+# ------------------------------------------------------------------ UIS-12
+def test_a_refused_sell_vanished_at_the_next_repaint(tmp_path):
+    """The refusal words were written into a status span that the next 5 s repaint of the
+    positions table recreated empty. Only an accepted request survived (as the chip)."""
+    sym = "TSLA261218P00300000"
+    out = _run(tmp_path, f"""
+__responses['/api/manual_close/{sym}/request']={{resolved:false,
+  note:"refused: manual_close_enabled is false"}};
+const btn={{disabled:false, getAttribute:(k)=>({{"data-key":"{sym}","data-action":"sell"}})[k]||null}};
+await lcActClick.call(btn);
+const row={js(_held_row(symbol=sym))};
+renderPositions([row], {{available:true}}, null, null, null);
+const repaint1=__els["positions"].innerHTML;
+const realNow=Date.now;
+Date.now=()=>realNow()+61000;
+renderPositions([row], {{available:true}}, null, null, null);
+const repaint2=__els["positions"].innerHTML;
+Date.now=realNow;
+// a lot that has left the table forgets the words
+renderPositions([], {{available:true}}, null, null, null);
+renderPositions([row], {{available:true}}, null, null, null);
+__out={{repaint1, repaint2, afterGone: __els["positions"].innerHTML}};
+""")
+    assert "refused: manual_close_enabled is false" in out["repaint1"], \
+        "a refused Sell's words were gone at the next repaint"
+    assert 'id="lc-status-' + sym + '"' in out["repaint1"]
+    assert "manual_close_enabled" not in out["repaint2"], "the refusal stayed past 60 s"
+    assert "manual_close_enabled" not in out["afterGone"], "the words outlived the row"
+
+
+def test_a_sell_whose_request_failed_vanished_at_the_next_repaint(tmp_path):
+    sym = "TSLA261218P00300000"
+    out = _run(tmp_path, f"""
+__responses['/api/manual_close/{sym}/request']=undefined;   // the fetch rejects
+const btn={{disabled:false, getAttribute:(k)=>({{"data-key":"{sym}","data-action":"sell"}})[k]||null}};
+await lcActClick.call(btn);
+renderPositions([{js(_held_row(symbol=sym))}], {{available:true}}, null, null, null);
+__out=__els["positions"].innerHTML;
+""")
+    assert "request failed" in out

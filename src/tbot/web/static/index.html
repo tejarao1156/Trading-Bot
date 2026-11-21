@@ -1298,6 +1298,25 @@ function sellReplyWords(reply){
 function pruneSellLanes(pos){
   for(const key of Array.from(sellLaneBySymbol.keys()))
     if(!pos.some(q=>q&&q.symbol===key&&q.manual_close_pending)) sellLaneBySymbol.delete(key);
+  // A refusal belongs to a lot that is still listed: a lot that left the table forgets its words.
+  for(const key of Array.from(sellReplyBySymbol.keys()))
+    if(!pos.some(q=>q&&q.symbol===key)) sellReplyBySymbol.delete(key);
+}
+// UIS-12 (20 Nov 2026): the words of a REFUSED or FAILED Sell, kept per symbol for SELL_REPLY_KEEP_MS.
+// The click handler wrote them into a status span that the next repaint of the positions table
+// (every 5 s) recreated empty, so a refusal ("refused: manual_close_enabled is false", "not a
+// currently open position", "request failed") was on the screen for under five seconds. An accepted
+// request needs no memory here: it becomes the chip. Page life only, like sellLaneBySymbol.
+const SELL_REPLY_KEEP_MS=60000;
+const sellReplyBySymbol=new Map();
+function rememberSellReply(symbol,words){
+  sellReplyBySymbol.set(String(symbol),{words:String(words),at:Date.now()});
+}
+function sellReplyHtml(symbol){
+  const r=sellReplyBySymbol.get(String(symbol));
+  if(!r) return "";
+  if(Date.now()-r.at>SELL_REPLY_KEEP_MS){ sellReplyBySymbol.delete(String(symbol)); return ""; }
+  return esc(r.words)+" \u2014 "+esc(etTime(new Date(r.at).toISOString()));
 }
 // The engine's and the Webull adapter's own words for "an order may exist" (copied from
 // `engine.py` `_run_exits` and its retry path and `broker/webull.py` `submit`): "submit failed: ..."
@@ -1385,7 +1404,7 @@ function manualCloseButtonHtml(symbol,pending){
   if(pending) return "";
   const s=esc(symbol);
   return ` <button class="lc-act" data-action="sell" data-key="${s}">Sell</button>`
-    +` <span class="muted" id="lc-status-${s}"></span>`;
+    +` <span class="muted" id="lc-status-${s}">${sellReplyHtml(symbol)}</span>`;
 }
 function renderMoneyConfidence(d,nowMs,cycleS){
   const el=$("mcbanner"); if(!el) return;
@@ -8547,12 +8566,15 @@ async function lcActClick(){
     const body=await r.json();
     // N16: the Sell reply says which lane the request took (`fast_lane`); see sellReplyWords.
     if(verb==="sell") rememberSellLane(key,body);
-    if(status) status.textContent = (body&&body.resolved)
+    const said = (body&&body.resolved)
       ? (verb==="apply"?"Applied.":verb==="dismiss"?"Rejected."
         :verb==="run_now"?"Requested — will run on the next cycle.":sellReplyWords(body))
       : ((body&&body.note)||"refused");
+    if(status) status.textContent = said;
+    if(verb==="sell"&&!(body&&body.resolved)) rememberSellReply(key,said);
   }catch(e){
     if(status) status.textContent="request failed";
+    if(verb==="sell") rememberSellReply(key,"request failed");
   }
 }
 function lcWireButtons(){
