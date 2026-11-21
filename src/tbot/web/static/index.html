@@ -595,8 +595,8 @@
        five-minute bar. A window onto /api/macd_rsi: no control, no recommendation, and nothing
        here can reach a trade. A DECISION to run the rule on paper, not a measured edge. -->
   <section class="s12" id="macdrsi-sec">
-    <h2>MACD/RSI (paper) <span class="tag" id="t-macdrsi"></span></h2>
-    <div class="cap" id="macdrsi-head">The operator decided to run this rule on paper money. This is not a measured edge.</div>
+    <h2>MACD/RSI <span class="tag" id="t-macdrsi"></span></h2>
+    <div class="cap" id="macdrsi-head">An operator decision, not a measured edge. Whether the rule sends orders depends on macd_rsi_mode: this line says which once the block has loaded.</div>
     <div class="cap" id="macdrsi-asof">No reading yet</div>
     <dl class="kv" id="macdrsi"></dl>
     <div class="scroll" style="max-height:340px;margin-top:8px">
@@ -5860,18 +5860,28 @@ function renderMacdRsi(d){
   const el=$("macdrsi"); if(!el) return;
   const tag=$("t-macdrsi"), asof=$("macdrsi-asof"), note=$("macdrsi-note");
   const cap=(text,cls)=>{ asof.textContent=text; asof.className="cap"+(cls?" "+cls:""); };
+  // UI-N11 (20 Nov 2026): the words follow `macd_rsi_mode`, served as `strategy_mode` ("act", "shadow",
+  // or null when unknown). They said "paper money" and "the bot trades a signal" for a shadow strategy.
+  const smode=d==null?null:d.strategy_mode;
+  const headEl=$("macdrsi-head");
+  if(headEl) headEl.textContent = d==null ? "No reading, so this block cannot say if the rule sends orders."
+    : smode==="act" ? "The operator decided to run this rule on paper money. This is not a measured edge."
+    : smode==="shadow" ? "SHADOW strategy: macd_rsi_mode is shadow, so each signal is graded as a what-if and no order is sent. This is not a measured edge."
+    : "macd_rsi_mode is not known to this page, so it cannot say whether the rule sends orders. This is not a measured edge.";
   note.textContent="This block only shows data. It has no button. "
     +"Each row shows the rule's reading of one closed five-minute bar. "
-    +"The bot trades a signal one bar after the bar that made it. "
-    +"The risk engine checks every order against all the risk rules. "
-    +"If a rule refuses an order, the outcome shows the refusal exactly as the bot wrote it. "
+    +(smode==="act"?"The bot trades a signal one bar after the bar that made it. "
+        +"The risk engine checks every order against all the risk rules. "
+        +"If a rule refuses an order, the outcome shows the refusal exactly as the bot wrote it. "
+      :smode==="shadow"?"The bot records a signal one bar after the bar that made it, as a shadow trade. No order is sent. "
+      :"Whether the bot trades a signal depends on macd_rsi_mode, which this page could not read. ")
     +"The 30-minute and 60-minute columns grade the signal. "
     +"They use the underlying price and the recorded bid of the chosen contract. "
     +"They are not fills. Move % is the move of that bar. "
     +"The x20 median column shows that move as a multiple of the median absolute move of the 20 bars before it. "
     +"The bot records these two values only. They change no decision. "
     +"The study of this repository found no edge for this rule: +0.58 bp at 30 minutes (t +0.25). "
-    +"The operator decided to run the rule on paper money.";
+    +(smode==="act"?"The operator decided to run the rule on paper money.":"The operator decided to run the rule.");
   if(d==null){
     el.innerHTML='<dt class="empty" style="grid-column:1/-1;color:var(--warn)">/api/macd_rsi did not answer. Nothing here is current.</dt>';
     tag.textContent="no reading"; cap("No reading. /api/macd_rsi did not answer.","dead"); return;
@@ -5889,6 +5899,7 @@ function renderMacdRsi(d){
   const S=d.state, P=S.params||{}, L=S.last||null;
   const on=S.enabled===true, off=S.enabled===false, stale=d.stale===true;
   tag.textContent=(stale?"STALE · ":"")+"switch "+(on?"ON":off?"OFF":"unknown")
+    +" · mode "+(smode==="act"?"act (paper orders)":smode==="shadow"?"shadow (no order)":"unknown")
     +" · bars "+(S.bars_mode==null?"unknown":String(S.bars_mode))+" · "+String(d.day||"");
   const when=S.as_of?etTime(S.as_of):"a time that the bot did not send";
   if(stale) cap("STALE. As of "+when+". "+String(d.stale_why||"The reading is older than three cycles")
@@ -5898,7 +5909,7 @@ function renderMacdRsi(d){
   else cap("As of "+when+(d.age_s==null?"":" ("+durText(d.age_s)+" ago)")+".","");
   const R=[];
   const add=(a,b,c)=>R.push(`<dt>${esc(a)}</dt><dd${c?` class="${c}"`:""}>${b}</dd>`);
-  add("Switch (paper only)", esc((on?"ON":off?"OFF":"unknown")+(S.switch_why?". "+S.switch_why:"")),
+  add("Switch (macd_rsi_enabled)", esc((on?"ON":off?"OFF":"unknown")+(S.switch_why?". "+S.switch_why:"")),
       off?"warn":"");
   add("Indicator exit", esc(P.indicator_exit===true?"ON":P.indicator_exit===false?"OFF":"unknown"),
       P.indicator_exit===false?"warn":"");
@@ -7265,15 +7276,24 @@ function globalAlerts(D){
   }
   // A feed is only "dead" inside the session; after the close an old book is the
   // ordinary state and the header's chain chip already says how old it is.
+  // N24 (20 Nov 2026): the strip named the fault and not its cause or its cost. It now says WHY (the
+  // server's own `age_reason`, or that none was served) and WHAT IT STOPS: new entries (R9 refuses an
+  // order priced off a book older than its limit) and, for a held lot, that its exit needs a fresh
+  // printed bid of that contract, which the held read supplies one contract at a time.
+  const deadFeedStops=" What it stops: new entries (R9 refuses an order priced off a book older than its limit). "
+    +"A held lot is sold only off a fresh printed bid of its own contract, read one contract at a time: "
+    +"see \"A HELD LOT CANNOT BE SOLD NOW\" if one cannot be read.";
   if(st&&st.market_open===true){
     if(!mk||!mk.available)
       out.push({head:"DEAD FEED",cls:"dead",link:"paper",
-        text:"no option chain this cycle while the market is open."});
+        text:"no option chain this cycle while the market is open. Why: "+(mk&&mk.note?String(mk.note):"no reason was served")
+          +"."+deadFeedStops});
     else{
       const cc=chainChip(mk);
       if(cc.cls==="dead")
         out.push({head:"DEAD FEED",cls:"dead",link:"paper",
-          text:`the option chain is not current (${cc.text}) while the market is open.`});
+          text:`the option chain is not current (${cc.text}) while the market is open. Why: `
+            +(typeof mk.age_reason==="string"&&mk.age_reason?mk.age_reason:"reason not served")+"."+deadFeedStops});
     }
   }
   const loop=ruleLoopAlerts(D,riskBig.length>0);
@@ -8213,12 +8233,23 @@ function mwRows(head,rows,empty){
 function mwLiveHtml(p){
   const L=p.live||{}, r=L.reading||{};
   const cls=MW_STATE_CLS[L.state]||"";
-  const head=`<div class="cap"><b class="${cls}" id="mw-state">${esc(L.state||"NO DATA")}</b> — ${esc(L.why||"")}`
+  // UI-N11 (20 Nov 2026): this block and the tables below it are two clocks. The watcher asks for
+  // TSLA only before the open (N13), so its cycle and bar times are the PRE-OPEN look; the bar tables
+  // are today's bars from the strategy's own path. Each is labelled with its source.
+  const head=`<div class="cap"><b>Watcher, pre-open look:</b> <b class="${cls}" id="mw-state">${esc(L.state||"NO DATA")}</b> — ${esc(L.why||"")}`
     +` · watcher cycle ${mwClock(L.cycle_at)} (${L.cycle_age_s==null?"age unknown":esc(durText(L.cycle_age_s))+" ago"})`
     +` · newest final 1-minute bar ${mwClock(L.newest_final_1m)} (${L.bar_age_s==null?"age unknown":esc(durText(L.bar_age_s))+" old"})`
     +(L.breaker?` · <span class="neg">${esc(L.breaker)}</span>`:"")+`</div>`;
-  if(!L.reading) return head+`<div class="muted" style="font-size:10.5px">No five-minute reading yet`
-    +(L.status?` — ${esc(L.status)}`:"")+`.</div>`;
+  if(!L.reading){
+    const bars=Array.isArray(p.recent_bars)?p.recent_bars:[];
+    // The watcher has no five-minute reading of its own after the open. Today's bars exist (from the
+    // strategy's own path, in the table below), so "No five-minute reading yet" would be false.
+    if(bars.length) return head+`<div class="muted" style="font-size:10.5px">The watcher has no five-minute reading of its own `
+      +`(it looks before the open only). Today's bars, from the strategy's own path, are in the table "Recent closed 5-minute bars" `
+      +`below: the newest opened ${mwClock(bars[bars.length-1].bar_ts)}.</div>`;
+    return head+`<div class="muted" style="font-size:10.5px">No five-minute reading yet`
+      +(L.status?` — ${esc(L.status)}`:"")+`.</div>`;
+  }
   const five=r.state==="ok"
     ? [["RSI(14)",mwNum(r.rsi,1)+" (before "+mwNum(r.rsi_prev,1)+")"],
        ["MACD histogram",mwNum(r.hist,3)+" (before "+mwNum(r.hist_prev,3)+", then "+mwNum(r.hist_prev2,3)+")"],
@@ -8246,9 +8277,16 @@ function mwSignalsHtml(p){
 function mwTradesHtml(p){
   if(p.mode==="traded"){
     const t=p.traded||{};
-    if(t.available===false||!Array.isArray(t.rows)) return `<h3 style="font-size:11px;margin:10px 0 4px">Trades today (paper account)</h3>`
+    // UI-N11: with macd_rsi_mode shadow no fill is expected, but a lot opened under an earlier mode may
+    // be in the ledger, so rows that exist are still said to be real paper fills.
+    const hasRows=Array.isArray(t.rows)&&t.rows.length>0;
+    const paperHead = p.strategy_mode==="shadow"
+        ? (hasRows?"Paper fills today (real paper fills from the ledger; macd_rsi_mode is shadow now)"
+                  :"Paper fills today (macd_rsi_mode is shadow, so none are expected)")
+      : p.strategy_mode==="act" ? "Trades today (paper account)" : "Paper fills today (macd_rsi_mode not served)";
+    if(t.available===false||!Array.isArray(t.rows)) return `<h3 style="font-size:11px;margin:10px 0 4px">${paperHead}</h3>`
       +`<div class="muted" style="font-size:10.5px">${esc(t.note||"The ledger view is not attached.")}</div>`;
-    return `<h3 style="font-size:11px;margin:10px 0 4px">Trades today (real paper fills from the ledger)</h3>`
+    return `<h3 style="font-size:11px;margin:10px 0 4px">${p.strategy_mode==="act"?"Trades today (real paper fills from the ledger)":paperHead}</h3>`
       +mwRows(["Contract","Side","Qty","In","Out","P&L","Why it closed"],
         t.rows.map(x=>[esc(x.contract||"—"),esc(x.side||"—"),esc(String(x.qty??"—")),mwNum(x.entry,2),mwNum(x.exit,2),
           x.pnl==null?"—":money(x.pnl),esc(x.exit_reason||"open")]),"No MACD/RSI fill today.");
@@ -8329,7 +8367,13 @@ function renderMacdWatch(mr,sym){
       +` This is not a day with no signals.</div>`;
     tag.textContent="could not be read"; cap("The MACD/RSI page could not be read.","warn"); return;
   }
-  tag.textContent=`${sym} · ${p.mode==="traded"?"traded on the paper account":"shadow, record only"}`;
+  // UI-N11: "traded on the paper account" was drawn for every TSLA page. It is true only while
+  // `macd_rsi_mode` is act; `strategy_mode` is served ("act", "shadow", or null when unknown).
+  const modeWord = p.mode!=="traded" ? "shadow, record only"
+    : p.strategy_mode==="act" ? "traded on the paper account"
+    : p.strategy_mode==="shadow" ? "shadow strategy: no order is sent (macd_rsi_mode is shadow)"
+    : "macd_rsi_mode not served: whether orders are sent is unknown";
+  tag.textContent=`${sym} · ${modeWord}`;
   const L=p.live||{};
   const liveWord=L.state==="LIVE"?"Live data.":"NOT LIVE: "+String(L.state||"no data")+".";
   cap("Read "+etTime(p.now)+" for market date "+String(p.session_date)+". "+liveWord,

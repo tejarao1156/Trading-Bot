@@ -381,8 +381,12 @@ def test_the_macd_rsi_panel_had_no_reader_in_the_page(tmp_path):
     assert section, "the panel's section is not on the page"
     for ident in ("macdrsi", "macdrsi-asof", "t-macdrsi", "macdrsi-rows", "macdrsi-note"):
         assert f'id="{ident}"' in section.group(0), ident
-    assert ("The operator decided to run this rule on paper money. This is not a measured edge."
-            in section.group(0))
+    # UI-N11 (20 Nov 2026): the static line no longer says the rule trades on paper money (macd_rsi is
+    # a shadow strategy at the shipped `macd_rsi_mode`). It says an operator decision, not an edge, and
+    # that the dynamic line (set from `strategy_mode`) names the mode; the act-mode sentence is drawn
+    # by `renderMacdRsi` (tests/test_p21_page_macd_dead_feed.py).
+    assert "An operator decision, not a measured edge." in section.group(0)
+    assert "paper money" not in section.group(0)
     from tests.test_a_dashboard_panel_was_added_and_the_browser_check_never_looked_at_it import (
         verify_ui_rows,
     )

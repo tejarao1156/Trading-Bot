@@ -5201,10 +5201,14 @@ def _macd_rsi_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
     day = market_date(now)
     published = getattr(state, "macd_rsi", None)
     open_now = _regular_session_open(now)
+    # UI-N11 (20 Nov 2026): whether macd_rsi may place an order, from `macd_rsi_mode` ("act" or
+    # "shadow"; anything else is None, unknown). The block said "paper money" for a shadow strategy.
+    raw_mode = cfg.get("macd_rsi_mode", DEFAULTS.get("macd_rsi_mode"))
     out: dict[str, Any] = {
         "available": False, "why": "No cycle has published a MACD/RSI reading yet.",
         "state": None, "day": day.isoformat(), "rows": [], "rows_error": None,
         "age_s": None, "stale": False, "stale_why": None, "market_closed": not open_now,
+        "strategy_mode": raw_mode if raw_mode in ("act", "shadow") else None,
         "cycle_seconds": cycle_s, "computed_at": now.isoformat()}
 
     ok, got = _ro_read(state, lambda ro: _macd_rsi_rows(ro, day))
