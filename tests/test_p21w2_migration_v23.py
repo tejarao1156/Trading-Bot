@@ -9,10 +9,11 @@ shadow records) cannot each bump the version and collide at the join. What is pi
 * migrating twice changes nothing;
 * no new column carries a default (an old row does not know its own session phase or scope:
   it reads NULL, never ``full`` -- CLAUDE.md section 2, "unknown is not zero");
-* the mirror's DDL declares every new column (``declared_columns``), so the first boot adds all nine to
-  the tables that already exist in the SHARED Postgres and creates the four new tables there; their
-  ROWS are not copied (the four tables are off the mirror list). What the first boot sends is pinned in
-  ``test_p21w2_mirror_v23_first_boot.py``.
+* the mirror's DDL declares every new column (``declared_columns``), so ONCE THE OPERATOR SAYS YES the first
+  boot adds all nine to the tables that already exist in the SHARED Postgres and creates the four new tables
+  there (their ROWS are not copied: the four tables are off the mirror list). Until then
+  ``postgres.HELD_BACK_FROM_SHARED_DATABASE`` holds all of it back; what is sent, held and released is pinned
+  in ``test_p21w2_mirror_v23_first_boot.py``.
 
 Tests are named after the mistake they catch. The columns below are the contract of the wave-2
 map (``~/tbot-wt/p21-w2-map.md``, section (e)); once this has merged, a change to one is a new

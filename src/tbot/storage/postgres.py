@@ -104,7 +104,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from tbot.storage.db import write_lock
+from tbot.storage.db import V23_NEW_COLUMNS, V23_NEW_TABLES, write_lock
 
 log = logging.getLogger(__name__)
 
@@ -568,6 +568,54 @@ _PG_UNIQUE_SQL = """SELECT c.relname, a.attname
                        AND c.relnamespace = current_schema()::regnamespace"""
 
 
+@dataclass(frozen=True)
+class HeldBack:
+    """Schema the mirror does NOT send to the shared database: whole tables (their ``CREATE TABLE`` and the
+    ``CREATE INDEX`` on them) and single columns (their ``ALTER TABLE ... ADD COLUMN``)."""
+
+    tables: frozenset
+    columns: frozenset
+
+
+HELD_BACK_FROM_SHARED_DATABASE = HeldBack(
+    tables=frozenset(V23_NEW_TABLES),
+    columns=frozenset((table, column) for table, column, _decl in V23_NEW_COLUMNS))
+"""Schema v23 (21 Nov 2026, wave 2 of the night build) reaches the LOCAL ledger only, until the operator says
+yes to changing the shared Postgres (RULES-10: the shared database is his decision, and a yes has not been
+given). The mirror copies the ROWS of 14 tables but applies the DDL of EVERY table in ``schema.sql`` on every
+boot, so without this the first boot would create four tables and an index there and send nine ``ALTER TABLE``
+(``chain_summary`` 2, ``gex_levels`` 2, ``news_item`` 3, ``macd_rsi_bar`` 2). With it, :meth:`_apply_schema`
+skips the held tables' ``CREATE TABLE`` and ``CREATE INDEX`` and :meth:`_add_missing_columns` skips the held
+columns. A ``chain_summary`` row still lands: :meth:`_copy_table` drops a column Postgres lacks, marks the row
+partial and names the column in ``status()["dropped_columns"]``, and the sweep re-sends the row once the column
+exists. Each such row keeps a fingerprint in the local queue file until then (about 390 a session).
+
+**His yes is one edit:** set this to ``HeldBack(frozenset(), frozenset())`` and restart; the first boot after
+that sends the nine ALTERs and the four tables and the index, and re-sends the held ``chain_summary`` rows with
+their values (``tests/test_p21w2_mirror_v23_first_boot.py`` pins both halves). A module-level constant: no
+settings row, no ``TBOT_*`` variable, no profile test, so it holds on every profile and a real-money
+host's credentials would inherit it, which is the safe direction."""
+
+_CREATE_TABLE_NAME = re.compile(r"CREATE TABLE(?: IF NOT EXISTS)?\s+(\w+)", re.IGNORECASE)
+_CREATE_INDEX_TABLE = re.compile(r"CREATE (?:UNIQUE )?INDEX\b.*?\bON\s+(\w+)", re.IGNORECASE | re.DOTALL)
+
+
+def _held_back(statement: str) -> bool:
+    """Whether ``statement`` is a ``CREATE TABLE`` or ``CREATE INDEX`` of a table in
+    :data:`HELD_BACK_FROM_SHARED_DATABASE`. Read at call time, so emptying the constant releases it."""
+    held = HELD_BACK_FROM_SHARED_DATABASE.tables
+    if not held:
+        return False
+    head = statement.lstrip()[:16].upper()
+    if head.startswith("CREATE TABLE"):
+        found = _CREATE_TABLE_NAME.match(statement.lstrip())
+    elif head.startswith("CREATE INDEX") or head.startswith("CREATE UNIQUE"):
+        found = _CREATE_INDEX_TABLE.match(statement.lstrip())
+    else:
+        return False
+    return found is not None and found.group(1) in held
+
+
 def _statements(sql: str) -> list[str]:
     """Split a DDL script into statements, line comments removed.
 
@@ -998,6 +1046,8 @@ class PostgresMirror:
     used to hold the last one, and the settings DDL applied at boot after the
     ledger schema replaced it: a reconnect re-created one table."""
     _schema_done: set = field(default_factory=set)
+    _held_noted: bool = False
+    """Said once per process that part of the schema is held back from the shared database."""
     _schema_next: dict = field(default_factory=dict)
     _schema_failed: dict = field(default_factory=dict)
     _identity: dict = field(default_factory=dict)
@@ -1360,6 +1410,12 @@ class PostgresMirror:
         was re-created and no ledger column was ever added again.
         """
         digest = self._remember_schema(sql)
+        held = HELD_BACK_FROM_SHARED_DATABASE
+        if (held.tables or held.columns) and not self._held_noted:
+            self._held_noted = True
+            log.info("mirror schema: %d table(s) and %d column(s) of schema v23 are held back from the "
+                     "shared database until the operator says yes (postgres.HELD_BACK_FROM_SHARED_DATABASE)",
+                     len(held.tables), len(held.columns))
         if not self.connect():
             return False
         return self._apply_schema(digest, resume=False)
@@ -1378,7 +1434,7 @@ class PostgresMirror:
         statement next cycle, rather than starting again and never finishing.
         """
         sql = self._schemas[digest]
-        statements = _statements(sql)
+        statements = [st for st in _statements(sql) if not _held_back(st)]
         start = self._schema_next.get(digest, 0) if resume else 0
         failed = self._schema_failed.get(digest, 0) if resume else 0
         for i in range(start, len(statements)):
@@ -1433,11 +1489,12 @@ class PostgresMirror:
             # asked again rather than recorded as done.
             return not self._out_of_time() and not self._link_down()
         added = 0
+        held = HELD_BACK_FROM_SHARED_DATABASE
         for table, columns in declared_columns(sql).items():
-            if table not in have:
+            if table not in have or table in held.tables:
                 continue
             for name, kind in columns:
-                if name in have[table]:
+                if name in have[table] or (table, name) in held.columns:
                     continue
                 if self._out_of_time():
                     return False

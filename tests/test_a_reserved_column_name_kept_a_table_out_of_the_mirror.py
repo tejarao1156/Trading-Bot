@@ -115,7 +115,12 @@ def test_a_reserved_column_name_kept_shadow_arm_session_out_of_the_mirror(tmp_pa
     assert len(declared) == 63, "the scan found a different number of tables than the schema has"
     assert pg.refused == [], f"Postgres would refuse: {pg.refused}"
     assert "shadow_arm_session" in pg.created
-    assert declared <= pg.created, f"never created in the mirror: {sorted(declared - pg.created)}"
+    # Schema v23's four tables are HELD BACK from the shared database until the operator says yes
+    # (RULES-10; `postgres.HELD_BACK_FROM_SHARED_DATABASE`): every OTHER table is created, and when the
+    # constant is emptied the held ones are too.
+    held = set(pgmod.HELD_BACK_FROM_SHARED_DATABASE.tables)
+    assert held.isdisjoint(pg.created), f"held back and created anyway: {sorted(held & pg.created)}"
+    assert declared - held <= pg.created, f"never created in the mirror: {sorted(declared - held - pg.created)}"
     assert ok is True, "a schema statement failed on the reconnect"
     assert mirror.last_error is None, mirror.last_error
 

@@ -1363,16 +1363,21 @@ def _migrate_v23(conn: sqlite3.Connection) -> None:
     nothing. **Additive and defaultless**, like every migration here since v4: nothing is
     backfilled and no old row is rewritten.
 
-    **What the first boot does to the SHARED Postgres** (``tests/test_p21w2_mirror_v23_first_boot.py``
-    pins it). The mirror copies the ROWS of 14 tables, but it applies the DDL of EVERY table in
-    ``schema.sql``: ``apply_schema`` creates the four new tables and the one index there, and
-    ``postgres._add_missing_columns`` sends nine ``ALTER TABLE ... ADD COLUMN IF NOT EXISTS`` (nullable,
-    no default; ``chain_summary`` 2, ``gex_levels`` 2, ``news_item`` 3, ``macd_rsi_bar`` 2), log line
-    "mirror schema caught up: 9 column(s) added". Every earlier schema change (v20 to v22) reached it the
-    same way. Rows: only ``chain_summary`` is copied with the new columns; ``gex_levels`` rows are not
-    copied at all where Postgres has no unique index on it (RULES-10), and the other tables and the four
-    new ones stay on local disk. A refused ALTER does not stall the mirror: the row lands without the
-    column, ``dropped_columns`` names it, and the sweep re-sends the row once the column exists.
+    **The shared Postgres gets NOTHING of v23 until the operator says yes** (RULES-10: the shared database is
+    his decision, and a yes has not been given). The mirror copies the ROWS of 14 tables but applies the DDL of
+    EVERY table in ``schema.sql`` on every boot, so by itself the first boot would create the four new tables
+    and the one index there (``apply_schema``) and send nine ``ALTER TABLE ... ADD COLUMN IF NOT EXISTS``
+    (``postgres._add_missing_columns``; ``chain_summary`` 2, ``gex_levels`` 2, ``news_item`` 3, ``macd_rsi_bar``
+    2; log line "mirror schema caught up: 9 column(s) added"), the way every earlier schema change (v20 to v22)
+    reached it. ``postgres.HELD_BACK_FROM_SHARED_DATABASE``, built from :data:`V23_NEW_COLUMNS` and
+    :data:`V23_NEW_TABLES` (defined once, here), makes the mirror skip exactly those statements. A
+    ``chain_summary`` row still lands, without its two new columns and marked partial (``dropped_columns``
+    names them); ``gex_levels`` rows are not copied at all where Postgres has no unique index on it (RULES-10);
+    the other tables and the four new ones stay on local disk. **His yes is one edit:** empty the constant
+    (``HeldBack(frozenset(), frozenset())``) and restart; the next boot sends the nine ALTERs and the creates,
+    and the sweep re-sends the held ``chain_summary`` rows with their values. A refused ALTER after that does
+    not stall the mirror either (the row lands without the column and is re-sent once it exists).
+    ``tests/test_p21w2_mirror_v23_first_boot.py`` pins the hold and the release.
 
     The recorded option book (parquet) carries its own columns and is not part of this
     migration: it is appended at the end, and an older file reads back with them empty.

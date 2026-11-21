@@ -1679,8 +1679,9 @@ CREATE INDEX IF NOT EXISTS ix_run_now_request_requested ON run_now_request(reque
 
 -- ----------------------------------------------------------------------------
 -- Wave 2 of the 20-21 Nov 2026 night build (schema v23). Four new tables, all record only and
--- all LOCAL DISK ONLY: none is on the Postgres mirror list (`postgres.LEDGER_TABLES`), though
--- `apply_schema` still applies the CREATE on every reconnect like every table in this file.
+-- all LOCAL DISK ONLY: none is on the Postgres mirror list (`postgres.LEDGER_TABLES`). `apply_schema`
+-- would also create them in the shared Postgres like every table in this file, so they and the nine v23
+-- columns are HELD BACK from it until the operator says yes (`postgres.HELD_BACK_FROM_SHARED_DATABASE`).
 -- Each is keyed on a natural key (a retry or a restart cannot duplicate a row) and is read by
 -- the end-of-day review only: nothing on the trading path reads any of them.
 
