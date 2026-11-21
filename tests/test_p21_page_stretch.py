@@ -94,3 +94,55 @@ __out=__els['c-spot'].textContent;
     assert "2 sources" in two and "not cross-checked" not in two, two
     none_named = chip({**market, "realtime_sources": []})
     assert "source not named" in none_named, none_named
+
+
+# ------------------------------------------------------------------ F-S8 and row 30a
+def _sell_rows(tmp_path, attempt=None, *, drop_table=False):
+    from tests.test_manual_close_api_endpoints import NOW, OCC, _state, _with_request
+
+    conn, _row = _with_request(tmp_path)
+    state = _state(conn)
+    if attempt is not None:
+        state.manual_close_attempts = {OCC: attempt}
+    if drop_table:
+        conn.execute("DROP TABLE manual_close_request")
+        conn.commit()
+    return TestClient(create_app(state)).get("/api/positions").json()[0], NOW, OCC
+
+
+def test_a_sent_attempt_showed_the_request_time(tmp_path):
+    """After `sent` or `failed` the chip drew the REQUEST's time ("clicked 10:00"), so a Sell that had
+    been failing for ten minutes could not be told from a fresh one. The attempt's own time is served."""
+    from tests.test_manual_close_api_endpoints import _attempt
+
+    later = dt.datetime(2026, 10, 5, 10, 3, 7, tzinfo=api_mod.ET)
+    row, _now, occ = _sell_rows(tmp_path, _attempt("TSLA261009C00380000", "sent", later))
+    assert row["manual_close_state"] == "sent"
+    assert api_mod._aware_iso(row["manual_close_attempt_at"]) == later
+    plain, *_ = _sell_rows(tmp_path / "b")
+    assert plain["manual_close_state"] == "requested" and plain["manual_close_attempt_at"] is None
+    sent = {"symbol": occ, "manual_close_pending": True, "manual_close_state": "sent",
+            "manual_close_at": "2026-10-05T10:00:00-04:00",
+            "manual_close_attempt_at": "2026-10-05T10:03:07-04:00",
+            "manual_close_detail": "offered at $9.00, not filled"}
+    failed = {**sent, "manual_close_state": "failed", "manual_close_detail": "no fresh read"}
+    unknown = {**sent, "manual_close_state": "mystery"}
+    out = _run(tmp_path, f"""
+__out={{sent: manualClosePendingChip({js(sent)}, true), failed: manualClosePendingChip({js(failed)}, true),
+       unknown: manualClosePendingChip({js(unknown)}, true)}};
+""")
+    assert "10-05 10:03 ET" in out["sent"] and "10-05 10:00 ET" in out["sent"], out["sent"]
+    assert "10-05 10:03 ET" in out["failed"], out["failed"]
+    assert "unknown" in out["unknown"] and "mystery" in out["unknown"], out["unknown"]
+    assert "close requested" not in out["unknown"] and "Sell sent" not in out["unknown"]
+
+
+def test_a_failed_pending_sell_read_said_no_pending_sell(tmp_path):
+    """`/api/positions` read the pending-Sell table with `{}` on a failed read, so a table that could
+    not be read drew no chip and an offered Sell button: "no Sell is pending", said on no evidence."""
+    row, _now, occ = _sell_rows(tmp_path, drop_table=True)
+    assert row["manual_close_pending"] is None, "an unreadable table was read as 'nothing pending'"
+    assert row["manual_close_state"] == "unknown"
+    assert "could not be read" in row["manual_close_detail"]
+    chip = _run(tmp_path, f"__out=manualClosePendingChip({js({'symbol': occ, **row})}, true);")
+    assert "could not be read" in chip, chip

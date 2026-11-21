@@ -1336,17 +1336,27 @@ function manualCloseChipWords(p,marketOpen){
   const kind=typeof p.manual_close_state==="string"?p.manual_close_state:null;
   const clicked=p.manual_close_at?etStamp(p.manual_close_at):"—";
   const said=p.manual_close_detail==null?"":String(p.manual_close_detail);
+  // F-S8: the time of the engine's last attempt, served for `sent` and `failed`. The chip drew only the
+  // REQUEST's time, so a Sell failing for ten minutes read like a fresh click.
+  const tried=p.manual_close_attempt_at?etStamp(p.manual_close_attempt_at):null;
+  // Row 30a: the request table could not be read. Said as unknown, never as "no Sell is pending".
+  if(kind==="unknown") return "Sell requests could not be read"+(said?": "+said.replace(/[.\s]+$/,""):"")+".";
+  // A state this page does not know is unknown, never "sent" and never "requested" (the contract with
+  // the server: a new state such as `expired` is drawn as what it is once the page learns it).
+  if(kind!==null&&kind!=="requested"&&kind!=="sent"&&kind!=="failed")
+    return "Sell state unknown (the server said \""+kind+"\"): no claim is made about the sale.";
   // `failed` is "nothing went, or the venue refused" (G-exit): a frame that promises the next cycle
   // is true for one reason only. Say what is known, as the engine said it, and promise nothing. An
   // "outcome unknown" submit may have left an order at the venue (the engine will not send a second
   // one until the venue shows none), so only that case says to look.
   if(kind==="failed")
     return "Not sold: "+(said?said.replace(/[.\s]+$/,""):"no reason was given")+"."
+      +(tried?" Last attempt "+tried+".":"")
       +(orderMayExist(said)?" An order may exist at the venue; check the positions list.":"");
   // `sent`: an order went out and the lot is still open. The engine's words say what happened (a
   // partial fill, a cancelled offer): show them as they are, never a frame that contradicts them.
   if(kind==="sent")
-    return "Sell sent"+(clicked==="—"?"":" (clicked "+clicked+")")+"."
+    return "Sell sent"+(tried?" "+tried:"")+(clicked==="—"?"":" (clicked "+clicked+")")+"."
       +(said?" "+said:" No fill is recorded yet.");
   // `requested`: the route serves the reason it is still waiting, from live state (the fast lane
   // on or off, the market closed): that wins, and it is all a reloaded page or a CLI request has.
@@ -1359,7 +1369,8 @@ function manualCloseChipWords(p,marketOpen){
   return "close requested";
 }
 function manualClosePendingChip(p,marketOpen){
-  if(!p||!p.manual_close_pending) return "";
+  if(!p) return "";
+  if(!p.manual_close_pending&&p.manual_close_state!=="unknown") return "";
   const asked=p.manual_close_at?" at "+etStamp(p.manual_close_at):"";
   return ' <span class="mcchip" style="color:var(--warn)" title="'
     +esc("a manual close was requested for this contract"+asked)+'">'

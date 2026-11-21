@@ -5422,20 +5422,25 @@ def _read_postmortems_or_fail(ro: sqlite3.Connection) -> dict[str, dict]:
     return rows
 
 
-def _manual_close_pending_requests(state: DashboardState) -> dict[str, str]:
+def _manual_close_pending_requests(state: DashboardState) -> dict[str, str] | None:
     """``{occ_symbol: requested_at}`` for every ``pending`` ``manual_close_request`` row, for the
     read-only badge and the Sell state ``/api/positions`` serves (OPERATOR-MANUAL-CLOSE, N16).
     Read on the dashboard's own private read-only connection (:func:`_ro_read`), never the shared
-    one, and without ``write_lock``: one SELECT of a few rows. ``{}`` on a read that fails, so an
-    unreadable table shows no badge rather than crashing the request.
+    one, and without ``write_lock``: one SELECT of a few rows.
+
+    ``None`` when the table could not be read (row 30a, 20 Nov 2026): it was ``{}``, which the page
+    drew as "no Sell is pending" on no evidence. With no ledger attached at all the answer is ``{}``:
+    the request table lives in the ledger, so nothing can be pending without one.
     """
     def read(ro: sqlite3.Connection) -> dict[str, str]:
         rows = ro.execute("SELECT occ_symbol, requested_at FROM manual_close_request "
                           "WHERE status = 'pending'").fetchall()
         return {str(r[0]): str(r[1]) for r in rows}
 
+    if state.conn is None:
+        return {}
     ok, result = _ro_read(state, read)
-    return result if ok else {}
+    return result if ok else None
 
 
 _MANUAL_CLOSE_DETAIL_MAX = 200
@@ -5478,8 +5483,19 @@ def _manual_close_requested_detail(state: DashboardState, now: dt.datetime) -> s
     return "recorded; the bot sends it when it next looks for requests"   # unknown: no claim
 
 
+def _manual_close_attempt_at(state: DashboardState, occ_symbol: str, sell_state: str | None) -> str | None:
+    """The time of the engine's last attempt for a lot whose Sell state is ``sent`` or ``failed``, as an
+    Eastern ISO stamp, else ``None`` (F-S8, 20 Nov 2026). The chip drew the REQUEST's time, so a Sell that
+    had been failing for ten minutes read like a fresh one. Only the attempt that decided the state."""
+    if sell_state not in _MANUAL_CLOSE_PHASES:
+        return None
+    attempt = (state.manual_close_attempts or {}).get(occ_symbol)
+    at = _aware_iso(attempt.get("at")) if isinstance(attempt, dict) else None
+    return at.astimezone(ET).isoformat() if at is not None else None
+
+
 def _manual_close_sell_state(state: DashboardState, occ_symbol: str,
-                             pending: dict[str, str], now: dt.datetime
+                             pending: dict[str, str] | None, now: dt.datetime
                              ) -> tuple[str | None, str | None, str | None]:
     """``(state, requested_at, detail)`` of one open lot's Sell, or all ``None`` (N16, slice 1).
 
@@ -5490,6 +5506,9 @@ def _manual_close_sell_state(state: DashboardState, occ_symbol: str,
     read (no known phase, no aware time, not a dict) says nothing about the sale: the state stays
     ``requested``. Unknown is not "sent".
     """
+    if pending is None:
+        return "unknown", None, ("the Sell request table could not be read, so this page cannot say "
+                                 "whether a Sell is pending")
     requested_text = pending.get(occ_symbol)
     if requested_text is None:
         return None, None, None
@@ -10983,13 +11002,16 @@ def create_app(state: DashboardState) -> FastAPI:
                 # OPERATOR-MANUAL-CLOSE: read-only -- true once an operator has run
                 # ``python -m tbot.ops.manual_close`` for this symbol and the bot has not yet
                 # picked it up and resolved it. Never set or cleared by this page.
-                "manual_close_pending": pos.occ_symbol in manual_close_pending,
+                "manual_close_pending": (pos.occ_symbol in manual_close_pending
+                                         if manual_close_pending is not None else None),
                 # N16 slice 1 (20 Nov 2026): where that request stands -- `requested`, `sent` or
                 # `failed` (`None` with no pending request), when it was written, and the engine's
                 # own words (or why it still waits). Text only; the page adds no control.
                 "manual_close_state": sell_state,
                 "manual_close_at": sell_at,
                 "manual_close_detail": sell_detail,
+                # F-S8: when the engine's last attempt was made (`sent` or `failed` only).
+                "manual_close_attempt_at": _manual_close_attempt_at(state, pos.occ_symbol, sell_state),
             }
             # `marked_at`, `mark_age_s`, `mark_source`, `mark_stale`, `mark_basis` and the watch's
             # own `received_at`, `quote_stamp`, `quote_age_s`: on every row, with the watch off too.

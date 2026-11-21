@@ -49,6 +49,8 @@ BASE_POSITION_KEYS = {
     # `requested`, `sent` or `failed` (`None` with no pending request), the time the request was
     # written, and the engine's own words or the lane's reason. Display only.
     "manual_close_state", "manual_close_at", "manual_close_detail",
+    # F-S8 (20 Nov 2026): when the engine's last attempt was made, for a `sent` or `failed` Sell.
+    "manual_close_attempt_at",
 }
 WATCH_KEYS = {"marked_at", "mark_age_s", "mark_source", "mark_stale", "mark_basis",
               "received_at", "quote_stamp", "quote_age_s"}
