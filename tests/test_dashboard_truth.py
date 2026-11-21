@@ -97,11 +97,13 @@ def test_the_displayed_target_is_the_one_that_fires(held_client):
     """
     row = held_client.get("/api/positions").json()[0]
     assert _exit_at(row["target_price"]) is ExitReason.TARGET
-    # round(), because 3.79 - 0.01 is 3.7800000000000002 in binary floating
-    # point and that value does clear the trigger. The cent below is 3.78.
+    # round(), because 3.78 - 0.01 is 3.7700000000000005 in binary floating point; the cent
+    # below the trigger is 3.77.
     assert _exit_at(round(row["target_price"] - 0.01, 2)) is not ExitReason.TARGET
-    # +50% of a $2.52 entry, to the cent, in the direction that fires.
-    assert row["target_price"] == pytest.approx(3.79)
+    # +50% of a $2.52 entry, to the cent, in the direction that fires. It was 3.79 until the
+    # ladder fired AT its edge (21 Nov 2026, EDGE_TOLERANCE): 2.52 * 1.5 is exactly 3.78, and
+    # 3.78 gave 0.4999999999999999 and held. The page follows the engine, so it says 3.78.
+    assert row["target_price"] == pytest.approx(3.78)
     assert row["target_fraction"] == ExitRules().target_fraction
 
 
@@ -114,12 +116,15 @@ def test_a_target_rounded_to_the_nearest_cent_is_a_price_that_does_not_fire():
     complaint this endpoint was fixed for, one cent smaller.
 
     A $1.11 entry has an exact +50% target of $1.6650. The nearest cent is
-    $1.66, which is 0.45 of a cent under the trigger and holds. And it is not
-    only halves: $2.52 * 1.5 has no exact binary representation, so a mark of
-    $3.78 gives 0.4999999999999999 and holds too.
+    $1.66, which is 0.45 of a cent under the trigger and holds. (A $2.52 entry
+    was the second case here until 21 Nov 2026: its +50% target is exactly
+    $3.78, which gave 0.4999999999999999 and held, and the ladder now fires AT
+    its edge, ``EDGE_TOLERANCE``, so $3.78 is the trigger and not a miss; the
+    exact edges are pinned in ``tests/test_a_mark_at_exactly_the_ladder_target_
+    missed_the_target.py``.)
     """
     rules = ExitRules()
-    for entry, nearest in ((1.11, 1.66), (2.52, 3.78)):
+    for entry, nearest in ((1.11, 1.66),):
         assert should_exit(
             now=NOW, entry_price=entry, mark=nearest, opened_at=OPENED,
             expiry=dt.date(2026, 9, 18), theta=-0.40,

@@ -1181,6 +1181,34 @@ def _require_aware(now: dt.datetime) -> None:
         raise ValueError("timestamps must be timezone-aware")
 
 
+EDGE_TOLERANCE = 1e-9
+"""How far short of its edge a gain fraction may land and still count as AT the edge.
+
+``(mark - entry) / entry`` is binary floating point, and a price that is exactly +50% of the price
+paid is not exactly 0.5: 2.52 paid and a 3.78 mark give 0.4999999999999999, so ``>= 0.50`` held a
+lot the rule says to sell, and a bid at exactly -25% (0.60 paid, 0.45 bid) gave -0.2499999999999999
+against ``<= -0.25``. Found for ``long_term`` first (M-1, 21 Nov 2026,
+``tbot.paper_trading.risk.long_term_exits.EDGE_TOLERANCE``, the same number, pinned equal by
+``tests/test_a_mark_at_exactly_the_ladder_target_missed_the_target.py``); this is the shared
+ladder's own copy, so that no import cycle is needed and either change reverts alone.
+
+Why 1e-9: the arithmetic's own error is about 1e-16, so 1e-9 is ten million times it. And it is far
+below any real price step: one cent on the dearest premium the bot may buy ($50) is 2e-4 of the
+price paid, so 1e-9 is about five millionths of one tick. No price on the tick grid can fall inside
+the margin without being exactly at the edge. A module constant, not a setting: it is a numeric
+margin and moves no edge by a tick."""
+
+
+def _reached_target(change: float, target_fraction: float) -> bool:
+    """Is the gain at or above the target, to within :data:`EDGE_TOLERANCE`?"""
+    return change >= target_fraction - EDGE_TOLERANCE
+
+
+def _reached_stop(change: float, stop_fraction: float) -> bool:
+    """Is the gain at or below the stop (``-stop_fraction``), to within :data:`EDGE_TOLERANCE`?"""
+    return change <= -stop_fraction + EDGE_TOLERANCE
+
+
 PRE_RELEASE_DAYS = (1, 2)
 """Calendar days before a release on which the earlier flatten applies."""
 
@@ -2395,7 +2423,7 @@ def should_exit(
         and trail_stop >= entry_price
         and trail_sized_this_cycle
     )
-    if change >= r.target_fraction and not trail_is_holding_this_position_open:
+    if _reached_target(change, r.target_fraction) and not trail_is_holding_this_position_open:
         return ExitDecision(ExitReason.TARGET, f"{change:+.0%} against a "
                                                f"{r.target_fraction:+.0%} target")
     # QUICK_PROFIT: where TARGET sits in the precedence list, and checked after it, so
@@ -2440,7 +2468,7 @@ def should_exit(
         stop_change, basis = (sellable - entry_price) / entry_price, "bid"
     else:
         stop_change, basis = change, "mark"
-    if stop_change <= -r.stop_fraction:
+    if _reached_stop(stop_change, r.stop_fraction):
         detail = (f"{stop_change:+.0%} on the {basis} against a "
                   f"-{r.stop_fraction:.0%} stop")
         if basis == "bid":
