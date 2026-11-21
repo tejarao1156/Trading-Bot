@@ -433,7 +433,7 @@ def band_rows(snap: ChainSnapshot, asof: dt.date, *,
             "mid": q.mid,
             # NULL for a `last` the producer says is not a trade price (the Webull parse falls back to
             # yesterday's close), as well as for a float that is not a price (DATA-8 and its review S5).
-            "last": (None if getattr(q, "last_known", None) is False else _known_last(q.last)),
+            "last": (None if q.last_known is False else _known_last(q.last)),
             "last_trade_at": q.last_trade_at,
             "volume": q.volume,
             "volume_known": q.volume_known,
