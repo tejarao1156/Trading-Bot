@@ -18,7 +18,7 @@ import math
 import re
 import sqlite3
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -8614,7 +8614,9 @@ def _llm_console_history_days(path: Path) -> list[dict]:
 
 
 def _llm_console_history(data_dir: str | Path, today: dt.date, *,
-                         trading_days_back: int = 14) -> list[dict[str, Any]]:
+                         trading_days_back: int = 14,
+                         review_dates: Collection[str] = (),
+                         council_dates: Collection[str] = ()) -> list[dict[str, Any]]:
     """The last ``trading_days_back`` real trading dates ending at ``today``, newest
     first, each carrying both gates' own status for that day -- ``"ok"``, ``"failed"``,
     or ``"no_data"`` when a real trading day has no recorded entry/field at all.
@@ -8627,6 +8629,14 @@ def _llm_console_history(data_dir: str | Path, today: dt.date, *,
     backward via :func:`tbot.market_calendar.is_trading_day` -- never a naive weekday
     check, so a real exchange holiday is skipped exactly like a weekend, never shown
     as a gap.
+
+    **P-12 (UI-N16, 21 Nov 2026): the same fact from the same source.** The log was the only source, so a day it
+    never recorded read "no_data" while the Daily review and Console tables, which read the BOARDS, showed four
+    reviewed rows for it. ``review_dates`` (the market dates of the daily review board's days that carry a strategy
+    row) and ``council_dates`` (the Eastern dates the council board's entries were reviewed on) are what those
+    tables read: a day with NO recorded status falls back to ``"ok"`` and the row says so
+    (``daily_review_from_board`` / ``council_from_board``, present only then). A status the log DID record,
+    ``"failed"`` included, is never overridden by a board. With neither given the rows are exactly as before.
     """
     by_date = {d["market_date"]: d for d in
               _llm_console_history_days(Path(data_dir).expanduser() / LLM_CONSOLE_HISTORY_FILE)}
@@ -8636,12 +8646,20 @@ def _llm_console_history(data_dir: str | Path, today: dt.date, *,
         if is_trading_day(cursor):
             dates.append(cursor)
         cursor -= dt.timedelta(days=1)
-    return [{"market_date": d.isoformat(),
-            "daily_review_status": (by_date.get(d.isoformat()) or {}).get(
-                "daily_review_status") or "no_data",
-            "council_status": (by_date.get(d.isoformat()) or {}).get(
-                "council_status") or "no_data"}
-           for d in dates]
+    out = []
+    for d in dates:
+        iso = d.isoformat()
+        logged = by_date.get(iso) or {}
+        row: dict[str, Any] = {"market_date": iso,
+                               "daily_review_status": logged.get("daily_review_status") or "no_data",
+                               "council_status": logged.get("council_status") or "no_data"}
+        for status_key, board_dates, flag in (("daily_review_status", review_dates, "daily_review_from_board"),
+                                              ("council_status", council_dates, "council_from_board")):
+            if row[status_key] == "no_data" and iso in board_dates:
+                row[status_key] = "ok"
+                row[flag] = True
+        out.append(row)
+    return out
 
 
 def _llm_console_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
@@ -8773,7 +8791,16 @@ def _llm_console_payload(state: DashboardState, now: dt.datetime) -> dict[str, A
             "auto_promotions": result["auto_promotions"].get(strategy, []),
         }
 
-    history = _llm_console_history(base, today)
+    # P-12: the dates the other two tables read (the review board's days with a strategy row; the council board's
+    # entries by the Eastern date they were reviewed on, never the UTC date).
+    council_dates = set()
+    for entry in council_entries:
+        reviewed = _parse_instant(entry.get("reviewed_at"))
+        if reviewed is not None:
+            council_dates.add(market_date(reviewed).isoformat())
+    history = _llm_console_history(
+        base, today, review_dates={d["market_date"] for d in review_days if d["strategies"]},
+        council_dates=council_dates)
     return {"available": True, "gate": gate, "strategies": strategies, "history": history}
 
 

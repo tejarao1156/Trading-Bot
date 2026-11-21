@@ -9077,10 +9077,13 @@ function lcHistoryBadge(status){
   if(status==="failed") return '<span class="down">Failed</span>';
   return '<span class="muted">No data</span>';
 }
+// P-12 (UI-N16): a day the gate's log never recorded but a board holds rows for is "Done (from the board)": the same
+// fact the Daily review and Console tables show, said with where it came from.
 function lcHistoryRowHtml(day){
+  const src=fromBoard=>fromBoard===true?' <span class="muted" style="font-size:10px">(from the board)</span>':"";
   return `<tr><td>${esc(day.market_date)}</td>`
-    +`<td>${lcHistoryBadge(day.daily_review_status)}</td>`
-    +`<td>${lcHistoryBadge(day.council_status)}</td></tr>`;
+    +`<td>${lcHistoryBadge(day.daily_review_status)}${src(day.daily_review_from_board)}</td>`
+    +`<td>${lcHistoryBadge(day.council_status)}${src(day.council_from_board)}</td></tr>`;
 }
 function drawLcHistoryRows(){
   const tb=$("lc-history-rows"); if(!tb) return;
