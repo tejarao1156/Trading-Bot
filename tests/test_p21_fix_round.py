@@ -208,7 +208,8 @@ def test_the_switch_text_said_the_page_reads_the_capability_record():
     assert "page" not in text.lower(), text
     assert "--status" in text and "end-of-day review" in text, text
     served = ROOT / "src" / "tbot" / "web"
-    files = [*served.glob("*.py"), served / "static" / "index.html"]
+    moved = ROOT / "src" / "tbot" / "paper_trading" / "web"  # long_term_view moved here; the walk must cover it
+    files = [*served.glob("*.py"), *moved.glob("*.py"), served / "static" / "index.html"]
     readers = [p.name for p in files
                if "capability_event(" in p.read_text(encoding="utf-8")
                or "FROM capability_event" in p.read_text(encoding="utf-8")]
