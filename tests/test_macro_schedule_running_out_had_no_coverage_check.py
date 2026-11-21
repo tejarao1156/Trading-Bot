@@ -270,6 +270,25 @@ def test_a_macro_row_with_no_family_name_is_still_judged():
     assert not after.covered and "Q9 macro" in after.gap
 
 
+def test_a_passed_row_with_no_family_name_is_stale_beside_a_future_fomc_row():
+    """The case the one-row test above cannot reach. With a future FOMC row in the
+    schedule, a loop that skipped "other macro" would still find a family with a release
+    ahead and call the calendar covered, while a misnamed row stood at a date that has
+    passed. (With ONE row and nothing else, the shared fallback judges it anyway, which
+    is why the test above passed with the family skipped: mutant M6 of the review.)"""
+    now = dt.datetime(2026, 12, 1, 12, 0, tzinfo=ET)
+    rows = [_row("FOMC statement Dec 9", dt.datetime(2026, 12, 9, 14, 0, tzinfo=ET)),
+            _row("Q9 macro", dt.datetime(2026, 11, 20, 8, 30, tzinfo=ET))]
+    cov = macro_schedule_coverage(now, schedule=rows)
+    assert not cov.covered, "a passed row with an unrecognised name was never judged"
+    assert "[other macro]" in cov.gap and "Q9 macro" in cov.gap
+    assert "[FOMC]" not in cov.gap, "the FOMC row is still ahead"
+    # The same unrecognised row, still ahead: covered, and the next release is the earlier one.
+    rows[1] = _row("Q9 macro", dt.datetime(2026, 12, 3, 8, 30, tzinfo=ET))
+    ahead = macro_schedule_coverage(now, schedule=rows)
+    assert ahead.covered and ahead.event.name == "Q9 macro"
+
+
 def test_the_real_calendar_goes_blind_when_any_one_family_runs_out():
     """The per-family version of `test_the_macro_calendar_alarm_is_not_vacuous`:
     one second after the last row of EACH family the calendar is blind, and the
