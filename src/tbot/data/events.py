@@ -753,10 +753,19 @@ def _trading_days_until(now: dt.datetime, when: dt.datetime) -> int | None:
     return count
 
 
+def _source_head(source: str) -> str:
+    """The page and the read date of a source string, without the sentence after it: the
+    text up to the first colon, and without a parenthesis. ``bls.gov/schedule/news_release/
+    cpi.htm, read 2026-09-15: every 2026 CPI release ...`` becomes ``bls.gov/schedule/
+    news_release/cpi.htm, read 2026-09-15``."""
+    return source.partition(":")[0].partition(" (")[0].strip()
+
+
 def _schedule_coverage(now: dt.datetime, kind: str,
                        schedule: list[ScheduledEvent],
                        refresh_hint: str, *,
-                       quiet: bool = False) -> EarningsCoverage:
+                       quiet: bool = False,
+                       terse: bool = False) -> EarningsCoverage:
     """Shared by :func:`earnings_coverage`, :func:`deliveries_coverage` and
     :func:`macro_schedule_coverage`. Same three-way question -- is there an
     entry of this ``kind`` ahead of ``now``, has the list run out, or has an
@@ -779,6 +788,12 @@ def _schedule_coverage(now: dt.datetime, kind: str,
     on the web thread could log the day's WARNING line and take the loop's
     once-a-day slot for it: a GET that changes state the loop reads. Every
     existing caller leaves it at its default and is unchanged.
+
+    ``terse`` is for a caller that joins several of these gaps into one sentence
+    (:func:`macro_schedule_coverage`): the ``gap`` is then only the clause that names the
+    entry and its date, with the page it was read from in brief, and carries neither the
+    ``CALENDAR_STALE`` prefix, the full source nor the refresh hint; the caller says those
+    once. Every other caller leaves it False and gets the full sentence, unchanged.
     """
     events = sorted((e for e in schedule if e.kind == kind), key=lambda e: e.when)
     if not events:
@@ -819,6 +834,11 @@ def _schedule_coverage(now: dt.datetime, kind: str,
             # refusal the operator sees -- and without it the operator is
             # told the calendar has stopped working but not which of several
             # look-alike lines to replace.
+            if terse:
+                return EarningsCoverage(None, (
+                    f"{event.name} was pencilled in for {event.when.astimezone(ET):%Y-%m-%d} "
+                    f"and never confirmed, and that date has passed "
+                    f"({_source_head(event.source)})"))
             return EarningsCoverage(None, (
                 f"{_CALENDAR_STALE_PREFIX}{event.name} was pencilled in for "
                 f"{event.when.astimezone(ET):%Y-%m-%d} and never confirmed, and "
@@ -827,6 +847,10 @@ def _schedule_coverage(now: dt.datetime, kind: str,
                 f"{refresh_hint}"))
 
     last = events[-1]
+    if terse:
+        return EarningsCoverage(None, (
+            f"ends at {last.name} on {last.when.astimezone(ET):%Y-%m-%d} "
+            f"({_source_head(last.source)})"))
     return EarningsCoverage(None, (
         f"{_CALENDAR_STALE_PREFIX}the calendar ends at {last.name} on "
         f"{last.when.astimezone(ET):%Y-%m-%d} and has not been refreshed since. "
@@ -890,22 +914,29 @@ _MACRO_REFRESH = (
     "MACRO_SCHEDULE is built one calendar year at a time from the Fed and BLS "
     "release calendars (see its own comment); extend it with the next year's "
     "dates")
-# What clears one family, said in its own alarm. The BLS pages refuse automated
-# requests (HTTP 403, 2026-11-20), so a person reads them in a browser and writes the
-# day they were read into each row's source.
-_MACRO_REFRESH_BY_FAMILY = {
-    "FOMC": (
-        "To clear it, extend MACRO_SCHEDULE with the next year's FOMC statements, read from "
-        "federalreserve.gov/monetarypolicy/fomccalendars.htm"),
-    "CPI": (
-        "To clear it, extend MACRO_SCHEDULE with the next year's CPI releases, read from "
-        "bls.gov/schedule/news_release/cpi.htm in a browser (bls.gov refuses "
-        "automated requests) and sourced with the day they were read"),
-    "jobs report": (
-        "To clear it, extend MACRO_SCHEDULE with the next year's jobs reports, read from "
-        "bls.gov/schedule/news_release/empsit.htm in a browser (bls.gov refuses "
-        "automated requests) and sourced with the day they were read"),
+# What clears a family, said once in the alarm for however many ran out. The BLS pages
+# refuse automated requests (HTTP 403, 2026-11-20), so a person reads them in a browser and
+# writes the day they were read into each row's source.
+_MACRO_REFRESH_WHAT = {"FOMC": "FOMC statements", "CPI": "CPI releases",
+                       "jobs report": "jobs reports"}
+_MACRO_REFRESH_WHERE = {
+    "FOMC": "federalreserve.gov/monetarypolicy/fomccalendars.htm",
+    "CPI": "bls.gov (it refuses automated requests; read it in a browser)",
+    "jobs report": "bls.gov (it refuses automated requests; read it in a browser)",
 }
+
+
+def _and_join(parts: list[str]) -> str:
+    return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+
+
+def _macro_refresh_hint(families: list[str]) -> str:
+    """One sentence for the families named, each publisher said once."""
+    what = [_MACRO_REFRESH_WHAT.get(f, "rows") for f in families]
+    where = list(dict.fromkeys(
+        _MACRO_REFRESH_WHERE.get(f, "the release calendar they came from") for f in families))
+    return (f"To clear it, extend MACRO_SCHEDULE with next year's {_and_join(what)} "
+            f"from {_and_join(where)}")
 
 
 MACRO_FAMILIES: tuple[str, ...] = ("FOMC", "CPI", "jobs report")
@@ -967,16 +998,19 @@ def macro_schedule_coverage(now: dt.datetime,
         return _schedule_coverage(now, "macro", schedule, _MACRO_REFRESH, quiet=quiet)
     results = [
         (family, _schedule_coverage(
-            now, "macro", families[family],
-            _MACRO_REFRESH_BY_FAMILY.get(family, _MACRO_REFRESH), quiet=quiet))
+            now, "macro", families[family], _macro_refresh_hint([family]),
+            quiet=quiet, terse=True))
         for family in (*MACRO_FAMILIES, _OTHER_MACRO) if family in families]
     stale = [(family, c) for family, c in results if not c.covered]
     if stale:
-        # One CALENDAR_STALE prefix however many families ran out: the refusal log files
-        # the line by it (`app._refusal_code`).
-        return EarningsCoverage(None, _CALENDAR_STALE_PREFIX + "; ".join(
-            f"[{family}] {c.gap.removeprefix(_CALENDAR_STALE_PREFIX)}"
-            for family, c in stale))
+        # One CALENDAR_STALE prefix and one how-to-clear hint however many families ran out:
+        # the refusal log files the line by the prefix (`app._refusal_code`), and the row is
+        # the engine's `macro calendar: ...` line cut to a fixed length, so every family's
+        # name and end date come first and the hint last.
+        return EarningsCoverage(None, (
+            _CALENDAR_STALE_PREFIX
+            + "; ".join(f"[{family}] {c.gap}" for family, c in stale)
+            + ". " + _macro_refresh_hint([family for family, _ in stale])))
     return EarningsCoverage(
         min((c.event for _, c in results), key=lambda e: e.when),
         lead_time_warning=" ".join(

@@ -219,6 +219,63 @@ def test_both_ended_families_are_named_in_one_gap():
     assert "[FOMC]" not in gap, "the FOMC calendar runs to 17 Nov 2027 here"
 
 
+# ------------------------------------------------------- the sentence must fit a refusal row
+# `Engine.tick` writes `f"macro calendar: {gap}"` into the cycle's errors, and the refusal row
+# is that line cut to `app._REFUSAL_DETAIL_CHARS`: 400 characters on the head these commits
+# were built on, 1,000 on the join head. The first per-family sentence was 919 characters for
+# two families (the full source and the how-to-clear hint repeated for each), so from 10 Dec
+# 2026 the durable row named CPI and cut the jobs report off (review finding C8). The old
+# one-family sentence was 392. Kept short on purpose, whatever the clip is.
+_REFUSAL_CLIP_BEFORE_THE_JOIN = 400
+
+
+def _shipped_rows(*names: str) -> list[ScheduledEvent]:
+    """Rows of the real calendar by name, so the sentence under test carries the shipped
+    sources."""
+    rows = [e for e in MACRO_SCHEDULE if e.name in names]
+    assert len(rows) == len(names), names
+    return rows
+
+
+def test_the_two_family_alarm_sentence_fits_in_a_refusal_row():
+    """CPI and the jobs report ended, the FOMC calendar still ahead: the whole line, both
+    families and the way to clear it, is under the 400-character clip."""
+    rows = _shipped_rows("CPI Dec", "jobs report Dec", "FOMC statement Jan 27 2027")
+    gap = macro_schedule_coverage(
+        dt.datetime(2026, 12, 10, 8, 30, 1, tzinfo=ET), schedule=rows).gap
+    line = f"macro calendar: {gap}"
+    assert len(line) <= _REFUSAL_CLIP_BEFORE_THE_JOIN, (len(line), line)
+    assert "[CPI]" in line and "[jobs report]" in line and "extend" in line
+    assert "2026-12-10" in line and "2026-12-04" in line
+
+
+def test_all_three_family_names_survive_a_400_character_cut():
+    """The worst case, all three ended: the sentence may be longer than 400, but the cut
+    keeps every family's name and its end date; only the tail of the how-to-clear hint goes."""
+    rows = _shipped_rows("CPI Dec", "jobs report Dec", "FOMC statement Nov 17 2027")
+    gap = macro_schedule_coverage(
+        dt.datetime(2028, 1, 3, 12, 0, tzinfo=ET), schedule=rows).gap
+    cut = f"macro calendar: {gap}"[:_REFUSAL_CLIP_BEFORE_THE_JOIN]
+    for name, date in (("[FOMC]", "2027-11-17"), ("[CPI]", "2026-12-10"),
+                       ("[jobs report]", "2026-12-04")):
+        assert name in cut and date in cut, (name, cut)
+
+
+def test_the_how_to_clear_hint_is_said_once_however_many_families_ended():
+    rows = _shipped_rows("CPI Dec", "jobs report Dec", "FOMC statement Nov 17 2027")
+    gap = macro_schedule_coverage(
+        dt.datetime(2028, 1, 3, 12, 0, tzinfo=ET), schedule=rows).gap
+    assert gap.count("extend MACRO_SCHEDULE") == 1, gap
+    assert gap.count("CALENDAR_STALE") == 1
+    # What to read, for each publisher that is involved and no other.
+    assert "federalreserve.gov/monetarypolicy/fomccalendars.htm" in gap
+    assert "bls.gov" in gap and "browser" in gap
+    bls_only = macro_schedule_coverage(
+        dt.datetime(2026, 12, 10, 8, 30, 1, tzinfo=ET),
+        schedule=_shipped_rows("CPI Dec", "jobs report Dec", "FOMC statement Jan 27 2027")).gap
+    assert "fomccalendars" not in bls_only.partition(". To clear it")[2], bls_only
+
+
 def test_the_covered_answer_is_the_earliest_release_ahead():
     """Nothing changes while every family has a release ahead: the answer is the
     next macro release of any family, as it was before the families were split."""
