@@ -1137,6 +1137,8 @@ ROLLBACKS: dict[str, list[Revert]] = {
     "polite": [Revert(("92de1f61", "b5c0eacc", "0072e0a4")), Revert(("fe583d9f",))],
     "chain_rank7": [Revert(("a2a2e5ba", "c5d398b8"))],
     "watcher_30b": [Revert(("b262858e",))],
+    "bars": [Revert(("dc90db32", "929a1c94"), settle=("tests/test_bar_regular_session_follows_the_exchange_calendar.py",),
+                    same_as=(("99493c58", "src/tbot/data/bars.py"),))],
     "small": [Revert(("db886661",)), Revert(("370439f2",)), Revert(("280416c8",)), Revert(("d629ad93",)),
               Revert(("a6110cea",)), Revert(("6c08a1b4",)),
               Revert(("5de349d3", "4671a114", "5a51028a"))],
@@ -1236,3 +1238,17 @@ def test_the_rollback_harness_cannot_see_a_wrong_order(throwaway_clone):
         ok, why = _try_revert(clone, head, rev)
         assert not ok, f"the harness passed a wrong order: {rev.stated()}"
         assert "conflict" in why, why
+
+
+def test_the_bar_rollback_line_hid_the_conflict_it_settles():
+    """T1: the line said two commits, in the wrong order, and no conflict. It names the order, the one
+    file removed by hand and the text the module has afterwards."""
+    entry = NIGHT["bars"]
+    for words in ("`git revert --no-commit dc90db32 929a1c94` (newest first)",
+                  "`git rm -f tests/test_bar_regular_session_follows_the_exchange_calendar.py` for the one "
+                  "modify/delete conflict", "`523a6d9b`, a test commit of the money group, also edits that test file",
+                  "`src/tbot/data/bars.py` is then the text from before RULES-8",
+                  "Either commit alone, or the two in the other order, conflicts",
+                  "found one equivalent mutant", "its note 4 says"):
+        assert words in entry, words
+    assert "revert `929a1c94` and `dc90db32`" not in entry

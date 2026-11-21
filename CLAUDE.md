@@ -68,9 +68,15 @@ fails if a cited `src/` file is missing.
   **Not locked to paper in code, said plainly.** It is a data filter with no switch and no profile check;
   it applies to every profile. **Not claimed:** any edge, or that a decision changes before 27 Nov (full
   days are identical); that the Webull reader needed it (it filters by its own session tag, so live was
-  inert). **Rollback:** no settings row; revert `929a1c94` and `dc90db32` (newest first). **Deployment:**
-  restart the bot. The independent verifier's verdicts were NOT VERIFIED (a different item of this group,
-  fixed) and then VERIFIED WITH NOTES; of this item it found two equivalent mutants and no gap.
+  inert). **Rollback:** no settings row. `git revert --no-commit dc90db32 929a1c94` (newest first), then
+  `git rm -f tests/test_bar_regular_session_follows_the_exchange_calendar.py` for the one modify/delete
+  conflict (`523a6d9b`, a test commit of the money group, also edits that test file); `src/tbot/data/bars.py`
+  is then the text from before RULES-8 (tried on the join head by the entry test). Either commit alone, or
+  the two in the other order, conflicts. **Deployment:** restart the bot. The independent verifier's
+  verdicts were NOT VERIFIED (a different item of this group, fixed) and then VERIFIED WITH NOTES; of this
+  item it found one equivalent mutant (the weekend guard read on the UTC day) and no gap; its note 4 says
+  `test_the_fallback_judged_the_weekend_on_the_bars_own_eastern_day` cannot fail, because inside the session
+  the UTC and the Eastern date are the same.
 
   Files: `src/tbot/data/bars.py`, `tests/test_bar_regular_session_follows_the_exchange_calendar.py`.
   Tests named after the mistake: `test_an_early_close_bar_read_as_regular_session`,
