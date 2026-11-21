@@ -351,3 +351,21 @@ def test_the_switch_text_builder_raised_on_a_huge_dial():
     for value in (1e13, -9e9, float("1e308")):
         text = _macd_switch_text(macd_rsi_last_signal_min=value)
         assert "The entry window is unreadable" in text, (value, text)
+
+
+# ============================================================ P9: overclaims in the new switch texts
+def test_the_new_switch_texts_claimed_more_than_the_code_does():
+    """Four texts promised a result the rule only tries for (CLAUDE.md LONG-TERM-SAME-DAY, HELD-WATCH-ACT,
+    PAPER-LOSS-HALTS-OFF)."""
+    from tbot.web.api import _SWITCH_WHAT
+
+    same_day = _SWITCH_WHAT["long_term_same_day_only"]
+    assert "at the latest" not in same_day and "tries to sell every lot the day it is bought" in same_day
+    assert "no fresh printed bid" in same_day and "overnight" in same_day, same_day
+    fast = _SWITCH_WHAT["manual_close_fast_lane"]
+    assert "with no fresh read" in fast and "next cycle" in fast and "sells the lot off one fresh read" not in fast, fast
+    enabled = _SWITCH_WHAT["long_term_enabled"]
+    assert "buys one TSLA call or put" not in enabled and "14 to 90 days" not in enabled, enabled
+    assert "long_term_max_fires_per_day" in enabled and "long_term_min_dte" in enabled, enabled
+    halts = _SWITCH_WHAT["paper_loss_halts_enabled"]
+    assert "On makes all three halt." not in halts and "own limits" in halts, halts

@@ -8966,8 +8966,8 @@ _SWITCH_WHAT: dict[str, str] = {
     # sentence group from the dated entry of CLAUDE.md or the comment in config.py that built it.
     "paper_loss_halts_enabled": (
         "Loss halts on paper. Off is the paper default. The daily kill switch, the drawdown "
-        "halt and the two-losing-days halt then do not stop trading. On makes all three halt. A "
-        "prod profile always sets this switch to ON."),
+        "halt and the two-losing-days halt then do not stop trading. On lets all three halt "
+        "when their own limits are reached. A prod profile always sets this switch to ON."),
     "paper_friction_budget_enabled": (
         "R7 day friction budget on paper. Off is the paper default. R7 then does not refuse a "
         "long_term buy. Every other strategy keeps R7. A prod profile always sets this switch "
@@ -8976,12 +8976,14 @@ _SWITCH_WHAT: dict[str, str] = {
         "Trend strength, record only. It records ADX(14) from the five-minute chart beside the "
         "opening drive's reading. It gates no entry and chooses no direction."),
     "long_term_enabled": (
-        "Long-term strategy, paper money only. It buys one TSLA call or put 14 to 90 days out, "
-        "and has its own exit rules. A prod profile always sets this switch to OFF."),
+        "Long-term strategy, paper money only. It buys TSLA calls or puts between "
+        "long_term_min_dte and long_term_max_dte days out, up to long_term_max_fires_per_day a "
+        "day. It has its own exit rules. A prod profile always sets this switch to OFF."),
     "long_term_same_day_only": (
-        "Same-day sale for long_term. On sells every lot the day it is bought, at the latest in "
-        "the session-end flatten window. Off carries a lot to its target, its stop or its "
-        "45-day limit. A prod profile always sets this switch to ON."),
+        "Same-day sale for long_term. On tries to sell every lot the day it is bought, by the "
+        "session-end flatten window. With no fresh printed bid it holds the lot, "
+        "and a sale that does not fill leaves it overnight. Off carries a lot to its target, its "
+        "stop or its 45-day limit. A prod profile always sets this switch to ON."),
     "capability_events_enabled": (
         "Capability record. It writes each change of the capability level, and the reason, to "
         "the ledger. Only the --status command and the end-of-day review read it. It only "
@@ -8991,9 +8993,10 @@ _SWITCH_WHAT: dict[str, str] = {
         "lot through its own exit path. A prod profile always sets this switch to OFF."),
     "manual_close_fast_lane": (
         "Fast lane for a Sell request. The loop sees the request within seconds, and an "
-        "exit-only pass sells the lot off one fresh read. Off makes the request wait for the "
-        "next cycle. It needs manual_close_enabled and held_read_mode act. A prod profile always "
-        "sets this switch to OFF."),
+        "exit-only pass reads the contract once. It sells the lot only off a fresh read. With no "
+        "fresh read the pass sends nothing, and the next cycle sells the lot. Off makes the "
+        "request wait for the next cycle. It needs manual_close_enabled and held_read_mode act. "
+        "A prod profile always sets this switch to OFF."),
     "premarket_recorder_enabled": (
         "Pre-market recorder. It records a gap reading before the open. It ships OFF because "
         "its price source is not a live Webull feed. It only records."),
