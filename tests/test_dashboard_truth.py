@@ -189,8 +189,10 @@ def test_progress_is_measured_against_the_trigger_not_the_cost_floor(held_client
     is stuck".
     """
     row = held_client.get("/api/positions").json()[0]
-    assert row["progress"] == pytest.approx(0.787, abs=0.003)
-    assert row["target_price"] - row["mark"] == pytest.approx(0.27, abs=0.005)
+    # 0.787 and 0.27 while the page showed 3.79 (the engine missed the exact +50% edge of a $2.52
+    # entry until 21 Nov 2026); the trigger is 3.78, so (3.52 - 2.52) / (3.78 - 2.52) is 0.794.
+    assert row["progress"] == pytest.approx(0.794, abs=0.003)
+    assert row["target_price"] - row["mark"] == pytest.approx(0.26, abs=0.005)
 
 
 def test_the_cost_floor_is_never_labelled_as_the_target(held_client):
@@ -222,7 +224,7 @@ def test_an_unmeasured_friction_is_not_a_cost_floor_of_zero(held_state):
     assert row["cost_floor_price"] is None
     assert row["cost_floor_gain"] is None
     assert row["cost_floor_clears"] is None
-    assert row["target_price"] == pytest.approx(3.79)
+    assert row["target_price"] == pytest.approx(3.78)
 
 
 def test_the_stop_and_the_clock_are_shown_because_they_fire_too(held_client):
@@ -264,7 +266,7 @@ def test_a_position_with_no_mark_still_states_its_trigger(held_state):
     row = TestClient(create_app(held_state)).get("/api/positions").json()[0]
     assert row["mark"] is None
     assert row["progress"] is None
-    assert row["target_price"] == pytest.approx(3.79)
+    assert row["target_price"] == pytest.approx(3.78)
 
 
 # ---------------------------------------------------------- (2) the CycleView
