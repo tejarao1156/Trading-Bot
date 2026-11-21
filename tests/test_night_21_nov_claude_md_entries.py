@@ -385,3 +385,31 @@ def test_the_macd_rsi_fire_cap_text_and_the_live_value_disagreed():
                  "one of the ten rows of `ACKNOWLEDGED_SHADOW_ROWS` in `src/tbot/config.py`",
                  "a stale-row WARNING again", "The text above stays as the record of 27 Oct 2026"):
         assert text in CAP_AMENDED, text
+
+
+# ---------------------------------------------------------------------------------------------
+# The chain entry of 20 Nov: the 126 s sentence (Q20a, plan row 47).
+# ---------------------------------------------------------------------------------------------
+CHAIN_20 = _entry("- **Webull chain, 20 Nov 2026:", section_end="## 3. The model boundary")
+
+
+def test_the_126_second_gap_was_called_a_gap_between_two_cycles():
+    """The 126 s is the distance between two log lines. The old clause stays, marked wrong, and a
+    dated correction follows the entry. The older pins of the 20 Nov entry test still hold."""
+    assert "are NOT fixed by this build. [The clause about the 126 s is wrong. See the correction of " \
+           "21 Nov 2026 at the end of this entry.]" in CHAIN_20
+    assert "the 126 s gap between two cycles on 19 Nov at 11:06 ET" in CHAIN_20  # the record
+    start = CHAIN_20.index("*Correction, 21 Nov 2026 (Q20a, plan row 47).*")
+    correction = CHAIN_20[start:CHAIN_20.index("*Amended 21 Nov 2026", start)
+                          if "*Amended 21 Nov 2026" in CHAIN_20[start:] else len(CHAIN_20)]
+    for words in ("It stays here as the record of what was written on 20 Nov",
+                  "the distance between two `option snapshots this read` log lines, 11:06:19 and 11:08:25",
+                  "started 60 to 61 s apart (11:04:11, 11:05:11, 11:06:11, 11:07:12, 11:08:12)",
+                  "The 11:07 cycle ran on time",
+                  "(three timeouts in a row at 11:06:16 held it for 60 s)",
+                  "a read that sends no option request writes no `option snapshots this read` line",
+                  "**No cycle was late on 19 Nov:**", "the longest, 321 s, from 15:26:17",
+                  "Do not cite 126 s as a measure of a late cycle",
+                  "The 103.9 s read of 18 Nov at 15:03 ET stands as written"):
+        assert words in correction, words
+    assert start > CHAIN_20.index("`test_the_cost_cap_was_read_from_the_wrong_key`")

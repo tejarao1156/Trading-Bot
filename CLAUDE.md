@@ -393,7 +393,8 @@ fails if a cited `src/` file is missing.
   F-N4: a design decision, not a third patch that night. **What that means:** the dispatcher still
   waits for its requests with no time limit. The 103.9 s read of 18 Nov at 15:03 ET, and the 126 s gap
   between two cycles on 19 Nov at 11:06 ET (two consecutive `option snapshots this read` log lines
-  126 s apart; its cause was not traced), are NOT fixed by this build. Nothing in it bounds a read. The work is kept whole on the branch `ll/n-chain` (head
+  126 s apart; its cause was not traced), are NOT fixed by this build. [The clause about the 126 s
+  is wrong. See the correction of 21 Nov 2026 at the end of this entry.] Nothing in it bounds a read. The work is kept whole on the branch `ll/n-chain` (head
   `a2a08ba2`), which this build does not touch. The R4 entry above carries a dated correction of its
   sentence about the wait.
 
@@ -499,6 +500,20 @@ fails if a cited `src/` file is missing.
   `test_the_priority_window_was_not_swept_inside_300s`,
   `test_the_price_of_the_split_to_the_rest_of_the_warm_tier_was_not_logged`,
   `test_the_cost_cap_was_read_from_the_wrong_key`.
+
+  *Correction, 21 Nov 2026 (Q20a, plan row 47).* The clause above about "the 126 s gap between two
+  cycles on 19 Nov at 11:06 ET" is wrong. It stays here as the record of what was written on 20
+  Nov. The 126 s is the distance between two `option snapshots this read` log lines, 11:06:19 and
+  11:08:25. The cycles themselves started 60 to 61 s apart (11:04:11, 11:05:11, 11:06:11, 11:07:12,
+  11:08:12). The 11:07 cycle ran on time. It sent no option request because the reader's breaker was
+  open (three timeouts in a row at 11:06:16 held it for 60 s), and a read that sends no option
+  request writes no `option snapshots this read` line (see the 18 Nov entry above). **No cycle was
+  late on 19 Nov:** the longest start-to-start gap that day was 61 s, and on 20 Nov it was 61 s
+  too. The late cycles in the record are on 18 Nov (the longest, 321 s, from 15:26:17), and N2,
+  N3b and F-N4 are about them. Do not cite 126 s as a measure of a late cycle. The 103.9 s read of
+  18 Nov at 15:03 ET stands as written. Source: the bot's log, read for the research brief of 21
+  Nov 2026 (the brief `ROW47-unknown-gaps-2026-11-21.md` in `docs/audit/research/`, local only). Pinned by
+  `tests/test_night_21_nov_claude_md_entries.py`.
 
 - **MACD/RSI watcher, 20 Nov 2026: SPY and QQQ removed (N13) and a wall on its bars request (N3b);
   record only; not locked to paper in code.**
