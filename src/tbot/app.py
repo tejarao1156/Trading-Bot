@@ -4496,7 +4496,7 @@ class Application:
         out = dict(pending)
         try:
             held = {p.occ_symbol: p for p in self.engine.portfolio.open_positions}
-            carried = set(self._lane_unresolved)
+            carried = set(getattr(self, "_lane_unresolved", None) or ())
             for occ in sorted(pending):
                 request = pending[occ]
                 if occ in carried or request.id is None:

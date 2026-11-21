@@ -291,6 +291,18 @@ def test_the_cleanup_says_what_it_did(rig, lines):
     assert "nothing was sold" in said[0].lower(), said[0]
 
 
+def test_an_application_built_without_the_carry_field_still_picked_the_request_up(rig, caplog):
+    """Many tests (and replays) build an ``Application`` by hand: the cleanup reads the carry set with a
+    default, so a missing attribute is not a fault that logs an exception at every pickup."""
+    r = rig()
+    _click(r, WALL0 + dt.timedelta(seconds=5))
+    del r.app._lane_unresolved
+    with caplog.at_level(logging.ERROR, logger="tbot"):
+        r.app._apply_manual_close_requests(LATER)
+    assert r.engine.manual_close_requested == frozenset({OCC})
+    assert [m for m in caplog.records if m.levelno >= logging.ERROR] == []
+
+
 def test_the_cleanup_failing_left_the_old_behaviour(rig, monkeypatch, caplog):
     """A fault in the cleanup must not stop the pickup: the engine is handed what it was handed
     before this change, and the fault is logged."""
