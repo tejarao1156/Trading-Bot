@@ -79,3 +79,15 @@ Written by /aar-loop after each session's After Action Review. Read this file be
 - Actual: On 20 Nov the operator asked at 16:39:40 ET whether his UI changes were looked at; the live audit then found 20 new issues (UI-N1 to UI-N20). Tonight's render after the go-live also showed a 'PAGE NOT CURRENT' header while three refuters read the API (cause not confirmed).
 - Why: The plan had page code reviews but no live render row. Fix proposed: a 'live render' row in each day's plan template; not applied.
 - tags: dashboard,process,fix-proposed
+
+## 2026-11-20 -- After any commit on the live branch (even docs only), run 'git merge-base --is-ancestor base_tsla <rollback branch>'. A rollback branch built on an older tip cannot fast-forward, so the rollback the CLAUDE.md entries describe would refuse.
+- Expected: ll/n-rollback-1120 stays a one-step fast-forward rollback for tonight's go-live.
+- Actual: On 20 Nov my docs commit 99493c58 moved base_tsla; the rollback branch (d063aa25, on 32c4ed56) no longer fast-forwarded. Caught at once by the ancestry check and rebuilt as 909fc4c9 (code = 6a426998).
+- Why: The same trap as R4's ll/r4-rollback on 18 Nov (CLAUDE.md, the 18 Nov chain entry). Fix applied: the check is written into the Monday plan's state table and BUILD-STATUS.
+- tags: rollback,git,fix-applied
+
+## 2026-11-21 -- After ANY integrator commit on a join branch (even a test-only one), run every tests/*cannot_reach*, *boundary*, *import* and moved-module guard before the next step; a test file can break a guard as easily as source can.
+- Expected: Tonight's integrator guard fix (166e49a2) and the CLAUDE.md entry test (dc579241) were checked by their own tests and merged.
+- Actual: Both broke the moved-module guard (test_a_boundary_test_kept_guarding_a_module_path_after_the_module_moved): one walked risk/ but not paper_trading/risk/, the other spelled moved modules by their old paths. Found only by W2-MONEY's wider regression; fixed on the join.
+- Why: The checks run were scoped to the files changed; the guards that scan every file were not in the scope. Fix applied: the go-live checklist runs all guards after each integrator commit.
+- tags: integration,guards,fix-applied

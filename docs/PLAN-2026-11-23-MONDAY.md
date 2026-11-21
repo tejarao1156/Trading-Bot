@@ -11,7 +11,7 @@ hold phases B and C.
 | Item | State |
 |---|---|
 | Live bot | `base_tsla` = `32c4ed56` (tonight's join), PID 62059, restarted 21:33:09 ET. Boot: 0 Traceback, 0 ERROR; fast lane ON; watcher TSLA only; held read act; 6 in flight, 2 retries, cap 240 |
-| Rollback | `ll/n-rollback-1120` (`d063aa25`, the code of `6a426998`): fast-forward, then restart (CLAUDE.md, the chain and Sell entries) |
+| Rollback | `ll/n-rollback-1120` = `909fc4c9` (rebuilt 22:04 on top of the docs commit `99493c58`; code = `6a426998`): fast-forward, then restart. After ANY commit on `base_tsla`, check `git merge-base --is-ancestor base_tsla ll/n-rollback-1120` first; if false, cherry-pick its revert onto the new tip |
 | Ledger copy | `~/tbot-wt/ledger-backups/tbot-20261120-2123.sqlite3`, integrity ok (same disk: OPS-4) |
 | Paper book | flat; 20 Nov: 8 lots, 8 wins, +$768.94 (5 independent windows) |
 | Laptop | **on battery, about 48% at 21:45 ET, about 2.5 h left**. If it dies, the bot stops, and after a restart FileVault waits for your login (OPS-5) |
