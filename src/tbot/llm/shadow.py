@@ -1880,12 +1880,15 @@ class Shadow:
                     total_in += ci or 0
                     total_out += co or 0
                     total_calls += cc
-                    answered_total += len(answers)
                     out: dict[str, str] = {}
                     for model_id, content in answers:
                         reply = clean_reply(model_id, content)
                         if reply is not None:
                             out[model_id] = reply.text
+                    # Only a reply with words is an answer (LEARN-7): a model that sent "{}" or
+                    # '{"": {"": ""}}' says nothing, and counting it here let a night in which
+                    # nobody said anything read as a night that was answered.
+                    answered_total += len(out)
                     return out
 
                 final_replies_by_model, rounds_run = run_discussion_rounds(ask_round)
