@@ -537,9 +537,9 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: Mapping[str, Any], *, no
     ``big_move_coverage`` and the marker."""
     target: dt.date | None = None
     try:
-        if now.tzinfo is None:
-            log.error("big moves: the pass was called with a naive clock; nothing is covered (a naive time is never read "
-                      "as UTC)")
+        if now.tzinfo is None or now.utcoffset() is None:
+            _say_once("naive", "big moves: the pass was called with a naive clock (no UTC offset); nothing is covered (a naive "
+                      "time is never read as UTC)")
             return None
         data_dir = config.get("data_dir")
         if not isinstance(data_dir, str) or not data_dir:

@@ -936,3 +936,31 @@ def test_the_open_lots_were_not_read_suffix_was_dropped():
     text = bm.long_term_action(trips, move, open_lots=None)
     assert text.startswith("opened a put at") and text.endswith("; open lots were not read"), text
     assert "open lots were not read" not in bm.long_term_action(trips, move, open_lots=[])
+
+
+class _NoOffset(dt.tzinfo):
+    """A tzinfo that names no offset, so ``now.tzinfo`` is set and ``now.utcoffset()`` is ``None``: aware by one test, naive by
+    the standard's."""
+
+    def utcoffset(self, value):
+        return None
+
+    def dst(self, value):
+        return None
+
+    def tzname(self, value):
+        return None
+
+
+def test_a_clock_with_no_utc_offset_was_read_as_aware_and_raised_every_cycle(tmp_path, conn, caplog):
+    """N3: ``now.tzinfo is None`` let a ``tzinfo`` that returns no offset through, and ``astimezone`` then raised a ValueError
+    traceback on every cycle. It is a naive time: nothing is covered and the error is logged once."""
+    config = {"data_dir": str(tmp_path / "data")}
+    odd = dt.datetime(2026, 11, 18, 17, 0, tzinfo=_NoOffset())
+    assert odd.tzinfo is not None and odd.utcoffset() is None
+    with caplog.at_level(logging.ERROR):
+        for _ in range(4):
+            assert bm.maybe_run_nightly(conn, config, now=odd) is None
+    assert caplog.text.count("naive clock") == 1, "the error was logged every cycle"
+    assert "Traceback" not in caplog.text, "a traceback was logged"
+    assert not (tmp_path / "data").exists()
