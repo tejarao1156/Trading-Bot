@@ -120,3 +120,15 @@ def test_the_report_carried_the_cancel_table(tmp_path):
         ro.close()
     text = er.render_markdown(review)
     assert "Entry orders (long_term)" in text and "1 entry order" in text
+
+
+def test_every_quote_age_bucket_edge_is_where_the_rules_put_it():
+    """30 s (the exits' bound on a bid they sell off), 120 s (two cycles), 300 s (R9): each edge belongs to the lower
+    bucket, and a value just past it to the next. A 60 s edge or a 45 s age in the first bucket passed before (review
+    finding V6)."""
+    cases = [(0.0, "30 s or less"), (30.0, "30 s or less"), (30.01, "31 to 120 s"), (45.0, "31 to 120 s"),
+             (60.0, "31 to 120 s"), (120.0, "31 to 120 s"), (120.01, "121 to 300 s"), (300.0, "121 to 300 s"),
+             (300.01, "over 300 s"), (5000, "over 300 s"), (-0.01, "unknown"), (None, "unknown"), ("30", "unknown")]
+    for age, label in cases:
+        assert er._age_bucket(age) == label, (age, label)
+    assert [bound for bound, _ in er.QUOTE_AGE_BUCKETS[:3]] == [30.0, 120.0, 300.0]

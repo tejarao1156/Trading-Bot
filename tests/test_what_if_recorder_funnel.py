@@ -137,3 +137,18 @@ def test_the_note_helpers_never_raise_on_a_state_with_no_slot():
     shadow_loop.note_confidence_fire(state, at=AT)
     shadow_loop.note_confidence_no_row(state, at=AT, reason=shadow_loop.WHATIF_NO_CONTRACT)
     assert state.confidence_refused_stats.no_row == {shadow_loop.WHATIF_NO_CONTRACT: 1}
+
+
+def test_a_collided_what_if_row_named_its_reason(conn, caplog):
+    """Another strategy already holds ``(cycle_at, occ_symbol)``: the recorder declines the row and says why. The reason
+    was never exercised (review finding V6)."""
+    from tests.eod_review_fixture import add_prediction
+
+    add_prediction(conn, at=AT, signal="opening_drive", occ="TSLA261218P00300000", right="P", risk_allowed=True)
+    stats = shadow_loop.ConfidenceRefusalStats()
+    stats.note_fire(AT)
+    with caplog.at_level(logging.INFO, logger=shadow_loop.log.name):
+        assert shadow_loop.record_confidence_refusal(conn, _batch(0), config={ENABLED: True, CEILING: 5}, stats=stats) == 0
+    assert stats.no_row == {shadow_loop.WHATIF_COLLIDED: 1} and stats.rows_collided == 1 and stats.rows_written == 0
+    parsed = [shadow_loop.parse_no_row_line(r.getMessage()) for r in caplog.records]
+    assert [p.reason for p in parsed if p] == [shadow_loop.WHATIF_COLLIDED]

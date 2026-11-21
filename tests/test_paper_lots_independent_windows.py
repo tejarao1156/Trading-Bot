@@ -205,3 +205,22 @@ def test_the_report_said_lots_and_windows_in_its_paper_section(tmp_path):
     text = er.render_markdown(review)
     assert "8 closed lots and 4 independent hold windows (insufficient;" in text, text
     assert "8 independent" not in text
+
+
+def test_the_win_rate_of_thirty_windows_was_the_win_rate_of_sixty_lots(ledger_path):
+    """Sixty lots in thirty windows, each window holding a winner (that ends first, so the sweep keeps it) and an
+    overlapping loser: the windows win 30 of 30, the lots 30 of 60. The floor, the verdict and the win rate are the
+    windows'. With 30 lots in 30 windows (the other test) the two rates agree, so a lots-based rate passed (review
+    finding V6)."""
+    base = _at(9, 31)
+    trips = []
+    for i in range(30):
+        start = base + dt.timedelta(minutes=10 * i)
+        trips.append(_lot(start, start + dt.timedelta(minutes=5), exit_=5.20, occ=f"TSLA261218P00{300 + i}000"))
+        trips.append(_lot(start + dt.timedelta(minutes=1), start + dt.timedelta(minutes=8), exit_=4.00,
+                          occ=f"TSLA261218C00{300 + i}000"))
+    c = _paper(ledger_path, trips)["counts"]
+    assert c["lots"] == 60 and c["lots_wins"] == 30 and c["lots_losses"] == 30
+    assert c["independent_n"] == 30 and c["independent_wins"] == 30 and c["independent_losses"] == 0
+    assert c["verdict"] == "measured" and c["floor"] == 30
+    assert c["win_rate"] == pytest.approx(1.0), "the win rate was the lots' (0.5), not the windows'"

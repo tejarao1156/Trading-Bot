@@ -4,6 +4,7 @@ integrator applies H4 after G2's merge (``app.py`` has one owner); green with H4
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import logging
 
 from tbot.learning import shadow as shadow_loop
@@ -77,5 +78,28 @@ def test_a_written_what_if_row_is_a_fire_with_a_row_and_no_reason_line(tmp_path,
         stats = app.dashboard.confidence_refused_stats
         assert stats.fires_seen == 1 and stats.rows_written == 1 and stats.no_row == {}
         assert not [m for m in seen.messages if shadow_loop.parse_no_row_line(m)]
+    finally:
+        app.close()
+
+
+def test_a_fire_whose_recorder_never_ran_was_not_counted_as_a_fire(tmp_path, drive_chain_fixture):  # noqa: F811
+    """The call ``note_confidence_fire`` at the top of hunk H4 is the only thing that counts a fire whose stage staged a
+    candidate and whose recorder never ran (here the shadow loop is off, so ``_record_shadow_loop`` returns first). Without
+    it the recorder and the no-row calls open the fire themselves, and this fire was invisible: no fire, no reason, no
+    "the recorder did not run" at the next fire. Review finding V6 (the call could be removed with the tests green)."""
+    series = _series(DRIVE_DAY, open_px=400.0, last_px=402.40)
+    app = _application(tmp_path, drive_chain_fixture, series,
+                       env={"TBOT_LEARNING_ACT_THRESHOLD": "0.60", "TBOT_SHADOW_LOOP_ENABLED": "false"})
+    try:
+        result = app.run_once(WINDOW)
+        assert any("0.60" in e for e in result.errors), "the drive must have fired and been refused"
+        assert app.conn.execute("SELECT COUNT(*) FROM shadow_prediction WHERE signal = ?",
+                                (shadow_loop.shadow_db.CONFIDENCE_REFUSAL_SIGNAL,)).fetchone()[0] == 0
+        stats = app.dashboard.confidence_refused_stats
+        assert stats is not None, "the proposer never told the funnel about the fire"
+        assert stats.fires_seen == 1 and stats.rows_written == 0 and stats.no_row == {}
+        # the next fire settles the open one: nothing ever said what became of it
+        stats.note_fire(WINDOW + dt.timedelta(minutes=1))
+        assert stats.no_row == {shadow_loop.WHATIF_RECORDER_DID_NOT_RUN: 1}
     finally:
         app.close()

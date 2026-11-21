@@ -148,3 +148,23 @@ def test_a_host_asleep_between_two_runs_of_failures_was_two_outages(tmp_path):
                               _failure(_at(1, 11, 26), "fill"), _connected(_at(6, 0, 12)), ""]), encoding="utf-8")
     first, second = er.scan_log(two, DAY).mirror_windows
     assert first.recovered_at == _at(0, 50, 0) and second.recovered_at == _at(6, 0, 12)
+
+
+def test_a_recovery_between_two_close_failures_made_two_windows(tmp_path):
+    """Failures at 10:00 and 10:10 with a line at 10:05 that says the mirror works are two outages, however close.
+    The window rule is the recovery line and nothing else: a gap constant (900 s) used to group first and hid the
+    10:05 line when the failures sat inside it, and was inert everywhere else (review finding V6)."""
+    log = tmp_path / "close.log"
+    log.write_text("\n".join([_failure(_at(10, 0, 0), "fill"), _connected(_at(10, 5, 0)),
+                              _failure(_at(10, 10, 0), "fill"), _connected(_at(10, 20, 0)), ""]), encoding="utf-8")
+    first, second = er.scan_log(log, DAY).mirror_windows
+    assert (first.first, first.recovered_at) == (_at(10, 0, 0), _at(10, 5, 0))
+    assert (second.first, second.recovered_at) == (_at(10, 10, 0), _at(10, 20, 0))
+
+
+def test_failures_hours_apart_with_no_recovery_between_were_one_window_and_there_is_no_gap_constant(tmp_path):
+    assert not hasattr(er, "MIRROR_WINDOW_GAP_S"), "a constant that no result depends on was left in"
+    log = tmp_path / "far.log"
+    log.write_text("\n".join([_failure(_at(1, 0, 0), "fill"), _failure(_at(9, 0, 0), "fill"), ""]), encoding="utf-8")
+    (window,) = er.scan_log(log, DAY).mirror_windows
+    assert (window.first, window.last, window.lines, window.recovered_at) == (_at(1, 0, 0), _at(9, 0, 0), 2, None)

@@ -2336,10 +2336,6 @@ MIRROR_FAILURE_PATTERN = (r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ET +WARNING +
 format is on a later line of the log (checked on the log of 20 Nov: 1,288 failing lines, none ending in ``)``); the
 cause is what the first line holds after the table name."""
 _MIRROR_UP = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ET +INFO +(?:Postgres mirror connected|mirrored \d+ local rows to Postgres)")
-MIRROR_WINDOW_GAP_S = 900.0
-"""Two failing lines further apart than this are two runs. Runs with no recovery line between them are merged into one
-window (a host asleep for 40 minutes said nothing and was not recovered), so the gap only matters when a recovery line
-sits in it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -2361,35 +2357,25 @@ def _log_stamp(text: str) -> dt.datetime:
     return dt.datetime.strptime(text, "%Y-%m-%d %H:%M:%S").replace(tzinfo=ET)
 
 
-def mirror_windows_from(fails: Sequence[tuple[dt.datetime, str, str]], ups: Sequence[dt.datetime],
-                        gap_s: float = MIRROR_WINDOW_GAP_S) -> list[MirrorWindow]:
+def mirror_windows_from(fails: Sequence[tuple[dt.datetime, str, str]], ups: Sequence[dt.datetime]) -> list[MirrorWindow]:
     """Group failing lines ``(at, table, cause)`` into windows and attach each window's recovery from ``ups``, the
-    stamps of the lines that say the mirror works. A gap over ``gap_s`` starts a new run of lines, and two runs with
-    no ``ups`` line between them (the same recovery) are one window: one outage."""
-    ordered = sorted(fails, key=lambda f: f[0])
-    groups: list[list[tuple[dt.datetime, str, str]]] = []
-    for item in ordered:
-        if groups and (item[0] - groups[-1][-1][0]).total_seconds() <= gap_s:
-            groups[-1].append(item)
-        else:
-            groups.append([item])
+    stamps of the lines that say the mirror works. **One outage is the failing lines that share a recovery**: the
+    first line of ``ups`` after each failing line. Two runs with no ``ups`` line between them are one window, however
+    far apart (on 20 Nov the mirror failed at 00:31, said nothing for 40 minutes while the host slept and failed again
+    from 01:11 to 05:59, with no recovery until the 06:00 restart); a line that says the mirror works between two
+    failures, however close, makes two. There is no gap constant: the recovery line is the only rule."""
     out: list[MirrorWindow] = []
-    for group in groups:
-        last = group[-1][0]
-        after = [u for u in ups if u > last]
-        window = MirrorWindow(
-            first=group[0][0], last=last, lines=len(group), tables=tuple(sorted({g[1] for g in group})),
-            cause=group[-1][2], recovered_at=min(after) if after else None)
-        if out and out[-1].recovered_at == window.recovered_at:
-            # Two runs of failing lines with no line between them that says the mirror works are ONE outage: on 20
-            # Nov the mirror failed at 00:31, said nothing for 40 minutes (the host slept) and failed again from
-            # 01:11 to 05:59, with no recovery until the 06:00 restart.
+    ordered_ups = sorted(ups)
+    for at, table, cause in sorted(fails, key=lambda f: f[0]):
+        recovered = next((u for u in ordered_ups if u > at), None)
+        if out and out[-1].recovered_at == recovered:
             before = out.pop()
-            window = MirrorWindow(
-                first=before.first, last=window.last, lines=before.lines + window.lines,
-                tables=tuple(sorted(set(before.tables) | set(window.tables))), cause=window.cause,
-                recovered_at=window.recovered_at)
-        out.append(window)
+            out.append(MirrorWindow(first=before.first, last=at, lines=before.lines + 1,
+                                    tables=tuple(sorted({*before.tables, table})), cause=cause,
+                                    recovered_at=recovered))
+        else:
+            out.append(MirrorWindow(first=at, last=at, lines=1, tables=(table,), cause=cause,
+                                    recovered_at=recovered))
     return out
 
 

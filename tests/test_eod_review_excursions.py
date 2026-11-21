@@ -187,3 +187,24 @@ def test_an_unreadable_stop_fraction_gave_no_stop_line_instead_of_a_guess(tmp_pa
     line = next(x for x in lines if OCC_NEAR in x)
     assert "stop line" not in line and "stop line" not in lines[-1], lines
     assert "stop fraction was not readable" in lines[0], lines
+
+
+def test_a_target_sale_carried_no_after_the_sale_hindsight(tmp_path):
+    """The after-sale lines are the rule path of an operator Sell. A lot the rule sold at its target has post-exit bids
+    too, and printing "after the sale the bid first reached the target level" under it would call a target sale early
+    (review finding V6: the ``if operator`` gate could be removed with the tests green)."""
+    sold_at = _at(10, 24, 49)
+
+    def fill(conn):
+        _snap(conn, OCC_NEAR, _at(9, 51), _at(10, 24, 30), 9.28, 5.0)
+        for minutes, bid in ((5, 9.50), (20, 9.90)):
+            _post(conn, OCC_NEAR, sold_at, minutes, bid, "long_term_target")
+    ledger = seed(make_ledger(tmp_path / "t.sqlite3"), fill)
+    trips = [_trip(occ=OCC_NEAR, opened=_at(9, 51), closed=sold_at, entry=ENTRY, exit_=9.20)]
+    ro = er.open_readonly(ledger)
+    try:
+        line = next(x for x in er.excursion_lines(ro, DAY, trips, SETTINGS) if OCC_NEAR in x)
+    finally:
+        ro.close()
+    assert "after the sale" not in line and "hindsight" not in line, line
+    assert "first fresh printed bid at the target $9.28" in line
