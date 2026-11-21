@@ -198,3 +198,25 @@ def test_the_changes_column_was_clipped_and_the_link_was_default_blue(tmp_path):
     assert "overflow-wrap:anywhere" in out, "a long change text can still overflow its column"
     link = out[out.index("<a data-tab"):].split(">", 1)[0]
     assert "color:var(--accent)" in link, "the LLM Console link is still the browser's default blue"
+
+
+# ------------------------------------------------------------------ UI-N25
+def test_a_slow_refresh_read_as_page_not_current(tmp_path):
+    """A refresh in flight for over 20 s (the API is slow) drew the strip item "PAGE NOT CURRENT", the
+    words for a page that has STOPPED. While it is still waiting inside its budget it says it is slow."""
+    out = _run(tmp_path, """
+const now=Date.now();
+lastOk=now-25000; refreshing=true; refreshStarted=now-24000;
+watchRefresh(now);
+const slow={head: stripWatch.head, text: stripWatch.text, cls: stripWatch.cls};
+refreshing=false; refreshEnded=now-5000; lastFail="a panel failed to draw";
+watchRefresh(now);
+const failed={head: stripWatch.head, cls: stripWatch.cls};
+refreshEnded=0;
+watchRefresh(now);
+__out={slow, failed, stopped: {head: stripWatch.head, cls: stripWatch.cls}};
+""")
+    assert out["slow"]["head"] == "PAGE REFRESH SLOW", out["slow"]
+    assert "waiting on the API" in out["slow"]["text"] and out["slow"]["cls"] == "warn"
+    assert out["failed"]["head"] == "PAGE NOT CURRENT" and out["failed"]["cls"] == "dead"
+    assert out["stopped"]["head"] == "PAGE NOT CURRENT" and out["stopped"]["cls"] == "dead"

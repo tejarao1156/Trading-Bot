@@ -9567,8 +9567,12 @@ function watchRefresh(now){
     stripWatch={head:"PAGE NOT CURRENT",cls:cls==="dead"?"dead":"warn",text}; paintStrip();
     restaleCharts(now);
   };
-  if(refreshing&&(now-refreshStarted)/1000<=REFRESH_BUDGET_S)
+  // UI-N25 (20 Nov 2026): a refresh still inside its budget is a SLOW page, not a stopped one. The strip
+  // head said "PAGE NOT CURRENT" (the words for a page that has stopped) for any refresh over 20 s.
+  if(refreshing&&(now-refreshStarted)/1000<=REFRESH_BUDGET_S){
     say(`waiting on the API — ${since}`,"warn");
+    stripWatch.head="PAGE REFRESH SLOW"; paintStrip();
+  }
   else if(!refreshing&&refreshEnded
           &&(now-refreshEnded)<=REFRESH_EVERY_MS+REFRESH_STALE_S*1000)
     say(`${lastFail||"last refresh drew no header"} — ${since}`,"dead");
