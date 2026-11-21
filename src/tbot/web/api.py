@@ -9779,6 +9779,29 @@ def _chain_age_fields(state: DashboardState, snap, now: dt.datetime) -> dict[str
     }
 
 
+def _chain_ceiling_note(text: str, config: Mapping[str, Any] | None) -> str:
+    """The chain router's sentence, with the orders gate's limit beside it when the two differ.
+
+    UIS-9 (20 Nov 2026). The router says "past the 20-minute ceiling" (its own `max_age_s`, 1200 s),
+    while R9 and the STALE mark use `max_chain_staleness_s`, which the application clamps to 300 s. The
+    sentence is the router's (a data module), so this adds the other number rather than rewriting it.
+    Nothing is added when the sentence names no ceiling, when the limit cannot be read as a number, or
+    when the two agree.
+    """
+    match = re.search(r"past the (\d+)-minute ceiling", text)
+    if match is None:
+        return text
+    raw = (config or {}).get("max_chain_staleness_s")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or raw <= 0:
+        return text
+    router_s = int(match.group(1)) * 60
+    if abs(float(raw) - router_s) < 1.0:
+        return text
+    also = ", so this book is past that limit too" if float(raw) < router_s else ""
+    return (f"{text} (the orders gate, R9, refuses a book older than {float(raw):.0f} s{also}; "
+            f"{router_s // 60} minutes is only the router's own ceiling)")
+
+
 def _calendar_payload(now: dt.datetime) -> list[dict[str, Any]]:
     """Each calendar's coverage, for the news panel and the header's chip.
 
@@ -12639,7 +12662,7 @@ def create_app(state: DashboardState) -> FastAPI:
         news_why = (f"best of {len(view.clusters)} clusters, {best_sources} "
                     f"source(s): {best_headline[:60]}"
                     if best_headline else "no Tesla-relevant clusters")
-        chain_why = (f"{state.chain_router.last.summary()}"
+        chain_why = (_chain_ceiling_note(f"{state.chain_router.last.summary()}", state.config)
                      if state.chain_router is not None
                      and getattr(state.chain_router, "last", None) else "no chain")
         factors = [

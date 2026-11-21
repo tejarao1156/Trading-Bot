@@ -3,10 +3,14 @@
 Each test runs the served script in node (tests/page_harness.py) or reads the served payload.
 """
 import datetime as dt
+from types import SimpleNamespace
 
+from fastapi.testclient import TestClient
+
+from tbot.data.chain_router import ChainSelection
 from tbot.storage.db import connect, migrate
 from tbot.web import api as api_mod
-from tbot.web.api import DashboardState
+from tbot.web.api import DashboardState, create_app
 from tests.page_harness import js, run_page
 
 STATUS = {"live": True, "run_state": "live", "level": "L4", "market_open": True,
@@ -43,3 +47,29 @@ __out={{long_term: potentialBlockHtml("long_term", {js(box)}),
 """)
     assert "not wired" in out["long_term"] and "no candidate" not in out["long_term"]
     assert "no candidate this cycle" in out["drive"], "another strategy's honest idle line was lost"
+
+
+# ------------------------------------------------------------------ UIS-9 (text)
+def test_the_router_ceiling_and_the_staleness_clamp_named_different_numbers(tmp_path):
+    """The Blockers "data" factor said "past the 20-minute ceiling" (the chain router's own ceiling)
+    while the orders gate R9 and the page's STALE mark use the clamped `max_chain_staleness_s` of 300 s.
+    The text is the router's (a data module this group does not own), so the page says BOTH numbers."""
+    selection = ChainSelection(snapshot=object(), chosen="webull_chain", quality=0.61,
+                               beyond_ceiling=True, age_s=18360.0, ceiling_s=1200.0)
+    producer_text = selection.summary()
+    assert "20-minute ceiling" in producer_text, "the router's wording moved; re-read this test"
+    state = DashboardState(config={"max_chain_staleness_s": 300.0},
+                           chain_router=SimpleNamespace(last=selection))
+    body = TestClient(create_app(state)).get("/api/blockers").json()
+    data = next(f for f in body["factors"] if f["name"] == "data")
+    if data["value"] is None:       # no snapshot in this state: the text is the unmeasured one
+        why = api_mod._chain_ceiling_note(producer_text, {"max_chain_staleness_s": 300.0})
+    else:
+        why = data["why"]
+    assert "20-minute ceiling" in why and "300 s" in why and "R9" in why, why
+    same = api_mod._chain_ceiling_note(producer_text, {"max_chain_staleness_s": 1200.0})
+    assert same == producer_text, "the two limits agree here, so nothing is added"
+    unread = api_mod._chain_ceiling_note(producer_text, {"max_chain_staleness_s": "soon"})
+    assert unread == producer_text, "an unreadable limit must not invent a number"
+    plain = api_mod._chain_ceiling_note("using webull_chain at 90% quality", {"max_chain_staleness_s": 300.0})
+    assert plain == "using webull_chain at 90% quality"
