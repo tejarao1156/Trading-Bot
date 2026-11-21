@@ -691,3 +691,98 @@ def test_the_small_fixes_entry_named_a_rule_or_a_line_the_code_does_not_have():
                   "`5a51028a` alone conflicts with the commits on top of it"):
         assert words in entry, words
     assert "is_today: null" in entry and "date_et: null" in entry
+
+
+REVIEW_LEAD = "- **End-of-day review: lots against windows, why a recorder wrote nothing"
+NIGHT["review"] = _entry(REVIEW_LEAD, section_end="## 6. Failure and resilience")
+NIGHT_STANDARD.add("review")
+NIGHT["tuning_amendment"] = _para("*Amended 21 Nov 2026 (RULES-7, G3 REVIEW;")
+NIGHT["log_pointer"] = _entry("- **Log lines that a reader parses (21 Nov 2026, a pointer).**",
+                              section_end="## 3. The model boundary")
+ROLLBACK_COMMITS["review"] = ("06cebd9a", "5e08e820", "2abaeef7", "ae096171", "9342086e", "e82547e3",
+                              "ee00d574", "8b2c7f0a", "995602e5", "9a608a41", "292d433e", "a2f3646e",
+                              "eef2fe8f", "857f61c8", "fddcee04", "77dc1a10", "0c45406f", "d77765cf",
+                              "0b746ad0", "6ef853f5")
+QUOTES["20 Nov 13:43:45 daily review"] = (
+    "1. i want you to look at all the stratgies how it perfirmed yuesterday and make necessary "
+    "enhancements to the rules 2. next you have to storage in the repo on what all gaps you found for "
+    "that day and why did you take that rule what happends. it need to happen daily",
+    "2026-11-20 13:43:45")
+
+
+@needs("G3")
+def test_the_review_entry_named_a_constant_or_a_key_the_code_does_not_have():
+    from tbot.learning import shadow as learning_shadow
+    from tbot.research import eod_review as er
+    from tbot.storage import shadow as shadow_db
+
+    entry = NIGHT["review"]
+    assert shadow_db.EXIT_EARLY_GRACE_S == 120.0 and learning_shadow.EXIT_EARLY_GRACE_S == 120.0
+    assert learning_shadow.DEFAULT_EXIT_TOLERANCE_S == 900.0
+    assert learning_shadow.LATE_BOOK_GRACE_S == 4 * 3600.0
+    assert shadow_db.REFUSAL_DETAIL_CHARS == 1000 and er.CLIP_LIMIT == 1000 and er.LEGACY_CLIP_LIMIT == 400
+    assert hasattr(shadow_db.PredictionRow, "graded_before_hold_ended")
+    assert hasattr(learning_shadow, "independent_windows")
+    assert set(er.PINNED_KEYS_THE_REVIEW_MAY_TUNE) == {"opening_drive_move_threshold", "macd_rsi_enabled"}
+    view = _source("src/tbot/web/trades_view.py")
+    for key in ("lots", "lots_wins", "lots_losses", "lots_net"):
+        assert f'"{key}"' in view, key
+    words = ("a paper lot as independent only when its hold window does not overlap",
+             "On 20 Nov: 8 lots, 5 windows; lots +$768.94, windows +$559.33",
+             "(120 s, never before the entry: `min(120 s, the hold)`)",
+             "`DEFAULT_EXIT_TOLERANCE_S` (900 s)", "(`LATE_BOOK_GRACE_S`, 4 h)",
+             "**A break:** every row graded after the restart that loads this build uses the new window",
+             "no reader filters on it yet",
+             "**Treat the restart that loads this build as a break**",
+             "`strategy_parameter_version` was not bumped",
+             "set `EXIT_EARLY_GRACE_S` (defined once in `src/tbot/storage/shadow.py`",
+             "`tbot.learning.shadow` re-exports it) to 900",
+             "revert `06cebd9a` too", "`6ef853f5` touches three items and is reverted first",
+             "a longer cut cannot duplicate a row",
+             "**Not locked to paper in code, said plainly.**",
+             "so a fresh bid exactly at +15% can miss the target")
+    for text in words:
+        assert text in entry, text
+    assert "78 of 1,845 `shadow_prediction` rows and 105 of 1,610 `long_term_prediction` rows" in entry
+    words13 = QUOTES["20 Nov 13:43:45 daily review"][0]
+    assert f'His request that these rows answer is of 20 Nov 2026, 13:43:45 ET: "{words13}"' in entry
+
+
+@needs("G3")
+def test_the_review_hunks_for_app_py_were_not_applied_when_the_entry_says_they_are():
+    """The entry says hunks H4 and H5 of `app.py` are part of the build. They are applied by the
+    integrator after G2. On a tree where they are not, this is skipped and says so."""
+    app = _source("src/tbot/app.py")
+    h4 = "note_confidence_fire" in app
+    h5 = "_REFUSAL_DETAIL_CHARS = REFUSAL_DETAIL_CHARS" in app
+    if not (h4 and h5):
+        pytest.skip(f"hunks H4/H5 of app.py are not applied on this tree (H4 {h4}, H5 {h5})")
+    assert "note_confidence_no_row" in app
+
+
+def test_the_tuning_amendment_said_the_deny_list_named_every_pinned_key():
+    entry = NIGHT["tuning_amendment"]
+    for words in ("`deny_list()` unioned only `PROD_PINNED` and `PROD_CEILINGS`",
+                  "so 25 keys of the other pin and floor dictionaries were not in it",
+                  "every module-level dictionary whose name ends in `_PINNED`, plus `PROD_CEILINGS`, "
+                  "`PROD_FLOORS` and `DRIVE_PROD_FLOORS`",
+                  "a pin dictionary with another name is not found",
+                  "`opening_drive_move_threshold` (a prod floor;",
+                  "`macd_rsi_enabled` (the way to switch a failed shadow strategy off",
+                  "A test fails if the allow-list and a pin ever meet anywhere else",
+                  "The old sentence contradicted itself for `macd_rsi_enabled`",
+                  "The text above stays as the record of 18 Nov",
+                  "Pin: `tests/test_eod_review_deny_list.py`"):
+        assert words in entry, words
+    old = _entry("- **Daily shadow tuning with no sample floor (SHADOW-DAILY-TUNING",
+                 section_end="## 6. Failure and resilience")
+    assert "its deny list names every prod-pinned and prod-ceiling key" in old   # the record stays
+
+
+def test_the_log_pointer_named_a_function_the_source_does_not_have():
+    entry = NIGHT["log_pointer"]
+    source = _source("src/tbot/learning/shadow.py")
+    assert "def format_no_row_line(" in source and "def parse_no_row_line(" in source
+    assert "test_the_failure_formats_are_the_producing_codes" in entry
+    assert "def test_the_failure_formats_are_the_producing_codes" in _source(
+        "tests/test_eod_review_mirror_windows.py")

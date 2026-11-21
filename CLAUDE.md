@@ -829,6 +829,15 @@ fails if a cited `src/` file is missing.
   `test_the_shipped_chain_read_held_one_request_at_a_time`,
   `test_the_suite_ran_in_a_world_the_bot_does_not`.
 
+- **Log lines that a reader parses (21 Nov 2026, a pointer).** Two readers of the bot's own log are new.
+  The end-of-day review reads the drive recorder's "no row" INFO line and the Postgres mirror's failure
+  lines from `logs/tbot.err.log` (`scripts/eod_review.py --log`; the review entry in section 5). The
+  data-quality monitor still reads the three chain lines and `hot coverage` (the 20 Nov chain entry). A
+  producer's text is the reader's contract: change a line, and change the reader's pattern and its test in
+  the same commit. `format_no_row_line` and `parse_no_row_line` (`src/tbot/learning/shadow.py`) round-trip
+  the first; a guard test (`test_the_failure_formats_are_the_producing_codes`) reads the mirror's
+  sentences from `src/tbot/storage/postgres.py` and `src/tbot/app.py`. **Not claimed:** that no other reader exists.
+
 ## 3. The model boundary
 
 - **Models generate hypotheses; code computes results.** No number a language
@@ -3213,6 +3222,151 @@ fails if a cited `src/` file is missing.
   `tests/test_eod_review_hypotheses.py`, `tests/test_eod_review_directions.py`,
   `tests/test_eod_review_cannot_reach_the_live_desk.py`, `tests/test_eod_review_script.py`, and
   `tests/test_evening_18_nov_claude_md_entries.py` (this entry's wording).
+
+  *Amended 21 Nov 2026 (RULES-7, G3 REVIEW; the end-of-day review entry below).* Two statements of this
+  entry no longer hold. (1) "its deny list names every prod-pinned and prod-ceiling key (a test fails if
+  the two lists meet)": `deny_list()` unioned only `PROD_PINNED` and `PROD_CEILINGS`, so 25 keys of the
+  other pin and floor dictionaries were not in it. It now names every key a prod profile pins, floors or
+  caps, in the dictionaries it finds in `tbot.config` by name: every module-level dictionary whose name
+  ends in `_PINNED`, plus `PROD_CEILINGS`, `PROD_FLOORS` and `DRIVE_PROD_FLOORS`. A new `*_PINNED`
+  dictionary is found without an edit; a pin dictionary with another name is not found (the code and its
+  test share the naming rule, so neither can see it). Two keys are on both lists on purpose, each named
+  with its reason in `eod_review.PINNED_KEYS_THE_REVIEW_MAY_TUNE`: `opening_drive_move_threshold` (a prod
+  floor; `enforce_profile` re-clamps a prod profile) and `macd_rsi_enabled` (the way to switch a failed
+  shadow strategy off, which is also the value `MACD_RSI_PINNED` forces on prod). A test fails if the
+  allow-list and a pin ever meet anywhere else. The old sentence contradicted itself for
+  `macd_rsi_enabled`, because this entry's own list of allowed keys holds each `<strategy>_enabled` row.
+  (2) "on branch `ll/i18`, not bot-loaded": the review is in `base_tsla`
+  (`src/tbot/research/eod_review.py`, `scripts/eod_review.py`). It is a script the bot does not load. The
+  text above stays as the record of 18 Nov. Pin: `tests/test_eod_review_deny_list.py`.
+
+- **End-of-day review: lots against windows, why a recorder wrote nothing, a what-if grading window, and the
+  rest of the 20 Nov rule review (G3 REVIEW, 20-21 Nov 2026), records and reports only.** The review
+  (`scripts/eod_review.py`, `src/tbot/research/eod_review.py`) writes one report file and sets nothing.
+  Its inputs changed in three places the bot loads: the what-if grader, the refusal clip and the paper
+  block of `/api/all_trades`.
+
+  **The operator's words (Eastern time, copied from the session transcript on 21 Nov 2026).**
+  20 Nov 2026, 14:25:45 ET: "and all the gaps ou found in last 3 days add all and check later if any
+  fixed". 21:10:40 ET: "just do it, dont have to wait do reaseach and find all gaps". 22:06:19 ET:
+  "start implementation". 23:56:30 ET: "complete evetything dont ask for muy permission once agents are
+  free continue with remianing work". **Readings, said plainly.** (1) The first two messages are read
+  as the order to find every gap and add it to the plan. The gap hunt of that evening
+  (`docs/research/gap-hunt-2026-11-20/`) found the rows below, and he named none of them. (2) "start
+  implementation" is read as the go for the phase B rows of `docs/PLAN-2026-11-20-EVENING-BUILD.md`
+  only: the rows that need no word of his. The bot's reply of 22:07:49 ET said so. (3) His 23:56:30 ET
+  words are read as: go on with the rest of phase B and the second wave without asking; a change of a
+  paper setting still needs his word, one setting at a time (the bot's reply of 23:56:50 ET said so).
+  No gate was skipped: tests first, an adversarial review, a fix round, an independent verifier, then
+  the join.
+  His request that these rows answer is of 20 Nov 2026, 13:43:45 ET: "1. i want you to look at all the
+  stratgies how it perfirmed yuesterday and make necessary enhancements to the rules 2. next you have
+  to storage in the repo on what all gaps you found for that day and why did you take that rule what
+  happends. it need to happen daily". The gaps of the 20 Nov rule review are the rows RD20-1 to RD20-5.
+
+  **What changes.** (1) RD20-1: `trades_view._paper_block` and the review count a paper lot as
+  independent only when its hold window does not overlap the previous kept lot's (`independent_windows`,
+  which wraps `independent_rows`). `lots`, `lots_wins`, `lots_losses` and `lots_net` (every lot, the
+  money) are served and printed beside `independent_n` and the rest, which now count windows; the floor
+  word, `win_rate` and `verdict` are judged on the windows. On 20 Nov: 8 lots, 5 windows; lots +$768.94,
+  windows +$559.33. The page label of G1 (the dashboard entry in section 7) reads the new keys; this
+  change was joined with it, because without the label the page would print the windows' net as "net".
+  (2) S-C2: the drive's what-if recorder keeps a fire, row and reason funnel (`ConfidenceRefusalStats`) and
+  writes one INFO line per cycle with a fire and no row; the review prints "cycles with a fire and no row"
+  from the ledger and the reasons from the log (`scripts/eod_review.py --log`, default
+  `logs/tbot.err.log`). Hunk H4 of `app.py` calls the funnel. (3) S-C3: `REFUSAL_DETAIL_CHARS` is 1,000
+  (`src/tbot/storage/shadow.py`; the review's `CLIP_LIMIT` reads it, and hunk H5 of `app.py` reads it
+  too). A note of exactly 400 or 1,000 characters is read "unknown, text clipped". The refusal's natural
+  key holds `as_of`, so a longer cut cannot duplicate a row. (4) The review also lists: the Postgres
+  mirror's failure windows read from the log (RD20-5); `unavailable` and `partial` post-mortems with their
+  stored reason (RD20-2); a per-lot excursion table (bids against the stop line and the target; bids after
+  an operator Sell labelled hindsight, RD20-3); long_term entry orders, fills and cancels by quote-age
+  bucket and band (RD20-4, the reader of G2's writer: absent keys read "unknown"); the drive's what-if rows
+  by size of move and side (S-C4); entry and exit spread at the fill (GA-C17); and the break-even win rate
+  and the operator-Sell net, the day against every other day (GA-C22). Every modelled net says "before
+  fees"; every paper net says "after fees" (GA-D22). The desk sentence says the shadow bar is a setting
+  that records what-if rows (S-C10). After the close the MACD/RSI reading says "after the close (16:00
+  ET): no bar is read until the next session's 09:35 ET window" (UI-N10). (5) **LEARN-5, a break in the
+  what-if series.** `resolve_due` grades a what-if only on a snapshot at most `EXIT_EARLY_GRACE_S`
+  (120 s, never before the entry: `min(120 s, the hold)`) before its due time, or up to
+  `DEFAULT_EXIT_TOLERANCE_S` (900 s) after it, nearest first. An early-only book defers, then scores
+  UNKNOWN once the book has passed the window (`LATE_BOOK_GRACE_S`, 4 h). A "1-hour hold" had been graded on
+  a snapshot up to 15 minutes early (row 1595, +110%). **A break:** every row graded after the restart
+  that loads this build uses the new window; rows graded before keep their old grade. Tier promotion
+  (`_graded_rows`: eligibility and the demotion verdict), the parameter tuner's measured targets, the
+  earn-back snapshot, the council inputs (`param_council_inputs`, `daily_review_inputs`,
+  `jev_trade_inputs`), `/api/shadow` and `/api/all_trades` pool both. A row the old window graded that the
+  new one would grade differently has `exit_at` earlier than `resolve_after` by more than 120 s, and
+  `PredictionRow.graded_before_hold_ended` says so; no reader filters on it yet. On the ledger of 21 Nov:
+  78 of 1,845 `shadow_prediction` rows and 105 of 1,610 `long_term_prediction` rows; of the 183, the new
+  window would regrade 118 to a later snapshot (7 outcomes flip) and score 65 UNKNOWN (the reviewer's
+  simulation on the real book). **Treat the restart that loads this build as a break** in any later reader
+  that pools what-if outcomes. `strategy_parameter_version` was not bumped: a bump would erase the window's
+  rows. (6) RULES-7: the review's deny list now names every key a prod profile pins, floors or caps (the
+  amendment to SHADOW-DAILY-TUNING above says how).
+
+  **Not claimed.** That any of it is an edge or changes a decision. The what-if gradient, the break-even
+  and the operator-Sell net are evidence for a record, never a tuning sample (five buckets are a forking
+  path; one regime; under 30 independent windows everything is insufficient). The "windows" rule keeps the
+  lot that ENDS first; a different sweep could keep another lot. The quote-age columns exist only from the
+  build that writes them; older orders read "unknown". That LEARN-5 cannot reach a setting on later
+  nights: on the first nights it cannot (the live ledger held 0 `proposed` rows, 0 candidates and 0
+  auto-promotions), but the tuner's measured targets read winning independent rows, so the value a proposal
+  carries can differ from what the old window would have given. Survivors of the verifier's mutation run
+  (test gaps, none changes a decision): the S-C4 side split (calls against puts) is not pinned; three of
+  the four `note_confidence_no_row` calls of H4 are not pinned through the application; an `expired`
+  entry order is not pinned as a cancel; the +900 s edge of the LEARN-5 window is pinned only coarsely (it
+  is the old tolerance); the `.rstrip(")")` of the mirror cause is cosmetic. A money-path observation that
+  is NOT changed here (G2's file): `long_term_exits.decide` compares `(bid - entry) / entry >=
+  take_profit_fraction` in floating point, so a fresh bid exactly at +15% can miss the target (entry 8.00,
+  bid 9.20 gives 0.1499999999999999); the bot then sells on the next tick up. It is carried to the next
+  money build.
+
+  **Not locked to paper in code, said plainly.** `EXIT_EARLY_GRACE_S`, `REFUSAL_DETAIL_CHARS` and the
+  review's constants are module-level: no settings row, no `TBOT_*` variable, no prod pin. The review is a
+  script that writes one report file; the funnel and its log line place no order and read no setting.
+
+  **Rollback.** No settings row. LEARN-5: set `EXIT_EARLY_GRACE_S` (defined once in
+  `src/tbot/storage/shadow.py`; `tbot.learning.shadow` re-exports it) to 900, which restores the old window
+  (a hold under 900 s is then still clamped at the entry: revert `06cebd9a` too), then restart. S-C3: set
+  `REFUSAL_DETAIL_CHARS` back to 400 and revert H5. RD20-1: revert `5e08e820` (the page then counts lots as
+  independent again; G1's label falls back to the old line when `lots` is absent). The rest: revert the
+  commit of its item (`2abaeef7` RULES-7, `ae096171` S-C10, `9342086e` UI-N10, `e82547e3` GA-D22,
+  `ee00d574` S-C3, `8b2c7f0a` and `995602e5` S-C2, `9a608a41` RD20-5, `292d433e` RD20-2, `a2f3646e` RD20-3,
+  `eef2fe8f` RD20-4, `857f61c8` S-C4, `fddcee04` LEARN-5, `77dc1a10` its marker, `0c45406f` its nearest
+  rule, `d77765cf` GA-C17, `0b746ad0` GA-C22); `6ef853f5` touches three items and is reverted first.
+  **Deployment:** restart the bot after the join and after H4 and H5. The independent verifier's verdict
+  (21 Nov) was VERIFIED WITH NOTES: with H4, H5, their test patch and the fixture patch applied the
+  guards are green and the dead-symbol list is clean.
+
+  Files: `src/tbot/research/eod_review.py`, `scripts/eod_review.py`, `src/tbot/web/trades_view.py`,
+  `src/tbot/learning/shadow.py`, `src/tbot/storage/shadow.py`,
+  `src/tbot/shadow_learning/compute/macd_rsi.py`, `src/tbot/app.py` (H4, H5). Tests:
+  `tests/test_eod_review_deny_list.py`, `tests/test_paper_lots_independent_windows.py`,
+  `tests/test_what_if_recorder_funnel.py`, `tests/test_eod_review_what_if_silence.py`,
+  `tests/test_what_if_funnel_app_wiring.py`, `tests/test_eod_review_stage_note_clip.py`,
+  `tests/test_eod_review_mirror_windows.py`, `tests/test_eod_review_postmortem_gaps.py`,
+  `tests/test_eod_review_excursions.py`, `tests/test_eod_review_cancels_by_quote_age.py`,
+  `tests/test_eod_review_what_if_gradient.py`, `tests/test_shadow_grading_exit_side.py`,
+  `tests/test_eod_review_fill_spreads.py`, `tests/test_eod_review_break_even.py`,
+  `tests/test_eod_review_before_fees.py`, `tests/test_eod_review_desk_sentence.py`,
+  `tests/test_macd_rsi_rule.py`. Tests named after the mistake:
+  `test_the_deny_list_missed_a_pinned_key`, `test_overlapping_paper_lots_were_called_independent`,
+  `test_a_what_if_recorder_wrote_nothing_and_said_nothing`,
+  `test_a_stage_note_was_cut_at_400_characters`,
+  `test_a_five_hour_mirror_outage_left_no_line_in_the_daily_record`,
+  `test_a_lot_with_a_stale_entry_quote_vanished_from_the_cost_breakdown`,
+  `test_a_near_stop_left_no_trace_in_the_daily_record`,
+  `test_the_review_could_not_read_cancels_by_quote_age`,
+  `test_the_review_hid_the_what_if_gradient_by_move_and_side`,
+  `test_a_what_if_was_graded_on_an_exit_before_its_hold_ended`,
+  `test_an_early_snapshot_nearer_than_a_late_one_won`,
+  `test_a_row_graded_by_the_old_window_was_not_marked`,
+  `test_the_review_did_not_report_exit_against_entry_spread`,
+  `test_the_review_had_no_break_even_or_manual_sale_net`,
+  `test_a_what_if_net_was_shown_without_saying_before_fees`,
+  `test_the_review_said_a_shadow_bar_needed_code`,
+  `test_the_reading_said_before_the_window_after_the_close`.
 
 ## 6. Failure and resilience
 
