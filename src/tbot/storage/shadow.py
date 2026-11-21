@@ -46,6 +46,7 @@ __all__ = [
     "LONG_TERM_SIGNAL",
     "LONG_TERM_SIZING_TABLE",
     "PREDICTION_TABLES",
+    "REFUSAL_DETAIL_CHARS",
     "RICH_LIFTED_SIGNAL",
     "RICH_SKIP_RULE",
     "SHADOW_PREDICTION_TABLE",
@@ -166,6 +167,17 @@ nothing at all: `shadow_prediction` and `shadow_decision_features` went dark for
 was never a data problem, just an unrecorded one. Its own signal name, never ``opening_drive``,
 for the same reason :data:`RICH_LIFTED_SIGNAL` is one: so every per-signal reader of this table
 keeps the real strategy's record apart from this counterfactual by construction."""
+
+REFUSAL_DETAIL_CHARS = 1000
+"""How much of a refusal or stage sentence the ledger's ``rejection.detail`` keeps (S-C3, 20 Nov 2026).
+
+It was 400, and 72% of the drive's notes (259 of 361 cycles on 20 Nov, 227 of 335 on 19 Nov) were longer, so the
+end-of-day review read them as "unknown, text clipped". The longest drive sentence in the log of 18 to 20 Nov
+was 685 characters, so 1,000 keeps the whole sentence with room for a longer chart clause. **One value, named
+once:** ``tbot.app._REFUSAL_DETAIL_CHARS`` is this constant (hunk H5) and the review's ``CLIP_LIMIT`` is this
+constant; ``rejection``'s natural key holds the detail, so a note that is no longer cut is a new key and never
+conflicts with an older row. Every ledger written before the raise holds notes cut at exactly 400, which the
+review still reads as clipped (``eod_review.LEGACY_CLIP_LIMIT``)."""
 
 CONFIDENCE_REFUSAL_RULE = "CONFIDENCE_BELOW_THRESHOLD"
 """The ``refusing_rule`` of a :data:`CONFIDENCE_REFUSAL_SIGNAL` row. Not a risk rule's code --

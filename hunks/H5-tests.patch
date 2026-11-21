@@ -1,0 +1,48 @@
+--- a/tests/test_the_no_contract_reason_named_the_rule_that_bound.py	2026-11-20 22:37:34
++++ b/tests/test_the_no_contract_reason_named_the_rule_that_bound.py	2026-11-20 22:37:34
+@@ -18,7 +18,8 @@
+   stage at which the survivors reached zero, in the order the selection applies them, and the
+   rule(s) whose removal alone would have left a candidate, with the figures.
+ * ``test_the_binding_stage_was_not_named_first_under_the_400_character_clip`` -- the ledger
+-  keeps 400 characters; the rule that bound comes first, so a clip takes counts and not it.
++  keeps ``_REFUSAL_DETAIL_CHARS`` characters (400 until S-C3, 1,000 after); the rule that bound
++  comes first, so a clip takes counts and not it.
+ * ``test_the_no_contract_reason_reached_the_ledger_the_panel_and_the_chip`` -- writer, ledger
+   and both readers, through the real proposer.
+ """
+@@ -203,7 +204,7 @@
+ # ================================================================ the 400 character clip
+ 
+ def test_the_binding_stage_was_not_named_first_under_the_400_character_clip(tmp_path):
+-    """The ledger keeps 400 characters of a refusal (``err[:400]``). The cause leads with the
++    """The ledger keeps ``_REFUSAL_DETAIL_CHARS`` characters of a refusal (400 until S-C3; ``err[:N]``). The cause leads with the
+     stage that bound, then what lifting one rule alone would leave, then the counts, and the
+     whole is built to fit what is left after the drive's own head -- so nothing is clipped on
+     the live head, and the binding stage survives a head that is twice as long.
+@@ -227,7 +228,7 @@
+                 reading, rec.snapshot, priced=[], offer=lambda q: None,
+                 budget=LIVE_CAP, config=cfg, funnel=funnel)
+             cause = line.split(", and ", 1)[1]
+-            assert len(line) <= 400, (why_len, len(line))
++            assert len(line) <= app_module._REFUSAL_DETAIL_CHARS, (why_len, len(line))
+             assert "the decay ceiling" in cause
+             assert cause.index("the decay ceiling") < cause.index("left:"), cause
+ 
+@@ -399,7 +400,7 @@
+     (line,) = _drive_lines(result)
+     assert intents == [] and "cost gate" in line and "$1.25" in line, line
+     assert built[-1].first_zero == "cost"
+-    assert len(line) <= 400
++    assert len(line) <= app_module._REFUSAL_DETAIL_CHARS
+ 
+     app.config["quick_profit_dollars"] = 12.0
+     app.dashboard.opening_drive_log.days.clear()
+@@ -419,7 +420,7 @@
+     (line,) = _drive_lines(result)
+     assert intents == [] and "is over the drive's" in line, line
+     assert built[-1].first_zero in ("budget", "offered")
+-    assert len(line) <= 400
++    assert len(line) <= app_module._REFUSAL_DETAIL_CHARS
+ 
+ 
+ def test_a_funnel_that_could_not_be_built_cost_the_cycle_its_reason(

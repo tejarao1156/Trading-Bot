@@ -57,6 +57,7 @@ from tbot.storage.shadow import (
     CONFIDENCE_REFUSAL_SIGNAL,
     COUNTERFACTUAL_SIGNALS,
     LONG_TERM_PREDICTION_TABLE,
+    REFUSAL_DETAIL_CHARS,
     SHADOW_PREDICTION_TABLE,
     PredictionRow,
     all_degraded_windows,
@@ -99,9 +100,14 @@ GUARD_END = dt.time(16, 5)
 ``tbot.research.research_daily.refusal``, kept here as its own copy: that module drags in a
 subprocess runner this review does not need)."""
 
-CLIP_LIMIT = 400
-"""``rejection.detail`` is cut at 400 characters when written (``app.py``). A note of exactly this
-length may have lost its end."""
+CLIP_LIMIT = REFUSAL_DETAIL_CHARS
+"""``rejection.detail`` is cut at this many characters when written (``app.py``; one value, named once in
+``tbot.storage.shadow``, S-C3, 20 Nov 2026). A note of exactly this length may have lost its end."""
+
+LEGACY_CLIP_LIMIT = 400
+"""The cut before S-C3. Every ledger written before the raise holds notes cut at exactly 400, so a note of
+exactly 400 characters is still read as possibly clipped. A whole note that happens to be 400 long is then
+"unknown, text clipped", which is the conservative side: never a stage guessed at."""
 
 UNKNOWN_CLIPPED = "unknown, text clipped"
 FLOOR_TRADES = 30
@@ -461,7 +467,9 @@ class Rejection:
 
 
 def is_clipped(detail: str) -> bool:
-    return len(detail) >= CLIP_LIMIT
+    """True when the note's length is exactly a cut the ledger ever made (``CLIP_LIMIT``, or the older
+    ``LEGACY_CLIP_LIMIT``): such a note may have lost its end. A note of any other length is whole."""
+    return len(detail) in (CLIP_LIMIT, LEGACY_CLIP_LIMIT)
 
 
 def strategy_of(detail: str) -> str | None:
@@ -2114,7 +2122,8 @@ def render_markdown(review: DayReview) -> str:
     w("## 3. Why it did not trade (the funnel)")
     w("")
     w("The first stage that stopped each cycle, in the code's order. Cycles are those in the usable part of the "
-      f"session with at least one `rejection` row. A note of {CLIP_LIMIT} characters that lost its end is \"{UNKNOWN_CLIPPED}\" "
+      f"session with at least one `rejection` row. A note of exactly {LEGACY_CLIP_LIMIT} (older ledgers) or {CLIP_LIMIT} "
+      f"characters may have lost its end and is \"{UNKNOWN_CLIPPED}\" "
       "and is not guessed at. A rule is the sole blocker only when no other rule failed with it.")
     w("")
     for strategy in STRATEGIES:
