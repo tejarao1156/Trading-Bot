@@ -48,6 +48,7 @@ __all__ = [
     "insert_request",
     "load_requests",
     "mark_applied",
+    "mark_expired",
     "pending_by_symbol",
     "table_present",
 ]
@@ -196,6 +197,29 @@ def mark_applied(conn: sqlite3.Connection, *, request_id: int, applied_at: dt.da
         "UPDATE manual_close_request SET status='applied', applied_at=?, applied_price=?, "
         "fill_id=? WHERE id=? AND status='pending'",
         (applied_at.astimezone(dt.UTC).isoformat(), applied_price, fill_id, request_id))
+    return cur.rowcount > 0
+
+
+def mark_expired(conn: sqlite3.Connection, *, request_id: int, expired_at: dt.datetime) -> bool:
+    """Resolve one ``pending`` row as ``expired``: no resolution was recorded for it and none will be.
+
+    Returns whether a row was actually changed. ``expired_at`` is stored in ``applied_at`` (the column
+    that says when the row was resolved); ``applied_price`` and ``fill_id`` stay ``NULL`` (unknown is
+    not zero: a lot that WAS sold for the request has its sale in the ledger's fills, and the request
+    was simply never resolved). Idempotent and one-way, like :func:`mark_applied`: only a ``pending``
+    row changes, so a resolved row can never be flipped. Caller owns the transaction.
+
+    N16 slice 2a (20 Nov 2026). The status ``expired`` existed from the first schema and nothing wrote
+    it. A row left ``pending`` for a lot that is gone would be handed to the engine the day the same
+    contract is bought again, and the new lot would be sold for a request made about an older one
+    (``Application._apply_manual_close_requests`` is the caller and says which rows).
+    """
+    if expired_at.tzinfo is None:
+        raise ValueError("expired_at must be timezone-aware")
+    cur = conn.execute(
+        "UPDATE manual_close_request SET status='expired', applied_at=? "
+        "WHERE id=? AND status='pending'",
+        (expired_at.astimezone(dt.UTC).isoformat(), request_id))
     return cur.rowcount > 0
 
 

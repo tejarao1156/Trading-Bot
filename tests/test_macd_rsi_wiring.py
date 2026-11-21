@@ -682,9 +682,15 @@ def test_the_boot_line_hid_the_decision(caplog):
     config = load_config({})
     with caplog.at_level(logging.INFO):
         line = app_module._report_macd_rsi(config, dict(config), {}, {}, bar_stage_mode="on")
-    for needle in ("PAPER", "NOT a measured edge", "R17", "set macd_rsi_enabled to false",
+    # LEARN-8 (20 Nov 2026): at the shipped default `macd_rsi_mode` is shadow, so the line says SHADOW and
+    # sends no order; the paper wording and the R17 sentence are for act mode.
+    for needle in ("SHADOW", "NOT a measured edge", "set macd_rsi_enabled to false",
                    "macd_rsi_take_profit_dollars=", "macd_rsi_min_dte=", "[default]"):
         assert needle in line, needle
+    acting = {**config, "macd_rsi_mode": "act"}
+    act_line = app_module._report_macd_rsi(acting, dict(acting), {}, {}, bar_stage_mode="on")
+    for needle in ("PAPER", "R17"):
+        assert needle in act_line, needle
     caplog.clear()
     with caplog.at_level(logging.ERROR):
         app_module._report_macd_rsi(config, dict(config), {}, {}, bar_stage_mode="shadow")

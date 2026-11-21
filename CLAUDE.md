@@ -10,6 +10,15 @@ After Action Review (the aar-loop skill, .claude/skills/aar-loop).
 When a request touches an area below, apply the rule without being asked. When a
 request conflicts with one, say so before building.
 
+**Two notes on citations (21 Nov 2026).** Files under `docs/audit/` are local only:
+`.gitignore` excludes that folder, so a fresh clone cannot open the evidence files that
+entries cite from it. Code moved into `src/tbot/paper_trading/` and
+`src/tbot/shadow_learning/` after most entries below were written. An older entry that
+names a module as `tbot.compute.long_term`, `tbot.risk.long_term_exits` or
+`tbot.learning.<name>` names the module by its old place; the six file paths that were
+wrong (gap hunt RULES-5) are corrected in the Files lines. `tests/test_night_21_nov_claude_md_entries.py`
+fails if a cited `src/` file is missing.
+
 ---
 
 ## 1. Time and dates
@@ -26,6 +35,57 @@ request conflicts with one, say so before building.
 - **Holidays and early closes come from the exchange calendar.** Never a
   hard-coded list. July 3 2026 is a full closure, not the half day a casual
   reading assumes, and 2026 has exactly two 13:00 closes.
+- **Bar sessions follow the exchange calendar (RULES-8, 20-21 Nov 2026).** A data filter. Group G2 MONEY.
+
+  **The operator's words (Eastern time, copied from the session transcript on 21 Nov 2026).**
+  20 Nov 2026, 14:25:45 ET: "and all the gaps ou found in last 3 days add all and check later if any
+  fixed". 21:10:40 ET: "just do it, dont have to wait do reaseach and find all gaps". 22:06:19 ET:
+  "start implementation". 23:56:30 ET: "complete evetything dont ask for muy permission once agents are
+  free continue with remianing work". **Readings, said plainly.** (1) The first two messages are read
+  as the order to find every gap and add it to the plan. The gap hunt of that evening
+  (`docs/research/gap-hunt-2026-11-20/`) found the rows below, and he named none of them. (2) "start
+  implementation" is read as the go for the phase B rows of `docs/PLAN-2026-11-20-EVENING-BUILD.md`
+  only: the rows that need no word of his. The bot's reply of 22:07:49 ET said so. (3) His 23:56:30 ET
+  words are read as: go on with the rest of phase B and the second wave without asking; a change of a
+  paper setting still needs his word, one setting at a time (the bot's reply of 23:56:50 ET said so).
+  No gate was skipped: tests first, an adversarial review, a fix round, an independent verifier, then
+  the join.
+
+  `Bar.is_regular_session` (`src/tbot/data/bars.py`) asked whether a bar's Eastern clock time was inside
+  09:30 to 16:00, for every date. A 14:00 bar on a 13:00 early close (Fri 27 Nov and Thu 24 Dec 2026) and a
+  10:00 bar on a closed day (Fri 25 Dec, a weekend) read as regular session. It now asks
+  `tbot.market_calendar.session_for` (cached per date). A bar stamp is its OPEN, so the close is
+  exclusive: the 13:00 bar of a 13:00 close is out, the 12:55 five-minute bar and the 12:59 one-minute bar
+  are in. On a full day the answer is identical, proved minute for minute on one day and over 20
+  consecutive full sessions. When the calendar cannot place a date, the old 09:30 to 16:00 window is the
+  stated fallback for a weekday, logged once per date; a Saturday or a Sunday is never in session,
+  calendar or not (review finding M8). Every reader of the property (13 modules: the opening drive,
+  `long_term`'s direction, the engine's trend verdict, the rule features, the nightly replay, the MACD cross
+  record, the Kronos replay, the forecast and regime readers, the page) is unedited. A naive bar stamp is
+  still read as host-local time, as `session_time` did before; section 1 calls a naive time an error, and
+  no producer writes one.
+
+  **Not locked to paper in code, said plainly.** It is a data filter with no switch and no profile check;
+  it applies to every profile. **Not claimed:** any edge, or that a decision changes before 27 Nov (full
+  days are identical); that the Webull reader needed it (it filters by its own session tag, so live was
+  inert). **Rollback:** no settings row. `git revert --no-commit dc90db32 929a1c94` (newest first), then
+  `git rm -f tests/test_bar_regular_session_follows_the_exchange_calendar.py` for the one modify/delete
+  conflict (`523a6d9b`, a test commit of the money group, also edits that test file); `src/tbot/data/bars.py`
+  is then the text from before RULES-8 (tried on the join head by the entry test). Either commit alone, or
+  the two in the other order, conflicts. **Deployment:** restart the bot. The independent verifier's
+  verdicts were NOT VERIFIED (a different item of this group, fixed) and then VERIFIED WITH NOTES; of this
+  item it found one equivalent mutant (the weekend guard read on the UTC day) and no gap; its note 4 says
+  `test_the_fallback_judged_the_weekend_on_the_bars_own_eastern_day` cannot fail, because inside the session
+  the UTC and the Eastern date are the same.
+
+  Files: `src/tbot/data/bars.py`, `tests/test_bar_regular_session_follows_the_exchange_calendar.py`.
+  Tests named after the mistake: `test_an_early_close_bar_read_as_regular_session`,
+  `test_an_early_close_eve_bar_read_as_regular_session`,
+  `test_a_bar_on_a_closed_day_read_as_regular_session`,
+  `test_a_date_the_calendar_cannot_place_never_raises`,
+  `test_the_calendar_was_asked_once_per_day_not_once_per_bar`,
+  `test_the_fallback_marked_a_weekend_bar_as_regular_session`,
+  `test_a_calendar_failure_was_logged_once_per_date_not_once_per_bar`.
 
 ## 2. Data honesty
 
@@ -49,10 +109,13 @@ request conflicts with one, say so before building.
 - **Missing data must never become invented data.** Return `None` or an explicit
   sentinel that instructs downstream not to estimate.
 - **Webull request-rate ceiling, 27/28 Oct 2026, paper account only.** The
-  operator's own words, terse and typo-laden: "puy 60 hitd prt min as max",
-  read in good faith as "put 60 hits per min as max" -- the rate-limit figure
-  he had said earlier he would supply ("I will give you rate limit... once I
-  give you you can start on it"). Webull's own confirmed production limit
+  operator's own words, terse and typo-laden: "puy 60 hitd prt min as max"
+  (28 Oct 2026, 01:41:22 ET), read in good faith as "put 60 hits per min as max" --
+  the rate-limit figure he had said earlier he would supply: "I wil give you rate limit"
+  (27 Oct, 23:32:34 ET) and, eleven seconds later, "Once i gvae you you can start on it"
+  (23:32:45 ET). *Corrected 21 Nov 2026 (RULES-6): the first version joined those two
+  messages into one sentence and mended their spelling inside quote marks.* Webull's own
+  confirmed production limit
   (`docs/audit/webull-rate-limits-2026-09-27.md`, quoting the vendor's own
   rate-limits page) is 60 requests per 60 s per `app_key` per endpoint, for
   both the option-snapshot and the option-contract-list endpoints that the
@@ -381,7 +444,8 @@ request conflicts with one, say so before building.
   F-N4: a design decision, not a third patch that night. **What that means:** the dispatcher still
   waits for its requests with no time limit. The 103.9 s read of 18 Nov at 15:03 ET, and the 126 s gap
   between two cycles on 19 Nov at 11:06 ET (two consecutive `option snapshots this read` log lines
-  126 s apart; its cause was not traced), are NOT fixed by this build. Nothing in it bounds a read. The work is kept whole on the branch `ll/n-chain` (head
+  126 s apart; its cause was not traced), are NOT fixed by this build. [The clause about the 126 s
+  is wrong. See the correction of 21 Nov 2026 at the end of this entry.] Nothing in it bounds a read. The work is kept whole on the branch `ll/n-chain` (head
   `a2a08ba2`), which this build does not touch. The R4 entry above carries a dated correction of its
   sentence about the wait.
 
@@ -487,6 +551,41 @@ request conflicts with one, say so before building.
   `test_the_priority_window_was_not_swept_inside_300s`,
   `test_the_price_of_the_split_to_the_rest_of_the_warm_tier_was_not_logged`,
   `test_the_cost_cap_was_read_from_the_wrong_key`.
+
+  *Correction, 21 Nov 2026 (Q20a, plan row 47).* The clause above about "the 126 s gap between two
+  cycles on 19 Nov at 11:06 ET" is wrong. It stays here as the record of what was written on 20
+  Nov. The 126 s is the distance between two `option snapshots this read` log lines, 11:06:19 and
+  11:08:25. The cycles themselves started 60 to 61 s apart (11:04:11, 11:05:11, 11:06:11, 11:07:12,
+  11:08:12). The 11:07 cycle ran on time. It sent no option request because the reader's breaker was
+  open (three timeouts in a row at 11:06:16: the log line the brief quotes says `not asking again for 60s`, and the
+  R4 entry gives 30 s for a first opening, so this would be a second opening in a row; not re-checked here),
+  and a read that sends no option
+  request writes no `option snapshots this read` line (see the 18 Nov entry above). **No cycle was
+  late on 19 Nov:** the longest start-to-start gap between 09:30 and 16:00 ET that day was 61 s, and on 20
+  Nov it was 61 s too (the restart of 21:33 ET on 20 Nov is outside the session). The late cycles in the record are on 18 Nov (the longest, 321 s, from 15:26:17), and N2,
+  N3b and F-N4 are about them. Do not cite 126 s as a measure of a late cycle. The 103.9 s read of
+  18 Nov at 15:03 ET stands as written. Source: the bot's log, read for the research brief of 21
+  Nov 2026 (the brief `ROW47-unknown-gaps-2026-11-21.md` in `docs/audit/research/`, local only); the log
+  and the brief were not re-read for this correction, so the times and the 61 s are not re-measured here. Pinned by
+  `tests/test_night_21_nov_claude_md_entries.py`.
+
+  *Amended 21 Nov 2026 (gap audit rank 7, G5 DATA; record only).* One INFO line is added to the
+  chain's log, written by `_log_warm_batches` once in a read that ships a book: `webull_chain: warm
+  batches: sent S, answered A, no row returned N; priority: asked, answered, batches, no row
+  returned; rest: asked, answered, batches, no row returned; rows held: priority P, rest R`. Ten new
+  `last_cycle_stats` keys carry the same counts (`warm_batches_sent`, `warm_batches_answered`,
+  `warm_batches_no_row`, `prio_batches_sent`, `prio_batches_no_row`, `rest_asked`, `rest_answered`,
+  `rest_batches_sent`, `rest_batches_no_row`, `rest_rows`); each is `None` until the warm pass has run
+  (unknown is not zero). The line sends no request and changes no order of asking, no cap, no
+  concurrency, no retry, no timeout and no breaker. The three lines the data-quality monitor reads, and
+  `hot coverage`, are byte for byte as before, and the new line matches none of the monitor's patterns (a
+  test copies them). "No row returned" means that none of a batch's symbols came back: a timeout, an
+  empty vendor answer and a worker that raised are not told apart, so the line does not say "lost".
+  **Not claimed:** why a batch came back empty; the age and the survivors of the pick (they are in the
+  order meta of RD20-4, section 4, because the pick is made outside the builder). **Rollback:** no
+  settings row; revert `a2a2e5ba c5d398b8` (newest first: oldest first conflicts). Test:
+  `tests/test_a_lost_warm_batch_left_no_record.py` (`test_a_lost_warm_batch_left_no_record`,
+  `test_the_warm_batches_line_matches_none_of_the_monitors_patterns`).
 
 - **MACD/RSI watcher, 20 Nov 2026: SPY and QQQ removed (N13) and a wall on its bars request (N3b);
   record only; not locked to paper in code.**
@@ -607,6 +706,21 @@ request conflicts with one, say so before building.
   `test_the_rollback_argument_still_wrapped_the_reader`,
   `test_a_learned_reading_with_one_closed_bar_raised`.
 
+  *Amended 21 Nov 2026 (row 30b, G5 DATA).* One sentence of this entry no longer holds: "The bars
+  lane has no symbol allow-list, so "a category that is not listed is not asked" is true for `US_ETF`
+  only: `shadow_bars_fetch("SPY", category="US_STOCK")` would still reach the SDK, and nothing calls
+  it." The lane now lists its symbols. `SHADOW_BARS_SYMBOLS` is `("TSLA",)` in
+  `src/tbot/data/webull_quotes.py`, and `shadow_bars_fetch` returns `None` before any request for any
+  other symbol: an exact match, no case folding, and nothing counted against the breaker. The one
+  existing test that reads the recorded SPY and QQQ answer through the real parser widens the list for
+  itself with `monkeypatch`. The text above stays as the record of 20 Nov. **Not locked to paper in
+  code, said plainly:** the list is a module constant, with no setting and no pin, as the other
+  constants of this entry are. **Not claimed:** that nothing else can reach the bars endpoint; only
+  `macd_rsi_watcher.py` calls this function, with "TSLA". **Rollback:** revert `b262858e` (clean on its
+  own). Tests: `tests/test_the_watcher_lane_asked_for_a_symbol_other_than_tsla.py` and the changed
+  `tests/test_macd_rsi_watch_bars.py`; `test_the_watcher_lane_asked_for_a_symbol_other_than_tsla` is
+  named after the mistake.
+
 - **Loop timing, 20 Nov 2026: a line that names the step that made a cycle late (N2) and a time
   budget for the record-only steps after the tick (N3a); not locked to paper in code.**
 
@@ -693,6 +807,92 @@ request conflicts with one, say so before building.
   `test_the_watchdog_thread_was_never_started`,
   `test_a_hung_watcher_request_held_the_loop_for_minutes` (N3b, above).
 
+- **Small fixes of the night build, 20-21 Nov 2026 (G5 DATA: RULES-1, DATA-9, LINT-1, PG-P11, three
+  canaries and two test repairs).** Text, a ledger column, the lint gate and tests. Group G5 DATA.
+
+  **The operator's words (Eastern time, copied from the session transcript on 21 Nov 2026).**
+  20 Nov 2026, 14:25:45 ET: "and all the gaps ou found in last 3 days add all and check later if any
+  fixed". 21:10:40 ET: "just do it, dont have to wait do reaseach and find all gaps". 22:06:19 ET:
+  "start implementation". 23:56:30 ET: "complete evetything dont ask for muy permission once agents are
+  free continue with remianing work". **Readings, said plainly.** (1) The first two messages are read
+  as the order to find every gap and add it to the plan. The gap hunt of that evening
+  (`docs/research/gap-hunt-2026-11-20/`) found the rows below, and he named none of them. (2) "start
+  implementation" is read as the go for the phase B rows of `docs/PLAN-2026-11-20-EVENING-BUILD.md`
+  only: the rows that need no word of his. The bot's reply of 22:07:49 ET said so. (3) His 23:56:30 ET
+  words are read as: go on with the rest of phase B and the second wave without asking; a change of a
+  paper setting still needs his word, one setting at a time (the bot's reply of 23:56:50 ET said so).
+  No gate was skipped: tests first, an adversarial review, a fix round, an independent verifier, then
+  the join.
+
+  **What changes, one line each.** (1) RULES-1 (`src/tbot/risk/r17_report.py`): the R17 boot line and the
+  Switches text said "This report is not after the close" for the 27 Jan 2027 report, which is at 16:05
+  ET, after the 16:00 close. The real reason is that the one-report allowance of R17-SAME-DAY ended on
+  Thu 22 Oct 2026 (`SAME_DAY_AUTHORISED_THROUGH`). The new `full_blackout_reason(event)` names the
+  reason in the order `same_day_cutoff` decides in: not an earnings report; dated after the allowance;
+  lands inside the session. **Text only:** `same_day_cutoff` and every rule are untouched (in G5's commit
+  `db886661` the only file of `src/tbot/risk/` is `r17_report.py`; the join also holds G2's additive
+  `cost_gate.py` and `long_term_take_profit.py`, section 4). (2) DATA-9 (`src/tbot/data/databento.py`): `_ledger_stamp` writes
+  each ledger window as aware UTC text, recorded "as the vendor read it": a bare day is that day's UTC
+  midnight, an unmarked time is recorded as the vendor reads it, text that is not a time is kept as
+  typed. What is SENT to the vendor is unchanged, so every request fingerprint and cache file is the
+  same (a test pins it). The 24 old rows are not rewritten. (3) LINT-1: `ruff check` at the root exits 0.
+  `test_selfcheck.py` had two import-style fixes; two frozen research scripts under
+  `docs/research/scripts/` get named `per-file-ignores` for six style codes (E401, E701, E702, F841, I001,
+  B023), not an exclude, so they still reproduce what `docs/research` quotes and an undefined name in them
+  still fails. (4) PG-P11 (`src/tbot/ops/cadence.py`): a gap whose stamp cannot be placed is still shown,
+  without day words; its date comes only from an aware stamp, else `None`, and `is_today` is `None`.
+  `/api/status` `cadence.last_gap` may now carry `is_today: null` and `date_et: null`; the page reads only
+  `.notice`. Latent: every stamp the monitor builds is aware. (5) Three canaries: the engine built from
+  `load_config(env={})` alone keeps proposing after a loss (paper) and halts (prod); the chain builder
+  from its module defaults holds six requests in the reader at once; and a fresh interpreter's `DEFAULTS`
+  and chain constants equal the suite's, except two documented differences. (6) Row 55 and row 7 are test
+  repairs: a path compared resolved under a linked `HOME`; and the test that the shadow bar changed the
+  set of real intents had compared `[] == []` at its one case (it now runs five cases, and a mutant that
+  lets the shadow bar into the real comparison passes the old shape and fails two of the new cases).
+
+  **Not claimed.** That the old Databento rows ARE UTC: the helper records a window as the vendor read
+  it and does not decide a zone for the typist, and what each old row was typed as was not verified
+  (section 1 calls a naive time an error; no ledger column is read by a decision). That the defaults
+  canary guards the shipped source: it compares this process with a fresh interpreter on the same source,
+  so a change to `DEFAULTS` inside `config.py` passes it by design; it names the key when a fixture or
+  `tests/conftest.py` leaves the suite in another world. The root-ruff test skips when `python -m ruff`
+  is not installed in the test interpreter, and fails on any other group's lint error: run it last.
+  RULES-1 does not change what R17 does.
+
+  **Not locked to paper in code, said plainly.** None of these has a setting or a pin; none reaches an
+  order.
+
+  **Rollback.** No settings row; each item is its own commit: RULES-1 `db886661`; LINT-1 `370439f2`;
+  PG-P11 `280416c8`; the canaries `d629ad93`; row 55 `a6110cea`; row 7 `6c08a1b4`; DATA-9 newest first
+  `5de349d3 4671a114 5a51028a` (`5a51028a` alone conflicts with the commits on top of it). **Deployment:**
+  restart the bot for RULES-1 and PG-P11.
+
+  Files: `src/tbot/risk/r17_report.py`, `src/tbot/data/databento.py`, `src/tbot/ops/cadence.py`,
+  `pyproject.toml`, `test_selfcheck.py`. Tests:
+  `tests/test_the_r17_text_named_the_wrong_reason_for_the_full_blackout.py`,
+  `tests/test_a_databento_window_was_stored_without_a_zone.py`,
+  `tests/test_the_root_ruff_check_was_not_clean.py`,
+  `tests/test_an_undated_gap_showed_no_earlier_day_prefix.py`,
+  `tests/test_canary_paper_halts_at_shipped_defaults.py`,
+  `tests/test_canary_chain_shipped_concurrency.py`,
+  `tests/test_canary_suite_defaults_match_shipped.py`,
+  `tests/test_rehearse_open_script.py`, `tests/test_desk_shadow_bar.py`. Tests named after the mistake:
+  `test_the_r17_text_named_the_wrong_reason_for_the_full_blackout`,
+  `test_a_databento_window_was_stored_without_a_zone`, `test_the_root_ruff_check_was_not_clean`,
+  `test_an_undated_gap_showed_no_earlier_day_prefix`,
+  `test_the_shipped_paper_desk_was_halted_by_a_loss`,
+  `test_the_shipped_chain_read_held_one_request_at_a_time`,
+  `test_the_suite_ran_in_a_world_the_bot_does_not`.
+
+- **Log lines that a reader parses (21 Nov 2026, a pointer).** Two readers of the bot's own log are new.
+  The end-of-day review reads the drive recorder's "no row" INFO line and the Postgres mirror's failure
+  lines from `logs/tbot.err.log` (`scripts/eod_review.py --log`; the review entry in section 5). The
+  data-quality monitor still reads the three chain lines and `hot coverage` (the 20 Nov chain entry). A
+  producer's text is the reader's contract: change a line, and change the reader's pattern and its test in
+  the same commit. `format_no_row_line` and `parse_no_row_line` (`src/tbot/learning/shadow.py`) round-trip
+  the first; a guard test (`test_the_failure_formats_are_the_producing_codes`) reads the mirror's
+  sentences from `src/tbot/storage/postgres.py` and `src/tbot/app.py`. **Not claimed:** that no other reader exists.
+
 ## 3. The model boundary
 
 - **Models generate hypotheses; code computes results.** No number a language
@@ -751,7 +951,7 @@ request conflicts with one, say so before building.
   having no credential IS the off switch; to remove a specific proposal,
   delete its `model_proposed_book` row by `book_id` (the table is new,
   local-disk only, not mirrored to Postgres, per section 6). Files:
-  `src/tbot/learning/model_proposed_books.py`, `src/tbot/storage/schema.sql`
+  `src/tbot/shadow_learning/learning/model_proposed_books.py`, `src/tbot/storage/schema.sql`
   (new table), `src/tbot/app.py` (the wiring above), `tests/
   test_model_proposed_books.py`, `tests/
   test_model_proposed_books_cannot_reach_the_live_desk.py`.
@@ -1154,6 +1354,20 @@ request conflicts with one, say so before building.
   setting), then a flat blue-green restart; the boot names any stale row. Detail,
   writers, readers and restart behaviour: `docs/friday-mode.md`. Every other
   rule in this section stands.
+  *Amended 4 Nov 2026 (the float, RULES-11; written 21 Nov 2026):* the capital of $5,000 above,
+  and the deposit `python -m tbot.capital add 4000 --allow-large` in its deployment order, are not
+  what ran. On 3 Nov 2026, 13:48:50 ET, the operator wrote: "Make the money to 2000$ add more
+  money". The capital ledger holds one event for it, dated 4 Nov 2026: `add`, 47,975 cents, with
+  the note "operator: bring the book to $2,000 total (2026-11-03), replaces the earlier $5,000
+  Friday-mode plan". So the float is $2,000 and the $4,000 deposit was never made (boot log of 20
+  Nov, 21:33 ET: `replayed 2 capital event(s): float $2000.00`; `/api/status` reads capital 1000
+  and float 2000; the event and the boot line are the gap hunt's figures, confirmed by its refuter in
+  `docs/research/gap-hunt-2026-11-20/refute-B.md`, and not re-measured here). The `capital` setting still reads 1,000, and the risk rules that size against
+  the book read the float. A reader who follows the deployment order above would deposit $4,000
+  by mistake. **A reading:** his words give the amount; that the event replaces the $5,000 plan is
+  the note's own sentence, written by the bot with the event, not his. The text above stays as the
+  record of 19 Oct 2026. **Not claimed:** that $2,000 is the right amount. Text only: nothing
+  moved in code or in a setting. Pinned by `tests/test_night_21_nov_claude_md_entries.py`.
   *R17 same-day, 2026-10-19 (R17-SAME-DAY), paper account only:* Tesla reports Q3 2026 on Wed
   21 Oct 2026 after the close, and R17 refused every new position from Sun 18 Oct 16:05 to Thu
   22 Oct 16:05 ET. The operator, told that Tue 20 Oct sat inside it, chose "Open R17 on paper,
@@ -1190,6 +1404,58 @@ request conflicts with one, say so before building.
   (`SAME_DAY_AUTHORISED_THROUGH` 22 Oct 2026, from his "Tue and Wed until 14:00 and Thu"): a
   later report gets the full blackout until the operator renews it. Detail, trace and tests:
   `docs/r17-same-day.md`.
+  *Macro calendar 2027 and the per-family alarm (DATA-4, 21 Nov 2026), not locked to paper in code:* the operator's words, Eastern
+  time: "start implementation" (Fri 20 Nov 2026, 22:06:19 ET), read as the go for the phase B rows of
+  `docs/PLAN-2026-11-20-EVENING-BUILD.md`, of which this is one. A reading: he named neither the calendar nor DATA-4. The
+  FOMC rows need no decision of his; the BLS rows do (below).
+  **What was wrong.** `MACRO_SCHEDULE` held 2026 only, and its last entry was the CPI of Thu 10 Dec 2026. The next FOMC statement,
+  Wed 27 Jan 2027, had no row, and from 10 Dec 08:30 ET the engine would have logged `CALENDAR_STALE` on every cycle.
+  **What changes.** (1) Eight 2027 FOMC statement rows, read from `federalreserve.gov/monetarypolicy/fomccalendars.htm` on
+  20 Nov 2026 at 23:58 ET (the page's "Last Update" is 18 Nov 2026): 27 Jan, 17 Mar, 28 Apr, 9 Jun, 28 Jul, 15 Sep, 27 Oct,
+  17 Nov 2027, 14:00 ET, `confirmed` true for the DATE, source and caveat in each row (`_FOMC_SOURCE_2027`). Each row's
+  window is the 2026 window (13:30 to 15:30 ET, R17's macro branch refuses a new position inside it). **The first refusal these
+  rows change is Wed 17 Mar 2027 13:30 ET:** the 27 Jan statement shares its day with Tesla's Q4 2026 earnings entry, whose
+  window already refuses all of it in both `earnings_blackout_mode` values (`SAME_DAY_AUTHORISED_THROUGH` is 22 Oct 2026). **On
+  today's calendar the rows change no allow/refuse minute at all:** R17 already refuses every new position from Thu 28 Jan 2027
+  16:06 ET because the Tesla earnings schedule ends at its unconfirmed Q4 2026 entry; the rows change only the reason text on the
+  seven 2027 windows after that, and bite the day that schedule is refreshed. (2) `macro_schedule_coverage` judges each family
+  (FOMC, CPI, jobs report) on its own. It asked whether ANY macro entry was ahead; with the FOMC rows alone in a second year that
+  read "covered to Nov 2027" and silenced the alarm for the CPI and jobs calendars, which end in December 2026
+  (`test_fomc_rows_silenced_the_cpi_calendar_alarm`). The alarm now names each family that ran out, in one short clause each and
+  one how-to-clear hint, under one `CALENDAR_STALE:` prefix (387 characters for CPI and jobs; the refusal row keeps 1,000
+  characters since G3's H5, and both families sit inside the first 400), and fires when the FIRST family ends: from 08:30:00 on Fri 4 Dec 2026 (jobs), six days before the CPI of 10 Dec.
+  (3) Tests: the trading-year share of weekdays a macro window may touch is counted per calendar year (same 0.15 limit; a full
+  year is 32 of 261, 12.3 percent); each row's source must carry the read date of its own year and family; the 2026-only
+  research-list comparison reads the 2026 rows; the real calendar's gap is pinned in one section of the coverage test file that
+  is deleted when the BLS rows land.
+  **Not added: any CPI or jobs-report date for 2027.** bls.gov answered a neutral fetch with HTTP 403 on 20 Nov 2026 (robots.txt
+  included) and none of its 2027 dates was read. Unknown is not a date. Those two calendars end on 4 Dec and 10 Dec 2026, and
+  the alarm says so. A person reads `bls.gov/schedule/news_release/cpi.htm` and `.../empsit.htm` in a browser and sends the
+  dates (or approves the Internet Archive route; the 3 Oct 2026 brief's open decision). Each row's source then says who read
+  it and when. This is the operator's to settle before 4 Dec.
+  **Not claimed.** That the 2027 dates are final: the Fed calls each tentative until confirmed at the meeting before it, and
+  the rows are `confirmed` true, which is what stops the alarm from noticing a meeting that moved; nothing reminds anyone to
+  read the page again after each meeting. That 14:00 ET is the 2027 release minute: it is the Fed's practice, not a figure
+  on that page, and no statement page was fetched. That 27 Oct 2027 carries an ordinary statement: the page labels it a
+  "Monetary Policy Strategy Meeting". That the 13:30 to 15:30 window is right or measured: it is the 2026 choice, unchanged
+  (`MACRO_NOTE`). That anything warns before 4 Dec: every macro row is `confirmed`, so no lead-time warning exists, and the
+  first notice is the first stale cycle. Any edge. **Not locked to paper in code:** the calendar and R17's macro branch apply to
+  every profile, as they did; there is no settings row. **Known effects, from 08:30:00 on 4 Dec 2026 until the BLS rows exist:**
+  the engine writes the macro `CALENDAR_STALE` line on every cycle (about 8,640 extra WARNING lines and refusal rows over the six
+  days to 10 Dec, and `errors 1` on every cycle summary); the page's calendar chip shows the lapse; the flip shadow reads the
+  sessions of 4, 7, 8 and 9 Dec as `event_status_unknown` (record only; the stratum is derived at read time and reverts when the
+  rows land). None refuses an order.
+  **Rollback needs no settings row.** Revert the commits from the top down, newest first, as far as you want to go: the nine
+  commits of the branch are listed in `HANDOFF.md` section 1; the rows are `ae24167d`, and the fix commits above it depend on them
+  (revert those first). Reverting the alarm while the rows stay puts the silenced-alarm mistake back, and its tests fail. There is
+  nothing to clear at deployment; merge, then restart at any time (no decision changes before 17 Mar 2027 13:30 ET).
+  Files: `src/tbot/data/events.py`, `tests/test_macro_calendar.py`, `tests/test_macro_schedule_running_out_had_no_coverage_check.py`,
+  `tests/test_event_calendar.py`, `tests/test_calendar_coverage_check_had_no_caller_in_the_trading_loop.py`. Tests named after the
+  mistake: `test_fomc_rows_silenced_the_cpi_calendar_alarm`, `test_fomc_rows_silenced_the_jobs_calendar_alarm`,
+  `test_a_passed_row_with_no_family_name_is_stale_beside_a_future_fomc_row`,
+  `test_the_two_family_alarm_sentence_fits_in_a_refusal_row`, `test_rows_of_one_year_read_on_two_days_are_both_honest`,
+  `test_the_macro_calendar_alarm_is_not_vacuous`, `test_the_macro_calendar_does_not_eat_the_trading_year` (per year),
+  `test_two_copies_of_the_2026_bls_dates_drifted_apart`.
   *Long-term strategy, 2026-10-27 (LONG-TERM), paper account only:* the operator's words, as he
   wrote them: "looks like the strategies which we're using is not working. Let's go for
   long-term strategy where you can buy max, you can use per contract as $1,000 and we can have
@@ -1259,6 +1525,15 @@ request conflicts with one, say so before building.
   function (`long_term_exits.decide`); `should_exit` is still never called for `long_term`. The
   45-day ceiling, the event flatten and the other dials stay as backstops, and one row
   (`long_term_same_day_only` false) brings the overnight hold back.
+  *Amended 21 Nov 2026 (the four rollback rows, PAPER-6 and GA-C4):* the rollback sentence above says
+  four rows to set. **Of the four, only `long_term_enabled` false is an off switch.** R21 reads a
+  `long_term_capital_dollars` of 0 as no envelope, so that row alone removes the $2,000 cap and does not
+  stop the strategy. A `long_term_max_cost_per_contract` of 10 refuses almost every contract but is not a
+  switch either, and `long_term_max_fires_per_day` 1 still allows one entry a day. `long_term_mode` not `act` (the tier switch of section 5) also stops new entries and is not
+  one of the four. Set the four rows together. The shipped defaults are on, $2,000, $1,000 and 10 entries a
+  day (LONG-TERM-FIRES-10); the stop fraction is 0.20 (this entry's 25% was the first guess). The comment
+  and the docstring of `config.py` say the same since 21 Nov (the G4 entry in section 5); the table of
+  `docs/long-term.md` still says 0.25 and 2. The text above stays as the record of 27 Oct.
   *Cap revert, 2026-10-27 (CAP-REVERT), supersedes FRIDAY-MODE's one-trade-a-day cap:* the
   operator's own words, 27 Oct 2026, superseding his 19 Oct ask: "if you make $10 trades per
   day, we'll make $120"; "try multiple different strategies at a time"; "Short term is
@@ -1295,6 +1570,16 @@ request conflicts with one, say so before building.
   by name (`python -m tbot.storage.config_sync --apply max_trades_per_day
   opening_drive_max_fires_per_day macd_rsi_max_fires_per_day`), then start. **Not claimed:** any
   edge or profit; this restores the prior cadence, it is not a new strategy.
+  *Amended 21 Nov 2026 (the value in force, RULES-12):* the paragraph above says
+  `macd_rsi_max_fires_per_day` reads 10 "on paper and on prod alike". The built-in default is 10
+  and stays 10 on prod. On paper the settings table holds a row of 15 (the bound is 1 to 15). It
+  is one of the eight shadow rows set at 14:19 ET on 18 Nov 2026 under his words of 14:18 ET,
+  which the DESK-SHADOW-BAR entry in section 5 quotes. `macd_rsi` is a shadow strategy, so the
+  row sends no order. The boot now names it as deliberate: it is one of the ten rows of
+  `ACKNOWLEDGED_SHADOW_ROWS` in `src/tbot/config.py` (G4, S-C11), with that dated reason, and
+  not a stale row to clear. If `macd_rsi_mode` were set to `act`, the row would be a stale-row
+  WARNING again and the cap would be 15 until the row is cleared. The text above stays as the
+  record of 27 Oct 2026. Pinned by `tests/test_night_21_nov_claude_md_entries.py`.
   *Strategy space, 2026-11-03 (STRATEGY-SPACE), paper account only:* the operator's words, as he
   wrote them (full verbatim transcript, times UTC: `docs/strategy-space.md` section 11): "all the
   50 strategies which I called from internet. ... I want you to validate those end-to-end, make
@@ -1392,7 +1677,7 @@ request conflicts with one, say so before building.
   regardless. Rollback needs no deploy and is one row to **set**, not clear:
   `long_term_max_fires_per_day` 1 (`LONG_TERM_ROLLBACK`, unchanged by this edit), then a restart;
   reverting the ceiling itself back to 5 needs a code change, not a settings row. Files:
-  `src/tbot/compute/long_term.py`, `src/tbot/storage/config_table.py`, `src/tbot/config.py`.
+  `src/tbot/paper_trading/compute/long_term.py`, `src/tbot/storage/config_table.py`, `src/tbot/config.py`.
   Tests: `tests/test_long_term_config.py`, `tests/test_long_term_compute.py`.
   *Give-back shadow, 2026-11-10 (LONG-TERM-GIVEBACK-SHADOW), paper account only:* the operator's
   own words, repeated across several nights: "I did not able to identify the reversals and
@@ -1417,17 +1702,19 @@ request conflicts with one, say so before building.
   pin. Rollback needs no deploy: there is nothing live to roll back, since this module cannot
   write anything but its own evidence table (`tests/
   test_long_term_giveback_shadow_cannot_reach_the_live_desk.py`). Files:
-  `src/tbot/learning/long_term_giveback_shadow.py`, `src/tbot/storage/schema.sql` (new table),
+  `src/tbot/paper_trading/learning/long_term_giveback_shadow.py`, `src/tbot/storage/schema.sql` (new table),
   `src/tbot/engine.py` (`_long_term_giveback_shadow`, `long_term_giveback_shadow()`),
   `src/tbot/app.py` (`_record_long_term_giveback_shadow`). Tests: `tests/
   test_long_term_giveback_shadow.py`, `tests/test_long_term_giveback_shadow_app_wiring.py`,
   `tests/test_long_term_giveback_shadow_cannot_reach_the_live_desk.py`,
   `tests/test_engine_long_term_exit_snapshot.py` (extended).
   *Trend/reversal shadow, both sides, 2026-11-11 (LONG-TERM-TREND-SHADOW), paper account only:*
-  the operator's own words, 11 Nov 2026: "once the market goes up, this is the second one, when
+  the operator's own words, 10 Nov 2026 (09:08:38 ET and 09:12:24 ET; the build was on
+  11 Nov, and the date of his words was first written as 11 Nov: corrected 21 Nov 2026,
+  RULES-6): "once the market goes up, this is the second one, when
   the market goes up, you are still losses, and market goes up, you have to sell it, understand
   this reversing, then sell it, and you can buy in the bottom right. What do you do about it?",
-  and, asked to have this researched before anything was built: "can you understand this
+  and, asked to have this researched before anything was built: "Can you understand this
   research on this and fix these?" Research found the mechanism the operator is describing
   already exists -- `tbot.risk.exits.donchian_trend_verdict` ("TR-DON(N)") reads TSLA's own
   closed 1-minute bars and calls a reversal on a new N-bar channel break -- but it is wired only
@@ -1464,7 +1751,7 @@ request conflicts with one, say so before building.
   enforced:** `exit_trend_mode` is already a paper-only key on a prod profile (unchanged by this
   build); nothing here changes its own pin, and this module cannot write anything but its own
   evidence table (`tests/test_long_term_trend_shadow_cannot_reach_the_live_desk.py`). Rollback
-  needs no deploy: nothing live to roll back. Files: `src/tbot/learning/long_term_trend_shadow.py`,
+  needs no deploy: nothing live to roll back. Files: `src/tbot/paper_trading/learning/long_term_trend_shadow.py`,
   `src/tbot/storage/schema.sql` (new table), `src/tbot/engine.py` (`_long_term_trend_shadow`,
   `long_term_trend_shadow()`), `src/tbot/app.py` (`_record_long_term_trend_shadow`). Tests:
   `tests/test_long_term_trend_shadow.py`, `tests/test_long_term_trend_shadow_app_wiring.py`,
@@ -1730,6 +2017,18 @@ request conflicts with one, say so before building.
   `test_a_long_term_entry_was_opened_inside_the_flatten_window`,
   `test_the_engine_gate_read_the_plain_flatten_on_a_release_eve`,
   `test_the_prod_profile_held_a_lot_overnight`.
+
+  *Amended 21 Nov 2026 (the break list; LEARN-3 and LEARN-5, the entries in section 5).* The last
+  sentence of this entry, "Any later reader of `long_term` outcomes must treat 19 Nov 2026 as a break",
+  names one break. There are three. 19 Nov 2026: this entry and PAPER-LOSS-HALTS-OFF (`risk_allowed`
+  stopped meaning "R7 let it through" for a real-tier `long_term` candidate, and the same-day sale
+  started). The first tuner pass after the restart that loads the 20-21 Nov build: a graded `long_term`
+  trade needs a filled entry order (LEARN-3). The restart that loads the same build: what-if rows are
+  graded in a new window (LEARN-5). `strategy_parameter_version` holds no row for `long_term`, so no
+  reader can cut at any of them by version. A go-live step was proposed (the research brief GR-5, local
+  only): bump `long_term`'s version at the 19 Nov restart instant, 06:18:23 ET. It is not code in this
+  build, and the go-live record says whether it was done. **Not claimed:** that any reader filters on a
+  break.
 - **No loss-triggered halt on paper, and R7 off for `long_term` buys (PAPER-LOSS-HALTS-OFF,
   18 Nov 2026), paper account only.** On paper the three rules that stop trading after a loss no
   longer halt, and the day's friction budget (R7) no longer refuses a real-tier `long_term` buy.
@@ -1738,8 +2037,10 @@ request conflicts with one, say so before building.
   to every fill, up to 10 a day" (R7 no longer applies to a real-tier `long_term` buy); the learning
   plan's P17 ("Pause new entries (Recommended)", 17 Nov 2026, about 00:00 ET) and P24 ("Dollar limit
   + statistic (Recommended)", the $500 limit, about 00:40 ET), neither of which is built; and the
-  earlier ask recorded in `losing_streak.py`: "if you lose $250 two consecutive days, wait for my
-  approval to start again". Real money keeps all of them.
+  earlier ask that `losing_streak.py` records in a cleaned wording. His words of 14 Sep 2026,
+  13:02:06 ET, were "If you lose 250$ two consicuktive days. Then wait for my approval to start
+  again." (*Corrected 21 Nov 2026, RULES-6: the first version quoted the file's wording as his.*)
+  Real money keeps all of them.
 
   **The operator's words, 18 Nov 2026, Eastern time, copied from the session transcript.**
   10:32 ET: "And other thing is that paper trading is just for trading, right? It shouldn't stop.
@@ -2080,6 +2381,303 @@ request conflicts with one, say so before building.
   `test_the_sell_reply_did_not_say_whether_the_fast_lane_was_on`,
   `test_a_sale_the_cycle_stamped_before_the_click_read_as_zero_seconds`,
   `test_the_page_said_sending_now_with_the_fast_lane_off`.
+
+  *Amended 21 Nov 2026 (slice 2a built, rule R built and REVERTED, F-L1b built; the G2 entry below).*
+  Four statements of this entry change. The text above stays as the record of 20 Nov; the files and the
+  tests of the new work are in the G2 entry that follows. (1) "**Not built.** Slice 2 (`mark_expired`, the
+  cleanup of stale requests, the reconcile-skip rule R) and the lane thread": **slice 2a is built**
+  (`mark_expired` and the cleanup of stale requests). **Rule R (slice 2b), the reconcile skip, was built
+  and REVERTED on 21 Nov 2026** (built `ca71a3e2`, reverted `14990bf7`). It would have let the pass send a
+  `SELL_TO_CLOSE` limit on a book up to 10 s old. The order is close-only by instruction (the adapter,
+  `src/tbot/broker/webull.py`, derives `position_intent` from the leg's side, so every SELL it can send
+  carries `SELL_TO_CLOSE`, and `SELL_TO_OPEN` appears nowhere in `src/tbot/broker/`, `engine.py` or
+  `app.py`). But what the paper venue does with a `SELL_TO_CLOSE` on a contract the account no longer holds
+  is NOT VERIFIED anywhere in this repository: the repository's own research of 13 Oct 2026 says so in
+  words, and the vendor's saved reference documents only a position-existence check. The adapter and the
+  engine are written on the premise that a second sell is a naked short. A faster Sell is not worth that,
+  so the pass reconciles first, as in slice 1. The code and its tests are on the local branch
+  `ll/p21-money-2b-parked` (head `6b30b8e4`). Bringing it back needs one `SELL_TO_CLOSE` limit on a flat
+  contract measured at the paper venue first, with the bot stopped. The saving (2 to 3 s a pass) was the
+  brief's estimate and was never measured. **Not built:** rule R and the lane thread, which is the only
+  hard bound on the time a pass can take. (2) Known limit (6) (E13), a stale pending request plus a re-buy
+  of the same contract "sells the new lot, now in about 1 s instead of at the next cycle": closed by slice
+  2a. A pending request for a contract the book does not hold, once the request is 300 s old or older, or for a
+  lot opened more than 10 s after the request was written, is expired at the next pickup (an expired row
+  can hide a sale whose resolution was lost). (3) Known limit (10) (the loop verifier's N-1), "Carried to Friday as plan row F-L1b": built. The
+  lane's post-pass steps, the engine's T0 re-read and, only with the fast lane wired, the cycle's pre-tick
+  pickup wait at most 0.2 s for the shared write lock, and a resolution the bound cut is carried to the next
+  cycle's top. Known limit (11) stands. (4) The lane wrapper now runs the pickup and the stale-request
+  cleanup before it reads the candidates: one extra read of the request table per entry of the wrapper; the
+  cost is not measured on the live host. A click, a `Sell` route and a request row are as before; the page
+  and the route are unchanged.
+
+- **Restart seed, a bounded lock for the Sell lane, stale Sell requests, the entry order's quote record,
+  a rule verdict beside a manual Sell and the R6 spread line (G2 MONEY, 20-21 Nov 2026); not locked to paper
+  in code.** Group G2 MONEY. It amends "The Sell button sells within seconds" above (the dated amendment at
+  the end of that entry). Bar sessions (RULES-8) are in section 1.
+
+  **The operator's words (Eastern time, copied from the session transcript on 21 Nov 2026).**
+  20 Nov 2026, 14:25:45 ET: "and all the gaps ou found in last 3 days add all and check later if any
+  fixed". 21:10:40 ET: "just do it, dont have to wait do reaseach and find all gaps". 22:06:19 ET:
+  "start implementation". 23:56:30 ET: "complete evetything dont ask for muy permission once agents are
+  free continue with remianing work". **Readings, said plainly.** (1) The first two messages are read
+  as the order to find every gap and add it to the plan. The gap hunt of that evening
+  (`docs/research/gap-hunt-2026-11-20/`) found the rows below, and he named none of them. (2) "start
+  implementation" is read as the go for the phase B rows of `docs/PLAN-2026-11-20-EVENING-BUILD.md`
+  only: the rows that need no word of his. The bot's reply of 22:07:49 ET said so. (3) His 23:56:30 ET
+  words are read as: go on with the rest of phase B and the second wave without asking; a change of a
+  paper setting still needs his word, one setting at a time (the bot's reply of 23:56:50 ET said so).
+  No gate was skipped: tests first, an adversarial review, a fix round, an independent verifier, then
+  the join.
+
+  **What changes.** (1) RULES-2 (`src/tbot/app.py`, `_seed_todays_spend`): after a restart the seed put
+  every buy fill of the day, `long_term` fills included, into R16's day budget and trade count, where
+  `Engine._record_entry` keeps `long_term` out in the live process. The boot of 20 Nov seeded $6,200 over 8
+  entry orders against a $1,500 budget and a 15-trade cap. A restart inside a session on a day `long_term`
+  bought would have made R16 refuse every other proposer for the rest of the day (the three shadow
+  proposers would get `risk_allowed` false with R16, which every learner reads). The seed now reads the
+  ledger's `long_term_fills` view, as `_seed_r7_exempt_friction` does for R7, and leaves those orders out;
+  the boot line says how many orders and how many dollars. A view read that fails leaves nothing out (every
+  fill counted: the old and stricter reading) and warns. **Observed and not changed:**
+  `Engine._charge_discovered_entry` still charges a discovered `long_term` fill against R16, and
+  `Engine._opened_on` counts a CLOSED `long_term` position (the hook answers only for an open lot), so the
+  book half of `trades_today` still counts closed `long_term` lots, live and after a restart alike. The
+  review found 7 and 8 `long_term` entries on 19 and 20 Nov against `max_trades_per_day` 15; no other
+  proposer has acted since 4 Nov, so the cost today is nil, and it becomes real the day the drive or
+  MACD/RSI act again. Carried to the next money build (its first row).
+  (2) F-L1b: the lane's post-pass resolve, trace seed and second pickup, the engine's T0 re-read and (only
+  while the fast lane is wired) the cycle's pre-tick pickup wait at most `LANE_LOCK_WAIT_S` (0.2 s) for the
+  shared write lock. A resolution the bound cuts is kept in `Application._lane_unresolved`, and the next
+  cycle resolves it at its top, before its own pickup, and seeds its post-exit trace. With the switch off the
+  pre-tick pickup is unbounded, as before N16. The carry is in memory only: a restart between the close and
+  the next cycle loses it, the row stays `pending`, and slice 2a's cleanup then expires it (no price).
+  (3) Slice 2a: `storage.manual_close.mark_expired`, and `Application._expire_stale_manual_close_requests`
+  inside every pickup (the cycle's, the T0 re-read and the lane's two). A pending request is expired in two
+  cases. Rule 1: the contract is not held and the request is older than `MANUAL_CLOSE_STALE_AFTER_S`
+  (300 s). Rule 2: the contract is held but the lot was opened more than `MANUAL_CLOSE_REBUY_MARGIN_S`
+  (10 s) after the request was written (`Portfolio.apply_fill` resets `opened_at` on a re-buy). An expired
+  row carries no price and no fill. Left alone: an undated request, a lot with no aware `opened_at`, and a
+  symbol in `_lane_unresolved`. **Rule 2 is the build's own addition to the plan; the review kept it.** Its
+  evidence: `opened_at` moves only on a full close and a re-buy (a late add-on and a partial sale leave it);
+  the Sell route refuses a click unless the lot is in a fresh ledger replay, so a valid click follows the
+  lot's fill; on the live ledger 0 of 197 fills were stamped more than 2 s ahead of the host's clock
+  (median -0.5 s), against the 10 s margin; without the rule a restart (the carry is in memory) leaves the
+  re-buy case open. Since 21 Nov `_run_sell_lane` runs the pickup and this cleanup before it reads the
+  candidates (at base it ran the pickup only after a candidate was found): one extra read of the small
+  request table per entry of the wrapper (a poll that found a candidate, the checkpoint, the after-cycle
+  check); the poll's own once-a-second read is unchanged; the cost is not measured on the live host.
+  (4) Slice 2b, rule R, the reconcile skip, was built, reviewed and REVERTED (the amendment to the Sell
+  entry says why). Nothing of it is on the build. (5) RD20-4: `meta["long_term"]` of an entry order gains
+  `quote_age_s`, `quote_stamp` (`OptionQuote.fetched_at`), `carried` and `book_tier` (`hot` or `warm`,
+  `webull_chain` only, against the builder's own hot band: `CHAIN_HOT_MAX_DTE_PAPER` 21 days on paper, 45 on
+  prod; the plan said 45). Record only: nothing reads them back into a decision, and the order is priced as
+  before. `quote_age_s` is the age the order was gated on: for a book that never stamps its rows it is the
+  declared delay (900 s), so read `quote_stamp` null with `quote_age_s` 900 as "declared, not measured".
+  `book_tier` follows the days-to-expiry half only; the builder's hot tier also needs a delta of 0.06 to
+  0.70, and every `long_term` pick (delta 0.08 to 0.65 by default) is inside it, so a tuned delta window
+  wider than that would mislabel. The reader is the end-of-day review (G3; absent keys read "unknown").
+  (6) L-C6, record only: in the manual branch of `Engine._run_exits` the engine computes
+  `long_term_exits.decide` for a `long_term` lot being sold by hand and writes one INFO line per lot, `manual
+  close rule verdict: <occ>: the strategy's own rules would say <reason> (<detail>). The operator's Sell is
+  what runs; this line is a record and nothing was decided from it.` The manual decision is built first and
+  never replaced; a fault is a DEBUG line and the sale goes on; a lot of another strategy gets no line.
+  (7) L-C7, a reading only: `tbot.risk.cost_gate.long_term_spread_line`, the key `long_term_spread_line` in
+  `cost_gate_reading` and one boot INFO line, `long_term R6 spread line: a round trip may cost at most 3.75%
+  of the premium (15% take-profit / multiple 4); on a $1,000 contract that is $37.50 of friction`. It is
+  R6's arithmetic written out for display (`take_profit_fraction / multiple`), with the fraction taken from
+  `src/tbot/risk/long_term_take_profit.py`, a leaf module that `profile_from_config` also calls, so the
+  line is the one R6 applies: the shipped 15% for a setting outside 0.05 to 0.30, for zero, negatives,
+  None, strings, booleans and NaN, and the sentence says "the setting 0.9 is not used". No rule calls it. The
+  Switches payload serves `cost_gate.long_term_spread_line`; the page has no reader for it yet.
+
+  **What the verifiers found.** The first verdict was NOT VERIFIED, with one blocking regression: the first
+  form of (7) imported `tbot.paper_trading.compute.long_term` into `tbot.risk.cost_gate`, which is in the
+  import closure of `tbot.engine`, and three import-closure guards that say shadow auto-promotion and the
+  model-proposed nudges cannot reach `long_term` went red. The leaf module (`d960fc80`) is the fix. The
+  second verdict, of 21 Nov at 13:30 ET, was VERIFIED WITH NOTES: the guards are green, the fix is
+  behaviour-neutral (a differential over 28 settings, byte for byte), and the order-path counts equal the
+  base (`broker.submit(` 3 and `OrderIntent(` 2 in `engine.py`, 0 and 4 in `app.py`). **A lesson, said
+  plainly:** the regression run of the first fix had 569 tests and none of the guards named
+  `*cannot_reach*`, `*boundary*` or `*import*`; a fix round must run every import-closure guard.
+
+  **Not claimed.** That the cycle never starts late behind a page read: other steps wait on the same lock
+  with no bound (history writes, the mirror, the exit loop's own ledger inserts). That rule 2 is exact: its
+  10 s margin is a judgement, and the residual (five reads in a row miss the 0.2 s lock and the same
+  contract is re-bought in that time) was rated negligible, with a hardening that needs the lot's
+  `opened_at` remembered per symbol, not built. That an `expired` row means nothing was sold: it can hide a
+  sale whose resolution was lost (the lot was sold, the row says `expired`, no price is attached; the sale
+  is in the ledger's fills, and the log line and the CLI say so). `find_closing_fill` returns the most recent
+  sale, which after a re-buy can be another lot's, so a lost resolution is not recovered as `applied`.
+  Rule 1 also expires a request when the BOOK is wrong (a ledger that failed to replay boots flat); the
+  operator re-clicks once the book is right. A carried lot's post-exit trace starts at the next cycle's time,
+  up to about 60 s after the sale (record only). That the restart seed lets R16 bind the other proposers as
+  he wants (his words on the caps are in the CAP-REVERT entry); only that the seed and the live path agree
+  on dollars and on entry orders. That `book_tier` is right for a tuned delta window (above). That 3.75% is
+  the right spread line: it is the product of two dials. Not built from the same review, carried on: a
+  closed `long_term` lot is still counted in `trades_today` (M3 b); a recovery of `applied` with the real
+  fill for a lost resolution; the lane thread. Test gaps of the verifiers, none of which changes a decision: R2, no fixture pairs a quote with no
+  `fetched_at` and a non-zero book age, so two mutants of the RD20-4 age survive (the case is a Cboe, Nasdaq
+  or Yahoo quote, and `long_term` runs on the Webull chain); R3, the single source of the take-profit value
+  rests on value tests and not on structure, so a profile that goes back to its own copy of the clamp passes
+  (it gives the same numbers); note 3, the RULES-2 file has no untagged BUY (the existing view test holds it);
+  note 4, the weekend test named for the Eastern day cannot fail. One test of `tests/test_the_breaker_survives_sleep_and_dns.py` (the default
+  breaker clock counts the time the machine slept) fails on this host at base and at this build alike (a
+  5.5 s offset between two macOS clocks after a boot): it is the host, not the build.
+
+  **Not locked to paper in code, said plainly.** None of the constants (`LANE_LOCK_WAIT_S`,
+  `MANUAL_CLOSE_STALE_AFTER_S`, `MANUAL_CLOSE_REBUY_MARGIN_S`, `CHAIN_HOT_MAX_DTE_PAPER`) is a setting or a
+  pin. What keeps each off real money is older: `long_term` is pinned off on a prod profile
+  (`LONG_TERM_PINNED`), so the seed's view is empty there; every bounded read of the lane is lane-only and
+  sits behind the three locks of the fast lane (`MANUAL_CLOSE_FAST_LANE_PINNED`, the engine's profile check,
+  the loop's); the expiry acts on request rows, which a prod profile cannot write (`MANUAL_CLOSE_PINNED`),
+  and returns before it reads them when `manual_close_enabled` is false. The seed has no profile check of
+  its own. No order site was added to `engine.py` or `app.py`.
+
+  **Rollback.** No settings row. The commits of this group are not independent: each sequence below was
+  applied to a clean copy of the join head (the entry test does it again). Alone and clean: RULES-2
+  `88222504`; RD20-4 `4052e5da 22aee480`; L-C7 `d960fc80 befb56fd 6b30b8e4`. Slice 2a reverts only as a run,
+  newest first: `dc90db32 f372e92e 523a6d9b c11be47c 9e3d1815` (`dc90db32` is the RULES-8 weekend fix, so
+  this also takes it out; `523a6d9b` is a test commit that pins RULES-8, slice 2a and the lock). F-L1b goes
+  only with slice 2a: `dc90db32 f372e92e 523a6d9b c11be47c 9e3d1815 da618d6a`. L-C6 `b591423a` conflicts
+  alone; `14990bf7 b591423a ca71a3e2` is clean (the first and the last cancel, so rule R stays out and only
+  the L-C6 line goes). The whole group reverts clean, newest first, 16 commits: `d960fc80 4052e5da dc90db32
+  f372e92e 523a6d9b befb56fd 14990bf7 6b30b8e4 b591423a ca71a3e2 c11be47c 22aee480 9e3d1815 da618d6a
+  88222504 929a1c94`. `manual_close_fast_lane` false removes the lane and with it every bound but the
+  carry's, which is inert without a pass; it does NOT remove the stale-request expiry of slice 2a, which runs
+  inside every pickup while `manual_close_enabled` is true. Slice 2b: built `ca71a3e2`, reverted `14990bf7`,
+  parked on the local branch `ll/p21-money-2b-parked`. **Deployment:** restart the bot after the join;
+  nothing to clear.
+
+  Files: `src/tbot/app.py`, `src/tbot/engine.py`, `src/tbot/storage/manual_close.py`,
+  `src/tbot/ops/manual_close.py`, `src/tbot/risk/cost_gate.py`, `src/tbot/risk/long_term_take_profit.py`,
+  `src/tbot/paper_trading/compute/long_term.py`. Tests:
+  `tests/test_a_restart_counted_long_term_fills_against_r16.py`,
+  `tests/test_sell_lane_bounded_write_lock.py`, `tests/test_manual_close_stale_request.py`,
+  `tests/test_an_entry_order_left_no_trace_of_the_quote_it_was_priced_from.py`,
+  `tests/test_a_manual_sell_left_no_trace_of_the_rules_verdict.py`,
+  `tests/test_the_effective_r6_line_was_not_on_the_boot_line.py`, and the changed
+  `tests/test_long_term_decision_features.py` (it pins 13 `meta["long_term"]` keys, where it pinned 9).
+  Tests named after the mistake: `test_a_restart_counted_long_term_fills_against_r16`,
+  `test_the_post_pass_resolve_held_the_next_cycle_behind_a_page_read`,
+  `test_a_request_for_a_lot_already_gone_sold_the_next_one_bought`,
+  `test_a_carried_symbol_held_again_was_resolved_and_traced`,
+  `test_a_failing_expiry_logged_a_traceback_every_poll`,
+  `test_an_unstamped_quote_was_recorded_as_zero_seconds_old`,
+  `test_the_tier_helper_agrees_with_the_band_the_application_builds`,
+  `test_a_manual_sell_left_no_trace_of_the_rules_verdict`,
+  `test_the_effective_r6_line_was_not_on_the_boot_line`.
+- **Five paper-only overrides that stood in force with no dated entry (CHART-GATE, DRIVE-TRIGGER, EXIT-FILL,
+  MACD-RSI, SENSITIVITY-1102-NEWS; gap hunt RULES-4, written 21 Nov 2026), paper account only.** The gap
+  hunt of 20 Nov found each of them live, each with a prod pin, and none with an entry in this file. This
+  entry records them as they are in `src/tbot/config.py` and in their own notes (`docs/chart-gate.md`,
+  `docs/drive-trigger.md`, `docs/exit-fill.md`, `docs/macd-rsi.md`), with the words of his that the code
+  cites, copied from the session transcript on 21 Nov 2026 (Eastern time). **It decides nothing and changes
+  nothing:** no default, pin or settings row moved. **Readings, said plainly:** each message is read as
+  the instruction for the thing the code names; he named no key. Every quotation was found in the
+  transcript, in messages he typed or sent while a turn ran. Each override is paper only and enforced by a pin
+  dictionary in `config.py`, so a prod profile, or any real-money venue's credentials, runs the old value
+  whatever a row or a line says. None of these claims an edge. Verified for this entry: the quotations (a
+  test finds each in a message of his at the time given), the paper defaults, the pins and the rollback
+  rows (a test reads them from `config.py`). Not verified: the effect of any override on a result.
+
+  **CHART-GATE (13-14 Oct 2026).** His words, 13 Oct 2026, 13:20:20 ET: "It has to look into the graphs it
+  has to look into graphs and everything before it makes trade" and "whenever you think it is going up and
+  if you think that it's going down you have to sell it". The drive had fired on one input, the move from
+  the open clearing 0.30%. With the gate on, after the move clears and before a contract is chosen, it reads
+  the five-minute chart from CLOSED bars only: the MACD(12,26,9) histogram has the move's sign and has not
+  shrunk, the last close is on the move's side of its EMA (`chart_gate_ema_period` 20 bars), and RSI(14) is
+  not exhausted (`chart_gate_rsi_ceiling` 75 going up, `chart_gate_rsi_floor` 25 going down). On paper
+  `chart_gate_enabled` is true and `chart_gate_mode` is `record`: the chart is read and the verdict is
+  recorded, and it never turns a fire into a refusal. `veto` is the 13 Oct form (a vetoed or unreadable chart
+  refuses). Paper ships `record` since 14 Oct on his words of 13 Oct, 20:20:35 ET: "If it is not able to buy,
+  then there's an issue with your thing, right?" and the measured replay in the code's note (the veto
+  proposed 36% to 51% fewer entries, refused 70% of the readable ones and passed the entries that did
+  worse): a decision, not a finding. A re-entry after a fire waits `drive_refire_min_gap_min`, or
+  `drive_refire_gap_chart_agrees_min` (10 minutes) when that is shorter, if the gate is on and has just
+  passed. On paper `drive_refire_min_gap_min` is 1.0 (DRIVE-TRIGGER below), so the wait is one minute and the
+  10-minute number does not bind; on prod it is 30 and the gate is off. `drive_refire_min_move_change` is
+  0.003 and `drive_refire_min_move_change_when_chart_agrees` 0.0015. **Paper only, and enforced:** `CHART_GATE_PINNED`
+  holds a prod profile at `chart_gate_enabled` false, `chart_gate_mode` `veto`, the gap 30, both move-change
+  numbers 0.003 and `drive_refire_directional` false. **Rollback:** the row `chart_gate_mode` `veto`, or the two
+  rows of `CHART_GATE_ROLLBACK`, `chart_gate_enabled` false and `drive_refire_directional` false, then a
+  restart; `CHART_GATE_ROLLBACK` keeps its rows through a bare `config_sync --apply`. **Not claimed:** the code says it: "**No chart indicator has been shown to have an
+  edge on this bot's trades**". The code also quotes "We can increase number of trades, right?" as his.
+  It is in the transcript, in a message he sent while a turn ran (13 Oct 2026, 13:20:37 ET): "There's no
+  fixed profit. We can increase number of trades, right? Even if we get 23 dollars profit, and if we do 10
+  profitable trades, we'll make three hundred trades, right? We had 300 dollars, right?" It is read as a
+  wish for more entries; he did not say how.
+
+  **DRIVE-TRIGGER (13 Oct 2026).** His words, 13 Oct 2026, 20:15:14 ET: "That 0.3% is too much, right? That
+  will make you a lot of money. You have to understand where will that move. Before it moves, you have to
+  buy." and "I don't want it to move after it moved." `opening_drive_move_threshold` is 0.0015 (0.15%) on
+  paper and 0.0030 on prod; `drive_refire_min_gap_min` is 1.0 on paper (the floor of its bound, never 0: a
+  zero re-opens the 15 Sep 2026 defect, one-minute cycles firing on one reading) and 30 on prod;
+  `signal_desk_refire_min_gap_min` stays 30, the desk's own gap. He also asked, on 13 Oct 2026 at 20:20:59 ET, in
+  a message sent while a turn ran: "Can you remove that 30-minute file gap?" The word "file" is read as
+  "fire" (speech to text; the code's note says the misheard word was "gap", which the transcript does not
+  show). It is read as the order to take the 30-minute re-fire gap out. What
+  the removed gap allows: a second and later lot on each new extension of a move in the same direction (0.15% when the chart
+  passes, 0.30% otherwise: `drive_refire_min_move_change`), a pyramid into strength; the other limits (R15's five position slots, R2's share, R16's daily cap) still
+  bound it. **Paper only, and enforced:** `DRIVE_PROD_FLOORS` holds a prod profile at no less than 0.003, 30
+  and 30. **Rollback:** the rows `opening_drive_move_threshold` 0.0030 and `drive_refire_min_gap_min` 30
+  (`DRIVE_TRIGGER_ROLLBACK`), then a restart. The key is old, so a settings row seeded at the old value
+  outranks the new default; the boot names it. **Not claimed:** the code says "NO EDGE IS CLAIMED"; on 13
+  Oct the first order came at 12:59 because the contract funnel found no contract, so an earlier trigger
+  moves a fire by minutes at most and may add noise entries.
+
+  **EXIT-FILL (13 Oct 2026).** His words, 13 Oct 2026, 20:15:14 ET: "didn't exit in the right time as well
+  when it go profit". The first offer of an exit the rules have already decided is placed
+  `exit_first_concession_ticks` ticks under the printed bid (3 on paper; a must-fill rung twice that; never
+  under 85% of the bid and never above it), and `exit_retry_max_in_cycle` (1 on paper) lets the engine
+  re-read the freshest printed bid and offer once more, further down, when the venue declines at the
+  deadline and the cycle has time, only after the previous order is confirmed terminal and the venue says
+  nothing rests on the contract (never two live sells on one lot). The code's evidence: the +$12 tier fired
+  twice on lot TSLA261014C00380000 on a fresh printed bid ($1.40, then $1.38); both sells were struck at the
+  bid and cancelled at the 5.5 s deadline; the lot sold at $1.12 by the clock, -$14; of 37 real-time Webull
+  exit orders 11 were cancelled unfilled, and a limit at the printed bid filled 20 of 28. **Paper only, and
+  enforced:** `EXIT_FILL_PINNED` holds a prod profile at 0 and 0. **Rollback:** both rows 0
+  (`EXIT_FILL_ROLLBACK`), then a restart. **Not claimed:** that it changes what comes back (a marketable sell
+  executes at the venue's best bid; on the paper venue 13 of 13 sells that filled under the printed bid
+  filled above their limit), and what `docs/exit-fill.md` says it does not claim.
+
+  **MACD-RSI (18 Oct 2026).** His words, 18 Oct 2026. 23:22:11 ET, a request for research: "can you do a
+  detailed research on just use macd rsi to buy a sell the options you can make money out of it" and, later
+  in the same message, "detect when flat and ignore."; 23:29:41 ET, the order to build: "dont implement
+  all just implement this macd and rsi end to end to make money"; 23:47:16 ET: "stop all tasks what you
+  are doing excep tteh macd and rsi search and running now are 6 right stop them and make the code stable
+  if it is working or not and impkmenet macd and rsi then merge to main branch make it stable". The
+  override is that the bot runs his rule as a proposer of its own: a CALL when RSI(14) is at or under
+  `macd_rsi_rsi_low` (30) and the MACD histogram is under zero and has just turned up, a PUT when RSI is at
+  or over `macd_rsi_rsi_high` (70) and the histogram is over zero and has just turned down, and a signal
+  ignored while ADX(14) is under `macd_rsi_adx_flat`; a take-profit of
+  `macd_rsi_take_profit_dollars` ($30), at most `macd_rsi_max_fires_per_day` (10) entries, expiries of at
+  least `macd_rsi_min_dte` (5) days, and an indicator exit (`macd_rsi_indicator_exit_enabled`, at
+  `macd_rsi_rsi_exit` 50). `macd_rsi_enabled` is true and `macd_rsi_mode` is `shadow`, so it places no order
+  and records graded what-ifs; only `act` sends orders (the tier switch of section 5). **Paper only, and
+  enforced:** `MACD_RSI_PINNED` holds a prod profile at `macd_rsi_enabled` false and
+  `macd_rsi_indicator_exit_enabled` false. **Rollback:** both rows false (`MACD_RSI_ROLLBACK`), then a
+  restart. **Not claimed:** the boot line says it: the repository's own study of a near rule found no edge
+  (+0.58 bp at 30 minutes, t +0.25; its exit on reversal -4.77 bp, t -1.68). The watcher that records
+  TSLA's five-minute readings is the N13 entry; the lenient shadow dials of 18 Nov are the
+  DESK-SHADOW-BAR and SHADOW-DAILY-TUNING entries. The values above are the built-in defaults. Paper runs
+  six lenient rows over them, set by hand on 18 Nov 2026 at 14:19 ET (`ACKNOWLEDGED_SHADOW_ROWS`):
+  `macd_rsi_rsi_low` 45, `macd_rsi_rsi_high` 55, `macd_rsi_adx_flat` 5, `macd_rsi_cooloff_min` 0,
+  `macd_rsi_last_signal_min` 385 and `macd_rsi_max_fires_per_day` 15.
+
+  **SENSITIVITY-1102-NEWS (2 Nov 2026).** His words, 2 Nov 2026, 10:52:28 ET: "Can you remove that news and
+  just work on just the graphs?" and "we can ignore news for now". `news_cluster_enabled` has the built-in
+  default true; the paper settings row is false (a deliberate row, one of the ten of `config.
+  ACKNOWLEDGED_SHADOW_ROWS`). With it false, `build_view` skips the news-scoring loop and takes the direction
+  from the structural reading, then from the chart alone; the blackout and the capability ceiling still
+  reach every path. **Paper only, and enforced:** `PROD_PINNED` holds a prod profile at true, the
+  pre-override behaviour, which is why this is the one pin of `PROD_PINNED` held to a true (other pin
+  dictionaries hold a true too, for their own switches). **Rollback:** the row
+  `news_cluster_enabled` true (or clear the row), then a restart. **Not claimed:** any edge. His further
+  words in the same message ("news only when we have sudden news that it will go up") are not built.
+  Files: `src/tbot/config.py`, `docs/chart-gate.md`, `docs/drive-trigger.md`, `docs/exit-fill.md`,
+  `docs/macd-rsi.md`. Tests: `tests/test_night_21_nov_claude_md_entries.py`
+  (`test_an_override_without_an_entry_was_pinned_to_other_values_than_the_entry_says`).
+
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders
   through on a budget with room for fewer.
@@ -2109,10 +2707,11 @@ request conflicts with one, say so before building.
 - **Data provenance travels with every result** and tiers are never blended.
   Modelled prices must never be quoted as recorded ones.
 - **Per-strategy parameter tuning -- propose, never apply (TRADE-LEARNING-LOOP,
-  7 Nov 2026, paper account only).** The operator's own words, across several
-  turns: "can you look for these strategies and how we can integrate learning
-  loop for this as well... everything has to be a different learning loop for
-  each and everything... it has to improve itself." What existed before this:
+  7 Nov 2026, paper account only).** The operator's own words, 7 Nov 2026,
+  14:22:34 ET: "for these strategies can you look and how we can integrate learning loop for
+  this as well. So everything has to be a different learning loop for each and everything" and
+  "It has to be improve itself, right?" (*Corrected 21 Nov 2026, RULES-6: the first version
+  reordered and cut his words inside quote marks.*) What existed before this:
   the only live automatic learning (`tbot.learning.calibration.calibrate`) is
   global -- news-source reliability, confidence-band floors, event-class
   direction -- never a strategy's own rules; confirmed by grep, zero references
@@ -2187,6 +2786,15 @@ request conflicts with one, say so before building.
   floor to propose and the
   30-trade floor to promote stand unchanged. The text above is left as the record of what was
   built on 7 Nov 2026.
+  *Amended 21 Nov 2026 (LEARN-3 and LEARN-5; the G4 and G3 entries at the end of this section).* The
+  tuner's `long_term` sample changes meaning twice. From the first tuner pass after the restart that
+  loads the 20-21 Nov build, a `long_term` graded trade is a prediction row that has a filled entry
+  order (LEARN-3: graded rows 59 to 29 and independent windows 18 to 17 on the ledger of 20 Nov;
+  `strategy_parameter_proposal_history` keeps no definition version, so the series looks continuous).
+  Every what-if row graded after that restart is graded in a new window (LEARN-5: at most 120 s before
+  its due time, never before the entry; `PredictionRow.graded_before_hold_ended` marks a row the old
+  window graded). The 20-trade floor to propose and the 30-trade floor to promote are unchanged, and
+  Apply still refuses every `long_term` proposal. The text above stays as the record of 7 Nov 2026.
 - **Shadow auto-promotion -- the ONE mechanism that may write a live settings row with no
   human approval step (SHADOW-AUTO-PROMOTE, 9 Nov 2026, paper account only).** The
   operator's own words, asked whether shadow auto-promotion (the "Approved plan" Phase 3
@@ -2277,7 +2885,7 @@ request conflicts with one, say so before building.
   already wrote; that value stands until a human changes it again, the same "the switch is
   the off switch, not a time machine" property every other override here already has.
 
-  Files: `src/tbot/learning/shadow_auto_promotion.py` (new); `src/tbot/storage/
+  Files: `src/tbot/shadow_learning/learning/shadow_auto_promotion.py` (new); `src/tbot/storage/
   config_sync.py` (`apply_tuned_row`/`AppliedRow`, new); `src/tbot/storage/schema.sql`
   (`strategy_parameter_auto_promotion`, new table); `src/tbot/config.py`
   (`shadow_auto_promotion_enabled`, `SHADOW_AUTO_PROMOTION_PINNED`,
@@ -2298,8 +2906,10 @@ request conflicts with one, say so before building.
   (plan task T5.6) are NOT built or authorised by this amendment; each needs its own dated entry
   when built.
 - **opening_drive earn-back readiness, visible but never self-applying (DRIVE-EARN-BACK,
-  11 Nov 2026), paper account only.** The operator's own words, this session: "What I did or
-  what I declared .md files for the question number one, and just make this happen" -- give
+  11 Nov 2026), paper account only.** The operator's own words, 10 Nov 2026, 09:12:24 ET: "What I did or
+  what I declared.md files for the question number one, and just make this happen"
+  (*corrected 21 Nov 2026, RULES-6: the first version gave no date and put a space before
+  ".md"; speech to text wrote "declared.md"*) -- give
   `opening_drive` (locked out of real trading since 29 Oct 2026, 32% win rate) a real path to
   earn its way back, using whatever this codebase has already declared for this shape of
   decision, never a new, one-off scheme.
@@ -2351,7 +2961,7 @@ request conflicts with one, say so before building.
   (`OPENING_DRIVE_EARN_BACK_PINNED`). The key is new, so no stale settings row seeded from an
   old default can outrank it. Rollback needs no deploy and is one row to **set**, not clear:
   `opening_drive_earn_back_override` false (it already is, by default), then a restart.
-  Files: `src/tbot/learning/drive_earn_back.py` (new), `src/tbot/config.py`
+  Files: `src/tbot/shadow_learning/learning/drive_earn_back.py` (new), `src/tbot/config.py`
   (`opening_drive_earn_back_override`, `OPENING_DRIVE_EARN_BACK_PINNED`), `src/tbot/app.py`
   (`_run_drive_earn_back_nightly`, and the one-line gate bypass in `_opening_drive_intents`),
   `src/tbot/web/api.py` (`GET /api/drive_earn_back`), `src/tbot/web/static/index.html` (the
@@ -2462,9 +3072,18 @@ request conflicts with one, say so before building.
   operator's own explicit, confirmed instruction, this session: every review should carry
   each live strategy's real recent trade history (win/loss, real P&L, real options Greeks)
   and TSLA's real day performance, not a redacted bucket. **Not a novel override** --
-  `daily_review_discussion.py` already carries an identical, dated 9 Nov 2026 override for
-  a different prompt ("stop bucketing and send the real trade P&L, the real GEX series and
-  the real decision-time readings, by name"); this entry reuses that proven pattern.
+  `daily_review_discussion.py` already carries a dated 9 Nov 2026 override for a different
+  prompt. **Corrected 21 Nov 2026 (RULES-6):** the words this entry first put in quote marks
+  there ("stop bucketing and send the real trade P&L, the real GEX series and the real
+  decision-time readings, by name") are that file's own paraphrase. No message of his holds
+  them. The words of his that bear on it are, on 9 Nov 2026: 16:54:53 ET, "you can send all the
+  last 30 days records and say that something like this, right? All the data, whatever it has";
+  17:43:23 ET, "you can send all the rows and columns" and "And you can also give the market
+  data, right?"; 17:47:55 ET, "we have to provide it with maximum data, useful data as
+  possible. I mean, we have to send Tesla how Tesla performed today, and all the gex value, how
+  it changed, and something like minute-to-minute data". That they override section 3's
+  "Redact before sending" is a reading of them, not a sentence of his. This entry reuses that
+  pattern.
 
   **What changed.** `param_council.build_prompt` gained three new optional parameters,
   each pre-formatted text the CALLER builds (never a database object `param_council.py`
@@ -3039,6 +3658,317 @@ request conflicts with one, say so before building.
   `tests/test_eod_review_cannot_reach_the_live_desk.py`, `tests/test_eod_review_script.py`, and
   `tests/test_evening_18_nov_claude_md_entries.py` (this entry's wording).
 
+  *Amended 21 Nov 2026 (RULES-7, G3 REVIEW; the end-of-day review entry below).* Two statements of this
+  entry no longer hold. (1) "its deny list names every prod-pinned and prod-ceiling key (a test fails if
+  the two lists meet)": `deny_list()` unioned only `PROD_PINNED` and `PROD_CEILINGS`, so 25 keys of the
+  other pin and floor dictionaries were not in it. It now names every key a prod profile pins, floors or
+  caps, except two, in the dictionaries it finds in `tbot.config` by name: every module-level dictionary whose name
+  ends in `_PINNED`, plus `PROD_CEILINGS`, `PROD_FLOORS` and `DRIVE_PROD_FLOORS`. A new `*_PINNED`
+  dictionary is found without an edit; a pin dictionary with another name is not found (the code and its
+  test share the naming rule, so neither can see it). Two keys that a prod profile pins or floors stay on
+  the shadow allow-list and are NOT on the deny list, each named with its reason in
+  `eod_review.PINNED_KEYS_THE_REVIEW_MAY_TUNE`: `opening_drive_move_threshold` (a prod
+  floor; `enforce_profile` re-clamps a prod profile) and `macd_rsi_enabled` (the way to switch a failed
+  shadow strategy off, which is also the value `MACD_RSI_PINNED` forces on prod). A test fails if the
+  allow-list and a pin ever meet anywhere else. The old sentence contradicted itself for
+  `macd_rsi_enabled`, because this entry's own list of allowed keys holds each `<strategy>_enabled` row.
+  (2) "on branch `ll/i18`, not bot-loaded": the review is in `base_tsla`
+  (`src/tbot/research/eod_review.py`, `scripts/eod_review.py`). It is a script the bot does not load. The
+  text above stays as the record of 18 Nov. Pin: `tests/test_eod_review_deny_list.py`.
+
+- **End-of-day review: lots against windows, why a recorder wrote nothing, a what-if grading window, and the
+  rest of the 20 Nov rule review (G3 REVIEW, 20-21 Nov 2026), records and reports only.** The review
+  (`scripts/eod_review.py`, `src/tbot/research/eod_review.py`) writes one report file and sets nothing.
+  Its inputs changed in three places the bot loads: the what-if grader, the refusal clip and the paper
+  block of `/api/all_trades`.
+
+  **The operator's words (Eastern time, copied from the session transcript on 21 Nov 2026).**
+  20 Nov 2026, 14:25:45 ET: "and all the gaps ou found in last 3 days add all and check later if any
+  fixed". 21:10:40 ET: "just do it, dont have to wait do reaseach and find all gaps". 22:06:19 ET:
+  "start implementation". 23:56:30 ET: "complete evetything dont ask for muy permission once agents are
+  free continue with remianing work". **Readings, said plainly.** (1) The first two messages are read
+  as the order to find every gap and add it to the plan. The gap hunt of that evening
+  (`docs/research/gap-hunt-2026-11-20/`) found the rows below, and he named none of them. (2) "start
+  implementation" is read as the go for the phase B rows of `docs/PLAN-2026-11-20-EVENING-BUILD.md`
+  only: the rows that need no word of his. The bot's reply of 22:07:49 ET said so. (3) His 23:56:30 ET
+  words are read as: go on with the rest of phase B and the second wave without asking; a change of a
+  paper setting still needs his word, one setting at a time (the bot's reply of 23:56:50 ET said so).
+  No gate was skipped: tests first, an adversarial review, a fix round, an independent verifier, then
+  the join.
+  His request that these rows answer is of 20 Nov 2026, 13:43:45 ET: "1. i want you to look at all the
+  stratgies how it perfirmed yuesterday and make necessary enhancements to the rules 2. next you have
+  to storage in the repo on what all gaps you found for that day and why did you take that rule what
+  happends. it need to happen daily". The gaps of the 20 Nov rule review are the rows RD20-1 to RD20-5.
+
+  **What changes.** (1) RD20-1: `trades_view._paper_block` and the review count a paper lot as
+  independent only when its hold window does not overlap the previous kept lot's (`independent_windows`,
+  which wraps `independent_rows`). `lots`, `lots_wins`, `lots_losses` and `lots_net` (every lot, the
+  money) are served and printed beside `independent_n` and the rest, which now count windows; the floor
+  word, `win_rate` and `verdict` are judged on the windows. On 20 Nov: 8 lots, 5 windows; lots +$768.94,
+  windows +$559.33. The page label of G1 (the dashboard entry in section 7) reads the new keys; this
+  change was joined with it, because without the label the page would print the windows' net as "net".
+  (2) S-C2: the drive's what-if recorder keeps a fire, row and reason funnel (`ConfidenceRefusalStats`) and
+  writes one INFO line per cycle with a fire and no row; the review prints "cycles with a fire and no row"
+  from the ledger and the reasons from the log (`scripts/eod_review.py --log`, default
+  `logs/tbot.err.log`). Hunk H4 of `app.py` calls the funnel. (3) S-C3: `REFUSAL_DETAIL_CHARS` is 1,000
+  (`src/tbot/storage/shadow.py`; the review's `CLIP_LIMIT` reads it, and hunk H5 of `app.py` reads it
+  too). A note of exactly 400 or 1,000 characters is read "unknown, text clipped". The refusal's natural
+  key holds `as_of`, so a longer cut cannot duplicate a row. (4) The review also lists: the Postgres
+  mirror's failure windows read from the log (RD20-5); `unavailable` and `partial` post-mortems with their
+  stored reason (RD20-2); a per-lot excursion table (bids against the stop line and the target; bids after
+  an operator Sell labelled hindsight, RD20-3); long_term entry orders, fills and cancels by quote-age
+  bucket and band (RD20-4, the reader of G2's writer: absent keys read "unknown"); the drive's what-if rows
+  by size of move and side (S-C4); entry and exit spread at the fill (GA-C17); and the break-even win rate
+  and the operator-Sell net, the day against every other day (GA-C22). Every modelled net says "before
+  fees"; every paper net says "after fees" (GA-D22). The desk sentence says the shadow bar is a setting
+  that records what-if rows (S-C10). After the close the MACD/RSI reading says "after the close (16:00
+  ET): no bar is read until the next session's 09:35 ET window" (UI-N10). (5) **LEARN-5, a break in the
+  what-if series.** `resolve_due` grades a what-if only on a snapshot at most `EXIT_EARLY_GRACE_S`
+  (120 s, never before the entry: `min(120 s, the hold)`) before its due time, or up to
+  `DEFAULT_EXIT_TOLERANCE_S` (900 s) after it, nearest first. An early-only book defers, then scores
+  UNKNOWN once the book has passed the window (`LATE_BOOK_GRACE_S`, 4 h). A "1-hour hold" had been graded on
+  a snapshot up to 15 minutes early (row 1595, +110%). **A break:** every row graded after the restart
+  that loads this build uses the new window; rows graded before keep their old grade. Tier promotion
+  (`_graded_rows`: eligibility and the demotion verdict), the parameter tuner's measured targets, the
+  earn-back snapshot, the council inputs (`param_council_inputs`, `daily_review_inputs`,
+  `jev_trade_inputs`), `/api/shadow` and `/api/all_trades` pool both. A row the old window graded that the
+  new one would grade differently has `exit_at` earlier than `resolve_after` by more than 120 s, and
+  `PredictionRow.graded_before_hold_ended` says so; no reader filters on it yet. On the ledger of 21 Nov:
+  78 of 1,845 `shadow_prediction` rows and 105 of 1,610 `long_term_prediction` rows; of the 183, the new
+  window would regrade 118 to a later snapshot (7 outcomes flip) and score 65 UNKNOWN (the reviewer's
+  simulation on the real book). **Treat the restart that loads this build as a break** in any later reader
+  that pools what-if outcomes. `strategy_parameter_version` was not bumped: a bump would erase the window's
+  rows. (6) RULES-7: the review's deny list now names every key a prod profile pins, floors or caps, except
+  two that stay on the shadow allow-list (the amendment to SHADOW-DAILY-TUNING above says which and why).
+
+  **Not claimed.** That any of it is an edge or changes a decision. The what-if gradient, the break-even
+  and the operator-Sell net are evidence for a record, never a tuning sample (five buckets are a forking
+  path; one regime; under 30 independent windows everything is insufficient). The "windows" rule keeps the
+  lot that ENDS first; a different sweep could keep another lot. The quote-age columns exist only from the
+  build that writes them; older orders read "unknown". That LEARN-5 cannot reach a setting on later
+  nights: on the first nights it cannot (the live ledger held 0 `proposed` rows, 0 candidates and 0
+  auto-promotions), but the tuner's measured targets read winning independent rows, so the value a proposal
+  carries can differ from what the old window would have given. Survivors of the verifier's mutation run
+  (test gaps, none changes a decision): the S-C4 side split (calls against puts) is not pinned; three of
+  the four `note_confidence_no_row` calls of H4 are not pinned through the application; an `expired`
+  entry order is not pinned as a cancel; the +900 s edge of the LEARN-5 window is pinned only coarsely (it
+  is the old tolerance); the `.rstrip(")")` of the mirror cause is cosmetic. A money-path observation that
+  is NOT changed here (G2's file): `long_term_exits.decide` compares `(bid - entry) / entry >=
+  take_profit_fraction` in floating point, so a fresh bid exactly at +15% can miss the target (entry 8.00,
+  bid 9.20 gives 0.1499999999999999); the bot then sells on the next tick up. It is carried to the next
+  money build (the branch `ll/p21-w2-money` fixes it and is not in this join: edit this sentence the day it
+  joins).
+
+  **Not locked to paper in code, said plainly.** `EXIT_EARLY_GRACE_S`, `REFUSAL_DETAIL_CHARS` and the
+  review's constants are module-level: no settings row, no `TBOT_*` variable, no prod pin. The review is a
+  script that writes one report file; the funnel and its log line place no order and read no setting.
+
+  **Rollback.** No settings row. LEARN-5: set `EXIT_EARLY_GRACE_S` (defined once in
+  `src/tbot/storage/shadow.py`; `tbot.learning.shadow` re-exports it) to 900, which restores the old window
+  (a hold under 900 s is then still clamped at the entry: `06cebd9a` reverts clean on its own), then
+  restart. S-C3: set `REFUSAL_DETAIL_CHARS` back to 400; `app.py` reads it through hunk H5, so it follows.
+  **The rest does not revert one commit at a time.** The group's commits edit the same files in sequence
+  (`eod_review.py`, `learning/shadow.py` and their tests): tried on the join head, 18 of the 20 commits this
+  entry first named conflict alone, `5e08e820` (RD20-1) and `6ef853f5` included; only `9342086e` (UI-N10),
+  `06cebd9a` and the hunks commit `a7700b58` are clean alone. Revert newest first and stop at the item you
+  want out: `166e49a2 a7700b58 7c36e346 0e7b8f9d b8e29041 011d1e17 06cebd9a 1138b4d4 0c45406f 77dc1a10
+  579393d9 71ab03d8 e24f9be8 6ef853f5 fddcee04 0b746ad0 d77765cf 857f61c8 eef2fe8f a2f3646e 292d433e
+  9a608a41 995602e5 8b2c7f0a 5e08e820 ee00d574 e82547e3 9342086e ae096171 2abaeef7`. The whole run is clean
+  on the join head. Where the items sit in it: `a7700b58` is H4 and H5 and goes with the group, and `166e49a2`
+  (the integrator's allowance below) goes with RD20-3 or any longer run; `7c36e346` V10, `0e7b8f9d` V5,
+  `b8e29041` V4, `011d1e17` V9, `06cebd9a` V7, `1138b4d4` V6, `0c45406f` V3 and `77dc1a10` V1 are the review
+  fixes; `579393d9`, `71ab03d8`, `e24f9be8` are housekeeping; `6ef853f5` is the real-data fix of three items;
+  then `fddcee04` LEARN-5, `0b746ad0` GA-C22, `d77765cf` GA-C17, `857f61c8` S-C4, `eef2fe8f` RD20-4,
+  `a2f3646e` RD20-3, `292d433e` RD20-2, `9a608a41` RD20-5, `995602e5` and `8b2c7f0a` S-C2, `5e08e820`
+  RD20-1, `ee00d574` S-C3, `e82547e3` GA-D22, `9342086e` UI-N10, `ae096171` S-C10, `2abaeef7` RULES-7. To
+  take RD20-1 out, revert the run down to and including `5e08e820` (the page then counts lots as independent
+  again; G1's label falls back to the old line when `lots` is absent). `6ef853f5` is not reverted "first": it
+  conflicts alone. **Deployment:** restart the bot after the join and after H4 and H5. The independent
+  verifier's verdict (21 Nov) was VERIFIED WITH NOTES: with H4, H5, their test patch and the fixture patch
+  applied the guards are green and the dead-symbol list is clean.
+
+  **The allowance of `166e49a2`, and the full suite.** `tests/test_nothing_reads_the_position_price_snapshot.py`
+  says no SQL SELECT reads `position_price_snapshot` outside its own module, and RD20-3's excursion table
+  (`src/tbot/research/eod_review.py`) reads it. The integrator's `166e49a2` allows ONE offline research
+  reader, named, and pins it to its isolation guard: `test_every_allowed_research_reader_is_cut_off_from_the_desk`
+  fails if that guard weakens, and a SELECT anywhere else still fails. The review never feeds a decision (its
+  guard proves that no live order module imports it and that it imports no order submit or settings write).
+  The full suite on the join head found it: 20,496 passed and 2 failed, the guard
+  `test_no_sql_select_against_the_table_exists_outside_its_own_module` (fixed by `166e49a2`) and
+  `test_the_default_breaker_clock_counts_the_time_the_machine_slept` (environmental: the host's clock offset
+  after the reboot; it fails at the base too, see the money entry).
+
+  Files: `src/tbot/research/eod_review.py`, `scripts/eod_review.py`, `src/tbot/web/trades_view.py`,
+  `src/tbot/learning/shadow.py`, `src/tbot/storage/shadow.py`,
+  `src/tbot/shadow_learning/compute/macd_rsi.py`, `src/tbot/app.py` (H4, H5). Tests:
+  `tests/test_eod_review_deny_list.py`, `tests/test_paper_lots_independent_windows.py`,
+  `tests/test_what_if_recorder_funnel.py`, `tests/test_eod_review_what_if_silence.py`,
+  `tests/test_what_if_funnel_app_wiring.py`, `tests/test_eod_review_stage_note_clip.py`,
+  `tests/test_eod_review_mirror_windows.py`, `tests/test_eod_review_postmortem_gaps.py`,
+  `tests/test_eod_review_excursions.py`, `tests/test_eod_review_cancels_by_quote_age.py`,
+  `tests/test_eod_review_what_if_gradient.py`, `tests/test_shadow_grading_exit_side.py`,
+  `tests/test_eod_review_fill_spreads.py`, `tests/test_eod_review_break_even.py`,
+  `tests/test_eod_review_before_fees.py`, `tests/test_eod_review_desk_sentence.py`,
+  `tests/test_macd_rsi_rule.py`. Tests named after the mistake:
+  `test_the_deny_list_missed_a_pinned_key`, `test_overlapping_paper_lots_were_called_independent`,
+  `test_a_what_if_recorder_wrote_nothing_and_said_nothing`,
+  `test_a_stage_note_was_cut_at_400_characters`,
+  `test_a_five_hour_mirror_outage_left_no_line_in_the_daily_record`,
+  `test_a_lot_with_a_stale_entry_quote_vanished_from_the_cost_breakdown`,
+  `test_a_near_stop_left_no_trace_in_the_daily_record`,
+  `test_the_review_could_not_read_cancels_by_quote_age`,
+  `test_the_review_hid_the_what_if_gradient_by_move_and_side`,
+  `test_a_what_if_was_graded_on_an_exit_before_its_hold_ended`,
+  `test_an_early_snapshot_nearer_than_a_late_one_won`,
+  `test_a_row_graded_by_the_old_window_was_not_marked`,
+  `test_the_review_did_not_report_exit_against_entry_spread`,
+  `test_the_review_had_no_break_even_or_manual_sale_net`,
+  `test_a_what_if_net_was_shown_without_saying_before_fees`,
+  `test_the_review_said_a_shadow_bar_needed_code`,
+  `test_the_reading_said_before_the_window_after_the_close`.
+
+- **Learner fixes of the 20 Nov 2026 gap hunt (G4 LEARN, built the night of 20-21 Nov), record only except where stated;
+  not locked to paper in code.**
+
+  **The operator's words (Eastern time, copied from the session transcript on 21 Nov 2026).**
+  20 Nov 2026, 14:25:45 ET: "and all the gaps ou found in last 3 days add all and check later if any
+  fixed". 21:10:40 ET: "just do it, dont have to wait do reaseach and find all gaps". 22:06:19 ET:
+  "start implementation". 23:56:30 ET: "complete evetything dont ask for muy permission once agents are
+  free continue with remianing work". **Readings, said plainly.** (1) The first two messages are read
+  as the order to find every gap and add it to the plan. The gap hunt of that evening
+  (`docs/research/gap-hunt-2026-11-20/`) found the rows below, and he named none of them. (2) "start
+  implementation" is read as the go for the phase B rows of `docs/PLAN-2026-11-20-EVENING-BUILD.md`
+  only: the rows that need no word of his. The bot's reply of 22:07:49 ET said so. (3) His 23:56:30 ET
+  words are read as: go on with the rest of phase B and the second wave without asking; a change of a
+  paper setting still needs his word, one setting at a time (the bot's reply of 23:56:50 ET said so).
+  No gate was skipped: tests first, an adversarial review, a fix round, an independent verifier, then
+  the join.
+  Each item below is a phase B row of the gap hunt, and his words name none.
+
+  **What changes.** (1) LEARN-9: `compute_eligibility` counts its trading days from the Eastern date of the
+  window start. It used the UTC date, a day late from 19:00 EST (20:00 EDT). It changes
+  `EligibilitySnapshot.trading_days` for a window that starts at that hour or later; a pure read, no
+  stored series. (2) LEARN-3: a `long_term` prediction row is a graded trade only if a filled entry order
+  exists for it (the same contract at the same instant, within 2 s; `fill` joined to `order_events`;
+  `_split_by_filled_entry`). Of 60 risk-allowed rows on 20 Nov, 29 had a filled order, 29 a cancelled one
+  and 2 none; the cancelled ones graded WIN 79% against 55%, because the what-if row assumes the fill at a
+  limit the price had run away from. `EligibilitySnapshot.unfilled_what_if` says how many rows were left
+  out and `trade_definition` which definition a count was made under. The other three strategies place no
+  order from a shadow row and are unchanged. **A break, and not a visible one:** from the first tuner pass
+  after the restart that loads this build (Mon 23 Nov, 16:00 ET, if the restart is before it) a
+  `long_term` graded trade means an entry order that filled. On the live ledger of 20 Nov the tuner's own
+  computation goes, old to new: graded rows 59 to 29, independent windows 18 to 17, wins of those windows 8
+  of 18 to 9 of 17 (`compute_eligibility`: win rate 67.8% to 55.2%), with 31 resolved rows left out. The
+  proposal history will read 18 and then 17, and `strategy_parameter_proposal_history` keeps no definition
+  version, so the series looks continuous. The tuner is 3 windows from its floor of 20 (it was 2); the
+  floor is unchanged and Apply stays refused. A period in which `long_term_mode` is not `act` has no
+  evidence now (those rows have no order, and the row has no tier column). (3) LEARN-1: each
+  `path_performance` row says `lessons`, `impaired` (dropped as degraded) and `impaired_net`. (4) LEARN-4:
+  each row also says `manual` (graded lots a manual Sell closed), `manual_net` and `exit_unknown`, from the
+  exit order's own `meta.reason` in the ledger. Both are record only: `n`, `wins`, `lots`, the verdict and
+  every lesson learned from are unchanged. (5) RULES-3: the frozen configuration of the nightly loop
+  carries the two changes `app.build` makes after the overlay (the staleness clamp to 300 s, design D3, and
+  `exit_arms_enabled` derived from `exit_arms_shadow_enabled`), and the replay applies them to a rule
+  frozen before this (the 8 registered rules carry 1,200). No loop report existed yet. (6) DATA-1:
+  `ReviewInputsDoor.price_action`, `gex_series` and `chain_health` read the Eastern regular session, not
+  the UTC date of `snapshot_ts` (a day's open, high, low, close and GEX came from the 07:30 pre-open book
+  and the after-close partial books: 18 Nov +0.12% against -0.96% in session; 19 Nov closing GEX -54.7M
+  against +123.1M). The council runs once a trading day on the first pass after midnight Eastern and read
+  "today", which has no row yet, so its market line was already empty before this change. It now gets the
+  last COMPLETED regular session from the exchange calendar (`last_completed_session_day`), and the line
+  names that session. (7) LEARN-7: a daily-discussion reply with nothing to read (`{}`,
+  `{"": {"": ""}}`, `{"macd_rsi": ""}`, `{"macd_rsi": null}`, a bare `N/A` or `null`: a JSON reply is read
+  by its values, not its keys) is no answer: not counted, not fed forward, not part of the stability test.
+  (8) GA-D17: a funnel panel that answered "unclear" to everything is `INSUFFICIENT_PANEL`, not
+  `NOT_TOO_STRICT`; `NOT_TOO_STRICT` needs two answers that decided. (9) S-C11: ten settings rows that
+  differ from the default on purpose (`config.ACKNOWLEDGED_SHADOW_ROWS`, each at its value) are said as
+  deliberate at INFO, once per boot, each with its own dated reason, and kept by a bare `--apply`, instead
+  of a stale-row WARNING every cycle (the gap register's figure, GA-B2: 11 settings warnings repeating 305
+  times a day each, 53% of the WARNING lines; not re-measured here; `config_sync.apply_overlay` and
+  `describe`). A row at another value, or a dial of `macd_rsi` or
+  `signal_desk` whose strategy is set to `act`, is warned about as before, and one INFO line per boot names
+  an entry that no longer matches. The once-per-boot memory (`config_sync._NAMED_ONCE`) also quiets the
+  other INFO rows (documented rollbacks, auto-promoted rows) after their first line. The acknowledgement
+  is profile-blind, like every other kept row: on a prod profile the ten are said deliberate and kept,
+  and `news_cluster_enabled` is still forced True by `PROD_PINNED`. (10) PAPER-6 and GA-C4: text only, in
+  `config.py`: a `long_term_capital_dollars` of 0 is no envelope in R21, of the four rollback rows only
+  `long_term_enabled` false is an off switch (`long_term_mode` not `act` also stops new entries), and the
+  daily-cap default is 10.
+
+  **Not claimed.** That any learner is better for it: these make records say what they hold. That the
+  tuner's `long_term` proposals mean more: 17 independent windows are still below its floor of 20, and
+  Apply stays refused. That the match of a row to its order is exact: it is the same contract at the same
+  instant (within 2 s), measured on one day's ledger (29 of 29 filled orders at 0.0 s); a fill discovered
+  at the venue with no `meta.strategy` tag counts as no entry, and no test drives the engine and the
+  recorder to prove that the two clocks agree (a change to either turns every row into "unfilled": the
+  learner reads zero trades, the safe direction, and only `unfilled_what_if` shows it). That `manual` is a
+  count of every manual lot: it is a lower bound while `exit_unknown` is above zero and for a decision that
+  several lots closed. That `lessons - impaired` is the number of lessons used: it is `lots`. That a reply
+  with no letter or digit, or only empty values, is the only kind of empty reply a model can send (a reply
+  whose only content is a number or a boolean still counts, by design). That the ten acknowledged rows are
+  right: they are the operator's own settings, acknowledged at their value, not endorsed. That
+  `llm/param_council_inputs.py` agrees: it still counts every resolved risk-allowed `long_term` row in
+  `trading_days_spanned`, so a day with only unfilled rows would count as a day of evidence (display
+  only). That the research replays (`ReplayConfig.from_live_config`) run R9 at 300 s: they still run it at
+  1,200 s. The 12 inert SPY and QQQ dials were not removed (the N13 entry: they stay; the live settings
+  cache holds all 12 rows at 0.0, to be cleared by name in the change that deletes them). The tuner's
+  reason text does not yet say how many what-if rows had no filled entry (the file is not G4's).
+
+  **Not locked to paper in code, said plainly.** None of these has a setting or a pin of its own. They read
+  and record; no order, exit, risk rule, Sell or paper setting is touched, and no default or pin was
+  changed (the verifier compared `DEFAULTS`, `BOUNDS` and every pin dictionary of the base and this build:
+  0 differences).
+
+  **Rollback.** No settings row and no switch; `git revert --no-commit`. The items are not independent
+  (each sequence below was applied to a clean copy of the join head, and the entry test does it again).
+  Alone and clean: RULES-3 `9532b3ca`; GA-D17 `994823c5`; the wording commit `02036c7f`. Items of several
+  commits revert newest first: LEARN-7 `ae088d85 347771b2`; LEARN-3 `0a1e6cf1 b2973bb1 982d21fd b3090634
+  191b91db`; S-C11 `4e48307a cb803e8e f64b7062 dcf3e26b`. The wording commit `02036c7f` also edits LEARN-9,
+  PAPER-6, LEARN-1, LEARN-4 and DATA-1, so it goes FIRST for any of them: LEARN-9 `02036c7f 23ba1311`;
+  PAPER-6 `02036c7f f1258204`; LEARN-4 `02036c7f e8635244`; LEARN-1 `02036c7f e8635244 8d8ea6a8` (LEARN-4
+  sits on LEARN-1); DATA-1 `02036c7f 722af3f0 79a12a87`. All 20 commits revert clean newest first:
+  `0a1e6cf1 ae088d85 02036c7f 4e48307a cb803e8e b2973bb1 722af3f0 982d21fd f64b7062 b3090634 e8635244
+  994823c5 dcf3e26b 79a12a87 8d8ea6a8 191b91db 9532b3ca f1258204 347771b2 23ba1311`. LEARN-3 alone is also
+  one function (`_split_by_filled_entry` returning `(rows, [])`); S-C11 alone is also deleting
+  `ACKNOWLEDGED_SHADOW_ROWS` entries. **Deployment:** the
+  sidecar is a separate process and must be restarted for LEARN-7, DATA-1 and GA-D17 (`src/tbot/llm/`;
+  it adds two imports, `tbot.compute.timeto` and `tbot.market_calendar`, both on the allowed list of the
+  model-boundary test); the bot, for LEARN-9, LEARN-3, LEARN-1, LEARN-4, PAPER-6 and S-C11; the nightly
+  loop applies RULES-3 from its first run. Nothing to clear. The independent verifier's verdict (21 Nov)
+  was VERIFIED WITH NOTES: 49 reinstated defects (50 runs with the control), 42 caught, 7 survive. Six are
+  gaps in what a test pins (the two LEARN-4 wires in `recalibrate` and `restate_path_performance`, the word
+  `unknown` kept in `exit_reasons`, the `write_lock` around the order read, the inclusive close of the DATA-1
+  window, and the value key of the once-per-boot memory) and one is an equivalent mutant (today taken as the
+  UTC date in `last_completed_session_day`).
+
+  Files: `src/tbot/learning/tier_promotion.py`, `src/tbot/learning/calibration.py`,
+  `src/tbot/learning/loop.py`, `src/tbot/shadow_learning/rules/frozen.py`,
+  `src/tbot/shadow_learning/rules/research/replay.py`, `src/tbot/llm/daily_review_discussion.py`,
+  `src/tbot/llm/daily_review_inputs.py`, `src/tbot/llm/daily_review.py`, `src/tbot/llm/shadow.py`,
+  `src/tbot/config.py`, `src/tbot/storage/config_sync.py`. Tests:
+  `tests/test_tier_promotion.py`, `tests/test_a_cancelled_entry_was_graded_as_a_trade.py`,
+  `tests/test_the_learner_dropped_impaired_lessons_without_saying_so.py`,
+  `tests/test_a_manual_sell_was_pooled_with_the_strategys_own_exit.py`,
+  `tests/test_the_loop_replayed_r9_at_1200_seconds.py`,
+  `tests/test_the_day_summary_read_the_premarket_book.py`,
+  `tests/test_a_contentless_reply_counted_as_an_answer.py`,
+  `tests/test_an_all_unclear_funnel_panel_read_as_not_too_strict.py`,
+  `tests/test_ten_shadow_rows_were_named_every_boot.py`,
+  `tests/test_the_ten_info_lines_said_a_false_sentence.py`,
+  `tests/test_the_long_term_rollback_text_named_the_capital_row_as_a_stop.py`,
+  `tests/test_the_council_had_no_market_line_before_the_open.py`,
+  `tests/test_the_long_term_series_break_was_written_nowhere_in_code.py`. Tests named after the mistake:
+  `test_a_bump_after_19_et_started_the_clock_a_day_late`, `test_a_cancelled_entry_was_graded_as_a_trade`,
+  `test_the_learner_dropped_impaired_lessons_without_saying_so`,
+  `test_a_manual_sell_was_pooled_with_the_strategys_own_exit`,
+  `test_the_loop_replayed_r9_at_1200_seconds_for_a_new_freeze`, `test_the_day_summary_read_the_premarket_book`,
+  `test_a_contentless_reply_counted_as_an_answer`,
+  `test_an_all_unclear_funnel_panel_read_as_not_too_strict`, `test_ten_shadow_rows_were_named_every_boot`,
+  `test_the_long_term_rollback_text_named_the_capital_row_as_a_stop`,
+  `test_the_council_had_no_market_line_before_the_open`,
+  `test_the_long_term_series_break_was_written_nowhere_in_code`,
+  `test_the_ten_info_lines_said_a_false_sentence`.
+
 ## 6. Failure and resilience
 
 - **No single point of failure.** Every component has a defined degraded mode.
@@ -3055,6 +3985,89 @@ request conflicts with one, say so before building.
 - **Every network call has a timeout and a per-host breaker.** One slow host
   cannot consume the cycle budget.
 - **A cycle never raises.** A failing stage is recorded and the loop continues.
+
+- **Postgres mirror: a dead link drops the connection; a server that answered does not (OPS-1 = RULES-9,
+  20-21 Nov 2026).** Secondary copy only (section 6: local disk is primary). Group G5 DATA.
+
+  **The operator's words (Eastern time, copied from the session transcript on 21 Nov 2026).**
+  20 Nov 2026, 14:25:45 ET: "and all the gaps ou found in last 3 days add all and check later if any
+  fixed". 21:10:40 ET: "just do it, dont have to wait do reaseach and find all gaps". 22:06:19 ET:
+  "start implementation". 23:56:30 ET: "complete evetything dont ask for muy permission once agents are
+  free continue with remianing work". **Readings, said plainly.** (1) The first two messages are read
+  as the order to find every gap and add it to the plan. The gap hunt of that evening
+  (`docs/research/gap-hunt-2026-11-20/`) found the rows below, and he named none of them. (2) "start
+  implementation" is read as the go for the phase B rows of `docs/PLAN-2026-11-20-EVENING-BUILD.md`
+  only: the rows that need no word of his. The bot's reply of 22:07:49 ET said so. (3) His 23:56:30 ET
+  words are read as: go on with the rest of phase B and the second wave without asking; a change of a
+  paper setting still needs his word, one setting at a time (the bot's reply of 23:56:50 ET said so).
+  No gate was skipped: tests first, an adversarial review, a fix round, an independent verifier, then
+  the join.
+
+  **What was wrong.** On 20 Nov the mirror copied nothing from 17:05 until the 21:33 restart while
+  `/api/resilience` said `connected: true` (the last copy was at 17:05:38 ET, the first failure at
+  17:12:51, `mirror stopped on option_contract ... Can't assign requested address`). The same
+  signature is in the log of 29 Oct, 2 Nov, 17 Nov and 18 Nov, each ending at the 06:00 restart. The
+  trigger was probably the host's network; the log cannot prove it. The defect is that the code never
+  dropped the connection: psycopg leaves `.closed` False for several ways a socket dies, and four
+  paths (`_send`, `_apply_schema`, `_mirror_local`, `_drain`) asked only that.
+
+  **What changes (`src/tbot/storage/postgres.py`).** `_execute` wraps every mirror statement. It
+  drops the connection when the statement shows a dead link: `OSError` or `EOFError` (a cut socket, a
+  timeout); an error from the client with no SQLSTATE (psycopg's `OperationalError` or
+  `InterfaceError`, "another command is already in progress", "Can't assign requested address"); an
+  error with a connection-class SQLSTATE (`_LINK_SQLSTATES`: 08, 57P01 to 57P03, XX); or a FATAL or
+  PANIC severity. A server that ANSWERED (a cancelled statement, disk full, a deadlock, a row too big,
+  a refused value) is a live link and does not drop it: the per-row fallback and the queue still step
+  over what the server refuses. A drop stops the batch and the schema script and holds the next dial
+  off `retry_base_s` (60 s): one WARNING per drop, and at most one drop a minute, not one per episode.
+  `status()` adds `last_write_age_s`, `last_statement_ok`, `behind_unkeyed` and `behind_unkeyed_rows`.
+  `behind_rows` now counts only rows that can be copied: a table with no unique index (`gex_levels`:
+  15,076 rows that are never copied, RULES-10) leaves it and is named in `behind_unkeyed`; a table
+  MISSING in Postgres stays in it (the first build had hidden it: review finding D4). `behind` still
+  lists every table. `connected` means a connection is held that no statement has found dead;
+  `last_statement_ok` (None, true or false) says whether a statement has run on it. No new network
+  call; what is mirrored is unchanged. One pinned test changed on purpose,
+  `test_a_table_the_mirror_cannot_key_was_reported_as_zero_rows_behind`: it asserted that unkeyed rows
+  were summed into `behind_rows`; it now asserts they are named and counted apart (the defect of audit
+  93, an unkeyed table reading as caught up, is still guarded).
+
+  **The page.** G1's mirror cell reads these keys (the dashboard entry in section 7): it draws
+  `behind_rows` as the keyed lag when `behind_unkeyed_rows` is served, names the unkeyed tables, says
+  STALLED, and draws `last_write_age_s`. The "Postgres storage" row of the features table
+  (`src/tbot/web/api.py`) prints `behind_rows` only: hunk D5 of G5's hand-off adds the unkeyed rows to
+  it, and at the writing of this entry it is not applied.
+
+  **Not claimed.** That the mirror then never stalls: a dead network still stalls it, and the page now
+  says so. That `connected` is evidence that a statement worked: a fresh dial reads connected before its
+  first statement, so read `last_statement_ok`. That `last_write_age_s` is the age of any row reaching
+  Postgres: it is the age of the last ledger-tail copy, `drain` and `write` do not advance it, and it is
+  None after each restart until the first copy. That `gex_levels` is mirrored: its unique index changes
+  the shared Postgres and needs the operator (plan row NB). That a statement the settings table makes
+  on the mirror's connection outside `_execute` (`config_table._from_postgres`, `purge_excluded`,
+  `config_sync.clear_rows`) drops a dead link by itself: the next mirror statement does. **The FATAL
+  rule has no bound of its own.** It rests on the hold-off: the verifier's run of 30 cycles dialled 5
+  times with the hold-off and 31 times without it. A later edit that removes the hold-off brings the
+  loop back; `test_a_dropped_mirror_connection_was_redialled_every_cycle` guards it.
+
+  **Not locked to paper in code, said plainly.** The mirror has no profile logic and no switch; it runs
+  as written on every profile. It places no order and reads no setting.
+
+  **Rollback.** No settings row. Revert, newest first: `bebc357b 47831d7f b4562e30 9393cd5f b9d3dd6e
+  ed98e5e5` (the verifier tried it in a scratch clone: clean, and `postgres.py` equals the base; `b9d3dd6e`
+  alone conflicts). **Deployment:** restart the bot; nothing to clear. The verdict of the independent
+  verifier (21 Nov, 00:21 ET) was VERIFIED WITH NOTES.
+
+  Files: `src/tbot/storage/postgres.py`. Tests: `tests/test_a_poisoned_mirror_connection_was_reported_connected.py`,
+  `tests/test_a_server_answer_was_taken_for_a_dead_link.py`,
+  `tests/test_a_dropped_mirror_connection_was_redialled_every_cycle.py`,
+  `tests/test_a_statement_that_died_on_the_wire_left_the_link_in_place.py`,
+  `tests/test_a_table_missing_in_postgres_read_as_zero_rows_behind.py` and the changed
+  `tests/test_the_mirror_disagreed_with_the_ledger_it_copies.py`. Tests named after the mistake:
+  `test_a_poisoned_mirror_connection_was_reported_connected`,
+  `test_a_server_answer_was_taken_for_a_dead_link`,
+  `test_a_dropped_mirror_connection_was_redialled_every_cycle`,
+  `test_a_statement_that_died_on_the_wire_left_the_link_in_place`,
+  `test_a_table_missing_in_postgres_read_as_zero_rows_behind`.
 
 ## 7. Interface
 
@@ -3143,6 +4156,121 @@ request conflicts with one, say so before building.
   request is display only. A prod profile keeps the switch off (`MANUAL_CLOSE_FAST_LANE_PINNED`),
   and the Sell is refused there as before. The history above stays as written.
 
+- **Dashboard honesty, 20-21 Nov 2026 night build (G1 PAGE), display only.** The page and the three
+  payloads that feed it stop saying something false. No new button, form, input, route or POST.
+
+  **The operator's words (Eastern time, copied from the session transcript on 21 Nov 2026).**
+  20 Nov 2026, 14:25:45 ET: "and all the gaps ou found in last 3 days add all and check later if any
+  fixed". 21:10:40 ET: "just do it, dont have to wait do reaseach and find all gaps". 22:06:19 ET:
+  "start implementation". 23:56:30 ET: "complete evetything dont ask for muy permission once agents are
+  free continue with remianing work". **Readings, said plainly.** (1) The first two messages are read
+  as the order to find every gap and add it to the plan. The gap hunt of that evening
+  (`docs/research/gap-hunt-2026-11-20/`) found the rows below, and he named none of them. (2) "start
+  implementation" is read as the go for the phase B rows of `docs/PLAN-2026-11-20-EVENING-BUILD.md`
+  only: the rows that need no word of his. The bot's reply of 22:07:49 ET said so. (3) His 23:56:30 ET
+  words are read as: go on with the rest of phase B and the second wave without asking; a change of a
+  paper setting still needs his word, one setting at a time (the bot's reply of 23:56:50 ET said so).
+  No gate was skipped: tests first, an adversarial review, a fix round, an independent verifier, then
+  the join.
+  The rows come from the live audit of the dashboard, `docs/research/ui-audit-2026-11-20.md`, and from the
+  gap hunt. The question of his behind the audit is of 20 Nov 2026, 16:39:40 ET: "i asked about some ui
+  chanegs right did you look into it and found issues and added to build plan".
+
+  **What changes.** (1) A loss on the Strategy Lab shows its minus sign (UI-N1). The held-lot stop reads
+  -20%, and a mark at or past the target says "at the target" or "past the target by $x", not a negative
+  "to go" (UIS-1). (2) The potential-entry line never draws JSON; it words the MACD/RSI reading, a ranked
+  signal row or a desk entry, or says "an entry the page has no wording for" (UI-N2). (3) Webull positions,
+  trades and protection cells show strike, right and expiry (UI-N3). The losing list is newest first, the
+  at-a-glance count leaves out simulator trips and names them, and the totals say "all strategies" (UI-N4,
+  UI-N20). With the market closed the blockers panel says "Market closed: nothing opens" (UI-N5). (4) Equity,
+  Home marks and the price chip carry their age, or say "age unknown" or "mark age not served"; a mark from
+  the watch is drawn "live" only when its quote carries the venue's stamp, and "received 3 s ago · not
+  stamped" otherwise (UIS-2, UIS-4, P5). (5) A refused or failed Sell keeps its words per symbol for 60 s,
+  in a plain Map with no new element id and no control (UIS-12). A Sell request in the state `unknown` (an
+  unreadable request table) draws "Sell state unknown", never "sent" (F-S8, row 30a). (6) **A held lot that
+  cannot be sold.** The row and the strip item "A HELD LOT CANNOT BE SOLD NOW" (in session only) draw the
+  engine's own words, judged only on the text before the first " | " of `exit_detail`, against four
+  anchored, case-sensitive openings that `long_term_exits.decide` writes (`EXIT_BLOCKED_OPENINGS`: no fresh
+  printed bid, same-day sale due, event flatten due, max-hold reached), plus `exit_reason` `VENUE MISMATCH`
+  and `BOOK SHORT` (UIS-5, fixed after review finding P1). The first build matched the healthy tail "priced
+  off webull held read ..." and the give-back note, and would have shown the alert on most cycles of a
+  degraded day. (7) The catalogue calls `opening_drive`, `macd_rsi` and `long_term` LIVE only when their
+  `*_mode` is `act` (UI-N7); `/api/macd_rsi` and `/api/watch_macd_rsi` serve `strategy_mode`, and the
+  Paper-tab MACD/RSI block says shadow or paper by it (UI-N11). The MACD/RSI switch text is a template
+  filled from the running configuration (UI-N8); 20 switches have a plain description (UI-N9); the DEAD
+  FEED strip says why and what it stops (N24, P6). (8) The mirror cell counts only keyed tables as behind,
+  names the unkeyed tables, says STALLED, and draws `last_write_age_s` or "last write unknown" (UIS-13; the
+  mirror entry in section 6). (9) A removed strategy is not drawn as live or listed as a proposal
+  (`removed`, `hidden_removed`; UI-N12, F-UI2). Trend percentages say "vs prior 7 d" and a window under 30
+  trades says "insufficient" (UI-N13, UI-N22, UI-N23, P11). A refresh still inside its budget says "PAGE
+  REFRESH SLOW", and "PAGE NOT CURRENT" above 300 s of page age (UI-N25, P7). Other rows: UIS-7, UIS-9
+  (text), UIS-14, F-UI1 (wording only), UI-N17, UI-N18, LEARN-1 and RD20-1 readers, PAPER-4 (a zero cap is
+  "no ceiling", not "$0.00"). **New served keys, all additive:** `strategy_mode`, `hidden_removed`,
+  `removed`, `potential_note`, `manual_close_attempt_at`, `long_term_cap`, `same_day_only`, `quote_stamp`
+  on `/api/account` (the oldest watch mark only), and `venue_fee_per_contract`, which is `null` for a fee
+  basis that was not measured. Two keys can now be null or new: `manual_close_pending` is null for an
+  unreadable request table, and `manual_close_state` can be `unknown`. Two readers draw keys that other
+  groups add (`lessons`, `impaired`, `impaired_net` from G4; `lots*` from G3) and tolerate their absence.
+  Two hunks of `app.py` (hunks H1 and H2, applied by the integrator after G2 because G2 owns that file):
+  H1 files the exit stage's "HELD READ:" lines under `EXIT_BLOCKED` (act mode), the shadow variant
+  "HELD READ (" and "no chain snapshot" under `STAGE_ERROR`, and "the entry filled nothing" under the new
+  `ENTRY_NOT_FILLED`, where all four sat under `NO_CANDIDATE` ("nothing worth buying"); H2 makes the
+  MACD/RSI boot line follow `macd_rsi_mode`, so the shipped shadow default no longer says "on PAPER money".
+  **No new control, route or POST:** `WRITE_ROUTES_EXCEPTED` and the page-lock tests are unchanged and
+  green; section 7's read-only rule stands.
+
+  **Not claimed.** That every false text on the page is gone: GA-B1 (the routine cycle notes that show red)
+  is not built, it changes `engine.py` and a second list in `api.py`. **A stuck exit that the engine reports
+  only as a cycle finding is not shown on the page.** After P1, `EXIT NOT SENT`, `EXIT NOT FILLING` and
+  `HELD READ:` (they live in the cycle's errors, never in `exit_detail`) draw no row line and no strip
+  item, so a lot of the shared ladder (`opening_drive`, `macd_rsi`: shadow today) that cannot be sold gets
+  no page alert. The alert covers only the four `long_term` openings, `VENUE MISMATCH` and `BOOK SHORT`.
+  Reading the cycle errors on the page is new work, not built. That F-UI1 shows the itemised fees: it is a
+  wording change, because a `Fill` has no field that says whether its fee was itemised. That the MACD/RSI
+  block's place is settled: it stays in the Paper pane under a neutral heading, and the plan's question
+  whether it belongs in the Shadow pane is open (P13). That a blocked lot's row says its own words only: a
+  tail after " | " can still follow the opening (verifier note 2; a test gap, no wrong behaviour today). That
+  four switch texts are tight: the checks read them against `CLAUDE.md` and `config.py`, and only the
+  `long_term_same_day_only` text was mutated. That anything ran against a live session, a held lot or the
+  vendor: the tests run the served script in node against canned payloads, and the verifier's headless
+  Chromium render used the repository's fixtures (52 checks passed: four tabs, no page error, no non-GET
+  request, markup in `exit_detail` and the mirror texts drawn as text) and one read-only GET of the live
+  `/api/resilience`.
+
+  **Not locked to paper in code, said plainly.** The page has no switch and no profile check of its own;
+  it draws what the payloads serve, on every profile.
+
+  **Rollback.** No settings row. One item's commits do not revert alone: the page is one `index.html`
+  that every item edits (tried on the join head: the P1 pair `351c4300 646e23e6`, the mirror cell `2b81093f
+  a0a4fbdc` and the RD20-1 label `3e1ce31e` all conflict). Revert as a run, newest first, and stop at the item
+  you want out: `6c47e222` (hunks H1 and H2, which revert with the group and are clean alone) and then the
+  group's 48 commits, listed by `git rev-list --no-merges 59c1e93d^1..59c1e93d^2` in that order (the run is
+  clean on the join head, and the entry test applies it). The P1 fix is `646e23e6` with its test `351c4300`,
+  the mirror cell's fix `2b81093f`, the first mirror cell `a0a4fbdc`, the RD20-1 label `3e1ce31e`: each sits in
+  the run. Restart the dashboard process; the bot needs no restart for the page and the payloads, but H1 and
+  H2 are `app.py` hunks and need one. **Join conditions:** RD20-1's label (`3e1ce31e`) joins
+  with G3's `5e08e820`; without it the page prints the windows' net as "net". The independent verifier's
+  verdict (21 Nov, 13:10 ET) was VERIFIED WITH NOTES: 29 reinstated defects, 27 caught, and the 2 survivors
+  are behaviourally equivalent today.
+
+  Files: `src/tbot/web/api.py`, `src/tbot/web/static/index.html`, `src/tbot/web/macd_rsi_watch_view.py`,
+  `src/tbot/paper_trading/web/long_term_view.py`, `src/tbot/app.py` (H1, H2). Tests:
+  `tests/test_p21_page_honesty.py`, `tests/test_p21_page_api_texts.py`,
+  `tests/test_p21_page_macd_dead_feed.py`, `tests/test_p21_page_stretch.py`,
+  `tests/test_p21_page_refusal_labels.py`, `tests/test_p21_fix_round.py`,
+  `tests/test_p21_hunks_h1_h2.py`, `tests/p21_exit_texts.py`. Tests named after the mistake:
+  `test_a_losing_lab_book_net_was_shown_without_its_minus_sign`,
+  `test_the_stop_cell_said_plus_twenty_percent`, `test_a_mark_past_the_target_said_minus_dollars_to_go`,
+  `test_a_lot_priced_off_a_working_held_read_raised_the_cannot_be_sold_alert`,
+  `test_a_giveback_waiting_note_on_a_shared_ladder_lot_was_called_unsellable`,
+  `test_the_page_matched_words_that_are_cycle_findings_not_exit_detail`,
+  `test_the_mirror_cell_hid_a_table_missing_in_postgres`,
+  `test_an_unstamped_watch_quote_was_drawn_as_live`,
+  `test_an_unmeasured_fee_basis_drew_zero_dollars_a_contract`,
+  `test_the_equity_was_drawn_without_the_age_the_api_served`,
+  `test_a_slow_refresh_read_as_page_not_current`,
+  `test_a_held_read_failure_was_filed_as_nothing_worth_buying`.
+
 ## 8. Honesty
 
 - **Profit is never promised.** The objective is maximum expectancy under strict
@@ -3153,6 +4281,83 @@ request conflicts with one, say so before building.
   sample size.
 - **Terms of service are respected.** Sources that prohibit automated access are
   disabled by default with the reason stated in code.
+
+- **Polite polling, and StockTwits off (DATA-6, F-SW1, 20-21 Nov 2026).** News and sentiment feeds
+  only. Group G5 DATA.
+
+  **The operator's words (Eastern time, copied from the session transcript on 21 Nov 2026).**
+  20 Nov 2026, 14:25:45 ET: "and all the gaps ou found in last 3 days add all and check later if any
+  fixed". 21:10:40 ET: "just do it, dont have to wait do reaseach and find all gaps". 22:06:19 ET:
+  "start implementation". 23:56:30 ET: "complete evetything dont ask for muy permission once agents are
+  free continue with remianing work". **Readings, said plainly.** (1) The first two messages are read
+  as the order to find every gap and add it to the plan. The gap hunt of that evening
+  (`docs/research/gap-hunt-2026-11-20/`) found the rows below, and he named none of them. (2) "start
+  implementation" is read as the go for the phase B rows of `docs/PLAN-2026-11-20-EVENING-BUILD.md`
+  only: the rows that need no word of his. The bot's reply of 22:07:49 ET said so. (3) His 23:56:30 ET
+  words are read as: go on with the rest of phase B and the second wave without asking; a change of a
+  paper setting still needs his word, one setting at a time (the bot's reply of 23:56:50 ET said so).
+  No gate was skipped: tests first, an adversarial review, a fix round, an independent verifier, then
+  the join.
+
+  **What was wrong.** The bot's log of 20 Nov counted 661 requests to `fool.com` that were answered
+  301 and then asked again at the new address (the redirect was never adopted), 663 full 200 answers
+  from a trade-press feed that the ledger shows gave 36 items in 30 days (a `sparse` spec with an
+  expected gap of 603,600 s, asked every minute), and 47 requests to a host that answered 403.
+  StockTwits was asked 472 times on 20 Nov at the 60 s floor and 738 rows were stored; its terms bar
+  automated extraction without written approval and none is on record (LF-2). Section 8 says terms of
+  service are respected, and "Working practice" says to honour a delay by not asking.
+
+  **What changes (`src/tbot/data/fetch.py`, `src/tbot/data/sources.py`).** (1) A permanent redirect
+  (301 or 308, same host, a target that answers 200) is adopted for the rest of the run
+  (`Fetcher._adopted`). A 302 or 307, a target that answers anything but 200 (the `pr_newswire` case: a
+  301 to a 404) and a target on another host are never adopted. A 4xx from an adopted target drops the
+  adoption; a 5xx or a timeout does not. (2) A URL that answers 403 is held: 900 s, doubling for each 403
+  in a row, to a cap of 86,400 s (`FORBIDDEN_HOLD_BASE_S`, `FORBIDDEN_HOLD_CAP_S`), per URL and in
+  memory only (the 06:00 restart asks afresh). A tier-one feed (`news.TIER1`) gets a first hold of 120 s
+  (`TIER_ONE_FORBIDDEN_HOLD_S`), so one transient 403 costs it two minutes of silence and not fifteen.
+  A held call is not asked: it returns a failed result with status 0, records no failure and does not
+  sleep. It is NOT a not-due skip, because a not-due result keeps a shared host's turn in `fetch_news`
+  and one forbidden member would starve its neighbours. (3) `inside_evs` has `min_interval_s` 6,036 s
+  (`expected_gap_s / 100`, the gap hunt's rule), so a fresh article from it can be seen up to about 100
+  minutes late. Measured on the live ledger for the last 30 days: 38 news clusters had an `inside_evs`
+  member, in 13 of them two or more origins agreed, in 1 `inside_evs` was what made it two (peak
+  confidence 0.114), and none reached a decision or an order. (4) `stocktwits` is `enabled=False`, its
+  note starts `DISABLED` with the reason, and its row did not move in the list.
+
+  **Not claimed.** That any feed's content changes. That the `fool.com` redirect target's terms or
+  robots were read: no network call was allowed, and its address carries the host's own
+  `apikey=foolwatch-feed` (the adopted address is logged at INFO with its query string; review finding
+  D7, one line, not done). That a feed that answers 403 reads DEAD sooner: a non-tier-one feed reads
+  DEGRADED for up to 45 minutes before DEAD, because failures are recorded only when it is asked. That
+  tier one pays nothing for the hold: a tier-one feed that keeps answering 403 reads DEAD at minute 6
+  where it read DEAD at minute 2 before, and a block that ends at minute 14 is noticed at minute 21
+  against minute 17 (the verifier ran every tier-one source for 6 hours: it is asked 8 times where it
+  was asked 26, and never more often than before). That the 100-minute floor costs nothing if a
+  news-driven strategy trades: two non-tier-one origins can carry a story to the bar, and corroboration
+  is the news path to a trade. The count above is what happened, not a claim that the path could not
+  trade; re-measure before any news-driven strategy trades. That `not_a_tesla_app` (769 s by the same
+  rule) and `cleantechnica` (2,241 s) need a change: not asked. With StockTwits off, the pre-market call
+  record's `social_up`, `social_down` and `social_unclear` read 0 where "source off" is the truth
+  (record only: social clusters never vote).
+
+  **Not locked to paper in code, said plainly.** The fetcher and the source list have no profile logic
+  and no switch of their own; they run as written on every profile. Nothing here reaches an order.
+
+  **Rollback.** `inside_evs`: remove its `min_interval_s` argument (the spec default is 30 s).
+  StockTwits: `enabled=True`, only after written approval, and with the parser fix F-D2. The 403 hold and
+  the adoption are code: revert, newest first, `92de1f61 b5c0eacc 0072e0a4` (then `fetch.py` equals the
+  base and `sources.py` keeps only the StockTwits difference); StockTwits alone is `fe583d9f`, clean. No
+  settings row. **Deployment:** restart the bot. The independent verifier's verdict (21 Nov, 00:21 ET)
+  was VERIFIED WITH NOTES.
+
+  Files: `src/tbot/data/fetch.py`, `src/tbot/data/sources.py`. Tests:
+  `tests/test_a_permanent_redirect_was_followed_on_every_poll.py`,
+  `tests/test_stocktwits_shipped_enabled_with_no_reason.py`,
+  `tests/test_a_transient_403_blinded_a_tier_one_feed_for_fifteen_minutes.py`. Tests named after the
+  mistake: `test_a_permanent_redirect_was_followed_on_every_poll`,
+  `test_a_forbidden_feed_kept_its_shared_hosts_turn_for_ever`,
+  `test_a_seven_day_feed_was_polled_every_minute`, `test_stocktwits_shipped_enabled_with_no_reason`,
+  `test_a_transient_403_blinded_a_tier_one_feed_for_fifteen_minutes`.
 
 ---
 
