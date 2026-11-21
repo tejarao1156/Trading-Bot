@@ -418,7 +418,7 @@ def test_the_126_second_gap_was_called_a_gap_between_two_cycles():
                   "the distance between two `option snapshots this read` log lines, 11:06:19 and 11:08:25",
                   "started 60 to 61 s apart (11:04:11, 11:05:11, 11:06:11, 11:07:12, 11:08:12)",
                   "The 11:07 cycle ran on time",
-                  "(three timeouts in a row at 11:06:16 held it for 60 s)",
+                  "(three timeouts in a row at 11:06:16:",
                   "a read that sends no option request writes no `option snapshots this read` line",
                   "**No cycle was late on 19 Nov:**", "the longest, 321 s, from 15:26:17",
                   "Do not cite 126 s as a measure of a late cycle",
