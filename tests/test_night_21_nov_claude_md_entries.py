@@ -1428,3 +1428,20 @@ def test_the_macd_rsi_quotation_was_a_request_for_research_quoted_as_the_instruc
                   "23:29:41 ET, the order to build:"):
         assert words in entry, words
     assert 'ET: "just use macd rsi to buy a sell the options' not in entry
+
+
+def test_the_macd_rsi_paper_values_were_called_the_defaults_when_paper_runs_six_rows():
+    """T8: paper does not trade the 30 and 70 of the defaults; six rows set on 18 Nov at 14:19 ET differ."""
+    from tbot import config as cfg
+
+    rows = {k: v for k, (v, reason) in cfg.ACKNOWLEDGED_SHADOW_ROWS.items()
+            if k.startswith("macd_rsi_") and "14:19" in reason}
+    assert rows == {"macd_rsi_rsi_low": 45.0, "macd_rsi_rsi_high": 55.0, "macd_rsi_adx_flat": 5.0,
+                    "macd_rsi_cooloff_min": 0.0, "macd_rsi_last_signal_min": 385.0, "macd_rsi_max_fires_per_day": 15}
+    entry = NIGHT["five"]
+    for words in ("The values above are the built-in defaults. Paper runs six lenient rows over them, set by "
+                  "hand on 18 Nov 2026 at 14:19 ET (`ACKNOWLEDGED_SHADOW_ROWS`):",
+                  "`macd_rsi_rsi_low` 45, `macd_rsi_rsi_high` 55, `macd_rsi_adx_flat` 5, `macd_rsi_cooloff_min` 0, "
+                  "`macd_rsi_last_signal_min` 385 and `macd_rsi_max_fires_per_day` 15"):
+        assert words in entry, words
+    assert "the paper values above are the built-in defaults" not in entry

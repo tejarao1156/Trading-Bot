@@ -2600,7 +2600,10 @@ fails if a cited `src/` file is missing.
   restart. **Not claimed:** the boot line says it: the repository's own study of a near rule found no edge
   (+0.58 bp at 30 minutes, t +0.25; its exit on reversal -4.77 bp, t -1.68). The watcher that records
   TSLA's five-minute readings is the N13 entry; the lenient shadow dials of 18 Nov are the
-  DESK-SHADOW-BAR and SHADOW-DAILY-TUNING entries; the paper values above are the built-in defaults.
+  DESK-SHADOW-BAR and SHADOW-DAILY-TUNING entries. The values above are the built-in defaults. Paper runs
+  six lenient rows over them, set by hand on 18 Nov 2026 at 14:19 ET (`ACKNOWLEDGED_SHADOW_ROWS`):
+  `macd_rsi_rsi_low` 45, `macd_rsi_rsi_high` 55, `macd_rsi_adx_flat` 5, `macd_rsi_cooloff_min` 0,
+  `macd_rsi_last_signal_min` 385 and `macd_rsi_max_fires_per_day` 15.
 
   **SENSITIVITY-1102-NEWS (2 Nov 2026).** His words, 2 Nov 2026, 10:52:28 ET: "Can you remove that news and
   just work on just the graphs?" and "we can ignore news for now". `news_cluster_enabled` has the built-in
