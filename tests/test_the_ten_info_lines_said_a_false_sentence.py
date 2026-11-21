@@ -26,6 +26,7 @@ from tbot.config import (
     DEFAULTS,
     PROD_PINNED,
     acknowledged_shadow_rows,
+    acknowledgement_notes,
     load_config,
     standing_rollback_rows,
 )
@@ -133,6 +134,30 @@ def test_the_news_and_what_if_rows_do_not_depend_on_a_mode():
     base = load_config({})
     for key in ("news_cluster_enabled", "shadow_confidence_refusal_max_rows_per_day"):
         assert key in acknowledged_shadow_rows({key: ROWS[key]}, base)
+
+
+def test_a_rotted_entry_was_not_visible(caplog, tmp_path):
+    """L4: one INFO line names the entry that no longer matches, once per boot."""
+    with caplog.at_level(logging.DEBUG):
+        _overlay({"macd_rsi_rsi_low": 40.0}, tmp_path)
+        _overlay({"macd_rsi_rsi_low": 40.0}, tmp_path)
+    notes = [ln for ln in _lines(caplog, logging.INFO) if "ACKNOWLEDGED_SHADOW_ROWS" in ln]
+    assert len(notes) == 1, notes
+    assert "macd_rsi_rsi_low" in notes[0] and "40.0" in notes[0] and "45.0" in notes[0], notes[0]
+
+
+def test_a_mode_withdrawal_is_named_too(caplog, tmp_path):
+    with caplog.at_level(logging.DEBUG):
+        _overlay({"macd_rsi_rsi_low": 45.0, "macd_rsi_mode": "act"}, tmp_path)
+    notes = [ln for ln in _lines(caplog, logging.INFO) if "ACKNOWLEDGED_SHADOW_ROWS" in ln]
+    assert len(notes) == 1 and "macd_rsi_mode" in notes[0], notes
+    assert any(ln.startswith("macd_rsi_rsi_low:") and "Clear it with" in ln
+               for ln in _lines(caplog, logging.WARNING)), "the row must be back as a warning"
+
+
+def test_a_key_not_in_the_table_is_not_a_rotted_entry():
+    assert acknowledgement_notes({}, load_config({})) == {}
+    assert acknowledgement_notes({"macd_rsi_rsi_low": 45.0}, load_config({})) == {}
 
 
 # --------------------------------------------------------------------------- L10: a prod profile

@@ -4142,7 +4142,8 @@ kept on purpose (INFO, nothing to clear) and a bare ``--apply`` leaves it.
 Not a rollback and not a pin: it changes no value and no default, and it gates nothing. **Every
 ``--set`` of one of these keys needs this list edited in the same change** (the operator reverts the
 row, or a shadow tuning step moves it): nothing enforces that, so an entry that no longer matches
-is warned about as stale again. Every key must be a real setting whose default differs
+is named once at INFO (:func:`acknowledgement_notes`, logged by ``config_sync.apply_overlay``) and
+its row is warned about as stale again. Every key must be a real setting whose default differs
 (``tests/test_ten_shadow_rows_were_named_every_boot.py``).
 
 **Two conditions beyond the value.** (1) A dial of ``macd_rsi`` or ``signal_desk`` is acknowledged
@@ -4199,6 +4200,29 @@ def acknowledged_shadow_rows(rows: Mapping[str, Any],
             continue
         out[key] = reason
     return out
+
+
+def acknowledgement_notes(rows: Mapping[str, Any],
+                          config: Mapping[str, Any] | None = None) -> dict[str, str]:
+    """``{key: sentence}`` for every acknowledged key that has a row and is NOT acknowledged:
+    the row no longer holds the acknowledged value, or its strategy is no longer in shadow mode.
+    For one INFO line per boot, so a list that went stale is visible and the operator is not told
+    to clear a tuned row without a word (L4 of the G4 review, 20 Nov 2026)."""
+    standing = acknowledged_shadow_rows(rows, config)
+    notes: dict[str, str] = {}
+    for key, (value, _reason) in ACKNOWLEDGED_SHADOW_ROWS.items():
+        if key not in rows or key in standing:
+            continue
+        mode_key = _ACKNOWLEDGED_WHILE_SHADOW.get(key)
+        if type(rows[key]) is type(value) and rows[key] == value and mode_key is not None:
+            notes[key] = (f"acknowledged row {key} = {value!r} is no longer acknowledged: "
+                          f"{mode_key} is not `shadow`, so it is warned about as stale again "
+                          f"(ACKNOWLEDGED_SHADOW_ROWS in tbot.config)")
+        else:
+            notes[key] = (f"acknowledged row {key} is now {rows[key]!r}, not the acknowledged "
+                          f"{value!r}: update ACKNOWLEDGED_SHADOW_ROWS in tbot.config in the same "
+                          f"change that set it, or clear the row")
+    return notes
 
 
 def standing_rollback_rows(config: Mapping[str, Any],

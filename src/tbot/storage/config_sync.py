@@ -79,6 +79,7 @@ from tbot.config import (
     OLD_KEY_SINCE,
     PROD,
     AutoPromotedRow,
+    acknowledgement_notes,
     auto_promoted_rows,
     enforce_profile,
     env_set_keys,
@@ -456,6 +457,11 @@ def apply_overlay(config: Mapping[str, Any], overlay: Mapping[str, Any], *,
                     log.info("%s", line)
             else:
                 log.warning("%s", line)
+        # L4 of the G4 review: an acknowledged row that no longer matches is named once at INFO,
+        # so a stale list is visible and the row's WARNING is not the only word about it.
+        for key, note in sorted(acknowledgement_notes(usable, config).items()):
+            if _first_time(("note", key, repr(usable[key]))):
+                log.info("%s", note)
         merged.update(usable)
         offered = set(usable)
     except Exception as exc:                        # pragma: no cover - guard
