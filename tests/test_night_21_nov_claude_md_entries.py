@@ -1004,7 +1004,8 @@ QUOTES.update({
     "13 Oct 20:15:14 right time": (
         "didn't exit in the right time as well when it go profit", "2026-10-13 20:15:14"),
     "18 Oct 23:22:11 macd rsi": (
-        "just use macd rsi to buy a sell the options you can make money out of it", "2026-10-18 23:22:11"),
+        "can you do a detailed research on just use macd rsi to buy a sell the options you can make money "
+        "out of it", "2026-10-18 23:22:11"),
     "18 Oct 23:22:11 flat": ("detect when flat and ignore.", "2026-10-18 23:22:11"),
     "18 Oct 23:29:41 implement": (
         "dont implement all just implement this macd and rsi end to end to make money",
@@ -1418,3 +1419,12 @@ def test_the_transcript_reader_missed_a_message_sent_while_a_turn_ran():
     typed = {"type": "user", "message": {"content": "g h"}}
     assert [_message_text(r) for r in (queued_list, queued_text, enqueue, removed, other, typed)] == [
         "a b", "c d", "e f", None, None, "g h"]
+
+
+def test_the_macd_rsi_quotation_was_a_request_for_research_quoted_as_the_instruction():
+    """T7: the 23:22:11 message asks for research; the build order is the 23:29:41 message."""
+    entry = NIGHT["five"]
+    for words in ("23:22:11 ET, a request for research:", "later in the same message, \"detect when flat and ignore.\"",
+                  "23:29:41 ET, the order to build:"):
+        assert words in entry, words
+    assert 'ET: "just use macd rsi to buy a sell the options' not in entry

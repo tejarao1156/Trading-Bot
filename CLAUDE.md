@@ -2581,8 +2581,9 @@ fails if a cited `src/` file is missing.
   executes at the venue's best bid; on the paper venue 13 of 13 sells that filled under the printed bid
   filled above their limit), and what `docs/exit-fill.md` says it does not claim.
 
-  **MACD-RSI (18 Oct 2026).** His words, 18 Oct 2026, 23:22:11 ET: "just use macd rsi to buy a sell the
-  options you can make money out of it" and "detect when flat and ignore."; 23:29:41 ET: "dont implement
+  **MACD-RSI (18 Oct 2026).** His words, 18 Oct 2026. 23:22:11 ET, a request for research: "can you do a
+  detailed research on just use macd rsi to buy a sell the options you can make money out of it" and, later
+  in the same message, "detect when flat and ignore."; 23:29:41 ET, the order to build: "dont implement
   all just implement this macd and rsi end to end to make money"; 23:47:16 ET: "stop all tasks what you
   are doing excep tteh macd and rsi search and running now are 6 right stop them and make the code stable
   if it is working or not and impkmenet macd and rsi then merge to main branch make it stable". The
