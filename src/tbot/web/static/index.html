@@ -3822,12 +3822,18 @@ function renderReadiness(v){
   // measurement, and the only field on this panel that invented one: `money`
   // and `pctOf` both already draw null as a dash. Unknown is not zero.
   const count=(x,floor)=>x==null?`— of ${floor}`:`${Number(x)} of ${floor}`;
+  // W3: the bound is computed at a z widened for the configurations counted (2.948 for 16), not at 1.96, so the label
+  // says the z the server used and never "95%". With no z served it says only what is known.
+  const wz=v.wilson_z==null?NaN:Number(v.wilson_z);
+  const wilsonParts=[isFinite(wz)?`z = ${wz.toFixed(3)}`:"",
+    v.n_trials!=null&&Number(v.n_trials)>1?`widened for ${Number(v.n_trials)} configurations`:""].filter(Boolean);
+  const wilsonLabel="Wilson low bound"+(wilsonParts.length?` (${wilsonParts.join(", ")})`:"");
   const rows=[
     ["Trades", count(v.trades, 30)],
     ["Separate sessions", count(v.trading_days, 15)],
     ["Win rate", `${pctOf(v.win_rate)} against a ${pctOf(v.breakeven)} breakeven`],
     // P-10 (LEARN-10): the bound and the break-even it has to clear, in ONE row, with the gap in words.
-    ["Wilson 95% low", `${pctOf(v.wilson_low)} low bound against a ${pctOf(v.breakeven)} break-even`
+    [wilsonLabel, `${pctOf(v.wilson_low)} low bound against a ${pctOf(v.breakeven)} break-even`
       +(v.margin==null?"":v.margin<0?` (short by ${(-v.margin*100).toFixed(1)} pts)`
         :` (clears it by ${(v.margin*100).toFixed(1)} pts)`)],
     ["Configurations counted", v.n_trials==null?"—":String(Number(v.n_trials))],

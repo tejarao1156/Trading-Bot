@@ -2803,7 +2803,7 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
     uncaveated one.
     """
     from tbot.learning.promotion import ALL_PATHS
-    from tbot.research.readiness import assess_readiness
+    from tbot.research.readiness import _z_for_trials, assess_readiness
 
     def entry_date(loop, decision_id: str) -> dt.date | None:
         """The Eastern session a decision was TAKEN in, or ``None`` if unrecorded.
@@ -2880,7 +2880,7 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
         why = (f"{len(resolved)} graded, none of them a settled, priced trade"
                if resolved else "nothing has been graded, so nothing can be judged")
         return {"ready": False, "trades": 0, "trading_days": 0,
-                "win_rate": None, "wilson_low": None, "breakeven": None,
+                "win_rate": None, "wilson_low": None, "wilson_z": None, "breakeven": None,
                 "margin": None, "net_after_costs": None,
                 "net_after_haircut": None, "max_drawdown": None, "n_trials": 1,
                 "graded": len(resolved), "unusable": len(resolved) - len(usable),
@@ -3168,7 +3168,7 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
         log.exception("readiness verdict not computable")
         return {"ready": False,
                 "trades": None, "trading_days": None,
-                "win_rate": None, "wilson_low": None, "breakeven": None,
+                "win_rate": None, "wilson_low": None, "wilson_z": None, "breakeven": None,
                 "margin": None, "net_after_costs": None,
                 "net_after_haircut": None, "max_drawdown": None,
                 "n_trials": None, "undated": None,
@@ -3201,6 +3201,9 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
         "net_after_costs": v.net_after_costs,
         "net_after_haircut": v.net_after_haircut,
         "max_drawdown": v.max_drawdown, "n_trials": v.n_trials,
+        # W3: the quantile the bound was computed at (`readiness._z_for_trials`, the Sidak-widened z; 1.96 only for one
+        # trial), so the row can say what the bound is and never call a 16-configuration bound "95%".
+        "wilson_z": _z_for_trials(v.n_trials),
         "graded": len(resolved), "unusable": len(resolved) - len(usable),
         "unpriced": unpriced, "undated": undated,
         "starting_capital": capital,

@@ -78,7 +78,7 @@ def _draw(tmp_path, v) -> str:
 def test_the_page_drew_the_wilson_bound_and_the_breakeven_in_two_rows(tmp_path):
     v = {**_view(), "wilson_low": 0.3821, "breakeven": 0.4103, "margin": -0.0282}
     html = _draw(tmp_path, v)
-    row = html[html.index("Wilson 95% low"):]
+    row = html[html.index("Wilson low bound"):]
     row = row[:row.index("</tr>")]
     assert "38.2%" in row and "41.0%" in row, "the bound and the break-even must sit in ONE row"
     assert "short by 2.8 pts" in row, row
@@ -87,7 +87,7 @@ def test_the_page_drew_the_wilson_bound_and_the_breakeven_in_two_rows(tmp_path):
 def test_a_bound_that_clears_the_breakeven_was_drawn_as_short(tmp_path):
     v = {**_view(), "wilson_low": 0.62, "breakeven": 0.40, "margin": 0.22}
     row = _draw(tmp_path, v)
-    row = row[row.index("Wilson 95% low"):]
+    row = row[row.index("Wilson low bound"):]
     row = row[:row.index("</tr>")]
     assert "clears it by 22.0 pts" in row and "short by" not in row, row
 
@@ -95,7 +95,7 @@ def test_a_bound_that_clears_the_breakeven_was_drawn_as_short(tmp_path):
 def test_an_unknown_bound_was_drawn_as_a_number(tmp_path):
     v = {**_view(), "wilson_low": None, "breakeven": None, "margin": None}
     row = _draw(tmp_path, v)
-    row = row[row.index("Wilson 95% low"):]
+    row = row[row.index("Wilson low bound"):]
     row = row[:row.index("</tr>")]
     assert "—" in row and "pts" not in row, row
 
@@ -106,3 +106,37 @@ def test_the_trial_count_was_not_drawn(tmp_path):
     unknown = _draw(tmp_path, {**_view(), "n_trials": None})
     row = unknown[unknown.index("Configurations counted"):]
     assert "—" in row[:row.index("</tr>")], "an unknown count was drawn as a number"
+
+
+# ============================================================ W3: the label says the z the bound was computed at
+def _wilson_row(html: str) -> str:
+    row = html[html.index("Wilson low bound"):]
+    return row[:row.index("</tr>")]
+
+
+def test_a_widened_bound_was_labelled_wilson_95(tmp_path):
+    """W3 (REVIEW.md): the row said "Wilson 95% low" while the bound was computed at the Sidak-widened z for 16
+    configurations (2.948, not 1.96). The server now serves the z it used (`readiness._z_for_trials`) and the page
+    prints it, and prints "95%" nowhere."""
+    from tbot.research.metrics import wilson_interval
+    from tbot.research.readiness import _z_for_trials
+
+    v = _view()
+    z = _z_for_trials(len(promotion.ALL_PATHS))
+    assert v["wilson_z"] == z and 2.9 < z < 3.0, (v["wilson_z"], z)
+    wins = round(v["win_rate"] * v["trades"])
+    assert abs(wilson_interval(wins, v["trades"], z=v["wilson_z"])[0] - v["wilson_low"]) < 1e-9, \
+        "the served z is not the one the served bound was computed at"
+    row = _wilson_row(_draw(tmp_path, v))
+    assert f"z = {z:.3f}" in row and f"widened for {len(promotion.ALL_PATHS)} configurations" in row, row
+    assert "95%" not in row, row
+    one = _wilson_row(_draw(tmp_path, {**v, "n_trials": 1, "wilson_z": 1.96}))
+    assert "z = 1.960" in one and "widened" not in one, one
+    unknown = _wilson_row(_draw(tmp_path, {**v, "wilson_z": None, "n_trials": None}))
+    assert "z =" not in unknown and "widened" not in unknown, "an unknown z was drawn as a number"
+
+
+def test_the_empty_verdicts_served_no_z():
+    from tbot.web.api import _readiness_view
+    empty = _readiness_view(_desk([], {}, capital=5000.0, n_trials=81))
+    assert empty["wilson_z"] is None and empty["wilson_low"] is None, empty
