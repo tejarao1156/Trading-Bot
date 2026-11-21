@@ -301,6 +301,7 @@ def _row(s: Snap, symbol: str, *, day: dt.date, source: str | None = None) -> di
         "solved_rate_source": None, "quoted_at": None, "quote_age_s": q.age,
         "field_sources": None, "recorded_at": s.ingest,
         "fetched_at": None, "carried": None,
+        "session_phase": None, "book_scope": None,
     }
 
 

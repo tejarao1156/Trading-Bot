@@ -680,6 +680,32 @@ class ChainSnapshot:
     was ever measured to help.
     """
 
+    book_scope: str | None = None
+    """How much of what the producer meant to hold this book holds: ``"full"`` or ``"partial"``;
+    **``None`` when the producer does not say** (DATA-2, 21 Nov 2026; record only).
+
+    ``webull_chain`` is the one producer that says. It selects a hot band and a warm tier every read
+    and asks a slice of the warm tier; the book is ``"full"`` only when EVERY selected symbol (hot and
+    warm) is held in it, answered in this read or carried from an earlier one, and ``"partial"``
+    otherwise. Out of session that is the normal case (the hot band plus one 120-symbol warm slice, no
+    carried copies: 441 to 512 contracts against 1,082 at the close on 19 and 20 Nov), and it is not
+    rare in session either, because the warm tier is swept in slices (on 19 Nov the cache held about
+    half of it). So a session book is usually ``"partial"`` too; the word describes the book, and
+    :attr:`session_phase` says when it was read. Cboe, Nasdaq, Yahoo and every replay leave it
+    ``None``: unknown is never ``"full"``, and a reader of this field alone must not read "the whole
+    chain" off a source that never said. Stored beside ``chain_summary``, ``gex_levels`` and every
+    option-book row. No decision reads it."""
+
+    @property
+    def session_phase(self) -> str | None:
+        """``pre``, ``session``, ``post`` or ``closed`` at the instant this book was RECEIVED
+        (:attr:`ingest_ts`), from the exchange calendar; ``None`` when that cannot be said
+        (:mod:`tbot.data.session_phase`). Not the vendor's stamp: a book read at 21:15 Eastern carries
+        a vendor stamp of 16:00:00, and it is the reading that describes what the book holds. Derived
+        and never stored on the snapshot; the recorders write it beside the rows."""
+        from tbot.data.session_phase import session_phase
+        return session_phase(self.ingest_ts)
+
     @property
     def correction_available(self) -> bool:
         """Whether a delayed mark could be corrected against this snapshot at all.

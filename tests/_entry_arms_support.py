@@ -264,6 +264,7 @@ def _row(s: S, occ: str, *, day: dt.date, source: str | None = None) -> dict:
         "solved_rate_source": None, "quoted_at": None, "quote_age_s": s.quote_age_s,
         "field_sources": None, "recorded_at": s.ingest,
         "fetched_at": None, "carried": None,
+        "session_phase": None, "book_scope": None,
     }
 
 

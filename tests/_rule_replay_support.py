@@ -150,6 +150,7 @@ def _row(q: BookQuote, *, recorded_at: dt.datetime | str | None = "ingest") -> d
         "field_sources": q.field_sources,
         "recorded_at": ingest if recorded_at == "ingest" else recorded_at,
         "fetched_at": None, "carried": None,
+        "session_phase": None, "book_scope": None,
     }
 
 

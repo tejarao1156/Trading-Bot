@@ -1492,6 +1492,19 @@ def _provenance(quote: OptionQuote, fetched_at: dt.datetime | None, carried: boo
     return replace(quote, fetched_at=fetched_at, carried=carried)
 
 
+def _book_scope(selected: Iterable[str], held: Iterable[str]) -> str:
+    """``"full"`` when every symbol the read selected (hot band and warm tier) is held in the book it
+    shipped, ``"partial"`` when any is not (DATA-2, record only).
+
+    Held means answered in this read or carried from an earlier one, the book's own rows: a symbol
+    asked and not answered, or never asked this read and not cached, is missing. Out of session the
+    warm cache is empty and one 120-symbol slice is asked, so the book is partial; in session the cache
+    makes it partial less often, not never. The word describes the book and carries no threshold: how
+    partial is ``contracts_seen`` beside it. Symbols are compared as strings, so a malformed row cannot
+    raise into the cycle."""
+    return "full" if set(selected) <= set(held) else "partial"
+
+
 # ------------------------------------------------------- the held-position watch
 @dataclass(frozen=True, slots=True)
 class WatchRefresh:
@@ -2451,6 +2464,13 @@ class WebullChainBuilder:
         # Record only: it reads what the pass already did and sends nothing.
         self._log_warm_batches(warm_asked, warm_answers, prio_syms, warm_only)
 
+        # DATA-2 (21 Nov 2026), record only: how much of what this read SELECTED the book holds. Pure
+        # set arithmetic over symbols already in hand: no request, no clock, nothing the book's rows or
+        # any decision reads.
+        book_scope = _book_scope(
+            (*(r.occ_symbol for r in universe.hot), *(r.occ_symbol for r in universe.warm)),
+            (*hot_answers, *warm_only))
+
         return ChainSnapshot(
             source=SOURCE_NAME,
             snapshot_ts=snapshot_ts,
@@ -2464,6 +2484,7 @@ class WebullChainBuilder:
             underlying_last_ts=underlying_last_ts,
             underlying_realtime=underlying_realtime,
             greeks_source="vendor",
+            book_scope=book_scope,
         )
 
     # --------------------------------------------------- the held-position watch

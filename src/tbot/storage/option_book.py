@@ -310,6 +310,17 @@ SCHEMA = pa.schema([
     # reads them yet.
     ("fetched_at", pa.timestamp("us", tz="UTC")),
     ("carried", pa.bool_()),
+    # ---- which part of the day, and how much of the chain (DATA-2, 21 Nov 2026), record only ----
+    #
+    # A book read before the open or after the close is the hot band plus one warm slice, and was written
+    # under the same source name as a session book (put/call 0.48, 1.49, 0.40, 1.48 across one closed
+    # market). `session_phase` is `pre`, `session`, `post` or `closed` at the instant the bot RECEIVED the
+    # book, from the exchange calendar; `book_scope` is `full` only when the builder holds every contract it
+    # selected, else `partial`. Both are one value per snapshot, repeated on its rows. NULL = unknown: a
+    # source that never says its scope (every source but `webull_chain`), a calendar that could not answer,
+    # and every row written before this column existed. Unknown is never `full`. No reader reads them yet.
+    ("session_phase", pa.string()),
+    ("book_scope", pa.string()),
 ])
 
 _FIELD_NAMES = tuple(f.name for f in SCHEMA)
@@ -379,6 +390,9 @@ def band_rows(snap: ChainSnapshot, asof: dt.date, *,
     assumed = None if measured else float(snap.assumed_delay_s)
     greeks_source = getattr(snap, "greeks_source", None)
     greeks_solved_at = getattr(snap, "greeks_solved_at", None)
+    # DATA-2: one phase and one scope per snapshot, derived once here and repeated on its rows.
+    session_phase = snap.session_phase
+    book_scope = snap.book_scope
     rate_source = snap.solved_rate_source
     rates = snap.solved_rates
     rows: list[dict[str, Any]] = []
@@ -449,6 +463,8 @@ def band_rows(snap: ChainSnapshot, asof: dt.date, *,
             # arrival instant is known. `fetched_at` is the START of the read that fetched the row.
             "fetched_at": q.fetched_at,
             "carried": q.carried,
+            "session_phase": session_phase,
+            "book_scope": book_scope,
         })
     return rows
 
