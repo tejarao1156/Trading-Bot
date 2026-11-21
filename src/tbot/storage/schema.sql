@@ -186,6 +186,10 @@ CREATE TABLE IF NOT EXISTS news_item (
     -- and `published_ts` on every re-read (cnbc: 1,090 of 2,520 rows since 1 Oct). These three
     -- keep what the item first said, beside the latest. NULL = unknown: a row written before v23
     -- never knew its first title, and is not handed the current one as if it were.
+    -- `title_changed_at` is the `recorded_at` of the first re-read that came back CHANGED, kept once
+    -- set: a changed title OR a `published_ts` that moved on an item that already had one. Read it as
+    -- "the item was re-sent changed", NOT "the headline changed": a stamp-only move sets it too (the
+    -- 1,090 cnbc rows are re-stamps). A headline change is `first_title` differing from `title`.
     first_title         TEXT,
     first_published_ts  TEXT,
     title_changed_at    TEXT
@@ -1448,8 +1452,10 @@ CREATE TABLE IF NOT EXISTS macd_rsi_bar (
     -- S-C8 (v23, 21 Nov 2026): `outcome` is the LATEST cycle's word and the last cycle's
     -- outcome overwrote the first (4 cycles refused, one flickered from $3 to $6: one bar
     -- counted as blocked and as a trade). `best_outcome` is the furthest outcome this bar ever
-    -- reached and is never lowered; `best_outcome_at` is the cycle clock (UTC ISO) it first
-    -- reached it. NULL = a row written before v23, which does not know its furthest outcome.
+    -- reached and is never lowered; `best_outcome_at` is the UTC ISO stamp of the write that first
+    -- raised it to its present value: the WALL clock (`set_outcome` takes a cycle clock when a caller
+    -- passes one, and no caller does today). NULL = a row written before v23, which does not know its
+    -- furthest outcome.
     best_outcome    TEXT,
     best_outcome_at TEXT,
     PRIMARY KEY (day, bar_ts)
