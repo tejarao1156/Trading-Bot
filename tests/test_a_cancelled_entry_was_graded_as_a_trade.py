@@ -148,3 +148,14 @@ def test_the_tuner_counted_a_cancelled_entry_as_an_independent_trade(conn):
     out = pt.propose_nudge(conn, "long_term", "long_term_target_dte", current_value=28.0)
     assert isinstance(out, pt.Insufficient)
     assert out.independent_n == 1
+
+
+def test_a_tagged_sell_was_read_as_the_entry_of_a_row(conn):
+    """L10 of the G4 review: the ``f.qty > 0`` guard. Exit orders carry no ``meta.strategy`` today,
+    so it was redundant; the day an exit order is tagged, a sell fill at the row's instant must not
+    be taken for the row's ENTRY."""
+    _lt(conn, at=AT)
+    record_entry_order(conn, occ=OCC, at=AT, status="filled", strategy="long_term", qty=-1)
+    assert tp.strategy_outcomes_since_version(conn, "long_term") == []
+    record_entry_order(conn, occ=OCC, at=AT, status="filled", strategy="long_term", qty=1)
+    assert len(tp.strategy_outcomes_since_version(conn, "long_term")) == 1
