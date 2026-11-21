@@ -3084,6 +3084,9 @@ class Application:
             finally:
                 self._cycle_running = False
                 self._iterations += 1
+                # A cycle that raised after the arm point must not leave the stall tracer running
+                # through the idle gap (review M11): the normal end cancels it in `_finish_cycle_timer`.
+                self._disarm_tail_tracer()
                 self._cycle_timer = None
             if self._stop or self._restart_loop:
                 break
