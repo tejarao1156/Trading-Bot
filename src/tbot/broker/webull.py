@@ -2878,7 +2878,7 @@ class WebullBroker(Broker):
             # the path every entry and every exit actually takes (round 2
             # B2 -- only the protective-only surface counted before this).
             self._venue_budget.record("place")
-            self._note_timing(coid, sent_at=self.now().isoformat())
+            self._note_timing(coid, stamp="sent_at")
             resp = self._api().place_order(self._account_id, [payload])
             order = self._read_response(resp, intent, idempotency_key, coid, ts)
             while order is None or not order.is_terminal:
@@ -2891,7 +2891,7 @@ class WebullBroker(Broker):
         finally:
             if may_exist and (order is None or not order.is_terminal):
                 self._note_timing(
-                    coid, cancel_requested_at=self.now().isoformat(),
+                    coid, stamp="cancel_requested_at",
                     cancel_cause=(
                         f"the place or a poll raised {type(failure).__name__}; cancelled so "
                         f"nothing is left working" if failure is not None else
@@ -5954,10 +5954,18 @@ class WebullBroker(Broker):
         self._forget_unsettled(coid)
 
     # ------------------------------------------------------------ order timing (PAPER-3)
-    def _note_timing(self, coid: str, **fields: object) -> None:
-        """Remember what happened to ``coid`` and when (ISO text from the adapter's own clock). Added
-        to what is known, never replacing the send time; bounded by :data:`TIMING_KEPT`. Record only
-        and never raises: a clock or a dict that failed must not touch a submit."""
+    def _note_timing(self, coid: str, *, stamp: str | None = None, **fields: object) -> None:
+        """Remember what happened to ``coid`` and when. ``stamp`` names a field to set to the adapter's
+        own clock (ISO text), READ INSIDE the guard (review M7, 21 Nov 2026: the read used to be an
+        argument at the call, outside it, and a clock that raised there stopped a cancel). A clock
+        that cannot be read leaves the field out: unknown is not a time. Added to what is known,
+        never replacing the send time; bounded by :data:`TIMING_KEPT`. Record only and never raises:
+        a clock or a dict that failed must not touch a submit."""
+        try:
+            if stamp is not None:
+                fields[stamp] = self.now().isoformat()
+        except Exception:
+            log.debug("order timing: the clock could not be read for %s", stamp, exc_info=True)
         try:
             entry = self._timing.get(coid)
             if entry is None:
