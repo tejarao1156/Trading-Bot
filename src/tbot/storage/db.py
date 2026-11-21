@@ -1361,10 +1361,18 @@ def _migrate_v23(conn: sqlite3.Connection) -> None:
     so the columns are added here by ``ALTER TABLE`` (the RAW-FEATURE-CAPTURE failure mode, see
     ``_migrate_v22``); a ledger built from nothing gets them from ``schema.sql`` and this adds
     nothing. **Additive and defaultless**, like every migration here since v4: nothing is
-    backfilled and no old row is rewritten. A column added here reaches the shared Postgres
-    by itself, through ``postgres._add_missing_columns`` (log line "mirror schema caught up"),
-    for the two chain tables the mirror copies; the other two tables and the three new ones are
-    local disk only.
+    backfilled and no old row is rewritten.
+
+    **What the first boot does to the SHARED Postgres** (``tests/test_p21w2_mirror_v23_first_boot.py``
+    pins it). The mirror copies the ROWS of 14 tables, but it applies the DDL of EVERY table in
+    ``schema.sql``: ``apply_schema`` creates the three new tables and the one index there, and
+    ``postgres._add_missing_columns`` sends nine ``ALTER TABLE ... ADD COLUMN IF NOT EXISTS`` (nullable,
+    no default; ``chain_summary`` 2, ``gex_levels`` 2, ``news_item`` 3, ``macd_rsi_bar`` 2), log line
+    "mirror schema caught up: 9 column(s) added". Every earlier schema change (v20 to v22) reached it the
+    same way. Rows: only ``chain_summary`` is copied with the new columns; ``gex_levels`` rows are not
+    copied at all where Postgres has no unique index on it (RULES-10), and the other tables and the three
+    new ones stay on local disk. A refused ALTER does not stall the mirror: the row lands without the
+    column, ``dropped_columns`` names it, and the sweep re-sends the row once the column exists.
 
     The recorded option book (parquet) carries its own columns and is not part of this
     migration: it is appended at the end, and an older file reads back with them empty.
