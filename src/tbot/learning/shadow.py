@@ -815,13 +815,8 @@ class ConfidenceRefusalStats:
         log.info("%s", format_no_row_line(at, reason, fires_today=day[0], rows_today=day[1]))
 
     def fires_today(self, day: dt.date) -> int:
+        """Fires counted on the Eastern date ``day`` (the INFO line carries the same figure)."""
         return self._by_day.get(day, [0, 0, 0])[0]
-
-    def rows_today(self, day: dt.date) -> int:
-        return self._by_day.get(day, [0, 0, 0])[1]
-
-    def no_row_today(self, day: dt.date) -> int:
-        return self._by_day.get(day, [0, 0, 0])[2]
 
     def as_dict(self) -> dict:
         return {

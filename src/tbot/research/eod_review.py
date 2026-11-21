@@ -1877,11 +1877,6 @@ def spread_lines(fills: Sequence[tuple[str, float | None, dt.date, str]] | None,
             f"  - {_spread_block('Through ' + format(day, '%a %d %b') + ', every one', chosen)}"]
 
 
-def fill_spread_lines(conn: sqlite3.Connection, day: dt.date, order_ids: Collection[str] | None = None) -> list[str]:
-    """:func:`spread_lines` of the ledger's fills. Raises ``sqlite3.Error``."""
-    return spread_lines(load_fill_spreads(conn, day), day, order_ids)
-
-
 def long_term_order_ids(trips: Sequence[Any] | None) -> set[str] | None:
     """The entry and exit order ids of the paper ``long_term`` lots closed on the Webull venue, or ``None`` when the
     round trips were not read (the spread line then counts every Webull fill and says so)."""

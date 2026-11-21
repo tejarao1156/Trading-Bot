@@ -105,7 +105,8 @@ def test_the_funnel_counts_a_day_apart_from_the_next(conn):
     stats.note_fire(next_day)
     assert (stats.fires_today(AT.date()), stats.fires_today(next_day.date())) == (1, 1)
     stats.note_no_row(next_day, shadow_loop.WHATIF_NO_CONTRACT)
-    assert stats.no_row_today(AT.date()) == 1 and stats.no_row_today(next_day.date()) == 1
+    assert stats.no_row == {shadow_loop.WHATIF_NO_CONTRACT: 2}
+    assert [stats.fires_today(AT.date()), stats.fires_today(next_day.date())] == [1, 1]
 
 
 def test_a_naive_clock_was_guessed_into_the_funnel():

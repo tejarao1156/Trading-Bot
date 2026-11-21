@@ -25,10 +25,14 @@ def _fill(conn, n: int, *, qty: int, spread: float | None, day: dt.date = DAY, v
         (f"o{day}-{n}", cid, qty, spread, at.astimezone(dt.UTC).isoformat(), f"k{day}-{n}", venue, estimated))
 
 
+def _spread(ro, order_ids=None) -> list[str]:
+    return er.spread_lines(er.load_fill_spreads(ro, DAY), DAY, order_ids)
+
+
 def _lines(tmp_path, fill, name: str = "t"):
     ro = er.open_readonly(seed(make_ledger(tmp_path / f"{name}.sqlite3"), fill))
     try:
-        return er.fill_spread_lines(ro, DAY)
+        return _spread(ro)
     finally:
         ro.close()
 
@@ -84,8 +88,8 @@ def test_a_spread_of_another_strategys_fill_counted_in_the_long_term_figure(tmp_
     ro = er.open_readonly(seed(make_ledger(tmp_path / "t.sqlite3"), fill))
     try:
         mine = {f"o{DAY}-0", f"o{DAY}-1"}
-        restricted = "\n".join(er.fill_spread_lines(ro, DAY, mine))
-        every = "\n".join(er.fill_spread_lines(ro, DAY))
+        restricted = "\n".join(_spread(ro, mine))
+        every = "\n".join(_spread(ro))
     finally:
         ro.close()
     assert "the paper long_term lots' fills" in restricted and "entry mean $0.20 (n=1), exit mean $0.40 (n=1)" in restricted
