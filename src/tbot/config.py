@@ -4106,6 +4106,52 @@ def _refuse_meaningless(env_name: str, key: str, value: Any) -> Any:
     return replacement
 
 
+_DECIDED_18_NOV_1419 = (
+    "set by hand on 18 Nov 2026 at 14:19 ET, the operator's words of 14:18 ET: \"try making the "
+    "rules more lenient so that it trades ... It should trade all day, with whatever data\" "
+    "(CLAUDE.md DESK-SHADOW-BAR and SHADOW-DAILY-TUNING); a shadow strategy, never an order")
+
+ACKNOWLEDGED_SHADOW_ROWS: dict[str, tuple[Any, str]] = {
+    "macd_rsi_rsi_low": (45.0, _DECIDED_18_NOV_1419),
+    "macd_rsi_rsi_high": (55.0, _DECIDED_18_NOV_1419),
+    "macd_rsi_adx_flat": (5.0, _DECIDED_18_NOV_1419),
+    "macd_rsi_cooloff_min": (0.0, _DECIDED_18_NOV_1419),
+    "macd_rsi_last_signal_min": (385.0, _DECIDED_18_NOV_1419),
+    "macd_rsi_max_fires_per_day": (15, _DECIDED_18_NOV_1419),
+    "signal_desk_mean_reversion_rsi_low": (45.0, _DECIDED_18_NOV_1419),
+    "signal_desk_mean_reversion_rsi_high": (55.0, _DECIDED_18_NOV_1419),
+    "shadow_confidence_refusal_max_rows_per_day": (
+        400, "item 19 H2, 18 Nov 2026: the opening drive's what-if record runs all day; the way "
+             "back is the same command with 100 (CLAUDE.md DESK-SHADOW-BAR)"),
+    "news_cluster_enabled": (
+        False, "2 Nov 2026, the operator: \"we can ignore news for now\" "
+               "(SENSITIVITY-1102-NEWS); paper only, a prod profile pins it True"),
+}
+"""Settings rows that differ from the built-in default ON PURPOSE, each at exactly the value the
+operator chose, with the reason (S-C11, gap hunt of 20 Nov 2026; GA-B2 of 19 Nov).
+
+Before this list the boot-time overlay and the per-cycle refresh warned about every one of these
+ten rows as stale ("Clear it with ...") on every cycle: about 305 WARNING lines a day each, 53% of
+all WARNING lines, so a real warning was lost in them, and an agent or a person who followed the
+advice would have cleared a deliberate row. A row is acknowledged only while it holds THIS value:
+the same key at another value is a new decision nobody has acknowledged, and is warned about as
+before. :func:`standing_rollback_rows` includes them, so :mod:`tbot.storage.config_sync` says each is
+kept on purpose (INFO, nothing to clear) and a bare ``--apply`` leaves it.
+
+Not a rollback and not a pin: it changes no value and no default, and it gates nothing. To
+retire an entry (the operator reverts the row, or tuning moves it) delete it here, by name, in the
+same change that clears or sets the row. Every key must be a real setting whose default differs
+(``tests/test_ten_shadow_rows_were_named_every_boot.py``)."""
+
+
+def acknowledged_shadow_rows(rows: Mapping[str, Any]) -> dict[str, str]:
+    """``{key: reason}`` of the rows in ``rows`` that hold exactly the acknowledged value
+    (:data:`ACKNOWLEDGED_SHADOW_ROWS`). Same type and equal: a ``1`` is not an acknowledged
+    ``True`` and a ``45`` is not an acknowledged ``45.0``."""
+    return {key: reason for key, (value, reason) in ACKNOWLEDGED_SHADOW_ROWS.items()
+            if key in rows and type(rows[key]) is type(value) and rows[key] == value}
+
+
 def standing_rollback_rows(config: Mapping[str, Any],
                            rows: Mapping[str, Any]) -> frozenset[str]:
     """The settings rows that ARE the documented rollback, and are kept on purpose.
@@ -4250,6 +4296,10 @@ def standing_rollback_rows(config: Mapping[str, Any],
                       if k in rows and type(rows[k]) is str and rows[k] == v)
     if type(rows.get("held_read_mode")) is str and rows["held_read_mode"] == "shadow":
         kept |= frozenset({"held_read_mode"})
+    # S-C11 (20 Nov 2026): the deliberate shadow rows, each at the value the operator chose. Not a
+    # rollback; kept for the same two reasons: said as deliberate, never advised for clearing, and
+    # left alone by a bare `--apply`.
+    kept |= frozenset(acknowledged_shadow_rows(rows))
     return kept | watch | exit_fill
 
 
