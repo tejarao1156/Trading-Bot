@@ -3770,12 +3770,15 @@ fails if a cited `src/` file is missing.
   **The rest does not revert one commit at a time.** The group's commits edit the same files in sequence
   (`eod_review.py`, `learning/shadow.py` and their tests): tried on the join head, 18 of the 20 commits this
   entry first named conflict alone, `5e08e820` (RD20-1) and `6ef853f5` included; only `9342086e` (UI-N10),
-  `06cebd9a` and the hunks commit `a7700b58` are clean alone. Revert newest first and stop at the item you
-  want out: `166e49a2 a7700b58 7c36e346 0e7b8f9d b8e29041 011d1e17 06cebd9a 1138b4d4 0c45406f 77dc1a10
+  `06cebd9a` and the hunks commit `a7700b58` are clean alone. For RD20-3 or any longer run, first restore
+  one test file: `git checkout 166e49a2^ -- tests/test_nothing_reads_the_position_price_snapshot.py`. That
+  takes back the integrator's allowance `166e49a2` (below) and the line the later join fix `4d15762f` added
+  to it; a `git revert` of `166e49a2` conflicts in that file. Then revert newest first and stop at the item
+  you want out: `a7700b58 7c36e346 0e7b8f9d b8e29041 011d1e17 06cebd9a 1138b4d4 0c45406f 77dc1a10
   579393d9 71ab03d8 e24f9be8 6ef853f5 fddcee04 0b746ad0 d77765cf 857f61c8 eef2fe8f a2f3646e 292d433e
-  9a608a41 995602e5 8b2c7f0a 5e08e820 ee00d574 e82547e3 9342086e ae096171 2abaeef7`. The whole run is clean
-  on the join head. Where the items sit in it: `a7700b58` is H4 and H5 and goes with the group, and `166e49a2`
-  (the integrator's allowance below) goes with RD20-3 or any longer run; `7c36e346` V10, `0e7b8f9d` V5,
+  9a608a41 995602e5 8b2c7f0a 5e08e820 ee00d574 e82547e3 9342086e ae096171 2abaeef7`. With the restore
+  first, the whole run is clean on the join head. Where the items sit in it: `a7700b58` is H4 and H5 and goes
+  with the group; `7c36e346` V10, `0e7b8f9d` V5,
   `b8e29041` V4, `011d1e17` V9, `06cebd9a` V7, `1138b4d4` V6, `0c45406f` V3 and `77dc1a10` V1 are the review
   fixes; `579393d9`, `71ab03d8`, `e24f9be8` are housekeeping; `6ef853f5` is the real-data fix of three items;
   then `fddcee04` LEARN-5, `0b746ad0` GA-C22, `d77765cf` GA-C17, `857f61c8` S-C4, `eef2fe8f` RD20-4,
