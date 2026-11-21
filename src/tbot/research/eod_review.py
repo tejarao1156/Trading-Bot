@@ -1795,9 +1795,65 @@ class DayReview:
     notes: Sequence[str]
     what_if_silence: Sequence[str] = ()
     """Lines on the drive's what-if recorder: fires, rows and cycles with a fire and no row (S-C2)."""
+    mirror: Sequence[str] = ()
+    """The Postgres mirror's failure windows of the day, from the bot's log (RD20-5)."""
 
 
 # ---------------------------------------------------------------------------- the bot's own log
+
+MIRROR_FAILURE_FORMAT = "mirror stopped on %s: %d of %d rows refused (%s)"
+MIRROR_CONNECTED_TEXT = "Postgres mirror connected"
+MIRROR_COPIED_FORMAT = "mirrored %d local rows to Postgres"
+"""The three sentences of ``tbot.storage.postgres`` (and ``app.py``, for the connected line with a queue size) the
+review reads. ``tests/test_eod_review_mirror_windows.py`` fails when the producing code stops writing them."""
+
+MIRROR_FAILURE_PATTERN = (r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ET +WARNING +mirror stopped on (\S+): "
+                          r"(\d+) of (\d+) rows refused \((.*)\)\s*$")
+_MIRROR_UP = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ET +INFO +(?:Postgres mirror connected|mirrored \d+ local rows to Postgres)")
+MIRROR_WINDOW_GAP_S = 900.0
+"""Two failing lines further apart than this are two windows. The mirror retries every cycle and the failing
+passes of 20 Nov came every 15 seconds, so a quarter hour of silence is a recovery, not a pause."""
+
+
+@dataclass(frozen=True, slots=True)
+class MirrorWindow:
+    """One run of ``mirror stopped`` lines in the bot's log: the local ledger kept every row, only the copy stopped."""
+
+    first: dt.datetime
+    last: dt.datetime
+    lines: int
+    tables: tuple[str, ...]
+    cause: str
+    """The last failing line's own cause, after its table name."""
+    recovered_at: dt.datetime | None
+    """The first line after ``last`` that says the mirror is connected or copied rows; ``None`` when the day's
+    log holds none."""
+
+
+def _log_stamp(text: str) -> dt.datetime:
+    return dt.datetime.strptime(text, "%Y-%m-%d %H:%M:%S").replace(tzinfo=ET)
+
+
+def mirror_windows_from(fails: Sequence[tuple[dt.datetime, str, str]], ups: Sequence[dt.datetime],
+                        gap_s: float = MIRROR_WINDOW_GAP_S) -> list[MirrorWindow]:
+    """Group failing lines ``(at, table, cause)`` into windows (a gap over ``gap_s`` starts a new one) and attach
+    each window's recovery from ``ups``, the stamps of the lines that say the mirror works."""
+    ordered = sorted(fails, key=lambda f: f[0])
+    groups: list[list[tuple[dt.datetime, str, str]]] = []
+    for item in ordered:
+        if groups and (item[0] - groups[-1][-1][0]).total_seconds() <= gap_s:
+            groups[-1].append(item)
+        else:
+            groups.append([item])
+    out = []
+    for group in groups:
+        last = group[-1][0]
+        after = [u for u in ups if u > last]
+        out.append(MirrorWindow(
+            first=group[0][0], last=last, lines=len(group), tables=tuple(sorted({g[1] for g in group})),
+            cause=group[-1][2], recovered_at=min(after) if after else None))
+    return out
+
 
 @dataclass(frozen=True, slots=True)
 class LogFacts:
@@ -1810,6 +1866,10 @@ class LogFacts:
     note: str | None = None
     no_row: Mapping[str, int] = field(default_factory=dict)
     """Why the drive's what-if recorder left no row, by reason, from its own INFO lines (S-C2)."""
+    mirror_windows: Sequence[MirrorWindow] = ()
+    """The Postgres mirror's failure windows of the day (RD20-5), clipped to the day's own lines."""
+    mirror_lines_total: int = 0
+    mirror_lines_in_session: int = 0
 
 
 def scan_log(path: str | Path | None, day: dt.date) -> LogFacts:
@@ -1819,6 +1879,9 @@ def scan_log(path: str | Path | None, day: dt.date) -> LogFacts:
         return LogFacts(read=False, note="no log file was given")
     prefix = f"{day.isoformat()} "
     no_row: Counter[str] = Counter()
+    fails: list[tuple[dt.datetime, str, str]] = []
+    ups: list[dt.datetime] = []
+    failure = re.compile(MIRROR_FAILURE_PATTERN)
     try:
         with open(path, encoding="utf-8", errors="replace") as handle:
             for line in handle:
@@ -1828,9 +1891,44 @@ def scan_log(path: str | Path | None, day: dt.date) -> LogFacts:
                     parsed = parse_no_row_line(line)
                     if parsed is not None:
                         no_row[parsed.reason] += 1
+                elif "mirror stopped on" in line:
+                    match = failure.match(line.rstrip("\n"))
+                    if match is not None:
+                        table, err = match.group(2), match.group(5)
+                        cause = err[len(table) + 2:] if err.startswith(f"{table}: ") else err
+                        fails.append((_log_stamp(match.group(1)), table, cause[:200]))
+                elif "Postgres mirror connected" in line or "local rows to Postgres" in line:
+                    match = _MIRROR_UP.match(line)
+                    if match is not None:
+                        ups.append(_log_stamp(match.group(1)))
     except OSError as exc:
         return LogFacts(read=False, note=f"the log could not be read ({type(exc).__name__})")
-    return LogFacts(read=True, no_row=dict(no_row))
+    session = session_for(day)
+    in_session = (sum(1 for at, _, _ in fails if session.open <= at < session.close)
+                  if session is not None else 0)
+    return LogFacts(read=True, no_row=dict(no_row), mirror_windows=tuple(mirror_windows_from(fails, ups)),
+                    mirror_lines_total=len(fails), mirror_lines_in_session=in_session)
+
+
+def mirror_lines(log: LogFacts | None) -> list[str]:
+    """The Postgres mirror's failure windows for the daily record (RD20-5). Local disk is the primary store
+    (CLAUDE.md section 6), so a failing mirror loses no trade record; the lines say how long the copy was down
+    and when it came back, which the daily record never said (20 Nov: 1,236 lines from 00:31 to 06:00 ET)."""
+    if log is None or not log.read:
+        why = log.note if log is not None and log.note else "no log was given"
+        return [f"Postgres mirror: not read ({why}). Local disk is primary; a failing mirror affects no trade."]
+    if not log.mirror_windows:
+        return ["Postgres mirror: no failure line in the log for this day. Local disk is primary."]
+    out = [f"Postgres mirror: {len(log.mirror_windows)} failure window(s), {log.mirror_lines_total} failure line(s), "
+           f"{log.mirror_lines_in_session} in session. Local disk is primary, so no trade is affected; the copy "
+           "to Postgres was behind for as long as a window lasts."]
+    for w in log.mirror_windows:
+        tables = ", ".join(w.tables)
+        back = (f"recovered at {w.recovered_at:%H:%M:%S} ET" if w.recovered_at is not None
+                else "no recovery line after it in this day's log (never recovered that day, or the log ends)")
+        out.append(f"  - {w.first:%H:%M:%S} to {w.last:%H:%M:%S} ET: {w.lines} failing line(s) on {tables}; "
+                   f"cause (last line): {w.cause}; {back}.")
+    return out
 
 
 def what_if_silence_lines(funnels: Mapping[str, Funnel], streams: Sequence[StreamStats],
@@ -2085,7 +2183,7 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
         hypotheses=hypotheses, changes=list(previous_changes), judged_changes=judged,
         samples=samples, settings_note=settings_note, trades_by_kind=trades_by_kind,
         bar_source=bar_set.source if bar_set else None, notes=lines,
-        what_if_silence=what_if_silence_lines(funnels, streams, log_facts))
+        what_if_silence=what_if_silence_lines(funnels, streams, log_facts), mirror=mirror_lines(log_facts))
 
 
 def _bump_or(conn: sqlite3.Connection, change: Change) -> dt.datetime:
@@ -2192,6 +2290,8 @@ def render_markdown(review: DayReview) -> str:
           f"{review.cycles_ingest_slow} in the usable part ({review.cycles_ingest_slow_all} in the whole session).")
     for name, why in review.failed_reads.items():
         w(f"- **Could not be read: `{name}`** ({why}). Nothing that rests on it is shown as zero.")
+    for line in review.mirror:
+        w(f"- {line}" if not line.startswith("  ") else line)
     q = review.quality
     pct = f"{q.usable_minutes / q.session_minutes:.0%}" if q.session_minutes else "unknown"
     w(f"- Left out of every count below (rows, cycles, samples and the funnel: those decided or graded in the "

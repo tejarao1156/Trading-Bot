@@ -1,0 +1,127 @@
+"""RD20-5 (rule review of 20 Nov 2026, gap G19): the Postgres mirror failed for hours (1,236 ``mirror stopped`` lines
+from 00:31 to 06:00 ET, recovered only by the 06:00 restart) and the daily record never said so. The review reads the
+bot's own log for the day and lists the failure windows: first and last failing line, count, tables, cause, recovery.
+Local disk is primary (CLAUDE.md section 6), so no trade is affected; the lines are labelled so.
+
+The log text is the producing code's: ``tbot.storage.postgres`` writes the two formats; this file reads them from its
+source, so a changed wording fails here instead of silently emptying the record."""
+from __future__ import annotations
+
+import datetime as dt
+import re
+from pathlib import Path
+
+import tbot.app as app_module
+import tbot.storage.postgres as postgres
+from tbot.market_calendar import ET
+from tbot.research import eod_review as er
+
+DAY = dt.date(2026, 11, 20)
+POSTGRES_SOURCE = Path(postgres.__file__).read_text(encoding="utf-8")
+CAUSE = ("OperationalError: sending query and params failed: could not receive data from server: "
+         "Can't assign requested address")
+
+
+def _failure(at: dt.datetime, table: str, rows: int = 3) -> str:
+    return f"{at:%Y-%m-%d %H:%M:%S} ET WARNING " + er.MIRROR_FAILURE_FORMAT % (table, rows, rows, f"{table}: {CAUSE}")
+
+
+def _connected(at: dt.datetime, queued: int | None = None) -> str:
+    suffix = "" if queued is None else f"; {queued} rows queued locally"
+    return f"{at:%Y-%m-%d %H:%M:%S} ET INFO    {er.MIRROR_CONNECTED_TEXT}{suffix}"
+
+
+def _at(h: int, m: int, s: int = 0, *, day: dt.date = DAY) -> dt.datetime:
+    return dt.datetime(day.year, day.month, day.day, h, m, s, tzinfo=ET)
+
+
+TABLES = ("option_contract", "exit_shadow", "chain_summary", "account_snapshot")
+
+
+def _night_log(path: Path) -> Path:
+    lines = ["2026-11-20 00:30:50 ET INFO    mirrored 12 local rows to Postgres"]
+    t = _at(0, 31, 2)
+    while t <= _at(5, 59, 48):                                     # one failing pass every 15 s, four tables
+        lines.extend(_failure(t, table) for table in TABLES)
+        t += dt.timedelta(seconds=15)
+    lines.append(_connected(_at(6, 0, 12), queued=321))
+    lines.append("2026-11-20 10:00:00 ET INFO    mirrored 4 local rows to Postgres")
+    t = _at(21, 0, 3)
+    while t <= _at(21, 6, 4):                                      # a second window, never recovered that day
+        lines.extend(_failure(t, table) for table in TABLES[:1])
+        t += dt.timedelta(seconds=15)
+    lines.append("2026-11-19 23:59:00 ET WARNING " + er.MIRROR_FAILURE_FORMAT % ("fill", 1, 1, "yesterday"))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_the_failure_formats_are_the_producing_codes(tmp_path):
+    """The two sentences the review reads are the sentences ``tbot.storage.postgres`` writes."""
+    assert f'"{er.MIRROR_FAILURE_FORMAT}"' in POSTGRES_SOURCE, \
+        "the mirror's failure wording changed; the review's parser must follow it"
+    assert f'log.info("{er.MIRROR_CONNECTED_TEXT}")' in POSTGRES_SOURCE
+    assert f'"{er.MIRROR_COPIED_FORMAT}"' in POSTGRES_SOURCE
+    assert f'"{er.MIRROR_CONNECTED_TEXT}; %d rows queued locally"' in Path(app_module.__file__).read_text(encoding="utf-8")
+
+
+def test_a_five_hour_mirror_outage_left_no_line_in_the_daily_record(tmp_path):
+    facts = er.scan_log(_night_log(tmp_path / "tbot.err.log"), DAY)
+    assert facts.read
+    first, second = facts.mirror_windows
+    assert (first.first, first.last) == (_at(0, 31, 2), _at(5, 59, 47))   # every 15 s from 00:31:02
+    assert first.lines == 4 * 1316
+    assert first.tables == tuple(sorted(TABLES))
+    assert "Can't assign requested address" in first.cause
+    assert first.recovered_at == _at(6, 0, 12)
+    assert (second.first, second.last) == (_at(21, 0, 3), _at(21, 6, 3))
+    assert second.recovered_at is None and second.tables == ("option_contract",)
+    assert facts.mirror_lines_in_session == 0
+    assert facts.mirror_lines_total == first.lines + second.lines, "yesterday's line was counted into today"
+    text = "\n".join(er.mirror_lines(facts))
+    assert "00:31:02" in text and "05:59:47" in text and "06:00:12" in text, text
+    assert "no trade is affected" in text and "local disk is primary" in text.lower(), text
+    assert "never recovered" in text.lower() or "no recovery line" in text.lower(), text
+    assert "0 in session" in text, text
+
+
+def test_a_failure_inside_the_session_was_called_after_hours(tmp_path):
+    log = tmp_path / "tbot.err.log"
+    log.write_text(_failure(_at(10, 15), "fill") + "\n" + _failure(_at(10, 16), "fill") + "\n"
+                   + _failure(_at(17, 0), "fill") + "\n" + _connected(_at(17, 1)) + "\n", encoding="utf-8")
+    facts = er.scan_log(log, DAY)
+    assert facts.mirror_lines_in_session == 2 and facts.mirror_lines_total == 3
+    assert "2 in session" in "\n".join(er.mirror_lines(facts))
+
+
+def test_a_quiet_log_said_no_failure_and_an_unread_log_said_unread(tmp_path):
+    quiet = tmp_path / "quiet.log"
+    quiet.write_text("2026-11-20 10:00:00 ET INFO    mirrored 4 local rows to Postgres\n", encoding="utf-8")
+    assert any("no failure line" in line for line in er.mirror_lines(er.scan_log(quiet, DAY)))
+    unread = "\n".join(er.mirror_lines(er.scan_log(None, DAY)))
+    assert "not read" in unread and "no failure line" not in unread
+    assert "not read" in "\n".join(er.mirror_lines(None))
+
+
+def test_the_failure_pattern_does_not_match_other_mirror_lines():
+    for text in ("2026-11-20 10:00:00 ET INFO    mirrored 4 local rows to Postgres",
+                 "2026-11-20 10:00:00 ET WARNING Postgres mirror stage used its 10.3s budget; the rest resumes next cycle",
+                 "2026-11-20 10:00:00 ET INFO    mirror re-sent 3 row(s) of fill changed locally since they were copied"):
+        assert not re.search(er.MIRROR_FAILURE_PATTERN, text), text
+
+
+def test_the_report_carried_the_mirror_windows_in_its_data_quality_section(tmp_path):
+    from tests.eod_review_fixture import make_ledger, seed
+
+    log = _night_log(tmp_path / "tbot.err.log")
+    ledger = seed(make_ledger(tmp_path / "t.sqlite3"), lambda conn: None)
+    ro = er.open_readonly(ledger)
+    try:
+        snaps = [dt.datetime(2026, 11, 20, 9, 30, tzinfo=ET) + dt.timedelta(minutes=i, seconds=5) for i in range(390)]
+        review = er.build_review(ro, DAY, now=dt.datetime(2026, 11, 20, 17, 0, tzinfo=ET), snapshot_times=snaps,
+                                 bar_set=None, log_facts=er.scan_log(log, DAY))
+    finally:
+        ro.close()
+    text = er.render_markdown(review)
+    section = text.split("## 2.")[0]
+    assert "Postgres mirror: 2 failure window(s)" in section, section
+    assert "00:31:02 to 05:59:47 ET" in section and "recovered at 06:00:12 ET" in section
