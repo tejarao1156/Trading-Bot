@@ -1477,3 +1477,14 @@ def test_the_small_fixes_entry_said_the_risk_diff_was_one_file_at_the_join():
         pytest.skip("git cannot show db886661 here")
     assert [ln.split("|")[0].strip() for ln in shown.stdout.splitlines() if "src/tbot/risk/" in ln] == [
         "src/tbot/risk/r17_report.py"]
+
+
+def test_the_sell_amendment_said_a_request_expires_at_once_when_the_contract_is_not_held():
+    """T11: rule 1 acts only on a request older than `MANUAL_CLOSE_STALE_AFTER_S` (300 s)."""
+    amend = NIGHT["amend_sell"]
+    assert "A pending request for a contract the book has not held for 300 s after the request was written, or " \
+           "for a lot opened more than 10 s after the request was written, is expired at the next pickup" in amend
+    assert "A pending request for a contract the book does not hold, or for a lot" not in amend
+    app = _source("src/tbot/app.py")
+    assert re.search(r"^MANUAL_CLOSE_STALE_AFTER_S = 300\.0$", app, re.M)
+    assert "if age < MANUAL_CLOSE_STALE_AFTER_S" in app
