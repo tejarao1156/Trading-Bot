@@ -284,7 +284,8 @@ def test_home_positions_drew_a_four_minute_old_mark_as_current(tmp_path):
     assert 'color:var(--warn)' in old["rows"].split("4 min old")[0].rsplit("<span", 1)[1], \
         "a stale mark was not drawn as stale"
     assert "last chain price" in old["note"] and "age" in old["note"]
-    live = _draw_home(tmp_path, [_home_row(mark_age_s=3.0, mark_stale=False, mark_source="watch")])
+    live = _draw_home(tmp_path, [_home_row(mark_age_s=3.0, mark_stale=False, mark_source="watch",
+                                           quote_stamp="stamped")])
     assert "3 s old" in live["rows"] and "live" in live["rows"]
     assert "last chain price" not in live["note"], \
         "a venue quote was described as the last chain price"

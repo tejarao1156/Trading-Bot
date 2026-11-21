@@ -6640,14 +6640,25 @@ function capitalAccountRows(acct){
 // (api.py, "the book is exactly as old as its OLDEST mark"); the Equity row drew the number alone, so
 // a four-minute-old mark read as live. A key that is ABSENT with a lot held is "not served", never
 // "fresh"; a flat book has no mark to date and says nothing; a null age is "age unknown" and stale.
+// P5 (review, 21 Nov 2026): the age words of a mark. For a WATCH mark the age is the older of the receipt and the
+// venue's own stamp, and when the venue did not stamp the quote it is only the time since it was RECEIVED, which
+// says nothing about how old the price is: "live 3 s old" was drawn for it. `live` only with a stamped quote; an
+// unstamped or future-stamped one says so, and an absent stamp (an older bot) claims nothing.
+function markAgeWords(ageS,source,stamp){
+  const age=durText(ageS);
+  if(source!=="watch") return age+" old";
+  if(stamp==="stamped") return "live "+age+" old";
+  if(stamp==="unstamped") return "received "+age+" ago · not stamped";
+  if(stamp==="future") return "received "+age+" ago · stamped in the future";
+  return age+" old";
+}
 function equityMarkAge(acct){
   const held=Number(acct.open_positions)||0;
   if(!("mark_age_s" in acct)){
     return held>0?' <span class="muted" style="font-size:9.5px;color:var(--warn)">mark age not served</span>':"";
   }
   const stale=acct.mark_stale===true;
-  const live=acct.mark_source==="watch"?"live ":"";
-  const text=acct.mark_age_s==null?"mark age unknown":(live+durText(acct.mark_age_s)+" old");
+  const text=acct.mark_age_s==null?"mark age unknown":markAgeWords(acct.mark_age_s,acct.mark_source,acct.quote_stamp);
   const title=acct.marked_at?`oldest mark taken at ${etStamp(acct.marked_at)}`:"the oldest mark has no recorded time";
   return ` <span class="muted" style="font-size:9.5px${stale||acct.mark_age_s==null?";color:var(--warn)":""}" `
     +`title="${esc(title)}">${text}${stale?" · stale":""}</span>`;
@@ -8268,7 +8279,7 @@ function homeMarkAge(p){
     return ' <span class="muted" style="font-size:9.5px;color:var(--warn)">age unknown</span>';
   const stale=p.mark_stale===true;
   return ` <span class="muted" style="font-size:9.5px${stale?";color:var(--warn)":""}">`
-    +`${p.mark_source==="watch"?"live ":""}${durText(p.mark_age_s)} old${stale?" · stale":""}</span>`;
+    +`${markAgeWords(p.mark_age_s,p.mark_source,p.quote_stamp)}${stale?" · stale":""}</span>`;
 }
 function renderGraphs(D){
   const put=(id,html)=>{ const el=$(id); if(el) el.innerHTML=html; };

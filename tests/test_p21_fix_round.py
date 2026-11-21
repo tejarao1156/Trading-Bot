@@ -236,3 +236,52 @@ def test_an_unmeasured_fee_basis_drew_zero_dollars_a_contract(tmp_path, monkeypa
     inferred = cell({"basis": "venue_measured", "measured": True, "label": "venue rate, inferred",
                      "note": "n", "venue_fee_per_contract": 0.02})
     assert "venue rate, inferred ($0.02 a contract)" in inferred
+
+
+# ============================================================ P5: an unstamped watch quote was drawn as "live"
+def test_an_unstamped_watch_quote_was_drawn_as_live(tmp_path):
+    """For a watch mark the age is the time since the quote was RECEIVED when the venue did not stamp it (the
+    server says so: "its age is unknown and the age shown is only when it was received"). Open positions says
+    "not stamped"; Home and Equity printed "live 3 s old"."""
+    from tests.test_held_watch_dashboard import OCC, _client, _state, _watch
+
+    # API half: /api/account serves the stamp of the oldest mark, for a watch mark only.
+    for stamp in ("stamped", "unstamped", "future"):
+        state = _state()
+        _watch(state, age_s=3.0, marks={OCC: 1.30}, stamp=stamp)
+        acct = _client(state).get("/api/account").json()
+        assert acct["mark_source"] == "watch" and acct["quote_stamp"] == stamp, (stamp, acct)
+        assert _client(state).get("/api/positions").json()[0]["quote_stamp"] == stamp
+    cycle_only = _client(_state()).get("/api/account").json()
+    assert "quote_stamp" not in cycle_only, "a cycle mark has no venue stamp to serve"
+
+    # page half
+    home = {"symbol": OCC, "quantity": 1, "cost_basis": 100.0, "bought_at": 1.0, "mark": 1.3, "unrealised": 30.0,
+            "hours_held": 1.0, "mark_age_s": 3.0, "mark_stale": False, "mark_source": "watch"}
+    acct = {"available": True, "equity": 964.15, "cash": 800.0, "fees_paid": 1.0, "realised_pnl": 0.0,
+            "open_positions": 1, "unpriceable": [], "friction_today": 0.0, "friction_budget": 50.0,
+            "mark_age_s": 3.0, "mark_stale": False, "mark_source": "watch"}
+
+    def drawn(stamp):
+        row = {**home, **({} if stamp is None else {"quote_stamp": stamp})}
+        a = {**acct, **({} if stamp is None else {"quote_stamp": stamp})}
+        return _run(tmp_path, f"""
+renderHomePositions([{js(row)}], {{available:true}}, null, null, null);
+const h=__els['homepos'].innerHTML;
+renderAccount({js(a)});
+__out={{home:h, equity: __els['account'].innerHTML}};
+""")
+
+    unstamped = drawn("unstamped")
+    for where in ("home", "equity"):
+        assert "live" not in unstamped[where], (where, "an unstamped watch quote was drawn as live")
+        assert "not stamped" in unstamped[where] and "received 3 s ago" in unstamped[where], (where, unstamped[where])
+    future = drawn("future")
+    for where in ("home", "equity"):
+        assert "live" not in future[where] and "stamped in the future" in future[where], where
+    stamped = drawn("stamped")
+    for where in ("home", "equity"):
+        assert "live 3 s old" in stamped[where] and "not stamped" not in stamped[where], where
+    unserved = drawn(None)
+    for where in ("home", "equity"):
+        assert "live" not in unserved[where], (where, "an unknown stamp was drawn as live")

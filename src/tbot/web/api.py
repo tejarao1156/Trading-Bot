@@ -10673,12 +10673,19 @@ def create_app(state: DashboardState) -> FastAPI:
                 out["mark_age_s"] = None
                 out["mark_source"] = unknown[0]["mark_source"]
                 out["mark_stale"] = True
+                if unknown[0]["mark_source"] == "watch":
+                    out["quote_stamp"] = unknown[0].get("quote_stamp")
             else:
                 oldest = max(metas, key=lambda m: m["mark_age_s"])
                 out["marked_at"] = oldest["marked_at"]
                 out["mark_age_s"] = oldest["mark_age_s"]
                 out["mark_source"] = oldest["mark_source"]
                 out["mark_stale"] = any(m["mark_stale"] for m in metas)
+                # P5 (review, 21 Nov 2026): whether the venue stamped the OLDEST mark's quote ("stamped",
+                # "unstamped", "future"), for a watch mark only (a cycle mark has no venue stamp). Without it
+                # the equity said "live 3 s old" for a quote whose age is only when it was received.
+                if oldest["mark_source"] == "watch":
+                    out["quote_stamp"] = oldest.get("quote_stamp")
         return out
 
     @app.get("/api/forecast")
