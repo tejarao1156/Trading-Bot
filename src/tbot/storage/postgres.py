@@ -353,6 +353,12 @@ def _utc_now() -> dt.datetime:
     return dt.datetime.now(dt.UTC)
 
 
+NO_UNIQUE_INDEX = "no unique index on"
+"""The reason ``unkeyed`` gives for a table Postgres has but cannot key (RULES-10: ``gex_levels``).
+``status()`` leaves a table out of ``behind_rows`` only when its reason starts with this; a table
+that is MISSING in Postgres ("no such table in Postgres") is a lag that ends when someone fixes it,
+and stays counted (review D4)."""
+
 _LINK_SQLSTATES = ("08", "57P01", "57P02", "57P03", "XX")
 """The SQLSTATEs that say the CONNECTION is gone: class 08 (connection exception), 57P01 to 57P03
 (admin shutdown, crash shutdown, cannot connect now) and class XX (internal error: a pooler that
@@ -1776,7 +1782,7 @@ class PostgresMirror:
                 self.keys_used[spec.table] = candidate
                 return candidate
         self.unkeyed[spec.table] = (
-            f"no unique index on {spec.key}"
+            f"{NO_UNIQUE_INDEX} {spec.key}"
             + (f" or {spec.fallback_key}" if spec.fallback_key else ""))
         self.keys_used.pop(spec.table, None)
         return None
@@ -2339,14 +2345,16 @@ class PostgresMirror:
         ``False`` (the link failed it; kept until the next dial).
 
         **``behind_rows`` counts only rows that can be copied.** A table with no
-        unique key in Postgres is refused by design (``unkeyed``) and never
+        unique index in Postgres is refused by design (``unkeyed``) and never
         catches up; its rows were summed in, so ``behind_rows`` could not reach 0
         (``gex_levels``, 15,076 rows, RULES-10) and a real stall hid in the
         permanent floor. They are named in ``behind_unkeyed`` and
         ``behind_unkeyed_rows`` instead, and ``behind`` still lists every table.
+        A table that is MISSING in Postgres is also in ``unkeyed`` (with its own
+        reason) but is a lag, not a design: it stays in ``behind_rows`` (review D4).
         """
         unkeyed_behind = {t: n for t, n in self.backlog.items()
-                          if t in self.unkeyed and n}
+                          if n and str(self.unkeyed.get(t, "")).startswith(NO_UNIQUE_INDEX)}
         return {
             "enabled": self.enabled,
             "connected": self._conn is not None
@@ -2367,7 +2375,7 @@ class PostgresMirror:
             "resent": self.resent,
             "behind": dict(self.backlog),
             "behind_rows": sum(n for t, n in self.backlog.items()
-                               if t not in self.unkeyed),
+                               if t not in unkeyed_behind),
             "behind_unkeyed": unkeyed_behind,
             "behind_unkeyed_rows": sum(unkeyed_behind.values()),
             # Said rather than hidden: a partial copy that looks complete is the
