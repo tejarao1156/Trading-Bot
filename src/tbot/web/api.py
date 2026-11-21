@@ -5989,6 +5989,79 @@ def _refusal_ledger_extras(state: DashboardState, view: CycleView,
     }
 
 
+# ---- blockers: the gate the only strategy that trades faces (P-3, UIS-8, 21 Nov 2026) ----
+
+LONG_TERM_GATE_RULES = ("R6", "R14", "R15", "R20", "R21")
+"""The risk rules that refuse a ``long_term`` buy. ``/api/blockers`` multiplies news x flow x chart x data, which
+is the path of an untagged news candidate; ``long_term`` takes its direction from the opening-drive move rule and
+meets these. R6 (the cost gate), R20 (its own daily cap) and R21 (its $2,000 capital envelope) name long-term in
+their refusal text; R14 (buying power) and R15 (open positions) refuse every proposer and name none. The reason
+is read from the ledger's refusal table, which is where the engine records it."""
+
+
+def _refusal_names_long_term(detail: object) -> bool:
+    """Whether a recorded refusal says, in its own words, that it was about the long-term strategy.
+
+    Matched on the rule functions' own wording (``tbot.risk.rules``, ``tbot.risk.cost_gate``): a rule that does not
+    name a strategy (R14, R15) is NOT called a long_term refusal, because the record does not say whose it was.
+    If a wording changes this stops matching, which draws a refusal as "does not say which strategy": the safe
+    direction."""
+    text = str(detail or "").lower()
+    return "long-term" in text or "long_term" in text
+
+
+def _read_long_term_gate(ro: sqlite3.Connection, today: dt.date) -> list[dict[str, Any]]:
+    """The newest refusal of each rule in :data:`LONG_TERM_GATE_RULES`, and today's count, from the private
+    read-only connection. ``as_of`` is parsed and compared by Eastern date, never as text alone (the rule of
+    :func:`_read_refusal_facts`)."""
+    start_utc = dt.datetime.combine(today, dt.time(0), tzinfo=ET).astimezone(dt.UTC)
+    margin = (start_utc.date() - dt.timedelta(days=1)).isoformat()
+    out: list[dict[str, Any]] = []
+    for code in LONG_TERM_GATE_RULES:
+        newest = ro.execute("SELECT as_of, detail FROM rejection WHERE rule_code = ? "
+                            "ORDER BY rejection_id DESC LIMIT 1", (code,)).fetchone()
+        n_today = n_named = 0
+        for row in ro.execute("SELECT as_of, detail FROM rejection WHERE rule_code = ? AND as_of >= ?",
+                              (code, margin)).fetchall():
+            when = _parse_instant(row["as_of"])
+            if when is not None and market_date(when) == today:
+                n_today += 1
+                n_named += 1 if _refusal_names_long_term(row["detail"]) else 0
+        out.append({"rule_code": code, "today": n_today, "today_naming_long_term": n_named,
+                    "newest": (None if newest is None else {"as_of": newest["as_of"],
+                                                            "detail": newest["detail"]})})
+    return out
+
+
+def _long_term_gate_payload(state: DashboardState, view: CycleView, now: dt.datetime) -> dict[str, Any]:
+    """``/api/blockers``' `long_term_gate`: why ``long_term`` was not bought, from the refusal ledger.
+
+    One read per (published view, Eastern date); the age of each refusal is computed per request. An unreadable
+    ledger says so and carries no rules: it is not "no refusals"."""
+    today = market_date(now)
+    ok, rules = _ledger_cached(state, "long_term_gate", view, today,
+                               lambda: _ro_read(state, lambda ro: _read_long_term_gate(ro, today)))
+    if not ok:
+        return {"available": False, "market_date": today.isoformat(), "rules": [],
+                "note": f"the refusal log could not be read ({rules}); the rules that refuse a long_term buy "
+                        f"are unknown, not clear"}
+    account = getattr(state.venue_status, "account", None)
+    shown = []
+    for r in rules:
+        newest = r["newest"]
+        row = None
+        if newest is not None:
+            when = _parse_instant(newest["as_of"])
+            row = {"as_of": newest["as_of"],
+                   "age_s": (None if when is None else round(max(0.0, (now - when).total_seconds()), 1)),
+                   "detail": _without_account_id(newest["detail"], account),
+                   "names_long_term": _refusal_names_long_term(newest["detail"])}
+        shown.append({"rule_code": r["rule_code"], "plain": _refusal_plain(r["rule_code"]),
+                      "today": r["today"], "today_naming_long_term": r["today_naming_long_term"],
+                      "newest": row})
+    return {"available": True, "market_date": today.isoformat(), "rules": shown, "note": None}
+
+
 # ---- pnl: which unmatched sells are explained ----
 
 def _orphan_orders(orphans: list[dict], today: dt.date) -> list[dict[str, Any]]:
@@ -12878,6 +12951,9 @@ def create_app(state: DashboardState) -> FastAPI:
             "factors": factors,
             "binding_factor": binding_name,
             "verdict": verdict,
+            # P-3 (UIS-8): the risk rules that refuse a long_term buy, from the refusal ledger. The factors
+            # above are the news path; this is the gate the only strategy that trades faces.
+            "long_term_gate": _long_term_gate_payload(state, view, now),
             "chain_attempts": [
                 a.describe() for a in
                 (state.chain_router.last.attempts

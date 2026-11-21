@@ -1627,6 +1627,34 @@ function reachLine(bl){
   return s;
 }
 
+// P-3 (W2-PAGE, UIS-8, 21 Nov 2026): the panel explained the news funnel, which is not the gate the only strategy
+// that places paper orders faces. `/api/blockers` now serves `long_term_gate`: the newest refusal of each risk rule
+// that refuses a long_term buy (R6, R14, R15, R20, R21), read from the refusal ledger. It is drawn FIRST. A rule's
+// text is the engine's own, drawn through esc(). A refusal whose text names no strategy (R14, R15) says so: it is
+// never called a long_term refusal. An unreadable ledger is "unknown", never "no refusal".
+function longTermGateHtml(g){
+  const head='<div style="margin-bottom:6px;font-size:11.5px"><b>Why long_term did not buy</b> '
+    +'<span class="muted" style="font-size:10.5px">(the only strategy that places paper orders: the newest refusal '
+    +'of each risk rule it faces)</span></div>';
+  if(g===undefined||g===null)
+    return head+'<div class="muted" style="margin-bottom:8px;font-size:10.5px">the bot did not serve the long_term '
+      +'refusals (not served), so this page cannot say which rule is refusing it.</div>';
+  if(g.available!==true)
+    return head+`<div style="margin-bottom:8px;font-size:10.5px;color:var(--warn)">${esc(g.note||"the refusal log could not be read")}</div>`;
+  const rules=Array.isArray(g.rules)?g.rules:[];
+  const seen=rules.filter(r=>r&&r.newest);
+  if(!seen.length)
+    return head+'<div class="muted" style="margin-bottom:8px;font-size:10.5px">no refusal by '
+      +esc(rules.map(r=>r.rule_code).join(", ")||"any of these rules")+' is recorded in the ledger.</div>';
+  return head+seen.map(r=>{
+    const n=r.newest, when=n.as_of?etStamp(n.as_of):"an unrecorded time";
+    const age=n.age_s==null?"":" ("+durText(n.age_s)+" ago)";
+    const who=n.names_long_term?"":" \u2014 this refusal does not say which strategy it was for";
+    return `<div style="margin:4px 0;font-size:10.5px"><b>${esc(r.rule_code)}</b> `
+      +`<span class="muted">${esc(r.plain||"")} \u00b7 ${Number(r.today)||0} today \u00b7 newest ${esc(when)}${esc(age)}</span>`
+      +`<div class="muted">${esc(n.detail||"no detail was recorded")}${who}</div></div>`;
+  }).join("")+'<div style="margin-bottom:8px"></div>';
+}
 function renderBlockers(bl){
   const el=$("blockers"); if(!el) return;
   if(!bl){el.innerHTML='<div class="muted">no reading yet</div>';return}
@@ -1691,7 +1719,11 @@ function renderBlockers(bl){
       +(bl.verdict?`<div class="muted" style="margin-bottom:8px;font-size:10.5px">`
         +`${esc(bl.verdict)}</div>`:"")
     : "";
-  el.innerHTML = lead + rows + `<div class="muted" style="margin-top:7px;font-size:10.5px">`
+  // P-3: the gate long_term faces first; the news funnel is the shadow path.
+  const shadowPath='<div class="muted" style="margin:8px 0 6px;font-size:10.5px"><b>Shadow path (the news funnel).</b> '
+    +'A news-confidence score: news x flow x chart x data. long_term does not use it; it takes its direction from '
+    +'the opening-drive move rule.</div>';
+  el.innerHTML = longTermGateHtml(bl.long_term_gate) + shadowPath + lead + rows + `<div class="muted" style="margin-top:7px;font-size:10.5px">`
     + reachLine(bl) + `</div>` + chainAttemptsLine(bl) + chainCounterLine(bl);
 }
 
