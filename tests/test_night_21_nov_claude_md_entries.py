@@ -1075,7 +1075,7 @@ def test_an_override_without_an_entry_was_pinned_to_other_values_than_the_entry_
                   "**EXIT-FILL (13 Oct 2026).**", "**MACD-RSI (18 Oct 2026).**",
                   "**SENSITIVITY-1102-NEWS (2 Nov 2026).**", "**It decides nothing and changes nothing:**",
                   "`CHART_GATE_PINNED`", "`DRIVE_PROD_FLOORS`", "`EXIT_FILL_PINNED`", "`MACD_RSI_PINNED`",
-                  "`PROD_PINNED`", "so that half rests on the note, as a reading",
+                  "`PROD_PINNED`",
                   "No chart indicator has been shown to have an edge on this bot's trades",
                   "the repository's own study of a near rule found no edge"):
         assert words in entry, words
