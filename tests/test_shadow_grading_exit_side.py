@@ -134,3 +134,18 @@ def test_the_marker_agrees_with_what_resolve_due_will_grade(conn, book, tmp_path
     shadow_loop.resolve_due(conn, str(tmp_path), now=exit_at + dt.timedelta(minutes=1))
     row = shadow_db.load_shadow_predictions(conn)[0]
     assert row.resolved is True and row.graded_before_hold_ended is False
+
+
+# ---------------------------------------------------------------------------- V3: nearest, not latest and not earliest
+
+
+def test_an_early_snapshot_nearer_than_a_late_one_won(conn, book, tmp_path):  # noqa: F811
+    """Nearest by distance, inside the window. The earlier test has the nearer snapshot also the LATEST one, so a
+    grader that took the latest snapshot of the window (up to 900 s after the hold ended) passed it. Here the nearer
+    one is the EARLIER: 10 s before the due time against 100 s after it."""
+    exit_at = _pending(conn)
+    _write_book(book, at=exit_at - dt.timedelta(seconds=10), occ=OCC, bid=2.00, ask=2.40)    # nearest
+    _write_book(book, at=exit_at + dt.timedelta(seconds=100), occ=OCC, bid=5.00, ask=5.40)   # later, farther
+    shadow_loop.resolve_due(conn, str(tmp_path), now=exit_at + dt.timedelta(minutes=5))
+    row = shadow_db.load_shadow_predictions(conn)[0]
+    assert row.exit_price == 2.00 and row.exit_at == exit_at - dt.timedelta(seconds=10)
