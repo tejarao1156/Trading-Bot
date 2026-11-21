@@ -10,6 +10,7 @@ user-info and any fragment are left out.
 """
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import logging
 
@@ -148,15 +149,32 @@ def test_the_request_line_still_matches_the_session_checks_pattern(caplog):
     assert module._YAHOO_BARS.search(found.group(2)), "the old-source check reads host and path only"
 
 
-def test_the_redaction_is_installed_once_however_often_the_module_loads():
-    import importlib
+def test_the_redaction_is_installed_once_however_often_it_is_asked():
+    """Installing twice leaves one filter per logger. (An earlier version of this test reloaded the module
+    in this process: that REPLACED ``Fetcher`` with a second class, and ``offline_world`` -- which patches
+    the new class while the application holds the old one -- stopped working for every test after it: a
+    test of the quote overlay then dialled 17 real news hosts. The reload is done in a subprocess below.)"""
+    for name in fetch_module._REDACTED_LOGGERS:
+        fetch_module._redact_httpx_queries()
+        marked = [f for f in logging.getLogger(name).filters if getattr(f, "tbot_redacts_queries", False)]
+        assert len(marked) == 1, (name, len(marked))
 
-    import tbot.data.fetch as module
-    marked = [f for f in logging.getLogger("httpx").filters if getattr(f, "tbot_redacts_queries", False)]
-    assert len(marked) == 1
-    importlib.reload(module)
-    marked = [f for f in logging.getLogger("httpx").filters if getattr(f, "tbot_redacts_queries", False)]
-    assert len(marked) == 1, "a reload stacked a second filter"
+
+def test_a_reload_of_the_fetch_module_stacked_a_second_filter():
+    import subprocess
+    import sys
+
+    code = (
+        "import importlib, logging\n"
+        "import tbot.data.fetch as f\n"
+        "importlib.reload(f)\n"
+        "importlib.reload(f)\n"
+        "print(sorted((n, sum(1 for x in logging.getLogger(n).filters\n"
+        "                     if getattr(x, 'tbot_redacts_queries', False))) for n in f._REDACTED_LOGGERS))\n")
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=180,
+                          check=False)
+    counts = ast.literal_eval(done.stdout.strip().splitlines()[-1])     # a list of (name, count) pairs
+    assert counts and all(count == 1 for _name, count in counts), (done.stdout, done.stderr)
 
 
 @pytest.mark.parametrize("text, expected", [
