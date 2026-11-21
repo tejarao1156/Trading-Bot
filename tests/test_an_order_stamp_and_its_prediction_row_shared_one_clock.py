@@ -13,13 +13,20 @@ This file runs the real ``Engine`` and the real writers (``record_order`` throug
 ``record_forward_cycle`` for the prediction row, ``strategy_outcomes_since_version`` for the reader) and
 asserts the one property: the stamp of the order and the stamp of the row are the same instant, and
 LEARN-3 reads the lot as filled.
+
+**The brokers here report a send time** (``order_timing``, PAPER-3), 12 s after the cycle clock, and the
+order is recorded the way the application's hook records it (``_order_timing_of`` -> ``record_order(
+timing=...)``). Review M9 (21 Nov 2026): without that the test never exercised the one change PAPER-3
+could make wrong, ``occurred_at`` taken from ``timing["sent_at"]``, and that mutant survived it.
 """
 from __future__ import annotations
 
 import datetime as dt
+import json
 
 import pytest
 
+from tbot import app as app_module
 from tbot.broker.simulator import SimulatedBroker
 from tbot.data.chain import ChainSnapshot
 from tbot.engine import Engine
@@ -59,11 +66,22 @@ class _Wall:
         return self.t
 
 
+SENT_AT = OPEN + dt.timedelta(seconds=12)
+
+
+class _TimedSimulator(SimulatedBroker):
+    """The simulator, reporting a send time 12 s after the cycle clock, as the live adapter does."""
+
+    def order_timing(self, order_id):
+        return {"sent_at": SENT_AT.isoformat(), "terminal_at": (SENT_AT + dt.timedelta(seconds=2)).isoformat(),
+                "venue_status": "filled", "rested_s": 2.0}
+
+
 class _SlowVenue:
     """The simulator, but ``submit`` takes 12 seconds of wall time to reach the (simulated) venue."""
 
     def __init__(self, wall: _Wall) -> None:
-        self._inner = SimulatedBroker(clock=OPEN)
+        self._inner = _TimedSimulator(clock=OPEN)
         self.wall = wall
 
     def submit(self, intent, key):
@@ -83,7 +101,8 @@ def _one_cycle(conn, broker):
                     broker=broker, config=config, fetch_news=lambda _now: [],
                     fetch_chain=lambda _now: snap, propose=lambda *_: [lt],
                     exit_rules=ExitRules(), dry_run=False, marks=dict,
-                    on_order=lambda order: record_order(conn, order))
+                    on_order=lambda order: record_order(
+                        conn, order, timing=app_module._order_timing_of(broker, order)))
     result = engine.tick(OPEN)
     filled = [o for o in result.orders if not (o.intent.meta or {}).get("exit")]
     assert len(filled) == 1 and filled[0].fills, result.errors
@@ -100,14 +119,17 @@ def _one_cycle(conn, broker):
 
 def _stamps(conn, row):
     event = conn.execute(
-        "SELECT occurred_at FROM order_events WHERE seq = 0 ORDER BY event_id LIMIT 1").fetchone()
+        "SELECT occurred_at, payload_json FROM order_events WHERE seq = 0 ORDER BY event_id LIMIT 1"
+    ).fetchone()
+    payload = json.loads(event["payload_json"])
+    assert payload["timing"]["sent_at"] == SENT_AT.isoformat(), "premise: the send time rode in the payload"
     order_at = dt.datetime.fromisoformat(event["occurred_at"])
     row_at = dt.datetime.fromisoformat(row["cycle_at"])
     return order_at, row_at
 
 
 def test_an_order_stamp_and_its_prediction_row_shared_one_clock(conn):
-    result, row = _one_cycle(conn, SimulatedBroker(clock=OPEN))
+    result, row = _one_cycle(conn, _TimedSimulator(clock=OPEN))
 
     order_at, row_at = _stamps(conn, row)
 
@@ -134,7 +156,7 @@ def test_a_slow_send_did_not_move_the_orders_stamp_off_the_cycle_clock(conn):
 def test_an_order_stamped_by_the_wall_clock_made_every_row_unfilled(conn):
     """The mistake M-9 must not make, shown: move ``occurred_at`` to a send time 12 s later and LEARN-3
     reads the same lot as unfilled and counts zero trades."""
-    _result, row = _one_cycle(conn, SimulatedBroker(clock=OPEN))
+    _result, row = _one_cycle(conn, _TimedSimulator(clock=OPEN))
     later = (OPEN + dt.timedelta(seconds=12)).isoformat()
     conn.execute("UPDATE order_events SET occurred_at = ? WHERE seq = 0", (later,))
     conn.commit()
