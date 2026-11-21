@@ -854,3 +854,16 @@ def test_the_big_move_modules_name_no_real_data_folder():
         text = Path(module.__file__).read_text(encoding="utf-8")
         for banned in (".trading-bot", "Path.home", "expanduser", "os.environ"):
             assert banned not in text, (module.__name__, banned)
+
+
+def test_a_partly_read_day_said_found_none(tmp_path):
+    """D1 of the second verification: ``_coverage_phrase`` dropped ``coverage.detail`` for a ``ran`` row, so a day whose 1-minute
+    scale was unknown (no sigma5m move read) said "found none"."""
+    detail = "the 1-minute scale was unknown: no sigma5m move was read"
+    text = "\n".join(er.big_move_lines([], _cov(detail=detail)))
+    assert "sigma5m move was read" in text and "found none" not in text, text
+    assert "pct30m" in text or "5%" in text, "the trigger that WAS read is named"
+    with_moves = "\n".join(er.big_move_lines([_row()], _cov(moves=1, detail=detail)))
+    assert "sigma5m move was read" in with_moves, with_moves
+    plain = "\n".join(er.big_move_lines([], _cov()))
+    assert "found none" in plain and "sigma5m" not in plain

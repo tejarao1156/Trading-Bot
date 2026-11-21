@@ -2666,7 +2666,8 @@ def _coverage_phrase(coverage: Any, *, unread: bool) -> str:
                 "measured zero")
     if coverage.status == "ran":
         bars = "" if coverage.tape_rows is None else f" and read {coverage.tape_rows} stored bars"
-        return f"the pass ran{bars}"
+        note = f"; {coverage.detail}" if coverage.detail else ""
+        return f"the pass ran{bars}{note}"
     if coverage.status == "no_tape":
         why = f": {coverage.detail}" if coverage.detail else ""
         return f"not covered, no usable stored tape{why}; no move is claimed either way"
@@ -2687,6 +2688,10 @@ def big_move_lines(moves: Sequence[Any] | None, coverage: Any = None, *, coverag
     where = _coverage_phrase(coverage, unread=coverage_unread)
     if not moves:
         if coverage is not None and coverage.status == "ran" and not coverage_unread:
+            if coverage.detail:
+                # the pass left a note (for example: the 1-minute scale was unknown, so the sigma5m trigger was never read):
+                # "found none" would claim more than was read
+                return [f"{head}: no 5%-in-30-minutes move on this day, and a partly read day ({where})."]
             return [f"{head}: no big fast move on this day ({where} and found none)."]
         return [f"{head}: no big fast move recorded for this day ({where})."]
     clean = sum(1 for m in moves if m.quality == "clean")
