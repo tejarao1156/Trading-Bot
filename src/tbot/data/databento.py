@@ -441,13 +441,13 @@ class DatabentoClient:
                     estimate: float) -> tuple[Any, ...]:
         """The columns every ledger row for one request shares.
 
-        The window is written as aware UTC text (:func:`ledger_stamp`). What is SENT is not
+        The window is written as aware UTC text (:func:`_ledger_stamp`). What is SENT is not
         touched: the request's fingerprint names the cache file, and a different parameter
         spelling would re-buy a download already held.
         """
         return (endpoint, _fingerprint(endpoint, params), params.get("dataset"),
                 params.get("schema"), str(params.get("symbols", ""))[:200],
-                ledger_stamp(params.get("start", "")), ledger_stamp(params.get("end", "")),
+                _ledger_stamp(params.get("start", "")), _ledger_stamp(params.get("end", "")),
                 estimate, estimate * self._margin)
 
     def _insert_refused(self, row: tuple[Any, ...], detail: str) -> None:
@@ -708,7 +708,7 @@ def _human(nbytes: float) -> str:
     return f"{nbytes / 1e6:.1f} MB"
 
 
-def ledger_stamp(value: Any) -> str:
+def _ledger_stamp(value: Any) -> str:
     """One end of a request window as the ledger records it: aware UTC text.
 
     DATA-9 (20 Nov 2026): 24 of 125 windows in ``databento_spend`` had no zone. Ids 1-6 are
