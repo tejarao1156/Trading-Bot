@@ -26,6 +26,7 @@ from tests.eod_review_fixture import (
     add_capability,
     add_prediction,
     add_rejection,
+    fixture_log,
     make_ledger,
     prediction,
     seed,
@@ -144,7 +145,8 @@ def test_a_same_day_rerun_dropped_the_recorded_change(tmp_path):
     data.mkdir()
     make_ledger(data / "tbot.sqlite3")
     out = tmp_path / "out"
-    base = ["--date", "2026-11-18", "--data-dir", str(data), "--out-dir", str(out)]
+    base = ["--date", "2026-11-18", "--data-dir", str(data), "--out-dir", str(out),
+            "--log", str(fixture_log(tmp_path))]
     when = dt.datetime(2026, 11, 18, 17, 30, tzinfo=ET)
     wanted = er.Change("macd_rsi", "macd_rsi_rsi_low", when, "revert if net is below zero")
     assert script.main([*base, "--record-change", "macd_rsi", "macd_rsi_rsi_low", when.isoformat(),
@@ -166,7 +168,8 @@ def test_a_previous_days_change_was_not_carried_and_retire_did_not_remove_it(tmp
     earlier = er.Change("signal_desk", "signal_desk_macd_cross_floor", dt.datetime(2026, 11, 17, 17, 30, tzinfo=ET),
                         "revert if net is below zero")
     (out / "2026-11-17.md").write_text("# earlier\n\n" + er.render_changes([earlier]) + "\n", encoding="utf-8")
-    base = ["--date", "2026-11-18", "--data-dir", str(data), "--out-dir", str(out)]
+    base = ["--date", "2026-11-18", "--data-dir", str(data), "--out-dir", str(out),
+            "--log", str(fixture_log(tmp_path))]
     assert script.main(base, now=AFTER_CLOSE) == 0
     assert er.parse_changes((out / "2026-11-18.md").read_text(encoding="utf-8")) == [earlier]
     assert "signal_desk_macd_cross_floor" in (out / "2026-11-18.md").read_text(encoding="utf-8")
@@ -466,7 +469,8 @@ def test_the_default_day_was_not_the_last_closed_session(tmp_path):
              (dt.datetime(2026, 11, 21, 12, 0, tzinfo=ET), "2026-11-20.md")]
     for now, name in cases:
         out = tmp_path / f"out-{name}-{now.day}"
-        assert script.main(["--data-dir", str(data), "--out-dir", str(out)], now=now) == 0
+        assert script.main(["--data-dir", str(data), "--out-dir", str(out), "--log", str(fixture_log(tmp_path))],
+                           now=now) == 0
         assert [p.name for p in out.iterdir()] == [name], (now, name)
 
 
@@ -481,8 +485,8 @@ def test_a_failing_trades_view_took_the_report_down(tmp_path, monkeypatch):
 
     monkeypatch.setattr("tbot.web.trades_view.build_day", boom)
     out = tmp_path / "out"
-    assert script.main(["--date", "2026-11-18", "--data-dir", str(data), "--out-dir", str(out)],
-                       now=AFTER_CLOSE) == 0
+    assert script.main(["--date", "2026-11-18", "--data-dir", str(data), "--out-dir", str(out),
+                        "--log", str(fixture_log(tmp_path))], now=AFTER_CLOSE) == 0
     assert "trades by kind: the view failed (RuntimeError)" in (out / "2026-11-18.md").read_text(encoding="utf-8")
 
 
