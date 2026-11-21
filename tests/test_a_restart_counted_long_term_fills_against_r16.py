@@ -237,6 +237,21 @@ def test_an_unreadable_long_term_view_seeded_the_old_stricter_number(ledger, cap
                for r in caplog.records), [r.getMessage() for r in caplog.records]
 
 
+def test_an_untagged_buy_was_left_out_of_the_restart_seed(ledger):
+    """The other half of "unknown is not long_term" (verifier note 3, mutant R2-c survived): an order
+    with NO ``meta.strategy`` is not in the ``long_term_fills`` view, so the seed counts it, as the live
+    path would have (``_record_entry`` leaves out only an order tagged ``long_term``). A seed that read an
+    untagged buy as long_term would hand the other proposers back a budget and a trade they had spent."""
+    _order(ledger, 1, DRIVE_OCC, EARLIER, strategy=None, price=4.80)
+    _order(ledger, 2, LT_OCC, EARLIER + dt.timedelta(minutes=5), strategy=LONG_TERM, price=5.00)
+
+    engine = _restart(ledger)
+
+    assert engine._entries_by_day.get(OPEN.date(), 0) == 1, "the untagged buy was left out of the count"
+    assert engine.spent_today(OPEN) == pytest.approx(480.0), (
+        f"the untagged $480 buy was read as long_term and left out of the budget: {engine.spent_today(OPEN)}")
+
+
 def test_the_boot_log_line_says_what_was_left_out(ledger, caplog):
     """The recovery line names the long_term entries it left out, so a reader can see the
     seed and the live counter agree."""
