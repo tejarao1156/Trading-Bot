@@ -7402,10 +7402,12 @@ function globalAlerts(D){
   // N24 (20 Nov 2026): the strip named the fault and not its cause or its cost. It now says WHY (the
   // server's own `age_reason`, or that none was served) and WHAT IT STOPS: new entries (R9 refuses an
   // order priced off a book older than its limit) and, for a held lot, that its exit needs a fresh
-  // printed bid of that contract, which the held read supplies one contract at a time.
+  // printed bid of that contract. P6 (review, 21 Nov 2026): the held read is ONE batched request for every held
+  // lot that lacks a fresh quote, sent only while `held_read_mode` is act (not "one contract at a time").
   const deadFeedStops=" What it stops: new entries (R9 refuses an order priced off a book older than its limit). "
-    +"A held long_term lot is sold only off a fresh printed bid of its own contract, read one contract at a time "
-    +"when the chain has none: see \"A HELD LOT CANNOT BE SOLD NOW\" if one cannot be read.";
+    +"A held long_term lot is sold only off a fresh printed bid of its own contract. When the chain has none, the bot "
+    +"sends one request for all held lots that need a quote, only while held_read_mode is act. "
+    +"See \"A HELD LOT CANNOT BE SOLD NOW\" if a lot still has none.";
   if(st&&st.market_open===true){
     if(!mk||!mk.available)
       out.push({head:"DEAD FEED",cls:"dead",link:"paper",

@@ -285,3 +285,21 @@ __out={{home:h, equity: __els['account'].innerHTML}};
     unserved = drawn(None)
     for where in ("home", "equity"):
         assert "live" not in unserved[where], (where, "an unknown stamp was drawn as live")
+
+
+# ============================================================ P6: the DEAD FEED text said "one contract at a time"
+def test_the_dead_feed_text_said_the_held_read_is_one_contract_at_a_time(tmp_path):
+    """The held read is ONE batched request for every held lot that lacks a fresh quote, and it runs only while
+    `held_read_mode` is act (HELD-WATCH-ACT; `data/webull_held_read.py`: "ONE batched option-snapshot request")."""
+    held_read = (ROOT / "src" / "tbot" / "data" / "webull_held_read.py").read_text(encoding="utf-8")
+    assert "ONE batched option-snapshot request" in held_read, "the held read changed; re-read the strip text"
+    out = _run(tmp_path, f"""
+const D={{st:{{market_open:true, run_state:"live", live:true}}, dd:{{available:true}}, wb:{{halted:false}},
+         mk:{js({"available": True, "stale": True, "data_age_s": 1770.0, "age_at_least_s": 2459.0,
+                  "age_is_measured": True, "age_reason": "held since the last fetch"})}, pos:[]}};
+__out=globalAlerts(D).filter(a=>a.head==="DEAD FEED").map(a=>a.text);
+""")
+    (text,) = out
+    assert "one contract at a time" not in text, text
+    assert "one request for all held lots that need a quote" in text, text
+    assert "only while held_read_mode is act" in text, text
