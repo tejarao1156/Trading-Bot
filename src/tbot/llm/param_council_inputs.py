@@ -41,8 +41,10 @@ section 2).
 
 **``long_term`` is the one strategy read more narrowly (L-5 (b), 21 Nov 2026).** Its rows
 count only when a filled entry order of that strategy exists for the same contract within
-:data:`ENTRY_MATCH_TOLERANCE_S` of the row's ``cycle_at`` (LEARN-3: the tuner's own sample
-since 20 Nov), and only from the strategy's current ``strategy_parameter_version`` start
+:data:`ENTRY_MATCH_TOLERANCE_S` of the row's ``cycle_at`` (LEARN-3: the tuner's own sample from
+Mon 23 Nov 2026 16:00 ET, the first tuner pass after the 20/21 Nov go-live restart, as
+``tbot.learning.tier_promotion`` dates it; this reader's own cut starts at the sidecar restart that loads
+it, which is a different instant), and only from the strategy's current ``strategy_parameter_version`` start
 when it has one (the cut ``strategy_outcomes_since_version`` makes, and the one the
 19 Nov 2026 break rests on, GR-5). Both cuts are this module's own read-only SQL, written
 beside the tuner's rather than imported from it. Rows exist but the order ledger cannot be

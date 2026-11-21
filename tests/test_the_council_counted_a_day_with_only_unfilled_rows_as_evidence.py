@@ -178,3 +178,17 @@ def test_the_proposals_own_time_still_cut_the_days(ledger):
 def test_the_entry_match_tolerance_is_the_learners(ledger):
     """The reader may not import ``tbot.learning``; its copy of the tolerance is held equal here."""
     assert param_council_inputs.ENTRY_MATCH_TOLERANCE_S == tier_promotion.ENTRY_MATCH_TOLERANCE_S
+
+
+def test_the_council_docstring_dated_the_filled_entry_cut_differently_from_the_learner():
+    """Review L6 (21 Nov 2026): the council's module docstring said the filled-entry definition is the
+    tuner's own sample "since 20 Nov", while the learner's docstrings (and the test that pins them) date it
+    from Mon 23 Nov 2026 16:00 ET, the first tuner pass after the go-live restart. The council's own cut takes
+    effect at the sidecar restart that loads it, which is not that instant: the docstring says both."""
+    council = " ".join((param_council_inputs.__doc__ or "").split())
+    learner = " ".join((tier_promotion.strategy_outcomes_since_version.__doc__ or "").split())
+    date = "Mon 23 Nov 2026 16:00 ET"
+    assert date in learner, "the learner no longer dates the break: this test follows it"
+    assert date in council, "the council docstring does not give the learner's date"
+    assert "since 20 Nov" not in council, "the council docstring still dates the break from 20 Nov"
+    assert "sidecar restart" in council, "the council docstring does not say when its own cut starts"
