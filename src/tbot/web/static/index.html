@@ -5344,12 +5344,34 @@ function mrBid(r,which){
   if(v==null) return r.occ_symbol?"pending":"—";
   return money(v);
 }
+// P-7 (W2-PAGE, UI-N19, 21 Nov 2026): a bar's `outcome` is the LATEST cycle's word, so a bar that priced a contract
+// at first and found none later read "no-contract" beside a shadow trade taken from the same bar. The server joins the
+// bar to its shadow rows (`r.shadow`: a list, [] when none, null when they could not be read, absent on an older
+// server). The page words the outcome accordingly and draws every row under the bar. The outcome word below is the
+// one app.py writes (tests/test_p21w2_macd_rsi_shadow_join.py reads it off the code).
+const MR_NO_CONTRACT="no-contract";
+function mrOutcomeText(r){
+  const detail=r.outcome_detail?" \u2014 "+String(r.outcome_detail):"";
+  if(r.outcome!==MR_NO_CONTRACT||r.shadow===undefined) return String(r.outcome==null?"none":r.outcome)+detail;
+  const head="no contract at the last look";
+  if(r.shadow===null) return head+"; the shadow record could not be read"+detail;
+  return head+(r.shadow.length?"; a contract passed earlier (below)":"")+detail;
+}
+function mrShadowRows(r){
+  if(!Array.isArray(r.shadow)||!r.shadow.length) return "";
+  return r.shadow.map(s=>{
+    const graded=s.resolved?`${String(s.resolution||"unknown")}${s.pnl_dollars==null?"":" "+money(s.pnl_dollars)}`:"not graded yet";
+    const refused=s.risk_allowed===false?` (the risk rules would have refused it: ${String(s.refusing_rule||"a rule")})`:"";
+    return `<tr class="mr-shadow"><td colspan="13" class="muted" style="font-size:10.5px">shadow trade of this bar, `
+      +`${esc(mrHM(s.cycle_at))}: ${esc(occLabel(s.occ_symbol))} at ${s.entry_price==null?"an unrecorded price":esc(money(s.entry_price))}; `
+      +`${esc(graded)}${esc(refused)}</td></tr>`;
+  }).join("");
+}
 function mrRow(r){
   const st=String(r.status==null?"":r.status);
   const cls=st==="signal"?"mr-signal":(st==="flat-ignored"?"mr-flat":"");
   const side=r.side?String(r.side).toUpperCase():"—";
-  const outcome=String(r.outcome==null?"none":r.outcome)
-    +(r.outcome_detail?" — "+String(r.outcome_detail):"");
+  const outcome=mrOutcomeText(r);
   const hist=r.hist==null?"—":mrSigned(r.hist,3)
     +(r.hist_prev==null?"":" (prev "+mrSigned(r.hist_prev,3)+")");
   const move=r.move_pct==null?"—":mrSigned(r.move_pct,2)+"%";
@@ -5359,7 +5381,8 @@ function mrRow(r){
     +`<td>${esc(side)}</td><td>${esc(mrNum(r.rsi,1))}</td><td>${esc(hist)}</td>`
     +`<td>${esc(mrNum(r.adx,1))}</td><td>${esc(move)}</td><td>${esc(mult)}</td>`
     +`<td>${esc(outcome)}</td><td>${esc(mrGrade(r,"30m"))}</td><td>${esc(mrGrade(r,"60m"))}</td>`
-    +`<td>${esc(mrBid(r,"30m"))}</td><td>${esc(mrBid(r,"60m"))}</td></tr>`;
+    +`<td>${esc(mrBid(r,"30m"))}</td><td>${esc(mrBid(r,"60m"))}</td></tr>`
+    +mrShadowRows(r);
 }
 function renderMacdRsiRows(d){
   const tb=$("macdrsi-rows"); if(!tb) return;

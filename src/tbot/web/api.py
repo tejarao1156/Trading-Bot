@@ -5200,10 +5200,61 @@ def _macd_rsi_rows(ro: sqlite3.Connection,
     counted = ro.execute("SELECT COUNT(*) FROM macd_rsi_bar WHERE day = ?",
                          (day.isoformat(),)).fetchone()[0]
     rows = read_day(ro, day)
+    _attach_macd_rsi_shadow_rows(ro, rows, day)
     if len(rows) < counted:
         return rows, (f"The ledger holds {counted} bar rows for {day.isoformat()}. "
                       f"The bot could read only {len(rows)}.")
     return rows, None
+
+
+_MACD_RSI_SHADOW_AFTER_CLOSE_S = 300.0
+"""A shadow row belongs to a bar if it was written from the bar's open to this long after its close."""
+
+
+def _attach_macd_rsi_shadow_rows(ro: sqlite3.Connection, rows: list[dict[str, Any]], day: dt.date) -> None:
+    """Give each bar row its ``shadow`` list: the ``shadow_prediction`` rows of ``signal = 'macd_rsi'`` taken from it
+    (P-7, UI-N19, 21 Nov 2026). A read-time join, no schema change.
+
+    ``macd_rsi_bar.outcome`` is the LATEST cycle's word, so a bar whose first cycle priced a contract and whose
+    later cycle found none read "no-contract" beside a closed shadow trade of that very bar. A shadow row is a
+    bar's if it is for the bar's contract and was written from the bar's open to five minutes after its close;
+    a row that fits two bars (the windows overlap) goes to ONE, the latest bar that had already closed. Every row
+    is served. A bar that named no contract has nothing to join on: ``[]``. If the shadow table cannot be read the
+    list is ``None``, never ``[]``: unknown is not empty. Never raises."""
+    try:
+        got = ro.execute(
+            "SELECT cycle_at, occ_symbol, entry_price, risk_allowed, refusing_rule, resolved, resolution, "
+            "pnl_dollars, pnl_pct, exit_price, exit_at FROM shadow_prediction "
+            "WHERE market_date = ? AND signal = 'macd_rsi' ORDER BY cycle_at, id", (day.isoformat(),)).fetchall()
+    except sqlite3.Error as exc:
+        log.warning("the MACD/RSI shadow rows could not be read: %s", exc)
+        for r in rows:
+            r["shadow"] = None
+        return
+    bars: list[tuple[dict[str, Any], dt.datetime, dt.datetime]] = []
+    for r in rows:
+        r["shadow"] = []
+        opened, closed = _parse_instant(r.get("bar_ts")), _parse_instant(r.get("closes_at"))
+        if r.get("occ_symbol") and opened is not None and closed is not None:
+            bars.append((r, opened, closed))
+    after = dt.timedelta(seconds=_MACD_RSI_SHADOW_AFTER_CLOSE_S)
+    for g in got:
+        when = _parse_instant(g["cycle_at"])
+        if when is None:
+            continue
+        fits = [(r, o, c) for r, o, c in bars
+                if r["occ_symbol"] == g["occ_symbol"] and o <= when <= c + after]
+        if not fits:
+            continue
+        closed_before = [f for f in fits if f[2] <= when]
+        owner = max(closed_before, key=lambda f: f[2])[0] if closed_before else min(fits, key=lambda f: f[1])[0]
+        exit_at = _parse_instant(g["exit_at"])
+        owner["shadow"].append({
+            "cycle_at": when.astimezone(ET).isoformat(), "occ_symbol": g["occ_symbol"],
+            "entry_price": g["entry_price"], "risk_allowed": bool(g["risk_allowed"]),
+            "refusing_rule": g["refusing_rule"], "resolved": bool(g["resolved"]), "resolution": g["resolution"],
+            "pnl_dollars": g["pnl_dollars"], "pnl_pct": g["pnl_pct"], "exit_price": g["exit_price"],
+            "exit_at": None if exit_at is None else exit_at.astimezone(ET).isoformat()})
 
 
 def _macd_rsi_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
