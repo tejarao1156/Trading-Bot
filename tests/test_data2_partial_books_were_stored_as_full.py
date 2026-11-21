@@ -197,7 +197,7 @@ def test_the_old_columns_of_a_history_row_moved(tmp_path):
     assert row[12:] == ("session", None)
 
 
-def test_an_upsert_of_the_same_snapshot_kept_the_first_scope(tmp_path):
+def test_an_upsert_of_the_same_snapshot_did_not_refresh_the_scope(tmp_path):
     """The key is the snapshot's own; recording it again (a retry, a restart) refreshes every column,
     these two included, and never makes a second row."""
     conn = _ledger(tmp_path)
@@ -206,7 +206,8 @@ def test_an_upsert_of_the_same_snapshot_kept_the_first_scope(tmp_path):
     assert record_snapshot(conn, dataclasses.replace(snap, book_scope="partial"), _asof(snap))
     rows = _stored(conn, "chain_summary")
     assert len(rows) == 1 and rows[0]["book_scope"] == "partial"
-    assert len(_stored(conn, "gex_levels")) == 1
+    gex = _stored(conn, "gex_levels")
+    assert len(gex) == 1 and gex[0]["book_scope"] == "partial", "the GEX upsert kept the first scope"
 
 
 # ============================================================ the option book
