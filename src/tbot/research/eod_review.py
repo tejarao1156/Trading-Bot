@@ -1516,20 +1516,23 @@ def _act_bar_holds_every_view(settings: Mapping[str, Any]) -> str | None:
 
 
 def _desk_shadow_bar_state(settings: Mapping[str, Any]) -> str:
-    """The desk's own shadow bar (DESK-SHADOW-BAR, 18 Nov 2026), said as the settings read. It is a setting
-    and a record-only one: a view under the act bar that reaches it is written as a what-if row, never
-    ordered. The sentence used to say a shadow-only threshold "needs a code change"; it was built."""
-    switch = settings.get("signal_desk_shadow_bar_enabled")
-    bar = settings.get("signal_desk_shadow_act_threshold")
+    """The desk's own shadow bar (DESK-SHADOW-BAR, 18 Nov 2026), said as the settings read. It is a setting and a
+    record-only one: a view under the act bar that reaches it is written as a what-if row, never ordered. The
+    sentence used to say a shadow-only threshold "needs a code change"; it was built. The key names come from
+    ``tbot.learning.shadow`` (the guard ``tests/test_desk_shadow_bar_config.py`` lets those literals live only in the
+    files it lists)."""
+    from tbot.learning.shadow import DESK_SHADOW_BAR_KEY, DESK_SHADOW_ENABLED_KEY
+
+    switch = settings.get(DESK_SHADOW_ENABLED_KEY)
+    bar = settings.get(DESK_SHADOW_BAR_KEY)
     bar_text = f"{bar:g}" if isinstance(bar, int | float) and not isinstance(bar, bool) else "unread"
     if switch is True:
-        return (f"the desk's shadow bar is ON (signal_desk_shadow_act_threshold {bar_text}): a view under the act "
+        return (f"the desk's shadow bar is ON ({DESK_SHADOW_BAR_KEY} {bar_text}): a view under the act "
                 "bar that reaches it is already recorded as a what-if row, record only")
     if switch is False:
-        return ("the desk's shadow bar is OFF (signal_desk_shadow_bar_enabled false); turning it on is a setting "
-                f"that records those views as what-if rows from signal_desk_shadow_act_threshold "
-                f"{bar_text}, record only")
-    return ("the desk's shadow bar (signal_desk_shadow_bar_enabled and signal_desk_shadow_act_threshold) is a "
+        return (f"the desk's shadow bar is OFF ({DESK_SHADOW_ENABLED_KEY} false); turning it on is a setting "
+                f"that records those views as what-if rows from {DESK_SHADOW_BAR_KEY} {bar_text}, record only")
+    return (f"the desk's shadow bar ({DESK_SHADOW_ENABLED_KEY} and {DESK_SHADOW_BAR_KEY}) is a "
             "setting that records such views as what-if rows; its value was not read")
 
 
