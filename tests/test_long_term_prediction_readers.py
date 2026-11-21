@@ -229,12 +229,13 @@ strategy's tags to its table with ``prediction_table_for``)."""
 
 OWNER = "owner of the table"
 CUT = "cut by the strategy's parameter version"
+CUT_OWN = "cut by its own read of the strategy's parameter version"
 ONE_DAY = "reads one market date at a time"
 DISPLAY = "display only"
 OPEN = "pools both regimes today (open)"
 OTHER = "reads another strategy only"
 NO_OUTCOME = "reads no outcome and no risk_allowed"
-TREATMENTS = frozenset({OWNER, CUT, ONE_DAY, DISPLAY, OPEN, OTHER, NO_OUTCOME})
+TREATMENTS = frozenset({OWNER, CUT, CUT_OWN, ONE_DAY, DISPLAY, OPEN, OTHER, NO_OUTCOME})
 
 REVIEWED_READERS: dict[str, tuple[str, str]] = {
     "src/tbot/storage/shadow.py": (
@@ -267,10 +268,12 @@ REVIEWED_READERS: dict[str, tuple[str, str]] = {
         "Calls compute_eligibility for opening_drive only, so long_term rows are never asked for "
         "and 19 Nov 2026 does not matter to it."),
     "src/tbot/llm/param_council_inputs.py": (
-        OPEN,
-        "Counts the distinct days of resolved, risk-allowed long_term rows before a council proposal, "
-        "with no version window: a day before 19 Nov 2026 and a day after it count alike (GR-5 row "
-        "6). Advisory input only: the council never gates a trade."),
+        CUT_OWN,
+        "Counts the distinct days of long_term rows before a council proposal: only rows whose entry "
+        "order filled (LEARN-3), and only from the strategy's current parameter version on, read by "
+        "its own SQL because tbot.llm may not import the learner (L-5 (b); GR-5 row 6). Until the "
+        "go-live step writes the long_term version row, a day before 19 Nov 2026 and a day after it "
+        "count alike. Advisory input only: the council never gates a trade."),
     "src/tbot/llm/daily_review_inputs.py": (
         ONE_DAY,
         "funnel, confidence_refusals and shadow_fires read one market_date. The break matters only "
@@ -296,6 +299,16 @@ Modules GR-5 names that the scan does not (and so are not listed): ``shadow_auto
 nothing across days. Other ``long_term`` OUTCOME readers that do not touch this table
 (``recent_closed_trades`` over ``trade_postmortem``, the replay of the nightly rule loop) are GR-5
 section 4.2's, not this list's."""
+
+
+def _names_in_code(path: Path, needle: str) -> bool:
+    """Whether ``needle`` is in a non-prose string constant of the module (the syntax tree again)."""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    prose = {id(n.value) for n in ast.walk(tree)
+             if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)
+             and isinstance(n.value.value, str)}
+    return any(isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in prose
+               and needle in n.value for n in ast.walk(tree))
 
 
 def find_long_term_prediction_readers(root: Path) -> dict[str, set[str]]:
@@ -372,12 +385,17 @@ def test_a_reader_called_cut_by_the_version_did_not_go_through_the_version_cut()
             assert used & cutting, f"{path} is called CUT but calls no function that cuts: {used}"
         if treatment == OPEN:
             assert not used & cutting, f"{path} goes through the cut but is called OPEN: {used}"
+        if treatment == CUT_OWN:
+            assert not used & cutting, f"{path} is called CUT_OWN but imports the learner's cut"
+            assert _names_in_code(REPO / path, "strategy_parameter_version"), (
+                f"{path} is called CUT_OWN but never names the version table in code")
 
 
 def test_the_readers_that_still_pool_both_regimes_are_the_known_ones():
-    """The open list, pinned: GR-5 row 6 only. Closing one moves its entry to CUT in the same commit."""
+    """The open list, pinned: empty since L-5 (b) closed GR-5 row 6 (the council's day count). A reader
+    added as OPEN, or one that stops cutting, changes this list in the same commit."""
     open_ones = sorted(path for path, (treatment, _) in REVIEWED_READERS.items() if treatment == OPEN)
-    assert open_ones == ["src/tbot/llm/param_council_inputs.py"]
+    assert open_ones == []
 
 
 def test_the_reader_scan_reads_code_not_prose(tmp_path):
