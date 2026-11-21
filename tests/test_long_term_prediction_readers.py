@@ -221,6 +221,7 @@ TABLE_CONSTANTS = frozenset({"LONG_TERM_PREDICTION_TABLE", "LONG_TERM_SHADOW_TAB
 may not import the storage layer (``tbot.llm``) is found by its string, not its name."""
 OUTCOME_ACCESSORS = frozenset({"strategy_outcomes_since_version", "compute_eligibility",
                                "demotion_verdict", "propose_nudge", "prediction_table_for",
+                               "strategy_unfilled_what_if_since_version",
                                "_graded_rows", "_split_graded_rows"})
 """The shared functions that return a strategy's graded rows, or a number made from them, so a module
 that calls one reads ``long_term_prediction`` without naming it (``tier_promotion`` routes each
@@ -362,7 +363,8 @@ def test_a_reader_called_cut_by_the_version_did_not_go_through_the_version_cut()
     start at the strategy's parameter version. A module that reads the rows with its own SQL cannot be
     called cut, and one that goes through the cut cannot be called open."""
     cutting = {"strategy_outcomes_since_version", "compute_eligibility", "demotion_verdict",
-               "propose_nudge", "_graded_rows", "_split_graded_rows"}
+               "propose_nudge", "strategy_unfilled_what_if_since_version", "_graded_rows",
+               "_split_graded_rows"}
     found = find_long_term_prediction_readers(REPO)
     for path, (treatment, _sentence) in REVIEWED_READERS.items():
         used = {why.removeprefix("uses ") for why in found.get(path, set())}
