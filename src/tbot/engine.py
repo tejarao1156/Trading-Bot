@@ -4059,6 +4059,26 @@ class Engine:
                           "exit ladder this cycle", getattr(pos, "occ_symbol", "?"))
             return False
 
+    def _counts_in_the_long_term_envelope(self, pos) -> bool:
+        """Does ``pos`` count toward R21's envelope on the cost of the open ``long_term`` lots?
+
+        Like :meth:`_is_long_term_lot`, except for a hook that RAISES (PAPER-5, 21 Nov 2026). For the
+        exit dispatch "cannot tell" is the ordinary ladder; for a cap on what is committed it is the
+        lot counted: reading a lot the engine could not classify as zero cost is unknown read as zero,
+        and R15 counts it anyway. A hook that answers False (another strategy's lot) stays out, and
+        with no hook wired (the strategy off) nothing counts. The stricter reading acts only on a fault,
+        and only toward refusing a ``long_term`` entry."""
+        hook = self.long_term_lot
+        if hook is None:
+            return False
+        try:
+            return bool(hook(pos))
+        except Exception:
+            log.exception("long-term lot producer failed for %s; its cost is counted in the "
+                          "long_term envelope this candidate (unknown is not zero)",
+                          getattr(pos, "occ_symbol", "?"))
+            return True
+
     def flatten_window_min(self, now: dt.datetime) -> float:
         """The session-end flatten window in minutes before the close at ``now``: the exit
         ladder's own ``close_before_end_min``, lengthened by the release-aware rules
@@ -9060,7 +9080,7 @@ class Engine:
         # `held_cost_by_occ` (keyed one symbol at a time) without summing it here -- read fresh
         # for every candidate, exactly like `held_cost_by_occ` itself, never cached once a cycle.
         long_term_open_cost = sum(
-            p.cost_basis() for p in open_positions if self._is_long_term_lot(p)
+            p.cost_basis() for p in open_positions if self._counts_in_the_long_term_envelope(p)
         )
         return AccountState(
             equity=equity,
