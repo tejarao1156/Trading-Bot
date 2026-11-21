@@ -175,3 +175,26 @@ __out={{a, unread: __els['account'].innerHTML}};
     assert "$1,000.00" in drawn["a"].split("long_term per-contract cap")[1].split("</dd>")[0]
     assert "envelope $2,000.00" in drawn["a"]
     assert "long_term per-contract cap" in drawn["unread"] and "not available" in drawn["unread"]
+
+
+# ------------------------------------------------------------------ UI-N18
+def test_the_chart_factor_was_drawn_as_a_percent(tmp_path):
+    """The chart factor is a multiplier (1.05 = x1.05 on the product), not a share; "105%" read as a
+    probability above certainty."""
+    blockers = {"factors": [{"name": "chart", "value": 1.05, "why": "w"},
+                            {"name": "news", "value": 0.10, "why": "n"}],
+                "binding_factor": "news", "current_best": 0.1, "threshold": 0.33, "market_open": True}
+    out = _run(tmp_path, f"renderBlockers({js(blockers)}); __out=__els['blockers'].innerHTML;")
+    assert "x1.05" in out and "105%" not in out
+    assert "10%" in out, "an ordinary factor lost its percent"
+
+
+def test_the_changes_column_was_clipped_and_the_link_was_default_blue(tmp_path):
+    box = {"tier": "shadow", "last_trade_at": None, "summary": {}, "open": [], "all": {"wins": [], "losses": []},
+           "trend": None, "potential": None}
+    out = _run(tmp_path, f"__out=strategyBoxHtml('opening_drive', {js(box)}, null, null);")
+    assert "grid-template-columns:1fr 150px" not in out, "the Changes column is still fixed at 150 px"
+    assert "minmax(150px" in out
+    assert "overflow-wrap:anywhere" in out, "a long change text can still overflow its column"
+    link = out[out.index("<a data-tab"):].split(">", 1)[0]
+    assert "color:var(--accent)" in link, "the LLM Console link is still the browser's default blue"

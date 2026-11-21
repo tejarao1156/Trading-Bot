@@ -1643,6 +1643,9 @@ function renderBlockers(bl){
     // Hoisted out of the template: a comparison on `name` inside `${}` is not
     // a value, but the escaping lint cannot tell and should not have to.
     const isNews=x.name==="news";
+    // UI-N18 (20 Nov 2026): the chart factor is a MULTIPLIER on the product (1.05 = x1.05), not a share:
+    // "105%" read as a probability above certainty.
+    const chartMult=x.name==="chart"&&x.value!=null&&Number(x.value)>1;
     if(pct==null){
       return `<div style="margin:4px 0">
         <div style="display:flex;align-items:center;gap:7px">
@@ -1659,7 +1662,7 @@ function renderBlockers(bl){
       <div style="display:flex;align-items:center;gap:7px">
         <span style="width:74px;font-size:11px;${weak?'color:#ff9d3d':''}">${esc(x.name)}</span>
         <div class="bar" style="flex:1"><i style="width:${Math.min(pct,100)}%;${weak?'background:#ff9d3d':''}"></i></div>
-        <span style="width:74px;text-align:right;font-size:11px">${pct}%</span></div>
+        <span style="width:74px;text-align:right;font-size:11px">${chartMult?"x"+Number(x.value).toFixed(2):pct+"%"}</span></div>
       ${x.why?`<div class="muted" style="font-size:10px;margin-left:81px">${esc(x.why)}</div>`:""}
       ${isNews?newsPathLine(bl):""}
       ${x.fix?`<div style="font-size:10px;margin-left:81px;color:#ff9d3d">${esc(x.fix)}</div>`:""}
@@ -5522,7 +5525,7 @@ function strategyBoxHtml(name,box,pp,atr){
     // thousand lines below): `data-tab` + a matching `href`, never a bare anchor. Lands on
     // the LLM Council tab's console table, not yet scrolled to this one strategy's own row --
     // that needs the per-strategy grouping Feature 6 builds.
-    +`<a data-tab="llm-council" href="#llm-council" style="font-size:10px">LLM Console →</a></div>`
+    +`<a data-tab="llm-council" href="#llm-council" style="font-size:10px;color:var(--accent)">LLM Console →</a></div>`
     +trendLineHtml(box.trend)
     +(box.tier==="paper"?"":whatIfTodayHtml(name,atr,box))
     +(box.features_note?`<div class="muted" style="font-size:9.5px">${esc(box.features_note)}</div>`:"")
@@ -5538,10 +5541,10 @@ function strategyBoxHtml(name,box,pp,atr){
     // fuller of the two, reads better than two lists that mostly repeat each
     // other (DASH-DEDUP, 13 Nov 2026).
     +`<div style="margin-top:4px"><b>Own closed trades (last 30 days)</b> ${tradeListHtml(box.all)}</div>`;
-  const changes=`<div><div class="muted" style="font-size:10px;font-weight:600">Changes</div>`
+  const changes=`<div style="overflow-wrap:anywhere"><div class="muted" style="font-size:10px;font-weight:600">Changes</div>`
     +changesColumnHtml(name,pp)+`</div>`;
   return `<div class="card" style="border:1px solid var(--line,#333);border-radius:6px;padding:8px;margin-bottom:8px">`
-    +`<div style="display:grid;grid-template-columns:1fr 150px;gap:10px">`
+    +`<div style="display:grid;grid-template-columns:1fr minmax(150px,240px);gap:10px">`
     +`<div>${main}</div>${changes}</div></div>`;
 }
 function strategyBoxesHtml(sbx,which,pp,atr){
