@@ -265,8 +265,11 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
          "price": 0.8, "venue": "simulator", "closed_at": "2026-09-22T09:32:41-04:00",
          "class": "explained", "today": False, "reason": "cross_venue",
          "held_at": ["webull"], "note": "n"}]}
+    # `market_open` is True here: this is the IN-SESSION fixture. The saved pre-UI-7 payload says
+    # False (it was captured after a close), and since UI-N5 (20 Nov 2026) the page reads that as
+    # "market closed" and drops the "Binding now" line.
     r["/api/blockers"] = {**r["/api/blockers"], "binding_factor": "news",
-                          "verdict": "News is the binding factor."}
+                          "verdict": "News is the binding factor.", "market_open": True}
     # UI-3: the Graphs tab's TSLA series. Not served in this fixture, which is
     # exactly what a bot process older than the endpoint answers (the page draws
     # "not served", never a line).

@@ -5042,8 +5042,12 @@ def _fee_basis_now() -> dict[str, Any]:
         return {
             "basis": str(basis) if basis is not None else None,
             "measured": bool(measured),
-            "venue_fee_per_contract": round(
-                float(getattr(sched, "venue_fee_per_contract", 0.0) or 0.0), 4),
+            # P4 (review, 21 Nov 2026): the rate is served only for a MEASURED basis. For the published
+            # schedule it is a default 0.0, not a reading, and the page drew "$0.00 a contract": unknown
+            # became zero. `None` says "no rate was established".
+            "venue_fee_per_contract": (
+                round(float(getattr(sched, "venue_fee_per_contract", 0.0) or 0.0), 4)
+                if measured else None),
             # The page prints THIS, so it can never say "measured" about a rate
             # the note beside it calls INFERRED. `measured` stays True (it is
             # pinned, and the enum's own naming is not this module's to change);
@@ -5201,10 +5205,14 @@ def _macd_rsi_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
     day = market_date(now)
     published = getattr(state, "macd_rsi", None)
     open_now = _regular_session_open(now)
+    # UI-N11 (20 Nov 2026): whether macd_rsi may place an order, from `macd_rsi_mode` ("act" or
+    # "shadow"; anything else is None, unknown). The block said "paper money" for a shadow strategy.
+    raw_mode = cfg.get("macd_rsi_mode", DEFAULTS.get("macd_rsi_mode"))
     out: dict[str, Any] = {
         "available": False, "why": "No cycle has published a MACD/RSI reading yet.",
         "state": None, "day": day.isoformat(), "rows": [], "rows_error": None,
         "age_s": None, "stale": False, "stale_why": None, "market_closed": not open_now,
+        "strategy_mode": raw_mode if raw_mode in ("act", "shadow") else None,
         "cycle_seconds": cycle_s, "computed_at": now.isoformat()}
 
     ok, got = _ro_read(state, lambda ro: _macd_rsi_rows(ro, day))
@@ -5418,20 +5426,25 @@ def _read_postmortems_or_fail(ro: sqlite3.Connection) -> dict[str, dict]:
     return rows
 
 
-def _manual_close_pending_requests(state: DashboardState) -> dict[str, str]:
+def _manual_close_pending_requests(state: DashboardState) -> dict[str, str] | None:
     """``{occ_symbol: requested_at}`` for every ``pending`` ``manual_close_request`` row, for the
     read-only badge and the Sell state ``/api/positions`` serves (OPERATOR-MANUAL-CLOSE, N16).
     Read on the dashboard's own private read-only connection (:func:`_ro_read`), never the shared
-    one, and without ``write_lock``: one SELECT of a few rows. ``{}`` on a read that fails, so an
-    unreadable table shows no badge rather than crashing the request.
+    one, and without ``write_lock``: one SELECT of a few rows.
+
+    ``None`` when the table could not be read (row 30a, 20 Nov 2026): it was ``{}``, which the page
+    drew as "no Sell is pending" on no evidence. With no ledger attached at all the answer is ``{}``:
+    the request table lives in the ledger, so nothing can be pending without one.
     """
     def read(ro: sqlite3.Connection) -> dict[str, str]:
         rows = ro.execute("SELECT occ_symbol, requested_at FROM manual_close_request "
                           "WHERE status = 'pending'").fetchall()
         return {str(r[0]): str(r[1]) for r in rows}
 
+    if state.conn is None:
+        return {}
     ok, result = _ro_read(state, read)
-    return result if ok else {}
+    return result if ok else None
 
 
 _MANUAL_CLOSE_DETAIL_MAX = 200
@@ -5474,8 +5487,19 @@ def _manual_close_requested_detail(state: DashboardState, now: dt.datetime) -> s
     return "recorded; the bot sends it when it next looks for requests"   # unknown: no claim
 
 
+def _manual_close_attempt_at(state: DashboardState, occ_symbol: str, sell_state: str | None) -> str | None:
+    """The time of the engine's last attempt for a lot whose Sell state is ``sent`` or ``failed``, as an
+    Eastern ISO stamp, else ``None`` (F-S8, 20 Nov 2026). The chip drew the REQUEST's time, so a Sell that
+    had been failing for ten minutes read like a fresh one. Only the attempt that decided the state."""
+    if sell_state not in _MANUAL_CLOSE_PHASES:
+        return None
+    attempt = (state.manual_close_attempts or {}).get(occ_symbol)
+    at = _aware_iso(attempt.get("at")) if isinstance(attempt, dict) else None
+    return at.astimezone(ET).isoformat() if at is not None else None
+
+
 def _manual_close_sell_state(state: DashboardState, occ_symbol: str,
-                             pending: dict[str, str], now: dt.datetime
+                             pending: dict[str, str] | None, now: dt.datetime
                              ) -> tuple[str | None, str | None, str | None]:
     """``(state, requested_at, detail)`` of one open lot's Sell, or all ``None`` (N16, slice 1).
 
@@ -5486,6 +5510,9 @@ def _manual_close_sell_state(state: DashboardState, occ_symbol: str,
     read (no known phase, no aware time, not a dict) says nothing about the sale: the state stays
     ``requested``. Unknown is not "sent".
     """
+    if pending is None:
+        return "unknown", None, ("the Sell request table could not be read, so this page cannot say "
+                                 "whether a Sell is pending")
     requested_text = pending.get(occ_symbol)
     if requested_text is None:
         return None, None, None
@@ -5849,7 +5876,11 @@ _SYNTHETIC_REFUSALS: dict[str, str] = {
     "LOSING_STREAK_HALT": "the losing-streak halt is standing, so nothing new is opened",
     "VENUE_FILL": "the venue reported a fill this process did not place",
     "VENUE_MISMATCH": "the book and the venue disagree about a position",
-    "EXIT_BLOCKED": "an exit or a standing sell could not be sent",
+    "EXIT_BLOCKED": ("an exit or a standing sell could not be sent, or a held lot had no fresh "
+                     "quote to sell on"),
+    # UIS-6 (20 Nov 2026): an entry order the venue finished with no fill. Written by
+    # `app._refusal_code` (hunk H1); the line sat under NO_CANDIDATE, "nothing worth buying".
+    "ENTRY_NOT_FILLED": "an entry order was sent and the venue filled nothing, so nothing was bought",
     "STALE_BOOK": "a position was held on an old option chain",
     "CALENDAR_STALE": ("the event calendar ran out of dates; it refused nothing, "
                        "but the list needs refreshing"),
@@ -6006,6 +6037,11 @@ def _orphan_orders(orphans: list[dict], today: dt.date) -> list[dict[str, Any]]:
     return list(groups.values())
 
 # ---- signals: what each signal read, and when ----
+
+# Signals whose strategy no longer exists, with the words the page draws beside them (UI-N12, 20 Nov
+# 2026). "Top picks, graded" lists every signal ever graded, and `strategy_space` (removed on 12 Nov
+# 2026) was drawn like a live pick. Its rows are history and stay in the ledger.
+_REMOVED_SIGNALS: dict[str, str] = {"strategy_space": "removed 12 Nov 2026"}
 
 _SIGNAL_LABELS: dict[str, str] = {
     "conviction": "News strength",
@@ -6757,6 +6793,14 @@ def _strategy_boxes_payload(
 
     long_term_box = _long_term_box(state, now)
     long_term_box["potential"] = carried.get("long_term")
+    # UIS-7 (20 Nov 2026): `carried` is built from the ranked-signals list, and the long_term proposer's
+    # pick is never a ranked signal (its `carried_by` is on the ORDER meta). So this was null on every
+    # cycle and the page drew "no candidate this cycle", an idle state, on 318 cycles of 20 Nov when the
+    # strategy proposed a contract. Unknown (never wired) is said as such, not as a quiet cycle.
+    if long_term_box["potential"] is None:
+        long_term_box["potential_note"] = (
+            "not wired: the long_term proposer's pick is not published to this page (the ranked-signal "
+            "list this box reads is the news and desk path's), so a quiet cycle and a missing feed look alike")
     long_term_box["tier"] = tiers.get("long_term", "paper")
 
     lab_books: dict[str, Any] = {}
@@ -6833,6 +6877,7 @@ def _shadow_payload(state: DashboardState, view: CycleView,
         last = r.resolved_to
         return {
             "signal": r.signal, "label": _signal_label(r.signal),
+            "removed": _REMOVED_SIGNALS.get(r.signal),
             "n": r.n, "effective_n": r.effective_n, "sessions": r.sessions,
             "verdict": "measured" if enough else "insufficient",
             # Below the floor no win/loss split exists on the wire at all, so
@@ -8803,28 +8848,27 @@ _SWITCH_WHAT: dict[str, str] = {
         "One-sided re-fire: a re-entry on the side the last fire was taken needs the move to have "
         "EXTENDED; a fade toward the open is momentum draining and is refused. Off puts back the "
         "symmetric rule (any change of the move counts as new). Paper only; prod runs it off."),
+    # A TEMPLATE, filled from the running configuration by `_macd_rsi_switch_text` (UI-N8, 20 Nov
+    # 2026). It typed in "09:35 to 15:00 ET", "(10) entries each day", "macd_rsi_min_dte (5)", a $30
+    # target and "the Tesla report of 21 Oct 2026" while the rows said 15 entries and a window to
+    # 15:55. Written in ASD-STE100 (tests/test_macd_rsi_config.py checks the sentences).
     "macd_rsi_enabled": (
-        "MACD/RSI master switch. It runs the operator's reversal rule on paper money only. "
-        "From 09:35 to 15:00 ET, the rule reads the newest closed five-minute TSLA bar. The "
-        "rule buys a CALL when RSI(14) is at or below macd_rsi_rsi_low. For a CALL, the MACD "
-        "histogram must also be below zero and must have just started to rise. The rule buys "
-        "a PUT when the opposite is true. The rule ignores a reading when ADX(14) is below "
-        "macd_rsi_adx_flat. It records that reading as flat-ignored. The rule chooses a "
-        "contract with at least macd_rsi_min_dte (5) calendar days to expiry. It makes at "
-        "most macd_rsi_max_fires_per_day (10) entries each day. The bot sells a MACD/RSI lot "
-        "when a fresh, printed bid reaches the price paid plus macd_rsi_take_profit_dollars. "
-        "The default target is $30, which is in the operator's range of $30 to $40. For these "
-        "lots, this target replaces the $12 quick-profit tier. A prod profile always sets "
-        "this switch to OFF. A settings row cannot change this. The operator decided to run "
-        "this rule. This is NOT a measured edge. The 8-year study of this repository found "
-        "+0.58 bp at 30 minutes (t +0.25) for a similar entry. The same study found -4.77 bp "
-        "(t -1.68) for a sell-on-reversal exit. Rule R17 guards the Tesla report of 21 Oct 2026, "
-        "after the close. In full mode, R17 refuses every order from Mon 19 to Thu 22 Oct, so "
-        "the first possible order is Fri 23 Oct. In same-day mode, the paper default since 19 "
-        "Oct, R17 refuses only from 14:00 ET on 21 Oct until the report. In that mode the "
-        "session-end flatten closes every lot the same day. The R17 row of this page shows the "
-        "mode in force. To stop this strategy, set the settings row macd_rsi_enabled "
-        "to false, and then restart."),
+        "MACD/RSI master switch. {mode_sentence} {window_sentence} The rule buys a CALL when "
+        "RSI(14) is at or below macd_rsi_rsi_low. For a CALL, the MACD histogram must also be "
+        "below zero and must have just started to rise. The rule buys a PUT when the opposite "
+        "is true. The rule ignores a reading when ADX(14) is below macd_rsi_adx_flat. It "
+        "records that reading as flat-ignored. The rule chooses a contract with at least "
+        "macd_rsi_min_dte ({min_dte}) calendar days to expiry. It makes at most "
+        "macd_rsi_max_fires_per_day ({fires}) entries each day. A MACD/RSI lot sells when a "
+        "fresh, printed bid reaches the price paid plus macd_rsi_take_profit_dollars "
+        "({target}). The operator's range for this target is $30 to $40. For these lots, "
+        "this target replaces the quick-profit tier. A prod profile always sets this switch to "
+        "OFF. A settings row cannot change this. The operator decided to run this rule. This is "
+        "NOT a measured edge. The 8-year study of this repository found +0.58 bp at 30 minutes "
+        "(t +0.25) for a similar entry. The same study found -4.77 bp (t -1.68) for a "
+        "sell-on-reversal exit. Rule R17 is the event blackout, for earnings and deliveries. "
+        "It applies to every order. To stop this strategy, set the settings row "
+        "macd_rsi_enabled to false, and then restart. {r17_detail}"),
     "macd_rsi_indicator_exit_enabled": (
         "MACD/RSI indicator exit. This switch controls one sell rule. This rule runs on paper "
         "money only. The rule applies only to lots that the MACD/RSI strategy opened. The "
@@ -8918,7 +8962,160 @@ _SWITCH_WHAT: dict[str, str] = {
     "llm_jev_raise_enabled": (
         "Jev may raise: NOT BUILT. A model may make the bot do less, never more, so "
         "nothing reads this and changing it does nothing."),
+    # UI-N9 (20 Nov 2026): the 20 switches that said "no description has been written", each one
+    # sentence group from the dated entry of CLAUDE.md or the comment in config.py that built it.
+    "paper_loss_halts_enabled": (
+        "Loss halts on paper. Off is the paper default. The daily kill switch, the drawdown "
+        "halt and the two-losing-days halt then do not stop trading. On lets all three halt "
+        "when their own limits are reached. A prod profile always sets this switch to ON."),
+    "paper_friction_budget_enabled": (
+        "R7 day friction budget on paper. Off is the paper default. R7 then does not refuse a "
+        "long_term buy. Every other strategy keeps R7. A prod profile always sets this switch "
+        "to ON."),
+    "trend_strength_enabled": (
+        "Trend strength, record only. It records ADX(14) from the five-minute chart beside the "
+        "opening drive's reading. It gates no entry and chooses no direction."),
+    "long_term_enabled": (
+        "Long-term strategy, paper money only. It buys TSLA calls or puts between "
+        "long_term_min_dte and long_term_max_dte days out, up to long_term_max_fires_per_day a "
+        "day. It has its own exit rules. A prod profile always sets this switch to OFF."),
+    "long_term_same_day_only": (
+        "Same-day sale for long_term. On tries to sell every lot the day it is bought, by the "
+        "session-end flatten window. With no fresh printed bid it holds the lot, "
+        "and a sale that does not fill leaves it overnight. Off carries a lot to its target, its "
+        "stop or its 45-day limit. A prod profile always sets this switch to ON."),
+    "capability_events_enabled": (
+        "Capability record. It writes each change of the capability level, and the reason, to "
+        "the ledger. Only the --status command and the end-of-day review read it. It only "
+        "records."),
+    "manual_close_enabled": (
+        "Sell request. It lets an operator queue the close of one open lot. The bot sells the "
+        "lot through its own exit path. A prod profile always sets this switch to OFF."),
+    "manual_close_fast_lane": (
+        "Fast lane for a Sell request. The loop sees the request within seconds, and an "
+        "exit-only pass reads the contract once. It sells the lot only off a fresh read. With no "
+        "fresh read the pass sends nothing, and the next cycle sells the lot. Off makes the "
+        "request wait for the next cycle. It needs manual_close_enabled and held_read_mode act. "
+        "A prod profile always sets this switch to OFF."),
+    "premarket_recorder_enabled": (
+        "Pre-market recorder. It records a gap reading before the open. It ships OFF because "
+        "its price source is not a live Webull feed. It only records."),
+    "news_widened_direction_enabled": (
+        "Widened news direction. On lets the wider headline wording decide the direction of a "
+        "news story. Off keeps the old rules and records the wider reading beside them. Put "
+        "the line in .env, because a settings row cannot change it."),
+    "news_cluster_enabled": (
+        "News path. On lets clustered news stories propose entries. Off ignores the news path. "
+        "A prod profile always sets this switch to ON."),
+    "llm_shadow_enabled": (
+        "Model layer, shadow. A model reads and grades beside the bot. It never changes what "
+        "the bot buys, sells or sizes. It does nothing until the sidecar has its key. Only the "
+        "host can set it."),
+    "llm_preopen_enabled": (
+        "Model layer, pre-open hours. On lets the shadow layer call a model from "
+        "llm_window_start_et (04:00 ET) before the open. Off starts its window at the open. It "
+        "places no order. Only the host can set it."),
+    "llm_mimo_enabled": (
+        "Model layer, MiMo reader. It lets the shadow layer ask the MiMo model. It places no "
+        "order. Only the host can set it."),
+    "llm_jev_enabled": (
+        "Model layer, Jev reader. It lets the shadow layer ask the Jev model. It places no "
+        "order. Only the host can set it."),
+    "shadow_auto_promotion_enabled": (
+        "Shadow auto-promotion. Once a day, a tested change to the own setting of a shadow "
+        "strategy that cleared 5 independent trades is written to the settings table. It never "
+        "changes long_term. A prod profile always sets this switch to OFF."),
+    "run_now_trigger_enabled": (
+        "Run now. One click on the LLM Council page asks the council, the tuner and shadow "
+        "auto-promotion to run on the next cycle. A prod profile always sets this switch to OFF."),
+    "rule_loop_enabled": (
+        "Nightly learning loop. After the close it replays every registered rule on the day's "
+        "record and writes only its own files. It places no order. A prod profile always sets "
+        "this switch to OFF."),
+    "rule_promotion_gate_enabled": (
+        "Apply gate. Apply of a long_term proposal needs an approved promotion in the nightly "
+        "loop's database. Off puts Apply back as it was on 14 Nov 2026. A prod profile always "
+        "sets this switch to ON."),
+    "opening_drive_earn_back_override": (
+        "Opening drive earn-back override. On lets the opening drive act below its confidence "
+        "bar. Only an operator sets it, by hand, after reading the readiness line. A prod "
+        "profile always sets this switch to OFF."),
 }
+
+def _switch_number(cfg: Mapping[str, Any], key: str) -> float | None:
+    """A numeric dial as the running configuration holds it, else ``None`` (never a made-up zero)."""
+    value = cfg.get(key, DEFAULTS.get(key))
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _switch_plain_number(value: float | None) -> str:
+    if value is None:
+        return "unreadable"
+    return str(int(value)) if value == int(value) else f"{value:g}"
+
+
+def _macd_rsi_switch_text(cfg: Mapping[str, Any]) -> str:
+    """The MACD/RSI master switch's words, filled from the configuration this process runs with.
+
+    UI-N8 (20 Nov 2026). Never raises; a dial it cannot read is the word "unreadable" in the
+    sentence it belongs to, never a default typed here.
+    """
+    from tbot.learning.tier_promotion import tier_from_mode
+
+    def clock(minutes: float | None) -> str | None:
+        if minutes is None:
+            return None
+        try:
+            return (dt.datetime(2000, 1, 3, 9, 30) + dt.timedelta(minutes=minutes)).strftime("%H:%M")
+        except (OverflowError, ValueError):       # P8: a dial of 1e13 minutes is not a clock time
+            return None
+
+    first = clock(_switch_number(cfg, "macd_rsi_first_signal_min"))
+    last = clock(_switch_number(cfg, "macd_rsi_last_signal_min"))
+    if first is not None and last is not None:
+        window = (f"From {first} to {last} ET on a full trading day, the rule reads the newest "
+                  "closed five-minute TSLA bar.")
+    else:
+        window = ("The entry window is unreadable: macd_rsi_first_signal_min or "
+                  "macd_rsi_last_signal_min is not a number.")
+
+    mode = cfg.get("macd_rsi_mode", DEFAULTS.get("macd_rsi_mode"))
+    if mode == "act":
+        mode_sentence = "It runs the operator's reversal rule on paper money only."
+    elif tier_from_mode(mode) == "shadow" and mode == "shadow":
+        mode_sentence = ("It runs the operator's reversal rule as a SHADOW strategy. "
+                         "macd_rsi_mode is shadow, so each signal is graded as a what-if. "
+                         "The bot sends no order for it.")
+    else:
+        mode_sentence = ("macd_rsi_mode is unreadable, so this text does not say if the rule "
+                         "sends orders.")
+
+    blackout = cfg.get("earnings_blackout_mode", DEFAULTS.get("earnings_blackout_mode"))
+    from tbot.data.events import SAME_DAY_AUTHORISED_THROUGH as through
+
+    last = f"{through.day} {through:%b %Y}"
+    # P8 (review, 21 Nov 2026): the same_day allowance covered ONE report (`SAME_DAY_AUTHORISED_THROUGH`); after it
+    # `same_day_cutoff` returns none, so a later report gets the full blackout in both modes.
+    r17 = (f"earnings_blackout_mode is {blackout if isinstance(blackout, str) and blackout else 'unreadable'}. "
+           "In full mode, R17 refuses every new position inside an earnings window. In same_day "
+           "mode, it refuses only from 14:00 ET on the report day until the report. The "
+           f"session-end flatten then closes every lot the same day. The same_day allowance ended with the "
+           f"report of {last}. For a report after {last} the full blackout applies in both modes.")
+    target = _switch_number(cfg, "macd_rsi_take_profit_dollars")
+    return _SWITCH_WHAT["macd_rsi_enabled"].format(
+        mode_sentence=mode_sentence, window_sentence=window,
+        min_dte=_switch_plain_number(_switch_number(cfg, "macd_rsi_min_dte")),
+        fires=_switch_plain_number(_switch_number(cfg, "macd_rsi_max_fires_per_day")),
+        target="unreadable" if target is None else f"${target:g}", r17_detail=r17)
+
+
+# Keys whose words depend on the running configuration: {key: builder(cfg) -> text}. The entry in
+# `_SWITCH_WHAT` for such a key is the template the builder fills.
+_SWITCH_WHAT_BUILT: dict[str, Any] = {"macd_rsi_enabled": _macd_rsi_switch_text}
+
 
 # Keys that are COPIES of another key, written by the application at start so older readers
 # say what is running: {mirror: the key that really decides}. A TBOT_ line for the mirror
@@ -9250,6 +9447,7 @@ def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
             # ON beside a description would claim it does something.
             "what": ("nothing reads this setting yet, so changing it does nothing"
                      if key in unread_keys else
+                     _SWITCH_WHAT_BUILT[key](cfg) if key in _SWITCH_WHAT_BUILT else
                      _SWITCH_WHAT.get(key, "no description has been written for this switch yet")),
             "change_line": (off_line if label == "ON" else on_line if label == "OFF"
                             else f"{on_line} or {off_line}"),
@@ -9338,28 +9536,52 @@ def _strategy_status_rows(state: DashboardState) -> list[dict[str, Any]]:
     cfg = state.config or {}
     rows: list[dict[str, Any]] = []
 
+    from tbot.learning.tier_promotion import STRATEGY_MODE_KEYS, tier_from_mode
+
+    def _acts(strategy: str) -> bool:
+        """Whether this strategy's mode may place an order (UI-N7, 20 Nov 2026): the exact string
+        "act", read the way every other reader of the tier reads it (`tier_from_mode`). The
+        catalogue read only `<strategy>_enabled`, so opening_drive and macd_rsi, which run in
+        shadow mode and place no order, were drawn as LIVE."""
+        key = STRATEGY_MODE_KEYS[strategy]
+        return tier_from_mode(cfg.get(key, DEFAULTS.get(key))) == "paper"
+
+    def _shadow_evidence(strategy: str, enabled_key: str) -> str:
+        key = STRATEGY_MODE_KEYS[strategy]
+        return (f"{enabled_key}=True but {key}={cfg.get(key, DEFAULTS.get(key))!r}: it reads the "
+                "market and records graded what-ifs; it places no order at this tier.")
+
     opening_drive_on = _strategy_cfg_bool(cfg, "opening_drive_enabled")
+    opening_drive_acts = opening_drive_on and _acts("opening_drive")
     rows.append({
         "name": "opening_drive",
         "description": ("Buys a TSLA call or put just after the open when "
                          "price, volume and option flow agree on a "
                          "direction."),
-        "status": STRATEGY_LIVE if opening_drive_on else STRATEGY_BUILT_OFF,
-        "evidence": f"opening_drive_enabled={opening_drive_on!r} in the running config.",
+        "status": STRATEGY_LIVE if opening_drive_acts else STRATEGY_BUILT_OFF,
+        "evidence": (f"opening_drive_enabled={opening_drive_on!r} in the running config."
+                     if not opening_drive_on or opening_drive_acts
+                     else _shadow_evidence("opening_drive", "opening_drive_enabled")),
     })
 
     macd_rsi_on = _strategy_cfg_bool(cfg, "macd_rsi_enabled")
+    macd_rsi_acts = macd_rsi_on and _acts("macd_rsi")
     rows.append({
         "name": "macd_rsi",
         "description": ("Trades TSLA options off a MACD/RSI reversal signal "
                          "on 5-minute bars."),
-        "status": STRATEGY_LIVE if macd_rsi_on else STRATEGY_BUILT_OFF,
-        "evidence": f"macd_rsi_enabled={macd_rsi_on!r} in the running config.",
+        "status": STRATEGY_LIVE if macd_rsi_acts else STRATEGY_BUILT_OFF,
+        "evidence": (f"macd_rsi_enabled={macd_rsi_on!r} in the running config."
+                     if not macd_rsi_on or macd_rsi_acts
+                     else _shadow_evidence("macd_rsi", "macd_rsi_enabled")),
     })
 
     long_term_on = _strategy_cfg_bool(cfg, "long_term_enabled")
     long_term_wired = getattr(state, "long_term_log", None) is not None
-    if long_term_on and long_term_wired:
+    if long_term_on and long_term_wired and not _acts("long_term"):
+        long_term_status = STRATEGY_BUILT_OFF
+        long_term_evidence = _shadow_evidence("long_term", "long_term_enabled")
+    elif long_term_on and long_term_wired:
         long_term_status = STRATEGY_LIVE
         long_term_evidence = ("long_term_enabled=True and this process has a "
                                "long_term_log attached (the writer app.build() "
@@ -9378,8 +9600,14 @@ def _strategy_status_rows(state: DashboardState) -> list[dict[str, Any]]:
         long_term_evidence = f"long_term_enabled={long_term_on!r} in the running config."
     rows.append({
         "name": "long_term",
-        "description": ("Holds a TSLA call or put for 2 to 4+ weeks, aiming "
-                         "for a 15% gain, instead of trading same-day."),
+        # UI-N7 (20 Nov 2026): the 27 Oct text ("2 to 4+ weeks ... instead of trading same-day") was
+        # false from the restart of 18/19 Nov, when long_term_same_day_only came on (the paper default).
+        "description": (
+            "Buys a TSLA call or put 14 to 90 days out, aiming for a 15% gain, and sells it the "
+            "same day (long_term_same_day_only is on)."
+            if _strategy_cfg_bool(cfg, "long_term_same_day_only") else
+            "Holds a TSLA call or put for 2 to 4+ weeks, aiming for a 15% gain, instead of "
+            "trading same-day (long_term_same_day_only is off)."),
         "status": long_term_status,
         "evidence": long_term_evidence,
     })
@@ -9586,6 +9814,29 @@ def _chain_age_fields(state: DashboardState, snap, now: dt.datetime) -> dict[str
     }
 
 
+def _chain_ceiling_note(text: str, config: Mapping[str, Any] | None) -> str:
+    """The chain router's sentence, with the orders gate's limit beside it when the two differ.
+
+    UIS-9 (20 Nov 2026). The router says "past the 20-minute ceiling" (its own `max_age_s`, 1200 s),
+    while R9 and the STALE mark use `max_chain_staleness_s`, which the application clamps to 300 s. The
+    sentence is the router's (a data module), so this adds the other number rather than rewriting it.
+    Nothing is added when the sentence names no ceiling, when the limit cannot be read as a number, or
+    when the two agree.
+    """
+    match = re.search(r"past the (\d+)-minute ceiling", text)
+    if match is None:
+        return text
+    raw = (config or {}).get("max_chain_staleness_s")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or raw <= 0:
+        return text
+    router_s = int(match.group(1)) * 60
+    if abs(float(raw) - router_s) < 1.0:
+        return text
+    also = ", so this book is past that limit too" if float(raw) < router_s else ""
+    return (f"{text} (the orders gate, R9, refuses a book older than {float(raw):.0f} s{also}; "
+            f"{router_s // 60} minutes is only the router's own ceiling)")
+
+
 def _calendar_payload(now: dt.datetime) -> list[dict[str, Any]]:
     """Each calendar's coverage, for the news panel and the header's chip.
 
@@ -9773,6 +10024,28 @@ def _per_trade_cap(state: DashboardState, book, marks) -> tuple[float | None, st
         return None, None
     ceiling = f", at most ${hard:,.2f}" if math.isfinite(hard) else ""
     return round(cap, 2), f"{frac:.0%} of the ${base:,.2f} trading base{ceiling}"
+
+
+def _long_term_cap(config: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """``long_term``'s own per-contract cap and capital envelope from the running configuration."""
+    cfg = config or {}
+
+    def number(key: str) -> float | None:
+        value = cfg.get(key, DEFAULTS.get(key))
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            return None
+        return float(value)
+
+    per_contract = number("long_term_max_cost_per_contract")
+    envelope = number("long_term_capital_dollars")
+    if per_contract is None or envelope is None:
+        return None
+    # P14 (review, 21 Nov 2026): R2 reads a per-contract cap of zero (or less) as NO ceiling
+    # (`per_contract_ceiling`) and R21 reads a zero envelope as none, so `None` here means "no ceiling" and
+    # is not drawn as "$0.00". An unreadable dial is the whole value `None`, above.
+    return {"enabled": cfg.get("long_term_enabled", DEFAULTS.get("long_term_enabled")) is True,
+            "per_contract": per_contract if per_contract > 0 else None,
+            "envelope": envelope if envelope > 0 else None}
 
 
 def _trades_capital(state: DashboardState, ordered: Sequence, limit: int) -> dict[str, Any]:
@@ -10389,6 +10662,10 @@ def create_app(state: DashboardState) -> FastAPI:
             "capital": capital_block,
             "per_trade_cap": cap,
             "per_trade_cap_basis": cap_basis,
+            # PAPER-4 (20 Nov 2026): `per_trade_cap` is the shared proposers' cap. `long_term` buys up to
+            # its own per-contract cap inside its own envelope, which the panel never said. `None` when a
+            # dial cannot be read as a number: a cap is not a figure to invent.
+            "long_term_cap": _long_term_cap(state.config),
             # PAPER-LOSS-HALTS-OFF (18 Nov 2026): R7 is not enforced for a real-tier long_term buy
             # on this paper profile, so `friction_budget` above is a measure, not a gate for that
             # strategy. The page's friction bar reads these.
@@ -10411,12 +10688,19 @@ def create_app(state: DashboardState) -> FastAPI:
                 out["mark_age_s"] = None
                 out["mark_source"] = unknown[0]["mark_source"]
                 out["mark_stale"] = True
+                if unknown[0]["mark_source"] == "watch":
+                    out["quote_stamp"] = unknown[0].get("quote_stamp")
             else:
                 oldest = max(metas, key=lambda m: m["mark_age_s"])
                 out["marked_at"] = oldest["marked_at"]
                 out["mark_age_s"] = oldest["mark_age_s"]
                 out["mark_source"] = oldest["mark_source"]
                 out["mark_stale"] = any(m["mark_stale"] for m in metas)
+                # P5 (review, 21 Nov 2026): whether the venue stamped the OLDEST mark's quote ("stamped",
+                # "unstamped", "future"), for a watch mark only (a cycle mark has no venue stamp). Without it
+                # the equity said "live 3 s old" for a quote whose age is only when it was received.
+                if oldest["mark_source"] == "watch":
+                    out["quote_stamp"] = oldest.get("quote_stamp")
         return out
 
     @app.get("/api/forecast")
@@ -10767,13 +11051,16 @@ def create_app(state: DashboardState) -> FastAPI:
                 # OPERATOR-MANUAL-CLOSE: read-only -- true once an operator has run
                 # ``python -m tbot.ops.manual_close`` for this symbol and the bot has not yet
                 # picked it up and resolved it. Never set or cleared by this page.
-                "manual_close_pending": pos.occ_symbol in manual_close_pending,
+                "manual_close_pending": (pos.occ_symbol in manual_close_pending
+                                         if manual_close_pending is not None else None),
                 # N16 slice 1 (20 Nov 2026): where that request stands -- `requested`, `sent` or
                 # `failed` (`None` with no pending request), when it was written, and the engine's
                 # own words (or why it still waits). Text only; the page adds no control.
                 "manual_close_state": sell_state,
                 "manual_close_at": sell_at,
                 "manual_close_detail": sell_detail,
+                # F-S8: when the engine's last attempt was made (`sent` or `failed` only).
+                "manual_close_attempt_at": _manual_close_attempt_at(state, pos.occ_symbol, sell_state),
             }
             # `marked_at`, `mark_age_s`, `mark_source`, `mark_stale`, `mark_basis` and the watch's
             # own `received_at`, `quote_stamp`, `quote_age_s`: on every row, with the watch off too.
@@ -11200,7 +11487,15 @@ def create_app(state: DashboardState) -> FastAPI:
 
             def read(ro) -> dict[str, Any]:
                 proposals = []
+                # UI-N12 / F-UI2 (20 Nov 2026): a row of a strategy that no longer exists
+                # (`strategy_space`, removed 12 Nov) is not listed as a proposal. The row is NOT
+                # deleted: the table is the record. The count of what was left out is served, so the
+                # page can say it.
+                hidden_removed: dict[str, int] = {}
                 for r in proposal_rows(ro):
+                    if r["strategy"] not in STRATEGY_TAGS:
+                        hidden_removed[r["strategy"]] = hidden_removed.get(r["strategy"], 0) + 1
+                        continue
                     row = dict(r)
                     row["history"] = [dict(h) for h in
                                       proposal_history_for(ro, r["strategy"], r["key"])]
@@ -11211,7 +11506,8 @@ def create_app(state: DashboardState) -> FastAPI:
                     demotions[strategy] = {"verdict": verdict.value,
                                            "reasons": list(reasons),
                                            "independent_n": n}
-                return {"proposals": proposals, "demotions": demotions}
+                return {"proposals": proposals, "demotions": demotions,
+                        "hidden_removed": hidden_removed}
 
             ok, result = _ro_read(state, read)
             if not ok:
@@ -12437,7 +12733,7 @@ def create_app(state: DashboardState) -> FastAPI:
         news_why = (f"best of {len(view.clusters)} clusters, {best_sources} "
                     f"source(s): {best_headline[:60]}"
                     if best_headline else "no Tesla-relevant clusters")
-        chain_why = (f"{state.chain_router.last.summary()}"
+        chain_why = (_chain_ceiling_note(f"{state.chain_router.last.summary()}", state.config)
                      if state.chain_router is not None
                      and getattr(state.chain_router, "last", None) else "no chain")
         factors = [

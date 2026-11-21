@@ -27,6 +27,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from tbot.config import DEFAULTS
 from tbot.data.watch_bars import PREMARKET_EVERY_S
 from tbot.market_calendar import ET, session_for
 from tbot.shadow_learning.compute.macd_rsi_watch import (
@@ -59,6 +60,16 @@ _RECENT_BARS = 12
 _TRADED_NOTE = (
     "TSLA trades on the paper account through the normal path (proposer, risk rules, engine). "
     "The trades below are real paper fills from the ledger, not shadow trades."
+)
+# UI-N11 (20 Nov 2026): what TSLA's page says when `macd_rsi_mode` is shadow (the shipped default) or
+# cannot be read. `_TRADED_NOTE` is true only while the mode is `act`; it was served unconditionally.
+_TSLA_SHADOW_NOTE = (
+    "TSLA is a shadow strategy here: macd_rsi_mode is shadow. The rule reads the same bars and writes the "
+    "same signals, graded as what-ifs, and no order is sent. Paper fills would appear below only if the "
+    "mode were act."
+)
+_TSLA_UNKNOWN_NOTE = (
+    "macd_rsi_mode could not be read, so this page does not say whether orders are sent for TSLA."
 )
 _SHADOW_NOTE = (
     "Record only. This symbol is not traded: no order exists. A shadow trade enters at the open "
@@ -365,6 +376,8 @@ def payload(config: Mapping[str, Any] | None, data_dir: str | Path | None, symbo
         in_session = watching and session is not None and now < session.close
         pre_open = watching and session is not None and now < session.open
         is_shadow = sym in SHADOW_SYMBOLS
+        raw_mode = (config or {}).get("macd_rsi_mode", DEFAULTS.get("macd_rsi_mode"))
+        strategy_mode = raw_mode if raw_mode in ("act", "shadow") else None
         latest = log.read_latest(sym)
         rows = log.read_day(sym, day)
         # A reading from another day describes that day. While the session is being watched it is
@@ -404,7 +417,13 @@ def payload(config: Mapping[str, Any] | None, data_dir: str | Path | None, symbo
         out: dict[str, Any] = {
             **base, "available": True, "symbol": sym, "now": now,
             "mode": "shadow" if is_shadow else "traded",
-            "mode_note": _SHADOW_NOTE if is_shadow else _TRADED_NOTE,
+            # `mode` says which LAYOUT the page draws (the trading path's own record, or the
+            # watcher's files). `strategy_mode` says whether the strategy may place an order: the
+            # exact string "act" or "shadow" from `macd_rsi_mode`, else None (unknown).
+            "strategy_mode": strategy_mode,
+            "mode_note": (_SHADOW_NOTE if is_shadow else
+                          _TRADED_NOTE if strategy_mode == "act" else
+                          _TSLA_SHADOW_NOTE if strategy_mode == "shadow" else _TSLA_UNKNOWN_NOTE),
             "session_date": day.isoformat(), "market_open_today": session_for(today) is not None,
             "watching": watching,
             "live": live, "profile": (latest or {}).get("profile"),

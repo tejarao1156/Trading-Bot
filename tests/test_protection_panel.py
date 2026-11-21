@@ -339,7 +339,7 @@ def test_an_option_price_is_never_printed_with_its_cents_trimmed_off():
                        protection={OCC: _reading(
                            ProtectionState.WORKING, stop_price=1.00,
                            limit_price=0.90, quantity=2)}))["rows"][0]
-    cells = _node_eval(["protectionCells", "esc", "protectionState", "ago"],
+    cells = _node_eval(["protectionCells", "esc", "protectionState", "ago", "occLabel", "occParts", "occExpiry"],
                        f"protectionCells({json.dumps(row)})")
     assert "$1.00" in cells and "$0.90" in cells
     assert ">$1<" not in cells
@@ -507,7 +507,7 @@ def test_a_reading_from_another_venue_does_not_certify_this_position():
     assert row["alarm"] is True and row["alarm_level"] == "bad"
     # And it reaches the page. A field served and read by nobody is this
     # repository's most repeated defect.
-    label = _node_eval(["protectionCells", "esc", "protectionState", "ago"],
+    label = _node_eval(["protectionCells", "esc", "protectionState", "ago", "occLabel", "occParts", "occExpiry"],
                        f"protectionCells({json.dumps(row)})").lower()
     assert "read at simulator" in label and "held at webull" in label
 
