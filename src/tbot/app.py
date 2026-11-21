@@ -9173,6 +9173,17 @@ def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
     counted, summed the same way -- buy legs at `price * 100 * quantity`. Read
     failures are not fatal: an unreadable ledger leaves the day unmeasured,
     which is where it was before this function existed.
+
+    **A ``long_term`` entry is left out, exactly as the live path leaves it out (RULES-2, 20 Nov
+    2026).** ``Engine._record_entry`` returns before it charges anything when the order's
+    ``meta["strategy"]`` is ``long_term``: that strategy has its own daily cap (R20) and its own
+    envelope (R21), and its fills must not use up the trade count or the dollar budget the OTHER
+    proposers' R16 reads (F1, 28 Oct 2026). This seed read every buy fill of the day, so after any
+    restart on a day with a ``long_term`` buy the opening drive and MACD/RSI saw a budget and a count
+    the live process would never have shown them. The ledger's own ``long_term_fills`` view names
+    those orders (the way ``_seed_r7_exempt_friction`` finds them for R7). A read of the view that
+    fails leaves nothing out: every fill is counted, the old and stricter reading (R16 restrains, it
+    never loosens), and the log says so.
     """
     day = market_date(now)
     try:
@@ -9183,6 +9194,17 @@ def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
         log.warning("cannot read today's spend from the ledger (%s); R16 will "
                     "fall back to open exposure", type(exc).__name__)
         return
+    long_term_orders: set[str] | None
+    try:
+        long_term_orders = {str(r[0]) for r in conn.execute(
+            "SELECT DISTINCT order_id FROM long_term_fills WHERE qty > 0").fetchall()}
+    except Exception as exc:
+        long_term_orders = None
+        log.warning("cannot tell which of today's fills are long_term (%s); every fill is "
+                    "counted against R16 (the stricter reading) until the next restart that can",
+                    type(exc).__name__)
+    left_out: set[str] = set()
+    left_out_spend = 0.0
     spent = 0.0
     # Entry ORDERS, not fills and not contracts: `Engine._charge_entry` counts
     # one trade per order however many pieces it filled in, and the book counts
@@ -9200,14 +9222,21 @@ def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
                       "measured from the ledger", fill.occ_symbol)
             return
         if market_date(at) == day:
+            if long_term_orders is not None and str(order_id) in long_term_orders:
+                left_out.add(str(order_id))
+                left_out_spend += fill.price * 100.0 * fill.quantity
+                continue
             spent += fill.price * 100.0 * fill.quantity
             entry_orders.add(str(order_id))
     engine.seed_spend(day, spent, entries=len(entry_orders))
-    if spent > 0:
+    if spent > 0 or left_out:
         log.info("recovered $%.2f of premium already committed on %s from the "
                  "ledger, across %d entry order(s); R16 and the trade limit "
-                 "continue from there rather than from zero",
-                 spent, day, len(entry_orders))
+                 "continue from there rather than from zero%s",
+                 spent, day, len(entry_orders),
+                 (f"; {len(left_out)} long_term entry order(s) (${left_out_spend:,.2f}) left out, "
+                  f"as the live path leaves them out (R20 and R21 count them)")
+                 if left_out else "")
 
 
 def _seed_r7_exempt_friction(engine, conn, *, now: dt.datetime) -> None:
