@@ -1683,7 +1683,20 @@ NEWS_SOURCES: list[SourceSpec] = [
     SourceSpec("stocktwits",
                "https://api.stocktwits.com/api/2/streams/symbol/TSLA.json",
                parse_stocktwits, expected_gap_s=600, min_interval_s=60.0,
-               note="200 req/hour per IP; sentiment only, capped at 0.30 confidence"),
+               enabled=False,
+               note=("DISABLED by the terms-of-service rule (CLAUDE.md section "
+                     "8; F-SW1, decision LF-2 of 19 Nov 2026): StockTwits' "
+                     "terms bar scraping and data-mining by automated means "
+                     "unless it authorises that in writing or through an "
+                     "approved API, and no written approval is on record. "
+                     "The bot asked this endpoint 472 times on 20 Nov at the 60 s "
+                     "floor. Sentiment only, capped at 0.30 confidence, so "
+                     "nothing that trades read it alone. Re-enable only with "
+                     "that approval in hand: set `enabled=True` here, and fix "
+                     "`parse_stocktwits` to keep the sentiment tag (plan row "
+                     "F-D2) in the same change. Appended-not-inserted: "
+                     "`tests/test_fetch.py` addresses `NEWS_SOURCES` by index, "
+                     "so this row stays where it is.")),
     SourceSpec("google_news",
                "https://news.google.com/rss/search?q=Tesla+OR+TSLA&hl=en-US&gl=US&ceid=US:en",
                parse_rss, expected_gap_s=13200, enabled=False, min_interval_s=300.0,
