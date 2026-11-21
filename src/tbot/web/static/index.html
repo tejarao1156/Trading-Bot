@@ -6407,10 +6407,20 @@ function renderCostGate(cg){
       +(fr.problem?`<br><b>${esc(fr.problem)}</b>`:"")
       +(fr.coverage_problem?`<br><b>${esc(fr.coverage_problem)}</b>`:"");
   }
-  el.className="cap"+((cg.problem||(cp&&cp.problem)||(ed&&ed.problem)||(rb&&rb.problem)
+  // P-17 (H3, L-C7, 21 Nov 2026): the line R6 holds a long_term entry to, as a share of the premium. The fixed dollar line
+  // above ($3.00) does not bind a long_term contract; this one does (3.75% of the premium at the shipped 15% and 4). The
+  // sentence is the server's own (`cost_gate.long_term_spread_line.text`, the arithmetic of the boot line), drawn through
+  // esc(). With no usable line (`fraction` null) the server says "unknown" and the card is a warning: never 0%. An older
+  // server answer without the key draws nothing and claims nothing.
+  const ls=cg.long_term_spread_line||null;
+  const spreadUnknown=!!(ls&&typeof ls.text==="string"&&ls.text&&ls.fraction==null);
+  const spreadLine=(ls&&typeof ls.text==="string"&&ls.text)
+    ? `<br><span title="R6 judges a long_term entry against its own take-profit, so this line, not the fixed dollar ceiling, `
+      +`is the one that binds it"${spreadUnknown?' style="color:var(--warn)"':""}>${esc(ls.text)}</span>`:"";
+  el.className="cap"+((cg.problem||(cp&&cp.problem)||(ed&&ed.problem)||(rb&&rb.problem)||spreadUnknown
     ||(fr&&(fr.problem||fr.coverage_problem)))?" warn":"");
   el.innerHTML=esc(head)+esc(cg.text||"")+".<br>"+parts.join(" · ")
-    +(cg.problem?`<br><b>${esc(cg.problem)}</b>`:"")+capsLine+fridayLine+decayLine+richLine;
+    +(cg.problem?`<br><b>${esc(cg.problem)}</b>`:"")+spreadLine+capsLine+fridayLine+decayLine+richLine;
 }
 
 // Open positions, as one chip beside the money. "Open now", not "opened today".
