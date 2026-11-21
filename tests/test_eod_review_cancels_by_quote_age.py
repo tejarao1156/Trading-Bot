@@ -14,18 +14,20 @@ from tests.eod_review_fixture import AFTER_CLOSE, DAY, OPEN, make_ledger, seed
 
 
 def _order(conn, n: int, *, event: str, long_term: dict | None, strategy: str = "long_term", exit_: bool = False,
-           day: dt.date = DAY, venue: str = "webull") -> None:
+           day: dt.date = DAY, venue: str = "webull", seq: int = 0, with_meta: bool = True) -> None:
     at = dt.datetime.combine(day, dt.time(9, 40), tzinfo=ET) + dt.timedelta(minutes=n)
     meta: dict = {"strategy": strategy}
     if exit_:
         meta["exit"] = True
     if long_term is not None:
         meta["long_term"] = long_term
+    payload = {"quantity": 1, "limit_price": 8.1, "meta": meta} if with_meta else {"quantity": 1, "limit_price": 8.1}
     conn.execute(
         "INSERT INTO order_events (order_id, seq, event_type, payload_json, occurred_at, recorded_at, idempotency_key, "
-        "venue) VALUES (?, 0, ?, ?, ?, ?, ?, ?)",
-        (f"o{day}-{n}", event, json.dumps({"quantity": 1, "limit_price": 8.1, "meta": meta}),
-         at.isoformat(), at.astimezone(dt.UTC).isoformat(), f"k{day}-{n}-{event}", venue))
+        "venue) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (f"o{day}-{n}", seq, event, json.dumps(payload),
+         (at + dt.timedelta(seconds=seq)).isoformat(), (at + dt.timedelta(seconds=seq)).astimezone(dt.UTC).isoformat(),
+         f"k{day}-{n}-{event}-{seq}", venue))
 
 
 def _keys(age: float | None, tier: str | None, carried: bool | None = False) -> dict:
@@ -132,3 +134,34 @@ def test_every_quote_age_bucket_edge_is_where_the_rules_put_it():
     for age, label in cases:
         assert er._age_bucket(age) == label, (age, label)
     assert [bound for bound, _ in er.QUOTE_AGE_BUCKETS[:3]] == [30.0, 120.0, 300.0]
+
+
+def test_one_order_with_two_events_counted_as_two_orders(tmp_path):
+    """The reader counted ``order_events`` rows. An order that is written more than once (a partial fill, then the
+    fill; an acceptance, then the fill) is one order, and its end is its LAST event (review finding V10: today only the
+    terminal event carries meta, so the count was right by accident)."""
+    def fill(conn):
+        _order(conn, 0, event="partially_filled", long_term=_keys(12.0, "hot"), seq=0)
+        _order(conn, 0, event="filled", long_term=_keys(12.0, "hot"), seq=1)                       # both carry meta
+        _order(conn, 1, event="accepted", long_term=_keys(150.0, "warm"), seq=0)
+        _order(conn, 1, event="filled", long_term=None, seq=1, with_meta=False)                    # the end has no meta
+        _order(conn, 2, event="cancel_requested", long_term=_keys(400.0, "warm"), seq=0)
+        _order(conn, 2, event="cancelled", long_term=_keys(400.0, "warm"), seq=1)
+        _order(conn, 3, event="filled", long_term=_keys(5.0, "hot"), seq=0)                        # a plain one-event order
+    orders = _lines_orders(tmp_path, fill)
+    assert len(orders) == 4, [(o["order_id"], o["event"]) for o in orders]
+    ends = {o["order_id"].rsplit("-", 1)[-1]: o["event"] for o in orders}
+    assert ends == {"0": "filled", "1": "filled", "2": "cancelled", "3": "filled"}
+    text = "\n".join(er.cancel_lines(orders))
+    assert "4 entry orders, 3 filled, 1 cancelled" in text, text
+    # the keys come from the event that carried them
+    by_id = {o["order_id"].rsplit("-", 1)[-1]: o for o in orders}
+    assert by_id["1"]["quote_age_s"] == 150.0 and by_id["1"]["book_tier"] == "warm"
+
+
+def _lines_orders(tmp_path, fill):
+    ro = er.open_readonly(seed(make_ledger(tmp_path / "events.sqlite3"), fill))
+    try:
+        return er.load_entry_orders(ro, DAY)
+    finally:
+        ro.close()

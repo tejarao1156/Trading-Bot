@@ -1979,28 +1979,37 @@ def load_entry_orders(conn: sqlite3.Connection, day: dt.date) -> list[dict[str, 
     """The ``long_term`` ENTRY orders of the Eastern ``day`` on the Webull paper venue, from ``order_events``: the
     ledger's word for the order's end (``filled``, ``cancelled`` ...) and the ``meta.long_term`` keys of
     :data:`ENTRY_QUOTE_KEYS`, ``None`` where an older order never wrote them. An exit order, another strategy's order,
-    a simulator order and another day's order are left out. Raises ``sqlite3.Error`` when the table cannot be read."""
+    a simulator order and another day's order are left out. Raises ``sqlite3.Error`` when the table cannot be read.
+
+    **One entry per ORDER, not per event** (review finding V10). An order written more than once (a partial fill, then
+    the fill; an acceptance, then the fill) is one order: its end is the LAST event it has, and its keys come from the
+    latest event that carried ``meta.long_term`` (the later event may carry no meta at all). Today every order has one
+    event, so the count was right by accident."""
     lo = (dt.datetime.combine(day, dt.time(0, 0), tzinfo=ET) - dt.timedelta(days=1)).astimezone(dt.UTC).isoformat()
     hi = (dt.datetime.combine(day + dt.timedelta(days=2), dt.time(0, 0), tzinfo=ET)).astimezone(dt.UTC).isoformat()
-    out: list[dict[str, Any]] = []
     rows = conn.execute(
         "SELECT order_id, event_type, payload_json, occurred_at, venue FROM order_events "
         "WHERE recorded_at >= ? AND recorded_at < ? ORDER BY event_id", (lo, hi)).fetchall()
+    last_event: dict[str, str] = {}
+    entries: dict[str, dict[str, Any]] = {}
     for row in rows:
-        at = _aware(row["occurred_at"])
-        if at is None or at.astimezone(ET).date() != day or row["venue"] != "webull":
+        if row["venue"] != "webull":
             continue
+        order_id = str(row["order_id"])
+        last_event[order_id] = str(row["event_type"])
+        at = _aware(row["occurred_at"])
         try:
             meta = (json.loads(row["payload_json"]) or {}).get("meta") or {}
         except (TypeError, ValueError, AttributeError):
             continue
-        if not isinstance(meta, dict) or meta.get("exit") or meta.get("strategy") != "long_term":
+        if at is None or not isinstance(meta, dict) or meta.get("exit") or meta.get("strategy") != "long_term":
             continue
         detail = meta.get("long_term")
         detail = detail if isinstance(detail, dict) else {}
-        out.append({"order_id": row["order_id"], "at": at, "event": str(row["event_type"]),
-                    **{key: detail.get(key) for key in ENTRY_QUOTE_KEYS}})
-    return out
+        first = entries.get(order_id, {}).get("at", at)
+        entries[order_id] = {"order_id": order_id, "at": first, **{key: detail.get(key) for key in ENTRY_QUOTE_KEYS}}
+    return [{**entry, "event": last_event[order_id]} for order_id, entry in entries.items()
+            if entry["at"].astimezone(ET).date() == day]
 
 
 def _orders(n: int) -> str:
