@@ -218,6 +218,16 @@ def test_fomc_rows_silenced_the_jobs_calendar_alarm():
     assert "CPI Dec" not in real.gap
 
 
+def test_the_jobs_alarm_fires_at_the_second_the_last_report_prints():
+    """`event.when > now` is strict: at 08:30:00 on 4 Dec 2026 the last jobs report is no
+    longer ahead, so the jobs calendar is stale from that second, not from 08:31 (the
+    HANDOFF said 08:31 until the review measured it). One second earlier it is covered."""
+    schedule = _fomc_to_2027_cpi_and_jobs_to_december()
+    at = dt.datetime(2026, 12, 4, 8, 30, 0, tzinfo=ET)
+    assert macro_schedule_coverage(at - dt.timedelta(seconds=1), schedule=schedule).covered
+    assert not macro_schedule_coverage(at, schedule=schedule).covered
+
+
 def test_both_ended_families_are_named_in_one_gap():
     """After 10 Dec 2026 both the CPI and the jobs calendar are over, and one
     line names both: the alarm must not report one and hide the other. A family
