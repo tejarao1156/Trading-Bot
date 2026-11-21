@@ -353,6 +353,7 @@ from tbot.storage.postmortem import RETRY_AFTER_S as POSTMORTEM_RETRY_S
 from tbot.storage.postmortem import settle_postmortems
 from tbot.storage.roundtrips import SIMULATED_VENUES
 from tbot.storage.sessions import record_exchange_session, recorded_session
+from tbot.storage.shadow import REFUSAL_DETAIL_CHARS
 from tbot.storage.trades import (
     account_curve,
     load_fills,
@@ -7136,11 +7137,14 @@ def _median_move(hold_hours: float) -> float:
     return _MEDIAN_5M_MOVE * math.sqrt(max(bars, 1e-9))
 
 
-_REFUSAL_DETAIL_CHARS = 400
+_REFUSAL_DETAIL_CHARS = REFUSAL_DETAIL_CHARS
 """How much of a refusal sentence survives into the ledger: ``Application._record_refusals``
 clips ``detail`` at this, and the refusals panel shows what the ledger kept. A sentence the
 operator must read whole is built to fit it with the rule that bound FIRST, so that a clip can
-only ever take counts and never the answer."""
+only ever take counts and never the answer. **One value, named once** (S-C3, 20 Nov 2026): it is
+``tbot.storage.shadow.REFUSAL_DETAIL_CHARS`` (1,000; it was 400, which cut 72% of the drive's
+notes), which the end-of-day review reads as its own ``CLIP_LIMIT``. ``record_rejection``'s natural
+key holds ``as_of`` beside the detail, so a longer cut cannot duplicate a row."""
 
 
 def _no_contract_reason(reading, snapshot: ChainSnapshot, *,
@@ -7560,7 +7564,13 @@ def _stage_confidence_refusal(
     refusing, not a replica of the real pricing step.
     """
     try:
+        # S-C2 (20 Nov 2026): this cycle is a FIRE the confidence gate refused. Every exit below says why no
+        # candidate was staged, so a cycle with a fire and no row names its reason (counted and logged by
+        # `shadow_loop`, which never raises).
+        shadow_loop.note_confidence_fire(state, at=result.at)
         if not bool(config.get(shadow_loop.CONFIDENCE_REFUSAL_ENABLED_KEY, True)):
+            shadow_loop.note_confidence_no_row(
+                state, at=result.at, reason=shadow_loop.WHATIF_SWITCH_OFF)
             return
         vols = view.vols if view is not None else None
         budget = drive_budget(config, affordable_cap(
@@ -7592,13 +7602,20 @@ def _stage_confidence_refusal(
                                 held=held, cooled_off=cooled,
                                 float_in_force=_float_in_force(state))
         if quote is None:
+            shadow_loop.note_confidence_no_row(
+                state, at=result.at, reason=shadow_loop.WHATIF_NO_CONTRACT)
             return
         state.confidence_refused = shadow_loop.stage_confidence_refusal(
             quote, price_of=_price_of, cycle_at=result.at, confidence=confidence,
             act_threshold=act_threshold, earned_reason=earned_reason,
             drive_meta=_drive_meta(reading), spot=snapshot.spot,
             spot_source=snapshot.source)
-    except Exception:
+        if state.confidence_refused is None:
+            shadow_loop.note_confidence_no_row(
+                state, at=result.at, reason=shadow_loop.WHATIF_NOT_PRICED)
+    except Exception as exc:
+        shadow_loop.note_confidence_no_row(
+            state, at=result.at, reason=f"{shadow_loop.WHATIF_STAGE_ERROR}: {type(exc).__name__}")
         log.warning("shadow loop: could not stage the confidence-refusal candidate; the "
                     "cycle is unaffected", exc_info=True)
 
