@@ -57,6 +57,7 @@ only thing a caller does with a :class:`DiscussionReply` is write it to
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -157,17 +158,54 @@ class DiscussionReply:
                              f"the limit is {REPLY_MAX_CHARS}")
 
 
+_PLACEHOLDERS = frozenset({"n/a", "na", "n.a.", "none", "null", "nil", "undefined", "empty",
+                           "-", "--", "\u2014"})
+"""Whole values (after stripping and lower-casing) that stand for "nothing to say" (L9 of the G4
+review). Exact matches only: "None of the above is wrong" is a sentence."""
+
+
+def _real_text(value: object) -> bool:
+    """A string with a letter or digit that is not a placeholder."""
+    if not isinstance(value, str):
+        return False
+    stripped = value.strip()
+    return (any(ch.isalnum() for ch in stripped)
+            and stripped.lower() not in _PLACEHOLDERS)
+
+
 def has_words(text: str) -> bool:
-    """``True`` when ``text`` carries at least one letter or digit.
+    """``True`` when ``text`` carries something a human reader would call an answer.
 
     LEARN-7 (gap hunt, 20 Nov 2026): a reply of ``{}`` or ``{"": {"": ""}}`` is valid JSON with
-    no words in it. Once the braces, brackets, quotes, colons, commas and spaces are taken away
-    nothing is left, so it says nothing, and "any non-empty text" counted it as an answer. This
-    is NOT a parser of the reply: it asks only whether a human reader would find a word, a
-    number or a letter in it, and reads nothing out of it (the module's safety property, the
-    absence of a parser, is untouched).
+    no words in it, and "any non-empty text" counted it as an answer. L9 of the G4 review (the
+    same night): ``{"macd_rsi": ""}``, ``{"macd_rsi": null}``, ``{"macd_rsi": "N/A"}`` and a bare
+    ``N/A`` or ``null`` say nothing either: a key is a label, not a reply. So:
+
+    * text that parses as JSON is read by its VALUES (an object's keys are labels and do not
+      count): it has words when some string value has a letter or digit and is not a placeholder
+      (:data:`_PLACEHOLDERS`), or some value is a number or a boolean;
+    * any other text has words when it has a letter or digit and is not a placeholder as a whole.
+
+    This is NOT a parser of the reply into anything: it asks only whether there is something to
+    read, and reads nothing out of it (the module's safety property, the absence of a parser, is
+    untouched).
     """
-    return isinstance(text, str) and any(ch.isalnum() for ch in text)
+    if not isinstance(text, str):
+        return False
+    try:
+        parsed = json.loads(text)
+    except (ValueError, RecursionError):
+        return _real_text(text)
+    stack = [parsed]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, (bool, int, float)) or _real_text(item):
+            return True
+    return False
 
 
 def clean_reply(model_id: str, raw: str) -> DiscussionReply | None:

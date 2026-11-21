@@ -135,3 +135,33 @@ def test_a_night_of_contentless_replies_was_recorded_as_answered(tmp_path, monke
     report = llm_shadow.PassReport(at=AFTER_CLOSE)
     with pytest.raises(llm_shadow.NoUsableDailyReviewPanel):
         rig.shadow._run_daily_review(report, AFTER_CLOSE, MON)
+
+
+# ------------------------------------------------ L9 of the G4 review: empty VALUES are no answer
+EMPTY_VALUES = [
+    '{"macd_rsi": ""}', '{"macd_rsi": null}', '{"macd_rsi": "N/A"}', '{"macd_rsi": " n/a "}',
+    '{"a": {"b": ["", null, "none"]}}', "null", "N/A", "n/a", "None", "NULL", '"N/A"', '[""]',
+    '{"": ""}', '{"macd_rsi": "", "signal_desk": null, "long_term": "NA"}', "--", "n.a.",
+]
+STILL_WORDS = [
+    '{"macd_rsi": "looks fine"}', '{"rsi": 71}', '{"agree": true}', "None of the above is wrong",
+    '["x"]', "0", '{"": "Discussion of the funnel"}', "N/A for the RSI, but the stop looks tight",
+    '{"macd_rsi": "", "long_term": "too strict"}',
+]
+
+
+@pytest.mark.parametrize("raw", EMPTY_VALUES)
+def test_a_reply_of_empty_values_counted_as_an_answer(raw):
+    """``{"macd_rsi": ""}`` has a key with letters in it and no content: no answer, as ``{}`` is."""
+    assert has_words(raw) is False, raw
+    assert clean_reply("model-a", raw) is None
+
+
+@pytest.mark.parametrize("raw", STILL_WORDS)
+def test_a_reply_with_one_real_value_is_still_an_answer(raw):
+    assert has_words(raw) is True, raw
+    assert clean_reply("model-a", raw) is not None
+
+
+def test_a_reply_of_empty_values_was_stable_with_itself():
+    assert discussion_is_stable({"m1": '{"macd_rsi": ""}'}, {"m1": '{"macd_rsi": ""}'}) is False
