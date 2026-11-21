@@ -1310,13 +1310,13 @@ function pruneSellLanes(pos){
 const SELL_REPLY_KEEP_MS=60000;
 const sellReplyBySymbol=new Map();
 function rememberSellReply(symbol,words){
-  sellReplyBySymbol.set(String(symbol),{words:String(words),at:Date.now()});
+  sellReplyBySymbol.set(String(symbol),{words:String(words),when:Date.now()});
 }
 function sellReplyHtml(symbol){
   const r=sellReplyBySymbol.get(String(symbol));
   if(!r) return "";
-  if(Date.now()-r.at>SELL_REPLY_KEEP_MS){ sellReplyBySymbol.delete(String(symbol)); return ""; }
-  return esc(r.words)+" \u2014 "+esc(etTime(new Date(r.at).toISOString()));
+  if(Date.now()-r.when>SELL_REPLY_KEEP_MS){ sellReplyBySymbol.delete(String(symbol)); return ""; }
+  return esc(r.words)+" \u2014 "+esc(etTime(new Date(r.when).toISOString()));
 }
 // The engine's and the Webull adapter's own words for "an order may exist" (copied from
 // `engine.py` `_run_exits` and its retry path and `broker/webull.py` `submit`): "submit failed: ..."
