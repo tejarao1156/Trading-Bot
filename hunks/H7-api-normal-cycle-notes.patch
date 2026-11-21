@@ -1,0 +1,40 @@
+diff --git a/src/tbot/web/api.py b/src/tbot/web/api.py
+index f37370f..3bff2eb 100644
+--- a/src/tbot/web/api.py
++++ b/src/tbot/web/api.py
+@@ -338,7 +338,25 @@ NORMAL_CYCLE_NOTES = (
+     "inside the session-end flatten window",
+     "signal desk: ",
+     "signal desk (paper-only",
++    # GA-B1 (21 Nov 2026): the notes the engine's producers write on every healthy cycle. The
++    # same stems as ``tbot.engine.ROUTINE_CYCLE_NOTES``, in the same order (a test keeps the two
++    # lists identical); each is read off its producer by
++    # tests/test_a_normal_cycle_note_was_drawn_red.py.
++    "no news cluster above the",
++    "expiries read cheap only because of",
++    "the drive goes ahead",
++    "long_term: proposed ",
++    "long_term: not ordered, ",
++    "long_term: no order, ",
++    "long_term: no contract",
+ )
++NORMAL_CYCLE_PATTERNS = (
++    r"^macd_rsi: (?:call|put) signal \S+: (?:no order|not ordered|proposed )",
++)
++"""Normal notes that need a pattern, not a substring (GA-B1, 21 Nov 2026). Identical to
++``tbot.engine.ROUTINE_CYCLE_PATTERNS``, whose docstring says why: ``macd_rsi: <side> signal <key>: ...``
++is the MACD/RSI proposer's routine account of a signal, and ``macd_rsi: <ExceptionName>: ...`` is a
++fault."""
+ """Entries the engine records on ``CycleResult.errors`` that are not failures.
+ 
+ ``Engine.tick`` has one list to record on, so declining to open inside the
+@@ -368,7 +386,8 @@ the "working as designed" case this list exists for.
+ 
+ 
+ def _is_normal_cycle_note(entry: str) -> bool:
+-    return any(pattern in entry for pattern in NORMAL_CYCLE_NOTES)
++    return (any(pattern in entry for pattern in NORMAL_CYCLE_NOTES)
++            or any(re.search(pattern, entry) for pattern in NORMAL_CYCLE_PATTERNS))
+ 
+ DERIVED = "DERIVED"
+ """Placeholder state for a row that is read off the running system.

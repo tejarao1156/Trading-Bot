@@ -159,6 +159,7 @@ __all__ = [
     "PROTECTIVE_LIMIT_SLIP_FRACTION",
     "PROTECTIVE_ORDERS_KEY",
     "ROUTINE_CYCLE_NOTES",
+    "ROUTINE_CYCLE_PATTERNS",
     "STALE_HELD_QUOTE_FINDING_S",
     "VENUE_FILL_KEY_PREFIX",
     "CycleResult",
@@ -645,7 +646,30 @@ ROUTINE_CYCLE_NOTES = (
     "inside the session-end flatten window",
     "signal desk: ",
     "signal desk (paper-only",
+    # GA-B1 (21 Nov 2026): the notes the engine's own producers write on every healthy cycle. Each
+    # stem is read off its producer by `tests/test_a_normal_cycle_note_was_drawn_red.py` (with
+    # `ast`, not typed there), so a producer that changes its wording fails that test.
+    "no news cluster above the",                  # compute/marketview.py, build_view
+    "expiries read cheap only because of",        # compute/marketview.py, the realised-vol guard
+    "the drive goes ahead",                       # shadow_learning/compute/opening_drive.py, chart gate
+    "long_term: proposed ",                       # app._long_term_intents, say()
+    "long_term: not ordered, ",
+    "long_term: no order, ",
+    "long_term: no contract",
 )
+ROUTINE_CYCLE_PATTERNS = (
+    r"^macd_rsi: (?:call|put) signal \S+: (?:no order|not ordered|proposed )",
+)
+"""Routine notes that need a pattern, not a substring (GA-B1, 21 Nov 2026), as regular-expression
+text, matched with ``re.search``.
+
+The MACD/RSI proposer's account of each signal is ``macd_rsi: <call|put> signal <key>: not ordered, ...``
+(or ``no order, ...`` or ``proposed ...``), where the key is an ISO stamp and the side
+(``2026-11-20T10:31:00-05:00|call``: it HAS colons, so it is matched as ``\S+``, not ``[^:]+``). It shares
+its ``macd_rsi: `` prefix with the proposer's own exception note, ``macd_rsi: <ExceptionName>: ...``, which
+is a real fault and must stay an error. A substring on ``macd_rsi: `` would hide the fault; the pattern
+needs the side, `` signal <key>: `` and one of the three routine verbs. Must be kept identical to
+``tbot.web.api.NORMAL_CYCLE_PATTERNS`` (hunk H7)."""
 """Entries this engine puts on ``CycleResult.errors`` that are not failures.
 
 ``tick`` has one list to record on, so declining to open inside the
@@ -677,7 +701,8 @@ exactly the kind of thing this token should still light for.
 
 
 def _is_routine_cycle_note(entry: str) -> bool:
-    return any(pattern in entry for pattern in ROUTINE_CYCLE_NOTES)
+    return (any(pattern in entry for pattern in ROUTINE_CYCLE_NOTES)
+            or any(re.search(pattern, entry) for pattern in ROUTINE_CYCLE_PATTERNS))
 
 
 @dataclass(frozen=True, slots=True)

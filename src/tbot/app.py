@@ -168,11 +168,11 @@ from tbot.data.webull_quotes import (
     armed_for as webull_armed_for,
 )
 from tbot.engine import (
-    ROUTINE_CYCLE_NOTES,
     CycleResult,
     DiscoveredBooking,
     Engine,
     ExitRequote,
+    _is_routine_cycle_note,
 )
 from tbot.learning import shadow as shadow_loop
 from tbot.learning.desk_shadow_bar_boot import report_desk_shadow_bar
@@ -2325,7 +2325,7 @@ class Application:
             # `ROUTINE_CYCLE_NOTES`: the signal desk's "no view", the flatten window),
             # which are not failures: 2,630 of 19,342 live "cycle error" lines were one
             # of them. Those go to DEBUG; anything else stays a WARNING.
-            routine = any(note in str(err) for note in ROUTINE_CYCLE_NOTES)
+            routine = _is_routine_cycle_note(str(err))
             log.log(logging.DEBUG if routine else logging.WARNING,
                     "cycle error: %s", err)
 
