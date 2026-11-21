@@ -1165,6 +1165,7 @@ ROLLBACKS: dict[str, list[Revert]] = {
               Revert(("0a1e6cf1", "ae088d85", "02036c7f", "4e48307a", "cb803e8e", "b2973bb1", "722af3f0",
                       "982d21fd", "f64b7062", "b3090634", "e8635244", "994823c5", "dcf3e26b", "79a12a87",
                       "8d8ea6a8", "191b91db", "9532b3ca", "f1258204", "347771b2", "23ba1311"))],
+    "page": [Revert(("6c47e222",)), Revert(("6c47e222",), after="59c1e93d^1..59c1e93d^2")],
     "small": [Revert(("db886661",)), Revert(("370439f2",)), Revert(("280416c8",)), Revert(("d629ad93",)),
               Revert(("a6110cea",)), Revert(("6c08a1b4",)),
               Revert(("5de349d3", "4671a114", "5a51028a"))],
@@ -1175,6 +1176,9 @@ WRONG_ORDERS: tuple[Revert, ...] = (
     Revert(("ed98e5e5", "b9d3dd6e", "9393cd5f", "b4562e30", "47831d7f", "bebc357b")),   # mirror, oldest first
     Revert(("c5d398b8", "a2a2e5ba")),                                   # rank 7, oldest first
     Revert(("5a51028a",)),                                              # DATA-9 without its two later commits
+    Revert(("351c4300", "646e23e6")),                                   # G1 P1 pair (T5)
+    Revert(("2b81093f", "a0a4fbdc")),                                   # G1 mirror cell pair (T5)
+    Revert(("3e1ce31e",)),                                              # G1 RD20-1 label alone (T5)
     Revert(("23ba1311",)),                                              # LEARN-9 alone, the wording commit sits on it (T4)
     Revert(("347771b2", "ae088d85")),                                   # LEARN-7 oldest first (T4)
     Revert(("8d8ea6a8",)),                                              # LEARN-1 alone (T4)
@@ -1351,3 +1355,17 @@ def test_the_learn_rollback_line_said_one_commit_per_item():
     for stale in ("reverted with `git revert --no-commit`. LEARN-9 `23ba1311`", "50 reinstated defects, 42 caught",
                   "(about 305 a day each, 53% of all WARNING lines;"):
         assert stale not in entry, stale
+
+
+def test_the_page_rollback_line_said_revert_the_items_commits():
+    """T5: every item edits the one `index.html`; none of the named commits reverts alone."""
+    entry = NIGHT["page"]
+    for words in ("One item's commits do not revert alone: the page is one `index.html` that every item edits",
+                  "the P1 pair `351c4300 646e23e6`, the mirror cell `2b81093f a0a4fbdc` and the RD20-1 label "
+                  "`3e1ce31e` all conflict",
+                  "Revert as a run, newest first, and stop at the item you want out:",
+                  "`6c47e222` (hunks H1 and H2, which revert with the group and are clean alone)",
+                  "listed by `git rev-list --no-merges 59c1e93d^1..59c1e93d^2` in that order",
+                  "H1 and H2 are `app.py` hunks and need one"):
+        assert words in entry, words
+    assert "Revert the item's commits and restart" not in entry

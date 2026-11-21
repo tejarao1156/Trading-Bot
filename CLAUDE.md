@@ -4170,11 +4170,15 @@ fails if a cited `src/` file is missing.
   **Not locked to paper in code, said plainly.** The page has no switch and no profile check of its own;
   it draws what the payloads serve, on every profile.
 
-  **Rollback.** No settings row. The commits are one per item (`git log` of the group's branch lists
-  them); the P1 fix is `646e23e6` with its test `351c4300`, the mirror cell's fix `2b81093f`, the first
-  mirror cell `a0a4fbdc`, the RD20-1 label `3e1ce31e`. Revert the item's commits and restart the dashboard
-  process; the bot needs no restart for the page and the payloads. H1 and H2 are `app.py` hunks and
-  revert with the integrator's join commit of them. **Join conditions:** RD20-1's label (`3e1ce31e`) joins
+  **Rollback.** No settings row. One item's commits do not revert alone: the page is one `index.html`
+  that every item edits (tried on the join head: the P1 pair `351c4300 646e23e6`, the mirror cell `2b81093f
+  a0a4fbdc` and the RD20-1 label `3e1ce31e` all conflict). Revert as a run, newest first, and stop at the item
+  you want out: `6c47e222` (hunks H1 and H2, which revert with the group and are clean alone) and then the
+  group's 48 commits, listed by `git rev-list --no-merges 59c1e93d^1..59c1e93d^2` in that order (the run is
+  clean on the join head, and the entry test applies it). The P1 fix is `646e23e6` with its test `351c4300`,
+  the mirror cell's fix `2b81093f`, the first mirror cell `a0a4fbdc`, the RD20-1 label `3e1ce31e`: each sits in
+  the run. Restart the dashboard process; the bot needs no restart for the page and the payloads, but H1 and
+  H2 are `app.py` hunks and need one. **Join conditions:** RD20-1's label (`3e1ce31e`) joins
   with G3's `5e08e820`; without it the page prints the windows' net as "net". The independent verifier's
   verdict (21 Nov, 13:10 ET) was VERIFIED WITH NOTES: 29 reinstated defects, 27 caught, and the 2 survivors
   are behaviourally equivalent today.
