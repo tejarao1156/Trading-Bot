@@ -339,3 +339,49 @@ renderPositions([{js(_held_row(symbol=sym))}], {{available:true}}, null, null, n
 __out=__els["positions"].innerHTML;
 """)
     assert "request failed" in out
+
+
+# ------------------------------------------------------------------ UIS-5
+BLOCKED_DETAIL = ("same-day sale due (inside the last 20 minutes before the close), no fresh "
+                  "printed bid to sell against this cycle; held, and asked again every cycle")
+HELD_READ_DETAIL = ("HELD READ: TSLA261218P00300000 has no fresh chain quote and the in-cycle "
+                    "read gave nothing to sell on (api.webull.com: breaker open)")
+
+
+def test_a_lot_with_no_fresh_bid_showed_no_words_on_its_row(tmp_path):
+    """The engine's own words for a lot that cannot be sold (`exit_detail`) were drawn only as a
+    hover title on the hours number: nothing on the row, nothing in the alert strip, and a phone
+    has no hover. 18 session cycles on 20 Nov had a lot held with no way to sell it."""
+    blocked = _draw_positions(tmp_path, [_held_row(exit_reason="hold", exit_detail=BLOCKED_DETAIL)])
+    visible = blocked.replace('title="' + BLOCKED_DETAIL + '"', "")
+    assert "no fresh printed bid" in visible, "the blocked lot's words are not on its row"
+    held_read = _draw_positions(tmp_path, [_held_row(exit_reason="hold", exit_detail=HELD_READ_DETAIL)])
+    assert "nothing to sell on" in held_read.replace('title="' + HELD_READ_DETAIL + '"', "")
+    ordinary = _draw_positions(tmp_path, [_held_row(
+        exit_reason="hold",
+        exit_detail="fresh printed bid $5.10 is +2.0% of the $5.00 paid; inside the target/stop band")])
+    assert "inside the target/stop band" not in ordinary.replace(
+        'title="fresh printed bid $5.10 is +2.0% of the $5.00 paid; inside the target/stop band"', ""), \
+        "an ordinary hold drew a warning line"
+    sold = _draw_positions(tmp_path, [_held_row(exit_reason="target", exit_detail="bid at the target")])
+    assert "bid at the target" in sold.replace('title="bid at the target"', ""), \
+        "a lot whose exit has fired was not said to be selling"
+
+
+def test_a_lot_that_cannot_be_sold_raised_nothing_in_the_alert_strip(tmp_path):
+    out = _run(tmp_path, f"""
+const base={{st:{{market_open:true, run_state:"live", live:true}}, dd:{{available:true}},
+            wb:{{halted:false}}, mk:{{available:true}}}};
+const blocked=[{js(_held_row(exit_reason="hold", exit_detail=BLOCKED_DETAIL))}];
+const ok=[{js(_held_row(exit_reason="hold", exit_detail="fresh printed bid $5.10 inside the target/stop band"))}];
+const heads=(pos,st)=>globalAlerts({{...base, st:{{...base.st, ...st}}, pos}}).map(a=>({{head:a.head, text:a.text||""}}));
+__out={{blocked: heads(blocked,{{}}), ok: heads(ok,{{}}), closed: heads(blocked,{{market_open:false}}),
+       nopos: heads(null,{{}})}};
+""")
+    strip = [a for a in out["blocked"] if a["head"] == "A HELD LOT CANNOT BE SOLD NOW"]
+    assert len(strip) == 1, out["blocked"]
+    assert "$300 put 12/18" in strip[0]["text"] and "no fresh printed bid" in strip[0]["text"]
+    assert not [a for a in out["ok"] if a["head"] == "A HELD LOT CANNOT BE SOLD NOW"]
+    assert not [a for a in out["closed"] if a["head"] == "A HELD LOT CANNOT BE SOLD NOW"], \
+        "after the close every lot has no fresh bid; that is not an alert"
+    assert not [a for a in out["nopos"] if a["head"] == "A HELD LOT CANNOT BE SOLD NOW"]
