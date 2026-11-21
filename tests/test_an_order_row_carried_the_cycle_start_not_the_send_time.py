@@ -179,3 +179,12 @@ def test_a_broker_whose_timing_raised_did_not_stop_the_recording(tmp_path):
         assert "timing" not in payload and payload["quantity"] == 1
     finally:
         app.close()
+
+
+def test_the_first_send_time_is_kept():
+    """A later note (a settle, a retry) can add to an order's timing but never move the send."""
+    b = broker(FakeVenue())
+    coid = client_order_id("entry|first-send")
+    b._note_timing(coid, sent_at="2026-09-03T15:00:07+00:00")
+    b._note_timing(coid, sent_at="2026-09-03T15:09:99+00:00", venue_status="cancelled")
+    assert b.order_timing(coid) == {"sent_at": "2026-09-03T15:00:07+00:00", "venue_status": "cancelled"}
