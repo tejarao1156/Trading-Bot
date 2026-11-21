@@ -1346,7 +1346,9 @@ def test_the_review_rollback_line_said_each_item_reverts_alone():
                   "18 of the 20 commits this entry first named conflict alone, `5e08e820` (RD20-1) and "
                   "`6ef853f5` included",
                   "only `9342086e` (UI-N10), `06cebd9a` and the hunks commit `a7700b58` are clean alone",
-                  "Revert newest first and stop at the item you want out:", "The whole run is clean on the join head",
+                  "Then revert newest first and stop at the item you want out:",
+                  "With the restore first, the whole run is clean on the join head",
+                  "a `git revert` of `166e49a2` conflicts in that file",
                   "To take RD20-1 out, revert the run down to and including `5e08e820`",
                   "`6ef853f5` is not reverted \"first\": it conflicts alone",
                   "**The allowance of `166e49a2`, and the full suite.**",
