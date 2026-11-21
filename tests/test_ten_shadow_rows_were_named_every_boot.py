@@ -22,10 +22,19 @@ from tbot.config import (
     load_config,
     standing_rollback_rows,
 )
+from tbot.storage import config_sync
 from tbot.storage.config_sync import apply_overlay, describe, drift
 from tbot.storage.config_table import validate_overlay
 
 ROWS = {key: value for key, (value, _why) in ACKNOWLEDGED_SHADOW_ROWS.items()}
+
+
+@pytest.fixture(autouse=True)
+def _fresh_process_memory():
+    """A deliberate row is named once per process; each test here is its own boot."""
+    config_sync._NAMED_ONCE.clear()
+    yield
+    config_sync._NAMED_ONCE.clear()
 
 
 def _log_lines(caplog, level):

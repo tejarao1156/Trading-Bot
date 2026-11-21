@@ -4109,7 +4109,8 @@ def _refuse_meaningless(env_name: str, key: str, value: Any) -> Any:
 _DECIDED_18_NOV_1419 = (
     "set by hand on 18 Nov 2026 at 14:19 ET, the operator's words of 14:18 ET: \"try making the "
     "rules more lenient so that it trades ... It should trade all day, with whatever data\" "
-    "(CLAUDE.md DESK-SHADOW-BAR and SHADOW-DAILY-TUNING); a shadow strategy, never an order")
+    "(CLAUDE.md DESK-SHADOW-BAR and SHADOW-DAILY-TUNING); acknowledged only while the "
+    "strategy's mode is shadow")
 
 ACKNOWLEDGED_SHADOW_ROWS: dict[str, tuple[Any, str]] = {
     "macd_rsi_rsi_low": (45.0, _DECIDED_18_NOV_1419),
@@ -4138,18 +4139,66 @@ the same key at another value is a new decision nobody has acknowledged, and is 
 before. :func:`standing_rollback_rows` includes them, so :mod:`tbot.storage.config_sync` says each is
 kept on purpose (INFO, nothing to clear) and a bare ``--apply`` leaves it.
 
-Not a rollback and not a pin: it changes no value and no default, and it gates nothing. To
-retire an entry (the operator reverts the row, or tuning moves it) delete it here, by name, in the
-same change that clears or sets the row. Every key must be a real setting whose default differs
-(``tests/test_ten_shadow_rows_were_named_every_boot.py``)."""
+Not a rollback and not a pin: it changes no value and no default, and it gates nothing. **Every
+``--set`` of one of these keys needs this list edited in the same change** (the operator reverts the
+row, or a shadow tuning step moves it): nothing enforces that, so an entry that no longer matches
+is warned about as stale again. Every key must be a real setting whose default differs
+(``tests/test_ten_shadow_rows_were_named_every_boot.py``).
+
+**Two conditions beyond the value.** (1) A dial of ``macd_rsi`` or ``signal_desk`` is acknowledged
+only while that strategy's mode is ``shadow`` (``_ACKNOWLEDGED_WHILE_SHADOW``), in the row, the
+environment and the built-in default alike: set to ``act`` the lenient dials drive real paper
+orders, and the row must come back into view, so it is no longer called deliberate. (2) The
+acknowledgement is **profile-blind**, like every other kept row (:func:`standing_rollback_rows`): on
+a prod profile the same ten rows are said to be deliberate and a bare ``--apply`` leaves them, so a
+prod-host command cannot delete the paper host's rows from the shared table. It changes no value:
+``news_cluster_enabled`` is still forced to True by ``PROD_PINNED``; ``macd_rsi_enabled`` is pinned
+off and the desk refuses prod, so the dials are inert there; ``macd_rsi_max_fires_per_day`` 15 is
+above prod's default of 10 and not in ``PROD_CEILINGS``, inert only because the strategy is off."""
+
+_ACKNOWLEDGED_WHILE_SHADOW: dict[str, str] = {
+    "macd_rsi_rsi_low": "macd_rsi_mode",
+    "macd_rsi_rsi_high": "macd_rsi_mode",
+    "macd_rsi_adx_flat": "macd_rsi_mode",
+    "macd_rsi_cooloff_min": "macd_rsi_mode",
+    "macd_rsi_last_signal_min": "macd_rsi_mode",
+    "macd_rsi_max_fires_per_day": "macd_rsi_mode",
+    "signal_desk_mean_reversion_rsi_low": "signal_desk_mode",
+    "signal_desk_mean_reversion_rsi_high": "signal_desk_mode",
+}
+"""Acknowledged key to the mode key whose value must be ``shadow`` for the acknowledgement to
+stand (L5 of the G4 review, 20 Nov 2026). The two others (the what-if record cap and the news
+switch) place no order whatever any mode is, and have no entry."""
 
 
-def acknowledged_shadow_rows(rows: Mapping[str, Any]) -> dict[str, str]:
+def _strategy_is_shadow(mode_key: str, config: Mapping[str, Any] | None,
+                        rows: Mapping[str, Any]) -> bool:
+    """``True`` only when every source that speaks to ``mode_key`` says exactly ``shadow``: the
+    configuration (built-in default and environment), and a settings row if there is one. Any
+    other word, in any source, withdraws the acknowledgement (the environment and a row can each
+    win, and this does not need to know which)."""
+    seen = [(config or {}).get(mode_key, DEFAULTS.get(mode_key))]
+    if mode_key in rows:
+        seen.append(rows[mode_key])
+    return all(type(v) is str and v == "shadow" for v in seen)
+
+
+def acknowledged_shadow_rows(rows: Mapping[str, Any],
+                             config: Mapping[str, Any] | None = None) -> dict[str, str]:
     """``{key: reason}`` of the rows in ``rows`` that hold exactly the acknowledged value
-    (:data:`ACKNOWLEDGED_SHADOW_ROWS`). Same type and equal: a ``1`` is not an acknowledged
-    ``True`` and a ``45`` is not an acknowledged ``45.0``."""
-    return {key: reason for key, (value, reason) in ACKNOWLEDGED_SHADOW_ROWS.items()
-            if key in rows and type(rows[key]) is type(value) and rows[key] == value}
+    (:data:`ACKNOWLEDGED_SHADOW_ROWS`) and, for a dial of a strategy, while that strategy is in
+    ``shadow`` mode. Same type and equal: a ``1`` is not an acknowledged ``True`` and a ``45`` is
+    not an acknowledged ``45.0``. ``config`` is the built-in configuration with the environment
+    applied (what :func:`standing_rollback_rows` is given); ``None`` means the shipped defaults."""
+    out: dict[str, str] = {}
+    for key, (value, reason) in ACKNOWLEDGED_SHADOW_ROWS.items():
+        if key not in rows or type(rows[key]) is not type(value) or rows[key] != value:
+            continue
+        mode_key = _ACKNOWLEDGED_WHILE_SHADOW.get(key)
+        if mode_key is not None and not _strategy_is_shadow(mode_key, config, rows):
+            continue
+        out[key] = reason
+    return out
 
 
 def standing_rollback_rows(config: Mapping[str, Any],
@@ -4299,7 +4348,7 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # S-C11 (20 Nov 2026): the deliberate shadow rows, each at the value the operator chose. Not a
     # rollback; kept for the same two reasons: said as deliberate, never advised for clearing, and
     # left alone by a bare `--apply`.
-    kept |= frozenset(acknowledged_shadow_rows(rows))
+    kept |= frozenset(acknowledged_shadow_rows(rows, config))
     return kept | watch | exit_fill
 
 
