@@ -716,7 +716,7 @@ def test_the_review_entry_named_a_constant_or_a_key_the_code_does_not_have():
              "`strategy_parameter_version` was not bumped",
              "set `EXIT_EARLY_GRACE_S` (defined once in `src/tbot/storage/shadow.py`",
              "`tbot.learning.shadow` re-exports it) to 900",
-             "revert `06cebd9a` too", "`6ef853f5` touches three items and is reverted first",
+             "`06cebd9a` reverts clean on its own", "`6ef853f5` is the real-data fix of three items",
              "a longer cut cannot duplicate a row",
              "**Not locked to paper in code, said plainly.**",
              "so a fresh bid exactly at +15% can miss the target")
@@ -807,7 +807,7 @@ def test_the_learn_entry_named_a_constant_or_a_field_the_code_does_not_have():
                   "it adds two imports, `tbot.compute.timeto` and `tbot.market_calendar`",
                   "**Not locked to paper in code, said plainly.**",
                   "no default or pin was changed",
-                  "50 reinstated defects, 42 caught",
+                  "49 reinstated defects (50 runs with the control), 42 caught",
                   "`ReplayConfig.from_live_config`"):
         assert words in entry, words
     for stale in ("a market line that was taken away", "12 filled windows are still below",
@@ -1156,6 +1156,15 @@ ROLLBACKS: dict[str, list[Revert]] = {
                        "fddcee04", "0b746ad0", "d77765cf", "857f61c8", "eef2fe8f", "a2f3646e", "292d433e",
                        "9a608a41", "995602e5", "8b2c7f0a", "5e08e820")),
                Revert(("06cebd9a",)), Revert(("9342086e",)), Revert(("a7700b58",))],
+    "learn": [Revert(("9532b3ca",)), Revert(("994823c5",)), Revert(("02036c7f",)),
+              Revert(("ae088d85", "347771b2")), Revert(("0a1e6cf1", "b2973bb1", "982d21fd", "b3090634", "191b91db")),
+              Revert(("4e48307a", "cb803e8e", "f64b7062", "dcf3e26b")),
+              Revert(("02036c7f", "23ba1311")), Revert(("02036c7f", "f1258204")),
+              Revert(("02036c7f", "e8635244")), Revert(("02036c7f", "e8635244", "8d8ea6a8")),
+              Revert(("02036c7f", "722af3f0", "79a12a87")),
+              Revert(("0a1e6cf1", "ae088d85", "02036c7f", "4e48307a", "cb803e8e", "b2973bb1", "722af3f0",
+                      "982d21fd", "f64b7062", "b3090634", "e8635244", "994823c5", "dcf3e26b", "79a12a87",
+                      "8d8ea6a8", "191b91db", "9532b3ca", "f1258204", "347771b2", "23ba1311"))],
     "small": [Revert(("db886661",)), Revert(("370439f2",)), Revert(("280416c8",)), Revert(("d629ad93",)),
               Revert(("a6110cea",)), Revert(("6c08a1b4",)),
               Revert(("5de349d3", "4671a114", "5a51028a"))],
@@ -1166,6 +1175,10 @@ WRONG_ORDERS: tuple[Revert, ...] = (
     Revert(("ed98e5e5", "b9d3dd6e", "9393cd5f", "b4562e30", "47831d7f", "bebc357b")),   # mirror, oldest first
     Revert(("c5d398b8", "a2a2e5ba")),                                   # rank 7, oldest first
     Revert(("5a51028a",)),                                              # DATA-9 without its two later commits
+    Revert(("23ba1311",)),                                              # LEARN-9 alone, the wording commit sits on it (T4)
+    Revert(("347771b2", "ae088d85")),                                   # LEARN-7 oldest first (T4)
+    Revert(("8d8ea6a8",)),                                              # LEARN-1 alone (T4)
+    Revert(("e8635244",)),                                              # LEARN-4 alone (T4)
     Revert(("5e08e820",)),                                              # RD20-1 alone (T3)
     Revert(("6ef853f5",)),                                              # the real-data fix "first" (T3)
     Revert(("2abaeef7",)),                                              # RULES-7 alone (T3)
@@ -1319,3 +1332,22 @@ def test_the_review_rollback_line_said_each_item_reverts_alone():
     assert "def test_no_sql_select_against_the_table_exists_outside_its_own_module" in guard
     assert "def test_the_default_breaker_clock_counts_the_time_the_machine_slept" in _source(
         "tests/test_the_breaker_survives_sleep_and_dns.py")
+
+
+def test_the_learn_rollback_line_said_one_commit_per_item():
+    """T4: eight of eleven items did not revert as listed; the wording commit goes first for five."""
+    entry = NIGHT["learn"]
+    for words in ("The items are not independent (each sequence below was applied to a clean copy of the join "
+                  "head, and the entry test does it again)",
+                  "The wording commit `02036c7f` also edits LEARN-9, PAPER-6, LEARN-1, LEARN-4 and DATA-1, so it "
+                  "goes FIRST for any of them",
+                  "LEARN-1 `02036c7f e8635244 8d8ea6a8` (LEARN-4 sits on LEARN-1)",
+                  "All 20 commits revert clean newest first:",
+                  "49 reinstated defects (50 runs with the control), 42 caught, 7 survive. Six are gaps",
+                  "and one is an equivalent mutant (today taken as the UTC date in `last_completed_session_day`)",
+                  "the gap register's figure, GA-B2: 11 settings warnings repeating 305 times a day each, 53% of "
+                  "the WARNING lines; not re-measured here"):
+        assert words in entry, words
+    for stale in ("reverted with `git revert --no-commit`. LEARN-9 `23ba1311`", "50 reinstated defects, 42 caught",
+                  "(about 305 a day each, 53% of all WARNING lines;"):
+        assert stale not in entry, stale
