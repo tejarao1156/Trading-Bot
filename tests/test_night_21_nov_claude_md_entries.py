@@ -195,19 +195,20 @@ def test_the_file_named_a_source_file_that_does_not_exist():
 
 def test_the_moved_sources_were_still_named_at_their_old_place():
     """The six files RULES-5 found, each now named at its real path and not at the old one. The old paths are
-    built from two parts so that this file itself never names a moved module by its old path (the moved-module
-    guard, tests/test_a_boundary_test_kept_guarding_a_module_path_after_the_module_moved.py)."""
+    built from two parts so that this file itself never names a moved module by its old path (the two moved-module
+    guards: tests/test_a_boundary_test_kept_guarding_a_module_path_after_the_module_moved.py for the paper side and
+    tests/test_a_boundary_test_kept_guarding_a_shadow_module_path_after_it_moved.py for the shadow side)."""
     for old, new in (
             ("src/tbot/compute/" + "long_term.py", "src/tbot/paper_trading/compute/long_term.py"),
             ("src/tbot/learning/" + "long_term_giveback_shadow.py",
              "src/tbot/paper_trading/learning/long_term_giveback_shadow.py"),
             ("src/tbot/learning/" + "long_term_trend_shadow.py",
              "src/tbot/paper_trading/learning/long_term_trend_shadow.py"),
-            ("src/tbot/learning/shadow_auto_promotion.py",
+            ("src/tbot/learning/" + "shadow_auto_promotion.py",
              "src/tbot/shadow_learning/learning/shadow_auto_promotion.py"),
-            ("src/tbot/learning/drive_earn_back.py",
+            ("src/tbot/learning/" + "drive_earn_back.py",
              "src/tbot/shadow_learning/learning/drive_earn_back.py"),
-            ("src/tbot/learning/model_proposed_books.py",
+            ("src/tbot/learning/" + "model_proposed_books.py",
              "src/tbot/shadow_learning/learning/model_proposed_books.py")):
         assert f"`{old}`" not in CLAUDE, f"CLAUDE.md still names {old}"
         assert f"`{new}`" in CLAUDE, f"CLAUDE.md does not name {new}"
@@ -1144,6 +1145,7 @@ class Revert:
     after: str = ""                     # a `git rev-list --no-merges` range whose commits follow ``commits``
     settle: tuple[str, ...] = ()        # paths whose conflict the entry says to settle with `git rm -f`
     same_as: tuple[tuple[str, str], ...] = ()   # (ref, path): the path equals the ref's text afterwards
+    restore: tuple[tuple[str, str], ...] = ()   # (ref, path): `git checkout ref -- path` BEFORE the revert
 
     def stated(self) -> str:
         """How the entry states it: the hashes in order, or the command that lists the rest."""
@@ -1168,11 +1170,12 @@ ROLLBACKS: dict[str, list[Revert]] = {
               Revert(("d960fc80", "4052e5da", "dc90db32", "f372e92e", "523a6d9b", "befb56fd", "14990bf7",
                       "6b30b8e4", "b591423a", "ca71a3e2", "c11be47c", "22aee480", "9e3d1815", "da618d6a",
                       "88222504", "929a1c94"))],
-    "review": [Revert(("166e49a2", *G3_GROUP)),
-               Revert(("166e49a2", "a7700b58", "7c36e346", "0e7b8f9d", "b8e29041", "011d1e17", "06cebd9a",
+    "review": [Revert(G3_GROUP, restore=(("166e49a2^", "tests/test_nothing_reads_the_position_price_snapshot.py"),)),
+               Revert(("a7700b58", "7c36e346", "0e7b8f9d", "b8e29041", "011d1e17", "06cebd9a",
                        "1138b4d4", "0c45406f", "77dc1a10", "579393d9", "71ab03d8", "e24f9be8", "6ef853f5",
                        "fddcee04", "0b746ad0", "d77765cf", "857f61c8", "eef2fe8f", "a2f3646e", "292d433e",
-                       "9a608a41", "995602e5", "8b2c7f0a", "5e08e820")),
+                       "9a608a41", "995602e5", "8b2c7f0a", "5e08e820"),
+                      restore=(("166e49a2^", "tests/test_nothing_reads_the_position_price_snapshot.py"),)),
                Revert(("06cebd9a",)), Revert(("9342086e",)), Revert(("a7700b58",))],
     "learn": [Revert(("9532b3ca",)), Revert(("994823c5",)), Revert(("02036c7f",)),
               Revert(("ae088d85", "347771b2")), Revert(("0a1e6cf1", "b2973bb1", "982d21fd", "b3090634", "191b91db")),
@@ -1191,6 +1194,7 @@ ROLLBACKS: dict[str, list[Revert]] = {
 # Sequences the old text stated, which do NOT apply. The harness must see each fail.
 WRONG_ORDERS: tuple[Revert, ...] = (
     Revert(("929a1c94", "dc90db32")),                                   # bar sessions, oldest first (T1)
+    Revert(("166e49a2", "a7700b58")),       # G3 run led by the allowance's revert: 4d15762f edits its line (21 Nov)
     Revert(("ed98e5e5", "b9d3dd6e", "9393cd5f", "b4562e30", "47831d7f", "bebc357b")),   # mirror, oldest first
     Revert(("c5d398b8", "a2a2e5ba")),                                   # rank 7, oldest first
     Revert(("5a51028a",)),                                              # DATA-9 without its two later commits
@@ -1246,6 +1250,9 @@ def _try_revert(clone: pathlib.Path, head: str, rev: Revert) -> tuple[bool, str]
     _in(clone, "revert", "--quit")
     _in(clone, "reset", "--hard", "-q", head)
     _in(clone, "clean", "-fdq")
+    for ref, path in rev.restore:
+        if _in(clone, "checkout", ref, "--", path).returncode != 0:
+            return False, f"`git checkout {ref} -- {path}` failed"
     commits = list(rev.commits)
     if rev.after:
         listed = _in(clone, "rev-list", "--no-merges", rev.after)
@@ -1284,6 +1291,8 @@ def test_a_stated_revert_order_did_not_apply(name, rev, throwaway_clone):
         assert rev.stated() in entry, (name, rev.stated())
     else:
         assert rev.stated() in entry, f"{name}: the entry no longer states `{rev.stated()}`"
+    for ref, path in rev.restore:
+        assert f"`git checkout {ref} -- {path}`" in entry, f"{name}: the entry does not state the restore of {path}"
     ok, why = _try_revert(clone, head, rev)
     assert ok, f"{name}: `git revert --no-commit {rev.stated()}` {why}"
 
@@ -1337,7 +1346,9 @@ def test_the_review_rollback_line_said_each_item_reverts_alone():
                   "18 of the 20 commits this entry first named conflict alone, `5e08e820` (RD20-1) and "
                   "`6ef853f5` included",
                   "only `9342086e` (UI-N10), `06cebd9a` and the hunks commit `a7700b58` are clean alone",
-                  "Revert newest first and stop at the item you want out:", "The whole run is clean on the join head",
+                  "Then revert newest first and stop at the item you want out:",
+                  "With the restore first, the whole run is clean on the join head",
+                  "a `git revert` of `166e49a2` conflicts in that file",
                   "To take RD20-1 out, revert the run down to and including `5e08e820`",
                   "`6ef853f5` is not reverted \"first\": it conflicts alone",
                   "**The allowance of `166e49a2`, and the full suite.**",
