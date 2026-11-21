@@ -2111,6 +2111,33 @@ function chainChip(mk){
   };
 }
 
+// P-4 (W2-PAGE, UIS-10, 21 Nov 2026): a chain read that was refused left the chip green and DEAD FEED could not
+// fire (22 of 389 session cycles on 20 Nov; the book is then only a couple of minutes old, so the chip's own
+// "older than 300 s" rule never fires). The engine writes "no chain snapshot this cycle: nothing to open against" on
+// a cycle that has no snapshot; this page counts those in the cycle list it already fetches (`/api/cycles`), over
+// IN-SESSION cycles only (a cycle outside the session has no read by design), newest first by the cycle's own time.
+// The source health's `errors_1h` and `attempts_1h` are not served and are LIFETIME totals, so they are not used.
+// `chainChip` itself is unchanged; this adds to it. Engine text goes through esc() or a title property only.
+const REFUSED_CHAIN_READ_STEM="no chain snapshot this cycle";
+function refusedChainReads(cy, window){
+  const rows=(Array.isArray(cy)?cy:[]).filter(c=>c&&c.market_open===true&&typeof c.at==="string"
+      &&!Number.isNaN(Date.parse(c.at))).sort((a,b)=>Date.parse(b.at)-Date.parse(a.at));
+  const take=window>0?rows.slice(0,window):rows;
+  const said=c=>(Array.isArray(c.errors)?c.errors:[]).find(e=>typeof e==="string"&&e.startsWith(REFUSED_CHAIN_READ_STEM));
+  const refused=take.filter(c=>said(c)!==undefined);
+  return {n:refused.length, m:take.length, lastRefused:take.length>0&&refused.includes(take[0]),
+          newestAt:refused.length?refused[0].at:null, said:refused.length?said(refused[0]):null};
+}
+function chainChipWithRefusals(mk, cy){
+  const cc=chainChip(mk);
+  const rf=refusedChainReads(cy,30);
+  if(!rf.n) return cc;
+  const count=`${rf.n} of the last ${rf.m}`;
+  return {text:cc.text+(rf.lastRefused?` \u00b7 last read refused (${count})`:` \u00b7 ${count} reads refused`),
+    cls:cc.cls==="dead"?"dead":"warn",
+    title:(cc.title||"")+` \u2014 ${count} session cycles had no chain read; the newest at ${etTime(rf.newestAt)}. `
+      +`The engine said: "${rf.said}".`};
+}
 // `errors` and `notes` arrive already split by /api/cycles. The engine has one
 // list to record on, so "inside the session-end flatten window; no new
 // positions" — the exit rules working exactly as designed, on every cycle of the
@@ -7525,6 +7552,15 @@ function globalAlerts(D){
             +(typeof mk.age_reason==="string"&&mk.age_reason?mk.age_reason:"reason not served")+"."+deadFeedStops});
     }
   }
+  // P-4 (UIS-10): more than 2 of the last 10 session cycles had no chain read at all. The chip says each one; this
+  // says the run. Only inside the session, as DEAD FEED is.
+  if(st&&st.market_open===true){
+    const rf=refusedChainReads(D.cy,10);
+    if(rf.n>2)
+      out.push({head:"CHAIN READS REFUSED",cls:"warn",link:"paper",
+        text:`${rf.n} of the last ${rf.m} session cycles had no chain read (the newest at ${etTime(rf.newestAt)}). `
+          +`The engine said: "${rf.said}".`});
+  }
   const loop=ruleLoopAlerts(D,riskBig.length>0);
   return loop.big.concat(riskBig,out,loop.small);
 }
@@ -9431,7 +9467,7 @@ function paint(D){
     $("c-spot").title=mk?"no chain snapshot this cycle":"/api/market did not answer";
   }
   draw("c-chain",()=>{
-    const cc=chainChip(mk);
+    const cc=chainChipWithRefusals(mk,cy);
     chip($("c-chain"),cc.text,cc.cls); $("c-chain").title=cc.title;
   });
 
