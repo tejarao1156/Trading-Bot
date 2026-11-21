@@ -1,0 +1,44 @@
+diff --git a/src/tbot/web/api.py b/src/tbot/web/api.py
+index f37370f..4544c93 100644
+--- a/src/tbot/web/api.py
++++ b/src/tbot/web/api.py
+@@ -99,6 +99,7 @@ from tbot.ops.health import SourceRegistry
+ from tbot.paper_trading.compute.long_term import (
+     profile_from_config as long_term_profile_from_config,
+ )
++from tbot.paper_trading.risk.long_term_exits import EDGE_TOLERANCE
+ from tbot.risk.cost_gate import cost_gate
+ from tbot.risk.drawdown import CLEAR_COMMAND, float_state
+ from tbot.risk.exits import ExitRules, quick_profit_target, trading_hours_between
+@@ -668,7 +669,8 @@ class CycleView:
+         }
+ 
+ 
+-def _trigger_cent(entry: float, fraction: float, *, up: bool) -> float | None:
++def _trigger_cent(entry: float, fraction: float, *, up: bool,
++                  tolerance: float = 0.0) -> float | None:
+     """The first whole cent at which the exit rule actually fires.
+ 
+     Rounded in the direction that fires, never to the nearest tick, and for the
+@@ -701,7 +703,7 @@ def _trigger_cent(entry: float, fraction: float, *, up: bool) -> float | None:
+     for _ in range(3):
+         price = cents / 100.0
+         change = (price - entry) / entry
+-        if (change >= fraction) if up else (change <= -fraction):
++        if (change >= fraction - tolerance) if up else (change <= -fraction + tolerance):
+             return price
+         cents += 1 if up else -1
+     return price
+@@ -10918,8 +10920,10 @@ def create_app(state: DashboardState) -> FastAPI:
+             same_day_only = None
+             if long_term_side is not None:
+                 prof = long_term_profile_from_config(state.config)
+-                target_price = _trigger_cent(entry, prof.take_profit_fraction, up=True)
+-                stop_price = _trigger_cent(entry, prof.stop_fraction, up=False)
++                target_price = _trigger_cent(entry, prof.take_profit_fraction, up=True,
++                                             tolerance=EDGE_TOLERANCE)
++                stop_price = _trigger_cent(entry, prof.stop_fraction, up=False,
++                                           tolerance=EDGE_TOLERANCE)
+                 target_gain = ((target_price - entry) * 100.0 * size
+                                if target_price is not None else None)
+                 progress = None

@@ -16,7 +16,10 @@ The hunk (``src/tbot/web/api.py``):
    same for the stop (``from tbot.paper_trading.risk.long_term_exits import EDGE_TOLERANCE``).
    The shared-ladder callers keep ``tolerance=0.0``: ``should_exit`` was not changed.
 
-The oracle is ``decide`` itself, never a typed number.
+The patch file is ``hunks/H-M1-page-trigger.patch`` (checked with ``git apply --check`` on the
+group's head; with it applied, this file, ``tests/test_positions_panel_long_term_lot.py`` and
+``tests/test_dashboard_truth.py`` pass: 40 tests in a scratch copy). The oracle is ``decide``
+itself, never a typed number.
 """
 import datetime as dt
 
