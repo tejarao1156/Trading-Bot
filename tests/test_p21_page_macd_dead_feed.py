@@ -31,7 +31,7 @@ def test_dead_feed_did_not_say_what_it_stops(tmp_path):
     (text,) = _alerts(tmp_path, stale)
     assert "Why:" in text and "held since the last fetch" in text, text
     assert "new entries" in text and "R9" in text, "what a stale book stops was not said"
-    assert "held lot" in text, "what it means for a held lot was not said"
+    assert "held long_term lot" in text, "what it means for a held lot was not said"
     (gone,) = _alerts(tmp_path, {"available": False})
     assert "no option chain" in gone and "new entries" in gone and "Why:" in gone
     # a reason the API did not serve is said to be unserved, never invented

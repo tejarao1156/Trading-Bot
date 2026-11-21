@@ -9014,9 +9014,9 @@ _SWITCH_WHAT: dict[str, str] = {
         "Model layer, Jev reader. It lets the shadow layer ask the Jev model. It places no "
         "order. Only the host can set it."),
     "shadow_auto_promotion_enabled": (
-        "Shadow auto-promotion. Once a day, a tested change to opening_drive or macd_rsi that "
-        "cleared 5 independent trades is written to the settings table. It never changes "
-        "long_term. A prod profile always sets this switch to OFF."),
+        "Shadow auto-promotion. Once a day, a tested change to the own setting of a shadow "
+        "strategy that cleared 5 independent trades is written to the settings table. It never "
+        "changes long_term. A prod profile always sets this switch to OFF."),
     "run_now_trigger_enabled": (
         "Run now. One click on the LLM Council page asks the council, the tuner and shadow "
         "auto-promotion to run on the next cycle. A prod profile always sets this switch to OFF."),

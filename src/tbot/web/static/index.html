@@ -5356,7 +5356,7 @@ function potentialLineHtml(p){
 // is printed as served.
 const MACD_STATUS_WORDS={"signal":"signal","flat-ignored":"a flat reading, ignored",
   "no-signal":"no signal","warming":"no signal: not enough bars yet","stale":"no signal: the bars are stale",
-  "gap":"no signal: too many bars missing","no-bars":"no signal: no bars served",
+  "gap":"no signal: a bar is missing or unusable","no-bars":"no signal: no bars served",
   "out-of-window":"no signal: outside the entry window"};
 // One potential entry as a sentence. Three shapes reach this box: the MACD/RSI rule's last
 // reading (`status`, `reason`, `side`, `closes_at`), a ranked signal row (`symbol`, `direction`,
@@ -6579,8 +6579,8 @@ function capitalAccountRows(acct){
     rows.push(["long_term per-contract cap",
       lt==null||chN(lt.per_contract)==null
         ? '<span class="muted">not available</span>'
-        : `${money(lt.per_contract)} <span class="muted">(its own cap inside its own envelope ${money(lt.envelope)}`
-          +`${lt.enabled===false?"; long_term is OFF":""}; the cap above does not apply to it)</span>`]);
+        : `${money(lt.per_contract)} <span class="muted">(long_term's own cap, inside its own envelope ${money(lt.envelope)}`
+          +`${lt.enabled===false?"; long_term is OFF":""}; the row above is the shared proposers' cap)</span>`]);
   }
   return rows;
 }
@@ -7332,8 +7332,8 @@ function globalAlerts(D){
   // order priced off a book older than its limit) and, for a held lot, that its exit needs a fresh
   // printed bid of that contract, which the held read supplies one contract at a time.
   const deadFeedStops=" What it stops: new entries (R9 refuses an order priced off a book older than its limit). "
-    +"A held lot is sold only off a fresh printed bid of its own contract, read one contract at a time: "
-    +"see \"A HELD LOT CANNOT BE SOLD NOW\" if one cannot be read.";
+    +"A held long_term lot is sold only off a fresh printed bid of its own contract, read one contract at a time "
+    +"when the chain has none: see \"A HELD LOT CANNOT BE SOLD NOW\" if one cannot be read.";
   if(st&&st.market_open===true){
     if(!mk||!mk.available)
       out.push({head:"DEAD FEED",cls:"dead",link:"paper",
