@@ -1738,6 +1738,88 @@ def postmortem_gap_lines(paper_closed: Sequence[Mapping[str, Any]], unreadable: 
     return out
 
 
+MOVE_BUCKETS = ((0.005, "under 0.5%"), (0.01, "0.5% to 1%"), (0.02, "1% to 2%"), (0.03, "2% to 3%"),
+                (math.inf, "3% or more"))
+"""Upper bound (exclusive) and label of each size-of-move bucket of the drive's what-if table (S-C4). A move exactly
+on an edge goes to the larger bucket; the sign is the side and is ignored here."""
+
+
+def move_bucket(move: object) -> str | None:
+    """The bucket of a move from the open (a fraction, signed), or ``None`` when it is missing or not a finite number."""
+    if isinstance(move, bool) or not isinstance(move, int | float) or not math.isfinite(move):
+        return None
+    size = abs(float(move))
+    return next(label for bound, label in MOVE_BUCKETS if size < bound)
+
+
+def load_move_features(conn: sqlite3.Connection) -> dict[tuple[dt.datetime, str, str], float]:
+    """``(cycle_at, occ_symbol, signal) -> od_move`` for every opening-drive feature row with a move. The move is
+    the fraction of the official open at the fire (``shadow_decision_features.od_move``). Raises ``sqlite3.Error``."""
+    out: dict[tuple[dt.datetime, str, str], float] = {}
+    for row in conn.execute("SELECT cycle_at, occ_symbol, signal, od_move FROM shadow_decision_features "
+                            "WHERE od_move IS NOT NULL"):
+        at = _aware(row["cycle_at"])
+        if at is not None and isinstance(row["od_move"], int | float):
+            out[(at, str(row["occ_symbol"]), str(row["signal"]))] = float(row["od_move"])
+    return out
+
+
+def _gradient_block(label: str, rows: Sequence[PredictionRow],
+                    features: Mapping[tuple[dt.datetime, str, str], float]) -> list[str]:
+    graded = [r for r in rows if is_graded(r)]
+    if not graded:
+        return [f"{label}: no graded drive what-if row."]
+    cells: dict[str, list[PredictionRow]] = {}
+    unknown = 0
+    for r in graded:
+        move = features.get((r.cycle_at.astimezone(dt.UTC), r.occ_symbol, r.signal))
+        bucket = move_bucket(move)
+        if bucket is None:
+            unknown += 1
+            continue
+        cells.setdefault(bucket, []).append(r)
+
+    def windows(group: Sequence[PredictionRow]) -> tuple[int, int, float]:
+        kept = independent_rows(group)
+        return len(kept), sum(1 for r in kept if (r.pnl_dollars or 0.0) > 0), round(
+            sum(r.pnl_dollars or 0.0 for r in kept), 2)
+
+    out = [f"{label}: {len(graded)} graded row(s)."]
+    for _, name in MOVE_BUCKETS:
+        group = cells.get(name)
+        if not group:
+            continue
+        wins = sum(1 for r in group if (r.pnl_dollars or 0.0) > 0)
+        n_win, k_win, net_win = windows(group)
+        calls = [r for r in group if r.right == "C"]
+        puts = [r for r in group if r.right == "P"]
+        out.append(
+            f"  - {name}: {len(group)} row{'' if len(group) == 1 else 's'} ({wins} W / {len(group) - wins} L), raw net "
+            f"{_money(round(sum(r.pnl_dollars or 0.0 for r in group), 2))}, {n_win} independent "
+            f"window{'' if n_win == 1 else 's'} ({k_win} win{'' if k_win == 1 else 's'}), independent net "
+            f"{_money(net_win)} ({noise_label(n_win)}); calls {len(calls)} row{'' if len(calls) == 1 else 's'} "
+            f"({windows(calls)[0]} window(s)), puts {len(puts)} row{'' if len(puts) == 1 else 's'} "
+            f"({windows(puts)[0]} window(s)).")
+    if unknown:
+        out.append(f"  - {unknown} row(s) with no recorded move are not in any bucket.")
+    return out
+
+
+def what_if_gradient_lines(today: Sequence[PredictionRow], through: Sequence[PredictionRow],
+                           features: Mapping[tuple[dt.datetime, str, str], float] | None,
+                           day: dt.date) -> list[str]:
+    """The drive's graded what-if rows by size of move at the fire and by side, for the day and through the day
+    (S-C4, 20 Nov 2026). Raw rows overstate (overlapping holds), so each bucket also shows its independent windows,
+    swept on the bucket's own rows. **Evidence for a record, never a tuning sample:** five buckets are a forking path
+    that was looked at without correction, the days are one regime, and nothing in the review's tuning rule reads this."""
+    head = ("What-if gradient: the drive's graded what-if rows by size of move from the open at the fire and by side "
+            "(evidence, never a tuning sample; five buckets are a forking path; one regime; before fees)")
+    if features is None:
+        return [f"{head}: the decision features could not be read, so no row is placed in a bucket."]
+    return [head + ".", *_gradient_block(f"Today, {day:%a %d %b}", today, features),
+            *_gradient_block(f"Through {day:%a %d %b}, every graded drive what-if row", through, features)]
+
+
 ENTRY_QUOTE_KEYS = ("quote_age_s", "quote_stamp", "carried", "book_tier")
 """The keys G2's writer adds to ``meta.long_term`` of an entry order (RD20-4, 20 Nov 2026): how old the chain row's
 quote was at the pick, its stamp, whether the row was a carried warm-cache copy, and the band it came from (``hot``
@@ -2094,6 +2176,8 @@ class DayReview:
     """The per-lot excursion and rule-path table (RD20-3)."""
     cancels: Sequence[str] = ()
     """Entry orders, fills and cancels by quote age and band (RD20-4's reader)."""
+    gradient: Sequence[str] = ()
+    """The drive's what-if rows by size of move and side (S-C4)."""
 
 
 # ---------------------------------------------------------------------------- the bot's own log
@@ -2444,6 +2528,7 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
     samples = strategy_samples(history, day, [*exclusion, *prior_windows], bumps)
     paper = _read(failed, "trade_postmortem", lambda: load_paper_closed(conn, day), [])
     entry_orders = _read(failed, "order_events", lambda: load_entry_orders(conn, day), None)
+    move_features = _read(failed, "shadow_decision_features", lambda: load_move_features(conn), None)
     bars = bar_set.bars if bar_set else ()
     legs = hindsight_legs(bars) if bars else []
     triggers = causal_triggers(bars) if bars else []
@@ -2485,7 +2570,12 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
         what_if_silence=what_if_silence_lines(funnels, streams, log_facts), mirror=mirror_lines(log_facts),
         postmortem=postmortem_gap_lines(paper, unreadable="trade_postmortem" in failed),
         excursions=excursion_lines(conn, day, round_trips, settings),
-        cancels=cancel_lines(entry_orders))
+        cancels=cancel_lines(entry_orders),
+        gradient=what_if_gradient_lines(
+            [r for r in by_strategy.get("opening_drive", []) if kind_of_row(r) == "what_if"],
+            [r for r in drop_degraded(history, [*exclusion, *prior_windows])
+             if strategy_of_row(r) == "opening_drive" and kind_of_row(r) == "what_if"],
+            move_features, day))
 
 
 def _bump_or(conn: sqlite3.Connection, change: Change) -> dt.datetime:
@@ -2633,6 +2723,8 @@ def render_markdown(review: DayReview) -> str:
     for line in review.excursions:
         w(line if line.startswith("  ") else f"- {line}")
     for line in review.cancels:
+        w(line if line.startswith("  ") else f"- {line}")
+    for line in review.gradient:
         w(line if line.startswith("  ") else f"- {line}")
     w("")
     w("| Strategy | Kind | Stream | Rows | Contracts | Independent n | Wins | Net before fees (independent) | Raw net before fees (overlapping, overstates) | Unknown | Open | Left out (excluded window) | Sample |")
