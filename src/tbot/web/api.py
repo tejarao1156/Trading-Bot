@@ -8803,28 +8803,27 @@ _SWITCH_WHAT: dict[str, str] = {
         "One-sided re-fire: a re-entry on the side the last fire was taken needs the move to have "
         "EXTENDED; a fade toward the open is momentum draining and is refused. Off puts back the "
         "symmetric rule (any change of the move counts as new). Paper only; prod runs it off."),
+    # A TEMPLATE, filled from the running configuration by `_macd_rsi_switch_text` (UI-N8, 20 Nov
+    # 2026). It typed in "09:35 to 15:00 ET", "(10) entries each day", "macd_rsi_min_dte (5)", a $30
+    # target and "the Tesla report of 21 Oct 2026" while the rows said 15 entries and a window to
+    # 15:55. Written in ASD-STE100 (tests/test_macd_rsi_config.py checks the sentences).
     "macd_rsi_enabled": (
-        "MACD/RSI master switch. It runs the operator's reversal rule on paper money only. "
-        "From 09:35 to 15:00 ET, the rule reads the newest closed five-minute TSLA bar. The "
-        "rule buys a CALL when RSI(14) is at or below macd_rsi_rsi_low. For a CALL, the MACD "
-        "histogram must also be below zero and must have just started to rise. The rule buys "
-        "a PUT when the opposite is true. The rule ignores a reading when ADX(14) is below "
-        "macd_rsi_adx_flat. It records that reading as flat-ignored. The rule chooses a "
-        "contract with at least macd_rsi_min_dte (5) calendar days to expiry. It makes at "
-        "most macd_rsi_max_fires_per_day (10) entries each day. The bot sells a MACD/RSI lot "
-        "when a fresh, printed bid reaches the price paid plus macd_rsi_take_profit_dollars. "
-        "The default target is $30, which is in the operator's range of $30 to $40. For these "
-        "lots, this target replaces the $12 quick-profit tier. A prod profile always sets "
-        "this switch to OFF. A settings row cannot change this. The operator decided to run "
-        "this rule. This is NOT a measured edge. The 8-year study of this repository found "
-        "+0.58 bp at 30 minutes (t +0.25) for a similar entry. The same study found -4.77 bp "
-        "(t -1.68) for a sell-on-reversal exit. Rule R17 guards the Tesla report of 21 Oct 2026, "
-        "after the close. In full mode, R17 refuses every order from Mon 19 to Thu 22 Oct, so "
-        "the first possible order is Fri 23 Oct. In same-day mode, the paper default since 19 "
-        "Oct, R17 refuses only from 14:00 ET on 21 Oct until the report. In that mode the "
-        "session-end flatten closes every lot the same day. The R17 row of this page shows the "
-        "mode in force. To stop this strategy, set the settings row macd_rsi_enabled "
-        "to false, and then restart."),
+        "MACD/RSI master switch. {mode_sentence} {window_sentence} The rule buys a CALL when "
+        "RSI(14) is at or below macd_rsi_rsi_low. For a CALL, the MACD histogram must also be "
+        "below zero and must have just started to rise. The rule buys a PUT when the opposite "
+        "is true. The rule ignores a reading when ADX(14) is below macd_rsi_adx_flat. It "
+        "records that reading as flat-ignored. The rule chooses a contract with at least "
+        "macd_rsi_min_dte ({min_dte}) calendar days to expiry. It makes at most "
+        "macd_rsi_max_fires_per_day ({fires}) entries each day. A MACD/RSI lot sells when a "
+        "fresh, printed bid reaches the price paid plus macd_rsi_take_profit_dollars "
+        "({target}). The operator's range for this target is $30 to $40. For these lots, "
+        "this target replaces the quick-profit tier. A prod profile always sets this switch to "
+        "OFF. A settings row cannot change this. The operator decided to run this rule. This is "
+        "NOT a measured edge. The 8-year study of this repository found +0.58 bp at 30 minutes "
+        "(t +0.25) for a similar entry. The same study found -4.77 bp (t -1.68) for a "
+        "sell-on-reversal exit. Rule R17 is the earnings blackout, and it applies to every "
+        "order. To stop this strategy, set the settings row macd_rsi_enabled to false, and "
+        "then restart. {r17_detail}"),
     "macd_rsi_indicator_exit_enabled": (
         "MACD/RSI indicator exit. This switch controls one sell rule. This rule runs on paper "
         "money only. The rule applies only to lots that the MACD/RSI strategy opened. The "
@@ -8919,6 +8918,73 @@ _SWITCH_WHAT: dict[str, str] = {
         "Jev may raise: NOT BUILT. A model may make the bot do less, never more, so "
         "nothing reads this and changing it does nothing."),
 }
+
+def _switch_number(cfg: Mapping[str, Any], key: str) -> float | None:
+    """A numeric dial as the running configuration holds it, else ``None`` (never a made-up zero)."""
+    value = cfg.get(key, DEFAULTS.get(key))
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _switch_plain_number(value: float | None) -> str:
+    if value is None:
+        return "unreadable"
+    return str(int(value)) if value == int(value) else f"{value:g}"
+
+
+def _macd_rsi_switch_text(cfg: Mapping[str, Any]) -> str:
+    """The MACD/RSI master switch's words, filled from the configuration this process runs with.
+
+    UI-N8 (20 Nov 2026). Never raises; a dial it cannot read is the word "unreadable" in the
+    sentence it belongs to, never a default typed here.
+    """
+    from tbot.learning.tier_promotion import tier_from_mode
+
+    def clock(minutes: float | None) -> str | None:
+        if minutes is None:
+            return None
+        return (dt.datetime(2000, 1, 3, 9, 30) + dt.timedelta(minutes=minutes)).strftime("%H:%M")
+
+    first = clock(_switch_number(cfg, "macd_rsi_first_signal_min"))
+    last = clock(_switch_number(cfg, "macd_rsi_last_signal_min"))
+    if first is not None and last is not None:
+        window = (f"From {first} to {last} ET on a full trading day, the rule reads the newest "
+                  "closed five-minute TSLA bar.")
+    else:
+        window = ("The entry window is unreadable: macd_rsi_first_signal_min or "
+                  "macd_rsi_last_signal_min is not a number.")
+
+    mode = cfg.get("macd_rsi_mode", DEFAULTS.get("macd_rsi_mode"))
+    if mode == "act":
+        mode_sentence = "It runs the operator's reversal rule on paper money only."
+    elif tier_from_mode(mode) == "shadow" and mode == "shadow":
+        mode_sentence = ("It runs the operator's reversal rule as a SHADOW strategy. "
+                         "macd_rsi_mode is shadow, so each signal is graded as a what-if. "
+                         "The bot sends no order for it.")
+    else:
+        mode_sentence = ("macd_rsi_mode is unreadable, so this text does not say if the rule "
+                         "sends orders.")
+
+    blackout = cfg.get("earnings_blackout_mode", DEFAULTS.get("earnings_blackout_mode"))
+    r17 = (f"earnings_blackout_mode is {blackout if isinstance(blackout, str) and blackout else 'unreadable'}. "
+           "In full mode, R17 refuses every new position inside an earnings window. In same_day "
+           "mode, it refuses only from 14:00 ET on the report day until the report. The "
+           "session-end flatten then closes every lot the same day. The allowance in same_day "
+           "mode covered one report only, on 22 Oct 2026.")
+    target = _switch_number(cfg, "macd_rsi_take_profit_dollars")
+    return _SWITCH_WHAT["macd_rsi_enabled"].format(
+        mode_sentence=mode_sentence, window_sentence=window,
+        min_dte=_switch_plain_number(_switch_number(cfg, "macd_rsi_min_dte")),
+        fires=_switch_plain_number(_switch_number(cfg, "macd_rsi_max_fires_per_day")),
+        target="unreadable" if target is None else f"${target:g}", r17_detail=r17)
+
+
+# Keys whose words depend on the running configuration: {key: builder(cfg) -> text}. The entry in
+# `_SWITCH_WHAT` for such a key is the template the builder fills.
+_SWITCH_WHAT_BUILT: dict[str, Any] = {"macd_rsi_enabled": _macd_rsi_switch_text}
+
 
 # Keys that are COPIES of another key, written by the application at start so older readers
 # say what is running: {mirror: the key that really decides}. A TBOT_ line for the mirror
@@ -9250,6 +9316,7 @@ def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
             # ON beside a description would claim it does something.
             "what": ("nothing reads this setting yet, so changing it does nothing"
                      if key in unread_keys else
+                     _SWITCH_WHAT_BUILT[key](cfg) if key in _SWITCH_WHAT_BUILT else
                      _SWITCH_WHAT.get(key, "no description has been written for this switch yet")),
             "change_line": (off_line if label == "ON" else on_line if label == "OFF"
                             else f"{on_line} or {off_line}"),

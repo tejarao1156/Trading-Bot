@@ -83,3 +83,55 @@ __out={{on, off, unknown: __els['longterm-cap'].textContent}};
     assert "sold the day it is bought" in out["on"] and "multi-week" in out["on"]
     assert "sold the day it is bought" not in out["off"]
     assert "sold the day it is bought" not in out["unknown"]
+
+
+# ------------------------------------------------------------------ UI-N8
+def _switch_what(cfg, name="macd_rsi_enabled"):
+    body = _client(cfg).get("/api/switches").json()
+    assert body["available"] is True, body
+    return {r["name"]: r for r in body["rows"]}[name]["what"]
+
+
+def test_the_switch_text_named_a_cap_the_row_no_longer_holds():
+    """The MACD/RSI switch text typed in "09:35 to 15:00 ET", "(10) entries each day", "macd_rsi_min_dte
+    (5)", a $30 target and "the Tesla report of 21 Oct 2026". The running rows held 15 entries, a
+    window to 15:55 and a different day. The text is built from the running configuration now."""
+    cfg = {"macd_rsi_enabled": True, "macd_rsi_mode": "shadow",
+           "macd_rsi_first_signal_min": 5.0, "macd_rsi_last_signal_min": 385.0,
+           "macd_rsi_max_fires_per_day": 15, "macd_rsi_min_dte": 7,
+           "macd_rsi_take_profit_dollars": 35.0, "earnings_blackout_mode": "full"}
+    text = _switch_what(cfg)
+    assert "From 09:35 to 15:55 ET" in text
+    assert "macd_rsi_max_fires_per_day (15)" in text
+    assert "macd_rsi_min_dte (7)" in text
+    assert "$35" in text
+    for stale in ("(10) entries", "09:35 to 15:00", "21 Oct 2026", "(5) calendar", "default target is $30"):
+        assert stale not in text, f"the text still says {stale!r}"
+    assert "SHADOW" in text and "no order" in text, "a shadow strategy was described as trading"
+    assert "earnings_blackout_mode is full" in text
+    acting = _switch_what({**cfg, "macd_rsi_mode": "act", "earnings_blackout_mode": "same_day"})
+    assert "paper money" in acting and "SHADOW" not in acting
+    assert "earnings_blackout_mode is same_day" in acting
+
+
+def test_the_switch_text_survived_an_unreadable_dial():
+    """A dial that is not a number is "unreadable" in the text, never a made-up 0 or 15:00."""
+    text = _switch_what({"macd_rsi_enabled": True, "macd_rsi_last_signal_min": "soon",
+                         "macd_rsi_max_fires_per_day": None})
+    assert "unreadable" in text
+    assert "15:00" not in text
+
+
+def test_the_built_switch_text_was_not_simple_technical_english():
+    """The text filled from the configuration keeps the sentence limits of the template (ASD-STE100:
+    at most 25 words in a descriptive sentence, 20 in an instruction, no semicolon or dash)."""
+    import re
+
+    for cfg in ({"macd_rsi_mode": "shadow"}, {"macd_rsi_mode": "act"},
+                {"macd_rsi_mode": "act", "earnings_blackout_mode": "same_day"},
+                {"macd_rsi_last_signal_min": "soon", "macd_rsi_mode": None}):
+        text = _switch_what({"macd_rsi_enabled": True, **cfg})
+        assert ";" not in text and "—" not in text, cfg
+        for sentence in re.split(r"(?<=\.)\s+(?=[A-Z])", text.strip()):
+            limit = 20 if sentence.startswith("To ") else 25
+            assert len(sentence.split()) <= limit, (cfg, len(sentence.split()), sentence)
