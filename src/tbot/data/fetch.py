@@ -28,11 +28,12 @@ import email.utils
 import logging
 import math
 import random
+import re
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -92,6 +93,62 @@ _PERMANENT_REDIRECTS = (301, 308)
 
 class _DeadlineExceeded(Exception):
     """The body did not finish arriving inside the attempt's wall clock."""
+
+
+def _loggable_url(url: str) -> str:
+    """The form of a URL a log line may carry: scheme, host and path.
+
+    The query string is where a feed puts its key (``.../foolwatch?apikey=...``, the adopted
+    target of DATA-6, was written to the log at every adoption), so it is left out, with any
+    user-info and any fragment. A URL that cannot be read is named as unreadable and not echoed.
+    Only the log line changes: the request, the adoption and the cache key keep the full URL.
+    """
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "<unreadable url>"
+    host = parts.netloc.rpartition("@")[2]
+    # `urlsplit` leaves ";key=value" path parameters in the path, and a token can ride there too.
+    return urlunsplit((parts.scheme, host, parts.path.split(";")[0], "", ""))
+
+
+_URL_WITH_QUERY = re.compile(r"""(https?://[^\s"'?#]+)\?[^\s"'#]*""")
+
+
+class _RedactQueryFilter(logging.Filter):
+    """Drops the query string from any URL in a log record (DATA-8 review S3, 21 Nov 2026).
+
+    ``httpx`` logs every request it makes at INFO on its OWN logger, with the whole URL:
+    ``HTTP Request: GET https://www.fool.com/a/feeds/foolwatch?apikey=... "HTTP/1.1 200 OK"``, on every
+    poll of that feed. :func:`_loggable_url` only governs this module's lines. The record is rewritten,
+    not dropped: the session check script under ``scripts/`` counts ``HTTP Request:`` lines by host, path and
+    status, and ``tests/test_llm_gate_secrets.py`` pins that the bot keeps the line, so setting the
+    logger to WARNING would blind both. Never raises, never drops a record."""
+
+    tbot_redacts_queries = True
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            text = record.getMessage()
+            if "?" in text:
+                clean = _URL_WITH_QUERY.sub(r"\1", text)
+                if clean != text:
+                    record.msg, record.args = clean, ()
+        except Exception:                     # a logging filter must never break the caller
+            pass
+        return True
+
+
+def _redact_httpx_queries() -> None:
+    """Install :class:`_RedactQueryFilter` on the ``httpx`` logger, once however often this module is
+    loaded. A logger-level filter survives ``logging.basicConfig(force=True)``, which replaces handlers
+    and not filters, so ``app.configure_logging`` needs no change."""
+    logger = logging.getLogger("httpx")
+    if not any(getattr(f, "tbot_redacts_queries", False) for f in logger.filters):
+        logger.addFilter(_RedactQueryFilter())
+
+
+_redact_httpx_queries()
 
 
 def _permanent_target(resp: httpx.Response, asked: str) -> str | None:
@@ -597,7 +654,8 @@ class Fetcher:
                         self._adopted[url] = moved_to
                         log.info("fetch: %s moved permanently to %s and that "
                                  "answered 200; asking it directly for the rest "
-                                 "of this run", url, moved_to)
+                                 "of this run", _loggable_url(url),
+                                 _loggable_url(moved_to))
                 return FetchResult(url, 200, content, elapsed_s=elapsed)
 
             last_error = f"HTTP {status}"
@@ -626,7 +684,7 @@ class Fetcher:
             hold = min(base * 2.0 ** min(n - 1, 16), FORBIDDEN_HOLD_CAP_S)
             self._forbidden_until[url] = self.hold_clock() + hold
         log.warning("fetch: %s answered 403 (number %d in a row); not asked "
-                    "again for %.0fs", url, n, hold)
+                    "again for %.0fs", _loggable_url(url), n, hold)
 
     def _forgive(self, url: str) -> None:
         """Any answer that is not a 403 ends the hold. Caller holds the lock."""

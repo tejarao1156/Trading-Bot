@@ -54,6 +54,8 @@ def _row(**over) -> dict:
         "solved_rate_source": None, "quoted_at": QUOTED_AT, "quote_age_s": 30.0,
         "field_sources": None, "recorded_at": taken,
         "fetched_at": None, "carried": None,
+        "session_phase": None, "book_scope": None,
+        "delta_known": None, "gamma_known": None, "theta_known": None,
     }
     row.update(over)
     return row

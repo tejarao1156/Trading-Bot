@@ -68,8 +68,8 @@ def _atm_iv(snap: ChainSnapshot, near: float = 0.02) -> float | None:
 _CHAIN_SUMMARY_SQL = """INSERT INTO chain_summary
      (snapshot_key, snapshot_ts, source, spot, contracts_seen, contracts_usable,
       atm_iv, put_call_oi_ratio, data_age_s, age_is_measured, assumed_delay_s,
-      recorded_at)
-   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+      recorded_at, session_phase, book_scope)
+   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
    ON CONFLICT(snapshot_key) DO UPDATE SET
      snapshot_ts=excluded.snapshot_ts,
      source=excluded.source, spot=excluded.spot,
@@ -79,19 +79,21 @@ _CHAIN_SUMMARY_SQL = """INSERT INTO chain_summary
      data_age_s=excluded.data_age_s,
      age_is_measured=excluded.age_is_measured,
      assumed_delay_s=excluded.assumed_delay_s,
-     recorded_at=excluded.recorded_at"""
+     recorded_at=excluded.recorded_at,
+     session_phase=excluded.session_phase, book_scope=excluded.book_scope"""
 
 _GEX_SQL = """INSERT INTO gex_levels
      (snapshot_key, snapshot_ts, total_gex, call_gex, put_gex, zero_gamma_level,
-      call_wall, put_wall, source, oi_asof, recorded_at)
-   VALUES (?,?,?,?,?,?,?,?,?,?,?)
+      call_wall, put_wall, source, oi_asof, recorded_at, session_phase, book_scope)
+   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
    ON CONFLICT(snapshot_key) DO UPDATE SET
      snapshot_ts=excluded.snapshot_ts,
      total_gex=excluded.total_gex, call_gex=excluded.call_gex,
      put_gex=excluded.put_gex, zero_gamma_level=excluded.zero_gamma_level,
      call_wall=excluded.call_wall, put_wall=excluded.put_wall,
      source=excluded.source, oi_asof=excluded.oi_asof,
-     recorded_at=excluded.recorded_at"""
+     recorded_at=excluded.recorded_at,
+     session_phase=excluded.session_phase, book_scope=excluded.book_scope"""
 
 
 def snapshot_key(snap: ChainSnapshot, *, cycle_s: float | None = None) -> str:
@@ -155,7 +157,11 @@ def _chain_summary_row(snap: ChainSnapshot, cycle_s: float | None) -> tuple:
             (put_oi / call_oi) if puts and call_oi else None,
             int(snap.data_age_s), int(snap.age_is_measured),
             None if snap.age_is_measured else float(snap.assumed_delay_s),
-            utcnow_iso())
+            utcnow_iso(),
+            # DATA-2 (v23, record only): which part of the day the bot received the book, and how much
+            # of what its producer selected the book holds. NULL = unknown (a source that never says,
+            # a calendar that could not answer): never 'session', never 'full'.
+            getattr(snap, "session_phase", None), getattr(snap, "book_scope", None))
 
 
 def _gex_row(snap: ChainSnapshot, asof: dt.date,
@@ -196,7 +202,8 @@ def _gex_row(snap: ChainSnapshot, asof: dt.date,
             g.total, g.call_total, g.put_total,
             flip, front.call_wall if front else None,
             front.put_wall if front else None, snap.source,
-            g.oi_asof.isoformat() if g.oi_asof else None, utcnow_iso())
+            g.oi_asof.isoformat() if g.oi_asof else None, utcnow_iso(),
+            getattr(snap, "session_phase", None), getattr(snap, "book_scope", None))
 
 
 def record_snapshot(conn: sqlite3.Connection, snap: ChainSnapshot,

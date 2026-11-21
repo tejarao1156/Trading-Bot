@@ -9,8 +9,10 @@ shadow records) cannot each bump the version and collide at the join. What is pi
 * migrating twice changes nothing;
 * no new column carries a default (an old row does not know its own session phase or scope:
   it reads NULL, never ``full`` -- CLAUDE.md section 2, "unknown is not zero");
-* the mirror to Postgres will add the new columns to a table that already exists there
-  (``declared_columns``), and the three new tables stay local only.
+* the mirror's DDL declares every new column (``declared_columns``), so the first boot adds all nine to
+  the tables that already exist in the SHARED Postgres and creates the four new tables there; their
+  ROWS are not copied (the four tables are off the mirror list). What the first boot sends is pinned in
+  ``test_p21w2_mirror_v23_first_boot.py``.
 
 Tests are named after the mistake they catch. The columns below are the contract of the wave-2
 map (``~/tbot-wt/p21-w2-map.md``, section (e)); once this has merged, a change to one is a new
@@ -58,12 +60,19 @@ NEW_TABLES: dict[str, tuple[tuple[str, str], ...]] = {
         ("quality", "TEXT"), ("tape_source", "TEXT"), ("long_term_action", "TEXT"),
         ("recorded_at", "TEXT"),
     ),
+    # R2 of W2-RECORDS' review: a day with no big move and a day the pass never ran must not read the
+    # same. One row per Eastern session date, written by the once-a-day PD-2 pass.
+    "big_move_coverage": (
+        ("session_date", "TEXT"), ("ran_at", "TEXT"), ("status", "TEXT"), ("moves", "INTEGER"),
+        ("tape_rows", "INTEGER"), ("detail", "TEXT"),
+    ),
 }
 
 NEW_TABLE_KEYS: dict[str, tuple[str, ...]] = {
     "shadow_prediction_also": ("cycle_at", "occ_symbol", "signal"),
     "signal_desk_silence": ("day", "signal", "code"),
     "big_move_record": ("day", "trigger", "started_at"),
+    "big_move_coverage": ("session_date",),
 }
 
 TABLES_WITH_NEW_COLUMNS = ("chain_summary", "gex_levels", "news_item", "macd_rsi_bar")
@@ -287,6 +296,28 @@ def test_the_new_tables_are_keyed_on_their_natural_key(tmp_path):
     conn.close()
 
 
+def test_a_coverage_row_with_an_unknown_status_was_stored(tmp_path):
+    """``big_move_coverage.status`` is one of ran, no_tape, write_failed. A word the writer made up is
+    refused by the table, not stored: a coverage record that can say anything says nothing."""
+    conn = _fresh(tmp_path / "t.sqlite3")
+    for i, status in enumerate(("ran", "no_tape", "write_failed")):
+        conn.execute("INSERT INTO big_move_coverage (session_date, ran_at, status) VALUES (?, ?, ?)",
+                     (f"2026-11-{10 + i}", "2026-11-20T21:30:00+00:00", status))
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("INSERT INTO big_move_coverage (session_date, ran_at, status) VALUES (?, ?, ?)",
+                     ("2026-11-20", "2026-11-20T21:30:00+00:00", "done"))
+    with pytest.raises(sqlite3.IntegrityError):               # a pass that ran at no time is not a pass
+        conn.execute("INSERT INTO big_move_coverage (session_date, ran_at, status) VALUES (?, ?, ?)",
+                     ("2026-11-23", None, "ran"))
+    # the counts are unknown (NULL) until the pass says them: unknown is not zero
+    conn.execute("INSERT INTO big_move_coverage (session_date, ran_at, status) VALUES (?, ?, ?)",
+                 ("2026-11-24", "2026-11-24T21:30:00+00:00", "no_tape"))
+    row = conn.execute("SELECT moves, tape_rows, detail FROM big_move_coverage "
+                       "WHERE session_date = '2026-11-24'").fetchone()
+    assert tuple(row) == (None, None, None)
+    conn.close()
+
+
 def test_the_desk_attribution_table_has_its_day_index(tmp_path):
     """The review reads ``shadow_prediction_also`` by Eastern date, once a day."""
     conn = _fresh(tmp_path / "t.sqlite3")
@@ -296,7 +327,7 @@ def test_the_desk_attribution_table_has_its_day_index(tmp_path):
 
 
 def test_the_wave_two_tables_stay_local_only():
-    """Decided in S-0: none of the three new tables is row-mirrored (a review line reads them
+    """Decided in S-0: none of the four new tables is row-mirrored (a review line reads them
     from this disk). The schema still reaches Postgres, like every table, and that is the only
     way they get there."""
     from tbot.storage.postgres import LEDGER_TABLES

@@ -965,6 +965,11 @@ def _f(row: dict, key: str) -> float | None:
         return None
 
 
+def _published(value: float | None) -> bool:
+    """Whether the vendor published a usable number: present, and neither NaN nor infinite."""
+    return value is not None and math.isfinite(value)
+
+
 def _when(row: dict, key: str) -> dt.datetime | None:
     """A vendor epoch-millis stamp as an aware UTC datetime, or ``None``.
 
@@ -1375,6 +1380,12 @@ def quote_from_snapshot(row: dict) -> Snapshot | None:
     oi = _f(row, "open_interest")
     vega = _f(row, "vega")
     iv = _f(row, "imp_vol")
+    # DATA-8: the three greeks that had no flag. Presence, exactly as `vega` and `iv` above: a key the
+    # vendor omitted (or sent with no value) is absent, and a published zero is a measurement.
+    delta, gamma, theta = _f(row, "delta"), _f(row, "gamma"), _f(row, "theta")
+    # ... and a published NaN or infinity is not a published greek (`_f` returns float("nan") for the
+    # text "nan"); the float itself is unchanged.
+    price = _f(row, "price")
     # `*_known` is how this book distinguishes "the vendor said zero" from "the
     # vendor did not say". Both render as 0.0 in the float; only the flag can
     # tell a downstream reader which it is looking at.
@@ -1384,19 +1395,28 @@ def quote_from_snapshot(row: dict) -> Snapshot | None:
             strike=strike, bid=bid, ask=ask,
             # The two fields this whole module exists for.
             bid_size=_f(row, "bid_size"), ask_size=_f(row, "ask_size"),
-            last=_f(row, "price") or _f(row, "close") or 0.0,
+            last=price or _f(row, "close") or 0.0,
             volume=volume or 0.0,
             open_interest=oi or 0.0,
             iv=iv or 0.0,
-            delta=_f(row, "delta") or 0.0,
-            gamma=_f(row, "gamma") or 0.0,
-            theta=_f(row, "theta") or 0.0,
+            delta=delta or 0.0,
+            gamma=gamma or 0.0,
+            theta=theta or 0.0,
             vega=vega or 0.0,
             volume_known=volume is not None,
             open_interest_known=oi is not None,
             iv_known=iv is not None,
             vega_known=vega is not None,
+            # The vendor's price stamp: `last_trade_time` moves with the quote on this venue
+            # (DATA-8), so it is stored as it came, under its old name.
             last_trade_at=_when(row, "last_trade_time"),
+            delta_known=_published(delta),
+            gamma_known=_published(gamma),
+            theta_known=_published(theta),
+            # DATA-8 review S5: `last` above is `price or close or 0.0`, so with no usable trade price
+            # it is yesterday's close (or the stand-in 0.0), which is not a last trade. The float is
+            # left alone for every reader of a quote; the option book stores NULL when this is False.
+            last_known=price is not None and math.isfinite(price) and price > 0,
         ),
         quote_time=_when(row, "quote_time"),
         delay_minutes=_f(row, "delay_minutes"),

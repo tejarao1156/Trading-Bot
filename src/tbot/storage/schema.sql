@@ -1672,7 +1672,7 @@ CREATE TABLE IF NOT EXISTS run_now_request (
 CREATE INDEX IF NOT EXISTS ix_run_now_request_requested ON run_now_request(requested_at);
 
 -- ----------------------------------------------------------------------------
--- Wave 2 of the 20-21 Nov 2026 night build (schema v23). Three new tables, all record only and
+-- Wave 2 of the 20-21 Nov 2026 night build (schema v23). Four new tables, all record only and
 -- all LOCAL DISK ONLY: none is on the Postgres mirror list (`postgres.LEDGER_TABLES`), though
 -- `apply_schema` still applies the CREATE on every reconnect like every table in this file.
 -- Each is keyed on a natural key (a retry or a restart cannot duplicate a row) and is read by
@@ -1735,6 +1735,22 @@ CREATE TABLE IF NOT EXISTS big_move_record (
     long_term_action  TEXT,                 -- NULL = not read
     recorded_at       TEXT NOT NULL,
     PRIMARY KEY (day, trigger, started_at)
+);
+
+-- PD-2 coverage (review R2 of W2-RECORDS, 21 Nov 2026). `big_move_record` holds the moves a once-a-day pass
+-- FOUND; an empty day there reads the same whether the market was quiet or the pass never ran or its write
+-- failed. One row per Eastern session date says which: `ran` (the pass read the tape and wrote what it
+-- found; `moves` is how many), `no_tape` (the stored tape was missing or too short to judge: no move is
+-- claimed either way), `write_failed` (the pass found moves and could not write them). `moves` and
+-- `tape_rows` are NULL until the pass says them: unknown is not zero. `detail` is the pass's own words.
+-- Local disk only, like `big_move_record`: not on the Postgres mirror list.
+CREATE TABLE IF NOT EXISTS big_move_coverage (
+    session_date  TEXT PRIMARY KEY NOT NULL,   -- Eastern market date
+    ran_at        TEXT NOT NULL,               -- UTC ISO: when the pass ran
+    status        TEXT NOT NULL CHECK (status IN ('ran', 'no_tape', 'write_failed')),
+    moves         INTEGER,                     -- moves found; NULL = not known
+    tape_rows     INTEGER,                     -- stored tape rows read; NULL = not known
+    detail        TEXT
 );
 
 -- A parallel, zero-risk trial of a parameter-tuner proposal (CLAUDE.md section 3/5,

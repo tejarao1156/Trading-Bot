@@ -63,11 +63,12 @@ CFG = ReplayConfig(
     min_open_interest=200, max_concurrent_positions=1, max_dte=45,
     profile="test", live={"capital": 1000.0, "cycle_seconds": 60})
 
-_NARROW = pa.schema([f for f in SCHEMA
-                     if f.name not in ("quoted_at", "quote_age_s",
-                                       "field_sources", "iv_known",
-                                       "greeks_solved_at", "fetched_at",
-                                       "carried")])
+_ADDED_AFTER_39 = ("quoted_at", "quote_age_s", "field_sources", "iv_known",
+                   "greeks_solved_at", "fetched_at", "carried", "session_phase",
+                   "book_scope", "delta_known", "gamma_known", "theta_known")
+"""Every column that joined `SCHEMA` after the 39-column files already on disk were
+written. Appended to when a column is, so the count test below follows."""
+_NARROW = pa.schema([f for f in SCHEMA if f.name not in _ADDED_AFTER_39])
 """The 39-column schema every file already on disk was written with.
 
 Two more columns joined `SCHEMA` on 2026-09-20 -- `iv_known` and
@@ -113,6 +114,8 @@ def _row(*, true_at: dt.datetime, bid: float | None, ask: float | None,
         "quoted_at": None, "quote_age_s": quote_age_s,
         "field_sources": field_sources, "recorded_at": taken,
         "fetched_at": None, "carried": None,
+        "session_phase": None, "book_scope": None,
+        "delta_known": None, "gamma_known": None, "theta_known": None,
     }
 
 
@@ -290,7 +293,7 @@ def test_a_null_quote_age_on_a_thirty_nine_column_file_is_never_read_as_zero(
     """
     rows = _walk([(0, 1.00, 1.02), (1, 1.00, 1.02)])
     _write(tmp_path, rows, schema=_NARROW)
-    assert len(_NARROW) == 39 and len(SCHEMA) == 46
+    assert len(_NARROW) == 39 and len(SCHEMA) == 39 + len(_ADDED_AFTER_39)
     snapshots = list(iter_book_snapshots(tmp_path, symbols=[OCC]))
     quotes = [s.get(OCC) for s in snapshots]
     assert quotes and all(q is not None for q in quotes)
