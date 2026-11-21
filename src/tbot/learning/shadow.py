@@ -163,16 +163,20 @@ still well inside one session, so nothing waits overnight for a snapshot that
 is never coming."""
 
 DEFAULT_EXIT_TOLERANCE_S = 900.0
-"""How far from the target exit instant an option-book snapshot may sit and
+"""How far AFTER the target exit instant an option-book snapshot may sit and
 still count as "the exit". Fifteen minutes: generous against the 60-second
 cadence the recorder writes on, but not unbounded -- a bot that restarted six
 times in four days will have gaps in its book, and a prediction whose nearest
-snapshot is an hour away is not resolved, it is guessed. Outside the window the
-outcome is ``UNKNOWN``, never estimated and never dropped."""
+snapshot is an hour away is not resolved, it is guessed. Before the instant the
+window is :data:`EXIT_EARLY_GRACE_S` (two cycles), not this (LEARN-5, 20 Nov
+2026: it was symmetric, and a "1-hour hold" was graded up to 15 minutes early).
+Outside the window the outcome is ``UNKNOWN``, never estimated and never
+dropped."""
 
-EXIT_EARLY_GRACE_S = 120.0
-"""How far BEFORE the due time a snapshot may sit and still count as "the exit" (LEARN-5, 20 Nov 2026). Two cycles at
-the 60 s cadence: a snapshot a cycle early is the same hold to within a cycle. The tolerance above still holds for a
+EXIT_EARLY_GRACE_S = shadow_db.EXIT_EARLY_GRACE_S
+"""How far BEFORE the due time a snapshot may sit and still count as "the exit" (LEARN-5, 20 Nov 2026): two cycles at
+the 60 s cadence. The value lives in :mod:`tbot.storage.shadow` beside :attr:`PredictionRow.graded_before_hold_ended`,
+which reads the same constant; this is the same object under the grader's name. The tolerance above still holds for a
 snapshot AFTER the due time. Without this a "1-hour hold" was graded on a snapshot up to 15 minutes before the hold
 ended (``long_term_prediction`` row 1595: due 15:32:02, graded on 15:20:13, +110%, the largest what-if win in the
 sample). A snapshot earlier than this is not the exit: the prediction waits for the book to reach the due time, as it
@@ -1548,8 +1552,16 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
     """Score every prediction whose hold has elapsed. Never raises.
 
     For each one, the option book is asked for the snapshot nearest
-    ``resolve_after`` on that contract's own ``occ_symbol``, within
-    ``tolerance_s``. When one exists the exit price is the **bid** -- crossing
+    ``resolve_after`` on that contract's own ``occ_symbol`` **inside the
+    one-sided window** from :data:`EXIT_EARLY_GRACE_S` (120 s) before it to
+    ``tolerance_s`` (900 s) after it (LEARN-5, 20 Nov 2026; the window was
+    symmetric, plus or minus ``tolerance_s``, and graded a "1-hour hold" on a
+    snapshot up to 15 minutes before the hold ended). A snapshot earlier than
+    the grace is not the exit: the prediction waits for the book, or scores
+    ``UNKNOWN`` once the book has passed the window, and is counted in
+    :attr:`ResolveSummary.early_skipped`. **Rows graded before this rule keep
+    their grade**; :attr:`tbot.storage.shadow.PredictionRow.graded_before_hold_ended`
+    marks them. When one exists the exit price is the **bid** -- crossing
     the spread on a sale, never the mid -- and the outcome is WIN or LOSS by
     the sign of the realised dollar P&L. When none exists the prediction is
     resolved to ``UNKNOWN``: scored (so it stops being re-checked every cycle)

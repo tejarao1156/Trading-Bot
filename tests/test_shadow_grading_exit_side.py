@@ -96,3 +96,41 @@ def test_the_summary_counts_the_early_snapshots_it_would_have_used(conn, book, t
     clean = shadow_loop.resolve_due(conn, str(tmp_path), now=exit_at + dt.timedelta(minutes=2))
     assert clean.early_skipped == 1, "it is still waiting on the same early-only book"
     assert shadow_loop.ResolveSummary(0, 0, 0, 0).early_skipped == 0
+
+
+# ---------------------------------------------------------------------------- V1: the break is marked on the row
+
+
+def test_a_row_graded_by_the_old_window_was_not_marked():
+    """The new window grades only snapshots at most ``EXIT_EARLY_GRACE_S`` before the due time. A row graded earlier
+    than that was graded by the old rule; ``PredictionRow.graded_before_hold_ended`` says so, so a reader that pools
+    old and new grades can filter instead of guessing (the break in the what-if series, review finding V1)."""
+    import dataclasses
+
+    from tests.eod_review_fixture import OPEN, prediction
+
+    row = prediction(at=OPEN)
+    edge = shadow_db.EXIT_EARLY_GRACE_S
+    assert edge == shadow_loop.EXIT_EARLY_GRACE_S == 120.0, "one value, named once"
+    due = row.resolve_after
+    assert row.exit_at == due and row.graded_before_hold_ended is False
+
+    def early(seconds):
+        return dataclasses.replace(row, exit_at=due - dt.timedelta(seconds=seconds))
+
+    assert early(121).graded_before_hold_ended is True
+    assert early(120).graded_before_hold_ended is False, "exactly at the edge is inside the new window"
+    assert early(100).graded_before_hold_ended is False
+    assert early(12 * 60).graded_before_hold_ended is True                # row 1595: 11.8 minutes early
+    assert dataclasses.replace(row, exit_at=due + dt.timedelta(minutes=14)).graded_before_hold_ended is False
+    assert dataclasses.replace(row, exit_at=None, resolved=False,
+                               resolution=None).graded_before_hold_ended is False   # unknown is not early
+
+
+def test_the_marker_agrees_with_what_resolve_due_will_grade(conn, book, tmp_path):  # noqa: F811
+    """A row the new rule grades is never marked; the marker and the window share the one constant."""
+    exit_at = _pending(conn)
+    _write_book(book, at=exit_at - dt.timedelta(seconds=110), occ=OCC, bid=2.00, ask=2.40)
+    shadow_loop.resolve_due(conn, str(tmp_path), now=exit_at + dt.timedelta(minutes=1))
+    row = shadow_db.load_shadow_predictions(conn)[0]
+    assert row.resolved is True and row.graded_before_hold_ended is False
