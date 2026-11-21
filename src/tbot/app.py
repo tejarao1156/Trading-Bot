@@ -12531,6 +12531,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # it costs nothing and changing it is not this group's decision to
         # make unprompted.
         rank_every_cycle=webull_chain_armed,
+        # UIS-9 (21 Nov 2026): the ceiling is the CLAMPED staleness (D3, above), the number R9 reads.
+        # The router kept its own default, 1,200 s, so `/api/blockers` named a 20-minute ceiling
+        # where R9 and the chip say five minutes. With one fetcher the same book and the same
+        # `_publish` reach the marks either way (`get_chain` publishes the selection's snapshot
+        # itself); only the number the router reports and counts moves. If a second source returns,
+        # a book older than this ranks last, as it does for R9: the decision of whoever adds it.
+        # `ChainRouter.max_age_s`'s own default is deliberately unchanged.
+        max_age_s=float(config["max_chain_staleness_s"]),
     )
 
     def _measure_quotes(snap: ChainSnapshot | None) -> ChainSnapshot | None:
