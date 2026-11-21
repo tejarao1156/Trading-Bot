@@ -1488,3 +1488,20 @@ def test_the_sell_amendment_said_a_request_expires_at_once_when_the_contract_is_
     app = _source("src/tbot/app.py")
     assert re.search(r"^MANUAL_CLOSE_STALE_AFTER_S = 300\.0$", app, re.M)
     assert "if age < MANUAL_CLOSE_STALE_AFTER_S" in app
+
+
+def test_the_tuning_amendment_said_both_lists_when_it_meant_the_pins_and_the_allow_list():
+    """T12: `deny_list()` removes the two keys; they are on the pin dictionaries and the allow-list, not on
+    the deny list. The old overlap rule (allow and deny never meet) therefore still holds."""
+    from tbot.research import eod_review as er
+
+    keys = {"opening_drive_move_threshold", "macd_rsi_enabled"}
+    assert keys <= er.shadow_allow_list() and not keys & er.deny_list()
+    assert not er.shadow_allow_list() & er.deny_list()
+    entry = NIGHT["tuning_amendment"]
+    for words in ("names every key a prod profile pins, floors or caps, except two,",
+                  "Two keys that a prod profile pins or floors stay on the shadow allow-list and are NOT on the "
+                  "deny list, each named with its reason in `eod_review.PINNED_KEYS_THE_REVIEW_MAY_TUNE`"):
+        assert words in entry, words
+    assert "Two keys are on both lists on purpose" not in entry
+    assert "except two that stay on the shadow allow-list" in NIGHT["review"]

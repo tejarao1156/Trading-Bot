@@ -3605,11 +3605,12 @@ fails if a cited `src/` file is missing.
   entry no longer hold. (1) "its deny list names every prod-pinned and prod-ceiling key (a test fails if
   the two lists meet)": `deny_list()` unioned only `PROD_PINNED` and `PROD_CEILINGS`, so 25 keys of the
   other pin and floor dictionaries were not in it. It now names every key a prod profile pins, floors or
-  caps, in the dictionaries it finds in `tbot.config` by name: every module-level dictionary whose name
+  caps, except two, in the dictionaries it finds in `tbot.config` by name: every module-level dictionary whose name
   ends in `_PINNED`, plus `PROD_CEILINGS`, `PROD_FLOORS` and `DRIVE_PROD_FLOORS`. A new `*_PINNED`
   dictionary is found without an edit; a pin dictionary with another name is not found (the code and its
-  test share the naming rule, so neither can see it). Two keys are on both lists on purpose, each named
-  with its reason in `eod_review.PINNED_KEYS_THE_REVIEW_MAY_TUNE`: `opening_drive_move_threshold` (a prod
+  test share the naming rule, so neither can see it). Two keys that a prod profile pins or floors stay on
+  the shadow allow-list and are NOT on the deny list, each named with its reason in
+  `eod_review.PINNED_KEYS_THE_REVIEW_MAY_TUNE`: `opening_drive_move_threshold` (a prod
   floor; `enforce_profile` re-clamps a prod profile) and `macd_rsi_enabled` (the way to switch a failed
   shadow strategy off, which is also the value `MACD_RSI_PINNED` forces on prod). A test fails if the
   allow-list and a pin ever meet anywhere else. The old sentence contradicted itself for
@@ -3680,8 +3681,8 @@ fails if a cited `src/` file is missing.
   window would regrade 118 to a later snapshot (7 outcomes flip) and score 65 UNKNOWN (the reviewer's
   simulation on the real book). **Treat the restart that loads this build as a break** in any later reader
   that pools what-if outcomes. `strategy_parameter_version` was not bumped: a bump would erase the window's
-  rows. (6) RULES-7: the review's deny list now names every key a prod profile pins, floors or caps (the
-  amendment to SHADOW-DAILY-TUNING above says how).
+  rows. (6) RULES-7: the review's deny list now names every key a prod profile pins, floors or caps, except
+  two that stay on the shadow allow-list (the amendment to SHADOW-DAILY-TUNING above says which and why).
 
   **Not claimed.** That any of it is an edge or changes a decision. The what-if gradient, the break-even
   and the operator-Sell net are evidence for a record, never a tuning sample (five buckets are a forking
