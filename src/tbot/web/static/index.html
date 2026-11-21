@@ -2433,23 +2433,40 @@ function mirrorCell(m){
   // the KEYED tables as behind, names the unkeyed ones, says which tables are stalled and how long ago the
   // mirror last wrote. `last_write_age_s` is used when the status serves it, else the age is worked out from
   // `last_write_at`; neither is "last write unknown", never a silent 0.
+  // P2 (review, 21 Nov 2026): `unkeyed` holds TWO kinds of table. A table with no unique index in Postgres is
+  // refused by design and never catches up: its reason starts "no unique index on" (G5's NO_UNIQUE_INDEX).
+  // A table that is MISSING in Postgres ("no such table in Postgres") is a lag that ends when someone fixes it, and
+  // stays counted. The first version subtracted every `unkeyed` table, so a missing table read 0 behind, in green.
+  // The final status serves `behind_rows` (keyed and missing tables) and `behind_unkeyed` (by design only); an older
+  // one is filtered here by the same reason prefix.
   const unkeyed=m.unkeyed&&typeof m.unkeyed==="object"?m.unkeyed:{};
   const behindMap=m.behind&&typeof m.behind==="object"?m.behind:null;
-  const keyedBehind=behindMap
-    ? Object.entries(behindMap).filter(([t])=>!(t in unkeyed)).reduce((a,[,c])=>a+(Number(c)||0),0)
-    : Number(m.behind_rows)||0;
+  const BY_DESIGN="no unique index on";
+  const byDesign=Object.keys(unkeyed).filter(t=>String(unkeyed[t]).startsWith(BY_DESIGN));
+  const otherUnkeyed=Object.keys(unkeyed).filter(t=>!byDesign.includes(t));
+  const finalStatus=m.behind_unkeyed_rows!=null&&m.behind_rows!=null;
+  const keyedBehind=finalStatus
+    ? Number(m.behind_rows)||0
+    : behindMap
+      ? Object.entries(behindMap).filter(([t])=>!byDesign.includes(t)).reduce((a,[,c])=>a+(Number(c)||0),0)
+      : Number(m.behind_rows)||0;
   const stalled=m.stalled&&typeof m.stalled==="object"?Object.entries(m.stalled):[];
   let age=null;
   if(m.last_write_age_s!=null&&isFinite(Number(m.last_write_age_s))) age=Number(m.last_write_age_s);
   else if(m.last_write_at){ const t=Date.parse(m.last_write_at); if(!isNaN(t)) age=Math.max(0,(Date.now()-t)/1000); }
-  const warn=keyedBehind>0||(Number(m.dropped)||0)>0;
+  const warn=keyedBehind>0||(Number(m.dropped)||0)>0||otherUnkeyed.length>0;
   const colour=stalled.length?"#ff6b6b":warn?"#ff9d3d":"#5fd97a";
   const stallTitle=stalled.map(([t,why])=>`${t}: ${why}`).join("\n");
-  const unkeyedNames=Object.keys(unkeyed);
-  const unkeyedNote=unkeyedNames.length
-    ? ` · <span title="${esc(unkeyedNames.map(t=>t+": "+unkeyed[t]).join("\n"))}">not copied (no unique key): `
-      +unkeyedNames.map(t=>esc(t)+(behindMap&&behindMap[t]!=null?` (${Number(behindMap[t]).toLocaleString("en-US")} local rows)`:"")).join(", ")+`</span>`
+  const rows=t=>behindMap&&behindMap[t]!=null?`${Number(behindMap[t]).toLocaleString("en-US")} local rows`:"";
+  const designNote=byDesign.length
+    ? ` · <span title="${esc(byDesign.map(t=>t+": "+unkeyed[t]).join("\n"))}">not copied (no unique key): `
+      +byDesign.map(t=>esc(t)+(rows(t)?` (${rows(t)})`:"")).join(", ")+`</span>`
     : "";
+  const otherNote=otherUnkeyed.length
+    ? ` · <span style="color:#ff9d3d">not copied: `
+      +otherUnkeyed.map(t=>esc(t)+` (${esc(String(unkeyed[t]))}${rows(t)?", "+rows(t):""})`).join(", ")+`</span>`
+    : "";
+  const unkeyedNote=designNote+otherNote;
   return `<span style="color:${colour}"${stalled.length?` title="${esc(stallTitle)}"`:""}>connected`
     +(stalled.length?`, STALLED on ${stalled.map(([t])=>esc(t)).join(", ")}`:"")+`</span> `
     +`<span class="muted">${keyedBehind} behind · ${Number(m.dropped)||0} dropped · `

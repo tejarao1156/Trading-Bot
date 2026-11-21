@@ -130,3 +130,60 @@ def test_the_page_matched_words_that_are_cycle_findings_not_exit_detail(tmp_path
         flagged = _held_row(exit_reason=reason, exit_detail="the book and the venue disagree")
         assert len(_warning_rows(_draw_positions(tmp_path, [flagged]))) == 1, reason
         assert len(_alerts(tmp_path, [flagged])) == 1, reason
+
+
+# ============================================================ P2: the mirror cell subtracted a missing table
+def _mirror(tmp_path, m, now_iso="2026-11-21T15:00:00+00:00"):
+    return _run(tmp_path, f"""
+const realNow=Date.now; Date.now=()=>Date.parse({js(now_iso)});
+__out=mirrorCell({js(m)});
+Date.now=realNow;
+""")
+
+
+def _by_design_reason() -> str:
+    """The reason G5's `status()` gives a table with no unique index: its `NO_UNIQUE_INDEX` constant once G5's
+    branch (`bebc357b`, `storage/postgres.py:356`) is merged; its text until then."""
+    try:
+        from tbot.storage import postgres
+        return getattr(postgres, "NO_UNIQUE_INDEX", "no unique index on")
+    except ImportError:                                           # pragma: no cover
+        return "no unique index on"
+
+
+def _g5_status(**kw):
+    """The shape of G5's final `status()` (`~/tbot-wt/p21-data` `bebc357b`, `storage/postgres.py:2330-2390`) for a
+    mirror holding one table that is MISSING in Postgres (5,000 rows behind) and one by-design unkeyed table."""
+    status = {"enabled": True, "connected": True, "last_statement_ok": True, "pending": 0, "dropped": 0,
+              "failed_connects": 0, "last_write_at": "2026-11-21T14:59:20+00:00", "last_write_age_s": 40.0,
+              "last_error": None, "behind": {"fill": 5000, "gex_levels": 15075}, "behind_rows": 5000,
+              "behind_unkeyed": {"gex_levels": 15075}, "behind_unkeyed_rows": 15075,
+              "unkeyed": {"fill": "no such table in Postgres", "gex_levels": _by_design_reason() + " id"},
+              "stalled": {}}
+    status.update(kw)
+    return status
+
+
+def test_the_mirror_cell_hid_a_table_missing_in_postgres(tmp_path):
+    """G5's `status()` puts a table that is MISSING in Postgres in `unkeyed` too, with its own reason, and keeps
+    it in `behind_rows` (a lag, not a design). The cell subtracted every `unkeyed` table, read 0 behind in green
+    and called the missing table "no unique key"."""
+    for label, status in (("final status", _g5_status()),
+                          ("older status", {k: v for k, v in _g5_status().items()
+                                            if k not in ("behind_unkeyed", "behind_unkeyed_rows")} |
+                           {"behind_rows": 20075})):
+        out = _mirror(tmp_path, status)
+        assert "5000 behind" in out, (label, out)
+        assert "color:#5fd97a" not in out, (label, "a mirror with a missing table was drawn green")
+        assert "fill (no such table in Postgres, 5,000 local rows)" in out, (label, out)
+        assert "not copied (no unique key): gex_levels (15,075 local rows)" in out, (label, out)
+        assert "fill (5,000 local rows), gex_levels" not in out and "no unique key): fill" not in out, label
+    by_design = _mirror(tmp_path, _g5_status(behind={"gex_levels": 15075, "fill": 0}, behind_rows=0,
+                                             unkeyed={"gex_levels": _by_design_reason() + " id"},
+                                             behind_unkeyed={"gex_levels": 15075}))
+    assert "0 behind" in by_design and "color:#5fd97a" in by_design, "a by-design unkeyed table made it amber"
+    # a missing table that has no rows yet is still not a healthy mirror
+    empty_missing = _mirror(tmp_path, _g5_status(behind={"fill": 0}, behind_rows=0, behind_unkeyed={},
+                                                 behind_unkeyed_rows=0,
+                                                 unkeyed={"fill": "no such table in Postgres"}))
+    assert "color:#5fd97a" not in empty_missing and "no such table in Postgres" in empty_missing
