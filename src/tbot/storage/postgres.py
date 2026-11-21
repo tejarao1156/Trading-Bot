@@ -2310,8 +2310,12 @@ class PostgresMirror:
         return sent
 
     def _last_write_age_s(self) -> float | None:
-        """Seconds since a row last reached Postgres; ``None`` when never, or
-        when the stamp cannot be read. Never 0 for "unknown"."""
+        """Seconds since the ledger tail last copied a row (``last_write_at``); ``None`` when
+        never in this process, or when the stamp cannot be read. Never 0 for "unknown".
+
+        ``last_write_at`` is set only by ``mirror_local`` when it copied rows: ``drain`` (the
+        queue) and ``write`` do not advance it, and it is in memory, so it reads ``None`` after
+        each restart until the first copy (review D6)."""
         if not self.last_write_at:
             return None
         try:
