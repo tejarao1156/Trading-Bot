@@ -1762,6 +1762,14 @@ class Engine:
     which would drop them out of every learner that reads ``risk_allowed``). Mirrors F1 for R16.
     Filled by :meth:`_book_order` as each order is booked, and seeded at boot from the ledger's
     ``long_term_fills`` view (:meth:`seed_r7_exempt_friction`). Never decides a long_term order."""
+    _long_term_opened: set[tuple[str, dt.datetime]] = field(default_factory=set, repr=False)
+    """``(contract, opening fill instant)`` of every ``long_term`` entry this engine has charged
+    (live, in :meth:`_record_entry`) or been told of at the restart seed
+    (:meth:`seed_long_term_entries`). :meth:`_opened_on` skips a position opened by one of these,
+    OPEN OR CLOSED (M-2, 21 Nov 2026): the ``long_term_lot`` hook answers only for an open lot, and
+    the book keeps a closed position with its ``opened_at``, so a closed ``long_term`` round trip
+    counted in R16's trade count for the other proposers. Memory only: a restart rebuilds it from
+    the ledger's ``long_term_fills`` view."""
     _paper_halt_readings: dict[str, bool] = field(default_factory=dict, repr=False)
     """PAPER-LOSS-HALTS-OFF: for each loss halt, whether its last reading (taken while the switch is
     off) was past its limit, so the log says it when that CHANGES and not every cycle. A log
@@ -8926,6 +8934,19 @@ class Engine:
             self._entries_by_day[day] = max(self._entries_by_day.get(day, 0),
                                             int(entries))
 
+    def seed_long_term_entries(self, entries: Iterable[tuple[str, dt.datetime]]) -> None:
+        """Tell the engine which entries were ``long_term``'s, from the ledger (M-2).
+
+        ``entries`` are ``(contract, fill instant)`` pairs of ``long_term`` BUY fills, the same
+        instant ``Position.opened_at`` carries when that fill opened the position. Added, never
+        replaced; a naive instant names no session and is ignored (its position stays counted:
+        the stricter reading). Called once at boot by ``app._seed_todays_spend`` beside
+        :meth:`seed_spend`; a ledger that cannot be read seeds nothing and every closed lot counts.
+        """
+        for occ, at in entries:
+            if isinstance(at, dt.datetime) and at.tzinfo is not None:
+                self._long_term_opened.add((str(occ), at))
+
     def _account_state(self, now: dt.datetime, marks: dict[str, float]) -> AccountState:
         day = market_date(now)
         # **Float cash and float equity, never the book's own.**
@@ -9144,6 +9165,10 @@ class Engine:
             at = p.opened_at
             if at is None:
                 continue
+            if (p.occ_symbol, at) in self._long_term_opened:
+                # A long_term position, OPEN OR CLOSED (M-2): the hook above answers for an open
+                # lot only, and the book keeps a closed position with its `opened_at`.
+                continue
             if at.tzinfo is None:
                 # A naive stamp belongs to no session and cannot be assigned to
                 # one. Counted as today's rather than dropped: that makes the
@@ -9259,6 +9284,11 @@ class Engine:
         day, in either direction").
         """
         if (order.intent.meta or {}).get("strategy") == LONG_TERM:
+            # Remembered before the early return (M-2): `_opened_on` skips this position even
+            # after it is sold, which the `long_term_lot` hook (an OPEN lot only) cannot say.
+            for f in order.fills:
+                if f.quantity > 0 and isinstance(f.filled_at, dt.datetime):
+                    self._long_term_opened.add((f.occ_symbol, f.filled_at))
             return
         # By prefix: `apply_order` books under `"{key}:{i}:{quantity:g}"` now,
         # not the bare `"{key}:{i}"`. See `Portfolio.apply_order`.

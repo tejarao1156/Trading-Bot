@@ -211,9 +211,11 @@ def test_a_manual_sale_of_a_long_term_lot_is_not_an_entry_either(ledger):
     _order(ledger, 2, LT_OCC, EARLIER + dt.timedelta(minutes=30), strategy=None, price=5.20,
            side=Side.SELL, exit_reason="operator_manual")
     engine = _restart(ledger)
-    # What the seed wrote, not `trades_today`: its book half also counts a CLOSED long_term position
-    # (the hook reads an open lot only), live and after a restart alike, and that is not this seed.
+    # What the seed wrote, and (since M-2, 21 Nov 2026) `trades_today` too: its book half used to count
+    # a CLOSED long_term position (the hook reads an open lot only), live and after a restart alike.
+    # `tests/test_a_closed_long_term_lot_counted_as_a_trade_of_the_other_proposers.py` owns that fix.
     assert engine._entries_by_day.get(OPEN.date(), 0) == 0
+    assert engine.trades_today(OPEN) == 0
     assert engine.spent_today(OPEN) == 0.0
 
 

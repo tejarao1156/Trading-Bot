@@ -9446,6 +9446,13 @@ def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
     those orders (the way ``_seed_r7_exempt_friction`` finds them for R7). A read of the view that
     fails leaves nothing out: every fill is counted, the old and stricter reading (R16 restrains, it
     never loosens), and the log says so.
+
+    **The same entries are also told to the engine by (contract, fill instant)** (M-2, 21 Nov 2026,
+    ``Engine.seed_long_term_entries``): the book half of ``trades_today`` and the "unmeasured day" rule
+    skip a position a ``long_term`` entry opened, OPEN OR CLOSED, which the ``long_term_lot`` hook
+    (an open lot only) cannot say. Without it a restart after a ``long_term`` round trip read one more
+    trade for the other proposers (7 and 8 entries on 19 and 20 Nov). A view that cannot be read seeds
+    none, so closed lots count again: the stricter reading.
     """
     day = market_date(now)
     try:
@@ -9467,6 +9474,9 @@ def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
                     type(exc).__name__)
     left_out: set[str] = set()
     left_out_spend = 0.0
+    # (contract, fill instant) of today's long_term entries, so `Engine._opened_on` skips the
+    # position they opened even after it is sold (M-2, 21 Nov 2026).
+    long_term_entries: list[tuple[str, dt.datetime]] = []
     spent = 0.0
     # Entry ORDERS, not fills and not contracts: `Engine._charge_entry` counts
     # one trade per order however many pieces it filled in, and the book counts
@@ -9487,9 +9497,11 @@ def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
             if long_term_orders is not None and str(order_id) in long_term_orders:
                 left_out.add(str(order_id))
                 left_out_spend += fill.price * 100.0 * fill.quantity
+                long_term_entries.append((fill.occ_symbol, at))
                 continue
             spent += fill.price * 100.0 * fill.quantity
             entry_orders.add(str(order_id))
+    engine.seed_long_term_entries(long_term_entries)
     engine.seed_spend(day, spent, entries=len(entry_orders))
     if spent > 0 or left_out:
         log.info("recovered $%.2f of premium already committed on %s from the "
