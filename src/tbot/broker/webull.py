@@ -5954,6 +5954,14 @@ class WebullBroker(Broker):
         The refusal is not the old "may still be live at the venue and its state
         cannot be read" line. That one was true when nothing knew the outcome
         and is a lie now that the venue has answered, so it says what happened.
+
+        **What this hands back is the idempotency path and is pinned**
+        (``tests/test_a_recovered_cancelled_entry_was_recorded_twice_and_raised_a_false_error.py``).
+        Handing a cancelled, nothing-filled order back under the engine's key means the engine
+        files an order ``reconcile`` has already had filed under the venue's key. The ledger
+        takes that second write as the same fact twice
+        (:func:`tbot.storage.trades.record_order`, PAPER-1, 20 Nov 2026); this method is not
+        changed to avoid it.
         """
         order = self._orders[coid]
         if order.fills:
