@@ -45,6 +45,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from tbot.llm.jev_inputs import Unreadable
+from tbot.market_calendar import session_for
 
 __all__ = [
     "CHAIN_REQUIRED_COLUMNS",
@@ -201,6 +202,18 @@ fire log counts as "do not guess zero", never as zero trades."""
 
 
 def _aware(text: object) -> dt.datetime | None:
+    if not isinstance(text, str):
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _aware_instant(text: object) -> dt.datetime | None:
+    """An aware datetime from ISO text, or ``None``. A naive stamp is not a time (CLAUDE.md
+    section 1: it is an error, never a default-to-UTC), so a row carrying one is skipped."""
     if not isinstance(text, str):
         return None
     try:
@@ -636,31 +649,57 @@ class ReviewInputsDoor:
         missing = sorted(required - have)
         return f"COLUMN_MISSING {table}.{missing[0]}" if missing else None
 
+    @staticmethod
+    def _session_rows(conn: sqlite3.Connection, table: str, columns: str,
+                      day: dt.date) -> list[tuple]:
+        """Rows ``(snapshot_ts, *columns)`` of ``table`` recorded DURING ``day``'s regular session
+        (open to close, both inclusive), oldest first. ``[]`` for a day with no session.
+
+        DATA-1 (gap hunt, 20 Nov 2026): these readers filtered ``snapshot_ts`` on the UTC DATE of
+        ``day``, which from 20:00 Eastern is already tomorrow and starts at 19:00 Eastern the day
+        before, so a day's open, high, low and close came from the 07:30 pre-open book and from
+        the after-close and evening partial books (the hot band plus 120 warm contracts). The
+        window is the Eastern session, never a UTC date, read as ``gex_greeks_summary`` reads it:
+        rows are fetched on a padded date range and kept by their PARSED instant, so the offset a
+        row was written with cannot move it. A row whose stamp is not an aware time is skipped.
+        """
+        session = session_for(day)
+        if session is None:
+            return []
+        floor = (session.open.astimezone(dt.UTC) - dt.timedelta(days=1)).date().isoformat()
+        ceiling = (session.close.astimezone(dt.UTC) + dt.timedelta(days=2)).date().isoformat()
+        rows = conn.execute(
+            f"SELECT snapshot_ts, {columns} FROM {table} "
+            f"WHERE snapshot_ts >= ? AND snapshot_ts < ? ORDER BY snapshot_ts ASC",
+            (floor, ceiling)).fetchall()
+        placed: list[tuple[dt.datetime, tuple]] = []
+        for row in rows:
+            at = _aware_instant(row[0])
+            if at is not None and session.open <= at <= session.close:
+                placed.append((at, tuple(row)))
+        placed.sort(key=lambda pair: pair[0])
+        return [row for _, row in placed]
+
     def chain_health(self, day: dt.date) -> ChainHealthNote | Unreadable:
         """Today's chain/GEX health, bucketed into words only.
 
-        The earliest and latest ``chain_summary`` rows recorded for ``day`` give the
-        move bucket; the latest ``gex_levels`` row recorded for ``day`` gives the gamma
-        regime. A day with no recorded rows at all is :class:`Unreadable`, never a
-        fabricated "flat"/"unknown" pair presented as a real reading.
+        The earliest and latest ``chain_summary`` rows recorded DURING ``day``'s regular session
+        give the move bucket; the latest ``gex_levels`` row of the session gives the gamma
+        regime (DATA-1: never the pre-open or after-close partial books). A day with no
+        session rows at all is :class:`Unreadable`, never a fabricated "flat"/"unknown" pair
+        presented as a real reading.
         """
-        start = day.isoformat()
-        end = (day + dt.timedelta(days=1)).isoformat()
         try:
             with self._snapshot() as conn:
                 problem = self._missing(conn, CHAIN_SUMMARY_TABLE, CHAIN_REQUIRED_COLUMNS)
                 if problem:
                     return Unreadable(problem)
-                chain_rows = conn.execute(
-                    f"SELECT snapshot_ts, spot, contracts_seen, contracts_usable, data_age_s "
-                    f"FROM {CHAIN_SUMMARY_TABLE} "
-                    f"WHERE snapshot_ts >= ? AND snapshot_ts < ? ORDER BY snapshot_ts ASC",
-                    (start, end)).fetchall()
+                chain_rows = self._session_rows(
+                    conn, CHAIN_SUMMARY_TABLE,
+                    "spot, contracts_seen, contracts_usable, data_age_s", day)
                 gex_problem = self._missing(conn, GEX_LEVELS_TABLE, GEX_REQUIRED_COLUMNS)
-                gex_rows = () if gex_problem else conn.execute(
-                    f"SELECT snapshot_ts, total_gex FROM {GEX_LEVELS_TABLE} "
-                    f"WHERE snapshot_ts >= ? AND snapshot_ts < ? ORDER BY snapshot_ts ASC",
-                    (start, end)).fetchall()
+                gex_rows = () if gex_problem else self._session_rows(
+                    conn, GEX_LEVELS_TABLE, "total_gex", day)
         except sqlite3.Error as exc:
             return Unreadable(f"CHAIN_UNREADABLE {type(exc).__name__}")
         if not chain_rows:
@@ -752,18 +791,16 @@ class ReviewInputsDoor:
         """Today's real ``total_gex`` series (open/high/low/close) and the close's
         own zero-gamma level -- the real numbers behind :class:`ChainHealthNote`'s
         own sign-only bucket, for the open discussion the operator asked for by
-        name ("all the GEX values... how it is going up and down")."""
-        start = day.isoformat()
-        end = (day + dt.timedelta(days=1)).isoformat()
+        name ("all the GEX values... how it is going up and down"). Read from the regular
+        session only (DATA-1, 20 Nov 2026): the pre-open and after-close partial books are not
+        the day's open and close."""
         try:
             with self._snapshot() as conn:
                 problem = self._missing(conn, GEX_LEVELS_TABLE, GEX_REQUIRED_COLUMNS)
                 if problem:
                     return Unreadable(problem)
-                rows = conn.execute(
-                    f"SELECT total_gex, zero_gamma_level FROM {GEX_LEVELS_TABLE} "
-                    f"WHERE snapshot_ts >= ? AND snapshot_ts < ? ORDER BY snapshot_ts ASC",
-                    (start, end)).fetchall()
+                rows = [row[1:] for row in self._session_rows(
+                    conn, GEX_LEVELS_TABLE, "total_gex, zero_gamma_level", day)]
         except sqlite3.Error as exc:
             return Unreadable(f"GEX_UNREADABLE {type(exc).__name__}")
         if not rows:
@@ -783,18 +820,16 @@ class ReviewInputsDoor:
     def price_action(self, day: dt.date) -> PriceActionNote | Unreadable:
         """TSLA's own real price action for ``day`` -- mirrors :meth:`gex_series`'s own
         min/max-over-the-day algorithm exactly, read from ``chain_summary.spot`` instead of
-        ``gex_levels.total_gex``."""
-        start = day.isoformat()
-        end = (day + dt.timedelta(days=1)).isoformat()
+        ``gex_levels.total_gex``. Read from the regular session only (DATA-1, 20 Nov 2026): the
+        day's open is the session's first book, never the 07:30 pre-open one, and its close the
+        session's last, never an after-close or evening partial book."""
         try:
             with self._snapshot() as conn:
                 problem = self._missing(conn, CHAIN_SUMMARY_TABLE, CHAIN_REQUIRED_COLUMNS)
                 if problem:
                     return Unreadable(problem)
-                rows = conn.execute(
-                    f"SELECT spot FROM {CHAIN_SUMMARY_TABLE} "
-                    f"WHERE snapshot_ts >= ? AND snapshot_ts < ? ORDER BY snapshot_ts ASC",
-                    (start, end)).fetchall()
+                rows = [row[1:] for row in self._session_rows(
+                    conn, CHAIN_SUMMARY_TABLE, "spot", day)]
         except sqlite3.Error as exc:
             return Unreadable(f"CHAIN_UNREADABLE {type(exc).__name__}")
         if not rows:
