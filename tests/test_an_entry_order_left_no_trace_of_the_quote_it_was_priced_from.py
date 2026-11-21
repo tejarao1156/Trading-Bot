@@ -44,12 +44,12 @@ FETCHED = dt.datetime(2026, 9, 8, 15, 29, 41, tzinfo=dt.UTC)
 NEW_KEYS = {"quote_age_s", "quote_stamp", "carried", "book_tier"}
 
 
-def _intent(*, dte: int, source: str, **quote_kw):
+def _intent(*, dte: int, source: str, snapshot_kw: dict | None = None, **quote_kw):
     config = load_config({"TBOT_LONG_TERM_ENABLED": "true"})
     q = quote(occ_symbol="TSLA261006C00410000", expiry=ASOF + dt.timedelta(days=dte), strike=410.0,
               right="C", delta=0.35, theta=-0.42, vega=0.21, iv=0.47, bid=4.00, ask=4.10, **quote_kw)
     snapshot = ChainSnapshot(source=source, snapshot_ts=AT_UTC, ingest_ts=AT_UTC, spot=405.0,
-                             quotes=[q])
+                             quotes=[q], **(snapshot_kw or {}))
     result = CycleResult(at=AT_UTC, level=Level.L4_FULL, market_open=True)
     intents = _long_term_intents(snapshot, result, config=config, state=DashboardState(),
                                  log=LongTermLog(path=None), asof=ASOF,
@@ -149,3 +149,22 @@ def test_the_intent_is_priced_as_before():
     assert intent.quantity == 1
     assert intent.quote_age_s == snapshot.quote_age_for(q)
     assert app_module._long_term_intents is _long_term_intents
+
+
+def test_an_unstamped_quote_was_recorded_as_zero_seconds_old():
+    """Verifier note 2 (21 Nov 2026): every fixture above has a gate age of 0.0, so a test that compares the
+    meta age with the intent's age cannot tell a real age from zero (four mutants survived: the meta age always
+    0.0, an unstamped quote recorded as 0.0, an unstamped quote read as 0.0 in the intent R9 gates on). A book
+    that never stamps its rows is read at its DECLARED delay (``publisher_stamped=False``,
+    ``assumed_delay_s=900.0``), so the age the order was gated on is 900 s, and that is what the order must say."""
+    intent, snapshot, q = _intent(dte=28, source="webull_chain", fetched_at=FETCHED, carried=False,
+                                  snapshot_kw={"publisher_stamped": False, "assumed_delay_s": 900.0})
+    gate_age = snapshot.quote_age_for(q)
+    assert gate_age == 900.0, "the premise: an unstamped book is gated at its declared delay"
+    assert intent.quote_age_s == 900.0, "the intent R9 gates on read an unstamped quote as fresh"
+    assert intent.meta["long_term"]["quote_age_s"] == 900.0, "the order recorded a 900 s old quote as fresh"
+    # the same book, stamped: a real, non-zero age (the stamp is 37 s before the snapshot)
+    stamped, snap2, q2 = _intent(dte=28, source="webull_chain", fetched_at=FETCHED, carried=False,
+                                 quoted_at=AT_UTC - dt.timedelta(seconds=37))
+    assert snap2.quote_age_for(q2) == 37.0
+    assert stamped.quote_age_s == stamped.meta["long_term"]["quote_age_s"] == 37.0
