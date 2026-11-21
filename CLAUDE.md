@@ -1900,6 +1900,18 @@ fails if a cited `src/` file is missing.
   `test_a_long_term_entry_was_opened_inside_the_flatten_window`,
   `test_the_engine_gate_read_the_plain_flatten_on_a_release_eve`,
   `test_the_prod_profile_held_a_lot_overnight`.
+
+  *Amended 21 Nov 2026 (the break list; LEARN-3 and LEARN-5, the entries in section 5).* The last
+  sentence of this entry, "Any later reader of `long_term` outcomes must treat 19 Nov 2026 as a break",
+  names one break. There are three. 19 Nov 2026: this entry and PAPER-LOSS-HALTS-OFF (`risk_allowed`
+  stopped meaning "R7 let it through" for a real-tier `long_term` candidate, and the same-day sale
+  started). The first tuner pass after the restart that loads the 20-21 Nov build: a graded `long_term`
+  trade needs a filled entry order (LEARN-3). The restart that loads the same build: what-if rows are
+  graded in a new window (LEARN-5). `strategy_parameter_version` holds no row for `long_term`, so no
+  reader can cut at any of them by version. A go-live step was proposed (the research brief GR-5, local
+  only): bump `long_term`'s version at the 19 Nov restart instant, 06:18:23 ET. It is not code in this
+  build, and the go-live record says whether it was done. **Not claimed:** that any reader filters on a
+  break.
 - **No loss-triggered halt on paper, and R7 off for `long_term` buys (PAPER-LOSS-HALTS-OFF,
   18 Nov 2026), paper account only.** On paper the three rules that stop trading after a loss no
   longer halt, and the day's friction budget (R7) no longer refuses a real-tier `long_term` buy.
@@ -2360,6 +2372,15 @@ fails if a cited `src/` file is missing.
   floor to propose and the
   30-trade floor to promote stand unchanged. The text above is left as the record of what was
   built on 7 Nov 2026.
+  *Amended 21 Nov 2026 (LEARN-3 and LEARN-5; the G4 and G3 entries at the end of this section).* The
+  tuner's `long_term` sample changes meaning twice. From the first tuner pass after the restart that
+  loads the 20-21 Nov build, a `long_term` graded trade is a prediction row that has a filled entry
+  order (LEARN-3: graded rows 59 to 29 and independent windows 18 to 17 on the ledger of 20 Nov;
+  `strategy_parameter_proposal_history` keeps no definition version, so the series looks continuous).
+  Every what-if row graded after that restart is graded in a new window (LEARN-5: at most 120 s before
+  its due time, never before the entry; `PredictionRow.graded_before_hold_ended` marks a row the old
+  window graded). The 20-trade floor to propose and the 30-trade floor to promote are unchanged, and
+  Apply still refuses every `long_term` proposal. The text above stays as the record of 7 Nov 2026.
 - **Shadow auto-promotion -- the ONE mechanism that may write a live settings row with no
   human approval step (SHADOW-AUTO-PROMOTE, 9 Nov 2026, paper account only).** The
   operator's own words, asked whether shadow auto-promotion (the "Approved plan" Phase 3
@@ -3367,6 +3388,140 @@ fails if a cited `src/` file is missing.
   `test_a_what_if_net_was_shown_without_saying_before_fees`,
   `test_the_review_said_a_shadow_bar_needed_code`,
   `test_the_reading_said_before_the_window_after_the_close`.
+
+- **Learner fixes of the 20 Nov 2026 gap hunt (G4 LEARN, built the night of 20-21 Nov), paper account only,
+  record only except where stated.**
+
+  **The operator's words (Eastern time, copied from the session transcript on 21 Nov 2026).**
+  20 Nov 2026, 14:25:45 ET: "and all the gaps ou found in last 3 days add all and check later if any
+  fixed". 21:10:40 ET: "just do it, dont have to wait do reaseach and find all gaps". 22:06:19 ET:
+  "start implementation". 23:56:30 ET: "complete evetything dont ask for muy permission once agents are
+  free continue with remianing work". **Readings, said plainly.** (1) The first two messages are read
+  as the order to find every gap and add it to the plan. The gap hunt of that evening
+  (`docs/research/gap-hunt-2026-11-20/`) found the rows below, and he named none of them. (2) "start
+  implementation" is read as the go for the phase B rows of `docs/PLAN-2026-11-20-EVENING-BUILD.md`
+  only: the rows that need no word of his. The bot's reply of 22:07:49 ET said so. (3) His 23:56:30 ET
+  words are read as: go on with the rest of phase B and the second wave without asking; a change of a
+  paper setting still needs his word, one setting at a time (the bot's reply of 23:56:50 ET said so).
+  No gate was skipped: tests first, an adversarial review, a fix round, an independent verifier, then
+  the join.
+  Each item below is a phase B row of the gap hunt, and his words name none.
+
+  **What changes.** (1) LEARN-9: `compute_eligibility` counts its trading days from the Eastern date of the
+  window start. It used the UTC date, a day late from 19:00 EST (20:00 EDT). It changes
+  `EligibilitySnapshot.trading_days` for a window that starts at that hour or later; a pure read, no
+  stored series. (2) LEARN-3: a `long_term` prediction row is a graded trade only if a filled entry order
+  exists for it (the same contract at the same instant, within 2 s; `fill` joined to `order_events`;
+  `_split_by_filled_entry`). Of 60 risk-allowed rows on 20 Nov, 29 had a filled order, 29 a cancelled one
+  and 2 none; the cancelled ones graded WIN 79% against 55%, because the what-if row assumes the fill at a
+  limit the price had run away from. `EligibilitySnapshot.unfilled_what_if` says how many rows were left
+  out and `trade_definition` which definition a count was made under. The other three strategies place no
+  order from a shadow row and are unchanged. **A break, and not a visible one:** from the first tuner pass
+  after the restart that loads this build (Mon 23 Nov, 16:00 ET, if the restart is before it) a
+  `long_term` graded trade means an entry order that filled. On the live ledger of 20 Nov the tuner's own
+  computation goes, old to new: graded rows 59 to 29, independent windows 18 to 17, wins of those windows 8
+  of 18 to 9 of 17 (`compute_eligibility`: win rate 67.8% to 55.2%), with 31 resolved rows left out. The
+  proposal history will read 18 and then 17, and `strategy_parameter_proposal_history` keeps no definition
+  version, so the series looks continuous. The tuner is 3 windows from its floor of 20 (it was 2); the
+  floor is unchanged and Apply stays refused. A period in which `long_term_mode` is not `act` has no
+  evidence now (those rows have no order, and the row has no tier column). (3) LEARN-1: each
+  `path_performance` row says `lessons`, `impaired` (dropped as degraded) and `impaired_net`. (4) LEARN-4:
+  each row also says `manual` (graded lots a manual Sell closed), `manual_net` and `exit_unknown`, from the
+  exit order's own `meta.reason` in the ledger. Both are record only: `n`, `wins`, `lots`, the verdict and
+  every lesson learned from are unchanged. (5) RULES-3: the frozen configuration of the nightly loop
+  carries the two changes `app.build` makes after the overlay (the staleness clamp to 300 s, design D3, and
+  `exit_arms_enabled` derived from `exit_arms_shadow_enabled`), and the replay applies them to a rule
+  frozen before this (the 8 registered rules carry 1,200). No loop report existed yet. (6) DATA-1:
+  `ReviewInputsDoor.price_action`, `gex_series` and `chain_health` read the Eastern regular session, not
+  the UTC date of `snapshot_ts` (a day's open, high, low, close and GEX came from the 07:30 pre-open book
+  and the after-close partial books: 18 Nov +0.12% against -0.96% in session; 19 Nov closing GEX -54.7M
+  against +123.1M). The council runs once a trading day on the first pass after midnight Eastern and read
+  "today", which has no row yet, so its market line was already empty before this change. It now gets the
+  last COMPLETED regular session from the exchange calendar (`last_completed_session_day`), and the line
+  names that session. (7) LEARN-7: a daily-discussion reply with nothing to read (`{}`,
+  `{"": {"": ""}}`, `{"macd_rsi": ""}`, `{"macd_rsi": null}`, a bare `N/A` or `null`: a JSON reply is read
+  by its values, not its keys) is no answer: not counted, not fed forward, not part of the stability test.
+  (8) GA-D17: a funnel panel that answered "unclear" to everything is `INSUFFICIENT_PANEL`, not
+  `NOT_TOO_STRICT`; `NOT_TOO_STRICT` needs two answers that decided. (9) S-C11: ten settings rows that
+  differ from the default on purpose (`config.ACKNOWLEDGED_SHADOW_ROWS`, each at its value) are said as
+  deliberate at INFO, once per boot, each with its own dated reason, and kept by a bare `--apply`, instead
+  of a stale-row WARNING every cycle (about 305 a day each, 53% of all WARNING lines;
+  `config_sync.apply_overlay` and `describe`). A row at another value, or a dial of `macd_rsi` or
+  `signal_desk` whose strategy is set to `act`, is warned about as before, and one INFO line per boot names
+  an entry that no longer matches. The once-per-boot memory (`config_sync._NAMED_ONCE`) also quiets the
+  other INFO rows (documented rollbacks, auto-promoted rows) after their first line. The acknowledgement
+  is profile-blind, like every other kept row: on a prod profile the ten are said deliberate and kept,
+  and `news_cluster_enabled` is still forced True by `PROD_PINNED`. (10) PAPER-6 and GA-C4: text only, in
+  `config.py`: a `long_term_capital_dollars` of 0 is no envelope in R21, of the four rollback rows only
+  `long_term_enabled` false is an off switch (`long_term_mode` not `act` also stops new entries), and the
+  daily-cap default is 10.
+
+  **Not claimed.** That any learner is better for it: these make records say what they hold. That the
+  tuner's `long_term` proposals mean more: 17 independent windows are still below its floor of 20, and
+  Apply stays refused. That the match of a row to its order is exact: it is the same contract at the same
+  instant (within 2 s), measured on one day's ledger (29 of 29 filled orders at 0.0 s); a fill discovered
+  at the venue with no `meta.strategy` tag counts as no entry, and no test drives the engine and the
+  recorder to prove that the two clocks agree (a change to either turns every row into "unfilled": the
+  learner reads zero trades, the safe direction, and only `unfilled_what_if` shows it). That `manual` is a
+  count of every manual lot: it is a lower bound while `exit_unknown` is above zero and for a decision that
+  several lots closed. That `lessons - impaired` is the number of lessons used: it is `lots`. That a reply
+  with no letter or digit, or only empty values, is the only kind of empty reply a model can send (a reply
+  whose only content is a number or a boolean still counts, by design). That the ten acknowledged rows are
+  right: they are the operator's own settings, acknowledged at their value, not endorsed. That
+  `llm/param_council_inputs.py` agrees: it still counts every resolved risk-allowed `long_term` row in
+  `trading_days_spanned`, so a day with only unfilled rows would count as a day of evidence (display
+  only). That the research replays (`ReplayConfig.from_live_config`) run R9 at 300 s: they still run it at
+  1,200 s. The 12 inert SPY and QQQ dials were not removed (the N13 entry: they stay; the live settings
+  cache holds all 12 rows at 0.0, to be cleared by name in the change that deletes them). The tuner's
+  reason text does not yet say how many what-if rows had no filled entry (the file is not G4's).
+
+  **Not locked to paper in code, said plainly.** None of these has a setting or a pin of its own. They read
+  and record; no order, exit, risk rule, Sell or paper setting is touched, and no default or pin was
+  changed (the verifier compared `DEFAULTS`, `BOUNDS` and every pin dictionary of the base and this build:
+  0 differences).
+
+  **Rollback.** No settings row and no switch: the commits, one per item, reverted with `git revert
+  --no-commit`. LEARN-9 `23ba1311`; LEARN-7 `347771b2` and `ae088d85`; PAPER-6 `f1258204`; RULES-3
+  `9532b3ca`; LEARN-3 `191b91db`, `b3090634`, `982d21fd`, `b2973bb1`, `0a1e6cf1`; LEARN-1 `8d8ea6a8`;
+  DATA-1 `79a12a87` and `722af3f0`; S-C11 `dcf3e26b`, `f64b7062`, `cb803e8e`, `4e48307a`; GA-D17 `994823c5`;
+  LEARN-4 `e8635244`; wording `02036c7f`. LEARN-3 alone is one function (`_split_by_filled_entry`
+  returning `(rows, [])`). S-C11 alone is deleting `ACKNOWLEDGED_SHADOW_ROWS` entries. **Deployment:** the
+  sidecar is a separate process and must be restarted for LEARN-7, DATA-1 and GA-D17 (`src/tbot/llm/`;
+  it adds two imports, `tbot.compute.timeto` and `tbot.market_calendar`, both on the allowed list of the
+  model-boundary test); the bot, for LEARN-9, LEARN-3, LEARN-1, LEARN-4, PAPER-6 and S-C11; the nightly
+  loop applies RULES-3 from its first run. Nothing to clear. The independent verifier's verdict (21 Nov)
+  was VERIFIED WITH NOTES: 50 reinstated defects, 42 caught; the seven survivors are gaps in what a test
+  pins (the two wires of LEARN-4 in `recalibrate` and `restate_path_performance`, the `write_lock` around
+  the order read, the inclusive close of the DATA-1 window, and three of smaller weight), and one is an
+  equivalent mutant.
+
+  Files: `src/tbot/learning/tier_promotion.py`, `src/tbot/learning/calibration.py`,
+  `src/tbot/learning/loop.py`, `src/tbot/shadow_learning/rules/frozen.py`,
+  `src/tbot/shadow_learning/rules/research/replay.py`, `src/tbot/llm/daily_review_discussion.py`,
+  `src/tbot/llm/daily_review_inputs.py`, `src/tbot/llm/daily_review.py`, `src/tbot/llm/shadow.py`,
+  `src/tbot/config.py`, `src/tbot/storage/config_sync.py`. Tests:
+  `tests/test_tier_promotion.py`, `tests/test_a_cancelled_entry_was_graded_as_a_trade.py`,
+  `tests/test_the_learner_dropped_impaired_lessons_without_saying_so.py`,
+  `tests/test_a_manual_sell_was_pooled_with_the_strategys_own_exit.py`,
+  `tests/test_the_loop_replayed_r9_at_1200_seconds.py`,
+  `tests/test_the_day_summary_read_the_premarket_book.py`,
+  `tests/test_a_contentless_reply_counted_as_an_answer.py`,
+  `tests/test_an_all_unclear_funnel_panel_read_as_not_too_strict.py`,
+  `tests/test_ten_shadow_rows_were_named_every_boot.py`,
+  `tests/test_the_ten_info_lines_said_a_false_sentence.py`,
+  `tests/test_the_long_term_rollback_text_named_the_capital_row_as_a_stop.py`,
+  `tests/test_the_council_had_no_market_line_before_the_open.py`,
+  `tests/test_the_long_term_series_break_was_written_nowhere_in_code.py`. Tests named after the mistake:
+  `test_a_bump_after_19_et_started_the_clock_a_day_late`, `test_a_cancelled_entry_was_graded_as_a_trade`,
+  `test_the_learner_dropped_impaired_lessons_without_saying_so`,
+  `test_a_manual_sell_was_pooled_with_the_strategys_own_exit`,
+  `test_the_loop_replayed_r9_at_1200_seconds_for_a_new_freeze`, `test_the_day_summary_read_the_premarket_book`,
+  `test_a_contentless_reply_counted_as_an_answer`,
+  `test_an_all_unclear_funnel_panel_read_as_not_too_strict`, `test_ten_shadow_rows_were_named_every_boot`,
+  `test_the_long_term_rollback_text_named_the_capital_row_as_a_stop`,
+  `test_the_council_had_no_market_line_before_the_open`,
+  `test_the_long_term_series_break_was_written_nowhere_in_code`,
+  `test_the_ten_info_lines_said_a_false_sentence`.
 
 ## 6. Failure and resilience
 

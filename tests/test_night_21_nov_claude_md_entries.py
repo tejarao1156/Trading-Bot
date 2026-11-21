@@ -786,3 +786,76 @@ def test_the_log_pointer_named_a_function_the_source_does_not_have():
     assert "test_the_failure_formats_are_the_producing_codes" in entry
     assert "def test_the_failure_formats_are_the_producing_codes" in _source(
         "tests/test_eod_review_mirror_windows.py")
+
+
+LEARN_LEAD = "- **Learner fixes of the 20 Nov 2026 gap hunt (G4 LEARN, built the night of 20-21 Nov)"
+NIGHT["learn"] = _entry(LEARN_LEAD, section_end="## 6. Failure and resilience")
+NIGHT_STANDARD.add("learn")
+NIGHT["amend_tuning_loop"] = _para("*Amended 21 Nov 2026 (LEARN-3 and LEARN-5; the G4 and G3 entries at the end of this section).*")
+NIGHT["amend_same_day"] = _para("*Amended 21 Nov 2026 (the break list; LEARN-3 and LEARN-5, the entries in section 5).*")
+ROLLBACK_COMMITS["learn"] = ("23ba1311", "347771b2", "ae088d85", "f1258204", "9532b3ca", "191b91db",
+                             "b3090634", "982d21fd", "b2973bb1", "0a1e6cf1", "8d8ea6a8", "79a12a87",
+                             "722af3f0", "dcf3e26b", "f64b7062", "cb803e8e", "4e48307a", "994823c5",
+                             "e8635244", "02036c7f")
+
+
+@needs("G4")
+def test_the_learn_entry_named_a_constant_or_a_field_the_code_does_not_have():
+    from tbot import config as cfg
+    from tbot.learning import calibration, tier_promotion
+    from tbot.llm import daily_review, daily_review_inputs
+    from tbot.shadow_learning.rules import frozen
+    from tbot.storage import config_sync
+
+    entry = NIGHT["learn"]
+    assert tier_promotion.ENTRY_MATCH_TOLERANCE_S == 2.0
+    assert frozenset({"long_term"}) == tier_promotion.ORDER_PLACING_STRATEGIES
+    fields = tier_promotion.EligibilitySnapshot.__dataclass_fields__
+    assert "unfilled_what_if" in fields and "trade_definition" in fields
+    assert frozen.LIVE_ENTRY_MAX_AGE_S == 300.0
+    assert calibration.MANUAL_EXIT_REASON == "operator_manual"
+    assert len(cfg.ACKNOWLEDGED_SHADOW_ROWS) == 10
+    assert daily_review.MIN_PANEL_ANSWERED == 2
+    assert callable(daily_review_inputs.last_completed_session_day)
+    assert isinstance(config_sync._NAMED_ONCE, set)
+    for words in ("(the same contract at the same instant, within 2 s; `fill` joined to `order_events`",
+                  "**A break, and not a visible one:**",
+                  "graded rows 59 to 29, independent windows 18 to 17, wins of those windows 8 of 18 to 9 of 17",
+                  "(`compute_eligibility`: win rate 67.8% to 55.2%), with 31 resolved rows left out",
+                  "The tuner is 3 windows from its floor of 20 (it was 2)",
+                  "`strategy_parameter_proposal_history` keeps no definition version",
+                  "its market line was already empty before this change",
+                  "`last_completed_session_day`",
+                  "is `INSUFFICIENT_PANEL`, not `NOT_TOO_STRICT`",
+                  "(`config.ACKNOWLEDGED_SHADOW_ROWS`, each at its value)",
+                  "The acknowledgement is profile-blind",
+                  "it adds two imports, `tbot.compute.timeto` and `tbot.market_calendar`",
+                  "**Not locked to paper in code, said plainly.**",
+                  "no default or pin was changed",
+                  "50 reinstated defects, 42 caught",
+                  "`ReplayConfig.from_live_config`"):
+        assert words in entry, words
+    for stale in ("a market line that was taken away", "12 filled windows are still below",
+                  "the evening book", "about 18 to about 12"):
+        assert stale not in entry, stale
+
+
+def test_the_break_amendments_named_one_break_when_there_are_three():
+    tuner = NIGHT["amend_tuning_loop"]
+    for words in ("The tuner's `long_term` sample changes meaning twice",
+                  "graded rows 59 to 29 and independent windows 18 to 17 on the ledger of 20 Nov",
+                  "`PredictionRow.graded_before_hold_ended` marks a row the old window graded",
+                  "Apply still refuses every `long_term` proposal",
+                  "The text above stays as the record of 7 Nov 2026"):
+        assert words in tuner, words
+    same_day = NIGHT["amend_same_day"]
+    for words in ("names one break. There are three.", "19 Nov 2026: this entry and PAPER-LOSS-HALTS-OFF",
+                  "a graded `long_term` trade needs a filled entry order (LEARN-3)",
+                  "graded in a new window (LEARN-5)",
+                  "`strategy_parameter_version` holds no row for `long_term`",
+                  "06:18:23 ET", "the go-live record says whether it was done",
+                  "**Not claimed:** that any reader filters on a break"):
+        assert words in same_day, words
+    # The old sentence stays as the record.
+    old = _sub("- **`long_term` sells every lot the day it is bought (LONG-TERM-SAME-DAY")
+    assert "Any later reader of `long_term` outcomes must treat 19 Nov 2026 as a break" in old
