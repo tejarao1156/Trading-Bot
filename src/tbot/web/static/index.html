@@ -8622,9 +8622,8 @@ function mwLiveHtml(p){
 ;
 }
 function mwProfileHtml(p){
-  const pr=p.profile||{}, sp=p.shadow_params||{};
+  const pr=p.profile||{};
   const rows=Object.entries(pr).filter(([k])=>k!=="symbol").map(([k,v])=>[esc(k.replace(/_/g," ")),esc(String(v))]);
-  Object.entries(sp).forEach(([k,v])=>rows.push([esc("shadow "+k.replace(/_/g," ")),esc(String(v))]));
   return `<div class="cap">Profile values in force for ${esc(p.symbol)} (the one rule).</div>`
     +mwRows(["Value","Setting"],rows,"No profile has been written yet.");
 }
@@ -8635,24 +8634,21 @@ function mwSignalsHtml(p){
     +mwRows(["Bar opened","Side","Status","RSI","Histogram","ADX","What happened"],rows,"No signal today.");
 }
 function mwTradesHtml(p){
-  if(p.mode==="traded"){
-    const t=p.traded||{};
-    // UI-N11: with macd_rsi_mode shadow no fill is expected, but a lot opened under an earlier mode may
-    // be in the ledger, so rows that exist are still said to be real paper fills.
-    const hasRows=Array.isArray(t.rows)&&t.rows.length>0;
-    const paperHead = p.strategy_mode==="shadow"
-        ? (hasRows?"Paper fills today (real paper fills from the ledger; macd_rsi_mode is shadow now)"
-                  :"Paper fills today (macd_rsi_mode is shadow, so none are expected)")
-      : p.strategy_mode==="act" ? "Trades today (paper account)" : "Paper fills today (macd_rsi_mode not served)";
-    if(t.available===false||!Array.isArray(t.rows)) return `<h3 style="font-size:11px;margin:10px 0 4px">${paperHead}</h3>`
-      +`<div class="muted" style="font-size:10.5px">${esc(t.note||"The ledger view is not attached.")}</div>`;
-    return `<h3 style="font-size:11px;margin:10px 0 4px">${p.strategy_mode==="act"?"Trades today (real paper fills from the ledger)":paperHead}</h3>`
-      +mwRows(["Contract","Side","Qty","In","Out","P&L","Why it closed"],
-        t.rows.map(x=>[esc(x.contract||"—"),esc(x.side||"—"),esc(String(x.qty??"—")),mwNum(x.entry,2),mwNum(x.exit,2),
-          x.pnl==null?"—":money(x.pnl),esc(x.exit_reason||"open")]),"No MACD/RSI fill today.");
-  }
-  return `<h3 style="font-size:11px;margin:10px 0 4px">Shadow trades today (no order exists)</h3>`
-    +mwShadowTable(p.trades,"No shadow trade today.");
+  const t=p.traded||{};
+  // UI-N11: with macd_rsi_mode shadow no fill is expected, but a lot opened under an earlier mode may
+  // be in the ledger, so rows that exist are still said to be real paper fills. S12 (21 Nov 2026): the page
+  // draws TSLA's own record only; the layout for a symbol that is not traded (SPY, QQQ) was deleted.
+  const hasRows=Array.isArray(t.rows)&&t.rows.length>0;
+  const paperHead = p.strategy_mode==="shadow"
+      ? (hasRows?"Paper fills today (real paper fills from the ledger; macd_rsi_mode is shadow now)"
+                :"Paper fills today (macd_rsi_mode is shadow, so none are expected)")
+    : p.strategy_mode==="act" ? "Trades today (paper account)" : "Paper fills today (macd_rsi_mode not served)";
+  if(t.available===false||!Array.isArray(t.rows)) return `<h3 style="font-size:11px;margin:10px 0 4px">${paperHead}</h3>`
+    +`<div class="muted" style="font-size:10.5px">${esc(t.note||"The ledger view is not attached.")}</div>`;
+  return `<h3 style="font-size:11px;margin:10px 0 4px">${p.strategy_mode==="act"?"Trades today (real paper fills from the ledger)":paperHead}</h3>`
+    +mwRows(["Contract","Side","Qty","In","Out","P&L","Why it closed"],
+      t.rows.map(x=>[esc(x.contract||"—"),esc(x.side||"—"),esc(String(x.qty??"—")),mwNum(x.entry,2),mwNum(x.exit,2),
+        x.pnl==null?"—":money(x.pnl),esc(x.exit_reason||"open")]),"No MACD/RSI fill today.");
 }
 function mwShadowTable(trades,empty){
   const rows=(trades||[]).map(t=>{
@@ -8676,14 +8672,6 @@ function mwLearnedHtml(p){
     +`<div class="cap">${esc(L.rule)} ${last} Closed shadow trades ${Number(L.n_closed||0)}. ${esc(L.tally_note||"")}</div>`
     +mwRows(["Bar opened","Side","Status","RSI","Histogram","ADX","What happened"],sig,"No learned-profile signal today.")
     +mwShadowTable(L.trades,"No learned-profile shadow trade today.");
-}
-function mwTotalsHtml(p){
-  const t=p.totals; if(!t) return "";
-  const lead=t.insufficient?`<b class="neg" id="mw-insufficient">${esc(t.label)}</b>`:esc(t.label);
-  const extra=t.insufficient?"":` Sum ${mwBp(t.sum_ret_bp)}, mean ${mwBp(t.mean_ret_bp)} a trade.`;
-  return `<div class="cap" style="margin-top:8px">${lead} Closed trades ${Number(t.n_closed_trades)}, open ${Number(t.n_open)},`
-    +` blocked ${Number(t.n_blocked)}, void ${Number(t.n_void)}.${extra}`
-    +` 30-minute grades counted ${Number((t.horizon_counts||{})["30"]||0)}, 60-minute ${Number((t.horizon_counts||{})["60"]||0)}.</div>`;
 }
 function mwPremarketHtml(p){
   const q=p.premarket;
@@ -8729,8 +8717,7 @@ function renderMacdWatch(mr,sym){
   }
   // UI-N11: "traded on the paper account" was drawn for every TSLA page. It is true only while
   // `macd_rsi_mode` is act; `strategy_mode` is served ("act", "shadow", or null when unknown).
-  const modeWord = p.mode!=="traded" ? "shadow, record only"
-    : p.strategy_mode==="act" ? "traded on the paper account"
+  const modeWord = p.strategy_mode==="act" ? "traded on the paper account"
     : p.strategy_mode==="shadow" ? "shadow strategy: no order is sent (macd_rsi_mode is shadow)"
     : "macd_rsi_mode not served: whether orders are sent is unknown";
   tag.textContent=`${sym} · ${modeWord}`;
@@ -8740,7 +8727,7 @@ function renderMacdWatch(mr,sym){
       L.state==="LIVE"?"":"warn");
   el.innerHTML=`<div class="cap warn" id="mw-experiment-${low}"><b>${esc(p.paper_experiment||"PAPER EXPERIMENT, NOT A MEASURED EDGE.")}</b></div>`
     +`<div class="cap">${esc(p.mode_note||"")}</div>`
-    +mwLiveHtml(p)+mwSignalsHtml(p)+mwTradesHtml(p)+mwLearnedHtml(p)+mwTotalsHtml(p)+mwPremarketHtml(p)+mwRecentHtml(p)+mwProfileHtml(p)
+    +mwLiveHtml(p)+mwSignalsHtml(p)+mwTradesHtml(p)+mwLearnedHtml(p)+mwPremarketHtml(p)+mwRecentHtml(p)+mwProfileHtml(p)
     +`<div class="cap" style="margin-top:8px">Requests today: ${Number((p.requests||{}).asked_today||0)} asked, `
     +`${Number((p.requests||{}).skipped_today||0)} skipped`
     +((p.requests||{}).last_skip?` (last: ${esc(p.requests.last_skip)})`:"")+`. ${esc((p.requests||{}).budget||"")}.</div>`
