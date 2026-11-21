@@ -18,8 +18,8 @@ What it builds, in the order the report prints it:
   the rest, each saying how much was left out; only a day with under half of its minutes usable gives
   facts and no line.
 * **The funnel**, per strategy: for each cycle the first stage that stopped it. A rule is the SOLE
-  blocker only when no other rule failed with it. Notes that lost their suffix to the 400-character
-  clip are "unknown, text clipped", never a stage we guess at.
+  blocker only when no other rule failed with it. Notes that lost their suffix to the ledger's clip
+  (``CLIP_LIMIT``: 1,000 characters since S-C3, 400 before) are "unknown, text clipped", never a stage we guess at.
 * **What each strategy did**, as streams of recorded predictions kept apart by kind. A raw sum of
   overlapping rows overstates (100 rows were 4 independent trades), so every stream shows the
   independent count from ``tbot.learning.shadow.independent_rows`` and says "insufficient" under
@@ -488,7 +488,8 @@ def strategy_of(detail: str) -> str | None:
 
 def classify_drive(detail: str) -> tuple[str, bool]:
     """``(stage, read)`` for an opening-drive note. ``read`` is False when the stage is not in the
-    text. A fire note cut at 400 characters before its refusal clause is ``UNKNOWN_CLIPPED``: it may
+    text. A fire note cut at the ledger's limit (``CLIP_LIMIT``, or ``LEGACY_CLIP_LIMIT`` on an older ledger) before its
+    refusal clause is ``UNKNOWN_CLIPPED``: it may
     have been refused, or not, and a guess would invent a reason."""
     if "is inside the +/-" in detail:
         return "no_signal", True

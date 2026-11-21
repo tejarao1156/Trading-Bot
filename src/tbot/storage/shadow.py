@@ -183,8 +183,9 @@ It was 400, and 72% of the drive's notes (259 of 361 cycles on 20 Nov, 227 of 33
 end-of-day review read them as "unknown, text clipped". The longest drive sentence in the log of 18 to 20 Nov
 was 685 characters, so 1,000 keeps the whole sentence with room for a longer chart clause. **One value, named
 once:** ``tbot.app._REFUSAL_DETAIL_CHARS`` is this constant (hunk H5) and the review's ``CLIP_LIMIT`` is this
-constant; ``rejection``'s natural key holds the detail, so a note that is no longer cut is a new key and never
-conflicts with an older row. Every ledger written before the raise holds notes cut at exactly 400, which the
+constant. ``rejection``'s natural key holds ``as_of`` (the cycle's own clock) beside the detail, so a longer cut
+cannot duplicate a row: a retry cuts at one length and writes the same key, and a restart does not re-emit an earlier
+cycle's notes. Every ledger written before the raise holds notes cut at exactly 400, which the
 review still reads as clipped (``eod_review.LEGACY_CLIP_LIMIT``)."""
 
 CONFIDENCE_REFUSAL_RULE = "CONFIDENCE_BELOW_THRESHOLD"
