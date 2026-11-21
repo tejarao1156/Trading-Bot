@@ -30,31 +30,6 @@ from tbot.market_calendar import ET
 
 
 # ----------------------------------------------------- the missing capability
-def test_macro_schedule_coverage_reports_when_the_2026_calendar_has_run_out():
-    """Before this existed, nothing could answer "can the macro calendar
-    still be trusted right now" -- `is_in_event_window` just goes quiet.
-
-    One second after the last 2026 entry (2026-12-10 08:30 CPI release), the
-    CPI and jobs families have nothing left to say and must say so, not read
-    the same as a calendar with no release anywhere near.
-
-    `last` was `max(e.when for e in MACRO_SCHEDULE)` until the eight 2027 FOMC rows
-    went in: that is now the FOMC statement of 17 Nov 2027, and the test would
-    have been checking the end of 2027. It is the last 2026 row it always meant.
-    """
-    last = max(e.when for e in MACRO_SCHEDULE if e.when.year == 2026)
-    assert last.strftime("%Y-%m-%d") == "2026-12-10"
-    after = last + dt.timedelta(seconds=1)
-
-    coverage = macro_schedule_coverage(after)
-
-    assert not coverage.covered, (
-        "the macro calendar ran out and nothing noticed -- 2027's CPI and "
-        "jobs-report dates are not in MACRO_SCHEDULE, so classify_timing and the "
-        "pre-open window both go silently blind from here on")
-    assert "2026" in coverage.gap or last.strftime("%Y-%m-%d") in coverage.gap
-
-
 def test_macro_schedule_coverage_says_where_to_look_to_fix_it():
     """The gap sentence must name the exhausted entry and how to extend it,
     the same discipline `earnings_coverage` already applies -- an operator
@@ -179,7 +154,8 @@ def _fomc_to_2027_cpi_and_jobs_to_december() -> list[ScheduledEvent]:
 
 
 def test_fomc_rows_silenced_the_cpi_calendar_alarm():
-    """The mistake, twice: on a calendar built by hand, and on the real one.
+    """The mistake, on a calendar built by hand in the shape the real file has once the
+    2027 FOMC rows are in (the real calendar's own pin is in the last section).
 
     One second after the CPI of 10 Dec 2026 the CPI calendar has nothing ahead,
     whatever FOMC rows follow it. The alarm must say so, and must say it is the
@@ -190,13 +166,6 @@ def test_fomc_rows_silenced_the_cpi_calendar_alarm():
     coverage = macro_schedule_coverage(after, schedule=_fomc_to_2027_cpi_and_jobs_to_december())
     assert not coverage.covered, "later FOMC rows hid the end of the CPI calendar"
     assert "CPI Dec" in coverage.gap and "2026-12-10" in coverage.gap
-
-    real = macro_schedule_coverage(after)
-    assert not real.covered, (
-        "the real macro calendar read as covered after the CPI of 10 Dec 2026: "
-        "the 2027 FOMC rows silenced the CPI alarm")
-    assert "CPI Dec" in real.gap and "2026-12-10" in real.gap
-    assert "bls.gov/schedule/news_release/cpi.htm" in real.gap
 
 
 def test_fomc_rows_silenced_the_jobs_calendar_alarm():
@@ -210,12 +179,6 @@ def test_fomc_rows_silenced_the_jobs_calendar_alarm():
     assert not coverage.covered
     assert "jobs report Dec" in coverage.gap and "2026-12-04" in coverage.gap
     assert "CPI Dec" not in coverage.gap, "the CPI calendar still has 10 Dec ahead"
-
-    real = macro_schedule_coverage(after_jobs)
-    assert not real.covered
-    assert "jobs report Dec" in real.gap and "2026-12-04" in real.gap
-    assert "bls.gov/schedule/news_release/empsit.htm" in real.gap
-    assert "CPI Dec" not in real.gap
 
 
 def test_the_jobs_alarm_fires_at_the_second_the_last_report_prints():
@@ -231,15 +194,14 @@ def test_the_jobs_alarm_fires_at_the_second_the_last_report_prints():
 def test_both_ended_families_are_named_in_one_gap():
     """After 10 Dec 2026 both the CPI and the jobs calendar are over, and one
     line names both: the alarm must not report one and hide the other. A family
-    that still has releases ahead is not named."""
+    that still has releases ahead is not named. (Hand-built; the real calendar's pin
+    is in the last section.)"""
     after = dt.datetime(2026, 12, 10, 8, 30, 1, tzinfo=ET)
-    real = macro_schedule_coverage(after).gap
-    built = macro_schedule_coverage(
+    gap = macro_schedule_coverage(
         after, schedule=_fomc_to_2027_cpi_and_jobs_to_december()).gap
-    for gap in (real, built):
-        assert "CPI Dec" in gap and "jobs report Dec" in gap
-        assert gap.count("CALENDAR_STALE") == 1, "one prefix: the refusal log matches on it"
-    assert "[FOMC]" not in built, "the FOMC calendar runs to 17 Nov 2027 here"
+    assert "CPI Dec" in gap and "jobs report Dec" in gap
+    assert gap.count("CALENDAR_STALE") == 1, "one prefix: the refusal log matches on it"
+    assert "[FOMC]" not in gap, "the FOMC calendar runs to 17 Nov 2027 here"
 
 
 def test_the_covered_answer_is_the_earliest_release_ahead():
@@ -301,3 +263,69 @@ def test_the_real_calendar_goes_blind_when_any_one_family_runs_out():
         assert not cov.covered, f"{family}: blind one second after {last.name}"
         assert last.name in cov.gap, (family, cov.gap)
         assert last.when.strftime("%Y-%m-%d") in cov.gap, (family, cov.gap)
+
+
+# =========================================================================================
+# THE 2027 CPI AND JOBS-REPORT DATES HAVE NOT BEEN READ (bls.gov refused automated access on
+# 2026-11-20). Everything below pins the REAL calendar's gap, so each test is red BY DESIGN
+# from the day the 2027 BLS rows land. When they do: delete this whole section, add
+# (2027, "CPI") and (2027, "jobs report") with their read days to `_READ_ON` in
+# tests/test_macro_calendar.py, and leave every other test as it is (they use hand-built
+# schedules or the family ends the calendar itself holds).
+# =========================================================================================
+def test_macro_schedule_coverage_reports_when_the_2026_calendar_has_run_out():
+    """Before this existed, nothing could answer "can the macro calendar
+    still be trusted right now" -- `is_in_event_window` just goes quiet.
+
+    One second after the last 2026 entry (2026-12-10 08:30 CPI release), the
+    CPI and jobs families have nothing left to say and must say so, not read
+    the same as a calendar with no release anywhere near.
+
+    `last` was `max(e.when for e in MACRO_SCHEDULE)` until the eight 2027 FOMC rows
+    went in: that is now the FOMC statement of 17 Nov 2027, and the test would
+    have been checking the end of 2027. It is the last 2026 row it always meant.
+    """
+    last = max(e.when for e in MACRO_SCHEDULE if e.when.year == 2026)
+    assert last.strftime("%Y-%m-%d") == "2026-12-10"
+    after = last + dt.timedelta(seconds=1)
+
+    coverage = macro_schedule_coverage(after)
+
+    assert not coverage.covered, (
+        "the macro calendar ran out and nothing noticed -- 2027's CPI and "
+        "jobs-report dates are not in MACRO_SCHEDULE, so classify_timing and the "
+        "pre-open window both go silently blind from here on")
+    assert "2026" in coverage.gap or last.strftime("%Y-%m-%d") in coverage.gap
+
+
+def test_the_real_cpi_and_jobs_calendars_still_end_in_december_2026():
+    """The alarm keeps saying what the file holds: the jobs calendar ends 4 Dec 2026 and the
+    CPI calendar 10 Dec 2026, each with the page it was read from, while the FOMC calendar
+    (to 17 Nov 2027) is never called stale."""
+    jobs = macro_schedule_coverage(dt.datetime(2026, 12, 4, 8, 30, 1, tzinfo=ET))
+    assert not jobs.covered, "the 2027 FOMC rows silenced the jobs alarm"
+    assert "jobs report Dec" in jobs.gap and "2026-12-04" in jobs.gap
+    assert "bls.gov/schedule/news_release/empsit.htm" in jobs.gap
+    assert "CPI Dec" not in jobs.gap, "the CPI calendar still has 10 Dec ahead"
+
+    for when in (dt.datetime(2026, 12, 10, 8, 30, 1, tzinfo=ET),
+                 dt.datetime(2027, 1, 15, 12, 0, tzinfo=ET)):
+        both = macro_schedule_coverage(when)
+        assert not both.covered, "the 2027 FOMC rows silenced the CPI alarm"
+        assert "CPI Dec" in both.gap and "2026-12-10" in both.gap
+        assert "bls.gov/schedule/news_release/cpi.htm" in both.gap
+        assert "jobs report Dec" in both.gap
+        assert "[FOMC]" not in both.gap
+        assert both.gap.count("CALENDAR_STALE") == 1
+
+    after_fomc = macro_schedule_coverage(dt.datetime(2027, 11, 17, 14, 1, tzinfo=ET)).gap
+    assert "[FOMC]" in after_fomc and "FOMC statement Nov 17 2027" in after_fomc
+
+
+def test_no_2027_cpi_or_jobs_row_was_invented():
+    """bls.gov refused automated access on 2026-11-20 and none of its 2027 dates
+    was read. Unknown is not a date: the BLS rows end in December 2026."""
+    bls = [e for e in MACRO_SCHEDULE if not e.name.startswith("FOMC")]
+    assert bls and all(e.when.year == 2026 for e in bls)
+    assert max(e.when for e in bls if e.name.startswith("CPI")).date() == dt.date(2026, 12, 10)
+    assert max(e.when for e in bls if e.name.startswith("jobs report")).date() == dt.date(2026, 12, 4)

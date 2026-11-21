@@ -311,15 +311,6 @@ def test_the_2026_fomc_rows_did_not_move():
                     (10, 28), (12, 9))]
 
 
-def test_no_2027_cpi_or_jobs_row_was_invented():
-    """bls.gov refused automated access on 2026-11-20 and none of its 2027 dates
-    was read. Unknown is not a date: the BLS rows end in December 2026."""
-    bls = [e for e in MACRO_SCHEDULE if not e.name.startswith("FOMC")]
-    assert bls and all(e.when.year == 2026 for e in bls)
-    assert max(e.when for e in bls if e.name.startswith("CPI")).date() == dt.date(2026, 12, 10)
-    assert max(e.when for e in bls if e.name.startswith("jobs report")).date() == dt.date(2026, 12, 4)
-
-
 # (clock time, inside the FOMC window?) around one statement day. The window is 30
 # minutes before the 14:00 statement to 90 after it, both ends included.
 _AROUND_A_STATEMENT = [((9, 31), False), ((13, 29), False), ((13, 30), True),
@@ -361,28 +352,18 @@ def test_r17_refuses_a_new_position_inside_each_2027_statement_window():
                 assert "release window" in v.detail, (e.name, v.detail)
 
 
-def test_the_real_alarm_does_not_call_the_fomc_calendar_stale_after_10_dec_2026():
-    """With the 2027 statements in, the FOMC family runs to 17 Nov 2027: from the CPI of
-    10 Dec 2026 the alarm names CPI and the jobs report and not the FOMC calendar."""
-    from tbot.data.events import macro_schedule_coverage
-
-    for when in (dt.datetime(2026, 12, 10, 8, 31, tzinfo=ET),
-                 dt.datetime(2027, 1, 15, 12, 0, tzinfo=ET)):
-        gap = macro_schedule_coverage(when).gap
-        assert "[CPI]" in gap and "[jobs report]" in gap and "[FOMC]" not in gap, gap
-    after_fomc = macro_schedule_coverage(dt.datetime(2027, 11, 17, 14, 1, tzinfo=ET)).gap
-    assert "[FOMC]" in after_fomc and "FOMC statement Nov 17 2027" in after_fomc
-
-
 def test_the_2027_rows_block_no_time_before_27_jan_2027():
-    """Adding the 2027 rows changes no refusal before the first statement: the earliest
+    """Adding the 2027 FOMC rows changes no refusal before the first statement: the earliest
     window any of them opens is 27 Jan 2027 13:30 ET, and every day from now to the day
-    before gives the same answer with and without them."""
+    before gives the same answer with and without them. (Only the FOMC rows of 2027: a later
+    BLS row of 2027 is not one of them and has its own windows.)"""
     from tbot.data.events import TSLA_SCHEDULE
 
-    new_rows = [e for e in MACRO_SCHEDULE if e.when.year == 2027]
+    new_rows = [e for e in MACRO_SCHEDULE
+                if e.when.year == 2027 and macro_family(e) == "FOMC"]
+    assert len(new_rows) == 8
     assert min(e.window()[0] for e in new_rows) == dt.datetime(2027, 1, 27, 13, 30, tzinfo=ET)
-    without = TSLA_SCHEDULE + [e for e in MACRO_SCHEDULE if e.when.year != 2027]
+    without = TSLA_SCHEDULE + [e for e in MACRO_SCHEDULE if not any(e is n for n in new_rows)]
     with_rows = TSLA_SCHEDULE + MACRO_SCHEDULE
     day = dt.date(2026, 11, 21)
     while day <= dt.date(2027, 1, 26):
