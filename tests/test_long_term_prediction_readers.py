@@ -208,8 +208,8 @@ def test_the_all_trades_view_reads_long_term_from_its_own_table(ledger):
 # that reads the table, or reads the strategy's outcomes through a shared function, is found below by
 # the syntax tree (never by a grep that a docstring or a comment can fool) and must be in
 # `REVIEWED_READERS` with a stated treatment of the break. A reader added later fails the build until
-# someone has decided what it does with 19 Nov, which is the one thing the five G4/G5 readers each
-# had to be asked by hand.
+# someone has decided what it does with 19 Nov: until now that question was asked of each reader by
+# hand, in a research brief (GR-5), and nothing made the next reader answer it.
 # --------------------------------------------------------------------------------------------------
 
 REPO = Path(__file__).resolve().parents[1]
