@@ -52,10 +52,12 @@ from pathlib import Path
 
 from tbot.learning.attribution import attribute
 from tbot.learning.calibration import (
+    DROPPED_KEYS,
     GRADED,
     MEASURED_NET_SOURCES,
     SOURCE_WRITER_FIXED_AT,
     Calibration,
+    annotate_dropped,
     calibrate,
     grade_paths,
     graded_for_path,
@@ -1424,12 +1426,14 @@ class LearningLoop:
             # filters would be two answers, and a key that moves on evidence
             # the measurement never saw cannot tell a replay from a new
             # measurement -- the one property a key is for.
-            usable = [r for r in self.withhold_cross_venue(
-                          self.reflections.resolved,
-                          self.cross_venue_artifacts(ledger))
-                      if r.usable_for_learning]
+            resolved = self.withhold_cross_venue(
+                self.reflections.resolved, self.cross_venue_artifacts(ledger))
+            usable = [r for r in resolved if r.usable_for_learning]
             fresh = grade_paths(usable, round_trip_net=net_by,
                                 venue_of=venues, ledger_tier_of=tiers)
+            # LEARN-1: the same record-only counters `calibrate` writes (lessons, impaired,
+            # impaired_net), from the FULL list, so a fresh row and a stored one say the same.
+            annotate_dropped(fresh, resolved, round_trip_net=net_by)
             stamp = (now or dt.datetime.now(dt.UTC)).isoformat()
             changed = False
             for path in list(cal.path_performance):
@@ -1440,6 +1444,14 @@ class LearningLoop:
                         "measurement; it is kept rather than deleted", path)
             for path, entry in fresh.items():
                 stored = cal.path_performance.get(path) or {}
+                if path in cal.path_performance:
+                    # LEARN-1: bring the record-only counters of a row written before they
+                    # existed up to date, in memory, WITHOUT calling it a restatement: the
+                    # measurement is unchanged, and the equality check below must not read a
+                    # missing counter as a changed net (a "correction" of a row to itself).
+                    for key in DROPPED_KEYS:
+                        if key not in stored or stored[key] != entry.get(key):
+                            stored[key] = entry.get(key)
                 if entry.get("net_after_costs") is None:
                     report["unmeasurable"].append(path)
                     continue

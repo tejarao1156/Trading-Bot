@@ -42,6 +42,7 @@ __all__ = [
     "SOURCE_WRITER_FIXED_AT",
     "Adjustment",
     "Calibration",
+    "annotate_dropped",
     "calibrate",
     "grade_paths",
     "graded_for_path",
@@ -739,6 +740,52 @@ def grade_paths(usable: list[Reflection], *,
                   round_trip_net=round_trip_net)
 
 
+DROPPED_KEYS = ("lessons", "impaired", "impaired_net")
+"""The keys :func:`annotate_dropped` adds to a ``path_performance`` row (LEARN-1)."""
+
+
+def annotate_dropped(entries: dict[str, dict], resolved: list[Reflection], *,
+                     round_trip_net: dict[str, float] | None) -> None:
+    """Say, on each path's row, how many of its lessons were dropped as degraded (LEARN-1).
+
+    ``resolved`` is EVERY resolved lesson, not the usable ones: :func:`grade_paths` is handed only
+    the usable lessons and cannot count what it never saw, so the two production callers
+    (:func:`calibrate`, and ``LearningLoop.restate_path_performance``) add this afterwards from the
+    full list, and both must, or the record at rest and the live one disagree and every boot
+    "restates" a row to itself. In place. Keys added to each row that exists:
+
+    ``lessons``
+        every resolved lesson of the path (``carried_by``), whatever happened to it.
+    ``impaired``
+        how many of them were taken while the system was degraded and so are not used
+        (:attr:`Reflection.impaired`; CLAUDE.md section 5: an outage is not a market condition).
+        A lesson that is only provisional is not counted here.
+    ``impaired_net``
+        what those lessons made, summed from the fill ledger; ``None`` when there is no ledger or
+        any of them has no round trip in it (unknown is not zero, and a partial sum looks like a
+        measurement of the whole). ``0.0`` when nothing was dropped.
+
+    Record only: nothing here changes which lesson is graded, learned from or counted in ``n``,
+    ``wins`` or ``lots``. A path whose every lesson was dropped has no graded evidence and so no
+    row to carry the count (``_grade`` skips it, as it always did).
+    """
+    by_path: dict[str, list[Reflection]] = {}
+    for r in resolved:
+        by_path.setdefault(r.carried_by, []).append(r)
+    for path, entry in entries.items():
+        lessons = by_path.get(path, [])
+        dropped = [r for r in lessons if r.impaired]
+        if not dropped:
+            net: float | None = 0.0
+        elif round_trip_net is None or any(r.decision_id not in round_trip_net for r in dropped):
+            net = None
+        else:
+            net = round(sum(round_trip_net[r.decision_id] for r in dropped), 2)
+        entry["lessons"] = len(lessons)
+        entry["impaired"] = len(dropped)
+        entry["impaired_net"] = net
+
+
 def _grade(tiered: dict[str, dict], *,
            round_trip_net: dict[str, float] | None) -> dict[str, dict]:
     """:func:`grade_paths` over a tiering already made, so one is made once."""
@@ -914,8 +961,10 @@ def calibrate(
     # see `LearningLoop.restate_path_performance`. One definition there too.
     classified = _classified(usable, venue_of=venue_of,
                              ledger_tier_of=ledger_tier_of)
-    cal.path_performance.update(
-        _grade(_tier(classified), round_trip_net=round_trip_net))
+    graded_paths = _grade(_tier(classified), round_trip_net=round_trip_net)
+    # LEARN-1: say how many lessons the usable filter dropped, per path. Record only.
+    annotate_dropped(graded_paths, reflections, round_trip_net=round_trip_net)
+    cal.path_performance.update(graded_paths)
 
     # The source, class and band arms read the SAME tiering. They looped over
     # `usable`, so the tiering above bound one arm of four: MEASURED, 30

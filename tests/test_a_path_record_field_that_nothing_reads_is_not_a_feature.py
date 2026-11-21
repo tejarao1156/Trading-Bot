@@ -76,6 +76,17 @@ NOT_DRAWN = {
     # as what it is.
     "lots": "the raw lot count `n` (independent windows) is measured from; "
            "see `_independent` in calibration.py",
+    # LEARN-1 (20 Nov 2026): the record-only counters of the lessons the usable filter dropped
+    # as degraded. WRITTEN now (calibrate and the boot restatement); the reader is the page's own
+    # item (G1's LEARN-1 text, "29 lessons, 13 dropped as degraded, 16 used"), built after this
+    # writer joins. Until it lands the page does not draw them, and that is this decision; when it
+    # does, an entry here that is drawn anyway fails nothing and can be deleted.
+    "lessons": "LEARN-1: every resolved lesson of the path; drawn by the page's own LEARN-1 "
+               "reader once that lands",
+    "impaired": "LEARN-1: lessons dropped as degraded; drawn by the page's own LEARN-1 reader "
+                "once that lands",
+    "impaired_net": "LEARN-1: what the dropped lessons made (ledger), None when unknown; drawn "
+                    "by the page's own LEARN-1 reader once that lands",
 }
 
 
