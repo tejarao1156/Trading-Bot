@@ -303,3 +303,22 @@ __out=globalAlerts(D).filter(a=>a.head==="DEAD FEED").map(a=>a.text);
     assert "one contract at a time" not in text, text
     assert "one request for all held lots that need a quote" in text, text
     assert "only while held_read_mode is act" in text, text
+
+
+# ============================================================ P7: "SLOW" covered 20 s to 375 s of page age
+def test_a_page_with_five_minute_old_data_read_only_slow(tmp_path):
+    """A refresh in flight with the last good read five minutes old was headed "PAGE REFRESH SLOW", a word that is
+    right for 25 s. Once the page's data is older than R9's 300 s the head says NOT CURRENT and the age is in the text."""
+    out = _run(tmp_path, """
+const now=Date.now();
+lastOk=now-25000; refreshing=true; refreshStarted=now-24000; watchRefresh(now);
+const slow={head: stripWatch.head, cls: stripWatch.cls};
+lastOk=now-301000; refreshStarted=now-300000; watchRefresh(now);
+const old={head: stripWatch.head, cls: stripWatch.cls, text: stripWatch.text};
+lastOk=now-299000; refreshStarted=now-298000; watchRefresh(now);
+__out={slow, old, justUnder: stripWatch.head};
+""")
+    assert out["slow"]["head"] == "PAGE REFRESH SLOW"
+    assert out["old"]["head"] == "PAGE NOT CURRENT", out["old"]
+    assert "waiting on the API" in out["old"]["text"] and "last good read 5m ago" in out["old"]["text"], out["old"]
+    assert out["justUnder"] == "PAGE REFRESH SLOW", "the limit is R9's 300 s, not less"

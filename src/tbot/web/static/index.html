@@ -9643,6 +9643,7 @@ function paint(D){
 // failure in another form.
 let refreshing=false, lastOk=0, refreshStarted=0, refreshEnded=0, lastFail=null;
 const REFRESH_STALE_S=20, REFRESH_EVERY_MS=5000;
+const PAGE_NOT_CURRENT_S=300;     // R9's limit on a chain book (max_chain_staleness_s, clamped to 300 s)
 const REFRESH_BUDGET_S=3*READ_TIMEOUT_MS/1000+15;
 async function tick(){
   if(refreshing) return;
@@ -9673,7 +9674,9 @@ function watchRefresh(now){
   // head said "PAGE NOT CURRENT" (the words for a page that has stopped) for any refresh over 20 s.
   if(refreshing&&(now-refreshStarted)/1000<=REFRESH_BUDGET_S){
     say(`waiting on the API — ${since}`,"warn");
-    stripWatch.head="PAGE REFRESH SLOW"; paintStrip();
+    // P7 (review): "slow" is right for a refresh 25 s in; once the data on the page is older than R9's 300 s
+    // (the bot's own limit on a book) it is NOT CURRENT, with the age in the text, even while a refresh is in flight.
+    stripWatch.head=age>PAGE_NOT_CURRENT_S?"PAGE NOT CURRENT":"PAGE REFRESH SLOW"; paintStrip();
   }
   else if(!refreshing&&refreshEnded
           &&(now-refreshEnded)<=REFRESH_EVERY_MS+REFRESH_STALE_S*1000)
