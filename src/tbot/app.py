@@ -4618,6 +4618,22 @@ class Application:
         except Exception:
             pass
 
+    @staticmethod
+    def _applied_instant(at: dt.datetime, request) -> dt.datetime:
+        """The ``applied_at`` of a Sell request (PAPER-3, 21 Nov 2026): the instant the resolution RAN
+        (the wall clock), never earlier than the cycle's start ``at`` and never earlier than the
+        request. It was ``at``, so a click that landed after the cycle began read as applied before it
+        was requested (id 5 on 19 Nov: requested 19:41:11.367, applied 19:41:10.900). Not the sale's
+        instant: the fill's own time is in the ``fill`` row. Never raises: a clock that cannot be read
+        leaves the cycle's start."""
+        instants = [at]
+        with contextlib.suppress(Exception):
+            instants.append(dt.datetime.fromtimestamp(_tail_wall(), dt.UTC))
+        requested = getattr(request, "instant", None)
+        if isinstance(requested, dt.datetime) and requested.tzinfo is not None:
+            instants.append(requested)
+        return max(instants)
+
     def _resolve_manual_close_requests(self, at: dt.datetime, closed_now: set[str]) -> None:
         """Mark a pending request ``applied`` once its contract has actually left the book.
 
@@ -4647,7 +4663,8 @@ class Application:
             price, fill_id = found if found is not None else (None, None)
             try:
                 applied = mark_manual_close_applied(
-                    self.conn, request_id=request.id, applied_at=at,
+                    self.conn, request_id=request.id,
+                    applied_at=self._applied_instant(at, request),
                     applied_price=price, fill_id=fill_id)
             except Exception:
                 log.exception("could not resolve manual-close request for %s; it stays "
