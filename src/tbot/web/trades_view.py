@@ -238,6 +238,17 @@ def _newest_instant(ro: sqlite3.Connection, sql: str, column: str) -> dt.datetim
     return _parse(row[column]) if row is not None else None
 
 
+def _best_outcome_column(ro: sqlite3.Connection) -> str:
+    """``, best_outcome`` when the ledger has the column (v23), else nothing: a read-only ledger a build before v23
+    migrated has none, and the page reads by ``outcome`` then (S-C8). Asked with a SELECT that names the column, so the
+    view still has no statement that is not a SELECT."""
+    try:
+        ro.execute("SELECT best_outcome FROM macd_rsi_bar LIMIT 0")
+    except sqlite3.OperationalError:
+        return ""
+    return ", best_outcome"
+
+
 def read_facts(ro: sqlite3.Connection, days: Sequence[dt.date]) -> Facts:
     """Read every source for ``days`` on the read-only connection ``ro``. Writes nothing.
 
@@ -252,8 +263,8 @@ def read_facts(ro: sqlite3.Connection, days: Sequence[dt.date]) -> Facts:
         ro, start=first, end=last, table=LONG_TERM_PREDICTION_TABLE))
     facts.bars = _try("macd_rsi_bar", lambda: [dict(r) for r in ro.execute(
         "SELECT day, bar_ts, closes_at, status, side, reason, outcome, outcome_detail, "
-        "occ_symbol, ret_30m_bp, ret_60m_bp, grade_30m, grade_60m "
-        "FROM macd_rsi_bar WHERE day >= ? AND day <= ? ORDER BY bar_ts",
+        "occ_symbol, ret_30m_bp, ret_60m_bp, grade_30m, grade_60m{best} "
+        "FROM macd_rsi_bar WHERE day >= ? AND day <= ? ORDER BY bar_ts".format(best=_best_outcome_column(ro)),
         (first.isoformat(), last.isoformat())).fetchall()])
     facts.desk = _try("signal_desk_decision_features", lambda: [dict(r) for r in ro.execute(
         "SELECT market_date, cycle_at, signal_name, confidence, quote_age_s "
@@ -548,18 +559,63 @@ def _paper_block(trips: Sequence[Any] | None, strategy: str, day: dt.date) -> di
             "rows_omitted": len(real) - len(rows), "other_venue": len(mine) - len(real)}
 
 
-def _blocked_block(bars: _Read, day: dt.date) -> dict[str, Any]:
-    """MACD/RSI signals that never reached a priced row, from ``macd_rsi_bar``. No dollars."""
+BLOCKED_BAR_WINDOW_AFTER_CLOSE = dt.timedelta(minutes=5)
+"""A signal fires on its bar's close and a later cycle may still price it for one more bar (an older signal is dropped
+by the strategy), so a shadow row of the same contract written from the bar's open to five minutes after its close
+belongs to that bar."""
+
+
+def _bar_outcome(bar: Mapping[str, Any]) -> str:
+    """The furthest outcome of a bar (``best_outcome``); a row written before the column existed has only its latest
+    word, which is what it is read by (S-C8: unknown is not "never blocked")."""
+    return str(bar.get("best_outcome") or bar.get("outcome") or "")
+
+
+def _macd_rsi_rows_by_contract(shadow: _Read | None) -> dict[str, list[dt.datetime]]:
+    """``occ_symbol -> cycle_at`` of every ``macd_rsi`` prediction row (any kind), or empty when the table could not
+    be read (nothing is then taken out, and the page already says the source did not answer)."""
+    out: dict[str, list[dt.datetime]] = defaultdict(list)
+    if shadow is None or not shadow.ok:
+        return out
+    for row in shadow.value:
+        got = _classify(row, SHADOW_PREDICTION_TABLE)
+        if got is not None and got[0] == "macd_rsi" and row.cycle_at is not None:
+            out[row.occ_symbol].append(row.cycle_at)
+    return out
+
+
+def _has_shadow_row(bar: Mapping[str, Any], rows: Mapping[str, Sequence[dt.datetime]]) -> bool:
+    """The bar's contract has a ``macd_rsi`` prediction row written inside the bar's window: it is a trade in the shadow
+    box, and listing it as blocked too counts one signal twice (finding UI-N19)."""
+    occ_symbol = bar.get("occ_symbol")
+    start, closes = _parse(bar.get("bar_ts")), _parse(bar.get("closes_at"))
+    if not occ_symbol or start is None or closes is None:
+        return False
+    end = closes + BLOCKED_BAR_WINDOW_AFTER_CLOSE
+    return any(start <= at <= end for at in rows.get(occ_symbol, ()))
+
+
+def _blocked_block(bars: _Read, day: dt.date, shadow: _Read | None = None) -> dict[str, Any]:
+    """MACD/RSI signals that never reached a priced row, from ``macd_rsi_bar``. No dollars.
+
+    A bar is counted by its FURTHEST outcome (``best_outcome``), not by its latest word: a signal that was proposed
+    and a cycle later read ``no-contract`` is one signal that reached the order (S-C8). A bar whose contract also
+    has a ``macd_rsi`` prediction row inside its window is left out, because that row is its trade (a row written
+    before ``best_outcome`` existed has only the latest word)."""
     if not bars.ok:
         return {"ok": False, "note": bars.note, "counts": None, "rows": [], "rows_omitted": 0}
     today = [b for b in bars.value if b["day"] == day.isoformat()]
+    rows_by_contract = _macd_rsi_rows_by_contract(shadow)
     blocked = [b for b in today
-               if b["outcome"] in BLOCKED_OUTCOMES
-               or str(b["outcome"] or "").startswith(BLOCKED_OUTCOME_PREFIX)]
+               if (_bar_outcome(b) in BLOCKED_OUTCOMES
+                   or _bar_outcome(b).startswith(BLOCKED_OUTCOME_PREFIX))
+               and not _has_shadow_row(b, rows_by_contract)]
     blocked.sort(key=lambda b: b["bar_ts"], reverse=True)
     rows = []
     for b in blocked[:ROW_CAP]:
-        detail = f" ({b['outcome_detail']})" if b.get("outcome_detail") else ""
+        best, latest = _bar_outcome(b), str(b.get("outcome") or "")
+        detail = f" ({b['outcome_detail']})" if b.get("outcome_detail") and best == latest else ""
+        also = f" (latest: {latest})" if best != latest else ""
         rows.append({
             "kind": "blocked", "strategy": "macd_rsi", "signal": "macd_rsi",
             "source_table": "macd_rsi_bar", "source_id": f"{b['day']}|{b['bar_ts']}",
@@ -567,7 +623,7 @@ def _blocked_block(bars: _Read, day: dt.date) -> dict[str, Any]:
             **_contract(b.get("occ_symbol")), "side": b.get("side"), "dte": None,
             "quantity": None, "entry": None, "exit": None, "exit_at": None, "due_at": None,
             "pnl_dollars": None, "pnl_basis": PNL_BASIS["blocked"], "result": "blocked",
-            "gate": f"{b['outcome']}{detail}", "risk_allowed": False,
+            "gate": f"{best}{detail}{also}", "risk_allowed": False,
             "independent": None, "repeats": 1,
             "und_30m_bp": _round(b.get("ret_30m_bp"), 1),
             "und_60m_bp": _round(b.get("ret_60m_bp"), 1),
@@ -721,7 +777,7 @@ def assemble_day(facts: Facts, prepared: _Prepared, trips: Sequence[Any] | None,
             kinds[kind] = _prediction_block(items, excluded=dropped.get((name, kind), 0),
                                             source=sources[table])
         if name == "macd_rsi":
-            kinds["blocked"] = _blocked_block(facts.bars, day)
+            kinds["blocked"] = _blocked_block(facts.bars, day, facts.shadow)
         strategies.append({"name": name, "kinds": kinds})
     # The ceilings count what the writer WROTE that day, before any degraded row is set aside.
     written = ([r for r in facts.shadow.value if r.market_date == day]

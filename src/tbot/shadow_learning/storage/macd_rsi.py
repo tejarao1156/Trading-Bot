@@ -28,6 +28,9 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "GRADE_HORIZONS_MIN",
+    "OUTCOME_LADDER",
+    "best_of",
+    "outcome_rank",
     "read_day",
     "record_bar",
     "set_contract_grade",
@@ -45,6 +48,57 @@ never replace a real evaluation."""
 
 _TERMINAL_OUTCOMES = ("filled",)
 """An outcome that later cycles (which block a second entry on purpose) must not overwrite."""
+
+OUTCOME_LADDER: tuple[tuple[str, ...], ...] = (
+    ("none",),
+    ("ignored:*", "dropped:*"),
+    ("blocked:*",),
+    ("no-contract",),
+    ("refused-by-*",),
+    ("proposed",),
+    ("filled",),
+)
+"""How far a signal got, lowest first, written down ONCE (S-C8, 21 Nov 2026). Each rung is a tuple of words; a word
+ending in ``*`` is a prefix (the writers add the cause after the colon or the rule codes after ``refused-by-``).
+
+* ``none``: nothing was settled yet.
+* ``ignored:*`` / ``dropped:*``: the bar was not a signal in time (a flat market; older than one bar).
+* ``blocked:*``: the strategy's own gate stopped it before any contract was looked for.
+* ``no-contract``: it reached contract selection and nothing passed.
+* ``refused-by-*``: a contract was priced and a risk rule struck it.
+* ``proposed``: a contract was priced and the rules allowed it (or the engine did not price it this cycle).
+* ``filled``: an order had fills.
+
+An allowed proposal is further than a refusal (a flicker from refused to allowed is a signal that reached the
+order), so ``proposed`` ranks above ``refused-by-*``. ``macd_rsi_bar.best_outcome`` is the highest rung the bar ever
+reached; ``outcome`` stays the latest word."""
+
+
+def outcome_rank(outcome: str | None) -> int | None:
+    """The rung of :data:`OUTCOME_LADDER` a word sits on, or ``None`` for a word nobody ranked (unknown is not
+    zero: it is never treated as the lowest rung)."""
+    if not isinstance(outcome, str):
+        return None
+    for rank, words in enumerate(OUTCOME_LADDER):
+        for word in words:
+            if outcome == word or (word.endswith("*") and outcome.startswith(word[:-1])):
+                return rank
+    return None
+
+
+def best_of(best: str | None, outcome: str | None) -> str | None:
+    """The furthest of two words. The higher rung wins; an equal rung keeps the earlier word; a word with no rung never
+    lowers a ranked best, and a ranked word replaces an unranked one. With no best yet the word itself is the best."""
+    if outcome is None:
+        return best
+    if best is None:
+        return outcome
+    new_rank, old_rank = outcome_rank(outcome), outcome_rank(best)
+    if new_rank is None:
+        return best
+    if old_rank is None or new_rank > old_rank:
+        return outcome
+    return best
 
 
 def _utc(ts: dt.datetime | None, what: str) -> str | None:
@@ -121,29 +175,40 @@ def record_bar(conn: sqlite3.Connection, *, day: dt.date, bar_ts: dt.datetime,
 def set_outcome(conn: sqlite3.Connection, *, day: dt.date, bar_ts: dt.datetime, outcome: str,
                 detail: str | None = None, occ_symbol: str | None = None,
                 limit_price: float | None = None, quantity: int | None = None,
-                entry_ask: float | None = None) -> bool:
+                entry_ask: float | None = None, at: dt.datetime | None = None) -> bool:
     """How far this bar's signal got (``blocked:cap``, ``no-contract``, ``proposed``,
     ``refused-by-R17``, ``filled``...). A ``filled`` row is terminal; any other outcome is replaced
     by the latest cycle's. The contract fields are kept when the new call has none (a later
-    ``blocked`` cycle must not erase the contract an earlier cycle picked)."""
+    ``blocked`` cycle must not erase the contract an earlier cycle picked).
+
+    ``outcome`` is the LATEST word. ``best_outcome`` is the furthest word the bar ever had
+    (:data:`OUTCOME_LADDER`) and is never lowered, so a signal that was proposed and then read
+    ``no-contract`` is one signal that reached the order and not a blocked one (S-C8). A row written
+    before the column existed (NULL) takes its latest ``outcome`` as its floor. ``at`` is the cycle
+    clock the best outcome is stamped with when it rises (the wall clock when none is given)."""
     try:
         bar_utc = _utc(bar_ts, "bar_ts")
+        stamp = _utc(at, "at") or utcnow_iso()
     except ValueError as exc:
         log.warning("macd_rsi_bar: %s", exc)
         return False
     try:
         with write_lock():
-            row = conn.execute("SELECT outcome FROM macd_rsi_bar WHERE day=? AND bar_ts=?",
-                               (day.isoformat(), bar_utc)).fetchone()
+            row = conn.execute("SELECT outcome, best_outcome, best_outcome_at FROM macd_rsi_bar "
+                               "WHERE day=? AND bar_ts=?", (day.isoformat(), bar_utc)).fetchone()
             if row is None or row[0] in _TERMINAL_OUTCOMES:
                 return False
+            floor = row[1] if row[1] is not None else row[0]
+            best = best_of(floor if floor != "none" else None, outcome)
+            best_at = row[2] if (best == row[1] and row[2] is not None) else stamp
             conn.execute(
                 "UPDATE macd_rsi_bar SET outcome=?, outcome_detail=?,"
                 " occ_symbol=COALESCE(?, occ_symbol), limit_price=COALESCE(?, limit_price),"
-                " quantity=COALESCE(?, quantity), entry_ask=COALESCE(?, entry_ask), updated_at=?"
+                " quantity=COALESCE(?, quantity), entry_ask=COALESCE(?, entry_ask), updated_at=?,"
+                " best_outcome=?, best_outcome_at=?"
                 " WHERE day=? AND bar_ts=?",
                 (outcome, detail, occ_symbol, _num(limit_price), quantity, _num(entry_ask),
-                 utcnow_iso(), day.isoformat(), bar_utc))
+                 utcnow_iso(), best, best_at, day.isoformat(), bar_utc))
         return True
     except sqlite3.Error as exc:
         log.warning("macd_rsi_bar: the outcome was not written: %s", exc)
@@ -223,7 +288,7 @@ def set_contract_grade(conn: sqlite3.Connection, *, day: str, bar_ts: str, horiz
 
 
 _STAMPS = ("bar_ts", "closes_at", "cycle_at", "bid_30m_at", "bid_60m_at", "recorded_at",
-           "updated_at")
+           "updated_at", "best_outcome_at")
 
 
 def read_day(conn: sqlite3.Connection, day: dt.date) -> list[dict[str, Any]]:

@@ -624,7 +624,9 @@ def build_funnels(rejections: Sequence[Rejection], bars: Sequence[Mapping[str, A
     for bar in bars:
         macd.cycles += 1
         status = str(bar.get("status") or "")
-        outcome = str(bar.get("outcome") or "")
+        # A signal is counted ONCE, at the furthest it ever got (``best_outcome``, S-C8); a row written before the
+        # column existed has only its latest word.
+        outcome = str(bar.get("best_outcome") or bar.get("outcome") or "")
         stage = status if status != "signal" else (outcome or "signal")
         macd.stages[stage] += 1
         macd.read += 1
@@ -671,10 +673,18 @@ def load_rejections(conn: sqlite3.Connection, day: dt.date) -> list[Rejection]:
 def load_macd_bars(conn: sqlite3.Connection, day: dt.date) -> list[dict[str, Any]]:
     """The day's MACD/RSI bar rows. A table that cannot be read raises ``sqlite3.Error``: the caller says "could
     not be read", it is never an empty day."""
+    best = ", best_outcome" if _has_column(conn, "macd_rsi_bar", "best_outcome") else ""
     rows = conn.execute(
-        "SELECT bar_ts, closes_at, status, side, reason, outcome, outcome_detail, occ_symbol, entry_ask "
-        "FROM macd_rsi_bar WHERE day = ? ORDER BY bar_ts", (day.isoformat(),)).fetchall()
+        "SELECT bar_ts, closes_at, status, side, reason, outcome, outcome_detail, occ_symbol, entry_ask" + best +
+        " FROM macd_rsi_bar WHERE day = ? ORDER BY bar_ts", (day.isoformat(),)).fetchall()
     return [dict(r) for r in rows]
+
+
+def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    """Whether ``table`` has ``column`` in this ledger. A ledger migrated by an older build lacks the columns a later
+    migration added, and the review (which opens it read-only and never migrates) reads such a column as absent, not
+    as an error. ``table`` is one of this module's own constants."""
+    return any(row[1] == column for row in conn.execute(f"PRAGMA table_info({table})").fetchall())
 
 
 CAPABILITY_LOOKBACK_DAYS = 25
