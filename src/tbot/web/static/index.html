@@ -4301,6 +4301,67 @@ function exitBlocked(p){
   const own=exitOwnText(p);
   return EXIT_BLOCKED_OPENINGS.some(re=>re.test(own));
 }
+// P-2 (W2-PAGE, 21 Nov 2026): a stuck exit that the engine reports only as a cycle finding. `EXIT NOT FILLING`,
+// `EXIT NOT SENT` and `HELD READ:` live on the cycle's `errors` (what `/api/cycles` serves), never on a position's
+// `exit_detail`, so UIS-5's `exitBlocked` cannot see them: a lot of the shared ladder that could not be sold had no
+// row line and no strip item (G1 VERIFY note 4). Read from the cycle list this page already fetches. Only the
+// NEWEST cycle's findings are current (the engine's counters reset when the lot leaves or fills); every line says
+// which cycle it comes from, so an old one reads as old. A stem is matched only with its colon: `HELD READ (shadow,
+// decides nothing):` is the engine saying a read in shadow mode decides nothing, and is not a stuck exit.
+// tests/test_p21w2_stuck_exit_findings_page.py checks every stem against what engine.py writes and drives the
+// functions with the real engine's findings. Engine text is drawn through esc() only.
+const STUCK_EXIT_FINDINGS=[
+  {stem:"EXIT NOT FILLING", head:"EXIT NOT GOING OUT", cls:"dead"},
+  {stem:"EXIT NOT SENT", head:"EXIT NOT GOING OUT", cls:"dead"},
+  {stem:"HELD READ FAILED", head:"HELD READ GAVE NOTHING", cls:"warn"},
+  {stem:"HELD READ", head:"HELD READ GAVE NOTHING", cls:"warn"}];
+const OCC_IN_TEXT=/[A-Z]{1,6}\d{6}[CP]\d{8}/g;
+function stuckExitFindings(cy){
+  if(!Array.isArray(cy)||!cy.length) return [];
+  let newest=null, newestMs=NaN;
+  for(const c of cy){
+    if(!c||typeof c!=="object") continue;
+    const ms=typeof c.at==="string"?Date.parse(c.at):NaN;
+    if(!Number.isNaN(ms)&&(newest===null||Number.isNaN(newestMs)||ms>newestMs)){ newest=c; newestMs=ms; }
+  }
+  if(newest===null) newest=cy[0];
+  const errs=newest&&Array.isArray(newest.errors)?newest.errors:[];
+  const out=[];
+  for(const e of errs){
+    if(typeof e!=="string") continue;
+    const kind=STUCK_EXIT_FINDINGS.find(k=>e.startsWith(k.stem+":"));
+    if(kind) out.push({head:kind.head,cls:kind.cls,raw:e,occs:e.match(OCC_IN_TEXT)||[],at:newest.at});
+  }
+  return out;
+}
+// The engine's own words, with each contract symbol drawn the way this page names a contract, and the cycle it
+// was said in. An unknown cycle time says so; it is never left out.
+function stuckExitWords(f){
+  const t=f.raw.replace(OCC_IN_TEXT,m=>occLabel(m));
+  return (t.length>300?t.slice(0,300)+"\u2026":t)+" (cycle at "+(f.at?etTime(f.at):"an unrecorded time")+")";
+}
+function stuckExitAlerts(D){
+  const found=stuckExitFindings(D.cy);
+  if(!found.length) return [];
+  // Inside the session UIS-5 already draws a long_term lot whose exit_detail says it is blocked: a held read that
+  // gave nothing for exactly those lots would say the same thing twice.
+  const inSession=D.st&&D.st.market_open===true;
+  const covered=new Set(inSession&&Array.isArray(D.pos)?D.pos.filter(exitBlocked).map(p=>p.symbol):[]);
+  const out=[];
+  for(const head of ["EXIT NOT GOING OUT","HELD READ GAVE NOTHING"]){
+    const items=found.filter(f=>f.head===head&&(head==="EXIT NOT GOING OUT"||!f.occs.length||f.occs.some(o=>!covered.has(o))));
+    if(items.length)
+      out.push({head,cls:items.some(f=>f.cls==="dead")?"dead":"warn",link:"paper",
+        text:items.map(stuckExitWords).join(" \u00b7 ")});
+  }
+  return out;
+}
+function stuckExitRowHtml(p,found){
+  if(!p||!Array.isArray(found)) return "";
+  return found.filter(f=>f.occs.includes(p.symbol)).map(f=>
+    `<tr class="bs-HELD"><td colspan="9" style="color:${f.cls==="dead"?"var(--bad)":"var(--warn)"};font-size:10.5px" `
+    +`title="${esc(f.raw)}">\u26a0 ${esc(stuckExitWords(f))}</td></tr>`).join("");
+}
 // The sentence for a lot's row. A reason other than "hold" is a rung that has fired (a sale is in
 // flight), so it is drawn too. An ordinary hold is not: its words stay in the hover.
 function exitWordsRow(p){
@@ -4323,7 +4384,7 @@ function exitWords(p){
 // which of four things happened -- the read failed, nothing is published, a true
 // empty answer, or rows -- because a failed read drawn as an empty book is the
 // one lie this table must never tell.
-function renderPositions(pos, acct, mk, fr, st){
+function renderPositions(pos, acct, mk, fr, st, cy){
   const tb=$("positions"), tag=$("t-pos"), tw=$("targetwhy");
   if(!tb) return;
   const row=(msg,style)=>`<tr><td colspan="9" class="empty"${style?` style="${style}"`:""}>${esc(msg)}</td></tr>`;
@@ -4346,6 +4407,7 @@ function renderPositions(pos, acct, mk, fr, st){
     tw.innerHTML=""; return;
   }
   const marks=(fr&&Array.isArray(fr.marks))?fr.marks:[];
+  const stuckFound=stuckExitFindings(cy);
   const chainAt = mk&&mk.snapshot_ts ? etTime(mk.snapshot_ts) : "an unrecorded time";
   const checkAt = st&&st.view&&st.view.cycle_at ? etTime(st.view.cycle_at) : "the last";
   // `below` is for a trigger that sits UNDER the price paid. The API serves the stop as a
@@ -4439,7 +4501,7 @@ function renderPositions(pos, acct, mk, fr, st){
       +`<td class="neg">${p.stop_price==null?"—":money(p.stop_price)}${frac(p.stop_fraction,true)}</td>`
       +`<td class="muted">${held}</td>`
       +`<td class="muted">${esc(p.venue||"unknown")}</td></tr>`
-      +exitWordsRow(p);
+      +exitWordsRow(p)+stuckExitRowHtml(p,stuckFound);
   }).join("");
   tb.innerHTML+=manualCloseRecentHtml(acct);
   tag.textContent=`${pos.length} open · ${money(cost)} at cost`;
@@ -7405,6 +7467,8 @@ function globalAlerts(D){
         text:stuck.map(p=>occLabel(p.symbol)+": "+exitWords(p)).join(" · ")
           +" — the exit stage could not sell it this cycle."});
   }
+  // P-2: a stuck exit the engine reports only as a cycle finding (the newest cycle's).
+  out.push(...stuckExitAlerts(D));
   // A feed is only "dead" inside the session; after the close an old book is the
   // ordinary state and the header's chain chip already says how old it is.
   // N24 (20 Nov 2026): the strip named the fault and not its cause or its cost. It now says WHY (the
@@ -9171,7 +9235,7 @@ function paint(D){
   dr("llm-council","lc-rows",()=>renderLlmConsole(D.lc),"row");
   dr("data","data-gex",()=>renderDataTab(mk));
   dr("paper","trades",()=>renderTrades(tr,pl),"row");
-  dr("paper","positions",()=>renderPositions(pos,acct,mk,fr,st),"row");
+  dr("paper","positions",()=>renderPositions(pos,acct,mk,fr,st,cy),"row");
   lcWireButtons();     // (re)wire the Sell button(s) renderPositions may have just drawn
   draw("c-ext",()=>renderQuote(qt));
   dr("shadow","signals",()=>renderSignals(sg,marketOpen,pageCycleS),"row");
