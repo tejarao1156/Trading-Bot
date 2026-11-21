@@ -2331,6 +2331,8 @@ class DayReview:
     desk_also: Sequence[str] = ()
     """The signal desk's what-if attempts that lost their row to another row, from the attribution side table
     (F-19a). Attribution only."""
+    desk_silence: Sequence[str] = ()
+    """One line per desk signal: why it was silent, from the per-day count (S-C7)."""
     mirror: Sequence[str] = ()
     """The Postgres mirror's failure windows of the day, from the bot's log (RD20-5)."""
     postmortem: Sequence[str] = ()
@@ -2569,6 +2571,70 @@ def desk_also_lines(also: Sequence[tuple[str, str | None]] | None, *, rows_writt
             "time as the row that holds it, so the desk's per-signal record is understated in size, not biased in sign."]
 
 
+DESK_SIGNAL_ORDER = ("conviction", "momentum", "mean_reversion", "macd_cross", "negative_gamma")
+"""The order the desk's signals are listed in (``signal_desk.LIVE_SIGNALS``; the review may not import the desk)."""
+
+
+def load_desk_silence(conn: sqlite3.Connection, day: dt.date) -> list[Any]:
+    """The Eastern ``day``'s "why silent" counts (S-C7), one ``SilenceRow`` per ``(signal, code)``. Raises
+    ``sqlite3.Error`` when the table cannot be read."""
+    from tbot.storage import signal_silence
+
+    return signal_silence.load_day(conn, day)
+
+
+def desk_silence_lines(rows: Sequence[Any] | None) -> list[str]:
+    """Why each signal-desk signal was silent, one line per signal (S-C7, 21 Nov 2026). Three of the five wrote no
+    reading for days (RSI max 56.6 against a line of 70) and nothing said whether the rule was saying no or the feed was
+    broken. The rule saying no is not a fault. **An unknown reason is not the rule saying no:** an unreadable chart,
+    untradeable data and a signal that raised are counted apart, in their own words. A switched-off signal was not asked,
+    so it is not silent. Record only; ``None`` says the table could not be read."""
+    from tbot.shadow_learning.research.lab_signals import (
+        SILENCE_OFF,
+        SILENCE_READ,
+        SILENCE_RULE_CODES,
+    )
+
+    head = "**signal_desk, why each signal was silent**"
+    if rows is None:
+        return [f"{head}: the silence table could not be read, so no figure is shown."]
+    if not rows:
+        return [f"{head}: none recorded for this day (a build before S-C7 records none, and so does a day the desk's "
+                "what-if switch was off); this is not a measured zero."]
+    by_signal: dict[str, list[Any]] = {}
+    for row in rows:
+        by_signal.setdefault(row.signal, []).append(row)
+    order = [*(n for n in DESK_SIGNAL_ORDER if n in by_signal), *sorted(n for n in by_signal if n not in DESK_SIGNAL_ORDER)]
+    out = [head + " (record only: one count per cycle the desk ran; the rule saying no is not a fault, and an unknown "
+           "reason is not the rule saying no)."]
+    for name in order:
+        mine = by_signal[name]
+        n_of = {r.code: r.n for r in mine}
+        off, read = n_of.get(SILENCE_OFF, 0), n_of.get(SILENCE_READ, 0)
+        silent_rows = [r for r in mine if r.code not in (SILENCE_OFF, SILENCE_READ)]
+        silent = sum(r.n for r in silent_rows)
+        asked = silent + read
+        if not asked:
+            out.append(f"- {name}: switched off on {off} cycles (not asked, so not silent).")
+            continue
+        rule = sorted((r for r in silent_rows if r.code in SILENCE_RULE_CODES), key=lambda r: (-r.n, r.code))
+        unknown = sorted((r for r in silent_rows if r.code not in SILENCE_RULE_CODES), key=lambda r: (-r.n, r.code))
+        parts = []
+        if rule:
+            parts.append(f"the rule said no on {sum(r.n for r in rule)} ({', '.join(f'{r.code} {r.n}' for r in rule)}"
+                         + (f"; last: {rule[0].last_detail}" if rule[0].last_detail else "") + ")")
+        if unknown:
+            parts.append(f"unknown, not the rule saying no, on {sum(r.n for r in unknown)} "
+                         f"({', '.join(f'{r.code} {r.n}' for r in unknown)}"
+                         + (f"; last: {unknown[0].last_detail}" if unknown[0].last_detail else "") + ")")
+        if read:
+            parts.append(f"read on {read}")
+        if off:
+            parts.append(f"switched off on {off}")
+        out.append(f"- {name}: silent {silent} of {asked} cycles" + ("; " + "; ".join(parts) if parts else "") + ".")
+    return out
+
+
 def _clock(value: object) -> str:
     """``HH:MM`` ET of an ISO stamp from the Trades view; any other text is shown as it came."""
     if isinstance(value, str):
@@ -2750,6 +2816,7 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
     move_features = _read(failed, "shadow_decision_features", lambda: load_move_features(conn), None)
     fill_spreads = _read(failed, "fill", lambda: load_fill_spreads(conn, day), None)
     desk_also = _read(failed, "shadow_prediction_also", lambda: load_desk_also(conn, day), None)
+    desk_silence = _read(failed, "signal_desk_silence", lambda: load_desk_silence(conn, day), None)
     bars = bar_set.bars if bar_set else ()
     legs = hindsight_legs(bars) if bars else []
     triggers = causal_triggers(bars) if bars else []
@@ -2791,6 +2858,7 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
         what_if_silence=what_if_silence_lines(funnels, streams, log_facts), mirror=mirror_lines(log_facts),
         desk_also=desk_also_lines(desk_also, rows_written=sum(
             s.rows for s in streams if s.strategy == "signal_desk" and s.kind == "what_if")),
+        desk_silence=desk_silence_lines(desk_silence),
         postmortem=postmortem_gap_lines(paper, unreadable="trade_postmortem" in failed),
         excursions=excursion_lines(conn, day, round_trips, settings),
         cancels=cancel_lines(entry_orders),
@@ -2996,6 +3064,10 @@ def render_markdown(review: DayReview) -> str:
     for line in review.desk_also:
         w(line)
     if review.desk_also:
+        w("")
+    for line in review.desk_silence:
+        w(line)
+    if review.desk_silence:
         w("")
     anyr, sole = review.market_wide
     w("Risk-rule rows with no strategy recorded (the `rejection` table has no strategy column): "
