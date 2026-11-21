@@ -964,3 +964,17 @@ def test_a_clock_with_no_utc_offset_was_read_as_aware_and_raised_every_cycle(tmp
     assert caplog.text.count("naive clock") == 1, "the error was logged every cycle"
     assert "Traceback" not in caplog.text, "a traceback was logged"
     assert not (tmp_path / "data").exists()
+
+
+def test_the_older_missed_count_was_taken_from_a_fourteen_day_window(tmp_path, conn):
+    """N4: ``MAX_CATCH_UP_SESSIONS`` of 5 were covered and "N older missed session(s) not covered" counted only the sessions in a
+    14-day window. A marker on Mon 2 Nov, restarted Fri 20 Nov: 14 closed sessions in between, 5 covered, 9 left."""
+    data = tmp_path / "data"
+    (data / "bars").mkdir(parents=True)
+    config = {"data_dir": str(data)}
+    bm._write_state(data, {"last_run_date": dt.date(2026, 11, 2), "attempts": {}})
+    first = bm.maybe_run_nightly(conn, config, now=dt.datetime(2026, 11, 20, 17, 0, tzinfo=ET))
+    assert first is not None and first.startswith("2026-11-16:"), first
+    assert "9 older missed session(s) not covered" in first, first
+    again = bm.maybe_run_nightly(conn, config, now=dt.datetime(2026, 11, 20, 17, 0, tzinfo=ET))
+    assert again is not None and "older missed" not in again, "the count was said again"

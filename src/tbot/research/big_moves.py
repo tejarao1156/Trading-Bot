@@ -496,17 +496,25 @@ def last_run_date(data_dir: str | Path) -> dt.date | None:
     return _read_state(data_dir)["last_run_date"]
 
 
+MAX_SPAN_DAYS = 366
+"""How far back from now the closed sessions after a marker are counted (a marker older than this is counted from here)."""
+
+
 def _closed_sessions(after: dt.date | None, now: dt.datetime) -> list[dt.date]:
-    """The sessions that have closed at ``now`` and come after ``after`` (all of the last 10 days when ``after`` is
-    ``None``), oldest first."""
-    day = now.astimezone(ET).date()
+    """The sessions that have closed at ``now`` and come after ``after``, oldest first: every one since the marker (counted
+    from the marker, up to :data:`MAX_SPAN_DAYS` days back), or, with no marker, those of the last 14 days."""
+    today = now.astimezone(ET).date()
+    first = today - dt.timedelta(days=14 if after is None else MAX_SPAN_DAYS)
+    if after is not None and after > first:
+        first = after + dt.timedelta(days=1)
     out: list[dt.date] = []
-    for _ in range(14):
+    day = first
+    while day <= today:
         session = session_for(day)
         if session is not None and session.close <= now and (after is None or day > after):
             out.append(day)
-        day -= dt.timedelta(days=1)
-    return sorted(out)
+        day += dt.timedelta(days=1)
+    return out
 
 
 _SAID: set[str] = set()
