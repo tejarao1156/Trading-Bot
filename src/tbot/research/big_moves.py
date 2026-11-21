@@ -17,6 +17,8 @@ its own.
   zero; the day's note says so) and ``pct30m`` still runs.
 * ``pct30m``: the close-to-close move over 30 minutes is at least :data:`PCT30_THRESHOLD` percent.
 
+Every time here is a bar's OPEN stamp (``bars/webull-<date>.jsonl`` stamps a 1-minute bar by its start); the close it
+stands for is one minute later. Distances are between bars of one tape, so a 5-minute or 30-minute window is exact.
 A trigger fires at the FIRST minute the window crosses its line. A recorded move owns the following
 :data:`FORWARD_MIN` minutes: a later crossing of the same trigger inside them is the same episode and is not a second
 row (overlapping windows are not independent observations, CLAUDE.md section 5). A different trigger is its own row.
@@ -44,6 +46,7 @@ import json
 import logging
 import math
 import sqlite3
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -233,8 +236,12 @@ def quality_of(move: BigMove, windows: Sequence[Any] | None, tape_times: Sequenc
     end = move.triggered_at + dt.timedelta(minutes=FORWARD_MIN)
     if any(w.start < end and w.end > move.started_at for w in windows):
         return "degraded"
-    present = sum(1 for t in tape_times if move.started_at <= t <= end)
-    expected = int((end - move.started_at).total_seconds() // 60) + 1
+    # Bars exist only inside the session: a move late in the day has no bar 30 minutes later by design (that is
+    # `spot_plus_30m` NULL, not a hole), so the tape is only expected up to the session's last bar.
+    session = session_for(move.triggered_at.astimezone(ET).date())
+    last_bar = end if session is None else min(end, session.close - dt.timedelta(minutes=1))
+    present = sum(1 for t in tape_times if move.started_at <= t <= last_bar)
+    expected = int((last_bar - move.started_at).total_seconds() // 60) + 1
     return "degraded" if expected - present > MAX_TAPE_HOLES else "clean"
 
 
@@ -264,7 +271,10 @@ def long_term_action(trips: Sequence[Any] | None, move: BigMove) -> str | None:
             notes.append(f"closed a {side} at {trip.closed_at.astimezone(ET):%H:%M}")
         if trip.opened_at < start and trip.closed_at > end:
             notes.append(f"held a {side} through ({'with' if with_move else 'against'} the move)")
-    return "; ".join(notes) if notes else "no long_term lot opened, closed or held in the window"
+    if not notes:
+        return "no long_term lot opened, closed or held in the window"
+    counted = Counter(notes)
+    return "; ".join(note if n == 1 else f"{note} x{n}" for note, n in counted.items())
 
 
 def run_day(conn: sqlite3.Connection, bars_dir: str | Path, day: dt.date, *, windows: Sequence[Any] | None,
@@ -335,22 +345,35 @@ def _mark_run(data_dir: str | Path, day: dt.date) -> None:
         os.replace(tmp, path)
 
 
-def maybe_run_nightly(conn: sqlite3.Connection, config: Mapping[str, Any], *, now: dt.datetime) -> str | None:
-    """Once a trading day, after that day's close, record the day's big moves. Returns the pass's one-line note, or
-    ``None`` when it is not due (before the close, not a session, or already run for the date). Never raises.
+def _latest_closed_session(now: dt.datetime) -> dt.date | None:
+    """The date of the most recent session that has closed at ``now`` (within the last 10 days), or ``None``."""
+    day = now.astimezone(ET).date()
+    for _ in range(10):
+        session = session_for(day)
+        if session is not None and session.close <= now:
+            return day
+        day -= dt.timedelta(days=1)
+    return None
 
-    Called from ``Application._run_big_moves_nightly`` (hunk H9), which logs the note at INFO and does nothing else. The
-    once-a-day marker (``big_moves_nightly.json`` in the data directory) is written only after the pass ran, so a
-    pass that failed is tried again by the next cycle. Reads the ledger and the stored tape; writes only
-    ``big_move_record`` and the marker."""
+
+def maybe_run_nightly(conn: sqlite3.Connection, config: Mapping[str, Any], *, now: dt.datetime) -> str | None:
+    """Once per session, after its close, record that session's big moves. Returns the pass's one-line note, or ``None``
+    when nothing is due (no session has closed yet that this pass has not covered). Never raises.
+
+    The session is the most recent one whose close has passed: at 16:05 it is today's; at 07:05 the next morning, after a
+    restart overnight, it is yesterday's (a pass missed at the close is made up, as the review is run for a missed day),
+    and over a weekend it is Friday's, once. Called from ``Application._run_big_moves_nightly`` (hunk H9), which logs the
+    note at INFO and does nothing else. The once-a-day marker (``big_moves_nightly.json`` in the data directory) is written
+    only after the pass ran, so a pass that failed is tried again by the next cycle. Reads the ledger and the stored tape;
+    writes only ``big_move_record`` and the marker."""
     if now.tzinfo is None:
         raise ValueError("maybe_run_nightly: now must be tz-aware")
-    local = now.astimezone(ET)
-    session = session_for(local.date())
-    if session is None or now < session.close:
+    target = _latest_closed_session(now)
+    if target is None:
         return None
     data_dir = config.get("data_dir") or str(Path.home() / ".trading-bot")
-    if last_run_date(data_dir) == local.date():
+    done = last_run_date(data_dir)
+    if done is not None and done >= target:
         return None
     try:
         from tbot.storage.roundtrips import read_round_trips
@@ -362,9 +385,9 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: Mapping[str, Any], *, no
             windows = None
         read = read_round_trips(conn)
         trips = None if read is None else read[0]
-        written, note = run_day(conn, Path(data_dir) / "bars", local.date(), windows=windows, trips=trips)
+        written, note = run_day(conn, Path(data_dir) / "bars", target, windows=windows, trips=trips)
     except Exception:
         log.exception("big moves: the nightly record failed; trading unaffected")
         return None
-    _mark_run(data_dir, local.date())
+    _mark_run(data_dir, target)
     return f"{note}; {written} row(s) written"

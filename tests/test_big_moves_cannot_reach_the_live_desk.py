@@ -47,6 +47,13 @@ def _imports(path: pathlib.Path) -> list[str]:
     return out
 
 
+def test_the_big_move_record_reached_the_live_desk():
+    """The named guard (the mistake it prevents: a module on the order path importing, directly or through another module,
+    the record or the pass that writes it). The two checks below say which of the two it was."""
+    test_no_live_order_module_imports_the_big_move_record()
+    test_no_live_order_module_transitively_reaches_the_big_move_record()
+
+
 def test_no_live_order_module_imports_the_big_move_record():
     offenders = []
     for path in sorted(SRC.rglob("*.py")):

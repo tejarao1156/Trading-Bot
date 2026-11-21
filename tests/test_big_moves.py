@@ -192,6 +192,19 @@ def test_a_move_inside_a_degraded_session_was_recorded_as_a_market_event():
     assert bm.quality_of(move, [], holey) == "degraded", "a tape with holes in the window is not clean"
 
 
+def test_a_move_late_in_the_day_was_called_degraded_for_the_bars_the_session_does_not_have():
+    """A move 10 minutes before the close has no bar 30 minutes later because the market is shut, not because the tape has
+    holes: it is clean on a full tape and degraded only for minutes missing INSIDE the session."""
+    late = _jump(_noise(390), at=375, minutes=25, pct=6.0)
+    closes = _closes(DAY, late)
+    move = next(m for m in bm.detect(closes, scale=0.0004) if m.trigger == "pct30m")
+    times = [t for t, _ in closes]
+    assert move.triggered_at + dt.timedelta(minutes=30) > SESSION.close
+    assert bm.quality_of(move, [], times) == "clean"
+    holey = [t for t in times if not (move.triggered_at - dt.timedelta(minutes=4) <= t <= move.triggered_at - dt.timedelta(minutes=1))]
+    assert bm.quality_of(move, [], holey) == "degraded"
+
+
 # ------------------------------------------------------------------------------------------ what long_term did
 def _trip(occ: str, opened: dt.datetime, closed: dt.datetime, strategy: str = "long_term"):
     return SimpleNamespace(occ_symbol=occ, opened_at=opened, closed_at=closed, why_bought={"strategy": strategy})
@@ -209,6 +222,8 @@ def test_what_long_term_did_was_read_from_another_strategys_lot_or_called_nothin
     assert "opened a put at" in text and f"{'against' if move.direction == 'up' else 'with'} the move" in text, text
     assert "closed a call at" in text and "held a call through" in text and direction_word in text, text
     assert "opening_drive" not in text and text.count("opened") == 1, text
+    twice = bm.long_term_action([trips[2], _trip("TSLA261218C00415000", t - dt.timedelta(minutes=80), t + dt.timedelta(minutes=80))], move)
+    assert twice.count("held a call through") == 1 and "x2" in twice, "two lots held through were said as one, or said twice"
     assert bm.long_term_action([], move) == "no long_term lot opened, closed or held in the window"
     assert bm.long_term_action(None, move) is None, "an unreadable ledger is unknown, not 'did nothing'"
 
@@ -383,23 +398,57 @@ def test_a_degraded_window_over_a_move_was_counted_as_a_market_event_in_the_ledg
 
 
 # ------------------------------------------------------------------------------------------ the nightly gate
-def test_the_nightly_pass_ran_before_the_close_or_twice_in_a_day(tmp_path, conn):
+def _data_dir(tmp_path):
     data = tmp_path / "data"
     folder = data / "bars"
     folder.mkdir(parents=True)
     _prior_sessions(folder, DAY)
-    _write_tape(folder / f"webull-{DAY.isoformat()}.jsonl",
-                _closes(DAY, _jump(_noise(390), at=200, minutes=25, pct=6.0)))
+    _write_tape(folder / f"webull-{DAY.isoformat()}.jsonl", _closes(DAY, _jump(_noise(390), at=200, minutes=25, pct=6.0)))
+    return data
+
+
+def test_the_nightly_pass_ran_before_the_close_or_twice_in_a_day(tmp_path, conn):
+    data = _data_dir(tmp_path)
     config = {"data_dir": str(data)}
-    assert bm.maybe_run_nightly(conn, config, now=SESSION.close - dt.timedelta(minutes=1)) is None
+    before = bm.maybe_run_nightly(conn, config, now=SESSION.close - dt.timedelta(minutes=1))
+    assert before is not None and before.startswith("2026-11-17:"), "before today's close only yesterday's can be due"
+    assert bm.maybe_run_nightly(conn, config, now=SESSION.close - dt.timedelta(seconds=30)) is None
+    assert store.load_day(conn, DAY) == [], "the pass ran for a session that had not closed"
     note = bm.maybe_run_nightly(conn, config, now=SESSION.close + dt.timedelta(minutes=1))
-    assert note is not None and "row(s) written" in note, note
+    assert note is not None and note.startswith(f"{DAY}:") and "row(s) written" in note, note
     assert bm.last_run_date(data) == DAY
     assert bm.maybe_run_nightly(conn, config, now=SESSION.close + dt.timedelta(minutes=30)) is None
     assert len(store.load_day(conn, DAY)) >= 2
     with pytest.raises(ValueError):
         bm.maybe_run_nightly(conn, config, now=dt.datetime(2026, 11, 18, 17, 0))
-    assert bm.maybe_run_nightly(conn, config, now=dt.datetime(2026, 11, 21, 17, 0, tzinfo=ET)) is None
+
+
+def test_a_pass_missed_at_the_close_was_never_made_up(tmp_path, conn):
+    """The bot restarts at 07:00 and no cycle ran after 16:00: the next morning the session that closed is yesterday's, and
+    the pass covers it (once), instead of waiting for tonight's close and losing the day."""
+    data = _data_dir(tmp_path)
+    config = {"data_dir": str(data)}
+    next_morning = dt.datetime.combine(DAY + dt.timedelta(days=1), dt.time(7, 5), tzinfo=ET)
+    note = bm.maybe_run_nightly(conn, config, now=next_morning)
+    assert note is not None and note.startswith(f"{DAY}:"), note
+    assert len(store.load_day(conn, DAY)) >= 2 and bm.last_run_date(data) == DAY
+    assert bm.maybe_run_nightly(conn, config, now=next_morning + dt.timedelta(minutes=5)) is None
+
+
+def test_the_pass_ran_every_day_of_a_weekend(tmp_path, conn):
+    """Friday's session is the latest closed one all weekend: it is covered once, not on Saturday and again on Sunday."""
+    friday = dt.date(2026, 11, 20)
+    data = tmp_path / "data"
+    (data / "bars").mkdir(parents=True)
+    config = {"data_dir": str(data)}
+    saturday = dt.datetime(2026, 11, 21, 9, 0, tzinfo=ET)
+    first = bm.maybe_run_nightly(conn, config, now=saturday)
+    assert first is not None and first.startswith(f"{friday}:"), first
+    assert bm.maybe_run_nightly(conn, config, now=saturday + dt.timedelta(days=1)) is None
+    assert bm.maybe_run_nightly(conn, config, now=dt.datetime(2026, 11, 22, 23, 0, tzinfo=ET)) is None
+    monday_close = session_for(dt.date(2026, 11, 23)).close
+    assert bm.maybe_run_nightly(conn, config, now=monday_close - dt.timedelta(minutes=1)) is None, "Monday has not closed"
+    assert bm.maybe_run_nightly(conn, config, now=monday_close + dt.timedelta(minutes=1)) is not None
 
 
 def test_the_nightly_pass_marked_the_day_after_it_failed(tmp_path, conn, monkeypatch):
