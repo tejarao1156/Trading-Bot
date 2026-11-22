@@ -114,6 +114,7 @@ from tbot.risk.losing_streak import (
     losing_streak,
 )
 from tbot.risk.portfolio import Portfolio, affordable_cap, per_contract_ceiling
+from tbot.risk.r17_report import SAME_DAY_SCOPE, next_report_sentence, same_day_scope_words
 from tbot.risk.rules import passes_liquidity
 from tbot.shadow_learning.research.lab_heartbeat import sentence as lab_sentence
 from tbot.storage.capital import capital_timeline, load_capital_events
@@ -9390,16 +9391,19 @@ def _macd_rsi_switch_text(cfg: Mapping[str, Any]) -> str:
                          "sends orders.")
 
     blackout = cfg.get("earnings_blackout_mode", DEFAULTS.get("earnings_blackout_mode"))
-    from tbot.data.events import SAME_DAY_AUTHORISED_THROUGH as through
-
-    last = f"{through.day} {through:%b %Y}"
-    # P8 (review, 21 Nov 2026): the same_day allowance covered ONE report (`SAME_DAY_AUTHORISED_THROUGH`); after it
-    # `same_day_cutoff` returns none, so a later report gets the full blackout in both modes.
+    # R17-EVERY-REPORT (21 Nov 2026): the same-day allowance covers every report, and this text is
+    # built from the rule (`tbot.risk.r17_report`), never from a typed date: P8 had typed the date of
+    # the one report the allowance was first approved for. The next-report sentence asks
+    # `same_day_cutoff` for the next row; in full mode it says the window is refused whole.
+    if blackout == "same_day":
+        next_report = next_report_sentence()
+    elif blackout == "full":
+        next_report = "The next report's whole window is refused in this mode."
+    else:
+        next_report = "The running mode is unreadable, so this text does not say what R17 does."
     r17 = (f"earnings_blackout_mode is {blackout if isinstance(blackout, str) and blackout else 'unreadable'}. "
-           "In full mode, R17 refuses every new position inside an earnings window. In same_day "
-           "mode, it refuses only from 14:00 ET on the report day until the report. The "
-           f"session-end flatten then closes every lot the same day. The same_day allowance ended with the "
-           f"report of {last}. For a report after {last} the full blackout applies in both modes.")
+           "In full mode, R17 refuses every new position inside an earnings window. "
+           f"{same_day_scope_words()} {next_report}.")
     target = _switch_number(cfg, "macd_rsi_take_profit_dollars")
     return _SWITCH_WHAT["macd_rsi_enabled"].format(
         mode_sentence=mode_sentence, window_sentence=window,
@@ -9735,7 +9739,7 @@ _MODE_WHAT: dict[str, str] = {
                        "veto: a disagreeing or unreadable chart is refused. chart_gate_enabled is the master "
                        "switch: false is off whatever this mode says (the boolean row above).",
     "earnings_blackout_mode": "full: R17 refuses every new position inside the earnings window. same_day: R17 "
-                              "allows a same-day entry for the one authorised report (paper only)."}
+                              f"allows a same-day entry for {SAME_DAY_SCOPE} (paper only)."}
 
 _MODE_VALUE_SAYS: dict[str, dict[str, str]] = {
     "long_term_mode": {
@@ -9770,7 +9774,7 @@ _MODE_VALUE_SAYS: dict[str, dict[str, str]] = {
         "veto": "a disagreeing or unreadable chart refuses the entry."},
     "earnings_blackout_mode": {
         "full": "R17 refuses every new position inside the earnings window.",
-        "same_day": "R17 allows a same-day entry for the one authorised report (paper only)."}}
+        "same_day": f"R17 allows a same-day entry for {SAME_DAY_SCOPE} (paper only)."}}
 """What each legal value of each mode does, in the words of the dated entries, so a line the page offers never
 changes more than it says (W2). ``tests/test_p21w2_switch_string_modes.py`` fails when a legal value has no line."""
 
@@ -10209,9 +10213,9 @@ def _strategy_status_rows(state: DashboardState) -> list[dict[str, Any]]:
     blackout_mode = _strategy_cfg_str(cfg, "earnings_blackout_mode")
     rows.append({
         "name": "r17_same_day",
-        "description": ("Allows a new position inside an earnings blackout "
-                         "window on the report's own trading day, as long as "
-                         "it is flattened the same session."),
+        "description": ("Allows a new position inside an earnings blackout window "
+                         f"for {SAME_DAY_SCOPE}. It flattens every lot the "
+                         "same session (paper only)."),
         "status": STRATEGY_LIVE if blackout_mode == "same_day" else STRATEGY_BUILT_OFF,
         "evidence": f"earnings_blackout_mode={blackout_mode!r} in the running config.",
     })

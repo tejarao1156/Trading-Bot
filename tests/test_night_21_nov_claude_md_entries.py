@@ -669,8 +669,11 @@ NIGHT_STANDARD.add("small")
 @needs("G5")
 def test_the_small_fixes_entry_named_a_rule_or_a_line_the_code_does_not_have():
     entry = NIGHT["small"]
-    from tbot.data.events import SAME_DAY_AUTHORISED_THROUGH
-    assert dt.date(2026, 10, 22) == SAME_DAY_AUTHORISED_THROUGH
+    # The entry is the record of 20-21 Nov: it names the one-report allowance that ended on Thu 22 Oct
+    # 2026. The constant is gone since R17-EVERY-REPORT (21 Nov 2026, the operator's 19:47:11 ET
+    # words): the code no longer has the date, and the entry stays as history.
+    from tbot.data import events as events_module
+    assert not hasattr(events_module, "SAME_DAY_AUTHORISED_THROUGH")
     assert "Thu 22 Oct 2026 (`SAME_DAY_AUTHORISED_THROUGH`)" in entry
     assert dt.date(2026, 10, 22).strftime("%a") == "Thu"
     assert "def full_blackout_reason(" in _source("src/tbot/risk/r17_report.py")

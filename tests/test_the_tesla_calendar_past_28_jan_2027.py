@@ -45,7 +45,6 @@ from tbot.data.events import (
     _DELIVERIES_BEFORE,
     _LEAD_TIME_TRADING_DAYS,
     MACRO_SCHEDULE,
-    SAME_DAY_AUTHORISED_THROUGH,
     TSLA_SCHEDULE,
     deliveries_coverage,
     earnings_coverage,
@@ -365,15 +364,26 @@ def test_the_q1_rows_change_no_answer_before_the_q4_guess_passes():
 
 
 def test_the_same_day_allowance_was_not_renewed_for_the_q1_report():
-    """``SAME_DAY_AUTHORISED_THROUGH`` ended the allowance for the one Q3 2026 report. The Q1 2027
-    window is a FULL blackout in both modes, as the Q4 one is, until the operator renews it."""
+    """**Changed 21 Nov 2026 (R17-EVERY-REPORT).** This test pinned the one-report allowance:
+    ``SAME_DAY_AUTHORISED_THROUGH`` (22 Oct 2026) gave the Q1 2027 report no cut-off and a FULL
+    blackout in both modes. The operator renewed the allowance for every report ("anyway we look at
+    all the values right it shouldnt stop trading it have to trade whateevr it is", 19:47:11 ET),
+    so the Q1 window is open to paper on the days before the report, shut from 14:00 on the report
+    day, and a FULL blackout on prod and in full mode. Same name, so a reader of the list finds it."""
     _need_the_q1_rows()
-    assert dt.date(2026, 10, 22) == SAME_DAY_AUTHORISED_THROUGH
-    assert same_day_cutoff(Q1_EARNINGS) is None
-    inside = dt.datetime(2027, 4, 20, 10, 0, tzinfo=ET)
-    for mode in ("full", "same_day"):
-        verdict = _r17(inside, dt.date(2027, 4, 21), list(TSLA_SCHEDULE), mode=mode)
-        assert not verdict.passed and "Q1 2027 earnings" in verdict.detail, (mode, verdict)
+    assert same_day_cutoff(Q1_EARNINGS) == dt.datetime.combine(
+        Q1_EARNINGS.when.astimezone(ET).date(), dt.time(14, 0), tzinfo=ET)
+    day = Q1_EARNINGS.when.astimezone(ET).date()
+    inside = dt.datetime(day.year, day.month, day.day, 10, 0, tzinfo=ET) - dt.timedelta(days=1)
+    assert Q1_EARNINGS.contains(inside)
+    schedule = _q4_edited_in_place(list(TSLA_SCHEDULE))
+    full = _r17(inside, day, schedule, mode="full")
+    assert not full.passed and "Q1 2027 earnings" in full.detail, full
+    paper = _r17(inside, day, schedule, mode="same_day")
+    assert paper.passed, paper.detail
+    at_cutoff = dt.datetime(day.year, day.month, day.day, 14, 0, tzinfo=ET)
+    refused = _r17(at_cutoff, day, schedule, mode="same_day")
+    assert not refused.passed and "no new position after 14:00 ET" in refused.detail, refused
 
 
 # ---------------------------------------------------------------- the probe past 28 Jan
@@ -523,10 +533,12 @@ def test_the_q1_guess_is_the_next_cliff_and_its_warning_starts_on_8_apr():
 
 def test_r17_refused_every_position_from_28_jan_16_06():
     """The real R17 rule on the list as it stands on 21 Nov 2026 (Q4 earnings a guess, Q1 row
-    beside it). Inside the Q4 window R17 refuses for the window; from the minute after the window
-    ends it refuses every position because the calendar cannot answer, in BOTH blackout modes,
-    through the whole probe range, and a contract that spans nothing is refused too. The Q1 row
-    does not change that.
+    beside it). Inside the Q4 window R17 refuses for the window in full mode (and, in same-day
+    mode, from the report day's cut-off; see below); from the minute after the window ends it
+    refuses every position because the calendar cannot answer, in BOTH blackout modes, through the
+    whole probe range, and a contract that spans nothing is refused too. The Q1 row does not
+    change that. **Changed 21 Nov 2026 (R17-EVERY-REPORT):** the inside-the-window half used to
+    assert "refused in both modes" because the one-report allowance had ended.
 
     The minutes are derived from the Q4 row: its window ends at Thu 28 Jan 2027 16:05 for the date
     shipped on 21 Nov 2026, so the first refusal for the blind calendar is 16:06 that day."""
@@ -537,13 +549,27 @@ def test_r17_refused_every_position_from_28_jan_16_06():
 
     inside = [window_start, window_start + dt.timedelta(days=2, hours=17, minutes=55),
               Q4_EARNINGS.when, window_end]
+    cutoff = same_day_cutoff(Q4_EARNINGS)
+    assert cutoff is not None, "the same-day allowance covers every report since 21 Nov 2026"
     for mode in ("full", "same_day"):
-        # Inside the window: refused by the window itself, in both modes (the same-day allowance
-        # ended with the Q3 report, so there is no cut-off to offer for this one).
+        # Inside the window. Full mode: refused by the window itself. Same-day mode (R17-EVERY-REPORT,
+        # 21 Nov 2026, the allowance renewed for every report): open until the report day's cut-off,
+        # refused from the cut-off to the report, and from the minute after the report refused
+        # because the calendar cannot answer (this Q4 row is still a guess, which no allowance
+        # changes: the cliff stands).
         for now in inside:
             verdict = _r17(now, now.date() + dt.timedelta(days=1), schedule, mode=mode)
-            assert not verdict.passed and "inside the blackout for Q4 2026 earnings" in verdict.detail, (
-                mode, now, verdict.detail)
+            if mode == "full":
+                assert not verdict.passed and "inside the blackout for Q4 2026 earnings" in verdict.detail, (
+                    mode, now, verdict.detail)
+            elif now < cutoff:
+                assert verdict.passed, (mode, now, verdict.detail)
+            elif now <= Q4_EARNINGS.when:
+                assert not verdict.passed and "no new position after 14:00 ET" in verdict.detail, (
+                    mode, now, verdict.detail)
+            else:
+                assert not verdict.passed and "the earnings calendar cannot answer" in verdict.detail, (
+                    mode, now, verdict.detail)
         # From the first minute after the window: refused, whatever the contract, because the
         # calendar cannot answer. Samples sit outside every other window too (a macro release or
         # the Q1 windows would answer first, with their own reason).

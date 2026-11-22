@@ -342,17 +342,18 @@ def _macd_switch_text(**cfg):
 
 
 def test_the_switch_text_called_r17_the_earnings_blackout_and_kept_the_allowance_for_a_later_report():
-    """R17 covers earnings AND deliveries, and the same_day allowance covered one report only: for a report dated
-    after `SAME_DAY_AUTHORISED_THROUGH` (22 Oct 2026) the full blackout applies in both modes. The text said "the
-    earnings blackout" and implied same_day mode still lets a later report through from 14:00."""
-    from tbot.data.events import SAME_DAY_AUTHORISED_THROUGH as through
-
+    """R17 covers earnings AND deliveries. The text said "the earnings blackout", and (P8) typed the
+    date of the one report the same_day allowance was first approved for. **Changed 21 Nov 2026
+    (R17-EVERY-REPORT):** the allowance covers every report, so the text must not say it ended. It
+    says what R17 does about the NEXT report, built from `same_day_cutoff`
+    (`tests/test_r17_texts_follow_the_rule.py` changes the rule under it and demands the text
+    follow); here only that no typed date of the old limit stands in it."""
     text = _macd_switch_text(earnings_blackout_mode="same_day")
     assert "event blackout" in text and "earnings and deliveries" in text, text
     assert "the earnings blackout" not in text
-    last = f"{through.day} {through:%b %Y}"
-    assert f"after {last} the full blackout applies in both modes" in text, text
-    assert f"on {last}" not in text.replace(f"after {last}", ""), "the allowance date was kept as a present rule"
+    for stale in ("ended", "22 Oct", "authorised", "after 22"):
+        assert stale not in text, (stale, text)
+    assert "every Tesla earnings report that lands at or after the close of its own day" in text, text
 
 
 def test_the_switch_text_builder_raised_on_a_huge_dial():
