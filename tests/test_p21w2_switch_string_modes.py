@@ -96,7 +96,10 @@ def test_a_mode_set_by_the_environment_said_default(tmp_path, monkeypatch):
     monkeypatch.setenv("TBOT_HELD_READ_MODE", "shadow")
     cfg = {"held_read_mode": "shadow"}
     assert _mode(_served(tmp_path, cfg), "held_read_mode")["source"] == "environment"
-    assert _mode(_served(tmp_path, cfg), "opening_drive_mode")["source"].startswith("boot value (default;"), \
+    # P3-2 (21 Nov 2026, the W2-PAGE verifier's note N1): this pinned "boot value (default; ...". The word "default" there is
+    # the origin of the boot copy, not the state, and the W1 review asked for it to be gone: the origin is now "built-in".
+    # `tests/test_p3_live_tier_age.py` pins that no origin is called "default" before a live tier is read.
+    assert _mode(_served(tmp_path, cfg), "opening_drive_mode")["source"].startswith("boot value (built-in;"), \
         "a strategy mode with no live tier read yet says it is the boot value (W1)"
     assert _mode(_served(tmp_path, cfg), "held_watch_mode")["source"] == "default"
 

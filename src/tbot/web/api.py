@@ -292,7 +292,8 @@ def _strategy_tiers_payload(state: Any) -> dict[str, Any] | None:
     at = getattr(state, "live_tiers_at", None)
     return {"tiers": {str(k): str(v) for k, v in tiers.items()},
             "as_of": at.isoformat() if isinstance(at, dt.datetime) else None,
-            "age_s": _age(at) if isinstance(at, dt.datetime) else None,
+            # P3-2: a stamp ahead of this clock is an unknown age, never a negative one.
+            "age_s": _unsigned_age_s(_age(at)) if isinstance(at, dt.datetime) else None,
             "since": {str(k): v.isoformat()
                       for k, v in (getattr(state, "live_tiers_since", None) or {}).items()
                       if isinstance(v, dt.datetime)},
@@ -9751,8 +9752,27 @@ def _strategy_of_mode_key() -> dict[str, str]:
         return {}
 
 
+_BOOT_ORIGIN_WORD = {"default": "built-in", "settings table": "settings table", "environment": "environment"}
+"""How a mode row says where its BOOT copy came from while no live tier has been read. The built-in value is not
+called "default" there; any other origin the row cannot name reads "origin not known"."""
+
+
+def _unsigned_age_s(seconds: float | None) -> float | None:
+    """An age in seconds, or ``None`` when it cannot be one: negative (a stamp ahead of the clock it is read
+    against) or not a finite number.
+
+    P3-2 (W3-PAGE, 21 Nov 2026; the W2-PAGE verifier's note N3). A stamp 3 seconds in the future says only that the
+    read was very recent, so "0 s ago" would be a number nobody measured: the age is unknown, and the page says so.
+    An old age is returned as it is: a stale read must look stale."""
+    if seconds is None or isinstance(seconds, bool) or not math.isfinite(seconds) or seconds < 0:
+        return None
+    return seconds
+
+
 def _live_age_s(live: Mapping[str, Any] | None, now: dt.datetime | None) -> float | None:
-    """Seconds since the live tiers were read, from the request's own clock when it has one."""
+    """Seconds since the live tiers were read, from the request's own clock when it has one.
+
+    ``None`` is unknown: no stamp, a naive stamp, or a stamp ahead of the clock (:func:`_unsigned_age_s`)."""
     if not isinstance(live, Mapping):
         return None
     try:
@@ -9760,9 +9780,13 @@ def _live_age_s(live: Mapping[str, Any] | None, now: dt.datetime | None) -> floa
         if now is not None and isinstance(as_of, str):
             then = dt.datetime.fromisoformat(as_of)
             if then.tzinfo is not None and now.tzinfo is not None:
-                return round((now - then).total_seconds(), 1)
-        age = live.get("age_s")
-        return round(float(age), 1) if isinstance(age, (int, float)) and not isinstance(age, bool) else None
+                age = _unsigned_age_s((now - then).total_seconds())
+                return None if age is None else round(age, 1)
+        stated = live.get("age_s")
+        if isinstance(stated, bool) or not isinstance(stated, (int, float)):
+            return None
+        age = _unsigned_age_s(float(stated))
+        return None if age is None else round(age, 1)
     except (TypeError, ValueError):
         return None
 
@@ -9820,7 +9844,9 @@ def _switch_modes(cfg: Mapping[str, Any], pinned: Collection[str], rows_table: M
             readable = boot_ok
             raw = boot
             if strategy is not None:
-                source = f"boot value ({source}; the live tier has not been read yet)"
+                # P3-2 (N1): the origin of the boot copy, never the word "default" (it read as the state).
+                origin = _BOOT_ORIGIN_WORD.get(source, "origin not known")
+                source = f"boot value ({origin}; the live tier has not been read yet)"
             if boot_ok and isinstance(row_value, str) and row_value in legal and row_value != boot:
                 when = ("The bot re-reads a strategy's tier from the settings while it runs, so the row may already be "
                         "in force; its live tier has not been read yet." if strategy is not None else

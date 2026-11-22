@@ -6320,8 +6320,11 @@ function renderSwitchModes(modes){
     const cls=unreadable?"sw-unknown":"swmode";
     const shown=unreadable?`unreadable: ${r.raw==null?"no value":r.raw}`:r.state;
     const age=Number(r.live_age_s);
+    // P3-2 (W3-PAGE, 21 Nov 2026): an age is drawn only when it is a number of zero or more. The server serves null for
+    // a stamp ahead of its clock, and an older server served a negative number ("read -5 s ago"): both are unknown.
+    const ageKnown=r.live_age_s!=null&&isFinite(age)&&age>=0;
     const live=r.live===true
-      ? `<div class="muted">live tier${r.live_age_s!=null&&isFinite(age)?`, read ${Math.round(age)} s ago`:""}</div>`:"";
+      ? `<div class="muted">live tier${ageKnown?`, read ${Math.round(age)} s ago`:", age unknown"}</div>`:"";
     const drift=r.note?`<div style="color:var(--warn)">${esc(r.note)}</div>`:"";
     const lines=Array.isArray(r.change_lines)?r.change_lines:[];
     const back=r.rollback
