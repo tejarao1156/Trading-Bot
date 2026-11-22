@@ -1525,6 +1525,20 @@ class Engine:
     the date is part of what it counts.
     """
     _attempts_day: dt.date | None = None
+    _lost_fresh_entries: dict[str, OrderIntent] = field(default_factory=dict, repr=False)
+    """``long_term`` entries priced off a FRESH read whose ``submit`` raised "outcome unknown", keyed by their own
+    idempotency key (LONG-TERM-ENTRY-READ, fix round 2 of 22 Nov 2026, verification B1).
+
+    **Why.** The CRITM-1 backup road is the lost decision's OWN retry: the adapter keeps the order in its register
+    under its key, and a submit under that key only re-reads it by id (books a fill, cancels a working order).
+    ``_lost_order_on`` lets exactly that key through. An entry priced off a fresh read carries the key of the FRESH
+    limit, but the next cycle's candidate is the chain row's, with the chain row's key, so the hold fired and the lost
+    key was never offered: a lost order that filled and that the reconcile's history read did not list stayed out of
+    the book (no stop, no 15:40 sale, not counted by R21). :meth:`_lost_fresh_retry` offers the lost decision's own
+    intent under its own key instead. **Writer:** the submit exception handler of :meth:`tick`, for an entry whose read
+    was used. **Reader:** :meth:`_lost_fresh_retry`. **Forgotten:** when a submit under the key returns an order, and
+    lazily when the adapter no longer says it would only re-read that key (the reconcile settled it). Memory only: the
+    adapter's register is memory too, so a restart loses both, as at 58e98316."""
     _spend_by_day: dict[dt.date, float] = field(default_factory=dict)
     """Premium paid to *open* positions, per Eastern market date.
 
@@ -2670,6 +2684,8 @@ class Engine:
         # A list, so a re-send of a cancelled `long_term` entry can be queued at its end and then taken
         # through every gate below as the loop's own next candidate (design E of the brief).
         intents = list(intents)
+        if self._lost_fresh_entries:
+            self._prune_lost_fresh_entries()
         # LONG-TERM-GATE-FIRST-SHADOW (wave 3): the first priced `long_term` candidate, with the very decision and
         # rule context its verdict was struck on, for the record after the loop. Read-only: see `_gate_first_look`.
         gate_first_seed = None
@@ -2832,10 +2848,21 @@ class Engine:
             # key goes with it: the lost decision's own retry is the adapter's
             # read by id, not a second order, and is let through.
             lost = self._lost_order_on(intent, key)
+            lost_retry = False
             if lost is not None:
-                result.errors.append(lost)
-                log.warning("%s", lost)
-                continue
+                # LONG-TERM-ENTRY-READ fix round 2 (verification B1): a candidate held beside a lost entry that
+                # was priced off a fresh read is the trigger for the lost decision's OWN retry, under its own key
+                # (the adapter only re-reads it and places nothing), as it is for an entry priced off the chain row.
+                retry = self._lost_fresh_retry(intent, offered_this_tick)
+                if retry is None:
+                    result.errors.append(lost)
+                    log.warning("%s", lost)
+                    continue
+                key, intent = retry
+                lost_retry = True
+                log.info("entry read: %s is held beside a lost entry priced off a fresh read; offering that lost "
+                         "decision's own key so the adapter re-reads it (it places nothing)",
+                         intent.legs[0].quote.occ_symbol)
             # LONG-TERM-ENTRY-READ (wave 3, plan row 16, L-C1): the price of a `long_term` entry is the ask of a
             # FRESH read of the picked contract, judged again by every rule, not the chain row's ask (a warm row
             # is up to minutes old). Only for a candidate every rule already allowed on the chain row, after the
@@ -2843,7 +2870,7 @@ class Engine:
             # book allowed and a candidate that was going nowhere sends no request. A failed read leaves the
             # order exactly as it was (line 58): the chain row's own intent goes. `_entry_read` never raises.
             book_intent = intent
-            entry_mode = self._entry_read_mode() if is_long_term else "off"
+            entry_mode = self._entry_read_mode() if is_long_term and not lost_retry else "off"
             entry_read: _EntryRead | None = None
             resend_budget_s: float | None = None
             if (entry_mode != "off" and not resend
@@ -2925,6 +2952,7 @@ class Engine:
                     # `_offer_budget` has just handed the adapter the whole of what the cycle has left.
                     self.broker.set_cycle_budget(resend_budget_s)
                 order = self.broker.submit(intent, key)
+                self._lost_fresh_entries.pop(key, None)       # the venue answered for this decision: nothing is lost
                 # Before the book is touched, so what is recorded is what the
                 # venue is left holding rather than what it briefly held.
                 order = self._cancel_remainder(order, result)
@@ -2989,6 +3017,9 @@ class Engine:
                 if not isinstance(exc, HostSleptError):
                     result.errors.append(
                         f"submit: {type(exc).__name__}: {exc}")
+                    if entry_read is not None and entry_read.action == "fresh":
+                        # Remembered whole, under its own key, for `_lost_fresh_retry` (verification B1).
+                        self._lost_fresh_entries[key] = intent
 
         self._gate_first_look(gate_first_seed, result, now, started)
         result.elapsed_s = time.monotonic() - started
@@ -9339,6 +9370,48 @@ class Engine:
         if type(mode) is str and mode in LONG_TERM_ENTRY_READ_MODES and mode != "off":
             return mode
         return "off"
+
+    def _prune_lost_fresh_entries(self) -> None:
+        """Forget the lost fresh entries the adapter no longer holds (the reconcile that opens the cycle settled them),
+        so the memory of a settled order does not outlive it. Never raises: a fault leaves the memory as it was."""
+        try:
+            rereads = getattr(self.broker, "rereads_rather_than_places", None)
+            for lost_key in list(self._lost_fresh_entries):
+                if rereads is None or not rereads(lost_key):
+                    self._lost_fresh_entries.pop(lost_key, None)
+        except Exception:
+            log.exception("entry read: the lost fresh entries could not be pruned")
+
+    def _lost_fresh_retry(self, intent: OrderIntent, offered_this_tick: set[str]) -> tuple[str, OrderIntent] | None:
+        """The lost decision to re-read in place of ``intent``, as ``(its key, its intent)``, or ``None``.
+
+        Called by :meth:`tick` for a ``long_term`` BUY that :meth:`_lost_order_on` held. ``None`` unless this process
+        sent an entry on the same contract priced off a fresh read and its ``submit`` raised "outcome unknown"
+        (:attr:`_lost_fresh_entries`), the adapter still says that key would only be RE-READ
+        (``rereads_rather_than_places``: nothing is placed), and the key was not already offered in this cycle. An
+        entry whose key the adapter no longer holds (the reconcile settled it) is forgotten here. Entries priced off
+        the chain row keep the old road (their key is the candidate's own: ``_lost_order_on`` lets it through).
+        Never raises: a fault holds the candidate, as before."""
+        try:
+            if not self._lost_fresh_entries or (intent.meta or {}).get("strategy") != LONG_TERM:
+                return None
+            rereads = getattr(self.broker, "rereads_rather_than_places", None)
+            if rereads is None:
+                return None
+            wanted = {leg.quote.occ_symbol.replace(" ", "").upper() for leg in intent.legs if leg.side is Side.BUY}
+            for lost_key, lost_intent in list(self._lost_fresh_entries.items()):
+                lost_occ = lost_intent.legs[0].quote.occ_symbol.replace(" ", "").upper()
+                if lost_occ not in wanted:
+                    continue
+                if not rereads(lost_key):
+                    self._lost_fresh_entries.pop(lost_key, None)      # settled: nothing left to re-read
+                    continue
+                if lost_key in offered_this_tick:
+                    return None
+                return lost_key, lost_intent
+        except Exception:
+            log.exception("entry read: the lost fresh entry could not be looked up; the candidate stays held")
+        return None
 
     def _entry_is_a_reread(self, key: str) -> bool:
         """Would the adapter, asked to submit this key, only RE-READ a lost order of this very decision? Then
