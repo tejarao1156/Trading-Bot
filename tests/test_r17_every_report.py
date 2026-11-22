@@ -126,6 +126,17 @@ def test_a_later_report_got_no_same_day_cutoff_after_he_renewed_the_allowance():
     assert checked > 6000
 
 
+def test_the_cutoff_was_read_on_the_utc_date_of_a_late_evening_report():
+    """A report at 20:30 ET is 01:30 UTC of the NEXT UTC date. The 14:00 ET cut-off belongs to the
+    report's Eastern date (section 1: the market's date is Eastern, never UTC); a cut-off built on
+    the UTC date would be a day late. A 16:05 report cannot show it: its UTC date is the same
+    until 19:00 ET (20:00 under EDT), so the sweep above passes on either clock."""
+    for day in (dt.date(2027, 1, 27), dt.date(2027, 6, 9), dt.date(2027, 11, 3)):   # EST and EDT
+        event = _report(day, hh=20, mm=30)
+        assert event.when.astimezone(dt.UTC).date() == day + dt.timedelta(days=1)
+        assert same_day_cutoff(event) == dt.datetime.combine(day, SAME_DAY_ENTRY_CUTOFF, tzinfo=ET)
+
+
 def test_a_report_inside_the_session_was_opened_by_the_renewal():
     """A report one minute before its own day's close is passed by a lot opened that morning, and
     no 14:00 cut-off describes it: it keeps the full blackout, for a 2027 date as for a 2026 one.
@@ -283,6 +294,17 @@ def _walk(rows: list[ScheduledEvent]):
             day += dt.timedelta(days=1)
 
 
+def _sessions(start: dt.date, end: dt.date):
+    """Three minutes of every session day from ``start`` to ``end``: the days between the windows,
+    where the spanning half of R17 (a contract that lives through the next report) decides."""
+    day = start
+    while day <= end:
+        if is_trading_day(day):
+            for hh, mm in ((9, 31), (12, 0), (15, 45)):
+                yield _at(day, hh, mm)
+        day += dt.timedelta(days=1)
+
+
 def _prod_oracle(now: dt.datetime, expiry: dt.date, schedule) -> bool:
     """What a prod profile refuses, from the calendar alone and with no same-day idea in it: any
     earnings, deliveries or macro window that contains ``now``; a calendar that cannot answer;
@@ -296,12 +318,24 @@ def _prod_oracle(now: dt.datetime, expiry: dt.date, schedule) -> bool:
     return expiry >= coverage.event.when.astimezone(ET).date()
 
 
+WALKED_AT_LEAST = 1500
+"""What the prod walk below really covers (R17 verdicts: points x two contracts), measured when the
+test was written and rounded down. The first version asserted "more than 1,500" over a walk that
+yielded 960, and the hand-off said "about 3,000": neither was true. The bound is the walk's own size:
+a shrinking walk fails here and does not pass in silence."""
+
+
 @pytest.mark.parametrize("asked", [None, "same_day"], ids=["the prod default", "same_day asked"])
 def test_the_renewal_opened_a_prod_profile(asked):
     """A prod profile, or a line that asks it for ``same_day``, runs the full blackout at every
-    minute of every window from now to the Q1 report: R17's decision is what the calendar alone
-    says it is. The walk covers the Q4 window, the Q1 deliveries window and the Q1 earnings window,
-    each with a contract that expires the next day and one that lives through the next report."""
+    walked minute from now to the Q1 report: R17's decision is what the calendar alone says it is.
+    The walk has two parts. (1) The days around every window of the four Tesla rows from 23 Nov
+    2026 on (the Q4 window, the Q4 and Q1 deliveries windows, the Q1 window): every 15 minutes of a
+    session and the edges (09:30, 13:30, 14:00, 15:30, 15:40, 16:05, 16:06). (2) Three minutes of
+    every session day from 23 Nov 2026 to 30 Apr 2027 (the days between the windows, where the
+    spanning half decides). Each point is asked with a contract that expires the next day and one
+    that lives through the next report (60 days out): ``WALKED_AT_LEAST`` verdicts, each compared
+    with an oracle that has no same-day idea in it."""
     config = _prod(asked)
     assert config["earnings_blackout_mode"] == "full", "enforce_profile left the key open on prod"
     assert earnings_blackout_mode(config) == "full"
@@ -309,8 +343,9 @@ def test_the_renewal_opened_a_prod_profile(asked):
             and e.when >= _at(dt.date(2026, 11, 23), 0)]
     assert len(rows) >= 4
     schedule = _q4_confirmed_schedule()
+    points = sorted({*_walk(rows), *_sessions(dt.date(2026, 11, 23), dt.date(2027, 4, 30))})
     walked = refused = 0
-    for at in _walk(rows):
+    for at in points:
         if not is_trading_day(at.astimezone(ET).date()):
             continue
         for expiry in (at.astimezone(ET).date() + dt.timedelta(days=1),
@@ -320,7 +355,8 @@ def test_the_renewal_opened_a_prod_profile(asked):
             assert (not verdict.passed) == want, (at, expiry, verdict.detail)
             walked += 1
             refused += int(want)
-    assert walked > 1500 and refused > 300, (walked, refused)
+    assert walked >= WALKED_AT_LEAST and refused > 300, (walked, refused)
+    print(f"prod walk: {walked} R17 verdicts, {refused} refused, 0 differences from the oracle")
 
 
 def test_a_prod_profile_read_the_boot_line_of_a_paper_one():
