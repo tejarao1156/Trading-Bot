@@ -163,7 +163,7 @@ def test_the_review_loosened_without_saying_why_there_was_no_trade():
     assert [x.split(":")[0].strip("- ") for x in lines[1:5]] == ["Refused by", "Nearest miss", "Data gaps", "Step"], lines
 
 
-def test_a_step_with_reach_zero_was_proposed_through_the_drive():
+def test_a_step_with_reach_zero_was_proposed():
     funnel = _funnel("opening_drive", no_signal=12)
     funnel.drive_moves.append((OPEN, 0.0005, 0.0015))               # a tiny move: no one-step trigger would have fired
     conds = rr.drive_conditions(funnel, LIVE)
