@@ -56,6 +56,8 @@ __all__ = [
     "HELD_WATCH_MODES",
     "HELD_WATCH_RANGES",
     "HELD_WATCH_ROLLBACK",
+    "LONG_TERM_ONE_SIDE_PINNED",
+    "LONG_TERM_ONE_SIDE_ROLLBACK",
     "LONG_TERM_PINNED",
     "LONG_TERM_RANGES",
     "LONG_TERM_ROLLBACK",
@@ -1852,6 +1854,15 @@ DEFAULTS: dict[str, Any] = {
     # (`LONG_TERM_SAME_DAY_ROLLBACK`; `standing_rollback_rows` keeps it), then a restart. The key
     # is NEW: no stale settings row can outrank it.
     "long_term_same_day_only": True,
+    # --- LONG-TERM-ONE-SIDE (wave 3, plan row 18; R22) --- no opposite-side `long_term` lot while one is
+    # held: `tbot.risk.rules.r22_long_term_one_side` refuses a `long_term` call while a `long_term` put lot
+    # is open and the reverse (a second lot on the same side stays allowed). It only refuses, so it holds on
+    # EVERY profile: `LONG_TERM_ONE_SIDE_PINNED` holds a prod profile (or any real-money venue's credentials)
+    # at True (moot while `long_term_enabled` is pinned off there). Not paper-only. Rollback is one row to SET,
+    # not clear: `long_term_one_side_only` false (`LONG_TERM_ONE_SIDE_ROLLBACK`; `standing_rollback_rows`
+    # keeps it), then a restart (the configuration is read once at boot). The key is NEW: no stale settings
+    # row can outrank it.
+    "long_term_one_side_only": True,
     # --- TIER-PROMOTION (5 Nov 2026) --- docs/audit/research/dashboard-and-shadow-learning-
     # redesign-2026-11-05.md section 6. The operator: "right now one thing is working good
     # [long_term], so you'll be having that in the ... paper money, apart from it, everything
@@ -3264,6 +3275,27 @@ going back. :func:`standing_rollback_rows` names it so :mod:`tbot.storage.config
 Only a paper profile can hold it (see :data:`LONG_TERM_SAME_DAY_PINNED`). Then a restart.
 """
 
+LONG_TERM_ONE_SIDE_PINNED: dict[str, Any] = {"long_term_one_side_only": True}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (LONG-TERM-ONE-SIDE, wave 3).
+
+Like :data:`LONG_TERM_SAME_DAY_PINNED`, this holds the rule ON: R22 (``tbot.risk.rules.r22_long_term_one_side``)
+only refuses an entry, never adds one, so ``True`` is the safe value for any real money, and R22 is NOT a paper-only
+rule. It is moot today (``long_term_enabled`` is already pinned OFF on prod); it is defence in depth, so that enabling
+the strategy on a real-money venue later cannot buy both sides through a settings row or a ``TBOT_*`` line. A separate
+dict from :data:`PROD_PINNED` for the reason :data:`LONG_TERM_PINNED` is. :func:`enforce_profile` applies it after the
+environment AND after the settings table, judged with ``is not`` so a ``0``, a string or ``None`` is replaced by the
+real boolean.
+"""
+
+LONG_TERM_ONE_SIDE_ROLLBACK: dict[str, Any] = {"long_term_one_side_only": False}
+"""The one row that lets ``long_term`` hold both sides again (LONG-TERM-ONE-SIDE).
+
+A row to **keep**, not to clear: the built-in default (``True``) IS the paper decision, so deleting the ``False`` row
+re-seeds ``True`` and silently undoes the rollback. The key is NEW, so no old default can have seeded a stale ``False``.
+:func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it. Only a paper profile can hold it
+(see :data:`LONG_TERM_ONE_SIDE_PINNED`). Then a restart: the configuration is read once at boot.
+"""
+
 PAPER_LOSS_HALTS_PINNED: dict[str, Any] = {"paper_loss_halts_enabled": True}
 """Keys a PROD profile runs at exactly this value, whatever any source says
 (PAPER-LOSS-HALTS-OFF, 18 Nov 2026).
@@ -4309,6 +4341,10 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # back.
     kept |= frozenset(k for k, v in LONG_TERM_SAME_DAY_ROLLBACK.items()
                       if k in rows and rows[k] is v)
+    # LONG-TERM-ONE-SIDE (wave 3): the way back is one row (set to False), a NEW key with no stale seeded
+    # copy; a bare `--apply` would delete it and re-seed True under the rollback. A bool only, judged with `is`.
+    for rollback in (LONG_TERM_ONE_SIDE_ROLLBACK,):
+        kept |= frozenset(k for k, v in rollback.items() if k in rows and rows[k] is v)
     # PAPER-LOSS-HALTS-OFF (18 Nov 2026): the way back is one row per switch (each set to True), both
     # NEW keys with no stale seeded copy; a bare `--apply` would delete either and re-seed the paper
     # default (False) under the rollback. A bool only, judged with `is`, so a `1` is not the
@@ -4742,6 +4778,14 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r would carry a long-term lot overnight; using %r. Only a paper "
                     "profile may carry a long-term lot overnight", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # LONG-TERM-ONE-SIDE (wave 3): R22 only refuses an entry, so a prod profile (or any real-money
+        # venue's credentials) holds it ON at every door, judged with `is not`.
+        for key, pinned in LONG_TERM_ONE_SIDE_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r would let long_term hold both sides; using %r. The one-side rule "
+                    "holds on every profile", key, cfg[key], pinned)
                 cfg[key] = pinned
         # PAPER-LOSS-HALTS-OFF (18 Nov 2026): the three loss halts and R7 are off on the PAPER
         # account only. A prod profile (or any real-money venue's credentials) holds both

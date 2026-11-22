@@ -75,6 +75,10 @@ __all__ = [
 
 SCHEMA_VERSION = 1
 
+TEMPLATE_VOCABULARY = 1
+"""The version ``rule_loop.py new`` writes: the OLDEST that can say what the template says, so a file nobody
+changed is readable by the oldest code that knows the format. A rule that needs version 2 says so itself."""
+
 FIELDS: Mapping[str, tuple[str, ...]] = {
     "header": ("schema", "vocabulary", "rule_id", "version", "parent", "origin", "hypothesis",
                "stated_reason", "status_wanted", "operator_words", "paper_setting",
@@ -456,13 +460,17 @@ def _instrument(c: _Check, raw: Any, direction: str | None) -> dict[str, Any] | 
     return out
 
 
-def _rung(c: _Check, raw: Any, where: str) -> dict[str, Any] | None:
+def _rung(c: _Check, raw: Any, where: str, version: int = 1) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         c.bad(where, f"must be an object, found {type(raw).__name__}")
         return None
     kind = raw.get("kind")
     if not isinstance(kind, str) or kind not in vocab.RUNG_KINDS:
         c.bad(f"{where}.kind", f"{kind!r} is not one of {sorted(vocab.RUNG_KINDS)}")
+        return None
+    since = vocab.RUNG_SINCE.get(kind, 1)
+    if since > version:
+        c.bad(f"{where}.kind", f"{kind!r} needs vocabulary {since}, and this file says vocabulary {version}")
         return None
     param, grid = vocab.RUNG_KINDS[kind]
     extra = sorted(set(raw) - {"kind", param})
@@ -473,7 +481,9 @@ def _rung(c: _Check, raw: Any, where: str) -> dict[str, Any] | None:
         c.bad(f"{where}.{param}", "required field is missing")
         return None
     value = raw[param]
-    if isinstance(grid[0], int) and not isinstance(grid[0], bool):       # a whole-number grid
+    if param == "profile":                                               # a named profile: text, on the grid
+        ok = isinstance(value, str) and value in grid
+    elif isinstance(grid[0], int) and not isinstance(grid[0], bool):     # a whole-number grid
         ok = type(value) is int and value in grid
     else:
         ok = (value == "base" and "base" in grid) or (
@@ -483,7 +493,7 @@ def _rung(c: _Check, raw: Any, where: str) -> dict[str, Any] | None:
         c.bad(f"{where}.{param}", f"{value!r} is not on the grid of a {kind} rung: "
               f"{list(grid)} (refused, not snapped to the nearest)")
         return None
-    if isinstance(grid[0], int) and not isinstance(grid[0], bool):
+    if param == "profile" or (isinstance(grid[0], int) and not isinstance(grid[0], bool)):
         return {"kind": kind, param: value}
     return {"kind": kind, param: value if isinstance(value, str) else float(value)}
 
@@ -522,7 +532,7 @@ def _on_target(c: _Check, raw: Any, rungs: list[dict[str, Any]]) -> str | None:
     return f"hold_while({cond['feature']} {cond['op']} {_render_value(cond['value'])})"
 
 
-def _exit(c: _Check, raw: Any) -> dict[str, Any] | None:
+def _exit(c: _Check, raw: Any, version: int = 1, base: str | None = None) -> dict[str, Any] | None:
     node = c.obj(raw, "exit", "exit")
     if node is None:
         return None
@@ -547,7 +557,7 @@ def _exit(c: _Check, raw: Any) -> dict[str, Any] | None:
             c.bad("exit.rungs", f"{len(raw_rungs)} rungs; at most 3 are allowed")
         else:
             for i, item in enumerate(raw_rungs):
-                rung = _rung(c, item, f"exit.rungs[{i}]")
+                rung = _rung(c, item, f"exit.rungs[{i}]", version)
                 if rung is not None:
                     rungs.append(rung)
             kinds = [r["kind"] for r in rungs]
@@ -565,11 +575,51 @@ def _exit(c: _Check, raw: Any) -> dict[str, Any] | None:
             out["agree"] = node["agree"]
     if "on_target" in node:
         out["on_target"] = _on_target(c, node["on_target"], rungs)
+    _floor_ride_rules(c, out, base)
     if out.get("overnight") is False and isinstance(out.get("max_hold_minutes"), int) \
             and out["max_hold_minutes"] > SESSION_MINUTES:
         c.bad("exit.overnight", f"overnight is false but max_hold_minutes is "
               f"{out['max_hold_minutes']}, more than one session of {SESSION_MINUTES}")
     return out
+
+
+def _oldest_version(exit_: Mapping[str, Any]) -> int:
+    """The oldest vocabulary version that can say what ``exit_`` says: the newest ``RUNG_SINCE`` among its rungs
+    (1 when none of them is newer than version 1)."""
+    rungs = exit_.get("rungs")
+    kinds = [r.get("kind") for r in rungs if isinstance(r, Mapping)] if isinstance(rungs, list) else []
+    return max([1, *(vocab.RUNG_SINCE.get(kind, 1) for kind in kinds)])
+
+
+def _floor_ride_rules(c: _Check, out: Mapping[str, Any], base: str | None) -> None:
+    """What a ``floor_ride`` rung needs around it (vocabulary 2). It rides past the base's own take-profit, so
+    the rule needs a ``target`` rung of ``"base"`` (R6 and the picker still read +15% as live does), it sells
+    the same day, it does not also hold past the target, and it is the ``long_term`` exit."""
+    rungs = out.get("rungs")
+    if not isinstance(rungs, list) or not any(r.get("kind") == "floor_ride" for r in rungs):
+        return
+    others = sorted({str(r.get("kind")) for r in rungs} - {"target", "floor_ride"})
+    if others:
+        # 22 Nov review, S4: in the replay the ride's HOLD is returned before the trend and give-back code, so a
+        # give_back or trend_turn rung beside it would act only between +10% and +15% and never above the target
+        # while the ride is armed. Nobody specified that, so the combination is refused, not run.
+        c.bad("exit.rungs", f"a floor_ride rule has only a 'target' rung and the floor_ride rung: {others} beside it "
+              "would act in ways nobody specified (the ride decides what happens above its floor)")
+    target = [r for r in rungs if r.get("kind") == "target"]
+    if not target:
+        c.bad("exit.rungs", "a floor_ride rung rides past the target, so the exit block needs a 'target' rung")
+    elif target[0].get("fraction") != "base":
+        c.bad("exit.rungs", "a floor_ride rung rides past the base's own take-profit: its target rung must be "
+              "'base' (the profile's numbers assume the live 15%), not "
+              f"{target[0].get('fraction')!r}")
+    if out.get("overnight") is not False:
+        c.bad("exit.overnight", "a floor_ride rule sells the same day (the ride never passes 15:40): overnight "
+              "must be false")
+    if out.get("on_target") not in (None, "sell"):
+        c.bad("exit.on_target", "a floor_ride rule may not also use hold_while: both would decide what happens "
+              "at the target")
+    if base is not None and base != "long_term":
+        c.bad("exit.rungs", f"floor_ride is a rung of the long_term exit; this rule's entry.base is {base!r}")
 
 
 def _risk(c: _Check, raw: Any) -> dict[str, Any] | None:
@@ -813,9 +863,12 @@ def _validate(raw: dict[str, Any], frozen: FrozenConfig | None,
 
     if node.get("schema") != SCHEMA_VERSION or isinstance(node.get("schema"), bool):
         c.bad("schema", f"{node.get('schema')!r} is not the format version {SCHEMA_VERSION}")
-    if node.get("vocabulary") != vocab.VOCABULARY_VERSION or isinstance(node.get("vocabulary"), bool):
-        c.bad("vocabulary", f"{node.get('vocabulary')!r} is not a vocabulary version this code "
-              f"knows (it knows {vocab.VOCABULARY_VERSION})")
+    file_version = node.get("vocabulary")
+    if file_version not in vocab.VOCABULARY_VERSIONS or isinstance(file_version, bool) \
+            or type(file_version) is not int:
+        c.bad("vocabulary", f"{file_version!r} is not a vocabulary version this code "
+              f"knows (it knows {', '.join(str(v) for v in vocab.VOCABULARY_VERSIONS)})")
+        file_version = None
     if "rule_id" in node and rule_id is None:
         c.bad("rule_id", f"{rule_id_raw!r} must be 1 to 64 characters of a-z, 0-9, _, @ or -, "
               "starting with a letter or digit")
@@ -875,7 +928,16 @@ def _validate(raw: dict[str, Any], frozen: FrozenConfig | None,
             instrument = _instrument(c, value, direction)
         else:
             risk = _risk(c, value)
-    exit_ = _exit(c, node.get("exit")) if "exit" in node else None
+    exit_ = _exit(c, node.get("exit"), file_version or 1, base) if "exit" in node else None
+    if file_version is not None and exit_ is not None:
+        needed = _oldest_version(exit_)
+        if file_version > needed:
+            # 22 Nov review, S5: the version is in the hash, so a v2 copy of a v1 rule would register beside it
+            # (two slots, two trials, one piece of evidence judged twice). The oldest version that can say what
+            # the file says is the only one accepted, as the template writes it.
+            c.bad("vocabulary", f"vocabulary {file_version} is more than this rule says: nothing in it needs "
+                  f"more than vocabulary {needed}, so write it as vocabulary {needed} (one rule has one hash; a "
+                  "copy under another version would be registered and judged twice)")
 
     # frozen config: written by the loop, never by hand. Rebuilt FIRST on a read-back, so that
     # everything below is judged against the freeze the rule was registered under and not
@@ -930,7 +992,7 @@ def _validate(raw: dict[str, Any], frozen: FrozenConfig | None,
 
     # dead families: a rule in one needs a stated reason.
     normalised: dict[str, Any] = {
-        "schema": SCHEMA_VERSION, "vocabulary": vocab.VOCABULARY_VERSION, "rule_id": rule_id,
+        "schema": SCHEMA_VERSION, "vocabulary": file_version, "rule_id": rule_id,
         "version": version, "parent": parent, "origin": origin, "hypothesis": hypothesis,
         "stated_reason": stated, "status_wanted": status, "operator_words": words,
         "paper_setting": paper, "entry": entry, "instrument": instrument, "exit": exit_,
@@ -961,7 +1023,7 @@ def template(name: str) -> dict[str, Any]:
         raise ValueError(f"{name!r} is not a usable rule id: 1 to 64 characters of a-z, 0-9, _, "
                          "@ or -, starting with a letter or digit")
     return {
-        "schema": SCHEMA_VERSION, "vocabulary": vocab.VOCABULARY_VERSION, "rule_id": name,
+        "schema": SCHEMA_VERSION, "vocabulary": TEMPLATE_VOCABULARY, "rule_id": name,
         "version": 1, "parent": None, "origin": "claude",
         "hypothesis": "TODO: say, in one or two sentences, what this rule tests and why.",
         "stated_reason": None, "status_wanted": "observed", "operator_words": None,

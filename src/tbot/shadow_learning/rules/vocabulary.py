@@ -20,6 +20,12 @@ never becomes a default value.
 **Adding a feature is a code task**: its source, its grid and its test. A new vocabulary
 version counts as a trial (``VOCABULARY_VERSION``).
 
+**Version 2 (21 Nov 2026, L3-3)** adds ONE rung kind, ``floor_ride`` (see :data:`RUNG_KINDS`), for the
+shadow arm ``long_term@floor_ride``. The validator accepts versions 1 and 2
+(:data:`VOCABULARY_VERSIONS`) and **a file keeps the version it names**: a v1 file normalises to v1, so
+its hash does not change; a rung that is newer than the file's version is refused. The trial of the new
+version is the one registration of the arm that needs it, not a second one.
+
 **Dead families** are named in a JSON file the operator keeps beside the research ledger
 (``dead-families/1``, see :func:`load_dead_families`); the predicate that says whether a rule is
 in one lives HERE, in code, keyed by the family's id (:data:`DEAD_FAMILY_MATCH`), because a rule
@@ -40,12 +46,15 @@ from tbot.shadow_learning.rules.frozen import FrozenConfig, FrozenConfigError
 __all__ = [
     "BASES", "CONTROL_RULE_IDS", "DEAD_FAMILIES_FORMAT", "DEAD_FAMILY_MATCH", "DIRECTIONS",
     "FEATURES", "MACHINE_ORIGINS", "MODEL_ORIGINS", "NOT_EXPRESSIBLE", "ORIGINS", "PAPER_SETTING_KEYS",
-    "REFUSED_BASES", "RUNG_KINDS", "SIDES", "STATUSES", "VOCABULARY_VERSION", "DeadFamilies",
-    "Feature", "load_dead_families",
+    "REFUSED_BASES", "RUNG_KINDS", "RUNG_SINCE", "SIDES", "STATUSES", "VOCABULARY_VERSION",
+    "VOCABULARY_VERSIONS", "DeadFamilies", "Feature", "load_dead_families",
 ]
 
-VOCABULARY_VERSION = 1
-"""The version of these lists. A rule file names the version it was written against."""
+VOCABULARY_VERSIONS = (1, 2)
+"""The versions this code reads. A rule file names the version it was written against and keeps it."""
+VOCABULARY_VERSION = 2
+"""The newest version. A rule that uses nothing newer than version 1 may still say 1 (``rule_loop.py new``
+writes 1, the oldest version that can say what its template says)."""
 
 ORIGINS = ("operator", "claude", "model", "learner", "council")
 MACHINE_ORIGINS = ("model", "learner", "council")
@@ -102,6 +111,7 @@ RUNG_KINDS: Mapping[str, tuple[str, tuple[Any, ...]]] = MappingProxyType({
     "give_back": ("fraction", (0.10, 0.15, 0.20, 0.25, 0.30, 0.40, 0.50)),
     "decay_budget": ("per_day", (0.25, 0.50, 0.75, 1.0, 1.3)),
     "target": ("fraction", ("base", 0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.40, 0.50)),
+    "floor_ride": ("profile", ("g1",)),
 })
 """The exit rungs a rule may use, each with its one parameter and that parameter's grid.
 
@@ -109,7 +119,17 @@ RUNG_KINDS: Mapping[str, tuple[str, tuple[Any, ...]]] = MappingProxyType({
 against the lot. ``give_back``: sell when the bid falls ``fraction`` of the peak gain below
 the peak. ``decay_budget``: sell when time decay costs more than ``per_day`` of the premium a
 day. ``target``: sell at a gain of ``fraction`` of the price paid; ``"base"`` means the base
-strategy's own take-profit, as the frozen config states it."""
+strategy's own take-profit, as the frozen config states it.
+
+``floor_ride`` (vocabulary 2): the ``long_term`` exit with a floor and a ride, a named profile of fixed numbers
+(``research/floor_ride.py``, profile ``g1``: once a fresh printed bid has been +12%, sell at +8%; at +15% do
+not sell, and once armed sell at +10% or on a 5-minute-bar break; the 15:40 sale stays last). It rides past
+the ``target`` rung, so a rule that uses it must carry a ``target`` rung of ``"base"``, sells the same day
+(``overnight`` false), may not use ``hold_while``, and has the ``long_term`` base. The profile's numbers are
+code, not rule fields: a second set of numbers is a new profile, a new code change and a new trial."""
+
+RUNG_SINCE: Mapping[str, int] = MappingProxyType({"floor_ride": 2})
+"""The vocabulary version each rung kind first appeared in; a kind not listed is version 1."""
 
 
 @dataclass(frozen=True)

@@ -178,6 +178,7 @@ from tbot.engine import (
 from tbot.learning import shadow as shadow_loop
 from tbot.learning.desk_shadow_bar_boot import report_desk_shadow_bar
 from tbot.learning.earned import earned_confidence
+from tbot.learning.long_term_entry_boot import report_long_term_one_side
 from tbot.learning.long_term_same_day_boot import report_long_term_same_day
 from tbot.learning.loop import LearningLoop
 from tbot.learning.paper_loss_halts_boot import report_paper_loss_switches
@@ -13218,6 +13219,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # LONG-TERM-SAME-DAY (18 Nov 2026): the same-day sale's switch, with its value and its source.
     # Never raises (it logs its own failure), like the reports around it.
     report_long_term_same_day(config, _built_in, _settings_rows, _merged_env)
+    # LONG-TERM-ONE-SIDE (wave 3): one line, the value and where it came from.
+    report_long_term_one_side(config, _built_in, _settings_rows, _merged_env)
     # PAPER-LOSS-HALTS-OFF (18 Nov 2026): the two paper-loss switches (the three halts; R7 for
     # long_term), the rules each covers, "off on paper" or "on", with value and source. Never raises.
     report_paper_loss_switches(config, _built_in, _settings_rows, _merged_env)

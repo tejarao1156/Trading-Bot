@@ -9,7 +9,13 @@ from enum import StrEnum
 
 from tbot.data.chain import OptionQuote
 
-__all__ = ["AccountState", "Leg", "OrderIntent", "OrderType", "Side"]
+__all__ = ["UNKNOWN_RIGHT", "AccountState", "Leg", "OrderIntent", "OrderType", "Side"]
+
+UNKNOWN_RIGHT = "?"
+"""The member of :attr:`AccountState.long_term_open_rights` for an open ``long_term`` lot whose option right
+could not be read from its OCC symbol (LONG-TERM-ONE-SIDE, wave 3). Unknown is not "no lot": R22 refuses
+every ``long_term`` buy while one is held. One literal for the producer (``Engine._account_state``), the
+rule and the replays."""
 
 
 class Side(StrEnum):
@@ -245,6 +251,27 @@ class AccountState:
     Guarded by
     ``test_no_account_state_producer_on_the_trading_path_leaves_r2_blind``.
     """
+
+    long_term_open_rights: frozenset[str] = frozenset()
+    """The option rights, ``"C"`` and ``"P"``, of every currently-OPEN long-term lot, and :data:`UNKNOWN_RIGHT`
+    for a lot whose right could not be read (LONG-TERM-ONE-SIDE, wave 3, row 18).
+
+    R22's own input: "no opposite-side lot while one is held". A set of sides, because R22 asks which sides are
+    held and not how much: how much is :attr:`long_term_open_cost`'s question (R21). Filled in the same pass
+    over the book as that sum, by ``Engine._account_state``, so the two always describe the same lots: a lot
+    counts in both or in neither, and the one hook that says which lots are long-term's own
+    (``Engine._counts_in_the_long_term_envelope``) is asked once per lot. The right is read from the lot's OCC
+    symbol, never from the log's own ``side`` string, so a lot the hook cannot classify (it raised) still has a
+    side; an unreadable OCC symbol is :data:`UNKNOWN_RIGHT`, not nothing.
+
+    Read fresh for every candidate, never once per tick (CLAUDE.md section 4): a lot sold or filled earlier in
+    the same cycle is in or out of this set before the next candidate is judged.
+
+    Defaulted to the empty set so every EXISTING ``AccountState`` construction (the Lab, the replays, every test
+    fixture that does not name it) is unchanged: empty means "no long-term lot is held", which is true of every
+    producer that has no long-term lots. Producers: ``Engine._account_state`` (the trading path) and, for the
+    rule loop's replay of a ``long_term`` rule, ``tbot.research.intraday_exit_replay._ReplayBook.account_state``
+    (given the rights of the rule's own open lots by ``shadow_learning.rules.research.replay._account``)."""
 
     def held_cost(self, occ: str) -> float | None:
         """Dollars of cost basis already committed to ``occ``.

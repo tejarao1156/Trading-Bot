@@ -182,7 +182,7 @@ def test_the_note_listed_a_seed_that_is_not_there_or_missed_one():
     assert named <= set(SEEDS) | {"signal_desk@trendhold"}, named - set(SEEDS)
     for name in (*CANDIDATES, "opening_drive@trendhold", "macd_rsi@trendhold", *DESK_TRENDHOLD):
         assert name in note, name
-    assert "18 files" in note and len(SEEDS) == 18
+    assert f"({len(SEEDS)} files)" in note, "the note counts a different number of files than the folder"
 
 
 def test_the_note_did_not_say_why_candidates_4_to_7_are_not_seeded():
@@ -195,3 +195,23 @@ def test_the_note_did_not_say_why_candidates_4_to_7_are_not_seeded():
 
 def test_the_note_claimed_a_finding():
     assert "Nothing in this note is a finding" in _note()
+
+
+def test_the_seed_notes_counted_a_different_number_of_files_than_the_folder():
+    """The table of the note sums to the folder: the groups' counts add up to the number of files, and
+    the observed group says how many observed seeds there are (9 on 21 Nov 2026: 7 + the two arms)."""
+    note = _note()
+    observed = sum(1 for raw in SEEDS.values() if raw["status_wanted"] == "observed")
+    controls = sum(1 for raw in SEEDS.values() if raw["status_wanted"] == "control")
+    assert f"| Observed ({observed}) |" in note, observed
+    assert f"| Controls ({controls}) |" in note, controls
+
+
+def test_the_left_out_row_for_a_wider_stop_contradicted_a_seeded_arm():
+    """The left-out table said a wider stop for ``long_term`` was not seeded (the sign flips across
+    replay sets). On 21 Nov 2026 ``@stop25`` was seeded on the operator's word, as a hypothesis. The row
+    keeps its pinned words and now says so, so the note does not contradict the folder."""
+    note = _note()
+    left_out = note[note.index("## Left out, with the reason"):]
+    row = next(line for line in left_out.splitlines() if "Move caps, and a wider stop" in line)
+    assert "sign flips" in row and "long_term@stop25" in row, row

@@ -666,7 +666,8 @@ def test_a_refusal_has_no_rule_and_never_a_clamped_value():
 
 
 def test_the_vocabulary_version_a_rule_names_must_be_one_this_code_knows():
-    assert "vocabulary" in refusal(good_rule(vocabulary=2)).reason
+    # 21 Nov 2026 (L3-3): this code reads vocabularies 1 and 2, so the unknown one is 3
+    assert "vocabulary" in refusal(good_rule(vocabulary=3)).reason
     assert "schema" in refusal(good_rule(schema=2)).reason
 
 
