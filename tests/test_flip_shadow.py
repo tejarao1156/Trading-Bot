@@ -724,15 +724,52 @@ CAL_MACRO = (_cpi(dt.datetime(2027, 1, 13, 8, 30, tzinfo=ET)),
              _cpi(dt.datetime(2027, 3, 10, 8, 30, tzinfo=ET)))
 
 
-@pytest.mark.parametrize(("day", "stratum"), [
+# What the REAL calendars say about four sessions of October 2026, all of them in the past. A row
+# that reads where the real macro calendar ENDS does not belong here: 14 Dec 2026 read
+# ``event_status_unknown`` because the real macro calendar ended on 10 Dec, and went red the day the
+# BLS rows landed (DATA-4 review note N2). That case is built by hand below.
+REAL_CALENDAR_STRATA = [
     (dt.date(2026, 10, 6), "primary"),
     (dt.date(2026, 10, 14), "event_morning"),         # CPI 08:30
     (dt.date(2026, 10, 2), "event_morning"),          # the Q3 deliveries release, 09:01
     (dt.date(2026, 10, 20), "r17"),                   # inside the earnings blackout
-    (dt.date(2026, 12, 14), "event_status_unknown"),  # the macro calendar ended on 10 Dec
-])
+]
+
+
+@pytest.mark.parametrize(("day", "stratum"), REAL_CALENDAR_STRATA)
 def test_a_cpi_morning_was_pooled_with_ordinary_mornings(day, stratum):
     assert fs.stratum_of(day) == stratum
+
+
+def _the_bls_rows_of_2027():
+    """Hand-built stand-ins for the rows a person adds when the BLS pages are read: one CPI row
+    and one jobs report row in January 2027, both confirmed."""
+    return [
+        ev.ScheduledEvent("CPI Jan 2027", dt.datetime(2027, 1, 13, 8, 30, tzinfo=ET), "macro",
+                          source="test stand-in for a BLS row", confirmed=True,
+                          blackout_before=dt.timedelta(minutes=30),
+                          blackout_after=dt.timedelta(minutes=30)),
+        ev.ScheduledEvent("jobs report Jan 2027", dt.datetime(2027, 1, 8, 8, 30, tzinfo=ET),
+                          "macro", source="test stand-in for a BLS row", confirmed=True,
+                          blackout_before=dt.timedelta(minutes=30),
+                          blackout_after=dt.timedelta(minutes=30)),
+    ]
+
+
+def test_a_flip_strata_row_went_red_when_the_bls_rows_landed(monkeypatch):
+    """DATA-4 review note N2: one row above expects ``event_status_unknown`` on 14 Dec 2026
+    because the REAL macro calendar ends on 10 Dec. That is true by design today and false the
+    day the 2027 BLS rows are added, so the repository's own refresh edit turned this file red
+    for a reason that has nothing to do with the flip shadow.
+
+    This lands the BLS rows in the real macro calendar, as the edit will, and asks every row of
+    ``REAL_CALENDAR_STRATA`` again. Each row must still hold, so a row that reads the end of the
+    real calendar cannot stay in that list."""
+    monkeypatch.setattr(ev, "MACRO_SCHEDULE", [*ev.MACRO_SCHEDULE, *_the_bls_rows_of_2027()])
+    for day, stratum in REAL_CALENDAR_STRATA:
+        assert fs.stratum_of(day) == stratum, (
+            f"{day}: {fs.stratum_of(day)!r}, not {stratum!r}, once the BLS rows are in the real "
+            f"macro calendar")
 
 
 def test_a_flip_early_close_or_covered_event_was_pooled_with_ordinary_mornings():
@@ -741,6 +778,19 @@ def test_a_flip_early_close_or_covered_event_was_pooled_with_ordinary_mornings()
     assert fs.stratum_of(dt.date(2026, 12, 15), tsla=tsla, macro=macro) == "primary"
     assert fs.stratum_of(dt.date(2027, 1, 13), tsla=tsla, macro=macro) == "event_morning"
     assert fs.stratum_of(dt.date(2027, 1, 25), tsla=tsla, macro=macro) == "r17"
+
+
+def test_a_flip_session_past_the_last_macro_row_was_read_from_the_real_calendar_end():
+    """The end-of-calendar case, on calendars built here. A session after the last macro row is
+    ``event_status_unknown`` (an uncovered calendar is never event-free); one more row after it
+    makes the same session ``primary``. Neither answer reads the real ``MACRO_SCHEDULE``, so adding
+    the BLS rows to it moves nothing in this test (DATA-4 review note N2)."""
+    tsla = list(CAL_EVENTS)
+    ends_on_10_dec = [_cpi(dt.datetime(2026, 12, 10, 8, 30, tzinfo=ET))]
+    day = dt.date(2026, 12, 14)
+    assert fs.stratum_of(day, tsla=tsla, macro=ends_on_10_dec) == "event_status_unknown"
+    one_more = [*ends_on_10_dec, _cpi(dt.datetime(2027, 1, 13, 8, 30, tzinfo=ET))]
+    assert fs.stratum_of(day, tsla=tsla, macro=one_more) == "primary"
 
 
 def test_a_flip_session_with_an_uncovered_calendar_was_counted_as_event_free():
