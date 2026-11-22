@@ -186,7 +186,8 @@ def report_long_term_entry_read(config: Mapping[str, Any], built_in: Mapping[str
                     "room, and each refusal says why.")
         cost = ("Cost: one option-snapshot request per allowed entry candidate each cycle, counted on the "
                 "shared request window (none when a breaker is open or the window is full); a re-send adds "
-                "one more request and one order-detail read.")
+                "one more request, one second look at the first order and the order-detail calls of its own "
+                "order (the sandbox allows 30 a minute).")
         reporting = (" This is a reporting process: it builds no in-cycle reader and sends no request; the "
                      "running service reads." if reader_built is False and read_only else "")
         line = (f"long_term: entry read ON, {mode}.{reporting} {what} {cost} Paper only, NOT a measured edge: a prod "
