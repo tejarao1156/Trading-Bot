@@ -736,6 +736,15 @@ JANUARY_EDIT_TURNS_RED = (
      "test_the_real_calendar_still_alarms_when_the_next_deliveries_date_passes_unconfirmed"),
     ("tests.test_the_deliveries_window_blocked_three_sessions",
      "test_the_calendar_alarms_for_deliveries_are_unchanged"),
+    # Verifier note N1 (21-22 Nov): three more. The first two type Wed 3 Feb 2027 as a blind
+    # calendar and go red on the MINIMAL edit (Q4 earnings confirmed at the same date); the third
+    # asserts the next report is exactly 27 Jan 16:05, so it goes red only if the date moves.
+    ("tests.test_r17_same_day_config",
+     "test_the_boot_line_named_an_event_when_the_calendar_was_blind"),
+    ("tests.test_the_r17_text_named_the_wrong_reason_for_the_full_blackout",
+     "test_a_blind_calendar_was_told_the_report_is_not_after_the_close"),
+    ("tests.test_the_r17_text_named_the_wrong_reason_for_the_full_blackout",
+     "test_the_r17_text_named_the_wrong_reason_for_the_full_blackout"),
 )
 # Test modules whose tests without arguments must survive it.
 JANUARY_EDIT_SURVIVORS_ELSEWHERE = (
@@ -820,12 +829,31 @@ def test_the_january_edit_turned_a_test_of_this_file_red():
     assert list(TSLA_SCHEDULE) == shipped, "the planted edit was not put back"
 
 
+_Q4_REPORT_PINNED = re.compile(
+    r"Q4 2026|2027, 1, 2[0-9]|2027, 2, [0-9]|2027-01-2|27 Jan 2027|28 Jan 2027|Jan 2027")
+
+
+def _modules_that_pin_the_q4_report() -> list[str]:
+    """The test modules (by dotted name) whose text types the Q4 report's date or name, found by
+    reading ``tests/``, plus the modules of ``JANUARY_EDIT_TURNS_RED``. This file is left out (it
+    would run itself). A module that pins the date in another spelling is not found."""
+    here = Path(__file__).resolve()
+    names = {module for module, _ in JANUARY_EDIT_TURNS_RED}
+    for path in sorted(here.parent.glob("test_*.py")):
+        if path == here or path.name == "test_the_expiry_tags.py":
+            continue                                    # itself; and the expiry labels
+        if _Q4_REPORT_PINNED.search(path.read_text(encoding="utf-8")):
+            names.add(f"tests.{path.stem}")
+    return sorted(names)
+
+
 def test_the_tests_the_january_edit_turns_red_are_the_ones_the_procedure_names():
     """The other direction. The existing tests that pin the Q4 rows as guesses DO go red at the
     edit; they are listed in ``JANUARY_EDIT_TURNS_RED`` and by name in the docstring of
     ``TSLA_SCHEDULE`` (step 5), so the person editing updates them instead of finding them. Each
     still goes red under the planted edit (a test made edit-proof leaves the list), and each is
-    named in the docstring."""
+    named in the docstring. In each listed module no other test without arguments goes red (the
+    first list held four and seven went red: verifier note N1)."""
     tree = ast.parse(EVENTS_FILE.read_text(encoding="utf-8"))
     flat = " ".join((_attribute_docstring(tree, "TSLA_SCHEDULE") or "").split())
     with _the_january_edit_planted():
@@ -843,3 +871,17 @@ def test_the_tests_the_january_edit_turns_red_are_the_ones_the_procedure_names()
             assert test_name in flat, (
                 f"the docstring of TSLA_SCHEDULE does not name {test_name}, which the January "
                 f"edit turns red")
+        # The other direction (verifier note N1). The list held four when seven went red, and the
+        # three it missed sat in two modules nobody had named. So the check does not stop at the
+        # modules of the list: it runs the tests without arguments of every test module that
+        # types the Q4 report's date or name, and no test outside the list may go red.
+        listed: dict[str, set[str]] = {}
+        for module_name, test_name in JANUARY_EDIT_TURNS_RED:
+            listed.setdefault(module_name, set()).add(test_name)
+        for module_name in _modules_that_pin_the_q4_report():
+            names = listed.get(module_name, set())
+            unlisted = {n: why for n, why in _failures(_tests_without_arguments(module_name)).items()
+                        if n not in names}
+            assert not unlisted, (
+                f"the January edit turns tests of {module_name} red that "
+                f"JANUARY_EDIT_TURNS_RED and the TSLA_SCHEDULE docstring do not name: {unlisted}")

@@ -659,14 +659,21 @@ and is not built.
    other dates), and add the rows after them, unconfirmed, each with its own source.
 5. Repeat each quarter on the 2nd to 4th: replace the next row in place, add the row after it.
    Then update this docstring and the tests that pin the old list. The January edit turns these
-   four red, because each pins a Q4 row as a guess, and
+   seven red, because each pins a Q4 row as a guess, and
    ``test_the_tests_the_january_edit_turns_red_are_the_ones_the_procedure_names`` checks this list:
    ``test_a_blind_calendar_refused_nothing_in_same_day_mode`` (tests/test_r17_same_day.py),
    ``test_the_deliveries_window_after_confirmation_is_unchanged`` and
    ``test_the_real_calendar_still_alarms_when_the_next_deliveries_date_passes_unconfirmed``
-   (tests/test_the_deliveries_calendar_confirmation.py), and
+   (tests/test_the_deliveries_calendar_confirmation.py),
    ``test_the_calendar_alarms_for_deliveries_are_unchanged``
-   (tests/test_the_deliveries_window_blocked_three_sessions.py). The tests of
+   (tests/test_the_deliveries_window_blocked_three_sessions.py),
+   ``test_the_boot_line_named_an_event_when_the_calendar_was_blind``
+   (tests/test_r17_same_day_config.py) and
+   ``test_a_blind_calendar_was_told_the_report_is_not_after_the_close`` and
+   ``test_the_r17_text_named_the_wrong_reason_for_the_full_blackout``
+   (tests/test_the_r17_text_named_the_wrong_reason_for_the_full_blackout.py). The first six go red
+   on the minimal edit (Q4 earnings confirmed at the same date); the seventh asserts the next
+   report is exactly 27 Jan 16:05, so it goes red only if the date moves. The tests of
    tests/test_the_tesla_calendar_past_28_jan_2027.py are written to survive the edit
    (``test_the_january_edit_turned_a_test_of_this_file_red`` plants it and runs them), but its
    Q1 pins (dates, ``confirmed`` false, the 8 Apr warning, the five April flatten days) move with
