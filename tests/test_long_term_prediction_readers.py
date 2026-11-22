@@ -256,8 +256,10 @@ REVIEWED_READERS: dict[str, tuple[str, str, dict[str, int]]] = {
     "src/tbot/storage/schema.sql": (
         OWNER,
         "Creates the table and its indexes. DDL only: it reads no row and gives no row a meaning, and "
-        "the column risk_allowed is where the 19 Nov 2026 break shows.",
-        {"names 'long_term_prediction' in a text file": 5},
+        "the column risk_allowed is where the 19 Nov 2026 break shows. Two more mentions since schema v24 "
+        "(W3-SCHEMA S3-0, joined 22 Nov 2026): comments of the new table long_term_gate_first say its "
+        "cycle_at is the same text as long_term_prediction.cycle_at, so the two tables join; still DDL, no read.",
+        {"names 'long_term_prediction' in a text file": 7},
     ),
     "src/tbot/storage/shadow.py": (
         OWNER,
