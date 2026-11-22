@@ -1,4 +1,9 @@
-"""DATA-DIR (21 Nov 2026, join note N5 of W2-RECORDS): no module falls back to the live data folder.
+"""DATA-DIR (21 Nov 2026, join note N5 of W2-RECORDS): the four modules below no longer fall back to the live data folder.
+
+NOT "no module": other places still name the folder as a default and are allow-listed with a reason in ``ALLOWED``
+(``data/webull_chain.py``, ``data/sources.py``, ``research/opra_cache.py``, ``rules/store.default_rules_root`` and the
+read-only panels of ``web/api.py``, ``web/macd_rsi_watch_view.py`` and ``web/rule_loop_view.py``), and ``scripts/`` is
+not scanned (``scripts/historical_event_study.py`` writes ``~/.trading-bot/event_study.json`` by default).
 
 The mistake. `config.get("data_dir") or str(Path.home() / ".trading-bot")` stood in four modules. A config with no
 `data_dir` (a test, a probe) wrote the nightly marker into the LIVE `~/.trading-bot/`: on 21 Nov at 14:29 ET a file
