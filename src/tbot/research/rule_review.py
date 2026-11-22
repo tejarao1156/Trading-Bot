@@ -634,25 +634,48 @@ OPERATOR_KINDS = ("retro", "hand", "auto")
 """Ledger kinds that record a change made OUTSIDE the review: a dated decision of the operator (`retro`), a diff the review found
 (`hand`) and a write of shadow auto-promotion (`auto`)."""
 
+TRIAL_ROWS_PROTECTED_FOR_EVER = False
+"""**The one constant behind the coordinator's reading of 22 Nov 2026 (option B), for the operator to confirm.** False: a change
+he decided BY NAME (a `hand` row, or a `retro` row with ``evidence["named_by_him"]``: the 44.3 of his line 12) is protected for ever, and
+every other outside change (the 18 Nov lenient trial rows, shadow auto-promotion's writes) is protected for the 10-session window like any
+other change. True: every outside change is protected for ever (option A, the first build of this round)."""
+
+
+def is_named_by_him(row: LedgerRow) -> bool:
+    """Whether ``row`` is a change the operator decided by name (protected for ever): a `hand` row (a change the settings record
+    shows with no ledger row of its own), a seed marked ``named_by_him``, or any row when :data:`TRIAL_ROWS_PROTECTED_FOR_EVER`."""
+    return TRIAL_ROWS_PROTECTED_FOR_EVER or row.kind == "hand" or row.evidence.get("named_by_him") is True
+
 
 def protected_by_hand(key: str, rows: Iterable[LedgerRow], settings: Mapping[str, Any], *, now_day: dt.date,
                       window: Sequence[dt.date] = ()) -> set[str]:
     """The directions (``"looser"``, ``"tighter"``) this review may NOT step ``key`` in, because the operator (or anyone else
-    outside the review) set it. **For ever, not for ten sessions** (fix round of 22 Nov 2026, S3): a hand change is never reversed
-    by this review. The LATEST such change of the key decides: the opposite of its direction is blocked; a change of unknown
-    direction blocks both. His own later change the other way moves the block with it. A value that stands in
-    `config.ACKNOWLEDGED_SHADOW_ROWS` with a dated reason and has no ledger row is the operator's decision too, direction unknown:
-    both are blocked (the 44.3 of 21 Nov 2026 19:00:26 ET). ``window`` is accepted for the old callers and is not used.
+    outside the review) set it. The LATEST protected change of the key decides: the opposite of its direction is blocked; a change of
+    unknown direction blocks both. A later change by him the other way moves the block with it.
 
-    **A consequence, said plainly:** the dated seeds of 18 Nov (the lenient trial settings he asked for at 14:18 ET) are changes by
-    hand too, so the review may not tighten those keys. The review reports the block; the operator lifts it with his word."""
+    **Two classes (the coordinator's reading of 22 Nov 2026, built as option B; reversible by :data:`TRIAL_ROWS_PROTECTED_FOR_EVER`,
+    for the operator to confirm in the morning).**
+
+    * A change he decided BY NAME is protected **for ever**: the 44.3 (his line 12, 21 Nov 19:00:26 ET: "Okay, I approve 1. ...
+      Okay, you can do it."), and any later change he makes by hand (a `hand` row, found by the settings diff).
+    * The 18 Nov lenient trial rows (and 19 Nov 06:17 ET, and shadow auto-promotion's writes) get the normal 10-session window. The
+      bot set them under his 18 Nov 14:18 ET words "and just try making the rules more lenient so that it trades will know which is
+      good and which is bad, right?" and "every day at the end of the day we'll make sure that we tune it": they are meant to be
+      tuned daily, so the review may tighten them once they leave the window (and inside it, only the opposite of its own direction is
+      blocked, as for any change). Protecting them for ever would stop the step aimed at the losses (his 19:44:20 ET "update the
+      parameters") on `signal_desk_macd_cross_floor`, the desk RSI lines and `macd_rsi_rsi_high`.
+
+    A value that stands in `config.ACKNOWLEDGED_SHADOW_ROWS` with a dated reason and has NO ledger row of any date is his decision too,
+    direction unknown: both directions are blocked. A key that has any outside row, in or out of the window, never falls back to it
+    (a trial row that left the window must not come back as an unbounded block). ``window`` is the 10 sessions that end at the run's day."""
     from tbot.config import ACKNOWLEDGED_SHADOW_ROWS
 
-    del window
     outside = [r for r in rows if r.key == key and r.kind in OPERATOR_KINDS and _row_day(r) <= now_day]
+    first = window[0] if window else now_day
+    eligible = [r for r in outside if is_named_by_him(r) or _row_day(r) >= first]
     blocked: set[str] = set()
-    if outside:
-        latest = max(outside, key=lambda r: (_row_day(r), r.proposed_at))
+    if eligible:
+        latest = max(eligible, key=lambda r: (_row_day(r), r.proposed_at))
         if latest.intent == "looser":
             blocked.add("tighter")
         elif latest.intent == "tighter":
@@ -661,7 +684,7 @@ def protected_by_hand(key: str, rows: Iterable[LedgerRow], settings: Mapping[str
             blocked.update(("looser", "tighter"))
         return blocked
     ack = ACKNOWLEDGED_SHADOW_ROWS.get(key)
-    if ack is not None and settings.get(key) == ack[0] and type(settings.get(key)) is type(ack[0]):
+    if not outside and ack is not None and settings.get(key) == ack[0] and type(settings.get(key)) is type(ack[0]):
         blocked.update(("looser", "tighter"))
     return blocked
 
@@ -907,13 +930,14 @@ def decide(strategy: str, *, today: DayPractice, conditions: Sequence[Condition]
 
 
 # --------------------------------------------------------------------------- 7. the seed, and the boot check
-def _seed(day: str, hhmm: str, strategy: str, key: str, old: float, new: float, intent: str, why: str) -> dict[str, Any]:
+def _seed(day: str, hhmm: str, strategy: str, key: str, old: float, new: float, intent: str, why: str, *,
+          named: bool = False) -> dict[str, Any]:
     stamp = dt.datetime.combine(dt.date.fromisoformat(day), dt.time.fromisoformat(hhmm), tzinfo=ET)
     return {"change_id": f"seed-{day}-{key}", "kind": "retro", "strategy": strategy, "key": key, "old": old, "new": new,
             "intent": intent, "looser_sign": er.LOOSER_SIGN.get(key), "condition": "operator decision", "reason": why,
             "expected_effect": "as he stated", "check_after_sessions": 1,
-            "rollback": f"python -m tbot.storage.config_sync --set {key}={old}", "evidence": {"label": "O", "seed": True},
-            "proposed_at": stamp, "by": "operator", "day": day}
+            "rollback": f"python -m tbot.storage.config_sync --set {key}={old}",
+            "evidence": {"label": "O", "seed": True, "named_by_him": named}, "proposed_at": stamp, "by": "operator", "day": day}
 
 
 _W18 = ("set by hand on 18 Nov 2026 at 14:19 ET under his words of 14:18 ET: \"try making the rules more lenient so that it "
@@ -934,7 +958,7 @@ SEED_CHANGES: tuple[dict[str, Any], ...] = (
     _seed("2026-11-21", "19:00", "macd_rsi", "macd_rsi_rsi_low", 45.0, 44.3, "tighter",
           "his line 12, 21 Nov 2026, 19:00:26 ET: \"Okay, I approve 1. For the second question, I didn't understand it. and 12. "
           "Okay, you can do it.\" It moved the RSI line the TIGHT way (LOOSER_SIGN +1), against the bot's advice (n=1); applied at "
-          "the wave-2 go-live"),
+          "the wave-2 go-live", named=True),
 )
 """The changes of 18 to 21 Nov 2026 that were made by hand, so the first run has a window to read. Seeded once, idempotent by
 `change_id`, `kind` ``retro``, by the operator: never judged as failed and never reversed by this review. The 18 Nov wrong-way

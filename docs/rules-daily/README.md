@@ -58,14 +58,19 @@ His decisions of 21 Nov 2026 (times ET, from the transcript; the record is in `d
      TRADES and that day completes or extends a losing streak of its last three traded sessions. A day that traded and has no such
      streak is a "keep". *Not built, said plainly:* a loosen step on a day that traded (his words say "loosens, tightens or keeps"; his
      rules do not say which dial, or on what evidence, so the code keeps).
-   - **A value he set is a hand change this review never reverses, for ever** (decided with the build, 21 Nov 2026; for ever, 22 Nov): a
-     ledger row of kind `retro` (seeded: his 18 Nov 14:19 ET rows, 19 Nov 06:17 ET rows and his 44.3 of 21 Nov 19:00:26 ET), a `hand`
-     row (a change the settings record shows with no ledger row of its own) or a value standing in `ACKNOWLEDGED_SHADOW_ROWS` with a
-     dated reason blocks the OPPOSITE direction on that key. The LATEST such change of a key decides. From 44.3 the only looser step is
-     45.0, which would undo his change: it is never taken. *A consequence:* the 18 Nov lenient trial rows are changes by hand too, so the
-     review may not tighten those keys; it says so, and he lifts the block with his word. A rollback he runs by hand (a step's own
+   - **A change he decided by name is never reversed by this review, for ever; the 18 Nov lenient trial rows get the normal 10-session
+     window** (21 Nov 2026 with the build; the split is the coordinator's reading of 22 Nov, built as option B, **for the operator to
+     confirm in the morning**; one constant, `rule_review.TRIAL_ROWS_PROTECTED_FOR_EVER`, puts everything back to "for ever").
+     *For ever:* his 44.3 of 21 Nov 19:00:26 ET (his line 12: "Okay, I approve 1. ... Okay, you can do it."), and any later change he makes
+     by hand (a `hand` row: a change the settings record shows with no ledger row of its own). From 44.3 the only looser step is 45.0,
+     which would undo his change: it is never taken. *The 10-session window:* the 18 Nov 14:19 ET rows and the 19 Nov 06:17 ET rows
+     (the bot set them under his 14:18 ET words "and just try making the rules more lenient so that it trades will know which is good
+     and which is bad, right?" and "every day at the end of the day we'll make sure that we tune it", so they are meant to be tuned
+     daily) and shadow auto-promotion's writes. The LATEST protected change of a key decides, and only the OPPOSITE of its direction is
+     blocked. A value standing in `ACKNOWLEDGED_SHADOW_ROWS` with a dated reason and NO ledger row at all is also treated as his decision
+     (both directions blocked); a key that has any ledger row never falls back to it. A rollback he runs by hand (a step's own
      `rollback` line) is read from the settings record the next run: a `hand` row is written (so the direction he turned away from is
-     blocked), and the step is marked `reversed` (a failed step for its 10 sessions).
+     blocked for ever), and the step is marked `reversed` (a failed step for its 10 sessions).
    - **Verdicts:** a loosening is `worked` if the strategy traded on the first full session after the step went live, else `no_effect`
      ("did not work"); a tightening is `worse` if the net per independent trade after it is below the net before it. **A verdict is
      written once**, with its session, and kept: a later run never writes a second one. A session that was degraded (an outage, most of

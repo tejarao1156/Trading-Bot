@@ -194,11 +194,16 @@ def test_a_session_with_most_of_its_minutes_in_a_degraded_window_was_not_marked(
 
 
 # ------------------------------------------------------------------------------------------------------ S3
-def test_a_hand_change_was_protected_for_ten_sessions_only(tmp_path):
-    """S3 (a): "never reversed" means never. His 44.3 of 21 Nov was unprotected from about 7 Dec, when its ledger row left the
-    window, because any row of the key switched off the unbounded `ACKNOWLEDGED_SHADOW_ROWS` protection."""
-    ledger.append_change(tmp_path, _change(key="macd_rsi_rsi_low", strategy="macd_rsi", old=45.0, new=44.3, intent="tighter",
-                                           kind="retro", day="2026-11-21", cid="seed-44-3"))
+def _named(**over):
+    """The 44.3 of his line 12: a change he decided by name (the seed carries `named_by_him`)."""
+    return {**_change(key="macd_rsi_rsi_low", strategy="macd_rsi", old=45.0, new=44.3, intent="tighter", kind="retro",
+                      day="2026-11-21", cid="seed-44-3"), "evidence": {"label": "O", "seed": True, "named_by_him": True}, **over}
+
+
+def test_a_value_he_named_was_unprotected_after_ten_sessions(tmp_path):
+    """S3 (a): "never reversed" means never, for a change he decided BY NAME. His 44.3 of 21 Nov was unprotected from about 7 Dec, when
+    its ledger row left the window, because any row of the key switched off the unbounded `ACKNOWLEDGED_SHADOW_ROWS` protection."""
+    ledger.append_change(tmp_path, _named())
     rows = list(door.read_ledger(tmp_path).rows)
     late = dt.date(2026, 12, 9)
     window = rr.sessions_back(late)
@@ -206,12 +211,36 @@ def test_a_hand_change_was_protected_for_ten_sessions_only(tmp_path):
     assert rr.protected_by_hand("macd_rsi_rsi_low", rows, LIVE, now_day=dt.date(2027, 3, 1), window=window) == {"looser"}
 
 
+def test_a_trial_setting_was_protected_for_ever(tmp_path):
+    """The coordinator's reading (22 Nov 2026, option B): the 18 Nov lenient trial rows are meant to be tuned daily. They get the
+    10-session window; once out of it they are neither blocked nor brought back by the `ACKNOWLEDGED_SHADOW_ROWS` fallback."""
+    ledger.append_change(tmp_path, _change(key="signal_desk_mean_reversion_rsi_low", old=30.0, new=45.0, intent="looser", kind="retro",
+                                           day="2026-11-18", cid="seed-trial"))
+    rows = list(door.read_ledger(tmp_path).rows)
+    key = "signal_desk_mean_reversion_rsi_low"
+    assert rr.protected_by_hand(key, rows, LIVE, now_day=DAY, window=WINDOW) == {"tighter"}, "inside the window: his direction is kept"
+    late = dt.date(2026, 12, 9)
+    assert rr.protected_by_hand(key, rows, LIVE, now_day=late, window=rr.sessions_back(late)) == set(), "out of the window: tuned daily"
+    assert rr.protected_by_hand(key, [], LIVE, now_day=late, window=rr.sessions_back(late)) == {"looser", "tighter"}, \
+        "no ledger row at all: the dated value in `ACKNOWLEDGED_SHADOW_ROWS` is still his, direction unknown"
+    # the one constant turns the reading back to option A
+    rr.TRIAL_ROWS_PROTECTED_FOR_EVER = True
+    try:
+        assert rr.protected_by_hand(key, rows, LIVE, now_day=late, window=rr.sessions_back(late)) == {"tighter"}
+    finally:
+        rr.TRIAL_ROWS_PROTECTED_FOR_EVER = False
+
+
+def test_the_seeds_name_only_the_forty_four_three_as_his_decision():
+    named = [s["change_id"] for s in rr.SEED_CHANGES if s["evidence"]["named_by_him"] is True]
+    assert named == ["seed-2026-11-21-macd_rsi_rsi_low"], named
+
+
 def test_the_latest_hand_change_decides_the_protected_direction(tmp_path):
-    """His last word on a key stands: a later hand change the other way moves the block with it."""
+    """His last word on a key stands: a later change the other way moves the block with it."""
     ledger.append_change(tmp_path, _change(key="macd_rsi_rsi_low", strategy="macd_rsi", old=30.0, new=45.0, intent="looser",
                                            kind="retro", day="2026-11-18", cid="seed-a"))
-    ledger.append_change(tmp_path, _change(key="macd_rsi_rsi_low", strategy="macd_rsi", old=45.0, new=44.3, intent="tighter",
-                                           kind="retro", day="2026-11-21", cid="seed-b"))
+    ledger.append_change(tmp_path, _named(change_id="seed-b"))
     rows = list(door.read_ledger(tmp_path).rows)
     late = dt.date(2026, 12, 9)
     assert rr.protected_by_hand("macd_rsi_rsi_low", rows, LIVE, now_day=late, window=rr.sessions_back(late)) == {"looser"}
