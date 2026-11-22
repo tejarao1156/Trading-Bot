@@ -8,8 +8,9 @@ cycle N and the exit read at the top of cycle N+1 is 40 to 50 s later, inside th
 held ``long_term`` lot went back to HOLD. HELD-WATCH-ACT exists because a lot could not stop out for 69 cycles in a row.
 
 The entry read now has its own path on the shared reader (``entry_hold_reason``, ``entry_snapshot``): it yields to the
-exit read (any open breaker holds it), and its failures are its own, except a rate limit and an error nobody can
-classify, which the shared machinery still sees (a 429 means STOP for every reader).
+exit read (any open breaker holds it), and its failures are its own, except a rate limit (HTTP 429: STOP for every
+reader) and an authorisation refusal (HTTP 401 or 403: our credentials are refused, for every reader), which the shared
+machinery still sees. A code fault or a refusal of this one request says nothing about the host and is not counted.
 """
 from __future__ import annotations
 
@@ -112,8 +113,8 @@ def test_an_entry_read_success_forgot_the_held_paths_failures():
 
 def test_a_429_on_the_entry_read_stops_every_reader():
     """The vendor said stop: the shared breaker opens for its full cooldown, and the exit read is held too. This is
-    the one failure of an entry read (with an error nobody can classify) that reaches the shared machinery: R4's
-    risk, unchanged and stated in the entry."""
+    one of the two failures of an entry read (with an auth refusal) that reach the shared machinery: R4's risk,
+    unchanged and stated in the entry."""
     rig = _rig(lambda n, c: _rate_limited() if n == 1 else None)
     rig.entry([ENTRY_OCC])
     assert rig.quotes._breaker_open(), "a 429 on an entry read did not stop the shared reader"
@@ -189,3 +190,85 @@ def test_the_entry_read_did_not_go_through_a_pause_that_timeouts_alone_opened():
     rig.clock.t = 3.0
     got = rig.entry([ENTRY_OCC])
     assert got.requests == 0 and got.skipped, "the entry read went through a shared pause"
+
+
+# ======================================================================== N1 and V29 (fix round 2)
+class _Status(Exception):
+    """A venue answer with an HTTP status that is neither 429 nor 5xx: ``unclassified`` by ``classify_failure``."""
+
+    def __init__(self, status):
+        super().__init__(f"HTTP Status: {status}")
+        self.http_status = status
+
+
+def test_an_answered_entry_read_left_the_shared_reader_alone():
+    """V29: an answered entry read is not evidence that the scan's run is over. It must not call ``_record_success``
+    (which resets the shared failure count, the cut-off and the endpoint's escalation): two scan failures stay two."""
+    rig = _rig(lambda n, c: None)
+    for at in (0.0, 1.0):
+        rig.clock.t = at
+        rig.quotes._record_failure(_timeout(), 1)
+    assert rig.quotes._failures == 2 and not rig.quotes._breaker_open()
+    before = _state(rig.quotes)
+    rig.clock.t = 2.0
+    assert rig.entry([ENTRY_OCC]).requests == 1
+    assert _state(rig.quotes) == before, "an answered entry read moved the shared reader's state"
+    assert rig.quotes._failures == 2
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_an_auth_failure_on_the_entry_read_reached_every_reader(status):
+    """N1, the choice: a 401 or 403 says our credentials are refused, which affects EVERY reader (the scan, the held
+    read, the entry read). It is counted on the shared machinery, as for any request (the same rule as a 429)."""
+    rig = _rig(lambda n, c: _Status(status))
+    rig.entry([ENTRY_OCC])
+    assert rig.quotes._failures == 1, "an auth failure of an entry read was not told to the shared reader"
+
+
+@pytest.mark.parametrize("make", [lambda: RuntimeError("boom"), lambda: _Status(400), lambda: _Status(404),
+                                  lambda: _Status(417)],
+                         ids=["code fault", "400", "404", "417"])
+def test_a_code_fault_or_a_refusal_of_this_contract_on_the_entry_read_was_counted_as_the_hosts(make):
+    """N1, the choice: the CLAUDE.md R4 rule says a code fault says nothing about whether the host answers and is not
+    counted. A 400, 404 or 417 refuses THIS request (a bad contract, a caller bug), not the host. None of them touches
+    the shared count, deadline or cut-off, or the held path; they count on the entry path only."""
+    rig = _rig(lambda n, c: make())
+    before = _state(rig.quotes)
+    rig.entry([ENTRY_OCC])
+    assert _state(rig.quotes) == before, "an entry read's own fault was counted against the host"
+    assert rig.quotes._entry_failures == 1
+
+
+def _pause_is_timeouts_only_tree():
+    import tbot.data.webull_quotes as wq
+
+    if not hasattr(wq, "HELD_READ_THROUGH_TIMEOUT_PAUSE"):
+        pytest.skip("row 19 (the held read through a timeout-only pause) is not in this tree")
+
+
+def test_an_entry_code_fault_did_not_turn_a_timeouts_only_pause_into_a_full_one():
+    """Composition with row 19: with no scan answer between them, an entry read's CODE FAULT and then three scan
+    timeouts must still leave a timeouts-only pause, so the held read still goes through it."""
+    _pause_is_timeouts_only_tree()
+    rig = _rig(lambda n, c: RuntimeError("boom") if n == 1 else None)
+    rig.entry([ENTRY_OCC])
+    for at in (1.0, 2.0, 3.0):
+        rig.clock.t = at
+        rig.quotes._record_failure(_timeout(), 1)
+    assert rig.quotes._breaker_open()
+    assert rig.exits([HELD_OCC]).requests == 1, "an entry code fault made the pause a full one"
+
+
+def test_an_entry_auth_failure_turned_a_timeouts_only_pause_into_a_full_one_by_design():
+    """Composition with row 19, the stated cost of the choice: an entry 401 is a failure of the run like the scan's
+    own 401, so, with no scan answer between it and the timeouts, the pause is no longer timeouts-only and the held read
+    is held for it. A scan answer between them forgets it (the host is back)."""
+    _pause_is_timeouts_only_tree()
+    rig = _rig(lambda n, c: _Status(401) if n == 1 else None)
+    rig.entry([ENTRY_OCC])
+    for at in (1.0, 2.0, 3.0):
+        rig.clock.t = at
+        rig.quotes._record_failure(_timeout(), 1)
+    assert rig.quotes._breaker_open()
+    held = rig.exits([HELD_OCC])
+    assert held.requests == 0 and held.skipped, "an auth failure no longer marks the run as the host saying no"

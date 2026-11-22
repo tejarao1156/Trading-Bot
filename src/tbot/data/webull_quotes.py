@@ -3113,14 +3113,20 @@ class WebullQuotes:
             return {}
 
     def _record_entry_failure(self, exc: BaseException, n: int, *, sent: float | None = None) -> None:
-        """An entry read failed. A rate limit (HTTP 429) and an error nobody can classify go to the shared
-        machinery, as for any request: the vendor said stop, or the cause is unknown, and every reader must
-        hear it. Everything else (a timeout, a connection error, a server error) is the entry path's alone:
-        it counts on the entry path's own failure count, and three in a row pause the ENTRY read for
+        """An entry read failed. Two kinds reach the shared machinery, as for any request, because they say
+        something about the host or the account that every reader needs to hear: a rate limit (HTTP 429: the vendor
+        said stop) and an authorisation refusal (HTTP 401 or 403: our credentials are refused, for the scan and the
+        held read as much as for this read). Everything else is the entry path's alone: a timeout, a connection
+        error, a server error, a refusal of THIS request (any other HTTP status: a bad contract, a caller bug) and an
+        exception with no HTTP status at all (a fault in our own code or in reading the answer). The CLAUDE.md R4
+        rule is that a code fault "says nothing about whether the host answers" and is not counted against it.
+        These count on the entry path's own failure count, and three in a row pause the ENTRY read for
         :data:`WATCH_BACKOFF_S`. Neither the held path's ladder or back-off nor the shared count, deadline and
-        cut-off is touched (review S2: one 503 on an entry read used to hold the next cycle's exit read)."""
-        kind = classify_failure(exc)
-        if kind in (FAILURE_RATE_LIMIT, FAILURE_UNCLASSIFIED):
+        cut-off is touched (review S2: one 503 on an entry read used to hold the next cycle's exit read; fix round 2,
+        N1: with row 19, one unclassified error turned a timeouts-only pause into a full one)."""
+        status = getattr(exc, "http_status", None)
+        auth = isinstance(status, int) and not isinstance(status, bool) and status in (401, 403)
+        if classify_failure(exc) == FAILURE_RATE_LIMIT or auth:
             self._record_failure(exc, n, "snapshot", sent=sent)
             return
         self._entry_failures += 1
