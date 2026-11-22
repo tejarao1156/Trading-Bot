@@ -151,3 +151,25 @@ def test_the_boot_log_said_nothing_about_the_drive_lock(tmp_path, capsys):
     assert len(found) == 1, found
     assert "judged at 31 graded windows (10 right)" in found[0] and "boot" in found[0], found[0]
     assert marked[PATH]["n"] == 31
+
+
+# ------------------------------------------------------------------------------------- fix round 2 (verifier notes 2, 6)
+def test_the_boot_line_under_a_raised_floor_said_the_lock_holds_nothing(monkeypatch):
+    """Verifier note 2: mark (31, 10, floor 30) and the module floor raised to 40. The gate holds at the mark's own
+    floor (0.19, review SF3), and the line judged the mark at the MODULE floor: "was not refused as a proven loser, so the
+    lock holds nothing for it ... it acts on 0.19". The line says what the gate holds."""
+    monkeypatch.setattr("tbot.learning.evidence.MIN_INDEPENDENT", 40)
+    monkeypatch.setattr("tbot.learning.earned.MIN_INDEPENDENT", 40)
+    monkeypatch.setattr("tbot.learning.drive_lock_boot.MIN_INDEPENDENT", 40)
+    line = _line(cal=_cal({"n": 31, "wins": 10}, MARK))
+    assert "holds nothing" not in line and "not refused" not in line, line
+    assert "judged at 31 graded windows (10 right)" in line and "refused" in line, line
+    assert "0.19" in line and "does not return it to its prior" in line, line
+
+
+def test_a_record_of_exactly_the_floor_with_no_mark_was_not_an_error(caplog):
+    """Verifier mutant V13: the test above used 31; the boundary is 30."""
+    with caplog.at_level(logging.ERROR, logger="tbot"):
+        line = _line(cal=_cal({"n": 30, "wins": 9}, None))
+    assert "ERROR" in line and "no judged record" in line, line
+    assert any(r.levelno >= logging.ERROR and "drive lock" in r.getMessage() for r in caplog.records), caplog.text

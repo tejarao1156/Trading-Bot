@@ -101,7 +101,9 @@ def _describe(config: Mapping[str, Any], calibration: object, *, path: str, prio
     seen = str(mark.get("seen_at") or "an unknown time")[:10]
     judged_as = (f"judged at {mark['n']} graded windows ({mark['wins']} right), first seen {seen} by "
                  f"{mark.get('seen_by') or 'an unknown step'}")
-    kept = earned_confidence(path, prior, {"n": mark["n"], "wins": mark["wins"]}, break_even=break_even)
+    # What the gate holds for this mark, asked of the gate's own function with no record, so the mark is judged at ITS floor
+    # (review SF3) and the line cannot say "holds nothing" under a raised module floor (verifier note 2, 22 Nov 2026).
+    kept = earned_confidence(path, prior, None, break_even=break_even, judged=raw)
     if not kept.demoted:
         return (f"drive lock: {path} was {judged_as}, and was not refused as a proven loser, so the lock holds "
                 f"nothing for it: its record is {here} and it acts on {earned.confidence:.2f}. {locks}",

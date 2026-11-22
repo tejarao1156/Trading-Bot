@@ -1242,10 +1242,12 @@ class LearningLoop:
     def _lock_state_problem(raw: object) -> str | None:
         """Why the lock cannot read the judgement state of a STORED calibration section, or ``None`` when it can (DRIVE-LOCK
         fix round, 22 Nov 2026). The lock needs two tables from it, ``judged_at_floor`` and ``path_performance``, and every
-        entry of each must be a record the gate can read. A section that is absent or empty is "no record yet", not a
-        problem: it is what a first start looks like. Pure; never raises."""
+        entry of each must be a record the gate can read. A section that is absent, null or an empty table is "no record
+        yet", not a problem HERE: it is what a first start looks like (``_note_lessons_without_calibration`` says when the
+        lessons beside it show that it is not). A section that is not a table at all is a problem whatever it holds, even
+        when it is falsy (``[]``, ``""``, ``0``, ``false``: verifier note 1a, 22 Nov 2026). Pure; never raises."""
         try:
-            if not raw:
+            if raw is None or raw == {}:
                 return None
             if not isinstance(raw, dict):
                 return f"the stored calibration is not a table (it is {type(raw).__name__})"
@@ -1301,6 +1303,30 @@ class LearningLoop:
                 self._flag_lock_unreadable(cause)
         except Exception:
             log.exception("could not check the stored lock state")
+
+    def _note_lessons_without_calibration(self, payload: dict) -> None:
+        """A calibration section that is null, empty or absent beside resolved lessons is not a first start (DRIVE-LOCK fix
+        round 2, verifier note 1b, 22 Nov 2026). A first start has no lessons. Lessons carried by a path and no record of any
+        path mean the record was lost, and what was judged from those lessons is unknown. Flags the global cause (kept with
+        the lessons) when none is set yet. It does not look at a calibration that exists: a recalibrated section whose path
+        table is empty is the ordinary state of a loop whose lessons are all set aside. The loop is path-agnostic, so the
+        cause names the paths its lessons are carried by. Never raises."""
+        try:
+            raw = payload.get("calibration")
+            if self.lock_unreadable or not (raw is None or raw == {}):
+                return
+            counts: dict[str, int] = {}
+            for lesson in self.reflections.resolved:
+                if lesson.carried_by:
+                    counts[lesson.carried_by] = counts.get(lesson.carried_by, 0) + 1
+            if not counts:
+                return
+            named = ", ".join(f"{path} ({n})" for path, n in sorted(counts.items())[:5])
+            self._flag_lock_unreadable(
+                f"the stored calibration is missing or empty, but lessons.json holds {sum(counts.values())} resolved "
+                f"lessons carried by {named}: what was judged from them is unknown")
+        except Exception:
+            log.exception("could not check the lessons against the stored calibration")
 
     def _flag_unreadable_files(self) -> None:
         """Neither lessons file could be parsed. When one of them EXISTS the lock state is lost to damage, not to a first
@@ -2301,6 +2327,7 @@ class LearningLoop:
                       "none is lost -- repair them there", skipped, self.path)
         self._restore_calibration(payload.get("calibration"))
         self._note_lock_state(payload)           # DRIVE-LOCK fix round: say it when the lock's own state was unreadable
+        self._note_lessons_without_calibration(payload)   # fix round 2: lessons with no calibration are not a first start
         # DRIVE-LOCK: seed the judged records from the STORED path record, BEFORE `restate_path_performance` can
         # re-measure it. A counting change that ships in this very boot would otherwise lower a path from 31 windows
         # to 29 before anything had noted that it was judged at the floor. In memory only: a reporting process and

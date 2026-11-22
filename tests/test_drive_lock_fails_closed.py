@@ -352,3 +352,90 @@ def test_the_drive_gate_passed_no_unreadable_keyword():
     source = ast.get_source_segment(APP.read_text(encoding="utf-8"), call) or ""
     assert source.index("path_performance") < source.index("judged="), "the pinned reader looks after path_performance"
     assert len(source) < 500, f"the call is {len(source)} characters; test_the_drive_is_actually_wired_to_this reads 500"
+
+
+# ------------------------------------------------------------------------------------- fix round 2 (verifier's note 1)
+ABSENT = object()
+
+
+def _file_with_lessons(tmp_path, *, n: int = 31, wins: int = 10, calibration=ABSENT, name="lessons.json") -> None:
+    """A lessons file written by the real `save` with ``n`` drive lessons resolved, then its calibration section replaced
+    by ``calibration`` (or removed, for ``ABSENT``)."""
+    lp = LearningLoop(path=tmp_path / name)
+    lp.reflections.resolved = [_lesson(i, win=i < wins) for i in range(n)]
+    assert lp.save()
+    payload = json.loads((tmp_path / name).read_text())
+    if calibration is ABSENT:
+        payload.pop("calibration", None)
+    else:
+        payload["calibration"] = calibration
+    (tmp_path / name).write_text(json.dumps(payload))
+
+
+@pytest.mark.parametrize("section", [[], "", 0, False], ids=["empty list", "empty string", "zero", "false"])
+@pytest.mark.parametrize("lessons", [0, 31], ids=["no lessons", "drive lessons"])
+def test_a_calibration_section_that_was_falsy_but_not_a_table_read_as_a_first_start(tmp_path, caplog, section, lessons):
+    """Verifier note 1a: `_lock_state_problem` began `if not raw: return None`, so `[]`, `""`, `0` and `false` were not
+    flagged although `"x"`, `7` and `true` were. None of them is a table."""
+    _file_with_lessons(tmp_path, n=lessons, calibration=section)
+    with caplog.at_level(logging.ERROR, logger="tbot"):
+        lp = _load(tmp_path)
+    assert lp.lock_unreadable and "not a table" in lp.lock_unreadable, lp.lock_unreadable
+    assert _gate_of(lp).confidence == 0.0
+    assert any(r.levelno >= logging.ERROR and lp.lock_unreadable in r.getMessage() for r in caplog.records), caplog.text
+
+
+@pytest.mark.parametrize("section", [None, {}, ABSENT], ids=["null", "empty table", "absent"])
+def test_a_calibration_section_that_was_missing_beside_drive_lessons_read_as_a_first_start(tmp_path, caplog, section):
+    """Verifier note 1b: with 31 drive lessons in the file and no calibration the drive got 0.55, no flag and an INFO line.
+    The loop holds the lessons, so it can tell this from a first start. Held at 0.0, ERROR naming the cause."""
+    _file_with_lessons(tmp_path, n=31, calibration=section)
+    with caplog.at_level(logging.ERROR, logger="tbot"):
+        lp = _load(tmp_path)
+    assert len(lp.reflections.resolved) == 31, "the premise: the lessons loaded"
+    cause = lp.lock_unreadable
+    assert cause and PATH in cause and "31" in cause, cause
+    assert _gate_of(lp).confidence == 0.0
+    assert any(r.levelno >= logging.ERROR and cause in r.getMessage() for r in caplog.records), caplog.text
+    assert lp.save()
+    assert _load(tmp_path).lock_unreadable == cause, "the cause was lost in the save"
+
+
+@pytest.mark.parametrize("section", [None, {}, ABSENT], ids=["null", "empty table", "absent"])
+def test_a_calibration_section_that_was_missing_with_no_lessons_stays_a_first_start(tmp_path, section):
+    """The truly empty first start is the operator's question and stays as it is: no lessons, nothing to hold."""
+    _file_with_lessons(tmp_path, n=0, calibration=section)
+    lp = _load(tmp_path)
+    assert lp.lock_unreadable is None
+    assert _gate_of(lp).confidence == PRIOR
+
+
+def test_lessons_beside_a_readable_calibration_flag_nothing(tmp_path):
+    """The live shape: lessons and a recalibrated calibration. Nothing is unreadable and the mark governs."""
+    lp = LearningLoop(path=tmp_path / "lessons.json")
+    lp.reflections.resolved = [_lesson(i, win=i < 10) for i in range(31)]
+    lp.recalibrate(NOW, band_floors={}, source_weights={}, class_direction={})
+    assert lp.save()
+    again = _load(tmp_path)
+    assert again.lock_unreadable is None
+    held = _gate_of(again)
+    assert held.demoted and held.confidence == pytest.approx(0.186, abs=0.001), held
+
+
+def test_the_loop_still_flagged_with_the_fail_closed_switch_off(tmp_path, monkeypatch):
+    """Verifier mutant V10: the loop keeps the flag whatever the constant says; only the gate reads the constant."""
+    monkeypatch.setattr(earned_module, "LOCK_FAILS_CLOSED", False)
+    _stored(tmp_path, perf="garbage")
+    lp = _load(tmp_path)
+    assert lp.lock_unreadable, "the loop stopped flagging with the switch off"
+    assert _gate_of(lp).confidence == PRIOR
+
+
+@pytest.mark.parametrize("row", [{"n": 5, "wins": 9}, {"n": "x", "wins": 1}, {"n": -1, "wins": 0}, {"n": 31, "wins": -2}],
+                         ids=["wins over n", "n not a number", "negative n", "negative wins"])
+def test_a_stored_row_the_gate_cannot_read_was_not_flagged_by_the_loop(tmp_path, row):
+    """Verifier mutant V06: no loop-level test of an inconsistent or unparseable stored row."""
+    _stored(tmp_path, perf=row)
+    lp = _load(tmp_path)
+    assert lp.lock_unreadable, row
+    assert _gate_of(lp).confidence == 0.0
