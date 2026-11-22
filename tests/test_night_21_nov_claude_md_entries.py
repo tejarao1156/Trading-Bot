@@ -727,7 +727,7 @@ def test_the_review_entry_named_a_constant_or_a_key_the_code_does_not_have():
     assert shadow_db.REFUSAL_DETAIL_CHARS == 1000 and er.CLIP_LIMIT == 1000 and er.LEGACY_CLIP_LIMIT == 400
     assert hasattr(shadow_db.PredictionRow, "graded_before_hold_ended")
     assert hasattr(learning_shadow, "independent_windows")
-    assert set(er.PINNED_KEYS_THE_REVIEW_MAY_TUNE) == {"opening_drive_move_threshold", "macd_rsi_enabled"}
+    assert set(er.PINNED_KEYS_THE_REVIEW_MAY_TUNE) == {"opening_drive_move_threshold"}
     view = _source("src/tbot/web/trades_view.py")
     for key in ("lots", "lots_wins", "lots_losses", "lots_net"):
         assert f'"{key}"' in view, key
@@ -772,7 +772,7 @@ def test_the_tuning_amendment_said_the_deny_list_named_every_pinned_key():
                   "`PROD_FLOORS` and `DRIVE_PROD_FLOORS`",
                   "a pin dictionary with another name is not found",
                   "`opening_drive_move_threshold` (a prod floor;",
-                  "`macd_rsi_enabled` (the way to switch a failed shadow strategy off",
+                  "A second key, `macd_rsi_enabled`, stood on that list until W3-REVIEW (21 Nov 2026)",
                   "A test fails if the allow-list and a pin ever meet anywhere else",
                   "The old sentence contradicted itself for `macd_rsi_enabled`",
                   "The text above stays as the record of 18 Nov",
@@ -1630,16 +1630,18 @@ def test_the_tuning_amendment_said_both_lists_when_it_meant_the_pins_and_the_all
     the deny list. The old overlap rule (allow and deny never meet) therefore still holds."""
     from tbot.research import eod_review as er
 
-    keys = {"opening_drive_move_threshold", "macd_rsi_enabled"}
+    keys = {"opening_drive_move_threshold"}
     assert keys <= er.shadow_allow_list() and not keys & er.deny_list()
+    # W3-REVIEW (21 Nov 2026): the review never switches a strategy off, so `macd_rsi_enabled` moved to the deny list.
+    assert "macd_rsi_enabled" in er.deny_list() and "macd_rsi_enabled" not in er.shadow_allow_list()
     assert not er.shadow_allow_list() & er.deny_list()
     entry = NIGHT["tuning_amendment"]
-    for words in ("names every key a prod profile pins, floors or caps, except two,",
-                  "Two keys that a prod profile pins or floors stay on the shadow allow-list and are NOT on the "
-                  "deny list, each named with its reason in `eod_review.PINNED_KEYS_THE_REVIEW_MAY_TUNE`"):
+    for words in ("names every key a prod profile pins, floors or caps, except one,",
+                  "One key that a prod profile floors stays on the shadow allow-list and is NOT on the "
+                  "deny list, named with its reason in `eod_review.PINNED_KEYS_THE_REVIEW_MAY_TUNE`"):
         assert words in entry, words
     assert "Two keys are on both lists on purpose" not in entry
-    assert "except two that stay on the shadow allow-list" in NIGHT["review"]
+    assert "except one that stays on the shadow allow-list" in NIGHT["review"]
 
 
 def test_a_title_said_paper_account_only_when_nothing_pins_it():
