@@ -1868,8 +1868,9 @@ DEFAULTS: dict[str, Any] = {
     # row can outrank it.
     "long_term_one_side_only": True,
     # --- LONG-TERM-GATE-FIRST-SHADOW (wave 3, plan row 17) --- the record of what a gate-first picker would
-    # have picked (the first contract in the live picker's own rank order that passes every risk rule) on
-    # each cycle where the live pick was refused. RECORD ONLY: it places no order, changes no pick and
+    # have picked (the first contract in the live picker's own rank order that passes every risk rule). One row
+    # on each cycle with a priced `long_term` pick; the walk runs only where the live pick was refused (an
+    # allowed pick is a row with `walk_end` skipped). RECORD ONLY: it places no order, changes no pick and
     # writes no learner's input; the live picker is unchanged. Ships ON for paper. **Paper only, and
     # enforced**: `LONG_TERM_GATE_FIRST_PINNED` holds a prod profile (or any real-money venue's credentials)
     # at False. Rollback is one row to SET, not clear: `long_term_gate_first_shadow_enabled` false
