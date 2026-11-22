@@ -58,7 +58,7 @@ review reads the bot's log, so it reads this sentence. ``tests/test_eod_review_e
 engine stops writing it."""
 PAUSE_FORMAT = "webull quotes: %s against %s; not asking again for %.0fs"
 """The reader's breaker sentence (``WebullQuotes._record_failure``). A pure run of timeouts reads
-``N consecutive timeouts`` in the first slot (``webull_quotes.py``); another cause names itself there."""
+``N consecutive timeouts`` in the first slot (the quotes reader's own module); another cause names itself there."""
 
 _LOG_STAMP = r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ET +"
 _HELD_RE = re.compile(
