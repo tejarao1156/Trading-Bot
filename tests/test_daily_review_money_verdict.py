@@ -55,7 +55,7 @@ LOSING_WEEK = {MON: (2, 0, -30.0), TUE: (2, 0, -20.0), WED: (2, 1, 5.0), THU: (2
 # ------------------------------------------------------------------------------------------------------ loses money
 def test_a_change_that_lost_money_was_called_worked(tmp_path):
     """The first verdict says `worked` (it traded). Its trades lost money and did worse than before: the money verdict says so."""
-    rows, practice, sessions, verdicts, money = _story(tmp_path, {**BEFORE_GOOD, **LOSING_WEEK})
+    rows, practice, _sessions, verdicts, money = _story(tmp_path, {**BEFORE_GOOD, **LOSING_WEEK})
     cid = rows[0].change_id
     assert verdicts[cid].verdict == "worked", "the first verdict is unchanged: it traded"
     mv = money[cid]
@@ -186,8 +186,9 @@ def test_an_old_ledger_row_with_no_money_event_was_read_as_money_ok(tmp_path):
     rows, _p, _s, _v, money = _story(tmp_path / "a", {MON: (2, 2, 40.0)}, judged=TUE)
     assert money[rows[0].change_id].verdict == "pending"
     # (b) the window is closed, but the strategy's first-verdict counts came from the mirror: no plain trade, no money verdict
-    mirror_only = {d: rr.DayPractice("signal_desk", d, 0, 0, 0.0, 2, 1, 9.0,
-                                     money=rr.DayMoney("signal_desk", d, 0, 0, 0.0, 0, 0, 0.0, mirror_n=2, mirror_net=9.0))
+    mirror_only = {("signal_desk", d): rr.DayPractice("signal_desk", d, 0, 0, 0.0, 2, 1, 9.0,
+                                                       money=rr.DayMoney("signal_desk", d, 0, 0, 0.0, 0, 0, 0.0, mirror_n=2,
+                                                                         mirror_net=9.0))
                    for d in SESS}
     rows = _ledger_rows(tmp_path / "b", _change(day=CHANGE_DAY))
     verdicts = rr.judge_changes(rows, mirror_only, SESS, DAY)

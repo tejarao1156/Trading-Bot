@@ -24,8 +24,17 @@ tape. No number a model emits is used: every value is `eod_review.next_value` ar
    allow-list and `LOOSER_SIGN` of `eod_review`): the step rule needs no rewrite.
 5. :func:`choose_step`: one step, or no step with every reason.
 
+6. **The money lens (22 Nov 2026, his 11:55:47 ET words: "if working good else if not worked and you already made that change and it
+   didnt work you can try in a diffeent way. and if a rule is working and making money never mess it").** :class:`DayMoney` is a
+   second per-session record, beside :class:`DayPractice` (whose ``n`` and ``net`` answer "did it trade" and do not move):
+   own and what-if rows never added together, the desk's ``_inverted`` mirror rows reported apart and never counted, the drive's
+   experiment arms left out by name, rows graded by the old window left out and counted. :func:`judge_money` writes a SECOND verdict
+   (``money_ok`` or ``money_lost``) once, when its window closes. :func:`profit_lock` keeps a strategy in profit out of rule 6.
+   Both use :func:`window_money`: one definition of "money".
+
 Not claimed: that looser rules give good trades. Every verdict is labelled with its n and "noisy" (under 10) or "insufficient"
-(under 30). A step on one day's refusals is a hypothesis, not a finding.
+(under 30). A step on one day's refusals is a hypothesis, not a finding. A money verdict is a hypothesis too: modelled dollars,
+before fees, one regime, and no row says which setting let a trade through.
 """
 from __future__ import annotations
 
@@ -40,44 +49,62 @@ from typing import Any
 from tbot.learning.change_ledger_door import LedgerRow
 from tbot.market_calendar import ET, Session, is_trading_day, session_for
 from tbot.research import eod_review as er
+from tbot.storage.shadow import ARM_SIGNALS, RICH_LIFTED_SIGNAL
 
 __all__ = [
     "CONDITION_KEYS",
+    "EXPERIMENT_SIGNALS",
     "FAILED",
     "FINAL_AFTER_CLOSE",
+    "MONEY_FAILED",
+    "MONEY_TERMINAL",
+    "MONEY_WINDOW_SESSIONS",
     "NO_KEY_REASONS",
     "OPEN_VERDICTS",
+    "PROFIT_LOCK_COVERS_LOOSEN",
+    "PROFIT_LOCK_MIN_TRADES",
     "SEED_CHANGES",
     "TAIL_MINUTES",
     "TERMINAL",
     "TIGHTEN_KEYS",
     "WINDOW_SESSIONS",
     "Condition",
+    "DayMoney",
     "DayPractice",
     "Finality",
+    "MoneySample",
+    "MoneyVerdict",
     "NoStep",
+    "ProfitLock",
     "StepContext",
     "StepProposal",
     "Verdict",
     "choose_step",
     "choose_tighten",
     "day_finality",
+    "day_money",
     "decide",
     "degraded_session_days",
     "desk_conditions",
     "drive_conditions",
     "judge_changes",
+    "judge_money",
     "losing_streak",
     "macd_conditions",
     "minimum_run_time",
+    "money_event_detail",
+    "money_noise",
+    "money_text",
     "morning_retry_time",
     "next_session_after",
+    "profit_lock",
     "protected_by_hand",
     "reconcile_live",
     "reversals_by_hand",
     "scheduled_restart_after",
     "sessions_back",
     "stale_proposals",
+    "window_money",
     "window_practice",
     "worst_group",
 ]
@@ -95,6 +122,35 @@ TAIL_MINUTES = 5
 WHAT_IF_COUNTS_FOR = frozenset({"opening_drive", "signal_desk"})
 """Strategies whose own graded rows cannot exist while the act bar stands (0 own rows in 10 sessions, 9 to 20 Nov 2026): a
 graded what-if row counts as their practice trade, LABELLED "what-if" (default of question Q1, 21 Nov 2026)."""
+
+MONEY_WINDOW_SESSIONS = 5
+"""**One constant, for his word (22 Nov 2026).** How many CLEAN sessions after a loosening step went live the money window holds.
+The window closes sooner when the next change of the same strategy is in force. The drive gives about 2 independent windows a
+session, the desk about 6 and `macd_rsi` about 0.3 (brief, section 7): five sessions give about 10, 30 and 1.5 trades, and leave five
+sessions of the 10-session block inside the look-back. Its default is the bot's reading of "a few days", not his number."""
+
+PROFIT_LOCK_COVERS_LOOSEN = False
+"""**One constant, for his word (22 Nov 2026).** False: the profit lock stops only the step aimed at the losses after three losing
+traded sessions (rule 6). True: the same lock also stops the loosening of a no-trade day (rule 4). The default is False because
+`macd_rsi` trades about once in ten sessions: one lucky winner would otherwise stop its loosening for good, and loosening a strategy
+that does not trade is the whole point of rule 4."""
+
+PROFIT_LOCK_MIN_TRADES = 1
+"""In profit = at least this many independent trades AND a net above zero over the 10-session look-back. One, not a floor: his 18 Nov
+words take the floor off daily tuning, and a floor on the lock would make it apply LESS, which is the opposite of his 22 Nov words. The
+noise label in every figure says how thin it is."""
+
+MONEY_TERMINAL = frozenset({"money_ok", "money_lost"})
+"""The words of the SECOND verdict. A `verdict` ledger event whose ``detail["verdict"]`` is one of these is written ONCE per change and
+kept. They are not in :data:`TERMINAL`, so the code of before this build (and the live bot's `config_sync` door, which reads no verdict)
+skips them."""
+
+MONEY_FAILED = frozenset({"money_lost"})
+"""A step whose money verdict is one of these is "tried and failed" for its key and direction, for the 10-session look-back."""
+
+EXPERIMENT_SIGNALS = (*ARM_SIGNALS, RICH_LIFTED_SIGNAL)
+"""The drive's cost-gate-lifted experiments (LEARN-RICH-SHADOW): not the drive's rule, left out of its money sample by name. They stopped
+being written on 22 and 29 Oct 2026; the exclusion keeps old rows and a future run honest."""
 
 # --------------------------------------------------------------------------- the registry of levers
 CONDITION_KEYS: dict[str, tuple[str, ...]] = {
@@ -257,9 +313,47 @@ def day_finality(*, day: dt.date, now: dt.datetime, snapshot_times: Sequence[dt.
 
 # --------------------------------------------------------------------------- 3. the ten-session look-back
 @dataclass(frozen=True, slots=True)
+class DayMoney:
+    """One strategy on one session, for MONEY (22 Nov 2026): a second record beside :class:`DayPractice`, which it never replaces.
+
+    **Which rows count, and why** (brief `daily-review-money-verdict-2026-11-22`, section 3.1; on the 10 sessions 9 to 20 Nov these
+    four rules turn the drive from +$9 to -$371 and the desk from +$59 to -$332):
+
+    * only graded rows, outside degraded windows (CLAUDE.md section 5);
+    * **own** = risk-allowed rows of the strategy's exact tags. **what-if** = the drive's confidence-refused and risk-refused rows
+      (its :data:`EXPERIMENT_SIGNALS` left out by name and counted in ``experiment_rows``), the desk's PLAIN ``<tag>_below_bar`` rows,
+      and nothing for `macd_rsi` (a what-if row is not its trade);
+    * the desk's ``_inverted`` MIRROR rows are the opposite bet on the same contract: reported apart in ``mirror_n`` and
+      ``mirror_net``, never counted;
+    * rows with ``PredictionRow.graded_before_hold_ended`` (the old grading window, LEARN-5) are left out of every count and
+      counted in ``old_window_n`` (independent windows the old rule carried) and ``old_window_rows`` (raw rows).
+
+    ``own_*`` and ``what_if_*`` are independent windows of one session (`independent_rows`), never raw rows, and are never added
+    together: :func:`window_money` takes ONE basis for a window. Every dollar is modelled and holds no fee ("before fees")."""
+
+    strategy: str
+    day: dt.date
+    own_n: int
+    own_wins: int
+    own_net: float
+    what_if_n: int
+    what_if_wins: int
+    what_if_net: float
+    mirror_n: int = 0
+    mirror_net: float = 0.0
+    old_window_n: int = 0
+    old_window_rows: int = 0
+    experiment_rows: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class DayPractice:
     """One strategy on one session. ``own_*`` are risk-allowed graded rows of the strategy; ``what_if_*`` its counterfactual or
-    risk-refused graded rows. Independent windows, never raw rows."""
+    risk-refused graded rows. Independent windows, never raw rows.
+
+    ``n`` and ``net`` (and ``traded``) answer "did it trade" for the FIRST verdict and for rule 4 and rule 6's streak. They count the
+    desk's mirror rows, the drive's experiment arms and rows graded by the old window, and they blend own and what-if rows day by day.
+    They are NOT a money figure: ``money`` is (``None`` = not computed; unknown is not zero)."""
 
     strategy: str
     day: dt.date
@@ -271,6 +365,7 @@ class DayPractice:
     what_if_net: float
     pending: int = 0
     excluded_rows: int = 0
+    money: DayMoney | None = None
 
     @property
     def traded(self) -> bool:
@@ -294,6 +389,45 @@ class DayPractice:
         return self.own_net if self.own_n > 0 else (self.what_if_net if self.strategy in WHAT_IF_COUNTS_FOR else 0.0)
 
 
+def _is_mirror(signal: str | None) -> bool:
+    """A desk what-if signal that is the OPPOSITE bet of its plain twin (``<tag>_inverted_below_bar``)."""
+    return bool(signal) and "_inverted_below_bar" in str(signal)
+
+
+def _without_old_window(rows: Sequence[Any]) -> tuple[list[Any], int, int]:
+    """``(graded rows not graded by the old window, independent windows the old rule carried, raw old-window rows)``."""
+    graded = [r for r in rows if er.is_graded(r)]
+    fresh = [r for r in graded if not getattr(r, "graded_before_hold_ended", False)]
+    old_windows = sum(1 for r in er.independent_rows(graded) if getattr(r, "graded_before_hold_ended", False))
+    return fresh, old_windows, len(graded) - len(fresh)
+
+
+def day_money(rows_of_day: Sequence[Any], strategy: str, day: dt.date, windows: Sequence[Any] = ()) -> DayMoney:
+    """The money record of ``strategy`` on ``day`` from that day's prediction rows (:class:`DayMoney` says which rows count)."""
+    kept = er.drop_degraded([r for r in rows_of_day if r.market_date == day], windows)
+    tags = er._tags(strategy)
+    own_rows = [r for r in kept if r.signal in tags and r.risk_allowed]
+    what_if_rows: list[Any] = []
+    mirror_rows: list[Any] = []
+    experiments = 0
+    if strategy == "opening_drive":
+        wanted = [r for r in kept if er.strategy_of_row(r) == strategy and er.kind_of_row(r) == "what_if"]
+        what_if_rows = [r for r in wanted if r.signal not in EXPERIMENT_SIGNALS]
+        experiments = sum(1 for r in wanted if r.signal in EXPERIMENT_SIGNALS and er.is_graded(r))
+    elif strategy == "signal_desk":
+        below = [r for r in kept if r.signal in er.DESK_BELOW_BAR_SIGNALS]
+        what_if_rows = [r for r in below if not _is_mirror(r.signal)]
+        mirror_rows = [r for r in below if _is_mirror(r.signal)]
+    own, own_old_n, own_old_rows = _without_old_window(own_rows)
+    what_if, wi_old_n, wi_old_rows = _without_old_window(what_if_rows)
+    mirror, _mirror_old_n, _mirror_old_rows = _without_old_window(mirror_rows)
+    own_n, own_wins, own_net = er._independent_net(own)
+    wi_n, wi_wins, wi_net = er._independent_net(what_if)
+    mirror_n, _mirror_wins, mirror_net = er._independent_net(mirror)
+    return DayMoney(strategy, day, own_n, own_wins, own_net, wi_n, wi_wins, wi_net, mirror_n, mirror_net,
+                    own_old_n + wi_old_n, own_old_rows + wi_old_rows, experiments)
+
+
 def window_practice(history: Sequence[Any], days: Sequence[dt.date], windows: Sequence[Any] = ()
                     ) -> dict[tuple[str, dt.date], DayPractice]:
     """``{(strategy, day): DayPractice}`` for each shadow strategy and each of ``days``, from ``history`` (every prediction row
@@ -303,22 +437,174 @@ def window_practice(history: Sequence[Any], days: Sequence[dt.date], windows: Se
     **The desk's what-if rows count** (Q1; fix round 2, V-2): `eod_review.strategy_of_row` names a desk what-if row
     (``<tag>_below_bar``) by its own signal, on purpose, so that no learner counts it as the desk's own record. This review's "traded or
     not" counts them for the desk, as it counts the drive's, so they are added here: independent windows of graded rows outside the
-    degraded windows, and the rows dropped as degraded go into ``excluded_rows`` (a session that lost its rows is not a no-trade day)."""
+    degraded windows, and the rows dropped as degraded go into ``excluded_rows`` (a session that lost its rows is not a no-trade day).
+
+    Each :class:`DayPractice` also carries ``money`` (:func:`day_money`), the sample the money verdict and the profit lock use."""
     out: dict[tuple[str, dt.date], DayPractice] = {}
+    rows_by_day: dict[dt.date, list[Any]] = {}
+    for row in history:
+        rows_by_day.setdefault(row.market_date, []).append(row)
     for day in days:
         samples = er.strategy_samples(history, day, windows, None)
         desk_rows = [r for r in history if r.market_date == day and r.signal in er.DESK_BELOW_BAR_SIGNALS]
         desk_kept = er.drop_degraded(desk_rows, windows)
         desk_n, desk_wins, desk_net = er._independent_net([r for r in desk_kept if er.is_graded(r)])
+        today_rows = rows_by_day.get(day, [])
         for strategy, s in samples.items():
+            money = day_money(today_rows, strategy, day, windows)
             if strategy == "signal_desk":
                 out[(strategy, day)] = DayPractice(
                     strategy, day, s.n, s.wins, s.net, s.what_if_n + desk_n, s.what_if_wins + desk_wins, s.what_if_net + desk_net,
-                    s.pending, s.excluded_rows + len(desk_rows) - len(desk_kept))
+                    s.pending, s.excluded_rows + len(desk_rows) - len(desk_kept), money)
             else:
                 out[(strategy, day)] = DayPractice(strategy, day, s.n, s.wins, s.net, s.what_if_n, s.what_if_wins, s.what_if_net,
-                                                   s.pending, s.excluded_rows)
+                                                   s.pending, s.excluded_rows, money)
     return out
+
+
+def _dollars(value: float) -> str:
+    return f"{'-' if value < 0 else '+'}${abs(value):,.2f}"
+
+
+@dataclass(frozen=True, slots=True)
+class MoneySample:
+    """The money of one strategy over a set of sessions, on ONE basis (:func:`window_money`).
+
+    ``basis`` is ``own`` (the strategy's own risk-allowed rows), ``what-if`` (the drive and the desk only), ``none`` (a money record
+    was read and holds no independent trade) or ``unknown`` (no money record at all: an older caller; unknown is not zero)."""
+
+    strategy: str
+    basis: str
+    n: int = 0
+    wins: int = 0
+    net: float = 0.0
+    sessions: tuple[dt.date, ...] = ()
+    skipped: tuple[dt.date, ...] = ()
+    old_window_n: int = 0
+    old_window_rows: int = 0
+    experiment_rows: int = 0
+    mirror_n: int = 0
+    mirror_net: float = 0.0
+
+    @property
+    def known(self) -> bool:
+        return self.basis != "unknown"
+
+    @property
+    def per_trade(self) -> float | None:
+        return self.net / self.n if self.n else None
+
+
+def window_money(practice: Mapping[tuple[str, dt.date], DayPractice], strategy: str, days: Iterable[dt.date], *,
+                 degraded_days: Collection[dt.date] = (), basis: str | None = None) -> MoneySample:
+    """The money sample of ``strategy`` over ``days``: one basis, independent windows, no mirror rows, no old-window rows.
+
+    A session in ``degraded_days`` is skipped and named. A session with no money record is not read (unknown is not zero). The basis is
+    ``own`` when any clean session holds an own independent trade, else ``what-if`` (the drive and the desk), else ``none``: **own and
+    what-if rows are never added together.** The BEFORE side of a verdict passes the AFTER side's ``basis``."""
+    clean: list[DayMoney] = []
+    used: list[dt.date] = []
+    skipped: list[dt.date] = []
+    for day in days:
+        entry = practice.get((strategy, day))
+        money = None if entry is None else entry.money
+        if money is None:
+            continue
+        if day in degraded_days:
+            skipped.append(day)
+            continue
+        clean.append(money)
+        used.append(day)
+    if not clean and not skipped:
+        return MoneySample(strategy, "unknown")
+    if basis is None:
+        if sum(m.own_n for m in clean) > 0:
+            basis = "own"
+        elif strategy in WHAT_IF_COUNTS_FOR and sum(m.what_if_n for m in clean) > 0:
+            basis = "what-if"
+        else:
+            basis = "none"
+    elif basis not in ("own", "what-if"):
+        basis = "none"                                  # the other side had no trade, or no sample: nothing to compare on
+    if basis == "own":
+        n, wins, net = (sum(m.own_n for m in clean), sum(m.own_wins for m in clean), sum(m.own_net for m in clean))
+    elif basis == "what-if" and strategy in WHAT_IF_COUNTS_FOR:
+        n, wins, net = (sum(m.what_if_n for m in clean), sum(m.what_if_wins for m in clean), sum(m.what_if_net for m in clean))
+    else:
+        n = wins = 0
+        net = 0.0
+    return MoneySample(strategy, basis, n, wins, round(net, 2), tuple(used), tuple(skipped),
+                       sum(m.old_window_n for m in clean), sum(m.old_window_rows for m in clean), sum(m.experiment_rows for m in clean),
+                       sum(m.mirror_n for m in clean), round(sum(m.mirror_net for m in clean), 2))
+
+
+def money_noise(n: int, other: int | None = None) -> str:
+    """The noise label of a figure (`eod_review.noise_label`); of a two-sided figure the SMALLER n decides, as the tightening
+    verdict always did."""
+    return er.noise_label(n if other is None else min(n, other))
+
+
+_BASIS_WORDS = {"own": "own shadow trades", "what-if": "what-if windows (modelled)"}
+
+
+def _left_out(sample: MoneySample) -> list[str]:
+    parts: list[str] = []
+    if sample.old_window_n:
+        parts.append(f"{sample.old_window_n} window(s) graded by the old rule left out")
+    if sample.experiment_rows:
+        parts.append(f"{sample.experiment_rows} experiment row(s) (arms, rich-lifted) left out")
+    if sample.skipped:
+        parts.append(f"{len(sample.skipped)} degraded session(s) skipped ({', '.join(d.isoformat() for d in sample.skipped)})")
+    if sample.mirror_n:
+        parts.append(f"mirror rows not counted: n={sample.mirror_n}, net {_dollars(sample.mirror_net)}")
+    return parts
+
+
+def money_text(sample: MoneySample) -> str:
+    """The ONE sentence every money figure is written with: its basis, "before fees" (no modelled row holds a fee), n (independent
+    windows), the noise label, and what was left out. No figure is turned into a verdict word without its n."""
+    if not sample.known:
+        return "money not computed for these sessions (no money record): unknown, never read as zero"
+    if sample.basis not in _BASIS_WORDS or sample.n == 0:
+        head = (f"no independent trade on the money basis (own, or what-if for the drive and the desk) over "
+                f"{len(sample.sessions)} session(s)")
+    else:
+        head = (f"{_BASIS_WORDS[sample.basis]}: n={sample.n} independent, {sample.wins} wins, net {_dollars(sample.net)} before fees "
+                f"({_dollars(sample.net / sample.n)} a trade), {len(sample.sessions)} session(s), {er.noise_label(sample.n)}")
+    return "; ".join([head, *_left_out(sample)])
+
+
+@dataclass(frozen=True, slots=True)
+class ProfitLock:
+    """Whether a strategy is "in profit" over its look-back: ``True`` (at least :data:`PROFIT_LOCK_MIN_TRADES` independent trades and a
+    net above zero on the money sample), ``False``, or ``None`` when the money sample is unknown (no lock: unknown is not "in profit")."""
+
+    strategy: str
+    sample: MoneySample
+    in_profit: bool | None
+
+    @property
+    def locked(self) -> bool:
+        return self.in_profit is True
+
+    def text(self) -> str:
+        k = len(self.sample.sessions)
+        if self.in_profit is None:
+            return "money not computed: no lock (unknown is not \"in profit\")"
+        if self.in_profit:
+            return f"in profit over its last {k} session(s) ({money_text(self.sample)})"
+        return f"not in profit over its last {k} session(s) ({money_text(self.sample)}): no lock"
+
+
+def profit_lock(practice: Mapping[tuple[str, dt.date], DayPractice], strategy: str, days: Iterable[dt.date], *,
+                degraded_days: Collection[dt.date] = ()) -> ProfitLock:
+    """The profit lock of ``strategy`` over ``days`` (the 10-session look-back, ending at the run's day). In profit = at least
+    :data:`PROFIT_LOCK_MIN_TRADES` independent trade(s) AND a net strictly above zero on the money sample. Net exactly $0.00 is not in
+    profit; a degraded session is skipped; an unknown sample is no lock."""
+    sample = window_money(practice, strategy, days, degraded_days=degraded_days)
+    if not sample.known:
+        return ProfitLock(strategy, sample, None)
+    return ProfitLock(strategy, sample, sample.n >= PROFIT_LOCK_MIN_TRADES and sample.net > 0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -429,7 +715,9 @@ def judge_changes(rows: Iterable[LedgerRow], practice: Mapping[tuple[str, dt.dat
     * a **loosening** step (the no-trade rule): ``worked`` when the strategy traded on that first full session,
       ``no_effect`` when it still did not (his 19:40:04 words: "still no trade the next day -> that change is marked did not work").
     * a **tightening** step: ``worse`` when the net per independent trade over the sessions after `live` is below the net over
-      the sessions before it (both measured, n shown), ``insufficient`` when either side has no trade, else ``worked``.
+      the sessions before it (both measured, n shown), ``insufficient`` when either side has no trade, else ``worked``. Since 22 Nov
+      2026 both sides are the MONEY sample (:func:`window_money`: one basis, the after side's; no mirror rows; no old-window rows;
+      before fees), and an unknown sample is ``insufficient``, never zero. Its rule and its timing did not change.
     A "wrong way" step (the move opposes its stated intent) is ``wrong_way``. Every verdict made here carries its session."""
     out: dict[str, Verdict] = {}
     window_start = sessions[0] if sessions else None
@@ -474,9 +762,9 @@ def judge_changes(rows: Iterable[LedgerRow], practice: Mapping[tuple[str, dt.dat
             skipped = f" ({len(candidates)} session(s) after it were degraded or unknown, so they are not a no-trade day)" if candidates else ""
             out[row.change_id] = Verdict(row.change_id, "pending", f"the first full session after it is not judged yet{skipped}")
             continue
-        after = [practice[(row.strategy, d)] for d in sessions if first <= d <= judged_through and (row.strategy, d) in practice]
-        before = [practice[(row.strategy, d)] for d in sessions if d < first and (row.strategy, d) in practice]
         if row.intent == "looser":
+            after = [d for d in sessions if first <= d <= judged_through and (row.strategy, d) in practice]
+            before = [d for d in sessions if d < first and (row.strategy, d) in practice]
             traded = practice[(row.strategy, first)]
             if traded.traded:
                 out[row.change_id] = Verdict(row.change_id, "worked", f"it traded on {first} ({traded.label})", len(before), len(after),
@@ -485,15 +773,191 @@ def judge_changes(rows: Iterable[LedgerRow], practice: Mapping[tuple[str, dt.dat
                 out[row.change_id] = Verdict(row.change_id, "no_effect", f"still no practice trade on {first}", len(before),
                                              len(after), first)
             continue
-        n_a, n_b = sum(p.n for p in after), sum(p.n for p in before)
-        if n_a == 0 or n_b == 0:
-            out[row.change_id] = Verdict(row.change_id, "insufficient", f"n before {n_b}, n after {n_a}", n_b, n_a, first)
+        days_after = [d for d in sessions if first <= d <= judged_through]
+        days_before = [d for d in sessions if d < first]
+        mon_a = window_money(practice, row.strategy, days_after, degraded_days=degraded_days)
+        if not mon_a.known:
+            out[row.change_id] = Verdict(row.change_id, "insufficient",
+                                         "the money sample was not computed for these sessions: unknown, never read as zero", 0, 0, first)
             continue
-        net_a, net_b = sum(p.net for p in after) / n_a, sum(p.net for p in before) / n_b
+        mon_b = window_money(practice, row.strategy, days_before, degraded_days=degraded_days, basis=mon_a.basis)
+        n_a, n_b = mon_a.n, mon_b.n
+        basis_word = _BASIS_WORDS.get(mon_a.basis, "no trade on the money basis")
+        if n_a == 0 or n_b == 0:
+            side = "no trade before it" if n_b == 0 else "no trade after it"
+            out[row.change_id] = Verdict(row.change_id, "insufficient",
+                                         f"{basis_word}: n before {n_b}, n after {n_a}; {side} on this basis (both sides are read on "
+                                         "the after side's basis, before fees)", n_b, n_a, first)
+            continue
+        net_a, net_b = mon_a.net / n_a, mon_b.net / n_b
         word = "worse" if net_a < net_b else "worked"
-        out[row.change_id] = Verdict(row.change_id, word, f"net per independent trade {net_b:+.2f} before (n={n_b}) and "
-                                     f"{net_a:+.2f} after (n={n_a}); {er.noise_label(min(n_a, n_b))}", n_b, n_a, first)
+        left_out = _left_out(mon_a)
+        out[row.change_id] = Verdict(row.change_id, word, f"{basis_word}: net per independent trade {net_b:+.2f} before (n={n_b}) and "
+                                     f"{net_a:+.2f} after (n={n_a}), before fees; {money_noise(n_a, n_b)}"
+                                     + (f"; after side: {'; '.join(left_out)}" if left_out else ""), n_b, n_a, first)
     return out
+
+
+# --------------------------------------------------------------------------- 3b. the money verdict (the second verdict)
+@dataclass(frozen=True, slots=True)
+class MoneyVerdict:
+    """The SECOND verdict of a loosening step (22 Nov 2026): did the trades after it lose money?
+
+    ``verdict`` is ``money_ok`` or ``money_lost`` (:data:`MONEY_TERMINAL`: written once, kept), or one of three states that are never
+    written: ``pending`` (the window is not closed), ``insufficient`` (closed, no trade on the money basis; holds no key) and
+    ``expired`` (the step's first session is before the look-back; no block). ``session`` is the LAST session of the window: the
+    10-session block of a ``money_lost`` step counts from it. ``window`` holds the clean sessions of the window (a stored verdict: its
+    first and last). ``detail`` is the ledger event's detail."""
+
+    change_id: str
+    verdict: str
+    note: str
+    session: dt.date | None = None
+    window: tuple[dt.date, ...] = ()
+    detail: dict[str, Any] = field(default_factory=dict)
+    stored: bool = False
+
+
+def _stored_money(row: LedgerRow) -> MoneyVerdict | None:
+    """The FIRST money verdict already written for ``row`` (the ledger is append-only; a money verdict is written once)."""
+    for event in row.events:
+        if event.event != "verdict" or event.detail.get("verdict") not in MONEY_TERMINAL:
+            continue
+        try:
+            session = dt.date.fromisoformat(str(event.detail.get("session")))
+        except ValueError:
+            session = event.at.astimezone(ET).date()
+        window: list[dt.date] = []
+        for raw in event.detail.get("window") or ():
+            try:
+                window.append(dt.date.fromisoformat(str(raw)))
+            except ValueError:
+                continue
+        return MoneyVerdict(row.change_id, str(event.detail["verdict"]), str(event.detail.get("note") or ""), session,
+                            tuple(window), dict(event.detail), stored=True)
+    return None
+
+
+def _in_force_at(row: LedgerRow) -> dt.datetime | None:
+    """When a change of the ledger took effect: a `setting` row from its `live` event (the bot's boot), every other kind (`retro`,
+    `hand`, `auto`) from its `written` event (a `hand` row is dated at the time the review FOUND it: an upper bound). ``None`` when the
+    change is not in force yet."""
+    return row.live_at if row.kind == "setting" else row.written_at
+
+
+def _next_change_session(row: LedgerRow, rows: Sequence[LedgerRow]) -> dt.date | None:
+    """The first session of the next change of the same strategy that is in force: the earliest `_first_session_after` over the other
+    rows of the strategy that took effect at or after this one. ``None`` when there is none."""
+    mine = _in_force_at(row)
+    if mine is None:
+        return None
+    found: list[dt.date] = []
+    for other in rows:
+        if other.change_id == row.change_id or other.strategy != row.strategy:
+            continue
+        at = _in_force_at(other)
+        if at is None or at < mine:
+            continue
+        session = _first_session_after(at)
+        if session is not None:
+            found.append(session)
+    return min(found) if found else None
+
+
+def judge_money(rows: Iterable[LedgerRow], practice: Mapping[tuple[str, dt.date], DayPractice], sessions: Sequence[dt.date],
+                judged_through: dt.date, verdicts: Mapping[str, Verdict], *,
+                degraded_days: Collection[dt.date] = ()) -> dict[str, MoneyVerdict]:
+    """The money verdict of each loosening `setting` step whose first verdict is ``worked`` (it traded). Any other change has none:
+    a step that did not trade has no trades to judge, and a `retro`, `hand` or `auto` row is not this review's.
+
+    **The window.** ``first`` is the session of the ``worked`` verdict. The window is the first :data:`MONEY_WINDOW_SESSIONS` CLEAN
+    sessions from ``first`` to ``judged_through``, ended sooner by the next change of the same strategy that is in force. A degraded
+    session (or one with no practice record) is skipped, named, and not counted toward the five. It is CLOSED when it holds five
+    sessions, or when the next change is in force on a session at or before ``judged_through``; until then it is ``pending`` and
+    nothing is written.
+
+    **The rule** (``after`` = the window, ``before`` = the clean sessions of the look-back before ``first``, on the after side's basis)::
+
+        money_lost    n_after >= 1 and net_after < 0 and (n_before == 0 or net_after / n_after < net_before / n_before)
+        money_ok      n_after >= 1 otherwise
+        insufficient  n_after == 0 on the money basis (closed; nothing written; holds no key)
+
+    A stored money verdict stands (written once). ``expired``: ``first`` is before the look-back (not judged, no block). A row with no
+    money event is NEVER read as ``money_ok``: it is derived here, from the data, each run, until it is written."""
+    rows = list(rows)
+    out: dict[str, MoneyVerdict] = {}
+    window_start = sessions[0] if sessions else None
+    for row in rows:
+        if row.strategy not in er.SHADOW_STRATEGIES or row.kind != "setting" or row.intent != "looser":
+            continue
+        first_verdict = verdicts.get(row.change_id)
+        if first_verdict is None or first_verdict.verdict != "worked":
+            continue
+        stored = _stored_money(row)
+        if stored is not None:
+            out[row.change_id] = stored
+            continue
+        first = first_verdict.session
+        if first is None or window_start is None or first < window_start:
+            out[row.change_id] = MoneyVerdict(row.change_id, "expired",
+                                              "its first session is before the 10-session look-back: its money is not judged, and no "
+                                              "block on its key lasts past the look-back")
+            continue
+        following = _next_change_session(row, rows)
+        window: list[dt.date] = []
+        skipped: list[dt.date] = []
+        for day in sessions:
+            if day < first or day > judged_through:
+                continue
+            if following is not None and day >= following:
+                break
+            if day in degraded_days or (row.strategy, day) not in practice:
+                skipped.append(day)
+                continue
+            window.append(day)
+            if len(window) >= MONEY_WINDOW_SESSIONS:
+                break
+        by_next = following is not None and following <= judged_through
+        if len(window) < MONEY_WINDOW_SESSIONS and not by_next:
+            out[row.change_id] = MoneyVerdict(
+                row.change_id, "pending",
+                f"the money window has {len(window)} of {MONEY_WINDOW_SESSIONS} clean sessions and no later change of this strategy "
+                "is in force yet: not judged, nothing written", window=tuple(window))
+            continue
+        degraded_in_window = [d for d in skipped if d in degraded_days]
+        after = window_money(practice, row.strategy, sorted([*window, *degraded_in_window]), degraded_days=degraded_in_window)
+        before = window_money(practice, row.strategy, [d for d in sessions if d < first], degraded_days=degraded_days,
+                              basis=after.basis)
+        closed = (f"the window closed: {MONEY_WINDOW_SESSIONS} clean sessions" if len(window) >= MONEY_WINDOW_SESSIONS
+                  else f"the window closed by the next change of this strategy, in force from {following}")
+        if not window or after.n == 0:
+            out[row.change_id] = MoneyVerdict(
+                row.change_id, "insufficient",
+                f"{closed}, and no independent trade on the money basis in it ({money_text(after)}): nothing written, no key held",
+                window[-1] if window else None, tuple(window))
+            continue
+        lost = after.net < 0 and (before.n == 0 or after.net / after.n < before.net / before.n)
+        word = "money_lost" if lost else "money_ok"
+        versus = (f"before it: n={before.n}, net {_dollars(before.net)} ({_dollars(before.net / before.n)} a trade)" if before.n
+                  else "nothing before it on this basis (the loss alone decides)")
+        note = (f"{money_text(after)}; {versus}; {closed}; sessions {window[0]} to {window[-1]}")
+        out[row.change_id] = MoneyVerdict(row.change_id, word, note, window[-1], tuple(window),
+                                          money_event_detail(word, note, window, after, before))
+    return out
+
+
+def money_event_detail(word: str, note: str, window: Sequence[dt.date], after: MoneySample, before: MoneySample) -> dict[str, Any]:
+    """The ``detail`` of the `verdict` ledger event of a money verdict. Additive: every key is new, and the code of before this build
+    reads none of them (it skips the word)."""
+    return {
+        "verdict": word, "basis": "money", "note": note, "session": window[-1].isoformat(),
+        "window": [window[0].isoformat(), window[-1].isoformat()],
+        "n_before": before.n, "n_after": after.n, "net_before": before.net, "net_after": after.net,
+        "trade_basis": after.basis, "fees": "before fees", "noise": money_noise(after.n, before.n if before.n else None),
+        "old_window_n": after.old_window_n, "old_window_rows": after.old_window_rows, "experiment_rows": after.experiment_rows,
+        "mirror_n": after.mirror_n, "mirror_net": after.mirror_net,
+        "skipped_degraded": [d.isoformat() for d in after.skipped],
+    }
 
 
 # --------------------------------------------------------------------------- 4. the refusal conditions
@@ -640,6 +1104,8 @@ class NoStep:
     no_lever: tuple[str, ...] = ()
     blocked: tuple[str, ...] = ()
     code_items: tuple[str, ...] = ()
+    profit_lock: ProfitLock | None = None
+    """Set when the profit lock is why there is no step (:func:`decide`): the day file and the JSON say so, with its figures."""
 
 
 OPERATOR_KINDS = ("retro", "hand", "auto")
@@ -711,6 +1177,11 @@ class StepContext:
     practice: Mapping[tuple[str, dt.date], DayPractice]
     degraded: bool = False
     held: frozenset[str] = frozenset()
+    money: Mapping[str, MoneyVerdict] = field(default_factory=dict)
+    """The money verdicts of the ledger's loosening steps (:func:`judge_money`): a ``money_lost`` step blocks its key and direction, a
+    ``pending`` one holds its looser pair. Empty = none was computed (an older caller): nothing is blocked by money."""
+    degraded_days: Collection[dt.date] = frozenset()
+    """The sessions that are degraded as a whole day: skipped by the profit lock (CLAUDE.md section 5)."""
 
 
 def _rollback(key: str, old: Any) -> str:
@@ -757,7 +1228,7 @@ def choose_step(strategy: str, conditions: Sequence[Condition], ctx: StepContext
     blocker = _step_blocker(strategy, mine, ctx)
     if blocker is not None:
         return blocker
-    failed = _failed_in_window(mine, ctx.verdicts, ctx.window)
+    failed = _failed_in_window(mine, ctx.verdicts, ctx.window, ctx.money)
     no_lever: list[str] = []
     blocked: list[str] = []
     code_items: list[str] = []
@@ -802,22 +1273,35 @@ def choose_step(strategy: str, conditions: Sequence[Condition], ctx: StepContext
     return NoStep(strategy, reason, tuple(no_lever), tuple(blocked), tuple(code_items))
 
 
-def _failed_in_window(mine: Sequence[LedgerRow], verdicts: Mapping[str, Verdict],
-                      window: Sequence[dt.date]) -> set[tuple[str, str]]:
+def _failed_in_window(mine: Sequence[LedgerRow], verdicts: Mapping[str, Verdict], window: Sequence[dt.date],
+                      money: Mapping[str, MoneyVerdict] | None = None) -> set[tuple[str, str]]:
     """The (key, intent) pairs of ``mine`` that were tried and failed INSIDE the look-back: a failed verdict whose session (the day
     it was judged, or the day it was reversed, or the day it was proposed) is one of the window's days. His rule is "the last 10
-    days", not for ever (fix round, B3)."""
+    days", not for ever (fix round, B3). **Since 22 Nov 2026 a ``money_lost`` verdict (``money``) is a failure too:** its session is the
+    last session of its money window, so its block lasts the 10 sessions of the look-back counted from there."""
     first = window[0] if window else None
     out: set[tuple[str, str]] = set()
     for row in mine:
+        if row.intent not in ("looser", "tighter"):
+            continue
         verdict = verdicts.get(row.change_id)
-        if verdict is None or verdict.verdict not in FAILED or row.intent not in ("looser", "tighter"):
-            continue
-        tried = verdict.session or _row_day(row)
-        if first is not None and tried < first:
-            continue
-        out.add((row.key, row.intent))
+        if verdict is not None and verdict.verdict in FAILED:
+            tried = verdict.session or _row_day(row)
+            if first is None or tried >= first:
+                out.add((row.key, row.intent))
+        mv = (money or {}).get(row.change_id)
+        if mv is not None and mv.verdict in MONEY_FAILED:
+            tried = mv.session or _row_day(row)
+            if first is None or tried >= first:
+                out.add((row.key, row.intent))
     return out
+
+
+def _pending_money_keys(mine: Sequence[LedgerRow], money: Mapping[str, MoneyVerdict] | None) -> set[str]:
+    """The keys of steps whose money window is not closed yet. They hold ONLY their looser pair (a second looser step on the key waits);
+    the tighter direction stays free, so rule 6 can tighten what the step just loosened."""
+    verdicts = money or {}
+    return {row.key for row in mine if (mv := verdicts.get(row.change_id)) is not None and mv.verdict == "pending"}
 
 
 def _unjudged_keys(mine: Sequence[LedgerRow], verdicts: Mapping[str, Verdict]) -> set[str]:
@@ -846,7 +1330,13 @@ def _why_not_this_key(strategy: str, key: str, direction: str, cond: Condition, 
         return f"no room to go {direction}: it is at the end of its grid ({lo:g} to {hi:g})"
     if key in _unjudged_keys(mine, ctx.verdicts):
         return "a live step of this key is not judged yet: it waits for its first full session (a different rule may be loosened)"
+    if direction == "looser" and key in _pending_money_keys(mine, ctx.money):
+        return ("the money of an earlier step of this key is not judged yet: its money window is open (a step aimed at the losses is "
+                "not held)")
     if (key, direction) in failed:
+        if (key, direction) in _failed_in_window(mine, {}, ctx.window, ctx.money):
+            return ("a step of this key in this direction was tried in the last 10 sessions and lost money (its money verdict, "
+                    "`money_lost`)")
         return "a step of this key in this direction was tried in the last 10 sessions and did not work"
     protected = protected_by_hand(key, ctx.ledger, ctx.settings, now_day=ctx.day, window=ctx.window)
     if direction in protected:
@@ -916,7 +1406,7 @@ def choose_tighten(strategy: str, streak: Sequence[dt.date], marker: str | None,
                       code_items=(f"{strategy}: {text}; no dial is named for losses from {marker or 'an unknown source'}",))
     cond = Condition("losses", f"losses from {marker or 'the strategy'}", len(streak), (key,), {key: None})
     mine = [r for r in ctx.ledger if r.strategy == strategy]
-    skip = _why_not_this_key(strategy, key, "tighter", cond, ctx, _failed_in_window(mine, ctx.verdicts, ctx.window), mine)
+    skip = _why_not_this_key(strategy, key, "tighter", cond, ctx, _failed_in_window(mine, ctx.verdicts, ctx.window, ctx.money), mine)
     if skip is not None:
         return NoStep(strategy, f"{text}; the step aimed at the losses is blocked: {key}: {skip}", blocked=(f"{key}: {skip}",))
     old = ctx.settings[key]
@@ -935,23 +1425,39 @@ def choose_tighten(strategy: str, streak: Sequence[dt.date], marker: str | None,
 
 def decide(strategy: str, *, today: DayPractice, conditions: Sequence[Condition], ctx: StepContext,
            marker: str | None = None) -> StepProposal | NoStep:
-    """The one decision for ``strategy`` on ``ctx.day`` (his 19:40:04 and 19:44:20 rules):
+    """The one decision for ``strategy`` on ``ctx.day`` (his 19:40:04 and 19:44:20 rules, and his 22 Nov 11:55:47 rule):
 
     * a day with NO practice trade loosens one step (a different rule than any failed or pending one), or says why it cannot. It
       never tightens, whatever the strategy did on earlier days (fix round B2: a streak that was completed days ago tightened on
       every later no-trade day);
     * a day that traded and COMPLETES (or extends) a losing streak of its last three traded sessions gets a step aimed at the
       losses, never a failed step of the last 10 days and never a key whose step is not judged yet; it is never a switch-off;
+    * **the profit lock (22 Nov 2026, "if a rule is working and making money never mess it"):** a strategy in profit over its last 10
+      sessions (:func:`profit_lock`: a net above zero on the MONEY sample, at least one independent trade; unknown = no lock) gets NO
+      step after a losing streak. The streak stays in the words of the decision: it is a report line. By default the lock stops only
+      this step; :data:`PROFIT_LOCK_COVERS_LOOSEN` also puts it on the no-trade loosening. It comes after the refusals below and
+      before :func:`choose_step` and :func:`choose_tighten`;
     * any other day that traded is a keep. **Not built, said plainly (review S6):** his words say the review "loosens, tightens or
       keeps" once the strategy trades. The tighten branch is the streak step above; a loosen step on a day that traded is not built,
       because his rules do not say which dial or on what evidence. The day record says "keep" and shows the ten sessions."""
     settings = ctx.settings
     if settings.get(f"{strategy}_mode") == "act" or settings.get(f"{strategy}_enabled") is False or ctx.degraded:
         return choose_step(strategy, conditions, ctx)          # the same three refusals, in one place
+    days = [d for d in ctx.window if d <= ctx.day]
     if not today.traded:
+        if PROFIT_LOCK_COVERS_LOOSEN:
+            lock = profit_lock(ctx.practice, strategy, days, degraded_days=ctx.degraded_days)
+            if lock.locked:
+                return NoStep(strategy, f"no practice trade today, but it is {lock.text()}: the profit lock (it also covers the "
+                                        "no-trade loosening) leaves its rules alone", profit_lock=lock)
         return choose_step(strategy, conditions, ctx)
-    streak = losing_streak(ctx.practice, strategy, [d for d in ctx.window if d <= ctx.day])
+    streak = losing_streak(ctx.practice, strategy, days)
     if streak and streak[-1] == ctx.day:
+        lock = profit_lock(ctx.practice, strategy, days, degraded_days=ctx.degraded_days)
+        if lock.locked:
+            return NoStep(strategy, f"it lost on each of its last {len(streak)} traded sessions "
+                                    f"({', '.join(d.isoformat() for d in streak)}), but it is {lock.text()}: the profit lock leaves its "
+                                    "rules alone (a report line, not a step: rule 6 amended 22 Nov 2026)", profit_lock=lock)
         blocker = _step_blocker(strategy, [r for r in ctx.ledger if r.strategy == strategy], ctx)
         if blocker is not None:
             return blocker

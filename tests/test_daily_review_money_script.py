@@ -16,6 +16,7 @@ import hashlib
 import importlib.util
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -24,7 +25,17 @@ from tbot.learning import change_ledger_door as door
 from tbot.ops import change_ledger as ledger
 from tbot.research import rule_review as rr
 from tests.eod_review_fixture import add_prediction, add_rejection, fixture_log, make_ledger, seed
-from tests.test_daily_review_fix_round_script import FRI, KEY, MON, TUE, _apply_by_hand_on_friday, _at, _book, _rows, _run
+from tests.test_daily_review_fix_round_script import (
+    FRI,
+    KEY,
+    MON,
+    TUE,
+    _apply_by_hand_on_friday,
+    _at,
+    _book,
+    _rows,
+    _run,
+)
 from tests.test_daily_rule_review_rules import _change
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -127,7 +138,7 @@ def test_a_no_propose_run_wrote_a_money_verdict(drive):
 
 
 # ------------------------------------------------------------------------------------------------------ the older reader
-def _old_module(tmp_path):
+def _old_module(tmp_path, monkeypatch):
     shown = subprocess.run(["git", "show", f"{BASE}:src/tbot/research/rule_review.py"], cwd=ROOT, capture_output=True, text=True,
                            timeout=30)
     if shown.returncode != 0:
@@ -136,15 +147,16 @@ def _old_module(tmp_path):
     path.write_text(shown.stdout, encoding="utf-8")
     spec = importlib.util.spec_from_file_location("rule_review_before_money", path)
     module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "rule_review_before_money", module)       # a slots dataclass looks its module up by name
     spec.loader.exec_module(module)
     assert not hasattr(module, "MONEY_TERMINAL"), "this is the code from before the build"
     return module
 
 
-def test_an_older_code_reader_failed_on_a_money_event(drive, tmp_path):
+def test_an_older_code_reader_failed_on_a_money_event(drive, tmp_path, monkeypatch):
     """The live bot's `config_sync` and the review of before this build read the same file. A new `verdict` word must not move
     either: the old code skips a word that is not in its `TERMINAL`, and the door counts it as a normal event."""
-    old = _old_module(tmp_path)
+    old = _old_module(tmp_path, monkeypatch)
     step = _step_and_next_change(drive)
     acks_before, _ = door.acknowledged_rows(drive)
     _run(drive, TUE)
