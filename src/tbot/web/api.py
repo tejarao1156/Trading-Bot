@@ -6188,11 +6188,11 @@ def _flow_missing_reasons(f) -> tuple[str | None, str | None]:
 
 # ---- blockers: the gate the only strategy that trades faces (P-3, UIS-8, 21 Nov 2026) ----
 
-LONG_TERM_GATE_RULES = ("R6", "R14", "R15", "R20", "R21")
+LONG_TERM_GATE_RULES = ("R6", "R14", "R15", "R20", "R21", "R22")
 """The risk rules that refuse a ``long_term`` buy. ``/api/blockers`` multiplies news x flow x chart x data, which
 is the path of an untagged news candidate; ``long_term`` takes its direction from the opening-drive move rule and
-meets these. R6 (the cost gate), R20 (its own daily cap) and R21 (its $2,000 capital envelope) name long-term in
-their refusal text; R14 (buying power) and R15 (open positions) refuse every proposer and name none. The reason
+meets these. R6 (the cost gate), R20 (its own daily cap), R21 (its $2,000 capital envelope) and R22 (no opposite-side
+lot while one is held) name long-term in their refusal text; R14 (buying power) and R15 (open positions) refuse every proposer and name none. The reason
 is read from the ledger's refusal table, which is where the engine records it. **Not every rule that can refuse a
 long_term buy**: the live ledger also holds R2, R9, R17 and NO_CANDIDATE refusals of it, which this panel does not
 read; the page's heading says so (W6)."""
@@ -9295,6 +9295,17 @@ _SWITCH_WHAT: dict[str, str] = {
         "session-end flatten window. With no fresh printed bid it holds the lot, "
         "and a sale that does not fill leaves it overnight. Off carries a lot to its target, its "
         "stop or its 45-day limit. A prod profile always sets this switch to ON."),
+    "long_term_one_side_only": (
+        "One side for long_term. On refuses a new long_term buy when an open long_term lot is on the other "
+        "side. A call is not bought beside a put, and a put is not bought beside a call. A lot of the same "
+        "side is still allowed. It only refuses. A prod profile always sets this switch to ON. To allow both "
+        "sides, set the settings row long_term_one_side_only to false, and then restart."),
+    "long_term_gate_first_shadow_enabled": (
+        "Gate-first record for long_term, record only. On writes one record for each check with a priced "
+        "long_term pick. If a risk rule refused the live pick, the record holds the first contract in rank "
+        "order that passes every risk rule. It places no order and changes no pick. The rows are never "
+        "counted as trades. A prod profile always sets this switch to OFF. To stop the record, set the "
+        "settings row long_term_gate_first_shadow_enabled to false, and then restart."),
     "capability_events_enabled": (
         "Capability record. It writes each change of the capability level, and the reason, to "
         "the ledger. Only the --status command and the end-of-day review read it. It only "

@@ -163,7 +163,8 @@ def test_the_new_switch_descriptions_were_not_simple_technical_english():
                  "news_widened_direction_enabled", "news_cluster_enabled", "llm_shadow_enabled",
                  "llm_preopen_enabled", "llm_mimo_enabled", "llm_jev_enabled",
                  "shadow_auto_promotion_enabled", "run_now_trigger_enabled", "rule_loop_enabled",
-                 "rule_promotion_gate_enabled", "opening_drive_earn_back_override"):
+                 "rule_promotion_gate_enabled", "opening_drive_earn_back_override",
+                 "long_term_one_side_only", "long_term_gate_first_shadow_enabled"):
         text = _SWITCH_WHAT[name]
         assert ";" not in text and "—" not in text, name
         for sentence in re.split(r"(?<=\.)\s+(?=[A-Z])", text.strip()):
@@ -324,7 +325,8 @@ def test_a_switch_text_named_a_dial_that_is_not_a_setting():
     from tbot.web.api import _SWITCH_WHAT
 
     for name in ("long_term_enabled", "manual_close_fast_lane", "paper_loss_halts_enabled",
-                 "long_term_same_day_only", "llm_preopen_enabled"):
+                 "long_term_same_day_only", "llm_preopen_enabled", "long_term_one_side_only",
+                 "long_term_gate_first_shadow_enabled"):
         for word in re.findall(r"\b[a-z]+(?:_[a-z0-9]+){2,}\b", _SWITCH_WHAT[name]):
             assert word in DEFAULTS or word in {name}, f"{name}: the text names {word}, which is not a setting"
 
