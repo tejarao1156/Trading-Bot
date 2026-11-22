@@ -23,7 +23,11 @@ import pytest
 from tbot.config import load_config
 from tbot.data.events import TSLA_SCHEDULE
 from tbot.market_calendar import ET, is_trading_day
-from tbot.paper_trading.compute.long_term import LongTermProfile, profile_from_config
+from tbot.paper_trading.compute.long_term import (
+    LongTermProfile,
+    event_flatten_skips_same_day_lots_from_config,
+    profile_from_config,
+)
 from tbot.paper_trading.risk import long_term_exits as lte
 from tbot.risk.exits import ExitReason
 from tests.test_long_term_same_day import (
@@ -260,6 +264,26 @@ def test_a_fault_in_the_exemption_skipped_the_flatten():
     opened = Broken(2026, 11, 18, 10, 0, tzinfo=ET)
     d = _decide(CFG_ON, now=at(10, 5), opened_at=opened)
     assert d.reason is lte.LongTermExitReason.EVENT_FLATTEN
+
+
+def test_a_fault_reading_the_mode_exempted_a_lot():
+    """The verifier's survivor V10. When the R17 mode cannot be read (a settings mapping that raises on
+    that key), the reader answers False, never True: unknown is not permission. The lot opened today
+    then keeps the old event flatten, as a prod profile does. A fault that granted the exemption would
+    hold a lot through a report on a settings fault."""
+    class ModeFault(dict):
+        def __getitem__(self, key):
+            if key == "earnings_blackout_mode":
+                raise RuntimeError("settings fault")
+            return super().__getitem__(key)
+
+    config = ModeFault(CFG_ON)
+    assert event_flatten_skips_same_day_lots_from_config(config) is False
+    assert profile_from_config(config).event_flatten_skips_same_day_lots is False
+    d = _decide(config, now=at(10, 5), opened_at=at(10, 0))
+    assert d.reason is lte.LongTermExitReason.EVENT_FLATTEN, (d.reason, d.detail)
+    # the same lot under the readable configuration is held, so the fault is what changed the answer
+    assert _decide(CFG_ON, now=at(10, 5), opened_at=at(10, 0)).reason is ExitReason.HOLD
 
 
 def test_the_profile_field_was_read_from_the_wrong_keys():

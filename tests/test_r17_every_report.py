@@ -137,6 +137,26 @@ def test_the_cutoff_was_read_on_the_utc_date_of_a_late_evening_report():
         assert same_day_cutoff(event) == dt.datetime.combine(day, SAME_DAY_ENTRY_CUTOFF, tzinfo=ET)
 
 
+def test_a_report_at_exactly_the_close_was_called_inside_the_session():
+    """The verifier's survivor V1. The scope is a report that lands AT OR AFTER the close of its own
+    day, so a report at exactly the close (16:00 on a full day, 13:00 on a half day) gets the 14:00 ET
+    cut-off; the minute before it is inside the session and keeps the full blackout. A cut-off test
+    that read ``event.when <= close`` as "inside" would leave that report with no cut-off."""
+    seen_full = seen_half = False
+    day = dt.date(2027, 1, 4)
+    while day <= dt.date(2027, 12, 31):
+        session = session_for(day)
+        if session is not None:
+            at_close = dataclasses.replace(_report(day), when=session.close)
+            before = dataclasses.replace(_report(day), when=session.close - dt.timedelta(minutes=1))
+            assert same_day_cutoff(at_close) == dt.datetime.combine(day, SAME_DAY_ENTRY_CUTOFF, tzinfo=ET), day
+            assert same_day_cutoff(before) is None, day
+            half = session.close.astimezone(ET).hour < 16
+            seen_half, seen_full = seen_half or half, seen_full or not half
+        day += dt.timedelta(days=1)
+    assert seen_full and seen_half, "the sweep must meet a full day and a half day"
+
+
 def test_a_report_inside_the_session_was_opened_by_the_renewal():
     """A report one minute before its own day's close is passed by a lot opened that morning, and
     no 14:00 cut-off describes it: it keeps the full blackout, for a 2027 date as for a 2026 one.
