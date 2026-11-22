@@ -238,3 +238,18 @@ def test_every_path_keeps_a_mark(tmp_path):
 @pytest.mark.parametrize("raw", [None, [], "x", 3])
 def test_from_dict_tolerates_a_judged_section_of_the_wrong_type(raw):
     assert Calibration.from_dict({"judged_at_floor": raw}).judged_at_floor == {}
+
+
+def test_the_mark_was_lost_when_lessons_were_recovered_from_the_backup(tmp_path):
+    """Review of 22 Nov 2026, surviving mutant M06: no test covered the lock through the `.bak` recovery of `load`. The
+    main file is damaged, the backup holds a record of 29 windows and the mark of 31: the lock must hold."""
+    mark = {"n": 31, "wins": 10, "floor": 30, "seen_at": "2026-11-21T20:00:00+00:00", "seen_by": "boot"}
+    _stored(tmp_path, n=29, wins=9, judged={PATH: mark}, name="lessons.json.bak")
+    (tmp_path / "lessons.json").write_text("{not json")
+    lp = LearningLoop(path=tmp_path / "lessons.json")
+    lp.load()
+    assert lp.calibration.judged_at_floor[PATH]["n"] == 31, "the backup recovery dropped the mark"
+    assert lp.calibration.path_performance[PATH]["n"] == 29
+    held = earned_confidence(PATH, 0.55, lp.calibration.path_performance[PATH], break_even=0.70,
+                             judged=lp.calibration.judged_at_floor[PATH])
+    assert held.demoted and held.confidence < 0.33, held
