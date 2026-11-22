@@ -145,15 +145,21 @@ class HeldReader:
             # HELD-READ-EVERY-5S: the engine's own read asks once more after a request that FAILED (a slow read, a
             # connection error, a server error), never after a venue that answered with no row.
             first = reader.held_snapshot_checked(batch)
+            if first.sent == 0:
+                # The gate closed between the check above and the request (a rate limit came in, or another held
+                # request was in flight): nothing was sent. The window count above is an over-count, the safe side.
+                return HeldReadResult(
+                    skipped="the held read was held back at the last moment (a rate limit came in, or another "
+                            "held request was in flight)")
             got = first.answers
             if first.failed:
                 failed_words = f"the request failed ({first.kind})"
                 if first.kind in _RETRY_KINDS:
                     again = self._retry(reader, hold_reason, batch, t0)
-                    if again is not None:
-                        requests, got = 2, again.answers
-                        failed_words = f"the request failed ({again.kind}) and was asked once more" \
-                            if again.failed else None
+                    if again is not None and again.sent > 0:
+                        requests, got = first.sent + again.sent, again.answers
+                        failed_words = (f"the request failed ({again.kind}) and was asked once more"
+                                        if again.failed else None)
         else:
             got = snapshot(batch)
         latency_ms = max(0.0, (self._clock() - t0) * 1000.0)

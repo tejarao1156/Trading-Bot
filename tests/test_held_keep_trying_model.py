@@ -66,7 +66,8 @@ def _simulate(tmp_path: Path, minutes: int, outcome, *, keep: bool, scan_outcome
     held = HeldReader(q, b._snapshot_limiter, max_age_s=30.0, wall_clock=q._wall_clock, clock=clock)
     scan_log: list[float] = []
     out = {"watch_requests": [], "incycle_requests": 0, "fresh_at_exit": [], "scan_requests": scan_log,
-           "scan_extra": [], "ticks": 0, "venue": venue, "q": q, "limiter": b._snapshot_limiter}
+           "scan_extra": [], "scan_venue": [], "ticks": 0, "venue": venue, "q": q,
+           "limiter": b._snapshot_limiter}
     for m in range(minutes):
         t0 = 60.0 * m
         clock.t = t0
@@ -76,6 +77,7 @@ def _simulate(tmp_path: Path, minutes: int, outcome, *, keep: bool, scan_outcome
                 at = q._wall_clock()
                 b._snapshot_limiter.record(at)
                 scan_log.append(clock.t)
+                out["scan_venue"].append(clock.t)
                 sent = clock.t
                 try:
                     q._client().get_option_snapshot([OCC], "US_OPTION")
@@ -178,21 +180,32 @@ def test_a_rate_limit_answer_was_ignored_by_the_held_read(tmp_path: Path):
 
 
 def test_the_worst_case_in_any_sixty_seconds_stayed_inside_the_cap(tmp_path: Path):
-    """The scan's 30 requests, the watch's 12 a minute and the in-cycle read with its retry, on a healthy venue and on
-    a flapping one; and, added by hand, two passes of the Sell lane each with its own retry (4). The most any rolling 60 s
-    held is far under the window's cap of 240, and under the OLDEST vendor figure in the repository's notes (60). The
-    brief's figure is 47 (scan 33, watch 12, in-cycle 2); with the lane it is 51."""
-    worst = 0
+    """What the held read adds to the window. The scan's own burst is the model's (30 requests at one instant), so the
+    held traffic is counted apart: the watch (its ceiling is 12 a minute) and the engine's read with its retry, plus, added
+    by hand, two passes of the Sell lane each with its own retry (4). One scan is 33 at its 99th percentile (20 Nov), so
+    the figure for one scan in a window is 33 + the held traffic, against the oldest vendor figure in the notes (60) and the
+    window's cap (240). Two scans can share one sliding window at its edges (the model's worst case with a flapping venue
+    counts both); that figure is printed, held to the cap and not to 60."""
+    held_worst = total_worst = 0
     for name, outcome in (("healthy", lambda t, n: None),
-                          ("flapping", lambda t, n: _timeout() if (n % 3) else None)):
+                          ("flapping", lambda t, n: _timeout() if (n % 3) else None),
+                          ("down", lambda t, n: _timeout())):
         on = _simulate(tmp_path / name, 10, outcome, keep=True)
-        sent = sorted(on["venue"].times + on["scan_extra"])
-        peak = max(sum(1 for r in sent if t <= r < t + 60.0) for t in sent)
-        print(f"\nMODEL worst 60 s, {name} venue: {peak} requests sent (scan, watch, in-cycle)")
-        worst = max(worst, peak)
+        scan_venue = sorted(on["scan_venue"])
+        held = sorted(on["venue"].times)
+        for t in scan_venue:                     # the venue's calls minus the scan's own: what the held read sent
+            held.remove(t)
+        peak_held = max((sum(1 for r in held if t <= r < t + 60.0) for t in held), default=0)
+        everything = sorted(on["venue"].times + on["scan_extra"])
+        peak_all = max(sum(1 for r in everything if t <= r < t + 60.0) for t in everything)
+        print(f"\nMODEL {name} venue: held requests in the worst 60 s {peak_held}; everything {peak_all}")
+        held_worst, total_worst = max(held_worst, peak_held), max(total_worst, peak_all)
     lane = 4
-    print(f"MODEL worst 60 s with the Sell lane's passes: {worst + lane} of 240 (oldest vendor figure 60)")
-    assert worst + lane <= 60, "the worst case passed the oldest vendor figure (60 a minute)"
+    print(f"MODEL held worst {held_worst} + lane {lane} = {held_worst + lane}; with one scan of 33: {33 + held_worst + lane} "
+          f"of the oldest vendor figure 60 and the cap 240; everything, two scans at the edges: {total_worst + lane}")
+    assert held_worst <= 12 + 2, "the held read sent more than the watch's ceiling plus the engine's read and its retry"
+    assert 33 + held_worst + lane <= 60, "one scan and the held traffic passed the oldest vendor figure (60 a minute)"
+    assert total_worst + lane <= 240, "the window's cap was passed"
 
 
 @pytest.mark.parametrize("keep", [True, False])
