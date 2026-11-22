@@ -293,3 +293,55 @@ def test_a_split_read_a_degraded_session():
     rows = [_row(d, "opening_drive_confidence_refused", False, -20.0, 10)]
     got, basis = rr.split_windows("opening_drive", rows, [])
     assert got == [] and basis == "none", "a session that is not in the clean days is not read"
+
+
+# ---------------------------------------------------------------------------------------------------- end to end, through the script
+def test_a_losing_desk_zone_stepped_the_rsi_line_through_the_script(tmp_path, capsys):
+    """The whole path on a real-schema ledger: the desk's what-if windows are joined to the chart RSI of their view, the zone just under the
+    RSI line lost on 3 sessions and the rest won, the fixed list passes S7, and the day record carries ONE step with its split. Nothing is
+    written to the ledger or to a setting (`--no-propose`)."""
+    import importlib.util
+    from pathlib import Path
+
+    from tests.eod_review_fixture import add_prediction, make_ledger, seed
+    from tests.test_daily_review_fix_round_script import FRI, MON, TUE, _at, _book
+
+    days = [dt.date(2026, 11, 17), dt.date(2026, 11, 18), dt.date(2026, 11, 19), FRI, MON, TUE]
+
+    def fill(conn):
+        n = 0
+        for day in days:
+            for slot, (rsi, pnl) in enumerate(((29.6, -30.0), (20.0, 12.0))):        # the zone loses, the rest wins; hours apart: independent
+                at = _at(day, 10 + 2 * slot, 0)
+                add_prediction(conn, at=at, signal="mean_reversion_below_bar", risk_allowed=False, right="C", occ="TSLA261218C00400000",
+                               resolve=("WIN" if pnl > 0 else "LOSS", pnl))
+                conn.execute("INSERT INTO signal_desk_decision_features (cycle_at, market_date, signal_name, direction, confidence, "
+                             "chart_rsi, recorded_at) VALUES (?, ?, 'mean_reversion', 'up', 0.2, ?, ?)",
+                             (at.astimezone(dt.UTC).isoformat(), day.isoformat(), rsi, at.astimezone(dt.UTC).isoformat()))
+                n += 1
+        assert n == 12
+
+    root = tmp_path / "data"
+    root.mkdir()
+    seed(make_ledger(root / "tbot.sqlite3"), fill)
+    for day in (FRI, MON, TUE):
+        _book(root, day)
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "daily_rule_review.py"
+    spec = importlib.util.spec_from_file_location("daily_rule_review_e2e", script_path)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    log = tmp_path / "bot.err.log"
+    log.write_text("2026-11-18 10:00:00 ET INFO    mirrored 4 local rows to Postgres\n", encoding="utf-8")
+    code = script.main(["--data-dir", str(root), "--log", str(log), "--date", TUE.isoformat(), "--no-propose"], now=_at(TUE, 17, 20))
+    assert code == 0, capsys.readouterr().out
+    out = json.loads((root / "rules-daily" / f"{TUE}.json").read_text())
+    desk = next(s for s in out["strategies"] if s["strategy"] == "signal_desk")
+    assert desk["decision"]["kind"] == "step", desk["decision"]
+    assert (desk["decision"]["key"], desk["decision"]["intent"], desk["decision"]["condition"]) == (
+        "signal_desk_mean_reversion_rsi_low", "tighter", "split:S7")
+    assert desk["decision"]["new"] < desk["decision"]["old"]
+    s7 = next(r for r in out["splits"]["signal_desk"]["results"] if r["sid"] == "S7" and r["direction"] == "tighter")
+    assert s7["passed"] and s7["zone"]["n"] == 6 and s7["zone"]["sessions"] == 6 and s7["zone"]["mean"] == -30.0 and s7["reach"] >= 1
+    text = (root / "rules-daily" / f"{TUE}.md").read_text()
+    assert "split:S7" in text and "K = 3 split(s) tested for `signal_desk`" in text and "S7 tighter" in text
+    assert not (root / door.LEDGER_NAME).exists(), "--no-propose wrote a ledger row"
