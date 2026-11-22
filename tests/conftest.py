@@ -40,6 +40,14 @@ with contextlib.suppress(ImportError):
         _real_data_dir_for_guard,
     )
 
+# LEARNING-ARCHIVE (22 Nov 2026): the suite never sets an immutable file flag (one tolerant import, as above). See its docstring.
+with contextlib.suppress(ImportError):
+    from tests._archive_flags_off import (  # noqa: F401  (fixtures: autouse and opt-in)
+        _archive_flag_stub,
+        archive_flag_calls,
+        real_archive_flags,
+    )
+
 FIXTURES = Path(__file__).parent / "fixtures"
 CHAIN_GZ = FIXTURES / "tsla_chain_20260903.json.gz"
 SRC_TBOT = Path(__file__).resolve().parent.parent / "src" / "tbot"
