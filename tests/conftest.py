@@ -29,11 +29,16 @@ from pathlib import Path
 import pytest
 
 # DATA-DIR (21 Nov 2026): the generic guard against any test write under the live data folder (a new module, so this
-# file takes one line; see its docstring). The PD-2 marker guard below stays as it was.
-from tests._real_data_dir_guard import (  # noqa: F401  (fixtures: autouse and overridable)
-    _no_test_writes_under_the_real_data_dir,
-    _real_data_dir_for_guard,
-)
+# file takes one import; see its docstring). The PD-2 marker guard below stays as it was. The import is tolerant for the same
+# reason `_child_python_module` is: `test_a_test_reached_a_third_party_host`, `test_the_root_logger_leaked_between_tests` and
+# `test_webull_chain_suite_isolation` copy THIS file into a scratch tree to run a nested pytest, where there is no `tests`
+# package. In the real tree the import cannot fail without `tests/test_the_suite_never_writes_under_the_real_data_dir.py`
+# failing first (it imports the module and checks that this file carries both fixtures).
+with contextlib.suppress(ImportError):
+    from tests._real_data_dir_guard import (  # noqa: F401  (fixtures: autouse and overridable)
+        _no_test_writes_under_the_real_data_dir,
+        _real_data_dir_for_guard,
+    )
 
 FIXTURES = Path(__file__).parent / "fixtures"
 CHAIN_GZ = FIXTURES / "tsla_chain_20260903.json.gz"

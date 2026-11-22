@@ -210,6 +210,13 @@ def test_conftest_imports_the_generic_guard():
     assert {"_no_test_writes_under_the_real_data_dir", "_real_data_dir_for_guard"} <= imported, imported
 
 
+def test_the_real_conftest_carries_the_generic_guard_fixtures():
+    """conftest imports the guard tolerantly (a nested pytest over a COPY of it has no `tests` package); here, in the real
+    tree, the fixtures must be there: a deleted or renamed module cannot silently switch the guard off."""
+    assert suite._no_test_writes_under_the_real_data_dir is guard._no_test_writes_under_the_real_data_dir
+    assert suite._real_data_dir_for_guard is guard._real_data_dir_for_guard
+
+
 def test_the_pd2_guard_is_still_there():
     """This build widens the PD-2 guard; it does not replace it (`tests/test_the_suite_never_writes_the_pd2_marker_...`)."""
     assert hasattr(suite, "_no_test_writes_the_pd2_marker_under_the_real_data_dir")
