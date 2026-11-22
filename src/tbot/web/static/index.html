@@ -7501,12 +7501,15 @@ function modeCommand(strategy,mode){
     : "set that strategy's _mode setting by hand";
 }
 // One strategy's tier as the bot's last cycle read it: "paper" (it acts), "shadow", or null when
-// no cycle has published one or it is old. Never the boot copy: that is how a hand pause only
-// showed after the 06:00 restart.
+// no cycle has published one, or it is old, or its age is not known. Never the boot copy: that is how a hand
+// pause only showed after the 06:00 restart. P3-2 fix round (F2): an age that is null (the server serves it for a
+// stamp ahead of its clock), not a number, or negative (an older server) is unknown, and unknown is not fresh: the
+// strip then says nothing about a pause. It used to pass as current.
 function liveTier(st,strategy){
   const t=st&&st.strategy_tiers;
   if(!t||!t.tiers||typeof t.tiers[strategy]!=="string") return null;
-  if(t.age_s!=null&&t.age_s>TIER_MAX_AGE_S) return null;
+  const age=(t.age_s==null||typeof t.age_s==="boolean")?NaN:Number(t.age_s);
+  if(!isFinite(age)||age<0||age>TIER_MAX_AGE_S) return null;
   return t.tiers[strategy];
 }
 function checkLine(rec){

@@ -13,6 +13,15 @@ N1. With no live tier read yet (every start, for up to about 120 seconds, until 
 source cell read `boot value (default; the live tier has not been read yet)`. The word "default" there is the origin
 of the boot copy and not the state, but it was the word the W1 review asked to be gone. The origin is still said, in
 other words.
+
+**`liveTier` (fix round, F2 of the review).** `liveTier(st, strategy)` in the page (`index.html`) is the one reader of
+`strategy_tiers.age_s` that decides something: it returns the tier the last cycle read, or `null` when the tier is
+old, and the global strip says "Paused by you" only from a tier it returns. It read `age_s: null` as current: the
+test was `age_s != null && age_s > TIER_MAX_AGE_S`, so an unknown age (the stamp ahead of the clock, which P3-2 now
+serves as `null`) and an old server's negative age both passed as fresh, and a tier was trusted for as long as the
+stamp stayed in the future. It now reads an age that is null, not a number, negative or over the bound as no tier:
+the strip then says nothing about a pause, which is what "unknown" means. Unknown is not fresh.
+`test_a_tier_with_an_unknown_age_was_read_as_current` pins it, and the strip test beside it pins the visible effect.
 """
 from __future__ import annotations
 
@@ -139,3 +148,40 @@ def test_a_mode_with_no_live_tier_to_read_kept_its_origin_word(tmp_path):
     served = api_mod._switches_payload(_state(tmp_path), NOW)
     for key in ("held_read_mode", "held_watch_mode", "exit_trend_mode", "chart_gate_mode", "earnings_blackout_mode"):
         assert _row(served, key)["source"] in ("default", "environment", "settings table"), key
+
+
+# ================================================================================ F2: liveTier read null as current
+def _live_tier(tmp_path, age_s, tier="shadow"):
+    block = {"tiers": {"long_term": tier}, "as_of": "2026-10-02T12:00:00+00:00", "age_s": age_s}
+    return run_page(f"__out=[liveTier({js({'strategy_tiers': block})}, 'long_term'), TIER_MAX_AGE_S];",
+                    tmp_path=tmp_path)
+
+
+def test_a_tier_with_an_unknown_age_was_read_as_current(tmp_path):
+    """The one reader of `strategy_tiers.age_s` that decides something (see the module docstring). Unknown is not
+    fresh: a null age, a negative one (an older server) and one over the bound are no tier; a read of zero or more
+    seconds, inside the bound, is the tier."""
+    _, bound = _live_tier(tmp_path, 10.0)
+    for age in (None, -5.0, -0.5):
+        assert _live_tier(tmp_path, age)[0] is None, f"age_s {age!r} was read as a current tier"
+    assert _live_tier(tmp_path, bound + 1)[0] is None, "an old tier was read as current"
+    for age in (0.0, 10.0, bound):
+        assert _live_tier(tmp_path, age)[0] == "shadow", f"age_s {age!r} was not read as a current tier"
+
+
+def test_the_strip_said_paused_by_you_on_a_tier_of_unknown_age(tmp_path):
+    """The visible effect: a hand pause is announced only from a tier whose age is known."""
+    from tests import ui3_support as S
+    from tests.ui7_support import status
+
+    def strip(age_s):
+        st = status()
+        tiers = {**st["strategy_tiers"]["tiers"], "long_term": "shadow"}
+        st["strategy_tiers"] = {**st["strategy_tiers"], "tiers": tiers, "age_s": age_s,
+                                "since": {"long_term": "2026-11-17T19:12:00+00:00"}}
+        body = (f"__responses={js(S.routes(**{'/api/status': st}))};\nawait refresh();\n"
+                "__out=[__els.gstrip.hidden, __els.gstrip.innerHTML];")
+        return run_page(body, tmp_path=tmp_path)
+
+    assert "Paused by you" in strip(5.0)[1], "the premise: a known age announces the pause"
+    assert "Paused by you" not in strip(None)[1], "a tier of unknown age was announced as a pause"
