@@ -292,7 +292,8 @@ def _strategy_tiers_payload(state: Any) -> dict[str, Any] | None:
     at = getattr(state, "live_tiers_at", None)
     return {"tiers": {str(k): str(v) for k, v in tiers.items()},
             "as_of": at.isoformat() if isinstance(at, dt.datetime) else None,
-            "age_s": _age(at) if isinstance(at, dt.datetime) else None,
+            # P3-2: a stamp ahead of this clock is an unknown age, never a negative one.
+            "age_s": _unsigned_age_s(_age(at)) if isinstance(at, dt.datetime) else None,
             "since": {str(k): v.isoformat()
                       for k, v in (getattr(state, "live_tiers_since", None) or {}).items()
                       if isinstance(v, dt.datetime)},
@@ -2770,6 +2771,40 @@ def _news_to_trade(
     }
 
 
+def _readiness_base_note(state: DashboardState, capital: float) -> str:
+    """The sentence that says which number the readiness drawdown is measured against, and the float in force.
+
+    P3-5 (W3-PAGE, 21 Nov 2026; his 19:13:40 ET decision, line 2: "only the dashboard's readiness text shows the
+    $2,000 float"). ``capital`` is the SETTING (``cfg["capital"]``, $1,000): it is the base of the drawdown
+    (``research/readiness.py``: the equity curve starts at ``starting_capital``), so the verdict is computed on it and
+    this text says so. The float in force (``_effective_float``: the ledger's float once a capital event applies) is
+    said beside it and is NOT used: a base change would move ``max_drawdown`` and needs his word. Text only; the verdict
+    does not read this. A float that cannot be read is said so: unknown is not zero, and not the setting. Never raises.
+
+    Fix round (F3 of the review). ``_effective_float`` falls back to the SETTING in three cases that are not a float
+    read, and the first version called each of them "also the float in force": the capital record could not be read at
+    boot (``capital_record_unknown``: the book was built without its events, so a deposit may be missing); events on
+    the book but no float on it; and a float that is zero or below (a sum nobody sized against: it was drawn as
+    ``$0.00`` or ``$-5.00``). The first is "could not be confirmed", the others "could not be read"."""
+    base = f"The maximum drawdown is measured against the ${capital:,.2f} capital setting"
+    try:
+        if _capital_unknown_why(state) is not None:
+            return f"{base}. The float in force could not be confirmed: the capital record could not be read."
+        in_force = _effective_float(state)
+        pf = state.portfolio
+        book = _book_of(pf)
+        if book is not None and tuple(getattr(book, "capital", ()) or ()) and _book_float(pf, book) is None:
+            in_force = None                            # events, no float on the book: the setting was a fallback
+        known = in_force is not None and math.isfinite(in_force) and in_force > 0
+    except Exception:                                  # a panel never raises
+        in_force, known = None, False
+    if not known:
+        return f"{base}. The float in force could not be read."
+    if abs(in_force - capital) < 0.005:
+        return f"{base}, which is also the float in force."
+    return f"{base}. The float in force is ${in_force:,.2f}; this check does not use it."
+
+
 def _readiness_view(state: DashboardState) -> dict[str, Any]:
     """Whether any strategy has earned real money yet. Usually not, and it says why.
 
@@ -3219,7 +3254,8 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
                           f"priced reflection(s) were in the population before "
                           f"it failed"]}
     notes = [*notes, *v.notes,
-             f"judged against the ${capital:,.2f} float and deflated for "
+             _readiness_base_note(state, capital),
+             f"The verdict is deflated for "
              f"{v.n_trials} trials, the paths the promotion gate counts "
              f"(tbot.learning.promotion.ALL_PATHS): one pooled record of every "
              f"strategy and rule version, not corrected for the rule changes "
@@ -9751,8 +9787,27 @@ def _strategy_of_mode_key() -> dict[str, str]:
         return {}
 
 
+_BOOT_ORIGIN_WORD = {"default": "built-in", "settings table": "settings table", "environment": "environment"}
+"""How a mode row says where its BOOT copy came from while no live tier has been read. The built-in value is not
+called "default" there; any other origin the row cannot name reads "origin not known"."""
+
+
+def _unsigned_age_s(seconds: float | None) -> float | None:
+    """An age in seconds, or ``None`` when it cannot be one: negative (a stamp ahead of the clock it is read
+    against) or not a finite number.
+
+    P3-2 (W3-PAGE, 21 Nov 2026; the W2-PAGE verifier's note N3). A stamp 3 seconds in the future says only that the
+    read was very recent, so "0 s ago" would be a number nobody measured: the age is unknown, and the page says so.
+    An old age is returned as it is: a stale read must look stale."""
+    if seconds is None or isinstance(seconds, bool) or not math.isfinite(seconds) or seconds < 0:
+        return None
+    return seconds
+
+
 def _live_age_s(live: Mapping[str, Any] | None, now: dt.datetime | None) -> float | None:
-    """Seconds since the live tiers were read, from the request's own clock when it has one."""
+    """Seconds since the live tiers were read, from the request's own clock when it has one.
+
+    ``None`` is unknown: no stamp, a naive stamp, or a stamp ahead of the clock (:func:`_unsigned_age_s`)."""
     if not isinstance(live, Mapping):
         return None
     try:
@@ -9760,9 +9815,13 @@ def _live_age_s(live: Mapping[str, Any] | None, now: dt.datetime | None) -> floa
         if now is not None and isinstance(as_of, str):
             then = dt.datetime.fromisoformat(as_of)
             if then.tzinfo is not None and now.tzinfo is not None:
-                return round((now - then).total_seconds(), 1)
-        age = live.get("age_s")
-        return round(float(age), 1) if isinstance(age, (int, float)) and not isinstance(age, bool) else None
+                age = _unsigned_age_s((now - then).total_seconds())
+                return None if age is None else round(age, 1)
+        stated = live.get("age_s")
+        if isinstance(stated, bool) or not isinstance(stated, (int, float)):
+            return None
+        age = _unsigned_age_s(float(stated))
+        return None if age is None else round(age, 1)
     except (TypeError, ValueError):
         return None
 
@@ -9820,7 +9879,9 @@ def _switch_modes(cfg: Mapping[str, Any], pinned: Collection[str], rows_table: M
             readable = boot_ok
             raw = boot
             if strategy is not None:
-                source = f"boot value ({source}; the live tier has not been read yet)"
+                # P3-2 (N1): the origin of the boot copy, never the word "default" (it read as the state).
+                origin = _BOOT_ORIGIN_WORD.get(source, "origin not known")
+                source = f"boot value ({origin}; the live tier has not been read yet)"
             if boot_ok and isinstance(row_value, str) and row_value in legal and row_value != boot:
                 when = ("The bot re-reads a strategy's tier from the settings while it runs, so the row may already be "
                         "in force; its live tier has not been read yet." if strategy is not None else
