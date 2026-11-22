@@ -89,6 +89,7 @@ from dataclasses import dataclass, field
 
 __all__ = [
     "BUCKET_SECONDS",
+    "CYCLE_WORDS",
     "OUTCOMES",
     "BookBeat",
     "Heartbeat",
@@ -377,6 +378,23 @@ class Heartbeat:
 
 
 # --------------------------------------------------------------------- read
+CYCLE_WORDS: dict[str, tuple[str, str]] = {
+    "traded": ("cycle opened a position", "cycles opened a position"),
+    "exited": ("cycle closed one and opened none",
+               "cycles closed one and opened none"),
+}
+"""How :func:`sentence` words the two outcomes that sound like trades.
+
+S9 of the Shadow-tab fixes (22 Nov 2026). The Lab row of ``A_short`` showed TRADES 37
+and, in its text, ``36 traded, 26 exited``. Those are cycle counts, one outcome per
+book per cycle: a cycle that opens two positions counts once, and a cycle that both
+closes and opens reads ``traded`` (see :data:`OUTCOMES`). The TRADES column counts
+closed round trips. A reader took the two for one thing.
+
+``(singular, plural)``. "and opened none" is the definition of ``exited``.
+"""
+
+
 def cycles_recorded(rows: list[dict]) -> int:
     """How many lab cycles the journal actually records, across every restart.
 
@@ -454,11 +472,24 @@ def summarise(rows: list[dict], *, book_id: str | None = None) -> dict:
     }
 
 
+def _outcome_text(name: str, n: int) -> str:
+    """``36 cycles opened a position`` for ``traded``; the plain ``940 refused`` for the rest."""
+    words = CYCLE_WORDS.get(name)
+    if words is None:
+        return f"{n} {name}"
+    return f"{n} {words[0] if n == 1 else words[1]}"
+
+
 def sentence(summary: dict, *, books: int, bar: float | None = None) -> str:
     """The one line the panel needs, built from counts rather than adjectives.
 
     "12 books, 340 cycles, 12 candidates, all refused by the repricer at the
     open, none since" -- rather than twelve zeros that mean nothing.
+
+    Every count here is a count of CYCLES. ``traded`` and ``exited`` are written
+    as "cycles opened a position" and "cycles closed one and opened none"
+    (:data:`CYCLE_WORDS`), because the Lab table's TRADES column counts closed
+    round trips and the two numbers differ.
     """
     cycles = summary.get("cycles", 0)
     if not cycles:
@@ -468,7 +499,7 @@ def sentence(summary: dict, *, books: int, bar: float | None = None) -> str:
     parts = [f"{books} books", f"{cycles} cycles"]
     ordered = [(name, outcomes.get(name, 0)) for name in OUTCOMES
                if outcomes.get(name)]
-    parts.append(", ".join(f"{n} {name}" for name, n in ordered))
+    parts.append(", ".join(_outcome_text(name, n) for name, n in ordered))
     best = summary.get("best_confidence")
     if best is not None and bar is not None:
         parts.append(f"best score {best:.3f} against a {bar:.2f} bar")
