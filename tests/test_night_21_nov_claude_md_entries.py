@@ -1924,9 +1924,9 @@ QUOTES.update({
         "2026-11-21 18:28:57"),
     "21 Nov 19:54:12 all advice": ("Whatever I told you, yes, can you start working on it right now? Use max agents.",
                                    "2026-11-21 19:54:12"),
-    "21 Nov 19:55:32 research first": (
+    "21 Nov 19:55:28 research first": (
         "Before you start building each feature, do a detailed research upstream and downstream.",
-        "2026-11-21 19:55:32"),
+        "2026-11-21 19:55:28"),
     "21 Nov 20:01:05 confident": ("once ur confident start until all are done", "2026-11-21 20:01:05"),
     "22 Nov 02:29:56 bottle": ("Try completing bottle. I have approved and everything.", "2026-11-22 02:29:56"),
     "21 Nov 19:47:11 every report": (
@@ -1935,8 +1935,8 @@ QUOTES.update({
     "21 Nov 19:26:28 after the close": (
         "So why can't we do that same thing after the market closes? Why do we need to do three different times?",
         "2026-11-21 19:26:28"),
-    "21 Nov 19:32:37 go with that": ("Yeah, that should be good. Yeah, go with that. And fix it. It should be good.",
-                                     "2026-11-21 19:32:37"),
+    "21 Nov 19:32:22 go with that": ("Yeah, that should be good. Yeah, go with that. And fix it. It should be good.",
+                                     "2026-11-21 19:32:22"),
     "21 Nov 19:40:04 traded or not": ("every day check if traded or not if not change rules", "2026-11-21 19:40:04"),
     "21 Nov 19:44:20 not stopping": (
         "So give me another shadow that if you're doing it in the shadow, then you have to update the parameters "
@@ -1944,7 +1944,7 @@ QUOTES.update({
     "21 Nov 19:11:30 too much": ("I think this is too much, right? I think this is spending $100 is too much",
                                  "2026-11-21 19:11:30"),
 })
-W3_STANDARD = ("21 Nov 18:28:57 remaining stuff", "21 Nov 19:54:12 all advice", "21 Nov 19:55:32 research first",
+W3_STANDARD = ("21 Nov 18:28:57 remaining stuff", "21 Nov 19:54:12 all advice", "21 Nov 19:55:28 research first",
                "21 Nov 20:01:05 confident", "21 Nov 23:33:15 continue", "22 Nov 02:29:56 bottle")
 W3_STANDARD_ENTRIES = tuple(name for name in W3_LEADS if name != "w3_data_dir")
 
@@ -2021,7 +2021,7 @@ def test_a_wave_three_entry_was_filed_under_the_wrong_section():
 def test_a_group_quotation_of_wave_three_was_left_out():
     """The words each group rests on, quoted where its entry relies on them."""
     needs = {"w3_r17": ("21 Nov 19:47:11 every report",),
-             "w3_review": ("21 Nov 19:26:28 after the close", "21 Nov 19:32:37 go with that",
+             "w3_review": ("21 Nov 19:26:28 after the close", "21 Nov 19:32:22 go with that",
                            "21 Nov 19:40:04 traded or not", "21 Nov 19:44:20 not stopping"),
              "w3_page": ("21 Nov 19:11:30 too much",)}
     for name, keys in needs.items():
