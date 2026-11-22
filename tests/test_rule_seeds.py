@@ -21,7 +21,13 @@ import pytest
 
 from tbot.shadow_learning.rules import intake, store
 from tbot.shadow_learning.rules import schema as sc
-from tests._rule_loop_support import NOW, frozen_for_tests, real_dead_families, write_trials
+from tests._rule_loop_support import (
+    NOW,
+    frozen_for_tests,
+    live_seed_rows,
+    real_dead_families,
+    write_trials,
+)
 
 SAME_DAY = {"long_term_same_day_only": True}
 """The paper default. The loop's own tests freeze the rollback row (``tests/_rule_loop_support``); the live
@@ -48,7 +54,8 @@ def test_the_seed_folder_holds_the_eighteen_files_the_schema_can_express():
 def test_a_seed_rule_was_refused_by_the_validator(path, tmp_path):
     raw = intake.read_rule_file(path)
     assert isinstance(raw, dict), raw
-    rule = sc.validate_rule(raw, frozen=frozen_for_tests(tmp_path, SAME_DAY), dead_families=DEAD)
+    rule = sc.validate_rule(raw, frozen=frozen_for_tests(tmp_path, live_seed_rows()),
+                            dead_families=DEAD)
     assert isinstance(rule, sc.Rule), getattr(rule, "reason", "")
     assert rule.rule_id == path.stem and rule.version == 1 and rule.data["parent"] is None
     assert rule.origin == "claude" and "frozen_config" not in raw
@@ -78,7 +85,7 @@ def test_the_seed_statuses_are_nine_controls_two_candidates_seven_observed():
 
 def test_every_seed_registers_into_an_empty_store(tmp_path):
     root, trials = tmp_path / "rules", write_trials(tmp_path, 3)
-    frozen = frozen_for_tests(tmp_path, SAME_DAY)
+    frozen = frozen_for_tests(tmp_path, live_seed_rows())
     for path in SEEDS:
         done = intake.submit_file(path, root=root, frozen=frozen, dead_families=DEAD,
                                   trials_json=trials, now=NOW)

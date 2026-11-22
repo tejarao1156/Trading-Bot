@@ -158,10 +158,36 @@ on one that does not; they keep doing so on these copies and on a freeze that pi
 held by ``tests/test_rule_seeds.py`` and ``tests/test_long_term_same_day_learning_loop.py``."""
 
 
+PRE_21_NOV_SEEDS = Path(__file__).resolve().parent / "fixtures" / "rule_seeds_before_21_nov"
+"""``macd_rsi@base`` as it was before 21 Nov 2026 (L3-1), when it equalled the strategy under the
+SHIPPED DEFAULTS (cooloff 15, 10 entries a day). The live file in ``rules/seed`` now follows the
+operator's shadow rows (cooloff 0, 15 entries; ``tbot.config.ACKNOWLEDGED_SHADOW_ROWS``). The loop's
+machinery tests freeze the shipped defaults, so they keep reading this copy
+(``tests/test_rule_control_seeds_follow_the_shadow_rows.py`` holds the live file)."""
+
+
+def acknowledged_rows() -> dict[str, Any]:
+    """The live shadow rows the repository acknowledges: ``{key: value}`` from
+    ``tbot.config.ACKNOWLEDGED_SHADOW_ROWS``. The one truth source for a control seed."""
+    from tbot.config import ACKNOWLEDGED_SHADOW_ROWS
+
+    return {key: value for key, (value, _why) in ACKNOWLEDGED_SHADOW_ROWS.items()}
+
+
+def live_seed_rows() -> dict[str, Any]:
+    """The rows a live seed is held against: the paper default ``long_term_same_day_only`` True and
+    every acknowledged shadow row."""
+    return {"long_term_same_day_only": True, **acknowledged_rows()}
+
+
 def seed_rule(name: str) -> dict[str, Any]:
     """A seed rule file as authored, e.g. ``seed_rule("long_term@base")`` (a valid control).
 
     The three files that changed with LONG-TERM-SAME-DAY are read from
-    :data:`PRE_SAME_DAY_SEEDS`; every other seed is the live file."""
-    old = PRE_SAME_DAY_SEEDS / f"{name}.json"
-    return json.loads((old if old.exists() else SEED_DIR / f"{name}.json").read_text())
+    :data:`PRE_SAME_DAY_SEEDS`, and ``macd_rsi@base`` (which follows the live shadow rows since 21 Nov
+    2026) from :data:`PRE_21_NOV_SEEDS`; every other seed is the live file."""
+    for folder in (PRE_SAME_DAY_SEEDS, PRE_21_NOV_SEEDS):
+        old = folder / f"{name}.json"
+        if old.exists():
+            return json.loads(old.read_text())
+    return json.loads((SEED_DIR / f"{name}.json").read_text())

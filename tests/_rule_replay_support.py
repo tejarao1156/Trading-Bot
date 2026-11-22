@@ -182,6 +182,9 @@ def finite(x: float | None) -> bool:
 SEED_DIR = Path(__file__).resolve().parents[1] / "rules" / "seed"
 PRE_SAME_DAY_SEEDS = Path(__file__).resolve().parent / "fixtures" / "rule_seeds_before_same_day"
 """See ``tests/_rule_loop_support.PRE_SAME_DAY_SEEDS``: three seeds as they were before 18 Nov 2026."""
+PRE_21_NOV_SEEDS = Path(__file__).resolve().parent / "fixtures" / "rule_seeds_before_21_nov"
+"""See ``tests/_rule_loop_support.PRE_21_NOV_SEEDS``: ``macd_rsi@base`` as the SHIPPED DEFAULTS run it (the
+live file follows the operator's shadow rows since 21 Nov 2026, so a default-freeze test reads this copy)."""
 
 
 def make_frozen(**over) -> FrozenConfig:
@@ -202,9 +205,9 @@ def make_rule(seed: str, frozen: FrozenConfig | None = None, **blocks):
     ``blocks`` replaces a header field or merges into an object block: ``exit={"agree": 2}``
     changes that one key of the exit block; ``rule_id="x"`` replaces the header field.
     """
-    before = PRE_SAME_DAY_SEEDS / f"{seed}.json"
-    raw = json.loads(((before if before.exists() else SEED_DIR / f"{seed}.json")
-                      ).read_text(encoding="utf-8"))
+    before = next((folder / f"{seed}.json" for folder in (PRE_SAME_DAY_SEEDS, PRE_21_NOV_SEEDS)
+                   if (folder / f"{seed}.json").exists()), SEED_DIR / f"{seed}.json")
+    raw = json.loads(before.read_text(encoding="utf-8"))
     raw = copy.deepcopy(raw)
     if raw["status_wanted"] == "control" and set(blocks) - {"rule_id", "status_wanted"}:
         # a control copies a live strategy as the freeze runs it (G1's check); any changed block

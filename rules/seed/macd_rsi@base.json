@@ -48,7 +48,7 @@
   },
   "risk": {
     "max_open_lots": 5,
-    "entries_per_day": 10,
-    "cooloff_minutes": 15
+    "entries_per_day": 15,
+    "cooloff_minutes": 0
   }
 }
