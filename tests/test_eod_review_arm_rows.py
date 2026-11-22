@@ -18,7 +18,7 @@ import sqlite3
 from pathlib import Path
 
 from tbot.research import eod_review_arm_rows as arm_mod
-from tbot.research.readiness import MIN_TRADING_DAYS
+from tbot.research.readiness import MIN_SAMPLE, MIN_TRADING_DAYS
 from tbot.shadow_learning.rules.research import loop_db
 
 ARM, CONTROL = "long_term@stop25", "long_term@base"
@@ -30,10 +30,11 @@ def _day(i: int) -> str:
 
 
 def _add(conn, rule: str, i: int, net: float | None, *, judged: int = 1, exposure: int = 1, version: int = 1,
-         tier: str = "webull_chain") -> None:
+         tier: str = "webull_chain", lots: int | None = None) -> None:
     conn.execute(
         "INSERT INTO session_result (rule_id, version, tier, session_date, judged, exposure, lots, net) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (rule, version, tier, _day(i), judged, exposure, exposure, net))
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (rule, version, tier, _day(i), judged, exposure, exposure if lots is None else lots, net))
 
 
 def _db(tmp_path: Path, arm: list[float | None], control: list[float | None], **kw) -> Path:
@@ -111,6 +112,83 @@ def test_an_arm_was_supported(tmp_path):
 
 def test_the_session_floor_was_not_the_notes(tmp_path):
     assert arm_mod.FLOOR_SESSIONS == MIN_TRADING_DAYS == 15
+    assert arm_mod.FLOOR_TRIPS == MIN_SAMPLE == 30
+
+
+def test_fifteen_trips_were_called_undecided_below_the_trip_floor(tmp_path):
+    """S1 of the 22 Nov review. The 18 Nov note's floors are 30 independent trips AND 15 judged sessions with
+    exposure, and below them "the only word is INSUFFICIENT" (CLAUDE.md section 5: under thirty observations a
+    statistic is insufficient, never a finding). 15 sessions with one lot each are 15 trips: the label said
+    UNDECIDED and "floors met"."""
+    path = _db(tmp_path, [10.0] * 15, [0.0] * 15)
+    text = _text(path)
+    assert "Label: INSUFFICIENT" in text and "Label: UNDECIDED" not in text, text
+    assert "under 30 trips" in text and "15 lots" in text, text
+
+
+def test_many_lots_in_few_sessions_were_called_undecided(tmp_path):
+    """The other floor: 10 sessions of 5 lots are 50 lots and 10 sessions. Both floors are needed."""
+    path = _db(tmp_path, [10.0] * 10, [0.0] * 10, lots=5)
+    text = _text(path)
+    assert "Label: INSUFFICIENT" in text and "under 15 judged sessions with a lot" in text, text
+    assert "Label: UNDECIDED" not in text
+
+
+def test_both_floors_met_said_undecided_and_not_independent(tmp_path):
+    """15 sessions of 2 lots: both floors hold by count. The label may be UNDECIDED, and it says what it did not
+    check: the loop database cannot tell independent trips from overlapping lots, so the count is an upper
+    bound on independent trips (a lot is not a window)."""
+    path = _db(tmp_path, [10.0] * 15, [0.0] * 15, lots=2)
+    text = _text(path)
+    assert "Label: UNDECIDED" in text and "Label: INSUFFICIENT" not in text, text
+    assert "independent trips are not counted here" in text, text
+    assert "never SUPPORTED" in text
+
+
+def test_the_trip_count_was_the_controls_and_not_the_arms(tmp_path):
+    """The floor is on the ARM's trips: a control with many lots does not lift an arm with few."""
+    conn = loop_db.open_db(tmp_path / "loop")
+    try:
+        for i in range(15):
+            _add(conn, ARM, i, 10.0, lots=1)
+            _add(conn, CONTROL, i, 0.0, lots=9)
+    finally:
+        conn.close()
+    text = _text(loop_db.db_path(tmp_path / "loop"))
+    assert "Label: INSUFFICIENT" in text and "under 30 trips" in text, text
+
+
+def test_two_tiers_were_added_into_one_total(tmp_path):
+    """S2 of the 22 Nov review. The lines paired within a tier but put every tier's differences into ONE total,
+    one count and one label: +$100 in one tier and -$40 in another read as "+$60". Tiers are never blended
+    (CLAUDE.md section 5): one block per tier, each with its own totals and its own label."""
+    conn = loop_db.open_db(tmp_path / "loop")
+    try:
+        _add(conn, ARM, 0, 100.0, tier="webull_chain")
+        _add(conn, CONTROL, 0, 0.0, tier="webull_chain")
+        _add(conn, ARM, 0, -40.0, tier="bought_cache")
+        _add(conn, CONTROL, 0, 0.0, tier="bought_cache")
+    finally:
+        conn.close()
+    text = _text(loop_db.db_path(tmp_path / "loop"))
+    assert "[webull_chain]" in text and "[bought_cache]" in text, text
+    assert "running difference +$100" in text and "running difference -$40" in text, text
+    assert "+$60" not in text and "2 judged sessions compared" not in text, text
+    assert text.count("Label:") == 2, text
+
+
+def test_the_floors_of_one_tier_were_filled_by_another(tmp_path):
+    """Each tier's own floors: 10 sessions in one tier and 10 in another are not 20 sessions of either."""
+    conn = loop_db.open_db(tmp_path / "loop")
+    try:
+        for i in range(10):
+            for tier in ("webull_chain", "bought_cache"):
+                _add(conn, ARM, i, 5.0, tier=tier, lots=3)
+                _add(conn, CONTROL, i, 0.0, tier=tier, lots=3)
+    finally:
+        conn.close()
+    text = _text(loop_db.db_path(tmp_path / "loop"))
+    assert text.count("Label: INSUFFICIENT") == 2 and "Label: UNDECIDED" not in text, text
 
 
 def test_a_session_the_control_was_not_judged_in_was_compared(tmp_path):
@@ -154,6 +232,23 @@ def test_an_older_version_of_an_arm_was_read_as_the_arm(tmp_path):
     assert "running difference +$5" in _text(loop_db.db_path(tmp_path / "loop"))
 
 
+def test_an_older_versions_extra_session_was_read_as_the_arm(tmp_path):
+    """M18 of the 22 Nov review: with every version pooled, the newer row wins a shared day by being read last,
+    so the old test passed. A day only the OLD version has must not count: version 1 has days 0 to 4, version 2
+    (the newest) days 0 to 2."""
+    conn = loop_db.open_db(tmp_path / "loop")
+    try:
+        for i in range(5):
+            _add(conn, ARM, i, 1000.0, version=1)
+            _add(conn, CONTROL, i, 0.0, version=1)
+        for i in range(3):
+            _add(conn, ARM, i, 7.0, version=2)
+    finally:
+        conn.close()
+    text = _text(loop_db.db_path(tmp_path / "loop"))
+    assert "3 judged sessions compared" in text and "running difference +$21" in text, text
+
+
 def test_two_tiers_were_blended_in_one_difference(tmp_path):
     conn = loop_db.open_db(tmp_path / "loop")
     try:
@@ -175,6 +270,39 @@ def test_the_review_opened_the_loop_database_for_write(tmp_path):
     assert "mode=ro" in source and "query_only" in source
     for word in ("INSERT", "UPDATE ", "DELETE", "CREATE", "DROP"):
         assert word not in source, word
+
+
+def test_a_read_write_open_of_the_loop_database_passed_for_read_only(tmp_path, monkeypatch):
+    """M17 of the 22 Nov review: the test above proved read-only by finding the text ``mode=ro`` in the source,
+    which a comment satisfies and a byte compare cannot contradict (an rwc open that writes nothing). Here the
+    connection the module opens is probed just before the module closes it: a write must raise with
+    ``query_only`` as the module left it, and STILL raise with ``query_only`` turned off, which only the
+    read-only open of the file (``mode=ro``) guarantees."""
+    path = _db(tmp_path, [1.0], [0.0])
+    seen: list[str] = []
+    real_connect = sqlite3.connect
+
+    class Probe:
+        def __init__(self, real):
+            self.real = real
+
+        def execute(self, *args, **kw):
+            return self.real.execute(*args, **kw)
+
+        def close(self):
+            for label, pragma in (("query_only on", None), ("query_only off", "PRAGMA query_only=OFF")):
+                if pragma:
+                    self.real.execute(pragma)
+                try:
+                    self.real.execute("CREATE TABLE _probe_write (x INTEGER)")
+                    seen.append(f"WROTE with {label}")
+                except sqlite3.OperationalError:
+                    seen.append(f"refused with {label}")
+            self.real.close()
+
+    monkeypatch.setattr(arm_mod.sqlite3, "connect", lambda *a, **k: Probe(real_connect(*a, **k)))
+    _text(path)
+    assert seen == ["refused with query_only on", "refused with query_only off"], seen
 
 
 def test_a_corrupt_loop_database_raised_in_the_review(tmp_path):

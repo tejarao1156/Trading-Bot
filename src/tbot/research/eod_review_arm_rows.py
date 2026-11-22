@@ -8,10 +8,13 @@ prints the bar of the intelligent-sell brief (``docs/audit/research/intelligent-
 6.3) for each arm: the running difference is above zero, it is still above zero without the best day, the
 days better are at least the days worse, and at least 10 sessions differ.
 
-**It judges nothing.** The label is INSUFFICIENT (under 15 judged sessions with a lot) or UNDECIDED, never
-SUPPORTED: no reviewed always-valid p-value exists (18 Nov note, section 3). Degraded sessions are not judged
-by the loop and are not here. An unknown net is unknown, not zero; a session with no lot is the note's zero.
-Two tiers are never blended: a session counts only when both rules were judged in the same tier.
+**It judges nothing.** The label is INSUFFICIENT (under 15 judged sessions with a lot, or under 30 trips: both
+floors of the 18 Nov note are needed) or UNDECIDED, never SUPPORTED: no reviewed always-valid p-value exists
+(18 Nov note, section 3). The loop database holds lots, not independent trips (a lot is not a window), so the
+trip count here is an upper bound and the lines say so. Degraded sessions are not judged by the loop and are
+not here. An unknown net is unknown, not zero; a session with no lot is the note's zero. Two tiers are never
+blended (CLAUDE.md section 5): one block per tier, each with its own totals, floors and label; a session counts
+only when both rules were judged in the same tier.
 
 Until the nightly loop runs there is no database and the lines say so. Not claimed: any edge.
 """
@@ -21,7 +24,7 @@ import sqlite3
 from collections.abc import Sequence
 from pathlib import Path
 
-__all__ = ["ARM_PAIRS", "FLOOR_SESSIONS", "MIN_DIFFERING_SESSIONS", "arm_versus_control_lines"]
+__all__ = ["ARM_PAIRS", "FLOOR_SESSIONS", "FLOOR_TRIPS", "MIN_DIFFERING_SESSIONS", "arm_versus_control_lines"]
 
 ARM_PAIRS: tuple[tuple[str, str], ...] = (
     ("long_term@stop25", "long_term@base"),
@@ -33,6 +36,10 @@ ARM_PAIRS: tuple[tuple[str, str], ...] = (
 FLOOR_SESSIONS = 15
 """Judged sessions with a lot before the lines say UNDECIDED instead of INSUFFICIENT (the 18 Nov note's floor:
 ``readiness.MIN_TRADING_DAYS``; a test holds the two equal). This module does not import the readiness code."""
+FLOOR_TRIPS = 30
+"""The arm's trips (lots, here) before the lines say UNDECIDED (the note's other floor, ``metrics.MIN_SAMPLE``,
+CLAUDE.md section 5; a test holds the two equal). Both floors are needed. The database counts lots and not
+independent trips, so this is the most a count here can show."""
 MIN_DIFFERING_SESSIONS = 10
 """The brief's bar: at least this many sessions where the arm and the control differ."""
 _EPS = 1e-9
@@ -50,41 +57,43 @@ def _plural(n: int, one: str, many: str | None = None) -> str:
     return f"{n} {one if n == 1 else (many or one + 's')}"
 
 
-def _rows(conn: sqlite3.Connection, rule_id: str) -> dict[tuple[str, str], tuple[int, int, float | None]]:
-    """``{(tier, session_date): (judged, exposure, net)}`` of the newest version of ``rule_id``."""
+_Row = tuple[int, int, float | None, int]
+
+
+def _rows(conn: sqlite3.Connection, rule_id: str) -> dict[tuple[str, str], _Row]:
+    """``{(tier, session_date): (judged, exposure, net, lots)}`` of the newest version of ``rule_id``."""
     cur = conn.execute(
-        "SELECT tier, session_date, judged, exposure, net FROM session_result WHERE rule_id = ? AND version = "
+        "SELECT tier, session_date, judged, exposure, net, lots FROM session_result WHERE rule_id = ? AND version = "
         "(SELECT max(version) FROM session_result WHERE rule_id = ?)", (rule_id, rule_id))
-    return {(tier, day): (int(judged), int(exposure), None if net is None else float(net))
-            for tier, day, judged, exposure, net in cur.fetchall()}
+    return {(tier, day): (int(judged), int(exposure), None if net is None else float(net), int(lots or 0))
+            for tier, day, judged, exposure, net, lots in cur.fetchall()}
 
 
-def _net(row: tuple[int, int, float | None]) -> float | None:
-    _judged, exposure, net = row
+def _net(row: _Row) -> float | None:
+    _judged, exposure, net, _lots = row
     if net is not None:
         return net
     return 0.0 if not exposure else None
 
 
-def _pair_lines(conn: sqlite3.Connection, arm_id: str, control_id: str) -> list[str]:
-    arm, control = _rows(conn, arm_id), _rows(conn, control_id)
-    head = f"{arm_id} against {control_id}"
-    if not arm:
-        return [f"{head}: no session of {arm_id} in the loop database (not registered, or not yet replayed)."]
+def _tier_lines(head: str, arm: dict, control: dict, tier: str) -> list[str]:
+    """The lines of one arm against its control in ONE tier. Tiers are never blended."""
+    head = f"{head} [{tier}]"
     diffs: list[float] = []
-    with_lot = 0
+    with_lot = trips = 0
     not_compared = unknown = 0
-    for key in sorted(arm):
-        other = control.get(key)
-        if other is None or not (arm[key][0] and other[0]):
+    for day in sorted(day for t, day in arm if t == tier):
+        row, other = arm[(tier, day)], control.get((tier, day))
+        if other is None or not (row[0] and other[0]):
             not_compared += 1
             continue
-        a, c = _net(arm[key]), _net(other)
+        a, c = _net(row), _net(other)
         if a is None or c is None:
             unknown += 1
             continue
         diffs.append(a - c)
-        if arm[key][1] or other[1]:
+        trips += row[3]
+        if row[1] or other[1]:
             with_lot += 1
     n = len(diffs)
     out = [f"{head}: {_plural(n, 'judged session')} compared ({with_lot} with a lot)."]
@@ -107,11 +116,30 @@ def _pair_lines(conn: sqlite3.Connection, arm_id: str, control_id: str) -> list[
                f"{_yes(total > _EPS)}; still above 0 without the best day: {_yes(without_best > _EPS)}; days better "
                f"at least days worse: {_yes(better >= worse)}; at least {MIN_DIFFERING_SESSIONS} sessions where the "
                f"two differ: {_yes(differ >= MIN_DIFFERING_SESSIONS)}.")
-    label = "INSUFFICIENT" if with_lot < FLOOR_SESSIONS else "UNDECIDED"
-    floor = (f"under {FLOOR_SESSIONS} judged sessions with a lot" if label == "INSUFFICIENT"
-             else f"{FLOOR_SESSIONS} or more judged sessions with a lot")
+    short = []
+    if with_lot < FLOOR_SESSIONS:
+        short.append(f"under {FLOOR_SESSIONS} judged sessions with a lot ({with_lot})")
+    if trips < FLOOR_TRIPS:
+        short.append(f"under {FLOOR_TRIPS} trips ({_plural(trips, 'lot')} of the arm)")
+    if short:
+        label, floor = "INSUFFICIENT", " and ".join(short)
+    else:
+        label = "UNDECIDED"
+        floor = (f"{FLOOR_SESSIONS} or more judged sessions with a lot and {FLOOR_TRIPS} or more lots of the arm; "
+                 "independent trips are not counted here, so the trip floor is not proven")
     out.append(f"  - Label: {label} ({floor}); never SUPPORTED (no reviewed always-valid p-value exists, 18 Nov "
                "note section 3). A shadow result is a hypothesis, not a finding.")
+    return out
+
+
+def _pair_lines(conn: sqlite3.Connection, arm_id: str, control_id: str) -> list[str]:
+    arm, control = _rows(conn, arm_id), _rows(conn, control_id)
+    head = f"{arm_id} against {control_id}"
+    if not arm:
+        return [f"{head}: no session of {arm_id} in the loop database (not registered, or not yet replayed)."]
+    out: list[str] = []
+    for tier in sorted({t for t, _day in arm}):
+        out += _tier_lines(head, arm, control, tier)
     return out
 
 
