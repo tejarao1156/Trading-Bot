@@ -421,6 +421,7 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
                 change_id = _propose(data_dir, day, clock, decision, rows)
         else:
             code_items.extend(decision.code_items)
+        code_items.extend(rr.widen_items(strategy, split_results[strategy]))      # a dial at its end: his word, whatever the day decided
         lock = rr.profit_lock(practice, strategy, [d for d in sessions if d <= day], degraded_days=degraded_days)
         why = rec.why_facts(strategy, review=review, settings=settings, bars_today=today_readings,
                             rows_today=[r for r in history if r.market_date == day])

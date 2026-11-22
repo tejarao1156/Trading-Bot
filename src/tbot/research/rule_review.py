@@ -113,6 +113,7 @@ __all__ = [
     "sessions_back",
     "split_windows",
     "stale_proposals",
+    "widen_items",
     "window_money",
     "window_practice",
     "worst_group",
@@ -1710,6 +1711,12 @@ class EvidenceReading:
     """Evidence for a wider limit of a dial at the end of its grid: listed for his word, never a step."""
 
 
+def widen_items(strategy: str, results: Sequence[ps.SplitResult]) -> tuple[str, ...]:
+    """The lines of section 4 for a dial at the end of its grid whose split passed the test: "widen the limit of X: <evidence>", for his word
+    (his advice, question three: the review never widens a limit). One line per result."""
+    return tuple(f"{strategy}: widen the limit of `{r.key}`? {r.line()}" for r in results if r.widen_for_word and r.key is not None)
+
+
 def _evidence_candidate(strategy: str, ctx: StepContext) -> EvidenceReading:
     """Walk the fixed split list in its fixed order (S1 to S9; a result that is not on the list never steps). **The first split that
     passes the test AND whose key and direction this review may step** gives one step; a later split that also passes is listed
@@ -1724,10 +1731,7 @@ def _evidence_candidate(strategy: str, ctx: StepContext) -> EvidenceReading:
     step: StepProposal | None = None
     also: list[str] = []
     blocked: list[str] = []
-    widen: list[str] = []
     for r in results:
-        if r.widen_for_word:
-            widen.append(f"{strategy}: widen the limit of `{r.key}`? {r.line()}")
         if not r.passed or r.key is None or r.new is None or r.old is None:
             continue
         cond = Condition(f"split:{r.sid}", f"split {r.sid}", r.zone.n, (r.key,), {r.key: r.reach})
@@ -1751,7 +1755,7 @@ def _evidence_candidate(strategy: str, ctx: StepContext) -> EvidenceReading:
                             + (f"; reach {r.reach} recorded window(s) or bar(s)" if r.reach is not None else ""),
             looser_sign=sign, cite=f"LOOSER_SIGN[{r.key!r}] = {sign:+d} in tbot.research.eod_review",
             evidence={**r.evidence(), "grid": [lo, hi]}, rollback=_rollback(r.key, r.old))
-    return EvidenceReading(step, tuple(also), tuple(blocked), tuple(widen))
+    return EvidenceReading(step, tuple(also), tuple(blocked), widen_items(strategy, results))
 
 
 def decide(strategy: str, *, today: DayPractice, conditions: Sequence[Condition], ctx: StepContext,

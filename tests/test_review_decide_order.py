@@ -107,6 +107,17 @@ def test_a_step_for_a_dial_at_its_limit_was_proposed_by_decide():
     assert any("widen the limit of `macd_rsi_rsi_high`" in item for item in out.code_items), out.code_items
 
 
+def test_a_dial_at_its_limit_was_hidden_by_another_step():
+    """The evidence for a wider limit goes to his word on the day another split gave a step too: the lines are built from the results, not
+    from the day's decision."""
+    atlimit = result("S3", "looser", key="macd_rsi_rsi_high", old=55.0, new=None, passed=False, reach=None, widen=True)
+    other = result("S2")
+    assert rr.widen_items("macd_rsi", [other, atlimit]) == (f"macd_rsi: widen the limit of `macd_rsi_rsi_high`? {atlimit.line()}",)
+    assert rr.widen_items("macd_rsi", [other]) == ()
+    step = rr.decide("macd_rsi", today=today(), conditions=[], ctx=ctx_for(other, atlimit))
+    assert isinstance(step, rr.StepProposal), "the other split still gave its step"
+
+
 def test_the_review_tightened_a_dial_that_guards_paper_by_decide():
     """A result naming the confidence bar is on no allow list: no step, whatever its statistics say."""
     bad = result("S2", key="learning_act_threshold", old=0.33, new=0.30)
