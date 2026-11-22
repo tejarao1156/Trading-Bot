@@ -91,3 +91,15 @@ Written by /aar-loop after each session's After Action Review. Read this file be
 - Actual: Both broke the moved-module guard (test_a_boundary_test_kept_guarding_a_module_path_after_the_module_moved): one walked risk/ but not paper_trading/risk/, the other spelled moved modules by their old paths. Found only by W2-MONEY's wider regression; fixed on the join.
 - Why: The checks run were scoped to the files changed; the guards that scan every file were not in the scope. Fix applied: the go-live checklist runs all guards after each integrator commit.
 - tags: integration,guards,fix-applied
+
+## 2026-11-21 -- There are TWO moved-module guards (test_a_boundary_test_kept_guarding_a_module_path_after_the_module_moved.py for paper_trading, test_a_boundary_test_kept_guarding_a_shadow_module_path_after_it_moved.py for shadow_learning). Select guards by the glob '*kept_guarding*' plus '*cannot_reach*', '*boundary*', '*import*', never by the one file that fired.
+- Expected: The join fix 4d15762f (old module paths built from two parts) cleared the moved-module guard.
+- Actual: It cleared the paper guard only. The final wave-1 full suite (e941d3cd, 21 Nov 15:19 ET) failed 3 cases of the shadow guard: the same test file still spelled three shadow-side old paths whole. Fixed in 02ffbc17.
+- Why: After 4d15762f I re-ran the guard that had fired, not the family. Fix applied: the join checks now run every file matching the globs above (25 files) plus every test file that reads CLAUDE.md.
+- tags: integration,guards,fix-applied
+
+## 2026-11-21 -- A join fix that edits a line another commit added can break a rollback order CLAUDE.md already states. After any join fix, run tests/test_night_21_nov_claude_md_entries.py (it applies every stated order on a clone) from a git checkout, not an export.
+- Expected: The G3 entry's order "166e49a2 a7700b58 ..." stayed clean after 4d15762f.
+- Actual: 4d15762f changed the risk-folder line that 166e49a2 added, so `git revert 166e49a2` conflicted. Found by the rollback test on 21 Nov, after the final full suite; the entry now restores that one file at 166e49a2^ first (166e49a2 touches only that file), and the harness has a `restore` step.
+- Why: The rollback test needs .git, so the export-based full suite skips it; I ran it only after the full suite. Fix applied: it is part of the join checks after every join fix.
+- tags: integration,rollback,fix-applied
