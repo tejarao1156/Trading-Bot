@@ -129,7 +129,7 @@ def test_a_hand_or_auto_row_in_the_ledger_hid_a_stale_row(tmp_path):
 def test_describe_called_a_ledger_row_stale():
     base = load_config({})
     row = type("Ack", (), {"change_id": CID, "strategy": "macd_rsi", "proposed_day": "2026-11-23", "value": 42.1,
-                           "state": "written"})()
+                           "state": "written", "kind": "setting"})()
     lines = describe(drift(base, {KEY: 42.1}), ledgered={KEY: row})
     assert len(lines) == 1 and "Clear it with" not in lines[0] and CID in lines[0] and "Nothing to clear" in lines[0]
 

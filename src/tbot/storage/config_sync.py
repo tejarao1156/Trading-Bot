@@ -365,6 +365,14 @@ def describe(drifted: Mapping[str, tuple[Any, Any]], *,
                 f"{SET_REMEDY} {key}={_show(built_in)} (this also restarts {record.strategy}'s "
                 f"learning window; deleting the row does not, and shadow auto-promotion never "
                 f"applies the same value twice, so a deleted row does not come back).")
+        elif key in stepped:
+            ack = stepped[key]
+            out.append(
+                f"{key}: the settings table says {row!r} and the built-in configuration says "
+                f"{built_in!r}; this is a deliberate setting, the daily rule review's change {ack.change_id} "
+                f"({ack.kind}, {ack.state}, proposed for {ack.proposed_day or 'an unknown day'}; "
+                f"`<data_dir>/change_ledger.jsonl`). Nothing to clear. To go back, set the old value on purpose "
+                f"({SET_REMEDY} {key}=<old>, from the ledger row's rollback text) or clear it by name: {remedy_for(key)}")
         elif key in kept and key in OLD_KEY_ROLLBACKS:
             # DRIVE-TRIGGER and FRIDAY-MODE: an OLD key. A row at the old value is the documented
             # rollback AND what every table seeded before the change holds, and a value cannot say
@@ -389,14 +397,6 @@ def describe(drifted: Mapping[str, tuple[Any, Any]], *,
                 f"says {built_in!r}; this row is the documented rollback of the paper "
                 f"override (CLAUDE.md section 4) and is kept on purpose. Nothing to clear. "
                 f"Delete it, by name, only to go back to the override: {remedy_for(key)}")
-        elif key in stepped:
-            ack = stepped[key]
-            out.append(
-                f"{key}: the settings table says {row!r} and the built-in configuration says "
-                f"{built_in!r}; this is a deliberate setting, the daily rule review's change {ack.change_id} "
-                f"({ack.kind}, {ack.state}, proposed for {ack.proposed_day or 'an unknown day'}; "
-                f"`<data_dir>/change_ledger.jsonl`). Nothing to clear. To go back, set the old value on purpose "
-                f"({SET_REMEDY} {key}=<old>, from the ledger row's rollback text) or clear it by name: {remedy_for(key)}")
         else:
             out.append(
                 f"{key}: the settings table says {row!r}, the built-in configuration "
