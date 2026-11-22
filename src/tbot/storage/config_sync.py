@@ -87,6 +87,7 @@ from tbot.config import (
     local_database_path,
     standing_rollback_rows,
 )
+from tbot.learning import change_ledger_door
 from tbot.learning.rule_loop_door import check_approved_promotion
 from tbot.learning.tier_promotion import (
     STRATEGY_MODE_KEYS,
@@ -258,6 +259,49 @@ def _promoted_on(record: AutoPromotedRow) -> str:
         return f"an unreadable date ({record.applied_at!r})"
 
 
+def _shadow_in_every_source(mode_key: str, config: Mapping[str, Any], rows: Mapping[str, Any]) -> bool:
+    """``True`` only when every source that speaks to ``mode_key`` says exactly ``shadow`` (the built-in value, the
+    environment and a settings row). Any other word withdraws the acknowledgement: a strategy promoted to ``act`` is paper
+    and its stepped dials drive real orders, so its rows must come back into view."""
+    seen = [config.get(mode_key, DEFAULTS.get(mode_key))]
+    if mode_key in rows:
+        seen.append(rows[mode_key])
+    return all(type(v) is str and v == "shadow" for v in seen)
+
+
+def _ledgered(config: Mapping[str, Any], rows: Mapping[str, Any],
+              drifted: Mapping[str, tuple[Any, Any]]) -> dict[str, change_ledger_door.Ack]:
+    """The drifting rows the change ledger says are deliberate (W3-REVIEW R3-4, 21 Nov 2026; S-C11 again).
+
+    A row is deliberate when the LATEST ledger change of that key is ``written`` or ``live``, of kind ``setting`` (the daily
+    review's applier) or ``retro`` (a dated seed of a decision the operator made), the row holds exactly its value, of exactly
+    its type, **the key is one of the shadow keys the review may name** (``change_ledger_door.SHADOW_KEY_OWNERS``, which also names
+    its owner: never the ledger's label, a ledger row is a text file) **and the ledger row names that same strategy**, and that
+    strategy is in ``shadow`` mode in every source. So a row for a risk rule, the shared act bar or any other key is never
+    silenced by a ledger line, and a row that names the wrong strategy is not trusted (fix round of 22 Nov 2026, S2). Never a
+    ``long_term`` row, never a strategy this module does not know. Read only; a missing, locked or unreadable ledger is no
+    acknowledgement and never an error: this runs inside the boot overlay and inside every live settings re-read."""
+    if not drifted:
+        return {}
+    try:
+        acks, _complaint = change_ledger_door.acknowledged_rows(config.get("data_dir"))
+    except Exception:                                   # a ledger that cannot be read acknowledges nothing
+        return {}
+    out: dict[str, change_ledger_door.Ack] = {}
+    for key, (row, _built_in) in drifted.items():
+        ack = acks.get(key)
+        if ack is None or type(row) is not type(ack.value) or row != ack.value:
+            continue
+        owner = change_ledger_door.SHADOW_KEY_OWNERS.get(key)
+        mode_key = STRATEGY_MODE_KEYS.get(owner) if owner is not None else None
+        if mode_key is None or owner == "long_term" or ack.strategy != owner or key.startswith(_LONG_TERM_PREFIX):
+            continue
+        if not _shadow_in_every_source(mode_key, config, rows):
+            continue
+        out[key] = ack
+    return out
+
+
 @dataclass(frozen=True, slots=True)
 class Cleared:
     """What a sync actually did. Reported, never inferred from success."""
@@ -293,7 +337,8 @@ def drift(config: Mapping[str, Any],
 
 def describe(drifted: Mapping[str, tuple[Any, Any]], *,
              deliberate: Iterable[str] = (),
-             auto_promoted: Mapping[str, AutoPromotedRow] | None = None) -> list[str]:
+             auto_promoted: Mapping[str, AutoPromotedRow] | None = None,
+             ledgered: Mapping[str, change_ledger_door.Ack] | None = None) -> list[str]:
     """One line per disagreement, naming both values and the remedy, with the key in it.
 
     ``deliberate`` is the set of rows that are the documented rollback of the paper override
@@ -309,6 +354,7 @@ def describe(drifted: Mapping[str, tuple[Any, Any]], *,
     """
     kept = set(deliberate)
     promoted = dict(auto_promoted or {})
+    stepped = dict(ledgered or {})
     out = []
     for key, (row, built_in) in sorted(drifted.items()):
         if key in promoted:
@@ -323,6 +369,14 @@ def describe(drifted: Mapping[str, tuple[Any, Any]], *,
                 f"{SET_REMEDY} {key}={_show(built_in)} (this also restarts {record.strategy}'s "
                 f"learning window; deleting the row does not, and shadow auto-promotion never "
                 f"applies the same value twice, so a deleted row does not come back).")
+        elif key in stepped:
+            ack = stepped[key]
+            out.append(
+                f"{key}: the settings table says {row!r} and the built-in configuration says "
+                f"{built_in!r}; this is a deliberate setting, the daily rule review's change {ack.change_id} "
+                f"({ack.kind}, {ack.state}, proposed for {ack.proposed_day or 'an unknown day'}; "
+                f"`<data_dir>/change_ledger.jsonl`). Nothing to clear. To go back, set the old value on purpose "
+                f"({SET_REMEDY} {key}=<old>, from the ledger row's rollback text) or clear it by name: {remedy_for(key)}")
         elif key in kept and key in OLD_KEY_ROLLBACKS:
             # DRIVE-TRIGGER and FRIDAY-MODE: an OLD key. A row at the old value is the documented
             # rollback AND what every table seeded before the change holds, and a value cannot say
@@ -445,10 +499,13 @@ def apply_overlay(config: Mapping[str, Any], overlay: Mapping[str, Any], *,
         promoted, unread = _auto_promoted(config, usable, drifted)
         if unread:
             log.warning("%s", unread)
+        # W3-REVIEW R3-4 (21 Nov 2026): a row the daily review's applier wrote is deliberate too (a ledger row at this
+        # exact value, the strategy in shadow mode). Read-only, never raises; INFO once per process like the others.
+        ledgered = _ledgered(config, usable, drifted)
         for key, line in zip(sorted(drifted),
-                             describe(drifted, deliberate=kept, auto_promoted=promoted),
+                             describe(drifted, deliberate=kept, auto_promoted=promoted, ledgered=ledgered),
                              strict=True):
-            if key in promoted or (key in kept and key not in OLD_KEY_ROLLBACKS):
+            if key in promoted or key in ledgered or (key in kept and key not in OLD_KEY_ROLLBACKS):
                 # A deliberate row is named ONCE per process (the boot), not on every read: the
                 # refresh runs this every cycle through `Engine.promoted_strategies`. A row whose
                 # value changes is a different row and is named again. This also quiets the other
@@ -460,6 +517,8 @@ def apply_overlay(config: Mapping[str, Any], overlay: Mapping[str, Any], *,
         # L4 of the G4 review: an acknowledged row that no longer matches is named once at INFO,
         # so a stale list is visible and the row's WARNING is not the only word about it.
         for key, note in sorted(acknowledgement_notes(usable, config).items()):
+            if key in ledgered:             # the ledger covers this value: no advice to edit the code list
+                continue
             if _first_time(("note", key, repr(usable[key]))):
                 log.info("%s", note)
         merged.update(usable)
@@ -917,7 +976,8 @@ def _notes(new: Mapping[str, Any], standing: Mapping[str, Any]) -> list[str]:
     # A row shadow auto-promotion wrote is kept by a bare `--apply` too (`main`), so it is judged
     # the same way here. Its unreadable-record complaint is `main`'s and the boot's to say.
     promoted, _unread_note = _auto_promoted(config, table, disagreeing)
-    kept = standing_rollback_rows(config, table) | frozenset(promoted)
+    kept = (standing_rollback_rows(config, table) | frozenset(promoted)
+            | frozenset(_ledgered(config, table, disagreeing)))
     exposed = sorted(key for key in new if key in disagreeing and key not in kept)
     if exposed:
         notes.append(f"  note: a bare --apply deletes the row for {', '.join(exposed)} because it "
@@ -1329,8 +1389,9 @@ def main(argv: list[str] | None = None, *, table: Any = None,
     promoted, unread = _auto_promoted(config, rows, disagreeing)
     if unread:
         print(f"  ! {unread}")
-    kept = standing_rollback_rows(config, rows) | frozenset(promoted)
-    for line in describe(disagreeing, deliberate=kept, auto_promoted=promoted):
+    ledgered = _ledgered(config, rows, disagreeing)
+    kept = standing_rollback_rows(config, rows) | frozenset(promoted) | frozenset(ledgered)
+    for line in describe(disagreeing, deliberate=kept, auto_promoted=promoted, ledgered=ledgered):
         print(line)
     # What is left to clear: every disagreeing row except the documented rollback, which a
     # bare `--apply` must never delete. Naming a rollback row on the command line still
@@ -1342,7 +1403,7 @@ def main(argv: list[str] | None = None, *, table: Any = None,
     # whose value shadow auto-promotion's own record holds is not ambiguous: the record says who.
     ambiguous = sorted(k for k in kept
                        if k in OLD_KEY_ROLLBACKS and k in disagreeing and k not in promoted)
-    plain = sorted(k for k in kept if k not in OLD_KEY_ROLLBACKS and k not in promoted)
+    plain = sorted(k for k in kept if k not in OLD_KEY_ROLLBACKS and k not in promoted and k not in ledgered)
     # The date the ambiguous rows' values date from: one date when they share it (the sentence the
     # drive-trigger rows always had), both when a Friday row stands beside a drive-trigger one.
     since = " and ".join(sorted({OLD_KEY_SINCE[k] for k in ambiguous},
@@ -1352,7 +1413,9 @@ def main(argv: list[str] | None = None, *, table: Any = None,
               + (f", except the documented rollback rows, which stand: "
                  f"{', '.join(plain)}" if plain else "")
               + (f"{';' if plain else ','} except the rows shadow auto-promotion wrote, which "
-                 f"stand: {', '.join(sorted(promoted))}" if promoted else ""))
+                 f"stand: {', '.join(sorted(promoted))}" if promoted else "")
+              + (f"; except the rows the daily rule review wrote (the change ledger), which stand: "
+                 f"{', '.join(sorted(ledgered))}" if ledgered else ""))
         if ambiguous and not args.keys:
             print(f"\nnot clean: {', '.join(ambiguous)} hold the value from before {since} "
                   f"and outrank the new default; a bare --apply keeps them. If they were "
@@ -1380,6 +1443,10 @@ def main(argv: list[str] | None = None, *, table: Any = None,
     if kept_promoted:
         print(f"not cleared, on purpose: {', '.join(kept_promoted)} (written by shadow "
               f"auto-promotion; see the line above for each).")
+    kept_ledgered = sorted(k for k in ledgered if k not in set(wanted))
+    if kept_ledgered:
+        print(f"not cleared, on purpose: {', '.join(kept_ledgered)} (written by the daily rule review; see the "
+              f"line above for each).")
     return 1 if remaining or result.complaints or (ambiguous and not args.keys) else 0
 
 

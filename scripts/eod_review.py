@@ -10,8 +10,8 @@ a rename. It prints the path. It sets no value, writes no row and never touches 
 The logic and the tests live in ``tbot.research.eod_review``; this file is the command.
 
 **Exit codes.** 0 the report was written; 2 a usage or data error (the report was not written);
-3 refused. It refuses 09:20 to 16:05 ET on a trading day: market hours belong to the live bot, and
-there is no flag that lifts it. Rows from 15:00 to 16:00 resolve after 16:30, so the report says how
+3 refused. It refuses 09:20 ET to five minutes after that day's own close (16:05 on a normal day, 13:05 on a
+13:00 close, from the exchange calendar) on a trading day: market hours belong to the live bot, and there is no flag that lifts it. Rows from 15:00 to 16:00 resolve after 16:30, so the report says how
 many rows were still open when it ran.
 
 It is NOT installed, scheduled or called by the bot. It runs at ``nice 19``.
@@ -113,7 +113,7 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
     clock = now or dt.datetime.now(ET)
     why = er.refusal(clock)
     if why is not None:
-        print(f"REFUSED: {why}. Nothing was read or written. Run it after 16:05 ET.")
+        print(f"REFUSED: {why}. Nothing was read or written. Run it after the close (five minutes after that day's own close, from the exchange calendar).")
         return EXIT_REFUSED
     try:
         day = dt.date.fromisoformat(args.date) if args.date else er.last_closed_session(clock)

@@ -203,7 +203,7 @@ def test_a_paper_or_denied_key_was_given_a_value():
 
 def test_a_loosen_step_moved_the_wrong_way():
     """Every allow-list key has a looser direction, read from the code that uses it, and the step follows it."""
-    keys = {k for k in er.shadow_allow_list() if not k.endswith("_enabled")}
+    keys = set(er.shadow_allow_list())                    # no `<strategy>_enabled` key is on it since 21 Nov 2026
     assert keys == set(er.LOOSER_SIGN)
     assert er.next_value("opening_drive_move_threshold", 0.0015, "looser") < 0.0015        # a lower threshold
     assert er.next_value("macd_rsi_rsi_low", 30.0, "looser") > 30.0
@@ -276,29 +276,13 @@ def test_the_line_for_each_action_and_why_it_was_chosen():
     assert won["macd_rsi"].action == "keep" and "did not lose" in won["macd_rsi"].reason
 
 
-def test_a_failed_shadow_strategy_was_deleted_not_switched_off():
-    """Off is the strategy's own `<strategy>_enabled` row set to false, and only after it lost on each of
-    its last three traded sessions; never a deletion."""
+def test_the_losing_streak_counts_traded_sessions_only():
+    """Three traded sessions in a row that each lost give a step aimed at the losses (21 Nov 2026, 19:44:20 ET: "Not
+    stopping it."). The old `off` action is gone: `tests/test_eod_review_never_off.py` pins that. This pins the count."""
     assert not er.losing_sessions_in_a_row([-1.0, -2.0])
     assert er.losing_sessions_in_a_row([5.0, -1.0, -2.0, -3.0])
     assert not er.losing_sessions_in_a_row([-1.0, -2.0, 3.0])
     assert not er.losing_sessions_in_a_row([-1.0, 0.0, -3.0])                 # a flat session is not a loss
-    with pytest.raises(ValueError):
-        er.Hypothesis("macd_rsi", "off", "macd_rsi_rsi_low", None, False, 3, 0, -9.0, 3, "e", "r", "j", "x")
-    with pytest.raises(ValueError):
-        er.Hypothesis("macd_rsi", "off", "long_term_enabled", True, False, 3, 0, -9.0, 3, "e", "r", "j", "x")
-    with pytest.raises(ValueError):
-        er.Hypothesis("macd_rsi", "off", "macd_rsi_enabled", True, None, 3, 0, -9.0, 3, "e", "r", "j", "x")
-
-    lines = _by_strategy(er.hypothesis_lines(
-        _samples(macd_rsi=_sample("macd_rsi", n=2, wins=0, net=-9.0, sessions=3, recent=(-4.0, -5.0, -9.0)),
-                 opening_drive=_sample("opening_drive", n=2, wins=0, net=-9.0, sessions=2, recent=(-5.0, -9.0))),
-        _funnels(), [], GOOD, settings=SETTINGS))
-    off = lines["macd_rsi"]
-    assert (off.action, off.key, off.value) == ("off", "macd_rsi_enabled", False)
-    text = er.Hypothesis.line(off)
-    assert "never a deletion" in text and "a default the operator can change" in text and "last 3 traded" in text
-    assert lines["opening_drive"].action != "off"                              # two losing sessions are not three
 
 
 def test_a_change_was_judged_on_trades_before_its_version_bump():
