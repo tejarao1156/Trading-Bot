@@ -132,6 +132,8 @@ def test_the_next_report_sentence_was_typed_not_read_from_the_rule():
     assert event.name in sentence and _stamp(event.when) in sentence
     assert _stamp(same_day_cutoff(event)) in sentence
     assert ("NOT confirmed" in sentence) == (not event.confirmed)
+    # a guess names its cliff: nobody has confirmed the date, so R17 refuses everything from it
+    assert ("If nobody confirms that date" in sentence) == (not event.confirmed), sentence
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(r17_report, "same_day_cutoff", lambda _e: None)
         assert full_blackout_reason(event) in next_report_sentence()
@@ -217,6 +219,18 @@ def test_the_boot_line_called_the_allowance_one_report():
 
 
 @_held
+def test_the_scope_words_said_covers_for_allows_and_closes_for_tries():
+    """Review N2. "In same-day mode, R17 covers every Tesla earnings report" read as "blocks": the
+    allowance is said as an allowance, as the mode table says it. And "the session-end flatten
+    closes every lot the same day" is stronger than ``long_term`` can keep (it sells only off a fresh
+    printed bid), so the flatten is said to try."""
+    words = same_day_scope_words()
+    assert f"R17 allows a same-day entry for {SAME_DAY_SCOPE}." in words, words
+    assert "R17 covers" not in words
+    assert "tries to sell every lot the same day" in words and "closes every lot" not in words, words
+
+
+@_held
 def test_the_flatten_clocks_in_the_texts_were_typed():
     """The 15:40 and 15:30 of the sentence come from ``ExitRules`` and ``PRE_RELEASE_DAYS``. With
     other values in a copy the sentence follows. It also names the report day, which the typed
@@ -280,6 +294,7 @@ def test_the_r17_texts_were_not_simple_technical_english():
     at the real clock only.)"""
     def check(where: str, text: str) -> None:
         assert ";" not in text and "—" not in text, (where, text)
+        assert ".." not in text, ("a sentence ends twice", where, text)
         for sentence in re.split(r"(?<=\.)\s+", text.strip()):   # any word after a full stop starts one
             limit = 20 if sentence.startswith("To ") else 25
             assert len(sentence.split()) <= limit, (where, len(sentence.split()), sentence)

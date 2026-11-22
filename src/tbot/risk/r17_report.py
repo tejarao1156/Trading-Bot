@@ -112,11 +112,10 @@ def same_day_scope_words(rules: ExitRules | None = None) -> str:
     normal = _clock(rules.close_before_end_min)
     early = _clock(rules.close_before_end_min + rules.pre_release_extra_flatten_min)
     cut = SAME_DAY_ENTRY_CUTOFF.strftime("%H:%M")
-    return (f"In same-day mode, R17 covers {SAME_DAY_SCOPE}. "
+    return (f"In same-day mode, R17 allows a same-day entry for {SAME_DAY_SCOPE}. "
             "A report inside the session keeps the full blackout. "
-            "Inside the earnings window, R17 allows a new position. "
-            f"On the report day, it refuses a new position from {cut} ET until the report. "
-            "The session-end flatten closes every lot the same day. "
+            f"On the report day, R17 refuses a new position from {cut} ET until the report. "
+            "The session-end flatten tries to sell every lot the same day. "
             f"It starts at {normal} ET on a full day. "
             f"It starts at {early} ET within {max(PRE_RELEASE_DAYS)} calendar days before a "
             "release and on the day of an after-the-close release. "
@@ -141,8 +140,13 @@ def next_report_sentence(*, now: dt.datetime | None = None) -> str:
         head = f"The next report is {event.name}, {_stamp(event.when)} ({confirmed})"
         cutoff = same_day_cutoff(event)
         if cutoff is not None:
-            return (f"{head}. In same-day mode R17 refuses new positions from {_stamp(cutoff)} "
-                    "until the report")
+            sentence = (f"{head}. In same-day mode R17 refuses new positions from {_stamp(cutoff)} "
+                        "until the report")
+            if not event.confirmed:
+                # A guessed date is a cliff: the calendar cannot answer once a guess has passed.
+                sentence += (". If nobody confirms that date, R17 refuses every new position "
+                             "once the date has passed")
+            return sentence
         return f"{head}. {full_blackout_reason(event)}"
     except Exception as exc:                                  # a sentence never raises
         log.exception("could not read the next earnings report; trading is unaffected")

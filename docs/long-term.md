@@ -237,7 +237,7 @@ paragraphs around it.
 
 ## 10. Amended 21 Nov 2026 (R17-EVERY-REPORT): the event flatten and a lot opened today
 
-The 3-trading-day earnings/deliveries lead-time flatten (`long_term_event_flatten_lead_days`,
+The 3-calendar-day earnings/deliveries lead-time flatten (`long_term_event_flatten_lead_days`,
 section 9) no longer sells a lot that was opened TODAY (Eastern date) while the same-day sale is on
 (`long_term_same_day_only`) and the R17 same-day allowance is on (`earnings_blackout_mode`
 `same_day`, paper only). The same-day sale sells it before the close: 15:30 ET on the day before

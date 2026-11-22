@@ -9403,7 +9403,7 @@ def _macd_rsi_switch_text(cfg: Mapping[str, Any]) -> str:
         next_report = "The running mode is unreadable, so this text does not say what R17 does."
     r17 = (f"earnings_blackout_mode is {blackout if isinstance(blackout, str) and blackout else 'unreadable'}. "
            "In full mode, R17 refuses every new position inside an earnings window. "
-           f"{same_day_scope_words()} {next_report}.")
+           f"{same_day_scope_words()} {next_report.rstrip('.')}.")
     target = _switch_number(cfg, "macd_rsi_take_profit_dollars")
     return _SWITCH_WHAT["macd_rsi_enabled"].format(
         mode_sentence=mode_sentence, window_sentence=window,
