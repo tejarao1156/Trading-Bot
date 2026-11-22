@@ -101,7 +101,12 @@ from tbot.paper_trading.compute.long_term import (
 )
 from tbot.risk.cost_gate import cost_gate
 from tbot.risk.drawdown import CLEAR_COMMAND, float_state
-from tbot.risk.exits import ExitRules, quick_profit_target, trading_hours_between
+from tbot.risk.exits import (
+    EDGE_TOLERANCE,
+    ExitRules,
+    quick_profit_target,
+    trading_hours_between,
+)
 from tbot.risk.losing_streak import (
     CLEAR_COMMAND as STREAK_CLEAR_COMMAND,
 )
@@ -338,6 +343,17 @@ NORMAL_CYCLE_NOTES = (
     "inside the session-end flatten window",
     "signal desk: ",
     "signal desk (paper-only",
+    # GA-B1 (21 Nov 2026): the notes the engine's producers write on every healthy cycle. The
+    # same stems as ``tbot.engine.ROUTINE_CYCLE_NOTES``, in the same order (a test keeps the two
+    # lists identical); each is read off its producer by
+    # tests/test_a_normal_cycle_note_was_drawn_red.py.
+    "no news cluster above the",
+    "expiries read cheap only because of",
+    "would have vetoed this",
+    "long_term: proposed ",
+    "long_term: not ordered, ",
+    "long_term: no order, ",
+    "long_term: no contract",
 )
 """Entries the engine records on ``CycleResult.errors`` that are not failures.
 
@@ -367,8 +383,18 @@ the "working as designed" case this list exists for.
 """
 
 
+NORMAL_CYCLE_PATTERNS = (
+    r"^macd_rsi: (?:call|put) signal \S+: (?:no order|not ordered|proposed )",
+)
+"""Normal notes that need a pattern, not a substring (GA-B1, 21 Nov 2026). Identical to
+``tbot.engine.ROUTINE_CYCLE_PATTERNS``, whose docstring says why: ``macd_rsi: <side> signal <key>: ...``
+is the MACD/RSI proposer's routine account of a signal, and ``macd_rsi: <ExceptionName>: ...`` is a
+fault."""
+
+
 def _is_normal_cycle_note(entry: str) -> bool:
-    return any(pattern in entry for pattern in NORMAL_CYCLE_NOTES)
+    return (any(pattern in entry for pattern in NORMAL_CYCLE_NOTES)
+            or any(re.search(pattern, entry) for pattern in NORMAL_CYCLE_PATTERNS))
 
 DERIVED = "DERIVED"
 """Placeholder state for a row that is read off the running system.
@@ -678,10 +704,13 @@ def _trigger_cent(entry: float, fraction: float, *, up: bool) -> float | None:
     that failure moved onto the screen -- the operator watches the mark reach
     the printed number and waits for an exit that cannot come.
 
-    It is not hypothetical at the cent, and it is not hypothetical at the float
-    either. ``should_exit`` compares ``(mark - entry) / entry >= fraction``, so
-    on the real 2026-09-10 entry of $2.52 a mark of exactly $3.78 gives
-    0.4999999999999999 and holds; $3.79 fires. On an entry of $1.11 the exact
+    It is not hypothetical at the cent, and it was not hypothetical at the float
+    either. ``should_exit`` compared ``(mark - entry) / entry >= fraction``, so
+    on the real 2026-09-10 entry of $2.52 a mark of exactly $3.78 gave
+    0.4999999999999999 and held; $3.79 fired. Since 21 Nov 2026 the engine
+    compares to within ``EDGE_TOLERANCE`` (the shared ladder, and
+    ``long_term_exits.decide`` with the same number), so $3.78 fires, and this
+    function steps with the same margin. On an entry of $1.11 the exact
     target is $1.6650 and the nearest cent, $1.66, is 0.45 of a cent below the
     trigger.
 
@@ -701,7 +730,8 @@ def _trigger_cent(entry: float, fraction: float, *, up: bool) -> float | None:
     for _ in range(3):
         price = cents / 100.0
         change = (price - entry) / entry
-        if (change >= fraction) if up else (change <= -fraction):
+        if ((change >= fraction - EDGE_TOLERANCE) if up
+                else (change <= -fraction + EDGE_TOLERANCE)):
             return price
         cents += 1 if up else -1
     return price
@@ -5631,9 +5661,10 @@ def _manual_close_recent(state: DashboardState, now: dt.datetime) -> list[dict[s
     seconds_to_fill}``; ``state`` is ``requested`` (pending), ``filled`` (applied), ``expired`` or
     ``cancelled``.
 
-    **``applied_at`` is the resolving CYCLE's clock** (the loop stamps it with the start of the
-    cycle that noticed the lot was gone), not the time of the sale: it can be before the click when
-    the click landed mid-cycle. The sale's own time is ``filled_at``, read from the ``fill`` row the
+    **``applied_at`` is the instant the resolution RAN** (the wall clock when the loop resolved the
+    request, never earlier than the cycle's start or the request itself; it was the cycle's start
+    until 21 Nov 2026 and could then read before the click), not the time of the sale: it can be
+    later than the fill. The sale's own time is ``filled_at``, read from the ``fill`` row the
     request is linked to (``fill_id``), and ``seconds_to_fill`` is ``filled_at`` less
     ``requested_at``. With no fill linked, a link to no fill, an unreadable time or a fill that is
     OLDER than the request, both are ``None``: an unknown figure is null, never clamped to zero

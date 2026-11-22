@@ -1396,13 +1396,13 @@ function manualCloseRecentHtml(acct){
     let said=null;
     if(r.state==="filled"){
       // The delay is the SERVER's `seconds_to_fill` (the fill row's own time less the request time) or
-      // nothing: `applied_at` is the resolving cycle's clock, not the sale, so a delay taken from
-      // the two stamps is a delay from a different instant. The stamp is the sale's own `filled_at`
+      // nothing: `applied_at` is when the resolution RAN (the wall clock), not the sale, so a delay
+      // taken from the two stamps is a delay from a different instant. The stamp is the sale's own `filled_at`
       // when it is served, and the resolution's "recorded" time when it is not.
       const secs=typeof r.seconds_to_fill==="number"&&r.seconds_to_fill>=0?r.seconds_to_fill:null;
       const when=r.filled_at?" (filled "+etStamp(r.filled_at)+")"
         :r.applied_at?" (recorded "+etStamp(r.applied_at)+")":"";
-      // `applied_at` is when the request was RESOLVED (a cycle resolves with its own clock), not
+      // `applied_at` is when the request was RESOLVED (stamped when the loop ran the resolution), not
       // necessarily the fill: so "recorded as sold", and the stamp is "recorded", never "sold at".
       said=(r.applied_price==null?"Recorded as sold (the fill price was not recorded)":"Recorded as sold at "+money(r.applied_price))
         +(secs===null?"":", "+n(Math.round(secs))+" s after your click")
