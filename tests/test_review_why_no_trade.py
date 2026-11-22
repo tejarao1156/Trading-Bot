@@ -228,3 +228,13 @@ def test_the_why_block_printed_a_dash_twice_and_a_clipped_note_twice():
     text = "\n".join(rec.why_lines(sd))
     assert "  -   - " not in text and "  - Why: not read" in text, text
     assert text.count("cut at the ledger's limit") == 0 and text.count("note cut before its stage (n=9)") == 1, text
+
+
+def test_a_fire_was_called_a_note_whose_stage_was_not_recognised(cfg):
+    """A drive note that says the move cleared the trigger and has no refusal clause is a FIRE: it is not a condition and not "unrecognised"."""
+    fired = _note(_read(cfg | NO_GATE, None, series=_bars_for(0.0020)))
+    assert er.classify_drive_detail(fired) == "fired", fired
+    f = er.build_funnels([_rej(1, fired), _rej(2, fired)], [], {})["opening_drive"]
+    assert f.sub["fired"] == 2 and f.sub.get("other", 0) == 0
+    assert [c.cid for c in rr.drive_conditions(f, LIVE)] == [], "a fire with no refusal is no refusing condition"
+    assert er.classify_drive_detail("something nobody wrote") == "other"

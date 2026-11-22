@@ -552,7 +552,7 @@ def parse_drive_move_note(detail: str) -> tuple[float, float] | None:
 def classify_drive_detail(detail: str) -> str:
     """What a drive note SAYS, one word, beside the stage of :func:`classify_drive`: ``data_not_tradeable`` (the cycle's data accuracy
     or its assessment was missing: a data refusal, not the rule saying no), ``refire_blocked``, ``drive_data_gap`` (no bars, no open),
-    ``inside_trigger``, ``refused_confidence``, ``outside_window``, ``clipped`` or ``other``. The order is the order the code stops a fire."""
+    ``inside_trigger``, ``refused_confidence``, ``fired`` (the move cleared the trigger and no refusal clause follows), ``outside_window``, ``clipped`` or ``other``. The order is the order the code stops a fire."""
     if any(p in detail for p in DRIVE_DATA_NOT_TRADEABLE):
         return "data_not_tradeable"
     if any(p in detail for p in DRIVE_DATA_GAP):
@@ -563,6 +563,8 @@ def classify_drive_detail(detail: str) -> str:
         return "refused_confidence"
     if any(p in detail for p in DRIVE_REFIRE_BLOCKED):
         return "refire_blocked"
+    if "clears +/-" in detail:
+        return "fired"
     if "outside the" in detail and "ET window" in detail:
         return "outside_window"
     if is_clipped(detail):
