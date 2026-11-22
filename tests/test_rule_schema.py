@@ -74,13 +74,15 @@ def test_validation_did_not_change_the_input():
 
 
 def test_every_option_of_the_vocabulary_makes_a_valid_condition():
-    """Each feature, each op it allows, each grid value: accepted (the grid is the whole space)."""
+    """Each feature, each op it allows, each grid value: accepted (the grid is the whole space). A feature newer than
+    vocabulary 1 (``vocab.FEATURE_SINCE``) is tried in a file that names its own version, as such a file must."""
     for name, feature in vocab.FEATURES.items():
         if feature.scope == "hold":
             continue
+        version = vocab.FEATURE_SINCE.get(name, 1)
         for op in feature.ops:
             for value in feature.grid:
-                raw = with_path(good_rule(), "entry.conditions",
+                raw = with_path(good_rule(vocabulary=version), "entry.conditions",
                                 [{"feature": name, "op": op, "value": value}])
                 accepted(raw)
 
@@ -666,8 +668,8 @@ def test_a_refusal_has_no_rule_and_never_a_clamped_value():
 
 
 def test_the_vocabulary_version_a_rule_names_must_be_one_this_code_knows():
-    # 21 Nov 2026 (L3-3): this code reads vocabularies 1 and 2, so the unknown one is 3
-    assert "vocabulary" in refusal(good_rule(vocabulary=3)).reason
+    # 22 Nov 2026 (opening-drive shadow arms): this code reads vocabularies 1, 2 and 3, so the unknown one is 4
+    assert "vocabulary" in refusal(good_rule(vocabulary=4)).reason
     assert "schema" in refusal(good_rule(schema=2)).reason
 
 

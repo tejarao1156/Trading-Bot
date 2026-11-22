@@ -26,6 +26,13 @@ shadow arm ``long_term@floor_ride``. The validator accepts versions 1 and 2
 its hash does not change; a rung that is newer than the file's version is refused. The trial of the new
 version is the one registration of the arm that needs it, not a second one.
 
+**Version 3 (22 Nov 2026, opening-drive shadow arms)** adds ONE feature, ``drive_adx5`` (see :data:`FEATURES` and
+:data:`FEATURE_SINCE`): the opening drive's OWN ADX(14), the number the drive records as ``od_adx``. It is not ``adx5``
+(``read_five`` on gap-adjusted closes, unknown until 09:36). The validator accepts versions 1, 2 and 3, **a file keeps the
+version it names**, a feature that is newer than the file's version is refused, and a file that says a newer version than
+anything in it needs is refused too (one rule, one hash). The trial of the new version is the one registration of the arm
+that needs it, as for version 2.
+
 **Dead families** are named in a JSON file the operator keeps beside the research ledger
 (``dead-families/1``, see :func:`load_dead_families`); the predicate that says whether a rule is
 in one lives HERE, in code, keyed by the family's id (:data:`DEAD_FAMILY_MATCH`), because a rule
@@ -45,14 +52,14 @@ from tbot.shadow_learning.rules.frozen import FrozenConfig, FrozenConfigError
 
 __all__ = [
     "BASES", "CONTROL_RULE_IDS", "DEAD_FAMILIES_FORMAT", "DEAD_FAMILY_MATCH", "DIRECTIONS",
-    "FEATURES", "MACHINE_ORIGINS", "MODEL_ORIGINS", "NOT_EXPRESSIBLE", "ORIGINS", "PAPER_SETTING_KEYS",
-    "REFUSED_BASES", "RUNG_KINDS", "RUNG_SINCE", "SIDES", "STATUSES", "VOCABULARY_VERSION",
+    "FEATURES", "FEATURE_SINCE", "MACHINE_ORIGINS", "MODEL_ORIGINS", "NOT_EXPRESSIBLE", "ORIGINS",
+    "PAPER_SETTING_KEYS", "REFUSED_BASES", "RUNG_KINDS", "RUNG_SINCE", "SIDES", "STATUSES", "VOCABULARY_VERSION",
     "VOCABULARY_VERSIONS", "DeadFamilies", "Feature", "load_dead_families",
 ]
 
-VOCABULARY_VERSIONS = (1, 2)
+VOCABULARY_VERSIONS = (1, 2, 3)
 """The versions this code reads. A rule file names the version it was written against and keeps it."""
-VOCABULARY_VERSION = 2
+VOCABULARY_VERSION = 3
 """The newest version. A rule that uses nothing newer than version 1 may still say 1 (``rule_loop.py new``
 writes 1, the oldest version that can say what its template says)."""
 
@@ -131,6 +138,9 @@ code, not rule fields: a second set of numbers is a new profile, a new code chan
 RUNG_SINCE: Mapping[str, int] = MappingProxyType({"floor_ride": 2})
 """The vocabulary version each rung kind first appeared in; a kind not listed is version 1."""
 
+FEATURE_SINCE: Mapping[str, int] = MappingProxyType({"drive_adx5": 3})
+"""The vocabulary version each feature first appeared in; a feature not listed is version 1."""
+
 
 @dataclass(frozen=True)
 class Feature:
@@ -170,6 +180,11 @@ FEATURES: Mapping[str, Feature] = MappingProxyType(dict([
     _f("adx5", "ADX on closed 5-minute bars of the stock",
        "shadow_learning/compute/macd_rsi.py:read_five (BarReading.adx)", "number",
        (10.0, 15.0, 20.0, 25.0, 30.0, 40.0), 20.0),
+    _f("drive_adx5", ("the opening drive's own ADX(14) on the closed regular-session 5-minute bars of the stock: the "
+                      "number the drive records as od_adx. At the first minutes of a session it is the previous "
+                      "session's last value, as the drive's is"),
+       "shadow_learning/compute/opening_drive.py:trend_strength_reading (TrendStrengthReading.adx; od_adx)",
+       "number", (10.0, 15.0, 20.0, 25.0, 30.0, 40.0), 20.0),
     _f("momentum_regime", "momentum of the stock's chart: rising, falling or flat",
        "compute/regime.py:read_regime (Regime.momentum)", "category",
        ("rising", "falling", "flat"), "flat"),
@@ -304,7 +319,7 @@ DEAD_FAMILY_MATCH: Mapping[str, Callable[[Mapping[str, Any]], bool]] = MappingPr
     "direction_filters_on_tape": _features_any(
         "move_from_open_pct", "vwap_gap_pct", "session_range_pos"),
     "macd_rsi_threshold_forms": _features_any("rsi5", "macd_hist5", "macd_hist_slope5"),
-    "price_bar_regime_classifiers": _features_any("adx5", "momentum_regime"),
+    "price_bar_regime_classifiers": _features_any("adx5", "drive_adx5", "momentum_regime"),
     "time_of_day_alone": _time_of_day_alone,
     "longer_dated_itm_vertical_structures": _longer_dated_itm_vertical_structures,
     "opening_drive_on_longer_contracts": _opening_drive_on_longer_contracts,
