@@ -3293,6 +3293,10 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   Two survivors stand as known limits: a reader of a label in a sub-folder of `scripts/` or in the top-level
   `research/` folder is not seen by the reach guard, and a negated compare in R17 can spoof the F-R7 guard (the
   sibling pin catches a `corporate_action` branch only).
+  **At the join** (join fix M, `67dde0ba`): the January-edit meta test runs the tests without arguments of every test
+  module that types the Q4 report's date, and the wave-3 entries made `tests/test_night_21_nov_claude_md_entries.py` one of
+  them; two of its tests skip in a git-archive export (no session transcript, no git history), and the meta test counted
+  pytest's Skipped as red. A skip is not red now (`test_a_skipped_test_was_counted_as_turned_red_by_the_january_edit`).
 
   **Not claimed.** That any Tesla date is right (every new row is a guess; the Q1 days are pattern days, Tuesday or
   Wednesday of 19 to 23 April in 2022 to 2026); any effect of an expiry day (n = 3 third Fridays against the floor of
