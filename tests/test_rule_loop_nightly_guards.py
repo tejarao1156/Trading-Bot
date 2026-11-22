@@ -362,9 +362,9 @@ def test_a_bad_environment_value_crashed_the_nightly(tmp_path, env):
 # ---------------------------------------------------------------- the session to replay
 # A session D is FINAL only when BOTH hold: (1) it is 06:15 Eastern or later on the next TRADING day
 # after D (the exchange calendar), and (2) the bot has restarted since D's cutoff (its lock file is
-# newer than the cutoff): the recorder writes a session's last snapshots, and the whole book of a thin
-# day, at the bot's next restart, which on this host has been the next weekday morning, a Monday for
-# every Friday, or a later day still. A missing lock means nothing can be called final.
+# newer than the cutoff): the recorder compacts a session's snapshots into one book file at the bot's
+# next restart (each snapshot is on disk at its own cycle: corrected 21 Nov 2026, W3-REVIEW), which on
+# this host has been the next weekday morning, a Monday for every Friday, or a later day still. A missing lock means nothing can be called final.
 def restart(day, hm="06:00"):
     return et(day, hm)
 

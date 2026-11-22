@@ -390,8 +390,8 @@ def latest_completed_session(now: dt.datetime, *, last_restart: dt.datetime | No
 
     Final means both: ``now`` is at or past 06:15 Eastern of the next trading day after the session,
     and ``last_restart`` (the bot's last start, :func:`bot_restart_time`) is at or after the
-    session's cutoff (its close plus five minutes). The recorder writes a session's last
-    fewer-than-30 snapshots, and a thin day's whole book, at the bot's next restart. No restart time
+    session's cutoff (its close plus five minutes). The recorder compacts a session's snapshots into
+    one book file at the bot's next restart (each snapshot is on disk at its own cycle). No restart time
     is "not final" for every session. A restart LATER than ``now`` is no restart (clock skew, or a
     lock file restored from a backup): it is unknown, not "newer than every cutoff"."""
     if now.tzinfo is None:
@@ -867,7 +867,7 @@ def _pending_sessions(conn, cfg: NightlyConfig, registry: Sequence[Registered],
     if latest is None and cfg.rerun_session is None:
         if restart is None:
             why = (f"the bot's lock file {lock} is missing or unreadable, so no session can be "
-                   "called final (the recorder writes a session's last minutes at the bot's "
+                   "called final (the recorder compacts a session's snapshots at the bot's "
                    "restart)")
         elif restart > now:
             why = (f"the bot's lock file {lock} is stamped {restart:%a %d %b %H:%M} ET, later than "

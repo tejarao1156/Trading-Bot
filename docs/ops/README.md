@@ -16,8 +16,11 @@ nothing. It writes no setting.
 2. The bot has restarted since the session's close. The nightly reads the modified time of
    `~/.trading-bot/tbot.lock`, which the bot rewrites at every start.
 
-The bot's recorder writes a session's last snapshots, and the whole book of a thin day, only at its
-next restart. A replay before that would miss them. So on Tuesday evening the nightly replays Monday.
+The bot's recorder writes each snapshot as its own part file at its own cycle, 9 to 66 s after its
+stamp. Only the compaction of a session's parts into one book file waits for its next restart, and a
+compaction that runs while the nightly lists the folder can hide snapshots (corrected 21 Nov 2026,
+W3-REVIEW, measured: this sentence used to say the last snapshots reach disk only at the restart). So
+the nightly waits for that restart, and on Tuesday evening it replays Monday.
 It replays Friday's session on Monday evening, not on Saturday. If the lock file is missing, the
 nightly prints `WAITING` and writes nothing. It tries again the next evening.
 
