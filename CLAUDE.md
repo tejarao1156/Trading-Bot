@@ -5833,7 +5833,7 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   regime, 9 to 20 Nov, modelled rows. The greedy sweep re-selects every later window when one early row goes: on 19 Nov, 7 flagged rows
   of 94 move the desk from -$170 to +$100 (a $270 swing), while that day's 94 raw plain rows sum to -$3,077. The drive reads -$21
   (15 windows) when the rows are swept first and cut after; the code cuts the old-window rows, THEN sweeps (a test pins the order).
-  Only the sign "not in profit" is the same in every variant, and the sign is all the lock reads. With the blended counts a lock would
+  Only the sign "not in profit" is the same in every variant (only the sign is stable, not the size), and the sign is all the lock reads. With the blended counts a lock would
   freeze both strategies on noise; with the money sample it freezes neither. The review's own whole-day rule marks 6 of those 10
   sessions degraded; skipped as well, the money sample covers 4 sessions (drive n=14, -$177; desk n=12, -$62).
 
@@ -5863,7 +5863,7 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   sidecar loads: in a fresh interpreter `import tbot.app` does not load `tbot.research.rule_review` (checked 22 Nov 2026). No paper
   (`long_term`) key is touched.
 
-  **Rollback.** No settings row. `git revert --no-commit 87a83986 78706de6 7a71d277 f9c3ee34 92e38677 156be424 f4b9b35f 55e47aff 10c4884a b2fcfb6b` (newest first; applied
+  **Rollback.** No settings row. `git revert --no-commit ffac0154 87a83986 78706de6 7a71d277 f9c3ee34 92e38677 156be424 f4b9b35f 55e47aff 10c4884a b2fcfb6b` (newest first; applied
   clean on a scratch clone at the head that carries this entry, by `tests/test_daily_review_money_claude_md_entry.py`; it leaves
   `src/tbot/research/rule_review.py`, `src/tbot/research/rule_review_record.py`, `scripts/daily_rule_review.py`,
   `docs/rules-daily/README.md` and the two older test files the fix round touched as at `973d15e3`). The commit that adds this entry and its test is text only: find it with `git log
