@@ -86,3 +86,14 @@ renderResilience({running:true, stalled:false, beats:3, idle_s:1, restarts:0, re
 __out=__els["resilience"].innerHTML;
 """, tmp_path=tmp_path)
     assert "<dt>learning archive</dt>" in out and "5 versions of 2 files" in out
+
+
+def test_the_page_drew_a_key_the_api_does_not_serve(tmp_path):
+    """LESSONS 20 Nov: a test that types the expected shape beside the code that makes it cannot fail. The cell is fed what
+    ``/api/resilience`` really served for a real archive."""
+    state = DashboardState(config={"data_dir": str(tmp_path)})
+    state.learning_archive = _archive(tmp_path)
+    served = TestClient(create_app(state)).get("/api/resilience").json()["learning_archive"]
+    out = run_page(f"__out = archiveCell({js(served)});", tmp_path=tmp_path)
+    assert "1 versions of 1 files" in out and "newest lessons.json version" in out and "STALE" not in out
+    assert "locked with mode 0444 only" in out and "off-machine copy: none configured" in out
