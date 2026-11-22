@@ -111,15 +111,15 @@ def test_a_split_acted_on_one_session():
     """Six losing windows, all on one session: a bad hour, not a pattern."""
     zone, rest = zone_and_rest(LOSERS, WINNERS, zone_days=(3,))
     out = ps.tighten_test(zone, rest, DAYS)
-    assert not out.passed and "session" in out.failed, out.failed
+    assert not out.passed and "on 1 session(s): needs 5 on 3" in out.failed, out.failed
 
 
 def test_a_split_acted_on_noise():
     """The gap is real in the sample but not 2.0 standard errors wide."""
-    zone, rest = zone_and_rest([-5.0, 12.0, -30.0, 20.0, -25.0, 15.0], [10.0, -40.0, 30.0, -20.0, 25.0, -35.0, 20.0, -10.0])
+    zone, rest = zone_and_rest([-5.0, 12.0, -30.0, 20.0, -25.0, 15.0], [10.0, -40.0, 30.0, -20.0, 25.0, -35.0, 20.0, 5.0])
     out = ps.tighten_test(zone, rest, DAYS)
     assert not out.passed
-    assert out.t is not None and out.t < ps.T_STAR
+    assert out.t is not None and 0.0 < out.t < ps.T_STAR, "the rest is a little above the zone, by far less than 2.0 standard errors"
 
 
 def test_a_clear_cluster_of_losers_passed():
@@ -138,23 +138,23 @@ def test_a_zone_that_was_not_losing_passed_because_the_rest_won_more():
 
 
 def test_a_loss_that_hung_on_one_session_was_acted_on():
-    """Leave one session out: the one big loser sits on a session that also holds the other losers; remove it and the sign goes."""
+    """One session holds a big loss in the zone; every other zone window is about flat. The t is large and every count is met, but with that
+    session removed the zone no longer loses: the leave-one-session-out refuses it."""
     zone_vals = [-300.0, -2.0, 1.0, 1.0, -1.0, 2.0, 1.0]
-    zone = [obs(0, zone_vals[0], 1.0, minute=0), obs(1, zone_vals[1], 1.0, minute=2), obs(2, zone_vals[2], 1.0, minute=4),
-            obs(3, zone_vals[3], 1.0, minute=6), obs(4, zone_vals[4], 1.0, minute=8), obs(5, zone_vals[5], 1.0, minute=10),
-            obs(6, zone_vals[6], 1.0, minute=12)]
-    rest = [obs(i % 10, 30.0 + i, 2.0, minute=60 + i) for i in range(10)]
+    zone = [obs(i, v, 1.0, minute=2 * i) for i, v in enumerate(zone_vals)]
+    rest = [obs(i % 10, 200.0 + i, 2.0, minute=60 + i) for i in range(10)]
     out = ps.tighten_test(zone, rest, DAYS)
-    assert not out.passed
-    assert "leave-one-session-out" in out.failed or "under zero" in out.failed or "t" in out.failed, out.failed
+    assert out.t is not None and out.t >= ps.T_STAR, "the t alone would have passed it"
+    assert not out.passed and "leave-one-session-out" in out.failed and str(DAYS[0]) in out.failed, out.failed
 
 
 def test_the_halves_of_the_look_back_disagreed_and_it_acted():
-    """The older five sessions say the zone loses; the newer five say it wins. Not one regime's story."""
-    zone = [obs(i, v, 1.0) for i, v in zip((0, 1, 2, 3, 4, 5, 6, 7), (-80, -70, -90, -60, 20, 25, 30, 22), strict=True)]
+    """The older five sessions say the zone loses; the newer five say it wins. The t over all ten is above 2.0, so only the halves refuse it."""
+    zone = [obs(i, v, 1.0) for i, v in zip(range(8), (-200.0, -180.0, -220.0, -190.0, 20.0, 25.0, 30.0, 22.0), strict=True)]
     rest = [obs(i % 10, 5.0, 2.0, minute=60 + i) for i in range(20)]
     out = ps.tighten_test(zone, rest, DAYS)
-    assert not out.passed
+    assert out.t is not None and out.t >= ps.T_STAR, "the t alone would have passed it"
+    assert not out.passed and "newer half" in out.failed, out.failed
 
 
 def test_a_welch_t_with_no_spread_was_not_a_number():
@@ -299,38 +299,41 @@ def _put_bars_with_near_misses(high: float):
 
 # ---------------------------------------------------------------------------------------------------- the MACD replay
 def test_the_macd_replay_disagreed_with_the_bars_it_replays():
-    """The replay re-applies the strategy's own rule to the stored readings. Run the REAL rule over a tape, take the rows it
-    would have stored (`Decision.record()`), replay them at the same dials, and the statuses must agree on every bar the replay
-    can read (a bar needs its predecessor's `hist_prev` for `hist_prev2`)."""
-    profile = m.MacdRsiProfile(symbol="XYZ", rsi_low=40.0, rsi_high=60.0, rsi_exit=50.0, adx_flat=12.0, window_start_min=5.0,
-                               window_end_min=385.0, take_profit_dollars=30.0, max_fires_per_day=15, min_dte=5)
-    stored = []
-    saw = {"signal": 0, "no-signal": 0, "flat-ignored": 0}
-    for side in ("call", "put"):
-        tape = signal_tape(side)
-        bars = one_minute(tape_through(tape, 70))
-        for k in range(1, 71):
-            now = now_after_close(SIGNAL_DAY, k, 30.0)
-            decision = m.evaluate_bars(served_at(bars, now), profile, now)
-            row = decision.record()
-            if not row or "rsi" not in row:
-                continue
-            saw[decision.status] = saw.get(decision.status, 0) + 1
-            stored.append({"day": SIGNAL_DAY, "bar_ts": row["bar_ts"], "closes_at": row["closes_at"],
-                           "status": decision.status, "rsi": row["rsi"], "hist": row["hist"], "hist_prev": row["hist_prev"],
-                           "adx": row["adx"], "close": row["close"], "_side": side})
-        stored_side = [r for r in stored if r["_side"] == side]
-        replayed = ps.replay_macd_bars(stored_side, rsi_low=40.0, rsi_high=60.0, adx_flat=12.0)
-        by_ts = {r.bar_ts: r for r in replayed}
-        compared = 0
-        for r in stored_side:
-            rep = by_ts[r["bar_ts"]]
-            if rep.status == "unknown":
-                continue
-            compared += 1
-            assert rep.status == r["status"], (side, r["bar_ts"], rep.status, r["status"], r)
-        assert compared >= 20
-    assert saw["signal"] >= 1, "the tapes must hold at least one real signal, or the guard proves nothing"
+    """The replay re-applies the strategy's own rule to the stored readings. Run the REAL rule over a tape, take the rows it would have stored
+    (`Decision.record()`), replay them at the same dials, and the statuses must agree on every bar the replay can read (a bar needs its
+    predecessor's `hist_prev` for `hist_prev2`). The tape holds ONE real signal on each side (RSI 18.6 and 81.4, ADX 46.2), so four profiles are
+    run: the signal stands; a line just inside it refuses it; a flat line above its ADX makes it `flat-ignored`; a loose pair keeps it."""
+    profiles = [(30.0, 70.0, 12.0), (18.0, 82.0, 12.0), (30.0, 70.0, 50.0), (40.0, 60.0, 12.0)]
+    seen: set[tuple[str, str]] = set()
+    for rsi_low, rsi_high, adx_flat in profiles:
+        profile = m.MacdRsiProfile(symbol="XYZ", rsi_low=rsi_low, rsi_high=rsi_high, rsi_exit=50.0, adx_flat=adx_flat, window_start_min=5.0,
+                                   window_end_min=385.0, take_profit_dollars=30.0, max_fires_per_day=15, min_dte=5)
+        for side in ("call", "put"):
+            tape = signal_tape(side)
+            bars = one_minute(tape_through(tape, 30))
+            stored = []
+            for k in range(8, 31):
+                now = now_after_close(SIGNAL_DAY, k, 30.0)
+                decision = m.evaluate_bars(served_at(bars, now), profile, now)
+                row = decision.record()
+                if not row or "rsi" not in row:
+                    continue
+                stored.append({"day": SIGNAL_DAY, "bar_ts": row["bar_ts"], "closes_at": row["closes_at"], "status": decision.status,
+                               "rsi": row["rsi"], "hist": row["hist"], "hist_prev": row["hist_prev"], "adx": row["adx"],
+                               "close": row["close"]})
+            replayed = {r.bar_ts: r for r in ps.replay_macd_bars(stored, rsi_low=rsi_low, rsi_high=rsi_high, adx_flat=adx_flat)}
+            compared = 0
+            for row in stored:
+                rep = replayed[row["bar_ts"]]
+                if rep.status == "unknown":
+                    continue
+                compared += 1
+                assert rep.status == row["status"], (profile, side, row["bar_ts"], rep.status, row["status"])
+                if row["status"] != "no-signal":
+                    seen.add((side, row["status"]))
+            assert compared >= 10
+    assert {("call", "signal"), ("put", "signal"), ("call", "flat-ignored"), ("put", "flat-ignored")} <= seen, \
+        f"the profiles must exercise both a signal and a flat-ignored bar on each side: {seen}"
 
 
 def test_a_replayed_bar_without_its_predecessor_was_read():

@@ -221,6 +221,35 @@ def _vals(obs: Sequence[Obs]) -> list[float]:
     return [float(o.value) for o in obs if _finite(o.value)]
 
 
+def _loso_tighten(z: Sequence[Obs], r: Sequence[Obs]) -> dt.date | None:
+    """The first session whose removal breaks a tighten result (the zone no longer loses, or no longer does worse than the rest), else ``None``."""
+    for day in sorted({o.day for o in (*z, *r)}):
+        zz, rr_ = [_o for _o in z if _o.day != day], [_o for _o in r if _o.day != day]
+        if not zz or not rr_ or not _mean(_vals(zz)) < 0 or not _mean(_vals(rr_)) > _mean(_vals(zz)):
+            return day
+    return None
+
+
+def _loso_loosen(n_: Sequence[Obs], t_: Sequence[Obs], hurdle: float, compare: bool) -> tuple[dt.date, str] | None:
+    """The first session whose removal breaks a loosen result, with the reason, else ``None``."""
+    for day in sorted({o.day for o in n_}):
+        rest = [o for o in n_ if o.day != day]
+        if not rest or not _mean(_vals(rest)) > hurdle:
+            return day, "the near-miss stream no longer beats the hurdle"
+        if compare and not _mean(_vals(rest)) >= _mean(_vals(t_)):
+            return day, "the near-miss stream is worse than the taken stream"
+    return None
+
+
+def _loso_stream(s: Sequence[Obs]) -> dt.date | None:
+    """The first session whose removal makes the whole stream stop losing, else ``None``."""
+    for day in sorted({o.day for o in s}):
+        rest = [o for o in s if o.day != day]
+        if not rest or not _mean(_vals(rest)) < 0:
+            return day
+    return None
+
+
 def tighten_test(zone: Sequence[Obs], rest: Sequence[Obs], days: Sequence[dt.date]) -> TestOutcome:
     """Does the ZONE (the marginal windows a tighter dial would cut) lose, and do worse than the REST? Conditions, in order:
     each side has :data:`MIN_SIDE_WINDOWS` windows on :data:`MIN_SIDE_SESSIONS` sessions; the zone's mean is under zero; the rest's
@@ -244,10 +273,9 @@ def tighten_test(zone: Sequence[Obs], rest: Sequence[Obs], days: Sequence[dt.dat
     t = welch_t(rv, zv)
     if not _mean(rv) > _mean(zv) or not t >= T_STAR:
         return out(f"the rest's mean is above the zone's by t = {t:.2f}, under {T_STAR}", t)
-    for day in sorted({o.day for o in (*z, *r)}):
-        zz, rr_ = [_o for _o in z if _o.day != day], [_o for _o in r if _o.day != day]
-        if not zz or not rr_ or not _mean(_vals(zz)) < 0 or not _mean(_vals(rr_)) > _mean(_vals(zz)):
-            return out(f"leave-one-session-out: without {day} the zone no longer loses or no longer does worse than the rest", t)
+    broken = _loso_tighten(z, r)
+    if broken is not None:
+        return out(f"leave-one-session-out: without {broken} the zone no longer loses or no longer does worse than the rest", t)
     for label, half in zip(("older", "newer"), _halves(days), strict=True):
         hz, hr = [o for o in z if o.day in half], [o for o in r if o.day in half]
         if hz and hr and not _mean(_vals(hr)) > _mean(_vals(hz)):
@@ -280,12 +308,9 @@ def loosen_test(near: Sequence[Obs], taken: Sequence[Obs], days: Sequence[dt.dat
     note = "" if compare else f"the taken stream is too small to compare (n={ts.n}, needs {MIN_SIDE_WINDOWS}): the near-miss rule stands alone"
     if compare and not _mean(nv) >= _mean(_vals(t_)):
         return out(f"the near-miss mean {_mean(nv):+.1f} is worse than the taken stream's {_mean(_vals(t_)):+.1f}", t)
-    for day in sorted({o.day for o in n_}):
-        rest = [o for o in n_ if o.day != day]
-        if not rest or not _mean(_vals(rest)) > hurdle:
-            return out(f"leave-one-session-out: without {day} the near-miss stream no longer beats the hurdle", t, note)
-        if compare and not _mean(_vals(rest)) >= _mean(_vals(t_)):
-            return out(f"leave-one-session-out: without {day} the near-miss stream is worse than the taken stream", t, note)
+    broken_l = _loso_loosen(n_, t_, hurdle, compare)
+    if broken_l is not None:
+        return out(f"leave-one-session-out: without {broken_l[0]} {broken_l[1]}", t, note)
     for label, half in zip(("older", "newer"), _halves(days), strict=True):
         part = [o for o in n_ if o.day in half]
         if part and not _mean(_vals(part)) > hurdle:
@@ -310,10 +335,9 @@ def stream_test(stream: Sequence[Obs], days: Sequence[dt.date]) -> TestOutcome:
     t = -one_sample_t(vals, 0.0)
     if not _mean(vals) < 0 or not t >= T_STAR:
         return out(f"the stream's mean {_mean(vals):+.1f} is not under zero by t = {t:.2f} (needs {T_STAR})", t)
-    for day in sorted({o.day for o in s}):
-        rest = [o for o in s if o.day != day]
-        if not rest or not _mean(_vals(rest)) < 0:
-            return out(f"leave-one-session-out: without {day} the stream no longer loses", t)
+    broken_s = _loso_stream(s)
+    if broken_s is not None:
+        return out(f"leave-one-session-out: without {broken_s} the stream no longer loses", t)
     for label, half in zip(("older", "newer"), _halves(days), strict=True):
         part = [o for o in s if o.day in half]
         if part and not _mean(_vals(part)) < 0:

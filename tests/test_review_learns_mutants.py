@@ -51,9 +51,13 @@ def test_a_split_acted_on_noise_goes_red_with_a_soft_t(monkeypatch):
 
 
 def test_a_loss_that_hung_on_one_session_goes_red_without_the_leave_one_out(monkeypatch):
-    monkeypatch.setattr(ps, "_halves", lambda days: (set(), set()))
-    monkeypatch.setattr(ps, "welch_t", lambda a, b: 9.0)
+    monkeypatch.setattr(ps, "_loso_tighten", lambda z, r: None)
     red(splits.test_a_loss_that_hung_on_one_session_was_acted_on)
+
+
+def test_the_halves_disagreed_goes_red_without_the_halves_check(monkeypatch):
+    monkeypatch.setattr(ps, "_halves", lambda days: (set(), set()))
+    red(splits.test_the_halves_of_the_look_back_disagreed_and_it_acted)
 
 
 def test_the_list_was_changed_and_the_pin_stayed_green(monkeypatch):
