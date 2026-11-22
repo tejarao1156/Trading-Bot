@@ -108,7 +108,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -126,12 +126,16 @@ __all__ = [
     "BUDGET_S",
     "CHAIN_CONCURRENCY",
     "CHAIN_RETRIES",
+    "CHAIN_TIMING_RECORD",
     "COLD_IV",
     "COLD_SKEW_MARGIN_IV",
     "DELTA_CACHE_MAX_AGE_S",
     "HOT_MIN_COVERAGE",
+    "LATE_WAKE_S",
     "LISTING_MAX_AGE_S",
     "LISTING_REQUESTS_PER_60S",
+    "LONG_REQUEST_S",
+    "SLOW_READ_LINE_S",
     "SNAPSHOT_REQUESTS_PER_60S",
     "SOURCE_NAME",
     "STAMPED",
@@ -139,6 +143,7 @@ __all__ = [
     "STOCK_SNAPSHOT_REQUESTS_PER_60S",
     "SYMBOLS_PER_REQUEST",
     "UNSTAMPED",
+    "WAKE_TICK_S",
     "WARM_MAX_AGE_S",
     "WARM_PRIORITY_BATCHES",
     "WARM_REQUESTS_PER_CYCLE",
@@ -304,6 +309,43 @@ prod pin, so NOT locked to paper in code, like :data:`CHAIN_CONCURRENCY`."""
 _MAX_CHAIN_CONCURRENCY = 8
 """The most requests a builder may keep in flight. A value above it is refused. More than a
 handful in flight is outside anything R4 was reasoned for, whatever the window allows."""
+
+CHAIN_TIMING_RECORD = True
+"""Record the chain read's timing, and nothing else (F-N4 step 1, 21 Nov 2026).
+
+**Named after what nobody could say.** On 18 Nov 2026 at 15:03 ET one read took 103.9 s and stopped the
+loop for 118 s with no line from any thread. Three requests of nine failed in the same second, which
+fits a paused process and fits a resolver that recovered. No per-request time exists. The record is
+one INFO line a read (``webull_chain: snapshot timing: ...``): the read seconds, the pool seconds,
+the per-request seconds, the slowest request, and the WAKE LAG -- the dispatcher's blocking wait is
+cut into :data:`WAKE_TICK_S` slices, and a slice that returns late means no thread of this process
+ran for about that long (the wall clock column tells a sleep from a pause).
+
+**It sends no request, changes no decision and edits no existing line.** The recorder is a proxy
+around the lanes whose every call returns what the wrapped call returned; its own bookkeeping sits
+inside ``try/except``. The sliced wait returns the set the plain wait returns. ``False`` is the plain
+code: no proxy, no line, ``cf.wait`` called once with no timeout, as R4 wrote it (it is also the
+rollback, with a restart). A module constant, not a settings row: not locked to paper in code.
+
+**Not claimed:** that it bounds any read (nothing does); that one night shows a hang (the log has
+one in about four sessions); that a pause outside the pool wait is seen (the listing, the stock print,
+the bars step and the held read are not covered).
+"""
+
+WAKE_TICK_S = 1.0
+"""How long one slice of the dispatcher's wait is (see :data:`CHAIN_TIMING_RECORD`). ``None`` or 0 is
+the plain wait."""
+
+LATE_WAKE_S = 1.5
+"""A slice that returns more than this many seconds later than its tick is a LATE WAKE: counted, and
+written as one WARNING at once. The measured lag is the pause less up to one tick."""
+
+LONG_REQUEST_S = 5.0
+"""One request's worst case on paper (2 s connect + 3 s read): the line counts requests over it."""
+
+SLOW_READ_LINE_S = 15.0
+"""A read with no option request is still written when it took longer than this (the engine's own
+"ingest over budget" line says only the total)."""
 
 _MAX_CHAIN_RETRIES = 4
 """The most retries a builder may be given per batch. A value above it is refused."""
@@ -1643,6 +1685,9 @@ def judge_held_quote(answer: VendorQuote, received_at: dt.datetime,
 
 
 # ------------------------------------------------------------------ parallel batches
+_UNSET: Any = object()
+
+
 class _ThreadLanes:
     """Up to ``width`` option-snapshot requests in flight, each on a worker thread.
 
@@ -1651,22 +1696,190 @@ class _ThreadLanes:
     same thread, between cycles) never shares the rate limiter or the reader with one. Tests
     replace it with a stand-in that runs on a clock they move by hand
     (:attr:`WebullChainBuilder._new_lanes`).
+
+    **The wake lag (F-N4 step 1).** With :data:`CHAIN_TIMING_RECORD` on, :meth:`wait_first` blocks in
+    slices of :data:`WAKE_TICK_S` and returns exactly the set the plain wait returns. A slice that
+    TIMED OUT is one sample: how much later than its tick it returned, on the monotonic clock and on
+    the wall clock; so is a slice that ended on a finished request but returned later than its tick
+    (a pause that ended with an answer), while one that ended inside its tick is not a sample. This
+    thread is the dispatcher, so a slice that returns 90 s late is the whole process not running
+    (nothing else could have kept it from waking); a slow request leaves the wake on time. With the
+    record off, or ``tick_s`` None or 0, the wait is the plain
+    ``cf.wait(futures, return_when=FIRST_COMPLETED)`` with no timeout, as R4 wrote it.
     """
 
-    def __init__(self, width: int) -> None:
+    def __init__(self, width: int, *, tick_s: Any = _UNSET,
+                 now: Callable[[], float] = time.monotonic,
+                 wall: Callable[[], float] = time.time,
+                 waiter: Callable[..., Any] | None = None) -> None:
         self._pool = cf.ThreadPoolExecutor(max_workers=width, thread_name_prefix="chain-batch")
+        if tick_s is _UNSET:
+            tick_s = WAKE_TICK_S if CHAIN_TIMING_RECORD else None
+        self._tick_s = tick_s
+        self._now = now
+        self._wall = wall
+        self._wait = waiter or cf.wait
+        self._samples = 0
+        self._lag_max: float | None = None
+        self._wall_max: float | None = None
+        self._late = 0
 
     def start(self, fn: Callable[..., Any], *args: Any) -> cf.Future:
         return self._pool.submit(fn, *args)
 
     def wait_first(self, futures: set[cf.Future]) -> set[cf.Future]:
         """Block until at least one of these is done, and return the ones that are."""
-        done, _pending = cf.wait(futures, return_when=cf.FIRST_COMPLETED)
-        return done
+        tick = self._tick_s
+        if not tick:
+            done, _pending = self._wait(futures, return_when=cf.FIRST_COMPLETED)
+            return done
+        while True:
+            m0, w0 = self._now(), self._wall()
+            done, pending = self._wait(futures, timeout=tick, return_when=cf.FIRST_COMPLETED)
+            # Every slice is timed, the one that ends on an answer too (S1 of the review of 22 Nov
+            # 2026): a pause that ended with a request finishing in the same instant is the 18 Nov
+            # shape, and returning before the sample hid it in a quarter of real stops.
+            self._note_wake(m0, w0, tick, answered=bool(done) or not pending)
+            if done or not pending:
+                return done
+
+    def _note_wake(self, m0: float, w0: float, tick: float, *, answered: bool = False) -> None:
+        """One slice: how late it returned. A fault here costs the sample and nothing else.
+
+        A slice that TIMED OUT is always a sample. A slice that ended because a request finished
+        (``answered``) is a sample only when it returned later than its tick: ended inside the tick
+        no wake was due, so there is nothing to be late for and no false positive."""
+        try:
+            lag = max(0.0, (self._now() - m0) - tick)
+            wall_lag = max(0.0, (self._wall() - w0) - tick)
+            if answered and lag == 0.0 and wall_lag == 0.0:
+                return
+            self._samples += 1
+            self._lag_max = lag if self._lag_max is None else max(self._lag_max, lag)
+            self._wall_max = wall_lag if self._wall_max is None else max(self._wall_max, wall_lag)
+            if max(lag, wall_lag) > LATE_WAKE_S:
+                self._late += 1
+                log.warning("webull_chain: the dispatcher's wait returned %.1fs late (wall clock %.1fs "
+                            "late); the process did not run for about that long (a pause or a sleep)",
+                            lag, wall_lag)
+        except Exception:
+            pass
+
+    def wake_report(self) -> tuple[int, float | None, float | None, int]:
+        """``(samples, monotonic lag max, wall lag max, late wakes)``; the lags are ``None`` with no
+        sample: unknown is not zero."""
+        return self._samples, self._lag_max, self._wall_max, self._late
 
     def close(self) -> None:
         """Wait for every request in flight (each ends by its own read timeout), then stop."""
         self._pool.shutdown(wait=True)
+
+
+@dataclass
+class _ReadTiming:
+    """What one read's option requests cost, kept for the one timing line (F-N4 step 1).
+
+    Written by :class:`_TimedLanes` on the dispatcher thread only (a worker only sends a request) and
+    read by :meth:`WebullChainBuilder._snapshot_timing_text`. In memory, reset at the top of every
+    read; never stored, never read by a decision."""
+
+    started: float
+    sent: int = 0
+    pool_s: float | None = None
+    watched: bool = False
+    wake_samples: int = 0
+    wake_lag_max_s: float | None = None
+    wake_wall_max_s: float | None = None
+    late_wakes: int = 0
+    # (ticket, symbols, kind, attempt, sent offset in s, seconds), one per request picked up
+    picked: list[tuple[int, int, str, int, float, float]] = field(default_factory=list)
+
+
+class _TimedLanes:
+    """A proxy around the lanes ``_ask_parallel`` uses: it stamps each request when it is sent and
+    when the dispatcher picks it up, and changes nothing.
+
+    Every method returns exactly what the wrapped call returned (and raises what it raises). The
+    proxy's own bookkeeping sits inside ``try/except``, so a fault in it (a clock that raises, a
+    result it cannot read) loses a sample and cannot reach the read: it is a proxy, and not three
+    edits inside the dispatcher, because a fault inside the dispatcher would raise into ``fetch`` and
+    cost the cycle its book. It owns no pool and submits nothing."""
+
+    def __init__(self, inner: Any, clock: Callable[[], float], sink: _ReadTiming) -> None:
+        self._inner = inner
+        self._clock = clock
+        self._sink = sink
+        self._sent_at: dict[cf.Future, tuple[int, int, int, float]] = {}
+        self._attempts: dict[int, int] = {}
+        try:
+            self._opened = clock()
+            sink.watched = True
+        except Exception:
+            self._opened = None
+
+    def start(self, fn: Callable[..., Any], *args: Any) -> cf.Future:
+        future = self._inner.start(fn, *args)
+        try:
+            batch = args[0] if args else ()
+            attempt = self._attempts.get(id(batch), 0) + 1
+            self._attempts[id(batch)] = attempt
+            self._sink.sent += 1
+            self._sent_at[future] = (self._sink.sent, len(batch), attempt, self._clock())
+        except Exception:
+            pass
+        return future
+
+    def wait_first(self, futures: set[cf.Future]) -> set[cf.Future]:
+        done = self._inner.wait_first(futures)
+        try:
+            seen = self._clock()
+            for future in done:
+                ticket, n, attempt, sent_at = self._sent_at.pop(future)
+                try:
+                    attempt_result = future.result()
+                except Exception:
+                    attempt_result = None
+                self._sink.picked.append(
+                    (ticket, n, _outcome_kind(attempt_result), attempt,
+                     max(0.0, sent_at - self._sink.started), max(0.0, seen - sent_at)))
+        except Exception:
+            pass
+        return done
+
+    def close(self) -> None:
+        try:
+            self._inner.close()
+        finally:
+            self._note_close()
+
+    def _note_close(self) -> None:
+        try:
+            if self._opened is not None:
+                self._sink.pool_s = (self._sink.pool_s or 0.0) + max(0.0, self._clock() - self._opened)
+            report = getattr(self._inner, "wake_report", None)
+            if callable(report):
+                samples, lag_max, wall_max, late = report()
+                sink = self._sink
+                sink.wake_samples += samples
+                sink.late_wakes += late
+                if lag_max is not None:
+                    sink.wake_lag_max_s = max(sink.wake_lag_max_s or 0.0, lag_max)
+                if wall_max is not None:
+                    sink.wake_wall_max_s = max(sink.wake_wall_max_s or 0.0, wall_max)
+        except Exception:
+            pass
+
+
+def _outcome_kind(attempt: Any) -> str:
+    """The reader's own word for how a request ended: ``ok``, ``empty``, ``raised`` (a worker that
+    raised returned ``None``), or the failure's ``kind`` (``timeout``, ``rate_limit``,
+    ``connection``, ``server``, ``unclassified``). Never exception text."""
+    if attempt is None:
+        return "raised"
+    kind = getattr(attempt, "kind", None)
+    if isinstance(kind, str) and kind:
+        return kind
+    return "ok" if getattr(attempt, "answers", None) else "empty"
 
 
 def _checked_chain_retries(value: object) -> int:
@@ -1820,6 +2033,8 @@ class WebullChainBuilder:
         # read writes (`_log_snapshot_read`): the most requests in flight at once, and the retries sent.
         self._cycle_peak_in_flight = 0
         self._cycle_retries_used = 0
+        # F-N4 step 1: this read's request timings, for the one timing line. Record only.
+        self._timing = _ReadTiming(0.0)
         self._scan_seq = 0
         self._k_seen_seq = 0
         self._scan_requests: collections.deque[int] = collections.deque(
@@ -1918,6 +2133,8 @@ class WebullChainBuilder:
             if self._memo_exc is not None:
                 raise self._memo_exc
             return self._memo_result
+        read_started = self._clock()                 # F-N4 step 1: for the timing line only
+        self._timing = _ReadTiming(read_started)
         self.last_cycle_stats = None
         self._cycle_requests = 0
         self._cycle_option_requests = 0
@@ -1953,6 +2170,7 @@ class WebullChainBuilder:
         finally:
             # R4: one line a read, whatever the read's outcome (a book, a refusal, a raise).
             self._log_snapshot_read()
+            self._log_snapshot_timing(read_started)
         self._memo_now = now
         self._memo_result = result
         self._memo_exc = None
@@ -2832,6 +3050,49 @@ class WebullChainBuilder:
         except Exception:
             log.warning("webull_chain: could not write the option-snapshot read line")
 
+    def _snapshot_timing_text(self, elapsed: float) -> str:
+        """The timing line's words (F-N4 step 1). Pure over this read's :class:`_ReadTiming`; every
+        figure the read did not measure is ``none`` or ``n/a``, never zero."""
+        t = self._timing
+        picked = sorted(t.picked)
+        took = sorted(p[5] for p in picked)
+        requests = self._cycle_option_requests
+        if t.watched:
+            failed = str(sum(1 for p in picked if p[2] not in ("ok", "empty")))
+        else:
+            failed = "0" if requests <= 0 else "n/a"
+        pool = "n/a" if t.pool_s is None else f"{t.pool_s:.2f}s"
+        if took:
+            spread = (f"p50 {_percentile(took, 0.5):.2f} p90 {_percentile(took, 0.9):.2f} "
+                      f"max {took[-1]:.2f}")
+            ticket, n, kind, attempt, offset, _secs = max(picked, key=lambda p: (p[5], -p[0]))
+            slowest = (f"ticket {ticket} of {t.sent} ({n} symbols, {kind}, attempt {attempt}, "
+                       f"sent +{offset:.1f}s)")
+        else:
+            spread, slowest = "none", "none"
+        over = sum(1 for secs in took if secs > LONG_REQUEST_S)
+        lag = "none" if t.wake_lag_max_s is None else f"{t.wake_lag_max_s:.2f}s"
+        wall = "none" if t.wake_wall_max_s is None else f"{t.wake_wall_max_s:.2f}s"
+        return (f"webull_chain: snapshot timing: read {elapsed:.2f}s, pool {pool}, requests {requests} "
+                f"(failed {failed}), request seconds {spread}, slowest {slowest}, over "
+                f"{LONG_REQUEST_S:g}s {over}, wake samples {t.wake_samples} lag max {lag} wall {wall} "
+                f"late {t.late_wakes}")
+
+    def _log_snapshot_timing(self, read_started: float) -> None:
+        """The timing line (F-N4 step 1): one INFO line for a read that sent an option request, or
+        took more than :data:`SLOW_READ_LINE_S`. It starts ``webull_chain: snapshot timing`` and
+        matches none of the data-quality monitor's, the board's, the digest's or the scripts'
+        patterns; the three lines they read are not edited. Record only. Never raises."""
+        try:
+            if not CHAIN_TIMING_RECORD:
+                return
+            elapsed = max(0.0, self._clock() - read_started)
+            if self._cycle_option_requests <= 0 and elapsed <= SLOW_READ_LINE_S:
+                return
+            log.info("%s", self._snapshot_timing_text(elapsed))
+        except Exception:
+            log.warning("webull_chain: could not write the snapshot timing line")
+
     def _reader_counts_in_order(self) -> bool:
         """Does the reader have the two calls the breaker rule needs?
 
@@ -2938,6 +3199,9 @@ class WebullChainBuilder:
         rate_limited = False    # once true (a finished request was a 429), nothing more is sent
         stop = False
         lanes = self._new_lanes(width)
+        if CHAIN_TIMING_RECORD:
+            # F-N4 step 1: a proxy that stamps each request and changes nothing (see `_TimedLanes`).
+            lanes = _TimedLanes(lanes, self._clock, self._timing)
         try:
             while True:
                 while (not stop and len(in_flight) < width
