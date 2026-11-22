@@ -1,0 +1,351 @@
+#!/usr/bin/env python
+"""The daily rule review: what the session runs when the operator says "run the checks" (W3-REVIEW, DR-5 to DR-7).
+
+    ./.venv/bin/python scripts/daily_rule_review.py                     # the last closed session (and any marked day first)
+    ./.venv/bin/python scripts/daily_rule_review.py --date 2026-11-24   # a named session
+    ./.venv/bin/python scripts/daily_rule_review.py --export-to docs/rules-daily   # also copy the day files and the ledger
+
+His words (21 Nov 2026, ET): 19:42:31 "end of the day i will ask it run the checks you have to run it" (no startup job: this is a
+command, not a job); 19:32:37 "ONE run after the close" (Friday adds the week); 19:23:24 "last 10 days trades and what all changes
+you made, so that you don't repeat the same"; 19:40:04 "every day check if traded or not if not change rules"; 19:44:20 "Not
+stopping it"; about 19:34 (D3) "go with a": the run writes the DATA folder and the files are copied into the repo.
+
+**What it reads:** the ledger (`tbot.sqlite3`, `mode=ro`, `query_only`), the option book's part and book files, the log, the settings
+cache. **What it writes:** `<data_dir>/rules-daily/<date>.md` and `.json`, and rows of `<data_dir>/change_ledger.jsonl` (the change
+row BEFORE any change, the verdicts, the boot check). **It never writes a setting.** A step is applied by
+`scripts/apply_shadow_step.py <change id>` (one writer), never here. It never switches a shadow strategy off. Paper changes are
+listed for his yes and never become a ledger row.
+
+**Day final test.** A day is judged only when it is final (`rule_review.day_finality`): after that day's close plus 30 minutes from the
+exchange calendar, with an in-session snapshot in the last 5 minutes, no due row ungraded, every table readable. Otherwise the run
+says `day not final: <why>`, writes a marker, judges nothing and proposes nothing; the NEXT run finishes the marked day first. (The
+book's last snapshots are on disk the moment they are taken: only their compaction waits for a restart. README rule 1 had that wrong.)
+
+**Exit codes.** 0 a record was written (or nothing was owed); 2 a usage or data error; 3 refused (market hours: from 09:20 to five
+minutes after that day's own close, from the calendar); 4 a day was not final.
+It runs at `nice 19`.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime as dt
+import json
+import os
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from tbot.learning import change_ledger_door as door
+from tbot.market_calendar import ET, is_trading_day, session_for
+from tbot.ops import change_ledger as ledger
+from tbot.research import eod_review as er
+from tbot.research import rule_review as rr
+from tbot.research import rule_review_record as rec
+from tbot.storage.shadow import all_degraded_windows, load_shadow_predictions
+
+NICE = 19
+EXIT_OK = 0
+EXIT_ERROR = 2
+EXIT_REFUSED = 3
+EXIT_NOT_FINAL = 4
+REPO = Path(__file__).resolve().parents[1]
+MARKER = "not_final-{day}.json"
+
+
+def _default_data_dir() -> Path:
+    from tbot.config import load_config
+
+    return Path(str(load_config()["data_dir"])).expanduser()
+
+
+def _bot_boot_time(ledger_db: Path) -> dt.datetime | None:
+    """The bot's latest start: the modified time of its lock file, rewritten at every start (the rule loop's own reading)."""
+    try:
+        return dt.datetime.fromtimestamp((ledger_db.parent / "tbot.lock").stat().st_mtime, tz=dt.UTC)
+    except OSError:
+        return None
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
+def seed_ledger(data_dir: Path, clock: dt.datetime) -> int:
+    """Write the dated seeds once (idempotent by change id): each as `proposed`, `planned`, `written` at the time of the record."""
+    wrote = 0
+    for seed in rr.SEED_CHANGES:
+        if ledger.append_change(data_dir, seed):
+            wrote += 1
+            at = seed["proposed_at"]
+            ledger.append_event(data_dir, seed["change_id"], "planned", at)
+            ledger.append_event(data_dir, seed["change_id"], "written", at, {"seed": True, "recorded_by_run": clock.isoformat()})
+    return wrote
+
+
+def _week_lines(day: dt.date, practice: dict, ledger_rows: Sequence[door.LedgerRow], verdicts: dict) -> list[str]:
+    nxt = rr.next_session_after(day).date
+    if nxt.isocalendar()[:2] == day.isocalendar()[:2]:
+        return []
+    week = [d for d in rr.sessions_back(day, 7) if d.isocalendar()[:2] == day.isocalendar()[:2]]
+    lines = [f"The week of {week[0]:%d %b} to {week[-1]:%d %b} ({len(week)} sessions, from the exchange calendar)."]
+    for strategy in er.SHADOW_STRATEGIES:
+        cells = []
+        for d in week:
+            p = practice.get((strategy, d))
+            cells.append("-" if p is None else f"{d:%a} {p.label} n={p.n}")
+        lines.append(f"`{strategy}`: " + "; ".join(cells))
+    start = week[0].isoformat()
+    for r in ledger_rows:
+        if r.strategy in er.SHADOW_STRATEGIES and r.day >= start and r.kind == "setting":
+            v = verdicts.get(r.change_id)
+            lines.append(f"change `{r.change_id}` `{r.key}` {r.old} -> {r.new}: {r.state}; "
+                         f"{(v.verdict + ' (' + v.note + ')') if v else 'no verdict yet'}")
+    lines.append("Paper changes of the week are listed in section 5 for his yes; none is applied.")
+    return lines
+
+
+def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, log_path: Path, propose: bool
+            ) -> tuple[int, list[Path]]:
+    """Judge one session. Returns ``(exit code, files written)``."""
+    ledger_db = data_dir / "tbot.sqlite3"
+    if not ledger_db.is_file():
+        print(f"ERROR: no ledger at {ledger_db}")
+        return EXIT_ERROR, []
+    session = session_for(day)
+    if session is None or not is_trading_day(day):
+        print(f"ERROR: {day} is not a trading day in the exchange calendar")
+        return EXIT_ERROR, []
+    notes: list[str] = []
+    book_root = data_dir / "parquet"
+    index = er.book_snapshot_index(book_root, day)
+    # a second listing: a compaction that ran during the first read removes parts after it writes the merged book
+    again = er.book_snapshot_index(book_root, day)
+    if len(again) != len(index):
+        notes.append(f"the day's book listing changed while it was read ({len(index)} then {len(again)} snapshots): read again")
+        index = er.book_snapshot_index(book_root, day)
+    settings, settings_note = er.load_effective_settings(data_dir)
+    notes.append(settings_note)
+    log_facts = er.scan_log(log_path if log_path.is_file() else None, day)
+    conn = er.open_readonly(ledger_db)
+    try:
+        unreadable: list[str] = []
+        try:
+            history = load_shadow_predictions(conn, end=day)
+        except Exception as exc:                           # sqlite3.Error and a schema that is not ours
+            history = []
+            unreadable.append(f"shadow_prediction ({type(exc).__name__})")
+        today_rows = [r for r in history if r.market_date == day]
+        finality = rr.day_finality(day=day, now=clock, snapshot_times=[t for t, _ in index], rows=today_rows,
+                                   unreadable=unreadable)
+        if not finality.final:
+            marker = out_dir / MARKER.format(day=day.isoformat())
+            _write_atomic(marker, json.dumps({"day": day.isoformat(), "checked_at": clock.astimezone(dt.UTC).isoformat(),
+                                              "reasons": list(finality.reasons)}, indent=1) + "\n")
+            print(f"{day}: {finality.line()}. Nothing was judged or proposed. The next run finishes this day first ({marker}).")
+            return EXIT_NOT_FINAL, [marker]
+        review = er.build_review(
+            conn, day, now=clock, snapshot_times=[t for t, _ in index], bar_set=None, resolver=None, settings=settings,
+            settings_note=settings_note, previous_changes=(),
+            trades_by_kind=("trades by kind: not part of the rule review",), notes=notes, log_facts=log_facts,
+            round_trips=None)
+        sessions = rr.sessions_back(day)
+        windows = list(all_degraded_windows(conn))
+        events = er.load_capability_events(conn, day)
+        for d in sessions:
+            s = session_for(d)
+            if s is not None:
+                windows += er.bad_level_windows(events, s)
+        practice = rr.window_practice(history, sessions, windows)
+        try:
+            silence = er.load_desk_silence(conn, day)
+        except Exception:
+            silence = None
+        bars_raw = er.load_macd_bars(conn, day)
+        try:
+            auto_rows = [dict(r) for r in conn.execute(
+                "SELECT id, strategy, key, old_value, new_value, independent_n, applied_at "
+                "FROM strategy_parameter_auto_promotion ORDER BY id")]
+        except Exception:                                  # a table this ledger lacks is no rows, said below
+            auto_rows = []
+    finally:
+        conn.close()
+    bars = [b for b in bars_raw if not any(w.covers(er._aware(b.get("closes_at")) or session.open) for w in windows)]
+
+    events_written: list[str] = []
+    if propose:
+        seeded = seed_ledger(data_dir, clock)
+        if seeded:
+            events_written.append(f"seeded {seeded} dated change(s) of 18 to 21 Nov 2026 (retro, by the operator)")
+        rows = list(door.read_ledger(data_dir).rows)
+        for change in rr.auto_changes(auto_rows):          # the second automatic writer of shadow keys (Q4)
+            if ledger.append_change(data_dir, change):
+                at = change["proposed_at"]
+                ledger.append_event(data_dir, change["change_id"], "planned", at)
+                ledger.append_event(data_dir, change["change_id"], "written", at, {"source": "strategy_parameter_auto_promotion"})
+                events_written.append(f"{change['change_id']}: recorded from shadow auto-promotion ({change['key']})")
+        for cid, event, detail in rr.reconcile_planned(rows, settings):   # a crash between the plan and the write
+            ledger.append_event(data_dir, cid, event, clock, detail)
+            events_written.append(f"{cid}: {event} (reconciled against the settings cache)")
+        seen_file = out_dir / "settings_seen.json"
+        watched = rr.watched_settings(settings)
+        try:
+            previous = json.loads(seen_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            previous = None
+        rows = list(door.read_ledger(data_dir).rows)
+        for change in rr.detect_hand_changes(previous, watched, rows, day=day, at=clock):
+            if ledger.append_change(data_dir, change):
+                ledger.append_event(data_dir, change["change_id"], "planned", clock)
+                ledger.append_event(data_dir, change["change_id"], "written", clock, {"found": "settings diff"})
+                events_written.append(f"{change['change_id']}: an undocumented change found by the settings diff ({change['key']})")
+        _write_atomic(seen_file, json.dumps(watched, indent=1, sort_keys=True, default=str) + "\n")
+        rows = list(door.read_ledger(data_dir).rows)
+        for cid in rr.stale_proposals(rows, day):
+            ledger.append_event(data_dir, cid, "abandoned", clock, {"why": "never applied; superseded by a later run"})
+            events_written.append(f"{cid}: abandoned (never applied)")
+        for cid, event, detail in rr.reconcile_live(rows, _bot_boot_time(ledger_db), settings):
+            ledger.append_event(data_dir, cid, event, clock, detail)
+            events_written.append(f"{cid}: {event}")
+    read = door.read_ledger(data_dir)
+    if read.complaint:
+        notes.append(read.complaint)
+    rows = list(read.rows)
+    verdicts = rr.judge_changes(rows, practice, sessions, day)
+    if propose:
+        have = {(r.change_id, e.detail.get("verdict")) for r in rows for e in r.events if e.event == "verdict"}
+        for cid, v in verdicts.items():
+            if v.verdict in ("pending", "not_live", "operator", "auto") or (cid, v.verdict) in have:
+                continue
+            ledger.append_event(data_dir, cid, "verdict", clock, {"verdict": v.verdict, "note": v.note, "n_before": v.n_before,
+                                                                  "n_after": v.n_after})
+            events_written.append(f"{cid}: verdict {v.verdict}")
+        rows = list(door.read_ledger(data_dir).rows)
+
+    ctx = rr.StepContext(day=day, settings=settings, ledger=rows, verdicts=verdicts, window=sessions, practice=practice,
+                         degraded=review.quality.degraded)
+    cond_of = {
+        "opening_drive": rr.drive_conditions(review.funnels.get("opening_drive")),
+        "signal_desk": rr.desk_conditions(review.funnels.get("signal_desk"), silence, settings),
+        "macd_rsi": rr.macd_conditions(bars, settings),
+    }
+    strategies: list[rec.StrategyDay] = []
+    code_items: list[str] = []
+    for strategy in er.SHADOW_STRATEGIES:
+        today = practice.get((strategy, day)) or rr.DayPractice(strategy, day, 0, 0, 0.0, 0, 0, 0.0)
+        streak = rr.losing_streak(practice, strategy, [d for d in sessions if d <= day])
+        marker = rr.worst_group(strategy, [r for r in history if r.market_date in streak]) if streak else None
+        decision = rr.decide(strategy, today=today, conditions=cond_of[strategy], ctx=ctx, marker=marker)
+        change_id = None
+        if isinstance(decision, rr.StepProposal):
+            if propose:
+                change_id = _propose(data_dir, day, clock, decision, rows)
+        else:
+            code_items.extend(decision.code_items)
+        strategies.append(rec.StrategyDay(strategy, today, tuple(cond_of[strategy]), decision, change_id,
+                                          rec.default_window(practice, strategy, sessions)))
+    paper = tuple(er.paper_lines(review.paper_closed, review.funnels.get("long_term"), unreadable="trade_postmortem" in review.failed_reads))
+    record = rec.DayRecord(
+        day=day, generated_at=clock, finality=finality, quality_text=review.quality.excluded_text if not review.quality.degraded
+        else "; ".join(review.quality.reasons), sessions=tuple(sessions), strategies=tuple(strategies), ledger=tuple(rows),
+        verdicts=verdicts, paper_lines=paper, notes=tuple(notes), week=tuple(_week_lines(day, practice, rows, verdicts)),
+        events_written=tuple(events_written), code_items=tuple(dict.fromkeys(code_items)))
+    md = out_dir / f"{day.isoformat()}.md"
+    js = out_dir / f"{day.isoformat()}.json"
+    _write_atomic(md, rec.render_markdown(record))
+    _write_atomic(js, json.dumps(rec.record_json(record), indent=1, default=str) + "\n")
+    marker_file = out_dir / MARKER.format(day=day.isoformat())
+    with contextlib.suppress(OSError):
+        marker_file.unlink()
+    return EXIT_OK, [md, js]
+
+
+def _propose(data_dir: Path, day: dt.date, clock: dt.datetime, step: rr.StepProposal, rows: Sequence[door.LedgerRow]) -> str:
+    """Write the change row BEFORE any change. Idempotent: the same step on the same day reuses its row; another step of the
+    strategy that is still only `proposed` is abandoned first."""
+    iso = day.isoformat()
+    same_day = [r for r in rows if r.strategy == step.strategy and r.kind == "setting" and r.day == iso]
+    for r in same_day:
+        if r.state == "proposed" and (r.key != step.key or r.new != step.new):
+            ledger.append_event(data_dir, r.change_id, "abandoned", clock, {"why": "another step proposed by a later run of the day"})
+    for r in same_day:
+        if r.key == step.key and r.new == step.new and r.old == step.old and r.state in ("proposed", "planned", "written", "live"):
+            return r.change_id
+    existing = {r.change_id: r for r in rows}
+    cid = ledger.new_change_id(iso, step.strategy, step.key, existing)
+    ledger.append_change(data_dir, {
+        "change_id": cid, "kind": "setting", "strategy": step.strategy, "key": step.key, "old": step.old, "new": step.new,
+        "intent": step.intent, "looser_sign": step.looser_sign, "looser_sign_cite": step.cite, "condition": step.condition,
+        "reason": step.reason, "expected_effect": step.expected_effect, "check_after_sessions": 1, "rollback": step.rollback,
+        "evidence": step.evidence, "proposed_at": clock, "by": "daily_rule_review", "day": iso})
+    return cid
+
+
+def _marked_days(out_dir: Path) -> list[dt.date]:
+    days = []
+    for p in sorted(out_dir.glob("not_final-*.json")):
+        with contextlib.suppress(ValueError):
+            days.append(dt.date.fromisoformat(p.stem.removeprefix("not_final-")))
+    return days
+
+
+def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -> int:
+    parser = argparse.ArgumentParser(description="The daily rule review: read-only on the bot's data; writes the data folder.")
+    parser.add_argument("--date", help="Eastern session date, YYYY-MM-DD (default: the last closed session)")
+    parser.add_argument("--data-dir", default=None, help="the bot's data folder (default: the configured one); opened read-only")
+    parser.add_argument("--out-dir", default=None, help="where the day files and markers go (default: <data-dir>/rules-daily)")
+    parser.add_argument("--log", default=str(REPO / "logs" / "tbot.err.log"), help="the bot's own log, read once")
+    parser.add_argument("--no-propose", action="store_true",
+                        help="write the day record only: no seed, no ledger row, no event (a look, not a run)")
+    parser.add_argument("--export-to", default=None, metavar="DIR",
+                        help="also copy the day files and the ledger into DIR (the repo's docs/rules-daily), after the run")
+    args = parser.parse_args(argv)
+
+    clock = now or dt.datetime.now(ET)
+    why = er.refusal(clock)
+    if why is not None:
+        print(f"REFUSED: {why}. Nothing was read or written. Run it after the close.")
+        return EXIT_REFUSED
+    try:
+        target = dt.date.fromisoformat(args.date) if args.date else er.last_closed_session(clock)
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
+        return EXIT_ERROR
+    with contextlib.suppress(OSError, AttributeError):
+        os.setpriority(os.PRIO_PROCESS, 0, NICE)
+    data_dir = Path(args.data_dir).expanduser() if args.data_dir else _default_data_dir()
+    out_dir = Path(args.out_dir).expanduser() if args.out_dir else data_dir / "rules-daily"
+    log_path = Path(args.log).expanduser()
+    owed = sorted({*(d for d in _marked_days(out_dir) if d < target), target})
+    code = EXIT_OK
+    written: list[Path] = []
+    for day in owed:
+        rc, files = run_day(day, clock=clock, data_dir=data_dir, out_dir=out_dir, log_path=log_path, propose=not args.no_propose)
+        written += files
+        if rc == EXIT_ERROR:
+            return rc
+        if rc == EXIT_NOT_FINAL:
+            code = EXIT_NOT_FINAL
+    for path in written:
+        print(path)
+    if args.export_to:
+        dest = Path(args.export_to).expanduser()
+        for path in written:
+            if path.suffix in (".md", ".json") and not path.name.startswith("not_final"):
+                _write_atomic(dest / path.name, path.read_text(encoding="utf-8"))
+        copied = ledger.export_copy(data_dir, dest / "ledger.jsonl")
+        print(f"copied the day files and {copied} ledger line(s) into {dest}; commit them when he says so")
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
