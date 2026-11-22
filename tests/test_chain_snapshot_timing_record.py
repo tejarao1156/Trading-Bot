@@ -517,6 +517,29 @@ def test_a_stopped_process_left_no_late_wake_in_the_record():
     assert not missed, f"{len(missed)} of {trials} stops left no late wake in the record: {missed}"
 
 
+def test_the_record_off_still_wrapped_the_lanes_in_the_proxy(tmp_path, monkeypatch):
+    """T10 of the review. "``CHAIN_TIMING_RECORD`` False is the plain code" includes no proxy around
+    the lanes: with the record off ``_ask_parallel`` uses the lanes as they are. (The proxy is
+    behaviour-neutral, so only a test of the wiring can keep this true.)"""
+    made = []
+
+    class Spy(wc._TimedLanes):
+        def __init__(self, *a, **kw):
+            made.append(1)
+            super().__init__(*a, **kw)
+
+    monkeypatch.setattr(wc, "_TimedLanes", Spy)
+    for on, expected in ((False, 0), (True, 1)):
+        monkeypatch.setattr(wc, "CHAIN_TIMING_RECORD", on)
+        made.clear()
+        clock = _Clock(t=0.0)
+        reader = HangReader(lambda n, batch: "ok", clock=clock)
+        b = _builder(reader, tmp_path / str(on), concurrency=3, clock=clock)
+        _sim(b, clock, lambda r: r.took_s)
+        _ask(b, _syms(40), clock=clock)
+        assert len(made) == expected, (on, made)
+
+
 def test_a_sleep_looked_like_a_pause():
     """The monotonic clock stops while the Mac sleeps; the wall clock does not. A late wall clock
     with a monotonic lag of 0 is a sleep: both columns are kept so the two can be told apart."""
