@@ -8837,26 +8837,27 @@ def _long_term_gate_first_carrier(intent: OrderIntent, snapshot: ChainSnapshot, 
             cooled_off=cooled, limit=GATE_FIRST_MAX_EXAMINED + 2)
         live_occ = intent.legs[0].quote.occ_symbol
         built = []
-        for alt in ranked:
-            if alt.occ_symbol == live_occ:
+        for quote in ranked:                      # named `quote`: tests/test_iv_known_was_written_by_five_and_read_by_nobody.py
+            # evaluates the `iv` expression below with the name `quote` bound, exactly as written
+            if quote.occ_symbol == live_occ:
                 continue
-            age = snapshot.quote_age_for(alt)
+            age = snapshot.quote_age_for(quote)
             meta = dict(intent.meta or {})
-            meta["headline"] = f"long-term {'call' if direction == 'up' else 'put'}: {alt.occ_symbol}"
-            meta["greeks"] = {"delta": alt.delta, "theta": alt.theta,
-                              "vega": alt.vega if alt.vega_known else None,
-                              "iv": alt.iv if alt.iv_known else None}
+            meta["headline"] = f"long-term {'call' if direction == 'up' else 'put'}: {quote.occ_symbol}"
+            meta["greeks"] = {"delta": quote.delta, "theta": quote.theta,
+                              "vega": quote.vega if quote.vega_known else None,
+                              "iv": quote.iv if quote.iv_known else None}
             detail = dict(meta.get("long_term") or {})
-            detail.update(dte=alt.dte(asof), delta=alt.delta, cost=long_term_contract_cost(alt),
-                          spread_fraction=alt.spread_fraction, quote_age_s=age,
-                          quote_stamp=alt.fetched_at.isoformat() if alt.fetched_at is not None else None,
-                          carried=alt.carried,
-                          book_tier=_chain_book_tier(snapshot.source, alt.dte(asof), config))
+            detail.update(dte=quote.dte(asof), delta=quote.delta, cost=long_term_contract_cost(quote),
+                          spread_fraction=quote.spread_fraction, quote_age_s=age,
+                          quote_stamp=quote.fetched_at.isoformat() if quote.fetched_at is not None else None,
+                          carried=quote.carried,
+                          book_tier=_chain_book_tier(snapshot.source, quote.dte(asof), config))
             meta["long_term"] = detail
             meta["gate_first_shadow"] = True
             built.append(replace(
-                intent, legs=[Leg(quote=alt, side=Side.BUY)], limit_price=alt.ask,
-                profit_target=profile.take_profit_fraction * alt.ask * 100.0, quote_age_s=age,
+                intent, legs=[Leg(quote=quote, side=Side.BUY)], limit_price=quote.ask,
+                profit_target=profile.take_profit_fraction * quote.ask * 100.0, quote_age_s=age,
                 meta=meta))
         return GateFirstAlternatives(intents=tuple(built[:GATE_FIRST_MAX_EXAMINED + 1]),
                                      ranked_total=len(ranked))
