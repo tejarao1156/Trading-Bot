@@ -11,8 +11,10 @@ engine's own exit decision does both.
 and is gated on the shared reader having no failure count, and on a scan having told it how many
 requests the scan needs. A cycle whose scan has just timed out has both, which is the cycle this
 read exists for. This is the cycle's OWN request, so it asks whenever the host is not saying no
-(:meth:`WebullQuotes.held_hold_reason`: the shared breaker or the watch breaker open) and the
-shared window has a request to spare.
+(:meth:`WebullQuotes.held_hold_reason`: the watch breaker open, or the shared breaker open unless
+``HELD_READ_THROUGH_TIMEOUT_PAUSE`` is True and timeouts alone opened it; a rate limit, a server
+error, a 401, a connection error and an unknown cause in the run still hold the read; row 19,
+21 Nov 2026) and the shared window has a request to spare.
 
 **The rate rule.** This request is counted on the SAME
 :class:`~tbot.data.webull_chain._RollingRequestLimiter` the scan and the watch count on
