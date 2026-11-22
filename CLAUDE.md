@@ -630,12 +630,12 @@ back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were t
   22 Nov 2026 at 02:25 ET). **The operator's words (Eastern time, copied from the session transcript on 22 Nov
   2026).** 21 Nov 2026, 18:28:57 ET: "Apart from it, whatever you have told, everything is good. You can start on the
   remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents."
-  19:55:32 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
+  19:55:28 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
   "once ur confident start until all are done". 23:33:15 ET: "continue and start on items now". 22 Nov 2026,
   02:29:56 ET: "Try completing bottle. I have approved and everything." **Readings, said plainly.** (1) The 18:28:57
   ET words answer a table of plan rows; `docs/BUILD-STATUS.md` reads "everything is good" as taking the bot's advice
   on every row he did not hold (he held rows 20, 46, 49, Q12, the VIX row and row 52). That is a reading, not his word
-  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:32 and 20:01:05 ET are read as one pipeline per
+  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:28 and 20:01:05 ET are read as one pipeline per
   feature: a research brief that ends "confident to build: yes", then the build, an adversarial review, a fix round,
   an independent verifier and the join. (4) 23:33:15 ET is read as the resume after his safe stop of 21:50 ET, and
   02:29:56 ET as: keep working through the night with every gate ("bottle" is read as speech to text). No gate was
@@ -1154,12 +1154,12 @@ back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were t
   22 Nov 2026 at 02:25 ET). **The operator's words (Eastern time, copied from the session transcript on 22 Nov
   2026).** 21 Nov 2026, 18:28:57 ET: "Apart from it, whatever you have told, everything is good. You can start on the
   remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents."
-  19:55:32 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
+  19:55:28 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
   "once ur confident start until all are done". 23:33:15 ET: "continue and start on items now". 22 Nov 2026,
   02:29:56 ET: "Try completing bottle. I have approved and everything." **Readings, said plainly.** (1) The 18:28:57
   ET words answer a table of plan rows; `docs/BUILD-STATUS.md` reads "everything is good" as taking the bot's advice
   on every row he did not hold (he held rows 20, 46, 49, Q12, the VIX row and row 52). That is a reading, not his word
-  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:32 and 20:01:05 ET are read as one pipeline per
+  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:28 and 20:01:05 ET are read as one pipeline per
   feature: a research brief that ends "confident to build: yes", then the build, an adversarial review, a fix round,
   an independent verifier and the join. (4) 23:33:15 ET is read as the resume after his safe stop of 21:50 ET, and
   02:29:56 ET as: keep working through the night with every gate ("bottle" is read as speech to text). No gate was
@@ -3217,12 +3217,12 @@ back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were t
   22 Nov 2026 at 02:25 ET). **The operator's words (Eastern time, copied from the session transcript on 22 Nov
   2026).** 21 Nov 2026, 18:28:57 ET: "Apart from it, whatever you have told, everything is good. You can start on the
   remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents."
-  19:55:32 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
+  19:55:28 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
   "once ur confident start until all are done". 23:33:15 ET: "continue and start on items now". 22 Nov 2026,
   02:29:56 ET: "Try completing bottle. I have approved and everything." **Readings, said plainly.** (1) The 18:28:57
   ET words answer a table of plan rows; `docs/BUILD-STATUS.md` reads "everything is good" as taking the bot's advice
   on every row he did not hold (he held rows 20, 46, 49, Q12, the VIX row and row 52). That is a reading, not his word
-  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:32 and 20:01:05 ET are read as one pipeline per
+  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:28 and 20:01:05 ET are read as one pipeline per
   feature: a research brief that ends "confident to build: yes", then the build, an adversarial review, a fix round,
   an independent verifier and the join. (4) 23:33:15 ET is read as the resume after his safe stop of 21:50 ET, and
   02:29:56 ET as: keep working through the night with every gate ("bottle" is read as speech to text). No gate was
@@ -3311,12 +3311,12 @@ back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were t
   22 Nov 2026 at 02:25 ET). **The operator's words (Eastern time, copied from the session transcript on 22 Nov
   2026).** 21 Nov 2026, 18:28:57 ET: "Apart from it, whatever you have told, everything is good. You can start on the
   remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents."
-  19:55:32 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
+  19:55:28 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
   "once ur confident start until all are done". 23:33:15 ET: "continue and start on items now". 22 Nov 2026,
   02:29:56 ET: "Try completing bottle. I have approved and everything." **Readings, said plainly.** (1) The 18:28:57
   ET words answer a table of plan rows; `docs/BUILD-STATUS.md` reads "everything is good" as taking the bot's advice
   on every row he did not hold (he held rows 20, 46, 49, Q12, the VIX row and row 52). That is a reading, not his word
-  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:32 and 20:01:05 ET are read as one pipeline per
+  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:28 and 20:01:05 ET are read as one pipeline per
   feature: a research brief that ends "confident to build: yes", then the build, an adversarial review, a fix round,
   an independent verifier and the join. (4) 23:33:15 ET is read as the resume after his safe stop of 21:50 ET, and
   02:29:56 ET as: keep working through the night with every gate ("bottle" is read as speech to text). No gate was
@@ -3448,12 +3448,12 @@ back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were t
   22 Nov 2026 at 02:25 ET). **The operator's words (Eastern time, copied from the session transcript on 22 Nov
   2026).** 21 Nov 2026, 18:28:57 ET: "Apart from it, whatever you have told, everything is good. You can start on the
   remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents."
-  19:55:32 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
+  19:55:28 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
   "once ur confident start until all are done". 23:33:15 ET: "continue and start on items now". 22 Nov 2026,
   02:29:56 ET: "Try completing bottle. I have approved and everything." **Readings, said plainly.** (1) The 18:28:57
   ET words answer a table of plan rows; `docs/BUILD-STATUS.md` reads "everything is good" as taking the bot's advice
   on every row he did not hold (he held rows 20, 46, 49, Q12, the VIX row and row 52). That is a reading, not his word
-  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:32 and 20:01:05 ET are read as one pipeline per
+  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:28 and 20:01:05 ET are read as one pipeline per
   feature: a research brief that ends "confident to build: yes", then the build, an adversarial review, a fix round,
   an independent verifier and the join. (4) 23:33:15 ET is read as the resume after his safe stop of 21:50 ET, and
   02:29:56 ET as: keep working through the night with every gate ("bottle" is read as speech to text). No gate was
@@ -3522,8 +3522,8 @@ back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were t
   a7a17a0a`) and the gate-first record alone (`1f6f7de2 58e98316 5f454a19 00b15ecc`) CONFLICT in `app.py` (the two boot
   calls sit in one block of `app.build`): each item's way back is its settings row.
   **The order of arrival, said plainly.** `a7a17a0a` reached the join first, inside W3-LEARN (`dd24df91`), without its fix
-  round; four tests were red from then until this group joined (`test_capital_identity`, `test_llm_client`,
-  `test_paper_loss_halts_off`, `test_p21_page_api_texts`), as the coordinator decided. They are green at `1f6f7de2`.
+  round; four tests were red from then until this group joined (in `tests/test_capital_identity.py`, `tests/test_llm_client.py`,
+  `tests/test_paper_loss_halts_off.py` and `tests/test_p21_page_api_texts.py`), as the coordinator decided. They are green at `1f6f7de2`.
 
   Files: `src/tbot/risk/rules.py`, `src/tbot/risk/order.py`, `src/tbot/engine.py` (`_account_state`, `_open_lot_right`),
   `src/tbot/config.py`, `src/tbot/learning/long_term_entry_boot.py`, `src/tbot/app.py` (the boot call),
@@ -3532,7 +3532,7 @@ back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were t
   `test_a_put_was_bought_beside_a_held_call`, `test_an_unclassified_open_lot_was_counted_as_no_lot`,
   `test_a_lot_with_an_unreadable_right_was_counted_as_no_lot`, `test_another_strategys_lot_blocked_a_long_term_entry`,
   `test_the_hook_was_asked_twice_per_lot`, `test_r22_read_the_switch_through_a_frozen_config_and_raised`,
-  `test_a_flip_of_direction_while_a_lot_was_held_bought_the_other_side`, `test_the_prod_profile_lost_the_one_side_rule`,
+  `test_a_flip_of_direction_while_a_lot_was_held_bought_the_other_side`, `test_a_prod_profile_ran_with_the_one_side_rule_off`,
   `test_the_replay_bought_a_put_beside_a_call`, `test_a_replay_and_the_live_engine_disagreed_about_r22`.
 
 - **The gate-first picker, in shadow (LONG-TERM-GATE-FIRST-SHADOW; plan row 17, L-C3; 21 Nov 2026, wave 3). Paper only, and enforced.
@@ -3545,12 +3545,12 @@ back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were t
   22 Nov 2026 at 02:25 ET). **The operator's words (Eastern time, copied from the session transcript on 22 Nov
   2026).** 21 Nov 2026, 18:28:57 ET: "Apart from it, whatever you have told, everything is good. You can start on the
   remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents."
-  19:55:32 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
+  19:55:28 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
   "once ur confident start until all are done". 23:33:15 ET: "continue and start on items now". 22 Nov 2026,
   02:29:56 ET: "Try completing bottle. I have approved and everything." **Readings, said plainly.** (1) The 18:28:57
   ET words answer a table of plan rows; `docs/BUILD-STATUS.md` reads "everything is good" as taking the bot's advice
   on every row he did not hold (he held rows 20, 46, 49, Q12, the VIX row and row 52). That is a reading, not his word
-  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:32 and 20:01:05 ET are read as one pipeline per
+  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:28 and 20:01:05 ET are read as one pipeline per
   feature: a research brief that ends "confident to build: yes", then the build, an adversarial review, a fix round,
   an independent verifier and the join. (4) 23:33:15 ET is read as the resume after his safe stop of 21:50 ET, and
   02:29:56 ET as: keep working through the night with every gate ("bottle" is read as speech to text). No gate was
@@ -3629,12 +3629,12 @@ back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were t
   22 Nov 2026 at 02:25 ET). **The operator's words (Eastern time, copied from the session transcript on 22 Nov
   2026).** 21 Nov 2026, 18:28:57 ET: "Apart from it, whatever you have told, everything is good. You can start on the
   remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents."
-  19:55:32 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
+  19:55:28 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
   "once ur confident start until all are done". 23:33:15 ET: "continue and start on items now". 22 Nov 2026,
   02:29:56 ET: "Try completing bottle. I have approved and everything." **Readings, said plainly.** (1) The 18:28:57
   ET words answer a table of plan rows; `docs/BUILD-STATUS.md` reads "everything is good" as taking the bot's advice
   on every row he did not hold (he held rows 20, 46, 49, Q12, the VIX row and row 52). That is a reading, not his word
-  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:32 and 20:01:05 ET are read as one pipeline per
+  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:28 and 20:01:05 ET are read as one pipeline per
   feature: a research brief that ends "confident to build: yes", then the build, an adversarial review, a fix round,
   an independent verifier and the join. (4) 23:33:15 ET is read as the resume after his safe stop of 21:50 ET, and
   02:29:56 ET as: keep working through the night with every gate ("bottle" is read as speech to text). No gate was
@@ -5325,12 +5325,12 @@ back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were t
   22 Nov 2026 at 02:25 ET). **The operator's words (Eastern time, copied from the session transcript on 22 Nov
   2026).** 21 Nov 2026, 18:28:57 ET: "Apart from it, whatever you have told, everything is good. You can start on the
   remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents."
-  19:55:32 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
+  19:55:28 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
   "once ur confident start until all are done". 23:33:15 ET: "continue and start on items now". 22 Nov 2026,
   02:29:56 ET: "Try completing bottle. I have approved and everything." **Readings, said plainly.** (1) The 18:28:57
   ET words answer a table of plan rows; `docs/BUILD-STATUS.md` reads "everything is good" as taking the bot's advice
   on every row he did not hold (he held rows 20, 46, 49, Q12, the VIX row and row 52). That is a reading, not his word
-  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:32 and 20:01:05 ET are read as one pipeline per
+  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:28 and 20:01:05 ET are read as one pipeline per
   feature: a research brief that ends "confident to build: yes", then the build, an adversarial review, a fix round,
   an independent verifier and the join. (4) 23:33:15 ET is read as the resume after his safe stop of 21:50 ET, and
   02:29:56 ET as: keep working through the night with every gate ("bottle" is read as speech to text). No gate was
@@ -5398,7 +5398,7 @@ back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were t
   `src/tbot/shadow_learning/rules/research/floor_ride.py`, `src/tbot/research/eod_review_entry_rows.py`,
   `src/tbot/research/eod_review_arm_rows.py`, `scripts/dead_symbols_baseline.txt`. Tests:
   `tests/test_rule_control_seeds_follow_the_shadow_rows.py`, `tests/test_arms_preregistration_addendum.py`,
-  `tests/test_rule_floor_ride_decision.py`, `tests/test_rule_floor_ride_schema.py`, `tests/test_rule_floor_ride_replay.py`,
+  `tests/test_rule_seeds.py`, `tests/test_rule_floor_ride_decision.py`, `tests/test_rule_floor_ride_schema.py`, `tests/test_rule_floor_ride_replay.py`,
   `tests/test_rule_replay_one_side.py`, `tests/test_eod_review_entry_rows.py`, `tests/test_eod_review_arm_rows.py`. Tests
   named after the mistake: `test_a_control_seed_followed_the_shadow_rows`,
   `test_a_shadow_tuning_step_made_a_control_seed_stale`, `test_the_stop25_arm_differs_from_the_base_in_the_stop_only`,
@@ -5416,12 +5416,12 @@ back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were t
   22 Nov 2026 at 02:25 ET). **The operator's words (Eastern time, copied from the session transcript on 22 Nov
   2026).** 21 Nov 2026, 18:28:57 ET: "Apart from it, whatever you have told, everything is good. You can start on the
   remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents."
-  19:55:32 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
+  19:55:28 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
   "once ur confident start until all are done". 23:33:15 ET: "continue and start on items now". 22 Nov 2026,
   02:29:56 ET: "Try completing bottle. I have approved and everything." **Readings, said plainly.** (1) The 18:28:57
   ET words answer a table of plan rows; `docs/BUILD-STATUS.md` reads "everything is good" as taking the bot's advice
   on every row he did not hold (he held rows 20, 46, 49, Q12, the VIX row and row 52). That is a reading, not his word
-  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:32 and 20:01:05 ET are read as one pipeline per
+  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:28 and 20:01:05 ET are read as one pipeline per
   feature: a research brief that ends "confident to build: yes", then the build, an adversarial review, a fix round,
   an independent verifier and the join. (4) 23:33:15 ET is read as the resume after his safe stop of 21:50 ET, and
   02:29:56 ET as: keep working through the night with every gate ("bottle" is read as speech to text). No gate was
@@ -5431,8 +5431,8 @@ back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were t
   for the day" and "if we did changes, in the previous week, why did you do those changes". 21 Nov 2026, 19:23:24 ET:
   "Let's do it once a day" and "make sure that it has to look like last 10 days trades" and "you don't repeat the same"
   and "Do it daily." 19:26:28 ET: "So why can't we do that same thing after the market closes? Why do we need to do three
-  different times?" 19:32:37 ET: "Yeah, that should be good. Yeah, go with that. And fix it. It should be good." 19:34:27 ET:
-  "go with a". 19:35:26 ET: "line 7: a". 19:40:04 ET: "every day check if traded or not if not change rules" (then "yes"
+  different times?" 19:32:22 ET: "Yeah, that should be good. Yeah, go with that. And fix it. It should be good." 19:34:27 ET:
+  "go with a". 19:35:00 ET: "line 7: a". 19:40:04 ET: "every day check if traded or not if not change rules" (then "yes"
   to the bot's restatement). 19:42:31 ET: "end of the day i will ask it run the checks you have to run it. store all rules
   in this git and pish it so that it oicks up when i sa yso". 19:44:20 ET: "So give me another shadow that if you're doing
   it in the shadow, then you have to update the parameters and rerun it again. Not stopping it." and "Anyway, we'll be
@@ -5531,18 +5531,18 @@ back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were t
   22 Nov 2026 at 02:25 ET). **The operator's words (Eastern time, copied from the session transcript on 22 Nov
   2026).** 21 Nov 2026, 18:28:57 ET: "Apart from it, whatever you have told, everything is good. You can start on the
   remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents."
-  19:55:32 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
+  19:55:28 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
   "once ur confident start until all are done". 23:33:15 ET: "continue and start on items now". 22 Nov 2026,
   02:29:56 ET: "Try completing bottle. I have approved and everything." **Readings, said plainly.** (1) The 18:28:57
   ET words answer a table of plan rows; `docs/BUILD-STATUS.md` reads "everything is good" as taking the bot's advice
   on every row he did not hold (he held rows 20, 46, 49, Q12, the VIX row and row 52). That is a reading, not his word
-  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:32 and 20:01:05 ET are read as one pipeline per
+  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:28 and 20:01:05 ET are read as one pipeline per
   feature: a research brief that ends "confident to build: yes", then the build, an adversarial review, a fix round,
   an independent verifier and the join. (4) 23:33:15 ET is read as the resume after his safe stop of 21:50 ET, and
   02:29:56 ET as: keep working through the night with every gate ("bottle" is read as speech to text). No gate was
   skipped.
 
-  **His words for this row (Eastern time, copied from the session transcript).** 21 Nov 2026, 18:28:57 ET: "Just hold on to 20th. Don't approve it yet. I'll let you know. I'm not sure on the 46th as well, wait for it. Wait on the 49th as well. wait on the q12 aswell. and the paper 2 can we go by default stop loss. So that if it goes down by default it sells. Laptop turns off. Wait on the Vix as well. We can start with 2000 as capital. I think now Mac has enough memory. I'm talking about OPS3. Can you hold on row 52? Apart from it, whatever you have told, everything is good. You can start on the remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents." The plan's line 61 read: "`opening_drive` lock: (a) judged on 30+ trades and refused stays refused; (b) every strategy under 30 trades gets 0", with my advice (a). **A reading, said plainly:** he never wrote "(a)". "Everything is good" (18:28:57) took my advice on LEARN-2 and LEARN-6 ("a code floor so opening_drive cannot unlock by accident"), and "Whatever I told you, yes" (19:54:12) read as "all advice", which for line 61 is (a). The research rule of the evening (19:55:32 ET): "Before you start building each feature, do a detailed research upstream and downstream. Once you're confident on that, then you start building. Do it for each and every feature." The brief is `docs/audit/research/w3-drive-lock-and-datadir-2026-11-21.md` (local only).
+  **His words for this row (Eastern time, copied from the session transcript).** 21 Nov 2026, 18:28:57 ET: "Just hold on to 20th. Don't approve it yet. I'll let you know. I'm not sure on the 46th as well, wait for it. Wait on the 49th as well. wait on the q12 aswell. and the paper 2 can we go by default stop loss. So that if it goes down by default it sells. Laptop turns off. Wait on the Vix as well. We can start with 2000 as capital. I think now Mac has enough memory. I'm talking about OPS3. Can you hold on row 52? Apart from it, whatever you have told, everything is good. You can start on the remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents." The plan's line 61 read: "`opening_drive` lock: (a) judged on 30+ trades and refused stays refused; (b) every strategy under 30 trades gets 0", with my advice (a). **A reading, said plainly:** he never wrote "(a)". "Everything is good" (18:28:57) took my advice on LEARN-2 and LEARN-6 ("a code floor so opening_drive cannot unlock by accident"), and "Whatever I told you, yes" (19:54:12) read as "all advice", which for line 61 is (a). The research rule of the evening (19:55:28 ET): "Before you start building each feature, do a detailed research upstream and downstream. Once you're confident on that, then you start building. Do it for each and every feature." The brief is `docs/audit/research/w3-drive-lock-and-datadir-2026-11-21.md` (local only).
 
   **The mistake it guards.** `opening_drive` was judged at 31 independent windows (10 right) and refused: its earned confidence is 0.186 against the 0.33 acting bar (`learning_act_threshold`). Below 30 windows `earned_confidence` returns the PRIOR, 0.55, on purpose ("so a strategy can learn by trading"), and 0.55 clears the bar. At 30 windows it is 0.167, at 31 it is 0.186, at 29 it was 0.55. The drive stood one window above that cliff. A later change that moves the count by two (a window rule such as LEARN-2's `closed_at`, a degraded-session rule, a damaged lesson row, a path withdrawn by `_carry_path_history`, a lost record) would have returned the drive to its prior. At 21 Nov 2026 the live record is n = 31, wins = 10, lots = 49, and 7 of the drive's 66 resolved lessons are `impaired`.
 
@@ -6020,12 +6020,12 @@ back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were t
   22 Nov 2026 at 02:25 ET). **The operator's words (Eastern time, copied from the session transcript on 22 Nov
   2026).** 21 Nov 2026, 18:28:57 ET: "Apart from it, whatever you have told, everything is good. You can start on the
   remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents."
-  19:55:32 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
+  19:55:28 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
   "once ur confident start until all are done". 23:33:15 ET: "continue and start on items now". 22 Nov 2026,
   02:29:56 ET: "Try completing bottle. I have approved and everything." **Readings, said plainly.** (1) The 18:28:57
   ET words answer a table of plan rows; `docs/BUILD-STATUS.md` reads "everything is good" as taking the bot's advice
   on every row he did not hold (he held rows 20, 46, 49, Q12, the VIX row and row 52). That is a reading, not his word
-  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:32 and 20:01:05 ET are read as one pipeline per
+  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:28 and 20:01:05 ET are read as one pipeline per
   feature: a research brief that ends "confident to build: yes", then the build, an adversarial review, a fix round,
   an independent verifier and the join. (4) 23:33:15 ET is read as the resume after his safe stop of 21:50 ET, and
   02:29:56 ET as: keep working through the night with every gate ("bottle" is read as speech to text). No gate was
@@ -6065,7 +6065,7 @@ back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were t
   server producers clamp a negative age to "0 s". A cycle row with no `at` stops `paint()`. **Carried:** F4 (the escape scan
   is a name list; the dynamic hostile-leaf guard is the protection), F5 (94 number-typed fields are drawn raw; none receives
   a string today), F7 (other `_age()` callers can serve a negative age). **At the join** (`a5d38c92`): clean; its stale-pin
-  note (`test_the_normal_cycle_notes_are_untouched`) was already fixed on wave 2 (fix E). The merge made three wave-2 revert
+  note (`test_the_normal_cycle_notes_are_untouched` in `tests/test_the_signal_desk_line_was_hidden.py`) was already fixed on wave 2 (fix E). The merge made three wave-2 revert
   orders conflict on HEAD (this group edits lines W2-PAGE wrote): join fix F (`f38d0214`) runs the wave-2 orders on
   `04a39e66` (the rollback paragraph at the top).
 
