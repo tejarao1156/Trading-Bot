@@ -25,7 +25,11 @@ __all__ = [
     "Session",
     "age_at_least_s",
     "can_submit_order",
+    "days_to_monthly_opex",
     "expected_bar_count",
+    "expiry_is_monthly",
+    "is_monthly_opex",
+    "is_quad_witching",
     "is_trading_day",
     "market_seconds_between",
     "regular_bars_between",
@@ -459,3 +463,98 @@ def regular_session_seconds(
             return (bounds[1] - bounds[0]).total_seconds()
         probe -= dt.timedelta(days=1)
     return None
+
+
+# ------------------------------------------------------- the monthly expiry label (DATA-7)
+#
+# Four pure labels, computed from the exchange calendar and from nothing else. They exist so a
+# look-back can ask "was this an expiry day" and "does this contract expire on one" without a
+# typed list of dates, which is how a holiday rots (the module docstring). **Record only.** No
+# column stores them, no rule reads them, and nothing on the trading path imports them: a label is
+# a function of the date, so a look-back recomputes it, and any decision that used it (refuse,
+# size or exit differently on an expiry day, avoid or prefer monthly contracts) would need the
+# operator's word and its own entry in CLAUDE.md.
+# `tests/test_the_expiry_tag_cannot_reach_the_live_desk.py` fixes the list of modules that may
+# read them. The evidence is n = 3 third Fridays against a floor of 30: insufficient
+# (docs/audit/research/calendar-refresh-2026-11-21.md, section 3).
+#
+# The rule: monthly options expire on the third Friday of the month, and when that Friday is a
+# closed day, on the trading day before it. Fri 19 Jun 2026 and Fri 18 Jun 2027 are Juneteenth
+# and Juneteenth observed, so those months expire on the Thursday; Good Friday 15 Apr 2022 moved
+# April 2022 to Thu 14 Apr. A weekly that expires on the Thursday before a closed Friday (Thu 25
+# Mar 2027 before Good Friday, Thu 23 Dec 2027 before Christmas observed) is a weekly, not a
+# monthly. Basis: the OCC and Cboe rule for an expiry that falls on a holiday. The official 2027
+# OCC and Cboe calendars were not fetched; the dates agree with the exchange calendar here and
+# with one secondary page.
+
+_OPEX_LOOKBACK_DAYS = 5
+"""How many days before a closed third Friday the expiry is searched for. One is the rule; a few
+more cover a closure that spans days, and a month with none of them is an error, not a guess."""
+
+
+def _eastern_date(day: dt.date | dt.datetime) -> dt.date:
+    """The date a label is asked about. A ``datetime`` is read by its EASTERN date (at 21:34 ET
+    the UTC date is already tomorrow) and a naive one is an error, not a default-to-UTC. A string
+    or a number is not coerced."""
+    if isinstance(day, dt.datetime):
+        if day.tzinfo is None:
+            raise ValueError("a datetime must be timezone-aware; a naive one is an error, "
+                             "not a default-to-UTC")
+        return day.astimezone(ET).date()
+    if isinstance(day, dt.date):
+        return day
+    raise TypeError(f"expected a date or an aware datetime, got {type(day).__name__}")
+
+
+def _third_friday(year: int, month: int) -> dt.date:
+    first = dt.date(year, month, 1)
+    first_friday = first + dt.timedelta(days=(4 - first.weekday()) % 7)
+    return first_friday + dt.timedelta(days=14)
+
+
+@lru_cache(maxsize=256)
+def _monthly_opex_of(year: int, month: int) -> dt.date:
+    """The day monthly options expire in ``year``-``month``: the third Friday, or the trading day
+    before it when that Friday is closed. Read from the exchange calendar through
+    :func:`is_trading_day`."""
+    day = _third_friday(year, month)
+    for _ in range(_OPEX_LOOKBACK_DAYS):
+        if is_trading_day(day):
+            return day
+        day -= dt.timedelta(days=1)
+    raise RuntimeError(f"no trading day within {_OPEX_LOOKBACK_DAYS} days before the third "
+                       f"Friday of {year}-{month:02d}: the exchange calendar cannot answer")
+
+
+def is_monthly_opex(day: dt.date | dt.datetime) -> bool:
+    """Whether ``day`` is the day monthly options expire: the third Friday of its month, or the
+    trading day before it when that Friday is closed. A closed day is never one (so the closed
+    Friday 18 Jun 2027 is not, and Thu 17 Jun 2027 is). Record only."""
+    d = _eastern_date(day)
+    return d == _monthly_opex_of(d.year, d.month)
+
+
+def is_quad_witching(day: dt.date | dt.datetime) -> bool:
+    """Whether ``day`` is a monthly-opex day in March, June, September or December. It follows
+    the expiry day, not the third Friday: Thu 17 Jun 2027 counts. Record only."""
+    d = _eastern_date(day)
+    return d.month % 3 == 0 and is_monthly_opex(d)
+
+
+def days_to_monthly_opex(day: dt.date | dt.datetime) -> int:
+    """CALENDAR days from ``day`` to the next monthly-opex day on or after it: 0 on the day
+    itself, and from a closed day too (Sat 19 Dec 2026 is 27 days from Fri 15 Jan 2027). Record
+    only. Trading days are a different count; this one is the label's own."""
+    d = _eastern_date(day)
+    opex = _monthly_opex_of(d.year, d.month)
+    if opex < d:
+        year, month = (d.year + 1, 1) if d.month == 12 else (d.year, d.month + 1)
+        opex = _monthly_opex_of(year, month)
+    return (opex - d).days
+
+
+def expiry_is_monthly(expiry: dt.date | dt.datetime) -> bool:
+    """Whether a contract that expires on ``expiry`` is a monthly: the date is a monthly-opex
+    day. A weekly on the Thursday before a closed Friday (Thu 25 Mar 2027, Thu 23 Dec 2027) is
+    not. Record only."""
+    return is_monthly_opex(expiry)
