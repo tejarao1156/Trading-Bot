@@ -142,6 +142,72 @@ def test_the_timing_line_was_unmeasured_but_printed_as_zero(tmp_path, caplog):
     assert "(failed n/a)" in line, "an unmeasured failure count was printed as a number"
 
 
+def _timed_line(b, caplog):
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        b._log_snapshot_timing(0.0)
+    (line,) = _timing_lines(caplog)
+    assert TIMING_TEMPLATE.fullmatch(line), line
+    return line
+
+
+def test_a_request_second_was_counted_from_the_start_of_the_read(tmp_path, caplog):
+    """V12 of the verifier. "request seconds" are the seconds from a request's SEND to its pickup, not
+    from the start of the read: with two lanes and six batches of 0.8 s each, the later requests are
+    sent at +0.8 s and +1.6 s, and every one of them is 0.80 s, not 1.6 s or 2.4 s."""
+    clock = _Clock(t=0.0)
+    reader = ScriptReader(clock=clock)
+    b = _builder(reader, tmp_path, concurrency=2, clock=clock)
+    _sim(b, clock, lambda r: r.took_s)
+    b._timing = wc._ReadTiming(clock())
+    _ask(b, _syms(120), clock=clock, budget=60.0)
+    line = _timed_line(b, caplog)
+    assert "requests 6 (failed 0)" in line, line
+    assert "request seconds p50 0.80 p90 0.80 max 0.80" in line, line
+
+
+def test_an_empty_answer_was_counted_as_a_failed_request(tmp_path, caplog):
+    """V14. ``(failed N)`` counts the requests that did not answer (a timeout, a worker that raised,
+    a refusal). A request the venue ANSWERED with nothing in it is not a failure."""
+    clock = _Clock(t=0.0)
+    reader = ScriptReader(lambda n, batch: {2: "empty", 3: "timeout"}.get(n, "ok"), clock=clock)
+    b = _builder(reader, tmp_path, concurrency=3, clock=clock)
+    _sim(b, clock, lambda r: r.took_s)
+    b._timing = wc._ReadTiming(clock())
+    _ask(b, _syms(80), clock=clock, budget=60.0)
+    line = _timed_line(b, caplog)
+    assert "(failed 1)" in line, line
+
+
+def test_the_pool_seconds_were_the_last_pool_and_not_the_sum(tmp_path, caplog):
+    """V16. A read opens the pool for each of its passes (the hot band, the warm tier ...). ``pool`` is
+    the SUM of their seconds: two passes of 0.8 s are 1.60 s, not 0.80 s."""
+    clock = _Clock(t=0.0)
+    reader = ScriptReader(clock=clock)
+    b = _builder(reader, tmp_path, concurrency=2, clock=clock)
+    _sim(b, clock, lambda r: r.took_s)
+    b._timing = wc._ReadTiming(clock())
+    _ask(b, _syms(40), clock=clock, budget=60.0)
+    _ask(b, _syms(40), clock=clock, budget=60.0)
+    line = _timed_line(b, caplog)
+    assert "pool 1.60s" in line and "requests 4 (failed 0)" in line, line
+
+
+def test_the_second_reads_line_carried_the_first_reads_requests(tmp_path, caplog):
+    """V17. The record is reset at the top of every read: the second read's line counts the second
+    read's requests (the ticket count after ``of`` equals ``requests``), not a running total of the
+    night."""
+    b, _reader = _book(tmp_path, "twice", 6)
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        assert b.fetch(BOOK_NOW) is not None
+        assert b.fetch(BOOK_NOW + dt_seconds(120)) is not None
+    lines = _timing_lines(caplog)
+    assert len(lines) == 2, lines
+    for line in lines:
+        asked = int(re.search(r"requests (\d+) ", line).group(1))
+        sent = int(re.search(r"slowest ticket \d+ of (\d+) ", line).group(1))
+        assert asked == sent, ("the line counted requests that were not this read's", line)
+
+
 def test_the_timing_line_matched_the_quality_monitor_or_the_digest(tmp_path, caplog):
     """Every parser of the log (monitor, board, digest, ``why_no_order.sh``, the scripts) ignores
     the new lines: the template's two shapes, a real line, and the wake-lag WARNING."""
