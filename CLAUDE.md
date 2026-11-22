@@ -6001,7 +6001,7 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   trade; then it gets the first verdict (`worse`, `worked`, `insufficient`) and a money verdict (`money_ok`, `money_lost`) like a loosening step. A
   rule-6 step keeps its early verdict. The review never undoes a step.
   (6) **Frozen for promotion** (`src/tbot/research/promotion_freeze.py`: `read_freeze`, `Freeze`; `scripts/review_freeze.py`; the file
-  `<data_dir>/rules-daily/promotion_freeze.json`). ONLY the command writes the file (dry run by default; `--apply` writes; `--words` required);
+  `<data_dir>/rules-daily/promotion_freeze.json`, which `--export-to` copies beside the day files). ONLY the command writes the file (dry run by default; `--apply` writes; `--words` required);
   it refuses `long_term`, a strategy not in `SHADOW_STRATEGIES`, one whose mode is not `shadow`, one with a step written but not live, a prod
   profile, a real-money credential, and a file that exists and cannot be read. The review and `scripts/apply_shadow_step.py` only read it. A frozen
   strategy gets no step from either (a change proposed before the freeze is refused too) and its evidence is still computed; a file that cannot be
@@ -6061,7 +6061,7 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
 
   **Rollback.** No settings row, no bot restart. `T_STAR` and `MIN_SIDE_WINDOWS` set high are NOT a rollback. Revert the commits newest first, the order
   applied to a throwaway clone of the head of this build (it applied with no conflict and the files it names were the text of the money head
-  `50e21006` afterwards, the new files gone): `git revert --no-commit dde1bf07 17f14be4 3e182fba e11f88fa 3e60e847 bbd0261a 7b29f045 1eea825c e28db52a 5fd494c3 22d4a202 3cbeb558 1400788a 7629390b a130962f 441a6094`. (`5fd494c3` pins the
+  `50e21006` afterwards, the new files gone): `git revert --no-commit ac08043d dde1bf07 17f14be4 3e182fba e11f88fa 3e60e847 bbd0261a 7b29f045 1eea825c e28db52a 5fd494c3 22d4a202 3cbeb558 1400788a 7629390b a130962f 441a6094`. (`5fd494c3` pins the
   money entry's own revert test at the money head, so it goes with the group; `1eea825c` adds two review scripts to the reviewed readers of the
   `long_term` outcomes guard `7b29f045` adds the three new modules to the review's import guard, `bbd0261a` is an end-to-end test through the script and `3e60e847` writes a t of
   infinity as null and `e11f88fa` keeps the desk's recorded dollar near-miss windows apart from the RSI proxy in basis points; the freeze file and the ledger rows stay, and the old code reads neither.)
