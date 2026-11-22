@@ -31,8 +31,14 @@ What it cannot see, said plainly (not covered): a child process that is not Pyth
 Python child started with its own environment (``env={...}`` without ``PYTHONPATH``) or with ``-I``, ``-S`` or ``-E``, or in
 a repository path with a colon (``PYTHONPATH`` splits at it: run from an export, as CLAUDE.md says); writers in C (pyarrow's
 parquet writer for the option book, whose folder is ``<data_dir>/parquet``); a write through an already-open connection or
-file descriptor; a direct ``sqlite3.Connection(path)``; ``os.chmod`` and ``os.utime`` (metadata); and a test that patches
-``builtins.open`` itself. The cure that needs no net is a test that never uses the real folder (a temporary ``data_dir``):
+file descriptor; a direct ``sqlite3.Connection(path)``; ``os.chmod`` and ``os.utime`` (metadata); a test that patches
+``builtins.open`` itself. Found by the verifier of 22 Nov 2026 (not covered, and no module of ``src/`` uses them today):
+``_io.open``, ``_io.FileIO`` and every ``posix.*`` call (importlib's atomic ``.pyc`` write uses them), ``tarfile`` writes
+(it binds ``builtins.open`` at import), SQL ``ATTACH DATABASE`` and ``VACUUM INTO`` through a connection that was opened
+elsewhere (``:memory:``), a ``file://localhost/...`` URI, ``os.mkfifo``, ``dbm`` and ``shelve`` (C writers), and a
+``multiprocessing`` fork child (its refusal is enforced in the child and not reported, so the test passes). One
+over-refusal: ``Path.mkdir(exist_ok=True)`` of a protected folder that already exists changes nothing and still fails
+the test. The cure that needs no net is a test that never uses the real folder (a temporary ``data_dir``):
 see the cycle tests of map item M3-7.
 
 The real folder is taken from the password database, not from ``HOME`` (a test, or a guarded run, may set ``HOME`` to a

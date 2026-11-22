@@ -305,7 +305,8 @@ def test_the_guard_named_what_it_cannot_see():
     doc = guard.__doc__ or ""
     for name in guard.GUARDED_CALLS:
         assert name in doc, f"the docstring does not name the guarded call {name}"
-    for word in ("child process", "not covered", "io.FileIO", "pyarrow", "already-open"):
+    for word in ("child process", "not covered", "io.FileIO", "pyarrow", "already-open", "posix", "tarfile", "ATTACH",
+                 "mkfifo", "fork child", "over-refusal"):
         assert word in doc, f"the docstring does not say: {word}"
 
 
