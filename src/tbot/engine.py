@@ -46,7 +46,14 @@ from tbot.broker.base import (
     protective_client_order_id,
 )
 from tbot.compute.timeto import expiry_moment, market_date
-from tbot.config import HELD_READ_MODES, PAPER, PROD, paper_loss_halts_off, paper_r7_off
+from tbot.config import (
+    HELD_READ_MODES,
+    LONG_TERM_ENTRY_READ_MODES,
+    PAPER,
+    PROD,
+    paper_loss_halts_off,
+    paper_r7_off,
+)
 from tbot.data.chain import ChainSnapshot, parse_occ_symbol
 from tbot.data.events import (
     TSLA_SCHEDULE,
@@ -54,7 +61,7 @@ from tbot.data.events import (
     macro_schedule_coverage,
     next_scheduled,
 )
-from tbot.data.held_read import HeldRead, HeldReadResult, held_read_age_s
+from tbot.data.held_read import HeldRead, HeldReadResult, fresh_entry_quote, held_read_age_s
 from tbot.data.news import NewsCluster, NewsItem, cluster_items, score_cluster
 from tbot.learning.tier_promotion import promoted_strategies as _promoted_strategies
 from tbot.learning.tier_promotion import strategy_group_of as _strategy_group_of
@@ -120,6 +127,7 @@ from tbot.risk.exits import (
     trend_look_text,
     update_high_water_mark,
 )
+from tbot.risk.long_term_take_profit import take_profit_fraction
 from tbot.risk.loser_cut import (
     PeakState,
     derive_peak_from_book,
@@ -593,6 +601,24 @@ fits there is no retry. A rejected call is a 429, and a 429 on the poll is an or
 unknown: the retry must never be the thing that exhausts the window.
 """
 
+ENTRY_READ_MIN_LEFT_S = 8.0
+"""The least of the cycle's deadline that must remain for the read before a ``long_term`` ENTRY
+(LONG-TERM-ENTRY-READ, wave 3, plan row 16): the adapter's own submit ceiling (``SUBMIT_BUDGET_S``, 8 s), held
+equal to :data:`EXIT_RETRY_BUDGET_MAX_S` by ``test_the_entry_read_room_is_the_adapters_submit_ceiling``. The read
+may block for 5 s (2 s connect, 3 s read) and the order after it needs time to be placed, polled and cancelled;
+under this the order goes off the chain row, as it did before the feature (a stated skip, never an error).
+"""
+
+LONG_TERM_ENTRY_RESENDS = 1
+"""How many times a ``long_term`` entry that the venue finished CANCELLED with no fill is sent again in the same
+cycle (LONG-TERM-ENTRY-READ, plan row 16, L-C2). One, pinned by ``test_the_resend_count_is_one``: not a dial. A
+re-send needs :data:`EXIT_RETRY_MIN_LEFT_S` of the deadline before the new read and after it, and a submit
+budget whose worst-case order-detail calls fit the sandbox window (:meth:`Engine._retry_submit_budget`): the
+window is 30 calls per 60 s and a full-length cancelled order uses about 11 to 15 of them, so the re-send is often
+refused, and each refusal says why (``long_term: re-send not sent``). It reverses the "cancelled, not chased" rule of
+:meth:`Engine._cancel_remainder` for exactly this one case, with a limit that is no longer stale.
+"""
+
 VENUE_FILL_KEY_PREFIX = "venue-fill"
 """Namespace for the book key of a fill nobody here submitted.
 
@@ -643,6 +669,38 @@ _GATE_FIRST_FAULTS: set[str] = set()
 cause per process, never one per cycle."""
 
 
+_ENTRY_READ_FAULTS: set[str] = set()
+"""The causes of an entry-read fault this process has already logged: one traceback per cause per process."""
+
+
+@dataclass(frozen=True, slots=True)
+class _EntryRead:
+    """What :meth:`Engine._entry_read` decided for one ``long_term`` entry candidate (LONG-TERM-ENTRY-READ).
+
+    ``action``: ``"book"`` send the chain row's own intent (``intent``, which may carry the ``entry_read``
+    record), ``"fresh"`` send ``intent`` (priced off the read; ``decision`` and ``ctx`` are the rules' verdict on
+    it), ``"refuse"`` send nothing (``decision`` is the refusal and ``intent`` the intent it was struck on).
+    ``note`` is the routine text for ``result.errors``, ``fault`` the one non-routine text, ``why`` a plain reason,
+    ``budget_s`` the submit budget a re-send was given, ``record`` the ``meta.long_term.entry_read`` dict."""
+
+    action: str
+    intent: OrderIntent
+    record: dict
+    decision: RiskDecision | None = None
+    ctx: RuleContext | None = None
+    note: str | None = None
+    fault: str | None = None
+    why: str | None = None
+    budget_s: float | None = None
+
+
+def _finite_or_none(value: object) -> float | None:
+    """``value`` as a float when it is a finite number, else ``None`` (a record never carries NaN)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
 def _open_lot_right(occ_symbol: object) -> str:
     """The option right (``"C"`` or ``"P"``) of an open lot's contract, or ``UNKNOWN_RIGHT`` when its OCC symbol
     cannot be read (R22's input; unknown is not "no lot"). Never raises."""
@@ -680,6 +738,14 @@ ROUTINE_CYCLE_NOTES = (
     "long_term: not ordered, ",
     "long_term: no order, ",
     "long_term: no contract",
+    # LONG-TERM-ENTRY-READ (wave 3, plan row 16): the four ROUTINE notes of the entry read and its one
+    # re-send. Each stem is read off its producer (`Engine._entry_read`, `_resend_not_sent`) by
+    # `tests/test_long_term_entry_read_notes.py` with `ast`, not typed there. The one FAULT text of the
+    # feature, `ENTRY READ FAILED: ...`, is NOT here on purpose: a fault in our own code is drawn red.
+    "long_term: entry read gave nothing, priced off the chain row",
+    "long_term: refused on the fresh quote",
+    "long_term: re-send after a cancel with no fill",
+    "long_term: re-send not sent",
 )
 """Entries this engine puts on ``CycleResult.errors`` that are not failures.
 
@@ -1161,6 +1227,21 @@ class Engine:
     first cycle's read asks again. **Which venue:** only a lot this broker is the venue for
     (:meth:`_venue_refusal`) is read.
     """
+    entry_reads: Callable[[list[str]], HeldReadResult] | None = None
+    """The in-cycle read a ``long_term`` ENTRY is priced off, or ``None`` (LONG-TERM-ENTRY-READ, wave 3, plan row 16).
+
+    A SECOND :class:`~tbot.data.webull_held_read.HeldReader` (``app._build_entry_reader``), over the same Webull
+    reader and the same option-snapshot window as :attr:`held_reads`, built apart so it does not depend on
+    ``held_read_mode``. ``None`` (mode ``off``, a prod profile, a reporting process, no Webull reader, and every
+    construction that does not name it: the tests, the lab, a replay) leaves the entry loop exactly as it was.
+    **Writer:** the reader, one batched request for ONE contract, counted on the shared window before it is sent.
+    **Reader:** :meth:`_entry_read`, once per allowed ``long_term`` candidate per cycle, into the same
+    ``evaluate`` and the same ``broker.submit`` as every entry: there is no second way to send an order.
+    **Across a restart:** nothing is remembered and nothing needs to be. **Venue:** a candidate whose book is
+    the one named by :attr:`entry_read_book_source`, on a paper profile only."""
+    entry_read_book_source: str | None = None
+    """The name of the chain book an entry read is allowed for (``"webull_chain"``; ``app.build`` passes it: the
+    engine may not import the reader). ``None`` means no read is allowed: a missing lock is off."""
     fetch_bars: Callable[[dt.datetime], Any] | None = None
     """The CLOSED 1-minute bars of the underlying the chart-reading exit reads, or ``None``.
 
@@ -2582,6 +2663,13 @@ class Engine:
         # describing the identical decision is never submitted twice inside
         # one cycle -- see the note where it is checked, below.
         offered_this_tick: set[str] = set()
+        # LONG-TERM-ENTRY-READ (wave 3, plan row 16): the contracts a `long_term` entry has been offered on THIS
+        # tick while the entry read is on. A fresh limit can differ from another proposer's identical decision,
+        # so the key alone no longer says "the same contract twice"; only used while the mode is not `off`.
+        offered_long_term_occs: set[str] = set()
+        # A list, so a re-send of a cancelled `long_term` entry can be queued at its end and then taken
+        # through every gate below as the loop's own next candidate (design E of the brief).
+        intents = list(intents)
         # LONG-TERM-GATE-FIRST-SHADOW (wave 3): the first priced `long_term` candidate, with the very decision and
         # rule context its verdict was struck on, for the record after the loop. Read-only: see `_gate_first_look`.
         gate_first_seed = None
@@ -2663,16 +2751,25 @@ class Engine:
             ctx = self._rule_context(now, marks, snapshot, term=term, intent=intent,
                                      tier_blocked=tier_blocked)
             decision = evaluate(intent, ctx)
-            result.decisions.append(decision)
-            # Kept whether or not the risk rules allowed it, and before the
-            # `not decision.allowed` branch below -- a refusal is exactly the
-            # observation the shadow loop wants, not one to be dropped here
-            # and reconstructed later from a rejection code with no intent
-            # beside it.
-            result.priced_candidates.append((intent, decision))
-            if gate_first_seed is None and (intent.meta or {}).get("strategy") == LONG_TERM:
-                gate_first_seed = (intent, decision, ctx)
+            # LONG-TERM-ENTRY-READ: a re-send is the SAME decision taken again (its pair is already in
+            # `priced_candidates`, and it replaces that pair below), so it adds no decision and no pair here.
+            is_long_term = (intent.meta or {}).get("strategy") == LONG_TERM
+            resend = is_long_term and isinstance((intent.meta or {}).get("entry_resend"), dict)
+            if not resend:
+                result.decisions.append(decision)
+                # Kept whether or not the risk rules allowed it, and before the
+                # `not decision.allowed` branch below -- a refusal is exactly the
+                # observation the shadow loop wants, not one to be dropped here
+                # and reconstructed later from a rejection code with no intent
+                # beside it.
+                result.priced_candidates.append((intent, decision))
+                if gate_first_seed is None and is_long_term:
+                    gate_first_seed = (intent, decision, ctx)
             if not decision.allowed:
+                if resend:
+                    self._resend_not_sent(
+                        result, intent.legs[0].quote.occ_symbol,
+                        f"the chain row's decision now refuses it ({';'.join(decision.reason_codes)})")
                 continue
             # TIER-PROMOTION (5 Nov 2026): a shadow-tier strategy's candidate is still priced,
             # still risk-evaluated and still recorded above with its TRUE decision -- the shadow
@@ -2739,6 +2836,74 @@ class Engine:
                 result.errors.append(lost)
                 log.warning("%s", lost)
                 continue
+            # LONG-TERM-ENTRY-READ (wave 3, plan row 16, L-C1): the price of a `long_term` entry is the ask of a
+            # FRESH read of the picked contract, judged again by every rule, not the chain row's ask (a warm row
+            # is up to minutes old). Only for a candidate every rule already allowed on the chain row, after the
+            # tier, dry-run, same-key, venue and lost-order checks above, so the read can only REMOVE an entry the
+            # book allowed and a candidate that was going nowhere sends no request. A failed read leaves the
+            # order exactly as it was (line 58): the chain row's own intent goes. `_entry_read` never raises.
+            book_intent = intent
+            entry_mode = self._entry_read_mode() if is_long_term else "off"
+            entry_read: _EntryRead | None = None
+            resend_budget_s: float | None = None
+            if (entry_mode != "off" and not resend
+                    and book_intent.legs[0].quote.occ_symbol in offered_long_term_occs):
+                # A fresh limit makes the key differ from another candidate's identical decision, so the key
+                # alone no longer says "the same contract twice": by contract, and before any request is spent.
+                result.errors.append(
+                    f"{book_intent.legs[0].quote.occ_symbol}: an earlier candidate this cycle already asked "
+                    f"for the same contract; not submitted a second time")
+                continue
+            if entry_mode != "off":
+                entry_read = self._entry_read(
+                    intent, snapshot, now, marks, term, tier_blocked, started, mode=entry_mode,
+                    resend=resend, was_reread=self._entry_is_a_reread(key))
+                if entry_read.fault:
+                    result.errors.append(entry_read.fault)
+                if entry_read.note:
+                    result.errors.append(entry_read.note)
+                if resend and entry_read.action != "fresh":
+                    self._resend_not_sent(result, book_intent.legs[0].quote.occ_symbol,
+                                          entry_read.why or "the new read gave nothing to send")
+                    continue
+                if entry_read.action == "refuse":
+                    # The refusal is the decision actually taken: it replaces the chain row's pair, so the
+                    # prediction row and the refusal rows say what the rules decided on the fresh quote.
+                    # (A fault after the read has no decision to file: the chain row's pair stays.)
+                    if entry_read.decision is not None:
+                        self._replace_priced_pair(result, entry_read.intent, entry_read.decision)
+                        result.decisions.append(entry_read.decision)
+                        if gate_first_seed is not None and gate_first_seed[0] is book_intent:
+                            gate_first_seed = (entry_read.intent, entry_read.decision, gate_first_seed[2])
+                    continue
+                intent = entry_read.intent
+                if entry_read.action == "fresh":
+                    decision, ctx, resend_budget_s = entry_read.decision, entry_read.ctx, entry_read.budget_s
+                    self._replace_priced_pair(result, intent, decision)
+                    result.decisions.append(decision)
+                    if not resend and gate_first_seed is not None and gate_first_seed[0] is book_intent:
+                        gate_first_seed = (intent, decision, ctx)
+                    # The limit moved, so the decision's identity did: the key, the same-tick and the lost-order
+                    # checks are asked again on what will actually be sent. The lost-order check is by
+                    # CONTRACT, and its one exception (the lost decision's own retry) needs the same key, which
+                    # a re-struck limit no longer has: a re-priced entry beside a lost order is held.
+                    key = self._idempotency_key(intent, now)
+                    if key in offered_this_tick:
+                        result.errors.append(
+                            f"{intent.legs[0].quote.occ_symbol}: an earlier candidate this cycle already asked "
+                            f"for the identical contract, size and limit; not submitted a second time")
+                        continue
+                    lost = self._lost_order_on(intent, key)
+                    if lost is not None:
+                        result.errors.append(lost)
+                        log.warning("%s", lost)
+                        continue
+                offered_long_term_occs.add(book_intent.legs[0].quote.occ_symbol)
+                if resend and entry_read.action == "fresh":
+                    result.errors.append(
+                        f"long_term: re-send after a cancel with no fill: {intent.legs[0].quote.occ_symbol}: "
+                        f"first limit ${float(intent.meta['long_term']['entry_read'].get('first_limit') or 0.0):.2f}, "
+                        f"new read ask ${intent.limit_price:.2f}, {resend_budget_s or 0.0:g} s of submit budget")
             # Marked before the attempt, not after: the outcome of the
             # attempt below is unknown until it returns (a timeout may have
             # reached the venue despite raising), and a second candidate on
@@ -2746,6 +2911,10 @@ class Engine:
             offered_this_tick.add(key)
             try:
                 self._offer_budget(started)
+                if resend_budget_s is not None:
+                    # The size the order-detail window was checked for (the exit retry's own rule):
+                    # `_offer_budget` has just handed the adapter the whole of what the cycle has left.
+                    self.broker.set_cycle_budget(resend_budget_s)
                 order = self.broker.submit(intent, key)
                 # Before the book is touched, so what is recorded is what the
                 # venue is left holding rather than what it briefly held.
@@ -2787,9 +2956,19 @@ class Engine:
                 # whole cadence, sixty seconds live, and the cycle that opened
                 # a position is exactly the one that can end in a crash, a
                 # deploy or a laptop lid.
-                if not self._stale_cycle(
-                        result, "after the entry and before its standing sell"):
+                stale = self._stale_cycle(
+                    result, "after the entry and before its standing sell")
+                if not stale:
                     self._arm_protection(order, now, result)
+                # LONG-TERM-ENTRY-READ (plan row 16, L-C2): ONE re-send of a CONFIRMED cancel with no fill,
+                # queued as the loop's own next candidate so it goes through every gate again. After the
+                # first order is recorded, so a failure of the queueing can lose nothing, and never in a
+                # cycle the host slept in (the clock guard has just said so).
+                if entry_read is not None and not resend and not stale:
+                    queued = self._queue_entry_resend(order, book_intent, intent, entry_read.record,
+                                                      started, result, mode=entry_mode)
+                    if queued is not None:
+                        intents.append(queued)
             except Exception as exc:
                 # The outcome is unknown, so the key is not retired: the next
                 # cycle's identical proposal reuses it and the venue returns the
@@ -9134,6 +9313,286 @@ class Engine:
             spent_today=self.spent_today(now),
             held_cost_by_occ=held_cost_by_occ,
         )
+
+    # ------------------------------------------------- LONG-TERM-ENTRY-READ (wave 3, plan row 16)
+    def _entry_read_mode(self) -> str:
+        """``shadow``, ``read``, ``read_resend`` or ``off``: what this process does with a read before a
+        ``long_term`` entry.
+
+        Strict on purpose, at the engine as well as at the doors that already validate it
+        (:data:`tbot.config.LONG_TERM_ENTRY_READ_MODES`, ``LONG_TERM_ENTRY_READ_PINNED``): only the exact lower-case
+        word counts, a missing or unreadable value is ``off``, no reader is ``off``, and anything but the exact
+        profile ``paper`` is ``off`` (a missing, mistyped or ``prod`` profile): the second lock behind the pin.
+        """
+        if self.entry_reads is None or self.config.get("profile") != PAPER:
+            return "off"
+        mode = self.config.get("long_term_entry_read_mode")
+        if type(mode) is str and mode in LONG_TERM_ENTRY_READ_MODES and mode != "off":
+            return mode
+        return "off"
+
+    def _entry_is_a_reread(self, key: str) -> bool:
+        """Would the adapter, asked to submit this key, only RE-READ a lost order of this very decision? Then
+        the candidate goes exactly as it did before the feature, with no read and no new price: a re-struck
+        limit has another key and would place a NEW order beside an order that may still be live. ``True`` on an
+        adapter that cannot say (unknown is not "no lost order")."""
+        ask = getattr(self.broker, "rereads_rather_than_places", None)
+        if ask is None:
+            return False
+        try:
+            return bool(ask(key))
+        except Exception:
+            log.exception("the adapter could not say whether this entry only re-reads a lost order")
+            return True
+
+    def _entry_read(self, intent: OrderIntent, snapshot: ChainSnapshot, now: dt.datetime,
+                    marks: dict[str, float], term, tier_blocked: bool | None, started: float, *,
+                    mode: str, resend: bool, was_reread: bool) -> _EntryRead:
+        """LONG-TERM-ENTRY-READ (wave 3, plan row 16, L-C1): read the picked contract once and price the entry
+        off the answer, or say why not. Called by :meth:`tick` for a ``long_term`` candidate that every rule
+        already allowed on the chain row. **Never raises.**
+
+        ONE request for ONE contract through :attr:`entry_reads` (the shared option window, the shared breaker).
+        The answer is judged by :func:`tbot.data.held_read.fresh_entry_quote` (two-sided, stamped, the stamp not
+        ahead of the clock, at most the exits' 30 s old at THIS instant, for the SAME contract, newer than the
+        chain row). Usable: a fresh quote is built (bid, ask, sizes and stamps from the read; open interest and
+        greeks stay the book's), the intent is struck at the fresh ask with its target recomputed, and the whole
+        rule set runs AGAIN on a fresh account state (R2, R3, R6, R9, R14, R15, R20, R21, R22 ... judge the price
+        that will be paid). Allowed: ``fresh``. Refused: ``refuse``, with the rules' own verdict.
+
+        Not usable (no answer, a breaker, a full window, a stamp too old or in the future, the wrong contract):
+        ``book``, the chain row's own intent, as before the feature (the operator's line 58), with one routine
+        note. The one answer that is not a failure: the venue answered, freshly, with NO two-sided market. That is
+        evidence there is nothing to buy, so it is refused (``refuse``, R3's own words), never priced off the stale
+        ask. ``shadow`` records all of it on the order's meta and decides nothing.
+
+        **A re-send** (``resend``): the same, but a read that gives nothing, or a refusal, means no second order
+        (a second order at a stale limit is what ``_cancel_remainder`` forbids), and the room and the order-detail
+        window are checked again after the read. ``meta.long_term.entry_read`` says everything the decision
+        rested on. A fault in this method's own code before a fresh intent exists falls back to the chain row and
+        says ``ENTRY READ FAILED``; a fault after it refuses the entry (the order would go out unjudged).
+        """
+        occ = intent.legs[0].quote.occ_symbol
+        book_q = intent.legs[0].quote
+        meta = dict(intent.meta or {})
+        marker = meta.pop("entry_resend", None) if resend else None
+        lt = dict(meta["long_term"]) if isinstance(meta.get("long_term"), dict) else {}
+        stamp = getattr(book_q, "quoted_at", None)
+        record: dict = {
+            "mode": mode, "attempt": 2 if resend else 1, "asked": False, "usable": False, "used": False,
+            "why": None, "book_bid": _finite_or_none(book_q.bid), "book_ask": _finite_or_none(book_q.ask),
+            "book_quote_age_s": _finite_or_none(intent.quote_age_s),
+            "book_stamp": stamp.isoformat() if isinstance(stamp, dt.datetime) else None,
+            "requests": 0, "latency_ms": None}
+        if isinstance(marker, dict):
+            record["resend_of"] = marker.get("of")
+            record["first_limit"] = _finite_or_none(marker.get("first_limit"))
+        fresh_intent: OrderIntent | None = None
+
+        def with_record(base: OrderIntent) -> OrderIntent:
+            return replace(base, meta={**meta, "long_term": {**lt, "entry_read": record}})
+
+        def fallback(why: str, *, note: bool = True, fault: str | None = None) -> _EntryRead:
+            record["why"] = why
+            text = (f"long_term: entry read gave nothing, priced off the chain row: {occ}: {why}"
+                    if note and mode != "shadow" and not resend and fault is None else None)
+            return _EntryRead("book", with_record(intent), record, note=text, fault=fault, why=why)
+
+        try:
+            if was_reread:
+                return fallback("the adapter would only re-read this decision's own lost order",
+                                note=False)
+            if (self.entry_read_book_source is None or snapshot is None
+                    or snapshot.source != self.entry_read_book_source):
+                return fallback("the book is not the Webull chain this read is allowed for")
+            rules = self.exit_rules
+            if rules is None:
+                return fallback("no age bound is configured for a read")
+            bound = float(rules.trail_max_quote_age_s)
+            if not self._in_session(now):
+                return fallback("the exchange is not in its regular session")
+            need = EXIT_RETRY_MIN_LEFT_S if resend else ENTRY_READ_MIN_LEFT_S
+            left = self.deadline_s - (time.monotonic() - started)
+            if left < need:
+                return fallback(f"{left:.1f}s of the {self.deadline_s:.0f}s cycle left, under the "
+                                f"{need:.1f}s a read needs")
+            try:
+                got = self.entry_reads([occ])
+            except Exception as exc:             # the reader never raises; a fake might
+                cause = f"{type(exc).__name__}: {exc}"
+                if cause not in _ENTRY_READ_FAULTS:
+                    _ENTRY_READ_FAULTS.add(cause)
+                    log.exception("entry read: the reader raised; the entry is priced off the chain row")
+                return fallback(f"the reader raised {type(exc).__name__}",
+                                fault=f"ENTRY READ FAILED: {occ}: the reader raised {type(exc).__name__}")
+            wall_now = self._wall_now()
+            reads = getattr(got, "reads", None)
+            read = reads.get(occ) if hasattr(reads, "get") else None
+            record["asked"] = bool(getattr(got, "requests", 0)) or read is not None
+            record["requests"] = int(getattr(got, "requests", 0) or 0)
+            record["latency_ms"] = _finite_or_none(getattr(got, "latency_ms", None))
+            if read is not None:
+                rq = getattr(read, "quote", None)
+                received = getattr(read, "received_at", None)
+                stamped = getattr(read, "stamp_at", None)
+                record["fresh_bid"] = _finite_or_none(getattr(rq, "bid", None))
+                record["fresh_ask"] = _finite_or_none(getattr(rq, "ask", None))
+                record["fresh_stamp"] = stamped.isoformat() if isinstance(stamped, dt.datetime) else None
+                record["received_at"] = received.isoformat() if isinstance(received, dt.datetime) else None
+            verdict = fresh_entry_quote(book_q, read, wall_now, bound)
+            record["fresh_age_s"] = _finite_or_none(verdict.age_s)
+            log.info("entry read (%s%s): %s chain row ask %s (age %s) -> read ask %s (age %s), %d request(s), %s ms, "
+                     "%s%s", mode, ", re-send" if resend else "", occ, record["book_ask"],
+                     record["book_quote_age_s"], record.get("fresh_ask"), record["fresh_age_s"], record["requests"],
+                     record["latency_ms"], verdict.status,
+                     "" if verdict.status == "usable" else f": {verdict.why}")
+            if verdict.status == "unusable":
+                why = (f"nothing was asked ({got.skipped})"
+                       if read is None and getattr(got, "skipped", None) else verdict.why)
+                return fallback(why)
+            if verdict.status == "no_market":
+                record["why"] = verdict.why
+                decision = RiskDecision(allowed=False, verdicts=[Verdict.fail("R3", f"{occ} {verdict.why}")])
+                text = (None if mode == "shadow" or resend else
+                        f"long_term: refused on the fresh quote: {occ}: {verdict.why}")
+                if mode == "shadow":
+                    record["fresh_allowed"], record["fresh_refusing"] = False, "R3"
+                    return _EntryRead("book", with_record(intent), record, why=verdict.why)
+                record["used"] = True
+                return _EntryRead("refuse", with_record(intent), record, decision=decision, note=text,
+                                  why=verdict.why)
+            fq = verdict.quote
+            record.update(usable=True, why="ok", drift=round(fq.ask - book_q.ask, 6),
+                          used=mode != "shadow")
+            cost = fq.ask * 100.0
+            new_lt = {**lt, "cost": cost, "spread_fraction": fq.spread_fraction,
+                      "quote_age_s": verdict.age_s, "quote_stamp": read.received_at.isoformat(),
+                      "carried": False}
+            fresh_intent = replace(
+                intent, legs=[replace(intent.legs[0], quote=fq)], limit_price=fq.ask,
+                profit_target=take_profit_fraction(self.config) * fq.ask * 100.0,
+                quote_age_s=float(verdict.age_s),
+                meta={**meta, "long_term": {**new_lt, "entry_read": record}})
+            ctx2 = self._rule_context(now, marks, snapshot, term=term, intent=fresh_intent,
+                                      tier_blocked=tier_blocked)
+            decision2 = evaluate(fresh_intent, ctx2)
+            codes = ";".join(decision2.reason_codes)
+            if mode == "shadow":
+                record["fresh_allowed"] = bool(decision2.allowed)
+                record["fresh_refusing"] = None if decision2.allowed else codes
+                return _EntryRead("book", with_record(intent), record, why="recorded only")
+            if not decision2.allowed:
+                shown = (f"ask ${fq.ask:.2f} read at {read.received_at.astimezone(ET):%H:%M:%S} ET, "
+                         f"chain row ask ${book_q.ask:.2f}, refused by {codes}")
+                return _EntryRead(
+                    "refuse", fresh_intent, record, decision=decision2, ctx=ctx2,
+                    note=None if resend else f"long_term: refused on the fresh quote: {occ}: {shown}",
+                    why=f"the fresh quote is refused by {codes}")
+            budget: float | None = None
+            if resend:
+                left2 = self.deadline_s - (time.monotonic() - started)
+                if left2 < EXIT_RETRY_MIN_LEFT_S:
+                    return _EntryRead("book", intent, record,
+                                      why=f"the read left {left2:.1f}s of the cycle, under the "
+                                          f"{EXIT_RETRY_MIN_LEFT_S:.1f}s a re-send needs")
+                go, budget, why_not = self._retry_submit_budget(left2)
+                if not go:
+                    return _EntryRead("book", intent, record, why=why_not)
+            return _EntryRead("fresh", fresh_intent, record, decision=decision2, ctx=ctx2, budget_s=budget)
+        except Exception as exc:
+            cause = f"{type(exc).__name__}: {exc}"
+            if cause not in _ENTRY_READ_FAULTS:
+                _ENTRY_READ_FAULTS.add(cause)
+                log.exception("entry read: %s", cause)
+            text = f"ENTRY READ FAILED: {occ}: {type(exc).__name__}"
+            record["why"] = f"a fault in the entry read ({type(exc).__name__})"
+            if fresh_intent is not None:
+                # A fresh intent exists and the rules could not judge it: the order would go out unjudged.
+                return _EntryRead("refuse", fresh_intent, record, fault=text, why=record["why"])
+            return _EntryRead("book", with_record(intent), record, fault=text, why=record["why"])
+
+    def _replace_priced_pair(self, result: CycleResult, new_intent: OrderIntent, decision: RiskDecision) -> None:
+        """Put ``(new_intent, decision)`` where this cycle's pair for the same ``long_term`` contract is, so the
+        record of the cycle (the prediction row, the refusal rows) says the decision ACTUALLY taken. The pair is
+        found by contract and strategy, newest first; with none, it is appended. Never raises."""
+        try:
+            occ = new_intent.legs[0].quote.occ_symbol
+            for index in range(len(result.priced_candidates) - 1, -1, -1):
+                old = result.priced_candidates[index][0]
+                if ((old.meta or {}).get("strategy") == LONG_TERM
+                        and old.legs[0].quote.occ_symbol == occ):
+                    result.priced_candidates[index] = (new_intent, decision)
+                    return
+            result.priced_candidates.append((new_intent, decision))
+        except Exception:
+            log.exception("entry read: the priced pair could not be replaced; the chain row's pair stays")
+
+    def _resend_not_sent(self, result: CycleResult, occ: str, why: str) -> None:
+        """A re-send that was queued or considered and not sent: one routine note with the reason, and the log."""
+        text = f"long_term: re-send not sent: {occ}: {why}"
+        result.errors.append(text)
+        log.info("%s", text)
+
+    def _queue_entry_resend(self, order: PlacedOrder, book_intent: OrderIntent, sent_intent: OrderIntent,
+                            record: dict, started: float, result: CycleResult, *, mode: str
+                            ) -> OrderIntent | None:
+        """LONG-TERM-ENTRY-READ (plan row 16, L-C2): the intent to send ONCE more after a ``long_term`` entry the
+        venue finished CANCELLED with no fill, or ``None``. **Never raises.** It reverses "cancelled, not chased"
+        (:meth:`_cancel_remainder`) for this one case, because the limit is struck from a fresh read.
+
+        Returned only in mode ``read_resend`` and only when ALL hold, asked in this order (each refusal is a
+        routine note ``long_term: re-send not sent: <why>``, except the first three, which are silent because
+        nothing was cancelled): the first order came back TERMINAL, CANCELLED, with no fill and no venue
+        refusal (a rejection, an expiry, a partial fill, an exception and an unconfirmed cancel never reach a
+        re-send: ``submit`` raises for the last, and ``_lost_order_on`` holds the contract); this was the first
+        attempt; it was priced off a usable fresh read; the cycle has :data:`EXIT_RETRY_MIN_LEFT_S` left; the
+        venue's order-detail window can hold the smallest re-send (:meth:`_retry_submit_budget`, the reading
+        the exit retry is gated on: the sandbox allows 30 calls per 60 s); and a SECOND LOOK at the first order
+        (``broker.get_order``) still shows it terminal, CANCELLED, with no fill. The returned intent is the
+        chain row's own intent with a marker; the loop takes it through every gate again (cool-offs, tier, a
+        fresh account state, a new read, a new ``evaluate``, a new key, the lost-order check, the budget).
+        At most :data:`LONG_TERM_ENTRY_RESENDS`: the marker makes a second pass a re-send, and a re-send never
+        queues another."""
+        try:
+            if mode != "read_resend" or (book_intent.meta or {}).get("strategy") != LONG_TERM:
+                return None
+            if LONG_TERM_ENTRY_RESENDS < 1 or isinstance((book_intent.meta or {}).get("entry_resend"), dict):
+                return None
+            if (not order.is_terminal or order.fills or order.status is not OrderStatus.CANCELLED
+                    or order.reject_reason):
+                return None
+            occ = book_intent.legs[0].quote.occ_symbol
+            if not (record.get("used") is True and record.get("usable") is True):
+                self._resend_not_sent(result, occ, "the first order was priced off the chain row, and a second "
+                                                   "order at a stale limit is not sent")
+                return None
+            left = self.deadline_s - (time.monotonic() - started)
+            if left < EXIT_RETRY_MIN_LEFT_S:
+                self._resend_not_sent(result, occ, f"{left:.1f}s of the {self.deadline_s:.0f}s cycle left, "
+                                                   f"under the {EXIT_RETRY_MIN_LEFT_S:.1f}s a re-send needs")
+                return None
+            go, _budget, why_not = self._retry_submit_budget(left)
+            if not go:
+                self._resend_not_sent(result, occ, why_not)
+                return None
+            try:
+                again = self.broker.get_order(order.order_id)
+            except Exception as exc:
+                self._resend_not_sent(result, occ, f"the second look at the first order failed "
+                                                   f"({type(exc).__name__})")
+                return None
+            if (again is None or not again.is_terminal or again.fills
+                    or again.status is not OrderStatus.CANCELLED):
+                shown = ("could not be read" if again is None else
+                         again.status.value + (" and holding a fill" if again.fills else ""))
+                self._resend_not_sent(result, occ, f"the second look shows the first order {shown}")
+                return None
+            return replace(book_intent, meta={**(book_intent.meta or {}),
+                                              "entry_resend": {"of": order.order_id,
+                                                               "first_limit": sent_intent.limit_price}})
+        except Exception:
+            log.exception("entry re-send: could not be queued; the next cycle re-proposes as it always did")
+            return None
 
     def _gate_first_on(self) -> bool:
         """Is the gate-first record on for this process? Strict on purpose, at the engine as well as at the doors

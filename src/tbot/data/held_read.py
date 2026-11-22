@@ -20,6 +20,7 @@ the instant it was received; ``None`` is "no age", which the exit rules read as 
 """
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import math
 from collections.abc import Mapping
@@ -29,8 +30,10 @@ from tbot.data.chain import OptionQuote
 
 __all__ = [
     "MAX_STAMP_AHEAD_S",
+    "EntryReadVerdict",
     "HeldRead",
     "HeldReadResult",
+    "fresh_entry_quote",
     "held_read_age_s",
 ]
 
@@ -109,3 +112,117 @@ def held_read_age_s(read: HeldRead | None, wall_now: dt.datetime) -> float | Non
     at = max(wall_now, read.received_at)
     age = max(0.0, (at - read.stamp_at).total_seconds())
     return age if math.isfinite(age) else None
+
+
+# ---------------------------------------------------------------------------------------------
+# LONG-TERM-ENTRY-READ (wave 3, plan row 16): the same read, judged for a BUY.
+@dataclass(frozen=True, slots=True)
+class EntryReadVerdict:
+    """What one read of the picked contract is worth to an ENTRY (LONG-TERM-ENTRY-READ).
+
+    ``status`` is one of three words. ``usable``: ``quote`` is the book's own quote with the read's bid, ask,
+    sizes and stamp, and ``age_s`` is the read's age at the decision. ``unusable``: nothing to price off (no
+    answer, another contract, no stamp, a stamp in the future, too old, not newer than the book's own row);
+    the caller falls back to the chain row. ``no_market``: the venue answered, with a fresh stamp, and the
+    answer is NOT a two-sided market (a zero or crossed bid or ask): the fresh evidence says there is nothing to
+    buy, so the caller refuses and never falls back to the stale ask. ``why`` says it in words. ``age_s`` is set
+    whenever a stamp could be dated (also for ``no_market``), else ``None``.
+    """
+
+    status: str
+    why: str
+    quote: OptionQuote | None = None
+    age_s: float | None = None
+    bid: float | None = None
+    ask: float | None = None
+
+
+def _stamp_age_s(read: HeldRead, wall_now: dt.datetime) -> float | None:
+    """The age of the venue's own stamp at ``wall_now``, by the rules of :func:`held_read_age_s` but with no
+    need for a mark (a one-sided answer has none). ``None`` when the stamp cannot be dated: no stamp, a naive
+    instant of any kind, a stamp more than :data:`MAX_STAMP_AHEAD_S` ahead of the receipt, or a number that is
+    not finite."""
+    if read.stamp_at is None:
+        return None
+    for instant in (read.stamp_at, read.received_at, wall_now):
+        if getattr(instant, "tzinfo", None) is None:
+            return None
+    if (read.stamp_at - read.received_at).total_seconds() > MAX_STAMP_AHEAD_S:
+        return None
+    age = max(0.0, (max(wall_now, read.received_at) - read.stamp_at).total_seconds())
+    return age if math.isfinite(age) else None
+
+
+def _two_sided(quote: OptionQuote) -> bool:
+    bid, ask = getattr(quote, "bid", None), getattr(quote, "ask", None)
+    return (isinstance(bid, (int, float)) and isinstance(ask, (int, float))
+            and math.isfinite(bid) and math.isfinite(ask) and bid > 0.0 and ask >= bid)
+
+
+def fresh_entry_quote(book_quote: OptionQuote, read: HeldRead | None, wall_now: dt.datetime,
+                      max_age_s: float) -> EntryReadVerdict:
+    """Judge one read of ``book_quote``'s contract for an ENTRY, and build the fresh quote from it.
+
+    Pure: no clock, no network, no import of a data source. ``wall_now`` is the instant the DECISION is made
+    (never the receipt), ``max_age_s`` the exits' own fresh-bid bound; a bound that is not a number refuses
+    everything (a missing bound is never an infinite one). Never raises.
+
+    **What is taken from the read, and what is not.** Only the bid, the ask, their sizes and the venue's stamp
+    (and ``fetched_at`` = the instant the answer was in hand, ``carried`` False). The book's open interest,
+    greeks, volume and last stay: a read row is not a listing row, R3 needs the book's known open interest and R4
+    the book's delta. The result is one quote with fields from two instants; both instants travel on the order
+    (``meta.long_term.entry_read``). ``fetched_at`` is documented as the START of a read: here it is the moment
+    the answer arrived, up to the read's timeout (5 s) later.
+
+    **Newer than the book, or not used.** A read whose stamp is older than the book row's own ``quoted_at`` is the
+    same book or an older one: it is not fresher, so it is unusable (the exit requote's rule).
+    """
+    try:
+        occ = book_quote.occ_symbol
+        if read is None:
+            return EntryReadVerdict("unusable", "the venue did not answer for it")
+        if read.occ_symbol != occ or (read.quote is not None and read.quote.occ_symbol != occ):
+            return EntryReadVerdict(
+                "unusable", f"the answer was for another contract "
+                            f"({getattr(read.quote, 'occ_symbol', None) or read.occ_symbol})")
+        if read.quote is None:
+            return EntryReadVerdict("unusable", read.gap or "the venue returned no row for this contract")
+        if not isinstance(max_age_s, (int, float)) or isinstance(max_age_s, bool) \
+                or not math.isfinite(max_age_s) or max_age_s < 0:
+            return EntryReadVerdict("unusable", "no usable age bound")
+        age = _stamp_age_s(read, wall_now)
+        bid, ask = getattr(read.quote, "bid", None), getattr(read.quote, "ask", None)
+        if not _two_sided(read.quote):
+            if age is not None and age <= max_age_s:
+                return EntryReadVerdict(
+                    "no_market", f"the read shows no two-sided market (bid {bid}, ask {ask})",
+                    age_s=age, bid=bid if isinstance(bid, (int, float)) else None,
+                    ask=ask if isinstance(ask, (int, float)) else None)
+            return EntryReadVerdict(
+                "unusable", read.gap or "the answer is not a two-sided market and its stamp cannot be "
+                                        "shown to be fresh")
+        if read.mark is None or read.gap is not None:
+            return EntryReadVerdict("unusable", read.gap or "the reader gave the answer no mark")
+        age = held_read_age_s(read, wall_now)
+        if age is None:
+            return EntryReadVerdict(
+                "unusable", "the quote's stamp is missing, or ahead of this machine's clock by more than "
+                            "the bound, so its age is unknown")
+        if age > max_age_s:
+            return EntryReadVerdict(
+                "unusable", f"its stamp is {age:.0f}s old, past the {max_age_s:.0f}s the exits accept",
+                age_s=age)
+        held = getattr(book_quote, "quoted_at", None)
+        if (held is not None and getattr(held, "tzinfo", None) is not None
+                and read.stamp_at is not None and read.stamp_at < held):
+            return EntryReadVerdict(
+                "unusable", "the read's stamp is older than the chain row's own, so it is not newer",
+                age_s=age)
+        quote = dataclasses.replace(
+            book_quote, bid=float(read.quote.bid), ask=float(read.quote.ask),
+            bid_size=read.quote.bid_size, ask_size=read.quote.ask_size,
+            quoted_at=read.stamp_at, fetched_at=read.received_at, carried=False)
+        return EntryReadVerdict("usable", "ok", quote=quote, age_s=age,
+                                bid=float(read.quote.bid), ask=float(read.quote.ask))
+    except Exception as exc:                      # a judge that raises must never raise into a cycle
+        return EntryReadVerdict("unusable", f"the read could not be judged ({type(exc).__name__})")
