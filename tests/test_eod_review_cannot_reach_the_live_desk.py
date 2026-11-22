@@ -17,6 +17,10 @@ import pathlib
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "tbot"
 NEW_MODULE = "tbot.research.eod_review"
+REVIEW_MODULES = (NEW_MODULE, "tbot.research.eod_review_entry_rows")
+"""The review and the modules that hold its lines (L3-6, 21 Nov 2026). ``_under(name, prefix)`` is
+``name == prefix or name.startswith(prefix + ".")``, so a module called ``eod_review_entry_rows`` is NOT under
+``tbot.research.eod_review``: each is named here, or the guard would not cover it."""
 
 LIVE_ORDER_PATH = (
     "tbot.engine", "tbot.risk", "tbot.paper_trading.risk", "tbot.broker", "tbot.capital", "tbot.money",
@@ -56,6 +60,8 @@ def _sources():
 
 def test_the_review_module_exists_beside_the_other_research_tools():
     assert (SRC / "research" / "eod_review.py").exists()
+    for module in REVIEW_MODULES[1:]:
+        assert (SRC / "research" / (module.rsplit(".", 1)[1] + ".py")).exists(), module
 
 
 def test_no_live_order_module_imports_the_eod_review_directly():
@@ -64,7 +70,7 @@ def test_no_live_order_module_imports_the_eod_review_directly():
         if not any(_under(name, prefix) for prefix in NEVER_IMPORT_IT):
             continue
         for module, line in _imports(path):
-            if _under(module, NEW_MODULE):
+            if any(_under(module, review) for review in REVIEW_MODULES):
                 offenders.append(f"{name}:{line} imports {module}")
     assert not offenders, "\n".join(offenders)
 
@@ -83,7 +89,7 @@ def test_no_live_order_module_transitively_imports_the_eod_review():
                 continue
             seen.add(cur)
             for nxt in graph.get(cur, ()):
-                if _under(nxt, NEW_MODULE):
+                if any(_under(nxt, review) for review in REVIEW_MODULES):
                     return True
                 stack.append(nxt)
         return False
@@ -96,5 +102,15 @@ def test_no_live_order_module_transitively_imports_the_eod_review():
 def test_the_review_imports_no_order_submit_and_no_settings_write():
     forbidden = ("tbot.broker", "tbot.storage.config_sync", "tbot.capital", "tbot.engine", "tbot.web.api",
                  "tbot.app")
-    for module, line in _imports(SRC / "research" / "eod_review.py"):
-        assert not any(_under(module, f) for f in forbidden), f"eod_review:{line} imports {module}"
+    for review in REVIEW_MODULES:
+        for module, line in _imports(SRC / "research" / (review.rsplit(".", 1)[1] + ".py")):
+            assert not any(_under(module, f) for f in forbidden), f"{review}:{line} imports {module}"
+
+
+def test_the_entry_rows_module_reached_the_live_desk():
+    """The new review module is read by the review only: no order module imports them, and they import
+    neither the engine, the broker, the app nor the dashboard (checked above for every module in
+    ``REVIEW_MODULES``; this names it so a rename cannot drop it from the guard)."""
+    assert "tbot.research.eod_review_entry_rows" in REVIEW_MODULES
+    for module in REVIEW_MODULES[1:]:
+        assert not any(_under(module, prefix) for prefix in NEVER_IMPORT_IT), module
