@@ -356,6 +356,13 @@ NORMAL_CYCLE_NOTES = (
     "long_term: not ordered, ",
     "long_term: no order, ",
     "long_term: no contract",
+    # LONG-TERM-ENTRY-READ (wave 3, plan row 16): the four routine notes of the entry read and its one
+    # re-send, in the same order as tbot.engine.ROUTINE_CYCLE_NOTES. Each is read off its producer by
+    # tests/test_long_term_entry_read_notes.py. The fault text ENTRY READ FAILED: is NOT listed: red on purpose.
+    "long_term: entry read gave nothing, priced off the chain row",
+    "long_term: refused on the fresh quote",
+    "long_term: re-send after a cancel with no fill",
+    "long_term: re-send not sent",
 )
 """Entries the engine records on ``CycleResult.errors`` that are not failures.
 
@@ -9714,8 +9721,9 @@ def _earnings_blackout_detail(cfg: Mapping[str, Any], rows_table: Mapping[str, A
 # ---- the string modes of the Switches page (P-14, RULES-13, 21 Nov 2026) ----
 
 _MODE_KEYS = ("long_term_mode", "opening_drive_mode", "macd_rsi_mode", "signal_desk_mode", "held_read_mode",
-              "held_watch_mode", "exit_trend_mode", "chart_gate_mode", "earnings_blackout_mode")
-"""The nine string settings the Switches page listed none of. ``tests/test_p21w2_switch_string_modes.py`` fails the
+              "held_watch_mode", "exit_trend_mode", "chart_gate_mode", "earnings_blackout_mode",
+              "long_term_entry_read_mode")
+"""The ten string settings the Switches page listed none of. ``tests/test_p21w2_switch_string_modes.py`` fails the
 build when ``config_table.FORMATS`` gains a mode that is not here."""
 
 
@@ -9726,7 +9734,8 @@ def _mode_legal() -> dict[str, tuple[str, ...]]:
             "macd_rsi_mode": tuple(c.PROPOSER_TIER_MODES), "signal_desk_mode": tuple(c.PROPOSER_TIER_MODES),
             "held_read_mode": tuple(c.HELD_READ_MODES), "held_watch_mode": tuple(c.HELD_WATCH_MODES),
             "exit_trend_mode": tuple(c.TREND_MODES), "chart_gate_mode": tuple(c.CHART_GATE_MODES),
-            "earnings_blackout_mode": tuple(c.EARNINGS_BLACKOUT_MODES)}
+            "earnings_blackout_mode": tuple(c.EARNINGS_BLACKOUT_MODES),
+            "long_term_entry_read_mode": tuple(c.LONG_TERM_ENTRY_READ_MODES)}
 
 
 _MODE_LEGAL: dict[str, tuple[str, ...]] = _mode_legal()
@@ -9735,10 +9744,11 @@ _MODE_LEGAL: dict[str, tuple[str, ...]] = _mode_legal()
 _MODE_ROLLBACK: dict[str, str | None] = {
     "long_term_mode": None, "opening_drive_mode": "shadow", "macd_rsi_mode": "shadow",
     "signal_desk_mode": "shadow", "held_read_mode": "off", "held_watch_mode": "off", "exit_trend_mode": "off",
-    "chart_gate_mode": "veto", "earnings_blackout_mode": "full"}
+    "chart_gate_mode": "veto", "earnings_blackout_mode": "full", "long_term_entry_read_mode": "off"}
 """The documented way back for each mode (the dated entries of CLAUDE.md sections 3 to 7): ``shadow`` for the three
 strategies that ship in shadow, ``off`` for the held reads and the chart-reading exit, ``full`` for the earnings
-blackout, and ``veto`` for the chart gate (``config.py``: "The one row back is `chart_gate_mode` veto";
+blackout, ``off`` for the long_term entry read (LONG-TERM-ENTRY-READ; ``read`` and ``shadow`` are steps down, not the
+way back), and ``veto`` for the chart gate (``config.py``: "The one row back is `chart_gate_mode` veto";
 ``docs/chart-gate.md``). ``record`` is the paper default, so a line that said ``record`` changed nothing (W2).
 ``long_term_mode`` has NO way back through this key: ``shadow`` would STOP paper trading of ``long_term``; its
 rollback is four other rows (``config.LONG_TERM_ROLLBACK``), said in ``rollback_note``."""
@@ -9764,7 +9774,12 @@ _MODE_WHAT: dict[str, str] = {
                        "veto: a disagreeing or unreadable chart is refused. chart_gate_enabled is the master "
                        "switch: false is off whatever this mode says (the boolean row above).",
     "earnings_blackout_mode": "full: R17 refuses every new position inside the earnings window. same_day: R17 "
-                              f"allows a same-day entry for {SAME_DAY_SCOPE} (paper only)."}
+                              f"allows a same-day entry for {SAME_DAY_SCOPE} (paper only).",
+    "long_term_entry_read_mode": "off: a long_term entry is priced off the chain row, as before. shadow: the "
+                                "contract is read fresh and the read is recorded, and nothing is decided on it. "
+                                "read: the entry is priced off a fresh read of the chosen contract and every risk "
+                                "rule judges that price again. read_resend: read, and a cancelled entry that filled "
+                                "nothing is sent once more at a new fresh read. A prod profile always runs off."}
 
 _MODE_VALUE_SAYS: dict[str, dict[str, str]] = {
     "long_term_mode": {
@@ -9799,7 +9814,15 @@ _MODE_VALUE_SAYS: dict[str, dict[str, str]] = {
         "veto": "a disagreeing or unreadable chart refuses the entry."},
     "earnings_blackout_mode": {
         "full": "R17 refuses every new position inside the earnings window.",
-        "same_day": f"R17 allows a same-day entry for {SAME_DAY_SCOPE} (paper only)."}}
+        "same_day": f"R17 allows a same-day entry for {SAME_DAY_SCOPE} (paper only)."},
+    "long_term_entry_read_mode": {
+        "off": "a long_term entry is priced off the chain row, as before; no entry read is sent.",
+        "shadow": "the chosen contract is read fresh and the read is recorded; the order is still priced off the "
+                  "chain row.",
+        "read": "the entry is priced off a fresh read of the chosen contract, and every risk rule judges that "
+                "price again; a failed read falls back to the chain row.",
+        "read_resend": "read, and a cancelled entry that filled nothing is sent once more at a new fresh read "
+                       "(the paper default)."}}
 """What each legal value of each mode does, in the words of the dated entries, so a line the page offers never
 changes more than it says (W2). ``tests/test_p21w2_switch_string_modes.py`` fails when a legal value has no line."""
 
