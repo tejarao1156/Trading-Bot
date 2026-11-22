@@ -518,6 +518,18 @@ def test_the_outcome_sent_nothing_behind_a_wait():
     assert out.sent == 0 and out.failed is False and api.times == []
 
 
+def test_a_restart_remembered_a_rate_limit_wait():
+    """The wait and the episode are in memory only: a new reader (a restart) starts with the held gate open. The shared
+    rate ledger still carries the vendor's window (the builder's limiter, not this class); a restart inside a 429 wait
+    may send one request into it, the class of risk N11 names (said in the CLAUDE.md entry)."""
+    q, _api, _clock = _on(lambda n, c: _rate_limited())
+    q.held_snapshot(_symbols(1))
+    assert q.held_hold_reason() is not None
+    fresh, _api2, _clock2 = _on(lambda n, c: None)
+    assert fresh.held_hold_reason() is None and fresh.held_status_words() is None
+    assert fresh._held_429_streak == 0 and fresh._held_rate_limit_until is None
+
+
 # ============================================================ robustness
 def test_the_held_gate_raised_inside_a_cycle(monkeypatch):
     """An unreadable state is a reason to wait, never an exception (a cycle never raises)."""
