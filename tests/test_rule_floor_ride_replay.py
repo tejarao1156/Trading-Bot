@@ -8,6 +8,7 @@ Every test is named after a mistake the rung could make.
 """
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 from types import SimpleNamespace
 
@@ -270,3 +271,65 @@ def test_the_carry_state_of_a_floor_ride_rule_read_under_the_old_lot_fields(tmp_
                   "closed_at", "closed_session", "exit_bid", "exit_reason", "exit_detail", "sell_fees",
                   "price_basis", "entry_spot", "peak_bid"}
     assert set(replay.Lot.__dataclass_fields__) == old_fields
+
+
+def _carried_world(tmp_path):
+    """Two nights: the first night's lots cannot be flattened (their contracts stop printing at 11:20), the second
+    night prints them at +29% from its first row and then falls back to the entry price."""
+    from tests._rule_replay_support import chain, rising_open
+    from tests.test_rule_replay_session import D1, D2, EVERY, World, _open
+    world = World(tmp_path)
+    up = rising_open() + [rising_open()[-1]] * 330
+    world.path(D1, up)
+    world.path(D2, [up[-1] + 0.001 * i for i in range(390)])
+    for m in EVERY:
+        at = _open(D1) + dt.timedelta(minutes=m, seconds=2)
+        rows = chain(at)
+        if m > 100:
+            rows = [q for q in rows if not (q.expiry == EXPIRY and q.right == "C" and q.strike in (395.0, 400.0))]
+        world.quotes += rows
+    world.book(D2, EVERY, scale=_hump(1.30, up=(0, 1), hold_until=50, down_end=80, bottom=1.0))
+    world.write()
+    return world, D1, D2
+
+
+def _carried_first_exit(tmp_path, *, max_hold_minutes: int | None):
+    """The exit of the lowest-numbered lot carried from night one, as night two sold it."""
+    world, d1, d2 = _carried_world(tmp_path)
+    plan = _plan(rungs=RIDE)
+    if max_hold_minutes is not None:
+        plan = dataclasses.replace(plan, exit=dataclasses.replace(plan.exit, max_hold_minutes=max_hold_minutes))
+    state = replay.CarryState()
+    key = replay.rule_key(plan)
+    one = replay.replay_session(world.freeze(d1), [plan], state).rules[key]
+    assert one.lots_open_at_end and not one.judged, "the fixture is wrong: the first night's lots must be carried"
+    carried = {lot.lot_no for lot in state.rule(key).open_lots}
+    two = replay.replay_session(world.freeze(d2), [plan], state).rules[key]
+    closed = {lot["lot_no"]: lot for lot in [*two.lots_closed, *two.lots_not_counted]}
+    assert carried <= set(closed), "the fixture is wrong: the carried lots must sell on the second night"
+    first = closed[min(carried)]
+    assert first["opened_session"] != d2.isoformat()
+    return first["exit_reason"]
+
+
+def test_a_carried_lot_rode_past_the_target_on_a_peak_it_never_saw(tmp_path):
+    """S6 and mutant M10 of the 22 Nov review, through the real path (``replay_session`` builds the lot's context
+    and sets ``ride_known`` itself; every other replay test sets it by hand). A lot carried in has no peak, so the
+    ride's peak is unknown and the rung falls back to the fixed +15% target: sold at its first fresh bid (+29%) as
+    ``long_term_target``. With ``ride_known`` true for a carried lot the ride armed on that bid and the lot sold
+    later, for another reason.
+
+    **A finding of the fix round, said here so nobody tries the reviewer's fixture as written.** For a rule the
+    validator accepts the carried lot never reaches this code: ``overnight`` false needs ``max_hold_minutes`` of at
+    most one session, and ``long_term_exits.decide`` checks the max-hold ceiling BEFORE the take-profit (the next
+    test). So ``ride_known`` is defence in depth for a plan the validator would refuse, and this test reaches it
+    with a plan whose max hold is replaced after validation (45 days), which no rule file can say."""
+    assert _carried_first_exit(tmp_path, max_hold_minutes=64800) == "long_term_target"
+
+
+def test_a_validated_floor_ride_rule_sold_a_carried_lot_on_the_target(tmp_path):
+    """The other half of the finding, for a rule a file CAN say: the carried lot is sold by the max-hold ceiling
+    before the target is read, so the ride cannot arm on a peak it never saw."""
+    plan = _plan(rungs=RIDE)
+    assert plan.exit.max_hold_minutes <= 390 and plan.exit.overnight is False
+    assert _carried_first_exit(tmp_path, max_hold_minutes=None) == "long_term_max_hold"
