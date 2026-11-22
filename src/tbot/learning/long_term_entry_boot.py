@@ -145,13 +145,14 @@ def _mode_source(key: str, config: Mapping[str, Any], built_in: Mapping[str, Any
 
 def report_long_term_entry_read(config: Mapping[str, Any], built_in: Mapping[str, Any],
                                 rows: Mapping[str, Any], env: Mapping[str, str] | None,
-                                reader_built: bool | None = None) -> list[str]:
+                                reader_built: bool | None = None, read_only: bool = False) -> list[str]:
     """Log, at INFO, one line: the entry read's mode, its source, what it does and how to put it back
     (LONG-TERM-ENTRY-READ, wave 3, plan row 16). At ERROR when a mode that needs the reader runs without one.
 
     The first four arguments are those of ``report_long_term_same_day``. ``reader_built`` says whether the
-    process holds the in-cycle reader the read needs (``None``: not said). Returns the lines it logged.
-    Never raises: this runs in ``build``."""
+    process holds the in-cycle reader the read needs (``None``: not said). ``read_only`` says this is a reporting
+    process (``--status``, ``--lab``): it builds no reader on purpose, so the missing reader is said at INFO and
+    is not an error (review S4 of 22 Nov 2026). Returns the lines it logged. Never raises: this runs in ``build``."""
     try:
         mode = config.get(ENTRY_READ_KEY)
         source = _mode_source(ENTRY_READ_KEY, config, built_in, rows, env)
@@ -186,11 +187,13 @@ def report_long_term_entry_read(config: Mapping[str, Any], built_in: Mapping[str
         cost = ("Cost: one option-snapshot request per allowed entry candidate each cycle, counted on the "
                 "shared request window (none when a breaker is open or the window is full); a re-send adds "
                 "one more request and one order-detail read.")
-        line = (f"long_term: entry read ON, {mode}. {what} {cost} Paper only, NOT a measured edge: a prod "
+        reporting = (" This is a reporting process: it builds no in-cycle reader and sends no request; the "
+                     "running service reads." if reader_built is False and read_only else "")
+        line = (f"long_term: entry read ON, {mode}.{reporting} {what} {cost} Paper only, NOT a measured edge: a prod "
                 f"profile keeps it off. {way_back} {values}")
         log.info("%s", line)
         lines = [line]
-        if reader_built is False:
+        if reader_built is False and not read_only:
             problem = (f"long_term: entry read is {mode} but this process holds no in-cycle reader (a reporting "
                        f"process, no Webull chain builder, or a prod profile): the entry is priced off the "
                        f"chain row exactly as with the mode off.")

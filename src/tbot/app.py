@@ -13405,7 +13405,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     entry_reader = _build_entry_reader(config, webull_chain_builder, measured_quotes, exit_rules,
                                        read_only=read_only)
     report_long_term_entry_read(config, _built_in, _settings_rows, _merged_env,
-                                reader_built=entry_reader is not None)
+                                reader_built=entry_reader is not None, read_only=read_only)
     # N16: the Sell fast lane's own boot line (ON, or OFF and why), right after the read it depends on.
     _report_manual_close_fast_lane(config, _built_in, _settings_rows, _merged_env,
                                    reader_present=held_reader is not None, read_only=read_only,
