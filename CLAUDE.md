@@ -3753,12 +3753,12 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   22 Nov 2026 at 02:25 ET). **The operator's words (Eastern time, copied from the session transcript on 22 Nov
   2026).** 21 Nov 2026, 18:28:57 ET: "Apart from it, whatever you have told, everything is good. You can start on the
   remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents."
-  19:55:32 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
+  19:55:28 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
   "once ur confident start until all are done". 23:33:15 ET: "continue and start on items now". 22 Nov 2026,
   02:29:56 ET: "Try completing bottle. I have approved and everything." **Readings, said plainly.** (1) The 18:28:57
   ET words answer a table of plan rows; `docs/BUILD-STATUS.md` reads "everything is good" as taking the bot's advice
   on every row he did not hold (he held rows 20, 46, 49, Q12, the VIX row and row 52). That is a reading, not his word
-  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:32 and 20:01:05 ET are read as one pipeline per
+  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:28 and 20:01:05 ET are read as one pipeline per
   feature: a research brief that ends "confident to build: yes", then the build, an adversarial review, a fix round,
   an independent verifier and the join. (4) 23:33:15 ET is read as the resume after his safe stop of 21:50 ET, and
   02:29:56 ET as: keep working through the night with every gate ("bottle" is read as speech to text). No gate was
