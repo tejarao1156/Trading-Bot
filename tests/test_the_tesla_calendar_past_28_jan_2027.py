@@ -46,9 +46,12 @@ from tbot.data.events import (
     deliveries_coverage,
     earnings_coverage,
     is_in_event_window,
+    next_scheduled,
     same_day_cutoff,
+    upcoming_events,
 )
-from tbot.market_calendar import ET, is_trading_day
+from tbot.market_calendar import ET, is_trading_day, session_for
+from tbot.risk.exits import PRE_RELEASE_DAYS, ExitRules, event_aware_rules
 from tbot.risk.rules import r17_no_premium_across_earnings
 from tests.test_risk_rules import ctx, quote, single_leg
 from tests.test_the_q3_earnings_date_stayed_a_guess_after_tesla_announced_it import (
@@ -207,15 +210,45 @@ def test_the_q1_2027_rows_are_unconfirmed_guesses_with_their_own_source():
     assert "Wednesday" in Q1_EARNINGS.source or "Wed" in Q1_EARNINGS.source
 
 
+def _flatten_minutes(schedule, start: dt.date, end: dt.date) -> dict[dt.date, float]:
+    """``close_before_end_min`` the exit ladder uses at 15:35 on each session from ``start`` to
+    ``end``, read from the real ``event_aware_rules`` with the schedule handed in."""
+    base = ExitRules()
+    out: dict[dt.date, float] = {}
+    day = start
+    while day <= end:
+        if is_trading_day(day):
+            now = dt.datetime(day.year, day.month, day.day, 15, 35, tzinfo=ET)
+            out[day] = event_aware_rules(now, base, schedule).close_before_end_min
+        day += dt.timedelta(days=1)
+    return out
+
+
 def test_the_q1_rows_change_no_answer_before_the_q4_guess_passes():
     """Fact 17 of the wave-3 map: the lead-time warning, the 'contract lives through the event'
     half of R17 and the cliff all read the NEXT row of a kind, which stays Q4. So with and without
-    the two Q1 rows every answer is the same up to the minute each Q4 row passes."""
+    the two Q1 rows the coverage answers are the same up to the minute each Q4 row passes, and no
+    R17 answer differs before a Q1 window opens.
+
+    **That is not "nothing changes".** REVIEW R1: three other readers of the same rows move, all
+    on the safe side, and this test pins each of them:
+
+    * the session-end flatten (``event_aware_rules``, ``risk/exits.py``) starts 10 minutes earlier
+      (20 becomes 30 minutes before the close) on the one or two sessions before a release and on
+      the day of an after-the-close report: five sessions, Wed 31 Mar, Thu 1 Apr, Mon 19, Tue 20
+      and Wed 21 Apr 2027. None is before the Q4 report;
+    * ``next_scheduled`` (read by ``Engine._next_tesla_event_date``, the ``long_term`` event
+      flatten) answers ``None`` after the Q4 report on the old list and the Q1 deliveries guess
+      on the new one: the event flatten reads a guessed date from 28 Jan 2027;
+    * ``upcoming_events`` (the page's ``/api/news`` list, a fixed number of days ahead) shows the
+      Q1 deliveries guess from that many days before it (3 Dec 2026), with ``confirmed`` false.
+    """
     _need_the_q1_rows()
     with_q1 = list(TSLA_SCHEDULE)
     without_q1 = _without(with_q1, *Q1_NAMES)
+    start = dt.date(2026, 11, 21)
     for kind, last in (("earnings", Q4_EARNINGS.when), ("deliveries", Q4_DELIVERIES.when)):
-        t = _at(dt.date(2026, 11, 21), 0, 0)
+        t = _at(start, 0, 0)
         while t <= last:
             a = (fn := earnings_coverage if kind == "earnings" else deliveries_coverage)(
                 t, with_q1, quiet=True)
@@ -226,12 +259,77 @@ def test_the_q1_rows_change_no_answer_before_the_q4_guess_passes():
             t += dt.timedelta(hours=1)
     # The windows: nothing before the first Q1 window opens (Fri 2 Apr 09:01) answers differently.
     first_q1_window = min(Q1_DELIVERIES.window()[0], Q1_EARNINGS.window()[0])
-    t = _at(dt.date(2026, 11, 21), 0, 0)
+    t = _at(start, 0, 0)
     while t < first_q1_window:
         a = is_in_event_window(t, schedule=with_q1 + MACRO_SCHEDULE)
         b = is_in_event_window(t, schedule=without_q1 + MACRO_SCHEDULE)
         assert (a and a.name) == (b and b.name), t
         t += dt.timedelta(hours=1)
+
+    # R1, the flatten. The sessions that differ are derived from the rows and the rule's own
+    # `PRE_RELEASE_DAYS`: a day one or two calendar days before a Q1 release, and the release
+    # day itself when the report lands at or after that day's close.
+    q4_day = Q4_EARNINGS.when.astimezone(ET).date()
+    end = Q1_EARNINGS.when.astimezone(ET).date() + dt.timedelta(days=3)
+    flat_with = _flatten_minutes(with_q1, start, end)
+    flat_without = _flatten_minutes(without_q1, start, end)
+    differs = sorted(d for d in flat_with if flat_with[d] != flat_without[d])
+    expected = set()
+    for row in (Q1_EARNINGS, Q1_DELIVERIES):
+        release = row.when.astimezone(ET).date()
+        for d in flat_with:
+            lead = (release - d).days
+            session = session_for(release)
+            after_close = session is not None and row.when >= session.close
+            if lead in PRE_RELEASE_DAYS or (lead == 0 and after_close):
+                expected.add(d)
+    assert differs == sorted(expected), (differs, sorted(expected))
+    assert all(d > q4_day for d in differs), "a Q1 row moved the flatten before the Q4 report"
+    base_minutes = ExitRules().close_before_end_min
+    for d in differs:
+        assert flat_without[d] == base_minutes
+        assert flat_with[d] == base_minutes + ExitRules().pre_release_extra_flatten_min
+    # The shipped guess, typed: it moves with the rows (the April edit changes it).
+    assert differs == [dt.date(2027, 3, 31), dt.date(2027, 4, 1), dt.date(2027, 4, 19),
+                       dt.date(2027, 4, 20), dt.date(2027, 4, 21)], differs
+
+    # R1, the next-event readers. Equal up to the Q4 report; after it the old list has no next
+    # event and the new one has the Q1 deliveries guess (which `long_term`'s event flatten reads).
+    t = _at(start, 0, 0)
+    while t <= Q4_EARNINGS.when:
+        a, b = next_scheduled(t, schedule=with_q1), next_scheduled(t, schedule=without_q1)
+        assert (a and a.name) == (b and b.name), t
+        t += dt.timedelta(hours=1)
+    after_q4 = Q4_EARNINGS.when + dt.timedelta(minutes=1)
+    first_q1 = min((Q1_EARNINGS, Q1_DELIVERIES), key=lambda e: e.when)
+    assert next_scheduled(after_q4, schedule=without_q1) is None
+    assert next_scheduled(after_q4, schedule=with_q1) is first_q1
+    from tbot import engine as engine_module
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(engine_module, "TSLA_SCHEDULE", with_q1)
+        before = engine_module.Engine._next_tesla_event_date(Q4_EARNINGS.when - dt.timedelta(days=1))
+        after = engine_module.Engine._next_tesla_event_date(after_q4)
+        mp.setattr(engine_module, "TSLA_SCHEDULE", without_q1)
+        old_before = engine_module.Engine._next_tesla_event_date(
+            Q4_EARNINGS.when - dt.timedelta(days=1))
+        old_after = engine_module.Engine._next_tesla_event_date(after_q4)
+    assert before == old_before and old_after is None
+    assert after == first_q1.when.astimezone(ET).date()
+
+    # R1, the page list. How many days ahead `/api/news` looks is read from the API's own source.
+    api_text = (EVENTS_FILE.parent.parent / "web" / "api.py").read_text(encoding="utf-8")
+    days = int(re.search(r"upcoming_events\(now, days=(\d+)\)", api_text).group(1))
+    appears = Q1_DELIVERIES.when - dt.timedelta(days=days)
+    t = _at(start, 0, 0)
+    while t < appears:
+        a = [e.name for e in upcoming_events(t, days=days, schedule=with_q1)]
+        b = [e.name for e in upcoming_events(t, days=days, schedule=without_q1)]
+        assert a == b, t
+        t += dt.timedelta(hours=1)
+    listed = [e for e in upcoming_events(appears, days=days, schedule=with_q1)]
+    assert Q1_DELIVERIES in listed and Q1_DELIVERIES.confirmed is False
+    assert Q1_DELIVERIES.name not in [e.name for e in upcoming_events(
+        appears, days=days, schedule=without_q1)]
 
 
 def test_the_same_day_allowance_was_not_renewed_for_the_q1_report():
