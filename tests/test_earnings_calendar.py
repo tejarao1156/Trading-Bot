@@ -65,6 +65,17 @@ def single_leg(**kw) -> OrderIntent:
 
 
 # ------------------------------------------------- the calendar running out
+def _well_after_the_last_earnings_row() -> dt.datetime:
+    """A morning thirty days after the LAST earnings row of the shipped list, so it sits past
+    the end of the list and outside every window the list opens (the window ends one day after
+    its row). These two tests typed 21 Apr 2027 11:00 as "after the list ends", which was true
+    while the list ended on 27 Jan 2027 and became the morning of the Q1 2027 report's own
+    window when W3-CAL C3-1 added that row: R17 then refused for the window, not the calendar.
+    Derived, so the next quarterly refresh does not move it."""
+    last = max(e.when for e in TSLA_SCHEDULE if e.kind == "earnings")
+    return (last + dt.timedelta(days=30)).replace(hour=11, minute=0)
+
+
 def test_r17_refuses_everything_once_the_earnings_calendar_has_run_out():
     """The failure that was live: a hard-coded list with no expiry guard.
 
@@ -79,8 +90,8 @@ def test_r17_refuses_everything_once_the_earnings_calendar_has_run_out():
 
     Refusing is the conservative direction and it is the one that gets noticed.
     """
-    after = dt.datetime(2027, 4, 21, 11, 0, tzinfo=ET)
-    intent = single_leg(quote=quote(expiry=dt.date(2027, 5, 21)))
+    after = _well_after_the_last_earnings_row()
+    intent = single_leg(quote=quote(expiry=after.date() + dt.timedelta(days=30)))
     v = r17_no_premium_across_earnings(intent, ctx(now=after, asof=after.date()))
     assert not v.passed, "an exhausted calendar must refuse, not wave everything through"
     assert "calendar" in v.detail
@@ -417,9 +428,9 @@ def test_r17_hands_the_operator_the_whole_reason_it_has_stopped():
     carrying them they are fields nobody reads, which is the defect CLAUDE.md
     names: built, tested and never called.
     """
-    after = dt.datetime(2027, 4, 21, 11, 0, tzinfo=ET)
+    after = _well_after_the_last_earnings_row()
     v = r17_no_premium_across_earnings(
-        single_leg(quote=quote(expiry=dt.date(2027, 5, 21))),
+        single_leg(quote=quote(expiry=after.date() + dt.timedelta(days=30))),
         ctx(now=after, asof=after.date()))
     assert not v.passed
     assert earnings_coverage(after).gap in v.detail

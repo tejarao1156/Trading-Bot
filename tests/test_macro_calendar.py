@@ -405,8 +405,15 @@ def test_the_2027_rows_block_no_time_before_27_jan_2027():
 
 
 def test_the_company_calendar_is_unchanged():
-    """The macro work must not have moved Tesla's own dates."""
-    assert len(TSLA_SCHEDULE) == 4
+    """The macro work must not have moved Tesla's own dates.
+
+    This pinned ``len(TSLA_SCHEDULE) == 4``. W3-CAL C3-1 added two unconfirmed Q1 2027 rows, and
+    every quarterly refresh adds one more, so a count would go red on each of them. What it
+    guarded is that the four rows of the 21 Nov 2026 list are still there, each by name, and that
+    the list holds company events only. Both are checked; the count is not."""
+    names = {e.name for e in TSLA_SCHEDULE}
+    assert {"Q3 2026 deliveries", "Q3 2026 earnings", "Q4 2026 deliveries",
+            "Q4 2026 earnings"} <= names
     assert {e.kind for e in TSLA_SCHEDULE} == {"earnings", "deliveries"}
     for e in TSLA_SCHEDULE:
         start, end = e.window()

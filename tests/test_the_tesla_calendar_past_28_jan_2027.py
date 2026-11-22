@@ -1,0 +1,504 @@
+"""W3-CAL C3-1: Tesla's event calendar past Thu 28 Jan 2027.
+
+The list ends in two guesses, ``Q4 2026 deliveries`` and ``Q4 2026 earnings`` (Wed 27 Jan 2027
+16:05 ET), and the coverage code (``_schedule_coverage``) will not step over an unconfirmed row
+that has passed. So the earnings calendar goes blind at the minute of that guess, and R17 refuses
+every new position from Thu 28 Jan 2027 16:06 ET, with or without a row after it. Evidence:
+``docs/audit/research/calendar-refresh-2026-11-21.md`` section 1.1 (a read-only probe, 21 Nov 2026).
+
+What this file pins, and what it does not:
+
+* The two ``Q1 2027`` rows exist, as guesses, with their own sources. They exist so that the
+  January edit is ONE in-place edit of the Q4 row, and the list cannot run out behind it.
+* **They do not remove the cliff.** The cliff goes away only when a person reads Tesla's Q4
+  deliveries release (2 to 4 Jan 2027), replaces the Q4 earnings row in place with the date Tesla
+  names and ``confirmed=True``, and a source that says what was read. Nothing here confirms any
+  Tesla date. Loosening ``_schedule_coverage`` so that it steps over a passed guess when a later
+  row exists would remove the cliff without a date; it loosens R17 (a report that slips past the
+  guess would be traded into), needs the operator's word, and is NOT built.
+
+The tests build their calendars by ``dataclasses.replace`` copies of the shipped rows and never
+edit the real list. The ones that hold the cliff force the Q4 earnings row back to a guess, as
+``test_the_q3_earnings_date_stayed_a_guess_after_tesla_announced_it`` does, so the legitimate
+January edit does not fail them. Every walk reads the real ``earnings_coverage`` /
+``deliveries_coverage``; no expected blind minute is typed: each is derived from the rows.
+"""
+
+from __future__ import annotations
+
+import ast
+import dataclasses
+import datetime as dt
+import functools
+import re
+from pathlib import Path
+
+import pytest
+
+from tbot.data import events as events_module
+from tbot.data.events import (
+    _DELIVERIES_AFTER,
+    _DELIVERIES_BEFORE,
+    _LEAD_TIME_TRADING_DAYS,
+    MACRO_SCHEDULE,
+    SAME_DAY_AUTHORISED_THROUGH,
+    TSLA_SCHEDULE,
+    deliveries_coverage,
+    earnings_coverage,
+    is_in_event_window,
+    same_day_cutoff,
+)
+from tbot.market_calendar import ET, is_trading_day
+from tbot.risk.rules import r17_no_premium_across_earnings
+from tests.test_risk_rules import ctx, quote, single_leg
+from tests.test_the_q3_earnings_date_stayed_a_guess_after_tesla_announced_it import (
+    _what_the_source_never_says,
+)
+
+EVENTS_FILE = Path(events_module.__file__)
+STALE = "CALENDAR_STALE: "
+
+
+def _row(name: str) -> events_module.ScheduledEvent | None:
+    return next((e for e in TSLA_SCHEDULE if e.name == name), None)
+
+
+Q4_EARNINGS = _row("Q4 2026 earnings")
+Q4_DELIVERIES = _row("Q4 2026 deliveries")
+Q1_EARNINGS = _row("Q1 2027 earnings")
+Q1_DELIVERIES = _row("Q1 2027 deliveries")
+Q1_NAMES = ("Q1 2027 earnings", "Q1 2027 deliveries")
+
+
+def _need_the_q1_rows() -> None:
+    """The tests below are about a Q1 row BESIDE a stale Q4 guess, so they need the rows."""
+    assert Q1_EARNINGS is not None and Q1_DELIVERIES is not None, (
+        "TSLA_SCHEDULE holds no 'Q1 2027 earnings' / 'Q1 2027 deliveries' row: the January edit "
+        "would be two edits (Q4 in place, then a new row), and the list could run out behind it")
+
+# A source that says what was read, as the in-place January edit must write it. Written in the
+# "2 Jan 2027" style: an ISO date in a source is read as an example date by another test.
+_CONFIRMED_SOURCE = (
+    "Tesla's own announcement, in its Q4 2026 production-and-deliveries release of 4 Jan 2027. "
+    "Secondary reading: a wire copy of that release, read on 4 Jan 2027 by a person. A primary "
+    "page was not read")
+
+
+def _at(day: dt.date, hh: int = 10, mm: int = 0) -> dt.datetime:
+    return dt.datetime(day.year, day.month, day.day, hh, mm, tzinfo=ET)
+
+
+def _replace_row(schedule, name, **changes):
+    return [dataclasses.replace(e, **changes) if e.name == name else e for e in schedule]
+
+
+def _without(schedule, *names):
+    return [e for e in schedule if e.name not in names]
+
+
+def _q4_guess_schedule(schedule=None):
+    """The shipped list with the Q4 earnings row forced back to a guess: the state of 21 Nov
+    2026. Forced, so the legitimate January edit does not turn the tests that hold the cliff red."""
+    _need_the_q1_rows()
+    schedule = list(TSLA_SCHEDULE) if schedule is None else schedule
+    return _replace_row(schedule, Q4_EARNINGS.name, confirmed=False)
+
+
+def _q4_edited_in_place(schedule=None):
+    """The one edit January needs: the Q4 earnings row replaced in place, confirmed, with a
+    source that says what was read. The date is left where it is: only the flag and the source
+    move, so every derived minute below is derived from the same row."""
+    _need_the_q1_rows()
+    schedule = list(TSLA_SCHEDULE) if schedule is None else schedule
+    row = dataclasses.replace(Q4_EARNINGS, confirmed=True, source=_CONFIRMED_SOURCE)
+    assert not _what_the_source_never_says(row.source)
+    return [row if e.name == Q4_EARNINGS.name else e for e in schedule]
+
+
+@pytest.fixture(autouse=True)
+def _cached_trading_days(monkeypatch):
+    """The lead-time walk asks ``is_trading_day`` for up to 60 days on every coverage call. A
+    dictionary in front of it gives the same answers and makes a walk of thousands of probe
+    minutes take seconds. The function behind it is the real one."""
+    monkeypatch.setattr(events_module, "is_trading_day",
+                        functools.lru_cache(maxsize=None)(events_module.is_trading_day))
+
+
+def _covered(schedule, when, kind="earnings") -> bool:
+    fn = earnings_coverage if kind == "earnings" else deliveries_coverage
+    return fn(when, schedule, quiet=True).covered
+
+
+def _first_blind_minute(schedule, start, end, kind="earnings"):
+    """The first minute in ``[start, end]`` at which the calendar cannot answer, found by walking
+    the real coverage function: hourly across the range, then minute by minute across the hour
+    before the first blind sample. ``None`` when every sample is covered.
+
+    Coverage only ever goes covered to blind and stays there (a passed guess stops the walk for
+    good, and a list that has ended stays ended), so the hourly samples cannot step over a
+    blind spell."""
+    t = start
+    while t <= end:
+        if not _covered(schedule, t, kind):
+            break
+        t += dt.timedelta(hours=1)
+    else:
+        return None
+    minute = max(start, t - dt.timedelta(hours=1))
+    while _covered(schedule, minute, kind):
+        minute += dt.timedelta(minutes=1)
+    return minute
+
+
+def _end_of_list(schedule, kind="earnings") -> dt.datetime:
+    return max(e.when for e in schedule if e.kind == kind) + dt.timedelta(days=2)
+
+
+def _derived_first_blind(schedule, kind="earnings") -> dt.datetime:
+    """Where the rows say the calendar goes blind: the first unconfirmed row of the kind (a guess
+    that has passed stops the walk), or the last row of the kind when every one is confirmed.
+    Derived from the rows handed in, never typed."""
+    rows = sorted((e for e in schedule if e.kind == kind), key=lambda e: e.when)
+    for row in rows:
+        if not row.confirmed:
+            return row.when
+    return rows[-1].when
+
+
+def _r17(now, expiry, schedule, *, mode="full"):
+    """R17 as the engine calls it, with the module's own schedule replaced for the one call."""
+    intent = single_leg(quote=quote(expiry=expiry), submitted_at=now)
+    context = ctx(now=now, asof=now.date(),
+                  config={**ctx().config, "earnings_blackout_mode": mode})
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(events_module, "TSLA_SCHEDULE", schedule)
+        return r17_no_premium_across_earnings(intent, context)
+
+
+# ------------------------------------------------------------------ the new rows
+def test_the_q1_2027_rows_are_unconfirmed_guesses_with_their_own_source():
+    """Two rows that only ADD refusals in April 2027, and say they are guesses."""
+    _need_the_q1_rows()
+    assert Q1_EARNINGS.when == dt.datetime(2027, 4, 21, 16, 5, tzinfo=ET)
+    assert Q1_EARNINGS.when.strftime("%a") == "Wed"
+    assert Q1_EARNINGS.kind == "earnings" and Q1_EARNINGS.blackout_days_before == 3
+    assert Q1_EARNINGS.blackout_before is None and Q1_EARNINGS.blackout_after is None
+    # Sun 18 Apr 16:05 to Thu 22 Apr 16:05: the three days before and the day after.
+    assert Q1_EARNINGS.window() == (dt.datetime(2027, 4, 18, 16, 5, tzinfo=ET),
+                                    dt.datetime(2027, 4, 22, 16, 5, tzinfo=ET))
+
+    assert Q1_DELIVERIES.when == dt.datetime(2027, 4, 2, 9, 1, tzinfo=ET)
+    assert Q1_DELIVERIES.when.strftime("%a") == "Fri"
+    assert is_trading_day(Q1_DELIVERIES.when.date()), "2 Apr 2027 is a session on the exchange calendar"
+    assert Q1_DELIVERIES.kind == "deliveries"
+    assert Q1_DELIVERIES.blackout_before == _DELIVERIES_BEFORE
+    assert Q1_DELIVERIES.blackout_after == _DELIVERIES_AFTER
+    assert Q1_DELIVERIES.window() == (Q1_DELIVERIES.when,
+                                      Q1_DELIVERIES.when + dt.timedelta(minutes=30))
+
+    for row in (Q1_EARNINGS, Q1_DELIVERIES):
+        assert row.confirmed is False, f"{row.name}: nobody has read this date off a Tesla release"
+        source = row.source.lower()
+        assert "estimate" in source and "unconfirmed" in source, row.source
+    # Each kind has its own provenance: one sentence is not the source of both.
+    assert not Q1_EARNINGS.source.startswith(Q1_DELIVERIES.source)
+    assert not Q1_DELIVERIES.source.startswith(Q1_EARNINGS.source)
+    assert Q1_EARNINGS.source != Q4_EARNINGS.source, "the Q1 earnings row has its OWN source"
+    assert "Wednesday" in Q1_EARNINGS.source or "Wed" in Q1_EARNINGS.source
+
+
+def test_the_q1_rows_change_no_answer_before_the_q4_guess_passes():
+    """Fact 17 of the wave-3 map: the lead-time warning, the 'contract lives through the event'
+    half of R17 and the cliff all read the NEXT row of a kind, which stays Q4. So with and without
+    the two Q1 rows every answer is the same up to the minute each Q4 row passes."""
+    _need_the_q1_rows()
+    with_q1 = list(TSLA_SCHEDULE)
+    without_q1 = _without(with_q1, *Q1_NAMES)
+    for kind, last in (("earnings", Q4_EARNINGS.when), ("deliveries", Q4_DELIVERIES.when)):
+        t = _at(dt.date(2026, 11, 21), 0, 0)
+        while t <= last:
+            a = (fn := earnings_coverage if kind == "earnings" else deliveries_coverage)(
+                t, with_q1, quiet=True)
+            b = fn(t, without_q1, quiet=True)
+            assert (a.covered, a.event and a.event.name, a.gap) == (
+                b.covered, b.event and b.event.name, b.gap), (kind, t)
+            assert a.lead_time_warning == b.lead_time_warning, (kind, t)
+            t += dt.timedelta(hours=1)
+    # The windows: nothing before the first Q1 window opens (Fri 2 Apr 09:01) answers differently.
+    first_q1_window = min(Q1_DELIVERIES.window()[0], Q1_EARNINGS.window()[0])
+    t = _at(dt.date(2026, 11, 21), 0, 0)
+    while t < first_q1_window:
+        a = is_in_event_window(t, schedule=with_q1 + MACRO_SCHEDULE)
+        b = is_in_event_window(t, schedule=without_q1 + MACRO_SCHEDULE)
+        assert (a and a.name) == (b and b.name), t
+        t += dt.timedelta(hours=1)
+
+
+def test_the_same_day_allowance_was_not_renewed_for_the_q1_report():
+    """``SAME_DAY_AUTHORISED_THROUGH`` ended the allowance for the one Q3 2026 report. The Q1 2027
+    window is a FULL blackout in both modes, as the Q4 one is, until the operator renews it."""
+    _need_the_q1_rows()
+    assert dt.date(2026, 10, 22) == SAME_DAY_AUTHORISED_THROUGH
+    assert same_day_cutoff(Q1_EARNINGS) is None
+    inside = dt.datetime(2027, 4, 20, 10, 0, tzinfo=ET)
+    for mode in ("full", "same_day"):
+        verdict = _r17(inside, dt.date(2027, 4, 21), list(TSLA_SCHEDULE), mode=mode)
+        assert not verdict.passed and "Q1 2027 earnings" in verdict.detail, (mode, verdict)
+
+
+# ---------------------------------------------------------------- the probe past 28 Jan
+def test_the_calendar_went_blind_at_the_q4_guess_with_a_q1_row_beside_it():
+    """THE PROBE. Walk the real earnings coverage on the shipped list, from Mon 25 Jan 2027 to the
+    end of the list, and name the first blind minute. It is the minute of the first unconfirmed
+    earnings row, whatever rows come after it: a Q1 row beside a stale Q4 guess does not stop the
+    walk from going blind at Q4. (Fact 16 of the wave-3 map; the brief measured the same.)
+
+    The expected minute is derived from the rows, not typed. On 21 Nov 2026 it is Wed 27 Jan 2027
+    16:05 ET; after the January edit it is the Q1 row's minute, and this test still holds."""
+    schedule = list(TSLA_SCHEDULE)
+    start = dt.datetime(2027, 1, 25, 9, 0, tzinfo=ET)
+    expected = _derived_first_blind(schedule)
+    blind = _first_blind_minute(schedule, start, _end_of_list(schedule))
+    assert blind == expected, (
+        f"the earnings calendar goes blind at {blind}, but the first unconfirmed row says "
+        f"{expected}")
+    # Minute by minute across the hour around it: covered to the last minute before, blind from it.
+    assert _covered(schedule, expected - dt.timedelta(minutes=1))
+    assert not _covered(schedule, expected)
+    assert not _covered(schedule, expected + dt.timedelta(minutes=1))
+    # Control: with the shipped Q4 row forced back to a guess, as it stands on 21 Nov 2026, the
+    # blind minute is Q4's, and the Q1 row sits behind it unread.
+    guess = _q4_guess_schedule()
+    assert _first_blind_minute(guess, start, _end_of_list(guess)) == Q4_EARNINGS.when
+    assert Q1_EARNINGS.when > Q4_EARNINGS.when
+
+
+def test_a_second_unconfirmed_row_was_added_beside_a_stale_one_and_called_a_fix():
+    """The shape of the mistake: under time pressure a person ADDS rows. Any number of later
+    guesses beside a stale Q4 guess leaves the first blind minute exactly where it was, because a
+    guess that is behind us cannot be stepped over. The Q1 rows are therefore not the fix; the
+    in-place edit of the Q4 row is. Q2 and Q3 2027 rows, added here as copies, change nothing."""
+    base = _q4_guess_schedule()
+    start = dt.datetime(2027, 1, 25, 9, 0, tzinfo=ET)
+    more = [
+        *base,
+        dataclasses.replace(Q1_EARNINGS, name="Q2 2027 earnings",
+                            when=dt.datetime(2027, 7, 21, 16, 5, tzinfo=ET)),
+        dataclasses.replace(Q1_EARNINGS, name="Q3 2027 earnings",
+                            when=dt.datetime(2027, 10, 20, 16, 5, tzinfo=ET)),
+    ]
+    assert (_first_blind_minute(base, start, _end_of_list(base))
+            == _first_blind_minute(more, start, _end_of_list(more)) == Q4_EARNINGS.when)
+    # And a CONFIRMED later row beside the stale guess does not clear it either (the existing
+    # test_appending_a_confirmed_date_beside_a_stale_guess_does_not_clear_the_halt, on this list).
+    confirmed_later = [*base, dataclasses.replace(
+        Q1_EARNINGS, name="Q1 2027 earnings (announced)", confirmed=True,
+        source=_CONFIRMED_SOURCE)]
+    assert _first_blind_minute(confirmed_later, start,
+                               _end_of_list(confirmed_later)) == Q4_EARNINGS.when
+
+
+def test_confirming_the_q4_row_alone_left_the_calendar_blind_at_the_same_minute():
+    """The brief's change A: mark Q4 confirmed and add nothing. The confirmed row is stepped over,
+    the list ends, and the gap is 'the calendar ends at Q4 2026 earnings'. The first blind minute
+    is the same minute."""
+    only_q4 = _without(_q4_edited_in_place(), Q1_NAMES[0])
+    start = dt.datetime(2027, 1, 25, 9, 0, tzinfo=ET)
+    blind = _first_blind_minute(only_q4, start, _end_of_list(only_q4))
+    assert blind == Q4_EARNINGS.when
+    gap = earnings_coverage(blind, only_q4, quiet=True).gap
+    assert gap.startswith(STALE) and "the calendar ends at Q4 2026 earnings" in gap, gap
+
+
+def test_one_in_place_edit_of_the_q4_row_kept_the_calendar_covered_past_28_jan():
+    """The brief's change B: Q4 replaced in place (confirmed, with a source that says what was
+    read) AND the unconfirmed Q1 row present. Covered at every probe minute past 28 Jan, and the
+    next cliff is the Q1 row's minute, derived. This is the whole January edit, and it is one
+    edit because the Q1 row already exists."""
+    edited = _q4_edited_in_place(_replace_row(list(TSLA_SCHEDULE), Q1_NAMES[0],
+                                              confirmed=False))
+    start = dt.datetime(2027, 1, 25, 9, 0, tzinfo=ET)
+    # Every minute from Mon 25 Jan 09:00 to Mon 1 Feb 00:00, which holds the old cliff and the
+    # whole R17 window of the Q4 row.
+    t, stop = start, dt.datetime(2027, 2, 1, 0, 0, tzinfo=ET)
+    while t < stop:
+        coverage = earnings_coverage(t, edited, quiet=True)
+        assert coverage.covered, (t, coverage.gap)
+        t += dt.timedelta(minutes=1)
+    # Past it: the walk goes on hourly to the Q1 guess, which is the first blind minute.
+    first_blind = _first_blind_minute(edited, start, _end_of_list(edited))
+    assert first_blind == Q1_EARNINGS.when, first_blind
+    assert first_blind > Q4_EARNINGS.when + dt.timedelta(days=60)
+    # Next event after Q4 passes is the Q1 row.
+    after_q4 = earnings_coverage(Q4_EARNINGS.when + dt.timedelta(minutes=1), edited, quiet=True)
+    assert after_q4.covered and after_q4.event.name == "Q1 2027 earnings"
+    # Control: the same edit WITHOUT the Q1 row is blind at Q4's minute (change A above).
+    assert not _covered(_without(edited, Q1_NAMES[0]), Q4_EARNINGS.when)
+
+
+def test_the_q1_guess_is_the_next_cliff_and_its_warning_starts_on_8_apr():
+    """With Q4 edited in place and Q1 still a guess, Q1 is the next cliff, and its lead-time
+    warning starts on the tenth trading day counting back from the report's own date (both ends
+    included): Thu 8 Apr 2027. The warning is the log line and the page note that say 'confirm or
+    replace this row'; it blocks nothing. The Q1 row is forced back to a guess here, so the April
+    in-place edit does not turn this test red."""
+    schedule = _q4_edited_in_place(_replace_row(list(TSLA_SCHEDULE), Q1_NAMES[0],
+                                                confirmed=False))
+    event_day = Q1_EARNINGS.when.astimezone(ET).date()
+    first_warning, day = None, event_day - dt.timedelta(days=45)
+    while day <= event_day:
+        if is_trading_day(day) and earnings_coverage(
+                _at(day, 10, 0), schedule, quiet=True).lead_time_warning:
+            first_warning = day
+            break
+        day += dt.timedelta(days=1)
+    expected, counted, day = None, 0, event_day
+    while expected is None:
+        if is_trading_day(day):
+            counted += 1
+            if counted == _LEAD_TIME_TRADING_DAYS:
+                expected = day
+        day -= dt.timedelta(days=1)
+    assert first_warning == expected, (first_warning, expected)
+    assert first_warning == dt.date(2027, 4, 8), (
+        "the brief's figure for the shipped Q1 guess; it moves with the row")
+    # The window the Q1 guess opens: Sun 18 Apr 16:05 to Thu 22 Apr 16:05, so Mon 19 to Thu 22 Apr
+    # are refused, and the calendar goes blind at the guess itself (Wed 21 Apr 16:05).
+    assert is_in_event_window(dt.datetime(2027, 4, 19, 10, 0, tzinfo=ET),
+                              schedule=schedule).name == "Q1 2027 earnings"
+    assert not _covered(schedule, Q1_EARNINGS.when)
+
+
+def test_r17_refused_every_position_from_28_jan_16_06():
+    """The real R17 rule on the list as it stands on 21 Nov 2026 (Q4 earnings a guess, Q1 row
+    beside it). Inside the Q4 window R17 refuses for the window; from the minute after the window
+    ends it refuses every position because the calendar cannot answer, in BOTH blackout modes,
+    through the whole probe range, and a contract that spans nothing is refused too. The Q1 row
+    does not change that.
+
+    The minutes are derived from the Q4 row: its window ends at Thu 28 Jan 2027 16:05 for the date
+    shipped on 21 Nov 2026, so the first refusal for the blind calendar is 16:06 that day."""
+    schedule = _q4_guess_schedule()
+    window_start, window_end = Q4_EARNINGS.window()
+    first_after = window_end + dt.timedelta(minutes=1)
+    assert not _covered(schedule, first_after)
+
+    inside = [window_start, window_start + dt.timedelta(days=2, hours=17, minutes=55),
+              Q4_EARNINGS.when, window_end]
+    for mode in ("full", "same_day"):
+        # Inside the window: refused by the window itself, in both modes (the same-day allowance
+        # ended with the Q3 report, so there is no cut-off to offer for this one).
+        for now in inside:
+            verdict = _r17(now, now.date() + dt.timedelta(days=1), schedule, mode=mode)
+            assert not verdict.passed and "inside the blackout for Q4 2026 earnings" in verdict.detail, (
+                mode, now, verdict.detail)
+        # From the first minute after the window: refused, whatever the contract, because the
+        # calendar cannot answer. Samples sit outside every other window too (a macro release or
+        # the Q1 windows would answer first, with their own reason).
+        samples = [first_after]
+        day = first_after.astimezone(ET).date() + dt.timedelta(days=1)
+        for _ in range(60):
+            if is_trading_day(day):
+                samples.append(_at(day, 10, 0))
+            day += dt.timedelta(days=2)
+        samples = [t for t in samples
+                   if is_in_event_window(t, schedule=[*schedule, *MACRO_SCHEDULE]) is None]
+        assert len(samples) > 20
+        for now in samples:
+            verdict = _r17(now, now.date() + dt.timedelta(days=1), schedule, mode=mode)
+            assert not verdict.passed, (mode, now, "R17 let a position through")
+            assert "the earnings calendar cannot answer" in verdict.detail, (mode, now, verdict)
+
+    # Before the window opens the calendar answers and a contract that spans nothing passes.
+    early = window_start - dt.timedelta(days=5)
+    verdict = _r17(early, early.date() + dt.timedelta(days=2), schedule)
+    assert verdict.passed, verdict.detail
+
+    # Control: the one in-place edit, with the Q1 row present, lets R17 through at the same minute.
+    edited = _q4_edited_in_place(schedule)
+    lifted = _r17(first_after, first_after.date() + dt.timedelta(days=2), edited)
+    assert lifted.passed, lifted.detail
+
+
+def test_the_deliveries_calendar_stayed_stale_after_2_jan_with_a_q1_row_beside_it():
+    """Deliveries has the same cliff, and it is an alarm and no refusal. After the Q4 deliveries
+    guess passes (Sat 2 Jan 2027 09:01), ``deliveries_coverage`` is blind with a Q1 row beside it,
+    exactly as earnings is. The engine writes that gap as an error line each cycle; R17 refuses
+    nothing for it (the earnings half still answers) and the Q4 window itself fell on a Saturday."""
+    schedule = _q4_guess_schedule()
+    start = dt.datetime(2026, 12, 28, 9, 0, tzinfo=ET)
+    blind = _first_blind_minute(schedule, start, _end_of_list(schedule, "deliveries"),
+                                kind="deliveries")
+    assert blind == Q4_DELIVERIES.when
+    gap = deliveries_coverage(Q4_DELIVERIES.when + dt.timedelta(days=2), schedule, quiet=True).gap
+    assert gap.startswith(STALE) and "Q4 2026 deliveries" in gap and "never confirmed" in gap
+    # A person's January edit of the deliveries row, in place, plus the Q1 row, clears it.
+    edited = _replace_row(schedule, Q4_DELIVERIES.name, confirmed=True, source=_CONFIRMED_SOURCE)
+    assert _first_blind_minute(edited, start, _end_of_list(edited, "deliveries"),
+                               kind="deliveries") == Q1_DELIVERIES.when
+    # No refusal: Mon 4 Jan 2027 at 10:00 is outside any window, the earnings calendar answers,
+    # and R17 passes a contract that spans nothing.
+    monday = dt.datetime(2027, 1, 4, 10, 0, tzinfo=ET)
+    assert _covered(schedule, monday, "earnings") and not _covered(schedule, monday, "deliveries")
+    verdict = _r17(monday, dt.date(2027, 1, 8), schedule)
+    assert verdict.passed, verdict.detail
+
+
+# ------------------------------------------------------------- the false comment, the procedure
+def test_a_saturday_release_was_called_impossible():
+    """The Q4 deliveries source and the comment above the list said a Saturday 2 Jan 2027 'cannot
+    be right' and that a release 'cannot land there'. Tesla's own record of releases says it can:
+    weekend releases on Sat 2 Jan 2021, Sat 2 Oct 2021, Sun 2 Jan 2022, Sat 2 Apr 2022, Sat 2 Jul
+    2022, Sun 2 Oct 2022, Sun 2 Apr 2023 and Sun 2 Jul 2023 (the local research file built from
+    data.sec.gov and the IR sitemap on 3 Oct 2026). Every release since Q3 2023 was on a weekday,
+    but no weekend case has come up since, so the Q4 2026 day is unknown: Sat 2 Jan (no session, so
+    it refuses nothing) or Mon 4 Jan (it refuses 09:01 to 09:31)."""
+    source = Q4_DELIVERIES.source
+    assert "cannot be right" not in source
+    assert "unknown" in source.lower(), source
+    assert "Saturday" in source and "Monday" in source
+    assert "2 Jul 2023" in source, "the last time the second fell on a weekend, and Tesla released"
+    text = EVENTS_FILE.read_text(encoding="utf-8")
+    for false_text in ("cannot be right", "A release cannot land there",
+                       "almost certainly Monday"):
+        assert false_text not in text, (
+            f"events.py still says {false_text!r}: a Saturday release is possible (Sat 2 Jan 2021, "
+            f"Sat 2 Oct 2021, Sun 2 Jan 2022 and five more weekend dates to 2 Jul 2023)")
+    # The row itself did not move: the correction is text, not a date.
+    assert Q4_DELIVERIES.when == dt.datetime(2027, 1, 2, 9, 1, tzinfo=ET)
+    assert Q4_DELIVERIES.confirmed is False
+
+
+def _attribute_docstring(tree: ast.Module, name: str) -> str | None:
+    """The string literal that follows ``name = ...`` at module level, the way this file documents
+    a constant (`_LEAD_TIME_TRADING_DAYS`, `SAME_DAY_AUTHORISED_THROUGH`)."""
+    body = tree.body
+    for i, node in enumerate(body[:-1]):
+        targets = ([node.target] if isinstance(node, ast.AnnAssign)
+                   else node.targets if isinstance(node, ast.Assign) else [])
+        if any(isinstance(t, ast.Name) and t.id == name for t in targets):
+            nxt = body[i + 1]
+            if (isinstance(nxt, ast.Expr) and isinstance(nxt.value, ast.Constant)
+                    and isinstance(nxt.value.value, str)):
+                return nxt.value.value
+    return None
+
+
+def test_the_january_procedure_was_only_in_a_chat_message():
+    """The one edit that removes the 27 Jan cliff is a person's, and nothing in the code said how
+    to make it. The procedure now sits in the docstring of ``TSLA_SCHEDULE``, where the person who
+    opens the list finds it: read Tesla's deliveries release of 2 to 4 Jan, replace the Q4 earnings
+    row IN PLACE (new date, ``confirmed=True``, a source that says primary or secondary, 'read' and
+    the date), leave the Q1 row unconfirmed and add the row after it, and repeat each quarter."""
+    tree = ast.parse(EVENTS_FILE.read_text(encoding="utf-8"))
+    doc = _attribute_docstring(tree, "TSLA_SCHEDULE")
+    assert doc is not None, "TSLA_SCHEDULE has no docstring"
+    flat = " ".join(doc.split())
+    for needle in ("2 to 4 Jan", "deliveries release", "in place", "confirmed=True", "Q4 2026 earnings",
+                   "Q1 2027 earnings", "primary", "secondary", "read", "each quarter",
+                   "does not clear", "27 Jan 2027"):
+        assert needle in flat, f"the procedure never says {needle!r}"
+    # It says plainly that the Q1 rows do not remove the cliff.
+    assert re.search(r"Q1 2027 rows? (?:do|does) not remove", flat), flat
+    # And it does not say the cliff is gone or loosen the rule.
+    assert "step over" in flat or "stepped over" in flat
