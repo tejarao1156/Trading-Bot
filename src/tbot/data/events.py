@@ -40,7 +40,6 @@ __all__ = [
     "MACRO_FAMILIES",
     "MACRO_NOTE",
     "MACRO_SCHEDULE",
-    "SAME_DAY_AUTHORISED_THROUGH",
     "SAME_DAY_ENTRY_CUTOFF",
     "SCHEDULED_CLASSES",
     "TSLA_SCHEDULE",
@@ -1122,20 +1121,19 @@ SAME_DAY_ENTRY_CUTOFF = dt.time(14, 0)
 report, no new position is opened (the operator, 19 Oct 2026: "Tue and Wed until 14:00").
 
 It is a margin, not the guard: the guard is the session-end flatten, which closes every lot the
-same day (15:40, and 15:30 on the two calendar days before a release). The cut-off leaves that
-flatten at least an hour and a half of cycles to complete before the bell, on the one evening
-where a lot carried past the bell would be held through the report. Not a dial: one more key is
-one more door that has to be pinned on a prod profile."""
+same day (15:40, and 15:30 on the two calendar days before a release and on the day of an
+after-the-close release). The cut-off leaves that flatten at least an hour and a half of cycles
+to complete before the bell, on the one evening where a lot carried past the bell would be held
+through the report. Not a dial: one more key is one more door that has to be pinned on a prod
+profile.
 
-SAME_DAY_AUTHORISED_THROUGH = dt.date(2026, 10, 22)
-"""The last Eastern date of the one report the same-day allowance was approved for.
-
-The operator approved it for Tesla's Q3 2026 report (Wed 21 Oct 2026) on 19 Oct 2026: "New
-trades allowed Tue and Wed until 14:00 and Thu". An earnings report dated after this day gets no
-cut-off from :func:`same_day_cutoff`, so the FULL blackout applies to it, on paper too, until the
-operator renews the allowance (move this date, with his words, through the usual pipeline). The
-independent verifier found the allowance had no end date: on paper it also opened the next
-report's window (Tue 26 Jan 2027 10:00 passed)."""
+**There is no end date (R17-EVERY-REPORT, 21 Nov 2026).** Until then ``SAME_DAY_AUTHORISED_THROUGH``
+(22 Oct 2026) ended the allowance after the one report it was approved for (Tesla's Q3 2026 report
+of 21 Oct), and a later report got the full blackout until the operator renewed it. He renewed it
+for every report: "anyway we look at all the values right it shouldnt stop trading it have to
+trade whateevr it is" (21 Nov 2026, 19:47:11 ET; a reading, in CLAUDE.md section 4). The constant
+and its test are gone. The lever that remains is the key ``earnings_blackout_mode``: ``full`` is
+the rollback, and a prod profile is pinned to it."""
 
 
 def earnings_blackout_mode(config: Mapping[str, Any] | None) -> str:
@@ -1172,13 +1170,13 @@ def same_day_cutoff(event: ScheduledEvent) -> dt.datetime | None:
     in the morning, and no cut-off at 14:00 describes it; so it gets none and the window stays
     shut. A report on a day with no session (a weekend) lands after the last flatten there is,
     so it has a cut-off like any other. Eastern throughout, and the close is the exchange
-    calendar's, never a literal 16:00.
+    calendar's, never a literal 16:00. Every earnings report that lands after the close has one,
+    whatever its date and whether or not Tesla has confirmed it: the lot is flat by 15:30 or 15:40
+    on any date, so the date of the report decides only where the cut-off falls.
     """
     if event.kind != "earnings":
         return None
     local = event.when.astimezone(ET)
-    if local.date() > SAME_DAY_AUTHORISED_THROUGH:
-        return None                                  # not approved for this report: full blackout
     session = session_for(local.date())
     if session is not None and event.when < session.close:
         return None

@@ -194,6 +194,14 @@ def test_the_boot_names_the_same_day_rule_its_numbers_and_its_source(caplog):
     assert "45-day max hold" in line and "3-day event flatten stay as backstops" in line, line
 
 
+def test_the_boot_line_left_out_the_report_day_flatten(caplog):
+    """R17-EVERY-REPORT review N2: the early flatten also runs on the day of an after-the-close
+    release (``event_aware_rules``), and the boot line named only the two days before one."""
+    config = load_config(env={})
+    line = _line(config, dict(config), {}, {}, caplog)
+    assert "on the two days before a release and on the day of an after-the-close release" in line, line
+
+
 def test_the_boot_said_overnight_carry_when_the_rule_was_off(caplog):
     built_in = load_config(env={})
     off = {**built_in, KEY: False}
