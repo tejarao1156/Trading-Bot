@@ -209,9 +209,36 @@ def test_days_to_monthly_opex_counted_from_a_closed_day():
 # --------------------------------------------------------------- dates, datetimes, no guessing
 @pytest.mark.parametrize("fn", TAGS, ids=lambda f: f.__name__)
 def test_the_expiry_tag_accepted_a_naive_datetime(fn):
-    """A naive datetime is an error, not a default-to-UTC (CLAUDE.md section 1)."""
-    with pytest.raises(ValueError):
+    """A naive datetime is an error, not a default-to-UTC (CLAUDE.md section 1). The three labels
+    of a DAY read an aware datetime by its Eastern date and refuse a naive one (``ValueError``).
+    ``expiry_is_monthly`` takes a DATE: a contract's expiry is a date, and it refuses every
+    datetime, naive or aware, with ``TypeError`` (REVIEW R7; see the next test)."""
+    error = TypeError if fn is expiry_is_monthly else ValueError
+    with pytest.raises(error):
         fn(dt.datetime(2027, 6, 17, 12, 0))
+
+
+def test_expiry_is_monthly_read_a_utc_midnight_datetime_as_the_day_before():
+    """REVIEW R7. An expiry is a date. A datetime built at 00:00 UTC for Fri 18 Dec 2026 is 19:00
+    ET on Thu 17 Dec: read by its Eastern date it names the day BEFORE the expiry and answers
+    False for the very contract it describes. ``expiry_is_monthly`` therefore refuses any
+    datetime (``TypeError``), aware or naive, and the caller passes ``quote.expiry``, a ``date``.
+    The three labels of a day keep the Eastern rule, because a moment has an Eastern day."""
+    expiry = dt.date(2026, 12, 18)
+    assert expiry_is_monthly(expiry) is True
+    midnight_utc = dt.datetime(2026, 12, 18, 0, 0, tzinfo=dt.UTC)
+    assert midnight_utc.astimezone(ET).date() == dt.date(2026, 12, 17), (
+        "the premise: 00:00 UTC is the evening before in New York")
+    with pytest.raises(TypeError):
+        expiry_is_monthly(midnight_utc)
+    with pytest.raises(TypeError):
+        expiry_is_monthly(dt.datetime(2026, 12, 18, 12, 0, tzinfo=ET))
+    # A pandas Timestamp is a datetime too.
+    import pandas as pd
+    with pytest.raises(TypeError):
+        expiry_is_monthly(pd.Timestamp("2026-12-18", tz="UTC"))
+    # The day labels still read the Eastern date of a moment.
+    assert is_monthly_opex(midnight_utc) is False and is_monthly_opex(expiry) is True
 
 
 @pytest.mark.parametrize("fn", TAGS, ids=lambda f: f.__name__)
@@ -231,7 +258,6 @@ def test_the_expiry_tag_read_the_utc_date_in_the_evening():
     assert is_monthly_opex(evening) is True
     assert is_monthly_opex(in_utc) is True
     assert is_quad_witching(in_utc) is True
-    assert expiry_is_monthly(in_utc) is True
     assert days_to_monthly_opex(in_utc) == 0
     # And the other way: 01:00Z on 18 Jun 2027 is 21:00 ET on Thu 17 Jun 2027.
     assert is_monthly_opex(dt.datetime(2027, 6, 18, 1, 0, tzinfo=dt.UTC)) is True

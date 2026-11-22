@@ -553,8 +553,17 @@ def days_to_monthly_opex(day: dt.date | dt.datetime) -> int:
     return (opex - d).days
 
 
-def expiry_is_monthly(expiry: dt.date | dt.datetime) -> bool:
+def expiry_is_monthly(expiry: dt.date) -> bool:
     """Whether a contract that expires on ``expiry`` is a monthly: the date is a monthly-opex
     day. A weekly on the Thursday before a closed Friday (Thu 25 Mar 2027, Thu 23 Dec 2027) is
-    not. Record only."""
+    not. Record only.
+
+    ``expiry`` is a DATE (``OptionQuote.expiry`` is one) and a ``datetime`` of any kind is a
+    ``TypeError``. A moment has an Eastern day, so the three labels of a day read it; an expiry
+    is already a day, and a ``datetime`` built at 00:00 UTC for 18 Dec 2026 is 19:00 ET on 17
+    Dec, so reading its Eastern date would answer for the day before the contract's expiry.
+    """
+    if isinstance(expiry, dt.datetime):
+        raise TypeError("an expiry is a date, not a datetime: pass the contract's expiry date "
+                        "(a datetime would be read as the Eastern day before it at 00:00 UTC)")
     return is_monthly_opex(expiry)
