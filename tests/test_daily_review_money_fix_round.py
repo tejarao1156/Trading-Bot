@@ -51,6 +51,7 @@ def test_a_row_graded_by_the_old_window_was_swept_before_it_was_cut():
     own_fresh = _row(DAY, 10, 10, pnl=-20.0, rid=4, signal="opening_drive", risk_allowed=True)
     q = rr.window_practice([own_early, own_fresh], [DAY])[("opening_drive", DAY)]
     assert (q.money.own_n, q.money.own_net) == (1, -20.0)
+    assert (q.money.own_raw_n, q.money.own_raw_net) == (1, -20.0), "the raw rows are the counted rows: the early row is cut"
 
 
 # ------------------------------------------------------------------------------------------------------ F-2
