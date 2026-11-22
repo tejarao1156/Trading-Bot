@@ -3,7 +3,7 @@
 ``held_read_keep_trying`` makes the held read -- the idle-gap watch between cycles and the engine's in-cycle read --
 keep trying: a timeout, a connection error or a server error holds nothing, a rate limit (HTTP 429) holds it 60 s
 (then 120, 300, 900 s when repeated with no answer between) and a refused credential (HTTP 401 or 403) holds it
-60 s. The behaviour lives in ``tbot.data.webull_quotes`` (the gate and the state), ``tbot.data.webull_held_read``
+60 s. The behaviour lives in the Webull reader module (the gate and the state), ``tbot.data.webull_held_read``
 (the in-cycle retry) and ``tbot.data.webull_chain`` (the idle loop's gate). This module is the paper-only switch
 between them and the configuration, and the line that says at every boot what is on and where the value came from:
 
@@ -23,12 +23,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from tbot.config import HELD_READ_KEEP_TRYING_PINNED, held_keep_trying_on
+from tbot.data.held_read import HELD_AUTH_RETRY_S, HELD_RATE_LIMIT_LADDER_S
 from tbot.data.webull_chain import SNAPSHOT_REQUESTS_PER_60S
-from tbot.data.webull_quotes import (
-    HELD_AUTH_RETRY_S,
-    HELD_RATE_LIMIT_LADDER_S,
-    WebullQuotes,
-)
 from tbot.storage.config_sync import value_sources
 
 log = logging.getLogger(__name__)
@@ -39,8 +35,7 @@ KEY = next(iter(HELD_READ_KEEP_TRYING_PINNED))
 """``held_read_keep_trying``, read from its pin so this file does not spell the key a second time."""
 
 
-def apply_held_keep_trying(config: Mapping[str, Any], quotes: WebullQuotes | None, *,
-                           read_only: bool) -> bool:
+def apply_held_keep_trying(config: Mapping[str, Any], quotes: Any, *, read_only: bool) -> bool:
     """Switch the Webull reader's keep-trying mode to what the configuration says. Returns whether it is ON.
 
     ON only when :func:`tbot.config.held_keep_trying_on` says so (``held_read_keep_trying`` **is** ``True`` and the

@@ -62,8 +62,8 @@ the exit stage already has (N3a); a first request that hung 8 s or more leaves n
 decision, and none is sent. At most TWO requests for one read, whatever happens to the second."""
 
 _RETRY_KINDS = ("timeout", "connection", "server")
-"""The failure kinds worth one more request: a slow read, a connection error and a server error (the words of
-``tbot.data.webull_quotes.classify_failure``). Never a rate limit (the held path waits), a refused credential (asking
+"""The failure kinds worth one more request: a slow read, a connection error and a server error (the words of the Webull
+reader's ``classify_failure``). Never a rate limit (the held path waits), a refused credential (asking
 again cannot fix it) or an unclassified failure; and never a venue that ANSWERED with no row."""
 
 

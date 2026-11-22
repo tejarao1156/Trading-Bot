@@ -174,7 +174,12 @@ from typing import Any
 from tbot.compute.timeto import market_date
 from tbot.data.bars import Bar, BarSeries, _finite_or_nan
 from tbot.data.chain import OptionQuote, parse_occ_symbol
-from tbot.data.held_read import HELD_RATE_LIMIT_WAIT_WORDS, HELD_REFUSED_WORDS
+from tbot.data.held_read import (
+    HELD_AUTH_RETRY_S,
+    HELD_RATE_LIMIT_LADDER_S,
+    HELD_RATE_LIMIT_WAIT_WORDS,
+    HELD_REFUSED_WORDS,
+)
 from tbot.data.quote_overlay import Overlay
 from tbot.market_calendar import ET, session_for
 
@@ -720,26 +725,9 @@ threshold of three in fifteen seconds and open the scan's breaker for 900 s over
 asking once a minute, would have outlived. The scan's own next request is the probe."""
 
 
-HELD_RATE_LIMIT_LADDER_S: tuple[float, ...] = (60.0, 120.0, 300.0, 900.0)
-"""How long the held read waits after a rate limit (HTTP 429), by how many came in a row with no answer
-between (HELD-READ-EVERY-5S, 22 Nov 2026, ``held_read_keep_trying`` ON): the 1st waits 60 s, the 2nd 120 s, the
-3rd 300 s, the 4th and every later one 900 s (today's figure, and an ERROR line).
-
-**Why 60 s and no less.** Every limit Webull publishes is "N per 60 s" (``docs/audit/webull-rate-limits-2026-09-27.md``):
-if the window rolls, every request that caused the 429 has left it 60 s later; if it is fixed, it has reset by then.
-Nothing shorter clears both readings, and a second 429 inside the window counts toward Webull's own warning that
-repeated rejections "may result in temporary IP-level blocking" (``docs/audit/webull-api-terms.md``). The wait is counted
-from the instant the 429 was RECORDED, never from the send (the vendor counts a request when it arrives, up to 5 s
-after our stamp). Webull documents no ``Retry-After`` header, so no better number exists. **A module constant, not a dial**:
-a dial for a vendor limit invites a number below the window. A floor of 60 is pinned by test."""
-
 HELD_RATE_LIMIT_FORGET_S = 1800.0
 """A rate-limit streak is forgotten when the previous wait ended more than this long ago (twice the top rung): a
 429 at 10:00 with no held read for hours must not make a 429 at 14:00 wait 120 s."""
-
-HELD_AUTH_RETRY_S = 60.0
-"""How long the held read waits after HTTP 401 or 403 (a refused credential). Asking every 5 s cannot fix a refused
-key and looks like a login attack; one try a minute still finds the fix within a minute. ERROR, and red on the page."""
 
 HELD_EPISODE_SUMMARY_S = 60.0
 HELD_EPISODE_ERROR_AFTER_S = 300.0
