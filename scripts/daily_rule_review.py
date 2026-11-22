@@ -20,7 +20,7 @@ listed for his yes and never become a ledger row.
 work you can try in a diffeent way. and if a rule is working and making money never mess it").** Each run also writes a SECOND verdict,
 `money_ok` or `money_lost`, ONCE per loosening step, when its money window has closed (5 clean sessions, or the next change of the same
 strategy; a `verdict` event with a new word, no new event name: the code of before this build skips it). A `money_lost` step blocks its key
-and direction for the 10-session look-back; the review never undoes a step. The profit lock (a strategy in profit over its last 10 sessions
+and direction for the 10-session look-back; the review never undoes a step. The profit lock (a strategy in profit over the clean sessions of its last 10
 gets no step after a losing streak) is in the day file and the JSON for every strategy. The money sample leaves out the desk's mirror rows,
 the drive's experiment arms and rows graded by the old window, never adds own and what-if rows, and is "before fees" (`rule_review`).
 
@@ -314,8 +314,8 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
     code_items: list[str] = []
     for strategy in er.SHADOW_STRATEGIES:
         today = practice.get((strategy, day)) or rr.DayPractice(strategy, day, 0, 0, 0.0, 0, 0, 0.0)
-        streak = rr.losing_streak(practice, strategy, [d for d in sessions if d <= day])
-        marker = rr.worst_group(strategy, [r for r in history if r.market_date in streak]) if streak else None
+        streak = rr.losing_streak(practice, strategy, [d for d in sessions if d <= day], degraded_days=degraded_days)
+        marker = rr.worst_group(strategy, [r for r in history if r.market_date in streak], windows) if streak else None
         decision = rr.decide(strategy, today=today, conditions=cond_of[strategy], ctx=ctx, marker=marker)
         change_id = None
         if isinstance(decision, rr.StepProposal):

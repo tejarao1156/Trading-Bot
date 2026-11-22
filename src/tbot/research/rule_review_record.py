@@ -74,10 +74,17 @@ def _clock(at: dt.datetime) -> str:
     return f"{at.astimezone(ET):%a %d %b %Y, %H:%M} ET"
 
 
+def _figure_json(f: rr.BasisFigure) -> dict[str, Any]:
+    return {"n": f.n, "wins": f.wins, "net": f.net, "per_trade": None if f.per_trade is None else round(f.per_trade, 2),
+            "raw_n": f.raw_n, "raw_net": f.raw_net}
+
+
 def _sample_json(s: rr.MoneySample) -> dict[str, Any]:
     return {"basis": s.basis, "known": s.known, "n": s.n, "wins": s.wins, "net": s.net,
             "per_trade": None if s.per_trade is None else round(s.per_trade, 2),
+            "own": _figure_json(s.own), "what_if": _figure_json(s.what_if),
             "sessions": [d.isoformat() for d in s.sessions], "skipped_degraded": [d.isoformat() for d in s.skipped],
+            "clean_sessions": len(s.sessions), "asked_sessions": s.asked,
             "old_window_n": s.old_window_n, "old_window_rows": s.old_window_rows, "experiment_rows": s.experiment_rows,
             "mirror_n": s.mirror_n, "mirror_net": s.mirror_net, "fees": "before fees", "noise": er.noise_label(s.n),
             "text": rr.money_text(s)}
@@ -87,7 +94,7 @@ def _lock_json(lock: rr.ProfitLock | None) -> dict[str, Any] | None:
     if lock is None:
         return None
     return {"in_profit": lock.in_profit, "locked": lock.locked, "min_trades": rr.PROFIT_LOCK_MIN_TRADES,
-            "covers_loosen": rr.PROFIT_LOCK_COVERS_LOOSEN, "text": lock.text()}
+            "covers_loosen": rr.PROFIT_LOCK_COVERS_LOOSEN, "failed": list(lock.failed), "text": lock.text()}
 
 
 def _day_money_json(p: rr.DayPractice) -> dict[str, Any] | None:
@@ -96,7 +103,9 @@ def _day_money_json(p: rr.DayPractice) -> dict[str, Any] | None:
         return None
     return {"own_n": m.own_n, "own_wins": m.own_wins, "own_net": m.own_net, "what_if_n": m.what_if_n,
             "what_if_wins": m.what_if_wins, "what_if_net": m.what_if_net, "mirror_n": m.mirror_n, "mirror_net": m.mirror_net,
-            "old_window_n": m.old_window_n, "old_window_rows": m.old_window_rows, "experiment_rows": m.experiment_rows}
+            "old_window_n": m.old_window_n, "old_window_rows": m.old_window_rows, "experiment_rows": m.experiment_rows,
+            "own_raw_n": m.own_raw_n, "own_raw_net": m.own_raw_net, "what_if_raw_n": m.what_if_raw_n,
+            "what_if_raw_net": m.what_if_raw_net}
 
 
 def _step_text(decision: rr.StepProposal | rr.NoStep) -> list[str]:
@@ -132,7 +141,9 @@ def render_markdown(rec: DayRecord) -> str:
     w(f"## 1. The last {len(rec.sessions)} sessions of each shadow strategy (read across parameter versions; each change marked)")
     w("")
     w("Session counts are independent windows (`independent_rows`), never raw rows. `own` = risk-allowed graded rows of the strategy; "
-      "`what-if` = counterfactual or risk-refused graded rows, counted as practice trades for the drive and the desk only.")
+      "`what-if` = counterfactual or risk-refused graded rows, counted as practice trades for the drive and the desk only. Note: this "
+      "table counts the mirror rows, the drive's experiment arms and the rows graded by the old window, adds own and what-if rows, and "
+      "skips no degraded session; section 1b is the money.")
     w("")
     w("| Strategy | " + " | ".join(f"{d:%d %b}" for d in rec.sessions) + " |")
     w("|---|" + "---|" * len(rec.sessions))
@@ -144,6 +155,23 @@ def render_markdown(rec: DayRecord) -> str:
             cells.append("-" if p is None else (f"{p.label} n={p.n} {_money(p.net)}" if p.label != "none" else "no trade"))
         w(f"| `{sd.strategy}` | " + " | ".join(cells) + " |")
     w("")
+    split = []
+    for sd in rec.strategies:
+        if sd.ten is None or not sd.ten.known:
+            continue
+        blended = round(sum(p.net for p in sd.window), 2)
+        money = sd.ten.net
+        if (blended > 0) - (blended < 0) != (money > 0) - (money < 0):
+            reads = _money(money) if sd.ten.n else "no independent trade counted"
+            split.append(f"- `{sd.strategy}`: section 1 (blended) reads {_money(blended)} over these sessions; section 1b (money) "
+                         f"reads {reads}. Section 1 counts rows that the money sample leaves out (the desk's mirror rows, the drive's "
+                         "arms, rows graded by the old window), adds own and what-if rows, and skips no degraded session.")
+    if split:
+        w("**Sections 1 and 1b disagree in sign for:**")
+        w("")
+        for line in split:
+            w(line)
+        w("")
     w("## 1b. Money of the look-back (the sample the money verdict and the profit lock use)")
     w("")
     w("Own shadow trades and what-if windows are never added together (one basis a window). The desk's mirror rows (`_inverted`) are "
@@ -178,7 +206,7 @@ def render_markdown(rec: DayRecord) -> str:
         lost = [r for r in mine if (rec.money.get(r.change_id) is not None and rec.money[r.change_id].verdict in rr.MONEY_FAILED)]
         for r in lost:
             w("")
-            w(f"- `{r.change_id}` is `money_lost`: its trades lost money and did no better than before it. Its key and direction are "
+            w(f"- `{r.change_id}` is `money_lost`: its trades lost money and did worse than before it (or nothing is before it). Its key and direction are "
               f"blocked for the 10-session look-back and the review tries a different step. **The review never undoes a step:** "
               f"undoing it is his decision. Its rollback line: `{r.rollback}`.")
     w("")

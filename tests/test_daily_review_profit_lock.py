@@ -99,7 +99,9 @@ def test_the_lock_read_an_unknown_money_sample_as_profit():
     assert lock.locked is False and lock.in_profit is None and lock.sample.known is False
     assert "not computed" in lock.text()
     out = _decide(practice)
-    assert isinstance(out, rr.StepProposal) and out.intent == "tighter", "as before this build"
+    # Fix round 1 (22 Nov 2026, review N-3): the losing streak reads the money sample too, so with no money record there is no
+    # streak either. The strategy is not stepped, and the reason is not the lock: unknown is neither a loss nor a profit.
+    assert isinstance(out, rr.NoStep) and out.profit_lock is None and "keep" in out.reason, out
 
 
 def test_the_lock_read_a_session_after_the_run_day_as_the_look_back():

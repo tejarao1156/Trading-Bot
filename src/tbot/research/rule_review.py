@@ -317,7 +317,7 @@ class DayMoney:
     """One strategy on one session, for MONEY (22 Nov 2026): a second record beside :class:`DayPractice`, which it never replaces.
 
     **Which rows count, and why** (brief `daily-review-money-verdict-2026-11-22`, section 3.1; on the 10 sessions 9 to 20 Nov these
-    four rules turn the drive from +$9 to -$371 and the desk from +$59 to -$332):
+    four rules turn the drive from +$9 to -$371 and the desk from +$59 to -$62):
 
     * only graded rows, outside degraded windows (CLAUDE.md section 5);
     * **own** = risk-allowed rows of the strategy's exact tags. **what-if** = the drive's confidence-refused and risk-refused rows
@@ -326,10 +326,18 @@ class DayMoney:
     * the desk's ``_inverted`` MIRROR rows are the opposite bet on the same contract: reported apart in ``mirror_n`` and
       ``mirror_net``, never counted;
     * rows with ``PredictionRow.graded_before_hold_ended`` (the old grading window, LEARN-5) are left out of every count and
-      counted in ``old_window_n`` (independent windows the old rule carried) and ``old_window_rows`` (raw rows).
+      counted in ``old_window_rows`` (raw rows) and ``old_window_n`` (independent windows the old rule carried: the cut re-sweeps, so
+      this is NOT "windows left out").
 
-    ``own_*`` and ``what_if_*`` are independent windows of one session (`independent_rows`), never raw rows, and are never added
-    together: :func:`window_money` takes ONE basis for a window. Every dollar is modelled and holds no fee ("before fees")."""
+    **The order is fixed: cut the old-window rows FIRST, THEN take the independent windows.** A sweep first and a cut after loses
+    the fresh row that an early-graded row overlaps (on the real ledger the drive reads -$21 that way and -$371 the other way). The
+    figure is fragile either way: the greedy sweep re-selects every later window when one early row goes, and on 19 Nov seven
+    flagged rows of 94 move the desk from -$170 to +$100 while its 94 raw rows sum to -$3,077. So the raw figures are kept beside
+    the sweep (``*_raw_n``, ``*_raw_net``: the COUNTED rows of the session, one row each, no sweep), and the profit lock needs both.
+
+    ``own_*`` and ``what_if_*`` are independent windows of one session (`independent_rows`) and are never added together:
+    :func:`window_money` reports BOTH bases and takes ONE of them for a verdict. A ``None`` raw figure is unknown (an older caller).
+    Every dollar is modelled and holds no fee ("before fees")."""
 
     strategy: str
     day: dt.date
@@ -344,6 +352,24 @@ class DayMoney:
     old_window_n: int = 0
     old_window_rows: int = 0
     experiment_rows: int = 0
+    own_raw_n: int | None = None
+    own_raw_net: float | None = None
+    what_if_raw_n: int | None = None
+    what_if_raw_net: float | None = None
+
+    @property
+    def n(self) -> int:
+        """The session's independent trades on ITS basis (own if any, else what-if for the drive and the desk): what the losing
+        streak reads. Never own and what-if added."""
+        return self.own_n if self.own_n > 0 else (self.what_if_n if self.strategy in WHAT_IF_COUNTS_FOR else 0)
+
+    @property
+    def net(self) -> float:
+        return self.own_net if self.own_n > 0 else (self.what_if_net if self.strategy in WHAT_IF_COUNTS_FOR else 0.0)
+
+    @property
+    def traded(self) -> bool:
+        return self.n > 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -351,9 +377,10 @@ class DayPractice:
     """One strategy on one session. ``own_*`` are risk-allowed graded rows of the strategy; ``what_if_*`` its counterfactual or
     risk-refused graded rows. Independent windows, never raw rows.
 
-    ``n`` and ``net`` (and ``traded``) answer "did it trade" for the FIRST verdict and for rule 4 and rule 6's streak. They count the
-    desk's mirror rows, the drive's experiment arms and rows graded by the old window, and they blend own and what-if rows day by day.
-    They are NOT a money figure: ``money`` is (``None`` = not computed; unknown is not zero)."""
+    ``n`` and ``net`` (and ``traded``) answer "did it trade" for the FIRST verdict and for rule 4. They count the desk's mirror
+    rows, the drive's experiment arms and rows graded by the old window, and they blend own and what-if rows day by day. They are NOT
+    a money figure: ``money`` is (``None`` = not computed; unknown is not zero). Since fix round 1 (22 Nov 2026) rule 6's losing
+    streak reads ``money`` too."""
 
     strategy: str
     day: dt.date
@@ -395,16 +422,17 @@ def _is_mirror(signal: str | None) -> bool:
 
 
 def _without_old_window(rows: Sequence[Any]) -> tuple[list[Any], int, int]:
-    """``(graded rows not graded by the old window, independent windows the old rule carried, raw old-window rows)``."""
+    """``(graded rows not graded by the old window, independent windows the old sweep carried on them, raw old-window rows)``. The cut
+    comes FIRST; the caller sweeps what is left (:class:`DayMoney`)."""
     graded = [r for r in rows if er.is_graded(r)]
     fresh = [r for r in graded if not getattr(r, "graded_before_hold_ended", False)]
     old_windows = sum(1 for r in er.independent_rows(graded) if getattr(r, "graded_before_hold_ended", False))
     return fresh, old_windows, len(graded) - len(fresh)
 
 
-def day_money(rows_of_day: Sequence[Any], strategy: str, day: dt.date, windows: Sequence[Any] = ()) -> DayMoney:
-    """The money record of ``strategy`` on ``day`` from that day's prediction rows (:class:`DayMoney` says which rows count)."""
-    kept = er.drop_degraded([r for r in rows_of_day if r.market_date == day], windows)
+def _money_rows(kept: Sequence[Any], strategy: str) -> tuple[list[Any], list[Any], list[Any], int]:
+    """``(own rows, what-if rows, mirror rows, experiment rows left out)`` of ``strategy`` from rows already outside degraded windows.
+    The one place that says which rows are the money sample: :func:`day_money` and :func:`worst_group` both read it."""
     tags = er._tags(strategy)
     own_rows = [r for r in kept if r.signal in tags and r.risk_allowed]
     what_if_rows: list[Any] = []
@@ -418,6 +446,13 @@ def day_money(rows_of_day: Sequence[Any], strategy: str, day: dt.date, windows: 
         below = [r for r in kept if r.signal in er.DESK_BELOW_BAR_SIGNALS]
         what_if_rows = [r for r in below if not _is_mirror(r.signal)]
         mirror_rows = [r for r in below if _is_mirror(r.signal)]
+    return own_rows, what_if_rows, mirror_rows, experiments
+
+
+def day_money(rows_of_day: Sequence[Any], strategy: str, day: dt.date, windows: Sequence[Any] = ()) -> DayMoney:
+    """The money record of ``strategy`` on ``day`` from that day's prediction rows (:class:`DayMoney` says which rows count)."""
+    kept = er.drop_degraded([r for r in rows_of_day if r.market_date == day], windows)
+    own_rows, what_if_rows, mirror_rows, experiments = _money_rows(kept, strategy)
     own, own_old_n, own_old_rows = _without_old_window(own_rows)
     what_if, wi_old_n, wi_old_rows = _without_old_window(what_if_rows)
     mirror, _mirror_old_n, _mirror_old_rows = _without_old_window(mirror_rows)
@@ -425,7 +460,9 @@ def day_money(rows_of_day: Sequence[Any], strategy: str, day: dt.date, windows: 
     wi_n, wi_wins, wi_net = er._independent_net(what_if)
     mirror_n, _mirror_wins, mirror_net = er._independent_net(mirror)
     return DayMoney(strategy, day, own_n, own_wins, own_net, wi_n, wi_wins, wi_net, mirror_n, mirror_net,
-                    own_old_n + wi_old_n, own_old_rows + wi_old_rows, experiments)
+                    own_old_n + wi_old_n, own_old_rows + wi_old_rows, experiments,
+                    len(own), round(sum(r.pnl_dollars or 0.0 for r in own), 2),
+                    len(what_if), round(sum(r.pnl_dollars or 0.0 for r in what_if), 2))
 
 
 def window_practice(history: Sequence[Any], days: Sequence[dt.date], windows: Sequence[Any] = ()
@@ -439,7 +476,8 @@ def window_practice(history: Sequence[Any], days: Sequence[dt.date], windows: Se
     not" counts them for the desk, as it counts the drive's, so they are added here: independent windows of graded rows outside the
     degraded windows, and the rows dropped as degraded go into ``excluded_rows`` (a session that lost its rows is not a no-trade day).
 
-    Each :class:`DayPractice` also carries ``money`` (:func:`day_money`), the sample the money verdict and the profit lock use."""
+    Each :class:`DayPractice` also carries ``money`` (:func:`day_money`), the sample the money verdict, the profit lock and the losing
+    streak use."""
     out: dict[tuple[str, dt.date], DayPractice] = {}
     rows_by_day: dict[dt.date, list[Any]] = {}
     for row in history:
@@ -467,17 +505,57 @@ def _dollars(value: float) -> str:
 
 
 @dataclass(frozen=True, slots=True)
-class MoneySample:
-    """The money of one strategy over a set of sessions, on ONE basis (:func:`window_money`).
+class BasisFigure:
+    """The money of one basis over a set of sessions: independent windows (``n``, ``wins``, ``net``) and the raw counted rows
+    (``raw_n``, ``raw_net``; ``None`` = not recorded, which is unknown, not zero)."""
 
-    ``basis`` is ``own`` (the strategy's own risk-allowed rows), ``what-if`` (the drive and the desk only), ``none`` (a money record
-    was read and holds no independent trade) or ``unknown`` (no money record at all: an older caller; unknown is not zero)."""
-
-    strategy: str
-    basis: str
     n: int = 0
     wins: int = 0
     net: float = 0.0
+    raw_n: int | None = 0
+    raw_net: float | None = 0.0
+
+    @property
+    def per_trade(self) -> float | None:
+        return self.net / self.n if self.n else None
+
+
+def _figure(days: Sequence[DayMoney], basis: str) -> BasisFigure:
+    """One basis summed over clean sessions. A raw figure is unknown when a session that holds windows did not record it."""
+    n = wins = 0
+    net = raw_net = 0.0
+    raw_n: int | None = 0
+    raw_known = True
+    for m in days:
+        if basis == "own":
+            d_n, d_wins, d_net, d_raw_n, d_raw_net = m.own_n, m.own_wins, m.own_net, m.own_raw_n, m.own_raw_net
+        else:
+            d_n, d_wins, d_net, d_raw_n, d_raw_net = m.what_if_n, m.what_if_wins, m.what_if_net, m.what_if_raw_n, m.what_if_raw_net
+        n += d_n
+        wins += d_wins
+        net += d_net
+        if d_raw_n is None or d_raw_net is None:
+            raw_known = raw_known and d_n == 0                 # a session with no window has no raw row either
+        else:
+            raw_n = (raw_n or 0) + d_raw_n
+            raw_net += d_raw_net
+    if not raw_known:
+        return BasisFigure(n, wins, round(net, 2), None, None)
+    return BasisFigure(n, wins, round(net, 2), raw_n, round(raw_net, 2))
+
+
+@dataclass(frozen=True, slots=True)
+class MoneySample:
+    """The money of one strategy over a set of sessions (:func:`window_money`). **Both bases are always kept** (``own`` and
+    ``what_if``); ``basis`` names the ONE a verdict reads: ``own`` (any own independent trade), ``what-if`` (the drive and the desk),
+    ``none`` (a money record was read and no basis holds a trade) or ``unknown`` (no clean session with a money record: an older
+    caller, or every session degraded; unknown is not zero). ``n``, ``wins`` and ``net`` are the chosen basis's. ``asked`` is how many
+    sessions were asked for: the sample reads the CLEAN ones among them."""
+
+    strategy: str
+    basis: str
+    own: BasisFigure = BasisFigure()
+    what_if: BasisFigure = BasisFigure()
     sessions: tuple[dt.date, ...] = ()
     skipped: tuple[dt.date, ...] = ()
     old_window_n: int = 0
@@ -485,27 +563,46 @@ class MoneySample:
     experiment_rows: int = 0
     mirror_n: int = 0
     mirror_net: float = 0.0
+    asked: int = 0
 
     @property
     def known(self) -> bool:
         return self.basis != "unknown"
 
     @property
+    def chosen(self) -> BasisFigure:
+        return self.own if self.basis == "own" else (self.what_if if self.basis == "what-if" else BasisFigure())
+
+    @property
+    def n(self) -> int:
+        return self.chosen.n
+
+    @property
+    def wins(self) -> int:
+        return self.chosen.wins
+
+    @property
+    def net(self) -> float:
+        return self.chosen.net
+
+    @property
     def per_trade(self) -> float | None:
-        return self.net / self.n if self.n else None
+        return self.chosen.per_trade
 
 
 def window_money(practice: Mapping[tuple[str, dt.date], DayPractice], strategy: str, days: Iterable[dt.date], *,
                  degraded_days: Collection[dt.date] = (), basis: str | None = None) -> MoneySample:
-    """The money sample of ``strategy`` over ``days``: one basis, independent windows, no mirror rows, no old-window rows.
+    """The money sample of ``strategy`` over ``days``: independent windows, no mirror rows, no old-window rows.
 
-    A session in ``degraded_days`` is skipped and named. A session with no money record is not read (unknown is not zero). The basis is
-    ``own`` when any clean session holds an own independent trade, else ``what-if`` (the drive and the desk), else ``none``: **own and
-    what-if rows are never added together.** The BEFORE side of a verdict passes the AFTER side's ``basis``."""
+    A session in ``degraded_days`` is skipped and named. A session with no money record is not read (unknown is not zero). With no
+    clean session the sample is ``unknown``. **Both bases are summed and kept**; the basis a verdict reads is ``own`` when any clean
+    session holds an own independent trade, else ``what-if`` (the drive and the desk), else ``none``. Own and what-if rows are never
+    added together. The BEFORE side of a verdict passes the AFTER side's ``basis``."""
+    asked = list(days)
     clean: list[DayMoney] = []
     used: list[dt.date] = []
     skipped: list[dt.date] = []
-    for day in days:
+    for day in asked:
         entry = practice.get((strategy, day))
         money = None if entry is None else entry.money
         if money is None:
@@ -515,27 +612,22 @@ def window_money(practice: Mapping[tuple[str, dt.date], DayPractice], strategy: 
             continue
         clean.append(money)
         used.append(day)
-    if not clean and not skipped:
-        return MoneySample(strategy, "unknown")
+    if not clean:
+        return MoneySample(strategy, "unknown", skipped=tuple(skipped), asked=len(asked))
+    own = _figure(clean, "own")
+    what_if = _figure(clean, "what-if") if strategy in WHAT_IF_COUNTS_FOR else BasisFigure()
     if basis is None:
-        if sum(m.own_n for m in clean) > 0:
+        if own.n > 0:
             basis = "own"
-        elif strategy in WHAT_IF_COUNTS_FOR and sum(m.what_if_n for m in clean) > 0:
+        elif what_if.n > 0:
             basis = "what-if"
         else:
             basis = "none"
     elif basis not in ("own", "what-if"):
         basis = "none"                                  # the other side had no trade, or no sample: nothing to compare on
-    if basis == "own":
-        n, wins, net = (sum(m.own_n for m in clean), sum(m.own_wins for m in clean), sum(m.own_net for m in clean))
-    elif basis == "what-if" and strategy in WHAT_IF_COUNTS_FOR:
-        n, wins, net = (sum(m.what_if_n for m in clean), sum(m.what_if_wins for m in clean), sum(m.what_if_net for m in clean))
-    else:
-        n = wins = 0
-        net = 0.0
-    return MoneySample(strategy, basis, n, wins, round(net, 2), tuple(used), tuple(skipped),
+    return MoneySample(strategy, basis, own, what_if, tuple(used), tuple(skipped),
                        sum(m.old_window_n for m in clean), sum(m.old_window_rows for m in clean), sum(m.experiment_rows for m in clean),
-                       sum(m.mirror_n for m in clean), round(sum(m.mirror_net for m in clean), 2))
+                       sum(m.mirror_n for m in clean), round(sum(m.mirror_net for m in clean), 2), len(asked))
 
 
 def money_noise(n: int, other: int | None = None) -> str:
@@ -549,8 +641,8 @@ _BASIS_WORDS = {"own": "own shadow trades", "what-if": "what-if windows (modelle
 
 def _left_out(sample: MoneySample) -> list[str]:
     parts: list[str] = []
-    if sample.old_window_n:
-        parts.append(f"{sample.old_window_n} window(s) graded by the old rule left out")
+    if sample.old_window_rows:
+        parts.append(f"{sample.old_window_rows} row(s) graded by the old rule left out")
     if sample.experiment_rows:
         parts.append(f"{sample.experiment_rows} experiment row(s) (arms, rich-lifted) left out")
     if sample.skipped:
@@ -560,28 +652,45 @@ def _left_out(sample: MoneySample) -> list[str]:
     return parts
 
 
+def _figure_text(word: str, fig: BasisFigure) -> str:
+    if fig.n == 0:
+        return f"{word}: no independent trade"
+    raw = (f"raw {fig.raw_n} row(s) summing {_dollars(fig.raw_net)}" if fig.raw_n is not None and fig.raw_net is not None
+           else "raw rows not recorded")
+    return (f"{word}: n={fig.n} independent, {fig.wins} wins, net {_dollars(fig.net)} before fees "
+            f"({_dollars(fig.net / fig.n)} a trade), {raw}, {er.noise_label(fig.n)}")
+
+
 def money_text(sample: MoneySample) -> str:
-    """The ONE sentence every money figure is written with: its basis, "before fees" (no modelled row holds a fee), n (independent
-    windows), the noise label, and what was left out. No figure is turned into a verdict word without its n."""
+    """The ONE sentence every money figure is written with. **Both bases are always in it** (own shadow trades, and what-if windows
+    for the drive and the desk), each with its basis, n (independent windows), wins, net "before fees" (no modelled row holds a
+    fee), the raw rows beside the sweep, and the noise label; then how many CLEAN sessions of the last N it reads, and what was left
+    out. One own trade does not hide the what-if windows. No figure is turned into a verdict word without its n."""
     if not sample.known:
+        if sample.skipped:
+            return (f"no clean session among these {sample.asked} ({len(sample.skipped)} degraded session(s) skipped: "
+                    f"{', '.join(d.isoformat() for d in sample.skipped)}): unknown, never read as zero")
         return "money not computed for these sessions (no money record): unknown, never read as zero"
-    if sample.basis not in _BASIS_WORDS or sample.n == 0:
-        head = (f"no independent trade on the money basis (own, or what-if for the drive and the desk) over "
-                f"{len(sample.sessions)} session(s)")
-    else:
-        head = (f"{_BASIS_WORDS[sample.basis]}: n={sample.n} independent, {sample.wins} wins, net {_dollars(sample.net)} before fees "
-                f"({_dollars(sample.net / sample.n)} a trade), {len(sample.sessions)} session(s), {er.noise_label(sample.n)}")
-    return "; ".join([head, *_left_out(sample)])
+    parts = [_figure_text(_BASIS_WORDS["own"], sample.own)]
+    if sample.strategy in WHAT_IF_COUNTS_FOR:
+        parts.append(_figure_text(_BASIS_WORDS["what-if"], sample.what_if))
+        if sample.own.n > 0 and sample.what_if.n > 0:
+            parts.append(f"a verdict reads the {sample.basis} basis; the two are never added")
+    parts.append(f"the {len(sample.sessions)} clean session(s) of its last {sample.asked}")
+    return "; ".join([*parts, *_left_out(sample)])
 
 
 @dataclass(frozen=True, slots=True)
 class ProfitLock:
-    """Whether a strategy is "in profit" over its look-back: ``True`` (at least :data:`PROFIT_LOCK_MIN_TRADES` independent trades and a
-    net above zero on the money sample), ``False``, or ``None`` when the money sample is unknown (no lock: unknown is not "in profit")."""
+    """Whether a strategy is "in profit" over the clean sessions of its look-back. ``True`` only when EVERY basis that has data (at
+    least :data:`PROFIT_LOCK_MIN_TRADES` independent trade) has a net above zero in the independent windows AND in its raw counted rows;
+    ``failed`` says which basis is not. A basis with no trade neither locks nor unlocks. ``False`` when no basis has data or one is not
+    in profit. ``None`` when the money sample is unknown (no lock: unknown is not "in profit")."""
 
     strategy: str
     sample: MoneySample
     in_profit: bool | None
+    failed: tuple[str, ...] = ()
 
     @property
     def locked(self) -> bool:
@@ -593,23 +702,34 @@ class ProfitLock:
         return {None: "money not computed: no lock", True: "in profit: locked"}.get(self.in_profit, "not in profit: no lock")
 
     def text(self) -> str:
-        k = len(self.sample.sessions)
         if self.in_profit is None:
-            return "money not computed: no lock (unknown is not \"in profit\")"
+            return f"{money_text(self.sample)}: no lock (unknown is not \"in profit\")"
         if self.in_profit:
-            return f"in profit over its last {k} session(s) ({money_text(self.sample)})"
-        return f"not in profit over its last {k} session(s) ({money_text(self.sample)}): no lock"
+            return f"in profit ({money_text(self.sample)})"
+        why = "; ".join(self.failed) if self.failed else "no basis holds an independent trade"
+        return f"not in profit: {why} ({money_text(self.sample)}): no lock"
 
 
 def profit_lock(practice: Mapping[tuple[str, dt.date], DayPractice], strategy: str, days: Iterable[dt.date], *,
                 degraded_days: Collection[dt.date] = ()) -> ProfitLock:
-    """The profit lock of ``strategy`` over ``days`` (the 10-session look-back, ending at the run's day). In profit = at least
-    :data:`PROFIT_LOCK_MIN_TRADES` independent trade(s) AND a net strictly above zero on the money sample. Net exactly $0.00 is not in
-    profit; a degraded session is skipped; an unknown sample is no lock."""
+    """The profit lock of ``strategy`` over ``days`` (the look-back ending at the run's day; the CLEAN sessions are read). Every basis
+    that has data (:data:`PROFIT_LOCK_MIN_TRADES` independent trade or more) must have a net strictly above zero, in its independent
+    windows AND in its raw counted rows (a greedy sweep can net above zero while the rows sum below it). Net exactly $0.00 is not in
+    profit; a degraded session is skipped; an empty basis is ignored; an unknown sample is no lock."""
     sample = window_money(practice, strategy, days, degraded_days=degraded_days)
     if not sample.known:
         return ProfitLock(strategy, sample, None)
-    return ProfitLock(strategy, sample, sample.n >= PROFIT_LOCK_MIN_TRADES and sample.net > 0)
+    bases = [("own", sample.own)] + ([("what-if", sample.what_if)] if strategy in WHAT_IF_COUNTS_FOR else [])
+    checked = [(_BASIS_WORDS[name], fig) for name, fig in bases if fig.n >= PROFIT_LOCK_MIN_TRADES]
+    failed: list[str] = []
+    for word, fig in checked:
+        if not fig.net > 0:
+            failed.append(f"{word}: net {_dollars(fig.net)} over {fig.n} independent trade(s)")
+        elif fig.raw_net is None:
+            failed.append(f"{word}: its raw rows were not recorded")
+        elif not fig.raw_net > 0:
+            failed.append(f"{word}: its {fig.raw_n} raw row(s) sum to {_dollars(fig.raw_net)}")
+    return ProfitLock(strategy, sample, bool(checked) and not failed, tuple(failed))
 
 
 @dataclass(frozen=True, slots=True)
@@ -885,7 +1005,11 @@ def judge_money(rows: Iterable[LedgerRow], practice: Mapping[tuple[str, dt.date]
 
         money_lost    n_after >= 1 and net_after < 0 and (n_before == 0 or net_after / n_after < net_before / n_before)
         money_ok      n_after >= 1 otherwise
-        insufficient  n_after == 0 on the money basis (closed; nothing written; holds no key)
+        insufficient  n_after == 0 on the money basis, or the before side is UNKNOWN (closed; nothing written; holds no key)
+
+    **WORSE than before means strictly worse per trade: an equal loss per trade is not worse, so it is ``money_ok``** (the operator was
+    told "did worse than before"). "Nothing before" is a measured zero (sessions of the look-back before the step, with no trade); a
+    look-back with NO clean session before the step has an unknown before side, and the loss alone does not decide.
 
     A stored money verdict stands (written once). ``expired``: ``first`` is before the look-back (not judged, no block). A row with no
     money event is NEVER read as ``money_ok``: it is derived here, from the data, each run, until it is written."""
@@ -941,6 +1065,15 @@ def judge_money(rows: Iterable[LedgerRow], practice: Mapping[tuple[str, dt.date]
                 f"{closed}, and no independent trade on the money basis in it ({money_text(after)}): nothing written, no key held",
                 window[-1] if window else None, tuple(window))
             continue
+        if not before.known:
+            before_days = [d for d in sessions if d < first]
+            why = ("no session of the look-back before it" if not before_days
+                   else "no clean session of the look-back before it (all degraded or without a money record)")
+            out[row.change_id] = MoneyVerdict(
+                row.change_id, "insufficient",
+                f"{closed}, but its before side is unknown ({why}), so \"worse than before\" cannot be told: nothing written, "
+                "no key held", window[-1], tuple(window))
+            continue
         lost = after.net < 0 and (before.n == 0 or after.net / after.n < before.net / before.n)
         word = "money_lost" if lost else "money_ok"
         versus = (f"before it: n={before.n}, net {_dollars(before.net)} ({_dollars(before.net / before.n)} a trade)" if before.n
@@ -959,6 +1092,8 @@ def money_event_detail(word: str, note: str, window: Sequence[dt.date], after: M
         "window": [window[0].isoformat(), window[-1].isoformat()],
         "n_before": before.n, "n_after": after.n, "net_before": before.net, "net_after": after.net,
         "trade_basis": after.basis, "fees": "before fees", "noise": money_noise(after.n, before.n if before.n else None),
+        "bases": {"own": dataclasses.asdict(after.own), "what_if": dataclasses.asdict(after.what_if)},
+        "clean_sessions": len(after.sessions), "asked_sessions": after.asked,
         "old_window_n": after.old_window_n, "old_window_rows": after.old_window_rows, "experiment_rows": after.experiment_rows,
         "mirror_n": after.mirror_n, "mirror_net": after.mirror_net,
         "skipped_degraded": [d.isoformat() for d in after.skipped],
@@ -1366,36 +1501,54 @@ TIGHTEN_KEYS: dict[str, dict[str, str]] = {
 
 
 def losing_streak(practice: Mapping[tuple[str, dt.date], DayPractice], strategy: str, window: Sequence[dt.date],
-                  sessions: int = er.LOSING_STREAK_SESSIONS) -> list[dt.date]:
-    """The last ``sessions`` TRADED sessions of ``strategy`` in the window when each of them lost (a net under zero); else
-    ``[]``. A session with no practice trade is skipped, not counted as a loss (the operator's 19:44:20 rule is about "losing
-    days in a row" of a strategy that trades)."""
-    traded = [d for d in window if (strategy, d) in practice and practice[(strategy, d)].traded]
+                  sessions: int = er.LOSING_STREAK_SESSIONS, *, degraded_days: Collection[dt.date] = ()) -> list[dt.date]:
+    """The last ``sessions`` TRADED sessions of ``strategy`` in the window when each of them lost (a net under zero); else ``[]``. A
+    session with no practice trade is skipped, not counted as a loss (the operator's 19:44:20 rule is about "losing days in a row" of
+    a strategy that trades).
+
+    **It reads the MONEY sample (fix round 1, 22 Nov 2026, review N-3):** the same rows as the profit lock and the money verdict, so
+    the desk's mirror rows, the drive's arms and rows graded by the old window cannot make a streak, and the lock cannot unlock what
+    the streak would have stepped. A session counts as traded when its money record holds an independent trade (on its own basis: own,
+    else what-if for the drive and the desk), and its net is that basis's. A degraded session is skipped, as the lock skips it. A
+    session with no money record is unknown: not traded, not a loss."""
+    traded: list[tuple[dt.date, float]] = []
+    for day in window:
+        entry = practice.get((strategy, day))
+        money = None if entry is None else entry.money
+        if money is None or day in degraded_days or not money.traded:
+            continue
+        traded.append((day, money.net))
     last = traded[-sessions:]
-    if len(last) == sessions and all(practice[(strategy, d)].net < 0 for d in last):
-        return last
+    if len(last) == sessions and all(net < 0 for _day, net in last):
+        return [day for day, _net in last]
     return []
 
 
-def worst_group(strategy: str, rows: Sequence[Any]) -> str | None:
-    """The side or signal of ``strategy`` that lost the most over ``rows`` (graded, independent, risk-allowed OR what-if for the
-    strategies that count them): ``"C"`` or ``"P"`` (right), or a desk ``"signal:right"`` marker. ``None`` when nothing lost."""
-    from tbot.learning.shadow import independent_rows
-
-    mine = [r for r in rows if (er.strategy_of_row(r) == strategy
-                                 or (strategy == "signal_desk" and r.signal in er.DESK_BELOW_BAR_SIGNALS))
-            and er.is_graded(r) and (r.risk_allowed or strategy in WHAT_IF_COUNTS_FOR)]
+def worst_group(strategy: str, rows: Sequence[Any], windows: Sequence[Any] = ()) -> str | None:
+    """The side or signal of ``strategy`` that lost the most over ``rows``: ``"C"`` or ``"P"`` (right), or a desk ``"signal:right"``
+    marker. ``None`` when nothing lost. **It reads the money sample's rows (fix round 1, review N-3):** outside the degraded
+    ``windows``, graded, one basis a session (own, else what-if for the drive and the desk), not the desk's mirror rows, not the drive's
+    experiment arms, not rows graded by the old window, independent windows. The key rule 6 tightens follows the side that lost, so it
+    must be the side the streak lost on."""
     totals: dict[str, float] = {}
-    for r in independent_rows(mine):
-        right = str(r.right).upper()[:1]
-        if strategy == "signal_desk":
-            base = str(r.signal or "").replace("_below_bar", "").replace("_inverted", "")
-            marker = base if base == "macd_cross" else f"{base}:{right}"
-        elif strategy == "macd_rsi":
-            marker = right
-        else:
-            marker = "*"
-        totals[marker] = totals.get(marker, 0.0) + (r.pnl_dollars or 0.0)
+    by_day: dict[dt.date, list[Any]] = {}
+    for row in er.drop_degraded(rows, windows):
+        by_day.setdefault(row.market_date, []).append(row)
+    for day_rows in by_day.values():
+        own_rows, what_if_rows, _mirror, _experiments = _money_rows(day_rows, strategy)
+        own, _o1, _o2 = _without_old_window(own_rows)
+        what_if, _w1, _w2 = _without_old_window(what_if_rows)
+        chosen = own if own else what_if
+        for r in er.independent_rows(chosen):
+            right = str(r.right).upper()[:1]
+            if strategy == "signal_desk":
+                base = str(r.signal or "").replace("_below_bar", "").replace("_inverted", "")
+                marker = base if base == "macd_cross" else f"{base}:{right}"
+            elif strategy == "macd_rsi":
+                marker = right
+            else:
+                marker = "*"
+            totals[marker] = totals.get(marker, 0.0) + (r.pnl_dollars or 0.0)
     if not totals or min(totals.values()) >= 0:
         return None
     return min(totals, key=lambda k: totals[k])
@@ -1437,9 +1590,9 @@ def decide(strategy: str, *, today: DayPractice, conditions: Sequence[Condition]
       every later no-trade day);
     * a day that traded and COMPLETES (or extends) a losing streak of its last three traded sessions gets a step aimed at the
       losses, never a failed step of the last 10 days and never a key whose step is not judged yet; it is never a switch-off;
-    * **the profit lock (22 Nov 2026, "if a rule is working and making money never mess it"):** a strategy in profit over its last 10
-      sessions (:func:`profit_lock`: a net above zero on the MONEY sample, at least one independent trade; unknown = no lock) gets NO
-      step after a losing streak. The streak stays in the words of the decision: it is a report line. By default the lock stops only
+    * **the profit lock (22 Nov 2026, "if a rule is working and making money never mess it"):** a strategy in profit over the clean sessions
+      of its last 10 (:func:`profit_lock`: on EVERY basis that has data, a net above zero in the independent windows and in the raw
+      rows; unknown = no lock) gets NO step after a losing streak (the streak reads the same money sample). The streak stays in the words of the decision: it is a report line. By default the lock stops only
       this step; :data:`PROFIT_LOCK_COVERS_LOOSEN` also puts it on the no-trade loosening. It comes after the refusals below and
       before :func:`choose_step` and :func:`choose_tighten`;
     * any other day that traded is a keep. **Not built, said plainly (review S6):** his words say the review "loosens, tightens or
@@ -1456,7 +1609,7 @@ def decide(strategy: str, *, today: DayPractice, conditions: Sequence[Condition]
                 return NoStep(strategy, f"no practice trade today, but it is {lock.text()}: the profit lock (it also covers the "
                                         "no-trade loosening) leaves its rules alone", profit_lock=lock)
         return choose_step(strategy, conditions, ctx)
-    streak = losing_streak(ctx.practice, strategy, days)
+    streak = losing_streak(ctx.practice, strategy, days, degraded_days=ctx.degraded_days)
     if streak and streak[-1] == ctx.day:
         lock = profit_lock(ctx.practice, strategy, days, degraded_days=ctx.degraded_days)
         if lock.locked:
