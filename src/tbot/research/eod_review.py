@@ -96,10 +96,12 @@ __all__ = [
 # ---------------------------------------------------------------------------- constants
 
 GUARD_START = dt.time(9, 20)
-GUARD_END = dt.time(16, 5)
-"""Refused from 09:20 up to, not including, 16:05 ET on a trading day (the rule of
-``tbot.research.research_daily.refusal``, kept here as its own copy: that module drags in a
-subprocess runner this review does not need)."""
+GUARD_AFTER_CLOSE = dt.timedelta(minutes=5)
+"""Refused from 09:20 up to, not including, five minutes after THAT DAY'S close, on a trading day. The end comes from
+the exchange calendar (``session_for(day).close``), never from a typed 16:05: on a 13:00 close (Fri 27 Nov 2026, Thu 24 Dec
+2026) the run the operator set for 13:45 was refused until 16:05 (W3-REVIEW R3-5, 21 Nov 2026; CLAUDE.md section 1). On a
+normal day the window is the one of ``tbot.research.research_daily.refusal`` (09:20 to 16:05), kept here as its own copy:
+that module drags in a subprocess runner this review does not need."""
 
 CLIP_LIMIT = REFUSAL_DETAIL_CHARS
 """``rejection.detail`` is cut at this many characters when written (``app.py``; one value, named once in
@@ -235,14 +237,19 @@ def is_denied(key: str) -> bool:
 def refusal(now: dt.datetime) -> str | None:
     """Why the review must not run at ``now``, or ``None``. A naive ``now`` is an error.
 
-    Refused from 09:20 to 16:05 Eastern on a trading day: market hours belong to the live bot and
-    its CPU. On a weekend or a holiday the review may run at any hour.
+    Refused from 09:20 Eastern to five minutes after the day's own close (16:05 on a normal day, 13:05 on a 13:00
+    close) on a trading day: market hours belong to the live bot and its CPU. On a weekend or a holiday the review may
+    run at any hour.
     """
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
     local = now.astimezone(ET)
-    if is_trading_day(local.date()) and GUARD_START <= local.time() < GUARD_END:
-        return (f"{local:%a %d %b %H:%M} ET is inside {GUARD_START:%H:%M} to {GUARD_END:%H:%M} ET on a "
+    session = session_for(local.date())
+    if session is None:
+        return None
+    end = session.close.astimezone(ET) + GUARD_AFTER_CLOSE
+    if GUARD_START <= local.time() and local < end:
+        return (f"{local:%a %d %b %H:%M} ET is inside {GUARD_START:%H:%M} to {end:%H:%M} ET on a "
                 "trading day; market hours belong to the live bot and its CPU")
     return None
 
