@@ -1901,6 +1901,8 @@ W3_LEADS = {
                "## 5. Learning integrity"),
     "w3_gate_first": ("- **The gate-first picker, in shadow (LONG-TERM-GATE-FIRST-SHADOW", "## 5. Learning integrity"),
     "w3_held": ("- **Held read through a timeout-only pause (HELD-READ-THROUGH-PAUSE", "## 5. Learning integrity"),
+    "w3_money_b": ("- **A fresh price before a `long_term` buy, and one re-send after a cancel (LONG-TERM-ENTRY-READ",
+                   "## 5. Learning integrity"),
     "w3_learn": ("- **The rule loop's wave 3: `macd_rsi@base` follows the live shadow rows", "## 6. Failure and resilience"),
     "w3_review": ("- **The daily review process: a change ledger, a 10-day look-back, one applier",
                   "## 6. Failure and resilience"),
@@ -1913,7 +1915,7 @@ W3_LEADS = {
 }
 W3_SECTION = {"w3_timing": "## 2. Data honesty", "w3_schema": "## 2. Data honesty", "w3_cal": "## 4. Risk and money",
               "w3_r17": "## 4. Risk and money", "w3_r22": "## 4. Risk and money", "w3_gate_first": "## 4. Risk and money",
-              "w3_held": "## 4. Risk and money", "w3_learn": "## 5. Learning integrity",
+              "w3_held": "## 4. Risk and money", "w3_money_b": "## 4. Risk and money", "w3_learn": "## 5. Learning integrity",
               "w3_review": "## 5. Learning integrity", "w3_drive_lock": "## 5. Learning integrity",
               "w3_page": "## 7. Interface", "w3_data_dir": "## Working practice"}
 for _name, (_lead, _end) in W3_LEADS.items():
@@ -1943,6 +1945,13 @@ QUOTES.update({
         "and rerun it again. Not stopping it.", "2026-11-21 19:44:20"),
     "21 Nov 19:11:30 too much": ("I think this is too much, right? I think this is spending $100 is too much",
                                  "2026-11-21 19:11:30"),
+    "21 Nov 18:28:57 the table": (
+        "And can you add update the table and start on the remaining things? and what all you need my approval. Once you "
+        "update everything, have it in this thing and give me line by line so that I can talk and I can approve it. I can "
+        "understand more on this and approve it.", "2026-11-21 18:28:57"),
+    "21 Nov 18:28:57 held rows": (
+        "Just hold on to 20th. Don't approve it yet. I'll let you know. I'm not sure on the 46th as well, wait for it.",
+        "2026-11-21 18:28:57"),
 })
 W3_STANDARD = ("21 Nov 18:28:57 remaining stuff", "21 Nov 19:54:12 all advice", "21 Nov 19:55:28 research first",
                "21 Nov 20:01:05 confident", "21 Nov 23:33:15 continue", "22 Nov 02:29:56 bottle")
@@ -1978,6 +1987,13 @@ ROLLBACKS.update({
 })
 ROLLBACKS = {name: ([dataclasses.replace(rev, base=W3_JOIN_HEAD) for rev in revs] if name.startswith("w3_") else revs)
              for name, revs in ROLLBACKS.items()}
+# W3-MONEY-B (plan row 16) joined after `1f6f7de2`; its orders were tried on its own join head.
+W3B_HEAD = "729ba67d"
+ROLLBACKS["w3_money_b"] = [
+    Revert(("729ba67d", "bc1811c4", "e8620a6e", "9c7ed8e4", "57f842bf", "52cd8985", "e2e4f294", "00fb7330", "7b3f7247",
+            "693efd08", "8e63b7ee", "ada7943c", "4478b763", "dcf05dbc", "dd63c921", "33d1f219", "7c16d72f", "fc6e4c81"),
+           base=W3B_HEAD),
+    Revert(("e8620a6e", "9c7ed8e4", "57f842bf"), base=W3B_HEAD)]
 WRONG_ORDERS = (
     *WRONG_ORDERS,
     # Wave 3, on the wave-3 join head: orders that a hand-off or an older entry states and that conflict there.
@@ -2051,7 +2067,10 @@ def test_the_rollback_note_did_not_say_take_wave_three_out_first():
                   "`git checkout 04a39e66 -- docs/rules-daily/README.md`",
                   "The wave-3 entries' own orders were tested on the wave-3 join head `1f6f7de2`."):
         assert words in note, words
-    assert all(rev.base == W3_JOIN_HEAD for name, revs in ROLLBACKS.items() if name.startswith("w3_") for rev in revs)
+    assert all(rev.base == W3_JOIN_HEAD for name, revs in ROLLBACKS.items()
+               if name.startswith("w3_") and name != "w3_money_b" for rev in revs)
+    assert all(rev.base == W3B_HEAD for rev in ROLLBACKS["w3_money_b"])
+    assert "W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first" in note
 
 
 def test_wave_three_taken_out_did_not_leave_the_wave_two_tree(throwaway_clone):
@@ -2117,3 +2136,25 @@ def test_a_wave_three_go_live_check_was_left_out():
     assert "**Go-live check:**" in NIGHT["w3_schema"]
     assert "report_long_term_one_side" in _source("src/tbot/learning/long_term_entry_boot.py")
     assert "LONG_TERM_ONE_SIDE_ROLLBACK" in NIGHT["w3_r22"]
+
+
+def test_the_row16_entry_left_out_its_verdict_history_or_what_its_amendments_say():
+    """Row 16 (W3-MONEY-B): the words of his it rests on, the verdict history as it happened, what the order's quote fields
+    now mean for the review's table, the 429 and 401/403 rule beside row 19, and the amendments it made necessary."""
+    entry = NIGHT["w3_money_b"]
+    for key in ("21 Nov 18:28:57 held rows", "21 Nov 18:28:57 the table"):
+        words, _stamp = QUOTES[key]
+        assert f'"{words}' in entry or words in entry, key
+    for words in ("**The first independent\n  verification: NOT VERIFIED**".replace("\n  ", " "),
+                  "**The re-verification: VERIFIED WITH NOTES**", "**The confirm at `e8620a6e`: VERIFIED**",
+                  "The end-of-day review's \"cancels by quote age\" table", "**A 429 and a 401 or 403 on an entry read still reach "
+                  "the shared machinery**", "`LONG_TERM_ENTRY_READ_PINNED` holds a prod profile at `off`",
+                  "**The cost per buy in requests.**", "Without `bc1811c4` (the hunk)", "**Not claimed.**"):
+        assert words in entry, words
+    assert "Row 16's entry read (W3-MONEY-B, the entry below) does NOT inherit this" in NIGHT["w3_held"]
+    assert "M3-3's entry read (row 16) goes through the same gate" not in NIGHT["w3_held"]
+    assert "*Amended 22 Nov 2026 (wave 3, row 16" in NIGHT["money"]
+    assert "*Amended 22 Nov 2026 (wave 3, row 16).* The review's \"cancels by quote age\" table" in NIGHT["review"]
+    from tbot import config
+
+    assert config.LONG_TERM_ENTRY_READ_PINNED == {"long_term_entry_read_mode": "off"}
