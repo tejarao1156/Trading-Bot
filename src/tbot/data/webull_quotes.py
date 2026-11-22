@@ -202,6 +202,7 @@ __all__ = [
     "classify_failure",
     "cutoff_after_failure",
     "endpoint_problem",
+    "held_read_pause_words",
     "open_basis",
     "open_basis_from_reader",
     "overlay_from_snapshot",
@@ -683,7 +684,7 @@ request into a slow host blocks the exit stage for up to the reader's socket tim
 (the N4 correction in CLAUDE.md section 2). Not locked to paper in code: a module constant, no
 settings row. It cannot act on a prod profile because :meth:`held_hold_reason` has ONE caller,
 ``HeldReader``, which is not built there (``HELD_READ_PINNED``). ``False`` is today's gate exactly;
-it is also the rollback, with a restart.
+it is also the rollback, with a restart (:func:`held_read_pause_words` says which rule is in force).
 """
 
 WATCH_BACKOFF_S = 60.0
@@ -695,6 +696,22 @@ breaker first, so the figure only matters for a refusal that did NOT open it (th
 run): without it the watch, ticking every five seconds, would draw the shared failure count to its
 threshold of three in fifteen seconds and open the scan's breaker for 900 s over a blip the scan,
 asking once a minute, would have outlived. The scan's own next request is the probe."""
+
+
+def held_read_pause_words() -> str:
+    """The clause the held-read boot line and the log say about which open pause stops the in-cycle
+    held read, read from :data:`HELD_READ_THROUGH_TIMEOUT_PAUSE` so it stays true after the rollback
+    (S3 of the review of 22 Nov 2026). It names the held read's own pause and every kind of failure
+    that keeps the shared pause shut: a 401 and an unclassified error as well as a 429, a server
+    error and a connection error. Never raises."""
+    own = ("the held read's own pause is open (3 held timeouts in a row, then 30 s and longer")
+    if HELD_READ_THROUGH_TIMEOUT_PAUSE is True:
+        return (own + "; it ends no later than the shared pause the request went through), or the "
+                "shared pause is open and timeouts alone did not open it (a rate limit (HTTP 429), a "
+                "server error, a 401, a connection error or an unclassified error in the run that "
+                "opened it keeps the read shut)")
+    return own + "), or the shared pause is open, whatever opened it"
+
 
 _TIMEOUT_TYPE_NAMES = frozenset({
     "Timeout", "ReadTimeout", "ConnectTimeout", "ReadTimeoutError",
@@ -2297,6 +2314,9 @@ class WebullQuotes:
                 "unaffected.",
                 problem, endpoint[:120])
             return None
+        # Row 19: say once at boot which pause rule the held read runs under (S3 of the review of
+        # 22 Nov 2026). Read from the constant, so the line is true after its rollback.
+        log.info("webull quotes: the in-cycle held read is skipped when %s", held_read_pause_words())
         return cls(
             app_key=key, app_secret=secret,
             endpoint=endpoint,

@@ -1,15 +1,21 @@
 diff --git a/src/tbot/app.py b/src/tbot/app.py
-index aa64ec7b..f63eb03d 100644
+index aa64ec7b..60f62810 100644
 --- a/src/tbot/app.py
 +++ b/src/tbot/app.py
-@@ -11231,7 +11231,9 @@ def _report_held_read(config: dict, built_in: dict, rows: dict, env,
+@@ -163,6 +163,7 @@ from tbot.data.webull_quotes import (
+     TBOT_WEBULL_BARS,
+     TBOT_WEBULL_CHAIN,
+     WebullQuotes,
++    held_read_pause_words,
+     open_basis_from_reader,
+ )
+ from tbot.data.webull_quotes import (
+@@ -11231,7 +11232,7 @@ def _report_held_read(config: dict, built_in: dict, rows: dict, env,
                      f"exit stage (at most one option request a cycle, none on a healthy cycle, "
                      f"counted on the shared option-snapshot window the scan and the watch count on "
                      f"({SNAPSHOT_REQUESTS_PER_60S} a minute since R4) and never waited for, skipped "
 -                    f"when the window has no room or a breaker is open); {what}, off the printed bid "
-+                    f"when the window has no room, or when a pause is open that began with a rate "
-+                    f"limit (HTTP 429), a server error or a connection error; a pause that began with "
-+                    f"timeouts alone does not stop it); {what}, off the printed bid "
++                    f"when the window has no room, or when {held_read_pause_words()}); {what}, off the printed bid "
                      f"of a two-sided quote the venue stamped (the stamp no more than {MAX_STAMP_AHEAD_S:.0f}s ahead of "
                      f"this machine's clock and no more than {bound:.0f}s old at the decision), "
                      f"through the same exit decision and the same order path as every other "

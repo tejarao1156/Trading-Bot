@@ -732,6 +732,44 @@ def test_the_held_read_stayed_shut_after_the_host_was_back_longer_than_before_ro
     assert on["scan"] == off["scan"]
 
 
+# ============================================================ S3: the sentence reads the constant
+@pytest.mark.parametrize("through", [True, False])
+def test_the_boot_clause_said_a_timeout_pause_does_not_stop_the_read_after_the_rollback(
+        monkeypatch, through):
+    """The words the boot line and the log use are read from the constant, so they stay true after
+    the rollback, and they name every reason the read stays shut: the held read's own pause, and a
+    shared pause with a 429, a server error, a 401, a connection error or an unclassified error in
+    its run (the first wording named three of the five and dropped the held read's own pause)."""
+    monkeypatch.setattr(wq, "HELD_READ_THROUGH_TIMEOUT_PAUSE", through)
+    words = wq.held_read_pause_words()
+    assert "the held read's own pause is open" in words
+    if through:
+        for must in ("timeouts alone did not open it", "HTTP 429", "server error", "401",
+                     "connection error", "unclassified error"):
+            assert must in words, must
+        assert "whatever opened it" not in words
+    else:
+        assert "whatever opened it" in words
+        assert "timeouts alone" not in words and "401" not in words
+    assert consumer_hits("webull quotes: the in-cycle held read is skipped when " + words) == []
+
+
+def test_the_reader_said_nothing_at_boot_about_the_held_pause_rule(caplog, monkeypatch):
+    """``from_env`` writes one INFO line with the rule in force. It is the only boot line the reader
+    owns (the held-read boot line lives in ``app.py``), and it is what makes
+    ``held_read_pause_words`` reachable from ``src`` without the app hunk."""
+    env = {"TBOT_WEBULL_CHAIN": "1", "WEBULL_DATA_APP_KEY": "k" * 12, "WEBULL_DATA_APP_SECRET": "s" * 12}
+    for through in (True, False):
+        monkeypatch.setattr(wq, "HELD_READ_THROUGH_TIMEOUT_PAUSE", through)
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="tbot.data.webull_quotes"):
+            assert wq.WebullQuotes.from_env(env) is not None
+        said = [r.getMessage() for r in caplog.records
+                if r.getMessage().startswith("webull quotes: the in-cycle held read")]
+        assert said == ["webull quotes: the in-cycle held read is skipped when "
+                        + wq.held_read_pause_words()], said
+
+
 # ============================================================ N1: the straddle hold and the flag
 def test_a_straddle_hold_made_at_an_opening_was_marked_by_a_dead_line():
     """N1 of the review. In ``_record_failure`` the straddle hold does not touch the flag: when it is
