@@ -2771,6 +2771,28 @@ def _news_to_trade(
     }
 
 
+def _readiness_base_note(state: DashboardState, capital: float) -> str:
+    """The sentence that says which number the readiness drawdown is measured against, and the float in force.
+
+    P3-5 (W3-PAGE, 21 Nov 2026; his 19:13:40 ET decision, line 2: "only the dashboard's readiness text shows the
+    $2,000 float"). ``capital`` is the SETTING (``cfg["capital"]``, $1,000): it is the base of the drawdown
+    (``research/readiness.py``: the equity curve starts at ``starting_capital``), so the verdict is computed on it and
+    this text says so. The float in force (``_effective_float``: the ledger's float once a capital event applies) is
+    said beside it and is NOT used: a base change would move ``max_drawdown`` and needs his word. Text only; the verdict
+    does not read this. A float that cannot be read is said so: unknown is not zero, and not the setting. Never raises."""
+    base = f"The maximum drawdown is measured against the ${capital:,.2f} capital setting"
+    try:
+        in_force = _effective_float(state)
+        known = in_force is not None and math.isfinite(in_force)
+    except Exception:                                  # a panel never raises
+        in_force, known = None, False
+    if not known:
+        return f"{base}. The float in force could not be read."
+    if abs(in_force - capital) < 0.005:
+        return f"{base}, which is also the float in force."
+    return f"{base}. The float in force is ${in_force:,.2f}; this check does not use it."
+
+
 def _readiness_view(state: DashboardState) -> dict[str, Any]:
     """Whether any strategy has earned real money yet. Usually not, and it says why.
 
@@ -3220,7 +3242,8 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
                           f"priced reflection(s) were in the population before "
                           f"it failed"]}
     notes = [*notes, *v.notes,
-             f"judged against the ${capital:,.2f} float and deflated for "
+             _readiness_base_note(state, capital),
+             f"The verdict is deflated for "
              f"{v.n_trials} trials, the paths the promotion gate counts "
              f"(tbot.learning.promotion.ALL_PATHS): one pooled record of every "
              f"strategy and rule version, not corrected for the rule changes "
