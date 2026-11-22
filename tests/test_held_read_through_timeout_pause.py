@@ -896,6 +896,98 @@ def test_one_timeout_after_a_long_outage_shut_the_held_read_for_a_quarter_hour(
                        f"outage and one timeout, against {off} with the constant False: {reasons}")
 
 
+def _stock_only_recovery(monkeypatch, outage_min, k_options, offset=0.0, *, constant=True,
+                         wanted_cycles=20):
+    """The verifier's second residual (re-verification of fix round 2, ``sim_residual2.py``). A timeout
+    outage, then a recovery cycle in which the STOCK print answers (the shared count goes to 0, the
+    held path's climb is not forgotten) while the scan sends only ``k_options`` option requests (0, 1
+    or 2: fewer than three, so no pause opens), all of them slow. Then ONE slow request on the held
+    path: the held read itself (k 1 or 2: the shared breaker is closed, so it goes and is NOT through
+    a pause) or, for k 0, the first watch tick. From the next cycle everything answers and the held
+    read stays wanted ``wanted_cycles`` cycles (a warm-tier miss). Returns the cycles it was shut."""
+    monkeypatch.setattr(wq, "HELD_READ_THROUGH_TIMEOUT_PAUSE", constant)
+    clock = _Clock(t=10_000.0)
+    state = {"down": True, "slow_once": False}
+
+    def script(n, c):
+        if state["down"]:
+            return _timeout()
+        if state["slow_once"]:
+            state["slow_once"] = False
+            return _timeout()
+        return None
+
+    api = _Api(clock, script, cost_s=3.0)
+    q = _reader(api, clock)
+    start = clock.t
+    after = False
+    shut = wanted = k = 0
+    while wanted < wanted_cycles and k < outage_min + 90:
+        clock.t = max(clock.t, start + k * 60.0)
+        state["down"] = clock.t < start + offset + outage_min * 60.0
+        recovery_cycle = (not after) and (not state["down"]) and q.breaker_reason() is None
+        if recovery_cycle:
+            q._record_success("stock_snapshot", forget=True, sent=q._clock())
+            for _ in range(k_options):                       # slow scan requests, fewer than three
+                sent = clock.t
+                clock.t += 3.0
+                exc = _timeout()
+                q.settle_snapshot_attempt(wq.SnapshotAttempt(1, sent, {}, exc, wq.classify_failure(exc)))
+            state["slow_once"] = k_options > 0               # the held read itself is the slow request
+        elif q.breaker_reason() is None:
+            for _ in range(3 if q._failures < 3 else 1):
+                sent = clock.t
+                if state["down"]:
+                    clock.t += 3.0
+                    exc = _timeout()
+                    q.settle_snapshot_attempt(
+                        wq.SnapshotAttempt(1, sent, {}, exc, wq.classify_failure(exc)))
+                    if q.breaker_reason() is not None:
+                        break
+                else:
+                    q._record_success("snapshot", forget=True, sent=sent)
+        if state["down"] or recovery_cycle or after:
+            if after:
+                wanted += 1
+            if q.held_hold_reason() is not None:
+                shut += 1 if after else 0
+            else:
+                q.held_snapshot(_symbols(1))
+        if recovery_cycle and k_options == 0:
+            state["slow_once"] = True                        # k 0: the first watch tick is the slow one
+        next_cycle = start + (k + 1) * 60.0
+        tick = clock.t + 5.0
+        while tick < next_cycle:
+            clock.t = max(clock.t, tick)
+            if q.watch_hold_reason() is None:
+                q.watch_snapshot(_symbols(1))
+            tick += 5.0
+        if recovery_cycle:
+            after = True
+        k += 1
+    return shut
+
+
+@pytest.mark.parametrize("k_options", [0, 1, 2])
+@pytest.mark.parametrize("outage_min", [20, 60])
+@pytest.mark.parametrize("offset", [0.0, 17.0, 43.0])
+def test_a_stock_only_recovery_then_a_slow_held_request_shut_the_held_read(
+        monkeypatch, outage_min, k_options, offset):
+    """The narrow residual the re-verification of fix round 2 found. The stock print answered (the
+    reset waits for the OPTION endpoint), the scan sent one or two option requests and both were
+    slow, so no pause opened and the held read went, NOT through a pause, and timed out: that
+    counted on the climbed ladder and opened the held path's pause at 900 s. The option answers of
+    the next cycles reset the count and the rung but did not close the pause that was already open:
+    a wanted held read was shut 15 of 20 cycles where the code before row 19 shut it 0 or 1.
+    The reset ends the held path's open pause too: never more cycles shut than with the constant
+    False."""
+    on = _stock_only_recovery(monkeypatch, outage_min, k_options, offset, constant=True)
+    off = _stock_only_recovery(monkeypatch, outage_min, k_options, offset, constant=False)
+    assert on <= off, (f"the held read was shut {on} of 20 wanted cycles after a {outage_min}-minute "
+                       f"outage, a stock-only recovery cycle with {k_options} slow option request(s) "
+                       f"and one slow held request, against {off} with the constant False")
+
+
 def test_a_scan_answer_that_closed_a_pause_the_held_path_went_through_left_its_ladder_climbed():
     """The fix: when the scan's answer on the option endpoint closes a pause that held requests went
     through, the host is back and the held path's failure count and rung are forgotten. R4's shared
@@ -918,6 +1010,7 @@ def test_a_scan_answer_that_closed_a_pause_the_held_path_went_through_left_its_l
         q._record_success("snapshot", forget=True, sent=q._clock())
     assert held._watch_failures == {} and held._watch_openings == 0, \
         "the scan's answer left the held path's climbed ladder in place"
+    assert held._watch_open_until is None, "the scan's answer left the held path's open pause in place"
     assert _shared(held) == _shared(twin), "the reset touched R4's shared state"
     assert held.held_hold_reason() is None
 
@@ -934,6 +1027,7 @@ def test_a_scan_answer_forgot_a_watch_ladder_no_held_request_had_climbed():
     q._record_success("snapshot", forget=True, sent=q._clock())
     assert q._watch_failures == {"snapshot": 3} and q._watch_openings == 1, \
         "a scan answer reset a ladder the watch climbed on its own"
+    assert q._watch_open_until is not None, "a scan answer ended a pause the watch opened on its own"
 
     q2, _api2, clock2 = _quotes(lambda n, c: _timeout(), cost_s=3.0)
     _three_timeouts(q2)

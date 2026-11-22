@@ -686,9 +686,11 @@ minutes or more re-opened the held path's pause at the rung the outage reached (
 shared reader healthy, and a wanted held read was shut 13 to 15 of the next 20 cycles where the code
 before row 19 shut it 0 or 1; now it is shut no more cycles than with the constant False. Only the
 held path's own state moves: R4's counting, the deadline, the cut-off, the ladder and the marks do
-not. **Residual:** the climb survives an answer on the stock-print endpoint alone (the option
-endpoint is the one the held request asks), and a ladder the watch climbed on its own, with no held
-request through a pause, is left as it was.
+not. The held path's pause that is already open ends with the reset (a stock-only recovery cycle
+could otherwise leave a 900 s pause set by one slow held request after the climb). **Residual:** the
+climb survives an answer on the stock-print endpoint alone until the option endpoint answers (the
+option endpoint is the one the held request asks), and a ladder the watch climbed on its own, with no
+held request through a pause, is left as it was.
 
 **It sends MORE requests during a pause, not fewer:** one held request for each held read. A held
 request into a slow host blocks the exit stage for up to the reader's socket timeouts (2 s connect,
@@ -2605,6 +2607,13 @@ class WebullQuotes:
             # is left alone.
             self._watch_failures.pop("snapshot", None)
             self._watch_openings = 0
+            # And the held path's pause that is ALREADY open ends with its climb (re-verification of
+            # fix round 2): a stock-only recovery cycle (the stock print answered, the scan sent one or
+            # two slow option requests, no pause opened) let the held read go, not through a pause; its
+            # timeout opened the held pause at the climbed rung (900 s), and the option answers of the
+            # next cycles reset the count but not that pause: a wanted held read was shut 15 of 20
+            # cycles where the code before row 19 shut it 0 or 1.
+            self._watch_open_until = None
             self._held_through_pause = False
         if forget:
             # Only the endpoint that answered forgets its escalation; another
