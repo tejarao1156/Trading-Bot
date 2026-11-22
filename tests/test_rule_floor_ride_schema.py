@@ -151,6 +151,18 @@ def test_a_floor_ride_rule_on_another_base_was_accepted(tmp_path):
     assert "long_term" in reason and "floor_ride" in reason
 
 
+def test_a_floor_ride_rung_beside_a_give_back_rung_was_accepted(tmp_path):
+    """S4 of the 22 Nov review. In the replay the ride's HOLD is returned before the trend and give-back code, so a
+    give_back or trend_turn rung beside it acts only between +10% and +15% and never above the target while the
+    ride is armed: behaviour nobody wrote down. The rule is exactly a target rung and a floor_ride rung."""
+    for extra in ({"kind": "give_back", "fraction": 0.25}, {"kind": "trend_turn", "bars": 10},
+                  {"kind": "decay_budget", "per_day": 0.5}):
+        raw = _arm(exit__rungs=[{"kind": "target", "fraction": "base"}, {"kind": "floor_ride", "profile": "g1"},
+                                extra])
+        reason = _refused(raw, tmp_path)
+        assert "floor_ride" in reason and extra["kind"] in reason and "only" in reason, (extra, reason)
+
+
 def test_the_rung_profile_was_snapped_to_the_nearest(tmp_path):
     for bad in ("g2", "G1", 1, None, True, "base"):
         raw = _arm(exit__rungs=[{"kind": "target", "fraction": "base"}, {"kind": "floor_ride", "profile": bad}])

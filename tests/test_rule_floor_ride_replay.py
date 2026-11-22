@@ -197,6 +197,20 @@ def test_the_plan_ran_on_a_take_profit_g1_does_not_assume():
         interpret.plan_for(rule, float_dollars=FLOAT)
 
 
+def test_the_interpreter_ran_a_floor_ride_rung_beside_a_give_back_or_trend_rung():
+    """S4 of the 22 Nov review, the interpreter's own lock (the validator refuses these first): a plan whose exit
+    spec carries a give-back or a trend rung beside the ride is not replayable, whatever built the spec."""
+    base = _plan()
+    for extra in ({"kind": "give_back", "fraction": 0.25}, {"kind": "trend_turn", "bars": 10}):
+        block = {"stop_fraction": 0.2, "max_hold_minutes": 370, "overnight": False, "agree": 1,
+                 "on_target": "sell", "rungs": [*RIDE, extra]}
+        spec = interpret._exit_spec(block)
+        assert spec.floor_ride == "g1"
+        with pytest.raises(interpret.NotReplayable, match=extra["kind"]):
+            interpret._check_floor_ride(spec, "long_term", base.plain)
+    interpret._check_floor_ride(interpret._exit_spec({**block, "rungs": RIDE}), "long_term", base.plain)
+
+
 # ------------------------------------------------------------------- one session, end to end
 def _hump(top: float, *, up=(40, 50), hold_until: int = 100, down_end: int = 140, bottom: float = 1.0):
     """A global price scale: 1.0 to ``up[0]``, a straight line to ``top`` at ``up[1]``, flat to ``hold_until``,

@@ -354,6 +354,11 @@ def _check_floor_ride(spec: ExitSpec, base: str, plain: Mapping[str, Any]) -> No
         raise NotReplayable(f"floor_ride is a rung of the long_term exit; this rule's base is {base!r}")
     if spec.overnight or spec.hold_while is not None or spec.target != "base":
         raise NotReplayable("floor_ride needs overnight false, no hold_while and a target rung of 'base'")
+    for name, rung in (("trend_turn", spec.trend_turn_bars), ("give_back", spec.give_back_fraction)):
+        if rung is not None:
+            raise NotReplayable(f"a {name} rung beside floor_ride is not replayed: the ride's hold is decided "
+                                "before the trend and give-back code, so the rung would act in ways nobody "
+                                "specified (the rule has only a target rung and the floor_ride rung)")
     take_profit = long_term_profile(plain).take_profit_fraction
     if abs(take_profit - floor_ride.TARGET_FRACTION) > 1e-9:
         raise NotReplayable(

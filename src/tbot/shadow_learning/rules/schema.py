@@ -590,6 +590,13 @@ def _floor_ride_rules(c: _Check, out: Mapping[str, Any], base: str | None) -> No
     rungs = out.get("rungs")
     if not isinstance(rungs, list) or not any(r.get("kind") == "floor_ride" for r in rungs):
         return
+    others = sorted({str(r.get("kind")) for r in rungs} - {"target", "floor_ride"})
+    if others:
+        # 22 Nov review, S4: in the replay the ride's HOLD is returned before the trend and give-back code, so a
+        # give_back or trend_turn rung beside it would act only between +10% and +15% and never above the target
+        # while the ride is armed. Nobody specified that, so the combination is refused, not run.
+        c.bad("exit.rungs", f"a floor_ride rule has only a 'target' rung and the floor_ride rung: {others} beside it "
+              "would act in ways nobody specified (the ride decides what happens above its floor)")
     target = [r for r in rungs if r.get("kind") == "target"]
     if not target:
         c.bad("exit.rungs", "a floor_ride rung rides past the target, so the exit block needs a 'target' rung")
