@@ -587,6 +587,11 @@ class ProfitLock:
     def locked(self) -> bool:
         return self.in_profit is True
 
+    @property
+    def word(self) -> str:
+        """The lock in three words, for a line that already shows the figures."""
+        return {None: "money not computed: no lock", True: "in profit: locked"}.get(self.in_profit, "not in profit: no lock")
+
     def text(self) -> str:
         k = len(self.sample.sessions)
         if self.in_profit is None:

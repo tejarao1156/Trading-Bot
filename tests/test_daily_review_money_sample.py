@@ -185,10 +185,18 @@ def test_a_two_sided_noise_label_used_the_larger_side():
 
 
 def test_the_day_file_lost_the_money_label():
-    """The day record prints the money of the look-back with its basis and "before fees"."""
+    """The day record prints the money of the look-back with its basis, "before fees", n and the noise label, and the lock."""
     rows = [_drive_row(WINDOW[-1], 10, pnl=-30.0, rid=1), _drive_row(WINDOW[-1], 13, pnl=10.0, rid=2)]
     practice = rr.window_practice(rows, WINDOW)
-    drive = rec.default_window(practice, "opening_drive", WINDOW)
-    lines = rec.money_lines("opening_drive", drive, WINDOW)
-    joined = " ".join(lines)
-    assert "before fees" in joined and "what-if" in joined and "n=2" in joined, joined
+    lock = rr.profit_lock(practice, "opening_drive", WINDOW)
+    today = practice[("opening_drive", DAY)]
+    day = rec.StrategyDay("opening_drive", today, (), rr.NoStep("opening_drive", "keep"), None,
+                          rec.default_window(practice, "opening_drive", WINDOW), lock, lock.sample)
+    record = rec.DayRecord(day=DAY, generated_at=at(DAY, 17, 20), finality=rr.Finality(True, ()), quality_text="q",
+                           sessions=tuple(WINDOW), strategies=(day,), ledger=(), verdicts={})
+    md = rec.render_markdown(record)
+    section = md[md.index("## 1b."):md.index("## 2.")]
+    for words in ("what-if windows (modelled)", "n=2 independent", "net -$20.00 before fees", "noisy", "not in profit: no lock"):
+        assert words in section, (words, section)
+    assert "Profit lock: not in profit" in md[md.index("### `opening_drive`"):]
+    assert "money" in rec.record_json(record)["strategies"][0]

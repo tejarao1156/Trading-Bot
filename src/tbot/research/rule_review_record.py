@@ -20,7 +20,7 @@ from tbot.market_calendar import ET
 from tbot.research import eod_review as er
 from tbot.research import rule_review as rr
 
-__all__ = ["DayRecord", "StrategyDay", "money_lines", "record_json", "render_markdown"]
+__all__ = ["DayRecord", "StrategyDay", "record_json", "render_markdown"]
 
 NOT_CLAIMED = (
     "Not claimed: that looser rules give good trades (the ten-session results judge that); that a step has an effect; that any "
@@ -72,16 +72,6 @@ def _money(value: float) -> str:
 
 def _clock(at: dt.datetime) -> str:
     return f"{at.astimezone(ET):%a %d %b %Y, %H:%M} ET"
-
-
-def money_lines(strategy: str, window: Sequence[rr.DayPractice], sessions: Sequence[dt.date],
-                degraded_days: Sequence[dt.date] = ()) -> list[str]:
-    """The money of ``strategy`` over the look-back and its profit lock, as two lines of text (one basis, before fees, n, the noise label,
-    what was left out)."""
-    practice = {(strategy, p.day): p for p in window}
-    ten = rr.window_money(practice, strategy, sessions, degraded_days=degraded_days)
-    lock = rr.profit_lock(practice, strategy, sessions, degraded_days=degraded_days)
-    return [f"`{strategy}`: {rr.money_text(ten)}", f"profit lock: {lock.text()}"]
 
 
 def _sample_json(s: rr.MoneySample) -> dict[str, Any]:
@@ -166,7 +156,7 @@ def render_markdown(rec: DayRecord) -> str:
             continue
         w(f"- `{sd.strategy}`: {rr.money_text(sd.ten)}")
         if sd.lock is not None:
-            w(f"  - Profit lock: {sd.lock.text()}.")
+            w(f"  - Profit lock: {sd.lock.word} (the figures are the line above).")
     w("- The older report `scripts/eod_review.py` prints its own tighten line after any losing day and does not know the profit lock: "
       "this review decides (README, procedure).")
     w("")
