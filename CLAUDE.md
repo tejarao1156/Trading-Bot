@@ -5833,7 +5833,11 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   regime, 9 to 20 Nov, modelled rows. The greedy sweep re-selects every later window when one early row goes: on 19 Nov, 7 flagged rows
   of 94 move the desk from -$170 to +$100 (a $270 swing), while that day's 94 raw plain rows sum to -$3,077. The drive reads -$21
   (15 windows) when the rows are swept first and cut after; the code cuts the old-window rows, THEN sweeps (a test pins the order).
-  Only the sign "not in profit" is the same in every variant (only the sign is stable, not the size), and the sign is all the lock reads. With the blended counts a lock would
+  Only the sign "not in profit" is the same in every variant of the sweep (only the sign is stable, not the size), and the sign is all
+  the lock reads. After the fix round the raw rows are shown too, and for the drive they disagree with its sweep: over its 4 clean
+  sessions its 14 windows sum -$177 while its 365 raw counted rows sum +$4,617 (the raw rows overlap, so that sum is a sanity check,
+  not a count of trades); the desk's 174 raw rows sum -$4,085, in line with its sweep. The lock needs both above zero, so the drive is
+  "not in profit": that is the stricter reading, not a finding that the drive loses. With the blended counts a lock would
   freeze both strategies on noise; with the money sample it freezes neither. The review's own whole-day rule marks 6 of those 10
   sessions degraded; skipped as well, the money sample covers 4 sessions (drive n=14, -$177; desk n=12, -$62).
 
