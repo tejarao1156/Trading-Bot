@@ -12,7 +12,8 @@ cannot type a value. The value is recomputed here by `eod_review.next_value` fro
 **It refuses, with a stated reason and with nothing written, when:** it is market hours (09:20 to five minutes after the day's own
 close); the profile is prod or a real-money credential is present (the `watcher_allowed` test); the change is not a `setting` row
 still `proposed`; the key is on the deny list, off the shadow allow-list, a `long_term_*` key, a `*_mode` key or a `*_enabled` key;
-the settings table cannot be read (no guess); the strategy's mode is not exactly `shadow` in the table AND in the environment
+the strategy is frozen for promotion (`promotion_freeze.json`, written only by `scripts/review_freeze.py`; a freeze file that cannot be read freezes
+every shadow strategy); the settings table cannot be read (no guess); the strategy's mode is not exactly `shadow` in the table AND in the environment
 (read fresh: a mode key is live); the table's value is no longer the row's old value (a hand edit in between); the recomputed value
 is not the row's value; the move opposes its stated intent (the 18 Nov 14:19 ET wrong-way row).
 
@@ -51,6 +52,7 @@ from tbot.learning.tier_promotion import STRATEGY_MODE_KEYS
 from tbot.market_calendar import ET
 from tbot.ops import change_ledger as ledger
 from tbot.research import eod_review as er
+from tbot.research import promotion_freeze as pf
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -135,6 +137,12 @@ def apply(change_id: str, data_dir: Path, *, clock: dt.datetime, env: Mapping[st
     mode_key = STRATEGY_MODE_KEYS.get(strategy)
     if mode_key is None or strategy == "long_term" or strategy not in er.SHADOW_STRATEGIES:
         print(f"REFUSED: {strategy!r} is not a shadow strategy. Nothing was written.")
+        return EXIT_REFUSED
+    frozen = pf.read_freeze(data_dir).reason_for(strategy)
+    if frozen is not None:
+        print(f"REFUSED: {strategy} is not stepped: {frozen}. A change proposed before the freeze is not applied either (DR-LEARN, 22 Nov "
+              "2026: a strategy that is frozen for promotion keeps one parameter version). `scripts/review_freeze.py unfreeze` is his "
+              "decision. Nothing was written.")
         return EXIT_REFUSED
     rows, complaint = rows_reader()
     if rows is None:
