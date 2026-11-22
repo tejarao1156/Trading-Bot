@@ -1513,7 +1513,7 @@ function watchNote(w){
 function renderWatchlist(w){
   const tb=$("watchlist"); if(!tb) return;
   if(!w||!w.available){
-    tb.innerHTML='<tr><td colspan="8" class="muted">'+((w&&w.note)||"no reading yet")+'</td></tr>';
+    tb.innerHTML='<tr><td colspan="8" class="muted">'+esc((w&&w.note)||"no reading yet")+'</td></tr>';
     $("t-watch").textContent=""; return;
   }
   const rows=w.watches||[];
@@ -1541,10 +1541,10 @@ function renderWatchlist(w){
     const odds = x.probability!=null
       ? Math.round(x.probability*100)+"%"+rowHorizon : "—";
     const badge = x.validated
-      ? `<span style="color:#5fd97a">${Math.round((x.hit_rate||0)*100)}% n=${x.sample}</span>`
+      ? `<span style="color:#5fd97a">${Math.round((x.hit_rate||0)*100)}% n=${esc(x.sample)}</span>`
       : '<span class="muted">unvalidated</span>';
     return `<tr>
-      <td>${x.strike}${x.right} <span class="muted">${x.dte}d</span></td>
+      <td>${esc(x.strike)}${esc(x.right)} <span class="muted">${esc(x.dte)}d</span></td>
       <td>${dir}</td><td>${money(x.cost)}</td>
       <td style="font-size:10.5px">${esc(x.needs)}</td>
       <td>${Math.round(x.confidence_if_triggered*100)}% ${badge}</td>
@@ -2678,8 +2678,8 @@ function renderPnl(d){
     const tier=x.tier==null
       ? `mixed: ${esc((x.tiers||[]).join("+")||"unknown")}` : esc(String(x.tier));
     const c=!recorded?"muted":x.net>0?"pos":x.net<0?"neg":"muted";
-    return `<tr><td>${x.day} <span class="muted" style="font-size:9.5px">${tier}</span></td>`
-      +`<td>${x.trades}</td><td>${x.wins}</td>`
+    return `<tr><td>${esc(x.day)} <span class="muted" style="font-size:9.5px">${tier}</span></td>`
+      +`<td>${esc(x.trades)}</td><td>${esc(x.wins)}</td>`
       +`<td class="muted">${signed(x.gross)}</td>`
       +`<td class="muted">-${money(x.fees||0)}</td>`
       +`<td class="${c}">${signed(x.net)}</td></tr>`;
@@ -3011,19 +3011,22 @@ function renderTrades(d, pl){
       ["venue", esc(t.venue||"unknown")],
       ["contract", esc(t.occ_symbol)],
       ["why bought", esc(b.headline||"—")],
-      ["carried by", b.carried_by],
+      // P3-1 (W3-PAGE, 21 Nov 2026): `whyList` draws each value as markup, so the CALLER escapes. These seven
+      // drew `b.carried_by`, `b.event_class`, `b.agreement`, `b.strategy`, each factor and greek key, and
+      // `sold.detail` as they came (the verifier's note N4).
+      ["carried by", esc(b.carried_by)],
       ["confidence", conf],
-      ["event class", b.event_class],
-      ["corroboration", b.agreement],
-      ["strategy", b.strategy],
+      ["event class", esc(b.event_class)],
+      ["corroboration", esc(b.agreement)],
+      ["strategy", esc(b.strategy)],
       ["factors", Object.keys(b.factors||{}).length
         ? Object.entries(b.factors).map(([k,v])=>
-            `${k} ${typeof v==="number"?v.toFixed(2):v}`).join(" · ") : null],
+            `${esc(k)} ${typeof v==="number"?v.toFixed(2):esc(v)}`).join(" · ") : null],
       ["greeks at entry", Object.keys(b.greeks||{}).length
         ? Object.entries(b.greeks).map(([k,v])=>
-            `${k} ${v==null?"—":Number(v).toFixed(3)}`).join(" · ") : null],
+            `${esc(k)} ${v==null?"—":Number(v).toFixed(3)}`).join(" · ") : null],
       ["why sold", esc(exitReasonLabel(sold.reason))],
-      ["exit detail", sold.detail],
+      ["exit detail", esc(sold.detail)],
       // LOT-CLOCK plan A4. The exit ladder times a whole position from its FIRST
       // purchase, so an add-on can be sold by "held 2.0 hours" after far less of its
       // own. Which lot this was, the position's clock and the lot's own age, in
@@ -3780,6 +3783,14 @@ function esc(t){
     c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 }
 
+// P3-1 (W3-PAGE, 21 Nov 2026): the data-accuracy notes of /api/confidence, one line each, every note escaped. It was
+// `a.notes.map(x=>`...${x}...`)` inline in refresh(): an unescaped sink (the verifier's note N4) that also threw a
+// TypeError on an answer with no `notes` and took every panel drawn after it down. A non-list is no notes.
+function accNotesHtml(notes){
+  if(!Array.isArray(notes)) return "";
+  return notes.map(x=>`<div class="muted" style="font-size:10.5px">· ${esc(x)}</div>`).join("");
+}
+
 function buyCell(b){
   if(!b) return '<td class="bstate muted">—</td>';
   return `<td class="bstate" title="${esc(b.why)}">${esc(b.label)}</td>`;
@@ -4033,13 +4044,13 @@ function healthRow(h){
   // is the defect this panel's own test file names as its model.
   const lim=h.unusable_limit;
   const empty=(h.consecutive_unusable||0)>0
-    ?` <span class="warn">${h.consecutive_unusable}x empty`
-      +`${lim?` of ${lim}`:""}</span>`:"";
+    ?` <span class="warn">${esc(h.consecutive_unusable)}x empty`
+      +`${lim?` of ${esc(lim)}`:""}</span>`:"";
   // The failure counter, drawn the same way. `detail` carries the last error
   // text and was the only thing shown, so a source failing repeatedly looked
   // exactly like one that failed once and recovered.
   const failed=(h.consecutive_failures||0)>0
-    ?` <span class="warn">${h.consecutive_failures}x failed</span>`:"";
+    ?` <span class="warn">${esc(h.consecutive_failures)}x failed</span>`:"";
   const title=esc([h.staleness_basis||"",
     h.expected_gap_s==null?"":`cadence ${ago(h.expected_gap_s)} (p90)`,
     h.detail||""].filter(Boolean).join(" · "));
@@ -4047,7 +4058,7 @@ function healthRow(h){
   // content age, so its age column is not evidence of anything and the operator
   // has to be able to see which rows those are. Tesla files 8-Ks a median of 21
   // days apart, and a 60-day age on that row is normal rather than alarming.
-  return `<td title="${title}"><span class="dot ${h.status}"></span>${esc(h.source)}`
+  return `<td title="${title}"><span class="dot ${esc(h.status)}"></span>${esc(h.source)}`
     +`${h.critical?' <span class="muted">·crit</span>':''}`
     +`${h.sparse?' <span class="muted">·sparse</span>':''}</td>`
     +`<td class="muted">${esc(h.status)}${empty}${failed}</td>`
@@ -5647,7 +5658,7 @@ function changeRowHtml(p){
   const date=p.proposed_at?etStamp(p.proposed_at):"—";
   if(p.status==="proposed"){
     return `<div class="muted" style="font-size:9.5px;margin-bottom:3px">${esc(p.key)}<br>`
-      +`${p.current_value} &rarr; <b>${p.proposed_value}</b><br>`
+      +`${esc(p.current_value)} &rarr; <b>${esc(p.proposed_value)}</b><br>`
       +`<span class="muted">${date} · proposed</span></div>`;
   }
   return `<div class="muted" style="font-size:9.5px;margin-bottom:3px">${esc(p.key)}<br>`
@@ -5803,7 +5814,7 @@ function parameterProposalsHtml(d){
   const demoRows=Object.keys(demotions).sort().map(name=>{
     const row=demotions[name];
     return `<div class="muted" style="font-size:10.5px">${esc(name)}: ${verdictTag(row.verdict)} `
-      +`<span class="muted">(${row.independent_n} independent trade(s))</span>`
+      +`<span class="muted">(${esc(row.independent_n)} independent trade(s))</span>`
       +(row.reasons&&row.reasons.length?` -- ${esc(row.reasons.join("; "))}`:"")
       +`</div>`;
   }).join("");
@@ -5811,8 +5822,8 @@ function parameterProposalsHtml(d){
   const propRows=proposals.length
     ?proposals.map(p=>`<div class="muted" style="font-size:10.5px">${esc(p.strategy)}/${esc(p.key)}: `
       +(p.status==="proposed"
-        ?`${p.current_value} &rarr; <b>${p.proposed_value}</b> (target ${p.measured_target}, `
-          +`${p.independent_n} independent trade(s))`
+        ?`${esc(p.current_value)} &rarr; <b>${esc(p.proposed_value)}</b> (target ${esc(p.measured_target)}, `
+          +`${esc(p.independent_n)} independent trade(s))`
         :`insufficient -- ${esc(p.reason||"")}`)+`</div>`).join("")
     :'<span class="muted">no proposals yet -- the scheduled proposer is not wired in yet</span>';
   // F-UI2 (20 Nov 2026): rows of a removed strategy are not listed (the API serves their count).
@@ -5838,8 +5849,8 @@ function shadowAutoPromotionsHtml(d){
   return `<div style="max-height:${TRADE_LIST_MAX_HEIGHT};overflow-y:auto">`
     +rows.map(p=>`<div class="muted" style="font-size:10.5px;margin-bottom:3px">`
       +`${p.applied_at?etStamp(p.applied_at):"—"} &middot; ${esc(p.strategy)}/${esc(p.key)}: `
-      +`${p.old_value} &rarr; <b>${p.new_value}</b> `
-      +`<span class="muted">(${p.independent_n} independent trade(s), no human approved this write)</span>`
+      +`${esc(p.old_value)} &rarr; <b>${esc(p.new_value)}</b> `
+      +`<span class="muted">(${esc(p.independent_n)} independent trade(s), no human approved this write)</span>`
       +`</div>`).join("")+`</div>`;
 }
 // opening_drive earn-back readiness (DRIVE-EARN-BACK, 11 Nov 2026): read straight from
@@ -6618,15 +6629,17 @@ function renderLab(d,mpb,sbx){
     // A clock-triggered book's "signal" is the word "clock", which says nothing
     // on its own. The minute and the side are what separate one scheduled book
     // from another, and this column is the only place the reader sees them.
+    // P3-1 (W3-PAGE, 21 Nov 2026): every server string of this row is escaped. `b.book` of a model-proposed book is
+    // the one that a MODEL wrote: `validate_proposal` checks the signal, the gates and the numbers, never the id.
     const sig=b.trigger==="clock"
-      ? `clock ${b.scheduled_at||"?"} ${b.side||"?"}`
-      : (b.signal||"conviction")+(b.invert?" (inverted)":"");
+      ? `clock ${esc(b.scheduled_at||"?")} ${esc(b.side||"?")}`
+      : esc(b.signal||"conviction")+(b.invert?" (inverted)":"");
     const v=(b.verdict||"review").toUpperCase();
     // Below the sample floor nothing is scored, and the panel must not imply
     // otherwise: a book on $0.00 with no trades is not leading anything.
     const verdict=b.trades>=30
-      ? `<span style="color:${b.ready?"var(--good)":"var(--warn)"}">${v}</span>`
-      : `<span class="muted">n=${b.trades}/30</span>`;
+      ? `<span style="color:${b.ready?"var(--good)":"var(--warn)"}">${esc(v)}</span>`
+      : `<span class="muted">n=${esc(b.trades)}/30</span>`;
     // A book on a looser bar than the desk says so on its own row. A
     // leaderboard line that does not carry the threshold will be read as
     // though it cleared the desk's.
@@ -6636,19 +6649,19 @@ function renderLab(d,mpb,sbx){
     const bar=b.trigger==="clock"
       ? `<span class="muted" title="${esc(b.schedule||"")}">clock</span>`
       : b.exploring
-      ? `<span class="muted" title="acts at ${b.act_threshold}; `
-        +`${b.cleared_live_bar||0} of ${b.trades} trades also cleared the live `
-        +`bar">explore ${b.act_threshold}</span>` : "";
+      ? `<span class="muted" title="acts at ${esc(b.act_threshold)}; `
+        +`${esc(b.cleared_live_bar||0)} of ${esc(b.trades)} trades also cleared the live `
+        +`bar">explore ${esc(b.act_threshold)}</span>` : "";
     // CLAUDE.md section 3 singles out a model-proposed book for extra
     // scrutiny, so it is marked on the one leaderboard that watches it
     // (audit 2026-11-07 section 3.8) -- every book today is "hand".
     const origin=b.origin==="model"
       ? '<span style="color:var(--warn)" title="proposed by a model, validated through tbot.shadow_learning.learning.model_proposed_books">model</span>' : "";
-    return `<tr><td>${b.book}${bar?" "+bar:""}${origin?" "+origin:""}`
+    return `<tr><td>${esc(b.book)}${bar?" "+bar:""}${origin?" "+origin:""}`
       +labBookDetailHtml(labBooks[b.book])+`</td><td class="muted">${sig}</td>`
-      +`<td>${b.trades}</td>`
+      +`<td>${esc(b.trades)}</td>`
       +`<td style="color:${col}">${net>0?"+":""}${money(net)}</td>`
-      +`<td>${b.open_positions}</td><td>${money(b.equity||0)}</td>`
+      +`<td>${esc(b.open_positions)}</td><td>${money(b.equity||0)}</td>`
       +`<td>${verdict}</td>`
       +`<td class="muted" style="font-size:10px">${esc(b.why||"")}</td></tr>`;
   }).join("");
@@ -6690,7 +6703,7 @@ function renderFeatures(f){
     const c=FEATURE_COLOUR[state];
     const cell=c?`<span style="color:${c}">${esc(state)}</span>`:`<span class="muted">${esc(state)}</span>`;
     return `<tr><td>${esc(x.name)}</td><td>${cell}</td>`
-      +`<td class="muted">${x.since==null?"—":x.since}</td></tr>`;
+      +`<td class="muted">${x.since==null?"—":esc(x.since)}</td></tr>`;
   }).join("");
 }
 
@@ -9054,8 +9067,8 @@ function lcDayRowHtml(strategy,day,isToday,gate){
 // other strategy's proposal, and any long_term proposal without a council verdict yet,
 // renders as plain text with no control.
 function lcProposalRowHtml(p){
-  const change = `${esc(p.key)}: ${p.current_value==null?"—":p.current_value} → `
-    +`<b>${p.proposed_value==null?"—":p.proposed_value}</b>`;
+  const change = `${esc(p.key)}: ${p.current_value==null?"—":esc(p.current_value)} → `
+    +`<b>${p.proposed_value==null?"—":esc(p.proposed_value)}</b>`;
   const verdictTxt = p.council_verdict ? esc(p.council_verdict) : null;
   if(p.strategy!=="long_term" || p.status!=="proposed" || !verdictTxt){
     return `<div class="muted" style="font-size:10.5px">${change}`
@@ -9715,7 +9728,7 @@ function paint(D){
         rows.splice(3,0,["Greeks filled",`${a.greeks_from_overlay} row(s) from another source`]);
       if(want("paper")){
         kv($("accuracy"),rows);
-        $("accnotes").innerHTML=a.notes.map(x=>`<div class="muted" style="font-size:10.5px">· ${x}</div>`).join("");
+        $("accnotes").innerHTML=accNotesHtml(a.notes);
       }
     }else{
       // No chain, no grade -- not the last grade (survivor 17).
@@ -9925,9 +9938,9 @@ function paint(D){
   for(const c of (cy||[])){
     const det=cycleDetail(c);
     const tr=document.createElement("tr");
-    tr.innerHTML=`<td>${c.at.slice(11,19)}</td><td>${c.level}</td>`
-      +`<td class="muted">${c.clusters}n</td><td>${c.candidates}c</td>`
-      +`<td>${c.orders?'<span style="color:var(--accent)">'+c.orders+'</span>':'·'}</td>`
+    tr.innerHTML=`<td>${esc(c.at.slice(11,19))}</td><td>${esc(c.level)}</td>`
+      +`<td class="muted">${esc(c.clusters)}n</td><td>${esc(c.candidates)}c</td>`
+      +`<td>${c.orders?'<span style="color:var(--accent)">'+esc(c.orders)+'</span>':'·'}</td>`
       +`<td style="font-size:10px">${cycleTimingCell(c, n2t&&n2t.cycle_seconds)}</td>`
       +`<td>${det.html}</td>`;
     cb.appendChild(tr);
