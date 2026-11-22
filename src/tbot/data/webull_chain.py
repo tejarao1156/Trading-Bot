@@ -1700,9 +1700,11 @@ class _ThreadLanes:
     **The wake lag (F-N4 step 1).** With :data:`CHAIN_TIMING_RECORD` on, :meth:`wait_first` blocks in
     slices of :data:`WAKE_TICK_S` and returns exactly the set the plain wait returns. A slice that
     TIMED OUT is one sample: how much later than its tick it returned, on the monotonic clock and on
-    the wall clock. This thread is the dispatcher, so a slice that returns 90 s late is the whole
-    process not running (nothing else could have kept it from waking); a slow request leaves the
-    wake on time. With the record off, or ``tick_s`` None or 0, the wait is the plain
+    the wall clock; so is a slice that ended on a finished request but returned later than its tick
+    (a pause that ended with an answer), while one that ended inside its tick is not a sample. This
+    thread is the dispatcher, so a slice that returns 90 s late is the whole process not running
+    (nothing else could have kept it from waking); a slow request leaves the wake on time. With the
+    record off, or ``tick_s`` None or 0, the wait is the plain
     ``cf.wait(futures, return_when=FIRST_COMPLETED)`` with no timeout, as R4 wrote it.
     """
 
@@ -1734,15 +1736,24 @@ class _ThreadLanes:
         while True:
             m0, w0 = self._now(), self._wall()
             done, pending = self._wait(futures, timeout=tick, return_when=cf.FIRST_COMPLETED)
+            # Every slice is timed, the one that ends on an answer too (S1 of the review of 22 Nov
+            # 2026): a pause that ended with a request finishing in the same instant is the 18 Nov
+            # shape, and returning before the sample hid it in a quarter of real stops.
+            self._note_wake(m0, w0, tick, answered=bool(done) or not pending)
             if done or not pending:
                 return done
-            self._note_wake(m0, w0, tick)
 
-    def _note_wake(self, m0: float, w0: float, tick: float) -> None:
-        """One timed-out slice: how late it returned. A fault here costs the sample and nothing else."""
+    def _note_wake(self, m0: float, w0: float, tick: float, *, answered: bool = False) -> None:
+        """One slice: how late it returned. A fault here costs the sample and nothing else.
+
+        A slice that TIMED OUT is always a sample. A slice that ended because a request finished
+        (``answered``) is a sample only when it returned later than its tick: ended inside the tick
+        no wake was due, so there is nothing to be late for and no false positive."""
         try:
             lag = max(0.0, (self._now() - m0) - tick)
             wall_lag = max(0.0, (self._wall() - w0) - tick)
+            if answered and lag == 0.0 and wall_lag == 0.0:
+                return
             self._samples += 1
             self._lag_max = lag if self._lag_max is None else max(self._lag_max, lag)
             self._wall_max = wall_lag if self._wall_max is None else max(self._wall_max, wall_lag)

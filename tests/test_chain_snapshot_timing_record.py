@@ -20,8 +20,13 @@ from __future__ import annotations
 
 import ast
 import concurrent.futures as cf
+import json
 import logging
+import os
 import re
+import signal
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -405,6 +410,111 @@ def test_a_process_pause_looked_like_a_slow_request(caplog):
     assert warn == ("webull_chain: the dispatcher's wait returned 90.0s late (wall clock 90.0s late); "
                     "the process did not run for about that long (a pause or a sleep)")
     assert WARN_TEMPLATE.fullmatch(warn)
+
+
+def test_a_pause_that_ended_with_an_answer_left_no_late_wake(caplog):
+    """S1 of the review of 22 Nov 2026. A slice that returns late TOGETHER with a finished request
+    is a late wake: that is the shape of 18 Nov (the silence ended and three requests failed in
+    the same second). ``wait_first`` returned before it sampled such a slice, so the line said "no
+    lag, slowest request about 4.6 s, timeout", which reads as slow requests when the whole process
+    had stopped. Every slice is timed; this one is 89 s late on both clocks."""
+    clocks = _Clocks()
+    fut = cf.Future()
+
+    def waiter(futures, timeout=None, return_when=None):
+        clocks.m += 90.0
+        clocks.w += 90.0
+        fut.set_result(1)
+        return {fut}, set()
+
+    lanes = wc._ThreadLanes(1, tick_s=1.0, now=clocks.now, wall=clocks.wall, waiter=waiter)
+    try:
+        with caplog.at_level(logging.WARNING, logger=LOGGER):
+            assert lanes.wait_first({fut}) == {fut}
+    finally:
+        lanes.close()
+    samples, lag_max, wall_max, late = lanes.wake_report()
+    assert samples == 1 and late == 1, (samples, late)
+    assert lag_max == pytest.approx(89.0) and wall_max == pytest.approx(89.0)
+    (warn,) = _said(caplog, WARN)
+    assert WARN_TEMPLATE.fullmatch(warn), warn
+
+
+def test_an_answer_inside_its_tick_was_counted_as_a_late_wake(caplog):
+    """The other side of S1: a slice that ends on a completion INSIDE its tick has no lag. It is
+    not a sample (no wake was due) and not a late wake, so the fix adds no false positive, and an
+    empty set of futures (the plain wait returns at once) is not a sample either."""
+    clocks = _Clocks()
+    fut = cf.Future()
+
+    def waiter(futures, timeout=None, return_when=None):
+        clocks.m += 0.3
+        clocks.w += 0.3
+        if futures:
+            fut.set_result(1)
+            return {fut}, set()
+        return set(), set()
+
+    lanes = wc._ThreadLanes(1, tick_s=1.0, now=clocks.now, wall=clocks.wall, waiter=waiter)
+    try:
+        with caplog.at_level(logging.WARNING, logger=LOGGER):
+            assert lanes.wait_first({fut}) == {fut}
+            assert lanes.wait_first(set()) == set()
+    finally:
+        lanes.close()
+    assert lanes.wake_report() == (0, None, None, 0)
+    assert _said(caplog, WARN) == []
+
+
+_STOPPED_CHILD = r"""
+import json, socket, sys
+sys.path.insert(0, sys.argv[2])
+import tbot.data.webull_chain as wc
+print(wc.__file__, flush=True)
+out = []
+for _ in range(int(sys.argv[1])):
+    lanes = wc._ThreadLanes(1, tick_s=0.1)
+    a, b = socket.socketpair()
+    a.settimeout(0.5)
+    fut = lanes.start(a.recv, 1)
+    print("ready", flush=True)
+    lanes.wait_first({fut})
+    out.append(lanes.wake_report())
+    lanes.close()
+    a.close()
+    b.close()
+print(json.dumps(out), flush=True)
+"""
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGSTOP"), reason="needs SIGSTOP")
+def test_a_stopped_process_left_no_late_wake_in_the_record():
+    """S1 against a real process, no network: a child runs the real ``_ThreadLanes`` over one
+    request (a socket read with a 0.5 s timeout); the parent stops it with SIGSTOP 0.02 s in, for
+    0.9 s, so the request's own timeout passes while the process is stopped. When the child wakes,
+    the slice and the request finish together, in either order. With the old loop the late wake was
+    missed in about a quarter of the trials (3 of 12 in the review's probe); every trial must record
+    it."""
+    src = str(Path(wc.__file__).resolve().parents[2])
+    trials = 12
+    child = subprocess.Popen([sys.executable, "-c", _STOPPED_CHILD, str(trials), src],
+                             stdout=subprocess.PIPE, text=True, env=dict(os.environ))
+    try:
+        assert Path(child.stdout.readline().strip()).resolve() == Path(wc.__file__).resolve()
+        for _ in range(trials):
+            assert child.stdout.readline().strip() == "ready"
+            time.sleep(0.02)
+            os.kill(child.pid, signal.SIGSTOP)
+            time.sleep(0.9)
+            os.kill(child.pid, signal.SIGCONT)
+        reports = json.loads(child.stdout.readline())
+        child.wait(timeout=10)
+    finally:
+        if child.poll() is None:
+            os.kill(child.pid, signal.SIGCONT)
+            child.kill()
+    missed = [r for r in reports if not (r[0] >= 1 and r[1] is not None and r[1] >= 0.4)]
+    assert not missed, f"{len(missed)} of {trials} stops left no late wake in the record: {missed}"
 
 
 def test_a_sleep_looked_like_a_pause():
