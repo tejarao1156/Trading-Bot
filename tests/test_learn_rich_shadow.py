@@ -775,6 +775,16 @@ KNOWN_READERS = {
         "what-if stream, never the strategy's own record (eod_review.py, the stream classifier); "
         "its per-strategy samples count only own-tag rows with risk_allowed 1"),
     "scripts/shadow_report.py": "the report: per signal, the block is its own",
+    "scripts/daily_rule_review.py": (
+        "the daily review's command (W3-REVIEW, 21-22 Nov 2026; joined in the wave-3 join): reads "
+        "load_shadow_predictions and hands the rows to rule_review.window_practice, which decides every "
+        "counterfactual by NAME through eod_review.strategy_samples. A strategy's own practice trade is a "
+        "graded row of its EXACT tag with risk_allowed 1. A COUNTERFACTUAL_SIGNALS row (the rich-lifted "
+        "row, the arm rows, the confidence refusal, the desk's <tag>_below_bar rows) or a risk-refused "
+        "row is a what-if stream, never a strategy's own record; for the drive and the desk only "
+        "(rule_review.WHAT_IF_COUNTS_FOR) a graded what-if row answers the review's 'traded or not', "
+        "labelled what-if and counted by independent windows. It writes no learning state: a day file "
+        "and change-ledger rows in the data folder"),
     "src/tbot/learning/tier_promotion.py": (
         "the promotion gate: filters on the EXACT real strategy tags "
         "(opening_drive/macd_rsi/long_term/strategy_space/the five signal_desk sub-signals) -- "
