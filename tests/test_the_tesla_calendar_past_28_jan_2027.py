@@ -180,6 +180,26 @@ def _derived_first_blind(schedule, kind="earnings") -> dt.datetime:
     return rows[-1].when
 
 
+def _probe(schedule):
+    """THE PROBE as a function: ``(the first blind minute the real coverage code reports, the
+    first blind minute the rows say)``, walking from Mon 25 Jan 2027. The two are computed apart,
+    so a loosened coverage function makes them differ."""
+    start = dt.datetime(2027, 1, 25, 9, 0, tzinfo=ET)
+    return (_first_blind_minute(schedule, start, _end_of_list(schedule)),
+            _derived_first_blind(schedule))
+
+
+def _loosened(real):
+    """``_schedule_coverage`` with the loosening the repository refuses to build: a passed guess
+    is stepped over when a later row of the same kind exists."""
+    def loosened(now, kind, schedule, refresh_hint, **kw):
+        rows = sorted((e for e in schedule if e.kind == kind), key=lambda e: e.when)
+        kept = [e for e in schedule
+                if e.kind != kind or e.confirmed or e.when > now or e is rows[-1]]
+        return real(now, kind, kept, refresh_hint, **kw)
+    return loosened
+
+
 def _r17(now, expiry, schedule, *, mode="full"):
     """R17 as the engine calls it, with the module's own schedule replaced for the one call."""
     intent = single_leg(quote=quote(expiry=expiry), submitted_at=now)
@@ -367,8 +387,7 @@ def test_the_calendar_went_blind_at_the_q4_guess_with_a_q1_row_beside_it():
     16:05 ET; after the January edit it is the Q1 row's minute, and this test still holds."""
     schedule = list(TSLA_SCHEDULE)
     start = dt.datetime(2027, 1, 25, 9, 0, tzinfo=ET)
-    expected = _derived_first_blind(schedule)
-    blind = _first_blind_minute(schedule, start, _end_of_list(schedule))
+    blind, expected = _probe(schedule)
     assert blind == expected, (
         f"the earnings calendar goes blind at {blind}, but the first unconfirmed row says "
         f"{expected}")
@@ -381,6 +400,29 @@ def test_the_calendar_went_blind_at_the_q4_guess_with_a_q1_row_beside_it():
     guess = _q4_guess_schedule()
     assert _first_blind_minute(guess, start, _end_of_list(guess)) == Q4_EARNINGS.when
     assert Q1_EARNINGS.when > Q4_EARNINGS.when
+
+
+def test_a_probe_with_a_typed_date_passed_while_the_cliff_was_gone():
+    """REVIEW R4 (its M02). Nothing tested the probe itself: with the loosening planted AND the
+    probe's walk replaced by a typed minute, the probe still passed, and only older tests caught
+    the loosening. This runs the probe on the list as it stands on 21 Nov 2026 (the Q4 earnings
+    row a guess), once against the real coverage code and once against a coverage code that steps
+    over a passed guess when a later row exists. Against the real code the probe's two minutes
+    agree. Against the loosened code they must DISAGREE, and the minute the probe measures moves to
+    the Q1 guess. A probe that types its answer, or does not read the coverage function it
+    names, cannot disagree, so it fails this test."""
+    guess = _q4_guess_schedule()
+    blind, expected = _probe(guess)
+    assert blind == expected == Q4_EARNINGS.when
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(events_module, "_schedule_coverage",
+                   _loosened(events_module._schedule_coverage))
+        loose_blind, loose_expected = _probe(guess)
+    assert loose_expected == expected, "the rows did not change, so the derived minute must not"
+    assert loose_blind != loose_expected, (
+        "the probe did not notice a coverage function that steps over a passed guess: it reads "
+        "nothing from the code it claims to probe")
+    assert loose_blind == Q1_EARNINGS.when, loose_blind
 
 
 def test_a_second_unconfirmed_row_was_added_beside_a_stale_one_and_called_a_fix():
