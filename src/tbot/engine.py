@@ -47,7 +47,7 @@ from tbot.broker.base import (
 )
 from tbot.compute.timeto import expiry_moment, market_date
 from tbot.config import HELD_READ_MODES, PAPER, PROD, paper_loss_halts_off, paper_r7_off
-from tbot.data.chain import ChainSnapshot
+from tbot.data.chain import ChainSnapshot, parse_occ_symbol
 from tbot.data.events import (
     TSLA_SCHEDULE,
     deliveries_coverage,
@@ -127,7 +127,7 @@ from tbot.risk.losing_streak import (
     ConsecutiveLossHalt,
     losing_streak,
 )
-from tbot.risk.order import AccountState, Leg, OrderIntent, Side
+from tbot.risk.order import UNKNOWN_RIGHT, AccountState, Leg, OrderIntent, Side
 from tbot.risk.portfolio import (
     Portfolio,
     Position,
@@ -630,6 +630,16 @@ class DiscoveredBooking(PlacedOrder):
     """
 
     fill_keys: tuple[str | None, ...] = ()
+
+
+def _open_lot_right(occ_symbol: object) -> str:
+    """The option right (``"C"`` or ``"P"``) of an open lot's contract, or ``UNKNOWN_RIGHT`` when its OCC symbol
+    cannot be read (R22's input; unknown is not "no lot"). Never raises."""
+    try:
+        right = parse_occ_symbol(str(occ_symbol))[2]
+    except Exception:
+        return UNKNOWN_RIGHT
+    return right if right in ("C", "P") else UNKNOWN_RIGHT
 
 
 def _as_booked(order: PlacedOrder, base: str, fills: list[Fill],
@@ -9071,9 +9081,15 @@ class Engine:
         # currently-open long-term lot TOGETHER, not on one contract, so it cannot be read off
         # `held_cost_by_occ` (keyed one symbol at a time) without summing it here -- read fresh
         # for every candidate, exactly like `held_cost_by_occ` itself, never cached once a cycle.
-        long_term_open_cost = sum(
-            p.cost_basis() for p in open_positions if self._counts_in_the_long_term_envelope(p)
-        )
+        # LONG-TERM-ONE-SIDE (wave 3, R22): the same lots, in the SAME pass, so the hook is asked once per lot
+        # and the cost and the sides cannot describe two different sets of lots.
+        long_term_costs: list[float] = []
+        long_term_open_rights: set[str] = set()
+        for p in open_positions:
+            if self._counts_in_the_long_term_envelope(p):
+                long_term_costs.append(p.cost_basis())
+                long_term_open_rights.add(_open_lot_right(p.occ_symbol))
+        long_term_open_cost = sum(long_term_costs)
         return AccountState(
             equity=equity,
             cash=cash,
@@ -9085,9 +9101,11 @@ class Engine:
             trades_today=self.trades_today(now),
             long_term_trades_today=self._long_term_trades_today(now),
             long_term_open_cost=long_term_open_cost,
+            long_term_open_rights=frozenset(long_term_open_rights),
             spent_today=self.spent_today(now),
             held_cost_by_occ=held_cost_by_occ,
         )
+
 
     def _friction_other_strategies_see(self, day: dt.date) -> float:
         """The day's friction R7 compares a candidate's round trip against.
