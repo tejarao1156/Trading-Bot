@@ -157,15 +157,14 @@ _CONF_REFUSAL = re.compile(r"below the ([0-9.]+) threshold this desk is acting a
 
 
 def shadow_allow_list() -> frozenset[str]:
-    """Settings a shadow tuning hypothesis may name: the shadow strategies' tunable keys, the three
-    shadow-only extras, and each shadow strategy's own ``<strategy>_enabled`` switch (the one way to
-    turn a failed shadow strategy off, never deleting it)."""
+    """Settings a shadow tuning hypothesis may name: the shadow strategies' tunable keys and the three
+    shadow-only extras. **Never a ``<strategy>_enabled`` switch** (the operator, 21 Nov 2026, 19:44:20 ET: "Not stopping it.
+    ... We'll be enhancing the parameters every day."): the review never switches a shadow strategy off."""
     from tbot.learning.tier_promotion import TUNABLE_KEYS
 
     keys: set[str] = set(EXTRA_SHADOW_KEYS)
     for strategy in SHADOW_STRATEGIES:
         keys.update(TUNABLE_KEYS.get(strategy, ()))
-        keys.add(f"{strategy}_enabled")
     return frozenset(keys)
 
 
@@ -173,13 +172,10 @@ PINNED_KEYS_THE_REVIEW_MAY_TUNE = {
     "opening_drive_move_threshold": (
         "a prod FLOOR (DRIVE_PROD_FLOORS, 0.003): a prod profile never runs the drive's trigger below it, "
         "so a looser paper value is the one lever of a shadow strategy and cannot reach a prod profile"),
-    "macd_rsi_enabled": (
-        "pinned off on a prod profile (MACD_RSI_PINNED): the review's 'off' action sets it false on a "
-        "shadow strategy, the safe direction, and a prod profile cannot turn the strategy on"),
 }
-"""The two keys of the shadow allow-list that a prod profile also pins, floors or caps (RULES-7, 20 Nov
-2026). The pin acts on a prod profile and a paper value is free, so these stay on the allow-list; every
-other pinned, floored or capped key is on the deny list. A new overlap between the allow-list and a pin
+"""The one key of the shadow allow-list that a prod profile also floors (RULES-7, 20 Nov 2026; ``macd_rsi_enabled`` left
+it on 21 Nov 2026 with every other `_enabled` key). The floor acts on a prod profile and a paper value is free, so the key
+stays on the allow-list; every other pinned, floored or capped key is on the deny list. A new overlap between the allow-list and a pin
 fails ``tests/test_eod_review_deny_list.py`` until a reason is written here."""
 
 _PIN_TABLE_SUFFIX = "_PINNED"
@@ -248,7 +244,7 @@ def refusal(now: dt.datetime) -> str | None:
     if session is None:
         return None
     end = session.close.astimezone(ET) + GUARD_AFTER_CLOSE
-    if GUARD_START <= local.time() and local < end:
+    if local.time() >= GUARD_START and local < end:
         return (f"{local:%a %d %b %H:%M} ET is inside {GUARD_START:%H:%M} to {end:%H:%M} ET on a "
                 "trading day; market hours belong to the live bot and its CPU")
     return None
@@ -1165,9 +1161,10 @@ GRID_FRACTION = 0.02
 """One grid step is 2 percent of the key's BOUNDS range: the tuner's own dead zone
 (``parameter_tuner.DEAD_ZONE_FRACTION``), the smallest change that matters and never a leap."""
 
-OFF_AFTER_LOSING_SESSIONS = 3
-"""A shadow strategy is switched off after it lost on each of its last 3 traded sessions. A default
-the operator can change (18 Nov 2026), said in every such line."""
+LOSING_STREAK_SESSIONS = 3
+"""A strategy that lost on each of its last 3 traded sessions gets a step aimed at its losses (the operator, 21 Nov 2026,
+19:44:20 ET, line 11: "you have to update the parameters and rerun it again. Not stopping it."). It is NEVER switched off
+by this review: until 21 Nov 2026 this count switched the strategy's `<strategy>_enabled` row off."""
 
 LOOSER_SIGN: dict[str, int] = {
     # +1: raising the value lets more through (looser); -1: lowering it does. Each line cites the code that
@@ -1283,7 +1280,7 @@ def sample_text(n: int, wins: int, net: float, sessions: int) -> str:
     return f"n={n} independent, {wins} wins, net {_money(net)} before fees: {days}, {noise_label(n)}"
 
 
-ACTIONS = ("loosen", "tighten", "keep", "off", "already_off", "paper")
+ACTIONS = ("loosen", "tighten", "keep", "already_off", "paper")
 NO_SETTING_ACTIONS = ("keep", "already_off", "paper")
 
 
@@ -1292,8 +1289,8 @@ class Hypothesis:
     """One shadow tuning line for tomorrow, from today's trades whatever their number.
 
     ``action`` is ``loosen`` or ``tighten`` (one step of ``key``, from ``current`` to ``value``), ``keep`` (no
-    setting changes), ``off`` (the strategy's own ``<strategy>_enabled`` row to false, never a deletion),
-    ``already_off`` (that row is false already: nothing to tune, no repeated off line) or ``paper`` (the strategy
+    setting changes), ``already_off`` (the operator turned the strategy's own ``<strategy>_enabled`` row off: nothing to
+    tune; this review never turns one off, 21 Nov 2026) or ``paper`` (the strategy
     runs in act mode, so it is paper: needs the operator's word, no setting and no value). The value is code
     arithmetic on the key's grid; no model writes it. ``n``, ``wins`` and ``net`` are the day's independent
     trades and carry a noise label in the line; ``pending`` trades are still open or not yet graded.
@@ -1324,10 +1321,6 @@ class Hypothesis:
         if self.action in NO_SETTING_ACTIONS:
             if self.key is not None or self.value is not None:
                 raise ValueError(f"a {self.action} line changes no setting")
-        elif self.action == "off":
-            if self.key != f"{self.strategy}_enabled" or self.value is not False:
-                raise ValueError("off means the strategy's own <strategy>_enabled row set to false, "
-                                 "never a deletion")
         else:
             if self.key is None or self.current is None or self.value is None:
                 raise ValueError("a loosen or tighten line names its key, its value now and its next value")
@@ -1355,9 +1348,6 @@ class Hypothesis:
         elif self.action == "already_off":
             head += (f"already OFF: `{self.strategy}_enabled` is false, so there is nothing to tune and no "
                      "repeated off line.")
-        elif self.action == "off":
-            head += (f"SWITCH OFF: set `{self.key}` to false (the row, never a deletion). It lost on each "
-                     f"of its last {OFF_AFTER_LOSING_SESSIONS} traded sessions, a default the operator can change.")
         else:
             where = key_grid(self.key)[3]
             head += (f"{self.action.upper()} one step: `{self.key}` from {self.current} to {self.value} "
@@ -1428,7 +1418,7 @@ class DaySample:
     ``n``, ``wins`` and ``net`` are today's independent own trades (risk allowed, graded, outside degraded
     windows). ``what_if_*`` are the same for the trades it would have made (a counterfactual or a risk
     refusal). ``recent`` is the net of each of its last traded sessions, oldest first, up to
-    :data:`OFF_AFTER_LOSING_SESSIONS` of them, today included."""
+    :data:`LOSING_STREAK_SESSIONS` of them, today included."""
 
     strategy: str
     n: int
@@ -1482,12 +1472,12 @@ def strategy_samples(rows: Sequence[PredictionRow], day: dt.date, windows: Seque
             groups[key] = groups.get(key, 0.0) + (r.pnl_dollars or 0.0)
         worst = min(groups, key=lambda k: groups[k]) if groups and min(groups.values()) < 0 else None
         out[strategy] = DaySample(strategy, n, wins, net, wn, ww, wnet, len(by_day),
-                                  tuple(v for _, v in nets[-OFF_AFTER_LOSING_SESSIONS:]), excluded_rows,
+                                  tuple(v for _, v in nets[-LOSING_STREAK_SESSIONS:]), excluded_rows,
                                   pending, worst)
     return out
 
 
-def losing_sessions_in_a_row(recent: Sequence[float], sessions: int = OFF_AFTER_LOSING_SESSIONS) -> bool:
+def losing_sessions_in_a_row(recent: Sequence[float], sessions: int = LOSING_STREAK_SESSIONS) -> bool:
     """True when the last ``sessions`` traded sessions each lost (a net under zero)."""
     return len(recent) >= sessions and all(net < 0 for net in recent[-sessions:])
 
@@ -1634,21 +1624,19 @@ def _line_for(strategy: str, sample: DaySample, funnel: Funnel | None, streams: 
                     "paper")
     if settings.get(f"{strategy}_enabled") is False:
         return keep("its `<strategy>_enabled` row is false", "already_off")
-    if losing_sessions_in_a_row(sample.recent):
-        return Hypothesis(
-            action="off", key=f"{strategy}_enabled", current=True, value=False,
-            reason="a strategy that loses every session it trades is better off than on only if it is switched "
-                   "off; the row can be set back to true",
-            retire_rule="set the row back to true on the operator's word", **common)
+    streak = losing_sessions_in_a_row(sample.recent)
+    streak_text = f"it lost on each of its last {LOSING_STREAK_SESSIONS} traded sessions" if streak else ""
     if sample.n == 0 and sample.pending:
         return keep(f"{sample.pending} of its trades are still open or not yet graded, so today's result is not "
                     "known and a no-trade day cannot be read from it")
-    direction = "tighten" if sample.n and sample.net < 0 else ("keep" if sample.n else "loosen")
+    # Three traded sessions in a row that each lost: a step aimed at the losses, never an off line (the operator, 21 Nov
+    # 2026, 19:44:20 ET: "you have to update the parameters and rerun it again. Not stopping it.").
+    direction = "tighten" if (sample.n and sample.net < 0) or streak else ("keep" if sample.n else "loosen")
     if direction == "keep":
         return keep("it traded today and did not lose")
     choice = _choose(strategy, direction, sample, funnel, streams, settings)
     if choice.key is None:
-        return keep(choice.keep_reason or "no tunable key stands in the way")
+        return keep((streak_text + ": " if streak_text else "") + (choice.keep_reason or "no tunable key stands in the way"))
     current = settings.get(choice.key)
     if not isinstance(current, int | float) or isinstance(current, bool):
         return keep(f"the value `{choice.key}` runs on could not be read, so no step is named")
@@ -1661,7 +1649,8 @@ def _line_for(strategy: str, sample: DaySample, funnel: Funnel | None, streams: 
     at_strict = direction == "loosen" and current == strict_end
     return Hypothesis(
         action=direction, key=choice.key, current=current, value=value,
-        reason=choice.why + ("; it runs at the strictest end of its grid" if at_strict else "")
+        reason=choice.why + (f"; {streak_text}" if streak_text else "")
+        + ("; it runs at the strictest end of its grid" if at_strict else "")
         + (f"; {note}" if note else "") + (f"; {choice.caveat}" if choice.caveat else ""),
         retire_rule="revert the row if tomorrow's independent net is below zero", **common)
 
@@ -1675,8 +1664,9 @@ def hypothesis_lines(samples: Mapping[str, DaySample], funnels: Mapping[str, Fun
     (:data:`USABLE_MINUTES_FLOOR`); the degraded windows of every other day are left out of the sample and
     each line says how much (CLAUDE.md section 5: periods when the system was degraded are excluded).
 
-    The action: ``paper`` when the strategy runs in act mode; ``already_off`` when its ``_enabled`` row is false;
-    ``off`` when it lost on each of its last 3 traded sessions; ``keep`` when it has trades still open or not yet
+    The action: ``paper`` when the strategy runs in act mode; ``already_off`` when its ``_enabled`` row is false (the
+    operator's doing: this review never switches a strategy off); ``tighten`` as well when it lost on each of its last 3
+    traded sessions (a step aimed at the losses); ``keep`` when it has trades still open or not yet
     graded and none graded, or traded and did not lose; ``tighten`` when it traded and lost (the key follows the
     side that lost); ``loosen`` when it placed no trade (the key follows what stopped it), unless no setting can
     change that, and then ``keep`` with the reason. A line carries its sample and a noise label; its value is the
@@ -3210,8 +3200,9 @@ def render_markdown(review: DayReview) -> str:
     w("Rules of this step: shadow settings only (never a `long_term_*` key, a risk rule, "
       "`learning_act_threshold`, `chart_cap`, a prod-pinned or never-loosened key); one line and one change per "
       f"strategy per evening; a step is {GRID_FRACTION:.0%} of the key's BOUNDS range, from the value the bot runs on; "
-      "each change is judged only on trades after its version bump; a failed shadow strategy is switched off by "
-      "its `<strategy>_enabled` row and never deleted. The operator (18 Nov 2026): \"it have to do it daily with "
+      "each change is judged only on trades after its version bump; a shadow strategy is NEVER switched off by "
+      "this review (the operator, 21 Nov 2026, 19:44:20 ET: \"Not stopping it.\"): three losing sessions in a row give "
+      "a step aimed at the losses. The operator (18 Nov 2026): \"it have to do it daily with "
       "what it got\", so no trade count blocks a line; the noise label says how much to trust it. Degraded "
       "windows are left out of the sample and each line says how much; only a day with under half of its minutes "
       "usable gives facts only.")
