@@ -56,6 +56,7 @@ from tbot.data.events import (
     is_in_event_window,
     upcoming_events,
 )
+from tbot.data.held_read import HELD_REFUSED_WORDS
 from tbot.data.news import (
     DEFAULT_HALF_LIFE_S,
     HALF_LIFE_S,
@@ -9326,6 +9327,12 @@ _SWITCH_WHAT: dict[str, str] = {
         "fresh read the pass sends nothing, and the next cycle sells the lot. Off makes the "
         "request wait for the next cycle. It needs manual_close_enabled and held_read_mode act. "
         "A prod profile always sets this switch to OFF."),
+    "held_read_keep_trying": (
+        "Held read that keeps trying, paper only. On, the price check for a held lot does not stop for a slow "
+        "host. A timeout, a connection error or a server error holds nothing, so the read tries again at the next "
+        "step. A rate limit (HTTP 429) holds it for 60 seconds, then 120, 300 and 900 seconds when it repeats. A "
+        "refused credential (HTTP 401 or 403) holds it for 60 seconds. The chain scan keeps its own pause. It "
+        "places no order. Off holds the read as before. A prod profile always sets this switch to OFF."),
     "premarket_recorder_enabled": (
         "Pre-market recorder. It records a gap reading before the open. It ships OFF because "
         "its price source is not a live Webull feed. It only records."),
@@ -10997,6 +11004,11 @@ def _watch_health_row(state: DashboardState, now: dt.datetime) -> dict[str, Any]
             status = "degraded" if gone_quiet or watch.skipped else "healthy"
         else:
             status = "unknown"
+        # HELD-READ-EVERY-5S (22 Nov 2026): a refused credential means no held price check can work. It is the one
+        # reading drawn RED (the producer, ``WebullQuotes``, shares the words through ``tbot.data.held_read``); a
+        # rate-limit wait is "degraded" like any tick that sent nothing. Words only: no new field, route or control.
+        if HELD_REFUSED_WORDS in " ".join(x for x in (watch.reason, watch.skipped) if x):
+            status = "dead"
         parts = [f"held watch {watch.state}"]
         if watch.reason:
             parts.append(watch.reason)

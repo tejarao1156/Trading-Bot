@@ -52,7 +52,19 @@ from tbot.data.webull_chain import SYMBOLS_PER_REQUEST, judge_held_quote
 
 log = logging.getLogger(__name__)
 
-__all__ = ["HeldReader"]
+__all__ = ["HELD_RETRY_WITHIN_S", "HeldReader"]
+
+HELD_RETRY_WITHIN_S = 8.0
+"""The in-cycle read asks ONCE more after a failed request only when fewer than this many seconds have passed since
+the first request started (HELD-READ-EVERY-5S, ``held_read_keep_trying`` ON). A timeout costs at most 5 s (2 s connect
+plus 3 s read), so a retry normally starts at 5 s or less and the read is over by about 10 s, inside the tail budget
+the exit stage already has (N3a); a first request that hung 8 s or more leaves no time for a second one before the
+decision, and none is sent. At most TWO requests for one read, whatever happens to the second."""
+
+_RETRY_KINDS = ("timeout", "connection", "server")
+"""The failure kinds worth one more request: a slow read, a connection error and a server error (the words of
+``tbot.data.webull_quotes.classify_failure``). Never a rate limit (the held path waits), a refused credential (asking
+again cannot fix it) or an unclassified failure; and never a venue that ANSWERED with no row."""
 
 
 class _Limiter(Protocol):
@@ -127,7 +139,23 @@ class HeldReader:
         # nothing below may fail in a way that forgets this send.
         self._limiter.record(at)
         t0 = self._clock()
-        got = snapshot(batch)
+        requests = 1
+        failed_words: str | None = None
+        if self._retries(reader):
+            # HELD-READ-EVERY-5S: the engine's own read asks once more after a request that FAILED (a slow read, a
+            # connection error, a server error), never after a venue that answered with no row.
+            first = reader.held_snapshot_checked(batch)
+            got = first.answers
+            if first.failed:
+                failed_words = f"the request failed ({first.kind})"
+                if first.kind in _RETRY_KINDS:
+                    again = self._retry(reader, hold_reason, batch, t0)
+                    if again is not None:
+                        requests, got = 2, again.answers
+                        failed_words = f"the request failed ({again.kind}) and was asked once more" \
+                            if again.failed else None
+        else:
+            got = snapshot(batch)
         latency_ms = max(0.0, (self._clock() - t0) * 1000.0)
         received_at = self._wall_clock()
         reads: dict[str, HeldRead] = {}
@@ -136,7 +164,7 @@ class HeldReader:
             if answer is None:
                 reads[occ] = HeldRead(
                     occ_symbol=occ, received_at=received_at,
-                    gap="the venue returned no two-sided row for this contract")
+                    gap=failed_words or "the venue returned no two-sided row for this contract")
                 continue
             verdict = judge_held_quote(answer, received_at, self._max_age_s)
             if verdict.mark is None:
@@ -161,4 +189,27 @@ class HeldReader:
                 occ_symbol=occ, received_at=received_at, quote=quote,
                 mark=verdict.mark if gap is None else None,
                 stamp_at=verdict.stamp_at, gap=gap)
-        return HeldReadResult(reads=reads, requests=1, latency_ms=latency_ms)
+        return HeldReadResult(reads=reads, requests=requests, latency_ms=latency_ms)
+
+    def _retries(self, reader: Any) -> bool:
+        """Does this read retry? Only the exit-side read (the default gate and snapshot; the ENTRY read injects its
+        own and never retries) over a reader that says ``held_read_keep_trying`` is ON and can tell a failed request
+        from an empty answer. A fake reader without them gives the old single request."""
+        return (self._snapshot is None and self._hold_reason is None
+                and hasattr(reader, "held_keep_trying") and reader.held_keep_trying is True
+                and hasattr(reader, "held_snapshot_checked") and callable(reader.held_snapshot_checked))
+
+    def _retry(self, reader: Any, hold_reason: Callable[[], str | None], batch: list[str],
+               t0: float) -> Any:
+        """The one retry, or ``None`` when it may not go: the first request started :data:`HELD_RETRY_WITHIN_S` or
+        more ago, the gate says wait (a 429 or a refused credential came in between), or the shared window has no
+        request to spare. Counted on the window BEFORE it is sent, like the first."""
+        if self._clock() - t0 >= HELD_RETRY_WITHIN_S:
+            return None
+        if hold_reason() is not None:
+            return None
+        at = self._wall_clock()
+        if self._limiter.remaining(at) < 1:
+            return None
+        self._limiter.record(at)
+        return reader.held_snapshot_checked(batch)

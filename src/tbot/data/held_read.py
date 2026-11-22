@@ -29,6 +29,8 @@ from dataclasses import dataclass, field
 from tbot.data.chain import OptionQuote
 
 __all__ = [
+    "HELD_RATE_LIMIT_WAIT_WORDS",
+    "HELD_REFUSED_WORDS",
     "MAX_STAMP_AHEAD_S",
     "EntryReadVerdict",
     "HeldRead",
@@ -36,6 +38,18 @@ __all__ = [
     "fresh_entry_quote",
     "held_read_age_s",
 ]
+
+HELD_RATE_LIMIT_WAIT_WORDS = "waiting for Webull's rate limit"
+"""The words the held read's hold reason starts its sentence with while it waits after a rate limit
+(HELD-READ-EVERY-5S, 22 Nov 2026). The page reads them to draw the idle-gap watch amber instead of
+grey (``web.api._watch_health_row``), so the producer (``WebullQuotes.held_hold_reason``) and the
+reader share one spelling. No word that a log parser reads: no "breaker", no "consecutive", no
+"not asking again"."""
+
+HELD_REFUSED_WORDS = "Webull refused the credentials"
+"""The words the held read's hold reason starts its sentence with while it waits after HTTP 401 or 403
+(HELD-READ-EVERY-5S). The page draws the idle-gap watch RED for them (a refused credential means no
+price check can work). Shared by the producer and the page, as :data:`HELD_RATE_LIMIT_WAIT_WORDS` is."""
 
 MAX_STAMP_AHEAD_S = 2.0
 """How far the venue's stamp may sit ahead of the instant the answer was received before the read
@@ -80,7 +94,9 @@ class HeldReadResult:
     reads: Mapping[str, HeldRead] = field(default_factory=dict)
     """One entry per contract that was ASKED (an unanswered one carries its gap)."""
     requests: int = 0
-    """Option-snapshot requests actually sent: 0 when the read was skipped, 1 otherwise."""
+    """Option-snapshot requests actually sent: 0 when the read was skipped, 1 otherwise, and 2 when the
+    first request failed (a timeout, a connection error, a server error) and the read asked once more
+    (HELD-READ-EVERY-5S, ``held_read_keep_trying``; only in that mode)."""
     skipped: str | None = None
     """Why nothing was asked, in words (a breaker, a full window, no reader path), or ``None``."""
     latency_ms: float | None = None
