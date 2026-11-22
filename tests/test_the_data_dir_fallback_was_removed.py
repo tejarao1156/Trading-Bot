@@ -141,7 +141,11 @@ ALLOWED = {
     "data/sources.py": (1, "the news slot state; tests/conftest.py sets _SLOT_STATE_PATH to None per test"),
     "data/webull_chain.py": (1, "the shared request window; tests/conftest.py sets TBOT_CHAIN_RATE_DIR per test"),
     "research/opra_cache.py": (1, "a read-only research cache default"),
-    "shadow_learning/rules/store.py": (1, "default_rules_root(): 'every function takes the root'"),
+    # Review note 7 (22 Nov 2026): the first reason said "every function takes the root" and that nothing outside the module
+    # calls it. `scripts/rule_loop.py:124` uses it as the default of `--rules-root`, and the nightly loop runs on that
+    # default, so removing it would change what the loop reads. Kept on purpose, and named by its caller.
+    "shadow_learning/rules/store.py": (1, "default_rules_root(): the default of `--rules-root` in scripts/rule_loop.py, "
+                                          "which the nightly loop runs on"),
     "web/api.py": (6, "read-only dashboard panels: a follow-up row (F-DATADIR-READERS), not a writer"),
     "web/macd_rsi_watch_view.py": (1, "read-only view: follow-up row"),
     "web/rule_loop_view.py": (1, "read-only view: follow-up row"),
