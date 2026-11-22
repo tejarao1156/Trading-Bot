@@ -170,3 +170,22 @@ def test_the_entry_reader_without_its_own_calls_read_the_held_path():
     quotes = _reader(api, clock)
     plain = HeldReader(quotes, Window(), max_age_s=30.0, wall_clock=clock.wall, clock=clock)
     assert plain([HELD_OCC]).requests == 1 and len(api.times) == 1
+
+
+def test_the_entry_read_did_not_go_through_a_pause_that_timeouts_alone_opened():
+    """Composition with row 19 (``ll/p21-w3-heldread``): the HELD read may go through a shared pause that a run of
+    timeouts alone opened (``HELD_READ_THROUGH_TIMEOUT_PAUSE``). The entry read may not: it adds load to a slow host
+    and gains a price, where the held read protects a lot. Skipped on a tree without row 19."""
+    import tbot.data.webull_quotes as wq
+
+    if not hasattr(wq, "HELD_READ_THROUGH_TIMEOUT_PAUSE"):
+        pytest.skip("row 19 (the held read through a timeout-only pause) is not in this tree")
+    rig = _rig(lambda n, c: None)
+    for at in (0.0, 1.0, 2.0):                           # three scan timeouts in a row: a timeouts-only pause
+        rig.clock.t = at
+        rig.quotes._record_failure(_timeout(), 1)
+    assert rig.quotes._breaker_open()
+    assert rig.exits([HELD_OCC]).requests == 1, "row 19's held read no longer goes through the pause"
+    rig.clock.t = 3.0
+    got = rig.entry([ENTRY_OCC])
+    assert got.requests == 0 and got.skipped, "the entry read went through a shared pause"
