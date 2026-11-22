@@ -178,3 +178,26 @@ def test_the_review_applied_a_paper_change(tmp_path, capsys):
         assert code == 3 and runner.calls == [], out
         assert "REFUSED" in out
     assert AFTER_CLOSE.year == 2026
+
+
+def test_a_long_term_proposal_was_applied(tmp_path, monkeypatch, capsys):
+    """End to end: a day with a passing paper proposal leaves the settings cache and the ledger exactly as they were, and the one applier
+    refuses the proposal's key whatever row names it."""
+    root = tmp_path / "data"
+    root.mkdir()
+    seed(make_ledger(root / "tbot.sqlite3"), lambda conn: None)
+    (root / "config_cache.json").write_text(json.dumps({"long_term_stop_fraction": 0.2}))
+    for day in (FRI, MON):
+        _book(root, day)
+    before = (root / "config_cache.json").read_bytes()
+    script = _script()
+    monkeypatch.setattr(script, "_long_term_lots", lambda trips, paths, day: six_lots())
+    log = root.parent / "fixture.err.log"
+    log.write_text("2026-11-18 10:00:00 ET INFO    mirrored 4 local rows to Postgres\n", encoding="utf-8")
+    assert script.main(["--data-dir", str(root), "--log", str(log), "--date", FRI.isoformat()], now=_at(FRI, 17, 20)) == 0
+    assert json.loads((root / "rules-daily" / f"{FRI}.json").read_text())["paper_proposals"], "the proposal exists in the day file"
+    assert (root / "config_cache.json").read_bytes() == before, "the review wrote a paper setting"
+    assert not [r for r in door.read_ledger(root).rows if "long_term" in r.key or r.strategy == "long_term"]
+    _change(root, key="long_term_stop_fraction", strategy="long_term", old=0.2, new=0.192, raw=True, cid="2026-11-23-long_term-stop-1")
+    code, runner, out = _run(root, "2026-11-23-long_term-stop-1", runner=Runner(), capsys=capsys)
+    assert code == 3 and runner.calls == [] and "REFUSED" in out, out

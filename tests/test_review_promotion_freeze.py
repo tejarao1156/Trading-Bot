@@ -184,7 +184,7 @@ def test_the_freeze_command_froze_a_paper_strategy(tmp_path, capsys):
     for strategy in ("long_term", "strategy_space", "nonsense"):
         assert cli.main(["freeze", strategy, "--words", HIS_WORDS, "--apply", "--data-dir", str(root)], now=now, env={}) == 3
     out = capsys.readouterr().out
-    assert "paper strategy" in out and "Nothing was written" in out
+    assert out.count("is not a shadow strategy") == 3 and "Nothing was written" in out
     (root / "config_cache.json").write_text(json.dumps({"macd_rsi_mode": "act"}))
     assert cli.main(["freeze", "macd_rsi", "--words", HIS_WORDS, "--apply", "--data-dir", str(root)], now=now, env={}) == 3
     assert "not 'shadow'" in capsys.readouterr().out

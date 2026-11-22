@@ -268,3 +268,35 @@ def test_the_trade_book_wrote_anything_but_the_day_file():
     for needle in ("open(", ".write", "execute(", "unlink", "mkdir"):
         assert needle not in source, needle
     assert er  # the module reads the row classifiers of the review
+
+
+def test_a_refused_signal_was_not_explained():
+    """A signal that was refused (the cost gate left no contract; the confidence gate refused the drive) is listed WITH the rule that refused
+    it, in the card and in the JSON, in the words the recorders wrote. Never a bare row that reads as a trade nobody wanted."""
+    bars = [{"day": DAY.isoformat(), "bar_ts": "2026-11-18T15:00:00+00:00", "closes_at": "2026-11-18T15:05:00+00:00", "status": "signal",
+             "side": "call", "occ_symbol": None, "ret_60m_bp": -12.0, "outcome": "no-contract", "best_outcome": "no-contract"}]
+    rows = [prediction(at=OPEN + dt.timedelta(minutes=10), signal="opening_drive_confidence_refused", risk_allowed=False, rid=1,
+                       refusing_rule="CONFIDENCE_BELOW_THRESHOLD")]
+    out = book(rows=rows, bars=bars)
+    by_kind = {c.kind: c for c in out.cards}
+    assert by_kind["signal_only"].refusing_rule == "no-contract" and by_kind["what_if"].refusing_rule == "CONFIDENCE_BELOW_THRESHOLD"
+    text = "\n".join(tb.render_cards(out))
+    assert "refused by no-contract" in text and "refused by CONFIDENCE_BELOW_THRESHOLD" in text
+    data = [tb.card_json(c) for c in out.cards]
+    assert {d["refusing_rule"] for d in data} == {"no-contract", "CONFIDENCE_BELOW_THRESHOLD"}
+
+
+def test_a_trade_was_missing_from_the_cards():
+    """Every closed paper lot, every independent practice window and every raw signal bar of the day is a card: the counts and the cards
+    agree, whatever the mix."""
+    trips = [trip(entry_order=f"e{i}", exit_order=f"x{i}", opened=(10 + i, 0), closed=(10 + i, 30)) for i in range(4)]
+    rows = [prediction(at=OPEN + dt.timedelta(hours=h), signal=sig, risk_allowed=False, rid=i + 1)
+            for i, (h, sig) in enumerate([(0, "opening_drive_confidence_refused"), (2, "opening_drive_confidence_refused"),
+                                          (0, "mean_reversion_below_bar"), (3, "momentum_below_bar")])]
+    bars = [{"day": DAY.isoformat(), "bar_ts": f"2026-11-18T1{h}:00:00+00:00", "closes_at": f"2026-11-18T1{h}:05:00+00:00", "status": "signal",
+             "side": "put", "ret_60m_bp": 5.0, "outcome": "no-contract"} for h in (5, 6)]
+    out = book(trips=trips, rows=rows, bars=bars)
+    assert out.counts["paper_lots"] == 4 and out.counts["practice_windows"] == 4 and out.counts["macd_signal_bars"] == 2
+    assert len(out.cards) == sum(out.counts[k] for k in ("paper_lots", "practice_windows", "macd_signal_bars"))
+    text = "\n".join(tb.render_cards(out))
+    assert text.count("| paper |") == 4

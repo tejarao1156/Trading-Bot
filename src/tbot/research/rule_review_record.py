@@ -255,7 +255,7 @@ def long_term_why(review: er.DayReview, facts: WhyFacts) -> list[str]:
     gaps = "; ".join(facts.gaps) if facts.gaps else "none recorded (\"not recorded\" is not zero)"
     out = ["Why no trade (or why few): `long_term` (paper: no step, only a proposal for your word)",
            f"  - Refused by: {refused}.", f"  - Nearest miss: {facts.nearest}.", f"  - Data gaps: {gaps}."]
-    out.extend(f"  - {line}" for line in facts.extra)
+    out.extend(f"  - {line.strip().removeprefix('- ').strip()}" for line in facts.extra)
     return out
 
 
@@ -276,10 +276,11 @@ def why_lines(sd: StrategyDay) -> list[str]:
         out.append("  - Refused by: no refusing rule was recorded for it today (a rule that said no and left no note is not counted as zero).")
     why = sd.why or WhyFacts()
     out.append(f"  - Nearest miss: {why.nearest}.")
-    gap_parts = [f"{c.label} (n={c.count})" for c in gaps] + list(why.gaps)
+    clipped_said = any(c.cid == "drive.unknown_clipped" for c in gaps)
+    gap_parts = [f"{c.label} (n={c.count})" for c in gaps] + [g for g in why.gaps if not (clipped_said and "cut at the ledger's limit" in g)]
     out.append("  - Data gaps: " + ("; ".join(gap_parts) if gap_parts else "none recorded (\"not recorded\" is not zero)") + ".")
     for line in why.extra:
-        out.append(f"  - {line}")
+        out.append(f"  - {line.strip().removeprefix('- ').strip()}")
     d = sd.decision
     if isinstance(d, rr.StepProposal):
         out.append(f"  - Step: {d.intent} `{d.key}` {d.old} -> {d.new} ({d.condition}).")
@@ -476,7 +477,7 @@ def render_markdown(rec: DayRecord) -> str:
     w("### Paper proposals (the same analysis as the shadow strategies; proposals only, never applied, never a ledger row)")
     w("")
     for note in rec.paper_notes:
-        w(f"- {note}")
+        w(note if note.startswith((" ", "Why no trade")) else f"- {note}")
     if rec.paper_proposals:
         for prop in rec.paper_proposals:
             w("")

@@ -215,3 +215,16 @@ def test_no_chain_and_clipped_notes_were_listed_as_zero_gaps():
     facts = rec.why_facts("opening_drive", review=review, settings=LIVE)
     assert "7 cycles with no chain snapshot" in facts.gaps and any("cut at the ledger's limit" in g for g in facts.gaps)
     assert OpeningDriveLog is not None
+
+
+def test_the_why_block_printed_a_dash_twice_and_a_clipped_note_twice():
+    f = _funnel("opening_drive", no_signal=4)
+    f.stages[er.UNKNOWN_CLIPPED] = 9
+    review = types.SimpleNamespace(funnels={"opening_drive": f}, what_if_silence=["  - Why: not read (no log file was given)"], levels={},
+                                   desk_silence=[], desk_also=[], cancels=[])
+    facts = rec.why_facts("opening_drive", review=review, settings=LIVE)
+    sd = _strategy_day("opening_drive", rr.drive_conditions(f, LIVE), f)
+    sd = rec.StrategyDay(sd.strategy, sd.today, sd.conditions, sd.decision, why=facts)
+    text = "\n".join(rec.why_lines(sd))
+    assert "  -   - " not in text and "  - Why: not read" in text, text
+    assert text.count("cut at the ledger's limit") == 0 and text.count("note cut before its stage (n=9)") == 1, text
