@@ -226,6 +226,10 @@ def test_the_entry_printed_the_two_figures_as_if_they_were_stable():
     for words in ("-$371", "-$62", "one regime", "9 to 20 Nov", "7 flagged rows of 94", "$270", "-$3,077", "only the sign",
                   "cut the old-window rows, THEN sweep"):
         assert words in entry, words
+    # Fix round 2 (VERIFY-1, note 3): the figure named two row sets. Both are stated, and the script's own figure is named.
+    for words in ("94 rows, with the capability-level degraded windows left in", "91 rows, -$2,870",
+                  "The day file prints the script's figure"):
+        assert words in entry, words
 
 
 def test_the_entry_left_out_a_fix_of_the_review():

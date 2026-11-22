@@ -5831,7 +5831,9 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   rows apart: 8 windows, +$474). The research brief printed -$332 for the desk: that figure leaves out the old-window cut. `macd_rsi` has
   one trade, -$15. **These figures are fragile, said plainly (the adversarial review of 22 Nov, `REVIEW-1`, measured it).** They are one
   regime, 9 to 20 Nov, modelled rows. The greedy sweep re-selects every later window when one early row goes: on 19 Nov, 7 flagged rows
-  of 94 move the desk from -$170 to +$100 (a $270 swing), while that day's 94 raw plain rows sum to -$3,077. The drive reads -$21
+  of 94 move the desk from -$170 to +$100 (a $270 swing), while that day's raw plain rows sum to -$3,077 (94 rows, with the
+  capability-level degraded windows left in). The script's own sample also drops those windows: 91 rows, -$2,870, and the same 7
+  flagged rows of 91. The day file prints the script's figure. The drive reads -$21
   (15 windows) when the rows are swept first and cut after; the code cuts the old-window rows, THEN sweeps (a test pins the order).
   Only the sign "not in profit" is the same in every variant of the sweep (only the sign is stable, not the size), and the sign is all
   the lock reads. After the fix round the raw rows are shown too, and for the drive they disagree with its sweep: over its 4 clean
