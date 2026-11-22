@@ -27,10 +27,14 @@ January edit does not fail them. Every walk reads the real ``earnings_coverage``
 from __future__ import annotations
 
 import ast
+import contextlib
 import dataclasses
 import datetime as dt
 import functools
+import importlib
+import inspect
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -105,6 +109,14 @@ def _q4_guess_schedule(schedule=None):
     _need_the_q1_rows()
     schedule = list(TSLA_SCHEDULE) if schedule is None else schedule
     return _replace_row(schedule, Q4_EARNINGS.name, confirmed=False)
+
+
+def _q4_deliveries_guess_schedule(schedule=None):
+    """The shipped list with the Q4 DELIVERIES row forced back to a guess (REVIEW R3): January's
+    step 3 replaces that row in place with ``confirmed=True``, and the deliveries tests that hold
+    the Q4 deliveries cliff must not read the person's edit as a defect."""
+    schedule = list(TSLA_SCHEDULE) if schedule is None else schedule
+    return _replace_row(schedule, Q4_DELIVERIES.name, confirmed=False)
 
 
 def _q4_edited_in_place(schedule=None):
@@ -522,8 +534,11 @@ def test_the_deliveries_calendar_stayed_stale_after_2_jan_with_a_q1_row_beside_i
     """Deliveries has the same cliff, and it is an alarm and no refusal. After the Q4 deliveries
     guess passes (Sat 2 Jan 2027 09:01), ``deliveries_coverage`` is blind with a Q1 row beside it,
     exactly as earnings is. The engine writes that gap as an error line each cycle; R17 refuses
-    nothing for it (the earnings half still answers) and the Q4 window itself fell on a Saturday."""
-    schedule = _q4_guess_schedule()
+    nothing for it (the earnings half still answers) and the Q4 window itself fell on a Saturday.
+
+    Both Q4 rows are forced back to guesses (REVIEW R3), so January's edit of either does not
+    turn this red."""
+    schedule = _q4_deliveries_guess_schedule(_q4_guess_schedule())
     start = dt.datetime(2026, 12, 28, 9, 0, tzinfo=ET)
     blind = _first_blind_minute(schedule, start, _end_of_list(schedule, "deliveries"),
                                 kind="deliveries")
@@ -553,18 +568,23 @@ def test_a_saturday_release_was_called_impossible():
     it refuses nothing) or Mon 4 Jan (it refuses 09:01 to 09:31)."""
     source = Q4_DELIVERIES.source
     assert "cannot be right" not in source
-    assert "unknown" in source.lower(), source
-    assert "Saturday" in source and "Monday" in source
-    assert "2 Jul 2023" in source, "the last time the second fell on a weekend, and Tesla released"
+    if not Q4_DELIVERIES.confirmed:
+        # While the day is a guess the source says it is unknown. Once a person has read Tesla's
+        # release (January's step 3) the row says what was read instead, and these pins stand
+        # down (REVIEW R3).
+        assert "unknown" in source.lower(), source
+        assert "Saturday" in source and "Monday" in source
+        assert "2 Jul 2023" in source, (
+            "the last time the second fell on a weekend, and Tesla released")
     text = EVENTS_FILE.read_text(encoding="utf-8")
     for false_text in ("cannot be right", "A release cannot land there",
                        "almost certainly Monday"):
         assert false_text not in text, (
             f"events.py still says {false_text!r}: a Saturday release is possible (Sat 2 Jan 2021, "
             f"Sat 2 Oct 2021, Sun 2 Jan 2022 and five more weekend dates to 2 Jul 2023)")
-    # The row itself did not move: the correction is text, not a date.
-    assert Q4_DELIVERIES.when == dt.datetime(2027, 1, 2, 9, 1, tzinfo=ET)
-    assert Q4_DELIVERIES.confirmed is False
+    # The row itself did not move: the correction is text, not a date. (Until a person confirms it.)
+    if not Q4_DELIVERIES.confirmed:
+        assert Q4_DELIVERIES.when == dt.datetime(2027, 1, 2, 9, 1, tzinfo=ET)
 
 
 def _second_of_each_month(first: dt.date, last: dt.date):
@@ -592,8 +612,8 @@ def test_a_claim_about_the_second_of_a_month_was_false():
     text = EVENTS_FILE.read_text(encoding="utf-8")
     assert "second of a month" not in source, source
     assert "second of a month" not in text, "events.py still says the second of a month"
-    assert "second day of a quarter" in source, source
-    assert "second day of a quarter" in text
+    if not Q4_DELIVERIES.confirmed:                 # a confirmed row says what was read instead
+        assert "second day of a quarter" in source, source
 
 
 def test_the_second_day_of_a_quarter_has_not_fallen_on_a_weekend_since_2_jul_2023():
@@ -645,3 +665,139 @@ def test_the_january_procedure_was_only_in_a_chat_message():
     assert re.search(r"Q1 2027 rows? (?:do|does) not remove", flat), flat
     # And it does not say the cliff is gone or loosen the rule.
     assert "step over" in flat or "stepped over" in flat
+
+
+# ------------------------------------------------------ the January edit, planted in memory
+# REVIEW R3. The person who edits this list in January is not the builder, and a test that goes
+# red on the very edit the repository asks for punishes them (DATA-4's N1 and N2 were that
+# defect). The meta tests below plant the whole January edit in memory (Q4 earnings AND Q4
+# deliveries replaced in place, confirmed, with sources that say what was read; the earnings date
+# moved a day, the deliveries date moved to the Monday) and run the tests that must survive it.
+_JANUARY_EARNINGS_SOURCE = (
+    "Tesla's own announcement, in its Q4 2026 production-and-deliveries release of 4 Jan 2027: "
+    "results after market close on Tuesday, January 26, 2027. Secondary reading: a wire copy of "
+    "that release, read on 4 Jan 2027 by a person. A primary page was not read")
+_JANUARY_DELIVERIES_SOURCE = (
+    "Tesla's own release of its Q4 2026 production and deliveries, published on Monday 4 Jan "
+    "2027. Secondary reading: a wire copy of the release, read on 4 Jan 2027 by a person. The "
+    "8-K was not opened")
+
+# The existing tests that DO go red at the January edit, because they pin the Q4 rows as guesses.
+# The edit has to update them, and the docstring of `TSLA_SCHEDULE` (step 5) names them so the
+# person editing does not have to find them. `test_the_tests_the_january_edit_turns_red_...` checks
+# that this list is still true in both directions.
+JANUARY_EDIT_TURNS_RED = (
+    ("tests.test_r17_same_day", "test_a_blind_calendar_refused_nothing_in_same_day_mode"),
+    ("tests.test_the_deliveries_calendar_confirmation",
+     "test_the_deliveries_window_after_confirmation_is_unchanged"),
+    ("tests.test_the_deliveries_calendar_confirmation",
+     "test_the_real_calendar_still_alarms_when_the_next_deliveries_date_passes_unconfirmed"),
+    ("tests.test_the_deliveries_window_blocked_three_sessions",
+     "test_the_calendar_alarms_for_deliveries_are_unchanged"),
+)
+# Test modules whose tests without arguments must survive it.
+JANUARY_EDIT_SURVIVORS_ELSEWHERE = (
+    "tests.test_earnings_calendar",
+    "tests.test_the_q3_earnings_date_stayed_a_guess_after_tesla_announced_it",
+    "tests.test_deliveries_calendar_running_out_had_no_coverage_check",
+    "tests.test_macro_calendar",
+)
+
+
+@contextlib.contextmanager
+def _the_january_edit_planted():
+    """Replace the two Q4 rows IN PLACE in the shipped list (the same list object every module
+    imported) and in this file's own constants, then put everything back."""
+    me = sys.modules[__name__]
+    shipped = list(TSLA_SCHEDULE)
+    earnings = dataclasses.replace(
+        Q4_EARNINGS, when=dt.datetime(2027, 1, 26, 16, 5, tzinfo=ET), confirmed=True,
+        source=_JANUARY_EARNINGS_SOURCE)
+    deliveries = dataclasses.replace(
+        Q4_DELIVERIES, when=dt.datetime(2027, 1, 4, 9, 1, tzinfo=ET), confirmed=True,
+        source=_JANUARY_DELIVERIES_SOURCE)
+    for row in (earnings, deliveries):
+        assert not _what_the_source_never_says(row.source), row.name
+    edited = [earnings if e.name == Q4_EARNINGS.name
+              else deliveries if e.name == Q4_DELIVERIES.name else e for e in shipped]
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(me, "Q4_EARNINGS", earnings)
+        mp.setattr(me, "Q4_DELIVERIES", deliveries)
+        TSLA_SCHEDULE[:] = edited
+        try:
+            yield edited
+        finally:
+            TSLA_SCHEDULE[:] = shipped
+
+
+def _tests_without_arguments(module_name: str):
+    module = importlib.import_module(module_name)
+    return [(name, fn) for name, fn in sorted(vars(module).items())
+            if name.startswith("test_") and inspect.isfunction(fn)
+            and not inspect.signature(fn).parameters]
+
+
+def _failures(tests) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for name, fn in tests:
+        try:
+            fn()
+        except BaseException as exc:                        # an assertion, or an error
+            out[name] = f"{type(exc).__name__}: {str(exc)[:200]}"
+    return out
+
+
+def test_the_january_edit_turned_a_test_of_this_file_red():
+    """Plant the full January edit and run every test of THIS file (and the plain-argument tests
+    of the other calendar files named above) against it. None may go red: the probe and the cliff
+    tests force the Q4 rows back to guesses, the Saturday pins read a confirmed row as the row the
+    person has now read, and the rows of the Q1 pins do not depend on Q4."""
+    me = sys.modules[__name__]
+    mine = [(n, f) for n, f in _tests_without_arguments(__name__)
+            if n != "test_the_january_edit_turned_a_test_of_this_file_red"
+            and not n.startswith("test_the_tests_the_january_edit")]
+    assert len(mine) >= 14, [n for n, _ in mine]
+    shipped = list(TSLA_SCHEDULE)
+    with _the_january_edit_planted() as edited:
+        assert Q4_EARNINGS.confirmed and me.Q4_DELIVERIES.confirmed
+        assert next(e for e in TSLA_SCHEDULE if e.name == Q4_EARNINGS.name).confirmed
+        failed = _failures(mine)
+        for module_name in JANUARY_EDIT_SURVIVORS_ELSEWHERE:
+            failed.update({f"{module_name}.{k}": v
+                           for k, v in _failures(_tests_without_arguments(module_name)).items()})
+        # The key outcomes, asserted directly on the planted list as well.
+        probe = _first_blind_minute(edited, dt.datetime(2027, 1, 25, 9, 0, tzinfo=ET),
+                                    _end_of_list(edited))
+        assert probe == Q1_EARNINGS.when, probe
+        verdict = _r17(dt.datetime(2027, 1, 28, 16, 6, tzinfo=ET), dt.date(2027, 1, 29), edited)
+        assert verdict.passed, verdict.detail
+        assert _first_blind_minute(edited, dt.datetime(2026, 12, 28, 9, 0, tzinfo=ET),
+                                   _end_of_list(edited, "deliveries"),
+                                   kind="deliveries") == Q1_DELIVERIES.when
+    assert not failed, f"the January edit turns these red: {failed}"
+    assert list(TSLA_SCHEDULE) == shipped, "the planted edit was not put back"
+
+
+def test_the_tests_the_january_edit_turns_red_are_the_ones_the_procedure_names():
+    """The other direction. The existing tests that pin the Q4 rows as guesses DO go red at the
+    edit; they are listed in ``JANUARY_EDIT_TURNS_RED`` and by name in the docstring of
+    ``TSLA_SCHEDULE`` (step 5), so the person editing updates them instead of finding them. Each
+    still goes red under the planted edit (a test made edit-proof leaves the list), and each is
+    named in the docstring."""
+    tree = ast.parse(EVENTS_FILE.read_text(encoding="utf-8"))
+    flat = " ".join((_attribute_docstring(tree, "TSLA_SCHEDULE") or "").split())
+    with _the_january_edit_planted():
+        for module_name, test_name in JANUARY_EDIT_TURNS_RED:
+            fn = getattr(importlib.import_module(module_name), test_name)
+            assert not inspect.signature(fn).parameters, f"{test_name} takes a fixture now"
+            try:
+                fn()
+            except AssertionError:
+                pass
+            else:
+                raise AssertionError(
+                    f"{module_name}.{test_name} no longer goes red at the January edit: take it "
+                    f"off JANUARY_EDIT_TURNS_RED and off the docstring of TSLA_SCHEDULE")
+            assert test_name in flat, (
+                f"the docstring of TSLA_SCHEDULE does not name {test_name}, which the January "
+                f"edit turns red")
