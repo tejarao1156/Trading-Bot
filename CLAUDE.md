@@ -5749,9 +5749,9 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   written once" now holds for TWO verdicts. The first (`worked`, `no_effect`, `worse`: did it trade, or did the tightened strategy do
   worse per trade) is unchanged and is never rewritten. A second, by money (`money_ok` or `money_lost`), is written once when its
   window closes, as a `verdict` event with a new word. A `money_lost` step blocks its key and direction for the look-back like a
-  failed one. A strategy in profit over its last 10 sessions gets no step after three losing traded sessions (the profit lock;
-  "Not stopping it" stands: the lock leaves the rules alone). The tighten verdict reads the same money sample. The text above stays as
-  the record of 21-22 Nov.
+  failed one. A strategy in profit over the clean sessions of its last 10 gets no step after three losing traded sessions (the profit
+  lock; "Not stopping it" stands: the lock leaves the rules alone), and the rule-6 losing streak reads the same money sample. The
+  tighten verdict reads it too. The text above stays as the record of 21-22 Nov.
 
 - **The daily review judges a step by money too, and leaves a strategy in profit alone (a second verdict, `money_ok` and
   `money_lost`, and the profit lock; DR-MONEY, 22 Nov 2026), shadow only; not locked to paper in code.** It amends the W3-REVIEW
@@ -5767,10 +5767,10 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   build right. same with all features?" 12:03:10 ET: "add this to rules this has to work for all features". **Readings, said
   plainly.** (1) "if not worked and you already made that change and it didnt work you can try in a diffeent way" is read as: a step
   is judged by money too. A step whose trades lost money counts as "did not work", the repeat block applies, and a different step is
-  tried. He gave no number. (2) "if a rule is working and making money never mess it" is read as: a shadow strategy in profit over its
-  last 10 sessions is not stepped, even after three losing traded sessions. It amends rule 6 of the README. His 21 Nov 19:44:20 ET
-  words "Not stopping it" stand: the lock leaves the rules alone, it does not stop the strategy. "Making money" is read as a net above
-  zero on the money sample with at least one trade. He gave no figure and no floor. (3) "that looks good" answers the bot's reply to
+  tried. He gave no number. (2) "if a rule is working and making money never mess it" is read as: a shadow strategy in profit over the
+  clean sessions of its last 10 is not stepped, even after three losing traded sessions. It amends rule 6 of the README. His 21 Nov
+  19:44:20 ET words "Not stopping it" stand: the lock leaves the rules alone, it does not stop the strategy. "Making money" is read as:
+  on every basis that has a trade, a net above zero in the independent windows AND in the raw rows. He gave no figure and no floor. (3) "that looks good" answers the bot's reply to
   his first message, which had two parts: (a) judge a step by money, (b) the lock. That is a reading: he named neither part, and the
   reply is the bot's text, not his. (4) The last two messages are the research-first rule for every feature (Working practice). (5)
   Shadow only. Daily tuning has no sample floor (SHADOW-DAILY-TUNING, 18 Nov 2026), so every money figure carries its n and the noise
@@ -5779,20 +5779,24 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   **What changes (`src/tbot/research/rule_review.py`, `src/tbot/research/rule_review_record.py`,
   `scripts/daily_rule_review.py`).** (1) **The money sample.** `DayMoney` is a second record per strategy and session
   (`DayPractice.money`, filled by `window_practice` through `day_money`). `DayPractice.n`, `.net` and `.traded` are unchanged: they
-  answer "did it trade" for the first verdict, rule 4 and the losing streak, and they count the desk's mirror rows, the drive's
-  experiment arms and rows graded by the old window, and they blend own and what-if rows. The money sample counts graded rows outside
-  degraded windows, as independent windows. **Own and what-if rows are never added together:** `window_money` takes one basis for a
-  window (own if any own trade, else what-if for the drive and the desk, else none; the before side takes the after side's basis).
+  answer "did it trade" for the first verdict and rule 4, and they count the desk's mirror rows, the drive's experiment arms and rows
+  graded by the old window, and they blend own and what-if rows. The money sample counts graded rows outside degraded windows, as
+  independent windows, **and keeps the raw counted rows beside them** (`own_raw_n`, `what_if_raw_net` and the like: one row each, no
+  sweep). **Own and what-if rows are never added together, and both are always shown:** `window_money` sums both (`BasisFigure`) and
+  takes ONE for a verdict (own if any own trade, else what-if for the drive and the desk, else none; the before side takes the after
+  side's basis); one own trade does not hide the what-if windows.
   The desk's `_inverted` mirror rows are the opposite bet on one contract: reported apart (`mirror_n`, `mirror_net`), never counted.
   The drive's experiment arms and rich-lifted rows (`EXPERIMENT_SIGNALS`) are left out by name. Rows with
-  `PredictionRow.graded_before_hold_ended` (the old grading window, LEARN-5) are left out and counted. A what-if row is never a
-  `macd_rsi` trade. `money_text` writes every figure the same way: basis, "before fees" (no modelled row holds a fee), n, the noise
-  label, and what was left out. (2) **The second verdict.** `judge_money` judges each loosening `setting` step whose first verdict is
+  `PredictionRow.graded_before_hold_ended` (the old grading window, LEARN-5) are left out and counted as rows. **The order is: cut the
+  old-window rows, THEN sweep the independent windows** (a test pins it). A what-if row is never a `macd_rsi` trade. `money_text`
+  writes every figure the same way: both bases, each with its n, wins, net "before fees" (no modelled row holds a fee), raw rows and
+  noise label, then the clean sessions it read ("the 4 clean session(s) of its last 10"), and what was left out. (2) **The second verdict.** `judge_money` judges each loosening `setting` step whose first verdict is
   `worked`. The window is the first `MONEY_WINDOW_SESSIONS` (5) clean sessions from its first session, or sooner, until the next change
   of the same strategy is in force (a `setting` row from its `live` event; a `retro`, `hand` or `auto` row from its `written` event). A
-  degraded session is skipped, named and not counted. **`money_lost` = net below zero AND no better per trade than before (or nothing
-  before).** Exactly $0.00, or a smaller loss per trade than before, is `money_ok`. `pending` (the window is open), `insufficient`
-  (closed, no trade on the money basis: nothing written, no key held) and `expired` (the first session is before the look-back: no
+  degraded session is skipped, named and not counted. **`money_lost` = net below zero AND worse per trade than before (or nothing
+  before).** Strictly worse: exactly $0.00, a smaller loss per trade than before, or an equal loss per trade, is `money_ok`. `pending`
+  (the window is open), `insufficient` (closed, no trade on the money basis, or a before side that is unknown because the look-back
+  holds no session of the look-back before it: nothing written, no key held) and `expired` (the first session is before the look-back: no
   block) are never written. The word is written once as a `verdict` ledger event (`MONEY_TERMINAL`; no new event name). **The first
   verdict is never rewritten, and a row with no money event is never read as `money_ok`.** The code of before this build skips the new
   word (it is not in `TERMINAL`), and the live bot's `config_sync` door reads state and kind only: a test loads the review of `973d15e3`
@@ -5800,34 +5804,55 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   direction (`MONEY_FAILED`, `_failed_in_window`), counted from the last session of its window, so the block lasts the 10 sessions of the
   look-back. A pending money window holds only its own looser pair: a second looser step on that key waits, and the tighter direction
   stays free, so rule 6 can tighten the key the step just loosened. (4) **The profit lock** (`profit_lock`, `ProfitLock`, in `decide`).
-  In profit = at least `PROFIT_LOCK_MIN_TRADES` (1) independent trade and a net strictly above zero on the money sample over the
-  look-back ending at the run's day. A degraded session is skipped; an unknown sample is no lock. It comes after the act-mode, enabled
+  In profit = on every basis that has data (at least `PROFIT_LOCK_MIN_TRADES` (1) independent trade), a net strictly above zero in the
+  independent windows AND in the raw rows, over the clean sessions of the look-back ending at the run's day. A basis with no trade
+  neither locks nor unlocks. A degraded session is skipped (the line says how many clean sessions of the last 10 it read); an unknown
+  sample, or no clean session, is no lock. There is no floor: one clean session with a net of $0.01 locks. It comes after the act-mode, enabled
   and degraded-day refusals and before the step. By default it stops only the step after three losing traded sessions; the reason names
   the streak and the profit, so the losses stay a report line. (5) **The tighten verdict** uses the same money sample, with the same
   words (`worse` or `worked`), one basis and the new note; an unknown sample is `insufficient`, never zero. Its rule and timing did not
-  change. (6) The day file gains section 1b (the money of the look-back), a Money column in section 2 with the rollback line of a
+  change. (6) **The rule-6 losing streak reads the same money sample** (`losing_streak`, and `worst_group` for the side that lost):
+  the desk's mirror rows, the drive's arms, rows graded by the old window and degraded sessions cannot make a streak, and a session
+  with no money record is unknown, not a loss. (7) The day file gains section 1b (the money of the look-back), a line under section 1
+  when the blended figure and the money disagree in sign (and why), a Money column in section 2 with the rollback line of a
   `money_lost` step (the review never undoes a step), and a lock line for each strategy in section 3. The day JSON gains keys
-  (`money_verdicts`, `strategies[].money`, `window[].money`); none is removed. README rules 4 and 6 say it. The proposed text of the
+  (`money_verdicts`, `strategies[].money` with both bases and the raw rows, `window[].money`); none is removed. README rules 4 and 6 say it. The proposed text of the
   git-ignored skill is `hunks/daily-review-SKILL.md`; the coordinator copies it.
 
   **Three defaults for his word (the bot's choice, not his).** (a) `PROFIT_LOCK_COVERS_LOOSEN` is False: the lock stops only the step
   aimed at the losses, not the loosening of a no-trade day. `macd_rsi` trades about once in 10 sessions, so one lucky winner would stop
   its loosening for good. (b) `MONEY_WINDOW_SESSIONS` is 5: about 10 drive windows, 30 desk windows and 1.5 `macd_rsi` trades. (c) "Lost
-  AND worse than before" is one expression in `judge_money`, not a constant: a step that leaves a strategy losing less than before is
-  `money_ok`.
+  AND worse than before" is one expression in `judge_money`, not a constant: a step that leaves a strategy losing less than before, or
+  the same per trade, is `money_ok`.
 
   **What the real data says (measured by the builder, read only, 22 Nov 2026 about 12:35 ET; label M; one regime; modelled rows).** On the
   10 sessions of 9 to 20 Nov (1,845 rows), the old blended counts read the drive at +$9 (21 windows) and the desk at +$59 (12 windows).
-  The money sample reads the drive at -$371 (17 windows, 5 wins, -$21.82 a trade) and the desk at -$62 (12 windows, 2 wins; its mirror rows
-  apart: 8 windows, +$474). The research brief printed -$332 for the desk: that figure leaves out the old-window cut. `macd_rsi` has one
-  trade, -$15. With the blended counts a lock would freeze both strategies on noise; with the money sample it freezes neither. The review's
-  own whole-day rule marks 6 of those 10 sessions degraded; skipped as well, the money sample covers 4 sessions (drive n=14, -$177; desk
-  n=12, -$62).
+  The money sample reads the drive at -$371 (17 windows, 5 wins, -$21.82 a trade) and the desk at -$62 (12 windows, 2 wins; its mirror
+  rows apart: 8 windows, +$474). The research brief printed -$332 for the desk: that figure leaves out the old-window cut. `macd_rsi` has
+  one trade, -$15. **These figures are fragile, said plainly (the adversarial review of 22 Nov, `REVIEW-1`, measured it).** They are one
+  regime, 9 to 20 Nov, modelled rows. The greedy sweep re-selects every later window when one early row goes: on 19 Nov, 7 flagged rows
+  of 94 move the desk from -$170 to +$100 (a $270 swing), while that day's 94 raw plain rows sum to -$3,077. The drive reads -$21
+  (15 windows) when the rows are swept first and cut after; the code cuts the old-window rows, THEN sweeps (a test pins the order).
+  Only the sign "not in profit" is the same in every variant, and the sign is all the lock reads. With the blended counts a lock would
+  freeze both strategies on noise; with the money sample it freezes neither. The review's own whole-day rule marks 6 of those 10
+  sessions degraded; skipped as well, the money sample covers 4 sessions (drive n=14, -$177; desk n=12, -$62).
+
+  **Fix round 1 (22 Nov 2026, after `REVIEW-1`: MERGE AFTER FIXES, no blocking finding).** F-1: a test pins the order of the cut and
+  the sweep. F-2: one own trade no longer replaces the what-if sample; both bases are always shown, and the lock needs every basis
+  that has data to be in profit. F-3: the raw rows are kept and shown beside the sweep, and the lock needs both above zero. F-4: six
+  mutants that survived are killed by tests (the rollback paragraph of the day file, the first of two money events, the cut and sweep
+  order, a tie between two changes live at once, an equal loss per trade, the money text of the week lines). N-1: every text says
+  "worse than before" (the code was strict from the start; the first wording was wrong). N-2: the label counts rows, not windows.
+  N-3: the rule-6 losing streak reads the same money sample as the lock and the verdict, and the day file says when sections 1 and 1b
+  disagree in sign. N-4: the texts say "the clean sessions of its last 10", and a look-back with every session degraded is unknown,
+  not "not in profit over its last 0 sessions". N-5: a look-back with no session of the look-back before the step has an unknown before
+  side: `insufficient`, not a loss. A `money_lost` on n=1 is kept (the brief's risk 1; the noise label says "noisy"). N-6: the hand-off
+  file is not on the branch.
 
   **Not claimed.** Any edge. That a money verdict is a finding: its dollars are modelled and hold no fee, 14.2% of the 19 Nov grades flip
   on the next fresh bid, it is one regime, and no row says which setting let a trade through. That a few trades prove anything: a
-  `money_lost` can rest on n=1 (the noise label says "noisy"), and a +$9 net could lock a strategy. That a strategy in profit over 10
-  sessions works. That 5 sessions is the right window. That the lock helps. Not built: a step for a strategy that traded and lost with no
+  `money_lost` can rest on n=1 (the noise label says "noisy"), and a net of $0.01 on one clean session locks a strategy (no floor). That
+  a strategy in profit over the clean sessions of its last 10 works. That 5 sessions is the right window. That the lock helps. Not built: a step for a strategy that traded and lost with no
   three-session streak (S6 of the first review); a floor for the lock; a trade traced to one step; a retirement of the older
   `scripts/eod_review.py` tighten line (the day file says it does not know the lock). The first verdict still counts the mirror and the
   arms in `DayPractice.traded` (an old known limit): a mirror-only day can make a loosening `worked`, and its money verdict is then
@@ -5838,20 +5863,22 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   sidecar loads: in a fresh interpreter `import tbot.app` does not load `tbot.research.rule_review` (checked 22 Nov 2026). No paper
   (`long_term`) key is touched.
 
-  **Rollback.** No settings row. `git revert --no-commit 92e38677 156be424 f4b9b35f 55e47aff 10c4884a b2fcfb6b` (newest first; applied
+  **Rollback.** No settings row. `git revert --no-commit 87a83986 78706de6 7a71d277 f9c3ee34 92e38677 156be424 f4b9b35f 55e47aff 10c4884a b2fcfb6b` (newest first; applied
   clean on a scratch clone at the head that carries this entry, by `tests/test_daily_review_money_claude_md_entry.py`; it leaves
-  `src/tbot/research/rule_review.py`, `src/tbot/research/rule_review_record.py`, `scripts/daily_rule_review.py` and
-  `docs/rules-daily/README.md` as at `973d15e3`). The commit that adds this entry and its test is text only: find it with `git log
+  `src/tbot/research/rule_review.py`, `src/tbot/research/rule_review_record.py`, `scripts/daily_rule_review.py`,
+  `docs/rules-daily/README.md` and the two older test files the fix round touched as at `973d15e3`). The commit that adds this entry and its test is text only: find it with `git log
   --oneline -- tests/test_daily_review_money_claude_md_entry.py` and revert it with the rest, or the entry describes code that is gone.
   `PROFIT_LOCK_COVERS_LOOSEN = False` and a very large `MONEY_WINDOW_SESSIONS` are NOT rollbacks. The ledger keeps any `money_*` event
   it holds; the old code skips the word, so nothing is deleted and nothing breaks. **Deployment:** none for the bot. The next "run the
   checks" uses the new code. Copy `hunks/daily-review-SKILL.md` to `.claude/skills/daily-review/SKILL.md` (git-ignored).
 
   Files: `src/tbot/research/rule_review.py`, `src/tbot/research/rule_review_record.py`, `scripts/daily_rule_review.py`,
-  `docs/rules-daily/README.md`, `hunks/daily-review-SKILL.md`, `tests/test_learn_rich_shadow.py` (one sentence in `KNOWN_READERS`).
+  `docs/rules-daily/README.md`, `hunks/daily-review-SKILL.md`, `tests/test_learn_rich_shadow.py` (one sentence in `KNOWN_READERS`),
+  `tests/test_daily_rule_review_rules.py` and `tests/test_daily_review_fix_round.py` (a losing session now carries its money record,
+  because the streak reads the money sample; each helper says why).
   Tests: `tests/test_daily_review_money_sample.py`, `tests/test_daily_review_money_verdict.py`,
   `tests/test_daily_review_profit_lock.py`, `tests/test_daily_review_money_script.py`,
-  `tests/test_daily_review_money_claude_md_entry.py`. Tests named after the mistake:
+  `tests/test_daily_review_money_fix_round.py`, `tests/test_daily_review_money_claude_md_entry.py`. Tests named after the mistake:
   `test_the_desks_mirror_rows_made_the_desk_look_profitable`, `test_a_row_graded_by_the_old_window_counted_in_a_money_sum`,
   `test_an_experiment_arm_counted_as_the_drives_trade`, `test_own_and_what_if_rows_were_added_into_one_net`,
   `test_a_what_if_row_counted_as_a_macd_rsi_trade`, `test_a_money_figure_said_nothing_about_fees_or_its_basis`,
@@ -5865,7 +5892,15 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   `test_a_no_trade_day_was_locked_while_the_constant_was_off`, `test_the_lock_hid_the_losing_streak`,
   `test_a_money_verdict_was_written_twice`, `test_a_money_verdict_rewrote_the_first_verdict`,
   `test_the_day_file_hid_the_profit_lock`, `test_the_day_json_lost_its_money_keys`,
-  `test_an_older_code_reader_failed_on_a_money_event`.
+  `test_an_older_code_reader_failed_on_a_money_event`, `test_a_row_graded_by_the_old_window_was_swept_before_it_was_cut`,
+  `test_one_own_trade_replaced_the_whole_what_if_sample`, `test_a_sweep_artifact_locked_a_strategy_whose_raw_rows_lost_money`,
+  `test_the_old_window_label_counted_windows_it_did_not_leave_out`, `test_a_mirror_row_made_a_losing_streak`,
+  `test_a_degraded_session_made_a_losing_streak`, `test_a_mirror_row_named_the_losing_side`,
+  `test_the_day_file_showed_two_signs_without_a_word`, `test_the_lock_text_said_the_last_ten_when_it_read_four`,
+  `test_every_session_degraded_was_read_as_not_in_profit`, `test_an_equal_loss_per_trade_was_called_worse_than_before`,
+  `test_two_changes_live_at_once_were_each_judged_alone`, `test_a_second_money_event_replaced_the_first`,
+  `test_a_step_with_no_session_before_it_was_judged_against_nothing`,
+  `test_the_day_file_hid_the_rollback_line_of_a_money_lost_step`, `test_the_week_lines_hid_the_money_verdict`.
 
 - **opening_drive lock: a path judged at 30 windows or more and refused stays refused (DRIVE-LOCK, LEARN-6 / LEARN-2, 21-22 Nov 2026, W3-DRIVELOCK item 1), paper account only; not locked to paper in code.** Group W3-DRIVELOCK of wave 3. It amends DRIVE-EARN-BACK (the dated pointer there).
 
