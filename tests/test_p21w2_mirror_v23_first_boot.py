@@ -1,4 +1,12 @@
-"""The shared Postgres gets NOTHING of schema v23 until the operator says yes (RULES-10; review S1 option (b)).
+"""The shared Postgres gets schema v23: the hold is EMPTY since his yes of 21 Nov 2026, 19:00:26 ET (RULES-10; review S1 option (b)).
+
+**THE RELEASE (join fix A, wave-2 join).** The operator said yes to wave 2's tables and columns reaching the
+shared Postgres ("Okay, I approve 1. ...", 21 Nov 2026, 19:00:26 ET; his line 1). So
+``postgres.HELD_BACK_FROM_SHARED_DATABASE`` is ``HeldBack(frozenset(), frozenset())`` and the first boot after
+the restart sends the nine ALTERs, the four tables and the one index. The MECHANISM stays, and stays tested:
+every test that needs the hold builds a non-empty ``HeldBack`` inside the test (the ``held`` fixture below),
+because a later schema may be held again the same way and the next hold must not be the first time anyone runs
+that code. ``test_the_shipped_hold_is_empty_since_his_yes`` pins the shipped value.
 
 THE MISTAKE (review S1, first round). The hand-off said "two new columns reach the shared Postgres by
 themselves". The DDL of EVERY table in ``schema.sql`` is applied to Postgres on every boot
@@ -12,10 +20,10 @@ tables (from ``db.V23_NEW_COLUMNS`` and ``db.V23_NEW_TABLES``, defined once ther
 CREATE TABLE and the CREATE INDEX of the held tables and ``_add_missing_columns`` skips the held pairs. Nothing
 else changes: ``chain_summary`` rows still land (``_copy_table`` drops a column Postgres lacks and marks the
 row partial, and ``dropped_columns`` says so), and the sweep re-sends a partial row once its column exists.
-**His yes is one edit:** empty the constant (``HeldBack(frozenset(), frozenset())``) and restart; the first
+**His yes was one edit:** empty the constant (``HeldBack(frozenset(), frozenset())``) and restart; the first
 boot after that sends the nine ALTERs and the creates and re-sends the chain rows with their values. Both
-halves are pinned here against the repo's fake Postgres in the position of today's shared database (a
-v22-shaped remote).
+halves are pinned here against the repo's fake Postgres in the position of the shared database before the
+release (a v22-shaped remote).
 
 What does NOT depend on the hold, and is pinned too: a refused ALTER does not stall the mirror (the row lands
 without the column, ``dropped_columns`` names it, the sweep re-sends it later), and ``gex_levels`` ROWS are not
@@ -48,7 +56,13 @@ HELD_TABLES = set(V23_NEW_TABLES)
 
 
 def _released_constant():
+    """The shipped shape since his yes: nothing held."""
     return pgmod.HeldBack(frozenset(), frozenset())
+
+
+def _v23_hold():
+    """A hold built inside the test, from the migration's own lists: what the constant held until his yes."""
+    return pgmod.HeldBack(frozenset(V23_NEW_TABLES), frozenset((t, c) for t, c, _ in V23_NEW_COLUMNS))
 
 
 def _v22_remote(path) -> SqlitePg:
@@ -67,9 +81,12 @@ def ledger(tmp_path):
 
 
 @pytest.fixture()
-def released(monkeypatch):
-    """The operator said yes: the one edit, made for this test."""
-    monkeypatch.setattr(pgmod, "HELD_BACK_FROM_SHARED_DATABASE", _released_constant())
+def held(monkeypatch):
+    """The hold re-armed for this test with a non-empty ``HeldBack``: the shipped constant is empty since his
+    yes, so the mechanism is only exercised by building a hold here."""
+    hold = _v23_hold()
+    monkeypatch.setattr(pgmod, "HELD_BACK_FROM_SHARED_DATABASE", hold)
+    return hold
 
 
 def _statements(pg, kind):
@@ -101,18 +118,26 @@ def _norm(statements):
     return Counter(re.sub(r"\s+", " ", s).strip() for s in statements)
 
 
-# ============================================================ the hold: nothing of v23 reaches the shared database
-def test_the_hold_names_exactly_what_v23_added():
-    """Nine pairs on the four altered tables and four tables: the constant is built from the migration's own
-    lists, never typed twice."""
-    held = pgmod.HELD_BACK_FROM_SHARED_DATABASE
+# ============================================================ the shipped value: his yes, 19:00:26 ET
+def test_the_shipped_hold_is_empty_since_his_yes():
+    """He said yes on 21 Nov 2026 at 19:00:26 ET. The constant is empty; a held table or column that comes back
+    is a decision someone has to take again, in this file."""
+    shipped = pgmod.HELD_BACK_FROM_SHARED_DATABASE
+    assert shipped == pgmod.HeldBack(frozenset(), frozenset())
+    assert not shipped.tables and not shipped.columns
+
+
+def test_the_hold_names_exactly_what_v23_added(held):
+    """Nine pairs on the four altered tables and four tables: a hold is built from the migration's own lists,
+    never typed twice, and these are the nine ALTERs and four tables the release sends."""
     assert held.columns == HELD_COLUMNS and len(held.columns) == 9
     assert held.tables == HELD_TABLES and len(held.tables) == 4
     assert Counter(t for t, _ in held.columns) == {"chain_summary": 2, "gex_levels": 2, "news_item": 3,
                                                    "macd_rsi_bar": 2}
 
 
-def test_the_shared_postgres_got_v23_without_the_operators_yes(tmp_path, monkeypatch):
+# ============================================================ the hold mechanism, re-armed inside each test
+def test_the_shared_postgres_got_v23_without_the_operators_yes(tmp_path, monkeypatch, held):
     pg = _v22_remote(tmp_path / "pg.sqlite3")
     _boot(pg, tmp_path, monkeypatch)
 
@@ -127,8 +152,9 @@ def test_the_shared_postgres_got_v23_without_the_operators_yes(tmp_path, monkeyp
     assert len(_index_targets(pg)) == len(declared_indexes) - 1
 
 
-def test_the_hold_left_the_reconnect_alone(tmp_path, monkeypatch):
-    """A dropped link re-applies the remembered schema (``_ensure_schema``); that path is held back too."""
+def test_the_hold_left_the_reconnect_alone(tmp_path, monkeypatch, held):
+    """``apply_schema`` called a second time after the link was closed. That is the BOOT path (``resume=False``),
+    not the reconnect: the real reconnect is ``test_a_real_reconnect_resumed_the_schema_without_the_hold``."""
     pg = _v22_remote(tmp_path / "pg.sqlite3")
     mirror = _boot(pg, tmp_path, monkeypatch)
     mirror.close()
@@ -140,7 +166,28 @@ def test_the_hold_left_the_reconnect_alone(tmp_path, monkeypatch):
     assert not HELD_TABLES & set(_index_targets(pg))
 
 
-def test_a_chain_row_stalled_while_v23_was_held(ledger, tmp_path, monkeypatch):
+def test_a_real_reconnect_resumed_the_schema_without_the_hold(ledger, tmp_path, monkeypatch, held):
+    """The reconnect path itself (round 2 verifier of W2-SCHEMA, mutant M3 survived: no test pinned it).
+
+    ``app.build`` applies the schema only inside ``if mirror.connect()``, so a process whose first dial fails gets
+    its first schema through the RESUME path, and so does every reconnect after a dropped link: ``connect()`` then
+    ``_ensure_schema()`` then ``_apply_schema(digest, resume=True)``. No earlier test closed the link and then ran
+    a mirror stage and counted the DDL. With a non-empty hold, that path must send no ALTER, create no held table
+    and index no held table; if it ignores the hold, four tables and an index reach the shared database on every
+    reconnect."""
+    pg = _v22_remote(tmp_path / "pg.sqlite3")
+    mirror = _boot(pg, tmp_path, monkeypatch)
+    mirror.close()
+    pg.statements.clear()
+    mirror.mirror_local(ledger)          # connect() + _ensure_schema(): the resume path
+    created = [s for s in pg.statements if s.strip().upper().startswith("CREATE")]
+    assert len(created) > 50, "the reconnect did not re-apply the schema: the test cannot show the hold"
+    assert _alters(pg) == []
+    assert not HELD_TABLES & set(_created_tables(pg))
+    assert not HELD_TABLES & set(_index_targets(pg))
+
+
+def test_a_chain_row_stalled_while_v23_was_held(ledger, tmp_path, monkeypatch, held):
     """The chain row still lands, without the two columns (``_copy_table`` drops a column Postgres lacks and
     says so in ``dropped_columns``), and nothing is stalled."""
     pg = _v22_remote(tmp_path / "pg.sqlite3")
@@ -174,17 +221,19 @@ def test_the_hold_added_repeat_traffic_to_the_mirror(tmp_path, monkeypatch):
     """``chain_summary`` is a refresh table: its last rows are re-sent on every pass by design, held or not.
     The hold must add nothing to that: the same boot and four passes send exactly as many INSERTs with the
     columns held back as with them released."""
-    held = _inserts_after_sweeps(tmp_path, monkeypatch, "held")
+    monkeypatch.setattr(pgmod, "HELD_BACK_FROM_SHARED_DATABASE", _v23_hold())
+    held_inserts = _inserts_after_sweeps(tmp_path, monkeypatch, "held")
     monkeypatch.setattr(pgmod, "HELD_BACK_FROM_SHARED_DATABASE", _released_constant())
     released = _inserts_after_sweeps(tmp_path, monkeypatch, "released")
-    assert held >= 1
-    assert held == released, f"the hold changed the mirror's traffic: {held} INSERTs held, {released} released"
+    assert held_inserts >= 1
+    assert held_inserts == released, (f"the hold changed the mirror's traffic: {held_inserts} INSERTs held, "
+                                      f"{released} released")
 
 
-# ============================================================ his yes is one edit
-def test_emptying_the_constant_released_the_nine_alters_and_the_creates(tmp_path, monkeypatch, released):
-    """The first-boot truth the operator would be agreeing to, exactly: the nine ALTERs and nothing else,
-    the four tables and the one index, nothing dropped."""
+# ============================================================ his yes is one edit (made: the shipped constant is empty)
+def test_the_released_boot_sent_the_nine_alters_and_the_creates(tmp_path, monkeypatch):
+    """The first-boot truth the operator agreed to, exactly, with the SHIPPED constant (empty): the nine ALTERs
+    and nothing else, the four tables and the one index, nothing dropped."""
     pg = _v22_remote(tmp_path / "pg.sqlite3")
     _boot(pg, tmp_path, monkeypatch)
 
@@ -202,19 +251,20 @@ def test_emptying_the_constant_released_the_nine_alters_and_the_creates(tmp_path
 def test_the_release_added_exactly_the_held_statements(tmp_path, monkeypatch):
     """Held and released boots differ by 9 ALTERs, 4 CREATE TABLEs and 1 CREATE INDEX, and by nothing else."""
     held_pg = _v22_remote(tmp_path / "held.sqlite3")
+    monkeypatch.setattr(pgmod, "HELD_BACK_FROM_SHARED_DATABASE", _v23_hold())
     _boot(held_pg, tmp_path, monkeypatch, "q1.db")
     free_pg = _v22_remote(tmp_path / "free.sqlite3")
     monkeypatch.setattr(pgmod, "HELD_BACK_FROM_SHARED_DATABASE", _released_constant())
     _boot(free_pg, tmp_path, monkeypatch, "q2.db")
 
-    held, free = _norm(held_pg.statements), _norm(free_pg.statements)
-    extra = free - held
+    held_sent, free = _norm(held_pg.statements), _norm(free_pg.statements)
+    extra = free - held_sent
     kinds = Counter(" ".join(s.split()[:2]).upper() for s in extra.elements())
     assert kinds == {"ALTER TABLE": 9, "CREATE TABLE": 4, "CREATE INDEX": 1}
-    assert not held - free, "the hold sent something the released boot does not"
+    assert not held_sent - free, "the hold sent something the released boot does not"
 
 
-def test_a_chain_row_copied_under_the_hold_was_never_sent_again_after_the_yes(ledger, tmp_path, monkeypatch):
+def test_a_chain_row_copied_under_the_hold_was_never_sent_again_after_the_yes(ledger, tmp_path, monkeypatch, held):
     """End to end. Boot under the hold: the row lands without the two columns. Then the one edit and a
     restart (a new mirror on the same queue file, the same remote): the columns are added and the sweep
     re-sends the row WITH its values."""
@@ -237,8 +287,8 @@ def test_a_chain_row_copied_under_the_hold_was_never_sent_again_after_the_yes(le
 
 
 # ============================================================ independent of the hold
-def test_a_refused_alter_stalled_the_mirror(ledger, tmp_path, monkeypatch, released):
-    """Released, and the ALTER is refused (the mirror's role cannot alter the table): the chain row still
+def test_a_refused_alter_stalled_the_mirror(ledger, tmp_path, monkeypatch):
+    """Released (the shipped value), and the ALTER is refused (the mirror's role cannot alter the table): the chain row still
     lands, without the two columns, ``dropped_columns`` names them, and once the column exists the next
     pass re-sends the row WITH its values."""
     pg = _v22_remote(tmp_path / "pg.sqlite3")

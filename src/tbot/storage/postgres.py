@@ -104,7 +104,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from tbot.storage.db import V23_NEW_COLUMNS, V23_NEW_TABLES, write_lock
+from tbot.storage.db import write_lock
 
 log = logging.getLogger(__name__)
 
@@ -577,24 +577,23 @@ class HeldBack:
     columns: frozenset
 
 
-HELD_BACK_FROM_SHARED_DATABASE = HeldBack(
-    tables=frozenset(V23_NEW_TABLES),
-    columns=frozenset((table, column) for table, column, _decl in V23_NEW_COLUMNS))
-"""Schema v23 (21 Nov 2026, wave 2 of the night build) reaches the LOCAL ledger only, until the operator says
-yes to changing the shared Postgres (RULES-10: the shared database is his decision, and a yes has not been
-given). The mirror copies the ROWS of 14 tables but applies the DDL of EVERY table in ``schema.sql`` on every
-boot, so without this the first boot would create four tables and an index there and send nine ``ALTER TABLE``
-(``chain_summary`` 2, ``gex_levels`` 2, ``news_item`` 3, ``macd_rsi_bar`` 2). With it, :meth:`_apply_schema`
-skips the held tables' ``CREATE TABLE`` and ``CREATE INDEX`` and :meth:`_add_missing_columns` skips the held
-columns. A ``chain_summary`` row still lands: :meth:`_copy_table` drops a column Postgres lacks, marks the row
-partial and names the column in ``status()["dropped_columns"]``, and the sweep re-sends the row once the column
-exists. Each such row keeps a fingerprint in the local queue file until then (about 390 a session).
+HELD_BACK_FROM_SHARED_DATABASE = HeldBack(frozenset(), frozenset())
+"""**EMPTY since the operator's yes of 21 Nov 2026, 19:00:26 ET** ("Okay, I approve 1. ...": his line 1 of the
+night's list, wave 2's tables and columns reaching the shared Postgres). Nothing is held back any more: the first
+boot after the wave-2 restart creates the four v23 tables and the one index there and sends the nine
+``ALTER TABLE ... ADD COLUMN IF NOT EXISTS`` (``chain_summary`` 2, ``gex_levels`` 2, ``news_item`` 3,
+``macd_rsi_bar`` 2: :data:`tbot.storage.db.V23_NEW_COLUMNS` and :data:`tbot.storage.db.V23_NEW_TABLES`), the way every
+earlier schema change did. A refused ALTER does not stall the mirror: the row lands without the column, the status
+names it in ``dropped_columns``, and the sweep re-sends the row once the column exists.
 
-**His yes is one edit:** set this to ``HeldBack(frozenset(), frozenset())`` and restart; the first boot after
-that sends the nine ALTERs and the four tables and the index, and re-sends the held ``chain_summary`` rows with
-their values (``tests/test_p21w2_mirror_v23_first_boot.py`` pins both halves). A module-level constant: no
-settings row, no ``TBOT_*`` variable, no profile test, so it holds on every profile and a real-money
-host's credentials would inherit it, which is the safe direction."""
+**The mechanism stays, and stays tested.** Until his yes, this constant held exactly those four tables and nine pairs
+(RULES-10: the shared database is his decision). :meth:`_apply_schema` skips the held tables' ``CREATE TABLE`` and
+``CREATE INDEX`` (on the boot path AND on a reconnect, ``resume=True``) and :meth:`_add_missing_columns` skips the
+held columns, so a later schema can be held again with one edit. ``tests/test_p21w2_mirror_v23_first_boot.py`` builds a
+non-empty :class:`HeldBack` inside its tests and pins the boot path and the reconnect path; it also pins that THIS value
+is empty, so a hold that comes back is a decision someone takes again, in that file. A module-level constant: no
+settings row, no ``TBOT_*`` variable, no profile test, so it holds on every profile (a real-money host's credentials
+would inherit it, whichever value it has)."""
 
 _CREATE_TABLE_NAME = re.compile(r"CREATE TABLE(?: IF NOT EXISTS)?\s+(\w+)", re.IGNORECASE)
 _CREATE_INDEX_TABLE = re.compile(r"CREATE (?:UNIQUE )?INDEX\b.*?\bON\s+(\w+)", re.IGNORECASE | re.DOTALL)

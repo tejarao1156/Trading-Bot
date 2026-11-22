@@ -115,10 +115,11 @@ def test_a_reserved_column_name_kept_shadow_arm_session_out_of_the_mirror(tmp_pa
     assert len(declared) == 63, "the scan found a different number of tables than the schema has"
     assert pg.refused == [], f"Postgres would refuse: {pg.refused}"
     assert "shadow_arm_session" in pg.created
-    # Schema v23's four tables are HELD BACK from the shared database until the operator says yes
-    # (RULES-10; `postgres.HELD_BACK_FROM_SHARED_DATABASE`): every OTHER table is created, and when the
-    # constant is emptied the held ones are too.
+    # Schema v23's four tables were HELD BACK from the shared database until the operator said yes (21 Nov 2026,
+    # 19:00:26 ET; `postgres.HELD_BACK_FROM_SHARED_DATABASE` is empty since): every table is created now. A table
+    # a future hold names is the one thing that may be missing, and only while the constant names it.
     held = set(pgmod.HELD_BACK_FROM_SHARED_DATABASE.tables)
+    assert held == set(), "a hold is back: this test must say which tables it expects to be missing"
     assert held.isdisjoint(pg.created), f"held back and created anyway: {sorted(held & pg.created)}"
     assert declared - held <= pg.created, f"never created in the mirror: {sorted(declared - held - pg.created)}"
     assert ok is True, "a schema statement failed on the reconnect"
