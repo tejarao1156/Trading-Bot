@@ -2765,11 +2765,11 @@ class Engine:
                 result.priced_candidates.append((intent, decision))
                 if gate_first_seed is None and is_long_term:
                     gate_first_seed = (intent, decision, ctx)
+            if resend and not decision.allowed:
+                self._resend_not_sent(
+                    result, intent.legs[0].quote.occ_symbol,
+                    f"the chain row's decision now refuses it ({';'.join(decision.reason_codes)})")
             if not decision.allowed:
-                if resend:
-                    self._resend_not_sent(
-                        result, intent.legs[0].quote.occ_symbol,
-                        f"the chain row's decision now refuses it ({';'.join(decision.reason_codes)})")
                 continue
             # TIER-PROMOTION (5 Nov 2026): a shadow-tier strategy's candidate is still priced,
             # still risk-evaluated and still recorded above with its TRUE decision -- the shadow
