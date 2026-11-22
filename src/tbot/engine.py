@@ -2860,6 +2860,11 @@ class Engine:
                     continue
                 key, intent = retry
                 lost_retry = True
+                # One decision, one lot (re-verification R2-N1): the retry runs with the entry read off, so the
+                # contract guard below never sees it. Once the re-read settles the lost order the register is empty
+                # and a second candidate on this contract in this cycle is no longer held; it would read a fresh
+                # price, get a new key and buy another lot. The contract is marked as offered, as every read entry's is.
+                offered_long_term_occs.add(intent.legs[0].quote.occ_symbol)
                 log.info("entry read: %s is held beside a lost entry priced off a fresh read; offering that lost "
                          "decision's own key so the adapter re-reads it (it places nothing)",
                          intent.legs[0].quote.occ_symbol)

@@ -392,3 +392,27 @@ def test_an_unreadable_register_held_a_fresh_priced_entry_not_the_cycle():
     result = eng.tick(TRADING_TS)
     assert venue.placed == [], result.errors
     assert any("could not be read" in e for e in refusals(result)), result.errors
+
+
+# ======================================================================== R2-N1 (re-verification of fix round 2)
+@pytest.mark.parametrize("mode", ["read", "read_resend"])
+def test_a_second_candidate_on_the_contract_bought_another_lot_after_the_re_read(mode):
+    """After the retry re-reads the lost order and the venue says FILLED, the register is empty, so a second ``long_term``
+    candidate on the same contract in the SAME cycle is no longer held. The retry pass ran with the entry read off, so the
+    contract guard (one entry read per contract per cycle) never saw the contract and the second candidate read a fresh
+    price, got a new key and bought another lot (2 orders in ``read``, 3 in ``read_resend`` with a cancel). At 58e98316
+    and with the mode ``off`` the identical candidate is stopped as a duplicate. One decision, one lot."""
+    venue = losing_venue()
+    # cycle 1 reads 1.02; the second candidate of cycle 2 would read 1.03 (a different key than the lost one's)
+    eng = fresh_engine_over(venue, [[_lt(1.01)], [_lt(1.01), _lt(1.01)]], mode=mode,
+                            answers=[_fresh_answer(1.01, 1.02), _fresh_answer(1.02, 1.03)])
+    eng.tick(TRADING_TS)
+    lost = _lost_fresh_key(eng, venue)
+    venue._details = Resp({"data": [history_row("FILLED", filled="1", coid=lost)]})
+
+    second = eng.tick(TRADING_TS + dt.timedelta(minutes=1))
+
+    held = eng.portfolio.positions.get(PUT)
+    assert held is not None and float(held.quantity) == 1.0, second.errors
+    assert len(venue.placed) == 1, f"a second lot was bought on the same contract in one cycle: limits {limits(venue)}"
+    assert any("already asked for the same contract" in e for e in second.errors), second.errors
