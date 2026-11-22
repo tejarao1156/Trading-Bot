@@ -11,15 +11,6 @@ difference that is not in the list below fails, and the failure names the key.
 
 To add a deliberate difference, add it to ``KNOWN`` with the reason, and add a canary test that
 reads it as shipped (``tests/test_canary_paper_halts_at_shipped_defaults.py`` is the model).
-
-**What it does not catch (G5 verifier note 6, 21 Nov 2026).** It compares this process with a fresh
-interpreter reading the SAME source, so it finds a difference between the suite's world and the
-shipped one (a fixture, a test that edits ``DEFAULTS`` and leaves it, an import-time side effect).
-It does not find a change of the shipped source itself: a ``DEFAULTS`` value edited in
-``src/tbot/config.py`` is read the same way on both sides and passes. Only the two values named in
-``test_the_two_known_differences_are_still_differences`` are pinned to their shipped value here
-(``paper_loss_halts_enabled`` False, ``CHAIN_CONCURRENCY`` 6); every other default is guarded by its
-own config test.
 """
 from __future__ import annotations
 

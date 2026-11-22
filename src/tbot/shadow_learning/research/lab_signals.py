@@ -49,7 +49,6 @@ being read as evidence is in :data:`CLOCK_READING` and in `lab_schedule`.
 from __future__ import annotations
 
 import dataclasses
-import inspect
 
 from tbot.compute.confidence import ConfidenceReading, explain
 from tbot.compute.conviction import (
@@ -59,22 +58,15 @@ from tbot.compute.conviction import (
 )
 from tbot.compute.gex import GammaRegime
 from tbot.compute.marketview import MarketView, chart_only_reading
-from tbot.compute.regime import Extension, read_regime
 
 __all__ = [
     "CLOCK_READING",
     "LAB_ONLY_SIGNALS",
     "SIGNALS",
-    "SILENCE_ERROR",
-    "SILENCE_OFF",
-    "SILENCE_READ",
-    "SILENCE_RULE_CODES",
-    "SILENCE_UNKNOWN_CODES",
     "clock",
     "invert_reading",
     "opposite",
     "reading_for",
-    "silence_reason",
 ]
 
 def _rsi_strength(rsi: float) -> float:
@@ -595,187 +587,3 @@ def reading_for(view: MarketView, signal: str, *, invert: bool = False,
     else:
         reading = fn(view)
     return invert_reading(reading) if invert else reading
-
-
-# ------------------------------------------------------------------ why a signal read nothing (S-C7)
-SILENCE_READ = "read"
-"""Not a silence: the signal had a reading this cycle. It is a code so one count says "silent X of Y cycles"."""
-
-SILENCE_OFF = "off"
-"""The signal's own switch (``signal_desk_<name>_enabled``) is off: it was not asked, so it was not silent."""
-
-SILENCE_ERROR = "error"
-"""The signal raised. A fault in the signal is not the rule saying no."""
-
-SILENCE_RULE_CODES = (
-    "rsi_below_overbought",
-    "momentum_not_rising",
-    "no_reading",
-    "combined_unclear",
-    "gamma_not_negative",
-    "rsi_inside_band",
-    "no_cross_on_last_closed_bar",
-)
-"""Reasons that say the RULE looked at good data and said no. The text of each carries the figure that said it."""
-
-SILENCE_UNKNOWN_CODES = (
-    "chart_unknown",
-    "data_not_tradeable",
-    "gamma_unknown",
-    SILENCE_ERROR,
-    "unexplained",
-)
-"""Reasons that are NOT the rule saying no (CLAUDE.md section 2: unknown is not zero). An unreadable chart, data that
-was not tradeable, a gamma read with no flip level, a signal that raised, and a ``None`` no reason here explains
-(``unexplained``: a rule changed without its reason)."""
-
-def _regime_line(name: str) -> float | None:
-    """The chart's own line (``overbought`` or ``flat_band``), read from ``read_regime``'s signature, the one place it is
-    written, so a text that quotes a line cannot quote an old one. Read when a reason is built, never at import: this module
-    is imported by the desk and so by the application, and a record-only feature must not be able to stop the bot from
-    starting if a parameter is renamed. ``None`` when it cannot be read (the text then names the line without a number)."""
-    try:
-        return float(inspect.signature(read_regime).parameters[name].default)
-    except (KeyError, TypeError, ValueError, AttributeError):
-        return None
-
-
-def _fmt(value: object, spec: str = ".3f") -> str:
-    try:
-        return format(float(value), spec) if value is not None else "n/a"
-    except (TypeError, ValueError):
-        return "n/a"
-
-
-def _chart_problem(chart) -> tuple[str, str] | None:
-    """``chart_unknown`` when there is no chart or it could not be read, with the chart's own note."""
-    if chart is None:
-        return "chart_unknown", "no chart read this cycle"
-    if not getattr(chart, "is_known", False):
-        notes = getattr(chart, "notes", None) or []
-        return "chart_unknown", "chart unreadable: " + (str(notes[0]) if notes else "not enough bars")
-    return None
-
-
-def _data_problem(accuracy) -> tuple[str, str] | None:
-    if accuracy is None or not getattr(accuracy, "is_tradeable", False):
-        score = getattr(accuracy, "score", None)
-        return "data_not_tradeable", f"the data was not tradeable (data score {_fmt(score, '.2f')}, under the tradeable line)"
-    return None
-
-
-def _momentum_silence(view) -> tuple[str, str] | None:
-    """Why :func:`momentum` read nothing, or ``None`` when it reads. The checks run in the order the function runs
-    them: the data first (``chart_only_reading``), then the chart's direction, then the chart path."""
-    problem = _data_problem(view.accuracy)
-    if problem is not None:
-        return problem
-    chart = view.chart
-    if chart is not None and getattr(chart, "direction", None) in ("up", "down"):
-        path = chart_path(chart)
-        if path.direction in ("up", "down"):
-            return None
-        return "unexplained", f"the chart read {chart.direction} but its path read {path.direction}"
-    problem = _chart_problem(chart)
-    if problem is not None:
-        return problem
-    rsi = getattr(chart, "rsi", None)
-    if rsi is None:
-        return "chart_unknown", "the chart carried no RSI value"
-    if chart.extension is not Extension.OVERBOUGHT:
-        line = _regime_line("overbought")
-        where = "at its own overbought line" if line is None else f"at RSI {line:.0f} or more"
-        return ("rsi_below_overbought",
-                f"RSI {rsi:.0f} ({chart.extension}); the chart reads up only {where} with rising momentum")
-    band = _regime_line("flat_band")
-    needs = "more than the chart's own flat band" if band is None else f"more than +{band}"
-    return ("momentum_not_rising",
-            f"RSI {rsi:.0f} is overbought but momentum is {chart.momentum} (MACD histogram "
-            f"{_fmt(getattr(chart, 'macd_histogram', None), '+.3f')}; rising needs {needs})")
-
-
-def _negative_gamma_silence(view) -> tuple[str, str] | None:
-    gamma = view.gamma
-    if gamma is None:
-        return "gamma_unknown", "no gamma read this cycle"
-    if gamma.flip is None:
-        return "gamma_unknown", "the gamma read has no flip level"
-    if gamma.regime is not GammaRegime.NEGATIVE:
-        return "gamma_not_negative", f"gamma regime {gamma.regime}, flip {_fmt(gamma.flip, '.2f')}"
-    return _momentum_silence(view)
-
-
-def _mean_reversion_silence(view, low: float, high: float) -> tuple[str, str] | None:
-    problem = _chart_problem(view.chart)
-    if problem is not None:
-        return problem
-    rsi = getattr(view.chart, "rsi", None)
-    if rsi is None:
-        return "chart_unknown", "the chart carried no RSI value"
-    if rsi <= low or rsi >= high:
-        return _data_problem(view.accuracy)
-    return ("rsi_inside_band",
-            f"RSI {rsi:.0f}; it reads at {low:.0f} or less (up) or {high:.0f} or more (down)")
-
-
-def _macd_cross_silence(view) -> tuple[str, str] | None:
-    problem = _chart_problem(view.chart)
-    if problem is not None:
-        return problem
-    if getattr(view.chart, "just_crossed", None) not in ("up", "down"):
-        return ("no_cross_on_last_closed_bar",
-                "the MACD histogram did not change sign on the last closed bar (histogram "
-                f"{_fmt(getattr(view.chart, 'macd_histogram', None), '+.3f')})")
-    return _data_problem(view.accuracy)
-
-
-def _conviction_silence(view, chart_cap: float) -> tuple[str, str] | None:
-    reading = view.reading
-    if reading is None:
-        news = ("no news cluster" if getattr(view, "cluster", None) is None
-                else "a news cluster exists but gave no reading")
-        chart = _momentum_silence(view)
-        if chart is None:
-            return "no_reading", f"{news} and no chart-only reading"
-        code, text = chart
-        if code in SILENCE_UNKNOWN_CODES:
-            return code, f"no reading; {text}"
-        return code, f"{news} and the chart has no view: {text}"
-    paths = [reading_path(reading.confidence, reading.direction, reading.band,
-                          name=getattr(reading, "carried_by", "news") or "news")]
-    if view.chart is not None:
-        paths.append(chart_path(view.chart, cap=chart_cap))
-    combined = combine_paths(paths)
-    if combined.direction in ("up", "down"):
-        return None
-    return "combined_unclear", f"the evidence paths combined to {combined.direction} ({combined.why})"
-
-
-def silence_reason(view: MarketView, signal: str, *, chart_cap: float = 1.0,
-                   mean_reversion_rsi_low: float = 30.0,
-                   mean_reversion_rsi_high: float = 70.0) -> tuple[str, str]:
-    """``(code, text)``: why ``reading_for(view, signal)`` returns nothing, or ``("read", ...)`` when it returns a
-    reading (S-C7, record only).
-
-    Written beside the signals, and from the same predicates in the same order, so the reason and the rule cannot
-    drift apart (``tests/test_signal_desk_silence.py`` runs both over a grid of charts, gamma reads and data
-    qualities and fails when one says silent and the other does not). The arguments are the ones the desk passes
-    ``reading_for``. **Unknown is not silent:** an unreadable chart, untradeable data and a gamma read with no flip
-    level have codes of their own (:data:`SILENCE_UNKNOWN_CODES`); a ``None`` that no check here explains is
-    ``unexplained``, never "the rule said no". The text carries the figure that said no (an RSI, a histogram, a
-    regime). Only the desk's five signals have a reason; any other name raises ``KeyError``, as ``reading_for``
-    does for an unknown one. Pure; reads the view and changes nothing."""
-    if signal == "conviction":
-        found = _conviction_silence(view, chart_cap)
-    elif signal == "momentum":
-        found = _momentum_silence(view)
-    elif signal == "mean_reversion":
-        found = _mean_reversion_silence(view, mean_reversion_rsi_low, mean_reversion_rsi_high)
-    elif signal == "macd_cross":
-        found = _macd_cross_silence(view)
-    elif signal == "negative_gamma":
-        found = _negative_gamma_silence(view)
-    else:
-        raise KeyError(f"no silence reason for {signal!r}; the desk's signals are conviction, momentum, "
-                       "mean_reversion, macd_cross and negative_gamma")
-    return found if found is not None else (SILENCE_READ, "the signal had a reading")

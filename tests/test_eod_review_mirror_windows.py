@@ -32,12 +32,6 @@ def _failure(at: dt.datetime, table: str, rows: int = 3) -> str:
     return f"{at:%Y-%m-%d %H:%M:%S} ET WARNING " + first.removesuffix(")") + CONTINUATION
 
 
-def _one_line_failure(at: dt.datetime, table: str, cause: str = CAUSE, rows: int = 3) -> str:
-    """The failing line whole, closing parenthesis and all, as the producing format writes it when the driver's error
-    text is a single line (the real log of 20 Nov never had one; a shorter error will)."""
-    return f"{at:%Y-%m-%d %H:%M:%S} ET WARNING " + er.MIRROR_FAILURE_FORMAT % (table, rows, rows, f"{table}: {cause}")
-
-
 def _connected(at: dt.datetime, queued: int | None = None) -> str:
     suffix = "" if queued is None else f"; {queued} rows queued locally"
     return f"{at:%Y-%m-%d %H:%M:%S} ET INFO    {er.MIRROR_CONNECTED_TEXT}{suffix}"
@@ -174,20 +168,3 @@ def test_failures_hours_apart_with_no_recovery_between_were_one_window_and_there
     log.write_text("\n".join([_failure(_at(1, 0, 0), "fill"), _failure(_at(9, 0, 0), "fill"), ""]), encoding="utf-8")
     (window,) = er.scan_log(log, DAY).mirror_windows
     assert (window.first, window.last, window.lines, window.recovered_at) == (_at(1, 0, 0), _at(9, 0, 0), 2, None)
-
-
-def test_a_one_line_failure_kept_the_closing_parenthesis_of_the_format_in_its_cause(tmp_path):
-    """RD20-5, cosmetic (verifier note 5 of G3): a failing line that ends the format's parenthesis on the same line
-    (an error text of one line) read its cause with that ``)`` on the end. The real log of 20 Nov never had such a
-    line, which is why the mutant that dropped the strip survived. The cause is the driver's text and nothing of the
-    format around it."""
-    log = tmp_path / "short.log"
-    log.write_text("\n".join([_one_line_failure(_at(10, 0, 0), "fill", "server closed the connection"),
-                              _one_line_failure(_at(10, 0, 15), "fill", "server closed the connection"), ""]),
-                   encoding="utf-8")
-    (window,) = er.scan_log(log, DAY).mirror_windows
-    assert window.cause == "server closed the connection", window.cause
-    assert not window.cause.endswith(")")
-    assert window.lines == 2
-    text = "\n".join(er.mirror_lines(er.scan_log(log, DAY)))
-    assert "server closed the connection)" not in text, text

@@ -155,9 +155,7 @@ def test_grouping_changed_what_a_switch_row_says(tmp_path):
     """Display only: each row gains ``group`` and nothing else; the body gains ``groups`` and
     nothing else; the row order (the environment-only switches first) is unchanged."""
     body = served(tmp_path)
-    # P-14 (RULES-13, 21 Nov 2026): the body also gains `modes`, the nine string modes (their own table, drawn
-    # into #switch-modes); the boolean rows and groups below are unchanged.
-    assert set(body) == BODY_KEYS_BEFORE | {"groups", "modes"}, set(body) ^ (BODY_KEYS_BEFORE | {"groups", "modes"})
+    assert set(body) == BODY_KEYS_BEFORE | {"groups"}, set(body) ^ (BODY_KEYS_BEFORE | {"groups"})
     for r in body["rows"]:
         assert set(r) == ROW_KEYS_BEFORE | {"group"}, r["name"]
     n_env = len(api_mod._ENV_SWITCHES)

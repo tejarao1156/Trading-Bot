@@ -205,13 +205,8 @@ def test_the_fallback_marked_a_weekend_bar_as_regular_session(monkeypatch):
     assert _bar(dt.date(2026, 11, 20), 17, 0).is_regular_session is False
 
 
-def test_a_friday_evening_and_a_saturday_morning_bar_were_outside_the_fallback_window(monkeypatch):
-    """Friday 21:00 Eastern is Saturday 02:00 UTC, and Saturday 10:00 Eastern is inside the clock window
-    but on a weekend. Both are refused. **This does not pin the Eastern weekday over the UTC one** (it used
-    to claim that, and could not fail): the first bar is outside 09:30 to 16:00 on its own day, so the
-    clock window alone refuses it, and inside the window the two weekdays are the same
-    (``test_the_weekend_fallback_test_could_not_fail``). The weekend guard itself is pinned by
-    ``test_the_fallback_marked_a_weekend_bar_as_regular_session``."""
+def test_the_fallback_judged_the_weekend_on_the_bars_own_eastern_day(monkeypatch):
+    """Friday 21:00 Eastern is Saturday 02:00 UTC: the weekday is the Eastern one, never the UTC one."""
     import tbot.market_calendar as mc
 
     def broken(day):
@@ -225,17 +220,3 @@ def test_a_friday_evening_and_a_saturday_morning_bar_were_outside_the_fallback_w
     saturday_morning_utc = Bar(ts=dt.datetime(2026, 11, 21, 15, 0, tzinfo=dt.UTC), open=1, high=1, low=1,
                                close=1, volume=1)                 # Saturday 10:00 Eastern
     assert saturday_morning_utc.is_regular_session is False
-
-
-def test_the_weekend_fallback_test_could_not_fail():
-    """Why the old claim could not be tested (verifier note 4, mutant R8-b3): from 09:30 to 16:00 Eastern,
-    a bar's UTC date and its Eastern date are the SAME date, in both daylight-saving states, so reading the
-    weekday in UTC instead of Eastern cannot change the fallback's answer: an equivalent mutant, not a
-    gap. Proved for every minute of the window on a summer and a winter day."""
-    for day in (dt.date(2026, 7, 15), dt.date(2026, 11, 18), dt.date(2026, 3, 9), dt.date(2026, 3, 6)):
-        minute = dt.datetime(day.year, day.month, day.day, 9, 30, tzinfo=ET)
-        end = dt.datetime(day.year, day.month, day.day, 16, 0, tzinfo=ET)
-        while minute <= end:
-            assert minute.astimezone(dt.UTC).date() == minute.date(), minute
-            assert minute.astimezone(dt.UTC).weekday() == minute.weekday(), minute
-            minute += dt.timedelta(minutes=1)

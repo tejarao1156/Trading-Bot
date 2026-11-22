@@ -159,27 +159,6 @@ def test_one_order_with_two_events_counted_as_two_orders(tmp_path):
     assert by_id["1"]["quote_age_s"] == 150.0 and by_id["1"]["book_tier"] == "warm"
 
 
-def test_an_expired_entry_order_was_neither_filled_nor_cancelled(tmp_path):
-    """RD20-4, the reader (verifier note 3 of G3): ``_ENTRY_CANCELLED`` held only ``cancelled``, so an entry order the
-    venue let expire counted as neither filled nor cancelled: it sat in the total and in no column. An order that
-    ended ``expired`` was never filled and its resting offer is gone, so it is a cancel in the header line, in its
-    quote-age bucket and in its band. The sets come from the reader, so a state added there is checked here too."""
-    assert "expired" in er._ENTRY_CANCELLED and "cancelled" in er._ENTRY_CANCELLED
-    assert not er._ENTRY_CANCELLED & er._ENTRY_FILLED, "one end state cannot be a fill and a cancel"
-
-    def fill(conn):
-        _order(conn, 0, event="filled", long_term=_keys(12.0, "hot"))
-        _order(conn, 1, event="expired", long_term=_keys(25.0, "hot"))
-        _order(conn, 2, event="expired", long_term=_keys(200.0, "warm"))
-        _order(conn, 3, event="cancelled", long_term=_keys(200.0, "warm"))
-    text = "\n".join(_lines(tmp_path, fill))
-    assert "4 entry orders, 1 filled, 3 cancelled, 0 rejected" in text, text
-    assert "3.0 cancels a fill" in text, text
-    assert "30 s or less: 2 orders, 1 filled, 1 cancelled" in text, text
-    assert "121 to 300 s: 2 orders, 0 filled, 2 cancelled" in text, text
-    assert "hot: 2 orders, 1 filled, 1 cancelled" in text and "warm: 2 orders, 0 filled, 2 cancelled" in text, text
-
-
 def _lines_orders(tmp_path, fill):
     ro = er.open_readonly(seed(make_ledger(tmp_path / "events.sqlite3"), fill))
     try:

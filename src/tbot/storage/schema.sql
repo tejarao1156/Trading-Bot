@@ -98,16 +98,7 @@ CREATE TABLE IF NOT EXISTS chain_summary (
     data_age_s        INTEGER NOT NULL,
     age_is_measured   INTEGER,                 -- NULL on rows written before v2
     assumed_delay_s   REAL,                    -- NULL when the age was measured
-    recorded_at       TEXT NOT NULL,
-    -- DATA-2 (v23, 21 Nov 2026): which part of the day the book describes and how much of the
-    -- chain it holds. Record only. A pre-open or after-close book is the hot band plus 120
-    -- warm symbols, stored as if it were the whole chain (put/call 0.48, 1.49, 0.40 and 1.48
-    -- across one closed market), so a reader that takes the first or last row of a date cannot
-    -- tell. NULL = unknown, on every row written before v23 and whenever the writer could not
-    -- say: never 'full', never 'session'. session_phase: pre | session | post | closed.
-    -- book_scope: full | partial.
-    session_phase     TEXT,
-    book_scope        TEXT
+    recorded_at       TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_chain_summary_ts ON chain_summary(source, snapshot_ts);
 
@@ -128,9 +119,6 @@ CREATE TABLE IF NOT EXISTS gex_levels (
     -- know their own vintage and must never be handed a computed one.
     oi_asof           TEXT,
     recorded_at       TEXT NOT NULL,
-    -- DATA-2 (v23): the same two words as `chain_summary`, for the same book. NULL = unknown.
-    session_phase     TEXT,
-    book_scope        TEXT,
     FOREIGN KEY (snapshot_key) REFERENCES chain_summary(snapshot_key)
 );
 
@@ -181,18 +169,7 @@ CREATE TABLE IF NOT EXISTS news_item (
     -- day-precision one, and "when did the bot first see it" is the whole
     -- question an event study asks. Overwriting it each cycle would make every
     -- story look like it arrived a minute ago, forever.
-    recorded_at    TEXT NOT NULL,
-    -- DATA-3 (v23, 21 Nov 2026): the upsert keeps the first `recorded_at` but rewrote the title
-    -- and `published_ts` on every re-read (cnbc: 1,090 of 2,520 rows since 1 Oct). These three
-    -- keep what the item first said, beside the latest. NULL = unknown: a row written before v23
-    -- never knew its first title, and is not handed the current one as if it were.
-    -- `title_changed_at` is the `recorded_at` of the first re-read that came back CHANGED, kept once
-    -- set: a changed title OR a `published_ts` that moved on an item that already had one. Read it as
-    -- "the item was re-sent changed", NOT "the headline changed": a stamp-only move sets it too (the
-    -- 1,090 cnbc rows are re-stamps). A headline change is `first_title` differing from `title`.
-    first_title         TEXT,
-    first_published_ts  TEXT,
-    title_changed_at    TEXT
+    recorded_at    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_news_published ON news_item(published_ts);
 CREATE INDEX IF NOT EXISTS ix_news_hash ON news_item(title_hash);
@@ -1449,15 +1426,6 @@ CREATE TABLE IF NOT EXISTS macd_rsi_bar (
     bid_60m_at      TEXT,
     recorded_at     TEXT NOT NULL,
     updated_at      TEXT NOT NULL,
-    -- S-C8 (v23, 21 Nov 2026): `outcome` is the LATEST cycle's word and the last cycle's
-    -- outcome overwrote the first (4 cycles refused, one flickered from $3 to $6: one bar
-    -- counted as blocked and as a trade). `best_outcome` is the furthest outcome this bar ever
-    -- reached and is never lowered; `best_outcome_at` is the UTC ISO stamp of the write that first
-    -- raised it to its present value: the WALL clock (`set_outcome` takes a cycle clock when a caller
-    -- passes one, and no caller does today). NULL = a row written before v23, which does not know its
-    -- furthest outcome.
-    best_outcome    TEXT,
-    best_outcome_at TEXT,
     PRIMARY KEY (day, bar_ts)
 );
 CREATE INDEX IF NOT EXISTS ix_macd_rsi_bar_ungraded ON macd_rsi_bar(side, grade_60m);
@@ -1676,90 +1644,6 @@ CREATE TABLE IF NOT EXISTS run_now_request (
                                     -- 16 Nov 2026); named = scoped to just that one
 );
 CREATE INDEX IF NOT EXISTS ix_run_now_request_requested ON run_now_request(requested_at);
-
--- ----------------------------------------------------------------------------
--- Wave 2 of the 20-21 Nov 2026 night build (schema v23). Four new tables, all record only and
--- all LOCAL DISK ONLY: none is on the Postgres mirror list (`postgres.LEDGER_TABLES`). `apply_schema`
--- also creates them in the shared Postgres like every table in this file, and the nine v23 columns are
--- added there: they were HELD BACK until the operator said yes (21 Nov 2026, 19:00:26 ET), so
--- `postgres.HELD_BACK_FROM_SHARED_DATABASE` is empty now (the hold mechanism stays, tested).
--- Each is keyed on a natural key (a retry or a restart cannot duplicate a row) and is read by
--- the end-of-day review only: nothing on the trading path reads any of them.
-
--- F-19a. A desk what-if whose (cycle_at, occ_symbol) was already held by a drive row lost its
--- own row to `shadow_prediction`'s UNIQUE key (37% of the desk's what-if attempts). The desk is
--- not graded twice (that would count one trade twice) and the key is never widened: this table
--- only says "this desk signal also pointed at that contract in that cycle", so the review can
--- print an "also on a drive row" line. Never joined into a count of trades.
-CREATE TABLE IF NOT EXISTS shadow_prediction_also (
-    cycle_at        TEXT NOT NULL,             -- the prediction's cycle_at, UTC ISO, verbatim
-    occ_symbol      TEXT NOT NULL,
-    signal          TEXT NOT NULL,             -- the displaced desk signal (<tag>_below_bar)
-    market_date     TEXT NOT NULL,             -- Eastern trading date, as shadow_prediction.market_date
-    confidence      REAL,                      -- its contract score, as the lost row would have held it
-    held_by_signal  TEXT,                      -- the signal of the row that holds the key; NULL = unknown
-    recorded_at     TEXT NOT NULL,
-    PRIMARY KEY (cycle_at, occ_symbol, signal)
-);
-CREATE INDEX IF NOT EXISTS ix_shadow_prediction_also_day
-    ON shadow_prediction_also(market_date);
-
--- S-C7. "Why was this signal silent": one row per (Eastern date, desk signal, reason code), the
--- count of cycles counted under that code, the latest detail sentence (it carries the figure that
--- said no) and the first and last cycle it happened. An upsert per cycle inside the recorder's
--- guard. The code `read` means the signal had a reading that cycle, so "silent X of Y cycles" is
--- the other codes over all codes of one signal. An unreadable chart has a code of its own
--- (`chart_unknown`): unknown is not "the rule said no".
-CREATE TABLE IF NOT EXISTS signal_desk_silence (
-    day          TEXT NOT NULL,             -- Eastern market date
-    signal       TEXT NOT NULL,             -- conviction | momentum | mean_reversion | macd_cross | negative_gamma
-    code         TEXT NOT NULL,             -- rsi_below_overbought | ... | chart_unknown | read
-    n            INTEGER NOT NULL,          -- cycles counted under this code that day
-    last_detail  TEXT,                      -- the last cycle's own text ("RSI max 56.6")
-    first_at     TEXT NOT NULL,             -- cycle clock, UTC ISO
-    last_at      TEXT NOT NULL,
-    PRIMARY KEY (day, signal, code)
-);
-
--- PD-2. A big fast move of the underlying (a 3-sigma 5-minute move, or 5% in 30 minutes), the
--- next 30 minutes, and what `long_term` did. Computed from the stored tape once a day after the
--- close; never a per-cycle step on the loop thread. `spot_plus_30m` and `spot_plus_30m_at` NULL =
--- not yet known (the row was written before the tape reached 30 minutes after the move);
--- `long_term_action` NULL = not read. A move inside a degraded window is recorded and labelled
--- (`quality`), never counted as a market event. Record only: nothing on the trading path reads it.
-CREATE TABLE IF NOT EXISTS big_move_record (
-    day               TEXT NOT NULL,        -- Eastern market date
-    trigger           TEXT NOT NULL,        -- sigma5m | pct30m
-    started_at        TEXT NOT NULL,        -- UTC ISO: start of the move's window
-    triggered_at      TEXT NOT NULL,        -- UTC ISO: the instant the trigger was first crossed
-    direction         TEXT NOT NULL,        -- up | down
-    move_pct          REAL NOT NULL,        -- the window's move, percent
-    sigma_mult        REAL,                 -- NULL for pct30m
-    spot_at_trigger   REAL NOT NULL,
-    spot_plus_30m     REAL,                 -- NULL = not yet known
-    spot_plus_30m_at  TEXT,                 -- UTC ISO of the print used; NULL = not yet known
-    quality           TEXT NOT NULL,        -- clean | degraded | unknown
-    tape_source       TEXT,                 -- which stored tape the move was read from
-    long_term_action  TEXT,                 -- NULL = not read
-    recorded_at       TEXT NOT NULL,
-    PRIMARY KEY (day, trigger, started_at)
-);
-
--- PD-2 coverage (review R2 of W2-RECORDS, 21 Nov 2026). `big_move_record` holds the moves a once-a-day pass
--- FOUND; an empty day there reads the same whether the market was quiet or the pass never ran or its write
--- failed. One row per Eastern session date says which: `ran` (the pass read the tape and wrote what it
--- found; `moves` is how many), `no_tape` (the stored tape was missing or too short to judge: no move is
--- claimed either way), `write_failed` (the pass found moves and could not write them). `moves` and
--- `tape_rows` are NULL until the pass says them: unknown is not zero. `detail` is the pass's own words.
--- Local disk only, like `big_move_record`: not on the Postgres mirror list.
-CREATE TABLE IF NOT EXISTS big_move_coverage (
-    session_date  TEXT PRIMARY KEY NOT NULL,   -- Eastern market date
-    ran_at        TEXT NOT NULL,               -- UTC ISO: when the pass ran
-    status        TEXT NOT NULL CHECK (status IN ('ran', 'no_tape', 'write_failed')),
-    moves         INTEGER,                     -- moves found; NULL = not known
-    tape_rows     INTEGER,                     -- stored tape rows read; NULL = not known
-    detail        TEXT
-);
 
 -- A parallel, zero-risk trial of a parameter-tuner proposal (CLAUDE.md section 3/5,
 -- TRADE-LEARNING-LOOP Phase 4: see tbot.learning.parameter_candidates). A SIBLING of

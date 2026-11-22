@@ -97,36 +97,11 @@ def test_the_ten_lines_repeated_on_every_gate_read(caplog, tmp_path):
 
 def test_a_row_that_changed_value_is_named_again(caplog, tmp_path):
     with caplog.at_level(logging.DEBUG):
-        _overlay({"macd_rsi_rsi_low": 44.3}, tmp_path)
-        _overlay({"macd_rsi_rsi_low": 44.3}, tmp_path)
+        _overlay({"macd_rsi_rsi_low": 45.0}, tmp_path)
+        _overlay({"macd_rsi_rsi_low": 45.0}, tmp_path)
         _overlay({"macd_rsi_rsi_low": 40.0}, tmp_path)
     warned = [ln for ln in _lines(caplog, logging.WARNING) if ln.startswith("macd_rsi_rsi_low:")]
     assert len(warned) == 1 and "Clear it with" in warned[0], "a tuned row is a stale row again"
-
-
-def test_a_deliberate_row_that_changed_value_was_not_named_again_at_info(caplog, tmp_path):
-    """G4 verifier note 6 (21 Nov 2026). The test above pins the WARNING path (a tuned row is a stale
-    row again). The once-per-boot memory is keyed by ``(kind, key, value)``, and a memory keyed by the
-    key alone passed every test, because none of the ten rows can change value and stay at INFO.
-    ``chart_gate_mode`` can: any legal mode that is not the built-in default is a kept row
-    (``standing_rollback_rows`` keeps it at "veto" and at "off"), so a second value is a different
-    deliberate row, named again once, and never a warning."""
-    key = "chart_gate_mode"
-    assert DEFAULTS[key] not in ("veto", "off"), "the premise: both values differ from the default"
-    with caplog.at_level(logging.DEBUG):
-        _overlay({key: "veto"}, tmp_path)
-        _overlay({key: "veto"}, tmp_path)
-        after_one_value = [ln for ln in _lines(caplog, logging.INFO) if ln.startswith(f"{key}:")]
-        _overlay({key: "off"}, tmp_path)
-        _overlay({key: "off"}, tmp_path)
-    named = [ln for ln in _lines(caplog, logging.INFO) if ln.startswith(f"{key}:")]
-    assert len(after_one_value) == 1, "the same value was named on every read, not once per boot"
-    assert len(named) == 2, (
-        "a row whose value changed is a different row and is named again: the memory was keyed by "
-        f"the key alone ({named})")
-    assert named[0] != named[1], "the two lines must name their own values"
-    assert not [ln for ln in _lines(caplog, logging.WARNING) if ln.startswith(f"{key}:")], (
-        "a kept row at another legal value was warned about as stale")
 
 
 @pytest.mark.parametrize("key", SHADOW_DIALS)
@@ -152,7 +127,7 @@ def test_a_shadow_dial_is_deliberate_while_its_strategy_is_shadow(key):
 def test_a_mode_set_by_the_environment_to_act_also_withdraws_the_acknowledgement():
     base = load_config({"TBOT_MACD_RSI_MODE": "act"})
     assert base["macd_rsi_mode"] == "act"
-    assert "macd_rsi_rsi_low" not in acknowledged_shadow_rows({"macd_rsi_rsi_low": 44.3}, base)
+    assert "macd_rsi_rsi_low" not in acknowledged_shadow_rows({"macd_rsi_rsi_low": 45.0}, base)
 
 
 def test_the_news_and_what_if_rows_do_not_depend_on_a_mode():
@@ -168,12 +143,12 @@ def test_a_rotted_entry_was_not_visible(caplog, tmp_path):
         _overlay({"macd_rsi_rsi_low": 40.0}, tmp_path)
     notes = [ln for ln in _lines(caplog, logging.INFO) if "ACKNOWLEDGED_SHADOW_ROWS" in ln]
     assert len(notes) == 1, notes
-    assert "macd_rsi_rsi_low" in notes[0] and "40.0" in notes[0] and "44.3" in notes[0], notes[0]
+    assert "macd_rsi_rsi_low" in notes[0] and "40.0" in notes[0] and "45.0" in notes[0], notes[0]
 
 
 def test_a_mode_withdrawal_is_named_too(caplog, tmp_path):
     with caplog.at_level(logging.DEBUG):
-        _overlay({"macd_rsi_rsi_low": 44.3, "macd_rsi_mode": "act"}, tmp_path)
+        _overlay({"macd_rsi_rsi_low": 45.0, "macd_rsi_mode": "act"}, tmp_path)
     notes = [ln for ln in _lines(caplog, logging.INFO) if "ACKNOWLEDGED_SHADOW_ROWS" in ln]
     assert len(notes) == 1 and "macd_rsi_mode" in notes[0], notes
     assert any(ln.startswith("macd_rsi_rsi_low:") and "Clear it with" in ln
@@ -182,7 +157,7 @@ def test_a_mode_withdrawal_is_named_too(caplog, tmp_path):
 
 def test_a_key_not_in_the_table_is_not_a_rotted_entry():
     assert acknowledgement_notes({}, load_config({})) == {}
-    assert acknowledgement_notes({"macd_rsi_rsi_low": 44.3}, load_config({})) == {}
+    assert acknowledgement_notes({"macd_rsi_rsi_low": 45.0}, load_config({})) == {}
 
 
 # --------------------------------------------------------------------------- L10: a prod profile

@@ -159,7 +159,6 @@ __all__ = [
     "PROTECTIVE_LIMIT_SLIP_FRACTION",
     "PROTECTIVE_ORDERS_KEY",
     "ROUTINE_CYCLE_NOTES",
-    "ROUTINE_CYCLE_PATTERNS",
     "STALE_HELD_QUOTE_FINDING_S",
     "VENUE_FILL_KEY_PREFIX",
     "CycleResult",
@@ -646,19 +645,6 @@ ROUTINE_CYCLE_NOTES = (
     "inside the session-end flatten window",
     "signal desk: ",
     "signal desk (paper-only",
-    # GA-B1 (21 Nov 2026): the notes the engine's own producers write on every healthy cycle. Each
-    # stem is read off its producer by `tests/test_a_normal_cycle_note_was_drawn_red.py` (with
-    # `ast`, not typed there), so a producer that changes its wording fails that test.
-    "no news cluster above the",                  # compute/marketview.py, build_view
-    "expiries read cheap only because of",        # compute/marketview.py, the realised-vol guard
-    # shadow_learning/compute/opening_drive.py, the chart gate's record-only VETO note. Anchored on the
-    # veto words and not on its closing "the drive goes ahead": the "chart could not be read" note ends
-    # with the same words and is a feed gap, which stays a cycle error (review M5, 21 Nov 2026).
-    "would have vetoed this",
-    "long_term: proposed ",                       # app._long_term_intents, say()
-    "long_term: not ordered, ",
-    "long_term: no order, ",
-    "long_term: no contract",
 )
 """Entries this engine puts on ``CycleResult.errors`` that are not failures.
 
@@ -689,24 +675,9 @@ so that one specific case still counts: the desk no longer working at all is
 exactly the kind of thing this token should still light for.
 """
 
-ROUTINE_CYCLE_PATTERNS = (
-    r"^macd_rsi: (?:call|put) signal \S+: (?:no order|not ordered|proposed )",
-)
-r"""Routine notes that need a pattern, not a substring (GA-B1, 21 Nov 2026), as regular-expression
-text, matched with ``re.search``.
-
-The MACD/RSI proposer's account of each signal is ``macd_rsi: <call|put> signal <key>: not ordered, ...``
-(or ``no order, ...`` or ``proposed ...``), where the key is an ISO stamp and the side
-(``2026-11-20T10:31:00-05:00|call``: it HAS colons, so it is matched as ``\S+``, not ``[^:]+``). It shares
-its ``macd_rsi: `` prefix with the proposer's own exception note, ``macd_rsi: <ExceptionName>: ...``, which
-is a real fault and must stay an error. A substring on ``macd_rsi: `` would hide the fault; the pattern
-needs the side, `` signal <key>: `` and one of the three routine verbs. Must be kept identical to
-``tbot.web.api.NORMAL_CYCLE_PATTERNS`` (hunk H7)."""
-
 
 def _is_routine_cycle_note(entry: str) -> bool:
-    return (any(pattern in entry for pattern in ROUTINE_CYCLE_NOTES)
-            or any(re.search(pattern, entry) for pattern in ROUTINE_CYCLE_PATTERNS))
+    return any(pattern in entry for pattern in ROUTINE_CYCLE_NOTES)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1791,14 +1762,6 @@ class Engine:
     which would drop them out of every learner that reads ``risk_allowed``). Mirrors F1 for R16.
     Filled by :meth:`_book_order` as each order is booked, and seeded at boot from the ledger's
     ``long_term_fills`` view (:meth:`seed_r7_exempt_friction`). Never decides a long_term order."""
-    _long_term_opened: set[tuple[str, dt.datetime]] = field(default_factory=set, repr=False)
-    """``(contract, opening fill instant)`` of every ``long_term`` entry this engine has charged
-    (live, in :meth:`_record_entry`) or been told of at the restart seed
-    (:meth:`seed_long_term_entries`). :meth:`_opened_on` skips a position opened by one of these,
-    OPEN OR CLOSED (M-2, 21 Nov 2026): the ``long_term_lot`` hook answers only for an open lot, and
-    the book keeps a closed position with its ``opened_at``, so a closed ``long_term`` round trip
-    counted in R16's trade count for the other proposers. Memory only: a restart rebuilds it from
-    the ledger's ``long_term_fills`` view."""
     _paper_halt_readings: dict[str, bool] = field(default_factory=dict, repr=False)
     """PAPER-LOSS-HALTS-OFF: for each loss halt, whether its last reading (taken while the switch is
     off) was past its limit, so the log says it when that CHANGES and not every cycle. A log
@@ -1811,20 +1774,14 @@ class Engine:
     is appended on each cycle the book is short and drained on each read.
     """
 
-    _long_term_exit_snapshots: dict[str, dict[str, object]] = field(
-        default_factory=dict, repr=False)
+    _long_term_exit_snapshot: dict[str, object] | None = field(default=None, repr=False)
     """TRADE-LEARNING-LOOP Phase 4 wiring fix (9 Nov 2026): the real exit-side inputs
-    :meth:`_run_exits` already computed THIS cycle for each ``long_term`` lot it
-    processed, keyed by contract (OCC symbol) -- ``occ_symbol``/``entry_price``/``quantity``/``mark``/
-    ``sellable``/``opened_at``/``expiry``/``printed_bid``/``quote_age_s``/``next_event_date``/
-    ``real_exit_reason`` -- re-established every cycle (reset to ``{}`` at the top of
-    :meth:`tick` and of :meth:`_run_exits`, filled only inside the ``is_long_term`` branch), never
-    accumulated across cycles.
-
-    **One entry per open lot (PAPER-5, 21 Nov 2026).** This was one dict that each lot overwrote,
-    under a comment that said at most one ``long_term`` lot is ever open. It is not true: 5 of the 15
-    entries on 19 and 20 Nov were bought with another lot open, so only the lot processed last was
-    ever offered to the candidate test. The one reader is :meth:`long_term_exit_snapshots`.
+    :meth:`_run_exits` already computed THIS cycle for the one ``long_term`` lot it
+    processed, if any -- ``occ_symbol``/``entry_price``/``quantity``/``mark``/``sellable``/
+    ``opened_at``/``expiry``/``printed_bid``/``quote_age_s``/``next_event_date``/
+    ``real_exit_reason`` -- re-established every cycle (reset to ``None`` at the top of
+    :meth:`_run_exits`, set only inside the ``is_long_term`` branch), never accumulated
+    across cycles.
 
     Before this existed, these were local variables inside :meth:`_run_exits`'s own
     per-position loop, read by nothing outside it: ``Application._run_parameter_candidates``
@@ -1832,7 +1789,7 @@ class Engine:
     parameter_candidates._long_term_candidate_handler``) real exit-side context, so that
     handler's exit-side test (``_long_term_exit_candidate``) was a documented no-op (see that
     module's own comment, "Wiring (not done by this build, stated plainly rather than
-    rushed)". :meth:`long_term_exit_snapshots` is the reader -- a plain accessor, read
+    rushed)"). :meth:`long_term_exit_snapshot` is the one reader -- a plain accessor, read
     once per cycle by ``Application._build_long_term_candidate_context``, never written to
     from outside this class. Read-only data about a decision ALREADY MADE this cycle; nothing
     here can change which contract is held or what price it sells at.
@@ -1846,7 +1803,7 @@ class Engine:
     :class:`tbot.risk.exits.GivebackReading`). Re-established every cycle (reset to ``None``
     at the top of :meth:`tick`, set only inside the ``is_long_term`` branch of
     :meth:`_run_exits`), never accumulated across cycles -- the identical pattern
-    :attr:`_long_term_exit_snapshots` already established.
+    :attr:`_long_term_exit_snapshot` already established.
 
     Before this existed, :meth:`_giveback_reading`'s own return value was computed (it has no
     strategy check; ``giveback_enabled`` is position-generic) and then discarded for a
@@ -1960,11 +1917,11 @@ class Engine:
         # found 9 Nov 2026): `_run_exits` only runs `if acting.may_close`, so a cycle where
         # that gate is False -- the real repro was 21:00 ET, well after the close -- would
         # otherwise keep serving a STALE snapshot from whenever `_run_exits` last actually
-        # ran, through `long_term_exit_snapshots()`, to anything that reads it (the parameter-
+        # ran, through `long_term_exit_snapshot()`, to anything that reads it (the parameter-
         # candidate handler). Reset here, unconditionally, so "this cycle has no fresh
         # snapshot" is always the honest default; `_run_exits` resets it again at its own
         # top, which is harmless and keeps that function correct standing alone.
-        self._long_term_exit_snapshots = {}
+        self._long_term_exit_snapshot = None
         # LONG-TERM-GIVEBACK-SHADOW: the same reset, for the same reason -- a cycle where
         # `_run_exits` does not run (market closed) must not keep serving a stale reading.
         self._long_term_giveback_shadow = None
@@ -4062,26 +4019,6 @@ class Engine:
                           "exit ladder this cycle", getattr(pos, "occ_symbol", "?"))
             return False
 
-    def _counts_in_the_long_term_envelope(self, pos) -> bool:
-        """Does ``pos`` count toward R21's envelope on the cost of the open ``long_term`` lots?
-
-        Like :meth:`_is_long_term_lot`, except for a hook that RAISES (PAPER-5, 21 Nov 2026). For the
-        exit dispatch "cannot tell" is the ordinary ladder; for a cap on what is committed it is the
-        lot counted: reading a lot the engine could not classify as zero cost is unknown read as zero,
-        and R15 counts it anyway. A hook that answers False (another strategy's lot) stays out, and
-        with no hook wired (the strategy off) nothing counts. The stricter reading acts only on a fault,
-        and only toward refusing a ``long_term`` entry."""
-        hook = self.long_term_lot
-        if hook is None:
-            return False
-        try:
-            return bool(hook(pos))
-        except Exception:
-            log.exception("long-term lot producer failed for %s; its cost is counted in the "
-                          "long_term envelope this candidate (unknown is not zero)",
-                          getattr(pos, "occ_symbol", "?"))
-            return True
-
     def flatten_window_min(self, now: dt.datetime) -> float:
         """The session-end flatten window in minutes before the close at ``now``: the exit
         ladder's own ``close_before_end_min``, lengthened by the release-aware rules
@@ -4092,17 +4029,19 @@ class Engine:
         (LONG-TERM-SAME-DAY). Never raises (``_rules_at`` logs and falls back)."""
         return (self._rules_at(now) or ExitRules()).close_before_end_min
 
-    def long_term_exit_snapshots(self) -> dict[str, dict[str, object]]:
-        """The real exit-side inputs :meth:`_run_exits` computed THIS cycle for EVERY ``long_term``
-        lot it processed, by contract (PAPER-5, 21 Nov 2026); ``{}`` when no ``long_term`` lot was
-        processed this cycle (the strategy off, nothing held, or ``_run_exits`` itself never ran --
-        see :attr:`_long_term_exit_snapshots`'s own docstring).
+    def long_term_exit_snapshot(self) -> dict[str, object] | None:
+        """The real exit-side inputs :meth:`_run_exits` computed THIS cycle for the one
+        ``long_term`` lot it processed, or ``None`` when no ``long_term`` lot was processed
+        this cycle (the strategy off, nothing held, or ``_run_exits`` itself never ran --
+        see :attr:`_long_term_exit_snapshot`'s own docstring).
 
-        Copies: a plain accessor, never a mutation, so nothing that reads it can change what the
-        engine kept. Called from ``Application._build_long_term_candidate_context``, which hands one
-        context per lot to ``tbot.learning.parameter_candidates``'s ``long_term`` candidate handler.
+        The ONE public reader of :attr:`_long_term_exit_snapshot` (TRADE-LEARNING-LOOP Phase
+        4 wiring fix, 9 Nov 2026) -- a plain accessor, never a mutation. Called from
+        ``Application._build_long_term_candidate_context``, which hands the result to
+        ``tbot.learning.parameter_candidates``'s ``long_term`` candidate handler through
+        ``context["long_term_context"]``.
         """
-        return {occ: dict(snap) for occ, snap in self._long_term_exit_snapshots.items()}
+        return self._long_term_exit_snapshot
 
     def long_term_giveback_shadow(self) -> dict[str, object] | None:
         """The real give-back reading (:class:`tbot.risk.exits.GivebackReading`, already
@@ -4671,7 +4610,7 @@ class Engine:
         # cycle left for the app to read back. The pass sells only requested (manual) lots, which
         # never reach the long_term branch that fills these.
         if not lane:
-            self._long_term_exit_snapshots = {}
+            self._long_term_exit_snapshot = None
             self._long_term_giveback_shadow = None
             self._long_term_trend_shadow = None
             # N16 (T0): a click that landed after the cycle's pre-tick pickup is sold by THIS exit
@@ -5112,13 +5051,13 @@ class Engine:
                         # TRADE-LEARNING-LOOP Phase 4 wiring fix (9 Nov 2026): the real
                         # exit-side inputs the decision above was just computed from, kept
                         # for `Application._build_long_term_candidate_context` to read back
-                        # this same cycle -- see `_long_term_exit_snapshots`'s own docstring.
-                        # More than one long_term lot can be open at once (5 of 15 entries on
-                        # 19-20 Nov were bought with another lot open; R21 caps the open COST,
-                        # not the count), so one snapshot per lot, keyed by contract (PAPER-5,
-                        # 21 Nov 2026). The comment that stood here said at most one lot is ever
-                        # open and a second would overwrite the first, which is what happened.
-                        self._long_term_exit_snapshots[pos.occ_symbol] = {
+                        # this same cycle -- see `_long_term_exit_snapshot`'s own docstring.
+                        # At most one long_term lot is ever open at a time (R20/the capital
+                        # envelope); a second one in the same cycle would overwrite this,
+                        # which is the same "one row, the schema's own shape" limitation
+                        # `parameter_candidates._pick_strategy_space_flip` already states for
+                        # an analogous case.
+                        self._long_term_exit_snapshot = {
                             "occ_symbol": pos.occ_symbol,
                             "entry_price": pos.avg_cost,
                             "quantity": pos.quantity,
@@ -8987,19 +8926,6 @@ class Engine:
             self._entries_by_day[day] = max(self._entries_by_day.get(day, 0),
                                             int(entries))
 
-    def seed_long_term_entries(self, entries: Iterable[tuple[str, dt.datetime]]) -> None:
-        """Tell the engine which entries were ``long_term``'s, from the ledger (M-2).
-
-        ``entries`` are ``(contract, fill instant)`` pairs of ``long_term`` BUY fills, the same
-        instant ``Position.opened_at`` carries when that fill opened the position. Added, never
-        replaced; a naive instant names no session and is ignored (its position stays counted:
-        the stricter reading). Called once at boot by ``app._seed_todays_spend`` beside
-        :meth:`seed_spend`; a ledger that cannot be read seeds nothing and every closed lot counts.
-        """
-        for occ, at in entries:
-            if isinstance(at, dt.datetime) and at.tzinfo is not None:
-                self._long_term_opened.add((str(occ), at))
-
     def _account_state(self, now: dt.datetime, marks: dict[str, float]) -> AccountState:
         day = market_date(now)
         # **Float cash and float equity, never the book's own.**
@@ -9072,7 +8998,7 @@ class Engine:
         # `held_cost_by_occ` (keyed one symbol at a time) without summing it here -- read fresh
         # for every candidate, exactly like `held_cost_by_occ` itself, never cached once a cycle.
         long_term_open_cost = sum(
-            p.cost_basis() for p in open_positions if self._counts_in_the_long_term_envelope(p)
+            p.cost_basis() for p in open_positions if self._is_long_term_lot(p)
         )
         return AccountState(
             equity=equity,
@@ -9218,10 +9144,6 @@ class Engine:
             at = p.opened_at
             if at is None:
                 continue
-            if (p.occ_symbol, at) in self._long_term_opened:
-                # A long_term position, OPEN OR CLOSED (M-2): the hook above answers for an open
-                # lot only, and the book keeps a closed position with its `opened_at`.
-                continue
             if at.tzinfo is None:
                 # A naive stamp belongs to no session and cannot be assigned to
                 # one. Counted as today's rather than dropped: that makes the
@@ -9337,11 +9259,6 @@ class Engine:
         day, in either direction").
         """
         if (order.intent.meta or {}).get("strategy") == LONG_TERM:
-            # Remembered before the early return (M-2): `_opened_on` skips this position even
-            # after it is sold, which the `long_term_lot` hook (an OPEN lot only) cannot say.
-            for f in order.fills:
-                if f.quantity > 0 and isinstance(f.filled_at, dt.datetime):
-                    self._long_term_opened.add((f.occ_symbol, f.filled_at))
             return
         # By prefix: `apply_order` books under `"{key}:{i}:{quantity:g}"` now,
         # not the bare `"{key}:{i}"`. See `Portfolio.apply_order`.

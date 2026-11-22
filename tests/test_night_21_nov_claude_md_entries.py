@@ -491,20 +491,12 @@ def test_the_mirror_entry_said_the_link_error_rule_was_broader_than_it_is():
 
 
 def test_the_features_row_text_was_written_as_if_the_unkeyed_hunk_were_applied():
-    """The entry said hunk D5 is not applied (true on 21 Nov at wave 1). W2-PAGE P-13 (`a99d0a6c`) applied it in wave 2:
-    `web/api.py` prints `behind_unkeyed_rows`. The old sentence stays as the record, with a bracket that points to a
-    dated amendment, and the amendment says the hunk is applied. While `api.py` does not print the key, the entry may
-    not say it is applied."""
+    """The entry says hunk D5 is not applied. When `web/api.py` prints `behind_unkeyed_rows`, the
+    sentence is stale and must be rewritten."""
     api = _source("src/tbot/web/api.py")
-    entry = NIGHT["mirror"]
-    applied = "behind_unkeyed_rows" in api
-    said_applied = ("*Amended 21 Nov 2026 (wave 2, W2-PAGE P-13, `a99d0a6c`; the W2-PAGE entry in section 7).* Hunk D5 "
-                    "is applied" in entry)
-    assert said_applied == applied, "hunk D5 changed in api.py: the mirror entry's amendment must follow it"
-    if applied:
-        assert "_mirror_unkeyed_clause" in api and "`_mirror_unkeyed_clause`" in entry
-        assert ("at the writing of this entry it is not applied. [Applied since 21 Nov 2026, wave 2: see the "
-                "amendment at the end of this entry.]") in entry
+    said_not_applied = "at the writing of this entry it is not applied" in NIGHT["mirror"]
+    assert said_not_applied == ("behind_unkeyed_rows" not in api), \
+        "hunk D5 changed in api.py: rewrite the 'Postgres storage' sentence of the mirror entry"
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1154,11 +1146,10 @@ class Revert:
     settle: tuple[str, ...] = ()        # paths whose conflict the entry says to settle with `git rm -f`
     same_as: tuple[tuple[str, str], ...] = ()   # (ref, path): the path equals the ref's text afterwards
     restore: tuple[tuple[str, str], ...] = ()   # (ref, path): `git checkout ref -- path` BEFORE the revert
-    base: str = ""                      # the commit the sequence is applied to; empty is HEAD
 
     def stated(self) -> str:
         """How the entry states it: the hashes in order, or the command that lists the rest."""
-        return " ".join(self.commits) or f"--no-merges {self.after}"
+        return " ".join(self.commits)
 
 
 # The G3 commits on the join, newest first, from the hunks commit (H4, H5) down: the whole group.
@@ -1200,14 +1191,6 @@ ROLLBACKS: dict[str, list[Revert]] = {
               Revert(("a6110cea",)), Revert(("6c08a1b4",)),
               Revert(("5de349d3", "4671a114", "5a51028a"))],
 }
-# The wave-1 head that went live on 21 Nov 2026 (15:36:46 ET). The orders above were written for it. Wave 2 edits files
-# that wave-1 commits created, so on a later head some of them conflict (J1 and L8 of the wave-2 join): they are
-# applied on this commit, and CLAUDE.md says to take wave 2 out first (its paragraph "Rollback orders of the night
-# build"). `test_wave_two_taken_out_did_not_leave_the_wave_one_tree` proves that taking wave 2 out leaves the files
-# these orders touch as they are here.
-NIGHT_21_BASE = "c621dc5e"
-ROLLBACKS = {name: [dataclasses.replace(rev, base=NIGHT_21_BASE) for rev in revs] for name, revs in ROLLBACKS.items()}
-
 # Sequences the old text stated, which do NOT apply. The harness must see each fail.
 WRONG_ORDERS: tuple[Revert, ...] = (
     Revert(("929a1c94", "dc90db32")),                                   # bar sessions, oldest first (T1)
@@ -1228,79 +1211,6 @@ WRONG_ORDERS: tuple[Revert, ...] = (
     Revert(("da618d6a",)),                                              # F-L1b alone (T2)
     Revert(("b591423a",)),                                              # L-C6 alone, rule R sits on it (T2)
     Revert(("f372e92e", "c11be47c", "9e3d1815")),                       # slice 2a, the first text (T2)
-)
-
-# ---------------------------------------------------------------------------------------------
-# Wave 2 of the night build (21 Nov 2026): W2-SCHEMA, W2-RECORDS, W2-LEARN, W2-PAGE, W2-MONEY, joined at
-# `18cc8241`. One entry per group, in the section of its subject, each with the standard words of the night and the
-# words of 21 Nov. Their revert orders are applied on HEAD (the wave-2 join head and what is on it).
-# ---------------------------------------------------------------------------------------------
-W2_JOIN_HEAD = "18cc8241"
-W2_LEADS = {
-    "w2_schema": ("- **Schema v23: the recorded book says its part of the day and its scope", "## 3. The model boundary"),
-    "w2_money": ("- **Paper sells AT the exact target and stop (LONG-TERM-EDGE and LADDER-EDGE)", "## 5. Learning integrity"),
-    "w2_records": ("- **Shadow records of wave 2: a MACD/RSI signal counted once", "## 6. Failure and resilience"),
-    "w2_learn": ("- **Every reader of `long_term_prediction` is listed and a new one fails the build",
-                 "## 6. Failure and resilience"),
-    "w2_page": ("- **Dashboard honesty, wave 2 (W2-PAGE, 21 Nov 2026), display only.**", "## 8. Honesty"),
-}
-for _name, (_lead, _end) in W2_LEADS.items():
-    NIGHT[_name] = _entry(_lead, section_end=_end)
-    NIGHT_STANDARD.add(_name)
-NIGHT["w2_note"] = _para("**Rollback orders of the night build (21 Nov 2026).**")
-QUOTES.update({
-    "21 Nov 13:01:52 in parallel": ("work in parallel and try completing all items", "2026-11-21 13:01:52"),
-    "21 Nov 17:48:54 push": ("once all are done let me know push everything is remote repo and let me know",
-                             "2026-11-21 17:48:54"),
-    "21 Nov 17:49:05 dont start": ("dont start with other items", "2026-11-21 17:49:05"),
-    "21 Nov 23:33:15 continue": ("continue and start on items now", "2026-11-21 23:33:15"),
-    "21 Nov 19:00:26 lines 1 and 12": (
-        "Okay, I approve 1. For the second question, I didn't understand it. and 12. Okay, you can do it.",
-        "2026-11-21 19:00:26"),
-    "21 Nov 18:28:57 everything is good": ("Apart from it, whatever you have told, everything is good.",
-                                           "2026-11-21 18:28:57"),
-})
-W2_STANDARD = ("21 Nov 13:01:52 in parallel", "21 Nov 17:48:54 push", "21 Nov 17:49:05 dont start",
-               "21 Nov 23:33:15 continue")
-
-ROLLBACKS.update({
-    "w2_note": [Revert((), after="c621dc5e..18cc8241 ^2505a1bd")],
-    "w2_schema": [Revert(("b0165a08",)), Revert(("ff971159", "7ee650f1", "3dffb292", "687b9b77")),
-                  Revert(("a1d10aa9", "b0165a08", "ff971159", "e9c4af09", "7ee650f1", "6f7b8535", "0412b513",
-                          "3b3a97bc", "2ad586e8", "3fb1a115", "3dffb292", "e153f0ae", "409a9774", "cfc619ca",
-                          "229ce952", "4e256f00", "732eaebe", "687b9b77", "b83f2dc4"))],
-    "w2_records": [Revert(("8080dbd9",)),
-                   Revert(("b8d30269", "8080dbd9", "c7c2ca68", "51e52417", "70f63bee", "197c958c", "61d60f0b",
-                           "78fcafb5", "78762600", "4f884e71", "39c849ed", "67eaf58e", "cdd93c19", "42d9bd2b",
-                           "8aab50cf", "468f230d", "31f2bb0d", "b28c67b6", "3c978d93", "bf57465e", "90981c42",
-                           "00a73e72", "10dc3a17", "87e3a59d", "26eaa4aa"))],
-    "w2_learn": [Revert(("900f13f7",)), Revert(("2fac18e6",)), Revert(("7134d1f9",)),
-                 Revert(("e891f117", "85519ceb", "128ad004", "5f1bafd7", "f013fa99")),
-                 Revert(("e891f117", "85519ceb", "128ad004", "5126d5ad", "87424e19", "f6881109", "5f1bafd7",
-                         "f013fa99", "2fac18e6", "900f13f7", "d587001d", "a3c07b03", "bafbc50f", "b67eef86",
-                         "edb9bb5e", "7134d1f9", "d36af843"))],
-    "w2_page": [Revert(("e8f2e99b", "db0f5fde")), Revert(("d27f8023", "838cd23a")), Revert(("a99d0a6c",)),
-                Revert(("cdddad86",)), Revert(("556b6113", "02b281bc", "730fd00c")), Revert(("6dd60641",)),
-                Revert(("c8cabd29", "6dd60641", "3c400ccc", "e8f2e99b", "f9a34668", "556b6113", "c9fc7fdf",
-                        "d27f8023", "f6cc4a6a", "02b281bc", "d6d7a49a", "730fd00c", "cdddad86", "6f2b544a",
-                        "3ec1a46a", "b2efa708", "ee9dc2bd", "a99d0a6c", "838cd23a", "445c6072", "6ca06e67",
-                        "74a2577b", "aecebf32", "ac70dc83", "abc76025", "55d69920", "db0f5fde"))],
-    "w2_money": [Revert(("f3eac7e4",)), Revert(("0b16cb52", "c73bd3b0")), Revert(("78b039fd",)),
-                 Revert(("b20865ad", "01829dd7", "87b6d859")), Revert(("7aedca7b",)),
-                 Revert(("f0079f2a", "aaaf6f63", "edc1eee5", "f97bebed")),
-                 Revert(("4f3ef613", "aa4868c5", "015ae7d8", "edc1eee5", "a527f5de", "0decbae9")),
-                 Revert(("18cc8241", "479a4881", "f0079f2a", "9e81c647", "b20865ad", "4f3ef613", "aa4868c5",
-                         "996a7ac8", "2d72eea7", "edc1eee5", "67c1a5e2", "015ae7d8", "a527f5de", "0decbae9",
-                         "782ff8a8", "d48947cf", "aaaf6f63", "f97bebed", "273a1ba3", "01829dd7", "87b6d859",
-                         "78b039fd", "10cbe5ce", "0b16cb52", "c73bd3b0", "5767e2e8", "f5549f1e", "090b1360",
-                         "9060ab3c", "9d8f8240", "7aedca7b", "f3eac7e4"))],
-})
-
-WRONG_ORDERS = (
-    *(dataclasses.replace(rev, base=NIGHT_21_BASE) for rev in WRONG_ORDERS),
-    # Wave 2, on HEAD: two orders that look complete and are not.
-    Revert(("7ee650f1", "3dffb292", "687b9b77")),       # D7 without its follow-up ff971159 (W2-SCHEMA)
-    Revert(("e891f117", "5f1bafd7", "f013fa99")),       # the council's day count without the reader guard's edits
 )
 
 
@@ -1338,15 +1248,14 @@ def throwaway_clone(tmp_path_factory):
 def _try_revert(clone: pathlib.Path, head: str, rev: Revert) -> tuple[bool, str]:
     """Apply the sequence on a clean HEAD. True when it applies as the entry says, else the reason."""
     _in(clone, "revert", "--quit")
-    if _in(clone, "reset", "--hard", "-q", rev.base or head).returncode != 0:
-        return False, f"cannot check out {rev.base or head} here"
+    _in(clone, "reset", "--hard", "-q", head)
     _in(clone, "clean", "-fdq")
     for ref, path in rev.restore:
         if _in(clone, "checkout", ref, "--", path).returncode != 0:
             return False, f"`git checkout {ref} -- {path}` failed"
     commits = list(rev.commits)
     if rev.after:
-        listed = _in(clone, "rev-list", "--no-merges", *rev.after.split())
+        listed = _in(clone, "rev-list", "--no-merges", rev.after)
         if listed.returncode != 0 or not listed.stdout.split():
             return False, f"git rev-list --no-merges {rev.after} gave nothing"
         commits += listed.stdout.split()
@@ -1365,12 +1274,6 @@ def _try_revert(clone: pathlib.Path, head: str, rev: Revert) -> tuple[bool, str]
         if _in(clone, "diff", "--quiet", ref, "--", path).returncode != 0:
             return False, f"{path} is not the text of {ref} afterwards"
     return True, "applies"
-
-
-def _reset(clone: pathlib.Path, head: str) -> None:
-    _in(clone, "revert", "--quit")
-    _in(clone, "reset", "--hard", "-q", head)
-    _in(clone, "clean", "-fdq")
 
 
 def _sequences():
@@ -1541,32 +1444,19 @@ def test_the_macd_rsi_quotation_was_a_request_for_research_quoted_as_the_instruc
 
 
 def test_the_macd_rsi_paper_values_were_called_the_defaults_when_paper_runs_six_rows():
-    """T8: paper does not trade the 30 and 70 of the defaults; six rows set on 18 Nov at 14:19 ET differ. Since the
-    CLAUDE.md step of the wave-2 join the entry says 44.3 for `macd_rsi_rsi_low`, with his words of 21 Nov 19:00:26 ET
-    and the go-live command (the comment below is fix B's, kept as it was so that fix B still reverts cleanly)."""
+    """T8: paper does not trade the 30 and 70 of the defaults; six rows set on 18 Nov at 14:19 ET differ."""
     from tbot import config as cfg
 
     rows = {k: v for k, (v, reason) in cfg.ACKNOWLEDGED_SHADOW_ROWS.items()
             if k.startswith("macd_rsi_") and "14:19" in reason}
-    # Join fix B of the wave-2 join (21 Nov 2026): `macd_rsi_rsi_low` moved from 45 to 44.3 on the operator's words of
-    # 19:00:26 ET (his line 12), so its reason now names the 21 Nov decision and the 18 Nov 14:19 ET row it replaces. The
-    # other five rows are the 18 Nov 14:19 ET rows as before. The ENTRY text below still says 45 until the CLAUDE.md step
-    # of the wave-2 join rewrites it; edit the words below in that step, with the new value.
-    assert rows == {"macd_rsi_rsi_low": 44.3, "macd_rsi_rsi_high": 55.0, "macd_rsi_adx_flat": 5.0,
+    assert rows == {"macd_rsi_rsi_low": 45.0, "macd_rsi_rsi_high": 55.0, "macd_rsi_adx_flat": 5.0,
                     "macd_rsi_cooloff_min": 0.0, "macd_rsi_last_signal_min": 385.0, "macd_rsi_max_fires_per_day": 15}
     entry = NIGHT["five"]
-    words12, stamp12 = QUOTES["21 Nov 19:00:26 lines 1 and 12"]
-    for words in ("The values above are the built-in defaults. Paper runs six lenient rows over them "
-                  "(`ACKNOWLEDGED_SHADOW_ROWS`), set by hand on 18 Nov 2026 at 14:19 ET, one of them moved on 21 Nov "
-                  "2026:",
-                  "`macd_rsi_rsi_low` 44.3, `macd_rsi_rsi_high` 55, `macd_rsi_adx_flat` 5, `macd_rsi_cooloff_min` 0, "
-                  "`macd_rsi_last_signal_min` 385 and `macd_rsi_max_fires_per_day` 15",
-                  "`macd_rsi_rsi_low` was 45 from 18 Nov 14:19 ET",
-                  f"His words of 21 Nov 2026, {stamp12.split(' ')[1]} ET, to line 12", f'"{words12}"',
-                  "`python -m tbot.storage.config_sync --set macd_rsi_rsi_low 44.3` (dry run first)",
-                  "until it is set, the boot names the row at 45 as not acknowledged (INFO)"):
+    for words in ("The values above are the built-in defaults. Paper runs six lenient rows over them, set by "
+                  "hand on 18 Nov 2026 at 14:19 ET (`ACKNOWLEDGED_SHADOW_ROWS`):",
+                  "`macd_rsi_rsi_low` 45, `macd_rsi_rsi_high` 55, `macd_rsi_adx_flat` 5, `macd_rsi_cooloff_min` 0, "
+                  "`macd_rsi_last_signal_min` 385 and `macd_rsi_max_fires_per_day` 15"):
         assert words in entry, words
-    assert "`macd_rsi_rsi_low` 45," not in entry
     assert "the paper values above are the built-in defaults" not in entry
 
 
@@ -1688,172 +1578,3 @@ def test_the_data4_entry_was_not_written():
                  "test_the_two_family_alarm_sentence_fits_in_a_refusal_row"):
         assert name in entry
         assert any(name in f.read_text() for f in (ROOT / "tests").glob("test_*.py")), name
-
-
-# ---------------------------------------------------------------------------------------------
-# Wave 2 (21 Nov 2026): the entries, the amendments to the wave-1 entries, and the rollback sentence.
-# ---------------------------------------------------------------------------------------------
-def _files_of(clone: pathlib.Path, commits) -> set[str]:
-    out: set[str] = set()
-    for sha in commits:
-        out |= set(_in(clone, "show", "--name-only", "--format=", sha).stdout.split())
-    return out
-
-
-def test_wave_two_taken_out_did_not_leave_the_wave_one_tree(throwaway_clone):
-    """The paragraph "Rollback orders of the night build" says: take wave 2 out first, then the wave-1 orders apply
-    (they are tested on `c621dc5e`). Proved here: the whole-wave order applied to HEAD leaves every path that differs
-    from `c621dc5e` among the paths changed after the wave-2 join head (this step's own text and tests), and no
-    wave-1 order touches any of them. A revert reads only the paths its commit touches, so each wave-1 order then
-    applies as it does on `c621dc5e`."""
-    clone, head = throwaway_clone
-    whole = ROLLBACKS["w2_note"][0]
-    try:
-        ok, why = _try_revert(clone, head, whole)
-        assert ok, f"the whole of wave 2 did not revert on HEAD: {why}"
-        left = set(_in(clone, "diff", "--name-only", NIGHT_21_BASE).stdout.split())
-        after_join = set(_in(clone, "diff", "--name-only", W2_JOIN_HEAD, head).stdout.split())
-        assert left <= after_join, f"wave 2 taken out left other paths than the wave-1 head's: {sorted(left - after_join)}"
-        night_commits: list[str] = []
-        for revs in ROLLBACKS.values():
-            for rev in revs:
-                if rev.base != NIGHT_21_BASE:
-                    continue
-                night_commits += list(rev.commits)
-                if rev.after:
-                    night_commits += _in(clone, "rev-list", "--no-merges", *rev.after.split()).stdout.split()
-        touched = _files_of(clone, sorted(set(night_commits)))
-        assert len(touched) > 50, len(touched)
-        assert not (touched & left), f"a wave-1 order touches a path this step changed: {sorted(touched & left)}"
-    finally:
-        _reset(clone, head)
-    # The one commit left out of the range: its change is already in the wave-1 head.
-    assert _in(clone, "diff", "--quiet", "2505a1bd", NIGHT_21_BASE, "--", "tests/ui7_routes.py").returncode == 0
-
-
-def test_the_rollback_note_did_not_say_where_the_wave_one_orders_were_tested():
-    note = NIGHT["w2_note"]
-    for words in ("were tested on `c621dc5e`, the wave-1 head that went live",
-                  "take wave 2 out first, then these orders apply",
-                  "`git rev-list --no-merges c621dc5e..18cc8241 ^2505a1bd`", "that leaves the tree of `c621dc5e`",
-                  "`2505a1bd` is left out because `c621dc5e` already holds its change",
-                  "The wave-2 entries' own orders were tested on the wave-2 join head"):
-        assert words in note, words
-    assert all(rev.base == NIGHT_21_BASE for name, revs in ROLLBACKS.items() if not name.startswith("w2_")
-               for rev in revs)
-    assert all(not rev.base for name, revs in ROLLBACKS.items() if name.startswith("w2_") for rev in revs)
-
-
-def test_a_wave_two_entry_left_out_the_words_of_21_nov():
-    """Each wave-2 entry quotes his words of 21 Nov exactly, with their Eastern time, and says the readings."""
-    for name in W2_LEADS:
-        entry = NIGHT[name]
-        for key in W2_STANDARD:
-            words, stamp = QUOTES[key]
-            assert f'"{words}"' in entry, f"{name}: {key} is not quoted exactly"
-            assert stamp.split(" ")[1] + " ET" in entry, f"{name}: {stamp} is missing"
-        for words in ("**Wave 2 (21 Nov 2026).**", "joined at `18cc8241`", "He named no row of this group",
-                      "are read as: finish wave 2", "**Not locked to paper in code, said plainly",
-                      "Each order was applied to a clean copy of the join head",
-                      "**What the verifier"):
-            assert words in entry, f"{name}: {words}"
-
-
-def test_a_wave_two_entry_was_filed_under_the_wrong_section():
-    at = CLAUDE.index
-    assert at("- **Log lines that a reader parses") < at(W2_LEADS["w2_schema"][0]) < at("## 3. The model boundary")
-    assert at(FIVE_LEAD) < at(W2_LEADS["w2_money"][0]) < at("- **Account state is recomputed")
-    assert at(LEARN_LEAD) < at(W2_LEADS["w2_records"][0]) < at(W2_LEADS["w2_learn"][0]) \
-        < at("## 6. Failure and resilience")
-    assert at(PAGE_LEAD) < at(W2_LEADS["w2_page"][0]) < at("## 8. Honesty")
-    assert at("**Two notes on citations (21 Nov 2026).**") < at("**Rollback orders of the night build") \
-        < at("## 1. Time and dates")
-
-
-def test_the_schema_entry_did_not_say_what_the_first_boot_sends_to_the_shared_postgres():
-    """His line 1 (21 Nov 19:00:26 ET): the hold is empty, so the first boot after the wave-2 restart creates the four
-    tables and the index there and sends nine ALTERs. The entry says so, and the code agrees."""
-    from tbot.storage import db, postgres
-
-    held = postgres.HELD_BACK_FROM_SHARED_DATABASE
-    assert not held.tables and not held.columns, "the hold is not empty: the entry's first-boot sentence is wrong"
-    assert len(db.V23_NEW_TABLES) == 4 and len(db.V23_NEW_COLUMNS) == 9
-    entry = NIGHT["w2_schema"]
-    words1, stamp1 = QUOTES["21 Nov 19:00:26 lines 1 and 12"]
-    for words in (f'{stamp1.split(" ")[1]} ET: "{words1}"',
-                  "**The first boot after the wave-2 restart creates 4 tables and 1 index in the shared Postgres**",
-                  "**and sends 9 ALTERs**", "`chain_summary` 2, `gex_levels` 2, `news_item` 3, `macd_rsi_bar` 2",
-                  "`HeldBack(frozenset(), frozenset())`", "`b0165a08` (the hold comes back",
-                  "does NOT remove what a boot already created or added there",
-                  "`test_a_real_reconnect_resumed_the_schema_without_the_hold`"):
-        assert words in entry, words
-    for table in db.V23_NEW_TABLES:
-        assert f"`{table}`" in entry, table
-
-
-def test_the_gr5_step_in_the_learn_entry_was_not_the_verified_script():
-    """GR-5 option A moved to the wave-2 go-live. The entry holds the verified script's logic line for line, its
-    order of steps, and the verifier's note on the environment."""
-    entry = NIGHT["w2_learn"]
-    for line in ("BREAK = dt.datetime(2026, 11, 19, 11, 18, 23, tzinfo=dt.UTC)",
-                 "conn = connect_configured(load_config())", "migrate(conn)",
-                 'version, started = tp.current_parameter_version(conn, "long_term")',
-                 "if started is not None and started >= BREAK:",
-                 'conn, "long_term", now=BREAK,',
-                 "print(new_version, tp.current_parameter_version(conn, \"long_term\"))",
-                 "Expected output: `2 (2, datetime.datetime(2026, 11, 19, 11, 18, 23, tzinfo=datetime.timezone.utc))`",
-                 "**Run it with the bot's own environment**", "(verifier note N3)",
-                 "before the go-live restart and before any `config_sync --set`",
-                 "never insert a second row at the break by hand",
-                 "29 rows to 15, 17 independent windows to 7, and the council's 9 days to 2"):
-        assert _flat(line) in entry, line
-    from tbot.learning import tier_promotion as tp
-    assert callable(tp.bump_parameter_version) and callable(tp.current_parameter_version)
-
-
-def test_the_ladder_edge_was_said_to_revert_alone():
-    """`web/api.py` imports `EDGE_TOLERANCE` from `tbot.risk.exits` (hunk H-M1), so LADDER-EDGE's commit cannot be
-    reverted alone without leaving the dashboard unable to import. The harness applies text, not imports, so the
-    entry must say it."""
-    api = _source("src/tbot/web/api.py")
-    head = api[api.index("from tbot.risk.exits import ("):]
-    assert "EDGE_TOLERANCE" in head[:head.index(")")]
-    entry = NIGHT["w2_money"]
-    for words in ("LADDER-EDGE does NOT revert alone",
-                  "`src/tbot/web/api.py` imports `EDGE_TOLERANCE` from `tbot.risk.exits` since hunk H-M1",
-                  "`090b1360` alone leaves the dashboard unable to import"):
-        assert words in entry, words
-
-
-def test_the_rules8_entry_named_the_weekend_test_by_its_old_name():
-    """W2-MONEY M-8 (c) renamed the test RULES-8's note 4 named. The old name stays in the record without code marks,
-    with a bracket, and the amendment names the two tests that exist."""
-    bars = NIGHT["bars"]
-    assert "`test_the_fallback_judged_the_weekend_on_the_bars_own_eastern_day`" not in bars
-    assert ("test_the_fallback_judged_the_weekend_on_the_bars_own_eastern_day [renamed on 21 Nov 2026: see the "
-            "amendment at the end of this entry]") in bars
-    for name in ("test_a_friday_evening_and_a_saturday_morning_bar_were_outside_the_fallback_window",
-                 "test_the_weekend_fallback_test_could_not_fail"):
-        assert f"`{name}`" in bars
-        assert f"def {name}(" in _source("tests/test_bar_regular_session_follows_the_exchange_calendar.py")
-
-
-def test_a_wave_one_sentence_wave_two_made_false_was_left_without_an_amendment():
-    """Each wave-1 sentence that wave 2 made false keeps its words as the record, and a dated amendment follows."""
-    from tbot.paper_trading.risk import long_term_exits
-
-    assert hasattr(long_term_exits, "EDGE_TOLERANCE")
-    review = NIGHT["review"]
-    assert "[It joined on 21 Nov 2026 in wave 2: see the amendment at the end of this entry.]" in review
-    assert "*Amended 21 Nov 2026 (wave 2, W2-RECORDS R-6 and W2-MONEY M-1;" in review
-    assert "*Amended 21 Nov 2026 (wave 2, W2-MONEY M-2; the W2-MONEY entry below).*" in NIGHT["money"]
-    assert "*Amended 21 Nov 2026 (wave 2, W2-LEARN; the W2-LEARN entry below).*" in NIGHT["learn"]
-    assert "*Amended 21 Nov 2026 (wave 2, W2-PAGE P-2 and W2-MONEY M-4;" in NIGHT["page"]
-    assert "*Amended 21 Nov 2026 (wave 2, W2-SCHEMA D7 and W2-LEARN;" in NIGHT["polite"]
-    assert "*Amended 21 Nov 2026 (wave 2, W2-LEARN; the W2-LEARN entry in section 5).*" in NIGHT["small"]
-    assert "*Amended 21 Nov 2026 (wave 2, W2-MONEY M-4, GA-B1;" in NIGHT["log_pointer"]
-    for lead in ("*Amended 21 Nov 2026 (wave 2, W2-MONEY M-6;", "*Amended 21 Nov 2026 (wave 2, W2-PAGE P-15;",
-                 "*Amended 21 Nov 2026 (wave 2, W2-MONEY PAPER-5;", "*Amended 21 Nov 2026 (wave 2, W2-MONEY M-9 and W2-PAGE P-2;"):
-        assert CLAUDE.count(lead) == 1, lead
-    assert "def long_term_exit_snapshots(" in _source("src/tbot/engine.py")
-    assert "def long_term_exit_snapshot(" not in _source("src/tbot/engine.py")

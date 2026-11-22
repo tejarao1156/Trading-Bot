@@ -1,7 +1,7 @@
 """TRADE-LEARNING-LOOP Phase 4 wiring fix (9 Nov 2026): the real exit-side inputs
 ``Engine._run_exits`` computes for a ``long_term`` lot are now kept for
 ``Application._build_long_term_candidate_context`` to read back the same cycle
-(``Engine.long_term_exit_snapshots``, one per open lot since PAPER-5, 21 Nov 2026).
+(``Engine.long_term_exit_snapshot``).
 
 Before this build these were local variables inside ``_run_exits``'s own per-position
 loop, read by nothing outside it -- confirmed in ``tbot.learning.parameter_candidates``'s
@@ -92,7 +92,7 @@ def test_no_long_term_lot_held_reads_as_none():
     pf = Portfolio(starting_cash=5000.0)
     eng = engine_for(pf, snap, marks=lambda: {})
     eng.tick(OPEN)
-    assert eng.long_term_exit_snapshots() == {}
+    assert eng.long_term_exit_snapshot() is None
 
 
 def test_a_held_long_term_lot_populates_the_snapshot_this_cycle():
@@ -111,9 +111,8 @@ def test_a_held_long_term_lot_populates_the_snapshot_this_cycle():
                      long_term_lot=lambda pos: ltlog.lot_side(pos) is not None)
     eng.tick(OPEN)
 
-    snapshots = eng.long_term_exit_snapshots()          # PAPER-5: one per open lot, by contract
-    assert set(snapshots) == {occ}
-    snapshot = snapshots[occ]
+    snapshot = eng.long_term_exit_snapshot()
+    assert snapshot is not None
     assert snapshot["occ_symbol"] == occ
     assert snapshot["entry_price"] == 9.00
     assert snapshot["quantity"] == 1
@@ -138,7 +137,7 @@ def test_a_lot_another_strategy_opened_never_populates_the_long_term_snapshot():
 
     eng = engine_for(pf, snap, marks=lambda: {occ: 10.05})
     eng.tick(OPEN)
-    assert eng.long_term_exit_snapshots() == {}
+    assert eng.long_term_exit_snapshot() is None
 
 
 def test_the_snapshot_does_not_survive_a_cycle_where_run_exits_is_skipped():
@@ -172,14 +171,14 @@ def test_the_snapshot_does_not_survive_a_cycle_where_run_exits_is_skipped():
     eng = engine_for(pf, snapshot_of(q), marks=lambda: {occ: 10.05},
                      long_term_lot=lambda pos: ltlog.lot_side(pos) is not None)
     eng.tick(OPEN)
-    assert eng.long_term_exit_snapshots() != {}
+    assert eng.long_term_exit_snapshot() is not None
 
     # Same lot, still held, same engine -- but now well after the close on the same
     # trading day. `market_open` is False, the ladder reads L0_HALTED, `_run_exits` never
     # runs this cycle, and its own internal reset never fires either.
     after_close = OPEN.replace(hour=21, minute=0)
     eng.tick(after_close)
-    assert eng.long_term_exit_snapshots() == {}
+    assert eng.long_term_exit_snapshot() is None
 
 
 # -------------------------------------------------------- long_term_giveback_shadow

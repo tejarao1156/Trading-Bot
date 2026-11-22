@@ -11,12 +11,12 @@ budget``) were buried.
 The notes the engine itself names as routine are logged at DEBUG; everything else is a WARNING
 exactly as before. The classification is the engine's own list, imported, not a second copy.
 
-Moved by GA-B1 (21 Nov 2026, M-4): the engine's list also holds the stems the producers write
-every healthy cycle (``no news cluster above the``, the two ``build_view`` and chart-gate notes, the
-``long_term:`` account of each cycle) and a PATTERN for the MACD/RSI account of each signal
-(``engine.ROUTINE_CYCLE_PATTERNS``). The wording "no news cluster above the 40% floor, ..." used to
-be a WARNING here on purpose and is now routine; ``tests/test_a_normal_cycle_note_was_drawn_red.py``
-reads each producer's text with ``ast``. The twin list in ``web/api.py`` is hunk H7.
+Not covered here, and for the owners of ``engine.py`` and ``web/api.py``: the wording "no news
+cluster above the 40% floor, ..." (``compute/marketview.py``) is not in
+``ROUTINE_CYCLE_NOTES`` and was last logged on 1 Oct. Adding it needs the engine's list and
+``web.api.NORMAL_CYCLE_NOTES`` changed together
+(``tests/test_the_errors_token_is_lit_on_every_cycle.py`` keeps them identical), so it stays a
+WARNING here.
 """
 from __future__ import annotations
 
@@ -28,7 +28,6 @@ from premarket_wiring_support import Records
 
 import tbot.app as tbot_app
 from tbot.engine import ROUTINE_CYCLE_NOTES, _is_routine_cycle_note
-from tests.test_a_normal_cycle_note_was_drawn_red import _proposer_notes
 
 AT = tbot_app.dt.datetime(2026, 9, 29, 14, 0, tzinfo=tbot_app.dt.UTC)
 
@@ -36,19 +35,13 @@ ROUTINE = [
     "signal desk: 5 signals read, no view this cycle",
     "signal desk (paper-only): MACD long read, not traded",
     "inside the session-end flatten window; no new positions",
-    # GA-B1 (21 Nov 2026): moved here from REAL, and the two proposers' own accounts, taken from
-    # their producers.
-    "no news cluster above the 40% floor, no thesis this cycle",
-    *_proposer_notes("_long_term_intents"),
-    *_proposer_notes("_macd_rsi_intents"),
 ]
 REAL = [
     "CALENDAR_STALE: the deliveries calendar has not been confirmed since 2026-09-20",
     "ingest over budget: the chain took 12.3s against a 9.0s budget",
     "signal desk crashed: ZeroDivisionError",
+    "no news cluster above the 40% floor, no thesis this cycle",
     "chain fetch failed unexpectedly: RuntimeError",
-    "macd_rsi: ZeroDivisionError: division by zero",
-    "long_term: RuntimeError: boom",
 ]
 
 
@@ -80,9 +73,9 @@ def test_the_routine_notes_are_the_engines_own_list_and_not_empty():
     stops being hidden here without any edit to this file."""
     assert ROUTINE_CYCLE_NOTES and all(isinstance(p, str) and p for p in ROUTINE_CYCLE_NOTES)
     for note in ROUTINE:
-        assert _is_routine_cycle_note(note), note
+        assert any(p in note for p in ROUTINE_CYCLE_NOTES), note
     for note in REAL:
-        assert not _is_routine_cycle_note(note), note
+        assert not any(p in note for p in ROUTINE_CYCLE_NOTES), note
 
 
 def test_a_routine_cycle_note_was_logged_as_a_cycle_error(app):
@@ -153,11 +146,8 @@ def test_the_cycle_error_logging_took_a_second_copy_of_the_routine_list(app, mon
     inside ``run_once`` would keep hiding 'signal desk' and would not hide the new pattern."""
     import tbot.engine as engine
 
-    # Since GA-B1 (21 Nov 2026) `app` imports the engine's predicate, which reads both lists
-    # (substrings and patterns) from the engine's own module, so one replaced list is followed.
-    assert tbot_app._is_routine_cycle_note is engine._is_routine_cycle_note
-    monkeypatch.setattr(engine, "ROUTINE_CYCLE_NOTES", ("a note nobody wrote yet",))
-    monkeypatch.setattr(engine, "ROUTINE_CYCLE_PATTERNS", ())
+    assert tbot_app.ROUTINE_CYCLE_NOTES is engine.ROUTINE_CYCLE_NOTES
+    monkeypatch.setattr(tbot_app, "ROUTINE_CYCLE_NOTES", ("a note nobody wrote yet",))
 
     lines = _cycle_with(app, ["a note nobody wrote yet, at all", ROUTINE[0]])
 

@@ -66,25 +66,6 @@ def test_the_review_hid_the_what_if_gradient_by_move_and_side(tmp_path):
     assert "What-if gradient" in er.render_markdown(review)
 
 
-def test_the_review_hid_the_calls_column_inside_one_bucket(tmp_path):
-    """S-C4, the side split (verifier note 1 of G3): the test above asserted "calls 1 row" and "puts 2 rows" over the
-    whole table, so a build that put the puts in the calls column still passed (any bucket could satisfy either
-    substring). Each bucket's line says its own calls and puts, and each is read inside that line."""
-    def fill(conn):
-        for n, (move, right) in enumerate(((-0.003, "P"), (-0.004, "P"),                 # under 0.5%: 2 puts
-                                           (0.007, "C"),                                  # 0.5% to 1%: 1 call
-                                           (-0.015, "P"), (-0.018, "P"), (0.012, "C"),    # 1% to 2%: 1 call, 2 puts
-                                           (-0.045, "P"))):                               # 3% or more: 1 put
-            _row(conn, n, move=move, right=right, result="LOSS", pnl=-10.0)
-    today = "\n".join(_review(tmp_path, fill).gradient).split("Through")[0]
-    line = {name: next(ln for ln in today.splitlines() if ln.startswith(f"  - {name}:")) for name in
-            ("under 0.5%", "0.5% to 1%", "1% to 2%", "3% or more")}
-    assert "calls 0 rows (0 window(s)), puts 2 rows (2 window(s))" in line["under 0.5%"], line
-    assert "calls 1 row (1 window(s)), puts 0 rows (0 window(s))" in line["0.5% to 1%"], line
-    assert "calls 1 row (1 window(s)), puts 2 rows (2 window(s))" in line["1% to 2%"], line
-    assert "calls 0 rows (0 window(s)), puts 1 row (1 window(s))" in line["3% or more"], line
-
-
 def test_overlapping_rows_in_one_bucket_were_counted_as_separate_windows(tmp_path):
     def fill(conn):
         # three rows in the 1% to 2% bucket whose one-hour holds all overlap: ONE independent window

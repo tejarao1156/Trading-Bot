@@ -56,7 +56,6 @@ from tbot.market_calendar import ET, Session, is_trading_day, session_for
 from tbot.storage.shadow import (
     CONFIDENCE_REFUSAL_SIGNAL,
     COUNTERFACTUAL_SIGNALS,
-    DESK_BELOW_BAR_SIGNALS,
     LONG_TERM_PREDICTION_TABLE,
     REFUSAL_DETAIL_CHARS,
     SHADOW_PREDICTION_TABLE,
@@ -625,9 +624,7 @@ def build_funnels(rejections: Sequence[Rejection], bars: Sequence[Mapping[str, A
     for bar in bars:
         macd.cycles += 1
         status = str(bar.get("status") or "")
-        # A signal is counted ONCE, at the furthest it ever got (``best_outcome``, S-C8); a row written before the
-        # column existed has only its latest word.
-        outcome = str(bar.get("best_outcome") or bar.get("outcome") or "")
+        outcome = str(bar.get("outcome") or "")
         stage = status if status != "signal" else (outcome or "signal")
         macd.stages[stage] += 1
         macd.read += 1
@@ -674,18 +671,10 @@ def load_rejections(conn: sqlite3.Connection, day: dt.date) -> list[Rejection]:
 def load_macd_bars(conn: sqlite3.Connection, day: dt.date) -> list[dict[str, Any]]:
     """The day's MACD/RSI bar rows. A table that cannot be read raises ``sqlite3.Error``: the caller says "could
     not be read", it is never an empty day."""
-    best = ", best_outcome" if _has_column(conn, "macd_rsi_bar", "best_outcome") else ""
     rows = conn.execute(
-        "SELECT bar_ts, closes_at, status, side, reason, outcome, outcome_detail, occ_symbol, entry_ask" + best +
-        " FROM macd_rsi_bar WHERE day = ? ORDER BY bar_ts", (day.isoformat(),)).fetchall()
+        "SELECT bar_ts, closes_at, status, side, reason, outcome, outcome_detail, occ_symbol, entry_ask "
+        "FROM macd_rsi_bar WHERE day = ? ORDER BY bar_ts", (day.isoformat(),)).fetchall()
     return [dict(r) for r in rows]
-
-
-def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
-    """Whether ``table`` has ``column`` in this ledger. A ledger migrated by an older build lacks the columns a later
-    migration added, and the review (which opens it read-only and never migrates) reads such a column as absent, not
-    as an error. ``table`` is one of this module's own constants."""
-    return any(row[1] == column for row in conn.execute(f"PRAGMA table_info({table})").fetchall())
 
 
 CAPABILITY_LOOKBACK_DAYS = 25
@@ -2329,13 +2318,6 @@ class DayReview:
     notes: Sequence[str]
     what_if_silence: Sequence[str] = ()
     """Lines on the drive's what-if recorder: fires, rows and cycles with a fire and no row (S-C2)."""
-    desk_also: Sequence[str] = ()
-    """The signal desk's what-if attempts that lost their row to another row, from the attribution side table
-    (F-19a). Attribution only."""
-    desk_silence: Sequence[str] = ()
-    """One line per desk signal: why it was silent, from the per-day count (S-C7)."""
-    big_moves: Sequence[str] = ()
-    """The day's big fast moves of the underlying, from the shadow record (PD-2). Record only."""
     mirror: Sequence[str] = ()
     """The Postgres mirror's failure windows of the day, from the bot's log (RD20-5)."""
     postmortem: Sequence[str] = ()
@@ -2528,193 +2510,6 @@ def what_if_silence_lines(funnels: Mapping[str, Funnel], streams: Sequence[Strea
     return out
 
 
-def load_desk_also(conn: sqlite3.Connection, day: dt.date) -> list[tuple[str, str | None]]:
-    """``(desk signal, signal of the row that holds the contract)`` of every desk what-if attempt of the Eastern ``day``
-    that lost its row to another row (F-19a). The holder is ``None`` when it was not recorded. Raises
-    ``sqlite3.Error`` when the table cannot be read: the caller says "could not be read", never an empty day."""
-    return [(str(row["signal"]), None if row["held_by_signal"] is None else str(row["held_by_signal"]))
-            for row in conn.execute(
-                "SELECT signal, held_by_signal FROM shadow_prediction_also WHERE market_date = ? "
-                "ORDER BY cycle_at, occ_symbol, signal", (day.isoformat(),))]
-
-
-def _holder_family(holder: str | None) -> str:
-    """Which family of row held the contract: the opening drive's (its own rows and every counterfactual named for it),
-    another desk what-if, or another strategy's row. ``None`` is not recorded, never guessed."""
-    if holder is None:
-        return "holder not recorded"
-    if holder in DESK_BELOW_BAR_SIGNALS:
-        return "another desk row"
-    if holder.startswith("opening_drive"):
-        return "also on a drive row"
-    return "another strategy's row"
-
-
-def desk_also_lines(also: Sequence[tuple[str, str | None]] | None, *, rows_written: int) -> list[str]:
-    """The signal desk's displaced what-if attempts (F-19a, 21 Nov 2026): the desk writes after the drive and a contract
-    holds one row a cycle, so 37% of its attempts lost the row to a drive row. The line says how many, to whom, and for
-    which desk signal. **Attribution only:** the displaced view is never a second graded row (it would count one trade
-    twice), the key is not widened, and nothing here is a count of trades. ``None`` says the table could not be read."""
-    head = "**signal_desk what-if attempts that lost their row to another row**"
-    if also is None:
-        return [f"{head}: the attribution table could not be read, so no figure is shown."]
-    if not also:
-        return [f"{head}: none recorded for this day ({rows_written} what-if rows written); a build before F-19a "
-                "records none, so this is not a measured zero for such a day."]
-    families = Counter(_holder_family(holder) for _, holder in also)
-    order = ("also on a drive row", "another desk row", "another strategy's row", "holder not recorded")
-    split = ", ".join(f"{name}: {families[name]}" for name in order if families.get(name))
-    by_signal = ", ".join(f"{k} {n}" for k, n in sorted(Counter(signal for signal, _ in also).items(),
-                                                        key=lambda kv: (-kv[1], kv[0])))
-    return [f"{head} (attribution only, from `shadow_prediction_also`; never a second graded row and not a count of "
-            f"trades): {len(also)} attempts, {rows_written} rows written. {split}.",
-            f"  - By desk signal: {by_signal}. Not measured whether the displaced views differ from the kept ones. A displaced "
-            "view is a cycle in which another row held the contract (the opening drive's, where the count above says so), so "
-            "the desk's graded record may leave that regime out."]
-
-
-DESK_SIGNAL_ORDER = ("conviction", "momentum", "mean_reversion", "macd_cross", "negative_gamma")
-"""The order the desk's signals are listed in (``signal_desk.LIVE_SIGNALS``; the review may not import the desk)."""
-
-
-def load_desk_silence(conn: sqlite3.Connection, day: dt.date) -> list[Any]:
-    """The Eastern ``day``'s "why silent" counts (S-C7), one ``SilenceRow`` per ``(signal, code)``. Raises
-    ``sqlite3.Error`` when the table cannot be read."""
-    from tbot.storage import signal_silence
-
-    return signal_silence.load_day(conn, day)
-
-
-def desk_silence_lines(rows: Sequence[Any] | None) -> list[str]:
-    """Why each signal-desk signal was silent, one line per signal (S-C7, 21 Nov 2026). Three of the five wrote no
-    reading for days (RSI max 56.6 against a line of 70) and nothing said whether the rule was saying no or the feed was
-    broken. The rule saying no is not a fault. **An unknown reason is not the rule saying no:** an unreadable chart,
-    untradeable data and a signal that raised are counted apart, in their own words. A switched-off signal was not asked,
-    so it is not silent. Record only; ``None`` says the table could not be read."""
-    from tbot.shadow_learning.research.lab_signals import (
-        SILENCE_OFF,
-        SILENCE_READ,
-        SILENCE_RULE_CODES,
-    )
-
-    head = "**signal_desk, why each signal was silent**"
-    if rows is None:
-        return [f"{head}: the silence table could not be read, so no figure is shown."]
-    if not rows:
-        return [f"{head}: none recorded for this day (a build before S-C7 records none, and so does a day the desk's "
-                "what-if switch was off); this is not a measured zero."]
-    by_signal: dict[str, list[Any]] = {}
-    for row in rows:
-        by_signal.setdefault(row.signal, []).append(row)
-    order = [*(n for n in DESK_SIGNAL_ORDER if n in by_signal), *sorted(n for n in by_signal if n not in DESK_SIGNAL_ORDER)]
-    out = [head + " (record only: one count per cycle the desk ran; the rule saying no is not a fault, and an unknown "
-           "reason is not the rule saying no)."]
-    for name in order:
-        mine = by_signal[name]
-        n_of = {r.code: r.n for r in mine}
-        off, read = n_of.get(SILENCE_OFF, 0), n_of.get(SILENCE_READ, 0)
-        silent_rows = [r for r in mine if r.code not in (SILENCE_OFF, SILENCE_READ)]
-        silent = sum(r.n for r in silent_rows)
-        asked = silent + read
-        if not asked:
-            out.append(f"- {name}: switched off on {off} cycles (not asked, so not silent).")
-            continue
-        rule = sorted((r for r in silent_rows if r.code in SILENCE_RULE_CODES), key=lambda r: (-r.n, r.code))
-        unknown = sorted((r for r in silent_rows if r.code not in SILENCE_RULE_CODES), key=lambda r: (-r.n, r.code))
-        parts = []
-        if rule:
-            parts.append(f"the rule said no on {sum(r.n for r in rule)} ({', '.join(f'{r.code} {r.n}' for r in rule)}"
-                         + (f"; last: {rule[0].last_detail}" if rule[0].last_detail else "") + ")")
-        if unknown:
-            parts.append(f"unknown, not the rule saying no, on {sum(r.n for r in unknown)} "
-                         f"({', '.join(f'{r.code} {r.n}' for r in unknown)}"
-                         + (f"; last: {unknown[0].last_detail}" if unknown[0].last_detail else "") + ")")
-        if read:
-            parts.append(f"read on {read}")
-        if off:
-            parts.append(f"switched off on {off}")
-        out.append(f"- {name}: silent {silent} of {asked} cycles" + ("; " + "; ".join(parts) if parts else "") + ".")
-    return out
-
-
-def load_big_moves(conn: sqlite3.Connection, day: dt.date) -> list[Any]:
-    """The Eastern ``day``'s recorded big fast moves (PD-2), oldest first. Raises ``sqlite3.Error`` when the table cannot
-    be read."""
-    from tbot.storage import big_moves
-
-    return big_moves.load_day(conn, day)
-
-
-def _signed(value: float) -> str:
-    return f"{value:+.1f}%"
-
-
-def load_big_coverage(conn: sqlite3.Connection, day: dt.date) -> Any:
-    """The Eastern ``day``'s PD-2 coverage row, or ``None`` when the pass left none. Raises ``sqlite3.Error`` when the
-    table cannot be read."""
-    from tbot.storage import big_moves
-
-    return big_moves.load_coverage(conn, day)
-
-
-def _coverage_phrase(coverage: Any, *, unread: bool) -> str:
-    """Whether the PD-2 pass covered the day, in words. An empty move list means different things for each answer."""
-    if unread:
-        return "coverage could not be read, so whether the pass ran is not known"
-    if coverage is None:
-        return ("no coverage row: the pass did not run for this day, or this is a day from before PD-2; this is not a "
-                "measured zero")
-    if coverage.status == "ran":
-        bars = "" if coverage.tape_rows is None else f" and read {coverage.tape_rows} stored bars"
-        note = f"; {coverage.detail}" if coverage.detail else ""
-        return f"the pass ran{bars}{note}"
-    if coverage.status == "no_tape":
-        why = f": {coverage.detail}" if coverage.detail else ""
-        return f"not covered, no usable stored tape{why}; no move is claimed either way"
-    found = "" if coverage.moves is None else f" {coverage.moves} move(s)"
-    return f"the write failed: the pass found{found or ' moves'} and could not write them (none is on record)"
-
-
-def big_move_lines(moves: Sequence[Any] | None, coverage: Any = None, *, coverage_unread: bool = False) -> list[str]:
-    """The day's big fast moves of the underlying (PD-2, 21 Nov 2026): a 3-sigma 5-minute move or a 5% move in 30
-    minutes, with the next 30 minutes and what ``long_term`` did. **Record only, a measurement toward a decision and not
-    a finding:** the pump-and-dump study's lead (a partial reversal after such a move) is post hoc on one regime, its
-    family is dead until a new data tier, and nothing here changes a rule. A move inside a degraded window is shown and
-    labelled, never counted as a market event (an outage is not a market condition). ``None`` says the table could not
-    be read."""
-    head = "**Big fast moves of the underlying (PD-2)**"
-    if moves is None:
-        return [f"{head}: the move record could not be read, so no figure is shown."]
-    where = _coverage_phrase(coverage, unread=coverage_unread)
-    if not moves:
-        if coverage is not None and coverage.status == "ran" and not coverage_unread:
-            if coverage.detail:
-                # the pass left a note (for example: the 1-minute scale was unknown, so the sigma5m trigger was never read):
-                # "found none" would claim more than was read
-                return [f"{head}: no 5%-in-30-minutes move on this day, and a partly read day ({where})."]
-            return [f"{head}: no big fast move on this day ({where} and found none)."]
-        return [f"{head}: no big fast move recorded for this day ({where})."]
-    clean = sum(1 for m in moves if m.quality == "clean")
-    degraded = sum(1 for m in moves if m.quality == "degraded")
-    unknown = sum(1 for m in moves if m.quality == "unknown")
-    tally = [f"{clean} clean", *([f"{degraded} degraded"] if degraded else []), *([f"{unknown} of unknown quality"] if unknown else [])]
-    out = [f"{head}: {len(moves)} big fast move(s) ({', '.join(tally)}; {where}). Record only, one regime, post hoc: a measurement "
-           "toward the decision on PD-3 and PD-4, not a finding. A degraded move is shown and not counted as a market "
-           "event (an outage is not a market condition)."]
-    for m in sorted(moves, key=lambda move: (move.triggered_at, move.trigger)):
-        window = "5 min" if m.trigger == "sigma5m" else "30 min"
-        size = f"{m.direction} {abs(m.move_pct):.1f}% in {window}" + (f", {m.sigma_mult:.1f} sigma" if m.sigma_mult is not None else "")
-        if m.spot_plus_30m is None:
-            after = "next 30 minutes not known (the tape has no bar then)"
-        else:
-            after = f"next 30 minutes {_signed((m.spot_plus_30m / m.spot_at_trigger - 1.0) * 100.0)}"
-        lt = "long_term not read" if m.long_term_action is None else f"long_term: {m.long_term_action}"
-        label = "" if m.quality == "clean" else f" [{m.quality}]"
-        out.append(f"  - {m.triggered_at.astimezone(ET):%H:%M} ET{label}: {size} ({m.trigger}) at ${m.spot_at_trigger:.2f}; "
-                   f"{after}; {lt}.")
-    return out
-
-
 def _clock(value: object) -> str:
     """``HH:MM`` ET of an ISO stamp from the Trades view; any other text is shown as it came."""
     if isinstance(value, str):
@@ -2895,10 +2690,6 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
     entry_orders = _read(failed, "order_events", lambda: load_entry_orders(conn, day), None)
     move_features = _read(failed, "shadow_decision_features", lambda: load_move_features(conn), None)
     fill_spreads = _read(failed, "fill", lambda: load_fill_spreads(conn, day), None)
-    desk_also = _read(failed, "shadow_prediction_also", lambda: load_desk_also(conn, day), None)
-    desk_silence = _read(failed, "signal_desk_silence", lambda: load_desk_silence(conn, day), None)
-    big_moves = _read(failed, "big_move_record", lambda: load_big_moves(conn, day), None)
-    big_coverage = _read(failed, "big_move_coverage", lambda: load_big_coverage(conn, day), False)
     bars = bar_set.bars if bar_set else ()
     legs = hindsight_legs(bars) if bars else []
     triggers = causal_triggers(bars) if bars else []
@@ -2938,11 +2729,6 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
         samples=samples, settings_note=settings_note, trades_by_kind=trades_by_kind,
         bar_source=bar_set.source if bar_set else None, notes=lines,
         what_if_silence=what_if_silence_lines(funnels, streams, log_facts), mirror=mirror_lines(log_facts),
-        desk_also=desk_also_lines(desk_also, rows_written=sum(
-            1 for r in rows if r.signal in DESK_BELOW_BAR_SIGNALS)),
-        desk_silence=desk_silence_lines(desk_silence),
-        big_moves=big_move_lines(big_moves, None if big_coverage is False else big_coverage,
-                                 coverage_unread=big_coverage is False),
         postmortem=postmortem_gap_lines(paper, unreadable="trade_postmortem" in failed),
         excursions=excursion_lines(conn, day, round_trips, settings),
         cancels=cancel_lines(entry_orders),
@@ -3144,18 +2930,6 @@ def render_markdown(review: DayReview) -> str:
     for line in review.what_if_silence:
         w(line)
     if review.what_if_silence:
-        w("")
-    for line in review.desk_also:
-        w(line)
-    if review.desk_also:
-        w("")
-    for line in review.desk_silence:
-        w(line)
-    if review.desk_silence:
-        w("")
-    for line in review.big_moves:
-        w(line)
-    if review.big_moves:
         w("")
     anyr, sole = review.market_wide
     w("Risk-rule rows with no strategy recorded (the `rejection` table has no strategy column): "

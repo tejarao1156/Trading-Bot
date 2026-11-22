@@ -57,8 +57,6 @@ was invented here.
 4. take-profit: a fresh, PRINTED bid (:func:`tbot.risk.exits.fresh_printed_bid`) at or above
    ``take_profit_fraction`` of the price paid -> sell.
 5. stop: the same fresh, printed bid at or below ``stop_fraction`` below the price paid -> sell.
-   Both edges fire AT the stated level, to within :data:`EDGE_TOLERANCE` (M-1: a bid at exactly
-   +15% or exactly -20% used to miss on floating-point arithmetic).
 6. same-day sale (only while ``long_term_same_day_only`` is on): the lot opened on an earlier
    Eastern day, or ``now`` is inside the flatten window -> sell at the fresh printed bid.
 7. hold.
@@ -163,33 +161,6 @@ freshness bound ``fresh_printed_bid`` already applies for every other strategy. 
 def _require_aware(ts: dt.datetime | None, name: str) -> None:
     if ts is not None and ts.tzinfo is None:
         raise ValueError(f"{name} must be timezone-aware")
-
-
-EDGE_TOLERANCE = 1e-9
-"""How far short of its edge a gain fraction may land and still count as AT the edge (M-1,
-21 Nov 2026). ``(bid - entry) / entry`` is binary floating point, and a bid that is exactly +15% of
-the price paid is not exactly 0.15: 8.00 paid and a 9.20 bid give 0.1499999999999999 (and 6.40 gives
--0.19999999999999996 against the -20% stop), so ``>= 0.15`` held a lot the rule says to sell.
-
-Why 1e-9: the arithmetic's own error is about 1e-16 (a subtraction and a division on prices of a few
-dollars), so 1e-9 is ten million times it and absorbs it. And it is far below any real price step:
-the smallest move a price can make is one cent, and a cent on the dearest contract this bot may buy
-(the ``long_term_max_cost_per_contract`` bound is $5,000, a $50 premium) is 2e-4 of the price paid,
-so 1e-9 is about five millionths of one tick. No bid on the tick grid can fall inside the tolerance
-without being exactly at the edge. A module constant and not a settings key: it is a numeric
-margin, not a tuning dial (it moves no edge by a tick). ``tests/test_a_bid_at_exactly_the_target_
-missed_the_target.py`` pins both ends."""
-
-
-def _reached_target(gain_fraction: float, target_fraction: float) -> bool:
-    """Is the gain at or above the target, to within :data:`EDGE_TOLERANCE`? (M-1)"""
-    return gain_fraction >= target_fraction - EDGE_TOLERANCE
-
-
-def _reached_stop(gain_fraction: float, stop_fraction: float) -> bool:
-    """Is the gain at or below the stop (``-stop_fraction``), to within :data:`EDGE_TOLERANCE`?
-    (M-1)"""
-    return gain_fraction <= -stop_fraction + EDGE_TOLERANCE
 
 
 def _same_day_due(prof: object, now: dt.datetime, opened_at: dt.datetime | None,
@@ -333,12 +304,12 @@ def decide(*, now: dt.datetime, entry_price: float, mark: float | None, sellable
     bid = fresh_printed_bid(sellable, printed_bid, quote_age_s, _STALE_QUOTE)
     if bid is not None:
         gain_fraction = (bid - entry_price) / entry_price
-        if _reached_target(gain_fraction, prof.take_profit_fraction):
+        if gain_fraction >= prof.take_profit_fraction:
             return ExitDecision(
                 LongTermExitReason.TARGET,
                 f"fresh printed bid ${bid:.2f} is {gain_fraction:+.1%} of the ${entry_price:.2f} "
                 f"paid, at or above the {prof.take_profit_fraction:.0%} target")
-        if _reached_stop(gain_fraction, prof.stop_fraction):
+        if gain_fraction <= -prof.stop_fraction:
             return ExitDecision(
                 LongTermExitReason.STOP,
                 f"fresh printed bid ${bid:.2f} is {gain_fraction:+.1%} of the ${entry_price:.2f} "

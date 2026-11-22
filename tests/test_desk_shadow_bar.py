@@ -55,17 +55,11 @@ def cfg():
 
 
 def _propose(view, cfg, *, act_threshold=SHARED_BAR, shadow_bar=SHADOW_BAR, shadow_out=None,
-             chart_cap=1.0, level=Level.L4_FULL, venue_is_remote=None, keep_silence=False):
-    """The desk's call. ``shadow_out`` also receives one ``DeskSilence`` per signal (S-C7: why it read nothing); this
-    file is about the what-if VIEWS, so they are taken out of the list again unless ``keep_silence`` is asked for
-    (``tests/test_signal_desk_silence.py`` asks)."""
-    got = propose_signal_desk(
+             chart_cap=1.0, level=Level.L4_FULL, venue_is_remote=None):
+    return propose_signal_desk(
         view=view, rows=_rows(view, cfg), snapshot=view.snapshot, config=cfg, cap=250.0,
         act_threshold=act_threshold, chart_cap=chart_cap, level=level,
         venue_is_remote=venue_is_remote, shadow_bar=shadow_bar, shadow_out=shadow_out)
-    if shadow_out is not None and not keep_silence:
-        shadow_out[:] = [e for e in shadow_out if not hasattr(e, "silence_code")]
-    return got
 
 
 def _paper(**over):
@@ -690,7 +684,7 @@ def test_the_call_site_rotation_never_ran(hot_view, cfg):
             view=view, rows=_rows(view, cfg), snapshot=view.snapshot, config=cfg, cap=250.0,
             act_threshold=SHARED_BAR, chart_cap=1.0, level=Level.L4_FULL, venue_is_remote=None,
             shadow_bar=0.60, shadow_out=out)
-        orders.append([v.tag for v in out if not hasattr(v, "silence_code")])     # the views, not S-C7's reasons
+        orders.append([v.tag for v in out])
     assert all(len(o) == 6 for o in orders)
     assert orders[0] != orders[1] != orders[2], "the staged order did not rotate by the minute"
     assert orders[0] == orders[3]

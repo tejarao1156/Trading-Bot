@@ -507,17 +507,10 @@ BASE_DIGESTS: dict[str, str] = {
     # DeskShadowFault record) and never changes the returned intents or note: the same readings with
     # the switch on and off give identical intents (tests/test_desk_shadow_bar.py). Every other
     # function above still matches.
-    # S-C7 (21 Nov 2026) edited `propose_signal_desk` on purpose: a record-only list of
-    # `DeskSilence` entries (one per signal per cycle: a reading, off, an error, or why the signal read
-    # nothing) is built beside the loop and staged AFTER the what-if views in `shadow_out`, only
-    # when `shadow_out` is given and the money gate is open. It adds nothing to the returned intents,
-    # the note, `readings_out` or `decision_features_out`: the same readings with the record on and
-    # off give identical results (tests/test_signal_desk_silence.py). Every other function above
-    # still matches.
     "select_contract": "751e1a7af8a1c2fe3ae83d4fd89dc77b9438d54af9b1a862d6cdea71d7ec5f90",
     "read_drive": "300f6759cfd62c92bdea96adde1793169c440993fc47672862d3547c8e0ae6b5",
     "DriveFilter": "fdf118a46b65aec72c8caed75d68b0fdb0f18e6639f8edf46dac8c9c6f6d16b4",
-    "propose_signal_desk": "04945532e6e8fd285b14526a914c43b41b048c8b37c2308a4393809cd47a2c86",
+    "propose_signal_desk": "fb9f8e0b0756bf1b5852a1e68eb18feea1a968d3b4412ae7433e9f490dd3b576",
     "_opening_drive_intents": "770fa8bcf636d0de677e440bafb96d01b5786a6b54c483c5ecf357a279a434ff",
 }
 

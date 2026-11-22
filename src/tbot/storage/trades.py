@@ -38,7 +38,6 @@ import json
 import logging
 import math
 import sqlite3
-from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -297,7 +296,7 @@ def _atomic(conn: sqlite3.Connection, name: str):
 
 
 def record_order(conn: sqlite3.Connection, order: PlacedOrder, *,
-                 underlying: str = "TSLA", timing: Mapping[str, object] | None = None) -> bool:
+                 underlying: str = "TSLA") -> bool:
     """Write one order and its fills. Idempotent; never raises.
 
     The order event and every fill go in under a single lock so a reader can
@@ -310,15 +309,6 @@ def record_order(conn: sqlite3.Connection, order: PlacedOrder, *,
     id rides on the event payload: it is the identifier a venue cancels and
     queries by, and holding it only in process memory loses it at exactly the
     restart that makes `reconcile` necessary.
-
-    **``timing`` (PAPER-3, 21 Nov 2026) rides in the payload and never in ``occurred_at``.** The
-    order's stamp column is the cycle's clock (``order.submitted_at``), because LEARN-3 pairs an entry
-    order with its ``long_term`` prediction row by that stamp inside 2 s; the real send to the venue is
-    7 to 17 s later. What the adapter knows about the order's real life (``sent_at``, ``terminal_at``,
-    ``rested_s``, ``venue_status``, and for a cancel ``cancel_requested_at`` and ``cancel_cause``) is
-    written as the payload's ``timing`` object beside ``meta``. ``None`` (the simulator, a discovered
-    order, an old caller) writes no ``timing`` key: unknown is not a time. Record only: nothing reads it
-    back into a decision.
     """
     now = utcnow_iso()
     try:
@@ -342,7 +332,6 @@ def record_order(conn: sqlite3.Connection, order: PlacedOrder, *,
                      "venue": order.venue,
                      "venue_order_id": order.venue_order_id,
                      "meta": order.intent.meta,
-                     **({"timing": dict(timing)} if timing else {}),
                  }, default=str),
                  order.submitted_at.isoformat(), now, order.idempotency_key,
                  order.venue),
@@ -443,52 +432,9 @@ def record_order(conn: sqlite3.Connection, order: PlacedOrder, *,
                      fill.fee_basis),
                 )
         return True
-    except sqlite3.IntegrityError as exc:
-        # `UNIQUE (order_id, seq)` refuses a second row for one order filed under a SECOND key,
-        # which `ON CONFLICT (idempotency_key)` above does not cover. Written twice with nothing
-        # to add, that is the same fact on file already, not a failure (PAPER-1, 20 Nov 2026).
-        on_file = _already_on_file(conn, order)
-        if on_file is not None:
-            log.info("order %s (%s) is already on file as %s under key %s; the second write, "
-                     "under key %s, carries no fill and was skipped",
-                     order.order_id, order.venue, _event_type(order), on_file,
-                     order.idempotency_key)
-            return True
-        log.warning("order not recorded: %s", exc)
-        return False
     except sqlite3.Error as exc:
         log.warning("order not recorded: %s", exc)
         return False
-
-
-def _already_on_file(conn: sqlite3.Connection, order: PlacedOrder) -> str | None:
-    """The key this order's event is already filed under, when a second write of it is the SAME
-    fact and has nothing to add; ``None`` otherwise (the refusal stands). Never raises.
-
-    The same fact means: the order carries NO fill (a fill the ledger could not file is the
-    failure the caller must hear about, so an order with fills never counts), and the row already
-    on file for this order id at ``seq`` 0 carries the same event word (a ledger that holds
-    ``accepted`` for an order since cancelled is a stale row, and that write still fails). A read
-    that cannot be made answers ``None``: unknown is not "already recorded".
-
-    The live case (20 Nov 2026, 11:44): a buy whose cancel could not be confirmed was settled
-    CANCELLED 0 of 1 a cycle later; ``reconcile`` filed it under the venue's key, then
-    ``WebullBroker._recovered_answer`` handed the same order back under the engine's key.
-    """
-    if order.fills:
-        return None
-    try:
-        with write_lock():
-            row = conn.execute(
-                "SELECT event_type, idempotency_key FROM order_events "
-                "WHERE order_id = ? AND seq = 0", (order.order_id,)).fetchone()
-    except sqlite3.Error:
-        return None
-    if row is None:
-        return None
-    event_type, key = (row[0], row[1]) if isinstance(row, tuple) else (
-        row["event_type"], row["idempotency_key"])
-    return str(key) if event_type == _event_type(order) else None
 
 
 def order_key_for(conn: sqlite3.Connection, order_id: str) -> str | None:

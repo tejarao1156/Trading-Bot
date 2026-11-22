@@ -93,11 +93,6 @@ PANELS = [
     ("Exit arms",           "exitarms",     False),
     ("Exit arms state",     "exitarms-state", False),
     ("Switches",            "switches",     False),
-    # P-14 (RULES-13): the nine string modes under the boolean tables; it always writes a table or a sentence.
-    ("Switch modes",        "switch-modes", False),
-    # P-16 F3 (21 Nov 2026): the age of a tab's figures, drawn only on the Shadow / LLM Council tab when they are old.
-    ("Shadow tab age",      "tab-age-shadow", True),     # empty while the tab's figures are fresh
-    ("Council tab age",     "tab-age-llm-council", True),
     # DASH-PANELS. Each says "switched off", "not recorded", "could not be read" or
     # "did not answer" in words when it has nothing to draw, so none of them may be blank:
     # the pre-market call (PM-B) and the opening-drive chip, which says "stale Ns" when the

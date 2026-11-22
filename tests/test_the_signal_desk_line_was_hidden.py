@@ -207,24 +207,8 @@ def test_a_failed_signals_read_was_drawn_as_nothing_ranked(tmp_path):
 
 
 def test_the_normal_cycle_notes_are_untouched():
-    """The routine-note list stays byte for byte (two other tests pin it).
-
-    Moved at the wave-2 join (21 Nov 2026, join fix E): W2-MONEY's hunk H7 (GA-B1 / M-4, applied to
-    ``web/api.py``) added seven routine stems after the three this test guarded, so the list is ten
-    long and this pin read the old three-item tuple. It still guards what it guarded: the three
-    original stems stay FIRST and byte for byte, so the desk's own routine notes are still hidden and
-    ``"signal desk crashed: ..."`` still is not. It now also names the seven H7 stems exactly, in
-    order, so a stem added, dropped or reworded without a decision fails here (the list is the
-    engine's own: ``tests/test_p21w2_hunks_h7.py`` keeps the two lists equal)."""
+    """The routine-note list stays byte for byte (two other tests pin it)."""
     from tbot.web.api import NORMAL_CYCLE_NOTES
 
-    assert NORMAL_CYCLE_NOTES[:3] == ("inside the session-end flatten window",
-                                      "signal desk: ", "signal desk (paper-only")
-    assert NORMAL_CYCLE_NOTES[3:] == ("no news cluster above the",
-                                      "expiries read cheap only because of",
-                                      "would have vetoed this",
-                                      "long_term: proposed ",
-                                      "long_term: not ordered, ",
-                                      "long_term: no order, ",
-                                      "long_term: no contract")
-    assert len(NORMAL_CYCLE_NOTES) == 10
+    assert NORMAL_CYCLE_NOTES == ("inside the session-end flatten window",
+                                  "signal desk: ", "signal desk (paper-only")

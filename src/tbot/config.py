@@ -4114,15 +4114,8 @@ _DECIDED_18_NOV_1419 = (
     "(CLAUDE.md DESK-SHADOW-BAR and SHADOW-DAILY-TUNING); acknowledged only while the "
     "strategy's mode is shadow")
 
-_DECIDED_21_NOV_1900 = (
-    "moved from 45 to 44.3 by the operator's words of 21 Nov 2026 at 19:00:26 ET: \"Okay, I approve 1. For "
-    "the second question, I didn't understand it. and 12. Okay, you can do it.\" (his line 12 of the "
-    "night's list: `macd_rsi_rsi_low` 45 to 44.3; the 45 was the 18 Nov 14:19 ET row of "
-    "`_DECIDED_18_NOV_1419`); the row is set with `config_sync --set macd_rsi_rsi_low 44.3` at the wave-2 "
-    "go-live; acknowledged only while the strategy's mode is shadow")
-
 ACKNOWLEDGED_SHADOW_ROWS: dict[str, tuple[Any, str]] = {
-    "macd_rsi_rsi_low": (44.3, _DECIDED_21_NOV_1900),
+    "macd_rsi_rsi_low": (45.0, _DECIDED_18_NOV_1419),
     "macd_rsi_rsi_high": (55.0, _DECIDED_18_NOV_1419),
     "macd_rsi_adx_flat": (5.0, _DECIDED_18_NOV_1419),
     "macd_rsi_cooloff_min": (0.0, _DECIDED_18_NOV_1419),

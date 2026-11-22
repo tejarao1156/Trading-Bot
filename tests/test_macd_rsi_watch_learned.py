@@ -306,7 +306,7 @@ def test_the_learned_profile_ran_in_the_live_profile_s_rows_or_asked_the_venue(t
     assert "+16.3 bp" in page["learned"]["label"] and "spans zero" in page["learned"]["label"]
     assert page["learned"]["signals"] and page["learned"]["trades"]
     assert page["learned"]["trades"][0]["entry_px"] == opens[0]["entry_px"]
-    assert all("learned" not in s["signal_key"] for s in (page.get("signals") or []))
+    assert all("learned" not in s["signal_key"] for s in (page["signals"] or []))
     spy = view.payload({}, tmp_path, "SPY", close + dt.timedelta(minutes=10))
     assert "learned" not in spy, "SPY showed TSLA's learned profile"
 

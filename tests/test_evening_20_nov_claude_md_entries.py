@@ -560,16 +560,7 @@ def test_the_chain_constants_were_not_the_ones_the_entry_names():
     source = _source("src/tbot/data/webull_chain.py")
     for line in ("WARM_PRIORITY_BATCHES = 4", "CHAIN_CONCURRENCY = 6", "WARM_MAX_AGE_S = 900.0"):
         assert re.search(rf"^{re.escape(line)}$", source, re.M), line
-    # N22 (a) added `fetched_at` and `carried` as the last two columns of the option-book schema. Wave 2 of the
-    # 21 Nov 2026 build (W2-SCHEMA: DATA-2 `session_phase`, `book_scope`; DATA-8 `delta_known`, `gamma_known`,
-    # `theta_known`) appended five more after them, so the tail is now seven columns and the pair is no longer
-    # last. The pin keeps what it guarded (the two columns exist, in this order, side by side) and names the tail
-    # exactly, so a column added after `theta_known`, or one slipped between the pair, fails here (J3 of the wave-2
-    # join, join fix C).
-    names = [f.name for f in SCHEMA]
-    assert names[-7:] == ["fetched_at", "carried", "session_phase", "book_scope",
-                          "delta_known", "gamma_known", "theta_known"], names[-8:]
-    assert names.index("carried") == names.index("fetched_at") + 1
+    assert [f.name for f in SCHEMA][-2:] == ["fetched_at", "carried"]
     fields = OptionQuote.__dataclass_fields__
     assert fields["fetched_at"].default is None and fields["carried"].default is None
     assert re.search(r"^    priority_max_ask: float \| None = None$", source, re.M)
