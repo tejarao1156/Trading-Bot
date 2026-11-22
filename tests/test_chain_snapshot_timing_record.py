@@ -450,12 +450,15 @@ def test_the_sliced_wait_returned_a_different_set():
         finally:
             lanes.close()
     lanes = wc._ThreadLanes(1, tick_s=0.01)
-    started = time.monotonic()
+    out: list = []
+    worker = threading.Thread(target=lambda: out.append(lanes.wait_first(set())), daemon=True)
+    worker.start()
+    worker.join(2.0)
     try:
-        assert lanes.wait_first(set()) == set()
+        assert not worker.is_alive(), "the sliced wait spun on an empty set"
+        assert out == [set()]
     finally:
         lanes.close()
-    assert time.monotonic() - started < 1.0, "the sliced wait spun on an empty set"
 
 
 def test_the_plain_wait_was_changed_when_the_record_is_off():
