@@ -21,7 +21,14 @@ environment overrules the row (the row would change nothing); run `config_sync -
 read-back line append `written`. A row written but whose version bump failed is `written` with the failure said. No `written` without
 the read-back line: the next review reconciles a stuck `planned` row against the settings cache.
 
-`tbot.storage.config_sync` is reached through a child process only. This file imports no trading module.
+`tbot.storage.config_sync` is reached through a child process only. This file imports no order function and no broker directly
+(`tests/test_rule_review_cannot_reach_the_live_desk.py` reads the direct imports). **Said plainly (review note N2):** through
+`tbot.learning.tier_promotion` it does load `tbot.engine`, `tbot.broker.base` and the risk modules as shared types; it calls none of them.
+
+**It does not re-check the review's own rules (note N3):** the hand protection ("never reversed"), the ten-session failed-step block and the
+pending-step block are decided by the review when it WRITES the row. This applier trusts the row only as far as the checks above: the key
+and its owner, the mode read fresh, the value recomputed. A well-formed `setting` row that the review would not have written (a step that
+reverses his 44.3, say) is applied. The ledger is the review's record: a row written by hand is a hand change.
 
 Exit codes: 0 applied (or a dry run that would be accepted); 1 the write or its dry run failed; 2 usage, or no such change; 3 refused.
 """
@@ -119,6 +126,11 @@ def apply(change_id: str, data_dir: Path, *, clock: dt.datetime, env: Mapping[st
             or key.endswith(("_mode", "_enabled"))):
         print(f"REFUSED: {key!r} is a setting this applier may not move (deny list, off the shadow allow-list, a long_term_*, "
               "*_mode or *_enabled key). Nothing was written.")
+        return EXIT_REFUSED
+    owner = er.shadow_key_owner(key)
+    if owner is None or owner != strategy:
+        print(f"REFUSED: {key!r} belongs to {owner!r}, but the ledger row names {strategy!r}: the strategy is a fact about the key, "
+              "never a label on a row (a ledger row is a text file). Nothing was written.")
         return EXIT_REFUSED
     mode_key = STRATEGY_MODE_KEYS.get(strategy)
     if mode_key is None or strategy == "long_term" or strategy not in er.SHADOW_STRATEGIES:

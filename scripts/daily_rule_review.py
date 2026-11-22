@@ -81,10 +81,19 @@ def _write_atomic(path: Path, text: str) -> None:
 
 
 def seed_ledger(data_dir: Path, clock: dt.datetime) -> int:
-    """Write the dated seeds once (idempotent by change id): each as `proposed`, `planned`, `written` at the time of the record."""
+    """Write the dated seeds once (idempotent by change id): each as `proposed`, `planned`, `written` at the time of the record.
+
+    A seed whose text was changed after it was written is NOT written again and does NOT stop the run (review note N4): the ids
+    are fixed and the ledger refuses other content under an id, so the ledger's own row is kept and the run says so."""
     wrote = 0
     for seed in rr.SEED_CHANGES:
-        if ledger.append_change(data_dir, seed):
+        try:
+            written = ledger.append_change(data_dir, seed)
+        except ledger.LedgerError as exc:
+            print(f"WARNING: the seed {seed['change_id']} differs from the row the ledger already holds: the ledger's row is kept "
+                  f"({exc})")
+            continue
+        if written:
             wrote += 1
             at = seed["proposed_at"]
             ledger.append_event(data_dir, seed["change_id"], "planned", at)
@@ -208,26 +217,42 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
                 ledger.append_event(data_dir, change["change_id"], "planned", clock)
                 ledger.append_event(data_dir, change["change_id"], "written", clock, {"found": "settings diff"})
                 events_written.append(f"{change['change_id']}: an undocumented change found by the settings diff ({change['key']})")
+                for stepped, by in rr.reversals_by_hand(rows, change):      # he rolled a step back by hand: it did not stand
+                    ledger.append_event(data_dir, stepped, "reversed", clock, {"by": by, "note": "the settings record shows the "
+                                                                              "value it replaced was put back by hand"})
+                    events_written.append(f"{stepped}: reversed by hand ({by})")
         _write_atomic(seen_file, json.dumps(watched, indent=1, sort_keys=True, default=str) + "\n")
         rows = list(door.read_ledger(data_dir).rows)
         for cid in rr.stale_proposals(rows, day):
             ledger.append_event(data_dir, cid, "abandoned", clock, {"why": "never applied; superseded by a later run"})
             events_written.append(f"{cid}: abandoned (never applied)")
         for cid, event, detail in rr.reconcile_live(rows, _bot_boot_time(ledger_db), settings):
-            ledger.append_event(data_dir, cid, event, clock, detail)
-            events_written.append(f"{cid}: {event}")
+            # `live` is the time of the BOOT that read the new value, never the review's own clock (fix round, B1): the first
+            # session judged is the first full session after the bot's next start. The run's time is kept in the detail.
+            ledger.append_event(data_dir, cid, event, dt.datetime.fromisoformat(detail["boot"]),
+                                {**detail, "recorded_by_run": clock.astimezone(dt.UTC).isoformat()})
+            events_written.append(f"{cid}: {event} (the boot of {detail['boot']})")
     read = door.read_ledger(data_dir)
     if read.complaint:
         notes.append(read.complaint)
     rows = list(read.rows)
-    verdicts = rr.judge_changes(rows, practice, sessions, day)
+    degraded_days = rr.degraded_session_days(sessions, windows)
+    if review.quality.degraded:
+        degraded_days = degraded_days | {day}
+    verdicts = rr.judge_changes(rows, practice, sessions, day, degraded_days=degraded_days)
     if propose:
-        have = {(r.change_id, e.detail.get("verdict")) for r in rows for e in r.events if e.event == "verdict"}
+        # A verdict is written ONCE (fix round, B3): a change that has a terminal verdict is never given a second one, and an
+        # `expired` change (outside the look-back) is not written at all. `insufficient` may be followed by one terminal verdict.
+        written = {r.change_id: {e.detail.get("verdict") for e in r.events if e.event == "verdict"} for r in rows}
         for cid, v in verdicts.items():
-            if v.verdict in ("pending", "not_live", "operator", "auto") or (cid, v.verdict) in have:
+            if v.verdict in ("pending", "not_live", "operator", "auto", "expired"):
                 continue
-            ledger.append_event(data_dir, cid, "verdict", clock, {"verdict": v.verdict, "note": v.note, "n_before": v.n_before,
-                                                                  "n_after": v.n_after})
+            have_words = written.get(cid, set())
+            if have_words & rr.TERMINAL or v.verdict in have_words:
+                continue
+            ledger.append_event(data_dir, cid, "verdict", clock, {
+                "verdict": v.verdict, "note": v.note, "n_before": v.n_before, "n_after": v.n_after,
+                "session": v.session.isoformat() if v.session is not None else None})
             events_written.append(f"{cid}: verdict {v.verdict}")
         rows = list(door.read_ledger(data_dir).rows)
 

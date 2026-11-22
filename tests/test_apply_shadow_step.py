@@ -32,11 +32,21 @@ def _script():
 
 
 def _change(tmp_path, *, key="signal_desk_macd_cross_floor", strategy="signal_desk", old=0.2, new=0.214, intent="looser",
-            cid=CID, kind="setting"):
-    ledger.append_change(tmp_path, {
+            cid=CID, kind="setting", raw=False):
+    """``raw=True`` writes the line into the file as a person who edits it by hand would: the writer refuses a key off the allow-list
+    (fix round, S2), and the applier must refuse it too."""
+    change = {
         "change_id": cid, "kind": kind, "strategy": strategy, "key": key, "old": old, "new": new, "intent": intent,
         "looser_sign": 1, "reason": "test", "expected_effect": "test", "rollback": "test", "condition": "test",
-        "evidence": {}, "proposed_at": AFTER_CLOSE, "by": "daily_rule_review", "day": "2026-11-23"})
+        "evidence": {}, "proposed_at": AFTER_CLOSE, "by": "daily_rule_review", "day": "2026-11-23"}
+    if not raw:
+        ledger.append_change(tmp_path, change)
+        return
+    import json
+
+    line = {**change, "type": "change", "schema": 1, "proposed_at": AFTER_CLOSE.astimezone(dt.UTC).isoformat()}
+    with (tmp_path / door.LEDGER_NAME).open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(line, sort_keys=True) + "\n")
 
 
 class Runner:
@@ -105,7 +115,7 @@ def test_the_applier_wrote_over_a_value_that_changed_after_the_proposal(tmp_path
     ("target_friction_multiple", "macd_rsi", 4.0, 5.0),
 ])
 def test_the_applier_wrote_a_paper_denied_mode_or_enabled_key(tmp_path, capsys, key, strategy, old, new):
-    _change(tmp_path, key=key, strategy=strategy, old=old, new=new)
+    _change(tmp_path, key=key, strategy=strategy, old=old, new=new, raw=True)
     code, runner, out = _run(tmp_path, CID, capsys=capsys, rows={key: old})
     assert code == 3 and runner.calls == [] and "may not move" in out
     assert door.read_ledger(tmp_path).rows[0].state == "proposed"

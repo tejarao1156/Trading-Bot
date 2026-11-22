@@ -32,12 +32,15 @@ His decisions of 21 Nov 2026 (times ET, from the transcript; the record is in `d
    every change made in that window (the change ledger, and the earlier `docs/rules-daily/<date>.md` files).
 3. **Never repeat a change that did not work** (19:23:24): "if you made a change a couple of days back ... which didn't work, you
    shouldn't be writing the same thing ... go with a different one". A step tried and failed in the last 10 days is not proposed
-   again; propose a different step, or no change with the reason.
+   again; propose a different step, or no change with the reason. The block lasts those 10 sessions, counted from the day the step
+   was judged: it does not last for ever. A key whose live step is not judged yet is not stepped again; a DIFFERENT key may be.
 4. **A shadow strategy with no trade gets a looser rule** (19:40:04): "every day check if traded or not if not change rules". For
    each shadow strategy (`opening_drive`, `macd_rsi`, `signal_desk`): no practice trade that day -> loosen one rule one step,
    starting with the condition that refused most of that day's signals (from the refusal records), never a failed step from the
    last 10 days, every setting inside its allowed range (`config_table.BOUNDS`); still no trade the next day -> keep that change,
    mark it "did not work", and loosen a DIFFERENT rule; once it trades -> judge its last 10 days and loosen, tighten or keep.
+   *A step is live from the bot's next start after it is applied (the 06:00 restart, or a restart the record shows), not from the time
+   the review ran. Its first judged session is the first full session after that start.*
    *How the code reads it (`tbot.research.rule_review`, 21 Nov 2026):*
    - **A practice trade** is a graded `shadow_prediction` row of the strategy that was risk-allowed ("own"). For the drive and the
      desk, whose own rows cannot exist while the act bar stands (0 own rows in the 10 sessions 9 to 20 Nov), a graded what-if row
@@ -48,19 +51,32 @@ His decisions of 21 Nov 2026 (times ET, from the transcript; the record is in `d
      gate and the MACD turn rule have no shadow dial; they are on the deny list because they also guard paper). Those lines go to
      "needs code, or your word".
    - A key is skipped, with the reason, when it has no room (at its bound), when the same key in the same direction was tried and did
-     not work in the last 10 sessions, when the strategy has a change written but not yet live, or when a step could turn none of the
-     day's bars into a signal.
-   - **A value he set is a hand change this review never reverses** (decided with the build, 21 Nov 2026): a ledger row of kind `retro`
-     (seeded: his 18 Nov 14:19 ET rows, 19 Nov 06:17 ET rows and his 44.3 of 21 Nov 19:00:26 ET) or a value standing in
-     `ACKNOWLEDGED_SHADOW_ROWS` with a dated reason blocks the OPPOSITE direction on that key for 10 sessions. From 44.3 the only
-     looser step is 45.0, which would undo his change: it is never taken.
-   - **Verdicts:** a loosening is `worked` if the strategy traded on the first full session after it went live, else `no_effect`
-     ("did not work"); a tightening is `worse` if the net per independent trade after it is below the net before it. Every verdict
-     shows its n and "noisy" (under 10) or "insufficient" (under 30). A change that is written but not live is never judged.
+     not work in the last 10 sessions, when a live step of that key is not judged yet, when the strategy has a change written but not
+     yet live (no second step on that strategy until a boot has read it), or when a step could turn none of the day's bars into a
+     signal. The desk's "no view, reason not recorded" has no dial (an unknown is not the rule saying no).
+   - **A day with no practice trade loosens; it never tightens.** The step aimed at the losses (rule 6) is only for the day a strategy
+     TRADES and that day completes or extends a losing streak of its last three traded sessions. A day that traded and has no such
+     streak is a "keep". *Not built, said plainly:* a loosen step on a day that traded (his words say "loosens, tightens or keeps"; his
+     rules do not say which dial, or on what evidence, so the code keeps).
+   - **A value he set is a hand change this review never reverses, for ever** (decided with the build, 21 Nov 2026; for ever, 22 Nov): a
+     ledger row of kind `retro` (seeded: his 18 Nov 14:19 ET rows, 19 Nov 06:17 ET rows and his 44.3 of 21 Nov 19:00:26 ET), a `hand`
+     row (a change the settings record shows with no ledger row of its own) or a value standing in `ACKNOWLEDGED_SHADOW_ROWS` with a
+     dated reason blocks the OPPOSITE direction on that key. The LATEST such change of a key decides. From 44.3 the only looser step is
+     45.0, which would undo his change: it is never taken. *A consequence:* the 18 Nov lenient trial rows are changes by hand too, so the
+     review may not tighten those keys; it says so, and he lifts the block with his word. A rollback he runs by hand (a step's own
+     `rollback` line) is read from the settings record the next run: a `hand` row is written (so the direction he turned away from is
+     blocked), and the step is marked `reversed` (a failed step for its 10 sessions).
+   - **Verdicts:** a loosening is `worked` if the strategy traded on the first full session after the step went live, else `no_effect`
+     ("did not work"); a tightening is `worse` if the net per independent trade after it is below the net before it. **A verdict is
+     written once**, with its session, and kept: a later run never writes a second one. A session that was degraded (an outage, most of
+     its minutes in a degraded window, or all of the strategy's rows dropped as degraded) is not a "no trade" day: the step waits for the
+     first full session. A change whose first session is older than the 10-session window is `expired`: not judged again. Every
+     verdict shows its n and "noisy" (under 10) or "insufficient" (under 30). A change that is written but not live is never judged.
 5. **One writer** (line 7): the review proposes and writes a change-log row BEFORE the change (reason, expected effect, check,
    rollback); then the change is applied with `config_sync --set` (dry run first). Shadow settings only.
 6. **A shadow strategy is never switched off** (19:44:20): "update the parameters and rerun it again. Not stopping it." Three losing days in a
-   row is a report line AND a trigger to change its parameters (a step aimed at the losses, never a failed step from the last 10 days).
+   row is a report line AND a trigger to change its parameters (a step aimed at the losses, never a failed step from the last 10 days,
+   never a key whose step is not judged yet). It fires on the day the third losing traded session is completed, not on later no-trade days.
    The code has no `off` action and no `<strategy>_enabled` key on the allow-list (removed 21 Nov 2026; before it, the review
    switched a strategy off after three losing sessions). Promotion to paper stays blocked while daily tuning runs (the operator's
    plan line 68: a strategy whose settings change every day cannot show 30 trades over 5 days on one version); the 10-day look-back

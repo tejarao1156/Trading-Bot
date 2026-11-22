@@ -273,7 +273,7 @@ def test_the_loosening_step_moved_a_key_already_at_its_bound():
     cond = rr.Condition("macd.rsi_band", "RSI inside the band", 70, ("macd_rsi_rsi_high",), {"macd_rsi_rsi_high": 3})
     out = rr.choose_step("macd_rsi", [cond], _ctx())
     assert isinstance(out, rr.NoStep)
-    assert any("no room to loosen" in b for b in out.blocked), out
+    assert any("no room to go looser" in b for b in out.blocked), out
 
 
 def test_a_condition_with_no_dial_was_given_a_step_on_another_key():
@@ -364,9 +364,9 @@ def test_a_shadow_strategy_was_switched_off_by_the_review():
 
 
 def test_three_losing_days_switched_the_strategy_off_instead_of_a_step():
-    days = WINDOW[-4:-1]
+    days = WINDOW[-3:]                                    # the streak is completed TODAY (a no-trade day loosens: fix round B2)
     practice = {("macd_rsi", d): rr.DayPractice("macd_rsi", d, 1, 0, -10.0, 0, 0, 0.0) for d in days}
-    today = rr.DayPractice("macd_rsi", DAY, 0, 0, 0.0, 0, 0, 0.0)
+    today = practice[("macd_rsi", DAY)]
     assert rr.losing_streak(practice, "macd_rsi", WINDOW) == days
     settings = {**LIVE, "macd_rsi_rsi_high": 60.0}                     # not his value of 18 Nov (55.0), so not protected
     out = rr.decide("macd_rsi", today=today, conditions=[], ctx=_ctx(practice=practice, settings=settings), marker="P")

@@ -26,9 +26,26 @@ from typing import Any
 
 from tbot.learning.change_ledger_door import EVENTS, LEDGER_NAME, read_ledger
 
-__all__ = ["KINDS", "REQUIRED", "LedgerError", "append_change", "append_event", "export_copy", "new_change_id"]
+__all__ = ["CHECKED_KINDS", "KINDS", "REQUIRED", "SHADOW_KEY_OWNERS", "LedgerError", "append_change", "append_event",
+           "export_copy", "new_change_id"]
 
 KINDS = ("setting", "retro", "hand", "auto")
+CHECKED_KINDS = ("setting", "retro")
+"""The kinds that say "this is a change to a shadow setting of the review's own list": a step the review proposes, or a dated
+decision of the operator seeded into the record. Their key and strategy are checked here. A `hand` row and an `auto` row record
+something that HAPPENED (a diff the review found, a write shadow auto-promotion made), so they may name any watched key."""
+SHADOW_KEY_OWNERS = {
+    "macd_rsi_adx_flat": "macd_rsi", "macd_rsi_cooloff_min": "macd_rsi", "macd_rsi_last_signal_min": "macd_rsi",
+    "macd_rsi_rsi_high": "macd_rsi", "macd_rsi_rsi_low": "macd_rsi",
+    "opening_drive_move_threshold": "opening_drive", "shadow_confidence_refusal_max_rows_per_day": "opening_drive",
+    "signal_desk_macd_cross_floor": "signal_desk", "signal_desk_mean_reversion_rsi_high": "signal_desk",
+    "signal_desk_mean_reversion_rsi_low": "signal_desk",
+}
+"""The shadow keys the review may name, each with the strategy that owns it. **A copy, on purpose:** this module imports the
+standard library and the read door only (`tests/test_change_ledger.py` pins it), so it cannot import the review's own allow-list.
+`tests/test_daily_review_fix_round_forged_rows.py` fails if this table and `eod_review.shadow_allow_list` / `shadow_key_owner`
+ever differ: widening the allow-list is a named, reviewed change in both places. (Fix round, 22 Nov 2026, S2: the writer used to
+validate no key and no strategy, so a row for `max_trades_per_day` was a valid ledger row.)"""
 INTENTS = ("looser", "tighter", "operator")
 REQUIRED = ("change_id", "kind", "strategy", "key", "old", "new", "intent", "reason", "expected_effect", "rollback",
             "proposed_at", "by", "day")
@@ -79,6 +96,14 @@ def _normal(change: Mapping[str, Any]) -> dict[str, Any]:
         raise LedgerError(f"kind {change['kind']!r} is not one of {KINDS}")
     if change["intent"] not in INTENTS:
         raise LedgerError(f"intent {change['intent']!r} is not one of {INTENTS}")
+    if change["kind"] in CHECKED_KINDS:
+        owner = SHADOW_KEY_OWNERS.get(change["key"]) if isinstance(change["key"], str) else None
+        if owner is None:
+            raise LedgerError(f"{change['key']!r} is not a setting the daily review may name (a `{change['kind']}` row is a change to "
+                              "a shadow setting of its allow-list); nothing was written")
+        if change["strategy"] != owner:
+            raise LedgerError(f"{change['key']!r} belongs to {owner!r}, not {change['strategy']!r}: the strategy is a fact about the "
+                              "key, never a label; nothing was written")
     out = dict(change)
     out["type"] = "change"
     out["proposed_at"] = _stamp(change["proposed_at"], "proposed_at")

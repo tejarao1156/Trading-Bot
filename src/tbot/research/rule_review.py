@@ -33,7 +33,7 @@ import dataclasses
 import datetime as dt
 import re
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -46,8 +46,10 @@ __all__ = [
     "FAILED",
     "FINAL_AFTER_CLOSE",
     "NO_KEY_REASONS",
+    "OPEN_VERDICTS",
     "SEED_CHANGES",
     "TAIL_MINUTES",
+    "TERMINAL",
     "TIGHTEN_KEYS",
     "WINDOW_SESSIONS",
     "Condition",
@@ -61,6 +63,7 @@ __all__ = [
     "choose_tighten",
     "day_finality",
     "decide",
+    "degraded_session_days",
     "desk_conditions",
     "drive_conditions",
     "judge_changes",
@@ -71,6 +74,7 @@ __all__ = [
     "next_session_after",
     "protected_by_hand",
     "reconcile_live",
+    "reversals_by_hand",
     "sessions_back",
     "stale_proposals",
     "window_practice",
@@ -96,7 +100,7 @@ CONDITION_KEYS: dict[str, tuple[str, ...]] = {
     "drive.move_inside_threshold": ("opening_drive_move_threshold",),
     "desk.mean_reversion_rsi_band": ("signal_desk_mean_reversion_rsi_low", "signal_desk_mean_reversion_rsi_high"),
     "desk.below_act_bar": ("signal_desk_macd_cross_floor",),
-    "desk.no_view_unexplained": ("signal_desk_mean_reversion_rsi_low", "signal_desk_mean_reversion_rsi_high"),
+    "desk.no_view_unexplained": (),
     "macd.rsi_band": ("macd_rsi_rsi_low", "macd_rsi_rsi_high"),
     "macd.flat_adx": ("macd_rsi_adx_flat",),
 }
@@ -113,6 +117,9 @@ NO_KEY_REASONS: dict[str, str] = {
         "a constant inside the signal (`read_regime`'s RSI 70 line and the like), not a setting"),
     "desk.no_macd_cross": "no MACD cross on the last closed bar: an event, not a setting (the floor only scales a cross's strength)",
     "desk.unknown_reason": "unknown, not the rule saying no (an unreadable chart, untradeable data or a signal that raised)",
+    "desk.no_view_unexplained": (
+        "no lever: the reason was not recorded (no `signal_desk_silence` table for this day), so no dial can be named; an unknown is "
+        "not the rule saying no, and the mean-reversion RSI dials are not offered for it"),
     "macd.histogram_turn": (
         "the MACD histogram turn rule (under zero and just turned) is a code constant, not a setting"),
     "macd.cost_gate": (
@@ -308,33 +315,111 @@ class Verdict:
     note: str
     n_before: int = 0
     n_after: int = 0
+    session: dt.date | None = None
+    """The trading day the verdict was made on (the first FULL session after the change went live), or the day of a reversal.
+    The 10-session window of "never a step tried and failed in the last 10 trading days" counts from it."""
 
 
 FAILED = frozenset({"no_effect", "worse", "wrong_way", "reversed"})
 """Verdicts that make a step "tried and failed": it is never proposed again in the window (same key, same direction)."""
 
+TERMINAL = FAILED | frozenset({"worked"})
+"""A verdict that is written ONCE and kept (his 19:23:24 words: the review must know what it did "2 days back"). The first terminal
+verdict of a change stands; a later run never writes a second one (fix round, 22 Nov 2026, B3)."""
 
-def _first_full_session_after(live_at: dt.datetime, sessions: Sequence[dt.date]) -> dt.date | None:
-    for d in sessions:
-        s = session_for(d)
-        if s is not None and s.open.astimezone(ET) >= live_at.astimezone(ET):
-            return d
+OPEN_VERDICTS = frozenset({"pending", "insufficient"})
+"""A step that is live but not judged yet: its key is not stepped again until it is (B1)."""
+
+
+def _row_day(row: LedgerRow) -> dt.date:
+    try:
+        return dt.date.fromisoformat(row.day)
+    except ValueError:
+        return row.proposed_at.astimezone(ET).date()
+
+
+def _first_session_after(live_at: dt.datetime) -> dt.date | None:
+    """The first trading day whose OPEN is at or after ``live_at``, from the exchange calendar: never from the window (a change
+    older than the window has its first session before it, and the window's own first day is not that session: fix round B3)."""
+    cursor = live_at.astimezone(ET).date()
+    for _ in range(14):
+        session = session_for(cursor)
+        if session is not None and session.open.astimezone(ET) >= live_at.astimezone(ET):
+            return cursor
+        cursor += dt.timedelta(days=1)
+    return None
+
+
+def session_is_clean(practice: Mapping[tuple[str, dt.date], DayPractice], strategy: str, day: dt.date,
+                     degraded_days: Collection[dt.date] = ()) -> bool:
+    """Whether ``day`` can say "no practice trade" for ``strategy``. A session that is unknown (no entry), marked degraded, or
+    whose own rows were all dropped as degraded is NOT a no-trade day: CLAUDE.md section 5, "periods when the system was degraded
+    are excluded", and his rule judges the first FULL session. A day that traded is clean whatever else was dropped."""
+    entry = practice.get((strategy, day))
+    if entry is None or day in degraded_days:
+        return False
+    return entry.traded or entry.excluded_rows == 0
+
+
+def degraded_session_days(sessions: Sequence[dt.date], windows: Sequence[Any]) -> set[dt.date]:
+    """The sessions with under half of their minutes outside every degraded window (`eod_review.USABLE_MINUTES_FLOOR`, the
+    review's own whole-day rule). A window is anything with ``covers(aware datetime)``: a degraded window of the ledger or a
+    capability-level window. A day with no window is not marked: the day's own snapshot coverage is `day_finality`'s test."""
+    out: set[dt.date] = set()
+    for day in sessions:
+        session = session_for(day)
+        if session is None or not windows:
+            continue
+        minutes = [session.open + dt.timedelta(minutes=i) for i in range(int(session.minutes))]
+        covered = sum(1 for m in minutes if any(w.covers(m) for w in windows))
+        if minutes and (len(minutes) - covered) < er.USABLE_MINUTES_FLOOR * len(minutes):
+            out.add(day)
+    return out
+
+
+def _stored_terminal(row: LedgerRow) -> Verdict | None:
+    """The FIRST terminal verdict already written for ``row`` (the ledger is append-only; a verdict is written once)."""
+    for event in row.events:
+        if event.event != "verdict":
+            continue
+        word = event.detail.get("verdict")
+        if word not in TERMINAL:
+            continue
+        try:
+            session = dt.date.fromisoformat(str(event.detail.get("session")))
+        except ValueError:
+            session = event.at.astimezone(ET).date()
+        try:
+            n_before, n_after = int(event.detail.get("n_before") or 0), int(event.detail.get("n_after") or 0)
+        except (TypeError, ValueError):
+            n_before = n_after = 0
+        return Verdict(row.change_id, str(word), str(event.detail.get("note") or ""), n_before, n_after, session)
     return None
 
 
 def judge_changes(rows: Iterable[LedgerRow], practice: Mapping[tuple[str, dt.date], DayPractice],
-                  sessions: Sequence[dt.date], judged_through: dt.date) -> dict[str, Verdict]:
+                  sessions: Sequence[dt.date], judged_through: dt.date, *,
+                  degraded_days: Collection[dt.date] = ()) -> dict[str, Verdict]:
     """A verdict for each ledger change of a shadow strategy, from its own `live` time (never from the clock of the write).
+
+    ``live`` is the time of the BOOT that read the new value (the script stamps the event at the boot, not at its own run), so the
+    first session judged is the first FULL session after the bot's next start (his rule: "the next day").
 
     * ``not_live``: the change was written but no boot has read it (or the ledger says `not_live`): it cannot have worked or failed.
     * ``operator``: a dated decision of the operator (kind ``retro``, ``hand``): never judged "failed" by this review, never reversed.
-    * ``pending``: live, but the first full session after it has not been judged yet.
-    * a **loosening** step (the no-trade rule): ``worked`` when the strategy traded on the first full session after `live`,
+    * ``reversed``: a step he rolled back by hand (the review writes the event): a failed step.
+    * a verdict already written (``worked``, ``no_effect``, ``worse``, ...) **stands**: a change is judged once, on the sessions
+      after it, and the ledger keeps that verdict (fix round B3: a change judged again on every later window gave contradicting
+      verdicts for ever).
+    * ``expired``: its first session is before the window's first day. It is outside the 10-day look-back and is not judged now.
+    * ``pending``: live, but its first FULL session (not degraded, not unknown) is after ``judged_through``.
+    * a **loosening** step (the no-trade rule): ``worked`` when the strategy traded on that first full session,
       ``no_effect`` when it still did not (his 19:40:04 words: "still no trade the next day -> that change is marked did not work").
     * a **tightening** step: ``worse`` when the net per independent trade over the sessions after `live` is below the net over
       the sessions before it (both measured, n shown), ``insufficient`` when either side has no trade, else ``worked``.
-    A "wrong way" step (the move opposes its stated intent) is ``wrong_way``."""
+    A "wrong way" step (the move opposes its stated intent) is ``wrong_way``. Every verdict made here carries its session."""
     out: dict[str, Verdict] = {}
+    window_start = sessions[0] if sessions else None
     for row in rows:
         if row.strategy not in er.SHADOW_STRATEGIES:
             continue
@@ -343,7 +428,9 @@ def judge_changes(rows: Iterable[LedgerRow], practice: Mapping[tuple[str, dt.dat
                                          "a change made outside this review: never judged as failed, never reversed by it")
             continue
         if row.state == "reversed":
-            out[row.change_id] = Verdict(row.change_id, "reversed", "reversed after it was written")
+            when = next((e.at for e in reversed(row.events) if e.event == "reversed"), None)
+            out[row.change_id] = Verdict(row.change_id, "reversed", "reversed after it was written",
+                                         session=when.astimezone(ET).date() if when is not None else None)
             continue
         sign = er.LOOSER_SIGN.get(row.key)
         try:
@@ -353,32 +440,46 @@ def judge_changes(rows: Iterable[LedgerRow], practice: Mapping[tuple[str, dt.dat
         if sign and ((row.intent == "looser" and moved <= 0) or (row.intent == "tighter" and moved >= 0)):
             out[row.change_id] = Verdict(row.change_id, "wrong_way", "the move opposes its stated intent")
             continue
+        stored = _stored_terminal(row)
+        if stored is not None:
+            out[row.change_id] = stored
+            continue
         live = row.live_at
         if row.state != "live" or live is None:
             out[row.change_id] = Verdict(row.change_id, "not_live" if row.state in ("not_live", "abandoned", "planned")
                                          else "pending", f"state {row.state}: not read by a boot yet")
             continue
-        first = _first_full_session_after(live, sessions)
-        if first is None or first > judged_through:
-            out[row.change_id] = Verdict(row.change_id, "pending", "the first full session after it is not judged yet")
+        first_after = _first_session_after(live)
+        if first_after is None or window_start is None or first_after < window_start:
+            out[row.change_id] = Verdict(row.change_id, "expired",
+                                         "its first session is before the 10-session look-back: not judged again, and no block on "
+                                         "its key lasts past the look-back")
             continue
-        after = [practice[(row.strategy, d)] for d in sessions if d >= first and (row.strategy, d) in practice and d <= judged_through]
+        candidates = [d for d in sessions if first_after <= d <= judged_through]
+        first = next((d for d in candidates if session_is_clean(practice, row.strategy, d, degraded_days)), None)
+        if first is None:
+            skipped = f" ({len(candidates)} session(s) after it were degraded or unknown, so they are not a no-trade day)" if candidates else ""
+            out[row.change_id] = Verdict(row.change_id, "pending", f"the first full session after it is not judged yet{skipped}")
+            continue
+        after = [practice[(row.strategy, d)] for d in sessions if first <= d <= judged_through and (row.strategy, d) in practice]
         before = [practice[(row.strategy, d)] for d in sessions if d < first and (row.strategy, d) in practice]
         if row.intent == "looser":
-            traded = practice.get((row.strategy, first))
-            if traded is not None and traded.traded:
-                out[row.change_id] = Verdict(row.change_id, "worked", f"it traded on {first} ({traded.label})", len(before), len(after))
+            traded = practice[(row.strategy, first)]
+            if traded.traded:
+                out[row.change_id] = Verdict(row.change_id, "worked", f"it traded on {first} ({traded.label})", len(before), len(after),
+                                             first)
             else:
-                out[row.change_id] = Verdict(row.change_id, "no_effect", f"still no practice trade on {first}", len(before), len(after))
+                out[row.change_id] = Verdict(row.change_id, "no_effect", f"still no practice trade on {first}", len(before),
+                                             len(after), first)
             continue
         n_a, n_b = sum(p.n for p in after), sum(p.n for p in before)
         if n_a == 0 or n_b == 0:
-            out[row.change_id] = Verdict(row.change_id, "insufficient", f"n before {n_b}, n after {n_a}", n_b, n_a)
+            out[row.change_id] = Verdict(row.change_id, "insufficient", f"n before {n_b}, n after {n_a}", n_b, n_a, first)
             continue
         net_a, net_b = sum(p.net for p in after) / n_a, sum(p.net for p in before) / n_b
         word = "worse" if net_a < net_b else "worked"
         out[row.change_id] = Verdict(row.change_id, word, f"net per independent trade {net_b:+.2f} before (n={n_b}) and "
-                                     f"{net_a:+.2f} after (n={n_a}); {er.noise_label(min(n_a, n_b))}", n_b, n_a)
+                                     f"{net_a:+.2f} after (n={n_a}); {er.noise_label(min(n_a, n_b))}", n_b, n_a, first)
     return out
 
 
@@ -529,35 +630,38 @@ class NoStep:
     code_items: tuple[str, ...] = ()
 
 
+OPERATOR_KINDS = ("retro", "hand", "auto")
+"""Ledger kinds that record a change made OUTSIDE the review: a dated decision of the operator (`retro`), a diff the review found
+(`hand`) and a write of shadow auto-promotion (`auto`)."""
+
+
 def protected_by_hand(key: str, rows: Iterable[LedgerRow], settings: Mapping[str, Any], *, now_day: dt.date,
-                      window: Sequence[dt.date]) -> set[str]:
+                      window: Sequence[dt.date] = ()) -> set[str]:
     """The directions (``"looser"``, ``"tighter"``) this review may NOT step ``key`` in, because the operator (or anyone else
-    outside the review) set it within the window. A hand change is never reversed: the opposite direction is blocked; a hand
-    change of unknown direction blocks both. A value that stands in `config.ACKNOWLEDGED_SHADOW_ROWS` with a dated reason and
-    has no ledger row is the operator's decision too, direction unknown: both are blocked (the 44.3 of 21 Nov 2026 19:00:26 ET)."""
+    outside the review) set it. **For ever, not for ten sessions** (fix round of 22 Nov 2026, S3): a hand change is never reversed
+    by this review. The LATEST such change of the key decides: the opposite of its direction is blocked; a change of unknown
+    direction blocks both. His own later change the other way moves the block with it. A value that stands in
+    `config.ACKNOWLEDGED_SHADOW_ROWS` with a dated reason and has no ledger row is the operator's decision too, direction unknown:
+    both are blocked (the 44.3 of 21 Nov 2026 19:00:26 ET). ``window`` is accepted for the old callers and is not used.
+
+    **A consequence, said plainly:** the dated seeds of 18 Nov (the lenient trial settings he asked for at 14:18 ET) are changes by
+    hand too, so the review may not tighten those keys. The review reports the block; the operator lifts it with his word."""
     from tbot.config import ACKNOWLEDGED_SHADOW_ROWS
 
+    del window
+    outside = [r for r in rows if r.key == key and r.kind in OPERATOR_KINDS and _row_day(r) <= now_day]
     blocked: set[str] = set()
-    covered = False
-    first = window[0] if window else now_day
-    for row in rows:
-        if row.key != key or row.kind not in ("retro", "hand", "auto"):
-            continue
-        covered = True
-        try:
-            changed_day = dt.date.fromisoformat(row.day)
-        except ValueError:
-            changed_day = row.proposed_at.astimezone(ET).date()
-        if changed_day < first or changed_day > now_day:
-            continue
-        if row.intent == "looser":
+    if outside:
+        latest = max(outside, key=lambda r: (_row_day(r), r.proposed_at))
+        if latest.intent == "looser":
             blocked.add("tighter")
-        elif row.intent == "tighter":
+        elif latest.intent == "tighter":
             blocked.add("looser")
         else:
             blocked.update(("looser", "tighter"))
+        return blocked
     ack = ACKNOWLEDGED_SHADOW_ROWS.get(key)
-    if not covered and ack is not None and settings.get(key) == ack[0] and type(settings.get(key)) is type(ack[0]):
+    if ack is not None and settings.get(key) == ack[0] and type(settings.get(key)) is type(ack[0]):
         blocked.update(("looser", "tighter"))
     return blocked
 
@@ -584,9 +688,10 @@ def choose_step(strategy: str, conditions: Sequence[Condition], ctx: StepContext
     """The day's one step for ``strategy`` on a NO-PRACTICE-TRADE day, or why there is none (his 19:40:04 rule).
 
     Conditions are walked most-refusing first. A condition with no dial is reported, not replaced. A key is skipped, with the
-    reason, when: it is denied or off the allow-list; it has no room to loosen; its (key, direction) failed in the window; the
-    operator set it by hand in the window (the opposite direction is never stepped); another change of this strategy is written but
-    not live; it is held; or the step could turn no bar into a signal (an upper bound of zero)."""
+    reason, when: it is denied or off the allow-list; it has no room to loosen; its (key, direction) failed in the window (the last
+    10 sessions: a block does not last longer); a live step of this key is not judged yet; the operator set it by hand (the opposite
+    direction is never stepped, for ever); another change of this strategy is written but not live; it is held; or the step could
+    turn no bar into a signal (an upper bound of zero). A DIFFERENT key may still be stepped while a step is pending."""
     settings = ctx.settings
     if settings.get(f"{strategy}_mode") == "act":
         return NoStep(strategy, "it runs in act mode, so it is a paper strategy: its settings need the operator's word")
@@ -600,9 +705,7 @@ def choose_step(strategy: str, conditions: Sequence[Condition], ctx: StepContext
         ids = ", ".join(r.change_id for r in in_flight)
         return NoStep(strategy, f"a change ({ids}) is written but not live yet: no second step on this strategy until a boot "
                                 "has read it or it is abandoned")
-    failed = {(r.key, r.intent) for r in mine
-              if ctx.verdicts.get(r.change_id) is not None and ctx.verdicts[r.change_id].verdict in FAILED and r.intent in
-              ("looser", "tighter")}
+    failed = _failed_in_window(mine, ctx.verdicts, ctx.window)
     no_lever: list[str] = []
     blocked: list[str] = []
     code_items: list[str] = []
@@ -647,6 +750,36 @@ def choose_step(strategy: str, conditions: Sequence[Condition], ctx: StepContext
     return NoStep(strategy, reason, tuple(no_lever), tuple(blocked), tuple(code_items))
 
 
+def _failed_in_window(mine: Sequence[LedgerRow], verdicts: Mapping[str, Verdict],
+                      window: Sequence[dt.date]) -> set[tuple[str, str]]:
+    """The (key, intent) pairs of ``mine`` that were tried and failed INSIDE the look-back: a failed verdict whose session (the day
+    it was judged, or the day it was reversed, or the day it was proposed) is one of the window's days. His rule is "the last 10
+    days", not for ever (fix round, B3)."""
+    first = window[0] if window else None
+    out: set[tuple[str, str]] = set()
+    for row in mine:
+        verdict = verdicts.get(row.change_id)
+        if verdict is None or verdict.verdict not in FAILED or row.intent not in ("looser", "tighter"):
+            continue
+        tried = verdict.session or _row_day(row)
+        if first is not None and tried < first:
+            continue
+        out.add((row.key, row.intent))
+    return out
+
+
+def _unjudged_keys(mine: Sequence[LedgerRow], verdicts: Mapping[str, Verdict]) -> set[str]:
+    """The keys with a `setting` step that is live and not judged yet (pending or too little evidence)."""
+    out: set[str] = set()
+    for row in mine:
+        if row.kind != "setting" or row.state != "live":
+            continue
+        verdict = verdicts.get(row.change_id)
+        if verdict is None or verdict.verdict in OPEN_VERDICTS:
+            out.add(row.key)
+    return out
+
+
 def _why_not_this_key(strategy: str, key: str, direction: str, cond: Condition, ctx: StepContext,
                       failed: set[tuple[str, str]], mine: Sequence[LedgerRow]) -> str | None:
     if er.is_denied(key) or key not in er.shadow_allow_list() or key not in er.LOOSER_SIGN:
@@ -658,7 +791,9 @@ def _why_not_this_key(strategy: str, key: str, direction: str, cond: Condition, 
         return "the value the bot runs on could not be read"
     if er.next_value(key, current, direction) is None:
         lo, hi, _s, _w = er.key_grid(key)
-        return f"no room to loosen: it is at the end of its grid ({lo:g} to {hi:g})"
+        return f"no room to go {direction}: it is at the end of its grid ({lo:g} to {hi:g})"
+    if key in _unjudged_keys(mine, ctx.verdicts):
+        return "a live step of this key is not judged yet: it waits for its first full session (a different rule may be loosened)"
     if (key, direction) in failed:
         return "a step of this key in this direction was tried in the last 10 sessions and did not work"
     protected = protected_by_hand(key, ctx.ledger, ctx.settings, now_day=ctx.day, window=ctx.window)
@@ -726,7 +861,8 @@ def choose_tighten(strategy: str, streak: Sequence[dt.date], marker: str | None,
         return NoStep(strategy, f"{text}, but the side or signal that lost could not be read, so no key is named",
                       code_items=(f"{strategy}: {text}; no dial is named for losses from {marker or 'an unknown source'}",))
     cond = Condition("losses", f"losses from {marker or 'the strategy'}", len(streak), (key,), {key: None})
-    skip = _why_not_this_key(strategy, key, "tighter", cond, ctx, set(), [r for r in ctx.ledger if r.strategy == strategy])
+    mine = [r for r in ctx.ledger if r.strategy == strategy]
+    skip = _why_not_this_key(strategy, key, "tighter", cond, ctx, _failed_in_window(mine, ctx.verdicts, ctx.window), mine)
     if skip is not None:
         return NoStep(strategy, f"{text}; the step aimed at the losses is blocked: {key}: {skip}", blocked=(f"{key}: {skip}",))
     old = ctx.settings[key]
@@ -745,21 +881,29 @@ def choose_tighten(strategy: str, streak: Sequence[dt.date], marker: str | None,
 
 def decide(strategy: str, *, today: DayPractice, conditions: Sequence[Condition], ctx: StepContext,
            marker: str | None = None) -> StepProposal | NoStep:
-    """The one decision for ``strategy`` on ``ctx.day``: a tighten step after a losing streak; a keep when it traded; a loosening
-    step (or the reasons there is none) when it did not."""
+    """The one decision for ``strategy`` on ``ctx.day`` (his 19:40:04 and 19:44:20 rules):
+
+    * a day with NO practice trade loosens one step (a different rule than any failed or pending one), or says why it cannot. It
+      never tightens, whatever the strategy did on earlier days (fix round B2: a streak that was completed days ago tightened on
+      every later no-trade day);
+    * a day that traded and COMPLETES (or extends) a losing streak of its last three traded sessions gets a step aimed at the
+      losses, never a failed step of the last 10 days and never a key whose step is not judged yet; it is never a switch-off;
+    * any other day that traded is a keep. **Not built, said plainly (review S6):** his words say the review "loosens, tightens or
+      keeps" once the strategy trades. The tighten branch is the streak step above; a loosen step on a day that traded is not built,
+      because his rules do not say which dial or on what evidence. The day record says "keep" and shows the ten sessions."""
     settings = ctx.settings
     if settings.get(f"{strategy}_mode") == "act" or settings.get(f"{strategy}_enabled") is False or ctx.degraded:
         return choose_step(strategy, conditions, ctx)          # the same three refusals, in one place
+    if not today.traded:
+        return choose_step(strategy, conditions, ctx)
     streak = losing_streak(ctx.practice, strategy, [d for d in ctx.window if d <= ctx.day])
-    if streak:
+    if streak and streak[-1] == ctx.day:
         in_flight = [r for r in ctx.ledger if r.strategy == strategy and r.kind == "setting" and r.state in ("planned", "written")]
         if in_flight:
             return choose_step(strategy, conditions, ctx)
         return choose_tighten(strategy, streak, marker, ctx)
-    if today.traded:
-        return NoStep(strategy, f"it traded today ({today.label}, n={today.n}) and has no losing streak: keep; the ten sessions "
-                                "are in the table")
-    return choose_step(strategy, conditions, ctx)
+    return NoStep(strategy, f"it traded today ({today.label}, n={today.n}) and has no losing streak: keep; the ten sessions "
+                            "are in the table")
 
 
 # --------------------------------------------------------------------------- 7. the seed, and the boot check
@@ -856,12 +1000,21 @@ def detect_hand_changes(previous: Mapping[str, Any] | None, current: Mapping[str
                         day: dt.date, at: dt.datetime) -> list[dict[str, Any]]:
     """Changes found by the day-over-day settings diff that have no ledger row of their own (a hand-run `config_sync --set` bypasses
     the ledger; this is the only enforcement of "a row before every change"). ``previous`` is the watched values at the last run
-    (``None`` on the first run: nothing can be said, and nothing is invented). A key that changed to a value some ledger row of
-    kind `setting`, `retro` or `auto` holds as `written` or `live` is documented. The rest are `hand` rows, direction from
-    `LOOSER_SIGN`, so the review never reverses them."""
+    (``None`` on the first run: nothing can be said, and nothing is invented). A key that changed to the value of the LATEST ledger
+    row of that key (kind `setting`, `retro` or `auto`, `written` or `live`) is documented. **Not any value an older row once wrote**
+    (fix round, S3: when he ran a step's own rollback line, 0.214 back to 0.2, the old value was in the ledger as the 19 Nov seed's
+    new value, so no `hand` row was written and the direction he turned away from stayed open). The rest are `hand` rows, direction
+    from `LOOSER_SIGN`, so the review never reverses them (:func:`protected_by_hand`), and :func:`reversals_by_hand` names the step
+    his change undid."""
     if previous is None:
         return []
-    have = {(r.key, r.new) for r in rows if r.state in ("written", "live") and r.kind in ("setting", "retro", "auto")}
+    latest: dict[str, tuple[dt.datetime, Any]] = {}
+    for r in rows:
+        if r.state not in ("written", "live") or r.kind not in ("setting", "retro", "auto"):
+            continue
+        stamp = r.written_at or r.proposed_at
+        if r.key not in latest or stamp >= latest[r.key][0]:
+            latest[r.key] = (stamp, r.new)
     out: list[dict[str, Any]] = []
     for key, new in current.items():
         if key not in previous or (previous[key] == new and type(previous[key]) is type(new)):
@@ -870,7 +1023,8 @@ def detect_hand_changes(previous: Mapping[str, Any] | None, current: Mapping[str
             strategy = key.removesuffix("_mode")
         else:
             strategy = strategy_of_key(key) or ""
-        if not strategy or any(k == key and type(v) is type(new) and v == new for k, v in have):
+        documented = latest.get(key)
+        if not strategy or (documented is not None and type(documented[1]) is type(new) and documented[1] == new):
             continue
         old = previous[key]
         out.append({
@@ -881,6 +1035,20 @@ def detect_hand_changes(previous: Mapping[str, Any] | None, current: Mapping[str
             "rollback": f"python -m tbot.storage.config_sync --set {key}={old!r}".replace("'", '"'),
             "evidence": {"label": "M", "found_by": "settings diff"}, "proposed_at": at, "by": "unknown", "day": day.isoformat()})
     return out
+
+
+def reversals_by_hand(rows: Iterable[LedgerRow], change: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """``(stepped change id, hand change id)`` for the step a hand change undid: the most recent `setting` step of the same key that
+    is `written`, `live` or `not_live` and whose NEW value is the value the hand change moved AWAY from. The script appends a
+    `reversed` event to it (that verdict was dead code before: nothing ever wrote the event), so the step counts as failed for its
+    window and is never proposed again there. At most one step, and none when no step wrote that value."""
+    old = change.get("old")
+    candidates = [r for r in rows if r.key == change.get("key") and r.kind == "setting" and r.state in ("written", "live", "not_live")
+                  and type(r.new) is type(old) and r.new == old]
+    if not candidates:
+        return []
+    latest = max(candidates, key=lambda r: (r.written_at or r.proposed_at, r.change_id))
+    return [(latest.change_id, str(change["change_id"]))]
 
 
 def auto_changes(table_rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:

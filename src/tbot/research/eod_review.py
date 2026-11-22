@@ -123,10 +123,15 @@ and is never "degraded" by itself."""
 SHADOW_STRATEGIES = ("opening_drive", "macd_rsi", "signal_desk")
 STRATEGIES = ("opening_drive", "long_term", "signal_desk", "macd_rsi")
 
-EXTRA_SHADOW_KEYS = (
-    "shadow_confidence_refusal_max_rows_per_day", "macd_rsi_cooloff_min", "macd_rsi_last_signal_min",
-)
-"""Shadow-only settings that are not in ``TUNABLE_KEYS`` but may still be tuned in shadow."""
+EXTRA_SHADOW_KEY_OWNERS = {
+    "shadow_confidence_refusal_max_rows_per_day": "opening_drive",
+    "macd_rsi_cooloff_min": "macd_rsi",
+    "macd_rsi_last_signal_min": "macd_rsi",
+}
+"""Shadow-only settings that are not in ``TUNABLE_KEYS`` but may still be tuned in shadow, each with the shadow strategy that
+OWNS it. The owner is a fact about the key, never about a label on a ledger row (the fix round of 22 Nov 2026, S1 and S2)."""
+
+EXTRA_SHADOW_KEYS = tuple(EXTRA_SHADOW_KEY_OWNERS)
 
 RISK_RULE_KEYS = frozenset({
     "capital", "capital_record_unknown", "daily_trading_budget", "deliveries_blackout_intraday",
@@ -166,6 +171,19 @@ def shadow_allow_list() -> frozenset[str]:
     for strategy in SHADOW_STRATEGIES:
         keys.update(TUNABLE_KEYS.get(strategy, ()))
     return frozenset(keys)
+
+
+def shadow_key_owner(key: str) -> str | None:
+    """The shadow strategy that OWNS ``key`` (the tuner's own table for a tunable key, :data:`EXTRA_SHADOW_KEY_OWNERS` for the
+    three extras), or ``None`` for any other key. A ledger row says which strategy it is about; this says which strategy the key
+    belongs to, and the two must agree (an applier that checked the mode of the strategy the row NAMES let a drive key labelled
+    `macd_rsi` through while `opening_drive_mode` was `act`)."""
+    from tbot.learning.tier_promotion import TUNABLE_KEYS
+
+    for strategy in SHADOW_STRATEGIES:
+        if key in TUNABLE_KEYS.get(strategy, ()):
+            return strategy
+    return EXTRA_SHADOW_KEY_OWNERS.get(key)
 
 
 PINNED_KEYS_THE_REVIEW_MAY_TUNE = {
@@ -209,7 +227,7 @@ def pinned_keys() -> frozenset[str]:
 def deny_list() -> frozenset[str]:
     """Settings no shadow hypothesis may name: every ``long_term_*`` key, everything in
     ``lab_gates.NEVER_LOOSENED``, every key a prod profile pins, floors or caps (all ``*_PINNED``
-    dicts, ``PROD_CEILINGS``, ``PROD_FLOORS``, ``DRIVE_PROD_FLOORS``) except the two named in
+    dicts, ``PROD_CEILINGS``, ``PROD_FLOORS``, ``DRIVE_PROD_FLOORS``) except the one named in
     :data:`PINNED_KEYS_THE_REVIEW_MAY_TUNE`, the risk rules' keys, ``learning_act_threshold`` and
     ``chart_cap``."""
     from tbot.config import DEFAULTS
