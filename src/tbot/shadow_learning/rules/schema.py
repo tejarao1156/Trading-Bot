@@ -583,6 +583,14 @@ def _exit(c: _Check, raw: Any, version: int = 1, base: str | None = None) -> dic
     return out
 
 
+def _oldest_version(exit_: Mapping[str, Any]) -> int:
+    """The oldest vocabulary version that can say what ``exit_`` says: the newest ``RUNG_SINCE`` among its rungs
+    (1 when none of them is newer than version 1)."""
+    rungs = exit_.get("rungs")
+    kinds = [r.get("kind") for r in rungs if isinstance(r, Mapping)] if isinstance(rungs, list) else []
+    return max([1, *(vocab.RUNG_SINCE.get(kind, 1) for kind in kinds)])
+
+
 def _floor_ride_rules(c: _Check, out: Mapping[str, Any], base: str | None) -> None:
     """What a ``floor_ride`` rung needs around it (vocabulary 2). It rides past the base's own take-profit, so
     the rule needs a ``target`` rung of ``"base"`` (R6 and the picker still read +15% as live does), it sells
@@ -921,6 +929,15 @@ def _validate(raw: dict[str, Any], frozen: FrozenConfig | None,
         else:
             risk = _risk(c, value)
     exit_ = _exit(c, node.get("exit"), file_version or 1, base) if "exit" in node else None
+    if file_version is not None and exit_ is not None:
+        needed = _oldest_version(exit_)
+        if file_version > needed:
+            # 22 Nov review, S5: the version is in the hash, so a v2 copy of a v1 rule would register beside it
+            # (two slots, two trials, one piece of evidence judged twice). The oldest version that can say what
+            # the file says is the only one accepted, as the template writes it.
+            c.bad("vocabulary", f"vocabulary {file_version} is more than this rule says: nothing in it needs "
+                  f"more than vocabulary {needed}, so write it as vocabulary {needed} (one rule has one hash; a "
+                  "copy under another version would be registered and judged twice)")
 
     # frozen config: written by the loop, never by hand. Rebuilt FIRST on a read-back, so that
     # everything below is judged against the freeze the rule was registered under and not

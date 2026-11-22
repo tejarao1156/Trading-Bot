@@ -85,12 +85,36 @@ def test_every_seed_kept_its_version_and_its_hash_across_a_registered_read_back(
     assert again.would_register is False and "duplicate" in again.refusal.reason
 
 
-def test_a_vocabulary_2_rule_with_no_new_rung_hashed_like_a_v1_rule(tmp_path):
+def test_a_vocabulary_2_copy_of_a_v1_rule_was_registered_as_a_second_rule(tmp_path):
+    """S5 of the 22 Nov review. A file that says vocabulary 2 and uses nothing newer than vocabulary 1 is the same
+    rule as its v1 original but hashed differently (the version is in the hash), so the store's duplicate check
+    (by hash) registered both: two observed slots, two trials, one piece of evidence judged twice. The oldest
+    version that can say what a file says is the only one accepted (``TEMPLATE_VOCABULARY``'s own principle)."""
     v1 = _ok(json.loads((SEED_DIR / "long_term@target20.json").read_text()), tmp_path)
     raw = json.loads((SEED_DIR / "long_term@target20.json").read_text())
     raw["vocabulary"] = 2
-    v2 = _ok(raw, tmp_path)
-    assert v2.data["vocabulary"] == 2 and v2.rule_hash != v1.rule_hash
+    reason = _refused(raw, tmp_path)
+    assert "vocabulary 2" in reason and "vocabulary 1" in reason and "one hash" in reason, reason
+    # and through the door the operator uses: the v1 rule is registered, its v2 copy is refused, not a duplicate
+    root, trials = tmp_path / "rules", write_trials(tmp_path, 3)
+    frozen = frozen_for_tests(tmp_path, live_seed_rows())
+    path = tmp_path / "v1.json"
+    path.write_text(json.dumps(json.loads((SEED_DIR / "long_term@target20.json").read_text())))
+    first = intake.submit_file(path, root=root, frozen=frozen, dead_families=real_dead_families(),
+                               trials_json=trials, now=NOW)
+    assert isinstance(first, store.Registration), getattr(first, "reason", "")
+    assert first.rule_hash == v1.rule_hash
+    path = tmp_path / "v2.json"
+    path.write_text(json.dumps({**raw, "rule_id": "long_term@target20_v2copy"}))
+    second = intake.submit_file(path, root=root, frozen=frozen, dead_families=real_dead_families(),
+                                trials_json=trials, now=NOW)
+    assert not isinstance(second, store.Registration), "the v2 copy of a v1 rule was registered"
+    assert len(store.registered_rules(root)) == 1
+
+
+def test_a_vocabulary_2_rule_that_uses_a_vocabulary_2_rung_was_refused_for_it(tmp_path):
+    """The control of the test above: a file that DOES use the newer rung keeps vocabulary 2."""
+    assert _ok(_arm(), tmp_path).data["vocabulary"] == 2
 
 
 def test_a_vocabulary_2_rule_registered_and_read_back(tmp_path):
