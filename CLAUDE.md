@@ -4736,6 +4736,125 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   `tests/test_the_gate_was_said_to_open_once_a_rule_passed_while_no_rule_can_carry_an_apply_key.py`
   (changed to the new text), `tests/test_rule_loop_report.py`.
 
+- **Opening-drive shadow arms: the drive's own ADX as a rule feature (vocabulary 3), one ADX arm and a paired
+  reader (DRIVE-ARMS, 22 Nov 2026); shadow only, record only; not locked to paper in code.**
+
+  **The operator's words (Eastern time, from the coordinator's hand-off of 22 Nov 2026 and the research brief
+  under it, which quote his messages; not re-checked against the session transcript by this build).**
+  22 Nov 2026, 13:04:53 ET: "do it in shqdow only do research on how we can enhace the rules make sure you
+  make no mistakes. do you any on this?" 13:07:08 ET: "make sure you look at previous chnages what you made
+  for this opening drive, and depending on it make changes to this. you go it right i want to make it work
+  good" 13:29:44 ET: "that shoukld work".
+
+  **Readings, said plainly.** (1) "do it in shadow only" is read as: no paper change, no order path,
+  `opening_drive_mode` stays `shadow`. (2) "look at previous changes ... and depending on it make changes" is
+  read as: the arms come from the record of past drive changes, and no arm repeats a change that already
+  failed. (3) "that shoukld work" is read as yes to ONE exception to the dead-family list: one ADX test,
+  `opening_drive@adx20`, threshold 20, never tuned. It is a reading: he wrote four words to a question that
+  offered that one test. (4) He has **not** decided: running the nightly loop, registering any rule, or a
+  puts-only arm. So this build registers nothing, runs no `register`, `nightly` or `replay`, writes nothing
+  under `~/.trading-bot`, and has no puts-only arm.
+
+  **The history finding (research brief, section 3).** Every past change to the drive was a bundle or a
+  reversal, and none was tested against a control (the 13 Oct 2026 bundle changed eight things in one
+  restart). Four candidates repeat a past change and are dropped, not built: a larger move threshold (0.30%
+  was the live value 14 Sep to 13 Oct, and he lowered it on his own words), a later start (`first_entry_min`
+  16 is the state before 5 Oct; he asked for the early start five times; both eras lost and the own record is
+  confounded with the quick-profit change), the chart-gate veto (the 13 Oct form, shipped as `record` the same
+  evening) and fewer fires (FRIDAY-MODE's one a day, reversed 28 Oct, with the host asleep and one own trade).
+  A fifth idea, fade a high-volume open, needs the unopened final year of tape: his call. Two arms are left:
+  the ADX test (never tried as a rule) and the fade arm `opening_drive@inverse` (registered 19 Nov 2026,
+  read here against the control). The design rules the history gives: one field an arm, an unchanged control,
+  a forward-only sample, a leave-one-session-out check, one way to split a window set.
+
+  **What changes.** (1) **Vocabulary 3 and `drive_adx5`** (`src/tbot/shadow_learning/rules/vocabulary.py`,
+  `features.py`, `schema.py`). A new bar feature: the opening drive's own ADX(14), `trend_strength_reading` on
+  the closed regular-session five-minute bars, the number the drive records as `od_adx`. It is NOT `adx5`
+  (the MACD/RSI strategy's `read_five` on gap-adjusted closes, unknown until 09:36). Measured, read only: the
+  ledger holds 451 `od_adx` rows (10 to 20 Nov); the feature computed on the loop's closed five-minute bars of
+  the recorded bars gives the same number on **451 of 451 rows, maximum difference 0.0** (the brief's
+  tolerance was 0.055). **Said plainly: from 09:31 to 09:35 the feature is the previous session's last ADX
+  value, as the drive's own record is** (`trend_strength_reading` does not refuse a stale newest bar), and 75%
+  of the drive's first fires are at 09:31. The feature is unknown (`None`, with its reason, never 0) when the
+  chart is too short, stale or holed or when `trend_strength_enabled` is off in the freeze. The dead-family
+  predicate `price_bar_regime_classifiers` covers it, so an ADX rule needs a stated reason. `VOCABULARY_VERSIONS`
+  is (1, 2, 3); `FEATURE_SINCE` says `drive_adx5` is version 3. **A file keeps the version it names:** a v1 or
+  v2 file that uses the feature is refused, a v3 file that needs nothing from v3 is refused (one rule, one
+  hash: S5 of the 22 Nov review, again), and every older rule keeps its version and hash (a test pins the
+  normalised body and the rule hash under a fixed freeze of all 21 seeds, computed on `973d15e3` before the
+  edit). A new vocabulary version is a trial, counted once by the one registration that needs it. (2) **The
+  seed `rules/seed/opening_drive@adx20.json`**, one field from `opening_drive@base`: one entry condition,
+  `drive_adx5 >= 20.0`. Origin `claude`, observed, no `paper_setting`, vocabulary 3. Threshold 20, one value,
+  not searched (the report's frozen primary cell, the middle of the grid; 15 and 25 are not tested). Its
+  stated reason names the dead family, quotes his 13:29:44 ET words and carries the S5 kill-rule sentence of the
+  other seeds. The seed folder is 22 files. (3) **The pre-registration**
+  `docs/research/opening-drive-arms-preregistration-2026-11-22.md`: the question; the family (K = 2: the ADX arm
+  and the fade arm; a third arm is a new pre-registration); the unit, a paired judged session; the 0.00 rule for
+  a judged session with no lot; the statistic (the loop's own studentised bootstrap-t p, 20,000 resamples, Holm
+  over K = 2); the five-part pass rule; the kill rules; the sha256 of the two rule files it fixes. (4) **The
+  paired reader** `src/tbot/research/od_arms.py` and `scripts/od_arms_report.py`: opens the loop's database
+  `mode=ro` (`query_only`), pairs the sessions of each arm with `opening_drive@base`, and prints the reading.
+  Under 30 paired sessions it prints a count and "insufficient". It writes nothing (no file, no row, no
+  setting). It is not loaded by the bot: a fresh interpreter that imports `tbot.app` loads neither the reader
+  nor any module of `tbot.shadow_learning.rules` (a test), and no order-path module reaches the reader. The
+  brief said the bootstrap seed is the first 8 bytes of a hash; `stats` refuses a seed of 2**32 or more and the
+  loop's own `gates.seed_for` takes 4 bytes, so the reader takes 4 (a finding against the brief). Twelve existing
+  tests changed, each with its reason: the ones that pinned "vocabulary 3 is unknown" now name 4, the ones that
+  counted 21 seed files, 10 observed seeds and 12 trials now count 22, 11 and 13, the option-by-option condition
+  test writes a feature in the version that feature needs, and the learner's dead-feature set now holds
+  `drive_adx5` (the learner may not split on it).
+
+  **What it cannot do, said plainly.** The loop has never run: there is no database, no LaunchAgent, and
+  `~/.trading-bot/rule_loop*` does not exist. Nothing here starts it. Until he says so there is no paired
+  record, and the first session that can count is the first one after both files are registered (Mon 23 Nov at
+  the earliest, replayed on the evening after it, once the bot has restarted). The replay is not the live
+  drive: no confidence gate, no repricing, no rich-expiry skip, ladder exits. The arms and the control share
+  all of that, so the difference is fair and the level is not the live level. Never pool the two.
+
+  **Not claimed.** Any edge. The brief's credences (opinion): the ADX arm 4%, the fade arm 2%, about 95% that
+  no arm passes; none is near the 70% rule of 16 Oct. That the loop's ADX gate equals the report's tape cell
+  (the tape used the underlying and a one-hour hold). That ADX 20 is the right threshold. That 30 sessions is
+  enough (it is the floor, not a proof; 134 windows would be needed to see +$10 a window). That the ADX split
+  of 10 to 20 Nov is a test: it was seen, so it is in-sample. That any change here restores real trading for the
+  drive. A pass, if it ever comes, is a hypothesis of kind S and changes nothing live.
+
+  **Shadow only; what still needs his word.** Nothing here reaches an order, a setting or paper. The
+  pre-registration and the seed are files; the reader reads. **Not locked to paper in code, said plainly:** the
+  feature, the reader and the seed have no setting, no `TBOT_*` variable and no profile check of their own;
+  what keeps the loop off real money is older and separate (`RULE_LOOP_PINNED` holds `rule_loop_enabled` off on
+  a prod profile). His words are still needed for: running the nightly loop (he installs the LaunchAgent, or
+  allows a session to run `python scripts/rule_loop.py nightly --max-sessions 1` each evening after 16:20 ET);
+  registering the control and the two arms (before the first session they should count, under one freeze);
+  and a puts-only arm (the brief advises no). A later live shadow-dial or paper change from a result is his
+  decision, with its own dated entry.
+
+  **Rollback.** No settings row. `git revert --no-commit` the commits of the branch `ll/p22-drive-arms`, newest
+  first: the commit of this entry (the newest of the branch; `git log -1 -- CLAUDE.md` names it), `35a235fa` (the
+  pre-registration), `030025b4` (the reader), `3cf841cb` (the seed), `9eaf4ad9` (vocabulary 3 and the feature).
+  Tried on a scratch clone of the branch (the tree equals the base `973d15e3` after the
+  run). Nothing to clear at deployment, no restart needed for the rules package (the bot does not load it);
+  the reader is a script. A registered `opening_drive@adx20` would be stale after a revert (its vocabulary is
+  gone): retire it first.
+
+  Files: `src/tbot/shadow_learning/rules/vocabulary.py`, `src/tbot/shadow_learning/rules/features.py`,
+  `src/tbot/shadow_learning/rules/schema.py`, `src/tbot/research/od_arms.py`, `scripts/od_arms_report.py`,
+  `rules/seed/opening_drive@adx20.json`, `rules/seed/NOTES.md`,
+  `docs/research/opening-drive-arms-preregistration-2026-11-22.md`. Tests:
+  `tests/test_rule_drive_adx_feature.py`, `tests/test_rule_vocabulary_3.py`, `tests/test_rule_drive_adx_arm.py`,
+  `tests/test_od_arms.py`, `tests/test_od_arms_cannot_reach_the_live_desk.py`,
+  `tests/test_opening_drive_arms_preregistration.py`, `tests/test_opening_drive_arms_claude_md_entry.py`; changed
+  with the reason: `tests/test_rule_schema.py`, `tests/test_rule_floor_ride_schema.py`, `tests/test_rule_seeds.py`,
+  `tests/test_rule_learner.py`.
+  Tests named after the mistake: `test_the_drive_adx_feature_differed_from_the_drives_own_reading`,
+  `test_the_adx_feature_was_unreadable_at_the_drives_first_fire`, `test_an_adx_rule_escaped_the_dead_family_check`,
+  `test_a_v2_file_used_a_v3_feature`, `test_a_registered_rule_hash_changed_after_vocabulary_3`,
+  `test_the_adx_arm_differed_from_the_control_in_more_than_one_field`,
+  `test_the_preregistration_was_changed_after_registration`,
+  `test_the_paired_reader_compared_an_arm_with_the_wrong_control`,
+  `test_a_no_lot_session_was_dropped_from_the_pair`, `test_a_degraded_session_was_paired`,
+  `test_one_session_carried_the_pass`, `test_a_pass_was_declared_below_30_sessions`,
+  `test_the_arm_report_wrote_under_the_live_data_dir`, `test_the_bot_loaded_the_arms_reader_or_the_rules_package`.
+
 - **Signal-desk what-if rows under the shared bar (DESK-SHADOW-BAR, 18 Nov 2026), paper account
   only, record-only.** The operator's words, 18 Nov 2026, Eastern time, copied from the session
   transcript. 14:18 ET: "and just try making the rules more lenient so that it trades will know
