@@ -6414,6 +6414,28 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   every 5 minutes while work is in progress. This is the standing format, not a one-off: the
   pattern proven across the 13 Nov overnight build and the LLM-console fix the same day.
 - Tests first, and every bug gets a regression test named after the mistake.
+- **Every feature: research first, then every gate (the operator's rule, 21-22 Nov 2026).** His words (Eastern time, copied
+  from the session transcript): 21 Nov 2026, 19:55:28 ET: "Before you start building each feature, do a detailed research
+  upstream and downstream."; 20:01:05 ET: "once ur confident start until all are done"; 22 Nov 2026, 12:00:48 ET: "if i am
+  good with this you do a research and u will be 100% sure befor eyou make any build right. same with all features?";
+  12:03:10 ET: "add this to rules this has to work for all features". The steps, for every feature and every change to code
+  that the bot or the model sidecar loads:
+  1. **One research brief per feature**, `docs/audit/research/<feature>-<date>.md`: the problem; the evidence with file and
+     line; upstream and downstream (the writer of each input and its cycle, every reader and where it is seen, what happens
+     across a restart, which venue); the exact files and tests; test names written after the mistake; the risks; what is
+     not claimed. It ends with `confident: yes` or `confident: no` and the open questions.
+  2. **No code before `confident: yes`.** A `confident: no` goes to the operator as plain questions, never as a guess.
+  3. Tests first, the build in its own worktree.
+  4. An adversarial review, then a fix round.
+  5. An independent verifier who runs the code and puts known defects back to prove that each named test fails (mutants).
+     A fix round runs every import-closure guard again.
+  6. The full suite on the exact commit that goes live.
+  7. Go-live only while the book is flat, outside 09:30 to 16:00 ET on a trading day and outside 05:45 to 06:15 ET, with a
+     rollback branch, a blue-green boot check and a boot check after the restart. A paper setting still needs his word,
+     one setting at a time.
+  **A reading, said plainly:** "100% sure" is read as: nothing is built before its brief says `confident: yes`, and
+  nothing goes live before the verifier passes. The gates find defects; they do not prove that none is left (section 8).
+  A change to text only (a comment, a doc, a log sentence no reader parses) needs no brief: that is a reading, not his word.
 - Run the code against live data before believing it works. Five real bugs in
   this repository were invisible to review and obvious on the first live run.
 - Verify facts against primary sources rather than memory. Recalled figures have

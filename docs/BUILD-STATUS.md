@@ -666,3 +666,48 @@ Where the rest is: [finished work](audit/archive/COMPLETED.md) · [everything st
   and mirror tests passed). Ledger backup `~/tbot-wt/ledger-backups/tbot-20261122-0907.sqlite3` (integrity ok, schema 23). Two stray
   files of the row-19 verifier (plant_fixA.json, plant_fixB.json, simulation output) were moved out of the main checkout to
   `~/tbot-wt/stray-2026-11-22/`.
+- **Sun 22 Nov 2026, 09:12:02 ET: GO-LIVE RECORD, wave 3 of the 20-21 Nov night build is live** (W3-CAL, W3-PAGE, W3-R17,
+  W3-LEARN, W3-REVIEW, W3-SCHEMA, W3-HELDREAD, W3-DRIVELOCK, W3-MONEY-A, W3-MONEY-B, join fixes F to M, and their CLAUDE.md
+  entries), under the go of 20 Nov 22:06:19 ET, the standing words of 23:56:30 ET, "continue and start on items now" / "go" (21 Nov,
+  about 23:3x ET) and his words of 22 Nov 02:29:56 ET. Full suite on the join head `6119d041`: 22,529 passed, 0 failed. Docs commit
+  `a97625df`; `base_tsla` fast-forwarded `04a39e66` -> `a97625df` at 09:09:58 ET. Blue-green on 8799 PASSED 09:11:42 ET (2 cycles,
+  Webull armed, replay ok, 16/16 endpoints 200; its log, 0 Traceback and 0 ERROR, kept as `~/tbot-wt/bg-1122-wave3.log`). Restart by
+  `launchctl kickstart -k` at 09:12:02 ET (14:12:02 UTC) while flat (0 positions on `/api/positions` and `/api/data/positions`; Sunday,
+  market closed); new PID 86395. Boot: 0 Traceback, 0 ERROR, 0 CRITICAL; schema v24 (WARNING "strategy_parameter_candidate rebuilt
+  with the contract in its unique key; 0 row(s) kept"); the v24 table and column are held back from the shared Postgres until his yes
+  (line 69); 192 fills replayed, cash $3,280.57, 0 open; `long_term: one side ON` (R22), `gate-first record ON`, `entry read ON,
+  read_resend.`; held read act; fast lane ON; drive lock: opening_drive judged at 31 graded windows (10 right), refused, 0.19 against
+  the 0.33 bar, no lock ERROR; no "no in-cycle reader" ERROR. The 15 boot WARNINGs are the kinds of the 06:00 boot, except the new
+  R17 same-day wording and the one-time v24 line. 2 cycles by 09:14 ET. 20 of 20 API routes 200 (slowest `strategy_boxes` 1.34 s).
+  **long_term version mark (CLAUDE.md line 62), done once:** version 3, started 2026-11-22T14:12:02Z (the restart instant), written
+  09:13:22 ET with the bot's own `tier_promotion.bump_parameter_version`; the v2 row (GR-5, 19 Nov 11:18:23 UTC) stays. Do NOT run
+  it again. Sidecar restarted on the new code 09:13:37 ET, PID 87364 (old PID 16088 stopped by TERM). **Rollback branch:
+  `ll/w3-rollback-1122` (`d39be3d9`)**: its code equals `04a39e66` (wave 2), docs and CLAUDE.md of `a97625df` kept (so CLAUDE.md
+  text tests may fail on that tree); `git merge --ff-only ll/w3-rollback-1122` on base_tsla, then a restart. The v24 schema and the
+  v3 version row stay; old code over a v24 ledger cannot write parameter candidates (W3-SCHEMA). **Pushed to GitHub 09:14:42 ET**:
+  `base_tsla` 04a39e66..a97625df (fast-forward, 148 commits; secret scan clean, 4 false matches of `sk-` inside "desk-signal_desk")
+  and the new branch `ll/w3-rollback-1122`. **First session to watch (Mon 23 Nov):** the line `entry read (read_resend): ...` and
+  `meta.long_term.entry_read` on the first allowed long_term entry; R22 refusals; the gate-first records; the daily review's one run
+  after the close; opening_drive stays refused.
+- **Sun 22 Nov 2026, 11:45:46 ET, safe stop (his words about 11:45 ET: "i am am turning off i will ask you to safe stop and you can continue
+  once done").** Read as: stop all work now; he turns the laptop off; resume only when he is back and says go. Nothing of the build was
+  running (0 tests, 0 agents, 0 wait loops). Bot PID 86395 on `a97625df`, flat (0 positions), market closed; it stops with the shutdown
+  and the LaunchAgent starts it again at login. The model sidecar (PID 87364) does not restart by itself after a reboot: start it by hand
+  at the resume (no startup job yet, his action). The status helper (heartbeat) was stopped. Next on the resume, after his go: check the
+  boot (HEAD `a97625df`, 0 ERROR), start the sidecar, then rows 135 (research: an opening rule for long_term) and 137 (dashboard part 2).
+- **Sun 22 Nov 2026, 11:46:45 ET, the safe stop above is withdrawn.** His words: "when i am gng out i will tell you to do safe stop then you
+  can do it". The 11:45 entry was my misreading: he had not gone out. The bot and the sidecar were never stopped; the status helper
+  was restarted. Work waits for his approval of the 8 questions ("once i approve it you can start", 11:4x ET), then rows 135 and 137.
+- **Sun 22 Nov 2026, item 1 of the 8 and a new feature, his words (copied from the session):** asked about item 1 (row 159), he wrote:
+  "what do you think it is good and do you take the previous chnages into consifderation aswell so that you understand what chanegs you
+  made previously depeling on it and you can check how market performed if that st=rategy is working or not if working good else if not
+  worked and you already made that change and it didnt work you can try in a diffeent way. and if a rule is working and making money never
+  mess it." Shown what is built and two gaps (a loosening is judged "worked" when the strategy traded, not when it made money; a strategy
+  in profit can still be stepped after three losing days), and asked "Item 1: yes" and "the proposal: add it", he wrote: "that looks good.
+  if i am good with this you do a research and u will be 100% sure befor eyou make any build right. same with all features?"
+  **Readings, said plainly:** item 1 = keep as built (`rule_review.TRIAL_ROWS_PROTECTED_FOR_EVER` stays False: his named changes are
+  protected for ever, the 18 Nov trial rows get the 10-session window). The proposal is approved as a new feature, research first:
+  (a) a daily-review change is also judged by money (the net of the trades after it against before, with a noise label; a change whose
+  trades lose money counts as "did not work", so a different step is tried); (b) a shadow strategy in profit over its last 10 sessions is
+  not stepped, even after three losing days (this amends rule 6 of `docs/rules-daily/README.md`, his 21 Nov 19:44:20 ET words, by his
+  newer words). Shadow only; no paper setting. Research brief first ("confident: yes" before any build), then every gate.
