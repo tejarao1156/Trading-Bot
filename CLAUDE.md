@@ -6060,8 +6060,9 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
 
   **Rollback.** No settings row, no bot restart. `T_STAR` and `MIN_SIDE_WINDOWS` set high are NOT a rollback. Revert the commits newest first, the order
   applied to a throwaway clone of the head of this build (it applied with no conflict and the files it names were the text of the money head
-  `50e21006` afterwards, the new files gone): `git revert --no-commit e28db52a 5fd494c3 22d4a202 3cbeb558 1400788a 7629390b a130962f 441a6094`. (`5fd494c3` pins the
-  money entry's own revert test at the money head, so it goes with the group; the freeze file and the ledger rows stay, and the old code reads neither.)
+  `50e21006` afterwards, the new files gone): `git revert --no-commit 1eea825c e28db52a 5fd494c3 22d4a202 3cbeb558 1400788a 7629390b a130962f 441a6094`. (`5fd494c3` pins the
+  money entry's own revert test at the money head, so it goes with the group; the last commit adds two review scripts to the reviewed readers of the
+  `long_term` outcomes guard; the freeze file and the ledger rows stay, and the old code reads neither.)
   **Deployment:** none for the bot (a script). The next "run the checks" writes the new day file. Nothing to clear. The proposed skill text is in
   `hunks/daily-review-SKILL.md`; the skill file is git-ignored and the coordinator copies it.
 
