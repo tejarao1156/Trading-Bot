@@ -56,6 +56,9 @@ __all__ = [
     "HELD_WATCH_MODES",
     "HELD_WATCH_RANGES",
     "HELD_WATCH_ROLLBACK",
+    "LONG_TERM_ENTRY_READ_MODES",
+    "LONG_TERM_ENTRY_READ_PINNED",
+    "LONG_TERM_ENTRY_READ_ROLLBACK",
     "LONG_TERM_GATE_FIRST_PINNED",
     "LONG_TERM_GATE_FIRST_ROLLBACK",
     "LONG_TERM_ONE_SIDE_PINNED",
@@ -1874,6 +1877,19 @@ DEFAULTS: dict[str, Any] = {
     # at False. Rollback is one row to SET, not clear: `long_term_gate_first_shadow_enabled` false
     # (`LONG_TERM_GATE_FIRST_ROLLBACK`; `standing_rollback_rows` keeps it), then a restart. The key is NEW.
     "long_term_gate_first_shadow_enabled": True,
+    # --- LONG-TERM-ENTRY-READ (wave 3, plan row 16; L-C1 and L-C2) --- the price a `long_term` entry
+    # is struck at. `off`: the chain row's ask, as before this feature. `shadow`: the contract is read
+    # once before an entry and the fresh price is RECORDED (`meta.long_term.entry_read`), nothing is
+    # decided on it. `read`: the entry limit is the ask of a fresh read of the contract and every risk
+    # rule judges that price again. `read_resend` (the paper default): the same, and a CONFIRMED
+    # zero-fill cancel is sent once more, at a new fresh price, when the cycle and the venue's
+    # order-detail window leave room. Paper only, and enforced: `LONG_TERM_ENTRY_READ_PINNED` holds a
+    # prod profile (or any real-money venue's credentials) at `off`. The way BACK is `off`
+    # (`LONG_TERM_ENTRY_READ_ROLLBACK`; `read` switches the re-send off alone and is a step down, not the
+    # way back); one row to SET, not clear, then a restart: the mode is read once at boot. A row at any
+    # value but the default is kept by `standing_rollback_rows`, because deleting it re-seeds the
+    # default. An unreadable value reads `off`, never the nearest mode. The key is NEW.
+    "long_term_entry_read_mode": "read_resend",
     # --- TIER-PROMOTION (5 Nov 2026) --- docs/audit/research/dashboard-and-shadow-learning-
     # redesign-2026-11-05.md section 6. The operator: "right now one thing is working good
     # [long_term], so you'll be having that in the ... paper money, apart from it, everything
@@ -3323,6 +3339,35 @@ A row to **keep**, not to clear: the built-in default (``True``) is the paper de
 re-seeds ``True``. The key is NEW. :func:`standing_rollback_rows` names it. Then a restart.
 """
 
+LONG_TERM_ENTRY_READ_MODES: tuple[str, ...] = ("off", "shadow", "read", "read_resend")
+"""The values ``long_term_entry_read_mode`` may hold, from ANY source (LONG-TERM-ENTRY-READ, wave 3, plan row 16).
+
+Declared once and read by every door: ``config_table.FORMATS`` (a settings row), the environment door
+(``TBOT_LONG_TERM_ENTRY_READ_MODE``), the prod pin, the engine and the Switches page (``web.api._mode_legal``).
+``off`` first, always (the page's own test uses the first value as its "wrong spelling" probe). A word that is
+none of the four is NEVER read as the nearest one: it reads ``off``, the reading that changes nothing.
+"""
+
+LONG_TERM_ENTRY_READ_PINNED: dict[str, Any] = {"long_term_entry_read_mode": "off"}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (LONG-TERM-ENTRY-READ, wave 3).
+
+Pricing an entry off a fresh read, and sending it once more after a cancel, is the paper account's own
+decision and rests on no measured edge. A prod profile (or any real-money venue's credentials) runs it OFF at
+every door (a ``TBOT_*`` line, a settings row and the boot's own path), judged by exact string equality so a
+``True``, a number or ``Read_Resend`` does not slip by. A separate dict from :data:`PROD_PINNED`, as
+:data:`HELD_READ_PINNED` is. :func:`enforce_profile` applies it after the environment AND after the settings
+table.
+"""
+
+LONG_TERM_ENTRY_READ_ROLLBACK: dict[str, Any] = {"long_term_entry_read_mode": "off"}
+"""The one row that puts the entry back exactly as it was (LONG-TERM-ENTRY-READ): ``off``, then a restart.
+
+A row to **keep**, not to clear: the built-in default is ``read_resend``, so deleting the ``off`` row re-seeds
+it and silently undoes the rollback. The key is NEW, so no old default can have seeded a stale ``off``. ``read``
+(the re-send off alone) and ``shadow`` (record only) are step-downs, not the way back, and are kept the same way
+by :func:`standing_rollback_rows`.
+"""
+
 PAPER_LOSS_HALTS_PINNED: dict[str, Any] = {"paper_loss_halts_enabled": True}
 """Keys a PROD profile runs at exactly this value, whatever any source says
 (PAPER-LOSS-HALTS-OFF, 18 Nov 2026).
@@ -4149,6 +4194,15 @@ def _refuse_meaningless(env_name: str, key: str, value: Any) -> Any:
             return normal
         why = f"is not one of {list(HELD_READ_MODES)}"
         replacement = "off"
+    elif key == "long_term_entry_read_mode":
+        # LONG-TERM-ENTRY-READ: an unreadable mode is NEVER read as the nearest real one. It is refused
+        # at ERROR and the entry is priced as it was before the feature (`off`), not `read_resend` (the
+        # shipped default) and not `read`.
+        normal = str(value).strip().lower()
+        if normal in LONG_TERM_ENTRY_READ_MODES:
+            return normal
+        why = f"is not one of {list(LONG_TERM_ENTRY_READ_MODES)}"
+        replacement = "off"
     elif key == "held_watch_mode":
         # Two spellings are real and `act` is not one of them (HELD-WATCH-A). An unreadable mode
         # is read as OFF -- the loop as it was -- never as `publish`: a value the operator typed
@@ -4443,6 +4497,14 @@ def standing_rollback_rows(config: Mapping[str, Any],
                       if k in rows and type(rows[k]) is str and rows[k] == v)
     if type(rows.get("held_read_mode")) is str and rows["held_read_mode"] == "shadow":
         kept |= frozenset({"held_read_mode"})
+    # LONG-TERM-ENTRY-READ (wave 3, plan row 16): the way back is one row (`off`), a NEW key with no stale
+    # seeded copy. The built-in default is `read_resend`, so a bare `--apply` would delete an `off`, `shadow`
+    # or `read` row and re-seed the default under the operator's choice: all three are kept. A string only,
+    # judged by exact equality, so `Off` or a number is not the operator going back.
+    if (type(rows.get("long_term_entry_read_mode")) is str
+            and rows["long_term_entry_read_mode"] in LONG_TERM_ENTRY_READ_MODES
+            and rows["long_term_entry_read_mode"] != DEFAULTS["long_term_entry_read_mode"]):
+        kept |= frozenset({"long_term_entry_read_mode"})
     # S-C11 (20 Nov 2026): the deliberate shadow rows, each at the value the operator chose. Not a
     # rollback; kept for the same two reasons: said as deliberate, never advised for clearing, and
     # left alone by a bare `--apply`.
@@ -4846,6 +4908,15 @@ def enforce_profile(cfg: dict[str, Any],
                     "prod: %s=%r is the paper account's held-contract read; using %r. Selling "
                     "a held lot off a read the chain scan did not produce is paper-only",
                     key, cfg[key], pinned)
+                cfg[key] = pinned
+        # LONG-TERM-ENTRY-READ (wave 3, plan row 16): pricing a `long_term` entry off a fresh read and
+        # sending it once more after a cancel is the paper account's own decision. A prod profile (or any
+        # real-money venue's credentials) runs it OFF at every door, judged by exact string equality.
+        for key, pinned in LONG_TERM_ENTRY_READ_PINNED.items():
+            if key in cfg and not (type(cfg[key]) is str and cfg[key] == pinned):
+                log.warning(
+                    "prod: %s=%r is the paper account's entry read; using %r. Pricing an entry off a "
+                    "fresh read, and sending it once more, is paper-only", key, cfg[key], pinned)
                 cfg[key] = pinned
         # R17-SAME-DAY (19 Oct 2026): opening R17's earnings blackout to same-day trades is the
         # paper account's own decision and rests on no measurement. A prod profile (or any

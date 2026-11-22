@@ -67,16 +67,26 @@ class HeldReader:
     ``limiter`` the builder's own option-snapshot limiter; ``max_age_s`` the exits' own fresh-bid
     bound (``ExitRules.trail_max_quote_age_s``): a quote whose venue stamp is older than that on
     arrival is a gap, not a mark, so it is never offered to a sale.
+
+    ``hold_reason`` and ``snapshot`` are the two calls the read makes on ``reader``. By default they are the
+    reader's own ``held_hold_reason`` and ``held_snapshot`` (the exit-side read). The ENTRY read passes the
+    reader's ``entry_hold_reason`` and ``entry_snapshot`` instead (LONG-TERM-ENTRY-READ, fix round of 22 Nov
+    2026, review S2): the same request, but a gate that yields to every open breaker and a failure bookkeeping
+    that never touches the held path, so a failed entry read cannot hold the next cycle's stop and target read.
     """
 
     def __init__(self, reader: Any, limiter: _Limiter, *, max_age_s: float,
                  wall_clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic,
+                 hold_reason: Callable[[], str | None] | None = None,
+                 snapshot: Callable[[list[str]], Any] | None = None) -> None:
         self._reader = reader
         self._limiter = limiter
         self._max_age_s = float(max_age_s)
         self._wall_clock = wall_clock
         self._clock = clock
+        self._hold_reason = hold_reason
+        self._snapshot = snapshot
 
     def __call__(self, symbols: Iterable[str]) -> HeldReadResult:
         try:
@@ -93,10 +103,14 @@ class HeldReader:
         # guard (CAP-9) sees an attribute reference and cannot see a string, so the two reader
         # methods this call exists for would read as having no caller.
         reader = self._reader
-        if not (hasattr(reader, "held_hold_reason") and hasattr(reader, "held_snapshot")
-                and callable(reader.held_hold_reason) and callable(reader.held_snapshot)):
+        hold_reason, snapshot = self._hold_reason, self._snapshot
+        if hold_reason is None and hasattr(reader, "held_hold_reason") and callable(reader.held_hold_reason):
+            hold_reason = reader.held_hold_reason
+        if snapshot is None and hasattr(reader, "held_snapshot") and callable(reader.held_snapshot):
+            snapshot = reader.held_snapshot
+        if hold_reason is None or snapshot is None:
             return HeldReadResult(skipped="the reader has no held read path")
-        why = reader.held_hold_reason()
+        why = hold_reason()
         if why is not None:
             return HeldReadResult(skipped=why)
         # One request, never two. The paper account holds a handful of lots at most and the
@@ -113,7 +127,7 @@ class HeldReader:
         # nothing below may fail in a way that forgets this send.
         self._limiter.record(at)
         t0 = self._clock()
-        got = reader.held_snapshot(batch)
+        got = snapshot(batch)
         latency_ms = max(0.0, (self._clock() - t0) * 1000.0)
         received_at = self._wall_clock()
         reads: dict[str, HeldRead] = {}

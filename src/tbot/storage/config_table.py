@@ -69,6 +69,7 @@ from tbot.config import (
     HELD_WATCH_ACT_REFUSAL,
     HELD_WATCH_MODES,
     HELD_WATCH_RANGES,
+    LONG_TERM_ENTRY_READ_MODES,
     LONG_TERM_RANGES,
     MACD_RSI_RANGES,
     MACD_RSI_WATCH_RANGES,
@@ -253,6 +254,11 @@ FORMATS: dict[str, tuple[Callable[[str], bool], str]] = {
     # other spelling ("Act", "on", "publish") is refused, never read as the nearest mode; `off` is
     # the documented way back and a legal row. `enforce_profile` pins a prod profile to `off`.
     "held_read_mode": (lambda v: v in HELD_READ_MODES, '"off", "shadow" or "act"'),
+    # LONG-TERM-ENTRY-READ (wave 3, plan row 16): four modes, exact lower case. A row of any other
+    # spelling ("Read", "on") is refused, never read as the nearest mode; `off` is the documented way
+    # back and a legal row. `enforce_profile` pins a prod profile to `off`.
+    "long_term_entry_read_mode": (lambda v: v in LONG_TERM_ENTRY_READ_MODES,
+                                  '"off", "shadow", "read" or "read_resend"'),
     "held_watch_mode": (
         lambda v: v in HELD_WATCH_MODES,
         f'"off" or "publish" -- {HELD_WATCH_ACT_REFUSAL}: "act" is reserved for the engine acting '

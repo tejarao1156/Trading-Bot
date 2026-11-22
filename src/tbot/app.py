@@ -181,6 +181,7 @@ from tbot.learning.desk_shadow_bar_boot import report_desk_shadow_bar
 from tbot.learning.drive_lock_boot import report_drive_lock
 from tbot.learning.earned import earned_confidence
 from tbot.learning.long_term_entry_boot import (
+    report_long_term_entry_read,
     report_long_term_gate_first,
     report_long_term_one_side,
 )
@@ -9553,6 +9554,11 @@ def _refusal_code(err: str) -> str:
         return "LOSING_STREAK_HALT"
     if "forbids opening" in err:
         return "LEVEL_SHUT"
+    if err.startswith("ENTRY READ FAILED"):
+        # LONG-TERM-ENTRY-READ (wave 3): a fault in OUR code on the entry read's path (the read stage, or the
+        # rules on the fresh quote). Not an exit finding: it must never start with a stuck-exit stem of the page
+        # (`HELD READ`, `EXIT NOT ...`). A step that failed.
+        return "STAGE_ERROR"
     if err.startswith("ingest over budget"):
         return "INGEST_SLOW"
     if err.startswith("VENUE FILL"):
@@ -11320,6 +11326,46 @@ def _build_held_reader(config: dict, builder: WebullChainBuilder | None, quotes:
     except Exception:
         log.exception("could not build the held-contract reader; the exit stage prices off the "
                       "chain book alone")
+        return None
+
+
+def _build_entry_reader(config: dict, builder: WebullChainBuilder | None, quotes: Any,
+                        exit_rules: ExitRules, *, read_only: bool) -> HeldReader | None:
+    """The in-cycle reader a ``long_term`` ENTRY is priced off, handed to the engine as ``entry_reads``, or
+    ``None`` (LONG-TERM-ENTRY-READ, wave 3, plan row 16).
+
+    A SECOND :class:`HeldReader` over the same Webull reader and the SAME option-snapshot window the scan, the
+    watch and the held read count on, so a request spent here is counted where every other request is. It is
+    built apart from :func:`_build_held_reader` on purpose: it must not depend on ``held_read_mode`` (a host
+    that rolled the exit read back to ``off`` still prices its entries), and the exit-side reader, its boot
+    line and the Sell fast lane stay exactly as they were.
+
+    ``None`` for mode ``off`` (a prod profile or any real-money credential forces ``off`` upstream, in
+    ``enforce_profile``, and this checks the profile again, exactly), for a reporting process beside a live
+    service, for a build with no Webull chain builder or no Webull reader, and for a reader or a builder
+    without the pieces the read needs. Never raises.
+    """
+    try:
+        mode = config.get("long_term_entry_read_mode")
+        if (type(mode) is not str or mode not in ("shadow", "read", "read_resend")
+                or config.get("profile") != "paper" or read_only
+                or builder is None or quotes is None):
+            return None
+        limiter = getattr(builder, "_snapshot_limiter", None)
+        if (limiter is None or not callable(getattr(limiter, "remaining", None))
+                or not callable(getattr(limiter, "record", None))
+                or not callable(getattr(quotes, "entry_snapshot", None))
+                or not callable(getattr(quotes, "entry_hold_reason", None))):
+            log.error("entry read: the Webull reader or the chain builder lacks what the in-cycle read "
+                      "needs; it is OFF this boot")
+            return None
+        # The entry read's OWN path on the shared reader (review S2 of 22 Nov 2026): it yields to every open
+        # breaker and its failures never touch the held path, so a failed entry read cannot hold the next
+        # cycle's stop and target read. Attribute references, so the dead-symbol guard sees the two callers.
+        return HeldReader(quotes, limiter, max_age_s=float(exit_rules.trail_max_quote_age_s),
+                          hold_reason=quotes.entry_hold_reason, snapshot=quotes.entry_snapshot)
+    except Exception:
+        log.exception("could not build the entry reader; a long_term entry is priced off the chain row")
         return None
 
 
@@ -13380,6 +13426,12 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                                      read_only=read_only)
     _report_held_read(config, _built_in, _settings_rows, _merged_env, held_reader,
                       builder_present=webull_chain_builder is not None, read_only=read_only)
+    # LONG-TERM-ENTRY-READ (wave 3, plan row 16): the reader a long_term entry is priced off (a second
+    # HeldReader on the same window), and its boot line. Never raises.
+    entry_reader = _build_entry_reader(config, webull_chain_builder, measured_quotes, exit_rules,
+                                       read_only=read_only)
+    report_long_term_entry_read(config, _built_in, _settings_rows, _merged_env,
+                                reader_built=entry_reader is not None, read_only=read_only)
     # N16: the Sell fast lane's own boot line (ON, or OFF and why), right after the read it depends on.
     _report_manual_close_fast_lane(config, _built_in, _settings_rows, _merged_env,
                                    reader_present=held_reader is not None, read_only=read_only,
@@ -13426,6 +13478,11 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # chain quote. `None` (mode `off`, a prod profile, a reporting process, no Webull reader)
         # leaves the exit stage exactly as it was.
         held_reads=held_reader,
+        # LONG-TERM-ENTRY-READ (wave 3, plan row 16): the second reader, for a long_term ENTRY. `None` (mode
+        # `off`, a prod profile, a reporting process, no Webull reader) leaves the entry exactly as it was.
+        # The book source the read is allowed for is the Webull chain's own name: the engine may not import it.
+        entry_reads=entry_reader,
+        entry_read_book_source=WEBULL_CHAIN_SOURCE_NAME,
         # PROFIT-TURN: the closed 1-minute bars the chart-reading exit reads -- the Webull bar
         # book the opening drive already reads (`drive_input`), asked at the exit stage's own
         # clock, and only while that book is the one that DECIDES (mode `on`): in `shadow` it
