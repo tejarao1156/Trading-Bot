@@ -80,7 +80,7 @@ def test_a_bare_apply_cleared_a_deliberate_shadow_row():
 def test_the_same_key_at_another_value_is_still_a_stale_warning(caplog, tmp_path):
     env = {"TBOT_DATA_DIR": str(tmp_path)}
     base = load_config(env)
-    other = {"macd_rsi_rsi_low": 40.0}              # not the acknowledged 45.0
+    other = {"macd_rsi_rsi_low": 40.0}              # not the acknowledged 44.3 (45.0 until 21 Nov 2026, 19:00:26 ET)
     assert "macd_rsi_rsi_low" not in acknowledged_shadow_rows(other)
     accepted, _ = validate_overlay(dict(other), base)
     with caplog.at_level(logging.DEBUG):
@@ -94,6 +94,33 @@ def test_a_value_of_another_type_is_not_the_acknowledged_one(wrong):
     value, _ = wrong
     assert "macd_rsi_rsi_low" not in acknowledged_shadow_rows({"macd_rsi_rsi_low": value})
     assert "news_cluster_enabled" not in acknowledged_shadow_rows({"news_cluster_enabled": 0})
+
+
+def test_an_int_equal_to_an_acknowledged_float_was_acknowledged():
+    """``55 == 55.0`` in Python. The 44.3 of ``macd_rsi_rsi_low`` has no int that equals it, so the int case above
+    no longer shows the type check by itself (join fix B, 21 Nov 2026); this one does, on a key whose acknowledged
+    value is a whole float."""
+    assert ROWS["macd_rsi_rsi_high"] == 55
+    assert "macd_rsi_rsi_high" not in acknowledged_shadow_rows({"macd_rsi_rsi_high": 55})
+    assert "macd_rsi_rsi_high" in acknowledged_shadow_rows({"macd_rsi_rsi_high": 55.0})
+
+
+def test_the_rsi_low_row_moved_to_44_3_on_his_yes_and_45_is_stale_again():
+    """21 Nov 2026, 19:00:26 ET: "Okay, I approve 1. For the second question, I didn't understand it. and 12.
+    Okay, you can do it." His line 12 moved ``macd_rsi_rsi_low`` from 45 to 44.3. The table says so with the
+    words and the time, the new value is a valid setting inside its bounds, and a row still at 45 is not
+    acknowledged any more (it is a stale row to the boot until ``config_sync --set macd_rsi_rsi_low 44.3``)."""
+    from tbot.storage.config_table import BOUNDS
+
+    value, reason = ACKNOWLEDGED_SHADOW_ROWS["macd_rsi_rsi_low"]
+    assert value == 44.3 and type(value) is float
+    assert "21 Nov 2026" in reason and "19:00:26 ET" in reason
+    assert "Okay, I approve 1." in reason and "Okay, you can do it." in reason
+    low, high = BOUNDS["macd_rsi_rsi_low"]
+    assert low <= value <= high
+    base = load_config({})
+    assert "macd_rsi_rsi_low" in acknowledged_shadow_rows({"macd_rsi_rsi_low": 44.3}, base)
+    assert "macd_rsi_rsi_low" not in acknowledged_shadow_rows({"macd_rsi_rsi_low": 45.0}, base)
 
 
 def test_every_acknowledged_key_is_a_real_setting_with_a_different_default_and_a_reason():

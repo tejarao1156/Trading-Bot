@@ -1449,7 +1449,11 @@ def test_the_macd_rsi_paper_values_were_called_the_defaults_when_paper_runs_six_
 
     rows = {k: v for k, (v, reason) in cfg.ACKNOWLEDGED_SHADOW_ROWS.items()
             if k.startswith("macd_rsi_") and "14:19" in reason}
-    assert rows == {"macd_rsi_rsi_low": 45.0, "macd_rsi_rsi_high": 55.0, "macd_rsi_adx_flat": 5.0,
+    # Join fix B of the wave-2 join (21 Nov 2026): `macd_rsi_rsi_low` moved from 45 to 44.3 on the operator's words of
+    # 19:00:26 ET (his line 12), so its reason now names the 21 Nov decision and the 18 Nov 14:19 ET row it replaces. The
+    # other five rows are the 18 Nov 14:19 ET rows as before. The ENTRY text below still says 45 until the CLAUDE.md step
+    # of the wave-2 join rewrites it; edit the words below in that step, with the new value.
+    assert rows == {"macd_rsi_rsi_low": 44.3, "macd_rsi_rsi_high": 55.0, "macd_rsi_adx_flat": 5.0,
                     "macd_rsi_cooloff_min": 0.0, "macd_rsi_last_signal_min": 385.0, "macd_rsi_max_fires_per_day": 15}
     entry = NIGHT["five"]
     for words in ("The values above are the built-in defaults. Paper runs six lenient rows over them, set by "
