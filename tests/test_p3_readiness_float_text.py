@@ -97,3 +97,38 @@ def test_the_deflation_note_survived_the_rewrite():
 
     text = " ".join(_served(1000.0, 2000.0)["notes"])
     assert f"{len(promotion.ALL_PATHS)} trials" in text and "not corrected for the rule changes" in text, text
+
+
+# ================================================================================ F3 of the review
+def test_an_unknown_capital_record_was_called_the_float_in_force():
+    """`capital_record_unknown` is set at boot when the capital table could not be read: the book was built WITHOUT its
+    events, so a deposit may be missing. `_effective_float` then falls back to the setting, the two numbers are equal,
+    and the note said "which is also the float in force": a claim nobody checked. It says the float could not be
+    confirmed."""
+    refl, entries = _sixty_sessions()
+    state = _desk(refl, entries, capital=1000.0, n_trials=1)
+    state.config["capital_record_unknown"] = True
+    text = _base_note(_readiness_view(state))
+    assert "also the float in force" not in text, text
+    assert "$1,000.00 capital setting" in text and "float in force could not be confirmed" in text, text
+    # with a ledger float served beside the unknown flag it is still not confirmed: the book was built without events
+    text = _base_note(_readiness_view(_with_float(state, 2000.0)))
+    assert "float in force could not be confirmed" in text and "$2,000.00" not in text, text
+
+
+def test_a_book_with_capital_events_and_no_float_was_called_the_float_in_force():
+    """Events on the book but no `float_amount`: `_effective_float` falls back to the setting. Not a float read."""
+    refl, entries = _sixty_sessions()
+    state = _with_float(_desk(refl, entries, capital=1000.0, n_trials=1), None)
+    text = _base_note(_readiness_view(state))
+    assert "also the float in force" not in text, text
+    assert "float in force could not be read" in text, text
+
+
+def test_a_zero_or_negative_float_was_printed_as_a_float():
+    """A float is a sum of money somebody sized against. Zero or below is not one: it is not drawn as `$0.00` or
+    `$-5.00`."""
+    for broken in (0.0, -5.0):
+        text = _base_note(_served(1000.0, broken))
+        assert "float in force could not be read" in text, (broken, text)
+        assert "$0.00" not in text and "$-5.00" not in text and "-$5.00" not in text, text

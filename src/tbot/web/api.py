@@ -2779,11 +2779,23 @@ def _readiness_base_note(state: DashboardState, capital: float) -> str:
     (``research/readiness.py``: the equity curve starts at ``starting_capital``), so the verdict is computed on it and
     this text says so. The float in force (``_effective_float``: the ledger's float once a capital event applies) is
     said beside it and is NOT used: a base change would move ``max_drawdown`` and needs his word. Text only; the verdict
-    does not read this. A float that cannot be read is said so: unknown is not zero, and not the setting. Never raises."""
+    does not read this. A float that cannot be read is said so: unknown is not zero, and not the setting. Never raises.
+
+    Fix round (F3 of the review). ``_effective_float`` falls back to the SETTING in three cases that are not a float
+    read, and the first version called each of them "also the float in force": the capital record could not be read at
+    boot (``capital_record_unknown``: the book was built without its events, so a deposit may be missing); events on
+    the book but no float on it; and a float that is zero or below (a sum nobody sized against: it was drawn as
+    ``$0.00`` or ``$-5.00``). The first is "could not be confirmed", the others "could not be read"."""
     base = f"The maximum drawdown is measured against the ${capital:,.2f} capital setting"
     try:
+        if _capital_unknown_why(state) is not None:
+            return f"{base}. The float in force could not be confirmed: the capital record could not be read."
         in_force = _effective_float(state)
-        known = in_force is not None and math.isfinite(in_force)
+        pf = state.portfolio
+        book = _book_of(pf)
+        if book is not None and tuple(getattr(book, "capital", ()) or ()) and _book_float(pf, book) is None:
+            in_force = None                            # events, no float on the book: the setting was a fallback
+        known = in_force is not None and math.isfinite(in_force) and in_force > 0
     except Exception:                                  # a panel never raises
         in_force, known = None, False
     if not known:
