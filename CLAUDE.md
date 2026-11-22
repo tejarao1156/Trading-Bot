@@ -6061,7 +6061,7 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
 
   **Rollback.** No settings row, no bot restart. `T_STAR` and `MIN_SIDE_WINDOWS` set high are NOT a rollback. Revert the commits newest first, the order
   applied to a throwaway clone of the head of this build (it applied with no conflict and the files it names were the text of the money head
-  `50e21006` afterwards, the new files gone): `git revert --no-commit 3e182fba e11f88fa 3e60e847 bbd0261a 7b29f045 1eea825c e28db52a 5fd494c3 22d4a202 3cbeb558 1400788a 7629390b a130962f 441a6094`. (`5fd494c3` pins the
+  `50e21006` afterwards, the new files gone): `git revert --no-commit 17f14be4 3e182fba e11f88fa 3e60e847 bbd0261a 7b29f045 1eea825c e28db52a 5fd494c3 22d4a202 3cbeb558 1400788a 7629390b a130962f 441a6094`. (`5fd494c3` pins the
   money entry's own revert test at the money head, so it goes with the group; `1eea825c` adds two review scripts to the reviewed readers of the
   `long_term` outcomes guard `7b29f045` adds the three new modules to the review's import guard, `bbd0261a` is an end-to-end test through the script and `3e60e847` writes a t of
   infinity as null and `e11f88fa` keeps the desk's recorded dollar near-miss windows apart from the RSI proxy in basis points; the freeze file and the ledger rows stay, and the old code reads neither.)
