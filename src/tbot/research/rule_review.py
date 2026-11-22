@@ -75,6 +75,7 @@ __all__ = [
     "protected_by_hand",
     "reconcile_live",
     "reversals_by_hand",
+    "scheduled_restart_after",
     "sessions_back",
     "stale_proposals",
     "window_practice",
@@ -297,13 +298,26 @@ def window_practice(history: Sequence[Any], days: Sequence[dt.date], windows: Se
                     ) -> dict[tuple[str, dt.date], DayPractice]:
     """``{(strategy, day): DayPractice}`` for each shadow strategy and each of ``days``, from ``history`` (every prediction row
     through the last day). **No parameter-version cut:** `eod_review.strategy_samples` is called with no bumps, so the window
-    reads trades across versions (the operator's 10-day look-back; plan decision 68). The caller marks each change from the ledger."""
+    reads trades across versions (the operator's 10-day look-back; plan decision 68). The caller marks each change from the ledger.
+
+    **The desk's what-if rows count** (Q1; fix round 2, V-2): `eod_review.strategy_of_row` names a desk what-if row
+    (``<tag>_below_bar``) by its own signal, on purpose, so that no learner counts it as the desk's own record. This review's "traded or
+    not" counts them for the desk, as it counts the drive's, so they are added here: independent windows of graded rows outside the
+    degraded windows, and the rows dropped as degraded go into ``excluded_rows`` (a session that lost its rows is not a no-trade day)."""
     out: dict[tuple[str, dt.date], DayPractice] = {}
     for day in days:
         samples = er.strategy_samples(history, day, windows, None)
+        desk_rows = [r for r in history if r.market_date == day and r.signal in er.DESK_BELOW_BAR_SIGNALS]
+        desk_kept = er.drop_degraded(desk_rows, windows)
+        desk_n, desk_wins, desk_net = er._independent_net([r for r in desk_kept if er.is_graded(r)])
         for strategy, s in samples.items():
-            out[(strategy, day)] = DayPractice(strategy, day, s.n, s.wins, s.net, s.what_if_n, s.what_if_wins, s.what_if_net,
-                                               s.pending, s.excluded_rows)
+            if strategy == "signal_desk":
+                out[(strategy, day)] = DayPractice(
+                    strategy, day, s.n, s.wins, s.net, s.what_if_n + desk_n, s.what_if_wins + desk_wins, s.what_if_net + desk_net,
+                    s.pending, s.excluded_rows + len(desk_rows) - len(desk_kept))
+            else:
+                out[(strategy, day)] = DayPractice(strategy, day, s.n, s.wins, s.net, s.what_if_n, s.what_if_wins, s.what_if_net,
+                                                   s.pending, s.excluded_rows)
     return out
 
 
@@ -705,6 +719,25 @@ def _rollback(key: str, old: Any) -> str:
     return f"python -m tbot.storage.config_sync --set {key}={json.dumps(old)}"
 
 
+def _step_blocker(strategy: str, mine: Sequence[LedgerRow], ctx: StepContext) -> NoStep | None:
+    """A reason this strategy gets NO step today, whatever the day's conditions: (1) a `setting` step of it is written but not live
+    yet (no second step until a boot has read it or it is abandoned); (2) a step of it was already APPLIED for this very day (his rule:
+    one rule, one step, a day; a run made the next morning for the day before must not add a second one, and a DIFFERENT rule is for
+    the next day: fix round 2, review note N-b)."""
+    in_flight = [r for r in mine if r.kind == "setting" and r.state in ("planned", "written")]
+    if in_flight:
+        ids = ", ".join(r.change_id for r in in_flight)
+        return NoStep(strategy, f"a change ({ids}) is written but not live yet: no second step on this strategy until a boot "
+                                "has read it or it is abandoned")
+    today = ctx.day.isoformat()
+    done = [r for r in mine if r.kind == "setting" and r.day == today and r.state in ("live", "not_live", "reversed")]
+    if done:
+        ids = ", ".join(r.change_id for r in done)
+        return NoStep(strategy, f"a step ({ids}) was already applied for this day: one step a day for a strategy; a different rule is "
+                                "loosened the next day")
+    return None
+
+
 def choose_step(strategy: str, conditions: Sequence[Condition], ctx: StepContext) -> StepProposal | NoStep:
     """The day's one step for ``strategy`` on a NO-PRACTICE-TRADE day, or why there is none (his 19:40:04 rule).
 
@@ -721,11 +754,9 @@ def choose_step(strategy: str, conditions: Sequence[Condition], ctx: StepContext
     if ctx.degraded:
         return NoStep(strategy, "the day is degraded (under half of its minutes usable): facts only, no step")
     mine = [r for r in ctx.ledger if r.strategy == strategy]
-    in_flight = [r for r in mine if r.kind == "setting" and r.state in ("planned", "written")]
-    if in_flight:
-        ids = ", ".join(r.change_id for r in in_flight)
-        return NoStep(strategy, f"a change ({ids}) is written but not live yet: no second step on this strategy until a boot "
-                                "has read it or it is abandoned")
+    blocker = _step_blocker(strategy, mine, ctx)
+    if blocker is not None:
+        return blocker
     failed = _failed_in_window(mine, ctx.verdicts, ctx.window)
     no_lever: list[str] = []
     blocked: list[str] = []
@@ -819,7 +850,8 @@ def _why_not_this_key(strategy: str, key: str, direction: str, cond: Condition, 
         return "a step of this key in this direction was tried in the last 10 sessions and did not work"
     protected = protected_by_hand(key, ctx.ledger, ctx.settings, now_day=ctx.day, window=ctx.window)
     if direction in protected:
-        return "the operator set this value by hand in the window; this review never reverses a hand change"
+        return ("this value was set outside this review (his own decision for ever, a trial row for the 10-session window); this "
+                "review never reverses a hand change")
     reach = cond.reach.get(key, None)
     if reach is not None and reach == 0:
         return "a step could turn none of today's bars into a signal (an upper bound of zero)"
@@ -855,8 +887,9 @@ def worst_group(strategy: str, rows: Sequence[Any]) -> str | None:
     strategies that count them): ``"C"`` or ``"P"`` (right), or a desk ``"signal:right"`` marker. ``None`` when nothing lost."""
     from tbot.learning.shadow import independent_rows
 
-    mine = [r for r in rows if er.strategy_of_row(r) == strategy and er.is_graded(r)
-            and (r.risk_allowed or strategy in WHAT_IF_COUNTS_FOR)]
+    mine = [r for r in rows if (er.strategy_of_row(r) == strategy
+                                 or (strategy == "signal_desk" and r.signal in er.DESK_BELOW_BAR_SIGNALS))
+            and er.is_graded(r) and (r.risk_allowed or strategy in WHAT_IF_COUNTS_FOR)]
     totals: dict[str, float] = {}
     for r in independent_rows(mine):
         right = str(r.right).upper()[:1]
@@ -919,9 +952,9 @@ def decide(strategy: str, *, today: DayPractice, conditions: Sequence[Condition]
         return choose_step(strategy, conditions, ctx)
     streak = losing_streak(ctx.practice, strategy, [d for d in ctx.window if d <= ctx.day])
     if streak and streak[-1] == ctx.day:
-        in_flight = [r for r in ctx.ledger if r.strategy == strategy and r.kind == "setting" and r.state in ("planned", "written")]
-        if in_flight:
-            return choose_step(strategy, conditions, ctx)
+        blocker = _step_blocker(strategy, [r for r in ctx.ledger if r.strategy == strategy], ctx)
+        if blocker is not None:
+            return blocker
         return choose_tighten(strategy, streak, marker, ctx)
     return NoStep(strategy, f"it traded today ({today.label}, n={today.n}) and has no losing streak: keep; the ten sessions "
                             "are in the table")
@@ -963,26 +996,66 @@ SEED_CHANGES: tuple[dict[str, Any], ...] = (
 floor row (0.20 -> 0.0, reversed 19 Nov 06:17) is left out: its correction is what stands. Times are the times of the record."""
 
 
-def reconcile_live(rows: Iterable[LedgerRow], boot_time: dt.datetime | None, settings: Mapping[str, Any]
-                   ) -> list[tuple[str, str, dict[str, Any]]]:
+DAILY_RESTART = dt.time(6, 0)
+"""The bot's own restart, every trading day at 06:00 Eastern (the launchd job; the operator's deployment, not the exchange calendar).
+Used only as a FALLBACK when the ledger holds no `process start` row after a write (:func:`reconcile_live`), and said so."""
+
+
+def scheduled_restart_after(after: dt.datetime) -> dt.datetime:
+    """The next scheduled bot restart strictly after ``after``: ``DAILY_RESTART`` Eastern on the first TRADING day (the exchange
+    calendar: a weekend or a holiday has none) whose 06:00 is later than ``after``."""
+    day = after.astimezone(ET).date()
+    for _ in range(14):
+        if is_trading_day(day):
+            stamp = dt.datetime.combine(day, DAILY_RESTART, tzinfo=ET)
+            if stamp > after:
+                return stamp
+        day += dt.timedelta(days=1)
+    raise ValueError(f"no trading day within 14 days after {after}")
+
+
+def _first_start_after(written_at: dt.datetime, latest_start: dt.datetime | None,
+                       starts: Sequence[dt.datetime] | None) -> tuple[dt.datetime | None, str]:
+    """``(the instant of the FIRST start of the bot after ``written_at``, where that came from)``, or ``(None, "")`` when no start
+    after the write can be shown.
+
+    1. **The durable record:** the first `process start` row (`capability_event`) after the write. It survives later restarts, which
+       the lock file's time does not (the bot restarts every day, so by the time a run is made the lock file may name a start days
+       after the step went live: fix round 2, V-1).
+    2. **No such row** (the record is off, or empty): the first start is NOT known. It is the next scheduled 06:00 ET restart of a
+       trading day, or the lock file's time when that is earlier, and only when the lock file's time is after the write (the bot has
+       started since). This is an assumption, and the detail says so."""
+    after = sorted(b for b in (starts or ()) if b > written_at)
+    if after:
+        return after[0], "recorded: the bot's own `process start` row in the ledger (capability_event)"
+    if latest_start is None or latest_start <= written_at:
+        return None, ""
+    scheduled = scheduled_restart_after(written_at)
+    return (min(latest_start, scheduled),
+            "no durable record of a start after the write (no `process start` row): the next scheduled 06:00 ET restart of a "
+            "trading day, or the lock file's time when that is earlier; assumed, not shown")
+
+
+def reconcile_live(rows: Iterable[LedgerRow], boot_time: dt.datetime | None, settings: Mapping[str, Any], *,
+                   boots: Sequence[dt.datetime] | None = None) -> list[tuple[str, str, dict[str, Any]]]:
     """``(change_id, event, detail)`` for each `written` change a boot has read since: ``live`` when the cache holds exactly the
-    new value (same type), else ``not_live`` with what the cache holds. ``boot_time`` is the bot's latest start (the lock file's
-    time); ``None`` means it could not be read, and nothing is decided (unknown is not "live")."""
+    new value (same type), else ``not_live`` with what the cache holds. The ``boot`` of the detail is the FIRST start of the bot after
+    the write (:func:`_first_start_after`), never the latest one; ``boot_source`` says where it came from. ``boot_time`` is the bot's
+    latest start (the lock file's time) and ``boots`` the durable record of its starts; both ``None`` means nothing is decided
+    (unknown is not "live")."""
     out: list[tuple[str, str, dict[str, Any]]] = []
-    if boot_time is None:
-        return out
     for row in rows:
         if row.state != "written" or row.kind not in ("setting", "retro") or row.written_at is None:
             continue
-        if boot_time.astimezone(dt.UTC) <= row.written_at:
+        boot, source = _first_start_after(row.written_at, boot_time, boots)
+        if boot is None:
             continue
         have = settings.get(row.key)
+        base = {"boot": boot.astimezone(dt.UTC).isoformat(), "boot_source": source}
         if type(have) is type(row.new) and have == row.new:
-            out.append((row.change_id, "live", {"boot": boot_time.astimezone(dt.UTC).isoformat(),
-                                                 "verified": "the settings cache holds the new value; not verified by a boot line"}))
+            out.append((row.change_id, "live", {**base, "verified": "the settings cache holds the new value; not verified by a boot line"}))
         else:
-            out.append((row.change_id, "not_live", {"boot": boot_time.astimezone(dt.UTC).isoformat(),
-                                                     "cache_value": have, "expected": row.new}))
+            out.append((row.change_id, "not_live", {**base, "cache_value": have, "expected": row.new}))
     return out
 
 

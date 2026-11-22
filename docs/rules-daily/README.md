@@ -39,12 +39,19 @@ His decisions of 21 Nov 2026 (times ET, from the transcript; the record is in `d
    starting with the condition that refused most of that day's signals (from the refusal records), never a failed step from the
    last 10 days, every setting inside its allowed range (`config_table.BOUNDS`); still no trade the next day -> keep that change,
    mark it "did not work", and loosen a DIFFERENT rule; once it trades -> judge its last 10 days and loosen, tighten or keep.
-   *A step is live from the bot's next start after it is applied (the 06:00 restart, or a restart the record shows), not from the time
-   the review ran. Its first judged session is the first full session after that start.*
+   *A step is live from the FIRST start of the bot after it was applied, not from the time the review ran and not from the bot's latest
+   start. The bot writes a durable record of each start (the first `capability_event` row of a process says `process start;`), and the
+   review reads it, so a later restart, a day that was not final, an evening with no run, a run made on a Saturday or a gap of many
+   sessions do not move the stamp. With no such row the review says so and falls back to the next scheduled 06:00 ET restart of a trading
+   day (or the lock file's time when that is earlier): an assumption, written in the event. Its first judged session is the first full
+   session after that start; a step whose first session is older than the 10-session window is `expired`, not judged.*
    *How the code reads it (`tbot.research.rule_review`, 21 Nov 2026):*
    - **A practice trade** is a graded `shadow_prediction` row of the strategy that was risk-allowed ("own"). For the drive and the
      desk, whose own rows cannot exist while the act bar stands (0 own rows in the 10 sessions 9 to 20 Nov), a graded what-if row
-     counts too, LABELLED "what-if" and counted by independent windows, never by raw rows. For `macd_rsi` a what-if row is not its trade.
+     counts too, LABELLED "what-if" and counted by independent windows, never by raw rows. For the desk these are its
+     `<tag>_below_bar` rows (DESK-SHADOW-BAR). For `macd_rsi` a what-if row is not its trade.
+   - **One step a day for a strategy.** A strategy that already has a step applied for this day gets no second one (a run made the next
+     morning for the day before adds nothing); a different rule is loosened the next day.
    - **The step** is one grid step of one key from `eod_review.next_value`: 2% of the key's BOUNDS range, at most 10% of the value, in
      the direction `LOOSER_SIGN` gives (read from the code that uses the key). Conditions are walked most-refusing first. A condition
      with **no shadow dial is reported as "no lever", never replaced by an unrelated dial** (the confidence gate, the act bar, the cost
@@ -75,8 +82,10 @@ His decisions of 21 Nov 2026 (times ET, from the transcript; the record is in `d
      ("did not work"); a tightening is `worse` if the net per independent trade after it is below the net before it. **A verdict is
      written once**, with its session, and kept: a later run never writes a second one. A session that was degraded (an outage, most of
      its minutes in a degraded window, or all of the strategy's rows dropped as degraded) is not a "no trade" day: the step waits for the
-     first full session. A change whose first session is older than the 10-session window is `expired`: not judged again. Every
-     verdict shows its n and "noisy" (under 10) or "insufficient" (under 30). A change that is written but not live is never judged.
+     first full session. A change whose first session is older than the 10-session window is `expired`: not judged again. A tighten
+     verdict shows its n before and after and a noise label (`eod_review.noise_label`: "noisy" under 10, "still noisy" under 30); a loosen
+     verdict shows the session it was judged on and whether the strategy's practice trade was its own or a what-if row (it has no n: it
+     asks one question, "did it trade"). A change that is written but not live is never judged.
 5. **One writer** (line 7): the review proposes and writes a change-log row BEFORE the change (reason, expected effect, check,
    rollback); then the change is applied with `config_sync --set` (dry run first). Shadow settings only.
 6. **A shadow strategy is never switched off** (19:44:20): "update the parameters and rerun it again. Not stopping it." Three losing days in a

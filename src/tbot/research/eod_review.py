@@ -731,6 +731,25 @@ def load_capability_events(conn: sqlite3.Connection, day: dt.date) -> list[tuple
     return out
 
 
+PROCESS_START_PREFIX = "process start;"
+"""The words every first `capability_event` row of a bot process starts with (`Application._record_capability`: "the first call
+after a boot writes a ``process start;`` row; stored rows survive")."""
+
+
+def load_process_starts(conn: sqlite3.Connection, since: dt.datetime) -> list[dt.datetime]:
+    """The instants of the bot's own `process start` rows at or after ``since``, oldest first: a DURABLE record of each start of the
+    bot (it survives later restarts, which the lock file's time does not). The row is written by the first cycle after a boot, so it is
+    a little later than the boot itself (about a minute), and always before the session it starts. ``capability_events_enabled`` false
+    writes none: the caller then has no record and says so. Raises ``sqlite3.Error`` when the table cannot be read."""
+    out: list[dt.datetime] = []
+    for row in conn.execute("SELECT at FROM capability_event WHERE reason LIKE ? AND at >= ? ORDER BY at",
+                            (PROCESS_START_PREFIX + "%", since.astimezone(dt.UTC).isoformat())):
+        when = _aware(row["at"])
+        if when is not None:
+            out.append(when)
+    return out
+
+
 # ---------------------------------------------------------------------------- streams
 
 

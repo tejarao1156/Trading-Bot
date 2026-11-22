@@ -47,6 +47,9 @@ from tbot.research import rule_review_record as rec
 from tbot.storage.shadow import all_degraded_windows, load_shadow_predictions
 
 NICE = 19
+BOOT_LOOKBACK_DAYS = 120
+"""How far back the bot's `process start` rows are read: a step written within the look-back of any run is covered (the ten-session
+window is about 14 calendar days; a change older than that is `expired` and needs no boot)."""
 EXIT_OK = 0
 EXIT_ERROR = 2
 EXIT_REFUSED = 3
@@ -67,6 +70,29 @@ def _bot_boot_time(ledger_db: Path) -> dt.datetime | None:
         return dt.datetime.fromtimestamp((ledger_db.parent / "tbot.lock").stat().st_mtime, tz=dt.UTC)
     except OSError:
         return None
+
+
+def _reconcile_planned(data_dir: Path, clock: dt.datetime, settings: dict) -> list[str]:
+    """A `planned` row whose applier stopped between the plan and the write (a crash, a lost connection): `written` when the settings
+    cache holds the new value, else `abandoned`. A fact about the settings table, not a judgment of a day."""
+    lines: list[str] = []
+    for cid, event, detail in rr.reconcile_planned(list(door.read_ledger(data_dir).rows), settings):
+        ledger.append_event(data_dir, cid, event, clock, detail)
+        lines.append(f"{cid}: {event} (reconciled against the settings cache)")
+    return lines
+
+
+def _reconcile_live(data_dir: Path, clock: dt.datetime, ledger_db: Path, settings: dict, boots: list | None) -> list[str]:
+    """Stamp each `written` row the bot has started on. ``live`` is the time of the FIRST start after the write: the bot's own
+    `process start` row (``boots``), else the scheduled 06:00 ET restart or the lock file's time when that is earlier (said in the
+    event's ``boot_source``). The run's own time is kept as ``recorded_by_run``. A fact about the bot's starts, not a judgment of a
+    day, so it is written for a day that is not final too (fix round 2, V-1)."""
+    lines: list[str] = []
+    for cid, event, detail in rr.reconcile_live(list(door.read_ledger(data_dir).rows), _bot_boot_time(ledger_db), settings, boots=boots):
+        ledger.append_event(data_dir, cid, event, dt.datetime.fromisoformat(detail["boot"]),
+                            {**detail, "recorded_by_run": clock.astimezone(dt.UTC).isoformat()})
+        lines.append(f"{cid}: {event} (the first start after the write: {detail['boot']}; {detail['boot_source'].split(':')[0]})")
+    return lines
 
 
 def _write_atomic(path: Path, text: str) -> None:
@@ -148,6 +174,10 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
     conn = er.open_readonly(ledger_db)
     try:
         unreadable: list[str] = []
+        try:                                       # the durable record of the bot's starts (None: not readable, so the fallback is said)
+            boots: list[dt.datetime] | None = er.load_process_starts(conn, clock - dt.timedelta(days=BOOT_LOOKBACK_DAYS))
+        except Exception:
+            boots = None
         try:
             history = load_shadow_predictions(conn, end=day)
         except Exception as exc:                           # sqlite3.Error and a schema that is not ours
@@ -160,7 +190,11 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
             marker = out_dir / MARKER.format(day=day.isoformat())
             _write_atomic(marker, json.dumps({"day": day.isoformat(), "checked_at": clock.astimezone(dt.UTC).isoformat(),
                                               "reasons": list(finality.reasons)}, indent=1) + "\n")
+            recorded = (_reconcile_planned(data_dir, clock, settings) + _reconcile_live(data_dir, clock, ledger_db, settings, boots)
+                        if propose else [])
             print(f"{day}: {finality.line()}. Nothing was judged or proposed. The next run finishes this day first ({marker}).")
+            for line in recorded:
+                print(f"  recorded, not judged: {line}")
             return EXIT_NOT_FINAL, [marker]
         review = er.build_review(
             conn, day, now=clock, snapshot_times=[t for t, _ in index], bar_set=None, resolver=None, settings=settings,
@@ -202,9 +236,7 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
                 ledger.append_event(data_dir, change["change_id"], "planned", at)
                 ledger.append_event(data_dir, change["change_id"], "written", at, {"source": "strategy_parameter_auto_promotion"})
                 events_written.append(f"{change['change_id']}: recorded from shadow auto-promotion ({change['key']})")
-        for cid, event, detail in rr.reconcile_planned(rows, settings):   # a crash between the plan and the write
-            ledger.append_event(data_dir, cid, event, clock, detail)
-            events_written.append(f"{cid}: {event} (reconciled against the settings cache)")
+        events_written.extend(_reconcile_planned(data_dir, clock, settings))     # a crash between the plan and the write
         seen_file = out_dir / "settings_seen.json"
         watched = rr.watched_settings(settings)
         try:
@@ -226,12 +258,8 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
         for cid in rr.stale_proposals(rows, day):
             ledger.append_event(data_dir, cid, "abandoned", clock, {"why": "never applied; superseded by a later run"})
             events_written.append(f"{cid}: abandoned (never applied)")
-        for cid, event, detail in rr.reconcile_live(rows, _bot_boot_time(ledger_db), settings):
-            # `live` is the time of the BOOT that read the new value, never the review's own clock (fix round, B1): the first
-            # session judged is the first full session after the bot's next start. The run's time is kept in the detail.
-            ledger.append_event(data_dir, cid, event, dt.datetime.fromisoformat(detail["boot"]),
-                                {**detail, "recorded_by_run": clock.astimezone(dt.UTC).isoformat()})
-            events_written.append(f"{cid}: {event} (the boot of {detail['boot']})")
+        # the first start after each write (B1, V-1): `live` is the time of THAT start, never the latest one
+        events_written.extend(_reconcile_live(data_dir, clock, ledger_db, settings, boots))
     read = door.read_ledger(data_dir)
     if read.complaint:
         notes.append(read.complaint)
