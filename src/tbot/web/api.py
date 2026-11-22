@@ -1868,6 +1868,20 @@ def _derived_feature_rows(
                 f"enabled and NOT CONNECTED: {mirror.get('last_error') or 'no error recorded'}; "
                 f"{mirror.get('behind_rows', 0)} rows behind{_mirror_unkeyed_clause(mirror)}; "
                 f"the local ledger is unaffected and the mirror catches up from disk when it returns")
+        elif isinstance(mirror.get("stalled"), Mapping) and mirror.get("stalled"):
+            # Connected is not working (hunk of W3-SCHEMA S3-2, 21 Nov 2026). A server that ANSWERED a catalogue
+            # probe with an error keeps its link (D1), so `connected` stays True while no table can be copied: every
+            # table is in `stalled` with its reason. Before S3-2 the link was closed and the row read DOWN; it must
+            # not read LIVE now. The same holds for any other stalled table (a failed copy, a missing parent).
+            stalled = mirror["stalled"]
+            names = sorted(str(t) for t in stalled)
+            shown = ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
+            reason = str(next(iter(stalled.values())))
+            rows["Postgres storage"] = (
+                DOWN, today,
+                f"connected but STALLED on {len(names)} table(s) ({shown}): {reason}; "
+                f"{mirror.get('behind_rows', 0)} rows behind{_mirror_unkeyed_clause(mirror)}; "
+                f"the local ledger is unaffected and the mirror catches up from disk once Postgres answers")
         else:
             rows["Postgres storage"] = (
                 "LIVE", today,
