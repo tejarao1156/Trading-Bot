@@ -3088,39 +3088,29 @@ class WebullQuotes:
     def entry_snapshot(self, symbols: list[str]) -> dict[str, Snapshot]:
         """Quotes for the contract the engine is about to BUY, one request, keyed by symbol. Never raises.
 
-        The request :meth:`held_snapshot` sends (the same SDK call, the same row reader: a row with no bid or no
-        ask is absent, a published zero is a measurement), with the failure bookkeeping of the entry path
+        The request :meth:`snapshot_attempt` sends (R4's one-request call, which counts nothing: the same SDK
+        call site, the same row reader, so no new request site; a row with no bid or no ask is absent, a
+        published zero is a measurement), with the failure bookkeeping of the entry path
         (:meth:`_record_entry_failure`): a failure here never touches the held path's ladder, its back-off or
         the shared failure count, so a failed entry read cannot hold the next cycle's stop and target read.
-        The caller (``HeldReader``) asks :meth:`entry_hold_reason` first. A symbol the venue did not answer is
-        absent: unknown is not a price.
+        An answer is not counted on the shared breaker either (the scan's own answers close it; an entry read
+        is not evidence the scan's run is over). The caller (``HeldReader``) asks :meth:`entry_hold_reason`
+        first. A symbol the venue did not answer is absent: unknown is not a price.
         """
         if not symbols:
             return {}
-        batch = list(symbols)[:MAX_SYMBOLS_PER_REQUEST]
-        sent_at = self._clock()
         try:
-            resp = self._client().get_option_snapshot(batch, _CATEGORY)
-        except Exception as exc:
-            self._record_entry_failure(exc, len(batch), sent=sent_at)
-            return {}
-        self._entry_failures = 0
-        try:
-            body = resp.json() if hasattr(resp, "json") else resp
+            attempt = self.snapshot_attempt(list(symbols)[:MAX_SYMBOLS_PER_REQUEST])
+            if attempt.sent_at is None:                       # the breaker opened since the gate was asked
+                return {}
+            if attempt.error is not None:
+                self._record_entry_failure(attempt.error, attempt.n, sent=attempt.sent_at)
+                return {}
+            self._entry_failures = 0
+            return attempt.answers
         except Exception:
-            log.warning("webull quotes: entry snapshot body was not readable JSON")
+            log.exception("webull quotes: the entry snapshot raised; no price")
             return {}
-        if not isinstance(body, list):
-            log.warning("webull quotes: entry snapshot returned %s, not a list", type(body).__name__)
-            return {}
-        out: dict[str, Snapshot] = {}
-        for row in body:
-            if not isinstance(row, dict):
-                continue
-            snap = quote_from_snapshot(row)
-            if snap is not None:
-                out[snap.quote.occ_symbol] = snap
-        return out
 
     def _record_entry_failure(self, exc: BaseException, n: int, *, sent: float | None = None) -> None:
         """An entry read failed. A rate limit (HTTP 429) and an error nobody can classify go to the shared
