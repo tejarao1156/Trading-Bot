@@ -286,8 +286,10 @@ _FORWARD_LOOKING = re.compile(
 #     Apr 2022, Sat 2 Jul 2022, Sun 2 Oct 2022, Sun 2 Apr 2023 and Sun 2 Jul 2023
 #     (docs/audit/research/event-calendar-tesla.csv, built 3 Oct 2026 from the
 #     data.sec.gov submissions and the ir.tesla.com sitemap). Every release since
-#     Q3 2023 fell on a weekday, but the second of a month has not fallen on a
-#     weekend since 2 Jul 2023, so no weekend case has been seen since. The entry
+#     Q3 2023 fell on a weekday, but the second day of a quarter (2 Jan, 2 Apr,
+#     2 Jul, 2 Oct) has not fallen on a weekend since 2 Jul 2023, so no weekend
+#     case has been seen since. (The second of an ordinary month did: 2 Mar 2024
+#     was a Saturday, 2 Jun 2024 a Sunday.) The entry
 #     is left alone and flagged rather than moved: moving it would be inventing a
 #     second date to cover the first, and the person who reads Tesla's January
 #     release replaces it in place (see the docstring after `TSLA_SCHEDULE`). What
@@ -574,7 +576,8 @@ _DELIVERIES_Q4_2026_SOURCE = (
     "release is UNKNOWN (Saturday 2 Jan or Monday 4 Jan 2027): Tesla released on weekend dates "
     "from 2021 to Sun 2 Jul 2023 (Sat 2 Jan 2021, Sat 2 Oct 2021, Sun 2 Jan 2022, Sat 2 Apr "
     "2022, Sat 2 Jul 2022, Sun 2 Oct 2022, Sun 2 Apr 2023, Sun 2 Jul 2023) and on weekdays "
-    "since Q3 2023, and the second of a month has not fallen on a weekend since 2 Jul 2023")
+    "since Q3 2023, and the second day of a quarter (2 Jan, 2 Apr, 2 Jul, 2 Oct) has not "
+    "fallen on a weekend since 2 Jul 2023 (a Sunday)")
 # The Q1 2027 rows are ESTIMATES. Nobody has read either date off a Tesla release; they exist so
 # that the January edit is one in-place edit of the Q4 row and the list cannot run out behind it.
 # They do NOT remove the 27 Jan 2027 cliff (see the docstring after `TSLA_SCHEDULE`).

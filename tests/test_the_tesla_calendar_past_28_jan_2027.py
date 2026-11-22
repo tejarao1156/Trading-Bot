@@ -469,6 +469,51 @@ def test_a_saturday_release_was_called_impossible():
     assert Q4_DELIVERIES.confirmed is False
 
 
+def _second_of_each_month(first: dt.date, last: dt.date):
+    """Every 2nd of a month from ``first`` to ``last`` inclusive, as ``dt.date``."""
+    y, m = first.year, first.month
+    while (y, m) <= (last.year, last.month):
+        day = dt.date(y, m, 2)
+        if first <= day <= last:
+            yield day
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+
+
+def test_a_claim_about_the_second_of_a_month_was_false():
+    """REVIEW R2. The Q4 deliveries source and the comment above the list said "the second of a
+    month has not fallen on a weekend since 2 Jul 2023". That is false: 2 Mar 2024 (Sat), 2 Jun
+    2024 (Sun), 2 Feb 2025 (Sun), 2 Mar 2025 (Sun), 2 Aug 2025 (Sat) and 2 Nov 2025 (Sun) were
+    weekend days. The author meant the second day of a QUARTER (Jan, Apr, Jul, Oct), the day
+    Tesla's deliveries release uses. The operator reads this source in the CALENDAR_STALE line,
+    so the sentence is checked against ``dt.date``, not against memory."""
+    weekend_months = [d for d in _second_of_each_month(dt.date(2023, 8, 1), dt.date(2025, 12, 31))
+                      if d.weekday() >= 5]
+    assert dt.date(2024, 3, 2) in weekend_months and dt.date(2025, 11, 2) in weekend_months, (
+        "the premise: the second of a plain month did fall on a weekend after 2 Jul 2023")
+    source = Q4_DELIVERIES.source
+    text = EVENTS_FILE.read_text(encoding="utf-8")
+    assert "second of a month" not in source, source
+    assert "second of a month" not in text, "events.py still says the second of a month"
+    assert "second day of a quarter" in source, source
+    assert "second day of a quarter" in text
+
+
+def test_the_second_day_of_a_quarter_has_not_fallen_on_a_weekend_since_2_jul_2023():
+    """The claim the source now makes, checked with ``dt.date`` for January, April, July and
+    October from Oct 2023 to Oct 2026: every one a weekday. The last weekend one was Sun 2 Jul
+    2023, and the next one is the Saturday this row sits on (Sat 2 Jan 2027), which is why the Q4
+    2026 day is unknown."""
+    quarter_months = (1, 4, 7, 10)
+    since = [d for d in _second_of_each_month(dt.date(2023, 10, 1), dt.date(2026, 10, 31))
+             if d.month in quarter_months]
+    assert len(since) == 13, since
+    assert all(d.weekday() < 5 for d in since), [d for d in since if d.weekday() >= 5]
+    assert dt.date(2023, 7, 2).weekday() == 6, "2 Jul 2023 was a Sunday, the last weekend case"
+    assert dt.date(2027, 1, 2).weekday() == 5, "2 Jan 2027 is a Saturday"
+    assert Q4_DELIVERIES.when.astimezone(ET).date() == dt.date(2027, 1, 2) or Q4_DELIVERIES.confirmed
+    assert "since 2 Jul 2023" in Q4_DELIVERIES.source or Q4_DELIVERIES.confirmed
+
+
 def _attribute_docstring(tree: ast.Module, name: str) -> str | None:
     """The string literal that follows ``name = ...`` at module level, the way this file documents
     a constant (`_LEAD_TIME_TRADING_DAYS`, `SAME_DAY_AUTHORISED_THROUGH`)."""
