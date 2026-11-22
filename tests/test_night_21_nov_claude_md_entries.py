@@ -1233,9 +1233,15 @@ WRONG_ORDERS: tuple[Revert, ...] = (
 # ---------------------------------------------------------------------------------------------
 # Wave 2 of the night build (21 Nov 2026): W2-SCHEMA, W2-RECORDS, W2-LEARN, W2-PAGE, W2-MONEY, joined at
 # `18cc8241`. One entry per group, in the section of its subject, each with the standard words of the night and the
-# words of 21 Nov. Their revert orders are applied on HEAD (the wave-2 join head and what is on it).
+# words of 21 Nov. Their revert orders are applied on `W2_LIVE_HEAD` (below), the wave-2 head that went live.
 # ---------------------------------------------------------------------------------------------
 W2_JOIN_HEAD = "18cc8241"
+# The wave-2 head that went live on 22 Nov 2026 (02:25 ET): `base_tsla` `04a39e66` (the CLAUDE.md step `2901ccf4` and a
+# docs commit on the join head). The wave-2 orders below were written and tested for it. Wave 3 edits files that
+# wave-2 commits created (W3-PAGE: `web/api.py` and `index.html`), so on a later head some of them conflict (the
+# wave-3 join, 22 Nov 2026: `d27f8023 838cd23a`, the W2-PAGE group and the whole wave). They are applied on this
+# commit, as the wave-1 orders are applied on `c621dc5e`; with wave 3 joined, wave 3 comes out first.
+W2_LIVE_HEAD = "04a39e66"
 W2_LEADS = {
     "w2_schema": ("- **Schema v23: the recorded book says its part of the day and its scope", "## 3. The model boundary"),
     "w2_money": ("- **Paper sells AT the exact target and stop (LONG-TERM-EDGE and LADDER-EDGE)", "## 5. Learning integrity"),
@@ -1295,12 +1301,14 @@ ROLLBACKS.update({
                          "78b039fd", "10cbe5ce", "0b16cb52", "c73bd3b0", "5767e2e8", "f5549f1e", "090b1360",
                          "9060ab3c", "9d8f8240", "7aedca7b", "f3eac7e4"))],
 })
+ROLLBACKS = {name: ([dataclasses.replace(rev, base=W2_LIVE_HEAD) for rev in revs] if name.startswith("w2_") else revs)
+             for name, revs in ROLLBACKS.items()}
 
 WRONG_ORDERS = (
     *(dataclasses.replace(rev, base=NIGHT_21_BASE) for rev in WRONG_ORDERS),
-    # Wave 2, on HEAD: two orders that look complete and are not.
-    Revert(("7ee650f1", "3dffb292", "687b9b77")),       # D7 without its follow-up ff971159 (W2-SCHEMA)
-    Revert(("e891f117", "5f1bafd7", "f013fa99")),       # the council's day count without the reader guard's edits
+    # Wave 2, on the wave-2 head: two orders that look complete and are not.
+    Revert(("7ee650f1", "3dffb292", "687b9b77"), base=W2_LIVE_HEAD),    # D7 without its follow-up ff971159 (W2-SCHEMA)
+    Revert(("e891f117", "5f1bafd7", "f013fa99"), base=W2_LIVE_HEAD),    # the council's day count without the reader guard's edits
 )
 
 
@@ -1702,17 +1710,19 @@ def _files_of(clone: pathlib.Path, commits) -> set[str]:
 
 def test_wave_two_taken_out_did_not_leave_the_wave_one_tree(throwaway_clone):
     """The paragraph "Rollback orders of the night build" says: take wave 2 out first, then the wave-1 orders apply
-    (they are tested on `c621dc5e`). Proved here: the whole-wave order applied to HEAD leaves every path that differs
-    from `c621dc5e` among the paths changed after the wave-2 join head (this step's own text and tests), and no
-    wave-1 order touches any of them. A revert reads only the paths its commit touches, so each wave-1 order then
-    applies as it does on `c621dc5e`."""
+    (they are tested on `c621dc5e`). Proved here: the whole-wave order applied to the wave-2 head that went live
+    (`W2_LIVE_HEAD`) leaves every path that differs from `c621dc5e` among the paths changed after the wave-2 join head
+    (the CLAUDE.md step's own text and tests, and the docs), and no wave-1 order touches any of them. A revert reads
+    only the paths its commit touches, so each wave-1 order then applies as it does on `c621dc5e`. (On a later head,
+    wave 3 comes out first; the wave-3 join, 22 Nov 2026, moved this proof from HEAD to `W2_LIVE_HEAD`.)"""
     clone, head = throwaway_clone
     whole = ROLLBACKS["w2_note"][0]
+    assert whole.base == W2_LIVE_HEAD, whole.base
     try:
         ok, why = _try_revert(clone, head, whole)
-        assert ok, f"the whole of wave 2 did not revert on HEAD: {why}"
+        assert ok, f"the whole of wave 2 did not revert on {whole.base}: {why}"
         left = set(_in(clone, "diff", "--name-only", NIGHT_21_BASE).stdout.split())
-        after_join = set(_in(clone, "diff", "--name-only", W2_JOIN_HEAD, head).stdout.split())
+        after_join = set(_in(clone, "diff", "--name-only", W2_JOIN_HEAD, whole.base).stdout.split())
         assert left <= after_join, f"wave 2 taken out left other paths than the wave-1 head's: {sorted(left - after_join)}"
         night_commits: list[str] = []
         for revs in ROLLBACKS.values():
@@ -1741,7 +1751,7 @@ def test_the_rollback_note_did_not_say_where_the_wave_one_orders_were_tested():
         assert words in note, words
     assert all(rev.base == NIGHT_21_BASE for name, revs in ROLLBACKS.items() if not name.startswith("w2_")
                for rev in revs)
-    assert all(not rev.base for name, revs in ROLLBACKS.items() if name.startswith("w2_") for rev in revs)
+    assert all(rev.base == W2_LIVE_HEAD for name, revs in ROLLBACKS.items() if name.startswith("w2_") for rev in revs)
 
 
 def test_a_wave_two_entry_left_out_the_words_of_21_nov():
