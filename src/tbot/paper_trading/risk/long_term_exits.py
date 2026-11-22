@@ -232,13 +232,21 @@ def _lot_opened_today_is_sold_today(prof: object, now: dt.datetime,
     """Is this lot exempt from the event flatten because it opened today and the same-day sale sells it?
 
     True only when the profile says so (``event_flatten_skips_same_day_lots``: the same-day sale ON
-    and ``earnings_blackout_mode`` ``same_day``) AND the lot's fill time is known AND its Eastern
+    and ``earnings_blackout_mode`` ``same_day``) AND the profile's own ``same_day_only`` is True (an
+    overnight rule's profile can carry the field and not the sale) AND the lot's fill time is known AND its Eastern
     date is ``now``'s Eastern date (the market's date is Eastern, never UTC: a lot bought at 20:00
     UTC is the Eastern 15:00 of the same day). Anything unknown is NOT exempt: an unknown fill time
     is not today's, and a fault in this reading answers False, which is the old flatten, so it can
     never raise out of ``decide`` or skip the target and the stop (the caller's rung order is
     unchanged)."""
     if not getattr(prof, "event_flatten_skips_same_day_lots", False):
+        return False
+    # The exemption is "the same-day sale sells it today", so it needs the same-day sale ON in THIS
+    # profile. `profile_from_config` keeps the two together, but the nightly loop's replay builds the
+    # profile from the frozen paper configuration and then sets `same_day_only` from the rule's own
+    # exit block (`interpret.long_term_profile_for`): an overnight rule is "exemption on, sale off",
+    # and nothing would sell its lot today (R17-EVERY-REPORT, review finding S1).
+    if getattr(prof, "same_day_only", False) is not True:
         return False
     if opened_at is None:
         return False

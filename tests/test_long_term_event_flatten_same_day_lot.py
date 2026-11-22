@@ -165,6 +165,66 @@ def test_a_same_day_lot_was_called_an_earlier_day_on_the_utc_clock():
     assert d.reason is ExitReason.HOLD, (d.reason, d.detail)
 
 
+def test_a_late_fill_was_dated_by_its_utc_day():
+    """A lot filled at 20:00 ET (01:00 UTC of the NEXT UTC date) and read at 20:30 ET is a lot of
+    one Eastern day. The exemption compares Eastern dates on both sides; a fill read on the UTC
+    date would call it an earlier day and flatten it. (Real option fills come before 19:00 ET:
+    this is the case that tells the two clocks apart.)"""
+    opened, now = at(20, 0), at(20, 30)
+    assert opened.astimezone(dt.UTC).date() != now.astimezone(ET).date()
+    d = _decide(CFG_ON, now=now, opened_at=opened, window=30.0)
+    assert d.reason is ExitReason.HOLD, (d.reason, d.detail)
+
+
+def test_a_profile_with_the_same_day_sale_off_exempted_a_lot():
+    """The exemption is "the same-day sale sells it today", so it needs the same-day sale ON in the
+    profile ``decide`` is handed, not only when ``profile_from_config`` built it. A profile with the
+    field true and ``same_day_only`` false (the loop builds that for an overnight rule) is
+    flattened as before: nothing would sell that lot today."""
+    on = profile_from_config(CFG_ON)
+    assert on.event_flatten_skips_same_day_lots is True and on.same_day_only is True
+    mixed = dataclasses.replace(on, same_day_only=False)
+    d = _decide(CFG_ON, now=at(10, 5), opened_at=at(10, 0), profile=mixed)
+    assert d.reason is lte.LongTermExitReason.EVENT_FLATTEN, (d.reason, d.detail)
+
+
+@pytest.mark.parametrize("name", ["long_term@overnight", "long_term@trendhold"])
+def test_an_overnight_rule_held_a_lot_through_the_report_in_the_replay(name, tmp_path):
+    """The nightly loop's replay builds its profile from the frozen PAPER configuration (the
+    exemption on) and then sets ``same_day_only`` from the rule's own exit block
+    (``interpret.long_term_profile_for``): an overnight rule is "same-day sale OFF, exemption ON".
+    Without the check above, the control rule ``long_term@overnight`` ("the rule paper ran until 18
+    Nov 2026") and ``long_term@trendhold`` held a lot bought on the report day through the report,
+    where the event flatten sold it at the first fresh bid. Read through the real seed rules and
+    the real ``plan_for``, on the report day of the Q4 row."""
+    import json
+    import pathlib
+
+    from tbot.shadow_learning.rules import interpret
+    from tbot.shadow_learning.rules import schema as sc
+    from tests._rule_loop_support import frozen_for_tests, real_dead_families
+
+    frozen = frozen_for_tests(tmp_path, {"long_term_same_day_only": True})
+    seed = pathlib.Path(__file__).resolve().parents[1] / "rules" / "seed" / f"{name}.json"
+    rule = sc.validate_rule(json.loads(seed.read_text()), frozen=frozen,
+                            dead_families=real_dead_families())
+    assert isinstance(rule, sc.Rule), getattr(rule, "reason", "")
+    plan = interpret.plan_for(rule)
+    assert isinstance(plan, interpret.Plan), plan
+    profile = interpret.long_term_profile_for(plan)
+    assert profile.same_day_only is False, "an overnight rule: the same-day sale is off"
+    assert profile.event_flatten_skips_same_day_lots is True, (
+        "the premise: the frozen paper configuration gives the exemption, the rule gives the "
+        "overnight exit")
+    _eve, report_day, far_expiry, _occ = _q4_days()
+    opened = at(10, 0, day=report_day)
+    for hh, mm in ((10, 5), (15, 35), (15, 59)):
+        d = lte.decide(now=at(hh, mm, day=report_day), entry_price=PAID, mark=PAID, sellable=PAID,
+                       opened_at=opened, expiry=far_expiry, config=frozen, next_event_date=report_day,
+                       printed_bid=PAID, quote_age_s=5.0, profile=profile, close_before_end_min=None)
+        assert d.reason is lte.LongTermExitReason.EVENT_FLATTEN, (name, hh, mm, d.reason, d.detail)
+
+
 def test_the_exemption_hid_the_target_or_the_stop():
     """Guard for the rungs after the one that moved: a same-day lot inside the lead still sells at
     its target and at its stop, off a fresh printed bid, under their own labels."""
