@@ -1153,6 +1153,14 @@ def r22_long_term_one_side(intent: OrderIntent, ctx: RuleContext) -> Verdict:
 
     The refusal says "long-term" and names the switch: the blockers panel labels a refusal "does not say which
     strategy" unless it contains "long-term" or "long_term" (``web/api.py``, ``_refusal_names_long_term``).
+
+    **Carried limits (not built; review of 22 Nov 2026).** (a) A lot the long_term log does not know (a venue
+    order discovered with no tag, a mixed position) is not counted, as for R21. (b) An entry order that RESTS at
+    the venue, or whose outcome is unknown, is not a held side yet: ``Engine._account_state`` reads only the
+    open positions, and ``Engine._lost_order_on`` blocks only the same contract and side. So "a call is lost,
+    the direction flips, a put is sent" passes R22. The ledger holds 0 ``submission_unknown`` events (30
+    ``long_term`` entry orders were cancelled and 29 filled, 4 to 20 Nov 2026), so this is a carried limit, not a
+    measured loss. (c) A pending manual Sell still counts its lot as a held side until the sale fills: intended.
     """
     if (intent.meta or {}).get("strategy") != LONG_TERM:
         return Verdict.ok("R22")

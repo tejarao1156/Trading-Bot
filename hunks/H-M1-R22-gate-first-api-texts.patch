@@ -1,0 +1,103 @@
+--- a/src/tbot/web/api.py
++++ b/src/tbot/web/api.py
+@@ -6137,11 +6137,11 @@
+ 
+ # ---- blockers: the gate the only strategy that trades faces (P-3, UIS-8, 21 Nov 2026) ----
+ 
+-LONG_TERM_GATE_RULES = ("R6", "R14", "R15", "R20", "R21")
++LONG_TERM_GATE_RULES = ("R6", "R14", "R15", "R20", "R21", "R22")
+ """The risk rules that refuse a ``long_term`` buy. ``/api/blockers`` multiplies news x flow x chart x data, which
+ is the path of an untagged news candidate; ``long_term`` takes its direction from the opening-drive move rule and
+-meets these. R6 (the cost gate), R20 (its own daily cap) and R21 (its $2,000 capital envelope) name long-term in
+-their refusal text; R14 (buying power) and R15 (open positions) refuse every proposer and name none. The reason
++meets these. R6 (the cost gate), R20 (its own daily cap), R21 (its $2,000 capital envelope) and R22 (no opposite-side
++lot while one is held) name long-term in their refusal text; R14 (buying power) and R15 (open positions) refuse every proposer and name none. The reason
+ is read from the ledger's refusal table, which is where the engine records it. **Not every rule that can refuse a
+ long_term buy**: the live ledger also holds R2, R9, R17 and NO_CANDIDATE refusals of it, which this panel does not
+ read; the page's heading says so (W6)."""
+@@ -9244,6 +9244,17 @@
+         "session-end flatten window. With no fresh printed bid it holds the lot, "
+         "and a sale that does not fill leaves it overnight. Off carries a lot to its target, its "
+         "stop or its 45-day limit. A prod profile always sets this switch to ON."),
++    "long_term_one_side_only": (
++        "One side for long_term. On refuses a new long_term buy when an open long_term lot is on the other "
++        "side. A call is not bought beside a put, and a put is not bought beside a call. A lot of the same "
++        "side is still allowed. It only refuses. A prod profile always sets this switch to ON. To allow both "
++        "sides, set the settings row long_term_one_side_only to false, and then restart."),
++    "long_term_gate_first_shadow_enabled": (
++        "Gate-first record for long_term, record only. On writes one record for each check with a priced "
++        "long_term pick. If a risk rule refused the live pick, the record holds the first contract in rank "
++        "order that passes every risk rule. It places no order and changes no pick. The rows are never "
++        "counted as trades. A prod profile always sets this switch to OFF. To stop the record, set the "
++        "settings row long_term_gate_first_shadow_enabled to false, and then restart."),
+     "capability_events_enabled": (
+         "Capability record. It writes each change of the capability level, and the reason, to "
+         "the ledger. Only the --status command and the end-of-day review read it. It only "
+--- a/tests/test_p21_page_api_texts.py
++++ b/tests/test_p21_page_api_texts.py
+@@ -163,7 +163,8 @@
+                  "news_widened_direction_enabled", "news_cluster_enabled", "llm_shadow_enabled",
+                  "llm_preopen_enabled", "llm_mimo_enabled", "llm_jev_enabled",
+                  "shadow_auto_promotion_enabled", "run_now_trigger_enabled", "rule_loop_enabled",
+-                 "rule_promotion_gate_enabled", "opening_drive_earn_back_override"):
++                 "rule_promotion_gate_enabled", "opening_drive_earn_back_override",
++                 "long_term_one_side_only", "long_term_gate_first_shadow_enabled"):
+         text = _SWITCH_WHAT[name]
+         assert ";" not in text and "—" not in text, name
+         for sentence in re.split(r"(?<=\.)\s+(?=[A-Z])", text.strip()):
+@@ -324,7 +325,8 @@
+     from tbot.web.api import _SWITCH_WHAT
+ 
+     for name in ("long_term_enabled", "manual_close_fast_lane", "paper_loss_halts_enabled",
+-                 "long_term_same_day_only", "llm_preopen_enabled"):
++                 "long_term_same_day_only", "llm_preopen_enabled", "long_term_one_side_only",
++                 "long_term_gate_first_shadow_enabled"):
+         for word in re.findall(r"\b[a-z]+(?:_[a-z0-9]+){2,}\b", _SWITCH_WHAT[name]):
+             assert word in DEFAULTS or word in {name}, f"{name}: the text names {word}, which is not a setting"
+ 
+--- a/tests/test_p21w2_blockers_long_term_gate.py
++++ b/tests/test_p21w2_blockers_long_term_gate.py
+@@ -28,6 +28,7 @@
+     r15_concurrent_exposure,
+     r20_long_term_daily_limits,
+     r21_long_term_capital_envelope,
++    r22_long_term_one_side,
+ )
+ from tbot.storage.db import connect, migrate
+ from tbot.storage.trades import record_rejection
+@@ -50,6 +51,8 @@
+         "R20": r20_long_term_daily_limits(intent, ctx(account=account(long_term_trades_today=2), config=CFG)),
+         "R21": r21_long_term_capital_envelope(intent, ctx(account=account(long_term_open_cost=1600.0),
+                                                            config=CFG)),
++        "R22": r22_long_term_one_side(intent, ctx(account=account(long_term_open_rights=frozenset({"P"})),
++                                                  config=CFG)),
+     }
+     for code, v in verdicts.items():
+         assert not v.passed and v.rule == code and v.detail, f"the premise: {code} refused ({v})"
+@@ -112,12 +115,25 @@
+     refusals = _real_refusals()
+     gate = _served(tmp_path, refusals)["long_term_gate"]
+     named = {r["rule_code"]: r["newest"]["names_long_term"] for r in gate["rules"]}
+-    assert named == {"R6": True, "R14": False, "R15": False, "R20": True, "R21": True}, named
++    assert named == {"R6": True, "R14": False, "R15": False, "R20": True, "R21": True, "R22": True}, named
+     html = _drawn(tmp_path, {"long_term_gate": gate, "factors": []})
+     r15 = [ln for ln in html.split("</div>") if refusals["R15"] in ln]
+     assert r15 and "does not say which strategy" in r15[0], r15
+ 
+ 
++def test_the_blockers_panel_hid_an_r22_refusal(tmp_path):
++    """R22 (no opposite-side long_term lot while one is held) refuses a long_term buy and its text names long-term: the
++    panel lists it, drawn from the REAL rule function, and tags it long-term."""
++    assert "R22" in LONG_TERM_GATE_RULES
++    refusals = _real_refusals()
++    gate = _served(tmp_path, {"R22": refusals["R22"]})["long_term_gate"]
++    by_rule = {r["rule_code"]: r for r in gate["rules"]}
++    assert by_rule["R22"]["newest"]["detail"] == refusals["R22"]
++    assert by_rule["R22"]["newest"]["names_long_term"] is True
++    html = _drawn(tmp_path, {"long_term_gate": gate, "factors": []})
++    assert refusals["R22"] in html.replace("&#39;", "'").replace("&amp;", "&")
++
++
+ def test_an_unreadable_refusal_log_was_drawn_as_no_refusals(tmp_path):
+     state = DashboardState(config={"symbol": "TSLA", "capital": 1000.0}, conn=None)
+     gate = TestClient(create_app(state)).get("/api/blockers").json()["long_term_gate"]

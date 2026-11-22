@@ -74,6 +74,12 @@ from tbot.ops.hostclock import (
     wake_between,
 )
 from tbot.paper_trading.risk import long_term_exits
+from tbot.paper_trading.risk.long_term_gate_first import (
+    GATE_FIRST_DEADLINE_MARGIN_S,
+    GateFirstAlternatives,
+    GateFirstLook,
+    walk_alternatives,
+)
 from tbot.risk.drawdown import CLEAR_COMMAND, DrawdownHalt, float_state
 from tbot.risk.exit_arms import (
     ARMS,
@@ -632,6 +638,11 @@ class DiscoveredBooking(PlacedOrder):
     fill_keys: tuple[str | None, ...] = ()
 
 
+_GATE_FIRST_FAULTS: set[str] = set()
+"""The causes of a gate-first fault this process has already logged (``"<type>: <message>"``): one traceback per
+cause per process, never one per cycle."""
+
+
 def _open_lot_right(occ_symbol: object) -> str:
     """The option right (``"C"`` or ``"P"``) of an open lot's contract, or ``UNKNOWN_RIGHT`` when its OCC symbol
     cannot be read (R22's input; unknown is not "no lot"). Never raises."""
@@ -868,6 +879,18 @@ class CycleResult:
     survivorship-bias mistake the option-book recorder was written to avoid at
     the contract level.
     """
+    long_term_alternatives: GateFirstAlternatives | None = None
+    """The alternatives to this cycle's live ``long_term`` pick, handed over by the proposer
+    (``app._long_term_intents``) ONLY while the gate-first record is on (LONG-TERM-GATE-FIRST-SHADOW, wave 3,
+    row 17), else ``None``. Consumed and RELEASED (set back to ``None``) by :meth:`Engine._gate_first_look`
+    after the entry loop, so up to 41 intents with their quotes do not ride along on a result the dashboard
+    keeps. Never in :attr:`priced_candidates`, :attr:`decisions` or :attr:`errors`."""
+    long_term_gate_first: GateFirstLook | None = None
+    """What a gate-first picker would have picked this cycle (the first contract, in the live picker's own rank
+    order, that passes every risk rule), or ``None``: the record is off, no ``long_term`` candidate was priced,
+    or the walk raised. RECORD ONLY: written by :meth:`Engine._gate_first_look` after the entry loop, read once
+    by ``Application._record_shadow_loop``, which writes it to ``long_term_gate_first``. Nothing in the engine
+    reads it back."""
     consecutive_loss_halt: str | None = None
     """Why no position was opened, when the bot has bled for N days running.
 
@@ -2559,6 +2582,9 @@ class Engine:
         # describing the identical decision is never submitted twice inside
         # one cycle -- see the note where it is checked, below.
         offered_this_tick: set[str] = set()
+        # LONG-TERM-GATE-FIRST-SHADOW (wave 3): the first priced `long_term` candidate, with the very decision and
+        # rule context its verdict was struck on, for the record after the loop. Read-only: see `_gate_first_look`.
+        gate_first_seed = None
 
         for n, intent in enumerate(intents):
             if time.monotonic() - started > self.deadline_s:
@@ -2644,6 +2670,8 @@ class Engine:
             # and reconstructed later from a rejection code with no intent
             # beside it.
             result.priced_candidates.append((intent, decision))
+            if gate_first_seed is None and (intent.meta or {}).get("strategy") == LONG_TERM:
+                gate_first_seed = (intent, decision, ctx)
             if not decision.allowed:
                 continue
             # TIER-PROMOTION (5 Nov 2026): a shadow-tier strategy's candidate is still priced,
@@ -2774,6 +2802,7 @@ class Engine:
                     result.errors.append(
                         f"submit: {type(exc).__name__}: {exc}")
 
+        self._gate_first_look(gate_first_seed, result, now, started)
         result.elapsed_s = time.monotonic() - started
         return result
 
@@ -9107,6 +9136,73 @@ class Engine:
             held_cost_by_occ=held_cost_by_occ,
         )
 
+    def _gate_first_on(self) -> bool:
+        """Is the gate-first record on for this process? Strict on purpose, at the engine as well as at the doors
+        that already validate it (``config.LONG_TERM_GATE_FIRST_PINNED``): the switch must BE ``True`` (a ``1`` or
+        ``"true"`` is not) and the profile must BE ``paper`` (a missing, mistyped or ``prod`` profile is not): the
+        second lock behind the pin."""
+        cfg = self.config
+        return (cfg.get("long_term_gate_first_shadow_enabled") is True
+                and cfg.get("profile") == PAPER)
+
+    def _gate_first_look(self, seed, result: CycleResult, now: dt.datetime, started: float) -> None:
+        """LONG-TERM-GATE-FIRST-SHADOW (wave 3, plan row 17): what would a gate-first picker have picked?
+
+        Called ONCE, after the entry loop, by :meth:`tick`. ``seed`` is the first priced ``long_term``
+        candidate with its decision and the :class:`RuleContext` the verdict was struck on, or ``None``. The
+        alternatives the proposer ranked are walked in the live picker's own order with the SAME ``evaluate``
+        on that SAME context (the alternatives are alternatives to one decision, so one account state is the
+        true basis), each stamped with this cycle's clock as the live candidate was; the first allowed one, or
+        why the walk stopped, becomes :attr:`CycleResult.long_term_gate_first`.
+
+        **Never a decision.** Pure reads: no order, no key, no venue read, no write. Nothing goes into
+        ``priced_candidates``, ``decisions`` or ``errors``, so no refusal row, no ``long_term_prediction`` row and
+        no cycle text can come of an alternative. The carrier is always released first. **Never raises**: a fault
+        logs its cause once per process and writes no partial record; the live decision was struck before this
+        runs.
+        """
+        carrier, result.long_term_alternatives = result.long_term_alternatives, None
+        if seed is None or carrier is None or not self._gate_first_on():
+            return
+        try:
+            live, decision, ctx = seed
+            picked, rank, examined, end, blockers = live, 1, 0, "skipped", {}
+            if not decision.allowed:
+                deadline_at = started + self.deadline_s - GATE_FIRST_DEADLINE_MARGIN_S
+                outcome = walk_alternatives(
+                    carrier.intents,
+                    lambda alt: evaluate(replace(alt, submitted_at=now), ctx),
+                    may_continue=lambda: time.monotonic() <= deadline_at)
+                examined, end, blockers = outcome.n_examined, outcome.walk_end, outcome.blockers
+                picked = None if outcome.first is None else carrier.intents[outcome.first]
+                rank = None if outcome.first is None else outcome.first + 2
+            quote = None if picked is None else picked.legs[0].quote
+            meta = (picked.meta or {}).get("long_term") if picked is not None else None
+            meta = meta if isinstance(meta, dict) else {}
+            age = None if picked is None else picked.quote_age_s
+            ask = None if quote is None else quote.ask
+            tier, carried = meta.get("book_tier"), meta.get("carried")
+            result.long_term_gate_first = GateFirstLook(
+                cycle_at=result.at, market_date=market_date(result.at),
+                direction=(live.meta or {}).get("direction"),
+                live_occ=live.legs[0].quote.occ_symbol, live_allowed=bool(decision.allowed),
+                live_refusing=None if decision.allowed else ";".join(decision.reason_codes),
+                n_ranked=carrier.ranked_total, n_examined=examined,
+                first_allowed_occ=None if quote is None else quote.occ_symbol,
+                first_allowed_rank=rank,
+                first_allowed_ask=ask if isinstance(ask, (int, float)) and math.isfinite(ask) else None,
+                first_allowed_quote_age_s=(
+                    float(age) if isinstance(age, (int, float)) and math.isfinite(age) else None),
+                walk_end=end,
+                first_allowed_book_tier=tier if isinstance(tier, str) else None,
+                first_allowed_carried=carried if isinstance(carried, bool) else None,
+                examined_blockers=dict(blockers))
+        except Exception as exc:
+            cause = f"{type(exc).__name__}: {exc}"
+            if cause not in _GATE_FIRST_FAULTS:
+                _GATE_FIRST_FAULTS.add(cause)
+                log.exception("gate-first record: %s. The live decision is unchanged and no record is "
+                              "written this cycle", cause)
 
     def _friction_other_strategies_see(self, day: dt.date) -> float:
         """The day's friction R7 compares a candidate's round trip against.

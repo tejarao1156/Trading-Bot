@@ -180,7 +180,10 @@ from tbot.learning import shadow as shadow_loop
 from tbot.learning.desk_shadow_bar_boot import report_desk_shadow_bar
 from tbot.learning.drive_lock_boot import report_drive_lock
 from tbot.learning.earned import earned_confidence
-from tbot.learning.long_term_entry_boot import report_long_term_one_side
+from tbot.learning.long_term_entry_boot import (
+    report_long_term_gate_first,
+    report_long_term_one_side,
+)
 from tbot.learning.long_term_same_day_boot import report_long_term_same_day
 from tbot.learning.loop import LearningLoop
 from tbot.learning.paper_loss_halts_boot import report_paper_loss_switches
@@ -214,9 +217,15 @@ from tbot.paper_trading.compute.long_term import LONG_TERM, LongTermDirection
 from tbot.paper_trading.compute.long_term import contract_cost as long_term_contract_cost
 from tbot.paper_trading.compute.long_term import pick_contract as long_term_pick_contract
 from tbot.paper_trading.compute.long_term import profile_from_config as long_term_profile
+from tbot.paper_trading.compute.long_term import rank_contracts as long_term_rank_contracts
 from tbot.paper_trading.compute.long_term import read_direction as long_term_read_direction
+from tbot.paper_trading.learning.long_term_gate_first import record_gate_first
 from tbot.paper_trading.learning.long_term_giveback_shadow import record_giveback_shadow_reading
 from tbot.paper_trading.learning.long_term_trend_shadow import record_trend_shadow_reading
+from tbot.paper_trading.risk.long_term_gate_first import (
+    GATE_FIRST_MAX_EXAMINED,
+    GateFirstAlternatives,
+)
 from tbot.paper_trading.storage.long_term_log import LongTermLog
 from tbot.research.big_moves import maybe_run_nightly as _maybe_run_big_moves
 from tbot.research.trials import TrialRegistry
@@ -5464,6 +5473,20 @@ class Application:
                               result.at)
         except Exception:
             log.exception("shadow loop: desk what-if recording failed; cycle unaffected")
+        # LONG-TERM-GATE-FIRST-SHADOW (wave 3, row 17): the cycle's record of what a gate-first picker would have
+        # picked, set by `Engine._gate_first_look` after the entry loop. A recorder, never skipped (N3a class A);
+        # its own guard so a missing table (schema v24 not yet applied) or a fault cannot silence the resolution
+        # below. One log line per cause per process.
+        try:
+            look = getattr(result, "long_term_gate_first", None) if result is not None else None
+            if look is not None:
+                with write_lock():
+                    record_gate_first(self.conn, look, now=result.at)
+        except Exception as exc:
+            cause = f"{type(exc).__name__}: {exc}"
+            if cause not in _GATE_FIRST_RECORD_FAULTS:
+                _GATE_FIRST_RECORD_FAULTS.add(cause)
+                log.exception("shadow loop: gate-first recording failed (%s); cycle unaffected", cause)
         if resolve:
             self._resolve_shadow_due()
 
@@ -8805,6 +8828,70 @@ def _chain_book_tier(source: str | None, dte: int | None, config: Mapping[str, A
         return None
 
 
+_GATE_FIRST_RECORD_FAULTS: set[str] = set()
+"""Causes of a gate-first RECORDING fault (the table missing, a lock, a bad value) this process has logged:
+one traceback per cause, not one per cycle."""
+
+_GATE_FIRST_CARRIER_FAULTS: set[str] = set()
+"""Causes of a fault while BUILDING the alternatives, logged once per cause per process."""
+
+
+def _long_term_gate_first_carrier(intent: OrderIntent, snapshot: ChainSnapshot, *, config: dict,
+                                  direction: str, asof: dt.date, profile, held, cooled
+                                  ) -> GateFirstAlternatives | None:
+    """The alternatives to this cycle's live ``long_term`` pick, for the gate-first record (LONG-TERM-GATE-FIRST-SHADOW,
+    wave 3, row 17); ``None`` while the record is off. **Never raises and never changes the live intent.**
+
+    On only while ``long_term_gate_first_shadow_enabled`` is ``True`` on the ``paper`` profile (the pin's second
+    lock). The contracts are ranked by :func:`tbot.paper_trading.compute.long_term.rank_contracts` (built on
+    ``pick_contract``, which is not edited) with the SAME ``held`` and ``cooled`` the live pick used, and each one
+    after the live pick becomes an intent by ``dataclasses.replace`` of the live ``intent``: the same quantity,
+    underlying age and tag, repriced at its own ask, its own take-profit target, its own quote age, and a meta whose
+    quote-specific values are its own. **No new order-object construction site** (the order-site counts of this module do not move), and the
+    meta carries ``gate_first_shadow: True`` so an alternative that ever reached a submit would say what it was. The
+    engine stamps the cycle's clock on each before the rules see it, as it does for the live candidate.
+    """
+    try:
+        if config.get("long_term_gate_first_shadow_enabled") is not True or config.get("profile") != PAPER:
+            return None
+        ranked = long_term_rank_contracts(
+            snapshot.quotes, direction, asof=asof, config=config, profile=profile, held=held,
+            cooled_off=cooled, limit=GATE_FIRST_MAX_EXAMINED + 2)
+        live_occ = intent.legs[0].quote.occ_symbol
+        built = []
+        for quote in ranked:                      # named `quote`: tests/test_iv_known_was_written_by_five_and_read_by_nobody.py
+            # evaluates the `iv` expression below with the name `quote` bound, exactly as written
+            if quote.occ_symbol == live_occ:
+                continue
+            age = snapshot.quote_age_for(quote)
+            meta = dict(intent.meta or {})
+            meta["headline"] = f"long-term {'call' if direction == 'up' else 'put'}: {quote.occ_symbol}"
+            meta["greeks"] = {"delta": quote.delta, "theta": quote.theta,
+                              "vega": quote.vega if quote.vega_known else None,
+                              "iv": quote.iv if quote.iv_known else None}
+            detail = dict(meta.get("long_term") or {})
+            detail.update(dte=quote.dte(asof), delta=quote.delta, cost=long_term_contract_cost(quote),
+                          spread_fraction=quote.spread_fraction, quote_age_s=age,
+                          quote_stamp=quote.fetched_at.isoformat() if quote.fetched_at is not None else None,
+                          carried=quote.carried,
+                          book_tier=_chain_book_tier(snapshot.source, quote.dte(asof), config))
+            meta["long_term"] = detail
+            meta["gate_first_shadow"] = True
+            built.append(replace(
+                intent, legs=[Leg(quote=quote, side=Side.BUY)], limit_price=quote.ask,
+                profit_target=profile.take_profit_fraction * quote.ask * 100.0, quote_age_s=age,
+                meta=meta))
+        return GateFirstAlternatives(intents=tuple(built[:GATE_FIRST_MAX_EXAMINED + 1]),
+                                     ranked_total=len(ranked))
+    except Exception as exc:
+        cause = f"{type(exc).__name__}: {exc}"
+        if cause not in _GATE_FIRST_CARRIER_FAULTS:
+            _GATE_FIRST_CARRIER_FAULTS.add(cause)
+            log.exception("gate-first record: the alternatives could not be built (%s); the live pick is "
+                          "unchanged and no record is written this cycle", cause)
+        return None
+
+
 def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: dict,
                        state: DashboardState, log: LongTermLog, asof: dt.date,
                        bar_stage=None) -> list[OrderIntent]:
@@ -8923,6 +9010,16 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
     )
     say(f"proposed {quote.occ_symbol} at ${quote.ask:.2f} (direction {direction}, cost "
        f"${cost or 0:.0f})")
+    # LONG-TERM-GATE-FIRST-SHADOW (wave 3, row 17): hand the engine the alternatives to the live pick, for the
+    # record of what a gate-first picker would have picked. After the live intent is complete, in its own guard
+    # that never raises, and on the result, never in the returned list: the live intent is returned exactly as it
+    # was built above.
+    carrier = _long_term_gate_first_carrier(
+        intent, snapshot, config=config, direction=direction, asof=asof, profile=profile, held=held,
+        cooled=cooled)
+    if carrier is not None:
+        with contextlib.suppress(Exception):          # a result with no such field must not cost the live intent
+            result.long_term_alternatives = carrier
     return [intent]
 
 
@@ -13238,11 +13335,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # LONG-TERM-SAME-DAY (18 Nov 2026): the same-day sale's switch, with its value and its source.
     # Never raises (it logs its own failure), like the reports around it.
     report_long_term_same_day(config, _built_in, _settings_rows, _merged_env)
-    # LONG-TERM-ONE-SIDE (wave 3): one line, the value and where it came from.
-    report_long_term_one_side(config, _built_in, _settings_rows, _merged_env)
     # PAPER-LOSS-HALTS-OFF (18 Nov 2026): the two paper-loss switches (the three halts; R7 for
     # long_term), the rules each covers, "off on paper" or "on", with value and source. Never raises.
     report_paper_loss_switches(config, _built_in, _settings_rows, _merged_env)
+    # LONG-TERM-ONE-SIDE and LONG-TERM-GATE-FIRST-SHADOW (wave 3): one line each, the value and where it came from.
+    # AFTER the paper-loss report on purpose: `test_build_never_called_the_paper_loss_boot_report` holds that report
+    # as the statement right after `report_long_term_same_day`, so a new line goes below it, not between them.
+    report_long_term_one_side(config, _built_in, _settings_rows, _merged_env)
+    report_long_term_gate_first(config, _built_in, _settings_rows, _merged_env)
     _report_shadow_auto_promotion(config, _built_in, _settings_rows, _merged_env)
     # LEARNING-LOOP (17 Nov 2026): the nightly loop's and the Apply gate's switches, each with its
     # value and its source. Never raises (it logs its own failure), like the reports around it.

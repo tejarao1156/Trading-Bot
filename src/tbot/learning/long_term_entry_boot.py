@@ -1,18 +1,20 @@
-"""The boot lines for the wave-3 ``long_term`` entry switches (LONG-TERM-ONE-SIDE, plan row 18; wave 3 of
-the 20-21 Nov 2026 build).
+"""The boot lines for the wave-3 ``long_term`` entry switches (LONG-TERM-ONE-SIDE, plan row 18, and
+LONG-TERM-GATE-FIRST-SHADOW, plan row 17; wave 3 of the 20-21 Nov 2026 build).
 
 Every switch in this project says, at every boot, what it is set to and where the value came from
 (a default, a settings row, or the environment), and says so when a prod profile overruled what was
-asked. This module does that for one switch (the second wave-3 switch joins it in the next commit):
+asked. This module does that for two switches:
 
 * ``long_term_one_side_only``: R22, no opposite-side ``long_term`` lot while one is held.
+* ``long_term_gate_first_shadow_enabled``: the record of what a gate-first picker would have picked.
+  It records only; the live picker is unchanged.
 
 (The wave-3 row 16 switch, the entry read, joins this file when it is built, as the map says.)
 
 Each report is a function of its arguments and the log. It reads no file and writes nothing.
 
 WRITER / CYCLE: none; each writes one log line. READER / VISIBLE: the operator, in the boot log, once
-per start. CALLER: ``app.build`` calls it beside ``report_long_term_same_day``
+per start. CALLER: ``app.build`` calls both beside ``report_long_term_same_day``
 (``tests/test_long_term_one_side_config.py`` fails the build if it does not).
 """
 from __future__ import annotations
@@ -21,15 +23,18 @@ import logging
 from collections.abc import Mapping
 from typing import Any
 
-from tbot.config import LONG_TERM_ONE_SIDE_PINNED
+from tbot.config import LONG_TERM_GATE_FIRST_PINNED, LONG_TERM_ONE_SIDE_PINNED
 from tbot.storage.config_sync import value_sources
 
 log = logging.getLogger(__name__)
 
-__all__ = ["report_long_term_one_side"]
+__all__ = ["report_long_term_gate_first", "report_long_term_one_side"]
 
 ONE_SIDE_KEY = next(iter(LONG_TERM_ONE_SIDE_PINNED))
 """``long_term_one_side_only``, read from the pin so this file does not spell the key a second time."""
+
+GATE_FIRST_KEY = next(iter(LONG_TERM_GATE_FIRST_PINNED))
+"""``long_term_gate_first_shadow_enabled``, read from its pin for the same reason."""
 
 
 def _source(key: str, config: Mapping[str, Any], built_in: Mapping[str, Any],
@@ -77,4 +82,35 @@ def report_long_term_one_side(config: Mapping[str, Any], built_in: Mapping[str, 
         return [line]
     except Exception:
         log.exception("could not report the long_term one-side switch; trading is unaffected")
+        return []
+
+
+def report_long_term_gate_first(config: Mapping[str, Any], built_in: Mapping[str, Any],
+                                rows: Mapping[str, Any],
+                                env: Mapping[str, str] | None) -> list[str]:
+    """Log, at INFO, one line: the gate-first record's switch, its value, its source and what it does.
+
+    Arguments are those of ``report_long_term_same_day``. Never raises."""
+    try:
+        source = _source(GATE_FIRST_KEY, config, built_in, rows, env)
+        values = f"Values and sources: {GATE_FIRST_KEY}={config.get(GATE_FIRST_KEY)!r} [{source}]"
+        if config.get(GATE_FIRST_KEY) is True:
+            line = (
+                "long_term: gate-first record ON. Each cycle with a priced long_term pick, the bot "
+                "writes one record. When a risk rule refused the live pick, the record holds the first "
+                "contract that passes every risk rule, in the picker's own rank order, up to 40 "
+                "contracts (or says why the walk stopped). When the live pick was allowed, the record "
+                "says so and walks nothing. It records only: it places no order, changes no "
+                "pick and feeds no learner, and the live picker is unchanged. The row says what the "
+                "rules would allow, not what is good. Paper only: a prod profile keeps it off. "
+                f"To stop the record, set {GATE_FIRST_KEY} to false and restart. {values}")
+        else:
+            line = (
+                "long_term: gate-first record OFF. The bot does not record what a gate-first picker would "
+                "have picked. The live picker is unchanged either way. A prod profile keeps it off. "
+                f"To record it (paper only), set {GATE_FIRST_KEY} to true and restart. {values}")
+        log.info("%s", line)
+        return [line]
+    except Exception:
+        log.exception("could not report the long_term gate-first record; trading is unaffected")
         return []
