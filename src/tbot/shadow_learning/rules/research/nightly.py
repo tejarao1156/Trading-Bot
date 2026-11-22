@@ -16,10 +16,13 @@ past 06:15 Eastern of the next TRADING day after D (the exchange calendar, so a 
 Monday), and (2) the bot has restarted since D's cutoff (the close plus five minutes), which the
 runner reads from the modified time of the bot's lock file, rewritten at every start (in the folder
 of the bot's resolved ``sqlite_path``, as the bot locks it: :func:`bot_lock_path`). The
-bot's recorder writes a session's last snapshots, and the whole book of a thin day, only at its next
-restart, stamped before the session's cutoff: on this host that has been the next weekday morning
-(every Friday's tail was written the following Monday) or, after a missed restart, a day or two
-later. A freeze before it misses those rows, stores the day as unrecorded and skips it for good. A
+bot's recorder COMPACTS a session's last snapshots into one book file only at its next restart
+(file times of the merged ``book-*`` files: on this host the next weekday morning, so every Friday's
+tail was merged the following Monday). **Corrected 21 Nov 2026 (W3-REVIEW, measured):** the snapshots
+themselves are NOT written late. Each is written as its own part file at its own cycle, 9 to 66 s after
+its stamp, and every reader reads part files (``recorded_at`` of the 15:44 to 15:58 snapshots of 20 Nov).
+This rule keeps waiting for the restart because a compaction that runs while a reader lists the folder
+can hide snapshots, not because the tail is unwritten. A freeze during it can miss rows and skip the day. A
 missing or unreadable lock means nothing can be called final: the run says it is WAITING and writes
 no row. A session that is not final is tried again the next night. This replaces the earlier plan
 text ("after midnight use ``research_daily.input_dates``"), which named a session the recorder had
