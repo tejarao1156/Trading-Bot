@@ -200,3 +200,12 @@ def test_the_day_file_lost_the_money_label():
         assert words in section, (words, section)
     assert "Profit lock: not in profit" in md[md.index("### `opening_drive`"):]
     assert "money" in rec.record_json(record)["strategies"][0]
+
+
+def test_a_what_if_figure_was_counted_for_macd_rsi_by_the_window_sum():
+    """`day_money` writes no what-if figure for `macd_rsi`, and `window_money` refuses one all the same (a second lock)."""
+    money = rr.DayMoney("macd_rsi", DAY, 0, 0, 0.0, 3, 2, 9.0)
+    practice = {("macd_rsi", DAY): rr.DayPractice("macd_rsi", DAY, 0, 0, 0.0, 3, 2, 9.0, money=money)}
+    sample = rr.window_money(practice, "macd_rsi", [DAY])
+    assert sample.basis == "none" and sample.n == 0
+    assert rr.window_money(practice, "macd_rsi", [DAY], basis="what-if").n == 0
