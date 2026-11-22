@@ -11328,12 +11328,16 @@ def _build_entry_reader(config: dict, builder: WebullChainBuilder | None, quotes
         limiter = getattr(builder, "_snapshot_limiter", None)
         if (limiter is None or not callable(getattr(limiter, "remaining", None))
                 or not callable(getattr(limiter, "record", None))
-                or not callable(getattr(quotes, "held_snapshot", None))
-                or not callable(getattr(quotes, "held_hold_reason", None))):
+                or not callable(getattr(quotes, "entry_snapshot", None))
+                or not callable(getattr(quotes, "entry_hold_reason", None))):
             log.error("entry read: the Webull reader or the chain builder lacks what the in-cycle read "
                       "needs; it is OFF this boot")
             return None
-        return HeldReader(quotes, limiter, max_age_s=float(exit_rules.trail_max_quote_age_s))
+        # The entry read's OWN path on the shared reader (review S2 of 22 Nov 2026): it yields to every open
+        # breaker and its failures never touch the held path, so a failed entry read cannot hold the next
+        # cycle's stop and target read. Attribute references, so the dead-symbol guard sees the two callers.
+        return HeldReader(quotes, limiter, max_age_s=float(exit_rules.trail_max_quote_age_s),
+                          hold_reason=quotes.entry_hold_reason, snapshot=quotes.entry_snapshot)
     except Exception:
         log.exception("could not build the entry reader; a long_term entry is priced off the chain row")
         return None

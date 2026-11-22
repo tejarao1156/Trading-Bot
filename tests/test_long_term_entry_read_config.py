@@ -162,7 +162,17 @@ def _builder():
 
 
 def _quotes():
-    return SimpleNamespace(held_snapshot=lambda symbols: {}, held_hold_reason=lambda: None)
+    """The shared Webull reader as the entry reader needs it: its own two calls. The held ones raise, so a reader
+    built over them is caught (review S2 of 22 Nov 2026: the entry read has its own path on the shared reader)."""
+
+    def held_snapshot(symbols):
+        raise AssertionError("the entry reader used the held read's request")
+
+    def held_hold_reason():
+        raise AssertionError("the entry reader used the held read's gate")
+
+    return SimpleNamespace(entry_snapshot=lambda symbols: {}, entry_hold_reason=lambda: None,
+                           held_snapshot=held_snapshot, held_hold_reason=held_hold_reason)
 
 
 def test_an_entry_reader_was_built_where_the_read_must_not_run():
@@ -179,9 +189,23 @@ def test_an_entry_reader_was_built_where_the_read_must_not_run():
             ("a reporting process", paper, _builder(), _quotes(), True),
             ("no chain builder", paper, None, _quotes(), False),
             ("no Webull reader", paper, _builder(), None, False),
-            ("a reader with no exit read", paper, _builder(), SimpleNamespace(), False),
+            ("a reader with no entry read", paper, _builder(), SimpleNamespace(), False),
+            ("an older reader with the held read only", paper, _builder(),
+             SimpleNamespace(held_snapshot=lambda symbols: {}, held_hold_reason=lambda: None), False),
             ("a builder with no window", paper, SimpleNamespace(), _quotes(), False)):
         assert _build_entry_reader(cfg, builder, quotes, rules, read_only=read_only) is None, why
+
+
+def test_the_entry_reader_asked_the_entry_path_and_never_the_held_one():
+    """The reader built by ``app`` hands the entry calls to ``HeldReader``: a read goes through ``entry_snapshot`` and
+    is gated by ``entry_hold_reason``, and the held ones (which raise in this fixture) are never touched."""
+    sent, gated = [], []
+    quotes = SimpleNamespace(entry_snapshot=lambda symbols: sent.append(list(symbols)) or {},
+                             entry_hold_reason=lambda: gated.append(1),
+                             held_snapshot=_quotes().held_snapshot, held_hold_reason=_quotes().held_hold_reason)
+    reader = _build_entry_reader({**load_config({}), KEY: "read"}, _builder(), quotes, ExitRules(), read_only=False)
+    got = reader(["TSLA261218C00450000"])
+    assert gated == [1] and sent == [["TSLA261218C00450000"]] and got.requests == 1
 
 
 def test_the_entry_reader_does_not_depend_on_the_held_read_mode():

@@ -3058,6 +3058,91 @@ class WebullQuotes:
         self._record_watch_success("stock_snapshot")
         return self._stock_print_from(resp, symbol)
 
+    # --- LONG-TERM-ENTRY-READ (wave 3, plan row 16; fix round of 22 Nov 2026, review S2) ---------------------
+    # The ENTRY read's own path on the shared reader. Class defaults, so no ``__init__`` line is needed.
+    _entry_failures: int = 0
+    _entry_open_until: float | None = None
+
+    def entry_hold_reason(self) -> str | None:
+        """Why the engine's read before a ``long_term`` ENTRY must not ask the venue right now, or ``None``.
+
+        **It yields to the exit read.** Held while the shared breaker is open, whatever opened it (the row-19
+        exemption that lets the HELD read go through a pause that timeouts alone opened does not apply here: an
+        entry read adds load to a slow host and gains a price, the held read protects a lot), while the held
+        path's own breaker is open, and for :data:`WATCH_BACKOFF_S` after three entry reads in a row failed.
+        Never raises -- an unreadable state is a reason to wait.
+        """
+        try:
+            if self._breaker_open():
+                return self.breaker_reason() or "the reader's breaker is open"
+            if self._watch_breaker_open():
+                remaining = max(0.0, (self._watch_open_until or 0.0) - self._clock())
+                return f"{self._endpoint}: watch breaker open ({remaining:.0f}s)"
+            until = self._entry_open_until
+            if until is not None and self._clock() < until:
+                return f"{self._endpoint}: entry read paused ({max(0.0, until - self._clock()):.0f}s)"
+        except Exception:
+            return "the reader's breaker state could not be read"
+        return None
+
+    def entry_snapshot(self, symbols: list[str]) -> dict[str, Snapshot]:
+        """Quotes for the contract the engine is about to BUY, one request, keyed by symbol. Never raises.
+
+        The request :meth:`held_snapshot` sends (the same SDK call, the same row reader: a row with no bid or no
+        ask is absent, a published zero is a measurement), with the failure bookkeeping of the entry path
+        (:meth:`_record_entry_failure`): a failure here never touches the held path's ladder, its back-off or
+        the shared failure count, so a failed entry read cannot hold the next cycle's stop and target read.
+        The caller (``HeldReader``) asks :meth:`entry_hold_reason` first. A symbol the venue did not answer is
+        absent: unknown is not a price.
+        """
+        if not symbols:
+            return {}
+        batch = list(symbols)[:MAX_SYMBOLS_PER_REQUEST]
+        sent_at = self._clock()
+        try:
+            resp = self._client().get_option_snapshot(batch, _CATEGORY)
+        except Exception as exc:
+            self._record_entry_failure(exc, len(batch), sent=sent_at)
+            return {}
+        self._entry_failures = 0
+        try:
+            body = resp.json() if hasattr(resp, "json") else resp
+        except Exception:
+            log.warning("webull quotes: entry snapshot body was not readable JSON")
+            return {}
+        if not isinstance(body, list):
+            log.warning("webull quotes: entry snapshot returned %s, not a list", type(body).__name__)
+            return {}
+        out: dict[str, Snapshot] = {}
+        for row in body:
+            if not isinstance(row, dict):
+                continue
+            snap = quote_from_snapshot(row)
+            if snap is not None:
+                out[snap.quote.occ_symbol] = snap
+        return out
+
+    def _record_entry_failure(self, exc: BaseException, n: int, *, sent: float | None = None) -> None:
+        """An entry read failed. A rate limit (HTTP 429) and an error nobody can classify go to the shared
+        machinery, as for any request: the vendor said stop, or the cause is unknown, and every reader must
+        hear it. Everything else (a timeout, a connection error, a server error) is the entry path's alone:
+        it counts on the entry path's own failure count, and three in a row pause the ENTRY read for
+        :data:`WATCH_BACKOFF_S`. Neither the held path's ladder or back-off nor the shared count, deadline and
+        cut-off is touched (review S2: one 503 on an entry read used to hold the next cycle's exit read)."""
+        kind = classify_failure(exc)
+        if kind in (FAILURE_RATE_LIMIT, FAILURE_UNCLASSIFIED):
+            self._record_failure(exc, n, "snapshot", sent=sent)
+            return
+        self._entry_failures += 1
+        log.warning("webull quotes: entry read for %d symbol(s) failed (%s: %s)",
+                    n, type(exc).__name__, self._redacted(exc))
+        if self._entry_failures >= BREAKER_THRESHOLD:
+            self._entry_open_until = self._clock() + WATCH_BACKOFF_S
+            self._entry_failures = 0
+            log.warning("webull quotes: %d entry reads in a row failed against %s; the entry read is not asking "
+                        "again for %.0fs. The exit read and the chain scan are unaffected.",
+                        BREAKER_THRESHOLD, self._endpoint, WATCH_BACKOFF_S)
+
     def stock_bars_fetch(self, symbol: str, count: int = 200, *,
                          now: dt.datetime,
                          end_time: dt.datetime | None = None,
