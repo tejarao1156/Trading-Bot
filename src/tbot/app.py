@@ -13308,12 +13308,15 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # LONG-TERM-SAME-DAY (18 Nov 2026): the same-day sale's switch, with its value and its source.
     # Never raises (it logs its own failure), like the reports around it.
     report_long_term_same_day(config, _built_in, _settings_rows, _merged_env)
-    # LONG-TERM-ONE-SIDE and LONG-TERM-GATE-FIRST-SHADOW (wave 3): one line each, the value and where it came from.
-    report_long_term_one_side(config, _built_in, _settings_rows, _merged_env)
+    # LONG-TERM-GATE-FIRST-SHADOW (wave 3): one line, the value and where it came from.
     report_long_term_gate_first(config, _built_in, _settings_rows, _merged_env)
     # PAPER-LOSS-HALTS-OFF (18 Nov 2026): the two paper-loss switches (the three halts; R7 for
     # long_term), the rules each covers, "off on paper" or "on", with value and source. Never raises.
     report_paper_loss_switches(config, _built_in, _settings_rows, _merged_env)
+    # LONG-TERM-ONE-SIDE (wave 3): the value and where it came from. BELOW the paper-loss report on purpose:
+    # `test_build_never_called_the_paper_loss_boot_report` holds that report as the statement right after
+    # `report_long_term_same_day`, so a new line goes below it, not between them.
+    report_long_term_one_side(config, _built_in, _settings_rows, _merged_env)
     _report_shadow_auto_promotion(config, _built_in, _settings_rows, _merged_env)
     # LEARNING-LOOP (17 Nov 2026): the nightly loop's and the Apply gate's switches, each with its
     # value and its source. Never raises (it logs its own failure), like the reports around it.

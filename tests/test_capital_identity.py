@@ -173,7 +173,11 @@ def rule_grid(pf, table: list[str]) -> dict:
             # carries meta["strategy"] == LONG_TERM), a different question again, and
             # the golden predates both -- including them would move every case's
             # verdict list for a reason that has nothing to do with capital events.
-            _excluded_names = ("r20_long_term_daily_limits", "r21_long_term_capital_envelope")
+            # R22 (LONG-TERM-ONE-SIDE, wave 3, 21 Nov 2026) is the same kind of rule and is
+            # excluded for the same reason: a no-op for this untagged grid, and newer than the
+            # golden. Do not re-record the golden for it.
+            _excluded_names = ("r20_long_term_daily_limits", "r21_long_term_capital_envelope",
+                               "r22_long_term_one_side")
             eighteen = [r for r in RULES
                         if getattr(r, "rule_code", None) != "R19"
                         and r.__name__ not in _excluded_names]
