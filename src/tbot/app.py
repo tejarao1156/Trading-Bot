@@ -9527,6 +9527,11 @@ def _refusal_code(err: str) -> str:
         return "LOSING_STREAK_HALT"
     if "forbids opening" in err:
         return "LEVEL_SHUT"
+    if err.startswith("ENTRY READ FAILED"):
+        # LONG-TERM-ENTRY-READ (wave 3): a fault in OUR code on the entry read's path (the read stage, or the
+        # rules on the fresh quote). Not an exit finding: it must never start with a stuck-exit stem of the page
+        # (`HELD READ`, `EXIT NOT ...`). A step that failed.
+        return "STAGE_ERROR"
     if err.startswith("ingest over budget"):
         return "INGEST_SLOW"
     if err.startswith("VENUE FILL"):
@@ -9564,11 +9569,6 @@ def _refusal_code(err: str) -> str:
         # NO_CANDIDATE, "nothing worth buying", on 18 session cycles of 20 Nov while a lot could not be
         # sold: the same family as the lines above, anchored on the engine's own opening.
         return "EXIT_BLOCKED"
-    if err.startswith("ENTRY READ FAILED"):
-        # LONG-TERM-ENTRY-READ (wave 3): a fault in OUR code on the entry read's path (the read stage, or the
-        # rules on the fresh quote). Not an exit finding: it must never start with a stuck-exit stem of the page
-        # (`HELD READ`, `EXIT NOT ...`). A step that failed.
-        return "STAGE_ERROR"
     if err.startswith("HELD READ ("):
         # The shadow-mode variant, "HELD READ (shadow, decides nothing): ...". It blocks no exit
         # (nothing is sold off it in that mode): a step that produced nothing, so STAGE_ERROR.
