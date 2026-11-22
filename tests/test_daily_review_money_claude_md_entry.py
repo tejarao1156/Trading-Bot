@@ -29,6 +29,9 @@ README = (ROOT / "docs" / "rules-daily" / "README.md").read_text()
 LEAD = "- **The daily review judges a step by money too, and leaves a strategy in profit alone"
 POINTER = '*Amended 22 Nov 2026 (DR-MONEY; the entry "The daily review judges a step by money too" below in this section).*'
 BASE = "973d15e3"
+MONEY_HEAD = "50e21006"
+"""The last commit of the money build. The revert order below is applied here, not at HEAD: the daily review's next entry (DR-LEARN, 22 Nov
+2026) is built on top of it and edits the same files, so a revert of the money commits at a later head is not a revert to `BASE` any more."""
 TEST_FILES = ("tests/test_daily_review_money_sample.py", "tests/test_daily_review_money_verdict.py",
               "tests/test_daily_review_profit_lock.py", "tests/test_daily_review_money_script.py",
               "tests/test_daily_review_money_fix_round.py", "tests/test_daily_review_money_claude_md_entry.py")
@@ -166,7 +169,7 @@ def _git(cwd, *args, timeout=300):
 
 
 def test_the_stated_revert_order_did_not_apply(tmp_path):
-    """The order is applied in a throwaway clone at HEAD: it applies with no conflict, and the four files it names are the text of the
+    """The order is applied in a throwaway clone at the money head (`MONEY_HEAD`): it applies with no conflict, and the four files it names are the text of the
     live head (`973d15e3`) afterwards; the new test files are gone."""
     entry = _entry()
     found = re.search(r"`git revert --no-commit ((?:[0-9a-f]{8} ?)+)`", entry)
@@ -175,9 +178,9 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
     assert len(shas) >= 6, shas
     if not (ROOT / ".git").exists():
         pytest.skip("not a git checkout (no .git)")
-    head = _git(ROOT, "rev-parse", "HEAD")
+    head = _git(ROOT, "rev-parse", f"{MONEY_HEAD}^{{commit}}")
     if head.returncode != 0:
-        pytest.skip("git cannot read HEAD here")
+        pytest.skip(f"the money head {MONEY_HEAD} is not a commit here (a rebased history): the order is not applied")
     for sha in (BASE, *shas):
         if _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode != 0:
             pytest.skip(f"{sha} is not a commit in this repository")
@@ -186,7 +189,7 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
     if made.returncode != 0:
         pytest.skip(f"git clone --shared failed: {made.stderr.strip()[:120]}")
     if _git(clone, "checkout", "--detach", "-q", head.stdout.strip()).returncode != 0:
-        pytest.skip("could not check out HEAD in the clone")
+        pytest.skip(f"could not check out {MONEY_HEAD} in the clone")
     done = _git(clone, "revert", "--no-commit", *shas)
     assert done.returncode == 0, f"git revert --no-commit {' '.join(shas)} failed: {done.stdout[-200:]} {done.stderr[-200:]}"
     for path in ("src/tbot/research/rule_review.py", "src/tbot/research/rule_review_record.py", "scripts/daily_rule_review.py",
