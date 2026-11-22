@@ -21,9 +21,11 @@ from pathlib import Path
 
 import pytest
 
+from tbot.config import load_config
 from tbot.learning import change_ledger_door as door
 from tbot.ops import change_ledger as ledger
 from tbot.research import rule_review as rr
+from tbot.storage import config_sync
 from tests.eod_review_fixture import add_prediction, add_rejection, fixture_log, make_ledger, seed
 from tests.test_daily_review_fix_round_script import (
     FRI,
@@ -38,6 +40,7 @@ from tests.test_daily_review_fix_round_script import (
 )
 from tests.test_daily_rule_review_rules import _change
 
+REAL_CHANGE_LEDGER_DOOR = True          # tests/conftest.py stubs the ledger door (an empty ledger) unless a module says this
 ROOT = Path(__file__).resolve().parents[1]
 WED = dt.date(2026, 11, 25)
 BASE = "973d15e3"                                    # the live head before this build: its reader is the "older code"
@@ -158,23 +161,24 @@ def test_an_older_code_reader_failed_on_a_money_event(drive, tmp_path, monkeypat
     either: the old code skips a word that is not in its `TERMINAL`, and the door counts it as a normal event."""
     old = _old_module(tmp_path, monkeypatch)
     step = _step_and_next_change(drive)
-    acks_before, _ = door.acknowledged_rows(drive)
+    base = load_config({"TBOT_DATA_DIR": str(drive)})
+    rows, drifted = {step.key: step.new}, {step.key: (step.new, step.old)}
+    acknowledged_before = config_sync._ledgered(base, rows, drifted)
+    assert step.key in acknowledged_before, "the live bot's door reads the stepped row as deliberate (a real read, not the stub)"
     _run(drive, TUE)
     row = _rows(drive)[step.change_id]
     assert [e.detail["verdict"] for e in row.events if e.event == "verdict"] == ["worked", "money_lost"]
     stored = old._stored_terminal(row)
     assert stored is not None and stored.verdict == "worked" and stored.session == MON, "the old reader reads the first verdict"
     assert "money_lost" not in old.TERMINAL and "money_lost" not in old.FAILED
-    rows = list(door.read_ledger(drive).rows)
+    ledger_rows = list(door.read_ledger(drive).rows)
     sessions = old.sessions_back(TUE)
-    verdicts = old.judge_changes(rows, {}, sessions, TUE)
+    verdicts = old.judge_changes(ledger_rows, {}, sessions, TUE)
     assert verdicts[step.change_id].verdict == "worked", "the stored first verdict, whatever follows it"
-    assert old._failed_in_window(rows, verdicts, sessions) == set(), "the old block does not know the new word: it is not a failure to it"
+    assert old._failed_in_window(ledger_rows, verdicts, sessions) == set(), "the old block does not know the new word: no failure to it"
     read = door.read_ledger(drive)
     assert read.bad_lines == 0 and read.complaint is None, "the door reads the new event as a normal one"
-    acks_after, _ = door.acknowledged_rows(drive)
-    assert {k: (a.value, a.state) for k, a in acks_after.items() if k == step.key} == \
-           {k: (a.value, a.state) for k, a in acks_before.items() if k == step.key}
+    assert config_sync._ledgered(base, rows, drifted) == acknowledged_before, "the bot-side door answers the same after the money event"
 
 
 def test_the_bot_side_door_ignored_the_verdict_words():
