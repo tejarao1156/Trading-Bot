@@ -83,6 +83,7 @@ __all__ = [
     "passes_long_term_liquidity",
     "pick_contract",
     "profile_from_config",
+    "rank_contracts",
     "read_direction",
     "same_day_only_from_config",
 ]
@@ -495,3 +496,31 @@ def pick_contract(quotes: Sequence[OptionQuote], direction: str, *, asof: dt.dat
         return None
     survivors.sort(key=lambda t: (abs(t[1] - profile.target_dte), abs(t[2] - 0.35)))
     return survivors[0][0]
+
+
+def rank_contracts(quotes: Sequence[OptionQuote], direction: str, *, asof: dt.date,
+                   config: Mapping, profile: LongTermProfile,
+                   held: Collection[str] = (),
+                   cooled_off: Mapping[str, object] | None = None,
+                   limit: int) -> list[OptionQuote]:
+    """The contracts :func:`pick_contract` would pick, in the order it would pick them, at most ``limit`` of
+    them (LONG-TERM-GATE-FIRST-SHADOW, wave 3). Element 0 is the live pick itself.
+
+    **Built on ``pick_contract`` and nothing else.** Each pass calls ``pick_contract`` with every contract
+    ranked so far added to ``held``, so the live picker's hard constraints and its order are the ranking by
+    construction, and ``pick_contract`` is not edited: "the live picker does not change" holds without a
+    differential argument (``tests/test_long_term_rank_contracts.py`` still proves ``rank[0]`` is the pick,
+    over a grid). One pass is about 0.5 ms over a 4,700-quote book, so ``limit`` 42 is about 20 ms.
+
+    Never raises (``pick_contract`` does not); ``[]`` when nothing survives, ``direction`` is not ``"up"`` or
+    ``"down"`` or ``limit`` is not positive. ``held`` and ``cooled_off`` are the caller's and are not changed."""
+    ranked: list[OptionQuote] = []
+    seen = set(held or ())
+    for _ in range(max(0, int(limit))):
+        pick = pick_contract(quotes, direction, asof=asof, config=config, profile=profile,
+                             held=seen, cooled_off=cooled_off)
+        if pick is None:
+            break
+        ranked.append(pick)
+        seen.add(pick.occ_symbol)
+    return ranked

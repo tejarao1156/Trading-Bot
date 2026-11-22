@@ -56,6 +56,8 @@ __all__ = [
     "HELD_WATCH_MODES",
     "HELD_WATCH_RANGES",
     "HELD_WATCH_ROLLBACK",
+    "LONG_TERM_GATE_FIRST_PINNED",
+    "LONG_TERM_GATE_FIRST_ROLLBACK",
     "LONG_TERM_ONE_SIDE_PINNED",
     "LONG_TERM_ONE_SIDE_ROLLBACK",
     "LONG_TERM_PINNED",
@@ -1862,6 +1864,14 @@ DEFAULTS: dict[str, Any] = {
     # keeps it), then a restart (the configuration is read once at boot). The key is NEW: no stale settings
     # row can outrank it.
     "long_term_one_side_only": True,
+    # --- LONG-TERM-GATE-FIRST-SHADOW (wave 3, plan row 17) --- the record of what a gate-first picker would
+    # have picked (the first contract in the live picker's own rank order that passes every risk rule) on
+    # each cycle where the live pick was refused. RECORD ONLY: it places no order, changes no pick and
+    # writes no learner's input; the live picker is unchanged. Ships ON for paper. **Paper only, and
+    # enforced**: `LONG_TERM_GATE_FIRST_PINNED` holds a prod profile (or any real-money venue's credentials)
+    # at False. Rollback is one row to SET, not clear: `long_term_gate_first_shadow_enabled` false
+    # (`LONG_TERM_GATE_FIRST_ROLLBACK`; `standing_rollback_rows` keeps it), then a restart. The key is NEW.
+    "long_term_gate_first_shadow_enabled": True,
     # --- TIER-PROMOTION (5 Nov 2026) --- docs/audit/research/dashboard-and-shadow-learning-
     # redesign-2026-11-05.md section 6. The operator: "right now one thing is working good
     # [long_term], so you'll be having that in the ... paper money, apart from it, everything
@@ -3295,6 +3305,22 @@ re-seeds ``True`` and silently undoes the rollback. The key is NEW, so no old de
 (see :data:`LONG_TERM_ONE_SIDE_PINNED`). Then a restart: the configuration is read once at boot.
 """
 
+LONG_TERM_GATE_FIRST_PINNED: dict[str, Any] = {"long_term_gate_first_shadow_enabled": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (LONG-TERM-GATE-FIRST-SHADOW, wave 3).
+
+The record evaluates every risk rule on up to 40 more contracts a cycle and writes a local table. It is the paper
+account's measurement, and ``long_term`` is off on prod anyway, so a prod profile (or any real-money venue's
+credentials) holds it OFF at every door. Judged with ``is not`` so a ``1``, a string or ``None`` is replaced by the
+real boolean. A separate dict from :data:`PROD_PINNED`.
+"""
+
+LONG_TERM_GATE_FIRST_ROLLBACK: dict[str, Any] = {"long_term_gate_first_shadow_enabled": False}
+"""The one row that stops the gate-first record (LONG-TERM-GATE-FIRST-SHADOW). Rows already written stay.
+
+A row to **keep**, not to clear: the built-in default (``True``) is the paper decision, so deleting the ``False`` row
+re-seeds ``True``. The key is NEW. :func:`standing_rollback_rows` names it. Then a restart.
+"""
+
 PAPER_LOSS_HALTS_PINNED: dict[str, Any] = {"paper_loss_halts_enabled": True}
 """Keys a PROD profile runs at exactly this value, whatever any source says
 (PAPER-LOSS-HALTS-OFF, 18 Nov 2026).
@@ -4340,9 +4366,10 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # back.
     kept |= frozenset(k for k, v in LONG_TERM_SAME_DAY_ROLLBACK.items()
                       if k in rows and rows[k] is v)
-    # LONG-TERM-ONE-SIDE (wave 3): the way back is one row (set to False), a NEW key with no stale seeded
-    # copy; a bare `--apply` would delete it and re-seed True under the rollback. A bool only, judged with `is`.
-    for rollback in (LONG_TERM_ONE_SIDE_ROLLBACK,):
+    # LONG-TERM-ONE-SIDE and LONG-TERM-GATE-FIRST-SHADOW (wave 3): the way back is one row each (each set to
+    # False), both NEW keys with no stale seeded copy; a bare `--apply` would delete either and re-seed True
+    # under the rollback. A bool only, judged with `is`.
+    for rollback in (LONG_TERM_ONE_SIDE_ROLLBACK, LONG_TERM_GATE_FIRST_ROLLBACK):
         kept |= frozenset(k for k, v in rollback.items() if k in rows and rows[k] is v)
     # PAPER-LOSS-HALTS-OFF (18 Nov 2026): the way back is one row per switch (each set to True), both
     # NEW keys with no stale seeded copy; a bare `--apply` would delete either and re-seed the paper
@@ -4785,6 +4812,14 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r would let long_term hold both sides; using %r. The one-side rule "
                     "holds on every profile", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # LONG-TERM-GATE-FIRST-SHADOW (wave 3): the gate-first record is the paper account's own
+        # measurement. A prod profile (or any real-money venue's credentials) holds it OFF at every door.
+        for key, pinned in LONG_TERM_GATE_FIRST_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r is the paper account's gate-first record; using %r. The record runs "
+                    "on paper only", key, cfg[key], pinned)
                 cfg[key] = pinned
         # PAPER-LOSS-HALTS-OFF (18 Nov 2026): the three loss halts and R7 are off on the PAPER
         # account only. A prod profile (or any real-money venue's credentials) holds both
