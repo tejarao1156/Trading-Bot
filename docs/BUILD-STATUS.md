@@ -624,3 +624,45 @@ Where the rest is: [finished work](audit/archive/COMPLETED.md) · [everything st
   v23 migration 22->23 on a copy, no row lost; no big_moves_nightly.json; the v23 live-copy test 1 passed). Ledger backup
   `~/tbot-wt/ledger-backups/tbot-20261122-0221.sqlite3` (integrity ok, schema 22). **GR-5 done 02:22:17 ET** from the live checkout
   (c621dc5e code, TBOT_DATA_DIR=~/.trading-bot): one row, `('long_term', 2, '2026-11-19T11:18:23+00:00', ...)`; schema still 22.
+- **Sun 22 Nov 2026, 02:25:25 ET: GO-LIVE RECORD, wave 2 of the 20-21 Nov night build is live** (W2-SCHEMA, W2-RECORDS, W2-LEARN,
+  W2-PAGE, W2-MONEY, hunks H9, H-M1, H7, H-M12, join fixes A-E, and their CLAUDE.md entries), under the go of 20 Nov 22:06:19 ET,
+  the standing words of 23:56:30 ET and his "continue and start on items now" / "go" (21 Nov, about 23:3x ET). Docs commit
+  `04a39e66` on the join head `2901ccf4`; `base_tsla` fast-forwarded `c621dc5e` -> `04a39e66`. GR-5 done 02:22:17 ET (before the
+  restart, live checkout on c621dc5e). `config_sync --set macd_rsi_rsi_low=44.3` 02:23:37 ET (dry run first; one row; macd_rsi
+  version bumped to 3). Blue-green on 8799 PASSED 02:25:10 ET (2 cycles, Webull armed, replay ok, 16/16 endpoints 200). Restart by
+  `launchctl kickstart -k` at 02:25:25 ET while flat (0 positions, market closed); new PID 13237. Boot: 0 Traceback, 0 ERROR;
+  schema 23 (4 new tables); 192 fills replayed, cash $3,280.57, 0 open; R4 6/2/240; macd_rsi_rsi_low 44.3 named deliberate; the
+  six lesson-venue warnings are the same as at the 21 Nov boot; Postgres mirror connected (the v23 first-boot DDL in the shared
+  Postgres: 4 tables, 1 index, 9 ALTERs, his line 1 YES). `big_moves_nightly.json` written 02:26 by the bot itself (its intended
+  writer; no test wrote it). 17 of 17 page endpoints 200; cycles 2 at 02:26:57 ET. Sidecar restarted on the new code 02:26:42 ET,
+  PID 16088 (old PID 64573 stopped by TERM). **Rollback branch: `ll/w2-rollback-1122` (`b52e1543`)**: its code equals `c621dc5e`
+  (wave 1), docs and CLAUDE.md kept; `git merge --ff-only ll/w2-rollback-1122` on base_tsla, then a restart. The GR-5 row and the
+  v23 schema stay (additive). **Pushed to GitHub 02:27:27 ET** (his words 21 Nov 17:49 ET, "once all are done let me know push
+  everything is remote repo"): `base_tsla` 99493c58..04a39e66 (fast-forward, 332 commits, secret scan clean), and the branches
+  `ll/w2-rollback-1122`, `ll/w1-rollback-1121`.
+- **Sun 22 Nov 2026, 02:29:56 ET, his words after the wave-2 go-live report:** "Try completing bottle. I have approved and everything.
+  Remaining things we'll look in the morning. Okay." Read as: keep working through the night on the open items (wave 3), with every
+  gate (review, fix round, independent verifier, join, full suite, go-live only while flat and outside 05:45-06:15 and 09:30-16:00
+  ET on a trading day); what is not finished is looked at with him in the morning. "bottle" is read as speech to text (likely
+  "all" or "both"); the reading is mine. Paper settings still need his word one at a time; held items stay held.
+- **Sun 22 Nov 2026, about 03:00 ET, a coordinator reading for him to confirm in the morning (daily review fix round, S3):** a
+  change he decided by name (the 44.3) is never reversed by the daily review, for ever; the 18 Nov lenient shadow seeds (set by
+  the bot at 14:19 ET under his 18 Nov 14:18 ET words "just try making the rules more lenient ... every day at the end of the day
+  we'll make sure that we tune it") get the normal 10-session window, so the review may still tune them. One constant
+  (`protected_by_hand`) reverses this. Option (A), all of them for ever, was the other choice.
+- **Sun 22 Nov 2026, about 03:05 ET, a coordinator reading for him to confirm (drive lock fix round, SF2):** if the drive lock
+  cannot read its mark (a bad stored field, or lessons.json and its .bak both lost), it fails CLOSED: opening_drive stays judged
+  at its measured confidence, never the 0.55 prior, and the boot logs an ERROR. Reason: CLAUDE.md section 2, missing data never
+  becomes invented data. No order is affected today (opening_drive is shadow); its shadow rows would change otherwise. One constant.
+- **Sun 22 Nov 2026, 06:00 ET morning restart (launchd) checked at 06:06:07 ET:** HEAD 04a39e66 (wave 2), new PID 32306 started
+  06:00:03; 0 Traceback, 0 ERROR since 06:00; 192 fills replayed, cash $3,280.57, 0 open; Webull armed; 6 cycles; sidecar running.
+- **Sun 22 Nov 2026, wave-3 go-live preparation (to 09:07 ET).** All ten wave-3 groups independently verified and joined at
+  `6119d041` (ll/p21-w3-join, from the live 04a39e66), with their CLAUDE.md entries (12 + row 16; every quote checked against the
+  transcript; four readings marked for his confirmation: daily-review option B, drive-lock fail-closed, the deleted-pair question,
+  row 19's S2/S4 backoff design). Full suite on `6119d041` (08:53-09:05 ET, 4 shards): **22,529 passed, 0 failed**. Pre-checks on
+  ledger copies (`~/tbot-wt/GO-LIVE-W3-checks.md`): all seven pass (integrity ok, schema 23; v24 on a copy 23->24 with the
+  "rebuilt" WARNING, no row lost; opening_drive n=31, 0.1857, refused, judged mark set, no lock ERROR; the three new keys read
+  their defaults, no stale-row WARNING, no settings row to set; offline build no Traceback; no wave-3 file pre-exists; 151 migration
+  and mirror tests passed). Ledger backup `~/tbot-wt/ledger-backups/tbot-20261122-0907.sqlite3` (integrity ok, schema 23). Two stray
+  files of the row-19 verifier (plant_fixA.json, plant_fixB.json, simulation output) were moved out of the main checkout to
+  `~/tbot-wt/stray-2026-11-22/`.

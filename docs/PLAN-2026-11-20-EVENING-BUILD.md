@@ -5,35 +5,24 @@ deleted, row numbers unchanged. Older open rows are carried in `docs/PLAN-2026-1
 recorded with your words in `docs/BUILD-STATUS.md`.
 
 <!-- LIVE-STATUS:START -->
-**Last ping:** 2026-11-22 02:21:25 ET · **Live bot:** up (PID 63851), last cycle 5s ago · **Laptop:** on power, 80% · **Load:** 2.9 · **Test processes:** 10 · **Free disk:** 97 GB · **Free swap:** 1.4 GB
+**Last ping:** 2026-11-22 09:07:14 ET · **Live bot:** up (PID 32306), last cycle 14s ago · **Laptop:** on power, 80% · **Load:** 2.4 · **Test processes:** 6 · **Free disk:** 89 GB · **Free swap:** 1.5 GB
 
-**Plan: 84% complete, ETA 06:21 ET** (% and ETA are estimates: time used against each step's planned time; a running step shows at most 95% until it is done)
+**Plan: 91% complete, ETA 13:07 ET** (% and ETA are estimates: time used against each step's planned time; a running step shows at most 95% until it is done)
 
 | # | Step | Status | % complete | ETA (ET) | Agent activity | Note |
 |---|---|---|---|---|---|---|
-| | **RUNNING (11)** | | | | | |
-| 121 | BUILD drive lock + data-folder fix (brief: confident YES; stored judged mark; fallback removed in 4 modules; wider test guard) from the wave-2 head [resumed on your "go" from its saved commit] | running | 95% | 02:36 | quiet 6 min |  |
-| 127 | BUILD schema v24 (brief: confident YES): candidate key with the contract, held from the shared Postgres until your line 69, the Postgres probe hold-off [resumed on your "go" from its saved commit] | running | 95% | 02:36 | working now |  |
-| 140 | W3-LEARN adversarial review (no shadow result may reach paper; hash stability; floor_ride uses closed bars; m = 23; mutants) | running | 95% | 02:36 | — |  |
-| 143 | Dashboard part 1 independent verifier (read-only proof, escaping on all four tabs, 10+ mutants, the readiness numbers unchanged on a ledger copy) | running | 95% | 02:36 | — |  |
-| 144 | Daily review adversarial review (can it ever write a paper or pinned setting, repeat a failed change, reverse a hand change, or switch a shadow strategy off?) | running | 95% | 02:36 | — |  |
-| 147 | Wave-2 go-live pre-checks on ledger COPIES (opening_drive cliff n, GR-5 dry run, v23 migration on a copy, no stray file) | running | 95% | 02:36 | — |  |
-| 151 | R22 + gate-first fix round (3 reds, the recorder never skips later steps, cost stated 12-17 ms) | running | 71% | 02:38 | working now |  |
-| 149 | Row 19 fix round (S1 late slice, S2/S4 held backoff bounded and a held 503 not extending the pause, S3/S5 texts, T10 test gap) | running | 71% | 02:43 | quiet 2 min |  |
-| 95 | Full suite on the wave-2 join head 2901ccf4 (4 shards); builders wait for it (the lock is reserved) | running | 80% | 02:45 | — |  |
-| 150 | R17 fix round (B1 the walk bound, S1 same_day_only check, ruff, entry text, 2 UTC-date tests) + its first real pytest runs | running | 63% | 02:49 | working now |  |
-| 131 | BUILD row 16: fresh price before a long_term buy + one re-send (brief: confident YES; key long_term_entry_read_mode, paper read_resend, prod off); starts on top of the R22 build (same engine.py) [building now on top of R22] | running | 68% | 03:09 | quiet 3 min |  |
-| | **NEXT IN LINE (9)** | | | | | |
-| 135 | Research (to start): an opening rule for long_term (lines 70-71: wait N minutes after the open; the move must hold), on past sessions' recorded opens; then your word | waiting | 0% | 03:01 | — |  |
-| 97 | Wave 3 after the wave-2 join: W3-SCHEMA (v24 key with the contract, Postgres hold-off), W3-LEARN, W3-PAGE (escaping, negative age, texts), W3-MONEY (rows 16-19, drive lock); plus: remove the ~/.trading-bot fallback in 4 modules and widen the test guard | waiting | 0% | 03:21 | — |  |
-| 96 | Wave-2 go-live: opening_drive cliff check on a ledger copy, docs commit, rollback branch, ff base_tsla, blue-green, restart while flat, GR-5 version mark once, sidecar restart, boot + browser checks; the J1 rollback-order conflicts in CLAUDE.md after the wave-2 merges | waiting | 0% | 03:30 | — |  |
-| 101 | After wave 2 is live: secret check on 99493c58..HEAD, then git push origin base_tsla (fast-forward; origin is at 99493c58) and the rollback branches; tell him (his words 17:49 ET) | waiting | 0% | 03:40 | — |  |
-| 103 | Wave 3 learning, approved: a code floor so opening_drive cannot unlock by accident (LEARN-6/LEARN-2); macd_rsi@base; shadow arms stop25/dte21/floor_ride; the shadow tuning line (with the nightly loop) | waiting | 0% | 03:51 | — |  |
-| 112 | Wave 3: adversarial reviews, fix rounds and independent verifiers (money-path group strictest) | waiting | 0% | 04:21 | — |  |
-| 137 | Dashboard part 2: the 18 Shadow tab inconsistencies + your UI plan (line 74): research, then build | waiting | 0% | 04:21 | — |  |
-| 115 | Wave 3 W3-REVIEW (approved): daily review, ONE run after the close (~17:15; Friday adds the week); a change ledger; a 10-day look-back that never repeats a failed change; the bot writes the day's last snapshots at the close | waiting | 0% | 04:51 | — |  |
-| 113 | Wave 3: join, CLAUDE.md entries, full suite, go-live while flat (before Mon 05:45 ET or after Mon 16:05 ET), push to GitHub | waiting | 0% | 06:21 | — |  |
-| | **NEXT IN LINE: waits for you (10)** | | | | | |
+| | **RUNNING (2)** | | | | | |
+| 154 | Overnight (your words 02:29:56 ET: "Try completing bottle ... Remaining things we'll look in the morning"): finish wave 3 through every gate; leftovers for the morning | running | 95% | 09:22 | — |  |
+| 185 | Final full suite on 6119d041 (running) + go-live pre-checks on ledger copies (running); then blue-green, restart while flat, the one wave-3 long_term version mark, push | running | 22% | 09:54 | — |  |
+| | **NEXT IN LINE (7)** | | | | | |
+| 135 | Research (to start): an opening rule for long_term (lines 70-71: wait N minutes after the open; the move must hold), on past sessions' recorded opens; then your word | waiting | 0% | 09:47 | — |  |
+| 97 | Wave 3 after the wave-2 join: W3-SCHEMA (v24 key with the contract, Postgres hold-off), W3-LEARN, W3-PAGE (escaping, negative age, texts), W3-MONEY (rows 16-19, drive lock); plus: remove the ~/.trading-bot fallback in 4 modules and widen the test guard | waiting | 0% | 10:07 | — |  |
+| 103 | Wave 3 learning, approved: a code floor so opening_drive cannot unlock by accident (LEARN-6/LEARN-2); macd_rsi@base; shadow arms stop25/dte21/floor_ride; the shadow tuning line (with the nightly loop) | waiting | 0% | 10:37 | — |  |
+| 112 | Wave 3: adversarial reviews, fix rounds and independent verifiers (money-path group strictest) | waiting | 0% | 11:07 | — |  |
+| 137 | Dashboard part 2: the 18 Shadow tab inconsistencies + your UI plan (line 74): research, then build | waiting | 0% | 11:07 | — |  |
+| 115 | Wave 3 W3-REVIEW (approved): daily review, ONE run after the close (~17:15; Friday adds the week); a change ledger; a 10-day look-back that never repeats a failed change; the bot writes the day's last snapshots at the close | waiting | 0% | 11:37 | — |  |
+| 113 | Wave 3: join, CLAUDE.md entries, full suite, go-live while flat (before Mon 05:45 ET or after Mon 16:05 ET), push to GitHub | waiting | 0% | 13:07 | — |  |
+| | **NEXT IN LINE: waits for you (13)** | | | | | |
 | 22 | Your action: plug in the laptop (on battery); the restart and the push need it awake | your action | — | — | — | the bot misses the session if the Mac sleeps |
 | 23 | Your actions: section C of this file (.env line, nightly loop, ledger backup job, alerts, startup jobs) | your action | — | — | — | I give the exact commands |
 | 24 | Your action: rows 42 (uninstall ngrok, cloudflared) and 43 (disable the Antigravity extension) | your action | — | — | — |  |
@@ -44,7 +33,10 @@ recorded with your words in `docs/BUILD-STATUS.md`.
 | 116 | PAPER-2 default stop at Webull: ON HOLD by you (3b skipped, 3c set aside) until you pick a level | held | — | — | — |  |
 | 124 | Your word, line 66: allow long_term (paper) on the ~16 days before a report when its contract expires after the report? | your word | — | — | — |  |
 | 128 | Your words, lines 67-69: shadow loosening blocked (67), daily tuning vs promotion (68), v24 to the shared Postgres (69) | your word | — | — | — |  |
-| | **DONE (71): listed in `docs/PLAN-2026-11-20-EVENING-BUILD-DONE.md`** | | | | | |
+| 159 | For your morning check: the daily review protects your named changes (44.3) for ever; the 18 Nov lenient seeds keep a 10-session window (my reading of your 18 Nov words; one constant to change) | your word | — | — | — |  |
+| 161 | For your morning check: if the drive lock loses its mark, it fails CLOSED (opening_drive stays locked, ERROR logged); my reading of CLAUDE.md section 2; one constant to change | your word | — | — | — |  |
+| 175 | For your morning check: if BOTH lessons files are deleted, the drive lock reads it as a first start (opening_drive could earn the 0.55 prior again); closing that would also stop a brand-new strategy from learning. Your call | your word | — | — | — |  |
+| | **DONE (113): listed in `docs/PLAN-2026-11-20-EVENING-BUILD-DONE.md`** | | | | | |
 <!-- LIVE-STATUS:END -->
 
 ## A. Answered 19:54:12 ET: "Whatever I told you, yes" = my advice on every line below (47 not now; 52-56 yes; 58-65 defaults)
