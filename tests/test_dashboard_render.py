@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from freezegun import freeze_time
 
 from tests.offline_support import load_tolerant_timeout
 
@@ -961,8 +962,11 @@ def test_the_api_publishes_a_near_the_money_option_chain_table(snapshot):
 
     from tbot.web.api import DashboardState, create_app
 
-    body = TestClient(create_app(DashboardState(snapshot=snapshot))).get(
-        "/api/market").json()
+    # P-6 (21 Nov 2026): an expiry whose moment has passed is not drawn, judged on the wall clock, so a fixture from
+    # September is read AT its own instant (the table's rule is "the nearest expiry on or after the chain's date").
+    with freeze_time(snapshot.snapshot_ts):
+        body = TestClient(create_app(DashboardState(snapshot=snapshot))).get(
+            "/api/market").json()
     chain = body["chain"]
     assert chain["expiry"] == "2026-09-04"
     assert chain["dte"] == 1
@@ -993,8 +997,9 @@ def test_the_chain_table_omits_strikes_outside_the_near_money_band(snapshot):
 
     from tbot.web.api import DashboardState, create_app
 
-    body = TestClient(create_app(DashboardState(snapshot=snapshot))).get(
-        "/api/market").json()
+    with freeze_time(snapshot.snapshot_ts):                 # P-6: read at the fixture's own instant
+        body = TestClient(create_app(DashboardState(snapshot=snapshot))).get(
+            "/api/market").json()
     spot = body["spot"]
     far_strikes = {q.strike for q in snapshot.quotes
                    if q.expiry.isoformat() == body["chain"]["expiry"]
@@ -1034,8 +1039,9 @@ def test_unknown_chain_fields_are_never_rendered_as_zero():
     snap = ChainSnapshot(source="nasdaq_chain", snapshot_ts=ts, ingest_ts=ts,
                          spot=372.805, quotes=[call, put])
 
-    body = TestClient(create_app(DashboardState(snapshot=snap))).get(
-        "/api/market").json()
+    with freeze_time(ts):                                   # P-6: read at the fixture's own instant
+        body = TestClient(create_app(DashboardState(snapshot=snap))).get(
+            "/api/market").json()
     row = next(r for r in body["chain"]["rows"] if r["strike"] == 372.5)
     assert row["call"]["volume"] is None, "unknown volume rendered as a number"
     assert row["call"]["open_interest"] is None, "unknown open interest rendered as a number"

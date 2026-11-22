@@ -447,3 +447,22 @@ def test_a_zero_long_term_cap_was_drawn_as_zero_dollars(tmp_path):
     cell = re.search(r">long_term per-contract cap</dt><dd[^>]*>(.*?)</dd>", out, re.S).group(1)
     assert "no ceiling" in cell and "$0.00" not in cell, cell
     assert "envelope $2,000.00" in cell, cell
+
+
+# ============================================================ P-18 (a): a blocked lot says its own words only
+@pytest.mark.parametrize("which", ["event flatten", "max hold", "same-day sale", "plain"])
+def test_a_blocked_lot_row_carried_the_held_read_tail(tmp_path, which):
+    """G1 VERIFY note 2 (a surviving mutant: "split before ` | ` dropped"). `exitWords` and the code comment at
+    `exitWords` say a blocked lot draws ITS OWN words only; nothing pinned it. With the engine's tails behind the
+    opening (the held-read label, the give-back note) the visible words of the row line and of the strip item are the
+    opening alone. The hover title still carries the whole detail."""
+    own = _blocked_openings()[which]
+    for tail in (_held_read_suffix(), " | " + _giveback_waiting_note()):
+        row = _held_row(exit_reason="hold", exit_detail=own + tail)
+        (words,) = _warning_rows(_draw_positions(tmp_path, [row]))
+        visible = re.sub(r'title="[^"]*"', "", words).replace("&amp;", "&")
+        assert own in visible, (which, visible)
+        assert " | " not in visible and tail.strip(" |") not in visible, (
+            f"a blocked lot's row line carried the engine's tail: {visible}")
+        (alert,) = _alerts(tmp_path, [row])
+        assert own in alert and " | " not in alert and tail.strip(" |") not in alert, alert
