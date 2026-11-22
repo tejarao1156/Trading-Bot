@@ -26,6 +26,12 @@ then these orders apply. Wave 2 comes out whole with the wave-2 rollback branch 
 `git revert --no-commit` of every commit that `git rev-list --no-merges c621dc5e..18cc8241 ^2505a1bd` lists, in
 that order (newest first); that leaves the tree of `c621dc5e` (`2505a1bd` is left out because `c621dc5e` already
 holds its change). The wave-2 entries' own orders were tested on the wave-2 join head.
+Since the wave-3 join (22 Nov 2026) the harness applies them to `04a39e66`, the wave-2 head that went live: wave 3 edits
+lines that wave-2 commits wrote, so on a later head some of them conflict (join fix F, `f38d0214`). **With wave 3 joined,
+take wave 3 out first:** first the CLAUDE.md step of wave 3 (the commits after `1f6f7de2`), then `git revert --no-commit` of
+every commit that `git rev-list --no-merges 04a39e66..1f6f7de2` lists, in that order (newest first), then `git checkout
+04a39e66 -- docs/rules-daily/README.md` (the W3-REVIEW merge took its branch's text of that file, which no revert gives
+back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were tested on the wave-3 join head `1f6f7de2`.
 `tests/test_night_21_nov_claude_md_entries.py` applies every stated order.
 
 ---
@@ -290,6 +296,12 @@ holds its change). The wave-2 entries' own orders were tested on the wave-2 join
   twice. It was cut from that night's build and is carried to Friday as plan row F-N4. Until it is
   built the sentence stays wrong and nothing bounds a read. The reasons are in the entry "Webull
   chain, 20 Nov 2026" below.
+
+  *Amended 22 Nov 2026 (wave 3, row 19; the entry "Held read through a timeout-only pause" in section 4).* The held read may
+  go through a shared pause that timeouts alone opened; its answers and timeouts never move the shared failure count, the
+  deadline, the cut-off or the ladder, so R4's send-order counting is unchanged (a property sweep says so). A held 429, 401 or
+  unclassified error is still counted by the shared reader.
+
 
 - **Webull chain, 18 Nov 2026: the warm band reads `long_term`'s window first (item 9b) and a 429
   stops the sending at once (item 13); not locked to paper in code.** Two changes to
@@ -604,6 +616,69 @@ holds its change). The wave-2 entries' own orders were tested on the wave-2 join
   settings row; revert `a2a2e5ba c5d398b8` (newest first: oldest first conflicts). Test:
   `tests/test_a_lost_warm_batch_left_no_record.py` (`test_a_lost_warm_batch_left_no_record`,
   `test_the_warm_batches_line_matches_none_of_the_monitors_patterns`).
+
+  *Amended 22 Nov 2026 (wave 3: step 1 of F-N4).* A record of the read's timing is the entry "Webull chain timing record"
+  below. It bounds nothing: the dispatcher still waits for its requests with no total wall.
+
+
+- **Webull chain timing record (F-N4 step 1, W3-HELDREAD item 2, 21-22 Nov 2026); record only; not locked to paper in
+  code.** Group W3-HELDREAD of wave 3. It amends the entry "Webull chain, 20 Nov 2026" (the dated pointer after its N4
+  correction). It bounds nothing.
+
+  **Wave 3 (21-22 Nov 2026).** This group is one of the groups of wave 3, built on 21 and 22 Nov 2026 from the
+  wave-2 join head and joined on `ll/p21-w3-join` at `1f6f7de2` (base `04a39e66`, the wave-2 head that went live on
+  22 Nov 2026 at 02:25 ET). **The operator's words (Eastern time, copied from the session transcript on 22 Nov
+  2026).** 21 Nov 2026, 18:28:57 ET: "Apart from it, whatever you have told, everything is good. You can start on the
+  remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents."
+  19:55:32 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
+  "once ur confident start until all are done". 23:33:15 ET: "continue and start on items now". 22 Nov 2026,
+  02:29:56 ET: "Try completing bottle. I have approved and everything." **Readings, said plainly.** (1) The 18:28:57
+  ET words answer a table of plan rows; `docs/BUILD-STATUS.md` reads "everything is good" as taking the bot's advice
+  on every row he did not hold (he held rows 20, 46, 49, Q12, the VIX row and row 52). That is a reading, not his word
+  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:32 and 20:01:05 ET are read as one pipeline per
+  feature: a research brief that ends "confident to build: yes", then the build, an adversarial review, a fix round,
+  an independent verifier and the join. (4) 23:33:15 ET is read as the resume after his safe stop of 21:50 ET, and
+  02:29:56 ET as: keep working through the night with every gate ("bottle" is read as speech to text). No gate was
+  skipped.
+  **Reading for this item, said plainly.** "Whatever I told you, yes" (19:54:12 ET) is read as "all advice": plan line 52
+  (record one night of timing first), then lines 53 to 56 (the background read with a 25 s wait, the same limit on the
+  held read, the watch and the bars, rollback by a setting). Only line 52 is built here; the coordinator's defaults: the
+  timing line stays on; step 2 waits for one measured session.
+
+  **What changes (`src/tbot/data/webull_chain.py`).** Per read that sends an option request, one INFO line
+  `webull_chain: snapshot timing: read Xs, pool Ys, requests N (failed M), request seconds p50 .. p90 .. max .., slowest
+  ticket .. (symbols, outcome, attempt, sent +Ns), over 5s K, wake samples S lag max .. wall .. late L`. Unmeasured is
+  `none` or `n/a`, never zero (`pool n/a` and `(failed n/a)` on the one-at-a-time path, where the count is unknown). A
+  recorder around the lanes stamps each request at send and at pickup. The dispatcher's wait is cut into slices of
+  `WAKE_TICK_S` (1 s) and returns the same set as the plain wait; every slice is timed, and a slice that returns more than
+  `LATE_WAKE_S` (1.5 s) late writes a WARNING at once (`webull_chain: the dispatcher's wait returned Ns late (wall clock Ns
+  late); the process did not run for about that long (a pause or a sleep)`). A lag means no thread of the process ran;
+  the wall-clock column tells a sleep from a pause. `LONG_REQUEST_S` (5 s) and `SLOW_READ_LINE_S` (15 s) set the "over 5s"
+  count and the line of a slow read that sent nothing. `CHAIN_TIMING_RECORD` (True) is the master switch: False is the
+  plain code (no proxy, no line, one plain wait). It sends no request, changes no decision and writes no existing line
+  differently: a differential test compares every other `webull_chain` message of a real-thread read with the record on
+  and off, and the new lines match no pattern of the data-quality monitor, the board, the digest or the scripts.
+
+  **Why.** The 104 s read of 18 Nov at 15:03 ET stopped the loop for 118 s, and nothing records whether the whole process
+  paused or requests were slow; no per-request time exists.
+
+  **What the verifier found.** As for item 1 (the confirm at `7997051a`: VERIFIED): R4's send order through the real
+  dispatcher is identical with the record on and off (200 seeds). The fix round added S1 (a pause that ended together
+  with an answer left no late wake: every slice is now timed; 12 real SIGSTOP trials on a child process, 0 of 24 missed)
+  and four tests that pin the line's numbers (V12, V14, V16, V17).
+
+  **Not claimed:** that it bounds any read (nothing does; the N4 correction stands); that one night shows a hang (about 22
+  percent for one night; at least one read of 15 s or more, about 89 percent); that a pause outside the pool wait is seen
+  (the listing, the stock print, the bars step and the held read are not covered); that the wake lag is exact (the pause
+  less up to one tick). **Risks.** The blocking wait is now a loop of 1 s waits (equivalent by test); about 400 more log
+  lines a day; the late-wake WARNING has no rate limit (review N3). **Not locked to paper in code, said plainly:** module
+  constants, no settings row. **Rollback:** `CHAIN_TIMING_RECORD = False`, then a restart; by commit, with item 1 (the
+  row-19 entry in section 4 gives the order: item 1 cannot be reverted alone while this item stays). Map v2's D1 names
+  (`webull_chain: read timing:`, `process pause:`) are NOT the names built; the build follows the brief.
+
+  Files: `src/tbot/data/webull_chain.py`. Tests: `tests/test_chain_snapshot_timing_record.py`. Tests named after the
+  mistake: `test_the_timing_record_sent_a_request`, `test_a_pause_that_ended_with_an_answer_left_no_late_wake`,
+  `test_the_record_off_still_wrapped_the_lanes_in_the_proxy`, `test_a_request_second_was_counted_from_the_start_of_the_read`.
 
 - **MACD/RSI watcher, 20 Nov 2026: SPY and QQQ removed (N13) and a wall on its bars request (N3b);
   record only; not locked to paper in code.**
@@ -920,6 +995,13 @@ holds its change). The wave-2 entries' own orders were tested on the wave-2 join
   and it skips only with `TBOT_ALLOW_SKIP_ROOT_RUFF=1`, which says that nothing was checked. The canary of the
   defaults now says in its docstring what it does not catch. The text above stays as the record of 21 Nov.
 
+  *Amended 22 Nov 2026 (wave 3).* (1) "RULES-1 `db886661`" (alone and clean) holds on `c621dc5e`, where the harness applies
+  it. On the wave-3 head `db886661` alone CONFLICTS in `risk/r17_report.py` and its text test (R17-EVERY-REPORT item 1 edits
+  both); it applies after that item and the join's hunk: `9e75e591 7c15441f d5fbf1a8 ddc5ada3 1ce58703 db886661`. (2) "the
+  one-report allowance of R17-SAME-DAY ended on Thu 22 Oct 2026" is the record of 21 Nov; since R17-EVERY-REPORT the
+  constant `SAME_DAY_AUTHORISED_THROUGH` is deleted and every report after the close has the cut-off on paper.
+
+
 - **Log lines that a reader parses (21 Nov 2026, a pointer).** Two readers of the bot's own log are new.
   The end-of-day review reads the drive recorder's "no row" INFO line and the Postgres mirror's failure
   lines from `logs/tbot.err.log` (`scripts/eod_review.py --log`; the review entry in section 5). The
@@ -1054,6 +1136,98 @@ holds its change). The wave-2 entries' own orders were tested on the wave-2 join
   `test_yesterdays_close_was_stored_as_a_last_trade`,
   `test_a_greek_the_vendor_did_not_send_was_stored_as_zero_with_no_flag`,
   `test_an_adopted_redirect_logged_its_query_string`, `test_httpx_logged_the_query_string_of_every_request`.
+
+  *Amended 22 Nov 2026 (wave 3, W3-SCHEMA; the entry "Schema v24" below).* The sentence "Since his yes the hold is empty
+  (`HeldBack(frozenset(), frozenset())`)" holds for wave 2's objects only. Schema v24 re-arms the hold from its own lists (the
+  table `long_term_gate_first` and the `contract` column of `strategy_parameter_candidate`), because his yes of 19:00:26 ET named
+  wave 2's list; the four v23 tables, the index and the nine columns stay released. The first boot after the wave-3 restart
+  sends nothing of v24 to the shared Postgres. The text above stays as the record of 21 Nov.
+
+
+- **Schema v24: the candidate key holds the contract, the gate-first table, both held from the shared Postgres, and a
+  catalogue probe that a server refused is held off, not redialled (W3-SCHEMA: S3-0, S3-1, S3-2, 21-22 Nov 2026); not
+  locked to paper in code.** Group W3-SCHEMA of wave 3. It amends the W2-SCHEMA entry above ("the hold is empty") and
+  W2-MONEY's PAPER-5 sentence in section 4 ("one microsecond later per lot"); both carry dated pointers.
+
+  **Wave 3 (21-22 Nov 2026).** This group is one of the groups of wave 3, built on 21 and 22 Nov 2026 from the
+  wave-2 join head and joined on `ll/p21-w3-join` at `1f6f7de2` (base `04a39e66`, the wave-2 head that went live on
+  22 Nov 2026 at 02:25 ET). **The operator's words (Eastern time, copied from the session transcript on 22 Nov
+  2026).** 21 Nov 2026, 18:28:57 ET: "Apart from it, whatever you have told, everything is good. You can start on the
+  remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents."
+  19:55:32 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
+  "once ur confident start until all are done". 23:33:15 ET: "continue and start on items now". 22 Nov 2026,
+  02:29:56 ET: "Try completing bottle. I have approved and everything." **Readings, said plainly.** (1) The 18:28:57
+  ET words answer a table of plan rows; `docs/BUILD-STATUS.md` reads "everything is good" as taking the bot's advice
+  on every row he did not hold (he held rows 20, 46, 49, Q12, the VIX row and row 52). That is a reading, not his word
+  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:32 and 20:01:05 ET are read as one pipeline per
+  feature: a research brief that ends "confident to build: yes", then the build, an adversarial review, a fix round,
+  an independent verifier and the join. (4) 23:33:15 ET is read as the resume after his safe stop of 21:50 ET, and
+  02:29:56 ET as: keep working through the night with every gate ("bottle" is read as speech to text). No gate was
+  skipped.
+  **Readings for this group, said plainly.** The plan rows he accepted at 18:28:57 ET include "the Postgres redial pause, a
+  proper key for two lots in one cycle" (plan section D); read as a reading, not his words about either. **His yes of 21 Nov
+  19:00:26 ET ("Okay, I approve 1. For the second question, I didn't understand it. and 12. Okay, you can do it.") named
+  wave 2's list only, so v24 is HELD from the shared Postgres until he says yes** (open question Q1; one edit).
+
+  **What changes.** (1) S3-0, schema v24 (`SCHEMA_VERSION` 24, `_migrate_v24`): `strategy_parameter_candidate` gets
+  `contract TEXT NOT NULL DEFAULT ''` and `UNIQUE (strategy, key, proposed_value, cycle_at, contract)`; SQLite cannot
+  change a key in place, so the table is REBUILT (the first rebuild since v3): one transaction, the marker re-checked
+  inside it, ids and the AUTOINCREMENT counter kept, the indexes re-created, best effort (a failed rebuild logs ERROR,
+  does not stop the boot, and the candidate writers then fail soft). 0.52 s on a copy of the 21 Nov ledger. New local
+  table `long_term_gate_first` (W3-MONEY-A's record; `PRIMARY KEY (cycle_at, live_occ)`). `postgres.HELD_BACK_FROM_SHARED_DATABASE`
+  is re-armed from the v24 lists (1 table, 1 column, 0 indexes); the v23 objects stay released. The release recipe: empty
+  the constant AND raise `STAGE_BUDGET_S` from 21.0 to 22.0 (measured room at 0.17 s a statement: held 1.11 s, released
+  0.94 s at 21 s, 1.94 s at 22 s), and replace `tests/fixtures/shared_database_shape_v23.json` in the same edit.
+  (2) S3-1 (`learning/parameter_candidates.py`): the contract is in the key, so wave 2's offset loop (`LOT_OFFSET_LIMIT`,
+  one microsecond per lot) is gone; `open_candidate_rows` and `candidate_rows` order by `cycle_at, id`. **One behaviour
+  change:** a retry of one trial and cycle that picks a DIFFERENT contract now adds a row (it replaced the first). Rows
+  written between the wave-2 go-live and the v24 boot may carry `cycle_at` up to 63 microseconds after the clock; they are
+  kept as written. Two lots exited at one instant are two independent zero-length windows to `independent_rows`, as
+  before. (3) S3-2 (`storage/postgres.py`): a link error raised outside `_execute` drops the link once; a server that
+  ANSWERED a catalogue probe with an error keeps the link and the probe is held off `retry_base_s` (60 s) per probe
+  (`columns`, `unique`, `identity:<table>`); `connect()` clears the holds. Measured on the fake: before, one dial and 106
+  schema statements every cycle (18 s of the 21 s stage); after, 106 once, then one probe a minute. `status()["connected"]`
+  stays True while every table is `stalled`, so the features row needed the hunk `30f619b3` (`web/api.py`
+  `_derived_feature_rows`): "connected but STALLED on N table(s) ...", DOWN. 427 link errors and 1 timeout were ever seen
+  live, never a server error.
+
+  **What the verifier found (VERIFIED WITH NOTES, 22 Nov).** On copies of the real ledger the v24 rebuild keeps every row,
+  every id and the AUTOINCREMENT counter, survives SIGKILL, SIGTERM and SIGINT at every step, is idempotent and safe
+  against a second process; old code boots over a v24 ledger; the hold sends nothing of v24 to a v23-shaped shared
+  database, on the boot path and on reconnect; S3-1's readers return every row once in `(cycle_at, id)` order; the hunk
+  turns a stalled, connected mirror DOWN. Notes: two test gaps (its mutants D4 and D6) and one weak test name. **At the
+  join:** join fix K (`d5cda2cd`): `tests/test_long_term_prediction_readers.py` counts the mentions of
+  `long_term_prediction` in `schema.sql`, and two DDL comments of the new table raised it from 5 to 7.
+
+  **Rollback caveat, said plainly (for the go-live record).** The version cannot go back. Old code (`04a39e66`) over a
+  v24 ledger boots, but its three candidate writers fail ("no column named contract" / "ON CONFLICT clause does not match
+  any PRIMARY KEY or UNIQUE constraint") and write nothing, caught and logged: **a rollback of wave 3 after its go-live
+  leaves the parameter-candidate record off until v24 is undone by hand or wave 3 returns.** **Go-live check:** the boot
+  log shows the WARNING `schema v24: strategy_parameter_candidate rebuilt with the contract in its unique key; N row(s)
+  kept` once, and no ERROR `was NOT rebuilt`.
+
+  **Not claimed.** That the shared copy of the candidate table exists or has the v24 shape (an unheld `CREATE TABLE IF NOT
+  EXISTS` creates the v24 shape on a shared database that lacks the table: review N2); that the rebuild is fast with many
+  rows; that Supabase's real error matches the fake. A failed rebuild still records version 24 (N8: the column decides the
+  retry); a link that dies silently during a probe hold reads `connected` for up to 60 s (N6). **Not locked to paper in
+  code, said plainly:** the migration and the mirror have no profile logic; the hold is a module constant (no row, no
+  `TBOT_*`, not in `enforce_profile`, `PROD_PINNED` or `PROD_CEILINGS`) and holds on every profile.
+
+  **Rollback.** No settings row. By commit (applied to a clean copy of the wave-3 join head `1f6f7de2`): the whole group with
+  the join's commits, `git revert --no-commit d5cda2cd 30f619b3 5374ec15 25ea9382 9f35e8ac 399c6d12 4bac94e8`: clean. S3-1
+  `399c6d12` alone: clean. S3-0 `4bac94e8` alone CONFLICTS (`storage/db.py`, `tests/test_p21w3_mirror_v24_first_boot.py`):
+  the group's hand-off order predates the split of its WIP commit. W3-MONEY-A's writer needs the table: take W3-MONEY-A
+  out first. Then a restart; the caveat above stands.
+
+  Files: `src/tbot/storage/schema.sql`, `src/tbot/storage/db.py`, `src/tbot/storage/postgres.py`,
+  `src/tbot/learning/parameter_candidates.py`, `src/tbot/web/api.py` (the hunk). Tests:
+  `tests/test_p21w3_migration_v24.py`, `tests/test_p21w3_mirror_v24_first_boot.py`,
+  `tests/test_the_candidate_key_carried_no_contract.py`, `tests/test_the_candidate_offset_was_a_workaround.py`,
+  `tests/test_a_failed_catalogue_select_redialled_every_cycle.py`, `tests/test_p21w3_hunk_features_row_stalled.py`. Tests
+  named after the mistake: `test_the_candidate_table_rebuild_lost_a_row`,
+  `test_a_fresh_ledger_and_a_migrated_one_disagreed_about_the_candidate_table`,
+  `test_a_failed_catalogue_select_redialled_every_cycle`, `test_a_server_error_on_the_probe_closed_a_healthy_link`,
+  `test_the_probe_was_retried_inside_its_hold`.
 
 ## 3. The model boundary
 
@@ -1566,6 +1740,11 @@ holds its change). The wave-2 entries' own orders were tested on the wave-2 join
   (`SAME_DAY_AUTHORISED_THROUGH` 22 Oct 2026, from his "Tue and Wed until 14:00 and Thu"): a
   later report gets the full blackout until the operator renews it. Detail, trace and tests:
   `docs/r17-same-day.md`.
+  *Amended 22 Nov 2026 (wave 3, R17-EVERY-REPORT; the entry "R17 same-day for every Tesla report" below in this section):*
+  "The allowance covers this ONE report (`SAME_DAY_AUTHORISED_THROUGH` 22 Oct 2026 ...): a later report gets the full blackout
+  until the operator renews it" no longer holds on paper. On his words of 21 Nov 2026, 19:47:11 ET, every earnings report that
+  lands at or after the close of its own day gets the 14:00 ET cut-off; the constant is deleted. Prod stays `full`
+  (`R17_PINNED`). The text above stays as the record of 19 Oct.
   *Macro calendar 2027 and the per-family alarm (DATA-4, 21 Nov 2026), not locked to paper in code:* the operator's words, Eastern
   time: "start implementation" (Fri 20 Nov 2026, 22:06:19 ET), read as the go for the phase B rows of
   `docs/PLAN-2026-11-20-EVENING-BUILD.md`, of which this is one. A reading: he named neither the calendar nor DATA-4. The
@@ -1618,6 +1797,11 @@ holds its change). The wave-2 entries' own orders were tested on the wave-2 join
   `test_the_two_family_alarm_sentence_fits_in_a_refusal_row`, `test_rows_of_one_year_read_on_two_days_are_both_honest`,
   `test_the_macro_calendar_alarm_is_not_vacuous`, `test_the_macro_calendar_does_not_eat_the_trading_year` (per year),
   `test_two_copies_of_the_2026_bls_dates_drifted_apart`.
+  *Amended 22 Nov 2026 (wave 3: W3-CAL and W3-R17; their entries below in this section):* two sentences of this entry no
+  longer hold on paper. "The first refusal these rows change is Wed 17 Mar 2027 13:30 ET" and "On today's calendar the rows
+  change no allow/refuse minute at all": with the one-report allowance gone (R17-EVERY-REPORT), on paper Wed 27 Jan 2027 13:30
+  to 13:59 ET is refused by the 27 Jan FOMC row and would be allowed without it. On prod nothing changed. W3-CAL adds two
+  unconfirmed Q1 2027 Tesla rows; the 27 Jan 2027 cliff is unchanged. The text above stays as the record of 21 Nov.
   *Long-term strategy, 2026-10-27 (LONG-TERM), paper account only:* the operator's words, as he
   wrote them: "looks like the strategies which we're using is not working. Let's go for
   long-term strategy where you can buy max, you can use per contract as $1,000 and we can have
@@ -1696,6 +1880,11 @@ holds its change). The wave-2 entries' own orders were tested on the wave-2 join
   day (LONG-TERM-FIRES-10); the stop fraction is 0.20 (this entry's 25% was the first guess). The comment
   and the docstring of `config.py` say the same since 21 Nov (the G4 entry in section 5); the table of
   `docs/long-term.md` still says 0.25 and 2. The text above stays as the record of 27 Oct.
+  *Amended 22 Nov 2026 (wave 3, R17-EVERY-REPORT item 2):* "applies every cycle the lot is held, WITHOUT the same-day-close
+  exemption R17-SAME-DAY gives other proposers" no longer holds for a lot opened TODAY (Eastern date) while
+  `long_term_same_day_only` is on and `earnings_blackout_mode` is `same_day`: `long_term_exits.decide` skips the event flatten
+  for it, and the same-day sale sells it (it exits as `long_term_session_end`, a must-fill exit). An earlier-day lot, an
+  unknown fill time, a fault, a prod profile or `full` keep the flatten. The text above stays as the record of 27 Oct.
   *Cap revert, 2026-10-27 (CAP-REVERT), supersedes FRIDAY-MODE's one-trade-a-day cap:* the
   operator's own words, 27 Oct 2026, superseding his 19 Oct ask: "if you make $10 trades per
   day, we'll make $120"; "try multiple different strategies at a time"; "Short term is
@@ -2047,6 +2236,9 @@ holds its change). The wave-2 entries' own orders were tested on the wave-2 join
   *Amended 21 Nov 2026 (wave 2, W2-MONEY PAPER-5; the W2-MONEY entry below in this section).*
   `long_term_exit_snapshot` above is now `long_term_exit_snapshots`: one snapshot per open `long_term` lot, by
   contract. The text above stays as the record of 17 Nov.
+  *Amended 22 Nov 2026 (wave 3, row 19; the entry "Held read through a timeout-only pause" below in this section):* the held
+  read may now go through a shared pause that timeouts alone opened (`HELD_READ_THROUGH_TIMEOUT_PAUSE`); a pause opened by a
+  429, a server error, a 401, a connection error or an unclassified error keeps it shut, as before.
 
 - **`long_term` sells every lot the day it is bought (LONG-TERM-SAME-DAY, 18 Nov 2026), paper
   account only.** For paper `long_term` this supersedes the 27 Oct 2026 hold of "from 2 weeks to 1
@@ -3011,6 +3203,523 @@ holds its change). The wave-2 entries' own orders were tested on the wave-2 join
   `test_an_order_stamp_and_its_prediction_row_shared_one_clock`, `test_a_sell_request_showed_applied_before_it_was_requested`,
   `test_the_page_showed_a_long_term_trigger_a_cent_past_where_the_sale_fires`.
 
+  *Amended 22 Nov 2026 (wave 3, W3-SCHEMA S3-1; the entry "Schema v24" in section 2).* PAPER-5's "one microsecond later per
+  lot already on the key" no longer holds: the contract is in the candidate key (`UNIQUE (strategy, key, proposed_value,
+  cycle_at, contract)`), so the offset loop is gone and two lots of one cycle share the cycle's exact `cycle_at`. Rows written
+  between the wave-2 go-live and the v24 boot keep their offset. The text above stays as the record of 21 Nov.
+
+
+- **The Tesla calendar past 28 Jan 2027, the monthly expiry label and an event kind R17 does not read (W3-CAL:
+  C3-0 to C3-3, 21-22 Nov 2026); not locked to paper in code.** Group W3-CAL of wave 3.
+
+  **Wave 3 (21-22 Nov 2026).** This group is one of the groups of wave 3, built on 21 and 22 Nov 2026 from the
+  wave-2 join head and joined on `ll/p21-w3-join` at `1f6f7de2` (base `04a39e66`, the wave-2 head that went live on
+  22 Nov 2026 at 02:25 ET). **The operator's words (Eastern time, copied from the session transcript on 22 Nov
+  2026).** 21 Nov 2026, 18:28:57 ET: "Apart from it, whatever you have told, everything is good. You can start on the
+  remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents."
+  19:55:32 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
+  "once ur confident start until all are done". 23:33:15 ET: "continue and start on items now". 22 Nov 2026,
+  02:29:56 ET: "Try completing bottle. I have approved and everything." **Readings, said plainly.** (1) The 18:28:57
+  ET words answer a table of plan rows; `docs/BUILD-STATUS.md` reads "everything is good" as taking the bot's advice
+  on every row he did not hold (he held rows 20, 46, 49, Q12, the VIX row and row 52). That is a reading, not his word
+  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:32 and 20:01:05 ET are read as one pipeline per
+  feature: a research brief that ends "confident to build: yes", then the build, an adversarial review, a fix round,
+  an independent verifier and the join. (4) 23:33:15 ET is read as the resume after his safe stop of 21:50 ET, and
+  02:29:56 ET as: keep working through the night with every gate ("bottle" is read as speech to text). No gate was
+  skipped.
+  No words of his name this group's rows; the rows add refusals or a record, and the rest is text.
+
+  **What changes.** (1) C3-1 (`src/tbot/data/events.py`): two rows are added to `TSLA_SCHEDULE`, each an unconfirmed
+  estimate with its own source: `Q1 2027 earnings` (Wed 21 Apr 2027 16:05 ET) and `Q1 2027 deliveries` (Fri 2 Apr 2027
+  09:01 ET, a session). **The 27 Jan 2027 16:05 blind minute is unchanged.** `_schedule_coverage` does not step over an
+  unconfirmed row that has passed, so the earnings calendar still cannot answer from Wed 27 Jan 16:05 and R17 still
+  refuses every new position from Thu 28 Jan 2027 16:06 ET, with or without a Q1 row.
+  `test_the_calendar_went_blind_at_the_q4_guess_with_a_q1_row_beside_it` walks the shipped list and names the minute;
+  `test_confirming_the_q4_row_alone_left_the_calendar_blind_at_the_same_minute` and
+  `test_a_second_unconfirmed_row_was_added_beside_a_stale_one_and_called_a_fix` pin the two edits that do not help.
+  **The cliff goes away only when a person reads Tesla's Q4 production-and-deliveries release on 2 to 4 Jan 2027 and
+  replaces `Q4 2026 earnings` IN PLACE** (the date Tesla names, `confirmed=True`, a source that says primary or
+  secondary, "read" and the date written "4 Jan 2027"); the procedure is the docstring of `TSLA_SCHEDULE`, and the
+  bot cannot read ir.tesla.com (HTTP 403). The January edit turns SEVEN named tests red (the docstring and
+  `JANUARY_EDIT_TURNS_RED` name them; a meta test plants the edit and fails if another goes red). The Q1 rows also
+  move three readers, on the safe side: the session-end flatten starts at 15:30, not 15:40, on Wed 31 Mar, Thu 1 Apr,
+  Mon 19, Tue 20 and Wed 21 Apr 2027; `next_scheduled` (the `long_term` event flatten) reads the Q1 deliveries guess
+  from Wed 27 Jan 2027 16:06 ET; `upcoming_events` (`/api/news`) shows it from 3 Dec 2026; and two labels
+  (`classify_timing`, the pre-market event list) read the Q1 windows. A false remark is corrected: Tesla released on
+  weekend dates from 2021 to Sun 2 Jul 2023, so a Saturday 2 Jan 2027 release is possible (the source said it "cannot
+  be right"); the second day of a quarter has not fallen on a weekend since 2 Jul 2023. **What W3-R17 changed in this
+  item, said plainly:** this group's text said the Q1 earnings window is a full blackout in both modes because
+  `SAME_DAY_AUTHORISED_THROUGH` is untouched. With W3-R17 joined that constant is deleted, and on paper the Q1
+  earnings window gets the 14:00 ET cut-off like every report after the close (the R17 entry below).
+  (2) C3-2 (`src/tbot/market_calendar.py`), record only: four pure functions, `is_monthly_opex(day)`,
+  `is_quad_witching(day)`, `days_to_monthly_opex(day)` (calendar days) and `expiry_is_monthly(expiry)`, from the
+  exchange calendar, never a typed list: the third Friday, or the trading day before it when that Friday is closed
+  (Thu 17 Jun 2027, Thu 18 Jun 2026, Thu 14 Apr 2022). The day labels read an aware time by its Eastern date and
+  refuse a naive one; `expiry_is_monthly` takes a `date` and refuses any `datetime`. No stored column, no rule.
+  `tests/test_the_expiry_tag_cannot_reach_the_live_desk.py` fails the build if the engine, the risk rules,
+  `tbot.paper_trading`, the shadow compute, the broker, the shared compute or the app name a label, or if a module
+  outside `REVIEWED_READERS` does; the one reviewed reader is `tbot.research.eod_review_entry_rows` (W3-LEARN L3-6,
+  added at the join, `702de0ea`), and that reader is itself not called yet (the review hook is not built), so the four
+  labels stay on the dead-symbol baseline. **Any rule that refuses, sizes or exits differently on an expiry day needs
+  his word and a new entry here.** (3) C3-3, a test only: a shipped schedule row of a kind R17 does not read
+  (`corporate_action`, `product`) fails the build
+  (`tests/test_an_event_kind_r17_does_not_read_was_returned_and_ignored.py`, which reads the kinds from the rule's own
+  source). (4) C3-0: two DATA-4 tests no longer break when the BLS rows land (tests only).
+
+  **What the verifier found (VERIFIED WITH NOTES, 21-22 Nov).** R17's pass or refuse is identical to the base at all
+  231,840 minutes walked to 30 Apr 2027, for nine profile and intent combinations; the labels match an independent
+  oracle on every day 2022 to 2027 (2,191 days, 0 mismatches); 24 of 26 mutants were killed. Its note N1 (the
+  January edit turns seven tests red, not four) and N2 (two more readers, labels only) were fixed before the join.
+  Two survivors stand as known limits: a reader of a label in a sub-folder of `scripts/` or in the top-level
+  `research/` folder is not seen by the reach guard, and a negated compare in R17 can spoof the F-R7 guard (the
+  sibling pin catches a `corporate_action` branch only).
+
+  **Not claimed.** That any Tesla date is right (every new row is a guess; the Q1 days are pattern days, Tuesday or
+  Wednesday of 19 to 23 April in 2022 to 2026); any effect of an expiry day (n = 3 third Fridays against the floor of
+  30, INSUFFICIENT); that a merger is handled (no corporate-action rule exists); the official OCC and Cboe 2027
+  calendars (not fetched). **Not built:** letting the coverage walk step over a passed guess (it would loosen R17;
+  it needs his word and a risk review). **Not locked to paper in code, said plainly:** the calendar has no switch and
+  refuses on every profile, the safe direction; the labels are read by nothing on the trading path on any profile.
+
+  **Rollback.** No settings row. Each order was applied to a clean copy of the wave-3 join head `1f6f7de2`. The whole
+  group, with W3-R17 (it edits two tests of this group) and the later dead-symbol baseline lines first: `git revert
+  --no-commit 9e75e591 7c15441f d5fbf1a8 46a64d92 ddc5ada3 68594808 1ce58703 1f6f7de2 49a9923d 702de0ea 8f43f800
+  57b4b382 50885d01 6b43e8d2 2697dce8 7841c9b8 bdf7758f 5b5b8838 ffa0f1ed c2438208 126d7090 86d007c5`. C3-1 alone:
+  `9e75e591 7c15441f d5fbf1a8 ddc5ada3 1ce58703 8f43f800 57b4b382 6b43e8d2 2697dce8 7841c9b8 bdf7758f 126d7090`
+  (R17 item 1 first). C3-2: `1f6f7de2 49a9923d 702de0ea 50885d01 5b5b8838 c2438208` (the baseline lines of W3-MONEY-A
+  and W3-LEARN sit after this group's four). C3-3 `ffa0f1ed` and C3-0 `86d007c5` alone: clean. The orders of the
+  group's hand-off (`6b43e8d2 2697dce8 7841c9b8 bdf7758f 126d7090`; "revert `c2438208` and `5b5b8838`") CONFLICT: later
+  commits of the group (`8f43f800`, `50885d01`) sit on them. Nothing to clear at deployment; restart at any time.
+
+  Files: `src/tbot/data/events.py`, `src/tbot/market_calendar.py`, `scripts/dead_symbols_baseline.txt`. Tests:
+  `tests/test_the_tesla_calendar_past_28_jan_2027.py`, `tests/test_the_expiry_tags.py`,
+  `tests/test_the_expiry_tag_cannot_reach_the_live_desk.py`,
+  `tests/test_an_event_kind_r17_does_not_read_was_returned_and_ignored.py`, and the changed
+  `tests/test_macro_calendar.py`, `tests/test_flip_shadow.py`, `tests/test_earnings_calendar.py`. Tests named after the
+  mistake: `test_the_calendar_went_blind_at_the_q4_guess_with_a_q1_row_beside_it`,
+  `test_a_saturday_release_was_called_impossible`, `test_the_january_procedure_was_only_in_a_chat_message`,
+  `test_a_claim_about_the_second_of_a_month_was_false`, `test_the_expiry_tag_read_the_utc_date_in_the_evening`,
+  `test_the_expiry_tag_reached_the_live_desk`, `test_a_module_read_the_expiry_tag_that_nobody_reviewed`,
+  `test_an_event_kind_r17_does_not_read_was_returned_and_ignored`.
+
+- **R17 same-day for every Tesla report on paper, and a `long_term` lot opened today is not event-flattened (W3-R17:
+  R17-EVERY-REPORT items 1 and 2, 21-22 Nov 2026), paper account only.** Group W3-R17 of wave 3. It amends R17-SAME-DAY
+  (the dated amendment there) and the LONG-TERM entry's event flatten.
+
+  **Wave 3 (21-22 Nov 2026).** This group is one of the groups of wave 3, built on 21 and 22 Nov 2026 from the
+  wave-2 join head and joined on `ll/p21-w3-join` at `1f6f7de2` (base `04a39e66`, the wave-2 head that went live on
+  22 Nov 2026 at 02:25 ET). **The operator's words (Eastern time, copied from the session transcript on 22 Nov
+  2026).** 21 Nov 2026, 18:28:57 ET: "Apart from it, whatever you have told, everything is good. You can start on the
+  remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents."
+  19:55:32 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
+  "once ur confident start until all are done". 23:33:15 ET: "continue and start on items now". 22 Nov 2026,
+  02:29:56 ET: "Try completing bottle. I have approved and everything." **Readings, said plainly.** (1) The 18:28:57
+  ET words answer a table of plan rows; `docs/BUILD-STATUS.md` reads "everything is good" as taking the bot's advice
+  on every row he did not hold (he held rows 20, 46, 49, Q12, the VIX row and row 52). That is a reading, not his word
+  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:32 and 20:01:05 ET are read as one pipeline per
+  feature: a research brief that ends "confident to build: yes", then the build, an adversarial review, a fix round,
+  an independent verifier and the join. (4) 23:33:15 ET is read as the resume after his safe stop of 21:50 ET, and
+  02:29:56 ET as: keep working through the night with every gate ("bottle" is read as speech to text). No gate was
+  skipped.
+  **His words for this group (Eastern time, copied from the session transcript).** 21 Nov 2026, 19:47:11 ET: "anyway we look at all the values right it
+  shouldnt stop trading it have to trade whateevr it is". They answered the bot's question of 19:46:02 ET: "(a) Renew
+  the exception: `long_term` may trade Mon 25 - Wed 27 Jan, selling the same day, before the report. (b) No
+  exception: no new trades Mon 25 - Thu 28 Jan. This one can wait until January, when the date is known. Do you
+  want to decide now, or wait until January? My advice: wait." **Readings, said plainly.** (1) "it" is the paper
+  trading of `long_term`, the one strategy that places real paper orders. (2) "whatever it is" is read as: every Tesla
+  earnings report from now on, not this one only. (3) His answer is read as covering the change that makes option (a)
+  true, which the bot's question did not say it needed (below). It is a reading, told to him for correction. The build
+  went through the full pipeline on 22 Nov 2026 under the wave-3 words above.
+
+  **What changes.** `SAME_DAY_AUTHORISED_THROUGH` (22 Oct 2026) and its test in `same_day_cutoff` are deleted, so
+  every earnings report that lands at or after the close of its own day gets the 14:00 ET cut-off, as the Q3 report
+  did, whatever its date and whether or not Tesla has confirmed it. A report inside the session keeps the full
+  blackout. Deliveries and macro windows, a calendar that cannot answer (the 27 Jan 2027 cliff), R10 and R18 are
+  untouched. The 15:30 ET flatten on the two days before a release and on the day of an after-the-close release
+  already covered every row. **The question he answered said `long_term` may trade those days. It could not:**
+  `long_term_exits.decide` (rung 3) sold any lot inside 3 calendar days of a Tesla earnings or deliveries date at the
+  next cycle, regardless of profit or loss, so a lot bought on the eve was bought and sold a minute later for a round
+  trip of spread (probe on the join head, 21 Nov; the same churn was already possible on 30 and 31 Dec 2026, before
+  the deliveries release). `decide` now skips that flatten for a lot opened TODAY (Eastern date) while
+  `long_term_same_day_only` is on AND `earnings_blackout_mode` is `same_day` (`LongTermProfile.
+  event_flatten_skips_same_day_lots`, read by `profile_from_config` through the one reader). A lot from an earlier day,
+  an unknown fill time, a fault in the reading, a prod profile, a missing profile or `full` keeps the flatten. The
+  same-day sale (15:30 ET on those days) sells the lot. **That changes the exit's name and price:** a lot opened today
+  in the lead now exits as `long_term_session_end`, a must-fill exit offered at twice the price concession, and no longer as
+  `long_term_event_flatten`. The `long_term` parameter-candidate results change the same way (the candidate test calls the
+  same `decide`: a hypothetical lot opened in a lead is held to the flatten window and sold as session end, where it was
+  event-flattened at the first cycle). Nightly-loop results for the same-day rules change too (the replay builds its
+  profile through `profile_from_config`); the first sessions that differ are those inside a lead, from 30 Dec 2026. The texts that said the allowance "ended with the report of 22
+  Oct 2026" or covers "the one authorised report" (the boot line, the MACD/RSI switch text, the mode table, the
+  strategies row, the MACD/RSI boot line) are built from the rule (`tbot.risk.r17_report`); a test changes the rule
+  under them and demands the text follow. **Paper only, and enforced:** a prod profile, or any real-money venue's
+  credentials, runs `full` (`R17_PINNED`, unchanged; a walk of 1,542 R17 verdicts, 15-minute steps around every window
+  and three minutes of every session day from 23 Nov 2026 to 30 Apr 2027, compares a prod profile's verdict with an oracle
+  that has no same-day idea in it: no difference). `long_term` is
+  pinned off on prod (`LONG_TERM_PINNED`) and the same-day sale on (`LONG_TERM_SAME_DAY_PINNED`). **Not locked to paper
+  in code beyond those pins:** no new key, no new pin. **Rollback needs no deploy and is one row to SET, not clear:**
+  `earnings_blackout_mode` `full` (kept by `standing_rollback_rows`), then a restart: it restores R17's refusal and the
+  `long_term` event flatten for a lot opened today. By commit (each order applied to a clean copy of the wave-3 join head `1f6f7de2`), newest first,
+  with the join's hunk commit FIRST: the whole group `git revert --no-commit 9e75e591 7c15441f d5fbf1a8 46a64d92 ddc5ada3
+  68594808 1ce58703`; item 1 `9e75e591 7c15441f d5fbf1a8 ddc5ada3 1ce58703`; item 2 `7c15441f d5fbf1a8 46a64d92 68594808`.
+  Without `9e75e591` (the hunk, which makes `app.py` import `next_report_sentence` and `same_day_scope_words`) item 1
+  reverts clean for git and leaves an import that fails at boot. The orders of the group's hand-off, which leave out the
+  verifier follow-up `7c15441f`, CONFLICT. **Not
+  claimed:** any edge. The repository measured buying premium INTO a report at -11% (t=19.55); this holds nothing
+  through it, so that result neither applies nor clears it. Same-day mode has never run in a live window (no fill from
+  19 to 22 Oct 2026). On the report day a `long_term` lot is sold only off a fresh printed bid, and with none it is
+  held, so a lot can be carried through the report (a lot of the shared ladder has no such gap). The exemption moves that
+  lot's only sale chance, besides target and stop, to the last 30 minutes (the same-day sale from 15:30 ET, off a fresh printed
+  bid; before this build the event flatten tried from the first cycle after the buy), and a 429 on the held read opens the
+  breaker for 900 s, which is half that window. An unsold eve lot is an earlier-day lot on the report day and is sold at its
+  first fresh bid, before 16:05. R7 is off for
+  `long_term`, so up to 10 buys a day pay their spread with no daily budget. It does NOT remove the 27 Jan 2027 cliff
+  (a person confirms Q4 after the 2-4 Jan release; until then R17 refuses every position from Wed 27 Jan 16:05 ET), and
+  it does NOT let `long_term` trade on the 16 sessions from Wed 30 Dec 2026 to Fri 22 Jan 2027, where R17's spanning
+  half refuses the contract it picks (28 days out, which lives through the report): that waits for his word. The
+  first window is Mon 25 Jan 2027; 27 Jan is also an FOMC day, so entries are possible until 13:30 ET only.
+  **Learners: `risk_allowed` changes meaning at the restart, with no version bump.** From the restart that loads this
+  build, a shadow row or a `long_term_prediction` row made inside a report window before the cut-off gets `risk_allowed`
+  true where R17 refused it. `tier_promotion`, `param_council_inputs` and every other reader that filters on the column
+  pool those rows with ordinary days; only `flip_shadow` keeps a window session in its own `r17` stratum. The first rows
+  that can differ are from Sun 24 Jan 2027 16:05 ET (the first session minute is Mon 25 Jan 09:30), so nothing pools across
+  the break before then. Nothing bumps `strategy_parameter_version`; as PAPER-LOSS-HALTS-OFF says of its own switches, any
+  later reader of the column must treat the restart that loads this build as a break. **The exemption also covers a
+  deliveries lead, which is not in his words.** The skip is keyed to the R17 mode and not to the kind of event, so it also
+  covers the 3 days before a production-and-deliveries release (30 and 31 Dec 2026, 30 Mar to 1 Apr 2027). His words name
+  earnings reports. It is moot today only while the picker's expiry spans the next report: R17's spanning half refuses the
+  28-day contract `long_term` picks on those days (28 days from 30 or 31 Dec lives through the 27 Jan report; from 30 Mar to
+  1 Apr it lives through the Q1 report, today a guess for 21 Apr). It stops being moot the day the picker's expiry no
+  longer spans the report (a shorter target or a moved report) or that half is opened. **The nightly loop's overnight rules keep the event flatten:** the
+  exemption reads the profile's own `same_day_only`, so `long_term@overnight` and `long_term@trendhold` are replayed as
+  before. **The rollback has a second half.** `long_term_same_day_only` false (its own rollback, LONG-TERM-SAME-DAY) with
+  the paper default `same_day` lets R17 admit a `long_term` buy inside every report window while the event flatten, no
+  longer exempt, sells the lot at the next cycle: the buy-then-sell churn of the brief, on every report while that row is
+  set. Set `earnings_blackout_mode` `full` with it. The `long_term` boot line says "To carry a lot overnight, set
+  long_term_same_day_only to false" and does not say this. **Two edge cases, said.** A guessed date that proves wrong:
+  the cut-off falls on the guessed day, so an after-the-close report that comes earlier has no cut-off margin (the 15:30
+  flatten still runs on the two days before the guess). A half day with an after-the-close report: the 14:00 cut-off is after
+  the 13:00 close and binds nothing, and the 12:30 flatten is the only guard (older behaviour, now for every report).
+  **DATA-4 (section 4, "Macro calendar 2027") is no longer true on paper:** it says the first refusal the 2027 FOMC rows
+  change is Wed 17 Mar 2027 13:30 ET and that on today's calendar they change "no allow/refuse minute at all". With the
+  one-report allowance gone, on paper Wed 27 Jan 2027 13:30 to 13:59 ET is refused by the 27 Jan FOMC row and would be
+  allowed without it. On prod nothing changed.
+
+  **The hunk (`9e75e591`, the integrator's).** `app.py`'s MACD/RSI boot line builds its R17 clause from the rule ("Rule R17
+  is the event blackout."), where it typed the 21 Oct 2026 report; four comments (`config.py`, `engine.py`,
+  `risk/exit_arms.py`) say the 15:30 ET flatten also runs on the day of an after-the-close release. Its test is
+  `tests/test_r17_macd_boot_text.py`. No order site: `broker.submit(` 5 and `OrderIntent(` 11 in `src`, as before.
+
+  **What the verifier found (VERIFIED WITH NOTES, 22 Nov, 02:52 to 03:37 ET).** On a prod profile and with real-money
+  credentials R17 gave the same verdict at every one of 629,392 walked points (every minute 07:00 to 18:00 ET and every
+  15 minutes otherwise, 22 Nov 2026 to 30 Jun 2027, nine configurations) as the live head and as W3-CAL; on paper
+  `same_day` every changed verdict is a refusal that became an allow inside the windows his 19:47:11 ET words allow.
+  13 of 18 of its mutants were killed; the 5 survivors are test gaps, four of which the follow-up `7c15441f` closed
+  (V1, V10) or stated (V11, V13, V14 are text-only). Its notes 2 to 4 (the rollback order, the deliveries lead, the exit
+  label) are in this entry.
+  **Join notes.** (1) The G5 entry's "RULES-1 `db886661`" ("alone and clean") holds on `c621dc5e` only: on the wave-3
+  head `db886661` alone CONFLICTS in `risk/r17_report.py` and its text test; it applies after item 1 and the hunk
+  (`9e75e591 7c15441f d5fbf1a8 ddc5ada3 1ce58703 db886661`). The harness still tries it on `c621dc5e`. (2) The DATA-4
+  entry's "On today's calendar the rows change no allow/refuse minute at all" and "the first refusal these rows change
+  is Wed 17 Mar 2027 13:30 ET" no longer hold on paper; the DATA-4 entry carries a dated amendment.
+
+  Files:
+  `src/tbot/data/events.py`, `src/tbot/risk/r17_report.py`, `src/tbot/web/api.py`, `src/tbot/app.py` (one hunk),
+  `src/tbot/paper_trading/compute/long_term.py`, `src/tbot/paper_trading/risk/long_term_exits.py`,
+  `src/tbot/learning/long_term_same_day_boot.py`, `docs/r17-same-day.md`, `docs/long-term.md`. Tests:
+  `tests/test_r17_every_report.py`, `tests/test_r17_texts_follow_the_rule.py`,
+  `tests/test_long_term_event_flatten_same_day_lot.py`, `tests/test_r17_macd_boot_text.py`. Tests named after the mistake:
+  `test_a_later_report_got_no_same_day_cutoff_after_he_renewed_the_allowance`,
+  `test_the_renewal_opened_a_prod_profile`, `test_the_switch_text_said_the_allowance_ended_while_the_rule_allowed_it`,
+  `test_a_long_term_lot_bought_in_the_event_lead_was_sold_at_the_next_cycle`,
+  `test_a_same_day_lot_was_called_an_earlier_day_on_the_utc_clock`,
+  `test_a_profile_with_the_same_day_sale_off_exempted_a_lot`,
+  `test_an_overnight_rule_held_a_lot_through_the_report_in_the_replay`,
+  `test_the_cutoff_was_read_on_the_utc_date_of_a_late_evening_report`, `test_a_late_fill_was_dated_by_its_utc_day`,
+  `test_a_fault_reading_the_mode_exempted_a_lot`, `test_a_report_at_exactly_the_close_was_called_inside_the_session`.
+
+- **One side: no opposite-side `long_term` lot while one is held (LONG-TERM-ONE-SIDE, R22; plan row 18, L-C4; 21 Nov 2026, wave 3).
+  Every profile. It only refuses.** A new risk rule, `r22_long_term_one_side` (`risk/rules.py`, after R21): a `long_term` call is not
+  bought while a `long_term` put lot is open, and the reverse. A second lot on the SAME side stays allowed (R20 and R21 cap the
+  count and the cost). Hysteresis on the direction is NOT built. Group W3-MONEY-A of wave 3.
+
+  **Wave 3 (21-22 Nov 2026).** This group is one of the groups of wave 3, built on 21 and 22 Nov 2026 from the
+  wave-2 join head and joined on `ll/p21-w3-join` at `1f6f7de2` (base `04a39e66`, the wave-2 head that went live on
+  22 Nov 2026 at 02:25 ET). **The operator's words (Eastern time, copied from the session transcript on 22 Nov
+  2026).** 21 Nov 2026, 18:28:57 ET: "Apart from it, whatever you have told, everything is good. You can start on the
+  remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents."
+  19:55:32 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
+  "once ur confident start until all are done". 23:33:15 ET: "continue and start on items now". 22 Nov 2026,
+  02:29:56 ET: "Try completing bottle. I have approved and everything." **Readings, said plainly.** (1) The 18:28:57
+  ET words answer a table of plan rows; `docs/BUILD-STATUS.md` reads "everything is good" as taking the bot's advice
+  on every row he did not hold (he held rows 20, 46, 49, Q12, the VIX row and row 52). That is a reading, not his word
+  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:32 and 20:01:05 ET are read as one pipeline per
+  feature: a research brief that ends "confident to build: yes", then the build, an adversarial review, a fix round,
+  an independent verifier and the join. (4) 23:33:15 ET is read as the resume after his safe stop of 21:50 ET, and
+  02:29:56 ET as: keep working through the night with every gate ("bottle" is read as speech to text). No gate was
+  skipped.
+
+  **His words for this row (Eastern time, copied from the session transcript).** There are no words of
+  his about R22 itself. The plan row is the bot's table text: "L-C4: no opposite-side lot while one is held. Advice: yes. Silent: not
+  built" (`docs/PLAN-2026-11-20-EVENING-BUILD-DONE.md`). He answered the table, 21 Nov 2026, 18:28:57 ET: "Apart from it, whatever you
+  have told, everything is good. You can start on the remaining stuff. And can you add update the table and start on the remaining
+  things? and what all you need my approval. Once you update everything, have it in this thing and give me line by line so that I can
+  talk and I can approve it. I can understand more on this and approve it." And at 19:54:12 ET: "Whatever I told you, yes, can you start
+  working on it right now? Use max agents." **Readings, said plainly:** "everything is good" is read as yes to row 18 with the advice
+  "yes"; "opposite side" is read as the other OCC right; the scope is `long_term` lots only (a lot another strategy or a hand trade holds
+  is not counted); he did not name R22.
+
+  **Why.** The direction reading changed while a lot was held 5, 8 and 26 times on 19, 20 and 18 Nov, and nothing in the rules knew about
+  sides: only the float and the cost gate kept a call away from a held put, and the 19 Nov replay with a gate-first picker opened a call
+  beside a put (`docs/rules-daily/2026-11-19.md` G8, `2026-11-20.md`). **What it removed in the record: nothing.** None of the 29 real
+  `long_term` entries (4 to 20 Nov) was bought beside an opposite-side lot, and no `long_term_prediction` row would have changed its
+  `risk_allowed` (23 rows had an opposite lot held; 22 were already refused by R15, R14, R6 or R9, and the 23rd was a call sold earlier
+  in the same cycle). It is defence in depth, not a measured saving.
+
+  **What changes.** (1) `AccountState.long_term_open_rights` (`risk/order.py`): the option rights, `"C"` and `"P"`, of every open
+  `long_term` lot, and `"?"` (`UNKNOWN_RIGHT`) for a lot whose OCC symbol cannot be read. `Engine._account_state` fills it in the SAME
+  pass as R21's cost sum, from the lots `_counts_in_the_long_term_envelope` counts (a hook that raises counts the lot: unknown is not
+  "no lot"), so the hook is asked once per lot. It is recomputed for every candidate. A lot sold in this cycle's exit stage is out of the
+  book before the entry loop (exits run first); a lot whose sale did not fill still counts. (2) R22 refuses a `long_term` BUY when any
+  held right differs from the candidate's right, when a held lot's side is `"?"`, or when the candidate's own side cannot be read and a
+  lot is held. It is a no-op for every other strategy and for a SELL. Its refusal texts all contain "long-term" and the key name (the
+  blockers panel needs "long-term" to call a refusal long_term's). (3) Key `long_term_one_side_only`, `DEFAULTS` True. R22 reads it
+  with `in` first (a frozen configuration of the rule loop raises `MissingConfigKey` from `.get`); only the real boolean False switches
+  it off. (4) The replays: `RULES_APPLIED` and `_ReplayBook.account_state(long_term_open_rights=...)` in
+  `research/intraday_exit_replay.py`; `replay.py::_account` passes the rights of the rule's open lots (W3-LEARN); the rule loop's seeds all
+  use `side: follow` and `max_open_lots: 5`, so R22 binds there as it does live. (5) A boot line (`learning/long_term_entry_boot.py`).
+  (6) The Switches text and the blockers panel list R22 (`web/api.py`, W3-PAGE).
+
+  **Not locked to paper in code: it holds on EVERY profile.** `LONG_TERM_ONE_SIDE_PINNED` holds a prod profile (or any real-money
+  venue's credentials) at True at every door, judged with `is not True`. The rule only refuses an entry, never adds one, so True is the
+  safe value; it is moot today because `long_term_enabled` is pinned off on prod. **Rollback needs no deploy:** one row to SET, not
+  clear: `long_term_one_side_only` false (`LONG_TERM_ONE_SIDE_ROLLBACK`; `standing_rollback_rows` keeps it through a bare
+  `config_sync --apply`), then a restart (the configuration is read once at boot). The key is new, so nothing is cleared by name.
+
+  **The break.** From the wave-3 go-live R22 can add a refusal to a `long_term_prediction` row: no separate parameter-version mark; it
+  joins the one wave-3 mark. A later reader of `long_term` rows must treat the wave-3 go-live as a break.
+
+  **Not claimed:** any edge; that it removes a loss (it removed none in the record); that the direction flip is fixed. **Known limits:**
+  (a) a lot the long_term log does not know (a foreign venue order, a mixed position) is not counted, as for R21; (b) **a carried limit:
+  an entry order that RESTS at the venue, or whose outcome is unknown, is not a held side yet.** `Engine._account_state` reads only the open
+  positions, and `Engine._lost_order_on` blocks only the same contract and side, so "a call is lost, the direction flips, a put is sent"
+  passes R22. The ledger holds 0 `submission_unknown` events (30 `long_term` entry orders were cancelled and 29 filled, 4 to 20 Nov 2026),
+  so this is a limit carried, not a measured loss; option H1 of the review (count the opposite right of unsettled BUY legs) is not built;
+  (c) a pending manual Sell still counts its lot as a held side until the sale fills (intended). A flip on a one-way day can leave a
+  day with no entry: the held lot must be sold first (target, stop, the same-day sale).
+
+  **What the verifier found (VERIFIED WITH NOTES, 22 Nov, 02:41 to 04:08 ET, head `58e98316`).** The money path does not
+  change, except for the refusal R22 is meant to add: `broker.submit(` and `OrderIntent(` counts are those of the base
+  (engine 3 / 2, app 0 / 4); R22 refuses the opposite side on the real `Engine.tick` path, computed fresh for each candidate,
+  and would have refused none of the 29 real entries; both pins hold at every door; the rollback rows survive a bare
+  `config_sync --apply`; 25 of 25 mutants were killed. Its N3: R21 and R22 learn of a lot that filled earlier in the same
+  cycle only through the app's `on_order` hook (`_note_long_term`), the dependency R21 already had. **At the join**
+  (`375252e3`, then the hunk `c26ac926` and the baseline line `1f6f7de2`): the whole suite at `1f6f7de2` passed (21,998
+  passed, 0 failed); `pick_contract`'s source has the pinned base SHA-256.
+  **Rollback by commit, said exactly** (applied to a clean copy of the wave-3 join head `1f6f7de2`): only the whole group
+  reverts clean, together with W3-LEARN's L3-5 (it imports `UNKNOWN_RIGHT` and passes `long_term_open_rights`): `git revert
+  --no-commit 1f6f7de2 c26ac926 58e98316 5f454a19 32996893 00b15ecc 14c45a9b a7a17a0a`. R22 alone (`32996893 14c45a9b
+  a7a17a0a`) and the gate-first record alone (`1f6f7de2 58e98316 5f454a19 00b15ecc`) CONFLICT in `app.py` (the two boot
+  calls sit in one block of `app.build`): each item's way back is its settings row.
+  **The order of arrival, said plainly.** `a7a17a0a` reached the join first, inside W3-LEARN (`dd24df91`), without its fix
+  round; four tests were red from then until this group joined (`test_capital_identity`, `test_llm_client`,
+  `test_paper_loss_halts_off`, `test_p21_page_api_texts`), as the coordinator decided. They are green at `1f6f7de2`.
+
+  Files: `src/tbot/risk/rules.py`, `src/tbot/risk/order.py`, `src/tbot/engine.py` (`_account_state`, `_open_lot_right`),
+  `src/tbot/config.py`, `src/tbot/learning/long_term_entry_boot.py`, `src/tbot/app.py` (the boot call),
+  `src/tbot/research/intraday_exit_replay.py`, `src/tbot/web/api.py` (hunk). Tests: `tests/test_long_term_one_side.py`,
+  `tests/test_long_term_one_side_config.py`, `tests/test_replay_risk_rules_bind_for_long_term.py` (extended). Named after the mistake:
+  `test_a_put_was_bought_beside_a_held_call`, `test_an_unclassified_open_lot_was_counted_as_no_lot`,
+  `test_a_lot_with_an_unreadable_right_was_counted_as_no_lot`, `test_another_strategys_lot_blocked_a_long_term_entry`,
+  `test_the_hook_was_asked_twice_per_lot`, `test_r22_read_the_switch_through_a_frozen_config_and_raised`,
+  `test_a_flip_of_direction_while_a_lot_was_held_bought_the_other_side`, `test_the_prod_profile_lost_the_one_side_rule`,
+  `test_the_replay_bought_a_put_beside_a_call`, `test_a_replay_and_the_live_engine_disagreed_about_r22`.
+
+- **The gate-first picker, in shadow (LONG-TERM-GATE-FIRST-SHADOW; plan row 17, L-C3; 21 Nov 2026, wave 3). Paper only, and enforced.
+  Record only: the live picker is unchanged.** `pick_contract` returns ONE contract and never applies R6, R9, R14, R15, R16, R20, R21 or
+  R2: 287 of 302 cycles (19 Nov) and 290 of 315 (20 Nov) had that one pick refused by a risk rule. The operator's decision was to measure
+  a gate-first picker in shadow first. Group W3-MONEY-A of wave 3.
+
+  **Wave 3 (21-22 Nov 2026).** This group is one of the groups of wave 3, built on 21 and 22 Nov 2026 from the
+  wave-2 join head and joined on `ll/p21-w3-join` at `1f6f7de2` (base `04a39e66`, the wave-2 head that went live on
+  22 Nov 2026 at 02:25 ET). **The operator's words (Eastern time, copied from the session transcript on 22 Nov
+  2026).** 21 Nov 2026, 18:28:57 ET: "Apart from it, whatever you have told, everything is good. You can start on the
+  remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents."
+  19:55:32 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
+  "once ur confident start until all are done". 23:33:15 ET: "continue and start on items now". 22 Nov 2026,
+  02:29:56 ET: "Try completing bottle. I have approved and everything." **Readings, said plainly.** (1) The 18:28:57
+  ET words answer a table of plan rows; `docs/BUILD-STATUS.md` reads "everything is good" as taking the bot's advice
+  on every row he did not hold (he held rows 20, 46, 49, Q12, the VIX row and row 52). That is a reading, not his word
+  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:32 and 20:01:05 ET are read as one pipeline per
+  feature: a research brief that ends "confident to build: yes", then the build, an adversarial review, a fix round,
+  an independent verifier and the join. (4) 23:33:15 ET is read as the resume after his safe stop of 21:50 ET, and
+  02:29:56 ET as: keep working through the night with every gate ("bottle" is read as speech to text). No gate was
+  skipped.
+
+  **The operator's words.** As for R22 (18:28:57 ET and 19:54:12 ET, copied from the transcript); the plan row reads "Advice: yes, measured
+  in shadow first (it buys more, not better). Silent: not built". **Reading:** "shadow first" is the bot's advice and he accepted it with
+  "everything is good". The live gate-first picker is NOT approved and NOT built.
+
+  **What is recorded.** On a cycle with a priced `long_term` candidate, one row in the local table `long_term_gate_first` (key
+  `(cycle_at, live_occ)`; `cycle_at` is the text `long_term_prediction.cycle_at` uses, so the two join): the live pick and its refusing
+  rules; when it was refused, the first contract in the live picker's OWN rank order (`rank_contracts`, built on `pick_contract`, which is
+  not edited) that passes every risk rule (the same `evaluate`, on the live decision's own account state, each alternative stamped with the
+  cycle's clock), up to 40 alternatives; and `walk_end` (`skipped`, `found`, `exhausted`, `cap`, `deadline`) so a time stop is not read as
+  "nothing passed". Unknowns are NULL (a quote age not measured, a carried flag the source never says). The alternatives never enter
+  `priced_candidates`, `decisions`, `errors`, a refusal row or a `long_term_prediction` row. The reader of record is the end-of-day review
+  (L3-6); no learner and no page reads the table. The row says what the rules would allow, not what is good: its grade is a hindsight
+  read of the option book.
+
+  **Cost (measured by the strict review of 22 Nov 2026 on synthetic books of live size: 1,100 and 1,400 quotes, the range `chain_summary`
+  recorded on 19 and 20 Nov).** The proposer costs a median **12.6 ms at 1,100 quotes and 16.5 ms at 1,400, a cycle**, against 0.4 ms with the
+  record off (`nice 19`, under load). It is paid on EVERY cycle with a live `long_term` pick, allowed or refused, because the ranking runs in
+  the proposer before the engine knows the verdict. The walk itself is at most 40 evaluations (one `evaluate` is about 176 microseconds, so
+  about 7 ms) and only after a refusal. It is not measured on the recorded book (that sits under `~/.trading-bot`, which this build did not read).
+  An earlier version of this file said "about 85 ms live-sized" and "only when refused": both were wrong.
+
+  **Paper only, and enforced.** `long_term_gate_first_shadow_enabled` ships True on paper. `LONG_TERM_GATE_FIRST_PINNED` holds a prod
+  profile (or any real-money venue's credentials) at False at every door, judged with `is not False`; `Engine._gate_first_on` and the
+  proposer check the exact True and the exact profile `paper` again. The module constants (`GATE_FIRST_MAX_EXAMINED` 40,
+  `GATE_FIRST_DEADLINE_MARGIN_S` 1.0) are not settings. **Rollback needs no deploy:** one row to SET: `long_term_gate_first_shadow_enabled`
+  false (`LONG_TERM_GATE_FIRST_ROLLBACK`; `standing_rollback_rows` keeps it), then a restart; rows already written stay. The table is part
+  of schema v24, local to the data folder and held from the shared Postgres until the operator says yes.
+
+  **Not built:** the live gate-first picker; it needs a new word after the shadow shows more than fills. If it is ever built, the parameter
+  candidate context (`app.py`, `real_entry_occ_symbol`) and the rule loop's picker (`interpret.py`, `_long_term_pick`) must follow it.
+  **The standing deviation, said plainly:** CLAUDE.md's "rank only what you can buy" is not met by the live `long_term` picker for R6, R9,
+  R14, R15 and R21; the operator chose shadow first. **Not claimed:** that the gate-first pick is better (the 19-20 Nov replay: 21
+  trades, -$117 against +$694 on three days, in-sample: it buys more and not better).
+
+  **What the verifier found (VERIFIED WITH NOTES, 22 Nov, 02:41 to 04:08 ET, head `58e98316`).** The money path does not
+  change, except for the refusal R22 is meant to add: `broker.submit(` and `OrderIntent(` counts are those of the base
+  (engine 3 / 2, app 0 / 4); R22 refuses the opposite side on the real `Engine.tick` path, computed fresh for each candidate,
+  and would have refused none of the 29 real entries; both pins hold at every door; the rollback rows survive a bare
+  `config_sync --apply`; 25 of 25 mutants were killed. Its N3: R21 and R22 learn of a lot that filled earlier in the same
+  cycle only through the app's `on_order` hook (`_note_long_term`), the dependency R21 already had. **At the join**
+  (`375252e3`, then the hunk `c26ac926` and the baseline line `1f6f7de2`): the whole suite at `1f6f7de2` passed (21,998
+  passed, 0 failed); `pick_contract`'s source has the pinned base SHA-256.
+  **Rollback by commit, said exactly** (applied to a clean copy of the wave-3 join head `1f6f7de2`): only the whole group
+  reverts clean, together with W3-LEARN's L3-5 (it imports `UNKNOWN_RIGHT` and passes `long_term_open_rights`): `git revert
+  --no-commit 1f6f7de2 c26ac926 58e98316 5f454a19 32996893 00b15ecc 14c45a9b a7a17a0a`. R22 alone (`32996893 14c45a9b
+  a7a17a0a`) and the gate-first record alone (`1f6f7de2 58e98316 5f454a19 00b15ecc`) CONFLICT in `app.py` (the two boot
+  calls sit in one block of `app.build`): each item's way back is its settings row.
+  **Join items.** The hunk `hunks/H-M1-R22-gate-first-api-texts.patch` was applied once (`c26ac926`): W3-PAGE's P3-3 and P3-6
+  edits are not joined, so "R22" stands once in `LONG_TERM_GATE_RULES` (a duplicate would not be caught). The dead-symbol line
+  for `gate_first_rows` is on the baseline (`1f6f7de2`): its one reader of record is the end-of-day review hook, which is not
+  built and has no owner yet (W3-LEARN's review note S8). The table `long_term_gate_first` comes with schema v24 (W3-SCHEMA);
+  the fixture DDL equals `schema.sql` (the drift test ran at the join).
+
+  Files: `src/tbot/paper_trading/compute/long_term.py` (`rank_contracts`), `src/tbot/paper_trading/risk/long_term_gate_first.py`,
+  `src/tbot/paper_trading/learning/long_term_gate_first.py`, `src/tbot/engine.py` (`CycleResult` fields, `_gate_first_look`, one call),
+  `src/tbot/app.py` (`_long_term_gate_first_carrier`, `_record_shadow_loop`), `src/tbot/config.py`, `src/tbot/storage/schema.sql` (v24, W3-SCHEMA).
+  Tests: `tests/test_long_term_rank_contracts.py`, `tests/test_long_term_gate_first_walk.py`, `tests/test_long_term_gate_first_shadow.py`,
+  `tests/test_long_term_gate_first_record.py`, `tests/test_long_term_gate_first_cannot_reach_the_live_desk.py`. Named after the mistake:
+  `test_the_ranked_list_changed_the_live_pick`, `test_the_live_picker_was_edited_by_the_gate_first_build`,
+  `test_the_gate_first_record_changed_an_order`, `test_a_gate_first_alternative_became_a_priced_candidate`,
+  `test_a_time_stop_was_recorded_as_nothing_passed`, `test_a_fault_in_the_gate_first_shadow_changed_the_live_decision`,
+  `test_a_prod_profile_wrote_the_gate_first_record`, `test_the_gate_first_row_could_not_be_joined_to_its_prediction_row`,
+  `test_a_learner_read_the_gate_first_table`, `test_the_gate_first_build_added_an_order_site`.
+
+- **Held read through a timeout-only pause (HELD-READ-THROUGH-PAUSE, row 19 of the plan, W3-HELDREAD item 1, 21-22 Nov
+  2026); paper account only in effect; not locked to paper in code.** Group W3-HELDREAD of wave 3. It amends
+  HELD-WATCH-ACT and the R4 entry (the dated pointers there).
+
+  **Wave 3 (21-22 Nov 2026).** This group is one of the groups of wave 3, built on 21 and 22 Nov 2026 from the
+  wave-2 join head and joined on `ll/p21-w3-join` at `1f6f7de2` (base `04a39e66`, the wave-2 head that went live on
+  22 Nov 2026 at 02:25 ET). **The operator's words (Eastern time, copied from the session transcript on 22 Nov
+  2026).** 21 Nov 2026, 18:28:57 ET: "Apart from it, whatever you have told, everything is good. You can start on the
+  remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents."
+  19:55:32 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
+  "once ur confident start until all are done". 23:33:15 ET: "continue and start on items now". 22 Nov 2026,
+  02:29:56 ET: "Try completing bottle. I have approved and everything." **Readings, said plainly.** (1) The 18:28:57
+  ET words answer a table of plan rows; `docs/BUILD-STATUS.md` reads "everything is good" as taking the bot's advice
+  on every row he did not hold (he held rows 20, 46, 49, Q12, the VIX row and row 52). That is a reading, not his word
+  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:32 and 20:01:05 ET are read as one pipeline per
+  feature: a research brief that ends "confident to build: yes", then the build, an adversarial review, a fix round,
+  an independent verifier and the join. (4) 23:33:15 ET is read as the resume after his safe stop of 21:50 ET, and
+  02:29:56 ET as: keep working through the night with every gate ("bottle" is read as speech to text). No gate was
+  skipped.
+  **Readings for this row, said plainly.** "everything is good" is read as the bot's advice on row 19 (`docs/BUILD-STATUS.md`
+  records it so), not as his word about row 19 alone. "Whatever I told you, yes" is read as "all advice", which for plan
+  line 60 means: connection errors do not count as timeouts. P1 (a pause after 8 timeouts, not 3) is NOT built; he named
+  only the held read.
+
+  **Why.** On 19 and 20 Nov the held read was wanted 49 times and sent 6 times. All 43 skips had an open shared pause as
+  the reason, each opened by "N consecutive timeouts". In-session failures on 17 to 20 Nov were all read timeouts (3,541);
+  no 5xx, no 429 and no connection error. At 12:02:34 ET on 19 Nov a skip was followed by a manual Sell priced off a quote
+  119 s old.
+
+  **What changes (`src/tbot/data/webull_quotes.py`).** `WebullQuotes._open_transient` is True only while the shared
+  deadline was set by an opening whose head reads "N consecutive timeouts" (no connection error, 5xx, 401, unclassified
+  failure or 429 in the run). `held_hold_reason` reads the deadline and the flag together under the breaker lock and lets
+  the held read go in that case only, while `HELD_READ_THROUGH_TIMEOUT_PAUSE` is True. A 429, a 5xx, a connection error
+  and an unknown cause keep the read shut, as before. **An answer or a timeout of a held request never moves the shared
+  failure count, the deadline, the cut-off or the ladder:** R4's send-order counting is unchanged (a property sweep of 300
+  random runs compares the shared state with and without held traffic after every event). A held 5xx through a pause holds
+  the held path only (`WATCH_BACKOFF_S`); a held 429, 401 or unclassified error still goes to the shared reader, as for any
+  request. A hold that a held request sets through a shared pause ends no later than that pause (the ladder 30, 60, 120
+  ... 900 s is unchanged). When the option endpoint answers the scan, the held path's own climb (its failure count and
+  rung) is forgotten and its open pause is ended (fix round 2). One INFO line for each held request sent through a
+  pause: `webull quotes: held request for N symbol(s) sent through a timeout-only pause (Ns of it left); a timeout, a
+  connection error or a server error is counted on the held path only`. The held-read boot line (the join's hunk
+  `7a9ec8e0` in `app.py`), one clause of the page's DEAD FEED text and the docstring of `webull_held_read.py` say which
+  pause stops the read, built from the constant (`held_read_pause_words()`), so they stay true after the rollback.
+
+  **The design of the backoff, a reading for him to confirm.** The brief gave two bounds that do not agree (the watch
+  ladder with its 900 s tail, and "30 to 120 s longer after a pause"). The coordinator's order, "bring the held path's
+  backoff inside the brief's bounds", was read as both: keep the ladder, clip a hold made through a pause to the end of that
+  pause, no new constant and no cap. Options NOT taken: (B) cap the held ladder at 120 s (more than 12 held requests an
+  hour in a long pause); (C) a separate mini-breaker for held requests (more state, a second ladder); (D) one held request
+  for each shared pause (one slow request then silences the read for a 900 s pause). **This choice, and S4's (a held 5xx
+  stays on the held path), are the coordinator's readings for the operator to confirm.**
+
+  **Risks and costs, said plainly.** It sends MORE requests during a pause, not fewer: at most one for each held read, one a
+  cycle (the N16 pass at most twice a request). In the verifier's model of a persistent outage: 6 to 8 held requests in
+  the first 20 minutes, 8 to 10 in the first hour, 12 to 14 in two hours, with the scan's own count unchanged (15 and 19);
+  with a pending Sell (two or three held reads a cycle) about 8 an hour after the first 20 minutes; an intermittent host
+  13 to 38 an hour. After a plain recovery the held read is shut 12, 8, 4 and 8 cycles for outages of 20, 40, 60 and 120
+  minutes, the same as before row 19. A held timeout through a pause writes the EXISTING watch-pause line, so the
+  data-quality monitor's "held-put watch pause" count rises on timeout days (the N in that line can be `0s`). A held
+  request into a struggling host can take up to 5 s (2 s connect, 3 s read) inside the exit stage, and has no total wall
+  (F-N4). M3-3's entry read (row 16) goes through the same gate and inherits this (through `HeldReader`, not a second
+  caller of the gate). A 429 on a held request is an R4 rollback trigger of the board.
+
+  **What the verifier found.** First verdict VERIFIED WITH NOTES (note 1 a residual: one timeout after a long outage shut
+  the held read for a quarter hour; fixed in fix round 2); re-verification at `d6226c9c` found one narrower sequence
+  (a stock-only recovery, then a slow held request), fixed in `7997051a`; **confirm at `7997051a`: VERIFIED.** In its
+  models the held read is shut 0 of 20 wanted cycles in all 9 and all 18 residual cases (the base: 0 or 1); 300 random
+  sequences with 3,558 held sends, 1,613 through a pause: 0 sends into a 429 pause or a pause not opened by timeouts alone;
+  R4's send order through the real dispatcher identical to the base for 200 seeds (24,861 requests). 5 of 7 reset mutants
+  killed (2 equivalent or benign).
+
+  **Not locked to paper in code, said plainly:** `HELD_READ_THROUGH_TIMEOUT_PAUSE` is a module constant: no settings row,
+  no `TBOT_*` variable, no pin of its own. A prod profile cannot reach it: `held_hold_reason` has one caller, `HeldReader`,
+  which `HELD_READ_PINNED`, the engine's profile check and `app._build_held_reader` keep off a prod profile
+  (`test_the_held_gate_gained_a_second_caller`). **Not claimed:** that the read answers during a pause (the 6 held reads
+  sent on 19 and 20 Nov all answered, none during a pause); that a sale follows; that the models are the vendor; any edge.
+  Carried: S6 (a timed-out held request is reported as "the venue returned no two-sided row"; the gap text lives in
+  `webull_held_read.py`), N2 (the gap between the gate and the send matters only once step 2 runs the read on a worker).
+
+  **Rollback.** Set `HELD_READ_THROUGH_TIMEOUT_PAUSE = False`, then restart (a code change; the texts follow it); or
+  `held_read_mode` off (a settings row, no deploy), which removes the whole read. By commit (each order applied to a clean
+  copy of the wave-3 join head `1f6f7de2`): the whole group, items 1 and 2, with the join's hunk commit FIRST, `git revert
+  --no-commit 7a9ec8e0 7997051a d6226c9c 8165b8ab 79b5765f e5ccbb33 e386d6f3 ee6a04df 5439defe 6f0f63b5 6f34e8e8
+  efb1c2bf`. Without `7a9ec8e0` it reverts clean for git and leaves `app.py` importing `held_read_pause_words`, which
+  `e5ccbb33` added: the bot then fails at boot. Item 1 cannot be reverted alone while item 2 stays (item 2's tests import a
+  helper from item 1's test file). Nothing to clear at deployment; restart while flat.
+
+  Files: `src/tbot/data/webull_quotes.py`, `src/tbot/app.py` (the hunk: the boot sentence), `src/tbot/web/static/index.html`
+  (the hunk: one DEAD FEED clause), `src/tbot/data/webull_held_read.py` (the hunk: the docstring). Tests:
+  `tests/test_held_read_through_timeout_pause.py`, `tests/test_held_pause_flag_sweep.py`, `tests/test_w3_heldread_hunks.py`.
+  Tests named after the mistake: `test_a_held_read_success_closed_the_shared_breaker`,
+  `test_a_connection_error_pause_was_read_as_a_timeout_pause`, `test_a_429_inside_a_timeout_pause_kept_the_held_read_shut`,
+  `test_a_held_read_through_a_pause_changed_what_r4_counts`, `test_a_persistent_timeout_outage_sent_the_held_read_every_cycle`,
+  `test_a_held_503_in_a_timeout_pause_extended_the_shared_pause`,
+  `test_one_timeout_after_a_long_outage_shut_the_held_read_for_a_quarter_hour`,
+  `test_a_stock_only_recovery_then_a_slow_held_request_shut_the_held_read`,
+  `test_the_held_line_said_the_held_path_counts_every_outcome`, `test_the_boot_sentence_was_static_and_false_after_the_rollback`,
+  `test_the_held_gate_gained_a_second_caller`.
+
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders
   through on a budget with room for fewer.
@@ -3301,6 +4010,12 @@ holds its change). The wave-2 entries' own orders were tested on the wave-2 join
   panel). Tests: `tests/test_drive_earn_back.py`, `tests/test_drive_earn_back_app_wiring.py`,
   `tests/test_drive_earn_back_cannot_reach_the_live_desk.py`,
   `tests/test_drive_earn_back_endpoint.py`, `tests/test_opening_drive_earn_back_override_gate.py`.
+
+  *Amended 22 Nov 2026 (wave 3, DRIVE-LOCK; the entry "opening_drive lock" below in this section).* "if fresh evidence
+  reached it, the strategy would already re-earn its own confidence automatically" now holds at or over the floor only: a
+  path judged at 30 windows or more and refused keeps its refusal while its count is under the floor. The override above is
+  still the one way to let the drive act again.
+
 
 - **An on-demand trigger for the council, the tuner and shadow auto-promotion
   (RUN-NOW-TRIGGER, 15 Nov 2026), paper account only.** Supersedes, for this one trigger
@@ -3745,6 +4460,11 @@ holds its change). The wave-2 entries' own orders were tested on the wave-2 join
   (4 tests changed), `tests/test_long_term_council_proposal_endpoints.py` (3 tests changed, 2
   added).
 
+  *Amended 22 Nov 2026 (wave 3, W3-LEARN; the entry "The rule loop's wave 3" below in this section).* The `macd_rsi@base`
+  control follows the live shadow rows (frozen at registration); three shadow arms and rule vocabulary 2 are added; the
+  replay feeds R22. Nothing is registered: registration is his command.
+
+
 - **Learning-loop decisions D4 and D5, both "keep as built" (LEARNING-LOOP-D4-D5, 17 Nov 2026,
   22:51 ET), paper account only.** The plan's decisions P27 (the Apply gate never opens for
   `long_term` with today's code) and P28 (the degraded-session carry rule of T3.1) were raised on 17
@@ -4010,6 +4730,12 @@ holds its change). The wave-2 entries' own orders were tested on the wave-2 join
   (2) "on branch `ll/i18`, not bot-loaded": the review is in `base_tsla`
   (`src/tbot/research/eod_review.py`, `scripts/eod_review.py`). It is a script the bot does not load. The
   text above stays as the record of 18 Nov. Pin: `tests/test_eod_review_deny_list.py`.
+
+  *Amended 22 Nov 2026 (wave 3, W3-REVIEW; the entry "The daily review process" below in this section).* The review has no
+  `off` action and no `<strategy>_enabled` key on its allow-list: three losing traded sessions give a step aimed at the
+  losses, never a switch-off (his words of 21 Nov 2026, 19:44:20 ET). The review reads the last 10 sessions and every ledger
+  change first, and one applier (`scripts/apply_shadow_step.py`) applies a step by its change id.
+
 
 - **End-of-day review: lots against windows, why a recorder wrote nothing, a what-if grading window, and the
   rest of the 20 Nov rule review (G3 REVIEW, 20-21 Nov 2026), records and reports only.** The review
@@ -4322,6 +5048,11 @@ holds its change). The wave-2 entries' own orders were tested on the wave-2 join
   version. (3) The tuner's reason now says how many what-if rows had no filled entry order. The text above
   stays as the record of 21 Nov.
 
+  *Amended 22 Nov 2026 (wave 3).* "Alone and clean: RULES-3 `9532b3ca`" holds on `c621dc5e`, where the harness applies it.
+  On the wave-3 head `9532b3ca` alone CONFLICTS in `shadow_learning/rules/research/replay.py` (W3-LEARN's L3-3, `e06057c5`,
+  edits its import block): take wave 3 out first (the rollback paragraph at the top of this file).
+
+
 - **Shadow records of wave 2: a MACD/RSI signal counted once, the attribution of a displaced desk what-if, why
   a desk signal was silent, the first headline of a re-stamped news item, and a record of big fast moves
   (W2-RECORDS: S-C8, F-19a, S-C7, DATA-3, PD-2, 21 Nov 2026); record only; not locked to paper in code.**
@@ -4583,6 +5314,272 @@ holds its change). The wave-2 entries' own orders were tested on the wave-2 join
   `test_a_source_that_was_off_was_recorded_as_zero_social_clusters`, `test_the_root_ruff_gate_skipped_without_ruff`,
   `test_the_ruff_opt_out_left_the_suite_red`, `test_a_fatal_answer_redialled_through_the_full_mirror`.
 
+- **The rule loop's wave 3: `macd_rsi@base` follows the live shadow rows, three shadow arms (`@stop25`, `@dte21`,
+  `@floor_ride`), rule vocabulary 2, the replay feeds R22, and two review modules with no caller yet (W3-LEARN: L3-1,
+  L3-2, L3-3, L3-5, L3-6, L3-7, 21-22 Nov 2026); record and research only; not locked to paper in code.** Group
+  W3-LEARN of wave 3. It amends the LEARNING-LOOP entry above (the dated pointer there). **None of it is loaded by the
+  bot:** the bot never imports `shadow_learning/rules/**`, `intraday_exit_replay.py` or `eod_review*`; no order can change.
+
+  **Wave 3 (21-22 Nov 2026).** This group is one of the groups of wave 3, built on 21 and 22 Nov 2026 from the
+  wave-2 join head and joined on `ll/p21-w3-join` at `1f6f7de2` (base `04a39e66`, the wave-2 head that went live on
+  22 Nov 2026 at 02:25 ET). **The operator's words (Eastern time, copied from the session transcript on 22 Nov
+  2026).** 21 Nov 2026, 18:28:57 ET: "Apart from it, whatever you have told, everything is good. You can start on the
+  remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents."
+  19:55:32 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
+  "once ur confident start until all are done". 23:33:15 ET: "continue and start on items now". 22 Nov 2026,
+  02:29:56 ET: "Try completing bottle. I have approved and everything." **Readings, said plainly.** (1) The 18:28:57
+  ET words answer a table of plan rows; `docs/BUILD-STATUS.md` reads "everything is good" as taking the bot's advice
+  on every row he did not hold (he held rows 20, 46, 49, Q12, the VIX row and row 52). That is a reading, not his word
+  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:32 and 20:01:05 ET are read as one pipeline per
+  feature: a research brief that ends "confident to build: yes", then the build, an adversarial review, a fix round,
+  an independent verifier and the join. (4) 23:33:15 ET is read as the resume after his safe stop of 21:50 ET, and
+  02:29:56 ET as: keep working through the night with every gate ("bottle" is read as speech to text). No gate was
+  skipped.
+  **Readings for this group, said plainly.** `docs/BUILD-STATUS.md` reads his 18:28:57 ET "everything is good" as taking
+  "the shadow arms and macd_rsi@base (with the nightly loop)"; plan rows 64 and 65 are his "yes" to the bot's advice. A
+  reading, not his words about an arm. The coordinator's defaults: Q1 the `macd_rsi` control is the strategy as frozen at
+  registration; Q2 nothing is registered and the slot cap is not raised; Q3 L3-7 is built.
+
+  **What changes.** (1) L3-1: `rules/seed/macd_rsi@base.json` follows the live shadow rows (`risk.cooloff_minutes` 0,
+  `risk.entries_per_day` 15: the rows of 18 Nov 14:19 ET in `ACKNOWLEDGED_SHADOW_ROWS`); a guard names the row when a
+  shadow tuning step makes a control seed stale. (2) L3-2: shadow arms `long_term@stop25` (`exit.stop_fraction` 0.25) and
+  `long_term@dte21` (`instrument.dte_min` 14, `dte_max` 21; not "target 21"), and the pre-registration addendum
+  `docs/research/arms-preregistration-2026-11-21.md` (m = 23; the slot arithmetic 8 registered + 7 seed observed + 3 arms =
+  18 of 20; the loop replay assumes immediate fills, so `@dte21` cannot test its stated benefit; the dead-family ledger says
+  at most two exit arms on an entry that passed Half B, `long_term` has not, accepted on his word). (3) L3-3: rule
+  vocabulary 2 (`VOCABULARY_VERSIONS` (1, 2); one new rung kind, `floor_ride`; the validator writes the FILE's own version,
+  so every v1 file keeps its hash; a file that says nothing newer than vocabulary 1 is refused) and the arm
+  `long_term@floor_ride` (profile `g1`: +12% arms a floor that sells at +8%; +15% arms a ride that sells at +10% or on a
+  5-minute turn; only the base's TARGET and HOLD are reinterpreted; the ride never passes the flatten). (4) L3-5: the rule
+  loop's replay (`shadow_learning/rules/research/replay.py::_account`) passes `long_term_open_rights` from the rule's own
+  open lots (carried lots included), so a replayed `long_term` rule can no longer buy a put beside its own call; the gate
+  notes say R1-R22. (5) L3-6 and L3-7: `tbot.research.eod_review_entry_rows` (the review's lines for plan rows 16 to 19 and
+  the DATA-7 expiry label: pure functions over values; a hindsight grade is labelled, never a trade; carried and
+  unstated book rows are left out and counted) and `tbot.research.eod_review_arm_rows` (arm against control from
+  `rule_loop.sqlite3`, read with `mode=ro`; INSUFFICIENT unless 15 judged sessions with a lot AND 30 lots, one block per
+  tier, never SUPPORTED). **The review hook that would call them is NOT built and has no owner** (reviewer S8: two designs
+  of rows 16 to 19 exist, this group's and map v2's R3-6); their 11 symbols are on the dead-symbol baseline (`49a9923d`)
+  and go with the hook. The expiry-label reader is listed in W3-CAL's guard (`702de0ea`).
+
+  **What the verifier found (VERIFIED WITH NOTES, 22 Nov).** No path from the bot to the new code (static and a fresh
+  interpreter); a nightly run on fixtures wrote only under the loop's own folders; 25 of 26 seed hashes identical across
+  base and head code under one freeze (the 26th is the changed `macd_rsi@base`, refused under a defaults freeze by design);
+  the replay's R22 input agrees with the live engine in 10 of 10 held-lot cases; 19 of 23 mutants caught (4 test gaps,
+  the code right on each). **Notes for this file, said plainly.** N4: L3-7 counts a session "with a lot" when the arm OR
+  the control held one, and a carried lot counts in every session it is held (an upper bound). N5: vocabulary 2's trial is
+  the arm's one registration (a reading). N6: **a rule frozen under the wave-3 head carries R22's key
+  `long_term_one_side_only`, so EVERY such rule reads "stale" under pre-R22 code** (listed, not damage; none is registered
+  under the head today). N8: the hook must pass rows after `drop_degraded`. **Reviewer S7, open:** W3-REVIEW's change
+  ledger acknowledges a stepped row through the ledger, not through `ACKNOWLEDGED_SHADOW_ROWS`, so a ledger-applied
+  tighten of `macd_rsi_cooloff_min` or `macd_rsi_max_fires_per_day` makes `macd_rsi@base` stale and no test fires (loud
+  only at registration: `validate` refuses). **Ordering:** merge L3-3 and L3-5 BEFORE the operator installs the nightly
+  loop; the loop database stores no replay-code version, so a replay change after the first nightly run breaks the
+  series with no mark. **At the join** (`dd24df91`): this merge brought R22 (`a7a17a0a`) ahead of W3-MONEY-A's fix round
+  (four reds until W3-MONEY-A joined); join fix I (`e3e98f72`): a docstring of the entry-rows module named
+  `webull_quotes.py` and tripped the one-reader guard of `tests/test_webull_quotes.py` (reworded).
+
+  **Not claimed:** any edge (the `@floor_ride` profile is post hoc and in-sample); that the control equals the strategy
+  after the next tuning step; that a lot's side in the replay equals the live OCC reading in every case. **Not locked to
+  paper in code, said plainly:** the loop is pinned off on prod (`RULE_LOOP_PINNED`); the review modules have no profile
+  check; nothing is registered (registration is his command).
+
+  **Rollback.** No settings row. By commit (applied to a clean copy of the wave-3 join head `1f6f7de2`), with W3-MONEY-A's
+  baseline line and join fix I first: `git revert --no-commit 1f6f7de2 e3e98f72 49a9923d 702de0ea 6da13734 cb1c8d37
+  caf09bce d211449a ac6bd0af 0624efe3 14c45a9b 322c3a56 e06057c5 4189b7b4 19e4a0b6 afa9b511` (the WIP marker `63a826e4`
+  is an empty commit and is left out; R22 `a7a17a0a` goes with W3-MONEY-A). L3-5 `14c45a9b` alone: clean. A registered v2
+  rule reads back as "stale" under old code (listed, not damage); a state file written by the new code reads under the
+  old. **The G4 LEARN entry's "Alone and clean: RULES-3 `9532b3ca`" holds on `c621dc5e` only:** on the wave-3 head
+  `9532b3ca` alone CONFLICTS in `replay.py` (L3-3's import edit); take wave 3 out first (the rollback paragraph at the top).
+
+  Files: `rules/seed/macd_rsi@base.json`, `rules/seed/long_term@stop25.json`, `rules/seed/long_term@dte21.json`,
+  `rules/seed/long_term@floor_ride.json`, `rules/seed/NOTES.md`, `docs/research/arms-preregistration-2026-11-21.md`,
+  `src/tbot/shadow_learning/rules/vocabulary.py`, `src/tbot/shadow_learning/rules/schema.py`,
+  `src/tbot/shadow_learning/rules/interpret.py`, `src/tbot/shadow_learning/rules/research/replay.py`,
+  `src/tbot/shadow_learning/rules/research/floor_ride.py`, `src/tbot/research/eod_review_entry_rows.py`,
+  `src/tbot/research/eod_review_arm_rows.py`, `scripts/dead_symbols_baseline.txt`. Tests:
+  `tests/test_rule_control_seeds_follow_the_shadow_rows.py`, `tests/test_arms_preregistration_addendum.py`,
+  `tests/test_rule_floor_ride_decision.py`, `tests/test_rule_floor_ride_schema.py`, `tests/test_rule_floor_ride_replay.py`,
+  `tests/test_rule_replay_one_side.py`, `tests/test_eod_review_entry_rows.py`, `tests/test_eod_review_arm_rows.py`. Tests
+  named after the mistake: `test_a_control_seed_followed_the_shadow_rows`,
+  `test_a_shadow_tuning_step_made_a_control_seed_stale`, `test_the_stop25_arm_differs_from_the_base_in_the_stop_only`,
+  `test_the_dte21_arm_differs_from_the_base_in_dte_max_only`, `test_a_floor_ride_rule_without_a_target_rung_was_accepted`,
+  `test_the_replay_bought_a_put_beside_a_call`, `test_a_carried_call_lot_blocked_a_put_the_next_night`,
+  `test_the_rule_loop_replay_and_the_live_engine_disagreed_about_r22`, `test_a_random_control_was_refused_by_r22`.
+
+- **The daily review process: a change ledger, a 10-day look-back, one applier, and no strategy ever switched off
+  (W3-REVIEW: DR-5 to DR-7, R3-0 to R3-5, 21-22 Nov 2026), shadow only. The review is not locked to paper in code; the
+  applier is.** Group W3-REVIEW of wave 3. It amends SHADOW-DAILY-TUNING (the dated pointers there) and corrects README
+  rule 1 and a sentence repeated in five places.
+
+  **Wave 3 (21-22 Nov 2026).** This group is one of the groups of wave 3, built on 21 and 22 Nov 2026 from the
+  wave-2 join head and joined on `ll/p21-w3-join` at `1f6f7de2` (base `04a39e66`, the wave-2 head that went live on
+  22 Nov 2026 at 02:25 ET). **The operator's words (Eastern time, copied from the session transcript on 22 Nov
+  2026).** 21 Nov 2026, 18:28:57 ET: "Apart from it, whatever you have told, everything is good. You can start on the
+  remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents."
+  19:55:32 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
+  "once ur confident start until all are done". 23:33:15 ET: "continue and start on items now". 22 Nov 2026,
+  02:29:56 ET: "Try completing bottle. I have approved and everything." **Readings, said plainly.** (1) The 18:28:57
+  ET words answer a table of plan rows; `docs/BUILD-STATUS.md` reads "everything is good" as taking the bot's advice
+  on every row he did not hold (he held rows 20, 46, 49, Q12, the VIX row and row 52). That is a reading, not his word
+  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:32 and 20:01:05 ET are read as one pipeline per
+  feature: a research brief that ends "confident to build: yes", then the build, an adversarial review, a fix round,
+  an independent verifier and the join. (4) 23:33:15 ET is read as the resume after his safe stop of 21:50 ET, and
+  02:29:56 ET as: keep working through the night with every gate ("bottle" is read as speech to text). No gate was
+  skipped.
+  **His words for this group (Eastern time, copied from the session transcript).** 20 Nov 2026, 14:06:47 ET: "every day
+  whenever before we start everything, we have to understand what went wrong, what went good, and what enhancement we did
+  for the day" and "if we did changes, in the previous week, why did you do those changes". 21 Nov 2026, 19:23:24 ET:
+  "Let's do it once a day" and "make sure that it has to look like last 10 days trades" and "you don't repeat the same"
+  and "Do it daily." 19:26:28 ET: "So why can't we do that same thing after the market closes? Why do we need to do three
+  different times?" 19:32:37 ET: "Yeah, that should be good. Yeah, go with that. And fix it. It should be good." 19:34:27 ET:
+  "go with a". 19:35:26 ET: "line 7: a". 19:40:04 ET: "every day check if traded or not if not change rules" (then "yes"
+  to the bot's restatement). 19:42:31 ET: "end of the day i will ask it run the checks you have to run it. store all rules
+  in this git and pish it so that it oicks up when i sa yso". 19:44:20 ET: "So give me another shadow that if you're doing
+  it in the shadow, then you have to update the parameters and rerun it again. Not stopping it." and "Anyway, we'll be
+  doing every day, right? We'll be changing every day. We'll be enhancing the parameters every day." **Readings, said
+  plainly.** (1) "practice trade" is a graded shadow row; for the drive and the desk (whose own rows cannot exist while the
+  act bar stands) a graded what-if row counts too, labelled "what-if" and counted by independent windows (Q1). (2) His
+  "yes" at 19:40:04 answered the bot's restatement. (3) The run is gated by data tests (a final day), with 30 minutes after
+  that day's own close at least. (4) "never reverse a hand change" is the coordinator's reading of "a value the operator
+  set", applied to his 44.3. (5) **Option B, the coordinator's reading for him to confirm in the morning:** a change he
+  decided by name (his 44.3 of 21 Nov 19:00:26 ET, and any later `hand` change) is protected for ever; the lenient trial
+  rows of 18 Nov 14:19 ET and 19 Nov 06:17 ET, and shadow auto-promotion's writes, get the normal 10-session window. One
+  constant puts everything back to "for ever": `rule_review.TRIAL_ROWS_PROTECTED_FOR_EVER` (False as shipped).
+
+  **What changes.** (1) The change ledger: `<data_dir>/change_ledger.jsonl`, append-only JSONL, local, not in `schema.sql`,
+  not mirrored. Writer `tbot.ops.change_ledger` (the order `planned`, `written`, `live`; idempotent by `change_id`; aware
+  stamps; a `setting` or `retro` row for a key off the shadow allow-list, or owned by another strategy, is refused); read
+  door `tbot.learning.change_ledger_door` (stdlib only, never raises, cached on mtime and size). Ten dated `retro` rows
+  seed it once (his 18 Nov 14:19 ET rows, the 19 Nov 06:17 ET rows, his 44.3). (2) **The one change that reaches the
+  bot:** `config_sync` treats a stepped shadow row as deliberate (INFO once per process, kept by a bare `--apply`) when the
+  LATEST `written` or `live` ledger row of kind `setting` or `retro` for that key holds exactly this value and type, the
+  key is a tunable key of a shadow strategy (the tuner's table, not the ledger's label) and that strategy is `shadow` in
+  every source; never `long_term`. It takes effect at the next boot. (3) The rules as code (`tbot.research.rule_review`,
+  `rule_review_record`): the 10-session look-back across parameter versions (no `after_bump` cut; each change marked from
+  the ledger), the day-final test from data (in-session stamps, ungraded due rows, the 5-minute tail; never a clock and
+  never a flush), the practice trade, the conditions most-refusing first, one grid step from `eod_review.next_value`, a
+  condition with no shadow dial reported as "no lever", a failed step never repeated inside its window, a live step not yet
+  judged never stepped again, one step a strategy a day, a hand change never reversed, a verdict written once with its
+  session, a degraded session never a "no trade" day. A step is `live` from the FIRST start of the bot after it was written,
+  read from the bot's own durable `process start;` rows (`capability_event`); with no such row the review says so and
+  assumes the next scheduled 06:00 ET restart of a trading day (or the lock file's time when that is earlier). (4)
+  `scripts/daily_rule_review.py` (reads; writes only the data folder: the day files and the ledger rows; never a setting) and
+  `scripts/apply_shadow_step.py <change id> [--dry-run]`, the ONE applier (no value argument; it recomputes; it refuses a
+  prod profile, real-money credentials, market hours, a paper, denied, `*_mode` or `*_enabled` key, a stale proposal and a
+  strategy whose mode, read fresh, is not `shadow`; it reaches `config_sync --set` only through a child process). (5)
+  `eod_review`: no `off` action and no `<strategy>_enabled` key on the allow-list (three losing traded sessions give a step
+  aimed at the losses, never a switch-off; `macd_rsi_enabled` is now on the deny list), and the refusal window ends five
+  minutes after the exchange calendar's close (13:05 on a 13:00 close). (6) **A correction of a false sentence:** README
+  rule 1 and `nightly.py` said the recorder writes a session's last snapshots only at the next restart. Measured: each
+  in-session snapshot is its own part file 9 to 66 s after its stamp; only the COMPACTION waits for a restart. The same
+  sentence stood in `docs/ops/README.md`, the nightly LaunchAgent template, a test comment and two more places of
+  `nightly.py`; join fix G (`cc94c17d`) corrected them. **Promotion to paper stays blocked while daily tuning runs** (plan
+  line 68).
+
+  **What the verifier found.** First verification NOT VERIFIED (V-1 blocking: `live` was the bot's latest restart; V-2 the
+  desk's what-if rows never counted); fix round 2 fixed both and N-b; **re-verification VERIFIED WITH NOTES** (22 Nov,
+  05:10 to 05:25 ET): its harness scenarios give his rules' results with and without the start record; the 114 `process
+  start` rows of a copy of the real ledger match the bot's real starts one for one (the daily 06:00 restart did not happen
+  on Sat 21 Nov, and the record agrees); 34 of 35 mutants caught (V31, a level-change row read as a start, is a test gap).
+  **At the join:** the merge took this branch's `docs/rules-daily/README.md` (the live head had committed the earlier 21 Nov
+  section); hunks `fdea1b28` (the conftest door stub) and `19d551ea` (the RULES-7 amendment says "except one", with his
+  19:44:20 ET words, checked in the transcript); join fix H (`9ede451b`: `scripts/daily_rule_review.py` listed as a reader
+  of `shadow_prediction` in `tests/test_learn_rich_shadow.py`, with how it treats the counterfactual rows) and join fix J
+  (`2b1b45ac`, approved by the coordinator: the capability-event guard allows `eod_review.load_process_starts` and the one
+  source text in `rule_review._first_start_after`; read-only, offline, no trade decided).
+
+  **Not claimed:** that looser rules give good trades; that a step has an effect; that a lever exists for a condition with no
+  dial (on 20 Nov none did for the drive, the desk or MACD/RSI); that 10 sessions are enough; any edge. What-if grades are
+  provisional (14.2% of the 19 Nov grades flip on the next fresh bid). Daily steps restart a strategy's learning window.
+  Carried, not built: N-d (the day record lists changes by the day they were proposed), N-f, N-g (once the review tightens
+  `macd_rsi_rsi_low` below his 44.3 in his direction, no loosen of it is proposed again), N5, N7, N8, N10 (his decided flush
+  at the close was not built, because each snapshot is already its own part file), S6 (a traded day never loosens).
+  **Not locked to paper in code, said plainly:** the review script has no profile check (it writes only the data folder);
+  the ledger door in `config_sync` has no switch and only softens a log line and keeps a row; the applier refuses every
+  prod and real-money case. No pin was added.
+
+  **Rollback.** Stop running the scripts (there is no job). Undo one step with its ledger `rollback` text (`config_sync --set
+  <key> <old>`). By commit (applied to a clean copy of the wave-3 join head `1f6f7de2`): `git revert --no-commit 9ede451b
+  2b1b45ac cc94c17d 19d551ea fdea1b28 e0b892ee c9785fcb 65b324e7 ad068c6d 52d24ee5 4b7c96de 90cee8ed adeb7235 5edc88ee
+  c39cb2a7 8be0be03 d2f79084 58088793 9fd4aece fab5be8b 3b7939db 2fd31f26`, then `git checkout 04a39e66 --
+  docs/rules-daily/README.md` (the merge took the branch's file; the revert alone gives the text of before 21 Nov). Older
+  stepped rows then warn on every cycle again. Delete nothing: the ledger is new and append-only. Merge after the close,
+  restart while flat. The local skill `.claude/skills/daily-review/SKILL.md` is copied by the coordinator (git-ignored).
+
+  Files: `src/tbot/ops/change_ledger.py`, `src/tbot/learning/change_ledger_door.py`, `src/tbot/storage/config_sync.py`,
+  `src/tbot/research/rule_review.py`, `src/tbot/research/rule_review_record.py`, `src/tbot/research/eod_review.py`,
+  `scripts/daily_rule_review.py`, `scripts/apply_shadow_step.py`, `scripts/eod_review.py`, `docs/rules-daily/README.md`,
+  `src/tbot/shadow_learning/rules/research/nightly.py`, `docs/ops/README.md`, `tests/conftest.py` (the hunk). Tests:
+  `tests/test_change_ledger.py`, `tests/test_config_sync_ledger_acknowledgement.py`, `tests/test_daily_rule_review_rules.py`,
+  `tests/test_daily_rule_review_script.py`, `tests/test_apply_shadow_step.py`,
+  `tests/test_rule_review_cannot_reach_the_live_desk.py`, `tests/test_eod_review_never_off.py`,
+  `tests/test_eod_review_guard_window_follows_the_calendar.py`, `tests/test_daily_review_readme_names_real_commands.py`,
+  `tests/test_daily_review_fix_round.py`, `tests/test_daily_review_fix_round_script.py`,
+  `tests/test_daily_review_fix_round_forged_rows.py`, `tests/test_daily_review_fix_round2.py`. Tests named after the mistake:
+  `test_the_live_stamp_was_the_review_clock_not_the_boot`, `test_a_failed_tighten_was_proposed_again`,
+  `test_a_change_older_than_the_window_was_judged_on_the_window_start`,
+  `test_the_applier_checked_the_mode_of_the_strategy_the_row_names`, `test_a_forged_retro_row_hid_a_paper_setting_from_the_bot`,
+  `test_a_value_he_named_was_unprotected_after_ten_sessions`, `test_a_degraded_first_session_was_called_no_effect`,
+  `test_a_not_final_evening_moved_the_live_stamp_to_the_next_restart`,
+  `test_a_desk_what_if_row_was_not_counted_as_its_practice_trade`,
+  `test_a_second_step_was_proposed_the_same_day_after_the_first_went_live`.
+
+- **opening_drive lock: a path judged at 30 windows or more and refused stays refused (DRIVE-LOCK, LEARN-6 / LEARN-2, 21-22 Nov 2026, W3-DRIVELOCK item 1), paper account only; not locked to paper in code.** Group W3-DRIVELOCK of wave 3. It amends DRIVE-EARN-BACK (the dated pointer there).
+
+  **Wave 3 (21-22 Nov 2026).** This group is one of the groups of wave 3, built on 21 and 22 Nov 2026 from the
+  wave-2 join head and joined on `ll/p21-w3-join` at `1f6f7de2` (base `04a39e66`, the wave-2 head that went live on
+  22 Nov 2026 at 02:25 ET). **The operator's words (Eastern time, copied from the session transcript on 22 Nov
+  2026).** 21 Nov 2026, 18:28:57 ET: "Apart from it, whatever you have told, everything is good. You can start on the
+  remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents."
+  19:55:32 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
+  "once ur confident start until all are done". 23:33:15 ET: "continue and start on items now". 22 Nov 2026,
+  02:29:56 ET: "Try completing bottle. I have approved and everything." **Readings, said plainly.** (1) The 18:28:57
+  ET words answer a table of plan rows; `docs/BUILD-STATUS.md` reads "everything is good" as taking the bot's advice
+  on every row he did not hold (he held rows 20, 46, 49, Q12, the VIX row and row 52). That is a reading, not his word
+  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:32 and 20:01:05 ET are read as one pipeline per
+  feature: a research brief that ends "confident to build: yes", then the build, an adversarial review, a fix round,
+  an independent verifier and the join. (4) 23:33:15 ET is read as the resume after his safe stop of 21:50 ET, and
+  02:29:56 ET as: keep working through the night with every gate ("bottle" is read as speech to text). No gate was
+  skipped.
+
+  **His words for this row (Eastern time, copied from the session transcript).** 21 Nov 2026, 18:28:57 ET: "Just hold on to 20th. Don't approve it yet. I'll let you know. I'm not sure on the 46th as well, wait for it. Wait on the 49th as well. wait on the q12 aswell. and the paper 2 can we go by default stop loss. So that if it goes down by default it sells. Laptop turns off. Wait on the Vix as well. We can start with 2000 as capital. I think now Mac has enough memory. I'm talking about OPS3. Can you hold on row 52? Apart from it, whatever you have told, everything is good. You can start on the remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents." The plan's line 61 read: "`opening_drive` lock: (a) judged on 30+ trades and refused stays refused; (b) every strategy under 30 trades gets 0", with my advice (a). **A reading, said plainly:** he never wrote "(a)". "Everything is good" (18:28:57) took my advice on LEARN-2 and LEARN-6 ("a code floor so opening_drive cannot unlock by accident"), and "Whatever I told you, yes" (19:54:12) read as "all advice", which for line 61 is (a). The research rule of the evening (19:55:32 ET): "Before you start building each feature, do a detailed research upstream and downstream. Once you're confident on that, then you start building. Do it for each and every feature." The brief is `docs/audit/research/w3-drive-lock-and-datadir-2026-11-21.md` (local only).
+
+  **The mistake it guards.** `opening_drive` was judged at 31 independent windows (10 right) and refused: its earned confidence is 0.186 against the 0.33 acting bar (`learning_act_threshold`). Below 30 windows `earned_confidence` returns the PRIOR, 0.55, on purpose ("so a strategy can learn by trading"), and 0.55 clears the bar. At 30 windows it is 0.167, at 31 it is 0.186, at 29 it was 0.55. The drive stood one window above that cliff. A later change that moves the count by two (a window rule such as LEARN-2's `closed_at`, a degraded-session rule, a damaged lesson row, a path withdrawn by `_carry_path_history`, a lost record) would have returned the drive to its prior. At 21 Nov 2026 the live record is n = 31, wins = 10, lots = 49, and 7 of the drive's 66 resolved lessons are `impaired`.
+
+  **What changes.** (1) `Calibration.judged_at_floor` (`tbot/learning/calibration.py`) holds, per path, the last record that reached `MIN_INDEPENDENT` (30) windows: `{n, wins, floor, seen_at, seen_by}`. `floor` is the floor it was judged at; `seen_at` is the aware UTC instant this process first saw that record; `seen_by` is `recalibrate` or `boot`. It is saved in `lessons.json` (inside the calibration, with its `.bak`) and in `calibration.json`; an older file has no key and reads as "never judged". (2) `LearningLoop` writes it (`tbot/learning/loop.py`): `recalibrate` carries the old marks into the fresh `Calibration` that `calibrate` builds and then notes the new ones; `load` seeds it from the STORED record before `restate_path_performance` can re-measure it (so a counting change that ships in the same boot cannot lower it first). The seed is in memory only (a reporting process and the repair script's dry run write nothing); the service saves it once, in `Application._learn`, when `floor_marks_unsaved` is set. A mark is replaced only by a record that is itself at or over the floor; it is never lowered, never deleted by a re-grade, and a path that left the active record keeps it. (3) `earned_confidence(..., judged=)` (`tbot/learning/earned.py`): where it would hand back the prior for want of a usable record (never graded, unreadable, inconsistent, or under the floor) it first judges the MARKED record again with the same arithmetic (`_verdict_on`, the body that judges at or over the floor), at the mark's own floor (`Claim.min_independent` carries it into `evidence.admits`, so a later raise of the module floor does not un-judge it; the first build said so and applied the module floor, review SF3), and if that record was refused as a proven loser it keeps the refusal. A record that was admitted, or only "unproven, not losing", is not held: such a path keeps its prior and keeps trading, so a NEW strategy still learns by trading (no mark exists until a path has been judged at 30 or more windows). The hold keeps a demotion, never a raise. The one caller is `_opening_drive_intents` (`app.py`), which passes `judged=` read from `state.calibration.judged_at_floor` by the stamped `OPENING_DRIVE` constant, never a typed literal. (4) Visible where: the refusal text (`result.errors` and the `rejection` row) already carries `earned.reason`, which now says "judged at 31 graded windows (10 right) and refused; its count is now 29 of the 30 that judged it, and a count under the floor does not return it to its prior"; a boot line `drive lock: ...` (`tbot/learning/drive_lock_boot.py`, one call in `build`; it asks the gate's own function what the mark holds, so under a raised floor it says what the gate holds, verifier note 2); `/api/learning` serves `judged_at_floor`; the path-table note on the Learning tab says it and draws the mark.
+
+  **When the lock cannot read its state it fails closed (fix round of 22 Nov 2026, review SF2). This is the coordinator's reading of section 2, for the operator to confirm.** "Missing data must never become invented data": a lock that cannot read its record must not hand the drive its prior 0.55. `LearningLoop.load` checks the judged records and the path records of the stored calibration, field by field (`_lock_state_problem`), and flags `lock_unreadable` (a cause text, saved with the lessons, so a restart does not open the lock) when: the stored calibration section is not a table (even when it is falsy: `[]`, `""`, `0`, `false`); the stored judged table is not a table or holds a record that does not read; the stored path table is not a table or holds a row that does not parse or is inconsistent; `lessons.json` and its `.bak` EXIST and neither can be read; or (round 2, verifier note 1b) the calibration section is null, empty or absent while `lessons.json` holds resolved lessons carried by a path (a first start has no lessons; the loop is path-agnostic, so the cause names the paths its lessons are carried by, the drive's among them). A calibration that exists is not looked at for this last rule: an empty path table is the ordinary state of a loop whose lessons are all set aside. One bad field elsewhere in the calibration makes `Calibration.from_dict` raise and the loop start from priors; the lock's own state is then salvaged field by field (`_salvage_floor_state`: the marks that read, and a record at the floor with no mark, are kept), and nothing is flagged when the lock's own state was readable. With a cause, `earned_confidence(judged_unreadable=)` holds a path that has NO valid judged record and whose own record is under the floor or unreadable at `UNREADABLE_LOCK_CONFIDENCE` = 0.0 (a refusal, not a measurement: there is no measured value to hold at, so none is invented), with the cause in the reason; a valid mark wins (it IS the measured value), and a record at or over the floor is judged on what it says. The loop and the boot log it at ERROR, naming the cause. **Reversible by one constant:** `earned.LOCK_FAILS_CLOSED` (module constant; no settings row, no pin) set to False gives the earlier behaviour. **Not locked to paper in code:** the same as the lock. **What it does not cover, said plainly:** a first start (no file, or a file with no lessons) and a DELETED pair of files cannot be told apart, so neither is flagged and the drive learns by trading from its prior (the boot line says so: closing a first start would stop a new strategy from ever collecting its first 30 windows). A re-grade under the floor does not reopen a closed lock (it cannot recover what was judged before); a record at 30 windows is judged and marked, and the mark governs. The flag is never cleared by code; it is moot once the path has a mark of its own.
+
+  **The second lock, said exactly.** `opening_drive_mode` is `shadow` live (settings cache and default). `Engine._tier_blocks_submission` (re-read from the settings table on every access) stops every drive order, so this lock is the SECOND lock for orders. It is the ONLY lock on which shadow rows the drive writes: with it the drive writes `opening_drive_confidence_refused` what-if rows and no `opening_drive` rows (the last `opening_drive` shadow row is dated 29 Oct 2026; 451 refused rows exist from 10 to 20 Nov). If `opening_drive_mode` is ever set to `act`, this lock and `opening_drive_earn_back_override` are the only locks.
+
+  **Paper only, and not locked to paper in code, said plainly.** The lock is code with no switch and no setting. It only refuses (it keeps a demotion and can raise nothing), so a prod profile or any real-money venue's credentials inherit it, in the safe direction. No pin is needed and none is added.
+
+  **Where it conflicts with this file, said plainly.** Section 5 says "Nothing adapts below its sample floor ... a statistic below it is reported as insufficient". The lock keeps a belief at a count under the floor. It makes no NEW adaptation: it keeps the one made at 30 or more. This is a dated exception. Section 5 also says degraded periods are excluded: if a later rule marks more of the drive's lots `impaired`, the lock keeps a refusal that was judged on a record that rule would have shrunk (a restriction, not a belief). The `_carry_path_history` text says a path must not keep a CONFIDENCE on evidence the measurement no longer grades; the lock keeps a DEMOTION, the opposite direction, and that text now says so.
+
+  **Restart and replay.** A 06:00, 07:00 or mid-session restart reads `lessons.json`; the mark is restored with the calibration. A ledger replay rebuilds fills only (the `reflection` ledger table has no writer, lessons are not rebuilt from the ledger): it does not touch the mark. `repair_lessons_from_the_ledger.py --apply` saves through `LearningLoop.save`, which writes the mark.
+
+  **Rollback.** No setting row exists. `git revert --no-commit` the commits of the item, in this order (applied to a clean copy of the wave-3 join head `1f6f7de2`): `2dc9bb63 8c468295 d07eb5ef 2adb3ee3 f8d76e95 490f1303`, then a restart. The whole group (items 1 to 3), newest first: `e99ebbc8 3e05fd42 2dc9bb63 eebc5dd4 8c468295 d07eb5ef 2adb3ee3 c0d550c3 21a6a057 dfd38af3 f8d76e95 89d9f640 7ae9038a 490f1303`. `c0d550c3` alone and `8c468295` alone CONFLICT (a round-2 commit sits on each). The mark stays in `lessons.json` and is inert (an older `from_dict` ignores the key; an older `save` drops it; a later re-deploy re-seeds it from the record at that boot). The one way to let the drive act again is the existing `opening_drive_earn_back_override`, set by hand after reading the readiness line; a dated hand edit of `lessons.json` with the bot stopped is the emergency way.
+
+  **What the verifier found (VERIFIED WITH NOTES; re-check of fix round 2 at `e99ebbc8`, 22 Nov, 06:06 to 06:18 ET).** On
+  fresh copies of the live `lessons.json` and `.bak`, the gate's expression equals the plain `earned_confidence` for all four
+  recorded paths (opening_drive 31/10 gives 0.1857, refused; long_term 9/7, mean_reversion 1/0 and macd_rsi 1/1 give the prior
+  0.55); `lock_unreadable` is None on the live files; a real `build()` wrote one `drive lock:` line and no learning ERROR.
+  **Only `opening_drive`'s gate reads the cause** (`_drive_lock_unreadable`): `long_term`, `macd_rsi` and `signal_desk`
+  cannot be stopped by it. Two boots can disagree after a damaged field elsewhere with the drive under 30 and no mark (boot 1
+  gives 0.55 and saves `"calibration": null`, boot 2 fires the "lessons without a calibration" rule and gives 0.0 for good:
+  hand-edit or damage only). `lock_unreadable` is visible only in logs and refusal reasons (`/api/learning` does not serve
+  it). Survivors V02 (equivalent), V09, V26, V27, V28 and N5, N7, N8 are test gaps. **The deleted-pair case is his question:**
+  a deleted `lessons.json` and `.bak` look like a first start, and the drive then learns by trading from its prior (the boot
+  line says so); whether a deleted pair should close the lock when the ledger holds drive fills is not built. **Go-live
+  check:** after the restart and the first cycle `lessons.json` holds `calibration.judged_at_floor.opening_drive` = `{n: 31,
+  wins: 10, floor: 30, ..., seen_by: boot}`; the boot log has one `drive lock:` line that does not start `drive lock: ERROR`
+  and no ERROR `the drive lock could not read its stored state`; `lock_unreadable` reads None. **After the join every test
+  file of the repository ran: the widened data-dir guard turned no existing test red.**
+
+  **Not claimed.** Any edge; that the drive is a loser for ever (31 windows, 10 right, is under the break-even by its own bound, and that is all). That the lock survives the DELETION of `lessons.json` and its `.bak`: the mark lives beside the record, so both go together, and a deleted pair looks like a first start (the boot line says "no readable record ... a first start looks the same as a lost file"; the tier gate still stops the order). A pair that exists and cannot be read fails closed (above). That "refused stays refused" is literal at or over the floor: any record of 30 windows or more is judged afresh and replaces the mark (30 of 15 is demoted to 0.332, which still clears the 0.33 bar; 30 of 17 gives the prior); a re-grade 31/10 to 30/17 to 29/16 ends unlocked, and needs 5 to 7 more winning windows to get there. The lock holds only below the floor. Design note (map v2, Q-E1): the mark lives in `lessons.json` (option O2), kept as told; map v2 asked for a separate marks file seeded from the ledger copy at go-live, which is not built. That it stops a dial change: `drive_break_even` under 0.4986 at 31 windows returns the prior as it does today (the lock holds a judgement, not a dial). That it keeps the drive's own shadow record growing: it does not (no `opening_drive` row since 29 Oct), so `drive_earn_back`'s readiness, which counts only those rows, cannot become eligible; whether the drive should write graded shadow rows under its own tag while in shadow mode is a question for the operator (default: no change). That a hand-restored old `lessons.json.bak.*` keeps the lock.
+
+  Files: `src/tbot/learning/earned.py`, `src/tbot/learning/calibration.py`, `src/tbot/learning/loop.py`, `src/tbot/learning/drive_lock_boot.py` (new), `src/tbot/app.py` (the one call, the save-once in `_learn`, the boot call), `src/tbot/web/api.py` (`/api/learning`), `src/tbot/web/static/index.html` (the note and the mark). Fix round: `src/tbot/learning/evidence.py` (`Claim.min_independent`). Tests: `tests/test_drive_lock_earned.py`, `tests/test_drive_lock_loop.py`, `tests/test_drive_lock_gate.py`, `tests/test_drive_lock_boot.py`, `tests/test_drive_lock_surfaces.py`, `tests/test_drive_lock_cannot_reach_the_live_desk.py`, `tests/test_drive_lock_fails_closed.py`. Named after the mistake (fix round): `test_an_unreadable_lock_returned_the_drive_to_its_prior`, `test_a_lock_that_could_not_read_its_state_acted_on_its_prior`, `test_a_bad_field_elsewhere_cost_the_lock_its_mark`, `test_the_unreadable_flag_survived_a_restart`, `test_a_regrade_under_the_floor_did_not_reopen_a_closed_lock`, `test_the_boot_line_said_never_judged_for_a_path_with_no_record_at_all`, `test_a_raise_of_the_real_floor_unjudged_the_drive`, `test_the_mark_was_lost_when_lessons_were_recovered_from_the_backup`, `test_a_record_that_was_not_a_table_raised_in_the_gate`. Named after the mistake: `test_a_drop_in_the_drives_graded_count_returned_it_to_its_prior`, `test_a_never_judged_strategy_was_stopped_from_learning_by_trading`, `test_a_regrade_cleared_the_floor_mark`, `test_a_count_change_in_the_boot_that_first_marked_it_cleared_it`, `test_the_floor_mark_did_not_survive_a_restart`, `test_a_withdrawn_path_cleared_the_floor_mark`, `test_the_floor_was_raised_and_the_drive_was_unlocked`, `test_the_held_reason_named_the_path_twice`, `test_the_drive_gate_never_read_the_floor_mark`, `test_the_override_no_longer_opened_the_drive_gate`, `test_the_boot_never_reported_the_drive_lock`, `test_a_reporting_process_wrote_the_floor_mark`, `test_the_learn2_docstring_said_a_count_drop_would_unlock_the_drive`, `test_the_page_note_named_a_different_floor_than_the_code`.
+
 ## 6. Failure and resilience
 
 - **No single point of failure.** Every component has a defined degraded mode.
@@ -4688,6 +5685,12 @@ holds its change). The wave-2 entries' own orders were tested on the wave-2 join
   the "Postgres storage" row of the features table (`src/tbot/web/api.py`, `_mirror_unkeyed_clause`) adds the
   rows of tables with no unique index that are never copied, with their names, from `behind_unkeyed_rows` and
   `behind_unkeyed`, on the live row and on the not-connected row. The text above stays as the record of 21 Nov.
+
+  *Amended 22 Nov 2026 (wave 3, W3-SCHEMA S3-2; the entry "Schema v24" in section 2).* A server that ANSWERED a catalogue
+  probe with an error keeps the link, and that probe is held off `retry_base_s` (60 s) instead of a redial every cycle; a link
+  error raised outside `_execute` drops the link once. `status()["connected"]` then stays True while the tables are
+  `stalled`, and the features row reads DOWN ("connected but STALLED").
+
 
 ## 7. Interface
 
@@ -5008,6 +6011,82 @@ holds its change). The wave-2 entries' own orders were tested on the wave-2 join
   `test_a_hidden_tab_polled_55_routes_every_5_seconds`, `test_every_hide_and_show_left_another_poll_timer_running`,
   `test_the_effective_r6_line_was_not_on_the_switches_page`.
 
+- **Server strings are drawn as text, never as markup; an unknown tier age is unknown; the readiness note names the
+  capital setting and the float in force (W3-PAGE: P3-1, P3-2, P3-5, 21-22 Nov 2026), display only.** Group W3-PAGE of
+  wave 3. No new button, form, input, route, fetch or POST.
+
+  **Wave 3 (21-22 Nov 2026).** This group is one of the groups of wave 3, built on 21 and 22 Nov 2026 from the
+  wave-2 join head and joined on `ll/p21-w3-join` at `1f6f7de2` (base `04a39e66`, the wave-2 head that went live on
+  22 Nov 2026 at 02:25 ET). **The operator's words (Eastern time, copied from the session transcript on 22 Nov
+  2026).** 21 Nov 2026, 18:28:57 ET: "Apart from it, whatever you have told, everything is good. You can start on the
+  remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents."
+  19:55:32 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
+  "once ur confident start until all are done". 23:33:15 ET: "continue and start on items now". 22 Nov 2026,
+  02:29:56 ET: "Try completing bottle. I have approved and everything." **Readings, said plainly.** (1) The 18:28:57
+  ET words answer a table of plan rows; `docs/BUILD-STATUS.md` reads "everything is good" as taking the bot's advice
+  on every row he did not hold (he held rows 20, 46, 49, Q12, the VIX row and row 52). That is a reading, not his word
+  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:32 and 20:01:05 ET are read as one pipeline per
+  feature: a research brief that ends "confident to build: yes", then the build, an adversarial review, a fix round,
+  an independent verifier and the join. (4) 23:33:15 ET is read as the resume after his safe stop of 21:50 ET, and
+  02:29:56 ET as: keep working through the night with every gate ("bottle" is read as speech to text). No gate was
+  skipped.
+  No words of his name this group's rows: P3-1 hardens the W2-PAGE verifier's note N4; P3-5 follows his decision on the
+  readiness base: line 2 of his list, his words of 21 Nov 2026, 19:11:30 ET, "I think this is too much, right? I think this is
+  spending $100 is too much" (recorded in `docs/BUILD-STATUS.md` as decided at 19:13:40 ET: R7 stays $50 a day; the readiness
+  text shows the $2,000 float; a reading of his words). The coordinator's defaults Q-1 and Q-2 were taken. P3-3, P3-4, P3-6
+  wait for their features (a second round, not joined).
+
+  **What changes.** (1) P3-1 (`web/static/index.html`): every string the page draws from a served answer goes through
+  `esc()`. A hostile prefix on every string leaf of the fixture routes, drawn by one real `refresh()`, found seven elements
+  that held it as a tag (the Features, days, source-health and cycle tables, `#lab`, the trade drill-down and `#accnotes`);
+  the old scan was a list of field names and saw none. The Lab row draws the id of a model-proposed book, which
+  `validate_proposal` never checks as text. `tests/test_a_server_string_reached_the_page_as_markup.py` fails the build when
+  any element holds the hostile tag as a tag, and (fix round F1) it now reaches the LLM Council tab (review board, daily
+  review, proposals with demotion reasons, history, run-now state, map keys, button attributes). A null proposal value is
+  drawn as a dash, not as an empty cell (`escOrDash`, F6). (2) P3-2 (`web/api.py`, `index.html`): a live-tier stamp ahead of
+  the clock, or a non-finite age, is served as `null` and drawn "live tier, age unknown", never "read -5 s ago"
+  (`_unsigned_age_s`, in `_live_age_s` and `strategy_tiers.age_s`); `liveTier` reads a null, negative, boolean or
+  non-numeric tier age as unknown, so the global strip no longer says "Paused by you" on a tier of unknown age (F2). The
+  boot value no longer says "default": it names the origin (built-in, settings table, environment). (3) P3-5
+  (`web/api.py`, `_readiness_base_note`): "The maximum drawdown is measured against the $1,000.00 capital setting. The float
+  in force is $2,000.00; this check does not use it." An unreadable capital record, or a book with capital events and no
+  float, says the float "could not be confirmed" or "could not be read", never "the float in force"; a zero or negative float
+  is not printed as a float (F3). **No base, number or verdict moves:** `starting_capital` is the drawdown denominator
+  (`research/readiness.py`), so changing the base would move `max_drawdown` (on a copy of the real ledger: 48.5% at a $1,000
+  base fails the 30% limit, 26.2% at $2,000 passes) and needs his word.
+
+  **What the verifier found (VERIFIED WITH NOTES, 22 Nov, 00:19 ET onward, head `49424939`).** No control, route or request
+  was added (equal counts of `<button`, `<form`, `<input`, `method:`, `fetch(`, `addEventListener(`, `body:` and the 60 API
+  routes, base and head); no server string reached the page as markup in 24 node all-leaf runs, 5,101 one-leaf runs and 24
+  real-Chromium runs on all four tabs, while the same tools found the defect at the base every time; on a copy of the real
+  ledger no verdict key moved; 30 of 32 mutants caught. The two survivors are guard gaps on fields served as numbers or a
+  branch no fixture draws (V08, V15). **Stale or unknown ages still drawn as current, outside this group (the same at the
+  base):** the Webull chip draws a negative `checked_age_s` as "checked -5s ago" in the green class; `durText` and two
+  server producers clamp a negative age to "0 s". A cycle row with no `at` stops `paint()`. **Carried:** F4 (the escape scan
+  is a name list; the dynamic hostile-leaf guard is the protection), F5 (94 number-typed fields are drawn raw; none receives
+  a string today), F7 (other `_age()` callers can serve a negative age). **At the join** (`a5d38c92`): clean; its stale-pin
+  note (`test_the_normal_cycle_notes_are_untouched`) was already fixed on wave 2 (fix E). The merge made three wave-2 revert
+  orders conflict on HEAD (this group edits lines W2-PAGE wrote): join fix F (`f38d0214`) runs the wave-2 orders on
+  `04a39e66` (the rollback paragraph at the top).
+
+  **Not claimed:** that a field no fixture carries is safe; that `whyList` and `kv` escape (they trust their callers); any
+  edge. **Not locked to paper in code, said plainly:** the page has no profile switch; it is the same page on every profile.
+
+  **Rollback.** No settings row. By commit (applied to a clean copy of the wave-3 join head `1f6f7de2`): the whole group
+  `git revert --no-commit 49424939 98e31e5a 112eb027 67ccb3f1 c4b18094 fcdebd0b c1a9be05 25f1afcf`; P3-1 with F1, F6 and F8
+  `49424939 98e31e5a c4b18094 25f1afcf`; P3-2 with F2 `67ccb3f1 c1a9be05`; P3-5 with F3 `112eb027 fcdebd0b` (each clean on the
+  round-1 head). Restart the dashboard process; the bot needs none for the page.
+
+  Files: `src/tbot/web/static/index.html`, `src/tbot/web/api.py`, `tests/page_escape_scan.py`. Tests:
+  `tests/test_p3_page_escaping.py`, `tests/test_a_server_string_reached_the_page_as_markup.py`, `tests/test_dashboard_render.py`,
+  `tests/test_p3_live_tier_age.py`, `tests/test_p3_readiness_float_text.py`, `tests/test_p21w2_switch_string_modes.py` (one
+  pin moved). Tests named after the mistake: `test_the_accnotes_panel_drew_a_server_string_unescaped`,
+  `test_a_model_proposed_book_id_reached_the_lab_as_markup`, `test_a_server_string_reached_the_page_as_markup`,
+  `test_a_council_string_reached_the_page_as_markup`, `test_a_future_live_tier_stamp_drew_a_negative_age`,
+  `test_a_tier_with_an_unknown_age_was_read_as_current`, `test_the_strip_said_paused_by_you_on_a_tier_of_unknown_age`,
+  `test_the_boot_value_said_default_before_the_live_tier_was_read`, `test_the_readiness_verdict_moved_with_the_base`,
+  `test_an_unknown_capital_record_was_called_the_float_in_force`, `test_a_proposal_row_drew_a_null_value_as_nothing`.
+
 ## 8. Honesty
 
 - **Profit is never promised.** The objective is maximum expectancy under strict
@@ -5187,6 +6266,8 @@ holds its change). The wave-2 entries' own orders were tested on the wave-2 join
   history write from the trading loop failed silently for 44 cycles, because a
   failing stage is recorded rather than raised. Open with
   `check_same_thread=False` and serialise with a lock.
+
+- **State and report files are written only under the configured data folder (DATA-DIR, 21 Nov 2026).** The four modules named below no longer fall back to `~/.trading-bot` (not "no module": five other places still default there, each allow-listed with a reason in `tests/test_the_data_dir_fallback_was_removed.py`: `data/webull_chain.py` request window, `data/sources.py` slot state, `research/opra_cache.py`, `rules/store.default_rules_root` (the default of `--rules-root`), and the read-only panels of `web/api.py` and two views; and `scripts/` is not scanned: `scripts/historical_event_study.py` writes `~/.trading-bot/event_study.json` by default). The cause: a file `big_moves_nightly.json` appeared in the LIVE data folder at 14:29 ET on 21 Nov (join note N5 of W2-RECORDS), written by a test of a pass that fell back to `Path.home() / ".trading-bot"` when its config had no `data_dir`; W2-RECORDS removed that fallback and guarded that one marker, and the same line stood in `parameter_tuner.py`, `shadow_auto_promotion.py`, `drive_earn_back.py` and `research_daily_report.py`. With no `data_dir` the three writers now return `None`, write nothing and log one ERROR per process; the report reader says "not produced". `load_config` always sets `data_dir`, so no live behaviour changes. The suite refuses any test write under the real data folder (`tests/_real_data_dir_guard.py`, autouse, imported by one line in `tests/conftest.py`): it interposes on every Python-level call that changes a file or a folder (`GUARDED_CALLS`: `open`, `io.open`, `io.FileIO`, `os.open` (what `tempfile.mkstemp` calls), `os.replace`, `os.rename`, `os.mkdir`, `os.unlink`, `os.remove`, `os.rmdir`, `os.truncate`, `os.symlink`, `os.link`, `shutil.rmtree` and `sqlite3.connect` in its three spellings; a `mode=ro` URI is allowed; a call that names a file by a folder descriptor is placed by the descriptor's path, and one that cannot be placed is refused), passes itself into a child Python process that inherits the test's environment (`tests/_guard_child/sitecustomize.py`, an environment marker), and fails the test at teardown naming the call and the path. It cannot see: a child that is not Python, or a Python child given its own environment, `-I`, `-S` or `-E`, or a repository path with a colon; writers in C (the option book's parquet files); a write through an already-open connection or descriptor; a direct `sqlite3.Connection(path)`; `os.chmod` and `os.utime`; a test that patches `open` itself; and, found by the verifier of 22 Nov 2026 (no module of `src/` uses them today): `_io.open`, `_io.FileIO` and every `posix.*` call, `tarfile` writes, SQL `ATTACH DATABASE` and `VACUUM INTO` through a connection opened elsewhere, a `file://localhost/...` URI, `os.mkfifo`, `dbm` and `shelve`, and a `multiprocessing` fork child (refused in the child, not reported: the test passes). One over-refusal: `Path.mkdir(exist_ok=True)` of an existing protected folder fails the test. (Review of 22 Nov 2026: the first build missed deletes, truncation, links, `io.FileIO`, `sqlite3.dbapi2.connect` and children, 10 of 17 write paths.) The real folder is taken from the password database, not `HOME`. Other occurrences of the folder name stay and are allow-listed with a reason in `tests/test_the_data_dir_fallback_was_removed.py` (`config.py` DEFAULTS and the read-only panels of `web/api.py`, `web/rule_loop_view.py`, `web/macd_rsi_watch_view.py`: a follow-up row, F-DATADIR-READERS). No operator words of his own: it rests on his 18:28:57 "You can start on the remaining stuff" and 19:54:12 "Whatever I told you, yes". Rollback: `git revert --no-commit e99ebbc8 eebc5dd4 7ae9038a` (item 2) and `3e05fd42 c0d550c3 21a6a057 dfd38af3 89d9f640` (item 3, the guard), each applied clean to the wave-3 join head `1f6f7de2`. Not claimed: that no test writes to the live folder (a C-level write is invisible); that reads of the live folder stop (a state with no `data_dir` in the six `web/api.py` panels still reads it).
 
 ---
 
