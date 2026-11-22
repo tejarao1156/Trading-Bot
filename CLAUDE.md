@@ -6053,8 +6053,9 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   **Shadow only; not locked to paper in code, said plainly.** None of the new constants has a setting or a pin of its own. What keeps it off real money
   is older: the review is a script outside the bot that writes only the day file, its JSON and the change ledger; the applier refuses a prod profile, a
   real-money credential, a paper or denied key and every `long_term_*` key; the freeze command refuses a prod profile and a real-money credential;
-  `long_term` is pinned off on a prod profile; and the review never writes a paper setting. `tests/test_review_learns_mutants.py` reinstates the defect
-  of each named test and requires it to fail.
+  `long_term` is pinned off on a prod profile; and the review never writes a paper setting. `tests/test_review_learns_mutants.py` reinstates, in memory,
+  the defect behind 31 of the named tests (the minimums, the leave-one-out, the list pin, the reach check, the replay rule, the freeze read and the rest) and
+  requires each to fail; the independent verifier still runs its own mutants on the source.
 
   **What the verifiers found.** Not yet: the adversarial review and the independent verifier follow this build. This entry is written at the build.
 
