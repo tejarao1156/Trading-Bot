@@ -105,8 +105,11 @@ def test_a_record_at_or_over_the_floor_ignores_the_mark():
 
 
 def test_the_floor_was_raised_and_the_drive_was_unlocked(monkeypatch):
-    """The mark carries the floor it was judged at. Raising MIN_INDEPENDENT must not un-judge a path."""
+    """The mark carries the floor it was judged at. Raising MIN_INDEPENDENT must not un-judge a path. Fix round
+    (review SF3): the REAL floor is the one `evidence.admits` reads, so both names are patched; the first form of this
+    test patched only `earned`'s own copy and passed on code that was unlocked by a real raise."""
     monkeypatch.setattr(earned_module, "MIN_INDEPENDENT", 40)
+    monkeypatch.setattr("tbot.learning.evidence.MIN_INDEPENDENT", 40)
     assert _gate({"n": 31, "wins": 10}).confidence == PRIOR, "the premise: 31 is under the raised floor"
     held = _gate({"n": 31, "wins": 10}, _mark(31, 10, floor=30))
     assert held.confidence == pytest.approx(0.186, abs=0.001) and held.demoted
@@ -162,3 +165,26 @@ def test_judged_is_an_optional_keyword_with_no_effect_by_default():
     sig = inspect.signature(earned_confidence)
     assert sig.parameters["judged"].kind is inspect.Parameter.KEYWORD_ONLY
     assert sig.parameters["judged"].default is None
+
+
+# Fix round, 22 Nov 2026, review finding SF3: the mark judges at its OWN floor.
+def test_a_raise_of_the_real_floor_unjudged_the_drive(monkeypatch):
+    """The review's probe: with the real floor (`evidence.MIN_INDEPENDENT`, which `admits` reads) raised from 30 to 40
+    a record of 29 and the mark {31, 10, floor 30} gave 0.55, unlocked. The earlier test patched only `earned`'s own
+    copy of the name, so it passed on the shipped code."""
+    monkeypatch.setattr("tbot.learning.evidence.MIN_INDEPENDENT", 40)
+    monkeypatch.setattr(earned_module, "MIN_INDEPENDENT", 40)
+    assert _gate({"n": 31, "wins": 10}).confidence == PRIOR, "the premise: 31 is under the raised floor"
+    for perf in ({"n": 29, "wins": 9}, {"n": 35, "wins": 11}, None, {}, {"n": "x"}):
+        held = _gate(perf, _mark(31, 10))
+        assert held.confidence == pytest.approx(0.186, abs=0.001) and held.demoted, (perf, held)
+
+
+def test_the_mark_judges_at_its_own_floor_not_the_modules(monkeypatch):
+    """The same arithmetic, the mark's own floor: a mark made at floor 20 (n = 25) is judged at 20 even though the
+    module floor is 30."""
+    mark = {"n": 25, "wins": 6, "floor": 20}
+    held = _gate({"n": 3, "wins": 1}, mark)
+    assert held.demoted and held.confidence < BAR, held
+    plain = _gate({"n": 25, "wins": 6})
+    assert plain.confidence == PRIOR, "the premise: 25 windows are under the module floor"

@@ -186,15 +186,18 @@ def _held_by_judgement(path: str, prior: float, judged: object, count: int | Non
     """The refusal a path keeps when its current record cannot be judged, or ``None`` (DRIVE-LOCK).
 
     The marked record is judged again by :func:`_verdict_on`, the SAME arithmetic the gate used when it was judged,
-    at its OWN floor (a later change of ``MIN_INDEPENDENT`` does not un-judge it). Only a proven loser is held. Never
-    raises: a fault gives ``None`` (today's answer, the prior) and says so once.
+    at its OWN floor: the floor travels into the evidence check (``Claim.min_independent``), so a later change of
+    ``MIN_INDEPENDENT``, in this module or in ``evidence``, does not un-judge it (review SF3, 22 Nov 2026; the first build
+    said so and did not do it: ``admits`` applied the module floor itself). Only a proven loser is held. Never raises: a
+    fault gives ``None`` (today's answer, the prior) and says so once.
     """
     record = valid_judged_record(judged)
     if record is None:
         return None
     try:
         kept = _verdict_on(path, prior, record["n"], record["wins"], break_even=break_even,
-                           base_rate=base_rate, hypotheses_tested=hypotheses_tested, ceiling=ceiling)
+                           base_rate=base_rate, hypotheses_tested=hypotheses_tested, ceiling=ceiling,
+                           floor=record["floor"])
     except Exception:
         if path not in _FAULT_SAID:
             _FAULT_SAID.add(path)
@@ -213,11 +216,12 @@ def _held_by_judgement(path: str, prior: float, judged: object, count: int | Non
 
 
 def _verdict_on(path: str, prior: float, n: int, wins: int, *, break_even: float, base_rate: float,
-                hypotheses_tested: int, ceiling: float) -> Earned:
+                hypotheses_tested: int, ceiling: float, floor: int | None = None) -> Earned:
     """What a record of ``n`` independent windows and ``wins`` right earns, at or over the floor.
 
     The body of :func:`earned_confidence` from the evidence gate on, split out so the lock can judge a marked
-    record again with exactly this code. It does not test the floor: its callers do (the lock tests the mark's own).
+    record again with exactly this code. ``floor`` is the floor the evidence check applies (``None``: the module's).
+    Its callers test the floor first (the lock tests the mark's own).
     """
     verdict = admits(Claim(
         name=path, wins=wins, n=n, base_rate=base_rate, break_even=break_even,
@@ -228,6 +232,7 @@ def _verdict_on(path: str, prior: float, n: int, wins: int, *, break_even: float
         # Trading through a real session cannot select its own drift the way a
         # backtest over a chosen window can.
         drift_removed=True,
+        min_independent=floor,
     ))
     lower = verdict.lower_bound
 
