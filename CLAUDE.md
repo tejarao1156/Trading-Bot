@@ -5753,6 +5753,12 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   lock; "Not stopping it" stands: the lock leaves the rules alone), and the rule-6 losing streak reads the same money sample. The
   tighten verdict reads it too. The text above stays as the record of 21-22 Nov.
 
+  *Amended 22 Nov 2026 (DR-LEARN; the entry "The daily review learns from trades" below in this section).* A no-trade day now says why first
+  (the block "Why no trade (or why few)") and loosens only a dial whose step would let at least one RECORDED near-miss through (a reach of at
+  least one): "not counted" is no step. A fixed list of splits (S1 to S9) can also step a shadow rule on evidence, one step a day, and every trade
+  of the day is a card in the day file. A shadow strategy frozen for promotion (`scripts/review_freeze.py`) gets no step. `long_term` gets the same
+  analysis and only named proposals for his word. The text above stays as the record of 21-22 Nov.
+
 - **The daily review judges a step by money too, and leaves a strategy in profit alone (a second verdict, `money_ok` and
   `money_lost`, and the profit lock; DR-MONEY, 22 Nov 2026), shadow only; not locked to paper in code.** It amends the W3-REVIEW
   entry above (the dated pointer at its end) and rules 4 and 6 of `docs/rules-daily/README.md`. It adds no bot code, no setting and
@@ -5905,6 +5911,188 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   `test_two_changes_live_at_once_were_each_judged_alone`, `test_a_second_money_event_replaced_the_first`,
   `test_a_step_with_no_session_before_it_was_judged_against_nothing`,
   `test_the_day_file_hid_the_rollback_line_of_a_money_lost_step`, `test_the_week_lines_hid_the_money_verdict`.
+
+  *Amended 22 Nov 2026 (DR-LEARN; the entry "The daily review learns from trades" below in this section).* A tightening step from the evidence
+  list (`condition` `split:<id>`) is judged like a loosening step: its first verdict waits for the same window of 5 clean sessions, and it gets a
+  money verdict too, where the early tightening verdict (written the first time both sides had a trade) blocked a key for 10 sessions on one trade.
+  A rule-6 step keeps its early verdict. The profit lock also stops the evidence steps. The text above stays as the record of 22 Nov.
+
+- **The daily review learns from trades: every trade is looked at, "why no trade" comes before any step, a fixed list of splits steps a
+  shadow rule on evidence, a shadow strategy can be frozen for promotion, and `long_term` gets proposals only (DR-LEARN, 22 Nov 2026), shadow
+  only; not locked to paper in code.** It amends the W3-REVIEW and DR-MONEY entries above (the dated pointer at the end of each) and rules
+  4, 6 and 7 of `docs/rules-daily/README.md`; its rules 9 and 10 are new. **Phase 1 of the research brief only:** it changes the review (a
+  script that writes the day file, its JSON and, as before, the change ledger) and adds no bot code, no setting and no order. Phase 2 (the
+  drive's arms in the locked path, a record-only floor below the drive's trigger) is NOT built: it changes the bot, and its brief ended
+  `confident: no`. Research brief first (his rule of 22 Nov, "Every feature: research first" in Working practice): the brief for Phase 1 ended
+  `confident: yes` before any code.
+
+  **The operator's words (Eastern time, copied from the session transcript on 22 Nov 2026).** 22 Nov 2026, 14:02:51 ET: "what do you suggest
+  on 6 it have to best and optimized to decrease wrong trades yyou look at previous trades and chanegs adn do based on it. main goal it to make
+  it better" 14:04:48 ET: "yes, if no trades it have to look why no trades and try enhcing how and better we can do" 14:07:37 ET: "all the
+  trades have to be looked by every day eod" 14:07:58 ET: "this rule applies to all stargtegies" 14:13:07 ET: "1. we asked to ignore 5 min
+  check right we went on with 7 to 8 per min. and yes" 14:27:47 ET: "advice on all" (the message as sent ends with a stray quote mark). Also
+  in force, not new: "if a rule is working and making money never mess it" (11:55:47 ET, DR-MONEY) and "Not stopping it" (21 Nov 19:44:20 ET).
+
+  **Readings, said plainly (the coordinator's, from the brief; he named no row).** (1) "6" is item 6 of the list the bot had given him (the
+  daily review learns from past trades and past changes: "explain item 6" was his 14:01:23 ET message). His "yes" of 14:04:48 ET is read as
+  yes to the four parts the bot had proposed: record every signal as a practice trade, taken and refused, not wider limits; each evening
+  tighten one rule one step where the losers cluster and loosen one where the refused signals would have won; on a no-trade day say why first;
+  judge each step by money. That amends README rule 4 ("no trade: loosen"): a no-trade day now says why and needs a reach. (2) 14:07:37 ET and
+  14:07:58 ET are read as: every evening the review looks at every trade of the session, paper and practice, for all four strategies.
+  `long_term` (paper, real orders) gets the same analysis and only NAMED PROPOSALS for his one-word yes (README rule 7 stands). (3) 14:13:07 ET
+  is read as the yes to line 68 of the plan: while daily tuning runs, a shadow strategy cannot be promoted (promotion needs 30 trades over 5
+  days on one parameter version), so its rules are frozen first. (4) 14:27:47 ET, "advice on all", is read as: the eight questions of the
+  brief are answered with the advice the bot gave with each: (1) the review part first, the bot's recording later (Phase 2 is not built);
+  (2) a split acts only with 5 or more independent windows a side over 3 or more sessions, a one-sided t of 2.0 and a sign that holds with any
+  one session removed; (3) a dial at its end is listed "widen?" for his word and never widened; (4) `opening_drive_first_entry_min` is not
+  added to the dials; (5) for `long_term` only `long_term_stop_fraction` and `long_term_target_dte` may be proposed, never applied; (6) a
+  freeze only by the operator command `scripts/review_freeze.py`, with his words; (7) while any strategy is frozen, `shadow_auto_promotion_enabled`
+  false is LISTED for his one-row yes and never written by the review; (8) every paper lot and every practice window is listed on the cards.
+  The 14:27:47 ET message is a bare "advice on all": that it answers those eight questions in that way is a reading, not his sentence.
+
+  **What changes.**
+  (1) **The trade book** (`src/tbot/research/trade_book.py`, `build_cards`, `render_cards`, `card_json`; section 1c of the day file and the
+  JSON keys `trades`, `trade_counts`, `trade_notes`). One card for each paper lot closed that Eastern day (the round trip, with the post-mortem's
+  cost split and the lot's own bids while held and after the sale), one for each independent practice window of the drive, the desk,
+  `macd_rsi` and `long_term`'s refused picks (repeats counted inside their window and never listed), and one for each raw `macd_rsi` signal
+  bar. A card says who, what, in, out, the money and whether it is AFTER fees (paper) or BEFORE fees (practice; a modelled one-hour grade),
+  the readings it went in on, the path where recorded, the rule that refused it, and one sentence of what went right or wrong. That sentence
+  is built by code from recorded prices out of a fixed vocabulary of 12 clauses (V1 to V12; at most 3 a card): a stop or target sale, the
+  same-day sale, an operator Sell and what the bids did after it (hindsight, not a fill), a lot that came near its stop and won, a target
+  missed, the stock move paid or cost, costs larger than the move, the underlying move for a signal bar, the entry spread. A clause whose
+  input is not recorded is V12 ("not recorded"): it never names a cause the prices do not show, and no model writes a word. A degraded row is
+  listed and marked, never dropped. The desk's `_inverted` mirror rows and the drive's experiment arms are counted and not listed.
+  (2) **"Why no trade (or why few)"** (`rule_review_record.why_facts`, `why_lines`, `long_term_why`; the JSON key `why_no_trade`), before any
+  step: what refused the strategy and how often, the nearest miss (the drive's largest move inside its trigger, parsed from its own notes by
+  `eod_review.parse_drive_move_note`; `macd_rsi`'s nearest bar to each RSI line and whether the histogram turn held; the desk's highest
+  contract score against the act bar), the data gaps and the recorders' own lines (the drive's "no row" reasons, the desk's silence and
+  attribution lines), then the step or "no step because ...". The drive's notes are sub-classified by what they SAY
+  (`eod_review.classify_drive_detail`): a data refusal, a re-fire block and a data gap are conditions with no dial and are listed under data
+  gaps, never as the rule saying no (a day with only data refusals read "no refusal condition recorded"). **Rule 4 amended:** a no-trade
+  day loosens a dial only when it has room and its **reach is at least one** (`Condition`, its `reach`): at least one RECORDED near-miss that the
+  one-step move would let through (the drive: notes whose move sat inside one looser step; `macd_rsi`: bars past an RSI line or an ignored
+  ADX; the desk's RSI lines: the `macd_rsi_bar` RSI as a proxy). "Not counted" is not a reach: no step.
+  (3) **The fixed list of splits** (`src/tbot/research/practice_splits.py`: `SPLITS`, `evaluate_splits`, `tighten_test`, `loosen_test`,
+  `stream_test`, `replay_macd_bars`, `ZONE_STEPS`, `MIN_SIDE_WINDOWS`, `MIN_SIDE_SESSIONS`, `T_STAR`, `UNDERLYING_COST_BP`), written before the
+  data was read and pinned by a test. A split is a reading a dial gates, a ZONE (what the dial's next three steps would cut) and a NEAR-MISS
+  stream (what it refuses today). S1 the drive's `opening_drive_move_threshold` by the move at the fire; S2 and S3 `macd_rsi_rsi_low` and
+  `macd_rsi_rsi_high` by the RSI at the signal bar; S4 `macd_rsi_adx_flat` by the ADX; S5 `macd_rsi_last_signal_min` by the minute; S6
+  `macd_rsi_cooloff_min` by the minutes since the last signal; S7 and S8 the desk's mean-reversion RSI lines by the chart RSI; S9 the desk's
+  `signal_desk_macd_cross_floor` on the whole plain `macd_cross` stream; S10 and S11 `long_term` (below). Not in the list, on purpose: the
+  drive's side, its time of day, its ADX and spread or cost (no dial, or a dial that is on the deny list). **A split acts only when** each side
+  has at least 5 independent windows (a one-hour hold, no overlap) on at least 3 sessions (5 and 3), the one-sided Welch t is at least 2.0 (a
+  tighter step: the zone's mean is under zero and the rest's is above it; a looser step: the near-miss stream's mean is above the hurdle, 0
+  dollars or `UNDERLYING_COST_BP` (18) for the underlying, and not worse than the taken stream when that has 5 windows), the sign holds with
+  any one session removed and in the older and the newer half of the 10-session look-back, and the step's reach is at least one. **The first
+  split of the fixed order that passes wins**: the review does not pick the largest gap of many; a later split that also passes is listed
+  "also passed; not applied"; one step a day for a strategy. The day file prints, for each split and direction, n, sessions, means, t, reach
+  and the first failed condition, and "K = n splits tested". Dollars and basis points are never added; own and what-if windows are never added
+  (`rule_review.split_windows`: one basis, the money sample's, with the old-window rows cut first); a value that is not a number is left out and
+  counted. The MACD/RSI splits replay the strategy's own rule on the stored readings of every bar (`replay_macd_bars`); a guard test runs the REAL
+  rule over a tape and requires the replay to agree with the status it stores.
+  (4) **The order of the day's checks** (`rule_review.decide`): act mode and the rest; frozen for promotion; a step written but not live or already
+  applied for the day; the profit lock (it now stops BOTH kinds of evidence step and rule 6; `PROFIT_LOCK_COVERS_LOOSEN` keeps its meaning for
+  rule 4 only); the evidence step (`_evidence_candidate`, which also applies every check a step passes: room, a failed or money-lost step of the
+  key and direction in the last 10 sessions, an open money window, the operator's hand, the allow list); rule 6; rule 4 gated by reach; a keep.
+  A dial at its grid end with passing evidence is listed in section 4 as "widen the limit of X" for his word and never stepped.
+  (5) **A step from the list is judged by money after the same window** (`_is_split_tighten`, `_money_window`, `judge_changes`, `judge_money`):
+  a tightening step whose `condition` is `split:<id>` is `pending` until its money window has 5 clean sessions (or the next change of the strategy
+  is in force), where the early verdict (written the first time both sides had a trade, `n_after` could be 1) blocked a key for 10 sessions on one
+  trade; then it gets the first verdict (`worse`, `worked`, `insufficient`) and a money verdict (`money_ok`, `money_lost`) like a loosening step. A
+  rule-6 step keeps its early verdict. The review never undoes a step.
+  (6) **Frozen for promotion** (`src/tbot/research/promotion_freeze.py`: `read_freeze`, `Freeze`; `scripts/review_freeze.py`; the file
+  `<data_dir>/rules-daily/promotion_freeze.json`). ONLY the command writes the file (dry run by default; `--apply` writes; `--words` required);
+  it refuses `long_term`, a strategy not in `SHADOW_STRATEGIES`, one whose mode is not `shadow`, one with a step written but not live, a prod
+  profile, a real-money credential, and a file that exists and cannot be read. The review and `scripts/apply_shadow_step.py` only read it. A frozen
+  strategy gets no step from either (a change proposed before the freeze is refused too) and its evidence is still computed; a file that cannot be
+  read freezes EVERY shadow strategy (unknown is not "not frozen"); a missing file freezes nothing. The day file shows each strategy's progress
+  toward the promotion bar (`compute_eligibility`: trades of 30, days of 5, win rate against 80%, average against $0, the version and the window's
+  start; the JSON key `promotion`), says FREEZE BROKEN when the strategy's parameter version is newer than the one at the freeze, and lists
+  `shadow_auto_promotion_enabled` false for his one-row yes while any strategy is frozen. It never freezes by itself and never promotes.
+  (7) **`long_term` proposals** (`rule_review.PAPER_PROPOSAL_KEYS`, `PAPER_HELD_KEYS`, `PaperProposal`, `paper_proposals`;
+  `practice_splits.evaluate_long_term`, `replay_exit`, `LotInput`, `paper_step`; the JSON keys `paper_proposals`, `paper_results`, `paper_held`).
+  The same lots-and-windows analysis runs on the lots of the same-day regime (from 19 Nov 2026, `LONG_TERM_BREAK`: a lot held overnight is another
+  strategy, never pooled). S10 replays each lot's recorded FRESH bids at the stop now and one step tighter or looser (hindsight on a sample of bids:
+  not a fill model; fees not modelled) and tests the paired difference of the lots whose result changes; S11 tests the DTE bucket farthest from the
+  target. A pass becomes a named proposal with its evidence, replay, rollback line and the `config_sync` command for his one-word yes. It is never
+  a ledger row, never a `change_id`, never a `strategy_parameter_proposal` row and never applied (the applier refuses every `long_term_*` key). The
+  take-profit (row 46), the cost cap and the capital (row 20) and the give-back (Q12) are held by him and never proposed. A proposal is not
+  remembered between runs: it is shown again each evening while the evidence passes, with the number one step from the value then.
+  (8) **New readers in `eod_review`** (`load_macd_readings`, `load_desk_readings`, `load_decision_features`, `load_long_term_features`,
+  `load_paper_cards`, `load_lot_paths`, `LotPath`; `Funnel.sub` and `Funnel.drive_moves`; `DayReview.day_rows` and `macd_bars`): beside the old
+  ones, not widened (the old ones have exact-dict tests and readers). The review already loaded the prediction rows; the book reads them from the
+  `DayReview`, so no second reader of the prediction tables exists.
+
+  **What the real data says (labels M measured; one regime; modelled rows; not re-run for this entry).** From the research brief (a read-only copy of
+  the ledger of 22 Nov, 13:07 ET): the drive has 25 fresh what-if windows in 10 sessions, the cells of any split hold 1 to 18 windows, and only the
+  side split reaches 5 a side on 3 sessions, with a gap of $7.73 a window against a standard deviation of about $47 (so the drive's S1 zone holds fewer
+  than 5 windows: "no step"); the desk's record starts on 19 Nov (2 sessions, 12 windows), so the first night any desk split can act is Mon 23 Nov;
+  `macd_rsi` has 23 raw signal bars in 22 sessions, +1.1 bp at 30 minutes and -26.3 bp at 60 minutes on the underlying, before any option cost; 7 of
+  the 10 dials on the review's allow-list cannot go looser (at the end of their grids), so "loosen" mostly means "widen a limit: your word". A
+  simulation of pure noise (1,500 to 4,000 days a cell) gives the step rate of the rule as built: about 3% of days for the drive, 8.5% for the desk
+  (three dial tests) and 2.6% for `macd_rsi` (five); with a true loss of half a standard deviation in the zone, 19%, 79% and 11.5%. **A read-only run of
+  the script over the live ledger for Fri 20 Nov** (output in scratch, nothing written under the data folder, 5.5 s) wrote the whole day file: 8 paper
+  lots with their cost split and path, 16 practice windows from 397 rows, 5 `macd_rsi` signal bars, the why-no-trade block of each strategy, and **no split
+  passed**: every zone or near-miss stream had fewer than 5 windows on 3 sessions, so every strategy said "no step", and there was no paper proposal.
+
+  **Not claimed.** That a step makes a strategy better, more profitable or safer: "better" here means fewer wrong trades on the recorded evidence, with
+  its noise label, and a tighter rule also cuts right trades. That a split that passes found an edge: it found a pattern in a small sample; the
+  constants (5, 3, 2.0, 18 bp, 3 steps) were set by a simulation of noise, not by the data, and on pure noise the rule still steps a strategy on some
+  days. That the list of splits is complete or that its zones are right: a dial can only cut an edge, so a middle cell of a reading is never tested. That
+  the trade card's sentence states a cause: it states what the recorded prices show (V12 says what is not recorded); practice dollars are modelled and hold
+  no fee; the underlying move at the exit is read only for a `macd_rsi` signal bar (the brief reads the option book for the others: not built). That the
+  MACD replay is the strategy: it re-applies the rule to stored readings, a guard test compares it with the real rule, and a later change to the rule needs
+  a change to the replay; the desk's RSI proxy differs from the desk's chart RSI by more than 1.0 point on about 2% of cycles. That the `long_term` replay is
+  a fill model: it is hindsight on a sample of one bid a cycle, fresh bids only. That a freeze stops everything: a hand `config_sync --set` of a tunable key
+  and shadow auto-promotion can still bump the parameter version, and the review then says FREEZE BROKEN; and the drive's 80% win-rate bar is not reachable
+  on its one-hour ticket even with perfect direction (the 22 Nov report), which a freeze does not change. Any edge.
+  **Said plainly, narrower or different than the brief:** the loaders are new functions beside the old ones; a looser split needs 5 near-miss windows
+  and compares with the taken stream only when it has 5; S1, S5 and S6 have only a tighter side from recorded windows (the drive's looser reach is read from
+  the day's notes for rule 4); S10 is a paired replay, not a zone test; a paper proposal has no 10-session memory.
+
+  **Shadow only; not locked to paper in code, said plainly.** None of the new constants has a setting or a pin of its own. What keeps it off real money
+  is older: the review is a script outside the bot that writes only the day file, its JSON and the change ledger; the applier refuses a prod profile, a
+  real-money credential, a paper or denied key and every `long_term_*` key; the freeze command refuses a prod profile and a real-money credential;
+  `long_term` is pinned off on a prod profile; and the review never writes a paper setting. `tests/test_review_learns_mutants.py` reinstates the defect
+  of each named test and requires it to fail.
+
+  **What the verifiers found.** Not yet: the adversarial review and the independent verifier follow this build. This entry is written at the build.
+
+  **Rollback.** No settings row, no bot restart. `T_STAR` and `MIN_SIDE_WINDOWS` set high are NOT a rollback. Revert the commits newest first, the order
+  applied to a throwaway clone of the head of this build (it applied with no conflict and the files it names were the text of the money head
+  `50e21006` afterwards, the new files gone): `git revert --no-commit e28db52a 5fd494c3 22d4a202 3cbeb558 1400788a 7629390b a130962f 441a6094`. (`5fd494c3` pins the
+  money entry's own revert test at the money head, so it goes with the group; the freeze file and the ledger rows stay, and the old code reads neither.)
+  **Deployment:** none for the bot (a script). The next "run the checks" writes the new day file. Nothing to clear. The proposed skill text is in
+  `hunks/daily-review-SKILL.md`; the skill file is git-ignored and the coordinator copies it.
+
+  Files: `src/tbot/research/practice_splits.py`, `src/tbot/research/trade_book.py`, `src/tbot/research/promotion_freeze.py`,
+  `src/tbot/research/rule_review.py`, `src/tbot/research/rule_review_record.py`, `src/tbot/research/eod_review.py`, `scripts/daily_rule_review.py`,
+  `scripts/review_freeze.py`, `scripts/apply_shadow_step.py`, `docs/rules-daily/README.md`, `hunks/daily-review-SKILL.md`. Tests:
+  `tests/test_review_practice_splits.py`, `tests/test_review_trade_book.py`, `tests/test_review_decide_order.py`,
+  `tests/test_review_why_no_trade.py`, `tests/test_review_promotion_freeze.py`, `tests/test_review_paper_proposals.py`,
+  `tests/test_review_learns_mutants.py`, `tests/test_review_learns_claude_md_entry.py`; changed with the reason: the existing review tests that built a
+  loosening condition with an uncounted reach or typed the drive's note with the word trigger (`tests/test_daily_rule_review_rules.py`,
+  `tests/test_daily_review_fix_round.py`, `tests/test_daily_review_fix_round2.py`, `tests/test_daily_review_fix_round_script.py`,
+  `tests/test_daily_review_money_script.py`, `tests/test_daily_rule_review_script.py`) and `tests/test_daily_review_money_claude_md_entry.py` (its revert
+  order is applied at the money head). Tests named after the mistake: `test_a_step_was_chosen_from_a_split_not_on_the_list`,
+  `test_the_review_tightened_a_dial_that_guards_paper`, `test_a_split_acted_on_one_trade`, `test_a_split_acted_on_one_session`,
+  `test_a_split_acted_on_noise`, `test_a_loss_that_hung_on_one_session_was_acted_on`, `test_the_macd_replay_disagreed_with_the_bars_it_replays`,
+  `test_a_step_with_reach_zero_was_proposed`, `test_a_step_for_a_dial_at_its_limit_was_proposed`, `test_a_step_was_chosen_by_the_biggest_gap_of_many_splits`,
+  `test_a_failed_split_step_was_tried_again`, `test_the_split_rule_stepped_a_strategy_in_profit`,
+  `test_the_split_rule_stepped_the_operators_protected_value`, `test_a_tightening_step_was_judged_on_one_trade`,
+  `test_a_split_added_own_and_what_if_windows`, `test_a_split_counted_the_desks_mirror_rows`,
+  `test_a_closed_paper_lot_was_missing_from_the_day_trade_book`, `test_a_trade_was_missing_from_the_cards`, `test_a_refused_signal_was_not_explained`,
+  `test_a_repeat_row_was_counted_as_a_trade`, `test_a_degraded_trade_was_listed_as_a_clean_one`,
+  `test_a_shadow_practice_trade_was_listed_without_the_readings_it_entered_on`, `test_a_trade_card_said_a_price_nobody_recorded`,
+  `test_a_net_was_shown_without_saying_before_or_after_fees`, `test_a_trade_verdict_named_a_cause_the_prices_do_not_show`,
+  `test_the_trade_book_wrote_anything_but_the_day_file`, `test_the_review_loosened_without_saying_why_there_was_no_trade`,
+  `test_a_data_refusal_was_called_the_rule_saying_no`, `test_a_near_miss_was_read_from_a_note_text_the_bot_no_longer_writes`,
+  `test_a_fire_with_no_contract_left_no_reason_in_the_day_file`, `test_a_frozen_strategy_was_stepped`,
+  `test_an_unreadable_freeze_file_read_as_not_frozen`, `test_the_applier_wrote_a_row_for_a_frozen_strategy`, `test_a_broken_freeze_was_not_said`,
+  `test_the_freeze_command_froze_a_paper_strategy`, `test_the_review_wrote_the_freeze_file`, `test_a_review_step_moved_a_registered_arm`,
+  `test_a_long_term_proposal_was_applied`, `test_a_paper_proposal_was_written_to_the_ledger`, `test_a_held_paper_key_was_proposed_again`,
+  `test_a_paper_proposal_had_no_rollback_line`, `test_a_paper_proposal_claimed_a_finding_on_a_small_sample`,
+  `test_long_term_lots_before_the_19_nov_break_were_pooled_with_the_same_day_lots`, `test_the_replay_sold_off_a_stale_bid`.
 
 - **opening_drive lock: a path judged at 30 windows or more and refused stays refused (DRIVE-LOCK, LEARN-6 / LEARN-2, 21-22 Nov 2026, W3-DRIVELOCK item 1), paper account only; not locked to paper in code.** Group W3-DRIVELOCK of wave 3. It amends DRIVE-EARN-BACK (the dated pointer there).
 
