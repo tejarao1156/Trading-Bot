@@ -33,6 +33,7 @@ from pathlib import Path
 import pytest
 
 import tbot.engine as _engine_module
+import tbot.risk.exits as _exits_module
 import tbot.storage.exit_shadow as shadow_module
 from tbot.app import build
 from tbot.broker.base import Fill
@@ -464,12 +465,20 @@ def test_the_fixed_child_timeout_scan_sees_every_shape_it_was_written_for():
     ]
 
 
-def test_the_exit_arms_switched_off_changed_nothing_golden():
+def test_the_exit_arms_switched_off_changed_nothing_golden(monkeypatch):
     """Requirement zero, against a recording made BEFORE EA-2: with the switch off the
     order stream, every ``should_exit`` call and decision, every exit look, the book and
     the cash equal what the pre-EA-2 tree produced on the same scripted sessions.
     (``test_the_exit_arms_switched_off_changed_nothing`` compares EA-2 with itself and
-    could not see a change EA-2 made to the old path.)"""
+    could not see a change EA-2 made to the old path.)
+
+    **The ladder's exact-edge fix is held off here (LADDER-EDGE, 21 Nov 2026).** The recording is the
+    tree before EA-2, which compared a float ratio: a bid at exactly -50% did not stop. The ladder now
+    stops at the exact edge (``tbot.risk.exits.EDGE_TOLERANCE``), which changes seed 3's decisions and
+    nothing about the exit arms. This test asks what EA-2 changed, so the margin is set to zero and the
+    comparison is like with like; the edge itself is pinned by
+    ``tests/test_a_mark_at_exactly_the_ladder_target_missed_the_target.py``."""
+    monkeypatch.setattr(_exits_module, "EDGE_TOLERANCE", 0.0)
     want = _golden()["sessions"]
     got = golden.sessions()                                  # the shipped default
     assert got == want, _first_difference(got, want)
@@ -491,7 +500,11 @@ def test_the_exit_arms_switched_on_changed_no_decision_golden(monkeypatch):
     ``test_the_flush_waited_on_a_held_lock_longer_than_the_stated_bound``, which this
     does not touch. ``tbot.engine`` reads the module global at each call, so the patch
     takes effect without a rebuild; ``test_a_lock_held_past_the_real_budget_...`` below
-    is the control that shows the patch is what makes the difference."""
+    is the control that shows the patch is what makes the difference.
+
+    The ladder's exact-edge margin is held off for the reason given in
+    ``test_the_exit_arms_switched_off_changed_nothing_golden``: the recording predates it."""
+    monkeypatch.setattr(_exits_module, "EDGE_TOLERANCE", 0.0)
     monkeypatch.setattr(_engine_module, "EXIT_ARMS_FLUSH_BUDGET_S", 30.0)
     want = _golden()["sessions"]
     conn = _ledger()
