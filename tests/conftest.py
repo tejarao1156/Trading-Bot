@@ -1339,3 +1339,17 @@ def _the_chain_fetch_asks_one_batch_at_a_time_unless_a_test_asks(request, monkey
     import tbot.data.webull_chain as webull_chain
 
     monkeypatch.setattr(webull_chain, "CHAIN_CONCURRENCY", 1)
+
+
+@pytest.fixture(autouse=True)
+def _the_change_ledger_door_reads_nothing_real(request, monkeypatch):
+    """W3-REVIEW R3-4 (21 Nov 2026), named after the mistake it would be: `config_sync.apply_overlay` reads
+    `<data_dir>/change_ledger.jsonl` (the daily review's change ledger) to say which stepped shadow rows are deliberate. A
+    test that builds its configuration on the default data folder would read the MACHINE'S ledger, and a row of the real
+    ledger at the same value as a test's row would turn a stale-row WARNING the test expects into an INFO line. The door
+    answers an empty ledger unless the test module sets `REAL_CHANGE_LEDGER_DOOR = True` and passes its own folder."""
+    if getattr(request.module, "REAL_CHANGE_LEDGER_DOOR", False):
+        return
+    from tbot.learning import change_ledger_door
+
+    monkeypatch.setattr(change_ledger_door, "acknowledged_rows", lambda data_dir: ({}, None))
