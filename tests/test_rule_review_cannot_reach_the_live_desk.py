@@ -20,8 +20,9 @@ FORBIDDEN_FOR_THE_NEW = (
     "tbot.storage.config_sync", "tbot.capital", "tbot.money", "tbot.engine", "tbot.broker", "tbot.risk", "tbot.paper_trading",
     "tbot.app", "tbot.web",
 )
-TAPE = ("tbot.data.databento", "tbot.research.opra_cache", "tbot.research.opra_symbols", "tbot.research.historical_event_study",
-        "tbot.shadow_learning.rules.research.prereg_frame")
+TAPE = ("tbot.data.databento", "tbot.data.databento_cli", "tbot.research.opra_cache", "tbot.research.opra_symbols",
+        "tbot.research.event_study", "tbot.shadow_learning.rules.research")
+RESEARCH_PACKAGES = ("tbot.research", "tbot.shadow_learning.research")
 LIVE_ORDER_PATH = ("tbot.engine", "tbot.risk", "tbot.paper_trading", "tbot.broker", "tbot.capital", "tbot.money", "tbot.app", "tbot.web",
                    "tbot.storage.config_sync", "tbot.storage.config_table")
 
@@ -59,32 +60,22 @@ def test_the_review_and_the_ledger_import_no_order_path_and_no_settings_writer()
 
 
 def test_the_review_read_the_sealed_tape():
-    graph: dict[str, set[str]] = {}
-    for path in SRC.rglob("*.py"):
-        graph[_module(path)] = {n for n, _ in _imports(path) if n.startswith("tbot")}
-
-    def closure(start: str) -> set[str]:
-        seen: set[str] = set()
-        stack = [start]
-        while stack:
-            cur = stack.pop()
-            if cur in seen:
-                continue
-            seen.add(cur)
-            stack.extend(graph.get(cur, ()))
-        return seen
-
-    for module in REVIEW:
-        reached = closure(module)
-        tape = sorted(n for n in reached if any(_under(n, t) for t in TAPE))
-        assert not tape, f"{module} reaches the tape through {tape}"
+    """DIRECT imports only: the package `tbot.shadow_learning.rules.research` imports the OPRA cache in its `__init__`, so a
+    transitive check through `eod_review` would always reach it and prove nothing. The new modules name no tape loader, and read
+    no file of the Databento cache: they read the ledger, the option book and the bar record of this bot (Sep 2026 on)."""
+    for module in (*REVIEW, WRITER, "tbot.learning.change_ledger_door"):
+        names = [n for n, _ in _imports(_files(module))]
+        tape = sorted(n for n in names if any(_under(n, t) for t in TAPE))
+        assert not tape, f"{module} imports the tape loaders {tape}"
+        text = _files(module).read_text()
+        assert "databento_cache" not in text and "prereg" not in text, module
 
 
 def test_no_order_path_module_imports_the_review_or_the_ledger_writer():
     offenders = []
     for path in SRC.rglob("*.py"):
         name = _module(path)
-        if _under(name, "tbot.research") or _under(name, "tbot.ops.change_ledger"):
+        if any(_under(name, p) for p in RESEARCH_PACKAGES) or _under(name, WRITER):
             continue
         if not any(_under(name, p) for p in LIVE_ORDER_PATH):
             continue

@@ -461,7 +461,7 @@ def test_a_documented_change_was_called_a_hand_change(tmp_path):
 
 def test_an_auto_promotion_write_was_missing_from_the_look_back(tmp_path):
     table = [{"id": 7, "strategy": "macd_rsi", "key": "macd_rsi_rsi_high", "old_value": 55.0, "new_value": 56.0, "independent_n": 6,
-              "applied_at": "2026-11-24T21:10:00+00:00"},
+              "applied_at": "2026-11-20T21:10:00+00:00"},
              {"id": 8, "strategy": "macd_rsi", "key": "macd_rsi_rsi_high", "old_value": 56.0, "new_value": 57.0, "independent_n": 6,
               "applied_at": "not a time"}]
     changes = rr.auto_changes(table)
