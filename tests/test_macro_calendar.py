@@ -231,25 +231,54 @@ def test_every_macro_date_carries_the_source_it_was_read_from():
 def test_rows_of_one_year_read_on_two_days_are_both_honest():
     """The case the per-year map could not hold: the 2027 FOMC rows read on one day and the
     2027 BLS rows read by a person on another. Each passes against its own family's date, and
-    a BLS row that carries the FOMC rows' date, or a family with no entry, does not."""
+    a BLS row that carries the FOMC rows' date, or a family with no entry, does not.
+
+    The map and every row are hand-built here, and none is read from the real ``_READ_ON`` or
+    the real ``MACRO_SCHEDULE``. The first version built ``{**_READ_ON, ...}`` and took the 2027
+    jobs report as its "no entry" case, so the day the real map held that key the case had a
+    date and the test raised ``TypeError`` (DATA-4 review note N1;
+    ``test_the_two_day_read_test_raised_when_the_bls_rows_landed``). The "no entry" family is
+    now one that no real map will hold: a row whose name starts with none of the three real
+    families is ``other macro``, and ``_READ_ON`` has no such key."""
     from tbot.data.events import ScheduledEvent
 
-    read_on = {**_READ_ON, (2027, "CPI"): "2026-12-02"}
+    read_on = {(2027, "FOMC"): "2026-11-20", (2027, "CPI"): "2026-12-02"}
 
     def row(name, when, source):
         return ScheduledEvent(name, when, "macro", source=source, confirmed=True)
 
-    fomc = next(e for e in MACRO_SCHEDULE if e.when.year == 2027)
+    fomc = row("FOMC statement Jan 27", dt.datetime(2027, 1, 27, 14, 0, tzinfo=ET),
+               "federalreserve.gov/monetarypolicy/fomccalendars.htm, read 2026-11-20 23:58 ET "
+               "by the builder")
     cpi = row("CPI Jan 2027", dt.datetime(2027, 1, 13, 8, 30, tzinfo=ET),
               "bls.gov/schedule/news_release/cpi.htm, read 2026-12-02 by the operator in a browser")
+    assert macro_family(fomc) == "FOMC" and macro_family(cpi) == "CPI"
     assert _source_problem(fomc, read_on) is None
     assert _source_problem(cpi, read_on) is None
     wrong_day = row("CPI Jan 2027", cpi.when,
                     "bls.gov/schedule/news_release/cpi.htm, read 2026-11-20 by the operator")
     assert "does not carry its own read date" in _source_problem(wrong_day, read_on)
-    jobs = row("jobs report Jan 2027", dt.datetime(2027, 1, 8, 8, 30, tzinfo=ET),
-               "bls.gov/schedule/news_release/empsit.htm, read 2026-12-02 by the operator")
-    assert "no read date is recorded" in _source_problem(jobs, read_on)
+    unlisted = row("quarterly note Jan 2027", dt.datetime(2027, 1, 8, 8, 30, tzinfo=ET),
+                   "bls.gov/schedule/news_release/empsit.htm, read 2026-12-02 by the operator")
+    assert macro_family(unlisted) == "other macro", "the 'no entry' family must be one no map holds"
+    assert (2027, "other macro") not in _READ_ON
+    assert "no read date is recorded" in _source_problem(unlisted, read_on)
+
+
+def test_the_two_day_read_test_raised_when_the_bls_rows_landed(monkeypatch):
+    """DATA-4 review note N1: the day a person adds the 2027 BLS rows they also add
+    ``(2027, "CPI")`` and ``(2027, "jobs report")`` to the real ``_READ_ON`` map, which is the
+    instruction the map's own comment gives. The test above built its map as
+    ``{**_READ_ON, ...}`` and used the 2027 jobs report as its "no read date is recorded" case,
+    so on that day the case had a date, ``_source_problem`` returned ``None`` and the test died
+    with ``TypeError: argument of type 'NoneType' is not iterable`` instead of passing. A test
+    that goes red on the very edit the repository asks for punishes the person doing it.
+
+    This puts those two entries in the real map, as the edit will, and runs the test again.
+    """
+    monkeypatch.setitem(_READ_ON, (2027, "CPI"), "2026-12-02")
+    monkeypatch.setitem(_READ_ON, (2027, "jobs report"), "2026-12-02")
+    test_rows_of_one_year_read_on_two_days_are_both_honest()
 
 
 # The statement days of the Fed's 2027 calendar, as the Fed's page lists them
@@ -376,8 +405,15 @@ def test_the_2027_rows_block_no_time_before_27_jan_2027():
 
 
 def test_the_company_calendar_is_unchanged():
-    """The macro work must not have moved Tesla's own dates."""
-    assert len(TSLA_SCHEDULE) == 4
+    """The macro work must not have moved Tesla's own dates.
+
+    This pinned ``len(TSLA_SCHEDULE) == 4``. W3-CAL C3-1 added two unconfirmed Q1 2027 rows, and
+    every quarterly refresh adds one more, so a count would go red on each of them. What it
+    guarded is that the four rows of the 21 Nov 2026 list are still there, each by name, and that
+    the list holds company events only. Both are checked; the count is not."""
+    names = {e.name for e in TSLA_SCHEDULE}
+    assert {"Q3 2026 deliveries", "Q3 2026 earnings", "Q4 2026 deliveries",
+            "Q4 2026 earnings"} <= names
     assert {e.kind for e in TSLA_SCHEDULE} == {"earnings", "deliveries"}
     for e in TSLA_SCHEDULE:
         start, end = e.window()
