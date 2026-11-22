@@ -224,7 +224,10 @@ def deny_list() -> frozenset[str]:
 
 
 def is_denied(key: str) -> bool:
-    return key.startswith("long_term_") or key in deny_list()
+    """A key no shadow tuning may name: every ``long_term_*`` key, everything in :func:`deny_list`, and (21 Nov 2026) every
+    ``*_enabled`` and ``*_mode`` key: the review never switches a strategy off or on and never moves a tier (his 19:44:20 ET
+    words: "Not stopping it"). A mode key is live-read, so a step of one would change what the bot does at once."""
+    return key.startswith("long_term_") or key.endswith(("_enabled", "_mode")) or key in deny_list()
 
 
 # ---------------------------------------------------------------------------- the clock and the file

@@ -248,8 +248,10 @@ def test_a_switched_off_strategy_was_switched_off_again():
     text = er.Hypothesis.line(h)
     assert "already OFF" in text and "SWITCH OFF" not in text and "set `" not in text
     assert lines["opening_drive"].action != "already_off"
-    # still on: no off line is written any more (21 Nov 2026, 19:44:20 ET); three losing sessions give a step
-    assert _lines(_samples(macd_rsi=losing))["macd_rsi"].action == "tighten"
+    # still on: no off line is written any more (21 Nov 2026, 19:44:20 ET); three losing sessions give a step aimed at the
+    # losses (or a keep that says why no side could be read: this sample has no `worst`), never an off line
+    on = _lines(_samples(macd_rsi=losing))["macd_rsi"]
+    assert on.action in ("tighten", "keep") and "last 3 traded sessions" in on.reason
 
 
 def test_a_strategy_in_act_mode_was_tuned_as_shadow():

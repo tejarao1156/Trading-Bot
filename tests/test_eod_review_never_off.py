@@ -45,7 +45,8 @@ def test_three_losing_sessions_with_no_trade_today_still_made_no_off_line():
 
 def test_an_enabled_key_was_on_the_shadow_allow_list():
     assert not [k for k in er.shadow_allow_list() if k.endswith("_enabled")]
-    assert er.is_denied("macd_rsi_enabled") and er.is_denied("opening_drive_enabled") and er.is_denied("signal_desk_enabled")
+    for key in ("macd_rsi_enabled", "opening_drive_enabled", "signal_desk_enabled", "macd_rsi_mode", "signal_desk_mode"):
+        assert er.is_denied(key), key                    # a tuning line may never name a switch or a tier
     assert set(er.PINNED_KEYS_THE_REVIEW_MAY_TUNE) == {"opening_drive_move_threshold"}
     assert set(er.LOOSER_SIGN) == er.shadow_allow_list(), "every allow-listed key has a looser direction, and no more"
 
