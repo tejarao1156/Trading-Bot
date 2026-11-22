@@ -19,6 +19,15 @@ names a module as `tbot.compute.long_term`, `tbot.risk.long_term_exits` or
 wrong (gap hunt RULES-5) are corrected in the Files lines. `tests/test_night_21_nov_claude_md_entries.py`
 fails if a cited `src/` file is missing.
 
+**Rollback orders of the night build (21 Nov 2026).** The revert orders that the wave-1 entries of the night build
+of 20-21 Nov state (G1 to G5) were tested on `c621dc5e`, the wave-1 head that went live. Wave 2 edits
+files that wave-1 commits created, so with wave 2 joined some of those orders conflict: take wave 2 out first,
+then these orders apply. Wave 2 comes out whole with the wave-2 rollback branch of its go-live record, or with
+`git revert --no-commit` of every commit that `git rev-list --no-merges c621dc5e..18cc8241 ^2505a1bd` lists, in
+that order (newest first); that leaves the tree of `c621dc5e` (`2505a1bd` is left out because `c621dc5e` already
+holds its change). The wave-2 entries' own orders were tested on the wave-2 join head.
+`tests/test_night_21_nov_claude_md_entries.py` applies every stated order.
+
 ---
 
 ## 1. Time and dates
@@ -75,7 +84,8 @@ fails if a cited `src/` file is missing.
   the two in the other order, conflicts. **Deployment:** restart the bot. The independent verifier's
   verdicts were NOT VERIFIED (a different item of this group, fixed) and then VERIFIED WITH NOTES; of this
   item it found one equivalent mutant (the weekend guard read on the UTC day) and no gap; its note 4 says
-  `test_the_fallback_judged_the_weekend_on_the_bars_own_eastern_day` cannot fail, because inside the session
+  test_the_fallback_judged_the_weekend_on_the_bars_own_eastern_day [renamed on 21 Nov 2026: see the
+  amendment at the end of this entry] cannot fail, because inside the session
   the UTC and the Eastern date are the same.
 
   Files: `src/tbot/data/bars.py`, `tests/test_bar_regular_session_follows_the_exchange_calendar.py`.
@@ -86,6 +96,14 @@ fails if a cited `src/` file is missing.
   `test_the_calendar_was_asked_once_per_day_not_once_per_bar`,
   `test_the_fallback_marked_a_weekend_bar_as_regular_session`,
   `test_a_calendar_failure_was_logged_once_per_date_not_once_per_bar`.
+
+  *Amended 21 Nov 2026 (wave 2, W2-MONEY M-8 (c), `d48947cf`; the W2-MONEY entry in section 4).* The test that
+  note 4 said cannot fail is renamed to what it checks:
+  `test_a_friday_evening_and_a_saturday_morning_bar_were_outside_the_fallback_window` (a Friday 21:00 ET bar,
+  02:00 UTC on Saturday, and a Saturday 10:00 ET bar are outside the fallback window).
+  `test_the_weekend_fallback_test_could_not_fail` shows why the old claim could not be tested: from 09:30 to
+  16:00 ET the UTC weekday and the Eastern weekday agree, for every minute of four days. The text above stays
+  as the record of 21 Nov; it gives the old name without its code marks, because no test of that name exists now.
 
 ## 2. Data honesty
 
@@ -721,6 +739,13 @@ fails if a cited `src/` file is missing.
   `tests/test_macd_rsi_watch_bars.py`; `test_the_watcher_lane_asked_for_a_symbol_other_than_tsla` is
   named after the mistake.
 
+  *Amended 21 Nov 2026 (wave 2, W2-PAGE P-15; the W2-PAGE entry in section 7).* "The page's shadow-symbol
+  machinery is unreachable and kept" no longer holds: it is deleted (the shadow trades, the 30-session tally
+  with its file cache, `shadow_params`, the `is_shadow` branches, `mwTotalsHtml`). `tbot.web.macd_rsi_watch_view`
+  no longer imports `SHADOW_SYMBOLS`, and the TSLA payload has no `totals`, `trades` or `shadow_params` key.
+  `SHADOW_SYMBOLS = ()` stays in `src/tbot/shadow_learning/compute/macd_rsi_watch.py`. The text above stays as the
+  record of 20 Nov.
+
 - **Loop timing, 20 Nov 2026: a line that names the step that made a cycle late (N2) and a time
   budget for the record-only steps after the tick (N3a); not locked to paper in code.**
 
@@ -807,6 +832,12 @@ fails if a cited `src/` file is missing.
   `test_the_watchdog_thread_was_never_started`,
   `test_a_hung_watcher_request_held_the_loop_for_minutes` (N3b, above).
 
+  *Amended 21 Nov 2026 (wave 2, W2-MONEY M-6; the W2-MONEY entry in section 4).* "Not built: the
+  `faulthandler` stall tracer (N2b, optional)" no longer holds: it is built. 25 s after the tick
+  (`TAIL_TRACE_AFTER_S`) `faulthandler` writes every thread's stack to stderr, once. It is cancelled when the
+  cycle ends, at the top of the next cycle and in the loop's `finally`. It does not bound a stall. The text
+  above stays as the record of 20 Nov.
+
 - **Small fixes of the night build, 20-21 Nov 2026 (G5 DATA: RULES-1, DATA-9, LINT-1, PG-P11, three
   canaries and two test repairs).** Text, a ledger column, the lint gate and tests. Group G5 DATA.
 
@@ -884,6 +915,11 @@ fails if a cited `src/` file is missing.
   `test_the_shipped_chain_read_held_one_request_at_a_time`,
   `test_the_suite_ran_in_a_world_the_bot_does_not`.
 
+  *Amended 21 Nov 2026 (wave 2, W2-LEARN; the W2-LEARN entry in section 5).* "The root-ruff test skips when
+  `python -m ruff` is not installed in the test interpreter" no longer holds: it FAILS and says how to fix it,
+  and it skips only with `TBOT_ALLOW_SKIP_ROOT_RUFF=1`, which says that nothing was checked. The canary of the
+  defaults now says in its docstring what it does not catch. The text above stays as the record of 21 Nov.
+
 - **Log lines that a reader parses (21 Nov 2026, a pointer).** Two readers of the bot's own log are new.
   The end-of-day review reads the drive recorder's "no row" INFO line and the Postgres mirror's failure
   lines from `logs/tbot.err.log` (`scripts/eod_review.py --log`; the review entry in section 5). The
@@ -892,6 +928,132 @@ fails if a cited `src/` file is missing.
   the same commit. `format_no_row_line` and `parse_no_row_line` (`src/tbot/learning/shadow.py`) round-trip
   the first; a guard test (`test_the_failure_formats_are_the_producing_codes`) reads the mirror's
   sentences from `src/tbot/storage/postgres.py` and `src/tbot/app.py`. **Not claimed:** that no other reader exists.
+
+  *Amended 21 Nov 2026 (wave 2, W2-MONEY M-4, GA-B1; the W2-MONEY entry in section 4).* A third kind of reader
+  is touched: the routine cycle notes (`ROUTINE_CYCLE_NOTES` and `ROUTINE_CYCLE_PATTERNS` in `src/tbot/engine.py`;
+  the page's `NORMAL_CYCLE_NOTES` is the same list) are no longer logged as `cycle error:`, about 364 lines a day,
+  so a count of those lines falls. The lines the data-quality monitor reads are unchanged.
+
+- **Schema v23: the recorded book says its part of the day and its scope, an unknown price stays unknown, a
+  logged URL has no query, and the shared Postgres gets the new tables at the first boot (W2-SCHEMA: S-0,
+  DATA-2, DATA-8, D7, 21 Nov 2026); record only; not locked to paper in code.** Group W2-SCHEMA of wave 2.
+
+  **The operator's words (Eastern time, copied from the session transcript on 21 Nov 2026).**
+  20 Nov 2026, 14:25:45 ET: "and all the gaps ou found in last 3 days add all and check later if any
+  fixed". 21:10:40 ET: "just do it, dont have to wait do reaseach and find all gaps". 22:06:19 ET:
+  "start implementation". 23:56:30 ET: "complete evetything dont ask for muy permission once agents are
+  free continue with remianing work". **Readings, said plainly.** (1) The first two messages are read
+  as the order to find every gap and add it to the plan. The gap hunt of that evening
+  (`docs/research/gap-hunt-2026-11-20/`) found the rows below, and he named none of them. (2) "start
+  implementation" is read as the go for the phase B rows of `docs/PLAN-2026-11-20-EVENING-BUILD.md`
+  only: the rows that need no word of his. The bot's reply of 22:07:49 ET said so. (3) His 23:56:30 ET
+  words are read as: go on with the rest of phase B and the second wave without asking; a change of a
+  paper setting still needs his word, one setting at a time (the bot's reply of 23:56:50 ET said so).
+  No gate was skipped: tests first, an adversarial review, a fix round, an independent verifier, then
+  the join.
+  **Wave 2 (21 Nov 2026).** This group is one of the five groups of wave 2: phase B rows that wave 1 did
+  not hold, built on 21 Nov and joined at `18cc8241` (wave 1 went live at `c621dc5e`). His words that day:
+  13:01:52 ET, "work in parallel and try completing all items"; 17:48:54 ET, "once all are done let me
+  know push everything is remote repo and let me know", and 17:49:05 ET, "dont start with other items";
+  23:33:15 ET, "continue and start on items now", then "go" (23:33:17 ET). (4) The 17:48 and 17:49 words
+  are read as: finish wave 2 (the join, the full suite, the go-live) and start nothing else; his words of
+  18:28:57 ET lifted the second for the wave-3 rows, not for this. (5) The 23:33 words are read as the
+  resume after his safe stop of 21:50 ET. He named no row of this group.
+  His words for the shared Postgres (RULES-10: the shared database is his decision), 21 Nov 2026, 19:00:26
+  ET: "Okay, I approve 1. For the second question, I didn't understand it. and 12. Okay, you can do it."
+  **Reading, said plainly:** "1" is line 1 of the list he answered: the new tables, the index and the
+  columns of wave 2 go to the shared Postgres. ("12" is the `macd_rsi_rsi_low` row: the amendment to the
+  five overrides in section 4.)
+
+  **What changes.** (1) S-0: one migration, `_migrate_v23` (`SCHEMA_VERSION` 23). Nine nullable columns with
+  no default on four tables that exist (`chain_summary` and `gex_levels`: `session_phase`, `book_scope`;
+  `news_item`: `first_title`, `first_published_ts`, `title_changed_at`; `macd_rsi_bar`: `best_outcome`,
+  `best_outcome_at`), and four new tables, local disk only (`shadow_prediction_also`, `signal_desk_silence`,
+  `big_move_record`, `big_move_coverage`; W2-RECORDS writes them, section 5). Nothing is backfilled: an old row
+  reads NULL. On a copy of the live ledger: 59 tables, 499,050 rows, 0.46 s, and only `schema_version` grew.
+  (2) DATA-2: `chain_summary`, `gex_levels` and every option-book row carry `session_phase` (`pre`, `session`,
+  `post` or `closed`, from the exchange calendar's own times and the Eastern date, at the instant the bot
+  RECEIVED the book, `src/tbot/data/session_phase.py`) and `book_scope` (`full` only when every symbol the
+  builder selected is in the book, else `partial`). NULL is unknown, never `full`: a source that never says,
+  a calendar that cannot answer, and every row written before v23. On the live ledger since 19 Nov the
+  phase separates 18 pre rows (median 443 contracts) and 9 closed rows (median 512) from 707 session rows
+  (median 1,155). (3) DATA-8: the option-book writer stores NULL for a `last` that is not a finite number
+  above zero (7,761 rows had stored the stand-in 0.0 as a price), and for a `last` that the Webull parse
+  built from the previous close (`OptionQuote.last_known` False). `OptionQuote.last` stays a float, so no
+  reader of a quote changes. `OptionQuote.delta_known`, `gamma_known` and `theta_known` (`bool | None`, None
+  by default, never True by default: a failed Nasdaq solve is not a measurement) say that the vendor
+  published a finite number; three columns at the end of the option-book schema. (4) D7: the line written
+  when a permanent redirect is adopted, and the 403 hold line, give scheme, host and path only
+  (`_loggable_url`; the live adopted target carried a key in its query). A logger filter on `httpx` and
+  the five `httpcore` loggers runs every URL in a record through the same sanitiser. The httpx line stays,
+  because a session script counts it by host, path and status. (5) **The shared Postgres (join fix A,
+  `b0165a08`).** The build held v23 back from the shared database (`postgres.HELD_BACK_FROM_SHARED_DATABASE`,
+  his yes was not yet given). Since his yes the hold is empty (`HeldBack(frozenset(), frozenset())`); the
+  mechanism stays, and a test runs it with a hold that is not empty. **The first boot after the wave-2
+  restart creates 4 tables and 1 index in the shared Postgres** (`shadow_prediction_also`,
+  `signal_desk_silence`, `big_move_record`, `big_move_coverage`, `ix_shadow_prediction_also_day`) **and sends 9
+  ALTERs** (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`, nullable, no default: `chain_summary` 2, `gex_levels` 2,
+  `news_item` 3, `macd_rsi_bar` 2; the log line "mirror schema caught up: 9 column(s) added"), as every earlier
+  schema change did. Each ALTER changes metadata only and takes a brief lock on its table. A refused ALTER
+  does not stall the mirror: the row is copied without that column. The four new tables, `news_item` and
+  `macd_rsi_bar` are not row-mirrored; `gex_levels` rows are still never copied (no unique index there,
+  RULES-10).
+
+  **What no code reads yet, said plainly.** No reader reads `session_phase`, `book_scope` or the three greek
+  flags. Five readers take the first or the last row of a date and do not name the phase
+  (`app._measured_chain_gap_s`, `llm/jev_inputs`, `llm/daily_review_inputs`, `llm/gex_greeks_summary`,
+  `storage/premarket_call.gex_candidates`; the last one reads the newest `gex_levels` rows before 09:25,
+  which are pre-market books). A guard test lists every module that names the two tables (`INVENTORY`) and
+  fails on a new one. The flags do not mean the same thing across the book: `delta_known`, `gamma_known`
+  and `theta_known` mean "the vendor published it", while `iv_known` and `vega_known` mean "a real
+  measurement" (the quote overlay sets those two). So an overlaid delta on a Webull row that published none
+  is stored with `delta_known` False; a later reader must read `field_sources` together with the flag. One
+  research script reads the book's `last` (`scripts/replay_open_clocks.py`): for books recorded after this
+  change it reads NaN where it read 0.0 or the close.
+
+  **What the verifiers found.** Round 1: VERIFIED WITH NOTES, 23 of 23 mutants killed, no defect. Round 2 (the
+  hold and the log filter): VERIFIED WITH NOTES, 16 of 17 mutants killed. The survivor was a gap in the
+  tests: nothing pinned the hold on a reconnect. The join added that test
+  (`test_a_real_reconnect_resumed_the_schema_without_the_hold`); with the defect put back, it fails alone.
+
+  **Not claimed.** That no other logger writes a query string (the httpx line and this module's lines are
+  the ones found and pinned). That `book_scope` is useful in session: the warm tier is swept in slices, so
+  `full` may be rare, and it was not measured on the live builder (no network). That the live shared
+  Postgres answers as the repository's fake does: that `news_item` and `macd_rsi_bar` exist there is
+  assumed, because every earlier boot applied the whole `schema.sql`. The reconnect stage budget has 1.11 s
+  of room once the statements are sent (floor 1.0 s), so the next table added to `schema.sql` needs a wider
+  `STAGE_BUDGET_S`.
+
+  **Not locked to paper in code, said plainly.** The migration, the hold and the log filter have no settings
+  row, no `TBOT_*` variable and no profile test. They run on every profile and place nothing.
+
+  **Rollback.** No settings row. Each order was applied to a clean copy of the join head. The shared
+  Postgres alone: `b0165a08` (the hold comes back; it stops the statements not yet sent and does NOT remove
+  what a boot already created or added there). D7 alone: `ff971159 7ee650f1 3dffb292 687b9b77`. The whole
+  group with join fixes A and C, newest first: `a1d10aa9 b0165a08 ff971159 e9c4af09 7ee650f1 6f7b8535 0412b513
+  3b3a97bc 2ad586e8 3fb1a115 3dffb292 e153f0ae 409a9774 cfc619ca 229ce952 4e256f00 732eaebe 687b9b77 b83f2dc4`;
+  W2-RECORDS writes the four new tables, so take it out first. The migration is additive: a v22 binary reads
+  and writes a v23 ledger unchanged (every INSERT names its columns; the verifier ran it), and the new
+  columns and tables stay on disk. **Deployment:** before the restart, on the head that goes live:
+  `TBOT_V23_SOURCE_LEDGER=$HOME/.trading-bot/tbot.sqlite3 pytest tests/test_p21w2_migration_v23.py -k
+  live_ledger` (it migrates a copy; the source is opened read-only). Then restart the bot: its first boot
+  sends the statements above to the shared Postgres. Nothing to clear.
+
+  Files: `src/tbot/storage/schema.sql`, `src/tbot/storage/db.py`, `src/tbot/storage/postgres.py`,
+  `src/tbot/storage/history.py`, `src/tbot/storage/option_book.py`, `src/tbot/data/session_phase.py`,
+  `src/tbot/data/chain.py`, `src/tbot/data/webull_chain.py`, `src/tbot/data/webull_quotes.py`,
+  `src/tbot/data/fetch.py`. Tests: `tests/test_p21w2_migration_v23.py`,
+  `tests/test_p21w2_mirror_v23_first_boot.py`, `tests/test_data2_partial_books_were_stored_as_full.py`,
+  `tests/test_session_phase.py`, `tests/test_data8_unknown_last_and_greeks_were_stored_as_zero.py`,
+  `tests/test_an_adopted_redirect_logged_its_query_string.py`. Tests named after the mistake:
+  `test_a_ledger_from_v22_did_not_gain_the_wave_two_columns`, `test_the_v23_migration_ran_twice_changed_the_ledger`,
+  `test_a_new_column_was_not_added_to_an_existing_table`, `test_the_shared_postgres_got_v23_without_the_operators_yes`,
+  `test_the_released_boot_sent_the_nine_alters_and_the_creates`, `test_a_refused_alter_stalled_the_mirror`,
+  `test_a_partial_premarket_book_was_stored_like_a_full_one`, `test_a_reader_of_the_last_row_of_a_date_named_no_phase`,
+  `test_the_phase_used_the_utc_date_in_the_evening`, `test_an_unknown_last_price_was_stored_as_zero`,
+  `test_yesterdays_close_was_stored_as_a_last_trade`,
+  `test_a_greek_the_vendor_did_not_send_was_stored_as_zero_with_no_flag`,
+  `test_an_adopted_redirect_logged_its_query_string`, `test_httpx_logged_the_query_string_of_every_request`.
 
 ## 3. The model boundary
 
@@ -1882,6 +2044,10 @@ fails if a cited `src/` file is missing.
   read the same way: once, in `act` mode only, by a cycle's exit stage and by the exit-only pass.
   Nothing else here changes: the held reader, the 30 s bound, the 2 s stamp bound, the request
   window and the 900 s breaker are the same.
+  *Amended 21 Nov 2026 (wave 2, W2-MONEY PAPER-5; the W2-MONEY entry below in this section).*
+  `long_term_exit_snapshot` above is now `long_term_exit_snapshots`: one snapshot per open `long_term` lot, by
+  contract. The text above stays as the record of 17 Nov.
+
 - **`long_term` sells every lot the day it is bought (LONG-TERM-SAME-DAY, 18 Nov 2026), paper
   account only.** For paper `long_term` this supersedes the 27 Oct 2026 hold of "from 2 weeks to 1
   month, or more" (the LONG-TERM entry above; it stays as the record of what was built then and
@@ -2411,6 +2577,14 @@ fails if a cited `src/` file is missing.
   cost is not measured on the live host. A click, a `Sell` route and a request row are as before; the page
   and the route are unchanged.
 
+  *Amended 21 Nov 2026 (wave 2, W2-MONEY M-9 and W2-PAGE P-2; the W2-MONEY entry below and the W2-PAGE entry in
+  section 7).* Two statements of this entry change. (1) "Its `applied_at` is the clock of the cycle that noticed
+  the lot gone and can be before the click": `applied_at` is now the instant the resolution ran (the wall clock,
+  never earlier than the cycle's start or the request), not the time of the sale. (2) The cycle findings of the
+  known limits: the page now draws `EXIT NOT FILLING`, `EXIT NOT SENT`, `HELD READ:` and `HELD READ FAILED:`
+  from the newest cycle's errors, on the strip and under the lot's row. The text above stays as the record of
+  20 Nov.
+
 - **Restart seed, a bounded lock for the Sell lane, stale Sell requests, the entry order's quote record,
   a rule verdict beside a manual Sell and the R6 spread line (G2 MONEY, 20-21 Nov 2026); not locked to paper
   in code.** Group G2 MONEY. It amends "The Sell button sells within seconds" above (the dated amendment at
@@ -2566,6 +2740,12 @@ fails if a cited `src/` file is missing.
   `test_the_tier_helper_agrees_with_the_band_the_application_builds`,
   `test_a_manual_sell_left_no_trace_of_the_rules_verdict`,
   `test_the_effective_r6_line_was_not_on_the_boot_line`.
+  *Amended 21 Nov 2026 (wave 2, W2-MONEY M-2; the W2-MONEY entry below).* The second half of the "observed and
+  not changed" sentence of (1) is changed: `Engine._opened_on` no longer counts a CLOSED `long_term` lot in the
+  other proposers' `trades_today` or marks the day unmeasured (on the restart state of 19 and 20 Nov their
+  count goes from 7 to 0). `Engine._charge_discovered_entry` is not changed. The text above stays as the record
+  of 21 Nov.
+
 - **Five paper-only overrides that stood in force with no dated entry (CHART-GATE, DRIVE-TRIGGER, EXIT-FILL,
   MACD-RSI, SENSITIVITY-1102-NEWS; gap hunt RULES-4, written 21 Nov 2026), paper account only.** The gap
   hunt of 20 Nov found each of them live, each with a prod pin, and none with an entry in this file. This
@@ -2660,9 +2840,15 @@ fails if a cited `src/` file is missing.
   (+0.58 bp at 30 minutes, t +0.25; its exit on reversal -4.77 bp, t -1.68). The watcher that records
   TSLA's five-minute readings is the N13 entry; the lenient shadow dials of 18 Nov are the
   DESK-SHADOW-BAR and SHADOW-DAILY-TUNING entries. The values above are the built-in defaults. Paper runs
-  six lenient rows over them, set by hand on 18 Nov 2026 at 14:19 ET (`ACKNOWLEDGED_SHADOW_ROWS`):
-  `macd_rsi_rsi_low` 45, `macd_rsi_rsi_high` 55, `macd_rsi_adx_flat` 5, `macd_rsi_cooloff_min` 0,
-  `macd_rsi_last_signal_min` 385 and `macd_rsi_max_fires_per_day` 15.
+  six lenient rows over them (`ACKNOWLEDGED_SHADOW_ROWS`), set by hand on 18 Nov 2026 at 14:19 ET, one of them
+  moved on 21 Nov 2026: `macd_rsi_rsi_low` 44.3, `macd_rsi_rsi_high` 55, `macd_rsi_adx_flat` 5,
+  `macd_rsi_cooloff_min` 0, `macd_rsi_last_signal_min` 385 and `macd_rsi_max_fires_per_day` 15. `macd_rsi_rsi_low`
+  was 45 from 18 Nov 14:19 ET. His words of 21 Nov 2026, 19:00:26 ET, to line 12 of the list he answered (tighten
+  it from 45 to 44.3, shadow only, against the bot's advice: too little data, one trade): "Okay, I approve 1. For
+  the second question, I didn't understand it. and 12. Okay, you can do it." The row is set at the wave-2
+  go-live with `python -m tbot.storage.config_sync --set macd_rsi_rsi_low 44.3` (dry run first), which also bumps
+  `macd_rsi`'s parameter version; until it is set, the boot names the row at 45 as not acknowledged (INFO).
+  **Not claimed:** any effect. On 20 Nov none of the 23 signals ever recorded had an RSI between 44.3 and 45.
 
   **SENSITIVITY-1102-NEWS (2 Nov 2026).** His words, 2 Nov 2026, 10:52:28 ET: "Can you remove that news and
   just work on just the graphs?" and "we can ignore news for now". `news_cluster_enabled` has the built-in
@@ -2677,6 +2863,153 @@ fails if a cited `src/` file is missing.
   Files: `src/tbot/config.py`, `docs/chart-gate.md`, `docs/drive-trigger.md`, `docs/exit-fill.md`,
   `docs/macd-rsi.md`. Tests: `tests/test_night_21_nov_claude_md_entries.py`
   (`test_an_override_without_an_entry_was_pinned_to_other_values_than_the_entry_says`).
+
+- **Paper sells AT the exact target and stop (LONG-TERM-EDGE and LADDER-EDGE), R16 leaves a closed `long_term`
+  lot out, routine notes stop showing red, and five record and diagnostic fixes (W2-MONEY, 21 Nov 2026);
+  changes when paper sells, at the exact edge only; not locked to paper in code.** Group W2-MONEY of wave 2,
+  with the hunks H-M1, H7 and H-M12 (`479a4881`) and join fix E (`18cc8241`). It amends the G2 MONEY entry
+  above (M3(b), the "next money build") and the G3 review entry of section 5 (the float sentence).
+
+  **The operator's words (Eastern time, copied from the session transcript on 21 Nov 2026).**
+  20 Nov 2026, 14:25:45 ET: "and all the gaps ou found in last 3 days add all and check later if any
+  fixed". 21:10:40 ET: "just do it, dont have to wait do reaseach and find all gaps". 22:06:19 ET:
+  "start implementation". 23:56:30 ET: "complete evetything dont ask for muy permission once agents are
+  free continue with remianing work". **Readings, said plainly.** (1) The first two messages are read
+  as the order to find every gap and add it to the plan. The gap hunt of that evening
+  (`docs/research/gap-hunt-2026-11-20/`) found the rows below, and he named none of them. (2) "start
+  implementation" is read as the go for the phase B rows of `docs/PLAN-2026-11-20-EVENING-BUILD.md`
+  only: the rows that need no word of his. The bot's reply of 22:07:49 ET said so. (3) His 23:56:30 ET
+  words are read as: go on with the rest of phase B and the second wave without asking; a change of a
+  paper setting still needs his word, one setting at a time (the bot's reply of 23:56:50 ET said so).
+  No gate was skipped: tests first, an adversarial review, a fix round, an independent verifier, then
+  the join.
+  **Wave 2 (21 Nov 2026).** This group is one of the five groups of wave 2: phase B rows that wave 1 did
+  not hold, built on 21 Nov and joined at `18cc8241` (wave 1 went live at `c621dc5e`). His words that day:
+  13:01:52 ET, "work in parallel and try completing all items"; 17:48:54 ET, "once all are done let me
+  know push everything is remote repo and let me know", and 17:49:05 ET, "dont start with other items";
+  23:33:15 ET, "continue and start on items now", then "go" (23:33:17 ET). (4) The 17:48 and 17:49 words
+  are read as: finish wave 2 (the join, the full suite, the go-live) and start nothing else; his words of
+  18:28:57 ET lifted the second for the wave-3 rows, not for this. (5) The 23:33 words are read as the
+  resume after his safe stop of 21:50 ET. He named no row of this group.
+  **He was told before the merge.** His message of 21 Nov 2026, 18:15:10 ET pastes back the bot's summary of
+  W2-MONEY, which starts with "the exact-edge sales described above" (the bot's words, not his). His words of
+  18:28:57 ET: "Apart from it, whatever you have told, everything is good." **Reading, said plainly:** that is
+  one answer to a whole list; "it" is the rows he held in the same message (20, 46, 49, Q12, the VIX and 52),
+  none of them in this group. It is read as no objection to the exact-edge sale. He named no item.
+
+  **What changes.** (1) **M-1, LONG-TERM-EDGE.** `long_term_exits.decide` compared `(bid - entry) / entry >=
+  take_profit_fraction` and `<= -stop_fraction` in binary floating point: a fresh printed bid at exactly +15%
+  (8.00 paid, 9.20 bid gives 0.1499999999999999) or exactly -20% (6.40) was held until the next price on the
+  tick grid. On the 0.05 grid (entries $0.05 to $15.00) 6 of 15 exact +15% bids and 25 of 60 exact -20% bids
+  were missed. Both edges now compare to within `EDGE_TOLERANCE` (1e-9 of the fraction: about ten million
+  times the float error, about five millionths of a tick on a $50 premium). A bid one tick inside either edge
+  still holds. (2) **LADDER-EDGE.** `tbot.risk.exits.should_exit`, the exit of every lot that is not a
+  `long_term` lot (`opening_drive`, `macd_rsi`, `signal_desk`, an untagged news-path fill, a fill found at the
+  venue, a lot bought by hand and closed with Sell; the Strategy Lab and the rule-loop replay too), had the
+  same miss: a mark at exactly +50% (2.52 paid, 3.78) or a bid at exactly -25% held. On the 0.05 grid the live
+  target 0.50 missed 60 of 150 exact cases and the live stop 0.25 missed 29 of 75. It compares within its own
+  copy of `EDGE_TOLERANCE`, pinned equal to M-1's. **The sale at the edge is not always the same sale:** the
+  rung order is unchanged, so a bid on the edge that fell through to `long_term`'s SESSION_END (a must-fill
+  reason, a doubled concession) is now a TARGET or a STOP, on the shared ladder THETA gives way to TARGET or
+  STOP (the shared STOP is a must-fill reason), and at an exact +50% mark with a fresh bid the label is TARGET
+  where it was QUICK_PROFIT (the same offer). One tick past the edge it was already so. The page's trigger
+  price follows (hunk H-M1: `_trigger_cent` steps with `EDGE_TOLERANCE`). (3) **M-2, R16.** `Engine._opened_on`
+  counted a CLOSED `long_term` position in the other proposers' `trades_today` and in the "unmeasured day" rule,
+  because the `long_term_lot` hook answers for an open lot only. The engine now remembers `(contract, opening
+  fill instant)` of every `long_term` entry, live and from the ledger's `long_term_fills` view at boot, and
+  skips them, open or closed. An unreadable view seeds none, so closed lots count again (the older, stricter
+  reading). On the real restart state of 19 and 20 Nov the other proposers' count goes from 7 to 0.
+  (4) **M-4, GA-B1, partial.** `ROUTINE_CYCLE_NOTES` gains seven stems and `ROUTINE_CYCLE_PATTERNS` one
+  pattern (`macd_rsi: (call|put) signal <ISO key>: no order|not ordered|proposed`); the page's
+  `NORMAL_CYCLE_NOTES` and `NORMAL_CYCLE_PATTERNS` are the same lists (hunk H7; join fix E moved one pin). About
+  364 routine lines a day stop being logged as `cycle error:` and drawn red; real faults stay errors (no chain
+  snapshot, HELD READ, the entry filled nothing, a feed gap, a proposer's own exception). The chart-gate stem
+  is anchored on its veto words ("would have vetoed this"), because the closing "the drive goes ahead" is
+  shared with the "chart could not be read" note, which is a feed gap. **Partial, said plainly:** of the 368
+  minutes of 20 Nov that drew a red note, 130 still do; the drive's own account of a quiet minute ("chart
+  agrees ... and no contract", "... is inside the +/-0.15% threshold") stays red, because a stem on its words
+  would also hide a feed gap. (5) **M-5.** `ChainRouter(max_age_s=...)` takes the clamped
+  `max_chain_staleness_s` (300 s), not its own default of 1,200 s. With one fetcher the same book reaches the
+  marks either way (run, not only read); only the router's reported ceiling and its `beyond_ceiling` counter
+  move. (6) **M-6, N2b, a stall tracer.** 25 s after the tick (`TAIL_TRACE_AFTER_S`) `faulthandler` writes every
+  thread's stack to stderr, once; it is cancelled when the cycle ends, at the top of the next cycle and in the
+  loop's `finally`. It never raises. (7) **PAPER-1 (M-3).** A second write of an order already on file, with no
+  fill and the same event word, is the same fact: `record_order` returns True with one INFO line, where it
+  returned False and the hook logged a false ERROR (20 Nov, 11:43 ET). The hook logs ERROR only for an order
+  WITH fills and a WARNING for one without, and "a fill discovered" is not said for an order that filled
+  nothing. (8) **PAPER-5 (M-7).** The engine keeps one exit snapshot per open `long_term` lot
+  (`long_term_exit_snapshots`, by contract), and the parameter-candidate test runs on each lot (two lots were
+  open together on 5 of 15 entries on 19-20 Nov); the second lot's candidate row is written on the same cycle,
+  one microsecond later per lot already on the key, and never replaces another lot's row. R21's envelope counts
+  a lot the `long_term_lot` hook raised for (unknown is not zero; only on a fault, and only toward refusing).
+  (9) **PAPER-3 (M-9, 9a).** `order_events.payload_json` gains a `timing` object from the adapter's own clock
+  (`sent_at`, `terminal_at`, `rested_s`, `venue_status`, and for a cancel `cancel_requested_at` and
+  `cancel_cause`); a clock that fails cannot stop a cancel. **`occurred_at` stays the cycle's clock:** LEARN-3
+  pairs an order with its prediction row by it, inside 2 s (an end-to-end test). A Sell request's
+  `applied_at` is now the instant the resolution ran (never earlier than the cycle's start or the request), and
+  the page's text says so (hunk H-M12). (10) **M-8, tests only:** the four test gaps of the G2 verifier,
+  among them the RULES-8 weekend test (the amendment in section 1).
+
+  **What the verifier found.** VERIFIED WITH NOTES: no money-path defect. 83,490,998 `decide` calls and
+  4,560,164 `should_exit` calls: 11,087 differ, all at the exact edge by an integer oracle; none off the edge,
+  no sale above the edge changed, no sale turned into a hold, no false fire. On the real data 0 lots change sale
+  time or reason (4,028 recorded `long_term` bids, none exactly on an edge). No setting changed (117 constants
+  equal). Order sites at all three heads: `broker.submit(` 3 and `OrderIntent(` 2 in `engine.py`, 0 and 4 in
+  `app.py`. 27 of 28 mutants killed (one near-equivalent). Its note N1: six of the per-item revert lists of the
+  hand-off did not apply; the orders below are the verifier's and were tested again here.
+
+  **Not claimed.** Any edge: the effect is whether a lot sells one tick sooner at one price level. That GA-B1
+  is finished. That the stall tracer finds the cause of a stall or bounds one. That no other order can collide
+  in the ledger: a fill that arrives under a second key still fails and says so. Not built: `last_ask`, and the
+  extra `submitted` and `cancel_requested` event rows (readers that join on `order_id` with no `seq` filter
+  would count fills twice); the contract in the candidate table's unique key (a schema change); the give-back
+  and trend shadow dicts of `long_term` keep one lot each.
+
+  **Not locked to paper in code, said plainly.** `EDGE_TOLERANCE` (in each of the two modules),
+  `TAIL_TRACE_AFTER_S` and the note lists are module constants: no settings row, no `TBOT_*` variable, no prod
+  pin. A prod profile runs the same comparison on the shared ladder; `long_term` itself is held off on prod
+  (`LONG_TERM_PINNED`). No order site was added or moved.
+
+  **Rollback.** No settings row. Each order was applied to a clean copy of the join head. M-1: `f3eac7e4` (the
+  page's `long_term` trigger then shows the exact edge, where the float comparison may sell a tick later). LADDER-EDGE does NOT revert
+  alone: `src/tbot/web/api.py` imports `EDGE_TOLERANCE` from `tbot.risk.exits` since hunk H-M1, so `090b1360`
+  alone leaves the dashboard unable to import; take it out with the whole group. M-2: `0b16cb52 c73bd3b0`. M-5:
+  `78b039fd`. M-6: `b20865ad 01829dd7 87b6d859`. The ledger half of PAPER-1: `7aedca7b`. PAPER-5: `f0079f2a aaaf6f63
+  edc1eee5 f97bebed`. PAPER-3: `4f3ef613 aa4868c5 015ae7d8 edc1eee5 a527f5de 0decbae9` (`edc1eee5` serves PAPER-3,
+  PAPER-5 and M-4). M-4 and the `app.py` half of PAPER-1 have no clean order of their own. The whole group with
+  the hunks and join fix E, newest first: `18cc8241 479a4881 f0079f2a 9e81c647 b20865ad 4f3ef613 aa4868c5 996a7ac8
+  2d72eea7 edc1eee5 67c1a5e2 015ae7d8 a527f5de 0decbae9 782ff8a8 d48947cf aaaf6f63 f97bebed 273a1ba3 01829dd7
+  87b6d859 78b039fd 10cbe5ce 0b16cb52 c73bd3b0 5767e2e8 f5549f1e 090b1360 9060ab3c 9d8f8240 7aedca7b f3eac7e4`.
+  **Deployment:** restart the bot; nothing to clear. Tell the board owner: the routine notes stop being logged
+  as `cycle error:`, so a check that counts those lines sees fewer.
+
+  Files: `src/tbot/paper_trading/risk/long_term_exits.py`, `src/tbot/risk/exits.py`, `src/tbot/engine.py`,
+  `src/tbot/app.py`, `src/tbot/storage/trades.py`, `src/tbot/broker/webull.py`,
+  `src/tbot/learning/parameter_candidates.py`, `src/tbot/web/api.py` (H-M1, H7, H-M12),
+  `src/tbot/web/static/index.html` (H-M12). Tests: `tests/test_a_bid_at_exactly_the_target_missed_the_target.py`,
+  `tests/test_a_mark_at_exactly_the_ladder_target_missed_the_target.py`,
+  `tests/test_a_closed_long_term_lot_counted_as_a_trade_of_the_other_proposers.py`,
+  `tests/test_a_normal_cycle_note_was_drawn_red.py`,
+  `tests/test_the_router_ceiling_and_the_staleness_clamp_named_different_numbers.py`,
+  `tests/test_the_tail_stall_tracer.py`, `tests/test_a_cycle_that_raised_left_the_stall_tracer_armed.py`,
+  `tests/test_a_recovered_cancelled_entry_was_recorded_twice_and_raised_a_false_error.py`,
+  `tests/test_a_fill_less_order_not_recorded_said_the_book_held_fills_a_restart_would_lose.py`,
+  `tests/test_a_second_long_term_lot_overwrote_the_first_ones_exit_snapshot.py`,
+  `tests/test_the_candidate_test_read_another_lots_exit_inputs.py`,
+  `tests/test_an_order_row_carried_the_cycle_start_not_the_send_time.py`,
+  `tests/test_a_failed_clock_read_stopped_the_cancel_of_a_live_order.py`,
+  `tests/test_an_order_stamp_and_its_prediction_row_shared_one_clock.py`,
+  `tests/test_a_sell_request_showed_applied_before_it_was_requested.py`, `tests/test_p21w2_hunks_m1_page_trigger.py`,
+  `tests/test_p21w2_hunks_h7.py`, `tests/test_p21w2_hunks_m12_applied_at_text.py`. Tests named after the mistake:
+  `test_a_bid_at_exactly_plus_15_percent_missed_the_target`, `test_a_bid_at_exactly_minus_20_percent_missed_the_stop`,
+  `test_a_mark_at_exactly_the_ladder_target_missed_the_target`, `test_a_bid_at_exactly_the_ladder_stop_missed_the_stop`,
+  `test_a_closed_long_term_lot_counted_as_a_trade_of_the_other_proposers`, `test_a_real_fault_stayed_red_in_the_engine_list`,
+  `test_a_cycle_that_raised_left_the_stall_tracer_armed`,
+  `test_a_recovered_cancelled_entry_was_recorded_twice_and_raised_a_false_error`,
+  `test_a_second_long_term_lot_overwrote_the_first_ones_exit_snapshot`, `test_each_lot_fired_on_its_own_inputs`,
+  `test_an_order_row_carried_the_cycle_start_not_the_send_time`, `test_a_failed_clock_read_stopped_the_cancel_of_a_live_order`,
+  `test_an_order_stamp_and_its_prediction_row_shared_one_clock`, `test_a_sell_request_showed_applied_before_it_was_requested`,
+  `test_the_page_showed_a_long_term_trigger_a_cent_past_where_the_sale_fires`.
 
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders
@@ -3757,7 +4090,7 @@ fails if a cited `src/` file is missing.
   take_profit_fraction` in floating point, so a fresh bid exactly at +15% can miss the target (entry 8.00,
   bid 9.20 gives 0.1499999999999999); the bot then sells on the next tick up. It is carried to the next
   money build (the branch `ll/p21-w2-money` fixes it and is not in this join: edit this sentence the day it
-  joins).
+  joins). [It joined on 21 Nov 2026 in wave 2: see the amendment at the end of this entry.]
 
   **Not locked to paper in code, said plainly.** `EXIT_EARLY_GRACE_S`, `REFUSAL_DETAIL_CHARS` and the
   review's constants are module-level: no settings row, no `TBOT_*` variable, no prod pin. The review is a
@@ -3829,6 +4162,13 @@ fails if a cited `src/` file is missing.
   `test_a_what_if_net_was_shown_without_saying_before_fees`,
   `test_the_review_said_a_shadow_bar_needed_code`,
   `test_the_reading_said_before_the_window_after_the_close`.
+
+  *Amended 21 Nov 2026 (wave 2, W2-RECORDS R-6 and W2-MONEY M-1; the W2-RECORDS entry below and the W2-MONEY
+  entry in section 4).* Two statements no longer hold. (1) The test gaps named above are pinned: the calls and
+  the puts inside each named bucket of S-C4, an `expired` entry order counted as a cancel, the late edge of the
+  LEARN-5 window at 900 s, the `.rstrip(")")` of the mirror cause, and the three `note_confidence_no_row` calls
+  of H4 through the application. (2) The float miss of `long_term_exits.decide` is fixed (`EDGE_TOLERANCE`): a
+  bid exactly at +15% now sells. The text above stays as the record of 21 Nov.
 
 - **Learner fixes of the 20 Nov 2026 gap hunt (G4 LEARN, built the night of 20-21 Nov), record only except where stated;
   not locked to paper in code.**
@@ -3972,6 +4312,275 @@ fails if a cited `src/` file is missing.
   `test_the_long_term_series_break_was_written_nowhere_in_code`,
   `test_the_ten_info_lines_said_a_false_sentence`.
 
+  *Amended 21 Nov 2026 (wave 2, W2-LEARN; the W2-LEARN entry below).* Three statements of this entry no longer
+  hold. (1) Of the seven survivors of the verifier, the six gaps in what a test pins are now pinned (the two
+  LEARN-4 wires, the word `unknown`, the write lock around the order read, the inclusive 16:00:00 close of the
+  DATA-1 window, the value key of the once-per-boot memory). (2) `llm/param_council_inputs.py` now counts a
+  `long_term` day only from rows whose entry order filled, and only from the strategy's current parameter
+  version. (3) The tuner's reason now says how many what-if rows had no filled entry order. The text above
+  stays as the record of 21 Nov.
+
+- **Shadow records of wave 2: a MACD/RSI signal counted once, the attribution of a displaced desk what-if, why
+  a desk signal was silent, the first headline of a re-stamped news item, and a record of big fast moves
+  (W2-RECORDS: S-C8, F-19a, S-C7, DATA-3, PD-2, 21 Nov 2026); record only; not locked to paper in code.**
+  Group W2-RECORDS of wave 2, with hunk H9 (`8080dbd9`) and join fix D (`b8d30269`).
+
+  **The operator's words (Eastern time, copied from the session transcript on 21 Nov 2026).**
+  20 Nov 2026, 14:25:45 ET: "and all the gaps ou found in last 3 days add all and check later if any
+  fixed". 21:10:40 ET: "just do it, dont have to wait do reaseach and find all gaps". 22:06:19 ET:
+  "start implementation". 23:56:30 ET: "complete evetything dont ask for muy permission once agents are
+  free continue with remianing work". **Readings, said plainly.** (1) The first two messages are read
+  as the order to find every gap and add it to the plan. The gap hunt of that evening
+  (`docs/research/gap-hunt-2026-11-20/`) found the rows below, and he named none of them. (2) "start
+  implementation" is read as the go for the phase B rows of `docs/PLAN-2026-11-20-EVENING-BUILD.md`
+  only: the rows that need no word of his. The bot's reply of 22:07:49 ET said so. (3) His 23:56:30 ET
+  words are read as: go on with the rest of phase B and the second wave without asking; a change of a
+  paper setting still needs his word, one setting at a time (the bot's reply of 23:56:50 ET said so).
+  No gate was skipped: tests first, an adversarial review, a fix round, an independent verifier, then
+  the join.
+  **Wave 2 (21 Nov 2026).** This group is one of the five groups of wave 2: phase B rows that wave 1 did
+  not hold, built on 21 Nov and joined at `18cc8241` (wave 1 went live at `c621dc5e`). His words that day:
+  13:01:52 ET, "work in parallel and try completing all items"; 17:48:54 ET, "once all are done let me
+  know push everything is remote repo and let me know", and 17:49:05 ET, "dont start with other items";
+  23:33:15 ET, "continue and start on items now", then "go" (23:33:17 ET). (4) The 17:48 and 17:49 words
+  are read as: finish wave 2 (the join, the full suite, the go-live) and start nothing else; his words of
+  18:28:57 ET lifted the second for the wave-3 rows, not for this. (5) The 23:33 words are read as the
+  resume after his safe stop of 21:50 ET. He named no row of this group.
+  **Reading, said plainly.** Each item is a record or a report. None changes an order, a limit, a size, a
+  setting or a risk rule, and no learner reads any of them; only the end-of-day review does. PD-2 is listed
+  under C in plan row 25, and plan section 3 and row 44 say it needs no word of his: it was built as B.
+
+  **What changes.** (1) S-C8: `macd_rsi_bar.outcome` was the latest cycle's word, so a signal proposed and
+  then read `no-contract` was counted as blocked and as a trade. `best_outcome` is the furthest rung of
+  `OUTCOME_LADDER` and is never lowered; the Trades view's blocked block and the review's funnel count by it,
+  and a bar whose contract has a `macd_rsi` prediction row in its window is not listed as blocked. A row from
+  before v23 is read by its latest word. The blocked count can rise as well as fall: a `blocked:*` or
+  `no-contract` bar that is later `dropped:*` is now counted blocked, and a bar whose best word is `proposed`
+  with no row recorded is not listed. On the live ledger the blocked block went 6 to 5 on 20 Nov and 1 to 0
+  on 18 Nov. `best_outcome_at` is the wall clock of the write, and on a row from before v23 it is the time
+  of the first later write, not when the best was reached. (2) F-19a: `shadow_prediction` is unique on
+  `(cycle_at, occ_symbol)` and the desk writes last, so 37% of its what-if attempts lost their row to a
+  drive row. `shadow_prediction_also` keeps the displaced desk signal, its score and the holder. It is
+  attribution only: never graded, never joined into a count, and the key is not widened (a second graded
+  row would count one trade twice). The review's line counts the day's rows of the ten `*_below_bar`
+  signals (the first build said "0 what-if rows written" on days that had 110 and 105: verifier finding D2,
+  fixed). (3) S-C7: `silence_reason` says why each desk signal read nothing; the rule saying no and an
+  unknown reason (an unreadable chart, data not tradeable, a gamma read with no flip, a signal that raised)
+  are counted apart, one entry per signal per cycle, per day in `signal_desk_silence`. It is recorded only
+  while `signal_desk_shadow_bar_enabled` is true. The desk's intents, note and readings are byte for byte
+  the same with and without it (the verifier: 409,680 calls, 0 differences). (4) DATA-3: `news_item` keeps
+  `first_title` and `first_published_ts` beside the latest `title` and `published_ts`. `title_changed_at`
+  means "the item was re-sent changed", not "the headline changed": a stamp-only move sets it too; a
+  headline change is `first_title IS NOT NULL AND first_title != title`. (5) PD-2: `big_move_record`, once
+  per closed session from the stored 1-minute tape: a 5-minute move of at least 3 sigma (sigma from the
+  previous sessions' 1-minute returns, known before the open) or a 5% move in 30 minutes, with the next 30
+  minutes from the bar's close and what `long_term` did (closed trips and lots still open). One
+  `big_move_coverage` row per session (`ran`, `no_tape`, `write_failed`), so that a quiet day, a day the pass
+  did not run and a failed write are not the same empty day. A move inside a degraded window is labelled
+  `degraded` (an outage is not a market condition). Every closed session after the marker is made up,
+  oldest first, one per call, at most the last five; three failed attempts and a session is given up. Its
+  only caller is hunk H9 (`app.py`, a class-O step after the tick: 0.03 to 0.15 s a session).
+
+  **The marker that reached the live folder, said plainly.** On 21 Nov a file `big_moves_nightly.json`
+  appeared under the live `~/.trading-bot` (moved out by the coordinator). The cause: the pass fell back to
+  `~/.trading-bot` when a configuration had no `data_dir`, and three cycle tests built an `Application` on
+  `load_config(env={})` with the hunk applied and HOME not isolated. Which run wrote it is not proven. The
+  fallback is gone: the marker follows `config["data_dir"]` only, a configuration with no `data_dir` covers
+  nothing and writes nothing, and an autouse fixture in `tests/conftest.py` fails any test that writes the
+  marker under the real data folder (join fix D pins that the fixture is autouse).
+
+  **What the verifiers found.** Round 1: VERIFIED WITH NOTES, 43 of 44 mutants killed; two text defects on
+  real data (D1, D2), fixed. Round 2: VERIFIED WITH NOTES, 18 of 20 mutants killed (the two survivors are
+  gaps in the tests, the code is right); with H9 applied 1,114 passed, 0 failed over 60 files.
+
+  **Not claimed.** That a move predicts anything: the lead of the pump-and-dump study (a partial reversal,
+  about 19 bp) is post hoc on one regime, and PD-3 and PD-4 need his word. That a silent signal is a defect.
+  That the attribution row recovers the desk's sample: whether the displaced views differ from the kept
+  ones is not measured, and they are cycles in which another row, mostly the drive's, held the contract, so
+  the desk's graded record may leave that regime out. That two desk views on one contract in one cycle are
+  both attributed (the batch keeps the first). The sigma can come from one prior session
+  (`MIN_PRIOR_RETURNS` 380 is met by one session), while the text says the previous five. Every record is
+  one regime and under the floor of 30.
+
+  **Not locked to paper in code, said plainly.** PD-2 and its call have no setting, no `TBOT_*` variable and
+  no pin; a prod profile would run them. They write `big_move_record`, `big_move_coverage` and one marker
+  file, read the stored tape and the ledger, and only the review reads them. S-C7 runs only while the desk
+  what-if switch is on, which a prod profile pins off. None places an order.
+
+  **Rollback.** No settings row. Each order was applied to a clean copy of the join head. PD-2's call alone:
+  `8080dbd9` (hunk H9; the pass stops, and the writer guard and the dead-symbol guard then name its tables and
+  symbols). S-C7 stops with one row to set: `signal_desk_shadow_bar_enabled` false, then a restart (that also
+  stops the desk's what-if rows). The whole group with H9 and join fix D, newest first: `b8d30269 8080dbd9
+  c7c2ca68 51e52417 70f63bee 197c958c 61d60f0b 78fcafb5 78762600 4f884e71 39c849ed 67eaf58e cdd93c19 42d9bd2b
+  8aab50cf 468f230d 31f2bb0d b28c67b6 3c978d93 bf57465e 90981c42 00a73e72 10dc3a17 87e3a59d 26eaa4aa`. The tables
+  stay on disk and nothing reads them. **Deployment:** restart the bot (H9 runs in the loop). Before it,
+  confirm that no `big_moves_nightly.json` is back under `~/.trading-bot`.
+
+  Files: `src/tbot/shadow_learning/storage/macd_rsi.py`, `src/tbot/web/trades_view.py`,
+  `src/tbot/research/eod_review.py`, `src/tbot/storage/shadow.py`, `src/tbot/learning/shadow.py`,
+  `src/tbot/storage/signal_silence.py`, `src/tbot/shadow_learning/research/lab_signals.py`,
+  `src/tbot/shadow_learning/compute/signal_desk.py`, `src/tbot/storage/news_store.py`,
+  `src/tbot/research/big_moves.py`, `src/tbot/storage/big_moves.py`, `src/tbot/app.py` (H9), `tests/conftest.py`.
+  Tests: `tests/test_macd_rsi_best_outcome.py`, `tests/test_desk_what_if_attribution.py`,
+  `tests/test_signal_desk_silence.py`, `tests/test_news_item_first_headline.py`, `tests/test_big_moves.py`,
+  `tests/test_big_moves_cannot_reach_the_live_desk.py`, `tests/test_p21w2_hunks_h9.py`,
+  `tests/test_what_if_funnel_no_row_calls.py`,
+  `tests/test_the_suite_never_writes_the_pd2_marker_to_the_real_data_dir.py`. Tests named after the mistake:
+  `test_one_macd_rsi_signal_was_counted_as_blocked_and_as_a_trade`, `test_the_last_cycle_overwrote_the_furthest_outcome`,
+  `test_a_desk_what_if_lost_its_attribution_to_a_drive_row`, `test_a_displaced_desk_row_was_graded_twice`,
+  `test_the_also_line_said_zero_what_if_rows_written_on_a_day_that_had_105`, `test_a_silent_signal_did_not_say_why`,
+  `test_an_unreadable_chart_was_counted_as_the_rule_saying_no`, `test_the_silence_record_changed_the_desk_decision`,
+  `test_a_restamped_item_kept_its_first_headline`, `test_a_big_fast_move_left_no_record`,
+  `test_a_move_inside_a_degraded_session_was_recorded_as_a_market_event`,
+  `test_a_config_with_no_data_dir_fell_back_to_the_real_home`, `test_the_guard_fixture_was_not_autouse`,
+  `test_the_big_move_record_had_no_caller_in_the_application`, `test_the_big_move_record_reached_the_live_desk`.
+
+- **Every reader of `long_term_prediction` is listed and a new one fails the build, the go-live step that cuts
+  the `long_term` series at 19 Nov 2026 (GR-5), and five small learner fixes (W2-LEARN, 21 Nov 2026); record
+  only, except the one ledger row of GR-5; not locked to paper in code.** Group W2-LEARN of wave 2.
+
+  **The operator's words (Eastern time, copied from the session transcript on 21 Nov 2026).**
+  20 Nov 2026, 14:25:45 ET: "and all the gaps ou found in last 3 days add all and check later if any
+  fixed". 21:10:40 ET: "just do it, dont have to wait do reaseach and find all gaps". 22:06:19 ET:
+  "start implementation". 23:56:30 ET: "complete evetything dont ask for muy permission once agents are
+  free continue with remianing work". **Readings, said plainly.** (1) The first two messages are read
+  as the order to find every gap and add it to the plan. The gap hunt of that evening
+  (`docs/research/gap-hunt-2026-11-20/`) found the rows below, and he named none of them. (2) "start
+  implementation" is read as the go for the phase B rows of `docs/PLAN-2026-11-20-EVENING-BUILD.md`
+  only: the rows that need no word of his. The bot's reply of 22:07:49 ET said so. (3) His 23:56:30 ET
+  words are read as: go on with the rest of phase B and the second wave without asking; a change of a
+  paper setting still needs his word, one setting at a time (the bot's reply of 23:56:50 ET said so).
+  No gate was skipped: tests first, an adversarial review, a fix round, an independent verifier, then
+  the join.
+  **Wave 2 (21 Nov 2026).** This group is one of the five groups of wave 2: phase B rows that wave 1 did
+  not hold, built on 21 Nov and joined at `18cc8241` (wave 1 went live at `c621dc5e`). His words that day:
+  13:01:52 ET, "work in parallel and try completing all items"; 17:48:54 ET, "once all are done let me
+  know push everything is remote repo and let me know", and 17:49:05 ET, "dont start with other items";
+  23:33:15 ET, "continue and start on items now", then "go" (23:33:17 ET). (4) The 17:48 and 17:49 words
+  are read as: finish wave 2 (the join, the full suite, the go-live) and start nothing else; his words of
+  18:28:57 ET lifted the second for the wave-3 rows, not for this. (5) The 23:33 words are read as the
+  resume after his safe stop of 21:50 ET. He named no row of this group.
+  **Reading, said plainly.** GR-5 option A (the ledger row) was the plan's for the wave-1 go-live and was
+  moved to the wave-2 go-live (the go-live record of 21 Nov 15:36 ET). It is read as covered by the go of
+  22:06:19 ET: it changes no setting and no order, and it makes the counting readers do what two older
+  entries say they must ("must treat 19 Nov 2026 as a break").
+
+  **What changes.** (1) GR-5, the reader list. `tests/test_long_term_prediction_readers.py` holds
+  `REVIEWED_READERS`: every module under `src/` and `scripts/` that names the table, uses one of its
+  constants or calls a shared outcome function (`strategy_outcomes_since_version`, `compute_eligibility`,
+  `demotion_verdict`, `propose_nudge`, `prediction_table_for`, ...) is listed with its treatment of the
+  break, a sentence and the exact evidence the scan finds in it, with counts. A module not in the list, or
+  a listed module that gains or loses a read, fails the build until someone says what the new read does
+  across 19 Nov 2026. **What the scan cannot see:** a name built at run time (an f-string, a `.format` or
+  `%` template, a value read from a file or a setting), a `getattr` or `importlib` call with an argument
+  that is not a constant, a loop over `sqlite_master`, a reader outside `src/` and `scripts/` or in another
+  file type, and a read through a function that is not on the accessor list. It is a tripwire, not a proof.
+  (2) LEARN-2, text only: the docstring of `calibration._independent` no longer calls the window
+  `[resolved_at - holding_s, resolved_at)` exact (it can sit up to 57 minutes after the hold it measures);
+  how windows are counted is the operator's decision; no count moved, and a test pins today's counting.
+  (3) The tuner's "insufficient" reason says what it left out: `only 1 independent trade(s); needs 20 (2
+  what-if row(s) had no filled entry order and are not counted)`, from the same rows and window as the
+  count (`tier_promotion.strategy_unfilled_what_if_since_version`); an unreadable order ledger is said, with
+  no count. (4) The council's day count (`ProposalDoor`, `trading_days_spanned`) now makes, for `long_term`,
+  the two cuts the tuner makes: only rows whose entry order filled (LEARN-3) and only from the strategy's
+  current parameter version, by its own read-only SQL. Rows with an unreadable order ledger are `None`.
+  Advisory input only: the council gates nothing. (5) The pre-market call record no longer says "up 0 /
+  down 0 / unclear 0" for a social source that was OFF: the six `social_*` tallies are NULL unless a social
+  feed answered within the hour or a social cluster is in the window. No call, no `news_net` and no stratum
+  moves. (6) Suite changes: the root lint gate FAILS when ruff is missing from the test interpreter (a
+  declared dev dependency), and skips only with `TBOT_ALLOW_SKIP_ROOT_RUFF=1`, which says nothing was
+  checked; `tests/conftest.py` clears `config_sync._NAMED_ONCE` before and after every test (a reordered run
+  of the 34 files that read the log of `apply_overlay` failed once on it); the gaps the G4 and G5 verifiers
+  named are pinned (the two LEARN-4 wires, the word `unknown`, the write lock around the order read, the
+  16:00:00 close of the DATA-1 window, the value key of the once-per-boot memory, a FATAL server answer
+  through the full mirror).
+
+  **The go-live step (GR-5 option A): one ledger row, by hand, once, with the book flat.** `long_term` has no
+  `strategy_parameter_version` row, so every counting reader (the tuner, the promotion gate, the demotion
+  verdict the page and the council show, the model-proposed nudges) pools both regimes of 19 Nov 2026. The
+  row cuts them at the boot of 19 Nov 2026, 06:18:23 ET (11:18:23 UTC). Order: (a) run this step first,
+  before the go-live restart and before any `config_sync --set`; (b) no `--set` of `long_term_stop_fraction`,
+  `long_term_take_profit_fraction` or `long_term_target_dte` in the same go-live (a `--set` of a tunable key
+  also bumps the version, at its own instant); (c) if the script refuses, it writes nothing and names the
+  version it found: read `SELECT * FROM strategy_parameter_version WHERE strategy = 'long_term'`; a
+  `started_at` after the break means every counting reader already cuts later, which includes the break, so
+  write nothing and put one line in the go-live record; never insert a second row at the break by hand.
+  **Run it with the bot's own environment** (the `TBOT_DATA_DIR` the LaunchAgent sets): `load_config()` reads
+  the environment only, and with no `TBOT_*` set it opens `~/.trading-bot/tbot.sqlite3` (verifier note N3).
+  Print the path first in the same shell (`load_config()["sqlite_path"]`) and check that it is the live
+  ledger. The script, from the live checkout:
+
+  ```
+  PYTHONPATH=src .venv/bin/python - <<'PY'
+  import datetime as dt
+  from tbot.config import load_config
+  from tbot.learning import tier_promotion as tp
+  from tbot.storage.db import connect_configured, migrate
+
+  BREAK = dt.datetime(2026, 11, 19, 11, 18, 23, tzinfo=dt.UTC)
+  conn = connect_configured(load_config())
+  migrate(conn)
+  version, started = tp.current_parameter_version(conn, "long_term")
+  if started is not None and started >= BREAK:
+      raise SystemExit(
+          f"NOTHING WAS WRITTEN. long_term already has version {version}, started {started.isoformat()}: at or after the break, "
+          "so every counting reader already cuts at or after 2026-11-19T11:18:23Z. Read "
+          "SELECT * FROM strategy_parameter_version WHERE strategy='long_term' and follow HANDOFF 5.2.")
+  new_version = tp.bump_parameter_version(
+      conn, "long_term", now=BREAK,
+      reason="19 Nov 2026: R7 off for real-tier long_term buys (PAPER-LOSS-HALTS-OFF); "
+             "long_term sells the same day (LONG-TERM-SAME-DAY)")
+  print(new_version, tp.current_parameter_version(conn, "long_term"))
+  conn.close()
+  PY
+  ```
+
+  Expected output: `2 (2, datetime.datetime(2026, 11, 19, 11, 18, 23, tzinfo=datetime.timezone.utc))`. A second
+  run refuses and exits non-zero. ("HANDOFF 5.2" in the message is the W2-LEARN hand-off; this paragraph holds
+  the same steps.) On a copy of the live ledger the verifier's output was equal byte for byte and a second run
+  was refused; after the row, `long_term` reads 29 rows to 15, 17 independent windows to 7, and the council's
+  9 days to 2; every other strategy is unchanged. The go-live record says whether the step was done. **Not
+  claimed:** that any reader is cut before the row is written (they pool until then); the other `long_term`
+  outcome readers that do not touch this table (`recent_closed_trades` over `trade_postmortem`, the nightly
+  loop's replay); a label on the all-trades page for a window that spans the break.
+
+  **What the verifiers found.** VERIFIED WITH NOTES: 21 of 22 mutants killed (the survivor is a gap in the
+  tests of the scan, note N1); 14 of 14 planted reads the guard says it sees were caught, and of 11 it cannot
+  see, 9 are documented as unseen and 2 are not (note N2). Its D1: the settle patch for eight night-21 revert
+  orders did not finish two of them; the fix used is the paragraph "Rollback orders of the night build"
+  at the top of this file (those orders are tested on `c621dc5e`). The once-per-boot memory names a value only
+  the first time it is seen for a key (veto, off, veto again: the second veto is silent at INFO); no WARNING is
+  hidden by it.
+
+  **Not locked to paper in code, said plainly.** None of these has a setting or a pin. They read and record;
+  the GR-5 row is a ledger row that only cuts what the counting readers read. No order, exit, risk rule or
+  paper setting is touched.
+
+  **Rollback.** No settings row. Each order was applied to a clean copy of the join head. The tuner's reason:
+  `900f13f7`. The social tallies: `2fac18e6`. The docstring of LEARN-2: `7134d1f9`. The council's day count with
+  the two later edits of the reader guard: `e891f117 85519ceb 128ad004 5f1bafd7 f013fa99`. The whole group,
+  newest first: `e891f117 85519ceb 128ad004 5126d5ad 87424e19 f6881109 5f1bafd7 f013fa99 2fac18e6 900f13f7 d587001d
+  a3c07b03 bafbc50f b67eef86 edb9bb5e 7134d1f9 d36af843`. The GR-5 row is not code: removing it is a hand-written
+  statement on the ledger, not built and not tested here. **Deployment:** restart the bot (the tuner's reason,
+  the social tallies) and the sidecar (the council's day count; it is a separate process). Nothing to clear.
+
+  Files: `src/tbot/learning/tier_promotion.py`, `src/tbot/learning/parameter_tuner.py`,
+  `src/tbot/learning/calibration.py`, `src/tbot/compute/premarket.py`, `src/tbot/llm/param_council_inputs.py`,
+  `tests/conftest.py`. Tests: `tests/test_long_term_prediction_readers.py`,
+  `tests/test_long_term_outcomes_pooled_across_the_19_nov_break.py`,
+  `tests/test_the_independent_window_docstring_claimed_an_exact_window.py`,
+  `tests/test_the_tuner_reason_hid_the_unfilled_what_if_rows.py`,
+  `tests/test_the_council_counted_a_day_with_only_unfilled_rows_as_evidence.py`,
+  `tests/test_a_source_that_was_off_was_recorded_as_zero_social_clusters.py`,
+  `tests/test_the_root_ruff_check_was_not_clean.py`, `tests/test_a_row_named_in_one_test_was_still_remembered_by_the_next.py`,
+  `tests/test_a_fatal_server_answer_redialled_forever_through_the_full_mirror.py`. Tests named after the mistake:
+  `test_a_new_long_term_prediction_reader_was_not_reviewed`, `test_a_listed_reader_gained_a_read_nobody_reviewed`,
+  `test_long_term_outcomes_pooled_across_the_19_nov_break`, `test_a_long_term_version_with_no_row_pooled_both_regimes`,
+  `test_the_independent_window_docstring_claimed_an_exact_window`, `test_the_tuner_reason_hid_the_unfilled_what_if_rows`,
+  `test_the_council_counted_a_day_with_only_unfilled_rows_as_evidence`,
+  `test_a_source_that_was_off_was_recorded_as_zero_social_clusters`, `test_the_root_ruff_gate_skipped_without_ruff`,
+  `test_the_ruff_opt_out_left_the_suite_red`, `test_a_fatal_answer_redialled_through_the_full_mirror`.
+
 ## 6. Failure and resilience
 
 - **No single point of failure.** Every component has a defined degraded mode.
@@ -4038,7 +4647,8 @@ fails if a cited `src/` file is missing.
   `behind_rows` as the keyed lag when `behind_unkeyed_rows` is served, names the unkeyed tables, says
   STALLED, and draws `last_write_age_s`. The "Postgres storage" row of the features table
   (`src/tbot/web/api.py`) prints `behind_rows` only: hunk D5 of G5's hand-off adds the unkeyed rows to
-  it, and at the writing of this entry it is not applied.
+  it, and at the writing of this entry it is not applied. [Applied since 21 Nov 2026, wave 2: see the
+  amendment at the end of this entry.]
 
   **Not claimed.** That the mirror then never stalls: a dead network still stalls it, and the page now
   says so. That `connected` is evidence that a statement worked: a fresh dial reads connected before its
@@ -4071,6 +4681,11 @@ fails if a cited `src/` file is missing.
   `test_a_dropped_mirror_connection_was_redialled_every_cycle`,
   `test_a_statement_that_died_on_the_wire_left_the_link_in_place`,
   `test_a_table_missing_in_postgres_read_as_zero_rows_behind`.
+
+  *Amended 21 Nov 2026 (wave 2, W2-PAGE P-13, `a99d0a6c`; the W2-PAGE entry in section 7).* Hunk D5 is applied:
+  the "Postgres storage" row of the features table (`src/tbot/web/api.py`, `_mirror_unkeyed_clause`) adds the
+  rows of tables with no unique index that are never copied, with their names, from `behind_unkeyed_rows` and
+  `behind_unkeyed`, on the live row and on the not-connected row. The text above stays as the record of 21 Nov.
 
 ## 7. Interface
 
@@ -4274,6 +4889,123 @@ fails if a cited `src/` file is missing.
   `test_a_slow_refresh_read_as_page_not_current`,
   `test_a_held_read_failure_was_filed_as_nothing_worth_buying`.
 
+  *Amended 21 Nov 2026 (wave 2, W2-PAGE P-2 and W2-MONEY M-4; the W2-PAGE entry below and the W2-MONEY entry in
+  section 4).* Two statements no longer hold in full. (1) The page now draws the cycle findings
+  `EXIT NOT FILLING` and `EXIT NOT SENT` (red) and `HELD READ:` and `HELD READ FAILED:` (amber) from the newest
+  cycle's errors, under the lot's row and on the strip. (2) GA-B1 is built in part. The text above stays as the
+  record of 21 Nov.
+
+- **Dashboard honesty, wave 2 (W2-PAGE, 21 Nov 2026), display only.** A stuck exit is drawn, the blockers panel
+  leads with the gate `long_term` faces, one mark per lot, the Data tab says its age, the readiness verdict is
+  deflated for 16 configurations, the Switches page lists the string modes, and a tab not shown is read once a
+  minute. No new button, form, input, route, POST or request. Group W2-PAGE of wave 2.
+
+  **The operator's words (Eastern time, copied from the session transcript on 21 Nov 2026).**
+  20 Nov 2026, 14:25:45 ET: "and all the gaps ou found in last 3 days add all and check later if any
+  fixed". 21:10:40 ET: "just do it, dont have to wait do reaseach and find all gaps". 22:06:19 ET:
+  "start implementation". 23:56:30 ET: "complete evetything dont ask for muy permission once agents are
+  free continue with remianing work". **Readings, said plainly.** (1) The first two messages are read
+  as the order to find every gap and add it to the plan. The gap hunt of that evening
+  (`docs/research/gap-hunt-2026-11-20/`) found the rows below, and he named none of them. (2) "start
+  implementation" is read as the go for the phase B rows of `docs/PLAN-2026-11-20-EVENING-BUILD.md`
+  only: the rows that need no word of his. The bot's reply of 22:07:49 ET said so. (3) His 23:56:30 ET
+  words are read as: go on with the rest of phase B and the second wave without asking; a change of a
+  paper setting still needs his word, one setting at a time (the bot's reply of 23:56:50 ET said so).
+  No gate was skipped: tests first, an adversarial review, a fix round, an independent verifier, then
+  the join.
+  **Wave 2 (21 Nov 2026).** This group is one of the five groups of wave 2: phase B rows that wave 1 did
+  not hold, built on 21 Nov and joined at `18cc8241` (wave 1 went live at `c621dc5e`). His words that day:
+  13:01:52 ET, "work in parallel and try completing all items"; 17:48:54 ET, "once all are done let me
+  know push everything is remote repo and let me know", and 17:49:05 ET, "dont start with other items";
+  23:33:15 ET, "continue and start on items now", then "go" (23:33:17 ET). (4) The 17:48 and 17:49 words
+  are read as: finish wave 2 (the join, the full suite, the go-live) and start nothing else; his words of
+  18:28:57 ET lifted the second for the wave-3 rows, not for this. (5) The 23:33 words are read as the
+  resume after his safe stop of 21:50 ET. He named no row of this group.
+  The rows come from the live audit of the dashboard (`docs/research/ui-audit-2026-11-20.md`) and the gap hunt,
+  as the G1 entry above says. He named none of them.
+
+  **What changes, by what the reader now sees.** P-2: the page draws what the engine reports only as a cycle
+  finding, from the newest cycle's errors, on the strip and under the lot's row, each with its cycle time:
+  `EXIT NOT FILLING` and `EXIT NOT SENT` (red), `HELD READ:` and `HELD READ FAILED:` (amber); a shadow-mode held
+  read is not drawn. P-3: `/api/blockers` gains `long_term_gate` (the newest refusal of R6, R14, R15, R20 and R21,
+  and today's count, from the ledger) and the panel draws it first; the news funnel is labelled the shadow path;
+  the heading says other rules can refuse too. P-4: a refused chain read turns the header chip amber ("last read
+  refused (N of the last M)"), and the strip says "CHAIN READS REFUSED" when more than 2 of the last 10 session
+  cycles had none. P-5: the Webull held table and the mandate equity use the same dated mark as Positions
+  (`mark_source`, `mark_age_s`, `mark_stale`, `marked_at`); `/api/drawdown` is not repriced and says which marks
+  it used (`marks`). P-6: the Data tab says the chain's age ("STALE", "age unknown", never "live" for an old
+  book), why a flow value is missing (`flow.*_why`), and does not draw an expiry that has ended
+  (`chain.expired_hidden`). P-7: a MACD/RSI bar no longer reads `no-contract` beside its own shadow trade (the
+  `shadow` key on each `/api/macd_rsi` bar row, a read-time join). P-8: the Shadow tab's two totals say what each
+  counts and reconcile (`outage_rows_removed`, `removed_strategies`). P-9: the path table says "3 of 4 windows
+  right on direction" with the lots beneath, and a row under 30 windows draws no verdict colour. P-10: the
+  page's readiness verdict (`/api/learning` `readiness`) is judged at `len(promotion.ALL_PATHS)` trials (16 on 21
+  Nov), not one, and the row prints the z it used (`wilson_z`; "z = 2.948, widened for 16 configurations"). No
+  gate reads this number. P-11: a note under the path table says where a lesson's window is placed (LEARN-2).
+  P-12: the LLM history reads the same boards as the Daily review and Console tables (`*_from_board`). P-13: the
+  "Postgres storage" row adds the rows of tables with no unique index that are never copied (hunk D5 of G5's
+  hand-off: the mirror entry in section 6). P-14: `/api/switches` gains `modes`: the nine string modes, the four
+  strategy modes read from the LIVE tier, the legal values, what each does and the way back (`chart_gate_mode`:
+  `veto`; `long_term_mode` has none and says why). P-15: the shadow-symbol machinery of the MACD/RSI watch page
+  and view is deleted (the N13 entry's "later night"); `SHADOW_SYMBOLS = ()` stays. P-16: the routes drawn only on
+  the Shadow or LLM Council tab are read once a minute while that tab is not shown (every poll while it is), the
+  shown tab says how old its figures are, a hidden browser tab polls every 60 s, and one poll timer is armed at a
+  time. P-17: the cost-gate card draws the `long_term` R6 spread line the server computes (an unknown fraction is
+  drawn as unknown, never 0%). P-18: tests only (the G1 verifier's gaps).
+
+  **Tell the operator, because he has read these numbers for weeks.** The Shadow tab's "All time, modelled
+  picks" total no longer counts the removed `strategy_space` rows (7 rows on the 20 Nov figures); the path table
+  says "windows" where it said a fraction, and the Shadow glance table says "windows" where it said "trades";
+  the readiness row's first failure can change, because it is now deflated for 16 trials.
+
+  **What the verifier found.** VERIFIED WITH NOTES: no new control, form, POST, route or request; 21 of 22
+  mutants killed (the survivor is redundant text). Counts in `index.html` are the base's (`<button` 5, `<form`
+  1, `<input` 1, `method:` 3, `fetch(` 4, `addEventListener(` 1); `WRITE_ROUTES_EXCEPTED` is unchanged. Its notes:
+  N1, "default" still prints inside the boot value when no live tier was read; N3, a live-tier stamp in the
+  future draws a negative age; **N4, older and not changed here: `#accnotes`, the `#why-N` trade rows and `#lab`
+  draw some server strings without `esc()`**; N7, 236 files of the page group did not run in its time (the
+  wave-2 full suite runs them).
+
+  **Not claimed.** That a lot that cannot be sold is always drawn: a finding appears only on a cycle that wrote
+  it, only the newest cycle is read, and `exit_findings()` runs only inside `if acting.may_close`, so on a cycle
+  where the capability ladder forbids closing no finding exists. Three other stems the engine writes
+  (`MANUAL SALE`, `HELD ON A STALE BOOK`, `BOOK SHORT` in the cycle errors) are not drawn, and a test pins that.
+  That the poll is light: `strategy_boxes` (1.3 s) and `parameter_proposals` (0.8 s) are still read every poll
+  for Home. A trial count per strategy and per rule version (what a trial is, is his to define). That P-3 shows
+  `long_term`'s own R14 and R15 refusals: the record does not say which strategy those were for.
+
+  **Not locked to paper in code, said plainly.** The page has no switch and no profile check of its own; it
+  draws what the payloads serve, on every profile. Section 7's read-only rule stands.
+
+  **Rollback.** No settings row. Each order was applied to a clean copy of the join head. P-2: `e8f2e99b
+  db0f5fde`. P-10 with its label fix: `d27f8023 838cd23a`. P-13: `a99d0a6c`. P-15: `cdddad86`. P-16 with its two
+  fixes: `556b6113 02b281bc 730fd00c`. P-17: `6dd60641`. The whole group, newest first: `c8cabd29 6dd60641 3c400ccc
+  e8f2e99b f9a34668 556b6113 c9fc7fdf d27f8023 f6cc4a6a 02b281bc d6d7a49a 730fd00c cdddad86 6f2b544a 3ec1a46a b2efa708
+  ee9dc2bd a99d0a6c 838cd23a 445c6072 6ca06e67 74a2577b aecebf32 ac70dc83 abc76025 55d69920 db0f5fde`. Its first
+  commit, `2505a1bd` (G3's fixture patch), is NOT in it: wave 1 already holds the same change, so a revert of
+  `2505a1bd` takes out a fixture that `c621dc5e` has. **Deployment:** restart the bot (the payloads are served by
+  the bot's process); nothing to clear.
+
+  Files: `src/tbot/web/api.py`, `src/tbot/web/static/index.html`, `src/tbot/web/macd_rsi_watch_view.py`,
+  `scripts/verify_ui.py`, `scripts/dead_symbols_baseline.txt`. Tests: `tests/test_p21w2_stuck_exit_findings_page.py`,
+  `tests/test_p21w2_blockers_long_term_gate.py`, `tests/test_p21w2_refused_chain_reads_page.py`,
+  `tests/test_p21w2_one_mark_per_lot.py`, `tests/test_p21w2_data_tab_honesty.py`,
+  `tests/test_p21w2_macd_rsi_shadow_join.py`, `tests/test_p21w2_shadow_totals_reconcile.py`,
+  `tests/test_p21w2_path_table_sentences.py`, `tests/test_readiness_n_trials.py`, `tests/test_p21w2_path_window_note.py`,
+  `tests/test_p21w2_llm_history_reads_the_boards.py`, `tests/test_p21w2_postgres_row_unkeyed.py`,
+  `tests/test_p21w2_switch_string_modes.py`, `tests/test_p21w2_macd_watch_symbol_machinery_removed.py`,
+  `tests/test_p21w2_poll_load.py`, `tests/test_p21w2_effective_r6_line_on_switches.py`. Tests named after the mistake:
+  `test_an_exit_not_filling_finding_was_not_drawn_on_the_page`, `test_a_stuck_exit_row_line_was_drawn_as_markup`,
+  `test_the_blockers_panel_named_news_while_long_term_was_refused_by_r21`, `test_a_refused_chain_cycle_left_the_chip_green`,
+  `test_the_webull_held_table_priced_a_lot_off_the_cycle_while_positions_used_the_watch`,
+  `test_the_data_tab_said_live_for_a_42_minute_old_chain`, `test_a_macd_rsi_bar_said_no_contract_while_its_shadow_trade_was_open`,
+  `test_the_outage_count_was_the_whole_ledgers_and_not_the_signals_shown`, `test_a_direction_hit_rate_was_called_a_win_rate`,
+  `test_the_page_readiness_used_one_trial_while_the_promotion_gate_used_sixteen`, `test_a_widened_bound_was_labelled_wilson_95`,
+  `test_the_llm_history_said_no_data_for_a_reviewed_day`, `test_the_postgres_row_said_zero_behind_beside_a_table_never_copied`,
+  `test_the_switches_page_hid_the_string_modes`, `test_the_page_kept_symbol_machinery_production_no_longer_has`,
+  `test_a_hidden_tab_polled_55_routes_every_5_seconds`, `test_every_hide_and_show_left_another_poll_timer_running`,
+  `test_the_effective_r6_line_was_not_on_the_switches_page`.
+
 ## 8. Honesty
 
 - **Profit is never promised.** The objective is maximum expectancy under strict
@@ -4361,6 +5093,13 @@ fails if a cited `src/` file is missing.
   `test_a_forbidden_feed_kept_its_shared_hosts_turn_for_ever`,
   `test_a_seven_day_feed_was_polled_every_minute`, `test_stocktwits_shipped_enabled_with_no_reason`,
   `test_a_transient_403_blinded_a_tier_one_feed_for_fifteen_minutes`.
+
+  *Amended 21 Nov 2026 (wave 2, W2-SCHEMA D7 and W2-LEARN; their entries in sections 2 and 5).* Two statements no
+  longer hold. (1) The adopted address is no longer logged with its query string: the adoption line and the 403
+  hold line give scheme, host and path only, and so does the request line of httpx. (2) With StockTwits off, the
+  pre-market call record's `social_up`, `social_down` and `social_unclear` are NULL (unknown), not 0, unless a
+  social feed answered within the hour or a social cluster is in the window. The text above stays as the record
+  of 21 Nov.
 
 ---
 
