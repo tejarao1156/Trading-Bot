@@ -1262,6 +1262,12 @@ class DashboardState:
     opening_drive_log: object | None = None
     """The persisted once-daily log, so the drive cannot fire twice in a day."""
 
+    learning_archive: object | None = None
+    """The learning archive (LEARNING-ARCHIVE, 22 Nov 2026), or ``None`` (a reporting process, or the switch off).
+
+    **Writer / cycle.** ``app.build`` assigns it once. **Reader / seen.** ``/api/resilience`` serves its ``status()`` as
+    ``learning_archive`` and the resilience panel draws one line from it. Read only here: the page cannot write the archive."""
+
     macd_rsi: dict | None = None
     """The MACD/RSI strategy's state as of its last cycle, or ``None`` before any cycle published.
 
@@ -3425,6 +3431,33 @@ def _public_lock_detail(seen: instance_lock.Peek) -> str:
     if sep:
         return f"could not be determined ([{tail})"
     return "could not be determined (the lockfile could not be read)"
+
+
+_LEARNING_ARCHIVE_SERVED = ("enabled", "names", "versions", "bytes", "quarantined", "newest_lessons_at", "newest_lessons_age_s",
+                            "newest_lessons_reason", "stale", "locked", "busy")
+"""The keys of the archive's own status the page may be given. NOT served: the folder's absolute path (it carries the operator's
+account name, and this page sits behind a public tunnel), the text of a last error (it can name a path) and the off-machine
+destination (a future path): the page gets ``off_machine`` as the word ``configured`` or ``None``, and ``broken`` as a bool."""
+
+
+def _learning_archive_status(state: Any) -> dict[str, Any] | None:
+    """What the page may be told about ``state.learning_archive``, or ``None`` when this process has no archive. Never raises."""
+    archive = getattr(state, "learning_archive", None)
+    if archive is None:
+        return None
+    try:
+        raw = archive.status()
+        if not isinstance(raw, dict):
+            return None
+        out: dict[str, Any] = {k: raw[k] for k in _LEARNING_ARCHIVE_SERVED if k in raw}
+        out["off_machine"] = "configured" if raw.get("off_machine") else None
+        out["broken"] = bool(raw.get("broken"))
+        last = raw.get("last_restore")
+        out["last_restore"] = ({"name": last.get("name"), "at": last.get("at"), "by": last.get("by")}
+                               if isinstance(last, dict) else None)
+        return out
+    except Exception:
+        return None
 
 
 def _data_dir_owner(state: DashboardState) -> dict[str, Any]:
@@ -13258,6 +13291,11 @@ def create_app(state: DashboardState) -> FastAPI:
             # `None` means the loop has not published one, which is "nobody has
             # checked" and is rendered as that, never as healthy.
             "mirror": getattr(state, "mirror_status", None),
+            # LEARNING-ARCHIVE (22 Nov 2026): what the locked, versioned archive of the learning state holds. `None` is "no
+            # archive in this process" (a reporting process, or the switch off), never "healthy". `stale` is true when the newest
+            # lessons.json version is older than the working file by more than five minutes. Read from the archive's own
+            # in-memory manifest: no file is opened on the request path.
+            "learning_archive": _learning_archive_status(state),
             "last_heartbeat": (state.last_heartbeat.isoformat()
                                if state.last_heartbeat else None),
             "idle_s": round(wd.idle_s, 1) if wd else None,
