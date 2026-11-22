@@ -1,0 +1,12 @@
+diff --git a/src/tbot/web/static/index.html b/src/tbot/web/static/index.html
+index 3743dd5b..319fff75 100644
+--- a/src/tbot/web/static/index.html
++++ b/src/tbot/web/static/index.html
+@@ -7688,6 +7688,7 @@ function globalAlerts(D){
+   const deadFeedStops=" What it stops: new entries (R9 refuses an order priced off a book older than its limit). "
+     +"A held long_term lot is sold only off a fresh printed bid of its own contract. When the chain has none, the bot "
+     +"sends one request for all held lots that need a quote, only while held_read_mode is act. "
++    +"A pause that began with timeouts alone does not stop that request. A pause that began with a rate limit (HTTP 429), a server error or a connection error still does. "
+     +"See \"A HELD LOT CANNOT BE SOLD NOW\" if a lot still has none.";
+   if(st&&st.market_open===true){
+     if(!mk||!mk.available)
