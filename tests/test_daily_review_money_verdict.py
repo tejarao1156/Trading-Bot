@@ -6,8 +6,8 @@ diffeent way."
 
 The first verdict (`worked`, `no_effect`) says whether the strategy TRADED. It is written once and does not move. A second verdict,
 `money_ok` or `money_lost`, is written once more, when its window closes: 5 clean sessions after the step went live, or until the next
-change of the same strategy is in force, whichever is first. `money_lost` = the trades after it lost money AND did no better per trade
-than before it (or nothing before). A `money_lost` step blocks its key and direction for the 10-session look-back.
+change of the same strategy is in force, whichever is first. `money_lost` = the trades after it lost money AND did worse per trade
+than before it (or nothing before). Equal per trade is not worse. A `money_lost` step blocks its key and direction for the 10-session look-back.
 
 Each test is named after the mistake it prevents.
 """
