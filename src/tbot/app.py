@@ -256,7 +256,11 @@ from tbot.risk.portfolio import (
     venue_parts,
     venues_disagree,
 )
-from tbot.risk.r17_report import report_earnings_blackout
+from tbot.risk.r17_report import (
+    next_report_sentence,
+    report_earnings_blackout,
+    same_day_scope_words,
+)
 from tbot.risk.rules import passes_liquidity
 from tbot.shadow_learning.compute.macd_rsi import MACD_RSI_CONFIDENCE
 from tbot.shadow_learning.compute.macd_rsi import STRATEGY as MACD_RSI
@@ -9075,11 +9079,14 @@ def _report_macd_rsi(config: dict, built_in: dict, rows: dict, env, *,
                     "It sells a lot in profit when RSI crosses "
                     f"{config.get('macd_rsi_rsi_exit')} or the histogram turns. "
                     "This is a decision to run the operator's rule on paper. ")
+                # R17-EVERY-REPORT (21 Nov 2026): built from the rule (`tbot.risk.r17_report`), never
+                # from a typed report date: this sentence named the 21 Oct 2026 report for a month.
                 r17 = (
-                    "Rule R17 guards the TSLA report of 21 Oct 2026, after the close. "
-                    "In full mode it refuses all orders from 19 to 22 Oct. "
-                    "In same-day mode (the paper default) it refuses only from 14:00 ET on 21 Oct "
-                    "until the report. The R17 boot line says which mode runs. "
+                    "Rule R17 is the event blackout. "
+                    "In full mode it refuses every new position inside an earnings window. "
+                    f"{same_day_scope_words()} "
+                    f"{next_report_sentence()}. "
+                    "The R17 boot line says which mode runs. "
                     "The bot records the signals and the refusals in both modes. ")
             else:
                 orders = (

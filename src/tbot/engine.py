@@ -4085,7 +4085,8 @@ class Engine:
     def flatten_window_min(self, now: dt.datetime) -> float:
         """The session-end flatten window in minutes before the close at ``now``: the exit
         ladder's own ``close_before_end_min``, lengthened by the release-aware rules
-        (:meth:`_rules_at`: 20 normally, 30 on the two days before a release). The one reading the
+        (:meth:`_rules_at`: 20 normally, 30 on the two days before a release and on the day of an
+        after-the-close release). The one reading the
         long-term exit (:func:`tbot.paper_trading.risk.long_term_exits.decide`) and the
         parameter-candidate test of it (``Application._build_long_term_candidate_context``) share,
         so a hypothetical ``long_term`` lot is sold at the minute the live lot would be
@@ -5105,7 +5106,7 @@ class Engine:
                             # LONG-TERM-SAME-DAY (18 Nov 2026): the flatten window in minutes
                             # before the close, from the SAME release-aware rules the shared
                             # ladder and the entry gate read (`_rules_at`: 20 normally, 30 on the
-                            # two days before a release; the close itself is the exchange
+                            # two days before a release and on the report day; the close itself is the exchange
                             # calendar's, so a half day flattens at 12:40). Never a literal.
                             close_before_end_min=self.flatten_window_min(now),
                         )

@@ -1325,7 +1325,8 @@ DEFAULTS: dict[str, Any] = {
     # "same_day" (the paper default): inside the earnings window (three days before the report
     # to one day after) R17 allows a new position EXCEPT on the report's own Eastern trading day
     # from 14:00 ET until the report time; and because the session-end flatten closes every lot
-    # the same day (15:40, 15:30 on the two days before a release), the "contract lives through
+    # the same day (15:40; 15:30 on the two days before a release and on the day of an
+    # after-the-close release), the "contract lives through
     # the report" half of R17 is lifted for those entries too. "full": today's R17 -- every new
     # position inside the window refused, and the spanning half applies. Deliveries and macro
     # windows are untouched by either. The operator, 19 Oct 2026: "Open R17 on paper, same-day
