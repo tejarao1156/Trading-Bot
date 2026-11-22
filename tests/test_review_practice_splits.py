@@ -361,3 +361,17 @@ def test_the_review_hid_how_many_splits_it_tried():
     assert "K = " in text and "split(s) tested" in text and "S7" in text and "S8" in text and "S9" in text
     assert ps.splits_tested(results) == len({r.sid for r in results})
     assert "PASS" in text and "no: " in text
+
+
+def test_a_dollar_window_and_a_basis_point_proxy_were_pooled_as_one_near_miss_stream():
+    """The desk's windows recorded under an OLDER, looser line are refused by the line now: a RECORDED near-miss stream in DOLLARS, preferred when
+    it has the minimum. Otherwise the RSI proxy (basis points) stands alone. The two are never added."""
+    older = [ps.Obs(DAYS[i], _at(DAYS[i], 10, 0), 40.4, 500.0, "C") for i in range(6)]             # above the 40 line, inside one step (40.7)
+    inputs = ps.SplitInputs(days=DAYS, desk_rsi=tuple(older), macd_bars=())
+    loose = {(r.sid, r.direction): r for r in ps.evaluate_splits("signal_desk", inputs, SETTINGS)}[("S7", "looser")]
+    assert loose.basis == "dollars" and loose.zone.n == 6 and loose.passed, (loose.basis, loose.zone, loose.failed)
+    bars = [_bar(DAYS[i], 5 * k, rsi=40.3, hist=0.1, hist_prev=0.1, adx=25.0, close=400.0 + (0.5 if k < 3 else 0.0) * k) for i in range(6)
+            for k in range(14)]
+    thin = ps.SplitInputs(days=DAYS, desk_rsi=tuple(older[:2]), macd_bars=tuple(bars))
+    loose2 = {(r.sid, r.direction): r for r in ps.evaluate_splits("signal_desk", thin, SETTINGS)}[("S7", "looser")]
+    assert loose2.basis == "bp", "two dollar windows are under the minimum: the proxy stands alone, in its own unit"

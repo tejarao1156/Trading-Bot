@@ -640,17 +640,21 @@ def _tighter_and_looser(spec: SplitSpec, settings: Mapping[str, Any], days: Sequ
         out.append(_no_stream(spec, "looser", "no near-miss stream is recorded for this split (the looser side of rule 4 reads the "
                                               "day's refusals instead)"))
     else:
-        near_all = list(near) + [o for o in extra_near if o.reading is not None and not GATES[key_l](o.reading, value)
-                                 and GATES[key_l](o.reading, value + er.LOOSER_SIGN[key_l] * ZONE_STEPS * step_size(key_l, value))]
-        if (extra_near and sweep is False) or sweep:
-            near_all = independent_obs(near_all)
-        hurdle = near_hurdle if extra_near else (UNDERLYING_COST_BP if spec.basis == "bp" else 0.0)
-        compare = taken if not extra_near else []                  # a bp proxy is never compared with dollars
+        dollar_near = independent_obs(near) if sweep else list(near)
+        ds = side_stats(dollar_near)
+        if not extra_near or (ds.n >= MIN_SIDE_WINDOWS and ds.sessions >= MIN_SIDE_SESSIONS):
+            # the windows the dial refuses NOW (recorded under an older, looser dial) are a RECORDED near-miss stream: preferred
+            near_all, hurdle, compare, basis_l, note_l = (dollar_near, UNDERLYING_COST_BP if spec.basis == "bp" else 0.0, taken, spec.basis, "")
+        else:
+            # else the stream recorded apart (the desk's RSI proxy, basis points). Dollars and basis points are never added: one or the other
+            loose_at = value + er.LOOSER_SIGN[key_l] * ZONE_STEPS * step_size(key_l, value)
+            near_all = independent_obs([o for o in extra_near if o.reading is not None and not GATES[key_l](o.reading, value)
+                                        and GATES[key_l](o.reading, loose_at)])
+            hurdle, compare, basis_l, note_l = near_hurdle, [], near_basis or spec.basis, near_note
         outcome = loosen_test(near_all, compare, days, hurdle=hurdle)
         new_l = er.next_value(key_l, value, "looser")
         reach_l = None if new_l is None else _reach_looser(key_l, float(new_l), near_all)
-        out.append(_result(spec, "looser", key_l, outcome, old=value, reach=reach_l, new=new_l, basis=near_basis or spec.basis,
-                           extra=near_note))
+        out.append(_result(spec, "looser", key_l, outcome, old=value, reach=reach_l, new=new_l, basis=basis_l, extra=note_l))
     return out
 
 
