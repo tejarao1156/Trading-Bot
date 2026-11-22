@@ -39,7 +39,8 @@ from tests.test_the_open_time_breaker import (
 )
 
 HELD_LINE = ("webull quotes: held request for %d symbol(s) sent through a timeout-only pause "
-             "(%.0fs of it left); only the held path counts its outcome")
+             "(%.0fs of it left); a timeout, a connection error or a server error is counted "
+             "on the held path only")
 
 
 class _Unclassified(Exception):
@@ -184,21 +185,58 @@ def test_a_429_from_the_scan_inside_a_timeout_pause_closed_nothing():
 @pytest.mark.parametrize("exc_factory", [_server_error, _Unclassified], ids=["5xx", "401"])
 def test_a_5xx_or_an_unclassified_pause_was_read_as_transient(exc_factory):
     """A pause opened by a 5xx or a 401 (or by a run that held one) is the venue answering and
-    refusing, not a slow host. The held read stays shut. A held request that meets one inside a
-    timeout pause makes it a full-cooldown pause and clears the flag."""
-    q, api, clock = _quotes(lambda n, c: None)
+    refusing, not a slow host. The held read stays shut."""
+    q, api, _clock = _quotes(lambda n, c: None)
     _scan_fail(q, _timeout(), _timeout(), exc_factory())
     assert q._open_transient is False and q.held_hold_reason() is not None
     assert q.held_snapshot(_symbols(1)) == {} and api.times == []
 
-    q, api, clock = _quotes(lambda n, c: exc_factory() if n == 1 else None)
+
+def test_a_held_401_in_a_timeout_pause_was_counted_by_the_shared_reader():
+    """A held 401 or an unclassified error is counted by the shared reader, as for any request (the
+    docstring of ``HELD_READ_THROUGH_TIMEOUT_PAUSE`` says so, S4): the run is a full-cooldown run
+    and the flag is cleared. Only a 5xx moved to the held path (see the next test)."""
+    q, api, clock = _quotes(lambda n, c: _Unclassified() if n == 1 else None)
     _three_timeouts(q)
     clock.t += 2.0
     assert q.held_hold_reason() is None
     q.held_snapshot(_symbols(1))
     assert q._open_transient is False
-    assert q._open_until - clock.t > 800.0, "the refusal was held only a short while"
+    assert q._open_until - clock.t > 800.0, "a held 401 was held only a short while"
     assert q.held_snapshot(_symbols(1)) == {} and len(api.times) == 1
+
+
+def test_a_held_503_in_a_timeout_pause_extended_the_shared_pause():
+    """S4 of the review of 22 Nov 2026. A held 503 five seconds into a 30 s timeout pause added about
+    870 s to the SHARED pause, marked the run as a full-cooldown run, and made every later failure of
+    the run a full cooldown. A held 5xx through a pause is the held path's alone: the shared count,
+    deadline, cut-off, ladder and marks do not move, the pause stays a timeout pause, and the held
+    read is quiet for ``WATCH_BACKOFF_S``. The scan's next timeout after the pause is the second
+    rung of the ladder (60 s), not a full cooldown."""
+    q, api, clock = _quotes(lambda n, c: _server_error() if n == 1 else None)
+    _three_timeouts(q)                                    # shared pause 30 s from t=100
+    clock.t += 5.0
+    before = _shared(q)
+    assert q.held_hold_reason() is None
+    assert q.held_snapshot(_symbols(1)) == {} and len(api.times) == 1
+    assert _shared(q) == before, "a held 503 moved the shared breaker"
+    assert q._open_transient is True and q.breaker_reason() is not None
+    assert q.held_hold_reason() is not None
+    assert q._watch_open_until - clock.t == pytest.approx(wq.WATCH_BACKOFF_S)
+    assert q.held_snapshot(_symbols(1)) == {} and len(api.times) == 1, "the held read asked again"
+    clock.t = 131.0                                       # the pause is over
+    _scan_fail(q, _timeout())
+    assert q._open_until - clock.t <= 61.0, "the scan's next timeout was a full cooldown"
+    assert q._open_transient is True
+
+
+def test_a_held_503_outside_a_pause_kept_todays_rule():
+    """The same 503 with the shared breaker CLOSED is not "through a pause": it goes to the shared
+    machinery exactly as before row 19 (HELD-WATCH-A)."""
+    q, _api, clock = _quotes(lambda n, c: _server_error() if n == 1 else None)
+    q.held_snapshot(_symbols(1))
+    assert q._failures == 1 and q._non_timeout_sources == {"snapshot"}
+    assert q._watch_open_until - clock.t == pytest.approx(wq.WATCH_BACKOFF_S)
 
 
 def test_a_probe_that_met_a_5xx_left_the_pause_marked_as_timeouts():
@@ -582,3 +620,151 @@ def test_the_heldread_change_added_a_request_site():
              and n.func.attr in {"get_option_snapshot", "get_snapshot", "list_option_contracts",
                                  "get_batch_history_bar"}]
     assert len(calls) == 8, [c.lineno for c in calls]
+
+
+# ============================================================ S5: what the INFO line says is true
+@pytest.mark.parametrize(("make", "on_held_path_only"), [
+    (_timeout, True), (_dns, True), (_server_error, True),
+    (_rate_limited, False), (_Unclassified, False),
+], ids=["timeout", "connection", "5xx", "429", "401"])
+def test_the_held_line_said_the_held_path_counts_every_outcome(make, on_held_path_only, caplog):
+    """The line says: "a timeout, a connection error or a server error is counted on the held path
+    only". That is true of exactly those three, and the line says nothing false about the others:
+    a 429, a 401 or an unclassified error is counted by the shared reader, as for any request. (The
+    first wording, "only the held path counts its outcome", was false for a held 429, 401 and 5xx.)"""
+    q, _api, clock = _quotes(lambda n, c: make() if n == 1 else None)
+    _three_timeouts(q)
+    clock.t += 5.0
+    before = _shared(q)
+    with caplog.at_level(logging.INFO, logger="tbot.data.webull_quotes"):
+        q.held_snapshot(_symbols(1))
+    said = [r.getMessage() for r in caplog.records if r.getMessage().startswith("webull quotes: held")]
+    assert said == [HELD_LINE % (1, 25.0)], said
+    assert "only the held path counts its outcome" not in said[0]
+    assert (_shared(q) == before) is on_held_path_only, \
+        f"the line is {'true' if on_held_path_only else 'silent'} for this kind, and the code differs"
+
+
+# ============================================================ S2: the held path's own backoff
+def _run_outage(monkeypatch, outage_s, total_s, *, constant=True, cycle_s=60.0):
+    """60 s cycles against a host that times out every request for ``outage_s`` seconds and then
+    answers. Each cycle: the scan asks as R4 does (three attempts settled in send order, one when the
+    count is already at the threshold) when its breaker lets it, then the exit stage's held read
+    asks when its gate lets it. A request costs 3 s while the host is down (the read timeout)."""
+    monkeypatch.setattr(wq, "HELD_READ_THROUGH_TIMEOUT_PAUSE", constant)
+    clock = _Clock(t=100.0)
+    state = {"healthy": False}
+    api = _Api(clock, lambda n, c: None if state["healthy"] else _timeout(), cost_s=3.0)
+    q = _reader(api, clock)
+    start = clock.t
+    held_at: list[float] = []
+    scan = 0
+    cycles: list[tuple[float, bool]] = []
+    recovered = None
+    worst_overhang = 0.0
+    while clock.t - start < total_s:
+        cycle_start = clock.t
+        if not state["healthy"] and cycle_start - start >= outage_s:
+            state["healthy"], recovered = True, cycle_start
+        if q.breaker_reason() is None:
+            for _ in range(3 if q._failures < 3 else 1):
+                scan += 1
+                sent = clock.t
+                if state["healthy"]:
+                    q._record_success("snapshot", forget=True, sent=sent)
+                else:
+                    clock.t += 3.0
+                    exc = _timeout()
+                    q.settle_snapshot_attempt(
+                        wq.SnapshotAttempt(1, sent, {}, exc, wq.classify_failure(exc)))
+                    if q.breaker_reason() is not None:
+                        break
+        shut = q.held_hold_reason() is not None
+        if not shut:
+            before = len(api.times)
+            q.held_snapshot(_symbols(1))
+            if len(api.times) > before:
+                held_at.append(cycle_start - start)
+        if q.breaker_reason() is not None and q._watch_open_until is not None:
+            worst_overhang = max(worst_overhang, q._watch_open_until - q._open_until)
+        cycles.append((cycle_start, shut))
+        clock.t = max(clock.t, cycle_start + cycle_s)
+        if recovered is not None and clock.t - recovered > 1200.0:
+            break
+    shut_after = 0
+    if recovered is not None:
+        for at, was_shut in cycles:
+            if at >= recovered:
+                if not was_shut:
+                    break
+                shut_after += 1
+    return {"held_at": held_at, "scan": scan, "shut_after_recovery": shut_after,
+            "worst_overhang": worst_overhang}
+
+
+def test_a_persistent_timeout_outage_sent_the_held_read_every_cycle(monkeypatch):
+    """The brief's planned test (section 6.1). Two hours of 60 s cycles, every request times out.
+    The held read asks about once for each shared pause: at most 12 requests in the first hour and
+    about 4 an hour after the first 20 minutes. The scan sends exactly what it sends with the
+    constant False (row 19 adds no scan request). And no pause of the held path outlasts the shared
+    pause it was opened in (S2: the held path climbed to 900 s and outlived the host's recovery)."""
+    on = _run_outage(monkeypatch, 10 ** 9, 7200.0, constant=True)
+    off = _run_outage(monkeypatch, 10 ** 9, 7200.0, constant=False)
+    first_hour = [t for t in on["held_at"] if t < 3600.0]
+    assert 1 <= len(first_hour) <= 12, on["held_at"]
+    assert len(on["held_at"]) - len(first_hour) <= 5, on["held_at"]
+    assert on["scan"] == off["scan"], "row 19 changed what the scan sent"
+    assert off["held_at"] == [], "the rollback still sent a held request into a pause"
+    assert on["worst_overhang"] <= 1e-6, (
+        f"a pause of the held path outlasted the shared pause by {on['worst_overhang']:.0f}s")
+
+
+@pytest.mark.parametrize("outage_s", [1200.0, 2400.0, 3000.0, 3600.0])
+def test_the_held_read_stayed_shut_after_the_host_was_back_longer_than_before_row_19(
+        monkeypatch, outage_s):
+    """S2 of the review of 22 Nov 2026: a 40-minute outage then a healthy host left the held read
+    shut 14 cycles ("watch breaker open (783s)") against 10 with the constant False ("breaker open
+    (543s)"), because held timeouts had climbed the watch ladder to 900 s. After the fix the read is
+    never shut for more cycles than the rollback leaves it, for any length of outage."""
+    on = _run_outage(monkeypatch, outage_s, outage_s + 1500.0, constant=True)
+    off = _run_outage(monkeypatch, outage_s, outage_s + 1500.0, constant=False)
+    assert on["shut_after_recovery"] <= off["shut_after_recovery"], (on, off)
+    assert on["scan"] == off["scan"]
+
+
+# ============================================================ N1: the straddle hold and the flag
+def test_a_straddle_hold_made_at_an_opening_was_marked_by_a_dead_line():
+    """N1 of the review. In ``_record_failure`` the straddle hold does not touch the flag: when it is
+    not an opening the flag is already False (a success cleared it), and when it IS an opening the
+    opening below sets the flag from its own cause. The line that cleared it was dead code, and the
+    comment that said the flag is "cleared at every straddle hold" was false."""
+    tree = ast.parse(Path(wq.__file__).read_text())
+    record = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
+                  and n.name == "_record_failure" and n.lineno > 2000)
+    straddle_if = next(n for n in ast.walk(record) if isinstance(n, ast.If)
+                       and isinstance(n.test, ast.Name) and n.test.id == "straddle")
+    touched = [n for n in ast.walk(straddle_if) if isinstance(n, ast.Attribute)
+               and n.attr == "_open_transient"]
+    assert touched == [], "the straddle branch writes the flag again (dead code)"
+    text = Path(wq.__file__).read_text()
+    assert "cleared at every straddle hold" not in text
+
+
+def test_a_straddle_hold_at_an_opening_disagreed_with_its_own_head(caplog):
+    """The straddle hold made at an opening is marked by the opening: a timeout run whose request
+    was sent before the cut-off and failed after it holds the breaker 15 s, the flag is True, the
+    log head says "consecutive timeouts", and the held read may go."""
+    q, _api, clock = _quotes(lambda n, c: None)
+    _three_timeouts(q)                                    # opening at 100, cut-off 1000
+    clock.t = 1002.0
+    with caplog.at_level(logging.WARNING, logger="tbot.data.webull_quotes"):
+        q._record_failure(_timeout(), 1, "snapshot", sent=999.0)
+    heads = [r.getMessage() for r in caplog.records if "not asking again for" in r.getMessage()]
+    assert heads and re.search(r"\d+ consecutive timeouts against", heads[-1]), heads
+    assert q._open_transient is True and q.held_hold_reason() is None
+    assert 0.0 < q._open_until - clock.t <= wq.STRADDLE_HOLD_S
+    q2, _api2, clock2 = _quotes(lambda n, c: None)
+    _three_timeouts(q2)
+    clock2.t = 1002.0
+    q2._record_failure(_server_error(), 1, "snapshot", sent=999.0)
+    assert q2._open_transient is False and q2.held_hold_reason() is not None

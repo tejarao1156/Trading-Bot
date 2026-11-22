@@ -654,16 +654,36 @@ followed two seconds later by a manual Sell priced off a quote 119 s old.
 
 **The rule.** :meth:`WebullQuotes.held_hold_reason` lets the read go while the shared deadline was
 set by an opening whose log head reads "N consecutive timeouts": no connection error (DNS, refused,
-reset: plan line 60), no 5xx, no 401, nothing unclassified, no 429. Everything else keeps today's
-rule and holds the read. The watch breaker still applies (3 held timeouts stop it for 30 s, then 60,
-120 ... 900 s). A held answer or a held timeout never touches the shared failure count, deadline,
-cut-off, ladder or marks, so R4's send-order counting and a 429's 900 s are what they were.
+reset: plan line 60), no 5xx, no 401, nothing unclassified, no 429, anywhere in the run that opened
+it (the kind of EVERY failure of the run counts, not only the last: a stale connection mark on
+another endpoint keeps the read shut). Everything else keeps today's rule and holds the read.
 
-**It sends MORE requests during a pause, not fewer:** one held request for each held read, and a held
-429 or 5xx meets the venue inside a 30 s pause and makes it about 900 s (today's rule for those
-kinds). Not locked to paper in code: a module constant, no settings row. It cannot act on a prod
-profile because :meth:`held_hold_reason` has ONE caller, ``HeldReader``, which is not built there
-(``HELD_READ_PINNED``). ``False`` is today's gate exactly; it is also the rollback, with a restart.
+**What the held request does to the breakers (S2 and S4 of the review of 22 Nov 2026).** A held
+answer never touches the shared failure count, deadline, cut-off, ladder or marks, so R4's
+send-order counting is what it was. A held TIMEOUT or connection error counts on the held path's own
+ladder (the watch breaker: 3 in a row, then 30 s, 60, 120 ... 900 s), and a hold it sets through a
+pause ends no later than that pause (:meth:`WebullQuotes._record_watch_failure`), so after the host
+is back the held read is never shut longer than it was before row 19 (the review's probe: a
+40-minute outage then a healthy host left it shut 14 cycles against 10 with the constant False,
+because the held path's own pause had climbed to 900 s and outlived the shared one). In a
+persistent outage the held read sends about one request for each shared pause (8 in the first 20
+minutes, 10 in the first hour, 14 in two hours), and the scan sends exactly what it sends without it.
+A held SERVER ERROR (5xx) through a pause is the held path's alone: it holds the held read for
+:data:`WATCH_BACKOFF_S` and does not extend the shared pause or mark the run. A held 429 is STOP, as
+for any request: it opens the shared pause for 900 s, for the scan, the watch and the held read. A
+held 401 or an unclassified error is also counted by the shared reader, as for any request: it makes
+the run a full-cooldown run (about 900 s, not 30 s) and every later failure of that run a full
+cooldown until the scan gets a full answer. **Residual, not fixed:** the held path's failure count
+survives an outage until a held or watch request is answered, so a watch timeout that comes before
+any answer re-opens the watch pause at the rung the outage climbed to (up to 900 s).
+
+**It sends MORE requests during a pause, not fewer:** one held request for each held read. A held
+request into a slow host blocks the exit stage for up to the reader's socket timeouts (2 s connect,
+3 s read) and for longer in theory, because those bound each socket operation and not the request
+(the N4 correction in CLAUDE.md section 2). Not locked to paper in code: a module constant, no
+settings row. It cannot act on a prod profile because :meth:`held_hold_reason` has ONE caller,
+``HeldReader``, which is not built there (``HELD_READ_PINNED``). ``False`` is today's gate exactly;
+it is also the rollback, with a restart.
 """
 
 WATCH_BACKOFF_S = 60.0
@@ -2168,8 +2188,10 @@ class WebullQuotes:
         self._cutoff: float | None = None
         # Row 19: True only while `_open_until` was set by an OPENING whose head reads "N consecutive
         # timeouts" (no connection error, no 5xx/401/unclassified, no 429). Set in `_record_failure`
-        # beside the deadline it describes, cleared at every other opening, every straddle hold and every
-        # success; a deadline set by hand reads False. `held_hold_reason` reads the two together under
+        # beside the deadline it describes, cleared at every other opening and every success; a straddle
+        # hold that is not an opening leaves it as it was (False: a success cleared it); a straddle hold
+        # that is an opening is marked by that opening, from its own cause. A deadline set by hand reads
+        # False. `held_hold_reason` reads the two together under
         # `_breaker_lock`. In memory only: a restart starts False.
         self._open_transient = False
         # When this breaker last recorded a failure (``_clock`` reading), so that
@@ -2482,8 +2504,10 @@ class WebullQuotes:
             # have sent, and a failure of one would re-arm the cut-off a cycle
             # late. The hold keeps them out; the next cycle's probe is the old
             # rule's own. When this failure also opens the breaker, the opening
-            # below sets its own (capped) deadline over this one.
-            self._open_transient = False             # a straddle hold is not a transient opening
+            # below sets its own (capped) deadline over this one. The flag is not touched here: a
+            # straddle hold that is not an opening only exists while the count is under the
+            # threshold, and a success (which cleared the flag) put it there; a straddle hold that IS
+            # an opening is marked by the opening below, from its own cause (N1 of the review).
             self._open_until = now + STRADDLE_HOLD_S
         if rate_limited or self._failures >= BREAKER_THRESHOLD:
             if not transient_open:
@@ -2997,7 +3021,8 @@ class WebullQuotes:
         self._watch_openings = 0
 
     def _record_watch_failure(self, exc: BaseException, n: int, source: str, *,
-                              sent: float | None = None) -> None:
+                              sent: float | None = None,
+                              through_pause: bool = False) -> None:
         """A watch request failed.
 
         A timeout or a connection error is transient and is the watch's alone: it counts toward
@@ -3005,9 +3030,25 @@ class WebullQuotes:
         shared breaker's failure count). Anything else is the venue answering and refusing, so
         the shared machinery decides -- and the watch itself then stays quiet for
         :data:`WATCH_BACKOFF_S`, so it cannot be the request that re-probes a refusing host.
+
+        ``through_pause`` is True for a held request that was sent while the shared breaker was
+        open (row 19: only a pause that timeouts alone opened lets one go). Two things differ then.
+        (1) A hold the failure sets on the watch ladder ends no later than the shared pause the
+        request was sent through (S2: a long outage drove the held path to 900 s, and it outlasted
+        the shared pause after the host was back). (2) A server error (5xx) is counted
+        on the held path only: it holds the held read for :data:`WATCH_BACKOFF_S` and does not
+        touch the shared count, the run's marks or the shared deadline (S4: one held 503 had added
+        about 870 s to a 30 s pause and made every later failure of the run a full cooldown). A 429,
+        a 401 and an unclassified error still go to the shared machinery, as for any request: a
+        429 means STOP, and an answer nobody can classify is the conservative case.
         """
         now = self._clock()
         kind = classify_failure(exc)
+        if through_pause and kind == FAILURE_SERVER:
+            log.warning("webull quotes: watch request for %d symbol(s) failed (%s: %s)",
+                        n, type(exc).__name__, self._redacted(exc))
+            self._watch_open_until = max(self._watch_open_until or 0.0, now + WATCH_BACKOFF_S)
+            return
         if kind in _TRANSIENT_KINDS:
             failures = self._watch_failures.get(source, 0) + 1
             self._watch_failures[source] = failures
@@ -3016,7 +3057,14 @@ class WebullQuotes:
                             n, type(exc).__name__, self._redacted(exc))
             if failures >= BREAKER_THRESHOLD:
                 cooldown = breaker_cooldown_s(True, self._watch_openings)
-                self._watch_open_until = now + cooldown
+                until = now + cooldown
+                if through_pause:
+                    # Never past the end of the shared pause the request was sent through (S2).
+                    # The ladder itself is not changed.
+                    shared_until = self._open_until
+                    until = min(until, max(now, shared_until if shared_until is not None else now))
+                    cooldown = until - now
+                self._watch_open_until = until
                 self._watch_openings += 1
                 log.warning("webull quotes: %d consecutive watch timeouts or connection errors "
                             "against %s (%s); the watch is not asking again for %.0fs. The chain "
@@ -3066,14 +3114,15 @@ class WebullQuotes:
             if hold_reason() is not None:
                 break
             batch = wanted[i:i + MAX_SYMBOLS_PER_REQUEST]
-            self._note_sent_through_a_pause(len(batch))
+            through_pause = self._note_sent_through_a_pause(len(batch))
             sent_at = self._clock()
             try:
                 resp = self._client().get_option_snapshot(batch, _CATEGORY)
             except Exception as exc:
                 # The scan's own source key, deliberately: a refusal recorded here must be
                 # forgotten by the scan's next answer, not stranded under a watch-only name.
-                self._record_watch_failure(exc, len(batch), "snapshot", sent=sent_at)
+                self._record_watch_failure(exc, len(batch), "snapshot", sent=sent_at,
+                                           through_pause=through_pause)
                 break
             self._record_watch_success("snapshot")
             try:
@@ -3093,21 +3142,26 @@ class WebullQuotes:
                     out[snap.quote.occ_symbol] = snap
         return out
 
-    def _note_sent_through_a_pause(self, n: int) -> None:
-        """One INFO line when a held request is about to go while the shared breaker is open: only
-        possible through the row-19 exemption (the watch's gate holds on any open breaker). The words
-        are chosen so no parser of the log reads them: no "consecutive", no "not asking again", no
-        "breaker", no 429 phrase (``tests/test_held_read_through_timeout_pause.py`` holds the list).
-        Never raises."""
+    def _note_sent_through_a_pause(self, n: int) -> bool:
+        """True when a held request is about to go while the shared breaker is open: only possible
+        through the row-19 exemption (the watch's gate holds on any open breaker). Writes one INFO
+        line then. The words are chosen so no parser of the log reads them: no "consecutive", no
+        "not asking again", no "breaker", no 429 phrase
+        (``tests/test_held_read_through_timeout_pause.py`` holds the list). The sentence says only
+        what is true for every kind of answer: a timeout, a connection error or a server error is
+        counted on the held path alone; a rate limit, an authorisation refusal or an unclassified
+        error is counted by the shared reader as for any request. Never raises; False on a fault."""
         try:
             until = self._open_until
             if until is None or not self._clock() < until:
-                return
+                return False
             log.info("webull quotes: held request for %d symbol(s) sent through a timeout-only pause "
-                     "(%.0fs of it left); only the held path counts its outcome",
+                     "(%.0fs of it left); a timeout, a connection error or a server error is counted "
+                     "on the held path only",
                      n, max(0.0, until - self._clock()))
+            return True
         except Exception:
-            pass
+            return False
 
     def watch_stock_snapshot(self, symbol: str) -> StockPrint | None:
         """The equity print for the watch, or ``None``. Never raises.
