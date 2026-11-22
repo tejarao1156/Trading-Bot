@@ -106,7 +106,7 @@ def _g(gate: str, status: str, note: str) -> GateNote:
 
 
 _COMMON_GATES = (
-    _g("R1-R21 risk engine", "replayed",
+    _g("R1-R22 risk engine", "replayed",
        "the live rule list, run by tbot.risk.rules.evaluate on the rule's own virtual book, "
        "an account recomputed for every candidate"),
     _g("R9 quote freshness", "replayed",
@@ -140,7 +140,9 @@ GATE_TABLES: Mapping[str, tuple[GateNote, ...]] = {
                                "overnight false flatten and rule rungs are added in rule code"),
         _g("earned confidence", "replayed", "long_term has no confidence gate"),
         _g("accuracy", "replayed", "long_term has no data-accuracy gate"),
-        _g("R20/R21", "replayed", "daily fires and capital envelope, from the book across nights"),
+        _g("R20/R21/R22", "replayed",
+           "daily fires, capital envelope and one side (no opposite-side lot while one is held), from the "
+           "book across nights"),
         *_COMMON_GATES,
     ),
     "opening_drive": (
@@ -326,7 +328,7 @@ class Plan:
 
     @property
     def order_tag(self) -> dict[str, str]:
-        """The order's ``meta``: R16's carve-out, R20 and R21 act only on a long_term order."""
+        """The order's ``meta``: R16's carve-out, R20, R21 and R22 act only on a long_term order."""
         return {"strategy": "long_term"} if self.is_long_term else {}
 
 

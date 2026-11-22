@@ -8,7 +8,7 @@ parts, so a replayed lot is managed and charged as a live one is:
 * the **exit ladder** (``ExitLadder``): decide on an observation, fill on the next, never carry
   a withdrawn exit; for a ``long_term`` rule the decision hook runs ``long_term_exits.decide``;
 * the **risk engine**, rule by rule, through ``_risk_verdict`` (the live rule list) with the order
-  tagged ``long_term`` for a long_term rule, so R16's carve-out, R20 and R21 act as live, and the
+  tagged ``long_term`` for a long_term rule, so R16's carve-out, R20, R21 and R22 act as live, and the
   account recomputed for EVERY candidate from the rule's own virtual book across nights;
 * the **fee schedule** (``round_trip_fees``) and the pessimistic fill: buy at the next
   observation's ask (never above the limit), sell at the bid, one contract a lot, displayed size
@@ -80,7 +80,7 @@ from tbot.risk.exits import (
     sellable_mark,
     too_late_to_open,
 )
-from tbot.risk.order import AccountState
+from tbot.risk.order import UNKNOWN_RIGHT, AccountState
 from tbot.risk.rules import RULES, RuleContext, evaluate
 from tbot.shadow_learning.compute import macd_rsi as macd_rsi_strategy
 from tbot.shadow_learning.rules import adapters, interpret
@@ -859,14 +859,31 @@ def _observe_rule(run: _Run, obs: inputs.Observation, view: interpret.View, trai
                            quote_dte=(quote.expiry - view.asof).days)
 
 
+def _open_right(lot: Lot) -> str:
+    """The option right of an open lot as R22 reads it: ``"C"`` or ``"P"``, else ``UNKNOWN_RIGHT``.
+
+    The live producer (``Engine._open_lot_right``) reads the right from the lot's OCC symbol and calls an
+    unreadable one unknown. A replayed lot carries the right of the recorded book row it was bought on, so this
+    reads that, case-folded, and calls anything else unknown. Unknown is not "no lot": R22 refuses every
+    ``long_term`` buy beside a lot whose side is unknown."""
+    right = lot.right.upper() if isinstance(lot.right, str) else None
+    return right if right in ("C", "P") else UNKNOWN_RIGHT
+
+
 def _account(run: _Run, now: dt.datetime, marks: dict[str, float],
              plan: interpret.Plan) -> AccountState:
-    """The account the live rules see for THIS candidate, from the rule's book across nights."""
+    """The account the live rules see for THIS candidate, from the rule's book across nights.
+
+    R21's cost and R22's sides come from the SAME lots (``run.open_lots``, the carried ones included), as the
+    live ``Engine._account_state`` fills them in one pass: a lot counts in both or in neither. A replay that
+    left the sides out made R22 pass every put beside the rule's own open call (L3-5, wave 3)."""
     held = run.held_cost()
     return run.book.account_state(
         now, marks,
         long_term_trades_today=run.fires_today if plan.is_long_term else 0,
         long_term_open_cost=sum(held.values()) if plan.is_long_term else 0.0,
+        long_term_open_rights=(frozenset(_open_right(lot) for lot in run.open_lots)
+                               if plan.is_long_term else frozenset()),
         held_cost_by_occ=held)
 
 
