@@ -10,7 +10,7 @@ from freezegun import freeze_time
 from tests.offline_support import load_tolerant_timeout
 from tests.page_escape_scan import unescaped_server_strings
 
-INDEX =Path(__file__).resolve().parents[1] / "src" / "tbot" / "web" / "static" / "index.html"
+INDEX = Path(__file__).resolve().parents[1] / "src" / "tbot" / "web" / "static" / "index.html"
 SCRIPT_RE = re.compile(r"<script[^>]*>(.*?)</script>", re.S)
 
 
