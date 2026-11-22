@@ -664,9 +664,12 @@ answer never touches the shared failure count, deadline, cut-off, ladder or mark
 send-order counting is what it was. A held TIMEOUT or connection error counts on the held path's own
 ladder (the watch breaker: 3 in a row, then 30 s, 60, 120 ... 900 s), and a hold it sets through a
 pause ends no later than that pause (:meth:`WebullQuotes._record_watch_failure`), so after the host
-is back the held read is never shut longer than it was before row 19 (the review's probe: a
+is back the held read is shut no more cycles than it was before row 19 (the review's probe: a
 40-minute outage then a healthy host left it shut 14 cycles against 10 with the constant False,
-because the held path's own pause had climbed to 900 s and outlived the shared one). In a
+because the held path's own pause had climbed to 900 s and outlived the shared one; modelled for
+outages of 20 to 120 minutes, with the host answering at once or with one slow answer first, and
+for flapping hosts: never more cycles shut than with the constant False; see the paragraph on the
+held path's climb below, which the clip alone did not cover). In a
 persistent outage the held read sends about one request for each shared pause (8 in the first 20
 minutes, 10 in the first hour, 14 in two hours), and the scan sends exactly what it sends without it.
 A held SERVER ERROR (5xx) through a pause is the held path's alone: it holds the held read for
@@ -674,9 +677,18 @@ A held SERVER ERROR (5xx) through a pause is the held path's alone: it holds the
 for any request: it opens the shared pause for 900 s, for the scan, the watch and the held read. A
 held 401 or an unclassified error is also counted by the shared reader, as for any request: it makes
 the run a full-cooldown run (about 900 s, not 30 s) and every later failure of that run a full
-cooldown until the scan gets a full answer. **Residual, not fixed:** the held path's failure count
-survives an outage until a held or watch request is answered, so a watch timeout that comes before
-any answer re-opens the watch pause at the rung the outage climbed to (up to 900 s).
+cooldown until the scan gets a full answer. **The held path's climb is forgotten when the host is
+back (fix round 2, verifier note 1).** The failure count and rung that held requests climbed through
+the pauses of an outage are reset when the option endpoint answers the scan
+(:meth:`WebullQuotes._record_success`, only if a held request went through a pause), or when a held
+or watch request is answered. Without it ONE timeout of the first request after an outage of 20
+minutes or more re-opened the held path's pause at the rung the outage reached (900 s) with the
+shared reader healthy, and a wanted held read was shut 13 to 15 of the next 20 cycles where the code
+before row 19 shut it 0 or 1; now it is shut no more cycles than with the constant False. Only the
+held path's own state moves: R4's counting, the deadline, the cut-off, the ladder and the marks do
+not. **Residual:** the climb survives an answer on the stock-print endpoint alone (the option
+endpoint is the one the held request asks), and a ladder the watch climbed on its own, with no held
+request through a pause, is left as it was.
 
 **It sends MORE requests during a pause, not fewer:** one held request for each held read. A held
 request into a slow host blocks the exit stage for up to the reader's socket timeouts (2 s connect,
@@ -701,16 +713,21 @@ asking once a minute, would have outlived. The scan's own next request is the pr
 def held_read_pause_words() -> str:
     """The clause the held-read boot line and the log say about which open pause stops the in-cycle
     held read, read from :data:`HELD_READ_THROUGH_TIMEOUT_PAUSE` so it stays true after the rollback
-    (S3 of the review of 22 Nov 2026). It names the held read's own pause and every kind of failure
-    that keeps the shared pause shut: a 401 and an unclassified error as well as a 429, a server
-    error and a connection error. Never raises."""
-    own = ("the held read's own pause is open (3 held timeouts in a row, then 30 s and longer")
+    (S3 of the review of 22 Nov 2026; completed in fix round 2). It names the held read's own pause
+    (it opens on timeouts of held OR watch requests, 3 in a row, then 30 s and longer, and a refused
+    held or watch request holds it 60 s) and every kind of failure that keeps the shared pause shut:
+    a 401 and an unclassified error as well as a 429, a server error and a connection error, and
+    the 15 s hold after a slow request. Never raises."""
+    own = ("the held read's own pause is open (timeouts of held or watch requests, 3 in a row, then "
+           "30 s and longer")
     if HELD_READ_THROUGH_TIMEOUT_PAUSE is True:
-        return (own + "; it ends no later than the shared pause the request went through), or the "
-                "shared pause is open and timeouts alone did not open it (a rate limit (HTTP 429), a "
-                "server error, a 401, a connection error or an unclassified error in the run that "
-                "opened it keeps the read shut)")
-    return own + "), or the shared pause is open, whatever opened it"
+        return (own + ", except that a hold set through a shared pause ends with that pause; a "
+                "refused held or watch request holds it 60 s), or the shared pause is open and "
+                "timeouts alone did not open it (a rate limit (HTTP 429), a server error, a 401, a "
+                "connection error or an unclassified error in the run that opened it, or the 15 s "
+                "hold after a slow request, keeps the read shut)")
+    return (own + "; a refused held or watch request holds it 60 s), or the shared pause is open, "
+            "whatever opened it")
 
 
 _TIMEOUT_TYPE_NAMES = frozenset({
@@ -2242,6 +2259,11 @@ class WebullQuotes:
         self._watch_failures: dict[str, int] = {}
         self._watch_open_until: float | None = None
         self._watch_openings = 0
+        # Row 19, fix round 2: True once a held request has been sent through a shared pause, until the
+        # option endpoint answers the scan or a held or watch request is answered. It says that the
+        # held path's failure count and rung were climbed by requests sent through a pause, which the
+        # scan's next option answer (the host is back) forgets (`_record_success`). In memory only.
+        self._held_through_pause = False
         # The wall clock, read for exactly two purposes: `BarFetch.requested_at`
         # (and the reopen time `bar_breaker_reason` prints), and the instant a
         # stock snapshot was read (`_stock_prints`, the open record). Never used
@@ -2571,6 +2593,19 @@ class WebullQuotes:
         self._failures = 0
         self._open_transient = False
         self._open_until = None
+        if source == "snapshot" and self._held_through_pause:
+            # Row 19, fix round 2 (verifier note 1). Held requests went through a pause of this run and
+            # climbed the held path's failure count and rung; the option endpoint has now answered the
+            # scan, so the host is back and that climb is forgotten. Left in place, ONE timeout of the
+            # first request after the outage re-opened the pause at the rung the outage reached
+            # (900 s) with the shared reader healthy, and a wanted held read was shut 13 to 15 of the
+            # next 20 cycles where the code before row 19 shut it 0 or 1. Only the HELD path's own
+            # state moves: R4's counting, the deadline, the cut-off, the ladder and the marks are not
+            # touched, and a ladder the watch climbed on its own (no held request through a pause)
+            # is left alone.
+            self._watch_failures.pop("snapshot", None)
+            self._watch_openings = 0
+            self._held_through_pause = False
         if forget:
             # Only the endpoint that answered forgets its escalation; another
             # endpoint that is still timing out keeps climbing toward the cap.
@@ -3039,6 +3074,8 @@ class WebullQuotes:
         self._watch_failures.pop(source, None)
         self._watch_open_until = None
         self._watch_openings = 0
+        if source == "snapshot":
+            self._held_through_pause = False
 
     def _record_watch_failure(self, exc: BaseException, n: int, source: str, *,
                               sent: float | None = None,
@@ -3135,6 +3172,9 @@ class WebullQuotes:
                 break
             batch = wanted[i:i + MAX_SYMBOLS_PER_REQUEST]
             through_pause = self._note_sent_through_a_pause(len(batch))
+            if through_pause:
+                with self._breaker_lock:
+                    self._held_through_pause = True
             sent_at = self._clock()
             try:
                 resp = self._client().get_option_snapshot(batch, _CATEGORY)

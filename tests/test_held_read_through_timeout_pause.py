@@ -732,6 +732,71 @@ def test_the_held_read_stayed_shut_after_the_host_was_back_longer_than_before_ro
     assert on["scan"] == off["scan"]
 
 
+def _recovery_then_one_timeout(monkeypatch, outage_min, offset=0.0, *, constant=True, wanted_cycles=20):
+    """The residual of the first fix round (verifier note 1). A timeout outage of ``outage_min``
+    minutes (starting ``offset`` s into a cycle), then the host answers; the FIRST watch tick after
+    the scan's first answer times out ONCE (an isolated slow answer: 3.6 percent of small batches
+    fail outside pauses, brief E7); then for ``wanted_cycles`` cycles the scan answers but the held
+    contract has no fresh chain quote (a warm-tier miss), so the held read is wanted with the shared
+    breaker CLOSED. Returns how many of those cycles the held read's gate shut, and the reasons."""
+    monkeypatch.setattr(wq, "HELD_READ_THROUGH_TIMEOUT_PAUSE", constant)
+    clock = _Clock(t=10_000.0)
+    state = {"down": True, "slow_once": False}
+
+    def script(n, c):
+        if state["down"]:
+            return _timeout()
+        if state["slow_once"]:
+            state["slow_once"] = False
+            return _timeout()
+        return None
+
+    api = _Api(clock, script, cost_s=3.0)
+    q = _reader(api, clock)
+    start = clock.t
+    recovered = injected = False
+    shut = wanted = 0
+    reasons: set[str] = set()
+    k = 0
+    while wanted < wanted_cycles and k < outage_min + 90:
+        clock.t = max(clock.t, start + k * 60.0)
+        state["down"] = clock.t < start + offset + outage_min * 60.0
+        if q.breaker_reason() is None:
+            for _ in range(3 if q._failures < 3 else 1):
+                sent = clock.t
+                if state["down"]:
+                    clock.t += 3.0
+                    exc = _timeout()
+                    q.settle_snapshot_attempt(
+                        wq.SnapshotAttempt(1, sent, {}, exc, wq.classify_failure(exc)))
+                    if q.breaker_reason() is not None:
+                        break
+                else:
+                    q._record_success("snapshot", forget=True, sent=sent)
+                    recovered = True
+        if recovered and not injected:
+            state["slow_once"], injected = True, True
+        if state["down"] or injected:
+            if injected:
+                wanted += 1
+            reason = q.held_hold_reason()
+            if reason is not None:
+                if injected:
+                    shut += 1
+                    reasons.add(reason.split(":")[1].split("(")[0].strip())
+            else:
+                q.held_snapshot(_symbols(1))
+        next_cycle = start + (k + 1) * 60.0
+        tick = clock.t + 5.0
+        while tick < next_cycle:                     # the watch, between cycles, every 5 s
+            clock.t = max(clock.t, tick)
+            if q.watch_hold_reason() is None:
+                q.watch_snapshot(_symbols(1))
+            tick += 5.0
+        k += 1
+    return shut, sorted(reasons)
+
+
 # ============================================================ S3: the sentence reads the constant
 @pytest.mark.parametrize("through", [True, False])
 def test_the_boot_clause_said_a_timeout_pause_does_not_stop_the_read_after_the_rollback(
@@ -743,14 +808,19 @@ def test_the_boot_clause_said_a_timeout_pause_does_not_stop_the_read_after_the_r
     monkeypatch.setattr(wq, "HELD_READ_THROUGH_TIMEOUT_PAUSE", through)
     words = wq.held_read_pause_words()
     assert "the held read's own pause is open" in words
+    # true for both values: the pause also opens on WATCH timeouts, and a refused request holds it 60 s
+    for must in ("timeouts of held or watch requests", "3 in a row", "30 s and longer",
+                 "a refused held or watch request holds it 60 s"):
+        assert must in words, must
     if through:
         for must in ("timeouts alone did not open it", "HTTP 429", "server error", "401",
-                     "connection error", "unclassified error"):
+                     "connection error", "unclassified error", "ends with that pause",
+                     "the 15 s hold after a slow request"):
             assert must in words, must
         assert "whatever opened it" not in words
     else:
         assert "whatever opened it" in words
-        assert "timeouts alone" not in words and "401" not in words
+        assert "timeouts alone" not in words and "401" not in words and "ends with that pause" not in words
     assert consumer_hits("webull quotes: the in-cycle held read is skipped when " + words) == []
 
 
@@ -806,3 +876,115 @@ def test_a_straddle_hold_at_an_opening_disagreed_with_its_own_head(caplog):
     clock2.t = 1002.0
     q2._record_failure(_server_error(), 1, "snapshot", sent=999.0)
     assert q2._open_transient is False and q2.held_hold_reason() is not None
+
+
+# ============================================================ the residual (verifier note 1)
+@pytest.mark.parametrize("outage_min", [20, 40, 60, 120])
+@pytest.mark.parametrize("offset", [0.0, 17.0, 43.0])
+def test_one_timeout_after_a_long_outage_shut_the_held_read_for_a_quarter_hour(
+        monkeypatch, outage_min, offset):
+    """The residual named in the first fix round bit (verifier note 1, 22 Nov 2026). The held path's
+    failure count and rung, climbed by held requests through the pauses of an outage, were reset only
+    by an ANSWERED held or watch request. After an outage of 20 minutes or more, ONE timeout of the
+    first watch tick after the host was back re-opened the pause at the rung the outage reached
+    (900 s) with the shared reader healthy: a wanted held read was shut 13 to 15 of the next 20
+    cycles where the code before row 19 shut it 0 or 1. Row 19 must never leave the held read shut
+    longer than before it: the cycles shut are no more than with the constant False."""
+    on, reasons = _recovery_then_one_timeout(monkeypatch, outage_min, offset, constant=True)
+    off, _ = _recovery_then_one_timeout(monkeypatch, outage_min, offset, constant=False)
+    assert on <= off, (f"the held read was shut {on} of 20 wanted cycles after a {outage_min}-minute "
+                       f"outage and one timeout, against {off} with the constant False: {reasons}")
+
+
+def test_a_scan_answer_that_closed_a_pause_the_held_path_went_through_left_its_ladder_climbed():
+    """The fix: when the scan's answer on the option endpoint closes a pause that held requests went
+    through, the host is back and the held path's failure count and rung are forgotten. R4's shared
+    state is what it is for a reader that got no held request (the twin), event for event."""
+    def scenario():
+        q, _api, clock = _quotes(lambda n, c: _timeout(), cost_s=3.0)
+        _three_timeouts(q)
+        return q, clock
+
+    held, clock = scenario()
+    twin, _twin_clock = scenario()
+    for _ in range(4):                                   # three held timeouts through the pause, then shut
+        held.held_snapshot(_symbols(1))
+        clock.t += 1.0
+    assert held._watch_failures == {"snapshot": 3} and held._watch_openings == 1
+    assert held._held_through_pause is True
+    clock.t = 400.0
+    _twin_clock.t = 400.0
+    for q in (held, twin):
+        q._record_success("snapshot", forget=True, sent=q._clock())
+    assert held._watch_failures == {} and held._watch_openings == 0, \
+        "the scan's answer left the held path's climbed ladder in place"
+    assert _shared(held) == _shared(twin), "the reset touched R4's shared state"
+    assert held.held_hold_reason() is None
+
+
+def test_a_scan_answer_forgot_a_watch_ladder_no_held_request_had_climbed():
+    """The reset is for the held requests that went through the pause. A ladder the WATCH climbed
+    (ticks with the shared breaker closed) is its own and survives a scan answer, as before row 19;
+    and so does one an answer on another endpoint (the stock print) could not speak for."""
+    q, _api, clock = _quotes(lambda n, c: _timeout(), cost_s=3.0)
+    for _ in range(3):
+        q.watch_snapshot(_symbols(1))
+        clock.t += 1.0
+    assert q._watch_failures == {"snapshot": 3} and q._watch_openings == 1
+    q._record_success("snapshot", forget=True, sent=q._clock())
+    assert q._watch_failures == {"snapshot": 3} and q._watch_openings == 1, \
+        "a scan answer reset a ladder the watch climbed on its own"
+
+    q2, _api2, clock2 = _quotes(lambda n, c: _timeout(), cost_s=3.0)
+    _three_timeouts(q2)
+    q2.held_snapshot(_symbols(1))
+    clock2.t += 40.0
+    q2._record_success("stock_snapshot", forget=True, sent=q2._clock())
+    assert q2._watch_failures == {"snapshot": 1}, "an answer on the stock endpoint reset the held path"
+    q2._record_success("snapshot", forget=True, sent=q2._clock())
+    assert q2._watch_failures == {}, "the option endpoint's answer, later, did not reset it"
+
+
+def test_a_held_answer_left_the_went_through_a_pause_mark_for_a_later_reset():
+    """A held or watch ANSWER on the snapshot endpoint resets the held path's own count and rung (as it
+    always did), so the mark "a held request went through a pause" goes with them: a ladder the watch
+    climbs AFTER that answer is its own and a later scan answer leaves it alone."""
+    q, _api, clock = _quotes(lambda n, c: _timeout() if n == 1 else None, cost_s=3.0)
+    _three_timeouts(q)
+    q.held_snapshot(_symbols(1))                          # through the pause, a timeout: the mark is set
+    assert q._held_through_pause is True
+    clock.t = 131.0                                       # the pause is over: half open
+    assert len(q.held_snapshot(_symbols(1))) == 1         # answered
+    assert q._held_through_pause is False and q._watch_failures == {}
+    q._watch_failures["snapshot"], q._watch_openings = 2, 1     # the watch climbs on its own, later
+    q._record_success("snapshot", forget=True, sent=q._clock())
+    assert q._watch_failures == {"snapshot": 2} and q._watch_openings == 1, \
+        "a scan answer reset a ladder the watch climbed after the held answer"
+
+
+def test_a_pause_that_ended_while_the_held_request_was_in_flight_was_judged_at_the_failure():
+    """V10 of the verifier. "Through a pause" is judged when the request is SENT. A held request
+    sent with 2 s of a 30 s pause left, answered (a timeout) 3 s later, is still a request through
+    the pause: its hold is clipped to the pause, which has ended, so the third timeout shuts
+    nothing; and a held 5xx there is the held path's alone (nothing shared moves), where judged at
+    the failure it would have gone to the shared reader."""
+    q, _api, clock = _quotes(lambda n, c: _timeout(), cost_s=3.0)
+    _three_timeouts(q)                                    # shared pause to 130
+    q.held_snapshot(_symbols(1))                          # 100 -> 103
+    clock.t = 105.0
+    q.held_snapshot(_symbols(1))                          # 105 -> 108
+    clock.t = 128.0                                       # 2 s of the pause left
+    q.held_snapshot(_symbols(1))                          # 128 -> 131, the pause ended meanwhile
+    assert q._watch_failures == {"snapshot": 3} and q.breaker_reason() is None
+    assert q._watch_open_until is not None and q._watch_open_until <= clock.t, \
+        "a timeout of a request sent through a pause set a hold that outlived the pause"
+    assert q.held_hold_reason() is None
+
+    q2, _api2, clock2 = _quotes(lambda n, c: _server_error(), cost_s=3.0)
+    _three_timeouts(q2)
+    clock2.t = 128.0
+    before = _shared(q2)
+    q2.held_snapshot(_symbols(1))
+    assert clock2.t == 131.0 and q2.breaker_reason() is None
+    assert _shared(q2) == before, "a held 5xx sent through a pause went to the shared reader"
+    assert q2._watch_open_until - clock2.t == pytest.approx(wq.WATCH_BACKOFF_S)
