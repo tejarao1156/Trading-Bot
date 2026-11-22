@@ -127,12 +127,10 @@ def test_a_volatility_nobody_solved_is_handed_on_beside_a_guarded_vega():
         for rel in ("app.py", "shadow_learning/compute/signal_desk.py", "learning/shadow.py")
         for line, expr, guarded in _iv_beside_a_guarded_vega(SRC / rel)
         if guarded and "iv_known" in expr}
-    # Four reflection/shadow consumers, the MACD/RSI strategy's own order meta (MACD-RSI),
-    # (LONG-TERM-GREEKS, 9 Nov 2026) the long-term strategy's own order meta, and
-    # (LONG-TERM-GATE-FIRST-SHADOW, 21 Nov 2026) the gate-first alternatives' order meta, which copies the live
-    # long_term dict's shape and reads `iv_known` the same way (record only: never submitted).
-    assert len(covered) == 7, (
-        f"expected the seven reflection/shadow consumers to read iv_known, "
+    # Four reflection/shadow consumers, the MACD/RSI strategy's own order meta (MACD-RSI), and
+    # (LONG-TERM-GREEKS, 9 Nov 2026) the long-term strategy's own order meta.
+    assert len(covered) == 6, (
+        f"expected the six reflection/shadow consumers to read iv_known, "
         f"found {len(covered)}: {covered}")
 
 

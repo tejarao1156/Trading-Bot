@@ -79,12 +79,10 @@ __all__ = [
     "LongTermDirection",
     "LongTermProfile",
     "contract_cost",
-    "event_flatten_skips_same_day_lots_from_config",
     "long_term_budget",
     "passes_long_term_liquidity",
     "pick_contract",
     "profile_from_config",
-    "rank_contracts",
     "read_direction",
     "same_day_only_from_config",
 ]
@@ -190,14 +188,6 @@ class LongTermProfile:
     flatten. **Defaults to False when a profile is built directly** (a test, a replay, a hand-built
     value: those are the old overnight rule, unchanged); :func:`profile_from_config` reads the
     configuration, whose paper default is True."""
-    event_flatten_skips_same_day_lots: bool = False
-    """R17-EVERY-REPORT (21 Nov 2026): ``long_term_exits.decide`` does not event-flatten a lot that
-    was opened TODAY (Eastern date), because the same-day sale sells it today. True only while the
-    same-day sale is ON AND ``earnings_blackout_mode`` is ``same_day`` (the R17 same-day allowance,
-    paper only): :func:`profile_from_config` reads both, so ``earnings_blackout_mode`` ``full`` (the
-    rollback row of R17) restores the old flatten with it. **Defaults to False when a profile is
-    built directly** (a test, a replay's hand-made value): the old rule, unchanged. A lot from an
-    earlier day, or with no known fill time, is always flattened as before."""
 
 
 _RANGES: dict[str, tuple[float, float]] = {
@@ -287,32 +277,6 @@ def same_day_only_from_config(config: Mapping) -> bool:
     return raw
 
 
-def event_flatten_skips_same_day_lots_from_config(config: Mapping) -> bool:
-    """Whether a lot opened today is exempt from the event flatten under ``config``.
-
-    True only when the same-day sale is ON (:func:`same_day_only_from_config`) AND the effective
-    R17 mode is ``same_day``: the one reader of that key, :func:`tbot.data.events.
-    earnings_blackout_mode`, which answers ``same_day`` for the exact paper profile and the exact
-    word and ``full`` for everything else (a prod profile, a missing profile or key, ``Same_Day``,
-    ``True``, ``None``). Unknown is not permission. The two keys are read with ``in`` first so a
-    frozen configuration (which raises on a missing key) answers ``False`` instead of raising, and
-    the reader is handed a plain two-key mapping. Never raises."""
-    try:
-        if not same_day_only_from_config(config):
-            return False
-        # lazy: `tbot.data.events` imports the news module
-        from tbot.data.events import earnings_blackout_mode
-
-        plain = {key: (config[key] if key in config else None)  # noqa: SIM401 -- a frozen configuration's .get raises on a missing key
-                 for key in ("profile", "earnings_blackout_mode")}
-        mode = earnings_blackout_mode(plain)          # the one reader of the key decides
-        return mode == "same_day"
-    except Exception:
-        log.exception("could not read the R17 same-day mode for the long_term event flatten; the "
-                      "event flatten applies to every lot")
-        return False
-
-
 def profile_from_config(config: Mapping) -> LongTermProfile:
     """The profile from ``config``. Never raises; a bad dial is the shipped default, a bad fires
     cap is zero entries."""
@@ -328,7 +292,6 @@ def profile_from_config(config: Mapping) -> LongTermProfile:
         max_fires_per_day=_fires_cap(config),
         event_flatten_lead_days=int(_number(config, "long_term_event_flatten_lead_days")),
         same_day_only=same_day_only_from_config(config),
-        event_flatten_skips_same_day_lots=event_flatten_skips_same_day_lots_from_config(config),
     )
 
 
@@ -532,34 +495,3 @@ def pick_contract(quotes: Sequence[OptionQuote], direction: str, *, asof: dt.dat
         return None
     survivors.sort(key=lambda t: (abs(t[1] - profile.target_dte), abs(t[2] - 0.35)))
     return survivors[0][0]
-
-
-def rank_contracts(quotes: Sequence[OptionQuote], direction: str, *, asof: dt.date,
-                   config: Mapping, profile: LongTermProfile,
-                   held: Collection[str] = (),
-                   cooled_off: Mapping[str, object] | None = None,
-                   limit: int) -> list[OptionQuote]:
-    """The contracts :func:`pick_contract` would pick, in the order it would pick them, at most ``limit`` of
-    them (LONG-TERM-GATE-FIRST-SHADOW, wave 3). Element 0 is the live pick itself.
-
-    **Built on ``pick_contract`` and nothing else.** Each pass calls ``pick_contract`` with every contract
-    ranked so far added to ``held``, so the live picker's hard constraints and its order are the ranking by
-    construction, and ``pick_contract`` is not edited: "the live picker does not change" holds without a
-    differential argument (``tests/test_long_term_rank_contracts.py`` still proves ``rank[0]`` is the pick,
-    over a grid). **Cost, measured by the review of 22 Nov 2026** on synthetic books of live size (1,100 and
-    1,400 quotes, the range ``chain_summary`` recorded on 19 and 20 Nov): the whole proposer costs a median
-    12.6 to 16.5 ms a cycle with the record on, against 0.4 ms with it off. It is paid on every cycle with a live
-    ``long_term`` pick, allowed or refused, because the ranking runs before the engine knows the verdict.
-
-    Never raises (``pick_contract`` does not); ``[]`` when nothing survives, ``direction`` is not ``"up"`` or
-    ``"down"`` or ``limit`` is not positive. ``held`` and ``cooled_off`` are the caller's and are not changed."""
-    ranked: list[OptionQuote] = []
-    seen = set(held or ())
-    for _ in range(max(0, int(limit))):
-        pick = pick_contract(quotes, direction, asof=asof, config=config, profile=profile,
-                             held=seen, cooled_off=cooled_off)
-        if pick is None:
-            break
-        ranked.append(pick)
-        seen.add(pick.occ_symbol)
-    return ranked

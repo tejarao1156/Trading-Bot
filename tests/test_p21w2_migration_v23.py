@@ -196,9 +196,7 @@ def test_a_ledger_from_v22_did_not_gain_the_wave_two_columns(tmp_path):
         assert found[column] == kind
     for table in NEW_TABLES:
         assert _table_exists(conn, table)
-    # `migrate` records the version it brought the store to (SCHEMA_VERSION), not every version on the way: since
-    # wave 3 (v24) that is 24, so this reads the current version and not a literal 23.
-    assert conn.execute("SELECT 1 FROM schema_version WHERE version = ?", (SCHEMA_VERSION,)).fetchone()
+    assert conn.execute("SELECT 1 FROM schema_version WHERE version = 23").fetchone()
     # No row lost, none changed: the old columns read back exactly, the new ones read NULL.
     for table in TABLES_WITH_NEW_COLUMNS:
         old_width = len(before[table][0])

@@ -114,7 +114,6 @@ from tbot.risk.losing_streak import (
     losing_streak,
 )
 from tbot.risk.portfolio import Portfolio, affordable_cap, per_contract_ceiling
-from tbot.risk.r17_report import SAME_DAY_SCOPE, next_report_sentence, same_day_scope_words
 from tbot.risk.rules import passes_liquidity
 from tbot.shadow_learning.research.lab_heartbeat import sentence as lab_sentence
 from tbot.storage.capital import capital_timeline, load_capital_events
@@ -293,8 +292,7 @@ def _strategy_tiers_payload(state: Any) -> dict[str, Any] | None:
     at = getattr(state, "live_tiers_at", None)
     return {"tiers": {str(k): str(v) for k, v in tiers.items()},
             "as_of": at.isoformat() if isinstance(at, dt.datetime) else None,
-            # P3-2: a stamp ahead of this clock is an unknown age, never a negative one.
-            "age_s": _unsigned_age_s(_age(at)) if isinstance(at, dt.datetime) else None,
+            "age_s": _age(at) if isinstance(at, dt.datetime) else None,
             "since": {str(k): v.isoformat()
                       for k, v in (getattr(state, "live_tiers_since", None) or {}).items()
                       if isinstance(v, dt.datetime)},
@@ -356,13 +354,6 @@ NORMAL_CYCLE_NOTES = (
     "long_term: not ordered, ",
     "long_term: no order, ",
     "long_term: no contract",
-    # LONG-TERM-ENTRY-READ (wave 3, plan row 16): the four routine notes of the entry read and its one
-    # re-send, in the same order as tbot.engine.ROUTINE_CYCLE_NOTES. Each is read off its producer by
-    # tests/test_long_term_entry_read_notes.py. The fault text ENTRY READ FAILED: is NOT listed: red on purpose.
-    "long_term: entry read gave nothing, priced off the chain row",
-    "long_term: refused on the fresh quote",
-    "long_term: re-send after a cancel with no fill",
-    "long_term: re-send not sent",
 )
 """Entries the engine records on ``CycleResult.errors`` that are not failures.
 
@@ -1875,20 +1866,6 @@ def _derived_feature_rows(
                 f"enabled and NOT CONNECTED: {mirror.get('last_error') or 'no error recorded'}; "
                 f"{mirror.get('behind_rows', 0)} rows behind{_mirror_unkeyed_clause(mirror)}; "
                 f"the local ledger is unaffected and the mirror catches up from disk when it returns")
-        elif isinstance(mirror.get("stalled"), Mapping) and mirror.get("stalled"):
-            # Connected is not working (hunk of W3-SCHEMA S3-2, 21 Nov 2026). A server that ANSWERED a catalogue
-            # probe with an error keeps its link (D1), so `connected` stays True while no table can be copied: every
-            # table is in `stalled` with its reason. Before S3-2 the link was closed and the row read DOWN; it must
-            # not read LIVE now. The same holds for any other stalled table (a failed copy, a missing parent).
-            stalled = mirror["stalled"]
-            names = sorted(str(t) for t in stalled)
-            shown = ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
-            reason = str(next(iter(stalled.values())))
-            rows["Postgres storage"] = (
-                DOWN, today,
-                f"connected but STALLED on {len(names)} table(s) ({shown}): {reason}; "
-                f"{mirror.get('behind_rows', 0)} rows behind{_mirror_unkeyed_clause(mirror)}; "
-                f"the local ledger is unaffected and the mirror catches up from disk once Postgres answers")
         else:
             rows["Postgres storage"] = (
                 "LIVE", today,
@@ -2793,40 +2770,6 @@ def _news_to_trade(
     }
 
 
-def _readiness_base_note(state: DashboardState, capital: float) -> str:
-    """The sentence that says which number the readiness drawdown is measured against, and the float in force.
-
-    P3-5 (W3-PAGE, 21 Nov 2026; his 19:13:40 ET decision, line 2: "only the dashboard's readiness text shows the
-    $2,000 float"). ``capital`` is the SETTING (``cfg["capital"]``, $1,000): it is the base of the drawdown
-    (``research/readiness.py``: the equity curve starts at ``starting_capital``), so the verdict is computed on it and
-    this text says so. The float in force (``_effective_float``: the ledger's float once a capital event applies) is
-    said beside it and is NOT used: a base change would move ``max_drawdown`` and needs his word. Text only; the verdict
-    does not read this. A float that cannot be read is said so: unknown is not zero, and not the setting. Never raises.
-
-    Fix round (F3 of the review). ``_effective_float`` falls back to the SETTING in three cases that are not a float
-    read, and the first version called each of them "also the float in force": the capital record could not be read at
-    boot (``capital_record_unknown``: the book was built without its events, so a deposit may be missing); events on
-    the book but no float on it; and a float that is zero or below (a sum nobody sized against: it was drawn as
-    ``$0.00`` or ``$-5.00``). The first is "could not be confirmed", the others "could not be read"."""
-    base = f"The maximum drawdown is measured against the ${capital:,.2f} capital setting"
-    try:
-        if _capital_unknown_why(state) is not None:
-            return f"{base}. The float in force could not be confirmed: the capital record could not be read."
-        in_force = _effective_float(state)
-        pf = state.portfolio
-        book = _book_of(pf)
-        if book is not None and tuple(getattr(book, "capital", ()) or ()) and _book_float(pf, book) is None:
-            in_force = None                            # events, no float on the book: the setting was a fallback
-        known = in_force is not None and math.isfinite(in_force) and in_force > 0
-    except Exception:                                  # a panel never raises
-        in_force, known = None, False
-    if not known:
-        return f"{base}. The float in force could not be read."
-    if abs(in_force - capital) < 0.005:
-        return f"{base}, which is also the float in force."
-    return f"{base}. The float in force is ${in_force:,.2f}; this check does not use it."
-
-
 def _readiness_view(state: DashboardState) -> dict[str, Any]:
     """Whether any strategy has earned real money yet. Usually not, and it says why.
 
@@ -3276,8 +3219,7 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
                           f"priced reflection(s) were in the population before "
                           f"it failed"]}
     notes = [*notes, *v.notes,
-             _readiness_base_note(state, capital),
-             f"The verdict is deflated for "
+             f"judged against the ${capital:,.2f} float and deflated for "
              f"{v.n_trials} trials, the paths the promotion gate counts "
              f"(tbot.learning.promotion.ALL_PATHS): one pooled record of every "
              f"strategy and rule version, not corrected for the rule changes "
@@ -6195,11 +6137,11 @@ def _flow_missing_reasons(f) -> tuple[str | None, str | None]:
 
 # ---- blockers: the gate the only strategy that trades faces (P-3, UIS-8, 21 Nov 2026) ----
 
-LONG_TERM_GATE_RULES = ("R6", "R14", "R15", "R20", "R21", "R22")
+LONG_TERM_GATE_RULES = ("R6", "R14", "R15", "R20", "R21")
 """The risk rules that refuse a ``long_term`` buy. ``/api/blockers`` multiplies news x flow x chart x data, which
 is the path of an untagged news candidate; ``long_term`` takes its direction from the opening-drive move rule and
-meets these. R6 (the cost gate), R20 (its own daily cap), R21 (its $2,000 capital envelope) and R22 (no opposite-side
-lot while one is held) name long-term in their refusal text; R14 (buying power) and R15 (open positions) refuse every proposer and name none. The reason
+meets these. R6 (the cost gate), R20 (its own daily cap) and R21 (its $2,000 capital envelope) name long-term in
+their refusal text; R14 (buying power) and R15 (open positions) refuse every proposer and name none. The reason
 is read from the ledger's refusal table, which is where the engine records it. **Not every rule that can refuse a
 long_term buy**: the live ledger also holds R2, R9, R17 and NO_CANDIDATE refusals of it, which this panel does not
 read; the page's heading says so (W6)."""
@@ -9302,17 +9244,6 @@ _SWITCH_WHAT: dict[str, str] = {
         "session-end flatten window. With no fresh printed bid it holds the lot, "
         "and a sale that does not fill leaves it overnight. Off carries a lot to its target, its "
         "stop or its 45-day limit. A prod profile always sets this switch to ON."),
-    "long_term_one_side_only": (
-        "One side for long_term. On refuses a new long_term buy when an open long_term lot is on the other "
-        "side. A call is not bought beside a put, and a put is not bought beside a call. A lot of the same "
-        "side is still allowed. It only refuses. A prod profile always sets this switch to ON. To allow both "
-        "sides, set the settings row long_term_one_side_only to false, and then restart."),
-    "long_term_gate_first_shadow_enabled": (
-        "Gate-first record for long_term, record only. On writes one record for each check with a priced "
-        "long_term pick. If a risk rule refused the live pick, the record holds the first contract in rank "
-        "order that passes every risk rule. It places no order and changes no pick. The rows are never "
-        "counted as trades. A prod profile always sets this switch to OFF. To stop the record, set the "
-        "settings row long_term_gate_first_shadow_enabled to false, and then restart."),
     "capability_events_enabled": (
         "Capability record. It writes each change of the capability level, and the reason, to "
         "the ledger. Only the --status command and the end-of-day review read it. It only "
@@ -9423,19 +9354,16 @@ def _macd_rsi_switch_text(cfg: Mapping[str, Any]) -> str:
                          "sends orders.")
 
     blackout = cfg.get("earnings_blackout_mode", DEFAULTS.get("earnings_blackout_mode"))
-    # R17-EVERY-REPORT (21 Nov 2026): the same-day allowance covers every report, and this text is
-    # built from the rule (`tbot.risk.r17_report`), never from a typed date: P8 had typed the date of
-    # the one report the allowance was first approved for. The next-report sentence asks
-    # `same_day_cutoff` for the next row; in full mode it says the window is refused whole.
-    if blackout == "same_day":
-        next_report = next_report_sentence()
-    elif blackout == "full":
-        next_report = "The next report's whole window is refused in this mode."
-    else:
-        next_report = "The running mode is unreadable, so this text does not say what R17 does."
+    from tbot.data.events import SAME_DAY_AUTHORISED_THROUGH as through
+
+    last = f"{through.day} {through:%b %Y}"
+    # P8 (review, 21 Nov 2026): the same_day allowance covered ONE report (`SAME_DAY_AUTHORISED_THROUGH`); after it
+    # `same_day_cutoff` returns none, so a later report gets the full blackout in both modes.
     r17 = (f"earnings_blackout_mode is {blackout if isinstance(blackout, str) and blackout else 'unreadable'}. "
-           "In full mode, R17 refuses every new position inside an earnings window. "
-           f"{same_day_scope_words()} {next_report.rstrip('.')}.")
+           "In full mode, R17 refuses every new position inside an earnings window. In same_day "
+           "mode, it refuses only from 14:00 ET on the report day until the report. The "
+           f"session-end flatten then closes every lot the same day. The same_day allowance ended with the "
+           f"report of {last}. For a report after {last} the full blackout applies in both modes.")
     target = _switch_number(cfg, "macd_rsi_take_profit_dollars")
     return _SWITCH_WHAT["macd_rsi_enabled"].format(
         mode_sentence=mode_sentence, window_sentence=window,
@@ -9721,9 +9649,8 @@ def _earnings_blackout_detail(cfg: Mapping[str, Any], rows_table: Mapping[str, A
 # ---- the string modes of the Switches page (P-14, RULES-13, 21 Nov 2026) ----
 
 _MODE_KEYS = ("long_term_mode", "opening_drive_mode", "macd_rsi_mode", "signal_desk_mode", "held_read_mode",
-              "held_watch_mode", "exit_trend_mode", "chart_gate_mode", "earnings_blackout_mode",
-              "long_term_entry_read_mode")
-"""The ten string settings the Switches page listed none of. ``tests/test_p21w2_switch_string_modes.py`` fails the
+              "held_watch_mode", "exit_trend_mode", "chart_gate_mode", "earnings_blackout_mode")
+"""The nine string settings the Switches page listed none of. ``tests/test_p21w2_switch_string_modes.py`` fails the
 build when ``config_table.FORMATS`` gains a mode that is not here."""
 
 
@@ -9734,8 +9661,7 @@ def _mode_legal() -> dict[str, tuple[str, ...]]:
             "macd_rsi_mode": tuple(c.PROPOSER_TIER_MODES), "signal_desk_mode": tuple(c.PROPOSER_TIER_MODES),
             "held_read_mode": tuple(c.HELD_READ_MODES), "held_watch_mode": tuple(c.HELD_WATCH_MODES),
             "exit_trend_mode": tuple(c.TREND_MODES), "chart_gate_mode": tuple(c.CHART_GATE_MODES),
-            "earnings_blackout_mode": tuple(c.EARNINGS_BLACKOUT_MODES),
-            "long_term_entry_read_mode": tuple(c.LONG_TERM_ENTRY_READ_MODES)}
+            "earnings_blackout_mode": tuple(c.EARNINGS_BLACKOUT_MODES)}
 
 
 _MODE_LEGAL: dict[str, tuple[str, ...]] = _mode_legal()
@@ -9744,11 +9670,10 @@ _MODE_LEGAL: dict[str, tuple[str, ...]] = _mode_legal()
 _MODE_ROLLBACK: dict[str, str | None] = {
     "long_term_mode": None, "opening_drive_mode": "shadow", "macd_rsi_mode": "shadow",
     "signal_desk_mode": "shadow", "held_read_mode": "off", "held_watch_mode": "off", "exit_trend_mode": "off",
-    "chart_gate_mode": "veto", "earnings_blackout_mode": "full", "long_term_entry_read_mode": "off"}
+    "chart_gate_mode": "veto", "earnings_blackout_mode": "full"}
 """The documented way back for each mode (the dated entries of CLAUDE.md sections 3 to 7): ``shadow`` for the three
 strategies that ship in shadow, ``off`` for the held reads and the chart-reading exit, ``full`` for the earnings
-blackout, ``off`` for the long_term entry read (LONG-TERM-ENTRY-READ; ``read`` and ``shadow`` are steps down, not the
-way back), and ``veto`` for the chart gate (``config.py``: "The one row back is `chart_gate_mode` veto";
+blackout, and ``veto`` for the chart gate (``config.py``: "The one row back is `chart_gate_mode` veto";
 ``docs/chart-gate.md``). ``record`` is the paper default, so a line that said ``record`` changed nothing (W2).
 ``long_term_mode`` has NO way back through this key: ``shadow`` would STOP paper trading of ``long_term``; its
 rollback is four other rows (``config.LONG_TERM_ROLLBACK``), said in ``rollback_note``."""
@@ -9774,12 +9699,7 @@ _MODE_WHAT: dict[str, str] = {
                        "veto: a disagreeing or unreadable chart is refused. chart_gate_enabled is the master "
                        "switch: false is off whatever this mode says (the boolean row above).",
     "earnings_blackout_mode": "full: R17 refuses every new position inside the earnings window. same_day: R17 "
-                              f"allows a same-day entry for {SAME_DAY_SCOPE} (paper only).",
-    "long_term_entry_read_mode": "off: a long_term entry is priced off the chain row, as before. shadow: the "
-                                "contract is read fresh and the read is recorded, and nothing is decided on it. "
-                                "read: the entry is priced off a fresh read of the chosen contract and every risk "
-                                "rule judges that price again. read_resend: read, and a cancelled entry that filled "
-                                "nothing is sent once more at a new fresh read. A prod profile always runs off."}
+                              "allows a same-day entry for the one authorised report (paper only)."}
 
 _MODE_VALUE_SAYS: dict[str, dict[str, str]] = {
     "long_term_mode": {
@@ -9814,15 +9734,7 @@ _MODE_VALUE_SAYS: dict[str, dict[str, str]] = {
         "veto": "a disagreeing or unreadable chart refuses the entry."},
     "earnings_blackout_mode": {
         "full": "R17 refuses every new position inside the earnings window.",
-        "same_day": f"R17 allows a same-day entry for {SAME_DAY_SCOPE} (paper only)."},
-    "long_term_entry_read_mode": {
-        "off": "a long_term entry is priced off the chain row, as before; no entry read is sent.",
-        "shadow": "the chosen contract is read fresh and the read is recorded; the order is still priced off the "
-                  "chain row.",
-        "read": "the entry is priced off a fresh read of the chosen contract, and every risk rule judges that "
-                "price again; a failed read falls back to the chain row.",
-        "read_resend": "read, and a cancelled entry that filled nothing is sent once more at a new fresh read "
-                       "(the paper default)."}}
+        "same_day": "R17 allows a same-day entry for the one authorised report (paper only)."}}
 """What each legal value of each mode does, in the words of the dated entries, so a line the page offers never
 changes more than it says (W2). ``tests/test_p21w2_switch_string_modes.py`` fails when a legal value has no line."""
 
@@ -9839,27 +9751,8 @@ def _strategy_of_mode_key() -> dict[str, str]:
         return {}
 
 
-_BOOT_ORIGIN_WORD = {"default": "built-in", "settings table": "settings table", "environment": "environment"}
-"""How a mode row says where its BOOT copy came from while no live tier has been read. The built-in value is not
-called "default" there; any other origin the row cannot name reads "origin not known"."""
-
-
-def _unsigned_age_s(seconds: float | None) -> float | None:
-    """An age in seconds, or ``None`` when it cannot be one: negative (a stamp ahead of the clock it is read
-    against) or not a finite number.
-
-    P3-2 (W3-PAGE, 21 Nov 2026; the W2-PAGE verifier's note N3). A stamp 3 seconds in the future says only that the
-    read was very recent, so "0 s ago" would be a number nobody measured: the age is unknown, and the page says so.
-    An old age is returned as it is: a stale read must look stale."""
-    if seconds is None or isinstance(seconds, bool) or not math.isfinite(seconds) or seconds < 0:
-        return None
-    return seconds
-
-
 def _live_age_s(live: Mapping[str, Any] | None, now: dt.datetime | None) -> float | None:
-    """Seconds since the live tiers were read, from the request's own clock when it has one.
-
-    ``None`` is unknown: no stamp, a naive stamp, or a stamp ahead of the clock (:func:`_unsigned_age_s`)."""
+    """Seconds since the live tiers were read, from the request's own clock when it has one."""
     if not isinstance(live, Mapping):
         return None
     try:
@@ -9867,13 +9760,9 @@ def _live_age_s(live: Mapping[str, Any] | None, now: dt.datetime | None) -> floa
         if now is not None and isinstance(as_of, str):
             then = dt.datetime.fromisoformat(as_of)
             if then.tzinfo is not None and now.tzinfo is not None:
-                age = _unsigned_age_s((now - then).total_seconds())
-                return None if age is None else round(age, 1)
-        stated = live.get("age_s")
-        if isinstance(stated, bool) or not isinstance(stated, (int, float)):
-            return None
-        age = _unsigned_age_s(float(stated))
-        return None if age is None else round(age, 1)
+                return round((now - then).total_seconds(), 1)
+        age = live.get("age_s")
+        return round(float(age), 1) if isinstance(age, (int, float)) and not isinstance(age, bool) else None
     except (TypeError, ValueError):
         return None
 
@@ -9931,9 +9820,7 @@ def _switch_modes(cfg: Mapping[str, Any], pinned: Collection[str], rows_table: M
             readable = boot_ok
             raw = boot
             if strategy is not None:
-                # P3-2 (N1): the origin of the boot copy, never the word "default" (it read as the state).
-                origin = _BOOT_ORIGIN_WORD.get(source, "origin not known")
-                source = f"boot value ({origin}; the live tier has not been read yet)"
+                source = f"boot value ({source}; the live tier has not been read yet)"
             if boot_ok and isinstance(row_value, str) and row_value in legal and row_value != boot:
                 when = ("The bot re-reads a strategy's tier from the settings while it runs, so the row may already be "
                         "in force; its live tier has not been read yet." if strategy is not None else
@@ -10261,9 +10148,9 @@ def _strategy_status_rows(state: DashboardState) -> list[dict[str, Any]]:
     blackout_mode = _strategy_cfg_str(cfg, "earnings_blackout_mode")
     rows.append({
         "name": "r17_same_day",
-        "description": ("Allows a new position inside an earnings blackout window "
-                         f"for {SAME_DAY_SCOPE}. It flattens every lot the "
-                         "same session (paper only)."),
+        "description": ("Allows a new position inside an earnings blackout "
+                         "window on the report's own trading day, as long as "
+                         "it is flattened the same session."),
         "status": STRATEGY_LIVE if blackout_mode == "same_day" else STRATEGY_BUILT_OFF,
         "evidence": f"earnings_blackout_mode={blackout_mode!r} in the running config.",
     })
@@ -13852,9 +13739,6 @@ def create_app(state: DashboardState) -> FastAPI:
             # page while the number that would have exposed them sat one
             # attribute away. Carried now, with the tier that was being lost.
             "path_performance": getattr(cal, "path_performance", None) or {},
-            # DRIVE-LOCK (21 Nov 2026): the last record each path reached the floor with. The opening drive's gate
-            # holds a path that was judged there and refused when a later change leaves it under the floor.
-            "judged_at_floor": getattr(cal, "judged_at_floor", None) or {},
             # What the startup restatement changed in the PRIMARY store, and
             # when. It happens once, in `LearningLoop.load`, and on the live
             # record it rewrote `mean_reversion` from $710.17 to $228.67 and

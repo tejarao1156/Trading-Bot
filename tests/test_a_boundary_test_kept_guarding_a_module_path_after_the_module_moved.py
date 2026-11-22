@@ -43,15 +43,6 @@ MOVED = {
     "tbot.compute.long_term": "tbot.paper_trading.compute.long_term",
 }
 
-# long_term's own files BORN under tbot.paper_trading after the move (no old path, so not in MOVED). One entry per
-# file, with the plan row that added it. The two of wave 3, row 17 (LONG-TERM-GATE-FIRST-SHADOW, 21 Nov 2026): the
-# pure walk and the recorder of the gate-first shadow. A third file under tbot.paper_trading goes here, or the next
-# test fails.
-BORN_UNDER_PAPER_TRADING = (
-    "tbot.paper_trading.risk.long_term_gate_first",
-    "tbot.paper_trading.learning.long_term_gate_first",
-)
-
 # Group A's own test places a SYNTHETIC module at the old name to unit-test its import
 # reader (a relative import is resolved against it). That string is not a reference to the
 # real module and must stay as written.
@@ -147,7 +138,7 @@ def test_each_moved_module_is_gone_from_its_old_path(old, new):
 def test_the_moved_modules_are_long_terms_own_and_nothing_else_is_under_paper_trading():
     """``tbot.paper_trading`` holds long_term's own files and package markers, nothing a
     shadow strategy owns. A file added there later must be added to ``MOVED`` (or here)."""
-    expected = {_file_of(new).resolve() for new in (*MOVED.values(), *BORN_UNDER_PAPER_TRADING)}
+    expected = {_file_of(new).resolve() for new in MOVED.values()}
     found = {p.resolve() for p in (SRC / "tbot" / "paper_trading").rglob("*.py")
              if p.name != "__init__.py" and "__pycache__" not in p.parts}
     assert found == expected, sorted(str(p.relative_to(SRC)) for p in found ^ expected)

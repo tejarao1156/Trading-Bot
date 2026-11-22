@@ -904,7 +904,7 @@ def session_flatten_at(now: dt.datetime, rules: ExitRules,
     """The moment the session-end flatten begins for the session containing ``now``.
 
     Taken from ``tbot.risk.exits`` -- ``event_aware_rules`` for the earlier
-    flatten on the two days before a release and on the day of an after-the-close release, and the exchange calendar for the
+    flatten on the two days before a release, and the exchange calendar for the
     close -- never retyped, so a half day flattens at 12:40 and 15:30 / 15:40 follow
     the ladder's own rules. ``None`` when the market is shut that date. The date
     is the market's (Eastern), never UTC.

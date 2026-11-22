@@ -104,7 +104,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from tbot.storage.db import V24_NEW_COLUMNS, V24_NEW_TABLES, write_lock
+from tbot.storage.db import write_lock
 
 log = logging.getLogger(__name__)
 
@@ -577,29 +577,23 @@ class HeldBack:
     columns: frozenset
 
 
-HELD_BACK_FROM_SHARED_DATABASE = HeldBack(
-    tables=frozenset(V24_NEW_TABLES),
-    columns=frozenset((table, column) for table, column, _decl in V24_NEW_COLUMNS))
-"""Schema v24 (21 Nov 2026, wave 3 of the night build) reaches the LOCAL ledger only, until the operator says yes to
-changing the shared Postgres (RULES-10: the shared database is his decision). His yes of 21 Nov 2026, 19:00:26 ET
-("Okay, I approve 1. ..."), named wave 2's counted list (4 tables, 1 index, 9 columns): v23, which is released. v24
-is a different list: ONE table (``long_term_gate_first``) and ONE column (``strategy_parameter_candidate.contract``),
-both empty and neither read in Postgres (neither table is on the mirror's copy list). The mirror applies the DDL of
-EVERY table in ``schema.sql`` on every boot and reconnect, so without this the first boot would create the table
-there and send ``ALTER TABLE "strategy_parameter_candidate" ADD COLUMN IF NOT EXISTS "contract" TEXT``. With it,
-:meth:`_apply_schema` skips the held table's ``CREATE TABLE`` and ``CREATE INDEX`` (boot path AND reconnect path) and
-:meth:`_add_missing_columns` skips the held pair. The candidate table's own ``CREATE TABLE IF NOT EXISTS`` is still
-sent: it is a no-op where the table exists (the old shape stays there, empty) and builds the new shape on a database
-that has none. Built from the migration's own lists (``db.V24_NEW_TABLES``, ``db.V24_NEW_COLUMNS``), never typed twice.
+HELD_BACK_FROM_SHARED_DATABASE = HeldBack(frozenset(), frozenset())
+"""**EMPTY since the operator's yes of 21 Nov 2026, 19:00:26 ET** ("Okay, I approve 1. ...": his line 1 of the
+night's list, wave 2's tables and columns reaching the shared Postgres). Nothing is held back any more: the first
+boot after the wave-2 restart creates the four v23 tables and the one index there and sends the nine
+``ALTER TABLE ... ADD COLUMN IF NOT EXISTS`` (``chain_summary`` 2, ``gex_levels`` 2, ``news_item`` 3,
+``macd_rsi_bar`` 2: :data:`tbot.storage.db.V23_NEW_COLUMNS` and :data:`tbot.storage.db.V23_NEW_TABLES`), the way every
+earlier schema change did. A refused ALTER does not stall the mirror: the row lands without the column, the status
+names it in ``dropped_columns``, and the sweep re-sends the row once the column exists.
 
-**His yes is one edit PLUS one number:** set this to ``HeldBack(frozenset(), frozenset())`` AND ``STAGE_BUDGET_S`` to
-22.0, then restart. The one new table is one more ``CREATE TABLE`` in every reconnect: the stage then leaves 0.94 s of
-room at 21 s (measured on the fake at 0.17 s a statement), under the 1.0 s floor of
-``test_two_new_tables_pushed_a_healthy_reconnect_past_its_stage_budget``, and 1.94 s at 22 s
-(``tests/test_p21w3_mirror_v24_first_boot.py::test_the_v24_release_needs_a_wider_stage_budget`` pins both). With the
-hold in force the room is 1.11 s. Replace ``tests/fixtures/shared_database_shape_v23.json`` in the same edit. A
-module-level constant: no settings row, no ``TBOT_*`` variable, no profile test, so it holds on every profile (a
-real-money host's credentials would inherit it, the safe direction)."""
+**The mechanism stays, and stays tested.** Until his yes, this constant held exactly those four tables and nine pairs
+(RULES-10: the shared database is his decision). :meth:`_apply_schema` skips the held tables' ``CREATE TABLE`` and
+``CREATE INDEX`` (on the boot path AND on a reconnect, ``resume=True``) and :meth:`_add_missing_columns` skips the
+held columns, so a later schema can be held again with one edit. ``tests/test_p21w2_mirror_v23_first_boot.py`` builds a
+non-empty :class:`HeldBack` inside its tests and pins the boot path and the reconnect path; it also pins that THIS value
+is empty, so a hold that comes back is a decision someone takes again, in that file. A module-level constant: no
+settings row, no ``TBOT_*`` variable, no profile test, so it holds on every profile (a real-money host's credentials
+would inherit it, whichever value it has)."""
 
 _CREATE_TABLE_NAME = re.compile(r"CREATE TABLE(?: IF NOT EXISTS)?\s+(\w+)", re.IGNORECASE)
 _CREATE_INDEX_TABLE = re.compile(r"CREATE (?:UNIQUE )?INDEX\b.*?\bON\s+(\w+)", re.IGNORECASE | re.DOTALL)
@@ -1060,10 +1054,6 @@ class PostgresMirror:
     _sweep_pos: dict = field(default_factory=dict)
     _pg_columns: dict | None = None
     _pg_unique: dict | None = None
-    _probe_hold: dict = field(default_factory=dict)
-    """Catalogue and identity probes held off, by probe key, until this ``clock()`` reading (S3-2, 21 Nov 2026).
-    A probe the SERVER answered with an error is not asked again for ``retry_base_s``; the link is kept. Cleared on
-    every new dial: a fresh backend deserves a fresh probe."""
     _cursors: dict = field(default_factory=dict)
     _cursors_loaded: bool = False
     _was_connected: bool = False
@@ -1132,7 +1122,6 @@ class PostgresMirror:
             # fresh backend gets exactly one fresh schema attempt, never one per
             # cycle, because the script is twenty-four round trips.
             self._pg_columns = self._pg_unique = None
-            self._probe_hold = {}
             self._schema_done = set()
             self._schema_next = {}
             self._schema_failed = {}
@@ -1423,7 +1412,7 @@ class PostgresMirror:
         held = HELD_BACK_FROM_SHARED_DATABASE
         if (held.tables or held.columns) and not self._held_noted:
             self._held_noted = True
-            log.info("mirror schema: %d table(s) and %d column(s) of schema v24 are held back from the "
+            log.info("mirror schema: %d table(s) and %d column(s) of schema v23 are held back from the "
                      "shared database until the operator says yes (postgres.HELD_BACK_FROM_SHARED_DATABASE)",
                      len(held.tables), len(held.columns))
         if not self.connect():
@@ -1496,13 +1485,8 @@ class PostgresMirror:
         have = self._columns_in_postgres()
         if have is None:
             # Unasked is not "nothing missing": said not finished, so it is
-            # asked again rather than recorded as done. ALWAYS False: this used
-            # to return `not out_of_time and not link_down`, which was False
-            # only because `_query` closed the link on any error. A probe the
-            # server answered with an error now keeps the link (S3-2), and True
-            # here would have recorded the schema script DONE for the
-            # connection, so the column catch-up would never run on it again.
-            return False
+            # asked again rather than recorded as done.
+            return not self._out_of_time() and not self._link_down()
         added = 0
         held = HELD_BACK_FROM_SHARED_DATABASE
         for table, columns in declared_columns(sql).items():
@@ -1540,28 +1524,13 @@ class PostgresMirror:
         return True
 
     # -------------------------------------------------------- what PG really has
-    def _query(self, sql: str, params: Any = None, *, hold: str | None = None) -> list | None:
-        """One read statement the mirror asks Postgres about itself: the catalogue probes, and ``_same_ledger``'s one row.
-
-        **A server that ANSWERED is a live link** (D1, OPS-1): an error with a SQLSTATE that is not a connection class
-        and not FATAL leaves the link alone, notes the error, and, when ``hold`` names the probe, holds that probe off
-        for ``retry_base_s`` (``_probe_hold``). The probe returns ``None`` (unasked is never "nothing there") and is
-        asked again after the hold, not every cycle. This used to close the link on ANY error with no hold-off, so a
-        server that failed every catalogue probe was redialled every cycle and each new connection re-applied the whole
-        remembered schema (about 106 statements, up to 18 s of the 21 s stage, copying nothing).
-
-        A link error (D1's ``_link_error``) is dropped by ``_execute`` with D2's dial hold-off before it gets here. One
-        raised OUTSIDE ``_execute`` (the cursor, ``fetchall``) is dropped here, once: the guard on ``_conn`` stops a
-        second drop, a second hold and a second WARNING for an error ``_execute`` already handled.
-        """
+    def _query(self, sql: str, params: Any = None) -> list | None:
         if self._conn is None or getattr(self._conn, "closed", False):
             # Dropped earlier this cycle. Asking it again only overwrites the
             # reason on the panel with "the connection is closed".
             return None
         if self._out_of_time():
             return None
-        if hold is not None and self.clock() < self._probe_hold.get(hold, 0.0):
-            return None           # held off: no round trip, and the reason on the panel is left alone
         try:
             with self._lock, self._conn.cursor() as cur:
                 self._execute(cur, sql, params)
@@ -1570,22 +1539,21 @@ class PostgresMirror:
             self._note_error(f"probe: {type(exc).__name__}: {exc}")
             log.info("could not read the mirror's own schema: %s",
                      type(exc).__name__)
-            if _link_error(exc):
-                if self._conn is not None:
-                    self._drop_dead_link(exc)
-                return None
-            if hold is not None:
-                self._probe_hold[hold] = self.clock() + self.retry_base_s
+            # A statement that raised here is a broken link, not a bad row --
+            # this only ever runs a catalog SELECT, never caller data -- and
+            # psycopg does not reliably flip `.closed` for every way the
+            # socket can die (measured live 2026-09-27: a dark-wake network
+            # drop raised OperationalError from here every cycle for 6.5
+            # hours with `.closed` still False, so `connect()`'s cheap check
+            # kept reusing the same dead connection). Close it ourselves so
+            # the next `connect()` dials fresh instead of retrying the same
+            # socket forever.
+            self.close()
             return None
-
-    def _probe_wait_note(self, *holds: str) -> str:
-        """`` (asked again in 41 s)`` while one of these probes is held off, else ``''``. For the panel's reason."""
-        left = max((self._probe_hold.get(h, 0.0) - self.clock() for h in holds), default=0.0)
-        return f" (asked again in {left:.0f} s)" if left > 0 else ""
 
     def _columns_in_postgres(self) -> dict[str, set[str]] | None:
         if self._pg_columns is None:
-            rows = self._query(_PG_COLUMNS_SQL, hold="columns")
+            rows = self._query(_PG_COLUMNS_SQL)
             if rows is None:
                 return None
             found: dict[str, set[str]] = {}
@@ -1596,7 +1564,7 @@ class PostgresMirror:
 
     def _unique_in_postgres(self) -> dict[str, set[str]] | None:
         if self._pg_unique is None:
-            rows = self._query(_PG_UNIQUE_SQL, hold="unique")
+            rows = self._query(_PG_UNIQUE_SQL)
             if rows is None:
                 return None
             found: dict[str, set[str]] = {}
@@ -1622,10 +1590,7 @@ class PostgresMirror:
             return True
         except Exception as exc:
             log.info("mirror write deferred (%s): %s", table, type(exc).__name__)
-            # A server that answered (a refused value) is a live link: keep it. A link error is dropped by
-            # `_execute` with the dial hold-off; one raised outside it is dropped here, once (S3-2).
-            if _link_error(exc) and self._conn is not None:
-                self._drop_dead_link(exc)
+            self.close()
             return self._enqueue(table, row, conflict_key)
 
     def _insert(self, table: str, row: dict, conflict_key: str | None) -> None:
@@ -1726,8 +1691,7 @@ class PostgresMirror:
                 if self._pg_columns is None or self._pg_unique is None:
                     if not self._out_of_time():
                         self.stalled[spec.table] = (
-                            "could not read what Postgres has; not copied"
-                            + self._probe_wait_note("columns", "unique"))
+                            "could not read what Postgres has; not copied")
                 else:
                     # Refused for want of a key; `unkeyed` says why.
                     self.stalled.pop(spec.table, None)
@@ -1823,13 +1787,11 @@ class PostgresMirror:
         row = local[0]
         there = self._query(
             "SELECT " + ", ".join(f'"{c}"' for c in identity)
-            + f' FROM "{spec.table}" WHERE "{key}" = %s', (row["_k"],),
-            hold=f"identity:{spec.table}")
+            + f' FROM "{spec.table}" WHERE "{key}" = %s', (row["_k"],))
         if there is None:
             if not self._out_of_time() and not self._link_down():
                 self.stalled[spec.table] = (
-                    "could not check the mirror holds this ledger; not copied"
-                + self._probe_wait_note(f"identity:{spec.table}"))
+                    "could not check the mirror holds this ledger; not copied")
             return False
 
         def norm(v: Any) -> str | None:

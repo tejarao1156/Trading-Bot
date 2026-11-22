@@ -22,7 +22,6 @@ from collections.abc import Mapping
 from typing import Any
 
 from tbot.config import LONG_TERM_SAME_DAY_PINNED
-from tbot.paper_trading.compute.long_term import event_flatten_skips_same_day_lots_from_config
 from tbot.paper_trading.risk.long_term_exits import LONG_TERM_LAST_ENTRY_BUFFER_MIN
 from tbot.risk.exits import ExitRules
 from tbot.storage.config_sync import value_sources
@@ -77,25 +76,18 @@ def report_long_term_same_day(config: Mapping[str, Any], built_in: Mapping[str, 
         if config.get(KEY) is True:
             rules = ExitRules()
             window = rules.close_before_end_min
-            if event_flatten_skips_same_day_lots_from_config(config):
-                skip = ("A lot opened today is sold by this rule and is not event-flattened (the "
-                        "R17 same-day allowance is on); a lot from an earlier day still is.")
-            else:
-                skip = ("The event flatten sells any lot inside the lead, a lot opened today "
-                        "included (the R17 same-day allowance is off).")
             line = (
                 f"long_term: same-day sale ON. A lot is sold inside the session-end flatten "
                 f"window: {window:g} minutes before the close ({_clock(window)} ET on a full day), "
                 f"{window + rules.pre_release_extra_flatten_min:g} minutes before it on the two "
-                f"days before a release and on the day of an after-the-close release, and a half "
-                f"day by the exchange calendar's own close. A "
+                f"days before a release, and a half day by the exchange calendar's own close. A "
                 f"lot that opened on an earlier day is sold at the first fresh printed bid; with "
                 f"no fresh printed bid it is held and asked again every cycle. No new long_term "
                 f"entry opens in the last {LONG_TERM_LAST_ENTRY_BUFFER_MIN} minutes before that "
                 f"window. The {config.get('long_term_max_hold_days')}-day max hold and the "
                 f"{config.get('long_term_event_flatten_lead_days')}-day event flatten stay as "
-                f"backstops. {skip} A prod profile keeps this on. To carry a lot overnight (paper "
-                f"only), set {KEY} to false and restart. {values}")
+                f"backstops. A prod profile keeps this on. To carry a lot overnight (paper only), "
+                f"set {KEY} to false and restart. {values}")
         else:
             line = (
                 f"long_term: overnight carry ON (same-day sale OFF). A lot is held to its target, "

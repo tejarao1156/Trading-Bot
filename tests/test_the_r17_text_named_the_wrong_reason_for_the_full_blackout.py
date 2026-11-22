@@ -3,18 +3,13 @@
 Live, 20 Nov 2026, in the boot log at 06:00:30 and 21:33:38 ET and in the `/api/switches` row
 for the R17 switch: "Next earnings event: Q4 2026 earnings, Wed 27 Jan 2027 16:05 ET ... This
 report is not after the close, so the full blackout applies to it." A 16:05 report IS after the
-16:00 close. The real cause was the one-report allowance of 19 Oct 2026, which ended on 22 Oct
-2026: a report dated after that day got no cut-off from `same_day_cutoff`. So an operator read
-"SAME-DAY ... allows a new position" over a mode that had no effect on the next report, and a
-reason that was false.
+16:00 close. The real cause is `SAME_DAY_AUTHORISED_THROUGH` (22 Oct 2026): the operator approved
+the same-day allowance for one report, and a report dated after that day gets no cut-off from
+`same_day_cutoff`. So an operator read "SAME-DAY ... allows a new position" over a mode that has
+no effect on the next report, and a reason that was false.
 
-**Changed 21 Nov 2026 (R17-EVERY-REPORT).** The operator renewed the allowance for every report
-("anyway we look at all the values right it shouldnt stop trading it have to trade whateevr it
-is", 19:47:11 ET). The end date is gone, so the 27 Jan 2027 report now HAS a cut-off and the
-boot line says it. What these tests keep: each full-blackout reason is given only where
-`same_day_cutoff` really returns `None` (not an earnings report; inside the session), and the
-false reason is never in the text. The text itself follows the rule: `tests/test_r17_texts_follow_
-the_rule.py`.
+Text only. `same_day_cutoff` and every rule are untouched; these tests also check that each
+reason is given only where `same_day_cutoff` really returns `None`.
 """
 from __future__ import annotations
 
@@ -25,6 +20,7 @@ from test_r17_same_day_config import KEY, reading
 from tbot.config import DEFAULTS, load_config
 from tbot.data import events as events_module
 from tbot.data.events import (
+    SAME_DAY_AUTHORISED_THROUGH,
     TSLA_SCHEDULE,
     ScheduledEvent,
     same_day_cutoff,
@@ -40,20 +36,19 @@ def _next_report(now: dt.datetime) -> ScheduledEvent:
 
 
 def test_the_r17_text_named_the_wrong_reason_for_the_full_blackout():
-    """The 27 Jan 2027 report, 16:05 ET: after the close. It had no cut-off only because the
-    allowance had ended; with it renewed it has one, and the text says that and not the old reason."""
+    """The 27 Jan 2027 report, 16:05 ET: after the close, and past the allowance."""
     now = dt.datetime(2026, 11, 23, 10, 0, tzinfo=ET)
     event = _next_report(now)
     assert event.when.astimezone(ET) == dt.datetime(2027, 1, 27, 16, 5, tzinfo=ET)
-    assert same_day_cutoff(event) == dt.datetime(2027, 1, 27, 14, 0, tzinfo=ET), (
-        "the premise: the renewed allowance gives this report its cut-off")
+    assert same_day_cutoff(event) is None, "the premise: this report gets the full blackout"
 
     r = reading(now=now)
 
-    assert r["mode"] == "same_day" and r["cutoff"] == "2027-01-27T14:00:00-05:00"
+    assert r["mode"] == "same_day" and r["cutoff"] is None
     assert WRONG not in r["text"], "the false reason is still in the text"
-    assert "ended" not in r["text"] and "full blackout applies" not in r["text"]
-    assert "New positions stop at Wed 27 Jan 2027 14:00 ET" in r["text"]
+    assert full_blackout_reason(event) in r["text"]
+    assert "ended on Thu 22 Oct 2026" in r["text"]
+    assert "full blackout" in r["text"]
     assert "Wed 27 Jan 2027 16:05 ET" in r["text"]
 
 
@@ -64,6 +59,7 @@ def test_a_report_inside_the_session_was_called_after_the_close(monkeypatch):
                             dt.datetime(2026, 10, 21, 10, 0, tzinfo=ET), "earnings",
                             source="a test calendar", confirmed=True)
     monkeypatch.setattr(events_module, "TSLA_SCHEDULE", [inside])
+    assert inside.when.astimezone(ET).date() <= SAME_DAY_AUTHORISED_THROUGH
     assert same_day_cutoff(inside) is None
 
     r = reading(now=dt.datetime(2026, 10, 19, 20, 0, tzinfo=ET))
@@ -71,19 +67,18 @@ def test_a_report_inside_the_session_was_called_after_the_close(monkeypatch):
     assert WRONG not in r["text"]
     assert full_blackout_reason(inside) in r["text"]
     assert "inside that day's session" in r["text"]
-    assert "ended" not in r["text"], "no allowance has an end date any more"
+    assert "ended on" not in r["text"], "the allowance had not ended for this date"
 
 
 def test_the_reasons_follow_the_order_same_day_cutoff_decides_in():
-    inside = ScheduledEvent("later", dt.datetime(2027, 1, 27, 10, 0, tzinfo=ET), "earnings",
-                            source="a test", confirmed=True)
+    after = ScheduledEvent("later", dt.datetime(2027, 1, 27, 10, 0, tzinfo=ET), "earnings",
+                           source="a test", confirmed=True)
     other = ScheduledEvent("delivery", dt.datetime(2026, 10, 21, 16, 5, tzinfo=ET), "deliveries",
                            source="a test", confirmed=True)
-    # A 2027 report inside its own session: no cut-off, and the reason is the session. (Until 21
-    # Nov 2026 the date was checked first and the reason was "the allowance ended".)
-    assert same_day_cutoff(inside) is None
-    assert "inside that day's session" in full_blackout_reason(inside)
-    assert "ended" not in full_blackout_reason(inside)
+    # Dated after the allowance AND inside the session: the allowance is said, as the
+    # function checks the date first.
+    assert same_day_cutoff(after) is None
+    assert "ended on" in full_blackout_reason(after)
     # Not an earnings report at all.
     assert same_day_cutoff(other) is None
     assert "earnings reports only" in full_blackout_reason(other)

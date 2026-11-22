@@ -27,8 +27,7 @@ from tests.page_harness import js, run_page
 
 NOW = dt.datetime(2026, 10, 2, 12, 0, tzinfo=dt.UTC)
 MODE_KEYS = ("long_term_mode", "opening_drive_mode", "macd_rsi_mode", "signal_desk_mode", "held_read_mode",
-             "held_watch_mode", "exit_trend_mode", "chart_gate_mode", "earnings_blackout_mode",
-             "long_term_entry_read_mode")
+             "held_watch_mode", "exit_trend_mode", "chart_gate_mode", "earnings_blackout_mode")
 STRATEGY_MODE_KEYS = ("long_term_mode", "opening_drive_mode", "macd_rsi_mode", "signal_desk_mode")
 NOT_MODES = {"expiry_no_open_after", "account_type", "profile"}      # the other keys of config_table.FORMATS
 
@@ -97,10 +96,7 @@ def test_a_mode_set_by_the_environment_said_default(tmp_path, monkeypatch):
     monkeypatch.setenv("TBOT_HELD_READ_MODE", "shadow")
     cfg = {"held_read_mode": "shadow"}
     assert _mode(_served(tmp_path, cfg), "held_read_mode")["source"] == "environment"
-    # P3-2 (21 Nov 2026, the W2-PAGE verifier's note N1): this pinned "boot value (default; ...". The word "default" there is
-    # the origin of the boot copy, not the state, and the W1 review asked for it to be gone: the origin is now "built-in".
-    # `tests/test_p3_live_tier_age.py` pins that no origin is called "default" before a live tier is read.
-    assert _mode(_served(tmp_path, cfg), "opening_drive_mode")["source"].startswith("boot value (built-in;"), \
+    assert _mode(_served(tmp_path, cfg), "opening_drive_mode")["source"].startswith("boot value (default;"), \
         "a strategy mode with no live tier read yet says it is the boot value (W1)"
     assert _mode(_served(tmp_path, cfg), "held_watch_mode")["source"] == "default"
 
@@ -128,8 +124,7 @@ def test_a_mode_rollback_named_a_value_that_is_not_the_safer_one():
     assert api_mod._MODE_ROLLBACK == {
         "long_term_mode": None, "opening_drive_mode": "shadow", "macd_rsi_mode": "shadow",
         "signal_desk_mode": "shadow", "held_read_mode": "off", "held_watch_mode": "off",
-        "exit_trend_mode": "off", "chart_gate_mode": "veto", "earnings_blackout_mode": "full",
-        "long_term_entry_read_mode": "off"}
+        "exit_trend_mode": "off", "chart_gate_mode": "veto", "earnings_blackout_mode": "full"}
     assert api_mod._MODE_LEGAL["held_watch_mode"] == config_mod.HELD_WATCH_MODES
     assert "act" not in api_mod._MODE_LEGAL["held_watch_mode"], "act is reserved and refused for the watch"
 

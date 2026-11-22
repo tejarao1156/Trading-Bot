@@ -40,6 +40,7 @@ __all__ = [
     "MACRO_FAMILIES",
     "MACRO_NOTE",
     "MACRO_SCHEDULE",
+    "SAME_DAY_AUTHORISED_THROUGH",
     "SAME_DAY_ENTRY_CUTOFF",
     "SCHEDULED_CLASSES",
     "TSLA_SCHEDULE",
@@ -277,26 +278,16 @@ _FORWARD_LOOKING = re.compile(
 #     quarter**, pre-open -- the two 2026 wires carry a 13:04-13:05 UTC
 #     timestamp, which is 09:04-09:05 ET.
 #   * `Q4 2026 deliveries` is stamped 2027-01-02, which is a **Saturday**, with
-#     2027-01-01 a market holiday. The day Tesla will use for this release is
-#     UNKNOWN: Saturday 2 Jan or Monday 4 Jan 2027. An earlier version of this
-#     note called a Saturday release impossible and said the real date was
-#     near-certain to be the Monday. That was wrong. Tesla's own record has
-#     weekend releases on Sat 2 Jan 2021, Sat 2 Oct 2021, Sun 2 Jan 2022, Sat 2
-#     Apr 2022, Sat 2 Jul 2022, Sun 2 Oct 2022, Sun 2 Apr 2023 and Sun 2 Jul 2023
-#     (docs/audit/research/event-calendar-tesla.csv, built 3 Oct 2026 from the
-#     data.sec.gov submissions and the ir.tesla.com sitemap). Every release since
-#     Q3 2023 fell on a weekday, but the second day of a quarter (2 Jan, 2 Apr,
-#     2 Jul, 2 Oct) has not fallen on a weekend since 2 Jul 2023, so no weekend
-#     case has been seen since. (The second of an ordinary month did: 2 Mar 2024
-#     was a Saturday, 2 Jun 2024 a Sunday.) The entry
-#     is left alone and flagged rather than moved: moving it would be inventing a
-#     second date to cover the first, and the person who reads Tesla's January
-#     release replaces it in place (see the docstring after `TSLA_SCHEDULE`). What
-#     the entry does as it stands: a Saturday release refuses no session
-#     (2027-01-01 is a holiday and 2027-01-02 and -03 are the weekend); a Monday
-#     release refuses 09:01 to 09:31 on 4 Jan 2027. Separately, the deliveries
-#     calendar goes blind at 09:01 on the 2nd, because the row is an unconfirmed
-#     guess that has passed, and says so as an alarm line, not as a refusal.
+#     2027-01-01 a market holiday. A release cannot land there, and the four
+#     verified releases above all fell on a weekday, so the real date is almost
+#     certainly Monday 2027-01-04. The entry is left alone and flagged rather
+#     than moved, for two reasons: moving it would be inventing a second date to
+#     cover the first, and it would *loosen* as much as it tightens -- the
+#     current window blacks out the 2026-12-31 session, and a window around
+#     2027-01-04 would not. What is recorded instead is the consequence, so the
+#     operator fixes it against Tesla's announcement: as it stands this entry
+#     blacks out no session at all near the release it names, because
+#     2027-01-01 is a holiday and 2027-01-02 and -03 are the weekend.
 #
 # Re-checked 2026-09-27 (CAL-1): still no primary confirmation. A web search
 # turned up the same aggregator figure as before, 2026-10-28, from TipRanks,
@@ -567,37 +558,6 @@ _EARNINGS_Q3_2026_SOURCE = (
     "last eight quarters. The aggregators' 2026-10-28 is contradicted by Tesla's "
     "own text")
 
-# W3-CAL C3-1 (21 Nov 2026). The Q4 2026 deliveries row keeps its guessed date and now says the
-# day is unknown. Every source below is written with dates as "2 Jan 2027" and not in ISO form,
-# for the reason given at `_EARNINGS_Q3_2026_SOURCE`.
-_DELIVERIES_Q4_2026_SOURCE = (
-    _DELIVERIES_CADENCE + "; 2 Jan 2027 is a Saturday, so the day Tesla will use for this "
-    "release is UNKNOWN (Saturday 2 Jan or Monday 4 Jan 2027): Tesla released on weekend dates "
-    "from 2021 to Sun 2 Jul 2023 (Sat 2 Jan 2021, Sat 2 Oct 2021, Sun 2 Jan 2022, Sat 2 Apr "
-    "2022, Sat 2 Jul 2022, Sun 2 Oct 2022, Sun 2 Apr 2023, Sun 2 Jul 2023) and on weekdays "
-    "since Q3 2023, and the second day of a quarter (2 Jan, 2 Apr, 2 Jul, 2 Oct) has not "
-    "fallen on a weekend since 2 Jul 2023 (a Sunday)")
-# The Q1 2027 rows are ESTIMATES. Nobody has read either date off a Tesla release; they exist so
-# that the January edit is one in-place edit of the Q4 row and the list cannot run out behind it.
-# They do NOT remove the 27 Jan 2027 cliff (see the docstring after `TSLA_SCHEDULE`).
-_EARNINGS_Q1_2027_SOURCE = (
-    "an ESTIMATE extrapolated from Tesla's first-quarter pattern, not a Tesla announcement, "
-    "written on 21 Nov 2026: Tesla's first-quarter "
-    "results fell on 19 to 23 April in each of the last five years (20 Apr 2022, 19 Apr 2023, "
-    "23 Apr 2024, 22 Apr 2025, 22 Apr 2026, read from Tesla's SEC filing record at data.sec.gov "
-    "and the ir.tesla.com sitemap on 3 Oct 2026), and Wed 21 Apr 2027 is the only Wednesday in "
-    "that range; 19 of the 24 reports from Jan 2021 to Oct 2026 were on a Wednesday (3 on a "
-    "Tuesday, 2 on a Monday), so Tue 20 Apr or Thu 22 Apr 2027 cannot be ruled out. "
-    "Unconfirmed by Tesla: nothing was announced as of 21 Nov 2026, and Tesla names the date "
-    "in its production-and-deliveries release, expected on 2 Apr 2027")
-_DELIVERIES_Q1_2027_SOURCE = (
-    "an ESTIMATE, not a Tesla announcement, written on 21 Nov 2026: extrapolated from Tesla's "
-    "production-and-deliveries cadence, which lands on the second day of the new quarter, "
-    "pre-open (Q1 2026 04-02, Q2 2026 07-02, Q3 2026 10-02, each read off the 8-K Tesla filed "
-    "that day). Fri 2 Apr 2027 is a session on the exchange calendar (Good Friday, Fri 26 Mar "
-    "2027, is the closed day near it). Unconfirmed by Tesla: nothing was announced as of 21 Nov "
-    "2026")
-
 TSLA_SCHEDULE: list[ScheduledEvent] = [
     ScheduledEvent("Q3 2026 deliveries", dt.datetime(2026, 10, 2, 9, 1, tzinfo=ET),
                    "deliveries", source=_DELIVERIES_Q3_2026_SOURCE,
@@ -613,71 +573,12 @@ TSLA_SCHEDULE: list[ScheduledEvent] = [
                    "deliveries",
                    blackout_before=_DELIVERIES_BEFORE,
                    blackout_after=_DELIVERIES_AFTER,
-                   source=_DELIVERIES_Q4_2026_SOURCE,
-                   note="a Saturday: the real day is unknown (Sat 2 Jan or Mon 4 Jan)"),
+                   source=_DELIVERIES_CADENCE + "; 2027-01-02 is a Saturday, so "
+                                                "this one cannot be right"),
     ScheduledEvent("Q4 2026 earnings", dt.datetime(2027, 1, 27, 16, 5, tzinfo=ET),
                    "earnings", source=_EARNINGS_CADENCE, blackout_days_before=3,
                    note="after the close"),
-    ScheduledEvent("Q1 2027 deliveries", dt.datetime(2027, 4, 2, 9, 1, tzinfo=ET),
-                   "deliveries",
-                   blackout_before=_DELIVERIES_BEFORE,
-                   blackout_after=_DELIVERIES_AFTER,
-                   source=_DELIVERIES_Q1_2027_SOURCE,
-                   note="an estimate; pre-open release"),
-    ScheduledEvent("Q1 2027 earnings", dt.datetime(2027, 4, 21, 16, 5, tzinfo=ET),
-                   "earnings", source=_EARNINGS_Q1_2027_SOURCE, blackout_days_before=3,
-                   note="an estimate; after the close"),
 ]
-"""How a person keeps this list covering the present (W3-CAL C3-1, 21 Nov 2026).
-
-Nothing in it is read from Tesla by the bot: ir.tesla.com answers a script with HTTP 403 and there
-is no feed, so every row after ``Q3 2026`` is an estimate until a person replaces it.
-
-**The cliff.** ``Q4 2026 earnings`` (Wed 27 Jan 2027 16:05 ET) is unconfirmed, and
-``_schedule_coverage`` will not step over an unconfirmed row that has passed. From that minute the
-earnings calendar cannot answer, and R17 refuses every new position from Thu 28 Jan 2027 16:06 ET,
-with or without a row after it. The Q1 2027 rows do not remove that cliff. They exist so that the
-edit below is ONE edit and the list cannot run out behind it. Adding a later row beside a stale one
-does not clear it, and confirming the Q4 row with no row after it leaves the calendar blind at the
-same minute. Letting the walk step over a passed guess would remove the cliff without a date; it
-loosens R17 (a report that slips past the guess would be traded into), needs the operator's word,
-and is not built.
-
-**The January procedure, and every quarter after it.**
-
-1. On 2 to 4 Jan 2027 a person reads Tesla's Q4 2026 production-and-deliveries release (on
-   ir.tesla.com, or a wire copy of it) for the results date. The bot cannot read it. Tesla names
-   the results date there, 19 to 27 days ahead.
-2. Replace ``Q4 2026 earnings`` IN PLACE: the date and minute Tesla names, ``confirmed=True``, and
-   a source that says whether it was read at a primary source or at a secondary copy, with the word
-   "read" and the date, written "4 Jan 2027" and not in ISO form.
-   ``test_a_confirmed_entry_whose_source_never_names_what_was_read_is_refused`` and
-   ``test_no_scheduled_events_source_cites_another_events_dates`` fail the build otherwise.
-3. Replace ``Q4 2026 deliveries`` in place the same way, with the day Tesla used.
-4. Leave ``Q1 2027 earnings`` and ``Q1 2027 deliveries`` unconfirmed (move them if Tesla names
-   other dates), and add the rows after them, unconfirmed, each with its own source.
-5. Repeat each quarter on the 2nd to 4th: replace the next row in place, add the row after it.
-   Then update this docstring and the tests that pin the old list. The January edit turns these
-   seven red, because each pins a Q4 row as a guess, and
-   ``test_the_tests_the_january_edit_turns_red_are_the_ones_the_procedure_names`` checks this list:
-   ``test_a_blind_calendar_refused_nothing_in_same_day_mode`` (tests/test_r17_same_day.py),
-   ``test_the_deliveries_window_after_confirmation_is_unchanged`` and
-   ``test_the_real_calendar_still_alarms_when_the_next_deliveries_date_passes_unconfirmed``
-   (tests/test_the_deliveries_calendar_confirmation.py),
-   ``test_the_calendar_alarms_for_deliveries_are_unchanged``
-   (tests/test_the_deliveries_window_blocked_three_sessions.py),
-   ``test_the_boot_line_named_an_event_when_the_calendar_was_blind``
-   (tests/test_r17_same_day_config.py) and
-   ``test_a_blind_calendar_was_told_the_report_is_not_after_the_close`` and
-   ``test_the_r17_text_named_the_wrong_reason_for_the_full_blackout``
-   (tests/test_the_r17_text_named_the_wrong_reason_for_the_full_blackout.py). The first six go red
-   on the minimal edit (Q4 earnings confirmed at the same date); the seventh asserts the next
-   report is exactly 27 Jan 16:05, so it goes red only if the date moves. The tests of
-   tests/test_the_tesla_calendar_past_28_jan_2027.py are written to survive the edit
-   (``test_the_january_edit_turned_a_test_of_this_file_red`` plants it and runs them), but its
-   Q1 pins (dates, ``confirmed`` false, the 8 Apr warning, the five April flatten days) move with
-   the Q1 rows at the April edit.
-"""
 
 
 def _legacy_deliveries(schedule: list[ScheduledEvent],
@@ -1121,19 +1022,20 @@ SAME_DAY_ENTRY_CUTOFF = dt.time(14, 0)
 report, no new position is opened (the operator, 19 Oct 2026: "Tue and Wed until 14:00").
 
 It is a margin, not the guard: the guard is the session-end flatten, which closes every lot the
-same day (15:40, and 15:30 on the two calendar days before a release and on the day of an
-after-the-close release). The cut-off leaves that flatten at least an hour and a half of cycles
-to complete before the bell, on the one evening where a lot carried past the bell would be held
-through the report. Not a dial: one more key is one more door that has to be pinned on a prod
-profile.
+same day (15:40, and 15:30 on the two calendar days before a release). The cut-off leaves that
+flatten at least an hour and a half of cycles to complete before the bell, on the one evening
+where a lot carried past the bell would be held through the report. Not a dial: one more key is
+one more door that has to be pinned on a prod profile."""
 
-**There is no end date (R17-EVERY-REPORT, 21 Nov 2026).** Until then ``SAME_DAY_AUTHORISED_THROUGH``
-(22 Oct 2026) ended the allowance after the one report it was approved for (Tesla's Q3 2026 report
-of 21 Oct), and a later report got the full blackout until the operator renewed it. He renewed it
-for every report: "anyway we look at all the values right it shouldnt stop trading it have to
-trade whateevr it is" (21 Nov 2026, 19:47:11 ET; a reading, in CLAUDE.md section 4). The constant
-and its test are gone. The lever that remains is the key ``earnings_blackout_mode``: ``full`` is
-the rollback, and a prod profile is pinned to it."""
+SAME_DAY_AUTHORISED_THROUGH = dt.date(2026, 10, 22)
+"""The last Eastern date of the one report the same-day allowance was approved for.
+
+The operator approved it for Tesla's Q3 2026 report (Wed 21 Oct 2026) on 19 Oct 2026: "New
+trades allowed Tue and Wed until 14:00 and Thu". An earnings report dated after this day gets no
+cut-off from :func:`same_day_cutoff`, so the FULL blackout applies to it, on paper too, until the
+operator renews the allowance (move this date, with his words, through the usual pipeline). The
+independent verifier found the allowance had no end date: on paper it also opened the next
+report's window (Tue 26 Jan 2027 10:00 passed)."""
 
 
 def earnings_blackout_mode(config: Mapping[str, Any] | None) -> str:
@@ -1170,13 +1072,13 @@ def same_day_cutoff(event: ScheduledEvent) -> dt.datetime | None:
     in the morning, and no cut-off at 14:00 describes it; so it gets none and the window stays
     shut. A report on a day with no session (a weekend) lands after the last flatten there is,
     so it has a cut-off like any other. Eastern throughout, and the close is the exchange
-    calendar's, never a literal 16:00. Every earnings report that lands after the close has one,
-    whatever its date and whether or not Tesla has confirmed it: the lot is flat by 15:30 or 15:40
-    on any date, so the date of the report decides only where the cut-off falls.
+    calendar's, never a literal 16:00.
     """
     if event.kind != "earnings":
         return None
     local = event.when.astimezone(ET)
+    if local.date() > SAME_DAY_AUTHORISED_THROUGH:
+        return None                                  # not approved for this report: full blackout
     session = session_for(local.date())
     if session is not None and event.when < session.close:
         return None

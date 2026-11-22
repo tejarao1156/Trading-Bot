@@ -355,11 +355,8 @@ def test_account_state_serialised_as_json_is_caught():
                         account_type="margin", friction_spent_today=22.5,
                         open_positions=2, maintenance_excess=5539.73,
                         trades_today=3)
-    # `default=sorted`: `AccountState.long_term_open_rights` (LONG-TERM-ONE-SIDE, wave 3) is a frozenset of option
-    # rights, the one field that is not JSON-native. Nothing in `src` serialises an `AccountState` (grepped, 22 Nov
-    # 2026); this test builds the JSON shape by hand to prove the guard catches it, and a set serialises as a list.
     for shape in (repr(acct),
-                  json.dumps(dataclasses.asdict(acct), default=sorted),
+                  json.dumps(dataclasses.asdict(acct)),
                   json.dumps({"cash": 5539.73, "open_positions": 2}),
                   json.dumps({"equity": 5539.73}),
                   "cash = 5539.73, open positions = 2"):

@@ -28,18 +28,6 @@ from pathlib import Path
 
 import pytest
 
-# DATA-DIR (21 Nov 2026): the generic guard against any test write under the live data folder (a new module, so this
-# file takes one import; see its docstring). The PD-2 marker guard below stays as it was. The import is tolerant for the same
-# reason `_child_python_module` is: `test_a_test_reached_a_third_party_host`, `test_the_root_logger_leaked_between_tests` and
-# `test_webull_chain_suite_isolation` copy THIS file into a scratch tree to run a nested pytest, where there is no `tests`
-# package. In the real tree the import cannot fail without `tests/test_the_suite_never_writes_under_the_real_data_dir.py`
-# failing first (it imports the module and checks that this file carries both fixtures).
-with contextlib.suppress(ImportError):
-    from tests._real_data_dir_guard import (  # noqa: F401  (fixtures: autouse and overridable)
-        _no_test_writes_under_the_real_data_dir,
-        _real_data_dir_for_guard,
-    )
-
 FIXTURES = Path(__file__).parent / "fixtures"
 CHAIN_GZ = FIXTURES / "tsla_chain_20260903.json.gz"
 SRC_TBOT = Path(__file__).resolve().parent.parent / "src" / "tbot"
@@ -1351,17 +1339,3 @@ def _the_chain_fetch_asks_one_batch_at_a_time_unless_a_test_asks(request, monkey
     import tbot.data.webull_chain as webull_chain
 
     monkeypatch.setattr(webull_chain, "CHAIN_CONCURRENCY", 1)
-
-
-@pytest.fixture(autouse=True)
-def _the_change_ledger_door_reads_nothing_real(request, monkeypatch):
-    """W3-REVIEW R3-4 (21 Nov 2026), named after the mistake it would be: `config_sync.apply_overlay` reads
-    `<data_dir>/change_ledger.jsonl` (the daily review's change ledger) to say which stepped shadow rows are deliberate. A
-    test that builds its configuration on the default data folder would read the MACHINE'S ledger, and a row of the real
-    ledger at the same value as a test's row would turn a stale-row WARNING the test expects into an INFO line. The door
-    answers an empty ledger unless the test module sets `REAL_CHANGE_LEDGER_DOOR = True` and passes its own folder."""
-    if getattr(request.module, "REAL_CHANGE_LEDGER_DOOR", False):
-        return
-    from tbot.learning import change_ledger_door
-
-    monkeypatch.setattr(change_ledger_door, "acknowledged_rows", lambda data_dir: ({}, None))

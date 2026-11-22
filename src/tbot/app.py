@@ -163,7 +163,6 @@ from tbot.data.webull_quotes import (
     TBOT_WEBULL_BARS,
     TBOT_WEBULL_CHAIN,
     WebullQuotes,
-    held_read_pause_words,
     open_basis_from_reader,
 )
 from tbot.data.webull_quotes import (
@@ -178,13 +177,7 @@ from tbot.engine import (
 )
 from tbot.learning import shadow as shadow_loop
 from tbot.learning.desk_shadow_bar_boot import report_desk_shadow_bar
-from tbot.learning.drive_lock_boot import report_drive_lock
 from tbot.learning.earned import earned_confidence
-from tbot.learning.long_term_entry_boot import (
-    report_long_term_entry_read,
-    report_long_term_gate_first,
-    report_long_term_one_side,
-)
 from tbot.learning.long_term_same_day_boot import report_long_term_same_day
 from tbot.learning.loop import LearningLoop
 from tbot.learning.paper_loss_halts_boot import report_paper_loss_switches
@@ -218,15 +211,9 @@ from tbot.paper_trading.compute.long_term import LONG_TERM, LongTermDirection
 from tbot.paper_trading.compute.long_term import contract_cost as long_term_contract_cost
 from tbot.paper_trading.compute.long_term import pick_contract as long_term_pick_contract
 from tbot.paper_trading.compute.long_term import profile_from_config as long_term_profile
-from tbot.paper_trading.compute.long_term import rank_contracts as long_term_rank_contracts
 from tbot.paper_trading.compute.long_term import read_direction as long_term_read_direction
-from tbot.paper_trading.learning.long_term_gate_first import record_gate_first
 from tbot.paper_trading.learning.long_term_giveback_shadow import record_giveback_shadow_reading
 from tbot.paper_trading.learning.long_term_trend_shadow import record_trend_shadow_reading
-from tbot.paper_trading.risk.long_term_gate_first import (
-    GATE_FIRST_MAX_EXAMINED,
-    GateFirstAlternatives,
-)
 from tbot.paper_trading.storage.long_term_log import LongTermLog
 from tbot.research.big_moves import maybe_run_nightly as _maybe_run_big_moves
 from tbot.research.trials import TrialRegistry
@@ -269,11 +256,7 @@ from tbot.risk.portfolio import (
     venue_parts,
     venues_disagree,
 )
-from tbot.risk.r17_report import (
-    next_report_sentence,
-    report_earnings_blackout,
-    same_day_scope_words,
-)
+from tbot.risk.r17_report import report_earnings_blackout
 from tbot.risk.rules import passes_liquidity
 from tbot.shadow_learning.compute.macd_rsi import MACD_RSI_CONFIDENCE
 from tbot.shadow_learning.compute.macd_rsi import STRATEGY as MACD_RSI
@@ -5474,20 +5457,6 @@ class Application:
                               result.at)
         except Exception:
             log.exception("shadow loop: desk what-if recording failed; cycle unaffected")
-        # LONG-TERM-GATE-FIRST-SHADOW (wave 3, row 17): the cycle's record of what a gate-first picker would have
-        # picked, set by `Engine._gate_first_look` after the entry loop. A recorder, never skipped (N3a class A);
-        # its own guard so a missing table (schema v24 not yet applied) or a fault cannot silence the resolution
-        # below. One log line per cause per process.
-        try:
-            look = getattr(result, "long_term_gate_first", None) if result is not None else None
-            if look is not None:
-                with write_lock():
-                    record_gate_first(self.conn, look, now=result.at)
-        except Exception as exc:
-            cause = f"{type(exc).__name__}: {exc}"
-            if cause not in _GATE_FIRST_RECORD_FAULTS:
-                _GATE_FIRST_RECORD_FAULTS.add(cause)
-                log.exception("shadow loop: gate-first recording failed (%s); cycle unaffected", cause)
         if resolve:
             self._resolve_shadow_due()
 
@@ -5632,10 +5601,6 @@ class Application:
         loop = self.learning
         if loop is None:
             return
-        # DRIVE-LOCK: a judged record the boot seeded in memory is saved once, here (the service's own step), so a
-        # restart before any lesson resolves does not lose it. A reporting process never reaches this method.
-        if getattr(loop, "floor_marks_unsaved", False):         # a stub loop has no such mark
-            loop.save()
 
         # 1. Record every fill, with the belief that produced it -- the ones
         # submitted this cycle, and the late ones venue discovery booked.
@@ -7757,14 +7722,6 @@ def _stage_confidence_refusal(
                     "cycle is unaffected", exc_info=True)
 
 
-def _drive_lock_unreadable(state: object) -> str | None:
-    """Why the lock could not read its stored state, from the learning loop on the dashboard state, or ``None``
-    (DRIVE-LOCK fix round, 22 Nov 2026). Handed to ``earned_confidence(judged_unreadable=)`` by the drive's gate; a state
-    with no loop, or a stub loop without the attribute, gives ``None`` and the gate acts as it did."""
-    cause = getattr(getattr(state, "learning_loop", None), "lock_unreadable", None)
-    return cause if isinstance(cause, str) and cause else None
-
-
 def _opening_drive_intents(
     snapshot: ChainSnapshot, result: CycleResult, *, config: dict,
     state: DashboardState, drive_log: OpeningDriveLog, surface, asof: dt.date,
@@ -7940,16 +7897,11 @@ def _opening_drive_intents(
     # which is what `calibrate` grades `path_performance` by. It was a typed
     # literal that no test could see drift: a refuter renamed it and the whole
     # suite stayed green while the drive sat on its prior.
-    # DRIVE-LOCK (21 Nov 2026): `judged` is the last record this path reached the floor with. A path judged at 30
-    # windows or more and refused stays refused when a later change leaves it under 30 (it used to get the prior back).
     earned = earned_confidence(
         OPENING_DRIVE, OPENING_DRIVE_CONFIDENCE,
         (state.calibration.path_performance or {}).get(OPENING_DRIVE)
         if getattr(state, "calibration", None) else None,
         break_even=float(config.get("drive_break_even", 0.70)),
-        judged=(getattr(state.calibration, "judged_at_floor", None) or {}).get(OPENING_DRIVE)
-        if getattr(state, "calibration", None) else None,
-        judged_unreadable=_drive_lock_unreadable(state),
     )
     confidence = min(earned.confidence,
                      float(result.level.confidence_ceiling))
@@ -8829,70 +8781,6 @@ def _chain_book_tier(source: str | None, dte: int | None, config: Mapping[str, A
         return None
 
 
-_GATE_FIRST_RECORD_FAULTS: set[str] = set()
-"""Causes of a gate-first RECORDING fault (the table missing, a lock, a bad value) this process has logged:
-one traceback per cause, not one per cycle."""
-
-_GATE_FIRST_CARRIER_FAULTS: set[str] = set()
-"""Causes of a fault while BUILDING the alternatives, logged once per cause per process."""
-
-
-def _long_term_gate_first_carrier(intent: OrderIntent, snapshot: ChainSnapshot, *, config: dict,
-                                  direction: str, asof: dt.date, profile, held, cooled
-                                  ) -> GateFirstAlternatives | None:
-    """The alternatives to this cycle's live ``long_term`` pick, for the gate-first record (LONG-TERM-GATE-FIRST-SHADOW,
-    wave 3, row 17); ``None`` while the record is off. **Never raises and never changes the live intent.**
-
-    On only while ``long_term_gate_first_shadow_enabled`` is ``True`` on the ``paper`` profile (the pin's second
-    lock). The contracts are ranked by :func:`tbot.paper_trading.compute.long_term.rank_contracts` (built on
-    ``pick_contract``, which is not edited) with the SAME ``held`` and ``cooled`` the live pick used, and each one
-    after the live pick becomes an intent by ``dataclasses.replace`` of the live ``intent``: the same quantity,
-    underlying age and tag, repriced at its own ask, its own take-profit target, its own quote age, and a meta whose
-    quote-specific values are its own. **No new order-object construction site** (the order-site counts of this module do not move), and the
-    meta carries ``gate_first_shadow: True`` so an alternative that ever reached a submit would say what it was. The
-    engine stamps the cycle's clock on each before the rules see it, as it does for the live candidate.
-    """
-    try:
-        if config.get("long_term_gate_first_shadow_enabled") is not True or config.get("profile") != PAPER:
-            return None
-        ranked = long_term_rank_contracts(
-            snapshot.quotes, direction, asof=asof, config=config, profile=profile, held=held,
-            cooled_off=cooled, limit=GATE_FIRST_MAX_EXAMINED + 2)
-        live_occ = intent.legs[0].quote.occ_symbol
-        built = []
-        for quote in ranked:                      # named `quote`: tests/test_iv_known_was_written_by_five_and_read_by_nobody.py
-            # evaluates the `iv` expression below with the name `quote` bound, exactly as written
-            if quote.occ_symbol == live_occ:
-                continue
-            age = snapshot.quote_age_for(quote)
-            meta = dict(intent.meta or {})
-            meta["headline"] = f"long-term {'call' if direction == 'up' else 'put'}: {quote.occ_symbol}"
-            meta["greeks"] = {"delta": quote.delta, "theta": quote.theta,
-                              "vega": quote.vega if quote.vega_known else None,
-                              "iv": quote.iv if quote.iv_known else None}
-            detail = dict(meta.get("long_term") or {})
-            detail.update(dte=quote.dte(asof), delta=quote.delta, cost=long_term_contract_cost(quote),
-                          spread_fraction=quote.spread_fraction, quote_age_s=age,
-                          quote_stamp=quote.fetched_at.isoformat() if quote.fetched_at is not None else None,
-                          carried=quote.carried,
-                          book_tier=_chain_book_tier(snapshot.source, quote.dte(asof), config))
-            meta["long_term"] = detail
-            meta["gate_first_shadow"] = True
-            built.append(replace(
-                intent, legs=[Leg(quote=quote, side=Side.BUY)], limit_price=quote.ask,
-                profit_target=profile.take_profit_fraction * quote.ask * 100.0, quote_age_s=age,
-                meta=meta))
-        return GateFirstAlternatives(intents=tuple(built[:GATE_FIRST_MAX_EXAMINED + 1]),
-                                     ranked_total=len(ranked))
-    except Exception as exc:
-        cause = f"{type(exc).__name__}: {exc}"
-        if cause not in _GATE_FIRST_CARRIER_FAULTS:
-            _GATE_FIRST_CARRIER_FAULTS.add(cause)
-            log.exception("gate-first record: the alternatives could not be built (%s); the live pick is "
-                          "unchanged and no record is written this cycle", cause)
-        return None
-
-
 def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: dict,
                        state: DashboardState, log: LongTermLog, asof: dt.date,
                        bar_stage=None) -> list[OrderIntent]:
@@ -9011,16 +8899,6 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
     )
     say(f"proposed {quote.occ_symbol} at ${quote.ask:.2f} (direction {direction}, cost "
        f"${cost or 0:.0f})")
-    # LONG-TERM-GATE-FIRST-SHADOW (wave 3, row 17): hand the engine the alternatives to the live pick, for the
-    # record of what a gate-first picker would have picked. After the live intent is complete, in its own guard
-    # that never raises, and on the result, never in the returned list: the live intent is returned exactly as it
-    # was built above.
-    carrier = _long_term_gate_first_carrier(
-        intent, snapshot, config=config, direction=direction, asof=asof, profile=profile, held=held,
-        cooled=cooled)
-    if carrier is not None:
-        with contextlib.suppress(Exception):          # a result with no such field must not cost the live intent
-            result.long_term_alternatives = carrier
     return [intent]
 
 
@@ -9197,14 +9075,11 @@ def _report_macd_rsi(config: dict, built_in: dict, rows: dict, env, *,
                     "It sells a lot in profit when RSI crosses "
                     f"{config.get('macd_rsi_rsi_exit')} or the histogram turns. "
                     "This is a decision to run the operator's rule on paper. ")
-                # R17-EVERY-REPORT (21 Nov 2026): built from the rule (`tbot.risk.r17_report`), never
-                # from a typed report date: this sentence named the 21 Oct 2026 report for a month.
                 r17 = (
-                    "Rule R17 is the event blackout. "
-                    "In full mode it refuses every new position inside an earnings window. "
-                    f"{same_day_scope_words()} "
-                    f"{next_report_sentence()}. "
-                    "The R17 boot line says which mode runs. "
+                    "Rule R17 guards the TSLA report of 21 Oct 2026, after the close. "
+                    "In full mode it refuses all orders from 19 to 22 Oct. "
+                    "In same-day mode (the paper default) it refuses only from 14:00 ET on 21 Oct "
+                    "until the report. The R17 boot line says which mode runs. "
                     "The bot records the signals and the refusals in both modes. ")
             else:
                 orders = (
@@ -9554,11 +9429,6 @@ def _refusal_code(err: str) -> str:
         return "LOSING_STREAK_HALT"
     if "forbids opening" in err:
         return "LEVEL_SHUT"
-    if err.startswith("ENTRY READ FAILED"):
-        # LONG-TERM-ENTRY-READ (wave 3): a fault in OUR code on the entry read's path (the read stage, or the
-        # rules on the fresh quote). Not an exit finding: it must never start with a stuck-exit stem of the page
-        # (`HELD READ`, `EXIT NOT ...`). A step that failed.
-        return "STAGE_ERROR"
     if err.startswith("ingest over budget"):
         return "INGEST_SLOW"
     if err.startswith("VENUE FILL"):
@@ -11329,46 +11199,6 @@ def _build_held_reader(config: dict, builder: WebullChainBuilder | None, quotes:
         return None
 
 
-def _build_entry_reader(config: dict, builder: WebullChainBuilder | None, quotes: Any,
-                        exit_rules: ExitRules, *, read_only: bool) -> HeldReader | None:
-    """The in-cycle reader a ``long_term`` ENTRY is priced off, handed to the engine as ``entry_reads``, or
-    ``None`` (LONG-TERM-ENTRY-READ, wave 3, plan row 16).
-
-    A SECOND :class:`HeldReader` over the same Webull reader and the SAME option-snapshot window the scan, the
-    watch and the held read count on, so a request spent here is counted where every other request is. It is
-    built apart from :func:`_build_held_reader` on purpose: it must not depend on ``held_read_mode`` (a host
-    that rolled the exit read back to ``off`` still prices its entries), and the exit-side reader, its boot
-    line and the Sell fast lane stay exactly as they were.
-
-    ``None`` for mode ``off`` (a prod profile or any real-money credential forces ``off`` upstream, in
-    ``enforce_profile``, and this checks the profile again, exactly), for a reporting process beside a live
-    service, for a build with no Webull chain builder or no Webull reader, and for a reader or a builder
-    without the pieces the read needs. Never raises.
-    """
-    try:
-        mode = config.get("long_term_entry_read_mode")
-        if (type(mode) is not str or mode not in ("shadow", "read", "read_resend")
-                or config.get("profile") != "paper" or read_only
-                or builder is None or quotes is None):
-            return None
-        limiter = getattr(builder, "_snapshot_limiter", None)
-        if (limiter is None or not callable(getattr(limiter, "remaining", None))
-                or not callable(getattr(limiter, "record", None))
-                or not callable(getattr(quotes, "entry_snapshot", None))
-                or not callable(getattr(quotes, "entry_hold_reason", None))):
-            log.error("entry read: the Webull reader or the chain builder lacks what the in-cycle read "
-                      "needs; it is OFF this boot")
-            return None
-        # The entry read's OWN path on the shared reader (review S2 of 22 Nov 2026): it yields to every open
-        # breaker and its failures never touch the held path, so a failed entry read cannot hold the next
-        # cycle's stop and target read. Attribute references, so the dead-symbol guard sees the two callers.
-        return HeldReader(quotes, limiter, max_age_s=float(exit_rules.trail_max_quote_age_s),
-                          hold_reason=quotes.entry_hold_reason, snapshot=quotes.entry_snapshot)
-    except Exception:
-        log.exception("could not build the entry reader; a long_term entry is priced off the chain row")
-        return None
-
-
 HELD_READ_KEYS: tuple[str, ...] = ("held_read_mode",)
 """The in-cycle read's key, in the shape the boot line shows it."""
 
@@ -11401,7 +11231,7 @@ def _report_held_read(config: dict, built_in: dict, rows: dict, env,
                     f"exit stage (at most one option request a cycle, none on a healthy cycle, "
                     f"counted on the shared option-snapshot window the scan and the watch count on "
                     f"({SNAPSHOT_REQUESTS_PER_60S} a minute since R4) and never waited for, skipped "
-                    f"when the window has no room, or when {held_read_pause_words()}); {what}, off the printed bid "
+                    f"when the window has no room or a breaker is open); {what}, off the printed bid "
                     f"of a two-sided quote the venue stamped (the stamp no more than {MAX_STAMP_AHEAD_S:.0f}s ahead of "
                     f"this machine's clock and no more than {bound:.0f}s old at the decision), "
                     f"through the same exit decision and the same order path as every other "
@@ -13384,11 +13214,6 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # PAPER-LOSS-HALTS-OFF (18 Nov 2026): the two paper-loss switches (the three halts; R7 for
     # long_term), the rules each covers, "off on paper" or "on", with value and source. Never raises.
     report_paper_loss_switches(config, _built_in, _settings_rows, _merged_env)
-    # LONG-TERM-ONE-SIDE and LONG-TERM-GATE-FIRST-SHADOW (wave 3): one line each, the value and where it came from.
-    # AFTER the paper-loss report on purpose: `test_build_never_called_the_paper_loss_boot_report` holds that report
-    # as the statement right after `report_long_term_same_day`, so a new line goes below it, not between them.
-    report_long_term_one_side(config, _built_in, _settings_rows, _merged_env)
-    report_long_term_gate_first(config, _built_in, _settings_rows, _merged_env)
     _report_shadow_auto_promotion(config, _built_in, _settings_rows, _merged_env)
     # LEARNING-LOOP (17 Nov 2026): the nightly loop's and the Apply gate's switches, each with its
     # value and its source. Never raises (it logs its own failure), like the reports around it.
@@ -13426,12 +13251,6 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                                      read_only=read_only)
     _report_held_read(config, _built_in, _settings_rows, _merged_env, held_reader,
                       builder_present=webull_chain_builder is not None, read_only=read_only)
-    # LONG-TERM-ENTRY-READ (wave 3, plan row 16): the reader a long_term entry is priced off (a second
-    # HeldReader on the same window), and its boot line. Never raises.
-    entry_reader = _build_entry_reader(config, webull_chain_builder, measured_quotes, exit_rules,
-                                       read_only=read_only)
-    report_long_term_entry_read(config, _built_in, _settings_rows, _merged_env,
-                                reader_built=entry_reader is not None, read_only=read_only)
     # N16: the Sell fast lane's own boot line (ON, or OFF and why), right after the read it depends on.
     _report_manual_close_fast_lane(config, _built_in, _settings_rows, _merged_env,
                                    reader_present=held_reader is not None, read_only=read_only,
@@ -13478,11 +13297,6 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # chain quote. `None` (mode `off`, a prod profile, a reporting process, no Webull reader)
         # leaves the exit stage exactly as it was.
         held_reads=held_reader,
-        # LONG-TERM-ENTRY-READ (wave 3, plan row 16): the second reader, for a long_term ENTRY. `None` (mode
-        # `off`, a prod profile, a reporting process, no Webull reader) leaves the entry exactly as it was.
-        # The book source the read is allowed for is the Webull chain's own name: the engine may not import it.
-        entry_reads=entry_reader,
-        entry_read_book_source=WEBULL_CHAIN_SOURCE_NAME,
         # PROFIT-TURN: the closed 1-minute bars the chart-reading exit reads -- the Webull bar
         # book the opening drive already reads (`drive_input`), asked at the exit stage's own
         # clock, and only while that book is the one that DECIDES (mode `on`): in `shadow` it
@@ -13579,9 +13393,6 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     dashboard.calibration = learning.calibration
     dashboard.learning = learning.summary()
     dashboard.learning_loop = learning
-    # DRIVE-LOCK (21 Nov 2026): say, at every start, what the drive's gate will do with the judged record on disk.
-    report_drive_lock(config, learning.calibration, path=OPENING_DRIVE, prior=OPENING_DRIVE_CONFIDENCE,
-                      unreadable=getattr(learning, "lock_unreadable", None))
 
     # The per-contract record. Built here and called from `_record_history`,
     # which is the only thing that makes it a feature: `parquet_dir` has been

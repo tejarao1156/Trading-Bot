@@ -72,30 +72,6 @@ NIGHTLY_STATE_FILENAME = "drive_earn_back_nightly.json"
 """Lives beside `shadow_auto_promotion_nightly.json` in `config['data_dir']`."""
 
 
-_NO_DATA_DIR_SAID: set[str] = set()
-"""Modules that have already said, in this process, that the configuration has no ``data_dir``. The gate is called every
-cycle and a standing fault must not write a line a minute. Tests replace it with a fresh set."""
-
-
-def _configured_data_dir(config: dict[str, Any]) -> str | os.PathLike[str] | None:
-    """The configured data folder, or ``None`` when the configuration has none (DATA-DIR, 21 Nov 2026).
-
-    There is NO fallback to a default folder. ``config.get("data_dir") or Path.home() / ".trading-bot"`` stood here, and a
-    configuration with no ``data_dir`` (a test, a probe) wrote the once-a-day marker into the LIVE data folder (join note
-    N5 of W2-RECORDS: a file appeared in ``~/.trading-bot/`` at 14:29 ET on 21 Nov). With none, the pass is not run, nothing
-    is read or written, and ONE error per process says so. A built bot always has the key: ``load_config`` derives its ledger
-    path from it.
-    """
-    data_dir = config.get("data_dir")
-    if isinstance(data_dir, (str, os.PathLike)) and str(data_dir):
-        return data_dir
-    if "drive_earn_back" not in _NO_DATA_DIR_SAID:
-        _NO_DATA_DIR_SAID.add("drive_earn_back")
-        log.error("drive_earn_back: the configuration has no data_dir; the nightly pass is not run and nothing is written "
-                  "(there is no fallback to a default folder: the marker follows the configured data directory only)")
-    return None
-
-
 def _nightly_state_path(data_dir: str | Path) -> Path:
     return Path(data_dir) / NIGHTLY_STATE_FILENAME
 
@@ -150,9 +126,7 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: dict[str, Any], *,
     session = session_for(local.date())
     if session is None or now < session.close:
         return None
-    data_dir = _configured_data_dir(config)
-    if data_dir is None:
-        return None
+    data_dir = config.get("data_dir") or str(Path.home() / ".trading-bot")
     if last_nightly_run_date(data_dir) == local.date():
         return None
     snapshot = compute_eligibility(conn, STRATEGY, now=now)

@@ -244,10 +244,6 @@ CLASSIFIED: dict[tuple[str, str], str] = {
     ("src/tbot/app.py", "_opening_drive_intents"): ENTRY,
     ("src/tbot/app.py", "_macd_rsi_intents"): ENTRY,
     ("src/tbot/app.py", "_long_term_intents"): ENTRY,
-    # LONG-TERM-GATE-FIRST-SHADOW (wave 3, 21 Nov 2026): the alternatives to the live long_term pick carry the
-    # age R9 will read for an ENTRY, so they read the band, exactly as `_long_term_intents` does for the live
-    # pick. Record only: an alternative is never submitted (the review of 22 Nov 2026, finding B3).
-    ("src/tbot/app.py", "_long_term_gate_first_carrier"): ENTRY,
     # strategy_space removed 12 Nov 2026 -- _strategy_space_exit_context and
     # StrategySpaceRuntime._select no longer exist (see docs/LAYER-CLEANUP-PLAN-2026-11-12.md).
     ("src/tbot/app.py", "_make_proposer.propose"): ENTRY,

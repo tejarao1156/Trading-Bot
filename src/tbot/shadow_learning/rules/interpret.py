@@ -106,7 +106,7 @@ def _g(gate: str, status: str, note: str) -> GateNote:
 
 
 _COMMON_GATES = (
-    _g("R1-R22 risk engine", "replayed",
+    _g("R1-R21 risk engine", "replayed",
        "the live rule list, run by tbot.risk.rules.evaluate on the rule's own virtual book, "
        "an account recomputed for every candidate"),
     _g("R9 quote freshness", "replayed",
@@ -140,9 +140,7 @@ GATE_TABLES: Mapping[str, tuple[GateNote, ...]] = {
                                "overnight false flatten and rule rungs are added in rule code"),
         _g("earned confidence", "replayed", "long_term has no confidence gate"),
         _g("accuracy", "replayed", "long_term has no data-accuracy gate"),
-        _g("R20/R21/R22", "replayed",
-           "daily fires, capital envelope and one side (no opposite-side lot while one is held), from the "
-           "book across nights"),
+        _g("R20/R21", "replayed", "daily fires and capital envelope, from the book across nights"),
         *_COMMON_GATES,
     ),
     "opening_drive": (
@@ -253,7 +251,6 @@ class ExitSpec:
     give_back_fraction: float | None
     target: float | str | None          # "base", a fraction, or None when there is no target rung
     hold_while: HoldCondition | None
-    floor_ride: str | None = None       # the profile name of a floor_ride rung (vocabulary 2), or None
 
 
 _HOLD = re.compile(r"^hold_while\(\s*([a-z0-9_]+)\s*(<=|>=|==|!=|<|>)\s*([^\s()]+)\s*\)$")
@@ -296,8 +293,7 @@ def _exit_spec(exit_block: Mapping[str, Any]) -> ExitSpec:
         give_back_fraction=(float(rungs["give_back"]["fraction"]) if "give_back" in rungs
                             else None),
         target=(None if target is None else target["fraction"]),
-        hold_while=None if on_target == "sell" else _parse_hold(on_target),
-        floor_ride=(rungs["floor_ride"]["profile"] if "floor_ride" in rungs else None))
+        hold_while=None if on_target == "sell" else _parse_hold(on_target))
 
 
 @dataclass(frozen=True)
@@ -328,7 +324,7 @@ class Plan:
 
     @property
     def order_tag(self) -> dict[str, str]:
-        """The order's ``meta``: R16's carve-out, R20, R21 and R22 act only on a long_term order."""
+        """The order's ``meta``: R16's carve-out, R20 and R21 act only on a long_term order."""
         return {"strategy": "long_term"} if self.is_long_term else {}
 
 
@@ -339,32 +335,6 @@ def unsupported_reason(rule: Rule) -> str | None:
     except NotReplayable as exc:
         return str(exc)
     return None
-
-
-def _check_floor_ride(spec: ExitSpec, base: str, plain: Mapping[str, Any]) -> None:
-    """A ``floor_ride`` rule the replay can run as written, or :class:`NotReplayable` with the reason (the
-    validator already refuses most of these; this is the interpreter's own lock). The profile's numbers ride
-    past a +15% take-profit, the base's own, so the frozen take-profit must be 15%."""
-    from tbot.shadow_learning.rules.research import floor_ride
-
-    if spec.floor_ride not in floor_ride.PROFILES:
-        raise NotReplayable(f"floor_ride profile {spec.floor_ride!r} is not one this code holds "
-                            f"({sorted(floor_ride.PROFILES)})")
-    if base != "long_term":
-        raise NotReplayable(f"floor_ride is a rung of the long_term exit; this rule's base is {base!r}")
-    if spec.overnight or spec.hold_while is not None or spec.target != "base":
-        raise NotReplayable("floor_ride needs overnight false, no hold_while and a target rung of 'base'")
-    for name, rung in (("trend_turn", spec.trend_turn_bars), ("give_back", spec.give_back_fraction)):
-        if rung is not None:
-            raise NotReplayable(f"a {name} rung beside floor_ride is not replayed: the ride's hold is decided "
-                                "before the trend and give-back code, so the rung would act in ways nobody "
-                                "specified (the rule has only a target rung and the floor_ride rung)")
-    take_profit = long_term_profile(plain).take_profit_fraction
-    if abs(take_profit - floor_ride.TARGET_FRACTION) > 1e-9:
-        raise NotReplayable(
-            f"the frozen long_term take-profit is {take_profit:.0%}, and floor_ride's profile rides past "
-            f"{floor_ride.TARGET_FRACTION:.0%} (the 15% target of its numbers): another take-profit makes "
-            "the profile another rule")
 
 
 def plan_for(rule: Rule, *, float_dollars: float | None = None) -> Plan:
@@ -402,8 +372,6 @@ def plan_for(rule: Rule, *, float_dollars: float | None = None) -> Plan:
         risk = risk if risk is not None else derived["risk"]
     instrument, risk = dict(instrument), dict(risk)
     spec = _exit_spec(data["exit"])
-    if spec.floor_ride is not None:
-        _check_floor_ride(spec, base, plain)
     if spec.overnight and base != "long_term":
         raise NotReplayable(
             f"exit.overnight is true on a {base_full} rule: the exit ladder flattens at the close "

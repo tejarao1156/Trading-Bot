@@ -140,7 +140,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import math
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -1015,12 +1015,6 @@ RULES_APPLIED: tuple[str, ...] = (
     # MACD/RSI candidate in the live engine. No divergence to disclose.
     "r20_long_term_daily_limits",
     "r21_long_term_capital_envelope",
-    # LONG-TERM-ONE-SIDE (wave 3): R22, no opposite-side long_term lot while one is held. The same shape as
-    # R20 and R21: a no-op for every untagged candidate, which is every candidate THIS replay builds. The
-    # rule loop (`shadow_learning.rules.research.replay`) tags its `long_term` plans and hands the rights of
-    # the rule's own open lots to `_ReplayBook.account_state` (`long_term_open_rights`), so R22 binds there as
-    # it does live. No divergence to disclose.
-    "r22_long_term_one_side",
 )
 """The live rules run in full on every entry candidate, before anything is taken.
 
@@ -1403,7 +1397,6 @@ class _ReplayBook:
                       long_term_trades_today: int = 0,
                       long_term_open_cost: float = 0.0,
                       held_cost_by_occ: Mapping[str, float] | None = None,
-                      long_term_open_rights: Collection[str] = (),
                       ) -> AccountState:
         """The account as the live rules must see it, for **this** candidate.
 
@@ -1443,13 +1436,8 @@ class _ReplayBook:
           ``None`` is "not supplied", never "holds nothing": R2 then measures the
           arriving order alone and says so. A supplied mapping is complete, and is
           copied, so the caller can go on updating its own.
-        * ``long_term_open_rights`` -- R22's input (LONG-TERM-ONE-SIDE, wave 3): the
-          option rights, ``"C"`` and ``"P"``, of every ``long_term`` lot open now, from the
-          rule's own book across nights; ``tbot.risk.order.UNKNOWN_RIGHT`` for a lot whose
-          right is not known. Copied into a ``frozenset``. The empty default is "no
-          long-term lot is held": R22 then passes.
 
-        The defaults are today's behaviour: counters at zero, no held map and no held side.
+        The defaults are today's behaviour: counters at zero and no held map.
         """
         day = market_date(now)
         committed = committed or {}
@@ -1480,7 +1468,6 @@ class _ReplayBook:
             spent_today=spent,
             long_term_trades_today=long_term_trades_today,
             long_term_open_cost=long_term_open_cost,
-            long_term_open_rights=frozenset(long_term_open_rights),
             held_cost_by_occ=(None if held_cost_by_occ is None
                               else dict(held_cost_by_occ)),
         )

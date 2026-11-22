@@ -27,7 +27,7 @@ from tbot.data.events import (
 from tbot.market_calendar import ET, can_submit_order, session_for
 from tbot.risk import jev_hook
 from tbot.risk.cost_gate import LADDER_TARGET_FRACTION, cost_gate
-from tbot.risk.order import UNKNOWN_RIGHT, AccountState, OrderIntent, OrderType, Side
+from tbot.risk.order import AccountState, OrderIntent, OrderType, Side
 from tbot.risk.portfolio import per_contract_ceiling
 
 __all__ = [
@@ -1097,106 +1097,6 @@ def r21_long_term_capital_envelope(intent: OrderIntent, ctx: RuleContext) -> Ver
     return Verdict.ok("R21")
 
 
-LONG_TERM_ONE_SIDE_KEY = "long_term_one_side_only"
-"""The settings key of R22's switch (LONG-TERM-ONE-SIDE, wave 3). A plain string literal, not an import of
-``tbot.config``, as :data:`LONG_TERM` is not an import of the compute package: this module stays free of the
-dependency. ``tests/test_long_term_one_side.py`` holds it equal to the ``DEFAULTS`` key."""
-
-LONG_TERM_ONE_SIDE_DEFAULT = True
-"""What R22 does when its key is absent from a configuration: ON, the shipped default and the safe direction for a
-rule that only refuses. A test holds it equal to ``DEFAULTS[LONG_TERM_ONE_SIDE_KEY]``."""
-
-_RIGHT_WORDS = {"C": "call", "P": "put"}
-
-
-def _one_side_enforced(config) -> bool:
-    """Whether R22 is ON in ``config``. Never raises.
-
-    The key is asked with ``in`` FIRST. The rule loop's ``FrozenConfig`` raises ``MissingConfigKey`` (a
-    ``LookupError``, not a ``KeyError``) from ``.get`` for a key the freeze did not record, and a rule registered
-    before this key existed has no such key: it means the shipped default, ON. Only the real boolean ``False``
-    switches the rule off; a ``0``, a string or ``None`` is read as ON (this rule only refuses)."""
-    try:
-        if LONG_TERM_ONE_SIDE_KEY not in config:
-            return LONG_TERM_ONE_SIDE_DEFAULT
-        return config[LONG_TERM_ONE_SIDE_KEY] is not False
-    except Exception:
-        return LONG_TERM_ONE_SIDE_DEFAULT
-
-
-def _right_words(rights) -> str:
-    """``call``, ``put`` or ``call and put`` for a set of option rights, call first."""
-    return " and ".join(_RIGHT_WORDS[r] for r in ("C", "P") if r in rights)
-
-
-def r22_long_term_one_side(intent: OrderIntent, ctx: RuleContext) -> Verdict:
-    """No opposite-side ``long_term`` lot while one is held (LONG-TERM-ONE-SIDE, wave 3, plan row 18, L-C4).
-
-    The direction reading changes while a lot is held (5, 8 and 26 times on 19, 20 and 18 Nov 2026) and nothing
-    in the rules knew about sides: only the float and the cost gate kept a call away from a held put, and the
-    19 Nov replay with a gate-first picker opened a call beside a put. A ``long_term`` call is not bought while a
-    ``long_term`` put lot is open, and the reverse. A second lot on the SAME side stays allowed (R20 and R21 cap
-    the count and the cost). Hysteresis on the direction is NOT built.
-
-    **A no-op for every intent that is not ``long_term``'s own BUY** (``meta["strategy"] == LONG_TERM``; every
-    leg a BUY): the shape of R20 and R21. A SELL is an exit and is never refused here.
-
-    **Only refuses.** It can remove an entry and never add one, so it holds on every profile
-    (``config.LONG_TERM_ONE_SIDE_PINNED``): ``long_term`` itself is pinned off on prod.
-
-    The held sides are ``ctx.account.long_term_open_rights`` (``Engine._account_state``): the OCC right of every
-    open lot the engine's one long-term hook counts, read fresh for every candidate. An empty set means no
-    long-term lot is held. :data:`tbot.risk.order.UNKNOWN_RIGHT` in the set is a held lot whose right could not be
-    read: unknown is not "no lot", so every ``long_term`` buy is refused beside it. A candidate whose own right
-    cannot be read, or with no BUY leg to read it from, is refused when any lot is held, and passes when none is
-    (nothing to be beside). This rule never raises: a raise here would end the whole entry loop for the cycle.
-
-    The refusal says "long-term" and names the switch: the blockers panel labels a refusal "does not say which
-    strategy" unless it contains "long-term" or "long_term" (``web/api.py``, ``_refusal_names_long_term``).
-
-    **Carried limits (not built; review of 22 Nov 2026).** (a) A lot the long_term log does not know (a venue
-    order discovered with no tag, a mixed position) is not counted, as for R21. (b) An entry order that RESTS at
-    the venue, or whose outcome is unknown, is not a held side yet: ``Engine._account_state`` reads only the
-    open positions, and ``Engine._lost_order_on`` blocks only the same contract and side. So "a call is lost,
-    the direction flips, a put is sent" passes R22. The ledger holds 0 ``submission_unknown`` events (30
-    ``long_term`` entry orders were cancelled and 29 filled, 4 to 20 Nov 2026), so this is a carried limit, not a
-    measured loss. (c) A pending manual Sell still counts its lot as a held side until the sale fills: intended.
-    """
-    if (intent.meta or {}).get("strategy") != LONG_TERM:
-        return Verdict.ok("R22")
-    legs = list(intent.legs or [])
-    buys = [leg for leg in legs if not leg.is_short]
-    if legs and not buys:
-        return Verdict.ok("R22")
-    if not _one_side_enforced(ctx.config):
-        return Verdict.ok("R22", f"not enforced: {LONG_TERM_ONE_SIDE_KEY} is off")
-    held = frozenset(getattr(ctx.account, "long_term_open_rights", None) or ())
-    if not held:
-        return Verdict.ok("R22")
-    cand = set()
-    for leg in buys:
-        right = getattr(leg.quote, "right", None)
-        right = right.upper() if isinstance(right, str) else None
-        cand.add(right if right in _RIGHT_WORDS else UNKNOWN_RIGHT)
-    if not cand or UNKNOWN_RIGHT in cand:
-        return Verdict.fail(
-            "R22",
-            f"this long-term buy has no readable side and a long-term lot is open, so it is not bought "
-            f"beside it ({LONG_TERM_ONE_SIDE_KEY})")
-    if UNKNOWN_RIGHT in held:
-        return Verdict.fail(
-            "R22",
-            f"a long-term lot is open and its side could not be read, so no long-term buy is made beside "
-            f"it ({LONG_TERM_ONE_SIDE_KEY})")
-    conflicting = {h for h in held if any(h != c for c in cand)}
-    if conflicting:
-        return Verdict.fail(
-            "R22",
-            f"a long-term {_right_words(conflicting)} lot is already open, so a long-term "
-            f"{_right_words(cand)} is not bought beside it ({LONG_TERM_ONE_SIDE_KEY})")
-    return Verdict.ok("R22")
-
-
 def r15_concurrent_exposure(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     """Cap how many positions may be open, and total exposure across them.
 
@@ -1523,7 +1423,6 @@ RULES: list[RuleFn] = [
     r14_buying_power,
     r20_long_term_daily_limits,     # LONG-TERM: a no-op for every other strategy
     r21_long_term_capital_envelope,  # B3: a no-op for every other strategy
-    r22_long_term_one_side,         # LONG-TERM-ONE-SIDE: a no-op for every other strategy; only refuses
     r19_the_model_may_only_lower,   # last, and only if every rule above passed
 ]
 

@@ -28,7 +28,6 @@ from tbot.risk.rules import (
     r15_concurrent_exposure,
     r20_long_term_daily_limits,
     r21_long_term_capital_envelope,
-    r22_long_term_one_side,
 )
 from tbot.storage.db import connect, migrate
 from tbot.storage.trades import record_rejection
@@ -51,8 +50,6 @@ def _real_refusals() -> dict[str, str]:
         "R20": r20_long_term_daily_limits(intent, ctx(account=account(long_term_trades_today=2), config=CFG)),
         "R21": r21_long_term_capital_envelope(intent, ctx(account=account(long_term_open_cost=1600.0),
                                                            config=CFG)),
-        "R22": r22_long_term_one_side(intent, ctx(account=account(long_term_open_rights=frozenset({"P"})),
-                                                  config=CFG)),
     }
     for code, v in verdicts.items():
         assert not v.passed and v.rule == code and v.detail, f"the premise: {code} refused ({v})"
@@ -115,23 +112,10 @@ def test_a_refusal_that_names_no_strategy_was_called_long_terms(tmp_path):
     refusals = _real_refusals()
     gate = _served(tmp_path, refusals)["long_term_gate"]
     named = {r["rule_code"]: r["newest"]["names_long_term"] for r in gate["rules"]}
-    assert named == {"R6": True, "R14": False, "R15": False, "R20": True, "R21": True, "R22": True}, named
+    assert named == {"R6": True, "R14": False, "R15": False, "R20": True, "R21": True}, named
     html = _drawn(tmp_path, {"long_term_gate": gate, "factors": []})
     r15 = [ln for ln in html.split("</div>") if refusals["R15"] in ln]
     assert r15 and "does not say which strategy" in r15[0], r15
-
-
-def test_the_blockers_panel_hid_an_r22_refusal(tmp_path):
-    """R22 (no opposite-side long_term lot while one is held) refuses a long_term buy and its text names long-term: the
-    panel lists it, drawn from the REAL rule function, and tags it long-term."""
-    assert "R22" in LONG_TERM_GATE_RULES
-    refusals = _real_refusals()
-    gate = _served(tmp_path, {"R22": refusals["R22"]})["long_term_gate"]
-    by_rule = {r["rule_code"]: r for r in gate["rules"]}
-    assert by_rule["R22"]["newest"]["detail"] == refusals["R22"]
-    assert by_rule["R22"]["newest"]["names_long_term"] is True
-    html = _drawn(tmp_path, {"long_term_gate": gate, "factors": []})
-    assert refusals["R22"] in html.replace("&#39;", "'").replace("&amp;", "&")
 
 
 def test_an_unreadable_refusal_log_was_drawn_as_no_refusals(tmp_path):

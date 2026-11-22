@@ -452,16 +452,7 @@ ALLOWED_SCOPES = {
     # The end-of-day review (item 18, 18 Nov 2026): a read-only report script, not loaded by the
     # bot and not on any order path. It reads the levels to LEAVE OUT the minutes at L0-L2 from its
     # counts (CLAUDE.md section 5: degraded periods are excluded); it decides no trade.
-    "research/eod_review.py": {"<module>", "build_review", "load_capability_events",
-                               # W3-REVIEW fix round 2, V-1 (22 Nov 2026; joined in the wave-3 join): the daily
-                               # review reads ONLY the bot's own `process start` rows, read-only, to date the FIRST
-                               # start after a shadow step was written (when the step went live). It is a script the
-                               # bot does not load; it decides no trade and reads no capability level. Its dates feed
-                               # the review's own verdict on that step (a shadow setting), never an order.
-                               "load_process_starts"},
-    # The same review's rules: the one scope names the table only in the TEXT that says where a `live`
-    # stamp came from ("recorded: ... (capability_event)"); it reads nothing.
-    "research/rule_review.py": {"_first_start_after"},
+    "research/eod_review.py": {"<module>", "build_review", "load_capability_events"},
 }
 """The writer and the reader, and nothing else. ``<module>`` is the import and
 the SQL constant; a read planted at module level cannot run without a store."""

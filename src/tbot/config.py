@@ -56,13 +56,6 @@ __all__ = [
     "HELD_WATCH_MODES",
     "HELD_WATCH_RANGES",
     "HELD_WATCH_ROLLBACK",
-    "LONG_TERM_ENTRY_READ_MODES",
-    "LONG_TERM_ENTRY_READ_PINNED",
-    "LONG_TERM_ENTRY_READ_ROLLBACK",
-    "LONG_TERM_GATE_FIRST_PINNED",
-    "LONG_TERM_GATE_FIRST_ROLLBACK",
-    "LONG_TERM_ONE_SIDE_PINNED",
-    "LONG_TERM_ONE_SIDE_ROLLBACK",
     "LONG_TERM_PINNED",
     "LONG_TERM_RANGES",
     "LONG_TERM_ROLLBACK",
@@ -1332,8 +1325,7 @@ DEFAULTS: dict[str, Any] = {
     # "same_day" (the paper default): inside the earnings window (three days before the report
     # to one day after) R17 allows a new position EXCEPT on the report's own Eastern trading day
     # from 14:00 ET until the report time; and because the session-end flatten closes every lot
-    # the same day (15:40; 15:30 on the two days before a release and on the day of an
-    # after-the-close release), the "contract lives through
+    # the same day (15:40, 15:30 on the two days before a release), the "contract lives through
     # the report" half of R17 is lifted for those entries too. "full": today's R17 -- every new
     # position inside the window refused, and the spanning half applies. Deliveries and macro
     # windows are untouched by either. The operator, 19 Oct 2026: "Open R17 on paper, same-day
@@ -1859,37 +1851,6 @@ DEFAULTS: dict[str, Any] = {
     # (`LONG_TERM_SAME_DAY_ROLLBACK`; `standing_rollback_rows` keeps it), then a restart. The key
     # is NEW: no stale settings row can outrank it.
     "long_term_same_day_only": True,
-    # --- LONG-TERM-ONE-SIDE (wave 3, plan row 18; R22) --- no opposite-side `long_term` lot while one is
-    # held: `tbot.risk.rules.r22_long_term_one_side` refuses a `long_term` call while a `long_term` put lot
-    # is open and the reverse (a second lot on the same side stays allowed). It only refuses, so it holds on
-    # EVERY profile: `LONG_TERM_ONE_SIDE_PINNED` holds a prod profile (or any real-money venue's credentials)
-    # at True (moot while `long_term_enabled` is pinned off there). Not paper-only. Rollback is one row to SET,
-    # not clear: `long_term_one_side_only` false (`LONG_TERM_ONE_SIDE_ROLLBACK`; `standing_rollback_rows`
-    # keeps it), then a restart (the configuration is read once at boot). The key is NEW: no stale settings
-    # row can outrank it.
-    "long_term_one_side_only": True,
-    # --- LONG-TERM-GATE-FIRST-SHADOW (wave 3, plan row 17) --- the record of what a gate-first picker would
-    # have picked (the first contract in the live picker's own rank order that passes every risk rule). One row
-    # on each cycle with a priced `long_term` pick; the walk runs only where the live pick was refused (an
-    # allowed pick is a row with `walk_end` skipped). RECORD ONLY: it places no order, changes no pick and
-    # writes no learner's input; the live picker is unchanged. Ships ON for paper. **Paper only, and
-    # enforced**: `LONG_TERM_GATE_FIRST_PINNED` holds a prod profile (or any real-money venue's credentials)
-    # at False. Rollback is one row to SET, not clear: `long_term_gate_first_shadow_enabled` false
-    # (`LONG_TERM_GATE_FIRST_ROLLBACK`; `standing_rollback_rows` keeps it), then a restart. The key is NEW.
-    "long_term_gate_first_shadow_enabled": True,
-    # --- LONG-TERM-ENTRY-READ (wave 3, plan row 16; L-C1 and L-C2) --- the price a `long_term` entry
-    # is struck at. `off`: the chain row's ask, as before this feature. `shadow`: the contract is read
-    # once before an entry and the fresh price is RECORDED (`meta.long_term.entry_read`), nothing is
-    # decided on it. `read`: the entry limit is the ask of a fresh read of the contract and every risk
-    # rule judges that price again. `read_resend` (the paper default): the same, and a CONFIRMED
-    # zero-fill cancel is sent once more, at a new fresh price, when the cycle and the venue's
-    # order-detail window leave room. Paper only, and enforced: `LONG_TERM_ENTRY_READ_PINNED` holds a
-    # prod profile (or any real-money venue's credentials) at `off`. The way BACK is `off`
-    # (`LONG_TERM_ENTRY_READ_ROLLBACK`; `read` switches the re-send off alone and is a step down, not the
-    # way back); one row to SET, not clear, then a restart: the mode is read once at boot. A row at any
-    # value but the default is kept by `standing_rollback_rows`, because deleting it re-seeds the
-    # default. An unreadable value reads `off`, never the nearest mode. The key is NEW.
-    "long_term_entry_read_mode": "read_resend",
     # --- TIER-PROMOTION (5 Nov 2026) --- docs/audit/research/dashboard-and-shadow-learning-
     # redesign-2026-11-05.md section 6. The operator: "right now one thing is working good
     # [long_term], so you'll be having that in the ... paper money, apart from it, everything
@@ -3302,72 +3263,6 @@ going back. :func:`standing_rollback_rows` names it so :mod:`tbot.storage.config
 Only a paper profile can hold it (see :data:`LONG_TERM_SAME_DAY_PINNED`). Then a restart.
 """
 
-LONG_TERM_ONE_SIDE_PINNED: dict[str, Any] = {"long_term_one_side_only": True}
-"""Keys a PROD profile runs at exactly this value, whatever any source says (LONG-TERM-ONE-SIDE, wave 3).
-
-Like :data:`LONG_TERM_SAME_DAY_PINNED`, this holds the rule ON: R22 (``tbot.risk.rules.r22_long_term_one_side``)
-only refuses an entry, never adds one, so ``True`` is the safe value for any real money, and R22 is NOT a paper-only
-rule. It is moot today (``long_term_enabled`` is already pinned OFF on prod); it is defence in depth, so that enabling
-the strategy on a real-money venue later cannot buy both sides through a settings row or a ``TBOT_*`` line. A separate
-dict from :data:`PROD_PINNED` for the reason :data:`LONG_TERM_PINNED` is. :func:`enforce_profile` applies it after the
-environment AND after the settings table, judged with ``is not`` so a ``0``, a string or ``None`` is replaced by the
-real boolean.
-"""
-
-LONG_TERM_ONE_SIDE_ROLLBACK: dict[str, Any] = {"long_term_one_side_only": False}
-"""The one row that lets ``long_term`` hold both sides again (LONG-TERM-ONE-SIDE).
-
-A row to **keep**, not to clear: the built-in default (``True``) IS the paper decision, so deleting the ``False`` row
-re-seeds ``True`` and silently undoes the rollback. The key is NEW, so no old default can have seeded a stale ``False``.
-:func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it. Only a paper profile can hold it
-(see :data:`LONG_TERM_ONE_SIDE_PINNED`). Then a restart: the configuration is read once at boot.
-"""
-
-LONG_TERM_GATE_FIRST_PINNED: dict[str, Any] = {"long_term_gate_first_shadow_enabled": False}
-"""Keys a PROD profile runs at exactly this value, whatever any source says (LONG-TERM-GATE-FIRST-SHADOW, wave 3).
-
-The record evaluates every risk rule on up to 40 more contracts a cycle and writes a local table. It is the paper
-account's measurement, and ``long_term`` is off on prod anyway, so a prod profile (or any real-money venue's
-credentials) holds it OFF at every door. Judged with ``is not`` so a ``1``, a string or ``None`` is replaced by the
-real boolean. A separate dict from :data:`PROD_PINNED`.
-"""
-
-LONG_TERM_GATE_FIRST_ROLLBACK: dict[str, Any] = {"long_term_gate_first_shadow_enabled": False}
-"""The one row that stops the gate-first record (LONG-TERM-GATE-FIRST-SHADOW). Rows already written stay.
-
-A row to **keep**, not to clear: the built-in default (``True``) is the paper decision, so deleting the ``False`` row
-re-seeds ``True``. The key is NEW. :func:`standing_rollback_rows` names it. Then a restart.
-"""
-
-LONG_TERM_ENTRY_READ_MODES: tuple[str, ...] = ("off", "shadow", "read", "read_resend")
-"""The values ``long_term_entry_read_mode`` may hold, from ANY source (LONG-TERM-ENTRY-READ, wave 3, plan row 16).
-
-Declared once and read by every door: ``config_table.FORMATS`` (a settings row), the environment door
-(``TBOT_LONG_TERM_ENTRY_READ_MODE``), the prod pin, the engine and the Switches page (``web.api._mode_legal``).
-``off`` first, always (the page's own test uses the first value as its "wrong spelling" probe). A word that is
-none of the four is NEVER read as the nearest one: it reads ``off``, the reading that changes nothing.
-"""
-
-LONG_TERM_ENTRY_READ_PINNED: dict[str, Any] = {"long_term_entry_read_mode": "off"}
-"""Keys a PROD profile runs at exactly this value, whatever any source says (LONG-TERM-ENTRY-READ, wave 3).
-
-Pricing an entry off a fresh read, and sending it once more after a cancel, is the paper account's own
-decision and rests on no measured edge. A prod profile (or any real-money venue's credentials) runs it OFF at
-every door (a ``TBOT_*`` line, a settings row and the boot's own path), judged by exact string equality so a
-``True``, a number or ``Read_Resend`` does not slip by. A separate dict from :data:`PROD_PINNED`, as
-:data:`HELD_READ_PINNED` is. :func:`enforce_profile` applies it after the environment AND after the settings
-table.
-"""
-
-LONG_TERM_ENTRY_READ_ROLLBACK: dict[str, Any] = {"long_term_entry_read_mode": "off"}
-"""The one row that puts the entry back exactly as it was (LONG-TERM-ENTRY-READ): ``off``, then a restart.
-
-A row to **keep**, not to clear: the built-in default is ``read_resend``, so deleting the ``off`` row re-seeds
-it and silently undoes the rollback. The key is NEW, so no old default can have seeded a stale ``off``. ``read``
-(the re-send off alone) and ``shadow`` (record only) are step-downs, not the way back, and are kept the same way
-by :func:`standing_rollback_rows`.
-"""
-
 PAPER_LOSS_HALTS_PINNED: dict[str, Any] = {"paper_loss_halts_enabled": True}
 """Keys a PROD profile runs at exactly this value, whatever any source says
 (PAPER-LOSS-HALTS-OFF, 18 Nov 2026).
@@ -4194,15 +4089,6 @@ def _refuse_meaningless(env_name: str, key: str, value: Any) -> Any:
             return normal
         why = f"is not one of {list(HELD_READ_MODES)}"
         replacement = "off"
-    elif key == "long_term_entry_read_mode":
-        # LONG-TERM-ENTRY-READ: an unreadable mode is NEVER read as the nearest real one. It is refused
-        # at ERROR and the entry is priced as it was before the feature (`off`), not `read_resend` (the
-        # shipped default) and not `read`.
-        normal = str(value).strip().lower()
-        if normal in LONG_TERM_ENTRY_READ_MODES:
-            return normal
-        why = f"is not one of {list(LONG_TERM_ENTRY_READ_MODES)}"
-        replacement = "off"
     elif key == "held_watch_mode":
         # Two spellings are real and `act` is not one of them (HELD-WATCH-A). An unreadable mode
         # is read as OFF -- the loop as it was -- never as `publish`: a value the operator typed
@@ -4422,11 +4308,6 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # back.
     kept |= frozenset(k for k, v in LONG_TERM_SAME_DAY_ROLLBACK.items()
                       if k in rows and rows[k] is v)
-    # LONG-TERM-ONE-SIDE and LONG-TERM-GATE-FIRST-SHADOW (wave 3): the way back is one row each (each set to
-    # False), both NEW keys with no stale seeded copy; a bare `--apply` would delete either and re-seed True
-    # under the rollback. A bool only, judged with `is`.
-    for rollback in (LONG_TERM_ONE_SIDE_ROLLBACK, LONG_TERM_GATE_FIRST_ROLLBACK):
-        kept |= frozenset(k for k, v in rollback.items() if k in rows and rows[k] is v)
     # PAPER-LOSS-HALTS-OFF (18 Nov 2026): the way back is one row per switch (each set to True), both
     # NEW keys with no stale seeded copy; a bare `--apply` would delete either and re-seed the paper
     # default (False) under the rollback. A bool only, judged with `is`, so a `1` is not the
@@ -4497,14 +4378,6 @@ def standing_rollback_rows(config: Mapping[str, Any],
                       if k in rows and type(rows[k]) is str and rows[k] == v)
     if type(rows.get("held_read_mode")) is str and rows["held_read_mode"] == "shadow":
         kept |= frozenset({"held_read_mode"})
-    # LONG-TERM-ENTRY-READ (wave 3, plan row 16): the way back is one row (`off`), a NEW key with no stale
-    # seeded copy. The built-in default is `read_resend`, so a bare `--apply` would delete an `off`, `shadow`
-    # or `read` row and re-seed the default under the operator's choice: all three are kept. A string only,
-    # judged by exact equality, so `Off` or a number is not the operator going back.
-    if (type(rows.get("long_term_entry_read_mode")) is str
-            and rows["long_term_entry_read_mode"] in LONG_TERM_ENTRY_READ_MODES
-            and rows["long_term_entry_read_mode"] != DEFAULTS["long_term_entry_read_mode"]):
-        kept |= frozenset({"long_term_entry_read_mode"})
     # S-C11 (20 Nov 2026): the deliberate shadow rows, each at the value the operator chose. Not a
     # rollback; kept for the same two reasons: said as deliberate, never advised for clearing, and
     # left alone by a bare `--apply`.
@@ -4869,22 +4742,6 @@ def enforce_profile(cfg: dict[str, Any],
                     "prod: %s=%r would carry a long-term lot overnight; using %r. Only a paper "
                     "profile may carry a long-term lot overnight", key, cfg[key], pinned)
                 cfg[key] = pinned
-        # LONG-TERM-ONE-SIDE (wave 3): R22 only refuses an entry, so a prod profile (or any real-money
-        # venue's credentials) holds it ON at every door, judged with `is not`.
-        for key, pinned in LONG_TERM_ONE_SIDE_PINNED.items():
-            if key in cfg and cfg[key] is not pinned:
-                log.warning(
-                    "prod: %s=%r would let long_term hold both sides; using %r. The one-side rule "
-                    "holds on every profile", key, cfg[key], pinned)
-                cfg[key] = pinned
-        # LONG-TERM-GATE-FIRST-SHADOW (wave 3): the gate-first record is the paper account's own
-        # measurement. A prod profile (or any real-money venue's credentials) holds it OFF at every door.
-        for key, pinned in LONG_TERM_GATE_FIRST_PINNED.items():
-            if key in cfg and cfg[key] is not pinned:
-                log.warning(
-                    "prod: %s=%r is the paper account's gate-first record; using %r. The record runs "
-                    "on paper only", key, cfg[key], pinned)
-                cfg[key] = pinned
         # PAPER-LOSS-HALTS-OFF (18 Nov 2026): the three loss halts and R7 are off on the PAPER
         # account only. A prod profile (or any real-money venue's credentials) holds both
         # switches ON at every door, judged with `is not` so a `0`, a string or None is replaced
@@ -4908,15 +4765,6 @@ def enforce_profile(cfg: dict[str, Any],
                     "prod: %s=%r is the paper account's held-contract read; using %r. Selling "
                     "a held lot off a read the chain scan did not produce is paper-only",
                     key, cfg[key], pinned)
-                cfg[key] = pinned
-        # LONG-TERM-ENTRY-READ (wave 3, plan row 16): pricing a `long_term` entry off a fresh read and
-        # sending it once more after a cancel is the paper account's own decision. A prod profile (or any
-        # real-money venue's credentials) runs it OFF at every door, judged by exact string equality.
-        for key, pinned in LONG_TERM_ENTRY_READ_PINNED.items():
-            if key in cfg and not (type(cfg[key]) is str and cfg[key] == pinned):
-                log.warning(
-                    "prod: %s=%r is the paper account's entry read; using %r. Pricing an entry off a "
-                    "fresh read, and sending it once more, is paper-only", key, cfg[key], pinned)
                 cfg[key] = pinned
         # R17-SAME-DAY (19 Oct 2026): opening R17's earnings blackout to same-day trades is the
         # paper account's own decision and rests on no measurement. A prod profile (or any

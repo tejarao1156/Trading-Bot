@@ -66,10 +66,9 @@ def test_the_review_deny_list_still_holds_the_keys_of_the_25_missed_ones():
 
 
 def test_the_two_allow_listed_pinned_keys_are_the_only_exemption_and_say_why():
-    """The allow-list holds ONE key a prod profile also floors: the drive's trigger (a prod FLOOR). It is paper-free;
-    the pin acts on prod. ``macd_rsi_enabled`` was the second until 21 Nov 2026 (the review never switches a strategy
-    off, so no `_enabled` key is on the allow-list). The key is named, with its reason, never silently dropped from the
-    deny list."""
+    """The allow-list holds two keys a prod profile also pins: the drive's trigger (a prod FLOOR) and
+    ``macd_rsi_enabled`` (the way to turn a failed shadow strategy off). Both are paper-free; the pin
+    acts on prod. They are named, with their reason, never silently dropped from the deny list."""
     allow, deny = er.shadow_allow_list(), er.deny_list()
     assert not (allow & deny)
     pinned = set()

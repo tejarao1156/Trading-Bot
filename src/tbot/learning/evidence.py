@@ -123,13 +123,6 @@ class Claim:
     A week in which the underlying fell makes every short look brilliant. 70% of
     the only positive expectancy found on 2026-09-16 was exactly this.
     """
-    min_independent: int | None = None
-    """The floor THIS claim is judged at; ``None`` means the module's :data:`MIN_INDEPENDENT`.
-
-    DRIVE-LOCK (fix round, 22 Nov 2026): a judged record carries the floor it was judged at, and judging it again must
-    use that floor, so that a later raise of the module floor does not turn a refusal into "insufficient". Every other
-    caller leaves it ``None``. A value that is not a whole number of at least 1 (a ``bool`` is not one) is ignored.
-    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,12 +189,10 @@ def admits(claim: Claim) -> Verdict:
         return Verdict(False, f"{claim.name}: the sample's own drift was not "
                               f"removed. A falling week makes every short look "
                               f"like an edge")
-    own = claim.min_independent
-    floor = own if isinstance(own, int) and not isinstance(own, bool) and own >= 1 else MIN_INDEPENDENT
-    if claim.n < floor:
+    if claim.n < MIN_INDEPENDENT:
         return Verdict(False, f"{claim.name}: {claim.n} independent "
                               f"observations against a floor of "
-                              f"{floor}. Insufficient, which is a "
+                              f"{MIN_INDEPENDENT}. Insufficient, which is a "
                               f"finding and not a zero")
 
     z = _z_for(claim.hypotheses_tested)
