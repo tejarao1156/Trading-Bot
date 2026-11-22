@@ -114,7 +114,7 @@ def test_the_applier_still_applies_an_honest_row(tmp_path, capsys):
 # ------------------------------------------------------------------------------------------------------ S2: the bot-side door
 @pytest.mark.parametrize("key,strategy,new,extra", [
     ("max_trades_per_day", "macd_rsi", 40, {}),
-    ("learning_act_threshold", "signal_desk", 0.05, {}),
+    ("learning_act_threshold", "signal_desk", 0.5, {}),
     ("opening_drive_move_threshold", "macd_rsi", 0.004, {"opening_drive_mode": "act"}),
 ])
 def test_a_forged_retro_row_hid_a_paper_setting_from_the_bot(tmp_path, caplog, key, strategy, new, extra):
@@ -175,3 +175,11 @@ def test_the_ledger_writer_still_takes_every_seed_and_a_real_step(tmp_path):
     # a hand row records what happened: it may name any watched key, even a mode key
     assert ledger.append_change(tmp_path, _change(change_id="hand-1", kind="hand", key="signal_desk_mode", old="shadow", new="act",
                                                   intent="operator")) is True
+
+
+def test_the_shared_key_table_was_widened_in_one_place():
+    """The door's table (read by the writer and by `config_sync`) is a copy of the review's allow-list: equal, key for key and owner for
+    owner. Widening the allow-list is a named change in both places, and this test fails until both agree."""
+    assert {key: er.shadow_key_owner(key) for key in er.shadow_allow_list()} == door.SHADOW_KEY_OWNERS
+    assert ledger.SHADOW_KEY_OWNERS is door.SHADOW_KEY_OWNERS
+    assert all(owner in er.SHADOW_STRATEGIES for owner in door.SHADOW_KEY_OWNERS.values())

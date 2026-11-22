@@ -58,7 +58,7 @@ His decisions of 21 Nov 2026 (times ET, from the transcript; the record is in `d
      TRADES and that day completes or extends a losing streak of its last three traded sessions. A day that traded and has no such
      streak is a "keep". *Not built, said plainly:* a loosen step on a day that traded (his words say "loosens, tightens or keeps"; his
      rules do not say which dial, or on what evidence, so the code keeps).
-   - **A change he decided by name is never reversed by this review, for ever; the 18 Nov lenient trial rows get the normal 10-session
+   - **This review never reverses a change he decided by name, for ever; the 18 Nov lenient trial rows get the normal 10-session
      window** (21 Nov 2026 with the build; the split is the coordinator's reading of 22 Nov, built as option B, **for the operator to
      confirm in the morning**; one constant, `rule_review.TRIAL_ROWS_PROTECTED_FOR_EVER`, puts everything back to "for ever").
      *For ever:* his 44.3 of 21 Nov 19:00:26 ET (his line 12: "Okay, I approve 1. ... Okay, you can do it."), and any later change he makes

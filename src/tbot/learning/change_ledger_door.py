@@ -35,8 +35,8 @@ from pathlib import Path
 from typing import Any
 
 __all__ = [
-    "ACKNOWLEDGING_KINDS", "ACKNOWLEDGING_STATES", "EVENTS", "LEDGER_NAME", "SCHEMA_VERSION", "Ack", "Event", "LedgerRead",
-    "LedgerRow", "acknowledged_rows", "ledger_path", "read_ledger",
+    "ACKNOWLEDGING_KINDS", "ACKNOWLEDGING_STATES", "EVENTS", "LEDGER_NAME", "SCHEMA_VERSION", "SHADOW_KEY_OWNERS", "Ack", "Event",
+    "LedgerRead", "LedgerRow", "acknowledged_rows", "ledger_path", "read_ledger",
 ]
 
 LEDGER_NAME = "change_ledger.jsonl"
@@ -48,6 +48,20 @@ ACKNOWLEDGING_STATES = ("written", "live")
 ACKNOWLEDGING_KINDS = ("setting", "retro")
 """``hand`` (a change the review found with no row of its own) and ``auto`` (shadow auto-promotion's) acknowledge nothing: an
 undocumented row must keep warning."""
+
+SHADOW_KEY_OWNERS = {
+    "macd_rsi_adx_flat": "macd_rsi", "macd_rsi_cooloff_min": "macd_rsi", "macd_rsi_last_signal_min": "macd_rsi",
+    "macd_rsi_rsi_high": "macd_rsi", "macd_rsi_rsi_low": "macd_rsi",
+    "opening_drive_move_threshold": "opening_drive", "shadow_confidence_refusal_max_rows_per_day": "opening_drive",
+    "signal_desk_macd_cross_floor": "signal_desk", "signal_desk_mean_reversion_rsi_high": "signal_desk",
+    "signal_desk_mean_reversion_rsi_low": "signal_desk",
+}
+"""The shadow keys the daily review may name, each with the shadow strategy that OWNS it: the one table the ledger writer (a `setting`
+or `retro` row must name one of these keys and its owner) and the bot-side acknowledgement (`config_sync` takes the strategy from the
+KEY, never from a label in a text file) both read. **A copy of the review's allow-list, on purpose:** this module imports the
+standard library only, so it cannot import `eod_review`. `tests/test_daily_review_fix_round_forged_rows.py` fails if this table and
+`eod_review.shadow_allow_list` / `shadow_key_owner` ever differ: widening the allow-list is a named, reviewed change in both places.
+(Fix round, 22 Nov 2026, S1 and S2: the writer validated no key and no strategy, and the door acknowledged any key a row named.)"""
 
 _CACHE: dict[str, tuple[int, int, LedgerRead]] = {}
 _LOCK = threading.Lock()

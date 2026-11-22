@@ -275,8 +275,8 @@ def _ledgered(config: Mapping[str, Any], rows: Mapping[str, Any],
 
     A row is deliberate when the LATEST ledger change of that key is ``written`` or ``live``, of kind ``setting`` (the daily
     review's applier) or ``retro`` (a dated seed of a decision the operator made), the row holds exactly its value, of exactly
-    its type, **the key is one a shadow strategy owns as its own tunable dial** (:data:`STRATEGY_OF_TUNABLE_KEY`, the tuner's
-    table, never the ledger's label: a ledger row is a text file) **and the ledger row names that same strategy**, and that
+    its type, **the key is one of the shadow keys the review may name** (``change_ledger_door.SHADOW_KEY_OWNERS``, which also names
+    its owner: never the ledger's label, a ledger row is a text file) **and the ledger row names that same strategy**, and that
     strategy is in ``shadow`` mode in every source. So a row for a risk rule, the shared act bar or any other key is never
     silenced by a ledger line, and a row that names the wrong strategy is not trusted (fix round of 22 Nov 2026, S2). Never a
     ``long_term`` row, never a strategy this module does not know. Read only; a missing, locked or unreadable ledger is no
@@ -292,7 +292,7 @@ def _ledgered(config: Mapping[str, Any], rows: Mapping[str, Any],
         ack = acks.get(key)
         if ack is None or type(row) is not type(ack.value) or row != ack.value:
             continue
-        owner = STRATEGY_OF_TUNABLE_KEY.get(key)
+        owner = change_ledger_door.SHADOW_KEY_OWNERS.get(key)
         mode_key = STRATEGY_MODE_KEYS.get(owner) if owner is not None else None
         if mode_key is None or owner == "long_term" or ack.strategy != owner or key.startswith(_LONG_TERM_PREFIX):
             continue

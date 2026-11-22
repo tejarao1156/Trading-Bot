@@ -113,7 +113,15 @@ def test_the_ledger_acknowledgement_reached_a_non_shadow_strategy(tmp_path, capl
 
 
 def test_a_long_term_or_unknown_strategy_row_was_acknowledged_by_the_ledger(tmp_path):
-    _write(tmp_path, key="long_term_stop_fraction", strategy="long_term", new=0.25, old=0.2, cid="x-lt")
+    # the writer now refuses this row (fix round S2); a person editing the file can still write it, and the door must not trust it
+    stamp = AT.astimezone(dt.UTC).isoformat()
+    lines = [{"type": "change", "change_id": "x-lt", "kind": "setting", "strategy": "long_term", "key": "long_term_stop_fraction",
+              "old": 0.2, "new": 0.25, "intent": "tighter", "reason": "t", "expected_effect": "t", "rollback": "t",
+              "proposed_at": stamp, "by": "daily_rule_review", "day": "2026-11-23", "evidence": {}, "schema": 1}]
+    lines += [{"type": "event", "change_id": "x-lt", "event": e, "at": stamp, "detail": {}} for e in ("planned", "written")]
+    import json
+    with (tmp_path / "change_ledger.jsonl").open("a", encoding="utf-8") as handle:
+        handle.writelines(json.dumps(line) + "\n" for line in lines)
     base = load_config({"TBOT_DATA_DIR": str(tmp_path)})
     assert config_sync._ledgered(base, {"long_term_stop_fraction": 0.25},
                                  {"long_term_stop_fraction": (0.25, 0.2)}) == {}

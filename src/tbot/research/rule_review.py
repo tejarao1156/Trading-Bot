@@ -100,7 +100,6 @@ CONDITION_KEYS: dict[str, tuple[str, ...]] = {
     "drive.move_inside_threshold": ("opening_drive_move_threshold",),
     "desk.mean_reversion_rsi_band": ("signal_desk_mean_reversion_rsi_low", "signal_desk_mean_reversion_rsi_high"),
     "desk.below_act_bar": ("signal_desk_macd_cross_floor",),
-    "desk.no_view_unexplained": (),
     "macd.rsi_band": ("macd_rsi_rsi_low", "macd_rsi_rsi_high"),
     "macd.flat_adx": ("macd_rsi_adx_flat",),
 }
@@ -536,9 +535,8 @@ def desk_conditions(funnel: er.Funnel | None, silence_rows: Sequence[Any] | None
         keys = CONDITION_KEYS.get(cid, ())
         out.append(Condition(cid, f"a signal was silent: {code}", n, keys, {k: None for k in keys}))
     if not silence_rows and stages.get("no_signal", 0):
-        keys = CONDITION_KEYS["desk.no_view_unexplained"]
-        out.append(Condition("desk.no_view_unexplained", "no view (the reason was not recorded)", stages["no_signal"], keys,
-                             {k: None for k in keys}, note="evidence label I: no silence table for this day"))
+        out.append(Condition("desk.no_view_unexplained", "no view (the reason was not recorded)", stages["no_signal"], (), {},
+                             note="evidence label I: no silence table for this day"))
     merged: dict[str, Condition] = {}
     for c in out:
         prev = merged.get(c.cid)
