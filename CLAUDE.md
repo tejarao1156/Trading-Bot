@@ -6060,9 +6060,9 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
 
   **Rollback.** No settings row, no bot restart. `T_STAR` and `MIN_SIDE_WINDOWS` set high are NOT a rollback. Revert the commits newest first, the order
   applied to a throwaway clone of the head of this build (it applied with no conflict and the files it names were the text of the money head
-  `50e21006` afterwards, the new files gone): `git revert --no-commit 1eea825c e28db52a 5fd494c3 22d4a202 3cbeb558 1400788a 7629390b a130962f 441a6094`. (`5fd494c3` pins the
-  money entry's own revert test at the money head, so it goes with the group; the last commit adds two review scripts to the reviewed readers of the
-  `long_term` outcomes guard; the freeze file and the ledger rows stay, and the old code reads neither.)
+  `50e21006` afterwards, the new files gone): `git revert --no-commit 7b29f045 1eea825c e28db52a 5fd494c3 22d4a202 3cbeb558 1400788a 7629390b a130962f 441a6094`. (`5fd494c3` pins the
+  money entry's own revert test at the money head, so it goes with the group; `1eea825c` adds two review scripts to the reviewed readers of the
+  `long_term` outcomes guard and the newest adds the three new modules to the review's import guard; the freeze file and the ledger rows stay, and the old code reads neither.)
   **Deployment:** none for the bot (a script). The next "run the checks" writes the new day file. Nothing to clear. The proposed skill text is in
   `hunks/daily-review-SKILL.md`; the skill file is git-ignored and the coordinator copies it.
 
@@ -6074,8 +6074,9 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   `tests/test_review_learns_mutants.py`, `tests/test_review_learns_claude_md_entry.py`; changed with the reason: the existing review tests that built a
   loosening condition with an uncounted reach or typed the drive's note with the word trigger (`tests/test_daily_rule_review_rules.py`,
   `tests/test_daily_review_fix_round.py`, `tests/test_daily_review_fix_round2.py`, `tests/test_daily_review_fix_round_script.py`,
-  `tests/test_daily_review_money_script.py`, `tests/test_daily_rule_review_script.py`) and `tests/test_daily_review_money_claude_md_entry.py` (its revert
-  order is applied at the money head). Tests named after the mistake: `test_a_step_was_chosen_from_a_split_not_on_the_list`,
+  `tests/test_daily_review_money_script.py`, `tests/test_daily_rule_review_script.py`), `tests/test_daily_review_money_claude_md_entry.py` (its revert
+  order is applied at the money head), `tests/test_long_term_prediction_readers.py` (two reviewed readers) and
+  `tests/test_rule_review_cannot_reach_the_live_desk.py` (three modules named). Tests named after the mistake: `test_a_step_was_chosen_from_a_split_not_on_the_list`,
   `test_the_review_tightened_a_dial_that_guards_paper`, `test_a_split_acted_on_one_trade`, `test_a_split_acted_on_one_session`,
   `test_a_split_acted_on_noise`, `test_a_loss_that_hung_on_one_session_was_acted_on`, `test_the_macd_replay_disagreed_with_the_bars_it_replays`,
   `test_a_step_with_reach_zero_was_proposed`, `test_a_step_for_a_dial_at_its_limit_was_proposed`, `test_a_step_was_chosen_by_the_biggest_gap_of_many_splits`,
